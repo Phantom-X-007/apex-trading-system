@@ -282,3 +282,26 @@ A fault in the registered model, found after seeing its result: a coin at +24 % 
 Against 4 % cash, the only book clearly ahead over the last year is `hype_carry`, and most of its record is 2025 (+15.0 %, then +4.4 % in 2026 so far). It is one token and has 7 trades. All of these fail the 100-trade gate. Nothing here is alpha, and none of it earns capital.
 
 Forward scoring now charges all three carry books for margin at 5 %. `floor_carry` keeps its registered verdict. `hype_carry` and `rotation_calm` must also reach 4 % annualised. `carry_rotation` is not scored.
+
+### Cluster 39 result: wallet skill does not earn a forward test
+
+2026-04-15 to 2026-11-04, 373 eligible wallets of 2,000 fetched, no holdout possible.
+
+| Book | Sharpe | CAGR | One day late | t |
+|---|---|---|---|---|
+| `follow_smart` | 2.22 | 23.0 % | 2.19 | 1.64 |
+| `follow_control` | 0.79 | 8.1 % | 1.20 | 0.58 |
+| `fade_dumb` | -2.01 | -17.6 % | -0.22 | -1.48 |
+
+The bar was Sharpe above 1, t of at least 2, a positive one-day-late result, and a beat over control. It misses t, and the beat over control is +12.7 %/yr at t 0.83, which is noise. **Fails.**
+
+Fading the worst wallets lost money, so their positions were right too, as were the random group's. That points at the shared positioning of large wallets over these seven months, not at skill, and seven months cannot separate it from one market regime. Persistence is real but small: rank correlation 0.140 (p = 0.007). Between 67 % and 81 % of wallets in every skill group made money after t0, which suggests the listing favours survivors despite its near-zero wallets.
+
+**One later look, fixed now:** on or after 2027-05-01, delete `data/hl/wallet_fills/` and rerun this test on the same wallets, chosen by the same pre-t0 score, scoring only dates after 2026-11-04. That costs nothing until then and needs no new code beyond the date filter. Firm-wide trial count stays 50, and it counts as a new cluster then.
+
+## 7. Where the search stands (2026-11-04)
+
+50 trial clusters, 14 of them Hyperliquid searches. **No book passes every gate.** What is left to learn comes from forward dates, as every untouched period has been used. Adding more backtests now raises the bar for everything and produces more lucky results, so the search pauses until forward data exists, or until a source of new data appears. The ideas not run, and why:
+
+- `venue_gap` with maker orders on untouched dates. It needs OKX data, and OKX is blocked here. Binance can only stand in for it.
+- Premium reversion by the hour. Hourly data starts in April 2026, and 13 bp round trip is high for it.

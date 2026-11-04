@@ -43,6 +43,8 @@ REGISTRY: List[Part] = [
          "Cluster 49: 9.2 % uncharged falls to 2.4 % with the registered margin model (15 assumed liquidations, 13 on PURR), DSR 0.34, and to -7.9 % at a 15 % liquidation loss."),
     Part("venue_gap", "strategy", "apex/hl_search2.py", RETIRED,
          "Cluster 46, hedged funding gap against Binance as a stand-in for OKX: development 4.69, holdout -1.69. Earns about 8 %/yr before costs of 9.6 %/yr on the holdout. Not tested on OKX itself."),
+    Part("wallet_skill", "strategy", "apex/hl_wallets.py", RETIRED,
+         "Cluster 39, seven months: follow_smart 2.22, t 1.64, beat over random wallets t 0.83, and fading the worst wallets also lost. Looks like shared positioning in one regime, not skill. One fixed re-run on or after 2027-05-01."),
     Part("young_short", "strategy", "apex/hl_search2.py", RETIRED, "Cluster 48: development 1.90, holdout -0.69."),
     Part("flow_signals", "strategy", "apex/hl_search2.py", RETIRED, "Cluster 47: liq_reversal -3.34, oi_growth_fade 0.45, both on development."),
     Part("vault_selection", "strategy", "apex/hl_edge.py", RETIRED, "Cluster 40: top five by prior return over volatility Sharpe -0.55, weak data. HLP's own recent return is low: trailing 12 months +7.3 %, 6 months +1.0 %, capital down from $604M to $151M. Not funded."),
