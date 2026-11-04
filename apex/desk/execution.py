@@ -1,0 +1,232 @@
+"""The Executioner and its venues.
+
+The Executioner turns an approved RiskDecision into orders from the venue's ACTUAL positions, so a crash or partial
+fill is corrected by the next cycle rather than compounded. Reductions go first so they free margin. Client order
+ids are deterministic per cycle, so a retry cannot double-send on a venue that enforces them.
+
+Venues: PaperVenue, and HyperliquidTestnetVenue, which refuses to run on anything but the testnet. There is no
+mainnet venue in this codebase. Going live would be a new class, added only after a book passes the gates.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from abc import ABC, abstractmethod
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
+
+import requests
+
+from .risk import RiskDecision
+
+HL_TESTNET_API = "https://api.hyperliquid-testnet.xyz"
+TESTNET_MARK = "hyperliquid-testnet"
+TAKER_BP, SLIP_BP = 4.5, 2.0
+
+
+@dataclass(frozen=True)
+class Order:
+    coin: str
+    side: int                # +1 buy, -1 sell
+    qty: float
+    reduce_only: bool
+    mid: float
+    cloid: str
+
+
+@dataclass
+class Fill:
+    coin: str
+    ok: bool
+    filled_qty: Optional[float] = None    # None: the venue did not say; the next cycle reconciles from positions
+    avg_px: Optional[float] = None
+    error: str = ""
+
+
+class Venue(ABC):
+    name = "venue"
+
+    @abstractmethod
+    def account(self) -> Tuple[float, Dict[str, float]]:
+        """(equity, signed quantity per coin)"""
+
+    @abstractmethod
+    def mids(self) -> Dict[str, float]: ...
+
+    @abstractmethod
+    def tradable(self) -> Set[str]: ...
+
+    @abstractmethod
+    def submit(self, order: Order) -> Fill: ...
+
+
+class PaperVenue(Venue):
+    """Simulated fills at the mid plus taker and slippage, in its own state file. Funding is not charged: the paper
+    book in state/crypto_book remains the evidence; this venue exercises the desk's plumbing."""
+    name = "paper"
+
+    def __init__(self, state_dir: Path, mids_fn: Callable[[], Dict[str, float]], equity: float = 100_000.0,
+                 cost_bp: float = TAKER_BP + SLIP_BP):
+        self.path = Path(state_dir) / "paper_venue.json"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._mids_fn, self.cost_bp = mids_fn, cost_bp
+        self._m: Optional[Dict[str, float]] = None
+        self.s = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {"equity": equity, "qty": {}, "px": {}}
+
+    def mids(self):
+        if self._m is None:
+            self._m = dict(self._mids_fn())
+        return self._m
+
+    def tradable(self):
+        return set(self.mids())
+
+    def _save(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.s, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def account(self):
+        m = self.mids()
+        for c, q in self.s["qty"].items():
+            if c in m and c in self.s["px"]:
+                self.s["equity"] += q * (m[c] - self.s["px"][c])
+        self.s["px"].update(m)
+        self._save()
+        return self.s["equity"], {c: q for c, q in self.s["qty"].items() if q}
+
+    def submit(self, o: Order) -> Fill:
+        px = self.mids().get(o.coin)
+        if not px:
+            return Fill(o.coin, False, error="no price")
+        cur = self.s["qty"].get(o.coin, 0.0)
+        qty = min(o.qty, abs(cur)) if o.reduce_only else o.qty
+        self.s["qty"][o.coin] = cur + o.side * qty
+        if abs(self.s["qty"][o.coin]) < 1e-12:
+            del self.s["qty"][o.coin]
+        self.s["equity"] -= qty * px * self.cost_bp * 1e-4
+        self.s["px"][o.coin] = px
+        self._save()
+        return Fill(o.coin, True, qty, px)
+
+
+def _symbol(coin: str) -> str:
+    return f"{coin}/USDC:USDC"
+
+
+class HyperliquidTestnetVenue(Venue):
+    """Hyperliquid testnet through ccxt. Needs HL_TESTNET_ADDRESS and HL_TESTNET_KEY: use a testnet-only API wallet,
+    never a key that controls real funds."""
+    name = "hyperliquid-testnet"
+
+    def __init__(self, exchange=None, env: Mapping[str, str] = os.environ, post: Callable = requests.post):
+        self._post = post
+        if exchange is None:
+            addr, key = env.get("HL_TESTNET_ADDRESS", "").strip(), env.get("HL_TESTNET_KEY", "").strip()
+            if not addr or not key:
+                raise RuntimeError("set HL_TESTNET_ADDRESS and HL_TESTNET_KEY to use the Hyperliquid testnet venue")
+            import ccxt
+            exchange = ccxt.hyperliquid({"walletAddress": addr, "privateKey": key})
+            exchange.set_sandbox_mode(True)
+        self.ex = exchange
+        self._require_testnet()
+        self.ex.load_markets()
+
+    def _require_testnet(self):
+        urls = self.ex.urls.get("api", {})
+        vals = urls.values() if isinstance(urls, dict) else [urls]
+        if not vals or not all(TESTNET_MARK in str(u) for u in vals):
+            raise RuntimeError("refusing to start: exchange is not pointed at the Hyperliquid testnet")
+
+    def tradable(self):
+        return {m["base"] for m in self.ex.markets.values() if m.get("swap") and m.get("quote") == "USDC" and m.get("active", True)}
+
+    def mids(self):
+        r = self._post(HL_TESTNET_API + "/info", json={"type": "allMids"}, timeout=15)
+        r.raise_for_status()
+        return {k: float(v) for k, v in r.json().items() if not k.startswith("@")}
+
+    def account(self):
+        self._require_testnet()
+        bal = self.ex.fetch_balance()
+        equity = float(bal.get("USDC", {}).get("total") or bal.get("total", {}).get("USDC") or 0.0)
+        pos = {}
+        for p in self.ex.fetch_positions():
+            n = float(p.get("contracts") or 0.0)
+            if n:
+                pos[p["symbol"].split("/")[0]] = n if p.get("side") == "long" else -n
+        return equity, pos
+
+    def submit(self, o: Order) -> Fill:
+        self._require_testnet()
+        sym = _symbol(o.coin)
+        try:
+            amount = float(self.ex.amount_to_precision(sym, o.qty))
+            if amount <= 0:
+                return Fill(o.coin, False, error="quantity rounds to zero")
+            price = float(self.ex.price_to_precision(sym, o.mid))
+            r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
+                                     {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid})
+        except Exception as e:                                # ccxt raises many types; none may stop the other orders
+            return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+        return Fill(o.coin, True, r.get("filled"), r.get("average"))
+
+
+def _cloid(cycle_id: str, coin: str, leg: str) -> str:
+    return "0x" + hashlib.sha256(f"{cycle_id}|{coin}|{leg}".encode()).hexdigest()[:32]
+
+
+@dataclass
+class Plan:
+    orders: List[Order] = field(default_factory=list)
+    skipped: Dict[str, str] = field(default_factory=dict)
+
+
+class Executioner:
+    def __init__(self, venue: Venue, band: float = 0.002, min_notional: float = 10.0, max_order_frac: float = 0.5):
+        self.venue, self.band, self.min_notional, self.max_order_frac = venue, band, min_notional, max_order_frac
+
+    def plan(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float], tradable: Set[str]) -> Plan:
+        if not isinstance(d, RiskDecision) or not d.approved:
+            raise PermissionError("the Executioner only acts on an approved RiskDecision")
+        plan = Plan()
+        for c in sorted(set(d.targets) | set(pos)):
+            px, cur, w = mids.get(c), pos.get(c, 0.0), d.targets.get(c, 0.0)
+            if c not in tradable:
+                plan.skipped[c] = "not listed on this venue"
+                continue
+            if not px or not math.isfinite(px) or px <= 0:
+                plan.skipped[c] = "no price"
+                continue
+            tgt = w * equity / px
+            closing = tgt == 0.0 and cur != 0.0
+            if abs(tgt - cur) * px <= self.band * equity and not closing:   # <= so that "at target" is never an order
+                continue
+            if cur * tgt < 0:                                 # flip: close first, then open the other side
+                plan.orders.append(Order(c, 1 if cur < 0 else -1, abs(cur), True, px, _cloid(d.cycle_id, c, "close")))
+                self._open(plan, d, c, tgt, px, equity, "open")
+            elif abs(tgt) < abs(cur):
+                plan.orders.append(Order(c, 1 if cur < 0 else -1, abs(cur) - abs(tgt), True, px, _cloid(d.cycle_id, c, "reduce")))
+            else:
+                self._open(plan, d, c, tgt - cur, px, equity, "add")
+        plan.orders.sort(key=lambda o: not o.reduce_only)     # reductions first
+        return plan
+
+    def _open(self, plan: Plan, d: RiskDecision, c: str, dq: float, px: float, equity: float, leg: str):
+        q = abs(dq)
+        if q * px > self.max_order_frac * equity:
+            q = self.max_order_frac * equity / px
+            plan.skipped[f"{c}:clip"] = f"order clipped to {self.max_order_frac:.0%} of equity"
+        if q * px < self.min_notional:
+            plan.skipped[c] = f"below venue minimum {self.min_notional:g}"
+            return
+        plan.orders.append(Order(c, 1 if dq > 0 else -1, q, False, px, _cloid(d.cycle_id, c, leg)))
+
+    def execute(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float]) -> dict:
+        plan = self.plan(d, equity, pos, mids, self.venue.tradable())
+        fills = [self.venue.submit(o) for o in plan.orders]
+        return {"orders": [asdict(o) for o in plan.orders], "fills": [asdict(f) for f in fills], "skipped": plan.skipped,
+                "failed": sum(not f.ok for f in fills)}

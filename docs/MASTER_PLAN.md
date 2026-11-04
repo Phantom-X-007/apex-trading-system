@@ -274,3 +274,6 @@ run lock (stale after 25 min), bad-mid rejection (> 20 % from last closed bar), 
 > 3 h old or < 80 % of coins are priced, refuse to save non-finite/<= 0 equity, daily state backups (30 kept),
 health.json (last ok / errors), log rotation at 5 MB. `python scripts/paper_status.py`: return vs the backtest's
 expected range, drawdown alarm, silent-runner alarm. Tests in tests/test_crypto_book.py.
+
+## 5d. Throne audit and agent desk (2026-11-04)
+Cluster 30: seven Throne technical strategies plus one disclosed breakout repair, default parameters, 15-minute bars, 2024-25, 13 bp round trip. None passes; momentum is closest (net -0.001 R, gross +0.067 R, control -0.087 R). The 2026 holdout stays locked. Agent desk built in `apex/desk`: LLM Analyst is advisory and scored as cluster 31 (no data yet); Risk Officer and Executioner are deterministic; venues are paper or Hyperliquid testnet only. Full results and defects: `docs/THRONE_AUDIT.md`. 31 clusters.

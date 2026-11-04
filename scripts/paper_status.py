@@ -17,6 +17,20 @@ D = ROOT / "state" / "crypto_book"
 START_EQUITY = 100_000.0
 BT_SHARPE, BT_VOL = 0.77, 0.10
 PAPER_WEEKS = 12
+HOURLY_SINCE = "2026-11-02T04:00:00+00:00"                          # when the hourly task began
+MIN_COVERAGE = 0.90
+
+
+def coverage(ts, since, now):
+    """(hours with a cycle, hours expected, largest gap in hours) since the hourly task began.
+    A cycle catches up marks and funding, but a missed hour is still a missed rebalance."""
+    since = pd.Timestamp(since)
+    t = pd.DatetimeIndex(ts)
+    t = t[t >= since]
+    expected = max(int((pd.Timestamp(now) - since) / pd.Timedelta(hours=1)), 1)
+    edges = pd.DatetimeIndex([since]).append(t).append(pd.DatetimeIndex([pd.Timestamp(now)]))
+    gap = float(pd.Series(edges).diff().max() / pd.Timedelta(hours=1))
+    return min(t.floor("h").nunique(), expected), expected, gap
 
 
 def main():
@@ -41,7 +55,11 @@ def main():
     print(f"positions    {len(st['qty'])}   cycles {len(cyc)}   last bar {st.get('last_bar')}")
     print(f"vs backtest  expected {exp_ret:+.2%}, 95 % range {exp_ret - band:+.1%} .. {exp_ret + band:+.1%}"
           + (f"   live Sharpe {live_sr:.2f} (noise until ~8 weeks)" if live_sr is not None else ""))
+    seen, expected, gap = coverage(cyc["ts"], HOURLY_SINCE, now)
+    print(f"coverage     {seen} of {expected} hourly cycles ({seen / expected:.0%}), largest gap {gap:.1f} h")
     alerts = []
+    if seen / expected < MIN_COVERAGE:
+        alerts.append(f"warning: only {seen / expected:.0%} of hourly cycles ran; missed rebalances weaken the paper evidence (needs an always-on host)")
     last_ok = pd.Timestamp(health.get("last_ok") or cyc["ts"].iloc[-1])
     silent_h = (now - last_ok.to_pydatetime()).total_seconds() / 3600
     if silent_h > 2:
@@ -53,9 +71,9 @@ def main():
     if ret < exp_ret - band:
         alerts.append("return below the backtest's 95 % range")
     alerts += [f"warning: {w}" for w in health.get("warnings", [])]
-    print("health       " + ("OK" if not alerts else ""))
+    print("health       " + ("OK" if not alerts else "ATTENTION"))
     for a in alerts:
-        print("  !", a)
+        print("  !", a.removeprefix("warning: "))
     return 1 if any(not a.startswith("warning") for a in alerts) else 0
 
 
