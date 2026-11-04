@@ -238,7 +238,7 @@ def main():
     table = [summarize(s, rows) for s, rows in res.items()]
     tag = "smoke" if a.smoke else ("variants" if a.variants else "dev")
     (out / f"summary_{tag}.json").write_text(json.dumps(table, indent=2, default=str), encoding="utf-8")
-    trades = [{**{k: t[k] for k in ("t_in", "t_out", "dir", "entry", "exit", "why", "r", "conf")}, "strategy": r["strategy"], "coin": r["coin"]}
+    trades = [{**{k: t[k] for k in ("t_in", "t_out", "dir", "entry", "exit", "why", "r", "r_gross", "conf", "sl_dist", "tp_dist")}, "strategy": r["strategy"], "coin": r["coin"]}
               for rows in res.values() for r in rows for t in r["trades"]]
     if trades:
         pd.DataFrame(trades).to_parquet(out / f"trades_{tag}.parquet")

@@ -277,3 +277,6 @@ expected range, drawdown alarm, silent-runner alarm. Tests in tests/test_crypto_
 
 ## 5d. Throne audit and agent desk (2026-11-04)
 Cluster 30: seven Throne technical strategies plus one disclosed breakout repair, default parameters, 15-minute bars, 2024-25, 13 bp round trip. None passes; momentum is closest (net -0.001 R, gross +0.067 R, control -0.087 R). The 2026 holdout stays locked. Agent desk built in `apex/desk`: LLM Analyst is advisory and scored as cluster 31 (no data yet); Risk Officer and Executioner are deterministic; venues are paper or Hyperliquid testnet only. Full results and defects: `docs/THRONE_AUDIT.md`. 31 clusters.
+
+## 5e. Unified system and combination test (2026-11-04)
+Cluster 32 (`apex/combine_test.py`): Throne strategy agreement, APEX trend, CNN and ML-search filters, and Throne's documented partial exits; 14 variants over 2024-10..2025-12 at 13 bp. None passes (momentum baseline -0.014 R; best filtered cell 184 trades, t 0.34). Registry (`apex/registry.py`) puts every estate part in one place with evidence and capital; the crypto book is the only funded part. Shadow book (`apex/desk/shadow.py`) scores every Throne strategy forward from 2026-11-04. System map and lessons: `docs/SYSTEM.md`. 32 clusters.

@@ -87,6 +87,13 @@ if __name__ == "__main__":
         print(json.dumps({"venue": rec["venue"], "approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]),
                           "failed": rec["execution"]["failed"], "analyst": rec["analyst"].get("status"), "equity": rec["equity_after"]}))
         write_health(True, {"venue": rec["venue"], "reason": rec["risk"]["reason"], "analyst": rec["analyst"].get("status"), "failed_orders": rec["execution"]["failed"]})
+        try:                                             # the shadow book must never be able to stop the desk
+            from apex.desk import shadow
+            if shadow.due():
+                s = shadow.run()
+                print("shadow", s["last_bar"], {k: v["trades"] for k, v in s["strategies"].items()})
+        except Exception:
+            traceback.print_exc()
     except Exception as e:
         traceback.print_exc()
         try:

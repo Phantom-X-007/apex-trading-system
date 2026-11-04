@@ -1,0 +1,75 @@
+"""The whole estate in one place: what each part is, what the evidence says, and whether it gets capital.
+
+Capital follows status, in one function. FUNDED parts share the book; everything else gets zero, whatever its appeal.
+Status changes are edits to this file made after a test, with the evidence written next to them, so the record stays
+readable. Fund only what passed its pre-registered test net of real venue costs.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List
+
+FUNDED = "funded"          # receives capital in the book (today: paper capital only)
+SHADOW = "shadow"          # runs forward with no capital, scored net of costs
+NO_VENUE = "no_venue"      # passed its tests but cannot run on an allowed venue
+INFRA = "infrastructure"   # not a return source; used by the system
+RETIRED = "retired"        # tested and failed, or nothing to test; kept for the record
+
+
+@dataclass(frozen=True)
+class Part:
+    name: str
+    kind: str
+    source: str
+    status: str
+    evidence: str
+
+
+REGISTRY: List[Part] = [
+    # ---------------------------------------------------------------- return sources
+    Part("crypto_book", "strategy", "apex/live/crypto_book.py", FUNDED,
+         "xs_carry + xs_mom + ts_trend. Survivorship-free backtest Sharpe 0.77. Clustered DSR about 0, so it must earn it forward in the 12-week paper run."),
+    Part("etf_multi_sleeve_book", "strategy", "apex/factors.py", NO_VENUE,
+         "Passes all gates on futures (Sharpe 1.00, max DD 11.4 % at 6 % vol). Needs low-cost futures; MT5 and IBKR are ruled out."),
+    Part("throne.momentum", "strategy", "apex/throne/strategies/momentum_strategy.py", SHADOW,
+         "Cluster 30: net -0.001 R, gross +0.067 R, control -0.087 R. Cluster 32: no filter or partial exit passes."),
+    Part("throne.breakout_rr125", "strategy", "apex/throne/strategies/breakout_strategy.py", SHADOW,
+         "Disclosed repair. Cluster 30: net -0.136 R. Default breakout cannot trade (reward:risk gate defect)."),
+    Part("throne.scalping", "strategy", "apex/throne/strategies/scalping_strategy.py", SHADOW, "Cluster 30: net -0.130 R, gross +0.031 R."),
+    Part("throne.liquidity_sweep", "strategy", "apex/throne/strategies/liquidity_sweep.py", SHADOW, "Cluster 30: net -0.179 R, gross -0.031 R."),
+    Part("throne.trend_continuation", "strategy", "apex/throne/strategies/trend_continuation.py", SHADOW, "Cluster 30: net -0.201 R, gross -0.001 R."),
+    Part("throne.sr_fibo", "strategy", "apex/throne/strategies/sr_fibo_wrapper.py", SHADOW, "Cluster 30: net -0.316 R, gross -0.030 R."),
+    Part("throne.mean_reversion", "strategy", "apex/throne/strategies/mean_reversion_strategy.py", SHADOW, "Cluster 30: net -0.496 R on 59 trades."),
+    Part("analyst.grok", "llm_signal", "apex/desk/analyst.py", SHADOW, "Cluster 31, no data yet: needs XAI_API_KEY. Advisory only."),
+    Part("manual_calls", "discretionary", "scripts/call_logger.py", SHADOW, "Owner's live calls, net of 13 bp. No calls or trade export recorded yet."),
+    # ---------------------------------------------------------------- tested, not funded
+    Part("crypto_bot_lstm", "model", "crypto-bot family; throne/lstm", RETIRED, "OOS IC 0.024, +0.5 bp gross against about 3 bp cost: real signal, too small to trade at retail fees."),
+    Part("cnn_1m_online", "model", "apex/deep1m.py", RETIRED, "Cluster 28: IC 0.018 at 15 min, untradeable at 13 bp or 3 bp. No help as a filter (cluster 32)."),
+    Part("ml_1m_search", "model", "apex/m1search.py", RETIRED, "Cluster 25: fails development once the cutoff is causal. No help as a filter (cluster 32)."),
+    Part("scalp_1m_layering", "strategy", "apex/scalp1m.py", RETIRED, "Cluster 24: 16 variants, best OOS Sharpe 0.19."),
+    Part("pyramiding", "strategy", "apex/pyramid.py", RETIRED, "Clusters 22 and 29: layering lowers Sharpe against the no-layer control."),
+    Part("volume_breakout_layering", "strategy", "apex/volume_layer.py", RETIRED, "Cluster 23: all variants Sharpe <= 0."),
+    Part("ict_smc", "strategy", "apex/smc.py, apex/smc_confluence.py", RETIRED, "Clusters 26-27: wins 34.4 % at 2R; random entries win 34.5 %."),
+    Part("positioning_edges", "strategy", "apex/positioning.py", RETIRED, "OI, long/short and taker-flow edges all net negative."),
+    Part("funding_carry_harvest", "strategy", "apex/carry.py", RETIRED, "About +10 %/yr in 2024, about 0 by 2026 on the majors. Optional overlay at most."),
+    Part("new_listing_short", "strategy", "apex/broad.py", RETIRED, "Sharpe 0.10 after crowded funding and costs."),
+    Part("market_making", "strategy", "apex/micro/mm.py", RETIRED, "Spread of 1 tick against retail maker fees. Not at this fee tier."),
+    Part("gemini_bot", "llm_signal", "trading_research, PLUGOS engine", RETIRED, "30 calls, -0.22 R per call, about 3 independent bets: weak evidence, poor result."),
+    Part("polymarket_bot", "llm_signal", "polymarket-bot", RETIRED, "Live bankroll $19.19 to $6.65."),
+    Part("combined_filters", "strategy", "apex/combine_test.py", RETIRED, "Cluster 32: consensus, trend, ML and partial-exit combinations, 14 variants, none passes."),
+    Part("miro_fish_swarm", "concept", "THRONE_PILLAR_UPGRADE_SPEC.md", RETIRED, "Never built, never tested. Listed so the gap stays visible."),
+    # ---------------------------------------------------------------- the machine
+    Part("risk_officer", "control", "apex/desk/risk.py", INFRA, "Single gate, from Throne's GlobalRiskManager, with tighter limits."),
+    Part("executioner", "execution", "apex/desk/execution.py", INFRA, "Single entry point, from Throne's ExecutionRouter. Paper or testnet only."),
+    Part("decision_trace", "control", "apex/desk/trace.py", INFRA, "From Throne's decision_trace, now hash-chained."),
+    Part("circuit_breaker_controls", "control", "apex/live/control.py", INFRA, "Throne's 5-level breaker and the unified platform's operator controls."),
+    Part("regime_detector", "feature", "apex/throne/regime_detector.py", INFRA, "From Throne. Feeds the shadow strategies, as Throne's scheduler does."),
+    Part("gates_dsr_pbo", "validation", "apex/research.py, apex/validation/overfit.py", INFRA, "The test every return source has to pass."),
+    Part("microstructure", "feature", "apex/micro/features.py", INFRA, "VPIN and LOB features from QUANT-DASH. Recorder ready; no tradeable use yet."),
+]
+
+
+def allocation() -> Dict[str, float]:
+    """Book weights: FUNDED parts share equally; everything else gets nothing."""
+    funded = [p.name for p in REGISTRY if p.status == FUNDED]
+    return {n: 1.0 / len(funded) for n in funded}
