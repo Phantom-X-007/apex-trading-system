@@ -46,6 +46,7 @@ Shadow to funded needs a pre-registered forward result net of costs (shadow: 100
 
 ## Open
 
+- Venues are Hyperliquid and OKX only (owner, 2026-11-04). OKX is not reachable from this connection: every okx.com host resolves to the Internet Positif filter, with a certificate for internetpositif.id. TLS checks stay on, so nothing here has tested or used OKX, and the fund runs on Hyperliquid data only.
 - Paper run needs an always-on host: most hourly cycles have been missed.
 - Hourly fund task not installed (`scripts/install_fund_task.ps1`). Until then the fund and its shadows only run by hand.
 - Committee off until `APEX_COMMITTEE_PROVIDER` is set. No LLM call has been made for real: the Claude and Grok clients are tested against fakes only.

@@ -30,7 +30,7 @@ REGISTRY: List[Part] = [
     Part("crypto_book", "strategy", "apex/live/crypto_book.py", FUNDED,
          "xs_carry + xs_mom + ts_trend. Survivorship-free backtest Sharpe 0.77. Clustered DSR about 0, so it must earn it forward in the 12-week paper run."),
     Part("etf_multi_sleeve_book", "strategy", "apex/factors.py", NO_VENUE,
-         "Passes all gates on futures (Sharpe 1.00, max DD 11.4 % at 6 % vol). Needs low-cost futures; MT5 and IBKR are ruled out."),
+         "Passes all gates on futures (Sharpe 1.00, max DD 11.4 % at 6 % vol). Needs low-cost futures; the owner limits venues to Hyperliquid and OKX, and cluster 33 shows the Hyperliquid version fails."),
     Part("macro_perp_book", "strategy", "apex/perp_book.py, apex/fund/macro_shadow.py", SHADOW,
          "Cluster 33: the ETF book on 13 Hyperliquid perps fails at Sharpe 0.62, DSR 0.49, bootstrap drawdown 25.9 %. Correlation to crypto 0.06, combined 1.06 (cluster 34). Scored forward on the real perps from 2026-11-05."),
     Part("committee", "llm_signal", "apex/fund/committee.py", SHADOW,
