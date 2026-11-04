@@ -163,3 +163,13 @@ CANDIDATE changes nothing by itself. The owner decides, and the real risks need 
 ### Cluster 45: how much is lost in the live version of `binance_carry`? (registered before running)
 
 Over cluster 43's dates, compare the signal from Binance's actual funding file with the live version: rebuilt from premium files and one day late. Firm-wide trial count 45. The forward test runs either way; this measures how much the live version keeps.
+
+### Clusters 43 and 45 results, and the whole record of `binance_carry`
+
+Untouched months 2026-04-04 to 2026-09-30, before funding: Sharpe 1.95, t 1.37, double cost 1.55, so it continues as a lead under cluster 43's rule. The registered assumption that funding adds about 1.2 %/yr was wrong: on the holdout funding made up nearly all the profit (price +0.1 %, funding +2.7 %, costs -0.6 % a year before vol targeting).
+
+With real funding (all held coin-days covered): actual signal Sharpe 2.62, CAGR 30.5 %, max DD 4.1 %, t 1.84. Live form, rebuilt and one day late: Sharpe 2.16, CAGR 26.3 %, max DD 6.5 %, t 1.52. Rebuilt rankings match actual at a median of 0.906.
+
+Whole record 2024-01 to 2026-09, no new choices: Sharpe 1.34, CAGR 14.1 %, max DD 15.6 %, bootstrap 95 % DD 19.0 %, PF 1.21, PSR 0.99, t 2.23, 6,002 trades. **DSR 0.59 against the 0.90 required: fails.** By year 1.68, 0.48, 1.99. One day late 1.62, double cost 1.03, triple cost 0.71. Random signals: mean -0.55, best of 30 0.85. 58 % of months positive. Correlation to BTC -0.12.
+
+It is the strongest book APEX has that can run on Hyperliquid, and it stays unfunded until forward results earn it.

@@ -36,7 +36,7 @@ REGISTRY: List[Part] = [
     Part("floor_carry", "strategy", "apex/hl_edge.py, apex/fund/hl_shadow.py", SHADOW,
          "Cluster 44: long spot, short perp on 5 coins. CAGR 4.6 %, max DD 0.3 %, Sharpe 7.5, all gates but trade count (57 of 100). Yield, not alpha: bridge failure and ADL are not in the sample. Scored forward from 2026-11-05."),
     Part("binance_carry", "strategy", "apex/hl_edge.py, apex/fund/hl_shadow.py", SHADOW,
-         "Rank by Binance funding, trade on Hyperliquid. Sharpe 1.25 development from 2024, 0.69 holdout, 1.95 on untouched months before funding, 1.39 in its live form. DSR fails. Scored forward from 2026-11-05."),
+         "Rank by Binance funding, trade on Hyperliquid. Whole record 2024-01 to 2026-09: Sharpe 1.34, CAGR 14.1 %, max DD 15.6 %, t 2.23. All gates but DSR (0.59 of 0.90). Holdout 0.69. Untouched months 2.62, or 2.16 in its live form. Scored forward from 2026-11-05."),
     Part("committee", "llm_signal", "apex/fund/committee.py", SHADOW,
          "Cluster 36, no data yet: four analysts, bull, bear and a coded consensus, each scored alone. Off until APEX_COMMITTEE_PROVIDER is set. Advisory only."),
     Part("throne.momentum", "strategy", "apex/throne/strategies/momentum_strategy.py", SHADOW,
