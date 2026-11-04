@@ -69,6 +69,28 @@ Binance also lists traditional-market perps, but `fapi.binance.com` times out fr
 
 **Rule:** if the macro book fails, it goes to shadow only and the fund stays crypto-only. Nothing gets capital on proxies alone: passing earns a forward paper run on the real perps with real funding.
 
+### Results (2026-11-04, `python -m apex.perp_book`)
+
+| Book at 6 % vol, 2007-2026 | Sharpe | CAGR | Max DD | Bootstrap 95 % DD | DSR (7 trials) | DSR (33) | Verdict |
+|---|---|---|---|---|---|---|---|
+| **Base** | 0.62 | 4.6 % | 10.9 % | 25.9 % | 0.49 | 0.06 | **fail** (DSR, drawdown) |
+| Stress: 5.48 % funding, 9 bp fees | 0.42 | 3.0 % | 13.8 % | 32.0 % | 0.16 | 0.01 | fail |
+| Without TLT | 0.74 | 5.7 % | 9.8 % | 23.4 % | 0.71 | 0.16 | fail (DSR) |
+
+Base by period: 0.46 (2008-16), 0.95 (2017-21), 0.67 (2022-26). For comparison, the full 30-market book scored 1.00 on futures with T-bills on cash.
+
+Tracking since listing: weekly correlation with the ETF is 0.95-0.99 on every market, so the proxies follow the right moves, but the perps cost more than the ETFs. Net of funding they fell short by 0.8 %/yr (SP500), 4.2 (XYZ100), 7.8 (GOLD), 10.8 (SILVER), 20.4 (CL), 25.6 (TLT, six weeks), with most t-stats under 2.
+
+**Cluster 34:** macro and crypto, 2022-01 to 2026-10, correlation 0.06. Macro 0.69, crypto 1.00 (flattered by survivorship; 0.77 on the survivorship-free test), combined 1.06 with a 13.4 % max drawdown. Real diversification, on a part that has not passed.
+
+**Applying the rule:** macro goes to shadow, forward-scored on the real perps with real funding. It gets no capital. The fund stays crypto-only. Its zero yield on cash and funding are large drags, and neither can be tuned away after the fact.
+
+## 3b. Pre-registered test: trial cluster 35, pod drawdown cuts (fixed before any result was seen)
+
+`python -m apex.fund.allocator`. Each sleeve is a pod. Its drawdown is measured on its own running P&L, in units of its trailing 252-day annual vol, using information up to the previous day. At 1.0 x vol its risk is halved; at 1.5 x it goes to zero. The pod's P&L keeps running virtually, and full risk returns when its drawdown is back under 0.5 x. Run on the three crypto sleeves and on the three macro sleeves.
+
+**Adopt only if**, in both groups, Sharpe is higher and max drawdown lower than the same book with no rule, after 13 bp a round trip on the risk changes (charged as 6.5 bp per side on the gross notional moved). Otherwise the rule only logs what it would have done.
+
 ## 4. The fund
 
 Code holds authority. LLMs research, argue and explain, and each is scored alone.
