@@ -1,0 +1,62 @@
+# Multi-asset trend book (trend_vt, fixed literature params) on IC Markets MT5 CFDs.
+#
+# WARNING (2026-10-31, `apex book --venue cfd`): once CFD overnight financing is modelled (T-bill + ~2.5 %/yr
+# on gross notional), this book drops from Sharpe ~1.0 (futures) to ~0.2 and FAILS every gate. A slow book
+# that holds ~2x gross notional for weeks cannot carry CFD swaps. Run it on futures (`apex book --venue futures`
+# passes); keep this file only for paper-testing the plumbing, or for a broker whose swap spread is < ~0.5 %/yr.
+#
+# VALIDATED ON: the ETF/crypto proxy universe (`apex breadth`, 2007-2026): Sharpe 0.62 at 6 % vol,
+# PSR 0.999, DSR 0.989 (41 trials), MC95 DD 23.7 % — all gates passed.
+# NOT YET VALIDATED ON: these CFDs. Before paper/demo: log in to MT5, pull D1 history for every symbol
+# below, and rerun the breadth gates on it. Symbol names follow IC Markets conventions but differ by
+# account type — confirm each in Market Watch; a missing symbol is journaled as an error, never traded.
+#
+# Sizing: ~0.15 % risk per trade per market of TOTAL equity ≈ 6 % annual book vol (see MASTER_PLAN §5).
+# Minimum lots make this impractical below roughly $50k equity; the governor rejects trades that would
+# exceed the risk budget at minimum lot (logged as below_min_lot) rather than over-risking.
+symbol: ICM_TREND_BOOK
+timeframe: D1
+periods_per_year: 252
+equity: 100000
+data: {source: mt5}
+alphas:
+  trend_vt: {enabled: true, params: {lb_fast: 21, lb_mid: 63, lb_slow: 252, stop_atr: 3.0, trail_atr: 4.0}}
+arbiter: {conflict_margin: 0.25, min_score: 0.05}
+risk:
+  risk_pct: 0.0015
+  max_risk_pct: 0.003
+  daily_loss_pct: 0.02
+  dd_throttle_start: 0.08
+  dd_kill: 0.20
+  max_same_dir_risk_pct: 0.006   # per correlation group (equity, rates, metals, ...)
+  loss_streak: 50                 # trend books lose often by design; don't cooldown on streaks
+book:
+  # equity indices
+  - {symbol: US500, group: equity}
+  - {symbol: USTEC, group: equity}
+  - {symbol: US2000, group: equity}
+  - {symbol: STOXX50, group: equity}
+  - {symbol: JP225, group: equity}
+  - {symbol: CHINA50, group: equity}
+  # rates
+  - {symbol: UST10Y, group: rates}
+  # metals
+  - {symbol: XAUUSD, group: metals}
+  - {symbol: XAGUSD, group: metals}
+  - {symbol: XCUUSD, group: metals}
+  # energy
+  - {symbol: XTIUSD, group: energy}
+  - {symbol: XNGUSD, group: energy}
+  # agriculture
+  - {symbol: CORN, group: agri}
+  - {symbol: WHEAT, group: agri}
+  - {symbol: SOYBEAN, group: agri}
+  # FX
+  - {symbol: EURUSD, group: fx}
+  - {symbol: USDJPY, group: fx}
+  - {symbol: GBPUSD, group: fx}
+  - {symbol: AUDUSD, group: fx}
+  # crypto
+  - {symbol: BTCUSD, group: crypto}
+  - {symbol: ETHUSD, group: crypto}
+live: {broker: mt5, live: false, poll_seconds: 60, state_dir: state/trend_book, group: book, magic: 2340930, window: 800}

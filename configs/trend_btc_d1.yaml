@@ -1,0 +1,16 @@
+# Volatility-targeted time-series momentum, D1 bars resampled from Binance spot H1 history.
+symbol: BTCUSDT
+timeframe: D1
+periods_per_year: 365
+equity: 10000
+data: {source: csv, path: data/BTCUSDT_H1.csv, resample: 1D}
+spec:
+  preset: BTCUSDT
+  overrides: {commission_per_lot: 72.0, slippage: 5.0, spread: 0.1}
+alphas:
+  trend_vt: {enabled: true, params: {lb_fast: 21, lb_mid: 63, lb_slow: 252}, optimize: [lb_mid, entry_z, stop_atr, trail_atr]}
+arbiter: {conflict_margin: 0.25, min_score: 0.05}
+risk: {risk_pct: 0.005, max_risk_pct: 0.015, kelly_fraction: 0.25, daily_loss_pct: 0.03, dd_throttle_start: 0.05, dd_kill: 0.20}
+meta: {enabled: false, min_prob: 0.5, folds: 5, model_path: models/meta_BTCUSDT_trend.pkl}
+walk_forward: {train_months: 24, test_months: 6, n_trials: 30}
+live: {broker: paper, live: false, poll_seconds: 30, state_dir: state/trend_btc, group: crypto}

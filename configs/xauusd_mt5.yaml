@@ -1,0 +1,32 @@
+# Native XAUUSD from the IC Markets MT5 terminal (must be running and logged in).
+symbol: XAUUSD
+timeframe: M5
+periods_per_year: 252
+equity: 10000
+data: {source: mt5, bars: 200000}
+spec:
+  preset: XAUUSD
+  overrides: {spread: 0.20, commission_per_lot: 7.0, slippage: 0.05}
+alphas:
+  fast_hull:
+    enabled: true
+    params: {}          # FROZEN robust-centre priors from the v1.3 GA cache: unseen-period PF 1.57, PSR 0.98.
+                        # Rolling re-optimisation made it WORSE (PF 1.09). `apex wfo` is for stress tests, not for picking params.
+    optimize: [sl_scale, tp_scale, tr_scale, atr_factor, tp_interval]   # compact: 14-dim search gave PBO 0.50
+  # Failed on gold after costs (2024-06..2026-10, PF 0.35-0.51). Kept for research only.
+  frama_regime: {enabled: false}
+  smc_pullback: {enabled: false}
+  confluence: {enabled: false}
+arbiter: {conflict_margin: 0.25, min_score: 0.05}
+risk:
+  risk_pct: 0.005
+  max_risk_pct: 0.015
+  kelly_fraction: 0.25
+  daily_loss_pct: 0.03
+  dd_throttle_start: 0.05
+  dd_kill: 0.20
+# Meta-model: OOS AUC 0.65 but CUTS FastHull's convex runners (PF 1.61 -> 1.40, DD 8% -> 20%). Off until it predicts E[R].
+meta: {enabled: false, min_prob: 0.5, folds: 5, model_path: models/meta_XAUUSD.pkl}
+walk_forward: {train_months: 6, test_months: 2, n_trials: 30}
+live: {broker: mt5, live: false, poll_seconds: 2, state_dir: state/gold, group: metals, magic: 2340919}
+broker_symbol: XAUUSD

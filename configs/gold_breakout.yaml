@@ -1,0 +1,17 @@
+# Asia-range breakout on gold (PAXG M5 price paths, IC Markets XAUUSD costs). <= 1 trade/day.
+symbol: PAXGUSDT
+timeframe: M5
+periods_per_year: 252
+equity: 10000
+data: {source: csv, path: data/PAXGUSDT_M5.csv}
+spec:
+  preset: XAUUSD
+  overrides: {symbol: PAXGUSDT, spread: 0.20, commission_per_lot: 7.0, slippage: 0.05, swap_long: 0.0, swap_short: 0.0}
+alphas:
+  asia_breakout: {enabled: true, params: {}, optimize: [buffer_atr, max_range_atr, max_stop_range, tp_r]}
+arbiter: {conflict_margin: 0.25, min_score: 0.05}
+risk: {risk_pct: 0.005, max_risk_pct: 0.015, kelly_fraction: 0.25, daily_loss_pct: 0.03, dd_throttle_start: 0.05, dd_kill: 0.20}
+meta: {enabled: false, min_prob: 0.5, folds: 5, model_path: models/meta_PAXG_breakout.pkl}
+walk_forward: {train_months: 6, test_months: 2, n_trials: 30}
+live: {broker: mt5, live: false, poll_seconds: 2, state_dir: state/gold_breakout, group: metals, magic: 2340920}
+broker_symbol: XAUUSD

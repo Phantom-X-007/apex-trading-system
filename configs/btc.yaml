@@ -1,0 +1,22 @@
+# RESEARCH ONLY. No alpha has an edge on crypto M5 after futures costs (2024-06..2026-10:
+# FastHull PF 0.80/0.93, others PF 0.36-0.67). Do not trade this config.
+# BTC perpetual (Binance USD-M) economics: ~4 bp/side blended maker/taker folded into commission.
+symbol: BTCUSDT
+timeframe: M5
+periods_per_year: 365
+equity: 10000
+data: {source: csv, path: data/BTCUSDT_M5.csv}
+spec:
+  preset: BTCUSDT
+  overrides: {commission_per_lot: 72.0, slippage: 5.0, spread: 0.1}
+alphas:
+  fast_hull: {enabled: true, params: {}, optimize: [sl_scale, tp_scale, tr_scale, atr_factor, tp_interval]}
+  frama_regime: {enabled: true}
+  smc_pullback: {enabled: true}
+  confluence: {enabled: true}
+arbiter: {conflict_margin: 0.25, min_score: 0.05}
+risk: {risk_pct: 0.005, max_risk_pct: 0.015, kelly_fraction: 0.25, daily_loss_pct: 0.03, dd_kill: 0.20, max_same_dir_risk_pct: 0.015}
+meta: {enabled: false, min_prob: 0.5, folds: 5, model_path: models/meta_BTCUSDT.pkl}
+walk_forward: {train_months: 6, test_months: 2, n_trials: 30}
+live: {broker: ccxt, exchange: binanceusdm, sandbox: true, live: false, poll_seconds: 3, state_dir: state/btc, group: crypto}
+broker_symbol: BTC/USDT:USDT
