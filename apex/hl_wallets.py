@@ -18,7 +18,7 @@ from .backtest.metrics import sharpe
 from .edges import COINS
 from .factors import RISK_UNIT
 from .hl_data import ROOT, fills
-from .hl_edge import PERP_TAKER_BP, SLIP_LARGE_BP, T0, TARGET_VOL, _lines, _show, report
+from .hl_edge import balanced, PERP_TAKER_BP, SLIP_LARGE_BP, T0, TARGET_VOL, _lines, _show, report
 from .portfolio import vol_target
 
 COHORT = 100
@@ -116,8 +116,7 @@ def daily_book(signal: pd.DataFrame, P: pd.DataFrame, F: pd.DataFrame, delay: in
     hv = np.log(P).diff().rolling(24 * 30, min_periods=24 * 5).std()
     dv = hv * math.sqrt(24)
     at = signal.shift(1)                                # the hour before, as registered
-    rk = (sign * at).where(at.abs() > 0).rank(axis=1, pct=True)
-    w = ((rk > 2 / 3).astype(float) - (rk <= 1 / 3).astype(float)) / dv
+    w = balanced((sign * at).where(at.abs() > 0)) / dv
     w = w.replace([np.inf, -np.inf], 0.0).fillna(0.0)
     w = w.div((w.abs() * dv).sum(axis=1).replace(0, np.nan), axis=0) * RISK_UNIT
     w = w.where(pd.Series(P.index.hour == 0, index=P.index), np.nan).ffill().fillna(0.0).shift(24 * delay).fillna(0.0)

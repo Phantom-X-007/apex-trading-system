@@ -32,6 +32,7 @@ FLOOR_HOURLY = 0.0000125
 HOLDOUT_START = "2025-07-01"
 BULK_END = "2026-04-03"
 TARGET_VOL = 0.10
+MIN_NAMES = 15                           # fewer coins than this cannot form two meaningful thirds
 HLP = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
 T0 = pd.Timestamp("2026-04-15")
 
@@ -180,14 +181,30 @@ def signals(d: Dict[str, pd.DataFrame]) -> Dict[str, Tuple[pd.DataFrame, str]]:
             "venue_spread": (-(f7 - b7), "weekly"), "native_carry": (-f7, "weekly")}
 
 
+def balanced(s: pd.DataFrame, min_names: int = MIN_NAMES) -> pd.DataFrame:
+    """Top third long, bottom third short, the same number on each side, flat if too few coins to form thirds.
+    Percentile cut-offs give 17 longs and 16 shorts at 50 coins and one long and no short at 2, which is a hidden net long."""
+    n = s.notna().sum(axis=1)
+    k = (n // 3).where(n >= min_names, 0)
+    up, down = s.rank(axis=1, ascending=False, method="first"), s.rank(axis=1, ascending=True, method="first")
+    return (up.le(k, axis=0).astype(float) - down.le(k, axis=0).astype(float)).where(s.notna(), 0.0)
+
+
+def placebo(d: Dict[str, pd.DataFrame], freq: str = "weekly", top: int = 50, n: int = 30, seed: int = 37, end=None) -> Tuple[float, float, float]:
+    """Sharpe of random signals through the same book: mean, sd, and the best. The mean must sit at or below zero."""
+    rng, out = np.random.default_rng(seed), []
+    for _ in range(n):
+        s = pd.DataFrame(rng.standard_normal(d["P"].shape), index=d["P"].index, columns=d["P"].columns)
+        out.append(sharpe(_book(s, freq, d, end=end, top=top)[0], 365))
+    return float(np.mean(out)), float(np.std(out)), float(np.max(out))
+
+
 def xs_book(sig: pd.DataFrame, freq: str, d: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, top: int = 50) -> Tuple[pd.Series, int]:
     P, V, F = d["P"], d["V"], d["F"]
     elig, large = universe(V, top)
     R = P.pct_change(fill_method=None)
     dvol = np.log(P).diff().rolling(30, min_periods=10).std()
-    s = sig.where(elig)
-    rk = s.rank(axis=1, pct=True)
-    w = ((rk > 2 / 3).astype(float) - (rk <= 1 / 3).astype(float)).where(s.notna(), 0.0) / dvol
+    w = balanced(sig.where(elig)) / dvol
     w = w.replace([np.inf, -np.inf], 0.0).fillna(0.0)
     w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0) * RISK_UNIT
     if freq == "weekly":
@@ -244,6 +261,7 @@ def run_native(open_holdout: Optional[str] = None) -> None:
     sig = signals(d)
     dev_end = pd.Timestamp(HOLDOUT_START) - pd.Timedelta(days=1)
     print("Development to", dev_end.date(), "at", f"{TARGET_VOL:.0%} vol, costs included")
+    print("  random signals: mean, sd, best Sharpe, daily", [round(x, 2) for x in placebo(d, "daily", end=dev_end)], "weekly", [round(x, 2) for x in placebo(d, "weekly", end=dev_end)])
     for name, (s, freq) in sig.items():
         r, n = _book(s, freq, d, end=dev_end)
         _show(name, report(r, n))
