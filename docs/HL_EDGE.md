@@ -91,3 +91,16 @@ The first run of cluster 38 showed `venue_spread` at Sharpe 1.31. Checking it fo
 - The Binance side used `data/funding`, a fixed list of 30 surviving coins. It now uses `data/universe`, which has 900 Binance perps including delisted ones. That file was named wrongly in the table above.
 
 Also, `sum_funding` in the bulk files is an annualised rate, found before any test ran. It is divided by 365.
+
+### Cluster 38 development result: no signal passes, holdout stays locked
+
+Corrected run, net, 10 % vol: `venue_spread` 0.60, `native_carry` 0.29, `hlp_follow` 0.12, `hlp_fade` -0.85, `attention_fade` -1.71. The bar to open the holdout was 0.75. The faulty 30-coin run's 1.31 was largely survivorship.
+
+### Cluster 41: two follow-ups, registered after seeing cluster 38
+
+Chosen because of cluster 38's results, so development is contaminated and only the locked holdout can judge them. Firm-wide trial count becomes 41. Both must still show Sharpe > 0.75 on development to open it, and the holdout is opened once for both, or not at all if neither qualifies.
+
+- `venue_spread_liquid`: `venue_spread` with the universe cut to the 20 largest perps by trailing 30-day volume on each date.
+- `hlp_slow`: `hlp_follow` with a 7-day mean position, rebalanced on Mondays.
+
+No other variant of either signal will be tried.

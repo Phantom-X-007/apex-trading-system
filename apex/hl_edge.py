@@ -22,7 +22,7 @@ from .factors import BOOK_VAR_SR, RISK_UNIT
 from .hl_data import CARRY, ROOT
 from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, vol_target
 
-FIRM_TRIALS = 40
+FIRM_TRIALS = 41
 PERP_TAKER_BP = 4.5
 SPOT_TAKER_BP = 7.0
 SPOT_SLIP_BP = 2.0
@@ -180,9 +180,9 @@ def signals(d: Dict[str, pd.DataFrame]) -> Dict[str, Tuple[pd.DataFrame, str]]:
             "venue_spread": (-(f7 - b7), "weekly"), "native_carry": (-f7, "weekly")}
 
 
-def xs_book(sig: pd.DataFrame, freq: str, d: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
+def xs_book(sig: pd.DataFrame, freq: str, d: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, top: int = 50) -> Tuple[pd.Series, int]:
     P, V, F = d["P"], d["V"], d["F"]
-    elig, large = universe(V)
+    elig, large = universe(V, top)
     R = P.pct_change(fill_method=None)
     dvol = np.log(P).diff().rolling(30, min_periods=10).std()
     s = sig.where(elig)
@@ -206,10 +206,37 @@ def xs_book(sig: pd.DataFrame, freq: str, d: Dict[str, pd.DataFrame], delay: int
     return net[start:], trades
 
 
-def _book(sig, freq, d, delay=0, cost_mult=1.0, start=None, end=None) -> Tuple[pd.Series, int]:
-    raw, n = xs_book(sig, freq, d, delay, cost_mult)
+def _book(sig, freq, d, delay=0, cost_mult=1.0, start=None, end=None, top=50) -> Tuple[pd.Series, int]:
+    raw, n = xs_book(sig, freq, d, delay, cost_mult, top)
     r = vol_target(raw, TARGET_VOL, 365)
     return r[start:end], n
+
+
+def followups(d: Dict[str, pd.DataFrame]) -> Dict[str, Tuple[pd.DataFrame, str, int]]:
+    """Cluster 41: registered after seeing cluster 38."""
+    P, V, F, H = d["P"], d["V"], d["F"], d["H"]
+    adv = V.rolling(30, min_periods=10).mean()
+    b7 = binance_funding(list(P.columns), P.index).rolling(7, min_periods=5).sum().reindex(columns=P.columns)
+    return {"venue_spread_liquid": (-(F.rolling(7, min_periods=5).sum() - b7), "weekly", 20),
+            "hlp_slow": (H.rolling(7, min_periods=5).mean() / adv, "weekly", 50)}
+
+
+def run_followups(open_holdout: bool = False) -> None:
+    d = load_native()
+    dev_end = pd.Timestamp(HOLDOUT_START) - pd.Timedelta(days=1)
+    for name, (s, freq, top) in followups(d).items():
+        r, n = _book(s, freq, d, end=dev_end, top=top)
+        _show(name + " dev", report(r, n))
+        late, _ = _book(s, freq, d, delay=1, end=dev_end, top=top)
+        dbl, _ = _book(s, freq, d, cost_mult=2.0, end=dev_end, top=top)
+        print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f}   double cost SR {sharpe(dbl, 365):5.2f}   by year "
+              + ", ".join(f"{y}: {sharpe(g, 365):.2f}" for y, g in r.groupby(r.index.year)), flush=True)
+        if open_holdout:
+            h, nh = _book(s, freq, d, start=HOLDOUT_START, end=BULK_END, top=top)
+            _show(name + " HOLDOUT", report(h, nh))
+            late, _ = _book(s, freq, d, delay=1, start=HOLDOUT_START, end=BULK_END, top=top)
+            dbl, _ = _book(s, freq, d, cost_mult=2.0, start=HOLDOUT_START, end=BULK_END, top=top)
+            print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f}   double cost SR {sharpe(dbl, 365):5.2f}", flush=True)
 
 
 def run_native(open_holdout: Optional[str] = None) -> None:
@@ -316,13 +343,15 @@ def run_vaults() -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
-    a.add_argument("what", choices=["carry", "native", "vaults", "wallets"])
+    a.add_argument("what", choices=["carry", "native", "followups", "vaults", "wallets"])
     a.add_argument("--open-holdout", default=None)
     x = a.parse_args()
     if x.what == "carry":
         run_carry()
     elif x.what == "native":
         run_native(x.open_holdout)
+    elif x.what == "followups":
+        run_followups(x.open_holdout == "both")
     elif x.what == "vaults":
         run_vaults()
     else:
