@@ -124,7 +124,9 @@ def carry_weights(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame) -> pd.
     w = (balanced(signal.where(elig)) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
     w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0) * RISK_UNIT
     w = w.where(pd.Series(w.index.dayofweek == 0, index=w.index), np.nan).ffill().fillna(0.0)
-    return w.where(P.shift(-1).notna(), 0.0)
+    still_trades = P.shift(-1).notna()                 # a coin with no next price has been delisted: flat at its last close
+    still_trades.iloc[-1] = True                       # the newest day has no next price for anyone yet
+    return w.where(still_trades, 0.0)
 
 
 def carry_score(w: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFrame, start: pd.Timestamp = START) -> pd.DataFrame:

@@ -170,6 +170,20 @@ def test_score_charges_funding_and_starts_on_time():
     assert s["net"].iloc[0] == pytest.approx(s["gross"].iloc[0] - s["fund"].iloc[0] - s["cost"].iloc[0])
 
 
+def test_newest_day_keeps_its_positions_but_a_delisted_coin_goes_flat():
+    """Flattening on 'no next price' also caught the newest day for every coin: no positions shown and a phantom exit cost."""
+    i = pd.date_range("2026-08-03", periods=60, freq="D")
+    rng = np.random.default_rng(5)
+    cols = [f"C{k}" for k in range(18)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.02, (60, 18)), axis=0)), index=i, columns=cols)
+    V = pd.DataFrame(1e8, index=i, columns=cols)
+    sig = pd.DataFrame(rng.normal(size=(60, 18)), index=i, columns=cols)
+    P.iloc[50:, 0] = np.nan
+    w = hl_shadow.carry_weights(sig, P, V)
+    assert (w.iloc[-1] != 0).sum() >= 6
+    assert (w.iloc[50:, 0] == 0).all()
+
+
 @pytest.mark.parametrize("module", ["apex/fund/hl_shadow.py", "apex/hl_edge.py", "apex/hl_wallets.py", "apex/hl_data.py"])
 def test_research_modules_cannot_place_orders(module):
     src = Path(module).read_text(encoding="utf-8")
