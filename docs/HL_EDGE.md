@@ -104,3 +104,23 @@ Chosen because of cluster 38's results, so development is contaminated and only 
 - `hlp_slow`: `hlp_follow` with a 7-day mean position, rebalanced on Mondays.
 
 No other variant of either signal will be tried.
+
+## 4. Fault found by a random-signal control, and results so far
+
+A random signal through the book scored Sharpe +0.68. Percentile cut-offs gave 17 longs and 16 shorts at 50 coins, and one long and no short at 2, a hidden net long in a bull market. Now each side has the same count, the book is flat under 15 coins, and every run prints the random-signal control. Random signals now score below zero, as costs should make them (weekly -0.43, daily -3.61). The crypto book's benchmark is not hurt by this: 0.78 as tested, 0.82 balanced.
+
+Cluster 38 after the fix, development: `venue_spread` 0.33, `native_carry` 0.07, `hlp_follow` -0.28, `hlp_fade` -1.41, `attention_fade` -2.18. None reaches 0.75. **Fails.**
+
+Cluster 41, one look at the holdout: `hlp_slow` 0.86 on development, **0.06 on the holdout**. Without BTC -0.62. `venue_spread_liquid` -0.57 and -2.59. **Fails.** HLP's position is not a tradable edge, and no further variant will be tried.
+
+### Cluster 42: the crypto book on this venue's own data (registered before running)
+
+`native_carry` scored 0.07 here against 0.76 for the same idea on Binance. The paper book takes its carry signal from Hyperliquid funding, so it may be running a weaker book than the one tested. Firm-wide trial count becomes 42. Same universe, costs, dates and bar as cluster 38; the holdout opens once, for the one book below that clears the bar.
+
+- `binance_carry`: rank by Binance's 7-day funding, trade and pay funding here.
+- `native_mom`: 28-day momentum skipping the last day, Mondays.
+- `native_trend`: the crypto book's trend sleeve (sign of 20, 60 and 120-day trend), daily.
+- `book_native`: risk parity of `native_carry`, `native_mom`, `native_trend`, 10 % vol. What the paper book runs today.
+- `book_hybrid`: the same with `binance_carry` in place of `native_carry`.
+
+Only the two books are candidates for the holdout, `book_hybrid` first. If neither clears 0.75 the holdout stays shut.

@@ -20,9 +20,9 @@ import pandas as pd
 from .backtest.metrics import deflated_sharpe, probabilistic_sharpe, sharpe
 from .factors import BOOK_VAR_SR, RISK_UNIT
 from .hl_data import CARRY, ROOT
-from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, vol_target
+from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, risk_parity, vol_target
 
-FIRM_TRIALS = 41
+FIRM_TRIALS = 42
 PERP_TAKER_BP = 4.5
 SPOT_TAKER_BP = 7.0
 SPOT_SLIP_BP = 2.0
@@ -256,6 +256,56 @@ def run_followups(open_holdout: bool = False) -> None:
             print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f}   double cost SR {sharpe(dbl, 365):5.2f}", flush=True)
 
 
+def trend_book(d: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0) -> pd.Series:
+    """The crypto book's trend sleeve on this venue's prices and funding."""
+    P, V, F = d["P"], d["V"], d["F"]
+    elig, large = universe(V)
+    dvol = np.log(P).diff().rolling(30, min_periods=10).std()
+    z = sum(((np.log(P) - np.log(P.shift(n))) / (dvol * np.sqrt(n))).clip(-3, 3) for n in (20, 60, 120)) / 3
+    w = (np.sign(z) / dvol).where(elig & z.notna(), 0.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * RISK_UNIT
+    w = w.shift(delay).fillna(0.0).where(P.shift(-1).notna(), 0.0)
+    held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
+    bp = pd.DataFrame(np.where(large.reindex_like(w).fillna(False), SLIP_LARGE_BP, SLIP_SMALL_BP), index=w.index, columns=w.columns) + PERP_TAKER_BP
+    net = (held * P.pct_change(fill_method=None).fillna(0.0)).sum(axis=1) - (held * F.fillna(0.0)).sum(axis=1) - (change * bp * 1e-4 * cost_mult).sum(axis=1)
+    return net[(held.abs().sum(axis=1) > 0).idxmax():]
+
+
+def run_crypto_here(open_holdout: bool = False) -> None:
+    """Cluster 42."""
+    d = load_native()
+    P, F = d["P"], d["F"]
+    b7 = binance_funding(list(P.columns), P.index).rolling(7, min_periods=5).sum().reindex(columns=P.columns)
+    mom = np.log(P.shift(1)) - np.log(P.shift(28))
+    signals_ = {"native_carry": -F.rolling(7, min_periods=5).sum(), "binance_carry": -b7, "native_mom": mom}
+    dev_end = pd.Timestamp(HOLDOUT_START) - pd.Timedelta(days=1)
+
+    def parts(delay=0, mult=1.0):
+        out = {k: xs_book(v, "weekly", d, delay, mult)[0] for k, v in signals_.items()}
+        out["native_trend"] = trend_book(d, delay, mult)
+        return out
+
+    def combo(p, names):
+        R = pd.concat({k: p[k] for k in names}, axis=1).sort_index()
+        return vol_target((risk_parity(R) * R.fillna(0.0)).sum(axis=1), TARGET_VOL, 365)
+
+    base, late, dbl = parts(), parts(1), parts(0, 2.0)
+    books = {"book_native": ["native_carry", "native_mom", "native_trend"], "book_hybrid": ["binance_carry", "native_mom", "native_trend"]}
+    for k, r in base.items():
+        x = vol_target(r, TARGET_VOL, 365)[:dev_end]
+        _show(k, report(x, 1000))
+        print(f"{'':26s} one day late SR {sharpe(vol_target(late[k], TARGET_VOL, 365)[:dev_end], 365):5.2f}   double cost SR {sharpe(vol_target(dbl[k], TARGET_VOL, 365)[:dev_end], 365):5.2f}", flush=True)
+    for k, names in books.items():
+        x = combo(base, names)
+        _show(k + " dev", report(x[:dev_end], 1000))
+        print(f"{'':26s} one day late SR {sharpe(combo(late, names)[:dev_end], 365):5.2f}   double cost SR {sharpe(combo(dbl, names)[:dev_end], 365):5.2f}   by year "
+              + ", ".join(f"{y}: {sharpe(g, 365):.2f}" for y, g in x[:dev_end].groupby(x[:dev_end].index.year)), flush=True)
+        if open_holdout == k:
+            h = x[HOLDOUT_START:BULK_END]
+            _show(k + " HOLDOUT", report(h, 1000))
+            print(f"{'':26s} one day late SR {sharpe(combo(late, names)[HOLDOUT_START:BULK_END], 365):5.2f}   double cost SR {sharpe(combo(dbl, names)[HOLDOUT_START:BULK_END], 365):5.2f}", flush=True)
+
+
 def run_native(open_holdout: Optional[str] = None) -> None:
     d = load_native()
     sig = signals(d)
@@ -361,7 +411,7 @@ def run_vaults() -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
-    a.add_argument("what", choices=["carry", "native", "followups", "vaults", "wallets"])
+    a.add_argument("what", choices=["carry", "native", "followups", "crypto", "vaults", "wallets"])
     a.add_argument("--open-holdout", default=None)
     x = a.parse_args()
     if x.what == "carry":
@@ -370,6 +420,8 @@ if __name__ == "__main__":
         run_native(x.open_holdout)
     elif x.what == "followups":
         run_followups(x.open_holdout == "both")
+    elif x.what == "crypto":
+        run_crypto_here(x.open_holdout)
     elif x.what == "vaults":
         run_vaults()
     else:
