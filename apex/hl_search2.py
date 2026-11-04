@@ -167,6 +167,9 @@ ROT_TOP = 5
 ROT_MIN_SPOT = 200_000.0
 ROT_CAPITAL = 1.5
 ROT_DIR = ROOT / "carry"
+RESIZE_STEP = 0.25
+LIQ_RISE = 0.45
+LIQ_LOSS = 0.05
 
 
 def fetch_pairs() -> None:
@@ -186,16 +189,17 @@ def fetch_pairs() -> None:
         print("fetched", perp, flush=True)
 
 
-def load_pairs() -> Dict[str, pd.DataFrame]:
+def load_pairs(quiet: bool = False) -> Dict[str, pd.DataFrame]:
     out = {}
     for perp, t in PAIRS.items():
         sp = pd.read_parquet(ROT_DIR / f"{t}_spot.parquet")
-        usd = sp["c"] * sp["v"]
-        d = pd.DataFrame({"spot": sp["c"], "usd": usd, "perp": pd.read_parquet(ROT_DIR / f"{perp}_perp.parquet")["c"]}).dropna()
+        pp = pd.read_parquet(ROT_DIR / f"{perp}_perp.parquet")
+        d = pd.DataFrame({"spot": sp["c"], "usd": sp["c"] * sp["v"], "perp": pp["c"], "h": pp["h"], "l": pp["l"]}).dropna()
         d = d[d.index >= (d["usd"] >= 100_000).idxmax()]
         d.attrs["funding"] = pd.read_parquet(ROT_DIR / f"{perp}_funding.parquet")["rate"]
         gap = np.log(d["spot"] / d["perp"]).abs().median()
-        print(f"  {perp:9s} {t:7s} from {d.index[0].date()} median price gap {gap:.3%}, spot ${d['usd'].tail(30).mean():,.0f}/day", flush=True)
+        if not quiet:
+            print(f"  {perp:9s} {t:7s} from {d.index[0].date()} median price gap {gap:.3%}, spot ${d['usd'].tail(30).mean():,.0f}/day", flush=True)
         if gap < 0.03:                              # a wider median gap is not the same token
             out[perp] = d
     return out
@@ -215,7 +219,40 @@ def rotation_positions(score: pd.DataFrame, elig: pd.DataFrame, enter: float = R
     return pos
 
 
-def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0) -> Tuple[pd.Series, int, pd.DataFrame]:
+def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.Series, leg_bp: float, liq_loss: float = LIQ_LOSS) -> Tuple[pd.Series, int, int]:
+    """Fraction of capital charged per day for keeping the short's margin. See 'Margin model' in docs/HL_EDGE.md.
+    `held` is the capital weight carried through each day. Returns the charges, resizes and liquidations."""
+    out = pd.Series(0.0, index=held.index)
+    leg = leg_bp * 1e-4
+    ref, prev, resizes, liqs = None, np.nan, 0, 0
+    for t, w in held.items():
+        c, h, l = close.get(t, np.nan), high.get(t, np.nan), low.get(t, np.nan)
+        if w <= 0 or np.isnan(c):
+            ref = None
+        else:
+            if ref is None:
+                ref = prev if not np.isnan(prev) else c
+            h = c if np.isnan(h) else h
+            l = c if np.isnan(l) else l
+            if h >= ref * (1 + LIQ_RISE):
+                out[t] += w * (liq_loss + leg)
+                liqs += 1
+                ref = c
+            else:
+                while h >= ref * (1 + RESIZE_STEP):
+                    out[t] += w * RESIZE_STEP * leg
+                    resizes += 1
+                    ref *= 1 + RESIZE_STEP
+                while l <= ref / (1 + RESIZE_STEP):
+                    out[t] += w * RESIZE_STEP * leg
+                    resizes += 1
+                    ref /= 1 + RESIZE_STEP
+        if not np.isnan(c):
+            prev = c
+    return out, resizes, liqs
+
+
+def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, margin: bool = False, liq_loss: float = LIQ_LOSS) -> Tuple[pd.Series, int, pd.DataFrame]:
     idx = pd.DatetimeIndex(sorted(set().union(*[d.index for d in data.values()])))
     def panel(col: str) -> pd.DataFrame:                    # by column, as frames carrying a Series in attrs cannot be concatenated
         return pd.DataFrame({c: d[col].reindex(idx).values for c, d in data.items()}, index=idx)
@@ -237,6 +274,12 @@ def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: floa
     net = (held * (hedged + F)).sum(axis=1) - (change * leg * 1e-4 * cost_mult).sum(axis=1)
     start = (held.abs().sum(axis=1) > 0).idxmax()
     detail = pd.DataFrame({"days_in": (held > 0).sum(), "funding": (held * F).sum(), "basis": (held * hedged).sum(), "worst_day": (held * hedged).min(), "changes": (change > 0).sum()})
+    if margin:
+        H, L = panel("h"), panel("l")
+        for c in S.columns:
+            ch, rs, lq = margin_charges(held[c], Q[c], H[c], L[c], leg[c] * cost_mult, liq_loss)
+            net = net - ch
+            detail.loc[c, "margin"], detail.loc[c, "resizes"], detail.loc[c, "liquidations"] = ch.sum(), rs, lq
     return net[start:], int((change > 0).sum().sum()), detail
 
 
@@ -251,6 +294,12 @@ def run_rotation() -> None:
           f"trailing 12m {(1 + r.iloc[-365:]).prod() - 1:.2%}, trailing 6m {(1 + r.iloc[-182:]).prod() - 1:.2%}", flush=True)
     print("  by year:", {str(y): round(float((1 + g).prod() - 1), 4) for y, g in r.groupby(r.index.year)})
     print(det[det["days_in"] > 0].sort_values("funding", ascending=False).round(4).to_string())
+    for loss in (LIQ_LOSS, 0.15):
+        m, nm, dm = rotation_book(data, margin=True, liq_loss=loss)
+        _show(f"with margin, liq {loss:.0%}", report(m, nm))
+        print(f"{'':26s} worst day {m.min():.2%}, trailing 12m {(1 + m.iloc[-365:]).prod() - 1:.2%}, 6m {(1 + m.iloc[-182:]).prod() - 1:.2%}; resizes {int(dm['resizes'].sum())}, liquidations {int(dm['liquidations'].sum())}, "
+              f"margin cost {dm['margin'].sum():.2%} of capital in all", flush=True)
+    print(dm[dm["liquidations"] > 0][["days_in", "resizes", "liquidations", "margin"]].round(4).to_string())
     core, nc, _ = carry_book(load_carry(100_000.0))
     core = core.reindex(r.index).fillna(0.0)
     _show("five fixed, same dates", report(core, nc))

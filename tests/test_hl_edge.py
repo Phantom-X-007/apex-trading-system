@@ -8,7 +8,7 @@ import pytest
 
 from apex.fund import hl_shadow
 from apex.hl_edge import balanced, carry_book, carry_positions, load_carry, twr, universe
-from apex.hl_search2 import rotation_positions, spread_positions
+from apex.hl_search2 import margin_charges, rotation_positions, spread_positions
 from apex.hl_wallets import positions
 
 IDX = pd.date_range("2026-01-01", periods=120, freq="D")
@@ -230,6 +230,38 @@ def test_rotation_takes_the_highest_payers_and_respects_eligibility():
 def test_rotation_holds_until_below_the_exit_level():
     s, ok = _frames([[0.2], [0.1], [0.04], [0.1]])
     assert rotation_positions(s, ok)["A"].tolist() == [1.0, 1.0, 0.0, 0.0]
+
+
+def _margin(closes, highs=None, lows=None, w=0.1):
+    i = pd.date_range("2026-01-01", periods=len(closes), freq="D")
+    c = pd.Series(closes, index=i, dtype=float)
+    return margin_charges(pd.Series(w, index=i), c, pd.Series(highs if highs else closes, index=i, dtype=float), pd.Series(lows if lows else closes, index=i, dtype=float), 20.0)
+
+
+def test_margin_costs_nothing_in_a_quiet_market():
+    ch, rs, lq = _margin([100.0, 101.0, 99.0])
+    assert ch.sum() == 0 and rs == 0 and lq == 0
+
+
+def test_margin_resizes_at_each_quarter_move():
+    ch, rs, lq = _margin([100.0, 130.0])
+    assert rs == 1 and lq == 0
+    assert ch.iloc[1] == pytest.approx(0.1 * 0.25 * 20e-4)
+
+
+def test_margin_is_liquidated_by_a_big_day_and_charged_the_loss():
+    """PURR rose 113 % in a day while held: a 2x short does not survive that, and the first version of the test charged nothing."""
+    ch, rs, lq = _margin([100.0, 150.0, 150.0], highs=[100.0, 213.0, 150.0])
+    assert lq == 1 and rs == 0
+    assert ch.iloc[1] == pytest.approx(0.1 * (0.05 + 20e-4))
+    assert ch.iloc[2] == 0.0
+
+
+def test_margin_ignores_days_not_held():
+    i = pd.date_range("2026-01-01", periods=2, freq="D")
+    c = pd.Series([100.0, 300.0], index=i)
+    ch, rs, lq = margin_charges(pd.Series(0.0, index=i), c, c, c, 20.0)
+    assert ch.sum() == 0 and rs == 0 and lq == 0
 
 
 @pytest.mark.parametrize("module", ["apex/fund/hl_shadow.py", "apex/hl_edge.py", "apex/hl_wallets.py", "apex/hl_data.py", "apex/hl_search2.py"])

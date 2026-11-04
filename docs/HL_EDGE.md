@@ -254,3 +254,13 @@ Attack on it, nothing fed back into the rules. PURR is 40.5 % of funding. Withou
 ### Forward scoring for `carry_rotation` (registered before its first forward day)
 
 In `apex/fund/hl_shadow.py` from 2026-11-05, no capital, margin model included. CANDIDATE after 12 weeks with annualised net return of at least 4 %, a cash-like hurdle, and no book day worse than -1 %. FAILED if any book day is worse than -1 %, or the 12-week hurdle is missed. It also needs 32 more position changes to reach the 100-trade gate. CANDIDATE changes nothing by itself.
+
+### Cluster 49 with the margin model: `carry_rotation` fails
+
+Liquidation loss 5 % (registered): Sharpe 0.91, CAGR 2.4 %, DD 3.1 %, worst day -0.97 %, trailing 12 months +4.77 %, PSR 0.88, DSR 0.34. Loss 15 %: Sharpe -1.36, CAGR -7.9 %, DD 17.3 %, worst day -2.30 %. 218 resizes, 15 liquidations: PURR 13, PUMP 1, FARTCOIN 1. The first run's 9.2 % was mostly the absence of this charge, and the answer hangs on an assumed number that hourly data before April 2026 cannot measure. The forward entry above is withdrawn as written and replaced by cluster 50.
+
+### Cluster 50: carry rotation that refuses violent coins (registered 2026-11-04, before running)
+
+Same rules as cluster 49 plus one: a pair is eligible only if its largest one-day rise (high over the prior close) in the trailing 90 days is under 20 %, known at the close, and it has 90 days of history. A 45 % day is then far outside what the coin has recently done, though nothing prevents it.
+
+Also apply the margin model to `floor_carry` and `hype_carry`, which have not been charged for it. Firm-wide trial count goes to 50. These dates have been seen, so **this cannot pass as a backtest result. Only the forward run can confirm it.** Forward rule as registered for cluster 49, charged at 5 %, replacing `carry_rotation`.
