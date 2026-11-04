@@ -209,3 +209,28 @@ Through cluster 38's balanced book at 10 % vol, with random-signal control.
 `young_short`, Monday, same book: long the oldest third by days since first volume here, short the youngest third. Ties broken by 30-day volume, so column order cannot decide them. Expects heavily marketed new coins to decay, with funding paid included.
 
 The wallet test (cluster 39) runs as registered when its download finishes.
+
+### Clusters 46 to 48 results: nothing survives the holdout
+
+The bulk funding file matches the hourly API record exactly over the overlap (78 coins, 10 days), so cluster 46's precondition holds, on a short overlap.
+
+| Signal | Development Sharpe | One day late | Double cost | Holdout Sharpe | Verdict |
+|---|---|---|---|---|---|
+| `venue_gap` | 4.69 | 3.95 | 0.32 | -1.69 (late -3.44, double cost -7.77) | fails |
+| `young_short` | 1.90 | 1.77 | 1.84 | -0.69 (late -0.83, double cost -0.75) | fails |
+| `oi_growth_fade` | 0.45 | 0.14 | -0.01 | not opened | fails development |
+| `liq_reversal` | -3.34 | -4.03 | -6.33 | not opened | fails development |
+
+`venue_gap` by development year: 2023 18.32 (+7.7 %), 2024 6.89 (+12.1 %), first half of 2025 -2.09 (-2.6 %). So the gap was large and has been closing. On the holdout it earned 6.0 %/yr of funding and 1.7 %/yr of price gap, on a mean of 3.5 open pairs, against 9.6 %/yr of cost. The gap still exists, and taker costs take more than all of it.
+
+### Cluster 49: carry rotation across every hedgeable pair (registered 2026-11-04, before downloading the data)
+
+Floor carry holds five fixed coins. Any coin with both a spot market and a perp on Hyperliquid can do the same trade on one venue, and alts may pay more.
+
+- Pairs: BTC, ETH, SOL, HYPE, ZEC, PUMP, PURR, ENA, MON, XPL, FARTCOIN, PENGU, SEI, XMR, each using its most traded spot token today. That list is who is listed today, so it has survivor bias. A pair enters only after 30 days of spot history.
+- Eligible daily: trailing 30-day spot volume of at least $200k a day, computed from spot candles, known at the close.
+- `carry_rotation`: up to 5 pairs with the highest trailing 7-day funding. Enter at 15 %/yr or more, leave under 5 %/yr or on losing eligibility. 20 % of the book each, 1.5x capital per notional as in cluster 37, idle capital earns nothing.
+- `hype_carry`: HYPE alone, cluster 44's entry and exit rules. No bridge risk, the only pair that has none.
+- Cost per side: perp 4.5 bp plus 2 bp slippage (6 bp outside the 10 largest), spot 7 bp plus 2 bp slippage (10 bp outside BTC, ETH, SOL, HYPE, ZEC). Both legs in and out.
+- Whole record from each pair's first eligible day, as history is too short to split. Firm-wide trial count goes to 49. Reported against cluster 44's five fixed coins over the same dates, plus trailing 12 months, one-day-late, and double cost.
+- Passing means forward scoring only. A Sharpe here mostly reflects low measured volatility, so the deciding numbers are return on capital, the worst day, and the trailing 12 months.

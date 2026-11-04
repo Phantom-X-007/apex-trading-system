@@ -1,0 +1,171 @@
+"""Trial clusters 46-48. Rules are in docs/HL_EDGE.md section 6, committed before any of this ran.
+
+python -m apex.hl_search2 check      compares the bulk funding file with the hourly record; cluster 46 is void if they disagree
+python -m apex.hl_search2 spread     cluster 46, development
+python -m apex.hl_search2 flows      clusters 47 and 48, development
+Add --open-holdout NAME to open the locked period, once, for what passed.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+from pathlib import Path
+from typing import Dict, Tuple
+
+import numpy as np
+import pandas as pd
+
+from .backtest.metrics import sharpe
+from .hl_data import ROOT
+from .hl_edge import BULK_END, HOLDOUT_START, PERP_TAKER_BP, SLIP_LARGE_BP, SLIP_SMALL_BP, _book, _pivot, _show, load_native, placebo, report, universe
+
+ENTER = 0.30
+LEAVE = 0.10
+MAX_PAIRS = 10
+PAIR_WEIGHT = 0.10
+OTHER_TAKER_BP = 5.0
+MAX_PRICE_GAP = 0.02
+DEV_END = pd.Timestamp(HOLDOUT_START) - pd.Timedelta(days=1)
+
+
+def binance_name(c: str) -> str:
+    return f"1000{c[1:]}USDT" if c.startswith("k") else f"{c}USDT"
+
+
+def other_venue(coins, idx, cache: str = "data/universe") -> Tuple[pd.DataFrame, pd.DataFrame]:
+    P, F = {}, {}
+    for c in coins:
+        p = Path(cache) / f"{binance_name(c)}.parquet"
+        if p.exists():
+            x = pd.read_parquet(p)
+            P[c], F[c] = x["close"], x["funding"]
+    return pd.concat(P, axis=1).reindex(idx), pd.concat(F, axis=1).reindex(idx)
+
+
+def spread_positions(gap: pd.DataFrame, eligible: pd.DataFrame, enter: float = ENTER, leave: float = LEAVE, max_pairs: int = MAX_PAIRS) -> pd.DataFrame:
+    """+1 is short Hyperliquid and long the other venue. Each day uses only that day's close, and incumbents are not displaced by a larger new gap."""
+    pos = pd.DataFrame(0.0, index=gap.index, columns=gap.columns)
+    state: Dict[str, float] = {}
+    for t in gap.index:
+        g, ok = gap.loc[t], eligible.loc[t]
+        for c in list(state):
+            x = g.get(c, np.nan)
+            if not ok.get(c, False) or np.isnan(x) or abs(x) < leave or np.sign(x) != state[c]:
+                del state[c]
+        room = max_pairs - len(state)
+        if room > 0:
+            cand = g[ok & (g.abs() >= enter)].drop(labels=list(state), errors="ignore").abs().sort_values(ascending=False, kind="stable")
+            for c in cand.index[:room]:
+                state[c] = float(np.sign(g[c]))
+        for c, s in state.items():
+            pos.at[t, c] = s
+    return pos
+
+
+def spread_book(d: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, enter: float = ENTER, leave: float = LEAVE) -> Tuple[pd.Series, int, dict]:
+    P, V, F = d["P"], d["V"], d["F"]
+    Q, B = other_venue(list(P.columns), P.index)
+    Q, B = Q.reindex(columns=P.columns), B.reindex(columns=P.columns)
+    elig, large = universe(V)
+    gap = (F - B).rolling(3, min_periods=3).mean() * 365
+    pricegap = (np.log(P) - np.log(Q)).abs().rolling(30, min_periods=20).median()
+    ok = elig & (pricegap < MAX_PRICE_GAP) & P.shift(-1).notna() & Q.shift(-1).notna()
+    w = spread_positions(gap, ok, enter, leave).shift(delay).fillna(0.0) * PAIR_WEIGHT
+    held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
+    slip = pd.DataFrame(np.where(large.reindex_like(w).fillna(False), SLIP_LARGE_BP, SLIP_SMALL_BP), index=w.index, columns=w.columns)
+    cost = (change * (PERP_TAKER_BP + OTHER_TAKER_BP + 2 * slip) * 1e-4 * cost_mult).sum(axis=1)
+    fund = (held * (F - B).fillna(0.0)).sum(axis=1)
+    basis = (held * (Q.pct_change(fill_method=None) - P.pct_change(fill_method=None)).fillna(0.0)).sum(axis=1)
+    net = fund + basis - cost
+    start = (held.abs().sum(axis=1) > 0).idxmax()
+    parts = {"fund": fund[start:], "basis": basis[start:], "cost": cost[start:], "pairs": (held != 0).sum(axis=1)[start:], "by_coin": (held * (F - B).fillna(0.0)).sum().sort_values(ascending=False)}
+    return net[start:], int((change > 0).sum().sum()), parts
+
+
+def check() -> None:
+    """Cluster 46's precondition: does the bulk file agree with what the API says funding actually was?"""
+    F = _pivot("funding_rate", "sum_funding") / 365
+    rows = []
+    for p in (ROOT / "funding_recent").glob("*.parquet"):
+        if p.stem not in F.columns:
+            continue
+        r = pd.read_parquet(p)["rate"]
+        daily = r.groupby(r.index.floor("D")).agg(["sum", "count"])
+        daily = daily[daily["count"] == 24]["sum"]
+        j = pd.concat({"bulk": F[p.stem], "api": daily}, axis=1).dropna()
+        if len(j):
+            rows.append({"coin": p.stem, "days": len(j), "bulk_bp": j["bulk"].mean() * 1e4, "api_bp": j["api"].mean() * 1e4, "mean_abs_diff_bp": (j["bulk"] - j["api"]).abs().mean() * 1e4, "corr": j["bulk"].corr(j["api"])})
+    t = pd.DataFrame(rows).set_index("coin")
+    print(f"coins {len(t)}, overlap days median {t['days'].median():.0f}; daily funding, bp")
+    print(t.describe().loc[["mean", "50%", "max"]].round(3).to_string())
+    print(t.sort_values("mean_abs_diff_bp").tail(8).round(3).to_string())
+
+
+def _spread_line(label: str, r: pd.Series, n: int, parts: dict) -> None:
+    _show(label, report(r, n))
+    i = r.index
+    print(f"{'':26s} funding {parts['fund'].reindex(i).mean() * 365:6.1%}/yr, price gap {parts['basis'].reindex(i).mean() * 365:6.1%}/yr, cost {parts['cost'].reindex(i).mean() * 365:6.1%}/yr, "
+          f"pairs open mean {parts['pairs'].reindex(i).mean():.1f}, worst day {r.min():.2%}, t {r.mean() / r.std() * math.sqrt(len(r)):.2f}", flush=True)
+
+
+def run_spread(open_holdout: bool = False) -> None:
+    d = load_native()
+    r, n, parts = spread_book(d)
+    late, _, _ = spread_book(d, delay=1)
+    dbl, _, _ = spread_book(d, cost_mult=2.0)
+    x = r[:DEV_END]
+    print("Cluster 46 development to", DEV_END.date(), "(Binance as a stand-in for OKX)")
+    _spread_line("venue_gap dev", x, n, parts)
+    print(f"{'':26s} one day late SR {sharpe(late[:DEV_END], 365):5.2f} double cost SR {sharpe(dbl[:DEV_END], 365):5.2f}  by year "
+          + ", ".join(f"{y}: SR {sharpe(g, 365):.2f} {g.sum():.1%}" for y, g in x.groupby(x.index.year)), flush=True)
+    print("  largest funding earned, dev coins are not separated here:", parts["by_coin"].head(5).round(4).to_dict())
+    if open_holdout:
+        h = r[HOLDOUT_START:BULK_END]
+        print("HOLDOUT, first and only look:", HOLDOUT_START, "to", BULK_END)
+        _spread_line("venue_gap HOLDOUT", h, n, parts)
+        print(f"{'':26s} one day late SR {sharpe(late[HOLDOUT_START:BULK_END], 365):5.2f} double cost SR {sharpe(dbl[HOLDOUT_START:BULK_END], 365):5.2f}", flush=True)
+
+
+def flow_signals(d: Dict[str, pd.DataFrame]) -> Dict[str, Tuple[pd.DataFrame, str]]:
+    P, V = d["P"], d["V"]
+    adv = V.rolling(30, min_periods=10).mean()
+    L = _pivot("daily_notional_liquidated_by_coin", "daily_notional_liquidated").reindex(index=P.index, columns=P.columns).fillna(0.0)
+    O = _pivot("open_interest", "open_interest").reindex(index=P.index, columns=P.columns)
+    O = O.where(O > 0)
+    liq = -np.sign(P.pct_change(fill_method=None)) * L / adv
+    age = (V.fillna(0) > 0).cumsum().where(V.fillna(0).cumsum() > 0)
+    tie = np.log(adv.where(adv > 0)) / 1e4                       # below one day of age for any realistic volume, so only ties see it
+    return {"liq_reversal": (liq, "daily"), "oi_growth_fade": (-(O / O.shift(7) - 1), "weekly"), "young_short": (age + tie, "weekly")}
+
+
+def run_flows(open_holdout: str = None) -> None:
+    d = load_native()
+    print("Clusters 47 and 48 development to", DEV_END.date())
+    print("  random signals: mean, sd, best Sharpe, daily", [round(x, 2) for x in placebo(d, "daily", end=DEV_END)], "weekly", [round(x, 2) for x in placebo(d, "weekly", end=DEV_END)], flush=True)
+    for name, (s, freq) in flow_signals(d).items():
+        r, n = _book(s, freq, d, end=DEV_END)
+        _show(name, report(r, n))
+        late, _ = _book(s, freq, d, delay=1, end=DEV_END)
+        dbl, _ = _book(s, freq, d, cost_mult=2.0, end=DEV_END)
+        print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f}   double cost SR {sharpe(dbl, 365):5.2f}   by year "
+              + ", ".join(f"{y}: {sharpe(g, 365):.2f}" for y, g in r.groupby(r.index.year)), flush=True)
+        if open_holdout == name:
+            h, nh = _book(s, freq, d, start=HOLDOUT_START, end=BULK_END)
+            print("HOLDOUT, first and only look:", name)
+            _show(name, report(h, nh))
+            late, _ = _book(s, freq, d, delay=1, start=HOLDOUT_START, end=BULK_END)
+            dbl, _ = _book(s, freq, d, cost_mult=2.0, start=HOLDOUT_START, end=BULK_END)
+            print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f}   double cost SR {sharpe(dbl, 365):5.2f}", flush=True)
+
+
+if __name__ == "__main__":
+    a = argparse.ArgumentParser()
+    a.add_argument("what", choices=["check", "spread", "flows"])
+    a.add_argument("--open-holdout", default=None)
+    x = a.parse_args()
+    if x.what == "check":
+        check()
+    elif x.what == "spread":
+        run_spread(bool(x.open_holdout))
+    else:
+        run_flows(x.open_holdout)
