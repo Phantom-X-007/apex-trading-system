@@ -16,8 +16,8 @@ import numpy as np
 import pandas as pd
 
 from .backtest.metrics import sharpe
-from .hl_data import ROOT
-from .hl_edge import BULK_END, HOLDOUT_START, PERP_TAKER_BP, SLIP_LARGE_BP, SLIP_SMALL_BP, _book, _pivot, _show, load_native, placebo, report, universe
+from .hl_data import ROOT, _candles, _funding, post
+from .hl_edge import BULK_END, HOLDOUT_START, PERP_TAKER_BP, SLIP_LARGE_BP, SLIP_SMALL_BP, _book, _pivot, _show, carry_book, load_carry, load_native, placebo, report, universe
 
 ENTER = 0.30
 LEAVE = 0.10
@@ -158,14 +158,122 @@ def run_flows(open_holdout: str = None) -> None:
             print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f}   double cost SR {sharpe(dbl, 365):5.2f}", flush=True)
 
 
+# ------------------------------------------------------------------------------------------------ cluster 49
+PAIRS = {"BTC": "UBTC", "ETH": "UETH", "SOL": "USOL", "HYPE": "HYPE", "ZEC": "UZEC", "PUMP": "UPUMP", "PURR": "PURR", "ENA": "UENA", "MON": "UMON",
+         "XPL": "UXPL", "FARTCOIN": "UFART", "PENGU": "HPENGU", "SEI": "HSEI", "XMR": "XMR1"}
+CORE = {"BTC", "ETH", "SOL", "HYPE", "ZEC"}
+ROT_ENTER, ROT_LEAVE = 0.15, 0.05
+ROT_TOP = 5
+ROT_MIN_SPOT = 200_000.0
+ROT_CAPITAL = 1.5
+ROT_DIR = ROOT / "carry"
+
+
+def fetch_pairs() -> None:
+    spot, sctx = post({"type": "spotMetaAndAssetCtxs"})
+    tok = {t["index"]: t["name"] for t in spot["tokens"]}
+    vol = {x["coin"]: float(x.get("dayNtlVlm", 0)) for x in sctx}
+    best: Dict[str, str] = {}
+    for u in spot["universe"]:
+        if tok[u["tokens"][1]] == "USDC" and vol.get(u["name"], 0) > vol.get(best.get(tok[u["tokens"][0]], ""), -1):
+            best[tok[u["tokens"][0]]] = u["name"]
+    for perp, t in PAIRS.items():
+        if (ROT_DIR / f"{perp}_funding.parquet").exists():
+            continue
+        _candles(best[t], "1d").to_parquet(ROT_DIR / f"{t}_spot.parquet")
+        _candles(perp, "1d").to_parquet(ROT_DIR / f"{perp}_perp.parquet")
+        _funding(perp).to_parquet(ROT_DIR / f"{perp}_funding.parquet")
+        print("fetched", perp, flush=True)
+
+
+def load_pairs() -> Dict[str, pd.DataFrame]:
+    out = {}
+    for perp, t in PAIRS.items():
+        sp = pd.read_parquet(ROT_DIR / f"{t}_spot.parquet")
+        usd = sp["c"] * sp["v"]
+        d = pd.DataFrame({"spot": sp["c"], "usd": usd, "perp": pd.read_parquet(ROT_DIR / f"{perp}_perp.parquet")["c"]}).dropna()
+        d = d[d.index >= (d["usd"] >= 100_000).idxmax()]
+        d.attrs["funding"] = pd.read_parquet(ROT_DIR / f"{perp}_funding.parquet")["rate"]
+        gap = np.log(d["spot"] / d["perp"]).abs().median()
+        print(f"  {perp:9s} {t:7s} from {d.index[0].date()} median price gap {gap:.3%}, spot ${d['usd'].tail(30).mean():,.0f}/day", flush=True)
+        if gap < 0.03:                              # a wider median gap is not the same token
+            out[perp] = d
+    return out
+
+
+def rotation_positions(score: pd.DataFrame, elig: pd.DataFrame, enter: float = ROT_ENTER, leave: float = ROT_LEAVE, top: int = ROT_TOP) -> pd.DataFrame:
+    pos = pd.DataFrame(0.0, index=score.index, columns=score.columns)
+    state: set = set()
+    for t in score.index:
+        s, ok = score.loc[t], elig.loc[t]
+        state = {c for c in state if ok[c] and not np.isnan(s[c]) and s[c] >= leave}
+        if len(state) < top:
+            cand = s[ok & (s >= enter)].drop(labels=list(state), errors="ignore").sort_values(ascending=False, kind="stable")
+            state |= set(cand.index[: top - len(state)])
+        for c in state:
+            pos.at[t, c] = 1.0
+    return pos
+
+
+def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0) -> Tuple[pd.Series, int, pd.DataFrame]:
+    idx = pd.DatetimeIndex(sorted(set().union(*[d.index for d in data.values()])))
+    def panel(col: str) -> pd.DataFrame:                    # by column, as frames carrying a Series in attrs cannot be concatenated
+        return pd.DataFrame({c: d[col].reindex(idx).values for c, d in data.items()}, index=idx)
+    S, Q, U = panel("spot"), panel("perp"), panel("usd")
+    F = pd.DataFrame(0.0, index=idx, columns=S.columns)
+    score = pd.DataFrame(np.nan, index=idx, columns=S.columns)
+    for c, d in data.items():
+        h = d.attrs["funding"]
+        F[c] = h.groupby(h.index.floor("D")).sum().reindex(idx).fillna(0.0)
+        ann = (h.rolling(24 * 7, min_periods=24 * 7).mean() * 24 * 365).dropna()
+        cut = idx + pd.Timedelta(hours=23)                  # the bar labelled d closes at d + 24h; the last settled hour before it
+        score[c] = ann.reindex(cut, method="ffill").values
+    elig = (U.rolling(30, min_periods=30).mean() >= ROT_MIN_SPOT) & S.shift(-1).notna() & Q.shift(-1).notna()
+    pos = rotation_positions(score, elig).shift(delay).fillna(0.0)
+    w = pos / ROT_TOP / ROT_CAPITAL
+    held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
+    leg = pd.Series({c: PERP_TAKER_BP + (SLIP_LARGE_BP if c in CORE else SLIP_SMALL_BP) + 7.0 + (2.0 if c in CORE else 10.0) for c in S.columns})
+    hedged = (S.pct_change(fill_method=None) - Q.pct_change(fill_method=None)).fillna(0.0)
+    net = (held * (hedged + F)).sum(axis=1) - (change * leg * 1e-4 * cost_mult).sum(axis=1)
+    start = (held.abs().sum(axis=1) > 0).idxmax()
+    detail = pd.DataFrame({"days_in": (held > 0).sum(), "funding": (held * F).sum(), "basis": (held * hedged).sum(), "worst_day": (held * hedged).min(), "changes": (change > 0).sum()})
+    return net[start:], int((change > 0).sum().sum()), detail
+
+
+def run_rotation() -> None:
+    fetch_pairs()
+    data = load_pairs()
+    r, n, det = rotation_book(data)
+    late, _, _ = rotation_book(data, delay=1)
+    dbl, _, _ = rotation_book(data, cost_mult=2.0)
+    _show("carry_rotation", report(r, n))
+    print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f} CAGR {(1 + late).prod() ** (365 / len(late)) - 1:.1%}; double cost SR {sharpe(dbl, 365):5.2f}; worst day {r.min():.2%}; "
+          f"trailing 12m {(1 + r.iloc[-365:]).prod() - 1:.2%}, trailing 6m {(1 + r.iloc[-182:]).prod() - 1:.2%}", flush=True)
+    print("  by year:", {str(y): round(float((1 + g).prod() - 1), 4) for y, g in r.groupby(r.index.year)})
+    print(det[det["days_in"] > 0].sort_values("funding", ascending=False).round(4).to_string())
+    core, nc, _ = carry_book(load_carry(100_000.0))
+    core = core.reindex(r.index).fillna(0.0)
+    _show("five fixed, same dates", report(core, nc))
+    print(f"{'':26s} trailing 12m {(1 + core.iloc[-365:]).prod() - 1:.2%}, trailing 6m {(1 + core.iloc[-182:]).prod() - 1:.2%}")
+    print(f"  rotation minus five fixed: {(r - core).mean() * 365:.2%}/yr, t {(r - core).mean() / (r - core).std() * math.sqrt(len(r)):.2f}")
+    hy = load_carry(100_000.0)["HYPE"]
+    h, nh, per = carry_book({"HYPE": hy})
+    _show("hype_carry", report(h, nh))
+    h2, _, _ = carry_book({"HYPE": hy}, 2.0)
+    print(f"{'':26s} double cost SR {sharpe(h2, 365):5.2f}; worst day {h.min():.2%}; trailing 12m {(1 + h.iloc[-365:]).prod() - 1:.2%}, trailing 6m {(1 + h.iloc[-182:]).prod() - 1:.2%}; {per['HYPE']}")
+    print("  by year:", {str(y): round(float((1 + g).prod() - 1), 4) for y, g in h.groupby(h.index.year)})
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
-    a.add_argument("what", choices=["check", "spread", "flows"])
+    a.add_argument("what", choices=["check", "spread", "flows", "rotation"])
     a.add_argument("--open-holdout", default=None)
     x = a.parse_args()
     if x.what == "check":
         check()
     elif x.what == "spread":
         run_spread(bool(x.open_holdout))
-    else:
+    elif x.what == "flows":
         run_flows(x.open_holdout)
+    else:
+        run_rotation()

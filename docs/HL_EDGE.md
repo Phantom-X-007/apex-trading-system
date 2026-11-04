@@ -234,3 +234,23 @@ Floor carry holds five fixed coins. Any coin with both a spot market and a perp 
 - Cost per side: perp 4.5 bp plus 2 bp slippage (6 bp outside the 10 largest), spot 7 bp plus 2 bp slippage (10 bp outside BTC, ETH, SOL, HYPE, ZEC). Both legs in and out.
 - Whole record from each pair's first eligible day, as history is too short to split. Firm-wide trial count goes to 49. Reported against cluster 44's five fixed coins over the same dates, plus trailing 12 months, one-day-late, and double cost.
 - Passing means forward scoring only. A Sharpe here mostly reflects low measured volatility, so the deciding numbers are return on capital, the worst day, and the trailing 12 months.
+
+### Cluster 49 first result, and a fault in its assumptions
+
+`carry_rotation` 2024-12 to 2026-11: Sharpe 5.28, CAGR 9.2 %, max DD 0.5 %, worst day -0.29 %, DSR 1.00, 68 trades against 100 required, so it fails the trade count. One day late 8.8 %. Trailing 12 months +7.93 %, 6 months +4.55 %. Beats the five fixed coins by 4.44 %/yr (t 3.76). All 23 months positive. `hype_carry`: CAGR 12.9 %, then 15.7 % in 2025, +4.8 % in 2026 so far, trailing 12 months +6.05 %.
+
+Attack on it, nothing fed back into the rules. PURR is 40.5 % of funding. Without PURR 6.03 %. Native tokens alone, PURR and HYPE, 5.40 %, trailing 12 months 2.97 %. So most of the excess rests on bridged tokens. Cost times 5 still gives 4.45 %.
+
+**The fault:** the test charges nothing for margin. At 1.5x capital the short sits at 2x, so a rise of about 45 % loses its margin, and spot on this venue does not back the perp without portfolio margin, whose rules are unconfirmed. PURR rose 113 % in one day (2024-12-12) while held, and FARTCOIN, PUMP, PENGU, ZEC and HYPE each rose over 200 % within 30 days.
+
+**Margin model, added before seeing its effect.** The monitor runs at least hourly. Each held pair tracks a reference price from entry.
+
+- Each 25 % move from the reference, either way, resizes both legs back to the book's weight: a quarter of the notional at the full two-leg cost, and the reference moves by that step.
+- A day whose high is 45 % or more above the reference counts as a liquidation: 5 % of the pair's notional lost, plus re-entry of both legs, and the reference resets to the close.
+- Assumed numbers, not measured ones. Reported with the model at the registered 5 % and at 15 %. Forward scoring charges 5 %.
+
+**Tail not in any backtest:** a Unit bridge failure would leave a bridged spot token near zero while its short gains only on the way down. With five bridged pairs open that is up to 67 % of capital. No record of 23 good months can price that, and the worst measured day says nothing about it.
+
+### Forward scoring for `carry_rotation` (registered before its first forward day)
+
+In `apex/fund/hl_shadow.py` from 2026-11-05, no capital, margin model included. CANDIDATE after 12 weeks with annualised net return of at least 4 %, a cash-like hurdle, and no book day worse than -1 %. FAILED if any book day is worse than -1 %, or the 12-week hurdle is missed. It also needs 32 more position changes to reach the 100-trade gate. CANDIDATE changes nothing by itself.

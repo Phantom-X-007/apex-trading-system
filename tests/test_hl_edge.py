@@ -8,6 +8,7 @@ import pytest
 
 from apex.fund import hl_shadow
 from apex.hl_edge import balanced, carry_book, carry_positions, load_carry, twr, universe
+from apex.hl_search2 import rotation_positions, spread_positions
 from apex.hl_wallets import positions
 
 IDX = pd.date_range("2026-01-01", periods=120, freq="D")
@@ -184,7 +185,54 @@ def test_newest_day_keeps_its_positions_but_a_delisted_coin_goes_flat():
     assert (w.iloc[50:, 0] == 0).all()
 
 
-@pytest.mark.parametrize("module", ["apex/fund/hl_shadow.py", "apex/hl_edge.py", "apex/hl_wallets.py", "apex/hl_data.py"])
+def _frames(values, cols=("A",)):
+    i = pd.date_range("2026-01-01", periods=len(values), freq="D")
+    s = pd.DataFrame(values, index=i, columns=list(cols), dtype=float)
+    return s, pd.DataFrame(True, index=i, columns=list(cols))
+
+
+def test_gap_book_enters_holds_inside_the_band_and_leaves():
+    g, ok = _frames([[0.0], [0.4], [0.2], [0.05], [0.2]])
+    assert spread_positions(g, ok)["A"].tolist() == [0.0, 1.0, 1.0, 0.0, 0.0]
+
+
+def test_gap_book_leaves_on_a_sign_flip_and_shorts_the_other_way():
+    g, ok = _frames([[0.4], [-0.4]])
+    assert spread_positions(g, ok)["A"].tolist() == [1.0, -1.0]
+
+
+def test_gap_book_caps_pairs_and_keeps_incumbents():
+    cols = [f"C{k}" for k in range(12)]
+    first = [0.30 + 0.01 * k for k in range(12)]
+    second = list(first)
+    second[0] = 5.0                                     # a huge new gap cannot push out a pair already open
+    g, ok = _frames([first, second], cols)
+    p = spread_positions(g, ok)
+    assert (p.iloc[0] != 0).sum() == 10 and p.iloc[0]["C0"] == 0.0
+    assert p.iloc[1]["C0"] == 0.0 and (p.iloc[1] != 0).sum() == 10
+
+
+def test_gap_book_cannot_see_later_gaps():
+    g, ok = _frames([[0.0], [0.4], [0.4], [0.4]])
+    base = spread_positions(g, ok)
+    h = g.copy()
+    h.iloc[3, 0] = -9.0
+    assert spread_positions(h, ok).iloc[:3].equals(base.iloc[:3])
+
+
+def test_rotation_takes_the_highest_payers_and_respects_eligibility():
+    s, ok = _frames([[0.5, 0.2, 0.01]], ("A", "B", "C"))
+    assert rotation_positions(s, ok, top=1).iloc[0].tolist() == [1.0, 0.0, 0.0]
+    ok.loc[ok.index[0], "A"] = False
+    assert rotation_positions(s, ok, top=1).iloc[0].tolist() == [0.0, 1.0, 0.0]
+
+
+def test_rotation_holds_until_below_the_exit_level():
+    s, ok = _frames([[0.2], [0.1], [0.04], [0.1]])
+    assert rotation_positions(s, ok)["A"].tolist() == [1.0, 1.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize("module", ["apex/fund/hl_shadow.py", "apex/hl_edge.py", "apex/hl_wallets.py", "apex/hl_data.py", "apex/hl_search2.py"])
 def test_research_modules_cannot_place_orders(module):
     src = Path(module).read_text(encoding="utf-8")
     names = {n.module for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ImportFrom) and n.module}
