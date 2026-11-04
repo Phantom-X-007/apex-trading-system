@@ -35,17 +35,18 @@ def score_calls(calls: List[dict], P: pd.DataFrame, cost_bp: float = COST_BP, se
             continue
         move = float(after.iloc[0]) / float(c["mid"]) - 1
         side = 1 if c["view"] == "long" else -1
-        rows.append({"batch": c["batch"], "provider": c.get("provider"), "model": c.get("model"), "coin": c["coin"], "side": side,
+        rows.append({"batch": c["batch"], "provider": c.get("provider"), "model": c.get("model"), "role": c.get("role", ""), "coin": c["coin"], "side": side,
                      "horizon_h": c["horizon_h"], "confidence": c.get("confidence"), "net_bp": side * move * 1e4 - cost_bp,
                      "control_bp": ctrl_side * move * 1e4 - cost_bp})
     return pd.DataFrame(rows)
 
 
-def summarize(scored: pd.DataFrame) -> List[dict]:
+def summarize(scored: pd.DataFrame, by: tuple = ("provider", "model")) -> List[dict]:
     if scored.empty:
         return []
     out = []
-    for (prov, model), g in scored.groupby(["provider", "model"]):
+    for key, g in scored.groupby(list(by)):
+        prov, model = key[0], key[-1] if len(by) == 2 else ""
         b = g.groupby("batch")["net_bp"].mean()
         t = float(b.mean() / b.std(ddof=1) * math.sqrt(len(b))) if len(b) > 1 and b.std(ddof=1) > 0 else 0.0
         mean, ctrl = float(g["net_bp"].mean()), float(g["control_bp"].mean())

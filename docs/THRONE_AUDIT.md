@@ -82,6 +82,6 @@ batches, batch-level t >= 2, net of 13 bp, above a random control. EARNED change
   reached; signed orders have not been sent. 9 of the 29 coins (XRP, LINK, LTC, DOT, SEI, UNI, ENA, TRX, BCH) were not listed there on 2026-11-04 and are skipped.
 - **Always-on host:** the paper run has covered 3 of 47 hourly cycles since Nov 2. Windows logged an unexpected shutdown; the PC was down until Nov 4 11:02.
 
-- **Hourly desk task:** not installed. Run `scripts/install_desk_task.ps1` yourself to start it.
+- **Hourly task:** the fund has replaced the desk's tick; see `docs/SYSTEM.md`. Run `scripts/install_fund_task.ps1` yourself to start it.
 
 Commands: `python scripts/desk_status.py`, `python scripts/paper_status.py`, `python -m apex.throne_test`.

@@ -135,7 +135,7 @@ def run_weights_perp(name: str, W: pd.DataFrame, P: pd.DataFrame, v: Venue) -> S
     return Sleeve(name, r, trades, net=held.loc[r.index].sum(axis=1), gross=held.loc[r.index].abs().sum(axis=1))
 
 
-def trend_sleeve(P: pd.DataFrame, cls: pd.Series, v: Venue, cache: dict, risk_pct: float = 0.005, equity: float = 1_000_000.0) -> Sleeve:
+def trend_parts(P: pd.DataFrame, cls: pd.Series, v: Venue, cache: dict, risk_pct: float = 0.005, equity: float = 1_000_000.0, etf_dir: str = "data/etf", crypto_dir: str = "data") -> list:
     """trend_vt per market as `breadth_sleeves` runs it, with this venue's cost per side; carry charged on the trades' net exposure.
     Daily bars from load_panel's sources. Keyed on cost so the variants do not repeat identical runs."""
     from . import config as C
@@ -148,7 +148,7 @@ def trend_sleeve(P: pd.DataFrame, cls: pd.Series, v: Venue, cache: dict, risk_pc
     for sym in names:
         key = (sym, round(v.side_bp[sym], 6))
         if key not in cache:
-            df = load_csv(f"data/{sym}_H1.csv") if cls[sym] == "crypto" else load_csv(f"data/etf/{sym}_D1.csv")
+            df = load_csv(f"{crypto_dir}/{sym}_H1.csv") if cls[sym] == "crypto" else load_csv(f"{etf_dir}/{sym}_D1.csv")
             if cls[sym] == "crypto":
                 df = resample(df, "1D")
             ref = float(df["close"].median())
@@ -166,13 +166,42 @@ def trend_sleeve(P: pd.DataFrame, cls: pd.Series, v: Venue, cache: dict, risk_pc
         s = cache[key]
         drag = s.net.reindex(s.returns.index).fillna(0.0) * v.carry_ann[sym] / 252
         parts.append(Sleeve(sym, s.returns - drag, s.trades, net=s.net, gross=s.gross))
+    return parts
+
+
+def trend_sleeve(P: pd.DataFrame, cls: pd.Series, v: Venue, cache: dict, etf_dir: str = "data/etf") -> Sleeve:
+    parts = trend_parts(P, cls, v, cache, etf_dir=etf_dir)
     rep = combine(parts, 1, None, 252)
     return Sleeve("trend", rep["_returns"], pd.concat([s.trades for s in parts if len(s.trades)]))
 
 
-def build_book(P: pd.DataFrame, cls: pd.Series, v: Venue, cache: dict) -> list:
+def build_book(P: pd.DataFrame, cls: pd.Series, v: Venue, cache: dict, etf_dir: str = "data/etf") -> list:
     vol = np.log(P).diff().rolling(60, min_periods=30).std()
-    return [trend_sleeve(P, cls, v, cache), run_weights_perp("xs_mom", xs_mom(P, cls, vol), P, v), run_weights_perp("risk_prem", risk_prem(P, cls, vol), P, v)]
+    return [trend_sleeve(P, cls, v, cache, etf_dir), run_weights_perp("xs_mom", xs_mom(P, cls, vol), P, v), run_weights_perp("risk_prem", risk_prem(P, cls, vol), P, v)]
+
+
+def holdings(P: pd.DataFrame, cls: pd.Series, v: Venue, vol_ann: float = TARGET_VOL, etf_dir: str = "data/etf", crypto_dir: str = "data") -> pd.DataFrame:
+    """Book weight per market held into each day, on the rules `evaluate` scores. Index is the day the position earns."""
+    cache: dict = {}
+    parts = trend_parts(P, cls, v, cache, etf_dir=etf_dir, crypto_dir=crypto_dir)
+    Rt = pd.concat({s.name: s.returns for s in parts}, axis=1).sort_index()
+    wt = risk_parity(Rt)
+    idx = P.index
+    trend = pd.DataFrame({s.name: (wt[s.name] * s.net.reindex(wt.index).fillna(0.0)) for s in parts}).reindex(idx).fillna(0.0)
+    tr = (wt * Rt.fillna(0.0)).sum(axis=1)[Rt.notna().any(axis=1)]
+    vol = np.log(P).diff().rolling(60, min_periods=30).std()
+    held = {"trend": trend}
+    rets = {"trend": tr}
+    for name, fn in (("xs_mom", xs_mom), ("risk_prem", risk_prem)):
+        W = fn(P, cls, vol).reindex_like(P).fillna(0.0) * RISK_UNIT
+        held[name] = W.where(P.notna(), 0.0).shift(1).fillna(0.0)
+        rets[name] = run_weights_perp(name, fn(P, cls, vol), P, v).returns
+    R = pd.DataFrame(rets).sort_index()
+    sw = risk_parity(R)
+    rv = (sw * R.fillna(0.0)).sum(axis=1).rolling(90, min_periods=30).std().shift(1) * np.sqrt(252)
+    lev = (vol_ann / rv).clip(upper=25.0).fillna(1.0)
+    out = sum(held[k].mul(sw[k].reindex(idx).fillna(0.0), axis=0) for k in held)
+    return out.mul(lev.reindex(idx).ffill().fillna(1.0), axis=0)
 
 
 def load_universe():

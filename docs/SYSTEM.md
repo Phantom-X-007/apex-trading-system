@@ -6,12 +6,13 @@ Everything from the estate, in one system. See it all with `python -m apex.syste
 
 ```
 Public market data (Hyperliquid)
-   |-- Strategist: crypto book holdings -------------> Risk Officer --> Executioner --> paper / Hyperliquid testnet
-   |-- Shadow book: every Throne strategy, no capital, scored forward
-   |-- Analyst: Grok, no capital, scored forward
-   |-- Owner's live calls: no capital, scored forward
-Registry: capital follows evidence. Operator controls and circuit breaker sit above the desk. Every cycle goes in a hash-chained trace.
+   |-- Pods: xs_carry, xs_mom, ts_trend --> CIO (risk budgets) --> Constructor (one netted book) --> Risk Officer --> Executioner --> paper / Hyperliquid testnet
+   |-- Shadow, no capital, scored forward: macro book on real perps, Throne strategies, owner's calls
+   |-- Committee, no authority, scored forward: technical, positioning, macro and event analysts; bull and bear; coded consensus; daily memo
+Registry: capital follows evidence. Operator controls and circuit breaker sit above the fund. Every cycle goes in a hash-chained trace.
 ```
+
+The plan, research and test results are in `docs/FUND_PLAN.md`. Run one cycle with `python scripts/fund_tick.py`; see it with `python scripts/fund_status.py`.
 
 ## What came from where
 
@@ -35,7 +36,9 @@ Registry: capital follows evidence. Operator controls and circuit breaker sit ab
 5. **Layering into winners lowers Sharpe** against the same trades without layers.
 6. **Venue decides whether an edge is real.** The ETF book's Sharpe falls from 1.00 on futures to 0.22 on CFDs.
 7. **Edges decay.** Major-coin funding carry went from about +10 %/yr in 2024 to about 0 in 2026.
-8. **Test exactly what runs.** Wall-clock reads and a reward:risk gate that blocks its own trades stayed hidden until the strategies were run bar by bar.
+8. **Agents do not create edge by existing.** Published agent results are mostly short backtests that can leak what the model remembers, and live contests show LLMs over-trading into fees. Here they get narrow jobs and no authority.
+9. **A venue can list the market and still not fit the book.** Cross-asset perps exist on Hyperliquid, but thinner breadth, no yield on cash and funding took the book from Sharpe 1.00 to 0.62 (cluster 33).
+10. **Test exactly what runs.** Wall-clock reads and a reward:risk gate that blocks its own trades stayed hidden until the strategies were run bar by bar.
 
 ## Promotion rule
 
@@ -44,7 +47,8 @@ Shadow to funded needs a pre-registered forward result net of costs (shadow: 100
 ## Open
 
 - Paper run needs an always-on host: most hourly cycles have been missed.
-- Hourly desk task not installed (`scripts/install_desk_task.ps1`). Until then the desk and shadow book only run by hand.
-- `XAI_API_KEY` and testnet keys are not set, so Grok and signed testnet orders have not been run for real.
-- Untested: Throne on forex and gold, its smart exit manager, its LSTM and HFT strategies as wired there, and MiroFish.
+- Hourly fund task not installed (`scripts/install_fund_task.ps1`). Until then the fund and its shadows only run by hand.
+- Committee off until `APEX_COMMITTEE_PROVIDER` is set. No LLM call has been made for real: the Claude and Grok clients are tested against fakes only.
+- Signed testnet orders have never been sent. Execution trades at the taker price: maker-first order working and measured cost against assumed are not built.
+- Untested: Throne on forex and gold, its smart exit manager, its LSTM and HFT strategies as wired there, MiroFish, Binance traditional-market perps, copying Hyperliquid wallets.
 - 2026 one-minute holdout remains locked: nothing has passed development to earn it.

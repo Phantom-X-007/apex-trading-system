@@ -30,7 +30,7 @@ def main() -> int:
             print(f"  {name:28s} {v['trades']:5d} trades  mean net R {v['mean_r']:+.3f}  t {v['t']:+.2f}  {v['verdict']}")
     else:
         print("  no run yet: python -m apex.desk.shadow")
-    for title, script in (("PAPER BOOK", "paper_status.py"), ("AGENT DESK", "desk_status.py")):
+    for title, script in (("PAPER BOOK", "paper_status.py"), ("FUND", "fund_status.py")):
         print(f"\n{title}")
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / script)], capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
         print(r.stdout.rstrip() or r.stderr.rstrip()[-400:])

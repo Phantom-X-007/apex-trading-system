@@ -91,6 +91,15 @@ Tracking since listing: weekly correlation with the ETF is 0.95-0.99 on every ma
 
 **Adopt only if**, in both groups, Sharpe is higher and max drawdown lower than the same book with no rule, after 13 bp a round trip on the risk changes (charged as 6.5 bp per side on the gross notional moved). Otherwise the rule only logs what it would have done.
 
+### Result (2026-11-04): not adopted
+
+| Group | Sharpe, no rule -> rule | Max DD, no rule -> rule |
+|---|---|---|
+| Crypto sleeves (10 % vol, 365-day basis) | 1.27 -> 1.38 | 14.3 % -> 13.0 % |
+| Macro sleeves (6 % vol) | 0.62 -> 0.55 | 10.9 % -> 15.6 % |
+
+It needed to improve both groups and did not. It logs each cycle and takes no action. Crypto's 1.27 is on a different basis from the 0.77-1.00 quoted elsewhere (vol-targeted, 365 days), so use it only to compare with and without the rule.
+
 ## 4. The fund
 
 Code holds authority. LLMs research, argue and explain, and each is scored alone.
@@ -101,16 +110,20 @@ Code holds authority. LLMs research, argue and explain, and each is scored alone
 | **Shadow pods** (Throne strategies, others) | Code | Nothing, no capital | Forward P&L |
 | **Research analysts** (macro, event, positioning, technical) | LLM with narrow tasks and computed inputs | Nothing; log dated calls | Per-role forward score, plus scoring without that role |
 | **Bull and bear** | LLM | Nothing; argue a case against each pod | Same |
-| **CIO / allocator** | Code | Risk budget per pod; pod drawdown rules | Against equal weight |
-| **Portfolio constructor** | Code | Nets pods into one book, so offsetting trades are not paid for twice | Costs saved |
-| **Risk officer** | Code | Veto and limits: market, sub-venue, gross, liquidity, data age | Limit breaches |
-| **Execution trader** | Code | How to work orders; paper or testnet only | Cost against assumed |
+| **CIO / allocator** | Code | Risk budget per pod. The drawdown rule only logs (cluster 35) | Cluster 35 |
+| **Portfolio constructor** | Code | Nets pods into one book, so offsetting trades are not paid for twice | Gross before and after netting |
+| **Risk officer** | Code | Veto and limits: market, sub-venue, gross, liquidity, data age | Reasons logged in the trace |
+| **Execution trader** | Code | Paper or testnet orders from approved decisions. Working orders is not built | Not yet measured |
 | **Operations** | Code | Reconciliation, hash-chained trace, alarms | Coverage |
 | **Chief of staff** | LLM | Nothing; daily memo from the trace | Read by you |
 
 LLMs never time entries, set sizes or reach orders. An analyst earns a route to influence only by passing its forward test (cluster 31 rules), and that change needs your decision.
 
-## 5. Build order
+## 5. Build status (2026-11-04)
+
+Done unless marked. Execution trader: only the Executioner, trading at taker prices; working orders and measured costs are **not built**. Claude and Grok clients: tested with fakes only, **never called for real**.
+
+Original order:
 
 1. Run cluster 33 and 34. Report whichever way they fall.
 2. `apex/fund`: pods, allocator, constructor, wider risk checks, and a separate paper account marking real `xyz` and crypto prices with real funding. The running 12-week crypto paper book stays untouched.

@@ -1,0 +1,136 @@
+"""One hourly cycle of the fund, for Windows Task Scheduler (HH:06:30, after the paper book's HH:01:30).
+
+Replaces desk_tick. Runs the fund, then the shadow book, the macro shadow and the committee. Each of those is isolated: none can stop the fund.
+Venue:      APEX_DESK_VENUE = paper (default) | hl_testnet (needs HL_TESTNET_ADDRESS, HL_TESTNET_KEY)
+Committee:  APEX_COMMITTEE_PROVIDER = claude | grok | groq. Unset: off, and nothing is spent, whatever keys exist.
+Never touches state/crypto_book except to read it. Log: logs/fund_tick.log. State: state/fund/.
+"""
+import json
+import os
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+os.chdir(ROOT)
+sys.path.insert(0, str(ROOT))
+LOGS = ROOT / "logs"
+LOGS.mkdir(exist_ok=True)
+LOG = LOGS / "fund_tick.log"
+STATE = ROOT / "state" / "fund"
+STATE.mkdir(parents=True, exist_ok=True)
+LOCK = STATE / "tick.lock"
+HEALTH = STATE / "health.json"
+LOCK_STALE_S = 25 * 60
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def acquire_lock() -> bool:
+    for _ in range(2):
+        try:
+            fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {now_iso()}".encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            if time.time() - LOCK.stat().st_mtime > LOCK_STALE_S:
+                LOCK.unlink(missing_ok=True)
+                continue
+            return False
+    return False
+
+
+def write_health(ok: bool, info: dict):
+    h = json.loads(HEALTH.read_text(encoding="utf-8")) if HEALTH.exists() else {}
+    h["last_attempt"] = now_iso()
+    if ok:
+        h.update(last_ok=h["last_attempt"], consecutive_errors=0, **info)
+    else:
+        h.update(last_error=h["last_attempt"], error=info.get("error"), consecutive_errors=int(h.get("consecutive_errors", 0)) + 1)
+    tmp = HEALTH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(h, indent=2), encoding="utf-8")
+    tmp.replace(HEALTH)
+
+
+def build_fund():
+    from apex.desk.execution import HyperliquidTestnetVenue
+    from apex.fund.fund import BOOK_COST_BP, Fund, FundVenue
+    from apex.live.crypto_book import HyperliquidFeed, _post
+    choice = os.environ.get("APEX_DESK_VENUE", "paper").lower()
+    if choice == "paper":
+        venue = FundVenue(STATE, HyperliquidFeed().mids, cost_bp=BOOK_COST_BP)
+    elif choice == "hl_testnet":
+        venue = HyperliquidTestnetVenue()
+    else:
+        raise ValueError(f"unknown APEX_DESK_VENUE {choice!r}; use paper or hl_testnet")
+
+    def volumes():
+        meta, ctx = _post({"type": "metaAndAssetCtxs"})
+        return {m["name"]: float(c["dayNtlVlm"]) for m, c in zip(meta["universe"], ctx)}
+    return Fund(venue, volumes=volumes)
+
+
+def isolated(label, fn):
+    try:
+        print(label, json.dumps(fn(), default=str)[:800])
+    except Exception:
+        print(label, "failed")
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    if LOG.exists() and LOG.stat().st_size > 5_000_000:
+        LOG.replace(LOG.with_suffix(".log.1"))
+    log = open(LOG, "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = log
+    print(f"--- {now_iso()} fund tick")
+    if not acquire_lock():
+        print("another cycle is running; skipped")
+        sys.exit(0)
+    try:
+        rec = build_fund().cycle()
+        print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
+        write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
+
+        def shadow_book():
+            from apex.desk import shadow
+            return shadow.run()["last_bar"] if shadow.due() else "not_due"
+
+        def macro():
+            from apex.fund import macro_shadow
+            return macro_shadow.run() if macro_shadow.due() else "not_due"
+
+        def committee():
+            from apex.fund.committee import build, run_round
+            return run_round(build(os.environ))
+
+        def memo():
+            from apex.desk.analyst import load_cached_panel
+            from apex.fund.committee import build
+            c = build(os.environ)
+            if c.client is None:
+                return {"status": "off"}
+            macro_summary = STATE / "macro_shadow" / "summary.json"
+            book = ROOT / "state" / "crypto_book" / "health.json"
+            return c.write_memo({"fund": {k: rec[k] for k in ("equity_after", "positions_after", "funding_paid", "level", "pods", "data_age_h")},
+                                 "paper_book_health": json.loads(book.read_text(encoding="utf-8")) if book.exists() else None,
+                                 "macro_shadow": json.loads(macro_summary.read_text(encoding="utf-8")) if macro_summary.exists() else None,
+                                 "committee_scorecard": c.scorecard(load_cached_panel()[0])})
+        isolated("shadow", shadow_book)
+        isolated("macro", macro)
+        isolated("committee", committee)
+        isolated("memo", memo)
+    except Exception as e:
+        traceback.print_exc()
+        try:
+            write_health(False, {"error": repr(e)[:400]})
+        except Exception:
+            traceback.print_exc()
+        sys.exit(1)
+    finally:
+        LOCK.unlink(missing_ok=True)
