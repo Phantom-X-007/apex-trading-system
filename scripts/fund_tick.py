@@ -1,6 +1,6 @@
 """One hourly cycle of the fund, for Windows Task Scheduler (HH:06:30, after the paper book's HH:01:30).
 
-Replaces desk_tick. Runs the fund, then the shadow book, the macro shadow and the committee. Each of those is isolated: none can stop the fund.
+Replaces desk_tick. Runs the fund, then the shadow book, the macro shadow, the Hyperliquid shadow books and the committee. Each of those is isolated: none can stop the fund.
 Venue:      APEX_DESK_VENUE = paper (default) | hl_testnet (needs HL_TESTNET_ADDRESS, HL_TESTNET_KEY)
 Committee:  APEX_COMMITTEE_PROVIDER = claude | grok | groq. Unset: off, and nothing is spent, whatever keys exist.
 Never touches state/crypto_book except to read it. Log: logs/fund_tick.log. State: state/fund/.
@@ -105,6 +105,10 @@ if __name__ == "__main__":
             from apex.fund import macro_shadow
             return macro_shadow.run() if macro_shadow.due() else "not_due"
 
+        def hl_books():
+            from apex.fund import hl_shadow
+            return hl_shadow.run() if hl_shadow.due() else "not_due"
+
         def committee():
             from apex.fund.committee import build, run_round
             return run_round(build(os.environ))
@@ -123,6 +127,7 @@ if __name__ == "__main__":
                                  "committee_scorecard": c.scorecard(load_cached_panel()[0])})
         isolated("shadow", shadow_book)
         isolated("macro", macro)
+        isolated("hl_books", hl_books)
         isolated("committee", committee)
         isolated("memo", memo)
     except Exception as e:

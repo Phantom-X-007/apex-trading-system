@@ -1,0 +1,178 @@
+"""The Hyperliquid edge tests: each of these guards a fault that really happened, or a rule that must not move."""
+import ast
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from apex.fund import hl_shadow
+from apex.hl_edge import balanced, carry_book, carry_positions, load_carry, twr, universe
+from apex.hl_wallets import positions
+
+IDX = pd.date_range("2026-01-01", periods=120, freq="D")
+
+
+def test_book_has_the_same_count_each_side():
+    """Percentile cut-offs gave 17 longs and 16 shorts at 50 coins: a hidden net long, and random signals scored +0.68."""
+    for n in (15, 16, 17, 49, 50, 51):
+        s = pd.DataFrame(np.random.default_rng(n).standard_normal((5, n)))
+        b = balanced(s)
+        assert ((b > 0).sum(axis=1) == (b < 0).sum(axis=1)).all()
+        assert ((b > 0).sum(axis=1) == n // 3).all()
+
+
+def test_book_is_flat_with_too_few_coins():
+    """One long and no short at 2 coins is what made 2023 look like Sharpe 4.86."""
+    s = pd.DataFrame(np.random.default_rng(1).standard_normal((3, 14)))
+    assert (balanced(s) == 0).all().all()
+
+
+def test_book_ignores_coins_without_a_signal():
+    s = pd.DataFrame(np.random.default_rng(2).standard_normal((1, 30)))
+    s.iloc[0, :10] = np.nan
+    b = balanced(s)
+    assert (b.iloc[0, :10] == 0).all() and (b.iloc[0] > 0).sum() == 6
+
+
+def test_universe_uses_only_trailing_volume():
+    v = pd.DataFrame({"A": 2e6, "B": 2e6}, index=IDX)
+    before, _ = universe(v, 1)
+    v2 = v.copy()
+    v2.iloc[-1, 1] = 1e12
+    after, _ = universe(v2, 1)
+    assert before.iloc[:-1].equals(after.iloc[:-1])
+
+
+def test_floor_rate_is_rebuilt_exactly_at_zero_premium():
+    p = pd.Series(0.0, index=pd.date_range("2026-10-01", periods=48, freq="h"))
+    assert hl_shadow.rebuild_funding(p).iloc[-1] == pytest.approx(3e-4)
+
+
+def test_rebuilt_funding_follows_a_rich_premium():
+    p = pd.Series(0.002, index=pd.date_range("2026-10-01", periods=48, freq="h"))
+    assert hl_shadow.rebuild_funding(p).iloc[-1] == pytest.approx((0.002 - 5e-4) * 3)
+
+
+def test_binance_symbol_maps_thousand_coins():
+    assert hl_shadow.binance_symbol("kPEPE") == "1000PEPEUSDT"
+    assert hl_shadow.binance_symbol("BTC") == "BTCUSDT"
+
+
+def _hourly(rate, days=30):
+    i = pd.date_range("2026-01-01", periods=24 * days, freq="h")
+    return pd.Series(rate, index=i, dtype=float)
+
+
+def test_carry_enters_at_half_the_floor_and_leaves_below_zero():
+    days = pd.date_range("2026-01-01", periods=30, freq="D")
+    assert carry_positions(_hourly(0.0000125), days).iloc[-1] == 1.0
+    assert carry_positions(_hourly(0.000001), days).iloc[-1] == 0.0
+    f = _hourly(0.0000125)
+    f.iloc[-24 * 8:] = 0.000002                       # below the entry level, above the exit level: stay in
+    assert carry_positions(f, days).iloc[-1] == 1.0
+    f.iloc[-24 * 8:] = -0.00001
+    assert carry_positions(f, days).iloc[-1] == 0.0
+
+
+def test_carry_position_cannot_see_later_funding():
+    days = pd.date_range("2026-01-01", periods=30, freq="D")
+    f = _hourly(0.0000125)
+    base = carry_positions(f, days)
+    g = f.copy()
+    g[g.index >= days[20] + pd.Timedelta(hours=24)] = -0.01
+    assert carry_positions(g, days)[:days[20]].equals(base[:days[20]])
+
+
+def _carry_frame(spot, perp, rate=0.0000125):
+    i = pd.date_range("2026-01-01", periods=len(spot), freq="D")
+    d = pd.DataFrame({"spot": spot, "perp": perp}, index=i)
+    d.attrs["funding"] = pd.Series(rate, index=pd.date_range(i[0], periods=24 * len(i), freq="h"))
+    return d
+
+
+def test_flat_hedge_earns_the_floor_on_its_capital():
+    n = 400
+    r, trades, _ = carry_book({"X": _carry_frame([100.0] * n, [100.0] * n)})
+    assert trades == 1
+    assert r.iloc[-300:].mean() * 365 == pytest.approx(0.1095 / 1.5, rel=0.01)
+
+
+def test_hedge_move_is_cancelled_and_basis_is_charged():
+    n = 60
+    up = list(np.linspace(100, 200, n))
+    r, _, per = carry_book({"X": _carry_frame(up, up)})
+    assert abs(per["X"]["basis_ann"]) < 1e-9
+    spot = list(up)
+    spot[-1] = up[-1] * 0.9
+    r2, _, _ = carry_book({"X": _carry_frame(spot, up)})
+    assert r2.iloc[-1] < -0.05
+
+
+def test_placeholder_spot_prints_are_dropped(tmp_path, monkeypatch):
+    """UBTC 'closed' at $6,969,696 on zero volume before it traded, which read as a -99.63 % hedged day."""
+    monkeypatch.setattr("apex.hl_edge.ROOT", tmp_path)
+    monkeypatch.setattr("apex.hl_edge.CARRY", {"BTC": "UBTC"})
+    (tmp_path / "carry").mkdir()
+    i = pd.date_range("2026-01-01", periods=20, freq="D")
+    spot = pd.DataFrame({"c": [6969696.0] * 5 + [100.0] * 15, "v": [0.0] * 5 + [5000.0] * 15}, index=i)
+    perp = pd.DataFrame({"c": [100.0] * 20, "v": [1.0] * 20}, index=i)
+    spot.to_parquet(tmp_path / "carry" / "UBTC_spot.parquet")
+    perp.to_parquet(tmp_path / "carry" / "BTC_perp.parquet")
+    pd.DataFrame({"rate": [1e-5] * 2}, index=i[:2]).to_parquet(tmp_path / "carry" / "BTC_funding.parquet")
+    assert load_carry(100_000.0)["BTC"]["spot"].max() == 100.0
+    assert load_carry(0.0)["BTC"]["spot"].max() == 6969696.0
+
+
+def test_time_weighted_return_ignores_deposits():
+    t = [0, 86_400_000, 172_800_000]
+    av = [[t[0], "100"], [t[1], "1100"], [t[2], "1210"]]         # a deposit of 1000, then +10 %
+    pnl = [[t[0], "0"], [t[1], "0"], [t[2], "110"]]
+    assert twr(av, pnl).iloc[-1] == pytest.approx(1.1)
+
+
+def test_wallet_position_comes_from_the_fills():
+    i = pd.date_range("2026-04-15", periods=4, freq="h")
+    t = int(i[1].timestamp() * 1000)
+    fl = [{"coin": "BTC", "time": t, "sz": "2", "side": "B", "startPosition": "1"}]
+    p = positions(fl, ["BTC", "ETH"], i)
+    assert p["BTC"].tolist() == [1.0, 3.0, 3.0, 3.0]
+    assert (p["ETH"] == 0).all()
+
+
+def test_floor_verdict():
+    i = pd.date_range("2026-11-05", periods=7 * 12, freq="D")
+    assert hl_shadow.verdict_floor(pd.Series(1e-4, index=i))["verdict"] == "CANDIDATE"
+    assert hl_shadow.verdict_floor(pd.Series(1e-4, index=i[:20]))["verdict"] == "COLLECTING"
+    assert hl_shadow.verdict_floor(pd.Series(-1e-4, index=i))["verdict"] == "FAILED"
+    s = pd.Series(1e-4, index=i[:20])
+    s.iloc[5] = -0.02
+    assert hl_shadow.verdict_floor(s)["verdict"] == "FAILED"
+
+
+def test_carry_verdict_needs_a_year():
+    i = pd.date_range("2026-11-05", periods=100, freq="D")
+    r = pd.Series(np.random.default_rng(3).normal(0.002, 0.001, 100), index=i)
+    assert hl_shadow.verdict_carry(r)["verdict"] == "COLLECTING"
+    j = pd.date_range("2026-11-05", periods=400, freq="D")
+    assert hl_shadow.verdict_carry(pd.Series(np.random.default_rng(3).normal(0.002, 0.001, 400), index=j))["verdict"] == "CANDIDATE"
+
+
+def test_score_charges_funding_and_starts_on_time():
+    i = pd.date_range("2026-10-20", periods=30, freq="D")
+    P = pd.DataFrame({"A": np.linspace(100, 110, 30)}, index=i)
+    w = pd.DataFrame({"A": 0.1}, index=i)
+    V = pd.DataFrame({"A": 1e9}, index=i)
+    F = pd.DataFrame({"A": 0.001}, index=i)
+    s = hl_shadow.carry_score(w, P, V, F)
+    assert s.index[0] == hl_shadow.START
+    assert s["fund"].iloc[0] == pytest.approx(0.1 * 0.001)
+    assert s["net"].iloc[0] == pytest.approx(s["gross"].iloc[0] - s["fund"].iloc[0] - s["cost"].iloc[0])
+
+
+@pytest.mark.parametrize("module", ["apex/fund/hl_shadow.py", "apex/hl_edge.py", "apex/hl_wallets.py", "apex/hl_data.py"])
+def test_research_modules_cannot_place_orders(module):
+    src = Path(module).read_text(encoding="utf-8")
+    names = {n.module for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ImportFrom) and n.module}
+    assert not any("execution" in m or "desk" in m for m in names)
+    assert '"type": "order"' not in src and "/exchange" not in src
