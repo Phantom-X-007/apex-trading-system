@@ -136,3 +136,11 @@ Development, then the single holdout look. `book_hybrid` 1.70 then **0.43**, DSR
 2026-04-04 to 2026-09-30, the end of the Binance file. Firm-wide trial count 43. No Hyperliquid test has used these dates. Same signal, costs and book, except that the bulk files have ended, so: the universe comes from candle volume (top 50, at least $0.5M a day, since the stats files count about 1.9 times candle volume), and funding is left out because the book has a similar count each side. It added about 1.2 %/yr on development data, so leaving it out should understate the result slightly.
 
 It continues as a lead if net Sharpe is above 0 and double-cost Sharpe is above 0. It does not gain capital either way.
+
+### Cluster 37 result: fails as registered, on bad prints
+
+Sharpe -0.34 from the rule as written. BTC's worst hedged day was -99.63 %: UBTC spot "closed" at $6,969,696 on zero volume on 2025-02-04, a placeholder ask before the pair traded. ETH has the same fault up to 2025-03-27. SOL, HYPE and ZEC had no hedged day beyond 2 %.
+
+### Cluster 44: floor carry from first real trading (registered before running)
+
+Registered after seeing cluster 37, so it counts as a new trial. Firm-wide trial count 44. Identical rules, except each coin starts on its first day with at least $100k of spot volume. No other change, whatever this shows.

@@ -22,7 +22,7 @@ from .factors import BOOK_VAR_SR, RISK_UNIT
 from .hl_data import CARRY, ROOT
 from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, risk_parity, vol_target
 
-FIRM_TRIALS = 43
+FIRM_TRIALS = 44
 PERP_TAKER_BP = 4.5
 SPOT_TAKER_BP = 7.0
 SPOT_SLIP_BP = 2.0
@@ -59,10 +59,14 @@ def _show(label: str, rep: dict) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ cluster 37
-def load_carry() -> Dict[str, pd.DataFrame]:
+def load_carry(min_spot_usd: float = 0.0) -> Dict[str, pd.DataFrame]:
+    """min_spot_usd: start at the first day with this much spot volume. Before real trading a pair's "close" can be a placeholder ask (UBTC $6,969,696)."""
     out = {}
     for perp, tok in CARRY.items():
-        s = pd.read_parquet(ROOT / "carry" / f"{tok}_spot.parquet")["c"]
+        sp = pd.read_parquet(ROOT / "carry" / f"{tok}_spot.parquet")
+        s = sp["c"]
+        if min_spot_usd > 0:
+            s = s[s.index >= (sp["v"] * sp["c"] >= min_spot_usd).idxmax()]
         p = pd.read_parquet(ROOT / "carry" / f"{perp}_perp.parquet")["c"]
         f = pd.read_parquet(ROOT / "carry" / f"{perp}_funding.parquet")["rate"]
         out[perp] = pd.DataFrame({"spot": s, "perp": p}).dropna()
@@ -107,8 +111,8 @@ def carry_book(data: Dict[str, pd.DataFrame], cost_mult: float = 1.0, capital: f
     return book[active:], trades, per
 
 
-def run_carry() -> None:
-    data = load_carry()
+def run_carry(min_spot_usd: float = 0.0) -> None:
+    data = load_carry(min_spot_usd)
     print("Funding at the floor since each perp's first record (hours at exactly 0.00125 %):")
     for c, d in data.items():
         f = d.attrs["funding"]
@@ -415,7 +419,7 @@ if __name__ == "__main__":
     a.add_argument("--open-holdout", default=None)
     x = a.parse_args()
     if x.what == "carry":
-        run_carry()
+        run_carry(100_000.0)
     elif x.what == "native":
         run_native(x.open_holdout)
     elif x.what == "followups":
