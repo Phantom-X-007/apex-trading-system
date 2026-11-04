@@ -173,3 +173,39 @@ With real funding (all held coin-days covered): actual signal Sharpe 2.62, CAGR 
 Whole record 2024-01 to 2026-09, no new choices: Sharpe 1.34, CAGR 14.1 %, max DD 15.6 %, bootstrap 95 % DD 19.0 %, PF 1.21, PSR 0.99, t 2.23, 6,002 trades. **DSR 0.59 against the 0.90 required: fails.** By year 1.68, 0.48, 1.99. One day late 1.62, double cost 1.03, triple cost 0.71. Random signals: mean -0.55, best of 30 0.85. 58 % of months positive. Correlation to BTC -0.12.
 
 It is the strongest book APEX has that can run on Hyperliquid, and it stays unfunded until forward results earn it.
+
+### Cluster 40 result: top five fails, and the measurement is weak
+
+Top five by prior return over volatility: Sharpe -0.55, CAGR -68.8 %, DD 98.4 %. All eligible vaults: -0.30, CAGR -57.3 %. Beat all vaults in 21 % of months. 1,241 of 3,212 histories have a single point at -90 % or worse, and points are 13 days apart, so deposits and withdrawals are reaching the index. Eligible vaults per month: median 13.5, minimum 1. The conclusion that selection adds nothing is safe. The size of the loss is not. Choosing vaults this way is dropped.
+
+HLP is not a free lead despite Sharpe 1.84 and CAGR 35.5 % as printed. By year 72 %, 24 %, 8 %. Trailing 12 months +7.3 %, trailing 6 months +1.0 %, and the three latest quarters -0.4 %, +0.8 %, +0.1 %. Its capital fell from $604M at peak to $151M. The record is mostly an earlier, more profitable venue, and a depositor today gets recent returns plus the tail from a bad liquidation. Not funded.
+
+## 6. Second search (registered 2026-11-04, before running any of it)
+
+Firm-wide trial count goes to 48. All three use the same development and locked holdout dates as cluster 38: development to 2025-06-30, holdout 2025-07-01 to 2026-04-03, opened once, only for what passes development at Sharpe > 0.75 net with positive one-day-late and double-cost Sharpe. Passing still means forward scoring, not capital.
+
+### Cluster 46: the funding gap between venues, hedged
+
+Earlier tests used the gap as a directional signal. This collects it with price hedged: short the perp on the venue paying more, long it on the venue paying less.
+
+- Binance stands in for OKX, because OKX is blocked on this connection and is the owner's second venue. **A pass says the idea is worth testing with OKX data, and says nothing about OKX itself.** Binance is not an execution venue here.
+- Gap: 3-day mean of Hyperliquid funding minus Binance funding, annualised. Known at the close.
+- Eligible: cluster 38's universe, with a price on both venues, and a trailing 30-day median absolute log price gap under 2 %. That rejects two different tokens with one ticker.
+- Enter at an absolute gap of at least 30 %/yr. Leave under 10 %/yr, on a sign flip, or on losing eligibility. At most 10 pairs, largest gaps first.
+- Each pair is 10 % of capital in notional per side, unlevered by volatility and not vol targeted, so the book reports its real return on capital at 2x margin per venue. Idle capital earns nothing.
+- Cost: both legs on entry and on exit. Hyperliquid 4.5 bp taker, the other venue 5 bp, plus 2 or 6 bp slippage per leg.
+- Daily return per pair: position times (Hyperliquid funding minus Binance funding, plus Binance return minus Hyperliquid return), so any drift in the price gap counts.
+- Before results are read, compare the bulk funding file with the hourly API record where they overlap. If they disagree, the gap may not exist and the run is void.
+
+### Cluster 47: forced flows
+
+Through cluster 38's balanced book at 10 % vol, with random-signal control.
+
+- `liq_reversal`, daily: minus the sign of the day's return, times notional liquidated over 30-day mean volume. Expects forced selling to reverse. A coin with no liquidation record that day has a zero signal.
+- `oi_growth_fade`, Monday: minus the 7-day growth in open interest. Expects crowded new positions to lose.
+
+### Cluster 48: new listing decay
+
+`young_short`, Monday, same book: long the oldest third by days since first volume here, short the youngest third. Ties broken by 30-day volume, so column order cannot decide them. Expects heavily marketed new coins to decay, with funding paid included.
+
+The wallet test (cluster 39) runs as registered when its download finishes.

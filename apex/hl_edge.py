@@ -22,7 +22,7 @@ from .factors import BOOK_VAR_SR, RISK_UNIT
 from .hl_data import CARRY, ROOT
 from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, risk_parity, vol_target
 
-FIRM_TRIALS = 45
+FIRM_TRIALS = 48
 PERP_TAKER_BP = 4.5
 SPOT_TAKER_BP = 7.0
 SPOT_SLIP_BP = 2.0
@@ -383,6 +383,8 @@ def vault_rebalance(table: Dict[str, dict], m: pd.Timestamp, n: pd.Timestamp, to
             continue
         score = (hist.iloc[-1] / hist.iloc[0] - 1) / pr.std()
         a0, a1 = _at(v["idx"], m), _at(v["idx"], n)
+        if not a0:                                  # already wiped before selection, which is known at m
+            continue
         g = a1 / a0 - 1
         rows.append((score, g * (1 - share) if g > 0 else g))
     if not rows:
