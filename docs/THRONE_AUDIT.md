@@ -2,9 +2,9 @@
 
 Source: `platform-workspace/unified-platform/backend/engine/trading/throne`, read only. Seven technical strategies,
 `types`, `base_strategy`, `indicators` and `regime_detector` are vendored in `apex/throne/` with import paths rewritten;
-strategy logic and defaults are unchanged. Reviewed closely: scheduler, execution router, risk manager, decision trace,
-backtest engine and the strategy interface. Not reviewed line by line: every strategy body, smart exit manager, order
-manager, LSTM stack, optimizer.
+strategy logic and defaults are unchanged. Read in part: scheduler, execution router, risk manager, decision trace, backtest
+engine, plus the strategy interface and types. Not read: most strategy bodies (they were run, not reviewed), smart exit manager,
+order manager, LSTM stack, optimizer. Defects below come from the parts read, so this is not a complete code review.
 
 ## What Throne's run history shows
 
@@ -81,5 +81,7 @@ batches, batch-level t >= 2, net of 13 bp, above a random control. EARNED change
 - **Testnet:** create a Hyperliquid testnet API wallet, then set `HL_TESTNET_ADDRESS`, `HL_TESTNET_KEY` and `APEX_DESK_VENUE=hl_testnet`. Public testnet endpoints were
   reached; signed orders have not been sent. 9 of the 29 coins (XRP, LINK, LTC, DOT, SEI, UNI, ENA, TRX, BCH) were not listed there on 2026-11-04 and are skipped.
 - **Always-on host:** the paper run has covered 3 of 47 hourly cycles since Nov 2. Windows logged an unexpected shutdown; the PC was down until Nov 4 11:02.
+
+- **Hourly desk task:** not installed. Run `scripts/install_desk_task.ps1` yourself to start it.
 
 Commands: `python scripts/desk_status.py`, `python scripts/paper_status.py`, `python -m apex.throne_test`.
