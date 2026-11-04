@@ -124,3 +124,15 @@ Cluster 41, one look at the holdout: `hlp_slow` 0.86 on development, **0.06 on t
 - `book_hybrid`: the same with `binance_carry` in place of `native_carry`.
 
 Only the two books are candidates for the holdout, `book_hybrid` first. If neither clears 0.75 the holdout stays shut.
+
+### Cluster 42 result: the hybrid book fails; one lead survives
+
+Development, then the single holdout look. `book_hybrid` 1.70 then **0.43**, DSR 0.25: fails. Its development figure was inflated: `native_trend`'s 0.95 came from 2023, when as few as 2 coins were eligible, and is 0.06 from 2024. `native_mom` 0.08 then -0.63.
+
+`binance_carry` 1.25 from 2024, then 0.69 (t 0.6, double cost 0.37). Audit on development data: date alignment exact, smooth decay with entry delay, positive on all seven rebalance weekdays, 1.31 with the 3 best and 3 worst coins removed, about 2 standard deviations above random signals. The holdout is not spotless for this signal, because the Binance `xs_carry` tests in `apex/broad.py` covered those dates.
+
+### Cluster 43: `binance_carry` on untouched dates (registered before running)
+
+2026-04-04 to 2026-09-30, the end of the Binance file. Firm-wide trial count 43. No Hyperliquid test has used these dates. Same signal, costs and book, except that the bulk files have ended, so: the universe comes from candle volume (top 50, at least $0.5M a day, since the stats files count about 1.9 times candle volume), and funding is left out because the book has a similar count each side. It added about 1.2 %/yr on development data, so leaving it out should understate the result slightly.
+
+It continues as a lead if net Sharpe is above 0 and double-cost Sharpe is above 0. It does not gain capital either way.
