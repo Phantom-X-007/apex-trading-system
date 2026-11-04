@@ -144,3 +144,22 @@ Sharpe -0.34 from the rule as written. BTC's worst hedged day was -99.63 %: UBTC
 ### Cluster 44: floor carry from first real trading (registered before running)
 
 Registered after seeing cluster 37, so it counts as a new trial. Firm-wide trial count 44. Identical rules, except each coin starts on its first day with at least $100k of spot volume. No other change, whatever this shows.
+
+### Cluster 44 result: passes every gate except the trade count, and the Sharpe overstates it
+
+Sharpe 7.50, CAGR 4.6 %, vol 0.6 %, max drawdown 0.3 %, double-cost Sharpe 6.00, 57 position changes against the 100 required. Trailing 12 months +3.05 %. Funding while in the position: BTC 8.8 %, ETH 8.8 %, SOL 7.7 %, HYPE 19.3 %, ZEC 10.2 %/yr of notional. Basis about 0 to -0.5 %/yr.
+
+The Sharpe is high because almost nothing moves, not because the return is large. Bridge failure and auto-deleveraging are not in this sample and could lose far more than the sample shows. HYPE is the exception on bridge risk, as its spot is native. So it is a yield on idle USDC with a hidden tail, not a Sharpe-7 strategy.
+
+## 5. Forward scoring (registered before the first forward day)
+
+`apex/fund/hl_shadow.py`, from 2026-11-05, no capital, no orders.
+
+- `floor_carry`: cluster 44's rules. CANDIDATE after 12 weeks with a positive net return and no book day worse than -1 %. FAILED if any book day is worse than -1 %, or net return is not positive at 12 weeks.
+- `binance_carry`: live Binance funding is unreachable from this connection, so the signal is rebuilt from Binance's published premium files, one day late. The same bar as the macro shadow: 52+ weeks, t >= 2, mean above zero.
+
+CANDIDATE changes nothing by itself. The owner decides, and the real risks need checking first: margin top-ups on the short, bridge exposure per coin, and exact spot fees at the size traded.
+
+### Cluster 45: how much is lost in the live version of `binance_carry`? (registered before running)
+
+Over cluster 43's dates, compare the signal from Binance's actual funding file with the live version: rebuilt from premium files and one day late. Firm-wide trial count 45. The forward test runs either way; this measures how much the live version keeps.
