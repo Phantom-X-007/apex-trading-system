@@ -1,0 +1,84 @@
+# Hyperliquid edge search
+
+Owner, 2026-11-04: build the best Hyperliquid system, find the edge, a new strategy is fine.
+
+The question here is what Hyperliquid has that other venues do not. Everything earlier in APEX reused ideas from Binance data. These tests use only features of this venue.
+
+## 1. What is different about this venue
+
+| Feature | Why it could be an edge | Source |
+|---|---|---|
+| Funding is pinned to 0.01 % per 8 h (about 11 %/yr) whenever the premium is inside a band | Shorts are paid a fixed rate in calm markets, and spot sits on the same venue. USDC cash earns zero | [Funding docs](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) |
+| HLP, the protocol market-making vault, publishes its net position per coin every day | A view of the house's inventory. No study found that tests it | `d2v1fiwobg9w6.cloudfront.net/hlp_positions`, 2023-06-13 to 2026-04-03 |
+| Every wallet's fills, positions and PnL are public; losers stay listed | Skill can be measured directly. 48,508 wallets listed, 17,759 of them near zero | `stats-data.hyperliquid.xyz/Mainnet/leaderboard` |
+| Every vault's history is public, including 9,478 listed vaults with closed ones | Can test whether past winners keep winning, without losers vanishing | `stats-data.hyperliquid.xyz/Mainnet/vaults` |
+| Funding here can differ from Binance | A gap says this venue's traders are more crowded than the wider market | bulk funding against `data/funding` |
+
+Dropped before testing:
+
+- **Weekend gaps on stock perps.** [0xResearch](https://blockworks-research.beehiiv.com/p/when-markets-sleep) measured 23 markets over 146 weekend samples. The pre-open price beat Friday's close 50.7 % of the time, with a 0.4 bp median improvement. It did not test drift or reversal, so this is a judgement, not a result.
+- **Wallet copying as an accepted fact.** The sources claiming it works are vendors. The one [independent project](https://github.com/dyc-code/hyperliquid-copytrading-research) found its selection rule trailed the plain leaderboard in the 3 comparable windows, without costs. So it gets tested, with a control.
+
+One research finding to use later: visible protocol TWAPs had lower execution costs and smaller permanent impact than comparable hidden orders ([Barone and Lillo 2026](https://arxiv.org/pdf/2606.15715)). That is about execution for size, not a return source.
+
+Gaps in what is known: the real size and rules of portfolio margin are unconfirmed, so cluster 37 assumes none.
+
+## 2. Pre-registered tests (fixed before any result was seen)
+
+Common rules:
+
+- Firm-wide trial count is 40 after these four clusters. DSR uses it.
+- Costs: perp taker 4.5 bp plus slippage of 2 bp on the 10 largest coins by trailing volume and 6 bp on the rest; spot taker 7 bp plus 2 bp. Funding is charged as paid. Cash earns zero. Double-cost stress is reported.
+- Gates: `PORTFOLIO_GATES` (PF > 1.2, PSR > 0.95, DSR > 0.90, bootstrap 95 % drawdown < 25 %, 100+ trades).
+- Passing earns a forward paper run, not capital.
+
+### Cluster 37: floor carry
+
+Long spot and short perp on the same venue, BTC, ETH, SOL, HYPE and ZEC (the coins whose spot pair did over $5M a day on 2026-11-04, excluding XMR1, whose backing I could not confirm). Period: from each spot pair's first candle to now, no split, because there is nothing to tune.
+
+- Enter a coin when trailing 7-day funding is at least 5.5 %/yr, half the floor. Exit below 0. Checked daily at the UTC close, using data through the prior hour.
+- Equal notional across coins. Capital is 1.5 per unit of notional (1 spot, 0.5 perp margin, no portfolio margin).
+- Return is spot return minus perp return plus funding, so basis moves are included.
+- Also reported, not gated: how often each coin's funding sat at the floor since 2023.
+
+Not in the data and not priced: failure of the Unit bridge behind UBTC, UETH and USOL, auto-deleveraging, and liquidation of the short if margin is not topped up.
+
+### Cluster 38: venue-native signals
+
+Universe at each date: the 50 largest perps by trailing 30-day volume on this venue, at least $1M a day, delisted coins included. Long the top third, short the bottom third, volatility-normalised, book at 10 % vol.
+
+Development 2023-06-13 to 2025-06-30. **Locked holdout 2025-07-01 to 2026-04-03**, opened once, only for what passes development at Sharpe > 0.75 net with positive stress Sharpe.
+
+| Signal | Definition | Rebalance |
+|---|---|---|
+| `hlp_follow` | Long where HLP's 3-day mean net position, over the coin's 30-day mean daily volume, is highest | daily |
+| `hlp_fade` | The opposite sign of `hlp_follow`. Both signs are declared because the sign is a real open question | daily |
+| `attention_fade` | Short where 7-day volume over 30-day volume is highest | Monday |
+| `venue_spread` | Short where 7-day funding here minus 7-day Binance funding is highest, on coins with both | Monday |
+| `native_carry` | Short where 7-day funding here is highest: the funded book's carry leg on this venue's own data. A benchmark | Monday |
+
+Positions are taken at the close of the signal day. A one-day-later entry is reported as stress, and a signal that only works without that lag fails.
+
+### Cluster 39: wallet skill
+
+Selection date t0 = 2026-04-15, because hourly candles start about 2026-04-09. Everything used to select is from before t0.
+
+- Sample: 2,000 wallets at random (seed 37) with lifetime volume of at least $1M. Eligible: account value at t0 of at least $25k, 180+ days of history before t0, 20+ PnL points.
+- Skill: pre-t0 PnL change mean over its standard deviation, times the square root of the count.
+- Persistence: rank correlation of skill with post-t0 PnL over t0 account value, for all eligible wallets.
+- Cohorts: `smart` the top 100 by skill, `dumb` the bottom 100, `control` 100 at random. Wallets whose fills do not reach back to t0 are skipped for the next in rank, so very high frequency wallets drop out.
+- Book: each coin's cohort net position over account value at t0, clipped to +/-3 per wallet, averaged. Daily at 00:00 UTC, using the position at 23:00. Long top third, short bottom third across the crypto book's fixed coins, volatility-normalised, 10 % vol.
+- Variants: `follow_smart`, `fade_dumb`, `follow_control`.
+
+Seven months cannot pass DSR, so the outcome is at most a forward test. CANDIDATE needs net Sharpe above 1, a t-stat of at least 2, positive one-day-lag stress, and a beat over `follow_control`.
+
+Remaining bias: the sample is who is listed today. Near-zero wallets are listed, so this looks small, but I cannot prove nothing is dropped.
+
+### Cluster 40: vault selection
+
+Monthly from 2024-01 to now. Eligible: created 180+ days earlier, account value of at least $100k at selection, closed-later vaults included, HLP's child vaults excluded. Vaults that never reached $1,000 of absolute PnL in the list are skipped to keep this within rate limits, as they cannot reach the $100k bar with meaningful activity.
+
+- Rank by the prior 180 days' return over volatility. Hold the top 5 equally for one month.
+- Deduct a 10 % leader share from gains. A closed vault returns what it had made up to its last point.
+- Compare with holding HLP and with an equal weight of all eligible vaults.
+- Histories have about 100 points each, so measured volatility is understated. This is reported beside the result.
