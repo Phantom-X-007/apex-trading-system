@@ -82,3 +82,12 @@ Monthly from 2024-01 to now. Eligible: created 180+ days earlier, account value 
 - Deduct a 10 % leader share from gains. A closed vault returns what it had made up to its last point.
 - Compare with holding HLP and with an equal weight of all eligible vaults.
 - Histories have about 100 points each, so measured volatility is understated. This is reported beside the result.
+
+## 3. Corrections made after the first development run, before the holdout was opened
+
+The first run of cluster 38 showed `venue_spread` at Sharpe 1.31. Checking it found two faults, both fixed and neither a change of rule:
+
+- Spot pairs from the stats files took up to 8 universe slots a day. The registered universe is perps.
+- The Binance side used `data/funding`, a fixed list of 30 surviving coins. It now uses `data/universe`, which has 900 Binance perps including delisted ones. That file was named wrongly in the table above.
+
+Also, `sum_funding` in the bulk files is an annualised rate, found before any test ran. It is divided by 365.
