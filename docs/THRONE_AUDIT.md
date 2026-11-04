@@ -1,6 +1,6 @@
 # Throne OS audit and agent desk (2026-11-04)
 
-Source: `platform-workspace/unified-platform/backend/engine/trading/throne`, read only. Seven technical strategies,
+Source: `HQ/01_INTAFACED/Platform/Workspace_Versions/platform-workspace/unified-platform/backend/engine/trading/throne`, read only. Seven technical strategies,
 `types`, `base_strategy`, `indicators` and `regime_detector` are vendored in `apex/throne/` with import paths rewritten;
 strategy logic and defaults are unchanged. Read in part: scheduler, execution router, risk manager, decision trace, backtest
 engine, plus the strategy interface and types. Not read: most strategy bodies (they were run, not reviewed), smart exit manager,

@@ -56,6 +56,7 @@ REGISTRY: List[Part] = [
     Part("market_making", "strategy", "apex/micro/mm.py", RETIRED, "Spread of 1 tick against retail maker fees. Not at this fee tier."),
     Part("gemini_bot", "llm_signal", "trading_research, PLUGOS engine", RETIRED, "30 calls, -0.22 R per call, about 3 independent bets: weak evidence, poor result."),
     Part("polymarket_bot", "llm_signal", "polymarket-bot", RETIRED, "Live bankroll $19.19 to $6.65."),
+    Part("enigma_lstm", "model", "HQ/_REVIEW/enigma_ai_system", RETIRED, "Untested. LSTM on XAUUSD 1-minute through an MT5 demo account; MT5 is ruled out as a venue, and no native gold data is available here."),
     Part("combined_filters", "strategy", "apex/combine_test.py", RETIRED, "Cluster 32: consensus, trend, ML and partial-exit combinations, 14 variants, none passes."),
     Part("miro_fish_swarm", "concept", "THRONE_PILLAR_UPGRADE_SPEC.md", RETIRED, "Never built, never tested. Listed so the gap stays visible."),
     # ---------------------------------------------------------------- the machine
