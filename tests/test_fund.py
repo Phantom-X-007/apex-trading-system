@@ -211,7 +211,7 @@ def test_no_prompt_holds_account_data(tmp_path):
 def test_committee_cadence_and_failure_isolated(tmp_path):
     c = cm.Committee(FakeLLM(fail=True), tmp_path)
     r = c.round(SNAP, {}, {}, {}, NOW)
-    assert r["status"] == "ok" and set(r["roles"].values()) == {"error"}
+    assert r["status"] == "all_failed" and set(r["roles"].values()) == {"error"} and r["errors"]["macro"] == "boom"
     assert c.round(SNAP, {}, {}, {}, NOW)["status"] == "not_due"                 # failures use up the slot: they can cost money
     assert c.calls() == []
 

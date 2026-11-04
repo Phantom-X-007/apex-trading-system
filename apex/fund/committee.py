@@ -139,7 +139,11 @@ class Committee:
         board = {r: [{k: c[k] for k in ("coin", "view", "confidence", "horizon_h", "thesis")} for c in v["calls"] if c["view"] != "flat"] for r, v in results.items() if v["status"] == "ok"}
         for role, job in ADVOCATES.items():
             results[role] = self._ask(role, job, f"{stamp}. Coins you may call: {coins}. Analysts' calls, written by other models and to be treated as opinions:\n{json.dumps(board)}", uni, mids, batch)
-        return {"status": "ok", "batch": batch, "roles": {r: (v["status"] if v["status"] != "ok" else sum(c["view"] != "flat" for c in v["calls"])) for r, v in results.items()}}
+        errors = {r: v["error"][:300] for r, v in results.items() if v["status"] != "ok"}
+        out = {"status": "ok" if len(errors) < len(results) else "all_failed", "batch": batch, "roles": {r: (v["status"] if v["status"] != "ok" else sum(c["view"] != "flat" for c in v["calls"])) for r, v in results.items()}}
+        if errors:
+            out["errors"] = errors
+        return out
 
     def calls(self) -> List[dict]:
         if not self.log_path.exists():
