@@ -17,7 +17,7 @@ import pandas as pd
 
 from .backtest.metrics import sharpe
 from .hl_data import ROOT, _candles, _funding, post
-from .hl_edge import BULK_END, HOLDOUT_START, PERP_TAKER_BP, SLIP_LARGE_BP, SLIP_SMALL_BP, _book, _pivot, _show, carry_book, load_carry, load_native, placebo, report, universe
+from .hl_edge import BULK_END, HOLDOUT_START, PERP_TAKER_BP, SLIP_LARGE_BP, SLIP_SMALL_BP, _book, _pivot, _show, carry_book, carry_positions, load_carry, load_native, placebo, report, universe
 
 ENTER = 0.30
 LEAVE = 0.10
@@ -170,6 +170,7 @@ ROT_DIR = ROOT / "carry"
 RESIZE_STEP = 0.25
 LIQ_RISE = 0.45
 LIQ_LOSS = 0.05
+MAX_RISE = 0.20
 
 
 def fetch_pairs() -> None:
@@ -219,9 +220,10 @@ def rotation_positions(score: pd.DataFrame, elig: pd.DataFrame, enter: float = R
     return pos
 
 
-def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.Series, leg_bp: float, liq_loss: float = LIQ_LOSS) -> Tuple[pd.Series, int, int]:
+def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.Series, leg_bp: float, liq_loss: float = LIQ_LOSS, one_day: bool = False) -> Tuple[pd.Series, int, int]:
     """Fraction of capital charged per day for keeping the short's margin. See 'Margin model' in docs/HL_EDGE.md.
-    `held` is the capital weight carried through each day. Returns the charges, resizes and liquidations."""
+    `held` is the capital weight carried through each day. Returns the charges, resizes and liquidations.
+    one_day: liquidate only on a 45 % rise from the prior close. Added after the registered result, as a move through +25 % would already have been resized."""
     out = pd.Series(0.0, index=held.index)
     leg = leg_bp * 1e-4
     ref, prev, resizes, liqs = None, np.nan, 0, 0
@@ -234,7 +236,8 @@ def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.S
                 ref = prev if not np.isnan(prev) else c
             h = c if np.isnan(h) else h
             l = c if np.isnan(l) else l
-            if h >= ref * (1 + LIQ_RISE):
+            trigger = prev if one_day and not np.isnan(prev) else ref
+            if h >= trigger * (1 + LIQ_RISE):
                 out[t] += w * (liq_loss + leg)
                 liqs += 1
                 ref = c
@@ -252,7 +255,7 @@ def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.S
     return out, resizes, liqs
 
 
-def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, margin: bool = False, liq_loss: float = LIQ_LOSS) -> Tuple[pd.Series, int, pd.DataFrame]:
+def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, margin: bool = False, liq_loss: float = LIQ_LOSS, one_day: bool = False, max_rise: float = None) -> Tuple[pd.Series, int, pd.DataFrame]:
     idx = pd.DatetimeIndex(sorted(set().union(*[d.index for d in data.values()])))
     def panel(col: str) -> pd.DataFrame:                    # by column, as frames carrying a Series in attrs cannot be concatenated
         return pd.DataFrame({c: d[col].reindex(idx).values for c, d in data.items()}, index=idx)
@@ -266,6 +269,8 @@ def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: floa
         cut = idx + pd.Timedelta(hours=23)                  # the bar labelled d closes at d + 24h; the last settled hour before it
         score[c] = ann.reindex(cut, method="ffill").values
     elig = (U.rolling(30, min_periods=30).mean() >= ROT_MIN_SPOT) & S.shift(-1).notna() & Q.shift(-1).notna()
+    if max_rise is not None:                                # cluster 50
+        elig = elig & ((panel("h") / Q.shift(1) - 1).rolling(90, min_periods=90).max() < max_rise)
     pos = rotation_positions(score, elig).shift(delay).fillna(0.0)
     w = pos / ROT_TOP / ROT_CAPITAL
     held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
@@ -277,7 +282,7 @@ def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: floa
     if margin:
         H, L = panel("h"), panel("l")
         for c in S.columns:
-            ch, rs, lq = margin_charges(held[c], Q[c], H[c], L[c], leg[c] * cost_mult, liq_loss)
+            ch, rs, lq = margin_charges(held[c], Q[c], H[c], L[c], leg[c] * cost_mult, liq_loss, one_day)
             net = net - ch
             detail.loc[c, "margin"], detail.loc[c, "resizes"], detail.loc[c, "liquidations"] = ch.sum(), rs, lq
     return net[start:], int((change > 0).sum().sum()), detail
@@ -313,9 +318,53 @@ def run_rotation() -> None:
     print("  by year:", {str(y): round(float((1 + g).prod() - 1), 4) for y, g in h.groupby(h.index.year)})
 
 
+def _line(label: str, r: pd.Series, n: int, det: pd.DataFrame = None) -> None:
+    _show(label, report(r, n))
+    extra = f"; resizes {int(det['resizes'].sum())}, liquidations {int(det['liquidations'].sum())}" if det is not None and "resizes" in det else ""
+    print(f"{'':26s} worst day {r.min():.2%}, trailing 12m {(1 + r.iloc[-365:]).prod() - 1:.2%}, 6m {(1 + r.iloc[-182:]).prod() - 1:.2%}, by year "
+          + str({int(y): round(float((1 + g).prod() - 1), 4) for y, g in r.groupby(r.index.year)}) + extra, flush=True)
+
+
+def fixed_with_margin(data: Dict[str, pd.DataFrame], coins, liq_loss: float = LIQ_LOSS, one_day: bool = False) -> Tuple[pd.Series, int, dict]:
+    """Cluster 44's book, or one coin of it, charged for margin. `data` is what load_pairs gives."""
+    r, n, _ = carry_book({c: data[c] for c in coins})
+    counts = {"resizes": 0, "liquidations": 0}
+    for c in coins:
+        d = data[c]
+        held = carry_positions(d.attrs["funding"], d.index).shift(1).fillna(0.0) / len(coins) / ROT_CAPITAL
+        ch, rs, lq = margin_charges(held, d["perp"], d["h"], d["l"], PERP_TAKER_BP + SLIP_LARGE_BP + 7.0 + 2.0, liq_loss, one_day)
+        r = r.sub(ch.reindex(r.index).fillna(0.0), fill_value=0.0)
+        counts["resizes"] += rs
+        counts["liquidations"] += lq
+    return r, n, counts
+
+
+def run_cluster50() -> None:
+    data = load_pairs(quiet=True)
+    print("Cluster 49 under the later one-day liquidation trigger, after the registered result, for comparison only:")
+    for loss in (LIQ_LOSS, 0.15):
+        m, n, det = rotation_book(data, margin=True, liq_loss=loss, one_day=True)
+        _line(f"rotation one-day, liq {loss:.0%}", m, n, det)
+    print("Cluster 50, registered margin model:")
+    for loss in (LIQ_LOSS, 0.15):
+        m, n, det = rotation_book(data, margin=True, liq_loss=loss, max_rise=MAX_RISE)
+        _line(f"rotation_calm, liq {loss:.0%}", m, n, det)
+    late, _, _ = rotation_book(data, delay=1, margin=True, max_rise=MAX_RISE)
+    dbl, _, _ = rotation_book(data, cost_mult=2.0, margin=True, max_rise=MAX_RISE)
+    print(f"{'':26s} one day late SR {sharpe(late, 365):5.2f} double cost SR {sharpe(dbl, 365):5.2f}", flush=True)
+    m, n, det = rotation_book(data, margin=True, max_rise=MAX_RISE)
+    print(det[det["days_in"] > 0][["days_in", "funding", "basis", "changes", "resizes", "liquidations", "margin"]].sort_values("funding", ascending=False).round(4).to_string())
+    print("Fixed books, registered margin model:")
+    five = sorted(CORE)
+    for name, coins in (("floor_carry", five), ("hype_carry", ["HYPE"])):
+        for loss in (LIQ_LOSS, 0.15):
+            r, n, c = fixed_with_margin(data, coins, loss)
+            _line(f"{name}, liq {loss:.0%}", r, n, pd.DataFrame([c]))
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
-    a.add_argument("what", choices=["check", "spread", "flows", "rotation"])
+    a.add_argument("what", choices=["check", "spread", "flows", "rotation", "calm"])
     a.add_argument("--open-holdout", default=None)
     x = a.parse_args()
     if x.what == "check":
@@ -324,5 +373,7 @@ if __name__ == "__main__":
         run_spread(bool(x.open_holdout))
     elif x.what == "flows":
         run_flows(x.open_holdout)
+    elif x.what == "calm":
+        run_cluster50()
     else:
         run_rotation()

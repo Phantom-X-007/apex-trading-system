@@ -264,3 +264,21 @@ Liquidation loss 5 % (registered): Sharpe 0.91, CAGR 2.4 %, DD 3.1 %, worst day 
 Same rules as cluster 49 plus one: a pair is eligible only if its largest one-day rise (high over the prior close) in the trailing 90 days is under 20 %, known at the close, and it has 90 days of history. A 45 % day is then far outside what the coin has recently done, though nothing prevents it.
 
 Also apply the margin model to `floor_carry` and `hype_carry`, which have not been charged for it. Firm-wide trial count goes to 50. These dates have been seen, so **this cannot pass as a backtest result. Only the forward run can confirm it.** Forward rule as registered for cluster 49, charged at 5 %, replacing `carry_rotation`.
+
+### Cluster 50 result, and the carry books with margin charged
+
+| Book | Margin model | CAGR | Max DD | Worst day | Trailing 12 months | Liquidations | Trades |
+|---|---|---|---|---|---|---|---|
+| `carry_rotation` | none | 9.2 % | 0.5 % | -0.29 % | +7.93 % | none charged | 68 |
+| `carry_rotation` | 5 %, registered | 2.4 % | 3.1 % | -0.97 % | +4.77 % | 15 | 68 |
+| `carry_rotation` | 15 %, registered | -7.9 % | 17.3 % | -2.30 % | +0.60 % | 15 | 68 |
+| `rotation_calm` | 5 % or 15 % | 3.0 % | 0.3 % | -0.24 % | +3.27 % | 0 | 28 |
+| `floor_carry` | 5 % | 3.6 % | 0.9 % | -0.72 % | +1.39 % | 2 | 57 |
+| `floor_carry` | 15 % | 2.1 % | 3.4 % | -2.05 % | -1.31 % | 2 | 57 |
+| `hype_carry` | 5 % or 15 % | 12.3 % | 0.6 % | -0.41 % | +5.61 % | 0 | 7 |
+
+A fault in the registered model, found after seeing its result: a coin at +24 % from its reference needs only another +17 % to count as liquidated, though an hourly monitor would have resized at +25 %. Measured from the prior close instead, `carry_rotation` has 6 liquidations and makes 5.7 % at 5 %, 1.3 % at 15 %. This change favours the book and came after the result, so it is reported and the registered verdict stands. It does show the answer depends on a number nobody has measured.
+
+Against 4 % cash, the only book clearly ahead over the last year is `hype_carry`, and most of its record is 2025 (+15.0 %, then +4.4 % in 2026 so far). It is one token and has 7 trades. All of these fail the 100-trade gate. Nothing here is alpha, and none of it earns capital.
+
+Forward scoring now charges all three carry books for margin at 5 %. `floor_carry` keeps its registered verdict. `hype_carry` and `rotation_calm` must also reach 4 % annualised. `carry_rotation` is not scored.

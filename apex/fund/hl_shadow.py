@@ -1,6 +1,9 @@
-"""Two Hyperliquid books scored forward, with no capital. Rules are in docs/HL_EDGE.md, section 5.
+"""Hyperliquid books scored forward, with no capital. Rules are in docs/HL_EDGE.md, sections 5 and 6.
 
 floor_carry    long spot, short perp on the five coins of cluster 44
+hype_carry     the same on HYPE alone, the one pair with no bridge
+rotation_calm  the same across every hedgeable pair, refusing coins with a recent violent day (cluster 50)
+               All three are charged for keeping the short's margin. HLP and vaults are not scored.
 binance_carry  rank by Binance funding, trade here. The live feed for Binance funding is unreachable from this connection, so the
                signal is rebuilt from Binance's published premium files, which appear a day later. Its entry is therefore one day late.
 
@@ -21,8 +24,9 @@ import numpy as np
 import pandas as pd
 import requests
 
-from ..hl_data import CARRY, post
-from ..hl_edge import PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, balanced, carry_book, universe
+from ..hl_data import post
+from ..hl_edge import PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, balanced, universe
+from ..hl_search2 import CORE, MAX_RISE, PAIRS, fixed_with_margin, load_pairs, rotation_book
 
 START = pd.Timestamp("2026-11-05")
 STATE = Path("state/fund/hl_shadow")
@@ -33,6 +37,7 @@ TOP = 50
 WARMUP_DAYS = 45
 INTEREST_8H = 1e-4
 CLAMP_8H = 5e-4
+CASH_HURDLE = 0.04
 
 
 def rebuild_funding(premium: pd.Series) -> pd.Series:
@@ -70,8 +75,8 @@ def _merge(path: Path, new: pd.DataFrame) -> pd.DataFrame:
 def _candles(coin: str, start_ms: int, now_ms: int, fetch: Callable) -> pd.DataFrame:
     rows = fetch({"type": "candleSnapshot", "req": {"coin": coin, "interval": "1d", "startTime": start_ms, "endTime": now_ms}})
     if not rows:
-        return pd.DataFrame(columns=["c", "v"], dtype=float)
-    d = pd.DataFrame({"c": [float(r["c"]) for r in rows], "v": [float(r["v"]) for r in rows]}, index=pd.to_datetime([r["t"] for r in rows], unit="ms"))
+        return pd.DataFrame(columns=["c", "v", "h", "l"], dtype=float)
+    d = pd.DataFrame({k: [float(r[k]) for r in rows] for k in "cvhl"}, index=pd.to_datetime([r["t"] for r in rows], unit="ms"))
     return d[d.index < pd.Timestamp(now_ms, unit="ms").floor("D")]            # closed days only
 
 
@@ -90,25 +95,32 @@ def _funding(coin: str, start_ms: int, now_ms: int, fetch: Callable) -> pd.DataF
     return pd.DataFrame({"rate": [float(r["fundingRate"]) for r in rows]}, index=pd.to_datetime([r["time"] for r in rows], unit="ms"))
 
 
-# ------------------------------------------------------------------------------------------------ floor carry
-def floor_score(data: Dict[str, pd.DataFrame], start: pd.Timestamp = START) -> pd.Series:
-    r, _, _ = carry_book(data)
-    return r[r.index >= start]
+# ------------------------------------------------------------------------------------------------ hedged carry
+def spot_markets(fetch: Callable) -> Dict[str, str]:
+    """Most traded USDC market of each spot token."""
+    spot, sctx = fetch({"type": "spotMetaAndAssetCtxs"})
+    tok = {t["index"]: t["name"] for t in spot["tokens"]}
+    vol = {x["coin"]: float(x.get("dayNtlVlm", 0)) for x in sctx}
+    best: Dict[str, str] = {}
+    for u in spot["universe"]:
+        if tok[u["tokens"][1]] == "USDC" and vol.get(u["name"], 0) > vol.get(best.get(tok[u["tokens"][0]], ""), -1):
+            best[tok[u["tokens"][0]]] = u["name"]
+    return best
 
 
-def refresh_floor(now_ms: int, fetch: Callable, root: Path = LIVE / "carry") -> Dict[str, pd.DataFrame]:
-    """Each coin starts at its first day with $100k of spot volume, as cluster 44 does, from the research files, and is extended here."""
-    from ..hl_edge import load_carry
-    pairs = json.load(open("data/hl/carry/pairs.json", encoding="utf-8"))
-    base = load_carry(100_000.0)
-    out = {}
+def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> Dict[str, pd.DataFrame]:
+    """The research files extended with recent days, so positions on the first forward day are what the rules would really hold."""
+    market = spot_markets(fetch)
+    base = load_pairs(quiet=True)
     start = int((pd.Timestamp(now_ms, unit="ms") - pd.Timedelta(days=30)).timestamp() * 1000)
-    for perp, tok in CARRY.items():
-        spot = _merge(root / f"{tok}_spot.parquet", _candles(pairs[tok], start, now_ms, fetch))["c"]
-        px = _merge(root / f"{perp}_perp.parquet", _candles(perp, start, now_ms, fetch))["c"]
+    out = {}
+    for perp, old in base.items():
+        tok = PAIRS[perp]
+        sp = _merge(root / f"{tok}_spot.parquet", _candles(market[tok], start, now_ms, fetch))
+        pp = _merge(root / f"{perp}_perp.parquet", _candles(perp, start, now_ms, fetch))
         fu = _merge(root / f"{perp}_funding.parquet", _funding(perp, start, now_ms, fetch))["rate"]
-        old = base[perp]
-        d = pd.concat([old, pd.DataFrame({"spot": spot, "perp": px}).dropna()])
+        new = pd.DataFrame({"spot": sp["c"], "usd": sp["c"] * sp["v"], "perp": pp["c"], "h": pp["h"], "l": pp["l"]}).dropna()
+        d = pd.concat([old[old.index < pd.Timestamp(now_ms, unit="ms").floor("D")], new])
         d = d[~d.index.duplicated(keep="last")].sort_index()
         f = pd.concat([old.attrs["funding"], fu])
         d.attrs["funding"] = f[~f.index.duplicated(keep="last")].sort_index()
@@ -193,6 +205,14 @@ def verdict_floor(daily: pd.Series) -> dict:
     return {"weeks": n, "total_return": round(total, 5), "ann_return": round((1 + total) ** (365 / max(len(daily), 1)) - 1, 4) if len(daily) else 0.0, "worst_day": round(worst, 5), "verdict": v}
 
 
+def verdict_yield(daily: pd.Series) -> dict:
+    """12 weeks, annualised net return of at least the cash-like 4 %, and no book day worse than -1 %."""
+    out = verdict_floor(daily)
+    if out["verdict"] == "CANDIDATE" and out["ann_return"] < CASH_HURDLE:
+        out["verdict"] = "FAILED"
+    return out
+
+
 def verdict_carry(daily: pd.Series) -> dict:
     """The macro shadow's bar: 52+ weeks, t >= 2 on weekly returns, mean above zero."""
     if not len(daily):
@@ -219,10 +239,13 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
     fetch = fetch or (lambda body: post(body, pause=1.5))
     state.mkdir(parents=True, exist_ok=True)
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(START.date()), "capital": 0}
-    data = refresh_floor(int(now.timestamp() * 1000), fetch)
-    fl = floor_score(data)
-    fl.to_frame("net").to_parquet(state / "floor_daily.parquet")
-    out["floor_carry"] = verdict_floor(fl)
+    data = refresh_pairs(int(now.timestamp() * 1000), fetch)
+    books = {"floor_carry": (fixed_with_margin(data, sorted(CORE))[0], verdict_floor), "hype_carry": (fixed_with_margin(data, ["HYPE"])[0], verdict_yield),
+             "rotation_calm": (rotation_book(data, margin=True, max_rise=MAX_RISE)[0], verdict_yield)}
+    for name, (r, verdict) in books.items():
+        r = r[r.index >= START]
+        r.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        out[name] = verdict(r)
     d = refresh_carry(now, fetch, get)
     w = carry_weights(d["signal"], d["P"], d["V"])
     sc = carry_score(w, d["P"], d["V"], d["F"])

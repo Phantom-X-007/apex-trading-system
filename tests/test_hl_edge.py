@@ -151,6 +151,13 @@ def test_floor_verdict():
     assert hl_shadow.verdict_floor(s)["verdict"] == "FAILED"
 
 
+def test_yield_verdict_must_beat_cash():
+    i = pd.date_range("2026-11-05", periods=7 * 12, freq="D")
+    assert hl_shadow.verdict_yield(pd.Series(1e-4, index=i))["verdict"] == "FAILED"             # about 3.7 %/yr
+    assert hl_shadow.verdict_yield(pd.Series(3e-4, index=i))["verdict"] == "CANDIDATE"          # about 11.6 %/yr
+    assert hl_shadow.verdict_yield(pd.Series(3e-4, index=i[:20]))["verdict"] == "COLLECTING"
+
+
 def test_carry_verdict_needs_a_year():
     i = pd.date_range("2026-11-05", periods=100, freq="D")
     r = pd.Series(np.random.default_rng(3).normal(0.002, 0.001, 100), index=i)
