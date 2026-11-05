@@ -20,6 +20,7 @@ BOOK_STALE_H = 30
 RUNNER_STALE_H = 30
 TAPE_STALE_MIN = 10
 MIN_DISK_GB = 40.0
+MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so scoring and the runner fail too
 HEDGE_GAP_ALERT = 0.01
 BOOKS = ("hl_core", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
@@ -35,7 +36,21 @@ def _age_h(iso: Optional[str], now: pd.Timestamp) -> Optional[float]:
     return (now - pd.Timestamp(iso)) / pd.Timedelta(hours=1) if iso else None
 
 
-def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE) -> Tuple[List[str], List[str]]:
+def commit_free_gb() -> Optional[float]:
+    """Memory plus page file still available to programs. None where it cannot be read."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in ("phys", "phys_free", "page", "page_free", "virt", "virt_free", "ext")]
+
+    st = Status()
+    st.length = ctypes.sizeof(Status)
+    return st.page_free / 1e9 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) else None
+
+
+def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None) -> Tuple[List[str], List[str]]:
     """(lines to print, problems)"""
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
     lines, bad = [], []
@@ -92,6 +107,11 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     lines.append(f"Disk free: {free:.0f} GB")
     if free < MIN_DISK_GB:
         bad.append(f"disk is low: {free:.0f} GB free, and the recorder stops at 20")
+    commit = commit_free_gb() if commit_gb is None else commit_gb
+    if commit is not None:
+        lines.append(f"Memory free including page file: {commit:.0f} GB")
+        if commit < MIN_COMMIT_GB:
+            bad.append(f"memory is nearly gone: {commit:.1f} GB left. Find the process holding it; SearchIndexer has done this before")
     return lines, bad
 
 

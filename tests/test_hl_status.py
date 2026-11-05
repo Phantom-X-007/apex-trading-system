@@ -27,7 +27,7 @@ def setup(tmp_path, ran_h=1.0, verdict="COLLECTING", run_h=1.0, risk=None, gap=0
 
 
 def test_healthy(tmp_path):
-    bad = check(**setup(tmp_path))[1]
+    bad = check(**setup(tmp_path), commit_gb=30.0)[1]
     assert all("disk" in x for x in bad)
 
 
@@ -57,6 +57,15 @@ def test_hedge_gap_is_reported(tmp_path):
 
 def test_stopped_recorder_is_reported(tmp_path):
     assert "recorder has stopped" in _problems(tmp_path, tape_age_s=3600)
+
+
+def test_low_memory_is_reported(tmp_path):
+    bad = " ".join(check(**setup(tmp_path), commit_gb=0.3)[1])
+    assert "memory is nearly gone" in bad
+
+
+def test_enough_memory_is_not_reported(tmp_path):
+    assert not any("memory" in x for x in check(**setup(tmp_path), commit_gb=30.0)[1])
 
 
 def test_nothing_on_disk_is_not_healthy(tmp_path):

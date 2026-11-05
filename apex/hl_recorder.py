@@ -15,6 +15,7 @@ import csv
 import gzip
 import json
 import shutil
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -42,11 +43,27 @@ FIELDS = {"trades": ["time", "coin", "side", "px", "sz", "tid", "buyer", "seller
           "ctx": ["time", "coin", "mark", "oracle", "mid", "funding", "premium", "oi", "day_ntl"]}
 
 
+def skip_indexing(path: Path) -> bool:
+    """Tell Windows Search to leave the tape alone. Files rewritten every few seconds are the worst case for an indexer, and new files inherit this from the folder."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    NOT_CONTENT_INDEXED = 0x2000
+    k = ctypes.windll.kernel32
+    k.GetFileAttributesW.restype = ctypes.c_uint32
+    now = k.GetFileAttributesW(str(path))
+    if now == 0xFFFFFFFF:
+        return False
+    return bool(k.SetFileAttributesW(str(path), now | NOT_CONTENT_INDEXED))
+
+
 class Tape:
     """Buffers rows and appends them to hourly files. A new gzip member per flush means a crash loses only the unflushed rows."""
 
     def __init__(self, root: Path = ROOT):
         self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        skip_indexing(self.root)
         self.buf: Dict[Tuple[str, str], List[list]] = defaultdict(list)
         self.rows = 0
 

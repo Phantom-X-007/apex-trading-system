@@ -1,6 +1,8 @@
 """The tape must be readable after a crash, keep every trade, and never make a thin book look cheap."""
 import ast
 import gzip
+import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +81,17 @@ def test_each_flush_survives_on_its_own_and_splits_by_hour(tmp_path):
     with gzip.open(files[0], "rt", encoding="utf-8") as f:
         assert len(f.read().strip().splitlines()) == 3                 # one header, two rows
     assert len(hr.read_tape("trades", tmp_path)) == 3
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows attribute")
+def test_tape_is_excluded_from_search_indexing_and_new_files_inherit_it(tmp_path):
+    NOT_INDEXED = 0x2000
+    t = hr.Tape(tmp_path / "tape")
+    t.add("trades", [T, "BTC", "B", 1, 1, 1, "a", "b"])
+    t.flush()
+    f = next((tmp_path / "tape" / "trades").glob("*/*.csv.gz"))
+    assert os.stat(tmp_path / "tape").st_file_attributes & NOT_INDEXED
+    assert os.stat(f).st_file_attributes & NOT_INDEXED
 
 
 def test_walk_cost():
