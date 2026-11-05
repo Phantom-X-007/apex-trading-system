@@ -476,5 +476,10 @@ No change to any strategy rule or trial count. Each fault was put back on its ow
 | One reading could trip a limit that stays tripped | A bad price could flatten the book until cleared by hand | Re-read after 20 seconds before a new trip. If no second price comes, the first stands |
 | Journal written only at the end | A crash after orders went out left no record | Written whatever happens. Status `error`, retried next hour |
 | Nothing noticed if the hourly limit check stopped | Up to 30 hours unwatched with positions open | Status view reports it after 3 hours |
+| The limit check ran after scoring and, on the PC, after the older fund cycle | About 15 minutes late once a day. A failed fund cycle skipped it, and a hung score would stop it for good | A limit pass runs first in both ticks. On the server, a score over 45 minutes is killed |
+| A limit pass could use up the day's trade | A move in the same hour as fresh targets would delay those targets 20 hours | The limit pass leaves the schedule's clock alone and uses its own order ids |
+| Targets written in place | A crash mid-write left a damaged file | Written whole or not at all |
+| A missing or damaged targets file stopped a flatten | A tripped limit could not get out | A tripped limit flattens without targets. Anything else holds and reports `no_targets` |
+| A fault on the paper run skipped the testnet run | One venue's fault stopped the other's limits | Each runs on its own |
 
 Not covered: while the venue's API is down the limits cannot act, and the hourly task runs only while the owner is logged on. Both matter before real money.

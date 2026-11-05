@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -190,10 +191,11 @@ def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
     return out
 
 
-def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False) -> dict:
-    """resize: HYPE has moved far enough to matter for the short's margin. Stale targets must not block taking that risk down."""
+def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False, tag: str = "") -> dict:
+    """resize: HYPE has moved far enough to matter for the short's margin. Stale targets must not block taking that risk down.
+    tag keeps a limit pass's order ids apart from the scheduled pass later in the same hour, which the venue would refuse as repeats."""
     state.mkdir(parents=True, exist_ok=True)
-    cycle_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}"
+    cycle_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}{tag}"
     mids = venue.mids()
     px = mids.get(HEDGE_COIN)
     if not px:
@@ -295,18 +297,30 @@ def did_its_job(rec: dict) -> bool:
     return rec["status"] == "traded" and not rec.get("failed") and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
 
 
-def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False) -> dict:
+def flat_targets(now: pd.Timestamp) -> dict:
+    """All a flatten needs. Getting out must not depend on a file that may be missing or damaged."""
+    return {"as_of": str(now.date()), "binance_sleeve_perps": {}, "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": 0.0}}
+
+
+def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False, limits_only: bool = False) -> dict:
+    """limits_only: act on a limit or a big move but leave the daily trade alone. Run before scoring, so a slow or hung score cannot delay
+    the limits, and so the day's trade still goes out afterwards on the fresh targets."""
     state = Path(state or (STATE / ("testnet" if testnet else "paper")))
     state.mkdir(parents=True, exist_ok=True)
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
-    if not TARGETS.exists():
-        return {"status": "no_targets"}
     venue, spot = build(testnet, state)
     trigger, px = watch(venue, spot, state, now)
     _save(state / "last_watch.json", {"ran": now.isoformat()})
-    if not (force or trigger or due(state, now)):
+    if not (force or trigger or (not limits_only and due(state, now))):
         return {"status": "watched"}
-    rec = cycle(venue, spot, read_targets(), state, now, resize=bool(trigger and trigger.startswith(MOVE_PREFIX)))
+    moved = bool(trigger and trigger.startswith(MOVE_PREFIX))
+    try:
+        targets = read_targets()
+    except (OSError, ValueError) as e:                      # JSONDecodeError is a ValueError
+        if moved or not trigger:
+            return {"status": "no_targets", "reason": f"{type(e).__name__}: {str(e)[:200]}"}
+        targets = flat_targets(now)
+    rec = cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else "")
     rec["trigger"] = trigger or ("forced" if force else "schedule")
     st = _load(state / "risk.json")
     if px and not rec.get("failed") and (rec["status"] in ("traded", "resized", "flattened")):      # a resize that did not happen must keep firing
@@ -314,8 +328,22 @@ def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Ti
     _save(state / "risk.json", st)
     last = _load(state / "last_run.json")
     _save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0),
-                                    "last_traded": now.isoformat() if did_its_job(rec) else last.get("last_traded")})
+                                    "last_traded": now.isoformat() if did_its_job(rec) and not limits_only else last.get("last_traded")})
     return rec
+
+
+def hourly(limits_only: bool = False) -> dict:
+    """The hour's call for the scheduler. Paper, plus the testnet if switched on. A fault on one venue must not stop the other's limits."""
+    out, faults = {}, []
+    for name, testnet in [("paper", False)] + ([("testnet", True)] if os.environ.get("APEX_HL_CORE_TESTNET") == "1" else []):
+        try:
+            r = run(testnet, limits_only=limits_only)
+            out[name] = {x: r.get(x) for x in ("status", "trigger", "failed", "equity", "hedge_gap")}
+        except Exception as e:                              # ccxt and requests raise many types
+            faults.append(f"{name}: {type(e).__name__}: {str(e)[:200]}")
+    if faults:
+        raise RuntimeError(f"{'; '.join(faults)}. Finished: {json.dumps(out, default=str)}")
+    return out
 
 
 if __name__ == "__main__":

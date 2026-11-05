@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import time
 import zipfile
 from pathlib import Path
@@ -297,6 +298,16 @@ def core_targets(w_last: pd.Series, scale: float, hype_on: bool, as_of: str) -> 
             "hype_sleeve": {"spot_HYPE": round(hedge, 5), "perp_HYPE": round(-hedge, 5)}, "note": "Fractions of capital. Paper only, no orders."}
 
 
+def save_targets(path: Path, targets: dict) -> None:
+    """Whole or not at all: the runner reads this file, and a crash or a killed score must not leave half of it behind."""
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(targets, indent=1))
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
 def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     p = state / "summary.json"
     if not p.exists():
@@ -336,7 +347,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
     scale = float(sleeve_scale(pd.concat([live_net, pd.Series([0.0], index=[next_day])])).iloc[-1])    # the scale for the coming day
     h = data["HYPE"]
     targets = core_targets(latest, scale, bool(carry_positions(h.attrs["funding"], h.index).iloc[-1]), str(w.index[-1].date()))
-    (state / "hl_core_targets.json").write_text(json.dumps(targets, indent=1), encoding="utf-8")
+    save_targets(state / "hl_core_targets.json", targets)
     out["hl_core"]["longs"] = sum(x > 0 for x in targets["binance_sleeve_perps"].values())
     out["hl_core"]["shorts"] = sum(x < 0 for x in targets["binance_sleeve_perps"].values())
     tmp = state / "summary.tmp"

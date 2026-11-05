@@ -411,3 +411,96 @@ def test_limit_check_failing_on_the_venue_never_writes_a_false_state(tmp_path, m
     with pytest.raises(ConnectionError):
         hx.run(state=tmp_path, now=T0)
     assert not (tmp_path / "last_watch.json").exists()                 # the status view then says the limits are not being checked
+
+
+# ---- the limit pass: runs before scoring, so scoring can never delay it ----
+
+def _limit_rig(tmp_path, monkeypatch, prices, read=None):
+    monkeypatch.setattr(hx, "read_targets", read or (lambda path=None: targets(as_of="2026-11-05", hedge=0.0, perps={"BTC": 0.4})))
+    monkeypatch.setattr(hx, "build", lambda testnet, state: (PaperVenue(state, lambda: prices[0], equity=10_000.0, cost_bp=0.0), hx.PaperSpot(state, cost_bp=0.0)))
+
+
+def _bad_file(path=None):
+    raise json.JSONDecodeError("half a file", "", 0)
+
+
+def test_limit_pass_leaves_the_daily_trade_for_after_scoring(tmp_path, monkeypatch):
+    prices = [dict(MIDS)]
+    _limit_rig(tmp_path, monkeypatch, prices)
+    assert hx.run(state=tmp_path, now=NOW, limits_only=True)["status"] == "watched"
+    assert not (tmp_path / "journal.jsonl").exists() and (tmp_path / "last_watch.json").exists()
+    assert hx.run(state=tmp_path, now=NOW)["status"] == "traded"
+
+
+def test_limit_pass_flattens_a_breach(tmp_path, monkeypatch):
+    prices = [dict(MIDS)]
+    _limit_rig(tmp_path, monkeypatch, prices)
+    hx.run(state=tmp_path, now=NOW)
+    prices[0] = {**MIDS, "BTC": 70.0}
+    r = hx.run(state=tmp_path, now=NOW + pd.Timedelta(hours=1), limits_only=True)
+    assert r["status"] == "flattened" and "drawdown" in r["trigger"]
+
+
+def test_a_move_in_the_limit_pass_does_not_use_up_the_days_fresh_trade(tmp_path, monkeypatch):
+    _run(tmp_path, monkeypatch, MIDS, T0)
+    moved = {**MIDS, "HYPE": 13.0}
+    later = T0 + pd.Timedelta(hours=21)                                # the daily trade is due in this hour too
+    monkeypatch.setattr(hx, "read_targets", lambda path=None: targets(as_of="2026-11-05"))
+    monkeypatch.setattr(hx, "build", lambda testnet, state: (PaperVenue(state, lambda: moved, equity=10_000.0, cost_bp=0.0), hx.PaperSpot(state, cost_bp=0.0)))
+    first = hx.run(state=tmp_path, now=later, limits_only=True)
+    assert "moved" in first["trigger"] and first["cycle"].endswith("-limit")
+    second = hx.run(state=tmp_path, now=later)
+    assert second["trigger"] == "schedule" and second["cycle"] != first["cycle"]     # the same id would make the venue refuse its orders as repeats
+
+
+def test_a_damaged_targets_file_cannot_stop_a_flatten(tmp_path, monkeypatch):
+    prices = [dict(MIDS)]
+    _limit_rig(tmp_path, monkeypatch, prices)
+    hx.run(state=tmp_path, now=NOW)
+    _limit_rig(tmp_path, monkeypatch, prices, read=_bad_file)
+    prices[0] = {**MIDS, "BTC": 70.0}
+    r = hx.run(state=tmp_path, now=NOW + pd.Timedelta(hours=1), limits_only=True)
+    assert r["status"] == "flattened" and r["failed"] == 0
+    assert not PaperVenue(tmp_path, lambda: prices[0], equity=10_000.0).account()[1]
+
+
+def test_a_damaged_targets_file_never_means_trading_to_flat(tmp_path, monkeypatch):
+    """Only a tripped limit may use the empty targets. A schedule or a move must not read them as an instruction to sell everything."""
+    prices = [dict(MIDS)]
+    _limit_rig(tmp_path, monkeypatch, prices)
+    hx.run(state=tmp_path, now=NOW)
+    lines = (tmp_path / "journal.jsonl").read_text().count("\n")
+    _limit_rig(tmp_path, monkeypatch, prices, read=_bad_file)
+    r = hx.run(state=tmp_path, now=NOW + pd.Timedelta(hours=21))
+    assert r["status"] == "no_targets" and "JSONDecodeError" in r["reason"]
+    assert (tmp_path / "journal.jsonl").read_text().count("\n") == lines
+
+
+def test_one_venue_failing_does_not_stop_the_others_limits(monkeypatch):
+    ran = []
+
+    def fake(testnet=False, **kw):
+        ran.append(testnet)
+        if not testnet:
+            raise ConnectionError("paper prices down")
+        return {"status": "watched"}
+
+    monkeypatch.setattr(hx, "run", fake)
+    monkeypatch.setenv("APEX_HL_CORE_TESTNET", "1")
+    with pytest.raises(RuntimeError, match="paper prices down"):
+        hx.hourly(limits_only=True)
+    assert ran == [False, True]
+
+
+def test_targets_are_written_whole_or_not_at_all(tmp_path, monkeypatch):
+    from apex.fund import hl_shadow
+    path = tmp_path / "hl_core_targets.json"
+    hl_shadow.save_targets(path, {"as_of": "old"})
+
+    def crash(self, target):
+        raise OSError("power cut")
+
+    monkeypatch.setattr(Path, "replace", crash)
+    with pytest.raises(OSError):
+        hl_shadow.save_targets(path, {"as_of": "new"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"as_of": "old"}

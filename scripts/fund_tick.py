@@ -93,6 +93,11 @@ if __name__ == "__main__":
         print("another cycle is running; skipped")
         sys.exit(0)
     try:
+        def hl_limits():
+            from apex.live import hl_core_exec as hx
+            return hx.hourly(limits_only=True)
+        isolated("hl_limits", hl_limits)                               # first: the older fund cycle below can raise, and scoring can take 15 minutes
+
         rec = build_fund().cycle()
         print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
         write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
@@ -111,10 +116,7 @@ if __name__ == "__main__":
 
         def hl_core_exec():
             from apex.live import hl_core_exec as hx
-            out = {"paper": hx.run()}
-            if os.environ.get("APEX_HL_CORE_TESTNET") == "1":          # testnet only: this module has no mainnet path
-                out["testnet"] = hx.run(testnet=True)
-            return {k: {x: v.get(x) for x in ("status", "trigger", "failed", "equity", "hedge_gap")} for k, v in out.items()}
+            return hx.hourly()                                         # testnet only if switched on: this module has no mainnet path
 
         def committee():
             from apex.fund.committee import build, run_round

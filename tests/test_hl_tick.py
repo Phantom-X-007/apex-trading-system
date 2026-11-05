@@ -1,5 +1,7 @@
 """The server loop: one step failing must not stop the limit checks, and the timing must hold across the hour."""
 import importlib.util
+import subprocess
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -23,6 +25,38 @@ def test_a_failed_step_does_not_stop_the_next():
 
     assert tick.once({"a": bad, "b": lambda: ran.append(1) or "ok"}) == {"a": False, "b": True}
     assert ran == [1]
+
+
+def test_limits_run_before_scoring_and_the_trade_after_it():
+    order = list(tick.STEPS)
+    assert order.index("hl_limits") == 0
+    assert order.index("hl_limits") < order.index("hl_books") < order.index("hl_core_exec")
+
+
+def test_a_hung_score_is_killed_and_the_limits_are_not_stopped():
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        tick.limited("import time; time.sleep(60)", limit_s=1)
+    assert time.monotonic() - started < 30
+
+
+def test_a_failed_score_reports_why():
+    with pytest.raises(RuntimeError, match="boom"):
+        tick.limited("raise ValueError('boom')")
+
+
+def test_scoring_runs_under_the_limit(monkeypatch):
+    from apex.fund import hl_shadow
+    seen = []
+    monkeypatch.setattr(hl_shadow, "due", lambda *a, **k: True)
+    monkeypatch.setattr(tick, "limited", lambda code, **k: seen.append(code) or "scored")
+    assert tick.hl_books() == "scored" and "hl_shadow.run()" in seen[0]
+
+
+def test_the_pc_tick_checks_limits_before_anything_that_can_fail_first():
+    """fund_tick's older fund cycle can raise, which jumps past everything after it."""
+    src = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
+    assert src.index('isolated("hl_limits"') < src.index("build_fund().cycle()")
 
 
 def test_tick_has_no_mainnet_option():

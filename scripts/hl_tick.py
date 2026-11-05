@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -20,6 +21,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+SCORING_LIMIT_S = 45 * 60    # a normal pass takes about 15 minutes. This leaves room for it and still reaches the next hour's limits on time
 
 
 def seconds_to_next(now: pd.Timestamp, minute: int = 6, second: int = 30) -> float:
@@ -29,17 +31,29 @@ def seconds_to_next(now: pd.Timestamp, minute: int = 6, second: int = 30) -> flo
     return (at - now).total_seconds()
 
 
+def hl_limits():
+    from apex.live import hl_core_exec as hx
+    return hx.hourly(limits_only=True)
+
+
+def limited(code: str, limit_s: float = SCORING_LIMIT_S) -> str:
+    """Runs code in its own process and kills it at the limit. A thread could not be killed, and a hung score would stop every later hour's limits."""
+    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit_s)
+    if r.returncode:
+        raise RuntimeError(r.stderr[-800:])
+    return r.stdout.strip()
+
+
 def hl_books():
     from apex.fund import hl_shadow
-    return hl_shadow.run() if hl_shadow.due() else "not_due"
+    if not hl_shadow.due():
+        return "not_due"
+    return limited("import json; from apex.fund import hl_shadow; print(json.dumps(hl_shadow.run(), default=str))")
 
 
 def hl_core_exec():
     from apex.live import hl_core_exec as hx
-    out = {"paper": hx.run()}
-    if os.environ.get("APEX_HL_CORE_TESTNET") == "1":
-        out["testnet"] = hx.run(testnet=True)
-    return {k: {x: v.get(x) for x in ("status", "trigger", "failed", "equity", "hedge_gap")} for k, v in out.items()}
+    return hx.hourly()
 
 
 def hl_health():
@@ -47,7 +61,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_books": hl_books, "hl_core_exec": hl_core_exec, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

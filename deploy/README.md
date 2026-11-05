@@ -37,7 +37,7 @@ docker compose -f deploy/compose.yml up -d --build
 docker compose -f deploy/compose.yml exec tick python -m apex.hl_status
 ```
 
-The first scoring pass takes about 15 minutes, as it paces its requests. The hour's limit check runs after it, so that check can run up to 15 minutes late once a day.
+The first scoring pass takes about 15 minutes, as it paces its requests. The hour's limit check runs before it, and a score that hangs is killed after 45 minutes, so scoring cannot delay the limits.
 
 ## Alerts
 
