@@ -138,6 +138,11 @@ if __name__ == "__main__":
         isolated("hl_core_exec", hl_core_exec)
         isolated("committee", committee)
         isolated("memo", memo)
+
+        def hl_health():
+            from apex.hl_status import alert
+            return alert()
+        isolated("hl_health", hl_health)
     except Exception as e:
         traceback.print_exc()
         try:

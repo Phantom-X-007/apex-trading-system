@@ -6,7 +6,7 @@ import time
 
 import pandas as pd
 
-from apex.hl_status import check
+from apex.hl_status import alert, check
 
 
 def setup(tmp_path, ran_h=1.0, verdict="COLLECTING", run_h=1.0, risk=None, gap=0.0, tape_age_s=30):
@@ -66,6 +66,36 @@ def test_low_memory_is_reported(tmp_path):
 
 def test_enough_memory_is_not_reported(tmp_path):
     assert not any("memory" in x for x in check(**setup(tmp_path), commit_gb=30.0)[1])
+
+
+def test_owner_is_told_once_and_again_only_if_it_returns(tmp_path):
+    sent = []
+    kw = dict(path=tmp_path / "alerts.json", notify=sent.append, commit_gb=30.0)
+    dirs = setup(tmp_path, tape_age_s=3600)
+    alert(**kw, **dirs)
+    assert len(sent) == 1 and "recorder has stopped" in sent[0]
+    os.utime(next((tmp_path / "tape").rglob("*.gz")), (time.time() - 7200, time.time() - 7200))
+    alert(**kw, **dirs)                                                # same problem, a different number of minutes
+    assert len(sent) == 1
+    os.utime(next((tmp_path / "tape").rglob("*.gz")))
+    alert(**kw, **dirs)                                                # cleared
+    os.utime(next((tmp_path / "tape").rglob("*.gz")), (time.time() - 3600, time.time() - 3600))
+    alert(**kw, **dirs)                                                # back again
+    assert len(sent) == 2
+
+
+def test_a_failed_message_is_tried_again_next_hour(tmp_path):
+    def fail(_):
+        raise OSError("no session")
+    p = tmp_path / "alerts.json"
+    dirs = setup(tmp_path, tape_age_s=3600)
+    try:
+        alert(path=p, notify=fail, commit_gb=30.0, **dirs)
+    except OSError:
+        pass
+    sent = []
+    alert(path=p, notify=sent.append, commit_gb=30.0, **dirs)
+    assert len(sent) == 1
 
 
 def test_nothing_on_disk_is_not_healthy(tmp_path):

@@ -5,7 +5,9 @@ Says what is healthy and what is not, from what is on disk. Reads only. The exit
 from __future__ import annotations
 
 import json
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -16,6 +18,7 @@ SHADOW = Path("state/fund/hl_shadow")
 EXEC = Path("state/hl_core_exec")
 TAPE = Path("data/hl/tape")
 TICK_LOG = Path("logs/fund_tick.log")
+ALERTS = Path("state/hl_alerts.json")
 BOOK_STALE_H = 30
 RUNNER_STALE_H = 30
 TAPE_STALE_MIN = 10
@@ -113,6 +116,28 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         if commit < MIN_COMMIT_GB:
             bad.append(f"memory is nearly gone: {commit:.1f} GB left. Find the process holding it; SearchIndexer has done this before")
     return lines, bad
+
+
+def popup(text: str) -> None:
+    """A message on the owner's screen. Windows only; elsewhere the problem stays in the log and the status view."""
+    if sys.platform == "win32":
+        subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30)
+
+
+def _kind(problem: str) -> str:
+    return re.sub(r"[-+]?\d[\d.,]*%?", "#", problem)         # "stopped 12 min ago" and "stopped 72 min ago" are one problem
+
+
+def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
+    """Run the checks each hour and tell the owner once when a problem appears, and again only if it clears and comes back."""
+    bad = check(**kw)[1]
+    known = _json(Path(path)).get("problems", [])
+    fresh = [x for x in bad if _kind(x) not in known]
+    if fresh:
+        notify("APEX needs attention. " + " | ".join(fresh))         # if this raises, nothing is saved and the next hour tries again
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps({"problems": [_kind(x) for x in bad]}), encoding="utf-8")
+    return bad
 
 
 def main() -> int:
