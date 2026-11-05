@@ -59,6 +59,15 @@ def test_the_pc_tick_checks_limits_before_anything_that_can_fail_first():
     assert src.index('isolated("hl_limits"') < src.index("build_fund().cycle()")
 
 
+def test_no_source_file_is_left_out_of_git():
+    """`data/` once matched apex/data too, so a clean clone could not import and a backup would have looked complete without it."""
+    if not Path(".git").exists():
+        pytest.skip("not a git checkout")
+    out = subprocess.run(["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "apex", "scripts", "tests", "configs", "deploy", "docs"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    missing = [x for x in out.splitlines() if "__pycache__" not in x and not x.endswith(".pyc") and not x.endswith(".env")]
+    assert missing == []
+
+
 def test_tick_has_no_mainnet_option():
     src = Path("scripts/hl_tick.py").read_text(encoding="utf-8")
     assert "mainnet" not in src.replace("There is no mainnet path", "")

@@ -1,8 +1,8 @@
-data/
-state/
-reports/
-models/
-logs/
+/data/
+/state/
+/reports/
+/models/
+/logs/
 __pycache__/
 *.pyc
 .pytest_cache/
