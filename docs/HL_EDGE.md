@@ -410,3 +410,7 @@ The macro book uses ETF prices standing in for perps before they listed, and fai
 ### The market recorder, and what it must answer
 
 `apex/hl_recorder.py` records what cannot be downloaded later: every trade with both wallets, best bid and offer, order book depth, funding, premium and open interest. Nothing is decided from it until there is enough of it. The first question has a fixed comparison: **do the slippage figures every test here assumes, 2 bp for large coins and 6 bp for small ones, match the real book?** Half the spread plus walking the book, per side, at $1k, $10k and $100k, per coin. If reality is worse, the results above are overstated and that gets written here.
+
+### Cluster 55 result: `hl_prime` fails, `hl_core` stays
+
+2024-12-12 to 2026-09-30: Sharpe 1.70, CAGR 9.1 %, max DD 3.6 %, DSR 0.73, trailing 12 months +9.86 %. `hl_core` on the same dates: Sharpe 2.37, CAGR 12.9 %, max DD 5.4 %, DSR 0.94. The macro sleeve is unrelated (correlation -0.10 to the Binance sleeve, 0.02 to HYPE) but returned only 1.2 % a year at 10 % vol here, Sharpe 0.16. It reduces drawdown and costs more return than that is worth. Fails the DSR gate and the replacement rule. Macro keeps its own forward run, which will show if a longer record changes this.
