@@ -360,3 +360,13 @@ Half capital in each sleeve as registered, from 2026-11-05, no capital and no or
 - CANDIDATE after 12 weeks: annualised net return of at least 4 %, max drawdown under 10 %, and no day worse than -3 %.
 - FAILED on a day worse than -3 %, on drawdown of 10 % or more, or on missing the return at 12 weeks.
 - CANDIDATE lets the owner decide on a small live start. Real fills must then be compared with the costs assumed here, starting with the spot side.
+
+### Correction to the leverage table given to the owner on 2026-11-05
+
+That table scaled the whole of `hl_core`. The HYPE sleeve holds spot, which cannot be levered here without portfolio margin, whose rules are unconfirmed. So 5x, 10x and above were not available as shown. Only the Binance sleeve can be levered, and cluster 54 tests that.
+
+### Cluster 54: `core_turbo` (registered 2026-11-05, before running)
+
+Half capital in `hype_carry` at its existing size. Half in `binance_carry` at a higher volatility target, reduced as the whole book falls: the sleeve's scale is multiplied by max(0, 1 - drawdown / 25 %), using the book's drawdown from peak through the prior day. Two levels fixed now: 20 % and 30 % sleeve volatility. Firm-wide trial count goes to 54. Costs scale with size. Same dates as cluster 51, already seen, so only a forward run can confirm it.
+
+Reported: the gates, the sleeve's gross on its own capital (it must stay below 5x, the alt perp limit assumed here), and one-year block-bootstrap paths as recorded and at half the Sharpe. Passing does not raise the risk the forward run takes: `hl_core` stays at 1x unless the owner decides otherwise after its verdict.
