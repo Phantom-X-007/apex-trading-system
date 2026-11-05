@@ -414,3 +414,18 @@ The macro book uses ETF prices standing in for perps before they listed, and fai
 ### Cluster 55 result: `hl_prime` fails, `hl_core` stays
 
 2024-12-12 to 2026-09-30: Sharpe 1.70, CAGR 9.1 %, max DD 3.6 %, DSR 0.73, trailing 12 months +9.86 %. `hl_core` on the same dates: Sharpe 2.37, CAGR 12.9 %, max DD 5.4 %, DSR 0.94. The macro sleeve is unrelated (correlation -0.10 to the Binance sleeve, 0.02 to HYPE) but returned only 1.2 % a year at 10 % vol here, Sharpe 0.16. It reduces drawdown and costs more return than that is worth. Fails the DSR gate and the replacement rule. Macro keeps its own forward run, which will show if a longer record changes this.
+
+### The recorder's first answer: assumed slippage looks conservative at small size
+
+15 minutes on 2026-11-05 around 02:45 UTC, 45 coins, 84 depth snapshots each, no reconnects. Slippage per side on `hl_core`'s own positions, weighted by position, against about 3.5 bp assumed on the same weights:
+
+| Account | Median | 95th percentile | Weight beyond recorded depth or too thin |
+|---|---|---|---|
+| $10,000 | 0.76 bp | 1.71 bp | 0 % |
+| $100,000 | 1.16 bp | 2.38 bp | 21 % of snapshots |
+| $1,000,000 | 2.38 bp | 3.75 bp | 60 % of snapshots, so this understates it |
+| $10,000,000 | 3.77 bp | 5.10 bp | 82 % of weight, so not a usable figure |
+
+This is one quiet quarter hour with resting depth only, and a rebalance lands whenever it lands. Snapshots too thin to fill were left out rather than priced, so anything with a high too-thin share is understated: the first version kept 10 levels and now keeps all 20. It is not grounds to lower the costs in any test. The HYPE spot leg was not recorded, and spot is the most expensive side. Maker fills are not measured yet.
+
+The tape holds both wallets on every trade. In this sample the top 10 of 2,230 wallets were 40 % of two-sided volume and the top 100 were 77 %.
