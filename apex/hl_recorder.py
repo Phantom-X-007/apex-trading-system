@@ -30,6 +30,7 @@ BOOK_EVERY_MS = 10_000
 CTX_EVERY_MS = 60_000
 FLUSH_S = 15
 MIN_FREE_GB = 20.0
+HYPE_SPOT = "@107"           # the HYPE/USDC spot market: the hedge's most expensive side
 MAX_BACKOFF_S = 60
 DEPTH = 20                   # all the feed sends
 ASSUMED_LARGE_BP, ASSUMED_SMALL_BP = 2.0, 6.0
@@ -120,7 +121,7 @@ def subscriptions(coins: Iterable[str]) -> List[dict]:
     return out
 
 
-def top_coins(n: int = 30, extra: Iterable[str] = ("HYPE",)) -> List[str]:
+def top_coins(n: int = 30, extra: Iterable[str] = ("HYPE", HYPE_SPOT)) -> List[str]:
     """Most traded perps now, plus whatever the book currently holds."""
     from .hl_data import post
     meta, ctx = post({"type": "metaAndAssetCtxs"})

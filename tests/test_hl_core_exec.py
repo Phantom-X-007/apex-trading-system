@@ -165,6 +165,87 @@ def test_testnet_spot_stops_if_the_exchange_is_repointed():
     assert ex.sent == []
 
 
+def test_spot_order_ids_are_the_form_hyperliquid_requires(tmp_path):
+    """A readable id here would be rejected by the venue: it must be 0x and 32 hex characters."""
+    seen = []
+
+    class Spy(hx.PaperSpot):
+        def trade(self, side, qty, px, cloid):
+            seen.append(cloid)
+            return super().trade(side, qty, px, cloid)
+
+    v, s, _ = rig(tmp_path, Spy)
+    hx.cycle(v, s, targets(), tmp_path, NOW)
+    assert len(seen) == 1 and seen[0].startswith("0x") and len(seen[0]) == 34
+    int(seen[0], 16)
+
+
+class PoorSpot(hx.PaperSpot):
+    def free_cash(self):
+        return 1000.0
+
+
+def test_spot_wallet_short_of_cash_buys_what_it_can_and_says_so(tmp_path):
+    v, s, _ = rig(tmp_path, PoorSpot)
+    r = hx.cycle(v, s, targets(), tmp_path, NOW)
+    assert s.holding() == pytest.approx(1000.0 / 10.1, rel=1e-6)
+    assert v.account()[1]["HYPE"] == pytest.approx(-s.holding(), rel=1e-3)
+    assert any("short of cash" in n for n in r["notes"]) and abs(r["hedge_gap"]) < 0.01
+
+
+def test_hedge_gap_measures_only_the_hedge():
+    t = targets(perps={"HYPE": 0.05})
+    assert hx.hedge_gap(t, 100.0, -100.0 + 50.0, 10.0, 10_000.0) == pytest.approx(0.0)      # a 0.05 sleeve long is 50 HYPE at this size
+    assert hx.hedge_gap(targets(), 100.0, 0.0, 10.0, 10_000.0) == pytest.approx(0.10)
+
+
+def test_a_failed_short_is_written_down_as_a_gap(tmp_path):
+    v, s, _ = rig(tmp_path)
+    orig = v.submit
+
+    def reject_hype(o):
+        from apex.desk.execution import Fill
+        return Fill(o.coin, False, error="rejected") if o.coin == "HYPE" else orig(o)
+
+    v.submit = reject_hype
+    r = hx.cycle(v, s, targets(), tmp_path, NOW)
+    assert any("HEDGE GAP" in n for n in r["notes"]) and r["hedge_gap"] == pytest.approx(1 / 3, abs=0.001)
+
+
+def _run(tmp_path, monkeypatch, mids, now, force=False):
+    monkeypatch.setattr(hx, "read_targets", lambda path=None: targets(as_of=str((now - pd.Timedelta(days=1)).date())))
+    monkeypatch.setattr(hx, "TARGETS", tmp_path / "exists.json")
+    (tmp_path / "exists.json").write_text("{}")
+    monkeypatch.setattr(hx, "build", lambda testnet, state: (PaperVenue(state, lambda: mids, equity=10_000.0, cost_bp=0.0), hx.PaperSpot(state, cost_bp=0.0)))
+    return hx.run(state=tmp_path, now=now, force=force)
+
+
+def test_hourly_call_watches_without_trading_then_trades_on_schedule(tmp_path, monkeypatch):
+    assert _run(tmp_path, monkeypatch, MIDS, NOW)["status"] == "traded"
+    assert _run(tmp_path, monkeypatch, MIDS, NOW + pd.Timedelta(hours=1))["status"] == "watched"
+    assert _run(tmp_path, monkeypatch, MIDS, NOW + pd.Timedelta(hours=21))["trigger"] == "schedule"
+
+
+def test_big_hype_move_resizes_both_legs_between_daily_cycles(tmp_path, monkeypatch):
+    _run(tmp_path, monkeypatch, MIDS, NOW)
+    r = _run(tmp_path, monkeypatch, {**MIDS, "HYPE": 13.0}, NOW + pd.Timedelta(hours=2))
+    assert "moved" in r["trigger"] and r["status"] == "traded"
+    assert abs(r["hedge_gap"]) < 0.01
+
+
+def test_limit_breach_between_daily_cycles_flattens_within_the_hour(tmp_path, monkeypatch):
+    monkeypatch.setattr(hx, "read_targets", lambda path=None: targets(as_of="2026-11-05", hedge=0.0, perps={"BTC": 0.4}))
+    monkeypatch.setattr(hx, "TARGETS", tmp_path / "exists.json")
+    (tmp_path / "exists.json").write_text("{}")
+    prices = [dict(MIDS)]
+    monkeypatch.setattr(hx, "build", lambda testnet, state: (PaperVenue(state, lambda: prices[0], equity=10_000.0, cost_bp=0.0), hx.PaperSpot(state, cost_bp=0.0)))
+    hx.run(state=tmp_path, now=NOW)
+    prices[0] = {**MIDS, "BTC": 70.0}
+    r = hx.run(state=tmp_path, now=NOW + pd.Timedelta(hours=1))
+    assert r["status"] == "flattened" and "drawdown" in r["trigger"]
+    assert hx.run(state=tmp_path, now=NOW + pd.Timedelta(hours=2))["status"] == "watched"     # already flat: nothing to send, and it stays tripped
+
+
 def test_no_mainnet_signing_path():
     """Prices may be read from mainnet in paper mode. Nothing here may sign for it."""
     src = Path("apex/live/hl_core_exec.py").read_text(encoding="utf-8")

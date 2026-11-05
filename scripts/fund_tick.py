@@ -114,7 +114,7 @@ if __name__ == "__main__":
             out = {"paper": hx.run()}
             if os.environ.get("APEX_HL_CORE_TESTNET") == "1":          # testnet only: this module has no mainnet path
                 out["testnet"] = hx.run(testnet=True)
-            return {k: {x: v.get(x) for x in ("status", "reason", "failed", "equity")} for k, v in out.items()}
+            return {k: {x: v.get(x) for x in ("status", "trigger", "failed", "equity", "hedge_gap")} for k, v in out.items()}
 
         def committee():
             from apex.fund.committee import build, run_round

@@ -429,3 +429,29 @@ The macro book uses ETF prices standing in for perps before they listed, and fai
 This is one quiet quarter hour with resting depth only, and a rebalance lands whenever it lands. Snapshots too thin to fill were left out rather than priced, so anything with a high too-thin share is understated: the first version kept 10 levels and now keeps all 20. It is not grounds to lower the costs in any test. The HYPE spot leg was not recorded, and spot is the most expensive side. Maker fills are not measured yet.
 
 The tape holds both wallets on every trade. In this sample the top 10 of 2,230 wallets were 40 % of two-sided volume and the top 100 were 77 %.
+
+### Faults found reviewing the order runner before any testnet run
+
+- Spot order ids were readable text. Hyperliquid requires 0x and 32 hex characters, so testnet would have rejected every spot order. Fixed.
+- The runner acted about once a day, while the margin model assumes an hourly watch, and the 10 % and -3 % limits were read only when it traded. It now looks every hour: a limit breach flattens within the hour, and a 25 % HYPE move resizes both legs at once.
+- Nothing noticed a broken hedge. Each cycle now records the unhedged share of equity and writes down anything of 1 % or more. A spot wallet short of USDC buys what it can and says so. Moving USDC between wallets stays manual until a real testnet run confirms how it behaves.
+
+### Maker orders: the test and the bar (registered 2026-11-05, before any result)
+
+`apex/hl_maker.py`, on the recorded tape. Every 5 minutes per coin, both sides, a decision is simulated. Each path is costed against the mid at the decision, so a fill that came just before the price ran away is charged for it.
+
+- Taker: 4.5 bp plus half the spread.
+- Maker: rest at the touch at 1.5 bp. Filled only if the price trades through, or if opposite-side volume at the price exceeds the whole queue shown at the decision, which assumes last in line. Otherwise cross at the horizon as a taker, at the prices then.
+- Horizons 1, 5 and 15 minutes.
+
+Bar to use it: at least 30 days of tape, and at least 1 bp saved per side at one horizon on both the median coin and `hl_core`'s position weights. Until then all tests keep taker costs. Execution changes nothing about signals, so this adds no trial.
+
+### Cluster 56: wallet flow (registered 2026-11-05, before any of its data has been read)
+
+Firm-wide trial count becomes 56 when this runs, not before.
+
+- Aggressor from each trade's side. Each wallet's skill: mean 1-hour markout, in bp of the mid, of its aggressive fills over the trailing 14 days, needing at least 50 of them. Informed wallets: the top 50 at each hour. Forming the list uses no fill less than 1 hour old.
+- Signal per coin per hour: their net aggressive USD over the last hour, over the coin's trailing 7-day mean hourly volume.
+- Book: balanced top and bottom third across the recorded coins, flat under 15 with a signal, hourly, 10 % vol, taker costs from the tape's real spreads, funding charged.
+- Controls: 50 wallets at random from those with 50+ fills, and the signal one hour late.
+- When: at 90 days of tape or more. The last 30 days are locked until development passes at Sharpe above 1 net, with positive one-hour-late Sharpe, and a beat over the random wallets at t of 2 or more. At least three months of unseen tape then has to confirm it before any capital is discussed.

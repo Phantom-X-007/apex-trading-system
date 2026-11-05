@@ -1,0 +1,108 @@
+"""One view of the Hyperliquid system: python -m apex.hl_status
+
+Says what is healthy and what is not, from what is on disk. Reads only. The exit code is 1 if anything needs attention, so a scheduler can notice.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import pandas as pd
+
+SHADOW = Path("state/fund/hl_shadow")
+EXEC = Path("state/hl_core_exec")
+TAPE = Path("data/hl/tape")
+TICK_LOG = Path("logs/fund_tick.log")
+BOOK_STALE_H = 30
+RUNNER_STALE_H = 30
+TAPE_STALE_MIN = 10
+MIN_DISK_GB = 40.0
+HEDGE_GAP_ALERT = 0.01
+BOOKS = ("hl_core", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
+
+
+def _json(p: Path) -> dict:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _age_h(iso: Optional[str], now: pd.Timestamp) -> Optional[float]:
+    return (now - pd.Timestamp(iso)) / pd.Timedelta(hours=1) if iso else None
+
+
+def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE) -> Tuple[List[str], List[str]]:
+    """(lines to print, problems)"""
+    now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
+    lines, bad = [], []
+    s = _json(Path(shadow) / "summary.json")
+    age = _age_h(s.get("ran"), now)
+    if age is None:
+        bad.append("paper scoring has never run")
+    else:
+        lines.append(f"Paper scoring: last ran {age:.1f} h ago, started {s.get('start')}")
+        if age > BOOK_STALE_H:
+            bad.append(f"paper scoring is stale: {age:.0f} h old. Is the APEX fund task running?")
+    for b in BOOKS:
+        x = s.get(b)
+        if x:
+            extra = f", max DD {x['max_dd']:.2%}" if "max_dd" in x else ""
+            lines.append(f"  {b:15s} {x.get('verdict', '?'):11s} {x.get('weeks', 0):3d} weeks, return {x.get('total_return', 0):+.2%}{extra}")
+            if x.get("verdict") == "FAILED":
+                bad.append(f"{b} has FAILED its forward rule")
+    for mode in ("paper", "testnet"):
+        d = Path(exec_dir) / mode
+        run = _json(d / "last_run.json")
+        if not run:
+            if mode == "paper":
+                bad.append("the paper runner has never run")
+            continue
+        age = _age_h(run.get("ran"), now)
+        risk = _json(d / "risk.json")
+        lines.append(f"Runner {mode}: last traded {age:.1f} h ago, {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
+        if age > RUNNER_STALE_H:
+            bad.append(f"{mode} runner has not traded for {age:.0f} h")
+        if risk.get("tripped"):
+            bad.append(f"{mode} runner is flat after a limit: {risk['tripped']}. Clear risk.json by hand once understood")
+        if (d / "HALT").exists() or (d / "FLATTEN").exists():
+            bad.append(f"{mode} runner has an operator HALT or FLATTEN file in place")
+        gap = run.get("hedge_gap")
+        if gap is not None and abs(float(gap)) >= HEDGE_GAP_ALERT and not risk.get("tripped"):
+            bad.append(f"{mode} hedge gap {float(gap):+.2%} of equity")
+    newest, size, hours = None, 0, set()
+    if Path(tape).exists():
+        for f in Path(tape).rglob("*.csv.gz"):
+            st = f.stat()
+            size += st.st_size
+            newest = max(newest or st.st_mtime, st.st_mtime)
+            if f.parent.parent.name == "bbo":
+                hours.add(f"{f.parent.name}/{f.stem}")
+    if newest is None:
+        bad.append("the market recorder has recorded nothing")
+    else:
+        minutes = (now - pd.Timestamp(newest, unit="s")) / pd.Timedelta(minutes=1)
+        lines.append(f"Recorder: last write {minutes:.1f} min ago, {len(hours) / 24:.1f} days of tape, {size / 1e9:.2f} GB")
+        if minutes > TAPE_STALE_MIN:
+            bad.append(f"the market recorder has stopped: last write {minutes:.0f} min ago. Tape cannot be recovered afterwards")
+    free = shutil.disk_usage(".").free / 1e9
+    lines.append(f"Disk free: {free:.0f} GB")
+    if free < MIN_DISK_GB:
+        bad.append(f"disk is low: {free:.0f} GB free, and the recorder stops at 20")
+    return lines, bad
+
+
+def main() -> int:
+    lines, bad = check()
+    print("\n".join(lines))
+    print("\nNeeds attention:" if bad else "\nAll healthy.")
+    for x in bad:
+        print(" -", x)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,6 +9,9 @@ A failed spot order therefore leaves the book unhedged on the safe side: no shor
 
 Halts: a HALT file holds the cycle. A FLATTEN file, a drawdown of 10 % from peak, or a day worse than -3 % flattens everything and
 stays flat until the state is cleared by hand. Those two limits are hl_core's forward failure limits in docs/HL_EDGE.md.
+
+Called hourly. Targets are traded about once a day, but the limits and the hedge are watched every hour, as the margin model in
+docs/HL_EDGE.md assumes: a 25 % move in HYPE from its reference runs a cycle at once, which resizes both legs to their weights.
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ from typing import Callable, Dict, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import HL_TESTNET_API, Executioner, HyperliquidTestnetVenue, Order, PaperVenue, Venue
+from ..desk.execution import Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
 
 TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
@@ -37,6 +40,8 @@ MAX_DD = 0.10
 MAX_DAY_LOSS = 0.03
 RUN_EVERY_H = 20
 PAPER_EQUITY = 10_000.0
+RESIZE_MOVE = 0.25
+HEDGE_GAP_ALERT = 0.01       # a share of equity left unhedged that gets written down as a fault
 
 
 class PaperSpot:
@@ -50,6 +55,9 @@ class PaperSpot:
 
     def holding(self) -> float:
         return float(self.s["qty"])
+
+    def free_cash(self) -> float:
+        return float("inf")
 
     def net_value(self, px: float) -> float:
         return float(self.s["qty"]) * px + float(self.s["cash"])
@@ -74,6 +82,9 @@ class TestnetSpot:
 
     def holding(self) -> float:
         return float(self._balance().get(HEDGE_COIN, {}).get("total") or 0.0)
+
+    def free_cash(self) -> float:
+        return float(self._balance().get("USDC", {}).get("free") or 0.0)
 
     def net_value(self, px: float) -> float:
         b = self._balance()
@@ -139,6 +150,14 @@ def _save(path: Path, d: dict) -> None:
     tmp.replace(path)
 
 
+def hedge_gap(targets: dict, spot_qty: float, perp_qty: float, px: float, equity: float) -> float:
+    """Share of equity unhedged: spot, plus the short, less any HYPE the Binance sleeve means to hold. Zero is a true hedge."""
+    if equity <= 0:
+        return 0.0
+    sleeve = float(targets["binance_sleeve_perps"].get(HEDGE_COIN, 0.0)) * equity / px
+    return (spot_qty + perp_qty - sleeve) * px / equity
+
+
 def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
     """Paid over the mid at submission, in bp. This is what the backtest's cost assumption gets compared with."""
     out = {}
@@ -175,10 +194,15 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp) -> 
         age = data_age_hours(targets["as_of"], now)
         paused = (state / "HALT").exists()
         if not paused and age <= LIMITS.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
-            ok, err = spot.trade(1, missing, px, f"{cycle_id}-spot-buy")
-            rec["spot_orders"].append({"side": 1, "qty": missing, "ok": ok, "error": err})
-            if not ok:
-                rec["notes"].append("spot buy failed: the short stays at the spot actually held")
+            affordable = spot.free_cash() / (px * 1.01)         # room for the fee and a move while it fills
+            if affordable < missing:
+                rec["notes"].append(f"spot wallet short of cash: wanted {missing:.4f} HYPE, can afford {affordable:.4f}. Move USDC from the perp wallet")
+                missing = affordable
+            if missing * px > MIN_NOTIONAL:
+                ok, err = spot.trade(1, missing, px, _cloid(cycle_id, HEDGE_COIN, "spot-buy"))
+                rec["spot_orders"].append({"side": 1, "qty": missing, "ok": ok, "error": err})
+                if not ok:
+                    rec["notes"].append("spot buy failed: the short stays at the spot actually held")
         current = {c: q * mids.get(c, 0.0) / equity for c, q in pos.items()} if equity > 0 else {}
         d = review(perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0), current, equity, age, cycle_id=cycle_id, limits=LIMITS, paused=paused)
 
@@ -189,8 +213,12 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp) -> 
         short_now = abs(min(venue.account()[1].get(HEDGE_COIN, 0.0), 0.0))
         excess = spot.holding() - max(wanted_frac * equity / px, short_now)      # the sale can only follow the short
         if excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
-            ok, err = spot.trade(-1, excess, px, f"{cycle_id}-spot-sell")
+            ok, err = spot.trade(-1, excess, px, _cloid(cycle_id, HEDGE_COIN, "spot-sell"))
             rec["spot_orders"].append({"side": -1, "qty": excess, "ok": ok, "error": err})
+    gap = hedge_gap(targets, spot.holding(), venue.account()[1].get(HEDGE_COIN, 0.0), px, equity)
+    rec["hedge_gap"] = round(gap, 5)
+    if abs(gap) >= HEDGE_GAP_ALERT and not why:
+        rec["notes"].append(f"HEDGE GAP: {gap:+.2%} of equity unhedged")
     rec["status"] = "flattened" if why else ("traded" if d.approved else "held")
     with open(state / "journal.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, default=str) + "\n")
@@ -204,6 +232,25 @@ def build(testnet: bool, state: Path) -> Tuple[Venue, object]:
     return PaperVenue(state, mainnet_mids, equity=PAPER_EQUITY), PaperSpot(state)
 
 
+def watch(venue: Venue, spot, state: Path, now: pd.Timestamp) -> Tuple[Optional[str], float]:
+    """The hourly look. A reason to run a cycle now, if any, and HYPE's price. Limits are checked here too, or a fall between daily cycles goes unseen."""
+    px = venue.mids().get(HEDGE_COIN)
+    if not px:
+        return None, 0.0
+    perp_equity, pos = venue.account()
+    st = _load(state / "risk.json")
+    if not st and not pos and not spot.holding():
+        return None, px                                     # nothing held and never run: the schedule decides
+    why = check_halt(perp_equity + spot.net_value(px), st, str(now.date()))
+    _save(state / "risk.json", st)
+    if (why or (state / "FLATTEN").exists()) and (pos or spot.holding() > 0):
+        return why or "operator flatten", px
+    ref = st.get("hedge_ref")
+    if ref and spot.holding() > 0 and abs(px / float(ref) - 1) >= RESIZE_MOVE:
+        return f"HYPE moved {px / float(ref) - 1:+.0%} from its reference", px
+    return None, px
+
+
 def due(state: Path, now: pd.Timestamp) -> bool:
     p = state / "last_run.json"
     return not p.exists() or now - pd.Timestamp(_load(p)["ran"]) >= pd.Timedelta(hours=RUN_EVERY_H)
@@ -213,20 +260,26 @@ def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Ti
     state = Path(state or (STATE / ("testnet" if testnet else "paper")))
     state.mkdir(parents=True, exist_ok=True)
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
-    if not force and not due(state, now):
-        return {"status": "not_due"}
     if not TARGETS.exists():
         return {"status": "no_targets"}
     venue, spot = build(testnet, state)
+    trigger, px = watch(venue, spot, state, now)
+    if not (force or trigger or due(state, now)):
+        return {"status": "watched"}
     rec = cycle(venue, spot, read_targets(), state, now)
-    _save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"]})
+    rec["trigger"] = trigger or ("forced" if force else "schedule")
+    st = _load(state / "risk.json")
+    if px:
+        st["hedge_ref"] = px
+    _save(state / "risk.json", st)
+    _save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap")})
     return rec
 
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description="hl_core executor. Paper unless --testnet. There is no mainnet option.")
     a.add_argument("--testnet", action="store_true")
-    a.add_argument("--force", action="store_true", help="run even if it ran within the last 20 hours")
+    a.add_argument("--force", action="store_true", help="trade now, even if it traded within the last 20 hours")
     x = a.parse_args()
     r = run(x.testnet, force=x.force)
     print(json.dumps({k: v for k, v in r.items() if k not in ("orders", "fills")}, indent=1, default=str))

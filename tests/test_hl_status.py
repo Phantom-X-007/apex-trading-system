@@ -1,0 +1,64 @@
+"""The status view must say when something has quietly stopped, as that is what it is for."""
+import gzip
+import json
+import os
+import time
+
+import pandas as pd
+
+from apex.hl_status import check
+
+
+def setup(tmp_path, ran_h=1.0, verdict="COLLECTING", run_h=1.0, risk=None, gap=0.0, tape_age_s=30):
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    sh, ex, tp = tmp_path / "sh", tmp_path / "ex", tmp_path / "tape"
+    sh.mkdir()
+    (ex / "paper").mkdir(parents=True)
+    (sh / "summary.json").write_text(json.dumps({"ran": (now - pd.Timedelta(hours=ran_h)).isoformat(), "start": "2026-11-05", "hl_core": {"verdict": verdict, "weeks": 1, "total_return": 0.01, "max_dd": 0.002}}))
+    (ex / "paper" / "last_run.json").write_text(json.dumps({"ran": (now - pd.Timedelta(hours=run_h)).isoformat(), "status": "traded", "trigger": "schedule", "hedge_gap": gap}))
+    (ex / "paper" / "risk.json").write_text(json.dumps(risk or {"peak": 100.0}))
+    d = tp / "bbo" / "2026-11-05"
+    d.mkdir(parents=True)
+    f = d / "10.csv.gz"
+    with gzip.open(f, "wt") as g:
+        g.write("x")
+    os.utime(f, (time.time() - tape_age_s, time.time() - tape_age_s))
+    return dict(shadow=sh, exec_dir=ex, tape=tp)
+
+
+def test_healthy(tmp_path):
+    bad = check(**setup(tmp_path))[1]
+    assert all("disk" in x for x in bad)
+
+
+def _problems(tmp_path, **kw):
+    return " ".join(check(**setup(tmp_path, **kw))[1])
+
+
+def test_stale_scoring_is_reported(tmp_path):
+    assert "paper scoring is stale" in _problems(tmp_path, ran_h=48)
+
+
+def test_failed_book_is_reported(tmp_path):
+    assert "hl_core has FAILED" in _problems(tmp_path, verdict="FAILED")
+
+
+def test_stopped_runner_is_reported(tmp_path):
+    assert "has not traded" in _problems(tmp_path, run_h=48)
+
+
+def test_tripped_limit_is_reported(tmp_path):
+    assert "drawdown 11" in _problems(tmp_path, risk={"peak": 100.0, "tripped": "drawdown 11.0%"})
+
+
+def test_hedge_gap_is_reported(tmp_path):
+    assert "hedge gap" in _problems(tmp_path, gap=0.05)
+
+
+def test_stopped_recorder_is_reported(tmp_path):
+    assert "recorder has stopped" in _problems(tmp_path, tape_age_s=3600)
+
+
+def test_nothing_on_disk_is_not_healthy(tmp_path):
+    bad = " ".join(check(shadow=tmp_path / "a", exec_dir=tmp_path / "b", tape=tmp_path / "c")[1])
+    assert "never run" in bad and "recorded nothing" in bad
