@@ -158,6 +158,43 @@ def test_yield_verdict_must_beat_cash():
     assert hl_shadow.verdict_yield(pd.Series(3e-4, index=i[:20]))["verdict"] == "COLLECTING"
 
 
+def test_core_verdict():
+    i = pd.date_range("2026-11-05", periods=7 * 12, freq="D")
+    assert hl_shadow.verdict_core(pd.Series(3e-4, index=i))["verdict"] == "CANDIDATE"
+    assert hl_shadow.verdict_core(pd.Series(1e-4, index=i))["verdict"] == "FAILED"                # under the 4 % hurdle at 12 weeks
+    assert hl_shadow.verdict_core(pd.Series(3e-4, index=i[:20]))["verdict"] == "COLLECTING"
+    s = pd.Series(3e-4, index=i[:20])
+    s.iloc[3] = -0.04
+    assert hl_shadow.verdict_core(s)["verdict"] == "FAILED"                                       # one bad day
+    s = pd.Series(-0.009, index=i[:14])
+    assert hl_shadow.verdict_core(s)["verdict"] == "FAILED"                                       # drawdown, with no single day over the limit
+
+
+def test_core_is_half_each_sleeve_and_uses_the_record_scale_at_first():
+    i = pd.date_range("2026-11-05", periods=5, freq="D")
+    c = hl_shadow.core_score(pd.Series(0.001, index=i), pd.Series(0.0004, index=i))
+    assert c.iloc[0] == pytest.approx(0.5 * 0.001 * hl_shadow.SLEEVE_SCALE + 0.5 * 0.0004)
+
+
+def test_core_scale_cannot_see_later_returns_and_ignores_days_before_the_start():
+    i = pd.date_range("2026-09-01", periods=140, freq="D")
+    r = pd.Series(np.random.default_rng(1).normal(0, 0.005, 140), index=i)
+    base = hl_shadow.sleeve_scale(r)
+    g = r.copy()
+    g.iloc[-1] = 0.5
+    assert hl_shadow.sleeve_scale(g).equals(base)
+    assert base.index[0] == hl_shadow.START and base.iloc[0] == hl_shadow.SLEEVE_SCALE
+    assert base.iloc[-1] != hl_shadow.SLEEVE_SCALE
+
+
+def test_core_targets_are_half_capital_each_side():
+    t = hl_shadow.core_targets(pd.Series({"A": 0.1, "B": -0.1, "C": 0.0}), 2.0, True, "2026-11-05")
+    assert t["binance_sleeve_perps"] == {"A": 0.1, "B": -0.1}
+    assert t["hype_sleeve"]["spot_HYPE"] == pytest.approx(-t["hype_sleeve"]["perp_HYPE"])
+    assert t["hype_sleeve"]["spot_HYPE"] == pytest.approx(0.5 / 1.5, abs=1e-4)
+    assert hl_shadow.core_targets(pd.Series({"A": 0.0}), 2.0, False, "x")["hype_sleeve"]["spot_HYPE"] == 0.0
+
+
 def test_carry_verdict_needs_a_year():
     i = pd.date_range("2026-11-05", periods=100, freq="D")
     r = pd.Series(np.random.default_rng(3).normal(0.002, 0.001, 100), index=i)
@@ -271,7 +308,7 @@ def test_margin_ignores_days_not_held():
     assert ch.sum() == 0 and rs == 0 and lq == 0
 
 
-@pytest.mark.parametrize("module", ["apex/fund/hl_shadow.py", "apex/hl_edge.py", "apex/hl_wallets.py", "apex/hl_data.py", "apex/hl_search2.py"])
+@pytest.mark.parametrize("module", ["apex/fund/hl_shadow.py", "apex/hl_edge.py", "apex/hl_wallets.py", "apex/hl_data.py", "apex/hl_search2.py", "apex/hl_search3.py"])
 def test_research_modules_cannot_place_orders(module):
     src = Path(module).read_text(encoding="utf-8")
     names = {n.module for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ImportFrom) and n.module}

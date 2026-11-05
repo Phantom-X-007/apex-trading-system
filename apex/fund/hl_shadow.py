@@ -4,6 +4,7 @@ floor_carry    long spot, short perp on the five coins of cluster 44
 hype_carry     the same on HYPE alone, the one pair with no bridge
 rotation_calm  the same across every hedgeable pair, refusing coins with a recent violent day (cluster 50)
                All three are charged for keeping the short's margin. HLP and vaults are not scored.
+hl_core        half binance_carry, half hype_carry: the one book that passed every gate (cluster 51). The day's targets go to hl_core_targets.json
 binance_carry  rank by Binance funding, trade here. The live feed for Binance funding is unreachable from this connection, so the
                signal is rebuilt from Binance's published premium files, which appear a day later. Its entry is therefore one day late.
 
@@ -25,7 +26,7 @@ import pandas as pd
 import requests
 
 from ..hl_data import post
-from ..hl_edge import PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, balanced, universe
+from ..hl_edge import PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, TARGET_VOL, balanced, carry_positions, universe
 from ..hl_search2 import CORE, MAX_RISE, PAIRS, fixed_with_margin, load_pairs, rotation_book
 
 START = pd.Timestamp("2026-11-05")
@@ -38,6 +39,12 @@ WARMUP_DAYS = 45
 INTEREST_8H = 1e-4
 CLAMP_8H = 5e-4
 CASH_HURDLE = 0.04
+SLEEVE_SCALE = 3.46                # the median vol scale of binance_carry over its record, used until it has 30 live days
+MIN_LIVE_DAYS = 30
+VOL_LOOKBACK = 90
+CORE_MAX_DD = 0.10
+CORE_WORST_DAY = -0.03
+CORE_CAPITAL = 1.5                 # capital per unit of hedged notional in the HYPE sleeve
 
 
 def rebuild_funding(premium: pd.Series) -> pd.Series:
@@ -226,6 +233,44 @@ def verdict_carry(daily: pd.Series) -> dict:
     return {"weeks": n, "t": round(t, 2), "total_return": round(float((1 + daily).prod() - 1), 5), "verdict": v}
 
 
+# ------------------------------------------------------------------------------------------------ hl_core
+def sleeve_scale(raw: pd.Series, start: pd.Timestamp = START) -> pd.Series:
+    """Causal, as in the record, but the record's median until there are 30 live days, as a short or empty history would otherwise read as near-zero volatility."""
+    live = raw[raw.index >= start]
+    rv = live.rolling(VOL_LOOKBACK, min_periods=MIN_LIVE_DAYS).std().shift(1) * math.sqrt(365)
+    return (TARGET_VOL / rv.where(rv > 0)).clip(upper=25.0).fillna(SLEEVE_SCALE)
+
+
+def core_score(carry_net: pd.Series, hype_net: pd.Series, start: pd.Timestamp = START) -> pd.Series:
+    carry_net, hype_net = carry_net[carry_net.index >= start], hype_net[hype_net.index >= start]
+    j = pd.concat({"b": carry_net * sleeve_scale(carry_net, start), "h": hype_net}, axis=1).dropna()
+    return 0.5 * j["b"] + 0.5 * j["h"]
+
+
+def verdict_core(daily: pd.Series) -> dict:
+    if not len(daily):
+        return {"weeks": 0, "total_return": 0.0, "ann_return": 0.0, "max_dd": 0.0, "worst_day": 0.0, "verdict": "COLLECTING"}
+    eq = (1 + daily).cumprod()
+    dd, worst, total = float((1 - eq / eq.cummax().clip(lower=1.0)).max()), float(daily.min()), float(eq.iloc[-1] - 1)
+    weeks = int(len(daily) // 7)
+    ann = (1 + total) ** (365 / len(daily)) - 1
+    v = "COLLECTING"
+    if worst < CORE_WORST_DAY or dd >= CORE_MAX_DD:
+        v = "FAILED"
+    elif weeks >= 12:
+        v = "CANDIDATE" if ann >= CASH_HURDLE else "FAILED"
+    return {"weeks": weeks, "total_return": round(total, 5), "ann_return": round(ann, 4), "max_dd": round(dd, 5), "worst_day": round(worst, 5), "verdict": v}
+
+
+def core_targets(w_last: pd.Series, scale: float, hype_on: bool, as_of: str) -> dict:
+    """What the book would hold, as a fraction of total capital. A paper record only: nothing reads this to trade."""
+    perps = {c: round(float(x) * scale * 0.5, 5) for c, x in w_last.items() if x != 0}
+    hedge = 0.5 / CORE_CAPITAL if hype_on else 0.0
+    gross = sum(abs(x) for x in perps.values())
+    return {"as_of": as_of, "capital": 0, "binance_sleeve_perps": dict(sorted(perps.items(), key=lambda kv: -kv[1])), "binance_sleeve_gross": round(gross, 4),
+            "hype_sleeve": {"spot_HYPE": round(hedge, 5), "perp_HYPE": round(-hedge, 5)}, "note": "Fractions of capital. Paper only, no orders."}
+
+
 def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     p = state / "summary.json"
     if not p.exists():
@@ -253,6 +298,17 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
     latest = w.iloc[-1]
     out["binance_carry"] = {**verdict_carry(sc["net"]), "as_of": str(w.index[-1].date()), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum()),
                             "signal_coins": int(d["signal"].iloc[-1].notna().sum())}
+    core = core_score(sc["net"], books["hype_carry"][0])
+    core.to_frame("net").to_parquet(state / "hl_core_daily.parquet")
+    out["hl_core"] = verdict_core(core)
+    live_net = sc["net"]
+    next_day = live_net.index[-1] + pd.Timedelta(days=1) if len(live_net) else START
+    scale = float(sleeve_scale(pd.concat([live_net, pd.Series([0.0], index=[next_day])])).iloc[-1])    # the scale for the coming day
+    h = data["HYPE"]
+    targets = core_targets(latest, scale, bool(carry_positions(h.attrs["funding"], h.index).iloc[-1]), str(w.index[-1].date()))
+    (state / "hl_core_targets.json").write_text(json.dumps(targets, indent=1), encoding="utf-8")
+    out["hl_core"]["longs"] = sum(x > 0 for x in targets["binance_sleeve_perps"].values())
+    out["hl_core"]["shorts"] = sum(x < 0 for x in targets["binance_sleeve_perps"].values())
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")
