@@ -305,3 +305,24 @@ Fading the worst wallets lost money, so their positions were right too, as were 
 
 - `venue_gap` with maker orders on untouched dates. It needs OKX data, and OKX is blocked here. Binance can only stand in for it.
 - Premium reversion by the hour. Hourly data starts in April 2026, and 13 bp round trip is high for it.
+
+## 8. New strategies at the owner's request (registered 2026-11-05, before running)
+
+The owner asked for new strategies rather than a pause. Firm-wide trial count goes to 53. Gates unchanged.
+
+### Cluster 51: `hl_core`, the two best books together
+
+Half of capital in `binance_carry` at 10 % vol, half in `hype_carry` with the margin model at 5 %, rebalanced daily, 2024-12-05 to 2026-09-30, the dates both cover. Fixed split, not fitted. These dates have been seen, so this tests whether combining helps, and only a forward run can confirm it.
+
+### Cluster 52: `hype_flow`, the fee buyback
+
+Most of the venue's fees buy HYPE, so heavy trading should mean more buying.
+
+- Venue volume: all perps' daily candle volume in USD. Signal on when its 7-day mean exceeds its 30-day mean at the close.
+- Book when on: long HYPE, short BTC, equal risk by 30-day volatility, 10 % vol, flat otherwise. Funding and 6.5 bp per side charged.
+- Development to 2025-06-30. **Holdout 2025-07-01 to the latest close, opened once**, only with development Sharpe above 0.75 and positive one-day-late and double-cost Sharpe.
+- Control: the same pair held every day. HYPE was picked knowing it survived and rose, so `hype_flow` must beat the control on the holdout to count.
+
+### Cluster 53: `weekly_reversal`
+
+Through cluster 38's balanced book and dates, Mondays: long the worst 7-day returns, short the best, among the 50 largest. Random-signal control printed. Same development bar and locked holdout as cluster 38.
