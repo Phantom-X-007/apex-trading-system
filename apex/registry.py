@@ -37,6 +37,8 @@ REGISTRY: List[Part] = [
          "Cluster 44 plus the margin model: long spot, short perp on 5 coins. CAGR 3.6 %, trailing 12 months +1.39 %, 2 assumed liquidations, below cash. The uncharged 4.6 % overstated it. Fails trade count (57 of 100). Bridge failure and ADL are not in the sample. Scored forward from 2026-11-05, no capital."),
     Part("hl_core", "strategy", "apex/hl_search3.py, apex/fund/hl_shadow.py", SHADOW,
          "Cluster 51: half binance_carry, half hype_carry. All gates pass on seen dates: Sharpe 2.37, CAGR 12.9 %, max DD 5.4 %, DSR 0.94, 6,009 trades, trailing 12 months +15.53 %. Narrow: double cost DSR 0.86. Every stress still makes money. Scored forward from 2026-11-05; CANDIDATE at 12 weeks needs 4 %+ annualised, DD under 10 %, no day worse than -3 %. No capital."),
+    Part("hl_core_exec", "execution", "apex/live/hl_core_exec.py", SHADOW,
+         "Sends hl_core's targets through the Risk Officer and Executioner, in paper, or on testnet with --testnet. No mainnet path. Buys spot before shorting and never shorts more than the spot held. Flattens at 10 % drawdown or a -3 % day. Testnet not yet run: it needs the owner's testnet key."),
     Part("hype_carry", "strategy", "apex/hl_search2.py, apex/fund/hl_shadow.py", SHADOW,
          "Cluster 49, HYPE alone, the one pair with no bridge. With margin CAGR 12.3 %, max DD 0.6 %, no liquidation, trailing 12 months +5.61 %, 6 months +3.25 %. 2025 made most of it. Fails trade count (7 of 100), and it is one token. Must beat 4 % cash forward. No capital."),
     Part("rotation_calm", "strategy", "apex/hl_search2.py, apex/fund/hl_shadow.py", SHADOW,

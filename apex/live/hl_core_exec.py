@@ -1,0 +1,233 @@
+"""Runs hl_core's daily targets through the Risk Officer and the Executioner. Paper by default; --testnet uses the Hyperliquid testnet.
+
+There is no mainnet path here. HyperliquidTestnetVenue refuses anything but the testnet, and going live would be a new class,
+added only after the owner decides on the forward verdict.
+
+The HYPE hedge is the part a perp-only venue cannot do. A short without its spot is a naked bet, so:
+  1. buy any spot that is missing, 2. size the short to the spot actually held, 3. sell spot only once the short allows it.
+A failed spot order therefore leaves the book unhedged on the safe side: no short is opened against spot that is not there.
+
+Halts: a HALT file holds the cycle. A FLATTEN file, a drawdown of 10 % from peak, or a day worse than -3 % flattens everything and
+stays flat until the state is cleared by hand. Those two limits are hl_core's forward failure limits in docs/HL_EDGE.md.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from dataclasses import asdict
+from pathlib import Path
+from typing import Callable, Dict, Optional, Tuple
+
+import pandas as pd
+import requests
+
+from ..desk.execution import HL_TESTNET_API, Executioner, HyperliquidTestnetVenue, Order, PaperVenue, Venue
+from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
+
+TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
+STATE = Path("state/hl_core_exec")
+HL_MAINNET_INFO = "https://api.hyperliquid.xyz/info"     # public prices for paper mode. This module holds no way to sign for it
+HEDGE_COIN = "HYPE"
+SPOT_SYMBOL = "HYPE/USDC"
+LIMITS = RiskLimits(max_gross=1.5, max_coin=0.40, max_turnover=2.0, max_data_age_h=48.0)
+BAND = 0.003                 # no order for a gap under this share of equity
+MIN_NOTIONAL = 10.0
+MAX_DD = 0.10
+MAX_DAY_LOSS = 0.03
+RUN_EVERY_H = 20
+PAPER_EQUITY = 10_000.0
+
+
+class PaperSpot:
+    """Spot leg in paper: cash goes negative as HYPE is bought, so net value is only the gain, on top of the perp venue's equity."""
+
+    def __init__(self, state_dir: Path, cost_bp: float = 9.0):
+        self.path = Path(state_dir) / "paper_spot.json"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.cost_bp = cost_bp
+        self.s = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {"qty": 0.0, "cash": 0.0}
+
+    def holding(self) -> float:
+        return float(self.s["qty"])
+
+    def net_value(self, px: float) -> float:
+        return float(self.s["qty"]) * px + float(self.s["cash"])
+
+    def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
+        self.s["qty"] += side * qty
+        self.s["cash"] -= side * qty * px + qty * px * self.cost_bp * 1e-4
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.s), encoding="utf-8")
+        tmp.replace(self.path)
+        return True, ""
+
+
+class TestnetSpot:
+    """Spot leg on the same exchange object as the testnet venue, so it passes the same URL check before every order."""
+
+    def __init__(self, venue: HyperliquidTestnetVenue):
+        self.venue, self.ex = venue, venue.ex
+
+    def _balance(self) -> dict:
+        return self.ex.fetch_balance({"type": "spot"})
+
+    def holding(self) -> float:
+        return float(self._balance().get(HEDGE_COIN, {}).get("total") or 0.0)
+
+    def net_value(self, px: float) -> float:
+        b = self._balance()
+        return float(b.get("USDC", {}).get("total") or 0.0) + float(b.get(HEDGE_COIN, {}).get("total") or 0.0) * px
+
+    def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
+        self.venue._require_testnet()
+        try:
+            amount = float(self.ex.amount_to_precision(SPOT_SYMBOL, qty))
+            if amount <= 0:
+                return False, "quantity rounds to zero"
+            self.ex.create_order(SPOT_SYMBOL, "market", "buy" if side > 0 else "sell", amount, float(self.ex.price_to_precision(SPOT_SYMBOL, px)), {"clientOrderId": cloid})
+        except Exception as e:                            # ccxt raises many types; a failed spot order must not stop the cycle's checks
+            return False, f"{type(e).__name__}: {str(e)[:200]}"
+        return True, ""
+
+
+def mainnet_mids(post: Callable = requests.post) -> Dict[str, float]:
+    r = post(HL_MAINNET_INFO, json={"type": "allMids"}, timeout=15)
+    r.raise_for_status()
+    return {k: float(v) for k, v in r.json().items() if not k.startswith("@")}
+
+
+def read_targets(path: Path = TARGETS) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def data_age_hours(as_of: str, now: pd.Timestamp) -> float:
+    """as_of labels a daily bar, which closes 24 hours after its label."""
+    return (now - (pd.Timestamp(as_of) + pd.Timedelta(days=1))) / pd.Timedelta(hours=1)
+
+
+def perp_targets(t: dict, spot_held_frac: float) -> Dict[str, float]:
+    """The hedge short is never larger than the spot actually held, whatever the target says."""
+    out = {c: float(w) for c, w in t["binance_sleeve_perps"].items()}
+    wanted = abs(float(t["hype_sleeve"]["perp_HYPE"]))
+    out[HEDGE_COIN] = out.get(HEDGE_COIN, 0.0) - min(wanted, max(spot_held_frac, 0.0))
+    return out
+
+
+def check_halt(equity: float, st: dict, day: str) -> Optional[str]:
+    """Updates peak and day start in st. The reason to flatten, if any. Once tripped it stays tripped until cleared by hand."""
+    if st.get("tripped"):
+        return st["tripped"]
+    st["peak"] = max(float(st.get("peak", equity)), equity)
+    if st.get("day") != day:
+        st["day"], st["day_start"] = day, equity
+    dd = 1 - equity / st["peak"]
+    day_loss = 1 - equity / float(st["day_start"])
+    why = f"drawdown {dd:.1%}" if dd >= MAX_DD else (f"day loss {day_loss:.1%}" if day_loss >= MAX_DAY_LOSS else None)
+    if why:
+        st["tripped"] = why
+    return why
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _save(path: Path, d: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
+    """Paid over the mid at submission, in bp. This is what the backtest's cost assumption gets compared with."""
+    out = {}
+    for f, o in zip(fills, orders):
+        if f.get("ok") and f.get("avg_px") and o.get("mid"):
+            out[o["coin"]] = round((float(f["avg_px"]) / float(o["mid"]) - 1) * 1e4 * int(o["side"]), 2)
+    return out
+
+
+def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp) -> dict:
+    state.mkdir(parents=True, exist_ok=True)
+    cycle_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}"
+    mids = venue.mids()
+    px = mids.get(HEDGE_COIN)
+    if not px:
+        return {"cycle": cycle_id, "status": "held", "reason": "no HYPE price"}
+    perp_equity, pos = venue.account()
+    equity = perp_equity + spot.net_value(px)
+    st = _load(state / "risk.json")
+    why = check_halt(equity, st, str(now.date()))
+    _save(state / "risk.json", st)
+    if (state / "FLATTEN").exists():
+        why = "operator flatten"
+    ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL)
+    rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
+
+    if why:
+        d = flatten_decision(why, cycle_id)
+        wanted_frac = 0.0
+    else:
+        wanted_frac = float(targets["hype_sleeve"]["spot_HYPE"])
+        have = spot.holding()
+        missing = wanted_frac * equity / px - have
+        age = data_age_hours(targets["as_of"], now)
+        paused = (state / "HALT").exists()
+        if not paused and age <= LIMITS.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
+            ok, err = spot.trade(1, missing, px, f"{cycle_id}-spot-buy")
+            rec["spot_orders"].append({"side": 1, "qty": missing, "ok": ok, "error": err})
+            if not ok:
+                rec["notes"].append("spot buy failed: the short stays at the spot actually held")
+        current = {c: q * mids.get(c, 0.0) / equity for c, q in pos.items()} if equity > 0 else {}
+        d = review(perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0), current, equity, age, cycle_id=cycle_id, limits=LIMITS, paused=paused)
+
+    rec.update({"approved": d.approved, "reason": d.reason, "risk_notes": list(d.notes), "flatten": bool(why)})
+    if d.approved:
+        res = ex.execute(d, equity, pos, mids)
+        rec.update({"orders": res["orders"], "fills": res["fills"], "skipped": res["skipped"], "failed": res["failed"], "slippage_bp": slippage_bp(res["fills"], res["orders"])})
+        short_now = abs(min(venue.account()[1].get(HEDGE_COIN, 0.0), 0.0))
+        excess = spot.holding() - max(wanted_frac * equity / px, short_now)      # the sale can only follow the short
+        if excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
+            ok, err = spot.trade(-1, excess, px, f"{cycle_id}-spot-sell")
+            rec["spot_orders"].append({"side": -1, "qty": excess, "ok": ok, "error": err})
+    rec["status"] = "flattened" if why else ("traded" if d.approved else "held")
+    with open(state / "journal.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, default=str) + "\n")
+    return rec
+
+
+def build(testnet: bool, state: Path) -> Tuple[Venue, object]:
+    if testnet:
+        v = HyperliquidTestnetVenue()
+        return v, TestnetSpot(v)
+    return PaperVenue(state, mainnet_mids, equity=PAPER_EQUITY), PaperSpot(state)
+
+
+def due(state: Path, now: pd.Timestamp) -> bool:
+    p = state / "last_run.json"
+    return not p.exists() or now - pd.Timestamp(_load(p)["ran"]) >= pd.Timedelta(hours=RUN_EVERY_H)
+
+
+def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False) -> dict:
+    state = Path(state or (STATE / ("testnet" if testnet else "paper")))
+    state.mkdir(parents=True, exist_ok=True)
+    now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
+    if not force and not due(state, now):
+        return {"status": "not_due"}
+    if not TARGETS.exists():
+        return {"status": "no_targets"}
+    venue, spot = build(testnet, state)
+    rec = cycle(venue, spot, read_targets(), state, now)
+    _save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"]})
+    return rec
+
+
+if __name__ == "__main__":
+    a = argparse.ArgumentParser(description="hl_core executor. Paper unless --testnet. There is no mainnet option.")
+    a.add_argument("--testnet", action="store_true")
+    a.add_argument("--force", action="store_true", help="run even if it ran within the last 20 hours")
+    x = a.parse_args()
+    r = run(x.testnet, force=x.force)
+    print(json.dumps({k: v for k, v in r.items() if k not in ("orders", "fills")}, indent=1, default=str))
+    print("orders", len(r.get("orders", [])), "failed", r.get("failed", 0))

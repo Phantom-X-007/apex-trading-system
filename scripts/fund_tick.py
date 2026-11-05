@@ -109,6 +109,13 @@ if __name__ == "__main__":
             from apex.fund import hl_shadow
             return hl_shadow.run() if hl_shadow.due() else "not_due"
 
+        def hl_core_exec():
+            from apex.live import hl_core_exec as hx
+            out = {"paper": hx.run()}
+            if os.environ.get("APEX_HL_CORE_TESTNET") == "1":          # testnet only: this module has no mainnet path
+                out["testnet"] = hx.run(testnet=True)
+            return {k: {x: v.get(x) for x in ("status", "reason", "failed", "equity")} for k, v in out.items()}
+
         def committee():
             from apex.fund.committee import build, run_round
             return run_round(build(os.environ))
@@ -128,6 +135,7 @@ if __name__ == "__main__":
         isolated("shadow", shadow_book)
         isolated("macro", macro)
         isolated("hl_books", hl_books)
+        isolated("hl_core_exec", hl_core_exec)
         isolated("committee", committee)
         isolated("memo", memo)
     except Exception as e:
