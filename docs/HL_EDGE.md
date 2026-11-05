@@ -370,3 +370,31 @@ That table scaled the whole of `hl_core`. The HYPE sleeve holds spot, which cann
 Half capital in `hype_carry` at its existing size. Half in `binance_carry` at a higher volatility target, reduced as the whole book falls: the sleeve's scale is multiplied by max(0, 1 - drawdown / 25 %), using the book's drawdown from peak through the prior day. Two levels fixed now: 20 % and 30 % sleeve volatility. Firm-wide trial count goes to 54. Costs scale with size. Same dates as cluster 51, already seen, so only a forward run can confirm it.
 
 Reported: the gates, the sleeve's gross on its own capital (it must stay below 5x, the alt perp limit assumed here), and one-year block-bootstrap paths as recorded and at half the Sharpe. Passing does not raise the risk the forward run takes: `hl_core` stays at 1x unless the owner decides otherwise after its verdict.
+
+### Cluster 54 result: more return, and it fails DSR above the base level
+
+| Sleeve vol | Sharpe | CAGR | Max DD | Worst day | DSR | Trailing 12 months | One day late | Double cost, DSR | All gates |
+|---|---|---|---|---|---|---|---|---|---|
+| 20 % | 1.95 | 18.8 % | 10.1 % | -2.28 % | 0.83 | +24.68 % | Sharpe 2.30, DSR 0.92 | 0.72 | no |
+| 30 % | 1.83 | 24.2 % | 14.1 % | -3.29 % | 0.78 | +32.17 % | Sharpe 2.14, DSR 0.88 | 0.65 | no |
+
+Sleeve gross scales from `hl_core`'s record: about 1.4x median and 2.4x at most at 20 %, 2.1x and 3.6x at 30 %, under the 5x limit. One-year bootstrap, median year: +17 % and +21 % as recorded, +6 % and +7 % at half the Sharpe, where the worst 5 % of years are -9 % and -13 %. No path lost 25 % in any of these, because the throttle stops the sleeve, though it cannot stop a gap inside one day and the paths resample only what has happened.
+
+The same throttle on the base 10 % sleeve gave Sharpe 2.46, CAGR 12.7 %, DD 4.8 %, DSR 0.95. That level was reported rather than registered as a rule, so `hl_core` is unchanged.
+
+Scored forward as `core_turbo_20` and `core_turbo_30`, paper only. CANDIDATE after 12 weeks with 4 % or more annualised and drawdown under 25 %. Neither is what the owner should trade until `hl_core`'s verdict is in.
+
+### The provider audit
+
+`apex/provider_audit.py` reads a trade history and reports what a return figure hides. Run on 117 Hyperliquid wallets with 20+ closed cycles, over the same seven months as their returns, so this describes them and predicts nothing:
+
+| Flag | Wallets | Median return after t0, flagged vs other | Lost over 25 %, flagged vs other |
+|---|---|---|---|
+| Averages down | 50 % | 31.4 % vs 39.6 % | 17 % vs 19 % |
+| Grid | 40 % | 30.6 % vs 39.9 % | 15 % vs 20 % |
+| Hidden tail | 11 %, 13 wallets | 5.5 % vs 39.6 % | 23 % vs 17 % |
+| Martingale | none | not measurable | not measurable |
+
+The first version called averaging down and grids DANGEROUS, 59 % of all wallets. They did not lose more often here, so they now read as a prompt to check the sizing, and DANGEROUS is kept for martingale sizing and hidden tails. This is a seven-month sample with survivors in it, and martingale detection has only been run on synthetic data.
+
+IC Social's leaderboard could not be reached: it sits inside the app, IC's own pages returned an expired certificate, and Pelican's public page was empty. Nothing here says anything yet about the accounts the owner has seen.

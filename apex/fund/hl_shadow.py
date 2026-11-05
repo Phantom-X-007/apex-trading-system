@@ -43,6 +43,8 @@ SLEEVE_SCALE = 3.46                # the median vol scale of binance_carry over 
 MIN_LIVE_DAYS = 30
 VOL_LOOKBACK = 90
 CORE_MAX_DD = 0.10
+TURBO_DD = 0.25
+TURBO_MAX_DD = 0.25
 CORE_WORST_DAY = -0.03
 CORE_CAPITAL = 1.5                 # capital per unit of hedged notional in the HYPE sleeve
 
@@ -247,6 +249,19 @@ def core_score(carry_net: pd.Series, hype_net: pd.Series, start: pd.Timestamp = 
     return 0.5 * j["b"] + 0.5 * j["h"]
 
 
+def turbo_score(carry_net: pd.Series, hype_net: pd.Series, sleeve_vol: float, start: pd.Timestamp = START) -> pd.Series:
+    """Cluster 54: the Binance sleeve at a higher vol, cut as the whole book falls, using its drawdown through the prior day. The HYPE sleeve is not levered."""
+    carry_net, hype_net = carry_net[carry_net.index >= start], hype_net[hype_net.index >= start]
+    j = pd.concat({"b": carry_net * sleeve_scale(carry_net, start) * sleeve_vol / TARGET_VOL, "h": hype_net}, axis=1).dropna()
+    eq, peak, out = 1.0, 1.0, []
+    for b, h in zip(j["b"], j["h"]):
+        r = 0.5 * max(0.0, 1 - (1 - eq / peak) / TURBO_DD) * b + 0.5 * h
+        eq *= 1 + r
+        peak = max(peak, eq)
+        out.append(r)
+    return pd.Series(out, index=j.index, dtype=float)
+
+
 def verdict_core(daily: pd.Series) -> dict:
     if not len(daily):
         return {"weeks": 0, "total_return": 0.0, "ann_return": 0.0, "max_dd": 0.0, "worst_day": 0.0, "verdict": "COLLECTING"}
@@ -260,6 +275,17 @@ def verdict_core(daily: pd.Series) -> dict:
     elif weeks >= 12:
         v = "CANDIDATE" if ann >= CASH_HURDLE else "FAILED"
     return {"weeks": weeks, "total_return": round(total, 5), "ann_return": round(ann, 4), "max_dd": round(dd, 5), "worst_day": round(worst, 5), "verdict": v}
+
+
+def verdict_turbo(daily: pd.Series) -> dict:
+    """Paper only. Fails at a 25 % drawdown or a miss on the 4 % return at 12 weeks; a single day has no limit of its own, as the levered sleeve can pass -3 %."""
+    if not len(daily):
+        return {"weeks": 0, "total_return": 0.0, "ann_return": 0.0, "max_dd": 0.0, "worst_day": 0.0, "verdict": "COLLECTING"}
+    eq = (1 + daily).cumprod()
+    dd, total = float((1 - eq / eq.cummax().clip(lower=1.0)).max()), float(eq.iloc[-1] - 1)
+    weeks, ann = int(len(daily) // 7), (1 + total) ** (365 / len(daily)) - 1
+    v = "FAILED" if dd >= TURBO_MAX_DD else ("COLLECTING" if weeks < 12 else ("CANDIDATE" if ann >= CASH_HURDLE else "FAILED"))
+    return {"weeks": weeks, "total_return": round(total, 5), "ann_return": round(ann, 4), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5), "verdict": v}
 
 
 def core_targets(w_last: pd.Series, scale: float, hype_on: bool, as_of: str) -> dict:
@@ -301,6 +327,10 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
     core = core_score(sc["net"], books["hype_carry"][0])
     core.to_frame("net").to_parquet(state / "hl_core_daily.parquet")
     out["hl_core"] = verdict_core(core)
+    for label, vol in (("core_turbo_20", 0.20), ("core_turbo_30", 0.30)):
+        t = turbo_score(sc["net"], books["hype_carry"][0], vol)
+        t.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        out[label] = verdict_turbo(t)
     live_net = sc["net"]
     next_day = live_net.index[-1] + pd.Timedelta(days=1) if len(live_net) else START
     scale = float(sleeve_scale(pd.concat([live_net, pd.Series([0.0], index=[next_day])])).iloc[-1])    # the scale for the coming day

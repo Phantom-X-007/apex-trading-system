@@ -195,6 +195,23 @@ def test_core_targets_are_half_capital_each_side():
     assert hl_shadow.core_targets(pd.Series({"A": 0.0}), 2.0, False, "x")["hype_sleeve"]["spot_HYPE"] == 0.0
 
 
+def test_turbo_cuts_the_levered_sleeve_as_the_book_falls_and_never_the_hedge():
+    i = pd.date_range("2026-11-05", periods=3, freq="D")
+    t = hl_shadow.turbo_score(pd.Series([-0.01, 0.01, 0.01], index=i), pd.Series(0.0, index=i), 0.30)
+    k = hl_shadow.SLEEVE_SCALE * 3
+    assert t.iloc[0] == pytest.approx(0.5 * -0.01 * k)                         # no drawdown yet
+    dd = -t.iloc[0]
+    assert t.iloc[1] == pytest.approx(0.5 * (1 - dd / 0.25) * 0.01 * k)        # cut by the prior day's drawdown
+    flat = hl_shadow.turbo_score(pd.Series([-0.2, 0.01], index=i[:2]), pd.Series(0.001, index=i[:2]), 0.30)
+    assert flat.iloc[1] == pytest.approx(0.5 * 0.001)                          # past the limit only the hedge earns
+
+
+def test_turbo_verdict_fails_on_drawdown():
+    i = pd.date_range("2026-11-05", periods=40, freq="D")
+    assert hl_shadow.verdict_turbo(pd.Series(-0.01, index=i))["verdict"] == "FAILED"
+    assert hl_shadow.verdict_turbo(pd.Series(0.001, index=i))["verdict"] == "COLLECTING"
+
+
 def test_carry_verdict_needs_a_year():
     i = pd.date_range("2026-11-05", periods=100, freq="D")
     r = pd.Series(np.random.default_rng(3).normal(0.002, 0.001, 100), index=i)
