@@ -6,7 +6,7 @@ import time
 
 import pandas as pd
 
-from apex.hl_status import MemoryWatch, alert, check
+from apex.hl_status import MemoryWatch, alert, check, tape_coverage
 
 
 def setup(tmp_path, ran_h=1.0, verdict="COLLECTING", run_h=1.0, risk=None, gap=0.0, tape_age_s=30):
@@ -147,6 +147,25 @@ def test_failed_orders_and_a_broken_cycle_are_reported(tmp_path):
     p.write_text(json.dumps(x))
     bad = " ".join(check(**d, commit_gb=30.0)[1])
     assert "2 failed orders" in bad and "stopped part way" in bad
+
+
+def test_tape_coverage_counts_hours_since_the_first():
+    now = pd.Timestamp("2026-11-05 05:30:00")
+    assert tape_coverage({"2026-11-05/02", "2026-11-05/03", "2026-11-05/05"}, now) == 0.75
+    assert tape_coverage(set(), now) is None
+
+
+def test_patchy_tape_is_reported_only_after_a_day(tmp_path):
+    d = setup(tmp_path)
+    assert not any("tape covers" in x for x in check(**d, commit_gb=30.0)[1])
+    bbo = tmp_path / "tape" / "bbo"
+    start = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("h") - pd.Timedelta(hours=99)
+    for k in range(0, 60):
+        t = start + pd.Timedelta(hours=k)
+        f = bbo / t.strftime("%Y-%m-%d") / f"{t.strftime('%H')}.csv.gz"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+    assert any("tape covers" in x for x in check(**d, commit_gb=30.0)[1])
 
 
 def test_nothing_on_disk_is_not_healthy(tmp_path):

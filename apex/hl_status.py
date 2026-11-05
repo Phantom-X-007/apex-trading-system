@@ -22,7 +22,9 @@ ALERTS = Path("state/hl_alerts.json")
 ALERT_LOG = Path("logs/hl_alerts.log")
 BOOK_STALE_H = 30
 RUNNER_STALE_H = 30
-WATCH_STALE_H = 3                # the runner's limits are only as good as this hourly look
+MIN_COVERAGE = 0.9
+MIN_COVERAGE_HOURS = 24          # too early to judge before a day of tape
+WATCH_STALE_H = 3               # the runner's limits are only as good as this hourly look
 TAPE_STALE_MIN = 10
 MIN_DISK_GB = 40.0
 MEMORY_WARN_GB = 15.0
@@ -54,6 +56,20 @@ def commit_free_gb() -> Optional[float]:
     st = Status()
     st.length = ctypes.sizeof(Status)
     return st.page_free / 1e9 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) else None
+
+
+def tape_coverage(hours, now: pd.Timestamp) -> Optional[float]:
+    """Share of hours with any tape, from the first hour to now. hours are 'YYYY-MM-DD/HH', as filed."""
+    stamps = []
+    for h in hours:
+        try:
+            stamps.append(pd.Timestamp(h.replace("/", " ") + ":00"))
+        except ValueError:
+            continue
+    if not stamps:
+        return None
+    span = int((now.floor("h") - min(stamps)) / pd.Timedelta(hours=1)) + 1
+    return min(len(stamps) / max(span, 1), 1.0)
 
 
 def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None) -> Tuple[List[str], List[str]]:
@@ -108,12 +124,17 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             size += st.st_size
             newest = max(newest or st.st_mtime, st.st_mtime)
             if f.parent.parent.name == "bbo":
-                hours.add(f"{f.parent.name}/{f.stem}")
+                hours.add(f"{f.parent.name}/{f.name.split('.')[0]}")
     if newest is None:
         bad.append("the market recorder has recorded nothing")
     else:
         minutes = (now - pd.Timestamp(newest, unit="s")) / pd.Timedelta(minutes=1)
         lines.append(f"Recorder: last write {minutes:.1f} min ago, {len(hours) / 24:.1f} days of tape, {size / 1e9:.2f} GB")
+        cover = tape_coverage(hours, now)
+        if cover is not None:
+            lines.append(f"Tape coverage since it started: {cover:.0%} of hours")
+            if cover < MIN_COVERAGE and len(hours) >= MIN_COVERAGE_HOURS:
+                bad.append(f"the tape covers only {cover:.0%} of hours since it started. Sleep and reboots leave gaps that cannot be filled, and they push back the maker and wallet tests")
         if minutes > TAPE_STALE_MIN:
             bad.append(f"the market recorder has stopped: last write {minutes:.0f} min ago. Tape cannot be recovered afterwards")
     free = shutil.disk_usage(".").free / 1e9
