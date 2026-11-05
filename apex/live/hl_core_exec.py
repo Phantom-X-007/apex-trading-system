@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
@@ -42,6 +43,8 @@ RUN_EVERY_H = 20
 PAPER_EQUITY = 10_000.0
 RESIZE_MOVE = 0.25
 HEDGE_GAP_ALERT = 0.01       # a share of equity left unhedged that gets written down as a fault
+CONFIRM_S = 20               # a limit that stays tripped until cleared by hand must not rest on one bad price
+MOVE_PREFIX = "HYPE moved"
 
 
 class PaperSpot:
@@ -140,6 +143,26 @@ def check_halt(equity: float, st: dict, day: str) -> Optional[str]:
     return why
 
 
+def _equity(venue: Venue, spot, px: float) -> float:
+    return venue.account()[0] + spot.net_value(px)
+
+
+def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Callable = time.sleep) -> Optional[str]:
+    """check_halt, with a fresh read before a new trip. A real loss is still there 20 seconds later, a bad print usually is not."""
+    trial = dict(st)
+    why = check_halt(_equity(venue, spot, px), trial, day)
+    if why and not st.get("tripped"):
+        pause(CONFIRM_S)
+        again = venue.mids().get(HEDGE_COIN)
+        if not again:                                       # no second price: the first reading stands, as flat is the safe side
+            st.update(trial)
+            return why
+        why = check_halt(_equity(venue, spot, again), st, day)
+        return why
+    st.update(trial)
+    return why
+
+
 def _load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
@@ -167,7 +190,8 @@ def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
     return out
 
 
-def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp) -> dict:
+def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False) -> dict:
+    """resize: HYPE has moved far enough to matter for the short's margin. Stale targets must not block taking that risk down."""
     state.mkdir(parents=True, exist_ok=True)
     cycle_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}"
     mids = venue.mids()
@@ -177,49 +201,59 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp) -> 
     perp_equity, pos = venue.account()
     equity = perp_equity + spot.net_value(px)
     st = _load(state / "risk.json")
-    why = check_halt(equity, st, str(now.date()))
+    why = confirmed_halt(venue, spot, px, st, str(now.date()))
     _save(state / "risk.json", st)
     if (state / "FLATTEN").exists():
         why = "operator flatten"
     ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL)
     rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
 
-    if why:
-        d = flatten_decision(why, cycle_id)
-        wanted_frac = 0.0
-    else:
-        wanted_frac = float(targets["hype_sleeve"]["spot_HYPE"])
-        have = spot.holding()
-        missing = wanted_frac * equity / px - have
-        age = data_age_hours(targets["as_of"], now)
-        paused = (state / "HALT").exists()
-        if not paused and age <= LIMITS.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
-            affordable = spot.free_cash() / (px * 1.01)         # room for the fee and a move while it fills
-            if affordable < missing:
-                rec["notes"].append(f"spot wallet short of cash: wanted {missing:.4f} HYPE, can afford {affordable:.4f}. Move USDC from the perp wallet")
-                missing = affordable
-            if missing * px > MIN_NOTIONAL:
-                ok, err = spot.trade(1, missing, px, _cloid(cycle_id, HEDGE_COIN, "spot-buy"))
-                rec["spot_orders"].append({"side": 1, "qty": missing, "ok": ok, "error": err})
-                if not ok:
-                    rec["notes"].append("spot buy failed: the short stays at the spot actually held")
-        current = {c: q * mids.get(c, 0.0) / equity for c, q in pos.items()} if equity > 0 else {}
-        d = review(perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0), current, equity, age, cycle_id=cycle_id, limits=LIMITS, paused=paused)
+    hedge_only = False
+    try:                                                    # orders may already be out: whatever happens next, the journal must say so
+        if why:
+            d = flatten_decision(why, cycle_id)
+            wanted_frac = 0.0
+        else:
+            wanted_frac = float(targets["hype_sleeve"]["spot_HYPE"])
+            have = spot.holding()
+            missing = wanted_frac * equity / px - have
+            age = data_age_hours(targets["as_of"], now)
+            paused = (state / "HALT").exists()
+            if not paused and age <= LIMITS.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
+                affordable = spot.free_cash() / (px * 1.01)         # room for the fee and a move while it fills
+                if affordable < missing:
+                    rec["notes"].append(f"spot wallet short of cash: wanted {missing:.4f} HYPE, can afford {affordable:.4f}. Move USDC from the perp wallet")
+                    missing = affordable
+                if missing * px > MIN_NOTIONAL:
+                    ok, err = spot.trade(1, missing, px, _cloid(cycle_id, HEDGE_COIN, "spot-buy"))
+                    rec["spot_orders"].append({"side": 1, "qty": missing, "ok": ok, "error": err})
+                    if not ok:
+                        rec["notes"].append("spot buy failed: the short stays at the spot actually held")
+            current = {c: q * mids.get(c, 0.0) / equity for c, q in pos.items()} if equity > 0 else {}
+            tgt = perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0)
+            d = review(tgt, current, equity, age, cycle_id=cycle_id, limits=LIMITS, paused=paused)
+            if resize and not d.approved and not paused and age > LIMITS.max_data_age_h and abs(tgt[HEDGE_COIN]) < abs(current.get(HEDGE_COIN, 0.0)):
+                d = review({**current, HEDGE_COIN: tgt[HEDGE_COIN]}, current, equity, 0.0, cycle_id=cycle_id, limits=LIMITS)    # the hedge's weights do not age, and this only cuts risk
+                hedge_only = d.approved
+                rec["notes"].append("targets are stale: cut the hedge after the move and left the sleeve alone")
 
-    rec.update({"approved": d.approved, "reason": d.reason, "risk_notes": list(d.notes), "flatten": bool(why)})
-    if d.approved:
-        res = ex.execute(d, equity, pos, mids)
-        rec.update({"orders": res["orders"], "fills": res["fills"], "skipped": res["skipped"], "failed": res["failed"], "slippage_bp": slippage_bp(res["fills"], res["orders"])})
-        short_now = abs(min(venue.account()[1].get(HEDGE_COIN, 0.0), 0.0))
-        excess = spot.holding() - max(wanted_frac * equity / px, short_now)      # the sale can only follow the short
-        if excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
-            ok, err = spot.trade(-1, excess, px, _cloid(cycle_id, HEDGE_COIN, "spot-sell"))
-            rec["spot_orders"].append({"side": -1, "qty": excess, "ok": ok, "error": err})
-    gap = hedge_gap(targets, spot.holding(), venue.account()[1].get(HEDGE_COIN, 0.0), px, equity)
-    rec["hedge_gap"] = round(gap, 5)
-    if abs(gap) >= HEDGE_GAP_ALERT and not why:
-        rec["notes"].append(f"HEDGE GAP: {gap:+.2%} of equity unhedged")
-    rec["status"] = "flattened" if why else ("traded" if d.approved else "held")
+        rec.update({"approved": d.approved, "reason": d.reason, "risk_notes": list(d.notes), "flatten": bool(why)})
+        if d.approved:
+            res = ex.execute(d, equity, pos, mids)
+            rec.update({"orders": res["orders"], "fills": res["fills"], "skipped": res["skipped"], "failed": res["failed"], "slippage_bp": slippage_bp(res["fills"], res["orders"])})
+            short_now = abs(min(venue.account()[1].get(HEDGE_COIN, 0.0), 0.0))
+            excess = spot.holding() - max(wanted_frac * equity / px, short_now)      # the sale can only follow the short
+            if excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
+                ok, err = spot.trade(-1, excess, px, _cloid(cycle_id, HEDGE_COIN, "spot-sell"))
+                rec["spot_orders"].append({"side": -1, "qty": excess, "ok": ok, "error": err})
+        gap = hedge_gap(targets, spot.holding(), venue.account()[1].get(HEDGE_COIN, 0.0), px, equity)
+        rec["hedge_gap"] = round(gap, 5)
+        if abs(gap) >= HEDGE_GAP_ALERT and not why:
+            rec["notes"].append(f"HEDGE GAP: {gap:+.2%} of equity unhedged")
+        rec["status"] = "flattened" if why else ("resized" if hedge_only else ("traded" if d.approved else "held"))
+    except Exception as e:                                  # ccxt and requests raise many types
+        rec["status"] = "error"
+        rec["notes"].append(f"cycle stopped part way: {type(e).__name__}: {str(e)[:200]}. Retried next hour")
     with open(state / "journal.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, default=str) + "\n")
     return rec
@@ -241,19 +275,24 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp) -> Tuple[Optional[
     st = _load(state / "risk.json")
     if not st and not pos and not spot.holding():
         return None, px                                     # nothing held and never run: the schedule decides
-    why = check_halt(perp_equity + spot.net_value(px), st, str(now.date()))
+    why = confirmed_halt(venue, spot, px, st, str(now.date()))
     _save(state / "risk.json", st)
     if (why or (state / "FLATTEN").exists()) and (pos or spot.holding() > 0):
         return why or "operator flatten", px
     ref = st.get("hedge_ref")
     if ref and spot.holding() > 0 and abs(px / float(ref) - 1) >= RESIZE_MOVE:
-        return f"HYPE moved {px / float(ref) - 1:+.0%} from its reference", px
+        return f"{MOVE_PREFIX} {px / float(ref) - 1:+.0%} from its reference", px
     return None, px
 
 
 def due(state: Path, now: pd.Timestamp) -> bool:
-    p = state / "last_run.json"
-    return not p.exists() or now - pd.Timestamp(_load(p)["ran"]) >= pd.Timedelta(hours=RUN_EVERY_H)
+    """Counts from the last cycle that did its job, so a held or failed one is tried again next hour rather than a day later."""
+    last = _load(state / "last_run.json").get("last_traded")
+    return not last or now - pd.Timestamp(last) >= pd.Timedelta(hours=RUN_EVERY_H)
+
+
+def did_its_job(rec: dict) -> bool:
+    return rec["status"] == "traded" and not rec.get("failed") and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
 
 
 def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False) -> dict:
@@ -264,15 +303,18 @@ def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Ti
         return {"status": "no_targets"}
     venue, spot = build(testnet, state)
     trigger, px = watch(venue, spot, state, now)
+    _save(state / "last_watch.json", {"ran": now.isoformat()})
     if not (force or trigger or due(state, now)):
         return {"status": "watched"}
-    rec = cycle(venue, spot, read_targets(), state, now)
+    rec = cycle(venue, spot, read_targets(), state, now, resize=bool(trigger and trigger.startswith(MOVE_PREFIX)))
     rec["trigger"] = trigger or ("forced" if force else "schedule")
     st = _load(state / "risk.json")
-    if px:
+    if px and not rec.get("failed") and (rec["status"] in ("traded", "resized", "flattened")):      # a resize that did not happen must keep firing
         st["hedge_ref"] = px
     _save(state / "risk.json", st)
-    _save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap")})
+    last = _load(state / "last_run.json")
+    _save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0),
+                                    "last_traded": now.isoformat() if did_its_job(rec) else last.get("last_traded")})
     return rec
 
 

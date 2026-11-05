@@ -462,3 +462,19 @@ Firm-wide trial count becomes 56 when this runs, not before.
 - 3.7 % of recorded trades were replays sent on each connection. They are now dropped when the tape is read. Replays had flattered the first maker figures: on `hl_core`'s weights at 5 minutes, +0.73 bp became -0.77 bp.
 - HYPE spot slippage per side, on 73 snapshots: 0.06 bp at $1k, 0.27 bp at $10k, 2.47 bp at $100k (too thin to fill in 16 % of snapshots), against 2 bp assumed. Nothing can be concluded from this much tape.
 - Maker result so far, on 0.08 days: saved on `hl_core`'s weights +0.47 bp, -0.77 bp and -1.13 bp at 1, 5 and 15 minutes. On HYPE spot at 5 minutes it lost 1.15 bp, and -10.52 bp at 15 minutes, with a large error. Noise for now: the bar needs 30 days.
+
+### Faults found by failure-testing the order runner, 2026-11-05
+
+No change to any strategy rule or trial count. Each fault was put back on its own afterwards, and a test caught it.
+
+| Fault | Effect | Now |
+|---|---|---|
+| The hedge reference reset even when a resize was refused or failed | After a 25 % HYPE rise on stale targets the short stayed oversized until another 25 % move, near the 45 % liquidation level the margin model assumes | Reference moves only after a resize that happened. A failed one fires again next hour |
+| Stale targets blocked the hedge cut | As above | On a rise, the hedge is cut and the sleeve left alone. Status `resized` |
+| Failed orders counted as a day's trade | A rejected short stayed unhedged for 20 hours | Retried next hour until the hedge is within 1 % |
+| A held cycle restarted the 20-hour clock | Fresh targets an hour later waited a day | The clock counts from the last cycle that did its job |
+| One reading could trip a limit that stays tripped | A bad price could flatten the book until cleared by hand | Re-read after 20 seconds before a new trip. If no second price comes, the first stands |
+| Journal written only at the end | A crash after orders went out left no record | Written whatever happens. Status `error`, retried next hour |
+| Nothing noticed if the hourly limit check stopped | Up to 30 hours unwatched with positions open | Status view reports it after 3 hours |
+
+Not covered: while the venue's API is down the limits cannot act, and the hourly task runs only while the owner is logged on. Both matter before real money.

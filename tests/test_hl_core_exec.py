@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from apex.desk.execution import HyperliquidTestnetVenue, PaperVenue
+from apex.desk.execution import Fill, HyperliquidTestnetVenue, PaperVenue
 from apex.live import hl_core_exec as hx
 
 NOW = pd.Timestamp("2026-11-06 01:00:00")
@@ -256,3 +256,158 @@ def test_no_mainnet_signing_path():
 
 def a_flags(src: str) -> str:
     return " ".join(x for x in src.splitlines() if "add_argument" in x)
+
+
+# ---- failures: what the runner does when the world does not cooperate ----
+
+@pytest.fixture(autouse=True)
+def _no_wait(monkeypatch):
+    monkeypatch.setattr(hx, "CONFIRM_S", 0)
+
+
+T0 = pd.Timestamp("2026-11-05 12:00:00")
+
+
+def _rig_run(tmp_path, monkeypatch, mids, as_of, venue_cls=PaperVenue):
+    monkeypatch.setattr(hx, "read_targets", lambda path=None: targets(as_of=as_of))
+    monkeypatch.setattr(hx, "TARGETS", tmp_path / "exists.json")
+    (tmp_path / "exists.json").write_text("{}")
+    monkeypatch.setattr(hx, "build", lambda testnet, state: (venue_cls(state, lambda: mids, equity=10_000.0, cost_bp=0.0), hx.PaperSpot(state, cost_bp=0.0)))
+
+
+def test_big_rise_on_stale_targets_still_cuts_the_hedge_and_only_the_hedge(tmp_path, monkeypatch):
+    """A refused resize used to reset the trigger, leaving the short oversized until another 25 % move, near liquidation."""
+    m = dict(MIDS)
+    _rig_run(tmp_path, monkeypatch, m, "2026-11-04")
+    hx.run(state=tmp_path, now=T0)
+    before = PaperVenue(tmp_path, lambda: m, equity=10_000.0, cost_bp=0.0).account()[1]
+    m["HYPE"] = MIDS["HYPE"] * 1.30
+    later = NOW + pd.Timedelta(days=5)                                 # targets are now days old
+    r = hx.run(state=tmp_path, now=later)
+    assert r["status"] == "resized" and r["trigger"].startswith("HYPE moved")
+    after = PaperVenue(tmp_path, lambda: m, equity=10_000.0, cost_bp=0.0).account()[1]
+    assert abs(after["HYPE"]) < abs(before["HYPE"])
+    assert after["BTC"] == pytest.approx(before["BTC"])                # the sleeve keeps its position
+    assert hx.PaperSpot(tmp_path, cost_bp=0.0).holding() < 10_000 / 3 / MIDS["HYPE"]
+    assert abs(r["hedge_gap"]) < hx.HEDGE_GAP_ALERT * 2
+    assert hx._load(tmp_path / "risk.json")["hedge_ref"] == m["HYPE"]
+
+
+def test_a_resize_that_fails_keeps_firing_next_hour(tmp_path, monkeypatch):
+    m = dict(MIDS)
+
+    class Rejects(PaperVenue):
+        reject = False
+
+        def submit(self, o):
+            if Rejects.reject:
+                return Fill(o.coin, False, error="rejected")
+            return super().submit(o)
+
+    _rig_run(tmp_path, monkeypatch, m, "2026-11-04", venue_cls=Rejects)
+    hx.run(state=tmp_path, now=T0)
+    ref = hx._load(tmp_path / "risk.json")["hedge_ref"]
+    m["HYPE"] = MIDS["HYPE"] * 1.30
+    Rejects.reject = True
+    assert hx.run(state=tmp_path, now=T0 + pd.Timedelta(hours=1))["failed"] > 0
+    assert hx._load(tmp_path / "risk.json")["hedge_ref"] == ref
+    Rejects.reject = False
+    r = hx.run(state=tmp_path, now=T0 + pd.Timedelta(hours=2))
+    assert r["trigger"].startswith("HYPE moved") and r["failed"] == 0
+
+
+def test_a_failed_hedge_is_tried_again_next_hour_not_next_day(tmp_path, monkeypatch):
+    m = dict(MIDS)
+
+    class FirstFails(PaperVenue):
+        fail = True
+
+        def submit(self, o):
+            if FirstFails.fail and o.coin == "HYPE":
+                return Fill(o.coin, False, error="rejected")
+            return super().submit(o)
+
+    _rig_run(tmp_path, monkeypatch, m, "2026-11-04", venue_cls=FirstFails)
+    assert hx.run(state=tmp_path, now=T0)["failed"] == 1
+    FirstFails.fail = False
+    r = hx.run(state=tmp_path, now=T0 + pd.Timedelta(hours=1))
+    assert r["status"] == "traded" and abs(r["hedge_gap"]) < hx.HEDGE_GAP_ALERT
+    assert hx.run(state=tmp_path, now=T0 + pd.Timedelta(hours=2))["status"] == "watched"
+
+
+def test_held_cycle_does_not_delay_the_next_trade_by_a_day(tmp_path, monkeypatch):
+    m = dict(MIDS)
+    _rig_run(tmp_path, monkeypatch, m, "2026-10-01")                   # stale
+    assert hx.run(state=tmp_path, now=T0)["status"] == "held"
+    monkeypatch.setattr(hx, "read_targets", lambda path=None: targets(as_of="2026-11-04"))
+    assert hx.run(state=tmp_path, now=T0 + pd.Timedelta(hours=1))["status"] == "traded"
+
+
+def test_crash_after_spot_buy_is_hedged_at_the_next_hour_without_buying_twice(tmp_path, monkeypatch):
+    m = dict(MIDS)
+
+    class Dies(PaperVenue):
+        dead = True
+
+        def tradable(self):
+            if Dies.dead:
+                raise ConnectionError("venue gone")
+            return super().tradable()
+
+    _rig_run(tmp_path, monkeypatch, m, "2026-11-04", venue_cls=Dies)
+    r = hx.run(state=tmp_path, now=T0)
+    assert r["status"] == "error"
+    held = hx.PaperSpot(tmp_path, cost_bp=0.0).holding()
+    assert held > 0
+    assert any("stopped part way" in n for n in r["notes"])
+    assert "error" in (tmp_path / "journal.jsonl").read_text(encoding="utf-8")   # written down even though it stopped
+    Dies.dead = False
+    r = hx.run(state=tmp_path, now=T0 + pd.Timedelta(hours=1))
+    assert r["status"] == "traded" and abs(r["hedge_gap"]) < hx.HEDGE_GAP_ALERT
+    assert hx.PaperSpot(tmp_path, cost_bp=0.0).holding() == pytest.approx(held)
+
+
+class ScriptedVenue:
+    """Equity from a list, one reading per account() call."""
+
+    def __init__(self, readings):
+        self.readings = list(readings)
+
+    def mids(self):
+        return {"HYPE": 10.0}
+
+    def account(self):
+        return self.readings.pop(0), {}
+
+
+class NoSpot:
+    def net_value(self, px):
+        return 0.0
+
+
+def test_one_bad_price_does_not_flatten_the_book():
+    st = {"peak": 100.0, "day": "2026-11-05", "day_start": 100.0}
+    v = ScriptedVenue([80.0, 99.5])
+    assert hx.confirmed_halt(v, NoSpot(), 10.0, st, "2026-11-05", pause=lambda s: None) is None
+    assert not st.get("tripped")
+
+
+def test_a_real_loss_is_confirmed_and_stays_tripped():
+    st = {"peak": 100.0, "day": "2026-11-05", "day_start": 100.0}
+    v = ScriptedVenue([80.0, 81.0])
+    assert "drawdown" in hx.confirmed_halt(v, NoSpot(), 10.0, st, "2026-11-05", pause=lambda s: None)
+    assert st["tripped"]
+    assert hx.confirmed_halt(ScriptedVenue([100.0]), NoSpot(), 10.0, st, "2026-11-05", pause=lambda s: None)
+
+
+def test_limit_check_failing_on_the_venue_never_writes_a_false_state(tmp_path, monkeypatch):
+    m = dict(MIDS)
+
+    class Down(PaperVenue):
+        def account(self):
+            raise ConnectionError("api down")
+
+    _rig_run(tmp_path, monkeypatch, m, "2026-11-04", venue_cls=Down)
+    with pytest.raises(ConnectionError):
+        hx.run(state=tmp_path, now=T0)
+    assert not (tmp_path / "last_watch.json").exists()                 # the status view then says the limits are not being checked

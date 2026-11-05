@@ -19,8 +19,10 @@ EXEC = Path("state/hl_core_exec")
 TAPE = Path("data/hl/tape")
 TICK_LOG = Path("logs/fund_tick.log")
 ALERTS = Path("state/hl_alerts.json")
+ALERT_LOG = Path("logs/hl_alerts.log")
 BOOK_STALE_H = 30
 RUNNER_STALE_H = 30
+WATCH_STALE_H = 3                # the runner's limits are only as good as this hourly look
 TAPE_STALE_MIN = 10
 MIN_DISK_GB = 40.0
 MEMORY_WARN_GB = 15.0
@@ -80,11 +82,18 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             if mode == "paper":
                 bad.append("the paper runner has never run")
             continue
-        age = _age_h(run.get("ran"), now)
+        age = _age_h(run.get("last_traded") or run.get("ran"), now)
         risk = _json(d / "risk.json")
-        lines.append(f"Runner {mode}: last traded {age:.1f} h ago, {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
+        lines.append(f"Runner {mode}: last traded {age:.1f} h ago, latest cycle {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
         if age > RUNNER_STALE_H:
             bad.append(f"{mode} runner has not traded for {age:.0f} h")
+        looked = _age_h(_json(d / "last_watch.json").get("ran") or run.get("ran"), now)
+        if looked > WATCH_STALE_H:
+            bad.append(f"{mode} runner's limits have not been checked for {looked:.0f} h, so a loss would go unseen")
+        if run.get("failed"):
+            bad.append(f"{mode} runner's latest cycle had {run['failed']} failed orders")
+        if run.get("status") == "error":
+            bad.append(f"{mode} runner's latest cycle stopped part way: read its journal")
         if risk.get("tripped"):
             bad.append(f"{mode} runner is flat after a limit: {risk['tripped']}. Clear risk.json by hand once understood")
         if (d / "HALT").exists() or (d / "FLATTEN").exists():
@@ -120,7 +129,10 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
 
 
 def popup(text: str) -> None:
-    """A message on the owner's screen. Windows only; elsewhere the problem stays in the log and the status view."""
+    """A message on the owner's screen, with a line in logs/hl_alerts.log to show it was sent. Windows only for the message."""
+    ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(ALERT_LOG, "a", encoding="utf-8") as f:
+        f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
     if sys.platform == "win32":
         subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30)
 

@@ -124,6 +124,31 @@ def test_memory_watch_failure_never_stops_the_recording():
     assert MemoryWatch(read=boom, notify=print).tick(1000.0) is False
 
 
+def test_limits_not_being_checked_is_reported(tmp_path):
+    d = setup(tmp_path)
+    (tmp_path / "ex" / "paper" / "last_watch.json").write_text(json.dumps({"ran": (pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timedelta(hours=6)).isoformat()}))
+    assert "limits have not been checked" in " ".join(check(**d, commit_gb=30.0)[1])
+
+
+def test_held_runner_counts_from_its_last_trade_not_its_last_attempt(tmp_path):
+    d = setup(tmp_path)
+    p = tmp_path / "ex" / "paper" / "last_run.json"
+    x = json.loads(p.read_text())
+    x["last_traded"] = (pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timedelta(hours=40)).isoformat()
+    p.write_text(json.dumps(x))
+    assert "has not traded" in " ".join(check(**d, commit_gb=30.0)[1])
+
+
+def test_failed_orders_and_a_broken_cycle_are_reported(tmp_path):
+    d = setup(tmp_path)
+    p = tmp_path / "ex" / "paper" / "last_run.json"
+    x = json.loads(p.read_text())
+    x.update(failed=2, status="error")
+    p.write_text(json.dumps(x))
+    bad = " ".join(check(**d, commit_gb=30.0)[1])
+    assert "2 failed orders" in bad and "stopped part way" in bad
+
+
 def test_nothing_on_disk_is_not_healthy(tmp_path):
     bad = " ".join(check(shadow=tmp_path / "a", exec_dir=tmp_path / "b", tape=tmp_path / "c")[1])
     assert "never run" in bad and "recorded nothing" in bad
