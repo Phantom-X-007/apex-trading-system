@@ -24,6 +24,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.hl_status import MemoryWatch
+
 WS_URL = "wss://api.hyperliquid.xyz/ws"
 ROOT = Path("data/hl/tape")
 BBO_EVERY_MS = 1_000
@@ -161,6 +163,7 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
     rec = Recorder(tape)
     stop_at = time.time() + minutes * 60 if minutes else None
     backoff, reconnects = 1, 0
+    memory = MemoryWatch()
     while (stop_at is None or time.time() < stop_at) and disk_ok():
         try:
             async with websockets.connect(WS_URL, ping_interval=20, max_size=2 ** 24) as ws:
@@ -174,6 +177,7 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
                     except asyncio.TimeoutError:
                         raise ConnectionError("no data for 30 seconds")
                     rec.handle(json.loads(raw))
+                    memory.tick(time.time())
                     if time.time() - last >= FLUSH_S:
                         tape.flush()
                         last = time.time()

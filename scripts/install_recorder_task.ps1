@@ -2,10 +2,12 @@
 # Public market data only. It has no keys. Remove it with:  Unregister-ScheduledTask -TaskName "APEX recorder" -Confirm:$false
 $root = Split-Path -Parent $PSScriptRoot
 $action  = New-ScheduledTaskAction -Execute "C:\Python313\pythonw.exe" -Argument "-m apex.hl_recorder run" -WorkingDirectory $root
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$logon   = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+# Restart settings do not cover a process that dies after it started (tested: it stayed down). So try every 5 minutes; IgnoreNew makes that do nothing while it is running.
+$every   = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$trigger = @($logon, $every)
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 0) `
-    -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 5)
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 0)
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName "APEX recorder" `
     -Description "Records Hyperliquid trades, order books, funding and open interest to data\hl\tape. Public data only, no keys, no orders." `

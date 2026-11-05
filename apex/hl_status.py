@@ -23,6 +23,7 @@ BOOK_STALE_H = 30
 RUNNER_STALE_H = 30
 TAPE_STALE_MIN = 10
 MIN_DISK_GB = 40.0
+MEMORY_WARN_GB = 15.0
 MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so scoring and the runner fail too
 HEDGE_GAP_ALERT = 0.01
 BOOKS = ("hl_core", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
@@ -122,6 +123,33 @@ def popup(text: str) -> None:
     """A message on the owner's screen. Windows only; elsewhere the problem stays in the log and the status view."""
     if sys.platform == "win32":
         subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30)
+
+
+class MemoryWatch:
+    """The hourly check is too slow: SearchIndexer has eaten 30 GB in under an hour. The recorder runs all the time, so it looks every minute and warns once per episode."""
+
+    def __init__(self, read=commit_free_gb, notify=popup, warn_gb: float = MEMORY_WARN_GB, every_s: float = 60.0):
+        self.read, self.notify, self.warn_gb, self.every_s = read, notify, warn_gb, every_s
+        self.last, self.warned = 0.0, False
+
+    def tick(self, now: float) -> bool:
+        """True if a warning went out. A failure here must never stop the recording."""
+        if now - self.last < self.every_s:
+            return False
+        self.last = now
+        try:
+            left = self.read()
+            if left is None:
+                return False
+            if left >= 2 * self.warn_gb:
+                self.warned = False
+            if left < self.warn_gb and not self.warned:
+                self.notify(f"APEX: memory is running out, {left:.0f} GB left. Find what is using it in Task Manager. If it is SearchIndexer, run as admin: Restart-Service WSearch -Force")
+                self.warned = True
+                return True
+        except Exception as e:
+            print(f"memory watch failed: {type(e).__name__}", flush=True)
+        return False
 
 
 def _kind(problem: str) -> str:

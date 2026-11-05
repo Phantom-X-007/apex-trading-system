@@ -6,7 +6,7 @@ import time
 
 import pandas as pd
 
-from apex.hl_status import alert, check
+from apex.hl_status import MemoryWatch, alert, check
 
 
 def setup(tmp_path, ran_h=1.0, verdict="COLLECTING", run_h=1.0, risk=None, gap=0.0, tape_age_s=30):
@@ -96,6 +96,32 @@ def test_a_failed_message_is_tried_again_next_hour(tmp_path):
     sent = []
     alert(path=p, notify=sent.append, commit_gb=30.0, **dirs)
     assert len(sent) == 1
+
+
+def _watch(levels, sent):
+    it = iter(levels)
+    return MemoryWatch(read=lambda: next(it), notify=sent.append, warn_gb=15.0, every_s=60.0)
+
+
+def test_memory_watch_warns_once_per_episode():
+    sent = []
+    w = _watch([30.0, 10.0, 5.0, 40.0, 10.0], sent)
+    fired = [w.tick(1000.0 + 60 * k) for k in range(5)]
+    assert fired == [False, True, False, False, True] and len(sent) == 2 and "10 GB left" in sent[0]
+
+
+def test_memory_watch_looks_only_once_a_minute():
+    calls = []
+    w = MemoryWatch(read=lambda: calls.append(1) or 30.0, notify=print, every_s=60.0)
+    for t in (1000.0, 1001.0, 1059.0, 1060.0):
+        w.tick(t)
+    assert len(calls) == 2
+
+
+def test_memory_watch_failure_never_stops_the_recording():
+    def boom():
+        raise MemoryError
+    assert MemoryWatch(read=boom, notify=print).tick(1000.0) is False
 
 
 def test_nothing_on_disk_is_not_healthy(tmp_path):
