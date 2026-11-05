@@ -1,5 +1,6 @@
 """The server loop: one step failing must not stop the limit checks, and the timing must hold across the hour."""
 import importlib.util
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -61,8 +62,8 @@ def test_the_pc_tick_checks_limits_before_anything_that_can_fail_first():
 
 def test_no_source_file_is_left_out_of_git():
     """`data/` once matched apex/data too, so a clean clone could not import and a backup would have looked complete without it."""
-    if not Path(".git").exists():
-        pytest.skip("not a git checkout")
+    if not Path(".git").exists() or not shutil.which("git"):
+        pytest.skip("needs a git checkout and git")
     out = subprocess.run(["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "apex", "scripts", "tests", "configs", "deploy", "docs"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
     missing = [x for x in out.splitlines() if "__pycache__" not in x and not x.endswith(".pyc") and not x.endswith(".env")]
     assert missing == []
