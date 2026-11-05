@@ -398,3 +398,15 @@ Scored forward as `core_turbo_20` and `core_turbo_30`, paper only. CANDIDATE aft
 The first version called averaging down and grids DANGEROUS, 59 % of all wallets. They did not lose more often here, so they now read as a prompt to check the sizing, and DANGEROUS is kept for martingale sizing and hidden tails. This is a seven-month sample with survivors in it, and martingale detection has only been run on synthetic data.
 
 IC Social's leaderboard could not be reached: it sits inside the app, IC's own pages returned an expired certificate, and Pelican's public page was empty. Nothing here says anything yet about the accounts the owner has seen.
+
+## 9. Building toward the fullest system (registered 2026-11-05, before running)
+
+### Cluster 55: `hl_prime`, three unrelated return sources
+
+A third each of capital in `hype_carry` (margin model at 5 %), `binance_carry` at 10 % vol, and the macro perp book (cluster 33's fixed rules, as saved in `reports/fund/perp_book_returns.parquet`) scaled from 6 % to 10 % vol. Rebalanced daily, 2024-12-12 to 2026-09-30. Firm-wide trial count goes to 55.
+
+The macro book uses ETF prices standing in for perps before they listed, and failed alone at Sharpe 0.62. Costs are cluster 33's. Reported with correlations, each sleeve's result on these dates, and the macro sleeve's own Sharpe here, so a lucky recent stretch cannot pass unseen. These dates are seen, so only a forward run can confirm it. It replaces `hl_core` only if it passes every gate and its DSR beats `hl_core`'s 0.94; otherwise it is paper only.
+
+### The market recorder, and what it must answer
+
+`apex/hl_recorder.py` records what cannot be downloaded later: every trade with both wallets, best bid and offer, order book depth, funding, premium and open interest. Nothing is decided from it until there is enough of it. The first question has a fixed comparison: **do the slippage figures every test here assumes, 2 bp for large coins and 6 bp for small ones, match the real book?** Half the spread plus walking the book, per side, at $1k, $10k and $100k, per coin. If reality is worse, the results above are overstated and that gets written here.
