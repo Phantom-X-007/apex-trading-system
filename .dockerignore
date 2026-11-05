@@ -1,0 +1,7 @@
+*
+!apex
+!configs
+!scripts/hl_tick.py
+!deploy/requirements.txt
+!pyproject.toml
+**/__pycache__

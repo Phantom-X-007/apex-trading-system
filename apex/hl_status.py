@@ -5,6 +5,7 @@ Says what is healthy and what is not, from what is on disk. Reads only. The exit
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -154,6 +155,10 @@ def popup(text: str) -> None:
     ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(ALERT_LOG, "a", encoding="utf-8") as f:
         f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
+    url = os.environ.get("APEX_ALERT_URL")           # a server has no screen. Anything that takes a plain POST, such as a private ntfy topic
+    if url:
+        import requests
+        requests.post(url, data=text.encode("utf-8"), timeout=15).raise_for_status()
     if sys.platform == "win32":
         subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30)
 

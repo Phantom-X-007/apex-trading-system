@@ -1,0 +1,11 @@
+ccxt==4.5.45
+eth-account==0.13.7
+numpy==2.2.6
+pandas==2.3.3
+pyarrow==23.0.1
+pytest==9.0.2
+requests==2.32.5
+scipy==1.16.1
+websockets==15.0.1
+PyYAML==6.0.1
+numba==0.64.0

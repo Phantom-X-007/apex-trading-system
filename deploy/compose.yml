@@ -1,0 +1,33 @@
+# docker compose -f deploy/compose.yml up -d --build
+# Both restart by themselves after a crash or a server reboot. Paper only unless APEX_HL_CORE_TESTNET=1 is set. No mainnet path exists.
+x-apex: &apex
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: apex-hl
+  restart: always
+  init: true                # signals reach Python, so a stop is clean and a crash is a real exit
+  stop_grace_period: 30s
+  volumes:
+    - ../data:/app/data
+    - ../state:/app/state
+    - ../logs:/app/logs
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "3"
+
+services:
+  recorder:
+    <<: *apex
+    command: python -m apex.hl_recorder run
+
+  tick:
+    <<: *apex
+    command: python scripts/hl_tick.py --loop
+    environment:
+      APEX_ALERT_URL: ${APEX_ALERT_URL:-}
+      APEX_HL_CORE_TESTNET: ${APEX_HL_CORE_TESTNET:-0}
+      HL_TESTNET_ADDRESS: ${HL_TESTNET_ADDRESS:-}
+      HL_TESTNET_KEY: ${HL_TESTNET_KEY:-}

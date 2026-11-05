@@ -6,6 +6,7 @@ import time
 
 import pandas as pd
 
+from apex import hl_status
 from apex.hl_status import MemoryWatch, alert, check, tape_coverage
 
 
@@ -166,6 +167,22 @@ def test_patchy_tape_is_reported_only_after_a_day(tmp_path):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b"x")
     assert any("tape covers" in x for x in check(**d, commit_gb=30.0)[1])
+
+
+def test_alert_goes_to_the_webhook_when_one_is_set(tmp_path, monkeypatch):
+    import requests
+    sent = {}
+
+    class Ok:
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setenv("APEX_ALERT_URL", "https://example.invalid/topic")
+    monkeypatch.setattr(requests, "post", lambda url, data, timeout: sent.update(url=url, data=data) or Ok())
+    monkeypatch.setattr(hl_status, "ALERT_LOG", tmp_path / "a.log")
+    monkeypatch.setattr(hl_status.sys, "platform", "linux")
+    hl_status.popup("recorder stopped")
+    assert sent["data"] == b"recorder stopped" and "recorder stopped" in (tmp_path / "a.log").read_text()
 
 
 def test_nothing_on_disk_is_not_healthy(tmp_path):
