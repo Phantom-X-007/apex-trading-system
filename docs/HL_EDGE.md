@@ -326,3 +326,37 @@ Most of the venue's fees buy HYPE, so heavy trading should mean more buying.
 ### Cluster 53: `weekly_reversal`
 
 Through cluster 38's balanced book and dates, Mondays: long the worst 7-day returns, short the best, among the 50 largest. Random-signal control printed. Same development bar and locked holdout as cluster 38.
+
+### Clusters 51 to 53 results
+
+**`hl_core` passes every gate as registered, the first Hyperliquid book to do so:** 2024-12-12 to 2026-09-30, Sharpe 2.37, CAGR 12.9 %, vol 5.2 %, max DD 5.4 %, bootstrap 95 % DD 8.1 %, PF 1.40, PSR 1.00, DSR 0.94, 6,009 trades, t 3.19, trailing 12 months +15.53 %, 73 % of months positive. The two sleeves correlate at 0.011, and correlation to BTC is -0.28.
+
+Attack, nothing fed back into the rules:
+
+| Change | Sharpe | CAGR | DSR | All gates |
+|---|---|---|---|---|
+| Binance sleeve one day late | 2.73 | 15.1 % | 0.98 | yes |
+| Late and double cost | 2.40 | 13.2 % | 0.94 | yes |
+| Double cost | 2.05 | 11.1 % | 0.86 | no |
+| Triple cost | 1.73 | 9.2 % | 0.75 | no |
+| HYPE funding cut 25 % | 2.09 | 11.2 % | 0.87 | no |
+| HYPE funding cut 50 % | 1.51 | 8.4 % | 0.64 | no |
+| HYPE funding cut 75 % | 1.45 | 7.6 % | 0.61 | no |
+| From 2025-04-01 only | 1.33 | 7.2 % | 0.54 | no |
+| From 2026-01-01 only | 2.45 | 13.9 % | 0.85 | no |
+
+Every variant makes money. The pass itself is narrow: DSR 0.94 falls to 0.80 if the spread of trial Sharpes is twice what is assumed, and to 0.91 at 100 trials. Quarters: +2.9 %, +9.0 %, -2.7 %, -1.4 %, +4.9 %, +1.9 %, +3.8 %, +4.1 %. Worst day -1.19 %. Gross on the Binance sleeve is 0.69x median and 1.19x at most, so margin is not a constraint at 3x.
+
+Limits. Both sleeves were chosen after seeing results, on dates already seen, and the record is under two years. HYPE is one token. Its short has had no liquidation under the margin model, which uses assumed numbers. The trial count handles selection only in part, so **this is the strongest book APEX has, and it is not yet a live result.**
+
+`hype_flow`: development 1.21, holdout 1.78, double cost 1.68, one day late 1.98. It beat the control by 1.0 %/yr at t 0.14, so **it fails**: the signal adds nothing. The control, long HYPE and short BTC every day, made 20.8 % a year on the holdout, but it was chosen knowing HYPE rose, so it is a one-token bet and not a result.
+
+`weekly_reversal`: development -0.95, one day late -0.51, double cost -1.30. Fails, holdout not opened.
+
+### Forward rules for `hl_core` (registered before its first scored day)
+
+Half capital in each sleeve as registered, from 2026-11-05, no capital and no orders, using the live one-day-late Binance sleeve. The Binance sleeve is scaled to 10 % vol by trailing volatility once it has 30 live days, and before that by the median scale of its record.
+
+- CANDIDATE after 12 weeks: annualised net return of at least 4 %, max drawdown under 10 %, and no day worse than -3 %.
+- FAILED on a day worse than -3 %, on drawdown of 10 % or more, or on missing the return at 12 weeks.
+- CANDIDATE lets the owner decide on a small live start. Real fills must then be compared with the costs assumed here, starting with the spot side.
