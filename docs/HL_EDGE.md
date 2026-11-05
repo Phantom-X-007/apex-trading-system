@@ -455,3 +455,10 @@ Firm-wide trial count becomes 56 when this runs, not before.
 - Book: balanced top and bottom third across the recorded coins, flat under 15 with a signal, hourly, 10 % vol, taker costs from the tape's real spreads, funding charged.
 - Controls: 50 wallets at random from those with 50+ fills, and the signal one hour late.
 - When: at 90 days of tape or more. The last 30 days are locked until development passes at Sharpe above 1 net, with positive one-hour-late Sharpe, and a beat over the random wallets at t of 2 or more. At least three months of unseen tape then has to confirm it before any capital is discussed.
+
+### Tape checks, 2026-11-05
+
+- A trade's side is the aggressor: buys printed above the mid 91.5 % of the time, sells 8.1 %. The maker test's queue logic holds.
+- 3.7 % of recorded trades were replays sent on each connection. They are now dropped when the tape is read. Replays had flattered the first maker figures: on `hl_core`'s weights at 5 minutes, +0.73 bp became -0.77 bp.
+- HYPE spot slippage per side, on 73 snapshots: 0.06 bp at $1k, 0.27 bp at $10k, 2.47 bp at $100k (too thin to fill in 16 % of snapshots), against 2 bp assumed. Nothing can be concluded from this much tape.
+- Maker result so far, on 0.08 days: saved on `hl_core`'s weights +0.47 bp, -0.77 bp and -1.13 bp at 1, 5 and 15 minutes. On HYPE spot at 5 minutes it lost 1.15 bp, and -10.52 bp at 15 minutes, with a large error. Noise for now: the bar needs 30 days.

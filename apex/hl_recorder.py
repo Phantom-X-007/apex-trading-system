@@ -88,7 +88,6 @@ class Recorder:
     def __init__(self, tape: Tape):
         self.tape = tape
         self.bbo, self.book, self.ctx = Thin(BBO_EVERY_MS), Thin(BOOK_EVERY_MS), Thin(CTX_EVERY_MS)
-        self.seen_tid: Dict[str, int] = {}
 
     def handle(self, msg: dict, now_ms: Optional[int] = None) -> None:
         ch, d = msg.get("channel"), msg.get("data")
@@ -188,7 +187,12 @@ def walk_cost_bp(levels: List[Tuple[float, float]], mid: float, usd: float) -> f
 
 def read_tape(kind: str, root: Path = ROOT) -> pd.DataFrame:
     files = sorted((Path(root) / kind).glob("*/*.csv.gz"))
-    return pd.concat([pd.read_csv(f) for f in files], ignore_index=True) if files else pd.DataFrame(columns=FIELDS[kind])
+    if not files:
+        return pd.DataFrame(columns=FIELDS[kind])
+    d = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    if kind == "trades":                 # each connection replays recent trades, and counting them twice would flatter any fill estimate
+        d = d.drop_duplicates(subset=["coin", "tid"], keep="first")
+    return d
 
 
 def costs(root: Path = ROOT) -> pd.DataFrame:

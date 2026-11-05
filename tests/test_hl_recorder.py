@@ -25,6 +25,17 @@ def test_trades_keep_both_wallets_and_are_never_thinned(tmp_path):
     assert len(d) == 5 and d["buyer"].iloc[0] == "0xa" and d["seller"].iloc[0] == "0xb"
 
 
+def test_trades_replayed_on_reconnect_count_once(tmp_path):
+    """3.7 % of the first tape was replays, which would have flattered maker fills and wallet flow."""
+    r = rec(tmp_path)
+    x = {"time": T, "coin": "BTC", "side": "B", "px": "100", "sz": "1", "tid": 7, "users": ["0xa", "0xb"]}
+    r.handle({"channel": "trades", "data": [x]})
+    r.tape.flush()
+    r.handle({"channel": "trades", "data": [x, {**x, "tid": 8}, {**x, "coin": "ETH"}]})
+    r.tape.flush()
+    assert len(hr.read_tape("trades", tmp_path)) == 3                  # the same id on another coin is another trade
+
+
 def test_bbo_and_book_are_thinned_per_coin(tmp_path):
     r = rec(tmp_path)
     lv = {"px": "100", "sz": "1", "n": 1}
