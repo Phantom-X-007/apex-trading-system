@@ -53,6 +53,8 @@ HISTORY_DAYS = 150                 # candles to keep: the trend rule looks back 
 MULTI_START = pd.Timestamp("2026-11-07")     # registered before this day: no result for it had been seen
 TREND_SCALE = 0.962                # the median vol scale of ts_trend over its record, until it has 30 live days
 ACTIVE_SCALE = 1.139               # the same for hl_multi's active book
+USDC_TOKEN = 0
+PM_LEVELS = (("pm_core_10", 1.0), ("pm_core_15", 1.5), ("pm_core_20", 2.0))
 
 
 def rebuild_funding(premium: pd.Series) -> pd.Series:
@@ -310,6 +312,24 @@ def score_multi(d: Dict[str, pd.DataFrame], carry_net: pd.Series, hype_net: pd.S
     return out
 
 
+def record_borrow(state: Path, fetch: Callable, now: pd.Timestamp) -> pd.Series:
+    """The USDC borrow rate on each scoring day. The record assumes 5 %, and live interest must be what the venue really charges."""
+    rate = float(fetch({"type": "borrowLendReserveState", "token": USDC_TOKEN})["borrowYearlyRate"])
+    return _merge(state / "usdc_borrow.parquet", pd.DataFrame({"rate": [rate]}, index=[now.floor("D")]))["rate"]
+
+
+def score_pm(hype: pd.DataFrame, carry_net: pd.Series, borrow: pd.Series, state: Path) -> dict:
+    """Cluster 61: hl_core with its HYPE sleeve financed under portfolio margin. Paper only: it has not been seen on a real account."""
+    from ..hl_pm import BORROW, pm_hype                    # here because hl_pm reaches into the research modules
+    rate = borrow.reindex(hype.index).ffill().fillna(BORROW)
+    out = {}
+    for label, units in PM_LEVELS:
+        r = core_score(carry_net, pm_hype(hype, units, borrow=rate)[0], start=MULTI_START)
+        r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        out[label] = verdict_core(r)
+    return out
+
+
 def verdict_core(daily: pd.Series) -> dict:
     if not len(daily):
         return {"weeks": 0, "total_return": 0.0, "ann_return": 0.0, "max_dd": 0.0, "worst_day": 0.0, "verdict": "COLLECTING"}
@@ -401,6 +421,10 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
         out.update(score_multi(d, sc["net"], books["hype_carry"][0], state))
     except Exception as e:                                 # a paper-only addition must not stop hl_core's record or targets. The status view reports it
         out["multi_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        out.update(score_pm(data["HYPE"], sc["net"], record_borrow(state, fetch, now), state))
+    except Exception as e:                                 # the same: it must not stop hl_core's record or targets
+        out["pm_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")

@@ -546,6 +546,33 @@ Every test so far holds 1.5 of capital per unit of hedged HYPE, as a standalone 
 
 Only `L` 1 can replace `hl_core`, as it borrows nothing, and only if it passes every gate with a DSR above `hl_core`'s at 59 trials. `L` 1.5 and 2 are paper only if positive under both stresses. None of this can be real before portfolio margin is seen working on an actual account: it needs over $10k of account value, the two documentation pages disagree on the upper limit ($5M and $25M), and they warn that it falls back to ordinary margin when caps are hit and that "users should not expect a deterministic liquidation sequence". Portfolio margin has run for a few months, while the record assumes it for two years. HYPE supplied as collateral earns nothing today (0 % supply rate) and would forgo staking at about 2.37 % if it cannot be both.
 
+### Cluster 61 result: `pm_core` at `L` 1 passes and becomes the lead forward book, with limits the numbers do not show
+
+The old capital charge through the new code matches the record to 8.67e-19 a day, so the arithmetic is the record's. 2024-12-12 to 2026-09-30, at 59 trials. 43 resizes, no liquidations at any level.
+
+| Book | Sharpe | CAGR | Vol | Max DD | DSR | Trailing 12 months | Borrow 10 %: Sharpe, CAGR | Funding halved: Sharpe, CAGR | All gates |
+|---|---|---|---|---|---|---|---|---|---|
+| `hl_core` | 2.37 | 12.9 % | 5.2 % | 5.4 % | 0.93 | | | | yes |
+| `pm_core` `L` 1 | 2.90 | 16.3 % | 5.2 % | 4.5 % | 0.99 | +17.05 % | 2.90, 16.3 % | 2.02, 10.9 % | yes |
+| `pm_core` `L` 1.5 | 3.41 | 20.1 % | 5.4 % | 3.4 % | 1.00 | +17.97 % | 3.19, 18.6 % | 2.13, 11.8 % | yes |
+| `pm_core` `L` 2 | 3.85 | 24.0 % | 5.6 % | 3.0 % | 1.00 | +18.89 % | 3.42, 21.0 % | 2.22, 12.7 % | yes |
+| `hl_multi` 10 %, `L` 1 | 2.77 | 15.7 % | 5.3 % | 3.2 % | 0.98 | | | | yes |
+
+Under the registered rule `L` 1 replaces `hl_core` as the lead forward book. `L` 1.5 and 2 stay positive under both stresses, so they are scored on paper.
+
+**These Sharpes should not be believed at face value, and the DSR does not correct for this.** The gain is financing rather than skill, and a sleeve with Sharpe near 7 on one token mostly says daily data cannot see its risk:
+
+- Every dollar is on one venue, and half or more of it is that venue's own token. A hack, a bad-debt event or a halt could stop the short's profit being collected just as the spot falls. The record contains no such event, and hedged returns are blind to it. This is the main risk and it grows with `L`.
+- Trailing 12 months is +17 % to +19 % across the three levels, while the headline runs from 16 % to 24 %. Much of the higher figures comes from funding before 2025-11. Borrowing adds about 1.8 % a year recently for a much tighter liquidation level.
+- Portfolio margin has existed for months, and this assumes it for 22 months. Liquidation order is stated to be non-deterministic and the formula's treatment of perp profit is our reading. A testnet run is what can check this.
+- Capacity falls: the HYPE legs grow from a third of capital to a half at `L` 1 and to one times capital at `L` 2, and HYPE is what limits size. Scaling the earlier measurement, the roughly $250k ceiling becomes about $165k at `L` 1 and $83k at `L` 2 for a one-sweep build.
+
+`hl_core` keeps its forward record and its verdict date, and the paper runner keeps running it, as its orders are what the code can really send today. Nothing here moves capital.
+
+### Forward rules for `pm_core` (registered 2026-11-06, before its first scored day)
+
+Scored from 2026-11-07, no capital and no orders, as `pm_core_10`, `pm_core_15` and `pm_core_20` for `L` 1, 1.5 and 2, on `hl_core`'s bar, with interest at the USDC borrow rate read from the public API at each scoring run. Before any of it can be real, portfolio margin has to be seen working on a testnet account, including a move large enough to test the offset. It also needs an account above $10k and a decision by the owner on how much to hold on one venue.
+
 ### Capacity: first measurement, 2026-11-06
 
 `python -m apex.hl_capacity`, on about one day of tape, with `hl_core`'s targets as of 2026-11-05. Measurement only: no rule changed and no trial was added. Slippage per side, weighted by position, for building every position in one sweep, against the backtest's assumption on the same weights. Taker fees are on top in both columns.

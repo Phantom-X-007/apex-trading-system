@@ -32,7 +32,7 @@ MIN_DISK_GB = 40.0
 MEMORY_WARN_GB = 15.0
 MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so scoring and the runner fail too
 HEDGE_GAP_ALERT = 0.01
-BOOKS = ("hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
+BOOKS = ("pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
 def _json(p: Path) -> dict:
@@ -111,6 +111,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 bad.append(f"{b} has FAILED its forward rule")
     if s.get("multi_error"):
         bad.append(f"hl_multi's paper score failed, so its forward record has a gap: {s['multi_error']}")
+    if s.get("pm_error"):
+        bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
     for mode in ("paper", "testnet"):
         d = Path(exec_dir) / mode
         run = _json(d / "last_run.json")
