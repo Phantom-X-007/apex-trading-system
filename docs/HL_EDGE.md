@@ -887,3 +887,29 @@ After [Avellaneda and Lee](https://doi.org/10.1080/14697680903124632), adapted t
 At each month's end: BTC's 30-day return and volatility, mean funding and return spread among the top 50, and each sleeve's last 3 months. A logistic model of whether `binance_carry` will beat `ts_trend` next month, fitted only on finished months, gives the share in carry, starting from 24 months of history. Before that it holds one half, which is the control. With `binance_carry`'s record, this leaves few months, so it is judged whole against the gates and must beat equal shares on the same dates. **The sample is small, and this has low power whichever way it comes out.**
 
 All three are built to be checked: the tests confirm that changing the future cannot change a feature, a score or a prediction, that no fit sees a label reaching past its refit date, that the model finds a planted signal and finds nothing in noise or with shuffled labels.
+
+### Clusters 75 to 77 results
+
+At 75 trials.
+
+| Book | Period | Sharpe | CAGR | Max DD | Late | Double cost | Control | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| `pca_statarb` | Development | 0.30 | 2.6 % | 13.5 % | -0.10 | -0.60 | random side mean -1.08, best 0.00 | fails, locked. Before costs 1.21 |
+| `xs_ml` | Development, from 2023-02-06 | 1.83 | 21.9 % | 8.0 % | 1.67 | 1.62 | shuffled mean -1.18, best 0.01 | passes |
+| `xs_ml` | **Holdout, opened once** | **0.28** | 2.5 % | 24.1 % | -0.02 | 0.16 | | **fails.** 2025 1.22, 2026 -0.85 |
+| `regime_mix` | Live from 2026-02-28 only | 2.36 | 22.3 % | 3.9 % | | | equal shares 1.81 | beats its control on 7 months, fails the gates. Mean share in carry 0.75, so mostly just more carry. No conclusion |
+
+`pca_statarb` has a return before costs that it loses to 20,939 trades, and a day's delay removes it. That is the shape of a real but short-lived effect, which the tape may one day allow to be tested with resting orders.
+
+### Why `xs_ml`'s accuracy did not pay: the check that followed
+
+`xs_ml`'s weekly rank correlation was +0.13 on development and +0.19 on the holdout, t 7.26, and a figure that strong beside Sharpe 0.28 had to be explained. There is no leak: planted signals are found, noise and shuffled labels give nothing, and future prices cannot change a prediction. Over all 190 weeks:
+
+- It is mostly the low volatility effect that failed in cluster 57, at the same 0.28. Prediction against 30-day volatility has rank correlation -0.71, and volatility alone has a correlation with next week of -0.16.
+- Rank correlation flatters it. A volatile coin's typical week is poor, which ranks reward, while its rare large weeks keep its mean up, and a book earns the mean.
+- It is a hidden market bet. Its weekly rank correlation has a correlation of -0.54 with that week's market. The spread is +3.34 % a week when the market falls and -1.19 % when it rises.
+- The model was never told about funding, and its long side pays 0.53 % a week more than its short side, about 27 % a year.
+
+### Cluster 78: `xs_ml_net`, taught what a book keeps (registered 2026-11-06, before running, after the check above)
+
+The label was the fault: the model was asked for next week's price rank, which is not what a book earns. This one has the same features, model settings and walk-forward, but its label is the return less the funding paid and less the market's move at the coin's known 90-day beta, as a rank within its day. The book is the same thirds at inverse volatility, with its sides sized so that its beta is zero, at 10 % volatility, using betas floored at 0.1 and known the day before. Firm-wide trial count goes to 76. Bar as in section 12. The holdout was opened for `xs_ml`, and what was learned above used it, so it is not clean for this model: passing it earns a forward run and can claim no more. It is reported with its correlation to the market and its prediction's correlation to volatility, to show whether it is a different signal.

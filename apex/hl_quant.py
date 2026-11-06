@@ -3,6 +3,7 @@
 python -m apex.hl_quant ml [--open-holdout]        cluster 75, xs_ml: a walk-forward model of next week's cross section
 python -m apex.hl_quant pca [--open-holdout]       cluster 76, pca_statarb: residual reversion after market factors
 python -m apex.hl_quant regime                     cluster 77, regime_mix: which sleeve next month
+python -m apex.hl_quant net [--open-holdout]       cluster 78, xs_ml_net: the same model, taught what a book keeps, with no market exposure
 """
 from __future__ import annotations
 
@@ -64,6 +65,28 @@ def label(P: pd.DataFrame, mask: pd.DataFrame, horizon: int = HORIZON) -> pd.Dat
     return (P.shift(-horizon) / P - 1).where(mask).rank(axis=1, pct=True).sub(0.5)
 
 
+def market_return(P: pd.DataFrame, mask: pd.DataFrame) -> pd.Series:
+    """Each day's mean log return among the eligible."""
+    return np.log(P).diff().where(mask).mean(axis=1)
+
+
+def market_beta(P: pd.DataFrame, mask: pd.DataFrame) -> pd.DataFrame:
+    """90-day beta to that market, through each day."""
+    r, m = np.log(P).diff(), market_return(P, mask)
+    return r.rolling(90, min_periods=60).cov(m).div(m.rolling(90, min_periods=60).var(), axis=0)
+
+
+def net_label(P: pd.DataFrame, F: pd.DataFrame, mask: pd.DataFrame, horizon: int = HORIZON) -> pd.DataFrame:
+    """Cluster 78. What a position keeps over the next week: its return, less the funding it pays, less what the market alone would have given it at its known beta. As a rank within its day."""
+    lp = np.log(P)
+    fwd = lp.shift(-horizon) - lp
+    paid = F.fillna(0.0).rolling(horizon).sum().shift(-horizon)
+    m = market_return(P, mask)
+    mkt = m.fillna(0.0).rolling(horizon).sum().shift(-horizon)
+    kept = fwd - paid - market_beta(P, mask).mul(mkt, axis=0)
+    return kept.where(mask).rank(axis=1, pct=True).sub(0.5)
+
+
 def refit_dates(index: pd.DatetimeIndex) -> List[pd.Timestamp]:
     """The first Monday of each month."""
     mondays = index[index.dayofweek == 0]
@@ -80,13 +103,13 @@ def _stack(X: Dict[str, pd.DataFrame], y: Optional[pd.DataFrame], days: pd.Datet
     return xs, ys, np.column_stack([at[rows[0]], rows[1]])
 
 
-def walk_forward(P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, permute_seed: Optional[int] = None, model=None) -> pd.DataFrame:
+def walk_forward(P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, permute_seed: Optional[int] = None, model=None, net: bool = False) -> pd.DataFrame:
     """Refit monthly on everything before the embargo. Each month's predictions come from a model that has seen no label reaching into it. permute_seed shuffles the labels within each day, which is the control: only the labels change."""
     train_mask = eligible(P, Q, TRAIN_TOP)[0]
     trade_mask = eligible(P, Q, TOP)[0]
     frames = features(P, Q, F)
     X = ranked(frames, train_mask)
-    y = label(P, train_mask)
+    y = net_label(P, F, train_mask) if net else label(P, train_mask)
     if permute_seed is not None:
         rng = np.random.default_rng(permute_seed)
         arr = y.to_numpy().copy()
@@ -148,6 +171,62 @@ def run_ml(open_holdout: bool = False) -> bool:
         double = sharpe(_sized(sig, P, Q, F, HOLD_START, HOLD_END, cost_mult=2.0)[0], 365)
         _show("xs_ml HOLDOUT", report(h, nh))
         print(f"{'':26s} late SR {late:5.2f}, double cost SR {double:5.2f}, by year {by_year(h)}. {'SURVIVES' if survives(sharpe(h, 365), late, double) else 'fails its holdout'}", flush=True)
+    return ok
+
+
+def neutral_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
+    """Top third long and bottom third short at inverse volatility, with the sides sized so the book's beta is zero. Mondays, and held to the next. Flat if the sides cannot be balanced."""
+    from .hl_edge import balanced
+    mask = eligible(P, Q, TOP)[0]
+    dvol = _vol(P)
+    beta = market_beta(P, mask).shift(1).clip(lower=0.1)                                 # a beta near zero would ask for a huge position
+    side = balanced(sig.where(mask))
+    w = (side / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    up, down = w.clip(lower=0.0), w.clip(upper=0.0)
+    bu, bd = (up * beta).sum(axis=1), (-down * beta).sum(axis=1)
+    ok = (bu > 0) & (bd > 0)
+    w = up.div(bu.where(ok), axis=0).add(down.div(bd.where(ok), axis=0), fill_value=0.0).fillna(0.0)    # each side then carries one unit of beta
+    risk = (w.abs() * dvol).sum(axis=1).replace(0.0, np.nan)
+    w = w.div(risk, axis=0).fillna(0.0) * 0.01
+    monday = pd.Series(P.index.dayofweek == 0, index=P.index)
+    w = w.where(monday, np.nan).ffill().fillna(0.0).shift(delay).fillna(0.0)
+    return w.where(P.shift(-1).notna(), 0.0)
+
+
+def neutral_book(sig: pd.DataFrame, P, Q, F, start=None, end=None, delay: int = 0, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
+    raw, n = _net(neutral_weights(sig, P, Q, delay), P, Q, F, cost_mult)
+    return vol_target(raw, TARGET_VOL, 365)[start:end], n
+
+
+def run_net(open_holdout: bool = False) -> bool:
+    P, Q, F = load_universe()
+    sig = walk_forward(P, Q, F, net=True)
+    mkt = market_return(P, eligible(P, Q, TOP)[0])
+    vol = _vol(P)
+    print(f"first prediction {sig.dropna(how='all').index[0].date()}. Prediction against volatility: {sig.corrwith(vol.where(sig.notna()), axis=1, method='spearman').mean():+.2f}", flush=True)
+    r, n = neutral_book(sig, P, Q, F, DEV_START, DEV_END)
+    late = sharpe(neutral_book(sig, P, Q, F, DEV_START, DEV_END, delay=1)[0], 365)
+    double = sharpe(neutral_book(sig, P, Q, F, DEV_START, DEV_END, cost_mult=2.0)[0], 365)
+    free = sharpe(neutral_book(sig, P, Q, F, DEV_START, DEV_END, cost_mult=0.0)[0], 365)
+    sims = []
+    for seed in range(CONTROL_RUNS):
+        s = walk_forward(P, Q, F, permute_seed=seed, net=True)
+        sims.append(sharpe(neutral_book(s, P, Q, F, DEV_START, DEV_END)[0], 365))
+        print(f"  shuffled labels run {seed}: Sharpe {sims[-1]:.2f}", flush=True)
+    _show("xs_ml_net dev", report(r, n))
+    ok = passes_dev(sharpe(r, 365), late, double, float(np.mean(sims)))
+    both = pd.concat([r, mkt], axis=1).dropna()
+    print(f"{'':26s} before costs SR {free:5.2f}, late SR {late:5.2f}, double cost SR {double:5.2f}, correlation with the market {both.corr().iloc[0, 1]:+.2f}, by year {by_year(r)}. Shuffled labels mean {np.mean(sims):.2f}, best {np.max(sims):.2f}. {'PASSES development' if ok else 'fails development: holdout stays locked'}", flush=True)
+    if open_holdout:
+        if not ok:
+            raise SystemExit("xs_ml_net did not pass development, so its holdout stays locked")
+        _note_opened("xs_ml_net")
+        h, nh = neutral_book(sig, P, Q, F, HOLD_START, HOLD_END)
+        late = sharpe(neutral_book(sig, P, Q, F, HOLD_START, HOLD_END, delay=1)[0], 365)
+        double = sharpe(neutral_book(sig, P, Q, F, HOLD_START, HOLD_END, cost_mult=2.0)[0], 365)
+        both = pd.concat([h, mkt], axis=1).dropna()
+        _show("xs_ml_net HOLDOUT", report(h, nh))
+        print(f"{'':26s} late SR {late:5.2f}, double cost SR {double:5.2f}, correlation with the market {both.corr().iloc[0, 1]:+.2f}, by year {by_year(h)}, total {(1 + h).prod() - 1:+.2%}. {'SURVIVES' if survives(sharpe(h, 365), late, double) else 'fails its holdout'}", flush=True)
     return ok
 
 
@@ -317,10 +396,12 @@ def run_regime() -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("what", choices=["ml", "pca", "regime"])
+    a.add_argument("what", choices=["ml", "pca", "regime", "net"])
     a.add_argument("--open-holdout", action="store_true")
     x = a.parse_args()
-    if x.what == "ml":
+    if x.what == "net":
+        run_net(x.open_holdout)
+    elif x.what == "ml":
         run_ml(x.open_holdout)
     elif x.what == "pca":
         run_pca(x.open_holdout)

@@ -306,3 +306,106 @@ def test_the_model_settings_are_fixed_as_registered():
     assert q.MODEL == dict(max_depth=3, learning_rate=0.05, max_iter=200, min_samples_leaf=200, l2_regularization=1.0, early_stopping=False, random_state=75)
     assert (q.HORIZON, q.EMBARGO_DAYS, q.MIN_TRAIN_DAYS, q.TRAIN_TOP, q.CONTROL_RUNS) == (7, 8, 365, 100, 5)
     assert (q.PCA_FACTORS, q.PCA_WINDOW, q.S_ENTER, q.S_EXIT, q.MAX_TAU_DAYS, q.MIN_SIDE) == (5, 60, 1.25, 0.5, 10.0, 3)
+
+
+def test_the_net_label_takes_off_funding_and_the_market():
+    idx = pd.date_range("2024-01-01", periods=200, freq="D")
+    rng = np.random.default_rng(1)
+    names = [f"C{i:02d}" for i in range(20)]
+    P = pd.DataFrame(100 * np.exp(rng.normal(0, 0.02, (200, 20)).cumsum(axis=0)), index=idx, columns=names)
+    F = pd.DataFrame(0.0, index=idx, columns=names)
+    mask = pd.DataFrame(True, index=idx, columns=names)
+    base = q.net_label(P, F, mask)
+    t = idx[150]
+    F2 = F.copy()
+    F2.loc[t + pd.Timedelta(days=1):t + pd.Timedelta(days=7), "C01"] = 0.05              # a coin that pays a lot next week keeps little
+    assert q.net_label(P, F2, mask).at[t, "C01"] < base.at[t, "C01"] and q.net_label(P, F2, mask).at[t, "C01"] == q.net_label(P, F2, mask).loc[t].min()
+    F3 = F.copy()
+    F3.loc[t + pd.Timedelta(days=8):, "C01"] = 0.05                                      # funding after the week is not in it
+    F3.loc[:t, "C01"] = 0.05
+    assert q.net_label(P, F3, mask).at[t, "C01"] == base.at[t, "C01"]
+    assert q.net_label(P, F, mask).iloc[-7:].isna().all().all()
+
+
+def test_a_market_move_at_a_coins_beta_is_not_something_it_kept():
+    idx = pd.date_range("2024-01-01", periods=300, freq="D")
+    rng = np.random.default_rng(2)
+    m = rng.normal(0, 0.03, 300)
+    betas = np.linspace(0.5, 2.0, 30)
+    r = np.outer(m, betas) + rng.normal(0, 0.001, (300, 30))
+    names = [f"C{i:02d}" for i in range(30)]
+    P = pd.DataFrame(100 * np.exp(r.cumsum(axis=0)), index=idx, columns=names)
+    F = pd.DataFrame(0.0, index=idx, columns=names)
+    mask = pd.DataFrame(True, index=idx, columns=names)
+    days = idx[150:280]
+    price = q.label(P, mask).loc[days].corrwith(pd.Series(betas, index=names), axis=1, method="spearman").abs().mean()
+    kept = q.net_label(P, F, mask).loc[days].corrwith(pd.Series(betas, index=names), axis=1, method="spearman").abs().mean()
+    assert price > 0.8 and kept < 0.4
+
+
+def test_a_beta_cannot_see_tomorrow():
+    P, Q, F = world(300, 20)
+    mask = pd.DataFrame(True, index=P.index, columns=P.columns)
+    a = q.market_beta(P, mask)
+    P2 = P.copy()
+    P2.iloc[200:] *= 2.0
+    pd.testing.assert_frame_equal(a.iloc[:200], q.market_beta(P2, mask).iloc[:200])
+
+
+def test_the_net_model_learns_from_the_net_label_and_only_on_request(monkeypatch):
+    P, Q, F = world(600, 25)
+    called = []
+    real = q.net_label
+    monkeypatch.setattr(q, "net_label", lambda *a, **k: (called.append(1), real(*a, **k))[1])
+    q.walk_forward(P, Q, F, model=small_model)
+    assert not called
+    q.walk_forward(P, Q, F, model=small_model, net=True)
+    assert called
+
+
+def test_the_neutral_book_has_no_market_beta_and_trades_on_mondays():
+    P, Q, F = world(400, 40)
+    mask = q.eligible(P, Q, q.TOP)[0]
+    sig = pd.DataFrame(np.random.default_rng(1).normal(0, 1, P.shape), index=P.index, columns=P.columns)
+    w = q.neutral_weights(sig, P, Q).iloc[:-1]
+    beta = q.market_beta(P, mask).shift(1).clip(lower=0.1)
+    mondays = [t for t in w.index[w.index.dayofweek == 0] if w.loc[t].abs().sum() > 0]
+    assert len(mondays) > 20
+    for t in mondays[-10:]:
+        assert (w.loc[t] * beta.loc[t]).sum() == pytest.approx(0.0, abs=1e-9)
+        assert (w.loc[t].abs() * q._vol(P).loc[t]).sum() == pytest.approx(0.01)
+        assert w.loc[t].gt(0).any() and w.loc[t].lt(0).any()
+    changed = w.diff().abs().sum(axis=1)
+    moved = changed[changed > 1e-12].index
+    assert all(d.dayofweek == 0 for d in moved)
+    late = q.neutral_weights(sig, P, Q, delay=1)
+    first, first_late = w.abs().sum(axis=1).gt(0).idxmax(), late.abs().sum(axis=1).gt(0).idxmax()
+    assert first_late == first + pd.Timedelta(days=1)
+
+
+def test_the_neutral_book_shorts_a_low_signal_and_longs_a_high_one():
+    P, Q, F = world(300, 30)
+    sig = pd.DataFrame(0.0, index=P.index, columns=P.columns)
+    for i, c in enumerate(P.columns):
+        sig[c] = float(i)
+    w = q.neutral_weights(sig, P, Q).iloc[-2]
+    live = w[w != 0]
+    assert w[P.columns[-1]] > 0 and w[P.columns[0]] < 0 and len(live) >= 10
+
+
+def test_a_coin_moving_against_the_market_cannot_blow_up_the_book():
+    P, Q, F = world(400, 40)
+    r = np.log(P).diff().fillna(0.0)
+    mkt = r.drop(columns=["C01USDT"]).mean(axis=1)
+    P["C01USDT"] = 100 * np.exp((-mkt + 0.001 * np.random.default_rng(1).normal(0, 1, len(mkt))).cumsum())       # a beta below zero
+    sig = pd.DataFrame(0.0, index=P.index, columns=P.columns)
+    for i, c in enumerate(P.columns):
+        sig[c] = float(i)
+    sig["C01USDT"] = 1e6                                                                # so it sits on the long side, where it would cancel the beta it is meant to add
+    mask = q.eligible(P, Q, q.TOP)[0]
+    assert q.market_beta(P, mask).iloc[-5]["C01USDT"] < 0
+    beta = q.market_beta(P, mask).shift(1).clip(lower=0.1)
+    w = q.neutral_weights(sig, P, Q).iloc[:-1]
+    t = [d for d in w.index[w.index.dayofweek == 0] if w.loc[d].abs().sum() > 0][-1]
+    assert (w.loc[t] * beta.loc[t]).sum() == pytest.approx(0.0, abs=1e-9) and w.at[t, "C01USDT"] > 0
+
