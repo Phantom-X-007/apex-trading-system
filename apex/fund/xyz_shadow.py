@@ -24,6 +24,8 @@ STATE = Path("state/fund/hl_shadow")
 RUN_EVERY_H = 20
 BUDGET_S = 8 * 60                      # the tick's lock goes stale at 25 minutes and scoring the other books can take 15
 LOOK_BACK_DAYS = 5                     # re-reads recent bars, so a bar caught unfinished is always replaced
+TAPE = Path("data/hl/tape")
+COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside the record is the first
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
 WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
@@ -120,7 +122,44 @@ def append_days(path: Path, new: pd.Series) -> pd.Series:
     return new
 
 
-def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START) -> dict:
+def record_fade_costs(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, tape: Path = TAPE, start: pd.Timestamp = START) -> List[dict]:
+    """Each finished weekend once: weekend_fade's positions walked through the recorded books at entry and exit. A weekend with no tape is written as such, and is never read as cheap."""
+    p = Path(state) / "fade_costs.jsonl"
+    rows = [json.loads(line) for line in open(p, encoding="utf-8")] if p.exists() else []
+    seen = {(r["sunday"], r["size"]) for r in rows}
+    C = d["H4"]
+    for s in pd.date_range(start, now.floor("D"), freq="W-SUN"):
+        entry_at, exit_at = s + 20 * x.HOUR, s + 28 * x.HOUR
+        needed = (s - 28 * x.HOUR, s + 16 * x.HOUR, s + 24 * x.HOUR)
+        if now < exit_at + x.HOUR or not all(t in C.index for t in needed) or (s - pd.Timedelta(days=2)) not in d["Q"].index or all((str(s.date()), z) in seen for z in COST_SIZES):
+            continue
+        legs = x.fade_legs(d, s)
+        files = [Path(tape) / "book" / t.strftime("%Y-%m-%d") / f"{t.strftime('%H')}.csv.gz" for t in (entry_at, exit_at)]
+        for size in COST_SIZES:
+            if not len(legs):
+                r = {"size": size, "legs": 0, "measured": 0, "weight_measured": 0.0, "real_bp": None, "assumed_bp": None}
+            elif not all(f.exists() for f in files):
+                r = {"size": size, "legs": len(legs), "measured": 0, "weight_measured": 0.0, "real_bp": None, "assumed_bp": None, "no_tape": True}
+            else:
+                r = x.reopen_costs(legs, pd.read_csv(files[0]), pd.read_csv(files[1]), entry_at, exit_at, size)
+                r = {k: (None if isinstance(v, float) and np.isnan(v) else v) for k, v in r.items()}
+            rows.append({"sunday": str(s.date()), **r})
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rows[-1]) + "\n")
+    return rows
+
+
+def after_real_costs(daily: pd.Series, rows: List[dict], size: float = COST_SIZES[0]) -> pd.Series:
+    """The record with each weekend's assumed slippage swapped for what the tape shows, on the share of the book that was measured."""
+    out = daily.copy()
+    for r in rows:
+        monday = pd.Timestamp(r["sunday"]) + pd.Timedelta(days=1)
+        if r["size"] == size and r.get("real_bp") is not None and monday in out.index:
+            out[monday] -= (r["real_bp"] - r["assumed_bp"]) * r["weight_measured"] * 1e-4
+    return out
+
+
+def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
     books = {"weekend_fade": x.weekend_fade(d)[0], "night_fade": x.night_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "xyz_crowd": vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0]}
@@ -130,6 +169,14 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
     for name, r in books.items():
         kept = append_days(state / f"{name}_daily.parquet", r[r.index >= start])
         out[name] = verdict(name, kept, now, held if name == "overnight" else None, start)
+    try:
+        rows = record_fade_costs(d, now, state, tape, start)
+        fade = pd.read_parquet(state / "weekend_fade_daily.parquet")["net"]
+        real = [r for r in rows if r["size"] == COST_SIZES[0] and r.get("real_bp") is not None]
+        out["weekend_fade_cost"] = {"weekends_measured": len(real), "no_tape": sum(1 for r in rows if r.get("no_tape") and r["size"] == COST_SIZES[0]), "latest": {str(int(r["size"])): r for r in rows[-len(COST_SIZES):]} if rows else {},
+                                    "return_assumed": round(float((1 + fade).prod() - 1), 5), "return_real": round(float((1 + after_real_costs(fade, rows)).prod() - 1), 5)}
+    except Exception as e:                                 # a measurement must not stop the scores above from being saved
+        out["fade_cost_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     pm = state / "pm_core_10_daily.parquet"
     if pm.exists():                                        # written by the other scoring run. Until it has been, these wait
         core = pd.read_parquet(pm)["net"]

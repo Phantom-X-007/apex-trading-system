@@ -32,6 +32,7 @@ MIN_DISK_GB = 40.0
 MEMORY_WARN_GB = 15.0
 MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so scoring and the runner fail too
 HEDGE_GAP_ALERT = 0.01
+FADE_ALERT_SIZE = "10000"
 XYZ_BOOKS = ("multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
 BOOKS = ("pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
@@ -122,6 +123,17 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 lines.append(f"  {b:15s} {v.get('verdict', '?'):11s} {v.get('weeks', 0):3d} weeks, return {v.get('total_return', 0):+.2%}, max DD {v.get('max_dd', 0):.2%}")
                 if v.get("verdict") == "FAILED":
                     bad.append(f"{b} has FAILED its forward rule")
+        cost = xyz.get("weekend_fade_cost") or {}
+        if cost.get("weekends_measured") or cost.get("no_tape"):
+            lines.append(f"  weekend_fade real cost: {cost.get('weekends_measured', 0)} weekends measured, {cost.get('no_tape', 0)} with no tape. Paper return {cost.get('return_assumed', 0):+.2%} as assumed, {cost.get('return_real', 0):+.2%} at real slippage")
+            for size, r in (cost.get("latest") or {}).items():
+                if r.get("real_bp") is not None:
+                    lines.append(f"    ${int(size):>7,}: slippage {r['real_bp']:.1f} bp against {r['assumed_bp']:.1f} assumed, {r['weight_measured']:.0%} of the book measured, weekend of {r['sunday']}")
+            small = (cost.get("latest") or {}).get(FADE_ALERT_SIZE) or {}
+            if small.get("real_bp") is not None and small.get("weight_measured", 0) >= 0.5 and small["real_bp"] > 2 * small["assumed_bp"]:
+                bad.append(f"weekend_fade's real slippage is {small['real_bp']:.0f} bp against {small['assumed_bp']:.0f} assumed, weekend of {small['sunday']}")
+        if xyz.get("fade_cost_error"):
+            bad.append(f"weekend_fade's cost check failed: {xyz['fade_cost_error']}")
         if xyz_age > BOOK_STALE_H:
             bad.append(f"builder market paper scoring is stale: {xyz_age:.0f} h old, so its forward record has a gap")
     if s.get("pm_error"):

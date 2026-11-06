@@ -756,6 +756,10 @@ The owner wants them all running. All four are scored on paper from 2026-11-07 *
 - CANDIDATE at that date needs a net gain and Sharpe above 0.5. `overnight` must also beat `overnight_held`, the same two markets simply held, scored alongside it. FAILED otherwise, or at any time on a 10 % drawdown.
 - A book that failed its backtest can still reach CANDIDATE, as forward days are new evidence, and its backtest result stays beside it. CANDIDATE means the paper run earned a closer look. It does not move capital, and a book's real cost must also be measured from the tape first.
 
+### `weekend_fade`'s real cost, measured each weekend
+
+From the first weekend, 2026-11-08, each daily score walks that weekend's positions through the recorded books at Sunday 20:00 and Monday 04:00 UTC, at $10k and $100k, and saves the result in `state/fund/hl_shadow/fade_costs.jsonl`. `python -m apex.hl_status` shows the paper return as assumed and at real slippage, and alerts when the real figure at $10k is above twice the assumption with at least half the book measured. A leg with no tape or too little depth is reported apart, never as cheap. This is measurement and does not change the verdict rule, whose record stays at the assumed cost. A CANDIDATE verdict must still be read beside the real figure, and is worth nothing if the real figure has erased it.
+
 ### Taping these markets
 
 The most traded `xyz` markets join the main recorder from 2026-11-06, 80 of them after `weekend_fade`'s legs were seen to reach thin markets, so real costs, including this weekend's reopen, can be set against the assumed slippage (`python -m apex.hl_xyz costs`). This does not change these rules. If the real cost is worse, that goes in the result.

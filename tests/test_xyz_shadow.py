@@ -179,3 +179,85 @@ def test_a_combined_book_must_beat_pm_core_alone():
     assert z.verdict("multi_fade_50", GOOD, when, held=GOOD + pd.Series(np.where(np.arange(200) % 3, 0.001, 0.0), index=DAYS))["verdict"] == "FAILED"
     assert z.verdict("multi_fade_50", GOOD, z.START + pd.Timedelta(days=25 * 7))["verdict"] == "COLLECTING"
 
+
+SUN = pd.Timestamp("2026-11-08")
+
+
+def fade_world():
+    idx = pd.date_range("2026-09-01", "2026-11-09", freq="D")
+    c = ["xyz:AAA"]
+    h4 = pd.DataFrame(100.0, index=pd.date_range(idx[0], "2026-11-09 20:00", freq="4h"), columns=c)
+    h4.loc[SUN - 28 * x.HOUR:SUN + 12 * x.HOUR, c[0]] = 100.0
+    h4.loc[SUN + 16 * x.HOUR:, c[0]] = 103.0
+    rng = np.random.default_rng(3)
+    P = pd.DataFrame(100.0 * np.exp(rng.normal(0, 0.001, (len(idx), 1)).cumsum(axis=0)), index=idx, columns=c)
+    return {"P": P, "Q": pd.DataFrame(5e7, index=idx, columns=c), "F": pd.DataFrame(0.0, index=idx, columns=c), "HI": P, "LO": P, "H4": h4,
+            "H": pd.DataFrame(0.0, index=pd.date_range(idx[0], "2026-11-09 23:00", freq="h"), columns=c), "growth": pd.Series({c[0]: True})}
+
+
+def write_book(tape, t, bid, ask):
+    f = tape / "book" / t.strftime("%Y-%m-%d") / f"{t.strftime('%H')}.csv.gz"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    ms = int(t.timestamp() * 1000) + 500
+    rows = [{"time": ms, "coin": "xyz:AAA", "side": "B", "level": 0, "px": bid, "sz": 1e6, "n": 1}, {"time": ms, "coin": "xyz:AAA", "side": "A", "level": 0, "px": ask, "sz": 1e6, "n": 1}]
+    pd.DataFrame(rows).to_csv(f, index=False, compression="gzip")
+
+
+AFTER = SUN + 30 * x.HOUR
+
+
+def test_a_finished_weekend_is_measured_once_and_uses_the_side_each_leg_crosses(tmp_path):
+    tape = tmp_path / "tape"
+    write_book(tape, SUN + 20 * x.HOUR, 99.0, 101.0)                                    # short at entry, so sells at the bid: 100 bp
+    write_book(tape, SUN + 28 * x.HOUR, 99.5, 100.5)                                    # buys back at the ask: 50 bp
+    rows = z.record_fade_costs(fade_world(), AFTER, tmp_path, tape)
+    assert len(rows) == 2 and rows[0]["real_bp"] == pytest.approx(150.0) and rows[0]["assumed_bp"] == pytest.approx(3.0)
+    assert len(z.record_fade_costs(fade_world(), AFTER, tmp_path, tape)) == 2
+
+
+def test_a_weekend_not_finished_is_not_measured(tmp_path):
+    assert z.record_fade_costs(fade_world(), SUN + 28 * x.HOUR, tmp_path, tmp_path) == []
+
+
+def test_a_weekend_with_no_tape_is_said_and_never_counts_as_cheap(tmp_path):
+    rows = z.record_fade_costs(fade_world(), AFTER, tmp_path, tmp_path / "none")
+    assert rows[0]["no_tape"] and rows[0]["real_bp"] is None
+    r = pd.Series([0.01], index=[SUN + pd.Timedelta(days=1)])
+    assert z.after_real_costs(r, rows).iloc[0] == 0.01
+
+
+def test_real_slippage_replaces_the_assumed_on_the_measured_share_at_the_first_size():
+    m = SUN + pd.Timedelta(days=1)
+    r = pd.Series([0.01], index=[m])
+    rows = [{"sunday": str(SUN.date()), "size": 10_000.0, "real_bp": 50.0, "assumed_bp": 10.0, "weight_measured": 0.5}, {"sunday": str(SUN.date()), "size": 100_000.0, "real_bp": 500.0, "assumed_bp": 10.0, "weight_measured": 1.0}]
+    assert z.after_real_costs(r, rows).iloc[0] == pytest.approx(0.01 - 40 * 0.5 * 1e-4)
+
+
+def test_a_cost_check_that_breaks_is_reported_and_the_scores_still_save(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise ValueError("bad tape")
+    monkeypatch.setattr(z, "record_fade_costs", boom)
+    out = z.score(small_world(), NOW, tmp_path)
+    assert "bad tape" in out["fade_cost_error"] and (tmp_path / "xyz_summary.json").exists()
+
+
+def test_status_shows_real_cost_and_alerts_only_on_a_measured_double(tmp_path):
+    s = tmp_path / "shadow"
+    s.mkdir()
+    (s / "summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "start": "2026-11-05"}), encoding="utf-8")
+    now = pd.Timestamp("2026-11-10 01:00")
+    args = dict(shadow=s, exec_dir=tmp_path / "x", tape=tmp_path / "t", commit_gb=30.0)
+
+    def write(real, weight):
+        (s / "xyz_summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "weekend_fade_cost": {"weekends_measured": 1, "no_tape": 0, "return_assumed": 0.01, "return_real": 0.005,
+                                                       "latest": {"10000": {"sunday": "2026-11-08", "size": 10000.0, "real_bp": real, "assumed_bp": 10.0, "weight_measured": weight}}}}), encoding="utf-8")
+    write(15.0, 0.9)
+    lines, bad = hs.check(now=now, **args)
+    assert any("real slippage" in l or "at real slippage" in l for l in lines) and not any("real slippage" in b for b in bad)
+    write(25.0, 0.9)
+    assert any("real slippage is 25 bp" in b for b in hs.check(now=now, **args)[1])
+    write(25.0, 0.3)
+    assert not any("real slippage" in b for b in hs.check(now=now, **args)[1])
+    (s / "xyz_summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "fade_cost_error": "ValueError: boom"}), encoding="utf-8")
+    assert any("cost check failed" in b for b in hs.check(now=now, **args)[1])
+
