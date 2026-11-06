@@ -21,7 +21,7 @@ BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("pm_core_10", "pm_core_10", "16.3 % a year, 22 months, passed. Lead book"),
     ("hl_core", "hl_core", "12.9 % a year, 22 months, passed"),
     ("weekend_fade", "weekend_fade", "+30.5 % over 43 weekends, passed its holdout"),
-    ("weekend_nh", "weekend_nh", "+32.0 % over 39 weekends, seen first"),
+    ("weekend_nh", "weekend_nh", "+32.0 % over 40 weekends, seen first"),
     ("multi_10", "multi_10", "12.3 % a year, passed"),
     ("night_fade", "night_fade", "failed its holdout"),
     ("twin_gap", "twin_gap", "failed"),
