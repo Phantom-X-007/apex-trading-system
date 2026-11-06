@@ -13,10 +13,12 @@ import argparse
 import asyncio
 import csv
 import gzip
+import io
 import json
 import shutil
 import sys
 import time
+import traceback
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -35,6 +37,11 @@ FLUSH_S = 15
 MIN_FREE_GB = 20.0
 HYPE_SPOT = "@107"           # the HYPE/USDC spot market: the hedge's most expensive side
 MAX_BACKOFF_S = 60
+MAX_BAD_NOTES = 20           # enough to diagnose, and a feed that changes format cannot fill the disk
+REFRESH_S = 3600             # targets change daily, and a coin not on tape cannot be costed
+MAX_COINS = 200              # four subscriptions each, well inside the venue's limit per address
+LOG = Path("logs/hl_recorder.log")
+LOG_MAX_BYTES = 5_000_000
 DEPTH = 20                   # all the feed sends
 ASSUMED_LARGE_BP, ASSUMED_SMALL_BP = 2.0, 6.0
 LARGE = {"BTC", "ETH", "SOL", "XRP", "HYPE", "DOGE", "BNB", "SUI", "ZEC", "AAVE"}      # shown for reference; the tests rank by trailing volume
@@ -43,6 +50,21 @@ FIELDS = {"trades": ["time", "coin", "side", "px", "sz", "tid", "buyer", "seller
           "bbo": ["time", "coin", "bid", "bid_sz", "ask", "ask_sz"],
           "book": ["time", "coin", "side", "level", "px", "sz", "n"],
           "ctx": ["time", "coin", "mark", "oracle", "mid", "funding", "premium", "oi", "day_ntl"]}
+
+
+def note(text: str, log: Optional[Path] = None) -> None:
+    """The scheduled recorder runs under pythonw, where print goes nowhere. Without this file a death leaves no reason behind. A failure here must not stop the recording."""
+    line = f"{pd.Timestamp.now(tz='UTC')} {text}"
+    print(line, flush=True)
+    path = Path(log or LOG)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+            path.replace(path.with_suffix(".log.1"))
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 def skip_indexing(path: Path) -> bool:
@@ -75,18 +97,25 @@ class Tape:
         self.rows += 1
 
     def flush(self) -> int:
+        """A file that cannot be written, say one held open by a scanner, keeps its rows for the next flush. It must not stop the recording or write the others twice."""
         n = 0
-        for (kind, stamp), rows in self.buf.items():
+        for key in list(self.buf):
+            kind, stamp = key
             path = self.root / kind / f"{stamp}.csv.gz"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            new = not path.exists()
-            with gzip.open(path, "at", encoding="utf-8", newline="") as f:
-                w = csv.writer(f)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                new = not path.exists()
+                data = io.StringIO(newline="")
+                w = csv.writer(data)
                 if new:
                     w.writerow(FIELDS[kind])
-                w.writerows(rows)
-            n += len(rows)
-        self.buf.clear()
+                w.writerows(self.buf[key])
+                with open(path, "ab") as f:                # one write of one whole gzip member, so a failure leaves nothing half done
+                    f.write(gzip.compress(data.getvalue().encode("utf-8")))
+            except OSError as e:
+                note(f"could not write {path}: {type(e).__name__}: {str(e)[:120]}. Kept {len(self.buf[key])} rows for the next flush")
+                continue
+            n += len(self.buf.pop(key))
         return n
 
 
@@ -149,7 +178,40 @@ def top_coins(n: int = 30, extra: Iterable[str] = ("HYPE", HYPE_SPOT)) -> List[s
     p = Path("state/fund/hl_shadow/hl_core_targets.json")
     if p.exists():
         held = list(json.loads(p.read_text(encoding="utf-8"))["binance_sleeve_perps"])
-    return list(dict.fromkeys(coins + list(extra) + held))
+    return list(dict.fromkeys(list(extra) + held + coins))      # what the book holds comes first, so a cap can only ever cut the others
+
+
+class CoinWatch:
+    """The coins on tape. They only grow: dropping one would break its tape, and a coin the book holds tomorrow needs today's history."""
+
+    def __init__(self, coins: Iterable[str], fetch=None, every_s: float = REFRESH_S, cap: int = MAX_COINS, now: Optional[float] = None):
+        self.coins = list(dict.fromkeys(coins))
+        self.fetch, self.every_s, self.cap = fetch, every_s, cap
+        self.last = time.time() if now is None else now
+
+    def due(self, now: float) -> bool:
+        return self.fetch is not None and now - self.last >= self.every_s
+
+    def add(self, fresh: Iterable[str]) -> List[str]:
+        new = [c for c in dict.fromkeys(fresh) if c not in self.coins][:max(self.cap - len(self.coins), 0)]
+        self.coins += new
+        return new
+
+
+async def _refresh(ws, watch: CoinWatch, now: float) -> None:
+    """Adds coins to the live connection, so a daily change in the book costs no gap. A failed look only waits for the next one."""
+    watch.last = now
+    try:
+        fresh = await asyncio.to_thread(watch.fetch)           # a blocking call here would stall the feed
+    except Exception as e:                                     # requests and the venue's JSON raise many types
+        note(f"could not refresh the coin list: {type(e).__name__}: {str(e)[:120]}")
+        return
+    new = watch.add(fresh)
+    if new:
+        note(f"added to the tape: {','.join(new)}. Now {len(watch.coins)} coins")
+        for s in subscriptions(new):
+            await ws.send(json.dumps(s))
+            await asyncio.sleep(0.02)
 
 
 def disk_ok(root: Path = ROOT, min_gb: float = MIN_FREE_GB) -> bool:
@@ -157,17 +219,18 @@ def disk_ok(root: Path = ROOT, min_gb: float = MIN_FREE_GB) -> bool:
     return shutil.disk_usage(root).free / 1e9 >= min_gb
 
 
-async def record(coins: List[str], minutes: Optional[float] = None, tape: Optional[Tape] = None) -> dict:
+async def record(coins: List[str], minutes: Optional[float] = None, tape: Optional[Tape] = None, refresh=None, every_s: float = REFRESH_S) -> dict:
     import websockets
     tape = tape or Tape()
     rec = Recorder(tape)
+    watch = CoinWatch(coins, refresh, every_s)
     stop_at = time.time() + minutes * 60 if minutes else None
-    backoff, reconnects = 1, 0
+    backoff, reconnects, bad = 1, 0, 0
     memory = MemoryWatch()
     while (stop_at is None or time.time() < stop_at) and disk_ok():
         try:
             async with websockets.connect(WS_URL, ping_interval=20, max_size=2 ** 24) as ws:
-                for s in subscriptions(coins):
+                for s in subscriptions(watch.coins):
                     await ws.send(json.dumps(s))
                     await asyncio.sleep(0.02)
                 backoff, last = 1, time.time()
@@ -176,21 +239,39 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
                         raw = await asyncio.wait_for(ws.recv(), timeout=30)
                     except asyncio.TimeoutError:
                         raise ConnectionError("no data for 30 seconds")
-                    rec.handle(json.loads(raw))
-                    memory.tick(time.time())
-                    if time.time() - last >= FLUSH_S:
+                    try:
+                        rec.handle(json.loads(raw))
+                    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as e:      # one odd message from the feed must not end the tape
+                        bad += 1
+                        if bad <= MAX_BAD_NOTES:
+                            note(f"skipped a message the recorder could not read: {type(e).__name__}: {str(e)[:80]} in {str(raw)[:160]}")
+                    now = time.time()
+                    memory.tick(now)
+                    if watch.due(now):
+                        await _refresh(ws, watch, now)
+                    if now - last >= FLUSH_S:
                         tape.flush()
-                        last = time.time()
+                        last = now
                         if not disk_ok():
                             break
         except (OSError, ConnectionError, websockets.WebSocketException, asyncio.IncompleteReadError) as e:   # the tape gets a gap, never a crash
-            print(f"{pd.Timestamp.now(tz='UTC')} reconnecting after {type(e).__name__}: {str(e)[:120]}", flush=True)
+            note(f"reconnecting after {type(e).__name__}: {str(e)[:120]}")
             tape.flush()
             reconnects += 1
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF_S)
     tape.flush()
-    return {"rows": tape.rows, "reconnects": reconnects, "coins": len(coins)}
+    return {"rows": tape.rows, "reconnects": reconnects, "coins": len(watch.coins), "bad_messages": bad}
+
+
+def run_logged(top: int, minutes: Optional[float] = None) -> None:
+    try:
+        cs = top_coins(top)
+        note(f"started, recording {len(cs)} coins")
+        note(f"finished {json.dumps(asyncio.run(record(cs, minutes, refresh=lambda: top_coins(top))))}")
+    except BaseException as e:                             # including Ctrl-C and SystemExit: the reason it ended is what this log is for
+        note(f"stopped by {type(e).__name__}: {str(e)[:200]}\n{traceback.format_exc()[-1500:]}")
+        raise
 
 
 def walk_cost_bp(levels: List[Tuple[float, float]], mid: float, usd: float) -> float:
@@ -263,6 +344,4 @@ if __name__ == "__main__":
     if x.what == "costs":
         report_costs()
     else:
-        cs = top_coins(x.top)
-        print("recording", len(cs), "coins", flush=True)
-        print(json.dumps(asyncio.run(record(cs, x.minutes))), flush=True)
+        run_logged(x.top, x.minutes)

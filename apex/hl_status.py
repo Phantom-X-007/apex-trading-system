@@ -27,6 +27,7 @@ MIN_COVERAGE = 0.9
 MIN_COVERAGE_HOURS = 24          # too early to judge before a day of tape
 WATCH_STALE_H = 3               # the runner's limits are only as good as this hourly look
 TAPE_STALE_MIN = 10
+TARGET_TAPE_GRACE_H = 3          # the recorder looks hourly and this reads the last full hour, so a new coin can take two hours to show
 MIN_DISK_GB = 40.0
 MEMORY_WARN_GB = 15.0
 MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so scoring and the runner fail too
@@ -71,6 +72,22 @@ def tape_coverage(hours, now: pd.Timestamp) -> Optional[float]:
         return None
     span = int((now.floor("h") - min(stamps)) / pd.Timedelta(hours=1)) + 1
     return min(len(stamps) / max(span, 1), 1.0)
+
+
+def untaped_targets(shadow: Path, tape: Path, now: pd.Timestamp) -> List[str]:
+    """Markets the book wants that the last full hour of tape does not hold. New targets get time to reach the tape, and a missing hour is the recorder check's to report."""
+    p = Path(shadow) / "hl_core_targets.json"
+    t = _json(p)
+    hour = now.floor("h") - pd.Timedelta(hours=1)
+    f = Path(tape) / "book" / hour.strftime("%Y-%m-%d") / f"{hour.strftime('%H')}.csv.gz"
+    if not t or not f.exists() or now - pd.Timestamp(p.stat().st_mtime, unit="s") < pd.Timedelta(hours=TARGET_TAPE_GRACE_H):
+        return []
+    try:
+        seen = set(pd.read_csv(f, usecols=["coin"])["coin"])
+    except (OSError, EOFError, ValueError):
+        return []
+    from .hl_recorder import HYPE_SPOT                    # here because the recorder imports this module
+    return sorted((set(t.get("binance_sleeve_perps", {})) | {"HYPE", HYPE_SPOT}) - seen)
 
 
 def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None) -> Tuple[List[str], List[str]]:
@@ -138,6 +155,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 bad.append(f"the tape covers only {cover:.0%} of hours since it started. Sleep and reboots leave gaps that cannot be filled, and they push back the maker and wallet tests")
         if minutes > TAPE_STALE_MIN:
             bad.append(f"the market recorder has stopped: last write {minutes:.0f} min ago. Tape cannot be recovered afterwards")
+        missing = untaped_targets(shadow, tape, now)
+        if missing:
+            bad.append(f"the book wants markets the recorder is not taping: {','.join(missing)}. Their costs cannot be measured")
     free = shutil.disk_usage(".").free / 1e9
     lines.append(f"Disk free: {free:.0f} GB")
     if free < MIN_DISK_GB:
