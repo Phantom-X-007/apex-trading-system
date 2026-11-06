@@ -785,6 +785,20 @@ The first real test of the paper runner, with live prices, funding rates and tar
 
 `PaperVenue` charges no funding, by design: it exists to exercise orders. So its equity, reported to the owner on 2026-11-06 as +0.50 %, leaves out the funding that is most of a carry book's income, and is not a measure of the book. The scored record, `hl_core_daily.parquet`, is. The new runner has funding.
 
+### Clusters 70 to 73: what was missed (registered 2026-11-06, before running)
+
+The owner asked for what was missed, for more profit. Firm-wide trial count goes to 71. Only names, history dates and volumes were read to set these. All are scored forward from 2026-11-07 whatever they show, with no capital, at 12 weeks, and 26 for `weekend_nh`.
+
+An idea looked at and not tested: leveraged ETFs decay, so short `SOXL` against three times `SMH`. Hedged daily the two match and the decay is gone. Hedged rarely, it is a bet that volatility is mean reverting, with a large loss in a trend. There is no free decay here, and cluster 71 tests the only narrower form that has a reason behind it.
+
+**Cluster 70: `twin_gap`.** One asset listed twice, whose prices must meet: `SKHX` and `SKHY`, `KR200` and `EWY`, `JP225` and `EWJ`, and any market with one name on two dexes. The gap is the log price ratio less its median over the previous 180 bars, needing at least 60. At 1 % or more, short the rich one and long the cheap one, until the gap is under 0.25 %, changes sign, or 30 bars pass. Decided on one bar's close and filled at the next, so a stray print cannot be both signal and fill. Up to 5 at once, a fifth of capital each, 1.5 of capital per hedged unit. Each needs $100k a day. Slippage is rank based and doubled on both sides. Funding is charged. History is too short to split, so it is judged whole against the gates, and needs Sharpe above 0.75, positive with a further bar's delay and at double cost, and above a random-side control's mean. A leg's margin is not modelled: moves are expected small, and a large move would be a loss not shown here.
+
+**Cluster 71: `lever_gap`.** `SOXL` to three times `SMH`, `KORU` to three times `EWY`, `SNXX` to two times `SNDK`. `SOXL` follows a different index from `SMH`, so that pair has a real tracking difference. When the 24-hour log gap between the ETF and its multiple is 1.5 % or more, trade it back for 24 hours, filled a bar later. One times capital across the three, $100k a day each. Whole record, same bar as `twin_gap`.
+
+**Cluster 72: `premium_fade`.** While external prices run the oracle is fair value, and the premium in the funding history says how far this market has left it. Among the 20 most traded `xyz` markets with $1M a day, from Monday 04:00 to Friday 20:00 UTC, go against a premium of 10 bp or more for one 4-hour bar, at inverse 30-day volatility and one times capital. Round trip each bar. Late version a bar later. Random-side control mean at or below zero. Development to 2026-06-30, locked holdout to 2026-11-06, opened once at the usual bar.
+
+**Cluster 73: `weekend_nh`.** `weekend_fade`, skipping weekends where US stocks stay shut on the Monday, as no reopening of theirs falls in the window. This comes from reading `weekend_fade`'s table: the four such weekends, 2026-01-19, 02-16, 05-25 and 09-07, made -0.56 %, nothing, -0.51 % and -0.01 %. It fits the mechanism, and it is four weekends seen first, so its backtest proves nothing. It is scored beside `weekend_fade` to see whether that holds. The holiday list needs extending each year, and `weekend_fade` and `full_stack` stay as registered.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.

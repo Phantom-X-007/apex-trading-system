@@ -29,7 +29,7 @@ COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside th
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
 DD_LIMIT = {"full_stack": 0.25}        # this book is registered to take more risk, so it has its own limit
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -163,7 +163,8 @@ def after_real_costs(daily: pd.Series, rows: List[dict], size: float = COST_SIZE
 def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
-    books = {"weekend_fade": x.weekend_fade(d)[0], "night_fade": x.night_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "xyz_crowd": vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0]}
+    books = {"weekend_fade": x.weekend_fade(d)[0], "night_fade": x.night_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "xyz_crowd": vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0],
+             "weekend_nh": x.weekend_fade(d, skip_holidays=True)[0], "twin_gap": x.twin_gap(d)[0], "lever_gap": x.lever_gap(d)[0], "premium_fade": x.premium_fade(d)[0]}
     plain = x.held(d)
     held = append_days(state / "overnight_held_daily.parquet", plain[plain.index >= start])
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0}

@@ -315,3 +315,134 @@ def test_funding_held_overnight_is_charged_from_the_side_held():
     d["H"].loc[TUE + 29 * HOUR, "xyz:SKHX"] = 0.5
     assert x.night_fade(d)[0].loc[TUE + pd.Timedelta(days=1)] == pytest.approx(0.001 - COST)
 
+
+def twin_world(px_a=None, px_b=None, days=80):
+    d = world(("xyz:SKHX", "xyz:SKHY"), days=days)
+    d["PREM"] = pd.DataFrame()
+    return d
+
+
+def test_a_twin_gap_shorts_the_rich_listing_a_bar_after_it_is_seen_and_closes_when_it_meets():
+    d = twin_world()
+    idx = d["H4"].index
+    i = 300
+    d["H4"].iloc[i, 0] = 102.0                                                          # seen on bar i, rich, and if the fill were here it would be the same print
+    d["H4"].iloc[i + 1, 0] = 102.0                                                      # filled here
+    d["H4"].iloc[i + 2:, 0] = 100.0                                                     # meets
+    r, n = x.twin_gap(d)
+    assert n == 4
+    size = 1 / x.GAP_PAIRS / x.GAP_CAPITAL
+    day = idx[i + 2].floor("D")
+    assert r.loc[day] > 0
+    gross = size * (102.0 - 100.0) / 102.0
+    costs = 2 * size * (0.9 * 2 + 2 * (1.0 + 1.0)) * 1e-4
+    assert r.sum() == pytest.approx(gross - costs, rel=1e-6)
+
+
+def test_a_one_bar_print_is_never_filled():
+    d = twin_world()
+    d["H4"].iloc[300, 0] = 102.0                                                        # gone by the next bar, where the fill would be
+    r, n = x.twin_gap(d)
+    assert r.sum() <= 0.0                                                               # the trade pays to be out again and earns nothing from the print
+
+
+def test_a_steady_share_ratio_is_not_a_gap():
+    d = twin_world()
+    d["H4"]["xyz:SKHY"] = 10.0
+    assert x.twin_gap(d)[1] == 0
+
+
+def test_a_gap_that_never_meets_is_closed_at_its_limit():
+    d = twin_world()
+    d["H4"].iloc[300:, 0] = 102.0
+    r, n = x.twin_gap(d)
+    assert n >= 6                                                                       # out by the limit and back in, more than once, though the gap has not closed
+
+
+def test_a_thin_twin_is_left_out():
+    d = twin_world()
+    d["Q"]["xyz:SKHY"] = 1e4
+    d["H4"].iloc[300:, 0] = 102.0
+    assert x.twin_gap(d)[1] == 0
+
+
+def test_funding_on_a_twin_is_charged_by_side():
+    d = twin_world()
+    d["H4"].iloc[300:320, 0] = 102.0
+    plain = x.twin_gap(d)[0].sum()
+    t0 = d["H4"].index[305]
+    d["H"].loc[t0 + 2 * HOUR, "xyz:SKHX"] = 0.01                                        # longs pay, and this book is short it
+    assert x.twin_gap(d)[0].sum() - plain == pytest.approx(0.01 / x.GAP_PAIRS / x.GAP_CAPITAL)
+
+
+def test_bar_funding_holds_the_four_payments_after_the_open():
+    h = pd.DataFrame({"a": 1.0}, index=pd.date_range("2026-03-01 00:00", periods=9, freq="h"))
+    f = x._bar_funding(h, pd.DatetimeIndex(["2026-03-01 00:00", "2026-03-01 04:00"]))
+    assert f["a"].tolist() == [4.0, 4.0]
+    one = pd.DataFrame({"a": 0.0}, index=pd.date_range("2026-03-01 00:00", periods=9, freq="h"))
+    one.loc["2026-03-01 04:00", "a"] = 1.0                                              # paid at the close of the bar that opened at 00:00
+    assert x._bar_funding(one, pd.DatetimeIndex(["2026-03-01 00:00", "2026-03-01 04:00"]))["a"].tolist() == [1.0, 0.0]
+
+
+def lever_world():
+    d = world(("xyz:SOXL", "xyz:SMH"))
+    d["PREM"] = pd.DataFrame()
+    return d
+
+
+def test_a_lever_gap_trades_the_drift_back_for_a_day_a_bar_later():
+    d = lever_world()
+    d["H4"].iloc[300:, 0] = 103.0                                                       # the ETF jumps 3 % alone
+    d["H4"].iloc[303:, 0] = 100.0                                                       # and comes back while the book holds, seen at 300, filled at 301
+    r, n = x.lever_gap(d)
+    assert n >= 2 and r.sum() > 0
+
+
+def test_a_move_at_its_multiple_is_no_gap():
+    d = lever_world()
+    d["H4"].iloc[300:, 0] = 103.0
+    d["H4"].iloc[300:, 1] = 100.0 * 1.03 ** (1 / 3)
+    assert x.lever_gap(d)[1] == 0
+
+
+def prem_world():
+    d = world(("xyz:AAA",), end="2026-03-20", days=80)
+    d["PREM"] = pd.DataFrame(0.0, index=d["H"].index, columns=["xyz:AAA"])
+    return d
+
+
+WED = pd.Timestamp("2026-03-18")
+
+
+def test_a_premium_is_faded_for_one_bar_after_it_is_known():
+    d = prem_world()
+    d["PREM"].loc[WED + 8 * HOUR, "xyz:AAA"] = 0.002                                     # known at 08:00, the close of the bar that opened at 04:00
+    d["H4"].loc[WED + 8 * HOUR, "xyz:AAA"] = 99.0                                        # the close at 12:00
+    r, n = x.premium_fade(d)
+    assert n == 2
+    assert r.loc[WED] == pytest.approx(0.01 - (0.9 + 1.0) * 2e-4)
+
+
+def test_a_small_premium_and_the_weekend_are_left_alone():
+    d = prem_world()
+    d["PREM"].loc[WED + 8 * HOUR, "xyz:AAA"] = 0.0005
+    assert x.premium_fade(d)[1] == 0
+    d = prem_world()
+    sat = pd.Timestamp("2026-03-14")
+    d["PREM"].loc[sat + 8 * HOUR, "xyz:AAA"] = 0.002
+    d["PREM"].loc[sat + 28 * HOUR, "xyz:AAA"] = 0.002
+    d["PREM"].loc[sat + 2 * 24 * HOUR, "xyz:AAA"] = 0.002                                # Monday 00:00, before everything has reopened
+    d["PREM"].loc[pd.Timestamp("2026-03-13 20:00"), "xyz:AAA"] = 0.002                   # Friday evening, when its exit would cross the close
+    assert x.premium_fade(d)[1] == 0
+
+
+def test_holiday_weekends_can_be_skipped_and_others_cannot():
+    d = world(("xyz:AAA",), end="2026-02-20")
+    mon = pd.Timestamp("2026-02-16")
+    s = mon - pd.Timedelta(days=1)
+    c = d["H4"]
+    c.loc[s - 28 * HOUR:s + 12 * HOUR, "xyz:AAA"] = 100.0
+    c.loc[s + 16 * HOUR:, "xyz:AAA"] = 103.0
+    assert x.weekend_fade(d)[1] == 2 and x.weekend_fade(d, skip_holidays=True)[1] == 0
+    assert mon in x.US_HOLIDAY_MONDAYS and pd.Timestamp("2026-02-23") not in x.US_HOLIDAY_MONDAYS
+

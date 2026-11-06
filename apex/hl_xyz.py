@@ -4,6 +4,7 @@ python -m apex.hl_xyz download                       4-hour and daily candles an
 python -m apex.hl_xyz run                            clusters 62 to 65, development only
 python -m apex.hl_xyz run --open-holdout NAME        opens the locked months, once, for a test that passed development
 python -m apex.hl_xyz combo                           cluster 67, weekend_fade beside pm_core
+python -m apex.hl_xyz more [--open-holdout NAME]      clusters 70 to 73
 python -m apex.hl_xyz stack                           cluster 69, the three best at full size at once
 python -m apex.hl_xyz costs [--sunday YYYY-MM-DD]    weekend_fade's real cost from the tape, against what it assumes
 """
@@ -36,6 +37,12 @@ INDICES = ("xyz:XYZ100", "xyz:SP500")
 NIGHT_LOCAL = ("xyz:SKHX", "xyz:SMSN", "xyz:HYUNDAI", "xyz:MINIMAX", "xyz:ZHIPU", "xyz:SHEIN", "xyz:GIGADEV", "xyz:CXMT", "xyz:UNITREE", "xyz:CAMBRICON",
                "xyz:CATL", "xyz:AMEC", "xyz:INNOLIGHT", "xyz:YMTC", "xyz:RELIANCE", "xyz:JIO", "xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")      # single stocks on Asian exchanges. Delisted ones count where history exists
 NIGHT_LATE_CLOSE = ("xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")     # Japan's night session runs to 15:00 UTC, so its closed hours start later
+TWINS = (("xyz:SKHX", "xyz:SKHY"), ("xyz:KR200", "xyz:EWY"), ("xyz:JP225", "xyz:EWJ"))      # one company or one index, listed twice. Same-name markets on other dexes are added to these
+TWIN_ENTER, TWIN_LEAVE, TWIN_MAX_BARS, TWIN_BASE_BARS = 0.01, 0.0025, 30, 180
+LEVERED = (("xyz:SOXL", "xyz:SMH", 3.0), ("xyz:KORU", "xyz:EWY", 3.0), ("xyz:SNXX", "xyz:SNDK", 2.0))
+LEVER_ENTER, LEVER_BARS = 0.015, 6
+PREMIUM_ENTER, PREMIUM_TOP = 0.001, 20
+US_HOLIDAY_MONDAYS = tuple(pd.Timestamp(t) for t in ("2026-01-19", "2026-02-16", "2026-05-25", "2026-09-07", "2027-01-18", "2027-02-15", "2027-05-31", "2027-07-05", "2027-09-06"))     # NYSE closed. Extend this each year
 STACK_RESERVE = 0.25                   # cluster 69: cash borrowed against the HYPE to back the fade's margin, charged every day
 STACK_LIQ_UNITS = 1.25                 # that borrowing brings the hedge's liquidation level closer, as if it held this many units
 CORE_SHARE = 0.75                      # cluster 67: pm_core's share of capital. The rest backs the fade's margin and earns nothing
@@ -85,7 +92,7 @@ def load(now: Optional[pd.Timestamp] = None, root: Path = ROOT) -> Dict[str, obj
     """Only finished bars. The feed includes the one still forming, and a score that read it would be using a price it could not have acted on."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     listed = json.loads((Path(root) / "universe.json").read_text(encoding="utf-8"))
-    close, usd, h4, hi, lo, fund, growth = {}, {}, {}, {}, {}, {}, {}
+    close, usd, h4, hi, lo, fund, growth, prem = {}, {}, {}, {}, {}, {}, {}, {}
     for dex in DEXES:
         for u in listed[dex]:
             c = u["name"]
@@ -98,14 +105,20 @@ def load(now: Optional[pd.Timestamp] = None, root: Path = ROOT) -> Dict[str, obj
                 b = pd.read_parquet(_file(c, "h4", root))["c"]
                 h4[c] = b[b.index + 4 * HOUR <= now]
             if _file(c, "funding", root).exists():
-                f = pd.read_parquet(_file(c, "funding", root))["rate"]
+                raw = pd.read_parquet(_file(c, "funding", root))
+                f = raw["rate"]
                 f.index = f.index.floor("h")
                 f = f[f.index <= now]
                 fund[c] = f[~f.index.duplicated(keep="last")]
+                if "premium" in raw:
+                    pr = raw["premium"]
+                    pr.index = pr.index.floor("h")
+                    pr = pr[pr.index <= now]
+                    prem[c] = pr[~pr.index.duplicated(keep="last")]
     P = pd.DataFrame(close).sort_index()
     H = pd.DataFrame(fund).sort_index()
     return {"P": P, "Q": pd.DataFrame(usd).reindex_like(P), "HI": pd.DataFrame(hi).reindex_like(P), "LO": pd.DataFrame(lo).reindex_like(P), "H4": pd.DataFrame(h4).sort_index(),
-            "H": H, "F": H.groupby(H.index.floor("D")).sum(min_count=1).reindex(index=P.index, columns=P.columns), "growth": pd.Series(growth)}
+            "H": H, "PREM": pd.DataFrame(prem).sort_index() if prem else pd.DataFrame(), "F": H.groupby(H.index.floor("D")).sum(min_count=1).reindex(index=P.index, columns=P.columns), "growth": pd.Series(growth)}
 
 
 def median_usd(Q: pd.DataFrame) -> pd.DataFrame:
@@ -137,7 +150,7 @@ def _daily(rows: Dict[pd.Timestamp, float]) -> pd.Series:
     return r.reindex(pd.date_range(r.index[0], r.index[-1], freq="D"), fill_value=0.0)
 
 
-def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = False, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None) -> Tuple[pd.Series, int]:
+def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = False, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, skip_holidays: bool = False) -> Tuple[pd.Series, int]:
     """Cluster 62. Against the weekend's move, from before the first market reopens on Sunday until after the last has on Monday.
     A row in H4 is stamped with its bar's open, so its close is the price 4 hours later."""
     C = d["H4"][[c for c in d["H4"].columns if c.startswith("xyz:")]]
@@ -150,6 +163,8 @@ def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = Fa
         ref, info, entry, exit_ = s - 28 * HOUR, s + (12 if stale_info else 16) * HOUR, s + 16 * HOUR, s + 24 * HOUR     # prices at Sat 00:00, Sun 20:00 (or 16:00), Sun 20:00, Mon 04:00 UTC
         fri = s - pd.Timedelta(days=2)
         if not all(t in C.index for t in (ref, info, entry, exit_)) or fri not in med.index:
+            continue
+        if skip_holidays and s + pd.Timedelta(days=1) in US_HOLIDAY_MONDAYS:                 # cluster 73: US stocks do not reopen inside the window
             continue
         move = np.log(C.loc[info] / C.loc[ref])
         known = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & C.loc[entry].notna() & C.loc[exit_].notna()
@@ -266,6 +281,145 @@ def report_costs(sunday: Optional[str] = None, tape: Path = Path("data/hl/tape")
     for size in (10_000.0, 50_000.0, 100_000.0, 250_000.0):
         r = reopen_costs(legs, book_in, book_out, entry_at, exit_at, size)
         print(f"  ${size:>9,.0f}: measured {r['measured']}/{r['legs']} legs, {r['weight_measured']:.0%} of the book. Slippage in and out {r['real_bp']:.1f} bp against {r['assumed_bp']:.1f} assumed, before fees")
+
+
+def _bar_funding(H: pd.DataFrame, index: pd.DatetimeIndex) -> pd.DataFrame:
+    """Funding over each 4-hour bar. A bar stamped with its open holds the 4 payments after it."""
+    if not len(H):
+        return pd.DataFrame(0.0, index=index, columns=H.columns)
+    return H.groupby((H.index - HOUR).floor("4h")).sum().reindex(index).fillna(0.0)
+
+
+def _to_days(rows: Dict[pd.Timestamp, float]) -> pd.Series:
+    if not rows:
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+    r = pd.Series(rows).sort_index()
+    return r.groupby(r.index.floor("D")).sum().asfreq("D", fill_value=0.0)
+
+
+def twin_gap(d: Dict[str, object], delay: int = 1, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None) -> Tuple[pd.Series, int]:
+    """Cluster 70. One asset listed twice: short the rich listing and long the cheap one when their price ratio leaves its 30-day median, until it returns. The ratio's median carries the share ratio and slow currency moves.
+    Each decision is made on one bar's close and filled at the next, so a stray last print cannot be both signal and fill."""
+    C = d["H4"]
+    F = _bar_funding(d["H"], C.index)
+    pairs = [p for p in list(TWINS) + pairs_of(C.columns) if p[0] in C.columns and p[1] in C.columns]
+    gap = {}
+    for a, b in dict.fromkeys(pairs):
+        g = np.log(C[a] / C[b])
+        gap[(a, b)] = (g - g.rolling(TWIN_BASE_BARS, min_periods=60).median().shift(1)).to_numpy()
+    med = median_usd(d["Q"]).reindex(C.index, method="ffill").shift(6)                   # a day's figures are known only once it has closed
+    slip = slip_bp(median_usd(d["Q"])).reindex(C.index, method="ffill").shift(6)
+    fee = fee_bp(d["growth"], C.columns, standard_fee)
+    size = 1 / GAP_PAIRS / GAP_CAPITAL
+    pos: Dict[Tuple[str, str], Tuple[float, int]] = {}
+    rows, trades = {}, 0
+    closes = {c: C[c].to_numpy() for c in C.columns}
+    for i in range(1, len(C)):
+        t, ret = C.index[i], 0.0
+        for x_, (side, _) in pos.items():
+            a, b = x_
+            ra, rb = closes[a][i] / closes[a][i - 1] - 1, closes[b][i] / closes[b][i - 1] - 1
+            if np.isfinite(ra) and np.isfinite(rb):
+                ret += size * side * (ra - rb - F.at[t, a] + F.at[t, b])
+        seen = i - delay
+        leg = lambda x_: (fee[x_[0]] + fee[x_[1]] + 2 * (slip.at[t, x_[0]] + slip.at[t, x_[1]])) * 1e-4 * cost_mult * size    # both sides pay twice the slippage: these gaps open when a book is thin
+        for x_ in list(pos):
+            side, opened = pos[x_]
+            g = gap[x_][seen] if seen >= 0 else np.nan
+            if not np.isfinite(closes[x_[0]][i]) or not np.isfinite(closes[x_[1]][i]) or not np.isfinite(g) or abs(g) <= TWIN_LEAVE or np.sign(g) == side or i - opened >= TWIN_MAX_BARS:
+                ret -= leg(x_)
+                del pos[x_]
+                trades += 2
+        if seen >= 0:
+            found = []
+            for x_ in gap:
+                g = gap[x_][seen]
+                if x_ in pos or not np.isfinite(g) or abs(g) < TWIN_ENTER:
+                    continue
+                if not (med.at[t, x_[0]] >= GAP_MIN_USD and med.at[t, x_[1]] >= GAP_MIN_USD and np.isfinite(closes[x_[0]][i]) and np.isfinite(closes[x_[1]][i])):
+                    continue
+                found.append((abs(g), x_, g))
+            for _, x_, g in sorted(found, key=lambda q: -q[0])[:max(GAP_PAIRS - len(pos), 0)]:
+                side = float(rng.choice([-1.0, 1.0])) if rng is not None else -float(np.sign(g))
+                pos[x_] = (side, i)
+                ret -= leg(x_)
+                trades += 2
+        if ret != 0.0 or pos:
+            rows[t] = ret
+    return _to_days(rows), trades
+
+
+def lever_gap(d: Dict[str, object], delay: int = 1, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None) -> Tuple[pd.Series, int]:
+    """Cluster 71. A leveraged ETF against its multiple of the underlying. When the pair has drifted apart over the last 24 hours, trade the drift back for the next 24, at one times capital across three pairs."""
+    C = d["H4"]
+    F = _bar_funding(d["H"], C.index)
+    live = [p for p in LEVERED if p[0] in C.columns and p[1] in C.columns]
+    med = median_usd(d["Q"]).reindex(C.index, method="ffill").shift(6)
+    slip = slip_bp(median_usd(d["Q"])).reindex(C.index, method="ffill").shift(6)
+    fee = fee_bp(d["growth"], C.columns, standard_fee)
+    rows, trades = {}, 0
+    for lev, und, k in live:
+        la, ua = np.log(C[lev]).diff(), np.log(C[und]).diff()
+        drift = (la - k * ua).rolling(LEVER_BARS, min_periods=LEVER_BARS).sum().to_numpy()
+        ra, rb = C[lev].pct_change(fill_method=None).to_numpy(), C[und].pct_change(fill_method=None).to_numpy()
+        wl, wu = 1 / (1 + k) / len(LEVERED), k / (1 + k) / len(LEVERED)
+        side, opened = 0.0, -1
+        for i in range(1, len(C)):
+            t = C.index[i]
+            ret = 0.0
+            if side:
+                if np.isfinite(ra[i]) and np.isfinite(rb[i]):
+                    ret += side * (wl * (ra[i] - F.at[t, lev]) - wu * (rb[i] - F.at[t, und]))
+                if i - opened >= LEVER_BARS or not np.isfinite(ra[i]) or not np.isfinite(rb[i]):
+                    ret -= (wl * (fee[lev] + slip.at[t, lev]) + wu * (fee[und] + slip.at[t, und])) * 1e-4 * cost_mult
+                    side = 0.0
+                    trades += 2
+            seen = i - delay
+            if not side and seen >= 0 and np.isfinite(drift[seen]) and abs(drift[seen]) >= LEVER_ENTER and np.isfinite(C[lev].iat[i]) and np.isfinite(C[und].iat[i]) and med.at[t, lev] >= GAP_MIN_USD and med.at[t, und] >= GAP_MIN_USD:
+                side = float(rng.choice([-1.0, 1.0])) if rng is not None else -float(np.sign(drift[seen]))
+                opened = i
+                ret -= (wl * (fee[lev] + slip.at[t, lev]) + wu * (fee[und] + slip.at[t, und])) * 1e-4 * cost_mult
+                trades += 2
+            if ret:
+                rows[t] = rows.get(t, 0.0) + ret
+    return _to_days(rows), trades
+
+
+def premium_fade(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None) -> Tuple[pd.Series, int]:
+    """Cluster 72. While external prices run, the oracle is fair value and the premium is how far this market has left it. Go against a premium of 10 bp or more, one 4-hour bar at a time, among the 20 most traded markets.
+    The premium for an hour is published at that hour's end, so it is known at the bar's close."""
+    names = [c for c in d["H4"].columns if c.startswith("xyz:") and c in d.get("PREM", pd.DataFrame()).columns]
+    C = d["H4"][names]
+    if not names:
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([])), 0
+    close_at = C.index + 4 * HOUR
+    prem = d["PREM"][names].reindex(close_at).set_axis(C.index)
+    F = _bar_funding(d["H"], C.index)
+    med = median_usd(d["Q"]).reindex(C.index, method="ffill").shift(6)
+    rank = med[names].rank(axis=1, ascending=False)
+    slip = slip_bp(median_usd(d["Q"])).reindex(C.index, method="ffill").shift(6)
+    vol = np.log(d["P"]).diff().rolling(30, min_periods=10).std().reindex(C.index, method="ffill").shift(6)
+    fee = fee_bp(d["growth"], C.columns, standard_fee)
+    rows, trades = {}, 0
+    for i in range(1 + delay, len(C) - 1):
+        t = C.index[i]
+        when = close_at[i]
+        monday_start = when.dayofweek == 0 and when.hour < 4
+        if when.dayofweek > 4 or monday_start or (when.dayofweek == 4 and when.hour >= 20):        # external prices run from about Monday 01:00 to Saturday 00:00 UTC. A trade must be out before then
+            continue
+        seen = prem.iloc[i - delay]
+        go = seen.abs().ge(PREMIUM_ENTER) & med.loc[t, names].ge(MIN_USD) & rank.loc[t].le(PREMIUM_TOP) & vol.loc[t, names].gt(0) & C.iloc[i].notna() & C.iloc[i + 1].notna()
+        if not go.any():
+            continue
+        live = go[go].index
+        side = pd.Series(rng.choice([-1.0, 1.0], len(live)), index=live) if rng is not None else -np.sign(seen[live])
+        w = 1 / vol.loc[t, live]
+        w = w / w.sum()
+        nxt = C.index[i + 1]
+        ret = side * (C.iloc[i + 1][live] / C.iloc[i][live] - 1 - F.loc[nxt, live]) - (fee[live] + slip.loc[t, live]) * 2e-4 * cost_mult
+        rows[nxt] = float((w * ret).sum())
+        trades += 2 * len(live)
+    return _to_days(rows), trades
 
 
 def overnight(d: Dict[str, object], window: str = "night", cost_mult: float = 1.0, standard_fee: bool = False, coins=INDICES) -> Tuple[pd.Series, int]:
@@ -509,6 +663,37 @@ def run_combo() -> None:
         show("  no fade edge at all", combine(core, (fade - fade.where(fade != 0).mean()).where(fade != 0, 0.0), e))
 
 
+def run_more(open_holdout: Optional[str] = None) -> None:
+    """Clusters 70 to 73. twin_gap and lever_gap are too short to split, so they are judged whole. premium_fade has a locked holdout. weekend_nh can only be confirmed forward."""
+    d = load()
+
+    def whole(name: str, fn) -> None:
+        r, n = fn(d)
+        if not len(r):
+            print(f"{name}: never traded", flush=True)
+            return
+        _show(f"{name} whole record", report(r, n))
+        sims = [sharpe(fn(d, rng=np.random.default_rng(seed))[0], 365) for seed in range(30)]
+        print(f"{'':26s} from {r.index[0].date()}, {int((r != 0).sum())} active days, total {(1 + r).prod() - 1:+.2%}, worst {r.min():.2%}. Late SR {sharpe(fn(d, delay=2)[0], 365):5.2f}, double cost SR {sharpe(fn(d, cost_mult=2.0)[0], 365):5.2f}, standard fee SR {sharpe(fn(d, standard_fee=True)[0], 365):5.2f}. Random side mean {np.mean(sims):.2f}, sd {np.std(sims):.2f}, best {np.max(sims):.2f}", flush=True)
+
+    whole("twin_gap", twin_gap)
+    whole("lever_gap", lever_gap)
+    t = {"base": premium_fade(d), "late": premium_fade(d, delay=1)[0], "double": premium_fade(d, cost_mult=2.0)[0], "standard": premium_fade(d, standard_fee=True)[0], "control": lambda seed: premium_fade(d, rng=np.random.default_rng(seed))[0]}
+    ok = _judge("premium_fade", t, False)
+    if open_holdout == "premium_fade":
+        if not ok:
+            raise SystemExit("premium_fade did not pass development, so its holdout stays locked")
+        OPENED.parent.mkdir(parents=True, exist_ok=True)
+        if OPENED.exists() and "premium_fade" in OPENED.read_text(encoding="utf-8").split():
+            print("note: its holdout was opened before, so this repeats the same numbers and is not new evidence")
+        with open(OPENED, "a", encoding="utf-8") as f:
+            f.write("premium_fade\n")
+        _judge("premium_fade", t, True)
+    a, b = weekend_fade(d)[0], weekend_fade(d, skip_holidays=True)[0]
+    _show("weekend_fade", report(a[a.index <= HOLD_END], weekend_fade(d)[1]))
+    _show("weekend_nh, seen dates", report(b[b.index <= HOLD_END], weekend_fade(d, skip_holidays=True)[1]))
+
+
 def run_stack() -> None:
     """Cluster 69. Every date has been seen, so only a forward run can confirm it."""
     from .hl_multi import HOLD_END
@@ -543,7 +728,7 @@ def run_stack() -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("what", choices=["download", "run", "costs", "combo", "stack"])
+    a.add_argument("what", choices=["download", "run", "costs", "combo", "stack", "more"])
     a.add_argument("--open-holdout")
     a.add_argument("--sunday")
     x = a.parse_args()
@@ -555,4 +740,6 @@ if __name__ == "__main__":
         sys.exit(run_combo())
     if x.what == "stack":
         sys.exit(run_stack())
+    if x.what == "more":
+        sys.exit(run_more(x.open_holdout))
     run(x.open_holdout)

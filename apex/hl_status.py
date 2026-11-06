@@ -34,7 +34,7 @@ MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so s
 HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
-XYZ_BOOKS = ("full_stack", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
+XYZ_BOOKS = ("full_stack", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
 BOOKS = ("pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
