@@ -224,3 +224,29 @@ def test_real_cost_walks_the_side_each_leg_crosses_and_never_reads_thin_as_cheap
     # Buying crosses to 101 and selling back crosses to 99, each 100 bp over the mid of 100
     assert r["real_bp"] == pytest.approx(200.0) and r["assumed_bp"] == pytest.approx(3.0)
 
+
+def test_the_crowd_book_is_the_opposite_side_and_pays_its_own_costs():
+    coins = [f"xyz:C{i:02d}" for i in range(18)]
+    d = world(coins)
+    for i, c in enumerate(coins):
+        d["F"][c] = i * 1e-4
+    a, b = x.carry_weights(d), x.carry_weights(d, flip=True)
+    assert np.allclose(a.to_numpy(), -b.to_numpy())
+    plain, crowd = x.carry(d)[0], x.carry(d, flip=True)[0]
+    d0 = dict(d)
+    gross_plain = x.carry(d, cost_mult=0.0)[0]
+    assert (plain <= gross_plain + 1e-15).all() and (crowd <= x.carry(d, cost_mult=0.0, flip=True)[0] + 1e-15).all()
+    assert np.allclose(x.carry(d, cost_mult=0.0, flip=True)[0].to_numpy(), -gross_plain.to_numpy())
+
+
+def test_the_combined_book_is_three_quarters_core_plus_the_fade_at_its_exposure():
+    days = pd.date_range("2026-11-07", periods=4, freq="D")
+    core = pd.Series(0.01, index=days)
+    fade = pd.Series([0.02], index=[days[2]])
+    r = x.combine(core, fade, 0.5)
+    assert r.tolist() == pytest.approx([0.0075, 0.0075, 0.0075 + 0.01, 0.0075])
+
+
+def test_the_levels_hold_as_registered():
+    assert x.CORE_SHARE == 0.75 and dict(x.FADE_LEVELS) == {"multi_fade_25": 0.25, "multi_fade_50": 0.5, "multi_fade_100": 1.0}
+

@@ -26,7 +26,7 @@ BUDGET_S = 8 * 60                      # the tick's lock goes stale at 25 minute
 LOOK_BACK_DAYS = 5                     # re-reads recent bars, so a bar caught unfinished is always replaced
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12}      # the first two trade rarely, so 12 weeks would be a handful of events
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -92,7 +92,7 @@ def refresh(now: pd.Timestamp, root: Path = x.ROOT, budget_s: float = BUDGET_S, 
 
 
 def verdict(name: str, daily: pd.Series, now: pd.Timestamp, held: Optional[pd.Series] = None, start: pd.Timestamp = START) -> dict:
-    """Weeks count from the start, as a book that trades on Mondays has few rows. It fails at any time on a 10 % drawdown, and at its date without Sharpe above 0.5 and a net gain. The overnight book must also beat simply holding."""
+    """Weeks count from the start, as a book that trades on Mondays has few rows. It fails at any time on a 10 % drawdown, and at its date without Sharpe above 0.5 and a net gain. held is what it must also beat: for overnight simply holding, for multi_fade pm_core alone."""
     weeks = max(int((now - start) / pd.Timedelta(days=7)), 0)
     if not len(daily):
         return {"weeks": weeks, "total_return": 0.0, "max_dd": 0.0, "worst_day": 0.0, "verdict": "COLLECTING"}
@@ -123,13 +123,19 @@ def append_days(path: Path, new: pd.Series) -> pd.Series:
 def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
-    books = {"weekend_fade": x.weekend_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0]}
+    books = {"weekend_fade": x.weekend_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "xyz_crowd": vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0]}
     plain = x.held(d)
     held = append_days(state / "overnight_held_daily.parquet", plain[plain.index >= start])
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0}
     for name, r in books.items():
         kept = append_days(state / f"{name}_daily.parquet", r[r.index >= start])
         out[name] = verdict(name, kept, now, held if name == "overnight" else None, start)
+    pm = state / "pm_core_10_daily.parquet"
+    if pm.exists():                                        # written by the other scoring run. Until it has been, these wait
+        core = pd.read_parquet(pm)["net"]
+        for name, exposure in x.FADE_LEVELS:
+            kept = append_days(state / f"{name}_daily.parquet", x.combine(core, pd.read_parquet(state / "weekend_fade_daily.parquet")["net"], exposure))
+            out[name] = verdict(name, kept, now, core, start)
     tmp = state / "xyz_summary.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, indent=1))

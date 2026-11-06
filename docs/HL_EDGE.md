@@ -706,6 +706,14 @@ The exit at Monday 12:00 looked better on these dates, t 3.35 over the whole rec
 
 The verdict is unchanged: `weekend_fade` earns the forward run it would have had anyway, with the verdict at 26 weeks. No capital. `overnight`, `xyz_carry` and `dex_gap` keep their paper records under the rule below and start with their failures beside them.
 
+### Cluster 66: `xyz_crowd` (registered 2026-11-06, before running, after seeing cluster 64)
+
+`xyz_carry` lost at Sharpe -3.06 on development, so the opposite side is the obvious follow-up: long the highest 7-day funding and short the lowest, otherwise the same book, costs and dates. A random control there had a best of 2.49, so a large number here can be chance. Firm-wide trial count goes to 64. The idea comes from having seen development, which therefore proves nothing. Only the holdout judges, and it is unread for this signal. It opens once if the bar passes, and it survives at Sharpe above 0.5 with both stresses positive. It is scored forward either way from 2026-11-07, verdict at 12 weeks.
+
+### Cluster 67: `multi_fade`, the fade beside `pm_core` (registered 2026-11-06, before running)
+
+The owner wants several strategies compounding together. A quarter of capital is set aside as margin for the fade and otherwise idle, and three quarters run `pm_core` at `L` 1. Each weekend's whole fade position is a fixed share of all capital: 25 %, 50 % or 100 %, which is one, two or four times the set-aside. Firm-wide trial count goes to 65. From `weekend_fade`'s first trade to 2026-09-30, the end of `pm_core`'s record, reported with the gates, at double cost, with half the fade's average edge removed and with all of it removed. Every date has been seen, so only a forward run can confirm it. These are scored from 2026-11-07 as `multi_fade_25`, `multi_fade_50` and `multi_fade_100`, verdict at 26 weeks. CANDIDATE needs a net gain, Sharpe above 0.5 and a higher Sharpe than `pm_core_10` alone. FAILED otherwise, or at any time on a 10 % drawdown. `pm_core` stays the lead book until one does that. The fade's real cost must be measured first, and no capital moves on a paper verdict.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.

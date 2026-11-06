@@ -3,6 +3,7 @@
 python -m apex.hl_xyz download                       4-hour and daily candles and funding for every market, delisted ones too (resumable)
 python -m apex.hl_xyz run                            clusters 62 to 65, development only
 python -m apex.hl_xyz run --open-holdout NAME        opens the locked months, once, for a test that passed development
+python -m apex.hl_xyz combo                           cluster 67, weekend_fade beside pm_core
 python -m apex.hl_xyz costs [--sunday YYYY-MM-DD]    weekend_fade's real cost from the tape, against what it assumes
 """
 from __future__ import annotations
@@ -31,6 +32,8 @@ MIN_USD = 1e6                          # trailing 30-day median daily volume
 FADE_MIN_MOVE = 0.01
 CARRY_TOP, CARRY_MIN_NAMES = 40, 15
 INDICES = ("xyz:XYZ100", "xyz:SP500")
+CORE_SHARE = 0.75                      # cluster 67: pm_core's share of capital. The rest backs the fade's margin and earns nothing
+FADE_LEVELS = (("multi_fade_25", 0.25), ("multi_fade_50", 0.50), ("multi_fade_100", 1.00))     # each weekend's total position as a share of all capital
 GAP_ENTER, GAP_LEAVE, GAP_PAIRS, GAP_CAPITAL = 0.15, 0.05, 5, 1.5
 GAP_MIN_USD, GAP_MAX_PRICE_GAP, GAP_LIQ_MOVE, GAP_LIQ_LOSS = 1e5, 0.01, 0.45, 0.05
 HOUR = pd.Timedelta(hours=1)
@@ -250,13 +253,13 @@ def held(d: Dict[str, object], coins=INDICES) -> pd.Series:
     return r.mean(axis=1).dropna()
 
 
-def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.Generator] = None) -> pd.DataFrame:
-    """Cluster 64. Monday's close: long the lowest 7-day funding, short the highest, among the 40 most traded xyz markets."""
+def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.Generator] = None, flip: bool = False) -> pd.DataFrame:
+    """Cluster 64. Monday's close: long the lowest 7-day funding, short the highest, among the 40 most traded xyz markets. flip is cluster 66, the opposite side."""
     P, Q, F = d["P"], d["Q"], d["F"]
     xyz = [c for c in P.columns if c.startswith("xyz:")]
     med = median_usd(Q)[xyz]
     elig = med.ge(MIN_USD) & med.rank(axis=1, ascending=False).le(CARRY_TOP)
-    sig = -F[xyz].rolling(7, min_periods=5).mean()
+    sig = (1.0 if flip else -1.0) * F[xyz].rolling(7, min_periods=5).mean()
     if rng is not None:
         sig = pd.DataFrame(rng.standard_normal(sig.shape), index=sig.index, columns=sig.columns).where(sig.notna())
     vol = np.log(P[xyz]).diff().rolling(30, min_periods=10).std()
@@ -268,8 +271,13 @@ def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.
     return w.where(P[xyz].shift(-1).notna(), 0.0)          # no position into a day with no price
 
 
-def carry(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None) -> Tuple[pd.Series, int]:
-    w = carry_weights(d, delay, rng)
+def combine(core: pd.Series, fade: pd.Series, exposure: float) -> pd.Series:
+    """Cluster 67, on the days pm_core has a return. A weekend with no fade is simply a day of the core at its share."""
+    return CORE_SHARE * core + exposure * fade.reindex(core.index).fillna(0.0)
+
+
+def carry(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, flip: bool = False) -> Tuple[pd.Series, int]:
+    w = carry_weights(d, delay, rng, flip)
     P, F = d["P"][w.columns], d["F"][w.columns]
     was, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
     fee = fee_bp(d["growth"], w.columns, standard_fee)
@@ -365,11 +373,13 @@ def tests(d: Dict[str, object]) -> Dict[str, dict]:
         "overnight": {"base": overnight(d), "late": overnight(d, "late")[0], "double": overnight(d, cost_mult=2.0)[0], "standard": overnight(d, standard_fee=True)[0], "held": held(d), "day": overnight(d, "day")[0]},
         "xyz_carry": {"base": carry(d), "late": carry(d, delay=1)[0], "double": carry(d, cost_mult=2.0)[0], "standard": carry(d, standard_fee=True)[0],
                       "control": lambda seed: carry(d, rng=np.random.default_rng(seed))[0]},
+        "xyz_crowd": {"base": carry(d, flip=True), "late": carry(d, delay=1, flip=True)[0], "double": carry(d, cost_mult=2.0, flip=True)[0], "standard": carry(d, standard_fee=True, flip=True)[0],
+                      "control": lambda seed: carry(d, rng=np.random.default_rng(seed), flip=True)[0]},
     }
 
 
 def _judge(name: str, t: dict, holdout: bool) -> bool:
-    size = (lambda x: vol_target(x, TARGET_VOL, 365)) if name == "xyz_carry" else (lambda x: x)      # only this book holds all the time. The others are shown at one times capital per trade
+    size = (lambda x: vol_target(x, TARGET_VOL, 365)) if name in ("xyz_carry", "xyz_crowd") else (lambda x: x)      # only this book holds all the time. The others are shown at one times capital per trade
     cut = lambda x: _slice(size(x), holdout)
     r, n = cut(t["base"][0]), t["base"][1]
     if len(r) < 2:
@@ -417,9 +427,36 @@ def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
     return out
 
 
+def run_combo() -> None:
+    """Cluster 67. Every date here has been seen, so only a forward run can confirm it."""
+    from .hl_multi import HOLD_END
+    from .hl_pm import pm_hype
+    from .hl_search2 import load_pairs
+    from .hl_search3 import binance_carry_record
+    bc, nb = binance_carry_record()
+    h, nh, _ = pm_hype(load_pairs(quiet=True)["HYPE"], 1.0)
+    d = load()
+    fade, nf = weekend_fade(d)
+    first = fade[fade != 0].index[0]
+    core = (0.5 * bc + 0.5 * h).dropna()[first:HOLD_END]
+    print(f"{core.index[0].date()} to {core.index[-1].date()}. Correlation of the fade with pm_core on the days it trades: {core.corr(fade.reindex(core.index)[fade.reindex(core.index).fillna(0) != 0]):.2f}", flush=True)
+    show = lambda label, r: print(f"{label:26s} Sharpe {sharpe(r, 365):5.2f}  annual {(1 + r).prod() ** (365 / len(r)) - 1:6.1%}  max DD {(1 - (1 + r).cumprod() / (1 + r).cumprod().cummax()).max():5.1%}  worst day {r.min():.2%}", flush=True)
+    show("pm_core alone", core)
+    _show("  gates", report(core, nb + nh))
+    half = fade - fade.where(fade != 0).mean() / 2                  # half of the average weekend's edge gone, on trading weekends only
+    half = half.where(fade != 0, 0.0)
+    for name, e in FADE_LEVELS:
+        r = combine(core, fade, e)
+        show(name, r)
+        _show("  gates", report(r, nb + nh + nf))
+        show("  half the fade's edge", combine(core, half, e))
+        show("  fade at double cost", combine(core, weekend_fade(d, cost_mult=2.0)[0], e))
+        show("  no fade edge at all", combine(core, (fade - fade.where(fade != 0).mean()).where(fade != 0, 0.0), e))
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("what", choices=["download", "run", "costs"])
+    a.add_argument("what", choices=["download", "run", "costs", "combo"])
     a.add_argument("--open-holdout")
     a.add_argument("--sunday")
     x = a.parse_args()
@@ -427,4 +464,6 @@ if __name__ == "__main__":
         sys.exit(download())
     if x.what == "costs":
         sys.exit(report_costs(x.sunday))
+    if x.what == "combo":
+        sys.exit(run_combo())
     run(x.open_holdout)

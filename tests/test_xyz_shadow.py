@@ -152,3 +152,30 @@ def test_ticks_run_it_after_orders_and_cannot_stop_the_rest():
     assert "xyz_shadow.tick()" in src
     fund = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
     assert fund.index('isolated("hl_core_exec"') < fund.index('isolated("hl_xyz"') < fund.index('isolated("hl_health"')
+
+
+def small_world():
+    idx = pd.date_range("2026-09-01", "2026-11-20", freq="D")
+    c = ["xyz:XYZ100"]
+    return {"P": pd.DataFrame(100.0, index=idx, columns=c), "Q": pd.DataFrame(5e7, index=idx, columns=c), "F": pd.DataFrame(0.0, index=idx, columns=c),
+            "HI": pd.DataFrame(100.0, index=idx, columns=c), "LO": pd.DataFrame(100.0, index=idx, columns=c),
+            "H4": pd.DataFrame(100.0, index=pd.date_range(idx[0], idx[-1], freq="4h"), columns=c), "H": pd.DataFrame(0.0, index=pd.date_range(idx[0], idx[-1], freq="h"), columns=c),
+            "growth": pd.Series({c[0]: True})}
+
+
+def test_the_combined_books_wait_for_pm_core_then_use_it(tmp_path):
+    out = z.score(small_world(), NOW, tmp_path)
+    assert "multi_fade_50" not in out and "xyz_crowd" in out
+    days = pd.date_range("2026-11-07", periods=5, freq="D")
+    pd.Series(0.01, index=days).to_frame("net").to_parquet(tmp_path / "pm_core_10_daily.parquet")
+    out = z.score(small_world(), NOW, tmp_path)
+    assert set(out) >= {"multi_fade_25", "multi_fade_50", "multi_fade_100"}
+    r = pd.read_parquet(tmp_path / "multi_fade_100_daily.parquet")["net"]
+    assert r.tolist() == pytest.approx([0.0075] * 5)
+
+
+def test_a_combined_book_must_beat_pm_core_alone():
+    when = z.START + pd.Timedelta(days=26 * 7)
+    assert z.verdict("multi_fade_50", GOOD, when, held=GOOD + pd.Series(np.where(np.arange(200) % 3, 0.001, 0.0), index=DAYS))["verdict"] == "FAILED"
+    assert z.verdict("multi_fade_50", GOOD, z.START + pd.Timedelta(days=25 * 7))["verdict"] == "COLLECTING"
+
