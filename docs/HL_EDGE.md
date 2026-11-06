@@ -456,6 +456,30 @@ Firm-wide trial count becomes 56 when this runs, not before.
 - Controls: 50 wallets at random from those with 50+ fills, and the signal one hour late.
 - When: at 90 days of tape or more. The last 30 days are locked until development passes at Sharpe above 1 net, with positive one-hour-late Sharpe, and a beat over the random wallets at t of 2 or more. At least three months of unseen tape then has to confirm it before any capital is discussed.
 
+## 10. Stronger strategies and a multi-strategy book (registered 2026-11-06, before running)
+
+The owner wants more return, by compounding, from several strategies rather than one. `hl_prime` showed that adding an unrelated sleeve with no return only dilutes, so a sleeve must earn its place first. Firm-wide trial count goes to 57 when these run: cluster 56 stays reserved and uncounted until its data exists. Gates unchanged. Code: `apex/hl_multi.py`.
+
+### Cluster 57: three cross-sectional effects not tested before in APEX
+
+Every Binance USDT perp ever listed, delisted coins included (`data/universe`), from 2022. Universe on each date: the 50 largest by trailing 30-day median quote volume, with at least 60 days of history. Mondays, long the top third and short the bottom third with equal counts, inverse-volatility, book at 10 % vol. Costs are `apex/broad.py`'s: 5 bp taker plus 2, 5 or 10 bp slippage by volume rank. Funding as paid. A position is taken at the close of the signal day and a delisted coin closes at its last close.
+
+| Signal | Long the coins with | Why it might pay |
+|---|---|---|
+| `low_vol` | The lowest 30-day daily volatility | Traders who want leverage or a big win overpay for volatile coins |
+| `lottery` | The smallest best single day in 30 days | Demand for lottery-like coins, documented in equities and crypto |
+| `resid_mom` | The highest 28-day return, skipping the last day, after removing BTC at a 90-day beta | Coin-specific momentum, without the market move that made plain `xs_mom` fragile |
+
+Development 2022-03-01 to 2024-12-31. **Locked holdout 2025-01-01 to 2026-09-30**, opened once, only for a signal that passes development at Sharpe above 0.75 net, with positive Sharpe when a day late and at double cost, and with the random-signal control's mean at or below zero. It survives the holdout at Sharpe above 0.5 net, with both stresses positive. No parameter changes after a result.
+
+### Cluster 58: `hl_multi`
+
+Half of capital stays in `hype_carry`, which holds spot and cannot be levered. The other half is an active book: causal inverse-volatility weights (90 days) over `binance_carry`, the survivorship-free `ts_trend` from `apex/broad.py`, and every cluster 57 signal that survives its holdout. `ts_trend` and `binance_carry` are in whatever cluster 57 shows, so this rule cannot be fitted to its result.
+
+The active book runs at 10 %, 20 % and 30 % volatility. At 20 % and 30 % its scale is multiplied by max(0, 1 - drawdown / 25 %) using the whole book's drawdown from peak through the prior day, as in cluster 54. Dates 2024-12-12 to 2026-09-30 against `hl_core` on the same dates and the same trial count, and the active book alone from 2022-03-01 for its longer record. The dates are seen, except for any surviving cluster 57 signal's holdout, so only a forward run can confirm it.
+
+It replaces `hl_core` as the lead forward book only if it passes every gate and its DSR beats `hl_core`'s at 57 trials. Otherwise any level with positive net return is scored forward on paper beside it. Nothing here adds capital.
+
 ### Capacity: first measurement, 2026-11-06
 
 `python -m apex.hl_capacity`, on about one day of tape, with `hl_core`'s targets as of 2026-11-05. Measurement only: no rule changed and no trial was added. Slippage per side, weighted by position, for building every position in one sweep, against the backtest's assumption on the same weights. Taker fees are on top in both columns.
