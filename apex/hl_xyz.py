@@ -33,6 +33,7 @@ INDICES = ("xyz:XYZ100", "xyz:SP500")
 GAP_ENTER, GAP_LEAVE, GAP_PAIRS, GAP_CAPITAL = 0.15, 0.05, 5, 1.5
 GAP_MIN_USD, GAP_MAX_PRICE_GAP, GAP_LIQ_MOVE, GAP_LIQ_LOSS = 1e5, 0.01, 0.45, 0.05
 HOUR = pd.Timedelta(hours=1)
+COMPLETE = "complete.txt"              # written when the whole history is on disk
 
 
 def markets(dex: str) -> List[dict]:
@@ -40,8 +41,8 @@ def markets(dex: str) -> List[dict]:
     return post({"type": "meta", "dex": dex})["universe"]
 
 
-def _file(coin: str, kind: str) -> Path:
-    return ROOT / kind / f"{coin.replace(':', '_')}.parquet"
+def _file(coin: str, kind: str, root: Path = ROOT) -> Path:
+    return Path(root) / kind / f"{coin.replace(':', '_')}.parquet"
 
 
 def download() -> None:
@@ -66,24 +67,30 @@ def download() -> None:
                 d.to_parquet(tmp)
                 tmp.replace(p)
         print(f"{i + 1}/{len(coins)} {coin}", flush=True)
+    (ROOT / COMPLETE).write_text(str(pd.Timestamp.now(tz="UTC")), encoding="utf-8")
     print("done", flush=True)
 
 
-def load() -> Dict[str, object]:
-    listed = json.loads((ROOT / "universe.json").read_text(encoding="utf-8"))
+def load(now: Optional[pd.Timestamp] = None, root: Path = ROOT) -> Dict[str, object]:
+    """Only finished bars. The feed includes the one still forming, and a score that read it would be using a price it could not have acted on."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    listed = json.loads((Path(root) / "universe.json").read_text(encoding="utf-8"))
     close, usd, h4, hi, lo, fund, growth = {}, {}, {}, {}, {}, {}, {}
     for dex in DEXES:
         for u in listed[dex]:
             c = u["name"]
             growth[c] = u.get("growthMode") == "enabled"
-            if _file(c, "d1").exists():
-                d = pd.read_parquet(_file(c, "d1"))
+            if _file(c, "d1", root).exists():
+                d = pd.read_parquet(_file(c, "d1", root))
+                d = d[d.index + pd.Timedelta(days=1) <= now]
                 close[c], usd[c], hi[c], lo[c] = d["c"], d["v"] * d["c"], d["h"], d["l"]
-            if _file(c, "h4").exists():
-                h4[c] = pd.read_parquet(_file(c, "h4"))["c"]
-            if _file(c, "funding").exists():
-                f = pd.read_parquet(_file(c, "funding"))["rate"]
+            if _file(c, "h4", root).exists():
+                b = pd.read_parquet(_file(c, "h4", root))["c"]
+                h4[c] = b[b.index + 4 * HOUR <= now]
+            if _file(c, "funding", root).exists():
+                f = pd.read_parquet(_file(c, "funding", root))["rate"]
                 f.index = f.index.floor("h")
+                f = f[f.index <= now]
                 fund[c] = f[~f.index.duplicated(keep="last")]
     P = pd.DataFrame(close).sort_index()
     H = pd.DataFrame(fund).sort_index()
@@ -115,7 +122,7 @@ def _held_funding(H: pd.DataFrame, a: pd.Timestamp, b: pd.Timestamp) -> pd.Serie
 def _daily(rows: Dict[pd.Timestamp, float]) -> pd.Series:
     """A trade's return on its exit date with flat days at zero, so these books face the same gates as the daily ones."""
     if not rows:
-        return pd.Series(dtype=float)
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
     r = pd.Series(rows).sort_index()
     return r.reindex(pd.date_range(r.index[0], r.index[-1], freq="D"), fill_value=0.0)
 

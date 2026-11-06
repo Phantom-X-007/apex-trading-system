@@ -11,7 +11,7 @@ It is paper unless `APEX_HL_CORE_TESTNET=1` is set. There is no mainnet path in 
 
 ## What to rent
 
-Any small Linux server with Docker: 2 CPUs, 4 GB of memory, 80 GB of disk. The tape has been growing about 0.1 GB a day, so 80 GB is well over a year. Check first that Hyperliquid may be used from the server's country.
+Any small Linux server with Docker: 2 CPUs, 4 GB of memory, 80 GB of disk. The tape grew about 0.1 GB a day before the stock and index markets joined it. Expect about twice that, which is still about a year on 80 GB. Check first that Hyperliquid may be used from the server's country.
 
 ## Set it up
 
@@ -26,7 +26,7 @@ ssh <server> "git clone apex.bundle apex && mkdir -p apex/data"
 Bring the history across, from the PC, so scoring and the forward record continue:
 
 ```
-scp -r data/hl <server>:apex/data/
+scp -r data/hl <server>:apex/data/      # includes data/hl/xyz. Without it, run python -m apex.hl_xyz download there once, or the builder market books stay off
 scp -r state <server>:apex/
 ```
 

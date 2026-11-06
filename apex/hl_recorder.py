@@ -40,6 +40,7 @@ MAX_BACKOFF_S = 60
 MAX_BAD_NOTES = 20           # enough to diagnose, and a feed that changes format cannot fill the disk
 REFRESH_S = 3600             # targets change daily, and a coin not on tape cannot be costed
 MAX_COINS = 200              # four subscriptions each, well inside the venue's limit per address
+BUILDER_TOP = 40             # stock, index and commodity perps: their costs are the question in docs/HL_EDGE.md section 11
 LOG = Path("logs/hl_recorder.log")
 LOG_MAX_BYTES = 5_000_000
 DEPTH = 20                   # all the feed sends
@@ -168,7 +169,19 @@ def subscriptions(coins: Iterable[str]) -> List[dict]:
     return out
 
 
-def top_coins(n: int = 30, extra: Iterable[str] = ("HYPE", HYPE_SPOT)) -> List[str]:
+def builder_coins(n: int = BUILDER_TOP, fetch=None) -> List[str]:
+    """The most traded markets on the xyz dex. These can only add to the tape, so a failed look must not stop the crypto recording from starting."""
+    from .hl_data import post
+    try:
+        meta, ctx = (fetch or post)({"type": "metaAndAssetCtxs", "dex": "xyz"})
+        vol = sorted(((float(x.get("dayNtlVlm") or 0), u["name"]) for u, x in zip(meta["universe"], ctx) if not u.get("isDelisted")), reverse=True)
+        return [c for _, c in vol[:n]]
+    except Exception as e:                                     # requests and the venue's JSON raise many types
+        note(f"could not list the builder markets: {type(e).__name__}: {str(e)[:120]}")
+        return []
+
+
+def top_coins(n: int = 30, extra: Iterable[str] = ("HYPE", HYPE_SPOT), builders=builder_coins) -> List[str]:
     """Most traded perps now, plus whatever the book currently holds."""
     from .hl_data import post
     meta, ctx = post({"type": "metaAndAssetCtxs"})
@@ -178,7 +191,7 @@ def top_coins(n: int = 30, extra: Iterable[str] = ("HYPE", HYPE_SPOT)) -> List[s
     p = Path("state/fund/hl_shadow/hl_core_targets.json")
     if p.exists():
         held = list(json.loads(p.read_text(encoding="utf-8"))["binance_sleeve_perps"])
-    return list(dict.fromkeys(list(extra) + held + coins))      # what the book holds comes first, so a cap can only ever cut the others
+    return list(dict.fromkeys(list(extra) + held + coins + builders()))      # what the book holds comes first, so a cap can only ever cut the others
 
 
 class CoinWatch:

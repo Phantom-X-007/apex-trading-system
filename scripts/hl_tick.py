@@ -56,12 +56,19 @@ def hl_core_exec():
     return hx.hourly()
 
 
+def hl_xyz():
+    from apex.fund import xyz_shadow
+    if not xyz_shadow.due():
+        return "not_due"
+    return limited("import json; from apex.fund import xyz_shadow; print(json.dumps(xyz_shadow.tick(), default=str))")
+
+
 def hl_health():
     from apex.hl_status import alert
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "hl_xyz": hl_xyz, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

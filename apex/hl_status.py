@@ -32,6 +32,7 @@ MIN_DISK_GB = 40.0
 MEMORY_WARN_GB = 15.0
 MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so scoring and the runner fail too
 HEDGE_GAP_ALERT = 0.01
+XYZ_BOOKS = ("weekend_fade", "overnight", "xyz_carry", "dex_gap")
 BOOKS = ("pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
@@ -111,6 +112,18 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 bad.append(f"{b} has FAILED its forward rule")
     if s.get("multi_error"):
         bad.append(f"hl_multi's paper score failed, so its forward record has a gap: {s['multi_error']}")
+    xyz = _json(Path(shadow) / "xyz_summary.json")
+    if xyz:
+        xyz_age = _age_h(xyz.get("ran"), now)
+        lines.append(f"Builder market paper books: last scored {xyz_age:.1f} h ago, started {xyz.get('start')}")
+        for b in XYZ_BOOKS:
+            v = xyz.get(b)
+            if v:
+                lines.append(f"  {b:15s} {v.get('verdict', '?'):11s} {v.get('weeks', 0):3d} weeks, return {v.get('total_return', 0):+.2%}, max DD {v.get('max_dd', 0):.2%}")
+                if v.get("verdict") == "FAILED":
+                    bad.append(f"{b} has FAILED its forward rule")
+        if xyz_age > BOOK_STALE_H:
+            bad.append(f"builder market paper scoring is stale: {xyz_age:.0f} h old, so its forward record has a gap")
     if s.get("pm_error"):
         bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
     for mode in ("paper", "testnet"):

@@ -138,6 +138,10 @@ if __name__ == "__main__":
         isolated("macro", macro)
         isolated("hl_books", hl_books)
         isolated("hl_core_exec", hl_core_exec)
+        def hl_xyz():
+            from apex.fund import xyz_shadow
+            return xyz_shadow.tick()
+        isolated("hl_xyz", hl_xyz)                                     # after the orders, as its refresh can take minutes
         isolated("committee", committee)
         isolated("memo", memo)
 

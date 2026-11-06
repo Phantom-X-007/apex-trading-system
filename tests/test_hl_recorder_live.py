@@ -172,3 +172,23 @@ def test_the_log_rolls_and_a_full_disk_cannot_stop_the_tape(tmp_path, monkeypatc
     hr.note("second")
     assert hr.LOG.with_suffix(".log.1").exists() and "second" in hr.LOG.read_text(encoding="utf-8")
     hr.note("nowhere to go", log=tmp_path)                                # a folder cannot be opened for writing
+
+
+def test_the_tape_takes_the_most_traded_builder_markets_after_the_crypto_ones(monkeypatch, tmp_path):
+    import apex.hl_data as data
+    monkeypatch.setattr(data, "post", lambda body: ({"universe": [{"name": "BTC"}]}, [{"dayNtlVlm": "9"}]))
+    monkeypatch.chdir(tmp_path)
+    coins = hr.top_coins(1, builders=lambda: ["xyz:SP500"])
+    assert coins.index("BTC") < coins.index("xyz:SP500")
+    meta = {"universe": [{"name": "xyz:A"}, {"name": "xyz:B"}, {"name": "xyz:GONE", "isDelisted": True}]}
+    assert hr.builder_coins(1, lambda body: (meta, [{"dayNtlVlm": "1"}, {"dayNtlVlm": "5"}, {"dayNtlVlm": "9"}])) == ["xyz:B"]
+
+
+def test_a_failed_look_at_builder_markets_cannot_stop_the_crypto_tape(monkeypatch, tmp_path):
+    monkeypatch.setattr(hr, "LOG", tmp_path / "r.log")
+
+    def boom(body):
+        raise OSError("down")
+
+    assert hr.builder_coins(40, boom) == []
+    assert "could not list the builder markets" in (tmp_path / "r.log").read_text(encoding="utf-8")

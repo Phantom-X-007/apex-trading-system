@@ -662,6 +662,14 @@ Each Monday's close, among the 40 most traded `xyz` markets with at least $1M a 
 
 One underlying on two dexes, compared across all three. Short the side paying more trailing 7-day funding and long the other. Enter at a gap of 15 %/yr or more, leave under 5 %/yr or when the sign flips. Up to 5 pairs at a fifth of capital each, 1.5 of capital per hedged unit, idle capital earns nothing. Each side needs $100k a day trailing, and a 30-day median price gap under 1 %, or they are not the same thing. Slippage per side 3 bp on `xyz`, 8 bp elsewhere. A leg moving 45 % against its last reset is charged 5 % of the pair's capital. The history is too short to split, so this one is judged on the whole record against the gates, a day late and at double cost, and only a forward run can confirm it.
 
-### Weekend spreads
+### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
-A separate recorder tapes the 40 most traded `xyz` markets into `data/hl/xyz/tape` from 2026-11-06 through the Monday reopen, so the assumed slippage can be compared with a real weekend. It does not change these rules. If the real cost is worse, that goes in the result.
+The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.
+
+- `overnight` and `xyz_carry` reach a verdict at 12 weeks. `weekend_fade` and `dex_gap` trade rarely, so theirs comes at 26.
+- CANDIDATE at that date needs a net gain and Sharpe above 0.5. `overnight` must also beat `overnight_held`, the same two markets simply held, scored alongside it. FAILED otherwise, or at any time on a 10 % drawdown.
+- A book that failed its backtest can still reach CANDIDATE, as forward days are new evidence, and its backtest result stays beside it. CANDIDATE means the paper run earned a closer look. It does not move capital, and a book's real cost must also be measured from the tape first.
+
+### Taping these markets
+
+The 40 most traded `xyz` markets join the main recorder from 2026-11-06, so real costs, including this weekend's reopen, can be set against the assumed slippage. This does not change these rules. If the real cost is worse, that goes in the result.
