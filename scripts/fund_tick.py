@@ -98,6 +98,11 @@ if __name__ == "__main__":
             return hx.hourly(limits_only=True)
         isolated("hl_limits", hl_limits)                               # first: the older fund cycle below can raise, and scoring can take 15 minutes
 
+        def stack_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True)
+        isolated("stack_limits", stack_limits)
+
         rec = build_fund().cycle()
         print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
         write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
@@ -138,6 +143,11 @@ if __name__ == "__main__":
         isolated("macro", macro)
         isolated("hl_books", hl_books)
         isolated("hl_core_exec", hl_core_exec)
+        def stack():
+            from apex.live import stack_exec
+            return stack_exec.hourly()                                 # paper only: this module has no other venue
+        isolated("stack", stack)
+
         def hl_xyz():
             from apex.fund import xyz_shadow
             return xyz_shadow.tick()

@@ -33,7 +33,8 @@ MEMORY_WARN_GB = 15.0
 MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so scoring and the runner fail too
 HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
-XYZ_BOOKS = ("multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
+MARGIN_ALERT = 1.0
+XYZ_BOOKS = ("full_stack", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
 BOOKS = ("pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
@@ -138,7 +139,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             bad.append(f"builder market paper scoring is stale: {xyz_age:.0f} h old, so its forward record has a gap")
     if s.get("pm_error"):
         bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
-    for mode in ("paper", "testnet"):
+    for mode in ("paper", "stack", "testnet"):
         d = Path(exec_dir) / mode
         run = _json(d / "last_run.json")
         if not run:
@@ -150,6 +151,11 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         lines.append(f"Runner {mode}: last traded {age:.1f} h ago, latest cycle {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
         if age > RUNNER_STALE_H:
             bad.append(f"{mode} runner has not traded for {age:.0f} h")
+        if mode == "stack":
+            use = run.get("margin_use")
+            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding paid {run.get('funding_paid', 0):+,.2f}, margin use {use if use is not None else 'n/a'}")
+            if use is not None and use >= MARGIN_ALERT:
+                bad.append(f"the full size book would need {use:.0%} of the margin its HYPE could back")
         looked = _age_h(_json(d / "last_watch.json").get("ran") or run.get("ran"), now)
         if looked > WATCH_STALE_H:
             bad.append(f"{mode} runner's limits have not been checked for {looked:.0f} h, so a loss would go unseen")

@@ -1,0 +1,272 @@
+"""full_stack's paper runner: full size, funding charged, the weekend trade on and off at its hours, its own limits, and no way to anything but paper."""
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from apex import hl_status as hs
+from apex import hl_xyz as x
+from apex.fund import xyz_shadow as z
+from apex.live import hl_core_exec as hx
+from apex.live import stack_exec as s
+
+HOUR = pd.Timedelta(hours=1)
+SUN = pd.Timestamp("2026-11-08")
+MON = pd.Timestamp("2026-11-09")
+BASE = {"as_of": "2026-11-07", "capital": 0, "binance_sleeve_perps": {"BTC": 0.1, "ETH": -0.1}, "hype_sleeve": {"spot_HYPE": 0.33333, "perp_HYPE": -0.33333}}
+MIDS = {"HYPE": 50.0, "BTC": 100.0, "ETH": 10.0, "xyz:AAA": 103.0, "xyz:BBB": 97.0, "xyz:CCC": 100.2}
+
+
+def world():
+    idx = pd.date_range("2026-09-01", "2026-11-07", freq="D")
+    c = ["xyz:AAA", "xyz:BBB", "xyz:CCC"]
+    rng = np.random.default_rng(5)
+    P = pd.DataFrame(100.0 * np.exp(rng.normal(0, 0.01, (len(idx), 3)).cumsum(axis=0)), index=idx, columns=c)
+    return {"P": P, "Q": pd.DataFrame(5e7, index=idx, columns=c), "H4": pd.DataFrame(100.0, index=pd.date_range(idx[0], "2026-11-07 20:00", freq="4h"), columns=c), "growth": pd.Series({n: True for n in c})}
+
+
+class Setup:
+    def __init__(self, path, mids=None, rate=0.0):
+        self.path, self.mids, self.rate = path, dict(mids or MIDS), rate
+        self.targets = path / "targets.json"
+        self.targets.write_text(json.dumps(BASE), encoding="utf-8")
+
+    def go(self, now, **k):
+        v = s.FundedPaperVenue(self.path, lambda: self.mids, lambda: {c: self.rate for c in self.mids}, now)
+        k.setdefault("loader", lambda n: world())
+        return s.run(self.path, now, built=(v, hx.PaperSpot(self.path)), targets_path=self.targets, **k), v
+
+    def qty(self):
+        return json.loads((self.path / "paper_venue.json").read_text(encoding="utf-8"))["qty"]
+
+
+def test_each_book_gets_the_whole_of_capital_and_the_fade_comes_on_top():
+    t = s.stack_targets(BASE, {"xyz:AAA": -0.6, "BTC": 0.05})
+    assert t["binance_sleeve_perps"] == pytest.approx({"BTC": 0.25, "ETH": -0.2, "xyz:AAA": -0.6})
+    assert t["hype_sleeve"] == {"spot_HYPE": 1.0, "perp_HYPE": -1.0}
+
+
+def test_no_hedge_when_the_carry_rule_is_out():
+    t = s.stack_targets({**BASE, "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": 0.0}}, {})
+    assert t["hype_sleeve"]["spot_HYPE"] == 0.0
+
+
+def test_the_weekend_window():
+    assert s.weekend_of(SUN + 19 * HOUR) == (SUN, False, False)
+    assert s.weekend_of(SUN + 20 * HOUR) == (SUN, True, True)
+    assert s.weekend_of(SUN + 22 * HOUR) == (SUN, False, True)
+    assert s.weekend_of(MON + 3 * HOUR) == (SUN, False, True)
+    assert s.weekend_of(MON + 4 * HOUR) == (SUN, False, False)
+    assert s.weekend_of(pd.Timestamp("2026-11-11 12:00"))[1:] == (False, False)
+
+
+def test_a_full_book_is_built_with_the_hedge_equal_to_its_spot(tmp_path):
+    u = Setup(tmp_path)
+    r, v = u.go(pd.Timestamp("2026-11-07 09:00"))
+    assert r["status"] == "traded" and abs(r["hedge_gap"]) < 0.001
+    assert u.qty()["HYPE"] == pytest.approx(-10_000 / 50, rel=0.01) and hx.PaperSpot(tmp_path).holding() == pytest.approx(10_000 / 50, rel=0.01)
+    assert u.qty()["BTC"] * 100 / 10_000 == pytest.approx(0.2, rel=0.02)
+
+
+def test_the_fade_goes_on_at_its_hour_comes_off_at_its_hour_and_the_rest_stays(tmp_path):
+    u = Setup(tmp_path)
+    u.go(SUN + 1 * HOUR)
+    assert u.go(SUN + 19 * HOUR)[0]["status"] == "watched"
+    on, _ = u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    q = u.qty()
+    assert on["trigger"] == "fade" and q["xyz:AAA"] < 0 and q["xyz:BBB"] > 0 and "xyz:CCC" not in q       # up is shorted, down is bought, under 1 % is left alone
+    assert u.go(SUN + 23 * HOUR)[0]["status"] == "watched"                                                     # held, and not re-signalled
+    u.mids["xyz:AAA"] = 90.0
+    assert u.go(MON + 3 * HOUR)[0]["status"] == "watched" and u.qty()["xyz:AAA"] == q["xyz:AAA"]
+    off, _ = u.go(MON + 4 * HOUR + pd.Timedelta(minutes=6))
+    q2 = u.qty()
+    assert off["trigger"] == "fade" and not any(c.startswith("xyz:") for c in q2) and q2["HYPE"] < 0 and q2["BTC"] > 0
+
+
+def test_a_missed_entry_is_not_chased(tmp_path):
+    u = Setup(tmp_path)
+    u.go(pd.Timestamp("2026-11-07 09:00"))
+    r, _ = u.go(SUN + 22 * HOUR + pd.Timedelta(minutes=6))
+    assert not any(c.startswith("xyz:") for c in u.qty())
+
+
+def test_a_weekend_without_fridays_data_takes_no_fade_and_says_nothing_is_wrong(tmp_path):
+    u = Setup(tmp_path)
+    u.go(pd.Timestamp("2026-11-07 09:00"))
+
+    def old(n):
+        d = world()
+        d["H4"] = d["H4"][d["H4"].index < SUN - 28 * HOUR]
+        return d
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6), loader=old)
+    assert not any(c.startswith("xyz:") for c in u.qty())
+
+
+def test_funding_is_charged_to_longs_and_paid_to_shorts(tmp_path):
+    v = s.FundedPaperVenue(tmp_path, lambda: {"AAA": 100.0, "BBB": 100.0}, lambda: {"AAA": 0.001, "BBB": 0.001}, pd.Timestamp("2026-11-07 00:00"), equity=10_000.0)
+    v.account()
+    v.s["qty"], v.s["px"] = {"AAA": 10.0}, {"AAA": 100.0}
+    v.now = pd.Timestamp("2026-11-07 02:00")
+    assert v.account()[0] == pytest.approx(10_000 - 10 * 100 * 0.001 * 2)
+    v.s["qty"] = {"BBB": -10.0}
+    v.s["px"]["BBB"] = 100.0
+    v.now = pd.Timestamp("2026-11-07 03:00")
+    assert v.account()[0] == pytest.approx(10_000 - 2.0 + 1.0)
+
+
+def test_a_failed_rate_read_leaves_the_hours_owed_and_a_long_gap_is_capped(tmp_path):
+    import requests
+    fails = {"on": True}
+
+    def rates():
+        if fails["on"]:
+            raise requests.ConnectionError("down")
+        return {"AAA": 0.001}
+    v = s.FundedPaperVenue(tmp_path, lambda: {"AAA": 100.0}, rates, pd.Timestamp("2026-11-07 00:00"), equity=10_000.0)
+    v.account()
+    v.s["qty"], v.s["px"] = {"AAA": 10.0}, {"AAA": 100.0}
+    v.now = pd.Timestamp("2026-11-07 01:00")
+    assert v.account()[0] == pytest.approx(10_000.0)
+    fails["on"] = False
+    v.now = pd.Timestamp("2026-11-07 02:00")
+    assert v.account()[0] == pytest.approx(10_000 - 2.0)
+    v.now = pd.Timestamp("2026-11-12 02:00")
+    assert v.account()[0] == pytest.approx(10_000 - 2.0 - s.MAX_ACCRUE_H)
+
+
+def test_a_book_this_size_would_be_refused_by_hl_cores_limits_but_not_its_own(tmp_path):
+    assert s.LIMITS.max_coin > 1.0 and s.LIMITS.max_gross > 3.0 and hx.LIMITS.max_coin < 1.0
+    assert hx.MAX_DD == 0.10 and s.MAX_DD == 0.25
+
+
+def test_its_own_drawdown_limit_flattens_and_stays_flat_at_25_not_10(tmp_path, monkeypatch):
+    monkeypatch.setattr(hx, "CONFIRM_S", 0)
+    monkeypatch.setattr(hx.time, "sleep", lambda _: None)
+    u = Setup(tmp_path)
+    u.go(pd.Timestamp("2026-11-07 09:00"))
+    p = tmp_path / "paper_venue.json"
+
+    def lose(share):
+        j = json.loads(p.read_text(encoding="utf-8"))
+        j["equity"] -= share * 10_000
+        p.write_text(json.dumps(j), encoding="utf-8")
+    lose(0.05)
+    u.go(pd.Timestamp("2026-11-08 09:00"))
+    lose(0.07)
+    r, _ = u.go(pd.Timestamp("2026-11-09 09:00"))
+    assert "tripped" not in hx._load(tmp_path / "risk.json")                                                   # past hl_core's 10 %, and within this book's
+    lose(0.15)
+    r, _ = u.go(pd.Timestamp("2026-11-10 09:00"))
+    assert hx._load(tmp_path / "risk.json").get("tripped") and u.qty() == {} and hx.PaperSpot(tmp_path).holding() == pytest.approx(0.0, abs=1e-6)
+    assert u.go(pd.Timestamp("2026-11-12 09:00"))[1].account()[1] == {}
+
+
+def test_a_flatten_needs_no_targets_file_and_a_damaged_file_holds_otherwise(tmp_path, monkeypatch):
+    monkeypatch.setattr(hx.time, "sleep", lambda _: None)
+    u = Setup(tmp_path)
+    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.targets.write_text("{ damaged", encoding="utf-8")
+    assert u.go(pd.Timestamp("2026-11-08 12:00"))[0]["status"] == "no_targets"
+    (tmp_path / "FLATTEN").write_text("x")
+    r, _ = u.go(pd.Timestamp("2026-11-08 13:00"))
+    assert r["status"] == "flattened" and u.qty() == {}
+
+
+def test_a_limit_pass_does_not_touch_a_weekend_position_or_trade_on_schedule(tmp_path):
+    u = Setup(tmp_path)
+    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    q = u.qty()
+    assert u.go(MON + 4 * HOUR + pd.Timedelta(minutes=1), limits_only=True)[0]["status"] == "watched"
+    assert u.qty() == q
+
+
+def test_a_large_hype_move_on_a_limit_pass_resizes_the_hedge_and_keeps_the_weekend_position(tmp_path):
+    u = Setup(tmp_path)
+    u.go(SUN + 1 * HOUR)
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    q = u.qty()
+    u.mids["HYPE"] = 70.0                                                               # 40 % from its reference
+    r, _ = u.go(SUN + 21 * HOUR, limits_only=True)
+    after = u.qty()
+    assert r["trigger"].startswith(hx.MOVE_PREFIX) and after["HYPE"] != q["HYPE"]
+    assert after["xyz:AAA"] == pytest.approx(q["xyz:AAA"], rel=0.05) and after["xyz:BBB"] == pytest.approx(q["xyz:BBB"], rel=0.05)
+
+
+def test_there_is_no_way_to_anything_but_paper():
+    src = Path("apex/live/stack_exec.py").read_text(encoding="utf-8")
+    assert "HyperliquidTestnetVenue" not in src and "HL_TESTNET" not in src and "testnet: bool" not in src
+
+
+def test_margin_use_counts_every_leg_against_what_the_hype_can_back():
+    t = {"binance_sleeve_perps": {"BTC": 0.5, "ETH": -0.5, "xyz:AAA": -1.0}, "hype_sleeve": {"spot_HYPE": 1.0, "perp_HYPE": -1.0}}
+    assert s.margin_use(t) == pytest.approx((2.0 / 5 + 1 / 10) / 0.65)
+    assert s.margin_use({"binance_sleeve_perps": {}, "hype_sleeve": {"spot_HYPE": 0.0}}) == 0.0
+    assert s.margin_use({"binance_sleeve_perps": {"BTC": 1.0}, "hype_sleeve": {"spot_HYPE": 0.0}}) == float("inf")
+
+
+def test_all_mids_survive_losing_the_builder_prices():
+    import requests
+
+    class R:
+        def __init__(self, j):
+            self.j = j
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.j
+
+    def post(url, json, timeout):
+        if json.get("dex"):
+            raise requests.ConnectionError("down")
+        return R({"BTC": "100", "@1": "5"})
+    assert s.all_mids(post) == {"BTC": 100.0}
+    assert s.all_mids(lambda url, json, timeout: R({"xyz:AAA": "3"} if json.get("dex") else {"BTC": "100"})) == {"BTC": 100.0, "xyz:AAA": 3.0}
+
+
+def test_the_live_legs_match_the_backtests_on_the_same_prices():
+    d = world()
+    prices = pd.Series({"xyz:AAA": 103.0, "xyz:BBB": 97.0, "xyz:CCC": 100.2})
+    d["H4"].loc[SUN + 16 * HOUR] = prices
+    pd.testing.assert_frame_equal(x.fade_legs(d, SUN), x.fade_from_prices(d, SUN, prices))
+
+
+def test_the_stacked_return_adds_up():
+    days = pd.date_range("2026-11-07", periods=3, freq="D")
+    r = x.stack_return(pd.Series(0.001, index=days), pd.Series([0.01], index=[days[1]]))
+    daily = x.STACK_RESERVE * 0.05 / 365
+    assert r.tolist() == pytest.approx([0.002 - daily, 0.012 - daily, 0.002 - daily])
+
+
+def test_full_stack_fails_at_its_own_limit_and_not_at_ten():
+    fall = pd.Series([-0.12] + [0.001] * 6, index=pd.date_range(z.START, periods=7, freq="D"))
+    assert z.verdict("full_stack", fall, z.START + pd.Timedelta(days=10))["verdict"] == "COLLECTING"
+    assert z.verdict("multi_fade_100", fall, z.START + pd.Timedelta(days=10))["verdict"] == "FAILED"
+    deeper = pd.Series([-0.26] + [0.001] * 6, index=pd.date_range(z.START, periods=7, freq="D"))
+    assert z.verdict("full_stack", deeper, z.START + pd.Timedelta(days=10))["verdict"] == "FAILED"
+
+
+def test_status_shows_the_runner_and_alerts_on_margin(tmp_path):
+    sh, ex = tmp_path / "shadow", tmp_path / "x"
+    sh.mkdir()
+    (ex / "stack").mkdir(parents=True)
+    (sh / "summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "start": "2026-11-05"}), encoding="utf-8")
+    now = pd.Timestamp("2026-11-10 01:00")
+
+    def write(use):
+        (ex / "stack" / "last_run.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "last_traded": "2026-11-10T00:00:00", "status": "traded", "hedge_gap": 0.0, "margin_use": use, "fade_legs": 3, "funding_paid": -1.5}), encoding="utf-8")
+        return hs.check(now=now, shadow=sh, exec_dir=ex, tape=tmp_path / "t", commit_gb=30.0)
+    lines, bad = write(0.7)
+    assert any("Runner stack" in l for l in lines) and any("3 weekend legs" in l for l in lines) and not any("margin" in b for b in bad)
+    assert any("margin" in b for b in write(1.2)[1])
+
+
+def test_ticks_run_it_with_limits_first_and_orders_after_scoring():
+    t = Path("scripts/hl_tick.py").read_text(encoding="utf-8")
+    assert t.index('"hl_limits": hl_limits') < t.index('"stack_limits": stack_limits') < t.index('"hl_books": hl_books') < t.index('"stack": stack')
+    f = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
+    assert f.index('isolated("stack_limits"') < f.index('isolated("hl_books"') < f.index('isolated("stack", stack)')

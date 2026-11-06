@@ -4,6 +4,7 @@ python -m apex.hl_xyz download                       4-hour and daily candles an
 python -m apex.hl_xyz run                            clusters 62 to 65, development only
 python -m apex.hl_xyz run --open-holdout NAME        opens the locked months, once, for a test that passed development
 python -m apex.hl_xyz combo                           cluster 67, weekend_fade beside pm_core
+python -m apex.hl_xyz stack                           cluster 69, the three best at full size at once
 python -m apex.hl_xyz costs [--sunday YYYY-MM-DD]    weekend_fade's real cost from the tape, against what it assumes
 """
 from __future__ import annotations
@@ -35,6 +36,8 @@ INDICES = ("xyz:XYZ100", "xyz:SP500")
 NIGHT_LOCAL = ("xyz:SKHX", "xyz:SMSN", "xyz:HYUNDAI", "xyz:MINIMAX", "xyz:ZHIPU", "xyz:SHEIN", "xyz:GIGADEV", "xyz:CXMT", "xyz:UNITREE", "xyz:CAMBRICON",
                "xyz:CATL", "xyz:AMEC", "xyz:INNOLIGHT", "xyz:YMTC", "xyz:RELIANCE", "xyz:JIO", "xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")      # single stocks on Asian exchanges. Delisted ones count where history exists
 NIGHT_LATE_CLOSE = ("xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")     # Japan's night session runs to 15:00 UTC, so its closed hours start later
+STACK_RESERVE = 0.25                   # cluster 69: cash borrowed against the HYPE to back the fade's margin, charged every day
+STACK_LIQ_UNITS = 1.25                 # that borrowing brings the hedge's liquidation level closer, as if it held this many units
 CORE_SHARE = 0.75                      # cluster 67: pm_core's share of capital. The rest backs the fade's margin and earns nothing
 FADE_LEVELS = (("multi_fade_25", 0.25), ("multi_fade_50", 0.50), ("multi_fade_100", 1.00))     # each weekend's total position as a share of all capital
 GAP_ENTER, GAP_LEAVE, GAP_PAIRS, GAP_CAPITAL = 0.15, 0.05, 5, 1.5
@@ -202,12 +205,18 @@ def night_fade(d: Dict[str, object], stale_info: bool = False, cost_mult: float 
 
 
 def fade_legs(d: Dict[str, object], s: pd.Timestamp) -> pd.DataFrame:
-    """One weekend's positions as weekend_fade takes them: side, share of the book and assumed slippage. For the cost check."""
+    """One weekend's positions as weekend_fade took them, from the bar at entry. For the cost check."""
+    return fade_from_prices(d, s, d["H4"].loc[s + 16 * HOUR])
+
+
+def fade_from_prices(d: Dict[str, object], s: pd.Timestamp, prices: pd.Series) -> pd.DataFrame:
+    """Side, share of the book and assumed slippage. The move runs from Friday's reference to these prices, which may be live ones."""
     C = d["H4"][[c for c in d["H4"].columns if c.startswith("xyz:")]]
     med, vol = median_usd(d["Q"]), np.log(d["P"]).diff().rolling(30, min_periods=10).std()
-    fri, ref, entry = s - pd.Timedelta(days=2), s - 28 * HOUR, s + 16 * HOUR
-    move = np.log(C.loc[entry] / C.loc[ref])
-    go = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & C.loc[entry].notna() & move.abs().ge(FADE_MIN_MOVE)
+    fri, ref = s - pd.Timedelta(days=2), s - 28 * HOUR
+    now_px = prices.reindex(C.columns).astype(float)
+    move = np.log(now_px / C.loc[ref])
+    go = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & now_px.notna() & move.abs().ge(FADE_MIN_MOVE)
     names = go[go].index
     w = 1 / vol.loc[fri, names]
     return pd.DataFrame({"side": -np.sign(move[names]), "w": w / w.sum(), "slip": slip_bp(med).loc[fri, names]})
@@ -313,6 +322,11 @@ def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.
 def combine(core: pd.Series, fade: pd.Series, exposure: float) -> pd.Series:
     """Cluster 67, on the days pm_core has a return. A weekend with no fade is simply a day of the core at its share."""
     return CORE_SHARE * core + exposure * fade.reindex(core.index).fillna(0.0)
+
+
+def stack_return(core: pd.Series, fade: pd.Series, reserve_rate: float = 0.05) -> pd.Series:
+    """Cluster 69. pm_core is half carry book and half hedge, so twice it holds each at full size, and the fade comes on top, less interest on its margin."""
+    return 2.0 * core + fade.reindex(core.index).fillna(0.0) - STACK_RESERVE * reserve_rate / 365
 
 
 def carry(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, flip: bool = False) -> Tuple[pd.Series, int]:
@@ -495,9 +509,41 @@ def run_combo() -> None:
         show("  no fade edge at all", combine(core, (fade - fade.where(fade != 0).mean()).where(fade != 0, 0.0), e))
 
 
+def run_stack() -> None:
+    """Cluster 69. Every date has been seen, so only a forward run can confirm it."""
+    from .hl_multi import HOLD_END
+    from .hl_pm import liq_rise, pm_hype
+    from .hl_search2 import load_pairs
+    from .hl_search3 import binance_carry_record
+    bc, nb = binance_carry_record()
+    pair = load_pairs(quiet=True)["HYPE"]
+    h, nh, c = pm_hype(pair, 1.0, rise=liq_rise(STACK_LIQ_UNITS))
+    d = load()
+    fade, nf = weekend_fade(d)
+    first = fade[fade != 0].index[0]
+    core = (0.5 * bc + 0.5 * h).dropna()[first:HOLD_END]
+    r = stack_return(core, fade)
+
+    def show(label: str, x_: pd.Series) -> None:
+        eq = (1 + x_).cumprod()
+        print(f"{label:34s} total {eq.iloc[-1] - 1:+8.2%}  annual {eq.iloc[-1] ** (365 / len(x_)) - 1:+8.2%}  Sharpe {sharpe(x_, 365):5.2f}  max DD {(1 - eq / eq.cummax()).max():6.2%}  worst day {x_.min():+7.2%}", flush=True)
+
+    print(f"{core.index[0].date()} to {core.index[-1].date()}. Hedge liquidation level +{liq_rise(STACK_LIQ_UNITS):.0%}, liquidations {c['liquidations']}", flush=True)
+    show("pm_core alone", core)
+    show("full_stack", r)
+    _show("  gates", report(r, nb + nh + nf))
+    mean = fade.where(fade != 0).mean()
+    show("  fade at double cost", stack_return(core, weekend_fade(d, cost_mult=2.0)[0]))
+    show("  half the fade's edge", stack_return(core, (fade - mean / 2).where(fade != 0, 0.0)))
+    show("  no fade edge", stack_return(core, (fade - mean).where(fade != 0, 0.0)))
+    show("  HYPE funding halved", stack_return((0.5 * bc + 0.5 * pm_hype(pair, 1.0, fund_mult=0.5, rise=liq_rise(STACK_LIQ_UNITS))[0]).dropna()[first:HOLD_END], fade))
+    show("  carry book's edge gone", stack_return((0.5 * (bc - bc.mean()) + 0.5 * h).dropna()[first:HOLD_END], fade))
+    show("  all three edges halved", stack_return((0.5 * (bc - bc.mean() / 2) + 0.5 * pm_hype(pair, 1.0, fund_mult=0.5, rise=liq_rise(STACK_LIQ_UNITS))[0]).dropna()[first:HOLD_END], (fade - mean / 2).where(fade != 0, 0.0)))
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("what", choices=["download", "run", "costs", "combo"])
+    a.add_argument("what", choices=["download", "run", "costs", "combo", "stack"])
     a.add_argument("--open-holdout")
     a.add_argument("--sunday")
     x = a.parse_args()
@@ -507,4 +553,6 @@ if __name__ == "__main__":
         sys.exit(report_costs(x.sunday))
     if x.what == "combo":
         sys.exit(run_combo())
+    if x.what == "stack":
+        sys.exit(run_stack())
     run(x.open_holdout)

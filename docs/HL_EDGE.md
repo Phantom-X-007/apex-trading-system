@@ -748,6 +748,20 @@ The stale version's 3.24 beside -0.01 for the same nights is not a lead. Two nea
 
 The test was chosen as a check on the mechanism behind `weekend_fade`, and it did not support it on weeknights in these markets. That lowers the confidence owed to `weekend_fade`, though it does not settle it: this was a small related group with a large idiosyncratic spread and one short period, while weekends have longer closures, thinner books and many more markets. The result stands as written above, with this beside it. `night_fade` keeps its paper record under the registered rule. No further variants of a closed-session fade will be run on these dates, as more of them would only produce a lucky one.
 
+### Cluster 69: `full_stack`, the three best at full size at once (registered 2026-11-06, before running)
+
+The owner wants the books' returns to add, and accepts more exposure to get that. They only add if each holds its full size on the same capital, so this book does that: the HYPE hedge at `L` 1, `binance_carry` at 10 % volatility on the whole of capital, and `weekend_fade` at one times capital. It is twice `pm_core` plus the fade, less 5 % a year on a quarter of capital borrowed against the HYPE to back the fade's margin. The hedge's liquidation level is taken as if at `L` 1.25. There is no throttle, as a throttle would stop them adding. Firm-wide trial count goes to 67.
+
+Reported from `weekend_fade`'s first trade to 2026-09-30, with the gates, against `pm_core` alone, and with the fade at double cost, the fade's edge halved and gone, HYPE funding halved, the carry book's edge gone, and all three halved. Every date has been seen, so only a forward run can confirm it. Scored from 2026-11-07 at a verdict of 26 weeks. CANDIDATE needs a net gain, Sharpe above 0.5 and a higher Sharpe than `pm_core_10` alone. FAILED otherwise, or at any time on a 25 % drawdown, not 10 %, since this book is meant to carry more.
+
+**A paper runner, `apex/live/stack_exec.py`, sends this book's orders to a paper venue from the same hourly tick.** It has no testnet or mainnet path. It uses real prices and charges funding at each market's current rate, unlike `hl_core`'s paper runner, whose results leave funding out and show only that its orders work. Limits: flat at a 25 % drawdown or an 8 % day, until cleared by hand. The fade goes on in the first tick from Sunday 20:00 UTC, is not chased after 22:00, and comes off at the first tick from Monday 04:00. Its fills are at a flat cost, so its record shows that the book can be run, while the scored record is the evidence.
+
+What this cannot show:
+
+- Whether one account can really hold it. By our reading of the docs the HYPE could back the perps, but `xyz` markets margin apart from portfolio margin and need real cash. Whether borrowed USDC can be moved there is unknown. A testnet account has to show this.
+- Whether size is available: the fade's limit applies to the whole account, tens of thousands of dollars.
+- **What a venue failure costs, which no backtest here contains.** At one times capital in spot HYPE, a 50 % fall in HYPE with the short's gain out of reach is a 50 % loss, and the fade and carry positions would be stuck on the same venue. Stacking does not create this risk, but it stops any of the capital being elsewhere.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.

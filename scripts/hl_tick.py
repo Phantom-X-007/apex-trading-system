@@ -44,6 +44,11 @@ def limited(code: str, limit_s: float = SCORING_LIMIT_S) -> str:
     return r.stdout.strip()
 
 
+def stack_limits():
+    from apex.live import stack_exec
+    return stack_exec.hourly(limits_only=True)
+
+
 def hl_books():
     from apex.fund import hl_shadow
     if not hl_shadow.due():
@@ -54,6 +59,11 @@ def hl_books():
 def hl_core_exec():
     from apex.live import hl_core_exec as hx
     return hx.hourly()
+
+
+def stack():
+    from apex.live import stack_exec
+    return stack_exec.hourly()
 
 
 def hl_xyz():
@@ -68,7 +78,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "hl_xyz": hl_xyz, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "hl_xyz": hl_xyz, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

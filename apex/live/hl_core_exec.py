@@ -129,8 +129,9 @@ def perp_targets(t: dict, spot_held_frac: float) -> Dict[str, float]:
     return out
 
 
-def check_halt(equity: float, st: dict, day: str) -> Optional[str]:
-    """Updates peak and day start in st. The reason to flatten, if any. Once tripped it stays tripped until cleared by hand."""
+def check_halt(equity: float, st: dict, day: str, max_dd: Optional[float] = None, max_day: Optional[float] = None) -> Optional[str]:
+    """Updates peak and day start in st. The reason to flatten, if any. Once tripped it stays tripped until cleared by hand. Another book may set its own limits."""
+    max_dd, max_day = MAX_DD if max_dd is None else max_dd, MAX_DAY_LOSS if max_day is None else max_day
     if st.get("tripped"):
         return st["tripped"]
     st["peak"] = max(float(st.get("peak", equity)), equity)
@@ -138,7 +139,7 @@ def check_halt(equity: float, st: dict, day: str) -> Optional[str]:
         st["day"], st["day_start"] = day, equity
     dd = 1 - equity / st["peak"]
     day_loss = 1 - equity / float(st["day_start"])
-    why = f"drawdown {dd:.1%}" if dd >= MAX_DD else (f"day loss {day_loss:.1%}" if day_loss >= MAX_DAY_LOSS else None)
+    why = f"drawdown {dd:.1%}" if dd >= max_dd else (f"day loss {day_loss:.1%}" if day_loss >= max_day else None)
     if why:
         st["tripped"] = why
     return why
@@ -148,17 +149,17 @@ def _equity(venue: Venue, spot, px: float) -> float:
     return venue.account()[0] + spot.net_value(px)
 
 
-def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Callable = time.sleep) -> Optional[str]:
+def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Callable = time.sleep, max_dd: Optional[float] = None, max_day: Optional[float] = None) -> Optional[str]:
     """check_halt, with a fresh read before a new trip. A real loss is still there 20 seconds later, a bad print usually is not."""
     trial = dict(st)
-    why = check_halt(_equity(venue, spot, px), trial, day)
+    why = check_halt(_equity(venue, spot, px), trial, day, max_dd, max_day)
     if why and not st.get("tripped"):
         pause(CONFIRM_S)
         again = venue.mids().get(HEDGE_COIN)
         if not again:                                       # no second price: the first reading stands, as flat is the safe side
             st.update(trial)
             return why
-        why = check_halt(_equity(venue, spot, again), st, day)
+        why = check_halt(_equity(venue, spot, again), st, day, max_dd, max_day)
         return why
     st.update(trial)
     return why
@@ -191,9 +192,10 @@ def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
     return out
 
 
-def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False, tag: str = "") -> dict:
+def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False, tag: str = "", limits: Optional[RiskLimits] = None, max_dd: Optional[float] = None, max_day: Optional[float] = None, max_order_frac: float = 0.5) -> dict:
     """resize: HYPE has moved far enough to matter for the short's margin. Stale targets must not block taking that risk down.
     tag keeps a limit pass's order ids apart from the scheduled pass later in the same hour, which the venue would refuse as repeats."""
+    limits = limits or LIMITS
     state.mkdir(parents=True, exist_ok=True)
     cycle_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}{tag}"
     mids = venue.mids()
@@ -203,11 +205,11 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     perp_equity, pos = venue.account()
     equity = perp_equity + spot.net_value(px)
     st = _load(state / "risk.json")
-    why = confirmed_halt(venue, spot, px, st, str(now.date()))
+    why = confirmed_halt(venue, spot, px, st, str(now.date()), max_dd=max_dd, max_day=max_day)
     _save(state / "risk.json", st)
     if (state / "FLATTEN").exists():
         why = "operator flatten"
-    ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL)
+    ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL, max_order_frac=max_order_frac)
     rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
 
     hedge_only = False
@@ -221,7 +223,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             missing = wanted_frac * equity / px - have
             age = data_age_hours(targets["as_of"], now)
             paused = (state / "HALT").exists()
-            if not paused and age <= LIMITS.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
+            if not paused and age <= limits.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
                 affordable = spot.free_cash() / (px * 1.01)         # room for the fee and a move while it fills
                 if affordable < missing:
                     rec["notes"].append(f"spot wallet short of cash: wanted {missing:.4f} HYPE, can afford {affordable:.4f}. Move USDC from the perp wallet")
@@ -233,9 +235,9 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
                         rec["notes"].append("spot buy failed: the short stays at the spot actually held")
             current = {c: q * mids.get(c, 0.0) / equity for c, q in pos.items()} if equity > 0 else {}
             tgt = perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0)
-            d = review(tgt, current, equity, age, cycle_id=cycle_id, limits=LIMITS, paused=paused)
-            if resize and not d.approved and not paused and age > LIMITS.max_data_age_h and abs(tgt[HEDGE_COIN]) < abs(current.get(HEDGE_COIN, 0.0)):
-                d = review({**current, HEDGE_COIN: tgt[HEDGE_COIN]}, current, equity, 0.0, cycle_id=cycle_id, limits=LIMITS)    # the hedge's weights do not age, and this only cuts risk
+            d = review(tgt, current, equity, age, cycle_id=cycle_id, limits=limits, paused=paused)
+            if resize and not d.approved and not paused and age > limits.max_data_age_h and abs(tgt[HEDGE_COIN]) < abs(current.get(HEDGE_COIN, 0.0)):
+                d = review({**current, HEDGE_COIN: tgt[HEDGE_COIN]}, current, equity, 0.0, cycle_id=cycle_id, limits=limits)    # the hedge's weights do not age, and this only cuts risk
                 hedge_only = d.approved
                 rec["notes"].append("targets are stale: cut the hedge after the move and left the sleeve alone")
 
@@ -268,7 +270,7 @@ def build(testnet: bool, state: Path) -> Tuple[Venue, object]:
     return PaperVenue(state, mainnet_mids, equity=PAPER_EQUITY), PaperSpot(state)
 
 
-def watch(venue: Venue, spot, state: Path, now: pd.Timestamp) -> Tuple[Optional[str], float]:
+def watch(venue: Venue, spot, state: Path, now: pd.Timestamp, max_dd: Optional[float] = None, max_day: Optional[float] = None) -> Tuple[Optional[str], float]:
     """The hourly look. A reason to run a cycle now, if any, and HYPE's price. Limits are checked here too, or a fall between daily cycles goes unseen."""
     px = venue.mids().get(HEDGE_COIN)
     if not px:
@@ -277,7 +279,7 @@ def watch(venue: Venue, spot, state: Path, now: pd.Timestamp) -> Tuple[Optional[
     st = _load(state / "risk.json")
     if not st and not pos and not spot.holding():
         return None, px                                     # nothing held and never run: the schedule decides
-    why = confirmed_halt(venue, spot, px, st, str(now.date()))
+    why = confirmed_halt(venue, spot, px, st, str(now.date()), max_dd=max_dd, max_day=max_day)
     _save(state / "risk.json", st)
     if (why or (state / "FLATTEN").exists()) and (pos or spot.holding() > 0):
         return why or "operator flatten", px

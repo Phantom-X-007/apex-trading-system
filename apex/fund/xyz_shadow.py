@@ -28,7 +28,8 @@ TAPE = Path("data/hl/tape")
 COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside the record is the first
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+DD_LIMIT = {"full_stack": 0.25}        # this book is registered to take more risk, so it has its own limit
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -101,7 +102,7 @@ def verdict(name: str, daily: pd.Series, now: pd.Timestamp, held: Optional[pd.Se
     eq = (1 + daily).cumprod()
     dd, total = float((1 - eq / eq.cummax().clip(lower=1.0)).max()), float(eq.iloc[-1] - 1)
     v = "COLLECTING"
-    if dd >= MAX_DD:
+    if dd >= DD_LIMIT.get(name, MAX_DD):
         v = "FAILED"
     elif weeks >= WEEKS[name]:
         sr = sharpe(daily, 365)
@@ -183,6 +184,8 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         for name, exposure in x.FADE_LEVELS:
             kept = append_days(state / f"{name}_daily.parquet", x.combine(core, pd.read_parquet(state / "weekend_fade_daily.parquet")["net"], exposure))
             out[name] = verdict(name, kept, now, core, start)
+        fade_days = pd.read_parquet(state / "weekend_fade_daily.parquet")["net"]
+        out["full_stack"] = verdict("full_stack", append_days(state / "full_stack_daily.parquet", x.stack_return(core, fade_days)), now, core, start)
     tmp = state / "xyz_summary.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, indent=1))
