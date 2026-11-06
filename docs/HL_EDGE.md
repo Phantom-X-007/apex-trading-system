@@ -456,6 +456,22 @@ Firm-wide trial count becomes 56 when this runs, not before.
 - Controls: 50 wallets at random from those with 50+ fills, and the signal one hour late.
 - When: at 90 days of tape or more. The last 30 days are locked until development passes at Sharpe above 1 net, with positive one-hour-late Sharpe, and a beat over the random wallets at t of 2 or more. At least three months of unseen tape then has to confirm it before any capital is discussed.
 
+### Capacity: first measurement, 2026-11-06
+
+`python -m apex.hl_capacity`, on about one day of tape, with `hl_core`'s targets as of 2026-11-05. Measurement only: no rule changed and no trial was added. Slippage per side, weighted by position, for building every position in one sweep, against the backtest's assumption on the same weights. Taker fees are on top in both columns.
+
+| Equity | Cost bp | 95th pct bp | Assumed bp | Share measurable | Blocked by |
+|---|---|---|---|---|---|
+| $10k | 0.65 | 2.40 | 3.03 | 99 % | only APT, not yet on tape |
+| $100k | 1.47 | 3.66 | 3.03 | 99 % | only APT |
+| $250k | 2.18 | 4.53 | 3.03 | 99 % | only APT |
+| $500k | 3.13 | 6.16 | 3.53 | 67 % | APT. HYPE perp too thin for the recorded 20 levels |
+| $1m | 4.26 | 7.68 | 4.87 | 36 % | HYPE perp and spot too thin. MET, W over 1 % of daily volume |
+
+Read: the ceiling is the HYPE hedge rather than the sleeve, and it sits between $250k and $500k for a one-sweep build. The report still prints "not established" until APT has tape. This is one day, resting depth only, and the worst case for a build. Splitting orders over time could lift it, which needs refill rates the tape can measure later. It says nothing about what size does to funding, and a carry book's return comes from funding. It is not grounds to lower the costs in any test.
+
+Recorder faults found on the way: it chose its coins once at startup, so a coin entering the book had no tape (APT). It now looks hourly and adds coins to the live connection, checked on the real feed. It logged nothing under pythonw, so a restart on 2026-11-05 at 14:18 UTC has no known cause. It lost under 20 seconds of tape, and `logs/hl_recorder.log` now records the reason for any death it survives long enough to write down.
+
 ### Tape checks, 2026-11-05
 
 - A trade's side is the aggressor: buys printed above the mid 91.5 % of the time, sells 8.1 %. The maker test's queue logic holds.
