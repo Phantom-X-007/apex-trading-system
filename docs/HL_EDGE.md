@@ -470,6 +470,15 @@ Firm-wide trial count becomes 56 when this runs, not before.
 
 Read: the ceiling is the HYPE hedge rather than the sleeve, and it sits between $250k and $500k for a one-sweep build. The report still prints "not established" until APT has tape. This is one day, resting depth only, and the worst case for a build. Splitting orders over time could lift it, which needs refill rates the tape can measure later. It says nothing about what size does to funding, and a carry book's return comes from funding. It is not grounds to lower the costs in any test.
 
+Can splitting orders lift the ceiling? `python -m apex.hl_refill`, same tape. An event is 10 seconds of one-sided flow of at least half that side's usual depth within 10 bp, compared with quiet intervals. Lags count from the end of the interval. The tape samples depth every 10 seconds, so 10 s is the fastest this can see.
+
+| Market | Events | Usual depth | Median burst | Depth vs quiet at 10 s / 60 s / 300 s | Price move held, bp at 10 s / 60 s / 300 s |
+|---|---|---|---|---|---|
+| HYPE perp | 379 | $121k | $110k | 101 % / 94 % / 95 % | 2.9 / 2.6 / 2.7 |
+| HYPE spot | 87 | $155k | $144k | 103 % / 97 % / 103 % | 4.6 / 3.4 / 8.4 |
+
+Read: depth comes back within about 10 seconds, but the price does not, so splitting removes the limit on what can be filled and not the cost of moving the market. A burst the size of the $500k book's hedge moves HYPE by about 3 to 5 bp and it stays. The hedge's two legs each pay that. On this evidence, the ceiling above $250k is set by cost rather than by depth, and no higher figure is claimed. This is other traders' flow on one day, and flow that follows news moves prices further than the same size alone, so it may overstate the effect. Our own orders would be the real test, and the testnet's book is too different to give it.
+
 Recorder faults found on the way: it chose its coins once at startup, so a coin entering the book had no tape (APT). It now looks hourly and adds coins to the live connection, checked on the real feed. It logged nothing under pythonw, so a restart on 2026-11-05 at 14:18 UTC has no known cause. It lost under 20 seconds of tape, and `logs/hl_recorder.log` now records the reason for any death it survives long enough to write down.
 
 ### Tape checks, 2026-11-05
