@@ -15,7 +15,7 @@ Any small Linux server with Docker: 2 CPUs, 4 GB of memory, 80 GB of disk. The t
 
 ## Set it up
 
-The repo has no remote at the time of writing, so send the code as a bundle. From the PC:
+The repo is private on GitHub, so cloning there would put a GitHub login on the server. A bundle avoids that. From the PC, on the branch to run:
 
 ```
 git bundle create apex.bundle HEAD
