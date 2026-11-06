@@ -220,7 +220,7 @@ def rotation_positions(score: pd.DataFrame, elig: pd.DataFrame, enter: float = R
     return pos
 
 
-def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.Series, leg_bp: float, liq_loss: float = LIQ_LOSS, one_day: bool = False) -> Tuple[pd.Series, int, int]:
+def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.Series, leg_bp: float, liq_loss: float = LIQ_LOSS, one_day: bool = False, liq_rise: float = LIQ_RISE) -> Tuple[pd.Series, int, int]:
     """Fraction of capital charged per day for keeping the short's margin. See 'Margin model' in docs/HL_EDGE.md.
     `held` is the capital weight carried through each day. Returns the charges, resizes and liquidations.
     one_day: liquidate only on a 45 % rise from the prior close. Added after the registered result, as a move through +25 % would already have been resized."""
@@ -237,7 +237,7 @@ def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.S
             h = c if np.isnan(h) else h
             l = c if np.isnan(l) else l
             trigger = prev if one_day and not np.isnan(prev) else ref
-            if h >= trigger * (1 + LIQ_RISE):
+            if h >= trigger * (1 + liq_rise):
                 out[t] += w * (liq_loss + leg)
                 liqs += 1
                 ref = c

@@ -533,6 +533,19 @@ Runs only if cluster 59 survives. Half of capital in `hype_carry`. In the active
 
 Development: Sharpe 0.65, CAGR 7.4 %, vol 12.2 %, DD 14.4 %, one day late 0.34, double cost 0.59, by year 2022 -1.27, 2023 1.14, 2024 1.00, worst day -3.78 %. The control, always holding the same coins: Sharpe 0.66, CAGR 10.7 %, DD 23.4 %, 2022 -1.55, 2023 1.54, 2024 1.54. It misses the 0.75 bar and does not beat holding, so the signal lowers risk and return about equally, with no gain on risk. The holdout stays locked. Cluster 60 was conditional and does not run, so the firm-wide trial count is 58, not the 59 written above.
 
+### Cluster 61: `hype_carry` financed under portfolio margin (registered 2026-11-06, before running)
+
+Every test so far holds 1.5 of capital per unit of hedged HYPE, as a standalone short needs its own margin. Hyperliquid's own documentation now describes portfolio margin: "Spot and perp pnl offset each other, protecting against liquidation on the perp position", HYPE counts as collateral at 65 % loan to value, and borrowing is priced at `0.05 + 4.75 * max(0, utilization - 0.8)`. Read from the public API on 2026-11-06: USDC borrow 5.0 %, supply 3.28 %, utilization 73 %, HYPE funding at its 10.95 % floor.
+
+**This is the same edge at a lower capital charge. It is not a new signal.** Firm-wide trial count goes to 59. Same entry and exit rule, costs and dates as `hl_core`, 2024-12-12 to 2026-09-30. `apex/hl_pm.py`.
+
+- Units of hedged HYPE per unit of capital, `L`: 1.0, needing no borrowing, then 1.5 and 2.0, borrowing `L - 1` at 5 % a year while in the trade. Out of the trade, capital earns zero, as in every other test.
+- The 25 % resize rule stays and is charged on the larger size, though portfolio margin may not need it: the documentation's example must reduce by a +100 % move on BTC, at a lower LTV than HYPE. A liquidation is charged at 5 % if a day's high passes the level from the published formula, `(1 - b) / 0.26625` over the last reference, where `b = (L - 1) / L`: +276 % at `L` 1, +150 % at 1.5, +88 % at 2. That reading of the formula is mine and is unconfirmed, as the page does not define how unrealized perp profit enters the balance.
+- Stress, reported for each: borrow at 10 %, and funding cut by half.
+- The book: half `binance_carry` at 10 % vol and half this sleeve, as `hl_core`. `hl_multi` at 10 % with `L` 1 is reported beside it.
+
+Only `L` 1 can replace `hl_core`, as it borrows nothing, and only if it passes every gate with a DSR above `hl_core`'s at 59 trials. `L` 1.5 and 2 are paper only if positive under both stresses. None of this can be real before portfolio margin is seen working on an actual account: it needs over $10k of account value, the two documentation pages disagree on the upper limit ($5M and $25M), and they warn that it falls back to ordinary margin when caps are hit and that "users should not expect a deterministic liquidation sequence". Portfolio margin has run for a few months, while the record assumes it for two years. HYPE supplied as collateral earns nothing today (0 % supply rate) and would forgo staking at about 2.37 % if it cannot be both.
+
 ### Capacity: first measurement, 2026-11-06
 
 `python -m apex.hl_capacity`, on about one day of tape, with `hl_core`'s targets as of 2026-11-05. Measurement only: no rule changed and no trial was added. Slippage per side, weighted by position, for building every position in one sweep, against the backtest's assumption on the same weights. Taker fees are on top in both columns.
