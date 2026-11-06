@@ -835,6 +835,18 @@ The owner asked what edge cases were not covered. Measured on the record, so tha
 
 Pods are cut as they lose, so a broken strategy cannot take the book down with it. Here `full_stack` is run with `pm_core`'s doubled stream multiplied by max(0, 1 - drawdown / 10 %) and the fade's by max(0, 1 - drawdown / 15 %), each from its own peak through the prior day. A sleeve's paper record carries on while it is cut, so it can return. Firm-wide trial count goes to 72. The limits are set from each sleeve's record: about twice its seen drawdown, 5.1 % and 4.1 %, with room for the fade's thin evidence, so these dates were seen in setting them, and only a forward run can confirm it. Cluster 35's pod rule helped on crypto and hurt on macro, so a better result is not assumed. Over seen dates this may well earn less than `full_stack`. Its purpose is a smaller loss when a sleeve breaks, which this record has barely tested, so it is also run with the fade's edge and the carry book's edge removed. It is scored from 2026-11-07, verdict at 26 weeks, on `full_stack`'s rule.
 
+### Cluster 74 result: `stack_guard` does not earn its place
+
+At 72 trials, the same 10 months as `full_stack`.
+
+| Case | `full_stack` annual, max DD | `stack_guard` annual, max DD |
+|---|---|---|
+| As tested | 65.47 %, 5.98 % | 56.45 %, 6.38 % |
+| No fade edge | 24.07 %, 10.34 % | 17.81 %, 9.37 % |
+| Carry book's edge gone | 44.66 %, 8.52 % | 36.26 %, 8.68 % |
+
+It gave up about a seventh of the return, and its drawdown was no smaller as tested and hardly smaller with an edge removed, because these sleeves lose in short sharp stretches that a rule reading the prior day cannot get ahead of. `full_stack` stays unguarded apart from its 25 % stop. `stack_guard` keeps a paper record, since a sleeve breaking slowly has not happened on these dates and that is the case it exists for.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.

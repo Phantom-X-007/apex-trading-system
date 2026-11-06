@@ -294,6 +294,7 @@ def test_an_emergency_rate_closes_a_held_leg_and_it_stays_closed(tmp_path):
     assert u.qty()["xyz:BBB"] > 0
     u.rate = 0.02                                                                       # BBB is long, and longs pay
     u.go(SUN + 21 * HOUR)
+    assert "xyz:BBB" not in u.qty()                                                     # in that same hour
     u.rate = 0.0
     u.go(SUN + 22 * HOUR)
     q = u.qty()

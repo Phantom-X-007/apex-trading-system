@@ -14,7 +14,7 @@ from .hl_status import SHADOW, _json
 # Book, its files, what its backtest showed. Figures are from docs/HL_EDGE.md, on dates already seen
 BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("full_stack", "full_stack", "65.5 % a year, 10 months, passed"),
-    ("stack_guard", "stack_guard", "see docs, cluster 74"),
+    ("stack_guard", "stack_guard", "56.5 % a year, 10 months, no better than full_stack"),
     ("multi_fade_100", "multi_fade_100", "43.0 % a year, 10 months, passed"),
     ("multi_fade_50", "multi_fade_50", "25.7 % a year, 10 months, passed"),
     ("multi_fade_25", "multi_fade_25", "17.8 % a year, 10 months, passed"),
