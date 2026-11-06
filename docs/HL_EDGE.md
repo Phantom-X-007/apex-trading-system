@@ -740,6 +740,14 @@ If `weekend_fade` is real, the same mechanism should appear on weeknights wherev
 
 Passing would strengthen the case for the mechanism, but these markets are few and often related, and they rose together in this period, so a pass is not independent proof.
 
+### Cluster 68 result: `night_fade` fails its holdout, and this counts against `weekend_fade`
+
+At 66 trials, one times capital per night. Development: Sharpe 1.64, +28.86 %, max DD 26.4 %, worst night -13.60 %, 58 nights, late 1.31, double cost 1.15. It passed the bar, though a random control reached 4.44 on those months, so the number never stood out. Holdout, opened once: **Sharpe -0.01, -3.88 % over 74 nights**, max DD 21.8 %, late 3.24, double cost -0.78, standard fee -0.73. **Fails.**
+
+The stale version's 3.24 beside -0.01 for the same nights is not a lead. Two nearly identical rules that far apart say noise, and it will not be tried as a variant.
+
+The test was chosen as a check on the mechanism behind `weekend_fade`, and it did not support it on weeknights in these markets. That lowers the confidence owed to `weekend_fade`, though it does not settle it: this was a small related group with a large idiosyncratic spread and one short period, while weekends have longer closures, thinner books and many more markets. The result stands as written above, with this beside it. `night_fade` keeps its paper record under the registered rule. No further variants of a closed-session fade will be run on these dates, as more of them would only produce a lucky one.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.
