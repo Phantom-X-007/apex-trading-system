@@ -29,6 +29,7 @@ import requests
 from ..hl_data import post
 from ..hl_edge import PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, TARGET_VOL, balanced, carry_positions, universe
 from ..hl_search2 import CORE, MAX_RISE, PAIRS, fixed_with_margin, load_pairs, rotation_book
+from ..portfolio import risk_parity
 
 START = pd.Timestamp("2026-11-05")
 STATE = Path("state/fund/hl_shadow")
@@ -48,6 +49,10 @@ TURBO_DD = 0.25
 TURBO_MAX_DD = 0.25
 CORE_WORST_DAY = -0.03
 CORE_CAPITAL = 1.5                 # capital per unit of hedged notional in the HYPE sleeve
+HISTORY_DAYS = 150                 # candles to keep: the trend rule looks back 120 days and would hold nothing on less
+MULTI_START = pd.Timestamp("2026-11-07")     # registered before this day: no result for it had been seen
+TREND_SCALE = 0.962                # the median vol scale of ts_trend over its record, until it has 30 live days
+ACTIVE_SCALE = 1.139               # the same for hl_multi's active book
 
 
 def rebuild_funding(premium: pd.Series) -> pd.Series:
@@ -165,7 +170,7 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
     now_ms = int(now.timestamp() * 1000)
     meta = fetch({"type": "meta"})
     coins = [u["name"] for u in meta["universe"] if not u.get("isDelisted")]
-    start = int((now - pd.Timedelta(days=WARMUP_DAYS + 30)).timestamp() * 1000)
+    start = int((now - pd.Timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
     close, vol = {}, {}
     for c in coins:
         d = _merge(root / "d1" / f"{c}.parquet", _candles(c, start, now_ms, fetch))
@@ -237,11 +242,11 @@ def verdict_carry(daily: pd.Series) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ hl_core
-def sleeve_scale(raw: pd.Series, start: pd.Timestamp = START) -> pd.Series:
+def sleeve_scale(raw: pd.Series, start: pd.Timestamp = START, fallback: float = SLEEVE_SCALE) -> pd.Series:
     """Causal, as in the record, but the record's median until there are 30 live days, as a short or empty history would otherwise read as near-zero volatility."""
     live = raw[raw.index >= start]
     rv = live.rolling(VOL_LOOKBACK, min_periods=MIN_LIVE_DAYS).std().shift(1) * math.sqrt(365)
-    return (TARGET_VOL / rv.where(rv > 0)).clip(upper=25.0).fillna(SLEEVE_SCALE)
+    return (TARGET_VOL / rv.where(rv > 0)).clip(upper=25.0).fillna(fallback)
 
 
 def core_score(carry_net: pd.Series, hype_net: pd.Series, start: pd.Timestamp = START) -> pd.Series:
@@ -261,6 +266,48 @@ def turbo_score(carry_net: pd.Series, hype_net: pd.Series, sleeve_vol: float, st
         peak = max(peak, eq)
         out.append(r)
     return pd.Series(out, index=j.index, dtype=float)
+
+
+def trend_weights(P: pd.DataFrame, V: pd.DataFrame) -> pd.DataFrame:
+    """The crypto book's trend rule, daily, on the same universe as the carry sleeve. Goes through carry_score, so the newest day is not read as closing everything."""
+    elig, _ = universe(V, TOP, 5e5)
+    dvol = np.log(P).diff().rolling(30, min_periods=10).std()
+    z = sum(((np.log(P) - np.log(P.shift(n))) / (dvol * np.sqrt(n))).clip(-3, 3) for n in (20, 60, 120)) / 3
+    w = (np.sign(z) / dvol).where(elig & z.notna(), 0.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * RISK_UNIT
+    still_trades = P.shift(-1).notna()
+    still_trades.iloc[-1] = P.iloc[-1].notna()
+    return w.where(still_trades, 0.0)
+
+
+def multi_score(carry_net: pd.Series, trend_net: pd.Series, hype_net: pd.Series, active_vol: float, start: pd.Timestamp = MULTI_START) -> pd.Series:
+    """Cluster 58: half in the HYPE sleeve, which cannot lever, half in the active book. Above the base level the active half is cut as the whole book falls."""
+    j = pd.concat({"carry": carry_net, "trend": trend_net, "h": hype_net}, axis=1).dropna()
+    j = j[j.index >= start]
+    if not len(j):
+        return pd.Series(dtype=float)
+    R = pd.DataFrame({"carry": j["carry"] * sleeve_scale(j["carry"], start), "trend": j["trend"] * sleeve_scale(j["trend"], start, TREND_SCALE)})
+    active = (risk_parity(R) * R).sum(axis=1)
+    j = pd.DataFrame({"a": active * sleeve_scale(active, start, ACTIVE_SCALE) * active_vol / TARGET_VOL, "h": j["h"]})
+    eq, peak, out = 1.0, 1.0, []
+    for a, x in zip(j["a"], j["h"]):
+        cut = max(0.0, 1 - (1 - eq / peak) / TURBO_DD) if active_vol > TARGET_VOL else 1.0
+        r = 0.5 * cut * a + 0.5 * x
+        eq *= 1 + r
+        peak = max(peak, eq)
+        out.append(r)
+    return pd.Series(out, index=j.index, dtype=float)
+
+
+def score_multi(d: Dict[str, pd.DataFrame], carry_net: pd.Series, hype_net: pd.Series, state: Path) -> dict:
+    trend = carry_score(trend_weights(d["P"], d["V"]), d["P"], d["V"], d["F"], start=MULTI_START)["net"]
+    trend.to_frame("net").to_parquet(state / "trend_daily.parquet")
+    out = {}
+    for label, vol, verdict in (("multi_10", 0.10, verdict_core), ("multi_20", 0.20, verdict_turbo), ("multi_30", 0.30, verdict_turbo)):
+        r = multi_score(carry_net, trend, hype_net, vol)
+        r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        out[label] = verdict(r)
+    return out
 
 
 def verdict_core(daily: pd.Series) -> dict:
@@ -350,6 +397,10 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
     save_targets(state / "hl_core_targets.json", targets)
     out["hl_core"]["longs"] = sum(x > 0 for x in targets["binance_sleeve_perps"].values())
     out["hl_core"]["shorts"] = sum(x < 0 for x in targets["binance_sleeve_perps"].values())
+    try:
+        out.update(score_multi(d, sc["net"], books["hype_carry"][0], state))
+    except Exception as e:                                 # a paper-only addition must not stop hl_core's record or targets. The status view reports it
+        out["multi_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")

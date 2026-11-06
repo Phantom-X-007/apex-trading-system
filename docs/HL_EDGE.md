@@ -480,6 +480,41 @@ The active book runs at 10 %, 20 % and 30 % volatility. At 20 % and 30 % its sca
 
 It replaces `hl_core` as the lead forward book only if it passes every gate and its DSR beats `hl_core`'s at 57 trials. Otherwise any level with positive net return is scored forward on paper beside it. Nothing here adds capital.
 
+### Cluster 57 result: two pass development and both fail their holdout
+
+858 perps, 2022-01-01 to 2026-09-30. Random-signal control on development: mean -0.69, sd 0.49, best 0.39.
+
+| Signal | Development Sharpe | Late / double cost | By year | Holdout Sharpe | Late / double cost | By year | Result |
+|---|---|---|---|---|---|---|---|
+| `low_vol` | 0.88 | 0.66 / 0.79 | 2022 -0.29, 2023 0.38, 2024 2.25 | 0.28 | 0.14 / 0.20 | 2025 1.17, 2026 -0.79 | Fails holdout |
+| `lottery` | 0.77 | 0.41 / 0.64 | 2022 -0.61, 2023 0.85, 2024 1.75 | 0.20 | 0.07 / 0.10 | 2025 0.91, 2026 -0.65 | Fails holdout |
+| `resid_mom` | 0.30 | 0.33 / 0.08 | 2022 0.23, 2023 0.42, 2024 0.23 | Locked | | | Fails development |
+
+Neither enters `hl_multi`. The control's mean of -0.69 is the book's cost and funding drag on a random signal, so these Sharpes are measured net of a real handicap. It is reported rather than used to excuse the result. Both holdouts were opened once and are spent.
+
+### Cluster 58 result: `hl_multi` passes at 10 % and does not replace `hl_core`
+
+As registered: half in `hype_carry`, half in `binance_carry` and `ts_trend`. 2024-12-12 to 2026-09-30, at 57 trials. Correlations: `binance_carry` to `ts_trend` 0.26, each to `hype_carry` 0.01. Own Sharpes: 1.24, 0.37, 7.55.
+
+| Book | Sharpe | CAGR | Vol | Max DD | MC95 DD | PF | DSR | Trailing 12 months | Worst day | All gates |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `hl_core` | 2.37 | 12.9 % | 5.2 % | 5.4 % | 8.1 % | 1.40 | 0.93 | | | yes |
+| `hl_multi` 10 % | 2.25 | 12.3 % | 5.2 % | 4.0 % | 6.8 % | 1.39 | 0.92 | +15.51 % | -0.96 % | yes |
+| `hl_multi` 20 % | 1.77 | 17.4 % | 9.3 % | 8.6 % | 13.2 % | 1.30 | 0.76 | +25.10 % | -1.96 % | no, DSR |
+| `hl_multi` 30 % | 1.57 | 21.8 % | 13.1 % | 12.5 % | 18.9 % | 1.27 | 0.66 | +33.02 % | -2.96 % | no, DSR |
+| Active half alone, from 2022-03 | 1.00 | 10.9 % | 11.0 % | 14.5 % | 23.0 % | 1.17 | 0.29 | | | no, DSR |
+
+The 10 % level passes every gate, but 0.92 does not beat 0.93, so under the registered rule `hl_core` stays the lead book. The trade count given to the gates leaves out `ts_trend`'s trades. That understates it, and the gate is met regardless.
+
+**Half of `hl_multi`'s summed return is the HYPE sleeve, which is one token.** It made +13.26 % in its first 6 months and +5.37 % in the last 12. With the HYPE sleeve's return halved the 10 % level is Sharpe 1.70, CAGR 9.0 %, DD 5.4 %. With it at zero, Sharpe 1.13, CAGR 5.9 %, DD 6.7 %. The active half's record is the longer test, at Sharpe 1.00 by 2022 0.10, 2023 0.79, 2024 1.56, 2025 0.84, 2026 1.69, and it does not pass DSR by itself. Diversification here lowers drawdown and the reliance on one token. It has not raised the return on risk.
+
+### Forward rules for `hl_multi` (registered 2026-11-06, before its first scored day)
+
+Scored from 2026-11-07, a day no result has been seen for. No capital and no orders. The same rules, with what live data allows: `binance_carry` as `hl_core` scores it, and `ts_trend` on Hyperliquid's own prices, volumes and funding, as Binance's daily files are not current. The research record used Binance's survivorship-free set, so this is a difference to watch. Until 30 live days exist, the trend sleeve starts at its record's median vol scale of 0.962 and the active book at 1.139.
+
+- `multi_10`: `hl_core`'s bar. CANDIDATE after 12 weeks with at least 4 % annualised, drawdown under 10 % and no day worse than -3 %. FAILED otherwise.
+- `multi_20`, `multi_30`: `core_turbo`'s bar. CANDIDATE after 12 weeks with at least 4 % annualised and drawdown under 25 %.
+
 ### Capacity: first measurement, 2026-11-06
 
 `python -m apex.hl_capacity`, on about one day of tape, with `hl_core`'s targets as of 2026-11-05. Measurement only: no rule changed and no trial was added. Slippage per side, weighted by position, for building every position in one sweep, against the backtest's assumption on the same weights. Taker fees are on top in both columns.
