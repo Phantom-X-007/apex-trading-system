@@ -714,6 +714,21 @@ The verdict is unchanged: `weekend_fade` earns the forward run it would have had
 
 The owner wants several strategies compounding together. A quarter of capital is set aside as margin for the fade and otherwise idle, and three quarters run `pm_core` at `L` 1. Each weekend's whole fade position is a fixed share of all capital: 25 %, 50 % or 100 %, which is one, two or four times the set-aside. Firm-wide trial count goes to 65. From `weekend_fade`'s first trade to 2026-09-30, the end of `pm_core`'s record, reported with the gates, at double cost, with half the fade's average edge removed and with all of it removed. Every date has been seen, so only a forward run can confirm it. These are scored from 2026-11-07 as `multi_fade_25`, `multi_fade_50` and `multi_fade_100`, verdict at 26 weeks. CANDIDATE needs a net gain, Sharpe above 0.5 and a higher Sharpe than `pm_core_10` alone. FAILED otherwise, or at any time on a 10 % drawdown. `pm_core` stays the lead book until one does that. The fade's real cost must be measured first, and no capital moves on a paper verdict.
 
+### Clusters 66 and 67 results
+
+`xyz_crowd`: development Sharpe 2.68, late 2.82, double cost 2.48, and **holdout -2.65**, late -1.91, double cost -2.85, -9.62 % over 128 days. **Fails.** With `xyz_carry` at -3.06 on the same development months, the sign of this signal swapped between the two periods, so it is noise, and no further variant will be tried. It keeps its paper record under the registered rule.
+
+`multi_fade`, 2025-12-01 to 2026-09-30, at 65 trials. The fade's correlation with `pm_core` on the days it trades is 0.13.
+
+| Book | Sharpe | Annual | Max DD | Worst day | All gates | Half the fade's edge | Double cost | No fade edge |
+|---|---|---|---|---|---|---|---|---|
+| `pm_core` alone | 2.47 | 13.9 % | 2.6 % | -0.85 % | no, DSR 0.86 on these 10 months | | | |
+| `multi_fade_25` | 3.44 | 17.8 % | 2.1 % | -0.95 % | yes | 13.6 % | 15.8 % | 9.6 % |
+| `multi_fade_50` | 3.55 | 25.7 % | 2.5 % | -1.61 % | yes | 17.0 % | 21.5 % | 8.8 %, DD 4.9 % |
+| `multi_fade_100` | 3.34 | 43.0 % | 4.4 % | -2.94 % | yes | 23.8 % | 33.6 % | 7.2 %, DD 9.2 % |
+
+The dates have all been seen, the fade is one thin 43-weekend result, and its record inherits every limit written above. These are reasons for a paper run and nothing more. If the edge is real, this is how much more it could make. If it is not, the far right column is roughly the outcome, and it is worse than `pm_core` alone. Capacity is set by the fade: at 100 % exposure the tens-of-thousands limit above applies to the whole account, and all of `pm_core`'s limits apply as well.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.
