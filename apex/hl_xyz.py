@@ -1,0 +1,361 @@
+"""Builder-deployed perp markets on Hyperliquid: stocks, indices and commodities. Rules are in docs/HL_EDGE.md section 11, committed before any of this ran.
+
+python -m apex.hl_xyz download                       4-hour and daily candles and funding for every market, delisted ones too (resumable)
+python -m apex.hl_xyz run                            clusters 62 to 65, development only
+python -m apex.hl_xyz run --open-holdout NAME        opens the locked months, once, for a test that passed development
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+from .backtest.metrics import sharpe
+from .hl_data import _candles, _funding, post
+from .hl_edge import TARGET_VOL, _show, balanced, report
+from .portfolio import vol_target
+
+ROOT = Path("data/hl/xyz")
+DEXES = ("xyz", "io", "para")          # the only builder dexes with volume on 2026-11-06
+OPENED = Path("reports/hl_xyz_holdouts_opened.txt")
+DEV_END, HOLD_START, HOLD_END = "2026-06-30", "2026-07-01", "2026-11-06"
+DEV_SHARPE, HOLD_SHARPE = 0.75, 0.5
+GROWTH_TAKER_BP, STANDARD_TAKER_BP = 0.9, 9.0
+MIN_USD = 1e6                          # trailing 30-day median daily volume
+FADE_MIN_MOVE = 0.01
+CARRY_TOP, CARRY_MIN_NAMES = 40, 15
+INDICES = ("xyz:XYZ100", "xyz:SP500")
+GAP_ENTER, GAP_LEAVE, GAP_PAIRS, GAP_CAPITAL = 0.15, 0.05, 5, 1.5
+GAP_MIN_USD, GAP_MAX_PRICE_GAP, GAP_LIQ_MOVE, GAP_LIQ_LOSS = 1e5, 0.01, 0.45, 0.05
+HOUR = pd.Timedelta(hours=1)
+
+
+def markets(dex: str) -> List[dict]:
+    """Delisted markets are kept, so the test does not only see what survived."""
+    return post({"type": "meta", "dex": dex})["universe"]
+
+
+def _file(coin: str, kind: str) -> Path:
+    return ROOT / kind / f"{coin.replace(':', '_')}.parquet"
+
+
+def download() -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    listed = {dex: markets(dex) for dex in DEXES}
+    (ROOT / "universe.json").write_text(json.dumps(listed), encoding="utf-8")
+    coins = [u["name"] for dex in DEXES for u in listed[dex]]
+    print(len(coins), "markets", flush=True)
+    for i, coin in enumerate(coins):
+        for kind, fetch in (("h4", lambda c: _candles(c, "4h")), ("d1", lambda c: _candles(c, "1d")), ("funding", _funding)):
+            p = _file(coin, kind)
+            if p.exists():
+                continue
+            p.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                d = fetch(coin)
+            except (KeyError, ValueError) as e:            # a market that never traded has nothing to return
+                print(f"{coin} {kind}: nothing ({type(e).__name__})", flush=True)
+                continue
+            if len(d):
+                tmp = p.with_suffix(".tmp")
+                d.to_parquet(tmp)
+                tmp.replace(p)
+        print(f"{i + 1}/{len(coins)} {coin}", flush=True)
+    print("done", flush=True)
+
+
+def load() -> Dict[str, object]:
+    listed = json.loads((ROOT / "universe.json").read_text(encoding="utf-8"))
+    close, usd, h4, hi, lo, fund, growth = {}, {}, {}, {}, {}, {}, {}
+    for dex in DEXES:
+        for u in listed[dex]:
+            c = u["name"]
+            growth[c] = u.get("growthMode") == "enabled"
+            if _file(c, "d1").exists():
+                d = pd.read_parquet(_file(c, "d1"))
+                close[c], usd[c], hi[c], lo[c] = d["c"], d["v"] * d["c"], d["h"], d["l"]
+            if _file(c, "h4").exists():
+                h4[c] = pd.read_parquet(_file(c, "h4"))["c"]
+            if _file(c, "funding").exists():
+                f = pd.read_parquet(_file(c, "funding"))["rate"]
+                f.index = f.index.floor("h")
+                fund[c] = f[~f.index.duplicated(keep="last")]
+    P = pd.DataFrame(close).sort_index()
+    H = pd.DataFrame(fund).sort_index()
+    return {"P": P, "Q": pd.DataFrame(usd).reindex_like(P), "HI": pd.DataFrame(hi).reindex_like(P), "LO": pd.DataFrame(lo).reindex_like(P), "H4": pd.DataFrame(h4).sort_index(),
+            "H": H, "F": H.groupby(H.index.floor("D")).sum(min_count=1).reindex(index=P.index, columns=P.columns), "growth": pd.Series(growth)}
+
+
+def median_usd(Q: pd.DataFrame) -> pd.DataFrame:
+    return Q.rolling(30, min_periods=10).median()
+
+
+def slip_bp(med: pd.DataFrame) -> pd.DataFrame:
+    """Per side, by trailing volume rank. Top ten 1 bp, to thirtieth 3 bp, the rest 8 bp."""
+    rank = med.rank(axis=1, ascending=False)
+    return pd.DataFrame(np.select([rank <= 10, rank <= 30], [1.0, 3.0], 8.0), index=med.index, columns=med.columns)
+
+
+def fee_bp(growth: pd.Series, columns, standard: bool = False) -> pd.Series:
+    """A market outside growth mode pays the standard rate. standard=True is the stress of growth mode ending everywhere. Each market's growth mode history is not public, so today's status is applied to all dates."""
+    g = growth.reindex(columns).eq(True)
+    return pd.Series(np.where(g & (not standard), GROWTH_TAKER_BP, STANDARD_TAKER_BP), index=columns)
+
+
+def _held_funding(H: pd.DataFrame, a: pd.Timestamp, b: pd.Timestamp) -> pd.Series:
+    """Funding paid by one long unit from time a to time b. The payment at a itself came before the position existed."""
+    return H[(H.index > a) & (H.index <= b)].sum()
+
+
+def _daily(rows: Dict[pd.Timestamp, float]) -> pd.Series:
+    """A trade's return on its exit date with flat days at zero, so these books face the same gates as the daily ones."""
+    if not rows:
+        return pd.Series(dtype=float)
+    r = pd.Series(rows).sort_index()
+    return r.reindex(pd.date_range(r.index[0], r.index[-1], freq="D"), fill_value=0.0)
+
+
+def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = False, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None) -> Tuple[pd.Series, int]:
+    """Cluster 62. Against the weekend's move, from before the first market reopens on Sunday until after the last has on Monday.
+    A row in H4 is stamped with its bar's open, so its close is the price 4 hours later."""
+    C = d["H4"][[c for c in d["H4"].columns if c.startswith("xyz:")]]
+    P, H = d["P"], d["H"]
+    med, vol = median_usd(d["Q"]), np.log(P).diff().rolling(30, min_periods=10).std()
+    slip = slip_bp(med)
+    fee = fee_bp(d["growth"], C.columns, standard_fee)
+    rows, trades = {}, 0
+    for s in pd.date_range(C.index[0].floor("D"), C.index[-1].floor("D"), freq="W-SUN"):
+        ref, info, entry, exit_ = s - 28 * HOUR, s + (12 if stale_info else 16) * HOUR, s + 16 * HOUR, s + 24 * HOUR     # prices at Sat 00:00, Sun 20:00 (or 16:00), Sun 20:00, Mon 04:00 UTC
+        fri = s - pd.Timedelta(days=2)
+        if not all(t in C.index for t in (ref, info, entry, exit_)) or fri not in med.index:
+            continue
+        move = np.log(C.loc[info] / C.loc[ref])
+        known = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & C.loc[entry].notna() & C.loc[exit_].notna()
+        go = known & move.abs().ge(FADE_MIN_MOVE)
+        if not go.any():
+            continue
+        names = go[go].index
+        side = pd.Series(rng.choice([-1.0, 1.0], len(names)), index=names) if rng is not None else sign * np.sign(move[names])
+        w = 1 / vol.loc[fri, names]
+        w = w / w.sum()
+        cost = (fee[names] * 2 + slip.loc[fri, names] * 3) * 1e-4 * cost_mult      # the Sunday side crosses a weekend book, so it pays twice the slippage
+        fund = _held_funding(H, entry + 4 * HOUR, exit_ + 4 * HOUR).reindex(names).fillna(0.0)
+        ret = side * (C.loc[exit_, names] / C.loc[entry, names] - 1) - side * fund - cost
+        rows[s + pd.Timedelta(days=1)] = float((w * ret).sum())
+        trades += 2 * len(names)
+    return _daily(rows), trades
+
+
+def overnight(d: Dict[str, object], window: str = "night", cost_mult: float = 1.0, standard_fee: bool = False, coins=INDICES) -> Tuple[pd.Series, int]:
+    """Cluster 63. Long the two index perps while the US cash market is shut, Monday night to Friday morning.
+    window: "night" holds 20:00 to 12:00 UTC, "late" enters one bar later, "day" is the hours left out."""
+    C, H = d["H4"], d["H"]
+    names = [c for c in coins if c in C.columns]
+    slip = slip_bp(median_usd(d["Q"]))
+    fee = fee_bp(d["growth"], C.columns, standard_fee)
+    rows, trades = {}, 0
+    start_h, hold_h = {"night": (16, 16), "late": (20, 12), "day": (8, 8)}[window]      # bar opens, so the prices are 4 hours later
+    for day in pd.date_range(C.index[0].floor("D"), C.index[-1].floor("D"), freq="D"):
+        if (day.dayofweek > 3 and window != "day") or day.dayofweek > 4:
+            continue
+        entry, exit_ = day + start_h * HOUR, day + (start_h + hold_h) * HOUR
+        known = day - pd.Timedelta(days=1)
+        if entry not in C.index or exit_ not in C.index or known not in slip.index:
+            continue
+        live = [c for c in names if pd.notna(C.at[entry, c]) and pd.notna(C.at[exit_, c])]
+        if not live:
+            continue
+        fund = _held_funding(H, entry + 4 * HOUR, exit_ + 4 * HOUR).reindex(live).fillna(0.0)
+        ret = C.loc[exit_, live] / C.loc[entry, live] - 1 - fund - (fee[live] + slip.loc[known, live]) * 2e-4 * cost_mult
+        rows[exit_.floor("D")] = float(ret.mean())
+        trades += 2 * len(live)
+    return _daily(rows), trades
+
+
+def held(d: Dict[str, object], coins=INDICES) -> pd.Series:
+    """The overnight test's control: the same markets simply held, funding paid, with no trading cost."""
+    names = [c for c in coins if c in d["P"].columns]
+    r = d["P"][names].pct_change(fill_method=None) - d["F"][names].fillna(0.0).where(d["P"][names].notna())
+    return r.mean(axis=1).dropna()
+
+
+def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.Generator] = None) -> pd.DataFrame:
+    """Cluster 64. Monday's close: long the lowest 7-day funding, short the highest, among the 40 most traded xyz markets."""
+    P, Q, F = d["P"], d["Q"], d["F"]
+    xyz = [c for c in P.columns if c.startswith("xyz:")]
+    med = median_usd(Q)[xyz]
+    elig = med.ge(MIN_USD) & med.rank(axis=1, ascending=False).le(CARRY_TOP)
+    sig = -F[xyz].rolling(7, min_periods=5).mean()
+    if rng is not None:
+        sig = pd.DataFrame(rng.standard_normal(sig.shape), index=sig.index, columns=sig.columns).where(sig.notna())
+    vol = np.log(P[xyz]).diff().rolling(30, min_periods=10).std()
+    vol = vol.where(vol > 0)
+    w = (balanced(sig.where(elig), CARRY_MIN_NAMES) / vol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    w = w.div(w.abs().sum(axis=1).replace(0, np.nan), axis=0)
+    monday = pd.Series(P.index.dayofweek == 0, index=P.index)
+    w = w.where(monday, np.nan).ffill().fillna(0.0).shift(delay).fillna(0.0)
+    return w.where(P[xyz].shift(-1).notna(), 0.0)          # no position into a day with no price
+
+
+def carry(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None) -> Tuple[pd.Series, int]:
+    w = carry_weights(d, delay, rng)
+    P, F = d["P"][w.columns], d["F"][w.columns]
+    was, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
+    fee = fee_bp(d["growth"], w.columns, standard_fee)
+    cost = (change * (slip_bp(median_usd(d["Q"]))[w.columns] + fee) * 1e-4 * cost_mult).sum(axis=1)
+    net = (was * P.pct_change(fill_method=None).fillna(0.0)).sum(axis=1) - (was * F.fillna(0.0)).sum(axis=1) - cost
+    live = was.abs().sum(axis=1) > 0
+    return (net[live.idxmax():] if live.any() else net.iloc[:0]), int((change > 0).sum().sum())
+
+
+def pairs_of(columns) -> List[Tuple[str, str]]:
+    """Every pair of one underlying on two dexes."""
+    by: Dict[str, List[str]] = {}
+    for c in columns:
+        by.setdefault(c.split(":")[-1], []).append(c)
+    return [(v[i], v[j]) for v in by.values() for i in range(len(v)) for j in range(i + 1, len(v))]
+
+
+def dex_gap(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False) -> Tuple[pd.Series, int]:
+    """Cluster 65. One underlying on two dexes: short the one paying more funding, long the other. Both legs on this venue, each margined apart."""
+    P, HI, LO = d["P"], d["HI"], d["LO"]
+    F = d["F"].fillna(0.0)
+    med = median_usd(d["Q"])
+    fee = fee_bp(d["growth"], P.columns, standard_fee)
+    pairs = pairs_of(P.columns)
+    gap = {x: (F[x[0]] - F[x[1]]).where(P[x[0]].notna() & P[x[1]].notna()).rolling(7, min_periods=7).mean() * 365 for x in pairs}
+    same = {x: np.log(P[x[0]] / P[x[1]]).abs().rolling(30, min_periods=30).median() for x in pairs}
+    slip = lambda c: 3.0 if c.startswith("xyz:") else 8.0
+    side_cost = lambda x: (fee[x[0]] + fee[x[1]] + slip(x[0]) + slip(x[1])) * 1e-4 * cost_mult
+    size = 1 / GAP_PAIRS / GAP_CAPITAL
+    pos: Dict[Tuple[str, str], Tuple[float, float, float]] = {}    # pair -> side of the first leg, and each leg's price at the last margin reset
+    rows, trades = {}, 0
+    days = P.index
+    for i in range(1, len(days)):
+        day, prev = days[i], days[i - 1]
+        ret = 0.0
+        for x, (side, r0, r1) in list(pos.items()):                # the position from the last close earns today
+            a, b = P.at[day, x[0]], P.at[day, x[1]]
+            if pd.isna(a) or pd.isna(b):
+                continue
+            ret += size * (side * (a / P.at[prev, x[0]] - 1) - side * (b / P.at[prev, x[1]] - 1) - side * (F.at[day, x[0]] - F.at[day, x[1]]))
+            first = HI.at[day, x[0]] / r0 - 1 if side < 0 else 1 - LO.at[day, x[0]] / r0
+            second = HI.at[day, x[1]] / r1 - 1 if side > 0 else 1 - LO.at[day, x[1]] / r1
+            if max(first, second) > GAP_LIQ_MOVE:                  # a leg lost its margin before the hourly monitor could top it up
+                ret -= GAP_LIQ_LOSS / GAP_PAIRS
+                pos[x] = (side, a, b)
+        if i >= delay:
+            at = days[i - delay]
+            want = {}
+            for x in pairs:
+                g, px = gap[x].get(at), same[x].get(at)
+                if pd.isna(g) or pd.isna(px) or px >= GAP_MAX_PRICE_GAP or not (med.at[at, x[0]] >= GAP_MIN_USD and med.at[at, x[1]] >= GAP_MIN_USD):
+                    continue
+                holding_it = x in pos and np.sign(g) == -pos[x][0] and abs(g) >= GAP_LEAVE
+                if abs(g) >= GAP_ENTER or holding_it:
+                    want[x] = abs(g)
+            keep = sorted(want, key=lambda x: (x not in pos, -want[x]))[:GAP_PAIRS]     # what is held stays, and the widest gaps fill what is left
+            for x in [p for p in pos if p not in keep or np.sign(gap[p][at]) == pos[p][0]]:
+                ret -= size * side_cost(x)
+                del pos[x]
+                trades += 2
+            for x in keep:
+                if x not in pos and pd.notna(P.at[day, x[0]]) and pd.notna(P.at[day, x[1]]):
+                    pos[x] = (-float(np.sign(gap[x][at])), P.at[day, x[0]], P.at[day, x[1]])
+                    ret -= size * side_cost(x)
+                    trades += 2
+        rows[day] = ret
+    r = pd.Series(rows)
+    active = r[r != 0.0]
+    return (r[active.index[0]:] if len(active) else r.iloc[:0]), trades
+
+
+def passes_dev(base: float, late: float, double: float, control: float) -> bool:
+    return base > DEV_SHARPE and late > 0 and double > 0 and control <= 0
+
+
+def passes_overnight_dev(base: float, late: float, double: float, simply_held: float) -> bool:
+    return base > DEV_SHARPE and late > 0 and double > 0 and base > simply_held
+
+
+def survives(base: float, late: float, double: float) -> bool:
+    return base > HOLD_SHARPE and late > 0 and double > 0
+
+
+def _slice(r: pd.Series, holdout: bool) -> pd.Series:
+    return r[HOLD_START:HOLD_END] if holdout else r[:DEV_END]
+
+
+def tests(d: Dict[str, object]) -> Dict[str, dict]:
+    """Each book, late, at double cost and at standard fees. Cluster 65 has its own whole-record rule and runs apart."""
+    return {
+        "weekend_fade": {"base": weekend_fade(d), "late": weekend_fade(d, stale_info=True)[0], "double": weekend_fade(d, cost_mult=2.0)[0], "standard": weekend_fade(d, standard_fee=True)[0],
+                         "control": lambda seed: weekend_fade(d, rng=np.random.default_rng(seed))[0]},
+        "overnight": {"base": overnight(d), "late": overnight(d, "late")[0], "double": overnight(d, cost_mult=2.0)[0], "standard": overnight(d, standard_fee=True)[0], "held": held(d), "day": overnight(d, "day")[0]},
+        "xyz_carry": {"base": carry(d), "late": carry(d, delay=1)[0], "double": carry(d, cost_mult=2.0)[0], "standard": carry(d, standard_fee=True)[0],
+                      "control": lambda seed: carry(d, rng=np.random.default_rng(seed))[0]},
+    }
+
+
+def _judge(name: str, t: dict, holdout: bool) -> bool:
+    size = (lambda x: vol_target(x, TARGET_VOL, 365)) if name == "xyz_carry" else (lambda x: x)      # only this book holds all the time. The others are shown at one times capital per trade
+    cut = lambda x: _slice(size(x), holdout)
+    r, n = cut(t["base"][0]), t["base"][1]
+    if len(r) < 2:
+        print(f"{name}: no data in this period", flush=True)
+        return False
+    base, late, double, standard = sharpe(r, 365), sharpe(cut(t["late"]), 365), sharpe(cut(t["double"]), 365), sharpe(cut(t["standard"]), 365)
+    _show(f"{name} {'HOLDOUT' if holdout else 'dev'}", report(r, n))
+    print(f"{'':26s} active periods {int((r != 0).sum())}, late SR {late:5.2f}, double cost SR {double:5.2f}, standard fee SR {standard:5.2f}, worst {r.min():.2%}, total {(1 + r).prod() - 1:+.2%}", flush=True)
+    if holdout:
+        ok = survives(base, late, double)
+        print(f"{'':26s} {'SURVIVES' if ok else 'fails its holdout'}", flush=True)
+        return ok
+    if name == "overnight":
+        always, day = sharpe(cut(t["held"]), 365), sharpe(cut(t["day"]), 365)
+        ok = passes_overnight_dev(base, late, double, always)
+        print(f"{'':26s} simply held SR {always:5.2f}, the hours left out SR {day:5.2f}", flush=True)
+    else:
+        sims = [sharpe(cut(t["control"](seed)), 365) for seed in range(30)]
+        print(f"{'':26s} random control mean {np.mean(sims):.2f}, sd {np.std(sims):.2f}, best {np.max(sims):.2f}", flush=True)
+        ok = passes_dev(base, late, double, float(np.mean(sims)))
+    print(f"{'':26s} {'PASSES development' if ok else 'fails development: holdout stays locked'}", flush=True)
+    return ok
+
+
+def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
+    d = load()
+    print(f"{d['P'].shape[1]} markets, {d['P'].index[0].date()} to {d['P'].index[-1].date()}", flush=True)
+    t = tests(d)
+    out = {name: _judge(name, x, False) for name, x in t.items()}
+    gap, n = dex_gap(d)
+    if len(gap):
+        _show("dex_gap whole record", report(gap, n))
+        print(f"{'':26s} a day late SR {sharpe(dex_gap(d, delay=1)[0], 365):5.2f}, double cost SR {sharpe(dex_gap(d, cost_mult=2.0)[0], 365):5.2f}, standard fee SR {sharpe(dex_gap(d, standard_fee=True)[0], 365):5.2f}, worst {gap.min():.2%}, from {gap.index[0].date()}", flush=True)
+    else:
+        print("dex_gap: no pair ever qualified", flush=True)
+    if open_holdout:
+        if not out.get(open_holdout):
+            raise SystemExit(f"{open_holdout} did not pass development, so its holdout stays locked")
+        OPENED.parent.mkdir(parents=True, exist_ok=True)
+        if OPENED.exists() and open_holdout in OPENED.read_text(encoding="utf-8").split():
+            print(f"note: {open_holdout}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
+        with open(OPENED, "a", encoding="utf-8") as f:
+            f.write(open_holdout + "\n")
+        _judge(open_holdout, t[open_holdout], True)
+    return out
+
+
+if __name__ == "__main__":
+    a = argparse.ArgumentParser(description=__doc__)
+    a.add_argument("what", choices=["download", "run"])
+    a.add_argument("--open-holdout")
+    x = a.parse_args()
+    if x.what == "download":
+        sys.exit(download())
+    run(x.open_holdout)

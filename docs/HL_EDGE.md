@@ -625,3 +625,43 @@ No change to any strategy rule or trial count. Each fault was put back on its ow
 | A fault on the paper run skipped the testnet run | One venue's fault stopped the other's limits | Each runs on its own |
 
 Not covered: while the venue's API is down the limits cannot act, and the hourly task runs only while the owner is logged on. Both matter before real money.
+
+## 11. Builder-deployed markets (registered 2026-11-06, before any return, funding rate or spread history was read)
+
+The owner rejects 15 to 20 % a year and wants the leading edge. Another crypto price signal would most likely fail its holdout as the last ones did. Hyperliquid's builder dexes are a new data source with different costs and a different mechanism, and nothing here has been tested on them. Only market names, volume, depth now, fee settings and history start dates were read before these rules were fixed. The download began before this was committed, and none of it has been read. Firm-wide trial count goes to 63. Cluster 56 and 60 stay uncounted. Code: `apex/hl_xyz.py`.
+
+What was found, 2026-11-06:
+
+- `xyz` lists 120 live markets with about $9.6B a day, `io` 14 with about $153M, `para` 33 with about $9M. All are perps on stocks, indices and commodities. 23 delisted `xyz` markets are kept in the data. The oldest history starts 2025-10-13, and most start in 2026.
+- Fees ([trade.xyz](https://docs.trade.xyz/perp-mechanics/fees)): growth mode taker 0.9 bp and maker 0.3 bp at the base tier, standard taker 9 bp and maker 3 bp. 132 of 143 `xyz` markets show growth mode. This is the deployer's choice with a 30-day cooldown, so it can end. The crypto books pay 4.5 bp.
+- Spreads now are 0.1 to 4.4 bp on the top 30, with $3k to $3M within 5 bp a side. These are one Friday snapshot.
+- Pricing ([oracle](https://docs.trade.xyz/perp-mechanics/oracle-price), [specifications](https://docs.trade.xyz/llms-full.txt)): when the underlying is shut, the oracle follows this venue's own book, and when external prices return it snaps to them on the next tick. US stocks are external from Sunday 8:05 PM ET to Friday 8:00 PM ET. Commodities from Sunday 6 PM to Friday 5 PM ET. Weekend mark bounds are 2 % on SP500, 3.5 % on XYZ100, 4 to 5 % on metals and oil, and mostly 5 to 10 % on single stocks.
+- Funding ([funding](https://docs.trade.xyz/perp-mechanics/funding)) has a multiplier of 0.5 on most markets, is hourly, and is capped at 4 % an hour.
+
+This changes one earlier call. Section 1 dropped weekend gaps on judgement: the study cited did not test drift or reversal. A reversal has a mechanism now, a thin book that sets its own oracle until the outside price returns, so it gets tested.
+
+Common rules:
+
+- Costs per side: the market's fee as above, plus slippage of 1 bp for the top ten by trailing 30-day median volume, 3 bp to thirtieth, 8 bp for the rest. Today's growth status applies to all dates, because its history per market is not public. That flatters early dates, so a run with every market at the 9 bp standard rate is always printed. It is not a gate, and any book that depends on growth mode will say so in its result.
+- Development through 2026-06-30. Locked holdout 2026-07-01 to 2026-11-06, opened once per book, only after passing development: Sharpe above 0.75 net, late version positive, double cost positive, and the stated control. It survives at Sharpe above 0.5 with both stresses positive. Gates are as ever. Passing means forward paper, not capital.
+- **These samples are short and one bull market long. No result here can stand as a long record, and only a forward run can confirm one.**
+
+### Cluster 62: `weekend_fade`
+
+On `xyz` markets with a trailing median of at least $1M a day, known at Friday's close. 4-hour bars. The weekend's move is the log change from Saturday 00:00 UTC to Sunday 20:00 UTC. If it is 1 % or more either way, go against it at Sunday 20:00 and close at Monday 04:00 UTC. Every market's external price returns inside that window. One times capital per weekend, split by inverse 30-day volatility. The Sunday side pays twice the slippage because it crosses a weekend book. Funding is charged. The late version reads the move from a bar earlier and enters at the same time. Control: random direction on the same markets, 30 runs, mean at or below zero.
+
+### Cluster 63: `overnight`
+
+Long `xyz:XYZ100` and `xyz:SP500` equally from 20:00 UTC to 12:00 UTC the next day, Monday night through Thursday night, with no weekends. This tests whether the overnight premium in US equities reaches these perps at 0.9 bp. Trades each way, so only these fees could make it possible. The late version enters at 00:00 UTC. The control is the two markets simply held with funding paid and no cost: development needs a higher Sharpe than that, because this history is a bull market. The hours left out are printed.
+
+### Cluster 64: `xyz_carry`
+
+Each Monday's close, among the 40 most traded `xyz` markets with at least $1M a day: long the lowest trailing 7-day funding, short the highest, a third each side, at inverse 30-day volatility, at least 15 names or flat, 10 % volatility target. The late version is a day late. Control: random signal through the same book, 30 runs, mean at or below zero.
+
+### Cluster 65: `dex_gap`
+
+One underlying on two dexes, compared across all three. Short the side paying more trailing 7-day funding and long the other. Enter at a gap of 15 %/yr or more, leave under 5 %/yr or when the sign flips. Up to 5 pairs at a fifth of capital each, 1.5 of capital per hedged unit, idle capital earns nothing. Each side needs $100k a day trailing, and a 30-day median price gap under 1 %, or they are not the same thing. Slippage per side 3 bp on `xyz`, 8 bp elsewhere. A leg moving 45 % against its last reset is charged 5 % of the pair's capital. The history is too short to split, so this one is judged on the whole record against the gates, a day late and at double cost, and only a forward run can confirm it.
+
+### Weekend spreads
+
+A separate recorder tapes the 40 most traded `xyz` markets into `data/hl/xyz/tape` from 2026-11-06 through the Monday reopen, so the assumed slippage can be compared with a real weekend. It does not change these rules. If the real cost is worse, that goes in the result.

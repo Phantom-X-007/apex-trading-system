@@ -1,0 +1,199 @@
+"""Clusters 62 to 65 on made-up prices, where the right answer can be worked out by hand."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from apex import hl_xyz as x
+
+SUNDAY = pd.Timestamp("2026-03-15")
+HOUR = pd.Timedelta(hours=1)
+
+
+def world(coins=("xyz:AAA", "xyz:BBB"), days=80, end="2026-03-20", usd=5e7, growth=True, px=100.0):
+    idx = pd.date_range(end=end, periods=days, freq="D")
+    P = pd.DataFrame(px, index=idx, columns=list(coins))
+    rng = np.random.default_rng(1)
+    P = P * np.exp(pd.DataFrame(rng.normal(0, 0.001, P.shape), index=idx, columns=list(coins)).cumsum())
+    h4_idx = pd.date_range(idx[0], idx[-1] + 20 * HOUR, freq="4h")
+    C = pd.DataFrame(px, index=h4_idx, columns=list(coins))
+    H = pd.DataFrame(0.0, index=pd.date_range(idx[0], idx[-1] + 23 * HOUR, freq="h"), columns=list(coins))
+    return {"P": P, "Q": pd.DataFrame(usd, index=idx, columns=list(coins)), "HI": P * 1.001, "LO": P * 0.999, "H4": C, "H": H,
+            "F": pd.DataFrame(0.0, index=idx, columns=list(coins)), "growth": pd.Series({c: growth for c in coins})}
+
+
+def weekend(d, coin, fri=100.0, entry=100.0, exit_=100.0, stale=None):
+    c = d["H4"]
+    c.loc[SUNDAY - 28 * HOUR:SUNDAY + 12 * HOUR, coin] = fri
+    if stale is not None:
+        c.loc[SUNDAY + 12 * HOUR, coin] = stale
+    c.loc[SUNDAY + 16 * HOUR, coin] = entry
+    c.loc[SUNDAY + 20 * HOUR:, coin] = entry
+    c.loc[SUNDAY + 24 * HOUR:, coin] = exit_
+
+
+# Slippage is 1 bp in the top ten. Fee 0.9 bp each side, and the Sunday side pays twice the slippage.
+COST = (0.9 * 2 + 1.0 * 3) * 1e-4
+
+
+def test_the_fade_goes_against_the_weekend_move_and_pays_its_costs():
+    d = world(("xyz:AAA",))
+    weekend(d, "xyz:AAA", fri=100.0, entry=103.0, exit_=101.0)
+    r, n = x.weekend_fade(d)
+    assert r.loc[SUNDAY + pd.Timedelta(days=1)] == pytest.approx(-(101.0 / 103.0 - 1) - COST)
+    assert n == 2
+
+
+def test_a_move_below_the_threshold_is_not_traded():
+    d = world(("xyz:AAA",))
+    weekend(d, "xyz:AAA", fri=100.0, entry=100.5, exit_=90.0)
+    assert x.weekend_fade(d)[1] == 0
+
+
+def test_the_exit_price_cannot_decide_the_signal():
+    a, b = world(("xyz:AAA",)), world(("xyz:AAA",))
+    weekend(a, "xyz:AAA", fri=100.0, entry=103.0, exit_=103.0)
+    weekend(b, "xyz:AAA", fri=100.0, entry=103.0, exit_=90.0)
+    assert x.weekend_fade(a)[1] == x.weekend_fade(b)[1] == 2
+    assert x.weekend_fade(b)[0].loc[SUNDAY + pd.Timedelta(days=1)] > 0            # short, so a fall earns
+
+
+def test_the_stale_signal_ignores_the_last_bar_before_entry():
+    d = world(("xyz:AAA",))
+    weekend(d, "xyz:AAA", fri=100.0, entry=103.0, exit_=101.0, stale=100.0)
+    assert x.weekend_fade(d)[1] == 2 and x.weekend_fade(d, stale_info=True)[1] == 0
+
+
+def test_a_market_too_thin_on_friday_is_left_out_and_other_dexes_are_not_counted():
+    d = world(("xyz:AAA",), usd=1e5)
+    weekend(d, "xyz:AAA", fri=100.0, entry=103.0, exit_=101.0)
+    assert x.weekend_fade(d)[1] == 0
+    d = world(("io:AAA",))
+    weekend(d, "io:AAA", fri=100.0, entry=103.0, exit_=101.0)
+    d["H4"]["xyz:ZZZ"] = np.nan
+    assert x.weekend_fade(d)[1] == 0
+
+
+def test_funding_held_through_the_reopen_is_charged_from_the_side_held():
+    d = world(("xyz:AAA",))
+    weekend(d, "xyz:AAA", fri=100.0, entry=103.0, exit_=103.0)
+    d["H"].loc[SUNDAY + 21 * HOUR, "xyz:AAA"] = 0.001                               # inside the holding period, longs pay, and this book is short
+    d["H"].loc[SUNDAY + 20 * HOUR, "xyz:AAA"] = 0.5                                 # paid at the moment of entry, before the position counts
+    d["H"].loc[SUNDAY + 29 * HOUR, "xyz:AAA"] = 0.5                                 # after the exit
+    assert x.weekend_fade(d)[0].loc[SUNDAY + pd.Timedelta(days=1)] == pytest.approx(0.001 - COST)
+
+
+def test_standard_fees_and_double_cost_cost_what_they_should():
+    d = world(("xyz:AAA",))
+    weekend(d, "xyz:AAA", fri=100.0, entry=103.0, exit_=103.0)
+    day = SUNDAY + pd.Timedelta(days=1)
+    assert x.weekend_fade(d, standard_fee=True)[0].loc[day] == pytest.approx(-(9.0 * 2 + 3.0) * 1e-4)
+    assert x.weekend_fade(d, cost_mult=2.0)[0].loc[day] == pytest.approx(-2 * COST)
+
+
+def test_a_market_outside_growth_mode_always_pays_the_standard_rate():
+    d = world(("xyz:AAA",), growth=False)
+    weekend(d, "xyz:AAA", fri=100.0, entry=103.0, exit_=103.0)
+    assert x.weekend_fade(d)[0].loc[SUNDAY + pd.Timedelta(days=1)] == pytest.approx(-(9.0 * 2 + 3.0) * 1e-4)
+
+
+def test_overnight_holds_from_the_evening_bar_to_the_morning_bar():
+    d = world(("xyz:XYZ100",))
+    tue = pd.Timestamp("2026-03-17")
+    wed = tue + pd.Timedelta(days=1)
+    d["H4"].loc[tue + 16 * HOUR, "xyz:XYZ100"] = 100.0                             # 20:00 Tuesday
+    d["H4"].loc[wed + 8 * HOUR, "xyz:XYZ100"] = 102.0                              # 12:00 Wednesday
+    assert x.overnight(d)[0].loc[wed] == pytest.approx(0.02 - (0.9 + 1.0) * 2e-4)
+
+
+def test_overnight_does_not_hold_over_a_weekend():
+    d = world(("xyz:XYZ100",))
+    fri = pd.Timestamp("2026-03-13")
+    d["H4"].loc[fri + 16 * HOUR:, "xyz:XYZ100"] = 150.0
+    r = x.overnight(d)[0]
+    assert fri + pd.Timedelta(days=1) not in r.index or r.loc[fri + pd.Timedelta(days=1)] == 0.0
+    assert r.loc[fri] > -0.01
+
+
+def test_the_carry_book_is_short_high_funding_long_low_and_equal_sided():
+    coins = [f"xyz:C{i:02d}" for i in range(18)]
+    d = world(coins)
+    for i, c in enumerate(coins):
+        d["F"][c] = i * 1e-4
+    w = x.carry_weights(d).iloc[-2]                                                 # the last row closes everything, as no later price exists
+    assert (w[coins[:6]] > 0).all() and (w[coins[-6:]] < 0).all() and (w[coins[6:12]] == 0).all()
+    assert w.abs().sum() == pytest.approx(1.0)
+
+
+def test_the_carry_book_trades_only_on_mondays_and_a_day_late_is_later():
+    coins = [f"xyz:C{i:02d}" for i in range(18)]
+    d = world(coins)
+    for i, c in enumerate(coins):
+        d["F"][c] = i * 1e-4
+    w = x.carry_weights(d).iloc[:-1]
+    changed = w.diff().abs().sum(axis=1)
+    trading = changed[changed > 1e-12].index
+    assert len(trading) and all(t.dayofweek == 0 for t in trading)
+    late = x.carry_weights(d, delay=1)
+    first, first_late = w.abs().sum(axis=1).gt(0).idxmax(), late.abs().sum(axis=1).gt(0).idxmax()
+    assert first_late == first + pd.Timedelta(days=1)
+
+
+def test_too_few_names_means_no_carry_book():
+    coins = [f"xyz:C{i:02d}" for i in range(14)]
+    d = world(coins)
+    for i, c in enumerate(coins):
+        d["F"][c] = i * 1e-4
+    assert x.carry_weights(d).abs().sum().sum() == 0
+
+
+def test_pairs_find_one_underlying_on_two_dexes():
+    assert set(x.pairs_of(["xyz:NVDA", "io:NVDA", "para:NVDA", "xyz:TSLA"])) == {("xyz:NVDA", "io:NVDA"), ("xyz:NVDA", "para:NVDA"), ("io:NVDA", "para:NVDA")}
+
+
+def gap_world(fund_gap_year=0.30):
+    d = world(("xyz:AAA", "io:AAA"), days=120)
+    d["P"]["io:AAA"] = d["P"]["xyz:AAA"]
+    d["HI"], d["LO"] = d["P"] * 1.001, d["P"] * 0.999
+    d["F"]["xyz:AAA"] = fund_gap_year / 365
+    d["growth"] = pd.Series({"xyz:AAA": True, "io:AAA": True})
+    return d
+
+
+def test_the_gap_trade_shorts_the_payer_and_collects():
+    d = gap_world()
+    r, n = x.dex_gap(d)
+    assert n >= 2 and len(r)
+    size = 1 / x.GAP_PAIRS / x.GAP_CAPITAL
+    assert r.iloc[-1] == pytest.approx(size * 0.30 / 365)                          # identical prices, so the day's return is funding alone
+
+
+def test_a_small_gap_is_not_entered():
+    assert x.dex_gap(gap_world(0.10))[1] == 0
+
+
+def test_different_prices_mean_different_underlyings():
+    d = gap_world()
+    d["P"]["io:AAA"] = d["P"]["xyz:AAA"] * 1.05
+    assert x.dex_gap(d)[1] == 0
+
+
+def test_a_leg_moving_past_its_margin_is_charged():
+    d = gap_world()
+    calm = x.dex_gap(d)[0]
+    day = d["P"].index[-5]
+    d["HI"].loc[day, "xyz:AAA"] = d["P"].loc[day, "xyz:AAA"] * 2                   # the short leg's high, with the close unmoved
+    hit = x.dex_gap(d)[0]
+    assert calm.loc[day] - hit.loc[day] == pytest.approx(x.GAP_LIQ_LOSS / x.GAP_PAIRS)
+
+
+def test_the_bars_hold_as_registered():
+    assert x.passes_dev(0.8, 0.1, 0.1, 0.0) and not x.passes_dev(0.75, 0.1, 0.1, 0.0)
+    assert not x.passes_dev(0.8, -0.1, 0.1, 0.0) and not x.passes_dev(0.8, 0.1, -0.1, 0.0) and not x.passes_dev(0.8, 0.1, 0.1, 0.1)
+    assert not x.passes_overnight_dev(0.8, 0.1, 0.1, 0.9) and x.passes_overnight_dev(0.8, 0.1, 0.1, 0.5)
+    assert x.survives(0.6, 0.1, 0.1) and not x.survives(0.5, 0.1, 0.1)
+
+
+def test_the_periods_do_not_overlap():
+    r = pd.Series(1.0, index=pd.date_range("2026-06-01", "2026-07-31"))
+    a, b = x._slice(r, False), x._slice(r, True)
+    assert a.index.max() < b.index.min() and a.index.max() == pd.Timestamp(x.DEV_END) and b.index.min() == pd.Timestamp(x.HOLD_START)
