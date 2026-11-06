@@ -250,3 +250,68 @@ def test_the_combined_book_is_three_quarters_core_plus_the_fade_at_its_exposure(
 def test_the_levels_hold_as_registered():
     assert x.CORE_SHARE == 0.75 and dict(x.FADE_LEVELS) == {"multi_fade_25": 0.25, "multi_fade_50": 0.5, "multi_fade_100": 1.0}
 
+
+TUE = pd.Timestamp("2026-03-17")
+
+
+def night(d, coin, noon=100.0, late=100.0, evening=100.0, morning=100.0):
+    c = d["H4"]
+    c.loc[TUE + 8 * HOUR, coin], c.loc[TUE + 12 * HOUR, coin], c.loc[TUE + 16 * HOUR, coin], c.loc[TUE + 24 * HOUR, coin] = noon, late, evening, morning
+
+
+def test_the_night_fade_goes_against_the_closed_hours_move_and_pays_its_costs():
+    d = world(("xyz:SKHX",))
+    night(d, "xyz:SKHX", noon=100.0, late=102.0, evening=103.0, morning=101.0)
+    r, n = x.night_fade(d)
+    assert r.loc[TUE + pd.Timedelta(days=1)] == pytest.approx(-(101.0 / 103.0 - 1) - COST) and n == 2
+
+
+def test_japan_counts_its_move_from_its_own_later_close():
+    d = world(("xyz:KIOXIA",))
+    night(d, "xyz:KIOXIA", noon=90.0, late=100.0, evening=100.5, morning=100.0)        # 11 % from noon, but only 0.5 % since its close
+    assert x.night_fade(d)[1] == 0
+    d = world(("xyz:SKHX",))
+    night(d, "xyz:SKHX", noon=90.0, late=100.0, evening=100.5, morning=100.0)
+    assert x.night_fade(d)[1] == 2
+
+
+def test_the_night_fade_leaves_out_sunday_friday_and_saturday_nights():
+    d = world(("xyz:SKHX",))
+    for day in pd.date_range("2026-03-13", "2026-03-15"):
+        d["H4"].loc[day + 8 * HOUR, "xyz:SKHX"] = 90.0
+    assert x.night_fade(d)[1] == 0
+    d = world(("xyz:SKHX",))
+    d["H4"].loc[pd.Timestamp("2026-03-12") + 8 * HOUR, "xyz:SKHX"] = 90.0              # a Thursday
+    assert x.night_fade(d)[1] == 2
+
+
+def test_markets_on_external_prices_all_night_are_not_in_the_night_fade():
+    d = world(("xyz:SKHY", "xyz:TSM"))
+    night(d, "xyz:SKHY", noon=90.0, evening=100.0)
+    night(d, "xyz:TSM", noon=90.0, evening=100.0)
+    assert x.night_fade(d)[1] == 0
+    assert not {"xyz:SKHY", "xyz:TSM", "xyz:BABA", "xyz:KR200", "xyz:JP225", "xyz:NIFTY"} & set(x.NIGHT_LOCAL)
+
+
+def test_the_stale_night_signal_ignores_the_last_bar():
+    d = world(("xyz:SKHX",))
+    night(d, "xyz:SKHX", noon=100.0, late=100.0, evening=103.0, morning=101.0)
+    assert x.night_fade(d)[1] == 2 and x.night_fade(d, stale_info=True)[1] == 0
+
+
+def test_the_night_book_uses_only_yesterdays_daily_figures():
+    d = world(("xyz:SKHX",))
+    night(d, "xyz:SKHX", noon=100.0, evening=103.0, morning=101.0)
+    for k in ("P", "Q", "F"):                                                           # at 20:00 today's daily bar has not finished, so it does not exist yet
+        d[k] = d[k][d[k].index < TUE]
+    assert x.night_fade(d)[1] == 2
+
+
+def test_funding_held_overnight_is_charged_from_the_side_held():
+    d = world(("xyz:SKHX",))
+    night(d, "xyz:SKHX", noon=100.0, evening=103.0, morning=103.0)
+    d["H"].loc[TUE + 21 * HOUR, "xyz:SKHX"] = 0.001
+    d["H"].loc[TUE + 20 * HOUR, "xyz:SKHX"] = 0.5
+    d["H"].loc[TUE + 29 * HOUR, "xyz:SKHX"] = 0.5
+    assert x.night_fade(d)[0].loc[TUE + pd.Timedelta(days=1)] == pytest.approx(0.001 - COST)
+

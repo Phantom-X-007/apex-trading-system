@@ -32,6 +32,9 @@ MIN_USD = 1e6                          # trailing 30-day median daily volume
 FADE_MIN_MOVE = 0.01
 CARRY_TOP, CARRY_MIN_NAMES = 40, 15
 INDICES = ("xyz:XYZ100", "xyz:SP500")
+NIGHT_LOCAL = ("xyz:SKHX", "xyz:SMSN", "xyz:HYUNDAI", "xyz:MINIMAX", "xyz:ZHIPU", "xyz:SHEIN", "xyz:GIGADEV", "xyz:CXMT", "xyz:UNITREE", "xyz:CAMBRICON",
+               "xyz:CATL", "xyz:AMEC", "xyz:INNOLIGHT", "xyz:YMTC", "xyz:RELIANCE", "xyz:JIO", "xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")      # single stocks on Asian exchanges. Delisted ones count where history exists
+NIGHT_LATE_CLOSE = ("xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")     # Japan's night session runs to 15:00 UTC, so its closed hours start later
 CORE_SHARE = 0.75                      # cluster 67: pm_core's share of capital. The rest backs the fade's margin and earns nothing
 FADE_LEVELS = (("multi_fade_25", 0.25), ("multi_fade_50", 0.50), ("multi_fade_100", 1.00))     # each weekend's total position as a share of all capital
 GAP_ENTER, GAP_LEAVE, GAP_PAIRS, GAP_CAPITAL = 0.15, 0.05, 5, 1.5
@@ -159,6 +162,42 @@ def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = Fa
         ret = side * (C.loc[exit_, names] / C.loc[entry, names] - 1) - side * fund - cost
         rows[s + pd.Timedelta(days=1)] = float((w * ret).sum())
         trades += 2 * len(names)
+    return _daily(rows), trades
+
+
+def night_fade(d: Dict[str, object], stale_info: bool = False, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, names=NIGHT_LOCAL) -> Tuple[pd.Series, int]:
+    """Cluster 68. Against the move made while the home exchange is shut, from before the first of them opens until after the last has. Monday to Thursday nights: Sunday night is weekend_fade's."""
+    C = d["H4"][[c for c in names if c in d["H4"].columns]]
+    if not C.shape[1]:
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([])), 0
+    P, H = d["P"], d["H"]
+    med, vol = median_usd(d["Q"]), np.log(P).diff().rolling(30, min_periods=10).std()
+    slip = slip_bp(med)
+    fee = fee_bp(d["growth"], C.columns, standard_fee)
+    rows, trades = {}, 0
+    for day in pd.date_range(C.index[0].floor("D"), C.index[-1].floor("D"), freq="D"):
+        if day.dayofweek > 3:
+            continue
+        entry, exit_, known = day + 16 * HOUR, day + 24 * HOUR, day - pd.Timedelta(days=1)       # prices at 20:00 and 04:00 the next morning, with daily figures through the last finished day
+        early, late = day + 8 * HOUR, day + 12 * HOUR                                            # prices at 12:00 and 16:00
+        if not all(t in C.index for t in (entry, exit_, early, late)) or known not in med.index:
+            continue
+        ref = C.loc[early].copy()
+        japan = [c for c in NIGHT_LATE_CLOSE if c in C.columns]
+        ref[japan] = C.loc[late, japan]
+        move = np.log(C.loc[late if stale_info else entry] / ref)
+        ok = med.loc[known].reindex(C.columns).ge(MIN_USD) & vol.loc[known].reindex(C.columns).gt(0) & C.loc[entry].notna() & C.loc[exit_].notna() & move.abs().ge(FADE_MIN_MOVE)
+        if not ok.any():
+            continue
+        live = ok[ok].index
+        side = pd.Series(rng.choice([-1.0, 1.0], len(live)), index=live) if rng is not None else -np.sign(move[live])
+        w = 1 / vol.loc[known, live]
+        w = w / w.sum()
+        cost = (fee[live] * 2 + slip.loc[known, live] * 3) * 1e-4 * cost_mult               # the evening side crosses a closed-session book, so it pays twice the slippage
+        fund = _held_funding(H, entry + 4 * HOUR, exit_ + 4 * HOUR).reindex(live).fillna(0.0)
+        ret = side * (C.loc[exit_, live] / C.loc[entry, live] - 1) - side * fund - cost
+        rows[day + pd.Timedelta(days=1)] = float((w * ret).sum())
+        trades += 2 * len(live)
     return _daily(rows), trades
 
 
@@ -370,6 +409,8 @@ def tests(d: Dict[str, object]) -> Dict[str, dict]:
     return {
         "weekend_fade": {"base": weekend_fade(d), "late": weekend_fade(d, stale_info=True)[0], "double": weekend_fade(d, cost_mult=2.0)[0], "standard": weekend_fade(d, standard_fee=True)[0],
                          "control": lambda seed: weekend_fade(d, rng=np.random.default_rng(seed))[0]},
+        "night_fade": {"base": night_fade(d), "late": night_fade(d, stale_info=True)[0], "double": night_fade(d, cost_mult=2.0)[0], "standard": night_fade(d, standard_fee=True)[0],
+                       "control": lambda seed: night_fade(d, rng=np.random.default_rng(seed))[0]},
         "overnight": {"base": overnight(d), "late": overnight(d, "late")[0], "double": overnight(d, cost_mult=2.0)[0], "standard": overnight(d, standard_fee=True)[0], "held": held(d), "day": overnight(d, "day")[0]},
         "xyz_carry": {"base": carry(d), "late": carry(d, delay=1)[0], "double": carry(d, cost_mult=2.0)[0], "standard": carry(d, standard_fee=True)[0],
                       "control": lambda seed: carry(d, rng=np.random.default_rng(seed))[0]},

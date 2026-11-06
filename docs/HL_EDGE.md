@@ -729,6 +729,17 @@ The owner wants several strategies compounding together. A quarter of capital is
 
 The dates have all been seen, the fade is one thin 43-weekend result, and its record inherits every limit written above. These are reasons for a paper run and nothing more. If the edge is real, this is how much more it could make. If it is not, the far right column is roughly the outcome, and it is worse than `pm_core` alone. Capacity is set by the fade: at 100 % exposure the tens-of-thousands limit above applies to the whole account, and all of `pm_core`'s limits apply as well.
 
+### Cluster 68: `night_fade` (registered 2026-11-06, before running, after seeing cluster 62)
+
+If `weekend_fade` is real, the same mechanism should appear on weeknights wherever the home exchange shuts and the oracle follows this venue's own book until it reopens. That gives about four times the events and a test that does not lean on weekends. Only the session rules and market names were read to set this, from the [specification index](https://docs.trade.xyz/perpetuals/specifications-and-schedules/specification-index.md), and no return for these hours. Firm-wide trial count goes to 66.
+
+- Markets: single stocks listed on Asian exchanges. Korea `SKHX`, `SMSN`, `HYUNDAI`. Hong Kong `MINIMAX`, `ZHIPU`, `SHEIN`. China `GIGADEV`, `CXMT`, `UNITREE`, `CAMBRICON`. India `RELIANCE`, `JIO`. Japan `KIOXIA`, `SOFTBANK`. Delisted `CATL`, `AMEC`, `INNOLIGHT`, `YMTC` and `IBIDEN` are included where history exists. US-listed versions such as `SKHY`, `TSM` and `BABA` are left out, as they trade on external prices 24/5, and so are the indices, whose closed hours are short or follow futures.
+- Reference price at 12:00 UTC, or 16:00 UTC for Japan, whose night session ends at 15:00. Monday to Thursday nights: if the move to 20:00 UTC is 1 % or more, go against it at 20:00 and close at 04:00 UTC. Every reopening falls inside that window: Japan 23:20, Korea 00:01, Hong Kong and China 01:30, India 03:45. Sunday nights belong to `weekend_fade`, so no event is counted twice.
+- Size, filters, costs and doubled entry slippage as `weekend_fade`, at one times capital per night. The late version reads the move a bar earlier. Control: random direction, 30 runs, mean at or below zero. Development through 2026-06-30, holdout to 2026-11-06, opened once. The bar is unchanged.
+- It is scored forward from 2026-11-07 either way, verdict at 12 weeks. Exchange holidays are not removed, as that history is not on file, so some nights have no reopening. That can only weaken the result.
+
+Passing would strengthen the case for the mechanism, but these markets are few and often related, and they rose together in this period, so a pass is not independent proof.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.

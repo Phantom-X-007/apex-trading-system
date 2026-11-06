@@ -26,7 +26,7 @@ BUDGET_S = 8 * 60                      # the tick's lock goes stale at 25 minute
 LOOK_BACK_DAYS = 5                     # re-reads recent bars, so a bar caught unfinished is always replaced
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -123,7 +123,7 @@ def append_days(path: Path, new: pd.Series) -> pd.Series:
 def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
-    books = {"weekend_fade": x.weekend_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "xyz_crowd": vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0]}
+    books = {"weekend_fade": x.weekend_fade(d)[0], "night_fade": x.night_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "xyz_crowd": vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0]}
     plain = x.held(d)
     held = append_days(state / "overnight_held_daily.parquet", plain[plain.index >= start])
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0}
