@@ -662,6 +662,50 @@ Each Monday's close, among the 40 most traded `xyz` markets with at least $1M a 
 
 One underlying on two dexes, compared across all three. Short the side paying more trailing 7-day funding and long the other. Enter at a gap of 15 %/yr or more, leave under 5 %/yr or when the sign flips. Up to 5 pairs at a fifth of capital each, 1.5 of capital per hedged unit, idle capital earns nothing. Each side needs $100k a day trailing, and a 30-day median price gap under 1 %, or they are not the same thing. Slippage per side 3 bp on `xyz`, 8 bp elsewhere. A leg moving 45 % against its last reset is charged 5 % of the pair's capital. The history is too short to split, so this one is judged on the whole record against the gates, a day late and at double cost, and only a forward run can confirm it.
 
+### Clusters 62 to 65 results: `weekend_fade` passes, three fail
+
+Run after re-reading recent bars so that none still forming counted. 168 markets, 2025-10-13 to 2026-11-05, at 63 trials. Shown at one times capital per trade, except `xyz_carry` at 10 % volatility.
+
+| Book | Period | Sharpe | Return | Max DD | Late | Double cost | Standard fee | Control | Verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| `weekend_fade` | Development, 25 weekends | 1.93 | +11.24 % | 4.1 % | 0.25 | 1.35 | 1.34 | random mean -1.25, best 1.59 | passes |
+| `weekend_fade` | **Holdout, 18 weekends, opened once** | **3.69** | **+17.35 %** | 1.7 % | 3.61 | 3.08 | 3.20 | | **survives, all gates** |
+| `overnight` | Development | -0.55 | -4.14 % | 8.3 % | -1.30 | -1.51 | -3.88 | simply held 0.99, hours left out -0.14 | fails, locked |
+| `xyz_carry` | Development | -3.06 | -15.80 % | 16.9 % | -3.21 | -3.25 | -3.35 | random mean -0.63, best 2.49 | fails, locked |
+| `dex_gap` | Whole record, 2026-09-03 on, 36 trades | -0.05 | | 1.0 % | -0.79 | -0.70 | -0.87 | | fails |
+
+The trade count the report prints for the holdout, 1380, covers the whole record. The holdout itself has 399 legs, which is still above the gate. The 60 % a year it annualises to from 18 weeks means nothing and should not be quoted.
+
+**Attempts to break `weekend_fade`, on seen dates. None changes a rule.** Scripts: `scripts/attack_weekend_fade.py` and `scripts/attack_weekend_fade2.py`, run with the repo on `PYTHONPATH`.
+
+| Check | Development | Holdout | All 43 |
+|---|---|---|---|
+| Mean net a weekend, t | +0.437 %, 1.50 | +0.905 %, 2.39 | +0.633 %, 2.73 |
+| Same 8 hours always long, all eligible | -0.097 % | -0.120 % | -0.107 %, correlation with the book -0.05 |
+| Enter on the first trade after the signal, no funding | +0.325 %, 1.11 | +0.904 %, 2.35 | +0.567 %, 2.41 |
+| Signal a bar old | +0.048 %, 0.14 | +0.917 %, 2.31 | +0.403 %, 1.55 |
+| Saturday 20:00 to Sunday 16:00, no reopen near | +0.969 %, 2.80 | -0.044 %, -0.19 | +0.545 %, 2.33 |
+
+What this supports:
+
+- It is not bull market drift: holding long over those hours lost a little. Most profit is from fading weekend rises, +22.05 % from shorts and +5.16 % from longs.
+- It is not a stray last trade. Entering after the signal keeps the holdout whole.
+- Timing fits the mechanism: of gross +0.79 % a weekend, +0.41 % comes Sunday 20:00 to Monday 00:00 and +0.37 % Monday 00:00 to 04:00, as external prices return. On the holdout, the same trade away from a reopen earns nothing.
+- It is broad on the holdout: 76 % of 66 markets gained and the top five made 35 %. Costs would have to be about five times the assumed to erase it.
+
+What still counts against it:
+
+- **The evidence is thin.** t of 2.73 on 43 weekends, one of 63 trials, is about what the best of that many could reach by luck. The holdout alone, t 2.39, is the cleaner test, and it is 18 weekends in a single stretch. The DSR of 0.99 should not be taken at face value.
+- The first half is weak by itself: development t is 1.50, the stale signal there is 0.14, three weekends made most of its gain, and the same trade away from a reopen earned more than the registered one. So the mechanism is not clean in those months.
+- Without its best 3 weekends the whole record falls from +30.54 % to +14.86 %.
+- The cost is assumed, not measured, and weekend books are the worst case.
+- **Capacity is small.** Against the volume in each entry bar over the holdout: at $10k legs take a median 0.13 %, at $100k 1.29 % with 16 % of legs above a tenth of the bar, and about 9 % when weighted by book share. At $1M about half the legs exceed a tenth. Treat the limit as tens of thousands of dollars until the tape says otherwise.
+- The venue can change the terms. Bounds, fees and the oracle's design are the deployer's, and many others can find this.
+
+The exit at Monday 12:00 looked better on these dates, t 3.35 over the whole record. It stays at 04:00, as moving it now would be fitting. It may be tested as its own trial on forward data.
+
+The verdict is unchanged: `weekend_fade` earns the forward run it would have had anyway, with the verdict at 26 weeks. No capital. `overnight`, `xyz_carry` and `dex_gap` keep their paper records under the rule below and start with their failures beside them.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.
@@ -672,4 +716,4 @@ The owner wants them all running. All four are scored on paper from 2026-11-07 *
 
 ### Taping these markets
 
-The 40 most traded `xyz` markets join the main recorder from 2026-11-06, so real costs, including this weekend's reopen, can be set against the assumed slippage. This does not change these rules. If the real cost is worse, that goes in the result.
+The most traded `xyz` markets join the main recorder from 2026-11-06, 80 of them after `weekend_fade`'s legs were seen to reach thin markets, so real costs, including this weekend's reopen, can be set against the assumed slippage (`python -m apex.hl_xyz costs`). This does not change these rules. If the real cost is worse, that goes in the result.

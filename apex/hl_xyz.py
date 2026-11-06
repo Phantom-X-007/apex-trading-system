@@ -3,6 +3,7 @@
 python -m apex.hl_xyz download                       4-hour and daily candles and funding for every market, delisted ones too (resumable)
 python -m apex.hl_xyz run                            clusters 62 to 65, development only
 python -m apex.hl_xyz run --open-holdout NAME        opens the locked months, once, for a test that passed development
+python -m apex.hl_xyz costs [--sunday YYYY-MM-DD]    weekend_fade's real cost from the tape, against what it assumes
 """
 from __future__ import annotations
 
@@ -156,6 +157,64 @@ def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = Fa
         rows[s + pd.Timedelta(days=1)] = float((w * ret).sum())
         trades += 2 * len(names)
     return _daily(rows), trades
+
+
+def fade_legs(d: Dict[str, object], s: pd.Timestamp) -> pd.DataFrame:
+    """One weekend's positions as weekend_fade takes them: side, share of the book and assumed slippage. For the cost check."""
+    C = d["H4"][[c for c in d["H4"].columns if c.startswith("xyz:")]]
+    med, vol = median_usd(d["Q"]), np.log(d["P"]).diff().rolling(30, min_periods=10).std()
+    fri, ref, entry = s - pd.Timedelta(days=2), s - 28 * HOUR, s + 16 * HOUR
+    move = np.log(C.loc[entry] / C.loc[ref])
+    go = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & C.loc[entry].notna() & move.abs().ge(FADE_MIN_MOVE)
+    names = go[go].index
+    w = 1 / vol.loc[fri, names]
+    return pd.DataFrame({"side": -np.sign(move[names]), "w": w / w.sum(), "slip": slip_bp(med).loc[fri, names]})
+
+
+def _snapshot(book: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
+    """Each coin's first recorded book at or after this time."""
+    b = book[pd.to_datetime(book["time"], unit="ms") >= at]
+    first = b.groupby("coin")["time"].transform("min")
+    return b[b["time"] == first]
+
+
+def side_cost(snap: pd.DataFrame, coin: str, buying: bool, usd: float) -> float:
+    """Over the mid, in bp, walking the real book. NaN if the coin has no book or the recorded depth cannot fill it."""
+    from .hl_recorder import walk_cost_bp
+    g = snap[snap["coin"] == coin]
+    bid, ask = g[g["side"] == "B"].sort_values("level"), g[g["side"] == "A"].sort_values("level")
+    if not len(bid) or not len(ask):
+        return float("nan")
+    mid = (bid["px"].iloc[0] + ask["px"].iloc[0]) / 2
+    use = ask if buying else bid
+    return walk_cost_bp(list(zip(use["px"], use["sz"])), mid, usd)
+
+
+def reopen_costs(legs: pd.DataFrame, entry_book: pd.DataFrame, exit_book: pd.DataFrame, entry_at: pd.Timestamp, exit_at: pd.Timestamp, size: float) -> dict:
+    """Slippage per leg against the assumption of twice slip going in and once coming out, weighted by book share. A leg with no recorded book, or too thin to fill, is counted apart and never as cheap."""
+    enter, leave = _snapshot(entry_book, entry_at), _snapshot(exit_book, exit_at)
+    rows = []
+    for coin, x in legs.iterrows():
+        usd = float(x["w"] * size)
+        rows.append({"w": x["w"], "real": side_cost(enter, coin, x["side"] > 0, usd) + side_cost(leave, coin, x["side"] < 0, usd), "assumed": 3 * x["slip"]})
+    t = pd.DataFrame(rows)
+    seen = t[t["real"].notna()]
+    return {"size": size, "legs": len(t), "measured": len(seen), "weight_measured": float(seen["w"].sum()),
+            "real_bp": float((seen["real"] * seen["w"]).sum() / seen["w"].sum()) if len(seen) else float("nan"),
+            "assumed_bp": float((seen["assumed"] * seen["w"]).sum() / seen["w"].sum()) if len(seen) else float("nan")}
+
+
+def report_costs(sunday: Optional[str] = None, tape: Path = Path("data/hl/tape")) -> None:
+    d = load()
+    s = pd.Timestamp(sunday) if sunday else d["H4"].index[-1].floor("D") - pd.Timedelta(days=(d["H4"].index[-1].dayofweek + 1) % 7)
+    legs = fade_legs(d, s)
+    entry_at, exit_at = s + 20 * HOUR, s + 28 * HOUR
+    read = lambda t: pd.read_csv(Path(tape) / "book" / t.strftime("%Y-%m-%d") / f"{t.strftime('%H')}.csv.gz")
+    book_in, book_out = read(entry_at), read(exit_at)
+    print(f"weekend of {s.date()}: {len(legs)} legs")
+    for size in (10_000.0, 50_000.0, 100_000.0, 250_000.0):
+        r = reopen_costs(legs, book_in, book_out, entry_at, exit_at, size)
+        print(f"  ${size:>9,.0f}: measured {r['measured']}/{r['legs']} legs, {r['weight_measured']:.0%} of the book. Slippage in and out {r['real_bp']:.1f} bp against {r['assumed_bp']:.1f} assumed, before fees")
 
 
 def overnight(d: Dict[str, object], window: str = "night", cost_mult: float = 1.0, standard_fee: bool = False, coins=INDICES) -> Tuple[pd.Series, int]:
@@ -360,9 +419,12 @@ def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("what", choices=["download", "run"])
+    a.add_argument("what", choices=["download", "run", "costs"])
     a.add_argument("--open-holdout")
+    a.add_argument("--sunday")
     x = a.parse_args()
     if x.what == "download":
         sys.exit(download())
+    if x.what == "costs":
+        sys.exit(report_costs(x.sunday))
     run(x.open_holdout)

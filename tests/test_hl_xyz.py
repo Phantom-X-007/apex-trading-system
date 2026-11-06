@@ -197,3 +197,30 @@ def test_the_periods_do_not_overlap():
     r = pd.Series(1.0, index=pd.date_range("2026-06-01", "2026-07-31"))
     a, b = x._slice(r, False), x._slice(r, True)
     assert a.index.max() < b.index.min() and a.index.max() == pd.Timestamp(x.DEV_END) and b.index.min() == pd.Timestamp(x.HOLD_START)
+
+
+def test_the_legs_are_the_positions_the_book_takes():
+    d = world(("xyz:AAA", "xyz:BBB"))
+    weekend(d, "xyz:AAA", fri=100.0, entry=103.0, exit_=101.0)
+    weekend(d, "xyz:BBB", fri=100.0, entry=98.0, exit_=99.0)
+    legs = x.fade_legs(d, SUNDAY)
+    gross = legs.loc["xyz:AAA", "w"] * (-1) * (101.0 / 103.0 - 1) + legs.loc["xyz:BBB", "w"] * (99.0 / 98.0 - 1)
+    assert legs.loc["xyz:AAA", "side"] == -1 and legs.loc["xyz:BBB", "side"] == 1
+    assert x.weekend_fade(d)[0].loc[SUNDAY + pd.Timedelta(days=1)] == pytest.approx(gross - COST)
+
+
+def book_rows(ms, coin, bid, ask, sz=10.0):
+    return [{"time": ms, "coin": coin, "side": "B", "level": 0, "px": bid, "sz": sz}, {"time": ms, "coin": coin, "side": "A", "level": 0, "px": ask, "sz": sz}]
+
+
+def test_real_cost_walks_the_side_each_leg_crosses_and_never_reads_thin_as_cheap():
+    t = pd.Timestamp("2026-11-08 20:00")
+    ms = int(t.timestamp() * 1000)
+    early = book_rows(ms - 60_000, "xyz:AAA", 1.0, 900.0)                          # before the entry time, so it must not count
+    book = pd.DataFrame(early + book_rows(ms + 1000, "xyz:AAA", 99.0, 101.0) + book_rows(ms + 1000, "xyz:THIN", 99.0, 101.0, sz=0.01))
+    legs = pd.DataFrame({"side": [1.0, -1.0, 1.0], "w": [0.5, 0.25, 0.25], "slip": [1.0, 1.0, 8.0]}, index=["xyz:AAA", "xyz:THIN", "xyz:NONE"])
+    r = x.reopen_costs(legs, book, book, t, t, 100.0)
+    assert r["legs"] == 3 and r["measured"] == 1 and r["weight_measured"] == pytest.approx(0.5)
+    # Buying crosses to 101 and selling back crosses to 99, each 100 bp over the mid of 100
+    assert r["real_bp"] == pytest.approx(200.0) and r["assumed_bp"] == pytest.approx(3.0)
+
