@@ -1,0 +1,308 @@
+"""Clusters 75 to 77 on made-up data, above all that nothing can see the future."""
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+from apex import hl_quant as q
+
+SEED = 7
+
+
+def world(days=800, coins=60, seed=SEED, planted=0.0):
+    idx = pd.date_range("2022-01-01", periods=days, freq="D")
+    names = ["BTCUSDT"] + [f"C{i:02d}USDT" for i in range(coins - 1)]
+    rng = np.random.default_rng(seed)
+    m = rng.normal(0, 0.02, (days, 1))
+    r = m + rng.normal(0, 0.02, (days, coins))
+    F = pd.DataFrame(rng.normal(0, 1e-4, (days, coins)), index=idx, columns=names)
+    if planted:
+        # A market's funding today says how it does over the next week: a real, learnable, causal signal
+        for t in range(days - q.HORIZON):
+            rk = pd.Series(F.iloc[t].to_numpy()).rank(pct=True).to_numpy() - 0.5
+            r[t + 1:t + 1 + q.HORIZON] += planted * rk / q.HORIZON
+    P = pd.DataFrame(100.0 * np.exp(r.cumsum(axis=0)), index=idx, columns=names)
+    Q = pd.DataFrame(1e7 * np.exp(rng.normal(0, 0.1, (days, coins))), index=idx, columns=names)
+    return P, Q, F
+
+
+def small_model():
+    return HistGradientBoostingRegressor(max_depth=3, max_iter=30, min_samples_leaf=50, early_stopping=False, random_state=1)
+
+
+def test_no_feature_changes_when_the_future_changes():
+    P, Q, F = world(300, 20)
+    a = q.features(P, Q, F)
+    P2, Q2, F2 = P.copy(), Q.copy(), F.copy()
+    cut = P.index[200]
+    P2.loc[P2.index > cut] *= 3.0
+    Q2.loc[Q2.index > cut] *= 5.0
+    F2.loc[F2.index > cut] += 0.01
+    b = q.features(P2, Q2, F2)
+    for k in a:
+        pd.testing.assert_frame_equal(a[k].loc[:cut], b[k].loc[:cut], check_exact=False, obj=k)
+
+
+def test_a_feature_changes_when_today_changes():
+    P, Q, F = world(300, 20)
+    P2 = P.copy()
+    t = P.index[200]
+    P2.loc[t, "C01USDT"] *= 1.5
+    assert q.features(P2, Q, F)["ret_1"].at[t, "C01USDT"] != q.features(P, Q, F)["ret_1"].at[t, "C01USDT"]
+
+
+def test_the_label_is_next_weeks_and_only_within_the_mask():
+    P, Q, F = world(100, 12)
+    mask = pd.DataFrame(True, index=P.index, columns=P.columns)
+    mask["C01USDT"] = False
+    y = q.label(P, mask)
+    t = P.index[20]
+    fwd = (P.shift(-7) / P - 1).loc[t].drop("C01USDT")
+    assert y.loc[t].drop("C01USDT").corr(fwd, method="spearman") == pytest.approx(1.0)
+    assert y["C01USDT"].isna().all() and y.iloc[-7:].isna().all().all()
+
+
+def test_refits_are_the_first_monday_of_each_month():
+    d = q.refit_dates(pd.date_range("2024-01-01", "2024-03-31", freq="D"))
+    assert d == [pd.Timestamp("2024-01-01"), pd.Timestamp("2024-02-05"), pd.Timestamp("2024-03-04")]
+
+
+class Spy:
+    """Records the labels each fit sees."""
+    fits = []
+
+    def __init__(self):
+        self.inner = small_model()
+
+    def fit(self, x, y):
+        Spy.fits.append((x.copy(), y.copy()))
+        self.inner.fit(x, y)
+
+    def predict(self, x):
+        return self.inner.predict(x)
+
+
+def test_no_fit_sees_a_label_that_reaches_past_its_refit_date(monkeypatch):
+    P, Q, F = world(600, 25)
+    seen = []
+    real = q._stack
+
+    def stack(X, y, days, mask):
+        if y is not None:
+            seen.append(days.max())
+        return real(X, y, days, mask)
+    monkeypatch.setattr(q, "_stack", stack)
+    q.walk_forward(P, Q, F, model=small_model)
+    refits = [r for r in q.refit_dates(P.index) if (P.index <= r - pd.Timedelta(days=q.EMBARGO_DAYS)).sum() >= q.MIN_TRAIN_DAYS]
+    assert len(seen) == len(refits) and len(seen) > 3
+    for last, r in zip(seen, refits):
+        assert last + pd.Timedelta(days=q.HORIZON) < r                                   # its label has finished before the model is used
+
+
+def test_nothing_is_predicted_before_a_full_year_of_training():
+    P, Q, F = world(600, 25)
+    s = q.walk_forward(P, Q, F, model=small_model)
+    first = s.dropna(how="all").index[0]
+    assert first in q.refit_dates(P.index) and (P.index <= first - pd.Timedelta(days=q.EMBARGO_DAYS)).sum() >= q.MIN_TRAIN_DAYS
+
+
+def test_future_prices_cannot_change_a_prediction():
+    P, Q, F = world(600, 25)
+    a = q.walk_forward(P, Q, F, model=small_model)
+    cut = a.dropna(how="all").index[10]
+    P2 = P.copy()
+    P2.loc[P2.index > cut + pd.Timedelta(days=q.HORIZON)] *= 2.0
+    b = q.walk_forward(P2, Q, F, model=small_model)
+    pd.testing.assert_frame_equal(a.loc[:cut], b.loc[:cut])
+
+
+def test_only_the_markets_it_may_trade_get_a_prediction():
+    P, Q, F = world(600, 120)
+    s = q.walk_forward(P, Q, F, model=small_model)
+    live = s.dropna(how="all")
+    assert live.notna().sum(axis=1).max() <= q.TOP
+
+
+def test_it_finds_a_signal_that_is_there_and_the_shuffle_removes_it():
+    P, Q, F = world(800, 60, planted=0.25)
+    real = q.walk_forward(P, Q, F, model=small_model)
+    ic = q.weekly_ic(real, P)
+    assert ic.mean() > 0.05 and ic.mean() / ic.std() * np.sqrt(len(ic)) > 3
+    fake = q.walk_forward(P, Q, F, permute_seed=1, model=small_model)
+    icf = q.weekly_ic(fake, P)
+    assert abs(icf.mean()) < ic.mean() / 2 and abs(icf.mean() / icf.std() * np.sqrt(len(icf))) < 3
+
+
+def test_it_finds_nothing_in_noise():
+    P, Q, F = world(800, 60, planted=0.0, seed=11)
+    ic = q.weekly_ic(q.walk_forward(P, Q, F, model=small_model), P)
+    assert abs(ic.mean() / ic.std() * np.sqrt(len(ic))) < 3
+
+
+def test_the_shuffle_keeps_each_days_labels_and_only_moves_them():
+    P, Q, F = world(600, 25)
+    seen = {}
+    real = q._stack
+
+    def stack(X, y, days, mask):
+        if y is not None:
+            seen.setdefault(id(y), y)
+        return real(X, y, days, mask)
+    import apex.hl_quant as m
+    m_stack, m._stack = m._stack, stack
+    try:
+        q.walk_forward(P, Q, F, permute_seed=3, model=small_model)
+    finally:
+        m._stack = m_stack
+    y = next(iter(seen.values()))
+    true = q.label(P, q.eligible(P, Q, q.TRAIN_TOP)[0])
+    t = P.index[300]
+    assert np.allclose(np.sort(y.loc[t].dropna()), np.sort(true.loc[t].dropna())) and not y.loc[t].equals(true.loc[t])
+
+
+# ------------------------------------------------------------------ the PCA book
+def factor_world(days=200, coins=30, seed=2):
+    idx = pd.date_range("2024-01-01", periods=days, freq="D")
+    rng = np.random.default_rng(seed)
+    f = rng.normal(0, 0.03, (days, 2))
+    load = rng.normal(1.0, 0.5, (coins, 2))
+    r = f @ load.T + rng.normal(0, 0.002, (days, coins))
+    names = [f"C{i:02d}" for i in range(coins)]
+    return pd.DataFrame(100 * np.exp(r.cumsum(axis=0)), index=idx, columns=names), r
+
+
+def test_a_market_jumping_alone_above_its_mean_scores_high_and_a_factor_move_does_not():
+    P, r = factor_world()
+    mask = pd.DataFrame(True, index=P.index, columns=P.columns)
+    base = q.s_scores(P, mask, k=2, max_tau=1e9)
+    alone = r.copy()
+    alone[-1, 3] += 0.05
+    Pa = pd.DataFrame(100 * np.exp(alone.cumsum(axis=0)), index=P.index, columns=P.columns)
+    s = q.s_scores(Pa, mask, k=2, max_tau=1e9).iloc[-1]
+    assert s["C03"] > q.S_ENTER and s["C03"] > base.iloc[-1]["C03"] + 0.5 and abs(s.drop("C03").median()) < 1.5      # a jump also raises the wander it is measured against, so it damps its own score
+    market = r.copy()
+    market[-1] += 0.05
+    Pm = pd.DataFrame(100 * np.exp(market.cumsum(axis=0)), index=P.index, columns=P.columns)
+    assert q.s_scores(Pm, mask, k=2, max_tau=1e9).iloc[-1].abs().median() < 2
+
+
+def test_market_wide_moves_are_taken_out_before_scoring():
+    P, r = factor_world(days=120, coins=30, seed=4)
+    mask = pd.DataFrame(True, index=P.index, columns=P.columns)
+    trending = r.copy()
+    trending[-30:] += np.linspace(0.0, 0.04, 30)[:, None]                               # every market drifts up together, far more than its own noise
+    Pt = pd.DataFrame(100 * np.exp(trending.cumsum(axis=0)), index=P.index, columns=P.columns)
+    with_factors = q.s_scores(Pt, mask, k=3, max_tau=1e9).iloc[-1].abs().median()
+    without = q.s_scores(Pt, mask, k=0 + 1, max_tau=1e9).iloc[-1].abs().median()
+    assert with_factors < 1.5 and np.isfinite(without)
+    resid_only = q.s_scores(P, mask, k=2, max_tau=1e9).iloc[-1]
+    assert resid_only.notna().sum() >= 10 and q.PCA_FACTORS == 5
+
+
+def test_two_markets_that_differ_only_by_the_factor_score_alike():
+    idx = pd.date_range("2024-01-01", periods=120, freq="D")
+    rng = np.random.default_rng(9)
+    f = rng.normal(0, 0.05, 120)
+    own = rng.normal(0, 0.002, (120, 20))
+    r = own + f[:, None] * np.linspace(0.5, 1.5, 20)
+    P = pd.DataFrame(100 * np.exp(r.cumsum(axis=0)), index=idx, columns=[f"C{i:02d}" for i in range(20)])
+    mask = pd.DataFrame(True, index=idx, columns=P.columns)
+    full = q.s_scores(P, mask, k=1, max_tau=1e9)
+    # Scores come from what is left after the factor, so their sign should not follow the factor's last move across markets
+    moves = pd.Series(r[-20:].sum(axis=0), index=P.columns)
+    assert abs(full.iloc[-1].corr(moves)) < 0.8
+    assert (full.iloc[-1] > 0).sum() not in (0, full.iloc[-1].notna().sum())            # some above their mean and some below: a factor left in would push them all one way
+
+
+def test_a_score_cannot_see_tomorrow():
+    P, _ = factor_world()
+    mask = pd.DataFrame(True, index=P.index, columns=P.columns)
+    a = q.s_scores(P, mask, k=2, max_tau=1e9)
+    P2 = P.copy()
+    P2.iloc[150:] *= 2.0
+    b = q.s_scores(P2, mask, k=2, max_tau=1e9)
+    pd.testing.assert_frame_equal(a.iloc[:150], b.iloc[:150])
+
+
+def test_a_market_outside_the_mask_gets_no_score_and_a_slow_reverter_is_refused():
+    P, _ = factor_world()
+    mask = pd.DataFrame(True, index=P.index, columns=P.columns)
+    mask["C03"] = False
+    s = q.s_scores(P, mask, k=2, max_tau=1e9)
+    assert s["C03"].isna().all() and s["C04"].notna().any()
+    assert q.s_scores(P, mask, k=2, max_tau=0.01).notna().sum().sum() == 0
+
+
+def test_a_position_opens_past_the_entry_and_holds_until_the_score_returns():
+    s = pd.DataFrame({"a": [0.0, 1.3, 1.0, 0.6, 0.4, -1.3, np.nan, 0.0]}, index=pd.date_range("2024-01-01", periods=8))
+    assert q.statarb_sides(s)["a"].tolist() == [0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 0.0, 0.0]
+
+
+def test_a_position_can_go_straight_across_only_through_the_exit():
+    s = pd.DataFrame({"a": [1.3, -1.3, 0.0]}, index=pd.date_range("2024-01-01", periods=3))
+    assert q.statarb_sides(s)["a"].tolist() == [-1.0, -1.0, 0.0]                         # still past its mean: the exit is only near zero
+
+
+def test_the_book_is_balanced_and_stands_flat_when_one_sided():
+    idx = pd.date_range("2024-01-01", periods=60)
+    rng = np.random.default_rng(1)
+    names = [f"C{i}" for i in range(8)]
+    P = pd.DataFrame(100 * np.exp(rng.normal(0, 0.02, (60, 8)).cumsum(axis=0)), index=idx, columns=names)
+    sides = pd.DataFrame(0.0, index=idx, columns=names)
+    sides.iloc[50:, :5] = 1.0                                                           # more longs than shorts, so a book balanced by count would show it
+    sides.iloc[50:, 5:] = -1.0
+    w = q.statarb_weights(sides, P)
+    from apex.broad import _vol
+    risk = w * _vol(P)
+    t = idx[55]
+    assert risk.loc[t, names[:5]].sum() == pytest.approx(-risk.loc[t, names[5:]].sum()) and risk.loc[t].abs().sum() == pytest.approx(0.01)
+    sides.iloc[50:, 5:] = 0.0
+    assert q.statarb_weights(sides, P).loc[t].abs().sum() == 0.0
+    assert q.statarb_weights(sides.assign(**{n: (-1.0 if i >= 4 else 1.0) for i, n in enumerate(names)}), P, delay=1).iloc[-5].abs().sum() > 0
+
+
+# ------------------------------------------------------------------ the sleeve model
+def regime_inputs(months=48, seed=3):
+    idx = pd.date_range("2022-01-01", periods=months * 30, freq="D")
+    rng = np.random.default_rng(seed)
+    a = pd.Series(rng.normal(0, 0.005, len(idx)), index=idx)
+    b = pd.Series(rng.normal(0, 0.005, len(idx)), index=idx)
+    ends = pd.Series(idx, index=idx).groupby([idx.year, idx.month]).last().to_numpy()
+    tab = pd.DataFrame(rng.normal(0, 1, (len(ends), 3)), index=ends, columns=["x", "y", "z"])
+    return tab, a, b
+
+
+def test_the_model_starts_at_one_half_and_uses_only_finished_months():
+    tab, a, b = regime_inputs()
+    w = q.regime_weights(tab, a, b, min_months=12)
+    assert (w.iloc[:12] == 0.5).all() and (w.iloc[14:] != 0.5).any() and w.between(0, 1).all()
+    a2 = a.copy()
+    cut = tab.index[30]
+    a2[a2.index > cut] += 0.5                                                            # the months after this row must not matter to it
+    assert q.regime_weights(tab, a2, b, min_months=12).iloc[:31].equals(w.iloc[:31])
+
+
+def test_the_model_finds_a_regime_that_is_there():
+    tab, a, b = regime_inputs()
+    ends = list(tab.index)
+    for t, nxt in zip(ends, ends[1:]):
+        window = (a.index > t) & (a.index <= nxt)
+        a[window] += 0.002 * np.sign(tab.at[t, "x"])
+    w = q.regime_weights(tab, a, b, min_months=12)
+    later = tab.index[24:]
+    assert w[later][tab.loc[later, "x"] > 0].mean() > w[later][tab.loc[later, "x"] < 0].mean() + 0.2
+
+
+def test_a_months_share_applies_only_after_the_row_it_came_from():
+    idx = pd.date_range("2024-01-01", "2024-03-31")
+    a, b = pd.Series(0.01, index=idx), pd.Series(0.0, index=idx)
+    w = pd.Series([1.0, 0.0], index=[pd.Timestamp("2024-01-31"), pd.Timestamp("2024-02-29")])
+    r = q.regime_book(w, a, b)
+    assert pd.Timestamp("2024-01-31") not in r.index
+    assert r.loc["2024-02-01"] == 0.01 and r.loc["2024-02-29"] == 0.01 and r.loc["2024-03-01"] == 0.0
+
+
+def test_the_model_settings_are_fixed_as_registered():
+    assert q.MODEL == dict(max_depth=3, learning_rate=0.05, max_iter=200, min_samples_leaf=200, l2_regularization=1.0, early_stopping=False, random_state=75)
+    assert (q.HORIZON, q.EMBARGO_DAYS, q.MIN_TRAIN_DAYS, q.TRAIN_TOP, q.CONTROL_RUNS) == (7, 8, 365, 100, 5)
+    assert (q.PCA_FACTORS, q.PCA_WINDOW, q.S_ENTER, q.S_EXIT, q.MAX_TAU_DAYS, q.MIN_SIDE) == (5, 60, 1.25, 0.5, 10.0, 3)

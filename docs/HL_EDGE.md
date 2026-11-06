@@ -862,3 +862,28 @@ From the first weekend, 2026-11-08, each daily score walks that weekend's positi
 ### Taping these markets
 
 The most traded `xyz` markets join the main recorder from 2026-11-06, 80 of them after `weekend_fade`'s legs were seen to reach thin markets, so real costs, including this weekend's reopen, can be set against the assumed slippage (`python -m apex.hl_xyz costs`). This does not change these rules. If the real cost is worse, that goes in the result.
+
+## 12. Quant methods on the long record (registered 2026-11-06, before running)
+
+The owner wants predictive and creative methods tried in earnest. Section 11's markets have about 13 months, and most of them less, which is the reason to stop adding signals there. The crypto perp record is different: 858 perps from 2022-01-01 to 2026-09-30 (`apex/broad.py`), and these three methods have not been run on it. Firm-wide trial count goes to 75. Code: `apex/hl_quant.py`. Only the record's shape was read before these rules were fixed. Costs are `hl_multi`'s: 5 bp taker plus 2, 5 or 10 bp by rank, funding as paid.
+
+Development 2022-03-01 to 2024-12-31 and holdout 2025-01-01 to 2026-09-30, as in cluster 57. That holdout has been opened for other signals, and `binance_carry` and `ts_trend` use signals from those dates, so it is cleaner for a new model than for a variant of an old idea, though not clean. Development bar: Sharpe above 0.75 net, positive late and at double cost, control mean at or below zero. A holdout survives at Sharpe above 0.5 with both stresses positive. Passing earns a forward run, not capital.
+
+### Cluster 75: `xs_ml`, a model of next week's cross section
+
+- Features, 23, each from data through its own day: returns over 1, 3, 7, 14, 28 and 60 days, 30-day volatility, 7-day against 30-day volatility, best and worst day, skew, distance from the 60-day high and low, beta to BTC, residual momentum, funding at 1, 7 and 28 days and its change, volume surge, size, illiquidity, and age. Each is a rank within its day.
+- Label: the next 7 days' return, as a rank within its day.
+- Model: gradient boosted trees with `max_depth` 3, learning rate 0.05, 200 rounds, at least 200 rows a leaf, L2 of 1. These are fixed here and will not be tuned, because any tuning on these dates would be fitting.
+- Training: the 100 most liquid, all history before the first Monday of each month, less an 8-day embargo so that no label reaches into the month. It starts once a year of training exists, so about the first 14 months have no prediction.
+- Book: the prediction goes through cluster 57's balanced book, among the 50 most liquid, on Mondays, at 10 % volatility.
+- Control: the whole pipeline again with labels shuffled within each day, 5 runs. Reported: weekly rank correlation with its t, and years.
+
+### Cluster 76: `pca_statarb`, residual reversion
+
+After [Avellaneda and Lee](https://doi.org/10.1080/14697680903124632), adapted to these markets. Each day, over the last 60 days among the 50 most liquid with full history: standardise, remove the top 5 principal components, cumulate the residual, and fit a mean-reverting process. Its s-score says how far a market stands from its mean. A market that reverts slower than a 10-day time constant has no score. Short above +1.25 and long below -1.25, out when back inside 0.5 or when the score is lost. Equal risk each side, at inverse 30-day volatility, flat with under 3 on either side, 10 % volatility. It rebalances daily, so cost is the main test, and the result before costs is printed. Late version is a day late. Control: random side at each entry, 30 runs.
+
+### Cluster 77: `regime_mix`, predicting which sleeve
+
+At each month's end: BTC's 30-day return and volatility, mean funding and return spread among the top 50, and each sleeve's last 3 months. A logistic model of whether `binance_carry` will beat `ts_trend` next month, fitted only on finished months, gives the share in carry, starting from 24 months of history. Before that it holds one half, which is the control. With `binance_carry`'s record, this leaves few months, so it is judged whole against the gates and must beat equal shares on the same dates. **The sample is small, and this has low power whichever way it comes out.**
+
+All three are built to be checked: the tests confirm that changing the future cannot change a feature, a score or a prediction, that no fit sees a label reaching past its refit date, that the model finds a planted signal and finds nothing in noise or with shuffled labels.
