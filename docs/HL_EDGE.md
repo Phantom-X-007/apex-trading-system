@@ -515,6 +515,20 @@ Scored from 2026-11-07, a day no result has been seen for. No capital and no ord
 - `multi_10`: `hl_core`'s bar. CANDIDATE after 12 weeks with at least 4 % annualised, drawdown under 10 % and no day worse than -3 %. FAILED otherwise.
 - `multi_20`, `multi_30`: `core_turbo`'s bar. CANDIDATE after 12 weeks with at least 4 % annualised and drawdown under 25 %.
 
+### Cluster 59: `majors_trend`, long or flat (registered 2026-11-06, before running)
+
+Carry books earn from a crowded side, and `ts_trend` pays to be short a market that drifts up. This sleeve holds the other return source: long the largest coins while they rise, and in cash while they do not. Firm-wide trial count goes to 59 with cluster 60.
+
+Every Binance perp including delisted ones. On each day, the 5 largest by trailing 30-day median quote volume with at least 60 days of history. A coin is held if the mean of its volatility-normalised 20, 60 and 120-day returns is above zero, the same signal as `ts_trend`. Each held coin's weight is 20 % annual volatility over its own 30-day volatility, divided by 5, so the sleeve is at most about 18 % vol when all five are held, and flat when none are. Total weight is capped at 1x of capital, so no leverage. Rebalanced daily, taken at the close of the signal day. Costs and funding as cluster 57. There is no vol targeting: re-levering after a flat spell would defeat the point.
+
+Control: the same five coins at the same sizes, always held. The signal has to add something over owning them.
+
+Development 2022-03-01 to 2024-12-31, with the holdout 2025-01-01 to 2026-09-30 opened once if development gives Sharpe above 0.75 net, positive Sharpe a day late and at double cost, and a Sharpe above the control's. It survives at Sharpe above 0.5, with both stresses positive. These dates have been seen for `ts_trend`, whose signal this shares, so the holdout is less clean than cluster 57's. The sign rule and sizes are new and fixed here.
+
+### Cluster 60: `hl_multi` with `majors_trend`
+
+Runs only if cluster 59 survives. Half of capital in `hype_carry`. In the active half, a third of capital in `majors_trend` at its own sizes, and two thirds in cluster 58's inverse-volatility book of `binance_carry` and `ts_trend`, because inverse-volatility weights would pile into a sleeve that has just been flat. The active half runs at 10 %, 20 % and 30 %, as in cluster 58. Replaces `hl_core` as lead only if it passes every gate and its DSR beats `hl_core`'s at 59 trials. Otherwise it is scored forward on paper, and the 20 % and 30 % levels only if positive.
+
 ### Capacity: first measurement, 2026-11-06
 
 `python -m apex.hl_capacity`, on about one day of tape, with `hl_core`'s targets as of 2026-11-05. Measurement only: no rule changed and no trial was added. Slippage per side, weighted by position, for building every position in one sweep, against the backtest's assumption on the same weights. Taker fees are on top in both columns.

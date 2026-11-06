@@ -3,6 +3,7 @@
 python -m apex.hl_multi anomalies                        cluster 57, development only
 python -m apex.hl_multi anomalies --open-holdout NAME    opens the locked period, once, for a signal that passed development
 python -m apex.hl_multi multi [--with NAME ...]          cluster 58, with each signal that survived its holdout
+python -m apex.hl_multi majors [--open-holdout majors_trend]    cluster 59
 """
 from __future__ import annotations
 
@@ -29,6 +30,9 @@ TOP = 50
 VOLS = (0.10, 0.20, 0.30)
 THROTTLE_DD = 0.25
 OPENED = Path("reports/hl_multi_holdouts_opened.txt")      # the holdout is opened once, and this keeps the record of it
+MAJORS_N = 5
+MAJORS_COIN_VOL = 0.20
+MAJORS_MAX_GROSS = 1.0                                     # no leverage in this sleeve
 
 
 def anomaly_signals(P: pd.DataFrame, btc: str = BTC) -> Dict[str, pd.DataFrame]:
@@ -56,14 +60,64 @@ def weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, top: int = TOP,
 
 def book(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, top: int = TOP, delay: int = 0, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
     """Net daily return of the balanced book before vol targeting, and the number of position changes."""
+    return _net(weights(sig, P, Q, top, delay), P, Q, F, cost_mult)
+
+
+def majors_weights(P: pd.DataFrame, Q: pd.DataFrame, always: bool = False, delay: int = 0) -> pd.DataFrame:
+    """Cluster 59. Long the largest coins while they rise and flat otherwise. always is the control: the same coins and sizes, always held."""
+    elig, _ = eligible(P, Q, MAJORS_N)
+    dvol = np.log(P).diff().rolling(30, min_periods=20).std()
+    dvol = dvol.where(dvol > 0)
+    z = sum(((np.log(P) - np.log(P.shift(n))) / (dvol * np.sqrt(n))).clip(-3, 3) for n in (20, 60, 120)) / 3
+    on = elig & (z.notna() if always else z > 0)
+    w = (MAJORS_COIN_VOL / (dvol * math.sqrt(365)) / MAJORS_N).where(on, 0.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    w = w.mul((MAJORS_MAX_GROSS / w.sum(axis=1).replace(0, np.nan)).clip(upper=1.0).fillna(1.0), axis=0)
+    w = w.shift(delay).fillna(0.0)
+    return w.where(P.shift(-1).notna(), 0.0)
+
+
+def _net(w: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
     _, rank = eligible(P, Q, 10_000)
-    w = weights(sig, P, Q, top, delay)
     held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
     slip = pd.DataFrame(np.select([rank <= 20, rank <= 50], [2.0, 5.0], 10.0), index=P.index, columns=P.columns)
     cost = (change * (TAKER_BP + slip) * 1e-4 * cost_mult).sum(axis=1)
     net = (held * P.pct_change(fill_method=None).fillna(0.0)).sum(axis=1) - (held * F.fillna(0.0)).sum(axis=1) - cost
     live = held.abs().sum(axis=1) > 0
     return (net[live.idxmax():] if live.any() else net.iloc[:0]), int((change > 0).sum().sum())
+
+
+def majors(P, Q, F, start=None, end=None, always: bool = False, delay: int = 0, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
+    r, n = _net(majors_weights(P, Q, always, delay), P, Q, F, cost_mult)
+    return r[start:end], n
+
+
+def passes_majors_dev(base: float, late: float, double: float, control: float) -> bool:
+    return base > DEV_SHARPE and late > 0 and double > 0 and base > control
+
+
+def run_majors(open_holdout: bool = False) -> bool:
+    P, Q, F = load_universe()
+    r, n = majors(P, Q, F, DEV_START, DEV_END)
+    late = sharpe(majors(P, Q, F, DEV_START, DEV_END, delay=1)[0], 365)
+    double = sharpe(majors(P, Q, F, DEV_START, DEV_END, cost_mult=2.0)[0], 365)
+    held = majors(P, Q, F, DEV_START, DEV_END, always=True)[0]
+    _show("majors_trend dev", report(r, n))
+    _show("always held, control", report(held, n))
+    ok = passes_majors_dev(sharpe(r, 365), late, double, sharpe(held, 365))
+    print(f"{'':26s} one day late SR {late:5.2f}   double cost SR {double:5.2f}   by year {by_year(r)}   control by year {by_year(held)}   worst day {r.min():.2%}   {'PASSES development' if ok else 'fails development: holdout stays locked'}", flush=True)
+    if open_holdout:
+        if not ok:
+            raise SystemExit("majors_trend did not pass development, so its holdout stays locked")
+        OPENED.parent.mkdir(parents=True, exist_ok=True)
+        with open(OPENED, "a", encoding="utf-8") as f:
+            f.write("majors_trend\n")
+        h, nh = majors(P, Q, F, HOLD_START, HOLD_END)
+        late = sharpe(majors(P, Q, F, HOLD_START, HOLD_END, delay=1)[0], 365)
+        double = sharpe(majors(P, Q, F, HOLD_START, HOLD_END, cost_mult=2.0)[0], 365)
+        _show("majors_trend HOLDOUT", report(h, nh))
+        _show("always held, control", report(majors(P, Q, F, HOLD_START, HOLD_END, always=True)[0], nh))
+        print(f"{'':26s} one day late SR {late:5.2f}   double cost SR {double:5.2f}   by year {by_year(h)}   worst day {h.min():.2%}   {'SURVIVES' if survives(sharpe(h, 365), late, double) else 'fails its holdout'}", flush=True)
+    return ok
 
 
 def _sized(sig, P, Q, F, start=None, end=None, **kw) -> Tuple[pd.Series, int]:
@@ -177,11 +231,13 @@ def run_multi(with_signals: Iterable[str] = ()) -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("what", choices=["anomalies", "multi"])
+    a.add_argument("what", choices=["anomalies", "multi", "majors"])
     a.add_argument("--open-holdout")
     a.add_argument("--with", dest="signals", nargs="*", default=[])
     x = a.parse_args()
     if x.what == "anomalies":
         run_anomalies(x.open_holdout)
+    elif x.what == "majors":
+        run_majors(bool(x.open_holdout))
     else:
         run_multi(x.signals)

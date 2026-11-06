@@ -163,6 +163,105 @@ def test_development_results_never_touch_the_holdout_dates(monkeypatch):
     assert r.index.max() <= pd.Timestamp(hm.DEV_END)
 
 
+# ---- cluster 59: majors_trend ----
+
+def trending(days=300, coins=8):
+    """Half the coins rise steadily and half fall, all with equal noise and volume."""
+    rng = np.random.default_rng(9)
+    idx = pd.date_range("2022-01-03", periods=days, freq="D")
+    cols = [f"C{i}USDT" for i in range(coins)]
+    drift = np.array([0.01 if i % 2 == 0 else -0.01 for i in range(coins)])
+    P = pd.DataFrame(100 * np.exp(np.cumsum(drift + rng.normal(0, 0.01, (days, coins)), axis=0)), index=idx, columns=cols)
+    Q = pd.DataFrame(np.tile(1e7 * (1 + np.arange(coins)), (days, 1)), index=idx, columns=cols)   # distinct, as real volumes are
+    F = pd.DataFrame(0.0, index=idx, columns=cols)
+    return P, Q, F
+
+
+def test_majors_are_long_or_flat_and_never_short():
+    P, Q, _ = trending()
+    w = hm.majors_weights(P, Q)
+    assert (w >= 0).all().all() and w.iloc[200:-1].abs().sum(axis=1).max() > 0
+
+
+def test_majors_hold_only_what_is_rising():
+    P, Q, _ = trending()
+    w = hm.majors_weights(P, Q).iloc[250]
+    held = set(w[w > 0].index)
+    assert held and all(int(c[1:].replace("USDT", "")) % 2 == 0 for c in held)
+
+
+def test_majors_go_flat_when_nothing_rises():
+    P, Q, _ = trending()
+    falling = 100 * np.exp(np.cumsum(np.full(P.shape, -0.01) + np.random.default_rng(3).normal(0, 0.005, P.shape), axis=0))
+    assert hm.majors_weights(pd.DataFrame(falling, index=P.index, columns=P.columns), Q).iloc[200:-1].abs().sum().sum() == 0
+
+
+def test_control_holds_the_same_coins_always():
+    P, Q, _ = trending()
+    a, w = hm.majors_weights(P, Q, always=True).iloc[250], hm.majors_weights(P, Q).iloc[250]
+    assert (a > 0).sum() == hm.MAJORS_N and set(w[w > 0].index) <= set(a[a > 0].index)
+    both = w[w > 0].index
+    assert (w[both] / a[both]).round(9).nunique() == 1         # same relative sizes, as only the no-leverage cap can differ
+
+
+def test_majors_use_no_more_than_the_top_five():
+    P, Q, _ = trending(coins=12)
+    assert (hm.majors_weights(P, Q, always=True) > 0).sum(axis=1).max() == hm.MAJORS_N
+
+
+def test_majors_size_by_each_coins_volatility():
+    P, Q, _ = trending()
+    w = hm.majors_weights(P, Q, always=True).iloc[250]
+    vol = np.log(P).diff().rolling(30, min_periods=20).std().iloc[250]
+    c = w[w > 0].index[0]
+    assert w[c] == pytest.approx(min(hm.MAJORS_COIN_VOL / (vol[c] * np.sqrt(365)) / hm.MAJORS_N, w[c]), rel=1e-9)
+
+
+def test_majors_are_never_levered():
+    P, Q, _ = trending()
+    calm = 100 * np.exp(np.cumsum(np.full(P.shape, 0.002) + np.random.default_rng(4).normal(0, 0.001, P.shape), axis=0))
+    w = hm.majors_weights(pd.DataFrame(calm, index=P.index, columns=P.columns), Q, always=True)
+    assert w.sum(axis=1).max() == pytest.approx(hm.MAJORS_MAX_GROSS)
+    day = w.iloc[200]
+    uncapped = hm.MAJORS_COIN_VOL / (np.log(pd.DataFrame(calm, index=P.index, columns=P.columns)).diff().rolling(30, min_periods=20).std().iloc[200] * np.sqrt(365)) / hm.MAJORS_N
+    held = day[day > 0].index
+    assert (day[held] / uncapped[held]).round(9).nunique() == 1                # the cap scales all together, keeping the risk balance
+
+
+def test_majors_never_see_later_prices():
+    P, Q, _ = trending()
+    cut = 200
+    changed = P.copy()
+    changed.iloc[cut + 1:] *= 0.2
+    pd.testing.assert_frame_equal(hm.majors_weights(P, Q).iloc[:cut], hm.majors_weights(changed, Q).iloc[:cut])
+
+
+def test_majors_delay_and_funding_and_cost():
+    P, Q, F = trending()
+    pd.testing.assert_frame_equal(hm.majors_weights(P, Q, delay=1).iloc[1:-1], hm.majors_weights(P, Q).shift(1).iloc[1:-1])
+    base = hm.majors(P, Q, F)[0].sum()
+    assert hm.majors(P, Q, F + 0.001)[0].sum() < base          # a long pays funding
+    assert hm.majors(P, Q, F, cost_mult=2.0)[0].sum() < base
+
+
+def test_the_majors_development_bar_needs_to_beat_holding():
+    assert hm.passes_majors_dev(0.8, 0.1, 0.1, 0.7)
+    for args in ((0.8, 0.1, 0.1, 0.8), (0.75, 0.1, 0.1, 0.1), (0.8, -0.1, 0.1, 0.1), (0.8, 0.1, -0.1, 0.1)):
+        assert not hm.passes_majors_dev(*args)
+
+
+def test_a_failed_majors_run_cannot_open_its_holdout(monkeypatch, tmp_path):
+    P, Q, F = trending(days=400)
+    monkeypatch.setattr(hm, "load_universe", lambda: (P, Q, F))
+    monkeypatch.setattr(hm, "OPENED", tmp_path / "opened.txt")
+    monkeypatch.setattr(hm, "passes_majors_dev", lambda *a: False)
+    monkeypatch.setattr(hm, "DEV_START", str(P.index[130].date()))
+    monkeypatch.setattr(hm, "DEV_END", str(P.index[300].date()))
+    with pytest.raises(SystemExit, match="stays locked"):
+        hm.run_majors(open_holdout=True)
+    assert not (tmp_path / "opened.txt").exists()
+
+
 def test_half_stays_in_the_carry_that_cannot_lever():
     idx = pd.date_range("2022-01-01", periods=200)
     rng = np.random.default_rng(5)
