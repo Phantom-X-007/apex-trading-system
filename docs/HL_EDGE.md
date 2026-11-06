@@ -529,6 +529,10 @@ Development 2022-03-01 to 2024-12-31, with the holdout 2025-01-01 to 2026-09-30 
 
 Runs only if cluster 59 survives. Half of capital in `hype_carry`. In the active half, a third of capital in `majors_trend` at its own sizes, and two thirds in cluster 58's inverse-volatility book of `binance_carry` and `ts_trend`, because inverse-volatility weights would pile into a sleeve that has just been flat. The active half runs at 10 %, 20 % and 30 %, as in cluster 58. Replaces `hl_core` as lead only if it passes every gate and its DSR beats `hl_core`'s at 59 trials. Otherwise it is scored forward on paper, and the 20 % and 30 % levels only if positive.
 
+### Cluster 59 result: `majors_trend` fails development, so cluster 60 does not run
+
+Development: Sharpe 0.65, CAGR 7.4 %, vol 12.2 %, DD 14.4 %, one day late 0.34, double cost 0.59, by year 2022 -1.27, 2023 1.14, 2024 1.00, worst day -3.78 %. The control, always holding the same coins: Sharpe 0.66, CAGR 10.7 %, DD 23.4 %, 2022 -1.55, 2023 1.54, 2024 1.54. It misses the 0.75 bar and does not beat holding, so the signal lowers risk and return about equally, with no gain on risk. The holdout stays locked. Cluster 60 was conditional and does not run, so the firm-wide trial count is 58, not the 59 written above.
+
 ### Capacity: first measurement, 2026-11-06
 
 `python -m apex.hl_capacity`, on about one day of tape, with `hl_core`'s targets as of 2026-11-05. Measurement only: no rule changed and no trial was added. Slippage per side, weighted by position, for building every position in one sweep, against the backtest's assumption on the same weights. Taker fees are on top in both columns.
