@@ -35,7 +35,7 @@ HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
 XYZ_BOOKS = ("full_stack", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
-BOOKS = ("pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
+BOOKS = ("xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
 def _json(p: Path) -> dict:
@@ -141,6 +141,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             bad.append(f"weekend_fade's cost check failed: {xyz['fade_cost_error']}")
         if xyz_age > BOOK_STALE_H:
             bad.append(f"builder market paper scoring is stale: {xyz_age:.0f} h old, so its forward record has a gap")
+    if s.get("ml_error"):
+        bad.append(f"xs_ml_net's paper score failed, so its forward record has a gap: {s['ml_error']}")
     if s.get("pm_error"):
         bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
     for mode in ("paper", "stack", "testnet"):

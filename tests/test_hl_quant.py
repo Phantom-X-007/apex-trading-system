@@ -409,3 +409,53 @@ def test_a_coin_moving_against_the_market_cannot_blow_up_the_book():
     t = [d for d in w.index[w.index.dayofweek == 0] if w.loc[d].abs().sum() > 0][-1]
     assert (w.loc[t] * beta.loc[t]).sum() == pytest.approx(0.0, abs=1e-9) and w.at[t, "C01USDT"] > 0
 
+
+def test_the_final_model_never_sees_a_label_past_its_embargo(monkeypatch):
+    P, Q, F = world(500, 30)
+    seen = []
+    real = q._stack
+    monkeypatch.setattr(q, "_stack", lambda X, y, days, mask: (seen.append(days.max()), real(X, y, days, mask))[1])
+    q.train_final(P, Q, F, model=small_model)
+    assert seen[0] == P.index[-1] - pd.Timedelta(days=q.EMBARGO_DAYS)
+
+
+def test_a_frozen_model_is_trained_once(tmp_path):
+    calls = []
+
+    def train():
+        calls.append(1)
+        P, Q, F = world(300, 30)
+        return q.train_final(P, Q, F, model=small_model)
+    p = tmp_path / "m.joblib"
+    a = q.frozen_model(p, train)
+    b = q.frozen_model(p, train)
+    assert len(calls) == 1 and p.exists() and type(a) is type(b)
+
+
+def live_panel(days=200, coins=70):
+    P, Q, F = world(days, coins)
+    P = P.rename(columns={"BTCUSDT": "BTC"})
+    Q, F = Q.rename(columns={"BTCUSDT": "BTC"}), F.rename(columns={"BTCUSDT": "BTC"})
+    return P, Q, F
+
+
+def test_the_live_signal_uses_only_what_the_model_may_trade_and_cannot_see_ahead():
+    Pt, Qt, Ft = world(400, 60)
+    m = q.train_final(Pt, Qt, Ft, model=small_model)
+    P, V, F = live_panel()
+    s = q.live_signal(m, P, V, F)
+    assert s.notna().sum(axis=1).max() <= q.TOP and s.iloc[-1].notna().sum() > 10
+    P2 = P.copy()
+    P2.iloc[150:] *= 2.0
+    pd.testing.assert_frame_equal(s.iloc[:150], q.live_signal(m, P2, V, F).iloc[:150])
+
+
+def test_a_live_book_is_not_closed_by_having_no_price_yet_for_tomorrow():
+    P, V, F = live_panel()
+    sig = pd.DataFrame(np.random.default_rng(1).normal(0, 1, P.shape), index=P.index, columns=P.columns)
+    assert q.neutral_weights(sig, P, V).iloc[-1].abs().sum() == 0
+    assert q.neutral_weights(sig, P, V, live=True).iloc[-1].abs().sum() > 0
+    gone = P.copy()
+    gone.iloc[-1, 5] = np.nan
+    assert q.neutral_weights(sig, gone, V, live=True).iloc[-1, 5] == 0
+

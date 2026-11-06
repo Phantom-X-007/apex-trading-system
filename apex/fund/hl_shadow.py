@@ -54,6 +54,7 @@ MULTI_START = pd.Timestamp("2026-11-07")     # registered before this day: no re
 TREND_SCALE = 0.962                # the median vol scale of ts_trend over its record, until it has 30 live days
 ACTIVE_SCALE = 1.139               # the same for hl_multi's active book
 USDC_TOKEN = 0
+ML_SCALE = 2.82                    # the median vol scale of xs_ml_net over its record, until it has 30 live days
 PM_LEVELS = (("pm_core_10", 1.0), ("pm_core_15", 1.5), ("pm_core_20", 2.0))
 
 
@@ -330,6 +331,18 @@ def score_pm(hype: pd.DataFrame, carry_net: pd.Series, borrow: pd.Series, state:
     return out
 
 
+def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] = None) -> dict:
+    """Cluster 78, scored from MULTI_START with a model frozen on data that ends before it. Paper only. Trained on Binance's record and applied to this venue's data, where it has never run."""
+    from ..hl_quant import frozen_model, live_signal, neutral_weights      # here because hl_quant reaches into the research modules
+    model = frozen_model(state / "xs_ml_net.joblib", train)
+    w = neutral_weights(live_signal(model, d["P"], d["V"], d["F"]), d["P"], d["V"], live=True)
+    raw = carry_score(w, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
+    r = raw * sleeve_scale(raw, MULTI_START, ML_SCALE) if len(raw) else raw
+    r.to_frame("net").to_parquet(state / "xs_ml_net_daily.parquet")
+    latest = w.iloc[-1]
+    return {"xs_ml_net": {**verdict_turbo(r), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum())}}
+
+
 def verdict_core(daily: pd.Series) -> dict:
     if not len(daily):
         return {"weeks": 0, "total_return": 0.0, "ann_return": 0.0, "max_dd": 0.0, "worst_day": 0.0, "verdict": "COLLECTING"}
@@ -425,6 +438,10 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
         out.update(score_pm(data["HYPE"], sc["net"], record_borrow(state, fetch, now), state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["pm_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        out.update(score_ml(d, state))
+    except Exception as e:                                 # the same: it must not stop hl_core's record or targets
+        out["ml_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")

@@ -294,3 +294,35 @@ def test_the_scoreboard_shows_started_and_unstarted_books(tmp_path):
     assert "-1.02%" in line and "COLLECTING" in line and "2.00%" in line
     assert "not started" in [l for l in text.splitlines() if l.startswith("full_stack")][0] and "at real slippage: +0.10%" in text and "No real money" in text
 
+
+def test_xs_ml_net_scores_from_its_start_and_a_failure_is_reported_apart(tmp_path, monkeypatch):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    from apex import hl_quant as q
+    from apex.fund import hl_shadow as h
+    idx = pd.date_range(h.MULTI_START - pd.Timedelta(days=140), periods=180, freq="D")
+    rng = np.random.default_rng(4)
+    names = ["BTC"] + [f"C{i:02d}" for i in range(69)]
+    P = pd.DataFrame(100 * np.exp(rng.normal(0, 0.02, (180, 70)).cumsum(axis=0)), index=idx, columns=names)
+    V = pd.DataFrame(1e8 * np.exp(rng.normal(0, 0.1, (180, 70))), index=idx, columns=names)
+    F = pd.DataFrame(0.0, index=idx, columns=names)
+    tx = pd.date_range("2022-01-01", periods=400, freq="D")
+    tn = ["BTCUSDT"] + [f"T{i:02d}USDT" for i in range(39)]
+    TP = pd.DataFrame(100 * np.exp(rng.normal(0, 0.02, (400, 40)).cumsum(axis=0)), index=tx, columns=tn)
+    TQ = pd.DataFrame(1e8, index=tx, columns=tn)
+    TF = pd.DataFrame(0.0, index=tx, columns=tn)
+    train = lambda: q.train_final(TP, TQ, TF, model=lambda: HistGradientBoostingRegressor(max_depth=2, max_iter=10, min_samples_leaf=20, random_state=1))
+    out = h.score_ml({"P": P, "V": V, "F": F}, tmp_path, train)
+    r = pd.read_parquet(tmp_path / "xs_ml_net_daily.parquet")["net"]
+    assert r.index.min() >= h.MULTI_START and len(r) and out["xs_ml_net"]["verdict"] == "COLLECTING" and out["xs_ml_net"]["longs"] > 0 and out["xs_ml_net"]["shorts"] > 0
+    assert (tmp_path / "xs_ml_net.joblib").exists()
+    src = Path("apex/fund/hl_shadow.py").read_text(encoding="utf-8")
+    run = src[src.index("def run("):]
+    assert run.index("save_targets(") < run.index("score_ml(")
+    guarded = run[run.index("score_ml(") - 40:run.index("score_ml(") + 200]
+    assert "try:" in guarded and "except Exception" in guarded and "ml_error" in guarded
+    s = tmp_path / "shadow"
+    s.mkdir()
+    (s / "summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "start": "2026-11-05", "xs_ml_net": {"verdict": "COLLECTING", "weeks": 0, "total_return": 0.01, "max_dd": 0.0}, "ml_error": "KeyError: boom"}), encoding="utf-8")
+    lines, bad = hs.check(now=pd.Timestamp("2026-11-10 01:00"), shadow=s, exec_dir=tmp_path / "x", tape=tmp_path / "t", commit_gb=30.0)
+    assert any("xs_ml_net" in x for x in lines) and any("xs_ml_net's paper score failed" in x for x in bad)
+

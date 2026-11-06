@@ -913,3 +913,29 @@ At 75 trials.
 ### Cluster 78: `xs_ml_net`, taught what a book keeps (registered 2026-11-06, before running, after the check above)
 
 The label was the fault: the model was asked for next week's price rank, which is not what a book earns. This one has the same features, model settings and walk-forward, but its label is the return less the funding paid and less the market's move at the coin's known 90-day beta, as a rank within its day. The book is the same thirds at inverse volatility, with its sides sized so that its beta is zero, at 10 % volatility, using betas floored at 0.1 and known the day before. Firm-wide trial count goes to 76. Bar as in section 12. The holdout was opened for `xs_ml`, and what was learned above used it, so it is not clean for this model: passing it earns a forward run and can claim no more. It is reported with its correlation to the market and its prediction's correlation to volatility, to show whether it is a different signal.
+
+### Cluster 78 result: `xs_ml_net` survives its bar, on a holdout that was not clean
+
+At 76 trials, at 10 % volatility.
+
+| Period | Sharpe | CAGR | Max DD | Late | Double cost | Against the market | Other |
+|---|---|---|---|---|---|---|---|
+| Development, from 2023-02-06 | 2.09 | 24.9 % | 5.7 % | 2.00 | 1.82 | +0.04 | Before costs 2.35. Shuffled labels mean -0.48, best 0.75. 2023 1.89, 2024 2.27 |
+| Holdout | **0.64** | 6.6 % | 17.6 % | 0.34 | 0.46 | -0.08 | +11.81 %. 2025 0.71, 2026 0.55. DSR 0.19 |
+
+It clears the bar for a forward run and fails the gates. Taking the funding and the market out of the label did what it should: the market exposure is gone. It is still partly the same effect, as its prediction against volatility remains -0.58. A fall from 2.09 to 0.64 says either that the effect has decayed or that development flattered it, and the choice of label came from reading this holdout, so 0.64 itself is likely flattered.
+
+Against what the book holds, from 2024-12-12: correlation 0.05 with `binance_carry`, 0.01 with the HYPE hedge, -0.06 with the fade on its days. So it is a separate return. Added to `full_stack` over its 10 months:
+
+| Added at | Annual | Sharpe | Max DD |
+|---|---|---|---|
+| None | 65.5 % | 3.46 | 5.98 % |
+| 25 % | 67.0 % | 3.41 | 7.87 % |
+| 50 % | 68.5 % | 3.27 | 10.07 % |
+| 100 % | 71.0 % | 2.87 | 14.35 % |
+
+So it does not join the stack: the return it adds on these dates costs more in drawdown than it gives. That may change, as it is uncorrelated and these 10 months are short.
+
+### Forward rules for `xs_ml_net` (registered 2026-11-06, before its first scored day)
+
+Scored from 2026-11-07 as `xs_ml_net`, no capital and no orders, on `verdict_turbo`'s rule: FAILED at a 25 % drawdown, or at 12 weeks under 4 % a year. The model is trained once on the whole long record, which ends 2026-09-30, then frozen in `state/fund/hl_shadow/xs_ml_net.joblib`, so nothing after that can reach it. It is applied to this venue's daily data, on which it has never been tested, with two known differences: funding is on file for only the 65 most traded markets, and `age` is capped by the 150 days of history kept. A failure is reported and cannot touch `hl_core`'s record or targets. It may be proposed for the stack only on a forward record that improves it.

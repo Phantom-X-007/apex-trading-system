@@ -174,7 +174,7 @@ def run_ml(open_holdout: bool = False) -> bool:
     return ok
 
 
-def neutral_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
+def neutral_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: int = 0, live: bool = False) -> pd.DataFrame:
     """Top third long and bottom third short at inverse volatility, with the sides sized so the book's beta is zero. Mondays, and held to the next. Flat if the sides cannot be balanced."""
     from .hl_edge import balanced
     mask = eligible(P, Q, TOP)[0]
@@ -190,7 +190,52 @@ def neutral_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: 
     w = w.div(risk, axis=0).fillna(0.0) * 0.01
     monday = pd.Series(P.index.dayofweek == 0, index=P.index)
     w = w.where(monday, np.nan).ffill().fillna(0.0).shift(delay).fillna(0.0)
-    return w.where(P.shift(-1).notna(), 0.0)
+    trades_on = P.shift(-1).notna()
+    if live:                                               # tomorrow's price is not missing, it just has not happened
+        trades_on.iloc[-1] = P.iloc[-1].notna()
+    return w.where(trades_on, 0.0)
+
+
+def train_final(P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, model=None):
+    """Cluster 78's forward model: everything on the long record, then frozen."""
+    mask = eligible(P, Q, TRAIN_TOP)[0]
+    X = ranked(features(P, Q, F), mask)
+    y = net_label(P, F, mask)
+    days = P.index[P.index <= P.index[-1] - pd.Timedelta(days=EMBARGO_DAYS)]
+    xs, ys, _ = _stack(X, y, days, mask)
+    keep = ~np.isnan(ys)
+    m = model() if model else HistGradientBoostingRegressor(**MODEL)
+    m.fit(xs[keep], ys[keep])
+    return m
+
+
+def frozen_model(path: Path, train=None):
+    """Trained once and kept, so no forward day can reach the model."""
+    import joblib
+    path = Path(path)
+    if path.exists():
+        return joblib.load(path)
+    if train is None:
+        P, Q, F = load_universe()
+        m = train_final(P, Q, F)
+    else:
+        m = train()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    joblib.dump(m, tmp)
+    tmp.replace(path)
+    return m
+
+
+def live_signal(model, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFrame, btc: str = "BTC") -> pd.DataFrame:
+    """The frozen model on this venue's data, built as in training, for the markets it may trade."""
+    X = ranked(features(P, V, F, btc=btc), eligible(P, V, TRAIN_TOP)[0])
+    trade = eligible(P, V, TOP)[0]
+    out = np.full(P.shape, np.nan)
+    px, _, where = _stack(X, None, P.index, trade)
+    if len(px):
+        out[where[:, 0], where[:, 1]] = model.predict(px)
+    return pd.DataFrame(out, index=P.index, columns=P.columns)
 
 
 def neutral_book(sig: pd.DataFrame, P, Q, F, start=None, end=None, delay: int = 0, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:

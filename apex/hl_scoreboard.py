@@ -23,6 +23,7 @@ BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("weekend_fade", "weekend_fade", "+30.5 % over 43 weekends, passed its holdout"),
     ("weekend_nh", "weekend_nh", "+32.0 % over 40 weekends, seen first"),
     ("multi_10", "multi_10", "12.3 % a year, passed"),
+    ("xs_ml_net", "xs_ml_net", "Sharpe 2.09 then 0.64 on a holdout it had partly seen. Survived, fails the gates"),
     ("night_fade", "night_fade", "failed its holdout"),
     ("twin_gap", "twin_gap", "failed"),
     ("lever_gap", "lever_gap", "failed"),
