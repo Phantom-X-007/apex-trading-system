@@ -276,3 +276,66 @@ def test_ticks_run_it_with_limits_first_and_orders_after_scoring():
     assert t.index('"hl_limits": hl_limits') < t.index('"stack_limits": stack_limits') < t.index('"hl_books": hl_books') < t.index('"stack": stack')
     f = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
     assert f.index('isolated("stack_limits"') < f.index('isolated("hl_books"') < f.index('isolated("stack", stack)')
+
+
+def test_only_a_leg_paying_at_the_emergency_rate_is_closed(tmp_path):
+    fade = {"xyz:AAA": -0.5, "xyz:BBB": 0.5, "xyz:CCC": 0.1}
+    (tmp_path / "fade_legs.json").write_text(json.dumps({"sunday": "2026-11-08", "targets": fade}), encoding="utf-8")
+    kept, out = s.emergency_exits(tmp_path, fade, {"xyz:AAA": -0.02, "xyz:BBB": 0.02, "xyz:CCC": 0.0099})     # a short pays when negative, a long when positive
+    assert out == ["xyz:AAA", "xyz:BBB"] and kept == {"xyz:CCC": 0.1}
+    assert json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["targets"] == {"xyz:CCC": 0.1}
+    assert s.emergency_exits(tmp_path, {"xyz:AAA": -0.5}, {"xyz:AAA": 0.05}) == ({"xyz:AAA": -0.5}, [])      # a short is being paid
+
+
+def test_an_emergency_rate_closes_a_held_leg_and_it_stays_closed(tmp_path):
+    u = Setup(tmp_path)
+    u.go(SUN + 1 * HOUR)
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    assert u.qty()["xyz:BBB"] > 0
+    u.rate = 0.02                                                                       # BBB is long, and longs pay
+    u.go(SUN + 21 * HOUR)
+    u.rate = 0.0
+    u.go(SUN + 22 * HOUR)
+    q = u.qty()
+    assert "xyz:BBB" not in q and q["xyz:AAA"] < 0
+
+
+def test_a_held_market_with_no_price_is_recorded_and_alerted(tmp_path):
+    u = Setup(tmp_path)
+    u.go(SUN + 1 * HOUR)
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    del u.mids["xyz:AAA"]
+    u.go(SUN + 21 * HOUR)
+    assert json.loads((tmp_path / "last_watch.json").read_text(encoding="utf-8"))["no_price"] == ["xyz:AAA"]
+    sh, ex = tmp_path / "shadow", tmp_path / "x"
+    sh.mkdir()
+    (ex / "stack").mkdir(parents=True)
+    (sh / "summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "start": "2026-11-05"}), encoding="utf-8")
+    (ex / "stack" / "last_run.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "last_traded": "2026-11-10T00:00:00", "status": "traded", "hedge_gap": 0.0}), encoding="utf-8")
+    (ex / "stack" / "last_watch.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "no_price": ["xyz:AAA"]}), encoding="utf-8")
+    assert any("no price" in b for b in hs.check(now=pd.Timestamp("2026-11-10 01:00"), shadow=sh, exec_dir=ex, tape=tmp_path / "t", commit_gb=30.0)[1])
+
+
+def test_the_guard_cuts_each_sleeve_in_proportion_to_its_own_drawdown_from_the_next_day():
+    days = pd.date_range("2026-11-07", periods=4, freq="D")
+    core = pd.Series([0.0, -0.025, 0.01, 0.0], index=days)                               # doubled, a 5 % fall: half of the 10 % limit
+    fade = pd.Series([0.0, 0.0, 0.02, 0.0], index=days)
+    r = x.stack_guard(core, fade) + x.STACK_RESERVE * 0.05 / 365
+    assert r.iloc[1] == pytest.approx(-0.05)                                             # the fall itself is taken whole, as the cut reads the prior day
+    assert r.iloc[2] == pytest.approx(0.02 * 0.5 + 0.02)                                 # the core at half, and the fade with no drawdown of its own at full
+    assert x.stack_guard(core * 0, fade).iloc[2] == pytest.approx(x.stack_return(core * 0, fade).iloc[2])
+
+
+def test_the_guard_can_reach_nothing_and_a_sleeve_can_earn_its_way_back():
+    days = pd.date_range("2026-11-07", periods=4, freq="D")
+    core = pd.Series([-0.06, 0.05, 0.06, 0.01], index=days)                              # doubled, -12 %: past the limit
+    r = x.stack_guard(core, pd.Series(dtype=float, index=pd.DatetimeIndex([]))) + x.STACK_RESERVE * 0.05 / 365
+    assert r.iloc[1] == pytest.approx(0.0)
+    assert r.iloc[3] == pytest.approx(0.02)                                              # its paper record has recovered its peak by then
+
+
+def test_the_guard_matches_the_plain_book_when_nothing_has_fallen():
+    days = pd.date_range("2026-11-07", periods=3, freq="D")
+    core = pd.Series(0.001, index=days)
+    assert x.stack_guard(core, pd.Series(0.01, index=days)).tolist() == pytest.approx(x.stack_return(core, pd.Series(0.01, index=days)).tolist())
+

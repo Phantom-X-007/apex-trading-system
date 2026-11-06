@@ -27,6 +27,7 @@ MAX_DAY_LOSS = 0.08            # the worst backtest day was about half of this
 MAX_ORDER_FRAC = 1.5           # the hedge alone is one times equity
 HYPE_UNITS = 1.0
 PERP_LEV, HYPE_LEV, HYPE_LTV = 5.0, 10.0, 0.65
+EMERGENCY_RATE = 0.01          # an hourly funding rate against a weekend leg that closes it. The highest seen to 2026-11-06 is 0.5 %, and the venue's cap is 4 %
 MAX_ACCRUE_H = 24.0            # a long gap is charged at most this, as the rates in it are not known
 PAPER_EQUITY = 10_000.0
 
@@ -110,6 +111,20 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
     return targets, ""
 
 
+def emergency_exits(state: Path, fade: Dict[str, float], rates: Dict[str, float]) -> Tuple[Dict[str, float], list]:
+    """A weekend leg paying funding at the emergency rate is dropped for the rest of the weekend. A position long pays a positive rate, and a short pays a negative one."""
+    out = [c for c, w in fade.items() if w * rates.get(c, 0.0) / abs(w or 1.0) >= EMERGENCY_RATE]
+    if not out:
+        return fade, []
+    kept = {c: w for c, w in fade.items() if c not in out}
+    p = Path(state) / "fade_legs.json"
+    saved = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    if saved:
+        saved["targets"] = kept
+        hx._save(p, saved)
+    return kept, out
+
+
 def stack_targets(t: dict, fade: Dict[str, float]) -> dict:
     """hl_core's file holds half of capital in the carry book and a third in the hedge. Here each gets the whole of it, and the fade comes on top."""
     perps = {c: 2.0 * float(w) for c, w in t["binance_sleeve_perps"].items()}
@@ -139,7 +154,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     venue, spot = built or build(state, now)
     trigger, px = hx.watch(venue, spot, state, now, MAX_DD, MAX_DAY_LOSS)
-    hx._save(state / "last_watch.json", {"ran": now.isoformat()})
+    stuck = sorted(c for c in venue.account()[1] if not venue.mids().get(c))      # a position with no price cannot be closed or valued
+    hx._save(state / "last_watch.json", {"ran": now.isoformat(), "no_price": stuck})
     note = ""
     try:
         base = hx.read_targets(targets_path)
@@ -153,6 +169,13 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     if base is not None and not limits_only:
         fade, why = fade_targets(state, now, venue.mids(), loader)
         note = why or note
+        if fade:
+            try:
+                fade, closed = emergency_exits(state, fade, venue.rates_fn())
+                if closed:
+                    note = f"funding emergency: closed {','.join(closed)} for the rest of the weekend"
+            except (requests.RequestException, ValueError, KeyError) as e:      # no rates this hour: the legs stay, and the next look tries again
+                note = f"could not read funding for the emergency check: {type(e).__name__}"
     held = {c for c in venue.account()[1] if c.startswith("xyz:")}
     fade_due = not limits_only and base is not None and set(fade) != held
     if not (force or trigger or fade_due or (not limits_only and hx.due(state, now))):

@@ -35,7 +35,7 @@ FADE_MIN_MOVE = 0.01
 CARRY_TOP, CARRY_MIN_NAMES = 40, 15
 INDICES = ("xyz:XYZ100", "xyz:SP500")
 NIGHT_LOCAL = ("xyz:SKHX", "xyz:SMSN", "xyz:HYUNDAI", "xyz:MINIMAX", "xyz:ZHIPU", "xyz:SHEIN", "xyz:GIGADEV", "xyz:CXMT", "xyz:UNITREE", "xyz:CAMBRICON",
-               "xyz:CATL", "xyz:AMEC", "xyz:INNOLIGHT", "xyz:YMTC", "xyz:RELIANCE", "xyz:JIO", "xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")      # single stocks on Asian exchanges. Delisted ones count where history exists
+               "xyz:CATL", "xyz:AMEC", "xyz:INNOLIGHT", "xyz:YMTC", "xyz:RELIANCE", "xyz:JIO", "xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")      # single stocks on Asian exchanges. The delisted ones in this list have no history at the venue
 NIGHT_LATE_CLOSE = ("xyz:KIOXIA", "xyz:SOFTBANK", "xyz:IBIDEN")     # Japan's night session runs to 15:00 UTC, so its closed hours start later
 TWINS = (("xyz:SKHX", "xyz:SKHY"), ("xyz:KR200", "xyz:EWY"), ("xyz:JP225", "xyz:EWJ"))      # one company or one index, listed twice. Same-name markets on other dexes are added to these
 TWIN_ENTER, TWIN_LEAVE, TWIN_MAX_BARS, TWIN_BASE_BARS = 0.01, 0.0025, 30, 180
@@ -43,6 +43,7 @@ LEVERED = (("xyz:SOXL", "xyz:SMH", 3.0), ("xyz:KORU", "xyz:EWY", 3.0), ("xyz:SNX
 LEVER_ENTER, LEVER_BARS = 0.015, 6
 PREMIUM_ENTER, PREMIUM_TOP = 0.001, 20
 US_HOLIDAY_MONDAYS = tuple(pd.Timestamp(t) for t in ("2026-01-19", "2026-02-16", "2026-05-25", "2026-09-07", "2027-01-18", "2027-02-15", "2027-05-31", "2027-07-05", "2027-09-06"))     # NYSE closed. Extend this each year
+GUARD_CORE_DD, GUARD_FADE_DD = 0.10, 0.15      # cluster 74: a sleeve at this drawdown from its own peak is cut to nothing, and in proportion before that
 STACK_RESERVE = 0.25                   # cluster 69: cash borrowed against the HYPE to back the fade's margin, charged every day
 STACK_LIQ_UNITS = 1.25                 # that borrowing brings the hedge's liquidation level closer, as if it held this many units
 CORE_SHARE = 0.75                      # cluster 67: pm_core's share of capital. The rest backs the fade's margin and earns nothing
@@ -54,7 +55,7 @@ COMPLETE = "complete.txt"              # written when the whole history is on di
 
 
 def markets(dex: str) -> List[dict]:
-    """Delisted markets are kept, so the test does not only see what survived."""
+    """Listed and delisted. The venue keeps no candles or funding for a delisted market, though, so those have no history here and every backtest sees only survivors."""
     return post({"type": "meta", "dex": dex})["universe"]
 
 
@@ -483,6 +484,19 @@ def stack_return(core: pd.Series, fade: pd.Series, reserve_rate: float = 0.05) -
     return 2.0 * core + fade.reindex(core.index).fillna(0.0) - STACK_RESERVE * reserve_rate / 365
 
 
+def stack_guard(core: pd.Series, fade: pd.Series, reserve_rate: float = 0.05) -> pd.Series:
+    """Cluster 74. full_stack, with each sleeve cut in proportion to its own drawdown through the prior day. A sleeve keeps its paper record while cut, so it can earn its way back."""
+    fades = fade.reindex(core.index).fillna(0.0)
+    cost = STACK_RESERVE * reserve_rate / 365
+    eq_c, peak_c, eq_f, peak_f, out = 1.0, 1.0, 1.0, 1.0, []
+    for c, f in zip((2.0 * core).to_numpy(), fades.to_numpy()):
+        out.append(c * max(0.0, 1 - (1 - eq_c / peak_c) / GUARD_CORE_DD) + f * max(0.0, 1 - (1 - eq_f / peak_f) / GUARD_FADE_DD) - cost)
+        eq_c *= 1 + c
+        eq_f *= 1 + f
+        peak_c, peak_f = max(peak_c, eq_c), max(peak_f, eq_f)
+    return pd.Series(out, index=core.index)
+
+
 def carry(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, flip: bool = False) -> Tuple[pd.Series, int]:
     w = carry_weights(d, delay, rng, flip)
     P, F = d["P"][w.columns], d["F"][w.columns]
@@ -717,6 +731,11 @@ def run_stack() -> None:
     show("pm_core alone", core)
     show("full_stack", r)
     _show("  gates", report(r, nb + nh + nf))
+    g = stack_guard(core, fade)
+    show("stack_guard", g)
+    _show("  gates", report(g, nb + nh + nf))
+    show("  guard, no fade edge", stack_guard(core, (fade - fade.where(fade != 0).mean()).where(fade != 0, 0.0)))
+    show("  guard, carry edge gone", stack_guard((0.5 * (bc - bc.mean()) + 0.5 * h).dropna()[first:HOLD_END], fade))
     mean = fade.where(fade != 0).mean()
     show("  fade at double cost", stack_return(core, weekend_fade(d, cost_mult=2.0)[0]))
     show("  half the fade's edge", stack_return(core, (fade - mean / 2).where(fade != 0, 0.0)))

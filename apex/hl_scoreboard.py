@@ -1,0 +1,74 @@
+"""Every forward paper book in one table: python -m apex.hl_scoreboard
+
+Reads only. Forward returns are the scored paper records. The backtest column says what each book showed before, with its status, so nobody reads the two as one thing.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+
+from .hl_status import SHADOW, _json
+
+# Book, its files, what its backtest showed. Figures are from docs/HL_EDGE.md, on dates already seen
+BOOKS: Tuple[Tuple[str, str, str], ...] = (
+    ("full_stack", "full_stack", "65.5 % a year, 10 months, passed"),
+    ("stack_guard", "stack_guard", "see docs, cluster 74"),
+    ("multi_fade_100", "multi_fade_100", "43.0 % a year, 10 months, passed"),
+    ("multi_fade_50", "multi_fade_50", "25.7 % a year, 10 months, passed"),
+    ("multi_fade_25", "multi_fade_25", "17.8 % a year, 10 months, passed"),
+    ("pm_core_10", "pm_core_10", "16.3 % a year, 22 months, passed. Lead book"),
+    ("hl_core", "hl_core", "12.9 % a year, 22 months, passed"),
+    ("weekend_fade", "weekend_fade", "+30.5 % over 43 weekends, passed its holdout"),
+    ("weekend_nh", "weekend_nh", "+32.0 % over 39 weekends, seen first"),
+    ("multi_10", "multi_10", "12.3 % a year, passed"),
+    ("night_fade", "night_fade", "failed its holdout"),
+    ("twin_gap", "twin_gap", "failed"),
+    ("lever_gap", "lever_gap", "failed"),
+    ("premium_fade", "premium_fade", "failed development"),
+    ("overnight", "overnight", "failed development"),
+    ("xyz_carry", "xyz_carry", "failed development"),
+    ("xyz_crowd", "xyz_crowd", "failed its holdout"),
+    ("dex_gap", "dex_gap", "failed"),
+)
+
+
+def row(name: str, file: str, shadow: Path) -> Optional[dict]:
+    p = Path(shadow) / f"{file}_daily.parquet"
+    if not p.exists():
+        return None
+    r = pd.read_parquet(p)["net"].dropna()
+    if not len(r):
+        return {"days": 0, "total": 0.0, "dd": 0.0, "worst": 0.0}
+    eq = (1 + r).cumprod()
+    return {"days": int((r.index[-1] - r.index[0]).days) + 1, "total": float(eq.iloc[-1] - 1), "dd": float((1 - eq / eq.cummax().clip(lower=1.0)).max()), "worst": float(r.min())}
+
+
+def verdicts(shadow: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for f in ("summary.json", "xyz_summary.json"):
+        for k, v in _json(Path(shadow) / f).items():
+            if isinstance(v, dict) and "verdict" in v:
+                out[k] = v["verdict"]
+    return out
+
+
+def table(shadow: Path = SHADOW) -> List[str]:
+    v = verdicts(shadow)
+    lines = [f"{'Book':16s} {'Days':>5s} {'Return':>9s} {'Max DD':>8s} {'Worst day':>10s}  {'Verdict':11s} Backtest"]
+    for name, file, back in BOOKS:
+        r = row(name, file, shadow)
+        if r is None:
+            lines.append(f"{name:16s} {'':>5s} {'not started':>9s} {'':>8s} {'':>10s}  {v.get(name, ''):11s} {back}")
+        else:
+            lines.append(f"{name:16s} {r['days']:5d} {r['total']:+9.2%} {r['dd']:8.2%} {r['worst']:+10.2%}  {v.get(name, '?'):11s} {back}")
+    cost = _json(Path(shadow) / "xyz_summary.json").get("weekend_fade_cost") or {}
+    if cost.get("weekends_measured"):
+        lines.append(f"\nweekend_fade at real slippage: {cost['return_real']:+.2%}, against {cost['return_assumed']:+.2%} as assumed, over {cost['weekends_measured']} measured weekends")
+    lines.append("\nPaper only. No real money. A forward return under about 12 weeks says almost nothing.")
+    return lines
+
+
+if __name__ == "__main__":
+    print("\n".join(table()))

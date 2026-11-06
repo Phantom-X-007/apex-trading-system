@@ -34,7 +34,7 @@ MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so s
 HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
-XYZ_BOOKS = ("full_stack", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
+XYZ_BOOKS = ("full_stack", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
 BOOKS = ("pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
@@ -133,6 +133,10 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             small = (cost.get("latest") or {}).get(FADE_ALERT_SIZE) or {}
             if small.get("real_bp") is not None and small.get("weight_measured", 0) >= 0.5 and small["real_bp"] > 2 * small["assumed_bp"]:
                 bad.append(f"weekend_fade's real slippage is {small['real_bp']:.0f} bp against {small['assumed_bp']:.0f} assumed, weekend of {small['sunday']}")
+        for name, err in (xyz.get("book_errors") or {}).items():
+            bad.append(f"{name} was not scored today, so its forward record has a gap: {err}")
+        if xyz.get("growth_lost"):
+            bad.append(f"markets out of growth mode pay ten times the fee: {','.join(xyz['growth_lost'][:12])}. The builder market books assume the lower fee")
         if xyz.get("fade_cost_error"):
             bad.append(f"weekend_fade's cost check failed: {xyz['fade_cost_error']}")
         if xyz_age > BOOK_STALE_H:
@@ -151,6 +155,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         lines.append(f"Runner {mode}: last traded {age:.1f} h ago, latest cycle {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
         if age > RUNNER_STALE_H:
             bad.append(f"{mode} runner has not traded for {age:.0f} h")
+        stuck = _json(d / "last_watch.json").get("no_price")
+        if stuck:
+            bad.append(f"{mode} runner holds markets with no price, so they cannot be closed or valued: {','.join(stuck)}")
         if mode == "stack":
             use = run.get("margin_use")
             lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding paid {run.get('funding_paid', 0):+,.2f}, margin use {use if use is not None else 'n/a'}")

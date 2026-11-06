@@ -261,3 +261,36 @@ def test_status_shows_real_cost_and_alerts_only_on_a_measured_double(tmp_path):
     (s / "xyz_summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "fade_cost_error": "ValueError: boom"}), encoding="utf-8")
     assert any("cost check failed" in b for b in hs.check(now=now, **args)[1])
 
+
+def test_one_books_fault_costs_only_that_book_and_is_reported(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise ValueError("broke")
+    monkeypatch.setattr(z.x, "twin_gap", boom)
+    out = z.score(small_world(), NOW, tmp_path)
+    assert "broke" in out["book_errors"]["twin_gap"] and "lever_gap" in out and "weekend_fade" in out and "twin_gap" not in out
+    s = tmp_path / "shadow"
+    s.mkdir()
+    (s / "summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "start": "2026-11-05"}), encoding="utf-8")
+    (s / "xyz_summary.json").write_text(json.dumps({"ran": "2026-11-10T00:00:00", "book_errors": {"twin_gap": "ValueError: broke"}, "growth_lost": ["xyz:AAA"]}), encoding="utf-8")
+    bad = hs.check(now=pd.Timestamp("2026-11-10 01:00"), shadow=s, exec_dir=tmp_path / "x", tape=tmp_path / "t", commit_gb=30.0)[1]
+    assert any("twin_gap was not scored" in b for b in bad) and any("growth mode" in b and "xyz:AAA" in b for b in bad)
+
+
+def test_a_market_leaving_growth_mode_is_kept_on_the_list_and_one_never_in_it_is_not():
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        assert z.watch_growth(pd.Series({"a": True, "b": False}), t) == []
+        assert z.watch_growth(pd.Series({"a": False, "b": False}), t) == ["a"]
+        assert z.watch_growth(pd.Series({"a": True, "b": False}), t) == ["a"]            # the alert does not clear itself
+
+
+def test_the_scoreboard_shows_started_and_unstarted_books(tmp_path):
+    from apex import hl_scoreboard as sb
+    pd.Series([0.01, -0.02], index=pd.date_range("2026-11-07", periods=2, freq="D")).to_frame("net").to_parquet(tmp_path / "weekend_fade_daily.parquet")
+    (tmp_path / "xyz_summary.json").write_text(json.dumps({"weekend_fade": {"verdict": "COLLECTING"}, "weekend_fade_cost": {"weekends_measured": 1, "return_real": 0.001, "return_assumed": 0.002}}), encoding="utf-8")
+    text = "\n".join(sb.table(tmp_path))
+    line = [l for l in text.splitlines() if l.startswith("weekend_fade ")][0]
+    assert "-1.02%" in line and "COLLECTING" in line and "2.00%" in line
+    assert "not started" in [l for l in text.splitlines() if l.startswith("full_stack")][0] and "at real slippage: +0.10%" in text and "No real money" in text
+

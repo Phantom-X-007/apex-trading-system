@@ -28,8 +28,8 @@ TAPE = Path("data/hl/tape")
 COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside the record is the first
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-DD_LIMIT = {"full_stack": 0.25}        # this book is registered to take more risk, so it has its own limit
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+DD_LIMIT = {"full_stack": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -160,17 +160,38 @@ def after_real_costs(daily: pd.Series, rows: List[dict], size: float = COST_SIZE
     return out
 
 
+def watch_growth(growth: pd.Series, state: Path) -> List[str]:
+    """Markets that have left growth mode since first seen. Their fee is ten times higher, and the books assume today's fee on all dates. Kept until cleared by hand, as the change is permanent for the book's costs."""
+    p = Path(state) / "growth_seen.json"
+    seen = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"on": [], "lost": []}
+    now_on = {c for c, on in growth.items() if on}
+    lost = sorted(set(seen["lost"]) | (set(seen["on"]) - now_on))
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"on": sorted(set(seen["on"]) | now_on), "lost": lost}), encoding="utf-8")
+    tmp.replace(p)
+    return lost
+
+
 def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
-    books = {"weekend_fade": x.weekend_fade(d)[0], "night_fade": x.night_fade(d)[0], "overnight": x.overnight(d)[0], "xyz_carry": vol_target(x.carry(d)[0], TARGET_VOL, 365), "xyz_crowd": vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": x.dex_gap(d)[0],
-             "weekend_nh": x.weekend_fade(d, skip_holidays=True)[0], "twin_gap": x.twin_gap(d)[0], "lever_gap": x.lever_gap(d)[0], "premium_fade": x.premium_fade(d)[0]}
+    books = {"weekend_fade": lambda: x.weekend_fade(d)[0], "night_fade": lambda: x.night_fade(d)[0], "overnight": lambda: x.overnight(d)[0], "xyz_carry": lambda: vol_target(x.carry(d)[0], TARGET_VOL, 365),
+             "xyz_crowd": lambda: vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": lambda: x.dex_gap(d)[0], "weekend_nh": lambda: x.weekend_fade(d, skip_holidays=True)[0],
+             "twin_gap": lambda: x.twin_gap(d)[0], "lever_gap": lambda: x.lever_gap(d)[0], "premium_fade": lambda: x.premium_fade(d)[0]}
     plain = x.held(d)
     held = append_days(state / "overnight_held_daily.parquet", plain[plain.index >= start])
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0}
-    for name, r in books.items():
-        kept = append_days(state / f"{name}_daily.parquet", r[r.index >= start])
-        out[name] = verdict(name, kept, now, held if name == "overnight" else None, start)
+    for name, fn in books.items():
+        try:                                               # one book's fault must not cost the others a day of their record
+            r = fn()
+            kept = append_days(state / f"{name}_daily.parquet", r[r.index >= start])
+            out[name] = verdict(name, kept, now, held if name == "overnight" else None, start)
+        except Exception as e:
+            out.setdefault("book_errors", {})[name] = f"{type(e).__name__}: {str(e)[:160]}"
+    try:
+        out["growth_lost"] = watch_growth(d["growth"], state)
+    except Exception as e:                                 # a watch must not stop the record
+        out.setdefault("book_errors", {})["growth_watch"] = f"{type(e).__name__}: {str(e)[:160]}"
     try:
         rows = record_fade_costs(d, now, state, tape, start)
         fade = pd.read_parquet(state / "weekend_fade_daily.parquet")["net"]
@@ -187,6 +208,7 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
             out[name] = verdict(name, kept, now, core, start)
         fade_days = pd.read_parquet(state / "weekend_fade_daily.parquet")["net"]
         out["full_stack"] = verdict("full_stack", append_days(state / "full_stack_daily.parquet", x.stack_return(core, fade_days)), now, core, start)
+        out["stack_guard"] = verdict("stack_guard", append_days(state / "stack_guard_daily.parquet", x.stack_guard(core, fade_days)), now, core, start)
     tmp = state / "xyz_summary.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, indent=1))

@@ -632,7 +632,7 @@ The owner rejects 15 to 20 % a year and wants the leading edge. Another crypto p
 
 What was found, 2026-11-06:
 
-- `xyz` lists 120 live markets with about $9.6B a day, `io` 14 with about $153M, `para` 33 with about $9M. All are perps on stocks, indices and commodities. 23 delisted `xyz` markets are kept in the data. The oldest history starts 2025-10-13, and most start in 2026.
+- `xyz` lists 120 live markets with about $9.6B a day, `io` 14 with about $153M, `para` 33 with about $9M. All are perps on stocks, indices and commodities. The oldest history starts 2025-10-13, and most start in 2026. **Correction, 2026-11-06: this first said 23 delisted `xyz` markets were kept in the data. They are not. See "Survivorship" below.**
 - Fees ([trade.xyz](https://docs.trade.xyz/perp-mechanics/fees)): growth mode taker 0.9 bp and maker 0.3 bp at the base tier, standard taker 9 bp and maker 3 bp. 132 of 143 `xyz` markets show growth mode. This is the deployer's choice with a 30-day cooldown, so it can end. The crypto books pay 4.5 bp.
 - Spreads now are 0.1 to 4.4 bp on the top 30, with $3k to $3M within 5 bp a side. These are one Friday snapshot.
 - Pricing ([oracle](https://docs.trade.xyz/perp-mechanics/oracle-price), [specifications](https://docs.trade.xyz/llms-full.txt)): when the underlying is shut, the oracle follows this venue's own book, and when external prices return it snaps to them on the next tick. US stocks are external from Sunday 8:05 PM ET to Friday 8:00 PM ET. Commodities from Sunday 6 PM to Friday 5 PM ET. Weekend mark bounds are 2 % on SP500, 3.5 % on XYZ100, 4 to 5 % on metals and oil, and mostly 5 to 10 % on single stocks.
@@ -733,7 +733,7 @@ The dates have all been seen, the fade is one thin 43-weekend result, and its re
 
 If `weekend_fade` is real, the same mechanism should appear on weeknights wherever the home exchange shuts and the oracle follows this venue's own book until it reopens. That gives about four times the events and a test that does not lean on weekends. Only the session rules and market names were read to set this, from the [specification index](https://docs.trade.xyz/perpetuals/specifications-and-schedules/specification-index.md), and no return for these hours. Firm-wide trial count goes to 66.
 
-- Markets: single stocks listed on Asian exchanges. Korea `SKHX`, `SMSN`, `HYUNDAI`. Hong Kong `MINIMAX`, `ZHIPU`, `SHEIN`. China `GIGADEV`, `CXMT`, `UNITREE`, `CAMBRICON`. India `RELIANCE`, `JIO`. Japan `KIOXIA`, `SOFTBANK`. Delisted `CATL`, `AMEC`, `INNOLIGHT`, `YMTC` and `IBIDEN` are included where history exists. US-listed versions such as `SKHY`, `TSM` and `BABA` are left out, as they trade on external prices 24/5, and so are the indices, whose closed hours are short or follow futures.
+- Markets: single stocks listed on Asian exchanges. Korea `SKHX`, `SMSN`, `HYUNDAI`. Hong Kong `MINIMAX`, `ZHIPU`, `SHEIN`. China `GIGADEV`, `CXMT`, `UNITREE`, `CAMBRICON`. India `RELIANCE`, `JIO`. Japan `KIOXIA`, `SOFTBANK`. Delisted `CATL`, `AMEC`, `INNOLIGHT`, `YMTC` and `IBIDEN` were named too, but have no history at the venue. US-listed versions such as `SKHY`, `TSM` and `BABA` are left out, as they trade on external prices 24/5, and so are the indices, whose closed hours are short or follow futures.
 - Reference price at 12:00 UTC, or 16:00 UTC for Japan, whose night session ends at 15:00. Monday to Thursday nights: if the move to 20:00 UTC is 1 % or more, go against it at 20:00 and close at 04:00 UTC. Every reopening falls inside that window: Japan 23:20, Korea 00:01, Hong Kong and China 01:30, India 03:45. Sunday nights belong to `weekend_fade`, so no event is counted twice.
 - Size, filters, costs and doubled entry slippage as `weekend_fade`, at one times capital per night. The late version reads the move a bar earlier. Control: random direction, 30 runs, mean at or below zero. Development through 2026-06-30, holdout to 2026-11-06, opened once. The bar is unchanged.
 - It is scored forward from 2026-11-07 either way, verdict at 12 weeks. Exchange holidays are not removed, as that history is not on file, so some nights have no reopening. That can only weaken the result.
@@ -798,6 +798,42 @@ An idea looked at and not tested: leveraged ETFs decay, so short `SOXL` against 
 **Cluster 72: `premium_fade`.** While external prices run the oracle is fair value, and the premium in the funding history says how far this market has left it. Among the 20 most traded `xyz` markets with $1M a day, from Monday 04:00 to Friday 20:00 UTC, go against a premium of 10 bp or more for one 4-hour bar, at inverse 30-day volatility and one times capital. Round trip each bar. Late version a bar later. Random-side control mean at or below zero. Development to 2026-06-30, locked holdout to 2026-11-06, opened once at the usual bar.
 
 **Cluster 73: `weekend_nh`.** `weekend_fade`, skipping weekends where US stocks stay shut on the Monday, as no reopening of theirs falls in the window. This comes from reading `weekend_fade`'s table: the four such weekends, 2026-01-19, 02-16, 05-25 and 09-07, made -0.56 %, nothing, -0.51 % and -0.01 %. It fits the mechanism, and it is four weekends seen first, so its backtest proves nothing. It is scored beside `weekend_fade` to see whether that holds. The holiday list needs extending each year, and `weekend_fade` and `full_stack` stay as registered.
+
+### Clusters 70 to 73 results: all four add nothing
+
+At 71 trials.
+
+| Book | Sharpe | Return | Late | Double cost | Standard fee | Control | Verdict |
+|---|---|---|---|---|---|---|---|
+| `twin_gap`, 2026-04-19 on, 568 trades | -2.49 | -6.62 % | -3.33 | -5.65 | -4.66 | random side mean -4.90, best -3.73 | fails |
+| `lever_gap`, 2026-08-16 on, 258 trades | -3.57 | -2.08 % | -5.70 | -8.56 | -8.99 | random side mean -6.51, best -3.08 | fails |
+| `premium_fade`, development | -0.72 | -24.53 % | -0.32 | -2.12 | -4.04 | random mean -1.45, best 1.03 | fails, locked |
+
+`twin_gap` and `lever_gap` beat their random-side controls, whose cost alone is the loss, so some convergence may be real and costs take it. Whether resting orders could keep it is a question for the tape, not for more variants on these dates. They keep their paper records.
+
+`weekend_nh` on seen dates: +31.96 % against `weekend_fade`'s +30.54 %, Sharpe 2.79 against 2.67, as four weekends would suggest. It proves nothing and is scored forward.
+
+### Survivorship: delisted markets are missing from every backtest here
+
+Checked on 2026-11-06. The venue returns no candles and no funding for delisted markets: 23 on `xyz`, 5 on `io`, and 6 of 7 on `para` have no history at all. So 16 % of `xyz`'s listings cannot be seen, and every builder market backtest here sees only survivors. This cannot be repaired. It should matter less for a fade or a hedged book than for one that only buys, and `weekend_fade`'s legs were mostly short, but the size of the bias is unknown, and it is another reason to discount these results. The tape, now holding 80 of these markets, keeps what the venue will not, so forward data will not have this fault for markets on tape.
+
+### Failure cases measured, 2026-11-06, and what they changed
+
+The owner asked what edge cases were not covered. Measured on the record, so that a guard is added only for what can happen:
+
+| Case | What the record shows | What was done |
+|---|---|---|
+| Funding spike on a weekend leg (venue cap 4 % an hour) | Highest in any market 0.50 % an hour. Of 690 legs, worst 8-hour cost 0.60 %, 99th percentile 0.20 %, and per weekend funding paid the book 0.013 %. Only 3 legs entered above 0.05 %/h against them, and they paid +0.005 % | No entry filter: it would do nothing. An emergency exit at 1 % an hour in the paper runner, which has never fired on this record |
+| Market left growth mode | Five live markets are already out: `GOLD`, `MSTR`, `PURRDAT`, `STRC`, `BMNR`. They pay the standard rate in the backtests | A daily watch and alert if any market leaves |
+| Position with no price, such as a halt or delisting | No live market had its last bar before 2026-11-01. Delisted ones cannot be checked, as above. 0.46 % of live 4-hour bars had no trades | An alert when a held market has no price |
+| One book's fault during scoring | Would have cost every book that day's record | Each book is scored apart, and a failure is reported |
+| A US holiday Monday | Four weekends with no US reopening in the window, none positive | `weekend_nh`, scored beside the registered book |
+
+`python -m apex.hl_scoreboard` now shows every forward book in one table, with its backtest and verdict.
+
+### Cluster 74: `stack_guard` (registered 2026-11-06, before running)
+
+Pods are cut as they lose, so a broken strategy cannot take the book down with it. Here `full_stack` is run with `pm_core`'s doubled stream multiplied by max(0, 1 - drawdown / 10 %) and the fade's by max(0, 1 - drawdown / 15 %), each from its own peak through the prior day. A sleeve's paper record carries on while it is cut, so it can return. Firm-wide trial count goes to 72. The limits are set from each sleeve's record: about twice its seen drawdown, 5.1 % and 4.1 %, with room for the fade's thin evidence, so these dates were seen in setting them, and only a forward run can confirm it. Cluster 35's pod rule helped on crypto and hurt on macro, so a better result is not assumed. Over seen dates this may well earn less than `full_stack`. Its purpose is a smaller loss when a sleeve breaks, which this record has barely tested, so it is also run with the fade's edge and the carry book's edge removed. It is scored from 2026-11-07, verdict at 26 weeks, on `full_stack`'s rule.
 
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
