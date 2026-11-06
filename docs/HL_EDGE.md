@@ -762,6 +762,29 @@ What this cannot show:
 - Whether size is available: the fade's limit applies to the whole account, tens of thousands of dollars.
 - **What a venue failure costs, which no backtest here contains.** At one times capital in spot HYPE, a 50 % fall in HYPE with the short's gain out of reach is a 50 % loss, and the fade and carry positions would be stuck on the same venue. Stacking does not create this risk, but it stops any of the capital being elsewhere.
 
+### Cluster 69 result: `full_stack` passes every gate on seen dates
+
+2025-12-01 to 2026-09-30, at 67 trials. Hedge liquidation level +200 % by our reading of the formula, with no liquidations. Estimated margin use on live targets 41 % of what the HYPE could back, before any fade, and about 71 % with one, at assumed leverage.
+
+| Case | 10 months | Annual | Sharpe | Max DD | Worst day |
+|---|---|---|---|---|---|
+| `pm_core` alone | +11.41 % | 13.85 % | 2.47 | 2.55 % | -0.85 % |
+| **`full_stack`** | **+52.11 %** | **65.47 %** | **3.46** | **5.98 %** | **-3.42 %** |
+| Fade at double cost | +43.75 % | 54.61 % | 3.04 | 6.54 % | -3.50 % |
+| Half the fade's edge | +34.95 % | 43.32 % | 2.55 | 8.02 % | -3.74 % |
+| No fade edge | +19.68 % | 24.07 % | 1.56 | 10.34 % | -4.06 % |
+| HYPE funding halved | +46.45 % | 58.11 % | 3.17 | 6.59 % | -3.43 % |
+| Carry book's edge gone | +36.01 % | 44.66 % | 2.56 | 8.52 % | -3.46 % |
+| All three edges halved | +22.85 % | 28.03 % | 1.78 | 10.28 % | -3.76 % |
+
+All gates pass: PSR 1.00, DSR 0.98, bootstrap 95 % drawdown 9.3 %, profit factor 1.75. This is not 65 % a year in hand. Ten seen months, one good stretch for all three, and a book chosen after seeing its parts. The stress rows take away edge but contain no venue failure, and the limits written under the registration all apply, above all the question of whether one account can hold it and the size limit of tens of thousands of dollars. Under its rule it is scored from 2026-11-07 and runs on the paper venue. `pm_core` stays the lead until a verdict says otherwise.
+
+The first real test of the paper runner, with live prices, funding rates and targets in a scratch folder, sent 32 orders with none failed, a hedge gap of zero, and the weekend trade on and off at its hours.
+
+### Correction: what `hl_core`'s paper runner measures
+
+`PaperVenue` charges no funding, by design: it exists to exercise orders. So its equity, reported to the owner on 2026-11-06 as +0.50 %, leaves out the funding that is most of a carry book's income, and is not a measure of the book. The scored record, `hl_core_daily.parquet`, is. The new runner has funding.
+
 ### Forward rules for all four (registered 2026-11-06, before any backtest of them was read)
 
 The owner wants them all running. All four are scored on paper from 2026-11-07 **whatever their backtests show**, with no capital and no orders, because these samples are short and forward days are the only evidence nobody could have fitted. Each scored day stays as scored. Costs and rules are as above, using each market's fee status at the time of scoring.

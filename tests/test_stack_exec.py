@@ -195,6 +195,12 @@ def test_a_large_hype_move_on_a_limit_pass_resizes_the_hedge_and_keeps_the_weeke
     assert after["xyz:AAA"] == pytest.approx(q["xyz:AAA"], rel=0.05) and after["xyz:BBB"] == pytest.approx(q["xyz:BBB"], rel=0.05)
 
 
+def test_a_limit_pass_never_trades_on_schedule(tmp_path):
+    u = Setup(tmp_path)
+    u.go(pd.Timestamp("2026-11-07 09:00"))
+    assert u.go(pd.Timestamp("2026-11-08 12:00"), limits_only=True)[0]["status"] == "watched"            # the day's trade is due, and this pass leaves it
+
+
 def test_there_is_no_way_to_anything_but_paper():
     src = Path("apex/live/stack_exec.py").read_text(encoding="utf-8")
     assert "HyperliquidTestnetVenue" not in src and "HL_TESTNET" not in src and "testnet: bool" not in src
