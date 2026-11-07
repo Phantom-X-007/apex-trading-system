@@ -4,7 +4,8 @@ FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY deploy/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# wheels only: a source build is slow and can hang on a small server, and fails here instead of half-way
+RUN pip install --no-cache-dir --only-binary :all: -r requirements.txt
 
 COPY pyproject.toml ./
 COPY apex ./apex
