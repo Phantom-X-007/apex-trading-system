@@ -231,3 +231,29 @@ def test_hl_weights_take_a_wider_list():
     w50 = e.hl_weights(noise(D), D, top=50)
     w100 = e.hl_weights(noise(D), D, top=100)
     assert (w50.iloc[200] != 0).sum() < (w100.iloc[200] != 0).sum()
+
+
+def test_premium_liquidity_ends_the_day_before_entry():
+    C, U, _ = stocks()
+    k = 100 - e.PRE_DAYS
+    low, high = e.MIN_USD * 0.8, e.MIN_USD * 1.4
+    v = [low if j % 2 == 0 else high for j in range(len(C))]
+    U["AAA"] = v
+    U.iloc[k - 30, 0], U.iloc[k - 29, 0], U.iloc[k, 0] = low, low, high
+    window = U["AAA"].iloc[k - 30:k]
+    assert window.median() < e.MIN_USD <= U["AAA"].iloc[k - 29:k + 1].median()    # today would tip it
+    assert e.premium_weights(rows((C.index[100], "AAA", 1.0)), C, U)["AAA"].sum() == 0
+
+
+def test_pead_long_needs_the_price_to_agree_too():
+    C, U, _ = stocks()
+    i = 100
+    C.iloc[i + 1, 0] = C.iloc[i - 1, 0] * 0.95
+    assert len(e.pead_events(rows((C.index[i], "AAA", 6.0)), C, U)) == 0
+
+
+def test_spread_median_ends_the_day_before():
+    idx = pd.date_range("2024-01-01", periods=151)
+    s = pd.Series(np.where(np.arange(151) % 2 == 0, 1.0, 2.0), index=idx)
+    s.iloc[150] = 2.0                              # 150 earlier readings, half each, median 1.5. With today it would be 2
+    assert e.spread_scale(s).iloc[150] == pytest.approx(2.0 / 1.5)

@@ -41,6 +41,8 @@ WARMUP_DAYS = 45
 INTEREST_8H = 1e-4
 CLAMP_8H = 5e-4
 CASH_HURDLE = 0.04
+WIDE_TOP = 100                     # cluster 126: carry_wide's list
+WIDE_SCALE = 4.56                 # the median vol scale of that book over its record
 STAGGER_SCALE = 3.75                # the same for the seven-weekday book, whose lower volatility takes a larger scale
 SLEEVE_SCALE = 3.46                # the median vol scale of binance_carry over its record, used until it has 30 live days
 MIN_LIVE_DAYS = 30
@@ -148,9 +150,9 @@ def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> 
 
 
 # ------------------------------------------------------------------------------------------------ binance carry
-def carry_weights(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, days: Tuple[int, ...] = (0,)) -> pd.DataFrame:
+def carry_weights(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, days: Tuple[int, ...] = (0,), top: int = TOP, floor: float = 5e5) -> pd.DataFrame:
     """Top and bottom third of the 50 largest, volatility-normalised, rebalanced on the given weekdays: Mondays, or all seven at a seventh each (cluster 98). `signal` is already what was known at each close."""
-    elig, _ = universe(V, TOP, 5e5)
+    elig, _ = universe(V, top, floor)
     dvol = np.log(P).diff().rolling(30, min_periods=10).std()
     w = (balanced(signal.where(elig)) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
     w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0) * RISK_UNIT
@@ -333,13 +335,17 @@ def score_pm(hype: pd.DataFrame, carry_net: pd.Series, borrow: pd.Series, state:
 
 
 def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series, state: Path) -> dict:
-    """Cluster 98: pm_core at 1 with the carry sleeve split over all seven weekdays, for full_stack_7. Paper only, and the order runner still trades the Monday book."""
+    """Clusters 98 and 126: pm_core at 1 with the carry sleeve split over all seven weekdays, on 50 and on 100 names, for full_stack_7 and full_stack_w. Paper only, and the order runner still trades the Monday book."""
     from ..hl_pm import BORROW, pm_hype
-    w = carry_weights(d["signal"], d["P"], d["V"], days=tuple(range(7)))
-    raw = carry_score(w, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
-    r = core_score(raw, pm_hype(hype, 1.0, borrow=borrow.reindex(hype.index).ffill().fillna(BORROW))[0], start=MULTI_START, fallback=STAGGER_SCALE)
-    r.to_frame("net").to_parquet(state / "pm_core_7_daily.parquet")
-    return {"pm_core_7": verdict_core(r)}
+    sleeve = pm_hype(hype, 1.0, borrow=borrow.reindex(hype.index).ffill().fillna(BORROW))[0]
+    out = {}
+    for label, top, floor, scale in (("pm_core_7", TOP, 5e5, STAGGER_SCALE), ("pm_core_w", WIDE_TOP, 1e6, WIDE_SCALE)):
+        w = carry_weights(d["signal"], d["P"], d["V"], days=tuple(range(7)), top=top, floor=floor)
+        raw = carry_score(w, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
+        r = core_score(raw, sleeve, start=MULTI_START, fallback=scale)
+        r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        out[label] = verdict_core(r)
+    return out
 
 
 def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] = None) -> dict:

@@ -148,6 +148,11 @@ if __name__ == "__main__":
             return stack_exec.hourly()                                 # paper only: this module has no other venue
         isolated("stack", stack)
 
+        def hl_outcomes():
+            from apex import hl_outcomes as ho
+            return ho.tick()                                           # reads and scores only: it has no orders or keys
+        isolated("hl_outcomes", hl_outcomes)
+
         def hl_xyz():
             from apex.fund import xyz_shadow
             return xyz_shadow.tick()

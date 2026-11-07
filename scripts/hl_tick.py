@@ -73,12 +73,16 @@ def hl_xyz():
     return limited("import json; from apex.fund import xyz_shadow; print(json.dumps(xyz_shadow.tick(), default=str))")
 
 
+def hl_outcomes():
+    return limited("import json; from apex import hl_outcomes; print(json.dumps(hl_outcomes.tick(), default=str))", 10 * 60)
+
+
 def hl_health():
     from apex.hl_status import alert
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "hl_xyz": hl_xyz, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "hl_xyz": hl_xyz, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

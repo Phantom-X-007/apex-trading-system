@@ -345,36 +345,53 @@ def test_carry_weights_all_seven_days_are_the_mean_of_each_and_monday_stays_the_
     assert (seven.diff().abs().sum(axis=1).iloc[40:] > 0).all()
 
 
-def test_full_stack_7_waits_for_its_core_and_uses_the_seven_day_one(tmp_path):
+@pytest.mark.parametrize("book,core", [("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet")])
+def test_stack_books_wait_for_their_core_and_use_it(tmp_path, book, core):
     from apex.fund import xyz_shadow as zs
     days = pd.date_range(zs.START, periods=3)
     now = days[-1] + pd.Timedelta(days=1)
     pd.DataFrame({"net": [0.01, 0.0, -0.01]}, index=days).to_parquet(tmp_path / "weekend_fade_daily.parquet")
     pd.DataFrame({"net": [0.5, 0.5, 0.5]}, index=days).to_parquet(tmp_path / "pm_core_10_daily.parquet")
-    assert zs.score_stack7(tmp_path, now) is None
-    pd.DataFrame({"net": [0.001, 0.002, 0.003]}, index=days).to_parquet(tmp_path / "pm_core_7_daily.parquet")
-    assert zs.score_stack7(tmp_path, now) is not None
-    kept = pd.read_parquet(tmp_path / "full_stack_7_daily.parquet")["net"]
+    assert zs.score_stack_core(book, core, tmp_path, now) is None
+    pd.DataFrame({"net": [0.001, 0.002, 0.003]}, index=days).to_parquet(tmp_path / core)
+    assert zs.score_stack_core(book, core, tmp_path, now) is not None
+    kept = pd.read_parquet(tmp_path / f"{book}_daily.parquet")["net"]
     assert kept.iloc[0] == pytest.approx(2 * 0.001 + 0.01 - 0.25 * 0.05 / 365)
-    assert zs.DD_LIMIT["full_stack_7"] == 0.25 and zs.WEEKS["full_stack_7"] == 26
+    assert zs.DD_LIMIT[book] == 0.25 and zs.WEEKS[book] == 26
 
 
-def test_score_stagger_uses_all_seven_days_and_writes_its_own_file(tmp_path, monkeypatch):
+def test_score_stagger_writes_both_books_each_on_its_own_list(tmp_path, monkeypatch):
     from apex import hl_pm
     from apex.fund import hl_shadow as hs
     days = pd.date_range(hs.MULTI_START, periods=5)
-    seen = {}
+    seen = []
 
-    def weights(signal, P, V, days=(0,)):
-        seen["days"] = days
-        return "w"
+    def weights(signal, P, V, days=(0,), top=50, floor=5e5):
+        seen.append((days, top, floor))
+        return top
 
     monkeypatch.setattr(hs, "carry_weights", weights)
-    monkeypatch.setattr(hs, "carry_score", lambda w, P, V, F, start: pd.DataFrame({"net": 0.001}, index=days))
+    monkeypatch.setattr(hs, "carry_score", lambda w, P, V, F, start: pd.DataFrame({"net": 0.001 if w == 50 else 0.003}, index=days))
     monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=days), 0))
     d = {"signal": None, "P": None, "V": None, "F": None}
     out = hs.score_stagger(d, pd.DataFrame(index=days), pd.Series(dtype=float), tmp_path)
-    assert seen["days"] == tuple(range(7))
-    r = pd.read_parquet(tmp_path / "pm_core_7_daily.parquet")["net"]
-    assert r.iloc[0] == pytest.approx(0.5 * 0.001 * hs.STAGGER_SCALE + 0.5 * 0.002)
-    assert out["pm_core_7"]["verdict"] == "COLLECTING"
+    assert seen == [(tuple(range(7)), 50, 5e5), (tuple(range(7)), 100, 1e6)]
+    a = pd.read_parquet(tmp_path / "pm_core_7_daily.parquet")["net"]
+    w = pd.read_parquet(tmp_path / "pm_core_w_daily.parquet")["net"]
+    assert a.iloc[0] == pytest.approx(0.5 * 0.001 * hs.STAGGER_SCALE + 0.5 * 0.002)
+    assert w.iloc[0] == pytest.approx(0.5 * 0.003 * hs.WIDE_SCALE + 0.5 * 0.002)
+    assert out["pm_core_w"]["verdict"] == "COLLECTING"
+
+
+def test_carry_weights_take_a_wider_list():
+    from apex.fund import hl_shadow as hs
+    idx = pd.date_range("2025-01-01", periods=120)
+    rng = np.random.default_rng(1)
+    cols = [f"C{i}" for i in range(120)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.02, (120, 120)), axis=0)), index=idx, columns=cols)
+    V = pd.DataFrame(np.tile(np.arange(120, 0, -1) * 1e6, (120, 1)), index=idx, columns=cols)
+    sig = pd.DataFrame(rng.normal(size=(120, 120)), index=idx, columns=cols)
+    a = hs.carry_weights(sig, P, V, days=tuple(range(7)))
+    b = hs.carry_weights(sig, P, V, days=tuple(range(7)), top=100, floor=1e6)
+    assert (a.iloc[100] != 0).sum() < (b.iloc[100] != 0).sum()
+    assert (b.iloc[100, 100:] == 0).all()

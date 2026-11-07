@@ -1218,3 +1218,50 @@ Each must also beat plain carry on the same dates: 1.29 on development and 1.61 
 - **Cluster 123: `carry_tight`.** Only the 10 most extreme on each side.
 - **Cluster 124: `carry_wide`.** The 100 largest rather than 50. This would matter most for capacity.
 - **Cluster 125: `venue_blend`.** Signal from the mean of Binance and this venue's funding, not Binance's alone.
+
+### Clusters 116 to 125 results (recorded 2026-11-07; 114 and 115 wait for their data)
+
+| Sleeve | Development Sharpe | Late / double | Control | Holdout Sharpe | Result |
+|---|---|---|---|---|---|
+| `fomc_drift` | 0.34 | -0.88 / -0.15 | mean -0.59, sd 0.25 | locked | Fails. Strong to 2009, then gone: 2016 -1.55, 2017 -1.35, 2018 -2.58 |
+| `spy_vrp` | 0.05 | -0.04 / -0.52 | -0.05, 0.16 | locked | Fails |
+| `vix_curve` | -0.11 | -0.09 / -1.02 | -0.15, 0.17 | locked | Fails |
+| `credit_timing` | 0.07 | 0.18 / -0.67 | -0.07, 0.19 | locked | Fails |
+| `risk_on_btc` | 0.24 | 0.14 / 0.20 | 0.34, 0.31 | locked | Fails |
+| `carry_spread` | 1.39, plain 1.29 | 1.31 / 1.06 | -1.32 | 0.67, plain 1.45; late 0.61, double 0.21 | Survives its bar and is below plain on the holdout, so it adds nothing |
+| `hl_har7` | 1.51, plain 1.29 | 1.54 / 1.24 | -1.56 | 0.99, plain 1.45; late 1.05, double 0.66 | The same |
+| `carry_tight` | 0.11 | 0.15 / -0.09 | -1.27 | locked | Fails |
+| **`carry_wide`** | **1.60, plain 1.29** | 1.46 / 1.28 | -1.70 | **1.97, plain 1.45; total +29.06 %, DD 6.4 %; late 1.96, double 1.53** | **Survives and beats plain on both** |
+| `venue_blend` | 0.70 | 0.68 / 0.44 | -1.35 | locked | Fails |
+
+### Cluster 126: `carry_wide`, checked on the venue's liquidity, and in the stack (run 2026-11-07, all dates seen)
+
+By size of list, development and holdout Sharpe: 30 names 1.09 and 0.41, 50 names 1.29 and 1.45, 75 names 1.51 and 1.46, 100 names 1.60 and 1.97. At 125 and more, 1.59 and 1.76: the $1M volume floor binds, so the list stops growing at about 97 names. That shape is rising then flat, not one lucky setting, though 100 itself is the best of the holdout row and that figure is a little flattered. It holds 79 names on average, and 44 % of its gross is outside the 50 largest. The median name held trades $5.0M a day and the 10th percentile $1.3M, so its capacity is less than the name suggests, and $1M-a-day coins will not take large orders.
+
+Extra slippage per side on all but the 10 largest, holdout Sharpe, 100 names against 50: none 1.97 and 1.45, 5 bp 1.77 and 1.29, 10 bp 1.58 and 1.13, 20 bp 1.18 and 0.81, 40 bp 0.39 and 0.18. So it stays ahead at every level, and cost does matter.
+
+The stack over its ten months, one book on each list, with the fade, half the fade, and with no fade at all:
+
+| Carry | With fade | Half | None | DD with fade |
+|---|---|---|---|---|
+| Seven weekdays, 50 names | 74.4 % | 53.4 % | 34.5 % | 5.06 % |
+| `carry_wide`, 100 names | 82.0 % | 60.0 % | 40.4 % | 6.03 % |
+
+These ten months were carry's best: Sharpe 2.86 in 2026, against 1.60 on development. "No fade" here means not trading it, which is different from the 24.07 % of cluster 69, where a fade with no edge still paid its costs. The figures are not a forecast.
+
+**Forward rules for `full_stack_w` (registered 2026-11-07, before its first scored day).** Scored beside `full_stack` and `full_stack_7`, with the same 26-week rule and 25 % drawdown limit, no capital and no orders. `pm_core_w` is `pm_core` at 1 with carry on all seven weekdays and 100 names, with a $1M volume floor. The order runner keeps trading the Monday book of 50. None replaces another before all have dates none has seen.
+
+## 17. Prediction markets (registered 2026-11-07, before the first forward score)
+
+The owner asks for prediction markets, across venues and against Hyperliquid. Polymarket and Kalshi do not connect from here, and that is not to be worked around, so they could not be tested. Whether to use them from elsewhere is the owner's legal call. Limitless answers but is very thin, with single-digit volume on most of its markets. Manifold is play money and Metaculus needs an account.
+
+**Hyperliquid has its own.** HIP-4 outcome markets have been on mainnet since May 2026: 296 outcomes on 2026-11-07, of which 92 are binary prices on BTC, ETH, HYPE, ZEC and `xyz` perps, 13 touch contracts, about 140 sports, 16 on IPOs and 3 on policy rates. Fully collateralised, fees zero "during initial testing", Yes and No share one book, and holders of No across a question can redeem early. A binary on a perp can be hedged with that perp on one venue. They keep no candle history, so **nothing here can be backtested**.
+
+What one snapshot showed. There is no free money at the touch: Yes and No are one book, so they always add up, and no strike is out of order. Most binaries are not real markets: a median spread of 85 cents, with the mid at 0.50 meaning nothing. About 30 are real, with spreads of 3 to 8 cents, mainly `xyz` indices and commodities. On a Saturday a plain volatility model sees huge edges in gold and silver, with implied of 6 % and 12 % against 20 % to 48 % realised. Those are wrong: the underlying is shut and its volatility really is that low. So the model has to keep shut hours apart. A few sports questions have Yes bids summing over 1, with 1.0008 the largest, on small size.
+
+Firm-wide trial count goes to 126. Code: `apex/hl_outcomes.py`, recording every 10 minutes while running and at least hourly from the tick. No keys and no orders.
+
+- **Cluster 127: `outcome_fair`.** Binary price contracts only, with touch contracts out as they depend on the path. Two to 168 hours from expiry, spread 8 cents or under, and $100 or more at the touch. Fair value is the chance of finishing above the strike with no drift, using hourly variance over 45 days of that perp's own bars, with Friday 21:00 to Sunday 22:00 UTC and other hours kept apart and each hour to expiry at its own session's variance. Buy Yes at the ask when fair is 5 cents or more above it, buy No at one less the bid when fair is 5 cents or more under the bid. One trade per outcome, the first time it qualifies. Held to expiry, unhedged, paid by the perp's price at the open of the expiry hour. That is not the contract's exact source, so results close to the strike can be scored wrongly either way, and fee is zero as it now is. **CANDIDATE at 200 settled trades with a positive mean and t of at least 2, otherwise FAILED.**
+- **Cluster 128: `question_arb`.** A question settles exactly one outcome Yes. Selling Yes on every named outcome for more than 1 in total locks in the excess, at the smallest size on the touch. Recorded per snapshot, once per question a day at its best, and reported as dollars a day. It decides nothing by itself: a figure of a few dollars a day says the gap is real and not worth building for. Selling needs a split or a holding, and how this converts in practice has not been seen on an account. This is locked profit from one book's own quotes, not stale-quote arbitrage against another venue, which stays off the list.
+
+A low-latency trade of very short binaries against the perp is left out on purpose: it is stale-quote arbitrage, and it needs a speed a retail connection does not have.
