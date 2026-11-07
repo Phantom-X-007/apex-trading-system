@@ -1281,3 +1281,7 @@ Firm-wide trial count goes to 129. Code: `apex/hl_plus.py`. Section 15's dates, 
 - **Cluster 129: `carry_fill`.** `carry_wide` ranks on Binance's funding, so coins Binance never listed have no signal and sit out. This fills them with this venue's own funding. Must beat `carry_wide` on the same dates.
 - **Cluster 130: `carry_daily`.** A forecast of funding decayed fast when late, so the signal may be worth acting on sooner. The whole book's target is rebuilt every close and traded 25 % of the way each day, rather than a seventh rebalanced in full. Must beat `carry_wide` on the same dates.
 - **Cluster 131: `hl_spike`.** `funding_spike`, which reached 0.41 on Binance's list, on this venue's 100 largest: Binance's day of funding at 0.20 % or more short for three days, at -0.20 % or less long, BTC hedged, this venue's prices, funding and costs. The usual bar. As an event book on carry's own signal it may overlap with carry, so a pass is reported with its correlation.
+
+### Clusters 129 to 131 results
+
+`carry_fill` 1.06 and `carry_daily` 1.49, against `carry_wide`'s 1.60 on development: both pass the plain bar and neither beats it, so their holdouts stay locked. `hl_spike` -0.48, control mean -0.68. `carry_wide` stays as registered. Filling coins with this venue's own funding made carry worse, which agrees with this venue's funding being the weaker signal since cluster 38.
