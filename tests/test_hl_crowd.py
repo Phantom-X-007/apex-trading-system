@@ -42,7 +42,7 @@ def test_age_signal_grows_and_breaks_ties_by_volume_known_the_day_before():
     assert s["OLD2"].iloc[59] > s["OLD"].iloc[59]      # tied in age, the more liquid first
     Q2 = Q.copy()
     Q2.loc[idx[59], "OLD"] = 1e9                # today's volume is not known at today's rank
-    pd.testing.assert_series_equal(c.age_signal(P, Q2).iloc[59], s.iloc[59])
+    pd.testing.assert_series_equal(c.age_signal(P, Q2).iloc[59], s.iloc[59], check_exact=True)
 
 
 def test_high_signal_ignores_today_and_uses_a_year():
@@ -194,3 +194,15 @@ def test_a_renamed_article_adds_its_titles(monkeypatch, tmp_path):
     x = d.download_wiki(pause=0.0)
     assert list(x.columns) == ["AAA"]
     assert x["AAA"].iloc[0] == 7.0 and x["AAA"].iloc[1] == 9.0
+
+
+def test_cot_weights_give_the_wilder_market_less():
+    days = pd.bdate_range("2020-01-01", periods=200)
+    rng = np.random.default_rng(3)
+    scale = np.array([0.005, 0.02, 0.01, 0.01, 0.01, 0.01])
+    C = pd.DataFrame(100.0 * np.exp((rng.normal(size=(200, 6)) * scale).cumsum(axis=0)), index=days, columns=list("ABCDEF"))
+    z = pd.DataFrame({"A": 2.0, "B": 1.0, "C": 0.0, "D": -0.1, "E": -1.0, "F": -2.0}, index=days)     # A and B long, E and F short
+    z.iloc[150:] += 0.001                           # a new report on this day, when volatility is known
+    w = c.cot_weights(z, C).iloc[150]
+    assert w["A"] > w["B"] > 0                      # the same side, four times the volatility, less of it
+    assert w["A"] / w["B"] == pytest.approx(C["B"].pct_change().iloc[91:151].std() / C["A"].pct_change().iloc[91:151].std(), rel=0.01)

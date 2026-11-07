@@ -1671,3 +1671,35 @@ Development on Binance's list, with this venue's coins capped beside it: `unlock
 2. Then the netted test on this venue's coins, capped at 5 % after netting. `pm_core_b`'s equal-risk carry plus `unlock_blend` is the base. A sleeve is added at the same size. It goes forward as its own paper book only if both Sharpe and return beat the base on **development** dates (2023-06-13 to 2025-06-30) and on holdout dates. Failing either keeps it out of the stack, whatever it scored alone.
 3. `dilution_past` has a second job: its result is written down as the measure of how much of the unlock effect does not depend on today's schedule, whether or not it joins.
 4. `unlock_180` and `unlock_365` replace nothing. The blend stays the written choice. They read the most of today's schedule, so their holdout reads are the most exposed to hindsight of anything in this document.
+
+### Clusters 173 to 178 opened, and the netted test
+
+Binance's list, seven weekdays:
+
+| Book | Development | Holdout | Total | DD | Late / double | 2025, 2026 | DSR | This venue, capped: dev, holdout |
+|---|---|---|---|---|---|---|---|---|
+| `unlock_180` | 1.70 | 1.77 | +36.27 % | 8.4 % | 1.69 / 1.64 | 2.07, 1.45 | 0.65 | 2.36, 1.66 |
+| `unlock_365` | 1.52 | 1.13 | +21.79 % | 10.4 % | 1.06 / 1.02 | 1.59, 0.60 | 0.33 | 1.75, 0.98 |
+| `dilution_past` | 1.25 | 1.26 | +24.39 % | 8.8 % | 1.25 / 1.12 | 1.26, 1.27 | 0.39 | 1.90, 0.71 |
+| `near_high` | 0.87 | 0.59 | +10.50 % | 8.4 % | 0.55 / 0.46 | 1.34, -0.26 | 0.12 | 0.12, -0.02 |
+| `token_age` | 1.07 | 0.23, **fails** | +3.46 % | 23.1 % | 0.16 / 0.15 | 0.56, -0.15 | 0.05 | 1.98, -0.64 |
+
+The curve is now whole on Binance's list, holdout: 30 days 1.50, 60 days 1.67, 90 days 1.67, 180 days 1.77, 365 days 1.13. It rises to about six months and is falling by a year.
+
+The written netted test, carry plus the blend as base, 2.14 then 2.35, a sleeve added at the same size, capped after netting, this venue's coins:
+
+| Added | Development | Holdout | Result |
+|---|---|---|---|
+| Base | 2.14, +28.5 %, DD 11.03 % | 2.35, +30.6 %, DD 6.14 % | |
+| `unlock_180` | 2.33, +43.3 %, DD 16.30 % | 1.88, +35.0 %, DD 10.31 % | fails, lower holdout Sharpe |
+| `unlock_365` | 2.08, +38.6 %, DD 17.08 % | 1.70, +30.2 %, DD 11.67 % | fails |
+| `dilution_past` | 2.10, +37.5 %, DD 15.94 % | 1.46, +27.8 %, DD 11.73 % | fails |
+| `near_high` | 1.42, +25.7 %, DD 15.33 % | 1.42, +26.1 %, DD 11.57 % | fails |
+
+**None joins the stack.** On holdout dates they correlate 0.72 to 0.89 with the blend, except `near_high` at 0.49, so adding one is mostly a larger bet on the same thing.
+
+**What `dilution_past` decides, as registered.** It reads no future schedule. It correlates 0.85 with the blend on this venue's coins and earns 1.25 then 1.26 on Binance's list, against 1.44 then 1.58 for the blend. So most of the effect on Binance's list does not depend on today's schedule, and hindsight is not the leading explanation for the curve. It is weaker on this venue's holdout, 0.71 against 1.13. Carry plus `dilution_past` in the blend's place gives 2.13, +27.7 %, DD 8.33 %, then 1.83, +25.0 %, DD 8.55 %. That is the fair floor for the netted book if every future schedule read were worthless. It is not a new book.
+
+For information, on seen dates and changing nothing: carry plus `unlock_180` in the blend's place, 2.50 then 2.69, +35.3 %, DD 4.94 %, beside `unlock_90`'s 2.22 then 2.80, +37.2 %, DD 6.01 %. It is not put forward, by rule 4, and the two are the same idea.
+
+Attention and positioning, the two new kinds of data, gave nothing: `wiki_surge`, `wiki_quiet` and `cot_pressure` all lost money on development. Age does not explain the unlock effect, as `token_age` fails its holdout. Lesson: the unlock family is now mapped. Another horizon or cut of it adds a trial and no new return.
