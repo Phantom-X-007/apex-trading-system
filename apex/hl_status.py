@@ -34,7 +34,7 @@ MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so s
 HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
-XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
+XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
 BOOKS = ("xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
@@ -145,7 +145,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     if out_sum:
         oa = _age_h(out_sum.get("ran"), now)
         f_, q_ = out_sum.get("outcome_fair", {}), out_sum.get("question_arb", {})
-        lines.append(f"Outcome markets: last scored {oa:.1f} h ago, {out_sum.get('books')} books. outcome_fair {f_.get('verdict')}, {f_.get('settled', 0)} settled, {f_.get('open', 0)} open. Locked gaps ${q_.get('usd_a_day', 0)} a day over {q_.get('days', 0)} days")
+        lines.append(f"Outcome markets: last scored {oa:.1f} h ago, {out_sum.get('books')} books. outcome_fair {f_.get('verdict')}, {f_.get('settled', 0)} settled, {f_.get('open', 0)} open. Locked gaps ${q_.get('usd_a_day', 0)} a day over {q_.get('days', 0)} days. Makers {out_sum.get('maker', {}).get('maker_gain_per_usd', 'n/a')} a dollar on {out_sum.get('maker', {}).get('trades', 0)} settled trades")
         if oa > BOOK_STALE_H:
             bad.append(f"outcome market recording is stale: {oa:.0f} h old, and these markets keep no history, so the gap cannot be filled")
     if s.get("stagger_error"):

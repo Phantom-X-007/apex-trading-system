@@ -28,8 +28,8 @@ TAPE = Path("data/hl/tape")
 COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside the record is the first
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-DD_LIMIT = {"full_stack": 0.25, "full_stack_7": 0.25, "full_stack_w": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "full_stack_7": 26, "full_stack_w": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+DD_LIMIT = {"full_stack": 0.25, "full_stack_7": 0.25, "full_stack_w": 0.25, "full_stack_max": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "full_stack_7": 26, "full_stack_w": 26, "full_stack_max": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -181,6 +181,22 @@ def score_stack_core(book: str, core_file: str, state: Path, now: pd.Timestamp, 
     return verdict(book, append_days(state / f"{book}_daily.parquet", x.stack_return(core, pd.read_parquet(fade)["net"])), now, core, start)
 
 
+TREND_SCALE = 0.97               # ts_trend's median vol scale over its record, for its raw forward score
+
+
+def score_stack_max(state: Path, now: pd.Timestamp, start: pd.Timestamp = START) -> Optional[dict]:
+    """Cluster 138. full_stack_w plus each added book at its own volatility. A book with no record that day adds nothing. Margin use is not measured here."""
+    base = state / "full_stack_w_daily.parquet"
+    if not base.exists():
+        return None
+    b = pd.read_parquet(base)["net"]
+    r = b.copy()
+    for path, scale in ((state / "trend_daily.parquet", TREND_SCALE), (state / "xs_ml_net_daily.parquet", 1.0), (state.parent / "macro_shadow" / "daily.parquet", 1.0)):
+        if path.exists():
+            r = r + scale * pd.read_parquet(path)["net"].reindex(r.index).fillna(0.0)
+    return verdict("full_stack_max", append_days(state / "full_stack_max_daily.parquet", r), now, b, start)
+
+
 def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
@@ -222,6 +238,9 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         done = score_stack_core(book, core_file, state, now, start)
         if done:
             out[book] = done
+    most = score_stack_max(state, now, start)
+    if most:
+        out["full_stack_max"] = most
     tmp = state / "xyz_summary.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, indent=1))

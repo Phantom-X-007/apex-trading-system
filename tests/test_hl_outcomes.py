@@ -232,3 +232,63 @@ def test_all_mids_ask_each_builder_market_a_contract_uses():
     m = o.all_mids(meta, fetch)
     assert m == {"BTC": "70000", "xyz:GOLD": "4000"}
     assert calls == [{"type": "allMids"}, {"type": "allMids", "dex": "xyz"}]
+
+
+def test_trade_row_states_every_print_as_yes():
+    a = o.trade_row({"coin": "#70", "side": "B", "px": "0.4", "sz": "10", "time": 1, "tid": 5, "users": ["b", "s"]})
+    assert a == {"outcome": 7, "px": 0.4, "sz": 10.0, "taker_buys": True, "time": 1, "tid": 5, "buyer": "b", "seller": "s"}
+    b = o.trade_row({"coin": "#71", "side": "B", "px": "0.4", "sz": "10", "time": 1, "tid": 6})
+    assert b["outcome"] == 7 and b["px"] == pytest.approx(0.6) and b["taker_buys"] is False and b["buyer"] is None
+
+
+def test_outcome_class():
+    assert [o.outcome_class(x) for x in ("template:binaryPrice", "Recurring", "template:priceTouch", "template:sportsContestWinner", "template:companyIpoConfirmed")] == ["price", "price", "touch", "sports", "other"]
+
+
+def snaps():
+    t0, t1 = pd.Timestamp("2026-11-07 00:00"), pd.Timestamp("2026-11-07 01:00")
+    return pd.DataFrame([
+        {"ts": t0, "outcome": 1, "name": "template:binaryPrice", "bid": 0.95, "ask": 0.97},
+        {"ts": t0, "outcome": 2, "name": "template:sportsContestWinner", "bid": 0.02, "ask": 0.04},
+        {"ts": t0, "outcome": 3, "name": "template:sportsContestWinner", "bid": 0.48, "ask": 0.52},
+        {"ts": t0, "outcome": 4, "name": "template:binaryPrice", "bid": 0.97, "ask": 0.99},
+        {"ts": t1, "outcome": 4, "name": "template:binaryPrice", "bid": 0.48, "ask": 0.52},
+    ])
+
+
+def test_results_only_read_what_has_gone_and_reached_an_end():
+    r = o.results(snaps()).set_index("outcome")
+    assert r.loc[1, "payoff"] == 1.0 and r.loc[2, "payoff"] == 0.0
+    assert 3 not in r.index                        # vanished in between
+    assert 4 not in r.index                        # still listed
+
+
+def test_maker_score_is_the_taker_loss():
+    res = pd.DataFrame({"outcome": [1, 2], "name": ["template:binaryPrice", "template:sportsContestWinner"], "payoff": [1.0, 0.0]})
+    tr = pd.DataFrame([
+        {"outcome": 1, "px": 0.6, "sz": 10.0, "taker_buys": True, "tid": 1},   # the maker sold at 0.6 and it paid 1: lost 4
+        {"outcome": 2, "px": 0.3, "sz": 10.0, "taker_buys": True, "tid": 2},   # sold at 0.3 and it paid 0: made 3
+        {"outcome": 2, "px": 0.3, "sz": 10.0, "taker_buys": True, "tid": 2},   # the same print after a reconnect
+    ])
+    s = o.maker_score(tr, res)
+    assert s["trades"] == 2 and s["usd"] == pytest.approx(9.0)
+    assert s["maker_gain_per_usd"] == pytest.approx(-1.0 / 9.0, abs=1e-4)
+    assert s["by_class"]["sports"]["maker_gain_per_usd"] == pytest.approx(1.0)
+    assert s["by_class"]["price"]["maker_gain_per_usd"] == pytest.approx(round(-4.0 / 6.0, 4))
+    sell = pd.DataFrame([{"outcome": 1, "px": 0.6, "sz": 10.0, "taker_buys": False, "tid": 3}])
+    assert o.maker_score(sell, res)["maker_gain_per_usd"] == pytest.approx(round(4.0 / 6.0, 4))    # the maker bought at 0.6 and it paid 1
+
+
+def test_maker_verdict_needs_enough_and_a_real_t():
+    n = 3 * o.MIN_MAKER_OUTCOMES
+    g = np.random.default_rng(2)
+    res = pd.DataFrame({"outcome": range(n), "name": "template:binaryPrice", "payoff": (g.random(n) < 0.30).astype(float)})     # takers pay 0.5 for what is worth 0.3
+    rows = [{"outcome": i, "px": 0.5, "sz": 10.0, "taker_buys": True, "tid": i * 100 + j} for i in range(n) for j in range(20)]
+    s = o.maker_score(pd.DataFrame(rows), res)
+    assert s["verdict"] == "CANDIDATE" and s["maker_gain_per_usd"] > 0
+    assert o.maker_score(pd.DataFrame(rows[:100]), res)["verdict"] == "COLLECTING"
+    few = res.iloc[:o.MIN_MAKER_OUTCOMES - 1]
+    assert o.maker_score(pd.DataFrame(rows), few)["verdict"] == "COLLECTING"
+    bad = pd.DataFrame(rows).assign(taker_buys=False)
+    assert o.maker_score(bad, res)["verdict"] == "FAILED"
+    assert o.maker_score(pd.DataFrame(), res)["verdict"] == "COLLECTING"

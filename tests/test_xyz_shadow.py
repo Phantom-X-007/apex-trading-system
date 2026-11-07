@@ -395,3 +395,31 @@ def test_carry_weights_take_a_wider_list():
     b = hs.carry_weights(sig, P, V, days=tuple(range(7)), top=100, floor=1e6)
     assert (a.iloc[100] != 0).sum() < (b.iloc[100] != 0).sum()
     assert (b.iloc[100, 100:] == 0).all()
+
+
+def test_full_stack_max_sums_the_added_books_and_waits_for_its_base(tmp_path):
+    from apex.fund import xyz_shadow as zs
+    state = tmp_path / "hl_shadow"
+    state.mkdir()
+    (tmp_path / "macro_shadow").mkdir()
+    days = pd.date_range(zs.START, periods=3)
+    now = days[-1] + pd.Timedelta(days=1)
+    assert zs.score_stack_max(state, now) is None
+    pd.DataFrame({"net": 0.01}, index=days).to_parquet(state / "full_stack_w_daily.parquet")
+    pd.DataFrame({"net": 0.001}, index=days).to_parquet(state / "trend_daily.parquet")
+    pd.DataFrame({"net": 0.002}, index=days).to_parquet(state / "xs_ml_net_daily.parquet")
+    pd.DataFrame({"net": 0.003}, index=days[:1]).to_parquet(tmp_path / "macro_shadow" / "daily.parquet")
+    assert zs.score_stack_max(state, now) is not None
+    r = pd.read_parquet(state / "full_stack_max_daily.parquet")["net"]
+    assert r.iloc[0] == pytest.approx(0.01 + 0.001 * zs.TREND_SCALE + 0.002 + 0.003)
+    assert r.iloc[1] == pytest.approx(0.01 + 0.001 * zs.TREND_SCALE + 0.002)
+    assert zs.DD_LIMIT["full_stack_max"] == 0.25 and zs.WEEKS["full_stack_max"] == 26
+
+
+def test_record_borrow_keeps_the_supply_rate_too(tmp_path):
+    from apex.fund import hl_shadow as hs
+    now = pd.Timestamp("2026-11-07 03:00")
+    r = hs.record_borrow(tmp_path, lambda b: {"borrowYearlyRate": "0.05", "supplyYearlyRate": "0.0322"}, now)
+    assert r.iloc[-1] == 0.05
+    assert pd.read_parquet(tmp_path / "usdc_supply.parquet")["rate"].iloc[-1] == 0.0322
+    assert hs.record_borrow(tmp_path, lambda b: {"borrowYearlyRate": "0.06"}, now + pd.Timedelta(days=1)).iloc[-1] == 0.06

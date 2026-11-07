@@ -1285,3 +1285,31 @@ Firm-wide trial count goes to 129. Code: `apex/hl_plus.py`. Section 15's dates, 
 ### Clusters 129 to 131 results
 
 `carry_fill` 1.06 and `carry_daily` 1.49, against `carry_wide`'s 1.60 on development: both pass the plain bar and neither beats it, so their holdouts stay locked. `hl_spike` -0.48, control mean -0.68. `carry_wide` stays as registered. Filling coins with this venue's own funding made carry worse, which agrees with this venue's funding being the weaker signal since cluster 38.
+
+## 19. Adding to the stack, not only searching (registered 2026-11-07, before running)
+
+The owner wants the stack to grow. Firm-wide trial count goes to 138. Code: `apex/hl_plus.py`, `apex/hl_outcomes.py`. Passing earns a forward paper run, not capital.
+
+### Clusters 132 to 136: more signals on the 100-coin list
+
+Section 18's book and bar. `hl_mom28`, 28-day return skipping the last day. `hl_amihud`, long the 30-day mean of absolute return over volume: illiquid coins. `hl_turnover`, short a week's volume high against its month. `hl_quiet`, short a week's volatility high against its 60 days. `hl_oi_fade`, short 7-day growth in open interest, as in cluster 47 but on this list and all seven weekdays. Open interest ends 2026-04-03, the end of the bulk file, so that one's holdout is shorter.
+
+### Cluster 137: `pm_btc`
+
+Wrapped BTC counted at 50 % under portfolio margin on 2026-11-07. `pm_hype`'s rule on BTC, one unit per unit of capital and no borrowing, with a forced resize at +100 % as the documentation describes. It has the bridge risk of the wrapped token and that is not priced. From 2025-02-14, too short for the usual split: above 8 % a year to 2025-12-31 and above 6 % to 2026-09-30, positive with funding halved and at double cost. Spot takes its full cash, so inside a levered stack it would borrow at 5 %, which is most of what it earns unless funding is high. It is reported alone first.
+
+### Cluster 138: `full_stack_max`, the sleeves summed
+
+What the owner has asked for since the start: returns that add, with more exposure. `full_stack_w` plus `ts_trend`, `xs_ml_net` and the macro perp book at 0.5 and 1.0 of each, each at its own volatility. All three have weak records: the first has Sharpe 0.3 to 0.7, the second 0.64 on a holdout it had partly seen, and the third failed alone at 0.62. Reported with correlations and with half and no fade. All dates seen.
+
+**Forward rule, registered before its first day:** whatever this shows, `full_stack_max` at 1.0 of each scores forward beside the others, no capital, no orders, on the 26-week rule and a 25 % drawdown limit. It uses the forward records of the three added books, and a book with no record that day adds nothing. So it can be judged on dates nobody has seen. A wide margin use is expected, and it has not been measured on an account.
+
+### Cluster 139: `maker_edge`, who earns in the outcome markets
+
+Fees are zero and spreads are wide, so market making could be a sleeve in its own right, and these books have few makers. The free trade feed gives every print. Recorded from 2026-11-07 for every outcome. At settlement, what the resting side of each print made: the price less the payoff when the taker bought, the payoff less the price when the taker sold. Reported per dollar traded and by class: price, touch, sports, other. **CANDIDATE at 500 settled trades over 30 outcomes, with a positive rate and t of at least 2 across outcomes, otherwise FAILED.**
+
+This is an upper limit. It does not know a new maker's place in the queue, and it is unhedged. Settlement is read from the books: an outcome gone from the latest snapshot, whose last mid had reached 0.9 or 0.1. A CANDIDATE earns a paper quoting test, not capital.
+
+### Cluster 140: idle cash
+
+Every test so far has idle capital earning nothing. On 2026-11-07 Hyperliquid paid 3.22 % a year on USDC, with $632M supplied and 72 % used. `full_stack`'s estimated margin use is 41 % to 71 %, which leaves 29 % to 59 % idle, so about +0.9 % to +1.9 % a year at today's rate. This is an estimate from one day's rate, as there is no history here, and cash needed for margin may not be free to lend, which only an account can show. It is not added to any figure. Forward rule: the rate is recorded with the borrow rate each scoring day.

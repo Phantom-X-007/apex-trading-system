@@ -318,7 +318,10 @@ def score_multi(d: Dict[str, pd.DataFrame], carry_net: pd.Series, hype_net: pd.S
 
 def record_borrow(state: Path, fetch: Callable, now: pd.Timestamp) -> pd.Series:
     """The USDC borrow rate on each scoring day. The record assumes 5 %, and live interest must be what the venue really charges."""
-    rate = float(fetch({"type": "borrowLendReserveState", "token": USDC_TOKEN})["borrowYearlyRate"])
+    got = fetch({"type": "borrowLendReserveState", "token": USDC_TOKEN})
+    rate = float(got["borrowYearlyRate"])
+    if got.get("supplyYearlyRate") is not None:           # cluster 140: what idle cash could earn. A record only: no book counts it
+        _merge(state / "usdc_supply.parquet", pd.DataFrame({"rate": [float(got["supplyYearlyRate"])]}, index=[now.floor("D")]))
     return _merge(state / "usdc_borrow.parquet", pd.DataFrame({"rate": [rate]}, index=[now.floor("D")]))["rate"]
 
 

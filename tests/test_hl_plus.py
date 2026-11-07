@@ -41,3 +41,60 @@ def test_spike_sides_hl_use_the_list_at_the_time_and_never_btc():
     fb2 = fb.copy()
     fb2.loc[t, "C1"] = p.SPIKE - 1e-6
     assert p.spike_sides_hl(fb2, D["V"])[0].loc[t, "C1"] == 0
+
+
+def test_wide_signals_use_no_later_data_and_point_the_stated_way():
+    D = venue(200, 40)
+    P, V = D["P"], D["V"]
+    OI = pd.DataFrame(100.0, index=P.index, columns=P.columns)
+    a = p.wide_signals(P, V, OI)
+    assert set(a) == {"hl_mom28", "hl_amihud", "hl_turnover", "hl_quiet", "hl_oi_fade"}
+    P2, V2, O2 = P.copy(), V.copy(), OI.copy()
+    P2.iloc[150:] *= 3
+    V2.iloc[150:] *= 3
+    O2.iloc[150:] *= 3
+    b = p.wide_signals(P2, V2, O2)
+    for k in a:
+        pd.testing.assert_frame_equal(a[k].iloc[:150], b[k].iloc[:150])
+    O3 = OI.copy()
+    O3.iloc[100:, 1] = 200.0
+    assert p.wide_signals(P, V, O3)["hl_oi_fade"].iloc[100, 1] < 0     # new contracts are faded
+    up = P.copy()
+    up.iloc[:, 2] = 100 * np.exp(np.arange(200) * 0.01)
+    assert p.wide_signals(up, V, OI)["hl_mom28"].iloc[100, 2] > 0
+    # the last day's move is skipped
+    jump = up.copy()
+    jump.iloc[100:, 2] *= 2
+    assert p.wide_signals(jump, V, OI)["hl_mom28"].iloc[100, 2] == pytest.approx(p.wide_signals(up, V, OI)["hl_mom28"].iloc[100, 2])
+    hot = V.copy()
+    hot.iloc[95:, 3] *= 5
+    assert p.wide_signals(P, hot, OI)["hl_turnover"].iloc[100, 3] < a["hl_turnover"].iloc[100, 3]
+
+
+def test_amihud_is_higher_for_the_thinner_coin():
+    D = venue(200, 40)
+    V = D["V"].copy()
+    V.iloc[:, 5] = V.iloc[:, 4] / 100
+    x = p.wide_signals(D["P"], V, pd.DataFrame(1.0, index=V.index, columns=V.columns))["hl_amihud"].iloc[150]
+    assert x.iloc[5] > x.iloc[4]
+
+
+def test_pm_btc_bar():
+    assert p.passes_pm_btc(0.09, 0.07, 0.01, 0.01)
+    assert not p.passes_pm_btc(0.08, 0.07, 0.01, 0.01)
+    assert not p.passes_pm_btc(0.09, 0.06, 0.01, 0.01)
+    assert not p.passes_pm_btc(0.09, 0.07, 0.0, 0.01)
+    assert not p.passes_pm_btc(0.09, 0.07, 0.01, 0.0)
+
+
+def test_stack_sum_adds_each_book_at_its_share_and_nothing_where_it_has_no_record():
+    idx = pd.date_range("2026-01-01", periods=3)
+    core = pd.Series(0.001, index=idx)
+    fade = pd.Series(0.0, index=idx)
+    a = pd.Series([0.01, 0.01], index=idx[:2])
+    b = pd.Series(0.02, index=idx)
+    r = p.stack_sum(core, fade, 0.5, a, b)
+    base = 2 * 0.001 - 0.25 * 0.05 / 365
+    assert r.iloc[0] == pytest.approx(base + 0.5 * 0.03)
+    assert r.iloc[2] == pytest.approx(base + 0.5 * 0.02)
+    assert p.stack_sum(core, fade, 0.0, a, b).iloc[0] == pytest.approx(base)

@@ -2,6 +2,7 @@
 
 python -m apex.hl_outcomes record       a snapshot every 10 minutes until stopped
 python -m apex.hl_outcomes tick         one snapshot and one score
+python -m apex.hl_outcomes trades       every trade on these markets, from the free feed, until stopped
 python -m apex.hl_outcomes status       the score so far
 
 Reads public data only. No orders, no keys. These markets keep no candle history, so nothing can be backtested and every result here is forward.
@@ -9,6 +10,7 @@ Reads public data only. No orders, no keys. These markets keep no candle history
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
 import time
@@ -236,6 +238,114 @@ def question_score(root: Path = ROOT) -> dict:
     return {"days": days, "gaps": int(len(best)), "usd_a_day": round(float(best.sum()) / days, 2), "median_edge": round(float(g["edge"].median()), 5), "median_size": round(float(g["size_usd"].median()), 2), "verdict": "COLLECTING"}
 
 
+WS_URL = "wss://api.hyperliquid.xyz/ws"
+REFRESH_S = 1800
+MIN_MAKER_TRADES, MIN_MAKER_OUTCOMES, MIN_MAKER_T = 500, 30, 2.0
+SETTLED_HIGH, SETTLED_LOW = 0.9, 0.1
+
+
+def trade_row(t: dict) -> dict:
+    """One print, stated as Yes. A coin ending in 1 is the No side of the same book, so a taker buying it at p sold Yes at 1 - p."""
+    coin = str(t["coin"])
+    n = int(coin[1:])
+    px, buy = float(t["px"]), t["side"] == "B"
+    if n % 10 == 1:
+        px, buy = 1 - px, not buy
+    users = t.get("users") or [None, None]
+    return {"outcome": n // 10, "px": px, "sz": float(t["sz"]), "taker_buys": buy, "time": int(t["time"]), "tid": t.get("tid"), "buyer": users[0], "seller": users[1]}
+
+
+def outcome_class(name: str) -> str:
+    n = str(name)
+    if n in ("template:binaryPrice", "Recurring"):
+        return "price"
+    if n == "template:priceTouch":
+        return "touch"
+    if n.startswith("template:sports"):
+        return "sports"
+    return "other"
+
+
+def results(snapshots: pd.DataFrame) -> pd.DataFrame:
+    """What settled, from the books. An outcome gone from the latest snapshot whose last mid had reached 0.9 or 0.1 is read as Yes or No. One that vanished in between stays unknown and is not scored. This is a stand-in for the venue's own settlement record, and it leaves out contracts that jump late."""
+    latest = snapshots["ts"].max()
+    s = snapshots.sort_values("ts").groupby("outcome").tail(1).copy()
+    s = s[s["ts"] < latest]
+    mid = (s["bid"] + s["ask"]) / 2
+    s["payoff"] = np.where(mid >= SETTLED_HIGH, 1.0, np.where(mid <= SETTLED_LOW, 0.0, np.nan))
+    return s.dropna(subset=["payoff"])[["outcome", "name", "payoff"]]
+
+
+def maker_score(trades: pd.DataFrame, res: pd.DataFrame) -> dict:
+    """What the resting side made, in cents per contract and per dollar traded, as an upper limit on what a new maker would make: it does not know its place in the queue, and it is not hedged."""
+    if not len(trades) or not len(res):
+        return {"trades": 0, "outcomes": 0, "verdict": "COLLECTING"}
+    t = trades.drop_duplicates("tid").merge(res, on="outcome")
+    if not len(t):
+        return {"trades": 0, "outcomes": 0, "verdict": "COLLECTING"}
+    t["gain"] = np.where(t["taker_buys"], t["px"] - t["payoff"], t["payoff"] - t["px"]) * t["sz"]
+    t["usd"] = t["px"] * t["sz"]
+    t["cls"] = t["name"].map(outcome_class)
+    by = t.groupby("outcome")[["gain", "usd"]].sum()
+    per = by["gain"] / by["usd"].where(by["usd"] > 0)
+    sd = float(per.std())
+    tt = float(per.mean() / (sd / math.sqrt(len(per)))) if len(per) > 1 and sd > 0 else 0.0
+    rate = float(by["gain"].sum() / by["usd"].sum()) if by["usd"].sum() > 0 else 0.0
+    v = "COLLECTING" if len(t) < MIN_MAKER_TRADES or len(per) < MIN_MAKER_OUTCOMES else ("CANDIDATE" if rate > 0 and tt >= MIN_MAKER_T else "FAILED")
+    classes = {c: {"trades": int(len(g)), "outcomes": int(g["outcome"].nunique()), "usd": round(float(g["usd"].sum()), 2), "maker_gain_per_usd": round(float(g["gain"].sum() / g["usd"].sum()), 4) if g["usd"].sum() > 0 else 0.0} for c, g in t.groupby("cls")}
+    return {"trades": int(len(t)), "outcomes": int(len(per)), "usd": round(float(by["usd"].sum()), 2), "maker_gain_per_usd": round(rate, 4), "t": round(tt, 2), "by_class": classes, "verdict": v}
+
+
+def load_trades(root: Path = ROOT) -> pd.DataFrame:
+    rows = []
+    for f in sorted((Path(root) / "trades").glob("*.jsonl")):
+        with open(f, encoding="utf-8") as h:
+            rows += [json.loads(x) for x in h if x.strip()]
+    return pd.DataFrame(rows)
+
+
+def load_snapshots(root: Path = ROOT) -> pd.DataFrame:
+    fs = sorted(Path(root).glob("2*.parquet"))
+    return pd.concat([pd.read_parquet(f, columns=["ts", "outcome", "name", "bid", "ask"]) for f in fs], ignore_index=True) if fs else pd.DataFrame()
+
+
+async def _stream(root: Path, seconds: float = REFRESH_S) -> int:
+    import websockets
+    meta = post({"type": "outcomeMeta"})
+    fallback = {q.get("fallbackOutcome") for q in meta["questions"]}
+    coins = [f"#{o['outcome'] * 10 + i}" for o in meta["outcomes"] if o["outcome"] not in fallback for i in (0, 1)]
+    out = Path(root) / "trades"
+    out.mkdir(parents=True, exist_ok=True)
+    n, stop = 0, time.time() + seconds
+    async with websockets.connect(WS_URL, ping_interval=20, max_size=2 ** 24) as ws:
+        for c in coins:
+            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "trades", "coin": c}}))
+            await asyncio.sleep(0.02)
+        while time.time() < stop:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=60)
+            except asyncio.TimeoutError:
+                continue
+            m = json.loads(raw)
+            if m.get("channel") != "trades":
+                continue
+            with open(out / f"{pd.Timestamp.now(tz='UTC').date()}.jsonl", "a", encoding="utf-8") as f:
+                for t in m["data"]:
+                    f.write(json.dumps(trade_row(t)) + "\n")
+                    n += 1
+    return n
+
+
+def stream_trades(root: Path = ROOT) -> None:
+    """A new connection every half hour picks up markets listed since. Duplicates from a reconnect are removed by trade id when scored."""
+    while True:
+        try:
+            print(pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"), "trades", asyncio.run(_stream(root)), flush=True)
+        except Exception as e:                             # a dropped feed must not end the record
+            print("reconnecting", type(e).__name__, str(e)[:160], flush=True)
+            time.sleep(10)
+
+
 def candle_variances(perps: List[str], now: pd.Timestamp, fetch: Callable = post, pause: float = PAUSE_S) -> Dict[str, Tuple[float, float]]:
     out = {}
     end = int(now.timestamp() * 1000)
@@ -276,7 +386,7 @@ def score(d: pd.DataFrame, now: pd.Timestamp, state: Path = STATE, root: Path = 
         tmp = p.with_suffix(".tmp")
         trades.to_parquet(tmp)
         tmp.replace(p)
-    out = {"ran": now.isoformat(timespec="seconds"), "books": int(len(d)), "outcome_fair": verdict(trades), "question_arb": question_score(root)}
+    out = {"ran": now.isoformat(timespec="seconds"), "books": int(len(d)), "outcome_fair": verdict(trades), "question_arb": question_score(root), "maker": maker_score(load_trades(root), results(load_snapshots(root)))}
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")
@@ -300,10 +410,12 @@ def record() -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("cmd", choices=["record", "tick", "status"])
+    a.add_argument("cmd", choices=["record", "tick", "trades", "status"])
     x = a.parse_args()
     if x.cmd == "record":
         record()
+    elif x.cmd == "trades":
+        stream_trades()
     elif x.cmd == "tick":
         print(json.dumps(tick(), indent=1))
     else:

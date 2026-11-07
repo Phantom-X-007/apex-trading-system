@@ -16,6 +16,7 @@ BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("full_stack", "full_stack", "65.5 % a year, 10 months, passed"),
     ("full_stack_7", "full_stack_7", "71.0 % a year, 10 months, carry on all seven weekdays, seen dates"),
     ("full_stack_w", "full_stack_w", "82.0 % a year, 10 months, carry on 100 coins and all seven weekdays, seen dates"),
+    ("full_stack_max", "full_stack_max", "the sleeves summed, cluster 138, seen dates"),
     ("stack_guard", "stack_guard", "56.5 % a year, 10 months, no better than full_stack"),
     ("multi_fade_100", "multi_fade_100", "43.0 % a year, 10 months, passed"),
     ("multi_fade_50", "multi_fade_50", "25.7 % a year, 10 months, passed"),

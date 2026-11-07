@@ -1,7 +1,9 @@
-"""Trial clusters 129 to 131: sharpening carry_wide further. Rules are in docs/HL_EDGE.md section 18, committed before any of this ran.
+"""Trial clusters 129 to 131 and 132 to 138: sharpening carry_wide, and more to add. Rules are in docs/HL_EDGE.md sections 18 and 19, committed before any of this ran.
 
 python -m apex.hl_plus run [--only NAME ...]   development only
 python -m apex.hl_plus run --open-holdout NAME opens the locked period, once, for a sleeve that passed development
+python -m apex.hl_plus pm_btc                  cluster 137
+python -m apex.hl_plus stack_max               cluster 138
 """
 from __future__ import annotations
 
@@ -23,6 +25,8 @@ from .portfolio import vol_target
 
 OPENED = Path("reports/hl_plus_holdouts_opened.txt")
 TOP = 100
+PM_BTC_SPLIT, PM_BTC_END = "2025-12-31", "2026-09-30"
+PM_BTC_DEV, PM_BTC_HOLD, PM_BTC_RISE = 0.08, 0.06, 1.0
 
 
 def filled_funding(fb: pd.DataFrame, fh: pd.DataFrame) -> pd.DataFrame:
@@ -44,6 +48,101 @@ def spike_sides_hl(fb: pd.DataFrame, V: pd.DataFrame, top: int = TOP, btc: str =
     if btc in elig:
         elig[btc] = False
     return (-1.0 * (fb >= SPIKE) + 1.0 * (fb <= -SPIKE)).where(elig, 0.0).fillna(0.0), elig
+
+
+def wide_signals(P: pd.DataFrame, V: pd.DataFrame, OI: pd.DataFrame) -> Dict[str, pd.DataFrame]:
+    """Clusters 132 to 136. Higher means long, from data through its own day."""
+    r = P.pct_change(fill_method=None)
+    adv = V.rolling(30, min_periods=10).mean()
+    return {"hl_mom28": np.log(P.shift(1)) - np.log(P.shift(28)),
+            "hl_amihud": (r.abs() / V.where(V > 0)).rolling(30, min_periods=10).mean(),
+            "hl_turnover": -(V.rolling(7, min_periods=5).mean() / adv),
+            "hl_quiet": -(r.rolling(7, min_periods=5).std() / r.rolling(60, min_periods=30).std()),
+            "hl_oi_fade": -(np.log(OI) - np.log(OI.shift(7))).reindex_like(P)}
+
+
+def load_oi() -> pd.DataFrame:
+    o = pd.read_parquet("data/hl/stats/open_interest.parquet")
+    o["time"] = pd.to_datetime(o["time"])
+    return o.pivot_table(index="time", columns="coin", values="open_interest")
+
+
+def pm_btc_book(d: pd.DataFrame, fund_mult: float = 1.0, cost_mult: float = 1.0, delay_days: int = 0) -> pd.Series:
+    """Cluster 137: pm_hype's rule on wrapped BTC, one unit per unit of capital, borrowing nothing. The documentation's +100 % is where a resize is forced, at BTC's lower loan to value."""
+    from .hl_pm import pm_hype
+    x = d
+    if delay_days:
+        x = d.copy()
+        x.attrs["funding"] = d.attrs["funding"].shift(24 * delay_days).dropna()
+    return pm_hype(x, 1.0, fund_mult=fund_mult, cost_mult=cost_mult, rise=PM_BTC_RISE)[0]
+
+
+def passes_pm_btc(dev: float, hold: float, half: float, double: float) -> bool:
+    return dev > PM_BTC_DEV and hold > PM_BTC_HOLD and half > 0 and double > 0
+
+
+def _annual(r: pd.Series) -> float:
+    r = r.dropna()
+    return float((1 + r).prod() ** (365 / max(len(r), 1)) - 1) if len(r) else 0.0
+
+
+def run_pm_btc() -> bool:
+    from .hl_search2 import load_pairs
+    d = load_pairs(quiet=True)["BTC"]
+    r, half, double, late = pm_btc_book(d), pm_btc_book(d, fund_mult=0.5), pm_btc_book(d, cost_mult=2.0), pm_btc_book(d, delay_days=1)
+    dev, hold = _annual(r[:PM_BTC_SPLIT]), _annual(r[pd.Timestamp(PM_BTC_SPLIT) + pd.Timedelta(days=1):PM_BTC_END])
+    ok = passes_pm_btc(dev, hold, _annual(half[:PM_BTC_END]), _annual(double[:PM_BTC_END]))
+    h = r[pd.Timestamp(PM_BTC_SPLIT) + pd.Timedelta(days=1):PM_BTC_END]
+    print(f"pm_btc {r.index[0].date()} to {PM_BTC_END}: to {PM_BTC_SPLIT} {dev:+.1%} a year, after it {hold:+.1%}, funding halved {_annual(half[:PM_BTC_END]):+.1%}, double cost {_annual(double[:PM_BTC_END]):+.1%}, a day late {_annual(late[:PM_BTC_END]):+.1%}, worst day {r.min():+.2%}, DD {(1 - (1 + h).cumprod() / (1 + h).cumprod().cummax()).max():.2%}, Sharpe after {sharpe(h, 365):.2f}. {'PASSES' if ok else 'FAILS'}", flush=True)
+    return ok
+
+
+def run_stack_max() -> None:
+    from . import hl_quant as q
+    from . import hl_xyz as x
+    from .broad import load_universe, run as broad_run, sleeves as broad_sleeves
+    from .hl_multi import HOLD_END
+    from .hl_pm import pm_hype
+    from .hl_search2 import load_pairs
+    D = extended_panel(HL_HOLD[1])
+    P, cols = D["P"], list(D["P"].columns)
+    sig = -binance_funding(cols, P.index).rolling(7, min_periods=5).sum().reindex(columns=cols)
+    wide = vol_target(hl_net(hl_weights(sig, D, top=TOP), D)[0], TARGET_VOL, 365)
+    d = x.load()
+    fade = x.weekend_fade(d)[0]
+    hy = pm_hype(load_pairs(quiet=True)["HYPE"], 1.0)[0]
+    ten = pd.date_range(fade[fade != 0].index[0], HOLD_END)
+    core = (0.5 * wide + 0.5 * hy).dropna().reindex(ten).dropna()
+    PB, QB, FB = load_universe()
+    raw_trend = broad_run(broad_sleeves(PB, QB, FB, 50)["ts_trend"], PB, QB, FB, 50)["net"]
+    trend = vol_target(raw_trend, TARGET_VOL, 365)
+    print("trend median scale", round(float((trend / raw_trend.replace(0, np.nan)).dropna().median()), 2))
+    ml = q.neutral_book(pd.read_parquet("data/hl/quant/ml_net_sig.parquet").reindex(index=PB.index, columns=PB.columns), PB, QB, FB)[0]
+    macro = pd.read_parquet("reports/fund/perp_book_returns.parquet")["macro"]
+
+    def show(label, a):
+        r = stack_sum(core, fade, a, trend, ml, macro)
+        eq = (1 + r).cumprod()
+        print(f"  {label:34s} annual {eq.iloc[-1] ** (365 / len(r)) - 1:+7.1%}, Sharpe {sharpe(r, 365):5.2f}, max DD {(1 - eq / eq.cummax()).max():6.2%}, worst day {r.min():+.2%}", flush=True)
+
+    idx = core.index
+    print("each on these dates:", {k: (round(sharpe(v.reindex(idx).fillna(0), 365), 2), round(float(v.reindex(idx).fillna(0).mean() * 365), 3)) for k, v in (("wide", wide), ("hype", hy), ("fade", fade), ("trend", trend), ("ml", ml), ("macro", macro))})
+    print("correlations\n" + pd.DataFrame({"core": core, "fade": fade.reindex(idx).fillna(0), "trend": trend.reindex(idx), "ml": ml.reindex(idx), "macro": macro.reindex(idx)}).corr().round(2).to_string())
+    for a in (0.0, 0.5, 1.0):
+        show(f"full_stack_w + {a:.1f} of each", a)
+    for name, fm in (("half the fade", 0.5), ("no fade", 0.0)):
+        r = stack_sum(core, fade * fm, 1.0, trend, ml, macro)
+        eq = (1 + r).cumprod()
+        print(f"  1.0 of each, {name:21s} annual {eq.iloc[-1] ** (365 / len(r)) - 1:+7.1%}, Sharpe {sharpe(r, 365):5.2f}, max DD {(1 - eq / eq.cummax()).max():6.2%}", flush=True)
+
+
+def stack_sum(core: pd.Series, fade: pd.Series, share: float, *others: pd.Series) -> pd.Series:
+    """full_stack's return plus share of each added book. These add. A book with no record that day adds nothing. Margin use rises with them, and that is measured elsewhere."""
+    from . import hl_xyz as x
+    r = x.stack_return(core, fade)
+    for o in others:
+        r = r + share * o.reindex(r.index).fillna(0.0)
+    return r
 
 
 def _note_opened(name: str) -> None:
@@ -76,6 +175,8 @@ def sleeves() -> Tuple[Dict[str, Sleeve], Dict[str, pd.Series]]:
         "hl_spike": Sleeve("hl_spike", lambda d, c: hl_net(spike_weights(sides, P, d, btc="BTC"), D, c), lambda g: hl_net(spike_weights(random_sides(sides, elig, g), P, btc="BTC"), D)[0], HL_DEV, HL_HOLD, 365, False, 131),
     }
     wide = sized(hl_weights(plain, D, top=TOP), 1.0)[0]
+    for i, (name, sg) in enumerate(wide_signals(P, V, load_oi()).items()):
+        out[name] = Sleeve(name, lambda d, c, sg=sg: sized(hl_weights(sg, D, d, top=TOP), c), noise, HL_DEV, HL_HOLD, 365, False, 132 + i)
     return out, {"carry_fill": wide, "carry_daily": wide}
 
 
@@ -102,8 +203,13 @@ def run(open_holdout: Optional[str] = None, only=()) -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("cmd", choices=["run"])
+    a.add_argument("cmd", choices=["run", "pm_btc", "stack_max"])
     a.add_argument("--open-holdout")
     a.add_argument("--only", nargs="*", default=())
     v = a.parse_args()
-    run(v.open_holdout, v.only)
+    if v.cmd == "pm_btc":
+        run_pm_btc()
+    elif v.cmd == "stack_max":
+        run_stack_max()
+    else:
+        run(v.open_holdout, v.only)
