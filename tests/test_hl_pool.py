@@ -146,15 +146,16 @@ def test_stagger_is_seven_weekly_books():
     pd.testing.assert_series_equal(late.iloc[100:200, 3], w.shift(1).iloc[100:200, 3], check_names=False)
 
 
-def test_stagger_on_constant_sides_matches_the_single_book():
+def test_stagger_on_a_constant_signal_equals_the_single_book_once_all_seven_have_rebalanced():
     P, Q, F = panel()
     sig = pd.DataFrame(np.tile(np.arange(P.shape[1], dtype=float), (len(P), 1)), index=P.index, columns=P.columns)
     w = p.stagger_weights(sig, P, Q)
     t = P.index[300]
-    assert (np.sign(w.loc[t, P.columns[-20:]]).sum()) != 0 or True
     longs, shorts = w.loc[t] > 0, w.loc[t] < 0
     assert longs.sum() and shorts.sum()
-    assert w.loc[t].abs().sum() > 0
+    from apex.hl_multi import weights
+    day = weights(sig, P, Q).loc[t]
+    assert np.sign(w.loc[t]).equals(np.sign(day)) or (np.sign(w.loc[t]) != np.sign(day)).mean() < 0.15
 
 
 def test_stagger_closes_a_delisting():
@@ -164,3 +165,31 @@ def test_stagger_closes_a_delisting():
     sig = pd.DataFrame(np.random.default_rng(6).normal(size=P.shape), index=P.index, columns=P.columns)
     w = p.stagger_weights(sig, P, Q)
     assert (w[c].iloc[299:] == 0).all()
+
+
+def test_har_label_starts_tomorrow_and_covers_seven_days():
+    idx = pd.date_range("2024-01-01", periods=20)
+    F = pd.DataFrame({"A": np.arange(20.0)}, index=idx)
+    y = p.har_label(F)["A"]
+    assert y.iloc[3] == pytest.approx(np.arange(4.0, 11.0).mean())
+    assert y.iloc[-7:].isna().all() and y.iloc[-8:-7].notna().all()
+
+
+def test_trade_slowly_rebuilds_from_flat_after_a_gap_in_prices():
+    P, Q, F = panel(30, 4)
+    c = P.columns[1]
+    P.loc[P.index[15], c] = np.nan
+    t = pd.DataFrame(1.0, index=P.index, columns=P.columns)
+    w = p.trade_slowly(t, P)
+    assert w[c].iloc[14] == 0                     # no price tomorrow
+    assert w[c].iloc[15] == pytest.approx(p.LAMBDA)   # from flat, not from what it held
+
+
+def test_online_weights_on_a_month_start_ignore_that_day():
+    idx = pd.date_range("2022-01-01", periods=400)
+    rng = np.random.default_rng(3)
+    r = pd.DataFrame({"a": rng.normal(0.001, 0.01, 400), "b": rng.normal(0.0, 0.01, 400)}, index=idx)
+    t = idx[(idx.day == 1) & (idx > idx[200])][0]
+    r2 = r.copy()
+    r2.loc[t, "a"] = 0.5
+    assert p.online_weights(r2).loc[t, "a"] == pytest.approx(p.online_weights(r).loc[t, "a"])

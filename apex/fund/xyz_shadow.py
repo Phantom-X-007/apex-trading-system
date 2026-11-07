@@ -28,8 +28,8 @@ TAPE = Path("data/hl/tape")
 COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside the record is the first
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-DD_LIMIT = {"full_stack": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+DD_LIMIT = {"full_stack": 0.25, "full_stack_7": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "full_stack_7": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -172,6 +172,15 @@ def watch_growth(growth: pd.Series, state: Path) -> List[str]:
     return lost
 
 
+def score_stack7(state: Path, now: pd.Timestamp, start: pd.Timestamp = START) -> Optional[dict]:
+    """Cluster 98. Its core is written by the other scoring run, so until it has been, this waits."""
+    pm7, fade = state / "pm_core_7_daily.parquet", state / "weekend_fade_daily.parquet"
+    if not (pm7.exists() and fade.exists()):
+        return None
+    core = pd.read_parquet(pm7)["net"]
+    return verdict("full_stack_7", append_days(state / "full_stack_7_daily.parquet", x.stack_return(core, pd.read_parquet(fade)["net"])), now, core, start)
+
+
 def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
@@ -209,6 +218,9 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         fade_days = pd.read_parquet(state / "weekend_fade_daily.parquet")["net"]
         out["full_stack"] = verdict("full_stack", append_days(state / "full_stack_daily.parquet", x.stack_return(core, fade_days)), now, core, start)
         out["stack_guard"] = verdict("stack_guard", append_days(state / "stack_guard_daily.parquet", x.stack_guard(core, fade_days)), now, core, start)
+    seven = score_stack7(state, now, start)
+    if seven:
+        out["full_stack_7"] = seven
     tmp = state / "xyz_summary.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, indent=1))

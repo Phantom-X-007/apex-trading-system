@@ -237,3 +237,28 @@ def test_bars():
     assert not m.survives(0.5, 0.01, 0.01)
     assert not m.survives(0.6, 0.0, 0.01)
     assert not m.survives(0.6, 0.01, 0.0)
+
+
+def test_flush_spread_ends_before_the_fall():
+    P, Q, F = panel(300, 60)
+    rng = np.random.default_rng(9)
+    ret = rng.normal(0, 0.01, 300)
+    P = pd.DataFrame(np.tile(100 * np.exp(np.cumsum(ret))[:, None], (1, P.shape[1])), index=P.index, columns=P.columns)
+    r = P.iloc[:, 0].pct_change()
+    t = 280
+    sd = r.iloc[t - 60:t].std()
+    fall = 1.01 * m_sigma(sd) / 3                 # just past the trigger on the spread from before the fall
+    x = r.iloc[:t + 3].copy()
+    x.iloc[t:t + 3] = -fall
+    Px = P.copy()
+    Px.iloc[:t + 3] = (100 * (1 + x.fillna(0)).cumprod()).to_numpy()[:, None].repeat(P.shape[1], axis=1)
+    Px = Px.iloc[:t + 3]
+    assert flush(Px, Q)
+
+
+def m_sigma(sd):
+    return m.FLUSH_SIGMA * sd * np.sqrt(m.FLUSH_DAYS)
+
+
+def flush(Px, Q):
+    return m.flush_events(Px, Q.iloc[:len(Px)]).iloc[-1]

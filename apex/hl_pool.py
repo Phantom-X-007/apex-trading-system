@@ -111,10 +111,15 @@ def statarb_slow(s: pd.DataFrame, P: pd.DataFrame, delay: int = 0, rng=None) -> 
     return trade_slowly(q.statarb_weights(q.statarb_sides(s, rng=rng), P), P, delay=delay)
 
 
+def har_label(F: pd.DataFrame) -> pd.DataFrame:
+    """The mean of the next HAR_HORIZON days' funding, starting tomorrow."""
+    return F.rolling(HAR_HORIZON, min_periods=HAR_HORIZON).mean().shift(-HAR_HORIZON)
+
+
 def har_signal(F: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, min_days: int = HAR_MIN_DAYS) -> pd.DataFrame:
     """Minus a forecast of the next 7 days' funding, from the last 1, 7 and 30 days. Pooled least squares, refitted monthly on labels already finished."""
     x = {"f1": F, "f7": F.rolling(7, min_periods=5).mean(), "f30": F.rolling(30, min_periods=20).mean()}
-    y = F.rolling(HAR_HORIZON, min_periods=HAR_HORIZON).mean().shift(-HAR_HORIZON)
+    y = har_label(F)
     mask = eligible(P, Q, HAR_TOP)[0]
     a = np.stack([v.to_numpy() for v in x.values()], axis=2)
     yy, m = y.to_numpy(), mask.to_numpy()

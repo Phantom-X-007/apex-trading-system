@@ -326,3 +326,55 @@ def test_xs_ml_net_scores_from_its_start_and_a_failure_is_reported_apart(tmp_pat
     lines, bad = hs.check(now=pd.Timestamp("2026-11-10 01:00"), shadow=s, exec_dir=tmp_path / "x", tape=tmp_path / "t", commit_gb=30.0)
     assert any("xs_ml_net" in x for x in lines) and any("xs_ml_net's paper score failed" in x for x in bad)
 
+
+
+def test_carry_weights_all_seven_days_are_the_mean_of_each_and_monday_stays_the_default():
+    from apex.fund import hl_shadow as hs
+    idx = pd.date_range("2025-01-01", periods=120)
+    rng = np.random.default_rng(1)
+    cols = [f"C{i}" for i in range(30)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.02, (120, 30)), axis=0)), index=idx, columns=cols)
+    V = pd.DataFrame(1e7, index=idx, columns=cols)
+    sig = pd.DataFrame(rng.normal(size=(120, 30)), index=idx, columns=cols)
+    mon = hs.carry_weights(sig, P, V)
+    pd.testing.assert_frame_equal(mon, hs.carry_weights(sig, P, V, days=(0,)))
+    assert mon.diff().abs().sum(axis=1)[mon.index.dayofweek != 0].iloc[40:].sum() == 0
+    seven = hs.carry_weights(sig, P, V, days=tuple(range(7)))
+    each = sum(hs.carry_weights(sig, P, V, days=(d,)) for d in range(7)) / 7
+    pd.testing.assert_frame_equal(seven, each)
+    assert (seven.diff().abs().sum(axis=1).iloc[40:] > 0).all()
+
+
+def test_full_stack_7_waits_for_its_core_and_uses_the_seven_day_one(tmp_path):
+    from apex.fund import xyz_shadow as zs
+    days = pd.date_range(zs.START, periods=3)
+    now = days[-1] + pd.Timedelta(days=1)
+    pd.DataFrame({"net": [0.01, 0.0, -0.01]}, index=days).to_parquet(tmp_path / "weekend_fade_daily.parquet")
+    pd.DataFrame({"net": [0.5, 0.5, 0.5]}, index=days).to_parquet(tmp_path / "pm_core_10_daily.parquet")
+    assert zs.score_stack7(tmp_path, now) is None
+    pd.DataFrame({"net": [0.001, 0.002, 0.003]}, index=days).to_parquet(tmp_path / "pm_core_7_daily.parquet")
+    assert zs.score_stack7(tmp_path, now) is not None
+    kept = pd.read_parquet(tmp_path / "full_stack_7_daily.parquet")["net"]
+    assert kept.iloc[0] == pytest.approx(2 * 0.001 + 0.01 - 0.25 * 0.05 / 365)
+    assert zs.DD_LIMIT["full_stack_7"] == 0.25 and zs.WEEKS["full_stack_7"] == 26
+
+
+def test_score_stagger_uses_all_seven_days_and_writes_its_own_file(tmp_path, monkeypatch):
+    from apex import hl_pm
+    from apex.fund import hl_shadow as hs
+    days = pd.date_range(hs.MULTI_START, periods=5)
+    seen = {}
+
+    def weights(signal, P, V, days=(0,)):
+        seen["days"] = days
+        return "w"
+
+    monkeypatch.setattr(hs, "carry_weights", weights)
+    monkeypatch.setattr(hs, "carry_score", lambda w, P, V, F, start: pd.DataFrame({"net": 0.001}, index=days))
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=days), 0))
+    d = {"signal": None, "P": None, "V": None, "F": None}
+    out = hs.score_stagger(d, pd.DataFrame(index=days), pd.Series(dtype=float), tmp_path)
+    assert seen["days"] == tuple(range(7))
+    r = pd.read_parquet(tmp_path / "pm_core_7_daily.parquet")["net"]
+    assert r.iloc[0] == pytest.approx(0.5 * 0.001 * hs.STAGGER_SCALE + 0.5 * 0.002)
+    assert out["pm_core_7"]["verdict"] == "COLLECTING"

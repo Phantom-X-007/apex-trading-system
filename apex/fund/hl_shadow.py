@@ -20,7 +20,7 @@ import os
 import time
 import zipfile
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -41,6 +41,7 @@ WARMUP_DAYS = 45
 INTEREST_8H = 1e-4
 CLAMP_8H = 5e-4
 CASH_HURDLE = 0.04
+STAGGER_SCALE = 3.75                # the same for the seven-weekday book, whose lower volatility takes a larger scale
 SLEEVE_SCALE = 3.46                # the median vol scale of binance_carry over its record, used until it has 30 live days
 MIN_LIVE_DAYS = 30
 VOL_LOOKBACK = 90
@@ -147,13 +148,13 @@ def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> 
 
 
 # ------------------------------------------------------------------------------------------------ binance carry
-def carry_weights(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame) -> pd.DataFrame:
-    """Mondays, top and bottom third of the 50 largest, volatility-normalised. `signal` is already what was known at each close."""
+def carry_weights(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, days: Tuple[int, ...] = (0,)) -> pd.DataFrame:
+    """Top and bottom third of the 50 largest, volatility-normalised, rebalanced on the given weekdays: Mondays, or all seven at a seventh each (cluster 98). `signal` is already what was known at each close."""
     elig, _ = universe(V, TOP, 5e5)
     dvol = np.log(P).diff().rolling(30, min_periods=10).std()
     w = (balanced(signal.where(elig)) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
     w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0) * RISK_UNIT
-    w = w.where(pd.Series(w.index.dayofweek == 0, index=w.index), np.nan).ffill().fillna(0.0)
+    w = sum(w.where(pd.Series(w.index.dayofweek == day, index=w.index), np.nan).ffill().fillna(0.0) for day in days) / len(days)
     still_trades = P.shift(-1).notna()                 # a coin with no next price has been delisted: flat at its last close
     still_trades.iloc[-1] = P.iloc[-1].notna()         # the newest day has no next price for anyone yet, so use its own
     return w.where(still_trades, 0.0)
@@ -252,9 +253,9 @@ def sleeve_scale(raw: pd.Series, start: pd.Timestamp = START, fallback: float = 
     return (TARGET_VOL / rv.where(rv > 0)).clip(upper=25.0).fillna(fallback)
 
 
-def core_score(carry_net: pd.Series, hype_net: pd.Series, start: pd.Timestamp = START) -> pd.Series:
+def core_score(carry_net: pd.Series, hype_net: pd.Series, start: pd.Timestamp = START, fallback: float = SLEEVE_SCALE) -> pd.Series:
     carry_net, hype_net = carry_net[carry_net.index >= start], hype_net[hype_net.index >= start]
-    j = pd.concat({"b": carry_net * sleeve_scale(carry_net, start), "h": hype_net}, axis=1).dropna()
+    j = pd.concat({"b": carry_net * sleeve_scale(carry_net, start, fallback), "h": hype_net}, axis=1).dropna()
     return 0.5 * j["b"] + 0.5 * j["h"]
 
 
@@ -329,6 +330,16 @@ def score_pm(hype: pd.DataFrame, carry_net: pd.Series, borrow: pd.Series, state:
         r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
         out[label] = verdict_core(r)
     return out
+
+
+def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series, state: Path) -> dict:
+    """Cluster 98: pm_core at 1 with the carry sleeve split over all seven weekdays, for full_stack_7. Paper only, and the order runner still trades the Monday book."""
+    from ..hl_pm import BORROW, pm_hype
+    w = carry_weights(d["signal"], d["P"], d["V"], days=tuple(range(7)))
+    raw = carry_score(w, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
+    r = core_score(raw, pm_hype(hype, 1.0, borrow=borrow.reindex(hype.index).ffill().fillna(BORROW))[0], start=MULTI_START, fallback=STAGGER_SCALE)
+    r.to_frame("net").to_parquet(state / "pm_core_7_daily.parquet")
+    return {"pm_core_7": verdict_core(r)}
 
 
 def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] = None) -> dict:
@@ -434,10 +445,17 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
         out.update(score_multi(d, sc["net"], books["hype_carry"][0], state))
     except Exception as e:                                 # a paper-only addition must not stop hl_core's record or targets. The status view reports it
         out["multi_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    borrow = None
     try:
-        out.update(score_pm(data["HYPE"], sc["net"], record_borrow(state, fetch, now), state))
+        borrow = record_borrow(state, fetch, now)
+        out.update(score_pm(data["HYPE"], sc["net"], borrow, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["pm_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        if borrow is not None:
+            out.update(score_stagger(d, data["HYPE"], borrow, state))
+    except Exception as e:                                 # the same: it must not stop hl_core's record or targets
+        out["stagger_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
         out.update(score_ml(d, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets

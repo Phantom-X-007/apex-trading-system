@@ -1043,3 +1043,53 @@ DefiLlama's value locked by token symbol, 28-day log growth less the token's own
 ### Cluster 95: `stable_flow`
 
 Stablecoin supply's 7-day log growth above its 90-day median, a day late: long BTC and ETH, half each, 1x. Otherwise flat. Long-side bar with the sleeve's spells on random dates. Long record's dates.
+
+### Clusters 89 to 97 results
+
+| Sleeve | Development | Late / double | Holdout | Late / double | Result |
+|---|---|---|---|---|---|
+| `x_carry` | +13.3 % a year, worst day -0.86 %, Sharpe 8.43, 2023-10 to 2025-06 | +13.0 % / +10.4 %, 15 % liquidation +11.5 % | +2.8 %, worst day -0.17 %, DD 0.30 % | +2.7 % / +1.1 %, 15 % liquidation +2.8 % | Fails: under 6 %, and under 4 % cash |
+| `x_carry_all` | +17.8 % a year, worst day -0.56 %, Sharpe 11.35 | +17.6 % / +14.7 %, 15 % liquidation +16.9 % | +2.8 %, worst day -0.32 %, DD 0.86 % | +1.7 % / -0.1 %, 15 % liquidation +2.8 % | Fails |
+| `spot_led` | Sharpe -0.61 | -0.63 / -0.99 | locked | | Fails, the same as random |
+| `tradfi_gap` | Sharpe -0.29, control -4.61 | -0.63 / -3.71 | locked | | Fails. Far better than a random side, so the gap does close, and 34 bp a round takes it |
+| `tradfi_fund` | Sharpe -5.03 | -3.51 / -8.08 | locked | | Fails |
+| `tvl_gap` | Sharpe -0.59 | -0.39 / -0.84 | locked | | Fails |
+| `stable_flow` | Sharpe 1.00, +37.9 % a year, DD 42.7 %, control mean 0.34 sd 0.41 | 0.52 / 0.91 | locked | | Fails: under the control's mean plus two sd, 1.16. Mostly the long market |
+| `carry_stagger` | Sharpe 1.05, Monday 1.00 | 0.97 / 0.70 | Sharpe -0.01, total -1.09 % | -0.18 / -0.35 | Fails on Binance's own 50 largest |
+| `har_stagger` | Sharpe 2.06, Monday 2.03 | 2.00 / 1.76 | Sharpe 0.03, total -0.33 % | -0.10 / -0.27 | Fails |
+
+The `x_carry` books earned what the funding paid, and it has compressed: 2023 and 2024 were not repeated. Its funding comes from the same crowd as `pm_core`, so this also lowers what to expect from the rest of the core if funding stays low. `tradfi_gap`'s 1.3 % loss against a random side's far larger one is a reason to look again with maker fills on the tape, not a pass.
+
+### Cluster 98: `full_stack_7`, and what the weekday does to the real book (run 2026-11-07, all dates seen)
+
+`carry_stagger`'s -0.01 raised the question of whether `binance_carry`, half of the stack's core, was only a lucky Monday. It is not. It trades this venue's coins, not Binance's 50 largest, and by rebalancing weekday over `full_stack`'s ten months:
+
+| Carry rebalanced | `binance_carry` Sharpe, 2025-01 to 2026-09 | `full_stack` a year | Max DD | Sharpe |
+|---|---|---|---|---|
+| Monday, as run | 1.15 | 65.5 % | 5.98 % | 3.46 |
+| Tuesday | 1.82 | 79.9 % | 5.12 % | 4.12 |
+| Wednesday | 1.36 | 59.9 % | 7.56 % | 3.23 |
+| Thursday | 1.17 | 59.7 % | 5.68 % | 3.25 |
+| Friday | 1.62 | 71.8 % | 4.77 % | 3.73 |
+| Saturday | 1.75 | 83.2 % | 5.85 % | 4.21 |
+| Sunday | 0.93 | 77.5 % | 4.88 % | 3.99 |
+| All seven, a seventh each | 1.57 | **71.0 %** | **4.93 %** | 3.88 |
+
+So 65.5 % was not flattered by its weekday, and the range from weekday alone is 59.7 % to 83.2 %, which is a fair picture of how exact these figures are. All seven is priced here as seven separate books, which leaves out the netting between them.
+
+**Why one signal scores 1.57 here and -0.01 on Binance's 50 largest.** The same construction on the holdout dates, Monday then all seven:
+
+| Universe, prices, funding | Sharpe | Price, a year at 10 % vol |
+|---|---|---|
+| Binance's 50 largest of every perp, its prices and funding | 0.28, 0.00 | -1.3 %, -5.8 % |
+| Binance's 50 largest of coins that are on Hyperliquid at any time, its prices and funding | 2.33, 2.06 | +21.8 %, +18.8 % |
+| Hyperliquid's 50 largest at the time, Binance prices and funding | 1.29, 1.63 | +8.0 %, +10.9 % |
+| The same, Hyperliquid prices, Binance funding | 1.30, 1.67 | +8.0 %, +11.3 % |
+| The same, Binance prices, Hyperliquid funding | 1.24, 1.58 | +8.0 %, +10.9 % |
+| The same, Hyperliquid prices and funding | 1.26, 1.61 | +8.0 %, +11.3 % |
+
+Funding is about +8 % to +11 % in every row. The venue of the price or funding hardly matters. What differs is price, by universe: shorting Binance-only coins with high funding loses to squeezes, and this venue does not list most of them. The second row's coin list uses the future and is not tradable. The Hyperliquid rows use each date's own top 50. All 229 plain perps in the venue's volume file have candles, delisted ones included, and no name in the universe lacks a price, so this is not missing delistings. The volume file ends 2026-04-03. That a venue's listing choice carries this much is a dependency worth knowing: if it lists squeeze-prone coins more freely, this edge falls.
+
+Rule that follows: carry shorts stay on this venue's listed coins.
+
+**Forward rules for `full_stack_7` (registered 2026-11-07, before its first scored day).** Scored from its first day beside `full_stack`, on the same 26-week rule and 25 % drawdown limit, with no capital and no orders. `pm_core_7` is `pm_core` at 1 with carry on all seven weekdays, using the Monday book's formula and a median scale for its lower volatility until it has 30 live days. The order runner keeps trading the Monday book. Both are scored so the two can be compared on dates neither has seen. `full_stack_7` does not replace `full_stack` before then, as this comparison was chosen after seeing its result.

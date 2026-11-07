@@ -243,3 +243,22 @@ def test_spot_candles_pages_and_keeps_the_right_columns():
 def test_spot_symbols_keeps_every_status():
     info = {"symbols": [{"symbol": "AUSDT", "quoteAsset": "USDT", "status": "TRADING"}, {"symbol": "BUSDT", "quoteAsset": "USDT", "status": "BREAK"}, {"symbol": "ABTC", "quoteAsset": "BTC", "status": "TRADING"}]}
     assert dc.spot_symbols(lambda u: json.dumps(info).encode()) == ["AUSDT", "BUSDT"]
+
+
+def test_tf_gap_median_ends_the_bar_before():
+    idx = pd.date_range("2026-01-01", periods=100, freq="4h")
+    X = pd.DataFrame({"A": 100.0}, index=idx)
+    B = pd.DataFrame({"A": 100.0}, index=idx)
+    d = x.tf_gap(B, X)["A"]
+    assert d.first_valid_index() == idx[x.TF_MEDIAN_BARS // 2]    # needs that many bars before it, not including it
+
+
+def test_stable_signal_ignores_todays_supply_exactly():
+    idx = pd.date_range("2024-01-01", periods=200)
+    rng = np.random.default_rng(2)
+    s = pd.Series(np.exp(np.cumsum(rng.normal(0.001, 0.002, 200))), index=idx)
+    on = x.stable_on(s, idx)
+    for k in (120, 150, 170):
+        s2 = s.copy()
+        s2.iloc[k:] *= 0.1 if on.iloc[k] else 10.0    # a change that would flip today if today could see it
+        assert x.stable_on(s2, idx).iloc[k] == on.iloc[k]
