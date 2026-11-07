@@ -479,6 +479,10 @@ def score_net_more(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Se
         if name == "pm_core_b":
             write("pm_core_band", band_path(both, BAND_NARROW))
             write("pm_core_slow", netted(sticky_scale(sc), sticky_scale(su), wu))
+            # What full_stack_b holds, for the forward ledger, as score_net writes it for full_stack_n. Nothing trades it
+            f = hype.attrs.get("funding")
+            on = bool(carry_positions(f, hype.index).iloc[-1]) if f is not None and len(hype.index) else False
+            save_targets(state / "stack_b_targets.json", core_targets(both.iloc[-1], 1.0, on, str(P.index[-1].date())))
     return out
 
 

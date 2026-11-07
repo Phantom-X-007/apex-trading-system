@@ -19,6 +19,7 @@ SHADOW = Path("state/fund/hl_shadow")
 EXEC = Path("state/hl_core_exec")
 TAPE = Path("data/hl/tape")
 TICK_LOG = Path("logs/fund_tick.log")
+LEDGER = Path("state/ledger")
 ALERTS = Path("state/hl_alerts.json")
 ALERT_LOG = Path("logs/hl_alerts.log")
 BOOK_STALE_H = 30
@@ -94,7 +95,7 @@ def untaped_targets(shadow: Path, tape: Path, now: pd.Timestamp) -> List[str]:
     return sorted((set(t.get("binance_sleeve_perps", {})) | {"HYPE", HYPE_SPOT}) - seen)
 
 
-def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None) -> Tuple[List[str], List[str]]:
+def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None, ledger: Path = LEDGER) -> Tuple[List[str], List[str]]:
     """(lines to print, problems)"""
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
     lines, bad = [], []
@@ -228,6 +229,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         missing = untaped_targets(shadow, tape, now)
         if missing:
             bad.append(f"the book wants markets the recorder is not taping: {','.join(missing)}. Their costs cannot be measured")
+    if (Path(ledger) / "ledger.jsonl").exists():
+        from .fund.ledger import health
+        bad += health(ledger, now.tz_localize("UTC") if now.tzinfo is None else now)
     free = shutil.disk_usage(".").free / 1e9
     lines.append(f"Disk free: {free:.0f} GB")
     if free < MIN_DISK_GB:

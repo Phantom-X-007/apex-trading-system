@@ -93,6 +93,11 @@ def stack_n():
     return stack_exec.hourly(netted=True)
 
 
+def ledger():
+    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns."""
+    return limited("import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))", 15 * 60)
+
+
 def hl_xyz():
     from apex.fund import xyz_shadow
     if not xyz_shadow.due():
@@ -109,7 +114,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "hl_xyz": hl_xyz, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "ledger": ledger, "hl_xyz": hl_xyz, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

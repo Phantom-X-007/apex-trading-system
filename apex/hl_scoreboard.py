@@ -80,6 +80,11 @@ def table(shadow: Path = SHADOW) -> List[str]:
     cost = _json(Path(shadow) / "xyz_summary.json").get("weekend_fade_cost") or {}
     if cost.get("weekends_measured"):
         lines.append(f"\nweekend_fade at real slippage: {cost['return_real']:+.2%}, against {cost['return_assumed']:+.2%} as assumed, over {cost['weekends_measured']} measured weekends")
+    try:
+        from .fund.ledger import board_lines
+        lines += [""] + board_lines(shadow=shadow)
+    except Exception as e:                                 # the ledger's view must never cost the table above
+        lines.append(f"\nForward ledger: could not be read ({type(e).__name__})")
     lines.append("\nPaper only. No real money. A forward return under about 12 weeks says almost nothing.")
     return lines
 
