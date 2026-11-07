@@ -1856,3 +1856,14 @@ Binance's notices on leverage and margin tiers carry tables of each contract's o
 **Weak points known now.** Notices batch many coins, so 214 events fall on 99 days and are less independent than they look. Change times are often hours after release, so at the day's close the forced selling may be over, which the one-day-late test will partly show. The venue may cut leverage on coins that have just moved, so this can restate reversal or momentum. Cuts rose sharply in 2025, so development is sparser than holdout. `warned_short` failed on a control that also earned, and this may too.
 
 Gates, controls and the holdout rule are unchanged. If it fails, the opposite is not tried, raises are not tried as a long, and neither is another floor, hold or cut size. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out.
+
+
+### Cluster 207 result: `leverage_cut` fails development, and its holdout stays locked
+
+| Book | Development Sharpe | Return a year, vol, DD | One day late | Double cost | Control mean, sd, best | DSR | Result |
+|---|---|---|---|---|---|---|---|
+| `leverage_cut` | 1.16 (2022 3.72, 2023 0.12, 2024 1.27) | +2.5 %, 2.1 %, 2.4 % | 0.96 | 1.00 | 0.63, 0.29, 1.36 | 0.30 | fails: control mean above zero |
+
+It clears every test but the control, whose mean must be at or below zero. It is 1.8 sd above that control's mean and under its best run. Most of its strength by year is late 2022, on few events, and 2023 is about zero. It holds up a day late, unlike `warned_short`, so what it has is not a quick reaction to the notice.
+
+**The same failure twice.** Random shorts on other coins over the same floor earned 0.51 on `warned_short`'s days and 0.63 on these, hedged with BTC and at twice the base cost. So on these dates a hedged short on a thin coin was paid whichever coin was picked, and an event rule must beat that. It says nothing yet about whether such a short pays in general, because these controls hold only on event days and were seen after the fact. The rules are not changed for it: raises are not tried as a long, nor another floor, hold or cut size.
