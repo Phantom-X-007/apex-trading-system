@@ -238,3 +238,43 @@ def test_bvol_day_close_takes_the_days_last_reading():
     with zipfile.ZipFile(b, "w") as z:
         z.writestr("x.csv", "calc_time,symbol,base_asset,quote_asset,index_value\n200,B,B,U,55.0\n100,B,B,U,40.0\n")
     assert bvol.day_close("B", pd.Timestamp("2024-01-01"), lambda u: b.getvalue()) == 55.0
+
+
+def test_first_spot_days_refuses_a_market_already_there_when_the_file_starts(tmp_path):
+    idx = pd.date_range("2021-06-01", periods=30)
+    pd.DataFrame({"close": 1.0, "qvol": 1e7}, index=pd.date_range("2021-06-01", periods=30)).to_parquet(tmp_path / "OLD.parquet")
+    pd.DataFrame({"close": 1.0, "qvol": 1e7}, index=pd.date_range("2021-06-02", periods=29)).to_parquet(tmp_path / "EDGE.parquet")
+    pd.DataFrame({"close": 1.0, "qvol": 1e7}, index=pd.date_range("2021-06-03", periods=28)).to_parquet(tmp_path / "NEW.parquet")
+    f = a.first_spot_days(idx, ["OLD", "EDGE", "NEW"], tmp_path)
+    assert f["OLD"].sum() == 0 and f["EDGE"].sum() == 0 and f["NEW"].sum() == 1
+
+
+def test_vrp_value_is_implied_less_realised_in_percent():
+    idx = pd.date_range("2024-01-01", periods=60)
+    rng = np.random.default_rng(8)
+    price = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, .02, 60))), index=idx)
+    iv = pd.Series(70.0, index=idx)
+    v = a.vrp_value(iv, price)
+    rv = np.log(price).diff().iloc[30:60 + 1].iloc[-30:].std() * np.sqrt(365) * 100
+    assert v.iloc[-1] == pytest.approx(70.0 - rv)
+    assert 10 < rv < 80                           # percent, not a fraction
+    assert v.iloc[:29].isna().all()
+
+
+def test_proxy_beta_on_a_day_ignores_that_days_move():
+    stock, btc = proxy_frames()
+    beta = a.proxy_scores(stock, btc)[1]
+    s2 = stock.copy()
+    s2.iloc[120:] *= 1.5
+    assert a.proxy_scores(s2, btc)[1].iloc[120, 0] == pytest.approx(beta.iloc[120, 0])
+
+
+def test_rev_list_ignores_later_volume():
+    idx = pd.date_range("2026-01-01", periods=120)
+    rng = np.random.default_rng(5)
+    cols = [f"xyz:S{i}" for i in range(40)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, .02, (120, 40)), axis=0)), index=idx, columns=cols)
+    Q = pd.DataFrame(np.tile(np.arange(40, 0, -1) * 1e6, (120, 1)), index=idx, columns=cols)
+    Q2 = Q.copy()
+    Q2.iloc[100:] = Q2.iloc[100:, ::-1].to_numpy()
+    pd.testing.assert_frame_equal(a.rev_weights(P, Q2).iloc[:100], a.rev_weights(P, Q).iloc[:100])

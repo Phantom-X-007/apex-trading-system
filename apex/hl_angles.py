@@ -115,10 +115,15 @@ def debut_sides(first: pd.DataFrame, P: pd.DataFrame, btc: str = BTC) -> pd.Data
 
 
 # ------------------------------------------------------------------------------------- cluster 109: vrp_timing
-def vrp_on(iv: pd.Series, price: pd.Series) -> pd.Series:
-    """Implied volatility over 30-day realised, above its own 180-day median up to the day before. A high premium is fear being paid for."""
+def vrp_value(iv: pd.Series, price: pd.Series) -> pd.Series:
+    """Implied volatility less 30-day realised, both in percent a year."""
     rv = np.log(price).diff().rolling(RV_DAYS, min_periods=RV_DAYS).std() * np.sqrt(365) * 100
-    vrp = iv.reindex(price.index) - rv
+    return iv.reindex(price.index) - rv
+
+
+def vrp_on(iv: pd.Series, price: pd.Series) -> pd.Series:
+    """The premium above its own 180-day median up to the day before. A high premium is fear being paid for."""
+    vrp = vrp_value(iv, price)
     return (vrp > vrp.rolling(VRP_MEDIAN, min_periods=VRP_MIN).median().shift(1)).fillna(False)
 
 
