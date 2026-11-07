@@ -22,7 +22,7 @@ from .factors import BOOK_VAR_SR, RISK_UNIT
 from .hl_data import CARRY, ROOT
 from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, risk_parity, vol_target
 
-FIRM_TRIALS = 142                        # through cluster 144. Clusters 56 and 60 have not run, so they are not counted
+FIRM_TRIALS = 147                        # through cluster 149. Clusters 56 and 60 have not run, so they are not counted
 PERP_TAKER_BP = 4.5
 SPOT_TAKER_BP = 7.0
 SPOT_SLIP_BP = 2.0

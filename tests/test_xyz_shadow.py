@@ -345,7 +345,7 @@ def test_carry_weights_all_seven_days_are_the_mean_of_each_and_monday_stays_the_
     assert (seven.diff().abs().sum(axis=1).iloc[40:] > 0).all()
 
 
-@pytest.mark.parametrize("book,core", [("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet")])
+@pytest.mark.parametrize("book,core", [("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet"), ("full_stack_c2", "pm_core_c2_daily.parquet")])
 def test_stack_books_wait_for_their_core_and_use_it(tmp_path, book, core):
     from apex.fund import xyz_shadow as zs
     days = pd.date_range(zs.START, periods=3)
@@ -535,3 +535,24 @@ def test_hourly_capped_uses_its_own_state_and_targets(monkeypatch):
     seen.clear()
     se.hourly()
     assert "state" not in seen
+
+
+def test_the_doubled_book_doubles_the_scale_and_keeps_the_cap(tmp_path, monkeypatch):
+    from apex import hl_pm
+    from apex.fund import hl_shadow as hs
+    days = pd.date_range(hs.MULTI_START, periods=5)
+    w = pd.DataFrame({"A": 0.001, "B": -0.03}, index=days)
+    seen = []
+
+    def score(x, P, V, F, start):
+        seen.append(x)
+        return pd.DataFrame({"net": 0.001}, index=days)
+
+    monkeypatch.setattr(hs, "carry_weights", lambda *a, **k: w)
+    monkeypatch.setattr(hs, "carry_score", score)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=days), 0))
+    out = hs.score_stagger({"signal": None, "P": None, "V": None, "F": None}, pd.DataFrame(index=days), pd.Series(dtype=float), tmp_path)
+    two, one = seen[-2], seen[-1]
+    assert two["A"].iloc[0] == pytest.approx(2 * one["A"].iloc[0])
+    assert two["B"].iloc[0] == -hs.COIN_CAP and one["B"].iloc[0] == -hs.COIN_CAP
+    assert (tmp_path / "pm_core_c2_daily.parquet").exists() and "pm_core_c2" in out

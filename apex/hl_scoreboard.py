@@ -17,6 +17,7 @@ BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("full_stack_7", "full_stack_7", "71.0 % a year, 10 months, carry on all seven weekdays, seen dates"),
     ("full_stack_w", "full_stack_w", "82.0 % a year, 10 months, carry on 100 coins and all seven weekdays, seen dates"),
     ("full_stack_c", "full_stack_c", "full_stack_w with no coin past 5 % of capital. Holdout Sharpe of its carry 1.96 against 1.97"),
+    ("full_stack_c2", "full_stack_c2", "full_stack_c with carry at 20 % vol and the same cap per coin, cluster 148"),
     ("full_stack_max", "full_stack_max", "the sleeves summed, cluster 138, seen dates"),
     ("stack_guard", "stack_guard", "56.5 % a year, 10 months, no better than full_stack"),
     ("multi_fade_100", "multi_fade_100", "43.0 % a year, 10 months, passed"),

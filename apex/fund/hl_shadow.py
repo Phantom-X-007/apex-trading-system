@@ -364,12 +364,13 @@ def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Ser
         out[label] = verdict_core(r)
         if label == "pm_core_w":                           # cluster 141: the same book with no coin past COIN_CAP of capital
             scale = sleeve_scale(raw, MULTI_START, scale)
-            capped = w.mul(scale.reindex(w.index).fillna(scale.iloc[0] if len(scale) else WIDE_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP)
-            net = carry_score(capped, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
-            j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
-            c = 0.5 * j["c"] + 0.5 * j["h"]
-            c.to_frame("net").to_parquet(state / "pm_core_c_daily.parquet")
-            out["pm_core_c"] = verdict_core(c)
+            for name, k in (("pm_core_c2", 2.0), ("pm_core_c", 1.0)):       # cluster 148: twice the volatility, the same limit per coin
+                capped = w.mul(k * scale.reindex(w.index).fillna(scale.iloc[0] if len(scale) else WIDE_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP)
+                net = carry_score(capped, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
+                j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
+                c = 0.5 * j["c"] + 0.5 * j["h"]
+                c.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+                out[name] = verdict_core(c) if k == 1.0 else verdict_turbo(c)
             save_targets(state / "stack_c_targets.json", capped_targets(w, raw, hype, scale_fallback=WIDE_SCALE))
     return out
 
