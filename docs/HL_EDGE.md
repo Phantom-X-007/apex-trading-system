@@ -1313,3 +1313,23 @@ This is an upper limit. It does not know a new maker's place in the queue, and i
 ### Cluster 140: idle cash
 
 Every test so far has idle capital earning nothing. On 2026-11-07 Hyperliquid paid 3.22 % a year on USDC, with $632M supplied and 72 % used. `full_stack`'s estimated margin use is 41 % to 71 %, which leaves 29 % to 59 % idle, so about +0.9 % to +1.9 % a year at today's rate. This is an estimate from one day's rate, as there is no history here, and cash needed for margin may not be free to lend, which only an account can show. It is not added to any figure. Forward rule: the rate is recorded with the borrow rate each scoring day.
+
+### Clusters 132 to 138 results
+
+Section 18's bar, development: `hl_mom28` 0.00, `hl_amihud` -1.17, `hl_turnover` -2.75, `hl_quiet` -1.46, `hl_oi_fade` -0.60. All fail, and their holdouts stay locked. `hl_turnover` is under its control's mean of -1.62, by a little over one control spread. That is not enough to justify trying its opposite, and it is not tried.
+
+`pm_btc`: +9.3 % a year to 2025-12-31, +2.4 % after it, funding halved +2.3 %, double cost +4.6 %, DD 1.55 %. **Fails** on its later dates, which are under cash. As with `x_carry`, BTC's funding has compressed, and this adds to that warning for the core.
+
+`full_stack_max`, ten months, all dates seen:
+
+| Adding | A year | Sharpe | Max DD | Worst day |
+|---|---|---|---|---|
+| Nothing, `full_stack_w` | 82.0 % | 4.05 | 6.03 % | -3.75 % |
+| 0.5 of each | 91.2 % | 3.65 | 6.43 % | -3.75 % |
+| 1.0 of each | 99.5 % | 2.99 | 9.55 % | -3.75 % |
+| 1.0 of each, half the fade | 75.5 % | 2.62 | 9.63 % | |
+| 1.0 of each, no fade | 53.9 % | 2.09 | 9.71 % | |
+
+Each on these dates, Sharpe and return a year before compounding: `ts_trend` 0.77 and 8.0 %, `xs_ml_net` 0.37 and 4.1 %, macro -0.15 and -1.1 %. Correlation with the core: trend 0.31, ML 0.08, macro -0.08. So returns do add, and Sharpe falls as each weaker book is added. `ts_trend` carries most of the gain and macro subtracts on these dates. It stays in the forward book, as that rule was registered before this table was read. Its margin use has not been measured, and at this much exposure that is the first question an account must answer.
+
+Cluster 139 and 140 are forward records, with nothing to report yet.
