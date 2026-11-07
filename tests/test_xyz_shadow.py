@@ -588,3 +588,45 @@ def test_score_unlock_on_a_small_panel_caps_and_writes_its_file(tmp_path):
     out = hs.score_unlock({"P": P, "V": V, "F": F}, tmp_path, root)
     assert (tmp_path / "unlock_hl_daily.parquet").exists()
     assert out["unlock_hl"]["longs"] > 0 and out["unlock_hl"]["shorts"] > 0
+
+
+def test_the_30_day_stack_uses_its_own_book(tmp_path):
+    from apex.fund import xyz_shadow as zs
+    days = pd.date_range(zs.START, periods=2)
+    now = days[-1] + pd.Timedelta(days=1)
+    pd.DataFrame({"net": 0.01}, index=days).to_parquet(tmp_path / "full_stack_c_daily.parquet")
+    pd.DataFrame({"net": 0.5}, index=days).to_parquet(tmp_path / "unlock_hl_daily.parquet")
+    pd.DataFrame({"net": 0.002}, index=days).to_parquet(tmp_path / "unlock_30_hl_daily.parquet")
+    assert zs.score_stack_u(tmp_path, now, zs.START, "full_stack_u30", "unlock_30_hl_daily.parquet") is not None
+    assert pd.read_parquet(tmp_path / "full_stack_u30_daily.parquet")["net"].iloc[0] == pytest.approx(0.012)
+    assert zs.WEEKS["full_stack_u30"] == 26 and zs.DD_LIMIT["full_stack_u30"] == 0.25
+
+
+def test_score_unlock_trades_the_wide_list_with_the_cap_at_both_horizons(tmp_path, monkeypatch):
+    from apex.fund import hl_shadow as hs
+    idx = pd.date_range(hs.MULTI_START - pd.Timedelta(days=100), periods=120)
+    rng = np.random.default_rng(1)
+    cols = [f"C{i}" for i in range(130)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, .001, (120, 130)), axis=0)), index=idx, columns=cols)   # low volatility, so inverse volatility reaches the cap
+    V = pd.DataFrame(np.tile(np.arange(130, 0, -1) * 1e7, (120, 1)), index=idx, columns=cols)
+    F = pd.DataFrame(0.0, index=idx, columns=cols)
+    root = tmp_path / "u"
+    root.mkdir()
+    future = pd.date_range(idx[0], periods=200)
+    for i, c in enumerate(cols):
+        pd.DataFrame({"unlocked": 100.0 * np.exp(np.arange(200) * 0.0001 * i)}, index=future).to_parquet(root / f"{c}.parquet")
+    seen = []
+    real = hs.carry_score
+
+    def spy(w, P_, V_, F_, start):
+        seen.append(w)
+        return real(w, P_, V_, F_, start=start)
+
+    monkeypatch.setattr(hs, "carry_score", spy)
+    out = hs.score_unlock({"P": P, "V": V, "F": F}, tmp_path, root)
+    assert set(out) == {"unlock_hl", "unlock_30_hl"}
+    assert (tmp_path / "unlock_30_hl_daily.parquet").exists()
+    for raw, capped in (seen[0:2], seen[2:4]):
+        assert (raw.iloc[-1] != 0).sum() > 50      # more than the 50 largest
+        assert (raw.iloc[-1, 100:] == 0).all()     # and none past the 100 largest
+        assert capped.abs().max().max() <= hs.COIN_CAP + 1e-12

@@ -387,19 +387,22 @@ def capped_targets(w: pd.DataFrame, raw: pd.Series, hype: pd.DataFrame, scale_fa
 
 
 def score_unlock(d: Dict[str, pd.DataFrame], state: Path, root: Optional[Path] = None) -> dict:
-    """Cluster 150. The unlock book on this venue's 100 largest, all seven weekdays, 10 % vol, no coin past the cap. Paper only. Schedules are as published on the day read."""
+    """Clusters 150 and 152. The unlock books, 14 and 30 days, on this venue's 100 largest, all seven weekdays, 10 % vol, no coin past the cap. Paper only. Schedules are as published on the day read."""
     from ..data.unlocks import OUT
     from ..hl_size import load_unlocks, unlock_signal             # here because hl_size reaches into the research modules
     P, V = d["P"], d["V"]
-    sig = unlock_signal(load_unlocks(P.index, P.columns, Path(root or OUT)), P.index, P.columns)
-    w = carry_weights(sig, P, V, days=tuple(range(7)), top=WIDE_TOP, floor=1e6)
-    raw = carry_score(w, P, V, d["F"], start=MULTI_START)["net"]
-    scale = sleeve_scale(raw, MULTI_START, UNLOCK_SCALE)
-    capped = w.mul(scale.reindex(w.index).fillna(scale.iloc[0] if len(scale) else UNLOCK_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP)
-    net = carry_score(capped, P, V, d["F"], start=MULTI_START)["net"]
-    net.to_frame("net").to_parquet(state / "unlock_hl_daily.parquet")
-    latest = w.iloc[-1]
-    return {"unlock_hl": {**verdict_turbo(net), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum())}}
+    U = load_unlocks(P.index, P.columns, Path(root or OUT))
+    out = {}
+    for name, days in (("unlock_hl", 14), ("unlock_30_hl", 30)):
+        w = carry_weights(unlock_signal(U, P.index, P.columns, days), P, V, days=tuple(range(7)), top=WIDE_TOP, floor=1e6)
+        raw = carry_score(w, P, V, d["F"], start=MULTI_START)["net"]
+        scale = sleeve_scale(raw, MULTI_START, UNLOCK_SCALE)
+        capped = w.mul(scale.reindex(w.index).fillna(scale.iloc[0] if len(scale) else UNLOCK_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP)
+        net = carry_score(capped, P, V, d["F"], start=MULTI_START)["net"]
+        net.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        latest = w.iloc[-1]
+        out[name] = {**verdict_turbo(net), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum())}
+    return out
 
 
 def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] = None) -> dict:

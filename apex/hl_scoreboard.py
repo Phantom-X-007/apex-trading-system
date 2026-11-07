@@ -20,6 +20,8 @@ BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("full_stack_c2", "full_stack_c2", "full_stack_c with carry at 20 % vol and the same cap per coin, cluster 148"),
     ("full_stack_u", "full_stack_u", "full_stack_c plus the unlock book, cluster 150, seen dates"),
     ("unlock_hl", "unlock_hl", "1.77 then 0.60 on this venue's coins, survives; 0.82 then 1.46 on Binance's"),
+    ("full_stack_u30", "full_stack_u30", "full_stack_c plus the 30-day unlock book, cluster 152, seen dates"),
+    ("unlock_30_hl", "unlock_30_hl", "1.80 then 1.45 on this venue's coins, survives; 1.28 then 1.50 on Binance's"),
     ("full_stack_max", "full_stack_max", "the sleeves summed, cluster 138, seen dates"),
     ("stack_guard", "stack_guard", "56.5 % a year, 10 months, no better than full_stack"),
     ("multi_fade_100", "multi_fade_100", "43.0 % a year, 10 months, passed"),

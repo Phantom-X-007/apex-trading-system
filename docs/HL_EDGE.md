@@ -1468,3 +1468,28 @@ Firm-wide trial count goes to 150.
 - **Cluster 150: the unlock book in the stack.** On this venue's list, capped at 5 % a coin, netted with carry, added at 0.5 and 1.0 to carry at 10 % and 20 % vol, with margin and the crash shock. **Forward rule, registered before the result:** `unlock_hl` scores alone, and `full_stack_u`, `full_stack_c` plus one whole unit of it, scores beside the rest on the 26-week rule and a 25 % drawdown limit, whatever this shows. No capital and no orders. The schedules are refreshed weekly.
 - **Cluster 151: `unlock_insider`.** Only allocations DefiLlama labels as insiders and private sale. It must beat `unlock_short` on development.
 - **Cluster 152: `unlock_30`.** A 30-day horizon. It must beat `unlock_short` on development.
+
+### Clusters 150 to 152 results
+
+The unlock book in the stack, on this venue's coins, ten months, seen dates, with the cap after netting so a coin in both books counts once:
+
+| Carry vol, unlock share | Stack | Sharpe | DD | No fade | At $100k with carry impact | Use, median and peak |
+|---|---|---|---|---|---|---|
+| 10 %, none | 82.0 % | 4.06 | 5.97 % | 40.5 % | 78.2 % | 0.45, 0.67 |
+| 10 %, 0.5 | 92.8 % | 4.32 | 5.74 % | 48.9 % | 88.0 % | 0.47, 0.69 |
+| 10 %, 1.0 | 100.8 % | 4.17 | 8.01 % | 55.1 % | 94.1 % | 0.55, 0.79 |
+| 20 %, none | 121.8 % | 3.62 | 9.41 % | 71.2 % | 109.6 % | 0.71, 0.96 |
+| 20 %, 0.5 | 128.8 % | 3.85 | 9.19 % | 76.7 % | 115.8 % | 0.71, 0.97 |
+| 20 %, 1.0 | 125.8 % | 3.75 | 9.06 % | 74.5 % | 112.0 % | 0.72, 1.00 |
+
+Half a unit raises return and Sharpe and lowers the drawdown, which is what a truly separate source does. At 20 % carry the cap binds on more coins, so return stops growing past half a unit. The largest short rising 300 % stays at -15.0 % in every row. Without netting and the cap after it, it was -30 %, so the forward books must add this rule before any real use.
+
+`unlock_insider`: development 0.73 against 0.82. Fails. That counts against the simple story of insiders selling into unlocks, as does the earning side moving between periods. So the effect is measured and its reason is not known.
+
+`unlock_30`: development 1.28 against 0.82, control -1.99. **Holdout 1.50, total +29.84 %, DD 8.0 %, late 1.44, double cost 1.34, by year 2025 1.95 and 2026 0.96. SURVIVES, DSR 0.53.** Against the 14-day book's 1.46 on the same dates.
+
+On this venue's coins, capped: **1.80 on development and 1.45 on the holdout**, against 1.77 and 0.60 at 14 days. By year 2023 -2.87 on a thin first stretch, 2024 1.95, 2025 2.07, 2026 1.02. Correlation with `carry_cap` on the holdout -0.15. With the last 30 days of unlocks carried forward, so no future schedule is read, Binance's list gives 0.94 and 1.04. In the stack at 0.5, 90.8 %, Sharpe 4.30, DD 6.03 %; at 1.0, 97.4 %, 4.13, 6.33 %.
+
+**Forward rule, registered before its first day:** `unlock_30_hl` scores alone, and `full_stack_u30`, `full_stack_c` plus one whole unit of it, scores beside the rest, on the same rules as `full_stack_u`. No capital and no orders. These forward books simply add the returns, without the cap after netting.
+
+This is the first new source of return in the record that is not carry, HYPE or the fade, and it has survived every check tried. Its DSR at 150 trials is 0.53, so it does not pass the top gates, and its first real test is forward. Failure testing of this round's code: faults put in a throwaway copy with a clean copy passing first.

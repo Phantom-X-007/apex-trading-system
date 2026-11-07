@@ -28,8 +28,8 @@ TAPE = Path("data/hl/tape")
 COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside the record is the first
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-DD_LIMIT = {"full_stack": 0.25, "full_stack_7": 0.25, "full_stack_w": 0.25, "full_stack_c": 0.25, "full_stack_c2": 0.25, "full_stack_u": 0.25, "full_stack_max": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "full_stack_7": 26, "full_stack_w": 26, "full_stack_c": 26, "full_stack_c2": 26, "full_stack_u": 26, "full_stack_max": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+DD_LIMIT = {"full_stack": 0.25, "full_stack_7": 0.25, "full_stack_w": 0.25, "full_stack_c": 0.25, "full_stack_c2": 0.25, "full_stack_u": 0.25, "full_stack_u30": 0.25, "full_stack_max": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "full_stack_7": 26, "full_stack_w": 26, "full_stack_c": 26, "full_stack_c2": 26, "full_stack_u": 26, "full_stack_u30": 26, "full_stack_max": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -184,13 +184,13 @@ def score_stack_core(book: str, core_file: str, state: Path, now: pd.Timestamp, 
 TREND_SCALE = 0.97               # ts_trend's median vol scale over its record, for its raw forward score
 
 
-def score_stack_u(state: Path, now: pd.Timestamp, start: pd.Timestamp = START) -> Optional[dict]:
-    """Cluster 150. full_stack_c plus one whole unit of the unlock book. Both must have run."""
-    base, u = state / "full_stack_c_daily.parquet", state / "unlock_hl_daily.parquet"
+def score_stack_u(state: Path, now: pd.Timestamp, start: pd.Timestamp = START, book: str = "full_stack_u", unlock_file: str = "unlock_hl_daily.parquet") -> Optional[dict]:
+    """Clusters 150 and 152. full_stack_c plus one whole unit of an unlock book. Both must have run."""
+    base, u = state / "full_stack_c_daily.parquet", state / unlock_file
     if not (base.exists() and u.exists()):
         return None
     b = pd.read_parquet(base)["net"]
-    return verdict("full_stack_u", append_days(state / "full_stack_u_daily.parquet", b + pd.read_parquet(u)["net"].reindex(b.index).fillna(0.0)), now, b, start)
+    return verdict(book, append_days(state / f"{book}_daily.parquet", b + pd.read_parquet(u)["net"].reindex(b.index).fillna(0.0)), now, b, start)
 
 
 def score_stack_max(state: Path, now: pd.Timestamp, start: pd.Timestamp = START) -> Optional[dict]:
@@ -247,9 +247,10 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         done = score_stack_core(book, core_file, state, now, start)
         if done:
             out[book] = done
-    with_unlocks = score_stack_u(state, now, start)
-    if with_unlocks:
-        out["full_stack_u"] = with_unlocks
+    for book, unlock_file in (("full_stack_u", "unlock_hl_daily.parquet"), ("full_stack_u30", "unlock_30_hl_daily.parquet")):
+        with_unlocks = score_stack_u(state, now, start, book, unlock_file)
+        if with_unlocks:
+            out[book] = with_unlocks
     most = score_stack_max(state, now, start)
     if most:
         out["full_stack_max"] = most

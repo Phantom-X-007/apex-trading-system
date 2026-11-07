@@ -161,3 +161,21 @@ def test_stale_after_a_week(tmp_path):
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     assert not ul.stale(tmp_path, now=now)
     assert ul.stale(tmp_path, now=now + pd.Timedelta(days=8))
+
+
+def test_unlock_signal_gives_no_signal_before_any_token_is_unlocked():
+    idx = pd.date_range("2024-01-01", periods=60)
+    U = pd.DataFrame({"A": 0.0}, index=pd.date_range("2024-01-01", periods=100))
+    U.iloc[30:, 0] = 100.0
+    assert np.isnan(z.unlock_signal(U, idx, ["A"]).loc[idx[20], "A"])       # 100 over nothing is not a growth rate
+
+
+def test_rank_weights_are_smaller_for_a_wilder_coin():
+    D = venue(300, 120)
+    rng = np.random.default_rng(1)
+    n = D["P"].shape
+    vols = np.where(np.arange(120) % 2 == 0, 0.01, 0.04)
+    D["P"].iloc[:] = 100 * np.exp(np.cumsum(rng.normal(0, 1, n) * vols, axis=0))
+    s = pd.DataFrame(np.tile(np.r_[np.full(60, 1.0), np.full(60, -1.0)] + np.arange(120) * 1e-6, (300, 1)), index=D["P"].index, columns=D["P"].columns)
+    x = z.rank_weights(s, D).iloc[250]
+    assert abs(x.iloc[10]) > 2 * abs(x.iloc[11])   # even columns are the calm ones
