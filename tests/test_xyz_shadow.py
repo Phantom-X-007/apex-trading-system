@@ -556,3 +556,35 @@ def test_the_doubled_book_doubles_the_scale_and_keeps_the_cap(tmp_path, monkeypa
     assert two["A"].iloc[0] == pytest.approx(2 * one["A"].iloc[0])
     assert two["B"].iloc[0] == -hs.COIN_CAP and one["B"].iloc[0] == -hs.COIN_CAP
     assert (tmp_path / "pm_core_c2_daily.parquet").exists() and "pm_core_c2" in out
+
+
+def test_full_stack_u_adds_the_unlock_book_and_waits_for_both(tmp_path):
+    from apex.fund import xyz_shadow as zs
+    days = pd.date_range(zs.START, periods=3)
+    now = days[-1] + pd.Timedelta(days=1)
+    assert zs.score_stack_u(tmp_path, now) is None
+    pd.DataFrame({"net": 0.01}, index=days).to_parquet(tmp_path / "full_stack_c_daily.parquet")
+    assert zs.score_stack_u(tmp_path, now) is None
+    pd.DataFrame({"net": 0.002}, index=days[:2]).to_parquet(tmp_path / "unlock_hl_daily.parquet")
+    assert zs.score_stack_u(tmp_path, now) is not None
+    r = pd.read_parquet(tmp_path / "full_stack_u_daily.parquet")["net"]
+    assert r.tolist() == pytest.approx([0.012, 0.012, 0.01])
+    assert zs.DD_LIMIT["full_stack_u"] == 0.25 and zs.WEEKS["full_stack_u"] == 26
+
+
+def test_score_unlock_on_a_small_panel_caps_and_writes_its_file(tmp_path):
+    from apex.fund import hl_shadow as hs
+    idx = pd.date_range(hs.MULTI_START - pd.Timedelta(days=100), periods=120)
+    rng = np.random.default_rng(1)
+    cols = [f"C{i}" for i in range(60)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, .02, (120, 60)), axis=0)), index=idx, columns=cols)
+    V = pd.DataFrame(5e7, index=idx, columns=cols)
+    F = pd.DataFrame(0.0, index=idx, columns=cols)
+    root = tmp_path / "u"
+    root.mkdir()
+    future = pd.date_range(idx[0], periods=200)
+    for i, c in enumerate(cols):
+        pd.DataFrame({"unlocked": 100.0 * np.exp(np.arange(200) * 0.001 * i)}, index=future).to_parquet(root / f"{c}.parquet")
+    out = hs.score_unlock({"P": P, "V": V, "F": F}, tmp_path, root)
+    assert (tmp_path / "unlock_hl_daily.parquet").exists()
+    assert out["unlock_hl"]["longs"] > 0 and out["unlock_hl"]["shorts"] > 0

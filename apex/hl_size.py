@@ -216,6 +216,11 @@ def run_levered() -> None:
         print(f"  {k * 10:4.0f} % vol: stack {annual(r):+7.1%}, Sharpe {sharpe(r, 365):5.2f}, DD {max_dd(r):5.2%}, worst day {r.min():+.2%} | no fade {annual(nf):+7.1%}, DD {max_dd(nf):5.2%} | carry alone on the holdout {annual(hold):+6.1%}, Sharpe {sharpe(hold, 365):.2f}, DD {max_dd(hold):5.2%} | gross {w.abs().sum(axis=1).reindex(ten).median():.2f}, use median {u.median():.2f}, peak {u.max():.2f} | largest short +300 % {min(shock_squeeze(wh.loc[t], 1, 3.0) for t in days):+.1%}, five +100 % {min(shock_squeeze(wh.loc[t], 5, 1.0) for t in days):+.1%}", flush=True)
 
 
+def impact_at(both: pd.DataFrame, D: Dict[str, pd.DataFrame], capital: float = CAPITAL) -> pd.Series:
+    P, V = D["P"], D["V"]
+    return impact_cost(both.diff().abs().fillna(0.0), capital, np.log(P).diff().rolling(30, min_periods=10).std(), V.rolling(30, min_periods=10).median().shift(1))
+
+
 def run_stack_u() -> None:
     """Cluster 150. The unlock book on this venue's list, capped, added to the stack at each size."""
     from .hl_pm import pm_hype
@@ -234,18 +239,20 @@ def run_stack_u() -> None:
     limits = leverage_limits()
     fade_need = pd.Series(ten.dayofweek == 0, index=ten).astype(float) / 10.0
     days = w_c0.loc[HL_HOLD[0]:HL_HOLD[1]].index
-    print("Ten months, seen dates. Carry at 10 % and 20 % vol, each book capped at 5 % a coin. Then the unlock book added at each share. Netted, a coin in both books counts once.")
+    print("Ten months, seen dates. Carry at 10 % and 20 % vol, each book capped at 5 % a coin. Then the unlock book added at each share. Netted, and the cap applies to what is held after netting.")
     for k in (1.0, 2.0):
         for share in (0.0, 0.5, 1.0):
             wc = capped(w_c0, sc * k)
             wu = capped(w_u0, su) * share
-            both = wc.add(wu, fill_value=0.0)
+            both = wc.add(wu, fill_value=0.0).clip(-COIN_CAP, COIN_CAP)      # the cap holds on what is actually held, after netting
             net = hl_net(both, D)[0]
             core = (0.5 * net + 0.5 * hy).dropna().reindex(ten).dropna()
             r, nf = x.stack_return(core, fade), x.stack_return(core, fade * 0.0)
+            ic = impact_at(both, D).reindex(net.index).fillna(0.0)
+            core_i = (0.5 * (net - ic) + 0.5 * hy).dropna().reindex(ten).dropna()
             u = use_of_room(margin_need(both, limits).reindex(ten), fade_need, on)
             wh = both.loc[days]
-            print(f"  carry {k * 10:2.0f} % + {share:.1f} unlock: stack {annual(r):+7.1%}, Sharpe {sharpe(r, 365):5.2f}, DD {max_dd(r):5.2%} | half fade {annual(x.stack_return(core, fade * 0.5)):+7.1%} | no fade {annual(nf):+7.1%}, Sharpe {sharpe(nf, 365):5.2f}, DD {max_dd(nf):5.2%} | use median {u.median():.2f}, peak {u.max():.2f} | largest short +300 % {min(shock_squeeze(wh.loc[t], 1, 3.0) for t in days):+.1%}", flush=True)
+            print(f"  carry {k * 10:2.0f} % + {share:.1f} unlock: stack {annual(r):+7.1%}, Sharpe {sharpe(r, 365):5.2f}, DD {max_dd(r):5.2%} | half fade {annual(x.stack_return(core, fade * 0.5)):+7.1%} | no fade {annual(nf):+7.1%}, Sharpe {sharpe(nf, 365):5.2f}, DD {max_dd(nf):5.2%} | at ${CAPITAL:,.0f} with carry impact {annual(x.stack_return(core_i, fade)):+7.1%}, no fade {annual(x.stack_return(core_i, fade * 0.0)):+7.1%} | use median {u.median():.2f}, peak {u.max():.2f} | largest short +300 % {min(shock_squeeze(wh.loc[t], 1, 3.0) for t in days):+.1%}", flush=True)
 
 
 if __name__ == "__main__":

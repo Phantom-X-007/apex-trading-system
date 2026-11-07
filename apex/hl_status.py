@@ -35,8 +35,8 @@ MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so s
 HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
-XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", "full_stack_c2", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
-BOOKS = ("xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
+XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", "full_stack_c2", "full_stack_u", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
+BOOKS = ("unlock_hl", "xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
 def _json(p: Path) -> dict:
@@ -159,6 +159,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         lines.append(f"Funding watch: book's carry spread {fw.get('carry_spread_30d'):+.1%} a year over 30 days, usually {fw.get('carry_spread_usual'):+.1%}. HYPE funding {fw.get('hype_funding_30d'):+.1%}")
         if fw.get("low"):
             bad.append("funding is low: the 30-day carry spread is under half its usual level or HYPE's rate is under 5.5 %. Carry and the HYPE sleeve both live on funding, so expect far less than any backtest shows")
+    if s.get("unlock_error"):
+        bad.append(f"unlock_hl's paper score failed, so its forward record has a gap: {s['unlock_error']}")
     if s.get("stagger_error"):
         bad.append(f"pm_core_7's paper score failed, so its forward record has a gap: {s['stagger_error']}")
     if s.get("ml_error"):

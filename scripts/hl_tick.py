@@ -54,6 +54,13 @@ def stack_c_limits():
     return stack_exec.hourly(limits_only=True, capped=True)
 
 
+def unlocks():
+    from apex.data import unlocks as u
+    if not u.stale():
+        return "not_due"
+    return limited("from apex.data import unlocks; unlocks.download()", 20 * 60)
+
+
 def hl_books():
     from apex.fund import hl_shadow
     if not hl_shadow.due():
@@ -92,7 +99,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "hl_xyz": hl_xyz, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "hl_xyz": hl_xyz, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

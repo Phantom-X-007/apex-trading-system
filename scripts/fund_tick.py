@@ -148,6 +148,14 @@ if __name__ == "__main__":
         isolated("macro", macro)
         isolated("hl_books", hl_books)
         isolated("hl_core_exec", hl_core_exec)
+        def unlocks():
+            from apex.data import unlocks as u
+            if not u.stale():
+                return "not_due"
+            u.download()
+            return "refreshed"
+        isolated("unlocks", unlocks)
+
         def stack():
             from apex.live import stack_exec
             return stack_exec.hourly()                                 # paper only: this module has no other venue
