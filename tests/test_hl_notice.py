@@ -192,6 +192,20 @@ def test_cached_detail_waits_as_asked_on_429_then_gives_up_without_saving(tmp_pa
     assert not (tmp_path / "b.json").exists()
 
 
+def test_cut_sides_take_only_cuts_over_the_floor():
+    ch = pd.DataFrame([{"date": pd.Timestamp("2024-06-05"), "coin": "ACTUSDT", "before": 25, "after": 8},
+                       {"date": pd.Timestamp("2024-06-06"), "coin": "ACTUSDT", "before": 8, "after": 25},
+                       {"date": pd.Timestamp("2024-06-07"), "coin": "ACTUSDT", "before": 10, "after": 10},
+                       {"date": pd.Timestamp("2024-06-08"), "coin": "EPICUSDT", "before": 50, "after": 20}])
+    s = hn.cut_sides(ch, _elig())                    # EPIC is under the floor until 06-10
+    assert s.at[pd.Timestamp("2024-06-05"), "ACTUSDT"] == -1.0 and (s != 0).sum().sum() == 1
+
+
+def test_cut_cluster_is_registered():
+    from apex.idea_mill import EDGE_LOG
+    assert "**Cluster 207: `leverage_cut`.**" in EDGE_LOG.read_text(encoding="utf-8")
+
+
 def test_cluster_is_registered_and_counted():
     from apex.hl_edge import FIRM_TRIALS
     from apex.idea_mill import EDGE_LOG

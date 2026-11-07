@@ -1841,3 +1841,18 @@ Each coin-day is the median through the day at each level. A file is half a mega
 **Weak points known now.** Resting orders can be pulled and may be placed to be seen, and some are far from the price. The first signal may restate low volatility or reversal, since depth tends to follow a calm, so its correlation with those is reported and a survivor explained by them does not count as new. Base cost is `_net`'s.
 
 Gates, controls and the holdout rule are unchanged. If a test fails, the opposite is not tried, and neither is another level or window. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out. A live version would need the depth from this venue's own recorder, which has only a short history.
+
+
+## 32. When the venue forces leverage down (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 205. Code: `apex/hl_notice.py`, `apex/data/notices.py`. Rules were committed and pushed before any return on these events was read.
+
+Binance's notices on leverage and margin tiers carry tables of each contract's old and new tiers, and say that existing positions opened before the update will be affected. So someone is bound by a written rule to cut size, which sets this apart from `warned_short`, where the notice only warns. Of 187 such notices, delisting notices left out, 11 gave no table. They hold 820 contract changes: 286 cuts in maximum leverage, 168 raises and 366 with no change.
+
+- **Cluster 207: `leverage_cut`.** Short the perp at the close of the UTC day a notice lowering its maximum leverage is released, for 14 days, at fixed risk per position with a BTC hedge, as in `funding_spike`. Every other setting is `warned_short`'s, fixed before this was looked at: a 30-day median of at least $2M a day to the day before, 60 days of prices, at least 20 events on development, twice `_net`'s base cost, and a control of the same number of shorts on the same days on other coins over the floor. Dates are `apex/hl_multi.py`'s.
+
+**What was seen first.** Event counts by date range and liquidity, with no return read: 55 events on development and 159 on holdout dates, over 149 coins and on 99 days. Counts for cuts of half or more were also read, 25 and 109. That narrower form is not tested.
+
+**Weak points known now.** Notices batch many coins, so 214 events fall on 99 days and are less independent than they look. Change times are often hours after release, so at the day's close the forced selling may be over, which the one-day-late test will partly show. The venue may cut leverage on coins that have just moved, so this can restate reversal or momentum. Cuts rose sharply in 2025, so development is sparser than holdout. `warned_short` failed on a control that also earned, and this may too.
+
+Gates, controls and the holdout rule are unchanged. If it fails, the opposite is not tried, raises are not tried as a long, and neither is another floor, hold or cut size. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out.
