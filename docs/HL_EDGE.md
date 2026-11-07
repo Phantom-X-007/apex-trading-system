@@ -1187,3 +1187,34 @@ This does not change a rule, and it is not a reason to drop or filter these legs
 Cluster 112's reading looked good: +0.429 % a weekend at 17.5 bp, t 1.36, against -0.206 % with `xyz`'s own signal. It does not hold up. Without the best three weekends it is +0.083 %, t 0.30, a bar late +0.203 %. When Binance moved 1 %, `xyz` moved the same way 97 % of the time, with a median gap of 0.06 %, so the two signals are nearly one signal and the difference is which few markets cross 1 %. Not added, and it could not trade from this connection: Binance's perp prices are only available here a day later, from the archive. Firm-wide trial count goes to 111.
 
 That 0.06 % does say `xyz`'s weekend prices follow another venue's closely, which is a point for the data.
+
+## 16. Earnings, the Fed, credit, and a sharper carry core (registered 2026-11-07, before running)
+
+The owner asks for more. This round uses data not used before: Nasdaq's earnings calendar with EPS surprises since 2016, Yahoo's daily closes back to 2007 for the 70 `xyz` stocks whose price matches their perp, the Fed's own calendar of scheduled decisions, and the VIX. FRED does not connect from here, so nothing depends on it. Firm-wide trial count goes to 123. Code: `apex/hl_events.py`, data `apex/data/events.py`. Bars as in section 15. Passing earns a forward paper run, not capital.
+
+Stocks and ETFs stand in for `xyz` perps. Cost per side 10 bp, the standard fee plus 1 bp, and 10 % a year of funding on long notional, with shorts receiving nothing. Closes include dividends, which that funding more than covers. **The stock list is today's, so it holds survivors and winners.** The tests are hedged and their controls use the same names on random dates or sides, which removes most of that but not all. Delisted firms are not here.
+
+### Stocks, development 2016-03-01 to 2021-12-31, holdout 2022-01-01 to 2026-09-30
+
+- **Cluster 114: `earn_premium`.** Stocks earn a premium around earnings. Long from the close three sessions before the calendar's date to the close of the session after it, 5 % of capital each, gross capped at 1x, SPY hedging beta at a 60-day lag. $50M a day of trailing median volume at entry. This assumes the date is known three sessions ahead, which is usual but not certain. Long-side bar, with the same spells on random dates.
+- **Cluster 115: `pead`.** Drift after a surprise. At the close of the session after the date, with EPS surprise of 5 % or more and a rise over those two sessions, long for 20 sessions. Surprise of -5 % or less with a fall, short. 5 % each, gross capped at 1.5x, SPY hedged. A later event in a stock replaces the earlier. The calendar often gives no time of day, so entry is never earlier than the news could be known. Control: the same events, random side.
+
+### Index timing, ETF dates as in clusters 79 and 80
+
+SPY and QQQ, half each, on or flat, with the long-side bar and the same spells on random dates. Development 2007 to 2018, holdout 2019-01-01 to 2026-09-30.
+
+- **Cluster 116: `fomc_drift`.** Long from the close before a scheduled Fed decision to the close of that day. Unscheduled, cancelled and notation votes are out.
+- **Cluster 117: `spy_vrp`.** The VIX less 21-day realised volatility on SPY, above its median over the last year up to the day before: long.
+- **Cluster 118: `vix_curve`.** VIX over three-month VIX under 0.90: long.
+- **Cluster 119: `credit_timing`.** `HYG` has beaten `IEF` over 20 sessions: long.
+- **Cluster 120: `risk_on_btc`.** The same signal, long BTC and ETH half each, weekends carrying Friday's. Long record's dates.
+
+### The carry core, this venue's coins, all seven weekdays, section 15's dates
+
+Each must also beat plain carry on the same dates: 1.29 on development and 1.61 on the holdout, both seen. As carry's dates are seen, a pass only starts a forward comparison.
+
+- **Cluster 121: `carry_spread`.** Scale the book by what its shorts pay over its longs on trailing funding, against the 180-day median up to the day before, limits 0.5 and 1.5.
+- **Cluster 122: `hl_har7`.** `carry_har`'s forecast on this list.
+- **Cluster 123: `carry_tight`.** Only the 10 most extreme on each side.
+- **Cluster 124: `carry_wide`.** The 100 largest rather than 50. This would matter most for capacity.
+- **Cluster 125: `venue_blend`.** Signal from the mean of Binance and this venue's funding, not Binance's alone.
