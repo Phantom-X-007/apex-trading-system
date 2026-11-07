@@ -630,3 +630,34 @@ def test_score_unlock_trades_the_wide_list_with_the_cap_at_both_horizons(tmp_pat
         assert (raw.iloc[-1] != 0).sum() > 50      # more than the 50 largest
         assert (raw.iloc[-1, 100:] == 0).all()     # and none past the 100 largest
         assert capped.abs().max().max() <= hs.COIN_CAP + 1e-12
+
+
+def test_each_unlock_stack_is_paired_with_its_own_book():
+    from apex.fund import xyz_shadow as zs
+    assert dict(zs.UNLOCK_STACKS) == {"full_stack_u": "unlock_hl_daily.parquet", "full_stack_u30": "unlock_30_hl_daily.parquet"}
+
+
+def test_the_two_unlock_books_read_different_horizons(tmp_path, monkeypatch):
+    from apex.fund import hl_shadow as hs
+    idx = pd.date_range(hs.MULTI_START - pd.Timedelta(days=100), periods=120)
+    rng = np.random.default_rng(1)
+    cols = [f"C{i}" for i in range(60)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, .02, (120, 60)), axis=0)), index=idx, columns=cols)
+    V = pd.DataFrame(5e7, index=idx, columns=cols)
+    root = tmp_path / "u"
+    root.mkdir()
+    future = pd.date_range(idx[0], periods=200)
+    for i, c in enumerate(cols):
+        x = pd.Series(100.0, index=future)
+        x.iloc[110 + i % 40:] = 100.0 + i          # different coins step up between 10 and 50 days after the last row but one
+        x.to_frame("unlocked").to_parquet(root / f"{c}.parquet")
+    seen = []
+    real = hs.carry_score
+
+    def spy(w, P_, V_, F_, start):
+        seen.append(w)
+        return real(w, P_, V_, F_, start=start)
+
+    monkeypatch.setattr(hs, "carry_score", spy)
+    hs.score_unlock({"P": P, "V": V, "F": pd.DataFrame(0.0, index=idx, columns=cols)}, tmp_path, root)
+    assert not seen[0].iloc[-1].equals(seen[2].iloc[-1])

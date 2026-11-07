@@ -184,6 +184,9 @@ def score_stack_core(book: str, core_file: str, state: Path, now: pd.Timestamp, 
 TREND_SCALE = 0.97               # ts_trend's median vol scale over its record, for its raw forward score
 
 
+UNLOCK_STACKS = (("full_stack_u", "unlock_hl_daily.parquet"), ("full_stack_u30", "unlock_30_hl_daily.parquet"))
+
+
 def score_stack_u(state: Path, now: pd.Timestamp, start: pd.Timestamp = START, book: str = "full_stack_u", unlock_file: str = "unlock_hl_daily.parquet") -> Optional[dict]:
     """Clusters 150 and 152. full_stack_c plus one whole unit of an unlock book. Both must have run."""
     base, u = state / "full_stack_c_daily.parquet", state / unlock_file
@@ -247,7 +250,7 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         done = score_stack_core(book, core_file, state, now, start)
         if done:
             out[book] = done
-    for book, unlock_file in (("full_stack_u", "unlock_hl_daily.parquet"), ("full_stack_u30", "unlock_30_hl_daily.parquet")):
+    for book, unlock_file in UNLOCK_STACKS:
         with_unlocks = score_stack_u(state, now, start, book, unlock_file)
         if with_unlocks:
             out[book] = with_unlocks
