@@ -146,3 +146,18 @@ def test_gecko_id_and_the_fallback_to_the_schedules_name():
     assert ul.symbol_of({"metadata": {"token": "arbitrum:0x"}}, "arbitrum", {"arbitrum": "ARB"}) == "ARB"
     assert ul.symbol_of({"metadata": {"token": "coingecko:foo"}}, "x", {"foo": "FOO"}) == "FOO"
     assert ul.symbol_of({}, "x", {}) is None
+
+
+def test_insider_series_keeps_only_the_team_and_private_investors():
+    doc = {"documentedData": {"data": [{"label": "Team", "data": [{"timestamp": 1704067200, "unlocked": 10}]}, {"label": "Investors", "data": [{"timestamp": 1704067200, "unlocked": 5}]}, {"label": "Airdrop", "data": [{"timestamp": 1704067200, "unlocked": 100}]}]},
+           "categories": {"insiders": ["Team"], "privateSale": ["Investors"], "airdrop": ["Airdrop"]}}
+    assert ul.insider_series(doc).tolist() == [15.0]
+    assert ul.insider_series({"documentedData": {"data": []}, "categories": {}}).empty
+
+
+def test_stale_after_a_week(tmp_path):
+    assert ul.stale(tmp_path)
+    pd.DataFrame({"unlocked": [1.0]}).to_parquet(tmp_path / "A.parquet")
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    assert not ul.stale(tmp_path, now=now)
+    assert ul.stale(tmp_path, now=now + pd.Timedelta(days=8))

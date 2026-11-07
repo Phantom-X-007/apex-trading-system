@@ -1429,3 +1429,42 @@ Capping size worked and removing names has failed five times, so this round work
 - **Cluster 147: `hype_dynamic`.** The HYPE sleeve's rule, with an extra borrowed unit when 7-day funding is 15 % a year or more, until it falls under 10 %. Borrowing costs 5 %, so this holds more when it pays and shrinks by itself as funding compresses, which a fixed `L` 2 does not. From 2024-12, all seen, so no holdout. It passes at 2 points a year or more above one unit, with Sharpe at least as high, and positive with borrowing at 10 % and with funding halved. It also adds collateral, so it would give the rest of the book more room.
 - **Cluster 148: carry at more volatility.** The margin replay shows `full_stack_c` using about half its room, so carry at 15 %, 20 % and 30 % volatility, keeping the cap of 5 % a coin, with impact at $100k, margin use and the crash shocks. A measurement, all seen. **Forward rule, registered before the result:** `full_stack_c2`, carry at 20 % volatility, scores beside the rest on the 26-week rule and a 25 % drawdown limit, whatever this shows, no capital and no orders.
 - **Cluster 149: `unlock_short`.** DefiLlama's public unlock schedules, 321 tokens before cleaning, with allocations the project holds back left out. Minus the growth in unlocked tokens over the next 14 days: short what is about to reach insiders and investors, long what is not. The 100 most liquid perps of the long record that have a schedule, seven weekdays, 10 % vol, cluster 57's dates and bar. A flaw a pass must answer: these are today's schedules, and one revised later shows its later form, which is look-ahead. Coins are matched by symbol through CoinGecko.
+
+### Clusters 145 to 149 results
+
+| Sleeve | Result |
+|---|---|
+| `carry_rank` | 1.24 against `carry_cap`'s 1.52. Fails |
+| `carry_blend` | 1.08 against 1.52. Fails |
+| `hype_dynamic` | +31.3 % a year against +19.4 % for one unit and +35.7 % for two always. Sharpe 6.19 against 7.55, so it fails. 2026 +7.1 % against +7.6 %: in the present low funding the extra unit adds nothing |
+| **`unlock_short`** | **Development 0.82, control -1.97. Holdout 1.46, total +30.02 %, DD 12.1 %, late 1.42, double cost 1.17, by year 2025 1.91 and 2026 0.92. SURVIVES.** DSR 0.51 at 147 trials, so it misses the top gates |
+
+Carry at more volatility, 5 % a coin, impact at $100k, ten months, seen dates:
+
+| Carry vol | Stack | Sharpe | DD | No fade | Carry on the holdout | Use, median and peak |
+|---|---|---|---|---|---|---|
+| 10 % | 78.2 % | 3.92 | 6.04 % | 37.5 % | 19.8 %, 1.76 | 0.45, 0.67 |
+| 15 % | 93.6 % | 3.58 | 7.82 % | 49.5 % | 26.6 %, 1.61 | 0.59, 0.82 |
+| 20 % | 109.6 % | 3.37 | 9.59 % | 61.8 % | 32.8 %, 1.53 | 0.71, 0.96 |
+| 30 % | 114.5 % | 2.81 | 12.66 % | 65.7 % | 32.7 %, 1.17 | 0.88, 1.18 |
+
+The cap binds by 30 %, so return stops growing with volatility, and that level no longer fits. The largest short rising 300 % stays at -15.0 % at every level, and five of them rising 100 % at about -25 %.
+
+### What was done to break `unlock_short`, after its holdout
+
+- Not the market: correlation -0.06. Net notional about +0.02 on a gross of 0.2.
+- Not another name for what failed: its rank correlation is -0.20 with volatility and -0.01 with funding.
+- The earning side moved: on development the longs earned, +4.3 % a year in the raw book, and on the holdout the shorts did, +3.6 %. So this is one reason to doubt a clean story of insider selling.
+- Younger coins are shorted more, 514 days of age against 640.
+- Look-ahead: DefiLlama shows today's schedule, and a schedule revised since would flatter this. Using only the last 30 days of unlocks carried forward, so no future schedule is read at all, gives 0.94 and 1.04. So most of it survives without the suspect part. It is also true that going forward, the published schedule is exactly what would be known.
+- This venue's coins, capped, about 58 names a day: 1.77 on development and 0.60 on the holdout, by year 2023 1.14, 2024 1.81, 2025 0.73, 2026 1.15. It is weaker here than on the wider Binance list, and it survives.
+- Correlation with `carry_cap` on the holdout -0.12. Adding half of it gives Sharpe 2.12 and 23.8 % a year, a whole unit 1.94 and 26.9 %, against 1.96 and 20.7 % alone.
+- Coins are matched by symbol today, so a reused ticker could be wrong.
+
+### Clusters 150 to 152 (registered 2026-11-07, before running, and after seeing `unlock_short`)
+
+Firm-wide trial count goes to 150.
+
+- **Cluster 150: the unlock book in the stack.** On this venue's list, capped at 5 % a coin, netted with carry, added at 0.5 and 1.0 to carry at 10 % and 20 % vol, with margin and the crash shock. **Forward rule, registered before the result:** `unlock_hl` scores alone, and `full_stack_u`, `full_stack_c` plus one whole unit of it, scores beside the rest on the 26-week rule and a 25 % drawdown limit, whatever this shows. No capital and no orders. The schedules are refreshed weekly.
+- **Cluster 151: `unlock_insider`.** Only allocations DefiLlama labels as insiders and private sale. It must beat `unlock_short` on development.
+- **Cluster 152: `unlock_30`.** A 30-day horizon. It must beat `unlock_short` on development.

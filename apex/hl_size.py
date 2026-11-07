@@ -1,9 +1,10 @@
-"""Trial clusters 145 to 149: size, not selection, and token unlocks. Rules are in docs/HL_EDGE.md section 22, committed before any of this ran.
+"""Trial clusters 145 to 152: size, not selection, and token unlocks. Rules are in docs/HL_EDGE.md section 22, committed before any of this ran.
 
 python -m apex.data.unlocks            the schedules
 python -m apex.hl_size run [--open-holdout NAME]   clusters 145, 146 and 149
 python -m apex.hl_size hype            cluster 147
 python -m apex.hl_size levered         cluster 148
+python -m apex.hl_size stack_u         cluster 150
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ from .portfolio import vol_target
 
 OPENED = Path("reports/hl_size_holdouts_opened.txt")
 BLEND_DAYS = (3, 7, 14, 30)
-UNLOCK_DAYS, UNLOCK_TOP = 14, 100
+UNLOCK_DAYS, UNLOCK_TOP, UNLOCK_AHEAD = 14, 100, 40
 HYPE_ADD, HYPE_DROP, HYPE_EXTRA, HYPE_MIN_GAIN = 0.15, 0.10, 1.0, 0.02
 LEVELS = (1.0, 1.5, 2.0, 3.0)
 CAPITAL = 100_000.0
@@ -94,7 +95,7 @@ def load_unlocks(index: pd.DatetimeIndex, columns, root: Path = UNLOCKS) -> pd.D
         p = Path(root) / f"{str(c).replace('USDT', '')}.parquet"
         if p.exists():
             out[c] = pd.read_parquet(p)["unlocked"]
-    return pd.DataFrame(out).reindex(index.union(pd.date_range(index[0], index[-1] + pd.Timedelta(days=UNLOCK_DAYS + 1)))).ffill() if out else pd.DataFrame(index=index)
+    return pd.DataFrame(out).reindex(index.union(pd.date_range(index[0], index[-1] + pd.Timedelta(days=UNLOCK_AHEAD)))).ffill() if out else pd.DataFrame(index=index)
 
 
 def unlock_signal(U: pd.DataFrame, index: pd.DatetimeIndex, columns, days: int = UNLOCK_DAYS) -> pd.DataFrame:
@@ -111,7 +112,7 @@ def _note_opened(name: str) -> None:
         f.write(name + "\n")
 
 
-def run(open_holdout: Optional[str] = None) -> None:
+def run(open_holdout: Optional[str] = None, only=()) -> None:
     D = extended_panel(HL_HOLD[1])
     P, V, cols = D["P"], D["V"], list(D["P"].columns)
     fb = binance_funding(cols, P.index).reindex(columns=cols)
@@ -133,18 +134,28 @@ def run(open_holdout: Optional[str] = None) -> None:
     def noise_b(g):
         return bn(stagger_weights(pd.DataFrame(g.standard_normal(PB.shape), index=PB.index, columns=PB.columns).where(usig.notna()), PB, QB, top=UNLOCK_TOP))[0]
 
+    U2 = load_unlocks(PB.index, PB.columns, Path(UNLOCKS) / "insiders")
+    usig_in = unlock_signal(U2, PB.index, PB.columns)
+    usig_30 = unlock_signal(U, PB.index, PB.columns, 30)
+    ub = bn(stagger_weights(usig, PB, QB, top=UNLOCK_TOP))[0]
+
+    def noise_i(g):
+        return bn(stagger_weights(pd.DataFrame(g.standard_normal(PB.shape), index=PB.index, columns=PB.columns).where(usig_in.notna()), PB, QB, top=UNLOCK_TOP))[0]
+
     all_ = [(Sleeve("carry_rank", lambda d, c: capped_book(rank_weights(plain, D, d), D, c), noise, HL_DEV, HL_HOLD, 365, False, 145), base),
             (Sleeve("carry_blend", lambda d, c: capped_book(hl_weights(blend, D, d, top=TOP), D, c), noise, HL_DEV, HL_HOLD, 365, False, 146), base),
-            (Sleeve("unlock_short", lambda d, c: bn(stagger_weights(usig, PB, QB, d, top=UNLOCK_TOP), c), noise_b, (DEV_START, DEV_END), (HOLD_START, HOLD_END), 365, False, 149), None)]
+            (Sleeve("unlock_short", lambda d, c: bn(stagger_weights(usig, PB, QB, d, top=UNLOCK_TOP), c), noise_b, (DEV_START, DEV_END), (HOLD_START, HOLD_END), 365, False, 149), None),
+            (Sleeve("unlock_insider", lambda d, c: bn(stagger_weights(usig_in, PB, QB, d, top=UNLOCK_TOP), c), noise_i, (DEV_START, DEV_END), (HOLD_START, HOLD_END), 365, False, 151), ub),
+            (Sleeve("unlock_30", lambda d, c: bn(stagger_weights(usig_30, PB, QB, d, top=UNLOCK_TOP), c), noise_b, (DEV_START, DEV_END), (HOLD_START, HOLD_END), 365, False, 152), ub)]
     for s, ref in all_:
-        if open_holdout and s.name != open_holdout:
+        if (open_holdout and s.name != open_holdout) or (not open_holdout and only and s.name not in only):
             continue
         ok = s.judge()
         if ref is not None:
             a, b = s.dev
             mine, other = sharpe(s.book(0, 1.0)[0][a:b], 365), sharpe(ref[a:b], 365)
             ok = ok and mine > other
-            print(f"{'':26s} must beat carry_cap on the same dates: {mine:.2f} against {other:.2f}. {'Beats it' if mine > other else 'FAILS on this, so its holdout stays locked'}", flush=True)
+            print(f"{'':26s} must beat its base on the same dates: {mine:.2f} against {other:.2f}. {'Beats it' if mine > other else 'FAILS on this, so its holdout stays locked'}", flush=True)
         if open_holdout:
             if not ok:
                 raise SystemExit(f"{s.name} did not pass development, so its holdout stays locked")
@@ -152,7 +163,7 @@ def run(open_holdout: Optional[str] = None) -> None:
             s.open_holdout()
             if ref is not None:
                 a, b = s.hold
-                print(f"{'':26s} carry_cap on the same dates: {sharpe(ref[a:b], 365):.2f}", flush=True)
+                print(f"{'':26s} its base on the same dates: {sharpe(ref[a:b], 365):.2f}", flush=True)
 
 
 def run_hype() -> bool:
@@ -205,9 +216,42 @@ def run_levered() -> None:
         print(f"  {k * 10:4.0f} % vol: stack {annual(r):+7.1%}, Sharpe {sharpe(r, 365):5.2f}, DD {max_dd(r):5.2%}, worst day {r.min():+.2%} | no fade {annual(nf):+7.1%}, DD {max_dd(nf):5.2%} | carry alone on the holdout {annual(hold):+6.1%}, Sharpe {sharpe(hold, 365):.2f}, DD {max_dd(hold):5.2%} | gross {w.abs().sum(axis=1).reindex(ten).median():.2f}, use median {u.median():.2f}, peak {u.max():.2f} | largest short +300 % {min(shock_squeeze(wh.loc[t], 1, 3.0) for t in days):+.1%}, five +100 % {min(shock_squeeze(wh.loc[t], 5, 1.0) for t in days):+.1%}", flush=True)
 
 
+def run_stack_u() -> None:
+    """Cluster 150. The unlock book on this venue's list, capped, added to the stack at each size."""
+    from .hl_pm import pm_hype
+    from .hl_search2 import carry_positions, load_pairs
+    D = extended_panel(HL_HOLD[1])
+    P, V, cols = D["P"], D["V"], list(D["P"].columns)
+    fund = -binance_funding(cols, P.index).rolling(7, min_periods=5).sum().reindex(columns=cols)
+    usig = unlock_signal(load_unlocks(P.index, P.columns), P.index, P.columns)
+    w_c0, w_u0 = hl_weights(fund, D, top=TOP), hl_weights(usig, D, top=TOP)
+    sc, su = vol_scale(hl_net(w_c0, D)[0]), vol_scale(hl_net(w_u0, D)[0])
+    d = x.load()
+    fade = x.weekend_fade(d)[0]
+    h = load_pairs(quiet=True)["HYPE"]
+    hy, on = pm_hype(h, 1.0)[0], carry_positions(h.attrs["funding"], h.index).astype(bool)
+    ten = pd.date_range(fade[fade != 0].index[0], HOLD_END)
+    limits = leverage_limits()
+    fade_need = pd.Series(ten.dayofweek == 0, index=ten).astype(float) / 10.0
+    days = w_c0.loc[HL_HOLD[0]:HL_HOLD[1]].index
+    print("Ten months, seen dates. Carry at 10 % and 20 % vol, each book capped at 5 % a coin. Then the unlock book added at each share. Netted, a coin in both books counts once.")
+    for k in (1.0, 2.0):
+        for share in (0.0, 0.5, 1.0):
+            wc = capped(w_c0, sc * k)
+            wu = capped(w_u0, su) * share
+            both = wc.add(wu, fill_value=0.0)
+            net = hl_net(both, D)[0]
+            core = (0.5 * net + 0.5 * hy).dropna().reindex(ten).dropna()
+            r, nf = x.stack_return(core, fade), x.stack_return(core, fade * 0.0)
+            u = use_of_room(margin_need(both, limits).reindex(ten), fade_need, on)
+            wh = both.loc[days]
+            print(f"  carry {k * 10:2.0f} % + {share:.1f} unlock: stack {annual(r):+7.1%}, Sharpe {sharpe(r, 365):5.2f}, DD {max_dd(r):5.2%} | half fade {annual(x.stack_return(core, fade * 0.5)):+7.1%} | no fade {annual(nf):+7.1%}, Sharpe {sharpe(nf, 365):5.2f}, DD {max_dd(nf):5.2%} | use median {u.median():.2f}, peak {u.max():.2f} | largest short +300 % {min(shock_squeeze(wh.loc[t], 1, 3.0) for t in days):+.1%}", flush=True)
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("cmd", choices=["run", "hype", "levered"])
+    a.add_argument("cmd", choices=["run", "hype", "levered", "stack_u"])
     a.add_argument("--open-holdout")
+    a.add_argument("--only", nargs="*", default=())
     v = a.parse_args()
-    {"hype": run_hype, "levered": run_levered}.get(v.cmd, lambda: run(v.open_holdout))()
+    {"hype": run_hype, "levered": run_levered, "stack_u": run_stack_u}.get(v.cmd, lambda: run(v.open_holdout, v.only))()

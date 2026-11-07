@@ -19,6 +19,7 @@ from .cross import _get, _put
 BASE = "https://defillama-datasets.llama.fi/emissions"
 COINS = "https://api.coingecko.com/api/v3/coins/list"
 OUT = Path("data/unlocks")
+REFRESH_DAYS = 7
 
 
 def unlocked_series(doc: dict) -> pd.Series:
@@ -37,6 +38,14 @@ def unlocked_series(doc: dict) -> pd.Series:
     for s in parts[1:]:
         idx = idx.union(s.index)
     return sum(s.reindex(idx).ffill().fillna(0.0) for s in parts)
+
+
+def insider_series(doc: dict) -> pd.Series:
+    """Only what goes to the team, advisors and private investors, the holders with a cost near zero and a reason to sell. Empty if the schedule does not say which those are."""
+    cats = doc.get("categories") or {}
+    labels = set(cats.get("insiders") or []) | set(cats.get("privateSale") or [])
+    data = [p for p in ((doc.get("documentedData") or {}).get("data") or []) if p.get("label") in labels]
+    return unlocked_series({"documentedData": {"data": data}}) if data else pd.Series(dtype=float)
 
 
 def gecko_id(doc: dict) -> Optional[str]:
@@ -74,10 +83,19 @@ def download(root: Path = OUT, workers: int = 4) -> None:
             return
         kept[sym] = float(s.iloc[-1])
         _put(s.to_frame("unlocked"), Path(root) / f"{sym.replace('/', '_')}.parquet")
+        inside = insider_series(doc)
+        if not inside.empty:
+            _put(inside.to_frame("unlocked"), Path(root) / "insiders" / f"{sym.replace('/', '_')}.parquet")
 
     with ThreadPoolExecutor(workers) as ex:
         list(ex.map(one, names))
     print(len(kept), "tokens kept,", len(skipped), "without a schedule or a symbol, e.g.", skipped[:12], flush=True)
+
+
+def stale(root: Path = OUT, days: float = REFRESH_DAYS, now: Optional[pd.Timestamp] = None) -> bool:
+    fs = list(Path(root).glob("*.parquet"))
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    return not fs or (now - pd.Timestamp(max(f.stat().st_mtime for f in fs), unit="s")) > pd.Timedelta(days=days)
 
 
 if __name__ == "__main__":
