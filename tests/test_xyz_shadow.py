@@ -345,7 +345,7 @@ def test_carry_weights_all_seven_days_are_the_mean_of_each_and_monday_stays_the_
     assert (seven.diff().abs().sum(axis=1).iloc[40:] > 0).all()
 
 
-@pytest.mark.parametrize("book,core", [("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet"), ("full_stack_c2", "pm_core_c2_daily.parquet")])
+@pytest.mark.parametrize("book,core", [("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet"), ("full_stack_c2", "pm_core_c2_daily.parquet"), ("full_stack_n", "pm_core_n_daily.parquet"), ("full_stack_m", "pm_core_m_daily.parquet")])
 def test_stack_books_wait_for_their_core_and_use_it(tmp_path, book, core):
     from apex.fund import xyz_shadow as zs
     days = pd.date_range(zs.START, periods=3)
@@ -661,3 +661,82 @@ def test_the_two_unlock_books_read_different_horizons(tmp_path, monkeypatch):
     monkeypatch.setattr(hs, "carry_score", spy)
     hs.score_unlock({"P": P, "V": V, "F": pd.DataFrame(0.0, index=idx, columns=cols)}, tmp_path, root)
     assert not seen[0].iloc[-1].equals(seen[2].iloc[-1])
+
+
+def _net_day(tmp_path, n=120, coins=130):
+    from apex.fund import hl_shadow as hs
+    idx = pd.date_range(hs.MULTI_START - pd.Timedelta(days=100), periods=n)
+    rng = np.random.default_rng(1)
+    cols = [f"C{i}" for i in range(coins)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, .001, (n, coins)), axis=0)), index=idx, columns=cols)
+    V = pd.DataFrame(np.tile(np.arange(coins, 0, -1) * 1e7, (n, 1)), index=idx, columns=cols)
+    F = pd.DataFrame(0.0, index=idx, columns=cols)
+    root = tmp_path / "u"
+    root.mkdir()
+    future = pd.date_range(idx[0], periods=240)
+    for i, c in enumerate(cols):
+        pd.DataFrame({"unlocked": 100.0 * np.exp(np.arange(240) * 0.0001 * i)}, index=future).to_parquet(root / f"{c}.parquet")
+    sig = pd.DataFrame(rng.normal(size=(n, coins)), index=idx, columns=cols)
+    return {"P": P, "V": V, "F": F, "signal": sig}, root, idx
+
+
+def test_score_net_nets_then_caps_what_is_held_and_writes_the_runners_file(tmp_path, monkeypatch):
+    from apex import hl_pm
+    from apex.fund import hl_shadow as hs
+    d, root, idx = _net_day(tmp_path)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=idx), 0))
+    seen = []
+    real = hs.carry_score
+
+    def spy(w, P_, V_, F_, start):
+        seen.append(w)
+        return real(w, P_, V_, F_, start=start)
+
+    monkeypatch.setattr(hs, "carry_score", spy)
+    out = hs.score_net(d, pd.DataFrame(index=idx), pd.Series(dtype=float), tmp_path, root)
+    assert set(out) >= {"pm_core_n", "pm_core_m", "net_coins"}
+    n, m = seen[2], seen[3]                        # the two carry and unlock raw scores come first
+    assert n.abs().max().max() <= hs.COIN_CAP + 1e-12 and m.abs().max().max() <= hs.COIN_CAP + 1e-12
+    assert (n.iloc[-1] != 0).sum() > 50
+    assert (tmp_path / "pm_core_n_daily.parquet").exists() and (tmp_path / "pm_core_m_daily.parquet").exists()
+    t = __import__("json").loads((tmp_path / "stack_n_targets.json").read_text(encoding="utf-8"))
+    assert t["binance_sleeve_perps"] and max(abs(x) for x in t["binance_sleeve_perps"].values()) <= hs.COIN_CAP * 0.5 + 1e-9
+
+
+def test_the_netted_book_is_both_signals_and_differs_from_carry_alone(tmp_path, monkeypatch):
+    from apex import hl_pm
+    from apex.fund import hl_shadow as hs
+    d, root, idx = _net_day(tmp_path)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=idx), 0))
+    seen = []
+    real = hs.carry_score
+
+    def spy(w, P_, V_, F_, start):
+        seen.append(w)
+        return real(w, P_, V_, F_, start=start)
+
+    monkeypatch.setattr(hs, "carry_score", spy)
+    hs.score_net(d, pd.DataFrame(index=idx), pd.Series(dtype=float), tmp_path, root)
+    wc, wu, n = seen[0], seen[1], seen[2]
+    t = idx[-1]
+    c, u, x = wc.loc[t], wu.loc[t], n.loc[t]
+    assert not c.equals(u)
+    agree = (c * u >= 0) & ((c != 0) | (u != 0))   # one book alone, or both on one side
+    assert agree.any() and (x[agree] != 0).all()
+    assert (np.sign(x[agree]) == np.sign((c + u)[agree])).all()
+    assert (x[(c == 0) & (u == 0)] == 0).all()
+    against = c * u < 0                            # opposite sides partly or wholly cancel
+    assert against.any() and (x[against].abs() < hs.COIN_CAP).all()
+
+
+def test_hourly_netted_uses_its_own_state_and_targets(monkeypatch):
+    from apex.live import stack_exec as se
+    seen = {}
+
+    def run(**k):
+        seen.update(k)
+        return {"status": "watched"}
+
+    monkeypatch.setattr(se, "run", run)
+    se.hourly(netted=True)
+    assert seen["state"] == se.STATE_N and seen["targets_path"] == se.TARGETS_N

@@ -115,3 +115,11 @@ def test_sum_by_symbol_adds_versions_day_by_day():
 def test_stable_series_reads_the_usd_total():
     s = f.stable_series([{"date": "1704067200", "totalCirculatingUSD": {"peggedUSD": 9.0}}, {"date": "1704153600", "totalCirculatingUSD": {"peggedEUR": 1.0}}])
     assert s.tolist() == [9.0]
+
+
+def test_has_book_needs_a_trade_inside_the_dates():
+    i = pd.date_range("2024-01-01", periods=4)
+    assert not o.has_book(pd.Series(dtype=float, index=pd.DatetimeIndex([])), "2024-01-01", "2024-02-01")
+    assert not o.has_book(pd.Series(0.0, index=i), "2024-01-01", "2024-02-01")
+    assert o.has_book(pd.Series([0, 0, 0.1, 0], index=i), "2024-01-01", "2024-02-01")
+    assert not o.has_book(pd.Series([0, 0, 0.1, 0], index=i), "2024-01-01", "2024-01-02")

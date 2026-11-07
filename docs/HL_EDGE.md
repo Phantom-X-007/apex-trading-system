@@ -1510,3 +1510,34 @@ The owner asks for the books to work together, not just side by side. Clusters 1
 
 - **Cluster 158: `composite`.** One score, the mean of the two ranks, and one book of its top and bottom thirds, so a trade the two signals disagree on is never put on. Reported at 10 % vol and at twice the scale, about the risk of the two books.
 - **Cluster 159: `smart_mix`.** Carry's share of risk from what it offers against its last half year, between 0.5 and 1.5, with the unlock book taking the rest of 2. It moves risk away from carry as funding shrinks, the risk that `pm_btc` and `x_carry` both show. `carry_spread` tried this alone and failed, so it may do no better.
+
+### Clusters 153 to 159 results
+
+| Sleeve | Development | Late / double | Control mean | Holdout | Result |
+|---|---|---|---|---|---|
+| `low_float` | 0.78 | 0.78 / 0.68 | -1.82 | 0.86, total +15.90 %, DD 16.8 %, late 0.78, double 0.75 | Survives. On this venue's coins 1.80 and 0.79 |
+| `holder_yield` | no book | | | locked | Fails: 5 to 14 coins, too few to form one on development |
+| `revenue_yield` | 0.02 | -0.08 / -0.07 | -1.46 | locked | Fails, and -1.18 on this venue's coins |
+| `fee_growth` | -0.96 | -1.08 / -1.26 | -1.59 | locked | Fails, and -1.77 on this venue's coins |
+| `chain_flow` | -0.52 | -0.67 / -0.77 | -0.98 | locked | Fails on the registered list. It shows 2.06 on this venue's coins on development, a reading on few coins that is not acted on |
+
+Supply paid and earnings did not: what a token is about to issue says more than what its protocol earns. `low_float` is largely the same bet as `unlock_30`, with correlation 0.68 on the holdout and a signal rank correlation of 0.59. Adding it to the two books lowers holdout Sharpe, 2.59 to 2.28 at half and 2.03 at a whole unit, for about a point of return. It stays out of the stack, and is not scored forward. A book passing its bar is not a reason to add it.
+
+On this venue's coins, all capped, cap after netting:
+
+| Book | Development | Holdout | Holdout a year | Vol | DD | Traded a year |
+|---|---|---|---|---|---|---|
+| `carry_cap` | 1.52 | 1.96 | +20.7 % | 10.6 % | 6.52 % | 46.0x |
+| `unlock_30` | 1.80 | 1.45 | +14.8 % | 10.2 % | 10.50 % | 14.2x |
+| **Both, netted** | **2.14** | **2.59** | **+34.4 %** | 13.3 % | **5.25 %** | 49.8x |
+| `composite` at 10 % vol | 1.74 | 2.66 | +27.6 % | 10.4 % | 3.43 % | 45.4x |
+| `composite` at twice the scale | 1.41 | 2.50 | +49.4 % | 19.7 % | 6.96 % | 79.0x |
+| `smart_mix` | 2.05 | 2.62 | +38.5 % | 14.7 % | 5.62 % | 60.7x |
+
+The two books at -0.15 correlation are what lift this. Trading the sum takes barely more than carry alone, 49.8x against 46.0x, as opposite trades cancel. Against the bar of beating "both, netted" on holdout Sharpe without giving up return: `composite` fails, higher Sharpe at 10 % with less return, and lower Sharpe at twice the scale. `smart_mix` passes, 2.62 and +38.5 % against 2.59 and +34.4 %, on a development Sharpe a little lower at 2.05 against 2.14. That is a small margin on seen dates, and it is taken no further than a forward run.
+
+### Cluster 160: the netted book in the stack (registered 2026-11-07, before running)
+
+Carry and `unlock_30` as one book, and `smart_mix`, with HYPE and the fade, at no impact and at $100k and $500k, with margin and the crash shocks. A measurement. Firm-wide trial count goes to 158.
+
+**Forward rules, registered before the first day and whatever this shows:** `pm_core_n`, `full_stack_n`, `pm_core_m` and `full_stack_m` score on the 26-week rule and a 25 % drawdown limit, no capital and no orders. `full_stack_n` also gets its own paper runner, `state/hl_core_exec/stack_n`, which trades the netted book as one, with the cap on what is held.

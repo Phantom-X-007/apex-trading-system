@@ -108,6 +108,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(limits_only=True, capped=True)
         isolated("stack_c_limits", stack_c_limits)
 
+        def stack_n_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, netted=True)
+        isolated("stack_n_limits", stack_n_limits)
+
         rec = build_fund().cycle()
         print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
         write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
@@ -165,6 +170,11 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(capped=True)                      # paper only, as above
         isolated("stack_c", stack_c)
+
+        def stack_n():
+            from apex.live import stack_exec
+            return stack_exec.hourly(netted=True)                      # paper only, as above
+        isolated("stack_n", stack_n)
 
         def hl_outcomes():
             from apex import hl_outcomes as ho

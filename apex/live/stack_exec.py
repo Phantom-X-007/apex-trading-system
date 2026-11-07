@@ -23,6 +23,8 @@ from . import hl_core_exec as hx
 STATE = Path("state/hl_core_exec/stack")
 STATE_C = Path("state/hl_core_exec/stack_c")     # full_stack_c: carry on 100 coins with no coin past 5 % of capital
 TARGETS_C = Path("state/fund/hl_shadow/stack_c_targets.json")
+STATE_N = Path("state/hl_core_exec/stack_n")     # full_stack_n: carry and unlocks as one netted book, 5 % a coin
+TARGETS_N = Path("state/fund/hl_shadow/stack_n_targets.json")
 LIMITS = RiskLimits(max_gross=4.0, max_coin=1.25, max_turnover=4.5, max_data_age_h=48.0)
 MAX_DD = 0.25
 MAX_DAY_LOSS = 0.08            # the worst backtest day was about half of this
@@ -201,8 +203,11 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     return rec
 
 
-def hourly(limits_only: bool = False, capped: bool = False) -> dict:
-    r = run(state=STATE_C, targets_path=TARGETS_C, limits_only=limits_only) if capped else run(limits_only=limits_only)
+def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False) -> dict:
+    if netted:
+        r = run(state=STATE_N, targets_path=TARGETS_N, limits_only=limits_only)
+    else:
+        r = run(state=STATE_C, targets_path=TARGETS_C, limits_only=limits_only) if capped else run(limits_only=limits_only)
     return {k: r.get(k) for k in ("status", "trigger", "failed", "equity", "hedge_gap", "reason")}
 
 

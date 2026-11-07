@@ -405,6 +405,43 @@ def score_unlock(d: Dict[str, pd.DataFrame], state: Path, root: Optional[Path] =
     return out
 
 
+def score_net(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series, state: Path, root: Optional[Path] = None) -> dict:
+    """Clusters 158 and 159. Carry and the 30-day unlock book as one set of positions: each coin's two weights added, then the cap on what is held. pm_core_n holds them at equal risk. pm_core_m moves risk from carry as its spread shrinks. Paper only."""
+    from ..data.unlocks import OUT
+    from ..hl_edge import balanced
+    from ..hl_onchain import mix_share
+    from ..hl_pm import BORROW, pm_hype
+    from ..hl_size import load_unlocks, unlock_signal
+    P, V = d["P"], d["V"]
+    seven = tuple(range(7))
+    wc = carry_weights(d["signal"], P, V, days=seven, top=WIDE_TOP, floor=1e6)
+    wu = carry_weights(unlock_signal(load_unlocks(P.index, P.columns, Path(root or OUT)), P.index, P.columns, 30), P, V, days=seven, top=WIDE_TOP, floor=1e6)
+    rc, ru = carry_score(wc, P, V, d["F"], start=MULTI_START)["net"], carry_score(wu, P, V, d["F"], start=MULTI_START)["net"]
+    sc, su = sleeve_scale(rc, MULTI_START, WIDE_SCALE), sleeve_scale(ru, MULTI_START, UNLOCK_SCALE)
+    side = balanced(d["signal"].where(universe(V, WIDE_TOP, 1e6)[0]))
+    f7 = -d["signal"]
+    share = mix_share(f7.where(side < 0).mean(axis=1) - f7.where(side > 0).mean(axis=1))
+    sleeve = pm_hype(hype, 1.0, borrow=borrow.reindex(hype.index).ffill().fillna(BORROW))[0]
+    out = {}
+
+    def row(x: pd.Series, fallback: float) -> pd.Series:
+        return x.reindex(P.index).fillna(x.iloc[0] if len(x) else fallback)
+
+    for name, kc, ku in (("pm_core_n", 1.0, 1.0), ("pm_core_m", share.reindex(P.index).fillna(1.0), 2.0 - share.reindex(P.index).fillna(1.0))):
+        net_w = wc.mul(row(sc, WIDE_SCALE) * kc, axis=0).clip(-COIN_CAP, COIN_CAP).add(wu.mul(row(su, UNLOCK_SCALE) * ku, axis=0).clip(-COIN_CAP, COIN_CAP), fill_value=0.0).clip(-COIN_CAP, COIN_CAP)
+        net = carry_score(net_w, P, V, d["F"], start=MULTI_START)["net"]
+        j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
+        c = 0.5 * j["c"] + 0.5 * j["h"]
+        c.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        out[name] = verdict_turbo(c)
+        if name == "pm_core_n":
+            f = hype.attrs.get("funding")
+            on = bool(carry_positions(f, hype.index).iloc[-1]) if f is not None and len(hype.index) else False
+            save_targets(state / "stack_n_targets.json", core_targets(net_w.iloc[-1], 1.0, on, str(P.index[-1].date())))
+            out["net_coins"] = int((net_w.iloc[-1] != 0).sum())
+    return out
+
+
 def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] = None) -> dict:
     """Cluster 78, scored from MULTI_START with a model frozen on data that ends before it. Paper only. Trained on Binance's record and applied to this venue's data, where it has never run."""
     from ..hl_quant import frozen_model, live_signal, neutral_weights      # here because hl_quant reaches into the research modules
@@ -519,6 +556,11 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
             out.update(score_stagger(d, data["HYPE"], borrow, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["stagger_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        if borrow is not None:
+            out.update(score_net(d, data["HYPE"], borrow, state))
+    except Exception as e:                                 # the same: it must not stop hl_core's record or targets
+        out["net_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
         out.update(score_unlock(d, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets

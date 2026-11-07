@@ -82,6 +82,12 @@ def mix_share(spread: pd.Series) -> pd.Series:
     return (spread / spread.rolling(MIX_MEDIAN, min_periods=MIX_MIN).median().shift(1)).clip(MIX_LOW, MIX_HIGH).fillna(1.0)
 
 
+def has_book(r: pd.Series, start: str, end: str) -> bool:
+    """A book with too few names on a date stands flat, and on development it may never have traded at all."""
+    x = r[start:end]
+    return bool(len(x) and (x != 0).any())
+
+
 def _note_opened(name: str) -> None:
     OPENED.parent.mkdir(parents=True, exist_ok=True)
     if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
@@ -128,6 +134,9 @@ def run(open_holdout: Optional[str] = None, only=()) -> None:
 
         print(f"{name}: coins with a signal among the {LIST_TOP} most liquid, by year {(s.notna() & mask).sum(axis=1).groupby(PB.index.year).median().to_dict()}", flush=True)
         sl = Sleeve(name, lambda d, c, s=s: bn(stagger_weights(s, PB, QB, d, top=LIST_TOP), c), noise, (DEV_START, DEV_END), (HOLD_START, HOLD_END), 365, False, 153 + i)
+        if not has_book(sl.book(0, 1.0)[0], DEV_START, DEV_END):
+            print(f"{name}: too few coins on development to form a book. It fails, and its holdout stays locked", flush=True)
+            continue
         ok = sl.judge()
         r = capped_book(hl_weights(hl[name], D, top=TOP), D)[0]
         print(f"{'':26s} on this venue's coins, capped: development {sharpe(r[HL_DEV[0]:HL_DEV[1]], 365):.2f}", flush=True)
@@ -170,8 +179,38 @@ def run_together() -> None:
     share = mix_share(spread)
     mixed = capped(wc, sc.reindex(wc.index).fillna(1.0) * share.reindex(wc.index).fillna(1.0)).add(capped(wu, su.reindex(wu.index).fillna(1.0) * (2 - share.reindex(wu.index).fillna(1.0))), fill_value=0.0).clip(-COIN_CAP, COIN_CAP)
     line("smart_mix", hl_net(mixed, D)[0], turnover(mixed))
+    run_stack_n(D, added, mixed, capped(wc, sc))
     j = pd.concat({"c": a, "u": b}, axis=1).dropna()
     print(f"  carry's share of risk on the holdout: median {share[HL_HOLD[0]:HL_HOLD[1]].median():.2f}, low {share[HL_HOLD[0]:HL_HOLD[1]].min():.2f}. Correlation of the two books {j[HL_HOLD[0]:HL_HOLD[1]].corr().iloc[0, 1]:+.2f}", flush=True)
+
+
+def run_stack_n(D: Dict[str, pd.DataFrame], netted: pd.DataFrame, mixed: pd.DataFrame, carry_only: pd.DataFrame) -> None:
+    """Cluster 160. Each book with HYPE and the fade, ten months, seen dates, by capital with the square-root impact on the book's own trades."""
+    from . import hl_xyz as x
+    from .hl_hold import annual, impact_cost, leverage_limits, margin_need, max_dd, shock_squeeze, use_of_room
+    from .hl_pm import pm_hype
+    from .hl_search2 import carry_positions, load_pairs
+    d = x.load()
+    fade = x.weekend_fade(d)[0]
+    h = load_pairs(quiet=True)["HYPE"]
+    hy, on = pm_hype(h, 1.0)[0], carry_positions(h.attrs["funding"], h.index).astype(bool)
+    ten = pd.date_range(fade[fade != 0].index[0], HOLD_END)
+    P, V = D["P"], D["V"]
+    vol, adv = np.log(P).diff().rolling(30, min_periods=10).std(), V.rolling(30, min_periods=10).median().shift(1)
+    limits = leverage_limits()
+    fade_need = pd.Series(ten.dayofweek == 0, index=ten).astype(float) / 10.0
+    days = netted.loc[HL_HOLD[0]:HL_HOLD[1]].index
+    print("  With HYPE and the fade, ten months, seen dates:")
+    for label, w in (("carry_cap", carry_only), ("netted", netted), ("smart_mix", mixed)):
+        raw = hl_net(w, D)[0]
+        for cap in (0.0, 100_000.0, 500_000.0):
+            ic = impact_cost(w.diff().abs().fillna(0.0), cap, vol, adv).reindex(raw.index).fillna(0.0) if cap else 0.0
+            core = (0.5 * (raw - ic) + 0.5 * hy).dropna().reindex(ten).dropna()
+            r, half, nf = x.stack_return(core, fade), x.stack_return(core, fade * 0.5), x.stack_return(core, fade * 0.0)
+            tag = f"${cap:,.0f}" if cap else "no impact"
+            u = use_of_room(margin_need(w, limits).reindex(ten), fade_need, on)
+            print(f"    {label:10s} {tag:10s} {annual(r):+7.1%}, Sharpe {sharpe(r, 365):5.2f}, DD {max_dd(r):5.2%}, worst day {r.min():+.2%} | half fade {annual(half):+7.1%} | no fade {annual(nf):+7.1%}, Sharpe {sharpe(nf, 365):5.2f}, DD {max_dd(nf):5.2%} | use median {u.median():.2f}, peak {u.max():.2f}", flush=True)
+        print(f"    {label:10s} largest short +300 % {min(shock_squeeze(w.loc[t], 1, 3.0) for t in days):+.1%}, five +100 % {min(shock_squeeze(w.loc[t], 5, 1.0) for t in days):+.1%}", flush=True)
 
 
 def _dd(r: pd.Series) -> float:
