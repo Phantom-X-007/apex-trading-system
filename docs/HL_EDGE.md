@@ -1619,3 +1619,26 @@ Three long-only timing rules, BTC and ETH half each at 1x or flat, long-side bar
 `unlock_60` 1.55, `unlock_blend` 1.44 and `unlock_90` 1.30 all beat `unlock_30`'s 1.28. `market_unlock` -0.20, `fear_buy` 0.06 and `hash_ribbon` 0.45 all fall under the market's own drift at random dates, and fail.
 
 **Registered before opening the three holdouts:** if `unlock_blend` survives, it is the version that goes forward beside `unlock_30`, because it has no single horizon's luck in it, even if `unlock_60` then looks better. Otherwise nothing changes. Each horizon's holdout is opened once and reported.
+
+### A fault found in the loader, and clusters 167 to 169 corrected
+
+The first read of these holdouts had a fault: the schedule loader stopped 40 days past the panel, so `unlock_60` and `unlock_90` had no signal at the end of the record, and the blend lost those horizons there. It would have broken them in forward scoring too, where the end of the panel is today. This was found on reading the first results, and is fixed with a test. So these are a second look at the same dates, and development moved little. The first read showed 1.62, 1.79 and 1.57. Corrected:
+
+| Book | Development | Holdout | Total | DD | Late / double | 2025, 2026 | DSR |
+|---|---|---|---|---|---|---|---|
+| `unlock_30` | 1.28 | 1.50 | +29.84 % | 8.0 % | 1.44 / 1.34 | 1.95, 0.96 | 0.53 |
+| `unlock_60` | 1.55 | 1.67 | +34.04 % | 8.6 % | 1.58 / 1.53 | 1.98, 1.31 | 0.60 |
+| `unlock_90` | 1.30 | 1.67 | +33.89 % | 8.1 % | 1.60 / 1.55 | 2.16, 1.10 | 0.60 |
+| `unlock_blend` | 1.44 | 1.58 | +31.69 % | 9.6 % | 1.53 / 1.41 | 2.01, 1.09 | 0.56 |
+
+On this venue's coins, capped, and netted with carry, then with HYPE and the fade over ten months, no impact:
+
+| Book | Alone: development, holdout | Netted: development, holdout, a year, DD | Stack | No fade | Use, peak |
+|---|---|---|---|---|---|
+| 14 days | 1.77, 0.60 | 2.27, 2.00, +27.0 %, 7.73 % | 100.8 % | 55.1 % | 0.79 |
+| 30 days | 1.80, 1.45 | 2.14, 2.59, +34.4 %, 5.25 % | 97.4 % | 52.4 % | 0.75 |
+| 60 days | 1.63, 1.49 | 2.10, 2.53, +33.7 %, 4.74 % | 96.2 % | 51.5 % | 0.76 |
+| **90 days** | **1.86, 1.81** | **2.22, 2.80, +37.2 %, 6.01 %** | **108.2 %** | **60.8 %** | 0.76 |
+| Blend | 1.69, 1.13 | 2.14, 2.35, +30.6 %, 6.14 % | 91.2 % | 47.6 % | 0.75 |
+
+The effect does not fade with horizon, which fits a slow property of a token, ongoing dilution, better than a selling event near a date. `low_float`, also slow, fits this too. By the rule fixed before opening, the blend goes forward, as `pm_core_b` and `full_stack_b`. On this list the blend is weaker than the 90-day book, and choosing 90 days now would be choosing after seeing. So `pm_core_90` and `full_stack_90` score as well and are marked as chosen after the fact. Forward dates judge both fairly. Neither replaces anything before they have.

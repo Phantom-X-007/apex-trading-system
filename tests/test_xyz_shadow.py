@@ -744,7 +744,7 @@ def test_hourly_netted_uses_its_own_state_and_targets(monkeypatch):
 
 def test_each_stack_is_paired_with_its_own_core():
     from apex.fund import xyz_shadow as zs
-    assert dict(zs.STACK_CORES) == {"full_stack_7": "pm_core_7_daily.parquet", "full_stack_w": "pm_core_w_daily.parquet", "full_stack_c": "pm_core_c_daily.parquet", "full_stack_c2": "pm_core_c2_daily.parquet", "full_stack_n": "pm_core_n_daily.parquet", "full_stack_m": "pm_core_m_daily.parquet"}
+    assert dict(zs.STACK_CORES) == {"full_stack_7": "pm_core_7_daily.parquet", "full_stack_w": "pm_core_w_daily.parquet", "full_stack_c": "pm_core_c_daily.parquet", "full_stack_c2": "pm_core_c2_daily.parquet", "full_stack_n": "pm_core_n_daily.parquet", "full_stack_m": "pm_core_m_daily.parquet", "full_stack_b": "pm_core_b_daily.parquet", "full_stack_90": "pm_core_90_daily.parquet"}
 
 
 def test_the_book_reads_unlocks_at_30_days(tmp_path, monkeypatch):
@@ -789,3 +789,39 @@ def test_the_mix_moves_risk_and_the_runner_holds_the_equal_book(tmp_path, monkey
     assert m["C0"] == pytest.approx(0.5 * n["C0"]) and m["C1"] == pytest.approx(1.5 * n["C1"])
     t = __import__("json").loads((tmp_path / "stack_n_targets.json").read_text(encoding="utf-8"))
     assert t["binance_sleeve_perps"]["C1"] == pytest.approx(round(0.5 * n["C1"], 5))    # stack_exec doubles it back
+
+
+def test_score_net_more_writes_both_books_on_their_own_signals_with_the_cap(tmp_path, monkeypatch):
+    from apex import hl_pm, hl_size, hl_supply
+    from apex.fund import hl_shadow as hs
+    d, root, idx = _net_day(tmp_path)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=idx), 0))
+    asked, real = [], hl_size.unlock_signal
+
+    def spy(U, index, columns, days=14):
+        asked.append(days)
+        return real(U, index, columns, days)
+
+    monkeypatch.setattr(hl_size, "unlock_signal", spy)
+    seen, score = [], hs.carry_score
+
+    def spy_score(w, P_, V_, F_, start):
+        seen.append(w)
+        return score(w, P_, V_, F_, start=start)
+
+    monkeypatch.setattr(hs, "carry_score", spy_score)
+    called = []
+    fixed = pd.DataFrame(np.random.default_rng(9).normal(size=d["P"].shape), index=idx, columns=d["P"].columns)
+
+    def stub_blend(*a, **k):
+        called.append(1)
+        return fixed
+
+    monkeypatch.setattr(hl_supply, "blend_signal", stub_blend)
+    out = hs.score_net_more(d, pd.DataFrame(index=idx), pd.Series(dtype=float), tmp_path, root)
+    assert set(out) == {"pm_core_b", "pm_core_90"} and called == [1]
+    assert asked == [90]                           # the blend is stubbed here, so this is the 90-day book's own request
+    assert (tmp_path / "pm_core_b_daily.parquet").exists() and (tmp_path / "pm_core_90_daily.parquet").exists()
+    raw_b, held_b, raw_90, held_90 = seen[1], seen[2], seen[3], seen[4]    # carry's raw score first, then each book's raw and held
+    assert not raw_b.iloc[-1].equals(raw_90.iloc[-1])
+    assert held_b.abs().max().max() <= hs.COIN_CAP + 1e-12 and held_90.abs().max().max() <= hs.COIN_CAP + 1e-12

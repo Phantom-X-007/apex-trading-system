@@ -28,8 +28,8 @@ TAPE = Path("data/hl/tape")
 COST_SIZES = (10_000.0, 100_000.0)     # the size whose real cost goes beside the record is the first
 MAX_DD = 0.10
 MIN_SHARPE = 0.5
-DD_LIMIT = {"full_stack": 0.25, "full_stack_7": 0.25, "full_stack_w": 0.25, "full_stack_c": 0.25, "full_stack_c2": 0.25, "full_stack_u": 0.25, "full_stack_u30": 0.25, "full_stack_n": 0.25, "full_stack_m": 0.25, "full_stack_max": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
-WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "full_stack_7": 26, "full_stack_w": 26, "full_stack_c": 26, "full_stack_c2": 26, "full_stack_u": 26, "full_stack_u30": 26, "full_stack_n": 26, "full_stack_m": 26, "full_stack_max": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
+DD_LIMIT = {"full_stack": 0.25, "full_stack_7": 0.25, "full_stack_w": 0.25, "full_stack_c": 0.25, "full_stack_c2": 0.25, "full_stack_u": 0.25, "full_stack_u30": 0.25, "full_stack_n": 0.25, "full_stack_m": 0.25, "full_stack_b": 0.25, "full_stack_90": 0.25, "full_stack_max": 0.25, "stack_guard": 0.25}        # this book is registered to take more risk, so it has its own limit
+WEEKS = {"weekend_fade": 26, "dex_gap": 26, "overnight": 12, "xyz_carry": 12, "xyz_crowd": 12, "night_fade": 12, "full_stack": 26, "full_stack_7": 26, "full_stack_w": 26, "full_stack_c": 26, "full_stack_c2": 26, "full_stack_u": 26, "full_stack_u30": 26, "full_stack_n": 26, "full_stack_m": 26, "full_stack_b": 26, "full_stack_90": 26, "full_stack_max": 26, "stack_guard": 26, "twin_gap": 12, "lever_gap": 12, "premium_fade": 12, "weekend_nh": 26, **{n: 26 for n, _ in x.FADE_LEVELS}}      # weekend_fade and dex_gap trade rarely, so 12 weeks would be a handful of events
 
 
 def due(root: Path = x.ROOT, state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
@@ -184,7 +184,7 @@ def score_stack_core(book: str, core_file: str, state: Path, now: pd.Timestamp, 
 TREND_SCALE = 0.97               # ts_trend's median vol scale over its record, for its raw forward score
 
 
-STACK_CORES = (("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet"), ("full_stack_c2", "pm_core_c2_daily.parquet"), ("full_stack_n", "pm_core_n_daily.parquet"), ("full_stack_m", "pm_core_m_daily.parquet"))
+STACK_CORES = (("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet"), ("full_stack_c2", "pm_core_c2_daily.parquet"), ("full_stack_n", "pm_core_n_daily.parquet"), ("full_stack_m", "pm_core_m_daily.parquet"), ("full_stack_b", "pm_core_b_daily.parquet"), ("full_stack_90", "pm_core_90_daily.parquet"))
 UNLOCK_STACKS = (("full_stack_u", "unlock_hl_daily.parquet"), ("full_stack_u30", "unlock_30_hl_daily.parquet"))
 
 

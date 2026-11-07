@@ -108,8 +108,6 @@ def sector_signal(P: pd.DataFrame, mask: pd.DataFrame, sectors: Dict[str, List[s
     count = pd.DataFrame(0.0, index=P.index, columns=P.columns)
     for _, syms in sectors.items():
         cols = [c for c in P.columns if str(c).replace("USDT", "") in set(syms)]
-        if len(cols) < min_coins:
-            continue
         m = mom[cols]
         score = m.mean(axis=1).where(m.notna().sum(axis=1) >= min_coins)
         on = m.notna().astype(float).mul(score.notna().astype(float), axis=0)

@@ -442,6 +442,36 @@ def score_net(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series,
     return out
 
 
+def score_net_more(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series, state: Path, root: Optional[Path] = None) -> dict:
+    """Clusters 167 to 169. The netted book with other unlock signals. pm_core_b is the blend fixed before its holdout was opened. pm_core_90 was added after seeing the results, which forward dates can still judge fairly. Paper only."""
+    from ..data.unlocks import OUT
+    from ..hl_pm import BORROW, pm_hype
+    from ..hl_size import load_unlocks, unlock_signal
+    from ..hl_supply import blend_signal
+    P, V = d["P"], d["V"]
+    seven = tuple(range(7))
+    U = load_unlocks(P.index, P.columns, Path(root or OUT))
+    signals = {"pm_core_b": blend_signal(U, universe(V, WIDE_TOP, 1e6)[0], P.index, P.columns), "pm_core_90": unlock_signal(U, P.index, P.columns, 90)}
+    wc = carry_weights(d["signal"], P, V, days=seven, top=WIDE_TOP, floor=1e6)
+    sc = sleeve_scale(carry_score(wc, P, V, d["F"], start=MULTI_START)["net"], MULTI_START, WIDE_SCALE)
+    sleeve = pm_hype(hype, 1.0, borrow=borrow.reindex(hype.index).ffill().fillna(BORROW))[0]
+    out = {}
+
+    def row(x: pd.Series, fallback: float) -> pd.Series:
+        return x.reindex(P.index).fillna(x.iloc[0] if len(x) else fallback)
+
+    for name, sig in signals.items():
+        wu = carry_weights(sig, P, V, days=seven, top=WIDE_TOP, floor=1e6)
+        su = sleeve_scale(carry_score(wu, P, V, d["F"], start=MULTI_START)["net"], MULTI_START, UNLOCK_SCALE)
+        both = wc.mul(row(sc, WIDE_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP).add(wu.mul(row(su, UNLOCK_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP), fill_value=0.0).clip(-COIN_CAP, COIN_CAP)
+        net = carry_score(both, P, V, d["F"], start=MULTI_START)["net"]
+        j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
+        c = 0.5 * j["c"] + 0.5 * j["h"]
+        c.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        out[name] = verdict_turbo(c)
+    return out
+
+
 def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] = None) -> dict:
     """Cluster 78, scored from MULTI_START with a model frozen on data that ends before it. Paper only. Trained on Binance's record and applied to this venue's data, where it has never run."""
     from ..hl_quant import frozen_model, live_signal, neutral_weights      # here because hl_quant reaches into the research modules
@@ -556,6 +586,11 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
             out.update(score_stagger(d, data["HYPE"], borrow, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["stagger_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        if borrow is not None:
+            out.update(score_net_more(d, data["HYPE"], borrow, state))
+    except Exception as e:                                 # the same: it must not stop hl_core's record or targets
+        out["net_more_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     try:
         if borrow is not None:
             out.update(score_net(d, data["HYPE"], borrow, state))

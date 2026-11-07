@@ -35,8 +35,8 @@ MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so s
 HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
-XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", "full_stack_c2", "full_stack_u", "full_stack_u30", "full_stack_n", "full_stack_m", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
-BOOKS = ("pm_core_n", "pm_core_m", "unlock_30_hl", "unlock_hl", "xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
+XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", "full_stack_c2", "full_stack_u", "full_stack_u30", "full_stack_n", "full_stack_m", "full_stack_b", "full_stack_90", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
+BOOKS = ("pm_core_n", "pm_core_m", "pm_core_b", "pm_core_90", "unlock_30_hl", "unlock_hl", "xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
 
 def _json(p: Path) -> dict:
@@ -163,6 +163,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         bad.append(f"unlock_hl's paper score failed, so its forward record has a gap: {s['unlock_error']}")
     if s.get("net_error"):
         bad.append(f"the netted book's paper score failed, so its forward record has a gap: {s['net_error']}")
+    if s.get("net_more_error"):
+        bad.append(f"the netted books with other unlock signals failed to score, so their forward record has a gap: {s['net_more_error']}")
     if s.get("stagger_error"):
         bad.append(f"pm_core_7's paper score failed, so its forward record has a gap: {s['stagger_error']}")
     if s.get("ml_error"):
