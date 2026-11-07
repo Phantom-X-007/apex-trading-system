@@ -1946,3 +1946,16 @@ Looked into after the result, on development only, before any volatility target.
 - **`depth_skew` loses before cost as well, Sharpe -1.86.** Coins with more resting to buy did worse. That invites the opposite trade, and it is **not tried**. Section 31 ruled it out before the run, and a sign chosen after seeing the result would be no evidence. It was not one of the rules this count paid for.
 
 No variant of level, window or sampling is tried.
+
+
+## 34. How much of the market is one trade (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 207. Code: `apex/hl_absorb.py`. Rules were committed and pushed before any return or any value of this measure was computed.
+
+No test here has asked how much coins move together, as opposed to which coin moves. `pca_statarb` (cluster 76) traded the leftovers after removing the common move, and it did not time anything on the size of that common move. The idea comes from work on stock markets, where a high share of variance in one factor is read as a market with little room left: everyone holds the same trade, so a shock has few buyers.
+
+- **Cluster 209: `absorb_low`.** Timing, long only. Each day, take the coins on `eligible`'s list of the 50 most liquid with all 30 of the last daily log returns, at least 20 coins. The share is the largest eigenvalue of their correlations over the number of coins. In the market when today's share is below the median of the 365 days before today, with at least 180. Long BTC and ETH, half each, 1x, decided at the close and held through the next day. Flat otherwise. Long-side bar with the sleeve's spells on random dates, as for `wiki_quiet`. Dates are `apex/hl_multi.py`'s.
+
+**Why it may fail, stated now.** Timing BTC and ETH has a poor record here: `basis_low`, `tff_managers` and `stable_flow` all failed their controls. Coins tend to move together in falls, so the share may only restate recent price, and it is reported against a 30-day trend rule on the same coins. A survivor explained by that does not count as new. Sampling error in 50 correlations from 30 days is large, so the share is noisy. Few independent spells fit in under three years of development. It carries market risk, unlike the rest of the book.
+
+Gates and the holdout rule are unchanged. If it fails, the opposite is not tried, and neither is another window, coin list, threshold or asset, nor the share used to size another book. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend` and beat that base on Sharpe and return on both date ranges, or it stays out.
