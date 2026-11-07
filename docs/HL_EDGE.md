@@ -939,3 +939,29 @@ So it does not join the stack: the return it adds on these dates costs more in d
 ### Forward rules for `xs_ml_net` (registered 2026-11-06, before its first scored day)
 
 Scored from 2026-11-07 as `xs_ml_net`, no capital and no orders, on `verdict_turbo`'s rule: FAILED at a 25 % drawdown, or at 12 weeks under 4 % a year. The model is trained once on the whole long record, which ends 2026-09-30, then frozen in `state/fund/hl_shadow/xs_ml_net.joblib`, so nothing after that can reach it. It is applied to this venue's daily data, on which it has never been tested, with two known differences: funding is on file for only the 65 most traded markets, and `age` is capped by the 150 days of history kept. A failure is reported and cannot touch `hl_core`'s record or targets. It may be proposed for the stack only on a forward record that improves it.
+
+## 13. More sleeves for the stack (registered 2026-11-07, before running)
+
+The owner wants more added to `full_stack`. Everything in the stack earns from crowded crypto: funding, and a fade of thin weekend moves. So this round looks first for a return that does not come from there. Firm-wide trial count goes to 82. Code: `apex/hl_more.py`. Positioning ideas that already failed in `apex/positioning.py` are not repeated, and `smart_gap` below is the one new form.
+
+**Long-side bar.** A sleeve that is only long earns the market's drift by chance, so its control cannot be at or below zero. For those three (`tom`, `index_dip`, `capitulation`) the control is the sleeve's own spells on random dates, and development needs Sharpe above 0.75, positive one day late and at double cost, and Sharpe above the control's mean plus two of its standard deviations. The three neutral sleeves use the usual bar, with a control mean at or below zero. Every holdout opens once, for a sleeve that passes development, and survives at Sharpe above 0.5 with both stresses positive. Passing earns a forward paper run, not capital.
+
+### Index sleeves, on 20 years of ETF closes
+
+`SPY` and `QQQ` closes (dividend adjusted), standing in for the `xyz` index perps, half of capital each. Development 2007-01-03 to 2018-12-31, **locked holdout 2019-01-01 to 2026-09-30**. Cost per side 10 bp: the standard taker fee of 9 bp plus 1 bp slippage, not growth mode's 0.9 bp. Funding 10 % a year on notional held, against -0.9 % and +5.5 % measured so far, which also covers the dividends in these closes that a perp does not pay. Idle capital earns nothing. Double cost doubles both. No Sharpe here has been seen on these rules. The rules themselves are public, which is prior knowledge of a kind, and the ETF is a stand-in: the perp's own record is too short to judge.
+
+- **Cluster 79: `tom`.** Long over the last session of each month and the first three of the next, because of month-end pension and payroll flows. Entry at the close before those sessions, exit at the close of the third.
+- **Cluster 80: `index_dip`.** Each ETF on its own. Buy the close when RSI(2), Wilder smoothed, is under 10 and the close is over its 200-day average. Sell the close when it is over its 5-day average, or after 10 sessions. An exit and an entry never share a close. The reasoning is paid liquidity: index dips in an uptrend have been reversed by buyers with a mandate.
+
+### Crypto sleeves, on the long record
+
+All 858 Binance perps, delisted coins included, with `apex/hl_multi.py`'s dates, costs and funding: development 2022-03-01 to 2024-12-31, **holdout 2025-01-01 to 2026-09-30**. Those holdout dates have been seen by earlier strategies, not by these rules.
+
+- **Cluster 81: `funding_spike`.** Among the 100 most liquid, excluding BTC. When a day's summed funding is at or above 0.20 %, about 73 % a year, short the coin at that close for three days. At or below -0.20 %, long. Each position has a fixed risk of 0.1 % daily volatility, the book caps at 1 %, and BTC at a 90-day beta (limits 0.1 and 3) hedges the market. No vol targeting, as sparse books get a large scale just before an event. This is the event form of the weekly carry book, so it may prove not to add much beside it. The control takes each day's same counts on random eligible coins.
+- **Cluster 82: `capitulation`.** Market: equal weight of the 50 most liquid. When its three-day return falls by 2.5 of its usual three-day moves (60-day daily standard deviation, ended before the fall), long BTC and ETH, half each, 1x capital, for five days, extended by a new trigger. Needs at least 10 events on development; fewer is not evidence and fails.
+- **Cluster 83: `alt_weekend`.** The 50 most liquid, at Sunday's close, go long the worst third of Saturday and Sunday's return and short the best third, inverse volatility, at 1 % daily risk, out at Monday's close. The same reason as `weekend_fade` on many more weekends. It is also a test of that mechanism where crypto has no market closing, so a failure here does not count against `weekend_fade`, whose reason is the reopen.
+- **Cluster 84: `smart_gap`.** Top traders' position ratio over all accounts' ratio, in logs, last hourly value of each day, lagged an hour. Seven-day mean, z-scored against the coin's trailing 90 days. Through cluster 57's Monday book at 10 % volatility, long where top traders lean longer than the crowd. Only 30 coins have this data and they were chosen later, so this has survivorship the other three do not. The earlier `top_follow` lost at -1.53, on daily rebalancing. A pass must also find a live source before a forward run.
+
+### What follows
+
+A sleeve that survives gets forward rules, registered before its first scored day, and a measurement of what it adds to `full_stack` at full size, also reported with its edge halved. That measurement is a further counted trial.
