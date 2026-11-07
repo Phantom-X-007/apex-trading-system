@@ -1613,3 +1613,9 @@ Three long-only timing rules, BTC and ETH half each at 1x or flat, long-side bar
 - **Cluster 170: `market_unlock`.** All coming 30-day unlocks among the 100 most liquid, in dollars over their value, under its own 180-day median up to the day before: long while supply is unusually light.
 - **Cluster 171: `fear_buy`.** The Fear and Greed index at 25 or under: long, until it is back to 50.
 - **Cluster 172: `hash_ribbon`.** The 30-day hashrate mean crosses over the 60-day, as miners who shut off return: long for 60 days, a day late.
+
+### Clusters 167 to 172 on development, and a choice fixed before any holdout opens
+
+`unlock_60` 1.55, `unlock_blend` 1.44 and `unlock_90` 1.30 all beat `unlock_30`'s 1.28. `market_unlock` -0.20, `fear_buy` 0.06 and `hash_ribbon` 0.45 all fall under the market's own drift at random dates, and fail.
+
+**Registered before opening the three holdouts:** if `unlock_blend` survives, it is the version that goes forward beside `unlock_30`, because it has no single horizon's luck in it, even if `unlock_60` then looks better. Otherwise nothing changes. Each horizon's holdout is opened once and reported.
