@@ -1928,3 +1928,21 @@ Gates and the holdout rule are unchanged. If it fails, the opposite is not tried
 Looked into after the result, on development only, as a figure that extreme could have been a fault. It is not one. Contracts meet the perp at the end as they should. Before cost it makes -0.24 % a year, Sharpe -0.30, and cost takes the rest over 255 trades, as the rule goes in and out 28 times per coin. That churn is a flaw of the rule, but fixing it would not help, since the spread held all the time also loses, -2.75 % and -2.81 % a year net.
 
 **Why.** The median premium is 6.3 % on BTC and 5.5 % on ETH, a year's worth, against 6.5 % of funding on each. The market prices the two as one thing, so there is no gap to hold. No variant is tried.
+
+
+### Clusters 205 and 206 results: the resting order book adds nothing, and both holdouts stay locked
+
+555 coins and 40,777 sampled days were read, 2023-01-01 to 2026-09-27, with no failed file. Both rules ran as registered. The trial count is unchanged, as section 31 already counted them.
+
+| Book | Development Sharpe | Return a year, vol, DD | One day late | Double cost | Control mean, sd, best | DSR | Result |
+|---|---|---|---|---|---|---|---|
+| `mm_exit` | -0.35 (2023 -1.42, 2024 0.47) | -4.2 %, 10.6 %, 14.4 % | -0.25 | -0.67 | -2.80, 0.62, -1.74 | 0.01 | fails |
+| `depth_skew` | -2.20 (2023 -1.28, 2024 -2.91) | -22.1 %, 11.1 %, 36.4 % | -2.03 | -2.56 | -2.86, 0.71, -1.51 | 0.00 | fails |
+
+Looked into after the result, on development only, before any volatility target.
+
+- **`mm_exit` beating its control by about 4 sd is not a signal.** Before cost it makes Sharpe -0.13. The control loses more because random signals turn over 0.047 of the book a day against this rule's 0.020, and five random seeds before cost made -0.22 to 1.18.
+- **The overlap the registration asked for.** `mm_exit` has a daily return correlation of 0.56 with a plain 20-day low volatility book on the same coins, and 0.03 with 5-day reversal. So what little it holds is largely low volatility, as feared. That low volatility book made 0.68 here, which is not a finding, as it was only a diagnostic.
+- **`depth_skew` loses before cost as well, Sharpe -1.86.** Coins with more resting to buy did worse. That invites the opposite trade, and it is **not tried**. Section 31 ruled it out before the run, and a sign chosen after seeing the result would be no evidence. It was not one of the rules this count paid for.
+
+No variant of level, window or sampling is tried.
