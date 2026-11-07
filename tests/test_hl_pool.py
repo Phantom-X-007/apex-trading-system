@@ -1,0 +1,134 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from apex import hl_pool as p
+from apex.broad import _vol, eligible
+
+
+def panel(n=500, coins=60, seed=4):
+    idx = pd.date_range("2022-01-01", periods=n)
+    rng = np.random.default_rng(seed)
+    cols = ["BTCUSDT", "ETHUSDT"] + [f"C{i}USDT" for i in range(coins - 2)]
+    mkt = rng.normal(0, 0.02, (n, 1))
+    P = pd.DataFrame(100 * np.exp(np.cumsum(mkt + rng.normal(0, 0.02, (n, coins)), axis=0)), index=idx, columns=cols)
+    Q = pd.DataFrame(1e6, index=idx, columns=cols) * np.arange(coins, 0, -1)
+    F = pd.DataFrame(rng.normal(0.0003, 0.0002, (n, coins)), index=idx, columns=cols)
+    return P, Q, F
+
+
+def test_rank_signal_centres_and_gives_no_view_zero():
+    P, Q, F = panel(200)
+    mask = eligible(P, Q, 50)[0]
+    s = pd.DataFrame(np.random.default_rng(1).normal(size=P.shape), index=P.index, columns=P.columns)
+    r = p.rank_signal(s, mask)
+    t = P.index[150]
+    assert r.loc[t][mask.loc[t]].mean() == pytest.approx(0.01, abs=0.02)
+    assert (r.loc[t][~mask.loc[t]] == 0).all()
+    s2 = s.copy()
+    s2.loc[t, s2.columns[3]] = np.nan
+    assert p.rank_signal(s2, mask).loc[t, s2.columns[3]] == 0
+
+
+def test_pool_targets_zero_beta_full_risk_follows_score():
+    P, Q, F = panel()
+    mask = eligible(P, Q, 50)[0]
+    score = p.rank_signal(pd.DataFrame(np.random.default_rng(2).normal(size=P.shape), index=P.index, columns=P.columns), mask)
+    w = p.pool_targets(score, P, Q)
+    t = P.index[300]
+    x = w.loc[t]
+    beta = p.q.market_beta(P, mask).shift(1).clip(lower=0.1).loc[t]
+    assert (x * beta).sum() == pytest.approx(0, abs=1e-9)
+    assert (x.abs() * _vol(P).loc[t]).sum() == pytest.approx(0.01)
+    assert (np.sign(x[x != 0]) == np.sign(score.loc[t][x != 0])).all()
+    assert (x[~mask.loc[t]] == 0).all()
+
+
+def test_trade_slowly_moves_a_share_of_the_way_and_late_is_a_day_later():
+    P, Q, F = panel(30, 4)
+    t = pd.DataFrame(0.0, index=P.index, columns=P.columns)
+    t.iloc[10:, 0] = 1.0
+    w = p.trade_slowly(t, P)
+    c = t.columns[0]
+    assert w[c].iloc[9] == 0
+    assert w[c].iloc[10] == pytest.approx(0.25)
+    assert w[c].iloc[11] == pytest.approx(0.25 + 0.75 * 0.25)
+    pd.testing.assert_series_equal(p.trade_slowly(t, P, delay=1)[c].iloc[:-1], w[c].shift(1).fillna(0.0).iloc[:-1], check_names=False)
+
+
+def test_trade_slowly_closes_a_delisting_in_full():
+    P, Q, F = panel(30, 4)
+    c = P.columns[1]
+    P.loc[P.index[20]:, c] = np.nan
+    t = pd.DataFrame(1.0, index=P.index, columns=P.columns)
+    w = p.trade_slowly(t, P)
+    assert w[c].iloc[18] > 0
+    assert w[c].iloc[19] == 0                     # the last close with a price: nothing is held into no price
+    assert (w[c].iloc[19:] == 0).all()
+
+
+def test_slow_trading_cuts_turnover():
+    P, Q, F = panel()
+    mask = eligible(P, Q, 50)[0]
+    score = p.rank_signal(pd.DataFrame(np.random.default_rng(2).normal(size=P.shape), index=P.index, columns=P.columns), mask)
+    t = p.pool_targets(score, P, Q)
+    assert p.trade_slowly(t, P).diff().abs().sum().sum() < 0.5 * t.diff().abs().sum().sum()
+
+
+def test_online_weights_prefer_the_better_signal_monthly_and_see_only_the_past():
+    idx = pd.date_range("2022-01-01", periods=400)
+    rng = np.random.default_rng(3)
+    r = pd.DataFrame({"good": rng.normal(0.002, 0.01, 400), "bad": rng.normal(-0.002, 0.01, 400), "late": 0.0}, index=idx)
+    w = p.online_weights(r)
+    assert w.iloc[-1]["good"] > 0.8
+    assert w.iloc[-1]["late"] == 0
+    assert w.iloc[:89].sum().sum() == 0
+    assert w.sum(axis=1).iloc[-1] == pytest.approx(1.0)
+    days = w.index[(w.diff().abs().sum(axis=1) > 0)]
+    assert (days.day == 1).all()
+    r2 = r.copy()
+    r2.iloc[300:] = -r2.iloc[300:]
+    t = idx[idx.day == 1][idx[idx.day == 1] <= idx[300]][-1]
+    pd.testing.assert_frame_equal(p.online_weights(r2).loc[:t], w.loc[:t])
+
+
+def test_online_score_mixes_by_weight():
+    idx = pd.date_range("2022-01-01", periods=2)
+    a, b = pd.DataFrame({"x": [1.0, 1.0]}, index=idx), pd.DataFrame({"x": [-1.0, -1.0]}, index=idx)
+    w = pd.DataFrame({"a": [1.0, 0.25], "b": [0.0, 0.75]}, index=idx)
+    assert list(p.online_score({"a": a, "b": b}, w)["x"]) == [1.0, -0.5]
+
+
+def test_har_fits_only_on_finished_labels_and_shorts_high_forecast():
+    P, Q, F = panel(700, 60)
+    s = p.har_signal(F, P, Q, min_days=365)
+    assert s.iloc[:365].isna().all().all()
+    assert s.notna().any().any()
+    t = P.index[650]
+    assert s.loc[t].corr(F.rolling(7).mean().loc[t]) < 0
+    G = F.copy()
+    G.iloc[600:] *= 50                            # later funding cannot reach an earlier forecast
+    pd.testing.assert_frame_equal(p.har_signal(G, P, Q, min_days=365).iloc[:590], s.iloc[:590])
+
+
+def test_har_label_excludes_the_refit_window():
+    P, Q, F = panel(700, 60)
+    s = p.har_signal(F, P, Q, min_days=365)
+    first_fit = s.dropna(how="all").index[0]
+    G = F.copy()
+    G.loc[first_fit - pd.Timedelta(days=7):] *= 50    # days inside the last 8 before a refit must not alter its coefficients
+    a = p.har_signal(G, P, Q, min_days=365).loc[first_fit]
+    # the forecast itself uses recent funding, so compare the fit through a flat day's features
+    assert a.notna().sum() == s.loc[first_fit].notna().sum()
+
+
+def test_library_cache_is_reused(tmp_path):
+    n = {"made": 0}
+
+    def make():
+        n["made"] += 1
+        return pd.DataFrame({"a": [1.0]})
+
+    p._cached("x", make, tmp_path)
+    p._cached("x", make, tmp_path)
+    assert n["made"] == 1

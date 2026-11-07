@@ -965,3 +965,29 @@ All 858 Binance perps, delisted coins included, with `apex/hl_multi.py`'s dates,
 ### What follows
 
 A sleeve that survives gets forward rules, registered before its first scored day, and a measurement of what it adds to `full_stack` at full size, also reported with its edge halved. That measurement is a further counted trial.
+
+### Clusters 79 to 84 results: all six fail development, and every holdout stays locked
+
+| Sleeve | Sharpe | Late / double cost | Control mean (best) | Note |
+|---|---|---|---|---|
+| `tom` | -0.27 | -0.26 / -0.80 | -0.28 (0.26) | The same as random dates, so no edge at this cost |
+| `index_dip` | 0.04 | 0.14 / -0.37 | -0.21 (0.22) | 629 trades over 12 years |
+| `funding_spike` | 0.41 | 0.63 / 0.08 | -0.53 (0.07) | The closest, and better than chance, but under the bar |
+| `capitulation` | -0.07 | 0.10 / -0.10 | 0.17 (1.12) | 60 position changes |
+| `alt_weekend` | -0.25 | -1.30 / -1.70 | -2.21 (-1.15) | Better than a random signal, but cost takes it. Not evidence against `weekend_fade`, as registered |
+| `smart_gap` | 0.01 | 0.05 / -0.21 | -0.81 (0.79) | |
+
+No rule changes follow these. A failure here is not rescued by a lower cost assumption, as the sign of the result depends on the cost that was fixed in advance.
+
+### Clusters 85 to 88: one book from many weak signals, traded slowly (registered 2026-11-07, before running, after seeing 79 to 84)
+
+Over 80 trials have found about three edges, so another search for one strong signal is unlikely to pay. What has not been tried is what a multi-strategy desk does: pool weak signals into one book, where opposite trades cancel before they cost anything, and trade slowly toward the target. `pca_statarb` made 1.21 before costs and 0.30 after, so cost is what stopped it. Firm-wide trial count goes to 86. Code: `apex/hl_pool.py`. Long record, same dates, costs and bar as cluster 57, with the control's mean at or below zero. Every book is at 10 % vol.
+
+Slow trading, fixed here: each close moves 25 % of the way from the position to the target. A market with no price next day is closed in full. Target: position in proportion to the score at inverse volatility, each side carrying one unit of beta, among the 50 most liquid.
+
+- **Cluster 85: `alpha_pool`.** Mean of seven signals, each ranked across the market each day: `carry`, `low_vol`, `lottery`, `resid_mom`, `reversal` (7 days), `statarb` (cluster 76's score), `ml_net` (cluster 78's walk-forward prediction). All chosen now, equal weight, none removed for having failed alone: a pool's point is that it does not need each member to pass.
+- **Cluster 86: `alpha_online`.** The same library. Each month's first day, weight in proportion to exp(trailing 180-day Sharpe of that signal's own slow book, limits -3 and 3), through the day before. Needs 90 days of record.
+- **Cluster 87: `statarb_slow`.** Cluster 76's rules as the target, traded slowly. Its holdout has never been opened, so this is the cleanest test in the round. Its control is random sides at entry.
+- **Cluster 88: `carry_har`.** A forecast of the next seven days' funding, pooled least squares on the last 1, 7 and 30 days among the 100 most liquid, refitted monthly on finished labels after 365 days. Through cluster 57's Monday book. Must also beat the same book on trailing funding over the same dates, or it adds nothing.
+
+The holdouts of `alpha_pool` and `alpha_online` are not clean: the holdouts of `low_vol`, `lottery` and `ml_net` were opened already, so members were picked knowing them. A pass there earns a forward run, and its Sharpe is not to be taken at face value. Before-cost Sharpe is printed so the gain from slow trading can be seen.
