@@ -1493,3 +1493,20 @@ On this venue's coins, capped: **1.80 on development and 1.45 on the holdout**, 
 **Forward rule, registered before its first day:** `unlock_30_hl` scores alone, and `full_stack_u30`, `full_stack_c` plus one whole unit of it, scores beside the rest, on the same rules as `full_stack_u`. No capital and no orders. These forward books simply add the returns, without the cap after netting.
 
 This is the first new source of return in the record that is not carry, HYPE or the fade, and it has survived every check tried. Its DSR at 150 trials is 0.53, so it does not pass the top gates, and its first real test is forward. Failure testing of this round's code: faults put in a throwaway copy with a clean copy passing first.
+
+## 23. What tokens earn and owe, and the books working as one (registered 2026-11-07, before running)
+
+Unlocks paid because they use data about the token rather than its price. DefiLlama's public API also gives daily fees, revenue and revenue paid to token holders, and each chain's stablecoin supply. With unlock schedules this gives a rough market value, so a yield, which crypto rarely has. Firm-wide trial count goes to 157. Code: `apex/hl_onchain.py`, data `apex/data/fees.py`. Passing earns a forward paper run, not capital.
+
+Clusters 153 to 157 use `unlock_short`'s book and bar: the 100 most liquid perps of the long record with a signal, all seven weekdays, 10 % vol, cluster 57's dates. Each also reports this venue's coins, capped, as a reading. Flow data is read a day late, as it is reported after the day it covers. A protocol's history can be restated, and tokens are matched by symbol today. These are look-back flaws a pass must answer.
+
+- **Cluster 153: `low_float`.** The share of eventual supply already unlocked. Long the most, short the least: the small float with much still to come.
+- **Cluster 154: `holder_yield`.** A month of revenue paid to token holders, over unlocked tokens times price. Long the highest. No record means no signal.
+- **Cluster 155: `revenue_yield`.** The same with protocol revenue, which more tokens have.
+- **Cluster 156: `fee_growth`.** A month's fees against the month before, less the token's own move: the business is growing faster than the price.
+- **Cluster 157: `chain_flow`.** Two weeks' growth in a chain's stablecoin supply, on its gas token. Few coins.
+
+The owner asks for the books to work together, not just side by side. Clusters 158 and 159 are carry and `unlock_30` on this venue's coins, all capped, with section 15's dates, reported against each alone and against the two simply netted. All these dates have been seen by both. Each must beat "both books, netted" on holdout Sharpe, without giving up return. So a pass starts a forward run only.
+
+- **Cluster 158: `composite`.** One score, the mean of the two ranks, and one book of its top and bottom thirds, so a trade the two signals disagree on is never put on. Reported at 10 % vol and at twice the scale, about the risk of the two books.
+- **Cluster 159: `smart_mix`.** Carry's share of risk from what it offers against its last half year, between 0.5 and 1.5, with the unlock book taking the rest of 2. It moves risk away from carry as funding shrinks, the risk that `pm_btc` and `x_carry` both show. `carry_spread` tried this alone and failed, so it may do no better.
