@@ -245,7 +245,8 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         if d.approved:
             res = ex.execute(d, equity, pos, mids)
             rec.update({"orders": res["orders"], "fills": res["fills"], "skipped": res["skipped"], "failed": res["failed"], "slippage_bp": slippage_bp(res["fills"], res["orders"])})
-            short_now = abs(min(venue.account()[1].get(HEDGE_COIN, 0.0), 0.0))
+            sleeve_now = 0.0 if why else float(targets["binance_sleeve_perps"].get(HEDGE_COIN, 0.0)) * equity / px
+            short_now = max(sleeve_now - venue.account()[1].get(HEDGE_COIN, 0.0), 0.0)     # the hedge's part of the short. The carry sleeve's own HYPE short backs no spot
             excess = spot.holding() - max(wanted_frac * equity / px, short_now)      # the sale can only follow the short
             if excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
                 ok, err = spot.trade(-1, excess, px, _cloid(cycle_id, HEDGE_COIN, "spot-sell"))

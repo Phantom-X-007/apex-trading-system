@@ -67,6 +67,44 @@ def test_leaving_the_hedge_closes_short_then_sells_spot(tmp_path):
     assert r["spot_orders"][-1]["side"] == -1
 
 
+@pytest.mark.parametrize("sleeve", [-0.03, 0.0, 0.02])
+def test_a_rise_in_hype_sells_the_extra_spot_whatever_the_sleeve_holds_of_it(tmp_path, sleeve):
+    v, s, _ = rig(tmp_path)
+    p = {"BTC": -0.03, "ETH": 0.03, "HYPE": sleeve}
+    hx.cycle(v, s, targets(perps=p), tmp_path, NOW)
+    v, s, _ = rig(tmp_path, mids={**MIDS, "HYPE": 12.0})        # the spot is now worth more than the third it should be. A venue reads prices once per run
+    r = hx.cycle(v, s, targets(as_of="2026-11-05", perps=p), tmp_path, NOW + pd.Timedelta(days=1))
+    assert r["spot_orders"] and r["spot_orders"][-1]["side"] == -1
+    assert abs(r["hedge_gap"]) < 0.003
+    assert s.holding() * 12.0 / r["equity"] == pytest.approx(1 / 3, abs=0.003)
+
+
+def test_a_flatten_sells_all_the_spot_when_the_sleeve_was_long_hype(tmp_path):
+    v, s, _ = rig(tmp_path)
+    t = targets(perps={"HYPE": 0.02})
+    hx.cycle(v, s, t, tmp_path, NOW)
+    (tmp_path / "FLATTEN").write_text("x", encoding="utf-8")
+    r = hx.cycle(v, s, t, tmp_path, NOW + pd.Timedelta(days=1))
+    assert r["status"] == "flattened" and v.account()[1] == {} and s.holding() == pytest.approx(0.0, abs=1e-9)
+
+
+def test_a_refused_close_keeps_the_spot_that_backs_the_short(tmp_path):
+    class Rejects(PaperVenue):
+        def submit(self, o):
+            return Fill(o.coin, False, error="rejected")
+
+    v, s, _ = rig(tmp_path)
+    t = targets(perps={"HYPE": -0.03})
+    hx.cycle(v, s, t, tmp_path, NOW)
+    held, short = s.holding(), v.account()[1]["HYPE"]
+    (tmp_path / "FLATTEN").write_text("x", encoding="utf-8")
+    v = Rejects(tmp_path, lambda: dict(MIDS), cost_bp=0.0)
+    s = hx.PaperSpot(tmp_path, cost_bp=0.0)
+    r = hx.cycle(v, s, t, tmp_path, NOW + pd.Timedelta(days=1))
+    assert r["failed"] > 0 and v.account()[1]["HYPE"] == short
+    assert s.holding() == pytest.approx(held)   # the sale can only follow the short
+
+
 def test_stale_targets_hold_and_add_no_spot(tmp_path):
     v, s, _ = rig(tmp_path)
     r = hx.cycle(v, s, targets(as_of="2026-11-01"), tmp_path, NOW)
