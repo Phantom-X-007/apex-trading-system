@@ -1642,3 +1642,21 @@ On this venue's coins, capped, and netted with carry, then with HYPE and the fad
 | Blend | 1.69, 1.13 | 2.14, 2.35, +30.6 %, 6.14 % | 91.2 % | 47.6 % | 0.75 |
 
 The effect does not fade with horizon, which fits a slow property of a token, ongoing dilution, better than a selling event near a date. `low_float`, also slow, fits this too. By the rule fixed before opening, the blend goes forward, as `pm_core_b` and `full_stack_b`. On this list the blend is weaker than the 90-day book, and choosing 90 days now would be choosing after seeing. So `pm_core_90` and `full_stack_90` score as well and are marked as chosen after the fact. Forward dates judge both fairly. Neither replaces anything before they have.
+
+## 26. The end of the unlock curve, dilution without the schedule, age, the high, attention and positioning (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 179. Code: `apex/hl_crowd.py`, `apex/data/crowd.py`. Rules were committed before views or positions were downloaded. DefiLlama's raises and treasury feeds ask for payment, which is left alone.
+
+The first seven are section 18's market-neutral book on Binance's list at seven weekdays, development 2022-03-01 to 2024-12-31 and holdout 2025-01-01 to 2026-09-30, reported capped on this venue's coins too.
+
+- **Cluster 173: `unlock_180`. Cluster 174: `unlock_365`.** Where the unlock curve stops. Each must beat `unlock_blend` on development, 1.44 in section 25, as the blend is the version already going forward. These two read further into today's schedule than any before them, so a schedule revised since would flatter them most.
+- **Cluster 175: `dilution_past`.** Minus the growth in unlocked tokens over the last 90 days. Reads no future schedule. Normal bar. **What it decides:** if the longer horizons survive and this fails, hindsight in the schedule becomes the leading explanation for the long end of the curve, and that is written down against them.
+- **Cluster 176: `dilution_turn`.** Next 90 days' growth less the last 90 days', as a minus. Short where supply is about to speed up. Must beat `unlock_blend`.
+- **Cluster 177: `token_age`.** Log days since the coin's first price in the record, long the oldest. Unlock shorts lean young, 514 days against 640, so this asks whether age is the true cause. Coins older than the record tie and split by a month's volume to the day before. Normal bar.
+- **Cluster 178: `near_high`.** Price up to the day before, over its high of the past year, long the nearest. Normal bar.
+- **Cluster 179: `wiki_surge`.** Minus the 7-day mean of views of the coin's English Wikipedia page over the 90-day mean, ended the day before. Short the coin everyone has just looked up. The article list is fixed in code, 40 coins, today's pages, so it leans to names that lasted. Too few coins and the book stays flat. Normal bar.
+
+- **Cluster 180: `wiki_quiet`.** Long BTC and ETH half each at 1x or flat, while a week's views of Bitcoin's page are under their own 180-day median. Long-side bar, the same spells on random dates, the same dates as above.
+- **Cluster 181: `cot_pressure`.** Eleven ETF stand-ins, ETF dates: development 2007 to 2018, holdout 2019 to 2026-09-30. From the CFTC's legacy futures report, speculators' net share of open interest, against its own prior three years, 52 weeks at least. Follows speculators, as hedging pressure says it should. Long the top third, short the bottom, inverse 60-day volatility, gross of one, volatility targeted as the crypto books are. A report dated Tuesday is out on Friday and first used at the Monday close, a little later than it could be. Cost 10 bp a side and 10 %/yr on longs, nothing paid to shorts, which also pay dividends in the ETF's close. At least six markets with a signal or it is flat. The control is random scores on the same report days. If it fails, the opposite is not tried.
+
+Gates, controls and the holdout rule are unchanged. Passing development earns one look at the holdout. Surviving the holdout changes no book: a new sleeve still has to add return to the netted book and go through forward dates.
