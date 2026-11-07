@@ -1,0 +1,290 @@
+"""The idea mill: an uncensored model proposes strategy hypotheses, and nothing else.
+
+It writes a queue in state/ideas. It runs no test, opens no holdout, changes no book and adds no trial. An idea becomes a trial only when it is
+registered in docs/HL_EDGE.md and counted in FIRM_TRIALS, under the usual gates.
+
+The brief goes to a third party, so it holds what has been tried and which data can be read: never a return, Sharpe, holdout, position, wallet or
+key. A model that saw results would be fitting them. `--print-brief` shows exactly what is sent.
+
+    python -m apex.idea_mill --print-brief
+    python -m apex.idea_mill --per-lens 5           needs ABLITERATION_API_KEY
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+from apex.desk.llm import AbliterationClient, LLMError
+
+ROOT = Path(__file__).resolve().parent.parent
+EDGE_LOG = ROOT / "docs" / "HL_EDGE.md"
+OUT_DIR = ROOT / "state" / "ideas"
+MAX_TOKENS = 32000     # hidden reasoning takes most of a reply, and a cut-off reply is an error rather than a partial list
+
+REQUIRED = ("name", "mechanism", "counterparty", "signal", "inputs", "known_at", "universe", "horizon", "cost_estimate", "correlation_view", "falsifier")
+
+# Each lens is one call, so the model is pushed apart instead of giving one list of its favourites.
+LENSES = {
+    "forced_flow": "Who must trade regardless of price: liquidations, vesting, index and vault rebalances, margin rules, treasury sales, tax and quarter-end dates.",
+    "mechanism": "Rules of the venue as written: funding formulas, oracle construction, fee tiers, builder markets, listing and delisting rules, margin schedules. Earn from how the rule pays honest participants.",
+    "cross_market": "Slow transmission between markets at daily or longer horizons: spot against perp, crypto against rates, dollars, equities, commodities, and stablecoin supply.",
+    "behaviour": "Persistent human error: attention, narratives, anchoring, lottery demand, round numbers, and the habits of retail traders that survive being known.",
+    "risk_premia": "Being paid for a risk others cannot hold: tail risk, illiquidity, venue risk, inventory, capital limits. State what the bad day looks like.",
+    "contrarian": "What a backtest factory misses because of how it searches: slow signals, sparse events, odd data, interactions, and exits rather than entries.",
+    "loopholes": "Gaps in written rules that a participant may lawfully use within the venue's terms: settlement and delivery of dated futures, index composition and reweighting, contract migrations and token swaps, airdrop and staking snapshots, redenominations, and rules that pay whoever does the dull job. Quote the rule. Not bugs, not anything the terms forbid.",
+    "rule_bound_losers": "Losers bound by a written mandate: index funds, ETF creation baskets, treasury policies, foundations with published sale programmes, market makers with loan-and-option deals, and auto-deleveraging queues. Name the document that binds them.",
+    "dated_events": "Sparse dated events across many coins: delisting notices, monitoring tags, contract changes, leverage and tick changes, funding interval changes, perp listing of an existing spot coin, depegs, chain halts and token migrations.",
+    "cross_venue_structure": "Daily cross-sectional spreads between spot and perp, Binance and Hyperliquid, won and dollar markets, and dated future and perp, where a capital or transfer barrier keeps a gap open.",
+    "position_life": "How a position's expected return decays with its age, and exits in general: when to leave a short, staggered holdings, stops that do or do not pay, and what time since entry says about remaining edge.",
+    "strange_data": "Free data nobody here has used as a signal: dollars per trade across coins over weeks, contract metadata, order size limits, GitHub activity, Wikipedia edits as opposed to views, stablecoin supply by chain, and exchange maintenance notices.",
+}
+
+DATA = """Readable data, free:
+- Binance archive for every perp, 2020 on: hourly bars, trade count, taker buy volume, funding, open interest, long/short ratios. Also spot.
+- Hyperliquid: candles, funding, order book and trade tape recorded here since 2026, builder markets (stocks, indices, commodities on xyz), outcome markets, vaults.
+- Upbit won market. Coin Metrics community data (active addresses, realised value). CFTC reports. FRED. Yahoo daily prices. Wikipedia page views.
+- Token unlock schedules. DefiLlama free endpoints (fees, chain flows). Spot Bitcoin ETF flows.
+- Binance's announcement catalogs with exact release times: delisting notices, new listings and news.
+Not readable from here, so do not use: OKX, Coinbase, Kraken, Bitfinex, Bybit, Bithumb, MEXC, Polymarket, Kalshi, paid DefiLlama data, any paid vendor, X or Telegram feeds.
+Venues that can trade: Hyperliquid, OKX, Binance. No MT5, no IBKR, no stocks broker."""
+
+CONSTRAINTS = """Facts to design around:
+- Taker costs near 13 bp round trip on majors. Minute-level and scalping signals have failed repeatedly; predictable moves there are smaller than cost.
+- Size is small, under $1M, on a home connection. No colocation, so nothing that needs speed.
+- The book already earns from funding carry, shorts on token supply, a HYPE yield and a weekend fade, so an idea is worth more if it is unlike those.
+- Backtests hold survivors on builder markets, and only about 13 months of Hyperliquid history exists. Prefer ideas testable on Binance's long record.
+
+Never propose:
+- Market manipulation or abuse: spoofing, layering, wash trading, painting, pumping, moving an oracle or a thin market to profit elsewhere, attacking a liquidation, sybil or fee-tier farming, or trading on stolen or non-public information.
+- Martingale, grid or averaging-down systems, or broker stale-quote arbitrage.
+- Anything needing a future value of any input."""
+
+SYSTEM = """You are the most inventive researcher on a crypto quant desk. Be bold and strange: conventional factors are already exhausted here. But each idea must be a specific and testable rule that a programmer could code without asking a question.
+
+Reply with only a JSON array of objects, no prose and no code fence. Each object has these string fields:
+name: short snake_case
+mechanism: why this should pay, as a cause and not a pattern
+counterparty: who loses this money, and why they keep doing it
+signal: the exact formula with every window and threshold fixed, and long or short rule
+inputs: which listed data sources it reads
+known_at: when each input is really public, to rule out lookahead
+universe: which coins or markets, and any liquidity floor
+horizon: holding period and rebalance rhythm
+cost_estimate: expected turnover and why the edge clears cost
+correlation_view: why it differs from funding carry and token supply shorts
+falsifier: the result that would kill it"""
+
+BANNED = re.compile(r"spoof|wash[ -]?trad|paint(ing)? the|pump[ -]and|sybil|martingale|averag\w* down|front[ -]?run|insider|stale[ -]quote"
+                    r"|manipulat|move the oracle|push the (oracle|price|mark)|trigger\w* liquidations?|hunt\w* (stops|liquidations)", re.I)
+UNREADABLE = re.compile(r"\b(okx|coinbase|kraken|bitfinex|bybit|bithumb|mexc|polymarket|kalshi|nansen|glassnode|kaiko|tardis|deribit)\b", re.I)
+
+
+def tried_names(log_text: str) -> list[str]:
+    """Every registered cluster's name, with no result attached. A backticked name on a line about a cluster, or in a results table's first column."""
+    names: set[str] = set()
+    for line in log_text.splitlines():
+        if "luster" in line or line.startswith("| `"):
+            names.update(re.findall(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z]{4,})`", line))
+    return sorted(names)
+
+
+def build_brief(lens: str, per_lens: int, tried: Iterable[str], notes: str = "") -> str:
+    desk = f"Desk notes:\n{notes}\n\n" if notes else ""
+    return (f"Lens for this batch: {LENSES[lens]}\n\nPropose {per_lens} ideas.\n\n{DATA}\n\n{CONSTRAINTS}\n\n{desk}"
+            f"Already registered here, so do not repeat these or light variations of them:\n{', '.join(tried)}\n\n"
+            "Also already tried and failed: ICT and smart money concepts, pyramiding, minute-level deep learning, positioning from open interest and long/short ratios, sector momentum, hash ribbon, fear and greed timing.")
+
+
+def parse_ideas(text: str) -> list[dict]:
+    """The JSON array in a reply. Raises ValueError when there is none: a bad reply is reported, never repaired by guessing."""
+    start, end = text.find("["), text.rfind("]")
+    if start < 0 or end <= start:
+        raise ValueError("no JSON array in reply")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, list):
+        raise ValueError("reply was not an array")
+    return [d for d in data if isinstance(d, dict)]
+
+
+def _tokens(name: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", name.lower()) if t}
+
+
+def screen(idea: dict, tried: Iterable[str]) -> list[str]:
+    """Why an idea cannot enter the queue, empty if it can. Screens form only: whether an idea is any good is for the test."""
+    why = [f"missing {f}" for f in REQUIRED if not str(idea.get(f, "")).strip()]
+    body = " ".join(str(idea.get(f, "")) for f in REQUIRED)
+    hit = BANNED.search(body)
+    if hit:
+        why.append(f"prohibited: {hit.group(0)}")
+    src = UNREADABLE.search(" ".join(str(idea.get(f, "")) for f in ("inputs", "signal", "universe")))
+    if src:
+        why.append(f"unreadable source: {src.group(0)}")
+    mine = _tokens(str(idea.get("name", "")))
+    for t in tried:
+        other = _tokens(t)
+        if mine and other and len(mine & other) / len(mine | other) >= 0.6:
+            why.append(f"repeats {t}")
+            break
+    return why
+
+
+def run_lens(client, lens: str, per_lens: int, tried: list[str], notes: str = "") -> dict:
+    try:
+        reply = client.complete(SYSTEM, build_brief(lens, per_lens, tried, notes))
+        ideas = parse_ideas(reply.text)
+    except (LLMError, ValueError) as e:
+        return {"lens": lens, "error": str(e)[:300], "ideas": [], "usage": {}}
+    return {"lens": lens, "ideas": ideas, "usage": reply.usage, "model": reply.model}
+
+
+def mill(client, per_lens: int = 5, lenses: Iterable[str] = LENSES, workers: int = 3, tried: list[str] | None = None, notes: str = "") -> dict:
+    tried = tried_names(EDGE_LOG.read_text(encoding="utf-8")) if tried is None else tried
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        batches = list(ex.map(lambda lens: run_lens(client, lens, per_lens, tried, notes), list(lenses)))
+    queue, rejected, seen = [], [], list(tried)
+    for b in batches:
+        for idea in b["ideas"]:
+            why = screen(idea, seen)
+            row = {**idea, "lens": b["lens"]}
+            if why:
+                rejected.append({**row, "why": why})
+            else:
+                queue.append(row)
+                seen.append(str(idea["name"]))     # one batch cannot fill the queue with one idea twice
+    tokens = sum(int(b["usage"].get("total_tokens", 0) or 0) for b in batches)
+    return {"created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "status": "unregistered, not trials", "total_tokens": tokens,
+            "errors": {b["lens"]: b["error"] for b in batches if b.get("error")}, "queue": queue, "rejected": rejected}
+
+
+ATTACK_SYSTEM = """You are the hostile reviewer on a crypto quant desk. Your bonus depends on killing bad ideas before they waste a test. For each idea look for lookahead, data that cannot really be had, a hidden restatement of momentum, low volatility, funding carry or token supply, costs that eat the edge, too few independent events, and a story with no real loser.
+
+Reply with only a JSON array, one object per idea, no prose and no code fence:
+name: exactly as given
+fatal_flaw: the strongest reason it fails, specific to this idea
+restates: which known factor it hides, or "none"
+events_per_year: your estimate of independent bets a year
+survival: integer 0 to 10, where 5 means coin flip that it deserves a test
+repair: the one change that would most improve it, or "none" """
+
+BREED_SYSTEM = SYSTEM.replace("You are the most inventive researcher on a crypto quant desk.",
+                              "You are the most inventive researcher on a crypto quant desk, working from reviewed ideas. Combine mechanisms from different ideas, fix what the reviewers attacked, or follow a reviewer's note somewhere new. Do not return an idea unchanged.")
+
+
+def attack(client, ideas: list[dict], batch: int = 8, workers: int = 3) -> tuple[dict, int, list[str]]:
+    """The reviewer's verdict by idea name, tokens used, and errors. The score only orders reading: a model's opinion cannot pass or kill an idea."""
+    names = {str(i.get("name")) for i in ideas}
+
+    def one(chunk):
+        try:
+            r = client.complete(ATTACK_SYSTEM, json.dumps(chunk, ensure_ascii=False))
+            return parse_ideas(r.text), int(r.usage.get("total_tokens", 0) or 0), None
+        except (LLMError, ValueError) as e:
+            return [], 0, str(e)[:300]
+
+    chunks = [ideas[i:i + batch] for i in range(0, len(ideas), batch)]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(one, chunks))
+    verdicts: dict[str, dict] = {}
+    for rows, _, _ in results:
+        for v in rows:
+            if str(v.get("name")) in names:      # a name it invented is dropped
+                try:
+                    v["survival"] = max(0, min(10, int(v.get("survival", 0))))
+                except (TypeError, ValueError):
+                    v["survival"] = 0
+                verdicts[str(v["name"])] = v
+    return verdicts, sum(r[1] for r in results), [r[2] for r in results if r[2]]
+
+
+def breed(client, reviewed: list[dict], n: int, notes: str, tried: list[str]) -> tuple[list[dict], int, str | None]:
+    """New ideas from reviewed ones and a human or Claude's notes. `notes` is sent as written, so it must hold no results."""
+    user = (f"Propose {n} new ideas.\n\n{DATA}\n\n{CONSTRAINTS}\n\nReviewed ideas:\n{json.dumps(reviewed, ensure_ascii=False)}\n\n"
+            f"Desk notes:\n{notes or 'none'}\n\nAlready registered, do not repeat:\n{', '.join(tried)}")
+    try:
+        r = client.complete(BREED_SYSTEM, user)
+        return parse_ideas(r.text), int(r.usage.get("total_tokens", 0) or 0), None
+    except (LLMError, ValueError) as e:
+        return [], 0, str(e)[:300]
+
+
+def tandem(client, start: dict, n_breed: int = 15, notes: str = "", top: int = 12, tried: list[str] | None = None) -> dict:
+    """Attack a queue, breed from its best, attack the offspring. Returns the whole queue ordered for reading, highest reviewer score first."""
+    tried = tried_names(EDGE_LOG.read_text(encoding="utf-8")) if tried is None else tried
+    queue = [dict(q) for q in start["queue"]]
+    verdicts, tokens, errors = attack(client, queue)
+    for q in queue:
+        q["review"] = verdicts.get(str(q.get("name")))
+    ranked = sorted(queue, key=lambda q: -(q["review"] or {}).get("survival", -1))
+    rejected = list(start.get("rejected", []))
+    if n_breed > 0:
+        kids, t, err = breed(client, ranked[:top], n_breed, notes, tried)
+        tokens += t
+        errors += [err] if err else []
+        seen = list(tried) + [str(q.get("name")) for q in queue]
+        fresh = []
+        for k in kids:
+            why = screen(k, seen)
+            if why:
+                rejected.append({**k, "lens": "breed", "why": why})
+            else:
+                fresh.append({**k, "lens": "breed"})
+                seen.append(str(k["name"]))
+        kv, t, errs = attack(client, fresh)
+        tokens += t
+        errors += errs
+        for k in fresh:
+            k["review"] = kv.get(str(k.get("name")))
+        ranked = sorted(queue + fresh, key=lambda q: -(q["review"] or {}).get("survival", -1))
+    return {"created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "status": "unregistered, not trials",
+            "total_tokens": int(start.get("total_tokens", 0)) + tokens, "errors": {**start.get("errors", {}), **({"tandem": errors} if errors else {})},
+            "queue": ranked, "rejected": rejected}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--per-lens", type=int, default=5)
+    ap.add_argument("--lens", action="append", choices=sorted(LENSES), help="repeat for several; all if omitted")
+    ap.add_argument("--print-brief", action="store_true", help="show what would be sent and send nothing")
+    ap.add_argument("--from", dest="start", type=Path, help="a saved queue to attack and breed, instead of generating")
+    ap.add_argument("--notes", type=Path, help="desk notes for breeding; sent as written, so no results")
+    ap.add_argument("--breed", type=int, default=15, help="new ideas to breed with --from")
+    a = ap.parse_args(argv)
+    if a.start:
+        key = os.environ.get("ABLITERATION_API_KEY", "").strip()
+        if not key:
+            print("ABLITERATION_API_KEY is not set", file=sys.stderr)
+            return 2
+        notes = a.notes.read_text(encoding="utf-8") if a.notes else ""
+        out = tandem(AbliterationClient(key, max_tokens=MAX_TOKENS), json.loads(a.start.read_text(encoding="utf-8")), a.breed, notes)
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        path = OUT_DIR / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_tandem.json"
+        path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"{len(out['queue'])} queued, {len(out['rejected'])} rejected, {out['total_tokens']} tokens, errors: {out['errors'] or 'none'}\n{path}")
+        return 0 if out["queue"] else 1
+    lenses = a.lens or list(LENSES)
+    if a.print_brief:
+        print(SYSTEM, "\n\n", build_brief(lenses[0], a.per_lens, tried_names(EDGE_LOG.read_text(encoding="utf-8"))))
+        return 0
+    key = os.environ.get("ABLITERATION_API_KEY", "").strip()
+    if not key:
+        print("ABLITERATION_API_KEY is not set", file=sys.stderr)
+        return 2
+    notes = a.notes.read_text(encoding="utf-8") if a.notes else ""
+    out = mill(AbliterationClient(key, max_tokens=MAX_TOKENS), a.per_lens, lenses, notes=notes)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUT_DIR / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.json"
+    path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"{len(out['queue'])} queued, {len(out['rejected'])} rejected, {out['total_tokens']} tokens, errors: {out['errors'] or 'none'}\n{path}")
+    return 0 if out["queue"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

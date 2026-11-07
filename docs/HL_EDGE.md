@@ -1798,3 +1798,20 @@ Cross-section books are section 18's market-neutral book on Binance's list at se
 - **Cluster 203: `basis_low`.** Timing. Long while the mean annual basis of BTC and ETH on Binance's nearest dated future with 14 days or more to run, read to the day before, is under its own 180-day median. The premium is the price of being crowded.
 
 Gates, controls and the holdout rule are unchanged. If a test fails, the opposite is not tried. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out.
+
+
+## 30. What the venue warns about (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 202. Code: `apex/hl_notice.py`, `apex/data/notices.py`. Rules were committed and pushed before any return on these events was read. Binance's public announcement catalog gives each notice's exact release time.
+
+Where the idea came from: `apex/idea_mill.py`, where abliteration.ai's model proposes hypotheses from a brief holding no results. It adds no trial, and only what is registered here counts. About 90 of its ideas were read. This rule was written by hand from its delisting ideas, whose details did not survive checking: it assumed 30 days of warning, and futures delisting notices I sampled give 2 to 3 days, so those are left out as too short to trade.
+
+- **Cluster 204: `warned_short`.** Short the perp at the close of the UTC day Binance releases a monitoring tag on the coin (a title extending the tag to it) or a spot delisting notice for it (a title of the form "Binance Will Delist X on date"), for 14 days, at fixed risk per position with a BTC hedge, as in `funding_spike`. The coin must have a 30-day median of at least $2M a day to the day before, and 60 days of prices. Must have at least 20 events on development. The control is the same number of shorts on the same days on other coins over the same floor. Development and holdout dates are `apex/hl_multi.py`'s, 2022-03-01 to 2024-12-31 and 2025-01-01 to 2026-09-30.
+
+**What was seen first.** Event counts by date range and liquidity, and volume at notice, with no return read. Tags and delistings apart at a top-200 list gave 8 and 9 events on development, under the bar. The merging and the floor were fixed from those counts, and give 24 events on development and 57 on holdout dates, over 60 coins. Holdout dates have been seen by earlier strategies, not by this rule.
+
+**Costs.** Base cost is twice `_net`'s, as its slippage is flat outside the top 50 and flatters coins this thin. The double-cost test is therefore four times.
+
+**Weak points known now.** Tags begin in October 2023, so development is thin and late. A coin's release time is the catalog's, which could have been edited later. Tagged coins may simply be small falling coins, which the control on the same floor only partly removes. A perp can be delisted while held, and the book holds nothing into a day with no price, so the exit is at the last price and that may flatter it.
+
+Gates, controls and the holdout rule are unchanged. If it fails, the opposite is not tried, and neither is another floor or hold. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out.

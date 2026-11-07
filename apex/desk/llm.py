@@ -20,6 +20,8 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_XAI_MODEL = "grok-4.7"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
+ABLITERATION_URL = "https://api.abliteration.ai/v1/chat/completions"
+DEFAULT_ABLITERATION_MODEL = "abliterated-model"
 
 
 class LLMError(RuntimeError):
@@ -78,6 +80,32 @@ class GroqClient(_Client):
         except (KeyError, IndexError, TypeError):
             raise LLMError(f"{self.provider}: unexpected reply shape") from None
         return LLMReply(text, self.provider, d.get("model", self.model), d.get("usage", {}))
+
+
+class AbliterationClient(_Client):
+    """abliteration.ai's OpenAI-shaped endpoint. Only the idea mill uses it, so make_client leaves it out and the Analyst's scoring is unchanged."""
+    provider = "abliteration"
+
+    def __init__(self, key: str, model: str = DEFAULT_ABLITERATION_MODEL, post: Callable = requests.post, timeout: float = 300.0,
+                 temperature: float = 0.9, max_tokens: int = 12000):
+        super().__init__(key, model, post, timeout)
+        self.temperature, self.max_tokens = temperature, max_tokens
+
+    def complete(self, system: str, user: str, search: bool = False) -> LLMReply:
+        if search:
+            raise LLMError(f"{self.provider}: web search is not wired for this provider")
+        d = self._call(ABLITERATION_URL, {"model": self.model, "temperature": self.temperature, "max_tokens": self.max_tokens,
+                                          "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]})
+        try:
+            choice = d["choices"][0]
+            text = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise LLMError(f"{self.provider}: unexpected reply shape") from None
+        if choice.get("finish_reason") == "length":
+            raise LLMError(f"{self.provider}: reply cut off at max_tokens")     # most of the budget can go on hidden reasoning
+        if not text or not text.strip():
+            raise LLMError(f"{self.provider}: reply had no text")
+        return LLMReply(text.strip(), self.provider, d.get("model", self.model), d.get("usage", {}))
 
 
 class ClaudeClient:
