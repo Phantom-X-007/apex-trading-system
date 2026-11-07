@@ -2,7 +2,7 @@
 
 Why: the owner's PC was asleep 142 of the last 336 hours and shut down unexpectedly 7 times in 14 days, 5 of them blue screens. Market data missed then is gone for good, and the runner's limits cannot act on a stopped PC.
 
-This runs two services, and Docker restarts each after a crash or a reboot:
+This runs two services, and Docker restarts each after a crash or a reboot. A one-shot `owner` step runs first and hands `data`, `state` and `logs` to the services' user, since folders made or copied as root on a server are otherwise not writable and the recorder would crash-loop:
 
 - `recorder`: the market tape. No keys, no orders.
 - `tick`: each hour, paper scoring, the paper runner, and the health checks.

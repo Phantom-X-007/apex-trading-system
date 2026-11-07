@@ -19,12 +19,24 @@ x-apex: &apex
       max-file: "3"
 
 services:
+  owner:                    # once per start: folders made or copied by root on a server are not writable by the services' user, and the recorder would crash-loop
+    <<: *apex
+    user: root
+    restart: "no"
+    command: chown -R 1000:1000 /app/data /app/state /app/logs
+
   recorder:
     <<: *apex
+    depends_on:
+      owner:
+        condition: service_completed_successfully
     command: python -m apex.hl_recorder run
 
   tick:
     <<: *apex
+    depends_on:
+      owner:
+        condition: service_completed_successfully
     command: python scripts/hl_tick.py --loop
     environment:
       APEX_ALERT_URL: ${APEX_ALERT_URL:-}
