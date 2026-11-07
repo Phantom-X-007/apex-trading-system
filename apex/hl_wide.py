@@ -77,12 +77,7 @@ def kimchi_signal(krw: pd.DataFrame, P: pd.DataFrame) -> pd.DataFrame:
 
 def korea_signal(value: pd.DataFrame, krw: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, btc: str = BTC) -> pd.DataFrame:
     """Cluster 195. Minus the log of Upbit's dollars over Binance's perp dollars this week, against 90 days. Short where Korean retail has just arrived."""
-    usd = krw_view(value, P).div(krw_view(krw, P)[btc] / P[btc], axis=0)
-    # krw_view multiplies price by the 1000 of a thousand coin, which a value in won must not have
-    for c in P.columns:
-        k = on_upbit(c)[1]
-        if k != 1.0:
-            usd[c] = usd[c] / k
+    usd = krw_view(value, P).div(krw_view(krw, P)[btc] / P[btc], axis=0)      # the view scales a thousand coin's value too, which the ratio of week to 90 days cancels
     a, b = _fast_slow(usd.where(usd > 0), Q.where(Q > 0))
     return -np.log(a.where(a > 0) / b.where(b > 0))
 

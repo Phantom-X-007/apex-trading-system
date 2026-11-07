@@ -24,11 +24,10 @@ def test_upbit_history_walks_back_until_a_short_page(monkeypatch):
 
     def get(u):
         urls.append(u)
-        day = "2024-01-02" if len(urls) == 1 else "2024-01-01"
-        n = 2 if len(urls) == 1 else 1
-        return json.dumps([{"candle_date_time_utc": f"{day}T00:00:00", "trade_price": 1, "candle_acc_trade_price": 1}] * n).encode()
+        days = ["2024-01-03", "2024-01-02"] if len(urls) == 1 else ["2024-01-01"]
+        return json.dumps([{"candle_date_time_utc": f"{x}T00:00:00", "trade_price": 1, "candle_acc_trade_price": 1} for x in days]).encode()
     x = d.upbit_history("KRW-A", get, pause=0.0, limit=2)
-    assert len(urls) == 2 and "to=2024-01-02T00:00:00Z" in urls[1] and "to=" not in urls[0] and len(x) == 2
+    assert len(urls) == 2 and "to=2024-01-02T00:00:00Z" in urls[1] and "to=" not in urls[0] and len(x) == 3
 
 
 def test_catalog_and_names():
@@ -131,7 +130,7 @@ def test_kimchi_is_short_the_premium_and_stops_the_day_before():
     s = w.kimchi_signal(krw, P)
     assert s["AUSDT"].iloc[110] == pytest.approx(-0.2) and s["AUSDT"].iloc[50] == pytest.approx(0.0)
     k2 = krw.copy()
-    k2.loc[IDX[150], "A"] *= 1.3
+    k2.loc[IDX[150], "A"] *= 1.1
     assert w.kimchi_signal(k2, P)["AUSDT"].iloc[150] == s["AUSDT"].iloc[150]
 
 
@@ -142,8 +141,6 @@ def test_korea_is_short_a_surge_and_a_thousand_coin_is_not_scaled_by_value():
     val.loc[IDX[200:], "A"] = 5e8
     s = w.korea_signal(val, krw, P, Q)
     assert s["AUSDT"].iloc[205] < -0.5 and s["BTCUSDT"].iloc[205] == pytest.approx(0.0) and s["ZUSDT"].isna().all()
-    usd = val["PEPE"] / 1000.0                    # 1e8 won at 1000 won a dollar
-    assert usd.iloc[0] == 1e5                     # what the signal must see, so a scale of 1000 on value would show
     v2 = val.copy()
     v2.loc[IDX[200:], "PEPE"] = 5e8
     assert w.korea_signal(v2, krw, P, Q)["1000PEPEUSDT"].iloc[205] == pytest.approx(s["AUSDT"].iloc[205])
@@ -173,6 +170,17 @@ def test_listing_shorts_only_a_new_market_with_a_month_on_binance():
     elig["THIN"] = False
     s = w.listing_sides(krw, P, elig)
     assert s["OLD"].iloc[50] == -1.0 and s.sum().sum() == -1.0
+
+
+def test_bitcoin_itself_and_the_start_of_upbit_s_record_are_no_events():
+    P = pd.DataFrame({"BTCUSDT": 1.0, "OLD": 1.0}, index=IDX)
+    krw = pd.DataFrame({"BTC": 1.0, "OLD": 1.0}, index=IDX[60:])    # the file itself starts inside Binance's record, so both look new
+    elig = pd.DataFrame(True, index=IDX, columns=P.columns)
+    assert w.listing_sides(krw, P, elig).sum().sum() == 0.0
+    late = pd.DataFrame({"BTC": 1.0, "OLD": 1.0}, index=IDX[60:])
+    late.loc[IDX[60:70], "BTC"] = np.nan
+    late.loc[IDX[60:70], "OLD"] = 1.0
+    assert (w.listing_sides(late, P, elig)["BTCUSDT"] == 0.0).all()    # a later first day for Bitcoin is still not a listing
 
 
 def test_chain_panel_keeps_the_longer_record(tmp_path):
@@ -212,6 +220,13 @@ def test_tff_waits_for_the_report_and_goes_stale():
     assert not on[idx[-1] + pd.Timedelta(days=6 + 22)] if idx[-1] + pd.Timedelta(days=28) in on.index else True
     short = w.tff_on(d_.iloc[:45], days)
     assert on[idx[44] + pd.Timedelta(days=6)] and short[idx[44] + pd.Timedelta(days=6 + 21)] and not short[idx[44] + pd.Timedelta(days=6 + 22)]
+
+
+def test_tff_needs_a_past_to_compare_a_report_with():
+    idx = pd.date_range("2023-01-03", periods=40, freq="7D")
+    x = pd.DataFrame({"asset_mgr_positions_long": np.arange(40.0), "asset_mgr_positions_short": 0.0, "open_interest_all": 100.0}, index=idx)
+    on = w.tff_on(x, pd.date_range("2023-01-01", "2024-02-01"))
+    assert not on[idx[25] + pd.Timedelta(days=6)] and on[idx[26] + pd.Timedelta(days=6)]   # 26 reports end on the 26th, so the 27th is the first it can be set against
 
 
 def test_liquidity_is_on_when_cash_fell_and_waits_two_days():

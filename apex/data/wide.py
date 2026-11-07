@@ -83,7 +83,7 @@ def perp_name(asset: str) -> str:
 
 
 def cm_series(asset: str, metrics: Iterable[str], get: Callable = _get, pause: float = 0.7) -> pd.DataFrame:
-    url: Optional[str] = f"{CM}/timeseries/asset-metrics?assets={asset}&metrics={','.join(metrics)}&start_time={START}&frequency=1d&page_size=10000&ignore_unavailable_metrics=true"
+    url: Optional[str] = f"{CM}/timeseries/asset-metrics?assets={asset}&metrics={','.join(metrics)}&start_time={START}&frequency=1d&page_size=10000&ignore_unsupported_errors=true"
     rows: List[dict] = []
     while url:
         r = json.loads(get(url))
