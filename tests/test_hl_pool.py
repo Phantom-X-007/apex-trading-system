@@ -111,15 +111,13 @@ def test_har_fits_only_on_finished_labels_and_shorts_high_forecast():
     pd.testing.assert_frame_equal(p.har_signal(G, P, Q, min_days=365).iloc[:590], s.iloc[:590])
 
 
-def test_har_label_excludes_the_refit_window():
+@pytest.mark.parametrize("k", [420, 455, 456, 457, 486, 520, 610, 640])
+def test_har_on_any_day_is_untouched_by_anything_after_it(k):
     P, Q, F = panel(700, 60)
     s = p.har_signal(F, P, Q, min_days=365)
-    first_fit = s.dropna(how="all").index[0]
     G = F.copy()
-    G.loc[first_fit - pd.Timedelta(days=7):] *= 50    # days inside the last 8 before a refit must not alter its coefficients
-    a = p.har_signal(G, P, Q, min_days=365).loc[first_fit]
-    # the forecast itself uses recent funding, so compare the fit through a flat day's features
-    assert a.notna().sum() == s.loc[first_fit].notna().sum()
+    G.iloc[k:] *= 50
+    pd.testing.assert_frame_equal(p.har_signal(G, P, Q, min_days=365).iloc[:k], s.iloc[:k])
 
 
 def test_library_cache_is_reused(tmp_path):
