@@ -292,3 +292,17 @@ def test_maker_verdict_needs_enough_and_a_real_t():
     bad = pd.DataFrame(rows).assign(taker_buys=False)
     assert o.maker_score(bad, res)["verdict"] == "FAILED"
     assert o.maker_score(pd.DataFrame(), res)["verdict"] == "COLLECTING"
+
+
+def test_results_leave_out_a_listed_market_even_at_an_extreme_price():
+    t0, t1 = pd.Timestamp("2026-11-07 00:00"), pd.Timestamp("2026-11-07 01:00")
+    d = pd.DataFrame([{"ts": t0, "outcome": 9, "name": "x", "bid": 0.97, "ask": 0.99}, {"ts": t1, "outcome": 9, "name": "x", "bid": 0.97, "ask": 0.99}, {"ts": t1, "outcome": 8, "name": "x", "bid": 0.4, "ask": 0.6}])
+    assert len(o.results(d)) == 0
+
+
+def test_maker_verdict_fails_a_small_gain_that_luck_could_explain():
+    n = 2 * o.MIN_MAKER_OUTCOMES
+    res = pd.DataFrame({"outcome": range(n), "name": "template:binaryPrice", "payoff": [0.0] * (n // 2 + 1) + [1.0] * (n // 2 - 1)})
+    rows = [{"outcome": i, "px": 0.5, "sz": 10.0, "taker_buys": True, "tid": i * 100 + j} for i in range(n) for j in range(20)]
+    s = o.maker_score(pd.DataFrame(rows), res)
+    assert s["maker_gain_per_usd"] > 0 and s["t"] < o.MIN_MAKER_T and s["verdict"] == "FAILED"
