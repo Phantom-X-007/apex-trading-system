@@ -108,3 +108,68 @@ def test_size_signal_longs_the_smallest():
     x = s.size_signal(U, P)
     assert x["A"].iloc[0] > x["B"].iloc[0]
     assert np.isnan(x["B"].iloc[1])
+
+
+def test_blend_is_the_mean_of_the_horizons_ranks_and_needs_a_schedule():
+    idx = pd.date_range("2024-01-01", periods=30)
+    fut = pd.date_range("2024-01-01", periods=140)
+    cols = [f"C{i}" for i in range(6)]
+    U = pd.DataFrame({c: 100.0 * np.exp(np.arange(140) * 0.001 * (i + 1)) for i, c in enumerate(cols)}, index=fut)
+    mask = pd.DataFrame(True, index=idx, columns=cols + ["Z"])
+    x = s.blend_signal(U, mask, idx, cols + ["Z"])
+    assert x.iloc[10]["C0"] > x.iloc[10]["C5"]     # the slowest unlock ranks highest
+    assert np.isnan(x.iloc[10]["Z"])
+
+
+def test_market_pressure_is_coming_dollars_over_value_among_the_list():
+    idx = pd.date_range("2024-01-01", periods=10)
+    U = pd.DataFrame({"A": 100.0, "B": 100.0}, index=pd.date_range("2024-01-01", periods=60))
+    U.iloc[35:, 0] = 200.0
+    P = pd.DataFrame({"A": 1.0, "B": 3.0}, index=idx)
+    mask = pd.DataFrame(True, index=idx, columns=["A", "B"])
+    x = s.market_pressure(U, P, mask)
+    assert x.iloc[0] == 0
+    assert x.iloc[5] == pytest.approx(100.0 / 400.0)
+    m2 = mask.copy()
+    m2["B"] = False
+    assert s.market_pressure(U, P, m2).iloc[5] == pytest.approx(1.0)
+
+
+def test_below_median_ends_the_day_before():
+    i = pd.date_range("2024-01-01", periods=151)
+    x = pd.Series(np.where(np.arange(151) % 2 == 0, 1.0, 2.0), index=i)
+    x.iloc[150] = 1.25                             # median before today is 1.5. With today in it, it would be 1.25 or less, and it would not be under
+    assert s.below_median(x).iloc[150]
+    assert not s.below_median(x).iloc[:90].any()
+
+
+def test_fear_on_holds_from_extreme_fear_to_the_middle():
+    i = pd.date_range("2024-01-01", periods=7)
+    v = pd.Series([40.0, 25.0, 30.0, 49.0, 50.0, 40.0, 10.0], index=i)
+    assert s.fear_on(v, i).tolist() == [False, True, True, True, False, False, True]
+
+
+def test_ribbon_goes_on_when_the_fast_crosses_over_holds_and_is_late():
+    i = pd.date_range("2024-01-01", periods=300)
+    h = pd.Series(100.0, index=i)
+    h.iloc[120:160] = 50.0                         # miners shut off, then come back
+    on = s.ribbon_on(h, i)
+    first = on.idxmax()
+    a, b = h.rolling(30).mean(), h.rolling(60).mean()
+    cross = ((a > b) & (a.shift(1) <= b.shift(1)))
+    t = cross[cross].index[0]
+    assert first == t + pd.Timedelta(days=1)       # a day late
+    assert on.loc[t + pd.Timedelta(days=1):t + pd.Timedelta(days=60)].all()
+    assert not on.iloc[:120].any()
+    h2 = h.copy()
+    h2.iloc[t.value and i.get_loc(t) + 1:] *= 3
+    pd.testing.assert_series_equal(s.ribbon_on(h2, i).loc[:t + pd.Timedelta(days=1)], on.loc[:t + pd.Timedelta(days=1)])
+
+
+def test_timing_weights_half_each_and_late():
+    i = pd.date_range("2024-01-01", periods=4)
+    P = pd.DataFrame(1.0, index=i, columns=["BTCUSDT", "ETHUSDT", "C"])
+    on = pd.Series([False, True, True, False], index=i)
+    assert s.timing_weights(on, P)["BTCUSDT"].tolist() == [0, .5, .5, 0]
+    assert s.timing_weights(on, P, 1)["ETHUSDT"].tolist() == [0, 0, .5, .5]
+    assert s.timing_weights(on, P)["C"].sum() == 0

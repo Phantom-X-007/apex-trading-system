@@ -1586,3 +1586,30 @@ Firm-wide trial count goes to 164. Code: `apex/hl_supply.py`. The book and bar o
 - **Cluster 164: `sector_mom`.** Each sector's 28-day return skipping the last day, among coins that may be traded, with CoinGecko's sector lists as they are today, the 60 largest with a $1B market value and sectors with 5 or more coins trading. Membership is today's, a look-back flaw.
 - **Cluster 165: `mcap_size`.** Long the smallest by unlocked tokens at the price, short the largest.
 - **Cluster 166: `hack_short`.** Short the coin a day after a hack of $1M or more, for 14 days, fixed risk per position and a BTC hedge, as in `funding_spike`. Needs at least 20 events on development. Control: the same counts on random coins.
+
+### Clusters 161 to 166 results: all fail, and `unlock_30` stands
+
+| Sleeve | Development, against `unlock_30`'s 1.28 where it applies | Late / double | Control mean | Venue's coins, development |
+|---|---|---|---|---|
+| `unlock_usd` | 0.14 | 0.11 / -0.03 | -1.90 | 0.89 |
+| `unlock_ex_insider` | 0.86 | 0.88 / 0.73 | -1.99 | 1.04 |
+| `unlock_cliff` | 1.08 | 1.08 / 0.94 | -1.98 | 1.84 |
+| `sector_mom` | -0.10 | -0.05 / -0.57 | -2.42 | -0.43 |
+| `mcap_size` | -1.55 | -1.60 / -1.64 | -1.64 | -1.68 |
+| `hack_short` | -0.03 on 7 events, under the 20 required | 0.19 / -0.10 | 0.42 | not run |
+
+All holdouts stay locked. Deviation from the rule: CoinGecko's free limit gave 48 of the 60 sectors named, and it fails on those.
+
+What this says about unlocks: in dollars against volume the effect nearly goes, 0.14, so it does not look like simple selling pressure. Insiders alone made 0.73 and everyone else 0.86, both under the whole at 1.28. The whole is what works, and what predicts is growth in supply as a percentage. The reason remains unknown.
+
+## 25. The unlock curve, and timing the market (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 170. Code: `apex/hl_supply.py`. Spot ETF flow sites refuse this connection, which is left alone.
+
+- **Clusters 167 to 169: `unlock_60`, `unlock_90`, `unlock_blend`.** `unlock_30` at longer horizons, and the mean rank over 14, 30, 60 and 90 days. Each must beat `unlock_30` on development. Longer horizons trade less. Reported on this venue's coins too.
+
+Three long-only timing rules, BTC and ETH half each at 1x or flat, long-side bar, the same spells on random dates, the long record's dates. The market's own drift is what they must beat, and most such rules have not (`stable_flow`, `vrp_timing`, `credit_timing`).
+
+- **Cluster 170: `market_unlock`.** All coming 30-day unlocks among the 100 most liquid, in dollars over their value, under its own 180-day median up to the day before: long while supply is unusually light.
+- **Cluster 171: `fear_buy`.** The Fear and Greed index at 25 or under: long, until it is back to 50.
+- **Cluster 172: `hash_ribbon`.** The 30-day hashrate mean crosses over the 60-day, as miners who shut off return: long for 60 days, a day late.

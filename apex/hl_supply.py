@@ -1,8 +1,10 @@
-"""Trial clusters 161 to 166: sharper supply signals, hacks, sectors and size. Rules are in docs/HL_EDGE.md section 24, committed before any of this ran.
+"""Trial clusters 161 to 172: sharper supply signals, hacks, sectors and size. Rules are in docs/HL_EDGE.md section 24, committed before any of this ran.
 
 python -m apex.hl_supply data                     hacks and sector lists
 python -m apex.hl_supply run [--only NAME ...]    development only
 python -m apex.hl_supply run --open-holdout NAME  opens the locked period, once
+python -m apex.hl_supply timing_data              Fear and Greed, hashrate
+python -m apex.hl_supply more [--open-holdout NAME]  clusters 167 to 172
 """
 from __future__ import annotations
 
@@ -121,6 +123,115 @@ def size_signal(U: pd.DataFrame, P: pd.DataFrame) -> pd.DataFrame:
     return -(U.reindex(index=P.index, columns=P.columns) * P).where(lambda x: x > 0)
 
 
+FEAR, HASH = Path("data/events/fear_greed.parquet"), Path("data/events/hashrate.parquet")
+FEAR_IN, FEAR_OUT = 25.0, 50.0
+RIBBON_FAST, RIBBON_SLOW, RIBBON_HOLD = 30, 60, 60
+MARKET_MEDIAN, MARKET_MIN = 180, 90
+
+
+def download_timing() -> None:
+    d = json.loads(_get("https://api.alternative.me/fng/?limit=0", timeout=60))["data"]
+    _put(pd.DataFrame({"value": {pd.Timestamp(int(x["timestamp"]), unit="s").floor("D"): float(x["value"]) for x in d}}).sort_index(), FEAR)
+    h = json.loads(_get("https://api.blockchain.info/charts/hash-rate?timespan=all&format=json&sampled=false", timeout=90))["values"]
+    _put(pd.DataFrame({"value": {pd.Timestamp(int(x["x"]), unit="s").floor("D"): float(x["y"]) for x in h}}).sort_index(), HASH)
+    print("fear", len(d), "hash", len(h), flush=True)
+
+
+def blend_signal(U: pd.DataFrame, mask: pd.DataFrame, index: pd.DatetimeIndex, columns, days=(14, 30, 60, 90)) -> pd.DataFrame:
+    """Cluster 169. The mean rank over each horizon, so no horizon's luck decides it."""
+    from .hl_pool import rank_signal
+    x = sum(rank_signal(unlock_signal(U, index, columns, n), mask) for n in days) / len(days)
+    return x.where(mask & unlock_signal(U, index, columns, days[0]).notna())
+
+
+def market_pressure(U: pd.DataFrame, P: pd.DataFrame, mask: pd.DataFrame, days: int = H) -> pd.Series:
+    """Cluster 170. All coming unlocks among the most liquid, in dollars, over their unlocked value."""
+    u = U.where(U > 0).reindex(columns=P.columns)
+    coming = ((u.shift(-days) - u).reindex(P.index) * P).where(mask).sum(axis=1)
+    value = (u.reindex(P.index) * P).where(mask).sum(axis=1)
+    return coming / value.where(value > 0)
+
+
+def below_median(x: pd.Series, n: int = MARKET_MEDIAN, m: int = MARKET_MIN) -> pd.Series:
+    """Under its own median up to the day before. On while coming supply is unusually light."""
+    return (x < x.rolling(n, min_periods=m).median().shift(1)).fillna(False)
+
+
+def fear_on(v: pd.Series, index: pd.DatetimeIndex, enter: float = FEAR_IN, leave: float = FEAR_OUT) -> pd.Series:
+    """Cluster 171. Long from extreme fear, at 25 or under, until the index is back to 50. Published at the start of the day it is stamped."""
+    state, out = False, []
+    x = v.reindex(index).ffill(limit=3)
+    for a in x:
+        if not np.isnan(a):
+            state = True if a <= enter else (False if a >= leave else state)
+        out.append(state)
+    return pd.Series(out, index=index)
+
+
+def ribbon_on(h: pd.Series, index: pd.DatetimeIndex, fast: int = RIBBON_FAST, slow: int = RIBBON_SLOW, hold: int = RIBBON_HOLD) -> pd.Series:
+    """Cluster 172. Miners have been shutting off and are back: the 30-day hashrate mean crosses over the 60-day. Long for 60 days, a day late."""
+    x = h.reindex(pd.date_range(h.index[0], h.index[-1])).ffill()
+    a, b = x.rolling(fast).mean(), x.rolling(slow).mean()
+    cross = (a > b) & (a.shift(1) <= b.shift(1))
+    on = cross.astype(float).where(cross).ffill(limit=hold - 1).fillna(0.0) > 0
+    return on.shift(1, fill_value=False).reindex(index).fillna(False).astype(bool)
+
+
+def timing_weights(on: pd.Series, P: pd.DataFrame, delay: int = 0, coins=("BTCUSDT", "ETHUSDT")) -> pd.DataFrame:
+    w = pd.DataFrame(0.0, index=P.index, columns=P.columns)
+    for c in coins:
+        w[c] = on.reindex(P.index).fillna(False).astype(float) / len(coins)
+    return w.shift(delay).fillna(0.0)
+
+
+def run_more(open_holdout: Optional[str] = None) -> None:
+    from .hl_more import random_spells
+    PB, QB, FB = load_universe()
+    mask = eligible(PB, QB, LIST_TOP)[0]
+    U = load_unlocks(PB.index, PB.columns)
+    D = extended_panel(HL_HOLD[1])
+    UH = load_unlocks(D["P"].index, D["P"].columns)
+    from .hl_edge import universe
+
+    def bn(w, c=1.0):
+        raw, n = _net(w, PB, QB, FB, c)
+        return vol_target(raw, TARGET_VOL, 365), n
+
+    base = bn(stagger_weights(unlock_signal(U, PB.index, PB.columns, H), PB, QB, top=LIST_TOP))[0]
+    dates = (DEV_START, DEV_END), (HOLD_START, HOLD_END)
+    book = {"unlock_60": (unlock_signal(U, PB.index, PB.columns, 60), unlock_signal(UH, D["P"].index, D["P"].columns, 60)),
+            "unlock_90": (unlock_signal(U, PB.index, PB.columns, 90), unlock_signal(UH, D["P"].index, D["P"].columns, 90)),
+            "unlock_blend": (blend_signal(U, mask, PB.index, PB.columns), blend_signal(UH, universe(D["V"], TOP)[0], D["P"].index, D["P"].columns))}
+    for i, (name, (x, xh)) in enumerate(book.items()):
+        if open_holdout and name != open_holdout:
+            continue
+        sl = Sleeve(name, lambda d, c, x=x: bn(stagger_weights(x, PB, QB, d, top=LIST_TOP), c), lambda g, x=x: bn(stagger_weights(pd.DataFrame(g.standard_normal(PB.shape), index=PB.index, columns=PB.columns).where(x.notna()), PB, QB, top=LIST_TOP))[0], *dates, 365, False, 167 + i)
+        ok = sl.judge()
+        mine, other = sharpe(sl.book(0, 1.0)[0][DEV_START:DEV_END], 365), sharpe(base[DEV_START:DEV_END], 365)
+        ok = ok and mine > other
+        r = capped_book(hl_weights(xh, D, top=TOP), D)[0]
+        print(f"{'':26s} must beat unlock_30: {mine:.2f} against {other:.2f}. {'Beats it' if mine > other else 'FAILS on this, so its holdout stays locked'}. This venue's coins, capped, development {sharpe(r[HL_DEV[0]:HL_DEV[1]], 365):.2f}", flush=True)
+        if open_holdout:
+            if not ok:
+                raise SystemExit(f"{name} did not pass development, so its holdout stays locked")
+            _note_opened(name)
+            sl.open_holdout()
+            print(f"{'':26s} unlock_30 on the same dates {sharpe(base[HOLD_START:HOLD_END], 365):.2f}. This venue's coins, capped, holdout {sharpe(r[HL_HOLD[0]:HL_HOLD[1]], 365):.2f}", flush=True)
+    timing = {"market_unlock": below_median(market_pressure(U, PB, mask)), "fear_buy": fear_on(pd.read_parquet(FEAR)["value"], PB.index), "hash_ribbon": ribbon_on(pd.read_parquet(HASH)["value"], PB.index)}
+    for i, (name, on) in enumerate(timing.items()):
+        if open_holdout and name != open_holdout:
+            continue
+        w0 = timing_weights(on, PB)
+        print(f"{name}: in the market {on[DEV_START:DEV_END].mean():.0%} of development days", flush=True)
+        sl = Sleeve(name, lambda d, c, on=on: _net(timing_weights(on, PB, d), PB, QB, FB, c), lambda g, w0=w0: _net(random_spells(w0, g), PB, QB, FB)[0], *dates, 365, True, 170 + i)
+        ok = sl.judge()
+        if open_holdout:
+            if not ok:
+                raise SystemExit(f"{name} did not pass development, so its holdout stays locked")
+            _note_opened(name)
+            sl.open_holdout()
+
+
 def _note_opened(name: str) -> None:
     OPENED.parent.mkdir(parents=True, exist_ok=True)
     if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
@@ -190,11 +301,15 @@ def run(open_holdout: Optional[str] = None, only=()) -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("cmd", choices=["run", "data"])
+    a.add_argument("cmd", choices=["run", "data", "timing_data", "more"])
     a.add_argument("--open-holdout")
     a.add_argument("--only", nargs="*", default=())
     v = a.parse_args()
     if v.cmd == "data":
         download_data()
+    elif v.cmd == "timing_data":
+        download_timing()
+    elif v.cmd == "more":
+        run_more(v.open_holdout)
     else:
         run(v.open_holdout, v.only)
