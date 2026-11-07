@@ -1559,3 +1559,30 @@ With HYPE and the fade, ten months, seen dates, cost is the square-root impact o
 | `smart_mix` | $500k | 89.4 % | 3.55 | 6.78 % | 66.7 % | 46.4 % | |
 
 The largest short rising 300 % costs -15.0 % in each. The netted book makes more with hardly more margin, 0.50 against 0.45, and its worst day is better, -3.30 % against -3.75 %. These months were carry's best.
+
+### The forward wiring on real data, and the netted idea in the worst of crypto (2026-11-07)
+
+`score_stagger`, `score_net`, `score_unlock` and `funding_watch` were run on the venue's recorded data in a scratch folder, not state: no fault. The netted runner's file holds 78 coins, gross 1.43, largest 5.0 %. The funding watch reads a carry spread of 13.2 % a year against a usual 15.2 %, and HYPE at 12.1 %, not low.
+
+The same idea on Binance's list, which reaches back through 2022. This is harsher than the venue's list. Sharpe and return before compounding:
+
+| Year | Carry | Unlock | Netted |
+|---|---|---|---|
+| 2022 | -1.46, -15.5 % | -0.17, -1.7 % | -0.65, -9.4 % |
+| 2023 | 1.20, +12.5 % | 1.46, +15.2 % | 1.58, +27.2 % |
+| 2024 | 2.24, +25.3 % | 2.29, +22.4 % | 2.59, +39.9 % |
+| 2025 | 0.93, +9.0 % | 1.84, +17.5 % | 1.84, +26.0 % |
+| 2026 | 0.09, +1.0 % | 0.96, +10.1 % | 0.74, +10.4 % |
+
+Whole record: 1.34 with a drop of 17.58 %, from 2022-04-21 to 2022-11-07, back by 2023-05-21. Months positive 67 %, worst month -10.61 %, worst day -4.92 %. In named stretches the netted book made: Luna -2.16 %, 3AC -2.03 %, FTX +1.53 %, March 2023 +3.13 %, August 2024 -1.07 %, October 2025 -0.20 %. It held up in market falls, with a correlation of -0.18 with the market. So its worst was a slow bleed in 2022 rather than a crash, and a real drawdown is likely to be well over the 5 % to 7 % that the venue's two years show.
+
+## 24. Sharper supply signals, hacks, sectors and size (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 164. Code: `apex/hl_supply.py`. The book and bar of `unlock_30`: the 100 most liquid perps of the long record, all seven weekdays, 10 % vol, cluster 57's dates, and each reports this venue's coins, capped, as a reading.
+
+- **Cluster 161: `unlock_usd`.** The dollars unlocking in the next 30 days over a month's mean daily volume: how many days of trading the coming supply is. Must beat `unlock_30` on development.
+- **Cluster 162: `unlock_ex_insider`.** Everything but the team and private investors, since insiders alone failed. Must beat `unlock_30`.
+- **Cluster 163: `unlock_cliff`.** Only the largest single day of unlocking in the next 30, against what is unlocked now. Must beat `unlock_30`.
+- **Cluster 164: `sector_mom`.** Each sector's 28-day return skipping the last day, among coins that may be traded, with CoinGecko's sector lists as they are today, the 60 largest with a $1B market value and sectors with 5 or more coins trading. Membership is today's, a look-back flaw.
+- **Cluster 165: `mcap_size`.** Long the smallest by unlocked tokens at the price, short the largest.
+- **Cluster 166: `hack_short`.** Short the coin a day after a hack of $1M or more, for 14 days, fixed risk per position and a BTC hedge, as in `funding_spike`. Needs at least 20 events on development. Control: the same counts on random coins.
