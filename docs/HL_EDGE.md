@@ -1703,3 +1703,23 @@ The written netted test, carry plus the blend as base, 2.14 then 2.35, a sleeve 
 For information, on seen dates and changing nothing: carry plus `unlock_180` in the blend's place, 2.50 then 2.69, +35.3 %, DD 4.94 %, beside `unlock_90`'s 2.22 then 2.80, +37.2 %, DD 6.01 %. It is not put forward, by rule 4, and the two are the same idea.
 
 Attention and positioning, the two new kinds of data, gave nothing: `wiki_surge`, `wiki_quiet` and `cot_pressure` all lost money on development. Age does not explain the unlock effect, as `token_age` fails its holdout. Lesson: the unlock family is now mapped. Another horizon or cut of it adds a trial and no new return.
+
+
+## 27. Who is trading, on which side, and at what hour (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 187. Code: `apex/hl_flow.py`, `apex/data/hourly.py`. Rules were committed and pushed before any bar was downloaded. Everything before this section leaned on price, funding, supply or volume by day. Binance's public archive also gives each perp's trade count, taker buying and hourly closes, for every listed perp. Bars run 2022-01 to 2026-09, so a coin that left the list is still in it. BTC and ETH go back to 2020-01 so that cluster 189 has a year behind it at the start of development.
+
+The first seven are section 18's market-neutral book on Binance's list at seven weekdays, development 2022-03-01 to 2024-12-31 and holdout 2025-01-01 to 2026-09-30, reported capped on this venue's coins too with Binance's flow read onto this venue's names. Each reads only to the day before. Week means seven days, at least five. 90 days means at least 45.
+
+- **Cluster 182: `trade_size`.** Dollars a trade over the week against over 90 days, as a log ratio. Long where the trades are growing, short where small traders are arriving.
+- **Cluster 183: `taker_fade`.** Minus the buyers' share of taker dollars over the week less over 90 days. Short the coin being chased. The sign is not independent of what I know: `taker_mom`, following taker flow, made -1.34 on a 15-coin list with a daily book in `docs/MASTER_PLAN.md`. If this fails, the opposite is not tried.
+- **Cluster 184: `us_tug`.** 28 days of log return in 13:00 to 21:00 UTC less 28 days of the other hours, at least 21 days. Long the coin US hours are buying, from the idea that overnight and daytime holders differ. Hours are fixed through the year.
+- **Cluster 185: `hour_skew`.** Minus 28 days' realised skew of hourly returns, sqrt(N) sum r^3 / (sum r^2)^1.5, at least 21 days. Short the lottery. `hl_lottery` failed on daily highs on this venue, so this asks the question again on finer data and the wider list.
+- **Cluster 186: `smooth_mom`.** Over 56 days, at least 42, up hours less down hours as a share of hours. Long the coin rising in many small steps and short the one falling so, as a slow drip of news is said to be underreacted to. Momentum by day has failed here, so this tests only the path.
+- **Cluster 187: `us_share`.** The share of a coin's dollars traded in US hours, week less 90 days. Long where it rises.
+- **Cluster 188: `leverage_share`.** Minus the perp's share of perp plus spot dollars, week less 90 days. Short where trading is turning to leverage. A coin with no spot pair on Binance has no signal. 1000PEPEUSDT reads spot PEPEUSDT.
+- **Cluster 189: `best_hours`.** Long BTC and ETH equally at 1x for six hours a day, on no other market. Each day, the run of six hours, wrapping past midnight, with the best mean return in the year up to the day before. Flat that day if even that run was not positive. A window still open when the next should start means the next is skipped. Late stress opens and closes one hour later. Each side costs 6.5 bp, and funding is paid at each stamp at 00, 08 and 16 UTC at or inside the window. Long-side bar, against the same days in the market at random hours, same dates as above.
+
+Nothing here reads token supply. **What it decides:** a survivor is only worth having if it is a different bet from unlocks. By the rule of section 26, a survivor is added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and must beat that base on both Sharpe and return on both development and holdout dates, or it stays out.
+
+Gates, controls and the holdout rule are unchanged. Passing development earns one look at the holdout. Surviving the holdout changes no book, and a new sleeve goes through forward dates.
