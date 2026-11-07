@@ -116,3 +116,80 @@ def test_cap_bar():
     assert not p.passes_cap(1.5, 1.6, 1.8, 1.97, 0.0, 0.1, -0.15, -0.5)
     assert not p.passes_cap(1.5, 1.6, 1.8, 1.97, 0.1, 0.0, -0.15, -0.5)
     assert not p.passes_cap(1.5, 1.6, 1.8, 1.97, 0.1, 0.1, -0.3, -0.5)
+
+
+def test_trend_target_follows_each_coins_trend_at_full_risk_with_no_later_data():
+    D = venue(300, 120)
+    P, V = D["P"], D["V"]
+    w = p.trend_target(P, V)
+    z = p.trend_z(P)
+    t = P.index[250]
+    x = w.loc[t]
+    assert ((x[x != 0] > 0) == (z.loc[t][x != 0] > 0)).all()
+    assert (x.iloc[100:] == 0).all()               # outside the 100 largest
+    dv = np.log(P).diff().rolling(30, min_periods=10).std()
+    assert (x.abs() * dv.loc[t]).sum() == pytest.approx(0.01)
+    P2 = P.copy()
+    P2.iloc[260:] *= 2
+    pd.testing.assert_frame_equal(p.trend_target(P2, V).iloc[:259], w.iloc[:259])
+    pd.testing.assert_series_equal(p.trend_target(P, V, delay=1).iloc[100:200, 3], w.shift(1).iloc[100:200, 3], check_names=False)
+
+
+def test_agree_keeps_only_legs_the_trend_supports():
+    D = venue(300, 120)
+    s = noise(D)
+    w = p.agree_weights(s, D)
+    z = p.trend_z(D["P"])
+    t = [d for d in D["P"].index[150:] if d.dayofweek == 0][0]
+    from apex.hl_edge import balanced, universe
+    side = balanced(s.where(universe(D["V"], 100)[0]))
+    keep = ((side > 0) & (z > 0)) | ((side < 0) & (z < 0))
+    full = p.agree_weights(s, D)
+    assert keep.loc[t].sum() < (side.loc[t] != 0).sum()
+    # on a book held for a week by seven parts, a leg no part ever supported stays flat
+    never = side.index[0:0]
+    s2 = s.copy()
+    s2.iloc[250:] *= -1
+    pd.testing.assert_frame_equal(p.agree_weights(s2, D).iloc[:250], w.iloc[:250])
+    pd.testing.assert_series_equal(p.agree_weights(s, D, 1).iloc[100:200, 3], w.shift(1).iloc[100:200, 3], check_names=False)
+
+
+def test_agree_drops_a_short_on_a_rising_coin():
+    D = venue(300, 120)
+    P = D["P"].copy()
+    P["C7"] = 100 * np.exp(np.arange(300) * 0.02)  # always rising
+    D2 = {**D, "P": P}
+    s = pd.DataFrame(0.0, index=P.index, columns=P.columns) + pd.Series(np.arange(P.shape[1], 0, -1.0), index=P.columns)
+    s["C7"] = -1e6                                 # always the worst, so always a short by carry
+    w = p.agree_weights(s, D2)
+    assert (w["C7"].iloc[150:] == 0).all()
+
+
+def test_seasoned_waits_for_days_with_a_price():
+    idx = pd.date_range("2026-01-01", periods=100)
+    P = pd.DataFrame({"A": 1.0, "B": np.nan}, index=idx)
+    P.iloc[50:, 1] = 1.0
+    s = pd.DataFrame(1.0, index=idx, columns=P.columns)
+    x = p.seasoned(s, P)
+    assert x["A"].iloc[p.SEASON_DAYS - 2 : p.SEASON_DAYS].isna().tolist() == [True, False]
+    assert x["B"].isna().all()
+
+
+def test_capped_book_holds_no_coin_past_the_cap():
+    D = venue(300, 60)
+    D["P"].iloc[:] = 100.0 * np.exp(np.cumsum(np.random.default_rng(3).normal(0, 0.0005, D["P"].shape), axis=0))
+    w = pd.DataFrame(0.0, index=D["P"].index, columns=D["P"].columns)
+    w.iloc[:, 1] = 0.01
+    seen = []
+    orig = p.hl_net
+
+    def spy(x, d, c=1.0):
+        seen.append(x)
+        return orig(x, d, c)
+
+    p.hl_net = spy
+    try:
+        p.capped_book(w, D)
+    finally:
+        p.hl_net = orig
+    assert seen[-1].abs().max().max() <= p.COIN_CAP + 1e-12

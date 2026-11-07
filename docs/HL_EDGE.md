@@ -1397,3 +1397,13 @@ No coin past 5 % of capital. Development 1.52 against 1.60, holdout 1.96 against
 ### What runs where
 
 `scripts/install_outcomes_task.ps1` registers the outcome recorders as scheduled tasks. It has not been run: installing them was refused by this session's permission check, and it is for the owner to run. Until then they run only as long as this session, and the hourly tick still takes a snapshot. Status alerts if the trade feed or the snapshots stop.
+
+## 21. A runner for the capped book, and three more (registered 2026-11-07, before running)
+
+**Runner.** `full_stack_c` now has its own paper runner, `state/hl_core_exec/stack_c`, through `apex/live/stack_exec.py` with no other venue. Scoring writes its targets each run, sized for the coming day and capped per coin. Its first trade waits for the first scoring run to write them. As with the other runner, the evidence is the scored record, and the fills are simulated at a flat cost. What it shows is whether 100 coins can be run hour by hour without fault.
+
+Firm-wide trial count goes to 142. Code: `apex/hl_plus.py`. Section 18's bar and dates, and every book capped at 5 % a coin.
+
+- **Cluster 142: `hl_trend100`.** Trend carries most of what `full_stack_max` adds. This is the same rule on the 100-coin list with a $1M floor. Must beat the trend rule on the 50-coin list.
+- **Cluster 143: `carry_agree`.** Carry's largest losses are shorts that keep rising. This keeps only the legs the coin's own trend supports: short a falling coin, long a rising one. Fewer legs and the two sides need not balance, so it can carry market exposure. Must beat `carry_cap`.
+- **Cluster 144: `carry_seasoned`.** Only coins with 90 days of prices here, since new listings are where violent moves are most common. Must beat `carry_cap`.

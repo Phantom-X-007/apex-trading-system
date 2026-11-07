@@ -370,7 +370,18 @@ def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Ser
             c = 0.5 * j["c"] + 0.5 * j["h"]
             c.to_frame("net").to_parquet(state / "pm_core_c_daily.parquet")
             out["pm_core_c"] = verdict_core(c)
+            save_targets(state / "stack_c_targets.json", capped_targets(w, raw, hype, scale_fallback=WIDE_SCALE))
     return out
+
+
+def capped_targets(w: pd.DataFrame, raw: pd.Series, hype: pd.DataFrame, scale_fallback: float = WIDE_SCALE) -> dict:
+    """What full_stack_c's runner should hold. Sized for the coming day, capped per coin, and halved because stack_exec doubles the file as it does hl_core's."""
+    next_day = raw.index[-1] + pd.Timedelta(days=1) if len(raw) else MULTI_START
+    scale = float(sleeve_scale(pd.concat([raw, pd.Series([0.0], index=[next_day])]), MULTI_START, scale_fallback).iloc[-1])
+    latest = (w.iloc[-1] * scale).clip(-COIN_CAP, COIN_CAP)
+    f = hype.attrs.get("funding")
+    on = bool(carry_positions(f, hype.index).iloc[-1]) if f is not None and len(hype.index) else False
+    return core_targets(latest, 1.0, on, str(w.index[-1].date()))
 
 
 def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] = None) -> dict:

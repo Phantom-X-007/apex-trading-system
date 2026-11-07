@@ -5,6 +5,7 @@ python -m apex.hl_plus run --open-holdout NAME opens the locked period, once, fo
 python -m apex.hl_plus pm_btc                  cluster 137
 python -m apex.hl_plus stack_max               cluster 138
 python -m apex.hl_plus cap                     cluster 141
+python -m apex.hl_plus more [--open-holdout NAME]    clusters 142 to 144
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from .portfolio import vol_target
 OPENED = Path("reports/hl_plus_holdouts_opened.txt")
 TOP = 100
 COIN_CAP, CAP_GIVE = 0.05, 0.2
+SEASON_DAYS = 90
 PM_BTC_SPLIT, PM_BTC_END = "2025-12-31", "2026-09-30"
 PM_BTC_DEV, PM_BTC_HOLD, PM_BTC_RISE = 0.08, 0.06, 1.0
 
@@ -184,6 +186,79 @@ def run_cap() -> bool:
     return ok
 
 
+def trend_z(P: pd.DataFrame) -> pd.DataFrame:
+    """The trend rule's score: 20, 60 and 120-day returns, each in units of its own expected size."""
+    dvol = np.log(P).diff().rolling(30, min_periods=10).std()
+    return sum(((np.log(P) - np.log(P.shift(n))) / (dvol * np.sqrt(n))).clip(-3, 3) for n in (20, 60, 120)) / 3
+
+
+def trend_target(P: pd.DataFrame, V: pd.DataFrame, top: int = TOP, floor: float = 1e6, delay: int = 0) -> pd.DataFrame:
+    """Cluster 142. Each coin long or short by the sign of its own trend, rebuilt daily, on the wider list."""
+    z = trend_z(P)
+    dvol = np.log(P).diff().rolling(30, min_periods=10).std()
+    w = (np.sign(z) / dvol).where(universe(V, top, floor)[0] & z.notna(), 0.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * RISK_UNIT
+    return w.shift(delay).fillna(0.0).where(P.shift(-1).notna(), 0.0)
+
+
+def agree_weights(sig: pd.DataFrame, D: Dict[str, pd.DataFrame], delay: int = 0, top: int = TOP) -> pd.DataFrame:
+    """Cluster 143. carry_wide's sides, kept only where the coin's own trend agrees: a short on a falling coin, a long on a rising one. All seven weekdays."""
+    P, V = D["P"], D["V"]
+    dvol = np.log(P).diff().rolling(30, min_periods=10).std()
+    side = balanced(sig.where(universe(V, top)[0]))
+    z = trend_z(P)
+    keep = ((side > 0) & (z > 0)) | ((side < 0) & (z < 0))
+    w = (side.where(keep, 0.0) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * RISK_UNIT
+    out = sum(w.where(pd.Series(w.index.dayofweek == day, index=w.index), np.nan).ffill().fillna(0.0) for day in range(7)) / 7
+    return out.shift(delay).fillna(0.0).where(P.shift(-1).notna(), 0.0)
+
+
+def seasoned(sig: pd.DataFrame, P: pd.DataFrame, days: int = SEASON_DAYS) -> pd.DataFrame:
+    """Cluster 144. A coin enters the book after this many days with a price here."""
+    return sig.where(P.notna().cumsum() >= days)
+
+
+def capped_book(w: pd.DataFrame, D: Dict[str, pd.DataFrame], cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
+    """Sized by the book's own trailing volatility, then no coin past the cap, as in cluster 141."""
+    from .hl_hold import vol_scale
+    raw = hl_net(w, D)[0]
+    return hl_net(capped(w, vol_scale(raw)), D, cost_mult)
+
+
+def run_more(open_holdout: Optional[str] = None) -> None:
+    from .fund.hl_shadow import trend_weights
+    D = extended_panel(HL_HOLD[1])
+    P, V, cols = D["P"], D["V"], list(D["P"].columns)
+    sig = -binance_funding(cols, P.index).rolling(7, min_periods=5).sum().reindex(columns=cols)
+
+    def noise(g):
+        return capped_book(hl_weights(pd.DataFrame(g.standard_normal(P.shape), index=P.index, columns=P.columns).where(P.notna()), D, top=TOP), D)[0]
+
+    base = capped_book(hl_weights(sig, D, top=TOP), D)[0]
+    trend50 = capped_book(trend_weights(P, V), D)[0]
+    out = [
+        (Sleeve("hl_trend100", lambda d, c: capped_book(trend_target(P, V, delay=d), D, c), noise, HL_DEV, HL_HOLD, 365, False, 142), trend50, "trend on 50 coins"),
+        (Sleeve("carry_agree", lambda d, c: capped_book(agree_weights(sig, D, d), D, c), noise, HL_DEV, HL_HOLD, 365, False, 143), base, "carry_cap"),
+        (Sleeve("carry_seasoned", lambda d, c: capped_book(hl_weights(seasoned(sig, P), D, d, top=TOP), D, c), noise, HL_DEV, HL_HOLD, 365, False, 144), base, "carry_cap"),
+    ]
+    for s, ref, label in out:
+        if open_holdout and s.name != open_holdout:
+            continue
+        ok = s.judge()
+        a, b = s.dev
+        mine, other = sharpe(s.book(0, 1.0)[0][a:b], 365), sharpe(ref[a:b], 365)
+        ok = ok and mine > other
+        print(f"{'':26s} must beat {label} on the same dates: {mine:.2f} against {other:.2f}. {'Beats it' if mine > other else 'FAILS on this, so its holdout stays locked'}", flush=True)
+        if open_holdout:
+            if not ok:
+                raise SystemExit(f"{s.name} did not pass development, so its holdout stays locked")
+            _note_opened(s.name)
+            s.open_holdout()
+            a, b = s.hold
+            print(f"{'':26s} {label} on the same dates: {sharpe(ref[a:b], 365):.2f}", flush=True)
+
+
 def _note_opened(name: str) -> None:
     OPENED.parent.mkdir(parents=True, exist_ok=True)
     if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
@@ -242,7 +317,7 @@ def run(open_holdout: Optional[str] = None, only=()) -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("cmd", choices=["run", "pm_btc", "stack_max", "cap"])
+    a.add_argument("cmd", choices=["run", "pm_btc", "stack_max", "cap", "more"])
     a.add_argument("--open-holdout")
     a.add_argument("--only", nargs="*", default=())
     v = a.parse_args()
@@ -252,5 +327,7 @@ if __name__ == "__main__":
         run_stack_max()
     elif v.cmd == "cap":
         run_cap()
+    elif v.cmd == "more":
+        run_more(v.open_holdout)
     else:
         run(v.open_holdout, v.only)

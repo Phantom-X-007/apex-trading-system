@@ -481,3 +481,57 @@ def test_score_stagger_caps_each_coin_after_the_scale(tmp_path, monkeypatch):
     assert capped["B"].iloc[0] == pytest.approx(-0.001 * hs.WIDE_SCALE)
     c = pd.read_parquet(tmp_path / "pm_core_c_daily.parquet")["net"]
     assert c.iloc[0] == pytest.approx(0.5 * 0.001 + 0.5 * 0.002)    # the positions already carry the scale, so it is not applied twice
+
+
+def test_capped_targets_size_for_the_coming_day_and_stack_exec_gets_the_cap():
+    from apex.fund import hl_shadow as hs
+    from apex.live import stack_exec as se
+    days = pd.date_range(hs.MULTI_START, periods=5)
+    w = pd.DataFrame({"A": 0.03, "B": -0.001, "C": 0.0}, index=days)
+    t = hs.capped_targets(w, pd.Series(0.0, index=days), pd.DataFrame(index=days))
+    assert t["as_of"] == str(days[-1].date())
+    assert t["binance_sleeve_perps"]["A"] == pytest.approx(hs.COIN_CAP * 0.5)
+    assert t["binance_sleeve_perps"]["B"] == pytest.approx(-0.001 * hs.WIDE_SCALE * 0.5)
+    assert "C" not in t["binance_sleeve_perps"]
+    assert t["hype_sleeve"]["spot_HYPE"] == 0
+    held = se.stack_targets(t, {})["binance_sleeve_perps"]
+    assert held["A"] == pytest.approx(hs.COIN_CAP) and held["B"] == pytest.approx(-0.001 * hs.WIDE_SCALE)
+
+
+def test_capped_targets_follow_the_hype_rule(monkeypatch):
+    from apex.fund import hl_shadow as hs
+    days = pd.date_range(hs.MULTI_START, periods=5)
+    h = pd.DataFrame(index=days)
+    h.attrs["funding"] = pd.Series([0.1], index=days[:1])
+    monkeypatch.setattr(hs, "carry_positions", lambda f, idx: pd.Series(1.0, index=idx))
+    t = hs.capped_targets(pd.DataFrame({"A": 0.001}, index=days), pd.Series(0.0, index=days), h)
+    assert t["hype_sleeve"]["spot_HYPE"] > 0
+
+
+def test_score_stagger_writes_the_runners_file(tmp_path, monkeypatch):
+    from apex import hl_pm
+    from apex.fund import hl_shadow as hs
+    days = pd.date_range(hs.MULTI_START, periods=5)
+    w = pd.DataFrame({"A": 0.03}, index=days)
+    monkeypatch.setattr(hs, "carry_weights", lambda *a, **k: w)
+    monkeypatch.setattr(hs, "carry_score", lambda x, P, V, F, start: pd.DataFrame({"net": 0.001}, index=days))
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=days), 0))
+    hs.score_stagger({"signal": None, "P": None, "V": None, "F": None}, pd.DataFrame(index=days), pd.Series(dtype=float), tmp_path)
+    t = __import__("json").loads((tmp_path / "stack_c_targets.json").read_text(encoding="utf-8"))
+    assert t["binance_sleeve_perps"]["A"] == pytest.approx(hs.COIN_CAP * 0.5)
+
+
+def test_hourly_capped_uses_its_own_state_and_targets(monkeypatch):
+    from apex.live import stack_exec as se
+    seen = {}
+
+    def run(**k):
+        seen.update(k)
+        return {"status": "watched"}
+
+    monkeypatch.setattr(se, "run", run)
+    se.hourly(capped=True)
+    assert seen["state"] == se.STATE_C and seen["targets_path"] == se.TARGETS_C
+    seen.clear()
+    se.hourly()
+    assert "state" not in seen
