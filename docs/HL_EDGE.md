@@ -1959,3 +1959,18 @@ No test here has asked how much coins move together, as opposed to which coin mo
 **Why it may fail, stated now.** Timing BTC and ETH has a poor record here: `basis_low`, `tff_managers` and `stable_flow` all failed their controls. Coins tend to move together in falls, so the share may only restate recent price, and it is reported against a 30-day trend rule on the same coins. A survivor explained by that does not count as new. Sampling error in 50 correlations from 30 days is large, so the share is noisy. Few independent spells fit in under three years of development. It carries market risk, unlike the rest of the book.
 
 Gates and the holdout rule are unchanged. If it fails, the opposite is not tried, and neither is another window, coin list, threshold or asset, nor the share used to size another book. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend` and beat that base on Sharpe and return on both date ranges, or it stays out.
+
+
+### Cluster 209 result: `absorb_low` fails development, and its holdout stays locked
+
+| Book | Development Sharpe | Return a year, vol, DD | One day late | Double cost | Control mean, sd, best | DSR | Result |
+|---|---|---|---|---|---|---|---|
+| `absorb_low` | 0.81 (2022 -1.10, 2023 1.47, 2024 1.06) | 26.7 %, 38.6 %, 33.2 % | 1.23 | 0.79 | 0.36, 0.38, 1.04 | 0.15 | fails: under control + 2 sd, 1.12 |
+
+Against a plain rule, long the same coins when their mean 30-day return is above zero, as the registration asked: that rule makes 0.78 on development, about the same as this. The two agree on 60 % of days and their returns correlate 0.70. Those were only diagnostics, and the rule is not a candidate.
+
+The late figure of 1.23 is above the on-time 0.81. With 14 spells, that swing is what few independent spells look like, and it is not taken as a sign the rule is better a day late. No variant is tried.
+
+### Sources read and not registered, 2026-11-07
+
+Snapshot governance votes, with no trial used. A hand-written map of DAOs to listed coins gave 34 coins and 11,595 closed proposals. A title search for votes that change supply found 171, a sample of which was largely noise such as lending supply caps and joke votes, with about 16 in the holdout years before any cleaning. That is too few, on counts alone, with no price read.
