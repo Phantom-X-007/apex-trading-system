@@ -1,0 +1,384 @@
+"""The forward ledger: each hour, what two registered books hold in units, and what that was set from, written down and time-stamped by outsiders before it earns.
+
+python -m apex.fund.ledger           one hour's line, then its time-stamps (the hourly tick runs this)
+python -m apex.fund.ledger board     each book against the band its backtest promised, from the checked ledger only
+python apex/fund/ledger_verify.py state/ledger --online     the check anyone can run, with nothing else from APEX
+
+Why: the scored records in hl_shadow are rebuilt from cached prices on each run, so a past day can rest on a position rebuilt today (the outside audit of
+2026-11-07, section 4). Here nothing is rebuilt. Each line closes the interval before it at Hyperliquid's mid prices, with
+modelled funding and borrow (the venue's published hourly rates on the units held, each settlement priced at the close of its own hour's public
+candle, as the oracle price it really uses has no public history; the venue's USDC rate on modelled margin), then sets the next interval's
+units, walked through the order books read at that moment. Each line names the hash of the one before, and its own hash is
+time-stamped by DigiCert and Sectigo (RFC 3161, seconds after it is written) and by OpenTimestamps calendars (into Bitcoin, hours later). Once a
+line is stamped, nobody, its owner included, can change it, or any line before it, without the check failing.
+
+Books: hl_core, registered 2026-11-05, and full_stack_b, the stack fixed before its holdout was opened (docs/HL_EDGE.md section 25). Paper only:
+no orders, no keys, no account. Reads the targets the scoring writes and changes nothing about how they are made.
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import pandas as pd
+
+from . import ledger_verify as lv
+
+ROOT = Path("state/ledger")
+SHADOW = Path("state/fund/hl_shadow")
+FADE_LEGS = Path("state/hl_core_exec/stack/fade_legs.json")       # the full_stack runner's weekend legs, fixed at entry
+INFO = "https://api.hyperliquid.xyz/info"
+MIN_GAP_MIN = 30                       # a second run inside the same hour adds nothing
+PAUSE_S = 1.1                          # funding history and candles weigh 20 each of the 1200 a minute the venue allows
+TSA = {"digicert": "http://timestamp.digicert.com", "sectigo": "http://timestamp.sectigo.com"}
+CALENDARS = {"alice": "https://a.pool.opentimestamps.org", "bob": "https://b.pool.opentimestamps.org",
+             "finney": "https://a.pool.eternitywall.com", "catallaxy": "https://ots.btc.catallaxy.com"}
+H_MS = 3600_000
+UPGRADE_AFTER_H = 3                    # Bitcoin takes a few blocks; asking sooner only gets "pending"
+UPGRADES_PER_RUN = 24
+INPUT_DIRS = (Path("data/unlocks"),)   # the schedules the unlock books read: kept as they were on each day, which nothing else does
+CODE = ("apex/fund/hl_shadow.py", "apex/fund/xyz_shadow.py", "apex/live/stack_exec.py", "apex/live/hl_core_exec.py", "apex/hl_xyz.py", "apex/hl_supply.py",
+        "apex/hl_size.py", "apex/hl_pm.py", "apex/hl_edge.py", "apex/hl_search2.py", "apex/hl_onchain.py", "apex/portfolio.py", "apex/data/unlocks.py",
+        "apex/fund/ledger.py", "apex/fund/ledger_verify.py")
+
+# Fixed in the first line and stamped with it. Bands are each backtest's own return and volatility, on dates already seen
+REGISTRY = {
+    "equity": 10_000.0,
+    "band": 0.003,                     # hl_core_exec.BAND: no trade for a target that moves less than this share of equity
+    "perp_leverage": 5.0,              # stack_exec.PERP_LEV: margin each perp ties up, for what is borrowed when cash runs out
+    "fees_bp": {"perp": 4.5, "spot": 7.0, "builder": 9.0, "builder_growth": 0.9},          # hl_edge and hl_xyz taker fees
+    "flat_slip_bp": {"perp": 6.0, "spot": 2.0},          # only where a book could not be read: hl_edge's small-coin slippage
+    "modelled": {"funding": "the venue's published rate on the units held, each settlement priced at the close of the public 1h candle ending at it; "
+                            "the oracle price it really uses has no public history. Where no candle exists, the line's mid, marked mid",
+                 "borrow": "the venue's USDC borrow rate at the previous line, on cash short of spot plus each perp's value over perp_leverage"},
+    "spot_pairs": {},                  # filled at registration: the venue's name for each spot market
+    "books": {
+        "hl_core": {"kind": "core", "targets": str(SHADOW / "hl_core_targets.json"), "registered": "2026-11-05",
+                    "band": {"annual": 0.129, "vol": 0.052, "source": "docs/HL_EDGE.md, clusters 51 to 53: 12.9 % CAGR, 5.2 % vol, 2024-12 to 2026-09"},
+                    "rule": {"weeks": 12, "min_ann": 0.04, "max_dd": 0.10, "worst_day": -0.03,
+                             "text": "12 weeks, at least 4 % a year, drawdown under 10 %, no day under -3 %"},
+                    "audit_range": [0.03, 0.08]},
+        "full_stack_b": {"kind": "stack", "targets": str(SHADOW / "stack_b_targets.json"), "fade": str(FADE_LEGS), "registered": "2026-11-07",
+                         "band": {"annual": 0.912, "vol": 0.165, "source": "docs/HL_EDGE.md section 25: 91.2 % a year over ten months, no impact. Volatility from the "
+                                  "netted stack's Sharpe of 4.13 at 97.4 % (cluster 160), the nearest one published"},
+                         "rule": {"weeks": 26, "min_sharpe": 0.5, "max_dd": 0.25, "text": "26 weeks, a gain with Sharpe above 0.5, drawdown under 25 %"},
+                         "audit_range": [0.05, 0.25]},
+    },
+}
+
+
+def post(body: dict, pause: float = PAUSE_S):
+    from ..hl_data import post as hl_post
+    return hl_post(body, pause=pause)
+
+
+def sha_file(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def code_hash(root: Path = Path(".")) -> Dict[str, str]:
+    return {c: sha_file(root / c) for c in CODE if (root / c).exists()}
+
+
+def archive(dirs, folder: Path) -> Dict[str, str]:
+    """Each input folder as one hash. A folder not seen before is kept, gzipped and named by its hash, so its content on that day can be shown later."""
+    out = {}
+    for d in dirs:
+        d = Path(d)
+        if not d.exists():
+            continue
+        files = {str(f.relative_to(d)).replace("\\", "/"): sha_file(f) for f in sorted(d.rglob("*")) if f.is_file()}
+        manifest = lv.dumps(files)
+        h = hashlib.sha256(manifest).hexdigest()
+        blobs = Path(folder) / "inputs"
+        if not (blobs / f"{h}.json.gz").exists():
+            blobs.mkdir(parents=True, exist_ok=True)
+            for name, fh in files.items():
+                b = blobs / f"{fh}.gz"
+                if not b.exists():
+                    b.write_bytes(gzip.compress((d / name).read_bytes()))
+            (blobs / f"{h}.json.gz").write_bytes(gzip.compress(manifest))
+        out[str(d).replace("\\", "/")] = h
+    return out
+
+
+def fade_now(path: Path, now: pd.Timestamp) -> Dict[str, float]:
+    """The weekend legs, while they are held: the runner fixes them at entry and drops a leg only on a funding emergency."""
+    from ..live.stack_exec import weekend_of
+    s, _, hold = weekend_of(now)
+    p = Path(path)
+    if not hold or not p.exists():
+        return {}
+    saved = json.loads(p.read_text(encoding="utf-8"))
+    return {c: float(w) for c, w in saved.get("targets", {}).items()} if saved.get("sunday") == str(s.date()) else {}
+
+
+def read_targets(spec: dict, now: pd.Timestamp) -> dict:
+    p = Path(spec["targets"])
+    if not p.exists():
+        return {"file": spec["targets"], "body": None}
+    raw = p.read_bytes()
+    out = {"file": spec["targets"], "sha": hashlib.sha256(raw).hexdigest(), "body": json.loads(raw)}
+    if spec.get("fade"):
+        out["fade"] = fade_now(Path(spec["fade"]), now)
+    return out
+
+
+def last_line(folder: Path) -> Optional[bytes]:
+    """The newest whole line. A line cut off by a crash was never stamped, so it is moved aside, kept, and named in the next line."""
+    p = Path(folder) / "ledger.jsonl"
+    if not p.exists() or not p.stat().st_size:
+        return None
+    raw = p.read_bytes()
+    if not raw.endswith(b"\n"):
+        cut = raw.rfind(b"\n") + 1
+        torn = Path(folder) / "torn"
+        torn.mkdir(exist_ok=True)
+        (torn / f"{hashlib.sha256(raw[cut:]).hexdigest()}.bin").write_bytes(raw[cut:])
+        with open(p, "r+b") as f:
+            f.truncate(cut)
+        raw = raw[:cut]
+    lines = [x for x in raw.split(b"\n") if x]
+    return lines[-1] if lines else None
+
+
+def append(folder: Path, entry: dict) -> bytes:
+    raw = lv.dumps(entry)
+    with open(Path(folder) / "ledger.jsonl", "ab") as f:
+        f.write(raw + b"\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return raw
+
+
+# ------------------------------------------------------------------------------------------------ outside time-stamps
+def tsa_request(digest: bytes, nonce: bytes) -> bytes:
+    """An RFC 3161 request for a sha256 digest, asking for the signer's certificate."""
+    def der(tag: int, body: bytes) -> bytes:
+        n = len(body)
+        return bytes([tag]) + (bytes([n]) if n < 128 else bytes([0x81, n])) + body
+    alg = der(0x30, der(0x06, bytes.fromhex("608648016503040201")) + b"\x05\x00")
+    return der(0x30, der(0x02, b"\x01") + der(0x30, alg + der(0x04, digest)) + der(0x02, b"\x01" + nonce) + b"\x01\x01\xff")
+
+
+def _send(url: str, data: Optional[bytes], headers: dict, timeout: float = 20) -> bytes:
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": "apex-ledger", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def stamp(folder: Path, seq: int, h: str, send: Callable = _send) -> Dict[str, str]:
+    """Every service, each on its own: one being down still leaves the others."""
+    root = Path(folder) / "anchors"
+    root.mkdir(parents=True, exist_ok=True)
+    digest, out = bytes.fromhex(h), {}
+    for name, url in TSA.items():
+        try:
+            token = send(url, tsa_request(digest, os.urandom(8)), {"Content-Type": "application/timestamp-query"})
+            if lv.tsa_time(token, digest) is None:
+                raise ValueError("not granted for this digest")
+            (root / f"{seq:06d}.{name}.tsr").write_bytes(token)
+            out[name] = "ok"
+        except (OSError, ValueError, IndexError) as e:
+            out[name] = f"failed: {type(e).__name__}"
+    for name, url in CALENDARS.items():
+        try:
+            reply = send(url + "/digest", digest, {"Accept": "application/vnd.opentimestamps.v1"})
+            proof = lv.ots_proof(digest, reply)
+            lv.ots_attestations(proof, digest)                 # it must parse before it is kept
+            (root / f"{seq:06d}.{name}.ots").write_bytes(proof)
+            out[name] = "ok"
+        except (OSError, ValueError, IndexError) as e:
+            out[name] = f"failed: {type(e).__name__}"
+    return out
+
+
+def upgrade(folder: Path, hashes: Dict[int, str], now_s: float, send: Callable = _send, limit: int = UPGRADES_PER_RUN) -> int:
+    """Swaps a calendar's promise for its Bitcoin proof once the block exists. The proof grows; what it proves does not change."""
+    done = 0
+    for f in sorted((Path(folder) / "anchors").glob("*.ots")):
+        if done >= limit:
+            break
+        seq = int(f.name.split(".")[0])
+        if seq not in hashes or now_s - f.stat().st_mtime < UPGRADE_AFTER_H * 3600:
+            continue
+        proof, digest = f.read_bytes(), bytes.fromhex(hashes[seq])
+        atts = lv.ots_attestations(proof, digest)
+        waiting = [a for a in atts if a["kind"] == lv.OTS_PENDING]
+        if not waiting or any(a["kind"] == lv.OTS_BITCOIN for a in atts):
+            continue
+        a = waiting[0]
+        uri = a["payload"][lv._varuint(a["payload"], 0)[1]:].decode()
+        try:
+            more = send(f"{uri.rstrip('/')}/timestamp/{a['msg'].hex()}", None, {"Accept": "application/vnd.opentimestamps.v1"})
+        except OSError:                                        # 404 while still pending, or the calendar is down: try again later
+            os.utime(f)
+            continue
+        new = proof[:a["start"]] + more + proof[a["end"]:]
+        if proof[a["start"] - 1:a["start"]] == b"\xff" or not any(x["kind"] == lv.OTS_BITCOIN for x in lv.ots_attestations(new, digest)):
+            continue                                           # only a promise that ends its branch is replaced, and only by a Bitcoin proof
+        tmp = f.with_suffix(".tmp")
+        tmp.write_bytes(new)
+        tmp.replace(f)
+        done += 1
+    return done
+
+
+# ------------------------------------------------------------------------------------------------ one hour
+def spot_pairs(fetch: Callable) -> Dict[str, str]:
+    from .hl_shadow import spot_markets
+    return {lv.SPOT_PREFIX + "HYPE": spot_markets(fetch)["HYPE"]}
+
+
+def gather(prev_entry: dict, reg: dict, targets: Dict[str, dict], now: pd.Timestamp, fetch: Callable, books: Dict[str, dict]) -> dict:
+    """What this hour's line is computed from, read from the public API once and written down whole."""
+    names = reg["spot_pairs"]
+    fr = {b: lv.fractions(reg["books"][b]["kind"], t.get("body"), t.get("fade")) if t.get("body") is not None else dict(books[b]["applied"]) for b, t in targets.items()}
+    held = {c for b in books.values() for c in b["units"]}
+    trading = {c for b, t in fr.items() for c in lv.to_trade(t, books[b]["applied"], reg["band"])}
+    wanted = held | trading
+    mids = {k: v for k, v in fetch({"type": "allMids"}).items()}
+    if any(lv.is_builder(c) for c in wanted):
+        mids.update(fetch({"type": "allMids", "dex": "xyz"}))
+    inp: dict = {"mids": {c: str(mids[names.get(c, c)]) for c in sorted(wanted) if names.get(c, c) in mids}}
+    t0 = int(lv.ts(prev_entry["t"]) * 1000)
+    t1 = int(now.timestamp() * 1000)
+    inp["funding"] = {}
+    for c in sorted(c for c in held if not c.startswith(lv.SPOT_PREFIX)):
+        rows = [r for r in fetch({"type": "fundingHistory", "coin": c, "startTime": t0 + 1, "endTime": t1}) or [] if t0 < int(r["time"]) <= t1]
+        close = {}
+        if rows:
+            try:                                               # the close of the hour ending at each settlement, which anyone can fetch again
+                bars = fetch({"type": "candleSnapshot", "req": {"coin": c, "interval": "1h", "startTime": int(rows[0]["time"]) - H_MS, "endTime": int(rows[-1]["time"])}}) or []
+                close = {int(b["t"]) + H_MS: str(b["c"]) for b in bars}
+            except (OSError, ValueError, KeyError, RuntimeError):
+                close = {}
+        end = inp["mids"].get(c)
+        hour = {int(r["time"]): int(r["time"]) // H_MS * H_MS for r in rows}       # settlements land a few ms past the hour
+        inp["funding"][c] = [[int(r["time"]), str(r["fundingRate"]), close[hour[int(r["time"])]], "candle"] if hour[int(r["time"])] in close else
+                             [int(r["time"]), str(r["fundingRate"]), end, "mid"] for r in rows if hour[int(r["time"])] in close or end is not None]
+    inp["borrow_apr"] = float(fetch({"type": "borrowLendReserveState", "token": 0})["borrowYearlyRate"])
+    inp["l2"] = {}
+    for c in sorted(trading):
+        book = fetch({"type": "l2Book", "coin": names.get(c, c)})
+        if book and book.get("levels"):
+            inp["l2"][c] = [[[str(x["px"]), str(x["sz"])] for x in side] for side in book["levels"]]
+    builders = sorted(c for c in trading if lv.is_builder(c))
+    if builders:
+        meta, _ = fetch({"type": "metaAndAssetCtxs", "dex": "xyz"})
+        inp["growth"] = {u["name"]: u.get("growthMode") == "enabled" for u in meta["universe"] if u["name"] in builders}
+    inp["targets"] = targets
+    return inp
+
+
+def due(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> bool:
+    last = last_line(folder)
+    if last is None:
+        return True
+    now = now or pd.Timestamp.now(tz="UTC")
+    return (now - pd.Timestamp(json.loads(last)["t"])) >= pd.Timedelta(minutes=MIN_GAP_MIN)
+
+
+def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable = post, send: Callable = _send) -> dict:
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    now = pd.Timestamp.now(tz="UTC") if now is None else (now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC"))
+    now = now.floor("s")
+    iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    torn_before = set((folder / "torn").glob("*.bin")) if (folder / "torn").exists() else set()
+    last = last_line(folder)
+    torn = sorted(p.stem for p in (set((folder / "torn").glob("*.bin")) - torn_before)) if (folder / "torn").exists() else []
+    if last is None:
+        reg = json.loads(json.dumps(REGISTRY))
+        reg["spot_pairs"] = spot_pairs(fetch)
+        raw = append(folder, {"seq": 0, "t": iso, "prev": lv.FIRST_PREV, "kind": "genesis", "registry": reg, "code": code_hash()})
+        return {"seq": 0, "status": "registered", "anchors": stamp(folder, 0, lv.line_hash(raw), send)}
+    if not due(folder, now):
+        return {"status": "not_due"}
+    r = lv.replay(folder)
+    if r["problems"]:                                          # never build on a record that does not check: someone must look
+        return {"status": "refused", "problems": r["problems"][:5]}
+    reg, prev = r["registry"], r["entries"][-1]
+    books = {b: (p[-1][2] if p[-1][2] is not None else lv.start_book(reg)) for b, p in r["paths"].items()}
+    targets = {b: read_targets(spec, now.tz_localize(None)) for b, spec in reg["books"].items()}
+    inp = gather(prev, reg, targets, now, fetch, books)
+    inp["inputs"] = archive(INPUT_DIRS, folder)
+    apr0 = float(prev.get("inputs", {}).get("borrow_apr", 0.0))
+    out_books = {}
+    for b, spec in reg["books"].items():
+        t = targets[b]
+        fr = lv.fractions(spec["kind"], t.get("body"), t.get("fade")) if t.get("body") is not None else dict(books[b]["applied"])
+        s = lv.step(books[b], prev["t"], iso, inp, fr, reg, apr0)
+        out_books[b] = {**{k: v for k, v in s.items() if k != "marks"}, "fracs": fr}
+    entry = {"seq": prev["seq"] + 1, "t": iso, "prev": r["hashes"][-1], "kind": "hour", "code": code_hash(), "inputs": inp, "books": out_books}
+    if torn:
+        entry["torn"] = torn
+    raw = append(folder, entry)
+    seq = entry["seq"]
+    anchors = stamp(folder, seq, lv.line_hash(raw), send)
+    hashes = dict(enumerate(r["hashes"]))
+    hashes[seq] = lv.line_hash(raw)
+    try:
+        upgraded = upgrade(folder, hashes, now.timestamp(), send)
+    except (OSError, ValueError, IndexError) as e:             # a late proof is fetched next hour; it must not cost this line
+        upgraded = f"failed: {type(e).__name__}"
+    return {"seq": seq, "status": "written", "equity": {b: round(x["equity"], 2) for b, x in out_books.items()}, "anchors": anchors, "upgraded": upgraded}
+
+
+# ------------------------------------------------------------------------------------------------ views
+def board_lines(folder: Path = ROOT, shadow: Path = SHADOW) -> List[str]:
+    """The checked ledger's scoreboard, with each book's own scored record over the same days beside it: the two should agree, give or take costs."""
+    if not (Path(folder) / "ledger.jsonl").exists():
+        return ["Ledger: not started"]
+    r = lv.replay(Path(folder))
+    a = lv.anchors(Path(folder), r["hashes"])
+    r["problems"] = r["problems"] + lv.check_inputs(Path(folder), r["entries"])
+    ok = not (r["problems"] or a["problems"] or lv.coverage_problems(a))
+    lines = ["Forward ledger (units, real mids, modelled funding and borrow, verified outside time-stamps): " + ("verifies offline; ledger_verify --online checks it against the venue" if ok else "DOES NOT VERIFY, run ledger_verify")]
+    lines += lv.board(r, a)
+    for b, path in r["paths"].items():
+        p = Path(shadow) / f"{b}_daily.parquet"
+        if len(path) < 2 or not p.exists():
+            continue
+        rec = pd.read_parquet(p)["net"]
+        rec = rec[rec.index >= pd.Timestamp(path[0][0][:10])]
+        if len(rec):
+            lines.append(f"  {b}'s scored record over the same days: {float((1 + rec).prod() - 1):+.2%}")
+    return lines
+
+
+def health(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> List[str]:
+    """Problems for hl_status: a ledger that stopped, does not check, or lost its outside time-stamps cannot vouch for those hours later."""
+    p = Path(folder) / "ledger.jsonl"
+    if not p.exists():
+        return []
+    now = now or pd.Timestamp.now(tz="UTC")
+    last = last_line(folder)
+    if last is None:
+        return []
+    e = json.loads(last)
+    out = []
+    age = (now - pd.Timestamp(e["t"])) / pd.Timedelta(hours=1)
+    if age > 2:
+        out.append(f"the forward ledger has not written for {age:.0f} hours. Those hours cannot be recorded afterwards")
+    bad = lv.replay(Path(folder))["problems"]
+    if bad:
+        out.append(f"the forward ledger does not check, so it has stopped adding lines: {bad[0]}")
+    if not list((Path(folder) / "anchors").glob(f"{e['seq']:06d}.*.tsr")):
+        out.append("the forward ledger's newest line has no outside time-stamp: check the server reaches timestamp.digicert.com")
+    return out
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["board"]:
+        print("\n".join(board_lines()))
+    elif sys.argv[1:2] == ["verify"]:
+        sys.exit(lv.main(sys.argv[2:] or [str(ROOT)]))
+    else:
+        print(json.dumps(run(), indent=1, default=str))

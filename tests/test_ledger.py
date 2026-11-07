@@ -1,0 +1,522 @@
+"""The forward ledger: the accounting, the chain, the outside time-stamps, and that a rewritten history fails however carefully it is redone."""
+import ast
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from apex.fund import ledger as L
+from apex.fund import ledger_verify as lv
+
+T0 = pd.Timestamp("2026-11-08 10:06:30", tz="UTC")
+H = 3600_000
+
+
+def der(tag, body):
+    n = len(body)
+    return bytes([tag]) + (bytes([n]) if n < 128 else bytes([0x81, n])) + body
+
+
+def token(digest: bytes, when: pd.Timestamp) -> bytes:
+    """A granted RFC 3161 reply in the shape the services send, unsigned: the tests stub the signature check, which openssl does for real."""
+    alg = der(0x30, der(0x06, bytes.fromhex("608648016503040201")) + b"\x05\x00")
+    tst = der(0x30, der(0x02, b"\x01") + der(0x30, alg + der(0x04, digest)) + der(0x02, b"\x07") + der(0x18, when.strftime("%Y%m%d%H%M%SZ").encode()))
+    return der(0x30, der(0x30, der(0x02, b"\x00")) + tst)
+
+
+class Outside:
+    """The time-stamp services and calendars, with a clock the test moves."""
+
+    def __init__(self):
+        self.clock, self.height, self.confirmed = T0, 900_000, False
+
+    def __call__(self, url, data, headers):
+        if url.endswith("/digest"):
+            uri = url[:-len("/digest")].encode()
+            p = lv.ots_varuint(len(uri)) + uri
+            return b"\xf0\x04abcd\x08\x00" + lv.OTS_PENDING + lv.ots_varuint(len(p)) + p
+        if "/timestamp/" in url:
+            if not self.confirmed:
+                raise OSError("404 Pending confirmation in Bitcoin blockchain")
+            hp = lv.ots_varuint(self.height)
+            return b"\x08\x00" + lv.OTS_BITCOIN + lv.ots_varuint(len(hp)) + hp
+        digest = data[data.find(b"\x04\x20") + 2:][:32]
+        return token(digest, self.clock)
+
+
+class Venue:
+    """Hyperliquid's public info API, as dicts. Prices move by hand; funding settles on the hour."""
+
+    def __init__(self):
+        self.mids = {"BTC": 100.0, "ETH": 50.0, "HYPE": 40.0, "@107": 40.0, "xyz:TSLA": 200.0}
+        self.rate = {"BTC": 1e-5, "ETH": -2e-5, "HYPE": 1.25e-5, "xyz:TSLA": 0.0}
+        self.asked = []
+        self.closes = {}                     # coin -> {hour start in ms: close}; otherwise the current mid
+
+    def __call__(self, body):
+        k = body["type"]
+        self.asked.append(k)
+        if k == "spotMetaAndAssetCtxs":
+            return [{"tokens": [{"index": 0, "name": "USDC"}, {"index": 150, "name": "HYPE"}], "universe": [{"name": "@107", "tokens": [150, 0]}]}, [{"coin": "@107", "dayNtlVlm": "5"}]]
+        if k == "allMids":
+            return {c: str(v) for c, v in self.mids.items() if (":" in c) == ("dex" in body)}
+        if k == "fundingHistory":
+            first = body["startTime"] // H * H
+            return [{"coin": body["coin"], "fundingRate": str(self.rate[body["coin"]]), "premium": "0", "time": t + 3} for t in range(first, body["endTime"] + 1, H)
+                    if body["startTime"] <= t + 3 <= body["endTime"]]       # as the venue does, a few ms past the hour       # as the venue does, a few ms past the hour
+        if k == "borrowLendReserveState":
+            return {"borrowYearlyRate": "0.08", "supplyYearlyRate": "0.04"}
+        if k == "l2Book":
+            m = self.mids[body["coin"]]
+            return {"levels": [[{"px": str(m - 0.01 * m * i - 0.001 * m), "sz": "1.0", "n": 1} for i in range(3)], [{"px": str(m + 0.01 * m * i + 0.001 * m), "sz": "1.0", "n": 1} for i in range(3)]]}
+        if k == "candleSnapshot":
+            q = body["req"]
+            first = q["startTime"] // H * H
+            out = []
+            for t in range(first, q["endTime"] + 1, H):
+                c = self.closes.get(q["coin"], {}).get(t, self.mids[q["coin"]])
+                out.append({"t": t, "T": t + H - 1, "s": q["coin"], "i": "1h", "o": str(c), "c": str(c), "h": str(c * 1.001), "l": str(c * 0.999), "v": "1", "n": 1})
+            return out
+        if k == "metaAndAssetCtxs":
+            return [{"universe": [{"name": "xyz:TSLA", "growthMode": "enabled"}]}, [{}]]
+        raise KeyError(k)
+
+
+def targets(folder: Path, perps=None, spot=1 / 3):
+    body = {"as_of": "2026-11-07", "capital": 0, "binance_sleeve_perps": perps if perps is not None else {"BTC": 0.2, "ETH": -0.1},
+            "hype_sleeve": {"spot_HYPE": spot, "perp_HYPE": -spot}, "note": "test"}
+    for f in ("hl_core_targets.json", "stack_b_targets.json"):
+        (folder / f).write_text(json.dumps(body), encoding="utf-8")
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    reg = json.loads(json.dumps(L.REGISTRY))
+    reg["books"]["hl_core"]["targets"] = str(shadow / "hl_core_targets.json")
+    reg["books"]["full_stack_b"]["targets"] = str(shadow / "stack_b_targets.json")
+    reg["books"]["full_stack_b"]["fade"] = str(tmp_path / "fade_legs.json")
+    monkeypatch.setattr(L, "REGISTRY", reg)
+    monkeypatch.setattr(L, "INPUT_DIRS", (tmp_path / "unlocks",))
+    monkeypatch.setattr(lv, "tsa_signed", lambda *a: True)     # these tests stand in for openssl's verdict; the tests at the end check what happens without it
+    targets(shadow)
+    return tmp_path / "ledger", shadow, Venue(), Outside()
+
+
+def tick(world, at: pd.Timestamp, lag_s: float = 5.0) -> dict:
+    folder, _, venue, outside = world
+    outside.clock = at + pd.Timedelta(seconds=lag_s)
+    return L.run(folder, now=at, fetch=venue, send=outside)
+
+
+def three_hours(world):
+    folder, shadow, venue, _ = world
+    assert tick(world, T0)["status"] == "registered"
+    assert tick(world, T0 + pd.Timedelta(hours=1))["status"] == "written"
+    venue.mids.update({"BTC": 110.0, "HYPE": 38.0, "@107": 38.0})
+    targets(shadow, {"BTC": 0.2, "ETH": -0.1, "SOL": 0.0})
+    tick(world, T0 + pd.Timedelta(hours=2))
+    tick(world, T0 + pd.Timedelta(hours=3))
+    return folder
+
+
+def test_fractions_follow_each_runner():
+    body = {"binance_sleeve_perps": {"BTC": 0.1, "HYPE": 0.05}, "hype_sleeve": {"spot_HYPE": 0.33333, "perp_HYPE": -0.33333}}
+    assert lv.fractions("core", body) == {"BTC": 0.1, "HYPE": pytest.approx(0.05 - 0.33333), "spot:HYPE": 0.33333}
+    stack = lv.fractions("stack", body, {"xyz:TSLA": -0.2})
+    assert stack == {"BTC": 0.2, "HYPE": pytest.approx(0.1 - 1.0), "spot:HYPE": 1.0, "xyz:TSLA": -0.2}     # stack_exec.stack_targets: carry doubled, one hedge unit, the fade on top
+    assert lv.fractions("stack", {**body, "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": 0.0}}) == {"BTC": 0.2, "HYPE": 0.1}
+
+
+def test_one_hour_by_hand():
+    reg = L.REGISTRY
+    prev = {"equity": 1000.0, "units": {"BTC": 2.0, "spot:HYPE": 10.0, "HYPE": -10.0}, "marks": {"BTC": 100.0, "spot:HYPE": 40.0, "HYPE": 40.0}, "applied": {"BTC": 0.2, "spot:HYPE": 0.4, "HYPE": -0.4}}
+    t0, t1 = "2026-11-08T10:06:30Z", "2026-11-08T11:06:30Z"
+    settle = int(lv.ts("2026-11-08T11:00:00Z") * 1000)
+    inp = {"mids": {"BTC": "110", "spot:HYPE": "38", "HYPE": "38"}, "funding": {"BTC": [[settle, "0.0001", "110", "candle"], [settle - H, "0.5", "1", "candle"], [int(lv.ts(t0) * 1000), "0.3", "1", "candle"]], "HYPE": [[settle, "0.0002", "38", "candle"]]},
+           "l2": {"BTC": [[["109.9", "5"]], [["110.1", "0.5"], ["110.3", "5"]]]}}
+    out = lv.step(prev, t0, t1, inp, {"BTC": 0.3, "spot:HYPE": 0.4, "HYPE": -0.4}, reg, 0.0876)
+    assert out["price"] == pytest.approx(2 * 10 + 10 * -2 + -10 * -2)          # 20
+    assert out["funding"] == pytest.approx(-(2 * 110 * 0.0001) - (-10 * 38 * 0.0002))   # settlements before t0, or at t0 itself, are not this hour's
+    margin = (2 * 100 + 10 * 40) / reg["perp_leverage"]
+    assert out["borrowed"] == pytest.approx(max(0.0, 400 + margin - 1000)) == 0.0
+    e1 = 1000 + out["price"] + out["funding"]
+    dq = 0.3 * e1 / 110 - 2.0
+    fill = out["fills"][0]
+    walked = (0.5 * 110.1 + (dq - 0.5) * 110.3) / dq
+    assert fill["coin"] == "BTC" and fill["qty"] == pytest.approx(dq) and fill["px"] == pytest.approx(110 + walked - 110.0)
+    assert out["cost"] == pytest.approx(dq * (fill["px"] - 110) + dq * fill["px"] * 4.5e-4)
+    assert out["equity"] == pytest.approx(e1 - out["cost"]) and out["units"]["BTC"] == pytest.approx(0.3 * e1 / 110)
+    assert [f["coin"] for f in out["fills"]] == ["BTC"]                      # HYPE's units stay as they were: its target did not move
+
+
+def test_cash_short_of_the_hedge_is_borrowed_at_the_venues_rate():
+    prev = {"equity": 1000.0, "units": {"spot:HYPE": 25.0, "HYPE": -25.0}, "marks": {"spot:HYPE": 40.0, "HYPE": 40.0}, "applied": {"spot:HYPE": 1.0, "HYPE": -1.0}}
+    out = lv.step(prev, "2026-11-08T10:00:00Z", "2026-11-08T12:00:00Z", {"mids": {"spot:HYPE": "40", "HYPE": "40"}, "funding": {}}, {"spot:HYPE": 1.0, "HYPE": -1.0}, L.REGISTRY, 0.0876)
+    assert out["borrowed"] == pytest.approx(1000 + 1000 / 5 - 1000) and out["borrow"] == pytest.approx(200 * 0.0876 * 2 / 8760)
+
+
+def test_a_small_move_in_a_target_is_not_traded():
+    assert lv.to_trade({"BTC": 0.2015, "ETH": 0.1}, {"BTC": 0.2, "SOL": 0.05}, 0.003) == ["ETH", "SOL"]
+
+
+def test_three_hours_check_from_the_files_alone(world):
+    folder = three_hours(world)
+    r = lv.replay(folder)
+    a = lv.anchors(folder, r["hashes"])
+    assert r["problems"] == [] and a["problems"] == [] and len(r["entries"]) == 4
+    assert all(c is not None for c in a["covered"]) and a["pending"] == 4 * 4
+    eq = r["paths"]["hl_core"]
+    assert eq[2][1] > eq[1][1]                                     # BTC long up 10 % and HYPE hedged: the book gained
+    line = r["entries"][2]
+    assert set(line["inputs"]["funding"]) == {"BTC", "ETH", "HYPE"} and line["inputs"]["funding"]["BTC"][0][0] == int(lv.ts("2026-11-08T12:00:00Z") * 1000) + 3
+    assert lv.main([str(folder)]) == 0
+
+
+def test_a_rewritten_history_fails_even_rechained_and_recomputed(world):
+    folder = three_hours(world)
+    raw = (folder / "ledger.jsonl").read_bytes().split(b"\n")[:-1]
+    entries = [json.loads(x) for x in raw]
+    entries[2]["inputs"]["mids"]["BTC"] = "120"                   # a better price for the hour, and every number after it redone to match
+    reg, books, prev, t0, apr = entries[0]["registry"], None, lv.FIRST_PREV, entries[0]["t"], 0.0
+    books = {b: lv.start_book(reg) for b in reg["books"]}
+    out = []
+    for e in entries:
+        if e["kind"] == "hour":
+            for b, spec in reg["books"].items():
+                tg = e["inputs"]["targets"][b]
+                s = lv.step(books[b], t0, e["t"], e["inputs"], lv.fractions(spec["kind"], tg["body"], tg.get("fade")), reg, apr)
+                e["books"][b] = {**{k: v for k, v in s.items() if k != "marks"}, "fracs": e["books"][b]["fracs"]}
+                books[b] = s
+            t0, apr = e["t"], e["inputs"]["borrow_apr"]
+        e["prev"] = prev
+        line = lv.dumps(e)
+        prev = lv.line_hash(line)
+        out.append(line)
+    (folder / "ledger.jsonl").write_bytes(b"\n".join(out) + b"\n")
+    r = lv.replay(folder)
+    assert r["problems"] == []                                     # the chain and the arithmetic are consistent again
+    bad = lv.anchors(folder, r["hashes"])["problems"]
+    assert any("000002" in p for p in bad) and any("000003" in p for p in bad)     # but the outside stamps were of the old lines
+    assert lv.main([str(folder)]) == 1
+
+
+def test_an_edited_number_or_a_broken_link_is_found(world):
+    folder = three_hours(world)
+    lines = (folder / "ledger.jsonl").read_bytes().split(b"\n")
+    e = json.loads(lines[2])
+    e["books"]["hl_core"]["equity"] += 50
+    lines[2] = lv.dumps(e)
+    (folder / "ledger.jsonl").write_bytes(b"\n".join(lines))
+    probs = lv.replay(folder)["problems"]
+    assert any("line 2 hl_core: equity does not recompute" in p for p in probs) and any("line 3: does not follow" in p for p in probs)
+
+
+def test_a_dropped_last_line_is_found_from_its_stamps(world):
+    folder = three_hours(world)
+    lines = (folder / "ledger.jsonl").read_bytes().split(b"\n")
+    (folder / "ledger.jsonl").write_bytes(b"\n".join(lines[:3]) + b"\n")
+    r = lv.replay(folder)
+    assert r["problems"] == [] and any("line 3 was time-stamped but is not in the ledger" in p for p in lv.anchors(folder, r["hashes"])["problems"])
+
+
+def test_a_line_stamped_late_is_unproven_and_reported_apart(world):
+    folder, _, venue, _ = world
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1), lag_s=40 * 60)        # written with the hour's prices already known
+    venue.mids.update({"BTC": 130.0})
+    tick(world, T0 + pd.Timedelta(hours=2))
+    r = lv.replay(folder)
+    a = lv.anchors(folder, r["hashes"])
+    assert a["covered"][1] - lv.ts(r["entries"][1]["t"]) == pytest.approx(40 * 60)
+    n, pnl = lv.unproven(r["paths"]["hl_core"], a["covered"])
+    assert n == 2 and pnl > 0                                      # both intervals touching the late line, and the BTC gain with them
+    assert any("unproven: 2 intervals" in x for x in lv.board(r, a))
+
+
+def test_a_line_claiming_a_later_time_than_it_was_written_is_unproven(world):
+    folder, _, _, _ = world
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1), lag_s=-10 * 60)       # stamped ten minutes before the time it claims
+    tick(world, T0 + pd.Timedelta(hours=2))
+    r = lv.replay(folder)
+    assert lv.unproven(r["paths"]["hl_core"], lv.anchors(folder, r["hashes"])["covered"])[0] == 2
+
+
+def test_a_ledger_that_stops_checking_is_reported(world):
+    folder = three_hours(world)
+    lines = (folder / "ledger.jsonl").read_bytes().split(b"\n")
+    (folder / "ledger.jsonl").write_bytes(b"\n".join([lines[0], lines[2], lines[3]]) + b"\n")
+    assert any("does not check" in p for p in L.health(folder, T0 + pd.Timedelta(hours=3, minutes=10)))
+
+
+def test_targets_are_bound_to_their_file(world):
+    folder = three_hours(world)
+    lines = (folder / "ledger.jsonl").read_bytes().split(b"\n")
+    e = json.loads(lines[3])
+    e["books"]["hl_core"]["fracs"]["BTC"] = 0.9
+    lines[3] = lv.dumps(e)
+    (folder / "ledger.jsonl").write_bytes(b"\n".join(lines))
+    assert any("its targets are not what its targets file says" in p for p in lv.replay(folder)["problems"])
+
+
+def test_the_weekend_legs_join_the_stack_while_held(world, tmp_path):
+    folder, _, venue, _ = world
+    sunday = pd.Timestamp("2026-11-08 20:06:30", tz="UTC")
+    (tmp_path / "fade_legs.json").write_text(json.dumps({"sunday": "2026-11-08", "targets": {"xyz:TSLA": -0.25}}), encoding="utf-8")
+    tick(world, sunday)
+    tick(world, sunday + pd.Timedelta(hours=1))
+    e = lv.replay(folder)["entries"][1]
+    assert e["books"]["full_stack_b"]["units"]["xyz:TSLA"] < 0 and "xyz:TSLA" not in e["books"]["hl_core"]["units"]
+    fill = [f for f in e["books"]["full_stack_b"]["fills"] if f["coin"] == "xyz:TSLA"][0]
+    assert fill["fee_bp"] == L.REGISTRY["fees_bp"]["builder_growth"] and e["inputs"]["growth"] == {"xyz:TSLA": True}
+    tick(world, sunday + pd.Timedelta(hours=8))                    # Monday 04:06: past the exit, so the legs close
+    last = lv.replay(folder)["entries"][-1]["books"]["full_stack_b"]
+    assert "xyz:TSLA" not in last["units"] and lv.main([str(folder)]) == 0
+
+
+def test_bitcoin_proofs_replace_promises_and_are_checked_against_the_block(world, monkeypatch):
+    folder = three_hours(world)
+    _, _, _, outside = world
+    outside.confirmed = True
+    hashes = dict(enumerate(lv.replay(folder)["hashes"]))
+    assert L.upgrade(folder, hashes, lv.ts("2026-11-09T00:00:00Z"), outside) == 16
+    seen = {}
+
+    def block(height, msg, get):
+        seen[height] = msg
+        return lv.ts("2026-11-08T13:30:00Z")
+
+    monkeypatch.setattr(lv, "block_check", block)
+    a = lv.anchors(folder, list(hashes.values()), online=True)
+    assert a["problems"] == [] and a["pending"] == 0 and set(a["bitcoin"]) == {0, 1, 2, 3} and set(seen) == {900_000}
+    monkeypatch.setattr(lv, "block_check", lambda *a: None)       # a block whose merkle root is something else
+    assert any("does not hold this proof" in p for p in lv.anchors(folder, list(hashes.values()), online=True)["problems"])
+
+
+def test_the_tsa_reply_is_read_for_its_own_digest_only():
+    d = bytes(range(32))
+    t = token(d, T0)
+    assert lv.tsa_time(t, d) == pytest.approx(T0.floor("s").timestamp())
+    assert lv.tsa_time(t, bytes(32)) is None
+    refused = der(0x30, der(0x30, der(0x02, b"\x02")))
+    assert lv.tsa_time(refused, d) is None
+
+
+def test_a_torn_last_line_is_set_aside_and_named(world):
+    folder, _, _, _ = world
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1))
+    with open(folder / "ledger.jsonl", "ab") as f:
+        f.write(b'{"seq":2,"half')
+    tick(world, T0 + pd.Timedelta(hours=2))
+    r = lv.replay(folder)
+    assert r["problems"] == [] and len(r["entries"]) == 3 and r["entries"][2]["torn"] and list((folder / "torn").glob("*.bin"))
+
+
+def test_a_ledger_that_does_not_check_is_not_built_on(world):
+    folder = three_hours(world)
+    lines = (folder / "ledger.jsonl").read_bytes().split(b"\n")
+    (folder / "ledger.jsonl").write_bytes(b"\n".join([lines[0], lines[2], lines[3]]) + b"\n")
+    out = tick(world, T0 + pd.Timedelta(hours=4))
+    assert out["status"] == "refused" and len((folder / "ledger.jsonl").read_bytes().split(b"\n")) == 4
+
+
+def test_the_input_schedules_are_kept_as_they_were(world, tmp_path):
+    folder, _, _, _ = world
+    (tmp_path / "unlocks").mkdir()
+    (tmp_path / "unlocks" / "ARB.json").write_text('{"v": 1}', encoding="utf-8")
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1))
+    first = lv.replay(folder)["entries"][1]["inputs"]["inputs"]
+    (tmp_path / "unlocks" / "ARB.json").write_text('{"v": 2}', encoding="utf-8")
+    tick(world, T0 + pd.Timedelta(hours=2))
+    second = lv.replay(folder)["entries"][2]["inputs"]["inputs"]
+    assert first != second and len(list((folder / "inputs").glob("*.gz"))) == 4      # two versions of the file, two lists of the folder
+
+
+def test_the_status_view_reports_a_stopped_ledger(world):
+    folder = three_hours(world)
+    late = (T0 + pd.Timedelta(hours=6)).tz_localize(None)
+    assert any("has not written for 3 hours" in p for p in L.health(folder, late.tz_localize("UTC")))
+    from apex import hl_status
+    _, bad = hl_status.check(now=late, shadow=folder.parent / "shadow", exec_dir=folder.parent / "exec", tape=folder.parent / "tape", commit_gb=100, ledger=folder)
+    assert any("forward ledger" in p for p in bad)
+
+
+def test_the_scoreboard_shows_the_ledger_beside_the_records(world):
+    folder = three_hours(world)
+    from apex import hl_scoreboard as sb
+    import apex.fund.ledger as led
+    real = led.ROOT
+    try:
+        led.ROOT = folder
+        text = "\n".join(led.board_lines(folder, world[1]))
+    finally:
+        led.ROOT = real
+    assert "Forward ledger" in text and "hl_core" in text and "backtest (12.9% a year" in text and "COLLECTING" in text
+    assert "Paper only" in "\n".join(sb.table(world[1]))
+
+
+def test_the_verifier_needs_nothing_but_the_standard_library():
+    tree = ast.parse(Path(lv.__file__).read_text(encoding="utf-8"))
+    names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    names |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+    import sys
+    assert names <= set(sys.stdlib_module_names) | {"__future__"}
+
+
+def test_the_tick_fixes_positions_after_the_targets_and_before_the_long_refresh():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hl_tick", Path("scripts/hl_tick.py"))
+    tick_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tick_mod)
+    order = list(tick_mod.STEPS)
+    assert order.index("hl_books") < order.index("stack") < order.index("ledger") < order.index("hl_xyz")
+
+
+def test_score_net_more_writes_full_stack_bs_positions(tmp_path, monkeypatch):
+    from apex import hl_pm, hl_supply
+    from apex.fund import hl_shadow as hs
+    from tests.test_xyz_shadow import _net_day
+    import numpy as np
+    d, root, idx = _net_day(tmp_path)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=idx), 0))
+    monkeypatch.setattr(hl_supply, "blend_signal", lambda *a, **k: pd.DataFrame(np.random.default_rng(9).normal(size=d["P"].shape), index=idx, columns=d["P"].columns))
+    hs.score_net_more(d, pd.DataFrame(index=idx), pd.Series(dtype=float), tmp_path, root)
+    t = json.loads((tmp_path / "stack_b_targets.json").read_text(encoding="utf-8"))
+    assert t["as_of"] == str(idx[-1].date()) and t["binance_sleeve_perps"] and max(abs(w) for w in t["binance_sleeve_perps"].values()) <= hs.COIN_CAP * 0.5 + 1e-9
+
+
+# ------------------------------------------------------------------------------------------------ the outside review of 2026-11-07 (lanes/R/REVIEW.md)
+def test_review_1_an_unverified_timestamp_is_not_proven_coverage(tmp_path, monkeypatch):
+    """reproduce.py: a fabricated, unsigned token with the right hash counted as timely. Read but unverified stays apart, and the check fails."""
+    (tmp_path / "anchors").mkdir()
+    raw = b"fabricated"
+    (tmp_path / "ledger.jsonl").write_bytes(raw + b"\n")
+    h = lv.line_hash(raw)
+    (tmp_path / "anchors" / "000000.fake.tsr").write_bytes(token(bytes.fromhex(h), T0))
+    monkeypatch.setattr(lv, "tsa_signed", lambda *a: None)       # no openssl or no trusted roots on this machine
+    a = lv.anchors(tmp_path, [h])
+    assert a["covered"] == [None] and a["parsed"][0] is not None
+    assert not lv.in_time(a["covered"][0], T0.isoformat())
+    assert any("could not be checked" in p for p in lv.coverage_problems(a))
+    monkeypatch.setattr(lv, "tsa_signed", lambda *a: False)      # with openssl: the fake is refused
+    assert lv.anchors(tmp_path, [h])["covered"] == [None]
+
+
+def test_review_1_without_openssl_the_verifier_does_not_pass(world, monkeypatch):
+    folder = three_hours(world)
+    monkeypatch.setattr(lv, "tsa_signed", lambda *a: None)
+    assert lv.main([str(folder)]) == 1
+
+
+def test_review_1_the_scoreboard_does_not_count_unverified_stamps(world, monkeypatch):
+    folder = three_hours(world)
+    monkeypatch.setattr(lv, "tsa_signed", lambda *a: None)
+    text = "\n".join(L.board_lines(folder, world[1]))
+    assert "unproven: 3 intervals" in text and "not verified" in text
+
+
+def _rising(days=85):
+    import datetime
+    path = []
+    for day in range(days):
+        t = (datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(days=day)).isoformat()
+        path.append((t, 10000 * (1.001 ** day), {"cost": 0}))
+    return {"registry": {"books": {"hl_core": L.REGISTRY["books"]["hl_core"]}}, "paths": {"hl_core": path}}
+
+
+def test_review_2_a_record_with_no_timestamps_is_never_a_candidate():
+    """reproduce.py: 84 days rising with no coverage at all printed CANDIDATE."""
+    text = "\n".join(lv.board(_rising(), {"covered": [None] * 85}))
+    assert "CANDIDATE" not in text and "COLLECTING" in text
+    assert "unproven: 84 intervals" in text and "+875.83" in text and "proven: 0 intervals" in text
+    assert " hours not time-stamped" not in text
+
+
+def test_review_2_proven_intervals_alone_make_the_verdict_and_failures_rule_it_out():
+    r = _rising()
+    covered = [lv.ts(t) + 5 for t, _, _ in r["paths"]["hl_core"]]
+    assert "on proven intervals: CANDIDATE" in "\n".join(lv.board(r, {"covered": covered}))
+    assert "CANDIDATE" not in "\n".join(lv.board({**r, "problems": ["line 3: does not follow the line before it"]}, {"covered": covered}))
+    assert "CANDIDATE" not in "\n".join(lv.board(r, {"covered": covered, "problems": ["000004.digicert.tsr: not a valid time-stamp of line 4"]}))
+    half = covered[:40] + [None] * 45
+    out = "\n".join(lv.board(r, {"covered": half}))
+    assert "CANDIDATE" not in out and "proven: 39 intervals" in out          # under 12 weeks of proven time
+
+
+def _archived(world, tmp_path):
+    folder = world[0]
+    (tmp_path / "unlocks").mkdir()
+    (tmp_path / "unlocks" / "ARB.json").write_text('{"v": 1}', encoding="utf-8")
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1))
+    assert lv.main([str(folder)]) == 0
+    return folder
+
+
+def test_review_3_a_missing_archived_input_fails(world, tmp_path):
+    folder = _archived(world, tmp_path)
+    blob = [f for f in (folder / "inputs").glob("*.gz") if not f.name.endswith(".json.gz")][0]
+    blob.unlink()
+    assert any("missing" in p for p in lv.check_inputs(folder, lv.replay(folder)["entries"])) and lv.main([str(folder)]) == 1
+
+
+def test_review_3_an_altered_archived_input_fails(world, tmp_path):
+    import gzip
+    folder = _archived(world, tmp_path)
+    blob = [f for f in (folder / "inputs").glob("*.gz") if not f.name.endswith(".json.gz")][0]
+    blob.write_bytes(gzip.compress(b'{"v": 99}'))
+    assert any("altered" in p for p in lv.check_inputs(folder, lv.replay(folder)["entries"])) and lv.main([str(folder)]) == 1
+    blob.write_bytes(b"not gzip")
+    assert any("altered" in p for p in lv.check_inputs(folder, lv.replay(folder)["entries"]))
+    manifest = [f for f in (folder / "inputs").glob("*.json.gz")][0]
+    manifest.unlink()
+    assert any("missing" in p for p in lv.check_inputs(folder, lv.replay(folder)["entries"]))
+
+
+def test_review_4_each_settlement_is_paid_at_its_own_hours_price():
+    """The reviewer's case: one unit, a 1 % settlement at 100, the interval closing at 200. The charge is 1, not 2."""
+    prev = {"equity": 1000.0, "units": {"BTC": 1.0}, "marks": {"BTC": 100.0}, "applied": {"BTC": 0.1}}
+    t0, t1 = "2026-11-08T10:06:30Z", "2026-11-08T13:06:30Z"
+    s11, s12 = int(lv.ts("2026-11-08T11:00:00Z") * 1000), int(lv.ts("2026-11-08T12:00:00Z") * 1000)
+    inp = {"mids": {"BTC": "200"}, "funding": {"BTC": [[s11, "0.01", "100", "candle"], [s12, "0.01", "150", "candle"]]}}
+    out = lv.step(prev, t0, t1, inp, {"BTC": 0.1}, L.REGISTRY, 0.0)
+    assert out["funding"] == pytest.approx(-(1 * 100 * 0.01) - (1 * 150 * 0.01))
+
+
+def test_review_4_the_ledger_prices_settlements_from_the_public_candle(world):
+    folder, shadow, venue, _ = world
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1))                        # BTC bought at 100
+    settle = int(lv.ts("2026-11-08T12:00:00Z") * 1000)
+    venue.closes = {"BTC": {settle - H: 101.0}}                    # the hour before the 12:00 settlement closed at 101
+    venue.mids["BTC"] = 130.0                                      # and the interval ends far higher
+    tick(world, T0 + pd.Timedelta(hours=2))
+    e = lv.replay(folder)["entries"][2]
+    row = e["inputs"]["funding"]["BTC"][0]
+    assert row[0] == settle + 3 and float(row[2]) == 101.0 and row[3] == "candle"
+    units = lv.replay(folder)["entries"][1]["books"]["hl_core"]["units"]
+    btc_part = -units["BTC"] * 101.0 * venue.rate["BTC"]
+    rest = sum(-units[c] * float(e["inputs"]["funding"][c][0][2]) * float(e["inputs"]["funding"][c][0][1]) for c in e["inputs"]["funding"] if c != "BTC")
+    assert e["books"]["hl_core"]["funding"] == pytest.approx(btc_part + rest)
+
+
+def test_review_4_the_online_check_compares_payments_not_only_rates(world):
+    folder = three_hours(world)
+    _, _, venue, _ = world
+    entries = lv.replay(folder)["entries"]
+    assert lv.check_funding(entries, post=venue) == []
+    settle = int(lv.ts("2026-11-08T12:00:00Z") * 1000)
+    venue.closes = {"BTC": {settle - H: 77.0}}                     # the public price says otherwise: same rate, different payment
+    bad = lv.check_funding(entries, post=venue)
+    assert any("BTC" in p and "price" in p for p in bad) and any("funding paid does not match" in p for p in bad)
+
+
+def test_review_4_the_scoreboard_calls_funding_and_borrow_modelled(world):
+    folder = three_hours(world)
+    text = "\n".join(L.board_lines(folder, world[1]))
+    assert "modelled" in text

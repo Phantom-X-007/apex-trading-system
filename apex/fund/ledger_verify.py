@@ -1,0 +1,738 @@
+"""Checks the forward ledger and recomputes every number in it: python apex/fund/ledger_verify.py state/ledger [--online]
+
+Standard library only, and nothing else from APEX, so whoever is handed the ledger folder can read this one file and run it.
+It checks, and the exit code is 1 if any check fails:
+  1. the chain: each line names the hash of the line before it, so no line can be changed, dropped or inserted without breaking every later one
+  2. the numbers: each book's positions, fills, funding, borrow and equity, recomputed from the prices, rates and books written beside them
+  3. the inputs: every archived input a line names, in inputs/, decompressed and hashed
+  4. the anchors: each line's hash, time-stamped by DigiCert's and Sectigo's public RFC 3161 services and by OpenTimestamps calendars, which later
+     put it into a Bitcoin block. A time counts only once verified: an RFC 3161 signature by openssl against this machine's trusted roots, or a
+     Bitcoin block by --online. A time read but not verified is reported apart and fails the check.
+--online also fetches Hyperliquid's public funding history and hourly candles, and checks the rates, the settlement prices, each book's funding
+payments and the prices it traded at against them.
+
+Funding and borrow are modelled, not account cash flows: the venue's published rate on the units held, each settlement priced at the close of its
+own hour's public candle (the oracle price it really uses has no public history), and the venue's USDC borrow rate on cash short of spot plus margin.
+
+A position earns from the line that sets it to the next one. An interval is proven only when both its lines are covered in time by a verified
+time-stamp; otherwise it could have been written after seeing part of what it earned. Stats and verdicts use proven intervals only, and any
+failed check rules out a CANDIDATE verdict.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import gzip
+import hashlib
+import json
+import math
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+FIRST_PREV = "0" * 64
+LATE_S = 15 * 60
+EARLY_S = 2 * 60               # stamped before its own time: the line claims a later time than it was written, which could leave a settlement out
+TOL = 1e-6                     # dollars on a 10,000 book: far under a cent, far over float noise
+SPOT_PREFIX = "spot:"
+INFO = "https://api.hyperliquid.xyz/info"
+OTS_MAGIC = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94"
+OTS_PENDING = bytes.fromhex("83dfe30d2ef90c8e")
+OTS_BITCOIN = bytes.fromhex("0588960d73d71901")
+BLOCK_APIS = ("https://blockstream.info/api", "https://mempool.space/api")
+Z90 = 1.6449
+
+
+def is_builder(coin: str) -> bool:
+    """A builder market such as xyz:TSLA, which has its own fees and its own price list."""
+    return ":" in coin and not coin.startswith(SPOT_PREFIX)
+
+
+def line_hash(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def dumps(obj: dict) -> bytes:
+    """The one way a line is written, so the same content always has the same hash."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def ts(iso: str) -> float:
+    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+# ------------------------------------------------------------------------------------------------ the accounting
+def fractions(kind: str, body: Optional[dict], fade: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """A book's targets file, as fractions of equity per market. core: hl_core's file as written. stack: twice its carry and one whole hedge unit, with the
+    weekend legs on top, as apex/live/stack_exec.stack_targets does."""
+    if not body:
+        return {}
+    hedge = body.get("hype_sleeve") or {}
+    k = 2.0 if kind == "stack" else 1.0
+    out = {c: k * float(w) for c, w in (body.get("binance_sleeve_perps") or {}).items()}
+    for c, w in (fade or {}).items():
+        out[c] = out.get(c, 0.0) + float(w)
+    spot = float(hedge.get("spot_HYPE") or 0.0)
+    if kind == "stack":
+        spot, perp = (1.0, -1.0) if spot > 0 else (0.0, 0.0)
+    else:
+        perp = float(hedge.get("perp_HYPE") or 0.0)
+    out["HYPE"] = out.get("HYPE", 0.0) + perp
+    out[SPOT_PREFIX + "HYPE"] = spot
+    return {c: w for c, w in out.items() if w != 0.0}
+
+
+def to_trade(fracs: Dict[str, float], applied: Dict[str, float], band: float) -> List[str]:
+    """A market is traded when its target enters, leaves, or moves by at least the band, as the paper runner does. Otherwise its units stay as they are."""
+    out = []
+    for c in sorted(set(fracs) | set(applied)):
+        new, old = fracs.get(c, 0.0), applied.get(c, 0.0)
+        if new != old and (new == 0.0 or old == 0.0 or abs(new - old) >= band):
+            out.append(c)
+    return out
+
+
+def fee_bp(coin: str, reg: dict, growth: Dict[str, bool]) -> float:
+    f = reg["fees_bp"]
+    if coin.startswith(SPOT_PREFIX):
+        return f["spot"]
+    if is_builder(coin):
+        return f["builder_growth"] if growth.get(coin) else f["builder"]
+    return f["perp"]
+
+
+def walk(levels: List[List[str]], qty: float) -> Tuple[float, bool]:
+    """Average price for qty taken from the book's levels, best first. A book too thin for it prices the rest at its worst level, and says so."""
+    left, paid = qty, 0.0
+    for px, sz in levels:
+        take = min(left, float(sz))
+        paid += take * float(px)
+        left -= take
+        if left <= 0:
+            return paid / qty, False
+    if not levels:
+        return float("nan"), True
+    return (paid + left * float(levels[-1][0])) / qty, True
+
+
+def step(prev: dict, t0: str, t1: str, inp: dict, fracs: Dict[str, float], reg: dict, borrow_apr0: float) -> dict:
+    """One book over one interval. prev: equity, units, marks, applied. The units held over (t0, t1] earn their price change and pay the venue's
+    hourly funding at each settlement inside it; then the book trades to its targets at t1, at prices walked through the books read at t1."""
+    hours = (ts(t1) - ts(t0)) / 3600.0
+    mids = {c: float(v) for c, v in inp["mids"].items()}
+    units, marks = dict(prev["units"]), dict(prev["marks"])
+    e0 = prev["equity"]
+    lo, hi = ts(t0) * 1000, ts(t1) * 1000
+    price = funding = 0.0
+    stale, at_mid = [], 0
+    spot_value = margin = 0.0
+    for c in sorted(units):
+        q, m0 = units[c], marks[c]
+        if c.startswith(SPOT_PREFIX):
+            spot_value += q * m0
+        else:
+            margin += abs(q * m0) / reg["perp_leverage"]
+        m1 = mids.get(c)
+        if m1 is None:
+            stale.append(c)
+            m1 = m0
+        price += q * (m1 - m0)
+        if not c.startswith(SPOT_PREFIX):                  # each settlement at its own hour's price; "mid" marks one priced at the line's mid, no candle
+            for t, r, px, src in inp["funding"].get(c, []):
+                if lo < t <= hi:
+                    funding -= q * float(px) * float(r)
+                    at_mid += src != "candle"
+        marks[c] = m1
+    borrowed = max(0.0, spot_value + margin - e0)
+    borrow = borrowed * borrow_apr0 * hours / 8760.0
+    e1 = e0 + price + funding - borrow
+    applied = dict(prev["applied"])
+    fills, cost = [], 0.0
+    growth = inp.get("growth", {})
+    for c in to_trade(fracs, applied, reg["band"]):
+        m1 = mids.get(c)
+        if m1 is None:                                       # no price, no trade: it is tried again next hour
+            stale.append(c)
+            continue
+        want = fracs.get(c, 0.0) * e1 / m1
+        dq = want - units.get(c, 0.0)
+        if dq == 0.0:
+            applied[c] = fracs.get(c, 0.0)
+            continue
+        book = inp.get("l2", {}).get(c) or [[], []]
+        side = book[1] if dq > 0 else book[0]               # asks to buy, bids to sell
+        if side and book[0] and book[1]:                    # the walk's distance from the book's own mid, put on the mark, as the two are read seconds apart
+            vwap, thin = walk(side, abs(dq))
+            px, src = m1 + vwap - (float(book[0][0][0]) + float(book[1][0][0])) / 2, "book"
+        else:
+            slip = reg["flat_slip_bp"]["spot" if c.startswith(SPOT_PREFIX) else "perp"]
+            px, thin, src = m1 * (1 + math.copysign(slip, dq) * 1e-4), False, "flat"
+        fb = fee_bp(c, reg, growth)
+        c_cost = dq * (px - m1) + abs(dq) * px * fb * 1e-4
+        cost += c_cost
+        fills.append({"coin": c, "qty": dq, "mid": m1, "px": px, "fee_bp": fb, "cost": c_cost, "src": src, "thin": thin})
+        units[c] = want
+        marks[c] = m1
+        applied[c] = fracs.get(c, 0.0)
+        if units[c] == 0.0:
+            units.pop(c)
+        if applied[c] == 0.0:
+            applied.pop(c)
+    marks = {c: marks[c] for c in units}
+    return {"hours": hours, "price": price, "funding": funding, "borrowed": borrowed, "borrow": borrow, "cost": cost, "equity": e1 - cost,
+            "units": units, "marks": marks, "applied": applied, "fills": fills, "stale": sorted(set(stale)), "funding_at_mid": at_mid}
+
+
+def start_book(reg: dict) -> dict:
+    return {"equity": reg["equity"], "units": {}, "marks": {}, "applied": {}}
+
+
+# ------------------------------------------------------------------------------------------------ reading and recomputing
+def read(folder: Path) -> Tuple[List[bytes], List[str]]:
+    p = Path(folder) / "ledger.jsonl"
+    raw = p.read_bytes() if p.exists() else b""
+    problems = []
+    if raw and not raw.endswith(b"\n"):
+        problems.append("the ledger ends in a part-written line")
+    return [x for x in raw.split(b"\n") if x], problems
+
+
+def close(a: float, b: float) -> bool:
+    return abs(a - b) <= TOL + 1e-9 * abs(b)
+
+
+def same(stored, mine) -> bool:
+    if isinstance(mine, float) or isinstance(stored, float):
+        return isinstance(stored, (int, float)) and isinstance(mine, (int, float)) and close(float(stored), float(mine))
+    if isinstance(mine, dict):
+        return isinstance(stored, dict) and set(stored) == set(mine) and all(same(stored[k], mine[k]) for k in mine)
+    if isinstance(mine, list):
+        return isinstance(stored, list) and len(stored) == len(mine) and all(same(s, m) for s, m in zip(stored, mine))
+    return stored == mine
+
+
+def replay(folder: Path) -> dict:
+    """The chain and every number. Returns the lines, the recomputed equity path of each book, and every problem found."""
+    lines, problems = read(folder)
+    entries, hashes, prev_hash = [], [], FIRST_PREV
+    for i, raw in enumerate(lines):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            problems.append(f"line {i}: not JSON")
+            break
+        if e.get("seq") != i:
+            problems.append(f"line {i}: numbered {e.get('seq')}")
+        if e.get("prev") != prev_hash:
+            problems.append(f"line {i}: does not follow the line before it")
+        if entries and ts(e["t"]) <= ts(entries[-1]["t"]):
+            problems.append(f"line {i}: its time is not after the line before it")
+        prev_hash = line_hash(raw)
+        entries.append(e)
+        hashes.append(prev_hash)
+    if not entries:
+        return {"entries": [], "hashes": [], "paths": {}, "problems": problems + ["the ledger is empty"], "registry": {}}
+    if entries[0].get("kind") != "genesis":
+        problems.append("line 0 is not the registration")
+    reg = entries[0].get("registry", {})
+    books = {b: start_book(reg) for b in reg.get("books", {})}
+    paths = {b: [(entries[0]["t"], reg["equity"], None)] for b in books}
+    apr0, t0 = 0.0, entries[0]["t"]
+    for e in entries[1:]:
+        inp = e.get("inputs", {})
+        for b, spec in reg["books"].items():
+            got = e.get("books", {}).get(b)
+            tgt = inp.get("targets", {}).get(b, {})
+            fr = fractions(spec["kind"], tgt.get("body"), tgt.get("fade")) if tgt.get("body") is not None else dict(books[b]["applied"])
+            if got is None:
+                problems.append(f"line {e['seq']}: no record for {b}")
+                continue
+            if not same(got.get("fracs"), fr):
+                problems.append(f"line {e['seq']} {b}: its targets are not what its targets file says")
+            mine = step(books[b], t0, e["t"], inp, fr, reg, apr0)
+            for k in ("hours", "price", "funding", "borrowed", "borrow", "cost", "equity", "units", "applied", "fills", "stale", "funding_at_mid"):
+                if not same(got.get(k), mine[k]):
+                    problems.append(f"line {e['seq']} {b}: {k} does not recompute")
+            books[b] = mine
+            paths[b].append((e["t"], mine["equity"], mine))
+        apr0, t0 = float(inp.get("borrow_apr", 0.0)), e["t"]
+    return {"entries": entries, "hashes": hashes, "paths": paths, "problems": problems, "registry": reg}
+
+
+# ------------------------------------------------------------------------------------------------ RFC 3161 time-stamps
+def _tlv(b: bytes, i: int) -> Tuple[int, int, int]:
+    """(tag, start of content, end of content) of the DER element at i."""
+    tag, n = b[i], b[i + 1]
+    i += 2
+    if n & 0x80:
+        k = n & 0x7F
+        n = int.from_bytes(b[i:i + k], "big")
+        i += k
+    return tag, i, i + n
+
+
+def tsa_time(token: bytes, digest: bytes) -> Optional[float]:
+    """The time a token gives for this sha256 digest, or None if it is not for this digest or was not granted. Its signature is openssl's to check."""
+    tag, s, _ = _tlv(token, 0)
+    if tag != 0x30:
+        return None
+    _, ss, _ = _tlv(token, s)                               # PKIStatusInfo
+    st_tag, st_s, st_e = _tlv(token, ss)
+    if st_tag != 0x02 or int.from_bytes(token[st_s:st_e], "big") not in (0, 1):
+        return None
+    imprint = bytes.fromhex("0609608648016503040201")       # the sha256 algorithm identifier, just before the digest
+    at = token.find(b"\x04\x20" + digest)
+    if at < 0 or token.rfind(imprint, 0, at) < 0:
+        return None
+    i = at + 2 + len(digest)
+    tag, s, e = _tlv(token, i)                              # serial number
+    tag, s, e = _tlv(token, e)                              # genTime
+    if tag != 0x18:
+        return None
+    g = token[s:e].decode("ascii").rstrip("Z")
+    whole, _, frac = g.partition(".")
+    t = dt.datetime.strptime(whole, "%Y%m%d%H%M%S").replace(tzinfo=dt.timezone.utc).timestamp()
+    return t + (float("0." + frac) if frac else 0.0)
+
+
+def ca_bundles() -> List[str]:
+    """This machine's trusted roots. Systems differ in which roots they carry, so a token counts as signed if any of them verifies it."""
+    paths = ssl.get_default_verify_paths()
+    out = []
+    for p in (paths.cafile, paths.openssl_cafile, "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"):
+        if p and Path(p).is_file() and Path(p).resolve() not in [Path(x).resolve() for x in out]:
+            out.append(p)
+    return out
+
+
+def tsa_signed(path: Path, digest_hex: str, bundles: List[str]) -> Optional[bool]:
+    """True or False from openssl ts -verify, None where openssl or a CA bundle is missing here."""
+    if not bundles or not shutil.which("openssl"):
+        return None
+    for b in bundles:
+        r = subprocess.run(["openssl", "ts", "-verify", "-digest", digest_hex, "-in", str(path), "-CAfile", b], capture_output=True, text=True)
+        if r.returncode == 0 and "Verification: OK" in r.stdout:
+            return True
+    return False
+
+
+# ------------------------------------------------------------------------------------------------ OpenTimestamps
+def _varuint(b: bytes, i: int) -> Tuple[int, int]:
+    n, shift = 0, 0
+    while True:
+        x = b[i]
+        i += 1
+        n |= (x & 0x7F) << shift
+        if not x & 0x80:
+            return n, i
+        shift += 7
+
+
+def ots_varuint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        x = n & 0x7F
+        n >>= 7
+        out.append(x | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _ots_item(b: bytes, i: int, msg: bytes, out: list) -> int:
+    start, tag = i, b[i]
+    i += 1
+    if tag == 0x00:
+        kind = b[i:i + 8]
+        n, i = _varuint(b, i + 8)
+        out.append({"kind": kind, "payload": b[i:i + n], "msg": msg, "start": start, "end": i + n})
+        return i + n
+    if tag in (0xF0, 0xF1):
+        n, i = _varuint(b, i)
+        arg = b[i:i + n]
+        i += n
+        msg = msg + arg if tag == 0xF0 else arg + msg
+    elif tag == 0x08:
+        msg = hashlib.sha256(msg).digest()
+    elif tag == 0x02:
+        msg = hashlib.sha1(msg).digest()
+    elif tag == 0x03:
+        msg = hashlib.new("ripemd160", msg).digest()
+    elif tag == 0xF2:
+        msg = msg[::-1]
+    elif tag == 0xF3:
+        msg = msg.hex().encode()
+    else:
+        raise ValueError(f"unknown OpenTimestamps operation {tag:#x}")
+    return _ots_node(b, i, msg, out)
+
+
+def _ots_node(b: bytes, i: int, msg: bytes, out: list) -> int:
+    while b[i] == 0xFF:
+        i = _ots_item(b, i + 1, msg, out)
+    return _ots_item(b, i, msg, out)
+
+
+def ots_attestations(proof: bytes, digest: bytes) -> List[dict]:
+    """Every attestation in a proof of this sha256 digest, with the message it attests. Raises if the proof is for another digest."""
+    if not proof.startswith(OTS_MAGIC):
+        raise ValueError("not an OpenTimestamps proof")
+    i = len(OTS_MAGIC)
+    _, i = _varuint(proof, i)
+    if proof[i] != 0x08 or proof[i + 1:i + 33] != digest:
+        raise ValueError("the proof is for another digest")
+    out: list = []
+    _ots_node(proof, i + 33, digest, out)
+    return out
+
+
+def ots_proof(digest: bytes, calendar_reply: bytes) -> bytes:
+    return OTS_MAGIC + b"\x01\x08" + digest + calendar_reply
+
+
+def block_check(height: int, msg: bytes, get: Callable) -> Optional[float]:
+    """The block's time if its merkle root is the attested message, else None. Two public explorers, so one being down is not a failure."""
+    for api in BLOCK_APIS:
+        try:
+            h = get(f"{api}/block-height/{height}").decode().strip()
+            blk = json.loads(get(f"{api}/block/{h}"))
+            return float(blk["timestamp"]) if blk["merkle_root"] == msg[::-1].hex() else None
+        except (OSError, ValueError, KeyError):
+            continue
+    raise OSError("no block explorer answered")
+
+
+# ------------------------------------------------------------------------------------------------ outside data
+def _http(url: str, body: Optional[dict] = None, timeout: float = 30) -> bytes:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "User-Agent": "apex-ledger-verify"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def info(body: dict, pause: float = 0.7) -> object:
+    time.sleep(pause)
+    return json.loads(_http(INFO, body))
+
+
+def check_funding(entries: List[dict], post: Callable = info) -> List[str]:
+    """Each rate and settlement price against Hyperliquid's public history, no settlement inside a held interval left out, and each book's
+    funding payment recomputed from the public rates and prices on the units it held."""
+    problems, want = [], {}
+    for e in entries[1:]:
+        for c, rows in e.get("inputs", {}).get("funding", {}).items():
+            want.setdefault(c, {}).update({int(r[0]): r for r in rows})
+    held = {}
+    for a, b in zip(entries[1:], entries[2:]):
+        for c in {c for bk in a.get("books", {}).values() for c in bk.get("units", {}) if not c.startswith(SPOT_PREFIX)}:
+            held.setdefault(c, []).append((ts(a["t"]) * 1000, ts(b["t"]) * 1000))
+    rates, closes = {}, {}
+    for c in sorted(set(want) | set(held)):
+        spans = held.get(c, [])
+        times = list(want.get(c, {})) + [s for s, _ in spans] + [e for _, e in spans]
+        lo, hi = int(min(times)) - 1, int(max(times))
+        got, t = {}, lo
+        while t <= hi:
+            rows = post({"type": "fundingHistory", "coin": c, "startTime": t, "endTime": hi})
+            if not rows:
+                break
+            got.update({int(r["time"]): str(r["fundingRate"]) for r in rows})
+            if len(rows) < 500:
+                break
+            t = int(rows[-1]["time"]) + 1
+        bars = post({"type": "candleSnapshot", "req": {"coin": c, "interval": "1h", "startTime": lo - 3600_000, "endTime": hi}}) or []
+        close = {int(x["t"]) + 3600_000: str(x["c"]) for x in bars}       # the close of the hour that ends at each settlement
+        rates[c], closes[c] = got, close
+        for t, (_, r, px, src) in want.get(c, {}).items():
+            if t not in got or float(got[t]) != float(r):
+                problems.append(f"funding {c} at {t}: rate written {r}, Hyperliquid says {got.get(t)}")
+            at = close.get(t // 3600_000 * 3600_000)                     # settlements land a few ms past the hour
+            if src == "candle" and (at is None or float(at) != float(px)):
+                problems.append(f"funding {c} at {t}: price written {px}, the public candle closed at {at}")
+        for s, e in spans:
+            for t in got:
+                if s < t <= e and t not in want.get(c, {}):
+                    problems.append(f"funding {c} at {t}: a settlement while held is missing from the ledger")
+    for a, b in zip(entries[1:], entries[2:]):
+        lo, hi = ts(a["t"]) * 1000, ts(b["t"]) * 1000
+        for name, bk in b.get("books", {}).items():
+            mine = 0.0
+            for c, q in a.get("books", {}).get(name, {}).get("units", {}).items():
+                if c.startswith(SPOT_PREFIX):
+                    continue
+                written = {int(r[0]): r for r in b.get("inputs", {}).get("funding", {}).get(c, [])}
+                for t, r in rates.get(c, {}).items():
+                    if lo < t <= hi:
+                        px = closes[c].get(t // 3600_000 * 3600_000, written.get(t, [None, None, "nan"])[2])
+                        mine -= q * float(px) * float(r)
+            if not close_enough(bk.get("funding", 0.0), mine):
+                problems.append(f"line {b['seq']} {name}: funding paid does not match Hyperliquid's public rates and prices ({bk.get('funding'):.6f} written, {mine:.6f} from the public data)")
+    return problems
+
+
+def close_enough(a: float, b: float) -> bool:
+    return not math.isnan(b) and close(float(a), b)
+
+
+def check_prices(entries: List[dict], reg: dict, post: Callable = info, tol: float = 0.005) -> List[str]:
+    """Each price a book traded or was valued at lies inside that hour's public candle, within tol."""
+    problems, seen = [], {}
+    for e in entries[1:]:
+        for c in {c for bk in e.get("books", {}).values() for c in list(bk.get("units", {})) + [f["coin"] for f in bk.get("fills", [])]}:
+            if c in e["inputs"]["mids"]:
+                seen.setdefault(c, []).append((ts(e["t"]), float(e["inputs"]["mids"][c])))
+    for c, rows in sorted(seen.items()):
+        name = reg.get("spot_pairs", {}).get(c, c)
+        lo, hi = int(min(t for t, _ in rows) * 1000) - 3600_000, int(max(t for t, _ in rows) * 1000) + 3600_000
+        bars = {int(b["t"]) // 1000: (float(b["l"]), float(b["h"])) for b in (post({"type": "candleSnapshot", "req": {"coin": name, "interval": "1h", "startTime": lo, "endTime": hi}}) or [])}
+        for t, px in rows:
+            bar = bars.get(int(t // 3600 * 3600))
+            if bar is None:
+                problems.append(f"price {c} at {dt.datetime.fromtimestamp(t, dt.timezone.utc):%Y-%m-%d %H:%M}: no public candle to check it against")
+            elif not bar[0] * (1 - tol) <= px <= bar[1] * (1 + tol):
+                problems.append(f"price {c} at {dt.datetime.fromtimestamp(t, dt.timezone.utc):%Y-%m-%d %H:%M}: {px} is outside that hour's {bar[0]} to {bar[1]}")
+    return problems
+
+
+# ------------------------------------------------------------------------------------------------ the anchors
+def anchors(folder: Path, hashes: List[str], online: bool = False, get: Callable = _http) -> dict:
+    """For each line, the earliest verified outside time that proves it existed (covered, which a later line's covers through the chain), the
+    earliest time read but not verified (parsed, never counted as proof), and which proofs failed."""
+    root = Path(folder) / "anchors"
+    bundle = ca_bundles()
+    times: List[Optional[float]] = []
+    parsed: List[Optional[float]] = []
+    problems, unchecked, bitcoin, pending = [], 0, {}, 0
+    for seq, h in enumerate(hashes):
+        digest, best, seen = bytes.fromhex(h), None, None
+        for f in sorted(root.glob(f"{seq:06d}.*.tsr")):
+            t = tsa_time(f.read_bytes(), digest)
+            ok = tsa_signed(f, h, bundle) if t is not None else False
+            if t is None or ok is False:
+                problems.append(f"{f.name}: not a valid time-stamp of line {seq}")
+                continue
+            if ok is None:                                     # no openssl or no trusted roots here: read, not verified
+                unchecked += 1
+                seen = t if seen is None else min(seen, t)
+                continue
+            best = t if best is None else min(best, t)
+        for f in sorted(root.glob(f"{seq:06d}.*.ots")):
+            try:
+                atts = ots_attestations(f.read_bytes(), digest)
+            except (ValueError, IndexError) as e:
+                problems.append(f"{f.name}: {e}")
+                continue
+            for a in atts:
+                if a["kind"] == OTS_PENDING:
+                    pending += 1
+                elif a["kind"] == OTS_BITCOIN and online:
+                    height = _varuint(a["payload"], 0)[0]
+                    try:
+                        bt = block_check(height, a["msg"], get)
+                    except OSError:
+                        problems.append(f"{f.name}: no block explorer answered for block {height}")
+                        continue
+                    if bt is None:
+                        problems.append(f"{f.name}: block {height} does not hold this proof")
+                    else:
+                        bitcoin[seq] = min(bitcoin.get(seq, bt), bt)
+                        best = bt if best is None else min(best, bt)
+                elif a["kind"] == OTS_BITCOIN:
+                    bitcoin.setdefault(seq, None)
+        times.append(best)
+        parsed.append(seen)
+    for f in root.glob("*.*") if root.exists() else []:
+        seq = f.name.split(".")[0]
+        if seq.isdigit() and int(seq) >= len(hashes):
+            problems.append(f"{f.name}: line {int(seq)} was time-stamped but is not in the ledger")
+    covered: List[Optional[float]] = [None] * len(times)
+    run = None
+    for i in range(len(times) - 1, -1, -1):                  # a later line's stamp covers every line before it, through the chain
+        if times[i] is not None:
+            run = times[i] if run is None else min(run, times[i])
+        covered[i] = run
+    return {"covered": covered, "parsed": parsed, "problems": problems, "signatures_unchecked": unchecked, "bitcoin": bitcoin, "pending": pending}
+
+
+def coverage_problems(a: dict) -> List[str]:
+    """Time-stamps that could not be verified are not proof, so the check cannot pass on them."""
+    n = a.get("signatures_unchecked", 0)
+    return [f"{n} time-stamp signatures could not be checked here (no openssl or trusted roots), so their times are not verified and count as unproven"] if n else []
+
+
+# ------------------------------------------------------------------------------------------------ the archived inputs
+def check_inputs(folder: Path, entries: List[dict]) -> List[str]:
+    """Every archive a line names: the folder's list and each file in it, present, decompressing, and with the hash the line recorded."""
+    root, problems, good = Path(folder) / "inputs", [], set()
+
+    def blob(name: str, h: str, where: str) -> Optional[bytes]:
+        p = root / name
+        if not p.exists():
+            problems.append(f"input {where}: {name} is missing")
+            return None
+        try:
+            raw = gzip.decompress(p.read_bytes())
+        except (OSError, EOFError, ValueError):
+            problems.append(f"input {where}: {name} is altered: it does not decompress")
+            return None
+        if hashlib.sha256(raw).hexdigest() != h:
+            problems.append(f"input {where}: {name} is altered: its hash is not the one recorded")
+            return None
+        return raw
+
+    for e in entries[1:]:
+        for d, h in e.get("inputs", {}).get("inputs", {}).items():
+            if h in good:
+                continue
+            where = f"{d} at line {e['seq']}"
+            raw = blob(f"{h}.json.gz", h, where)
+            if raw is None:
+                continue
+            ok = True
+            for name, fh in json.loads(raw).items():
+                ok &= blob(f"{fh}.gz", fh, f"{d}/{name} at line {e['seq']}") is not None
+            if ok:
+                good.add(h)
+    return problems
+
+
+# ------------------------------------------------------------------------------------------------ the scoreboard
+def band(spec: dict, days: float) -> Tuple[float, float]:
+    """The middle 90 % of returns over this many days if the backtest's own return and volatility were the truth, in log terms."""
+    mu, sd = math.log(1 + spec["annual"]) * days / 365, spec["vol"] * math.sqrt(days / 365)
+    return math.exp(mu - Z90 * sd) - 1, math.exp(mu + Z90 * sd) - 1
+
+
+def daily(path: List[tuple]) -> List[Tuple[str, float]]:
+    """Each UTC day's return from the last equity of the day before."""
+    last: Dict[str, float] = {}
+    for t, eq, _ in path:
+        last[t[:10]] = eq
+    days, out, prev = sorted(last), [], path[0][1]
+    for d in days:
+        out.append((d, last[d] / prev - 1))
+        prev = last[d]
+    return out
+
+
+def proven(path: List[tuple], covered: List[Optional[float]]) -> List[Tuple[str, float, float, float, bool]]:
+    """Each interval between two lines: (its end, its return, its dollars, its days, proven). Proven only when both its lines are covered in time
+    by a verified time-stamp: the positions were fixed before it, and its closing prices and trades were not written later."""
+    out = []
+    for i in range(1, len(path)):
+        a = covered[i - 1] if i - 1 < len(covered) else None
+        b = covered[i] if i < len(covered) else None
+        ok = in_time(a, path[i - 1][0]) and in_time(b, path[i][0])
+        out.append((path[i][0], path[i][1] / path[i - 1][1] - 1, path[i][1] - path[i - 1][1], (ts(path[i][0]) - ts(path[i - 1][0])) / 86400, ok))
+    return out
+
+
+def stats(intervals: List[tuple]) -> dict:
+    """From proven intervals only, chained; days are the proven time, so unproven stretches neither help nor count toward the weeks."""
+    eq, peak, dd, days, by_day = 1.0, 1.0, 0.0, 0.0, {}
+    for t, r, _, d, _ in intervals:
+        eq *= 1 + r
+        peak = max(peak, eq)
+        dd = max(dd, 1 - eq / peak)
+        days += d
+        by_day[t[:10]] = (1 + by_day.get(t[:10], 0.0)) * (1 + r) - 1
+    r = list(by_day.values())
+    total = eq - 1
+    sd = (sum((x - sum(r) / len(r)) ** 2 for x in r) / (len(r) - 1)) ** 0.5 if len(r) > 1 else 0.0
+    return {"days": days, "total": total, "ann": (1 + total) ** (365 / days) - 1 if days >= 1 else float("nan"), "max_dd": dd,
+            "worst_day": min(r) if r else 0.0, "sharpe": (sum(r) / len(r)) / sd * math.sqrt(365) if sd > 0 else 0.0}
+
+
+def verdict(rule: dict, s: dict, verifies: bool = True) -> str:
+    if s["max_dd"] >= rule["max_dd"] or ("worst_day" in rule and s["worst_day"] < rule["worst_day"]):
+        return "FAILED"
+    if s["days"] < 7 * rule["weeks"]:
+        return "COLLECTING"
+    ok = s["total"] > 0 and s["ann"] >= rule.get("min_ann", -1.0) and s["sharpe"] > rule.get("min_sharpe", -1e9)
+    if not ok:
+        return "FAILED"
+    return "CANDIDATE" if verifies else "BLOCKED: the ledger does not verify"
+
+
+def in_time(covered: Optional[float], t: str) -> bool:
+    return covered is not None and -EARLY_S <= covered - ts(t) <= LATE_S
+
+
+def unproven(path: List[tuple], covered: List[Optional[float]]) -> Tuple[int, float]:
+    """Intervals that are not proven, and what the book made in them."""
+    bad = [x for x in proven(path, covered) if not x[4]]
+    return len(bad), sum(x[2] for x in bad)
+
+
+MODELLED = ("  funding and borrow are modelled: the venue's published rates on the units held, each settlement at the close of its hour's public candle "
+            "(the oracle price has no public history); borrow at the venue's USDC rate on modelled margin")
+
+
+def board(r: dict, a: dict) -> List[str]:
+    reg = r["registry"]
+    fails = list(r.get("problems", [])) + list(a.get("problems", [])) + coverage_problems(a)
+    lines = [f"  the ledger does not verify, so no book can pass its forward rule: {fails[0]}"] if fails else []
+    for b, spec in reg.get("books", {}).items():
+        path = r["paths"].get(b) or []
+        if len(path) < 2:
+            lines.append(f"{b}: no intervals yet")
+            continue
+        iv = proven(path, a["covered"])
+        good, bad = [x for x in iv if x[4]], [x for x in iv if not x[4]]
+        s = stats(good)
+        lo, hi = band(spec["band"], s["days"])
+        where = "below" if s["total"] < lo else ("above" if s["total"] > hi else "inside")
+        al, ah = spec.get("audit_range", (None, None))
+        at_mid = sum(x[2].get("funding_at_mid", 0) for x in path[1:] if x[2])
+        lines += [f"{b}  registered {spec['registered']}, in this ledger since {path[0][0][:16]}Z, {sum(x[3] for x in iv):.1f} days, {s['days']:.1f} of them proven",
+                  f"  proven: {len(good)} intervals, {sum(x[2] for x in good):+,.2f}: {s['total']:+.2%}, max drawdown {s['max_dd']:.2%}, worst day {s['worst_day']:+.2%}, Sharpe {s['sharpe']:.2f}",
+                  f"  unproven: {len(bad)} intervals ({sum(x[3] for x in bad) * 24:.0f} hours) not covered in time by a verified time-stamp, {sum(x[2] for x in bad):+,.2f}, left out of every figure here",
+                  f"  equity over all intervals, proven or not: {path[-1][1]:,.2f} from {path[0][1]:,.0f}",
+                  f"  its backtest ({spec['band']['annual']:.1%} a year at {spec['band']['vol']:.1%} vol) puts {s['days']:.0f} proven days at {lo:+.2%} to {hi:+.2%} (90 %): {where}",
+                  f"  rule: {spec['rule']['text']}. Verdict now, on proven intervals: {verdict(spec['rule'], s, not fails)}"]
+        if al is not None:
+            lines.append(f"  outside audit's planning range: {al:.0%} to {ah:.0%} a year")
+        lines.append(MODELLED + (f"; {at_mid} settlements had no candle and were priced at the line's mid" if at_mid else ""))
+    return lines
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("folder", nargs="?", default="state/ledger")
+    p.add_argument("--online", action="store_true", help="check Bitcoin blocks, and funding and prices against Hyperliquid's public data")
+    x = p.parse_args(argv)
+    r = replay(Path(x.folder))
+    a = anchors(Path(x.folder), r["hashes"], x.online)
+    bad = r["problems"] + a["problems"] + coverage_problems(a) + check_inputs(Path(x.folder), r["entries"])
+    if x.online and r["entries"]:
+        bad += check_funding(r["entries"]) + check_prices(r["entries"], r["registry"])
+    stamped = sum(c is not None for c in a["covered"])
+    unverified = sum(c is None and p is not None for c, p in zip(a["covered"], a["parsed"]))
+    late = sum(1 for c, e in zip(a["covered"], r["entries"]) if not in_time(c, e["t"]))
+    print(f"Ledger {x.folder}: {len(r['entries'])} lines, last {r['entries'][-1]['t'] if r['entries'] else '-'}")
+    print("Chain and numbers: " + ("OK" if not r["problems"] else f"{len(r['problems'])} problems"))
+    print(f"Outside time-stamps: {stamped} lines covered by a verified time-stamp, {late} not in time, {unverified} with a time read but not verified, "
+          f"{a['pending']} OpenTimestamps proofs still waiting for Bitcoin, {len(a['bitcoin'])} lines with a Bitcoin proof" + ("" if x.online else " (not checked offline)"))
+    changed = [e["seq"] for p_, e in zip(r["entries"], r["entries"][1:]) if e.get("code") != p_.get("code")]
+    if changed:
+        print(f"The code that sets the targets changed at lines {', '.join(map(str, changed))}: compare each line's code hashes to see which files")
+    if not x.online:
+        print("Run with --online to check the Bitcoin blocks, and the funding and prices against Hyperliquid's public data.")
+    for line in board({**r, "problems": bad}, a):           # any failed check, online ones too, rules out a CANDIDATE
+        print(line)
+    for b in bad[:50]:
+        print("PROBLEM", b)
+    if len(bad) > 50:
+        print(f"... and {len(bad) - 50} more")
+    if r["hashes"]:
+        print(f"Newest line: {len(r['hashes']) - 1}, hash {r['hashes'][-1]}. Whoever judges the record keeps this; any ledger shown later must contain it")
+    print("PASS" if not bad else "FAIL")
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
