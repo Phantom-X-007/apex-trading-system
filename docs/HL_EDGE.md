@@ -1902,3 +1902,18 @@ Gates, controls and the holdout rule are unchanged. If it fails, the opposite is
 It clears every test but the control, whose mean must be at or below zero. It is 1.8 sd above that control's mean and under its best run. Most of its strength by year is late 2022, on few events, and 2023 is about zero. It holds up a day late, unlike `warned_short`, so what it has is not a quick reaction to the notice.
 
 **The same failure twice.** Random shorts on other coins over the same floor earned 0.51 on `warned_short`'s days and 0.63 on these, hedged with BTC and at twice the base cost. So on these dates a hedged short on a thin coin was paid whichever coin was picked, and an event rule must beat that. It says nothing yet about whether such a short pays in general, because these controls hold only on event days and were seen after the fact. The rules are not changed for it: raises are not tried as a long, nor another floor, hold or cut size.
+
+
+## 33. What a dated future pays by being dated (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 206. Code: `apex/hl_term.py`. Rules were committed and pushed before any return of this trade was computed. The contract prices are those cluster 203's session downloaded, and I have read only their field names, dates and file count.
+
+A dated future must meet its underlying at expiry, so the premium is largely known at entry. Being long a perp costs funding instead. `basis_low` uses the premium to time the market. This holds the spread.
+
+- **Cluster 208: `term_carry`.** For BTC and ETH, half each. Each day's contract is the nearest with at least 7 days to run. Short it and long the perp when its premium over the perp, as a year's worth on the days left, beats the mean of the last 30 days' funding, also as a year's worth, by at least 2 %. At least 20 days of funding. Flat otherwise, and never the reverse. Decided at the close and held through the next day. Each leg costs the taker fee plus 2 bp, and a roll pays the future's leg both ways. Funding is charged on the perp. The control holds each contract the whole time it is chosen on a random side. Dates are `apex/hl_multi.py`'s.
+
+**What this figure is.** A return on notional and not on capital, with no volatility target. The Sharpe of a spread like this flatters it, as most days are small and the bad day is not in the data. Margin is not charged, and past work here shows that can undo a hedged book, so a survivor must have its margin measured before anything else. It holds at most about 10 contracts a year on two coins, so few independent bets.
+
+**Can it be traded from here?** Binance's futures API does not connect from this machine, and Binance has security incident notices dated from 2026-10-30, so a survivor is scored on paper only. It has no form on Hyperliquid, which lists no dated futures.
+
+Gates and the holdout rule are unchanged. If it fails, the opposite is not tried, and neither is another threshold, roll day or coin. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend` and beat that base on Sharpe and return on both date ranges, or it stays out.
