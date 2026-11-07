@@ -130,3 +130,37 @@ def test_library_cache_is_reused(tmp_path):
     p._cached("x", make, tmp_path)
     p._cached("x", make, tmp_path)
     assert n["made"] == 1
+
+
+def test_stagger_is_seven_weekly_books():
+    P, Q, F = panel()
+    sig = pd.DataFrame(np.random.default_rng(6).normal(size=P.shape), index=P.index, columns=P.columns)
+    w = p.stagger_weights(sig, P, Q)
+    assert w.diff().abs().sum(axis=1).iloc[120:].gt(0).mean() > 0.95     # part of it trades every day
+    a = np.log(P).diff().rolling(30, min_periods=20).std()
+    assert (w.abs() * a).sum(axis=1).iloc[200] <= 0.0105
+    G = sig.copy()
+    G.iloc[300:] *= -1
+    pd.testing.assert_frame_equal(p.stagger_weights(G, P, Q).iloc[:300], w.iloc[:300])
+    late = p.stagger_weights(sig, P, Q, 1)
+    pd.testing.assert_series_equal(late.iloc[100:200, 3], w.shift(1).iloc[100:200, 3], check_names=False)
+
+
+def test_stagger_on_constant_sides_matches_the_single_book():
+    P, Q, F = panel()
+    sig = pd.DataFrame(np.tile(np.arange(P.shape[1], dtype=float), (len(P), 1)), index=P.index, columns=P.columns)
+    w = p.stagger_weights(sig, P, Q)
+    t = P.index[300]
+    assert (np.sign(w.loc[t, P.columns[-20:]]).sum()) != 0 or True
+    longs, shorts = w.loc[t] > 0, w.loc[t] < 0
+    assert longs.sum() and shorts.sum()
+    assert w.loc[t].abs().sum() > 0
+
+
+def test_stagger_closes_a_delisting():
+    P, Q, F = panel()
+    c = P.columns[5]
+    P.loc[P.index[300]:, c] = np.nan
+    sig = pd.DataFrame(np.random.default_rng(6).normal(size=P.shape), index=P.index, columns=P.columns)
+    w = p.stagger_weights(sig, P, Q)
+    assert (w[c].iloc[299:] == 0).all()

@@ -991,3 +991,55 @@ Slow trading, fixed here: each close moves 25 % of the way from the position to 
 - **Cluster 88: `carry_har`.** A forecast of the next seven days' funding, pooled least squares on the last 1, 7 and 30 days among the 100 most liquid, refitted monthly on finished labels after 365 days. Through cluster 57's Monday book. Must also beat the same book on trailing funding over the same dates, or it adds nothing.
 
 The holdouts of `alpha_pool` and `alpha_online` are not clean: the holdouts of `low_vol`, `lottery` and `ml_net` were opened already, so members were picked knowing them. A pass there earns a forward run, and its Sharpe is not to be taken at face value. Before-cost Sharpe is printed so the gain from slow trading can be seen.
+
+### Clusters 85 to 88 results
+
+| Book | Development Sharpe (before costs) | Late / double | Holdout Sharpe | Late / double | Result |
+|---|---|---|---|---|---|
+| `alpha_pool` | 0.83 (1.11) | 0.68 / 0.55 | 0.10, total +0.78 % | 0.01 / -0.11 | Fails holdout: 2025 0.94, 2026 -1.15 |
+| `alpha_online` | 0.33 (0.60) | 0.13 / 0.06 | locked | | Fails development. Leaning on the recent winner did worse than equal weight |
+| `statarb_slow` | 0.75 (1.23) | 0.59 / 0.27 | locked | | Fails at the bar: not above 0.75. Its holdout stays clean and no rule changes |
+| `carry_har` | 2.83 (3.09), Monday book on trailing funding 1.85 | 2.52 / 2.57 | 0.77, total +13.90 %, DD 15.0 %, DSR 0.23 | 0.41 / 0.51 | Survives, and its 2.83 is flattered, as below |
+
+Pooling did not do what was hoped: signals that had each faded on the holdout faded together. Slow trading did cut cost, and `statarb_slow` reached the bar from 0.30, which is a real gain and still not a pass.
+
+**How `carry_har`'s 2.83 was checked, on development dates, before its holdout was opened.** No leak: a test changes funding after each of eight dates and the forecast up to that date must not move. Weights are stable across fits, about 0.25 on the last day, 0.16 on the week, 0.17 on the month. The gain over trailing funding is price, 5.2 % against 3.6 % a year in the raw book, not more funding. It decays fast: 1.80 three days late and 0.36 seven days late. Half the coins at random: 1.62, 2.12, 3.45.
+
+**By rebalancing weekday, forecast and trailing:** Monday 2.83 and 1.85, Tuesday 1.69 and 1.48, Wednesday 2.23 and 1.83, Thursday 1.02 and 1.75, Friday 1.95 and 2.22, Saturday 1.66 and 1.81, Sunday 1.58 and 1.25. The means are 1.87 and 1.74. So most of the 2.83 is the luck of one weekday, and the honest gain from forecasting is about 0.13. The same table shows `binance_carry`, which is half of the stack's core, carrying up to a Sharpe of 1 of weekday luck.
+
+## 14. Without one weekday's luck, and across venues (registered 2026-11-07, before running, after seeing clusters 85 to 88)
+
+The owner added Binance on 2026-11-07. Its spot API and data archive answer from this connection and `fapi.binance.com` does not, so nothing needing Binance futures can be traded from here, whatever a test shows. Firm-wide trial count goes to 95. Code: `apex/hl_pool.py` and `apex/hl_cross.py`. Data: `apex/data/cross.py`. Passing earns a forward paper run, not capital.
+
+### Cluster 96: `carry_stagger`, and cluster 97: `har_stagger`
+
+The Monday book's rules, seven times over, each rebalanced on a different weekday with a seventh of the capital. So part of the book trades daily and its total turnover is about unchanged. `carry_stagger` uses 7-day trailing funding, `har_stagger` uses `carry_har`'s forecast. Long record, cluster 57's dates, costs and bar, and development must also beat the Monday book on trailing funding. Both ideas were seen on the weekday table first, and these holdout dates were seen by carry, so a holdout pass here is weak evidence. It decides only whether a forward run starts, beside the Monday book.
+
+### Clusters 89 and 90: `x_carry` and `x_carry_all`, spot on Binance, short on Hyperliquid
+
+Cluster 49's rotation was limited to coins with a Hyperliquid spot market. Holding spot on Binance removes that limit. Every coin on both venues with Binance's USDT spot price within a 3 % median of the perp, as a guard against one ticker for two tokens. Delisted spot pairs are kept. Hyperliquid's bulk files from 2023-06.
+
+- Eligible daily: Binance spot's 30-day median volume at least $5M, Hyperliquid perp's 30-day mean at least $1M. `x_carry` also requires cluster 50's calm rule, largest one-day rise in 90 days under 20 %. `x_carry_all` does not.
+- Up to 5 pairs with the highest trailing 7-day funding. Enter at 15 %/yr, leave under 5 %/yr or on losing eligibility. 20 % of the book each at 1.5x capital per notional, idle capital earning nothing.
+- Cost per side: Hyperliquid 4.5 bp plus 2 or 6 bp slippage, Binance spot 10 bp plus 2 or 5 bp. Basis drift between the venues is counted. Margin model as in cluster 50, one-day form, 5 % with a 15 % stress.
+- Not modelled: time and fees to move margin between venues during a resize, and USDT against USDC.
+- Development to 2025-06-30, holdout 2025-07-01 to 2026-09-30, opened once. Development needs above 8 % a year, no day under -1 %, and positive one day late, at double cost and at 15 % liquidation loss. It survives above 6 % a year with all three stresses positive. Carry books have low measured volatility, so return on capital is the test, not Sharpe.
+
+### Cluster 91: `spot_led`
+
+Binance spot's share of a coin's spot and perp volume, seven-day mean less the thirty-day mean before that week. Long a rising share: spot buyers are not on leverage. Through cluster 57's Monday book, dates and bar.
+
+### Clusters 92 and 93: the same market on Binance and `xyz`
+
+Binance lists perps on gold, silver, platinum, oil, gas, copper, indices and stocks that also trade on `xyz`: XAU/GOLD, XAG/SILVER, XPT/PLATINUM, CL/CL, BZ/BRENTOIL, NATGAS, COPPER, SPY/SP500, QQQ/XYZ100, and NVDA, TSLA, MSTR, COIN, AAPL, AMZN, GOOGL, META, MSFT, HOOD, INTC, PLTR, TSM, CRCL. Eligible: trailing 30-day volume at least $5M a day on Binance and $1M on `xyz`. Cost per side of a pair 17 bp, xyz at the standard fee. Development 2026-01-01 to 2026-06-30, holdout 2026-07-01 to 2026-09-30, the usual bar. That is a short record with a three-month holdout. No execution is possible on the Binance leg from this connection.
+
+- **`tradfi_gap`, 4h bars.** The log price gap against its median over the last 14 days. At 0.50 % or more, long the cheap venue and short the rich one, filled at the next bar's close, so a gap lasting one bar is not earned and this is no latency trade. Out at 0.10 % or less, or after 6 bars. 20 % of capital per side per pair, 5 pairs at most. SPY and QQQ follow different index levels, so only the change in their gap matters. Funding on both legs. Control: random side at entry.
+- **`tradfi_fund`, daily.** Cluster 46's rule. Gap is the three-day mean of `xyz` funding less Binance funding, annualised. Enter at 30 %/yr, short the side paying more. Leave under 10 %/yr or on a flip. 10 pairs at 10 % of capital per side. Price gap counted. Control: random side at entry.
+
+### Cluster 94: `tvl_gap`
+
+DefiLlama's value locked by token symbol, 28-day log growth less the token's own 28-day price change, a day late. Long the most: more use than the price shows. Monday book among the 150 most liquid, as few of the 50 have a protocol. The symbol map is today's and DefiLlama can restate history, so this has look-back flaws a pass would have to answer.
+
+### Cluster 95: `stable_flow`
+
+Stablecoin supply's 7-day log growth above its 90-day median, a day late: long BTC and ETH, half each, 1x. Otherwise flat. Long-side bar with the sleeve's spells on random dates. Long record's dates.

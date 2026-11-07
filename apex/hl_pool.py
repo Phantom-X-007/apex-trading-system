@@ -1,4 +1,4 @@
-"""Trial clusters 85 to 88: one book from many weak signals, traded slowly. Rules are in docs/HL_EDGE.md section 13, committed before any of this ran.
+"""Trial clusters 85 to 88, 96 and 97: one book from many weak signals, traded slowly, and weekly books without the luck of one weekday. Rules are in docs/HL_EDGE.md section 13, committed before any of this ran.
 
 python -m apex.hl_pool run                     development only
 python -m apex.hl_pool run --open-holdout NAME opens the locked period, once, for a book that passed development
@@ -14,8 +14,8 @@ import pandas as pd
 
 from . import hl_quant as q
 from .backtest.metrics import sharpe
-from .broad import _vol, eligible, load_universe
-from .hl_edge import TARGET_VOL, _show, report
+from .broad import RISK_UNIT, _vol, eligible, load_universe
+from .hl_edge import TARGET_VOL, _show, balanced, report
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, TOP, _net, _sized, anomaly_signals, by_year
 from .hl_more import passes_neutral, survives
 from .portfolio import vol_target
@@ -136,6 +136,21 @@ def har_signal(F: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, min_days: int 
     return pd.DataFrame(out, index=F.index, columns=F.columns)
 
 
+def stagger_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: int = 0, top: int = TOP) -> pd.DataFrame:
+    """Cluster 57's book seven times, each rebalanced on a different weekday, with a seventh of the capital each. The same signal, without the luck of one weekday."""
+    elig = eligible(P, Q, top)[0]
+    dvol = np.log(P).diff().rolling(30, min_periods=20).std()
+    dvol = dvol.where(dvol > 0)
+    w = (balanced(sig.where(elig)) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0) * RISK_UNIT
+    out = None
+    for day in range(7):
+        x = w.where(pd.Series(P.index.dayofweek == day, index=P.index), np.nan).ffill().fillna(0.0)
+        out = x if out is None else out + x
+    out = (out / 7).shift(delay).fillna(0.0)
+    return out.where(P.shift(-1).notna(), 0.0)
+
+
 def _sized_w(w: pd.DataFrame, P, Q, F, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
     raw, n = _net(w, P, Q, F, cost_mult)
     return vol_target(raw, TARGET_VOL, 365), n
@@ -186,7 +201,18 @@ def books(P, Q, F) -> Dict[str, Tuple[Callable, Callable, Optional[Callable]]]:
         c = sharpe(_sized(base_carry, P, Q, F)[0][d.index[0]:d.index[-1]], 365)
         return sharpe(d, 365) > c, f"Same book on trailing funding SR {c:.2f}."
 
+    trailing = -F.rolling(7, min_periods=5).sum()
+
+    def noise_week(g):
+        return _sized_w(stagger_weights(pd.DataFrame(g.standard_normal(P.shape), index=P.index, columns=P.columns).where(P.notna()), P, Q), P, Q, F)[0]
+
+    def beats_monday(d: pd.Series) -> Tuple[bool, str]:
+        c = sharpe(_sized(trailing, P, Q, F)[0][d.index[0]:d.index[-1]], 365)
+        return sharpe(d, 365) > c, f"Monday book on trailing funding SR {c:.2f}."
+
     return {
+        "carry_stagger": (lambda d, c: _sized_w(stagger_weights(trailing, P, Q, d), P, Q, F, c), noise_week, beats_monday),
+        "har_stagger": (lambda d, c: _sized_w(stagger_weights(har, P, Q, d), P, Q, F, c), noise_week, beats_monday),
         "alpha_pool": (lambda d, c: _sized_w(trade_slowly(t_equal, P, delay=d), P, Q, F, c), noise_book, None),
         "alpha_online": (lambda d, c: _sized_w(trade_slowly(t_online, P, delay=d), P, Q, F, c), noise_book, None),
         "statarb_slow": (lambda d, c: _sized_w(statarb_slow(s, P, d), P, Q, F, c), lambda g: _sized_w(statarb_slow(s, P, rng=g), P, Q, F)[0], None),
@@ -202,12 +228,12 @@ def _note_opened(name: str) -> None:
         f.write(name + "\n")
 
 
-def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
+def run(open_holdout: Optional[str] = None, only=()) -> Dict[str, bool]:
     P, Q, F = load_universe()
     all_ = books(P, Q, F)
     out = {}
     for name, (book, control, extra) in all_.items():
-        if open_holdout and name != open_holdout:
+        if (open_holdout and name != open_holdout) or (not open_holdout and only and name not in only):
             continue
         out[name] = _judge(name, book, control, extra)
     if open_holdout:
@@ -222,5 +248,6 @@ if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument("cmd", choices=["run"])
     a.add_argument("--open-holdout")
+    a.add_argument("--only", nargs="*", default=())
     x = a.parse_args()
-    run(x.open_holdout)
+    run(x.open_holdout, x.only)
