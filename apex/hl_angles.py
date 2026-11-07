@@ -235,7 +235,7 @@ def run_bn_fade() -> bool:
     print(f"bn_fade {r.index[0].date()} to {r.index[-1].date()}: {len(r)} weekends, {int(both.iloc[-200].sum())} markets on both venues at the end, mean {r.mean():+.3%} a weekend, t {t:.2f}, total {(1 + r).prod() - 1:+.2%}, late mean {late.mean():+.3%}, double cost mean {double.mean():+.3%}, random side mean {np.mean(control):+.3%} sd {np.std(control):.3%}, best of 200 {np.max(control):+.3%}, share of weekends up {(r > 0).mean():.0%}. {'REPLICATES' if ok else 'does not replicate'}", flush=True)
     xr = cross_fade(X, X, liquid, vol, XYZ_SIDE_COST)
     j = pd.concat({"binance": r, "xyz": xr}, axis=1).dropna()
-    print(f"{'':8s}xyz, same markets, weekends and rule, {XYZ_SIDE_COST:.1f} bp a side: mean {xr.mean():+.3%}, t {weekend_t(xr):.2f}. Correlation by weekend with Binance {j.corr().iloc[0, 1]:+.2f} over {len(j)}", flush=True)
+    print(f"{'':8s}xyz, same markets, weekends and rule, {XYZ_SIDE_COST:.1f} bp a round: mean {xr.mean():+.3%}, t {weekend_t(xr):.2f}. Correlation by weekend with Binance {j.corr().iloc[0, 1]:+.2f} over {len(j)}", flush=True)
     print(f"{'':8s}Signal read on xyz and earned on Binance: mean {cross_fade(X, B, liquid, vol, BN_SIDE_COST).mean():+.3%}. Signal read on Binance and earned on xyz: mean {cross_fade(B, X, liquid, vol, XYZ_SIDE_COST).mean():+.3%}", flush=True)
     return ok
 

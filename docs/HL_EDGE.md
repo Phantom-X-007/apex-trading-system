@@ -1155,3 +1155,35 @@ The list did not rescue the failed signals: each did well in 2025 and lost in 20
 The registered rule on Binance's own 4h closes, among the markets in section 14's list: move from Saturday 00:00 to Sunday 20:00 of 1 % or more, against it from Sunday 20:00 to Monday 04:00, inverse 30-day volatility, $1M trailing median volume. Cost 16 bp a round. Funding is left out, as the only Binance record here is daily and the window is 8 hours, so it should be small against the result. All weekends in the archive.
 
 It **replicates** with a positive mean per weekend, t of at least 1.5, positive when a bar late and at double cost, a random side's mean at or below zero, and at least 20 weekends. Failure lowers confidence in `weekend_fade`, and that would be said plainly. Reported beside it, as readings: `xyz` on the same markets and rule at 17.5 bp, the correlation by weekend, and the signal read on one venue and earned on the other.
+
+### Cluster 112 result: `weekend_fade` does not replicate on Binance
+
+31 weekends, 2026-01-26 to 2026-10-26. +0.356 % a weekend, t 0.96, total +10.95 %, up on 45 %. A bar late +0.041 %, double cost +0.196 %, a random side -0.150 %. It misses on t, the bar of 1.5. It is positive and beats a random side, so this is thin evidence rather than a refutation, and the record is short.
+
+On those shared markets the `xyz` version of the rule makes -0.206 % at 17.5 bp, t -0.80. That cost is above what the book assumes for most of them. The correlation by weekend with Binance is +0.75.
+
+### Where `weekend_fade`'s money came from (a diagnosis, `scripts/fade_where.py`)
+
+The book's own 43 weekends, its own rule and cost, +0.633 % a weekend, split by leg:
+
+| Part | Share of the book | Adds a weekend | t |
+|---|---|---|---|
+| On Binance too | 52 % | +0.146 % | 1.05 |
+| `xyz` only | 48 % | **+0.486 %** | 3.06 |
+| 2026-01-26 to 2026-05-31 | 40 % | +0.077 % | 0.60 |
+| 2026-06-01 on | 54 % | **+0.468 %** | 2.62 |
+| Sold after a rise | 69 % | +0.513 % | 2.61 |
+| Bought after a fall | 31 % | +0.120 % | 0.78 |
+| Moves of 1 % to 3 % | 87 % | +0.427 % | 2.14 |
+| Moves of 3 % to 6 % | 12 % | +0.213 % | 2.55 |
+| Moves over 6 % | 2 % | -0.007 % | -0.20 |
+
+Five of 71 names make 45 % of the total. Without the best three weekends, the total is +14.86 % against +30.54 %. The largest gains are on smaller, recently listed `xyz`-only markets, a mean leg net of +1.2 % since June against an assumed cost of 0.19 %. These are also where delisted markets are missing and where a real weekend spread could be well over what is assumed, and the weekday tape does not measure those hours.
+
+This does not change a rule, and it is not a reason to drop or filter these legs: such a filter would be chosen on this table. It lowers how far to trust the fade, and so `full_stack`. `full_stack` with no fade edge was 24.07 % a year, and that is the figure to plan around until the forward record says otherwise. The first real weekend cost, due from 2026-11-08, should be read by market, for the small ones first.
+
+### Cluster 113: read the move on Binance, trade it on `xyz` (run 2026-11-07, seen in part first)
+
+Cluster 112's reading looked good: +0.429 % a weekend at 17.5 bp, t 1.36, against -0.206 % with `xyz`'s own signal. It does not hold up. Without the best three weekends it is +0.083 %, t 0.30, a bar late +0.203 %. When Binance moved 1 %, `xyz` moved the same way 97 % of the time, with a median gap of 0.06 %, so the two signals are nearly one signal and the difference is which few markets cross 1 %. Not added, and it could not trade from this connection: Binance's perp prices are only available here a day later, from the archive. Firm-wide trial count goes to 111.
+
+That 0.06 % does say `xyz`'s weekend prices follow another venue's closely, which is a point for the data.
