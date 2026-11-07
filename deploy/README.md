@@ -43,6 +43,8 @@ The first scoring pass takes about 15 minutes, as it paces its requests. The hou
 
 A server has no screen. Set `APEX_ALERT_URL` in `deploy/.env` to anything that takes a plain POST, such as a private [ntfy](https://ntfy.sh) topic with a long random name, and put its app on your phone. Treat the name like a password: anyone who has it can read the alerts. Without this, problems reach only `logs/hl_alerts.log` and the status view.
 
+Those alerts run on the server, so they cannot say the server itself has stopped. For that, set `APEX_HEARTBEAT_URL` to a dead-man check that alerts when its pings stop, such as a free [healthchecks.io](https://healthchecks.io) check with a period of 1 hour and a grace of 1 hour, connected to the same ntfy topic. The tick pings it after every hourly pass.
+
 ## Testnet
 
 In `deploy/.env` on the server, never in the repo or in chat. Use a wallet made only for testnet:

@@ -126,13 +126,32 @@ def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:
     return done
 
 
+def heartbeat(url: str = "", get: Callable = None) -> str:
+    """A dead-man signal to an outside check such as healthchecks.io, which tells the owner when the pings stop. The alerts in hl_health run on
+    this server, so they cannot say that the server itself has stopped. Sent after every pass, whatever its steps did: step faults are hl_health's to report."""
+    url = (url or os.environ.get("APEX_HEARTBEAT_URL", "")).strip()
+    if not url:
+        return "off"
+    try:
+        if get is None:
+            import requests
+            get = requests.get
+        get(url, timeout=10).raise_for_status()
+        return "sent"
+    except Exception as e:                 # a failed ping must never stop the loop; the outside check then alerts, which is right
+        return f"failed: {type(e).__name__}"
+
+
 if __name__ == "__main__":
     os.chdir(ROOT)
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument("--loop", action="store_true")
     x = a.parse_args()
     if not x.loop:
-        sys.exit(0 if all(once().values()) else 1)
+        ok = all(once().values())
+        print("heartbeat", heartbeat(), flush=True)
+        sys.exit(0 if ok else 1)
     while True:
         once()
+        print("heartbeat", heartbeat(), flush=True)
         time.sleep(seconds_to_next(pd.Timestamp.now(tz="UTC")))

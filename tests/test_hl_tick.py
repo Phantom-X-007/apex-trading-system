@@ -72,3 +72,21 @@ def test_no_source_file_is_left_out_of_git():
 def test_tick_has_no_mainnet_option():
     src = Path("scripts/hl_tick.py").read_text(encoding="utf-8")
     assert "mainnet" not in src.replace("There is no mainnet path", "")
+
+
+def test_the_heartbeat_is_off_without_a_url_and_never_raises(monkeypatch):
+    monkeypatch.delenv("APEX_HEARTBEAT_URL", raising=False)
+    assert tick.heartbeat() == "off"
+    sent = []
+
+    class R:
+        def raise_for_status(self):
+            pass
+
+    assert tick.heartbeat("https://hc.example/abc", get=lambda url, timeout: sent.append(url) or R()) == "sent"
+    assert sent == ["https://hc.example/abc"]
+
+    def down(url, timeout):
+        raise ConnectionError("no route")
+
+    assert tick.heartbeat("https://hc.example/abc", get=down) == "failed: ConnectionError"
