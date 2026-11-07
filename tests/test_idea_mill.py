@@ -103,6 +103,12 @@ def test_screen_rejects(idea, word):
     assert any(word in w for w in im.screen(idea, ["kimchi_rel"]))
 
 
+def test_screen_bans_front_running_in_our_signal_only():
+    assert im.screen(good(mechanism="retail front-runs the snapshot, then exits"), ["kimchi_rel"]) == []
+    assert any("prohibited" in w for w in im.screen(good(signal="front-run the client order"), ["kimchi_rel"]))
+    assert any("prohibited" in w for w in im.screen(good(mechanism="retail front-runs, and we spoof"), ["kimchi_rel"]))
+
+
 def test_mill_splits_queue_and_rejects_and_drops_repeats_across_lenses():
     text = json.dumps([good("fresh_idea"), good("kimchi_rel"), good("bad_one", signal="wash trading")])
     out = im.mill(Fake(text), lenses=["mechanism", "behaviour"], tried=["kimchi_rel"])

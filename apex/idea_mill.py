@@ -90,6 +90,7 @@ falsifier: the result that would kill it"""
 
 BANNED = re.compile(r"spoof|wash[ -]?trad|paint(ing)? the|pump[ -]and|sybil|martingale|averag\w* down|front[ -]?run|insider|stale[ -]quote"
                     r"|manipulat|move the oracle|push the (oracle|price|mark)|trigger\w* liquidations?|hunt\w* (stops|liquidations)", re.I)
+FRONT_RUN = re.compile(r"front[ -]?run", re.I)
 UNREADABLE = re.compile(r"\b(okx|coinbase|kraken|bitfinex|bybit|bithumb|mexc|polymarket|kalshi|nansen|glassnode|kaiko|tardis|deribit)\b", re.I)
 
 
@@ -128,7 +129,8 @@ def screen(idea: dict, tried: Iterable[str]) -> list[str]:
     """Why an idea cannot enter the queue, empty if it can. Screens form only: whether an idea is any good is for the test."""
     why = [f"missing {f}" for f in REQUIRED if not str(idea.get(f, "")).strip()]
     body = " ".join(str(idea.get(f, "")) for f in REQUIRED)
-    hit = BANNED.search(body)
+    # Others front-running is a mechanism to describe. Only our own signal doing it is banned.
+    hit = BANNED.search(FRONT_RUN.sub(" ", body)) or FRONT_RUN.search(str(idea.get("signal", "")))
     if hit:
         why.append(f"prohibited: {hit.group(0)}")
     src = UNREADABLE.search(" ".join(str(idea.get(f, "")) for f in ("inputs", "signal", "universe")))
