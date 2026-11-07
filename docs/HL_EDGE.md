@@ -1660,3 +1660,14 @@ The first seven are section 18's market-neutral book on Binance's list at seven 
 - **Cluster 181: `cot_pressure`.** Eleven ETF stand-ins, ETF dates: development 2007 to 2018, holdout 2019 to 2026-09-30. From the CFTC's legacy futures report, speculators' net share of open interest, against its own prior three years, 52 weeks at least. Follows speculators, as hedging pressure says it should. Long the top third, short the bottom, inverse 60-day volatility, gross of one, volatility targeted as the crypto books are. A report dated Tuesday is out on Friday and first used at the Monday close, a little later than it could be. Cost 10 bp a side and 10 %/yr on longs, nothing paid to shorts, which also pay dividends in the ETF's close. At least six markets with a signal or it is flat. The control is random scores on the same report days. If it fails, the opposite is not tried.
 
 Gates, controls and the holdout rule are unchanged. Passing development earns one look at the holdout. Surviving the holdout changes no book: a new sleeve still has to add return to the netted book and go through forward dates.
+
+### Clusters 173 to 181 on development, and what a survivor must do, fixed before any holdout opens
+
+Development on Binance's list, with this venue's coins capped beside it: `unlock_180` 1.70 (2.36), `unlock_365` 1.52 (1.75), `dilution_past` 1.25 (1.90), `token_age` 1.07 (1.98), `near_high` 0.87 (0.12). All five pass their bar. `dilution_turn` -0.52, `wiki_surge` -1.18, `wiki_quiet` -0.38 under random spells' 0.36, and `cot_pressure` -0.80 all fail, and their holdouts stay locked. `cot_pressure` and `wiki_surge` are well above their controls, -1.94 and -1.50, but that is only because a random book pays heavy costs; they lose money, and neither opposite is tried.
+
+**Registered before opening the five holdouts:**
+
+1. A survivor needs a Sharpe over 0.5 and both stresses positive on Binance's list, as before.
+2. Then the netted test on this venue's coins, capped at 5 % after netting. `pm_core_b`'s equal-risk carry plus `unlock_blend` is the base. A sleeve is added at the same size. It goes forward as its own paper book only if both Sharpe and return beat the base on **development** dates (2023-06-13 to 2025-06-30) and on holdout dates. Failing either keeps it out of the stack, whatever it scored alone.
+3. `dilution_past` has a second job: its result is written down as the measure of how much of the unlock effect does not depend on today's schedule, whether or not it joins.
+4. `unlock_180` and `unlock_365` replace nothing. The blend stays the written choice. They read the most of today's schedule, so their holdout reads are the most exposed to hindsight of anything in this document.
