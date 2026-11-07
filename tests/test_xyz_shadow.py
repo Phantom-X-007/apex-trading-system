@@ -423,3 +423,37 @@ def test_record_borrow_keeps_the_supply_rate_too(tmp_path):
     assert r.iloc[-1] == 0.05
     assert pd.read_parquet(tmp_path / "usdc_supply.parquet")["rate"].iloc[-1] == 0.0322
     assert hs.record_borrow(tmp_path, lambda b: {"borrowYearlyRate": "0.06"}, now + pd.Timedelta(days=1)).iloc[-1] == 0.06
+
+
+def _watch_frames(level=0.001):
+    idx = pd.date_range("2026-01-01", periods=300)
+    cols = [f"C{i}" for i in range(30)]
+    rng = np.random.default_rng(3)
+    f7 = pd.DataFrame(rng.normal(0, level, (300, 30)) * 7, index=idx, columns=cols)
+    V = pd.DataFrame(1e8, index=idx, columns=cols)
+    return -f7, V
+
+
+def test_funding_watch_quiet_when_usual_and_alerts_when_it_shrinks_or_hype_falls():
+    from apex.fund import hl_shadow as hs
+    sig, V = _watch_frames()
+    hype = pd.Series(0.10 / 8760, index=pd.date_range("2026-01-01", periods=7000, freq="h"))
+    w = hs.funding_watch(sig, V, hype)
+    assert w["low"] is False and w["carry_spread_30d"] > 0
+    assert w["hype_funding_30d"] == pytest.approx(0.10, abs=1e-3)
+    shrunk = sig.copy()
+    shrunk.iloc[-30:] *= 0.2
+    assert hs.funding_watch(shrunk, V, hype)["low"] is True
+    assert hs.funding_watch(sig, V, hype * 0.3)["low"] is True
+
+
+def test_funding_watch_annualises_the_seven_day_sum():
+    from apex.fund import hl_shadow as hs
+    idx = pd.date_range("2026-01-01", periods=60)
+    cols = [f"C{i}" for i in range(30)]
+    daily = pd.Series(np.linspace(-0.001, 0.001, 30), index=cols)
+    f7 = pd.DataFrame([daily.to_numpy() * 7] * 60, index=idx, columns=cols)
+    V = pd.DataFrame(1e8, index=idx, columns=cols)
+    w = hs.funding_watch(-f7, V, pd.Series(dtype=float))
+    top, bottom = daily.nlargest(10).mean(), daily.nsmallest(10).mean()
+    assert w["carry_spread_30d"] == pytest.approx(round((top - bottom) * 365, 4), abs=2e-3)

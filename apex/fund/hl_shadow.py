@@ -41,6 +41,7 @@ WARMUP_DAYS = 45
 INTEREST_8H = 1e-4
 CLAMP_8H = 5e-4
 CASH_HURDLE = 0.04
+WATCH_DAYS, WATCH_BASE, WATCH_SHARE, WATCH_HYPE = 30, 180, 0.5, 0.055      # 5.5 % is the HYPE sleeve's own entry level
 WIDE_TOP = 100                     # cluster 126: carry_wide's list
 WIDE_SCALE = 4.56                 # the median vol scale of that book over its record
 STAGGER_SCALE = 3.75                # the same for the seven-weekday book, whose lower volatility takes a larger scale
@@ -337,6 +338,18 @@ def score_pm(hype: pd.DataFrame, carry_net: pd.Series, borrow: pd.Series, state:
     return out
 
 
+def funding_watch(signal: pd.DataFrame, V: pd.DataFrame, hype_hourly: pd.Series, days: int = WATCH_DAYS) -> dict:
+    """Carry and the HYPE sleeve both live on funding, and it has been shrinking. What the book's shorts pay over its longs, and HYPE's own rate, against their last half year. Reads only."""
+    elig = universe(V, WIDE_TOP, 1e6)[0]
+    side = balanced(signal.where(elig))
+    f7 = -signal
+    spread = (f7.where(side < 0).mean(axis=1) - f7.where(side > 0).mean(axis=1)).dropna() / 7 * 365     # the signal is a 7-day sum
+    now, usual = float(spread.tail(days).mean()) if len(spread) else float("nan"), float(spread.tail(WATCH_BASE).median()) if len(spread) else float("nan")
+    hype = float(hype_hourly.tail(24 * days).mean() * 24 * 365) if len(hype_hourly) else float("nan")
+    return {"carry_spread_30d": round(now, 4), "carry_spread_usual": round(usual, 4), "hype_funding_30d": round(hype, 4),
+            "low": bool((usual > 0 and now < WATCH_SHARE * usual) or hype < WATCH_HYPE)}
+
+
 def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series, state: Path) -> dict:
     """Clusters 98 and 126: pm_core at 1 with the carry sleeve split over all seven weekdays, on 50 and on 100 names, for full_stack_7 and full_stack_w. Paper only, and the order runner still trades the Monday book."""
     from ..hl_pm import BORROW, pm_hype
@@ -469,6 +482,10 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
         out.update(score_ml(d, state))
     except Exception as e:                                 # the same: it must not stop hl_core's record or targets
         out["ml_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        out["funding_watch"] = funding_watch(d["signal"], d["V"], data["HYPE"].attrs["funding"])
+    except Exception as e:                                 # a watch must not stop the record
+        out["watch_error"] = f"{type(e).__name__}: {str(e)[:200]}"
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")

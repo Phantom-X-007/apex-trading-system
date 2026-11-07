@@ -148,6 +148,11 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         lines.append(f"Outcome markets: last scored {oa:.1f} h ago, {out_sum.get('books')} books. outcome_fair {f_.get('verdict')}, {f_.get('settled', 0)} settled, {f_.get('open', 0)} open. Locked gaps ${q_.get('usd_a_day', 0)} a day over {q_.get('days', 0)} days. Makers {out_sum.get('maker', {}).get('maker_gain_per_usd', 'n/a')} a dollar on {out_sum.get('maker', {}).get('trades', 0)} settled trades")
         if oa > BOOK_STALE_H:
             bad.append(f"outcome market recording is stale: {oa:.0f} h old, and these markets keep no history, so the gap cannot be filled")
+    fw = s.get("funding_watch") or {}
+    if fw:
+        lines.append(f"Funding watch: book's carry spread {fw.get('carry_spread_30d'):+.1%} a year over 30 days, usually {fw.get('carry_spread_usual'):+.1%}. HYPE funding {fw.get('hype_funding_30d'):+.1%}")
+        if fw.get("low"):
+            bad.append("funding is low: the 30-day carry spread is under half its usual level or HYPE's rate is under 5.5 %. Carry and the HYPE sleeve both live on funding, so expect far less than any backtest shows")
     if s.get("stagger_error"):
         bad.append(f"pm_core_7's paper score failed, so its forward record has a gap: {s['stagger_error']}")
     if s.get("ml_error"):

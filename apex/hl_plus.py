@@ -4,6 +4,7 @@ python -m apex.hl_plus run [--only NAME ...]   development only
 python -m apex.hl_plus run --open-holdout NAME opens the locked period, once, for a sleeve that passed development
 python -m apex.hl_plus pm_btc                  cluster 137
 python -m apex.hl_plus stack_max               cluster 138
+python -m apex.hl_plus cap                     cluster 141
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from .portfolio import vol_target
 
 OPENED = Path("reports/hl_plus_holdouts_opened.txt")
 TOP = 100
+COIN_CAP, CAP_GIVE = 0.05, 0.2
 PM_BTC_SPLIT, PM_BTC_END = "2025-12-31", "2026-09-30"
 PM_BTC_DEV, PM_BTC_HOLD, PM_BTC_RISE = 0.08, 0.06, 1.0
 
@@ -145,6 +147,43 @@ def stack_sum(core: pd.Series, fade: pd.Series, share: float, *others: pd.Series
     return r
 
 
+def capped(w: pd.DataFrame, scale: pd.Series, cap: float = COIN_CAP) -> pd.DataFrame:
+    """Positions as a share of capital after the book's vol scale, none past the cap. What is cut is not moved elsewhere."""
+    return w.mul(scale.reindex(w.index).fillna(1.0), axis=0).clip(-cap, cap)
+
+
+def passes_cap(dev: float, wide_dev: float, hold: float, wide_hold: float, late: float, double: float, squeeze: float, wide_squeeze: float) -> bool:
+    return dev >= wide_dev - CAP_GIVE and hold >= wide_hold - CAP_GIVE and late > 0 and double > 0 and squeeze > wide_squeeze / 2
+
+
+def run_cap() -> bool:
+    from .hl_hold import shock_squeeze, vol_scale
+    D = extended_panel(HL_HOLD[1])
+    P, cols = D["P"], list(D["P"].columns)
+    sig = -binance_funding(cols, P.index).rolling(7, min_periods=5).sum().reindex(columns=cols)
+    w0 = hl_weights(sig, D, top=TOP)
+    raw = hl_net(w0, D)[0]
+    scale = vol_scale(raw)
+    wide = raw * scale.reindex(raw.index)
+
+    def book(delay=0, c=1.0):
+        return hl_net(capped(hl_weights(sig, D, delay, top=TOP), scale), D, c)[0]
+
+    r = book()
+    dev, wdev, hold, whold = [sharpe(x[a:b], 365) for x, (a, b) in ((r, HL_DEV), (wide, HL_DEV), (r, HL_HOLD), (wide, HL_HOLD))]
+    late, double = sharpe(book(1)[HL_HOLD[0]:HL_HOLD[1]], 365), sharpe(book(0, 2.0)[HL_HOLD[0]:HL_HOLD[1]], 365)
+    days = w0.loc[HL_HOLD[0]:HL_HOLD[1]].index
+    wc, wu = capped(w0, scale), w0.mul(scale.reindex(w0.index).fillna(1.0), axis=0)
+    sq = lambda w, n, m: min(shock_squeeze(w.loc[t], n, m) for t in days)
+    ok = passes_cap(dev, wdev, hold, whold, late, double, sq(wc, 1, 3.0), sq(wu, 1, 3.0))
+    h = r[HL_HOLD[0]:HL_HOLD[1]]
+    print(f"carry_cap at {COIN_CAP:.0%} a coin: development {dev:.2f} against {wdev:.2f}, holdout {hold:.2f} against {whold:.2f}, late {late:.2f}, double {double:.2f}, annual on the holdout {(1 + h).prod() ** (365 / len(h)) - 1:+.1%} against {(1 + wide[HL_HOLD[0]:HL_HOLD[1]]).prod() ** (365 / len(h)) - 1:+.1%}, DD {(1 - (1 + h).cumprod() / (1 + h).cumprod().cummax()).max():.2%}. {'PASSES' if ok else 'FAILS'}", flush=True)
+    print(f"  largest position, median and most: uncapped {wu[days[0]:days[-1]].abs().max(axis=1).median():.1%}, {wu[days[0]:days[-1]].abs().max(axis=1).max():.1%}. Capped {wc[days[0]:days[-1]].abs().max(axis=1).max():.1%}", flush=True)
+    for n, m, lab in ((1, 3.0, "largest short +300 %"), (5, 1.0, "5 largest shorts +100 %"), (5, 0.5, "5 largest shorts +50 %")):
+        print(f"  {lab:26s} worst: uncapped {sq(wu, n, m):+.2%}, capped {sq(wc, n, m):+.2%}", flush=True)
+    return ok
+
+
 def _note_opened(name: str) -> None:
     OPENED.parent.mkdir(parents=True, exist_ok=True)
     if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
@@ -203,7 +242,7 @@ def run(open_holdout: Optional[str] = None, only=()) -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("cmd", choices=["run", "pm_btc", "stack_max"])
+    a.add_argument("cmd", choices=["run", "pm_btc", "stack_max", "cap"])
     a.add_argument("--open-holdout")
     a.add_argument("--only", nargs="*", default=())
     v = a.parse_args()
@@ -211,5 +250,7 @@ if __name__ == "__main__":
         run_pm_btc()
     elif v.cmd == "stack_max":
         run_stack_max()
+    elif v.cmd == "cap":
+        run_cap()
     else:
         run(v.open_holdout, v.only)

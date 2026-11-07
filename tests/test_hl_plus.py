@@ -98,3 +98,21 @@ def test_stack_sum_adds_each_book_at_its_share_and_nothing_where_it_has_no_recor
     assert r.iloc[0] == pytest.approx(base + 0.5 * 0.03)
     assert r.iloc[2] == pytest.approx(base + 0.5 * 0.02)
     assert p.stack_sum(core, fade, 0.0, a, b).iloc[0] == pytest.approx(base)
+
+
+def test_capped_applies_the_scale_then_the_cap_and_keeps_signs():
+    idx = pd.date_range("2026-01-01", periods=2)
+    w = pd.DataFrame({"A": [0.01, 0.01], "B": [-0.03, -0.03]}, index=idx)
+    c = p.capped(w, pd.Series([2.0, 3.0], index=idx), 0.05)
+    assert c["A"].tolist() == [0.02, 0.03]
+    assert c["B"].tolist() == [-0.05, -0.05]
+
+
+def test_cap_bar():
+    good = (1.5, 1.6, 1.8, 1.97, 0.1, 0.1, -0.15, -0.5)
+    assert p.passes_cap(*good)
+    assert not p.passes_cap(1.3, 1.6, 1.8, 1.97, 0.1, 0.1, -0.15, -0.5)
+    assert not p.passes_cap(1.5, 1.6, 1.7, 1.97, 0.1, 0.1, -0.15, -0.5)
+    assert not p.passes_cap(1.5, 1.6, 1.8, 1.97, 0.0, 0.1, -0.15, -0.5)
+    assert not p.passes_cap(1.5, 1.6, 1.8, 1.97, 0.1, 0.0, -0.15, -0.5)
+    assert not p.passes_cap(1.5, 1.6, 1.8, 1.97, 0.1, 0.1, -0.3, -0.5)

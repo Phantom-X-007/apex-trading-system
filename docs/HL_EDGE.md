@@ -1333,3 +1333,49 @@ Section 18's bar, development: `hl_mom28` 0.00, `hl_amihud` -1.17, `hl_turnover`
 Each on these dates, Sharpe and return a year before compounding: `ts_trend` 0.77 and 8.0 %, `xs_ml_net` 0.37 and 4.1 %, macro -0.15 and -1.1 %. Correlation with the core: trend 0.31, ML 0.08, macro -0.08. So returns do add, and Sharpe falls as each weaker book is added. `ts_trend` carries most of the gain and macro subtracts on these dates. It stays in the forward book, as that rule was registered before this table was read. Its margin use has not been measured, and at this much exposure that is the first question an account must answer.
 
 Cluster 139 and 140 are forward records, with nothing to report yet.
+
+## 20. Can the stack be held, and what would hurt it (measured 2026-11-07)
+
+`python -m apex.hl_hold margin|capacity|crash`. Measurements on seen dates, with today's leverage limits. No rule changes and no trial is added. These do not replace an account.
+
+**Margin.** The venue limits 131 main-venue perps to 3x and 63 to 5x, so earlier use of one assumed leverage was too kind. Median gross on capital: carry on 50 names 0.85, on 100 names 1.05, trend 0.26, ML 0.54, macro 0.67. As a share of what the book's HYPE can back at 65 %, with HYPE held on 96 % of days:
+
+| Book | Median | 95th | Peak | Days over 1 | Peak at maintenance |
+|---|---|---|---|---|---|
+| `full_stack` | 0.34 | 0.50 | 0.56 | 0 % | 0.28 |
+| `full_stack_w` | 0.45 | 0.60 | 0.68 | 0 % | 0.34 |
+| `full_stack_max` | 0.76 | 0.93 | 1.05 | 2.6 % | 0.53 |
+
+So on this model the first two fit and `full_stack_max` is tight, and would need trimming on its fullest days. It rests on assumptions an account must test: that portfolio margin treats these books as modelled, that builder markets can use that room, and that no tier cuts leverage at size.
+
+**Capacity.** The square-root rule, a day's volatility times the root of the share of a day's volume, on the carry book and on the fade at a weekend depth assumed to be a fifth of a day's volume. Set against the measured tape it is on the high side at small size. `full_stack_w`, then without the fade:
+
+| Capital | Carry cost a year | Fade cost a weekend | `full_stack_w` | Without the fade |
+|---|---|---|---|---|
+| $10k | 0.67 % | 0.08 % | 73.8 % | 39.5 % |
+| $100k | 2.13 % | 0.26 % | 57.4 % | 37.4 % |
+| $1M | 6.73 % | 0.84 % | 15.0 % | 31.3 % |
+| $10M | 21.28 % | 2.58 % | -56.6 % | 13.5 % |
+| $50M | 47.59 % | 4.31 % | -85.1 % | -12.8 % |
+
+So this is a book for a small account. The fade stops paying somewhere between $100k and $1M, and the HYPE hedge's own limit, measured at $250k to $500k for a one-sweep build, comes first.
+
+**Crash.** Shocks to the positions held on each day from 2025-07-01 to 2026-09-30, carry on 100 names, worst day, then with trend:
+
+| Shock | Carry | With trend |
+|---|---|---|
+| Market -30 % | -4.31 % | -7.99 % |
+| Market +50 % | -8.48 % | -22.88 % |
+| 5 largest shorts +50 % | -15.41 % | -18.38 % |
+| 5 largest shorts +100 % | -30.82 % | -36.77 % |
+| **Largest short +300 %** | **-50.51 %** | -50.51 % |
+
+The actual worst day of ten months was -3.74 %, of which -2.66 % was the fade. So the record understates this. A short rising 300 % in a day is rare and has happened on this venue. A real liquidation may stop it sooner or may not, and that is not modelled.
+
+### Cluster 141: `carry_cap` (registered 2026-11-07, before running)
+
+No position in the carry book past 5 % of capital after its vol scale, with what is cut not moved elsewhere. Firm-wide trial count goes to 139. It passes if Sharpe stays within 0.2 of `carry_wide` on both development and holdout, is positive late and at double cost on the holdout, and at least halves the loss from the largest short rising 300 %. As a risk rule it is judged on what it costs, not on beating anything. If it passes it scores forward beside the rest.
+
+### A watch on funding
+
+Carry and the HYPE sleeve both live on funding. `x_carry` and `pm_btc` both show it shrinking. Each scoring run now records the book's 30-day carry spread against its 180-day median, and HYPE's 30-day rate, and status raises an alert when the spread is under half its usual level or HYPE's rate is under 5.5 %. It changes no position.
