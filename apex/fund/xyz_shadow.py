@@ -184,6 +184,7 @@ def score_stack_core(book: str, core_file: str, state: Path, now: pd.Timestamp, 
 TREND_SCALE = 0.97               # ts_trend's median vol scale over its record, for its raw forward score
 
 
+STACK_CORES = (("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet"), ("full_stack_c2", "pm_core_c2_daily.parquet"), ("full_stack_n", "pm_core_n_daily.parquet"), ("full_stack_m", "pm_core_m_daily.parquet"))
 UNLOCK_STACKS = (("full_stack_u", "unlock_hl_daily.parquet"), ("full_stack_u30", "unlock_30_hl_daily.parquet"))
 
 
@@ -246,7 +247,7 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         fade_days = pd.read_parquet(state / "weekend_fade_daily.parquet")["net"]
         out["full_stack"] = verdict("full_stack", append_days(state / "full_stack_daily.parquet", x.stack_return(core, fade_days)), now, core, start)
         out["stack_guard"] = verdict("stack_guard", append_days(state / "stack_guard_daily.parquet", x.stack_guard(core, fade_days)), now, core, start)
-    for book, core_file in (("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet"), ("full_stack_c2", "pm_core_c2_daily.parquet"), ("full_stack_n", "pm_core_n_daily.parquet"), ("full_stack_m", "pm_core_m_daily.parquet")):
+    for book, core_file in STACK_CORES:
         done = score_stack_core(book, core_file, state, now, start)
         if done:
             out[book] = done

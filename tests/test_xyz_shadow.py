@@ -740,3 +740,52 @@ def test_hourly_netted_uses_its_own_state_and_targets(monkeypatch):
     monkeypatch.setattr(se, "run", run)
     se.hourly(netted=True)
     assert seen["state"] == se.STATE_N and seen["targets_path"] == se.TARGETS_N
+
+
+def test_each_stack_is_paired_with_its_own_core():
+    from apex.fund import xyz_shadow as zs
+    assert dict(zs.STACK_CORES) == {"full_stack_7": "pm_core_7_daily.parquet", "full_stack_w": "pm_core_w_daily.parquet", "full_stack_c": "pm_core_c_daily.parquet", "full_stack_c2": "pm_core_c2_daily.parquet", "full_stack_n": "pm_core_n_daily.parquet", "full_stack_m": "pm_core_m_daily.parquet"}
+
+
+def test_the_book_reads_unlocks_at_30_days(tmp_path, monkeypatch):
+    from apex import hl_pm
+    from apex import hl_size as hz
+    from apex.fund import hl_shadow as hs
+    d, root, idx = _net_day(tmp_path)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=idx), 0))
+    seen, real = [], hz.unlock_signal
+
+    def spy(U, index, columns, days=14):
+        seen.append(days)
+        return real(U, index, columns, days)
+
+    monkeypatch.setattr(hz, "unlock_signal", spy)
+    hs.score_net(d, pd.DataFrame(index=idx), pd.Series(dtype=float), tmp_path, root)
+    assert seen == [30]
+
+
+def test_the_mix_moves_risk_and_the_runner_holds_the_equal_book(tmp_path, monkeypatch):
+    from apex import hl_onchain, hl_pm
+    from apex.fund import hl_shadow as hs
+    d, root, idx = _net_day(tmp_path, coins=60)
+    cols = d["P"].columns
+    wc = pd.DataFrame(0.0, index=idx, columns=cols)
+    wu = pd.DataFrame(0.0, index=idx, columns=cols)
+    wc["C0"], wu["C1"] = 0.001, 0.001              # one coin in each book, far under the cap
+    calls = iter([wc, wu])
+    monkeypatch.setattr(hs, "carry_weights", lambda *a, **k: next(calls))
+    seen = []
+
+    def score(w, P, V, F, start):
+        seen.append(w)
+        return pd.DataFrame({"net": 0.0}, index=idx)
+
+    monkeypatch.setattr(hs, "carry_score", score)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=idx), 0))
+    monkeypatch.setattr(hl_onchain, "mix_share", lambda s: pd.Series(0.5, index=idx))
+    hs.score_net(d, pd.DataFrame(index=idx), pd.Series(dtype=float), tmp_path, root)
+    n, m = seen[2].iloc[-1], seen[3].iloc[-1]
+    assert n["C0"] == pytest.approx(0.001 * hs.WIDE_SCALE) and n["C1"] == pytest.approx(0.001 * hs.UNLOCK_SCALE)
+    assert m["C0"] == pytest.approx(0.5 * n["C0"]) and m["C1"] == pytest.approx(1.5 * n["C1"])
+    t = __import__("json").loads((tmp_path / "stack_n_targets.json").read_text(encoding="utf-8"))
+    assert t["binance_sleeve_perps"]["C1"] == pytest.approx(round(0.5 * n["C1"], 5))    # stack_exec doubles it back

@@ -1541,3 +1541,21 @@ The two books at -0.15 correlation are what lift this. Trading the sum takes bar
 Carry and `unlock_30` as one book, and `smart_mix`, with HYPE and the fade, at no impact and at $100k and $500k, with margin and the crash shocks. A measurement. Firm-wide trial count goes to 158.
 
 **Forward rules, registered before the first day and whatever this shows:** `pm_core_n`, `full_stack_n`, `pm_core_m` and `full_stack_m` score on the 26-week rule and a 25 % drawdown limit, no capital and no orders. `full_stack_n` also gets its own paper runner, `state/hl_core_exec/stack_n`, which trades the netted book as one, with the cap on what is held.
+
+### Cluster 160 result
+
+With HYPE and the fade, ten months, seen dates, cost is the square-root impact on the book's own trades. **The fade's own impact is not charged in this table**, and section 20 found it stops paying near $500k, so at that size read the no-fade column.
+
+| Book | Capital | Stack | Sharpe | DD | Half fade | No fade | Use, median and peak |
+|---|---|---|---|---|---|---|---|
+| `carry_cap` | none charged | 82.0 % | 4.06 | 5.97 % | 60.1 % | 40.5 % | 0.45, 0.67 |
+| `carry_cap` | $100k | 78.2 % | 3.92 | 6.04 % | 56.8 % | 37.5 % | |
+| `carry_cap` | $500k | 73.7 % | 3.74 | 6.12 % | 52.7 % | 34.0 % | |
+| **Netted** | none charged | 97.4 % | 4.13 | 6.33 % | 73.7 % | 52.4 % | 0.50, 0.75 |
+| **Netted** | $100k | 92.6 % | 3.98 | 6.50 % | 69.4 % | 48.7 % | |
+| **Netted** | $500k | 86.7 % | 3.79 | 6.69 % | 64.3 % | 44.2 % | |
+| `smart_mix` | none charged | 102.7 % | 3.92 | 6.26 % | 78.4 % | 56.6 % | 0.54, 0.80 |
+| `smart_mix` | $100k | 96.7 % | 3.75 | 6.42 % | 73.1 % | 51.9 % | |
+| `smart_mix` | $500k | 89.4 % | 3.55 | 6.78 % | 66.7 % | 46.4 % | |
+
+The largest short rising 300 % costs -15.0 % in each. The netted book makes more with hardly more margin, 0.50 against 0.45, and its worst day is better, -3.30 % against -3.75 %. These months were carry's best.
