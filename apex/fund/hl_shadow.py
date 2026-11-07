@@ -443,11 +443,12 @@ def score_net(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series,
 
 
 def score_net_more(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series, state: Path, root: Optional[Path] = None) -> dict:
-    """Clusters 167 to 169. The netted book with other unlock signals. pm_core_b is the blend fixed before its holdout was opened. pm_core_90 was added after seeing the results, which forward dates can still judge fairly. Paper only."""
+    """Clusters 167 to 169. The netted book with other unlock signals. pm_core_b is the blend fixed before its holdout was opened. pm_core_90 was added after seeing the results, which forward dates can still judge fairly. Clusters 190 and 193: pm_core_band and pm_core_slow are pm_core_b trading less. Paper only."""
     from ..data.unlocks import OUT
     from ..hl_pm import BORROW, pm_hype
     from ..hl_size import load_unlocks, unlock_signal
     from ..hl_supply import blend_signal
+    from ..hl_turnover import BAND_NARROW, band_path, sticky_scale
     P, V = d["P"], d["V"]
     seven = tuple(range(7))
     U = load_unlocks(P.index, P.columns, Path(root or OUT))
@@ -460,15 +461,24 @@ def score_net_more(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Se
     def row(x: pd.Series, fallback: float) -> pd.Series:
         return x.reindex(P.index).fillna(x.iloc[0] if len(x) else fallback)
 
-    for name, sig in signals.items():
-        wu = carry_weights(sig, P, V, days=seven, top=WIDE_TOP, floor=1e6)
-        su = sleeve_scale(carry_score(wu, P, V, d["F"], start=MULTI_START)["net"], MULTI_START, UNLOCK_SCALE)
-        both = wc.mul(row(sc, WIDE_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP).add(wu.mul(row(su, UNLOCK_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP), fill_value=0.0).clip(-COIN_CAP, COIN_CAP)
-        net = carry_score(both, P, V, d["F"], start=MULTI_START)["net"]
+    def netted(a: pd.Series, b: pd.Series, wu: pd.DataFrame) -> pd.DataFrame:
+        return wc.mul(row(a, WIDE_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP).add(wu.mul(row(b, UNLOCK_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP), fill_value=0.0).clip(-COIN_CAP, COIN_CAP)
+
+    def write(name: str, held: pd.DataFrame) -> None:
+        net = carry_score(held, P, V, d["F"], start=MULTI_START)["net"]
         j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
         c = 0.5 * j["c"] + 0.5 * j["h"]
         c.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
         out[name] = verdict_turbo(c)
+
+    for name, sig in signals.items():
+        wu = carry_weights(sig, P, V, days=seven, top=WIDE_TOP, floor=1e6)
+        su = sleeve_scale(carry_score(wu, P, V, d["F"], start=MULTI_START)["net"], MULTI_START, UNLOCK_SCALE)
+        both = netted(sc, su, wu)
+        write(name, both)
+        if name == "pm_core_b":
+            write("pm_core_band", band_path(both, BAND_NARROW))
+            write("pm_core_slow", netted(sticky_scale(sc), sticky_scale(su), wu))
     return out
 
 

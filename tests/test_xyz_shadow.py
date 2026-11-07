@@ -792,7 +792,7 @@ def test_the_mix_moves_risk_and_the_runner_holds_the_equal_book(tmp_path, monkey
 
 
 def test_score_net_more_writes_both_books_on_their_own_signals_with_the_cap(tmp_path, monkeypatch):
-    from apex import hl_pm, hl_size, hl_supply
+    from apex import hl_pm, hl_size, hl_supply, hl_turnover
     from apex.fund import hl_shadow as hs
     d, root, idx = _net_day(tmp_path)
     monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=idx), 0))
@@ -818,10 +818,22 @@ def test_score_net_more_writes_both_books_on_their_own_signals_with_the_cap(tmp_
         return fixed
 
     monkeypatch.setattr(hl_supply, "blend_signal", stub_blend)
+    scales = []
+
+    def stub_sticky(x):
+        scales.append(x)
+        return pd.Series(0.0, index=d["P"].index)
+
+    monkeypatch.setattr(hl_turnover, "sticky_scale", stub_sticky)
     out = hs.score_net_more(d, pd.DataFrame(index=idx), pd.Series(dtype=float), tmp_path, root)
-    assert set(out) == {"pm_core_b", "pm_core_90"} and called == [1]
+    assert set(out) == {"pm_core_b", "pm_core_band", "pm_core_slow", "pm_core_90"} and called == [1]
+    assert (tmp_path / "pm_core_band_daily.parquet").exists() and (tmp_path / "pm_core_slow_daily.parquet").exists()
     assert asked == [90]                           # the blend is stubbed here, so this is the 90-day book's own request
     assert (tmp_path / "pm_core_b_daily.parquet").exists() and (tmp_path / "pm_core_90_daily.parquet").exists()
-    raw_b, held_b, raw_90, held_90 = seen[1], seen[2], seen[3], seen[4]    # carry's raw score first, then each book's raw and held
+    raw_b, held_b, band, slow, raw_90, held_90 = seen[1], seen[2], seen[3], seen[4], seen[5], seen[6]    # carry's raw score first, then the blend's raw, its held, its two variants, and the other book
+    turn = lambda w: w.diff().abs().sum().sum()
+    assert turn(band) < turn(held_b)               # the band trades less on the same targets
+    assert band.abs().max().max() <= hs.COIN_CAP + 1e-12 and slow.abs().max().max() <= hs.COIN_CAP + 1e-12
+    assert len(scales) == 2 and (slow.iloc[-1] == 0.0).all() and not (held_b.iloc[-1] == 0.0).all()   # the slow book sizes both sleeves by what sticky_scale gave, here nothing
     assert not raw_b.iloc[-1].equals(raw_90.iloc[-1])
     assert held_b.abs().max().max() <= hs.COIN_CAP + 1e-12 and held_90.abs().max().max() <= hs.COIN_CAP + 1e-12

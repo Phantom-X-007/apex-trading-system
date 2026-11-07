@@ -1755,3 +1755,21 @@ Firm-wide trial count goes to 191. Code: `apex/hl_turnover.py`. No new signal. M
 - **Cluster 193: `scale_slow`.** Each sleeve's volatility scale changes only when it has drifted more than 20 % from the value in use. The rest of the book is unchanged.
 
 On this venue's list, dates `HL_DEV` and `HL_HOLD`. The base has been seen on both, so the holdout is new only for the variants. **The bar:** Sharpe over 0.75, late stress and double cost positive, and it must beat the base on both Sharpe and return, both at standard costs and with square-root impact at $1M. All of that on development earns one look at holdout, where it must beat the base in the same four ways. Otherwise the book stays as it is. A survivor goes forward as a paper book beside the base, and changes no running book on this result.
+
+### Clusters 190 to 193 results: two pass, and most of what they add is not yet explained
+
+Rules went up in commit 4485033 before any variant ran. Each holdout was opened once.
+
+| Book | Development Sharpe, return | At $1M | Holdout Sharpe, return, DD | At $1M | Traded a year | Result |
+|---|---|---|---|---|---|---|
+| base | 2.14, +28.5 % | 1.70, +22.6 % | 2.35, +30.6 %, 6.14 % | 1.87, +24.4 % | 29x, 51x | |
+| `net_band` | 2.30, +30.3 % | 1.82, +24.0 % | 2.50, +32.3 %, 6.13 % | 1.99, +25.7 % | 25x, 46x | passes |
+| `net_band_wide` | 2.32, +30.5 % | 1.82, +23.8 % | 2.44, +30.7 %, 5.81 % | 1.86, +23.5 % | 22x, 40x | fails holdout at $1M |
+| `net_glide` | 1.62, +20.5 % | 1.41, +17.9 % | locked | locked | 18x | fails development |
+| `scale_slow` | 2.17, +30.1 % | 1.72, +23.8 % | 2.39, +32.3 %, 5.90 % | 1.90, +25.7 % | 29x, 52x | passes |
+
+**What the pass does not show.** Broken into parts, `net_band` saves only 0.3 to 0.5 points a year in trading cost, gives up 0.1 to 0.3 of funding and gains 1.2 to 1.5 of price return. The cost saving is the part with a reason. The price gain is what most of the pass rests on, I have no mechanism for it, and a 20-day block bootstrap of it has a 5th percentile below zero on both date ranges, -0.15 and -0.30 points. So it cannot be told from chance, and the fair expectation is nearer the cost saving than the headline. Trading a random half of each day's trades, the same cut in turnover with no rule about size, made 1.96 and 2.31 on average, with sd 0.15 and 0.16, so skipping small trades is better than skipping trades at random. That control was run after the holdouts, so it decides nothing.
+
+`scale_slow` holds more, 1.30x against 1.24x on holdout, so part of its added return is added exposure, though its drawdown was also lower. Capacity barely moves, as these rules remove many small trades and few dollars. The widest band shows the limit: past a point the book's lag costs what the trading saved.
+
+**The live runner already trades this way.** `apex/live/hl_core_exec.py` has a no-trade band of 0.30 % of equity, closes in full and has a $10 minimum, where the band tested here is 0.25 % and backtests of the base have none. So this result removes a small understatement of what the runner would do, rather than offering a new gain to switch on, and no runner changes. `pm_core_band` and `pm_core_slow` go forward as paper books beside `pm_core_b`.

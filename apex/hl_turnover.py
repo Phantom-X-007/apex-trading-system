@@ -62,7 +62,7 @@ def sticky_scale(scale: pd.Series, move: float = SCALE_MOVE) -> pd.Series:
         if now is None or abs(x / now - 1.0) > move:
             now = x
         out.append(now)
-    return pd.Series(out, index=scale.index)
+    return pd.Series(out, index=scale.index, dtype=float)
 
 
 def sleeves(D: Dict[str, pd.DataFrame], scaler: Callable[[pd.Series], pd.Series] = lambda s: s) -> pd.DataFrame:
