@@ -1815,3 +1815,13 @@ Where the idea came from: `apex/idea_mill.py`, where abliteration.ai's model pro
 **Weak points known now.** Tags begin in October 2023, so development is thin and late. A coin's release time is the catalog's, which could have been edited later. Tagged coins may simply be small falling coins, which the control on the same floor only partly removes. A perp can be delisted while held, and the book holds nothing into a day with no price, so the exit is at the last price and that may flatter it.
 
 Gates, controls and the holdout rule are unchanged. If it fails, the opposite is not tried, and neither is another floor or hold. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out.
+
+### Cluster 204 result: `warned_short` fails development, and its holdout stays locked
+
+| Book | Development Sharpe | Return a year, vol, DD | One day late | Double cost | Control mean, sd, best | DSR | Result |
+|---|---|---|---|---|---|---|---|
+| `warned_short` | 0.82 (2023 0.81, 2024 0.99) | +1.4 %, 1.7 %, 2.7 % | 0.35 | 0.67 | 0.51, 0.47, 1.36 | 0.20 | fails: control mean above zero |
+
+It clears the 0.75 bar, the late test and the double-cost test, and fails on the control. Shorting random coins over the same floor on the same days, hedged, earned 0.51 on average, and 0.82 is less than one standard deviation above that, so the notices cannot be told from being short thin coins at those dates. Being a day late cuts it by more than half, which also suggests that what is specific to the notice goes quickly. The book is flat most days and small, at 1.7 % vol.
+
+No other floor, hold or split into tags and delistings is tried, and the opposite is not tried. The notice data stays in `apex/data/notices.py`. The idea mill's first test therefore adds nothing to the book, and its other ideas stay unregistered.
