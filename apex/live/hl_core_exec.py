@@ -46,6 +46,7 @@ RESIZE_MOVE = 0.25
 HEDGE_GAP_ALERT = 0.01       # a share of equity left unhedged that gets written down as a fault
 CONFIRM_S = 20               # a limit that stays tripped until cleared by hand must not rest on one bad price
 MOVE_PREFIX = "HYPE moved"
+MIDS_WAITS_S = (5.0, 15.0, 40.0)   # seconds between reads of the prices: about a minute in all, well inside the hour
 
 
 class PaperSpot:
@@ -106,10 +107,22 @@ class TestnetSpot:
         return True, ""
 
 
-def mainnet_mids(post: Callable = requests.post) -> Dict[str, float]:
-    r = post(HL_MAINNET_INFO, json={"type": "allMids"}, timeout=15)
-    r.raise_for_status()
-    return {k: float(v) for k, v in r.json().items() if not k.startswith("@")}
+def mainnet_mids(post: Callable = requests.post, pause: Callable = time.sleep) -> Dict[str, float]:
+    """Read again through about a minute of 5xx, 429 or a dropped connection. The limits are looked at once an hour, so one failed read
+    skips them for an hour: on 2026-11-07 a 502 that lasted under a minute failed all four books' limit steps. A client error is not retried."""
+    for wait in MIDS_WAITS_S + (None,):
+        try:
+            r = post(HL_MAINNET_INFO, json={"type": "allMids"}, timeout=15)
+            r.raise_for_status()
+            return {k: float(v) for k, v in r.json().items() if not k.startswith("@")}
+        except requests.HTTPError as e:
+            code = getattr(e.response, "status_code", None)
+            if wait is None or (code is not None and code != 429 and code < 500):
+                raise
+        except (requests.ConnectionError, requests.Timeout):
+            if wait is None:
+                raise
+        pause(wait)
 
 
 def read_targets(path: Path = TARGETS) -> dict:

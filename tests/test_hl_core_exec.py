@@ -542,3 +542,46 @@ def test_targets_are_written_whole_or_not_at_all(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         hl_shadow.save_targets(path, {"as_of": "new"})
     assert json.loads(path.read_text(encoding="utf-8")) == {"as_of": "old"}
+
+
+class _Resp:
+    def __init__(self, code, body=None):
+        import requests
+        self.status_code, self.body, self._requests = code, body or {}, requests
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise self._requests.HTTPError(f"{self.status_code}", response=self)
+
+    def json(self):
+        return self.body
+
+
+def test_prices_survive_a_short_outage_of_the_info_api():
+    import requests
+    seq = [_Resp(502), requests.ConnectionError("reset"), _Resp(429), _Resp(200, {"HYPE": "10", "@1": "5"})]
+    waits = []
+
+    def post(url, json, timeout):
+        r = seq.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    assert hx.mainnet_mids(post, pause=waits.append) == {"HYPE": 10.0}
+    assert waits == list(hx.MIDS_WAITS_S) and sum(waits) <= 90       # inside the hour, so the limits still run
+
+
+def test_prices_give_up_after_the_waits_and_never_retry_a_client_error():
+    import requests
+    calls, waits = [], []
+
+    def down(url, json, timeout):
+        calls.append(1)
+        return _Resp(502)
+    with pytest.raises(requests.HTTPError):
+        hx.mainnet_mids(down, pause=waits.append)
+    assert len(calls) == len(hx.MIDS_WAITS_S) + 1 and waits == list(hx.MIDS_WAITS_S)
+    calls.clear()
+    with pytest.raises(requests.HTTPError):
+        hx.mainnet_mids(lambda url, json, timeout: calls.append(1) or _Resp(400), pause=waits.append)
+    assert len(calls) == 1
