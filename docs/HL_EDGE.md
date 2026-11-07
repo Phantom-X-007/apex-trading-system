@@ -1407,3 +1407,15 @@ Firm-wide trial count goes to 142. Code: `apex/hl_plus.py`. Section 18's bar and
 - **Cluster 142: `hl_trend100`.** Trend carries most of what `full_stack_max` adds. This is the same rule on the 100-coin list with a $1M floor. Must beat the trend rule on the 50-coin list.
 - **Cluster 143: `carry_agree`.** Carry's largest losses are shorts that keep rising. This keeps only the legs the coin's own trend supports: short a falling coin, long a rising one. Fewer legs and the two sides need not balance, so it can carry market exposure. Must beat `carry_cap`.
 - **Cluster 144: `carry_seasoned`.** Only coins with 90 days of prices here, since new listings are where violent moves are most common. Must beat `carry_cap`.
+
+### Clusters 142 to 144 results
+
+| Sleeve | Development | Must beat | Late / double | Holdout | Result |
+|---|---|---|---|---|---|
+| `hl_trend100` | 0.94 | 0.90, trend on 50 coins | 0.40 / 0.83 | 0.48, total +5.85 %, late 0.38, double 0.31 | Fails: under 0.5, though above the 50-coin rule's 0.40 |
+| `carry_agree` | 0.89 | 1.52, `carry_cap` | 0.83 / 0.79 | locked | Fails: dropping shorts on rising coins gave up more than it saved |
+| `carry_seasoned` | 1.03 | 1.52, `carry_cap` | 0.87 / 0.67 | locked | Fails: new coins are not where this book loses |
+
+The 50-coin trend rule's holdout Sharpe of 0.40 on this venue's list is lower than the 0.77 that the Binance-list trend book showed over `full_stack_max`'s ten months. The forward book uses this venue's list, so the +8.0 % a year it was credited with in cluster 138 is likely too high.
+
+The capped book's two filters both made carry worse, as did every earlier attempt to remove carry's risky coins: `carry_calm`, `binance_calm`, `carry_tight`. So capping size has worked where removing names has not. Failure testing of the margin, capacity, crash, cap, funding watch and runner code: 23 faults put in a throwaway copy, a clean copy passing first, and all 23 caught.
