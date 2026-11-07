@@ -1917,3 +1917,14 @@ A dated future must meet its underlying at expiry, so the premium is largely kno
 **Can it be traded from here?** Binance's futures API does not connect from this machine, and Binance has security incident notices dated from 2026-10-30, so a survivor is scored on paper only. It has no form on Hyperliquid, which lists no dated futures.
 
 Gates and the holdout rule are unchanged. If it fails, the opposite is not tried, and neither is another threshold, roll day or coin. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend` and beat that base on Sharpe and return on both date ranges, or it stays out.
+
+
+### Cluster 208 result: `term_carry` fails development, and its holdout stays locked
+
+| Book | Development Sharpe | Return a year on notional, vol, DD | One day late | Double cost | Control mean, sd, best | DSR | Result |
+|---|---|---|---|---|---|---|---|
+| `term_carry` | -3.75 (2022 -4.26, 2023 -4.12, 2024 -4.18) | -3.1 %, 0.8 %, 8.5 % | -3.74 | -5.45 | -0.62, 0.64, 0.79 | 0.00 | fails |
+
+Looked into after the result, on development only, as a figure that extreme could have been a fault. It is not one. Contracts meet the perp at the end as they should. Before cost it makes -0.24 % a year, Sharpe -0.30, and cost takes the rest over 255 trades, as the rule goes in and out 28 times per coin. That churn is a flaw of the rule, but fixing it would not help, since the spread held all the time also loses, -2.75 % and -2.81 % a year net.
+
+**Why.** The median premium is 6.3 % on BTC and 5.5 % on ETH, a year's worth, against 6.5 % of funding on each. The market prices the two as one thing, so there is no gap to hold. No variant is tried.
