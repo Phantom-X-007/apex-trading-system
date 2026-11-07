@@ -1265,3 +1265,7 @@ Firm-wide trial count goes to 126. Code: `apex/hl_outcomes.py`, recording every 
 - **Cluster 128: `question_arb`.** A question settles exactly one outcome Yes. Selling Yes on every named outcome for more than 1 in total locks in the excess, at the smallest size on the touch. Recorded per snapshot, once per question a day at its best, and reported as dollars a day. It decides nothing by itself: a figure of a few dollars a day says the gap is real and not worth building for. Selling needs a split or a holding, and how this converts in practice has not been seen on an account. This is locked profit from one book's own quotes, not stale-quote arbitrage against another venue, which stays off the list.
 
 A low-latency trade of very short binaries against the perp is left out on purpose: it is stale-quote arbitrage, and it needs a speed a retail connection does not have.
+
+### Clusters 114 and 115 results
+
+2,359 announcements on 72 names, 2016-01-14 to 2026-11-06. `earn_premium`: Sharpe -0.09, late -0.17, double cost -0.83, control mean -0.87, best 0.37. `pead`: Sharpe 0.01, late -0.04, double cost -0.77, control mean -0.72, best 0.13. Both fail development and their holdouts stay locked. Both beat their controls by more than a control's spread, so there may be something before cost, and at 10 bp a side with long funding it does not pay. No cost assumption is changed after seeing this.
