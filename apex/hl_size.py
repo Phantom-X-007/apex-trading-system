@@ -31,7 +31,7 @@ from .portfolio import vol_target
 
 OPENED = Path("reports/hl_size_holdouts_opened.txt")
 BLEND_DAYS = (3, 7, 14, 30)
-UNLOCK_DAYS, UNLOCK_TOP, UNLOCK_AHEAD = 14, 100, 40
+UNLOCK_DAYS, UNLOCK_TOP, UNLOCK_AHEAD = 14, 100, 400      # the loader must reach past the longest horizon read, or the last days have no signal
 HYPE_ADD, HYPE_DROP, HYPE_EXTRA, HYPE_MIN_GAIN = 0.15, 0.10, 1.0, 0.02
 LEVELS = (1.0, 1.5, 2.0, 3.0)
 CAPITAL = 100_000.0

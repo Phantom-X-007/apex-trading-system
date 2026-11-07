@@ -179,3 +179,13 @@ def test_rank_weights_are_smaller_for_a_wilder_coin():
     s = pd.DataFrame(np.tile(np.r_[np.full(60, 1.0), np.full(60, -1.0)] + np.arange(120) * 1e-6, (300, 1)), index=D["P"].index, columns=D["P"].columns)
     x = z.rank_weights(s, D).iloc[250]
     assert abs(x.iloc[10]) > 2 * abs(x.iloc[11])   # even columns are the calm ones
+
+
+@pytest.mark.parametrize("days", [14, 30, 60, 90])
+def test_every_horizon_has_a_signal_on_the_last_day_of_the_panel(tmp_path, days):
+    idx = pd.date_range("2024-01-01", periods=30)
+    pd.DataFrame({"unlocked": 100.0 * np.exp(np.arange(300) * 0.001)}, index=pd.date_range("2024-01-01", periods=300)).to_parquet(tmp_path / "A.parquet")
+    U = z.load_unlocks(idx, ["AUSDT"], tmp_path)
+    x = z.unlock_signal(U, idx, ["AUSDT"], days)["AUSDT"]
+    assert x.notna().all()
+    assert x.iloc[-1] == pytest.approx(-(np.exp(days * 0.001) - 1.0))
