@@ -116,6 +116,82 @@ def test_counts_split_by_the_registered_dates():
     assert hn.counts(s) == (2, 1)
 
 
+REAL_CELLS = ["Fellow Binancians,", "Binance Futures will update the leverage and margin tiers of IPUSDT, BANUSDT, and OMUSDT USD-M Perpetual Contracts at", "2025-02-23 07:30 (UTC),",
+              "Updates to Leverage & Margin Tiers:", "IPUSDT (USD-M Perpetual Contract)", "Previous Leverage and Margin Tiers", "New Leverage and Margin Tiers",
+              "Leverage Before Change", "Position Before Change (Notional Value in USDT)", "Maintenance Margin Rate Before Change",
+              "Leverage After Change", "Position After Change (Notional Value in USDT)", "Maintenance Margin Rate After Change",
+              "21 - 25x", "0 < Position ≤ 5,000", "1.00%", "16 - 20x", "5,000 < Position ≤ 10,000", "1.50%", "8x", "0 < Position ≤ 10,000", "1.50%", "11 - 15x", "10,000 < Position ≤ 30,000", "2.00%",
+              "USD-M STPTUSDT Perpetual Contract", "Previous Leverage and Margin Tiers", "9 - 10x", "0 < Position ≤ 5,000", "1.00%", "9 - 10x", "0 < Position ≤ 5,000", "2.00%",
+              "BANUSDT (USD-M Perpetual Contract)", "Previous Leverage and Margin Tiers", "20x", "0 < Position ≤ 5,000", "1.00%"]
+
+
+def test_parse_leverage_reads_old_and_new_maximum_and_leaves_out_half_tables():
+    assert dn.parse_leverage(REAL_CELLS) == {"IPUSDT": (25, 8), "STPTUSDT": (10, 10)}
+
+
+@pytest.mark.parametrize("cell,want", [("21 - 25x", 25), ("8x", 8), ("1 - 2 x", 2), ("1.00%", None), ("Fellow", None)])
+def test_max_leverage(cell, want):
+    assert dn.max_leverage(cell) == want
+
+
+def test_body_cells_walks_the_stored_tree_and_decodes():
+    body = '{"node":"root","child":[{"node":"element","child":[{"node":"text","text":"0 &lt; Position"},{"node":"text","text":"  "}]},{"node":"text","text":"8x"}]}'
+    assert dn.body_cells(body) == ["0 < Position", "8x"]
+
+
+@pytest.mark.parametrize("title,want", [
+    ("Updates on the Leverage & Margin Tiers of Multiple USD-M Perpetual Contracts (2025-02-23)", True),
+    ("Binance Futures Will Delist and Update the Leverage & Margin Tiers of USD-M REEFUSDT Perpetual Contract", False),
+    ("Updates on Funding Rate Settlement Frequency of USD-M BANUSDT Perpetual Contract", False),
+])
+def test_is_leverage_notice(title, want):
+    assert dn.is_leverage_notice(title) is want
+
+
+def test_leverage_events_count_unparsed_notices_and_keep_known_contracts():
+    rows = [{"title": "Updates on the Leverage & Margin Tiers of X", "release_ms": MS, "code": "a"},
+            {"title": "Updates on the Leverage & Margin Tiers of Y", "release_ms": MS, "code": "b"},
+            {"title": "Something else", "release_ms": MS, "code": "c"}]
+    bodies = {"a": '[' + ','.join('{"node":"text","text":%s}' % __import__("json").dumps(c) for c in REAL_CELLS) + ']', "b": '{"node":"text","text":"no table"}'}
+    e, read, empty = dn.leverage_events(rows, ["IPUSDT"], get=bodies.__getitem__, pause=0)
+    assert (read, empty) == (2, 1)
+    assert e[["coin", "before", "after"]].to_dict("records") == [{"coin": "IPUSDT", "before": 25, "after": 8}]
+
+
+def _too_many(after="7"):
+    import urllib.error
+    return urllib.error.HTTPError("u", 429, "slow", {"Retry-After": after} if after else {}, None)
+
+
+def test_cached_detail_reads_once_and_resumes_from_disk(tmp_path):
+    calls = []
+
+    def get(code):
+        calls.append(code)
+        return "BODY"
+    assert dn.cached_detail("a", get, tmp_path, sleep=lambda s: None) == "BODY"
+    assert dn.cached_detail("a", get, tmp_path, sleep=lambda s: None) == "BODY"
+    assert calls == ["a"]
+
+
+def test_cached_detail_waits_as_asked_on_429_then_gives_up_without_saving(tmp_path):
+    waits, seq = [], [_too_many("7"), "BODY"]
+
+    def get(code):
+        v = seq.pop(0)
+        if isinstance(v, Exception):
+            raise v
+        return v
+    assert dn.cached_detail("a", get, tmp_path, pause=0, sleep=waits.append) == "BODY"
+    assert waits[0] == 7.0
+
+    def always(code):
+        raise _too_many()
+    with pytest.raises(Exception):
+        dn.cached_detail("b", always, tmp_path, pause=0, sleep=lambda s: None, tries=2)
+    assert not (tmp_path / "b.json").exists()
+
+
 def test_cluster_is_registered_and_counted():
     from apex.hl_edge import FIRM_TRIALS
     from apex.idea_mill import EDGE_LOG

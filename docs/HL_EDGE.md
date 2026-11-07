@@ -1825,3 +1825,19 @@ Gates, controls and the holdout rule are unchanged. If it fails, the opposite is
 It clears the 0.75 bar, the late test and the double-cost test, and fails on the control. Shorting random coins over the same floor on the same days, hedged, earned 0.51 on average, and 0.82 is less than one standard deviation above that, so the notices cannot be told from being short thin coins at those dates. Being a day late cuts it by more than half, which also suggests that what is specific to the notice goes quickly. The book is flat most days and small, at 1.7 % vol.
 
 No other floor, hold or split into tags and delistings is tried, and the opposite is not tried. The notice data stays in `apex/data/notices.py`. The idea mill's first test therefore adds nothing to the book, and its other ideas stay unregistered.
+
+
+## 31. What the resting order book says (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 204. Code: `apex/hl_depth.py`, `apex/data/depth.py`. Rules were committed and pushed before any of these files was downloaded, except for one recent file each of BTC and APT, read for field names. No signal or return has been computed.
+
+Binance's archive holds `bookDepth` for its perps from 2023-01-01: dollars resting within 0.2, 1, 2, 3, 4 and 5 % of the price on each side, about every 30 seconds. No test here has read it. The sources audit that found it also found the archive's option summaries stop in October 2023 after about five months, so options are out, and that its liquidation and best-quote files stop in 2024.
+
+Each coin-day is the median through the day at each level. A file is half a megabyte, so every fifth day is read, which also moves through the weekdays. A sample stands for up to 10 days, then the signal is blank, and a file is used the day after its own day. Books are the market-neutral book of section 18 at seven weekdays, on the 100 most liquid, volatility target as usual, with random signals as the control. Files are read for coins on that list or joining it within 80 days, delisted coins included. Development is 2023-04-01 to 2024-12-31, as the signal needs 75 days of files, and holdout is 2025-01-01 to 2026-09-30.
+
+- **Cluster 205: `mm_exit`.** Dollars within 1 % on both sides over the 15-day median of dollars traded, so that price and activity cancel. Log of its mean over the last 3 samples, less its mean over the 12 before those, with at least 8. Long where it rose, short where it fell. Market makers must quote, and when they pull back it shows here before it shows in the price.
+- **Cluster 206: `depth_skew`.** Bids less offers over their sum within 5 %, mean of the last 3 samples. Long where more waits to buy than to sell.
+
+**Weak points known now.** Resting orders can be pulled and may be placed to be seen, and some are far from the price. The first signal may restate low volatility or reversal, since depth tends to follow a calm, so its correlation with those is reported and a survivor explained by them does not count as new. Base cost is `_net`'s.
+
+Gates, controls and the holdout rule are unchanged. If a test fails, the opposite is not tried, and neither is another level or window. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out. A live version would need the depth from this venue's own recorder, which has only a short history.
