@@ -1727,3 +1727,31 @@ Gates, controls and the holdout rule are unchanged. Passing development earns on
 ### A fault in the HYPE hedge, found from a status alert (2026-11-07)
 
 The stack runner reported a hedge gap of +1.71 %. When HYPE rose, the spot grew past its share of equity while the short stayed at its share, and the sale of the extra spot counted the carry sleeve's own HYPE short as part of the hedge, so nothing was sold. The book was left long HYPE by accident, and would have drifted further with each rise. `apex/live/hl_core_exec.py` now takes the sleeve's part out of the short before asking what spot the short still backs. Replayed on a scratch copy of the runner's state at live prices, the gap went from 1.71 % to 0.04 %. The runner then read 0.15 % at its own next cycle and the alert cleared. Paper only, and no backtest here runs through this code, so no result above changes.
+
+### Clusters 182 to 189 on development: all fail, and no holdout opens
+
+Rules went up in commit 310642e before any bar was downloaded. 579 perps downloaded, and the hourly bars rebuild the daily closes and volumes exactly. Binance's list, then this venue's coins capped:
+
+| Cluster | Development Sharpe | Late | Double cost | This venue |
+|---|---|---|---|---|
+| `trade_size` | -0.28 | -0.18 | -0.81 | -0.90 |
+| `taker_fade` | -1.53 | -1.56 | -2.32 | -1.54 |
+| `us_tug` | 0.21 | 0.04 | -0.29 | -0.66 |
+| `hour_skew` | -0.64 | -0.60 | -0.94 | -0.22 |
+| `smooth_mom` | 0.63 | 0.70 | 0.33 | 0.80 |
+| `us_share` | -1.07 | -1.30 | -2.02 | -0.32 |
+| `leverage_share` | -0.05 | -0.16 | -0.67 | -0.91 |
+| `best_hours` | -1.67 | -2.08 | -3.38 | not run |
+
+`best_hours` lost against random hours too, control mean -1.46, so the fees of a daily round trip are the first thing it meets and the best hours of a year did not last. `smooth_mom` is under the 0.75 bar and stays locked, and the bar is not lowered for it. `taker_fade` failed and, as written, the opposite is not tried. Who trades, on which side and at what hour has not shown a sleeve on a weekly book. Random signals made about -2.5 on this list, which is the cost of trading a noisy score, and that led to the next section.
+
+## 28. The netted book, trading less (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 191. Code: `apex/hl_turnover.py`. No new signal. Measured on dates already seen, with no variant tried: carry plus `unlock_blend`, capped, on this venue's coins, trades 29 times its capital a year on development and 51 on holdout, which costs 3.6 and 5.1 points of return a year before any impact. 41 % of its trades are under 0.05 % of capital and carry 4 % of the dollars. Much of that is the daily change in volatility scale. At $10k many of those trades are under the venue's minimum order of about $10, so the backtest also assumes trades that could not be placed. At $1M, square-root impact takes another 4.6 and 6.2 points.
+
+- **Cluster 190: `net_band`.** A coin's position moves to target only when more than 0.25 % of capital away, and then all the way. A target of zero always trades.
+- **Cluster 191: `net_band_wide`.** The same at 0.50 %.
+- **Cluster 192: `net_glide`.** Each day a fifth of the way to target, a gap under 0.01 % of capital closed. A coin with no price tomorrow closes in full.
+- **Cluster 193: `scale_slow`.** Each sleeve's volatility scale changes only when it has drifted more than 20 % from the value in use. The rest of the book is unchanged.
+
+On this venue's list, dates `HL_DEV` and `HL_HOLD`. The base has been seen on both, so the holdout is new only for the variants. **The bar:** Sharpe over 0.75, late stress and double cost positive, and it must beat the base on both Sharpe and return, both at standard costs and with square-root impact at $1M. All of that on development earns one look at holdout, where it must beat the base in the same four ways. Otherwise the book stays as it is. A survivor goes forward as a paper book beside the base, and changes no running book on this result.
