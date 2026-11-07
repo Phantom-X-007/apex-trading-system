@@ -191,6 +191,6 @@ def test_a_renamed_article_adds_its_titles(monkeypatch, tmp_path):
     monkeypatch.setattr(d, "_get", fake)
     monkeypatch.setattr(d, "_put", lambda x, p: saved.update(x=x))
     monkeypatch.setattr(d, "ARTICLES", {"AAA": ("Old", "New"), "BBB": ("Gone",)})
-    x = d.download_wiki()
+    x = d.download_wiki(pause=0.0)
     assert list(x.columns) == ["AAA"]
     assert x["AAA"].iloc[0] == 7.0 and x["AAA"].iloc[1] == 9.0

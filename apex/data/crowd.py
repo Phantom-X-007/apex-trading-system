@@ -5,6 +5,7 @@ python -m apex.data.crowd      downloads both into data/events/
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.parse
 from pathlib import Path
@@ -27,7 +28,7 @@ ARTICLES: Dict[str, Tuple[str, ...]] = {
     "DASH": ("Dash_(cryptocurrency)",), "EOS": ("EOS.IO",), "TRX": ("Tron_(cryptocurrency)",), "SHIB": ("Shiba_Inu_(cryptocurrency)",), "UNI": ("Uniswap",),
     "FIL": ("Filecoin",), "ETC": ("Ethereum_Classic",), "ATOM": ("Cosmos_(blockchain)",), "XTZ": ("Tezos",), "ALGO": ("Algorand",),
     "HBAR": ("Hedera_(distributed_ledger)",), "VET": ("VeChain",), "IOTA": ("IOTA_(technology)",), "NEO": ("NEO_(blockchain_platform)",), "TON": ("TON_(blockchain)", "The_Open_Network"),
-    "MANA": ("Decentraland",), "SAND": ("The_Sandbox",), "AXS": ("Axie_Infinity",), "BAT": ("Basic_Attention_Token",), "ICP": ("Internet_Computer",),
+    "MANA": ("Decentraland",), "AXS": ("Axie_Infinity",), "BAT": ("Basic_Attention_Token",), "ICP": ("Internet_Computer",),
     "MKR": ("MakerDAO",), "PEPE": ("Pepe_(cryptocurrency)",), "AAVE": ("Aave",), "SUI": ("Sui_(blockchain)",), "NEAR": ("Near_Protocol",),
 }
 
@@ -57,7 +58,7 @@ def wiki_series(body: bytes) -> pd.Series:
     return pd.Series({pd.Timestamp(i["timestamp"][:8]): float(i["views"]) for i in x}).sort_index()
 
 
-def download_wiki() -> pd.DataFrame:
+def download_wiki(pause: float = 1.5) -> pd.DataFrame:
     out = {}
     for coin, titles in ARTICLES.items():
         parts = []
@@ -65,7 +66,8 @@ def download_wiki() -> pd.DataFrame:
             try:
                 parts.append(wiki_series(_get(WIKI_URL.format(urllib.parse.quote(t, safe="_()")), timeout=60)))
             except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as e:
-                print("no views for", t, type(e).__name__, flush=True)
+                print("no views for", t, type(e).__name__, getattr(e, "code", ""), flush=True)
+            time.sleep(pause)                              # Wikimedia refuses a fast run with 429, which is not the same as no page
         if parts:
             out[coin] = pd.concat(parts, axis=1).sum(axis=1, min_count=1)
     d = pd.DataFrame(out).sort_index()
