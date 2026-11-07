@@ -1093,3 +1093,35 @@ Funding is about +8 % to +11 % in every row. The venue of the price or funding h
 Rule that follows: carry shorts stay on this venue's listed coins.
 
 **Forward rules for `full_stack_7` (registered 2026-11-07, before its first scored day).** Scored from its first day beside `full_stack`, on the same 26-week rule and 25 % drawdown limit, with no capital and no orders. `pm_core_7` is `pm_core` at 1 with carry on all seven weekdays, using the Monday book's formula and a median scale for its lower volatility until it has 30 live days. The order runner keeps trading the Monday book. Both are scored so the two can be compared on dates neither has seen. `full_stack_7` does not replace `full_stack` before then, as this comparison was chosen after seeing its result.
+
+## 15. Angles not yet covered (registered 2026-11-07, before running)
+
+The owner asks for more angles. Section 14 showed that carry's edge depends on this venue's coin list, so signals that failed on Binance's list deserve a test on this one, and it suggests the mechanism can be tested directly. Firm-wide trial count goes to 109. Code: `apex/hl_angles.py`. **Every weekly book here is split over all seven weekdays.** Bars are cluster 57's: Sharpe above 0.75, late and double cost positive, control mean at or below zero (a long-side sleeve above the control's mean plus two sd), and a holdout survival at Sharpe above 0.5 with both stresses positive. Passing earns a forward paper run, not capital.
+
+ETF momentum and reversal are not here. `docs/MASTER_PLAN.md` already tested them.
+
+### Clusters 99 to 104: failed signals on this venue's coin list
+
+This venue's own prices and funding, each date's 50 largest by its volume, its taker fee and slippage, 10 % vol. Development 2023-06-13 to 2025-06-30, **holdout 2025-07-01 to 2026-09-30**. `hl_low_vol`, `hl_lottery`, `hl_resid_mom` as in cluster 57, `hl_reversal` on 7 days as in cluster 53, `hl_statarb` as in cluster 76's score, top and bottom third of the score rather than its entry and exit rules. `hl_pool` is the mean rank of those five and Binance-funding carry. These dates were seen by other books, and the choice of list follows section 14, so a pass needs its forward run more than most. The record has about two years of development, and one regime of it.
+
+### Clusters 105 to 107: carry, without the squeezes
+
+- **`carry_beta0`.** `binance_carry`'s signal on this venue's list, sides sized for zero market beta. Must also beat plain seven-weekday carry on the same dates.
+- **`carry_calm`.** The same with a filter: a coin is out of the book while its largest one-day close-to-close rise in 90 days is 30 % or more, or with under 30 days of record. Must also beat plain carry on the same dates.
+- **`binance_calm`.** The same filter on Binance's own 50 largest, every perp ever listed, seven weekdays, long record's dates. This tests the explanation given in section 14. If squeezes are the reason, this should recover much of what `carry_stagger` lost. Must beat `carry_stagger` on the same dates.
+
+### Cluster 108: `spot_debut`
+
+A perp that has traded for at least a day whose coin gets its first Binance spot market, with $5M or more on its first day. Short the perp at that close for 14 days, fixed risk per position and a BTC hedge, as in `funding_spike`. Coins already on spot when the file starts are not debuts. Long record's dates. Control: the same number of shorts on random eligible coins the same days. Binance futures cannot be traded from this connection and many of these coins are not listed here, so a pass would need a check of what is left on this venue.
+
+### Cluster 109: `vrp_timing`
+
+Binance's BTC and ETH implied volatility index, last reading of each day, from the archive. Implied less 30-day realised, annualised, above its own 180-day median through the day before: long that coin, half of capital each, at that close. Otherwise flat. A high premium is fear being paid for. Long-side bar. Development to 2025-06-30, holdout to 2026-09-30. First readings mid 2023, 90 days of warm-up. Binance's index is thinner than Deribit's, which does not answer from here.
+
+### Cluster 110: `proxy_gap`
+
+`xyz` COIN, MSTR, HOOD and CRCL against BTC. Each stock's five-day move not explained by BTC at a 60-day beta (limits 0 and 3), in its own 60-day spread, both ending the day before. At 1.5 or more, trade against it for five days, BTC hedging the beta. 20 % of capital per stock. Cost per side 10 bp on the stock and 6.5 bp on BTC. Funding on both. Development to 2026-05-31, holdout 2026-06-01 to 2026-09-30, with a young record. Control: random sides.
+
+### Cluster 111: `xyz_reversal`
+
+Long the worst five-day return and short the best among the 30 largest single stocks on `xyz`, by trailing 30-day median volume. Inverse volatility, 10 % vol. Cost per side 10 bp. Same dates as cluster 110. It has the same survivorship as every other builder market test: delisted markets are missing, and on a reversal book these would be losers bought. Control: random signal.

@@ -133,12 +133,12 @@ def random_sides(sides: pd.DataFrame, elig: pd.DataFrame, rng: np.random.Generat
     return pd.DataFrame(out, index=sides.index, columns=sides.columns)
 
 
-def spike_weights(sides: pd.DataFrame, P: pd.DataFrame, delay: int = 0, btc: str = BTC) -> pd.DataFrame:
+def spike_weights(sides: pd.DataFrame, P: pd.DataFrame, delay: int = 0, btc: str = BTC, hold: int = SPIKE_HOLD) -> pd.DataFrame:
     """Held for SPIKE_HOLD days from the signal's close. Each position has a fixed risk, the book caps at RISK_UNIT, BTC hedges the beta."""
     r = np.log(P).diff()
     dvol = r.rolling(30, min_periods=20).std()
     dvol = dvol.where(dvol > 0)
-    pos = sides.where(sides != 0).ffill(limit=SPIKE_HOLD - 1).fillna(0.0)
+    pos = sides.where(sides != 0).ffill(limit=hold - 1).fillna(0.0)
     w = (pos * SPIKE_RISK / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
     risk = (w.abs() * dvol).sum(axis=1)
     w = w.mul((RISK_UNIT / risk.replace(0, np.nan)).clip(upper=1.0).fillna(1.0), axis=0)
