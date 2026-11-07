@@ -1723,3 +1723,7 @@ The first seven are section 18's market-neutral book on Binance's list at seven 
 Nothing here reads token supply. **What it decides:** a survivor is only worth having if it is a different bet from unlocks. By the rule of section 26, a survivor is added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and must beat that base on both Sharpe and return on both development and holdout dates, or it stays out.
 
 Gates, controls and the holdout rule are unchanged. Passing development earns one look at the holdout. Surviving the holdout changes no book, and a new sleeve goes through forward dates.
+
+### A fault in the HYPE hedge, found from a status alert (2026-11-07)
+
+The stack runner reported a hedge gap of +1.71 %. When HYPE rose, the spot grew past its share of equity while the short stayed at its share, and the sale of the extra spot counted the carry sleeve's own HYPE short as part of the hedge, so nothing was sold. The book was left long HYPE by accident, and would have drifted further with each rise. `apex/live/hl_core_exec.py` now takes the sleeve's part out of the short before asking what spot the short still backs. Replayed on a scratch copy of the runner's state at live prices, the gap went from 1.71 % to 0.04 %. The runner then read 0.15 % at its own next cycle and the alert cleared. Paper only, and no backtest here runs through this code, so no result above changes.

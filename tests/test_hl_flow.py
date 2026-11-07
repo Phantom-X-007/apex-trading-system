@@ -125,6 +125,30 @@ def test_a_week_needs_five_days_and_ninety_days_forty_five():
     assert np.isnan(x.iloc[144]) and x.iloc[145] == pytest.approx(0.0)        # 45 days end on day 144, and are read the day after
 
 
+def test_skew_keeps_its_sign_and_reads_nothing_of_today():
+    falls = np.exp(np.r_[np.zeros(30), np.full(18, -0.5)])     # one fall in hour 30, and it stays down
+    x = h.daily_features(_bars(falls))
+    assert x["m3"].iloc[1] == pytest.approx(-0.125)
+    p, idx = _panel(60)
+    p["m3"] = pd.DataFrame(0.001, index=idx, columns=["A", "B"])
+    m3 = p["m3"].copy()
+    m3.iloc[40, 0] = 99.0
+    assert f.skew_signal({**p, "m3": m3})["A"].iloc[40] == f.skew_signal(p)["A"].iloc[40]
+
+
+def test_a_gap_leaves_too_few_days_for_the_week_and_for_ninety():
+    p, idx = _panel()
+    q = p["qvol"].copy()
+    q.iloc[100:, 0] = np.nan                      # the coin stops on day 99
+    x = f.size_signal({**p, "qvol": q})["A"]
+    assert x.iloc[100:103].notna().all()          # on day 102 the week is days 95 to 101, of which five have bars
+    assert x.iloc[102] == pytest.approx(0.0) and x.iloc[103:].isna().all()
+    q = p["qvol"].copy()
+    q.iloc[:, 0] = np.nan
+    q.iloc[100:144, 0] = 1.0                      # 44 days have a week but not 90 days
+    assert f.size_signal({**p, "qvol": q})["A"].isna().all()
+
+
 def test_taker_fade_is_short_when_buyers_chase():
     p, idx = _panel()
     t = p["taker"] * 0.5
