@@ -1,4 +1,4 @@
-"""Trial clusters 99 to 111. Rules are in docs/HL_EDGE.md section 15, committed before any of this ran. Every weekly book here is split over all seven weekdays.
+"""Trial clusters 99 to 112. Rules are in docs/HL_EDGE.md section 15, committed before any of this ran. Every weekly book here is split over all seven weekdays.
 
 python -m apex.data.bvol                         the implied volatility index
 python -m apex.hl_angles run [--only NAME ...]   development only
@@ -37,6 +37,9 @@ PROXY_NAMES = ("xyz:COIN", "xyz:MSTR", "xyz:HOOD", "xyz:CRCL")
 PROXY_BETA, PROXY_MOVE, PROXY_Z, PROXY_HOLD, PROXY_PAIR = 60, 5, 1.5, 5, 0.20
 STOCK_SIDE_BP, BTC_SIDE_BP = 10.0, 6.5
 REV_DAYS, REV_TOP = 5, 30
+FADE_MOVE, BN_MIN_USD = 0.01, 1e6       # weekend_fade's own move and volume filter
+BN_SIDE_COST, XYZ_SIDE_COST = 16.0, 17.5    # a round: Binance 5 bp taker each side, 2 bp slippage each side and 2 more on the thin Sunday side. xyz as assumed in cluster 62's cost check
+BN_FADE_T, BN_FADE_WEEKENDS = 1.5, 20
 NOT_STOCKS = {"XYZ100", "SP500", "GOLD", "SILVER", "PLATINUM", "PALLADIUM", "COPPER", "ALUMINIUM", "URANIUM", "URNM", "CL", "BRENTOIL", "NATGAS", "TTF", "HO", "CORN", "WHEAT", "JPY", "EUR", "GBP", "KRW", "DXY", "VIX", "VOL",
               "KR200", "JP225", "H100", "NIFTY", "IBOV", "EWY", "EWJ", "EWT", "EWZ", "XLE", "SMH", "MAGS", "XBI", "TLT", "KORU", "SOXL", "SNXX", "BOT", "SHAZ", "STRC", "PURRDAT"}
 
@@ -185,6 +188,58 @@ def rev_book(w: pd.DataFrame, P: pd.DataFrame, F: pd.DataFrame, cost_mult: float
     return vol_target(raw, TARGET_VOL, 365), int((change > 0).sum().sum())
 
 
+# ------------------------------------------------------------------------------------- cluster 112: bn_fade
+def cross_fade(signal: pd.DataFrame, pay: pd.DataFrame, liquid: pd.DataFrame, vol: pd.DataFrame, cost_bp: float, rng: Optional[np.random.Generator] = None, late: bool = False, cost_mult: float = 1.0) -> pd.Series:
+    """weekend_fade's rule: the move from Saturday 00:00 to Sunday 20:00 on `signal`, at 1 % or more, against it on `pay` from Sunday 20:00 to Monday 04:00, inverse volatility. Stamps are each 4h bar's open. late enters a bar after."""
+    h = pd.Timedelta(hours=1)
+    rows = {}
+    for s in pd.date_range(signal.index[0].floor("D"), signal.index[-1].floor("D"), freq="W-SUN"):
+        ref, info, entry, out = s - 28 * h, s + 16 * h, s + (20 if late else 16) * h, s + 24 * h
+        fri = s - pd.Timedelta(days=2)
+        if not all(t in signal.index and t in pay.index for t in (ref, info, entry, out)) or fri not in liquid.index:
+            continue
+        move = np.log(signal.loc[info] / signal.loc[ref])
+        go = move.abs().ge(FADE_MOVE) & liquid.loc[fri].fillna(False) & vol.loc[fri].gt(0) & pay.loc[entry].notna() & pay.loc[out].notna()
+        if not go.any():
+            continue
+        names = go[go].index
+        side = pd.Series(rng.choice([-1.0, 1.0], len(names)), index=names) if rng is not None else -np.sign(move[names])
+        w = 1 / vol.loc[fri, names]
+        w = w / w.sum()
+        rows[s + pd.Timedelta(days=1)] = float((w * (side * (pay.loc[out, names] / pay.loc[entry, names] - 1) - cost_bp * 1e-4 * cost_mult)).sum())
+    return pd.Series(rows, dtype=float).sort_index()
+
+
+def weekend_t(r: pd.Series) -> float:
+    return float(r.mean() / (r.std() / np.sqrt(len(r)))) if len(r) > 1 and r.std() > 0 else 0.0
+
+
+def passes_bn_fade(mean: float, t: float, late: float, double: float, control_mean: float, weekends: int) -> bool:
+    return mean > 0 and t >= BN_FADE_T and late > 0 and double > 0 and control_mean <= 0 and weekends >= BN_FADE_WEEKENDS
+
+
+def run_bn_fade() -> bool:
+    from .hl_cross import tf_load, tf_liquid
+    tf = tf_load()
+    B, X = tf["B"], tf["X"]
+    both = B.notna() & X.notna()
+    bv = tf["VB"].resample("1D").sum(min_count=1)
+    liquid = bv.rolling(30, min_periods=7).median().shift(1).ge(BN_MIN_USD)
+    vol = np.log(B.resample("1D").last()).diff().rolling(30, min_periods=10).std()
+    r = cross_fade(B, B, liquid, vol, BN_SIDE_COST)
+    late, double = cross_fade(B, B, liquid, vol, BN_SIDE_COST, late=True), cross_fade(B, B, liquid, vol, BN_SIDE_COST, cost_mult=2.0)
+    g = np.random.default_rng(112)
+    control = [cross_fade(B, B, liquid, vol, BN_SIDE_COST, rng=g).mean() for _ in range(200)]
+    t = weekend_t(r)
+    ok = passes_bn_fade(float(r.mean()), t, float(late.mean()), float(double.mean()), float(np.mean(control)), len(r))
+    print(f"bn_fade {r.index[0].date()} to {r.index[-1].date()}: {len(r)} weekends, {int(both.iloc[-200].sum())} markets on both venues at the end, mean {r.mean():+.3%} a weekend, t {t:.2f}, total {(1 + r).prod() - 1:+.2%}, late mean {late.mean():+.3%}, double cost mean {double.mean():+.3%}, random side mean {np.mean(control):+.3%} sd {np.std(control):.3%}, best of 200 {np.max(control):+.3%}, share of weekends up {(r > 0).mean():.0%}. {'REPLICATES' if ok else 'does not replicate'}", flush=True)
+    xr = cross_fade(X, X, liquid, vol, XYZ_SIDE_COST)
+    j = pd.concat({"binance": r, "xyz": xr}, axis=1).dropna()
+    print(f"{'':8s}xyz, same markets, weekends and rule, {XYZ_SIDE_COST:.1f} bp a side: mean {xr.mean():+.3%}, t {weekend_t(xr):.2f}. Correlation by weekend with Binance {j.corr().iloc[0, 1]:+.2f} over {len(j)}", flush=True)
+    print(f"{'':8s}Signal read on xyz and earned on Binance: mean {cross_fade(X, B, liquid, vol, BN_SIDE_COST).mean():+.3%}. Signal read on Binance and earned on xyz: mean {cross_fade(B, X, liquid, vol, XYZ_SIDE_COST).mean():+.3%}", flush=True)
+    return ok
+
+
 def _note_opened(name: str) -> None:
     OPENED.parent.mkdir(parents=True, exist_ok=True)
     if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
@@ -268,8 +323,11 @@ def run(open_holdout: Optional[str] = None, only=()) -> None:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument("cmd", choices=["run"])
+    a.add_argument("cmd", choices=["run", "bn_fade"])
     a.add_argument("--open-holdout")
     a.add_argument("--only", nargs="*", default=())
     v = a.parse_args()
-    run(v.open_holdout, v.only)
+    if v.cmd == "bn_fade":
+        run_bn_fade()
+    else:
+        run(v.open_holdout, v.only)

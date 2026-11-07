@@ -1088,7 +1088,7 @@ So 65.5 % was not flattered by its weekday, and the range from weekday alone is 
 | The same, Binance prices, Hyperliquid funding | 1.24, 1.58 | +8.0 %, +10.9 % |
 | The same, Hyperliquid prices and funding | 1.26, 1.61 | +8.0 %, +11.3 % |
 
-Funding is about +8 % to +11 % in every row. The venue of the price or funding hardly matters. What differs is price, by universe: shorting Binance-only coins with high funding loses to squeezes, and this venue does not list most of them. The second row's coin list uses the future and is not tradable. The Hyperliquid rows use each date's own top 50. All 229 plain perps in the venue's volume file have candles, delisted ones included, and no name in the universe lacks a price, so this is not missing delistings. The volume file ends 2026-04-03. That a venue's listing choice carries this much is a dependency worth knowing: if it lists squeeze-prone coins more freely, this edge falls.
+Funding is about +8 % to +11 % in every row. The venue of the price or funding hardly matters. What differs is price, by universe. The explanation first written here, that shorting Binance-only coins loses to squeezes, did not hold up: see the correction after clusters 99 to 111. The second row's coin list uses the future and is not tradable. The Hyperliquid rows use each date's own top 50. All 229 plain perps in the venue's volume file have candles, delisted ones included, and no name in the universe lacks a price, so this is not missing delistings. The volume file ends 2026-04-03. That a venue's listing choice carries this much is a dependency worth knowing: if it lists squeeze-prone coins more freely, this edge falls.
 
 Rule that follows: carry shorts stay on this venue's listed coins.
 
@@ -1125,3 +1125,33 @@ Binance's BTC and ETH implied volatility index, last reading of each day, from t
 ### Cluster 111: `xyz_reversal`
 
 Long the worst five-day return and short the best among the 30 largest single stocks on `xyz`, by trailing 30-day median volume. Inverse volatility, 10 % vol. Cost per side 10 bp. Same dates as cluster 110. It has the same survivorship as every other builder market test: delisted markets are missing, and on a reversal book these would be losers bought. Control: random signal.
+
+### Clusters 99 to 111 results (recorded 2026-11-07)
+
+| Sleeve | Development Sharpe | Late / double | Control mean | Holdout Sharpe | Result |
+|---|---|---|---|---|---|
+| `hl_resid_mom` | 1.11 | 0.96 / 0.91 | -1.44 | 0.28, total +3.13 %, late 0.23, double 0.03 | Fails holdout: 2025 1.30, 2026 -0.43 |
+| `hl_low_vol` | 0.86 | 0.73 / 0.76 | -1.07 | 0.06, total -0.01 %, late 0.07, double -0.04 | Fails holdout: 2025 1.32, 2026 -0.75 |
+| `hl_pool` | 0.79 | 0.73 / 0.58 | -0.94 | -0.15, total -2.95 %, late -0.05, double -0.45 | Fails holdout: 2025 0.92, 2026 -0.76 |
+| `hl_lottery` | 0.70 | 0.60 / 0.58 | -1.17 | locked | Fails development |
+| `hl_reversal` | -1.09 | -0.98 / -1.51 | -1.59 | locked | Fails |
+| `hl_statarb` | -0.80 | -1.24 / -1.26 | -1.28 | locked | Fails |
+| `carry_beta0` | 0.68, plain 1.29 | 0.65 / 0.38 | -1.12 | locked | Fails, and removing beta costs Sharpe |
+| `carry_calm` | 1.24, plain 1.29 | 1.06 / 0.89 | -1.23 | locked | Fails: does not beat plain carry |
+| `binance_calm` | 0.67, plain 1.05 | 0.64 / 0.31 | -1.46 | locked | Fails, and worse than without the filter |
+| `spot_debut` | -0.52 | 0.11 / -0.57 | -0.12 | locked | Fails |
+| `vrp_timing` | 1.19, +45.2 % a year, DD 21.7 % | 1.11 / 1.13 | 0.50, sd 0.50 | locked | Fails: under 1.50, the control's mean plus two sd. Mostly the long market |
+| `proxy_gap` | -0.47 | -0.08 / -0.65 | -0.74 | locked | Fails, on 76 position changes |
+| `xyz_reversal` | -2.24 | -1.67 / -2.82 | -1.28 | locked | Fails |
+
+**Correction to section 14.** It said shorting Binance-only coins loses to squeezes. `binance_calm` tested that directly and removing coins with a recent large rise made Binance's 50 largest worse, 0.67 against 1.05, with the holdout not reached. So the coin list's effect is measured and its reason is not known. Squeezes are not an established explanation. The rule that carry shorts stay on this venue's coins still follows from the measurement.
+
+The list did not rescue the failed signals: each did well in 2025 and lost in 2026, as they did on Binance's list. Over the same holdout dates plain seven-weekday carry on this list made 1.61, as already seen. Not tested, and why: option skew, as the archive's chain summary has no files for 2024. BTC carry at higher margin use, which is a small addition that also has the wrapped token's bridge risk, and funding has compressed.
+
+### Cluster 112: `bn_fade`, replicating `weekend_fade` elsewhere (registered 2026-11-07, before running)
+
+`weekend_fade` is a quarter or so of the stack's return on thin evidence. Binance's perps on the same underlyings have other traders and other prices, so this is an independent check. Firm-wide trial count goes to 110. It is not a new variant to trade, as Binance futures do not answer from this connection, and it says nothing about closed-session variants on `xyz`.
+
+The registered rule on Binance's own 4h closes, among the markets in section 14's list: move from Saturday 00:00 to Sunday 20:00 of 1 % or more, against it from Sunday 20:00 to Monday 04:00, inverse 30-day volatility, $1M trailing median volume. Cost 16 bp a round. Funding is left out, as the only Binance record here is daily and the window is 8 hours, so it should be small against the result. All weekends in the archive.
+
+It **replicates** with a positive mean per weekend, t of at least 1.5, positive when a bar late and at double cost, a random side's mean at or below zero, and at least 20 weekends. Failure lowers confidence in `weekend_fade`, and that would be said plainly. Reported beside it, as readings: `xyz` on the same markets and rule at 17.5 bp, the correlation by weekend, and the signal read on one venue and earned on the other.

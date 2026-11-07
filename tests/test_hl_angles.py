@@ -278,3 +278,82 @@ def test_rev_list_ignores_later_volume():
     Q2 = Q.copy()
     Q2.iloc[100:] = Q2.iloc[100:, ::-1].to_numpy()
     pd.testing.assert_frame_equal(a.rev_weights(P, Q2).iloc[:100], a.rev_weights(P, Q).iloc[:100])
+
+
+def test_rev_list_ignores_later_volume_for_a_coin_on_the_edge_of_the_list():
+    idx = pd.date_range("2026-01-01", periods=120)
+    rng = np.random.default_rng(5)
+    cols = [f"xyz:S{i}" for i in range(40)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, .02, (120, 40)), axis=0)), index=idx, columns=cols)
+    base = np.tile(np.arange(40, 0, -1) * 1e6, (120, 1))
+    Q = pd.DataFrame(base, index=idx, columns=cols)
+    edge = cols[30]                              # just outside the 30 largest, and rising through the level of the last one in it
+    Q[edge] = Q[cols[29]].to_numpy() * (1 + (np.arange(120) - 87) * 1e-3)
+    low, high = Q.copy(), Q.copy()
+    low.iloc[100:, 30] = 1.0
+    high.iloc[100:, 30] = 1e12
+    pd.testing.assert_frame_equal(a.rev_weights(P, low).iloc[:100], a.rev_weights(P, high).iloc[:100])
+
+
+def fade_frames():
+    idx = pd.date_range("2026-03-01", "2026-03-23", freq="4h")
+    C = pd.DataFrame({"A": 100.0, "B": 100.0}, index=idx)
+    days = pd.date_range("2026-02-20", "2026-03-23")
+    return C, pd.DataFrame(True, index=days, columns=C.columns), pd.DataFrame(0.02, index=days, columns=C.columns)
+
+
+def test_cross_fade_goes_against_the_weekend_move_and_times_like_weekend_fade():
+    C, liq, vol = fade_frames()
+    s = pd.Timestamp("2026-03-15")
+    C.loc[s - pd.Timedelta(hours=24):, "A"] = 103.0   # the bar stamped Sat 00:00 closes at Sat 04:00, after the reference, and the move carries on
+    C.loc[s + pd.Timedelta(hours=24):, "A"] = 100.0   # the bar stamped Mon 00:00 closes at Mon 04:00, the exit
+    r = a.cross_fade(C, C, liq, vol, 0.0)
+    assert r.loc[s + pd.Timedelta(days=1)] == pytest.approx(1 - 100 / 103)
+    assert a.cross_fade(C, C, liq, vol, 10.0).iloc[-1] == pytest.approx(r.iloc[-1] - 10e-4)
+    assert a.cross_fade(C, C, liq, vol, 10.0, cost_mult=2.0).iloc[-1] == pytest.approx(r.iloc[-1] - 20e-4)
+
+
+def test_cross_fade_needs_the_size_liquidity_and_later_is_later():
+    C, liq, vol = fade_frames()
+    s = pd.Timestamp("2026-03-15")
+    C.loc[s - pd.Timedelta(hours=24):, "A"] = 100.5
+    assert len(a.cross_fade(C, C, liq, vol, 0.0)) == 0   # under 1 %
+    C.loc[s - pd.Timedelta(hours=24):, "A"] = 103.0
+    C.loc[s + pd.Timedelta(hours=24):, "A"] = 100.0
+    thin = liq.copy()
+    thin["A"] = False
+    assert len(a.cross_fade(C, C, thin, vol, 0.0)) == 0
+    C2 = C.copy()
+    C2.loc[s + pd.Timedelta(hours=20), "A"] = 100.0     # already back by the late entry, so nothing is left
+    assert a.cross_fade(C2, C2, liq, vol, 0.0, late=True).iloc[-1] == pytest.approx(0)
+    assert a.cross_fade(C2, C2, liq, vol, 0.0).iloc[-1] > 0.02
+
+
+def test_cross_fade_reads_one_frame_and_earns_on_the_other():
+    C, liq, vol = fade_frames()
+    s = pd.Timestamp("2026-03-15")
+    sig = C.copy()
+    sig.loc[s - pd.Timedelta(hours=24):, "A"] = 103.0
+    pay = C.copy()
+    pay.loc[s + pd.Timedelta(hours=24):, "A"] = 90.0
+    assert a.cross_fade(sig, pay, liq, vol, 0.0).iloc[-1] == pytest.approx(0.10)   # short A on the other venue
+
+
+def test_cross_fade_inverse_volatility_weights():
+    C, liq, vol = fade_frames()
+    s = pd.Timestamp("2026-03-15")
+    C.loc[s - pd.Timedelta(hours=24):, ["A", "B"]] = 103.0
+    C.loc[s + pd.Timedelta(hours=24):, "A"] = 100.0
+    vol["B"] = 0.06
+    r = a.cross_fade(C, C, liq, vol, 0.0).iloc[-1]
+    assert r == pytest.approx(0.75 * (1 - 100 / 103))
+
+
+def test_bn_fade_bar():
+    assert a.passes_bn_fade(0.001, 1.5, 0.001, 0.001, 0.0, 20)
+    assert not a.passes_bn_fade(0.0, 1.5, 0.001, 0.001, 0.0, 20)
+    assert not a.passes_bn_fade(0.001, 1.49, 0.001, 0.001, 0.0, 20)
+    assert not a.passes_bn_fade(0.001, 1.5, 0.0, 0.001, 0.0, 20)
+    assert not a.passes_bn_fade(0.001, 1.5, 0.001, 0.0, 0.0, 20)
+    assert not a.passes_bn_fade(0.001, 1.5, 0.001, 0.001, 0.001, 20)
+    assert not a.passes_bn_fade(0.001, 1.5, 0.001, 0.001, 0.0, 19)
