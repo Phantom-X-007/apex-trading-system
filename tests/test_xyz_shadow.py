@@ -345,7 +345,7 @@ def test_carry_weights_all_seven_days_are_the_mean_of_each_and_monday_stays_the_
     assert (seven.diff().abs().sum(axis=1).iloc[40:] > 0).all()
 
 
-@pytest.mark.parametrize("book,core", [("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet")])
+@pytest.mark.parametrize("book,core", [("full_stack_7", "pm_core_7_daily.parquet"), ("full_stack_w", "pm_core_w_daily.parquet"), ("full_stack_c", "pm_core_c_daily.parquet")])
 def test_stack_books_wait_for_their_core_and_use_it(tmp_path, book, core):
     from apex.fund import xyz_shadow as zs
     days = pd.date_range(zs.START, periods=3)
@@ -364,14 +364,15 @@ def test_score_stagger_writes_both_books_each_on_its_own_list(tmp_path, monkeypa
     from apex import hl_pm
     from apex.fund import hl_shadow as hs
     days = pd.date_range(hs.MULTI_START, periods=5)
+    idx = days
     seen = []
 
     def weights(signal, P, V, days=(0,), top=50, floor=5e5):
         seen.append((days, top, floor))
-        return top
+        return pd.DataFrame({"A": float(top)}, index=idx)
 
     monkeypatch.setattr(hs, "carry_weights", weights)
-    monkeypatch.setattr(hs, "carry_score", lambda w, P, V, F, start: pd.DataFrame({"net": 0.001 if w == 50 else 0.003}, index=days))
+    monkeypatch.setattr(hs, "carry_score", lambda w, P, V, F, start: pd.DataFrame({"net": 0.001 if w["A"].iloc[0] == 50 else 0.003}, index=days))
     monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=days), 0))
     d = {"signal": None, "P": None, "V": None, "F": None}
     out = hs.score_stagger(d, pd.DataFrame(index=days), pd.Series(dtype=float), tmp_path)
@@ -381,6 +382,7 @@ def test_score_stagger_writes_both_books_each_on_its_own_list(tmp_path, monkeypa
     assert a.iloc[0] == pytest.approx(0.5 * 0.001 * hs.STAGGER_SCALE + 0.5 * 0.002)
     assert w.iloc[0] == pytest.approx(0.5 * 0.003 * hs.WIDE_SCALE + 0.5 * 0.002)
     assert out["pm_core_w"]["verdict"] == "COLLECTING"
+    assert (tmp_path / "pm_core_c_daily.parquet").exists() and out["pm_core_c"]["verdict"] == "COLLECTING"
 
 
 def test_carry_weights_take_a_wider_list():
@@ -457,3 +459,25 @@ def test_funding_watch_annualises_the_seven_day_sum():
     w = hs.funding_watch(-f7, V, pd.Series(dtype=float))
     top, bottom = daily.nlargest(10).mean(), daily.nsmallest(10).mean()
     assert w["carry_spread_30d"] == pytest.approx(round((top - bottom) * 365, 4), abs=2e-3)
+
+
+def test_score_stagger_caps_each_coin_after_the_scale(tmp_path, monkeypatch):
+    from apex import hl_pm
+    from apex.fund import hl_shadow as hs
+    days = pd.date_range(hs.MULTI_START, periods=5)
+    w = pd.DataFrame({"A": 0.03, "B": -0.001}, index=days)
+    seen = []
+
+    def score(x, P, V, F, start):
+        seen.append(x)
+        return pd.DataFrame({"net": 0.001}, index=days)
+
+    monkeypatch.setattr(hs, "carry_weights", lambda *a, **k: w)
+    monkeypatch.setattr(hs, "carry_score", score)
+    monkeypatch.setattr(hl_pm, "pm_hype", lambda h, units, borrow: (pd.Series(0.002, index=days), 0))
+    hs.score_stagger({"signal": None, "P": None, "V": None, "F": None}, pd.DataFrame(index=days), pd.Series(dtype=float), tmp_path)
+    capped = seen[-1]
+    assert (capped["A"] == hs.COIN_CAP).all()      # 0.03 times a scale over 2 is past the cap
+    assert capped["B"].iloc[0] == pytest.approx(-0.001 * hs.WIDE_SCALE)
+    c = pd.read_parquet(tmp_path / "pm_core_c_daily.parquet")["net"]
+    assert c.iloc[0] == pytest.approx(0.5 * 0.001 + 0.5 * 0.002)    # the positions already carry the scale, so it is not applied twice

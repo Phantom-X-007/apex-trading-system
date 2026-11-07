@@ -1379,3 +1379,21 @@ No position in the carry book past 5 % of capital after its vol scale, with what
 ### A watch on funding
 
 Carry and the HYPE sleeve both live on funding. `x_carry` and `pm_btc` both show it shrinking. Each scoring run now records the book's 30-day carry spread against its 180-day median, and HYPE's 30-day rate, and status raises an alert when the spread is under half its usual level or HYPE's rate is under 5.5 %. It changes no position.
+
+### Cluster 141 result: `carry_cap` passes, and it is close to free
+
+No coin past 5 % of capital. Development 1.52 against 1.60, holdout 1.96 against 1.97, late 1.93, double cost 1.52. On the holdout +22.3 % a year against +22.6 %, DD 6.52 % against 6.4 %. The largest position before the cap had a median of 5.6 % and reached 16.8 %.
+
+| Shock, worst day | Uncapped | Capped |
+|---|---|---|
+| Largest short +300 % | -50.51 % | -15.00 % |
+| 5 largest shorts +100 % | -30.82 % | -23.70 % |
+| 5 largest shorts +50 % | -15.41 % | -11.85 % |
+
+**Forward rule, registered before its first day:** `full_stack_c`, which is `full_stack_w` with this cap, scores beside the rest on the 26-week rule and a 25 % drawdown limit. No capital and no orders. If real money is ever considered, this cap comes with it: a book without it should not be sized on its backtest's drawdown, as that drawdown never met this shock.
+
+**Capacity, with sizes between.** `full_stack_w`, then without the fade: $50k 64.3 % and 38.3 %, $250k 44.7 % and 35.8 %, $500k 31.6 % and 33.9 %, $2.5M -12.1 % and 26.2 %. So on this model the fade stops paying at about $500k.
+
+### What runs where
+
+`scripts/install_outcomes_task.ps1` registers the outcome recorders as scheduled tasks. It has not been run: installing them was refused by this session's permission check, and it is for the owner to run. Until then they run only as long as this session, and the hourly tick still takes a snapshot. Status alerts if the trade feed or the snapshots stop.

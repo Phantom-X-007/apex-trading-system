@@ -42,6 +42,7 @@ INTEREST_8H = 1e-4
 CLAMP_8H = 5e-4
 CASH_HURDLE = 0.04
 WATCH_DAYS, WATCH_BASE, WATCH_SHARE, WATCH_HYPE = 30, 180, 0.5, 0.055      # 5.5 % is the HYPE sleeve's own entry level
+COIN_CAP = 0.05                    # cluster 141
 WIDE_TOP = 100                     # cluster 126: carry_wide's list
 WIDE_SCALE = 4.56                 # the median vol scale of that book over its record
 STAGGER_SCALE = 3.75                # the same for the seven-weekday book, whose lower volatility takes a larger scale
@@ -361,6 +362,14 @@ def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Ser
         r = core_score(raw, sleeve, start=MULTI_START, fallback=scale)
         r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
         out[label] = verdict_core(r)
+        if label == "pm_core_w":                           # cluster 141: the same book with no coin past COIN_CAP of capital
+            scale = sleeve_scale(raw, MULTI_START, scale)
+            capped = w.mul(scale.reindex(w.index).fillna(scale.iloc[0] if len(scale) else WIDE_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP)
+            net = carry_score(capped, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
+            j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
+            c = 0.5 * j["c"] + 0.5 * j["h"]
+            c.to_frame("net").to_parquet(state / "pm_core_c_daily.parquet")
+            out["pm_core_c"] = verdict_core(c)
     return out
 
 
