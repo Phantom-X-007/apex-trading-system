@@ -1269,3 +1269,15 @@ A low-latency trade of very short binaries against the perp is left out on purpo
 ### Clusters 114 and 115 results
 
 2,359 announcements on 72 names, 2016-01-14 to 2026-11-06. `earn_premium`: Sharpe -0.09, late -0.17, double cost -0.83, control mean -0.87, best 0.37. `pead`: Sharpe 0.01, late -0.04, double cost -0.77, control mean -0.72, best 0.13. Both fail development and their holdouts stay locked. Both beat their controls by more than a control's spread, so there may be something before cost, and at 10 bp a side with long funding it does not pay. No cost assumption is changed after seeing this.
+
+### A fault in the outcome recorder, fixed before any paper trade
+
+The default price feed leaves out builder markets, so the first snapshot, 2026-11-07 02:58 UTC, had a perp price for 55 of 92 price contracts and `outcome_fair` skipped the `xyz` ones, which are the real markets it exists to test. No trade had been entered. Fixed, with a test: each dex a contract uses is now asked for.
+
+## 18. Sharpening `carry_wide` (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 129. Code: `apex/hl_plus.py`. Section 15's dates, costs and bar. A pass still starts only a forward comparison, as all of carry's dates are seen.
+
+- **Cluster 129: `carry_fill`.** `carry_wide` ranks on Binance's funding, so coins Binance never listed have no signal and sit out. This fills them with this venue's own funding. Must beat `carry_wide` on the same dates.
+- **Cluster 130: `carry_daily`.** A forecast of funding decayed fast when late, so the signal may be worth acting on sooner. The whole book's target is rebuilt every close and traded 25 % of the way each day, rather than a seventh rebalanced in full. Must beat `carry_wide` on the same dates.
+- **Cluster 131: `hl_spike`.** `funding_spike`, which reached 0.41 on Binance's list, on this venue's 100 largest: Binance's day of funding at 0.20 % or more short for three days, at -0.20 % or less long, BTC hedged, this venue's prices, funding and costs. The usual bar. As an event book on carry's own signal it may overlap with carry, so a pass is reported with its correlation.

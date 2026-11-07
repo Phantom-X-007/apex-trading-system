@@ -71,10 +71,19 @@ def touch(book: dict) -> dict:
             "bid_usd": float(b["px"]) * float(b["sz"]) if b else 0.0, "ask_usd": float(a["px"]) * float(a["sz"]) if a else 0.0}
 
 
+def all_mids(meta: dict, fetch: Callable = post) -> Dict[str, str]:
+    """The default feed leaves out builder markets, so each dex a contract uses is asked for too."""
+    mids = dict(fetch({"type": "allMids"}))
+    dexes = {c["perp"].split(":")[0] for c in (contract(o["name"], o["description"]) for o in meta["outcomes"]) if c and ":" in c["perp"]}
+    for dex in sorted(dexes):
+        mids.update(fetch({"type": "allMids", "dex": dex}))
+    return mids
+
+
 def snapshot(now: pd.Timestamp, fetch: Callable = post, root: Path = ROOT, pause: float = PAUSE_S) -> pd.DataFrame:
     """Every outcome with a book, by its Yes coin, with the perp's price at that moment. A fallback has no book and is left out."""
     meta = fetch({"type": "outcomeMeta"})
-    mids = fetch({"type": "allMids"})
+    mids = all_mids(meta, fetch)
     fallback = {q.get("fallbackOutcome") for q in meta["questions"]}
     rows = []
     for o in meta["outcomes"]:

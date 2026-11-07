@@ -219,3 +219,16 @@ def test_the_edge_is_measured_from_the_price_paid():
     # fair about 0.50: 6 cents over the bid and only 2 over the ask, so there is nothing to buy
     assert len(cand(row(px=4000.0, bid=0.44, ask=0.48))) == 0
     assert len(cand(row(px=4000.0, bid=0.52, ask=0.56))) == 0
+
+
+def test_all_mids_ask_each_builder_market_a_contract_uses():
+    calls = []
+
+    def fetch(body):
+        calls.append(body)
+        return {"xyz:GOLD": "4000"} if body.get("dex") == "xyz" else {"BTC": "70000"}
+
+    meta = {"outcomes": [{"outcome": 1, "name": "template:binaryPrice", "description": "perp:xyz:GOLD|threshold:4000|time:20261111-1200"}, {"outcome": 2, "name": "template:binaryPrice", "description": "perp:BTC|threshold:1|time:20261111-1200"}, {"outcome": 3, "name": "template:sportsContestWinner", "description": "x:y"}]}
+    m = o.all_mids(meta, fetch)
+    assert m == {"BTC": "70000", "xyz:GOLD": "4000"}
+    assert calls == [{"type": "allMids"}, {"type": "allMids", "dex": "xyz"}]
