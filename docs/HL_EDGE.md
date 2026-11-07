@@ -1800,6 +1800,41 @@ Cross-section books are section 18's market-neutral book on Binance's list at se
 Gates, controls and the holdout rule are unchanged. If a test fails, the opposite is not tried. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out.
 
 
+### Clusters 194 to 203 results: one survives alone, and none joins the stack
+
+The first download stopped on a wrong parameter name for Coin Metrics, which was corrected with no data read. 300 Upbit markets, 133 Coin Metrics files. Treasury, reverse repo and premium values matched known history before any was compared with a price.
+
+| Cluster | Development Sharpe | Bar | Result |
+|---|---|---|---|
+| `kimchi_rel` | 0.50, late 0.31, double cost -0.15 | 0.75 | fails, this venue 0.25 |
+| `korea_surge` | -0.69 | 0.75 | fails |
+| `kimchi_market` | 0.02, random spells 0.41 | control + 2 sd | fails |
+| `upbit_listing` | 1.00, late 0.39, double cost 0.91, control 0.00 | 0.75, 20 events | passes on 26 events |
+| `mvrv_low` | -0.34 | 0.75 | fails |
+| `active_growth` | 0.74, late 0.77, double cost 0.54, this venue -0.89 | 0.75 | fails by 0.01, and stays locked |
+| `tff_managers` | 0.00, random spells 0.45 | control + 2 sd | fails |
+| `net_liquidity` | 0.50, random spells 0.20 sd 0.43 | control + 2 sd | fails |
+| `etf_flow` | 1.30, random spells 0.42 sd 0.74 | 1.90 | fails on its own short dates |
+| `basis_low` | 0.07, random spells 0.49 | control + 2 sd | fails |
+
+**`upbit_listing` holdout, opened once:** Sharpe 1.09, +1.70 % a year on 1.57 % volatility, DD 1.39 %, late 0.83, double cost 0.96, 2025 1.10, 2026 1.06, DSR 0.29. It survives on Binance's list. Coin by coin, the median listing day jumped 13.3 % then 7.1 %, and over the next 14 days the median coin lagged BTC by 6.4 % on development and 10.9 % on holdout, with 69 % and 82 % behind BTC. The mean was -2.9 %, t -0.6, then -8.2 %, t -2.4, and the worst event went 81 % against a short. Upbit lists only what it still trades, so a delisted coin is missing, and those would probably have helped a short. Entry is after the jump, as the announcement itself is not in this data.
+
+**The written test fails.** On this venue's coins there are 21 and 24 events, and alone it makes 1.13 then 0.13. Added at the same size to carry plus `unlock_blend`: 2.03, +28.3 %, then 2.32, +33.3 %, against 2.14, +28.5 %, then 2.35, +30.6 %. It lowers Sharpe on both, so it stays out, even though its correlation with the book is only 0.10 to 0.12. It is the first source in many rounds that is a different bet, and its pattern is real enough on Binance's list to name, but this venue does not have enough of the events.
+
+### An audit of the netted book's blind side (2026-11-07, no trial, nothing chosen)
+
+Questions the search had never asked of the book it depends on, carry plus `unlock_blend` on this venue's coins.
+
+**The signal is a day older live.** The backtest reads Binance's funding at the day's close. The live book reads the rebuilt premium file, published about a day later, and shifts it a day. Read as the live book reads it: 2.06, +27.1 %, then 2.33, +30.4 %, against 2.14 and 2.35. A small flattery, now measured.
+
+**What it is betting on.** Against BTC, alts over BTC, small over large, momentum and high volatility over low: alpha +17.9 % a year, t 1.9, on development, and +32.8 %, t 3.0, on holdout, with R squared 0.23 and 0.13. So most of the return is not these factors. It does lean: BTC +0.09 and +0.05, short high volatility -0.11 and -0.07, all significant. Net exposure averages +0.08 and reached +0.32. Most of the price return is on the long leg, +20.3 % and +17.5 % a year, against +4.0 % and +9.3 % on the short leg. BTC's worst tenth of days cost -0.21 % a day on development and -0.02 % on holdout.
+
+**How much evidence there is.** With 201 trials counted the DSR is 0.79 on development and 0.83 on holdout, under the 0.90 gate, where one trial would read 0.997 and 0.996. The standard error of a Sharpe over the 457 holdout days is about 0.9. Without its best 10 days the holdout's return falls from +30.6 % to +13.2 % a year. The second half of 2023 made -1.22. Holdout quarters run from 1.05 to 3.71. Funding gave +0.8 % a year on development and +8.9 % on holdout, so the two periods did not earn in the same way. 34 names have opened a holdout, and every later comparison on those dates has seen them, so only forward dates are clean.
+
+**The wick.** Daily closes hide the day. Taking every coin at its own extreme of the day at once gives -50.2 % on 2025-10-10, a day that closed +1.4 %, and that reading is wrong in the alarming direction, as shorts' highs came hours before longs' lows. Replayed on one clock with Binance's one-minute bars and each coin stretched to this venue's own low or high: -9.45 % at 21:18 UTC using every coin's adverse extreme inside the minute, and -1.14 % at minute closes, because the shorts fell further than the longs. The other worst days at minute closes: 2024-03-05 -5.20 %, 2026-08-22 -1.29 %, 2024-02-28 -0.80 %. Maintenance margin in the stack, HYPE spot at 0.65 loan value, its 1x short and the book's worst, never fell under 3.3 times on the days with HYPE bars. The hourly 8 % stop would not have tripped on these days at minute closes. The 3 % stop of the smaller runner trips on 2024-03-05 at any minute of the hour, on a day that ended -3.93 %. **What this does not cover:** Binance's minutes are not this venue's, whose book may have gapped further, fills on that night would have been far from any of these prices, and auto-deleveraging of the book's winners is not modelled at all. Only the worst days by the first reading were replayed.
+
+**The cost.** The book assumes 5.2 bp of slippage a side, weighted by what it trades. The tape's depth gives 1.45 bp for $1k a trade, 3.31 bp for $10k and 8.41 bp for $100k, on 46 coins carrying 47 % of 2026's traded dollars. So the assumption is fair to generous up to about $10k a trade and short by $100k. The tape is 2.4 quiet days, not a night like the one above.
+
 ## 30. What the venue warns about (registered 2026-11-07, before running)
 
 Firm-wide trial count goes to 202. Code: `apex/hl_notice.py`, `apex/data/notices.py`. Rules were committed and pushed before any return on these events was read. Binance's public announcement catalog gives each notice's exact release time.
