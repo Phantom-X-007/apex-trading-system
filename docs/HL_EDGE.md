@@ -1773,3 +1773,28 @@ Rules went up in commit 4485033 before any variant ran. Each holdout was opened 
 `scale_slow` holds more, 1.30x against 1.24x on holdout, so part of its added return is added exposure, though its drawdown was also lower. Capacity barely moves, as these rules remove many small trades and few dollars. The widest band shows the limit: past a point the book's lag costs what the trading saved.
 
 **The live runner already trades this way.** `apex/live/hl_core_exec.py` has a no-trade band of 0.30 % of equity, closes in full and has a $10 minimum, where the band tested here is 0.25 % and backtests of the base have none. So this result removes a small understatement of what the runner would do, rather than offering a new gain to switch on, and no runner changes. `pm_core_band` and `pm_core_slow` go forward as paper books beside `pm_core_b`.
+
+
+## 29. Sources this system had never read (registered 2026-11-07, before running)
+
+Firm-wide trial count goes to 201. Code: `apex/hl_wide.py`, `apex/data/wide.py`. Rules were committed and pushed before any of this was downloaded. Only field names and date ranges were looked at first. Coinbase, Kraken, Bitfinex, Bybit, Bithumb and MEXC fail certificate checks from this machine, and that is left alone.
+
+Cross-section books are section 18's market-neutral book on Binance's list at seven weekdays, development 2022-03-01 to 2024-12-31 and holdout 2025-01-01 to 2026-09-30, reported capped on this venue's coins too. Fewer than 15 coins with a signal and the book is flat. Timing books hold BTC and ETH half each at 1x or flat, long-side bar, against the same spells on random dates.
+
+**Korea.** Upbit's won market lists only what trades there today, so a coin Upbit has dropped is missing, which is a bias to keep in mind.
+- **Cluster 194: `kimchi_rel`.** A coin's price against Bitcoin in Korea, over the same on Binance, less one, so that Bitcoin's own premium and the won cancel out. Minus a week's mean to the day before: short what Korea has overpaid for. A gap past 50 % is taken as a different token with one ticker, and is blank.
+- **Cluster 195: `korea_surge`.** Minus the log of Upbit's dollars over Binance's perp dollars, week against 90 days. Short where Korean retail has just arrived.
+- **Cluster 196: `kimchi_market`.** Timing. Long while a week's mean premium of Bitcoin in Korea, in dollars at Yahoo's exchange rate, read to the day before, is under its own 180-day median.
+- **Cluster 197: `upbit_listing`.** Short at the close of a coin's first day on Upbit's won market, if it had a month on Binance and was among the list's 200 most liquid, for 14 days, at fixed risk per position with a BTC hedge, as in `funding_spike`. At least 20 events on development. The control is the same number of shorts on the same days on other coins. This enters after the announcement's first jump, so it asks only whether the jump fades.
+
+**Chains.** Coin Metrics' free community data, two days old.
+- **Cluster 198: `mvrv_low`.** Minus log market value over realised value, against its own past year, at least 180 days. Long the coin whose holders are underwater by its own standard.
+- **Cluster 199: `active_growth`.** Log of 28 days' active addresses over 180 days', at least 90. Long the growing network.
+
+**Money.**
+- **Cluster 200: `tff_managers`.** Timing. Long while asset managers' net share of open interest in CME Bitcoin futures is above its own past year, at least 26 weeks. A report dated Tuesday is first used at the Monday close. A report over 21 days old is no signal.
+- **Cluster 201: `net_liquidity`.** Timing. Long while the Treasury's cash plus the Fed's reverse repo fell over 28 days, two days old.
+- **Cluster 202: `etf_flow`.** Timing. Long while the last five reported days of spot Bitcoin ETF flows sum above zero, two days old. These funds began in January 2024, so its dates are its own: development 2024-02-01 to 2025-06-30, holdout 2025-07-01 to 2026-09-30.
+- **Cluster 203: `basis_low`.** Timing. Long while the mean annual basis of BTC and ETH on Binance's nearest dated future with 14 days or more to run, read to the day before, is under its own 180-day median. The premium is the price of being crowded.
+
+Gates, controls and the holdout rule are unchanged. If a test fails, the opposite is not tried. A survivor must then, as in section 26, be added at the same size to carry plus `unlock_blend`, capped 5 % after netting, on this venue's coins, and beat that base on Sharpe and return on both date ranges, or it stays out.
