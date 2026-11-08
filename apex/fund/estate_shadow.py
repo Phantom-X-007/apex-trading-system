@@ -28,6 +28,9 @@ Rules, each registered with its verdict before its first forward bar:
                     period tested; 2026 was seen when the mode was picked; DSR at the firm's 231 trials 0.01.
                     Verdict at 26 weeks: CANDIDATE if the daily Sharpe net of costs and Hyperliquid funding is >= 0.75 and above the 95th percentile of
                     100 baskets with each coin's positions shifted round in time by 30+ days, otherwise FAILED.
+  chassis_*         cluster 235. Two of 21 entry rules put on bayes_band's chassis (hold the last signal's side, size to 40 % vol, trend filter),
+                    robot_breakout and refined_gold, passed 2020-23 and 2026, each only just above its random-timing control (by 0.02 to 0.12).
+                    Records only, in no stack. Same verdict rule as bayes_band, its own 100 shifted controls.
 CANDIDATE changes nothing by itself: funding a part is the owner's call, recorded in apex/registry.py.
 
 python -m apex.fund.estate_shadow
@@ -241,6 +244,10 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
     except Exception as e:                                    # its own fault must not cost the others' records
         out["rules"]["bayes_band"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     try:
+        out["rules"].update(score_chassis(hrs, now))
+    except Exception as e:                                    # its own fault must not cost the others' records
+        out["rules"]["chassis_robot_breakout"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    try:
         out["rules"].update(score_lab(hrs, now))
     except Exception as e:                                    # the lab books must not cost the others' records
         out["rules"]["lab_blend"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
@@ -364,4 +371,42 @@ def bayes_band_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float =
                 out[coin] = out.get(coin, 0.0) + per * float(w.iloc[-1])
     notes = [f"bayes_band: {len(stale)} coins without fresh bars this hour"] if stale else []
     return out, notes
+
+
+CHASSIS = {"robot_breakout": "trend", "refined_gold": "trend"}      # cluster 235's two passes, 4h, filter as chosen on build
+
+
+def score_chassis(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timestamp = BREADTH_START, weeks_needed: int = 26,
+                  funding_root: Path = HL_FUNDING, draws: int = 100) -> Dict[str, dict]:
+    from .. import bayes_v2 as bv
+    from .. import chassis_lab as ch
+    from .. import strat_lab as L
+    weeks = max(0.0, (now - start) / pd.Timedelta(weeks=1))
+    out = {}
+    fund = {c: _hl_funding(c, funding_root) for c in hrs}
+    for fam, flt in CHASSIS.items():
+        r = {"cluster": 235, "start": str(start.date()), "weeks": round(weeks, 1), "coins": len(hrs), "verdict": "COLLECTING",
+             "design": f"{fam} on the trend chassis, 4h, filter {flt}, 9 bp + Hyperliquid funding"}
+        if now > start and hrs:
+            days = pd.date_range(start.floor("D"), (now - pd.Timedelta(days=1)).floor("D"), freq="D")
+            books = {}
+            for c, raw in hrs.items():
+                d = L.clock(raw.assign(volume=raw["volume"].fillna(1.0) if "volume" in raw else 1.0), "4h")
+                books[c] = (d, ch.weights(d, L.FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), flt, "4h"))
+
+            def basket(rng=None):
+                tot = pd.Series(0.0, index=days)
+                for c, (d, w) in books.items():
+                    if rng is not None and len(w) > 2 * 180:
+                        w = pd.Series(np.roll(w.to_numpy(), int(rng.integers(180, len(w) - 180))), index=w.index)
+                    tot = tot.add(bv.continuous_daily(d, w, fund[c]).reindex(days, fill_value=0.0), fill_value=0.0)
+                return tot / len(LAB_COINS)
+            b = basket()
+            r.update(total_net=round(float(b.sum()), 5), sharpe=round(L.sharpe(b), 2))
+            if weeks >= weeks_needed:
+                rng = np.random.default_rng(235_500)
+                r["control_p95"] = round(float(np.percentile([L.sharpe(basket(rng)) for _ in range(draws)], 95)), 2)
+                r["verdict"] = "CANDIDATE" if r["sharpe"] >= 0.75 and r["sharpe"] > r["control_p95"] else "FAILED"
+        out[f"chassis_{fam}"] = r
+    return out
 

@@ -381,11 +381,16 @@ def sleeves_moved(applied: Dict[str, float], want: Dict[str, float], drift: floa
     return False
 
 
+STACK_BAND_WEIGHT = 0.12      # cluster 234's proposed size (about a fifth of the book's risk). At 1.0 it took the margin the weekend fade needs
+LAB_FIVE_IN_STACK = False      # the lab's five failed 2026 (cluster 227) and no regime gate rescued them (229): their records run on, they trade nothing
+
+
 def _lab_extras(now: pd.Timestamp):
-    """The lab's five rules (cluster 225) and the Bayesian trend book (cluster 231), each its own sleeve of the estate's capital share."""
+    """stack_lab's added sleeve: the Bayesian trend book (clusters 231-232), the one estate rule that held in every period tested.
+    The lab's five (cluster 225) join only if LAB_FIVE_IN_STACK is set."""
     from ..fund.estate_shadow import bayes_band_extras, lab_extras
-    a, na = lab_extras(now)
-    b, nb = bayes_band_extras(now)
+    a, na = lab_extras(now) if LAB_FIVE_IN_STACK else ({}, [])
+    b, nb = bayes_band_extras(now, weight=STACK_BAND_WEIGHT)
     out = dict(a)
     for c, w in b.items():
         out[c] = out.get(c, 0.0) + w

@@ -192,6 +192,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         if not run:
             if mode == "paper":
                 bad.append("the paper runner has never run")
+            elif mode.startswith("stack"):
+                lines.append(f"Runner {mode}: has not traded yet (waiting for its inputs, or not scheduled)")
             continue
         age = _age_h(run.get("last_traded") or run.get("ran"), now)
         risk = _json(d / "risk.json")

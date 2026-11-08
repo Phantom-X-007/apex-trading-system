@@ -98,3 +98,12 @@ def test_bayes_band_record_counts_only_from_its_start():
     assert e.score_bayes_band({"BTC": h}, now, start=now + pd.Timedelta(days=1))["verdict"] == "COLLECTING"
     r = e.score_bayes_band({"BTC": h}, now, start=now - pd.Timedelta(days=20))
     assert "sharpe" in r and r["verdict"] == "COLLECTING"
+
+
+def test_chassis_records_score_from_their_start():
+    from apex.fund import estate_shadow as e
+    h = _bars(24 * 120, "1h", seed=5)
+    now = h.index[-1] + pd.Timedelta(hours=1)
+    r = e.score_chassis({"BTC": h}, now, start=now - pd.Timedelta(days=20))
+    assert set(r) == {"chassis_robot_breakout", "chassis_refined_gold"}
+    assert all(v["verdict"] == "COLLECTING" and "sharpe" in v for v in r.values())

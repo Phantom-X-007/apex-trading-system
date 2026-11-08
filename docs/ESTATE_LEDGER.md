@@ -304,4 +304,37 @@ Switching these rules on and off does not find their good periods. What did work
 (bayes_band), which is the regime-awareness built into the strategy rather than bolted on. Build had only 34 days of falling, quiet market, so the
 state map could not learn the market 2026 turned out to be; that is a real limit of a two-year build, reported, not fixed after the fact.
 
+### Cluster 235: every entry rule on the trend-book chassis (`python -m apex.chassis_lab`, reports/chassis_lab_235.json)
+
+The hypothesis after 231: the entries were not empty, the lab's chassis (fixed ATR exits, equal size) was wrong for a changing market. All 21
+entries (14 lab, 7 Throne) on bayes_band's chassis: hold the last signal's side, size to 40 % vol, filter none or trend (56 variants, chosen on
+build), judged on 2020-23 and 2026 against 100 random-timing controls.
+
+**Two pass both, thinly:** robot_breakout (4h trend): test 0.99 (p95 0.60) +29 %/yr, 2026 1.10 (p95 1.05) +33 %/yr; refined_gold (4h trend):
+test 0.88 (0.76), 2026 0.79 (0.77). Each clears its 2026 control by 0.02 to 0.05. Test-only passes: robot_momentum 0.79, scalping 0.83,
+superatr 1.06; bayesian_trend's raw cross held this way passes 2026 only. **The 18-entry book passes test (0.90 vs 0.85) and fails 2026
+(0.30 vs 0.54).** The chassis lifts several entries on 2020-23 and partly supports the hypothesis; it does not make the rules durable. 21 entries
+judged with no deflation, so two marginal passes is only a little above chance. Both run forward as chassis_* records in the estate shadow
+(no capital, in no stack); their last 60 days on Hyperliquid candles: -1.6 % and -0.9 %.
+
+### Cluster 234: how big bayes_band should be beside carry (`python -m apex.band_sizing`, reports/band_sizing_234.md)
+
+A proposal on seen dates (2024-01 to 2026-09), not evidence. Correlations: band with carry 0.22 (rolling 90-day -0.27 to 0.64), with hype_carry
+-0.02, with the weekend fade 0.03. Carry alone: Sharpe 1.34, 13.7 %, bootstrap 95th pct DD 19.0 %. With band at 0.12 of equity (about 20 % of
+risk): 1.40, 15.6 %, 19.6 %. Risk parity (band about 0.47): 1.45, 24.3 %, 24.9 %, at the 25 % gate. At 1.0, as stack_lab first held it: 1.09,
+30.2 %, 40.8 %, and the margin fit keeps only 0.29 of a weekend fade. **Proposal for the owner:** no capital before the 26-week verdict
+(2027-05-10); if it passes, 0.12 of equity with a 0.25 gross cap; kill to zero on a 25 % drawdown of its own record or a failed verdict; cut to 0.05
+for review if its 90-day correlation with carry passes 0.6. stack_lab's paper sleeve now runs at 0.12 (`stack_exec.STACK_BAND_WEIGHT`).
+The proposal's numbers were set after the first run's table, as the code says.
+
+### Operations, 2026-11-08 afternoon
+
+- **4-hour sleeves trade within the hour** (f845eb6): stack_lab and stack_max had re-traded only every 20 hours, so bayes_band's decisions could
+  have reached the venue up to a day late. `stack_exec.sleeves_moved` now triggers a cycle when a sleeve's weight moves 1 % of equity or flips.
+- **stack_lab trades bayes_band only.** The lab's five failed 2026 and the regime gate rescued none, so they no longer place orders
+  (`stack_exec.LAB_FIVE_IN_STACK = False`); their forward records continue unchanged to their verdicts.
+- `hl_status` now shows a stack runner that has not traded yet (stack_max waits for trend and ML targets from the daily scoring pass).
+- A completeness audit against every owner request: open items needing the owner are a signed testnet order, the server and phone alerts
+  (`deploy/`, `APEX_ALERT_URL`), and Windows Search's memory use; the margin cut meets its first live weekend fade tonight (Sunday 20-22 UTC).
+
 (more results filled in as each test finishes)
