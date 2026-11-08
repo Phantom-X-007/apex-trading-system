@@ -528,3 +528,24 @@ def test_the_lab_sleeve_is_one_fixed_slot_per_family_and_coin(tmp_path, monkeypa
     assert w == pytest.approx({"BTC": 2 * slot, "ETH": -2 * slot})
     assert any("coins without fresh bars" in n for n in notes)
     assert "lab=True" in Path("scripts/hl_tick.py").read_text(encoding="utf-8") and 'isolated("stack_lab", stack_lab)' in Path("scripts/fund_tick.py").read_text(encoding="utf-8")
+
+
+def test_sleeves_moved_needs_a_real_change():
+    assert not s.sleeves_moved({"BTC": 0.05}, {"BTC": 0.055})
+    assert s.sleeves_moved({"BTC": 0.05}, {"BTC": 0.07})
+    assert s.sleeves_moved({"BTC": 0.004}, {"BTC": -0.004})          # a flip trades however small
+    assert s.sleeves_moved({}, {"ETH": 0.02}) and s.sleeves_moved({"ETH": 0.02}, {})
+
+
+def test_a_sleeve_that_changes_its_mind_is_traded_within_the_hour(tmp_path):
+    """The 4-hour sleeves must not wait for the carry book's 20-hour schedule."""
+    u = Setup(tmp_path, mids={**MIDS, "xyz:SP500": 50.0})
+    want = {"BTC": 0.2}
+    ex = lambda now: (dict(want), [])
+    t0 = pd.Timestamp("2026-11-04 09:00")
+    assert u.go(t0, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "traded"
+    assert u.go(t0 + HOUR, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "watched"      # nothing moved
+    want["BTC"] = -0.1
+    r, _ = u.go(t0 + 2 * HOUR, extras=ex, limits=s.LIMITS_MAX)
+    assert r["status"] == "traded" and r["trigger"] == "sleeves"
+    assert u.go(t0 + 3 * HOUR, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "watched"

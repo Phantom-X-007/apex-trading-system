@@ -333,7 +333,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             except (requests.RequestException, ValueError, KeyError) as e:      # no rates this hour: the legs stay, and the next look tries again
                 note = f"could not read funding for the emergency check: {type(e).__name__}"
     fade_due = not limits_only and base is not None and set(fade) - set(extra) != held
-    if not (force or trigger or fade_due or (not limits_only and hx.due(state, now))):
+    applied = hx._load(state / "last_run.json").get("extra_applied")
+    extra_due = (not limits_only and base is not None and extras is not None and applied is not None and sleeves_moved(applied, extra))
+    if not (force or trigger or fade_due or extra_due or (not limits_only and hx.due(state, now))):
         return {"status": "watched"}
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
         eq = max(hx._equity(venue, spot, px), 1e-9)
@@ -348,7 +350,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         targets, fit = fit_margin(base, fade, extra, modes)
     exits = sorted(held - set(fade)) if not limits_only else []         # weekend legs due out: closed even if the carry targets are stale
     rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=MAX_DD, max_day=MAX_DAY_LOSS, max_order_frac=MAX_ORDER_FRAC, exits=exits)
-    rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else "schedule"))
+    rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else "schedule")))
     use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
     idle, rates = idle_cash(targets, modes), usdc_rates()
     cut = [f"{p} at {v:.0%}" for p, v in fit.items() if v < 1.0]
@@ -361,8 +363,22 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     last = hx._load(state / "last_run.json")
     hx._save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0), "margin_use": round(use, 3) if use != float("inf") else None,
                                        "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": len(fade), "margin_fit": {p: round(v, 3) for p, v in fit.items()}, "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
-                                       "last_traded": now.isoformat() if hx.did_its_job(rec) and not limits_only else last.get("last_traded")})
+                                       "last_traded": now.isoformat() if hx.did_its_job(rec) and not limits_only else last.get("last_traded"),
+                                       "extra_applied": ({c: round(w, 5) for c, w in extra.items()} if hx.did_its_job(rec) and not limits_only else last.get("extra_applied", {}))})
     return rec
+
+
+SLEEVE_DRIFT = 0.01            # an added sleeve whose wanted weight in a coin moves this much of equity, or flips side, is traded within the hour
+
+
+def sleeves_moved(applied: Dict[str, float], want: Dict[str, float], drift: float = SLEEVE_DRIFT) -> bool:
+    """The added sleeves decide on 4-hour bars; the carry book re-trades every 20 hours. Without this their signals would reach the venue up to
+    a day late, unlike their backtests' next-bar fills."""
+    for c in set(applied) | set(want):
+        a, w = applied.get(c, 0.0), want.get(c, 0.0)
+        if abs(w - a) >= drift or (a and w and (a > 0) != (w > 0)):
+            return True
+    return False
 
 
 def _lab_extras(now: pd.Timestamp):
