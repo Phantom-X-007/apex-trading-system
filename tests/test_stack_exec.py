@@ -556,3 +556,120 @@ def test_a_sleeve_that_changes_its_mind_is_traded_within_the_hour(tmp_path):
     r, _ = u.go(t0 + 2 * HOUR, extras=ex, limits=s.LIMITS_MAX)
     assert r["status"] == "traded" and r["trigger"] == "sleeves"
     assert u.go(t0 + 3 * HOUR, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "watched"
+
+
+def test_the_added_sleeves_net_direction_is_capped_in_proportion_and_a_fixed_fade_is_not_cut():
+    extra = {"BTC": 0.3, "ETH": -0.1, "xyz:SP500": 0.3, "xyz:EUR": -0.1}
+    e, f, k = s.net_caps(extra, {"xyz:AAA": 0.05})
+    assert sum(w for c, w in e.items() if not c.startswith("xyz:")) == pytest.approx(s.NET_CRYPTO_CAP)
+    assert sum(w for c, w in {**e, "xyz:AAA": f["xyz:AAA"]}.items() if c.startswith("xyz:")) == pytest.approx(s.NET_XYZ_CAP)
+    assert e["BTC"] / e["ETH"] == pytest.approx(-3.0) and f["xyz:AAA"] / e["xyz:SP500"] == pytest.approx(0.05 / 0.3)     # proportional
+    e, f, k = s.net_caps(extra, {"xyz:AAA": 0.05}, fade_fixed=True)
+    assert f == {"xyz:AAA": 0.05} and e["xyz:SP500"] + e["xyz:EUR"] + 0.05 == pytest.approx(s.NET_XYZ_CAP)
+    e, f, k = s.net_caps({"BTC": 0.05, "xyz:SP500": -0.08}, {})
+    assert k == {"crypto": 1.0, "xyz": 1.0} and e == {"BTC": 0.05, "xyz:SP500": -0.08}
+    assert s.net_caps({"xyz:SP500": 0.1}, {"xyz:AAA": 0.3}, fade_fixed=True)[2]["xyz"] == 0.0          # a fixed fade past the cap leaves the sleeves nothing
+
+
+def test_the_runner_trades_the_capped_sleeves(tmp_path):
+    u, ex = maxed(tmp_path)
+    u.go(pd.Timestamp("2026-11-04 09:00"), extras=ex, limits=s.LIMITS_MAX, net_cap=(s.NET_CRYPTO_CAP, s.NET_XYZ_CAP))
+    q = u.qty()
+    assert q["BTC"] * 100 / 10_000 == pytest.approx(0.2 + 0.1, rel=0.02) and q["xyz:SP500"] * 50 / 10_000 == pytest.approx(0.1, rel=0.02)
+    run = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))
+    assert run["net_cap"] == {"crypto": 0.5, "xyz": pytest.approx(0.333, abs=1e-3)} and run["extra_applied"] == EXTRA    # the raw wants, for sleeves_moved
+
+
+def test_max_and_lab_are_run_with_the_net_caps_and_max_with_its_margin_target(tmp_path, monkeypatch):
+    (tmp_path / "last_run.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(s, "STATE_MAX", tmp_path)
+    seen = []
+    monkeypatch.setattr(s, "run", lambda **k: seen.append(k) or {})
+    s.hourly(maxed=True)
+    s.hourly(lab=True)
+    s.hourly(capped=True)
+    assert seen[0]["margin_target"] == s.MARGIN_TARGET == 0.70 and seen[0]["net_cap"] == (0.10, 0.10) and s.MARGIN_CAP == 0.90
+    assert seen[1]["net_cap"] == (0.10, 0.10) and "margin_target" not in seen[1] and "net_cap" not in seen[2]
+
+
+def test_the_max_book_fits_to_its_target_at_rest():
+    base = {"as_of": "2026-11-07", "binance_sleeve_perps": {"BTC": 0.2, "ETH": -0.2}, "hype_sleeve": {"spot_HYPE": 0.5, "perp_HYPE": -0.5}}
+    t, k = s.fit_margin(base, {}, {"xyz:SP500": 1.0}, {}, s.MARGIN_TARGET)
+    assert s.margin_use(t, {}) == pytest.approx(s.MARGIN_TARGET, abs=1e-3) and 0 < k["extra"] < 1
+    t, k2 = s.fit_margin(base, {"xyz:AAA": 0.5}, {"xyz:SP500": 1.0}, {}, s.MARGIN_TARGET, fixed=("fade",))
+    assert k2["fade"] == 1.0 and k2["extra"] < k["extra"]                                      # a fixed fade is never cut; the sleeves give way
+
+
+def test_the_hourly_watch_cuts_a_book_past_the_margin_cap_without_a_25_pct_hype_move(tmp_path):
+    u, _ = maxed(tmp_path)
+    ex = lambda now: ({"xyz:SP500": 2.0}, [])
+    t0 = pd.Timestamp("2026-11-04 09:00")
+    u.go(t0, extras=ex, limits=s.LIMITS_MAX)
+    sp = u.qty()["xyz:SP500"]
+    venue = lambda: s.FundedPaperVenue(tmp_path, lambda: u.mids, lambda: {}, t0)
+    assert s.held_margin_use(venue(), hx.PaperSpot(tmp_path), u.mids["HYPE"]) == pytest.approx(s.MARGIN_CAP, abs=0.01)
+    u.mids["HYPE"] = 42.0                                                                    # -16 %: under the resize trigger, but the room falls with it
+    assert s.held_margin_use(venue(), hx.PaperSpot(tmp_path), 42.0) > s.MARGIN_CAP
+    r, _ = u.go(t0 + HOUR, extras=ex, limits=s.LIMITS_MAX, limits_only=True)
+    assert r["trigger"].startswith(s.MARGIN_PREFIX) and r["status"] == "traded"
+    assert s.held_margin_use(venue(), hx.PaperSpot(tmp_path), 42.0) <= s.MARGIN_CAP + 0.01
+    assert u.go(t0 + 2 * HOUR, extras=ex, limits=s.LIMITS_MAX, limits_only=True)[0]["status"] == "watched"
+    watch = json.loads((tmp_path / "last_watch.json").read_text(encoding="utf-8"))
+    assert 0 < watch["margin_use"] <= s.MARGIN_CAP + 0.01 and u.qty()["xyz:SP500"] < 0.9 * sp            # the sleeve was cut, not only the spot bought back
+
+
+def test_a_margin_trip_with_no_targets_file_holds_and_does_not_flatten(tmp_path):
+    u, _ = maxed(tmp_path)
+    ex = lambda now: ({"xyz:SP500": 2.0}, [])
+    t0 = pd.Timestamp("2026-11-04 09:00")
+    u.go(t0, extras=ex, limits=s.LIMITS_MAX)
+    q = u.qty()
+    u.targets.write_text("{ damaged", encoding="utf-8")
+    u.mids["HYPE"] = 42.0
+    assert u.go(t0 + HOUR, extras=ex, limits=s.LIMITS_MAX, limits_only=True)[0]["status"] == "no_targets" and u.qty() == q
+
+
+def test_the_fade_is_sized_for_a_15_pct_move_at_entry_and_held_at_that_size(tmp_path):
+    assert s.fade_stress_scale({"a": 0.6, "b": -0.4}) == pytest.approx(0.04 / 0.15) and s.fade_stress_scale({"a": 0.1}) == 1.0
+    u = Setup(tmp_path, mids={**MIDS, "xyz:SP500": 50.0})
+    want = {"BTC": 0.05}
+    ex = lambda now: (dict(want), [])
+    u.go(SUN + 1 * HOUR, extras=ex, limits=s.LIMITS_MAX)
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6), extras=ex, limits=s.LIMITS_MAX)
+    legs = {c: q * u.mids[c] / 10_000 for c, q in u.qty().items() if c in ("xyz:AAA", "xyz:BBB")}
+    assert legs and s.FADE_STRESS_MOVE * sum(abs(w) for w in legs.values()) <= s.FADE_STRESS_LOSS + 1e-3
+    saved = json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))
+    assert saved["sized"] and s.fade_sized(tmp_path, SUN + 23 * HOUR)
+    held = {c: u.qty()[c] for c in legs}
+    want["xyz:SP500"] = 3.0                                                                  # a sleeve that would need the fade's margin mid-weekend
+    r, _ = u.go(SUN + 23 * HOUR, extras=ex, limits=s.LIMITS_MAX)
+    run = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))
+    assert r["trigger"] == "sleeves" and run["margin_fit"]["fade"] == 1.0 and run["margin_fit"]["extra"] < 1.0
+    assert {c: u.qty()[c] for c in legs} == pytest.approx(held)                              # the fade keeps its entry size
+
+
+def test_a_limit_pass_keeps_the_last_scheduled_margin_cuts(tmp_path):
+    u, _ = maxed(tmp_path)
+    ex = lambda now: ({"xyz:SP500": 2.0}, [])
+    t0 = pd.Timestamp("2026-11-04 09:00")
+    u.go(t0, extras=ex, limits=s.LIMITS_MAX)
+    fit = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["margin_fit"]
+    assert fit["extra"] < 1.0
+    q = u.qty()
+    r, _ = u.go(t0 + HOUR, extras=ex, limits=s.LIMITS_MAX, limits_only=True, force=True)
+    assert u.qty()["xyz:SP500"] == pytest.approx(q["xyz:SP500"], rel=0.01)                   # not traded back to the uncut 2.0, which is 400
+    after = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["margin_fit"]
+    assert (after["extra"], after["carry"]) == (fit["extra"], fit["carry"])
+
+
+def test_a_skipped_sleeve_coin_is_not_recorded_as_applied_and_is_retried(tmp_path):
+    u = Setup(tmp_path)
+    ex = lambda now: ({"BTC": 0.2, "xyz:NOPE": 0.05}, [])                                     # no price for it on the venue
+    t0 = pd.Timestamp("2026-11-04 09:00")
+    r, _ = u.go(t0, extras=ex, limits=s.LIMITS_MAX)
+    assert r["status"] == "traded" and "xyz:NOPE" in r["skipped"]
+    assert json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["extra_applied"] == {"BTC": 0.2}
+    assert s.applied_extras({"skipped": {"BTC:clip": "clipped", "ETH": "below venue minimum 10"}}, {"BTC": 0.5, "ETH": 0.02}, {"ETH": 0.01}) == {"BTC": 0.5, "ETH": 0.01}
+    u.mids["xyz:NOPE"] = 20.0
+    r, _ = u.go(t0 + HOUR, extras=ex, limits=s.LIMITS_MAX)
+    assert r["trigger"] == "sleeves" and u.qty()["xyz:NOPE"] * 20 / 10_000 == pytest.approx(0.05, rel=0.05)
