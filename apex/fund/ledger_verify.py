@@ -25,7 +25,9 @@ import datetime as dt
 import gzip
 import hashlib
 import json
+import importlib.util
 import math
+import os
 import shutil
 import ssl
 import subprocess
@@ -304,18 +306,33 @@ def ca_bundles() -> List[str]:
     """This machine's trusted roots. Systems differ in which roots they carry, so a token counts as signed if any of them verifies it."""
     paths = ssl.get_default_verify_paths()
     out = []
-    for p in (paths.cafile, paths.openssl_cafile, "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"):
+    # Windows keeps its roots in the registry, not a file, so Python names none there. Mozilla's list, which `requests` installs as certifi,
+    # is found without importing it, so this file still needs only the standard library.
+    spec = importlib.util.find_spec("certifi")
+    certifi = str(Path(spec.origin).parent / "cacert.pem") if spec and spec.origin else None
+    for p in (paths.cafile, paths.openssl_cafile, "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", certifi):
         if p and Path(p).is_file() and Path(p).resolve() not in [Path(x).resolve() for x in out]:
             out.append(p)
     return out
+
+
+def openssl_env() -> Dict[str, str]:
+    """openssl stops before checking anything when OPENSSL_CONF names a file that is not there, as another program's installer can leave it.
+    Such a setting is dropped for this call only, so openssl uses its own default."""
+    env = dict(os.environ)
+    conf = env.get("OPENSSL_CONF")
+    if conf is not None and not Path(conf).is_file():
+        env.pop("OPENSSL_CONF")
+    return env
 
 
 def tsa_signed(path: Path, digest_hex: str, bundles: List[str]) -> Optional[bool]:
     """True or False from openssl ts -verify, None where openssl or a CA bundle is missing here."""
     if not bundles or not shutil.which("openssl"):
         return None
+    env = openssl_env()
     for b in bundles:
-        r = subprocess.run(["openssl", "ts", "-verify", "-digest", digest_hex, "-in", str(path), "-CAfile", b], capture_output=True, text=True)
+        r = subprocess.run(["openssl", "ts", "-verify", "-digest", digest_hex, "-in", str(path), "-CAfile", b], capture_output=True, text=True, env=env)
         if r.returncode == 0 and "Verification: OK" in r.stdout:
             return True
     return False

@@ -368,6 +368,23 @@ def test_the_verifier_needs_nothing_but_the_standard_library():
     assert names <= set(sys.stdlib_module_names) | {"__future__"}
 
 
+def test_a_dangling_openssl_conf_is_dropped_and_a_real_one_kept(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENSSL_CONF", str(tmp_path / "gone.cnf"))
+    assert "OPENSSL_CONF" not in lv.openssl_env()
+    real = tmp_path / "openssl.cnf"
+    real.write_text("", encoding="utf-8")
+    monkeypatch.setenv("OPENSSL_CONF", str(real))
+    assert lv.openssl_env()["OPENSSL_CONF"] == str(real)
+
+
+def test_certifi_roots_are_offered_when_installed():
+    import importlib.util
+    spec = importlib.util.find_spec("certifi")
+    if spec is None:
+        pytest.skip("certifi not installed")
+    assert any(Path(b).name == "cacert.pem" for b in lv.ca_bundles())
+
+
 def test_the_tick_fixes_positions_after_the_targets_and_before_the_long_refresh():
     import importlib.util
     spec = importlib.util.spec_from_file_location("hl_tick", Path("scripts/hl_tick.py"))

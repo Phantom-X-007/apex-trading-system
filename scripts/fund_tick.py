@@ -176,6 +176,17 @@ if __name__ == "__main__":
             return stack_exec.hourly(netted=True)                      # paper only, as above
         isolated("stack_n", stack_n)
 
+        def ledger():
+            """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.
+            Its own process with a time limit, since it calls outside time-stamp services and a hang must not stop later hours."""
+            import subprocess
+            r = subprocess.run([sys.executable, "-c", "import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))"],
+                               cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15 * 60)
+            if r.returncode:
+                raise RuntimeError(r.stderr[-800:])
+            return r.stdout.strip()[-400:]
+        isolated("ledger", ledger)
+
         def hl_outcomes():
             from apex import hl_outcomes as ho
             return ho.tick()                                           # reads and scores only: it has no orders or keys
