@@ -309,6 +309,8 @@ def lab_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = LAB_WE
 
 
 BAYES_BAND_LENGTHS = (30, 60, 120)
+MARKET_OF_RULE = {"bayes_band": "crypto", "chassis_robot_breakout": "crypto", "chassis_refined_gold": "crypto", "superatr_breadth": "crypto",
+                  "superatr_stop_1h": "gold"}      # bayes_band failed gold, stocks, indices and commodities (cluster 233): crypto perps only
 BAYES_BAND_WEIGHT = 1.0        # the trend book's share of capital in stack_lab: each length a third, each coin a twentieth of that
 HL_FUNDING = Path("data/live_hl")
 

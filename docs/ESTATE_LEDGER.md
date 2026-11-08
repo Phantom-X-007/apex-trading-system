@@ -327,6 +327,14 @@ risk): 1.40, 15.6 %, 19.6 %. Risk parity (band about 0.47): 1.45, 24.3 %, 24.9 %
 for review if its 90-day correlation with carry passes 0.6. stack_lab's paper sleeve now runs at 0.12 (`stack_exec.STACK_BAND_WEIGHT`).
 The proposal's numbers were set after the first run's table, as the code says.
 
+### Cluster 233: bayes_band beyond crypto (`python -m apex.bayes_nonc`, reports/bayes_nonc_233.json)
+
+The fixed design on gold, stocks, indices and commodities. **Fails in every group:** PAXG 2020-23 (spot, no perp then) -0.11; Hyperliquid's
+PAXG perp 2025-04..2026-11 0.63 against a control of 0.60, no better than holding gold (0.62); xyz:GOLD 2026 0.16; 45 xyz stock, index and
+commodity markets in 2026 -0.70 (18 of 45 positive; still negative at growth-mode fees). Hyperliquid keeps only about 5,000 hourly candles,
+so its own 4-hour candles were used; delisted xyz markets return nothing, so the basket is survivors only; stock oracles barely move at
+weekends. **bayes_band is a crypto rule**: `estate_shadow.MARKET_OF_RULE` says so and its sleeve trades only the 20 crypto perps.
+
 ### Cluster 236: bayes_band stress and live fidelity (`python -m apex.bayes_band_audit`, reports/bayes_band_audit_236.json)
 
 Reproduces 0.465 / 1.067 / 1.015 / 1.195 (build / test / 2026 / fresh) exactly, then stresses the fixed design; nothing re-picked.
