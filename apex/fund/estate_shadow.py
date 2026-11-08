@@ -14,6 +14,12 @@ Rules, each registered with its verdict before its first forward bar:
                     one holdout look (1.06, +12.0 % in six months); correlation -0.07 with a trend book on the same coins. DSR at 216 trials 0.007.
                     Verdict at 26 weeks: CANDIDATE if the basket's daily Sharpe net of 9 bp is >= 0.75 and above the 95th percentile of 200 random-entry
                     baskets on the same forward bars, otherwise FAILED.
+  lab_*             cluster 225, the strategy lab. Five of the owner's rules rebuilt with slower clocks, real exits and filters, chosen on 31 coins in
+                    2024-25 and passing on 14 coins in 2020-23 that none had seen: bayesian_trend 1.45 (control 0.68), scalp_slayer 1.30 (0.95),
+                    super_volume 1.12 (1.03), scalper_dd 0.88 (0.58), robot_momentum 0.81 (0.78). Run on 20 Hyperliquid perps from their own 1-hour
+                    candles, each its own record, and lab_blend at equal weight (its weights were set after the test, so it is forward only).
+                    Verdict per rule at 26 weeks: CANDIDATE if Sharpe net of 9 bp >= 0.75 and above the 95th percentile of 100 random-entry baskets
+                    through the same exit and filter, otherwise FAILED.
 CANDIDATE changes nothing by itself: funding a part is the owner's call, recorded in apex/registry.py.
 
 python -m apex.fund.estate_shadow
@@ -49,8 +55,10 @@ def refresh_hours(coin: str, now: pd.Timestamp, post: Callable, root: Path = HOU
     old = pd.read_parquet(path) if path.exists() else None
     since = old.index[-1] if old is not None and len(old) else now - pd.Timedelta(days=200)
     rows = post({"type": "candleSnapshot", "req": {"coin": coin, "interval": "1h", "startTime": int(since.timestamp() * 1000), "endTime": int(now.timestamp() * 1000)}})
-    new = pd.DataFrame({k: [float(r[s]) for r in rows] for k, s in (("open", "o"), ("high", "h"), ("low", "l"), ("close", "c"))},
+    new = pd.DataFrame({k: [float(r[s]) for r in rows] for k, s in (("open", "o"), ("high", "h"), ("low", "l"), ("close", "c"), ("volume", "v"))},
                        index=pd.to_datetime([r["t"] for r in rows], unit="ms"))
+    if old is not None and "volume" not in old:
+        old = old.assign(volume=np.nan)                       # files from before the lab books stored no volume
     df = pd.concat([x for x in (old, new) if x is not None and len(x)]) if len(new) or old is not None else new
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df = df[df.index + HOUR <= now]
@@ -158,6 +166,43 @@ def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
 
 
 BREADTH_START = pd.Timestamp("2026-11-09")
+LAB_COINS = BREADTH + ("LTC", "TRX", "XLM", "BCH", "DOT", "UNI", "AAVE", "NEAR", "ARB", "INJ")
+LAB = {"bayesian_trend": ("4h", "bracket", "trend"), "scalp_slayer": ("4h", "trail", "calm"), "super_volume": ("4h", "hold", "trend"),
+       "scalper_dd": ("1h", "hold", "none"), "robot_momentum": ("4h", "trail", "calm")}
+
+
+def score_lab(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timestamp = BREADTH_START, weeks_needed: int = 26,
+              rng: Optional[np.random.Generator] = None) -> Dict[str, dict]:
+    from .. import strat_lab as L
+    out, series = {}, {}
+    weeks = max(0.0, (now - start) / pd.Timedelta(weeks=1))
+    for fam, (tf, ex, flt) in LAB.items():
+        trades = {}
+        for coin, raw in hrs.items():
+            d = L.clock(raw.assign(volume=raw.get("volume", 1.0)), tf)
+            side = L.filtered(L.FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), d, flt)
+            trades[coin] = L.simulate(d, side, ex, L.HOLD[tf])
+        closed = sum(int((t["time"] >= start).sum()) for t in trades.values())
+        r = {"cluster": 225, "start": str(start.date()), "weeks": round(weeks, 1), "coins": len(hrs), "closed": closed, "verdict": "COLLECTING",
+             "design": f"{tf} {ex} {flt}"}
+        if now > start:
+            b = L.basket({c: t[t["time"] >= start] for c, t in trades.items()}, start, now)
+            series[fam] = b
+            r.update(total_net=round(float(b.sum()), 5), sharpe=round(L.sharpe(b), 2))
+            if weeks >= weeks_needed:
+                ctrl = [L._control((fam, tf, ex, flt, str(HOURS_DIR), 225000 + k)) for k in range(100)]
+                r["control_p95"] = round(float(np.percentile(ctrl, 95)), 2)
+                r["verdict"] = "CANDIDATE" if r["sharpe"] >= 0.75 and r["sharpe"] > r["control_p95"] else "FAILED"
+        out[f"lab_{fam}"] = r
+    blend = {"cluster": 225, "start": str(start.date()), "weeks": round(weeks, 1), "verdict": "COLLECTING", "closed": sum(v["closed"] for v in out.values()),
+             "design": "equal weight of the five, forward only"}
+    if series:
+        b = pd.concat(series, axis=1).fillna(0.0).mean(axis=1)
+        blend.update(total_net=round(float(b.sum()), 5), sharpe=round(L.sharpe(b), 2))
+        if weeks >= weeks_needed:
+            blend["verdict"] = "CANDIDATE" if blend["sharpe"] >= 0.75 and all(v["verdict"] != "FAILED" for v in out.values()) else "FAILED"
+    out["lab_blend"] = blend
+    return out
 
 
 def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable = _post, bars_path: Path = BARS, hours_root: Path = HOURS_DIR) -> dict:
@@ -174,14 +219,19 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
             out["rules"][name] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     try:
         hrs, missing = {}, []
-        for c in BREADTH:
+        for c in LAB_COINS:
             try:
                 hrs[c] = refresh_hours(c, now, post, hours_root)
             except Exception as e:                            # a coin the venue does not answer for is left out this hour and named
                 missing.append(f"{c}: {type(e).__name__}")
-        out["rules"]["superatr_breadth"] = {**score_breadth(hrs, now, BREADTH_START), **({"missing": missing} if missing else {})}
+        out["rules"]["superatr_breadth"] = {**score_breadth({c: hrs[c] for c in BREADTH if c in hrs}, now, BREADTH_START), **({"missing": missing} if missing else {})}
     except Exception as e:
         out["rules"]["superatr_breadth"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+        hrs = {}
+    try:
+        out["rules"].update(score_lab(hrs, now))
+    except Exception as e:                                    # the lab books must not cost the others' records
+        out["rules"]["lab_blend"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     state.mkdir(parents=True, exist_ok=True)
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")

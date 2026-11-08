@@ -82,3 +82,14 @@ def test_a_rule_is_scored_only_on_the_market_it_was_designed_for():
     with pytest.raises(ValueError, match="designed for gold"):
         es.score("superatr_stop_1h", b, pd.Timestamp("2026-11-08"), market="crypto")
     assert es.score("superatr_stop_1h", b, pd.Timestamp("2026-11-08"), market="gold")["verdict"] == "COLLECTING"
+
+
+def test_the_lab_books_score_each_rule_and_a_blend():
+    now = pd.Timestamp("2026-11-20")
+    rows = candles("2026-05-01", 200 * 24, seed=4)
+    for r, t in zip(rows, pd.date_range("2026-05-01", periods=len(rows), freq="1h")):
+        r["t"] = int(t.timestamp() * 1000)
+    b = pd.DataFrame(rows).assign(t=lambda x: pd.to_datetime(x.t, unit="ms")).set_index("t").rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
+    out = es.score_lab({"BTC": b, "ETH": b * 1.0}, now)
+    assert set(out) == {f"lab_{k}" for k in es.LAB} | {"lab_blend"}
+    assert all(v["verdict"] == "COLLECTING" for v in out.values())

@@ -190,4 +190,29 @@ The owner asked for it on BTC alone, as some rules are built for one market. Cho
 
 **Design market.** Each estate rule now records the market it was written for (`estate_screen.DESIGN_MARKET`, `estate_shadow.RULES[...]["market"]`), and the shadow refuses to score a rule on another one. Gold rules (SuperATR, CSS, TTrades, Scalp Slayer, V2, Refined Gold, UFATF, UTQF) were tested on gold; crypto rules (the crypto bot, ai-trading-robot, Throne's set) on crypto. None failed for being run on the wrong market.
 
+### Cluster 225: the strategy lab, every rule rebuilt and judged on years none had seen (`python -m apex.strat_lab`, reports/strat_lab_225.json)
+
+The owner asked for every strategy to be tweaked and made smarter. 14 families x 2 clocks (1h, 4h) x 3 exits (ATR bracket 2/4, 2 ATR stop then 3 ATR trail, fixed hold) x 3 filters (none, with the 200-bar trend, calm markets) = **252 variants, chosen on 31 coins in 2024-25, then the best of each family run once on 14 coins in 2020-23**, beside 100 random-entry baskets through the same exit and filter.
+
+| Family | Best rebuild | Build 2024-25 | **Test 2020-23** | Control 95th pct | A year | Drawdown | Verdict |
+|---|---|---|---|---|---|---|---|
+| **bayesian_trend** (ChartPrime) | 4h, bracket, with-trend | 1.89 | **1.45** | 0.68 | +21.4 % | -11.7 % | **PASS** |
+| **scalp_slayer** | 4h, trail, calm | 1.41 | **1.30** | 0.95 | +9.2 % | -5.5 % | **PASS** |
+| **super_volume** | 4h, hold, with-trend | 1.88 | **1.12** | 1.03 | +13.8 % | -6.2 % | **PASS, narrow** |
+| **scalper_dd** | 1h, 24-bar hold | 2.77 | **0.88** | 0.58 | +4.3 % | -5.6 % | **PASS** |
+| **robot_momentum** | 4h, trail, calm | 1.84 | **0.81** | 0.78 | +17.9 % | -25.3 % | **PASS, narrow** |
+| utqf | 4h, trail, calm | 1.93 | 0.74 | 0.74 | | | fails |
+| refined_gold | 4h, hold, trend | 0.33 | 0.73 | 0.84 | | -55 % | fails |
+| robot_breakout, superatr, css_fixed, ufatf, linreg, robot_reversion, v2 | | | 0.25 to -0.23 | | | | fail |
+
+Fourteen families tested at once would give fewer than one false pass by chance, and five pass. The build-to-test drop (scalper_dd 2.77 to 0.88) is the selection the lab exists to measure. The five are mostly independent: correlations -0.07 to 0.42, the highest between scalp_slayer and robot_momentum. **Equal-weight blend: test Sharpe 1.85, +13.3 % a year, drawdown -5.2 %; correlation with the funded carry book 0.08.** The blend's weights were set after the test, so it is forward only. DSR of the single best build result over the grid: 0.76.
+
+What made the difference: the source rules ran on clocks too fast for their costs with no real exits. On 4-hour bars with an ATR stop, and trading only with the trend or in calm markets, several carry direction on years they never saw.
+
+**Into APEX live:** `apex/fund/estate_shadow.py` scores all five and the blend on 20 Hyperliquid perps from the venue's own 1-hour candles, from 2026-11-09, verdict at 26 weeks under the lab's bar. Known item before that verdict: the control at verdict time must be built from the start date only, not each coin's whole stored history.
+
+### Cluster 226: the same lab on gold (`python -m apex.strat_lab --gold`, reports/strat_lab_226_gold.json)
+
+Built on PAXG 2024-06 to 2025-02, tested once on PAXG 2020-08 to 2023-12. **None passes.** Best: refined_gold, a rule written for gold, 4h bracket calm: test 0.41 against a control of -0.14, under the 0.75 bar. One market gives each variant 13 to 320 trades, and 2020 to 2023 gold was mostly range. superatr_stop_1h keeps its forward record on the PAXG perp.
+
 (more results filled in as each test finishes)
