@@ -2022,7 +2022,7 @@ An outside reviewer, Nino (`ZenYoda3`), read the branch at `2064891` with a seco
 | The DSR uses a fixed trial variance from the early six-cluster book | True: `apex/factors.py:119` | Not changed. Its estimate puts `hl_core` at about 0.894 against the 0.90 gate, so read DSR here as a fragile label |
 | 98 of 120 `xyz` markets are isolated margin only, and nothing reads `marginMode` | True that nothing reads it | Open. The fade's margin and idle-cash figures assume cross margin |
 | Under portfolio margin idle USDC earns about 3.2 % | Not checked here | Open. No backtest counts it |
-| Indonesia's PMK 50/2025 may charge 1 % of transaction value through foreign platforms | Not checkable here | **The owner must ask a tax adviser before any real money.** At about 50 turns a year, 1 % of notional would cost about half of capital a year and end every book here |
+| Indonesia's PMK 50/2025 may charge 1 % of transaction value through foreign platforms | The rate exists: a final income tax on **sales of crypto assets**, 0.21 % on licensed local platforms and 1 % on foreign ones (pajak.go.id, DDTC, KPMG). No source found puts cash-settled perps in it, and the owner says it does not apply to them | Working assumption: 1 % on the HYPE spot leg's sales only, which trade a few times a year, so small. The review's case of 1 % on all perp notional is not supported by the text found. Worth one question to an adviser on perps |
 
 **The missing-price mask, measured.** Binance's list, 961 coin-days where a price is followed by none. The same books with each coin's last price carried one day into a gap, so a position is held into it instead of closed the day before:
 
