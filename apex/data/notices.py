@@ -193,6 +193,77 @@ def main_leverage() -> None:
     print(f"{read} leverage notices read, {empty} gave no table, {len(lev)} contract changes, {int((lev['after'] < lev['before']).sum())} cuts")
 
 
+LISTING = 48                                   # "New Cryptocurrency Listing"
+_NOT_SPOT = re.compile(r"futures|alpha|margin|pre-market|convert|\bearn\b|options|copy trading|loan|delist|bstocks?|\bstocks?\b|tradfi|collateral", re.I)
+_NOT_CRYPTO = re.compile(r"tradfi|bstocks?|\bstocks?\b|pre-market|pre-ipo|quanto|delivery|quarterly", re.I)
+_PERP_TITLE = re.compile(r"Binance Futures Will Launch .*USD(?:Ⓢ|S|T)-?M(?:argined)?\b.*Perpetual", re.I)
+_PERP_SEG = re.compile(r"USD(?:Ⓢ|S|T)-?M(?:argined)?\s+(.+?)\s+Perpetual", re.I)
+_SPOT_TITLE = re.compile(r"\bBinance (?:Announced .+ and )?Will List\b", re.I)
+_AIRDROP_TITLE = re.compile(r"on Binance Launchpool|\bMegadrop\b|HODLer Airdrops", re.I)
+_NOT_AIRDROP = re.compile(r"futures|alpha|pre-market|delist", re.I)
+_PAREN = re.compile(r"\(([A-Z0-9]{2,15})\)")
+_USDT = re.compile(r"\b([A-Z0-9]{2,20})USDT\b")
+
+
+def listing_kind(title: str) -> Optional[str]:
+    """`spot`, `perp`, `perp_multi` (tickers in the body), or None. Rules are cluster 246's, in apex/listing_long.py."""
+    if _PERP_TITLE.search(title) and not _NOT_CRYPTO.search(title):
+        return "perp_multi" if re.search(r"\bMultiple\b", title, re.I) else "perp"
+    if _AIRDROP_TITLE.search(title) and not _NOT_AIRDROP.search(title):
+        return "spot"                              # these say "Earn X With ... Simple Earn", which is not an Earn listing
+    if _SPOT_TITLE.search(title) and not _NOT_SPOT.search(title):
+        return "spot"
+    return None
+
+
+def listing_coins(title: str, kind: str, body_text: str = "") -> List[str]:
+    """Bare coin names: "(XYZ)" for spot, "XYZUSDT" for perps (title, or body for a multi-contract notice), with 1000/1M prefixes kept off."""
+    if kind == "spot":
+        raw = _PAREN.findall(title)
+    elif kind == "perp_multi":
+        raw = _USDT.findall(body_text)
+    else:                                          # "USDⓈ-M XYZUSDT ...", "XYZUSDT USDⓈ-Margined ...", or the older bare "USDT-Margined AMB, LEVER and TLM"
+        raw = _USDT.findall(title)
+        seg = _PERP_SEG.search(title)
+        if not raw and seg:
+            raw = _coins(seg.group(1))
+    out = []
+    for c in raw:
+        for p in ("1000000", "1000", "1M"):
+            if c.startswith(p) and len(c) > len(p) + 1:
+                c = c[len(p):]
+                break
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def listing_events(rows: Iterable[dict], body: Callable[[str], str] = lambda code: "") -> pd.DataFrame:
+    """One row per (arm, coin, notice). `body(code)` gives an article's text, needed only for multi-contract perp notices."""
+    out = []
+    for r in rows:
+        kind = listing_kind(r["title"])
+        if kind is None:
+            continue
+        text = " ".join(body_cells(body(r["code"]))) if kind == "perp_multi" else ""
+        for coin in listing_coins(r["title"], kind, text):
+            out.append({"released": pd.Timestamp(r["release_ms"], unit="ms"), "arm": "spot" if kind == "spot" else "perp",
+                        "coin": coin, "title": r["title"], "code": r.get("code", "")})
+    frame = pd.DataFrame(out, columns=["released", "arm", "coin", "title", "code"])
+    return frame.drop_duplicates(["arm", "coin", "released"]).sort_values(["released", "arm", "coin"]).reset_index(drop=True)
+
+
+def main_listings() -> None:
+    """Cluster 246. Catalog 48 from 2022 on; bodies only for multi-contract perp notices, cached so a rerun resumes."""
+    rows = fetch(LISTING)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    (ROOT / "listings_raw.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    rows = [r for r in rows if pd.Timestamp(r["release_ms"], unit="ms") >= FIRST]
+    e = listing_events(rows, cached_detail)
+    e.to_parquet(ROOT / "listings.parquet")
+    print(f"{len(rows)} listing-catalog notices, {len(e)} coin events\n{e.groupby('arm')['released'].agg(['count', 'min', 'max'])}")
+
+
 def main() -> None:
     from ..broad import load_universe
     P = load_universe()[0]
@@ -208,4 +279,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main_leverage() if "leverage" in sys.argv[1:] else main()
+    if "leverage" in sys.argv[1:]:
+        main_leverage()
+    elif "listings" in sys.argv[1:]:
+        main_listings()
+    else:
+        main()
