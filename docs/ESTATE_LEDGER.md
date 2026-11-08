@@ -22,7 +22,7 @@ Status: DONE, NEXT, OPEN. Worked top to bottom. Each test is registered before i
 **B. Fix and strengthen what is weak**
 8. DONE. SuperATR (211, 214, 219, 220), CSS (211), TTrades (215), Scalp Slayer (216), V2 (217), eight more entries screened (218), the LSTM line (212, 213)
 9. DONE (cluster 221, fails). Throne momentum, the closest of Throne's seven (gross +0.067 R, net -0.001 R): its own smart exit manager and partial exits, never tested
-10. OPEN. Any rule from tasks 2 to 5 with an entry that carries direction gets the same treatment: slower clock, a real stop, then breadth
+10. DONE (cluster 237, none passes). Any rule from tasks 2 to 5 with an entry that carries direction gets the same treatment: slower clock, a real stop, then breadth
 
 **C. Combine pieces into new strategies**
 11. DONE. SuperATR on many markets (219): passed development and holdout on 10 coins; on 21 fresh coins Sharpe 0.38, beats random, fails the bar
@@ -326,6 +326,19 @@ risk): 1.40, 15.6 %, 19.6 %. Risk parity (band about 0.47): 1.45, 24.3 %, 24.9 %
 (2027-05-10); if it passes, 0.12 of equity with a 0.25 gross cap; kill to zero on a 25 % drawdown of its own record or a failed verdict; cut to 0.05
 for review if its 90-day correlation with carry passes 0.6. stack_lab's paper sleeve now runs at 0.12 (`stack_exec.STACK_BAND_WEIGHT`).
 The proposal's numbers were set after the first run's table, as the code says.
+
+### Cluster 237: the last direction-carrying bot rules, task 10 (`python -m apex.bot_rules`, reports/bot_rules_237.json)
+
+Six rules not yet tested, from the Binance crypto bot (crypto-bot-NEW breakout engine and contextual score, LSTM gate removed) and
+ai-trading-robot (signal_generator's momentum, reversion and breakout votes as written; momentum_indicators' consensus). Each through the lab
+grid and the trend chassis (24 variants, 144 in all), chosen on build, judged on 2020-23 and 2026. **None passes.** Closest:
+robot_breakout_vote (long only, 4h hold trend) test 1.37 (p95 1.00), 2026 1.35 under its control 1.63; bot_breakout test 0.74 (0.81), 2026
+1.53 (0.50). The same edge that comes and goes. **Defects in the source:** the bot's breakout engine can never fire (sr_fibo.get_all_levels
+splits levels at the last close, so close > resistance + 0.2 % is impossible; the port judges against the previous bar's levels), and the
+robot's Donchian breakout condition includes the current bar, so it never fires. Not ported, no entry of their own: continuation add-ons and
+thesis decay (LSTM-driven), crypto-bot-binance's zone logic (direction from the LSTM; the rest is the sr_fibo bounce tested as Throne sr_fibo),
+signal_validator and order_generator (plumbing). Throne's hft_wrapper, lstm_sub_strategies and sovereign_signal_aggregator exist only inside
+INTAFACED and were not opened.
 
 ### Cluster 233: bayes_band beyond crypto (`python -m apex.bayes_nonc`, reports/bayes_nonc_233.json)
 
