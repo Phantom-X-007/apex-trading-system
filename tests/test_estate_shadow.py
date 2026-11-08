@@ -73,3 +73,12 @@ def test_the_breadth_basket_scores_every_coin_and_names_one_that_fails(tmp_path)
     out = es.run(tmp_path / "s", now, post=post, bars_path=tmp_path / "b.parquet", hours_root=tmp_path / "h")
     b = out["rules"]["superatr_breadth"]
     assert b["coins"] == len(es.BREADTH) - 1 and b["missing"] == ["SUI: ConnectionError"] and b["verdict"] == "COLLECTING"
+
+
+
+def test_a_rule_is_scored_only_on_the_market_it_was_designed_for():
+    b = pd.DataFrame(candles("2026-10-20", 3 * 288)).assign(t=lambda x: pd.to_datetime(x.t, unit="ms")).set_index("t")
+    b = b.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
+    with pytest.raises(ValueError, match="designed for gold"):
+        es.score("superatr_stop_1h", b, pd.Timestamp("2026-11-08"), market="crypto")
+    assert es.score("superatr_stop_1h", b, pd.Timestamp("2026-11-08"), market="gold")["verdict"] == "COLLECTING"

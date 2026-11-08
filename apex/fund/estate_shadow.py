@@ -89,7 +89,7 @@ def score_breadth(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Tim
 
 
 RULES: Dict[str, dict] = {
-    "superatr_stop_1h": {"start": pd.Timestamp("2026-11-09"), "weeks": 26, "sharpe": 0.75, "cluster": 214,
+    "superatr_stop_1h": {"start": pd.Timestamp("2026-11-09"), "weeks": 26, "sharpe": 0.75, "cluster": 214, "market": "gold", "venue_coin": COIN,
                           "run": lambda b5: g.simulate_superatr(g.resample(b5, "1h"), prm=g.SUPERATR_STOP),
                           "signals": lambda b5: g.superatr_signals(g.resample(b5, "1h")),
                           "control": lambda b5, sig: g.simulate_superatr(g.resample(b5, "1h"), sig, g.SUPERATR_STOP)},
@@ -116,8 +116,13 @@ def refresh(now: pd.Timestamp, path: Path = BARS, post: Callable = _post) -> pd.
     return df
 
 
-def score(name: str, b5: pd.DataFrame, now: pd.Timestamp, rng: Optional[np.random.Generator] = None) -> dict:
+MARKET_OF = {"PAXG": "gold"}           # what each stored bar series is; a rule is scored only on the market it was designed for
+
+
+def score(name: str, b5: pd.DataFrame, now: pd.Timestamp, rng: Optional[np.random.Generator] = None, market: str = "gold") -> dict:
     rule = RULES[name]
+    if rule.get("market") and rule["market"] != market:
+        raise ValueError(f"{name} is designed for {rule['market']}, not {market}: the estate scores a rule only on its own market")
     start = rule["start"]
     tr = rule["run"](b5)
     done = tr[(tr["time"] >= start) & ~tr["open"]]
@@ -164,7 +169,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
         out["gap"] = f"largest gap in the stored bars: {gap}"
     for name in RULES:
         try:
-            out["rules"][name] = score(name, b5, now)
+            out["rules"][name] = score(name, b5, now, market=MARKET_OF[RULES[name].get("venue_coin", COIN)])
         except Exception as e:                                # one rule's fault must not stop the others' records
             out["rules"][name] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     try:

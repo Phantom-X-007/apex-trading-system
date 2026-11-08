@@ -165,6 +165,10 @@ def robot_breakout(d, n=20):
     return pd.Series(0, index=d.index).where(~long_, 1).where(~short, -1)
 
 
+# The market each rule was written for, from its source (title, defaults, the chart the owner ran it on). The screen ran every rule on all three
+# markets to see whether an entry carries direction at all; a rule's verdict reads its own market first, and only that market can earn it a rebuild.
+DESIGN_MARKET = {"bayesian_trend": "any", "linreg_channel": "any", "ufatf": "gold", "refined_gold": "gold", "super_volume": "any",
+                 "robot_momentum": "crypto", "robot_reversion": "crypto", "robot_breakout": "crypto", "utqf": "gold", "scalper_dd": "any"}
 RULES: Dict[str, Callable] = {"bayesian_trend": bayesian_trend, "linreg_channel": linreg_channel, "ufatf": ufatf, "refined_gold": refined_gold,
                               "super_volume": super_volume, "robot_momentum": robot_momentum, "robot_reversion": robot_reversion, "robot_breakout": robot_breakout}
 

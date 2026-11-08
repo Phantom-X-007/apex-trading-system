@@ -184,4 +184,10 @@ The same entries as cluster 30 (the fixed-exit column matches it to the fourth d
 
 **None passes. Momentum, the closest, gets worse: its 8-bar time exit cuts the winners.** Under the smart exits every strategy sits by its random-direction control. Exits reshape losses; they cannot make edge an entry lacks. Throne's strategies keep running in the forward shadow (`apex/desk/shadow.py`) as before.
 
+### Cluster 224: Scalper + DD as a BTC-only rule, on BTC history it never touched
+
+The owner asked for it on BTC alone, as some rules are built for one market. Choosing BTC because it cleared there (cluster 222) is choosing after the result, so the screen's dates cannot test it. Registered test: BTC perp 1-hour bars **2020-01 to 2023-12**, unseen by this rule; entries as the Pine source; its own 2 % target and 3 % position drawdown stop; 9 bp. **57 trades, +6.8 bp net, t 0.21, Sharpe 0.11, against a random control's 95th percentile of 0.74. Fails.** By year -31, +66, +3.5, -9 bp. ETH on the same dates for information: +0.5 bp, t 0.02. The 2024 to 2025 result on BTC was chance.
+
+**Design market.** Each estate rule now records the market it was written for (`estate_screen.DESIGN_MARKET`, `estate_shadow.RULES[...]["market"]`), and the shadow refuses to score a rule on another one. Gold rules (SuperATR, CSS, TTrades, Scalp Slayer, V2, Refined Gold, UFATF, UTQF) were tested on gold; crypto rules (the crypto bot, ai-trading-robot, Throne's set) on crypto. None failed for being run on the wrong market.
+
 (more results filled in as each test finishes)
