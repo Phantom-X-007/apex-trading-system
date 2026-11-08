@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -37,7 +38,29 @@ HLP = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
 T0 = pd.Timestamp("2026-04-15")
 
 
-def report(r: pd.Series, trades: int, periods: int = 365, var_sr: float = BOOK_VAR_SR, trials: int = FIRM_TRIALS) -> dict:
+def trial_sharpe_spread(log_text: str) -> Tuple[float, float, int]:
+    """The spread of annual Sharpe across this search's recorded results: (plain sd, sd from the interquartile range, how many). The first figure in each
+    results-table row that names a book. Rows are not all independent trials and some are combined books, so it is an estimate, not a count."""
+    first: Dict[str, float] = {}
+    for line in log_text.splitlines():
+        m = re.match(r"\|\s*`([a-z][a-z0-9_]+)`\s*\|\s*(?:Sharpe\s*)?\**(-?\d+\.\d+)", line)
+        if m and m.group(1) not in first:
+            first[m.group(1)] = float(m.group(2))
+    v = np.array(list(first.values()))
+    if len(v) < 4:
+        return float("nan"), float("nan"), len(v)
+    q1, q3 = np.percentile(v, [25, 75])
+    return float(v.std(ddof=1)), float((q3 - q1) / 1.349), len(v)
+
+
+# BOOK_VAR_SR came from the early six-cluster ETF book, an annual Sharpe spread of 0.45. This search's own results spread about twice to three times as
+# wide: 0.91 from the interquartile range of 113 recorded results on 2026-11-08, 1.38 plain (docs/HL_EDGE.md section 38). The robust figure is used from
+# then on. Every DSR recorded before then used the old one and reads high.
+FIRM_SR_SD = 0.91
+FIRM_VAR_SR = FIRM_SR_SD ** 2 / 365
+
+
+def report(r: pd.Series, trades: int, periods: int = 365, var_sr: float = FIRM_VAR_SR, trials: int = FIRM_TRIALS) -> dict:
     """The same gates as every earlier book. Profit factor here is on period returns, as these books have no per-trade R."""
     r = r.dropna()
     eq = (1 + r).cumprod()

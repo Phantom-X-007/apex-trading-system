@@ -164,6 +164,32 @@ def margin_modes(path: Path = MODES, now: Optional[pd.Timestamp] = None, post: C
     return out
 
 
+RATES = Path("state/hl_core_exec/usdc_rates.json")
+
+
+def usdc_rates(path: Path = RATES, now: Optional[pd.Timestamp] = None, post: Callable = requests.post) -> Dict[str, float]:
+    """The venue's USDC supply and borrow rates a year, once a day. Under portfolio margin idle USDC is lent at the supply rate. A failed read keeps the last one."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    old = hx._load(path)
+    if old.get("ran") and (now - pd.Timestamp(old["ran"])) < pd.Timedelta(hours=MODES_STALE_H):
+        return {k: old[k] for k in ("supply", "borrow") if k in old}
+    try:
+        r = post(hx.HL_MAINNET_INFO, json={"type": "borrowLendReserveState", "token": 0}, timeout=15)
+        r.raise_for_status()
+        j = r.json()
+        out = {"supply": float(j["supplyYearlyRate"]), "borrow": float(j["borrowYearlyRate"])}
+    except (requests.RequestException, ValueError, KeyError):
+        return {k: old[k] for k in ("supply", "borrow") if k in old}
+    hx._save(path, {"ran": now.isoformat(), **out})
+    return out
+
+
+def idle_cash(targets: dict, modes: Optional[Dict[str, dict]] = None) -> float:
+    """Equity left as USDC after the HYPE spot and the isolated legs' cash. Negative is borrowed. Cross margin is left in it, as the venue says idle USDC under
+    portfolio margin is lent while it backs positions; whether margin in use also earns is not confirmed."""
+    return 1.0 - float(targets["hype_sleeve"]["spot_HYPE"]) - isolated_cash(targets, modes)
+
+
 def isolated(coin: str, modes: Optional[Dict[str, dict]]) -> bool:
     """A market taking isolated margin only. A builder market the venue has not described counts as one, which is the safer guess."""
     m = (modes or {}).get(coin)
@@ -233,6 +259,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else "schedule"))
     modes = margin_modes()
     use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
+    idle, rates = idle_cash(targets, modes), usdc_rates()
     if note:
         rec.setdefault("notes", []).append(note)
     st = hx._load(state / "risk.json")
@@ -241,7 +268,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     hx._save(state / "risk.json", st)
     last = hx._load(state / "last_run.json")
     hx._save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0), "margin_use": round(use, 3) if use != float("inf") else None,
-                                       "isolated_cash": round(cash, 3), "delisted_legs": gone, "fade_legs": len(fade), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
+                                       "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": len(fade), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if hx.did_its_job(rec) and not limits_only else last.get("last_traded")})
     return rec
 

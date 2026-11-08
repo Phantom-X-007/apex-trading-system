@@ -15,10 +15,32 @@ from apex.live import stack_exec as s
 REAL_MODES = s.margin_modes
 
 
+REAL_RATES = s.usdc_rates
+
+
 @pytest.fixture(autouse=True)
 def _no_venue_meta(monkeypatch):
-    """The runner reads margin modes from the venue. Tests must not reach it."""
+    """The runner reads margin modes and USDC rates from the venue. Tests must not reach it."""
     monkeypatch.setattr(s, "margin_modes", lambda *a, **k: {})
+    monkeypatch.setattr(s, "usdc_rates", lambda *a, **k: {"supply": 0.03, "borrow": 0.05})
+
+
+def test_idle_cash_is_what_the_spot_and_isolated_legs_leave_and_rates_are_cached(tmp_path):
+    t = {"binance_sleeve_perps": {"BTC": 0.5, "xyz:AAA": -0.6}, "hype_sleeve": {"spot_HYPE": 1.0}}
+    assert s.idle_cash(t, {"BTC": {"mode": "cross", "lev": 40, "delisted": False}}) == pytest.approx(-0.6 / s.ISO_LEV)     # borrowed
+    assert s.idle_cash({"binance_sleeve_perps": {"BTC": 0.4}, "hype_sleeve": {"spot_HYPE": 1 / 3}}, {}) == pytest.approx(2 / 3)
+    calls = []
+
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"supplyYearlyRate": "0.0314", "borrowYearlyRate": "0.05"}
+    p, now = tmp_path / "r.json", pd.Timestamp("2026-11-08")
+    assert REAL_RATES(p, now, lambda url, json, timeout: calls.append(1) or R()) == {"supply": 0.0314, "borrow": 0.05}
+    REAL_RATES(p, now + pd.Timedelta(hours=3), lambda url, json, timeout: calls.append(1) or R())
+    assert len(calls) == 1
 
 HOUR = pd.Timedelta(hours=1)
 SUN = pd.Timestamp("2026-11-08")

@@ -2055,3 +2055,29 @@ The outside review found that most builder markets take isolated margin only and
 **`stack_n`, the netted book, does not fit on a fade weekend as built**, and the other two leave little room. No rule changes on this. Before real money, the fade's size in a stack has to be set so the weekend fits, and whether borrowed USDC can fund isolated margin under portfolio margin needs an account to see. The backtests' returns do not include the cost of borrowing that cash, about 5 % a year on a quarter of equity for two days a week, roughly 0.2 points a year.
 
 Also fixed: `hl_hold.fade_weights` read a column named `share` where the legs name it `w`, so it always returned nothing. Nothing called it, so no result changes.
+
+
+## 38. Three accounting checks from the outside review (2026-11-08, no trial, nothing chosen)
+
+**1. The luck correction used too narrow a spread.** The DSR here assumed that Sharpe varies across trials as it did in the early six-cluster ETF book, an annual spread of 0.45. This search's own 113 recorded results, the first figure in each results row that names a book, spread 1.38 plain and 0.91 from the interquartile range, with a median of 0.70. Rows are not all independent trials, so this is an estimate, but either figure is two to three times the old one. Backtests on Binance's list, 2022-03 to 2026-09, at 208 trials:
+
+| Book | Sharpe | DSR at 0.45 | at 0.91 | at 1.38 |
+|---|---|---|---|---|
+| Carry, staggered | 0.75 | 0.14 | 0.00 | 0.00 |
+| `unlock_blend`, staggered | 1.49 | 0.70 | 0.01 | 0.00 |
+| Both, netted | 1.52 | 0.71 | 0.02 | 0.00 |
+| `weekend_fade`, 43 weekends | 2.67 | 0.96 | 0.57 | 0.07 |
+
+So no book here clears the 0.90 DSR gate once the search's own spread is used, and the gate passes recorded earlier read high. That changes no running book, and it is what this log already says in words: only forward dates are clean. `hl_edge.report` now uses 0.91 (`FIRM_VAR_SR`), and `trial_sharpe_spread` recomputes it from this log. A test fails if the log stops supporting it.
+
+**2. Costs from units rather than weights.** A book holding yesterday's units sees its weights drift with prices, so keeping constant weights takes trades that a cost on weight changes misses. Priced from yesterday's units carried through the day's returns, before the volatility scale:
+
+| Book | Cost a year, as built | From units | More | Turnover a year |
+|---|---|---|---|---|
+| Carry | 1.22 %, 1.13 % | 1.36 %, 1.28 % | +0.14 points | 10.0x to 11.1x |
+| `unlock_blend` | 0.44 %, 0.47 % | 0.63 %, 0.66 % | +0.18 to +0.19 | 3.9x to 5.5x |
+| Netted | 1.52 %, 1.43 % | 1.75 %, 1.65 % | +0.22 to +0.23 | 12.6x to 13.8x |
+
+Development then holdout. Small, as the review estimated, and scaled up by the volatility target in the books as run. Not changed in the backtests, as the forward ledger prices real unit trades.
+
+**3. Idle cash earns.** Under portfolio margin the venue lends idle USDC, at 3.14 % a year on 2026-11-08 (borrow 5 %, use 70 %). `hl_core` holds a third of equity in HYPE spot, so about two thirds is idle, worth about **+2.1 % a year** that no score counts, against the review's 3 to 8 % planning range for that book. The stacks put all equity in HYPE and borrow for their isolated legs, so they earn none and pay instead. `hl_status` now shows each runner's idle or borrowed cash and its rate, and the runner caches the rates daily in `state/hl_core_exec/usdc_rates.json`. Whether USDC already backing cross positions is also lent is not confirmed by the venue's documents.

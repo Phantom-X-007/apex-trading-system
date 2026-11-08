@@ -331,3 +331,13 @@ def test_research_modules_cannot_place_orders(module):
     names = {n.module for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ImportFrom) and n.module}
     assert not any("execution" in m or "desk" in m for m in names)
     assert '"type": "order"' not in src and "/exchange" not in src
+
+
+def test_trial_sharpe_spread_reads_the_first_figure_of_each_named_row_and_the_constant_matches_the_log():
+    from apex import hl_edge as he
+    text = "\n".join(["| `aaa_b` | 1.00 | x |", "| `aaa_b` | 9.00 |", "| `ccc_d` | Sharpe -1.00 |", "| `eee_f` | **2.00** |", "| `ggg_h` | 0.50 |", "| plain | 3.0 |"])
+    sd, iqr, n = he.trial_sharpe_spread(text)
+    assert n == 4 and sd > 0 and iqr > 0
+    from apex.idea_mill import EDGE_LOG
+    sd, iqr, n = he.trial_sharpe_spread(EDGE_LOG.read_text(encoding="utf-8"))
+    assert n >= 100 and abs(iqr - he.FIRM_SR_SD) < 0.25          # the log still supports the constant in use
