@@ -157,6 +157,7 @@ def simulate(d: pd.DataFrame, side: pd.Series, exit_mode: str, hold: int) -> pd.
             pos = 0
     out = pd.DataFrame(rows, columns=["time", "side", "gross"])
     out.attrs["pos"] = int(pos)                              # the position still open after the last bar: what a live runner holds now
+    out.attrs["since"] = d.index[i0] if pos else None        # its entry bar: a trade is booked on its entry day, so that day is not final yet
     return out
 
 

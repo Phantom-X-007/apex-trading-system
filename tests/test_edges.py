@@ -40,3 +40,33 @@ def test_long_pays_positive_funding():
         E.EDGES.pop("_long")
     expected = -(F.shift(0).fillna(0) * 0.01).sum(axis=1).iloc[1:].sum()
     assert np.isclose(out["hourly"].sum() + out["cost_daily"].sum(), expected, atol=1e-9)
+
+
+def _hourly(end, n=48):
+    idx = pd.date_range(end=end, periods=n, freq="1h")
+    return pd.DataFrame({"close": np.linspace(100, 101, n), "volume": 1.0}, index=idx)
+
+
+def test_a_delisted_coin_is_skipped_by_live_readers_but_kept_in_the_history_list(tmp_path):
+    from apex.desk.analyst import load_cached_panel
+    from apex.edges import COINS, fresh_coins
+    from apex.live.crypto_book import HyperliquidFeed
+    assert "TON" in COINS                                                     # the backtests still need its history
+    now = pd.Timestamp("2026-11-09 12:00")
+    keep, notes = fresh_coins({"BTC": now - pd.Timedelta(hours=1), "ETH": now - pd.Timedelta(hours=2), "TON": pd.Timestamp("2026-06-15"), "NEW": None})
+    assert keep == ["BTC", "ETH"] and any(n.startswith("TON: last bar 2026-06-15") for n in notes) and any(n.startswith("NEW") for n in notes)
+    assert fresh_coins({"BTC": now - pd.Timedelta(hours=20), "ETH": now - pd.Timedelta(hours=21)})[0] == ["BTC", "ETH"]   # a whole-feed outage skips nothing
+    _hourly(now - pd.Timedelta(hours=1)).to_parquet(tmp_path / "BTC_1h.parquet")
+    _hourly(pd.Timestamp("2026-06-15")).to_parquet(tmp_path / "TON_1h.parquet")
+    P, V, F = load_cached_panel(str(tmp_path), now=now)
+    assert list(P.columns) == ["BTC"] and P.attrs["skipped"][0].startswith("TON")
+
+    class Feed(HyperliquidFeed):
+        def candles(self, coin, now_ms):
+            return pd.read_parquet(self.dir / f"{coin}_1h.parquet")
+
+        def funding(self, coin, now_ms):
+            return pd.Series([0.0001], index=[now - pd.Timedelta(hours=2)], name="rate")
+    feed = Feed(coins=["BTC", "TON"], cache_dir=str(tmp_path))
+    P, V, F = feed.panel(now)
+    assert list(P.columns) == ["BTC"] and feed.skipped and feed.skipped[0].startswith("TON")

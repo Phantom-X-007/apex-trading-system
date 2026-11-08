@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from ..data.funding import _get
-from ..edges import COINS, EDGES, hourly_vol, run_edge
+from ..edges import COINS, EDGES, fresh_coins, hourly_vol, run_edge
 from .control import Control
 from .runner import Journal
 
@@ -63,6 +63,7 @@ class HyperliquidFeed:
 
     def __init__(self, coins=COINS, cache_dir: str = "data/live_hl", hours: int = 4800, pause: float = 0.3):
         self.coins, self.dir, self.hours, self.pause = list(coins), Path(cache_dir), hours, pause
+        self.skipped: list = []                              # coins the last panel left out as stale, with why
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def _since(self, path: Path, now_ms: int) -> Tuple[Optional[pd.DataFrame], int]:
@@ -114,10 +115,13 @@ class HyperliquidFeed:
         at the settlement, as in apex.edges."""
         now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
         now_ms = int(now.timestamp() * 1000)
-        close, vol, fund = {}, {}, {}
+        close, vol, fund, bars = {}, {}, {}, {}
         for c in self.coins:
             d = self.candles(c, now_ms)
-            d = d[d.index + pd.Timedelta(hours=1) <= now]
+            bars[c] = d[d.index + pd.Timedelta(hours=1) <= now]
+        live, self.skipped = fresh_coins({c: (d.index[-1] if len(d) else None) for c, d in bars.items()})
+        for c in live:                                       # a delisted coin (TON) is left out rather than held at its last price
+            d = bars[c]
             close[c], vol[c] = d["close"], d["volume"] * d["close"]
             f = self.funding(c, now_ms)
             fund[c] = f.groupby((f.index - pd.Timedelta(hours=1)).floor("h")).sum()
@@ -275,7 +279,7 @@ class CryptoBookRunner:
         now_ts = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
         mids, rejected = sanitize_mids(self.feed.mids(), P.ffill().iloc[-1] if len(P) else None)
         s = self.book.state
-        warnings = [f"bad mid {c}: {why}" for c, why in rejected.items()]
+        warnings = [f"bad mid {c}: {why}" for c, why in rejected.items()] + [f"stale coin {x}" for x in getattr(self.feed, "skipped", [])]
         bar_age_h = (now_ts - (P.index[-1] + pd.Timedelta(hours=1))) / pd.Timedelta(hours=1) if len(P) else float("inf")
         coverage = len(mids) / len(self.feed.coins)
         tradeable = bar_age_h <= MAX_BAR_AGE_H and coverage >= MIN_COVERAGE

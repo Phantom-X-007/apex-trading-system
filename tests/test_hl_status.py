@@ -196,3 +196,46 @@ def test_alert_goes_to_the_webhook_when_one_is_set(tmp_path, monkeypatch):
 def test_nothing_on_disk_is_not_healthy(tmp_path):
     bad = " ".join(check(shadow=tmp_path / "a", exec_dir=tmp_path / "b", tape=tmp_path / "c")[1])
     assert "never run" in bad and "recorded nothing" in bad
+
+
+def _estate(tmp_path, rules, **extra):
+    tmp_path.mkdir()
+    d = setup(tmp_path)
+    est = tmp_path / "estate_shadow"
+    est.mkdir()
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    (est / "summary.json").write_text(json.dumps({"ran": now.isoformat(), "rules": rules, **extra}))
+    return " ".join(check(**d, commit_gb=30.0)[1])
+
+
+def test_bayes_band_funding_gaps_and_a_failed_estate_rule_are_reported(tmp_path):
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    fresh = {"bayes_band": {"verdict": "COLLECTING", "no_funding": [], "funding_through": str(now - pd.Timedelta(hours=2))}}
+    assert "bayes_band" not in _estate(tmp_path / "a", fresh)
+    bad = _estate(tmp_path / "b", {"bayes_band": {"verdict": "COLLECTING", "no_funding": ["XLM"], "funding_through": str(now - pd.Timedelta(hours=20))},
+                                   "chassis_refined_gold": {"verdict": "FAILED"}}, funding_errors=["XLM: ConnectionError"])
+    assert "no funding feed for XLM" in bad and "funding feed stops 20 h ago" in bad
+    assert "could not read funding for XLM" in bad and "chassis_refined_gold has FAILED" in bad
+
+
+def _stack(tmp_path, run, venue=None):
+    tmp_path.mkdir()
+    d = setup(tmp_path)
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    s = tmp_path / "ex" / "stack_lab"
+    s.mkdir()
+    (s / "last_run.json").write_text(json.dumps({"ran": now.isoformat(), "status": "traded", "trigger": "schedule", **run}))
+    if venue is not None:
+        (s / "paper_venue.json").write_text(json.dumps(venue))
+    return check(**d, commit_gb=30.0)
+
+
+def test_stack_funding_is_read_from_the_paper_account_and_unmeasured_margin_is_reported(tmp_path):
+    lines, bad = _stack(tmp_path / "a", {"margin_use": 0.4, "funding_paid": 0.0}, {"qty": {"BTC": 0.1}, "funding_paid": -9.23})
+    assert any("funding paid -9.23" in x for x in lines) and not any("margin use could not" in x for x in bad)
+    lines, _ = _stack(tmp_path / "b", {"margin_use": 0.4, "funding_paid": -1.5})
+    assert any("funding paid -1.50" in x for x in lines)                       # no paper account file: last_run.json's copy
+    _, bad = _stack(tmp_path / "c", {"margin_use": None}, {"qty": {"BTC": 0.1}})
+    assert any("stack_lab book holds legs but its margin use could not be measured" in x for x in bad)
+    _, bad = _stack(tmp_path / "d", {"margin_use": None}, {"qty": {}})
+    assert not any("margin use could not" in x for x in bad)

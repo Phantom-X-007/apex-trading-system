@@ -5,6 +5,7 @@ Says what is healthy and what is not, from what is on disk. Reads only. The exit
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -36,6 +37,7 @@ MIN_COMMIT_GB = 8.0              # below this Python cannot reliably start, so s
 HEDGE_GAP_ALERT = 0.01
 FADE_ALERT_SIZE = "10000"
 MARGIN_ALERT = 1.0
+FUNDING_STALE_H = 12             # bayes_band's record is charged funding to here; older and its stored days miss what was paid
 XYZ_BOOKS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", "full_stack_c2", "full_stack_u", "full_stack_u30", "full_stack_n", "full_stack_m", "full_stack_b", "full_stack_90", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100", "weekend_fade", "weekend_nh", "twin_gap", "lever_gap", "premium_fade", "night_fade", "overnight", "xyz_carry", "xyz_crowd", "dex_gap")
 BOOKS = ("pm_core_n", "pm_core_m", "pm_core_b", "pm_core_band", "pm_core_slow", "pm_core_90", "unlock_30_hl", "unlock_hl", "xs_ml_net", "pm_core_10", "pm_core_15", "pm_core_20", "hl_core", "multi_10", "multi_20", "multi_30", "core_turbo_20", "core_turbo_30", "hype_carry", "binance_carry", "floor_carry", "rotation_calm")
 
@@ -153,6 +155,17 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 bad.append(f"estate shadow rule {k} failed, so its forward record has a gap: {v['error']}")
             if v.get("missing"):
                 bad.append(f"estate shadow rule {k} is missing coins this hour: {','.join(v['missing'])}")
+            if v.get("verdict") == "FAILED":
+                bad.append(f"estate shadow rule {k} has FAILED its forward rule")
+        bb = (est.get("rules") or {}).get("bayes_band") or {}
+        if bb.get("no_funding"):
+            bad.append(f"bayes_band has no funding feed for {','.join(bb['no_funding'])}, so its record is charged no funding there")
+        ft = bb.get("funding_through")
+        fa = _age_h(ft, now) if ft and ft != "None" else None
+        if fa is not None and fa > FUNDING_STALE_H:
+            bad.append(f"bayes_band's funding feed stops {fa:.0f} h ago on its stalest coin ({ft}), so its record is not charged what was paid since")
+        if est.get("funding_errors"):
+            bad.append(f"estate shadow could not read funding for {','.join(est['funding_errors'])}")
         if est.get("gap"):
             bad.append(f"estate shadow bars have a gap: {est['gap']}")
         if ea is not None and ea > BOOK_STALE_H:
@@ -211,9 +224,14 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 lines.append(f"  cash: {idle:+.0%} of equity idle, lent at {rates['supply']:.2%} under portfolio margin, {idle * rates['supply']:+.2%} a year that no score counts")
         if mode.startswith("stack"):
             use = run.get("margin_use")
-            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding paid {run.get('funding_paid', 0):+,.2f}, margin use {use if use is not None else 'n/a'}, "
+            venue = _json(d / "paper_venue.json")                 # the paper account's own running total; last_run.json only copies it
+            paid = venue.get("funding_paid", run.get("funding_paid", 0)) or 0
+            held = any(float(q or 0) for q in (venue.get("qty") or {}).values()) or bool(run.get("fade_legs"))
+            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding paid {float(paid):+,.2f}, margin use {use if use is not None else 'n/a'}, "
                          f"isolated cash {run.get('isolated_cash', 0) or 0:.0%} of equity")
-            if use is not None and use >= MARGIN_ALERT:
+            if (use is None or not math.isfinite(float(use))) and held:
+                bad.append(f"the {mode} book holds legs but its margin use could not be measured (none or unbounded), so a margin shortfall would go unseen")
+            elif use is not None and use >= MARGIN_ALERT:
                 bad.append(f"the {mode} book would need {use:.0%} of the margin its HYPE could back")
             idle, rates = run.get("idle_cash"), run.get("usdc_rates") or {}
             if idle is not None and rates:

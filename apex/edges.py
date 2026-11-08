@@ -23,14 +23,33 @@ cached history (2024) is not charged — reported per edge as `funding_covered_f
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "AVAX", "LINK", "ADA", "SUI", "LTC", "DOT", "ARB", "OP", "APT",
          "NEAR", "TON", "WIF", "INJ", "TIA", "SEI", "AAVE", "UNI", "ENA", "ONDO", "HYPE", "TRX", "BCH", "FIL", "ATOM"]
+STALE_COIN_H = 6.0          # TON left Hyperliquid on 2026-06-15 and its cached bars stop there. It stays in COINS for the history-dependent
+                            # backtests; live readers skip any coin whose last bar is this much older than the newest coin's (fresh_coins)
 TAKER_BP, SLIP_BP = 5.0, 2.0
+
+
+def fresh_coins(last_bar: Dict[str, Optional[pd.Timestamp]], max_age_h: float = STALE_COIN_H) -> Tuple[List[str], List[str]]:
+    """(coins to read, a note for each one skipped). A coin is skipped when it has no bars or its last bar is more than max_age_h older than
+    the newest coin's: it has stopped trading (delisted), and its frozen last price would sit in the panel as if current. Measured against the
+    newest coin, not the clock, so an outage of the whole feed skips nothing and is left to the readers' own staleness guards."""
+    seen = {c: pd.Timestamp(t) for c, t in last_bar.items() if t is not None and not pd.isna(t)}
+    newest = max(seen.values()) if seen else None
+    keep, notes = [], []
+    for c in last_bar:
+        if c not in seen:
+            notes.append(f"{c}: no bars, skipped")
+        elif newest - seen[c] > pd.Timedelta(hours=max_age_h):
+            notes.append(f"{c}: last bar {seen[c]}, {(newest - seen[c]) / pd.Timedelta(hours=1):.0f} h behind the others, skipped (delisted?)")
+        else:
+            keep.append(c)
+    return keep, notes
 RISK_UNIT = 0.01            # summed |w| x hourly-vol-scaled daily risk, as in factors.py
 
 
