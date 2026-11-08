@@ -5,9 +5,17 @@ import os
 import time
 
 import pandas as pd
+import pytest
 
 from apex import hl_status
 from apex.hl_status import MemoryWatch, alert, check, tape_coverage
+
+
+@pytest.fixture(autouse=True)
+def _no_live_state(tmp_path, monkeypatch):
+    """check() also reads relative live paths (state/ledger, the outcomes summary, data/hl/outcomes). The hourly jobs write
+    those, e.g. a ledger line waits seconds for its outside time-stamp, so run from an empty folder to keep these tests hermetic."""
+    monkeypatch.chdir(tmp_path)
 
 
 def setup(tmp_path, ran_h=1.0, verdict="COLLECTING", run_h=1.0, risk=None, gap=0.0, tape_age_s=30):
