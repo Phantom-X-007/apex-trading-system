@@ -205,7 +205,12 @@ if __name__ == "__main__":
         def hl_xyz():
             from apex.fund import xyz_shadow
             return xyz_shadow.tick()
-        isolated("hl_xyz", hl_xyz)                                     # after the orders, as its refresh can take minutes
+        isolated("hl_xyz", hl_xyz)
+
+        def estate():
+            from apex.fund import estate_shadow
+            return estate_shadow.run() if estate_shadow.due() else "not_due"     # rules from the owner's other projects, no capital
+        isolated("estate", estate)                                     # after the orders, as its refresh can take minutes
         isolated("committee", committee)
         isolated("memo", memo)
 
