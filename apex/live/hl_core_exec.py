@@ -27,7 +27,7 @@ from typing import Callable, Dict, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid
+from ..desk.execution import MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
 
 TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
@@ -101,7 +101,7 @@ class TestnetSpot:
             amount = float(self.ex.amount_to_precision(SPOT_SYMBOL, qty))
             if amount <= 0:
                 return False, "quantity rounds to zero"
-            self.ex.create_order(SPOT_SYMBOL, "market", "buy" if side > 0 else "sell", amount, float(self.ex.price_to_precision(SPOT_SYMBOL, px)), {"clientOrderId": cloid})
+            self.ex.create_order(SPOT_SYMBOL, "market", "buy" if side > 0 else "sell", amount, float(self.ex.price_to_precision(SPOT_SYMBOL, px)), {"clientOrderId": cloid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                            # ccxt raises many types; a failed spot order must not stop the cycle's checks
             return False, f"{type(e).__name__}: {str(e)[:200]}"
         return True, ""

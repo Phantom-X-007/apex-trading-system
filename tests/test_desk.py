@@ -141,7 +141,7 @@ def test_testnet_venue_account_and_order_shape():
     assert v.account() == (1234.5, {"BTC": -0.5}) and v.tradable() == {"BTC"}
     f = v.submit(Order("BTC", -1, 0.1, True, 100.0, "0xabc"))
     assert f.ok and ex.sent[0][:5] == ("BTC/USDC:USDC", "market", "sell", 0.1, 100.0)
-    assert ex.sent[0][5] == {"reduceOnly": True, "clientOrderId": "0xabc"}
+    assert ex.sent[0][5] == {"reduceOnly": True, "clientOrderId": "0xabc", "slippage": "0.005"}     # never ccxt's 5 % default
 
 
 def test_testnet_venue_reports_rejection_without_raising():

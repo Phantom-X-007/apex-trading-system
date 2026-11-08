@@ -25,6 +25,10 @@ from .risk import RiskDecision
 HL_TESTNET_API = "https://api.hyperliquid-testnet.xyz"
 TESTNET_MARK = "hyperliquid-testnet"
 TAKER_BP, SLIP_BP = 4.5, 2.0
+# ccxt sends a Hyperliquid "market" order as an IOC limit 5 % from the price unless told otherwise. One sweep of a thin book there
+# could cost more than a year's edge. Measured costs run 5 to 8 bp, so 0.5 % is wide enough to fill and narrow enough to bound a bad one.
+# What does not fill is left to the next cycle, which works from actual positions.
+MAX_SLIPPAGE = "0.005"
 
 
 @dataclass(frozen=True)
@@ -169,7 +173,7 @@ class HyperliquidTestnetVenue(Venue):
                 return Fill(o.coin, False, error="quantity rounds to zero")
             price = float(self.ex.price_to_precision(sym, o.mid))
             r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
-                                     {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid})
+                                     {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                                # ccxt raises many types; none may stop the other orders
             return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
         return Fill(o.coin, True, r.get("filled"), r.get("average"))

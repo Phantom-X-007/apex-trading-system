@@ -192,6 +192,7 @@ def test_testnet_spot_order_shape_and_values():
     s = hx.TestnetSpot(HyperliquidTestnetVenue(exchange=ex))
     assert s.holding() == 3.0 and s.net_value(10.0) == 130.0
     assert s.trade(1, 2.0, 10.0, "c")[0] and ex.sent[0][:4] == ("HYPE/USDC", "market", "buy", 2.0)
+    assert ex.sent[0][5] == {"clientOrderId": "c", "slippage": "0.005"}                             # never ccxt's 5 % default
 
 
 def test_testnet_spot_stops_if_the_exchange_is_repointed():
