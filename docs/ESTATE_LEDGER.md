@@ -33,6 +33,13 @@ Status: DONE, NEXT, OPEN. Worked top to bottom. Each test is registered before i
 14. DONE. `apex/fund/estate_shadow.py` on both hourly jobs: superatr_stop_1h (PAXG perp) and superatr_breadth (10 perps), forward from 2026-11-09
 15. DONE. Show the estate shadow in `hl_status` and `hl_scoreboard`; alert on its faults; add its parts to `apex/registry.py`
 
+**E. Round three (owner, 2026-11-08: "only trade certain strats when the market conditions are good", run Throne's strategies, rebuild Bayesian)**
+16. DONE (none passes). Throne's seven in the lab design, judged on 2020-23 and 2026 both (cluster 228, `apex/throne_lab.py`)
+17. DONE (fails). Bayesian Trend rebuilt three ways, 18 variants (cluster 230, `apex/bayes_v2.py`)
+18. DONE (passes). The vol-targeted trend mode as a blend of lengths, one shot on 2020-23 (cluster 231); forward as `bayes_band`, in stack_lab
+19. DONE (fails). Regime gate: each strategy only in its own good form, or only in the market states it suits (cluster 229, `apex/regime_gate.py`)
+20. DONE (passes). bayes_band unchanged on 20 fresh perps, 2020-23 (cluster 232)
+
 ## New this round
 
 ### TradingView work (HQ/03_TRADING/Backtests, Docs, Params_and_Algos), never read before
@@ -233,5 +240,68 @@ The five exactly as chosen in cluster 225, on the 20 Hyperliquid coins, Binance 
 | **blend** | | **-1.06** | **-4.3 %**, DD -7.1 % | |
 
 **All five fail 2026.** Across three separate periods: strong in 2024-25 (where they were chosen), passing in 2020-23, failing in 2026. That is an edge that comes and goes with market conditions, not a durable one, and random entries through the same trend filter did well in 2026's market. bayesian_trend is the one positive in all three (1.45 in 2020-23, 0.59 in 2026) and the one to watch. The forward records registered before this result keep running to their verdict, unchanged, as dropping the losers now would be choosing after the result. **stack_lab stays on paper as a demonstration that the stacked book runs; it is not expected to add return, and nothing of the lab goes near real money on this evidence.**
+
+### Cluster 228: Throne's seven in the lab (`python -m apex.throne_lab`, reports/throne_lab_228.json)
+
+The lab's grid (126 variants) on Throne's entries, chosen on build, judged on 2020-23 and 2026 (warmed up on build's last three months, as 227).
+
+| Strategy | Build (design) | 2020-23 (p95) | 2026 (p95) |
+|---|---|---|---|
+| momentum | 1.47 (4h trail calm) | 0.55 (0.50) | -2.24 (0.33), -34.6 % |
+| scalping | 0.94 (4h trail calm) | 1.10 (0.70) | -0.94 (0.40) |
+| breakout_rr125 | 0.88 (4h hold calm) | 0.34 (0.38) | -0.34 (1.11) |
+| liquidity_sweep | 0.71 (4h hold trend) | 0.96 (0.95) | -0.20 (1.64) |
+| sr_fibo | 0.58 (4h trail calm) | 0.23 (0.73) | 0.72 (0.60), +9.8 % |
+| trend_continuation | 0.34 (1h trail calm) | 0.28 (0.42) | -0.54 (0.83) |
+| mean_reversion | 0.25 (4h bracket calm) | -1.41 (0.86) | -0.69 (1.69) |
+
+**None passes both.** Scalping and liquidity_sweep pass 2020-23 and fail 2026; sr_fibo the reverse. The same shape as the lab's five: rule entries
+that worked in the 2024-25 and 2020-23 markets fail in 2026's falling one. A first launch without the 2026 warm-up was stopped before any result.
+
+### Cluster 230: Bayesian Trend rebuilt (`python -m apex.bayes_v2`, reports/bayes_v2_230.json)
+
+18 variants (cross with a slower-clock agreement, band, vol-targeted band; lengths 30/60/120; 4h or 1d). Build chose cross_mtf 30 4h (1.50):
+2020-23 0.851 against a control of 0.855, 2026 -2.05 (-19.7 %). **Fails.** Read for the record, not for choice: every vol-targeted band variant on
+4h was positive in 2026 (0.90 to 1.09), and that mode was third on build. A first run had 2026 cold (no warm-up); its numbers are kept in the report.
+
+### Cluster 231: the vol-targeted trend book, one shot on 2020-23 (reports/bayes_band_231.json)
+
+Registered after reading build and 2026 (so neither is evidence), before 2020-23: band_vt on 4h, equal blend of lengths 30, 60 and 120 (no length
+picked), 9 bp a round trip. Funding was not in the first run; Binance's public archive was then fetched for 2020-23 (data/funding_early, all 14
+coins) and the run repeated with it. The funded run is the verdict.
+
+| | Sharpe | Annual | Max DD |
+|---|---|---|---|
+| 2020-23, with funding (control 95th pct 0.91) | **1.07** | +28.9 % | -19.6 % |
+| by year | 2020 +38.9 %, 2021 +35.6 %, 2022 +11.6 %, 2023 +29.6 % | | |
+| 2026 (seen when picking) | 1.02 | +28.0 % | -22.4 % |
+| 2024-25 build (seen; 8 of 31 coins have no funding file) | 0.47 | +9.9 % | -19.9 % |
+| 2020-23 without funding | 1.23 (control 0.95) | +33.3 % | |
+
+**Passes.** The only estate rule positive in all three periods, and up in 2022's bear market because it holds shorts. The control keeps each
+coin's long and short time and turnover and only moves the timing, so a long bias in a rising market cannot pass it. Its last 60 days on
+Hyperliquid's own candles: -2.7 %. Forward as `bayes_band` in the estate shadow from 2026-11-09 (verdict at 26 weeks), and a sleeve of stack_lab.
+
+### Cluster 232: bayes_band unchanged on 20 perps it never saw (reports/bayes_band_232.json)
+
+Registered before the data was read: SOL AVAX DOT UNI AAVE NEAR FIL MATIC ALGO VET THETA XTZ ZEC DASH COMP SNX MKR SUSHI AXS SAND, Binance
+USD-M 1-hour bars and funding 2020-01..2023-12 from Binance's public archive (data/lab/fresh2020, data/funding_early), each from its listing.
+
+**Sharpe 1.20 net of 9 bp and funding, against a random-timing 95th percentile of 0.30; +26.8 % a year, max DD -20.4 %.** By year: 2020 +7.9 %
+(most coins listed mid-year, cash before), 2021 +46.8 %, 2022 +12.2 %, 2023 +37.9 %. Passes. Beside binance_carry on 1,004 shared days (seen):
+correlation 0.22; carry 1.34 alone, 1.40 with the trend book at a quarter or half its risk.
+
+**What it does not clear:** deflated over the firm's 231 trials at their Sharpe spread, DSR is 0.013 on the fresh coins (from 2021), 0.001 on
+2020-23, 0.07 on 2026. It passes every test registered for it, on four sets of dates and coins, but the firm has searched too much for any
+backtest alone to prove it. The forward record decides; no capital before its verdict and the owner's decision.
+
+### Cluster 229: trade a strategy only when conditions suit it (`python -m apex.regime_gate`, reports/regime_gate_229.json)
+
+The owner's idea, two ways: own_form (trade only while its last 90 days made money) and market_state (BTC trend x volatility, allowed states
+learned on build). 22 candidates, each against 200 random gates at the same on-rate. **No candidate passes with either gate, and both gated books
+are worse than ungated on 2020-23** (own_form 1.04, market_state 1.15, against 1.55) without rescuing 2026 (-2.13 and -1.58 against -2.03).
+Switching these rules on and off does not find their good periods. What did work across periods is a rule that changes sides with the market
+(bayes_band), which is the regime-awareness built into the strategy rather than bolted on. Build had only 34 days of falling, quiet market, so the
+state map could not learn the market 2026 turned out to be; that is a real limit of a two-year build, reported, not fixed after the fact.
 
 (more results filled in as each test finishes)

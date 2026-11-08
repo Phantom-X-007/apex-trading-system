@@ -20,6 +20,14 @@ Rules, each registered with its verdict before its first forward bar:
                     candles, each its own record, and lab_blend at equal weight (its weights were set after the test, so it is forward only).
                     Verdict per rule at 26 weeks: CANDIDATE if Sharpe net of 9 bp >= 0.75 and above the 95th percentile of 100 random-entry baskets
                     through the same exit and filter, otherwise FAILED.
+  bayes_band        cluster 231. The owner's Bayesian Trend rebuilt as a trend book (apex/bayes_v2.py, band_vt): on 4-hour bars it holds the
+                    posterior's view (long above 0.6 until under 0.5, short below 0.4 until over 0.5), each coin sized to 40 % annual volatility
+                    (capped 2x, re-sized on a 25 % drift), equal blend of posterior lengths 30, 60 and 120, on the 20 lab coins. Net of 9 bp a round
+                    trip and perp funding it made Sharpe 1.07 on 2020-23 against a random-timing 95th percentile of 0.91, every year up (2022 +11.6 %),
+                    1.02 in 2026 and 0.47 on 2024-25; unchanged on 20 fresh perps 2020-23, 1.20 against a control of 0.30 (cluster 232). Positive in every
+                    period tested; 2026 was seen when the mode was picked; DSR at the firm's 231 trials 0.01.
+                    Verdict at 26 weeks: CANDIDATE if the daily Sharpe net of costs and Hyperliquid funding is >= 0.75 and above the 95th percentile of
+                    100 baskets with each coin's positions shifted round in time by 30+ days, otherwise FAILED.
 CANDIDATE changes nothing by itself: funding a part is the owner's call, recorded in apex/registry.py.
 
 python -m apex.fund.estate_shadow
@@ -229,6 +237,10 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
         out["rules"]["superatr_breadth"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
         hrs = {}
     try:
+        out["rules"]["bayes_band"] = score_bayes_band(hrs, now)
+    except Exception as e:                                    # its own fault must not cost the others' records
+        out["rules"]["bayes_band"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    try:
         out["rules"].update(score_lab(hrs, now))
     except Exception as e:                                    # the lab books must not cost the others' records
         out["rules"]["lab_blend"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
@@ -281,3 +293,75 @@ def lab_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = LAB_WE
                 if s:
                     out[c] = out.get(c, 0.0) + per * s
     return out, notes
+
+
+BAYES_BAND_LENGTHS = (30, 60, 120)
+BAYES_BAND_WEIGHT = 1.0        # the trend book's share of capital in stack_lab: each length a third, each coin a twentieth of that
+HL_FUNDING = Path("data/live_hl")
+
+
+def _hl_funding(coin: str, root: Path = HL_FUNDING) -> pd.Series:
+    p = Path(root) / f"{coin}_funding.parquet"
+    if not p.exists():
+        return pd.Series(dtype=float)
+    r = pd.read_parquet(p)["rate"].sort_index()
+    r.index = r.index.floor("s")
+    return r[~r.index.duplicated(keep="last")]
+
+
+def bayes_band_book(raw: pd.DataFrame, length: int):
+    """(4-hour bars, the weight wanted at each bar's close) for one coin and posterior length."""
+    from .. import bayes_v2 as bv
+    return bv.positions(raw.assign(volume=raw["volume"].fillna(1.0) if "volume" in raw else 1.0), "band_vt", length, "4h")
+
+
+def score_bayes_band(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timestamp = BREADTH_START, weeks_needed: int = 26,
+                     funding_root: Path = HL_FUNDING, draws: int = 100) -> dict:
+    from .. import bayes_v2 as bv
+    from .. import strat_lab as L
+    weeks = max(0.0, (now - start) / pd.Timedelta(weeks=1))
+    r = {"cluster": 231, "start": str(start.date()), "weeks": round(weeks, 1), "coins": len(hrs), "verdict": "COLLECTING",
+         "design": "band_vt 4h, lengths 30/60/120 blended, 9 bp + Hyperliquid funding"}
+    if now <= start or not hrs:
+        return r
+    days = pd.date_range(start.floor("D"), (now - pd.Timedelta(days=1)).floor("D"), freq="D")
+    books = {(c, n): bayes_band_book(raw, n) for c, raw in hrs.items() for n in BAYES_BAND_LENGTHS}
+    fund = {c: _hl_funding(c, funding_root) for c in hrs}
+
+    def basket(shift_rng=None):
+        tot = pd.Series(0.0, index=days)
+        for (c, n), (d, w) in books.items():
+            if shift_rng is not None and len(w) > 2 * 180:
+                k = int(shift_rng.integers(180, len(w) - 180))          # 30+ days of 4-hour bars
+                w = pd.Series(np.roll(w.to_numpy(), k), index=w.index)
+            x = bv.continuous_daily(d, w, fund[c]).reindex(days, fill_value=0.0)
+            tot = tot.add(x, fill_value=0.0)
+        return tot / (len(LAB_COINS) * len(BAYES_BAND_LENGTHS))       # fixed slots: a missing coin is cash, not leverage on the rest
+    b = basket()
+    r.update(total_net=round(float(b.sum()), 5), sharpe=round(L.sharpe(b), 2),
+             funding_through=str(max((f.index[-1] for f in fund.values() if len(f)), default=None)))
+    if weeks >= weeks_needed:
+        rng = np.random.default_rng(231_000)
+        r["control_p95"] = round(float(np.percentile([L.sharpe(basket(rng)) for _ in range(draws)], 95)), 2)
+        r["verdict"] = "CANDIDATE" if r["sharpe"] >= 0.75 and r["sharpe"] > r["control_p95"] else "FAILED"
+    return r
+
+
+def bayes_band_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = BAYES_BAND_WEIGHT):
+    """Weights for stack_exec's extras hook: what the trend book holds now. A coin with stale bars is left out (cash) and named."""
+    out: Dict[str, float] = {}
+    stale = []
+    per = weight / len(BAYES_BAND_LENGTHS) / len(LAB_COINS)
+    for coin in LAB_COINS:
+        p = Path(root) / f"{coin}_1h.parquet"
+        raw = pd.read_parquet(p) if p.exists() else None
+        if raw is None or not len(raw) or (now - (raw.index[-1] + HOUR)) > pd.Timedelta(hours=LAB_STALE_H):
+            stale.append(coin)
+            continue
+        for n in BAYES_BAND_LENGTHS:
+            _, w = bayes_band_book(raw, n)
+            if len(w) and w.iloc[-1]:
+                out[coin] = out.get(coin, 0.0) + per * float(w.iloc[-1])
+    notes = [f"bayes_band: {len(stale)} coins without fresh bars this hour"] if stale else []
+    return out, notes
+

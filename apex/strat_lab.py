@@ -85,6 +85,22 @@ def load(root: Path) -> Dict[str, pd.DataFrame]:
     return {Path(f).stem: pd.read_parquet(f) for f in sorted(glob.glob(str(root / "*.parquet")))}
 
 
+# A held-out period that starts after build gets build's last three months as warm-up, so slow indicators (the 200-bar EMA, long posteriors)
+# are not cold; only trades and days from the period's own start are scored. As cluster 227 did.
+WARM = {"y2026": (BUILD, pd.Timestamp("2025-10-01"), pd.Timestamp("2026-01-01"))}
+
+
+def load_scored(root: Path):
+    """(bars by coin, scoring start or None). With a warm-up, the bars include it and the start says where scoring begins."""
+    data = load(root)
+    w = WARM.get(Path(root).name)
+    if w is None:
+        return data, None
+    src, a, start = w
+    pre = load(src)
+    return {c: pd.concat([pre[c][(pre[c].index >= a) & (pre[c].index < start)], d]) if c in pre else d for c, d in data.items()}, start
+
+
 def clock(d: pd.DataFrame, tf: str) -> pd.DataFrame:
     if CLOCKS[tf] is None:
         return d
@@ -219,6 +235,19 @@ def _variant_series(r, root: Path) -> pd.Series:
         trades[coin] = simulate(d, side, r.exit, HOLD[r.clock])
     idx = pd.concat(data.values()).index
     return basket(trades, idx.min(), idx.max())
+
+
+def variant_daily(fam: str, tf: str, ex: str, flt: str, root: Path) -> pd.Series:
+    """A lab variant's daily net basket return on one period, warmed up where strat_lab.WARM says, scored from the period's start."""
+    data, start = load_scored(root)
+    trades = {}
+    for coin, raw in data.items():
+        d = clock(raw, tf)
+        side = filtered(FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), d, flt)
+        t = simulate(d, side, ex, HOLD[tf])
+        trades[coin] = t[t["time"] >= start] if start is not None else t
+    idx = pd.concat(data.values()).index
+    return basket(trades, start if start is not None else idx.min(), idx.max())
 
 
 GOLD_BUILD, GOLD_TEST = Path("data/lab/gold_build"), Path("data/lab/gold_test")

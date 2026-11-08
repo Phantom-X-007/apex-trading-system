@@ -366,8 +366,14 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
 
 
 def _lab_extras(now: pd.Timestamp):
-    from ..fund.estate_shadow import lab_extras
-    return lab_extras(now)
+    """The lab's five rules (cluster 225) and the Bayesian trend book (cluster 231), each its own sleeve of the estate's capital share."""
+    from ..fund.estate_shadow import bayes_band_extras, lab_extras
+    a, na = lab_extras(now)
+    b, nb = bayes_band_extras(now)
+    out = dict(a)
+    for c, w in b.items():
+        out[c] = out.get(c, 0.0) + w
+    return out, na + nb
 
 
 def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False) -> dict:
