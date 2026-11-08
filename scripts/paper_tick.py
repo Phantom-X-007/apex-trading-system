@@ -5,7 +5,7 @@ run: positions are re-marked to current mids and all funding since the last run 
 Output goes to logs/paper_tick.log (pythonw has no console), rotated at 5 MB.
 
 Safety:
-  - a lock file stops two cycles running at once (a lock older than 25 min is treated as dead and taken over)
+  - a lock file stops two cycles running at once (a lock older than 35 min is treated as dead and taken over)
   - state/crypto_book/health.json records the last success, the last error and consecutive failures;
     `python scripts/paper_status.py` reads it
 """
@@ -27,7 +27,7 @@ STATE = ROOT / "state" / "crypto_book"
 STATE.mkdir(parents=True, exist_ok=True)
 LOCK = STATE / "tick.lock"
 HEALTH = STATE / "health.json"
-LOCK_STALE_S = 25 * 60
+LOCK_STALE_S = 35 * 60      # past the task's 30-minute limit, so a cycle still running is never taken over
 
 
 def now_iso():

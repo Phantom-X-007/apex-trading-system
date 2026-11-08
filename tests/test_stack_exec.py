@@ -410,3 +410,110 @@ def test_the_guard_matches_the_plain_book_when_nothing_has_fallen():
     core = pd.Series(0.001, index=days)
     assert x.stack_guard(core, pd.Series(0.01, index=days)).tolist() == pytest.approx(x.stack_return(core, pd.Series(0.01, index=days)).tolist())
 
+
+
+def test_the_fade_comes_off_on_monday_even_when_the_carry_targets_are_stale(tmp_path):
+    """Binance's archive runs about 45 hours behind, so one late day takes the carry targets past 48 hours. That must hold the carry, not keep a weekend leg into the week."""
+    u = Setup(tmp_path)
+    u.targets.write_text(json.dumps({**BASE, "as_of": "2026-11-06"}), encoding="utf-8")    # 44 h old at entry, 52 h at exit
+    u.go(SUN + 1 * HOUR)
+    on, _ = u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    assert on["status"] == "traded" and any(c.startswith("xyz:") for c in u.qty())
+    before = {c: q for c, q in u.qty().items() if not c.startswith("xyz:")}
+    off, _ = u.go(MON + 4 * HOUR + pd.Timedelta(minutes=6))
+    after = u.qty()
+    assert off["status"] == "exited" and not any(c.startswith("xyz:") for c in after)
+    assert after == pytest.approx(before)                                                   # the stale carry is left where it was
+    assert json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["last_traded"] != (MON + 4 * HOUR + pd.Timedelta(minutes=6)).isoformat()
+    assert u.go(MON + 5 * HOUR + pd.Timedelta(minutes=6))[0]["status"] in ("watched", "held")
+
+
+def test_an_entry_held_in_its_window_is_not_opened_after_the_markets_reopen(tmp_path):
+    u = Setup(tmp_path)
+    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.targets.write_text(json.dumps({**BASE, "as_of": "2026-11-05"}), encoding="utf-8")    # too old: the entry cycle is held
+    held, _ = u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    assert held["status"] == "held" and not any(c.startswith("xyz:") for c in u.qty())
+    u.targets.write_text(json.dumps(BASE), encoding="utf-8")                                # fresh again at 23:00
+    late, _ = u.go(SUN + 23 * HOUR + pd.Timedelta(minutes=6))
+    assert not any(c.startswith("xyz:") for c in u.qty())
+
+
+
+EXTRA = {"BTC": 0.2, "xyz:SP500": 0.3}
+
+
+def maxed(path):
+    u = Setup(path, mids={**MIDS, "xyz:SP500": 50.0})
+    return u, lambda now: (dict(EXTRA), [])
+
+
+def test_the_max_book_adds_its_sleeves_on_top_of_the_capped_stack(tmp_path):
+    u, ex = maxed(tmp_path)
+    r, _ = u.go(pd.Timestamp("2026-11-07 09:00"), extras=ex, limits=s.LIMITS_MAX)
+    q = u.qty()
+    assert r["status"] == "traded" and abs(r["hedge_gap"]) < 0.001
+    assert q["BTC"] * 100 / 10_000 == pytest.approx(0.2 + 0.2, rel=0.02)          # twice the file's 0.1, plus trend and ML's 0.2
+    assert q["xyz:SP500"] * 50 / 10_000 == pytest.approx(0.3, rel=0.02)
+
+
+def test_a_sleeve_on_a_builder_market_is_not_a_weekend_leg(tmp_path):
+    """The macro book holds builder markets all week. Counting them as weekend legs would re-run the cycle every hour and close them on Monday."""
+    u, ex = maxed(tmp_path)
+    u.go(SUN + 1 * HOUR, extras=ex, limits=s.LIMITS_MAX)
+    assert u.go(SUN + 19 * HOUR, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "watched"
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6), extras=ex, limits=s.LIMITS_MAX)
+    assert u.qty()["xyz:AAA"] < 0 and u.qty()["xyz:SP500"] > 0
+    assert u.go(SUN + 23 * HOUR, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "watched"
+    held = dict(u.qty())
+    lim, _ = u.go(MON + 1 * HOUR, extras=ex, limits=s.LIMITS_MAX, limits_only=True, force=True)
+    assert {c: q for c, q in u.qty().items() if c.startswith("xyz:")} == pytest.approx({c: q for c, q in held.items() if c.startswith("xyz:")}, rel=1e-6)
+    u.go(MON + 4 * HOUR + pd.Timedelta(minutes=6), extras=ex, limits=s.LIMITS_MAX)
+    q = u.qty()
+    assert "xyz:AAA" not in q and "xyz:BBB" not in q and q["xyz:SP500"] * 50 / 10_000 == pytest.approx(0.3, rel=0.05)
+    assert u.go(MON + 6 * HOUR, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "watched"
+
+
+def test_a_missing_or_stale_sleeve_adds_nothing_and_inverted_markets_flip(tmp_path):
+    now = pd.Timestamp("2026-11-08 12:00")
+    (tmp_path / "trend.json").write_text(json.dumps({"as_of": "2026-11-07", "perps": {"BTC": 0.1, "ETH": -0.05}}), encoding="utf-8")
+    (tmp_path / "ml.json").write_text(json.dumps({"as_of": "2026-11-01", "perps": {"BTC": 0.5}}), encoding="utf-8")
+    (tmp_path / "macro.json").write_text(json.dumps({"last_signal_day": "2026-11-06", "targets": {"SPY": 0.1, "FXY": 0.2, "BTCUSDT": 0.05}}), encoding="utf-8")
+    sl = (("trend", tmp_path / "trend.json"), ("ml", tmp_path / "ml.json"), ("gone", tmp_path / "none.json"))
+    out, notes = s.max_extras(now, sl, tmp_path / "macro.json")
+    assert out == pytest.approx({"BTC": 0.15, "ETH": -0.05, "xyz:SP500": 0.1, "xyz:JPY": -0.2})
+    assert any(n.startswith("ml: targets") for n in notes) and any(n.startswith("gone: no targets") for n in notes)
+    out, notes = s.max_extras(now + pd.Timedelta(days=4), sl, tmp_path / "macro.json")
+    assert out == {} and any(n.startswith("macro: signal") for n in notes)
+
+
+def test_the_max_runner_is_wired_into_both_ticks_after_its_limit_pass():
+    for f in ("scripts/hl_tick.py", "scripts/fund_tick.py"):
+        t = Path(f).read_text(encoding="utf-8")
+        assert "maxed=True" in t and t.index("limits_only=True, maxed=True") < t.index("stack_exec.hourly(maxed=True)")
+
+
+
+def test_a_stack_that_would_not_fit_is_cut_to_fit_fade_first():
+    base = {"as_of": "2026-11-07", "binance_sleeve_perps": {"BTC": 0.5, "ETH": -0.5}, "hype_sleeve": {"spot_HYPE": 0.5, "perp_HYPE": -0.5}}
+    fade = {"xyz:AAA": -0.6, "xyz:BBB": 0.6}
+    raw = s.stack_targets(base, fade)
+    assert s.margin_use(raw, {}) > 1.0
+    t, k = s.fit_margin(base, fade, {}, {})
+    assert s.margin_use(t, {}) == pytest.approx(s.MARGIN_CAP, abs=1e-3) and 0 < k["fade"] < 1 and k["carry"] == 1.0
+    assert t["hype_sleeve"] == {"spot_HYPE": 1.0, "perp_HYPE": -1.0}                          # the hedge is what backs the rest, so it is never cut
+    big = {"xyz:AAA": -5.0}
+    t, k = s.fit_margin(base, big, {"xyz:SP500": 3.0}, {})
+    assert k["fade"] == 0.0 and k["extra"] < 1.0 and s.margin_use(t, {}) <= s.MARGIN_CAP + 1e-9
+    t, k = s.fit_margin(base, {"xyz:AAA": -0.01}, {}, {})
+    assert k == {"fade": 1.0, "extra": 1.0, "carry": 1.0} and t == s.stack_targets(base, {"xyz:AAA": -0.01})
+
+
+def test_the_runner_trades_the_fitted_book_and_says_so(tmp_path):
+    u, _ = maxed(tmp_path)
+    ex = lambda now: ({"xyz:SP500": 2.0}, [])
+    u.go(SUN + 1 * HOUR, extras=ex, limits=s.LIMITS_MAX)
+    r, _ = u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6), extras=ex, limits=s.LIMITS_MAX)
+    run = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))
+    assert run["margin_use"] <= s.MARGIN_CAP + 1e-3 and run["margin_fit"]["fade"] < 1.0
+    assert any(n.startswith("cut to fit the margin") for n in run["notes"])

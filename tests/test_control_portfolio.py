@@ -140,3 +140,15 @@ def test_multi_market_runner_obeys_operator_commands(tmp_path):
     paused_at = next(i for i, e in enumerate(ev) if e["event"] == "operator_command" and e["command"]["cmd"] == "pause")
     assert not [e for e in ev[paused_at:] if e["event"] == "entry"]       # nothing new after pause
     assert json.loads((tmp_path / "control.json").read_text())["paused"] is True
+
+
+def test_a_bad_command_file_is_answered_and_removed_never_raised(tmp_path):
+    """A command the runner cannot read or apply must leave the inbox, or it raises again every hour and the runner never trades."""
+    from types import SimpleNamespace
+    c = Control(tmp_path, SimpleNamespace())
+    (c.inbox / "a.json").write_bytes(b'{"cmd": "pause", "reason": "\x81\x8d"}')     # not UTF-8
+    (c.inbox / "b.json").write_text(json.dumps({"cmd": "set", "key": "risk_pct", "value": 0.01}), encoding="utf-8")  # runner has no risk_pct
+    (c.inbox / "c.json").write_text(json.dumps({"cmd": "pause", "reason": "réunion"}), encoding="utf-8")
+    res = c.poll_inbox()
+    assert [r["ok"] for r in res] == [False, False, True]
+    assert not list(c.inbox.glob("*.json")) and c.state.paused

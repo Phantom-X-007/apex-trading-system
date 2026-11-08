@@ -29,6 +29,7 @@ TAKER_BP, SLIP_BP = 4.5, 2.0
 # could cost more than a year's edge. Measured costs run 5 to 8 bp, so 0.5 % is wide enough to fill and narrow enough to bound a bad one.
 # What does not fill is left to the next cycle, which works from actual positions.
 MAX_SLIPPAGE = "0.005"
+PLAIN_MODES = frozenset({"default", "disabled"})    # Hyperliquid's userAbstraction answers with separate perp and spot wallets
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,9 @@ class Venue(ABC):
     @abstractmethod
     def submit(self, order: Order) -> Fill: ...
 
+    def refresh(self) -> None:
+        """Forget any prices kept for this cycle, so the next read is a new one. A venue that reads every time has nothing to forget."""
+
 
 class PaperVenue(Venue):
     """Simulated fills at the mid plus taker and slippage, in its own state file. Funding is not charged: the paper
@@ -87,6 +91,9 @@ class PaperVenue(Venue):
 
     def tradable(self):
         return set(self.mids())
+
+    def refresh(self):
+        self._m = None
 
     def _save(self):
         tmp = self.path.with_suffix(".tmp")
@@ -137,7 +144,30 @@ class HyperliquidTestnetVenue(Venue):
             exchange.set_sandbox_mode(True)
         self.ex = exchange
         self._require_testnet()
+        self.mode = self._require_plain_account()
         self.ex.load_markets()
+
+    def _require_plain_account(self) -> Optional[str]:
+        """The account's margin mode, read from the venue, and only a plain one is accepted. Under a unified account ccxt's fetch_balance
+        quietly returns the spot wallet, and the hedge's spot leg is then counted twice, so equity and every order would be about double.
+        How portfolio margin reports equity has not been seen on an account. Any mode but a plain one, or no answer, refuses to start."""
+        addr = str(getattr(self.ex, "walletAddress", "") or "").strip()
+        if not addr:
+            if hasattr(self.ex, "walletAddress"):
+                raise RuntimeError("refusing to start: no wallet address to read the account's margin mode")
+            return None                                       # a stand-in exchange with no account, as in tests
+        try:
+            r = self._post(HL_TESTNET_API + "/info", json={"type": "userAbstraction", "user": addr}, timeout=15)
+            r.raise_for_status()
+            mode = str(r.json()).strip('"')
+        except Exception as e:                                # requests and JSON raise many types; no answer is no start
+            raise RuntimeError(f"refusing to start: could not read the account's margin mode ({type(e).__name__})") from e
+        if mode not in PLAIN_MODES:
+            raise RuntimeError(f"refusing to start: account mode {mode!r}. Equity is only read correctly in {sorted(PLAIN_MODES)}; "
+                               "measure how this mode reports equity on a testnet account before allowing it")
+        if isinstance(getattr(self.ex, "options", None), dict):
+            self.ex.options["enableUnifiedMargin"] = False     # read the perp account, as checked above, and never guess again
+        return mode
 
     def _require_testnet(self):
         urls = self.ex.urls.get("api", {})

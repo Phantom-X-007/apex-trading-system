@@ -309,8 +309,11 @@ def multi_score(carry_net: pd.Series, trend_net: pd.Series, hype_net: pd.Series,
 
 
 def score_multi(d: Dict[str, pd.DataFrame], carry_net: pd.Series, hype_net: pd.Series, state: Path) -> dict:
-    trend = carry_score(trend_weights(d["P"], d["V"]), d["P"], d["V"], d["F"], start=MULTI_START)["net"]
+    tw = trend_weights(d["P"], d["V"])
+    trend = carry_score(tw, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
     trend.to_frame("net").to_parquet(state / "trend_daily.parquet")
+    if len(tw):                                            # full_stack_max's runner adds trend at TREND_SCALE, as score_stack_max does
+        save_targets(state / "trend_targets.json", sleeve_targets(tw.iloc[-1] * TREND_SCALE, str(tw.index[-1].date())))
     out = {}
     for label, vol, verdict in (("multi_10", 0.10, verdict_core), ("multi_20", 0.20, verdict_turbo), ("multi_30", 0.30, verdict_turbo)):
         r = multi_score(carry_net, trend, hype_net, vol)
@@ -374,6 +377,17 @@ def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Ser
                 out[name] = verdict_core(c) if k == 1.0 else verdict_turbo(c)
             save_targets(state / "stack_c_targets.json", capped_targets(w, raw, hype, scale_fallback=WIDE_SCALE))
     return out
+
+
+def next_scale(raw: pd.Series, fallback: float) -> float:
+    """sleeve_scale for the coming day, which the record has not reached yet."""
+    next_day = raw.index[-1] + pd.Timedelta(days=1) if len(raw) else MULTI_START
+    return float(sleeve_scale(pd.concat([raw, pd.Series([0.0], index=[next_day])]), MULTI_START, fallback).iloc[-1])
+
+
+def sleeve_targets(w_last: pd.Series, as_of: str) -> dict:
+    """One added sleeve's positions for the coming day, as fractions of capital, read by full_stack_max's paper runner."""
+    return {"as_of": as_of, "capital": 0, "perps": {c: round(float(x), 5) for c, x in w_last.items() if x and np.isfinite(x)}, "note": "Fractions of capital. Paper only."}
 
 
 def capped_targets(w: pd.DataFrame, raw: pd.Series, hype: pd.DataFrame, scale_fallback: float = WIDE_SCALE) -> dict:
@@ -495,6 +509,7 @@ def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] 
     r = raw * sleeve_scale(raw, MULTI_START, ML_SCALE) if len(raw) else raw
     r.to_frame("net").to_parquet(state / "xs_ml_net_daily.parquet")
     latest = w.iloc[-1]
+    save_targets(state / "ml_targets.json", sleeve_targets(latest * next_scale(raw, ML_SCALE), str(w.index[-1].date())))   # for full_stack_max's runner
     return {"xs_ml_net": {**verdict_turbo(r), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum())}}
 
 

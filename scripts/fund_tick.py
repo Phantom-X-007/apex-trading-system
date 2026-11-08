@@ -23,7 +23,7 @@ STATE = ROOT / "state" / "fund"
 STATE.mkdir(parents=True, exist_ok=True)
 LOCK = STATE / "tick.lock"
 HEALTH = STATE / "health.json"
-LOCK_STALE_S = 25 * 60
+LOCK_STALE_S = 50 * 60      # past the task's 45-minute limit: a lock younger than that may belong to a cycle still placing orders
 
 
 def now_iso():
@@ -113,6 +113,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(limits_only=True, netted=True)
         isolated("stack_n_limits", stack_n_limits)
 
+        def stack_max_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, maxed=True)
+        isolated("stack_max_limits", stack_max_limits)
+
         rec = build_fund().cycle()
         print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
         write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
@@ -175,6 +180,11 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(netted=True)                      # paper only, as above
         isolated("stack_n", stack_n)
+
+        def stack_max():
+            from apex.live import stack_exec
+            return stack_exec.hourly(maxed=True)                       # full_stack_max, paper only, as above
+        isolated("stack_max", stack_max)
 
         def ledger():
             """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.

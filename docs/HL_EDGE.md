@@ -2081,3 +2081,28 @@ So no book here clears the 0.90 DSR gate once the search's own spread is used, a
 Development then holdout. Small, as the review estimated, and scaled up by the volatility target in the books as run. Not changed in the backtests, as the forward ledger prices real unit trades.
 
 **3. Idle cash earns.** Under portfolio margin the venue lends idle USDC, at 3.14 % a year on 2026-11-08 (borrow 5 %, use 70 %). `hl_core` holds a third of equity in HYPE spot, so about two thirds is idle, worth about **+2.1 % a year** that no score counts, against the review's 3 to 8 % planning range for that book. The stacks put all equity in HYPE and borrow for their isolated legs, so they earn none and pay instead. `hl_status` now shows each runner's idle or borrowed cash and its rate, and the runner caches the rates daily in `state/hl_core_exec/usdc_rates.json`. Whether USDC already backing cross positions is also lent is not confirmed by the venue's documents.
+
+## 39. Safety pass on the order path (2026-11-08, no trial, nothing chosen)
+
+A review of the runners, the Risk Officer, the operator controls and the hourly jobs, with a dry run of tonight's weekend on a copy of the stack's state and real data. Six faults were fixed, each with a test that fails on the old code:
+
+1. **The fade could stay open into the week.** The Monday 04:00 exit went through the same review as the carry targets, which holds everything once they are 48 hours old. They come from Binance's archive and are already about 45 hours old when they arrive, so one late day kept every weekend leg open. The dry run showed it: status `held`, five legs still open. Stale targets now hold the carry and still close legs that are due out (status `exited`).
+2. **A missed fade entry was chased.** If the 20:00 to 22:00 cycle was held, the saved legs were opened later in the night, after the markets reopen. Past the window, only legs already open are kept.
+3. **The paper venues confirmed a limit on the same price.** `confirmed_halt` waits 20 seconds and reads again, but a PaperVenue keeps its prices for the cycle, so one bad print could trip a limit that stays until cleared by hand. Venues now have `refresh()`.
+4. **The testnet venue could count the spot wallet twice.** Under a unified account, ccxt's `fetch_balance` returns the spot wallet, and the runner adds the spot wallet again, so equity and every order would be about double. The venue now reads `userAbstraction` at start and refuses any mode but `default` or `disabled`, or no answer. How portfolio margin reports equity still has to be seen on a testnet account before it is allowed.
+5. **One bad command file could stop a book for good.** A command that was not UTF-8, or a `set` of a key the runner lacks, raised past the inbox, stayed in it and raised again every hour. It is now answered with an error and moved to `done`.
+6. **Lock timeouts were shorter than the task limits** (25 minutes against 45 and 30), so a manual run could join a cycle still placing orders. They are now 50 and 35 minutes. The crypto book's day boundary also used the wall clock instead of the cycle's own.
+
+Still open before any real money: no signed testnet order has been sent, the runner is not on a server, alerts are desktop pop-ups that need the PC on, and no book clears DSR at the search's own spread (section 38).
+
+## 40. full_stack_max gets a paper order runner (2026-11-08, no trial, nothing chosen)
+
+`stack_exec.hourly(maxed=True)`, state in `state/hl_core_exec/stack_max`. It runs `full_stack_c`'s capped carry, the HYPE hedge and the fade, plus trend (`trend_targets.json`), ML (`ml_targets.json`) and the macro book (its summary, mapped to perps with FXY flipped), each at 1.0 as cluster 138 registered. It differs from the scored book in one way: its carry is capped at 5 % a coin, as any real money must be. A sleeve whose file is missing or stale adds nothing, as in the score. Builder markets held by the macro book are not counted as weekend legs. Its own limits: gross 6, turnover 6, drawdown 25 %, day 8 %. On its first start it waits for the trend and ML files, which the scoring pass writes.
+
+Dry run on real prices without trend and ML: 57 positions, margin use 0.71 on weekdays and **1.13 with the fade on**. So the biggest stack does not fit what its HYPE can back on weekends, before trend and ML are even added. This is the same finding as section 37, only larger. The fade's size inside a stack must be set before real money.
+
+## 41. Every stack is cut to fit its margin (2026-11-08, no trial, nothing chosen)
+
+`stack_exec.fit_margin`: before each trading cycle, every stack runner checks its margin use against what its HYPE can back. Over `MARGIN_CAP` (0.90), it cuts parts in order of their evidence: the fade first, then the added sleeves, then the carry. It never cuts the hedge, which backs the rest. Each cut is the largest scale that fits, found by bisection, and it is recorded in `last_run.json` as `margin_fit`. A limit pass cuts nothing. With no hedge the book rests on cash, which this model does not cover, so nothing is cut. Scored records are unchanged: this is the order runners only.
+
+Dry run on real prices for the weekend of 2026-11-08: `stack_max` keeps 44 % of the fade (use 1.13 to 0.90), and `stack_n` keeps 79 % (1.01 to 0.90). Both are back to full size after the Monday exit. The margin model is still a model: the real figure needs an account.

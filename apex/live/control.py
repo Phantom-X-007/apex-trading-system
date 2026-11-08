@@ -88,7 +88,7 @@ class Control:
         self.path = self.dir / "control.json"
         self.risk_cfg = risk_cfg
         self.circuit = circuit or CircuitConfig()
-        self.state = ControlState.from_json(json.loads(self.path.read_text())) if self.path.exists() else ControlState()
+        self.state = ControlState.from_json(json.loads(self.path.read_text(encoding="utf-8"))) if self.path.exists() else ControlState()
         for k, v in self.state.overrides.items():   # re-apply persisted live edits
             setattr(self.risk_cfg, k, type(getattr(self.risk_cfg, k))(v))
         self.actions: Dict[str, Callable[..., str]] = {}
@@ -134,7 +134,7 @@ class Control:
             try:
                 out = self._execute(cmd)
                 res = {"ok": True, "result": out}
-            except (KeyError, ValueError, TypeError) as e:
+            except (KeyError, ValueError, TypeError, AttributeError) as e:     # AttributeError: a runner without that setting
                 res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             self.save()
             return res
@@ -192,21 +192,22 @@ class Control:
         done = []
         for f in sorted(self.inbox.glob("*.json")):
             try:
-                cmd = json.loads(f.read_text())
-            except (OSError, json.JSONDecodeError) as e:
+                cmd = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:                  # ValueError covers bad JSON and bytes that are not UTF-8
+
                 cmd, res = {"raw": f.name}, {"ok": False, "error": f"unreadable: {e}"}
             else:
                 res = self.execute(cmd)
             if journal is not None:
                 journal.log("operator_command", source="inbox", command=cmd, **res)
-            (self.inbox / "done" / f.name).write_text(json.dumps({"command": cmd, **res}, default=str))
+            (self.inbox / "done" / f.name).write_text(json.dumps({"command": cmd, **res}, default=str), encoding="utf-8")
             f.unlink(missing_ok=True)
             done.append(res)
         return done
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state.to_json(), indent=2))
+        tmp.write_text(json.dumps(self.state.to_json(), indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
 
     # ------------------------------------------------------------------ optional local HTTP

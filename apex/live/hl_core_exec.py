@@ -22,7 +22,7 @@ import os
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Iterable, Optional, Tuple
 
 import pandas as pd
 import requests
@@ -168,6 +168,7 @@ def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Cal
     why = check_halt(_equity(venue, spot, px), trial, day, max_dd, max_day)
     if why and not st.get("tripped"):
         pause(CONFIRM_S)
+        getattr(venue, "refresh", lambda: None)()           # a paper venue keeps its prices for the cycle: the second look must be a new read
         again = venue.mids().get(HEDGE_COIN)
         if not again:                                       # no second price: the first reading stands, as flat is the safe side
             st.update(trial)
@@ -205,8 +206,9 @@ def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
     return out
 
 
-def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False, tag: str = "", limits: Optional[RiskLimits] = None, max_dd: Optional[float] = None, max_day: Optional[float] = None, max_order_frac: float = 0.5) -> dict:
+def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False, tag: str = "", limits: Optional[RiskLimits] = None, max_dd: Optional[float] = None, max_day: Optional[float] = None, max_order_frac: float = 0.5, exits: Iterable[str] = ()) -> dict:
     """resize: HYPE has moved far enough to matter for the short's margin. Stale targets must not block taking that risk down.
+    exits: positions that must close this cycle whatever the targets' age, such as a weekend leg at its exit hour. Closing cuts risk.
     tag keeps a limit pass's order ids apart from the scheduled pass later in the same hour, which the venue would refuse as repeats."""
     limits = limits or LIMITS
     state.mkdir(parents=True, exist_ok=True)
@@ -225,7 +227,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL, max_order_frac=max_order_frac)
     rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
 
-    hedge_only = False
+    hedge_only = exited = False
     try:                                                    # orders may already be out: whatever happens next, the journal must say so
         if why:
             d = flatten_decision(why, cycle_id)
@@ -249,10 +251,18 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             current = {c: q * mids.get(c, 0.0) / equity for c, q in pos.items()} if equity > 0 else {}
             tgt = perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0)
             d = review(tgt, current, equity, age, cycle_id=cycle_id, limits=limits, paused=paused)
-            if resize and not d.approved and not paused and age > limits.max_data_age_h and abs(tgt[HEDGE_COIN]) < abs(current.get(HEDGE_COIN, 0.0)):
-                d = review({**current, HEDGE_COIN: tgt[HEDGE_COIN]}, current, equity, 0.0, cycle_id=cycle_id, limits=limits)    # the hedge's weights do not age, and this only cuts risk
-                hedge_only = d.approved
-                rec["notes"].append("targets are stale: cut the hedge after the move and left the sleeve alone")
+            if not d.approved and not paused and age > limits.max_data_age_h:      # stale targets hold the book, but never a cut of risk that is due
+                cut = {HEDGE_COIN: tgt[HEDGE_COIN]} if resize and abs(tgt[HEDGE_COIN]) < abs(current.get(HEDGE_COIN, 0.0)) else {}
+                closing = sorted(c for c in exits if current.get(c))
+                cut.update({c: 0.0 for c in closing})
+                if cut:
+                    d = review({**current, **cut}, current, equity, 0.0, cycle_id=cycle_id, limits=limits)    # the hedge's weights do not age; everything else stays where it is
+                    if d.approved and HEDGE_COIN in cut:
+                        hedge_only = True
+                        rec["notes"].append("targets are stale: cut the hedge after the move and left the sleeve alone")
+                    if d.approved and closing:
+                        exited = True
+                        rec["notes"].append(f"targets are stale: closed {','.join(closing)}, which were due out, and left the rest alone")
 
         rec.update({"approved": d.approved, "reason": d.reason, "risk_notes": list(d.notes), "flatten": bool(why)})
         if d.approved:
@@ -268,7 +278,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
         rec["hedge_gap"] = round(gap, 5)
         if abs(gap) >= HEDGE_GAP_ALERT and not why:
             rec["notes"].append(f"HEDGE GAP: {gap:+.2%} of equity unhedged")
-        rec["status"] = "flattened" if why else ("resized" if hedge_only else ("traded" if d.approved else "held"))
+        rec["status"] = "flattened" if why else ("resized" if hedge_only else ("exited" if exited else ("traded" if d.approved else "held")))
     except Exception as e:                                  # ccxt and requests raise many types
         rec["status"] = "error"
         rec["notes"].append(f"cycle stopped part way: {type(e).__name__}: {str(e)[:200]}. Retried next hour")

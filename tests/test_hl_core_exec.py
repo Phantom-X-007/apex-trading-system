@@ -586,3 +586,17 @@ def test_prices_give_up_after_the_waits_and_never_retry_a_client_error():
     with pytest.raises(requests.HTTPError):
         hx.mainnet_mids(lambda url, json, timeout: calls.append(1) or _Resp(400), pause=waits.append)
     assert len(calls) == 1
+
+
+def test_paper_venue_reads_prices_again_before_a_limit_trips(tmp_path):
+    """The confirming read must be a new read. A PaperVenue keeps its prices for the cycle, so without a refresh one bad print tripped a limit that stays until cleared by hand."""
+    feed = [{"HYPE": 10.0}, {"HYPE": 5.0}, {"HYPE": 10.0}]
+    v = PaperVenue(tmp_path, lambda: feed.pop(0) if len(feed) > 1 else feed[0], equity=1_000.0, cost_bp=0.0)
+    v.s["qty"], v.s["px"] = {"HYPE": 50.0}, {"HYPE": 10.0}
+    v.account()                                              # marked at 10
+    v.refresh()
+    bad = v.mids()["HYPE"]
+    assert bad == 5.0
+    st = {"peak": 1_000.0, "day": "2026-11-05", "day_start": 1_000.0}
+    assert hx.confirmed_halt(v, NoSpot(), bad, st, "2026-11-05", pause=lambda s: None) is None
+    assert not st.get("tripped")

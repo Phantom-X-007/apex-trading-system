@@ -288,7 +288,7 @@ class CryptoBookRunner:
         raw = {c: pd.read_parquet(self.feed.dir / f"{c}_funding.parquet")["rate"] for c in self.feed.coins
                if (self.feed.dir / f"{c}_funding.parquet").exists()}
         paid = self.book.charge_funding(raw)
-        day = str(pd.Timestamp.now(tz="UTC").date())
+        day = str(now_ts.date())                         # the cycle's own clock, as everything else here, so a replay counts days the same way
         if day != s.day:
             s.day, s.day_start = day, s.equity
         s.peak = max(s.peak, s.equity)

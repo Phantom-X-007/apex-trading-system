@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 from apex.desk.analyst import Analyst, build_snapshot, parse_calls
 from apex.desk.desk import Desk, read_book
@@ -149,6 +150,44 @@ def test_testnet_venue_reports_rejection_without_raising():
     ex.create_order = lambda *a: (_ for _ in ()).throw(ValueError("insufficient margin"))
     f = HyperliquidTestnetVenue(exchange=ex).submit(Order("BTC", 1, 0.1, False, 100.0, "0x1"))
     assert not f.ok and "insufficient margin" in f.error
+
+
+
+class Answer:
+    def __init__(self, body, code=200):
+        self.body, self.code = body, code
+
+    def raise_for_status(self):
+        if self.code >= 400:
+            raise requests.HTTPError(f"{self.code}")
+
+    def json(self):
+        return self.body
+
+
+def test_testnet_venue_starts_only_on_a_plain_account():
+    """A unified account makes ccxt read the spot wallet as the perp one, and the hedge's spot is counted twice: equity and orders about double."""
+    def with_mode(answer):
+        ex = FakeExchange()
+        ex.walletAddress, ex.options, asked = "0xabc", {}, []
+        def post(url, json=None, timeout=None):
+            asked.append(json)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return ex, post, asked
+    ex, post, asked = with_mode(Answer("default"))
+    v = HyperliquidTestnetVenue(exchange=ex, post=post)
+    assert v.mode == "default" and ex.options["enableUnifiedMargin"] is False
+    assert asked == [{"type": "userAbstraction", "user": "0xabc"}]
+    for bad in (Answer("unifiedAccount"), Answer("portfolioMargin"), Answer("dexAbstraction"), Answer({}, 500), requests.ConnectionError("down")):
+        ex, post, _ = with_mode(bad)
+        with pytest.raises(RuntimeError, match="refusing to start"):
+            HyperliquidTestnetVenue(exchange=ex, post=post)
+    ex, post, _ = with_mode(Answer("default"))
+    ex.walletAddress = ""
+    with pytest.raises(RuntimeError, match="no wallet address"):
+        HyperliquidTestnetVenue(exchange=ex, post=post)
 
 
 # ------------------------------------------------------------------ llm

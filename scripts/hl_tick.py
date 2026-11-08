@@ -66,6 +66,16 @@ def stack_n_limits():
     return stack_exec.hourly(limits_only=True, netted=True)
 
 
+def stack_max_limits():
+    from apex.live import stack_exec
+    return stack_exec.hourly(limits_only=True, maxed=True)
+
+
+def stack_max():
+    from apex.live import stack_exec
+    return stack_exec.hourly(maxed=True)            # paper only. The macro sleeve is scored by fund_tick, so on a server without it that sleeve adds nothing
+
+
 def hl_books():
     from apex.fund import hl_shadow
     if not hl_shadow.due():
@@ -114,7 +124,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "ledger": ledger, "hl_xyz": hl_xyz, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "ledger": ledger, "hl_xyz": hl_xyz, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:
