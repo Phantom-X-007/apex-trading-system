@@ -1987,3 +1987,20 @@ The teaching: the price where most traded over the last day is where the market 
 - **Reported, never a gate.** The same at 3 bp, near a cheap venue's round trip, and before cost. Hyperliquid's builder markets are that cheap, but they have no history with taker buying, so a result that lives only at 3 bp cannot be checked or traded from here yet.
 
 **Why it may fail, stated now.** Every minute test here met the cost wall: about 2 bp of follow-through against 13 bp of cost. The confluence model found no edge in these same inputs. The level comes from closes, not a tick profile, and Binance's taker flow is not this venue's. If it fails, no other threshold, profile length, bin count, target, stop or coin list is tried, and neither is the opposite.
+
+
+### Cluster 210 result: `vp_absorption` fails development, and the 2026 minutes stay locked
+
+| Development, 2024-01-02 to 2025-12-31 | Figure |
+|---|---|
+| Trades | 12,030, 16.5 a day, 56 % long |
+| Sharpe at 13 bp | -29.82 (2024 -28.37, 2025 -31.38), every coin between -8.9 and -15.0 |
+| Net a trade | -12.56 bp of capital, summing to -755 % a year before compounding, which is ruin |
+| One minute late, double cost | -28.37, -37.43 |
+| Random sides at the same moments, 13 bp | mean -24.06, sd 0.77, best -22.20. The rule is under even them |
+| At 3 bp, information only | -8.70 |
+| Before cost | 1.43, mean +0.031 R, win rate 34.4 % at 2R |
+
+Looked into after the result, development only. **Before cost the rule is no better than a coin flip at the same moments:** random sides made 1.47, sd 0.56, mean +0.029 R. So the absorption signal says nothing about direction. What little there is before cost belongs to the moments and the stop shape, not the side. The stop sits at the 10 bp floor at the median, so 13 bp of cost is 1.3 R a trade. Cheap fees would not save it, as 3 bp still gives -8.70.
+
+This is the same answer as 5c-ter in `docs/MASTER_PLAN.md`, now for the rule as taught rather than as model inputs. No variant is tried.
