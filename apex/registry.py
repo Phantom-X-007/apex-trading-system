@@ -103,6 +103,7 @@ REGISTRY: List[Part] = [
     Part("superatr_stop_1h", "strategy", "apex/tv_gold.py, apex/fund/estate_shadow.py", SHADOW, "Owner's TradingView SuperATR, slower with a stop (cluster 214). Beat its controls, missed the bar. Forward on the PAXG perp from 2026-11-09."),
     Part("superatr_breadth", "strategy", "apex/tv_gold.py, apex/fund/estate_shadow.py", SHADOW, "The same rule on 10 perps (cluster 219: development 0.92, holdout 1.06). 21 fresh coins 0.38 (220). Forward from 2026-11-09, verdict at 26 weeks."),
     Part("lab_five", "strategy", "apex/strat_lab.py, apex/fund/estate_shadow.py", SHADOW, "Cluster 225: bayesian_trend, scalp_slayer, super_volume, scalper_dd, robot_momentum rebuilt (4h, ATR exits, trend or calm filter). Passed on unseen 2020-23. Forward on 20 perps from 2026-11-09."),
+    Part("stack_lab", "book", "apex/live/stack_exec.py, apex/fund/estate_shadow.py", SHADOW, "full_stack_c plus the lab's five rules at 1.0 of capital, as paper orders. Started 2026-11-08."),
     Part("tv_gold_rules", "strategy", "apex/tv_gold.py, apex/estate_screen.py", RETIRED, "CSS, TTrades, Scalp Slayer, V2 and ten more Pine rules (clusters 211 to 222). Fail at real cost. docs/ESTATE_LEDGER.md."),
     Part("throne_lstms", "model", "apex/throne_lstm.py, apex/lstm_v2.py", RETIRED, "Throne's 31 retrained LSTMs and a leak-free rebuild (212, 213). model_crypto has real IC that cannot pay its cost."),
     Part("order_slicing", "execution", "apex/desk/execution.py", INFRA, "From PLUG X INTA's TWAP engine. Testnet orders above $50k go out in up to five slices."),

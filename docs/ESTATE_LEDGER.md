@@ -209,10 +209,14 @@ Fourteen families tested at once would give fewer than one false pass by chance,
 
 What made the difference: the source rules ran on clocks too fast for their costs with no real exits. On 4-hour bars with an ATR stop, and trading only with the trend or in calm markets, several carry direction on years they never saw.
 
-**Into APEX live:** `apex/fund/estate_shadow.py` scores all five and the blend on 20 Hyperliquid perps from the venue's own 1-hour candles, from 2026-11-09, verdict at 26 weeks under the lab's bar. Known item before that verdict: the control at verdict time must be built from the start date only, not each coin's whole stored history.
+**Into APEX live:** `apex/fund/estate_shadow.py` scores all five and the blend on 20 Hyperliquid perps from the venue's own 1-hour candles, from 2026-11-09, verdict at 26 weeks under the lab's bar. The verdict-time control is built from the start date only (fixed 2026-11-08).
 
 ### Cluster 226: the same lab on gold (`python -m apex.strat_lab --gold`, reports/strat_lab_226_gold.json)
 
 Built on PAXG 2024-06 to 2025-02, tested once on PAXG 2020-08 to 2023-12. **None passes.** Best: refined_gold, a rule written for gold, 4h bracket calm: test 0.41 against a control of -0.14, under the 0.75 bar. One market gives each variant 13 to 320 trades, and 2020 to 2023 gold was mostly range. superatr_stop_1h keeps its forward record on the PAXG perp.
+
+### stack_lab: the lab's five rules stacked beside the funded book, as paper orders
+
+`stack_exec.hourly(lab=True)`, state in `state/hl_core_exec/stack_lab`: full_stack_c (capped carry, HYPE hedge, weekend fade) plus the five lab rules as one sleeve at 1.0 of capital, each family a fifth and each of the 20 coins a fixed slot of that (`estate_shadow.lab_extras`), so a coin without fresh bars never levers up the others. The automatic margin fit trims the fade first, then this sleeve, then carry. On both hourly jobs and in hl_status. First live cycle 2026-11-08: traded, margin use 0.46, nothing trimmed, hedge exact; the sleeve held 9 coins, net short. Paper only; the lab's verdict stays in the estate shadow.
 
 (more results filled in as each test finishes)

@@ -33,6 +33,9 @@ SLEEVES_MAX = (("trend", Path("state/fund/hl_shadow/trend_targets.json")), ("ml"
 MACRO = Path("state/fund/macro_shadow/summary.json")
 MACRO_AGE_H = 96.0             # ETF closes stop at weekends, and the scored book holds the last ones through them
 LIMITS_MAX = RiskLimits(max_gross=6.0, max_coin=1.25, max_turnover=6.0, max_data_age_h=48.0)
+# stack_lab: full_stack_c plus the strategy lab's five rebuilt estate rules (cluster 225) as one sleeve at 1.0 of capital, from apex/fund/estate_shadow.
+# Paper only. The lab's forward verdict is in the estate shadow; this shows the stacked book can be run as orders and what its margin is.
+STATE_LAB = Path("state/hl_core_exec/stack_lab")
 MAX_DD = 0.25
 MAX_DAY_LOSS = 0.08            # the worst backtest day was about half of this
 MAX_ORDER_FRAC = 1.5           # the hedge alone is one times equity
@@ -362,7 +365,15 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     return rec
 
 
-def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False) -> dict:
+def _lab_extras(now: pd.Timestamp):
+    from ..fund.estate_shadow import lab_extras
+    return lab_extras(now)
+
+
+def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False) -> dict:
+    if lab:
+        r = run(state=STATE_LAB, targets_path=TARGETS_C, limits_only=limits_only, extras=_lab_extras, limits=LIMITS_MAX)
+        return {k: r.get(k) for k in ("status", "trigger", "failed", "equity", "hedge_gap", "reason")}
     if maxed:
         if not (STATE_MAX / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
             return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}

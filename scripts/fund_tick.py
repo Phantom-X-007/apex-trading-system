@@ -118,6 +118,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(limits_only=True, maxed=True)
         isolated("stack_max_limits", stack_max_limits)
 
+        def stack_lab_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, lab=True)
+        isolated("stack_lab_limits", stack_lab_limits)
+
         rec = build_fund().cycle()
         print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
         write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
@@ -185,6 +190,11 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(maxed=True)                       # full_stack_max, paper only, as above
         isolated("stack_max", stack_max)
+
+        def stack_lab():
+            from apex.live import stack_exec
+            return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, paper only
+        isolated("stack_lab", stack_lab)
 
         def ledger():
             """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.

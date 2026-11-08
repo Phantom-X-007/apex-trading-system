@@ -190,7 +190,7 @@ def score_lab(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timesta
             series[fam] = b
             r.update(total_net=round(float(b.sum()), 5), sharpe=round(L.sharpe(b), 2))
             if weeks >= weeks_needed:
-                ctrl = [L._control((fam, tf, ex, flt, str(HOURS_DIR), 225000 + k)) for k in range(100)]
+                ctrl = [L._control((fam, tf, ex, flt, str(HOURS_DIR), 225000 + k, str(start))) for k in range(100)]
                 r["control_p95"] = round(float(np.percentile(ctrl, 95)), 2)
                 r["verdict"] = "CANDIDATE" if r["sharpe"] >= 0.75 and r["sharpe"] > r["control_p95"] else "FAILED"
         out[f"lab_{fam}"] = r
@@ -241,3 +241,43 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
 
 if __name__ == "__main__":
     print(json.dumps(run(), indent=1, default=str))
+
+
+LAB_WEIGHT = 1.0               # the lab blend's share of capital in stack_lab: each family a fifth of it, each coin an equal part of that
+LAB_STALE_H = 3.0
+
+
+def lab_positions(now: pd.Timestamp, root: Path = HOURS_DIR) -> Dict[str, Dict[str, int]]:
+    """The side each lab family holds on each coin right now, from the stored venue bars. A coin whose bars are stale is left out."""
+    from .. import strat_lab as L
+    out: Dict[str, Dict[str, int]] = {f: {} for f in LAB}
+    for coin in LAB_COINS:
+        p = Path(root) / f"{coin}_1h.parquet"
+        if not p.exists():
+            continue
+        raw = pd.read_parquet(p)
+        if not len(raw) or (now - (raw.index[-1] + HOUR)) > pd.Timedelta(hours=LAB_STALE_H):
+            continue
+        raw = raw.assign(volume=raw["volume"] if "volume" in raw else 1.0)
+        for fam, (tf, ex, flt) in LAB.items():
+            d = L.clock(raw, tf)
+            side = L.filtered(L.FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), d, flt)
+            out[fam][coin] = int(L.simulate(d, side, ex, L.HOLD[tf]).attrs.get("pos", 0))
+    return out
+
+
+def lab_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = LAB_WEIGHT):
+    """Weights for stack_exec's extras hook: what the five lab families hold now, at equal shares of `weight`. Notes say what was left out."""
+    pos = lab_positions(now, root)
+    coins = sorted({c for f in pos.values() for c in f})
+    notes = [] if coins else ["lab: no fresh venue bars, adds nothing"]
+    if 0 < len(coins) < len(LAB_COINS):
+        notes.append(f"lab: {len(LAB_COINS) - len(coins)} coins without fresh bars this hour")
+    out: Dict[str, float] = {}
+    if coins:
+        per = weight / len(LAB) / len(LAB_COINS)              # a fixed slot per coin, so a missing coin does not lever up the others
+        for fam, sides in pos.items():
+            for c, s in sides.items():
+                if s:
+                    out[c] = out.get(c, 0.0) + per * s
+    return out, notes

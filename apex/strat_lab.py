@@ -140,6 +140,7 @@ def simulate(d: pd.DataFrame, side: pd.Series, exit_mode: str, hold: int) -> pd.
             close(i, c[i])
             pos = 0
     out = pd.DataFrame(rows, columns=["time", "side", "gross"])
+    out.attrs["pos"] = int(pos)                              # the position still open after the last bar: what a live runner holds now
     return out
 
 
@@ -173,7 +174,8 @@ def _variant(job):
 
 
 def _control(job):
-    fam, tf, ex, flt, root, seed = job
+    fam, tf, ex, flt, root, seed = job[:6]
+    start = pd.Timestamp(job[6]) if len(job) > 6 and job[6] else None      # a forward verdict counts only trades from its own start
     data = load(Path(root))
     rng = np.random.default_rng(seed)
     trades = {}
@@ -182,9 +184,10 @@ def _control(job):
         real = filtered(FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), d, flt)
         rate = float((real != 0).mean())
         fake = pd.Series(np.where(rng.random(len(d)) < rate, rng.choice([-1, 1], size=len(d)), 0), index=d.index)
-        trades[coin] = simulate(d, filtered(fake, d, flt), ex, HOLD[tf])
+        t = simulate(d, filtered(fake, d, flt), ex, HOLD[tf])
+        trades[coin] = t[t["time"] >= start] if start is not None else t
     idx = pd.concat(data.values()).index
-    return sharpe(basket(trades, idx.min(), idx.max()))
+    return sharpe(basket(trades, start if start is not None else idx.min(), idx.max()))
 
 
 def run(workers: int = 6, build: Path = BUILD, test: Path = TEST) -> dict:

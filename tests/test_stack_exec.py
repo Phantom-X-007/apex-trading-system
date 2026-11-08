@@ -517,3 +517,14 @@ def test_the_runner_trades_the_fitted_book_and_says_so(tmp_path):
     run = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))
     assert run["margin_use"] <= s.MARGIN_CAP + 1e-3 and run["margin_fit"]["fade"] < 1.0
     assert any(n.startswith("cut to fit the margin") for n in run["notes"])
+
+
+def test_the_lab_sleeve_is_one_fixed_slot_per_family_and_coin(tmp_path, monkeypatch):
+    from apex.fund import estate_shadow as es
+    monkeypatch.setattr(es, "lab_positions", lambda now, root=None: {"bayesian_trend": {"BTC": 1, "ETH": -1}, "scalp_slayer": {"BTC": 1}, "super_volume": {},
+                                                                     "scalper_dd": {"BTC": 0}, "robot_momentum": {"ETH": -1}})
+    w, notes = es.lab_extras(pd.Timestamp("2026-11-09"))
+    slot = es.LAB_WEIGHT / len(es.LAB) / len(es.LAB_COINS)
+    assert w == pytest.approx({"BTC": 2 * slot, "ETH": -2 * slot})
+    assert any("coins without fresh bars" in n for n in notes)
+    assert "lab=True" in Path("scripts/hl_tick.py").read_text(encoding="utf-8") and 'isolated("stack_lab", stack_lab)' in Path("scripts/fund_tick.py").read_text(encoding="utf-8")
