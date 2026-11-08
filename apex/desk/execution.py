@@ -29,6 +29,9 @@ TAKER_BP, SLIP_BP = 4.5, 2.0
 # could cost more than a year's edge. Measured costs run 5 to 8 bp, so 0.5 % is wide enough to fill and narrow enough to bound a bad one.
 # What does not fill is left to the next cycle, which works from actual positions.
 MAX_SLIPPAGE = "0.005"
+# ccxt's hyperliquid signs and sends actions of its own on first use: a "setReferrer" when markets load and a builder-fee approval before the
+# first order (which then adds a fee to every order). Neither is ours to sign. These options stop both.
+CCXT_QUIET = {"builderFee": False, "refSet": True}
 PLAIN_MODES = frozenset({"default", "disabled"})    # Hyperliquid's userAbstraction answers with separate perp and spot wallets
 
 
@@ -140,7 +143,7 @@ class HyperliquidTestnetVenue(Venue):
             if not addr or not key:
                 raise RuntimeError("set HL_TESTNET_ADDRESS and HL_TESTNET_KEY to use the Hyperliquid testnet venue")
             import ccxt
-            exchange = ccxt.hyperliquid({"walletAddress": addr, "privateKey": key})
+            exchange = ccxt.hyperliquid({"walletAddress": addr, "privateKey": key, "options": dict(CCXT_QUIET)})
             exchange.set_sandbox_mode(True)
         self.ex = exchange
         self._require_testnet()
