@@ -2004,3 +2004,33 @@ The teaching: the price where most traded over the last day is where the market 
 Looked into after the result, development only. **Before cost the rule is no better than a coin flip at the same moments:** random sides made 1.47, sd 0.56, mean +0.029 R. So the absorption signal says nothing about direction. What little there is before cost belongs to the moments and the stop shape, not the side. The stop sits at the 10 bp floor at the median, so 13 bp of cost is 1.3 R a trade. Cheap fees would not save it, as 3 bp still gives -8.70.
 
 This is the same answer as 5c-ter in `docs/MASTER_PLAN.md`, now for the rule as taught rather than as model inputs. No variant is tried.
+
+
+## 36. An outside review, and what was taken from it (2026-11-08, no trial, nothing chosen)
+
+An outside reviewer, Nino (`ZenYoda3`), read the branch at `2064891` with a second AI family and sent a report and eight commits. The reports are kept in `docs/outside-review/`. Each claim about this code was checked here before anything was taken.
+
+**What it found, and what was done.**
+
+| Finding | Checked | Done |
+|---|---|---|
+| The stacked books were chosen on months already seen, and their returns cannot be underwritten. Its planning range: 3 to 8 % a year for `hl_core` and 5 to 25 % for a stack, with zero or a loss possible | True, and said here before | Planning figures in this log are to be read against that range, not the backtests |
+| Daily `*_daily.parquet` files are rebuilt from history at each scoring, so a forward day can rest on a position no one held | True | Its forward ledger was taken: `apex/fund/ledger.py`, hourly in both `hl_tick` and the PC's `fund_tick`, for `hl_core` and `full_stack_b`. Each line fixes the units held before they earn, is chained to the one before, and is time-stamped by DigiCert, Sectigo and four OpenTimestamps calendars. `python apex/fund/ledger_verify.py state/ledger` checks it with the standard library and openssl. First line 2026-11-08 03:16 UTC, hash `5db6cda43b2651db432eef883bd083a859bcbaa556d3dfc03aeedb4bc5b92c96`, PASS |
+| ccxt sends a market order as an IOC limit 5 % away unless given `slippage` | True | Both testnet order paths now pass 0.5 % |
+| `P.shift(-1).notna()` closes a position the day before a missing price, which reads the future | True as code. Measured below | Left as it is |
+| Costs are charged on weight changes, not on the unit trades that keep weights constant | True | Not changed. Its own estimate is about half a point a year on `hl_core` |
+| The DSR uses a fixed trial variance from the early six-cluster book | True: `apex/factors.py:119` | Not changed. Its estimate puts `hl_core` at about 0.894 against the 0.90 gate, so read DSR here as a fragile label |
+| 98 of 120 `xyz` markets are isolated margin only, and nothing reads `marginMode` | True that nothing reads it | Open. The fade's margin and idle-cash figures assume cross margin |
+| Under portfolio margin idle USDC earns about 3.2 % | Not checked here | Open. No backtest counts it |
+| Indonesia's PMK 50/2025 may charge 1 % of transaction value through foreign platforms | Not checkable here | **The owner must ask a tax adviser before any real money.** At about 50 turns a year, 1 % of notional would cost about half of capital a year and end every book here |
+
+**The missing-price mask, measured.** Binance's list, 961 coin-days where a price is followed by none. The same books with each coin's last price carried one day into a gap, so a position is held into it instead of closed the day before:
+
+| Book | As built: development, holdout | Held into gaps | Net effect over all dates |
+|---|---|---|---|
+| Carry, staggered | 0.847, 0.582 | 0.844, 0.582 | -0.10 % |
+| `unlock_blend`, staggered | 1.443, 1.579 | 1.443, 1.579 | -0.03 % |
+
+A position's return on a day with no price is zero either way, so the mask cannot dodge a move. It only brings the exit cost a day forward, and holding instead costs slightly more. What neither version shows is the price a delisted perp actually settles at, which this data does not hold.
+
+**Two faults found while installing it.** The PC's task runs `fund_tick`, not `hl_tick`, so the ledger had only been wired for a server. And a machine-wide `OPENSSL_CONF` naming a missing file, left by PostgreSQL's ODBC driver, stopped openssl before any check, while Python names no root file on Windows. The verifier now drops a dangling `OPENSSL_CONF` for its own call and offers certifi's roots when installed.
