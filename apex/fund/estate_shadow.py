@@ -239,6 +239,12 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
     except Exception as e:
         out["rules"]["superatr_breadth"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
         hrs = {}
+    for c in LAB_COINS:                                       # funding for coins the crypto book's feed does not cover
+        if c in hrs and not (HL_FUNDING / f"{c}_funding.parquet").exists():
+            try:
+                refresh_funding(c, now, post, hours_root)
+            except Exception as e:
+                out.setdefault("funding_errors", []).append(f"{c}: {type(e).__name__}")
     try:
         out["rules"]["bayes_band"] = score_bayes_band(hrs, now)
     except Exception as e:                                    # its own fault must not cost the others' records
@@ -307,8 +313,11 @@ BAYES_BAND_WEIGHT = 1.0        # the trend book's share of capital in stack_lab:
 HL_FUNDING = Path("data/live_hl")
 
 
-def _hl_funding(coin: str, root: Path = HL_FUNDING) -> pd.Series:
+def _hl_funding(coin: str, root: Path = HL_FUNDING, own: Path = HOURS_DIR) -> pd.Series:
+    """Hyperliquid hourly funding: the crypto book's feed, or for a coin it does not cover, this module's own (refresh_funding)."""
     p = Path(root) / f"{coin}_funding.parquet"
+    if not p.exists():
+        p = Path(own) / f"{coin}_funding.parquet"
     if not p.exists():
         return pd.Series(dtype=float)
     r = pd.read_parquet(p)["rate"].sort_index()
@@ -316,9 +325,40 @@ def _hl_funding(coin: str, root: Path = HL_FUNDING) -> pd.Series:
     return r[~r.index.duplicated(keep="last")]
 
 
+def complete_4h(raw: pd.DataFrame) -> pd.DataFrame:
+    """Only hours inside 4-hour bins that have closed: the backtest decides at complete 4-hour closes, so live must too (cluster 236)."""
+    if not len(raw):
+        return raw
+    return raw[raw.index < (raw.index[-1] + HOUR).floor("4h")]
+
+
+def refresh_funding(coin: str, now: pd.Timestamp, post: Callable, root: Path = HOURS_DIR) -> pd.Series:
+    """Hourly funding for a lab coin the crypto book's feed does not cover (XLM), so its record is charged like the others."""
+    path = Path(root) / f"{coin}_funding.parquet"
+    old = pd.read_parquet(path)["rate"] if path.exists() else pd.Series(dtype=float)
+    since = old.index[-1] if len(old) else now - pd.Timedelta(days=200)
+    rows, t = [], int(since.timestamp() * 1000)
+    for _ in range(20):                                       # the venue answers 500 hours at a time
+        page = post({"type": "fundingHistory", "coin": coin, "startTime": t, "endTime": int(now.timestamp() * 1000)})
+        page = [r for r in page if int(r["time"]) >= t]
+        if not page:
+            break
+        rows += page
+        t = max(int(r["time"]) for r in page) + 1
+        if len(page) < 500:
+            break
+    new = pd.Series([float(r["fundingRate"]) for r in rows], index=pd.to_datetime([r["time"] for r in rows], unit="ms"), dtype=float)
+    s = pd.concat([x for x in (old, new) if len(x)]) if (len(old) or len(new)) else new
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+    Path(root).mkdir(parents=True, exist_ok=True)
+    s.rename("rate").to_frame().to_parquet(path)
+    return s
+
+
 def bayes_band_book(raw: pd.DataFrame, length: int):
-    """(4-hour bars, the weight wanted at each bar's close) for one coin and posterior length."""
+    """(4-hour bars, the weight wanted at each bar's close) for one coin and posterior length, from complete 4-hour bins only."""
     from .. import bayes_v2 as bv
+    raw = complete_4h(raw)
     return bv.positions(raw.assign(volume=raw["volume"].fillna(1.0) if "volume" in raw else 1.0), "band_vt", length, "4h")
 
 
@@ -346,7 +386,8 @@ def score_bayes_band(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.
         return tot / (len(LAB_COINS) * len(BAYES_BAND_LENGTHS))       # fixed slots: a missing coin is cash, not leverage on the rest
     b = basket()
     r.update(total_net=round(float(b.sum()), 5), sharpe=round(L.sharpe(b), 2),
-             funding_through=str(max((f.index[-1] for f in fund.values() if len(f)), default=None)))
+             funding_through=str(min((f.index[-1] for f in fund.values() if len(f)), default=None)),     # the stalest coin, so a gap shows
+             no_funding=sorted(c for c, f in fund.items() if not len(f)))
     if weeks >= weeks_needed:
         rng = np.random.default_rng(231_000)
         r["control_p95"] = round(float(np.percentile([L.sharpe(basket(rng)) for _ in range(draws)], 95)), 2)
@@ -391,6 +432,7 @@ def score_chassis(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Tim
             days = pd.date_range(start.floor("D"), (now - pd.Timedelta(days=1)).floor("D"), freq="D")
             books = {}
             for c, raw in hrs.items():
+                raw = complete_4h(raw)
                 d = L.clock(raw.assign(volume=raw["volume"].fillna(1.0) if "volume" in raw else 1.0), "4h")
                 books[c] = (d, ch.weights(d, L.FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), flt, "4h"))
 

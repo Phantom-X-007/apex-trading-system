@@ -327,6 +327,22 @@ risk): 1.40, 15.6 %, 19.6 %. Risk parity (band about 0.47): 1.45, 24.3 %, 24.9 %
 for review if its 90-day correlation with carry passes 0.6. stack_lab's paper sleeve now runs at 0.12 (`stack_exec.STACK_BAND_WEIGHT`).
 The proposal's numbers were set after the first run's table, as the code says.
 
+### Cluster 236: bayes_band stress and live fidelity (`python -m apex.bayes_band_audit`, reports/bayes_band_audit_236.json)
+
+Reproduces 0.465 / 1.067 / 1.015 / 1.195 (build / test / 2026 / fresh) exactly, then stresses the fixed design; nothing re-picked.
+- **Costs:** Sharpe stays at or above 0.75 up to 26 bp a side on 2020-23, 41 bp on fresh coins, 18 bp on 2026 (design pays 4.5). Turnover 27 to
+  55 times a year; funding takes 1.2 to 4.4 % a year; funding x1.5 costs at most 0.08.
+- **A plateau:** target vol, thresholds (0.55 to 0.65) and drift (0.1 to 0.5) move held Sharpes by 0.06 at most; 4h to 6h clocks agree; a 2h clock
+  breaks on 2026 (0.43), so the fast side is the fragile one.
+- **What it is:** a long-trend book. Long side Sharpe 1.37 on 2020-23, short side about zero except 2026 (0.46). Strong with BTC above its 200-day
+  EMA (1.59 to 1.85), weak below (0.28 to 0.45, but 0.86 in 2026). No coin carries it: worst leave-one-out 0.99 / 1.11 / 0.93. Longest drawdown
+  497 days on 2020-23, long for its Sharpe.
+- **Execution:** first-hour fills cost 1 to 2 bp per unit of turnover; a one-bar delay costs 0.06 to 0.08 Sharpe.
+- **Live fidelity:** Hyperliquid candles against the Binance backtest, June to October 2026: signs agree 98.3 %, weight correlation 0.986,
+  daily return correlation 0.998. Two faults found and fixed: live decided on an unfinished 4-hour bar (now `estate_shadow.complete_4h`, which
+  cost about 2.4 % a year in extra turnover), and XLM had no Hyperliquid funding file, so it was charged none (now `refresh_funding`, paged;
+  `funding_through` reports the stalest coin and `no_funding` names any gap).
+
 ### Operations, 2026-11-08 afternoon
 
 - **4-hour sleeves trade within the hour** (f845eb6): stack_lab and stack_max had re-traded only every 20 hours, so bayes_band's decisions could

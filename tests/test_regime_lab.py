@@ -1,4 +1,5 @@
 """Clusters 228-230: Throne in the lab, the Bayesian rebuild and the regime gate must never see the future."""
+import pytest
 import numpy as np
 import pandas as pd
 
@@ -107,3 +108,23 @@ def test_chassis_records_score_from_their_start():
     r = e.score_chassis({"BTC": h}, now, start=now - pd.Timedelta(days=20))
     assert set(r) == {"chassis_robot_breakout", "chassis_refined_gold"}
     assert all(v["verdict"] == "COLLECTING" and "sharpe" in v for v in r.values())
+
+
+def test_live_decides_only_on_complete_4h_bars():
+    from apex.fund import estate_shadow as e
+    h = _bars(24 * 30 + 2, "1h", seed=6)                       # ends two hours into a 4-hour bin
+    c = e.complete_4h(h)
+    assert (c.index[-1] + pd.Timedelta(hours=1)) == (h.index[-1] + pd.Timedelta(hours=1)).floor("4h")
+    _, full = e.bayes_band_book(h, 30)
+    _, cut = e.bayes_band_book(h.iloc[:-2], 30)
+    pd.testing.assert_series_equal(full, cut)                 # the unfinished bin changes nothing
+
+
+def test_refresh_funding_appends_without_duplicates(tmp_path):
+    from apex.fund import estate_shadow as e
+    t0 = pd.Timestamp("2026-11-01")
+    rows = [{"time": int((t0 + pd.Timedelta(hours=k)).timestamp() * 1000), "fundingRate": "0.0001"} for k in range(5)]
+    e.refresh_funding("XLM", t0 + pd.Timedelta(hours=5), lambda body: rows, tmp_path)
+    s = e.refresh_funding("XLM", t0 + pd.Timedelta(hours=6), lambda body: rows[-2:], tmp_path)
+    assert len(s) == 5 and s.index.is_monotonic_increasing
+    assert e._hl_funding("XLM", tmp_path / "none", tmp_path).sum() == pytest.approx(0.0005)
