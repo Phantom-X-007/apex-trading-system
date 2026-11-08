@@ -219,4 +219,19 @@ Built on PAXG 2024-06 to 2025-02, tested once on PAXG 2020-08 to 2023-12. **None
 
 `stack_exec.hourly(lab=True)`, state in `state/hl_core_exec/stack_lab`: full_stack_c (capped carry, HYPE hedge, weekend fade) plus the five lab rules as one sleeve at 1.0 of capital, each family a fifth and each of the 20 coins a fixed slot of that (`estate_shadow.lab_extras`), so a coin without fresh bars never levers up the others. The automatic margin fit trims the fade first, then this sleeve, then carry. On both hourly jobs and in hl_status. First live cycle 2026-11-08: traded, margin use 0.46, nothing trimmed, hedge exact; the sleeve held 9 coins, net short. Paper only; the lab's verdict stays in the estate shadow.
 
+### Cluster 227: the five lab rules, unchanged, on 2026 (the locked year, spent once for this)
+
+The five exactly as chosen in cluster 225, on the 20 Hyperliquid coins, Binance 1-hour bars 2026-01 to 2026-10 (October to December 2025 for warm-up only), 9 bp, 100 random-entry baskets each.
+
+| Rule | Trades | Sharpe | Total | Control 95th pct |
+|---|---|---|---|---|
+| bayesian_trend | 366 | 0.59 | +5.0 % | 1.27 |
+| super_volume | 117 | 0.31 | +1.5 % | 1.27 |
+| scalp_slayer | 185 | -0.57 | -2.4 % | 0.83 |
+| scalper_dd | 187 | -0.97 | -3.8 % | 1.55 |
+| robot_momentum | 923 | -1.92 | -21.6 % | 0.59 |
+| **blend** | | **-1.06** | **-4.3 %**, DD -7.1 % | |
+
+**All five fail 2026.** Across three separate periods: strong in 2024-25 (where they were chosen), passing in 2020-23, failing in 2026. That is an edge that comes and goes with market conditions, not a durable one, and random entries through the same trend filter did well in 2026's market. bayesian_trend is the one positive in all three (1.45 in 2020-23, 0.59 in 2026) and the one to watch. The forward records registered before this result keep running to their verdict, unchanged, as dropping the losers now would be choosing after the result. **stack_lab stays on paper as a demonstration that the stacked book runs; it is not expected to add return, and nothing of the lab goes near real money on this evidence.**
+
 (more results filled in as each test finishes)
