@@ -34,6 +34,13 @@ PERP_LEV, HYPE_LEV, HYPE_LTV = 5.0, 10.0, 0.65
 EMERGENCY_RATE = 0.01          # an hourly funding rate against a weekend leg that closes it. The highest seen to 2026-11-06 is 0.5 %, and the venue's cap is 4 %
 MAX_ACCRUE_H = 24.0            # a long gap is charged at most this, as the rates in it are not known
 PAPER_EQUITY = 10_000.0
+# Most builder markets take isolated margin only, and portfolio margin nets cross positions alone, so those legs need their own cash.
+# At each market's top leverage, mostly 10x, a leg is gone after about a 5 % move: 16 of 436 isolated fade legs moved that far against
+# the book on 4-hour closes from 2025-10 to 2026-11, and 2 moved past the 17 % that 3x allows. docs/HL_EDGE.md section 37.
+ISO_LEV = 3.0
+ISOLATED = ("noCross", "strictIsolated")
+MODES = Path("state/hl_core_exec/margin_modes.json")
+MODES_STALE_H = 24.0
 
 
 def all_mids(post: Callable = requests.post) -> Dict[str, float]:
@@ -138,13 +145,48 @@ def stack_targets(t: dict, fade: Dict[str, float]) -> dict:
     return {"as_of": t["as_of"], "binance_sleeve_perps": perps, "hype_sleeve": {"spot_HYPE": hedge, "perp_HYPE": -hedge}}
 
 
-def margin_use(targets: dict) -> float:
-    """Margin the book needs over what its HYPE could back, at assumed leverage. Above 1 it would not fit. The venue's real answer needs a testnet account."""
+def margin_modes(path: Path = MODES, now: Optional[pd.Timestamp] = None, post: Callable = requests.post) -> Dict[str, dict]:
+    """Each market's margin mode, top leverage and whether it is delisted, from the venue once a day. A failed read keeps the last one."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    old = hx._load(path)
+    if old.get("ran") and (now - pd.Timestamp(old["ran"])) < pd.Timedelta(hours=MODES_STALE_H):
+        return old.get("markets", {})
+    try:
+        out: Dict[str, dict] = {}
+        for body in ({"type": "meta"}, {"type": "meta", "dex": "xyz"}):
+            r = post(hx.HL_MAINNET_INFO, json=body, timeout=15)
+            r.raise_for_status()
+            for u in r.json()["universe"]:
+                out[u["name"]] = {"mode": u.get("marginMode") or "cross", "lev": int(u.get("maxLeverage") or 1), "delisted": bool(u.get("isDelisted"))}
+    except (requests.RequestException, ValueError, KeyError):
+        return old.get("markets", {})
+    hx._save(path, {"ran": now.isoformat(), "markets": out})
+    return out
+
+
+def isolated(coin: str, modes: Optional[Dict[str, dict]]) -> bool:
+    """A market taking isolated margin only. A builder market the venue has not described counts as one, which is the safer guess."""
+    m = (modes or {}).get(coin)
+    return m["mode"] in ISOLATED if m else coin.startswith("xyz:")
+
+
+def isolated_cash(targets: dict, modes: Optional[Dict[str, dict]] = None) -> float:
+    """Cash, as a share of equity, that isolated legs lock up at ISO_LEV. Nothing else can use it."""
+    return sum(abs(w) for c, w in targets["binance_sleeve_perps"].items() if isolated(c, modes)) / ISO_LEV
+
+
+def margin_use(targets: dict, modes: Optional[Dict[str, dict]] = None) -> float:
+    """Margin the book needs over what its HYPE could back, at assumed leverage. Above 1 it would not fit. Isolated legs cannot rest on the HYPE, so their cash
+    has to be borrowed against it, and they count in full at ISO_LEV. The venue's real answer needs an account."""
     perps = targets["binance_sleeve_perps"]
     hedge = float(targets["hype_sleeve"]["spot_HYPE"])
-    need = sum(abs(w) for w in perps.values()) / PERP_LEV + hedge / HYPE_LEV
+    need = sum(abs(w) for c, w in perps.items() if not isolated(c, modes)) / PERP_LEV + isolated_cash(targets, modes) + hedge / HYPE_LEV
     room = hedge * HYPE_LTV
     return need / room if room > 0 else (float("inf") if need > 0 else 0.0)
+
+
+def delisted_legs(targets: dict, modes: Optional[Dict[str, dict]]) -> list:
+    return sorted(c for c, w in targets["binance_sleeve_perps"].items() if w and (modes or {}).get(c, {}).get("delisted"))
 
 
 def build(state: Path, now: pd.Timestamp) -> Tuple[FundedPaperVenue, hx.PaperSpot]:
@@ -189,7 +231,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     targets = stack_targets(base, fade) if base is not None else hx.flat_targets(now)
     rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=LIMITS, max_dd=MAX_DD, max_day=MAX_DAY_LOSS, max_order_frac=MAX_ORDER_FRAC)
     rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else "schedule"))
-    use = margin_use(targets)
+    modes = margin_modes()
+    use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
     if note:
         rec.setdefault("notes", []).append(note)
     st = hx._load(state / "risk.json")
@@ -198,7 +241,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     hx._save(state / "risk.json", st)
     last = hx._load(state / "last_run.json")
     hx._save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0), "margin_use": round(use, 3) if use != float("inf") else None,
-                                       "fade_legs": len(fade), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
+                                       "isolated_cash": round(cash, 3), "delisted_legs": gone, "fade_legs": len(fade), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if hx.did_its_job(rec) and not limits_only else last.get("last_traded")})
     return rec
 

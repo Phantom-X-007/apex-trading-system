@@ -2034,3 +2034,24 @@ An outside reviewer, Nino (`ZenYoda3`), read the branch at `2064891` with a seco
 A position's return on a day with no price is zero either way, so the mask cannot dodge a move. It only brings the exit cost a day forward, and holding instead costs slightly more. What neither version shows is the price a delisted perp actually settles at, which this data does not hold.
 
 **Two faults found while installing it.** The PC's task runs `fund_tick`, not `hl_tick`, so the ledger had only been wired for a server. And a machine-wide `OPENSSL_CONF` naming a missing file, left by PostgreSQL's ODBC driver, stopped openssl before any check, while Python names no root file on Windows. The verifier now drops a dangling `OPENSSL_CONF` for its own call and offers certifi's roots when installed.
+
+
+## 37. The fade on isolated margin, measured (2026-11-08, no trial, nothing chosen)
+
+The outside review found that most builder markets take isolated margin only and that nothing here read it. Read from the venue on 2026-11-08: of `xyz`'s 143 markets, 23 are delisted, 114 are `noCross` and 7 `strictIsolated`, and 22 take cross margin. Portfolio margin nets cross positions only, so an isolated leg needs its own cash, which the book's HYPE cannot back.
+
+**On the fade's own 43 weekends:** 59 % of its gross sat on isolated-only markets, at the median and the mean, and never under 20 %. Isolated markets held top out at 10x, five at 20x. At 10x a leg is liquidated after about a 5 % move against it, as maintenance is half of initial. On 4-hour closes from entry to exit, 16 of 436 isolated legs moved more than 5 % against the book, 6 more than 8.3 %, and 2 more than 16.7 % (ZHIPU 21.5 % on 2026-07-19, MINIMAX 17.1 % on 2026-07-26). Moves inside a bar can only add to these.
+
+**What the runner now does.** `apex/live/stack_exec.py` reads each market's margin mode, top leverage and delisting from the venue once a day, `state/hl_core_exec/margin_modes.json`. Isolated legs are counted at 3x, so a leg survives about a 17 % move, and their cash counts in full against what the HYPE can back, as it has to be borrowed against it. A builder market the venue has not described counts as isolated. `last_run.json` gives isolated cash and any leg on a delisted market, and `hl_status` reports both for all three stack runners and alerts on either.
+
+**What it shows, with last weekend's fade legs on today's targets:**
+
+| Runner | Margin use, old rule | Counted by margin mode | Isolated cash |
+|---|---|---|---|
+| `stack` | 0.71 | 0.87 | 25 % of equity |
+| `stack_c` | 0.75 | 0.90 | 25 % |
+| `stack_n` | 0.86 | **1.01** | 25 % |
+
+**`stack_n`, the netted book, does not fit on a fade weekend as built**, and the other two leave little room. No rule changes on this. Before real money, the fade's size in a stack has to be set so the weekend fits, and whether borrowed USDC can fund isolated margin under portfolio margin needs an account to see. The backtests' returns do not include the cost of borrowing that cash, about 5 % a year on a quarter of equity for two days a week, roughly 0.2 points a year.
+
+Also fixed: `hl_hold.fade_weights` read a column named `share` where the legs name it `w`, so it always returned nothing. Nothing called it, so no result changes.

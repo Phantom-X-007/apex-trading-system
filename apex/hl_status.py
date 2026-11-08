@@ -187,11 +187,14 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         stuck = _json(d / "last_watch.json").get("no_price")
         if stuck:
             bad.append(f"{mode} runner holds markets with no price, so they cannot be closed or valued: {','.join(stuck)}")
-        if mode == "stack":
+        if mode.startswith("stack"):
             use = run.get("margin_use")
-            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding paid {run.get('funding_paid', 0):+,.2f}, margin use {use if use is not None else 'n/a'}")
+            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding paid {run.get('funding_paid', 0):+,.2f}, margin use {use if use is not None else 'n/a'}, "
+                         f"isolated cash {run.get('isolated_cash', 0) or 0:.0%} of equity")
             if use is not None and use >= MARGIN_ALERT:
-                bad.append(f"the full size book would need {use:.0%} of the margin its HYPE could back")
+                bad.append(f"the {mode} book would need {use:.0%} of the margin its HYPE could back")
+            if run.get("delisted_legs"):
+                bad.append(f"{mode} runner wants markets the venue has delisted: {','.join(run['delisted_legs'])}")
         looked = _age_h(_json(d / "last_watch.json").get("ran") or run.get("ran"), now)
         if looked > WATCH_STALE_H:
             bad.append(f"{mode} runner's limits have not been checked for {looked:.0f} h, so a loss would go unseen")

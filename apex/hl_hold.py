@@ -76,7 +76,7 @@ def fade_weights(d: Dict[str, object], names_only: Iterable = ()) -> pd.DataFram
         except (KeyError, ValueError):
             continue
         if len(leg):
-            rows[s + pd.Timedelta(days=1)] = leg["share"] * leg["side"] if {"share", "side"} <= set(leg.columns) else None
+            rows[s + pd.Timedelta(days=1)] = leg["w"] * leg["side"]       # fade_legs names a leg's share `w`; reading `share` here once left this always empty
     return pd.DataFrame({k: v for k, v in rows.items() if v is not None}).T.fillna(0.0).sort_index()
 
 

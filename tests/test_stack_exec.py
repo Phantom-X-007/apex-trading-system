@@ -12,6 +12,14 @@ from apex.fund import xyz_shadow as z
 from apex.live import hl_core_exec as hx
 from apex.live import stack_exec as s
 
+REAL_MODES = s.margin_modes
+
+
+@pytest.fixture(autouse=True)
+def _no_venue_meta(monkeypatch):
+    """The runner reads margin modes from the venue. Tests must not reach it."""
+    monkeypatch.setattr(s, "margin_modes", lambda *a, **k: {})
+
 HOUR = pd.Timedelta(hours=1)
 SUN = pd.Timestamp("2026-11-08")
 MON = pd.Timestamp("2026-11-09")
@@ -208,7 +216,11 @@ def test_there_is_no_way_to_anything_but_paper():
 
 def test_margin_use_counts_every_leg_against_what_the_hype_can_back():
     t = {"binance_sleeve_perps": {"BTC": 0.5, "ETH": -0.5, "xyz:AAA": -1.0}, "hype_sleeve": {"spot_HYPE": 1.0, "perp_HYPE": -1.0}}
-    assert s.margin_use(t) == pytest.approx((2.0 / 5 + 1 / 10) / 0.65)
+    cross = {"BTC": {"mode": "cross", "lev": 40, "delisted": False}, "ETH": {"mode": "cross", "lev": 25, "delisted": False}, "xyz:AAA": {"mode": "cross", "lev": 10, "delisted": False}}
+    assert s.margin_use(t, cross) == pytest.approx((2.0 / 5 + 1 / 10) / 0.65)
+    iso = {**cross, "xyz:AAA": {"mode": "noCross", "lev": 10, "delisted": False}}
+    assert s.margin_use(t, iso) == pytest.approx((1.0 / 5 + 1.0 / s.ISO_LEV + 1 / 10) / 0.65)       # the isolated leg's cash at 3x
+    assert s.margin_use(t) == s.margin_use(t, iso)                    # a builder market the venue has not described counts as isolated
     assert s.margin_use({"binance_sleeve_perps": {}, "hype_sleeve": {"spot_HYPE": 0.0}}) == 0.0
     assert s.margin_use({"binance_sleeve_perps": {"BTC": 1.0}, "hype_sleeve": {"spot_HYPE": 0.0}}) == float("inf")
 
@@ -254,6 +266,42 @@ def test_full_stack_fails_at_its_own_limit_and_not_at_ten():
     assert z.verdict("multi_fade_100", fall, z.START + pd.Timedelta(days=10))["verdict"] == "FAILED"
     deeper = pd.Series([-0.26] + [0.001] * 6, index=pd.date_range(z.START, periods=7, freq="D"))
     assert z.verdict("full_stack", deeper, z.START + pd.Timedelta(days=10))["verdict"] == "FAILED"
+
+
+def test_isolated_cash_and_delisted_legs():
+    t = {"binance_sleeve_perps": {"BTC": 0.5, "xyz:AAA": -0.6, "xyz:BBB": 0.3, "xyz:OLD": 0.1}, "hype_sleeve": {"spot_HYPE": 1.0}}
+    m = {"BTC": {"mode": "cross", "lev": 40, "delisted": False}, "xyz:AAA": {"mode": "noCross", "lev": 10, "delisted": False},
+         "xyz:BBB": {"mode": "cross", "lev": 10, "delisted": False}, "xyz:OLD": {"mode": "strictIsolated", "lev": 3, "delisted": True}}
+    assert s.isolated_cash(t, m) == pytest.approx(0.7 / s.ISO_LEV)
+    assert s.delisted_legs(t, m) == ["xyz:OLD"]
+
+
+def test_margin_modes_are_read_once_a_day_and_a_failed_read_keeps_the_last(tmp_path):
+    calls = []
+
+    class R:
+        def __init__(self, body):
+            self.body = body
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"universe": [{"name": "BTC", "maxLeverage": 40}]} if "dex" not in self.body else {"universe": [{"name": "xyz:AAA", "maxLeverage": 10, "marginMode": "noCross", "isDelisted": True}]}
+
+    def post(url, json, timeout):
+        calls.append(json)
+        return R(json)
+    p, now = tmp_path / "modes.json", pd.Timestamp("2026-11-08 10:00")
+    m = REAL_MODES(p, now, post)
+    assert m["BTC"]["mode"] == "cross" and m["xyz:AAA"] == {"mode": "noCross", "lev": 10, "delisted": True} and len(calls) == 2
+    REAL_MODES(p, now + pd.Timedelta(hours=5), post)
+    assert len(calls) == 2                                             # cached inside a day
+
+    def down(url, json, timeout):
+        import requests
+        raise requests.ConnectionError("x")
+    assert REAL_MODES(p, now + pd.Timedelta(days=2), down) == m
 
 
 def test_status_shows_the_runner_and_alerts_on_margin(tmp_path):
