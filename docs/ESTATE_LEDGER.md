@@ -40,6 +40,22 @@ Status: DONE, NEXT, OPEN. Worked top to bottom. Each test is registered before i
 19. DONE (fails). Regime gate: each strategy only in its own good form, or only in the market states it suits (cluster 229, `apex/regime_gate.py`)
 20. DONE (passes). bayes_band unchanged on 20 fresh perps, 2020-23 (cluster 232)
 
+**F. Round four (owner, 2026-11-08/09: "max out", "deploy more", "more creative and building ones"; 18 agents, then 5 more)**
+21. DONE (passes). bayes_band unchanged on 30 more unseen Binance perps 2020-26, delisted coins kept (cluster 238b, `apex/bayes_fresh2.py`): 0.63 vs control p95 0.15, 29 of 30 coins up, 2025 a losing year (-13.7 %)
+22. STOPPED. Cross-venue funding spread (239) would repeat cluster 46 (venue_gap, holdout -1.69); only a maker or OKX version would be new
+23. DONE (fails). Sleeve allocators: inverse vol, risk parity, a 20 % vol book (cluster 240, `apex/meta_alloc.py`); fixed weights stay
+24. DONE (fails). Hour of day (241, `apex/hour_season.py`): late-US drift of 4 to 8 bp, under one round trip
+25. DONE (fails). Open interest against price (242, `apex/oi_div.py`): build 1.63, test 0.60, 2026 -1.25; 22-24 %/yr of cost
+26. DONE (fails). BTC leads alts (243, `apex/lead_lag.py`): real before cost, negative after
+27. DONE (fails). Liquidation-cascade fade (244, `apex/cascade_fade.py`): 2020-23 1.48 vs p95 0.45, 2026 0.00; the squeeze mirror loses everywhere
+28. DONE (fails). Crypto pairs (245, `apex/pairs_arb.py`): 2 of 55 pairs cointegrated on build, negative everywhere
+29. DONE (fails). Long on a Binance listing notice (246, `apex/listing_long.py`): the jump is over before the first full hour; 20 and 1 held events
+30. DONE (fails). alt/BTC trend (247) and BTC-residual trend (248) on bayes_band's chassis (`apex/trend_spread.py`): pass 2020-23, lose in 2026
+31. DONE (fails one check). Vol-managed bayes_band (249, `apex/vol_band.py`): Sharpe up in all three periods and the longest drawdown halved, but max drawdown on test -20.3 % vs -19.6 %, so not adopted
+32. DONE. Crash stress test of the five stacks (reports/stress_238.md): no kill or liquidation as held; flipped books trip the 8 % day kill in stack_max and stack_lab. Fixed: sleeves' net crypto and xyz capped at 0.10, stack_max margin target 0.70 with an hourly check, weekend fade sized so a 15 % move costs 4 % and held to the exit
+33. DONE. Audit fixes: estate records append-only, every rule held to its market, funding/FAILED/margin alerts, stale coins (TON) skipped, live gate fails closed, ccxt kept from signing its own referrer and builder-fee actions, a hermetic hl_status test, `apex.dashboard`, `apex.live.testnet_check` (one command for the owner's signed testnet order)
+34. OPEN. bayes_band in the hash-chained forward ledger (apex/fund/ledger.py needs a registry-change line and verifier support); ADL rank estimate in the margin check; Throne hft_wrapper test once the tape holds 8 weeks (from 2027-01); a maker version of 46/243 once fills can be modelled from the tape
+
 ## New this round
 
 ### TradingView work (HQ/03_TRADING/Backtests, Docs, Params_and_Algos), never read before
