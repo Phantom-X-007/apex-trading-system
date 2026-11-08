@@ -211,12 +211,15 @@ def cmd_live(cfg, args):
         sys.exit("refusing: set live.live: true in the config to trade real money")
     if os.environ.get("APEX_LIVE_CONFIRM") != "I_UNDERSTAND":
         sys.exit("refusing: export APEX_LIVE_CONFIRM=I_UNDERSTAND to trade real money")
+    if not cfg.get("live", {}).get("sandbox", True) and cfg.get("live", {}).get("broker") == "ccxt":
+        sys.exit("refusing: no mainnet order path is approved (sandbox: false); the owner's go-live gates decide that")
     gates = Path(_out(cfg, f"research_{cfg['symbol']}.json"))
-    if gates.exists() and not args.force:
-        res = json.loads(gates.read_text())
-        bad = [k for k, v in res.items() if cfg["alphas"].get(k, {}).get("enabled", True) and not v.get("go_live")]
-        if bad:
-            sys.exit(f"refusing: alphas failed validation gates: {bad} (disable them, or --force)")
+    if not gates.exists():                      # fail closed: no research record, no trading (--force no longer skips this)
+        sys.exit(f"refusing: {gates} is missing; run the research gates first")
+    res = json.loads(gates.read_text())
+    bad = [k for k, v in res.items() if cfg["alphas"].get(k, {}).get("enabled", True) and not v.get("go_live")]
+    if bad:
+        sys.exit(f"refusing: alphas failed validation gates: {bad} (disable them)")
     _live_runner(cfg, _make_broker(cfg)).run()
 
 

@@ -23,7 +23,7 @@ from .factors import BOOK_VAR_SR, RISK_UNIT
 from .hl_data import CARRY, ROOT
 from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, risk_parity, vol_target
 
-FIRM_TRIALS = 234                        # through cluster 237 (211 to 237: the owner's TradingView gold rules, Throne's LSTMs and their rebuilds, docs/ESTATE_LEDGER.md).Clusters 56 and 60 have not run, so they are not counted
+FIRM_TRIALS = 237                        # through cluster 244 (211 to 237: the owner's TradingView gold rules, Throne's LSTMs and their rebuilds; 241 hour_season, 243 lead_lag, 244 cascade_fade; docs/ESTATE_LEDGER.md). Clusters 56, 60 and 239 (a re-run of 46, stopped) have not run, so they are not counted; 240, 242 and 245 are added when they report
 PERP_TAKER_BP = 4.5
 SPOT_TAKER_BP = 7.0
 SPOT_SLIP_BP = 2.0

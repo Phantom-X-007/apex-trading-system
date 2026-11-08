@@ -264,10 +264,6 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
     return out
 
 
-if __name__ == "__main__":
-    print(json.dumps(run(), indent=1, default=str))
-
-
 LAB_WEIGHT = 1.0               # the lab blend's share of capital in stack_lab: each family a fifth of it, each coin an equal part of that
 LAB_STALE_H = 3.0
 
@@ -454,3 +450,6 @@ def score_chassis(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Tim
         out[f"chassis_{fam}"] = r
     return out
 
+
+if __name__ == "__main__":      # last, so every function run() calls is defined
+    print(json.dumps(run(), indent=1, default=str))

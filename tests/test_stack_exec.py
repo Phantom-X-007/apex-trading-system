@@ -537,6 +537,13 @@ def test_sleeves_moved_needs_a_real_change():
     assert s.sleeves_moved({}, {"ETH": 0.02}) and s.sleeves_moved({"ETH": 0.02}, {})
 
 
+def test_a_band_sized_entry_or_exit_is_a_move_at_the_stack_weight():
+    """bayes_band at 0.12 never wants more than about 0.012 of equity in a coin, so the drift alone would leave entries and exits to the schedule."""
+    assert s.sleeves_moved({}, {"BTC": -0.005}) and s.sleeves_moved({"BTC": -0.005}, {})
+    assert not s.sleeves_moved({}, {"BTC": 0.001})                   # under the executioner's band it would place no order anyway
+    assert not s.sleeves_moved({"BTC": -0.005}, {"BTC": -0.007})     # a resize still waits for the drift
+
+
 def test_a_sleeve_that_changes_its_mind_is_traded_within_the_hour(tmp_path):
     """The 4-hour sleeves must not wait for the carry book's 20-hour schedule."""
     u = Setup(tmp_path, mids={**MIDS, "xyz:SP500": 50.0})

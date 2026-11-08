@@ -333,8 +333,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             except (requests.RequestException, ValueError, KeyError) as e:      # no rates this hour: the legs stay, and the next look tries again
                 note = f"could not read funding for the emergency check: {type(e).__name__}"
     fade_due = not limits_only and base is not None and set(fade) - set(extra) != held
-    applied = hx._load(state / "last_run.json").get("extra_applied")
-    extra_due = (not limits_only and base is not None and extras is not None and applied is not None and sleeves_moved(applied, extra))
+    applied = hx._load(state / "last_run.json").get("extra_applied") or {}     # a runner that never saved one trades its sleeves now, not at the next schedule
+    extra_due = (not limits_only and base is not None and extras is not None and sleeves_moved(applied, extra))
     if not (force or trigger or fade_due or extra_due or (not limits_only and hx.due(state, now))):
         return {"status": "watched"}
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
@@ -377,6 +377,8 @@ def sleeves_moved(applied: Dict[str, float], want: Dict[str, float], drift: floa
     for c in set(applied) | set(want):
         a, w = applied.get(c, 0.0), want.get(c, 0.0)
         if abs(w - a) >= drift or (a and w and (a > 0) != (w > 0)):
+            return True
+        if bool(a) != bool(w) and abs(w - a) >= hx.BAND:     # an entry or exit big enough to be an order: at 0.12 a whole coin is under drift
             return True
     return False
 
