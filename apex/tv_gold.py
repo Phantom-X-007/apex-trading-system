@@ -402,3 +402,54 @@ def report_217(d: Optional[pd.DataFrame] = None, seed: int = 217) -> dict:
                      "gross_bp": round(float(t["gross"].mean()) * 1e4, 2) if len(t) else None, "sharpe_10bp": round(sh, 2),
                      "control_p95": round(float(np.percentile(ctrl, 95)), 2), "dev_pass": bool(sh >= PASS_SHARPE and sh > np.percentile(ctrl, 95))}
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------- cluster 219: SuperATR across many markets
+BREADTH_DEV = (pd.Timestamp("2024-01-01"), pd.Timestamp("2025-06-30 23:59"))
+BREADTH_HOLDOUT = (pd.Timestamp("2025-07-01"), pd.Timestamp("2025-12-31 23:59"))
+BREADTH_COST_BP = 9.0
+
+
+def crypto_hours(coins) -> Dict[str, pd.DataFrame]:
+    out = {}
+    for c in coins:
+        m = pd.read_parquet(f"data/m1/{c}.parquet")
+        m = m[(m.index >= BREADTH_DEV[0]) & (m.index <= BREADTH_HOLDOUT[1])]          # the locked 2026 minutes are never read
+        out[c] = m.resample("1h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+    return out
+
+
+def breadth(coins, open_holdout: bool = False, seed: int = 219, draws: int = 200) -> dict:
+    """Registered 2026-11-08 before any result: superatr_stop_1h unchanged on each coin, equal weight, each position 1/N of capital, 9 bp a round trip.
+    Pass: development Sharpe >= 0.75 and above the 95th percentile of a basket of random-entry controls. The holdout opens once for a pass."""
+    hrs = crypto_hours(coins)
+    n = len(hrs)
+    rng = np.random.default_rng(seed)
+
+    def book(trades_by_coin, s0, e0):
+        return sum(daily(t[~t["open"]], BREADTH_COST_BP, s0, e0) for t in trades_by_coin.values()) / n
+    real = {c: simulate_superatr(b, prm=SUPERATR_STOP) for c, b in hrs.items()}
+    out = {"coins": list(hrs), "per_coin_dev": {}}
+    s0, e0 = BREADTH_DEV
+    for c, t in real.items():
+        tt = t[(t["time"] >= s0) & (t["time"] <= e0) & ~t["open"]]
+        out["per_coin_dev"][c] = {"trades": int(len(tt)), "gross_bp": round(float(tt["gross"].mean()) * 1e4, 1) if len(tt) else None}
+    dev = book(real, s0, e0)
+    sigs = {c: superatr_signals(b) for c, b in hrs.items()}
+    ctrl = []
+    for _ in range(draws):
+        fake = {}
+        for c, b in hrs.items():
+            rate = float((sigs[c] != 0).mean())
+            fs = pd.Series(np.where(rng.random(len(b)) < rate, rng.choice([-1, 1], size=len(b)), 0), index=b.index)
+            fake[c] = simulate_superatr(b, fs, SUPERATR_STOP)
+        ctrl.append(sharpe(book(fake, s0, e0)))
+    out["dev"] = {"sharpe_9bp": round(sharpe(dev), 2), "total": round(float(dev.sum()), 4), "trades": int(sum(v["trades"] for v in out["per_coin_dev"].values())),
+                  "control_mean": round(float(np.mean(ctrl)), 2), "control_p95": round(float(np.percentile(ctrl, 95)), 2)}
+    out["dev_pass"] = bool(out["dev"]["sharpe_9bp"] >= PASS_SHARPE and out["dev"]["sharpe_9bp"] > out["dev"]["control_p95"])
+    if out["dev_pass"] and open_holdout:
+        h = book(real, *BREADTH_HOLDOUT)
+        out["holdout"] = {"sharpe_9bp": round(sharpe(h), 2), "total": round(float(h.sum()), 4)}
+    else:
+        out["holdout"] = "locked" if not out["dev_pass"] else "passed: open once with open_holdout=True"
+    return out

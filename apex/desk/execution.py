@@ -219,9 +219,32 @@ class Plan:
     skipped: Dict[str, str] = field(default_factory=dict)
 
 
+MAX_SLICES = 5
+SLICE_PAUSE_S = 12.0
+
+
+def slices(o: Order, slice_usd: Optional[float], max_slices: int = MAX_SLICES) -> List[Order]:
+    """Split one order into equal children no larger than slice_usd, as PLUG X INTA's TWAP engine does (services/svc-trade/src/algo/twap-engine.ts),
+    at most max_slices of them. Each child has its own order id, fixed by the parent's, so a retry of the cycle cannot double-send a slice."""
+    usd = o.qty * o.mid
+    if not slice_usd or slice_usd <= 0 or usd <= slice_usd:
+        return [o]
+    n = min(max_slices, int(math.ceil(usd / slice_usd)))
+    return [Order(o.coin, o.side, o.qty / n, o.reduce_only, o.mid, "0x" + hashlib.sha256(f"{o.cloid}|{k}".encode()).hexdigest()[:32]) for k in range(n)]
+
+
 class Executioner:
-    def __init__(self, venue: Venue, band: float = 0.002, min_notional: float = 10.0, max_order_frac: float = 0.5):
+    """slice_usd: orders larger than this go out as up to MAX_SLICES children, SLICE_PAUSE_S apart, each priced from a fresh mid. Off when None.
+    One sweep of the book is what bounds capacity today (apex/hl_capacity.py); slicing lets the book refill between children."""
+
+    def __init__(self, venue: Venue, band: float = 0.002, min_notional: float = 10.0, max_order_frac: float = 0.5,
+                 slice_usd: Optional[float] = None, pause: Optional[Callable[[float], None]] = None):
         self.venue, self.band, self.min_notional, self.max_order_frac = venue, band, min_notional, max_order_frac
+        self.slice_usd = slice_usd
+        if pause is None:
+            import time
+            pause = time.sleep
+        self.pause = pause
 
     def plan(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float], tradable: Set[str]) -> Plan:
         if not isinstance(d, RiskDecision) or not d.approved:
@@ -261,6 +284,17 @@ class Executioner:
 
     def execute(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float]) -> dict:
         plan = self.plan(d, equity, pos, mids, self.venue.tradable())
-        fills = [self.venue.submit(o) for o in plan.orders]
-        return {"orders": [asdict(o) for o in plan.orders], "fills": [asdict(f) for f in fills], "skipped": plan.skipped,
-                "failed": sum(not f.ok for f in fills)}
+        sent, fills = [], []
+        for parent in plan.orders:
+            kids = slices(parent, self.slice_usd)
+            for k, o in enumerate(kids):
+                if k:
+                    self.pause(SLICE_PAUSE_S)
+                    self.venue.refresh()
+                    fresh = self.venue.mids().get(o.coin)
+                    if fresh and math.isfinite(fresh) and fresh > 0:
+                        o = Order(o.coin, o.side, o.qty, o.reduce_only, fresh, o.cloid)
+                sent.append(o)
+                fills.append(self.venue.submit(o))
+        return {"orders": [asdict(o) for o in sent], "fills": [asdict(f) for f in fills], "skipped": plan.skipped,
+                "failed": sum(not f.ok for f in fills), "sliced": len(sent) - len(plan.orders)}

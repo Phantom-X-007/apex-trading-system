@@ -143,6 +143,20 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             bad.append(f"weekend_fade's cost check failed: {xyz['fade_cost_error']}")
         if xyz_age > BOOK_STALE_H:
             bad.append(f"builder market paper scoring is stale: {xyz_age:.0f} h old, so its forward record has a gap")
+    est = _json(Path(shadow).parent / "estate_shadow" / "summary.json")
+    if est:
+        ea = _age_h(est.get("ran"), now)
+        parts = [f"{k} {v.get('verdict', 'error')}, {v.get('closed', 0)} closed" for k, v in (est.get("rules") or {}).items()]
+        lines.append(f"Estate shadow (docs/ESTATE_LEDGER.md): last run {ea:.1f} h ago. " + "; ".join(parts))
+        for k, v in (est.get("rules") or {}).items():
+            if v.get("error"):
+                bad.append(f"estate shadow rule {k} failed, so its forward record has a gap: {v['error']}")
+            if v.get("missing"):
+                bad.append(f"estate shadow rule {k} is missing coins this hour: {','.join(v['missing'])}")
+        if est.get("gap"):
+            bad.append(f"estate shadow bars have a gap: {est['gap']}")
+        if ea is not None and ea > BOOK_STALE_H:
+            bad.append(f"estate shadow is stale: {ea:.0f} h old, and the venue serves only about 17 days of 5-minute bars")
     out_sum = _json(SHADOW / "outcomes" / "summary.json")
     if out_sum:
         oa = _age_h(out_sum.get("ran"), now)

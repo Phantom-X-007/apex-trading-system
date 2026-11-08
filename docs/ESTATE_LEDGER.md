@@ -6,6 +6,33 @@ Owner's ask: check every system and algorithm built on this PC at full depth, fi
 
 Earlier coverage, kept in docs/MASTER_PLAN.md section 1 and docs/THRONE_AUDIT.md, is not repeated here, only referenced.
 
+## Task list (owner, 2026-11-08: check everything at full depth, fix what is weak, combine pieces into new strategies, bring them into APEX live)
+
+Status: DONE, NEXT, OPEN. Worked top to bottom. Each test is registered before its result and counted in FIRM_TRIALS.
+
+**A. Find and read everything**
+1. DONE. Machine scan: 23,112 code files, 13,361 distinct, 66 hold strategy logic (scratchpad strategy_files.tsv), listed below
+2. DONE (exits in cluster 221). Throne's untested parts: `smart_exit_manager` (502 lines), `hft_wrapper` (782), `lstm_sub_strategies` (829), `optimizer/engine` (480)
+3. DONE (cluster 222 and below). Remaining Pine: UTQF (rest), KIO_SEER_ALPHA, DTFX-Fib-Zones, Scalper + DD limits, state_of_the_art and its optimizer, AI-Gold-sense (Pine), Enhanced_Trading_Strategy. Indicators only: Mxwll, Candle-patterns, DOM, Ghost-Tange, Lorentzian-ML
+4. DONE. Crypto bot versions: crypto-bot-binance `live_trading.py` (3,152 lines, its own variant), crypto-bot-NEW, -NEW1, -PYDANIC, "befor edit with default sizing": diff the logic that differs (continuation add-ons, thesis decay, sizing)
+5. DONE. ai-trading-robot `order_generator.py` (1,729), `signal_validator.py`, `momentum_indicators.py`
+6. DONE. Written plans: Docs/AI Trading Bot - Complete Project Context.md, THRONE_PHASE3_STRATEGY_DEPTH.md, ULTRADEX_MEETING_BRIEF.md, research & Plan (Alur Algoritma, Research robot trading PDFs), the n8n agent workflows
+7. DONE. Not trading: sovreign-ai, worldmonitor, orca, EPINZZ, AutoGPT, OpenAlgo
+
+**B. Fix and strengthen what is weak**
+8. DONE. SuperATR (211, 214, 219, 220), CSS (211), TTrades (215), Scalp Slayer (216), V2 (217), eight more entries screened (218), the LSTM line (212, 213)
+9. DONE (cluster 221, fails). Throne momentum, the closest of Throne's seven (gross +0.067 R, net -0.001 R): its own smart exit manager and partial exits, never tested
+10. OPEN. Any rule from tasks 2 to 5 with an entry that carries direction gets the same treatment: slower clock, a real stop, then breadth
+
+**C. Combine pieces into new strategies**
+11. DONE. SuperATR on many markets (219): passed development and holdout on 10 coins; on 21 fresh coins Sharpe 0.38, beats random, fails the bar
+12. DONE (cluster 223). superatr_breadth beside the funded books: correlation and the stacked return on shared dates, before any capital question
+13. DONE (slicing); ADL NOT AVAILABLE, see below. Execution pieces: PLUG X INTA's TWAP and participation slicer into `desk/execution.py`; its ADL and margin-tier model into the stack's margin check
+
+**D. Into APEX live**
+14. DONE. `apex/fund/estate_shadow.py` on both hourly jobs: superatr_stop_1h (PAXG perp) and superatr_breadth (10 perps), forward from 2026-11-09
+15. DONE. Show the estate shadow in `hl_status` and `hl_scoreboard`; alert on its faults; add its parts to `apex/registry.py`
+
 ## New this round
 
 ### TradingView work (HQ/03_TRADING/Backtests, Docs, Params_and_Algos), never read before
@@ -107,5 +134,54 @@ Pullback below the fast EMA in an uptrend, Parabolic SAR under the bar, MACD his
 | Owner's tuned run (slow averages, 5 stacked lots) | 672 | **+6.6 bp** | **1.08 / 0.75 / -0.56** | -24.9 | fails at 10 bp |
 
 The owner's tuning found something that roughly pays at 2 bp, about IC Markets' raw cost, but it was tuned on these same dates and that broker is off the venue list. At Hyperliquid's 10 bp it fails. Cluster 214's slower, stopped version is the one carried forward.
+
+### Clusters 219 and 220: SuperATR across many markets, a combination built from what held up
+
+Cluster 214's piece that beat its controls, run as one book. 10 coins (data/m1), equal weight, 9 bp. **Development 2024-01 to 2025-06: 1,459 trades, Sharpe 0.92 against a control 95th percentile of 0.31. Holdout 2025-07 to 12: Sharpe 1.06, +12.0 %.** Over both, +23.8 % a year at 25 % volatility, drawdown -12.6 %, correlation -0.07 with a trend book on the same coins and 0.01 with holding them. DSR at 216 trials 0.007 under the firm's spread, PSR 0.93.
+
+The check that matters: **21 fresh Hyperliquid coins never used (cluster 220), 2024 to 2025: Sharpe 0.38, 2024 1.18 and 2025 -0.33, 15 of 21 positive before cost, against a control 95th percentile of -0.08. Fails the 0.75 bar.** The effect beats random on new coins but is weaker than the first ten showed. superatr_breadth runs forward in the estate shadow from 2026-11-09 with that expectation, no capital.
+
+### Tasks 2 to 6 and 13, read in full
+
+**Throne HFT wrapper.** Needs tick VPIN and order-book imbalance at 5, 25 and 50 levels. APEX's own tape starts 2026-11-06, too short to test. The same signals failed as `depth_skew` (cluster 206) and in the positioning tests. It is scored once the recorder holds 8 weeks.
+
+**Throne LSTM sub-strategies (4).** They fire on LSTM scores beyond 0.30 to 0.80. `model_crypto`'s largest output over five weeks of October 2026 minutes is **0.103** (median 0.05), so **none of the four can ever trade on it.** Rescaled to fire, they would trade the same small signal clusters 212 and 213 measured.
+
+**Crypto bot versions.** One lineage, not separate strategies: crypto-bot (20 files), then crypto-bot-binance (adds a feature contract, a parity check and telemetry), then NEW1 (47), then NEW (62), the version Throne wraps. The parity check compares feature names and order, not timing, so it could not see the leak. **Defect: the contract says the model was trained on BTC futures only and allows BTCUSDT live, yet the multi-coin trader and screener run it on many coins.**
+
+**ai-trading-robot.** `signal_generator.py` holds three complete rules (momentum, reversion and breakout consensus, screened in cluster 218, all fail); its swing and scalping modes are empty. `order_generator.py` and `signal_validator.py` are plumbing with Kelly sizing; APEX's Risk Officer covers the gates, and APEX sizes by volatility because Kelly on an estimated edge over-bets.
+
+**Unified platform's `sovereign_signal_aggregator.py` (1,022 lines, not seen before).** Eleven weighted sources. **The top-weighted one, "Lead-Lag (Binance to MT5)", is broker stale-quote arbitrage, outside the house rules and the venue list.** The rest are signals tested one by one (order flow, microprice, BTC to ETH lead, LSTM, S/R and Fibonacci, technicals), and voting them together is cluster 32, which failed. Its one idea, weighting each source by its own hit rate, is in task 12's combination work.
+
+**Remaining Pine.** State-of-the-Art is an unfinished template: its long condition is `true`, and its long target sits below the entry. KIO_SEER_ALPHA rests on a Lorentzian kernel it switches off (`use_kernels = false`). DTFX is SMC structure, the family clusters 26 and 27 failed against random entries. The rest are indicators. **Cluster 222** screened the last two complete rules: UTQF fails (+2 to +4 bp, inside every control); **Scalper + DD clears on BTC (27 trades, +108 bp a trade at 24 h, t 2.62, control 76) and just misses on ETH (20, +122 bp, t 2.0, control 127)**: one market of three, so no rebuild. It is the one estate entry worth a wider test across many coins, as its own registered trial.
+
+**Written plans.** Throne Phase 3 and the AI-trading-bot task log describe code already covered. **UltraDEX brief:** a plan to make markets and arbitrage on a zero-fee DEX. Not on the venue list, no data here, so it is the owner's call. It matters because several verdicts above turn on cost: at a true 0 bp, the BTC to ETH lead (cluster 7) and the owner's tuned SuperATR at 5 minutes (+6.6 bp an entry) change sign. The brief's own red flags (whether zero fees last, real depth, an API) come first.
+
+**Execution pieces from PLUG X INTA.** Slicing is in `apex/desk/execution.py`: an order above `slice_usd` goes out as up to five children 12 seconds apart, each with a fixed id and a fresh mid; on for the testnet runner above $50k, off on paper. **Its ADL module is exchange-side policy that refuses to act without owner parameters and has no ranking model, so there is nothing to port.** APEX still needs Hyperliquid's own ADL ranking (profit times leverage): the carry book's winning shorts in a squeeze are the first positions it picks. Open risk item.
+
+### Cluster 223: the SuperATR basket beside the funded carry book (shared dates 2024 to 2025, all seen)
+
+| Basket | Correlation with binance_carry | carry alone | carry + 0.25 basket | carry + 0.5 basket |
+|---|---|---|---|---|
+| the 10 coins the rule passed on (219) | 0.06 | Sharpe 1.08, +10.9 % | **1.39**, +16.8 %, DD -14.1 % | 1.38, +22.8 % |
+| 21 fresh coins (220) | 0.08 | 1.08 | **1.08**, +13.3 %, DD -17.1 % | 0.93, +15.7 % |
+
+The benefit appears only with the coins the rule was found on. With fresh coins it adds return and drawdown but no Sharpe. So nothing joins the funded books on this; superatr_breadth's forward record from 2026-11-09 decides.
+
+### Cluster 221: Throne's own exit management (`python -m apex.throne_exits`, reports/throne_exits_221.json)
+
+The same entries as cluster 30 (the fixed-exit column matches it to the fourth decimal), managed by each strategy's profile from `throne/execution/smart_exit_manager.py`: breakeven, a trail at a share of the best move, a partial close, a time exit.
+
+| Strategy | Trades | Net R fixed (30) | Net R smart | Control smart |
+|---|---|---|---|---|
+| momentum | 6,788 | -0.001 | **-0.056** | -0.050 |
+| breakout_rr125 | 10,079 | -0.136 | -0.127 | -0.133 |
+| liquidity_sweep | 8,823 | -0.179 | -0.176 | -0.142 |
+| scalping | 24,702 | -0.130 | -0.140 | -0.153 |
+| trend_continuation | 7,325 | -0.201 | -0.222 | -0.224 |
+| sr_fibo | 17,239 | -0.316 | -0.304 | -0.277 |
+| mean_reversion | 59 | -0.496 | -0.481 | -0.256 |
+
+**None passes. Momentum, the closest, gets worse: its 8-bar time exit cuts the winners.** Under the smart exits every strategy sits by its random-direction control. Exits reshape losses; they cannot make edge an entry lacks. Throne's strategies keep running in the forward shadow (`apex/desk/shadow.py`) as before.
 
 (more results filled in as each test finishes)

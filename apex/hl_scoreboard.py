@@ -80,6 +80,10 @@ def table(shadow: Path = SHADOW) -> List[str]:
     cost = _json(Path(shadow) / "xyz_summary.json").get("weekend_fade_cost") or {}
     if cost.get("weekends_measured"):
         lines.append(f"\nweekend_fade at real slippage: {cost['return_real']:+.2%}, against {cost['return_assumed']:+.2%} as assumed, over {cost['weekends_measured']} measured weekends")
+    est = _json(Path(shadow).parent / "estate_shadow" / "summary.json")
+    for k, r in (est.get("rules") or {}).items():
+        lines.append(f"{k:16s} {'':>5s} {('%+.2f%%' % (100 * r['total_net'])) if r.get('total_net') is not None else 'not started':>9s} {'':>8s} {'':>10s}  {r.get('verdict', 'error'):11s} "
+                     f"estate shadow, cluster {r.get('cluster', '?')}, from {r.get('start', '?')}, {r.get('closed', 0)} closed trades")
     try:
         from .fund.ledger import board_lines
         lines += [""] + board_lines(shadow=shadow)

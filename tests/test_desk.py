@@ -411,3 +411,22 @@ def test_paper_status_coverage_sees_the_gap():
     ts = pd.to_datetime(["2026-11-02T05:01:00Z", "2026-11-02T06:01:00Z", "2026-11-04T03:12:00Z", "2026-11-04T03:40:00Z"])
     seen, expected, gap = m.coverage(ts, "2026-11-02T04:00:00+00:00", pd.Timestamp("2026-11-04T04:00:00Z"))
     assert expected == 48 and seen == 3 and gap == pytest.approx(45.18, abs=0.01)
+
+
+def test_a_large_order_goes_out_in_slices_with_fixed_ids_and_fresh_prices():
+    from apex.desk.execution import MAX_SLICES, Executioner, slices
+    big = Order("BTC", 1, 3.0, False, 100_000.0, "0xparent")              # $300k
+    kids = slices(big, 100_000.0)
+    assert len(kids) == 3 and sum(k.qty for k in kids) == pytest.approx(3.0) and len({k.cloid for k in kids}) == 3
+    assert [k.cloid for k in kids] == [k.cloid for k in slices(big, 100_000.0)]           # a retry sends the same ids
+    assert len(slices(big, 1_000.0)) == MAX_SLICES and slices(big, None) == [big] and slices(big, 1e9) == [big]
+    red = slices(Order("BTC", -1, 3.0, True, 100_000.0, "0xr"), 100_000.0)
+    assert all(k.reduce_only for k in red)
+    ex = FakeExchange()
+    v = HyperliquidTestnetVenue(exchange=ex, post=lambda *a, **k: type("R", (), {"raise_for_status": lambda s: None, "json": lambda s: {"BTC": "101000"}})())
+    waits = []
+    e = Executioner(v, slice_usd=100_000.0, pause=waits.append, max_order_frac=10.0)
+    d = RiskDecision(True, {"BTC": 3.0}, cycle_id="c1")
+    out = e.execute(d, 100_000.0, {}, {"BTC": 100_000.0})
+    assert out["sliced"] == 2 and len(ex.sent) == 3 and len(waits) == 2
+    assert ex.sent[0][4] == 100_000.0 and ex.sent[1][4] == 101_000.0                       # later slices priced from a fresh mid

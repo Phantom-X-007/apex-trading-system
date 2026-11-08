@@ -46,6 +46,7 @@ RESIZE_MOVE = 0.25
 HEDGE_GAP_ALERT = 0.01       # a share of equity left unhedged that gets written down as a fault
 CONFIRM_S = 20               # a limit that stays tripped until cleared by hand must not rest on one bad price
 MOVE_PREFIX = "HYPE moved"
+SLICE_USD = 50_000.0         # a real order above this goes out in slices; one sweep stays inside the cost assumption to about $250k (hl_capacity)
 MIDS_WAITS_S = (5.0, 15.0, 40.0)   # seconds between reads of the prices: about a minute in all, well inside the hour
 
 
@@ -224,7 +225,8 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     _save(state / "risk.json", st)
     if (state / "FLATTEN").exists():
         why = "operator flatten"
-    ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL, max_order_frac=max_order_frac)
+    ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL, max_order_frac=max_order_frac,
+                     slice_usd=SLICE_USD if venue.name != "paper" else None)          # paper fills at the mid, so slicing would only add time
     rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
 
     hedge_only = exited = False
