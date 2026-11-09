@@ -476,7 +476,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     hx._save(state / "risk.json", st)
     done = hx.did_its_job(rec) and not limits_only
     hx._save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0), "margin_use": round(use, 3) if use != float("inf") else None,
-                                       "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": len(fade), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
+                                       "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": sum(1 for w in fade.values() if abs(w * fit.get("fade", 1.0)) > 1e-9), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
                                        "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if done else last.get("last_traded"),
                                        "extra_applied": applied_extras(rec, want, applied) if done else last.get("extra_applied", {})})
