@@ -673,3 +673,26 @@ def test_a_skipped_sleeve_coin_is_not_recorded_as_applied_and_is_retried(tmp_pat
     u.mids["xyz:NOPE"] = 20.0
     r, _ = u.go(t0 + HOUR, extras=ex, limits=s.LIMITS_MAX)
     assert r["trigger"] == "sleeves" and u.qty()["xyz:NOPE"] * 20 / 10_000 == pytest.approx(0.05, rel=0.05)
+
+
+def test_stack_max_runs_eight_parts_and_keeps_the_fade_before_the_sleeves(tmp_path, monkeypatch):
+    (tmp_path / "last_run.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(s, "STATE_MAX", tmp_path)
+    seen = []
+    monkeypatch.setattr(s, "run", lambda **k: seen.append(k) or {})
+    s.hourly(maxed=True)
+    k = seen[0]
+    assert k["targets_path"] == s.TARGETS_N and k["extras"] is s._max_all_extras and k["cut_order"] == ("extra", "fade", "carry")
+    base = {"as_of": "2026-11-07", "binance_sleeve_perps": {"BTC": 0.2, "ETH": -0.2}, "hype_sleeve": {"spot_HYPE": 0.5, "perp_HYPE": -0.5}}
+    fade, extra = {"xyz:SP500": -0.3}, {"xyz:GOLD": 3.0}
+    _, k1 = s.fit_margin(base, fade, extra, {}, 0.5, order=s.MAX_CUT_ORDER)
+    _, k2 = s.fit_margin(base, fade, extra, {}, 0.5)
+    assert k1["fade"] >= k2["fade"] and k1["extra"] <= k2["extra"]
+
+
+def test_stack_max_extras_add_bayes_band(monkeypatch):
+    import apex.fund.estate_shadow as es
+    monkeypatch.setattr(s, "max_extras", lambda now: ({"BTC": 0.1}, ["m"]))
+    monkeypatch.setattr(es, "bayes_band_extras", lambda now, weight: ({"BTC": 0.01, "ETH": -0.01}, ["b"]))
+    w, notes = s._max_all_extras(pd.Timestamp("2026-11-09"))
+    assert w == {"BTC": 0.11, "ETH": -0.01} and notes == ["m", "b"]

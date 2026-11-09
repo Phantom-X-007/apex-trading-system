@@ -319,12 +319,14 @@ def held_margin_use(venue, spot, px: float, modes: Optional[Dict[str, dict]] = N
 
 
 def fit_margin(base: dict, fade: Dict[str, float], extra: Dict[str, float], modes: Optional[Dict[str, dict]] = None, cap: float = MARGIN_CAP,
-               start: Optional[Dict[str, float]] = None, fixed: tuple = (), hedge_held: Optional[float] = None) -> Tuple[dict, Dict[str, float]]:
+               start: Optional[Dict[str, float]] = None, fixed: tuple = (), hedge_held: Optional[float] = None,
+               order: Tuple[str, ...] = ("fade", "extra", "carry")) -> Tuple[dict, Dict[str, float]]:
     """Targets that fit within cap of what the book's HYPE can back, and the scale kept on each part. Cut in order of the evidence behind each part:
     the weekend fade first, then the added sleeves, then the carry. The hedge is never cut, as it is what backs the rest. Margin use rises with each
     scale, so each is found by bisection. With no hedge the book rests on cash, which this model does not cover, so nothing is cut.
     start: scales to begin from, which are only ever cut further. fixed: parts that may not be cut, such as a weekend fade already sized at entry.
-    hedge_held: the HYPE spot as a share of equity now, when it is less than the target's: the fit is measured on it, as buying back after a fall needs cash."""
+    hedge_held: the HYPE spot as a share of equity now, when it is less than the target's: the fit is measured on it, as buying back after a fall needs cash.
+    order: which part is cut first. stack_max cuts its added sleeves before the fade, which is already stress-sized to 4 % at a 15 % move."""
     k = {"fade": 1.0, "extra": 1.0, "carry": 1.0, **(start or {})}
 
     def build(kk):
@@ -335,7 +337,7 @@ def fit_margin(base: dict, fade: Dict[str, float], extra: Dict[str, float], mode
     t, use = build(k)
     if use <= cap or float(t["hype_sleeve"]["spot_HYPE"]) <= 0:
         return t, k
-    for part in ("fade", "extra", "carry"):
+    for part in order:
         if part in fixed:
             continue
         if build({**k, part: 0.0})[1] > cap:
@@ -389,12 +391,27 @@ def max_extras(now: pd.Timestamp, sleeves=SLEEVES_MAX, macro: Path = MACRO) -> T
     return out, notes
 
 
+MAX_CUT_ORDER = ("extra", "fade", "carry")     # stack_max: the stress-sized fade is kept, the added sleeves give way to it
+
+
+def _max_all_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    """stack_max's added sleeves: trend, ML and macro (cluster 138) plus the bayes_band trend book at STACK_BAND_WEIGHT (cluster 234), summed."""
+    from ..fund.estate_shadow import bayes_band_extras
+    a, na = max_extras(now)
+    b, nb = bayes_band_extras(now, weight=STACK_BAND_WEIGHT)
+    out = dict(a)
+    for c, w in b.items():
+        out[c] = out.get(c, 0.0) + w
+    return out, na + nb
+
+
 def build(state: Path, now: pd.Timestamp) -> Tuple[FundedPaperVenue, hx.PaperSpot]:
     return FundedPaperVenue(state, all_mids, hourly_rates, now), hx.PaperSpot(state)
 
 
 def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False, limits_only: bool = False, built=None, targets_path: Path = hx.TARGETS, loader: Callable = x.load,
-        extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None) -> dict:
+        extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None,
+        cut_order: Tuple[str, ...] = ("fade", "extra", "carry")) -> dict:
     """limits_only: act on a limit or a large move and leave trading alone, as in hl_core_exec. It runs before the hour's scoring, which can be slow.
     extras: a function of the hour giving added sleeves' weights and notes, for full_stack_max. Builder markets they hold are not weekend legs.
     margin_target: what fit_margin fits a traded book to; the hourly watch cuts the book back to it whenever the held book passes MARGIN_CAP.
@@ -456,9 +473,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                                 {c: w * fit["extra"] for c, w in extra.items()})
         if margin_hit or margin_use(targets, modes) > MARGIN_CAP + 1e-6:      # the cut is measured on the spot held now, not on the target's
             h = spot.holding() * px / max(hx._equity(venue, spot, px), 1e-9) if px else None
-            targets, fit = fit_margin(base, fade, extra, modes, min(margin_target, MARGIN_CAP - MARGIN_REFIT_ROOM), start=fit, fixed=("fade",), hedge_held=h)
+            targets, fit = fit_margin(base, fade, extra, modes, min(margin_target, MARGIN_CAP - MARGIN_REFIT_ROOM), start=fit, fixed=("fade",), hedge_held=h, order=cut_order)
     else:
-        targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else ())
+        targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order)
         if fade and not fade_fixed:                        # the entry size, held to the exit
             fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
     exits = sorted(held - set(fade)) if not limits_only else []         # weekend legs due out: closed even if the carry targets are stale
@@ -530,8 +547,9 @@ def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False
     if maxed:
         if not (STATE_MAX / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
             return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
-        r = run(state=STATE_MAX, targets_path=TARGETS_C, limits_only=limits_only, extras=max_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
-                net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP))
+        # carry and unlocks netted (full_stack_n's targets), the HYPE hedge, the fade, trend, ML, macro and bayes_band: eight parts (2026-11-09, owner)
+        r = run(state=STATE_MAX, targets_path=TARGETS_N, limits_only=limits_only, extras=_max_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
+                net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
     elif netted:
         r = run(state=STATE_N, targets_path=TARGETS_N, limits_only=limits_only)
     else:
