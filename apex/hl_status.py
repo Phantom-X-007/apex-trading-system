@@ -120,6 +120,10 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
         return [], []
     lines, bad = [], []
     run, risk = _json(t / "last_run.json"), _json(t / "risk.json")
+    if run.get("equity") is None:                       # last_run.json carries no equity; the journal's last line does
+        last = _jsonl(t / "journal.jsonl")[-1:]
+        if last and last[0].get("equity") is not None:
+            run = {**run, "equity": round(float(last[0]["equity"]), 2)}
     age = _age_h(st.get("ran"), now)
     slip = [float(f["slippage_bp"]) for f in fills if f.get("slippage_bp") is not None]
     fee = [float(f["fee_bp"]) for f in fills if f.get("fee_bp") is not None]
