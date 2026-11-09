@@ -227,7 +227,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             venue = _json(d / "paper_venue.json")                 # the paper account's own running total; last_run.json only copies it
             paid = venue.get("funding_paid", run.get("funding_paid", 0)) or 0
             held = any(float(q or 0) for q in (venue.get("qty") or {}).values()) or bool(run.get("fade_legs"))
-            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding paid {float(paid):+,.2f}, margin use {use if use is not None else 'n/a'}, "
+            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding {'received' if float(paid) < 0 else 'paid'} {abs(float(paid)):,.2f}, margin use {use if use is not None else 'n/a'}, "
                          f"isolated cash {run.get('isolated_cash', 0) or 0:.0%} of equity")
             if (use is None or not math.isfinite(float(use))) and held:
                 bad.append(f"the {mode} book holds legs but its margin use could not be measured (none or unbounded), so a margin shortfall would go unseen")

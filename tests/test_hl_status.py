@@ -232,9 +232,9 @@ def _stack(tmp_path, run, venue=None):
 
 def test_stack_funding_is_read_from_the_paper_account_and_unmeasured_margin_is_reported(tmp_path):
     lines, bad = _stack(tmp_path / "a", {"margin_use": 0.4, "funding_paid": 0.0}, {"qty": {"BTC": 0.1}, "funding_paid": -9.23})
-    assert any("funding paid -9.23" in x for x in lines) and not any("margin use could not" in x for x in bad)
+    assert any("funding received 9.23" in x for x in lines) and not any("margin use could not" in x for x in bad)
     lines, _ = _stack(tmp_path / "b", {"margin_use": 0.4, "funding_paid": -1.5})
-    assert any("funding paid -1.50" in x for x in lines)                       # no paper account file: last_run.json's copy
+    assert any("funding received 1.50" in x for x in lines)                       # no paper account file: last_run.json's copy
     _, bad = _stack(tmp_path / "c", {"margin_use": None}, {"qty": {"BTC": 0.1}})
     assert any("stack_lab book holds legs but its margin use could not be measured" in x for x in bad)
     _, bad = _stack(tmp_path / "d", {"margin_use": None}, {"qty": {}})
