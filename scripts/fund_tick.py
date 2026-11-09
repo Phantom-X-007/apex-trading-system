@@ -173,7 +173,7 @@ if __name__ == "__main__":
 
         def stack():
             from apex.live import stack_exec
-            return stack_exec.hourly()                                 # paper only: this module has no other venue
+            return stack_exec.hourly()                                 # paper; a testnet copy too only if APEX_STACK_TESTNET names it
         isolated("stack", stack)
 
         def stack_c():
@@ -188,12 +188,12 @@ if __name__ == "__main__":
 
         def stack_max():
             from apex.live import stack_exec
-            return stack_exec.hourly(maxed=True)                       # full_stack_max, paper only, as above
+            return stack_exec.hourly(maxed=True)                       # full_stack_max, as above
         isolated("stack_max", stack_max)
 
         def stack_lab():
             from apex.live import stack_exec
-            return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, paper only
+            return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, as above
         isolated("stack_lab", stack_lab)
 
         def ledger():

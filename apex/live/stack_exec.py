@@ -1,7 +1,8 @@
 """full_stack on paper: the three best books at full size at once, as orders. Rules are in docs/HL_EDGE.md section 11, cluster 69.
 
-There is no mainnet path and no testnet path here. This is a paper venue with real prices and real funding rates, to show the whole book can be run: the daily carry, the hedge, and the weekend trade going on and off at its hours.
+There is no mainnet path here. This is a paper venue with real prices and real funding rates, to show the whole book can be run: the daily carry, the hedge, and the weekend trade going on and off at its hours.
 The evidence for the book stays its scored record in state/fund/hl_shadow/full_stack_daily.parquet. These fills are simulated at a flat cost.
+For real fills, APEX_STACK_TESTNET=<runner> also runs that one runner on the Hyperliquid testnet, beside its paper book: apex/live/stack_testnet.py. Unset, nothing but paper runs.
 
 python -m apex.live.stack_exec
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -443,7 +445,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     held = builder - set(want)                              # weekend legs: builder positions no added sleeve holds
     fade_fixed = limits_only or fade_sized(state, now)
     if base is not None and not limits_only:
-        fade, why = fade_targets(state, now, venue.mids(), loader, builder)
+        fade, why = fade_targets(state, now, getattr(venue, "signal_mids", venue.mids)(), loader, builder)     # a testnet venue's own prices are not the signal's
         note = why or note
         if fade:
             try:
@@ -540,25 +542,44 @@ def _lab_extras(now: pd.Timestamp):
     return out, na + nb
 
 
-def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False) -> dict:
-    if lab:
-        r = run(state=STATE_LAB, targets_path=TARGETS_C, limits_only=limits_only, extras=_lab_extras, limits=LIMITS_MAX, net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP))
-        return {k: r.get(k) for k in ("status", "trigger", "failed", "equity", "hedge_gap", "reason")}
-    if maxed:
-        if not (STATE_MAX / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
-            return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
+def runner_args(name: str) -> dict:
+    """run's arguments for each runner, by the name of its state folder."""
+    if name == "stack_lab":
+        return dict(state=STATE_LAB, targets_path=TARGETS_C, extras=_lab_extras, limits=LIMITS_MAX, net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP))
+    if name == "stack_max":
         # carry and unlocks netted (full_stack_n's targets), the HYPE hedge, the fade, trend, ML, macro and bayes_band: eight parts (2026-11-09, owner)
-        r = run(state=STATE_MAX, targets_path=TARGETS_N, limits_only=limits_only, extras=_max_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
-                net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
-    elif netted:
-        r = run(state=STATE_N, targets_path=TARGETS_N, limits_only=limits_only)
-    else:
-        r = run(state=STATE_C, targets_path=TARGETS_C, limits_only=limits_only) if capped else run(limits_only=limits_only)
-    return {k: r.get(k) for k in ("status", "trigger", "failed", "equity", "hedge_gap", "reason")}
+        return dict(state=STATE_MAX, targets_path=TARGETS_N, extras=_max_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
+                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
+    if name == "stack_n":
+        return dict(state=STATE_N, targets_path=TARGETS_N)
+    if name == "stack_c":
+        return dict(state=STATE_C, targets_path=TARGETS_C)
+    return {}
+
+
+SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
+
+
+def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None) -> dict:
+    """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
+    from . import stack_testnet
+    name = "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
+    if maxed and not (STATE_MAX / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
+        return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
+    kw = runner_args(name)
+    r = run(limits_only=limits_only, **kw)
+    out = {k: r.get(k) for k in SUMMARY}
+    if stack_testnet.runner(os.environ if env is None else env) == name:
+        try:
+            t = stack_testnet.run_testnet(name, {"state": STATE, **kw}, run, limits_only=limits_only, env=os.environ if env is None else env)
+            out["testnet"] = {**{k: t.get(k) for k in SUMMARY if t.get(k) is not None}, **(t.get("testnet") or {})}
+        except Exception as e:                              # ccxt and requests raise many types; the paper result stands
+            out["testnet"] = {"status": "error", "reason": f"TESTNET COPY FAILED, paper only: {type(e).__name__}: {str(e)[:300]}"}
+    return out
 
 
 if __name__ == "__main__":
-    a = argparse.ArgumentParser(description="full_stack on a paper venue. It has no testnet or mainnet option.")
+    a = argparse.ArgumentParser(description="full_stack on a paper venue. No mainnet option; the testnet copy runs only from hourly() with APEX_STACK_TESTNET set.")
     a.add_argument("--force", action="store_true")
     r = run(force=a.parse_args().force)
     print(json.dumps({k: v for k, v in r.items() if k not in ("orders", "fills")}, indent=1, default=str))

@@ -1,0 +1,395 @@
+"""An opt-in Hyperliquid TESTNET copy of one stack runner, for real execution data. There is no mainnet path here.
+
+APEX_STACK_TESTNET=<runner> (one of RUNNERS, unset by default) runs that one runner a second time each hour on the testnet, in
+state/hl_core_exec/<runner>/testnet. Its paper book runs on as before, so its record has no gap, and every other runner stays on paper.
+Keys come only from HL_TESTNET_ADDRESS (the testnet account) and HL_TESTNET_KEY (a testnet API wallet). The scheduled task has neither
+unless the owner sets them, and without them the copy does not start.
+
+Guards:
+  - The exchange is built by testnet_check.make_exchange: ccxt sandbox mode, every API URL the testnet's, and nothing but an order or a
+    cancel by client id can be signed and sent. Each order checks the URL and sandbox mode again just before it goes.
+  - Start is refused when the account holds a position, spot HYPE or an open order this runner did not make. owned.json keeps its client
+    order ids and what the account held after its last cycle; the account's fills under those ids since then explain any change.
+  - A refusal on the account or the URL is written to REFUSED and holds the testnet copy until the owner reads it and deletes the file.
+    Nothing is retried blindly, and the paper book goes on.
+  - Markets the testnet does not list (its meta, read at start), builder (xyz:) markets among them, stay on a paper venue in
+    testnet/shadow at mainnet prices. Their P&L counts in the book's equity, so its limits see the whole book, but they are reported apart.
+
+Real fills (price, size, fee, slippage against the mid at the decision) go to state/hl_core_exec/<runner>/testnet_fills.jsonl.
+
+Two ways to run it. With the three variables set for the scheduled tick, stack_exec.hourly() runs the copy after the paper pass. Or, keeping
+the key out of every stored environment, set them in one PowerShell window and leave it open:
+    python -m apex.live.stack_testnet --loop      one pass now, then one each hour
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
+
+import pandas as pd
+import requests
+
+from ..desk.execution import HL_TESTNET_API, MAX_SLIPPAGE, Fill, HyperliquidTestnetVenue, Order, Venue
+from . import hl_core_exec as hx
+from . import testnet_check as tc
+
+ENV = "APEX_STACK_TESTNET"
+RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab")
+SUB = "testnet"
+FILLS = "testnet_fills.jsonl"
+SHADOW_FILLS = "shadow_fills.jsonl"
+OWNED = "owned.json"
+REFUSED = "REFUSED"
+STATUS = "testnet_status.json"
+MAX_CLOIDS = 20_000
+
+
+class Refused(RuntimeError):
+    """The exchange or the account is not what this runner left. Held until the owner deletes REFUSED."""
+
+
+def runner(env: Mapping[str, str] = os.environ) -> Optional[str]:
+    """The one runner switched to the testnet, or None. An unknown name switches nothing on."""
+    name = (env.get(ENV) or "").strip()
+    return name if name in RUNNERS else None
+
+
+def market_symbol(ex, coin: str) -> str:
+    """ccxt's symbol for a perp, builder markets included (xyz:AAA is XYZ-AAA/USDC:USDC)."""
+    f = getattr(ex, "coin_to_market_id", None)
+    if f is not None:
+        try:
+            return f(coin)
+        except Exception:                                 # ccxt raises many types; the plain form is then tried
+            pass
+    return f"{coin}/USDC:USDC"
+
+
+def _info(post: Callable, body: dict):
+    r = post(HL_TESTNET_API + "/info", json=body, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def testnet_markets(post: Callable = requests.post) -> Set[str]:
+    """Perp markets the testnet lists now, main venue and builder dex. No main meta, no start; no builder meta, every builder leg on paper."""
+    out = {u["name"] for u in _info(post, {"type": "meta"})["universe"] if not u.get("isDelisted")}
+    try:
+        out |= {u["name"] for u in _info(post, {"type": "meta", "dex": "xyz"})["universe"] if not u.get("isDelisted")}
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        pass
+    return out
+
+
+def _append(path: Path, rec: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, default=str) + "\n")
+
+
+def _fill_line(runner_name: str, kind: str, coin: str, side: int, qty: float, mid: float, cloid: str, reduce_only: bool, ok: bool,
+               filled: Optional[float], avg: Optional[float], fee: Optional[float], oid=None, error: str = "") -> dict:
+    slip = round((float(avg) / float(mid) - 1) * 1e4 * side, 3) if ok and avg and mid else None
+    notional = float(filled) * float(avg) if filled and avg else None
+    return {"t": pd.Timestamp.now(tz="UTC").isoformat(), "runner": runner_name, "kind": kind, "coin": coin, "side": side, "qty": qty,
+            "filled": filled, "avg_px": avg, "mid": mid, "slippage_bp": slip, "fee": fee,
+            "fee_bp": round(float(fee) / notional * 1e4, 3) if fee is not None and notional else None,
+            "cloid": cloid, "oid": oid, "reduce_only": reduce_only, "ok": ok, "error": error}
+
+
+class StackTestnetVenue(Venue):
+    """Testnet perps for the markets the testnet lists, a paper shadow book for the rest. Decisions on a real leg use the testnet's own mid."""
+    name = "hyperliquid-testnet"
+
+    def __init__(self, real: HyperliquidTestnetVenue, shadow, listed: Set[str], state: Path, fills: Path, runner_name: str,
+                 address: str, post: Callable = requests.post):
+        self.real, self.ex, self.shadow = real, real.ex, shadow
+        self.listed = {c for c in listed if market_symbol(self.ex, c) in self.ex.markets}
+        self._coin = {market_symbol(self.ex, c): c for c in self.listed}
+        self.state, self.fills_path, self.runner, self.address, self._post = Path(state), Path(fills), runner_name, address, post
+        self.rates_fn, self.s = shadow.rates_fn, shadow.s          # funding paid is the shadow's; the testnet charges its own
+        self._m: Optional[Dict[str, float]] = None
+
+    def guard(self) -> None:
+        self.real._require_testnet()
+        tc.require_testnet(self.ex)
+
+    def real_coin(self, c: str) -> bool:
+        """A leg the shadow already holds stays there until closed, so one market is never split between two books."""
+        return c in self.listed and not self.shadow.s["qty"].get(c)
+
+    def _testnet_mids(self) -> Dict[str, float]:
+        out = self.real.mids()
+        if any(c.startswith("xyz:") for c in self.listed):
+            try:
+                out.update({k: float(v) for k, v in _info(self._post, {"type": "allMids", "dex": "xyz"}).items() if k.startswith("xyz:")})
+            except (requests.RequestException, ValueError, AttributeError):
+                pass
+        return out
+
+    def signal_mids(self) -> Dict[str, float]:
+        """Mainnet prices, for signals such as the weekend fade, which the testnet's own prices would not give."""
+        return self.shadow.mids()
+
+    def mids(self) -> Dict[str, float]:
+        if self._m is None:
+            t = self._testnet_mids()
+            m = {c: p for c, p in self.shadow.mids().items() if not self.real_coin(c)}
+            m.update({c: p for c, p in t.items() if self.real_coin(c)})      # a real leg with no testnet price has no price
+            self._m = m
+        return self._m
+
+    def tradable(self) -> Set[str]:
+        return set(self.mids())
+
+    def refresh(self) -> None:
+        self._m = None
+        self.shadow.refresh()
+
+    def real_account(self) -> Tuple[float, Dict[str, float]]:
+        """Perp equity and positions, read from the testnet's clearinghouse for the main venue and, when it lists any, the builder dex."""
+        self.guard()
+        eq, pos = 0.0, {}
+        for dex in [""] + (["xyz"] if any(c.startswith("xyz:") for c in self.listed) else []):
+            j = _info(self._post, {"type": "clearinghouseState", "user": self.address, **({"dex": dex} if dex else {})})
+            eq += float(j["marginSummary"]["accountValue"])
+            for a in j.get("assetPositions") or []:
+                p = a.get("position") or {}
+                q = float(p.get("szi") or 0.0)
+                if q:
+                    pos[p["coin"]] = pos.get(p["coin"], 0.0) + q
+        return eq, pos
+
+    def account(self):
+        eq, pos = self.real_account()
+        sh_eq, sh_pos = self.shadow.account()                      # the shadow starts at 0, so its equity is its P&L
+        out = dict(sh_pos)
+        for c, q in pos.items():
+            out[c] = out.get(c, 0.0) + q
+        return eq + sh_eq, out
+
+    def own(self, cloid: str) -> None:
+        """Written before the order goes, so a crash after it still explains the position at the next start."""
+        p = self.state / OWNED
+        o = hx._load(p)
+        o["cloids"] = (o.get("cloids") or [])[-MAX_CLOIDS:] + [cloid.lower()]
+        hx._save(p, o)
+
+    def user_fills(self, since_ms: int) -> list:
+        return _info(self._post, {"type": "userFillsByTime", "user": self.address, "startTime": int(since_ms)}) or []
+
+    def _fee(self, oid, since_ms: int) -> Optional[float]:
+        """The fee the testnet charged on one order, from its fills. None when they cannot be read."""
+        try:
+            got = [f for f in self.user_fills(since_ms) if str(f.get("oid")) == str(oid)]
+        except (requests.RequestException, ValueError, AttributeError):
+            return None
+        return sum(float(f.get("fee") or 0.0) for f in got) if got else None
+
+    def submit(self, o: Order) -> Fill:
+        if not self.real_coin(o.coin):
+            f = self.shadow.submit(o)
+            _append(self.state / SHADOW_FILLS, {**_fill_line(self.runner, "shadow", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok,
+                                                             f.filled_qty, f.avg_px, None, error=f.error), "venue": "paper shadow"})
+            return f
+        self.guard()                                               # outside the try: a failed check stops the cycle, and nothing is sent
+        sym, t0 = market_symbol(self.ex, o.coin), int(time.time() * 1000) - 5_000
+        oid, fee = None, None
+        try:
+            amount = float(self.ex.amount_to_precision(sym, o.qty))
+            if amount <= 0:
+                f = Fill(o.coin, False, error="quantity rounds to zero")
+            else:
+                price = float(self.ex.price_to_precision(sym, o.mid))
+                self.own(o.cloid)
+                self.guard()
+                r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
+                                         {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
+                f = Fill(o.coin, True, r.get("filled"), r.get("average"))
+                oid = r.get("id")
+                fee = (r.get("fee") or {}).get("cost")
+                if fee is None and oid:
+                    fee = self._fee(oid, t0)
+        except Exception as e:                                     # ccxt raises many types; none may stop the other orders
+            f = Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+        _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
+                                            None if fee is None else float(fee), oid, f.error))
+        return f
+
+
+class RecordedSpot(hx.TestnetSpot):
+    """hl_core's testnet spot leg, with its client ids owned and its fills recorded like the perps'."""
+
+    def __init__(self, venue: StackTestnetVenue):
+        super().__init__(venue.real)
+        self.stack = venue
+
+    def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
+        self.stack.guard()
+        oid = fee = r = None
+        err = ""
+        try:
+            amount = float(self.ex.amount_to_precision(hx.SPOT_SYMBOL, qty))
+            if amount <= 0:
+                err = "quantity rounds to zero"
+            else:
+                self.stack.own(cloid)
+                self.stack.guard()
+                r = self.ex.create_order(hx.SPOT_SYMBOL, "market", "buy" if side > 0 else "sell", amount, float(self.ex.price_to_precision(hx.SPOT_SYMBOL, px)),
+                                         {"clientOrderId": cloid, "slippage": MAX_SLIPPAGE})
+                oid, fee = r.get("id"), (r.get("fee") or {}).get("cost")
+        except Exception as e:                                     # a failed spot order must not stop the cycle's checks
+            err = f"{type(e).__name__}: {str(e)[:200]}"
+        ok = not err
+        _append(self.stack.fills_path, _fill_line(self.stack.runner, "spot", hx.HEDGE_COIN, side, qty, px, cloid, False, ok,
+                                                  (r or {}).get("filled"), (r or {}).get("average"), None if fee is None else float(fee), oid, err))
+        return ok, err
+
+
+def _spot_coin(coin: str) -> bool:
+    return coin.startswith("@") or "/" in coin
+
+
+def _mismatch(held: Dict[str, float], exp: Dict[str, float], spot: float, exp_spot: float) -> List[str]:
+    out = []
+    for c in sorted(set(held) | set(exp)):
+        h, e = float(held.get(c, 0.0)), float(exp.get(c, 0.0))
+        if abs(h - e) > 1e-9 + 1e-6 * max(abs(h), abs(e)):
+            out.append(f"{c} held {h:g}, this runner left {e:g}")
+    if abs(spot - exp_spot) > 1e-6 + 1e-4 * max(abs(spot), abs(exp_spot)):     # spot fees are taken in the coin bought
+        out.append(f"spot {hx.HEDGE_COIN} held {spot:g}, this runner left {exp_spot:g}")
+    return out
+
+
+def check_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
+    """Refuses start unless every position, the spot HYPE and the open orders are this runner's own. See the module's notes."""
+    o = hx._load(Path(state) / OWNED)
+    _, held = venue.real_account()
+    spot_held = spot.holding() if isinstance(spot, RecordedSpot) else 0.0
+    exp = {c: float(q) for c, q in (o.get("perp") or {}).items()}
+    exp_spot = float(o.get("spot") or 0.0)
+    bad = _mismatch(held, exp, spot_held, exp_spot)
+    if bad and o.get("cloids"):                                    # orders after the last snapshot, as when a cycle stopped part way
+        ours = set(o["cloids"])
+        for f in venue.user_fills(int(o.get("at_ms") or 0)):
+            if str(f.get("cloid") or "").lower() not in ours:
+                continue
+            sz = float(f["sz"]) * (1 if f.get("side") == "B" else -1)
+            if _spot_coin(str(f.get("coin"))):
+                fee_in_coin = f.get("side") == "B" and str(f.get("feeToken") or "USDC") != "USDC"
+                exp_spot += sz - (float(f.get("fee") or 0.0) if fee_in_coin else 0.0)
+            else:
+                exp[f["coin"]] = exp.get(f["coin"], 0.0) + sz
+        bad = _mismatch(held, exp, spot_held, exp_spot)
+    if bad:
+        raise Refused("the testnet account holds what this runner did not open: " + "; ".join(bad))
+    left = venue.ex.fetch_open_orders()
+    if left:
+        raise Refused(f"the testnet account has {len(left)} open order(s), and this runner sends only orders that fill or cancel at once")
+
+
+def save_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
+    """What the account holds after this runner's cycle, all of it its own, as checked at the start."""
+    p = Path(state) / OWNED
+    o = hx._load(p)
+    at = int(time.time() * 1000)
+    o.update({"perp": venue.real_account()[1], "spot": spot.holding() if isinstance(spot, RecordedSpot) else 0.0, "at_ms": at,
+              "at": pd.Timestamp(at, unit="ms").isoformat()})
+    hx._save(p, o)
+
+
+def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[str, str] = os.environ, post: Callable = requests.post,
+               exchange=None, mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None):
+    """(venue, spot). Raises Refused on the URL or the account, which holds the copy; RuntimeError on anything else, which does not."""
+    from . import stack_exec as se
+    state = Path(state)
+    if (state / REFUSED).exists():
+        raise Refused("held since an earlier refusal: " + (state / REFUSED).read_text(encoding="utf-8").strip()[:300])
+    addr, key = env.get("HL_TESTNET_ADDRESS", "").strip(), env.get("HL_TESTNET_KEY", "").strip()
+    if not addr or not key:
+        raise RuntimeError("HL_TESTNET_ADDRESS and HL_TESTNET_KEY are not set in this process")
+    ex = exchange if exchange is not None else tc.make_exchange(addr, key)
+    try:
+        tc.require_testnet(ex)
+    except RuntimeError as e:
+        raise Refused(str(e)) from e
+    del key
+    real = HyperliquidTestnetVenue(exchange=ex, post=post)            # checks the URL again, refuses a unified account, loads markets
+    listed = testnet_markets(post)
+    shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
+    venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post)
+    spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets else hx.PaperSpot(state / "shadow")
+    check_owned(venue, spot, state)
+    return venue, spot
+
+
+def _status(state: Path, d: dict) -> dict:
+    hx._save(Path(state) / STATUS, d)
+    return d
+
+
+def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool = False, now: Optional[pd.Timestamp] = None,
+                env: Mapping[str, str] = os.environ, post: Callable = requests.post, exchange=None,
+                mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None) -> dict:
+    """The runner's testnet copy for this hour. On any refusal or failure to start it sends nothing, says so loudly, and the paper book stands."""
+    state = Path(kw.get("state") or "state/hl_core_exec/stack") / SUB
+    state.mkdir(parents=True, exist_ok=True)
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    try:
+        venue, spot = open_venue(runner_name, state, now, env, post, exchange, mids_fn, rates_fn)
+    except Refused as e:
+        if not (state / REFUSED).exists():
+            (state / REFUSED).write_text(f"{now.isoformat()} {e}\n", encoding="utf-8")
+        return _status(state, {"ran": now.isoformat(), "status": "refused", "reason": f"TESTNET REFUSED, paper only: {e}. Delete {state / REFUSED} once understood"})
+    except Exception as e:                                         # ccxt, requests and a missing key raise many types
+        return _status(state, {"ran": now.isoformat(), "status": "fallback_paper", "reason": f"TESTNET NOT STARTED, paper only: {type(e).__name__}: {str(e)[:300]}"})
+    rec = run_fn(**{**kw, "state": state}, now=now, limits_only=limits_only, built=(venue, spot))
+    st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow"}
+    try:
+        save_owned(venue, spot, state)
+        _, pos = venue.account()
+        st.update(real_legs=sorted(c for c in pos if venue.real_coin(c)), shadow_legs=sorted(c for c in pos if not venue.real_coin(c)))
+    except Exception as e:                                         # the next start reconciles from the fills under its own ids
+        st.update(status="unsnapshotted", reason=f"could not save what the account holds: {type(e).__name__}: {str(e)[:200]}")
+    _status(state, st)
+    return {**rec, "testnet": st}
+
+
+def one_pass(env: Mapping[str, str] = os.environ) -> dict:
+    """The testnet copy of the runner APEX_STACK_TESTNET names, for this hour: its schedule, its fade and its limits, as in hourly()."""
+    from . import stack_exec as se
+    name = runner(env)
+    if name is None:
+        return {"status": "off", "reason": f"{ENV} names no runner; one of {', '.join(RUNNERS)}"}
+    return run_testnet(name, {"state": se.STATE, **se.runner_args(name)}, se.run, env=env)
+
+
+LOOP_MINUTE = 20             # after fund_tick's paper pass has begun, so the hour's targets are fresh
+
+
+def main(argv=None) -> int:
+    """For a window the owner keeps open: the key lives only in that process, and the scheduled task never sees it."""
+    import argparse
+    a = argparse.ArgumentParser(description="The testnet copy of one stack runner (APEX_STACK_TESTNET). Testnet only; there is no mainnet option.")
+    a.add_argument("--loop", action="store_true", help=f"one pass now, then one each hour at HH:{LOOP_MINUTE:02d}")
+    loop = a.parse_args(argv).loop
+    while True:
+        try:
+            r = one_pass()
+            print(pd.Timestamp.now(tz="UTC").isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "testnet")}, default=str), flush=True)
+        except Exception as e:                                     # one bad hour must not end the loop; hl_status reports a stale copy
+            print(pd.Timestamp.now(tz="UTC").isoformat(), f"pass failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
+            if not loop:
+                return 1
+        if not loop:
+            return 0 if r.get("status") not in ("off", "refused", "fallback_paper") else 1
+        now = pd.Timestamp.now(tz="UTC")
+        at = now.floor("h") + pd.Timedelta(minutes=LOOP_MINUTE)
+        time.sleep(max(((at if at > now else at + pd.Timedelta(hours=1)) - now).total_seconds(), 1.0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

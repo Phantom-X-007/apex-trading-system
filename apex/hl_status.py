@@ -97,6 +97,51 @@ def untaped_targets(shadow: Path, tape: Path, now: pd.Timestamp) -> List[str]:
     return sorted((set(t.get("binance_sleeve_perps", {})) | {"HYPE", HYPE_SPOT}) - seen)
 
 
+def _jsonl(p: Path) -> List[dict]:
+    out = []
+    try:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
+    """A stack runner's testnet copy (apex/live/stack_testnet.py), if it has ever been switched on: its state, and its real fills' cost against paper's."""
+    from .desk.execution import SLIP_BP, TAKER_BP
+    t = Path(d) / "testnet"
+    st = _json(t / "testnet_status.json")
+    fills = [f for f in _jsonl(Path(d) / "testnet_fills.jsonl") if f.get("ok")]
+    if not st and not fills:
+        return [], []
+    lines, bad = [], []
+    run, risk = _json(t / "last_run.json"), _json(t / "risk.json")
+    age = _age_h(st.get("ran"), now)
+    slip = [float(f["slippage_bp"]) for f in fills if f.get("slippage_bp") is not None]
+    fee = [float(f["fee_bp"]) for f in fills if f.get("fee_bp") is not None]
+    cost = (f"average slippage {sum(slip) / len(slip):+.1f} bp over {len(slip)} real fills against {SLIP_BP:.1f} bp assumed on paper"
+            + (f", fees {sum(fee) / len(fee):.1f} bp against {TAKER_BP:.1f}" if fee else "")) if slip else "no real fills yet"
+    lines.append(f"Runner {mode} TESTNET: {st.get('status', '?')} {'' if age is None else f'{age:.1f} h ago'}, latest cycle {run.get('status')}, "
+                 f"equity {run.get('equity', 'n/a')}; {cost}")
+    if st.get("real_legs") is not None:
+        lines.append(f"  testnet legs {','.join(st['real_legs']) or 'none'}; paper shadow legs (no testnet market) {','.join(st.get('shadow_legs') or []) or 'none'}; spot {st.get('spot')}")
+    if st.get("status") in ("refused", "fallback_paper", "unsnapshotted"):
+        bad.append(f"{mode} testnet copy: {st.get('reason')}")
+    if age is not None and age > WATCH_STALE_H:
+        bad.append(f"{mode} testnet copy has not run for {age:.0f} h, so its limits are not being checked")
+    if run.get("failed"):
+        bad.append(f"{mode} testnet copy's latest cycle had {run['failed']} failed orders")
+    if run.get("status") == "error":
+        bad.append(f"{mode} testnet copy's latest cycle stopped part way: read {t / 'journal.jsonl'}")
+    if risk.get("tripped"):
+        bad.append(f"{mode} testnet copy is flat after a limit: {risk['tripped']}")
+    return lines, bad
+
+
 def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None, ledger: Path = LEDGER) -> Tuple[List[str], List[str]]:
     """(lines to print, problems)"""
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
@@ -253,6 +298,10 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         gap = run.get("hedge_gap")
         if gap is not None and abs(float(gap)) >= HEDGE_GAP_ALERT and not risk.get("tripped"):
             bad.append(f"{mode} hedge gap {float(gap):+.2%} of equity")
+        if mode.startswith("stack"):
+            l, b = testnet_lines(mode, d, now)
+            lines += l
+            bad += b
     newest, size, hours = None, 0, set()
     if Path(tape).exists():
         for f in Path(tape).rglob("*.csv.gz"):

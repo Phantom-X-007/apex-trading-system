@@ -78,12 +78,12 @@ def stack_lab_limits():
 
 def stack_lab():
     from apex.live import stack_exec
-    return stack_exec.hourly(lab=True)               # paper only: full_stack_c plus the strategy lab's five rules
+    return stack_exec.hourly(lab=True)               # paper (testnet copy only if APEX_STACK_TESTNET names it): full_stack_c plus the strategy lab's five rules
 
 
 def stack_max():
     from apex.live import stack_exec
-    return stack_exec.hourly(maxed=True)            # paper only. The macro sleeve is scored by fund_tick, so on a server without it that sleeve adds nothing
+    return stack_exec.hourly(maxed=True)            # paper, as above. The macro sleeve is scored by fund_tick, so on a server without it that sleeve adds nothing
 
 
 def hl_books():

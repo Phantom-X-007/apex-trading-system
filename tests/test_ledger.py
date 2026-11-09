@@ -1,6 +1,7 @@
 """The forward ledger: the accounting, the chain, the outside time-stamps, and that a rewritten history fails however carefully it is redone."""
 import ast
 import json
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -282,7 +283,8 @@ def test_bitcoin_proofs_replace_promises_and_are_checked_against_the_block(world
     _, _, _, outside = world
     outside.confirmed = True
     hashes = dict(enumerate(lv.replay(folder)["hashes"]))
-    assert L.upgrade(folder, hashes, lv.ts("2026-11-09T00:00:00Z"), outside) == 16
+    later = max(lv.ts("2026-11-09T00:00:00Z"), time.time() + L.UPGRADE_AFTER_H * 3600 + 60)     # the files were written now, so "old enough" is measured from now
+    assert L.upgrade(folder, hashes, later, outside) == 16
     seen = {}
 
     def block(height, msg, get):

@@ -20,7 +20,9 @@ REAL_RATES = s.usdc_rates
 
 @pytest.fixture(autouse=True)
 def _no_venue_meta(monkeypatch):
-    """The runner reads margin modes and USDC rates from the venue. Tests must not reach it."""
+    """The runner reads margin modes and USDC rates from the venue. Tests must not reach it, nor a testnet switch set on this machine."""
+    for k in ("APEX_STACK_TESTNET", "HL_TESTNET_ADDRESS", "HL_TESTNET_KEY"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(s, "margin_modes", lambda *a, **k: {})
     monkeypatch.setattr(s, "usdc_rates", lambda *a, **k: {"supply": 0.03, "borrow": 0.05})
 
@@ -231,9 +233,11 @@ def test_a_limit_pass_never_trades_on_schedule(tmp_path):
     assert u.go(pd.Timestamp("2026-11-08 12:00"), limits_only=True)[0]["status"] == "watched"            # the day's trade is due, and this pass leaves it
 
 
-def test_there_is_no_way_to_anything_but_paper():
+def test_stack_exec_holds_no_signing_code_and_the_testnet_lives_apart():
     src = Path("apex/live/stack_exec.py").read_text(encoding="utf-8")
-    assert "HyperliquidTestnetVenue" not in src and "HL_TESTNET" not in src and "testnet: bool" not in src
+    assert "HyperliquidTestnetVenue" not in src and "HL_TESTNET" not in src and "testnet: bool" not in src and "create_order" not in src
+    t = Path("apex/live/stack_testnet.py").read_text(encoding="utf-8")
+    assert "api.hyperliquid.xyz" not in t and "HL_MAINNET" not in t and "set_sandbox_mode(False)" not in t     # mainnet prices come only through stack_exec's readers
 
 
 def test_margin_use_counts_every_leg_against_what_the_hype_can_back():
@@ -696,3 +700,198 @@ def test_stack_max_extras_add_bayes_band(monkeypatch):
     monkeypatch.setattr(es, "bayes_band_extras", lambda now, weight: ({"BTC": 0.01, "ETH": -0.01}, ["b"]))
     w, notes = s._max_all_extras(pd.Timestamp("2026-11-09"))
     assert w == {"BTC": 0.11, "ETH": -0.01} and notes == ["m", "b"]
+
+
+# The testnet copy (apex/live/stack_testnet.py), against a stand-in exchange and info endpoint: nothing here reaches a network.
+import requests
+
+from apex.desk.execution import Order
+from apex.live import stack_testnet as tn
+
+TESTNET = "https://api.hyperliquid-testnet.xyz"
+TN_MIDS = {"HYPE": 51.0, "BTC": 120.0, "ETH": 11.0}           # the testnet's own prices, unlike the mainnet's
+KEYS = {"HL_TESTNET_ADDRESS": "0xabc", "HL_TESTNET_KEY": "0x" + "1" * 64, "APEX_STACK_TESTNET": "stack_c"}
+SAT = pd.Timestamp("2026-11-07 09:00")
+
+
+class FakeEx:
+    """ccxt's hyperliquid as the testnet copy uses it. A market order fills at once, 3 bp through the price sent, at a 4.5 bp fee."""
+
+    def __init__(self, coins=("BTC", "ETH", "HYPE"), spot=True, url=TESTNET):
+        self.urls = {"api": {"public": url, "private": url}}
+        self.options = {"sandboxMode": True}
+        self.markets = {f"{c}/USDC:USDC": {"swap": True, "quote": "USDC", "base": c, "active": True} for c in coins}
+        if spot:
+            self.markets["HYPE/USDC"] = {"spot": True, "quote": "USDC", "base": "HYPE"}
+        self.pos, self.sent, self.open, self.fills = {}, [], [], []
+        self.spot = {"USDC": 5_000.0, "HYPE": 0.0}
+
+    def load_markets(self):
+        return self.markets
+
+    def amount_to_precision(self, sym, q):
+        return f"{q:.6f}"
+
+    def price_to_precision(self, sym, p):
+        return f"{p:.6f}"
+
+    def fetch_balance(self, params=None):
+        return {"USDC": {"total": self.spot["USDC"], "free": self.spot["USDC"]}, "HYPE": {"total": self.spot["HYPE"]}}
+
+    def fetch_open_orders(self, *a, **k):
+        return list(self.open)
+
+    def create_order(self, sym, kind, side, amount, price, params):
+        assert kind == "market" and params["slippage"] == "0.005" and params["clientOrderId"].startswith("0x")
+        sgn = 1 if side == "buy" else -1
+        avg = price * (1 + sgn * 3e-4)
+        self.sent.append(sym)
+        if sym == "HYPE/USDC":
+            self.spot["HYPE"] += sgn * amount
+            self.spot["USDC"] -= sgn * amount * avg
+        else:
+            c = sym.split("/")[0]
+            self.pos[c] = self.pos.get(c, 0.0) + sgn * amount
+        self.fills.append({"coin": "@107" if sym == "HYPE/USDC" else sym.split("/")[0], "sz": str(amount), "side": "B" if sgn > 0 else "A",
+                           "cloid": params["clientOrderId"], "oid": len(self.sent), "fee": "0", "feeToken": "USDC"})
+        return {"id": str(len(self.sent)), "filled": amount, "average": avg, "fee": {"cost": amount * avg * 4.5e-4}}
+
+
+class Resp:
+    def __init__(self, j):
+        self.j = j
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.j
+
+
+def fake_info(ex, listed=("BTC", "ETH", "HYPE")):
+    """The testnet's info endpoint over the stand-in exchange, with no builder dex. Any other URL fails the test."""
+    def post(url, json, timeout):
+        assert url == TESTNET + "/info", url
+        t = json["type"]
+        if t == "meta":
+            if json.get("dex") == "xyz":
+                raise requests.HTTPError("no builder dex on this testnet")
+            return Resp({"universe": [{"name": n} for n in listed]})
+        if t == "allMids":
+            return Resp({k: str(v) for k, v in TN_MIDS.items()})
+        if t == "clearinghouseState":
+            return Resp({"marginSummary": {"accountValue": "10000"}, "assetPositions": [{"position": {"coin": c, "szi": str(q)}} for c, q in ex.pos.items() if q]})
+        if t == "userFillsByTime":
+            return Resp(list(ex.fills))
+        raise AssertionError(t)
+    return post
+
+
+def tn_run(tmp_path, ex, now=SAT, env=KEYS, run_fn=None):
+    state = tmp_path / "stack_c"
+    targets = tmp_path / "targets.json"
+    targets.parent.mkdir(parents=True, exist_ok=True)
+    targets.write_text(json.dumps(BASE), encoding="utf-8")
+    args = {"state": state, "targets_path": targets, "extras": lambda n: ({"xyz:AAA": 0.1}, [])}
+    return tn.run_testnet("stack_c", args, run_fn or s.run, now=now, env=env, post=fake_info(ex), exchange=ex,
+                          mids_fn=lambda: MIDS, rates_fn=lambda: {c: 0.0 for c in MIDS})
+
+
+def tn_open(tmp_path, ex, env=KEYS):
+    return tn.open_venue("stack_c", tmp_path / "stack_c" / "testnet", SAT, env, fake_info(ex), ex, lambda: MIDS, lambda: {})
+
+
+def test_the_testnet_switch_is_off_by_default_and_names_one_runner(tmp_path, monkeypatch):
+    assert tn.runner({}) is None and tn.runner({"APEX_STACK_TESTNET": "stack_maxx"}) is None and tn.runner({"APEX_STACK_TESTNET": " stack_max "}) == "stack_max"
+    assert tn.one_pass({})["status"] == "off" and tn.one_pass({"APEX_STACK_TESTNET": "mainnet"})["status"] == "off"
+    seen, calls = [], []
+    monkeypatch.setattr(s, "run", lambda **k: seen.append(k) or {"status": "traded"})
+    monkeypatch.setattr(tn, "run_testnet", lambda name, kw, run_fn, **k: calls.append((name, kw)) or {"status": "traded", "testnet": {"status": "ok"}})
+    assert "testnet" not in s.hourly(capped=True)                                   # no switch in the environment
+    assert "testnet" not in s.hourly(capped=True, env={"APEX_STACK_TESTNET": "stack_max"})
+    assert not calls and len(seen) == 2
+    out = s.hourly(capped=True, env={"APEX_STACK_TESTNET": "stack_c"})
+    assert out["status"] == "traded" and out["testnet"]["status"] == "ok" and calls[0][0] == "stack_c" and calls[0][1]["state"] == s.STATE_C
+    assert len(seen) == 3                                                           # the paper book ran as well
+
+    def boom(*a, **k):
+        raise ValueError("testnet down")
+    monkeypatch.setattr(tn, "run_testnet", boom)
+    out = s.hourly(capped=True, env={"APEX_STACK_TESTNET": "stack_c"})
+    assert out["status"] == "traded" and out["testnet"]["status"] == "error" and "paper only" in out["testnet"]["reason"]
+
+
+def test_without_keys_the_copy_does_not_start_and_says_so(tmp_path):
+    ex = FakeEx()
+    r = tn_run(tmp_path, ex, env={"APEX_STACK_TESTNET": "stack_c"})
+    assert r["status"] == "fallback_paper" and "HL_TESTNET_ADDRESS" in r["reason"] and not ex.sent
+    assert not (tmp_path / "stack_c" / "testnet" / tn.REFUSED).exists()          # a missing key is not a mismatch: nothing to clear by hand
+
+
+def test_a_testnet_copy_trades_listed_legs_records_fills_and_keeps_missing_markets_on_a_shadow(tmp_path):
+    ex = FakeEx()
+    r = tn_run(tmp_path, ex)
+    assert r["status"] == "traded" and r["venue"] == "hyperliquid-testnet" and r["testnet"]["status"] == "ok"
+    assert set(ex.sent) == {"BTC/USDC:USDC", "ETH/USDC:USDC", "HYPE/USDC:USDC", "HYPE/USDC"}          # no builder market reached the testnet
+    shadow = json.loads((tmp_path / "stack_c" / "testnet" / "shadow" / "paper_venue.json").read_text(encoding="utf-8"))
+    assert shadow["qty"]["xyz:AAA"] > 0 and "xyz:AAA" not in ex.pos
+    st = json.loads((tmp_path / "stack_c" / "testnet" / tn.STATUS).read_text(encoding="utf-8"))
+    assert st["shadow_legs"] == ["xyz:AAA"] and {"BTC", "ETH", "HYPE"} <= set(st["real_legs"]) and st["spot"] == "testnet"
+    fills = [json.loads(x) for x in (tmp_path / "stack_c" / tn.FILLS).read_text(encoding="utf-8").splitlines()]
+    btc = next(f for f in fills if f["coin"] == "BTC")
+    assert btc["ok"] and btc["mid"] == 120.0 and btc["slippage_bp"] == pytest.approx(3.0, abs=0.01) and btc["fee_bp"] == pytest.approx(4.5, abs=0.01)
+    assert btc["filled"] > 0 and btc["avg_px"] == pytest.approx(120.036) and btc["cloid"].startswith("0x")
+    assert any(f["kind"] == "spot" and f["ok"] for f in fills) and not any(f["coin"].startswith("xyz:") for f in fills)
+    sh = [json.loads(x) for x in (tmp_path / "stack_c" / "testnet" / tn.SHADOW_FILLS).read_text(encoding="utf-8").splitlines()]
+    assert [f["coin"] for f in sh] == ["xyz:AAA"]
+    owned = json.loads((tmp_path / "stack_c" / "testnet" / tn.OWNED).read_text(encoding="utf-8"))
+    assert owned["perp"] == pytest.approx(ex.pos) and owned["spot"] == pytest.approx(ex.spot["HYPE"]) and len(owned["cloids"]) == len(ex.sent)
+    assert not (tmp_path / "stack_c" / "paper_venue.json").exists()               # the copy keeps to its own folder
+    again = tn_run(tmp_path, ex, now=SAT + HOUR)                                    # what it left is its own, so it starts again
+    assert again["testnet"]["status"] == "ok" and again["status"] == "watched"
+
+
+def test_every_order_checks_the_testnet_url_and_a_mainnet_url_is_refused(tmp_path):
+    ex = FakeEx()
+    venue, spot = tn_open(tmp_path, ex)
+    o = Order("BTC", 1, 1.0, False, 120.0, "0x01")
+    ex.urls["api"]["private"] = "https://api.hyperliquid.xyz"
+    with pytest.raises(RuntimeError, match="testnet"):
+        venue.submit(o)
+    with pytest.raises(RuntimeError, match="testnet"):
+        spot.trade(1, 1.0, 51.0, "0x02")
+    ex.urls["api"]["private"] = TESTNET
+    ex.options["sandboxMode"] = False                                               # ccxt would sign for the mainnet
+    with pytest.raises(RuntimeError, match="sandbox"):
+        venue.submit(o)
+    assert not ex.sent
+    main = FakeEx(url="https://api.hyperliquid.xyz")
+    r = tn_run(tmp_path / "m", main)
+    assert r["status"] == "refused" and "REFUSED" in r["reason"] and not main.sent
+    assert (tmp_path / "m" / "stack_c" / "testnet" / tn.REFUSED).exists()
+    good = FakeEx()
+    r = tn_run(tmp_path / "m", good)                                                # held until the owner clears it, even once the URL is right
+    assert r["status"] == "refused" and "earlier refusal" in r["reason"] and not good.sent
+
+
+def test_a_foreign_or_stale_position_refuses_start(tmp_path):
+    ex = FakeEx()
+    ex.pos = {"BTC": 0.5}                                                           # never opened by this runner
+    r = tn_run(tmp_path / "a", ex)
+    assert r["status"] == "refused" and "BTC held 0.5" in r["reason"] and not ex.sent
+    ex = FakeEx()
+    ex.spot["HYPE"] = 3.0
+    assert tn_run(tmp_path / "b", ex)["status"] == "refused"                       # spot HYPE it did not buy
+    ex = FakeEx()
+    ex.open = [{"clientOrderId": "0xzz"}]
+    assert "open order" in tn_run(tmp_path / "c", ex)["reason"]
+    d = tmp_path / "d" / "stack_c" / "testnet"                                       # a stale snapshot: a cycle stopped after its orders went out
+    d.mkdir(parents=True)
+    (d / tn.OWNED).write_text(json.dumps({"perp": {"BTC": 0.1}, "spot": 0.0, "cloids": ["0xaa"], "at_ms": 0}), encoding="utf-8")
+    ex = FakeEx()
+    ex.pos = {"BTC": 0.5}
+    ex.fills = [{"coin": "BTC", "sz": "0.4", "side": "B", "cloid": "0xAA", "oid": 9, "fee": "0"}]
+    assert tn_open(tmp_path / "d", ex)                                               # its own fills explain the change
+    ex.fills[0]["cloid"] = "0xbb"
+    with pytest.raises(tn.Refused, match="BTC held 0.5, this runner left 0.1"):
+        tn_open(tmp_path / "d", ex)                                                  # someone else's do not

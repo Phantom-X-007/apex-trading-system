@@ -239,3 +239,23 @@ def test_stack_funding_is_read_from_the_paper_account_and_unmeasured_margin_is_r
     assert any("stack_lab book holds legs but its margin use could not be measured" in x for x in bad)
     _, bad = _stack(tmp_path / "d", {"margin_use": None}, {"qty": {}})
     assert not any("margin use could not" in x for x in bad)
+
+
+def test_a_stack_runner_testnet_copy_shows_its_slippage_and_its_refusals(tmp_path):
+    kw = setup(tmp_path)
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    d = kw["exec_dir"] / "stack_max"
+    (d / "testnet").mkdir(parents=True)
+    (d / "last_run.json").write_text(json.dumps({"ran": now.isoformat(), "last_traded": now.isoformat(), "status": "traded", "trigger": "schedule", "hedge_gap": 0.0}))
+    (d / "testnet" / "last_run.json").write_text(json.dumps({"ran": now.isoformat(), "status": "traded", "equity": 999.0}))
+    (d / "testnet" / "testnet_status.json").write_text(json.dumps({"ran": now.isoformat(), "status": "ok", "real_legs": ["BTC", "HYPE"], "shadow_legs": ["xyz:SP500"], "spot": "testnet"}))
+    fills = [{"ok": True, "slippage_bp": 3.0, "fee_bp": 4.5}, {"ok": True, "slippage_bp": 5.0, "fee_bp": 4.5}, {"ok": False, "slippage_bp": None}]
+    (d / "testnet_fills.jsonl").write_text("".join(json.dumps(f) + "\n" for f in fills))
+    lines, bad = check(**kw, commit_gb=30.0)
+    text = " ".join(lines)
+    assert "Runner stack_max TESTNET: ok" in text and "average slippage +4.0 bp over 2 real fills against 2.0 bp assumed on paper" in text
+    assert "paper shadow legs (no testnet market) xyz:SP500" in text and not any("testnet" in b for b in bad)
+    (d / "testnet" / "testnet_status.json").write_text(json.dumps({"ran": now.isoformat(), "status": "refused", "reason": "TESTNET REFUSED, paper only: BTC held 0.5"}))
+    assert any(b.startswith("stack_max testnet copy: TESTNET REFUSED") for b in check(**kw, commit_gb=30.0)[1])
+    (tmp_path / "plain").mkdir()
+    assert not any("TESTNET" in x for x in check(**setup(tmp_path / "plain"), commit_gb=30.0)[0])        # never switched on: no line
