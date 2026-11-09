@@ -42,6 +42,9 @@ SUB = "testnet"
 FILLS = "testnet_fills.jsonl"
 SHADOW_FILLS = "shadow_fills.jsonl"
 OWNED = "owned.json"
+# Testnet spot HYPE is not a market: on 2026-11-09 its reference price was about $4,000 against a perp at about $83, with almost no bids near it.
+# So the HYPE hedge (spot and perp) stays on the paper shadow book, and only the crypto perp legs trade for real. Spot HYPE in the account is left alone.
+PAPER_ON_TESTNET = frozenset({hx.HEDGE_COIN})
 REFUSED = "REFUSED"
 STATUS = "testnet_status.json"
 MAX_CLOIDS = 20_000
@@ -107,7 +110,7 @@ class StackTestnetVenue(Venue):
     def __init__(self, real: HyperliquidTestnetVenue, shadow, listed: Set[str], state: Path, fills: Path, runner_name: str,
                  address: str, post: Callable = requests.post):
         self.real, self.ex, self.shadow = real, real.ex, shadow
-        self.listed = {c for c in listed if market_symbol(self.ex, c) in self.ex.markets}
+        self.listed = {c for c in listed if c not in PAPER_ON_TESTNET and market_symbol(self.ex, c) in self.ex.markets}
         self._coin = {market_symbol(self.ex, c): c for c in self.listed}
         self.state, self.fills_path, self.runner, self.address, self._post = Path(state), Path(fills), runner_name, address, post
         self.rates_fn, self.s = shadow.rates_fn, shadow.s          # funding paid is the shadow's; the testnet charges its own
@@ -321,7 +324,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     listed = testnet_markets(post)
     shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
     venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post)
-    spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets else hx.PaperSpot(state / "shadow")
+    spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
     return venue, spot
 

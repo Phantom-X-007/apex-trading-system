@@ -828,7 +828,8 @@ def test_without_keys_the_copy_does_not_start_and_says_so(tmp_path):
     assert not (tmp_path / "stack_c" / "testnet" / tn.REFUSED).exists()          # a missing key is not a mismatch: nothing to clear by hand
 
 
-def test_a_testnet_copy_trades_listed_legs_records_fills_and_keeps_missing_markets_on_a_shadow(tmp_path):
+def test_a_testnet_copy_trades_listed_legs_records_fills_and_keeps_missing_markets_on_a_shadow(tmp_path, monkeypatch):
+    monkeypatch.setattr(tn, "PAPER_ON_TESTNET", frozenset())      # the real-HYPE path, as when the testnet spot is a market again
     ex = FakeEx()
     r = tn_run(tmp_path, ex)
     assert r["status"] == "traded" and r["venue"] == "hyperliquid-testnet" and r["testnet"]["status"] == "ok"
@@ -851,7 +852,8 @@ def test_a_testnet_copy_trades_listed_legs_records_fills_and_keeps_missing_marke
     assert again["testnet"]["status"] == "ok" and again["status"] == "watched"
 
 
-def test_every_order_checks_the_testnet_url_and_a_mainnet_url_is_refused(tmp_path):
+def test_every_order_checks_the_testnet_url_and_a_mainnet_url_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(tn, "PAPER_ON_TESTNET", frozenset())      # the real-HYPE path, as when the testnet spot is a market again
     ex = FakeEx()
     venue, spot = tn_open(tmp_path, ex)
     o = Order("BTC", 1, 1.0, False, 120.0, "0x01")
@@ -874,7 +876,8 @@ def test_every_order_checks_the_testnet_url_and_a_mainnet_url_is_refused(tmp_pat
     assert r["status"] == "refused" and "earlier refusal" in r["reason"] and not good.sent
 
 
-def test_a_foreign_or_stale_position_refuses_start(tmp_path):
+def test_a_foreign_or_stale_position_refuses_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(tn, "PAPER_ON_TESTNET", frozenset())      # the real-HYPE path, as when the testnet spot is a market again
     ex = FakeEx()
     ex.pos = {"BTC": 0.5}                                                           # never opened by this runner
     r = tn_run(tmp_path / "a", ex)
@@ -895,3 +898,7 @@ def test_a_foreign_or_stale_position_refuses_start(tmp_path):
     ex.fills[0]["cloid"] = "0xbb"
     with pytest.raises(tn.Refused, match="BTC held 0.5, this runner left 0.1"):
         tn_open(tmp_path / "d", ex)                                                  # someone else's do not
+
+
+def test_the_hype_hedge_stays_on_the_shadow_while_testnet_spot_is_not_a_market():
+    assert "HYPE" in tn.PAPER_ON_TESTNET
