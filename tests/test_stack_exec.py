@@ -588,7 +588,7 @@ def test_max_and_lab_are_run_with_the_net_caps_and_max_with_its_margin_target(tm
     s.hourly(maxed=True)
     s.hourly(lab=True)
     s.hourly(capped=True)
-    assert seen[0]["margin_target"] == s.MARGIN_TARGET == 0.70 and seen[0]["net_cap"] == (0.10, 0.10) and s.MARGIN_CAP == 0.90
+    assert seen[0]["margin_target"] == s.MARGIN_TARGET == 0.80 and seen[0]["net_cap"] == (0.10, 0.10) and s.MARGIN_CAP == 0.90
     assert seen[1]["net_cap"] == (0.10, 0.10) and "margin_target" not in seen[1] and "net_cap" not in seen[2]
 
 

@@ -300,7 +300,7 @@ def margin_use(targets: dict, modes: Optional[Dict[str, dict]] = None) -> float:
 
 MARGIN_CAP = 0.90             # the share of what the HYPE can back that a stack may use. The model is not an account, so a tenth is kept spare
 # stack_max's fit at rest. At 0.86 it reached 0.98-1.14 when HYPE fell 40-50 % (reports/stress_238.md finding 4); MARGIN_CAP stays the hard line the hourly watch enforces.
-MARGIN_TARGET = 0.70
+MARGIN_TARGET = 0.80          # owner, 2026-11-09: 0.70 left the added sleeves at 2-36 %. The hourly watch still cuts back to 0.85 past MARGIN_CAP 0.90
 MARGIN_REFIT_ROOM = 0.05      # a book the watch cuts goes at least this far under the cap, so fees and drift do not trip it again the next hour
 
 
