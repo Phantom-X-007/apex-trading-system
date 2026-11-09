@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -59,6 +61,50 @@ NET_CRYPTO_CAP, NET_XYZ_CAP = 0.10, 0.10
 # The weekend fade is sized at entry so a move this far against every leg costs at most this share of equity (stress_238 finding 6), then held at that size to the exit.
 FADE_STRESS_MOVE, FADE_STRESS_LOSS = 0.15, 0.04
 MARGIN_PREFIX = "margin use"
+EMERGENCY_PREFIX = "funding emergency on"
+# One writer of the stack runners' state at a time: the hourly pass (hourly(), stack_testnet.one_pass) and the fast watch share this file.
+LOCK = Path("state/hl_core_exec/.lock")
+LOCK_STALE_S = 30 * 60        # longer than any one runner's pass: a lock this old was left by a process that died, and is taken over
+LOCK_WAIT_S = 10 * 60         # the hourly pass waits this long for a fast-watch pass to finish; the fast watch does not wait
+
+
+class Locked(RuntimeError):
+    """Another pass holds the runners' state."""
+
+
+@contextmanager
+def state_lock(wait_s: Optional[float] = None, path: Optional[Path] = None, pause: Callable = time.sleep):
+    """Holds LOCK for the block, waiting up to wait_s (LOCK_WAIT_S) for it. Not re-entrant: a holder must call run(), not hourly()."""
+    p = Path(path or LOCK)
+    wait_s = LOCK_WAIT_S if wait_s is None else wait_s
+    p.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()} {time.time():.6f}"
+    end = time.time() + wait_s
+    while True:
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, token.encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - p.stat().st_mtime > LOCK_STALE_S:
+                    p.unlink()
+                    continue
+                held_by = p.read_text(encoding="utf-8")
+            except OSError:                                 # released, or taken over, between the two looks
+                continue
+            if time.time() >= end:
+                raise Locked(f"{p} is held by {held_by}")
+            pause(1.0)
+    try:
+        yield
+    finally:
+        try:
+            if p.read_text(encoding="utf-8") == token:
+                p.unlink()
+        except OSError:
+            pass
 
 
 def all_mids(post: Callable = requests.post) -> Dict[str, float]:
@@ -211,9 +257,27 @@ def net_caps(extra: Dict[str, float], fade: Dict[str, float], fade_fixed: bool =
     return e, f, k
 
 
+def paying(w: float, rate: float) -> bool:
+    """A position of this sign pays funding at the emergency rate or more. A long pays a positive rate, and a short pays a negative one."""
+    return w * rate / abs(w or 1.0) >= EMERGENCY_RATE
+
+
+def emergency_legs(state: Path, venue, held: set, rates: Dict[str, float]) -> List[str]:
+    """For a limit pass given rates (the fast watch reads them): held weekend legs paying at the emergency rate, dropped from this weekend's
+    saved legs as emergency_exits drops them, so the hourly pass does not open them again."""
+    pos = venue.account()[1]
+    hot = sorted(c for c in held if pos.get(c) and paying(pos[c], rates.get(c, 0.0)))
+    p = Path(state) / "fade_legs.json"
+    saved = hx._load(p)
+    if hot and saved.get("targets"):
+        saved["targets"] = {c: w for c, w in saved["targets"].items() if c not in hot}
+        hx._save(p, saved)
+    return hot
+
+
 def emergency_exits(state: Path, fade: Dict[str, float], rates: Dict[str, float]) -> Tuple[Dict[str, float], list]:
     """A weekend leg paying funding at the emergency rate is dropped for the rest of the weekend. A position long pays a positive rate, and a short pays a negative one."""
-    out = [c for c, w in fade.items() if w * rates.get(c, 0.0) / abs(w or 1.0) >= EMERGENCY_RATE]
+    out = [c for c, w in fade.items() if paying(w, rates.get(c, 0.0))]
     if not out:
         return fade, []
     kept = {c: w for c, w in fade.items() if c not in out}
@@ -413,8 +477,9 @@ def build(state: Path, now: pd.Timestamp) -> Tuple[FundedPaperVenue, hx.PaperSpo
 
 def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False, limits_only: bool = False, built=None, targets_path: Path = hx.TARGETS, loader: Callable = x.load,
         extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None,
-        cut_order: Tuple[str, ...] = ("fade", "extra", "carry")) -> dict:
+        cut_order: Tuple[str, ...] = ("fade", "extra", "carry"), rates: Optional[Dict[str, float]] = None) -> dict:
     """limits_only: act on a limit or a large move and leave trading alone, as in hl_core_exec. It runs before the hour's scoring, which can be slow.
+    rates: funding rates an hour, which the fast watch passes to a limit pass. A held weekend leg paying at EMERGENCY_RATE is then closed, as the hourly pass would.
     extras: a function of the hour giving added sleeves' weights and notes, for full_stack_max. Builder markets they hold are not weekend legs.
     margin_target: what fit_margin fits a traded book to; the hourly watch cuts the book back to it whenever the held book passes MARGIN_CAP.
     net_cap: (crypto, xyz) limits on the added sleeves' and the fade's net exposure, as a share of equity."""
@@ -443,6 +508,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     fade: Dict[str, float] = {}
     builder = {c for c in venue.account()[1] if c.startswith("xyz:")}
     held = builder - set(want)                              # weekend legs: builder positions no added sleeve holds
+    hot = emergency_legs(state, venue, held, rates) if limits_only and rates and base is not None else []
+    if hot and not trigger:
+        trigger = f"{EMERGENCY_PREFIX} {','.join(hot)}"
     fade_fixed = limits_only or fade_sized(state, now)
     if base is not None and not limits_only:
         fade, why = fade_targets(state, now, getattr(venue, "signal_mids", venue.mids)(), loader, builder)     # a testnet venue's own prices are not the signal's
@@ -462,6 +530,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         return {"status": "watched"}
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
         fade = limit_fade(state, now, venue, max(hx._equity(venue, spot, px), 1e-9), want)
+        fade.update({c: 0.0 for c in hot})
     fit = {"fade": 1.0, "extra": 1.0, "carry": 1.0}
     extra, net_k = dict(want), {}
     if base is not None and net_cap:
@@ -480,7 +549,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order)
         if fade and not fade_fixed:                        # the entry size, held to the exit
             fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
-    exits = sorted(held - set(fade)) if not limits_only else []         # weekend legs due out: closed even if the carry targets are stale
+    exits = sorted(held - set(fade)) if not limits_only else hot        # weekend legs due out: closed even if the carry targets are stale
     rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=MAX_DD, max_day=MAX_DAY_LOSS, max_order_frac=MAX_ORDER_FRAC, exits=exits)
     rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else "schedule")))
     use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
@@ -567,14 +636,15 @@ def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False
     if maxed and not (STATE_MAX / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
     kw = runner_args(name)
-    r = run(limits_only=limits_only, **kw)
-    out = {k: r.get(k) for k in SUMMARY}
-    if stack_testnet.runner(os.environ if env is None else env) == name:
-        try:
-            t = stack_testnet.run_testnet(name, {"state": STATE, **kw}, run, limits_only=limits_only, env=os.environ if env is None else env)
-            out["testnet"] = {**{k: t.get(k) for k in SUMMARY if t.get(k) is not None}, **(t.get("testnet") or {})}
-        except Exception as e:                              # ccxt and requests raise many types; the paper result stands
-            out["testnet"] = {"status": "error", "reason": f"TESTNET COPY FAILED, paper only: {type(e).__name__}: {str(e)[:300]}"}
+    with state_lock():                                      # waits for a fast-watch pass, so the two never write this state at once
+        r = run(limits_only=limits_only, **kw)
+        out = {k: r.get(k) for k in SUMMARY}
+        if stack_testnet.runner(os.environ if env is None else env) == name:
+            try:
+                t = stack_testnet.run_testnet(name, {"state": STATE, **kw}, run, limits_only=limits_only, env=os.environ if env is None else env)
+                out["testnet"] = {**{k: t.get(k) for k in SUMMARY if t.get(k) is not None}, **(t.get("testnet") or {})}
+            except Exception as e:                          # ccxt and requests raise many types; the paper result stands
+                out["testnet"] = {"status": "error", "reason": f"TESTNET COPY FAILED, paper only: {type(e).__name__}: {str(e)[:300]}"}
     return out
 
 

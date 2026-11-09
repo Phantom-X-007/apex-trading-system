@@ -1,0 +1,195 @@
+"""The five-minute watch: it looks, and runs the limit pass only on a breach or a large move. No network."""
+import json
+import os
+import time
+
+import pandas as pd
+import pytest
+
+from apex import hl_status as hs
+from apex.live import fast_watch as fw
+from apex.live import stack_exec as se
+
+NOW = pd.Timestamp("2026-11-04 10:15:20")         # a Wednesday: no weekend legs
+SUN = pd.Timestamp("2026-11-08 21:15:20")         # inside the weekend fade's holding window
+MIDS = {"BTC": 100.0, "HYPE": 50.0}
+
+
+@pytest.fixture(autouse=True)
+def _hermetic(monkeypatch, tmp_path):
+    """Never the live state: the runners' folders are relative paths, so run from an empty folder."""
+    monkeypatch.chdir(tmp_path)
+    for k in ("APEX_STACK_TESTNET", "HL_TESTNET_ADDRESS", "HL_TESTNET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(se, "LOCK", tmp_path / ".lock")
+    monkeypatch.setattr(se, "STATE", tmp_path / "stack")
+
+
+def book(d, qty=None, peak=10_000.0, day_start=10_000.0, day="2026-11-04", px=None):
+    """Equity 10,000: perps 10,000 on the venue, 100 HYPE spot bought for 5,000 on cash, hedged by a 100 HYPE short."""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "last_run.json").write_text("{}", encoding="utf-8")
+    (d / "paper_venue.json").write_text(json.dumps({"equity": 10_000.0, "qty": {"BTC": 10.0, "HYPE": -100.0} if qty is None else qty, "px": px or dict(MIDS)}), encoding="utf-8")
+    (d / "paper_spot.json").write_text(json.dumps({"qty": 100.0, "cash": -5_000.0}), encoding="utf-8")
+    (d / "risk.json").write_text(json.dumps({"peak": peak, "day": day, "day_start": day_start}), encoding="utf-8")
+    return d
+
+
+def look(d, mids, now=NOW, **kw):
+    calls = []
+    r = fw.check("stack", now, dict(mids), state=d, act=lambda *a: calls.append(a) or {"status": "traded", "trigger": "x"}, modes={}, **kw)
+    return r, calls
+
+
+def test_no_trade_when_within_limits(tmp_path):
+    d = book(tmp_path / "s")
+    before = (d / "paper_venue.json").read_text(encoding="utf-8")
+    r, calls = look(d, {"BTC": 103.0, "HYPE": 51.0})
+    assert calls == [] and r["status"] == "ok" and not r.get("fired") and r["reasons"] == [] and r["moves"] == []
+    assert r["equity"] == pytest.approx(10_030.0) and 0 < r["margin_use"] < se.MARGIN_CAP
+    assert (d / "paper_venue.json").read_text(encoding="utf-8") == before                   # the hourly marks are left alone
+    assert json.loads((d / fw.LAST).read_text(encoding="utf-8"))["status"] == "ok"
+
+
+@pytest.mark.parametrize("kw,why", [({"peak": 14_000.0}, "drawdown"), ({"day_start": 11_000.0}, "day loss")])
+def test_a_drawdown_or_day_loss_breach_runs_the_limit_pass(tmp_path, kw, why):
+    d = book(tmp_path / "s", **kw)
+    r, calls = look(d, MIDS)
+    assert len(calls) == 1 and calls[0][:4] == ("stack", False, NOW, None) and r["fired"] and r["reasons"][0].startswith(why)
+    assert r["result"]["status"] == "traded"
+
+
+def test_yesterdays_day_start_is_not_a_day_loss(tmp_path):
+    d = book(tmp_path / "s", day_start=11_000.0, day="2026-11-03")
+    assert look(d, MIDS)[1] == []
+
+
+def test_held_margin_past_the_cap_runs_the_limit_pass(tmp_path):
+    d = book(tmp_path / "s", qty={"BTC": 150.0, "HYPE": -100.0})          # 1.5 of equity in BTC on 0.5 of HYPE: about 1.08 of the room
+    r, calls = look(d, MIDS)
+    assert len(calls) == 1 and r["reasons"][0].startswith(se.MARGIN_PREFIX) and r["margin_use"] > se.MARGIN_CAP
+
+
+def test_an_8_pct_move_since_the_hourly_mark_runs_the_limit_pass(tmp_path):
+    d = book(tmp_path / "s")
+    assert look(d, {"BTC": 107.9, "HYPE": 50.0})[1] == []
+    r, calls = look(d, {"BTC": 108.0, "HYPE": 50.0})
+    assert len(calls) == 1 and r["reasons"] == [] and r["moves"] == ["BTC +8.0%"]
+    r, calls = look(d, {"BTC": 100.0, "HYPE": 45.9})                    # the hedge's coin counts too, from its spot
+    assert len(calls) == 1 and r["moves"] == ["HYPE -8.2%"]
+
+
+def test_a_weekend_leg_paying_the_emergency_rate_runs_the_pass_with_the_rates(tmp_path):
+    d = book(tmp_path / "s", qty={"BTC": 10.0, "HYPE": -100.0, "xyz:AAA": 10.0}, px={**MIDS, "xyz:AAA": 100.0}, day="2026-11-08")
+    (d / "fade_legs.json").write_text(json.dumps({"sunday": "2026-11-08", "targets": {"xyz:AAA": 0.1}}), encoding="utf-8")
+    mids = {**MIDS, "xyz:AAA": 100.0}
+    assert look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": 0.005})[1] == []
+    r, calls = look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": 0.02})
+    assert len(calls) == 1 and calls[0][3] == {"xyz:AAA": 0.02} and "emergency" in r["reasons"][0]
+    assert look(d, mids, now=SUN, rates_fn=lambda: {"xyz:AAA": -0.02})[1] == []      # a long is paid by a negative rate
+    seen = []
+    look(d, mids, now=NOW, rates_fn=lambda: seen.append(1) or {})                       # no weekend: no rates read at all
+    assert seen == []
+
+
+def test_a_flat_or_never_run_runner_is_not_acted_on(tmp_path):
+    d = book(tmp_path / "s", qty={})
+    (d / "paper_spot.json").write_text(json.dumps({"qty": 0.0, "cash": 0.0}), encoding="utf-8")
+    assert look(d, MIDS)[0]["status"] == "flat"
+    assert look(tmp_path / "never", MIDS)[0]["status"] == "not_running"
+
+
+def test_one_price_read_covers_every_runner_and_the_heartbeat_is_written(tmp_path, monkeypatch):
+    book(se.STATE)
+    monkeypatch.setattr(se, "STATE_C", book(tmp_path / "stack_c", peak=14_000.0))
+    reads, acts = [], []
+    hb = tmp_path / "fast_watch.json"
+    out = fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a[0]) or {"status": "flattened"}, runners=("stack", "stack_c", "stack_n"),
+                      mids_fn=lambda: reads.append(1) or dict(MIDS), loop=True, heartbeat=hb)
+    assert reads == [1] and acts == ["stack_c"] and out["status"] == "ok"
+    beat = json.loads(hb.read_text(encoding="utf-8"))
+    assert beat["loop"] and beat["runners"]["stack_c"]["fired"] and "fired" not in beat["runners"]["stack"] and "stack_n" not in beat["runners"]
+    assert not se.LOCK.exists()
+
+
+def test_the_lock_keeps_the_fast_watch_out_while_the_hourly_pass_writes(tmp_path):
+    book(se.STATE, peak=14_000.0)
+    acts, hb = [], tmp_path / "fast_watch.json"
+    with se.state_lock():
+        out = fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a) or {}, runners=("stack",), mids_fn=lambda: dict(MIDS), loop=True, heartbeat=hb)
+        with pytest.raises(se.Locked):
+            with se.state_lock(wait_s=0):
+                pass
+    assert acts == [] and out["status"].startswith("skipped") and json.loads(hb.read_text(encoding="utf-8"))["status"].startswith("skipped")
+    assert fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a) or {}, runners=("stack",), mids_fn=lambda: dict(MIDS), heartbeat=hb)["status"] == "ok"
+    assert len(acts) == 1
+
+
+def test_a_lock_left_by_a_dead_process_is_taken_over(tmp_path):
+    se.LOCK.write_text("999 0", encoding="utf-8")
+    old = time.time() - se.LOCK_STALE_S - 60
+    os.utime(se.LOCK, (old, old))
+    with se.state_lock(wait_s=0):
+        assert se.LOCK.read_text(encoding="utf-8").startswith(str(os.getpid()))
+    assert not se.LOCK.exists()
+
+
+def test_the_testnet_copy_is_looked_at_only_with_its_switch_and_keys(tmp_path):
+    assert fw.testnet_on({"APEX_STACK_TESTNET": "stack_max"}) is None
+    assert fw.testnet_on({"APEX_STACK_TESTNET": "stack_max", "HL_TESTNET_ADDRESS": "0xabc", "HL_TESTNET_KEY": "k"}) == "stack_max"
+    assert fw.testnet_on({"APEX_STACK_TESTNET": "mainnet", "HL_TESTNET_ADDRESS": "0xabc", "HL_TESTNET_KEY": "k"}) is None
+
+
+def test_the_testnet_copy_is_marked_from_its_clearinghouse_and_its_shadow(tmp_path):
+    base = tmp_path / "s"
+    t = base / "testnet"
+    t.mkdir(parents=True)
+    (t / "last_run.json").write_text("{}", encoding="utf-8")
+    book(t / "shadow", qty={"HYPE": -100.0})                       # the hedge stays on the paper shadow
+    sh = json.loads((t / "shadow" / "paper_venue.json").read_text(encoding="utf-8"))
+    sh["equity"] = 0.0                                             # a shadow starts at 0, so its equity is its P&L
+    (t / "shadow" / "paper_venue.json").write_text(json.dumps(sh), encoding="utf-8")
+    (t / "shadow" / "paper_spot.json").write_text(json.dumps({"qty": 100.0, "cash": -5_000.0}), encoding="utf-8")
+    (t / "risk.json").write_text(json.dumps({"peak": 1_000.0, "day": "2026-11-04", "day_start": 1_000.0}), encoding="utf-8")
+    bodies = []
+
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"marginSummary": {"accountValue": "1000"}, "assetPositions": [{"position": {"coin": "BTC", "szi": "1.0", "positionValue": "101"}}]}
+    post = lambda url, json, timeout: bodies.append((url, json)) or R()
+    env = {"HL_TESTNET_ADDRESS": "0xabc"}
+    calls = []
+    r = fw.check("stack_max", NOW, dict(MIDS), testnet=True, env=env, act=lambda *a: calls.append(a) or {}, post=post, state=base, modes={})
+    assert calls == [] and r["status"] == "ok" and r["equity"] == pytest.approx(1_000.0)        # 1,000 on the testnet, the hedge nets to 0
+    assert bodies and all("testnet" in u for u, _ in bodies) and bodies[0][1]["type"] == "clearinghouseState"
+    r = fw.check("stack_max", NOW, {"BTC": 109.0, "HYPE": 50.0}, testnet=True, env=env, act=lambda *a: calls.append(a) or {}, post=post, state=base, modes={})
+    assert len(calls) == 1 and calls[0][1] is True and r["moves"] == ["BTC +9.0%"]               # mainnet BTC against the shadow's hourly mark
+    (t / "REFUSED").write_text("x", encoding="utf-8")
+    assert fw.check("stack_max", NOW, dict(MIDS), testnet=True, env=env, post=post, state=base)["status"] == "held"
+
+
+def test_the_loop_stays_out_of_the_hourly_ticks_minutes():
+    assert fw.next_wake(pd.Timestamp("2026-11-04 10:01:00")) == pd.Timestamp("2026-11-04 10:10:20")
+    assert fw.next_wake(pd.Timestamp("2026-11-04 10:10:20")) == pd.Timestamp("2026-11-04 10:15:20")
+    assert fw.next_wake(pd.Timestamp("2026-11-04 10:57:00")) == pd.Timestamp("2026-11-04 11:00:20")
+    assert all(fw.next_wake(pd.Timestamp("2026-11-04 10:00") + pd.Timedelta(minutes=m)).minute not in fw.SKIP_MINUTES for m in range(60))
+
+
+def test_hl_status_shows_the_fast_watch_and_alerts_only_on_a_stale_running_loop(tmp_path):
+    now = pd.Timestamp("2026-11-04 12:00")
+    hb = tmp_path / "fast_watch.json"
+    lines, bad = hs.fast_watch_lines(tmp_path, now)
+    assert "not started" in lines[0] and bad == []
+    hb.write_text(json.dumps({"ran": (now - pd.Timedelta(minutes=7)).isoformat(), "loop": True, "status": "ok",
+                              "runners": {"stack_max": {"fired": True, "moves": ["BTC +9.0%"]}}}), encoding="utf-8")
+    lines, bad = hs.fast_watch_lines(tmp_path, now)
+    assert lines[0].startswith("fast watch: last ran 7m ago") and "stack_max (BTC +9.0%)" in lines[0] and bad == []
+    hb.write_text(json.dumps({"ran": (now - pd.Timedelta(minutes=25)).isoformat(), "loop": True, "status": "ok"}), encoding="utf-8")
+    assert "25 min" in hs.fast_watch_lines(tmp_path, now)[1][0]
+    hb.write_text(json.dumps({"ran": (now - pd.Timedelta(minutes=25)).isoformat(), "loop": False, "status": "ok"}), encoding="utf-8")
+    assert hs.fast_watch_lines(tmp_path, now)[1] == []                                          # a one-off pass is not a loop
+    hb.write_text(json.dumps({"ran": (now - pd.Timedelta(hours=5)).isoformat(), "loop": False, "stopped": (now - pd.Timedelta(hours=5)).isoformat()}), encoding="utf-8")
+    assert hs.fast_watch_lines(tmp_path, now)[1] == []                                          # stopped by hand

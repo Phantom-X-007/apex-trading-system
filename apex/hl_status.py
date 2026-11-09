@@ -146,6 +146,28 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
     return lines, bad
 
 
+FAST_STALE_MIN = 20              # the fast watch runs every 5 minutes and skips :05-:09, so a 10-minute gap is normal
+
+
+def fast_watch_lines(exec_dir: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
+    """The five-minute limit watch (apex/live/fast_watch.py) from its heartbeat. An alert only while its loop is meant to be running."""
+    hb = _json(Path(exec_dir) / "fast_watch.json")
+    if not hb.get("ran"):
+        return ["fast watch: not started (python -m apex.live.fast_watch --loop)"], []
+    age = _age_h(hb["ran"], now) * 60
+    if hb.get("stopped"):
+        return [f"fast watch: stopped by hand at {hb['stopped'][:16]}, last ran {age:.0f}m ago"], []
+    fired = [f"{k} ({', '.join((v.get('reasons') or []) + (v.get('moves') or []))})" for k, v in (hb.get("runners") or {}).items() if v.get("fired")]
+    lines = [f"fast watch: last ran {age:.0f}m ago, {hb.get('status')}" + (f"; ran a limit pass for {'; '.join(fired)}" if fired else "")]
+    bad = []
+    if hb.get("loop") and age > FAST_STALE_MIN:
+        bad.append(f"the fast watch has not run for {age:.0f} min, so limits are looked at only hourly. Restart: python -m apex.live.fast_watch --loop")
+    errs = [f"{k}: {v.get('reason')}" for k, v in (hb.get("runners") or {}).items() if v.get("status") == "error"]
+    if hb.get("status") == "error" or errs:
+        bad.append(f"the fast watch's last pass failed: {hb.get('reason') or '; '.join(errs)}")
+    return lines, bad
+
+
 def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None, ledger: Path = LEDGER) -> Tuple[List[str], List[str]]:
     """(lines to print, problems)"""
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
@@ -306,6 +328,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             l, b = testnet_lines(mode, d, now)
             lines += l
             bad += b
+    l, b = fast_watch_lines(exec_dir, now)
+    lines += l
+    bad += b
     newest, size, hours = None, 0, set()
     if Path(tape).exists():
         for f in Path(tape).rglob("*.csv.gz"):

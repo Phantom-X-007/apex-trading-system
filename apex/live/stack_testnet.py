@@ -367,7 +367,8 @@ def one_pass(env: Mapping[str, str] = os.environ) -> dict:
     name = runner(env)
     if name is None:
         return {"status": "off", "reason": f"{ENV} names no runner; one of {', '.join(RUNNERS)}"}
-    return run_testnet(name, {"state": se.STATE, **se.runner_args(name)}, se.run, env=env)
+    with se.state_lock():                                          # shared with the paper tick and the fast watch
+        return run_testnet(name, {"state": se.STATE, **se.runner_args(name)}, se.run, env=env)
 
 
 LOOP_MINUTE = 20             # after fund_tick's paper pass has begun, so the hour's targets are fresh

@@ -19,12 +19,13 @@ REAL_RATES = s.usdc_rates
 
 
 @pytest.fixture(autouse=True)
-def _no_venue_meta(monkeypatch):
+def _no_venue_meta(monkeypatch, tmp_path):
     """The runner reads margin modes and USDC rates from the venue. Tests must not reach it, nor a testnet switch set on this machine."""
     for k in ("APEX_STACK_TESTNET", "HL_TESTNET_ADDRESS", "HL_TESTNET_KEY"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(s, "margin_modes", lambda *a, **k: {})
     monkeypatch.setattr(s, "usdc_rates", lambda *a, **k: {"supply": 0.03, "borrow": 0.05})
+    monkeypatch.setattr(s, "LOCK", tmp_path / ".lock")                                 # never the live lock the hourly tick holds
 
 
 def test_idle_cash_is_what_the_spot_and_isolated_legs_leave_and_rates_are_cached(tmp_path):
@@ -902,3 +903,34 @@ def test_a_foreign_or_stale_position_refuses_start(tmp_path, monkeypatch):
 
 def test_the_hype_hedge_stays_on_the_shadow_while_testnet_spot_is_not_a_market():
     assert "HYPE" in tn.PAPER_ON_TESTNET
+
+
+def test_a_limit_pass_given_rates_closes_a_weekend_leg_paying_the_emergency_rate(tmp_path):
+    """The fast watch passes the funding rates it read; the limit pass then closes the paying leg as the hourly pass would, and nothing else."""
+    u = Setup(tmp_path)
+    u.go(SUN + 1 * HOUR)
+    u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
+    q = u.qty()
+    assert q["xyz:BBB"] > 0 and q["xyz:AAA"] < 0
+    t = SUN + 20 * HOUR + pd.Timedelta(minutes=30)
+    assert u.go(t, limits_only=True)[0]["status"] == "watched"                                    # no rates given: nothing to act on
+    assert u.go(t, limits_only=True, rates={"xyz:BBB": 0.001})[0]["status"] == "watched"          # under the emergency rate
+    r, _ = u.go(t, limits_only=True, rates={"xyz:BBB": 0.02, "xyz:AAA": 0.02})                     # BBB is long and pays; AAA is short and is paid
+    after = u.qty()
+    assert r["trigger"].startswith(s.EMERGENCY_PREFIX) and "xyz:BBB" not in after
+    assert after["xyz:AAA"] == pytest.approx(q["xyz:AAA"], rel=0.05)
+    assert "xyz:BBB" not in json.loads((tmp_path / "fade_legs.json").read_text(encoding="utf-8"))["targets"]
+    u.go(SUN + 21 * HOUR)
+    assert "xyz:BBB" not in u.qty()                                                                # not opened again by the hourly pass
+
+
+def test_the_hourly_pass_waits_for_the_lock_and_never_runs_beside_the_fast_watch(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(s, "run", lambda **k: seen.append(k) or {})
+    monkeypatch.setattr(s, "LOCK_WAIT_S", 0)
+    with s.state_lock():
+        with pytest.raises(s.Locked):
+            s.hourly(capped=True)
+    assert seen == []
+    s.hourly(capped=True)
+    assert len(seen) == 1 and not s.LOCK.exists()
