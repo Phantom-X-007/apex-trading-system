@@ -194,13 +194,21 @@ class StackTestnetVenue(Venue):
             return None
         return sum(float(f.get("fee") or 0.0) for f in got) if got else None
 
+    def _closes(self, o: Order) -> bool:
+        """A reduce-only order that takes the whole position off, which the venue takes below its minimum."""
+        try:
+            held = self.real_account()[1].get(o.coin, 0.0)
+        except Exception:                                          # unknown: send it and let the venue decide
+            return True
+        return abs(o.qty) >= abs(held) * (1 - 1e-6)
+
     def submit(self, o: Order) -> Fill:
         if not self.real_coin(o.coin):
             f = self.shadow.submit(o)
             _append(self.state / SHADOW_FILLS, {**_fill_line(self.runner, "shadow", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok,
                                                              f.filled_qty, f.avg_px, None, error=f.error), "venue": "paper shadow"})
             return f
-        if not o.reduce_only and abs(o.qty) * o.mid < MIN_ORDER_USD:   # the venue rejects it; a real account just stays this close to target
+        if abs(o.qty) * o.mid < MIN_ORDER_USD and not (o.reduce_only and self._closes(o)):   # rejected by the venue unless it closes the whole position
             _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
                                                    "usd": round(abs(o.qty) * o.mid, 2), "why": f"under the ${MIN_ORDER_USD:.0f} minimum"})
             return Fill(o.coin, True, 0.0, None, "")
