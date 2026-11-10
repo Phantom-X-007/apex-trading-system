@@ -110,6 +110,25 @@ def _jsonl(p: Path) -> List[dict]:
     return out
 
 
+FUNDING_STOP_LATE_H = 1.5       # a funding-stopped leg still held this long after its stop was not cut
+
+
+def funding_stop_lines(d: Path, now: pd.Timestamp, held: Optional[dict] = None, label: str = "") -> Tuple[List[str], List[str]]:
+    """Coins a runner holds out under the funding stop (apex/live/stack_exec.py FUNDING_STOP_RATE), and an alert for one still held after it."""
+    stopped = _json(Path(d) / "funding_stop.json").get("stopped") or {}
+    if not stopped:
+        return [], []
+    parts = []
+    for c, st in sorted(stopped.items()):
+        since = _age_h(st.get("since"), now)
+        calm = _age_h(st.get("calm_since"), now)
+        parts.append(f"{c} {'short' if int(st.get('side', 0)) < 0 else 'long'} at {float(st.get('rate', 0)) * 100:.2f} %/h, "
+                     f"{'?' if since is None else f'{since:.0f} h'} ago" + (f", calm {calm:.0f} of 24 h" if calm is not None else ""))
+    bad = [f"{label}funding-stopped {c} is still held {(_age_h(stopped[c].get('since'), now) or 0):.1f} h after its stop"
+           for c in sorted(stopped) if held and float(held.get(c) or 0) and (_age_h(stopped[c].get("since"), now) or 0) > FUNDING_STOP_LATE_H]
+    return [f"  funding stopped (held out): {'; '.join(parts)}"], bad
+
+
 def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
     """A stack runner's testnet copy (apex/live/stack_testnet.py), if it has ever been switched on: its state, and its real fills' cost against paper's."""
     from .desk.execution import SLIP_BP, TAKER_BP
@@ -133,6 +152,9 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
                  f"equity {run.get('equity', 'n/a')}; {cost}")
     if st.get("real_legs") is not None:
         lines.append(f"  testnet legs {','.join(st['real_legs']) or 'none'}; paper shadow legs (no testnet market) {','.join(st.get('shadow_legs') or []) or 'none'}; spot {st.get('spot')}")
+    fl, fb = funding_stop_lines(t, now, label=f"{mode} testnet copy: ")
+    lines += fl
+    bad += fb
     if st.get("status") in ("refused", "fallback_paper", "unsnapshotted"):
         bad.append(f"{mode} testnet copy: {st.get('reason')}")
     if age is not None and age > WATCH_STALE_H:
@@ -310,6 +332,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 lines.append(f"  cash: {idle:+.0%} of equity {'idle, lent' if idle >= 0 else 'borrowed'} at {rate:.2%}, {idle * rate:+.2%} a year that no score counts")
             if run.get("delisted_legs"):
                 bad.append(f"{mode} runner wants markets the venue has delisted: {','.join(run['delisted_legs'])}")
+            fl, fb = funding_stop_lines(d, now, venue.get("qty") or {}, label=f"{mode} runner: ")
+            lines += fl
+            bad += fb
         looked = _age_h(_json(d / "last_watch.json").get("ran") or run.get("ran"), now)
         if looked > WATCH_STALE_H:
             bad.append(f"{mode} runner's limits have not been checked for {looked:.0f} h, so a loss would go unseen")

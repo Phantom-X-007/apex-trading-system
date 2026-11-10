@@ -4,7 +4,9 @@ Trading decisions stay on the hourly schedule. Each pass reads one set of live p
 holds a builder leg), marks each runner's held book without writing it, and compares it with that runner's own limits:
   drawdown from risk.json's peak >= MAX_DD, the day's loss from its day_start >= MAX_DAY_LOSS, held margin use > MARGIN_CAP,
   a held weekend leg paying funding at EMERGENCY_RATE or more against it, or any held coin MOVE_TRIGGER or more from the last hourly mark
-  (the prices the paper venue saved at its last look; a limit pass this watch runs looks too, so one move fires once, not every 5 minutes).
+  (the prices the paper venue saved at its last look; a limit pass this watch runs looks too, so one move fires once, not every 5 minutes),
+  or a held perp leg funding-stopped (stack_exec.FUNDING_STOP_RATE against it for FUNDING_STOP_PRINTS hourly prints): each pass records
+  the hour's mainnet funding print in <state>/funding_stop.json, so a new stop is cut within five minutes rather than at the next hour.
 Only then does it run that runner's limits-only pass, stack_exec.run(limits_only=True) with runner_args(), which looks again at fresh prices
 and acts through the same halt, cut and resize logic as the hourly limits pass. Nothing else here can send an order, and nothing rebuilds
 targets unless a limit fires.
@@ -53,8 +55,13 @@ def fetch_mids(post: Callable = requests.post, builder: bool = False) -> Dict[st
     return se.all_mids(post) if builder else hx.mainnet_mids(post)
 
 
+def all_rates(post: Callable = requests.post) -> Dict[str, float]:
+    """Mainnet funding an hour on both dexes, for the funding stop and the weekend legs' emergency rate."""
+    return se.hourly_rates(post)
+
+
 def builder_rates(post: Callable = requests.post) -> Dict[str, float]:
-    """The builder dex's funding rates an hour. Read only when a weekend leg is held."""
+    """The builder dex's funding rates an hour."""
     r = post(hx.HL_MAINNET_INFO, json={"type": "metaAndAssetCtxs", "dex": "xyz"}, timeout=15)
     r.raise_for_status()
     meta, ctx = r.json()
@@ -130,8 +137,8 @@ def _act(runner: str, testnet: bool, now: pd.Timestamp, rates: Optional[Dict[str
 def check(runner: str, now: Optional[pd.Timestamp] = None, mids: Optional[Dict[str, float]] = None, testnet: bool = False,
           env: Optional[Mapping[str, str]] = None, act: Callable = _act, post: Callable = requests.post, state: Optional[Path] = None,
           rates_fn: Optional[Callable[[], Dict[str, float]]] = None, modes: Optional[Dict[str, dict]] = None) -> dict:
-    """One runner's fast look. Runs its limits-only pass only when a limit is breached or a held coin has moved MOVE_TRIGGER since the
-    last hourly mark; never trades otherwise. state: the runner's paper folder (the testnet copy is its testnet/ subfolder).
+    """One runner's fast look. Runs its limits-only pass only when a limit is breached, a held leg is funding-stopped, or a held coin has
+    moved MOVE_TRIGGER since the last hourly mark; never trades otherwise. It writes only last_fast.json and the funding stop's record. state: the runner's paper folder (the testnet copy is its testnet/ subfolder).
     The caller holds stack_exec.LOCK, as run_pass does."""
     env = os.environ if env is None else env
     now = now if now is not None else _now()
@@ -180,14 +187,19 @@ def check(runner: str, now: Optional[pd.Timestamp] = None, mids: Optional[Dict[s
         reasons.append(f"{se.MARGIN_PREFIX} {use:.2f} over the cap {se.MARGIN_CAP:.2f}")
     rates = None
     legs = weekend_legs(d, now, pos)
-    if legs:
+    if legs or any(c != hx.HEDGE_COIN for c in pos):
         try:
-            rates = (rates_fn or (lambda: builder_rates(post)))()
+            rates = (rates_fn or (lambda: all_rates(post)))()
         except (requests.RequestException, ValueError, KeyError, TypeError) as e:
-            out["notes"] = [f"could not read funding for the weekend legs: {type(e).__name__}"]
+            out["notes"] = [f"could not read funding for the funding stop and the weekend legs: {type(e).__name__}"]
         hot = [c for c in legs if rates and se.paying(pos[c], rates.get(c, 0.0))]
         if hot:
             reasons.append(f"funding at the emergency rate against {','.join(hot)}")
+    stopped, new = se.funding_stop_update(d, now, pos, rates, skip=set(legs))
+    held_stopped = [c for c in sorted(stopped) if c != hx.HEDGE_COIN and pos.get(c)]
+    if held_stopped:
+        out["funding_stopped"] = held_stopped
+        reasons.append("; ".join(se.stop_note(c, stopped[c]) + ("" if c in new else ", still held") for c in held_stopped))
     for c in sorted(set(pos) | ({hx.HEDGE_COIN} if spot.holding() > 0 else set())):
         m, p = marks.get(c), mids.get(c)
         if m and p and abs(p / m - 1) >= MOVE_TRIGGER:
@@ -196,7 +208,7 @@ def check(runner: str, now: Optional[pd.Timestamp] = None, mids: Optional[Dict[s
     if reasons or out["moves"]:
         out["fired"] = True
         try:
-            r = act(runner, testnet, now, rates, env)
+            r = act(runner, testnet, now, rates or None, env)
             out["result"] = {k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason") if r.get(k) is not None}
         except Exception as e:                              # ccxt and requests raise many types; the other runners still get their look
             out.update(status="error", reason=f"limit pass failed: {type(e).__name__}: {str(e)[:300]}")
@@ -236,7 +248,7 @@ def run_pass(now: Optional[pd.Timestamp] = None, env: Optional[Mapping[str, str]
 
                 def rates_fn():
                     if "r" not in cache:
-                        cache["r"] = builder_rates(post)
+                        cache["r"] = all_rates(post)
                     return cache["r"]
                 for n in active:
                     for t in (False, True) if n == tnet else (False,):

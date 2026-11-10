@@ -60,6 +60,23 @@ MODES_STALE_H = 24.0
 NET_CRYPTO_CAP, NET_XYZ_CAP = 0.10, 0.10
 # The weekend fade is sized at entry so a move this far against every leg costs at most this share of equity (stress_238 finding 6), then held at that size to the exit.
 FADE_STRESS_MOVE, FADE_STRESS_LOSS = 0.15, 0.04
+# Funding stop, for every held perp leg but the HYPE hedge (registered 2026-11-10, before its backtest was looked at; owner's spec after INIT short paid
+# about -0.22 %/h in a squeeze). Rule: a held leg whose mainnet funding against its side is >= FUNDING_STOP_RATE an hour for FUNDING_STOP_PRINTS
+# consecutive hourly prints is cut to 0 and held out ("funding-stopped") until funding against that side has stayed below FUNDING_STOP_RELEASE
+# for FUNDING_STOP_RELEASE_H hours. Candidates registered: 0.05 %, 0.1 % and 0.2 % an hour. The choice: help (net >= 0) on both halves of the
+# backtest, else the most conservative candidate neutral within noise. Carry holds the side that receives funding, so it should rarely fire there.
+# Result (HL hourly funding where the repo has it, the panel's daily funding / 24 elsewhere; cut and re-entry at the daily close, so late):
+# no candidate helped on both halves of the stack_max proxy (2025-12 to 2026-09): 0.05 % +0.01 % in all (t 0.02), 0.1 % -0.02 % (t -0.04),
+# 0.2 % -0.28 % (t -1.37, negative on both halves). Squeezes kept running: the price given up matched or beat the funding saved.
+# 0.1 % is chosen as the most conservative candidate neutral within noise; it is also the one that helped on both halves of stack_max's base
+# (carry and unlocks netted, 2023-06 to 2026-09, +0.25 %). It is a guard against a runaway rate, not a source of return.
+FUNDING_STOP_CANDIDATES = (0.0005, 0.001, 0.002)
+FUNDING_STOP_RATE = 0.001
+FUNDING_STOP_PRINTS = 2
+FUNDING_STOP_RELEASE = FUNDING_STOP_RATE / 2
+FUNDING_STOP_RELEASE_H = 24.0
+FUNDING_STOP = "funding_stop.json"
+FUNDING_STOP_PREFIX = "funding stop"
 MARGIN_PREFIX = "margin use"
 EMERGENCY_PREFIX = "funding emergency on"
 # One writer of the stack runners' state at a time: the hourly pass (hourly(), stack_testnet.one_pass) and the fast watch share this file.
@@ -289,6 +306,65 @@ def emergency_exits(state: Path, fade: Dict[str, float], rates: Dict[str, float]
     return kept, out
 
 
+def funding_stop_update(state: Path, now: pd.Timestamp, pos: Dict[str, float], rates: Optional[Dict[str, float]], skip: set = frozenset(),
+                        rate: Optional[float] = None) -> Tuple[Dict[str, dict], List[str]]:
+    """Records this hour's funding print against each held perp leg and applies the funding stop. Returns (every stopped coin, those newly stopped).
+    pos: what the venue holds (its sign is the side). skip: legs that keep their own rule (this weekend's fade). The HYPE hedge is never stopped.
+    An hour's print is the latest rate read in it; the fast watch and the hourly pass both record, so two reads in one hour are one print.
+    rates are mainnet's, a share an hour. None (a failed read) changes nothing."""
+    p = Path(state) / FUNDING_STOP
+    s = hx._load(p)
+    stopped: Dict[str, dict] = dict(s.get("stopped") or {})
+    if rates is None:
+        return stopped, []
+    t = FUNDING_STOP_RATE if rate is None else rate
+    release = FUNDING_STOP_RELEASE if rate is None else rate / 2
+    hour = now.floor("h")
+    prints: Dict[str, dict] = {}
+    new: List[str] = []
+    for c, q in sorted(pos.items()):
+        if c == hx.HEDGE_COIN or c in skip or c in stopped or not q or c not in rates:
+            continue
+        side = 1 if q > 0 else -1
+        old = (s.get("prints") or {}).get(c) or {}
+        hrs = {h: v for h, v in (old.get("hours") or {}).items() if pd.Timestamp(h) >= hour - pd.Timedelta(hours=FUNDING_STOP_PRINTS)} if old.get("side") == side else {}
+        hrs[hour.isoformat()] = side * float(rates[c])
+        prints[c] = {"side": side, "hours": hrs}
+        recent = [hrs.get((hour - pd.Timedelta(hours=k)).isoformat()) for k in range(FUNDING_STOP_PRINTS)]
+        if all(v is not None and v >= t for v in recent):
+            stopped[c] = {"side": side, "since": now.isoformat(), "rate": float(rates[c]), "calm_since": None}
+            new.append(c)
+            prints.pop(c)
+    for c, st in list(stopped.items()):
+        if c in new or c not in rates:
+            continue
+        against = int(st["side"]) * float(rates[c])
+        if against >= release:
+            st["calm_since"] = None
+        elif not st.get("calm_since"):
+            st["calm_since"] = now.isoformat()
+        elif now - pd.Timestamp(st["calm_since"]) >= pd.Timedelta(hours=FUNDING_STOP_RELEASE_H):
+            stopped.pop(c)
+            s.setdefault("released", []).append({"coin": c, "at": now.isoformat(), "since": st.get("since")})
+        st["last_rate"] = float(rates[c])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    hx._save(p, {"ran": now.isoformat(), "rate": t, "release": release, "stopped": stopped, "prints": prints, "released": (s.get("released") or [])[-20:]})
+    return stopped, new
+
+
+def funding_stopped(state: Path) -> Dict[str, dict]:
+    return hx._load(Path(state) / FUNDING_STOP).get("stopped") or {}
+
+
+def stop_note(c: str, st: dict) -> str:
+    return f"{FUNDING_STOP_PREFIX}: {c} at {float(st.get('rate', 0.0)) * 100:.2f} %/h"
+
+
+def drop_stopped(legs: Dict[str, float], stopped) -> Dict[str, float]:
+    """Wanted weights with each funding-stopped coin at 0. The HYPE hedge is never stopped."""
+    return {c: (0.0 if c in stopped and c != hx.HEDGE_COIN else w) for c, w in legs.items()}
+
+
 def stack_targets(t: dict, fade: Dict[str, float], extra: Optional[Dict[str, float]] = None) -> dict:
     """hl_core's file holds half of capital in the carry book and a third in the hedge. Here each gets the whole of it, and the fade comes on top, with any added sleeves."""
     perps = {c: 2.0 * float(w) for c, w in t["binance_sleeve_perps"].items()}
@@ -508,6 +584,23 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     fade: Dict[str, float] = {}
     builder = {c for c in venue.account()[1] if c.startswith("xyz:")}
     held = builder - set(want)                              # weekend legs: builder positions no added sleeve holds
+    pos_now = venue.account()[1]
+    fr = rates
+    if fr is None and getattr(venue, "rates_fn", None) is not None:
+        try:
+            fr = venue.rates_fn()
+        except (requests.RequestException, ValueError, KeyError) as e:      # the stop's record waits for the next read; nothing is released on no data
+            extra_notes = extra_notes + [f"could not read funding for the funding stop: {type(e).__name__}"]
+    stopped, new_stops = funding_stop_update(state, now, pos_now, fr, skip=held)
+    still = sorted(c for c in stopped if c != hx.HEDGE_COIN and pos_now.get(c))      # stopped and not yet cut
+    if base is not None and still and not trigger:          # never with no targets file, where a trigger would flatten the whole book
+        trigger = "; ".join(stop_note(c, stopped[c]) for c in still)
+    if stopped:
+        if base is not None:
+            base = {**base, "binance_sleeve_perps": drop_stopped(base["binance_sleeve_perps"], stopped)}
+        want = drop_stopped(want, stopped)
+        older = sorted(c for c in stopped if c not in new_stops)
+        extra_notes = extra_notes + [stop_note(c, stopped[c]) for c in new_stops] + ([f"{FUNDING_STOP_PREFIX} holds out {','.join(older)}"] if older else [])
     hot = emergency_legs(state, venue, held, rates) if limits_only and rates and base is not None else []
     if hot and not trigger:
         trigger = f"{EMERGENCY_PREFIX} {','.join(hot)}"
@@ -517,7 +610,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         note = why or note
         if fade:
             try:
-                fade, closed = emergency_exits(state, fade, venue.rates_fn())
+                fade, closed = emergency_exits(state, fade, fr if fr is not None else venue.rates_fn())
                 if closed:
                     note = f"funding emergency: closed {','.join(closed)} for the rest of the weekend"
             except (requests.RequestException, ValueError, KeyError) as e:      # no rates this hour: the legs stay, and the next look tries again
@@ -550,6 +643,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         if fade and not fade_fixed:                        # the entry size, held to the exit
             fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
     exits = sorted(held - set(fade)) if not limits_only else hot        # weekend legs due out: closed even if the carry targets are stale
+    exits = sorted(set(exits) | set(still))                 # a funding-stopped leg too
     rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=MAX_DD, max_day=MAX_DAY_LOSS, max_order_frac=MAX_ORDER_FRAC, exits=exits)
     rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else "schedule")))
     use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
@@ -565,7 +659,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     done = hx.did_its_job(rec) and not limits_only
     hx._save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0), "margin_use": round(use, 3) if use != float("inf") else None,
                                        "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": sum(1 for w in fade.values() if abs(w * fit.get("fade", 1.0)) > 1e-9), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
-                                       "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
+                                       "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_stopped": sorted(stopped), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if done else last.get("last_traded"),
                                        "extra_applied": applied_extras(rec, want, applied) if done else last.get("extra_applied", {})})
     return rec

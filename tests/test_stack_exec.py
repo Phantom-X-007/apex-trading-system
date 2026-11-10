@@ -960,3 +960,82 @@ def test_a_small_partial_reduction_is_skipped_but_a_full_close_is_sent(tmp_path)
     with pytest.raises(RuntimeError):
         v.submit(Order("AAVE", 1, 0.05, True, 300.0, "0x2"))                           # all of it: goes to the venue
     assert sent
+
+
+# ---- funding stop: a held perp leg paying FUNDING_STOP_RATE against it for two hourly prints is cut and held out
+
+FS_T0 = pd.Timestamp("2026-11-10 09:06")
+
+
+def test_the_funding_stop_needs_two_hourly_prints_not_one(tmp_path):
+    pos = {"INIT": -500.0, "BTC": 1.0}
+    hot = {"INIT": -0.0022, "BTC": 0.0}                                               # shorts pay a negative rate
+    assert s.funding_stop_update(tmp_path, FS_T0, pos, hot) == ({}, [])
+    assert s.funding_stop_update(tmp_path, FS_T0 + pd.Timedelta(minutes=50), pos, hot) == ({}, [])     # the same hour is the same print
+    stopped, new = s.funding_stop_update(tmp_path, FS_T0 + HOUR, pos, hot)
+    assert new == ["INIT"] and set(stopped) == {"INIT"} and stopped["INIT"]["side"] == -1
+    assert s.stop_note("INIT", stopped["INIT"]) == "funding stop: INIT at -0.22 %/h"
+    assert json.loads((tmp_path / s.FUNDING_STOP).read_text(encoding="utf-8"))["stopped"]["INIT"]["rate"] == -0.0022
+
+
+def test_a_print_under_the_rate_or_a_gap_hour_restarts_the_count(tmp_path):
+    pos = {"INIT": -500.0}
+    s.funding_stop_update(tmp_path, FS_T0, pos, {"INIT": -0.0022})
+    s.funding_stop_update(tmp_path, FS_T0 + HOUR, pos, {"INIT": -0.0009})               # under 0.1 %
+    assert s.funding_stop_update(tmp_path, FS_T0 + 2 * HOUR, pos, {"INIT": -0.0022})[1] == []
+    assert s.funding_stop_update(tmp_path, FS_T0 + 4 * HOUR, pos, {"INIT": -0.0022})[1] == []      # hour 3 was not read
+    assert s.funding_stop_update(tmp_path, FS_T0 + 5 * HOUR, pos, {"INIT": -0.0022})[1] == ["INIT"]
+    assert s.funding_stop_update(tmp_path / "long", FS_T0, {"INIT": 500.0}, {"INIT": -0.0022}) == ({}, [])   # a long is paid by it
+
+
+def test_a_stop_is_released_only_after_24_hours_under_half_the_rate(tmp_path):
+    pos = {"INIT": -500.0}
+    s.funding_stop_update(tmp_path, FS_T0, pos, {"INIT": -0.0022})
+    s.funding_stop_update(tmp_path, FS_T0 + HOUR, pos, {"INIT": -0.0022})
+    flat = {}
+    t = FS_T0 + 2 * HOUR
+    s.funding_stop_update(tmp_path, t, flat, {"INIT": -0.0004})                         # under 0.05 %: calm from here
+    s.funding_stop_update(tmp_path, t + 10 * HOUR, flat, {"INIT": -0.0006})             # back over half the rate: the clock restarts
+    s.funding_stop_update(tmp_path, t + 11 * HOUR, flat, {"INIT": -0.0004})
+    assert "INIT" in s.funding_stop_update(tmp_path, t + 34 * HOUR, flat, {"INIT": -0.0001})[0]       # 23 h calm
+    assert "INIT" in s.funding_stop_update(tmp_path, t + 35 * HOUR, flat, None)[0]                     # no read changes nothing
+    assert s.funding_stop_update(tmp_path, t + 35 * HOUR, flat, {"INIT": 0.0})[0] == {}
+    assert json.loads((tmp_path / s.FUNDING_STOP).read_text(encoding="utf-8"))["released"][-1]["coin"] == "INIT"
+
+
+def test_the_hedge_and_a_weekend_leg_are_never_funding_stopped(tmp_path):
+    pos = {"HYPE": -200.0, "xyz:AAA": 10.0}
+    rates = {"HYPE": -0.01, "xyz:AAA": 0.005}
+    for k in range(4):
+        assert s.funding_stop_update(tmp_path, FS_T0 + k * HOUR, pos, rates, skip={"xyz:AAA"}) == ({}, [])
+    assert s.drop_stopped({"HYPE": -0.1, "BTC": 0.2}, {"HYPE": {}, "BTC": {}}) == {"HYPE": -0.1, "BTC": 0.0}
+
+
+def test_a_funding_stopped_leg_is_cut_to_0_and_stays_0_until_released(tmp_path):
+    u = Setup(tmp_path)
+    t0 = pd.Timestamp("2026-11-07 09:00")
+    u.go(t0)
+    assert u.qty()["ETH"] < 0 and u.qty()["BTC"] > 0
+    u.rate = -0.002                                                                     # ETH is short and pays; BTC is long and is paid; HYPE is the hedge
+    assert u.go(t0 + HOUR)[0]["status"] == "watched"                                    # one print
+    r, _ = u.go(t0 + 2 * HOUR)
+    assert r["trigger"] == "funding stop: ETH at -0.20 %/h" and "ETH" not in u.qty() and u.qty()["BTC"] > 0 and u.qty()["HYPE"] < 0
+    assert json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["funding_stopped"] == ["ETH"]
+    u.rate = 0.0
+    for k in (3, 10, 20):
+        r, _ = u.go(t0 + k * HOUR, force=True)                                          # a full rebuild keeps it out
+        assert "ETH" not in u.qty() and any("holds out ETH" in n for n in r.get("notes", []))
+    u.go(t0 + 3 * HOUR + 25 * HOUR, limits_only=True, rates={"ETH": 0.0})               # a limit pass does not bring it back either
+    assert "ETH" not in u.qty()
+    u.go(t0 + 3 * HOUR + 26 * HOUR, force=True)                                         # 24 h under half the rate: released, and back in
+    assert u.qty()["ETH"] < 0 and s.funding_stopped(tmp_path) == {}
+
+
+def test_a_limit_pass_cuts_a_funding_stopped_leg(tmp_path):
+    u = Setup(tmp_path)
+    t0 = pd.Timestamp("2026-11-07 09:00")
+    u.go(t0)
+    u.go(t0 + HOUR, limits_only=True, rates={"ETH": -0.0015})
+    assert "ETH" in u.qty()
+    r, _ = u.go(t0 + 2 * HOUR, limits_only=True, rates={"ETH": -0.0015})
+    assert r["trigger"].startswith("funding stop: ETH") and "ETH" not in u.qty() and u.qty()["BTC"] > 0

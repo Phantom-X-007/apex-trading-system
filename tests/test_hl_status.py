@@ -259,3 +259,16 @@ def test_a_stack_runner_testnet_copy_shows_its_slippage_and_its_refusals(tmp_pat
     assert any(b.startswith("stack_max testnet copy: TESTNET REFUSED") for b in check(**kw, commit_gb=30.0)[1])
     (tmp_path / "plain").mkdir()
     assert not any("TESTNET" in x for x in check(**setup(tmp_path / "plain"), commit_gb=30.0)[0])        # never switched on: no line
+
+
+def test_status_shows_funding_stopped_coins_and_alerts_on_one_still_held(tmp_path):
+    now = pd.Timestamp("2026-11-10 12:00")
+    d = tmp_path / "stack_max"
+    d.mkdir()
+    assert hl_status.funding_stop_lines(d, now) == ([], [])
+    (d / "funding_stop.json").write_text(json.dumps({"stopped": {"INIT": {"side": -1, "since": "2026-11-10T10:00:00", "rate": -0.0022,
+                                                                           "calm_since": "2026-11-10T11:00:00"}}}), encoding="utf-8")
+    lines, bad = hl_status.funding_stop_lines(d, now, {"INIT": 0.0})
+    assert lines == ["  funding stopped (held out): INIT short at -0.22 %/h, 2 h ago, calm 1 of 24 h"] and bad == []
+    lines, bad = hl_status.funding_stop_lines(d, now, {"INIT": -569.0}, label="stack_max runner: ")
+    assert bad == ["stack_max runner: funding-stopped INIT is still held 2.0 h after its stop"]
