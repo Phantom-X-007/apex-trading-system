@@ -934,3 +934,14 @@ def test_the_hourly_pass_waits_for_the_lock_and_never_runs_beside_the_fast_watch
     assert seen == []
     s.hourly(capped=True)
     assert len(seen) == 1 and not s.LOCK.exists()
+
+
+def test_a_testnet_resize_under_the_venue_minimum_is_skipped_not_sent(tmp_path):
+    from apex.desk.execution import Order
+    v = tn.StackTestnetVenue.__new__(tn.StackTestnetVenue)
+    v.state = tmp_path / "testnet"
+    v.state.mkdir()
+    v.real_coin = lambda c: True
+    v.guard = lambda: (_ for _ in ()).throw(AssertionError("nothing may be sent"))
+    f = v.submit(Order("AAVE", 1, 0.02, False, 300.0, "0xabc"))      # $6
+    assert f.ok and f.filled_qty == 0.0 and (tmp_path / tn.SKIPPED).exists()

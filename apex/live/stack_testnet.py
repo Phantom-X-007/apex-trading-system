@@ -45,6 +45,8 @@ OWNED = "owned.json"
 # Testnet spot HYPE is not a market: on 2026-11-09 its reference price was about $4,000 against a perp at about $83, with almost no bids near it.
 # So the HYPE hedge (spot and perp) stays on the paper shadow book, and only the crypto perp legs trade for real. Spot HYPE in the account is left alone.
 PAPER_ON_TESTNET = frozenset({hx.HEDGE_COIN})
+MIN_ORDER_USD = 10.0          # Hyperliquid's minimum order value; a smaller resize is skipped and logged, not sent to fail every hour
+SKIPPED = "testnet_skipped.jsonl"
 REFUSED = "REFUSED"
 STATUS = "testnet_status.json"
 MAX_CLOIDS = 20_000
@@ -198,6 +200,10 @@ class StackTestnetVenue(Venue):
             _append(self.state / SHADOW_FILLS, {**_fill_line(self.runner, "shadow", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok,
                                                              f.filled_qty, f.avg_px, None, error=f.error), "venue": "paper shadow"})
             return f
+        if not o.reduce_only and abs(o.qty) * o.mid < MIN_ORDER_USD:   # the venue rejects it; a real account just stays this close to target
+            _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
+                                                   "usd": round(abs(o.qty) * o.mid, 2), "why": f"under the ${MIN_ORDER_USD:.0f} minimum"})
+            return Fill(o.coin, True, 0.0, None, "")
         self.guard()                                               # outside the try: a failed check stops the cycle, and nothing is sent
         sym, t0 = market_symbol(self.ex, o.coin), int(time.time() * 1000) - 5_000
         oid, fee = None, None
