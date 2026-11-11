@@ -302,13 +302,22 @@ def book_returns(f: pd.DataFrame, close: pd.DataFrame, h: int, cost_bp: float = 
     gross = (held * r1.fillna(0.0)).sum(axis=1)
     cost = held.diff().abs().sum(axis=1)
     cost.iloc[0] = held.iloc[0].abs().sum()
-    live = (held.abs().sum(axis=1) > 0) & r1.notna().any(axis=1)
+    exposed = held.abs().sum(axis=1) > 0
+    live = (exposed & r1.notna().any(axis=1)) | (~exposed & (cost > 0))
     return pd.DataFrame({"gross": gross, "cost": cost * cost_bp / 1e4}).where(live)
 
 
 def daily(x: pd.Series, how: str = "sum") -> pd.Series:
-    """One value a UTC day, for days with enough scored hours: hours of one day share the market's moves, so the day is the sample."""
-    g = x.dropna().groupby(x.dropna().index.floor("D"))
+    """One value per finished UTC day with enough scored hours.
+
+    The last input day is still forming, even after MIN_DAY_HOURS. Wait for an
+    observation in the following day before admitting it to a permanent look.
+    Keep the full input index for this boundary, including unscored gap hours.
+    """
+    if not len(x):
+        return x.copy()
+    settled = x[x.index < x.index.max().floor("D")].dropna()
+    g = settled.groupby(settled.index.floor("D"))
     return (g.sum() if how == "sum" else g.mean())[g.size() >= MIN_DAY_HOURS]
 
 

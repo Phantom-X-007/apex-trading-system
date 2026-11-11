@@ -135,3 +135,36 @@ def test_score_end_to_end_on_a_small_tape(tmp_path, monkeypatch):
     assert "No verdict yet" in tl.status_line(state) and "Running figures below decide nothing" in tl.table(s)
     assert tl.universe_of("@107") is None and tl.universe_of("xyz:DDD") == "xyz" and tl.universe_of("BTC") == "crypto"
     assert not tl.score_due(state) and tl.score_due(state, now=pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=21))
+
+
+def test_a_forming_utc_day_cannot_trigger_the_day_28_book_or_timing_verdict():
+    # Twenty-seven finished days plus an unfinished day with more than 12 hours.
+    close, _ = _grid(n_hours=24 * 27 + 16, seed=3)
+    nxt = close.shift(-1) / close - 1
+    assert tl.cell(nxt, close, 1)["days"] == 27
+    assert tl.cell(nxt, close, 1)["look_days"] == 0
+    assert tl.timing_cell(nxt, close)["ic_days"] == 27
+    assert not tl.timing_cell(nxt, close)["timing"]
+
+
+def test_a_daily_value_is_stable_after_the_next_day_has_started():
+    idx = pd.date_range("2026-11-01", periods=24 + 16, freq="h")
+    x = pd.Series(1.0, index=idx)
+    first = tl.daily(x)
+    assert first.index.tolist() == [pd.Timestamp("2026-11-01")]
+    changed = x.copy()
+    changed.loc["2026-11-02":] = -1000.0
+    pd.testing.assert_series_equal(first, tl.daily(changed))
+
+
+def test_an_exit_to_flat_pays_cost_even_though_no_cohort_is_held_after_it():
+    idx = pd.date_range("2026-11-01", periods=4, freq="h")
+    cols = [f"C{i}" for i in range(20)]
+    f = pd.DataFrame(np.nan, index=idx, columns=cols)
+    f.iloc[0] = np.arange(20)
+    close = pd.DataFrame(100., index=idx, columns=cols)
+    b = tl.book_returns(f, close, 1)
+    assert b.loc[idx[1], "gross"] == pytest.approx(0.)
+    assert b.loc[idx[1], "cost"] == pytest.approx(2 * tl.COST_BP / 1e4)
+    assert b["cost"].sum() == pytest.approx(4 * tl.COST_BP / 1e4)
+    assert b.loc[idx[2]:].isna().all().all()

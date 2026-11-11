@@ -240,6 +240,11 @@ if __name__ == "__main__":
             return r.stdout.strip()[-400:]                              # records wallet positions, refits the learner, scores forward: public reads only
         isolated("fwd_desk", fwd_desk)
 
+        def execution_audit():
+            from scripts.hl_tick import execution_audit as audit
+            return audit()
+        isolated("execution_audit", execution_audit)
+
         def testnet_gap():
             from apex.live import testnet_gap as tg
             g = tg.gap()                                               # why the testnet copy and its paper runner differ; public candles only

@@ -164,6 +164,19 @@ def hour_signals(d: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(out).reindex(columns=["ranked_pos", "big_pos"])
 
 
+def lever_tilt(d: pd.DataFrame) -> pd.Series:
+    """Who is levered, per coin, from one snapshot of both cohorts (HL_EDGE section 56). Each position is weighted by its notional times its
+    wallet's leverage (all notional held over account value, clipped at 3 times CLIP), signed by its side; the sum is over all notional held in
+    the coin, and minus that: coins where the levered money is long are faded. 5 holders needed."""
+    d = d[(d["av"] >= 1_000.0) & (d["coin"] != "")]
+    if not len(d):
+        return pd.Series(dtype=float)
+    lev = (d["value"].abs().groupby(d["wallet"]).sum() / d.groupby("wallet")["av"].first()).clip(upper=3 * CLIP)
+    w = d["value"] * d["wallet"].map(lev)
+    tilt = -w.groupby(d["coin"]).sum() / d["value"].abs().groupby(d["coin"]).sum()
+    return tilt.where(d.groupby("coin")["wallet"].nunique() >= MIN_HOLDERS).dropna()
+
+
 def signals(index: pd.DatetimeIndex, state: Path = STATE) -> Dict[str, pd.DataFrame]:
     """hour x coin for each registered signal, on the tape lab's hours. An hour with no snapshot has no signal; nothing is carried forward."""
     per = {}

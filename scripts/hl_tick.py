@@ -147,12 +147,17 @@ def fwd_desk():
     return limited("import json; from apex import fwd_desk; print(json.dumps(fwd_desk.tick(), default=str))", 45 * 60)
 
 
+def execution_audit():
+    """Derived execution attribution only; cached tape replay, no orders or keys."""
+    return limited("from apex.live import execution_audit as ea; print(ea.status_line(ea.update()))", 10 * 60)
+
+
 def hl_health():
     from apex.hl_status import alert
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "estate": estate, "hl_outcomes": hl_outcomes, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "estate": estate, "hl_outcomes": hl_outcomes, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

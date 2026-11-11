@@ -20,6 +20,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 import os
 import sys
 import urllib.request
@@ -40,6 +41,7 @@ TSA = {"digicert": "http://timestamp.digicert.com", "sectigo": "http://timestamp
 CALENDARS = {"alice": "https://a.pool.opentimestamps.org", "bob": "https://b.pool.opentimestamps.org",
              "finney": "https://a.pool.eternitywall.com", "catallaxy": "https://ots.btc.catallaxy.com"}
 H_MS = 3600_000
+FUNDING_GRACE_H = 2                    # a settlement still absent this long after its hour is the venue's record (a halt), not a short answer
 UPGRADE_AFTER_H = 3                    # Bitcoin takes a few blocks; asking sooner only gets "pending"
 UPGRADES_PER_RUN = 24
 INPUT_DIRS = (Path("data/unlocks"),)   # the schedules the unlock books read: kept as they were on each day, which nothing else does
@@ -130,19 +132,20 @@ def read_targets(spec: dict, now: pd.Timestamp) -> dict:
     return out
 
 
-def last_line(folder: Path) -> Optional[bytes]:
-    """The newest whole line. A line cut off by a crash was never stamped, so it is moved aside, kept, and named in the next line."""
+def last_line(folder: Path, recover: bool = False) -> Optional[bytes]:
+    """Read the newest whole line. Only the explicit writer may recover a torn tail."""
     p = Path(folder) / "ledger.jsonl"
     if not p.exists() or not p.stat().st_size:
         return None
     raw = p.read_bytes()
     if not raw.endswith(b"\n"):
         cut = raw.rfind(b"\n") + 1
-        torn = Path(folder) / "torn"
-        torn.mkdir(exist_ok=True)
-        (torn / f"{hashlib.sha256(raw[cut:]).hexdigest()}.bin").write_bytes(raw[cut:])
-        with open(p, "r+b") as f:
-            f.truncate(cut)
+        if recover:
+            torn = Path(folder) / "torn"
+            torn.mkdir(exist_ok=True)
+            (torn / f"{hashlib.sha256(raw[cut:]).hexdigest()}.bin").write_bytes(raw[cut:])
+            with open(p, "r+b") as f:
+                f.truncate(cut)
         raw = raw[:cut]
     lines = [x for x in raw.split(b"\n") if x]
     return lines[-1] if lines else None
@@ -236,6 +239,38 @@ def spot_pairs(fetch: Callable) -> Dict[str, str]:
     return {lv.SPOT_PREFIX + "HYPE": spot_markets(fetch)["HYPE"]}
 
 
+def funding_rows(coin: str, t0: int, t1: int, fetch: Callable, complete: bool = True) -> List[dict]:
+    """Read every settlement before stamping; an incomplete API answer is unknown. Only recent hours can refuse the line: an hour the venue
+    still has no settlement for FUNDING_GRACE_H after it never had one, and refusing on it would stop the ledger for good. complete=False
+    (a held coin with no mid, delisted or halted) takes what the venue has."""
+    rows, cursor = {}, t0 + 1
+    while cursor <= t1:
+        page = fetch({"type": "fundingHistory", "coin": coin, "startTime": cursor, "endTime": t1})
+        if not isinstance(page, list):
+            raise ValueError(f"invalid funding response for {coin}")
+        if not page:
+            break
+        times = [int(r["time"]) for r in page]
+        if times != sorted(times) or max(times) < cursor:
+            raise ValueError(f"non-progressing funding response for {coin}")
+        for r, t in zip(page, times):
+            if t0 < t <= t1:
+                if not math.isfinite(float(r["fundingRate"])):
+                    raise ValueError(f"invalid funding rate for {coin}")
+                rows[t] = r
+        if len(page) < 500:
+            break
+        cursor = max(times) + 1
+    expected = set(range((t0 // H_MS + 1) * H_MS, t1 // H_MS * H_MS + 1, H_MS))
+    actual = {t // H_MS * H_MS for t in rows}
+    expected = {h for h in expected if complete and t1 - h < FUNDING_GRACE_H * H_MS}
+    if expected - actual:
+        raise ValueError(f"incomplete funding for {coin}: {len(expected - actual)} hourly settlement(s) missing")
+    if len(rows) != len(actual):
+        raise ValueError(f"duplicate hourly funding settlements for {coin}")
+    return [rows[t] for t in sorted(rows)]
+
+
 def gather(prev_entry: dict, reg: dict, targets: Dict[str, dict], now: pd.Timestamp, fetch: Callable, books: Dict[str, dict]) -> dict:
     """What this hour's line is computed from, read from the public API once and written down whole."""
     names = reg["spot_pairs"]
@@ -251,7 +286,8 @@ def gather(prev_entry: dict, reg: dict, targets: Dict[str, dict], now: pd.Timest
     t1 = int(now.timestamp() * 1000)
     inp["funding"] = {}
     for c in sorted(c for c in held if not c.startswith(lv.SPOT_PREFIX)):
-        rows = [r for r in fetch({"type": "fundingHistory", "coin": c, "startTime": t0 + 1, "endTime": t1}) or [] if t0 < int(r["time"]) <= t1]
+        listed = c in inp["mids"]                              # a held coin with no mid is already marked stale by the step; it must not stall the line
+        rows = funding_rows(c, t0, t1, fetch, complete=listed)
         close = {}
         if rows:
             try:                                               # the close of the hour ending at each settlement, which anyone can fetch again
@@ -263,6 +299,8 @@ def gather(prev_entry: dict, reg: dict, targets: Dict[str, dict], now: pd.Timest
         hour = {int(r["time"]): int(r["time"]) // H_MS * H_MS for r in rows}       # settlements land a few ms past the hour
         inp["funding"][c] = [[int(r["time"]), str(r["fundingRate"]), close[hour[int(r["time"])]], "candle"] if hour[int(r["time"])] in close else
                              [int(r["time"]), str(r["fundingRate"]), end, "mid"] for r in rows if hour[int(r["time"])] in close or end is not None]
+        if listed and len(inp["funding"][c]) != len(rows):
+            raise ValueError(f"missing funding settlement price for {c}")
     inp["borrow_apr"] = float(fetch({"type": "borrowLendReserveState", "token": 0})["borrowYearlyRate"])
     inp["l2"] = {}
     for c in sorted(trading):
@@ -292,7 +330,7 @@ def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable
     now = now.floor("s")
     iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     torn_before = set((folder / "torn").glob("*.bin")) if (folder / "torn").exists() else set()
-    last = last_line(folder)
+    last = last_line(folder, recover=True)
     torn = sorted(p.stem for p in (set((folder / "torn").glob("*.bin")) - torn_before)) if (folder / "torn").exists() else []
     if last is None:
         reg = json.loads(json.dumps(REGISTRY))
@@ -361,7 +399,7 @@ def health(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> List[str]
     now = now or pd.Timestamp.now(tz="UTC")
     last = last_line(folder)
     if last is None:
-        return []
+        return ["the forward ledger is part-written and has no complete line"] if p.stat().st_size else []
     e = json.loads(last)
     out = []
     age = (now - pd.Timestamp(e["t"])) / pd.Timedelta(hours=1)

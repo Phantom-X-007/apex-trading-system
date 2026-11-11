@@ -50,7 +50,15 @@ def _json(p: Path) -> dict:
 
 
 def _age_h(iso: Optional[str], now: pd.Timestamp) -> Optional[float]:
-    return (now - pd.Timestamp(iso)) / pd.Timedelta(hours=1) if iso else None
+    if not iso:
+        return None
+    stamp = pd.Timestamp(iso)
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    current = pd.Timestamp(now)
+    if current.tzinfo is not None:
+        current = current.tz_convert("UTC").tz_localize(None)
+    return (current - stamp) / pd.Timedelta(hours=1)
 
 
 def commit_free_gb() -> Optional[float]:
@@ -215,6 +223,20 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 bad.append(f"{b} has FAILED its forward rule")
     if s.get("multi_error"):
         bad.append(f"hl_multi's paper score failed, so its forward record has a gap: {s['multi_error']}")
+    provenance = s.get("carry_provenance") or {}
+    if provenance:
+        lines.append(f"Carry universe: {provenance.get('observed_days', 0)} observed days, {provenance.get('reconstructed_days', 0)} legacy reconstructed; latest {provenance.get('latest_day')}. Reconstructed history is not forward evidence")
+        if provenance.get("funding_missing_latest"):
+            bad.append("carry funding missing on latest day: " + ",".join(provenance["funding_missing_latest"]))
+    else:
+        lines.append("Carry universe: daily provenance awaits first refresh; historical selection is unverified")
+    execution = _json(Path("state/execution_audit/stack_max.json"))
+    if execution:
+        from .live import execution_audit
+        lines.append(execution_audit.status_line(execution))
+        execution_age = _age_h(execution.get("built_at"), now)
+        if execution_age is None or execution_age > 3:
+            bad.append("execution attribution is stale or has no build timestamp; check hourly execution_audit step")
     xyz = _json(Path(shadow) / "xyz_summary.json")
     if xyz:
         xyz_age = _age_h(xyz.get("ran"), now)
@@ -272,6 +294,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         lines.append(tape_lab.status_line())
     from . import fwd_desk
     lines.extend(fwd_desk.status_lines())
+    from . import twap_lifecycle
+    if (twap_lifecycle.STATE / "registry.json").exists():
+        bad.extend(twap_lifecycle.health(now=now))
     out_sum = _json(SHADOW / "outcomes" / "summary.json")
     if out_sum:
         oa = _age_h(out_sum.get("ran"), now)

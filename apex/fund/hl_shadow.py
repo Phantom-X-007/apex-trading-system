@@ -18,6 +18,7 @@ import json
 import math
 import os
 import time
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -114,9 +115,51 @@ def _funding(coin: str, start_ms: int, now_ms: int, fetch: Callable) -> pd.DataF
         if len(b) < 500:
             break
         t = b[-1]["time"] + 1
-    if not rows:
-        return pd.DataFrame(columns=["rate"], dtype=float)
+    if not rows:                                                  # a time index even when empty: funding_daily floors it
+        return pd.DataFrame({"rate": pd.Series(dtype=float)}, index=pd.DatetimeIndex([]))
     return pd.DataFrame({"rate": [float(r["fundingRate"]) for r in rows]}, index=pd.to_datetime([r["time"] for r in rows], unit="ms"))
+
+
+def save_daily(path: Path, new: pd.DataFrame) -> pd.DataFrame:
+    """Append newer dates only, return the stored record used by the verdict.
+
+    Cache re-simulation is diagnostic; it must not revise an already published day.
+    A shared OS lock releases on a crash. Unique temporary files prevent torn output.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with (path.parent / "daily.lock").open("a+b") as lock:
+        if lock.tell() == 0:
+            lock.write(b"0")
+            lock.flush()
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            old = pd.read_parquet(path) if path.exists() else new.iloc[:0]
+            tail = new[new.index > old.index.max()] if len(old) else new
+            if not len(tail) and path.exists():
+                return old
+            merged = pd.concat([old, tail]) if len(old) else tail
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+            os.close(fd)
+            tmp = Path(tmp_name)
+            try:
+                merged.to_parquet(tmp)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return merged
+        finally:
+            lock.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 # ------------------------------------------------------------------------------------------------ hedged carry
@@ -169,16 +212,74 @@ def carry_score(w: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFra
     held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
     _, large = universe(V, TOP, 5e5)
     bp = pd.DataFrame(np.where(large.reindex_like(w).fillna(False), SLIP_LARGE_BP, SLIP_SMALL_BP), index=w.index, columns=w.columns) + PERP_TAKER_BP
+    funding = F.reindex_like(held)
+    missing = held.ne(0) & ~np.isfinite(funding)
+    missing = missing.loc[missing.index >= start]
+    if missing.any().any():
+        raise ValueError("missing held-day funding for " + ",".join(missing.columns[missing.any()]))
     out = pd.DataFrame({"gross": (held * P.pct_change(fill_method=None).fillna(0.0)).sum(axis=1), "fund": (held * F.reindex_like(held).fillna(0.0)).sum(axis=1),
                         "cost": (change * bp * 1e-4).sum(axis=1), "gross_exposure": held.abs().sum(axis=1)})
     out["net"] = out["gross"] - out["fund"] - out["cost"]
     return out[out.index >= start]
 
 
+def funding_daily(hourly: pd.Series) -> pd.Series:
+    """A closed-day funding total needs all 24 distinct finite hourly settlements."""
+    hourly = hourly.replace([np.inf, -np.inf], np.nan)
+    hourly = hourly.groupby(hourly.index.floor("h")).last()
+    groups = hourly.groupby(hourly.index.floor("D"))
+    return groups.sum(min_count=24).where(groups.count() == 24)
+
+
+def carry_universes(V: pd.DataFrame, now: pd.Timestamp, root: Path, count: int = TOP + 15) -> Tuple[pd.DataFrame, dict]:
+    """Freeze the collection list per closed signal day; legacy reconstruction is explicitly labelled.
+
+    Historical lists cannot be observed retrospectively. They use only that day's cached closed
+    volumes, never the latest rank, and remain diagnostics rather than a forward performance record.
+    """
+    folder = Path(root) / "carry_universes"
+    folder.mkdir(parents=True, exist_ok=True)
+    adv = V.fillna(0.0).rolling(30, min_periods=10).mean()
+    mask = pd.DataFrame(False, index=V.index, columns=V.columns)
+    audit = {"observed_days": 0, "reconstructed_days": 0, "latest_day": None}
+    today = now.floor("D")
+    for day, values in adv.iterrows():
+        if day >= today or not values.notna().any():
+            continue
+        path = folder / f"{day:%Y-%m-%d}.json"
+        if not path.exists():
+            source = "observed_closed_volume" if day == today - pd.Timedelta(days=1) else "cached_volume_reconstruction"
+            record = {"day": str(day.date()), "captured_at": now.isoformat(), "source": source,
+                      "coins": list(values.dropna().sort_values(ascending=False, kind="stable").index[:count])}
+            # Publish a complete file without replacing a competing tick's observation.
+            fd, tmp_name = tempfile.mkstemp(dir=folder, suffix=".tmp")
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(record, f, indent=1)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    pass
+            finally:
+                tmp.unlink(missing_ok=True)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record["day"] != str(day.date()) or not isinstance(record["coins"], list):
+            raise ValueError(f"invalid carry universe: {path}")
+        cols = mask.columns.intersection(record["coins"])
+        mask.loc[day, cols] = True
+        audit["observed_days" if record["source"] == "observed_closed_volume" else "reconstructed_days"] += 1
+        audit["latest_day"] = record["day"]
+    return mask, audit
+
+
 def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.get, root: Path = LIVE) -> Dict[str, pd.DataFrame]:
     now_ms = int(now.timestamp() * 1000)
     meta = fetch({"type": "meta"})
-    coins = [u["name"] for u in meta["universe"] if not u.get("isDelisted")]
+    listed = {u["name"] for u in meta["universe"] if not u.get("isDelisted")}
+    coins = sorted(listed | {p.stem for p in (root / "d1").glob("*.parquet")})
     start = int((now - pd.Timedelta(days=HISTORY_DAYS)).timestamp() * 1000)
     close, vol = {}, {}
     for c in coins:
@@ -186,8 +287,8 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
         if len(d):
             close[c], vol[c] = d["c"], d["c"] * d["v"]
     P, V = pd.concat(close, axis=1).sort_index(), pd.concat(vol, axis=1).sort_index()
-    adv = V.fillna(0.0).rolling(30, min_periods=10).mean().iloc[-1]
-    wanted = list(adv.sort_values(ascending=False).index[:TOP + 15])
+    membership, provenance = carry_universes(V, now, root)
+    wanted = list(membership.columns[membership.iloc[-1]])
     today = now.floor("D")
     sig = {}
     for c in wanted:
@@ -205,14 +306,33 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
             have = _merge(path, pd.concat(got).to_frame("p"))
         if len(have):
             sig[c] = rebuild_funding(have["p"])
+    # A coin leaving today's collection list keeps its previously recorded premium history.
+    for c in P.columns.difference(list(sig)):
+        path = root / "premium" / f"{c}.parquet"
+        if path.exists():
+            have = pd.read_parquet(path)
+            if len(have):
+                sig[c] = rebuild_funding(have["p"])
     B = pd.concat(sig, axis=1).reindex(P.index) if sig else pd.DataFrame(index=P.index)
     known = B.rolling(7, min_periods=5).sum().shift(1)            # at a day's close, that day's premium file has not been published yet
     F = {}
-    for c in wanted:
-        f = _merge(root / "funding" / f"{c}.parquet", _funding(c, int((now - pd.Timedelta(days=12)).timestamp() * 1000), now_ms, fetch))["rate"]
-        F[c] = f.groupby(f.index.floor("D")).sum()
-    F = pd.concat(F, axis=1).reindex(P.index).reindex(columns=P.columns).fillna(0.0)
-    return {"P": P, "V": V * 1.0, "signal": (-known).reindex(columns=P.columns), "F": F}
+    for c in P.columns:
+        path = root / "funding" / f"{c}.parquet"
+        since = int((min(now - pd.Timedelta(days=12), START - pd.Timedelta(days=1))).timestamp() * 1000)    # a new cache covers every scored day
+        if path.exists():                                         # a run missed for longer than 12 days resumes from its cache, not leaving a hole
+            cached = pd.read_parquet(path)
+            if len(cached):
+                since = min(since, int(cached.index.max().timestamp() * 1000) + 1)
+        f = _merge(path, _funding(c, since, now_ms, fetch))["rate"]
+        F[c] = funding_daily(f)
+        last = P[c].last_valid_index()
+        if c not in listed and last is not None and len(f) and not np.isfinite(F[c].get(last, np.nan)):
+            day = f[f.index.floor("D") == last]                   # settlements stop at a delisting: its last priced day pays what the venue settled
+            F[c] = pd.concat([F[c].drop(last, errors="ignore"), pd.Series([float(day.groupby(day.index.floor("h")).last().sum())], index=[last])]).sort_index()
+    F = pd.concat(F, axis=1).reindex(index=P.index, columns=P.columns)
+    provenance["funding_missing_latest"] = list(F.columns[F.iloc[-1].isna() & P.iloc[-1].notna()])
+    return {"P": P, "V": V * 1.0, "signal": (-known).reindex(columns=P.columns).where(membership), "F": F,
+            "carry_provenance": provenance}
 
 
 # ------------------------------------------------------------------------------------------------ verdicts
@@ -311,13 +431,13 @@ def multi_score(carry_net: pd.Series, trend_net: pd.Series, hype_net: pd.Series,
 def score_multi(d: Dict[str, pd.DataFrame], carry_net: pd.Series, hype_net: pd.Series, state: Path) -> dict:
     tw = trend_weights(d["P"], d["V"])
     trend = carry_score(tw, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
-    trend.to_frame("net").to_parquet(state / "trend_daily.parquet")
+    trend = save_daily(state / "trend_daily.parquet", trend.to_frame("net"))["net"]
     if len(tw):                                            # full_stack_max's runner adds trend at TREND_SCALE, as score_stack_max does
         save_targets(state / "trend_targets.json", sleeve_targets(tw.iloc[-1] * TREND_SCALE, str(tw.index[-1].date())))
     out = {}
     for label, vol, verdict in (("multi_10", 0.10, verdict_core), ("multi_20", 0.20, verdict_turbo), ("multi_30", 0.30, verdict_turbo)):
         r = multi_score(carry_net, trend, hype_net, vol)
-        r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        r = save_daily(state / f"{label}_daily.parquet", r.to_frame("net"))["net"]
         out[label] = verdict(r)
     return out
 
@@ -338,7 +458,7 @@ def score_pm(hype: pd.DataFrame, carry_net: pd.Series, borrow: pd.Series, state:
     out = {}
     for label, units in PM_LEVELS:
         r = core_score(carry_net, pm_hype(hype, units, borrow=rate)[0], start=MULTI_START)
-        r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        r = save_daily(state / f"{label}_daily.parquet", r.to_frame("net"))["net"]
         out[label] = verdict_core(r)
     return out
 
@@ -364,7 +484,7 @@ def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Ser
         w = carry_weights(d["signal"], d["P"], d["V"], days=tuple(range(7)), top=top, floor=floor)
         raw = carry_score(w, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
         r = core_score(raw, sleeve, start=MULTI_START, fallback=scale)
-        r.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        r = save_daily(state / f"{label}_daily.parquet", r.to_frame("net"))["net"]
         out[label] = verdict_core(r)
         if label == "pm_core_w":                           # cluster 141: the same book with no coin past COIN_CAP of capital
             scale = sleeve_scale(raw, MULTI_START, scale)
@@ -373,7 +493,7 @@ def score_stagger(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Ser
                 net = carry_score(capped, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
                 j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
                 c = 0.5 * j["c"] + 0.5 * j["h"]
-                c.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+                c = save_daily(state / f"{name}_daily.parquet", c.to_frame("net"))["net"]
                 out[name] = verdict_core(c) if k == 1.0 else verdict_turbo(c)
             save_targets(state / "stack_c_targets.json", capped_targets(w, raw, hype, scale_fallback=WIDE_SCALE))
     return out
@@ -413,7 +533,7 @@ def score_unlock(d: Dict[str, pd.DataFrame], state: Path, root: Optional[Path] =
         scale = sleeve_scale(raw, MULTI_START, UNLOCK_SCALE)
         capped = w.mul(scale.reindex(w.index).fillna(scale.iloc[0] if len(scale) else UNLOCK_SCALE), axis=0).clip(-COIN_CAP, COIN_CAP)
         net = carry_score(capped, P, V, d["F"], start=MULTI_START)["net"]
-        net.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        net = save_daily(state / f"{name}_daily.parquet", net.to_frame("net"))["net"]
         latest = w.iloc[-1]
         out[name] = {**verdict_turbo(net), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum())}
     return out
@@ -446,7 +566,7 @@ def score_net(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Series,
         net = carry_score(net_w, P, V, d["F"], start=MULTI_START)["net"]
         j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
         c = 0.5 * j["c"] + 0.5 * j["h"]
-        c.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        c = save_daily(state / f"{name}_daily.parquet", c.to_frame("net"))["net"]
         out[name] = verdict_turbo(c)
         if name == "pm_core_n":
             f = hype.attrs.get("funding")
@@ -482,7 +602,7 @@ def score_net_more(d: Dict[str, pd.DataFrame], hype: pd.DataFrame, borrow: pd.Se
         net = carry_score(held, P, V, d["F"], start=MULTI_START)["net"]
         j = pd.concat({"c": net, "h": sleeve[sleeve.index >= MULTI_START]}, axis=1).dropna()
         c = 0.5 * j["c"] + 0.5 * j["h"]
-        c.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        c = save_daily(state / f"{name}_daily.parquet", c.to_frame("net"))["net"]
         out[name] = verdict_turbo(c)
 
     for name, sig in signals.items():
@@ -504,10 +624,10 @@ def score_ml(d: Dict[str, pd.DataFrame], state: Path, train: Optional[Callable] 
     """Cluster 78, scored from MULTI_START with a model frozen on data that ends before it. Paper only. Trained on Binance's record and applied to this venue's data, where it has never run."""
     from ..hl_quant import frozen_model, live_signal, neutral_weights      # here because hl_quant reaches into the research modules
     model = frozen_model(state / "xs_ml_net.joblib", train)
-    w = neutral_weights(live_signal(model, d["P"], d["V"], d["F"]), d["P"], d["V"], live=True)
+    w = neutral_weights(live_signal(model, d["P"], d["V"], d["F"].fillna(0.0)), d["P"], d["V"], live=True)
     raw = carry_score(w, d["P"], d["V"], d["F"], start=MULTI_START)["net"]
     r = raw * sleeve_scale(raw, MULTI_START, ML_SCALE) if len(raw) else raw
-    r.to_frame("net").to_parquet(state / "xs_ml_net_daily.parquet")
+    r = save_daily(state / "xs_ml_net_daily.parquet", r.to_frame("net"))["net"]
     latest = w.iloc[-1]
     save_targets(state / "ml_targets.json", sleeve_targets(latest * next_scale(raw, ML_SCALE), str(w.index[-1].date())))   # for full_stack_max's runner
     return {"xs_ml_net": {**verdict_turbo(r), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum())}}
@@ -576,21 +696,22 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
              "rotation_calm": (rotation_book(data, margin=True, max_rise=MAX_RISE)[0], verdict_yield)}
     for name, (r, verdict) in books.items():
         r = r[r.index >= START]
-        r.to_frame("net").to_parquet(state / f"{name}_daily.parquet")
+        r = save_daily(state / f"{name}_daily.parquet", r.to_frame("net"))["net"]
         out[name] = verdict(r)
     d = refresh_carry(now, fetch, get)
+    out["carry_provenance"] = d.get("carry_provenance", {})
     w = carry_weights(d["signal"], d["P"], d["V"])
     sc = carry_score(w, d["P"], d["V"], d["F"])
-    sc.to_parquet(state / "carry_daily.parquet")
+    sc = save_daily(state / "carry_daily.parquet", sc)
     latest = w.iloc[-1]
     out["binance_carry"] = {**verdict_carry(sc["net"]), "as_of": str(w.index[-1].date()), "longs": int((latest > 0).sum()), "shorts": int((latest < 0).sum()),
                             "signal_coins": int(d["signal"].iloc[-1].notna().sum())}
     core = core_score(sc["net"], books["hype_carry"][0])
-    core.to_frame("net").to_parquet(state / "hl_core_daily.parquet")
+    core = save_daily(state / "hl_core_daily.parquet", core.to_frame("net"))["net"]
     out["hl_core"] = verdict_core(core)
     for label, vol in (("core_turbo_20", 0.20), ("core_turbo_30", 0.30)):
         t = turbo_score(sc["net"], books["hype_carry"][0], vol)
-        t.to_frame("net").to_parquet(state / f"{label}_daily.parquet")
+        t = save_daily(state / f"{label}_daily.parquet", t.to_frame("net"))["net"]
         out[label] = verdict_turbo(t)
     live_net = sc["net"]
     next_day = live_net.index[-1] + pd.Timedelta(days=1) if len(live_net) else START

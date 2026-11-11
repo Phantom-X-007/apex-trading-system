@@ -539,3 +539,103 @@ def test_review_4_the_scoreboard_calls_funding_and_borrow_modelled(world):
     folder = three_hours(world)
     text = "\n".join(L.board_lines(folder, world[1]))
     assert "modelled" in text
+
+
+def test_missing_funding_response_refuses_new_line_without_rewriting_prefix(world):
+    folder, _, venue, outside = world
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1))
+    prefix = (folder / 'ledger.jsonl').read_bytes()
+    def missing(body):
+        return [] if body['type'] == 'fundingHistory' else venue(body)
+    with pytest.raises(ValueError, match='funding'):
+        L.run(folder, now=T0 + pd.Timedelta(hours=2), fetch=missing, send=outside)
+    assert (folder / 'ledger.jsonl').read_bytes() == prefix
+
+
+def test_long_funding_gap_pages_all_settlements():
+    venue = Venue()
+    t0 = T0
+    calls = []
+    def paged(body):
+        r = venue(body)
+        if body['type'] == 'fundingHistory':
+            calls.append(body['startTime'])
+            return r[:500]
+        return r
+    prev = {'t': str(t0)}
+    reg = {'spot_pairs': {}, 'books': {'b': {'kind': 'core'}}, 'band': 0.003}
+    book = {'b': {'units': {'BTC': 1.}, 'applied': {'BTC': 0.1}}}
+    result = L.gather(prev, reg, {'b': {'body': None}}, t0 + pd.Timedelta(hours=501), paged, book)
+    assert len(result['funding']['BTC']) == 501
+    assert len(calls) == 2 and calls[1] > calls[0]
+
+
+def test_empty_funding_inside_same_hour_is_legitimately_zero():
+    venue = Venue()
+    def empty(body):
+        return [] if body['type'] == 'fundingHistory' else venue(body)
+    reg = {'spot_pairs': {}, 'books': {'b': {'kind': 'core'}}, 'band': 0.003}
+    book = {'b': {'units': {'BTC': 1.}, 'applied': {'BTC': 0.1}}}
+    result = L.gather({'t': str(T0)}, reg, {'b': {'body': None}}, T0 + pd.Timedelta(minutes=30), empty, book)
+    assert result['funding']['BTC'] == []
+
+
+def test_status_and_due_never_recover_or_truncate_a_torn_tail(world):
+    folder = three_hours(world)
+    path = folder / 'ledger.jsonl'
+    with path.open('ab') as f:
+        f.write(b'{"torn":')
+    before = path.read_bytes()
+    issues = L.health(folder, T0 + pd.Timedelta(hours=4))
+    L.due(folder, T0 + pd.Timedelta(hours=4))
+    assert path.read_bytes() == before
+    assert any('part-written' in x for x in issues)
+    assert not (folder / 'torn').exists()
+
+
+def test_status_reports_a_ledger_with_only_an_incomplete_genesis(tmp_path):
+    folder = tmp_path / 'ledger'
+    folder.mkdir()
+    path = folder / 'ledger.jsonl'
+    path.write_bytes(b'{"unfinished":')
+    assert any('part-written' in issue for issue in L.health(folder, T0))
+    assert path.read_bytes() == b'{"unfinished":'
+
+
+def test_repeated_full_funding_page_fails_instead_of_looping():
+    t0 = int(T0.timestamp() * 1000)
+    first = (t0 // H + 1) * H
+    page = [{'time': first + h * H + 3, 'fundingRate': '0.00001'} for h in range(500)]
+    with pytest.raises(ValueError, match='non-progressing funding'):
+        L.funding_rows('BTC', t0, t0 + 501 * H, lambda body: page)
+
+
+def test_a_settlement_the_venue_never_published_does_not_stop_the_ledger_for_good():
+    """A chain halt leaves an hour with no settlement for ever; only the recent hours may refuse, or every later line would refuse too."""
+    t0 = int(T0.timestamp() * 1000)
+    halted = (t0 // H + 1) * H                                   # the first hour in the window never settles
+    def rows(t1):
+        return [{'time': h + 3, 'fundingRate': '0.00001'} for h in range((t0 // H + 1) * H, t1 // H * H + 1, H) if h != halted]
+    t1 = halted + 30 * 60_000                                    # 30 min later: may still be a short answer, refused
+    with pytest.raises(ValueError, match='incomplete funding'):
+        L.funding_rows('BTC', t0, t1, lambda body: rows(t1))
+    t1 = halted + 2 * H + 7 * 60_000                             # two hours on and still absent: the venue's record, the line is written
+    got = L.funding_rows('BTC', t0, t1, lambda body: rows(t1))
+    assert [r['time'] // H * H for r in got] == [halted + H, halted + 2 * H]
+    with pytest.raises(ValueError, match='incomplete funding'):  # the newest hour missing still refuses
+        L.funding_rows('BTC', t0, t1, lambda body: rows(t1)[:-1])
+
+
+def test_a_held_coin_with_no_mid_and_no_funding_does_not_stop_the_ledger():
+    """A delisted coin keeps its units (no mid, no trade, marked stale by the step); the venue has no settlements for it any more."""
+    venue = Venue()
+    def delisted(body):
+        if body['type'] == 'fundingHistory' and body['coin'] == 'ETH':
+            return []
+        r = venue(body)
+        return {c: v for c, v in r.items() if c != 'ETH'} if body['type'] == 'allMids' else r
+    reg = {'spot_pairs': {}, 'books': {'b': {'kind': 'core'}}, 'band': 0.003}
+    book = {'b': {'units': {'BTC': 1., 'ETH': -2.}, 'applied': {'BTC': 0.1, 'ETH': -0.1}}}
+    result = L.gather({'t': str(T0)}, reg, {'b': {'body': None}}, T0 + pd.Timedelta(hours=3), delisted, book)
+    assert result['funding']['ETH'] == [] and len(result['funding']['BTC']) == 3

@@ -196,6 +196,7 @@ def test_the_desk_scores_each_source_on_its_own_holds_and_has_no_verdict_early(t
     monkeypatch.setattr(fd.desk_books, "status_line", lambda: "")
     monkeypatch.setattr(fd.declared_flow, "status_line", lambda: "")
     monkeypatch.setattr(fd.gate_recorder, "status_line", lambda: "")
+    monkeypatch.setattr(fd.twap_lifecycle, "status_line", lambda: "")
     assert "No verdict yet" in fd.status_lines(tmp_path)[-1]
 
 
@@ -204,4 +205,5 @@ def test_one_source_failing_does_not_stop_the_other(monkeypatch):
     monkeypatch.setattr(fd.kronos_fwd, "tick", lambda: {"status": "off"})
     monkeypatch.setattr(fd.declared_flow, "record", lambda: {"status": "ok", "new": 2})
     monkeypatch.setattr(fd.gate_recorder, "record", lambda: {"upbit_flags": 5})
-    assert fd.record() == {"wallets": "failed: ConnectionError: venue down", "twaps": "ok", "gates": {"upbit_flags": 5}, "model": "off"}
+    monkeypatch.setattr(fd.twap_lifecycle, "record", lambda: {"status": "ok"})
+    assert fd.record() == {"wallets": "failed: ConnectionError: venue down", "twaps": "ok", "twap_lifecycle": "ok", "gates": {"upbit_flags": 5}, "model": "off"}

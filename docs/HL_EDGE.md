@@ -2350,3 +2350,97 @@ bars only; the function returns what it returned before.
 **Still open:** `hl_shadow.refresh_carry` scores a day with the 65-coin list of the day it runs. Days already stored are frozen, so from here it
 touches only the newest day, a day late at most. It needs a stored list per day to close, and is left for the owner.
 
+
+## 49. Carry provenance and final-day audit (registered 2026-11-11, before audit comparisons)
+
+Audit only, no new signal or verdict read. Preserve each observed carry input universe by UTC decision day; never relabel a list captured today as known on an earlier day. Keep cached premium histories available even after a coin leaves the collection list, and collect funding for every priced coin rather than only today's top 65. Existing scored files and the time-stamped forward ledger are not rescored. Missing historical membership stays explicitly unavailable. Tests must change later liquidity ranks without changing earlier stored membership. Any comparison runs read-only in memory; any saved summaries replaced are backed up first. Compare stored tape summaries with final-day aggregation only, report scored-day changes and whether any verdict was affected. Desk live price gaps refuse the decision and retry; they never silently remove held P&L or one side of a proposed book.
+
+## 50. Execution attribution diagnostic (registered 2026-11-11, before tape replay)
+
+Read-only diagnostic on all existing successful testnet perp fills: both fill- and notional-weighted slippage, coin contributions, and first-to-last fill spans per cycle. Replay identical sizes and sides against the last mainnet BBO/L2 snapshot at or before each fill, with maximum ages 2 seconds / 15 seconds. Report spread, depth and missing/insufficient-depth coverage explicitly. Mainnet tape cannot establish testnet spread or counterfactual savings. No fitted parameter, cost assumption, order policy, trading hypothesis or verdict changes; zero new verdict reads.
+
+## 51. Observed abandoned TWAP demand (registered 2026-11-11, before first live payload)
+
+New public source: native Hyperliquid twapHistory, independently documented by the nktkas/hyperliquid SDK and userTwapHistory websocket schema. Poll only wallets already observed by declared_flow, at most 40 per hour, oldest successful poll first. Preserve raw snapshots, completion times, actual executedSz/executedNtl, and terminal status. Disappearance is never a cancellation. Dedupe by wallet, TWAP identity, status and event time. Ignore reduce-only/spot/impossible sizes and events before recorder start or after observation.
+
+Separate daily paper book `twap_abort`: minus signed unfilled quantity of explicit terminated/stopped/error orders observed in the preceding 24 hours, valued at decision mid / taped 24-hour taker notional. Only nonzero observed abandoned-demand coins carry a signal; at least 12 eligible crypto perps or flat. Latest poll must complete within 2 hours of the reading, with at least one success and no failed/malformed wallet responses; missing source means no decision for this book, not a zero signal. Existing scheduled-flow books and the six-member blend stay as registered. Same daily clock, rank entry/holding band, live mids, 7 bp per dollar traded and recorded funding as section 46. Start from first eligible observation, never backfill.
+
+Four new reads at days 28, 56, 112 and 182: total 1,200 (previously 1,196), t >= 3.9 and both halves positive. No verdict read now, no capital or orders. Sparse events may leave this book flat throughout; no threshold will be relaxed. Risk: cancellation may be repricing after news, not abandoned information.
+
+### Section 49 implementation and observed impact
+
+`carry_universes` now freezes a top-65 collection list per closed signal day in `data/hl/live/carry_universes`. Legacy dates are explicitly labelled `cached_volume_reconstruction`, captured now, not represented as observed then. First stored set: one recent day and 145 reconstructed days through 2026-11-10, on 179 cached coins. Cached premiums remain readable after a coin leaves today's top 65. Cached delisted names stay in the price panel. Funding is requested for every priced coin; a day requires 24 distinct finite hourly settlements, and missing held-day funding raises rather than silently becoming zero. The scoring tick reports the failure instead of writing a fabricated result. Snapshot publication uses a complete, fsynced temporary file and an exclusive hard link, so competing ticks cannot replace or read a half-written observation.
+
+Read-only membership comparison (`reports/carry_provenance_49/report.json`): November 5-6 originally selected MET/ZK where today's list selects INIT/RUNE; November 7-8 selected OP/ZK instead of INIT/RUNE; November 9 selected ZK instead of PENDLE. This establishes historical membership drift, not the authentic historical position or its return. **Existing published figure change: 0 bp**; no historical score was repaired or rescored. The roughly 36 bp concern recorded in section 45 is not claimed as a measured correction here. Historical membership and unavailable premium observations cannot be recovered honestly. The time-stamped ledger remains the sole performance record.
+
+## 52. Final-day and desk accounting faults (2026-11-11, no new reads)
+
+Four reproduced faults: tape/forward-desk `daily` admitted a UTC day after 12 hours while it could still change; desk decisions silently dropped missing or invalid live marks; missing funding coins/hours/rates became zero; desk totals omitted initial build costs already charged in journal equity. Final-day aggregation now waits for the next observed date. Invalid marks and incomplete funding return explicit refusal statuses and append no decision. Desk totals use the recorded equity including entry cost. These are accounting corrections, not changes to registered signal, holding band, costs or verdict bar.
+
+Failing regressions were observed before fixes. In-memory actual comparison (`reports/desk_audit_20261111.json`): 78 tape cells and 27 forward-desk cells, newest observation 2026-11-11 10:00, **zero numerical/day/verdict changes** because the newest day had not reached 12 hours. No desk journal existed, so all desk historical figure changes are zero. A synthetic entry followed by +1% reports +0.9293% rather than +1.00%, a 7.07 bp correction including compounding. No journal, verdict file or forward ledger was rewritten; no state was rescored. Missing tape may now block a desk indefinitely, which is reported rather than priced as free funding. The tape lab itself retains its registered price-minus-trading-cost design, which omits funding and drift in units; it is not an economic net-return record.
+
+## 53. Published carry days survive later refreshes (2026-11-11, no new reads)
+
+Review of section 49 found that fixing membership alone was insufficient: `hl_shadow` still overwrote its daily histories, including core/PM/turbo/ML/unlock/netted books, on each simulation. A regression changed earlier carry inputs and observed a published PM day change from +0.00173 to -0.0173. All daily writers now use `save_daily`: preserve the published prefix, append only strictly later dates, atomically publish under a shared OS lock, and compute verdicts from the stored prefix. A refresh cannot silently rewrite history or add a day inside an already published span. This preserves known faulty old scored figures as legacy diagnostics; it does not rehabilitate them as performance. Targets remain built from current registered rules. The immutable forward ledger is untouched and will record the changed code hash normally.
+
+Actual historical figure change: **0 bp**. No historical daily file was rewritten during this work, so no state repair backup was needed. Any future deliberate correction requires a separate backup and explicit impact report; this writer does not implement one. Interrupted universe JSON publication and missing/partial held funding also received failing regressions before their fixes.
+
+### Section 50 measured result and wiring
+
+`python -m apex.live.execution_audit --output reports/execution_audit_50.json` measured 102 testnet fills, $1,690.63: +6.4949 bp per dollar and +6.4285 bp per fill. Mainnet replay covers 51 fills / 52.998% of dollars: 2.88217 bp sweep against a fresh quote, split into 1.25817 bp same-book spread, 0.00045 bp depth beyond the touch and 1.62355 bp asynchronous book/quote movement. Missing coverage is not assumed cheap. Cycle-to-fill-log delay: median 33.445 seconds, maximum 57.471 seconds. The cached decision mid, sequential order loop and optional fee lookup conflate spread with reference aging; the fill log timestamp is after the response, not an exchange arrival timestamp. Old recordings cannot identify the testnet spread/drift split.
+
+The tiny order sizes show no material mainnet depth cost on covered observations, so slicing them is not supported as an improvement. No measured savings claim, execution-policy change, fee/slippage assumption change or new verdict read follows. No extra per-order HTTP request was added, since it would itself delay execution. The registered 60-cycle timing experiment stays intact. Full report: `reports/execution_audit_50.md`. Incremental attribution runs through both hourly ticks with a 10-minute process limit and appears in `hl_status`. Existing strategy figure change: zero.
+
+### Section 51 operational result and sources
+
+Native TWAP lifecycle recording, source availability alerts and the separate twap_abort daily paper book are wired through fwd_desk in both existing ticks. The previous eleven books and blend retain their definitions. Missing lifecycle skips only this book, allowing a later same-day retry without duplicate decisions; healthy sparse coverage is flat. An OS lock prevents overlapping polls, requests are paced, and HTTP429 stops the poll. No new task or service was installed.
+
+The endpoint schema was confirmed, but an existing test initially lacked a mock for the new recorder and made extra public polls during concurrent tests. That was corrected; 37,575 archived lifecycle events remain, including history explicitly excluded from pre-recorder signals. The latest real poll had 38 failures / 40 requests (HTTP429), and is unavailable for decisions. The next existing hourly tick is the operational check of pacing; no success is claimed in advance. No paper-book decision or performance evidence yet.
+
+What was read, kept and rejected is itemised with primary links in `docs/TWAP_LIFECYCLE_SOURCES.md`: native venue/SDK lifecycle schema retained; OrderFlow's CVD/footprint library rejected as already covered; October 2026 *From Alpha to Execution* abstract retained for urgency/impact accounting, its modelled schedule savings rejected as unvalidated here. Abstract only, not a full-paper replication. Research/source reads created no performance looks; the one new book reserves four looks, total **1,200**, t **3.9**, both halves positive, days **28/56/112/182** only.
+
+**Section 52 follow-through:** the same unscored opening cost was also absent from the verdict t-statistic, even after the displayed total was fixed. A 28-interval synthetic record reproduced this (t about 2.4e16 instead of 38.96 with its opening cost included). Unscored opening cash flows now compound into the next scored holding interval; days, cost rate and threshold are unchanged. Turnover includes build costs too. Actual figure impact remains zero because no desk journal exists.
+
+## 54. Exit trading costs remain charged when a tape book goes flat (registered audit 2026-11-11, before comparison)
+
+Audit only, no new reads or rule changes. A synthetic disappearance of all signals after entry showed `book_returns` masking the next hour's liquidation cost because held weights were zero. Correct behavior retains a cost-only exit row at the registered 7 bp, with no invented price return. Regression first, then fix; existing stored summaries and verdict files will not be rescored during this audit. Historical state figure changes are zero unless explicitly measured and reported.
+
+**Additional review scope being closed:** native lifecycle events must be available only after the whole polling batch completes; decision ranks must value abandoned units at actual decision mids as section 51 registered. Pre-existing lifecycle rows without a batch completion timestamp remain archived but unavailable. Durability recovery must back up an incomplete JSONL tail and preserve valid prefixes; malformed complete lines cause explicit alerts. No economic performance claim follows.
+
+## 55. Ledger collection refuses incomplete funding; status is read-only (2026-11-11, no new reads)
+
+Synthetic failures showed an empty successful funding response being stamped as zero, 501 hours truncated at the endpoint's 500-row cap, and a status check truncating a torn ledger tail. Funding collection now pages with monotonic progress, validates finite rates and expected hourly settlement coverage, and refuses a new line when coverage or a settlement price is absent. An interval wholly inside one hour correctly needs no settlement. At an exact hour boundary, refusal until publication completes is conservative. Status/due reads preserve all bytes; only the explicit writer performs its existing backed-up torn-tail recovery. Registry, costs and prior lines are unchanged.
+
+`python -m pytest -q tests/test_ledger.py tests/test_hl_status.py`: **68 passed in 4.62s**. Read-only actual audit: 77 lines, 4,850 held-coin intervals, 5,124 expected settlements, 5,124 recorded, zero missing. Ledger bytes compared unchanged. Historical value corrections: **0**. Offline verification cannot prove source completeness by itself; these guards establish completeness before new lines are stamped.
+
+**Operational attribution alert:** stale or missing execution-report build timestamps now alert after three hours; UTC-aware report timestamps are normalised before age checks. Targeted tick/status verification: **46 passed in 2.59s**. No trading rule or execution policy changed.
+
+## 56. Two cohorts no signal read: fresh wallets and levered wallets (registered 2026-11-11, before any value of either was read)
+
+A strategy-gap sweep (reports/strategy_gap_20261111.md, git-ignored) set the system's inventory against the usual crypto-perp and open-source
+families: 19 paper strategies running, about 95 forward records, about 230 closed clusters. Every family named was covered under some name, closed,
+or blocked by data this machine cannot reach (option skew: Deribit; Coinbase premium: certificate failure; exchange netflows: paid). The two gaps
+are cohorts the recorders already collect. Not drafted from the sweep: macro_day (a backtest of a family with a poor record here, sec 34),
+outcome_drift and expiry_week (low plausibility).
+
+- `fresh_flow` (apex/fresh_flow.py): net taking per coin by taker wallets first seen on the tape in the last 7 days (wallets taking $1,000 or more
+  in a coin-hour, the tape lab's floor), over the hour's taker notional. Undefined before 2026-12-04, when the tape holds 28 days. Scored by
+  fwd_desk on crypto perps at holds 1, 4 and 24 with the timing cell; desk book `fresh_fade` is minus its 24-hour sum. First build: 149 hours,
+  63,035 taker wallets; no value shown.
+- `lever_fade` (wallet_book.lever_tilt, desk book only): each recorded position weighted by its notional times its wallet's leverage (all notional
+  over account value, clipped at 9), signed, over all notional in the coin, and minus that; 5 holders. Both cohorts of the wallet book.
+
+Same clock, band, prices, cost and looks as section 46. Reads: fresh_flow 3 holds and the timing cell at four looks (16), two books at four looks
+(8): 1,224 with all earlier reads. The bar stays at 3.9.
+
+**Desk funding gaps (amends section 52).** Section 52 made a missing tape funding hour block a decision. The window starts at the previous decision
+and never moves, so one recorder gap inside a held day (the tape covers 97 % of hours) would block all books for good. A missing hour is now
+charged the coin's mean recorded rate over the hours held, a coin with none recorded is charged nothing, and every such coin-hour is counted in
+the journal (`funding_estimated_h`). A missing mid still blocks, as section 52 set; a held coin delisted would need the owner.
+
+**Review of the Codex pass (sections 49 to 55), 2026-11-11.** Five faults fixed, each with a test: the ledger's new funding check could refuse for
+good after a settlement the venue never published or for a held coin with no mid (now refuses only while the hour is under 2 hours old); an empty
+funding response for an uncached coin crashed hl_shadow; a coin delisted mid-day, or a PC outage over 12 days, raised carry_score errors for good;
+funding_missing_latest listed delisted coins forever; score_ml saw NaN where its registered inputs had zero. The TWAP lifecycle poll now stops on a
+connection failure instead of waiting out 40 wallets. The ledger wrote every hour through the change (seq 77 at 12:07 UTC).
+

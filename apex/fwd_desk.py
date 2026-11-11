@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from . import declared_flow, desk_books, gate_recorder, kronos_fwd, tape_learner, tape_lab as tl, tape_micro, tape_timing, wallet_book
+from . import declared_flow, fresh_flow, desk_books, gate_recorder, kronos_fwd, tape_learner, tape_lab as tl, tape_micro, tape_timing, twap_lifecycle, wallet_book
 
 STATE = Path("state/fwd_desk")
 SCORE_EVERY_H = 20.0
@@ -41,6 +41,8 @@ def plan(index: pd.DatetimeIndex, p: Optional[Dict[str, pd.DataFrame]] = None) -
     if k:
         out.append(("model", "k4", k["k4"], tl.UNIVERSES, (4,), True))
         out.append(("model", "k24", k["k24"], tl.UNIVERSES, (24,), False))
+    if p is not None and index.max() >= fresh_flow.DEFINED_FROM:
+        out.append(("fresh", "fresh_flow", fresh_flow.signal(p), ("crypto",), tl.HORIZONS, True))      # section 56
     for name, f in tape_learner.signals(index).items():
         h = int(name.split("_")[1])
         out.append(("learner", name, f, tl.UNIVERSES, (h,), h == 1))
@@ -82,7 +84,7 @@ def score_due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
 def record() -> dict:
     """The part that cannot be made up later: this hour's wallet positions, and the price model's forecast when one is due."""
     out = {}
-    for name, fn in (("wallets", wallet_book.snap), ("twaps", declared_flow.record), ("gates", gate_recorder.record), ("model", kronos_fwd.tick)):
+    for name, fn in (("wallets", wallet_book.snap), ("twaps", declared_flow.record), ("twap_lifecycle", twap_lifecycle.record), ("gates", gate_recorder.record), ("model", kronos_fwd.tick)):
         try:
             r = fn()
             out[name] = r.get("status", r)
@@ -95,6 +97,10 @@ def tick(state: Path = STATE) -> dict:
     """For the hourly pass. Recording comes first; learning and scoring read only what is already on disk."""
     out = record()
     out["micro"] = tape_micro.update()["built"]
+    try:
+        out["fresh"] = fresh_flow.update()["built"]
+    except Exception as e:
+        out["fresh"] = f"failed: {type(e).__name__}: {e}"[:200]
     out["learner"] = tape_learner.tick()
     try:
         out["books"] = desk_books.tick().get("status")         # the daily paper strategies, section 46
@@ -111,7 +117,7 @@ def tick(state: Path = STATE) -> dict:
 
 
 def status_lines(state: Path = STATE) -> List[str]:
-    lines = [x for x in (wallet_book.status_line(), declared_flow.status_line(), gate_recorder.status_line(), kronos_fwd.status_line(), tape_timing.status_line(), desk_books.status_line()) if x]
+    lines = [x for x in (wallet_book.status_line(), fresh_flow.status_line(), declared_flow.status_line(), twap_lifecycle.status_line(), gate_recorder.status_line(), kronos_fwd.status_line(), tape_timing.status_line(), desk_books.status_line()) if x]
     p = Path(state) / "summary.json"
     if p.exists():
         s = json.loads(p.read_text(encoding="utf-8"))

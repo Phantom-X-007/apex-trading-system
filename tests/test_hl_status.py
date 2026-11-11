@@ -272,3 +272,11 @@ def test_status_shows_funding_stopped_coins_and_alerts_on_one_still_held(tmp_pat
     assert lines == ["  funding stopped (held out): INIT short at -0.22 %/h, 2 h ago, calm 1 of 24 h"] and bad == []
     lines, bad = hl_status.funding_stop_lines(d, now, {"INIT": -569.0}, label="stack_max runner: ")
     assert bad == ["stack_max runner: funding-stopped INIT is still held 2.0 h after its stop"]
+
+
+def test_stale_execution_attribution_is_reported(tmp_path):
+    target = tmp_path / "state" / "execution_audit" / "stack_max.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps({"built_at": "2000-01-01T00:00:00Z", "summary": {}, "mainnet_replay": {}}), encoding="utf-8")
+    problems = check(**setup(tmp_path))[1]
+    assert any("execution attribution is stale" in p for p in problems)

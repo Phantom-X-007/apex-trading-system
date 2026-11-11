@@ -1,4 +1,4 @@
-"""Desk books: eleven paper strategies on the sources no backtest can reach, traded once a day at live prices, from 2026-11-11 forward only.
+"""Desk books: fourteen paper strategies on the sources no backtest can reach, traded once a day at live prices, from 2026-11-11 forward only.
 
 python -m apex.desk_books          decide today's books if they are due, then the table
 python -m apex.desk_books show
@@ -26,13 +26,20 @@ Signals   read at the close of the 23:00 hour, crypto perps only, a coin needing
   gbm_day         added with it: the learner's 24-hour gradient boosting prediction, the non-linear twin of learner_day; not part of the blend
   kronos_whale    added with it: the mean of kronos_day and whale_follow after each is ranked across coins to [-0.5, 0.5], a coin needing
                   both: the outside model and the ranked wallets agreeing
+  twap_abort      section 51: fade actually abandoned native TWAP quantity, available only after lifecycle poll completes; 12 nonzero
+                  observed crypto coins required, no stale/failed poll used; separate from unchanged scheduled-flow books
+  lever_fade      section 56: wallet_book.lever_tilt on the reading's wallet snapshot (both cohorts): where the levered money is long, short
+  fresh_fade      section 56: minus fresh_flow (apex/fresh_flow.py) summed over the last 24 hours, 12 hours needed; no value before 2026-12-04
 Holding   a coin is bought when its signal is in the top fifth of the day's eligible coins and kept until it leaves the top two fifths; sold short
           in the bottom fifth and kept until it leaves the bottom two fifths. Equal weight, half the book long and half short. Fewer than 12
           coins with a signal, or an empty side, and the book goes flat.
 Prices    every coin's mid from the venue's public allMids at the decision. The day's return is yesterday's weights on the change in those
           mids, less 7 bp on every dollar traded (the tape lab's cost), less the funding the tape recorded over the hours held.
+          An hour the tape missed is charged the coin's mean recorded rate over the hours held, and the count of such hours is journalled
+          (section 56: a missing hour had blocked every book for good, since the window start never moves); a coin with no recorded hour in
+          the window is charged nothing and counted the same way.
 Reading   at 28, 56, 112 and 182 daily returns of a book: CANDIDATE if the net daily return has t >= 3.9 and is positive in both halves; it
-          then earns one registered cluster and an order runner on paper. FLAT at day 182 otherwise. 11 books at four looks: 1,196 reads
+          then earns one registered cluster and an order runner on paper. FLAT at day 182 otherwise. 14 books at four looks: 1,208 reads
           with the lab, the desk, the timing model and declared flow, and the bar stays. Figures before a look decide nothing.
 """
 from __future__ import annotations
@@ -40,16 +47,16 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import requests
 
-from . import declared_flow, kronos_fwd, tape_lab as tl, tape_learner, wallet_book
+from . import declared_flow, fresh_flow, kronos_fwd, tape_lab as tl, tape_learner, twap_lifecycle, wallet_book
 
 STATE = Path("state/desk_books")
-BOOKS = ("whale_follow", "whale_edge", "whale_fresh", "whale_breadth", "informed_flow", "learner_day", "desk_blend", "twap_follow", "kronos_day", "gbm_day", "kronos_whale")
+BOOKS = ("whale_follow", "whale_edge", "whale_fresh", "whale_breadth", "informed_flow", "learner_day", "desk_blend", "twap_follow", "kronos_day", "gbm_day", "kronos_whale", "twap_abort", "lever_fade", "fresh_fade")
 ENTER, EXIT = 0.8, 0.6          # percentile to enter the long side and to stay in it; the short side mirrors them
 COST_BP = tl.COST_BP
 LAST_HOUR = 12                  # no decision after 12:00 UTC: by then the 23:00 reading is stale
@@ -76,7 +83,7 @@ def breadth(d: pd.DataFrame) -> pd.Series:
     return (g.sum() / n).where(g.size() >= wallet_book.MIN_HOLDERS).dropna()
 
 
-def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = wallet_book.STATE, learner_state: Path = tape_learner.STATE, twap_state: Path = declared_flow.STATE, kronos_state: Path = kronos_fwd.STATE) -> Dict[str, pd.Series]:
+def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = wallet_book.STATE, learner_state: Path = tape_learner.STATE, twap_state: Path = declared_flow.STATE, kronos_state: Path = kronos_fwd.STATE, fresh_state: Path = fresh_flow.STATE) -> Dict[str, pd.Series]:
     """Every book's signal at the close of hour `row`, on the coins eligible in that hour."""
     close, ntl = p["mid_close"], p["ntl"]
     tries = [row - pd.Timedelta(hours=k) for k in range(STAND_IN_H + 1)]
@@ -99,7 +106,9 @@ def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = 
         if wrow is not None and key in w and wrow in w[key].index:
             out[book] = w[key].loc[wrow]
     if wrow is not None:
-        out["whale_breadth"] = breadth(pd.read_parquet(wallet_book.snap_path(wallet_state, wrow)))
+        snap = pd.read_parquet(wallet_book.snap_path(wallet_state, wrow))
+        out["whale_breadth"] = breadth(snap)
+        out["lever_fade"] = wallet_book.lever_tilt(snap)
     sf = p["skill_flow"].loc[idx].iloc[-FLOW_H:]
     out["informed_flow"] = sf.sum(min_count=FLOW_MIN)
     learned = tape_learner.signals(idx, learner_state)
@@ -120,7 +129,13 @@ def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = 
         out["gbm_day"] = gb.loc[row].reindex(coins).dropna().astype(float)
     if len(out.get("kronos_day", [])) >= tl.MIN_COINS and "whale_follow" in ranks:
         out["kronos_whale"] = pd.concat([ranks["whale_follow"], (out["kronos_day"].rank() - 1) / (len(out["kronos_day"]) - 1) - 0.5], axis=1).dropna().mean(axis=1)
-    return {k: v for k, v in out.items() if len(v)}
+    if row >= fresh_flow.DEFINED_FROM:
+        fr = fresh_flow.signal({"mid_close": close.loc[idx].iloc[-FLOW_H:], "ntl": p["ntl"].loc[idx].iloc[-FLOW_H:]}, fresh_state)
+        out["fresh_fade"] = (-fr.sum(min_count=FLOW_MIN)).reindex(coins).dropna().astype(float)
+    abort = twap_lifecycle.signal(row, p, value_at_mid=False)
+    if twap_lifecycle.available(twap_lifecycle.STATE, row + pd.Timedelta(hours=1)):
+        out["twap_abort"] = abort.reindex(coins).dropna()
+    return {k: v for k, v in out.items() if len(v) or k == "twap_abort"}
 
 
 def target(sig: pd.Series, held: Dict[str, float]) -> Dict[str, float]:
@@ -142,9 +157,21 @@ def journal(state: Path = STATE) -> List[dict]:
 
 def funding_paid(weights: Dict[str, float], p: Dict[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp) -> float:
     """Funding over the hours held that the tape recorded: a long pays a positive rate."""
-    f = p["funding"]
-    f = f[(f.index >= start.floor("h")) & (f.index < end.floor("h"))]
-    return float(sum(w * f[c].sum() for c, w in weights.items() if c in f)) if len(f) else 0.0
+    if not weights:
+        return 0.0
+    return funding_detail(weights, p, start, end)[0]
+
+
+def funding_detail(weights: Dict[str, float], p: Dict[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp) -> Tuple[float, int]:
+    """(funding paid, coin-hours estimated). A missing hour is charged the coin's mean recorded rate in the window; none recorded, nothing."""
+    if not weights:
+        return 0.0, 0
+    hours = pd.date_range(start.floor("h"), end.floor("h"), freq="h", inclusive="left")
+    f = p["funding"].reindex(index=hours, columns=list(weights)).astype(float)
+    f = f.where(np.isfinite(f))
+    est = int(f.isna().sum().sum())
+    f = f.fillna(f.mean()).fillna(0.0)
+    return float(sum(w * f[c].sum() for c, w in weights.items())), est
 
 
 def decide(state: Path = STATE, now: Optional[pd.Timestamp] = None, p: Optional[Dict[str, pd.DataFrame]] = None, mids: Callable = live_mids, sig: Callable = signals) -> dict:
@@ -152,7 +179,8 @@ def decide(state: Path = STATE, now: Optional[pd.Timestamp] = None, p: Optional[
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     day, row = now.floor("D"), now.floor("D") - pd.Timedelta(hours=1)
     past = journal(state)
-    if any(j["day"] == str(day.date()) for j in past):
+    done = {j["book"] for j in past if j["day"] == str(day.date())}
+    if set(BOOKS) <= done:
         return {"status": "decided today"}
     if now.hour >= LAST_HOUR:
         return {"status": "past the hour for today"}
@@ -163,18 +191,35 @@ def decide(state: Path = STATE, now: Optional[pd.Timestamp] = None, p: Optional[
     if not s:
         return {"status": "no reading for today"}                # the recorder missed the evening: nothing is decided, nothing is written
     px = mids()
+    if "twap_abort" in s:
+        abort_coins = s["twap_abort"].index
+        bad = sorted(c for c in abort_coins if c not in px or not np.isfinite(px[c]) or px[c] <= 0)
+        if bad:
+            return {"status": "missing or invalid mids", "coins": bad}
+        s = dict(s)
+        s["twap_abort"] = s["twap_abort"] * pd.Series(px).reindex(abort_coins)
     last = {j["book"]: j for j in past}                        # the newest line of each book
+    pending = [b for b in BOOKS if b not in done and (b != "twap_abort" or b in s)]
+    if not pending:
+        return {"status": "awaiting source"}
+    targets = {book: target(s.get(book, pd.Series(dtype=float)), last.get(book, {}).get("weights", {})) for book in pending}
+    needed = set().union(*(set(last.get(b, {}).get("weights", {})) for b in pending), *(set(w) for w in targets.values()))
+    bad = sorted(c for c in needed if c not in px or not np.isfinite(px[c]) or px[c] <= 0)
+    if bad:
+        # A missing mark is unknown PnL, not a zero return or a free exit. Retry
+        # this decision on a later tick without recording an unbalanced book.
+        return {"status": "missing or invalid mids", "coins": bad}
     lines = []
-    for book in BOOKS:
+    for book in pending:
         prev = last.get(book, {"weights": {}, "mids": {}, "equity": 1.0, "t": str(now)})
         w0 = prev["weights"]
         gross = sum(w * (px[c] / prev["mids"][c] - 1) for c, w in w0.items() if c in px and c in prev["mids"])
-        fund = funding_paid(w0, p, pd.Timestamp(prev["t"]), now)
-        w1 = {c: w for c, w in target(s.get(book, pd.Series(dtype=float)), w0).items() if c in px}
+        fund, fund_est = funding_detail(w0, p, pd.Timestamp(prev["t"]), now)
+        w1 = targets[book]
         cost = sum(abs(w1.get(c, 0.0) - w0.get(c, 0.0)) for c in set(w0) | set(w1)) * COST_BP / 1e4
         net = gross - fund - cost
         lines.append({"day": str(day.date()), "t": str(now), "book": book, "weights": {c: round(w, 6) for c, w in w1.items()}, "mids": {c: px[c] for c in w1},
-                      "coins_with_signal": int(len(s.get(book, []))), "gross": gross, "funding": fund, "cost": cost, "net": net, "equity": prev["equity"] * (1 + net), "scored": bool(w0)})
+                      "coins_with_signal": int(len(s.get(book, []))), "gross": gross, "funding": fund, "funding_estimated_h": fund_est, "cost": cost, "net": net, "equity": prev["equity"] * (1 + net), "scored": bool(w0)})
     Path(state).mkdir(parents=True, exist_ok=True)
     with open(Path(state) / "journal.jsonl", "a", encoding="utf-8") as f:
         for j in lines:
@@ -187,10 +232,20 @@ def summary(state: Path = STATE) -> List[dict]:
     d = pd.DataFrame(journal(state))
     out = []
     for book in BOOKS:
-        g = d[(d["book"] == book) & d["scored"]] if len(d) else d
-        x = g["net"].reset_index(drop=True) if len(g) else pd.Series(dtype=float)
+        history = d[d["book"] == book] if len(d) else d
+        g = history[history["scored"]] if len(history) else history
+        # Opening from flat charges costs before a holding interval is scored.
+        # Carry those cash flows into the next scored interval, without inventing
+        # another day or omitting them from the verdict statistic.
+        scored_returns, pending = [], 1.0
+        for item in history.to_dict("records"):
+            pending *= 1.0 + float(item["net"])
+            if item["scored"]:
+                scored_returns.append(pending - 1.0)
+                pending = 1.0
+        x = pd.Series(scored_returns, dtype=float)
         k = tl.look(len(x))
-        row = {"book": book, "days": int(len(x)), "total": float((1 + x).prod() - 1) if len(x) else 0.0, "t": tl._t(x), "turnover_day": float(g["cost"].mean() * 1e4 / COST_BP) if len(g) else 0.0,
+        row = {"book": book, "days": int(len(x)), "total": float(history.iloc[-1]["equity"] - 1) if len(history) else 0.0, "t": tl._t(x), "turnover_day": float(history["cost"].sum() / len(x) * 1e4 / COST_BP) if len(x) else 0.0,
                "held": int(len(d[d["book"] == book].iloc[-1]["weights"])) if len(d) and (d["book"] == book).any() else 0, "look_days": k, "verdict": "COLLECTING"}
         if k:
             t = tl._t(x.iloc[:k])
