@@ -91,6 +91,28 @@ def test_a_forecast_is_filed_under_the_hour_it_was_written_and_carried_three_hou
     assert "nothing stored" in late["status"]
 
 
+def test_the_cached_decode_draws_the_same_paths_as_the_published_loop():
+    if not (kf.SRC / "model").exists():
+        pytest.skip("the Kronos repository is not cloned")
+    import sys
+    import torch
+    sys.path.insert(0, str(kf.SRC.resolve()))
+    from model import Kronos, KronosPredictor, KronosTokenizer
+    torch.manual_seed(0)
+    tok = KronosTokenizer(d_in=6, d_model=32, n_heads=4, ff_dim=64, n_enc_layers=1, n_dec_layers=1, ffn_dropout_p=0, attn_dropout_p=0, resid_dropout_p=0,
+                          s1_bits=4, s2_bits=4, beta=0.05, gamma0=1.0, gamma=1.1, zeta=0.05, group_size=4)
+    mod = Kronos(s1_bits=4, s2_bits=4, n_layers=2, d_model=32, n_heads=4, ff_dim=64, ffn_dropout_p=0.2, attn_dropout_p=0.1, resid_dropout_p=0.2, token_dropout_p=0.1, learn_te=True)
+    p = KronosPredictor(mod.eval(), tok.eval(), device="cpu", max_context=64)
+    rng = np.random.default_rng(1)
+    x, xs, ys = rng.normal(size=(3, 40, 6)), rng.integers(0, 7, size=(3, 40, 5)), rng.integers(0, 7, size=(3, 8, 5))
+    torch.manual_seed(5)
+    want = p.generate(x, xs, ys, 8, 1.0, 0, 0.9, 5, False)
+    torch.manual_seed(5)
+    got = kf._cached_generate(p, x, xs, ys, 8, 1.0, 0, 0.9, 5)
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
+    assert kf._cacheable(p, 40, 8) and not kf._cacheable(p, 60, 8) and not kf._cacheable(KronosPredictor(mod.train(), tok, device="cpu", max_context=64), 40, 8)
+
+
 def test_the_price_model_is_off_until_switched_on(tmp_path, monkeypatch):
     monkeypatch.setattr(kf, "SRC", tmp_path)
     assert not kf.enabled(tmp_path / "s") and not kf.due(tmp_path / "s", pd.Timestamp("2026-11-11 08:05"))
@@ -202,8 +224,31 @@ def test_the_desk_scores_each_source_on_its_own_holds_and_has_no_verdict_early(t
 
 def test_one_source_failing_does_not_stop_the_other(monkeypatch):
     monkeypatch.setattr(fd.wallet_book, "snap", lambda: (_ for _ in ()).throw(ConnectionError("venue down")))
-    monkeypatch.setattr(fd.kronos_fwd, "tick", lambda: {"status": "off"})
+    monkeypatch.setattr(fd, "kronos_start", lambda: {"status": "off"})
     monkeypatch.setattr(fd.declared_flow, "record", lambda: {"status": "ok", "new": 2})
     monkeypatch.setattr(fd.gate_recorder, "record", lambda: {"upbit_flags": 5})
     monkeypatch.setattr(fd.twap_lifecycle, "record", lambda: {"status": "ok"})
     assert fd.record() == {"wallets": "failed: ConnectionError: venue down", "twaps": "ok", "twap_lifecycle": "ok", "gates": {"upbit_flags": 5}, "model": "off"}
+
+
+def test_the_price_model_starts_in_the_background_once_and_a_dead_run_is_retried(tmp_path):
+    st = tmp_path / "k"
+    st.mkdir()
+    (st / "enabled").write_text("on", encoding="utf-8")
+    now = pd.Timestamp("2026-11-11 12:06")
+    started = []
+    spawn = lambda: started.append(1) or 4242
+    assert fd.kronos_start(st, now, spawn) == {"status": "started", "pid": 4242}
+    assert fd.kronos_start(st, now + pd.Timedelta(minutes=30), spawn)["status"] == "running" and len(started) == 1
+    assert fd.kronos_start(st, now + pd.Timedelta(hours=1), spawn)["status"] == "not due"           # 13:00 is not a forecast hour
+    assert fd.kronos_start(st, pd.Timestamp("2026-11-11 16:06"), spawn)["status"] == "started"      # the 12:00 lock is 4 hours old: dead
+    assert fd.kronos_start(tmp_path / "off", now, spawn) == {"status": "off"}
+
+
+def test_the_background_run_clears_its_mark_even_when_it_fails(tmp_path, monkeypatch):
+    (tmp_path / fd.KRONOS_LOCK).write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(fd.kronos_fwd, "tick", lambda: (_ for _ in ()).throw(RuntimeError("out of memory")))
+    with pytest.raises(RuntimeError):
+        fd.kronos_child(tmp_path)
+    assert not (tmp_path / fd.KRONOS_LOCK).exists()
+

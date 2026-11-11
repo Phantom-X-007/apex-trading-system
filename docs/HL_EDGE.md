@@ -2444,3 +2444,26 @@ funding response for an uncached coin crashed hl_shadow; a coin delisted mid-day
 funding_missing_latest listed delisted coins forever; score_ml saw NaN where its registered inputs had zero. The TWAP lifecycle poll now stops on a
 connection failure instead of waiting out 40 wallets. The ledger wrote every hour through the change (seq 77 at 12:07 UTC).
 
+
+## 57. Desk and carry robustness (2026-11-11, no new reads)
+
+A coin a desk book held that the venue stops listing (absent from allMids: delisted or renamed) stayed in yesterday's weights and blocked
+all 14 books for good. Such a coin, if no book's new target wants it, is now closed at its last finite tape close at or before the decision,
+with the normal 7 bp cost, and the journal line lists it under closed_unpriced. No tape close, or a mid present but invalid (a transient glitch),
+still blocks as before; signals, band, cost and the twap_abort mid check are unchanged. hl_shadow.carry_universes published each day's list by
+hard link, which fails on filesystems without them; it now falls back to an atomic rename of the complete temp file, still never replacing a
+day already saved.
+
+## 58. The price model runs beside the tick, not inside it (2026-11-11, operations only, nothing scored changes)
+
+An operations audit of the last 24 hours found the hourly "APEX fund" task killed at its 45-minute limit at 12:51 UTC: on a forecast hour the
+desk step (Kronos, about 26 minutes on CPU) started 8 minutes in and ran past it, so execution_audit, testnet_gap, committee, memo and hl_health
+were skipped that hour and the lock was left for the next tick to clear. The 08:00 forecast hour had finished with 6 minutes to spare.
+Fixed twice over: the desk step now runs last in scripts/fund_tick.py, and the forecast is started as its own detached process
+(`python -m apex.fwd_desk kronos`, log in logs/kronos_fwd.log) with a running mark that a later tick honours for 3 hours and then treats as
+dead. The model, its settings, its clock and the rule that a forecast finishing in the next hour is discarded are unchanged.
+
+Also found, for the owner: the PC restarted at 21:44 UTC on 2026-11-10 and the tasks run only while the user is logged on, so nothing ran
+until 01:25 (book, ctx and bbo tape missing 22:00 to 00:59; trades complete). The 10-minute outcome recorder (`python -m apex.hl_outcomes
+record`) died at that restart and keepalive.ps1 does not restart it.
+

@@ -131,14 +131,50 @@ def test_a_missing_or_invalid_mid_never_drops_a_leg_or_writes_a_decision(tmp_pat
     assert db.journal(tmp_path) == []
 
 
-def test_a_missing_mid_for_a_held_leg_blocks_its_unpriced_exit(tmp_path):
+def test_a_missing_mid_for_a_held_leg_with_no_tape_close_blocks_its_unpriced_exit(tmp_path):
     p = _panel()
     px = {c: 100.0 for c in COINS}
     db.decide(tmp_path, DAY + pd.Timedelta(minutes=6), p, lambda: px, _sig(COINS))
     before = (tmp_path / "journal.jsonl").read_bytes()
     px.pop("C19")
+    p["mid_close"]["C19"] = np.nan                             # no recorded close either: the exit has no price at all
     result = db.decide(tmp_path, DAY + pd.Timedelta(days=1, minutes=6), p, lambda: px, lambda row, p: {"whale_follow": pd.Series(dtype=float)})
-    assert result["status"] == "missing or invalid mids"
+    assert result["status"] == "missing or invalid mids" and result["coins"] == ["C19"]
+    assert (tmp_path / "journal.jsonl").read_bytes() == before
+
+
+def test_a_held_coin_gone_from_all_mids_is_closed_at_its_last_tape_close(tmp_path):
+    """Delisted or renamed: absent from allMids for good. Closed at the last recorded close with the normal cost, and journalled."""
+    p = _panel()
+    longer = pd.date_range(p["mid_close"].index[0], DAY + pd.Timedelta(days=3), freq="h")
+    p = {k: v.reindex(longer).ffill() for k, v in p.items()}   # room for a third decision
+    px = {c: 100.0 for c in COINS}
+    db.decide(tmp_path, DAY + pd.Timedelta(minutes=6), p, lambda: dict(px), _sig(COINS))
+    now = DAY + pd.Timedelta(days=1, minutes=6)
+    p["mid_close"].loc[DAY + pd.Timedelta(hours=10), "C19"] = 90.0
+    p["mid_close"].loc[DAY + pd.Timedelta(hours=11):, "C19"] = np.nan      # the tape stopped at the delisting
+    p["mid_close"].loc[now + pd.Timedelta(hours=1), "C19"] = 500.0         # after the decision: never read
+    px.pop("C19")
+    order = [c for c in COINS if c != "C19"]                   # the venue no longer lists it, so no book signals it
+    r = db.decide(tmp_path, now, p, lambda: dict(px), _sig(order))
+    assert r["status"] == "ok"
+    j = [x for x in db.journal(tmp_path) if x["book"] == "whale_follow"][-1]
+    assert j["closed_unpriced"] == ["C19"] and "C19" not in j["weights"]
+    assert j["gross"] == pytest.approx(0.125 * (90.0 / 100.0 - 1))       # one of four longs at 0.5 / 4, marked at the last close
+    assert j["cost"] > 0 and j["scored"]
+    again = db.decide(tmp_path, now + pd.Timedelta(days=1), p, lambda: dict(px), _sig(order))
+    assert again["status"] == "ok"                             # not held any more: no book is blocked by it again
+    assert "closed_unpriced" not in [x for x in db.journal(tmp_path) if x["book"] == "whale_follow"][-1]
+
+
+def test_a_coin_gone_from_all_mids_still_blocks_while_a_book_wants_it(tmp_path):
+    p = _panel()
+    px = {c: 100.0 for c in COINS}
+    db.decide(tmp_path, DAY + pd.Timedelta(minutes=6), p, lambda: dict(px), _sig(COINS))
+    before = (tmp_path / "journal.jsonl").read_bytes()
+    px.pop("C19")
+    r = db.decide(tmp_path, DAY + pd.Timedelta(days=1, minutes=6), p, lambda: dict(px), _sig(COINS))
+    assert r["status"] == "missing or invalid mids" and r["coins"] == ["C19"]
     assert (tmp_path / "journal.jsonl").read_bytes() == before
 
 

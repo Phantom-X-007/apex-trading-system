@@ -263,6 +263,11 @@ def carry_universes(V: pd.DataFrame, now: pd.Timestamp, root: Path, count: int =
                     os.link(tmp, path)
                 except FileExistsError:
                     pass
+                except OSError:
+                    # No hard links on this filesystem: publish the complete temp file
+                    # by atomic rename, and only if no tick has saved the day already.
+                    if not path.exists():
+                        os.replace(tmp, path)
             finally:
                 tmp.unlink(missing_ok=True)
         record = json.loads(path.read_text(encoding="utf-8"))

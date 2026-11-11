@@ -60,6 +60,15 @@ def test_the_pc_tick_checks_limits_before_anything_that_can_fail_first():
     assert src.index('isolated("hl_limits"') < src.index("build_fund().cycle()")
 
 
+def test_the_pc_tick_runs_the_forward_desk_last():
+    """On a Kronos hour fwd_desk took past the task's 45-minute limit (2026-11-11 12:06 UTC): the scheduler ended fund_tick and
+    execution_audit, testnet_gap, the committee and hl_health never ran. Nothing may wait behind it."""
+    src = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
+    calls = [line.strip().split(",")[0] for line in src.splitlines() if line.strip().startswith('isolated("')]
+    assert calls[-1] == 'isolated("fwd_desk"'
+    assert calls.count('isolated("fwd_desk"') == 1
+
+
 def test_no_source_file_is_left_out_of_git():
     """`data/` once matched apex/data too, so a clean clone could not import and a backup would have looked complete without it."""
     if not Path(".git").exists() or not shutil.which("git"):

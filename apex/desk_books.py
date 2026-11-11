@@ -38,6 +38,8 @@ Prices    every coin's mid from the venue's public allMids at the decision. The 
           An hour the tape missed is charged the coin's mean recorded rate over the hours held, and the count of such hours is journalled
           (section 56: a missing hour had blocked every book for good, since the window start never moves); a coin with no recorded hour in
           the window is charged nothing and counted the same way.
+          Section 57: a held coin absent from allMids (delisted or renamed) and wanted by no book is closed at its last tape close at or
+          before the decision, with the 7 bp cost, and journalled as closed_unpriced; no tape close, or a mid present but invalid, still blocks.
 Reading   at 28, 56, 112 and 182 daily returns of a book: CANDIDATE if the net daily return has t >= 3.9 and is positive in both halves; it
           then earns one registered cluster and an order runner on paper. FLAT at day 182 otherwise. 14 books at four looks: 1,208 reads
           with the lab, the desk, the timing model and declared flow, and the bar stays. Figures before a look decide nothing.
@@ -174,6 +176,16 @@ def funding_detail(weights: Dict[str, float], p: Dict[str, pd.DataFrame], start:
     return float(sum(w * f[c].sum() for c, w in weights.items())), est
 
 
+def tape_close(p: Dict[str, pd.DataFrame], coin: str, at: pd.Timestamp) -> Optional[float]:
+    """The coin's last finite, positive recorded close at or before `at`; None when the tape has none."""
+    close = p["mid_close"]
+    if coin not in close.columns:
+        return None
+    x = pd.to_numeric(close[coin][close.index <= at], errors="coerce")
+    x = x[np.isfinite(x) & (x > 0)]
+    return float(x.iloc[-1]) if len(x) else None
+
+
 def decide(state: Path = STATE, now: Optional[pd.Timestamp] = None, p: Optional[Dict[str, pd.DataFrame]] = None, mids: Callable = live_mids, sig: Callable = signals) -> dict:
     """One decision a day for every book, appended once. Marks yesterday's weights first."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
@@ -203,12 +215,18 @@ def decide(state: Path = STATE, now: Optional[pd.Timestamp] = None, p: Optional[
     if not pending:
         return {"status": "awaiting source"}
     targets = {book: target(s.get(book, pd.Series(dtype=float)), last.get(book, {}).get("weights", {})) for book in pending}
-    needed = set().union(*(set(last.get(b, {}).get("weights", {})) for b in pending), *(set(w) for w in targets.values()))
-    bad = sorted(c for c in needed if c not in px or not np.isfinite(px[c]) or px[c] <= 0)
+    wanted = set().union(*(set(w) for w in targets.values()))
+    needed = set().union(*(set(last.get(b, {}).get("weights", {})) for b in pending), wanted)
+    # A held coin the venue no longer lists (absent from allMids, not merely a bad
+    # value) is closed at its last recorded tape close at or before the decision.
+    unpriced = {c: tape_close(p, c, now) for c in needed if c not in px and c not in wanted}
+    unpriced = {c: v for c, v in unpriced.items() if v is not None}
+    bad = sorted(c for c in needed if c not in unpriced and (c not in px or not np.isfinite(px[c]) or px[c] <= 0))
     if bad:
         # A missing mark is unknown PnL, not a zero return or a free exit. Retry
         # this decision on a later tick without recording an unbalanced book.
         return {"status": "missing or invalid mids", "coins": bad}
+    px = {**px, **unpriced}
     lines = []
     for book in pending:
         prev = last.get(book, {"weights": {}, "mids": {}, "equity": 1.0, "t": str(now)})
@@ -218,8 +236,12 @@ def decide(state: Path = STATE, now: Optional[pd.Timestamp] = None, p: Optional[
         w1 = targets[book]
         cost = sum(abs(w1.get(c, 0.0) - w0.get(c, 0.0)) for c in set(w0) | set(w1)) * COST_BP / 1e4
         net = gross - fund - cost
-        lines.append({"day": str(day.date()), "t": str(now), "book": book, "weights": {c: round(w, 6) for c, w in w1.items()}, "mids": {c: px[c] for c in w1},
-                      "coins_with_signal": int(len(s.get(book, []))), "gross": gross, "funding": fund, "funding_estimated_h": fund_est, "cost": cost, "net": net, "equity": prev["equity"] * (1 + net), "scored": bool(w0)})
+        line = {"day": str(day.date()), "t": str(now), "book": book, "weights": {c: round(w, 6) for c, w in w1.items()}, "mids": {c: px[c] for c in w1},
+                "coins_with_signal": int(len(s.get(book, []))), "gross": gross, "funding": fund, "funding_estimated_h": fund_est, "cost": cost, "net": net, "equity": prev["equity"] * (1 + net), "scored": bool(w0)}
+        closed = sorted(c for c in w0 if c in unpriced)
+        if closed:
+            line["closed_unpriced"] = closed
+        lines.append(line)
     Path(state).mkdir(parents=True, exist_ok=True)
     with open(Path(state) / "journal.jsonl", "a", encoding="utf-8") as f:
         for j in lines:

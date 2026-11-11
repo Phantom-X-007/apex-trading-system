@@ -238,7 +238,6 @@ if __name__ == "__main__":
             if r.returncode:
                 raise RuntimeError(r.stderr[-800:])
             return r.stdout.strip()[-400:]                              # records wallet positions, refits the learner, scores forward: public reads only
-        isolated("fwd_desk", fwd_desk)
 
         def execution_audit():
             from scripts.hl_tick import execution_audit as audit
@@ -257,6 +256,8 @@ if __name__ == "__main__":
             from apex.hl_status import alert
             return alert()
         isolated("hl_health", hl_health)
+        isolated("fwd_desk", fwd_desk)                                 # last: on a Kronos hour it runs past the task's 45-minute limit, and the
+                                                                       # scheduler then ends this process; the steps above must not wait behind it
     except Exception as e:
         traceback.print_exc()
         try:

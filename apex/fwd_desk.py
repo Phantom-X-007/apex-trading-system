@@ -2,6 +2,7 @@
 
 python -m apex.fwd_desk          record, learn and score now, then the table
 python -m apex.fwd_desk show     the table from the last score
+python -m apex.fwd_desk kronos   the price model's forecast, if due; started detached by the hourly tick (section 58)
 
 Sources (each registered in its own module and in docs/HL_EDGE.md section 43, 2026-11-11):
   wallet   apex/wallet_book.py   ranked_pos, ranked_chg, edge_pos      crypto, held 1, 4 and 24 hours
@@ -19,6 +20,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -27,6 +31,47 @@ import pandas as pd
 from . import declared_flow, fresh_flow, desk_books, gate_recorder, kronos_fwd, tape_learner, tape_lab as tl, tape_micro, tape_timing, twap_lifecycle, wallet_book
 
 STATE = Path("state/fwd_desk")
+KRONOS_LOCK = "running.json"
+KRONOS_LOCK_H = 3.0             # a forecast still marked running after 3 hours is taken to have died
+KRONOS_LOG = Path("logs/kronos_fwd.log")
+
+
+def _spawn_kronos() -> int:
+    """The forecast takes about 26 minutes on CPU, more than the hourly task can hold with everything else (it was killed at 45 minutes on
+    2026-11-11 12:51 UTC). It runs as its own process with no pipe back to the tick, so the tick neither waits for it nor is held open by it."""
+    KRONOS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+    with open(KRONOS_LOG, "a", encoding="utf-8") as log:
+        p = subprocess.Popen([sys.executable, "-m", "apex.fwd_desk", "kronos"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             close_fds=True, creationflags=flags, start_new_session=os.name != "nt")
+    return p.pid
+
+
+def kronos_start(state: Path = kronos_fwd.STATE, now: Optional[pd.Timestamp] = None, spawn=_spawn_kronos) -> dict:
+    """Starts the forecast in the background when it is due and none is running. What it forecasts is unchanged (section 43)."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    if not kronos_fwd.enabled(state):
+        return {"status": "off"}
+    if not kronos_fwd.due(state, now):
+        return {"status": "not due"}
+    lock = Path(state) / KRONOS_LOCK
+    if lock.exists():
+        try:
+            j = json.loads(lock.read_text(encoding="utf-8"))
+            if now - pd.Timestamp(j["started"]) < pd.Timedelta(hours=KRONOS_LOCK_H):
+                return {"status": "running", "pid": j.get("pid"), "since": j["started"]}
+        except (ValueError, KeyError):
+            pass
+    pid = spawn()
+    lock.write_text(json.dumps({"pid": pid, "started": str(now)}), encoding="utf-8")
+    return {"status": "started", "pid": pid}
+
+
+def kronos_child(state: Path = kronos_fwd.STATE) -> dict:
+    try:
+        return kronos_fwd.tick()
+    finally:
+        (Path(state) / KRONOS_LOCK).unlink(missing_ok=True)
 SCORE_EVERY_H = 20.0
 
 
@@ -84,7 +129,7 @@ def score_due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
 def record() -> dict:
     """The part that cannot be made up later: this hour's wallet positions, and the price model's forecast when one is due."""
     out = {}
-    for name, fn in (("wallets", wallet_book.snap), ("twaps", declared_flow.record), ("twap_lifecycle", twap_lifecycle.record), ("gates", gate_recorder.record), ("model", kronos_fwd.tick)):
+    for name, fn in (("wallets", wallet_book.snap), ("twaps", declared_flow.record), ("twap_lifecycle", twap_lifecycle.record), ("gates", gate_recorder.record), ("model", kronos_start)):
         try:
             r = fn()
             out[name] = r.get("status", r)
@@ -140,8 +185,11 @@ def table(s: dict) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("cmd", nargs="?", default="all", choices=["all", "show"])
+    ap.add_argument("cmd", nargs="?", default="all", choices=["all", "show", "kronos"])
     a = ap.parse_args()
+    if a.cmd == "kronos":
+        print(pd.Timestamp.now(tz="UTC"), json.dumps(kronos_child(), default=str), flush=True)
+        return
     if a.cmd == "all":
         print(json.dumps(tick(), default=str))
         score()

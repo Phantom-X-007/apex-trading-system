@@ -147,3 +147,22 @@ def test_funding_resumes_from_the_cache_after_a_long_outage(tmp_path, monkeypatc
     _world(tmp_path, monkeypatch, funding)
     assert pd.Timestamp(asked["C00"], unit="ms") <= pd.Timestamp("2026-10-11")      # not 12 days back from 2026-11-10
     assert pd.Timestamp(asked["C01"], unit="ms") <= hs.START                       # a new cache covers every scored day
+
+
+def test_universe_write_falls_back_to_atomic_replace_without_hard_links(tmp_path, monkeypatch):
+    """Filesystems without hard links: publish by temp file and os.replace, still never overwriting a saved day."""
+    idx = pd.date_range("2026-10-01", periods=12)
+    v = pd.DataFrame({"OLD": 100., "NEW": 1.}, index=idx)
+    def no_links(*args, **kwargs):
+        raise OSError("hard links not supported")
+    monkeypatch.setattr(hs.os, "link", no_links)
+    a, audit = hs.carry_universes(v, pd.Timestamp("2026-10-13"), tmp_path, count=1)
+    folder = tmp_path / "carry_universes"
+    saved = {p.name: p.read_bytes() for p in folder.glob("*.json")}
+    assert len(saved) == 3 and audit["observed_days"] == 1 and a.loc[idx[-1], "OLD"]
+    assert not list(folder.glob("*.tmp"))
+    v["NEW"] = 100000.
+    b, _ = hs.carry_universes(v, pd.Timestamp("2026-10-14"), tmp_path, count=1)
+    pd.testing.assert_frame_equal(a.loc[:idx[-1]], b.loc[:idx[-1]])
+    assert {k: (folder / k).read_bytes() for k in saved} == saved
+    assert not list(folder.glob("*.tmp"))
