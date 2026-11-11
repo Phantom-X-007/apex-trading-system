@@ -1,0 +1,149 @@
+"""Forward desk: every source that writes its signal down before the outcome, scored on one grid at one bar.
+
+python -m apex.fwd_desk          record, learn and score now, then the table
+python -m apex.fwd_desk show     the table from the last score
+
+Sources (each registered in its own module and in docs/HL_EDGE.md section 43, 2026-11-11):
+  wallet   apex/wallet_book.py   ranked_pos, ranked_chg, edge_pos      crypto, held 1, 4 and 24 hours
+  model    apex/kronos_fwd.py    k4 held 4 hours, k24 held 24 hours    crypto and builder markets
+  learner  apex/tape_learner.py  ridge and gbm, each h held h hours    crypto and builder markets
+  declared apex/declared_flow.py twap_ahead, held 1 and 4 hours        crypto (section 47)
+The minute timing model (apex/tape_timing.py, section 44) runs from this tick and keeps its own state and verdicts.
+Scoring is the tape lab's, unchanged: top fifth against bottom fifth, 7 bp a side, the day as the sample, BOOK and TIMING verdicts read only at
+28, 56, 112 and 182 scored days of that signal's own record. The bar stays t 3.9: these 66 reads at four looks, on top of the lab's 832, make
+1,096, and 3.9 holds the chance of one false verdict among them all near 5 %. A verdict earns one registered cluster and a paper book, no more.
+The learner's hours before 2026-11-11 were predicted after they happened, by models fitted only on hours before each day; they are marked and
+count the way the lab's own first six days count.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+
+from . import declared_flow, desk_books, gate_recorder, kronos_fwd, tape_learner, tape_lab as tl, tape_micro, tape_timing, wallet_book
+
+STATE = Path("state/fwd_desk")
+SCORE_EVERY_H = 20.0
+
+
+def plan(index: pd.DatetimeIndex, p: Optional[Dict[str, pd.DataFrame]] = None) -> List[Tuple[str, str, pd.DataFrame, Tuple[str, ...], Tuple[int, ...], bool]]:
+    """(source, signal, frame, universes, holds, read the 1-hour timing cell)."""
+    out = []
+    for name, f in wallet_book.signals(index).items():
+        out.append(("wallet", name, f, ("crypto",), tl.HORIZONS, True))
+    if p is not None and len(declared_flow.load()):
+        out.append(("declared", "twap_ahead", declared_flow.signal(p), ("crypto",), (1, 4), True))
+    k = kronos_fwd.signals(index)
+    if k:
+        out.append(("model", "k4", k["k4"], tl.UNIVERSES, (4,), True))
+        out.append(("model", "k24", k["k24"], tl.UNIVERSES, (24,), False))
+    for name, f in tape_learner.signals(index).items():
+        h = int(name.split("_")[1])
+        out.append(("learner", name, f, tl.UNIVERSES, (h,), h == 1))
+    return out
+
+
+def score(state: Path = STATE, p: Optional[Dict[str, pd.DataFrame]] = None, items: Optional[list] = None) -> dict:
+    p = p if p is not None else tl.panel()
+    if not p:
+        return {"cells": []}
+    close, ntl, spread = p["mid_close"], p["ntl"], p["spread_bp"]
+    items = items if items is not None else plan(close.index, p)
+    cells = []
+    for source, name, f, universes, holds, timing in items:
+        for u in universes:
+            cols = [c for c in close.columns if tl.universe_of(c) == u]
+            ok = (ntl[cols] >= tl.MIN_NTL) & spread[cols].notna() & close[cols].notna()
+            g = f.reindex(index=close.index, columns=cols).where(ok)
+            tc = tl.timing_cell(g, close[cols]) if timing else {}
+            for i, h in enumerate(holds):
+                cells.append({"source": source, "universe": u, "signal": name, "hold_h": h, **tl.cell(g, close[cols], h), **(tc if i == 0 else {})})
+    days = max((c["days"] for c in cells), default=0)
+    out = {"scored": str(pd.Timestamp.now(tz="UTC")), "days": days, "look_days": tl.look(days), "next_look": next((c for c in tl.CHECKPOINT_DAYS if c > days), None),
+           "t_bar": tl.T_BAR, "cells": cells}
+    out["candidates"] = tl.record_verdicts(state, out)
+    Path(state).mkdir(parents=True, exist_ok=True)
+    (Path(state) / "summary.json").write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")
+    return out
+
+
+def score_due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
+    p = Path(state) / "summary.json"
+    if not p.exists():
+        return True
+    now = now or pd.Timestamp.now(tz="UTC")
+    return (now - pd.Timestamp(json.loads(p.read_text(encoding="utf-8"))["scored"])).total_seconds() >= SCORE_EVERY_H * 3600
+
+
+def record() -> dict:
+    """The part that cannot be made up later: this hour's wallet positions, and the price model's forecast when one is due."""
+    out = {}
+    for name, fn in (("wallets", wallet_book.snap), ("twaps", declared_flow.record), ("gates", gate_recorder.record), ("model", kronos_fwd.tick)):
+        try:
+            r = fn()
+            out[name] = r.get("status", r)
+        except Exception as e:                                 # one source failing must not cost the other its hour
+            out[name] = f"failed: {type(e).__name__}: {e}"[:200]
+    return out
+
+
+def tick(state: Path = STATE) -> dict:
+    """For the hourly pass. Recording comes first; learning and scoring read only what is already on disk."""
+    out = record()
+    out["micro"] = tape_micro.update()["built"]
+    out["learner"] = tape_learner.tick()
+    try:
+        out["books"] = desk_books.tick().get("status")         # the daily paper strategies, section 46
+    except Exception as e:
+        out["books"] = f"failed: {type(e).__name__}: {e}"[:200]
+    try:
+        out["timing"] = tape_timing.tick()                     # minutes, section 44; its own state and its own verdicts
+    except Exception as e:
+        out["timing"] = f"failed: {type(e).__name__}: {e}"[:200]
+    if score_due(state):
+        s = score(state)
+        out.update({"scored_cells": len(s["cells"]), "candidates": len(s.get("candidates", []))})
+    return out
+
+
+def status_lines(state: Path = STATE) -> List[str]:
+    lines = [x for x in (wallet_book.status_line(), declared_flow.status_line(), gate_recorder.status_line(), kronos_fwd.status_line(), tape_timing.status_line(), desk_books.status_line()) if x]
+    p = Path(state) / "summary.json"
+    if p.exists():
+        s = json.loads(p.read_text(encoding="utf-8"))
+        cand = "; ".join(f"{v['signal']} {v['universe']} {v['hold_h']}h {v['kind']}" for v in s.get("candidates", []))
+        by = {}
+        for c in s["cells"]:
+            by[c["source"]] = max(by.get(c["source"], 0), c["days"])
+        lines.append("Forward desk: scored days " + ", ".join(f"{k} {v}" for k, v in by.items()) + f"; first look at {tl.CHECKPOINT_DAYS[0]} days of each. "
+                     + (f"Candidates: {cand}" if cand else "No verdict yet, and nothing here is evidence before a look"))
+    return lines
+
+
+def table(s: dict) -> str:
+    rows = ["Running figures below decide nothing before a look.", f"{'source':8} {'signal':11} {'univ':6} {'hold':>4} {'days':>4} {'side':>4} {'net bp/d':>9} {'t net':>6} {'IC 1h':>7} {'t IC':>6}"]
+    for c in s.get("cells", []):
+        ic = f"{c['ic']:+7.3f} {c['t_ic']:+6.2f}" if "ic" in c else ""
+        rows.append(f"{c['source']:8} {c['signal']:11} {c['universe']:6} {c['hold_h']:>3}h {c['days']:>4} {c['side']:>+4} {c['net_bp_day']:>+9.1f} {c['t_net']:>+6.2f} {ic}")
+    return "\n".join(rows)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("cmd", nargs="?", default="all", choices=["all", "show"])
+    a = ap.parse_args()
+    if a.cmd == "all":
+        print(json.dumps(tick(), default=str))
+        score()
+    p = STATE / "summary.json"
+    if p.exists():
+        print(table(json.loads(p.read_text(encoding="utf-8"))))
+    print("\n".join(status_lines()))
+
+
+if __name__ == "__main__":
+    main()

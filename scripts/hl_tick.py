@@ -137,12 +137,22 @@ def hl_outcomes():
     return limited("import json; from apex import hl_outcomes; print(json.dumps(hl_outcomes.tick(), default=str))", 10 * 60)
 
 
+def tape_lab():
+    """Fixed signals from the recorded tape, scored forward (apex/tape_lab.py). Reads only; on a server without the recorder it finds no hours."""
+    return limited("import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))", 20 * 60)
+
+
+def fwd_desk():
+    """Wallet positions recorded each hour, the learner and the forward scores (apex/fwd_desk.py). Public reads only; no orders, no keys."""
+    return limited("import json; from apex import fwd_desk; print(json.dumps(fwd_desk.tick(), default=str))", 45 * 60)
+
+
 def hl_health():
     from apex.hl_status import alert
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "estate": estate, "hl_outcomes": hl_outcomes, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "estate": estate, "hl_outcomes": hl_outcomes, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

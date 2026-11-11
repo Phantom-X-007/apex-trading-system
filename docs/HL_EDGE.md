@@ -2106,3 +2106,247 @@ Dry run on real prices without trend and ML: 57 positions, margin use 0.71 on we
 `stack_exec.fit_margin`: before each trading cycle, every stack runner checks its margin use against what its HYPE can back. Over `MARGIN_CAP` (0.90), it cuts parts in order of their evidence: the fade first, then the added sleeves, then the carry. It never cuts the hedge, which backs the rest. Each cut is the largest scale that fits, found by bisection, and it is recorded in `last_run.json` as `margin_fit`. A limit pass cuts nothing. With no hedge the book rests on cash, which this model does not cover, so nothing is cut. Scored records are unchanged: this is the order runners only.
 
 Dry run on real prices for the weekend of 2026-11-08: `stack_max` keeps 44 % of the fade (use 1.13 to 0.90), and `stack_n` keeps 79 % (1.01 to 0.90). Both are back to full size after the Monday exit. The margin model is still a model: the real figure needs an account.
+
+## 42. The tape as its own source, and three meters (registered 2026-11-11, before running; no trial, nothing chosen)
+
+Every downloadable history is spent, so the next evidence has to come from what only this system holds: its own tape, journals and testnet fills.
+Four additions, none of which changes an order.
+
+### Tape lab (`python -m apex.tape_lab`, `apex/tape_lab.py`, state/tape_lab)
+
+Thirteen fixed signals per coin per hour from the recorded tape (taker flow, the five largest takers' flow, taker concentration, flow of wallets
+whose last 72 hours of taking made money an hour later, book and touch imbalance, spread, premium, funding, open interest change alone and signed
+by price, the hour's return, and a volume surge signed by price), on crypto perps and on builder markets apart. Each hour the top fifth is held
+against the bottom fifth for 1, 4 and 24 hours at 7 bp a side. The design is in the module's docstring and was written before anything was
+computed. Verdicts are read only at 28, 56, 112 and 182 scored days, at t 3.9 (the 5 % bar across all 832 reads): BOOK if a direction pays its
+costs, TIMING if the 1-hour rank correlation is real but cannot pay them. A BOOK earns one registered cluster and a paper book; a TIMING signal
+earns one registered test on the orders the stack sends anyway. Nothing else. It adds no trial until then. The hourly ticks build new hours and
+score once a day; `hl_status` carries one line.
+
+First pass, 6 scored days (137 hours, 4 gap hours), running figures that decide nothing: the largest 1-hour rank correlations are skill_flow
++0.037 (t 3.3) and premium -0.030 (t -3.2) on crypto. No verdict before day 28. The wallet signal is the one an outside preprint also studies
+(below), which is a reason to watch it and not a reason to believe six days.
+
+### Testnet gap (`python -m apex.live.testnet_gap`, `apex/live/testnet_gap.py`)
+
+Splits the testnet copy's return against its paper runner over the same hours into testnet prices (testnet marks against mainnet on the legs really
+held), tracking (what it could not hold: orders under $10, markets with no book, rounding), fees, slippage and a rest. 2026-11-09 05:03 to
+2026-11-11 03:20 UTC: testnet -1.25 %, the paper book's price gain over the same hours -0.81 % (its journal -0.64 %); gap -0.44 % = testnet prices
+-0.39 %, tracking -0.37 %, fees -0.08 %, slippage -0.11 %, rest +0.50 %. So the scoreboard's -1.12 % against +0.66 % compares different spans: the
+paper runner earned its gain before the copy started. The copy is a plumbing check, not a performance record.
+
+### Execution meter (`python -m apex.exec_meter`, `apex/exec_meter.py`)
+
+The mainnet mid 1, 5, 15 and 60 minutes after every order in the runners' journals, signed by side, with the cycle as the sample, and the
+turnover really traded. First reading, 6 to 10 cycles a runner: stack_max 178x equity a year, 15-minute markout -25 bp (error 23), 60-minute -26
+(36); the other stacks -8 to -18 at 15 minutes with errors of 7 to 16. Negative means the price came back after the order, so the orders may be
+early, which is the same drift reports/maker_exec_251 saw from the passive side. The errors are as large as the means and the runners' cycles
+overlap. **Registered reading:** at 60 stack_max rebalance cycles on tape the 15 and 60 minute markouts are read once; at -3 errors or worse a
+runner that waits is registered as one cluster and run on paper beside the live one. No order is delayed before that.
+
+### The forward ledger verifies from any shell
+
+`ledger_verify` looked for openssl only on the path. A scheduled task and a plain PowerShell window have no Git folder there, so every time-stamp
+read as unverified and the scoreboard said DOES NOT VERIFY with 0 proven days. `openssl_path` now also finds the copy Git for Windows installs:
+69 of 69 lines verify, 3.0 proven days. On those days the ledger has full_stack_b at -0.94 % and hl_core at +0.20 %, against scored records of
++3.34 % and +0.63 % over the same days; the ledger is the one to quote. The verifier is one of the hashed files, so the ledger notes the change.
+
+### What was read outside, and what was taken (2026-11-11)
+
+- NautilusTrader (v1.231, v2 release candidates): a Hyperliquid adapter with L2 books, all-dex asset contexts and order reconciliation, and
+  queue-position tracking in its backtest matching. Nothing to port: APEX's order path already reconciles what it owns, and the tape replay in
+  maker_exec is the same idea.
+- hftbacktest: queue models from the most conservative (ours: no credit for cancels ahead) to probability models. Taken as a note for the
+  30-day re-run of maker_exec: run a probability queue beside the conservative one, registered first.
+- "Binance Leads, but Some Wallets Anticipate" (Research Square preprint, 2026) ranks Hyperliquid wallets by markout and tests persistence across
+  split samples; Jia, Moallemi and Wang (AFT 2026) use the full on-chain record of orders to say who loses on a perpetual DEX. Taken: skill_flow,
+  scored forward. Hyperliquid's own archive (s3://hl-mainnet-node-data, requester pays) holds past fills with wallets; that would give months of
+  history for the same signal and needs an AWS account, which is the owner's call.
+- "The Quarter-Hour Effect" (arXiv 2607.09426, six Binance perps 2021-24): trades, volume and absolute returns are about a quarter higher in the
+  first 10 seconds of minutes 0, 15, 30 and 45; the predictable part is about 0.5 bp. Taken: the runners already send at :01 to :20 past, never in
+  those seconds; keep it so.
+- Hummingbot, freqtrade, Jesse, qlib and RD-Agent: funding arbitrage between venues (measured here as x_carry and term_carry, compressed),
+  rule and ML strategy libraries (clusters 22 to 32, 57, 76, 211 to 237), and LLM factor mining on Chinese stocks (the idea mill does this, and
+  its scores did not discriminate). Nothing new to test.
+
+## 43. The forward desk: ranked wallets' positions, a pretrained price model, and a learner refitted daily (registered 2026-11-11, before running; no trial, nothing chosen)
+
+The owner asked for what the open-source field does best, combined. Read this time, not searched: the Kronos repository and paper, hftbacktest's
+GLFT and queue tutorials, FreqAI's feature pipeline, and the public Hyperliquid bots (market makers, grid bots, copy traders). What those have
+that APEX lacked is three things, and each is built here as a source that writes its signal down before the outcome. None changes an order.
+Full designs are in each module's docstring, written before its first run.
+
+### Wallet book (`apex/wallet_book.py`, state/wallet_book)
+
+Cluster 39 rebuilt positions from fills and could not separate skill from what all large wallets held. The venue serves any wallet's open
+positions and liquidation prices now and no history of them, so they are recorded hourly from today. Cohort, rebuilt weekly from the public
+leaderboard: eligible is $100,000 of account value and month volume at most 50 times it (above that it is a market maker); `ranked` is the 150
+with the largest month PnL and positive all-time PnL; `big` is the 150 largest of the rest, the control cluster 39 lacked. Signals on crypto
+perps: `ranked_pos` (mean signed position over account value, clipped at 3), `ranked_chg` (its 24-hour change), `edge_pos` (ranked less big).
+A snapshot started in hour s is the signal at the close of hour s, never earlier. A fourth signal, shorts less longs within 15 % of liquidation,
+was registered and dropped on coverage before any return was read: the first snapshot had it on 2 coins. The prices stay recorded.
+
+### Price model (`apex/kronos_fwd.py`, state/kronos_fwd): built, off until the owner switches it on
+
+Kronos-small (AAAI 2026, MIT licence), pretrained on 12 billion candles from 45 exchanges, zero-shot, on the last 400 finished hourly candles
+of each taped coin, every fourth hour: `k4` and `k24`, the predicted 4 and 23 hour moves after the hour already running. It cannot be
+backtested here, because its training data may hold any past candle; forward it can. Running it executes the cloned repository's code
+(data/models/kronos-src, commit 67b630e), which this session was not permitted to do, so `python -m apex.kronos_fwd enable` is the owner's switch.
+
+### Learner (`apex/tape_learner.py`, `apex/tape_micro.py`, state/tape_learner)
+
+Inputs: the tape lab's 13 signals, 12 microstructure readings from the 1-second quotes and the trades (touch order-flow imbalance, size-weighted
+mid, realised volatility and its skew, the last 15 minutes' return and flow, a unit-free Kyle slope, an Amihud ratio, per-minute VPIN, large-trade
+share, depth, trade size), the wallet signals and the price model's when they exist. Each input and each target is ranked across the hour's
+eligible coins (qlib's CSRankNorm). A ridge and a gradient-boosted model per universe and per horizon (1, 4, 24 hours) are fitted at each
+00:00 UTC on rows whose target was complete before then (purged), last 60 days, recency-weighted (FreqAI's weight factor 1), saved, and never
+refitted; each hour's prediction is written once. No search over settings, no model selection, no neural net.
+
+### Scoring (`apex/fwd_desk.py`, state/fwd_desk)
+
+The tape lab's scoring, unchanged, at the same bar and looks: 66 reads at four looks on top of the lab's 832 make 1,096, and t 3.9 still holds
+the chance of one false verdict among them near 5 %. Each signal's 28 days count on its own record. A verdict earns one registered cluster and a
+paper book. The learner's hours before today were predicted after they happened by models fitted only on earlier hours; they count as the lab's
+first six days count. The hourly ticks record, learn and score; `hl_status` carries the lines.
+
+### What was read and not taken
+
+- hftbacktest's GLFT market maker and Hummingbot's and the public Hyperliquid market-making bots: a quoting model needs a queue position this
+  tape (1-second quotes, 10-second books) cannot give, and reports/maker_exec_251 already measured that resting at the touch here loses to adverse
+  selection at the base maker fee. Not registered. It would need the venue's L4 feed or a rebate tier.
+- FreqAI's dissimilarity index, SVM and DBSCAN outlier removal: built for raw indicator inputs; ranked inputs have no outliers.
+- Copy-trading bots (mirror one wallet's fills): one wallet is a sample of one; the cohort signals above are the testable form.
+- Grid and DCA bots (OctoBot, perplobster): rules without a claim that can fail; clusters 22 to 32 cover their family.
+
+### First run, 2026-11-11 (running figures that decide nothing)
+
+Wallet book: first snapshot 06:00 UTC, 300 wallets, 2,378 open positions, `ranked_pos` on 119 coins. Learner: 142 tape hours of micro readings
+built, models fitted for three days (2026-11-08 to 11-10; earlier days had under 48 finished hours), 73 hours predicted, 2 to 3 scored days a
+cell. The 1-hour books lose 300 bp a day or more after costs, as every hourly book here has; the 1-hour rank correlations are -0.014 (ridge) and
++0.016 (gbm) on crypto. The ridge leans most on premium (against) and skill_flow (with), the two signals the tape lab's running figures also put
+first. No verdict before each signal's day 28. Price model: not run. Tests: tests/test_fwd_desk.py, 11.
+
+## 44. A timing model on minutes, used only to decide when an order goes (registered 2026-11-11, before any minute was built; no trial, nothing chosen)
+
+The owner asked for anything missed. Checked first and not repeated: the venue vault's inventory (clusters 38 and 41 closed it: "no further
+variant will be tried"). What was missed is a use, not a signal. Every 1-minute study here (clusters 22 to 28, 210, 212, 213) tried to trade its
+prediction and paid the spread. A prediction too small to trade can still decide when an order the stack sends anyway goes out, at no cost:
+stack_max trades about 178 times its equity a year, so 2 bp a trade is 3.5 % a year, more than any signal found since `carry_cap`.
+
+`apex/tape_timing.py`, state/tape_timing; the design is in the docstring. Minute bars from the tape. Fifteen inputs at the end of each minute:
+return, taker flow and touch order-flow over 1, 5 and 15 minutes, touch imbalance, size-weighted-mid gap, spread, the universe's median 1 and
+5 minute return, and how far the coin lags it. Targets: the next 5 and 15 minutes in volatility units. A ridge and a gradient-boosted model per
+universe and target, pooled over coins, fitted at each 00:00 UTC on the last 14 days of finished minutes, saved, never refitted.
+
+- **Reading 1 (TIMING-M):** the daily correlation of prediction with outcome, at 28, 56, 112 and 182 scored days, |t| >= 3.9, one sign in both
+  halves. 8 cells at four looks: 1,128 reads with the lab and the desk, and the bar stays.
+- **Reading 2 (the use), read once** when section 42's execution reading falls due at 60 stack_max rebalance cycles: wait 15 minutes when the
+  crypto ridge's 15-minute prediction is against the order's side, otherwise send now. Saving = the 15-minute move in the order's favour on the
+  orders that waited, in bp of all dollars traded, per cycle. At 3 standard errors above zero a runner that waits by this rule is registered as one
+  cluster and run on paper beside the live one. No order waits before that.
+
+The price model of section 43 is still not run: the session's permission check refused to execute the cloned repository twice, the second time
+after the owner said to. It stays the owner's two commands.
+
+## 46. Desk books: seven daily paper strategies on sources with no history (registered 2026-11-11, before the first decision; no trial until a look)
+
+The owner asked for strategies, not only signals. `apex/desk_books.py`, state/desk_books; the design is in the docstring. Each is the tradable
+form of a source no backtest can reach, so there is no backtest of any of them. One decision a UTC day from the 23:00 reading, crypto perps,
+half the book long and half short at equal weight, live mids from the venue at the decision, 7 bp on every dollar traded, the tape's funding
+charged. A coin is bought in the top fifth and kept until it leaves the top two fifths (shorts mirror it), so a coin at the edge of a rank is
+not traded in and out.
+
+| Book | Signal |
+|---|---|
+| `whale_follow` | what the 150 ranked wallets hold, over their account values |
+| `whale_edge` | the same less the 150 big wallets: skill net of what all large money holds, the question cluster 39 left open |
+| `whale_fresh` | the 24-hour change in what the ranked wallets hold |
+| `whale_breadth` | ranked wallets long a coin less those short it: how many, not how much |
+| `informed_flow` | 24 hours of net taking by wallets whose recent taking made money, less that of wallets whose taking lost |
+| `learner_day` | the learner's 24-hour ridge prediction |
+| `desk_blend` | the mean rank of the six, a coin needing three |
+
+Reading at 28, 56, 112 and 182 daily returns: CANDIDATE at t 3.9 with both halves positive, which earns one registered cluster and a paper order
+runner; FLAT at 182 otherwise. 28 more reads: 1,156 in all, and the bar stays. The first decision is the first midnight the recorder covers:
+on 2026-11-11 it had missed 21:00 to 01:00 UTC, and a book does not start from a reading it does not have.
+
+## 47. Declared flow and four gates: sources found by a scout pass (registered 2026-11-11, before any order or flag was matched to a price)
+
+A scout pass read the venue's unused request types and outside public endpoints, and checked each against this file. What survived:
+
+### Declared TWAP orders (`apex/declared_flow.py`, state/declared_flow)
+
+A TWAP order on Hyperliquid is public the moment it starts: coin, side, size, length. It is the only flow that says what it will do for the
+next hours. A third party's index of the chain (api.hypurrscan.io/twap/*) lists about a day of them and nothing serves their history, so they
+are recorded hourly. One snapshot: 570 orders in 23.6 hours, 373 on main perps over 48 coins, 93 of at least $100,000, 18 of at least 1 % of the
+coin's day volume. Signal `twap_ahead`: signed dollars still scheduled over the next 4 hours, from orders seen before the hour's close, over
+4 hours of the coin's usual taker volume; reduce-only orders and spot left out; cancels are not in the feed, so an order is taken to run its
+length. Scored by the forward desk on crypto, held 1 and 4 hours, with the timing cell. Book `twap_follow` joins the desk books of section 46
+on their daily clock, with the next 24 hours of declared flow. 6 more reads at four looks: 1,184 in all, and the bar stays. Likely outcome:
+TIMING, as everyone reads the same feed and a visible TWAP's lasting impact is known to be small.
+
+### Gate recorder (`apex/gate_recorder.py`, state/gates): record only
+
+Upbit's warning and caution flags per market, Upbit's deposit and withdrawal state per currency, Binance's deposit and withdrawal switches per
+coin and network, and Binance cross-margin's borrow rate and limit per asset. None serves history. Nothing is tested before 2026-12-09: on that
+day events are counted without reading a price, and a rule is registered only for a source with at least 30 events on taped coins. The two
+candidate rules are fixed in the module now so the count cannot shape them.
+
+### Checked and not taken
+
+Options (Deribit and Binance options do not answer from this machine). `predictedFundings` (funding, clusters 46 and 239). The venue's stats
+backend (stale since April). A global liquidation feed (none is public). Deploy auctions, validator votes, open-interest caps, the HYPE unstaking
+queue, large bridge deposits, Binance's lending rate (each under 10 events a month, or a family already closed).
+
+First poll, 07:11 UTC: 423 opening perp orders listed, 421 still running on 79 markets. The index lists running orders, not a day of history, so
+an order shorter than the hour between polls can be missed. Gates: 881 Upbit markets, 396 wallets, 1,447 Binance coin-networks, 494 borrow rates.
+
+## 45. Faults in the scored record of the builder-market books, found from the ledger gap (2026-11-11, no trial, nothing chosen)
+
+The time-stamped ledger had `full_stack_b` at -0.74 % over three days where its scored record said +3.34 %. Traced:
+
+- **A forming bar scored as closed.** `xyz_shadow.refresh` fetched bars once a UTC day and stored the 4-hour bar still forming, with its price so
+  far as its close. `hl_xyz.load` cut unfinished bars by the clock at load time, so hours later it admitted that stored bar as final. On Monday
+  2026-11-09 the 00:00 bar was read minutes after it opened, when the fade's legs stood near their best, and the weekend fade was frozen at
+  +272.9 bp. On closed bars it is +53.0 bp. The tape confirms it: exit at 00:06 gives +3.3 % before costs, exit at 04:00 gives +0.7 %.
+  Fixed: only closed bars are stored, and a stored bar newer than the last closed one is dropped at merge.
+- **A day frozen while it could still change.** `twin_gap`, `lever_gap` and `premium_fade` sum 4-hour bars by UTC day and the run day was appended
+  with the bars closed so far. `xyz_carry` and `xyz_crowd` read their newest day as closed, because it has no next price, and were charged a full
+  liquidation each run (about 3.8 bp a day). Fixed: `xyz_shadow.settled` appends only days that can no longer change.
+- **Repair.** state/fund/hl_shadow was copied to state/fund/hl_shadow_before_fix45, every bar fetched again, and the affected days rescored from
+  closed bars. `weekend_fade` +2.73 % to +0.53 %; `full_stack_b` +3.91 % to +1.16 % over its days; `full_stack_max` +5.83 % to +3.07 %;
+  `lever_gap` -0.27 % to -1.28 %. Every stack that holds the fade moved by the same 220 bp on 2026-11-09. The ledger was never wrong.
+- **What still separates ledger and score for `full_stack_b`** (3 days, -155 bp, itemised to zero by an audit pass): the runners hold the fade
+  at 0.27 of its scored size (-39), entered at 20:07 after prices had moved 1 to 2 % in seven minutes (-23), the INIT short (-55 across weights,
+  late targets, drift and funding), build costs on day one (-18), and smaller items.
+- **Checked and left alone: the fade's entry time.** Last weekend the whole move came between 20:00 and 20:07 UTC. On the seven earlier weekends
+  the 15-minute candles reach, the same legs entered at 19:00, 20:00, 20:15 and 21:00 earned 1.52, 1.54, 1.45 and 1.38 % on average. One weekend
+  is not a pattern, and the runner's entry is unchanged.
+
+**Open, for the owner (not fixed):** `hl_shadow.refresh_carry` gives a signal and a funding series only to the 65 largest coins by volume on the
+run day, and rescoring every past day with that day's list. A coin that enters the list after a squeeze (INIT) is written into past days at a
+smaller weight than the targets of those days held, which flattered the score by about 36 bp in three days; held coins outside the 65 earn no
+funding in the score. And the fund's cached hourly panel can admit a bar stored while forming when the paper book misses an hour (once in 167
+cycles, no orders that time).
+
+## 48. Three more desk books, and the hourly cache stores closed bars only (registered 2026-11-11, before the first decision of any desk book)
+
+The price model ran for the first time on 2026-11-11 (149 coins in 26 minutes on CPU, inside the hour) and now forecasts every four hours, so it
+can carry a book. No desk book had decided yet when these were added: the journal was empty.
+
+- `kronos_day`: the Kronos 24-hour forecast (k24), the newest one made in the 3 hours before the 23:00 reading (the 20:00 forecast). The forecast
+  is 4 hours old at the decision and nothing is done about that; it is the design.
+- `gbm_day`: the learner's 24-hour gradient boosting prediction. `learner_day` is the ridge; this is the same inputs through a non-linear model.
+- `kronos_whale`: the mean of `kronos_day` and `whale_follow`, each ranked across coins to [-0.5, 0.5], a coin needing both.
+
+None joins `desk_blend`, which stays the six signals of section 46. Same clock, band, prices, cost and reading as section 46. 11 books at four
+looks: 1,196 reads with the lab, the desk, the timing model and declared flow. The bar stays at 3.9.
+
+**Fault closed (the second open item of section 45).** `HyperliquidFeed.candles` wrote the bar still forming into data/live_hl. The paper book
+itself cut it, and the venue returns the bar that spans the start time, so the next hourly fetch replaced it: 2,400 stored bars of six coins were
+compared with the venue on 2026-11-11 and none differed. The exposure was a reader of the cache after a missed hour. The cache now stores closed
+bars only; the function returns what it returned before.
+
+**Still open:** `hl_shadow.refresh_carry` scores a day with the 65-coin list of the day it runs. Days already stored are frozen, so from here it
+touches only the newest day, a day late at most. It needs a stored list per day to close, and is left for the owner.
+

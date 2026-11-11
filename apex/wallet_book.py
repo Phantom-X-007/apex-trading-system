@@ -1,0 +1,200 @@
+"""Wallet book: what the leaderboard's wallets hold, snapshotted each hour, because a position that was not recorded cannot be downloaded later.
+
+python -m apex.wallet_book snap      refresh the cohort if it is a week old, then record one snapshot (the hourly tick does this)
+python -m apex.wallet_book show      the cohort and the newest snapshot
+
+Why this exists. Cluster 39 rebuilt wallet positions from fills and could not tell skill from the shared positioning of large wallets. Fills reach
+back only so far, liquidation prices are not in them at all, and the venue serves no history of either. The public API does serve any wallet's
+open positions with their liquidation prices now. So this records them, and the signals below are scored forward by apex/fwd_desk.py.
+
+REGISTERED DESIGN (2026-11-11, docs/HL_EDGE.md section 43, written before the first snapshot was read)
+Cohort, rebuilt from the public leaderboard when the last one is 7 days old, using only what the leaderboard says at that moment:
+  eligible  account value of $100,000 or more, month volume above zero and at most 50 times account value (above that it is a market maker,
+            whose position is inventory)
+  ranked    the 150 eligible wallets with the largest month PnL among those whose all-time PnL is positive
+  big       the 150 eligible wallets with the largest account value that are not in ranked: the control cluster 39 said was needed
+Snapshot: every wallet's open perp positions on the main dex, once an hour. A snapshot started at time s is known at the close of the hour that
+contains s, never earlier: it is stored under floor(s) and the tape lab's row for that hour closes after it.
+Signals per crypto perp per hour:
+  ranked_pos  mean over ranked wallets of signed position value over account value, clipped at 3 either way; a wallet without the coin counts 0
+  ranked_chg  ranked_pos less ranked_pos 24 hours before
+  edge_pos    ranked_pos less the same measure on big (big needs no minimum count: a coin none of them holds is 0)
+The signals need 5 ranked wallets in the coin.
+Dropped on coverage, before any return was read: liq_tilt (shorts less longs within 15 % of liquidation) was registered and the first snapshot
+had it on 2 coins, because these wallets carry little leverage; a cross-section needs 12. Liquidation prices are still recorded. Builder markets are not snapshotted (a second request per wallet, and few hold them).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import requests
+
+STATE = Path("state/wallet_book")
+INFO = "https://api.hyperliquid.xyz/info"
+LEADERBOARD = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
+SIGNALS = ("ranked_pos", "ranked_chg", "edge_pos")
+COHORT = 150
+MIN_AV = 100_000.0
+MAX_TURNOVER = 50.0
+REFRESH_DAYS = 7
+CLIP = 3.0
+MIN_HOLDERS = 5
+CHG_H = 24
+PAUSE_S = 0.25                 # 300 requests of weight 2 in about 90 seconds, well under 1200 weight a minute
+SNAP_COLS = ["wallet", "cohort", "av", "coin", "szi", "value", "entry", "liq"]
+
+
+# ------------------------------------------------------------------------------------------------ cohort
+def pick_cohort(rows: List[dict]) -> pd.DataFrame:
+    """The registered rule on one leaderboard download."""
+    out = []
+    for r in rows:
+        w = {k: v for k, v in r.get("windowPerformances", [])}
+        av, month, life = float(r.get("accountValue", 0)), w.get("month", {}), w.get("allTime", {})
+        vlm = float(month.get("vlm", 0))
+        if av >= MIN_AV and 0 < vlm <= MAX_TURNOVER * av:
+            out.append({"wallet": r["ethAddress"].lower(), "av": av, "month_pnl": float(month.get("pnl", 0)), "life_pnl": float(life.get("pnl", 0)), "month_vlm": vlm})
+    d = pd.DataFrame(out, columns=["wallet", "av", "month_pnl", "life_pnl", "month_vlm"])
+    ranked = d[d["life_pnl"] > 0].sort_values(["month_pnl", "wallet"], ascending=[False, True]).head(COHORT)
+    big = d[~d["wallet"].isin(ranked["wallet"])].sort_values(["av", "wallet"], ascending=[False, True]).head(COHORT)
+    return pd.concat([ranked.assign(cohort="ranked"), big.assign(cohort="big")], ignore_index=True)
+
+
+def cohort_files(state: Path = STATE) -> List[Path]:
+    return sorted((Path(state) / "cohorts").glob("*.csv"))
+
+
+def cohort(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch=None) -> pd.DataFrame:
+    """The current cohort, rebuilt when it is a week old. Every cohort ever used stays on disk under the hour it was picked."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    files = cohort_files(state)
+    if files and now - pd.Timestamp(files[-1].stem.replace("_", " ")) < pd.Timedelta(days=REFRESH_DAYS):
+        return pd.read_csv(files[-1])
+    fetch = fetch or (lambda: requests.get(LEADERBOARD, timeout=180).json()["leaderboardRows"])
+    try:
+        c = pick_cohort(fetch())
+    except Exception:
+        if files:
+            return pd.read_csv(files[-1])                      # a failed download keeps last week's wallets
+        raise
+    p = Path(state) / "cohorts" / f"{now:%Y-%m-%d_%H}.csv"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    c.to_csv(p, index=False, encoding="utf-8")
+    return c
+
+
+# ------------------------------------------------------------------------------------------------ snapshot
+def _state(wallet: str, tries: int = 4) -> Optional[dict]:
+    for i in range(tries):
+        time.sleep(PAUSE_S)
+        try:
+            r = requests.post(INFO, json={"type": "clearinghouseState", "user": wallet}, timeout=30)
+        except requests.RequestException:
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(15 * (i + 1))
+            continue
+        return r.json() if r.ok else None
+    return None
+
+
+def rows_of(wallet: str, group: str, s: dict) -> List[dict]:
+    av = float(s.get("marginSummary", {}).get("accountValue", 0) or 0)
+    out = [{"wallet": wallet, "cohort": group, "av": av, "coin": "", "szi": 0.0, "value": 0.0, "entry": np.nan, "liq": np.nan}]      # the wallet was read, even if flat
+    for a in s.get("assetPositions", []):
+        p = a.get("position", {})
+        szi = float(p.get("szi", 0) or 0)
+        if szi:
+            liq = p.get("liquidationPx")
+            out.append({"wallet": wallet, "cohort": group, "av": av, "coin": p["coin"], "szi": szi, "value": float(np.sign(szi) * abs(float(p.get("positionValue", 0) or 0))),
+                        "entry": float(p.get("entryPx") or np.nan), "liq": float(liq) if liq else np.nan})
+    return out
+
+
+def snap_path(state: Path, hour: pd.Timestamp) -> Path:
+    return Path(state) / "snaps" / f"{hour:%Y-%m-%d}" / f"{hour:%H}.parquet"
+
+
+def snap(state: Path = STATE, now: Optional[pd.Timestamp] = None, read=_state, fetch=None) -> dict:
+    """One snapshot, stored under the hour it started in. A second call in the same hour does nothing."""
+    start = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    path = snap_path(state, start.floor("h"))
+    if path.exists():
+        return {"status": "already taken", "hour": str(start.floor("h"))}
+    c = cohort(state, start, fetch)
+    rows, missed = [], 0
+    for w, g in zip(c["wallet"], c["cohort"]):
+        s = read(w)
+        if s is None:
+            missed += 1
+            continue
+        rows += rows_of(w, g, s)
+    if missed > len(c) // 2:
+        return {"status": "too many wallets unread, nothing stored", "missed": missed}
+    d = pd.DataFrame(rows, columns=SNAP_COLS)
+    d["started"] = start
+    path.parent.mkdir(parents=True, exist_ok=True)
+    d.to_parquet(path, index=False)
+    return {"status": "ok", "hour": str(start.floor("h")), "wallets": int(d["wallet"].nunique()), "positions": int((d["coin"] != "").sum()), "missed": missed}
+
+
+def snap_hours(state: Path = STATE) -> List[pd.Timestamp]:
+    return sorted(pd.Timestamp(f"{p.parent.name} {p.stem}:00") for p in (Path(state) / "snaps").glob("*/*.parquet"))
+
+
+# ------------------------------------------------------------------------------------------------ signals
+def hour_signals(d: pd.DataFrame) -> pd.DataFrame:
+    """coin x (ranked_pos, big_pos) from one snapshot."""
+    d = d[d["av"] >= 1_000.0]
+    out = {}
+    held = d[d["coin"] != ""]
+    for g in ("ranked", "big"):
+        n = d.loc[d["cohort"] == g, "wallet"].nunique()
+        h = held[held["cohort"] == g]
+        if not n or not len(h):
+            continue
+        tilt = (h["value"] / h["av"]).clip(-CLIP, CLIP).groupby(h["coin"]).sum() / n
+        out[f"{g}_pos"] = tilt.where(h.groupby("coin")["wallet"].nunique() >= MIN_HOLDERS) if g == "ranked" else tilt
+    return pd.DataFrame(out).reindex(columns=["ranked_pos", "big_pos"])
+
+
+def signals(index: pd.DatetimeIndex, state: Path = STATE) -> Dict[str, pd.DataFrame]:
+    """hour x coin for each registered signal, on the tape lab's hours. An hour with no snapshot has no signal; nothing is carried forward."""
+    per = {}
+    for h in snap_hours(state):
+        if h in index:
+            per[h] = hour_signals(pd.read_parquet(snap_path(state, h)))
+    if not per:
+        return {}
+    wide = lambda col: pd.DataFrame({h: f[col] for h, f in per.items() if col in f}).T.reindex(index)
+    ranked, big = wide("ranked_pos"), wide("big_pos")
+    out = {"ranked_pos": ranked, "ranked_chg": ranked - ranked.shift(CHG_H), "edge_pos": ranked - big.reindex(columns=ranked.columns).fillna(0.0)}
+    return {k: v.dropna(axis=1, how="all") for k, v in out.items()}
+
+
+def status_line(state: Path = STATE) -> str:
+    hours = snap_hours(state)
+    if not hours:
+        return ""
+    d = pd.read_parquet(snap_path(state, hours[-1]))
+    return (f"Wallet book: {len(hours)} hourly snapshots since {hours[0]:%Y-%m-%d %H:%M}, newest {hours[-1]:%m-%d %H:%M} UTC with "
+            f"{d['wallet'].nunique()} wallets and {int((d['coin'] != '').sum())} positions.")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("cmd", nargs="?", default="show", choices=["snap", "show"])
+    a = ap.parse_args()
+    if a.cmd == "snap":
+        print(json.dumps(snap(), default=str))
+    print(status_line() or "No snapshot yet.")
+
+
+if __name__ == "__main__":
+    main()

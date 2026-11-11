@@ -49,17 +49,27 @@ def to_refresh(listed: Dict[str, List[dict]]) -> List[str]:
     return [c for c in live if c.startswith("xyz:") or any(c in p for p in x.pairs_of(live))]
 
 
-def _merge(path: Path, new: pd.DataFrame) -> None:
+BAR_LENGTH = {"h4": pd.Timedelta(hours=4), "d1": pd.Timedelta(days=1)}
+
+
+def _merge(path: Path, new: pd.DataFrame, last_open: Optional[pd.Timestamp] = None) -> None:
+    """last_open: the newest bar that has closed. A stored bar after it was saved while forming by an older version, and is dropped."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         new = pd.concat([pd.read_parquet(path), new])
+    new = new[~new.index.duplicated(keep="last")].sort_index()
+    if last_open is not None:
+        new = new[new.index <= last_open]
     tmp = path.with_suffix(".tmp")
-    new[~new.index.duplicated(keep="last")].sort_index().to_parquet(tmp)
+    new.to_parquet(tmp)
     tmp.replace(path)
 
 
 def refresh(now: pd.Timestamp, root: Path = x.ROOT, budget_s: float = BUDGET_S, fetch_meta: Callable = x.markets, candles: Callable = x._candles, funding: Callable = x._funding, clock: Callable = time.monotonic) -> bool:
-    """True once every market has today's data. A tick that runs out of time leaves the rest for the next one. Unfinished bars are cut by load, and replaced here on the next pass."""
+    """True once every market has today's data. A tick that runs out of time leaves the rest for the next one.
+    A bar still forming when it is fetched is not stored. Until 2026-11-11 it was, with its price so far as its close, and load admitted it once
+    its four hours had passed although nothing had fetched it again: the 2026-11-09 fade was scored on a Monday 00:00 bar read minutes after it
+    opened (docs/HL_EDGE.md section 45)."""
     root = Path(root)
     p = root / "refresh.json"
     day = str(now.date())
@@ -85,8 +95,11 @@ def refresh(now: pd.Timestamp, root: Path = x.ROOT, budget_s: float = BUDGET_S, 
                 d = fetch(coin, start)
             except (KeyError, ValueError):                   # no rows for this market in this window
                 continue
+            last_open = now - BAR_LENGTH[kind] if kind in BAR_LENGTH else None
+            if last_open is not None and len(d):
+                d = d[d.index <= last_open]                  # only bars that have closed: a forming bar's close is not a close
             if len(d):
-                _merge(x._file(coin, kind, root), d)
+                _merge(x._file(coin, kind, root), d, last_open)
         state["done"].append(coin)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(state), encoding="utf-8")
@@ -210,6 +223,19 @@ def score_stack_max(state: Path, now: pd.Timestamp, start: pd.Timestamp = START)
     return verdict("full_stack_max", append_days(state / "full_stack_max_daily.parquet", r), now, b, start)
 
 
+NEEDS_NEXT_DAY = ("xyz_carry", "xyz_crowd")          # their newest day has no next price yet, so the book reads as closed and is charged for it
+SUMMED_BY_DAY = ("twin_gap", "lever_gap", "premium_fade")   # 4-hour bars summed per UTC day: a day still running holds only part of its bars
+
+
+def settled(name: str, r: pd.Series, now: pd.Timestamp) -> pd.Series:
+    """Only the days that can no longer change. Until 2026-11-11 the run day was appended as it stood and then frozen (section 45)."""
+    if name in NEEDS_NEXT_DAY:
+        return r.iloc[:-1]
+    if name in SUMMED_BY_DAY:
+        return r[r.index < now.floor("D")]
+    return r
+
+
 def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
@@ -221,7 +247,7 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0}
     for name, fn in books.items():
         try:                                               # one book's fault must not cost the others a day of their record
-            r = fn()
+            r = settled(name, fn(), now)
             kept = append_days(state / f"{name}_daily.parquet", r[r.index >= start])
             out[name] = verdict(name, kept, now, held if name == "overnight" else None, start)
         except Exception as e:

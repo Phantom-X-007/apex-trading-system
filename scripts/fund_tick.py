@@ -221,6 +221,30 @@ if __name__ == "__main__":
             from apex.fund import estate_shadow
             return estate_shadow.run() if estate_shadow.due() else "not_due"     # rules from the owner's other projects, no capital
         isolated("estate", estate)                                     # after the orders, as its refresh can take minutes
+
+        def tape_lab():
+            import subprocess
+            r = subprocess.run([sys.executable, "-c", "import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))"],
+                               cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20 * 60)
+            if r.returncode:
+                raise RuntimeError(r.stderr[-800:])
+            return r.stdout.strip()[-400:]                              # reads the tape and scores fixed signals: no orders, no keys
+        isolated("tape_lab", tape_lab)
+
+        def fwd_desk():
+            import subprocess
+            r = subprocess.run([sys.executable, "-c", "import json; from apex import fwd_desk; print(json.dumps(fwd_desk.tick(), default=str))"],
+                               cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45 * 60)
+            if r.returncode:
+                raise RuntimeError(r.stderr[-800:])
+            return r.stdout.strip()[-400:]                              # records wallet positions, refits the learner, scores forward: public reads only
+        isolated("fwd_desk", fwd_desk)
+
+        def testnet_gap():
+            from apex.live import testnet_gap as tg
+            g = tg.gap()                                               # why the testnet copy and its paper runner differ; public candles only
+            return {k: g.get(k) for k in ("status", "gap_to_paper_prices", "parts")}
+        isolated("testnet_gap", testnet_gap)
         isolated("committee", committee)
         isolated("memo", memo)
 

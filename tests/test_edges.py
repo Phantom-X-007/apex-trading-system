@@ -70,3 +70,17 @@ def test_a_delisted_coin_is_skipped_by_live_readers_but_kept_in_the_history_list
     feed = Feed(coins=["BTC", "TON"], cache_dir=str(tmp_path))
     P, V, F = feed.panel(now)
     assert list(P.columns) == ["BTC"] and feed.skipped and feed.skipped[0].startswith("TON")
+
+
+def test_the_hourly_cache_never_stores_a_bar_that_is_still_forming(tmp_path, monkeypatch):
+    import pandas as pd
+    from apex.live import crypto_book as cb
+    now = pd.Timestamp("2026-11-11 10:07")
+    bar = lambda t, c: {"t": int(pd.Timestamp(t).timestamp() * 1000), "c": str(c), "v": "1"}
+    monkeypatch.setattr(cb, "_post", lambda body: [bar("2026-11-11 08:00", 100), bar("2026-11-11 09:00", 101), bar("2026-11-11 10:00", 150)])
+    feed = cb.HyperliquidFeed(coins=["BTC"], cache_dir=str(tmp_path), pause=0.0)
+    got = feed.candles("BTC", int(now.timestamp() * 1000))
+    stored = pd.read_parquet(tmp_path / "BTC_1h.parquet")
+    assert got.index.max() == pd.Timestamp("2026-11-11 10:00") and stored.index.max() == pd.Timestamp("2026-11-11 09:00")
+    later = pd.Timestamp("2026-11-11 12:30")                   # the book missed 11:00; a reader of the cache now sees no 10:00 bar at 150
+    assert 150.0 not in stored[stored.index + pd.Timedelta(hours=1) <= later]["close"].values

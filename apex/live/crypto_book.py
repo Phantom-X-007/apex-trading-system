@@ -82,8 +82,9 @@ class HyperliquidFeed:
                            index=pd.to_datetime([r["t"] for r in rows], unit="ms"))
         df = pd.concat([x for x in (old, new) if x is not None and len(x)]) if rows or old is not None else new
         df = df[~df.index.duplicated(keep="last")].sort_index()
-        df.to_parquet(path)
-        return df
+        closed = df.index + pd.Timedelta(hours=1) <= pd.Timestamp(now_ms, unit="ms")
+        df[closed].to_parquet(path)                          # the bar still forming is returned but never stored: a reader of the cache after a
+        return df                                            # missed hour would take its price so far as its close (HL_EDGE section 45)
 
     def funding(self, coin: str, now_ms: int) -> pd.Series:
         path = self.dir / f"{coin}_funding.parquet"

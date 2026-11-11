@@ -326,13 +326,27 @@ def openssl_env() -> Dict[str, str]:
     return env
 
 
+def openssl_path() -> Optional[str]:
+    """openssl on the path, or the copy Git for Windows installs. A scheduled task or a plain PowerShell window has no Git folder on its path, and
+    without this every time-stamp there read as unverified and the whole ledger as failing (seen 2026-11-11)."""
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA")):
+        for sub in ("Git/mingw64/bin/openssl.exe", "Git/usr/bin/openssl.exe", "Programs/Git/mingw64/bin/openssl.exe", "Programs/Git/usr/bin/openssl.exe"):
+            if base and (Path(base) / sub).is_file():
+                return str(Path(base) / sub)
+    return None
+
+
 def tsa_signed(path: Path, digest_hex: str, bundles: List[str]) -> Optional[bool]:
     """True or False from openssl ts -verify, None where openssl or a CA bundle is missing here."""
-    if not bundles or not shutil.which("openssl"):
+    exe = openssl_path()
+    if not bundles or not exe:
         return None
     env = openssl_env()
     for b in bundles:
-        r = subprocess.run(["openssl", "ts", "-verify", "-digest", digest_hex, "-in", str(path), "-CAfile", b], capture_output=True, text=True, env=env)
+        r = subprocess.run([exe, "ts", "-verify", "-digest", digest_hex, "-in", str(path), "-CAfile", b], capture_output=True, text=True, env=env)
         if r.returncode == 0 and "Verification: OK" in r.stdout:
             return True
     return False

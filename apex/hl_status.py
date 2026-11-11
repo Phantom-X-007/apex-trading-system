@@ -152,6 +152,10 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
                  f"equity {run.get('equity', 'n/a')}; {cost}")
     if st.get("real_legs") is not None:
         lines.append(f"  testnet legs {','.join(st['real_legs']) or 'none'}; paper shadow legs (no testnet market) {','.join(st.get('shadow_legs') or []) or 'none'}; spot {st.get('spot')}")
+    from .live import testnet_gap
+    split = testnet_gap.status_line(Path(d).name, Path(d).parent)       # why it differs from paper, once that has been computed
+    if split:
+        lines.append(split)
     fl, fb = funding_stop_lines(t, now, label=f"{mode} testnet copy: ")
     lines += fl
     bad += fb
@@ -263,6 +267,11 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             bad.append(f"estate shadow bars have a gap: {est['gap']}")
         if ea is not None and ea > BOOK_STALE_H:
             bad.append(f"estate shadow is stale: {ea:.0f} h old, and the venue serves only about 17 days of 5-minute bars")
+    from . import tape_lab
+    if (tape_lab.STATE / "summary.json").exists():
+        lines.append(tape_lab.status_line())
+    from . import fwd_desk
+    lines.extend(fwd_desk.status_lines())
     out_sum = _json(SHADOW / "outcomes" / "summary.json")
     if out_sum:
         oa = _age_h(out_sum.get("ran"), now)

@@ -62,6 +62,30 @@ def test_a_new_day_starts_over_and_a_new_market_gets_its_whole_history(tmp_path)
     assert starts["xyz:AAA"][-1] == int((NOW + pd.Timedelta(days=1 - z.LOOK_BACK_DAYS)).timestamp() * 1000)
 
 
+def test_a_bar_still_forming_when_fetched_is_not_stored(tmp_path):
+    """The 2026-11-09 fault: a Monday 00:00 bar fetched minutes after it opened was stored, and load took its price so far as the 04:00 close."""
+    now = pd.Timestamp("2026-11-09 00:06")
+    def four_hour(c, interval, start):
+        i = pd.date_range("2026-11-08 16:00", periods=3, freq="4h") if interval == "4h" else pd.date_range("2026-11-07", periods=3, freq="1D")
+        return pd.DataFrame({"o": 1.0, "h": 1.0, "l": 1.0, "c": [1.0, 1.0, 9.9], "v": 1.0}, index=i)
+    args = dict(root=tmp_path, fetch_meta=lambda dex: LISTED[dex], funding=rates, clock=lambda: 0)
+    z.refresh(now, candles=four_hour, **args)
+    h4 = pd.read_parquet(x._file("xyz:AAA", "h4", tmp_path))
+    assert h4.index.max() == pd.Timestamp("2026-11-08 20:00") and 9.9 not in h4["c"].to_numpy()        # the bar that opened at 00:00 is left out
+    (tmp_path / "universe.json").write_text(json.dumps(LISTED), encoding="utf-8")
+    d = x.load(now + pd.Timedelta(hours=22), tmp_path)
+    assert d["H4"].index.max() == pd.Timestamp("2026-11-08 20:00")                                     # and no later load can find it
+    assert len(pd.read_parquet(x._file("xyz:AAA", "d1", tmp_path))) == 2                               # the day still running is left out too
+
+
+def test_a_day_that_can_still_change_is_not_appended():
+    now = pd.Timestamp("2026-11-10 19:14")
+    r = pd.Series([1.0, 2.0, 3.0], index=pd.to_datetime(["2026-11-08", "2026-11-09", "2026-11-10"]))
+    assert z.settled("twin_gap", r, now).index.max() == pd.Timestamp("2026-11-09")              # the run day holds 4 of its 6 bars
+    assert z.settled("xyz_carry", r.iloc[:2], now).index.max() == pd.Timestamp("2026-11-08")    # the newest day has no next price yet
+    assert len(z.settled("weekend_fade", r, now)) == 3                                         # a whole trade is booked once it is over
+
+
 def test_a_bar_read_again_replaces_the_unfinished_one(tmp_path):
     p = tmp_path / "a.parquet"
     i = pd.DatetimeIndex(["2026-11-19 00:00"])
