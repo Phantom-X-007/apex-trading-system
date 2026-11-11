@@ -2467,3 +2467,17 @@ Also found, for the owner: the PC restarted at 21:44 UTC on 2026-11-10 and the t
 until 01:25 (book, ctx and bbo tape missing 22:00 to 00:59; trades complete). The 10-minute outcome recorder (`python -m apex.hl_outcomes
 record`) died at that restart and keepalive.ps1 does not restart it.
 
+## 59. The price model had been forecasting with dropout on (2026-11-11, before any read of it)
+
+Found while making it faster: huggingface_hub 1.8's `from_pretrained` no longer puts a model in evaluation mode, so Kronos ran in training mode,
+with dropout of 0.1 to 0.25 and the second-stage cross-attention seeing only the first context position. The authors' code, and section 43's
+registration ("the published model, zero-shot"), mean evaluation mode. Fixed: `predictor()` sets both the model and the tokenizer to eval. The
+three forecasts made in training mode (2026-11-11 07:00, 08:00 and 12:00) were moved to state/kronos_fwd/preds_train_mode and are not scored;
+the record starts again with the 16:00 forecast. No look had been reached and no value of them had been read against returns.
+
+Speed, with what is forecast unchanged: 32 threads, two coins a model call, candles fetched in a thread while the model runs, and in eval mode a
+key/value-cached decode that gave the published loop's k4 and k24 on two seeds. 8 coins took 18 seconds end to end, most of it fetching (149
+coins: about 5 minutes, from 26). Every coin's 24-hour forecast was up 4 to 12 % on 2026-11-11 13:00 (BTC +5.4 %); the model normalises each
+series over its 400-hour window and the market had fallen across it. The signals are scored by rank across coins, so a common drift does not
+enter a book.
+
