@@ -48,6 +48,11 @@ PAPER_ON_TESTNET = frozenset({hx.HEDGE_COIN})
 MIN_ORDER_USD = 10.0          # Hyperliquid's minimum order value; a smaller resize is skipped and logged, not sent to fail every hour
 SKIPPED = "testnet_skipped.jsonl"
 REFUSED = "REFUSED"
+# A testnet market with nobody on the other side (TAO, 2026-11-10: the same sell failed every hour). Its leg goes to the paper shadow for
+# a day, where it stays until closed, like a market the testnet does not list. A coin held for real is never moved.
+NO_BOOK = "no_book.json"
+NO_BOOK_HOURS = 24
+NO_BOOK_ERROR = "could not immediately match"
 STATUS = "testnet_status.json"
 MAX_CLOIDS = 20_000
 
@@ -117,6 +122,31 @@ class StackTestnetVenue(Venue):
         self.state, self.fills_path, self.runner, self.address, self._post = Path(state), Path(fills), runner_name, address, post
         self.rates_fn, self.s = shadow.rates_fn, shadow.s          # funding paid is the shadow's; the testnet charges its own
         self._m: Optional[Dict[str, float]] = None
+
+    def no_book(self, now: Optional[pd.Timestamp] = None) -> Set[str]:
+        """Coins whose testnet order found no resting orders within the last NO_BOOK_HOURS."""
+        now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+        out = set()
+        for c, t in hx._load(self.state / NO_BOOK).items():
+            try:
+                if now - pd.Timestamp(t) < pd.Timedelta(hours=NO_BOOK_HOURS):
+                    out.add(c)
+            except (ValueError, TypeError):
+                continue
+        return out
+
+    def drop_no_book(self, held: Mapping[str, float], now: Optional[pd.Timestamp] = None) -> Set[str]:
+        """Moves the empty-book coins this account does not hold to the shadow for this cycle. Returns those moved."""
+        moved = {c for c in self.no_book(now) if c in self.listed and not held.get(c)}
+        self.listed -= moved
+        self._m = None
+        return moved
+
+    def _mark_no_book(self, coin: str) -> None:
+        p = self.state / NO_BOOK
+        d = hx._load(p)
+        d[coin] = pd.Timestamp.now(tz="UTC").tz_localize(None).isoformat()
+        hx._save(p, d)
 
     def guard(self) -> None:
         self.real._require_testnet()
@@ -232,6 +262,8 @@ class StackTestnetVenue(Venue):
                     fee = self._fee(oid, t0)
         except Exception as e:                                     # ccxt raises many types; none may stop the other orders
             f = Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+            if NO_BOOK_ERROR in str(e).lower() and not o.reduce_only:
+                self._mark_no_book(o.coin)
         _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
                                             None if fee is None else float(fee), oid, f.error))
         return f
@@ -340,6 +372,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post)
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
+    venue.drop_no_book(venue.real_account()[1], now)
     return venue, spot
 
 

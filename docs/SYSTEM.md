@@ -50,6 +50,8 @@ Shadow to funded needs a pre-registered forward result net of costs (shadow: 100
 - Paper run needs an always-on host: most hourly cycles have been missed.
 - Hourly fund task not installed (`scripts/install_fund_task.ps1`). Until then the fund and its shadows only run by hand.
 - Committee off until `APEX_COMMITTEE_PROVIDER` is set. No LLM call has been made for real: the Claude and Grok clients are tested against fakes only.
-- Signed testnet orders have never been sent. Execution trades at the taker price: maker-first order working and measured cost against assumed are not built.
+- Signed testnet orders have been sent hourly since 2026-11-09 (stack_max's testnet copy, demo money): slippage averages about 6 bp against 2 bp assumed on paper. Maker-first execution was replayed on the tape and loses to adverse selection (reports/maker_exec_251), so orders stay at the taker price.
+- The testnet copy, the five-minute limit watch and the outcome trade feed are session loops. `scripts/keepalive.ps1` restarts any that stopped; `scripts/install_keepalive_task.ps1` (the owner runs it) makes that automatic at logon and every 15 minutes.
+- The scored full_stack books count the weekend fade at full size; the order runners hold it at the stress-tested size (about a quarter). `python -m apex.hl_scoreboard` shows both, and the runner's figure is the one to quote.
 - Untested: Throne on forex and gold, its smart exit manager, its LSTM and HFT strategies as wired there, MiroFish, Binance traditional-market perps, copying Hyperliquid wallets.
 - 2026 one-minute holdout remains locked: nothing has passed development to earn it.

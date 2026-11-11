@@ -962,6 +962,29 @@ def test_a_small_partial_reduction_is_skipped_but_a_full_close_is_sent(tmp_path)
     assert sent
 
 
+def test_a_testnet_market_with_no_book_goes_to_the_paper_shadow_for_a_day_unless_it_is_held(tmp_path):
+    class NoBids(FakeEx):
+        def create_order(self, sym, kind, side, amount, price, params):
+            if sym.startswith("ETH/"):
+                raise ValueError('hyperliquid {"statuses":[{"error":"Order could not immediately match against any resting orders. asset=95"}]}')
+            return super().create_order(sym, kind, side, amount, price, params)
+    ex = NoBids()
+    v, _ = tn_open(tmp_path, ex)
+    assert v.real_coin("ETH") and not v.no_book(SAT)
+    f = v.submit(Order("ETH", -1, 5.0, False, 11.0, "0x1"))
+    assert not f.ok and v.no_book() == {"ETH"}
+    v, _ = tn_open(tmp_path, ex)                                                  # the next hour
+    assert not v.real_coin("ETH") and v.real_coin("BTC") and v.mids()["ETH"] == MIDS["ETH"]      # on the shadow, at the mainnet price
+    assert v.submit(Order("ETH", -1, 5.0, False, MIDS["ETH"], "0x2")).ok and "ETH/USDC:USDC" not in ex.sent[1:]
+    later = pd.Timestamp.now() + pd.Timedelta(hours=tn.NO_BOOK_HOURS + 30)        # local or UTC, well past the day
+    assert not v.no_book(later)
+    v.listed.add("BTC")
+    assert v.drop_no_book({"BTC": 1.0}) == set()                                  # nothing marked for BTC
+    (v.state / tn.NO_BOOK).write_text(json.dumps({"BTC": pd.Timestamp.now(tz="UTC").tz_localize(None).isoformat()}), encoding="utf-8")
+    assert v.drop_no_book({"BTC": 1.0}) == set() and v.real_coin("BTC")           # held for real: it stays where it is
+    assert v.drop_no_book({}) == {"BTC"}
+
+
 # ---- funding stop: a held perp leg paying FUNDING_STOP_RATE against it for two hourly prints is cut and held out
 
 FS_T0 = pd.Timestamp("2026-11-10 09:06")

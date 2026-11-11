@@ -295,6 +295,22 @@ def test_the_scoreboard_shows_started_and_unstarted_books(tmp_path):
     assert "not started" in [l for l in text.splitlines() if l.startswith("full_stack")][0] and "at real slippage: +0.10%" in text and "No real money" in text
 
 
+def test_the_scoreboard_shows_each_order_runner_and_leaves_a_deposit_out(tmp_path):
+    from apex import hl_scoreboard as sb
+    shadow, ex = tmp_path / "fund" / "hl_shadow", tmp_path / "hl_core_exec"
+    (ex / "stack").mkdir(parents=True)
+    shadow.mkdir(parents=True)
+    pd.Series([0.03], index=pd.date_range("2026-11-07", periods=1, freq="D")).to_frame("net").to_parquet(shadow / "full_stack_daily.parquet")
+    rows = [("2026-11-07T00:00:00", 700.0), ("2026-11-07T01:00:00", 1000.0), ("2026-11-08T00:00:00", 990.0), ("2026-11-09T00:00:00", 1009.8)]
+    (ex / "stack" / "journal.jsonl").write_text("".join(json.dumps({"ran": t, "equity": e}) + "\n" for t, e in rows) + "not json\n", encoding="utf-8")
+    r = sb.runner_row(ex / "stack" / "journal.jsonl")
+    assert r["transfers"] == 1 and abs(r["total"] - 0.0098) < 1e-9 and abs(r["dd"] - 0.01) < 1e-9 and r["equity"] == 1009.8
+    text = "\n".join(sb.table(shadow))
+    line = [l for l in text.splitlines() if l.startswith("stack ")][0]
+    assert "+0.98%" in line and "scored full_stack +3.00%" in line and "1 transfer left out" in line and "Quote the runner" in text
+    assert sb.runner_lines(shadow, tmp_path / "nothing") == []
+
+
 def test_xs_ml_net_scores_from_its_start_and_a_failure_is_reported_apart(tmp_path, monkeypatch):
     from sklearn.ensemble import HistGradientBoostingRegressor
     from apex import hl_quant as q
