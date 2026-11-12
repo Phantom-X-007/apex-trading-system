@@ -16,6 +16,8 @@ from typing import Dict, Iterable, List, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_paths, read_path
+
 from .hl_recorder import HYPE_SPOT, ROOT, walk_cost_bp
 
 TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
@@ -49,7 +51,7 @@ def _read(files: Iterable[Path], **kw) -> Tuple[List[pd.DataFrame], int]:
     frames, skipped = [], 0
     for f in files:
         try:
-            frames.append(pd.read_csv(f, **kw))
+            frames.append(read_path(f, **kw))
         except (EOFError, OSError, ValueError):            # pandas' parser errors are ValueErrors
             skipped += 1
     return frames, skipped
@@ -58,7 +60,7 @@ def _read(files: Iterable[Path], **kw) -> Tuple[List[pd.DataFrame], int]:
 def load_snapshots(root: Path, coins: Iterable[str], sample_s: int = SAMPLE_S) -> Tuple[Dict[str, List[Snapshot]], int]:
     """One complete book per coin per sample period. Each file is cut down as it is read: a day of depth is too large to hold whole."""
     wanted, keep = set(coins), []
-    files = sorted((Path(root) / "book").glob("*/*.csv.gz"))
+    files = hour_paths(root, "book")
     skipped = 0
     for f in files:
         frames, n = _read([f], usecols=["time", "coin", "side", "level", "px", "sz"])
@@ -81,7 +83,7 @@ def load_snapshots(root: Path, coins: Iterable[str], sample_s: int = SAMPLE_S) -
 
 def day_volumes(root: Path) -> Dict[str, float]:
     """Median 24-hour dollar volume per coin, as the venue reports it."""
-    frames, _ = _read(sorted((Path(root) / "ctx").glob("*/*.csv.gz")), usecols=["coin", "day_ntl"])
+    frames, _ = _read(hour_paths(root, "ctx"), usecols=["coin", "day_ntl"])
     if not frames:
         return {}
     return pd.concat(frames, ignore_index=True).groupby("coin")["day_ntl"].median().dropna().to_dict()

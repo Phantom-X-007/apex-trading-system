@@ -29,6 +29,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_path, read_path
+
 from .hl_maker import MAX_BBO_AGE_MS, PERP_MAKER_BP, PERP_TAKER_BP
 from .hl_recorder import ROOT
 
@@ -200,7 +202,7 @@ def _row(m: Market, policy: str, side: int, qty: float, mid0: float, t0: int, pa
 
 def _hour_files(kind: str, t0: int, t1: int, root: Path) -> List[Path]:
     hrs = pd.date_range(pd.Timestamp(t0, unit="ms").floor("h"), pd.Timestamp(t1, unit="ms").floor("h"), freq="h")
-    return [p for p in (Path(root) / kind / h.strftime("%Y-%m-%d") / f"{h.strftime('%H')}.csv.gz" for h in hrs) if p.exists()]
+    return [p for p in (hour_path(root, kind, h.strftime("%Y-%m-%d"), h.strftime("%H")) for h in hrs) if p.exists()]
 
 
 class Tape:
@@ -211,7 +213,7 @@ class Tape:
 
     def _load(self, p: Path) -> pd.DataFrame:
         if p not in self.cache:
-            d = pd.read_csv(p, low_memory=False)
+            d = read_path(p, low_memory=False)
             self.cache[p] = d[d["coin"].isin(self.coins)]
         return self.cache[p]
 

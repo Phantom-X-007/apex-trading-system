@@ -29,6 +29,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_path, read_path
+
 EXEC = Path("state/hl_core_exec")
 TAPE = Path("data/hl/tape")
 STATE = Path("state/exec_meter")
@@ -66,11 +68,11 @@ class Mids:
 
     def _hour(self, h: pd.Timestamp) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
         if h not in self.hours:
-            p = self.tape / "bbo" / f"{h:%Y-%m-%d}" / f"{h:%H}.csv.gz"
+            p = hour_path(self.tape, "bbo", f"{h:%Y-%m-%d}", f"{h:%H}")
             out = {}
             if p.exists():
                 try:
-                    b = pd.read_csv(p).dropna(subset=["bid", "ask"]).sort_values("time")
+                    b = read_path(p).dropna(subset=["bid", "ask"]).sort_values("time")
                     b["mid"] = (b["bid"] + b["ask"]) / 2
                     out = {c: (g["time"].to_numpy(), g["mid"].to_numpy()) for c, g in b.groupby("coin")}
                 except (OSError, EOFError, ValueError):

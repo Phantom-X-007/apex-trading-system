@@ -27,6 +27,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_paths, read_path
+
 from apex.compact import writer_lock
 from apex.hl_status import MemoryWatch
 
@@ -308,10 +310,10 @@ def walk_cost_bp(levels: List[Tuple[float, float]], mid: float, usd: float) -> f
 
 
 def read_tape(kind: str, root: Path = ROOT) -> pd.DataFrame:
-    files = sorted((Path(root) / kind).glob("*/*.csv.gz"))
+    files = hour_paths(root, kind)
     if not files:
         return pd.DataFrame(columns=FIELDS[kind])
-    d = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    d = pd.concat([read_path(f) for f in files], ignore_index=True)
     if kind == "trades":                 # each connection replays recent trades, and counting them twice would flatter any fill estimate
         d = d.drop_duplicates(subset=["coin", "tid"], keep="first")
     return d

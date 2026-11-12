@@ -16,6 +16,8 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
+from apex.tape_io import hour_path, read_path
+
 SHADOW = Path("state/fund/hl_shadow")
 EXEC = Path("state/hl_core_exec")
 TAPE = Path("data/hl/tape")
@@ -94,11 +96,11 @@ def untaped_targets(shadow: Path, tape: Path, now: pd.Timestamp) -> List[str]:
     p = Path(shadow) / "hl_core_targets.json"
     t = _json(p)
     hour = now.floor("h") - pd.Timedelta(hours=1)
-    f = Path(tape) / "book" / hour.strftime("%Y-%m-%d") / f"{hour.strftime('%H')}.csv.gz"
+    f = hour_path(tape, "book", hour.strftime("%Y-%m-%d"), hour.strftime("%H"))
     if not t or not f.exists() or now - pd.Timestamp(p.stat().st_mtime, unit="s") < pd.Timedelta(hours=TARGET_TAPE_GRACE_H):
         return []
     try:
-        seen = set(pd.read_csv(f, usecols=["coin"])["coin"])
+        seen = set(read_path(f, usecols=["coin"])["coin"])
     except (OSError, EOFError, ValueError):
         return []
     from .hl_recorder import HYPE_SPOT                    # here because the recorder imports this module
@@ -395,7 +397,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     bad += b
     newest, size, hours = None, 0, set()
     if Path(tape).exists():
-        for f in Path(tape).rglob("*.csv.gz"):
+        for f in (p for pattern in ("*.csv.gz", "*.parquet") for p in Path(tape).rglob(pattern)):
             st = f.stat()
             size += st.st_size
             newest = max(newest or st.st_mtime, st.st_mtime)

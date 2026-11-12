@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import argparse
 import csv
-import gzip
+import io
 import json
 import math
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
+
+from apex.tape_io import hour_paths, csv_bytes
 
 
 SERVICES = {
@@ -95,7 +97,7 @@ def tape_audit(root, now):
     hour = now.strftime("%Y-%m-%d/%H")
     result = {}
     for kind in ("bbo", "book", "ctx", "trades"):
-        paths = sorted((root / kind).glob("????-??-??/??.csv.gz"))
+        paths = hour_paths(root, kind)
         closed = [p for p in paths if f"{p.parent.name}/{p.name[:2]}" < hour]
         recent = paths[-1] if paths else None
         item = {"latest_file": str(recent) if recent else None,
@@ -105,7 +107,7 @@ def tape_audit(root, now):
             source = closed[-1]
             try:
                 rows, coins, bad, last = 0, set(), 0, None
-                with gzip.open(source, "rt", encoding="utf-8", newline="") as f:
+                with io.StringIO(csv_bytes(source).decode("utf-8"), newline="") as f:
                     reader = csv.DictReader(f)
                     if not {"time", "coin"}.issubset(reader.fieldnames or []):
                         raise ValueError("missing time/coin columns")

@@ -8,10 +8,13 @@ tape   <kind>/<YYYY-MM-DD>/<HH>.csv.gz: the recorder's many small gzip members r
        path, so every reader keeps reading the same CSV bytes. Files saving less than --min-saving are left alone.
 jsonl  <YYYY-MM-DD>.jsonl (the outcome trade feed): written as <YYYY-MM-DD>.jsonl.xz, the same bytes in xz. hl_outcomes.load_trades
        reads either, preferring the .jsonl while both exist.
+parquet <kind>/<YYYY-MM-DD>/<HH>.parquet: zstd CSV-token columns for apex.tape_io, preserving pandas reader inference.
+        Requires days closed at least two days ago; verifies the batch before publication and retains every original.
+        See docs/TAPE_COMPACTION.md for reader acceptance checks and measured read-time tradeoffs.
 
 The recorder appends to a past hour whenever the feed replays an old trade, so a closed day is never provably quiet. Both sides
 take the operating system lock on <root>/.tape.lock: the recorder (hl_recorder.Tape.flush) for any append to a closed UTC day,
-the compactor around each publication. A recorder still running older code takes no lock, so publication also links the
+the compactor around each publication. A recorder still running older code takes no lock, so gzip publication also links the
 original into --backup first and checks it again afterwards; whole gzip members appended in that window are carried over.
 Originals always go to --backup (same drive, never deleted here); without --backup a temporary link is removed after checks.
 """
@@ -286,6 +289,9 @@ def _publish_jsonl(source, tmp, before, expected, backup, row, wait):
 
 def run(root=Path("data/hl/tape"), *, apply=False, now=None, quiet_seconds=3600, min_age_days=0, backup=None,
         fmt="tape", min_saving=0.0, lock_wait=LOCK_WAIT_S):
+    if fmt == "parquet":
+        return run_parquet(root, apply=apply, now=now, quiet_seconds=quiet_seconds,
+                           min_age_days=min_age_days, backup=backup, lock_wait=lock_wait)
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must include a timezone")
@@ -352,10 +358,166 @@ def run(root=Path("data/hl/tape"), *, apply=False, now=None, quiet_seconds=3600,
     return report
 
 
+def _verify_parquet(source, target):
+    """Digest every tape reader's input contract, including column projections.
+
+    Downstream strategy code is unchanged. Keep this inventory in sync with the
+    tape reader call sites; low_memory changes pandas mixed-type inference.
+    """
+    from apex.tape_io import csv_bytes, frame_digest
+    import io
+    import pandas as pd
+    source_csv, target_csv = csv_bytes(source), csv_bytes(target)
+    kind = source.parent.parent.name
+    contracts = {
+        "hl_recorder.read_tape": {}, "hl_capacity._read": {},
+        "tape_lab._read": {"low_memory": False},
+        "maker_exec.Tape._load": {"low_memory": False},
+    }
+    if kind == "bbo":
+        contracts.update({"exec_meter.Mids": {}, "xyz_orb.quote_spread": {"low_memory": False}})
+    if kind == "book":
+        contracts.update({"hl_xyz.report_costs": {}, "fund.xyz_shadow.record_fade_costs": {},
+                          "hl_status.untaped_targets": {"usecols": ["coin"]},
+                          "hl_refill.books": {"usecols": ["time", "coin", "side", "level", "px", "sz"]}})
+    if kind == "trades":
+        contracts.update({"hl_refill.trades": {"usecols": ["time", "coin", "side", "px", "sz", "tid"]},
+                          "xyz_orb.bars_from_tape": {"low_memory": False, "usecols": ["time", "coin", "px", "sz", "tid"]}})
+    if kind == "ctx":
+        contracts["hl_capacity.day_volumes"] = {"usecols": ["coin", "day_ntl"]}
+    digests = {}
+    # Identical options need parsing only once per side, not once per consumer.
+    cache = {}
+    for name, options in contracts.items():
+        key = json.dumps(options, sort_keys=True)
+        if key not in cache:
+            a = pd.read_csv(io.BytesIO(source_csv), **options)
+            b = pd.read_csv(io.BytesIO(target_csv), **options)
+            pd.testing.assert_frame_equal(a, b, check_exact=True)
+            left, right = frame_digest(a), frame_digest(b)
+            if left != right:
+                raise ValueError(f"reader digest mismatch: {name}")
+            cache[key] = left
+        digests[name] = cache[key]
+    # ops_audit uses DictReader and retains lexical distinctions (e.g. blank vs NA).
+    import csv
+    def rows_digest(raw):
+        h = hashlib.sha256()
+        for row in csv.DictReader(io.StringIO(raw.decode("utf-8"), newline="")):
+            h.update(json.dumps(row, sort_keys=True).encode())
+        return h.hexdigest()
+    if source_csv == target_csv:
+        left = right = hashlib.sha256(source_csv).hexdigest()
+    else:
+        left, right = rows_digest(source_csv), rows_digest(target_csv)
+    if left != right:
+        raise ValueError("ops_audit reader digest mismatch")
+    digests["ops_audit.tape_audit"] = left
+    return digests
+
+
+def run_parquet(root, *, apply=False, now=None, quiet_seconds=3600,
+                min_age_days=2, backup=None, lock_wait=LOCK_WAIT_S):
+    """Preflight the complete batch before any publication; retain all originals.
+
+    Existing parquet plus CSV is either a recovered interrupted publication or a
+    late tail. Leave both alone: the reader resolves it without counting twice.
+    """
+    from apex.tape_io import write_parquet, read_path
+    root = Path(root).resolve()
+    backup = Path(backup).resolve() if backup else None
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None or quiet_seconds < 0 or min_age_days < 0:
+        raise ValueError("UTC-aware now and nonnegative ages required")
+    now = now.astimezone(timezone.utc)
+    if apply and backup is None:
+        raise ValueError("parquet apply requires backup")
+    if backup and (backup == root or root in backup.parents):
+        raise ValueError("backup must be outside root")
+    report = dict(apply=apply, format="parquet", files=[], reclaimed_bytes=0,
+                  potential_saving_bytes=0, freeable_bytes=0)
+    # A temporary on the same volume makes each final publication atomic.
+    with _lock(root) if apply else contextlib.nullcontext():
+        with tempfile.TemporaryDirectory(prefix="tape-parquet-", dir=root.parent if apply else None) as stage:
+            prepared = []
+            for source in _candidates(root, now, quiet_seconds, max(2, min_age_days)):
+                if source.parent.parent.name not in ("bbo", "book", "ctx", "trades"):
+                    continue
+                row = {"path": source.relative_to(root).as_posix()}
+                report["files"].append(row)
+                out = source.with_name(source.name[:2] + ".parquet")
+                if out.exists():
+                    row["status"] = "existing_parquet_with_csv"
+                    continue
+                try:
+                    before = _signature(source)
+                    tmp = Path(stage) / source.relative_to(root).with_name(out.name)
+                    tmp.parent.mkdir(parents=True, exist_ok=True)
+                    write_parquet(source, tmp)
+                    with open(tmp, "rb+") as f:
+                        os.fsync(f.fileno())
+                    row["reader_digests"] = _verify_parquet(source, tmp)
+                    # One warm-cache read per side; report actual elapsed wall time.
+                    start = time.perf_counter()
+                    read_path(source)
+                    row["csv_read_s"] = time.perf_counter() - start
+                    start = time.perf_counter()
+                    read_path(tmp)
+                    row["parquet_read_s"] = time.perf_counter() - start
+                    if _signature(source) != before:
+                        raise RuntimeError("source changed during parquet preparation")
+                    after = tmp.stat().st_size
+                    row.update(before_bytes=before[2], after_bytes=after,
+                               ratio=after / before[2], status="planned" if after < before[2] else "unchanged")
+                    if after >= before[2]:
+                        tmp.unlink()
+                        continue
+                    report["potential_saving_bytes"] += before[2] - after
+                    # Separate generation: previous gzip compaction originals are never overwritten.
+                    keep = backup / "parquet" / source.relative_to(root) if backup else None
+                    if keep and keep.exists():
+                        raise RuntimeError(f"backup already exists: {keep}")
+                    prepared.append((source, tmp, out, before, keep, row))
+                except Exception as exc:
+                    row.update(status="error", error=f"{type(exc).__name__}: {exc}")
+            if not apply or any(r["status"] == "error" for r in report["files"]):
+                return report
+            # Batch-wide stability check before moving the first source.
+            if any(_signature(s) != sig for s, _, _, sig, _, _ in prepared):
+                raise RuntimeError("source changed after batch verification; nothing published")
+            for source, tmp, out, before, keep, row in prepared:
+                try:
+                    with writer_lock(root, lock_wait) as held:
+                        if not held or _signature(source) != before:
+                            raise RuntimeError("writer lock unavailable or source changed")
+                        if out.exists():
+                            raise RuntimeError("parquet appeared during preparation")
+                        keep.parent.mkdir(parents=True, exist_ok=True)
+                        if keep.exists():
+                            raise RuntimeError("backup appeared during preparation")
+                        os.utime(tmp, ns=(source.stat().st_atime_ns, before[3]))
+                        _retry(lambda: os.replace(tmp, out))
+                        # Until the move succeeds, readers prefer the original prefix.
+                        if _signature(source) != before:
+                            raise RuntimeError("source changed before backup move; original retained")
+                        _retry(lambda: os.rename(source, keep))
+                        if _signature(keep)[2:] != before[2:]:
+                            # Recover an old unlocked writer's append without dropping rows.
+                            _retry(lambda: os.rename(keep, source))
+                            raise RuntimeError("source changed during move; restored original")
+                        row.update(status="written", backup=str(keep))
+                        report["reclaimed_bytes"] += before[2] - row["after_bytes"]
+                        report["freeable_bytes"] += before[2]
+                except Exception as exc:
+                    row.update(status="error", error=f"{type(exc).__name__}: {exc}")
+                    break
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path("data/hl/tape"))
-    parser.add_argument("--format", dest="fmt", choices=["tape", "jsonl"], default="tape")
+    parser.add_argument("--format", dest="fmt", choices=["tape", "jsonl", "parquet"], default="tape")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--min-age-days", type=float, default=2.0, help="days since a day closed before it is compacted")
     parser.add_argument("--min-saving", type=float, default=0.05, help="leave a file alone unless this share of it is saved")

@@ -57,6 +57,7 @@ def test_recompression_is_lossless_reader_compatible_and_idempotent(tmp_path):
     assert report["potential_saving_bytes"] > 0
     pd.testing.assert_frame_equal(before, hl_recorder.read_tape("bbo", root))
     pd.testing.assert_frame_equal(lab_before, tape_lab._read("bbo", pd.Timestamp("2026-11-10"), root))
+    os.utime(output, (NOW.timestamp() - 7200,) * 2)   # the rewrite carries the real clock; settle it before the fixed NOW again
     stamp = output.stat().st_mtime_ns
     assert compact.run(root, apply=True, now=NOW)["files"][0]["status"] == "unchanged"
     assert output.stat().st_mtime_ns == stamp
@@ -190,6 +191,7 @@ def test_apply_keeps_the_original_in_the_backup_and_the_live_file_reads_the_same
     assert report["freeable_bytes"] == len(original)
     assert gzip.decompress(source.read_bytes()) == PAYLOAD
     pd.testing.assert_frame_equal(before, hl_recorder.read_tape("bbo", root))
+    os.utime(source, (NOW.timestamp() - 7200,) * 2)   # as above: the test's NOW is fixed, the rewrite's mtime is not
     assert compact.run(root, apply=True, now=NOW, backup=backup)["files"][0]["status"] == "unchanged"
     with pytest.raises(ValueError, match="outside root"):
         compact.run(root, apply=True, now=NOW, backup=root / "keep")

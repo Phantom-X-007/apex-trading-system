@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..tape_lab import _read
+from ..tape_io import hour_signature
 
 TAPE = Path("data/hl/tape")
 EXEC = Path("state/hl_core_exec")
@@ -141,12 +142,10 @@ def run(runner: str = "stack_max", exec_dir: Path = EXEC, tape: Path = TAPE, pre
         signature = []
         for kind in ("bbo", "book"):
             for h in (hour - pd.Timedelta(hours=1), hour):
-                p = Path(tape) / kind / f"{h:%Y-%m-%d}" / f"{h:%H}.csv.gz"
-                try:
-                    st = p.stat()
-                    signature.append([st.st_mtime_ns, st.st_size])
-                except FileNotFoundError:
-                    signature.append(None)
+                # A parquet hour (apex.compact) or one that newly arrived must change the key. A plain CSV hour keeps the
+                # old [mtime, size] form, so the cache written before parquet existed stays valid.
+                sig = hour_signature(tape, kind, f"{h:%Y-%m-%d}", f"{h:%H}")
+                signature.append(sig[0][1:] if sig and len(sig) == 1 and sig[0][0] == ".csv.gz" else sig)
         prior = previous_rows.get((str(r["t"]), r["coin"], r["side"], r["filled"]))
         if prior and prior.get("tape_signature") == signature:
             replay.append({**prior, "usd": r["usd"]})

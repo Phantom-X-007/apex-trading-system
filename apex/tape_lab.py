@@ -50,6 +50,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_path, hour_paths, read_path
+
 TAPE = Path("data/hl/tape")
 STATE = Path("state/tape_lab")
 FEATURES = ("flow", "whale_flow", "taker_conc", "skill_flow", "book_imb", "touch_imb", "spread_bp", "premium", "funding", "oi_chg", "oi_flow", "ret", "vol_surge")
@@ -74,7 +76,7 @@ HOUR_COLS = ["ntl", "trades", "flow", "whale_flow", "taker_conc", "book_imb", "t
 
 # ------------------------------------------------------------------------------------------------ one hour of tape
 def _tape_file(kind: str, hour: pd.Timestamp, tape: Path) -> Path:
-    return Path(tape) / kind / f"{hour:%Y-%m-%d}" / f"{hour:%H}.csv.gz"
+    return hour_path(tape, kind, f"{hour:%Y-%m-%d}", f"{hour:%H}")
 
 
 def _read(kind: str, hour: pd.Timestamp, tape: Path) -> Optional[pd.DataFrame]:
@@ -82,7 +84,7 @@ def _read(kind: str, hour: pd.Timestamp, tape: Path) -> Optional[pd.DataFrame]:
     if not p.exists():
         return None
     try:
-        return pd.read_csv(p, low_memory=False)
+        return read_path(p, low_memory=False)
     except (OSError, EOFError, ValueError, zlib.error):        # a file cut short by a crash is a gap, not a reason to stop
         return None
 
@@ -156,7 +158,7 @@ def _hour_path(state: Path, kind: str, hour: pd.Timestamp) -> Path:
 
 def tape_hours(tape: Path = TAPE) -> List[pd.Timestamp]:
     out = []
-    for p in sorted((Path(tape) / "ctx").glob("*/*.csv.gz")):
+    for p in hour_paths(tape, "ctx"):
         try:
             out.append(pd.Timestamp(f"{p.parent.name} {p.name[:2]}:00"))
         except ValueError:

@@ -1,0 +1,150 @@
+"""Hourly tape access. Parquet stores CSV tokens, preserving pandas inference exactly.
+
+The recorder may recreate a CSV after compaction. That file is a tail, unless
+it still contains the original prefix (publication interrupted before moving it).
+No replay deduplication belongs here; existing research readers own that policy.
+"""
+from __future__ import annotations
+
+import csv
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+
+import pandas as pd
+
+META = b"apex.tape.csv.v1"
+
+
+def hour_paths(root, kind, day=None, hour=None):
+    """One existing path per logical hour, chronologically; CSV wins ties."""
+    folder = Path(root) / kind
+    if day is not None:
+        folder /= str(day)
+    pattern = "*/*" if day is None else "*"
+    found = {}
+    for suffix in (".parquet", ".csv.gz"):
+        for p in folder.glob(pattern + suffix):
+            h = p.name.removesuffix(suffix)
+            if len(h) == 2 and h.isdecimal() and 0 <= int(h) < 24:
+                if hour is None or h == f"{int(hour):02d}":
+                    found[(p.parent.name, h)] = p
+    return [found[k] for k in sorted(found)]
+
+
+def hour_path(root, kind, day, hour):
+    paths = hour_paths(root, kind, day, hour)
+    return paths[0] if paths else Path(root) / kind / str(day) / f"{int(hour):02d}.csv.gz"
+
+
+def hour_signature(root, kind, day, hour):
+    """Cache identity includes the immutable base and any mutable CSV tail."""
+    base = Path(root) / kind / str(day) / f"{int(hour):02d}"
+    result = []
+    for suffix in (".parquet", ".csv.gz"):
+        try:
+            stat = base.with_name(base.name + suffix).stat()
+        except FileNotFoundError:
+            continue
+        result.append([suffix, stat.st_mtime_ns, stat.st_size])
+    return result or None
+
+
+def _csv_path(path):
+    return Path(path).with_name(Path(path).name[:2] + ".csv.gz")
+
+
+def _parquet_path(path):
+    return Path(path).with_name(Path(path).name[:2] + ".parquet")
+
+
+def _encode(columns, rows):
+    out = io.StringIO(newline="")
+    writer = csv.writer(out)
+    writer.writerow(columns)
+    writer.writerows(rows)
+    return out.getvalue().encode("utf-8")
+
+
+def csv_bytes(path):
+    """Logical CSV, including a late tail, or the authoritative original."""
+    source, parquet = _csv_path(path), _parquet_path(path)
+    try:
+        with source.open("rb") as f:
+            import os
+            stat = os.fstat(f.fileno())
+            source_id = [stat.st_dev, stat.st_ino]
+            tail = gzip.decompress(f.read())
+    except FileNotFoundError:
+        tail, source_id = None, None
+    if not parquet.exists():
+        if tail is None:
+            raise FileNotFoundError(source)
+        return tail
+    import pyarrow.parquet as pq                      # only when a parquet hour exists: most callers never need it
+    table = pq.read_table(parquet)
+    meta = json.loads(table.schema.metadata[META])
+    if tail is not None:
+        if source_id == meta["source_id"]:
+            if hashlib.sha256(tail[:meta["bytes"]]).hexdigest() != meta["sha256"]:
+                raise ValueError("original CSV prefix changed after parquet preparation")
+            return tail
+    columns = table.column_names
+    rows = table.to_pandas().itertuples(index=False, name=None)
+    base = _encode(columns, rows)
+    if tail is None:
+        return base
+    reader = csv.reader(io.StringIO(tail.decode("utf-8"), newline=""))
+    if next(reader, None) != columns:
+        raise ValueError("late tape tail has different columns")
+    return base + _encode(columns, reader).split(b"\r\n", 1)[1]
+
+
+def read_path(path, **kwargs):
+    """Read a logical hour, with the caller's original pandas CSV options."""
+    if not _parquet_path(path).exists():
+        try:
+            return pd.read_csv(_csv_path(path), **kwargs)
+        except FileNotFoundError:
+            if not _parquet_path(path).exists():
+                raise
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+
+def read_hour(root, kind, day, hour, **kwargs):
+    return read_path(hour_path(root, kind, day, hour), **kwargs)
+
+
+def write_parquet(source, target):
+    """Write a verified lexical table; never round floats or infer wallet/ID types."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    raw = csv_bytes(source)
+    reader = csv.reader(io.StringIO(raw.decode("utf-8"), newline=""))
+    columns = next(reader)
+    if not columns or len(set(columns)) != len(columns):
+        raise ValueError("tape requires unique column names")
+    values = [[] for _ in columns]
+    for row in reader:
+        if len(row) != len(columns):
+            raise ValueError("malformed tape row")
+        for dest, value in zip(values, row):
+            dest.append(value)
+    table = pa.Table.from_arrays([pa.array(v, type=pa.string()) for v in values], names=columns)
+    stat = Path(source).stat()
+    meta = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+            "source_id": [stat.st_dev, stat.st_ino]}
+    table = table.replace_schema_metadata({META: json.dumps(meta).encode()})
+    pq.write_table(table, target, compression="zstd", compression_level=19,
+                   use_dictionary=Path(source).parent.parent.name == "trades")
+
+
+def frame_digest(frame):
+    """Include values, order, columns, dtype and index in the verification digest."""
+    h = hashlib.sha256()
+    h.update(repr((list(frame.columns), [str(t) for t in frame.dtypes],
+                   type(frame.index).__name__, frame.index.names, str(frame.index.dtype))).encode())
+    h.update(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
+    return h.hexdigest()

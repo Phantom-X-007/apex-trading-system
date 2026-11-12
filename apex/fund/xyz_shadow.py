@@ -13,6 +13,8 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_path, read_path
+
 from .. import hl_xyz as x
 from ..backtest.metrics import sharpe
 from ..hl_data import post
@@ -148,14 +150,14 @@ def record_fade_costs(d: Dict[str, object], now: pd.Timestamp, state: Path = STA
         if now < exit_at + x.HOUR or not all(t in C.index for t in needed) or (s - pd.Timedelta(days=2)) not in d["Q"].index or all((str(s.date()), z) in seen for z in COST_SIZES):
             continue
         legs = x.fade_legs(d, s)
-        files = [Path(tape) / "book" / t.strftime("%Y-%m-%d") / f"{t.strftime('%H')}.csv.gz" for t in (entry_at, exit_at)]
+        files = [hour_path(tape, "book", t.strftime("%Y-%m-%d"), t.strftime("%H")) for t in (entry_at, exit_at)]
         for size in COST_SIZES:
             if not len(legs):
                 r = {"size": size, "legs": 0, "measured": 0, "weight_measured": 0.0, "real_bp": None, "assumed_bp": None}
             elif not all(f.exists() for f in files):
                 r = {"size": size, "legs": len(legs), "measured": 0, "weight_measured": 0.0, "real_bp": None, "assumed_bp": None, "no_tape": True}
             else:
-                r = x.reopen_costs(legs, pd.read_csv(files[0]), pd.read_csv(files[1]), entry_at, exit_at, size)
+                r = x.reopen_costs(legs, read_path(files[0]), read_path(files[1]), entry_at, exit_at, size)
                 r = {k: (None if isinstance(v, float) and np.isnan(v) else v) for k, v in r.items()}
             rows.append({"sunday": str(s.date()), **r})
             with open(p, "a", encoding="utf-8") as f:

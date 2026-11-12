@@ -19,6 +19,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_path, read_path
+
 from .backtest.metrics import sharpe
 from .hl_data import _candles, _funding, post
 from .hl_edge import TARGET_VOL, _show, balanced, report
@@ -276,7 +278,7 @@ def report_costs(sunday: Optional[str] = None, tape: Path = Path("data/hl/tape")
     s = pd.Timestamp(sunday) if sunday else d["H4"].index[-1].floor("D") - pd.Timedelta(days=(d["H4"].index[-1].dayofweek + 1) % 7)
     legs = fade_legs(d, s)
     entry_at, exit_at = s + 20 * HOUR, s + 28 * HOUR
-    read = lambda t: pd.read_csv(Path(tape) / "book" / t.strftime("%Y-%m-%d") / f"{t.strftime('%H')}.csv.gz")
+    read = lambda t: read_path(hour_path(tape, "book", t.strftime("%Y-%m-%d"), t.strftime("%H")))
     book_in, book_out = read(entry_at), read(exit_at)
     print(f"weekend of {s.date()}: {len(legs)} legs")
     for size in (10_000.0, 50_000.0, 100_000.0, 250_000.0):

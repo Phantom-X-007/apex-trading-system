@@ -15,6 +15,8 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_paths
+
 from .hl_capacity import _read
 from .hl_recorder import HYPE_SPOT, ROOT
 
@@ -32,7 +34,7 @@ COINS = ("HYPE", HYPE_SPOT, "BTC", "ETH", "XRP", "AAVE", "JUP", "W")
 
 def depth_series(root: Path, coin: str, band_bp: float = BAND_BP) -> pd.DataFrame:
     """One row per snapshot: mid, and the dollars resting within the band on each side. Indexed by time in milliseconds."""
-    frames, _ = _read(sorted((Path(root) / "book").glob("*/*.csv.gz")), usecols=["time", "coin", "side", "level", "px", "sz"])
+    frames, _ = _read(hour_paths(root, "book"), usecols=["time", "coin", "side", "level", "px", "sz"])
     rows = [d[d["coin"] == coin] for d in frames]
     d = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=["time", "side", "level", "px", "sz"])
     if not len(d):
@@ -49,7 +51,7 @@ def depth_series(root: Path, coin: str, band_bp: float = BAND_BP) -> pd.DataFram
 
 def flow_series(root: Path, coin: str) -> pd.DataFrame:
     """Taker dollars by side per trade. Replays from reconnects count once, as they would flatter the flow."""
-    frames, _ = _read(sorted((Path(root) / "trades").glob("*/*.csv.gz")), usecols=["time", "coin", "side", "px", "sz", "tid"])
+    frames, _ = _read(hour_paths(root, "trades"), usecols=["time", "coin", "side", "px", "sz", "tid"])
     rows = [d[d["coin"] == coin] for d in frames]
     d = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=["time", "coin", "side", "px", "sz", "tid"])
     d = d.drop_duplicates(subset=["tid"], keep="first").copy()

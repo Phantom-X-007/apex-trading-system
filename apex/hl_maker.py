@@ -13,6 +13,8 @@ from typing import Dict, Iterable, Optional
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_paths
+
 from .hl_recorder import ROOT, read_tape
 
 PERP_TAKER_BP, PERP_MAKER_BP = 4.5, 1.5
@@ -79,7 +81,7 @@ def coin_result(bbo: pd.DataFrame, trades: pd.DataFrame, horizon_min: int, taker
 
 
 def tape_days(root: Path = ROOT) -> float:
-    files = sorted((Path(root) / "bbo").glob("*/*.csv.gz"))
+    files = hour_paths(root, "bbo")
     return len(files) / 24.0
 
 

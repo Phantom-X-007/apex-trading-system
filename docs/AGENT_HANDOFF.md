@@ -244,3 +244,80 @@ No staging, commits, pushes, orders, process control, key/env reads or mainnet p
   files, files over 50 MB; about 190 MB) into its own repository C:\Users\User\apex-evidence and pushes the `evidence` branch of origin.
   Not pushed yet: waits for the owner.
 - Full suite 1,715 passed.
+
+## Codex: tape parquet
+
+Scope: `apex/compact.py`, new `apex/tape_io.py`, reader-only changes in
+`apex/{hl_recorder,tape_lab,hl_capacity,hl_refill,hl_maker,exec_meter,hl_status,hl_xyz,maker_exec,xyz_orb,ops_audit}.py`,
+`apex/fund/xyz_shadow.py`, `tests/test_tape_io.py`, and `docs/TAPE_COMPACTION.md`.
+The recorder writer and all excluded live/desk/ledger code are unchanged.
+Initial git status was clean. No staging, commits, pushes, service control,
+task registration, key reads or state/testnet/run.ps1 reads occurred.
+
+Implemented mixed-layout hourly reads with lexical parquet columns to retain
+pandas float/dtype/NA/index behavior, including chunked mixed-type inference.
+Late CSV tails combine with the parquet base. File identity plus a prefix digest
+distinguishes an original retained during a crash from an exact replay written
+as a new tail. Parquet apply requires backup, enforces two closed days, preflights
+the entire batch, and holds the shared writer lock for publication. Backup goes
+under `_before_compact/tape/parquet/`, preserving Claude's existing generation.
+No original is deleted. Larger parquet files remain CSV.
+
+Acceptance blocker: `apex/live/execution_audit.py` already delegates data reads
+to tape_lab, but its CSV-only cache signature incorrectly reuses cached missing
+results when parquet appears. Offline reproduction: cached coverage 0%, fresh
+coverage 100%. Normal conversion and later tails pass. The exact small signature
+patch is drafted in docs/TAPE_COMPACTION.md; a narrow ownership exception is
+pending. A strict xfail makes the unimplemented acceptance check visible;
+`--runxfail -k invalidates_missing_cache` reproduces the failure. Do not treat
+this as a passing migration gate or apply while it remains unresolved.
+
+Verification so far: initial full command `python -m pytest -q -p no:cacheprovider`
+passed 1,728 tests / 108 warnings / 189.72s. A later run with a workspace pytest
+temp root passed 1,732 / 109 warnings / 182.38s. Both preceded final added reader
+regressions. Two intermediate targeted attempts hit Windows PermissionError on
+AppData/Local/Temp/pytest-of-User before any test ran. Tests now use
+`PYTEST_DEBUG_TEMPROOT=reports/pytest_tape`; no access controls were changed.
+A final full run is in progress. No native access-violation crash observed.
+
+Measurement is in progress on all hours of 2026-11-06, 11-08 and 11-09, each
+of book/trades/bbo/ctx. Per-hour sizes, warm read times and input-contract digests
+are saved incrementally in `reports/tape_parquet_measurements.jsonl`. These are
+dry runs on temporary hardlinks; operational tape content is unchanged. The
+first 23 book hours measured ratio 0.4549 and 10.24s CSV / 36.07s parquet aggregate
+read time. This is partial evidence, not the requested completed three-day result.
+Actual reader output equivalence is also exercised in synthetic mixed-layout
+fixtures, including fade costs, refill, ORB, target coverage and execution audit.
+
+Remaining: finish measurement and final suite; resolve the narrow live-file
+exception, rerun its acceptance test, then complete all-closed-day batch
+verification before applying. Existing long-lived processes may still have old
+reader modules; no restart is authorized. Active tape bytes saved and new backup
+bytes freeable are currently both zero. Do not delete existing backups.
+
+Final code/test verification (before documentation-only edits): the required full
+suite completed with **1,739 passed, 1 strict xfailed, 113 warnings, 181.40s**.
+The xfail is the explicitly excluded cache-signature change, not a successful
+acceptance check. No native crash occurred in pytest. `git diff --check` passes;
+the recorder's entire `Tape` class is AST-identical to HEAD. CLI help loads and
+exposes parquet mode. Added tests compare actual refill, fade-cost/report, ORB,
+target-coverage and cached execution-audit results as well as helper round trips.
+
+Measurement tooling note: the first dry-run command stalled after 23 book hours
+with unchanged CPU/I/O and no returned error (owned measurement PID 40804,
+tool session 88638). It was not stopped, respecting the process-control limit.
+The next hour passed separately in 26.16s, saved in
+`reports/tape_parquet_recheck.json`. Remaining hours are being measured in four
+independent per-kind logs `reports/tape_parquet_remaining_<kind>.jsonl`; completed
+records from the stalled log are retained. The cause of the stall is unproven.
+
+### Claude: review of Codex's tape parquet (2026-11-12, 11:30 UTC)
+
+Reviewed and committed. Applied the drafted `execution_audit` cache-signature change (a plain CSV hour keeps the old
+`[mtime, size]` key, so existing cache rows stay valid; a parquet hour or a newly arrived one changes it) and removed the
+strict xfail: it passes. `tape_io` now imports pyarrow only when a parquet hour exists (hl_status and the recorder import
+it). Two `test_compact` checks depended on the wall clock (the rewrite's real mtime fell inside the test's fixed NOW
+window after 10:00 UTC); they now settle the mtime. Full suite 1,740 passed. No tape was converted: book measurement is
+unfinished, and trades/bbo/ctx measured 0.52/0.94/0.70 of gzip size with parquet reads about 1.6x slower (bbo barely
+gains). Apply is still a separate decision.
+

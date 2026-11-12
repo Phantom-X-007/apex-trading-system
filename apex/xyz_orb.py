@@ -57,6 +57,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from apex.tape_io import hour_path, read_path
+
 from . import hl_xyz as x
 
 NY = ZoneInfo("America/New_York")
@@ -234,11 +236,11 @@ def _rates_file(coin: str, root: Path = x.ROOT) -> Optional[pd.Series]:
 def quote_spread(tape: Path, day, coins: Iterable[str]) -> Optional[pd.Series]:
     """Median half-spread in bp over the range window, per coin with a two-sided quote. None when the tape does not cover the window."""
     st = session_times(day)
-    p = Path(tape) / "bbo" / f"{st['open']:%Y-%m-%d}" / f"{st['open']:%H}.csv.gz"
+    p = hour_path(tape, "bbo", f"{st['open']:%Y-%m-%d}", f"{st['open']:%H}")
     if not p.exists():
         return None
     try:
-        q = pd.read_csv(p, low_memory=False)
+        q = read_path(p, low_memory=False)
     except (OSError, EOFError, ValueError, zlib.error):
         return None
     a, b = int(st["open"].timestamp() * 1000), int(st["or_end"].timestamp() * 1000)
@@ -274,9 +276,9 @@ def bars_from_tape(tape: Path, day, coins: Iterable[str]) -> Dict[str, pd.DataFr
     hours = pd.date_range(st["open"].floor("h"), (st["flat_by"] - pd.Timedelta(seconds=1)).floor("h"), freq="h")
     parts = []
     for h in hours:
-        p = Path(tape) / "trades" / f"{h:%Y-%m-%d}" / f"{h:%H}.csv.gz"
+        p = hour_path(tape, "trades", f"{h:%Y-%m-%d}", f"{h:%H}")
         try:
-            t = pd.read_csv(p, low_memory=False, usecols=["time", "coin", "px", "sz", "tid"])
+            t = read_path(p, low_memory=False, usecols=["time", "coin", "px", "sz", "tid"])
         except (OSError, EOFError, ValueError, zlib.error):
             return {}                                          # a missing or cut hour: no tape bars for this day
         parts.append(t[t["coin"].isin(list(coins))])
