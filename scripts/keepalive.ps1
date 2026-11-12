@@ -116,3 +116,14 @@ if ($utc.Hour -ge 1 -and -not (Test-Path $verifyOut)) {
     New-Item -ItemType Directory -Force $verifyDir | Out-Null
     Launch "apex.fund.ledger_verify --online" ("reports\ledger_online\" + $utc.ToString("yyyy-MM-dd") + ".txt")
 }
+
+# Once a day after 02:00 UTC: copy state\ (no testnet files, no keys) to the evidence branch of the private origin,
+# so the forward record survives this PC (owner's approval 2026-11-12). Same once-a-day rule as above.
+$evidenceDir = Join-Path $root "reports\evidence"
+$evidenceOut = Join-Path $evidenceDir ($utc.ToString("yyyy-MM-dd") + ".txt")
+if ($utc.Hour -ge 2 -and -not (Test-Path $evidenceOut)) {
+    New-Item -ItemType Directory -Force $evidenceDir | Out-Null
+    $line = "`"$python`" scripts\evidence_backup.py --push >> `"$evidenceOut`" 2>&1"
+    Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
+    Note "started evidence backup"
+}
