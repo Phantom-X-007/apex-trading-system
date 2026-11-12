@@ -63,7 +63,7 @@ def predictor(cached: bool = True):
     from model import Kronos, KronosPredictor, KronosTokenizer
     import torch
     torch.set_num_threads(os.cpu_count() or 1)                  # every logical core: torch takes the 24 physical ones, 32 ran 8 % faster here (2026-11-11)
-    p = KronosPredictor(Kronos.from_pretrained(MODEL), KronosTokenizer.from_pretrained(TOKENIZER), device="cpu", max_context=512)
+    p = KronosPredictor(from_pretrained(Kronos, MODEL), from_pretrained(KronosTokenizer, TOKENIZER), device="cpu", max_context=512)
     p.model.eval(), p.tokenizer.eval()                          # the published model forecasts with dropout off; huggingface_hub 1.8's from_pretrained
                                                                 # no longer sets it, so forecasts before 2026-11-11 13:00 UTC ran with it on (section 59)
     if cached:
@@ -71,6 +71,15 @@ def predictor(cached: bool = True):
         p.generate = lambda x, xs, ys, pred_len, T, top_k, top_p, n, verbose: (
             _cached_generate(p, x, xs, ys, pred_len, T, top_k, top_p, n) if _cacheable(p, len(x[0]), pred_len) else published(x, xs, ys, pred_len, T, top_k, top_p, n, verbose))
     return p
+
+
+def from_pretrained(cls, repo: str):
+    """The published weights from the local Hugging Face cache, with no request to the Hub; the Hub only when the cache lacks them.
+    Offline the forecast keeps the snapshot already in the cache; online it would follow a revision the publisher pushed later."""
+    try:
+        return cls.from_pretrained(repo, local_files_only=True)
+    except (OSError, ValueError):                               # huggingface_hub's LocalEntryNotFoundError is both
+        return cls.from_pretrained(repo)
 
 
 def _cacheable(p, n: int, pred_len: int) -> bool:

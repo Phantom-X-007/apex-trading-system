@@ -57,7 +57,7 @@ def test_the_daily_book_reads_the_next_24_hours_of_declared_flow(tmp_path, monke
     frame = lambda v: pd.DataFrame(v, index=idx, columns=coins)
     p = {"mid_close": frame(100.0), "ntl": frame(1e6), "spread_bp": frame(1.0), "funding": frame(0.0), "skill_flow": frame(np.nan)}
     row = pd.Timestamp("2026-11-11 23:00")
-    s = db.signals(row, p, tmp_path / "w", tmp_path / "l", tmp_path / "t")
+    s = db.signals(row, p, tmp_path / "w", tmp_path / "l", tmp_path / "t", lifecycle_state=tmp_path / "lc")
     assert set(s) == {"twap_follow"} and len(s["twap_follow"]) == 14
     assert s["twap_follow"]["C12"] > 0 > s["twap_follow"]["C13"]                       # even coins are bought, odd ones sold
     assert s["twap_follow"]["C00"] == pytest.approx(10.0 * (600 / 1440) * 100.0 / (24 * 1e6))      # 10 of its 24 hours are left at midnight

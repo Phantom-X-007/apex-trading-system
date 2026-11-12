@@ -26,9 +26,10 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
-from . import declared_flow, fresh_flow, desk_books, gate_recorder, kronos_fwd, tape_learner, tape_lab as tl, tape_micro, tape_timing, twap_lifecycle, wallet_book
+from . import declared_flow, fresh_flow, desk_books, gate_recorder, kronos_fwd, tape_learner, tape_lab as tl, tape_micro, tape_timing, twap_lifecycle, vault_book, wallet_book
 
 STATE = Path("state/fwd_desk")
 KRONOS_LOCK = "running.json"
@@ -88,6 +89,9 @@ def plan(index: pd.DatetimeIndex, p: Optional[Dict[str, pd.DataFrame]] = None) -
         out.append(("model", "k24", k["k24"], tl.UNIVERSES, (24,), False))
     if p is not None and index.max() >= fresh_flow.DEFINED_FROM:
         out.append(("fresh", "fresh_flow", fresh_flow.signal(p), ("crypto",), tl.HORIZONS, True))      # section 56
+    if p is not None and index.max() >= vault_book.DEFINED_FROM:
+        for name, f in vault_book.signals(p).items():                                                    # section 60
+            out.append(("vault", name, f, ("crypto",), tl.HORIZONS, True))
     for name, f in tape_learner.signals(index).items():
         h = int(name.split("_")[1])
         out.append(("learner", name, f, tl.UNIVERSES, (h,), h == 1))
@@ -129,7 +133,7 @@ def score_due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
 def record() -> dict:
     """The part that cannot be made up later: this hour's wallet positions, and the price model's forecast when one is due."""
     out = {}
-    for name, fn in (("wallets", wallet_book.snap), ("twaps", declared_flow.record), ("twap_lifecycle", twap_lifecycle.record), ("gates", gate_recorder.record), ("model", kronos_start)):
+    for name, fn in (("wallets", wallet_book.snap), ("twaps", declared_flow.record), ("twap_lifecycle", twap_lifecycle.record), ("gates", gate_recorder.record), ("vaults", vault_book.record), ("model", kronos_start)):
         try:
             r = fn()
             out[name] = r.get("status", r)
@@ -162,7 +166,7 @@ def tick(state: Path = STATE) -> dict:
 
 
 def status_lines(state: Path = STATE) -> List[str]:
-    lines = [x for x in (wallet_book.status_line(), fresh_flow.status_line(), declared_flow.status_line(), twap_lifecycle.status_line(), gate_recorder.status_line(), kronos_fwd.status_line(), tape_timing.status_line(), desk_books.status_line()) if x]
+    lines = [x for x in (wallet_book.status_line(), vault_book.status_line(), fresh_flow.status_line(), declared_flow.status_line(), twap_lifecycle.status_line(), gate_recorder.status_line(), kronos_fwd.status_line(), tape_timing.status_line(), desk_books.status_line()) if x]
     p = Path(state) / "summary.json"
     if p.exists():
         s = json.loads(p.read_text(encoding="utf-8"))
@@ -175,11 +179,26 @@ def status_lines(state: Path = STATE) -> List[str]:
     return lines
 
 
+MIN_T_DAYS = 5                  # display only: a running t on fewer days is left blank; the verdicts at the looks are read as before
+
+
+def shown_t(t: float, n: int, mean: Optional[float] = None) -> str:
+    """A running t for a table, or blank when it cannot mean anything: fewer than MIN_T_DAYS days, or (given the mean) a spread so small the
+    ratio is an artefact (two near-equal days gave t IC -107 on 2026-11-12). The t is the mean over its standard error, so the spread it
+    implies is |mean| sqrt(n) / |t|; tape_lab._t returns 0 when the spread is 0."""
+    if n < MIN_T_DAYS or not np.isfinite(t):
+        return " " * 6
+    if mean is not None and (not np.isfinite(mean) or (t == 0 and mean != 0) or (t != 0 and abs(mean) * np.sqrt(n) / abs(t) < 1e-9)):
+        return " " * 6
+    return f"{t:+6.2f}"
+
+
 def table(s: dict) -> str:
-    rows = ["Running figures below decide nothing before a look.", f"{'source':8} {'signal':11} {'univ':6} {'hold':>4} {'days':>4} {'side':>4} {'net bp/d':>9} {'t net':>6} {'IC 1h':>7} {'t IC':>6}"]
+    rows = ["Running figures below decide nothing before a look.", f"{'source':8} {'signal':11} {'univ':6} {'hold':>4} {'days':>4} {'side':>4} {'net bp/d':>9} {'t net':>6} {'IC 1h':>7} {'t IC':>6}",
+            f"(t is blank on fewer than {MIN_T_DAYS} days or a degenerate spread)"]
     for c in s.get("cells", []):
-        ic = f"{c['ic']:+7.3f} {c['t_ic']:+6.2f}" if "ic" in c else ""
-        rows.append(f"{c['source']:8} {c['signal']:11} {c['universe']:6} {c['hold_h']:>3}h {c['days']:>4} {c['side']:>+4} {c['net_bp_day']:>+9.1f} {c['t_net']:>+6.2f} {ic}")
+        ic = f"{c['ic']:+7.3f} {shown_t(c['t_ic'], c.get('ic_days', c['days']), c['ic'])}" if "ic" in c else ""
+        rows.append(f"{c['source']:8} {c['signal']:11} {c['universe']:6} {c['hold_h']:>3}h {c['days']:>4} {c['side']:>+4} {c['net_bp_day']:>+9.1f} {shown_t(c['t_net'], c['days'], c['net_bp_day'] / 1e4)} {ic}".rstrip())
     return "\n".join(rows)
 
 
@@ -188,7 +207,8 @@ def main() -> None:
     ap.add_argument("cmd", nargs="?", default="all", choices=["all", "show", "kronos"])
     a = ap.parse_args()
     if a.cmd == "kronos":
-        print(pd.Timestamp.now(tz="UTC"), json.dumps(kronos_child(), default=str), flush=True)
+        r = kronos_child()                                     # the log line is stamped when the forecast ends, not when it began
+        print(pd.Timestamp.now(tz="UTC"), json.dumps(r, default=str), flush=True)
         return
     if a.cmd == "all":
         print(json.dumps(tick(), default=str))

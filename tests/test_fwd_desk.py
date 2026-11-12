@@ -219,6 +219,7 @@ def test_the_desk_scores_each_source_on_its_own_holds_and_has_no_verdict_early(t
     monkeypatch.setattr(fd.declared_flow, "status_line", lambda: "")
     monkeypatch.setattr(fd.gate_recorder, "status_line", lambda: "")
     monkeypatch.setattr(fd.twap_lifecycle, "status_line", lambda: "")
+    monkeypatch.setattr(fd.vault_book, "status_line", lambda: "")
     assert "No verdict yet" in fd.status_lines(tmp_path)[-1]
 
 
@@ -228,7 +229,9 @@ def test_one_source_failing_does_not_stop_the_other(monkeypatch):
     monkeypatch.setattr(fd.declared_flow, "record", lambda: {"status": "ok", "new": 2})
     monkeypatch.setattr(fd.gate_recorder, "record", lambda: {"upbit_flags": 5})
     monkeypatch.setattr(fd.twap_lifecycle, "record", lambda: {"status": "ok"})
-    assert fd.record() == {"wallets": "failed: ConnectionError: venue down", "twaps": "ok", "twap_lifecycle": "ok", "gates": {"upbit_flags": 5}, "model": "off"}
+    monkeypatch.setattr(fd.vault_book, "record", lambda: {"status": "ok"})
+    assert fd.record() == {"wallets": "failed: ConnectionError: venue down", "twaps": "ok", "twap_lifecycle": "ok", "gates": {"upbit_flags": 5}, "vaults": "ok",
+                           "model": "off"}
 
 
 def test_the_price_model_starts_in_the_background_once_and_a_dead_run_is_retried(tmp_path):
@@ -243,6 +246,40 @@ def test_the_price_model_starts_in_the_background_once_and_a_dead_run_is_retried
     assert fd.kronos_start(st, now + pd.Timedelta(hours=1), spawn)["status"] == "not due"           # 13:00 is not a forecast hour
     assert fd.kronos_start(st, pd.Timestamp("2026-11-11 16:06"), spawn)["status"] == "started"      # the 12:00 lock is 4 hours old: dead
     assert fd.kronos_start(tmp_path / "off", now, spawn) == {"status": "off"}
+
+
+def test_the_table_leaves_a_t_blank_on_too_few_days_or_a_degenerate_spread_and_the_verdict_is_untouched():
+    cell = {"source": "learner", "signal": "gbm_1", "universe": "xyz", "hold_h": 1, "side": -1, "net_bp_day": -218.1, "look_days": 0, "book": False}
+    few = {**cell, "days": 2, "t_net": -0.84, "ic": -0.023, "t_ic": -107.44, "ic_days": 2}                  # as shown on 2026-11-12
+    row = fd.table({"cells": [few]}).splitlines()[-1]
+    assert "-107.44" not in row and "-0.84" not in row and "-0.023" in row and "-218.1" in row
+    ic = pd.Series([0.02, 0.0200000000001, 0.02, 0.0200000000001, 0.02])                                   # five days, all but equal
+    flat = {**cell, "days": 5, "t_net": 1.5, "ic": float(ic.mean()), "t_ic": tl._t(ic), "ic_days": 5}
+    assert abs(flat["t_ic"]) > 1e6 and f"{flat['t_ic']:+6.2f}" not in fd.table({"cells": [flat]}) and "+1.50" in fd.table({"cells": [flat]})
+    real = {**cell, "days": 6, "t_net": -2.25, "ic": 0.016, "t_ic": 1.22, "ic_days": 6}
+    assert "-2.25" in fd.table({"cells": [real]}) and "+1.22" in fd.table({"cells": [real]})
+    assert fd.shown_t(0.0, 9, 0.01).strip() == "" and fd.shown_t(0.0, 9, 0.0) == " +0.00" and fd.shown_t(float("nan"), 9).strip() == ""
+    assert few["t_ic"] == -107.44 and few["t_net"] == -0.84                                                 # display only: the stored figures are as scored
+
+
+def test_the_model_weights_load_from_the_cache_and_from_the_hub_only_when_it_lacks_them():
+    class Fake:
+        calls = []
+        cached = True
+
+        @classmethod
+        def from_pretrained(cls, repo, **kw):
+            cls.calls.append((repo, kw))
+            if kw.get("local_files_only") and not cls.cached:
+                raise FileNotFoundError(repo)                    # what huggingface_hub's LocalEntryNotFoundError is
+            return cls()
+
+    assert isinstance(kf.from_pretrained(Fake, kf.MODEL), Fake) and Fake.calls == [(kf.MODEL, {"local_files_only": True})]
+    Fake.calls.clear()
+    Fake.cached = False
+    assert isinstance(kf.from_pretrained(Fake, kf.TOKENIZER), Fake) and Fake.calls == [(kf.TOKENIZER, {"local_files_only": True}), (kf.TOKENIZER, {})]
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    assert issubclass(LocalEntryNotFoundError, (OSError, ValueError))
 
 
 def test_the_background_run_clears_its_mark_even_when_it_fails(tmp_path, monkeypatch):

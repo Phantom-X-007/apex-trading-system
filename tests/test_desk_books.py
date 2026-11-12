@@ -54,6 +54,8 @@ def test_one_decision_a_day_marks_yesterday_at_live_prices_less_cost_and_funding
     s = {r["book"]: r for r in db.summary(tmp_path)}
     assert s["whale_follow"]["days"] == 1 and s["whale_follow"]["verdict"] == "COLLECTING" and s["whale_follow"]["held"] == 8
     assert "whale_follow +0.93%" in db.status_line(tmp_path) and "First look at 28 days" in db.status_line(tmp_path)
+    row = next(l for l in db.table(tmp_path).splitlines() if l.startswith("whale_follow"))
+    assert "+0.93%" in row and "+0.00" not in row and "COLLECTING" in row       # one scored day: the t column is blank, not a zero
 
 
 def test_funding_is_charged_to_the_side_that_pays(tmp_path):
@@ -85,6 +87,8 @@ def test_signals_fall_back_an_hour_when_the_recorder_missed_one_and_blend_needs_
     monkeypatch.setattr(db, "FLOW_MIN", 1)
     s = db.signals(row, p, tmp_path / "w", tmp_path / "l", tmp_path / "t", tmp_path / "k")
     assert s["informed_flow"].idxmax() == "C19" and "desk_blend" not in s and "whale_follow" not in s      # one signal is not a blend
+    s = db.signals(row, p, tmp_path / "w", tmp_path / "l", tmp_path / "t", tmp_path / "k", tmp_path / "f", tmp_path / "lc")
+    assert "twap_abort" not in s and "informed_flow" in s       # no lifecycle poll in the given state: the real one is not read
     p["ntl"].loc[row - pd.Timedelta(hours=2):row] = 0.0
     assert db.signals(row, p, tmp_path / "w", tmp_path / "l", tmp_path / "t", tmp_path / "k") == {}
 

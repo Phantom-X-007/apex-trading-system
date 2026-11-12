@@ -1,5 +1,5 @@
-# Starts the session loops if they are not running: the testnet copy of one stack runner, the five-minute limit watch and the
-# outcome market trade feed (public data, no key).
+# Starts the session loops if they are not running: the testnet copy of one stack runner, the five-minute limit watch, the
+# outcome market trade feed and the outcome book recorder (public data, no key).
 # They used to live in a window the owner kept open, so a restart of the PC ended them without a word (2026-11-11, 05:44).
 # Safe to run any number of times: a loop that is already running is left alone. Testnet only; there is no mainnet path in any of them.
 #
@@ -42,6 +42,11 @@ if (-not (Running "apex.live.fast_watch --loop")) {
 # Missed outcome trades cannot be recovered, and this feed has no scheduled task unless the owner installs one.
 if (-not (Running "apex.hl_outcomes trades")) {
     Launch "apex.hl_outcomes trades" "logs\hl_outcome_trades.log"
+}
+
+# The 10-minute outcome book recorder: it died at the 2026-11-10 restart and stayed down until the owner asked for it here (2026-11-12).
+if (-not (Running "apex.hl_outcomes record")) {
+    Launch "apex.hl_outcomes record" "logs\hl_outcomes_record.log"
 }
 
 # The testnet copy starts only when the owner's three lines exist.

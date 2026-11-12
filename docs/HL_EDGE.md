@@ -2481,3 +2481,69 @@ coins: about 5 minutes, from 26). Every coin's 24-hour forecast was up 4 to 12 %
 series over its 400-hour window and the market had fallen across it. The signals are scored by rank across coins, so a common drift does not
 enter a book.
 
+## 60. Vault book: HLP and the largest user vaults, recorded hourly (registered 2026-11-12, before any value of either signal was read)
+
+The wallet book (section 43) records 300 leaderboard wallets. Vaults are a separate cohort it does not see: HLP, the venue's own market maker,
+and user vaults run by a leader with followers' money. The public API serves a vault's open positions now (clearinghouseState on the vault
+address) and its account value history (vaultDetails), but no history of its positions; fills reach back only so far and carry no account value.
+A vault position that was not recorded cannot be downloaded later, so `apex/vault_book.py` records them from today and nothing is scored until
+four weeks exist.
+
+- **Cohort**, rebuilt from the public vault list (`stats-data.hyperliquid.xyz/Mainnet/vaults`, one read-only GET of about 14 MB, 9,478 vaults on
+  2026-11-12) when the last cohort is 7 days old, using only what the list says at that moment. `hlp`: the HLP parent and every child the list
+  names under it (relationship `parent`, childAddresses): 8 addresses on 2026-11-12. `user`: the 50 vaults with the largest TVL among those with
+  relationship `normal`, not closed and TVL of $100,000 or more (77 qualified; the 50th held $146k; the 50 held $74.0M). Ties by address. A
+  failed download keeps last week's cohort; with none, the hour stores nothing.
+- **Snapshot**, once an hour: each vault's open main-dex perp positions (coin, szi, signed position value, entry price, leverage, unrealized PnL)
+  and its account value, which is its TVL at that hour. Stored under `state/vault_book/snaps/<date>/<HH>.parquet` at floor(start), known at the
+  close of that hour; cohorts under `state/vault_book/cohorts/`. A second call in the same hour does nothing. An hour in which any HLP address,
+  or more than half the user vaults, went unread stores nothing, and the file is written whole or not at all. Cost: 58 clearinghouseState
+  requests of weight 2 an hour at 2 a second (about 30 to 40 seconds), plus the one list download a week. First live record 2026-11-12 01:00
+  UTC: 58 vaults, 1,307 positions on 179 coins (HLP 354 positions in its two active strategy vaults; user vaults 953 positions, 48 of 50
+  holding something), 57 seconds with the list download.
+- **`vault_pos`**, per coin per hour: the mean over user vaults read that hour with account value of $1,000 or more of signed position value
+  over account value, clipped at 3 either way; a vault without the coin counts 0. Needs 5 user vaults holding the coin, as the wallet book's
+  MIN_HOLDERS (75 coins qualified in the first snapshot, a coverage count, not a return).
+- **`hlp_pos`**, per coin per hour: HLP's net signed position value in the coin, summed over the parent and all children, over their summed
+  account value. HLP takes the other side of takers, so its inventory is the mirror of net taker flow that the venue has not yet laid off. A coin
+  HLP does not hold in a recorded hour is 0. No minimum count: it is one book.
+- **DEFINED_FROM 2026-12-10 00:00 UTC.** Both signals are NaN before then and in hours not recorded; nothing is carried forward and no value is
+  shown before that date.
+
+Scored by fwd_desk on crypto perps at holds 1, 4 and 24 hours with the 1-hour timing cell, both directions tried at a look, on the tape lab's
+eligibility, cost and looks. Verdicts are read only at 28, 56, 112 and 182 scored days (2027-01-07, 2027-02-04, 2027-04-01, 2027-06-10), at
+t 3.9 with both halves positive: BOOK if a direction pays its costs, TIMING if the 1-hour rank correlation is real but cannot pay them. Reads:
+2 signals x (3 holds + the timing cell) x 4 looks = 32; the running total goes from 1,224 (section 56) to 1,256. The bar stays at 3.9. No desk book is registered on either
+signal now; one may be registered later, before its first decision, on the desk books' clock, band and cost.
+
+What to expect: user vaults are few and slow; the literature on copy-trading says followers chase, so a fade is as likely as a follow, and a
+TIMING cell is likelier than a BOOK. HLP's inventory leans against recent taking; if taker flow carries information, HLP is on the wrong side
+of it and a fade of `hlp_pos` would follow the flow, which the tape lab's flow signals may already hold. A pass here that only restates taker
+flow is not new.
+
+**Tried for the vault list.** `{"type": "vaultSummaries"}` on api.hyperliquid.xyz/info answers 200 with an empty list. `{"type":
+"vaultDetails", "vaultAddress": ...}` works for one vault (name, leader, relationship with childAddresses, account value history, apr, up to 100
+followers) but lists none. `stats-data.hyperliquid.xyz/Mainnet/vaults` returns every vault with TVL, closed flag and relationship, and is the
+cohort source.
+
+**Considered and rejected.** Follower counts: vaultDetails returns at most 100 followers, a list and not a count, and costs 58 more requests an
+hour; TVL from account value is recorded instead. Builder-dex positions: a second request per vault, as the wallet book. HLP Strategy X (TVL
+$100.8M in the list) shows $1,000 of main-dex account value and no positions; it is kept in the cohort and recorded as it reads, not chased on
+other dexes. Weighting `vault_pos` by TVL: the largest vault would be the signal. Deposits and withdrawals per vault: not a position, and
+derivable later from the recorded account values. A liquidation-distance tilt: the wallet book's liq_tilt failed coverage on 2 coins (section
+43), and vaults carry little leverage too.
+
+## 61. First live desk day audited (2026-11-12, faults and display only, nothing registered changes)
+
+The 14 desk books took their first positions at 2026-11-12 00:21 UTC. Twelve hold 20 coins (twap_abort 12), each side summing to half the
+capital, with the 7 bp opening cost charged. whale_fresh held nothing because ranked_chg needs the snapshot 24 hours before the 23:00 reading
+and the wallet book began at 06:00 on 11-11; it starts by itself on 2026-11-13. fresh_fade is empty until 2026-12-04, as registered. A
+simulated next-day decision on a copy of the journal scored all twelve, counted missing funding hours, closed a delisted held coin at its tape
+close and refused on a missing wanted mid, all as registered.
+
+Fixed: `desk_books.signals` read the live TWAP lifecycle store whatever states were passed (a test fault only; the live book reads the live
+store either way). The forward desk table showed t figures on 2 days (a gbm_1 t IC of -107 from a near-zero spread); a t is now left blank
+under 5 days or on a degenerate spread. Display only: cells, verdicts and stored figures are unchanged. Kronos now loads its cached weights
+offline and goes to the hub only when the cache lacks them, and its log line is stamped when the forecast ends rather than when it starts.
+The outcome book recorder is restarted by keepalive.ps1 from today.
+

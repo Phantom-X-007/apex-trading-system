@@ -85,7 +85,8 @@ def breadth(d: pd.DataFrame) -> pd.Series:
     return (g.sum() / n).where(g.size() >= wallet_book.MIN_HOLDERS).dropna()
 
 
-def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = wallet_book.STATE, learner_state: Path = tape_learner.STATE, twap_state: Path = declared_flow.STATE, kronos_state: Path = kronos_fwd.STATE, fresh_state: Path = fresh_flow.STATE) -> Dict[str, pd.Series]:
+def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = wallet_book.STATE, learner_state: Path = tape_learner.STATE, twap_state: Path = declared_flow.STATE, kronos_state: Path = kronos_fwd.STATE, fresh_state: Path = fresh_flow.STATE,
+            lifecycle_state: Path = twap_lifecycle.STATE) -> Dict[str, pd.Series]:
     """Every book's signal at the close of hour `row`, on the coins eligible in that hour."""
     close, ntl = p["mid_close"], p["ntl"]
     tries = [row - pd.Timedelta(hours=k) for k in range(STAND_IN_H + 1)]
@@ -134,8 +135,8 @@ def signals(row: pd.Timestamp, p: Dict[str, pd.DataFrame], wallet_state: Path = 
     if row >= fresh_flow.DEFINED_FROM:
         fr = fresh_flow.signal({"mid_close": close.loc[idx].iloc[-FLOW_H:], "ntl": p["ntl"].loc[idx].iloc[-FLOW_H:]}, fresh_state)
         out["fresh_fade"] = (-fr.sum(min_count=FLOW_MIN)).reindex(coins).dropna().astype(float)
-    abort = twap_lifecycle.signal(row, p, value_at_mid=False)
-    if twap_lifecycle.available(twap_lifecycle.STATE, row + pd.Timedelta(hours=1)):
+    abort = twap_lifecycle.signal(row, p, lifecycle_state, value_at_mid=False)
+    if twap_lifecycle.available(lifecycle_state, row + pd.Timedelta(hours=1)):
         out["twap_abort"] = abort.reindex(coins).dropna()
     return {k: v for k, v in out.items() if len(v) or k == "twap_abort"}
 
@@ -288,8 +289,11 @@ def status_line(state: Path = STATE) -> str:
 
 
 def table(state: Path = STATE) -> str:
+    from .fwd_desk import MIN_T_DAYS, shown_t                  # display only: a t on too few days is blank; the verdict reads summary() as before
+    s = summary(state)
     rows = ["Figures before a look decide nothing.", f"{'book':14} {'days':>4} {'held':>4} {'return':>8} {'t':>6} {'turnover/day':>12}  verdict"]
-    rows += [f"{r['book']:14} {r['days']:>4} {r['held']:>4} {r['total']:>+8.2%} {r['t']:>+6.2f} {r['turnover_day']:>12.2f}  {r['verdict']}" for r in summary(state)]
+    rows += [f"{r['book']:14} {r['days']:>4} {r['held']:>4} {r['total']:>+8.2%} {shown_t(r['t'], r['days'])} {r['turnover_day']:>12.2f}  {r['verdict']}" for r in s]
+    rows.append(f"(t is blank on fewer than {MIN_T_DAYS} scored days)")
     return "\n".join(rows)
 
 
