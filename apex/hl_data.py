@@ -16,6 +16,8 @@ from typing import Dict, Iterable, List, Optional
 import pandas as pd
 import requests
 
+from . import http_keepalive as keepalive
+
 INFO = "https://api.hyperliquid.xyz/info"
 STATS = "https://d2v1fiwobg9w6.cloudfront.net"
 LISTS = "https://stats-data.hyperliquid.xyz/Mainnet"
@@ -32,7 +34,7 @@ def post(body: dict, pause: float = 1.3, tries: int = 6):
     """Stays well under the IP limit of 1200 weight a minute; backs off on 429."""
     for i in range(tries):
         time.sleep(pause)
-        r = requests.post(INFO, json=body, timeout=60)
+        r = keepalive.post(INFO, json=body, timeout=60)         # the same request as requests.post, on a kept-alive connection
         if r.status_code == 429 or r.status_code >= 500:
             time.sleep(30 * (i + 1))
             continue

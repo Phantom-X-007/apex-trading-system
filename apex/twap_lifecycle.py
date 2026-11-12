@@ -28,7 +28,7 @@ from typing import Callable, Optional
 import pandas as pd
 import requests
 
-from . import declared_flow
+from . import declared_flow, http_keepalive
 
 STATE = Path("state/twap_lifecycle")
 INFO = "https://api.hyperliquid.xyz/info"
@@ -135,7 +135,7 @@ def _publish_registry(state: Path, started: pd.Timestamp):
 
 def fetch_history(user: str) -> list[dict]:
     time.sleep(1.1)  # info history request weight: leave headroom below 1200/minute
-    r = requests.post(INFO, json={"type": "twapHistory", "user": user}, timeout=10)
+    r = http_keepalive.post(INFO, json={"type": "twapHistory", "user": user}, timeout=10)    # requests.post on a kept-alive connection
     r.raise_for_status()
     result = r.json()
     if not isinstance(result, list):

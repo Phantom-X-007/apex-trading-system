@@ -306,3 +306,24 @@ def test_maker_verdict_fails_a_small_gain_that_luck_could_explain():
     rows = [{"outcome": i, "px": 0.5, "sz": 10.0, "taker_buys": True, "tid": i * 100 + j} for i in range(n) for j in range(20)]
     s = o.maker_score(pd.DataFrame(rows), res)
     assert s["maker_gain_per_usd"] > 0 and s["t"] < o.MIN_MAKER_T and s["verdict"] == "FAILED"
+
+
+def test_unique_trade_lines_leave_the_maker_score_as_it_was(tmp_path):
+    import json
+    n = 2 * o.MIN_MAKER_OUTCOMES
+    g = np.random.default_rng(5)
+    res = pd.DataFrame({"outcome": range(n), "name": ["template:binaryPrice", "template:sportsX"] * (n // 2), "payoff": (g.random(n) < 0.4).astype(float)})
+    rows = [{"outcome": i, "px": round(float(g.uniform(0.1, 0.9)), 3), "sz": 10.0, "taker_buys": bool(j % 2), "time": j, "tid": i * 100 + j, "buyer": "0xa", "seller": None}
+            for i in range(n) for j in range(20)]
+    (tmp_path / "trades").mkdir()
+    lines = [json.dumps(r) for r in rows]
+    # a reconnect writes the same prints again, two streams overlap, and one trade id also comes back with a different line
+    day1 = lines[:700] + lines[300:500] + [json.dumps({**rows[10], "px": 0.99})]
+    day2 = lines[600:] + lines[650:900] + [""]
+    (tmp_path / "trades" / "2026-11-08.jsonl").write_text("\n".join(day1) + "\n", encoding="utf-8")
+    (tmp_path / "trades" / "2026-11-09.jsonl").write_text("\n".join(day2), encoding="utf-8")
+    full, once = o.load_trades(tmp_path), o.load_trades(tmp_path, unique=True)
+    assert len(once) < len(full)
+    pd.testing.assert_frame_equal(full.drop_duplicates("tid").reset_index(drop=True), once.drop_duplicates("tid").reset_index(drop=True))
+    assert o.maker_score(full, res) == o.maker_score(once, res)
+    assert o.load_trades(tmp_path / "none", unique=True).empty

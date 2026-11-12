@@ -136,8 +136,8 @@ def _price_key(coin: str) -> str:
 def fetch_closes(coins: Iterable[str], start: pd.Timestamp, end: pd.Timestamp, url: str = MAINNET, post: Optional[Callable] = None, pause: float = 0.6) -> pd.DataFrame:
     """Hourly prices at each hour's start, from public candles (the close of the candle before). A coin the venue does not answer for is left out."""
     if post is None:
-        import requests
-        post = requests.post
+        from .. import http_keepalive
+        post = http_keepalive.post                             # requests.post on a kept-alive connection: the same reads, without a handshake each
     out = {}
     for c in sorted(set(coins)):
         body = {"type": "candleSnapshot", "req": {"coin": c, "interval": "1h", "startTime": int((start - pd.Timedelta(hours=2)).timestamp() * 1000), "endTime": int((end + pd.Timedelta(hours=1)).timestamp() * 1000)}}

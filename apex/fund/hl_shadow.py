@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 import requests
 
+from .. import http_keepalive as keepalive
 from ..hl_data import post
 from ..hl_edge import PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, TARGET_VOL, balanced, carry_positions, universe
 from ..hl_search2 import CORE, MAX_RISE, PAIRS, fixed_with_margin, load_pairs, rotation_book
@@ -691,7 +692,8 @@ def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     return (now - pd.Timestamp(json.loads(p.read_text(encoding="utf-8"))["ran"])) >= pd.Timedelta(hours=RUN_EVERY_H)
 
 
-def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional[Callable] = None, get: Callable = requests.get) -> dict:
+def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional[Callable] = None, get: Callable = keepalive.get) -> dict:
+    """get: requests.get on a kept-alive connection (http_keepalive) for Binance's premium files; fetch: hl_data.post, which is too."""
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
     fetch = fetch or (lambda body: post(body, pause=1.5))
     state.mkdir(parents=True, exist_ok=True)

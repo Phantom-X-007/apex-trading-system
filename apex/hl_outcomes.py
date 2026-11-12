@@ -21,7 +21,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+import requests
 from scipy.stats import norm
+
+from . import http_keepalive as keepalive
 
 API = "https://api.hyperliquid.xyz/info"
 ROOT = Path("data/hl/outcomes")
@@ -35,12 +38,23 @@ MIN_SETTLED, MIN_T = 200, 2.0
 BOOK_USD = 100.0               # paper size a trade, to read the score in dollars
 
 
+def _read(body: dict) -> object:
+    """One read on a kept-alive connection (http_keepalive), failing as urllib.request.urlopen did, so every handler here sees the same kinds
+    of error: an error status or a connection fault as URLError, a timeout as TimeoutError, a body that is not JSON as ValueError."""
+    try:
+        r = keepalive.post(API, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, timeout=30)
+        r.raise_for_status()
+    except requests.Timeout as e:
+        raise TimeoutError(str(e)) from e
+    except requests.RequestException as e:
+        raise urllib.error.URLError(e) from e
+    return json.loads(r.content)
+
+
 def post(body: dict, tries: int = 4) -> object:
     for i in range(tries):
         try:
-            r = urllib.request.Request(API, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(r, timeout=30) as f:
-                return json.loads(f.read())
+            return _read(body)
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             if i == tries - 1:
                 raise
@@ -296,7 +310,18 @@ def maker_score(trades: pd.DataFrame, res: pd.DataFrame) -> dict:
     return {"trades": int(len(t)), "outcomes": int(len(per)), "usd": round(float(by["usd"].sum()), 2), "maker_gain_per_usd": round(rate, 4), "t": round(tt, 2), "by_class": classes, "verdict": v}
 
 
-def load_trades(root: Path = ROOT) -> pd.DataFrame:
+def load_trades(root: Path = ROOT, unique: bool = False) -> pd.DataFrame:
+    """unique: a line written twice, word for word, is read once, at its first place. The feed's reconnects and overlapping streams write
+    the same print more than once; maker_score keeps a trade id's first row, which this leaves where it was, so its score is the same."""
+    if unique:
+        lines: Dict[str, None] = {}
+        for f in sorted((Path(root) / "trades").glob("*.jsonl")):
+            with open(f, encoding="utf-8") as h:
+                for x in h:
+                    x = x.strip()
+                    if x:
+                        lines.setdefault(x, None)
+        return pd.DataFrame(json.loads("[" + ",".join(lines) + "]") if lines else [])
     rows = []
     for f in sorted((Path(root) / "trades").glob("*.jsonl")):
         with open(f, encoding="utf-8") as h:
@@ -386,7 +411,7 @@ def score(d: pd.DataFrame, now: pd.Timestamp, state: Path = STATE, root: Path = 
         tmp = p.with_suffix(".tmp")
         trades.to_parquet(tmp)
         tmp.replace(p)
-    out = {"ran": now.isoformat(timespec="seconds"), "books": int(len(d)), "outcome_fair": verdict(trades), "question_arb": question_score(root), "maker": maker_score(load_trades(root), results(load_snapshots(root)))}
+    out = {"ran": now.isoformat(timespec="seconds"), "books": int(len(d)), "outcome_fair": verdict(trades), "question_arb": question_score(root), "maker": maker_score(load_trades(root, unique=True), results(load_snapshots(root)))}
     tmp = state / "summary.tmp"
     tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
     tmp.replace(state / "summary.json")
