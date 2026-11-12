@@ -1,0 +1,1900 @@
+{
+ "ran": "2026-11-12T04:06:39.914470",
+ "markets": {
+  "BTC": {
+   "mode": "cross",
+   "lev": 40,
+   "delisted": false
+  },
+  "ETH": {
+   "mode": "cross",
+   "lev": 25,
+   "delisted": false
+  },
+  "ATOM": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "MATIC": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": true
+  },
+  "DYDX": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "SOL": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "AVAX": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "BNB": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "APE": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "OP": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "LTC": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "ARB": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "DOGE": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "INJ": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "SUI": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "kPEPE": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "CRV": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "LDO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "LINK": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "STX": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "RNDR": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": true
+  },
+  "CFX": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "FTM": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": true
+  },
+  "GMX": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SNX": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "XRP": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "BCH": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "APT": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "AAVE": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "COMP": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "MKR": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": true
+  },
+  "WLD": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "FXS": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": true
+  },
+  "HPOS": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "RLB": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "UNIBOT": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "YGG": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "TRX": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "kSHIB": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "UNI": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "SEI": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "RUNE": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "OX": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "FRIEND": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "SHIA": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "CYBER": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "ZRO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "BLZ": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": true
+  },
+  "DOT": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "BANANA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "TRB": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "FTT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "LOOM": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": true
+  },
+  "OGN": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "RDNT": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": true
+  },
+  "ARK": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "BNT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "CANTO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": true
+  },
+  "REQ": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "BIGTIME": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "KAS": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ORBS": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "BLUR": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "TIA": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "BSV": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ADA": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "TON": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": true
+  },
+  "MINA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "POLYX": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "GAS": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "PENDLE": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "STG": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "FET": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "STRAX": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": true
+  },
+  "NEAR": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "MEME": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ORDI": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "BADGER": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": true
+  },
+  "NEO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "ZEN": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "FIL": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "PYTH": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "SUSHI": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ILV": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "IMX": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "kBONK": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "GMT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SUPER": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "USTC": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "NFTI": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "JUP": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "kLUNC": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "RSR": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "GALA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "JTO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "NTRN": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "ACE": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "MAV": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "WIF": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "CAKE": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "PEOPLE": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ENS": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "ETC": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "XAI": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "MANTA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "UMA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ONDO": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "ALT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ZETA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "DYM": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "MAVIA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "W": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "PANDORA": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "STRK": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "PIXEL": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "AI": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "TAO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "AR": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "MYRO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "kFLOKI": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "BOME": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ETHFI": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "ENA": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "MNT": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "TNSR": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SAGA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "MERL": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "HBAR": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "POPCAT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "OMNI": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "EIGEN": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "REZ": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "NOT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "TURBO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "BRETT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "IO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ZK": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "BLAST": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "LISTA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "MEW": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "RENDER": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "kDOGS": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "POL": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "CATI": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "CELO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "HMSTR": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SCR": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "NEIROETH": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": true
+  },
+  "kNEIRO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "GOAT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "MOODENG": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "GRASS": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "PURR": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "PNUT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "XLM": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "CHILLGUY": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "SAND": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "IOTA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ALGO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "HYPE": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "ME": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "MOVE": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "VIRTUAL": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "PENGU": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "USUAL": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "FARTCOIN": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "AI16Z": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": true
+  },
+  "AIXBT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ZEREBRO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "BIO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "GRIFFAIN": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SPX": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "S": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "MORPHO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "TRUMP": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "MELANIA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ANIME": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "VINE": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "VVV": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "JELLY": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "BERA": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "TST": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "LAYER": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "IP": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "OM": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "KAITO": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "NIL": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "PAXG": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "PROMPT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "BABY": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "WCT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "HYPER": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ZORA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "INIT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "DOOD": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "LAUNCHCOIN": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "NXPC": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SOPH": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "RESOLV": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SYRUP": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "PUMP": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "PROVE": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "YZY": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": true
+  },
+  "XPL": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "WLFI": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "LINEA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "SKY": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ASTER": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "AVNT": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "STBL": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "0G": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "HEMI": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "APEX": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "2Z": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ZEC": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "MON": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "MET": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "MEGA": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "CC": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "ICP": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "AERO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "STABLE": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "FOGO": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "LIT": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "XMR": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "AXS": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "DASH": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "SKR": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "AZTEC": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "CHIP": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "GRAM": {
+   "mode": "cross",
+   "lev": 5,
+   "delisted": false
+  },
+  "CASHCAT": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "PONS": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "USELESS": {
+   "mode": "cross",
+   "lev": 3,
+   "delisted": false
+  },
+  "XTEN": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": false
+  },
+  "xyz:XYZ100": {
+   "mode": "cross",
+   "lev": 30,
+   "delisted": false
+  },
+  "xyz:TSLA": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:NVDA": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:GOLD": {
+   "mode": "cross",
+   "lev": 25,
+   "delisted": false
+  },
+  "xyz:HOOD": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:INTC": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:PLTR": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:COIN": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:META": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:AAPL": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:MSFT": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:ORCL": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:GOOGL": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:AMZN": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:AMD": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MU": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SNDK": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MSTR": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CRCL": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:NFLX": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:COST": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:LLY": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SKHX": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:TSM": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:JPY": {
+   "mode": "noCross",
+   "lev": 50,
+   "delisted": false
+  },
+  "xyz:EUR": {
+   "mode": "noCross",
+   "lev": 50,
+   "delisted": false
+  },
+  "xyz:SILVER": {
+   "mode": "cross",
+   "lev": 25,
+   "delisted": false
+  },
+  "xyz:RIVN": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:BABA": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CL": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:COPPER": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:NATGAS": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:URANIUM": {
+   "mode": "strictIsolated",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:ALUMINIUM": {
+   "mode": "strictIsolated",
+   "lev": 20,
+   "delisted": true
+  },
+  "xyz:SMSN": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:PLATINUM": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:USAR": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CRWV": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:URNM": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:PALLADIUM": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:DXY": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": true
+  },
+  "xyz:GME": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:KR200": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:SOFTBANK": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:JP225": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:HYUNDAI": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:KIOXIA": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:EWY": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:EWJ": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:BRENTOIL": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:VIX": {
+   "mode": "strictIsolated",
+   "lev": 3,
+   "delisted": true
+  },
+  "xyz:HIMS": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SP500": {
+   "mode": "cross",
+   "lev": 50,
+   "delisted": false
+  },
+  "xyz:DKNG": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:LITE": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CORN": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": true
+  },
+  "xyz:XLE": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:WHEAT": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": true
+  },
+  "xyz:TTF": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": true
+  },
+  "xyz:BX": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:PURRDAT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MRVL": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:RKLB": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:BIRD": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:VOL": {
+   "mode": "strictIsolated",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:DRAM": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:CBRS": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:EWZ": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:KRW": {
+   "mode": "noCross",
+   "lev": 50,
+   "delisted": true
+  },
+  "xyz:ZM": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:EBAY": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:H100": {
+   "mode": "strictIsolated",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:NIFTY": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:ARM": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:EWT": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:GBP": {
+   "mode": "noCross",
+   "lev": 50,
+   "delisted": false
+  },
+  "xyz:SPCX": {
+   "mode": "cross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:IBOV": {
+   "mode": "strictIsolated",
+   "lev": 20,
+   "delisted": true
+  },
+  "xyz:ASML": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MINIMAX": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:BB": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:QNT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:DELL": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:IBM": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:AVGO": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:NOW": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:NBIS": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:WDC": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:NOK": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SMH": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:BE": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:ZHIPU": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:QCOM": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:STRC": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:BOT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:AMAT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:IBIDEN": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:GIGADEV": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SHAZ": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SKHY": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:KSTR": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CXMT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:GEV": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:KORU": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:UNITREE": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:LYTE": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:NCLD": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SOXL": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MAGS": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:IREN": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:NET": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CRWD": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:RDDT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:AAOI": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MRNA": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:XBI": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SHEIN": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:YMTC": {
+   "mode": "strictIsolated",
+   "lev": 5,
+   "delisted": true
+  },
+  "xyz:BMNR": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SNXX": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CVX": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:TLT": {
+   "mode": "noCross",
+   "lev": 20,
+   "delisted": false
+  },
+  "xyz:HO": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:OURA": {
+   "mode": "noCross",
+   "lev": 5,
+   "delisted": false
+  },
+  "xyz:LRCX": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:UMC": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:CAMBRICON": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:TWST": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:GLW": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:ACN": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:INNOLIGHT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:AMEC": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:CATL": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:RELIANCE": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:JIO": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:SNAP": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:TTWO": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MUU": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:ANT": {
+   "mode": "cross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:NU": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:ICE": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": false
+  },
+  "xyz:MELI": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:STX": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:PANW": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  }
+ }
+}

@@ -1,0 +1,214 @@
+{
+ "ran": "2026-11-12T05:12:45",
+ "start": "2026-11-07",
+ "capital": 0,
+ "weekend_fade": {
+  "weeks": 0,
+  "total_return": 0.0053,
+  "max_dd": 0.0,
+  "worst_day": 0.0,
+  "verdict": "COLLECTING"
+ },
+ "night_fade": {
+  "weeks": 0,
+  "total_return": 0.05151,
+  "max_dd": 0.00618,
+  "worst_day": -0.00618,
+  "verdict": "COLLECTING"
+ },
+ "overnight": {
+  "weeks": 0,
+  "total_return": 0.01351,
+  "max_dd": 0.00222,
+  "worst_day": -0.00222,
+  "verdict": "COLLECTING"
+ },
+ "xyz_carry": {
+  "weeks": 0,
+  "total_return": -0.01673,
+  "max_dd": 0.01673,
+  "worst_day": -0.00809,
+  "verdict": "COLLECTING"
+ },
+ "xyz_crowd": {
+  "weeks": 0,
+  "total_return": 0.01606,
+  "max_dd": 0.0,
+  "worst_day": 0.0002,
+  "verdict": "COLLECTING"
+ },
+ "dex_gap": {
+  "weeks": 0,
+  "total_return": 0.00112,
+  "max_dd": 0.00143,
+  "worst_day": -0.00143,
+  "verdict": "COLLECTING"
+ },
+ "weekend_nh": {
+  "weeks": 0,
+  "total_return": 0.0053,
+  "max_dd": 0.0,
+  "worst_day": 0.0,
+  "verdict": "COLLECTING"
+ },
+ "twin_gap": {
+  "weeks": 0,
+  "total_return": 0.00407,
+  "max_dd": 0.00231,
+  "worst_day": -0.00128,
+  "verdict": "COLLECTING"
+ },
+ "lever_gap": {
+  "weeks": 0,
+  "total_return": -0.01661,
+  "max_dd": 0.01661,
+  "worst_day": -0.00772,
+  "verdict": "COLLECTING"
+ },
+ "premium_fade": {
+  "weeks": 0,
+  "total_return": -0.08502,
+  "max_dd": 0.08502,
+  "worst_day": -0.04507,
+  "verdict": "COLLECTING"
+ },
+ "growth_lost": [],
+ "weekend_fade_cost": {
+  "weekends_measured": 1,
+  "no_tape": 0,
+  "latest": {
+   "10000": {
+    "sunday": "2026-11-08",
+    "size": 10000.0,
+    "legs": 18,
+    "measured": 17,
+    "weight_measured": 0.9187691897742389,
+    "real_bp": 3.6247981701300134,
+    "assumed_bp": 12.485322008938295
+   },
+   "100000": {
+    "sunday": "2026-11-08",
+    "size": 100000.0,
+    "legs": 18,
+    "measured": 16,
+    "weight_measured": 0.8635060513755761,
+    "real_bp": 6.063516024431121,
+    "assumed_bp": 11.748399271196753
+   }
+  },
+  "return_assumed": 0.0053,
+  "return_real": 0.00612
+ },
+ "multi_fade_25": {
+  "weeks": 0,
+  "total_return": 0.0078,
+  "max_dd": 0.0,
+  "worst_day": 0.00166,
+  "verdict": "COLLECTING"
+ },
+ "multi_fade_50": {
+  "weeks": 0,
+  "total_return": 0.00914,
+  "max_dd": 0.0,
+  "worst_day": 0.00166,
+  "verdict": "COLLECTING"
+ },
+ "multi_fade_100": {
+  "weeks": 0,
+  "total_return": 0.0118,
+  "max_dd": 0.0,
+  "worst_day": 0.00166,
+  "verdict": "COLLECTING"
+ },
+ "full_stack": {
+  "weeks": 0,
+  "total_return": 0.02257,
+  "max_dd": 0.0,
+  "worst_day": 0.0044,
+  "verdict": "COLLECTING"
+ },
+ "stack_guard": {
+  "weeks": 0,
+  "total_return": 0.02257,
+  "max_dd": 0.0,
+  "worst_day": 0.0044,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_7": {
+  "weeks": 0,
+  "total_return": 0.01672,
+  "max_dd": 0.0,
+  "worst_day": 0.00246,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_w": {
+  "weeks": 0,
+  "total_return": 0.01307,
+  "max_dd": 0.0,
+  "worst_day": 0.00051,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_c": {
+  "weeks": 0,
+  "total_return": 0.01261,
+  "max_dd": 0.0,
+  "worst_day": 0.00052,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_c2": {
+  "weeks": 0,
+  "total_return": 0.01081,
+  "max_dd": 0.00192,
+  "worst_day": -0.00192,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_n": {
+  "weeks": 0,
+  "total_return": 0.01402,
+  "max_dd": 0.0016,
+  "worst_day": -0.0016,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_m": {
+  "weeks": 0,
+  "total_return": 0.01402,
+  "max_dd": 0.0016,
+  "worst_day": -0.0016,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_b": {
+  "weeks": 0,
+  "total_return": 0.01162,
+  "max_dd": 0.00464,
+  "worst_day": -0.00464,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_90": {
+  "weeks": 0,
+  "total_return": 0.00648,
+  "max_dd": 0.00535,
+  "worst_day": -0.00535,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_u": {
+  "weeks": 0,
+  "total_return": 0.00825,
+  "max_dd": 0.00057,
+  "worst_day": -0.00057,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_u30": {
+  "weeks": 0,
+  "total_return": 0.01084,
+  "max_dd": 0.00289,
+  "worst_day": -0.00289,
+  "verdict": "COLLECTING"
+ },
+ "full_stack_max": {
+  "weeks": 0,
+  "total_return": 0.03069,
+  "max_dd": 0.00408,
+  "worst_day": -0.00408,
+  "verdict": "COLLECTING"
+ }
+}

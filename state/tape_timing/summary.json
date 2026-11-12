@@ -1,0 +1,112 @@
+{
+ "scored": "2026-11-12 03:47:08.556436+00:00",
+ "days": 5,
+ "look_days": 0,
+ "cells": [
+  {
+   "universe": "crypto",
+   "signal": "gbm_5m",
+   "hold_h": 0,
+   "days": 5,
+   "ic_days": 5,
+   "ic": 0.012184601911025796,
+   "t_ic": 0.4399824464284099,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  },
+  {
+   "universe": "crypto",
+   "signal": "gbm_15m",
+   "hold_h": 0,
+   "days": 5,
+   "ic_days": 5,
+   "ic": 0.028239409104867875,
+   "t_ic": 1.4026157705644133,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  },
+  {
+   "universe": "crypto",
+   "signal": "ridge_5m",
+   "hold_h": 0,
+   "days": 5,
+   "ic_days": 5,
+   "ic": 0.009422580963780444,
+   "t_ic": 0.7606386072554538,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  },
+  {
+   "universe": "crypto",
+   "signal": "ridge_15m",
+   "hold_h": 0,
+   "days": 5,
+   "ic_days": 5,
+   "ic": 0.012837751815666326,
+   "t_ic": 0.8663623721529409,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  },
+  {
+   "universe": "xyz",
+   "signal": "gbm_5m",
+   "hold_h": 0,
+   "days": 4,
+   "ic_days": 4,
+   "ic": 0.0229155073463508,
+   "t_ic": 2.851806918001438,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  },
+  {
+   "universe": "xyz",
+   "signal": "gbm_15m",
+   "hold_h": 0,
+   "days": 4,
+   "ic_days": 4,
+   "ic": -0.0018263089310275487,
+   "t_ic": -0.21282306635421333,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  },
+  {
+   "universe": "xyz",
+   "signal": "ridge_5m",
+   "hold_h": 0,
+   "days": 4,
+   "ic_days": 4,
+   "ic": 0.03071812903049407,
+   "t_ic": 2.1522871679217523,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  },
+  {
+   "universe": "xyz",
+   "signal": "ridge_15m",
+   "hold_h": 0,
+   "days": 4,
+   "ic_days": 4,
+   "ic": 0.016313771727302258,
+   "t_ic": 1.2201944930914652,
+   "look_days": 0,
+   "book": false,
+   "timing": false
+  }
+ ],
+ "candidates": [],
+ "order_shadow": {
+  "runner": "stack_max",
+  "cycles": 8,
+  "orders": 170,
+  "waited_share": 0.49411764705882355,
+  "saving_bp": 16.53724097270735,
+  "se_bp": 24.43767390386647
+ }
+}

@@ -1,0 +1,26 @@
+{
+ "ran": "2026-11-11T23:06:52",
+ "start": "2026-11-05",
+ "last_signal_day": "2026-11-11",
+ "targets": {
+  "SPY": 0.0468,
+  "QQQ": 0.038,
+  "EWJ": 0.0565,
+  "TLT": 0.0266,
+  "GLD": 0.0048,
+  "SLV": 0.0455,
+  "CPER": 0.0891,
+  "USO": 0.0533,
+  "UNG": -0.0271,
+  "FXE": -0.139,
+  "FXY": -0.0615,
+  "BTCUSDT": -0.0459,
+  "ETHUSDT": -0.0413
+ },
+ "gross": 0.675,
+ "weeks": 2,
+ "t": -0.21,
+ "total_return": -0.00199,
+ "verdict": "COLLECTING",
+ "fees_and_funding": -0.00141
+}

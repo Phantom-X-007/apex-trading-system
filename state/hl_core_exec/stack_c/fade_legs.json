@@ -1,0 +1,16 @@
+{
+ "sunday": "2026-11-08",
+ "targets": {
+  "xyz:SKHX": -0.02929,
+  "xyz:KR200": -0.04268,
+  "xyz:PURRDAT": 0.03038,
+  "xyz:ZHIPU": -0.02888,
+  "xyz:SKHY": -0.03416,
+  "xyz:CXMT": -0.03473,
+  "xyz:KORU": -0.0144,
+  "xyz:IREN": -0.0231,
+  "xyz:ANT": -0.02903
+ },
+ "stress_scale": 0.2667,
+ "sized": true
+}
