@@ -15,8 +15,15 @@ New-Item -ItemType Directory -Force (Split-Path -Parent $log) | Out-Null
 
 function Running($what) {
     $found = Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" |
-        Where-Object { $_.CommandLine -and $_.CommandLine -match [regex]::Escape($what) }
-    return [bool]$found
+        Where-Object { $_.CommandLine -and $_.CommandLine -match ("(?<!\S)" + [regex]::Escape($what) + "(?!\S)") }
+    foreach ($candidate in $found) {
+        $cwd = & $python -c "import psutil,sys; p=psutil.Process(int(sys.argv[1])); print(p.cwd())" $candidate.ProcessId 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "Cannot establish checkout identity for PID $($candidate.ProcessId); refusing a duplicate launch" }
+        if ([string]::Equals([IO.Path]::GetFullPath([string]$cwd).TrimEnd('\'), $root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Note($text) {
@@ -24,19 +31,51 @@ function Note($text) {
 }
 
 # cmd's >> appends the bytes python writes (UTF-8). PowerShell 5.1's *>> would append UTF-16 to a UTF-8 log.
-function Launch($what, $logPath) {
+function Launch($what, $logPath, $withTestnet = $false) {
     $line = "`"$python`" -m $what >> $logPath 2>&1"
-    Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
+    try {
+        if ($withTestnet) {
+            foreach ($name in $values.Keys) { Set-Item -Path ("Env:" + $name) -Value $values[$name] }
+        }
+        Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
+    } finally {
+        foreach ($name in @("APEX_STACK_TESTNET", "HL_TESTNET_ADDRESS", "HL_TESTNET_KEY")) {
+            Remove-Item -LiteralPath ("Env:" + $name) -ErrorAction SilentlyContinue
+        }
+    }
     Note "started $what"
 }
 
 $python = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $python) { $python = "C:\Python313\python.exe" }
 $env:PYTHONIOENCODING = "utf-8"
+foreach ($name in @("APEX_STACK_TESTNET", "HL_TESTNET_ADDRESS", "HL_TESTNET_KEY")) {
+    Remove-Item -LiteralPath ("Env:" + $name) -ErrorAction SilentlyContinue
+}
 
-# The limit watch needs no key.
+# Load the testnet identity BEFORE launching either loop: otherwise the watch
+# inherits no testnet settings and silently watches only paper runners.
+$haveTestnet = $false
+$envFile = Join-Path $root "state\testnet\run.ps1"
+$lines = @()
+if (Test-Path $envFile) {
+    $lines = @(Get-Content $envFile | Where-Object { $_ -match '^\s*\$env:(APEX_STACK_TESTNET|HL_TESTNET_ADDRESS|HL_TESTNET_KEY)\s*=\s*"[^"]*"\s*$' })
+}
+if ($lines.Count -eq 3) {
+    $values = @{}
+    foreach ($l in $lines) {
+        if ($l -match '^\s*\$env:(\w+)\s*=\s*"([^"]*)"\s*$') { $values[$Matches[1]] = $Matches[2] }
+    }
+    if ($values.Count -eq 3 -and $values.ContainsKey("HL_TESTNET_ADDRESS") -and
+        $values.ContainsKey("HL_TESTNET_KEY") -and $values["HL_TESTNET_ADDRESS"] -and $values["HL_TESTNET_KEY"] -and
+        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab")) {
+        $haveTestnet = $true
+    }
+}
+
+# Paper limits work without keys; configured testnet limits inherit the same identity as the runner.
 if (-not (Running "apex.live.fast_watch --loop")) {
-    Launch "apex.live.fast_watch --loop" "state\testnet\fast_watch.log"
+    Launch "apex.live.fast_watch --loop" "state\testnet\fast_watch.log" $haveTestnet
 }
 
 # Missed outcome trades cannot be recovered, and this feed has no scheduled task unless the owner installs one.
@@ -51,17 +90,8 @@ if (-not (Running "apex.hl_outcomes record")) {
 
 # The testnet copy starts only when the owner's three lines exist.
 if (-not (Running "apex.live.stack_testnet --loop")) {
-    $envFile = Join-Path $root "state\testnet\run.ps1"
-    $lines = @()
-    if (Test-Path $envFile) {
-        $lines = @(Get-Content $envFile | Where-Object { $_ -match '^\s*\$env:(APEX_STACK_TESTNET|HL_TESTNET_ADDRESS|HL_TESTNET_KEY)\s*=\s*"[^"]*"\s*$' })
-    }
-    if ($lines.Count -eq 3) {
-        foreach ($l in $lines) {
-            if ($l -match '^\s*\$env:(\w+)\s*=\s*"([^"]*)"\s*$') { Set-Item -Path ("Env:" + $Matches[1]) -Value $Matches[2] }
-        }
-        Launch "apex.live.stack_testnet --loop" "state\testnet\loop.log"
-        Remove-Item Env:HL_TESTNET_KEY
+    if ($haveTestnet) {
+        Launch "apex.live.stack_testnet --loop" "state\testnet\loop.log" $true
     } else {
         Note "stack_testnet not started: state\testnet\run.ps1 does not set the three variables"
     }

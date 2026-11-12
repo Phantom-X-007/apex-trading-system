@@ -10,6 +10,7 @@ dependencies = ["numpy>=1.26", "pandas>=2.1", "scipy>=1.11", "scikit-learn>=1.4"
 mt5 = ["MetaTrader5>=5.0.45"]
 crypto = ["ccxt>=4.2"]
 llm = ["anthropic>=0.40"]
+ops = ["psutil", "requests", "pyarrow", "websockets"]  # operational audit, HTTP, parquet and public feeds
 dev = ["pytest>=8", "anthropic>=0.40"]       # tests/test_fund.py imports anthropic for its error types
 
 [project.scripts]

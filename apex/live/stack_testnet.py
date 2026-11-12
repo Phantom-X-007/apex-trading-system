@@ -24,6 +24,7 @@ the key out of every stored environment, set them in one PowerShell window and l
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -32,7 +33,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import HL_TESTNET_API, MAX_SLIPPAGE, Fill, HyperliquidTestnetVenue, Order, Venue
+from ..desk.execution import HL_TESTNET_API, MAX_SLIPPAGE, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
 from . import hl_core_exec as hx
 from . import testnet_check as tc
 
@@ -247,8 +248,16 @@ class StackTestnetVenue(Venue):
         oid, fee = None, None
         try:
             amount = float(self.ex.amount_to_precision(sym, o.qty))
+            band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side))    # an opening order's limit too far from its mid
             if amount <= 0:
                 f = Fill(o.coin, False, error="quantity rounds to zero")
+            elif band:
+                f = Fill(o.coin, False, error=band)
+            elif amount * sent_price(self.ex, sym, o.mid, o.side) < MIN_ORDER_USD and not (o.reduce_only and self._closes(o)):
+                _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin,
+                        "side": o.side, "qty": amount, "usd": amount * sent_price(self.ex, sym, o.mid, o.side),
+                        "why": f"under the ${MIN_ORDER_USD:.0f} minimum after rounding"})
+                return Fill(o.coin, True, 0.0, None, "")
             else:
                 price = float(self.ex.price_to_precision(sym, o.mid))
                 self.own(o.cloid)
@@ -282,8 +291,11 @@ class RecordedSpot(hx.TestnetSpot):
         err = ""
         try:
             amount = float(self.ex.amount_to_precision(hx.SPOT_SYMBOL, qty))
+            band = price_band_breach(px, sent_price(self.ex, hx.SPOT_SYMBOL, px, side)) if side > 0 else None   # a spot buy is new risk; a sale is not held
             if amount <= 0:
                 err = "quantity rounds to zero"
+            elif band:
+                err = band
             else:
                 self.stack.own(cloid)
                 self.stack.guard()
@@ -313,19 +325,38 @@ def _mismatch(held: Dict[str, float], exp: Dict[str, float], spot: float, exp_sp
     return out
 
 
-def check_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
+def check_owned(venue: StackTestnetVenue, spot, state: Path) -> dict:
     """Refuses start unless every position, the spot HYPE and the open orders are this runner's own. See the module's notes."""
     o = hx._load(Path(state) / OWNED)
     _, held = venue.real_account()
     spot_held = spot.holding() if isinstance(spot, RecordedSpot) else 0.0
     exp = {c: float(q) for c, q in (o.get("perp") or {}).items()}
     exp_spot = float(o.get("spot") or 0.0)
+    if any(not math.isfinite(float(q)) for q in list(held.values()) + list(exp.values()) + [spot_held, exp_spot]):
+        raise Refused("account or ownership snapshot contains nonfinite positions")
     bad = _mismatch(held, exp, spot_held, exp_spot)
-    if bad and o.get("cloids"):                                    # orders after the last snapshot, as when a cycle stopped part way
-        ours = set(o["cloids"])
-        for f in venue.user_fills(int(o.get("at_ms") or 0)):
+    seen = set(o.get("accounted_fill_ids") or [])
+    at_ms = int(o.get("at_ms") or 0)
+    if o.get("cloids"):
+        ours = {str(c).lower() for c in o["cloids"]}
+        fills = venue.user_fills(at_ms)
+        if not isinstance(fills, list) or len(fills) >= 2000:
+            raise Refused("fill history coverage is incomplete; reconcile before resuming")
+        replay = bool(bad) or "accounted_fill_ids" in o
+        for f in fills:
             if str(f.get("cloid") or "").lower() not in ours:
                 continue
+            if f.get("tid") is None or f.get("time") is None:
+                raise Refused("owned fill lacks stable identity/time; reconcile before resuming")
+            identity = f"{f['coin']}:{f['tid']}"
+            at_ms = max(at_ms, int(f["time"]))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if not replay:  # Legacy matched baseline: migrate its already-included fills conservatively.
+                continue
+            if f.get("side") not in ("A", "B") or not math.isfinite(float(f["sz"])) or float(f["sz"]) <= 0:
+                raise Refused("invalid owned fill quantity/side")
             sz = float(f["sz"]) * (1 if f.get("side") == "B" else -1)
             if _spot_coin(str(f.get("coin"))):
                 fee_in_coin = f.get("side") == "B" and str(f.get("feeToken") or "USDC") != "USDC"
@@ -338,15 +369,17 @@ def check_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
     left = venue.ex.fetch_open_orders()
     if left:
         raise Refused(f"the testnet account has {len(left)} open order(s), and this runner sends only orders that fill or cancel at once")
+    return {"perp": dict(held), "spot": spot_held, "at_ms": at_ms,
+            "accounted_fill_ids": sorted(seen)}
 
 
 def save_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
     """What the account holds after this runner's cycle, all of it its own, as checked at the start."""
     p = Path(state) / OWNED
     o = hx._load(p)
-    at = int(time.time() * 1000)
-    o.update({"perp": venue.real_account()[1], "spot": spot.holding() if isinstance(spot, RecordedSpot) else 0.0, "at_ms": at,
-              "at": pd.Timestamp(at, unit="ms").isoformat()})
+    observed = check_owned(venue, spot, state)
+    o.update(observed)  # Persist precisely the reconciled observation; never adopt a later account read.
+    o["at"] = pd.Timestamp.now(tz="UTC").isoformat()
     hx._save(p, o)
 
 
@@ -427,6 +460,11 @@ def main(argv=None) -> int:
     a = argparse.ArgumentParser(description="The testnet copy of one stack runner (APEX_STACK_TESTNET). Testnet only; there is no mainnet option.")
     a.add_argument("--loop", action="store_true", help=f"one pass now, then one each hour at HH:{LOOP_MINUTE:02d}")
     loop = a.parse_args(argv).loop
+    from .. import runtime_release
+    from ..desk import execution, risk
+    from . import order_gate, stack_exec
+    import sys
+    runtime_release.record("testnet", [sys.modules[__name__], hx, stack_exec, execution, risk, order_gate, tc])
     while True:
         try:
             r = one_pass()

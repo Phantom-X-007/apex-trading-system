@@ -162,6 +162,8 @@ def gap(runner: str = "stack_max", exec_dir: Path = EXEC, closes: Callable = fet
         return {"runner": runner, "status": "not enough cycles yet"}
     start, end = t_eq.index[0], t_eq.index[-1]
     hours = pd.date_range(start.ceil("h"), end.floor("h"), freq="h")
+    if len(hours) < 2:
+        return {"runner": runner, "status": "not enough hourly marks yet"}
     t_f, p_f = log_fills(real, shadow), journal_fills(p_j)
     if not t_f["coin"].str.startswith("spot:").any():          # the hedge's spot leg is kept on paper and logged only in the journal
         spot = journal_fills(t_j)
@@ -178,7 +180,15 @@ def gap(runner: str = "stack_max", exec_dir: Path = EXEC, closes: Callable = fet
     at_main = price_pnl(real_pos[priced], main_px, t_eq)
     all_main, paper_main = price_pnl(t_pos, main_px, t_eq), price_pnl(p_pos, main_px, p_eq)
     by_coin = pd.DataFrame({"testnet_prices": at_test - at_main, "tracking": all_main.reindex(coins).fillna(0.0) - paper_main.reindex(coins).fillna(0.0)}).fillna(0.0)
-    fee, slip, ntl = costs(real)
+    real_window = [r for r in real if r.get("t") and start <= _utc(r["t"]) <= end]
+    skipped = [r for r in _lines(state / "testnet_skipped.jsonl") if r.get("t") and start <= _utc(r["t"]) <= end]
+    fee, slip, ntl = costs(real_window)
+    execution = {
+        "filled_orders": sum(bool(r.get("ok") and r.get("filled")) for r in real_window),
+        "minimum_rejections": sum(not r.get("ok") and "minimum" in str(r.get("error", "")).lower() for r in real_window),
+        "no_book_rejections": sum(not r.get("ok") and "could not immediately match" in str(r.get("error", "")).lower() for r in real_window),
+        "minimum_skips": len(skipped),
+    }
     eq0 = float(t_eq.reindex(hours, method="ffill").bfill().mean())
     r_test, moved = journal_return(t_eq, start, end)
     r_paper, _ = journal_return(p_eq, p_eq.index[p_eq.index <= start].max() if (p_eq.index <= start).any() else p_eq.index[0], end)
@@ -188,7 +198,7 @@ def gap(runner: str = "stack_max", exec_dir: Path = EXEC, closes: Callable = fet
     unpriced = sorted(c for c in coins if _price_key(c) not in main) + sorted(c for c in real_pos.columns if c not in priced)
     out = {"runner": runner, "status": "ok", "from": str(start), "to": str(end), "hours": len(hours), "testnet_return": r_test, "transfers_left_out": moved,
            "paper_return_journal": r_paper, "paper_price_gain_modelled": m_paper, "gap_to_paper_prices": r_test - m_paper, "parts": parts,
-           "real_legs": len(real_coins), "shadow_legs": len(set(t_f.loc[t_f["kind"] == "shadow", "coin"])), "fill_notional": ntl, "unpriced": sorted(set(unpriced)),
+           "execution": execution, "real_legs": len(real_coins), "shadow_legs": len(set(t_f.loc[t_f["kind"] == "shadow", "coin"])), "fill_notional": ntl, "unpriced": sorted(set(unpriced)),
            "testnet_price_worst": by_coin["testnet_prices"].sort_values().head(6).round(5).to_dict(), "testnet_price_best": by_coin["testnet_prices"].sort_values().tail(4).round(5).to_dict(),
            "tracking_worst": by_coin["tracking"].sort_values().head(6).round(5).to_dict(), "tracking_best": by_coin["tracking"].sort_values().tail(4).round(5).to_dict()}
     (state / "testnet").mkdir(parents=True, exist_ok=True)
@@ -213,6 +223,10 @@ def lines(g: dict) -> List[str]:
            f"  tracking, worst: {fmt(g['tracking_worst'])}", f"  tracking, best: {fmt(g['tracking_best'])}"]
     if g["unpriced"]:
         out.append(f"  no price found, left out: {', '.join(g['unpriced'])}")
+    if "execution" in g:
+        e = g["execution"]
+        out.append(f"  execution: {e['filled_orders']} filled; {e['minimum_rejections']} minimum rejections; "
+                   f"{e['minimum_skips']} skipped below minimum; {e['no_book_rejections']} no-book rejections")
     return out
 
 

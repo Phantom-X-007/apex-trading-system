@@ -125,6 +125,11 @@ def hl_xyz():
     return limited("import json; from apex.fund import xyz_shadow; print(json.dumps(xyz_shadow.tick(), default=str))")
 
 
+def xyz_orb():
+    """Forward research only, after xyz refresh; never the diagnostic replay/backfill."""
+    return limited("import json; from apex import xyz_orb as orb, hl_xyz; print(json.dumps(orb.tick(funding_fetch=hl_xyz._funding), default=str))", 10 * 60)
+
+
 def estate():
     """Rules brought over from the owner's other projects, scored forward on their venue. docs/ESTATE_LEDGER.md."""
     from apex.fund import estate_shadow
@@ -157,7 +162,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "estate": estate, "hl_outcomes": hl_outcomes, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "estate": estate, "hl_outcomes": hl_outcomes, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

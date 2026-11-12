@@ -8,6 +8,12 @@ until the backtest survives walk-forward testing and overfitting checks.
 
 See [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) for the forensic inventory and design rationale.
 
+Agent workflow: [`AGENTS.md`](AGENTS.md), [Astra configuration](docs/AGENT_WORKFLOW.md), and [current handoff](docs/AGENT_HANDOFF.md).
+
+Current priorities and known gaps: [project-wide operations and rules audit](docs/PROJECT_AUDIT_2026-11-12.md).
+
+Recent completion: [testnet tracking and order gates](docs/TESTNET_TRACKING.md), [xyz opening-range research](docs/XYZ_ORB.md), and [closed-day tape compaction](docs/TAPE_COMPACTION.md).
+
 ## Components
 
 | Layer | Module | Origin |

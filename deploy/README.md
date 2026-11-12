@@ -2,10 +2,20 @@
 
 Why: the owner's PC was asleep 142 of the last 336 hours and shut down unexpectedly 7 times in 14 days, 5 of them blue screens. Market data missed then is gone for good, and the runner's limits cannot act on a stopped PC.
 
-This runs two services, and Docker restarts each after a crash or a reboot. A one-shot `owner` step runs first and hands `data`, `state` and `logs` to the services' user, since folders made or copied as root on a server are otherwise not writable and the recorder would crash-loop:
+This configures five continuous services, each with a restart policy. A one-shot `owner` step runs first and hands `data`, `state` and `logs` to the services' user, since folders made or copied as root on a server are otherwise not writable and the recorder would crash-loop:
 
 - `recorder`: the market tape. No keys, no orders.
 - `tick`: each hour, paper scoring, the paper runner, and the health checks.
+- `watch`: five-minute limits between hourly passes, sharing the runner lock.
+- `outcome-trades`: public outcome trade capture.
+- `outcome-books`: ten-minute public outcome book snapshots and scoring.
+
+Set `APEX_STACK_TESTNET` only when a specific stack copy is authorized; the tick
+owns its hourly pass and the watch checks its limits using the same scoped
+testnet identity. Do not add another `stack_testnet --loop` container against
+the same state. Only tick/watch receive testnet credentials. Source/configuration
+validation passed; actual image/runtime proof still requires a running Docker
+engine and an isolated recovery drill. See `docs/CONTROL_ACCEPTANCE.md`.
 
 It is paper unless `APEX_HL_CORE_TESTNET=1` is set. There is no mainnet path in this code.
 

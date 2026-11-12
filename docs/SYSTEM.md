@@ -1,5 +1,9 @@
 # APEX: the unified system (2026-11-04)
 
+Current operational and rule-audit baseline: [2026-11-12 project audit](PROJECT_AUDIT_2026-11-12.md).
+The plan and open items below describe the original 2026-11-04 snapshot; use the
+current audit for task installation, active services, evidence gaps and build priorities.
+
 Everything from the estate, in one system. See it all with `python -m apex.system`. The full part list and evidence live in `apex/registry.py`.
 
 ## How it fits together

@@ -97,7 +97,7 @@ def test_the_weekend_window():
 
 def test_a_full_book_is_built_with_the_hedge_equal_to_its_spot(tmp_path):
     u = Setup(tmp_path)
-    r, v = u.go(pd.Timestamp("2026-11-07 09:00"))
+    r, v = u.go(pd.Timestamp("2026-11-08 09:00"))
     assert r["status"] == "traded" and abs(r["hedge_gap"]) < 0.001
     assert u.qty()["HYPE"] == pytest.approx(-10_000 / 50, rel=0.01) and hx.PaperSpot(tmp_path).holding() == pytest.approx(10_000 / 50, rel=0.01)
     assert u.qty()["BTC"] * 100 / 10_000 == pytest.approx(0.2, rel=0.02)
@@ -120,14 +120,14 @@ def test_the_fade_goes_on_at_its_hour_comes_off_at_its_hour_and_the_rest_stays(t
 
 def test_a_missed_entry_is_not_chased(tmp_path):
     u = Setup(tmp_path)
-    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(pd.Timestamp("2026-11-08 09:00"))
     r, _ = u.go(SUN + 22 * HOUR + pd.Timedelta(minutes=6))
     assert not any(c.startswith("xyz:") for c in u.qty())
 
 
 def test_a_weekend_without_fridays_data_takes_no_fade_and_says_nothing_is_wrong(tmp_path):
     u = Setup(tmp_path)
-    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(pd.Timestamp("2026-11-08 09:00"))
 
     def old(n):
         d = world()
@@ -178,7 +178,7 @@ def test_its_own_drawdown_limit_flattens_and_stays_flat_at_25_not_10(tmp_path, m
     monkeypatch.setattr(hx, "CONFIRM_S", 0)
     monkeypatch.setattr(hx.time, "sleep", lambda _: None)
     u = Setup(tmp_path)
-    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(pd.Timestamp("2026-11-08 09:00"))
     p = tmp_path / "paper_venue.json"
 
     def lose(share):
@@ -199,7 +199,7 @@ def test_its_own_drawdown_limit_flattens_and_stays_flat_at_25_not_10(tmp_path, m
 def test_a_flatten_needs_no_targets_file_and_a_damaged_file_holds_otherwise(tmp_path, monkeypatch):
     monkeypatch.setattr(hx.time, "sleep", lambda _: None)
     u = Setup(tmp_path)
-    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(pd.Timestamp("2026-11-08 09:00"))
     u.targets.write_text("{ damaged", encoding="utf-8")
     assert u.go(pd.Timestamp("2026-11-08 12:00"))[0]["status"] == "no_targets"
     (tmp_path / "FLATTEN").write_text("x")
@@ -209,7 +209,7 @@ def test_a_flatten_needs_no_targets_file_and_a_damaged_file_holds_otherwise(tmp_
 
 def test_a_limit_pass_does_not_touch_a_weekend_position_or_trade_on_schedule(tmp_path):
     u = Setup(tmp_path)
-    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(pd.Timestamp("2026-11-08 09:00"))
     u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
     q = u.qty()
     assert u.go(MON + 4 * HOUR + pd.Timedelta(minutes=1), limits_only=True)[0]["status"] == "watched"
@@ -230,7 +230,7 @@ def test_a_large_hype_move_on_a_limit_pass_resizes_the_hedge_and_keeps_the_weeke
 
 def test_a_limit_pass_never_trades_on_schedule(tmp_path):
     u = Setup(tmp_path)
-    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(pd.Timestamp("2026-11-08 09:00"))
     assert u.go(pd.Timestamp("2026-11-08 12:00"), limits_only=True)[0]["status"] == "watched"            # the day's trade is due, and this pass leaves it
 
 
@@ -435,7 +435,7 @@ def test_the_fade_comes_off_on_monday_even_when_the_carry_targets_are_stale(tmp_
 
 def test_an_entry_held_in_its_window_is_not_opened_after_the_markets_reopen(tmp_path):
     u = Setup(tmp_path)
-    u.go(pd.Timestamp("2026-11-07 09:00"))
+    u.go(pd.Timestamp("2026-11-08 09:00"))
     u.targets.write_text(json.dumps({**BASE, "as_of": "2026-11-05"}), encoding="utf-8")    # too old: the entry cycle is held
     held, _ = u.go(SUN + 20 * HOUR + pd.Timedelta(minutes=6))
     assert held["status"] == "held" and not any(c.startswith("xyz:") for c in u.qty())
@@ -455,7 +455,7 @@ def maxed(path):
 
 def test_the_max_book_adds_its_sleeves_on_top_of_the_capped_stack(tmp_path):
     u, ex = maxed(tmp_path)
-    r, _ = u.go(pd.Timestamp("2026-11-07 09:00"), extras=ex, limits=s.LIMITS_MAX)
+    r, _ = u.go(pd.Timestamp("2026-11-08 09:00"), extras=ex, limits=s.LIMITS_MAX)
     q = u.qty()
     assert r["status"] == "traded" and abs(r["hedge_gap"]) < 0.001
     assert q["BTC"] * 100 / 10_000 == pytest.approx(0.2 + 0.2, rel=0.02)          # twice the file's 0.1, plus trend and ML's 0.2
@@ -554,7 +554,7 @@ def test_a_sleeve_that_changes_its_mind_is_traded_within_the_hour(tmp_path):
     u = Setup(tmp_path, mids={**MIDS, "xyz:SP500": 50.0})
     want = {"BTC": 0.2}
     ex = lambda now: (dict(want), [])
-    t0 = pd.Timestamp("2026-11-04 09:00")
+    t0 = pd.Timestamp("2026-11-08 09:00")
     assert u.go(t0, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "traded"
     assert u.go(t0 + HOUR, extras=ex, limits=s.LIMITS_MAX)[0]["status"] == "watched"      # nothing moved
     want["BTC"] = -0.1
@@ -578,7 +578,7 @@ def test_the_added_sleeves_net_direction_is_capped_in_proportion_and_a_fixed_fad
 
 def test_the_runner_trades_the_capped_sleeves(tmp_path):
     u, ex = maxed(tmp_path)
-    u.go(pd.Timestamp("2026-11-04 09:00"), extras=ex, limits=s.LIMITS_MAX, net_cap=(s.NET_CRYPTO_CAP, s.NET_XYZ_CAP))
+    u.go(pd.Timestamp("2026-11-08 09:00"), extras=ex, limits=s.LIMITS_MAX, net_cap=(s.NET_CRYPTO_CAP, s.NET_XYZ_CAP))
     q = u.qty()
     assert q["BTC"] * 100 / 10_000 == pytest.approx(0.2 + 0.1, rel=0.02) and q["xyz:SP500"] * 50 / 10_000 == pytest.approx(0.1, rel=0.02)
     run = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))
@@ -605,10 +605,11 @@ def test_the_max_book_fits_to_its_target_at_rest():
     assert k2["fade"] == 1.0 and k2["extra"] < k["extra"]                                      # a fixed fade is never cut; the sleeves give way
 
 
-def test_the_hourly_watch_cuts_a_book_past_the_margin_cap_without_a_25_pct_hype_move(tmp_path):
+def test_the_hourly_watch_cuts_a_book_past_the_margin_cap_without_a_25_pct_hype_move(tmp_path, monkeypatch):
+    monkeypatch.setattr(og, "MAX_ORDER_EQUITY", 3.0)                          # a synthetic 2.0 sleeve, past the order gate's cap; this test is the margin cut
     u, _ = maxed(tmp_path)
     ex = lambda now: ({"xyz:SP500": 2.0}, [])
-    t0 = pd.Timestamp("2026-11-04 09:00")
+    t0 = pd.Timestamp("2026-11-08 09:00")
     u.go(t0, extras=ex, limits=s.LIMITS_MAX)
     sp = u.qty()["xyz:SP500"]
     venue = lambda: s.FundedPaperVenue(tmp_path, lambda: u.mids, lambda: {}, t0)
@@ -626,7 +627,7 @@ def test_the_hourly_watch_cuts_a_book_past_the_margin_cap_without_a_25_pct_hype_
 def test_a_margin_trip_with_no_targets_file_holds_and_does_not_flatten(tmp_path):
     u, _ = maxed(tmp_path)
     ex = lambda now: ({"xyz:SP500": 2.0}, [])
-    t0 = pd.Timestamp("2026-11-04 09:00")
+    t0 = pd.Timestamp("2026-11-08 09:00")
     u.go(t0, extras=ex, limits=s.LIMITS_MAX)
     q = u.qty()
     u.targets.write_text("{ damaged", encoding="utf-8")
@@ -653,10 +654,11 @@ def test_the_fade_is_sized_for_a_15_pct_move_at_entry_and_held_at_that_size(tmp_
     assert {c: u.qty()[c] for c in legs} == pytest.approx(held)                              # the fade keeps its entry size
 
 
-def test_a_limit_pass_keeps_the_last_scheduled_margin_cuts(tmp_path):
+def test_a_limit_pass_keeps_the_last_scheduled_margin_cuts(tmp_path, monkeypatch):
+    monkeypatch.setattr(og, "MAX_ORDER_EQUITY", 3.0)                          # a synthetic 2.0 sleeve, past the order gate's cap; this test is the margin cut
     u, _ = maxed(tmp_path)
     ex = lambda now: ({"xyz:SP500": 2.0}, [])
-    t0 = pd.Timestamp("2026-11-04 09:00")
+    t0 = pd.Timestamp("2026-11-08 09:00")
     u.go(t0, extras=ex, limits=s.LIMITS_MAX)
     fit = json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["margin_fit"]
     assert fit["extra"] < 1.0
@@ -670,7 +672,7 @@ def test_a_limit_pass_keeps_the_last_scheduled_margin_cuts(tmp_path):
 def test_a_skipped_sleeve_coin_is_not_recorded_as_applied_and_is_retried(tmp_path):
     u = Setup(tmp_path)
     ex = lambda now: ({"BTC": 0.2, "xyz:NOPE": 0.05}, [])                                     # no price for it on the venue
-    t0 = pd.Timestamp("2026-11-04 09:00")
+    t0 = pd.Timestamp("2026-11-08 09:00")
     r, _ = u.go(t0, extras=ex, limits=s.LIMITS_MAX)
     assert r["status"] == "traded" and "xyz:NOPE" in r["skipped"]
     assert json.loads((tmp_path / "last_run.json").read_text(encoding="utf-8"))["extra_applied"] == {"BTC": 0.2}
@@ -708,11 +710,12 @@ import requests
 
 from apex.desk.execution import Order
 from apex.live import stack_testnet as tn
+from apex.live import order_gate as og
 
 TESTNET = "https://api.hyperliquid-testnet.xyz"
 TN_MIDS = {"HYPE": 51.0, "BTC": 120.0, "ETH": 11.0}           # the testnet's own prices, unlike the mainnet's
 KEYS = {"HL_TESTNET_ADDRESS": "0xabc", "HL_TESTNET_KEY": "0x" + "1" * 64, "APEX_STACK_TESTNET": "stack_c"}
-SAT = pd.Timestamp("2026-11-07 09:00")
+SAT = pd.Timestamp("2026-11-08 09:00")
 
 
 class FakeEx:
@@ -754,7 +757,8 @@ class FakeEx:
             c = sym.split("/")[0]
             self.pos[c] = self.pos.get(c, 0.0) + sgn * amount
         self.fills.append({"coin": "@107" if sym == "HYPE/USDC" else sym.split("/")[0], "sz": str(amount), "side": "B" if sgn > 0 else "A",
-                           "cloid": params["clientOrderId"], "oid": len(self.sent), "fee": "0", "feeToken": "USDC"})
+                           "cloid": params["clientOrderId"], "oid": len(self.sent), "tid": len(self.sent),
+                           "time": int(pd.Timestamp.now(tz="UTC").timestamp() * 1000), "fee": "0", "feeToken": "USDC"})
         return {"id": str(len(self.sent)), "filled": amount, "average": avg, "fee": {"cost": amount * avg * 4.5e-4}}
 
 
@@ -894,7 +898,7 @@ def test_a_foreign_or_stale_position_refuses_start(tmp_path, monkeypatch):
     (d / tn.OWNED).write_text(json.dumps({"perp": {"BTC": 0.1}, "spot": 0.0, "cloids": ["0xaa"], "at_ms": 0}), encoding="utf-8")
     ex = FakeEx()
     ex.pos = {"BTC": 0.5}
-    ex.fills = [{"coin": "BTC", "sz": "0.4", "side": "B", "cloid": "0xAA", "oid": 9, "fee": "0"}]
+    ex.fills = [{"coin": "BTC", "sz": "0.4", "side": "B", "cloid": "0xAA", "oid": 9, "tid": 9, "time": 1, "fee": "0"}]
     assert tn_open(tmp_path / "d", ex)                                               # its own fills explain the change
     ex.fills[0]["cloid"] = "0xbb"
     with pytest.raises(tn.Refused, match="BTC held 0.5, this runner left 0.1"):
@@ -1036,7 +1040,7 @@ def test_the_hedge_and_a_weekend_leg_are_never_funding_stopped(tmp_path):
 
 def test_a_funding_stopped_leg_is_cut_to_0_and_stays_0_until_released(tmp_path):
     u = Setup(tmp_path)
-    t0 = pd.Timestamp("2026-11-07 09:00")
+    t0 = pd.Timestamp("2026-11-08 09:00")
     u.go(t0)
     assert u.qty()["ETH"] < 0 and u.qty()["BTC"] > 0
     u.rate = -0.002                                                                     # ETH is short and pays; BTC is long and is paid; HYPE is the hedge
@@ -1056,7 +1060,7 @@ def test_a_funding_stopped_leg_is_cut_to_0_and_stays_0_until_released(tmp_path):
 
 def test_a_limit_pass_cuts_a_funding_stopped_leg(tmp_path):
     u = Setup(tmp_path)
-    t0 = pd.Timestamp("2026-11-07 09:00")
+    t0 = pd.Timestamp("2026-11-08 09:00")
     u.go(t0)
     u.go(t0 + HOUR, limits_only=True, rates={"ETH": -0.0015})
     assert "ETH" in u.qty()

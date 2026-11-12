@@ -27,8 +27,9 @@ from typing import Callable, Dict, Iterable, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid
+from ..desk.execution import MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach, sent_price
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
+from .order_gate import OrderGate
 
 TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
 STATE = Path("state/hl_core_exec")
@@ -102,6 +103,9 @@ class TestnetSpot:
             amount = float(self.ex.amount_to_precision(SPOT_SYMBOL, qty))
             if amount <= 0:
                 return False, "quantity rounds to zero"
+            band = price_band_breach(px, sent_price(self.ex, SPOT_SYMBOL, px, side)) if side > 0 else None     # a spot buy is new risk; a sale is not held
+            if band:
+                return False, band
             self.ex.create_order(SPOT_SYMBOL, "market", "buy" if side > 0 else "sell", amount, float(self.ex.price_to_precision(SPOT_SYMBOL, px)), {"clientOrderId": cloid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                            # ccxt raises many types; a failed spot order must not stop the cycle's checks
             return False, f"{type(e).__name__}: {str(e)[:200]}"
@@ -225,8 +229,11 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     _save(state / "risk.json", st)
     if (state / "FLATTEN").exists():
         why = "operator flatten"
+    today = str(now.date())
+    gate = OrderGate(state, now, limits.max_coin, float(st["day_start"]) if st.get("day") == today and st.get("day_start") is not None else None,
+                     MAX_DAY_LOSS if max_day is None else max_day, HEDGE_COIN, label=str(state), venue=venue.name)     # can only take orders away
     ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL, max_order_frac=max_order_frac,
-                     slice_usd=SLICE_USD if venue.name != "paper" else None)          # paper fills at the mid, so slicing would only add time
+                     slice_usd=SLICE_USD if venue.name != "paper" else None, gate=gate)          # paper fills at the mid, so slicing would only add time
     rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
 
     hedge_only = exited = False
@@ -240,7 +247,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             missing = wanted_frac * equity / px - have
             age = data_age_hours(targets["as_of"], now)
             paused = (state / "HALT").exists()
-            if not paused and age <= limits.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
+            if not paused and 0 <= age <= limits.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
                 affordable = spot.free_cash() / (px * 1.01)         # room for the fee and a move while it fills
                 if affordable < missing:
                     rec["notes"].append(f"spot wallet short of cash: wanted {missing:.4f} HYPE, can afford {affordable:.4f}. Move USDC from the perp wallet")
@@ -268,8 +275,16 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
 
         rec.update({"approved": d.approved, "reason": d.reason, "risk_notes": list(d.notes), "flatten": bool(why)})
         if d.approved:
+            try:
+                gate.spot_qty = spot.holding()              # the spot the hedge's short is set against, as the orders go
+            except Exception:                               # unknown: the hedge's sells are then not counted as reductions
+                gate.spot_qty = None
             res = ex.execute(d, equity, pos, mids)
             rec.update({"orders": res["orders"], "fills": res["fills"], "skipped": res["skipped"], "failed": res["failed"], "slippage_bp": slippage_bp(res["fills"], res["orders"])})
+            g = res.get("gate") or {}
+            rec["gate"] = g
+            if g.get("blocked"):
+                rec["notes"].append(f"order gate blocked {len(g['blocked'])}: " + "; ".join(f"{c} ({r.split(': ', 1)[-1][:80]})" for c, r in sorted(g["blocked"].items()))[:400])
             sleeve_now = 0.0 if why else float(targets["binance_sleeve_perps"].get(HEDGE_COIN, 0.0)) * equity / px
             short_now = max(sleeve_now - venue.account()[1].get(HEDGE_COIN, 0.0), 0.0)     # the hedge's part of the short. The carry sleeve's own HYPE short backs no spot
             excess = spot.holding() - max(wanted_frac * equity / px, short_now)      # the sale can only follow the short

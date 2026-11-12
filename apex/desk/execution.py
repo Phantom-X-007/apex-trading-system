@@ -17,6 +17,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 import requests
 
@@ -24,6 +25,21 @@ from .risk import RiskDecision
 
 HL_TESTNET_API = "https://api.hyperliquid-testnet.xyz"
 TESTNET_MARK = "hyperliquid-testnet"
+
+
+def is_testnet_url(url) -> bool:
+    """Accept only the testnet HTTPS API origin, never a substring or lookalike host."""
+    if not isinstance(url, str) or any(c.isspace() for c in url):
+        return False
+    try:
+        u = urlsplit(url)
+        return (u.scheme == "https" and u.hostname == "api.hyperliquid-testnet.xyz"
+                and u.port in (None, 443) and u.username is None and u.password is None
+                and u.path in ("", "/") and not u.query and not u.fragment)
+    except ValueError:
+        return False
+
+
 TAKER_BP, SLIP_BP = 4.5, 2.0
 # ccxt sends a Hyperliquid "market" order as an IOC limit 5 % from the price unless told otherwise. One sweep of a thin book there
 # could cost more than a year's edge. Measured costs run 5 to 8 bp, so 0.5 % is wide enough to fill and narrow enough to bound a bad one.
@@ -32,6 +48,27 @@ MAX_SLIPPAGE = "0.005"
 # ccxt's hyperliquid signs and sends actions of its own on first use: a "setReferrer" when markets load and a builder-fee approval before the
 # first order (which then adds a fee to every order). Neither is ours to sign. These options stop both.
 CCXT_QUIET = {"builderFee": False, "refSet": True}
+# The IOC limit price ccxt sends for a "market" order is the mid moved MAX_SLIPPAGE against us, rounded to the tick. An opening order whose
+# price would sit further than this from the decision mid is not sent: 50 bp of slippage, plus tick rounding (about 3 bp at PUMP's 0.0035).
+PRICE_BAND_BP = 100.0
+
+
+def sent_price(ex, sym: str, mid: float, side: int, slippage: str = MAX_SLIPPAGE) -> float:
+    """The limit price ccxt's hyperliquid computes for a market order sent at mid: the mid to the tick, moved by the slippage, to the tick again."""
+    px = float(ex.price_to_precision(sym, mid))
+    return float(ex.price_to_precision(sym, px * (1 + (1 if side > 0 else -1) * float(slippage))))
+
+
+def price_band_breach(mid, price, band_bp: float = PRICE_BAND_BP) -> Optional[str]:
+    """Why an order at this limit price must not go, or None. A price or mid that is not a finite positive number is a breach."""
+    try:
+        m, p = float(mid), float(price)
+    except (TypeError, ValueError):
+        return f"price band: price {price!r} or mid {mid!r} is not a number"
+    if not (math.isfinite(m) and math.isfinite(p) and m > 0 and p > 0):
+        return f"price band: price {price!r} or mid {mid!r} is not a finite positive number"
+    bp = abs(p / m - 1) * 1e4
+    return f"price band: limit {p:g} is {bp:.0f} bp from the mid {m:g}, over {band_bp:.0f} bp" if bp > band_bp + 1e-9 else None
 PLAIN_MODES = frozenset({"default", "disabled"})    # Hyperliquid's userAbstraction answers with separate perp and spot wallets
 
 
@@ -175,7 +212,7 @@ class HyperliquidTestnetVenue(Venue):
     def _require_testnet(self):
         urls = self.ex.urls.get("api", {})
         vals = urls.values() if isinstance(urls, dict) else [urls]
-        if not vals or not all(TESTNET_MARK in str(u) for u in vals):
+        if not vals or not all(is_testnet_url(u) for u in vals):
             raise RuntimeError("refusing to start: exchange is not pointed at the Hyperliquid testnet")
 
     def tradable(self):
@@ -205,6 +242,9 @@ class HyperliquidTestnetVenue(Venue):
             if amount <= 0:
                 return Fill(o.coin, False, error="quantity rounds to zero")
             price = float(self.ex.price_to_precision(sym, o.mid))
+            band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side))
+            if band:
+                return Fill(o.coin, False, error=band)
             r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
                                      {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                                # ccxt raises many types; none may stop the other orders
@@ -241,9 +281,10 @@ class Executioner:
     One sweep of the book is what bounds capacity today (apex/hl_capacity.py); slicing lets the book refill between children."""
 
     def __init__(self, venue: Venue, band: float = 0.002, min_notional: float = 10.0, max_order_frac: float = 0.5,
-                 slice_usd: Optional[float] = None, pause: Optional[Callable[[float], None]] = None):
+                 slice_usd: Optional[float] = None, pause: Optional[Callable[[float], None]] = None, gate=None):
+        """gate: an apex.live.order_gate.OrderGate, which may only remove planned orders. Should it fail, only reductions go."""
         self.venue, self.band, self.min_notional, self.max_order_frac = venue, band, min_notional, max_order_frac
-        self.slice_usd = slice_usd
+        self.slice_usd, self.gate = slice_usd, gate
         if pause is None:
             import time
             pause = time.sleep
@@ -287,6 +328,22 @@ class Executioner:
 
     def execute(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float]) -> dict:
         plan = self.plan(d, equity, pos, mids, self.venue.tradable())
+        gate = None
+        if self.gate is not None:
+            original = tuple(plan.orders)
+            try:
+                counts = ({o.cloid: len(slices(o, self.slice_usd)) for o in original}
+                          if self.slice_usd else None)
+                options = {"submission_counts": counts} if counts is not None else {}
+                allowed, blocked, gate = self.gate.check(list(original), d, equity, pos, **options)
+                # Select from the immutable original plan: no duplicates, injected orders or reordering.
+                allowed = [o for o in original if o in allowed]
+            except Exception as e:                                          # any fault in the gate: reductions only
+                allowed = [o for o in original if o.reduce_only]
+                blocked = {o.coin: f"order gate failed ({type(e).__name__}: {str(e)[:120]}), so reductions only" for o in original if not o.reduce_only}
+                gate = {"error": f"{type(e).__name__}: {str(e)[:200]}", "blocked": blocked}
+            plan.skipped.update(blocked)
+            plan.orders = allowed
         sent, fills = [], []
         for parent in plan.orders:
             kids = slices(parent, self.slice_usd)
@@ -299,5 +356,8 @@ class Executioner:
                         o = Order(o.coin, o.side, o.qty, o.reduce_only, fresh, o.cloid)
                 sent.append(o)
                 fills.append(self.venue.submit(o))
-        return {"orders": [asdict(o) for o in sent], "fills": [asdict(f) for f in fills], "skipped": plan.skipped,
-                "failed": sum(not f.ok for f in fills), "sliced": len(sent) - len(plan.orders)}
+        out = {"orders": [asdict(o) for o in sent], "fills": [asdict(f) for f in fills], "skipped": plan.skipped,
+               "failed": sum(not f.ok for f in fills), "sliced": len(sent) - len(plan.orders)}
+        if gate is not None:
+            out["gate"] = gate
+        return out

@@ -34,6 +34,16 @@ def test_limits_run_before_scoring_and_the_trade_after_it():
     assert order.index("hl_limits") < order.index("hl_books") < order.index("hl_core_exec")
 
 
+def test_orb_forward_scoring_follows_xyz_refresh(monkeypatch):
+    order = list(tick.STEPS)
+    assert order.index("hl_xyz") < order.index("xyz_orb") < order.index("hl_health")
+    calls = []
+    monkeypatch.setattr(tick, "limited", lambda code, *args: calls.append(code) or "ok")
+    assert tick.xyz_orb() == "ok"
+    assert "orb.tick(funding_fetch=hl_xyz._funding)" in calls[0]
+    assert "backfill" not in calls[0] and "replay" not in calls[0]
+
+
 def test_a_hung_score_is_killed_and_the_limits_are_not_stopped():
     started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):

@@ -277,6 +277,11 @@ def main(argv=None) -> int:
     a.add_argument("--loop", action="store_true", help="one pass now, then one every five minutes, outside minutes :05-:09")
     loop = a.parse_args(argv).loop
     os.chdir(Path(__file__).resolve().parents[2])           # the state paths are relative to the repo root
+    from .. import runtime_release
+    from ..desk import execution, risk
+    from . import order_gate, testnet_check
+    import sys
+    runtime_release.record("watch", [sys.modules[__name__], hx, se, tn, execution, risk, order_gate, testnet_check])
     try:
         while True:
             now = _now()

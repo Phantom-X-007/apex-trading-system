@@ -314,6 +314,11 @@ if __name__ == "__main__":
             return xyz_shadow.tick()
         isolated("hl_xyz", hl_xyz)
 
+        def xyz_orb():
+            from apex import xyz_orb as orb, hl_xyz as xyz_data
+            return orb.tick(funding_fetch=xyz_data._funding)
+        isolated("xyz_orb", xyz_orb)                            # forward research after xyz refresh
+
         def estate():
             from apex.fund import estate_shadow
             return estate_shadow.run() if estate_shadow.due() else "not_due"     # rules from the owner's other projects, no capital

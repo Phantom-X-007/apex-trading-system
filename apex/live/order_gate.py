@@ -1,0 +1,231 @@
+"""The pre-trade order gate: every order a cycle has planned is checked here just before it goes, and each gets PASS or BLOCK with a reason.
+
+Paper and testnet only, as the rest of the order path. The idea is taken from an outside pack (day-trader-skill's trader-risk, which runs a
+checklist on every order, and trader-broker, which shows a plain-words ticket first) and fitted to a portfolio rebalancer. The gate can only
+remove orders from a cycle. It never adds, enlarges or speeds one up, and the Risk Officer and the Executioner keep every limit they had.
+docs/HL_EDGE.md has the section on it.
+
+Reductions are never blocked, except a malformed order, as getting out must always be possible. A reduction is a reduce-only order, or a sell
+of the hedge coin that brings spot plus perp nearer zero without crossing it (the short that backs spot already bought this cycle).
+
+Any other order is blocked when:
+  format     no coin, a side that is not +1 or -1, or a quantity or price that is not a finite positive number (reductions too)
+  duplicate  a client order id already in this cycle (reductions too), or a second opening order on one coin
+  target     the coin has no approved target, or the order's side is against the target's
+  position   the position after the order would be past its target or past the coin cap (a part in a million is allowed for rounding)
+  size       its notional is over MAX_ORDER_EQUITY of equity. The hedge coin is left to the Executioner's own clip, max_order_frac
+  cycle      the cycle plans more than MAX_ORDERS_CYCLE orders. No normal cycle comes near it, so the whole cycle is reductions only
+  day count  MAX_ORDERS_DAY orders already sent this UTC day, counted in <state>/order_gate.json
+  day loss   equity is DAY_LOSS_SOFT of the runner's day-loss limit below the day's start (risk.json): no new risk until the UTC day ends.
+             The hard limit, hl_core_exec.check_halt, still flattens the book at the full figure.
+
+Missing data blocks: no day start for today, an unreadable count (the rest of that day is then reductions only), equity that is not a finite
+positive number, no spot holding for the hedge (its sells are then not counted as reductions).
+
+Tickets: one plain-words line per order, PASS or BLOCK and why, appended to <state>/tickets.log before the first order goes. The orders
+that pass are added to the day's count at the same moment. Should either write fail, the Executioner sends reductions only.
+"""
+from __future__ import annotations
+
+import json
+import math
+from datetime import date
+from pathlib import Path
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+
+GATE_FILE = "order_gate.json"
+TICKETS = "tickets.log"
+# Thresholds, set 2026-11-12 from every journal in state/hl_core_exec (docs/HL_EDGE.md has the replay). The largest seen, against each:
+MAX_ORDERS_CYCLE = 200        # 72 orders in one cycle (stack_max paper), 50 on the testnet copy
+MAX_ORDERS_DAY = 1200         # 392 orders in one UTC day (the stack_max testnet copy on 2026-11-11, its paper shadow legs counted)
+MAX_ORDER_EQUITY = 0.40       # 0.148 of equity in one order on any coin but the hedge (stack_max paper); hl_core's coin cap is 0.40
+DAY_LOSS_SOFT = 0.5           # of the runner's day-loss limit: 4 % for the stacks (limit 8 %), 1.5 % for hl_core (3 %). Worst day seen 0.9 %
+TOL = 1e-6
+
+
+def _finite_pos(x) -> bool:
+    try:
+        return math.isfinite(float(x)) and float(x) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _save(path: Path, d: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _sides(q: float) -> str:
+    return "long" if q > 0 else "short"
+
+
+class OrderGate:
+    """One cycle's gate. state: the runner's folder. now: the cycle's naive UTC time. max_coin: the Risk Officer's coin cap.
+    day_start: the equity the UTC day started at (risk.json), None when unknown. max_day: the runner's day-loss limit, as a share.
+    spot_qty: the hedge coin's spot held when the orders go, None when it could not be read. The caller sets it just before execute."""
+
+    def __init__(self, state: Path, now, max_coin: float, day_start: Optional[float], max_day: float, hedge_coin: str = "HYPE",
+                 spot_qty: Optional[float] = 0.0, label: str = "", venue: str = "",
+                 max_orders_cycle: Optional[int] = None, max_orders_day: Optional[int] = None,
+                 max_order_equity: Optional[float] = None, day_loss_soft: Optional[float] = None):
+        self.state, self.now, self.max_coin, self.day_start, self.max_day = Path(state), now, float(max_coin), day_start, float(max_day)
+        self.hedge_coin, self.spot_qty, self.label, self.venue = hedge_coin, spot_qty, label or str(state), venue
+        self.max_orders_cycle = int(MAX_ORDERS_CYCLE if max_orders_cycle is None else max_orders_cycle)      # the module's figures, read now
+        self.max_orders_day = int(MAX_ORDERS_DAY if max_orders_day is None else max_orders_day)
+        self.max_order_equity = float(MAX_ORDER_EQUITY if max_order_equity is None else max_order_equity)
+        self.day_loss_soft = float(DAY_LOSS_SOFT if day_loss_soft is None else day_loss_soft)
+        self.day = str(now.date())
+        self._count: Optional[int] = None
+        self._note = ""
+
+    # ------------------------------------------------------------------ the day's count
+    def sent_today(self) -> int:
+        """Orders sent this UTC day before this cycle. An unreadable count is taken as the cap, so the rest of the day is reductions only."""
+        if self._count is None:
+            try:
+                path = self.state / GATE_FILE
+                if not path.exists():
+                    self._count = 0
+                else:
+                    d = _load(path)
+                    stored_day, count = d["day"], d["orders"]
+                    if (type(count) is not int or count < 0 or not isinstance(stored_day, str)
+                            or date.fromisoformat(stored_day).isoformat() != stored_day or stored_day > self.day):
+                        raise ValueError("invalid counter or UTC day")
+                    self._count = count if stored_day == self.day else 0
+            except (OSError, ValueError, TypeError, AttributeError, KeyError) as e:
+                self._count = self.max_orders_day
+                self._note = f"day count unreadable ({type(e).__name__}), so the rest of {self.day} is reductions only"
+        return self._count
+
+    def record(self, sent: Iterable, submission_counts: Optional[Mapping[str, int]] = None) -> int:
+        """Adds orders to the day's count, before they go, so a crash part way overcounts rather than under. Returns the new count."""
+        n = self.sent_today() + sum(1 if submission_counts is None else submission_counts[o.cloid] for o in sent)
+        self.state.mkdir(parents=True, exist_ok=True)
+        _save(self.state / GATE_FILE, {"day": self.day, "orders": n, "at": self.now.isoformat()})
+        self._count = n
+        return n
+
+    # ------------------------------------------------------------------ the checks
+    def _reduces(self, o, pos: Mapping[str, float]) -> bool:
+        if o.reduce_only:
+            return True
+        if o.coin != self.hedge_coin or o.side != -1 or self.spot_qty is None or not math.isfinite(float(self.spot_qty)):
+            return False
+        net = float(self.spot_qty) + float(pos.get(o.coin, 0.0))
+        return net > 0 and net - o.qty >= -TOL * max(net, 1.0)
+
+    def day_loss(self, equity: float) -> Optional[float]:
+        if not _finite_pos(self.day_start) or not _finite_pos(equity):
+            return None
+        return 1.0 - float(equity) / float(self.day_start)
+
+    def check(self, orders: List, d, equity: float, pos: Mapping[str, float], *,
+              submission_counts: Optional[Mapping[str, int]] = None) -> Tuple[List, Dict[str, str], dict]:
+        """(orders that pass, {coin: why} for those blocked, a summary for the journal). Orders are taken in the plan's order, reductions first.
+        Writes every parent ticket before returning. submission_counts reserves every child before any goes;
+        absent this mapping, each parent is one submission. Size/target checks still apply to the whole parent."""
+        counts = {o.cloid: 1 if submission_counts is None else submission_counts[o.cloid] for o in orders}
+        if any(type(n) is not int or n < 1 for n in counts.values()):
+            raise ValueError("submission counts must be positive integers")
+        planned_submissions = sum(counts[o.cloid] for o in orders)
+        targets = dict(getattr(d, "targets", {}) or {})
+        cycle_id = getattr(d, "cycle_id", "")
+        eq_ok = _finite_pos(equity)
+        before = self.sent_today()
+        loss = self.day_loss(equity)
+        soft = self.day_loss_soft * self.max_day
+        whole: List[str] = []                                  # reasons that hold every opening order in the cycle
+        if not eq_ok:
+            whole.append(f"equity: {equity!r} is not a finite positive number")
+        if planned_submissions > self.max_orders_cycle:
+            whole.append(f"cycle: {planned_submissions} submissions planned, over the {self.max_orders_cycle} a cycle that no normal cycle comes near")
+        if loss is None:
+            whole.append(f"day loss: no start of day {self.day} to measure from")
+        elif loss >= soft - 1e-12:
+            whole.append(f"day loss: {loss:.2%} since the start of {self.day}, at or past {soft:.2%} ({self.day_loss_soft:.0%} of the {self.max_day:.0%} limit): "
+                         "no new risk until the UTC day ends")
+        if self._note:
+            whole.append(self._note)
+        passed, blocked, lines = [], {}, []
+        reserved = 0
+        cloids, opened = set(), set()
+        for i, o in enumerate(orders, 1):
+            why: List[str] = []
+            fmt_ok = isinstance(o.coin, str) and o.coin and o.side in (1, -1) and _finite_pos(o.qty) and _finite_pos(o.mid)
+            if not fmt_ok:
+                why.append(f"format: coin {o.coin!r}, side {o.side!r}, qty {o.qty!r}, price {o.mid!r}")
+            if o.cloid in cloids:
+                why.append(f"duplicate: client id {o.cloid} already in this cycle")
+            reduces = fmt_ok and self._reduces(o, pos)
+            if fmt_ok and not o.reduce_only:
+                cur = float(pos.get(o.coin, 0.0))
+                usd = o.qty * o.mid
+                if not reduces:
+                    why.extend(whole)
+                    if before + reserved + counts[o.cloid] > self.max_orders_day:
+                        why.append(f"day count: {before} submissions reserved on {self.day}, {reserved} passed in this cycle and "
+                                   f"{counts[o.cloid]} needed for this order, the cap is {self.max_orders_day}")
+                    if o.coin in opened:
+                        why.append(f"duplicate: a second opening order on {o.coin} in this cycle")
+                    if o.coin != self.hedge_coin and eq_ok and usd > self.max_order_equity * equity * (1 + TOL):
+                        why.append(f"size: ${usd:,.2f} is {usd / equity:.1%} of equity, over the {self.max_order_equity:.0%} an order")
+                w = targets.get(o.coin)
+                if w is None or not isinstance(w, (int, float)) or not math.isfinite(w) or w == 0:
+                    why.append(f"target: {o.coin} has no approved target to open toward")
+                elif (w > 0) != (o.side > 0):
+                    why.append(f"target: a {'buy' if o.side > 0 else 'sell'} against the target {w:+.4f}")
+                elif eq_ok:
+                    base = cur if cur * o.side >= 0 else 0.0     # a flip's close goes first, as a reduce-only order of its own
+                    after = abs(base + o.side * o.qty) * o.mid / equity
+                    if after > abs(w) * (1 + TOL) + 1e-9:
+                        why.append(f"position: {o.coin} would be {after:.4f} of equity, past its target {abs(w):.4f}")
+                    if after > self.max_coin * (1 + TOL) + 1e-9:
+                        why.append(f"position: {o.coin} would be {after:.4f} of equity, past the coin cap {self.max_coin:.2f}")
+            ok = not why
+            if ok:
+                passed.append(o)
+                reserved += counts[o.cloid]
+                if not o.reduce_only:
+                    opened.add(o.coin)
+            else:
+                blocked[o.coin] = "order gate: " + "; ".join(why)
+            cloids.add(o.cloid)
+            ticket = self._ticket(i, len(orders), o, ok, why, equity, pos, targets, reduces)
+            lines.append(ticket + (f" [{counts[o.cloid]} child submissions]" if counts[o.cloid] > 1 else ""))
+        head = (f"{self.now.isoformat()} {self.label} {cycle_id} {self.venue}: {len(orders)} order(s), equity "
+                f"{'$%s' % format(equity, ',.2f') if eq_ok else repr(equity)}, day loss {'unknown' if loss is None else f'{loss:+.2%}'} "
+                f"(new risk stops at {soft:.2%}), {before} sent today before this")
+        self.state.mkdir(parents=True, exist_ok=True)
+        with open(self.state / TICKETS, "a", encoding="utf-8") as f:
+            f.write("\n".join([head] + lines) + "\n")
+        sent = self.record(passed, counts)    # reserve all children before submission; failed writes leave reductions only
+        summary = {"checked": len(orders), "passed": len(passed), "blocked": blocked, "sent_today_before": before, "sent_today": sent,
+                   "submissions_planned": planned_submissions, "submissions_reserved": reserved,
+                   "day_loss": None if loss is None else round(loss, 5), "day_loss_soft": round(soft, 5)}
+        return passed, blocked, summary
+
+    def _ticket(self, i: int, n: int, o, ok: bool, why: List[str], equity: float, pos: Mapping[str, float], targets: dict, reduces: bool) -> str:
+        """  ORDER 3/50 PASS: SELL 54.7538 ASTER at about 0.639225, $35.00 (3.6% of equity), market IOC, adds to a short toward -0.0360"""
+        try:
+            usd = float(o.qty) * float(o.mid)
+            share = f" ({usd / equity:.1%} of equity)" if _finite_pos(equity) else ""
+            what = f"{'BUY' if o.side > 0 else 'SELL'} {float(o.qty):.6g} {o.coin} at about {float(o.mid):.6g}, ${usd:,.2f}{share}"
+        except (TypeError, ValueError):
+            what = f"{o!r}"
+        cur = pos.get(o.coin, 0.0) if isinstance(pos, Mapping) else 0.0
+        if o.reduce_only:
+            kind = f"reduce-only, cuts a {_sides(cur)}" if cur else "reduce-only"
+        elif reduces:
+            kind = "hedge: brings spot plus perp nearer flat"
+        else:
+            w = targets.get(o.coin)
+            kind = (f"{'adds to' if cur and (cur > 0) == (o.side > 0) else 'opens'} a {_sides(o.side)} toward {w:+.4f}"
+                    if isinstance(w, (int, float)) and math.isfinite(w) else "no target")
+        tail = "" if ok else " -- " + "; ".join(why)
+        return f"  ORDER {i}/{n} {'PASS' if ok else 'BLOCK'}: {what}, market IOC, {kind}{tail}"

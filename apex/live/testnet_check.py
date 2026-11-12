@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
-from ..desk.execution import CCXT_QUIET, HL_TESTNET_API, MAX_SLIPPAGE, TESTNET_MARK
+from ..desk.execution import CCXT_QUIET, HL_TESTNET_API, MAX_SLIPPAGE, is_testnet_url
 
 COIN = "BTC"
 NOTIONAL_USD = 12.0          # Hyperliquid's minimum order is $10
@@ -64,7 +64,7 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
 def require_testnet(ex) -> None:
     urls = ex.urls.get("api", {})
     vals = list(urls.values()) if isinstance(urls, dict) else [urls]
-    if not vals or not all(TESTNET_MARK in str(u) for u in vals):
+    if not vals or not all(is_testnet_url(u) for u in vals):
         raise RuntimeError("refusing: exchange is not pointed at the Hyperliquid testnet")
     if not ex.options.get("sandboxMode"):
         raise RuntimeError("refusing: ccxt sandbox mode is off, so the signature would be for mainnet")

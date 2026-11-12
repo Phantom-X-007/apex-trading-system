@@ -292,6 +292,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     from . import tape_lab
     if (tape_lab.STATE / "summary.json").exists():
         lines.append(tape_lab.status_line())
+    from . import xyz_orb
+    if xyz_orb.STATE.exists():
+        lines.append(xyz_orb.status_line())
     from . import fwd_desk
     lines.extend(fwd_desk.status_lines())
     from . import twap_lifecycle

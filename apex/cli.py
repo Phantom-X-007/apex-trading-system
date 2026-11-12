@@ -216,8 +216,14 @@ def cmd_live(cfg, args):
     gates = Path(_out(cfg, f"research_{cfg['symbol']}.json"))
     if not gates.exists():                      # fail closed: no research record, no trading (--force no longer skips this)
         sys.exit(f"refusing: {gates} is missing; run the research gates first")
-    res = json.loads(gates.read_text())
-    bad = [k for k, v in res.items() if cfg["alphas"].get(k, {}).get("enabled", True) and not v.get("go_live")]
+    try:
+        res = json.loads(gates.read_text())
+    except (OSError, ValueError) as exc:
+        sys.exit(f"refusing: unreadable research gates ({type(exc).__name__})")
+    enabled = [k for k, v in cfg.get("alphas", {}).items() if v.get("enabled", True)]
+    if not isinstance(res, dict) or not enabled:
+        sys.exit("refusing: research record or enabled alpha list is empty/invalid")
+    bad = [k for k in enabled if not isinstance(res.get(k), dict) or res[k].get("go_live") is not True]
     if bad:
         sys.exit(f"refusing: alphas failed validation gates: {bad} (disable them)")
     _live_runner(cfg, _make_broker(cfg)).run()

@@ -1,0 +1,8 @@
+# Source for the project-local .codex/config.toml; load in a fresh Codex session.
+# A medium-effort trial, not a claim of measured cost or quality improvement.
+model = "gpt-6-astra"
+model_reasoning_effort = "medium"
+model_verbosity = "low"
+model_reasoning_summary = "auto"
+hide_agent_reasoning = false
+# Sandbox, approval policy, credentials and runtime budgets remain managed by the client.

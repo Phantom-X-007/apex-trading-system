@@ -2598,3 +2598,38 @@ what remains of a 42-minute deadline and kills a late child with its tree, spari
 allowance, and its input blobs and anchors are written whole and then renamed, so a killed ledger step cannot leave a half file behind.
 Disk: about 1 GB a day in all with 137 GB free, so storage needs a decision within about three months.
 
+## 64. xyz opening-range breakout, registered forward from 2026-11-13 (2026-11-12)
+
+Source: the public day-trader-skill pack (Jakeschincariol/day-trader-skill, MIT), read as text and not run. Its trader-scanner, trader-entry,
+trader-exit and trader-timemachine skills describe an opening-range breakout on US cash equities. Hyperliquid's xyz builder dex trades US
+equity and index perps around the clock, so the 09:30 New York open is a real event there, and APEX had not tested the rule on it (the
+gold Asia-session breakout of the master plan and the Throne breakout are different rules on different markets).
+
+The rule is the pack's defaults, unchanged: a 15-minute range from the 09:30, 09:35 and 09:40 five-minute bars; entry at the close of the
+first later completed bar closing outside the range; stop at the range midpoint, target 1R, flat at 15:55 (12:55 on early closes), last
+entry 15:30; a same-bar stop and target counts as the stop. Long and short are separate cells. Universe, eligibility, cost (xyz taker fee
+and the hl_xyz slippage tiers), the NYSE calendar for 2026 and 2027 and storage are in `apex/xyz_orb.py` and docs/XYZ_ORB.md. Scored from
+2026-11-13; earlier sessions are diagnostic only. Looks at 28, 56, 112 and 182 scored sessions (2026-12-23, 2027-02-04, 2027-04-27,
+2027-08-06 with none missed) at t 3.9 with both halves positive. Reads: 2 cells x 4 looks = 8, the running total from 1,256 to 1,264.
+
+Provenance, stated plainly: the module was begun by a Claude agent that stopped at a usage limit while fetching history, and finished by
+an OpenAI Codex pass; neither record proves that no historical outcome was seen before the constants were fixed. The constants are the
+pack's published defaults, chosen before any APEX run, so nothing was tuned; any historical replay is a reality check and never evidence.
+Considered and rejected from the pack: the Congress trade tracker, SEC news and earnings readers, the Yahoo stock scanner and the Alpaca
+broker, all US cash equity outside the venues. The pack's pre-trade checklist became the order gate of section 65.
+
+## 65. Order gate, testnet tracking, recovery bundle and tape compaction tool (2026-11-12, operations; Codex pass reviewed)
+
+- `apex/live/order_gate.py`, used by every runner through the Executioner: it can only remove planned orders. Caps of 200 orders a cycle and
+  1,200 a UTC day, 40 % of equity in one order on any coin but the hedge, and new risk stopped once the day's loss reaches half the runner's
+  day-loss limit; on any fault only reductions go. Thresholds were set with headroom over the busiest real cycles (72 orders in one paper
+  cycle, 392 testnet orders on 2026-11-11, 14.8 % of equity in one order). Each order gets a plain-words line in tickets.log. Opening orders
+  whose limit would sit more than 100 bp from the mid are refused, and the testnet venue accepts only the exact testnet API origin.
+- Testnet tracking (docs/TESTNET_TRACKING.md): orders under the venue minimum after rounding are recorded as skipped, ownership checks
+  persist the fill ids already accounted so a restart cannot replay a fill twice, and the gap report handles short windows.
+- `apex/recovery.py`: a checksummed local backup bundle of code and research state (not raw tape or keys), restored and verified in a drill.
+  `apex/runtime_release.py` fingerprints the code a long-running loop started with; `apex/ops_audit.py` reports what is running.
+- `apex/compact.py`: a dry-run-by-default recompressor for closed tape days; nothing has been applied (docs/TAPE_COMPACTION.md).
+
+Nothing registered, scored or sized changes. Full suite 1,649 passed on the reviewed tree.
+

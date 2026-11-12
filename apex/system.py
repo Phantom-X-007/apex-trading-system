@@ -14,7 +14,7 @@ ORDER = [(FUNDED, "FUNDED (paper capital)"), (NO_VENUE, "PASSED, NO ALLOWED VENU
 
 
 def main() -> int:
-    print("APEX unified system. Real money: off. No mainnet venue exists in this codebase.\n")
+    print("APEX system inventory. Hyperliquid desk: paper/testnet only. Legacy MT5/CCXT adapters exist separately; this view does not verify their runtime state.\n")
     print("capital      " + ", ".join(f"{k} {v:.0%}" for k, v in allocation().items()) + "\n")
     for status, title in ORDER:
         print(title)

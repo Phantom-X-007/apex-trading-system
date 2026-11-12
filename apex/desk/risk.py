@@ -40,9 +40,16 @@ def review(targets: Dict[str, float], current: Dict[str, float], equity: float, 
     hold = lambda why: RiskDecision(False, {}, reason=why, cycle_id=cycle_id)
     if not math.isfinite(equity) or equity <= 0:
         return hold(f"bad equity {equity}")
+    if any(not math.isfinite(v) or v < 0 for v in (
+            limits.max_gross, limits.max_coin, limits.max_turnover, limits.max_data_age_h)):
+        return hold("invalid risk limits")
+    if not math.isfinite(size_scale) or size_scale < 0:
+        return hold("invalid size scale")
+    if any(not math.isfinite(w) for w in current.values()):
+        return hold("invalid current positions")
     if paused:
         return hold("operator_paused")
-    if not math.isfinite(data_age_h) or data_age_h > limits.max_data_age_h:
+    if not math.isfinite(data_age_h) or data_age_h < 0 or data_age_h > limits.max_data_age_h:
         return hold(f"stale data: {data_age_h:.1f} h old")
     notes, out = [], {}
     disabled = set(disabled_symbols)
