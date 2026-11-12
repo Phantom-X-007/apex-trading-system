@@ -102,7 +102,7 @@ def run_child(label: str, code: str, limit_s: float, own_allowance: bool = False
     budget = limit_s if own_allowance else min(limit_s, remaining())
     if budget <= 0:
         raise TimedOut(f"not started: {-remaining():.0f} s past the {DEADLINE_S // 60}-minute deadline")
-    p = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    p = subprocess.Popen([sys.executable, "-X", "faulthandler", "-c", code], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                          text=True, encoding="utf-8", errors="replace")
     try:
         out, err = p.communicate(timeout=budget)
@@ -115,7 +115,12 @@ def run_child(label: str, code: str, limit_s: float, own_allowance: bool = False
         print(f"{label} killed at {budget:.0f} s, {time.monotonic() - STARTED:.0f} s into the tick:", json.dumps(k))
         raise TimedOut(f"killed after {budget:.0f} s")
     if p.returncode:
-        raise RuntimeError(err[-800:])
+        # A native crash prints its stack first and the extension module list last, so the tail alone hid where it happened (2026-11-12 03:06)
+        keep = Path(ROOT) / "logs" / "child_errors" / f"{label}_{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.txt"
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        keep.write_text(f"exit {p.returncode}\n{err}", encoding="utf-8")
+        head = err[:600] if "Fatal Python error" in err or "Windows fatal exception" in err else err[-600:]
+        raise RuntimeError(f"exit {p.returncode}, full stderr in {keep}: {head}")
     return out.strip()[-400:]
 
 
