@@ -20,7 +20,7 @@ import pandas as pd
 import requests
 
 from .. import hl_xyz as x
-from ..desk.execution import PaperVenue
+from ..desk.execution import VENUE_SKIP, PaperVenue
 from ..desk.risk import RiskLimits
 from . import hl_core_exec as hx
 
@@ -618,7 +618,12 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     fade_due = not limits_only and base is not None and set(fade) - set(want) != held
     last = hx._load(state / "last_run.json")
     applied = last.get("extra_applied") or {}              # a runner that never saved one trades its sleeves now, not at the next schedule
-    extra_due = (not limits_only and base is not None and extras is not None and sleeves_moved(applied, want))
+    venue_min = getattr(venue, "min_order_usd", None)      # the testnet copy's minimum order value; paper venues have none, and nothing changes for them
+    floor = 0.0
+    if venue_min and not limits_only and base is not None and extras is not None and px:
+        eq_now = hx._equity(venue, spot, px)
+        floor = float(venue_min) / eq_now if eq_now > 0 else 0.0
+    extra_due = (not limits_only and base is not None and extras is not None and sleeves_moved(applied, want, floor=floor))
     if not (force or trigger or fade_due or extra_due or (not limits_only and hx.due(state, now))):
         return {"status": "watched"}
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
@@ -661,14 +666,20 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                                        "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": sum(1 for w in fade.values() if abs(w * fit.get("fade", 1.0)) > 1e-9), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
                                        "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_stopped": sorted(stopped), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if done else last.get("last_traded"),
-                                       "extra_applied": applied_extras(rec, want, applied) if done else last.get("extra_applied", {})})
+                                       "extra_applied": applied_extras(rec, want, applied, under_min=bool(venue_min)) if done else last.get("extra_applied", {})})
     return rec
 
 
-def applied_extras(rec: dict, want: Dict[str, float], before: Dict[str, float]) -> Dict[str, float]:
+UNDER_MIN = ("below venue minimum", VENUE_SKIP)    # the planner's and the venue's reasons for an order too small to send
+
+
+def applied_extras(rec: dict, want: Dict[str, float], before: Dict[str, float], under_min: bool = False) -> Dict[str, float]:
     """The sleeve weights the venue now holds: coins whose order went out, or that needed none. A coin the executioner skipped (no price,
-    under the venue minimum, not listed) keeps its earlier record, so sleeves_moved still sees it as due and it is tried again within the hour."""
-    skipped = {c for c in (rec.get("skipped") or {}) if not c.endswith(":clip")}      # a clipped order still went out
+    under the venue minimum, not listed) keeps its earlier record, so sleeves_moved still sees it as due and it is tried again within the hour.
+    under_min (the testnet copy only): a coin skipped only because its order was under the venue's minimum counts as applied, since the
+    venue cannot trade that gap. Retrying it each hour re-traded the whole book hourly (78 of 78 testnet cycles, 2026-11-09 to 11-12)."""
+    skipped = {c for c, why in (rec.get("skipped") or {}).items() if not c.endswith(":clip")       # a clipped order still went out
+               and not (under_min and isinstance(why, str) and why.startswith(UNDER_MIN))}
     out = {c: round(w, 5) for c, w in want.items() if c not in skipped}
     out.update({c: before[c] for c in skipped if c in before})
     return out
@@ -677,11 +688,15 @@ def applied_extras(rec: dict, want: Dict[str, float], before: Dict[str, float]) 
 SLEEVE_DRIFT = 0.01            # an added sleeve whose wanted weight in a coin moves this much of equity, or flips side, is traded within the hour
 
 
-def sleeves_moved(applied: Dict[str, float], want: Dict[str, float], drift: float = SLEEVE_DRIFT) -> bool:
+def sleeves_moved(applied: Dict[str, float], want: Dict[str, float], drift: float = SLEEVE_DRIFT, floor: float = 0.0) -> bool:
     """The added sleeves decide on 4-hour bars; the carry book re-trades every 20 hours. Without this their signals would reach the venue up to
-    a day late, unlike their backtests' next-bar fills."""
+    a day late, unlike their backtests' next-bar fills.
+    floor: a change smaller than this share of equity is ignored, as the venue could not trade it. The testnet copy passes its minimum order
+    over its equity ($10 of about $1,000); paper passes 0, which changes nothing."""
     for c in set(applied) | set(want):
         a, w = applied.get(c, 0.0), want.get(c, 0.0)
+        if abs(w - a) < floor:
+            continue
         if abs(w - a) >= drift or (a and w and (a > 0) != (w > 0)):
             return True
         if bool(a) != bool(w) and abs(w - a) >= hx.BAND:     # an entry or exit big enough to be an order: at 0.12 a whole coin is under drift

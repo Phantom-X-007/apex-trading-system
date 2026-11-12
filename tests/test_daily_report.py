@@ -121,3 +121,16 @@ def test_tick_window_excludes_old_failure_and_future_tick():
     put("logs/fund_tick.log", "".join(blocks))
     result = " ".join(dr.tick_health(NOW))
     assert "Last 24 ticks" in result and "0 with failure markers" in result
+
+
+def test_saved_gap_shows_same_span_and_split():
+    gap = {"runner": "stack_max", "status": "ok", "from": "2026-11-09 05:05:45", "to": "2026-11-12 06:20:00", "testnet_return": -0.0203,
+           "paper_return_modelled": -0.0114, "gap_to_paper": -0.0089, "gap_to_paper_prices": -0.0085,
+           "parts": {"testnet_prices": -0.0041, "tracking": -0.0074, "funding_testnet": 0.0046, "funding_tracking": -0.0001,
+                     "fees": -0.0008, "slippage": -0.0011, "paper_costs": -0.0016, "rest": 0.0016},
+           "execution": {"filled_orders": 105, "minimum_rejections": 162, "no_book_rejections": 59, "minimum_skips": 605}}
+    put("state/hl_core_exec/stack_max/testnet/gap.json", json.dumps(gap))
+    text = " ".join(dr.gap_lines())
+    assert "same span" in text and "testnet -2.03%" in text and "paper -1.14%" in text and "gap -0.89%" in text
+    assert "funding testnet +0.46%" in text and "paper costs -0.16%" in text and "rest +0.16%" in text
+    assert "605 skipped below minimum" in text

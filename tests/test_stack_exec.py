@@ -1,5 +1,6 @@
 """full_stack's paper runner: full size, funding charged, the weekend trade on and off at its hours, its own limits, and no way to anything but paper."""
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -708,7 +709,7 @@ def test_stack_max_extras_add_bayes_band(monkeypatch):
 # The testnet copy (apex/live/stack_testnet.py), against a stand-in exchange and info endpoint: nothing here reaches a network.
 import requests
 
-from apex.desk.execution import Order
+from apex.desk.execution import VENUE_SKIP, Order, PaperVenue
 from apex.live import stack_testnet as tn
 from apex.live import order_gate as og
 
@@ -788,6 +789,8 @@ def fake_info(ex, listed=("BTC", "ETH", "HYPE")):
             return Resp({"marginSummary": {"accountValue": "10000"}, "assetPositions": [{"position": {"coin": c, "szi": str(q)}} for c, q in ex.pos.items() if q]})
         if t == "userFillsByTime":
             return Resp(list(ex.fills))
+        if t == "spotClearinghouseState":                       # the spot wallet, apart from the stand-in's spot leg (ex.spot)
+            return Resp({"balances": [{"coin": "USDC", "total": str(getattr(ex, "spot_wallet_usdc", 0.0))}]})
         raise AssertionError(t)
     return post
 
@@ -948,7 +951,7 @@ def test_a_testnet_resize_under_the_venue_minimum_is_skipped_not_sent(tmp_path):
     v.real_coin = lambda c: True
     v.guard = lambda: (_ for _ in ()).throw(AssertionError("nothing may be sent"))
     f = v.submit(Order("AAVE", 1, 0.02, False, 300.0, "0xabc"))      # $6
-    assert f.ok and f.filled_qty == 0.0 and (tmp_path / tn.SKIPPED).exists()
+    assert not f.ok and f.filled_qty == 0.0 and f.error.startswith(VENUE_SKIP) and (tmp_path / tn.SKIPPED).exists()
 
 
 def test_a_small_partial_reduction_is_skipped_but_a_full_close_is_sent(tmp_path):
@@ -960,7 +963,8 @@ def test_a_small_partial_reduction_is_skipped_but_a_full_close_is_sent(tmp_path)
     v.real_account = lambda: (1000.0, {"AAVE": -0.05})
     sent = []
     v.guard = lambda: sent.append(1) or (_ for _ in ()).throw(RuntimeError("stop here"))
-    assert v.submit(Order("AAVE", 1, 0.02, True, 300.0, "0x1")).ok and not sent        # part of the position, $6: skipped
+    f = v.submit(Order("AAVE", 1, 0.02, True, 300.0, "0x1"))                          # part of the position, $6: skipped at submit
+    assert not f.ok and f.error.startswith(VENUE_SKIP) and not sent
     with pytest.raises(RuntimeError):
         v.submit(Order("AAVE", 1, 0.05, True, 300.0, "0x2"))                           # all of it: goes to the venue
     assert sent
@@ -1066,3 +1070,100 @@ def test_a_limit_pass_cuts_a_funding_stopped_leg(tmp_path):
     assert "ETH" in u.qty()
     r, _ = u.go(t0 + 2 * HOUR, limits_only=True, rates={"ETH": -0.0015})
     assert r["trigger"].startswith("funding stop: ETH") and "ETH" not in u.qty() and u.qty()["BTC"] > 0
+
+
+# ---- testnet tracking fixes (2026-11-12): the sleeves trigger's venue floor (F8), spot USDC at start (F9), and the journal's marks
+
+def test_the_sleeves_trigger_ignores_drift_the_venue_cannot_trade_only_when_given_a_floor():
+    applied, want = {"BTC": 0.02}, {"BTC": 0.02, "AAA": 0.005, "BBB": 0.03}
+    assert s.sleeves_moved(applied, want)                                    # AAA's entry at 0.5 % is over the band; BBB's 3 % drift too
+    assert s.sleeves_moved(applied, {"BTC": 0.02, "AAA": 0.005})
+    assert not s.sleeves_moved(applied, {"BTC": 0.02, "AAA": 0.005}, floor=10 / 980)     # $4.90 at $980 is under the venue's $10
+    assert s.sleeves_moved(applied, want, floor=10 / 980)                    # $29 is not
+    assert not s.sleeves_moved({"AAA": 0.004}, {"AAA": -0.004}, floor=10 / 980)          # a flip of $8 in all
+    for a, w in (({}, {"X": 0.004}), ({"X": 0.02}, {"X": 0.031}), ({"X": 0.01}, {"X": -0.001}), ({"X": 0.005}, {})):
+        assert s.sleeves_moved(a, w) == s.sleeves_moved(a, w, floor=0.0)     # paper's floor of 0 changes nothing
+
+
+def test_applied_extras_counts_a_venue_minimum_skip_as_applied_only_on_the_testnet():
+    rec = {"skipped": {"A": "below venue minimum 10", "B": VENUE_SKIP + " $10 (reduce-only $4.00, under the $10 minimum)",
+                       "C": "no price", "D:clip": "order clipped", "E": "order gate: day count"}}
+    want = {"A": 0.02, "B": 0.03, "C": 0.04, "D": 0.05, "E": 0.06}
+    before = {"A": 0.0, "B": 0.01, "C": 0.01, "E": 0.01}
+    paper = s.applied_extras(rec, want, before)
+    assert paper == {"A": 0.0, "B": 0.01, "C": 0.01, "D": 0.05, "E": 0.01}  # as before the change
+    assert s.applied_extras(rec, want, before, under_min=True) == {"A": 0.02, "B": 0.03, "C": 0.01, "D": 0.05, "E": 0.01}
+
+
+def test_paper_passes_no_floor_and_the_testnet_copy_passes_its_minimum_over_equity(tmp_path, monkeypatch):
+    seen = []
+    real = s.sleeves_moved
+    monkeypatch.setattr(s, "sleeves_moved", lambda a, w, drift=s.SLEEVE_DRIFT, floor=0.0: seen.append(floor) or real(a, w, drift, floor))
+    (tmp_path / "paper").mkdir()
+    u = Setup(tmp_path / "paper")
+    u.go(pd.Timestamp("2026-11-08 09:00"), extras=lambda n: ({"BTC": 0.01}, []))
+    assert seen == [0.0]
+    assert not hasattr(s.FundedPaperVenue, "min_order_usd") and not hasattr(PaperVenue, "min_order_usd")
+    seen.clear()
+    tn_run(tmp_path / "tn", FakeEx())
+    assert len(seen) == 1 and seen[0] == pytest.approx(tn.MIN_ORDER_USD / 10_000.0)
+
+
+def test_the_copy_does_not_start_while_usdc_sits_in_the_spot_wallet(tmp_path):
+    ex = FakeEx()
+    ex.spot_wallet_usdc = 300.0
+    r = tn_run(tmp_path / "a", ex)
+    assert r["status"] == "fallback_paper" and "spot wallet" in r["reason"] and "Move it to the perp wallet" in r["reason"] and not ex.sent
+    assert not (tmp_path / "a" / "stack_c" / "testnet" / tn.REFUSED).exists()        # not held: the next pass starts once it is moved
+    ex.spot_wallet_usdc = 5.0                                                         # dust under the $10 minimum is left alone
+    assert tn_run(tmp_path / "a", ex)["testnet"]["status"] == "ok"
+
+
+def test_the_spot_wallet_is_not_checked_when_the_hedge_trades_there(tmp_path, monkeypatch):
+    monkeypatch.setattr(tn, "PAPER_ON_TESTNET", frozenset())      # the real-HYPE path: the spot USDC is the hedge's cash
+    ex = FakeEx()
+    ex.spot_wallet_usdc = 5_000.0
+    assert tn_run(tmp_path, ex)["testnet"]["status"] == "ok"
+
+
+def test_each_testnet_cycle_journal_line_carries_testnet_and_mainnet_marks(tmp_path):
+    ex = FakeEx()
+    base = fake_info(ex)
+
+    def post(url, json, timeout):                                 # the clearinghouse gives each position's value at the testnet's mark
+        r = base(url, json, timeout)
+        if json["type"] == "clearinghouseState":
+            for a in r.j["assetPositions"]:
+                p = a["position"]
+                p["positionValue"] = str(abs(float(p["szi"])) * TN_MIDS[p["coin"]] * 1.01)
+        return r
+    state = tmp_path / "stack_c"
+    targets = tmp_path / "targets.json"
+    targets.write_text(json.dumps(BASE), encoding="utf-8")
+    args = {"state": state, "targets_path": targets, "extras": lambda n: ({"xyz:AAA": 0.1}, [])}
+    jpath = state / "testnet" / "journal.jsonl"
+    jpath.parent.mkdir(parents=True)
+    jpath.write_bytes(b'{"cycle": "older", "ran": "x"}\r\n')                     # the live journal's line endings are CRLF
+    r = tn.run_testnet("stack_c", args, s.run, now=SAT, env=KEYS, post=post, exchange=ex, mids_fn=lambda: MIDS,
+                       rates_fn=lambda: {c: 0.0 for c in MIDS})
+    assert r["status"] == "traded" and r["testnet"]["marks"] == "journal"
+    raw = jpath.read_bytes()
+    assert raw.startswith(b'{"cycle": "older", "ran": "x"}\r\n') and raw.endswith(b"}" + os.linesep.encode()) and raw.count(b"\n") == 2
+    last = json.loads(raw.splitlines()[-1])
+    m = last["marks"]
+    assert set(m["testnet"]) == {"BTC", "ETH"} and m["testnet"]["BTC"] == pytest.approx(120.0 * 1.01)      # real legs: the testnet mark
+    assert m["mainnet"] == {c: MIDS[c] for c in ("BTC", "ETH", "HYPE", "xyz:AAA")}                        # every held coin: the mainnet mid
+    assert last["cycle"] == r["cycle"] and last["equity"] == r["equity"]
+
+
+def test_amend_journal_touches_only_this_cycles_last_line(tmp_path):
+    p = tmp_path / "journal.jsonl"
+    p.write_bytes(b'{"cycle": "a", "ran": "1"}\n{"cycle": "b", "ran": "2", "x": 1.5e-05}\n')
+    before = p.read_bytes()
+    assert not tn.amend_journal(p, {"cycle": "a", "ran": "1"}, "marks", {})        # not the last line
+    assert not tn.amend_journal(p, {"cycle": "b", "ran": "3"}, "marks", {})        # another hour's cycle
+    assert not tn.amend_journal(p, {"status": "watched"}, "marks", {})             # no cycle ran, no line was written
+    assert p.read_bytes() == before
+    assert tn.amend_journal(p, {"cycle": "b", "ran": "2"}, "marks", {"testnet": {"A": 1.0}, "mainnet": {}})
+    assert p.read_bytes() == before[:-2] + b', "marks": {"testnet": {"A": 1.0}, "mainnet": {}}}\n'
+    assert not tn.amend_journal(p, {"cycle": "b", "ran": "2"}, "marks", {})        # once only

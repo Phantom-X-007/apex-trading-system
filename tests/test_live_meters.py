@@ -45,14 +45,15 @@ def _world(tmp_path):
 
 def test_the_gap_is_split_into_causes_that_add_up(tmp_path):
     root, closes = _world(tmp_path)
-    g = tg.gap("stack_max", root, closes)
+    g = tg.gap("stack_max", root, closes, minutes=lambda wants, url: {}, rates=lambda *a: {}, user_funding=None)   # edges from the nearest hour
     p = g["parts"]
     assert g["status"] == "ok" and g["testnet_return"] == pytest.approx(0.0008)
     assert g["paper_price_gain_modelled"] == pytest.approx(0.005)              # 2 + 3 dollars on 1,000
     assert p["testnet_prices"] == pytest.approx(-0.001)                        # 1 AAA earned 1 % there and 2 % on mainnet
     assert p["tracking"] == pytest.approx(-0.003)                              # the BBB it could not hold
     assert p["fees"] == pytest.approx(-0.000045) and p["slippage"] == pytest.approx(-0.0001001)
-    assert sum(p.values()) == pytest.approx(g["gap_to_paper_prices"]) and g["gap_to_paper_prices"] == pytest.approx(0.0008 - 0.005)
+    assert p["funding_testnet"] is None                                        # no funding source in this world: rest holds it, labelled
+    assert sum(v for v in p.values() if v is not None) == pytest.approx(g["gap_to_paper"]) and g["gap_to_paper"] == pytest.approx(0.0008 - 0.005)
     assert g["tracking_worst"]["BBB"] == pytest.approx(-0.003) and g["real_legs"] == 1
     assert "tracking -0.30%" in tg.status_line("stack_max", root) and any("testnet prices" in l for l in tg.lines(g))
 

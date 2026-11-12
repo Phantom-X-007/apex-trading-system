@@ -71,21 +71,43 @@ def verdicts(shadow: Path) -> Dict[str, str]:
 RUNNERS: Tuple[Tuple[str, str], ...] = (("paper", "hl_core"), ("stack", "full_stack"), ("stack_c", "full_stack_c"), ("stack_n", "full_stack_n"),
                                         ("stack_max", "full_stack_max"), ("stack_lab", ""), ("stack_max/testnet", ""))
 TRANSFER = 0.10              # one cycle's equity change past this is a deposit or withdrawal, not a return (the day limit is 8 %)
+STALE_H = 2.0                # a runner whose journal was last written longer ago than this shows its equity as stale
 
 
-def runner_row(journal: Path) -> Optional[dict]:
-    """An order runner's own record from its journal: the orders it sent at the prices of the hour, funding charged, at the size it really holds."""
+def _naive_utc(t) -> pd.Timestamp:
+    t = pd.Timestamp(t)
+    return t.tz_convert("UTC").tz_localize(None) if t.tzinfo is not None else t
+
+
+def _now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC").tz_localize(None)
+
+
+def runner_row(journal: Path, since: Optional[pd.Timestamp] = None, until: Optional[pd.Timestamp] = None,
+               now: Optional[pd.Timestamp] = None) -> Optional[dict]:
+    """An order runner's own record from its journal: the orders it sent at the prices of the hour, funding charged, at the size it really holds.
+    since/until cut it to a span: from its last cycle at or before since (its equity then) to its last cycle at or before until.
+    stale: the journal's last write is older than STALE_H hours, so its equity is that old (a paper runner writes only when it trades)."""
     import json
     if not Path(journal).exists():
         return None
-    eq = []
+    eq, wrote = [], None
     for line in Path(journal).read_text(encoding="utf-8").splitlines():
         try:
             j = json.loads(line)
+            if j.get("ran"):
+                t = _naive_utc(j["ran"])
+                wrote = t if wrote is None or t > wrote else wrote
             if j.get("equity") and j.get("ran"):
-                eq.append((pd.Timestamp(j["ran"]), float(j["equity"])))
+                eq.append((_naive_utc(j["ran"]), float(j["equity"])))
         except (ValueError, TypeError):
             continue
+    if since is not None:
+        since = _naive_utc(since)
+        base = [e for e in eq if e[0] <= since][-1:]
+        eq = base + [e for e in eq if e[0] > since]
+    if until is not None:
+        eq = [e for e in eq if e[0] <= _naive_utc(until)]
     if len(eq) < 2:
         return None
     level, peak, dd, moved = 1.0, 1.0, 0.0, 0
@@ -96,22 +118,51 @@ def runner_row(journal: Path) -> Optional[dict]:
         level *= b / a
         peak = max(peak, level)
         dd = max(dd, 1 - level / peak)
+    now = _naive_utc(now) if now is not None else _now()
+    age = (now - wrote).total_seconds() / 3600 if wrote is not None else None
     return {"start": eq[0][0], "last": eq[-1][0], "days": (eq[-1][0] - eq[0][0]).total_seconds() / 86400, "total": level - 1, "dd": dd,
-            "equity": eq[-1][1], "transfers": moved}
+            "equity": eq[-1][1], "transfers": moved, "last_write": wrote, "age_h": age, "stale": age is not None and age > STALE_H}
 
 
-def runner_lines(shadow: Path = SHADOW, exec_dir: Optional[Path] = None) -> List[str]:
+def same_span_lines(name: str, r: dict, exec_dir: Path, now: Optional[pd.Timestamp] = None) -> List[str]:
+    """A testnet copy against its paper runner over the identical hours. Each runner's own row starts at its own first cycle, so the two
+    rows above do not compare. The like-for-like figure is the paper book modelled over the copy's exact span (python -m apex.live.testnet_gap);
+    the paper journal's nearest cycles are shown beside it, since it writes equity only when it trades."""
+    paper = name.split("/")[0]
+    out = []
+    try:
+        from .live import testnet_gap
+        g = testnet_gap.saved(paper, exec_dir)
+        line = testnet_gap.same_span_line(g)
+    except Exception as e:                                 # a damaged report must never cost the rows above
+        g, line = {}, f"  same span: the saved testnet gap could not be read ({type(e).__name__})"
+    if line:
+        behind = (r["last"] - _naive_utc(g["to"])).total_seconds() / 3600 if g.get("to") else 0.0
+        out.append(line + (f"; computed {behind:.1f} h before the copy's last cycle" if behind > STALE_H else ""))
+    else:
+        out.append("  same span: not computed yet (python -m apex.live.testnet_gap)")
+    p = runner_row(exec_dir / paper / "journal.jsonl", since=r["start"], until=r["last"], now=now)
+    if p is not None:
+        out.append(f"  {paper} journal over its nearest cycles, {p['start']:%m-%d %H:%M} to {p['last']:%m-%d %H:%M} UTC: {p['total']:+.2%} "
+                   f"against the copy's {r['start']:%m-%d %H:%M} to {r['last']:%m-%d %H:%M}")
+    return out
+
+
+def runner_lines(shadow: Path = SHADOW, exec_dir: Optional[Path] = None, now: Optional[pd.Timestamp] = None) -> List[str]:
     """The order runners beside the scored book each one follows. They differ: the runners cut the weekend fade for the stress test and fit margin."""
     exec_dir = Path(exec_dir) if exec_dir is not None else Path(shadow).parent.parent / "hl_core_exec"
     out = []
     for name, book in RUNNERS:
-        r = runner_row(exec_dir / name / "journal.jsonl")
+        r = runner_row(exec_dir / name / "journal.jsonl", now=now)
         if r is None:
             continue
         scored = row(book, book, shadow) if book else None
         tail = f"  scored {book} {scored['total']:+.2%} over {scored['days']} days" if scored else ""
         tail += f"  ({r['transfers']} transfer left out)" if r["transfers"] else ""
+        tail += f"  equity as of {r['last_write']:%m-%d %H:%M} UTC, stale ({r['age_h']:.1f} h)" if r["stale"] else ""
         out.append(f"{name:18s} {r['days']:5.1f} {r['total']:+9.2%} {r['dd']:8.2%}  equity {r['equity']:>10,.2f}{tail}")
+        if name.endswith("/testnet"):
+            out += same_span_lines(name, r, exec_dir, now)
     if out:
         out = ["Order runners (orders at the hour's prices, funding charged, at the size really held; the testnet line is real fills on demo money)",
                f"{'Runner':18s} {'Days':>5s} {'Return':>9s} {'Max DD':>8s}"] + out

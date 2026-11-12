@@ -149,3 +149,83 @@ counts remain unavailable; tick duration is only an observed lower bound.
 Disk growth needs a previous dated report and measures the whole volume.
 Claude reviews/commits. No staging, commits, pushes, task registration, process
 control, network requests, key reads or live-account operations were performed.
+
+## Claude: tape compaction
+
+Scope: `apex/compact.py`, `apex/hl_recorder.py` (Tape.flush lock only), `apex/hl_outcomes.py` (load_trades/trade_files reader only), `tests/test_compact.py`, `tests/test_hl_recorder.py`. Nothing staged or committed. No process restarted.
+
+Findings: the recorder files rows by feed time, so reconnect replays append to closed hours. On disk, trade hours were written up to 24.9 h after closing, and no bound exists in code. The recorder now takes `<root>/.tape.lock` (OS lock, `apex.compact.writer_lock`) without waiting for closed-day appends, and keeps those rows buffered while the lock is held. The compactor holds the lock per file. Against the old recorder code, it links the original into the backup before replacing and carries over any members appended late. The outcome trade feed only writes today's wall-clock file, so its closed days are quiet.
+
+Applied (days through 2026-11-09, originals in `data/hl/_before_compact/`, none deleted): outcome trades 3 days `.jsonl` to `.jsonl.xz` (536.2 MB to 19.4 MB); tape 322 files rewritten, 146 below the 5 % threshold, 66.4 MB saved; xyz tape 212 written, 77 unchanged, 29.4 MB saved. Freeable by deleting the backup folder: **1,338,661,444 bytes**. An independent check found all 537 originals equal to their live content, with no late appends. Reader digests were identical before and after: outcomes in both load_trades modes and maker_score over all closed days; tape on every hour of 2026-11-06 and 2026-11-09 across the read_csv variants, read_tape, tape_lab, exec_meter, hl_capacity, maker_exec and ops_audit (ops_audit compared with the scratch path normalized). Gzip recompression of the tape is worth only about 3 %. Parquet with zstd would roughly halve the trades and book tape, but every tape reader would have to change.
+
+Tests: `tests/test_compact.py tests/test_hl_recorder.py tests/test_hl_recorder_live.py tests/test_hl_outcomes.py` 86 passed; full suite 1,670 passed, 111 warnings, 180.6 s (run before the apply, and code has not changed since).
+
+Owner actions: restart `apex.hl_recorder run` (PID 15420) to load the lock, and `apex.hl_outcomes record` (PID 21356). Until restarted, its 10-minute summary only reads `*.jsonl`, so maker scoring covers 2026-11-10 onward. Hourly hl_tick uses fresh code, and the ledger does not read that summary. Delete `data/hl/_before_compact` when satisfied. Not in my ownership and now stale: docs/TAPE_COMPACTION.md still says the recorder does not share the lock. `apex/daily_report.py` disk listing counts `.gz/.parquet/.jsonl` only, not `.xz`. HL_EDGE draft: scratchpad `compact_section.md`.
+
+## Claude: testnet gap measurement
+
+Scope: took over the Codex brief (scratchpad codex_gap_measure.md) after its usage limit. Edited only `apex/live/testnet_gap.py`,
+`apex/hl_scoreboard.py`, `apex/daily_report.py` (gap_lines uses the new `execution_line`), `tests/test_testnet_tracking.py` and
+`tests/test_live_meters.py` (their gap() calls pass offline fakes; the old sum assertion skips an unavailable funding line), and
+`tests/test_daily_report.py`; new `tests/test_testnet_gap.py` and `tests/test_hl_scoreboard_same_span.py`. No trading change.
+
+testnet_gap: window runs from the first testnet cycle after the opening deposit to the last; every leg is priced at those two cycle
+times (1-minute candles) and at the whole hours between; each fill is valued from its own price and time. Recorded per-cycle
+`marks` ({"testnet", "mainnet"}, taken at the cycle's `ran`) win over candles when the journal carries them (the stack_testnet
+agent is adding them). The paper side is modelled over the identical span with its costs and mainnet funding. New lines:
+funding, testnet (the account's public userFunding, from `testnet/funding.jsonl` if the runner keeps one, else read with the address
+from `--address` or state/testnet_check/log.jsonl, trusted only if the funding sizes match the fill logs, else "unavailable");
+funding, tracking; paper costs. The split adds up to the gap exactly, with rest closing it. The address is never written to gap.json.
+hl_scoreboard: every runner row is marked stale when its journal was last written more than 2 h ago (figures unchanged); the
+stack_max/testnet row gets a same-span line from gap.json plus the paper journal over its nearest cycles.
+
+Real run 2026-11-12 (7.5 min of public reads), 05:05 to 06:20 UTC, 73.2 h: testnet -1.81 %, paper modelled -1.12 %, gap -0.69 % =
+testnet prices -0.40, tracking -0.78, funding testnet +0.46 (3343/3343 rows match), funding tracking -0.01, fees -0.05,
+slippage -0.07, paper costs -0.03, rest +0.18 (was +0.71 %). The diagnosis gave -0.90 % from 05:00 to 06:00. The difference is the window:
+the 32 build orders at 05:03 come before this start (fees and slippage -0.12 here, -0.19 there), and the paper base is its 02:06 cycle.
+Testnet prices (-0.41), funding (+0.46) and tracking (-0.74 plus -0.01) agree with the diagnosis. Rest is about its 1b, testnet marks
+against last trades at the edges (+0.15); it should go once cycles record marks.
+
+Checks: `pytest tests/test_testnet_gap.py tests/test_testnet_tracking.py tests/test_hl_scoreboard_same_span.py tests/test_daily_report.py
+tests/test_live_meters.py tests/test_hl_tick.py tests/test_ledger.py tests/test_xyz_shadow.py tests/test_hl_status.py
+tests/test_hl_status_targets.py`: all pass. No full suite run. `python -m apex.hl_scoreboard` ran.
+
+Left: mid-window transfers are only noted, not cut from the price model; the paper's starting equity is its last journal cycle
+before the window; shadow funding is modelled at mainnet hourly rates while the venue accrues current rate times hours (cents, in
+rest). The daily report now flags "Runners" because paper journals are stale by design (they write only on trades). No commit,
+stage, push, process control, key or environment read, or order.
+
+## Claude: testnet tracking fixes
+
+Scope: the stack_max testnet copy's tracking against its own targets, from the read-only gap diagnosis of 2026-11-12 (findings 1, 2, 7, 8 and 9).
+Owned and edited: `apex/desk/execution.py`, `apex/live/order_gate.py`, `apex/live/stack_testnet.py`, `apex/live/stack_exec.py` (CRLF kept),
+`tests/test_stack_exec.py`, `tests/test_testnet_tracking.py` (its first test only), and the new `tests/test_testnet_min_order.py`. I did not touch
+Codex's testnet_gap/hl_scoreboard/daily_report or the other agent's compact/hl_recorder/hl_outcomes.
+
+- F2: the Executioner asks `venue.venue_order(order, pos)` before the gate (only StackTestnetVenue has it). It raises a real leg's reduce-only gap of $5 to $10 to the
+  smallest size that clears $10, never past the position. Openings under $10 stay skipped, and the Executioner refuses any answer that grows risk.
+- F3: venue skips are reported as skips: not ok, "skipped: under venue minimum ...", in `skipped`, left out of `failed`, counted as `venue_skipped`
+  (also in the journal's `gate` block), ticketed as SKIP lines and not counted as sent. A skip found only at submit is given back with `OrderGate.release`.
+- F8 (testnet only): `sleeves_moved(..., floor=min_order/equity)`. `applied_extras(..., under_min=True)` counts a coin skipped only for the minimum as
+  applied. All 11 coins that kept "sleeves" firing at 06:20 were planner min-skips.
+- F9: `open_venue` does not start (fallback_paper, not REFUSED) while the spot wallet holds more than max($10, 1 % of perp equity) of USDC. It reads this from the
+  public spotClearinghouseState, and skips the check when the hedge trades on testnet spot.
+- Marks: each testnet cycle's journal line gets `"marks": {"t", "testnet": {coin: positionValue/size}, "mainnet": {coin: mid}, "kind"}`. It is added in place
+  to the last line, only when that line's cycle and time match, and the line's bytes and line ending are kept. No new API calls.
+
+Verification:
+- Paper identity: HEAD vs working tree on all 53 recorded paper cycles (1,146 orders) gave byte-identical results, state, tickets and gate counts; 1,500 random cycles were identical too.
+  `sleeves_moved`/`applied_extras` matched in 40,000 of 40,000 cases with paper's arguments. Script: scratchpad paper_identity.py.
+- Testnet replay (81 cycles, offline): 573 of 794 stuck partial reductions would now go (60 as whole closes), 221 under $5 stay skipped, and 0 openings grew or changed.
+- Touched tests: 220 passed. Full suite `python -m pytest -q -p no:cacheprovider`: 1706 passed in 177 s, on a shared checkout with other agents' pending edits.
+- An HL_EDGE section (66) is drafted in the scratchpad (testnet_fix_section.md), not applied to docs/HL_EDGE.md.
+
+For the owner:
+- (1) Before restarting the testnet loop, check that the testnet spot wallet holds no more than $10 of USDC, or the copy will not start (it says so in testnet_status.json).
+- (2) Restart `apex.live.stack_testnet --loop` and `apex.live.fast_watch --loop` after review. Nothing was restarted.
+- (3) Funding the copy at $10,000 (F1) is the owner's call.
+- (4) The marks are added by rewriting the journal's last line in place, because hl_core_exec.cycle (not mine) writes the line. A one-line
+  `rec.update(venue.journal_extra())` there would be cleaner.
+- (5) MAX_ORDERS_DAY (1,200) was calibrated on counts that included skips. It is left as it is.
+
+No staging, commits, pushes, orders, process control, key/env reads or mainnet paths.

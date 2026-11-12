@@ -33,7 +33,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import HL_TESTNET_API, MAX_SLIPPAGE, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
+from ..desk.execution import HL_TESTNET_API, MAX_SLIPPAGE, VENUE_SKIP, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
 from . import hl_core_exec as hx
 from . import testnet_check as tc
 
@@ -47,7 +47,13 @@ OWNED = "owned.json"
 # So the HYPE hedge (spot and perp) stays on the paper shadow book, and only the crypto perp legs trade for real. Spot HYPE in the account is left alone.
 PAPER_ON_TESTNET = frozenset({hx.HEDGE_COIN})
 MIN_ORDER_USD = 10.0          # Hyperliquid's minimum order value; a smaller resize is skipped and logged, not sent to fail every hour
+# A reduce-only order whose gap is at least this share of the minimum is sent at the minimum instead, never past closing the position, so a
+# leg's stuck residual is at most half the minimum rather than all of it. It can only take exposure off. Opening orders are never rounded up.
+ROUND_UP_FROM = 0.5
 SKIPPED = "testnet_skipped.jsonl"
+# Spot USDC is not in the perp account's value, so the book would be sized without it (2026-11-09: $300 of $1,000 there, a 70 % first build).
+# With the HYPE hedge on the paper shadow the copy needs none, and it does not start while more than this share of equity (or $10) sits there.
+SPOT_USDC_MAX_SHARE = 0.01
 REFUSED = "REFUSED"
 # A testnet market with nobody on the other side (TAO, 2026-11-10: the same sell failed every hour). Its leg goes to the paper shadow for
 # a day, where it stays until closed, like a market the testnet does not list. A coin held for real is never moved.
@@ -115,9 +121,13 @@ class StackTestnetVenue(Venue):
     """Testnet perps for the markets the testnet lists, a paper shadow book for the rest. Decisions on a real leg use the testnet's own mid."""
     name = "hyperliquid-testnet"
 
+    min_order_usd = MIN_ORDER_USD                                  # stack_exec.run reads it for the sleeves trigger; paper venues have none
+    _marks: Dict[str, float] = {}
+
     def __init__(self, real: HyperliquidTestnetVenue, shadow, listed: Set[str], state: Path, fills: Path, runner_name: str,
                  address: str, post: Callable = requests.post):
         self.real, self.ex, self.shadow = real, real.ex, shadow
+        self._marks = {}
         self.listed = {c for c in listed if c not in PAPER_ON_TESTNET and market_symbol(self.ex, c) in self.ex.markets}
         self._coin = {market_symbol(self.ex, c): c for c in self.listed}
         self.state, self.fills_path, self.runner, self.address, self._post = Path(state), Path(fills), runner_name, address, post
@@ -188,7 +198,7 @@ class StackTestnetVenue(Venue):
     def real_account(self) -> Tuple[float, Dict[str, float]]:
         """Perp equity and positions, read from the testnet's clearinghouse for the main venue and, when it lists any, the builder dex."""
         self.guard()
-        eq, pos = 0.0, {}
+        eq, pos, marks = 0.0, {}, {}
         for dex in [""] + (["xyz"] if any(c.startswith("xyz:") for c in self.listed) else []):
             j = _info(self._post, {"type": "clearinghouseState", "user": self.address, **({"dex": dex} if dex else {})})
             eq += float(j["marginSummary"]["accountValue"])
@@ -197,6 +207,13 @@ class StackTestnetVenue(Venue):
                 q = float(p.get("szi") or 0.0)
                 if q:
                     pos[p["coin"]] = pos.get(p["coin"], 0.0) + q
+                    try:                                           # the testnet's mark, as its account value uses it
+                        m = abs(float(p["positionValue"]) / q)
+                        if math.isfinite(m) and m > 0:
+                            marks[p["coin"]] = m
+                    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                        pass
+        self._marks = marks
         return eq, pos
 
     def account(self):
@@ -233,6 +250,69 @@ class StackTestnetVenue(Venue):
             return True
         return abs(o.qty) >= abs(held) * (1 - 1e-6)
 
+    def journal_marks(self, held: Mapping[str, float]) -> dict:
+        """For the cycle's journal line: the testnet's marks (each position's value over its size, from the last clearinghouse read; the
+        testnet mid where that has none) and mainnet mids, for the coins held. Only prices this cycle already read; no new call."""
+        test, main = {}, {}
+        mids = getattr(self, "_m", None) or {}
+        try:
+            mainnet = self.shadow.mids()                           # kept from the cycle by the paper shadow, so no new read
+        except Exception:                                          # requests and ccxt raise many types; the marks are a record only
+            mainnet = {}
+        for c in sorted(c for c, q in held.items() if q):
+            if self.real_coin(c):
+                m = self._marks.get(c) or mids.get(c)
+                if m:
+                    test[c] = float(m)
+            if mainnet.get(c):
+                main[c] = float(mainnet[c])
+        return {"t": pd.Timestamp.now(tz="UTC").isoformat(), "testnet": test, "mainnet": main,
+                "kind": {"testnet": "mark (positionValue / size), else mid", "mainnet": "mid"}}
+
+    def _sent_usd(self, sym: str, qty: float, o: Order) -> float:
+        return float(self.ex.amount_to_precision(sym, qty)) * sent_price(self.ex, sym, o.mid, o.side)
+
+    def _skip(self, o: Order, usd: float, why: str) -> str:
+        """Logs a venue skip to testnet_skipped.jsonl and returns the reason the journal and the Fill carry."""
+        _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
+                                               "usd": round(usd, 2), "reduce_only": o.reduce_only, "why": why})
+        return f"{VENUE_SKIP} ${MIN_ORDER_USD:.0f} ({'reduce-only' if o.reduce_only else 'opening'} ${usd:.2f}, {why})"
+
+    def venue_order(self, o: Order, pos: Mapping[str, float]) -> Tuple[Optional[Order], str]:
+        """The Executioner asks this before the order gate: (the order to send, a note) or (None, why it is skipped). A real leg's order
+        under the minimum is skipped, except a reduce-only order that closes the whole position, which the venue takes. A reduce-only order
+        whose gap is at least ROUND_UP_FROM of the minimum is raised to the minimum, never past the position: it can only take risk off.
+        An opening order is never enlarged. Shadow legs have no minimum here."""
+        if not self.real_coin(o.coin):
+            return o, ""
+        sym = market_symbol(self.ex, o.coin)
+        gap = abs(o.qty) * o.mid
+        sent = self._sent_usd(sym, o.qty, o)
+        if gap >= MIN_ORDER_USD and sent >= MIN_ORDER_USD:
+            return o, ""
+        held = abs(float(pos.get(o.coin, 0.0)))
+        if o.reduce_only and held and abs(o.qty) >= held * (1 - 1e-6):
+            return o, ""                                           # a whole close, which the venue takes below its minimum
+        if o.reduce_only and held and gap >= MIN_ORDER_USD * ROUND_UP_FROM - 1e-9:
+            px = sent_price(self.ex, sym, o.mid, o.side)
+            q = MIN_ORDER_USD / px if px > 0 else float("inf")
+            for _ in range(400):                                   # the smallest size that clears the minimum after the venue's rounding
+                if q >= held * (1 - 1e-6):
+                    q = held                                       # never past closing the position
+                    break
+                a = float(self.ex.amount_to_precision(sym, q))
+                if a > abs(o.qty) and self._sent_usd(sym, a, o) >= MIN_ORDER_USD and a * o.mid >= MIN_ORDER_USD:
+                    q = a
+                    break
+                q *= 1.002
+            else:
+                return None, self._skip(o, gap, f"under the ${MIN_ORDER_USD:.0f} minimum, and no size within 2x of it clears the venue's rounding")
+            whole = " (the whole position)" if q == held else ""
+            return (Order(o.coin, o.side, q, True, o.mid, o.cloid),
+                    f"reduce-only raised from ${gap:.2f} to ${q * o.mid:.2f}{whole}, the venue's ${MIN_ORDER_USD:.0f} minimum")
+        why = f"under the ${MIN_ORDER_USD:.0f} minimum" + ("" if gap < MIN_ORDER_USD else " after rounding")
+        return None, self._skip(o, gap if gap < MIN_ORDER_USD else sent, why)
+
     def submit(self, o: Order) -> Fill:
         if not self.real_coin(o.coin):
             f = self.shadow.submit(o)
@@ -240,9 +320,7 @@ class StackTestnetVenue(Venue):
                                                              f.filled_qty, f.avg_px, None, error=f.error), "venue": "paper shadow"})
             return f
         if abs(o.qty) * o.mid < MIN_ORDER_USD and not (o.reduce_only and self._closes(o)):   # rejected by the venue unless it closes the whole position
-            _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
-                                                   "usd": round(abs(o.qty) * o.mid, 2), "why": f"under the ${MIN_ORDER_USD:.0f} minimum"})
-            return Fill(o.coin, True, 0.0, None, "")
+            return Fill(o.coin, False, 0.0, None, self._skip(o, abs(o.qty) * o.mid, f"under the ${MIN_ORDER_USD:.0f} minimum"))     # not sent, not a failure
         self.guard()                                               # outside the try: a failed check stops the cycle, and nothing is sent
         sym, t0 = market_symbol(self.ex, o.coin), int(time.time() * 1000) - 5_000
         oid, fee = None, None
@@ -254,10 +332,8 @@ class StackTestnetVenue(Venue):
             elif band:
                 f = Fill(o.coin, False, error=band)
             elif amount * sent_price(self.ex, sym, o.mid, o.side) < MIN_ORDER_USD and not (o.reduce_only and self._closes(o)):
-                _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin,
-                        "side": o.side, "qty": amount, "usd": amount * sent_price(self.ex, sym, o.mid, o.side),
-                        "why": f"under the ${MIN_ORDER_USD:.0f} minimum after rounding"})
-                return Fill(o.coin, True, 0.0, None, "")
+                return Fill(o.coin, False, 0.0, None, self._skip(o, amount * sent_price(self.ex, sym, o.mid, o.side),
+                                                                 f"under the ${MIN_ORDER_USD:.0f} minimum after rounding"))
             else:
                 price = float(self.ex.price_to_precision(sym, o.mid))
                 self.own(o.cloid)
@@ -405,8 +481,53 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post)
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
-    venue.drop_no_book(venue.real_account()[1], now)
+    perp_eq, held = venue.real_account()
+    if not isinstance(spot, RecordedSpot):                         # the hedge is on the shadow, so no spot USDC is needed and none is counted
+        usdc = spot_usdc(post, addr)
+        limit = max(MIN_ORDER_USD, SPOT_USDC_MAX_SHARE * max(perp_eq, 0.0))
+        if usdc > limit:
+            raise RuntimeError(f"${usdc:,.2f} USDC sits in the testnet spot wallet, outside the perp account's ${perp_eq:,.2f} the book is sized on. "
+                               f"Move it to the perp wallet (or out) and the copy starts at the next pass; it does not start with more than ${limit:,.2f} there")
+    venue.drop_no_book(held, now)
     return venue, spot
+
+
+def spot_usdc(post: Callable, address: str) -> float:
+    """USDC in the account's spot wallet, from the testnet's public spotClearinghouseState."""
+    j = _info(post, {"type": "spotClearinghouseState", "user": address})
+    return sum(float(b.get("total") or 0.0) for b in (j or {}).get("balances") or [] if b.get("coin") == "USDC")
+
+
+def amend_journal(path: Path, rec: dict, key: str, value) -> bool:
+    """Adds one field to the journal line this cycle just wrote, in place: the line's bytes are kept and the field goes before its last
+    brace. Only the last line, and only when its cycle and its time are this record's. False when nothing was changed."""
+    path = Path(path)
+    if not rec.get("cycle") or not rec.get("ran") or not path.exists():
+        return False
+    with open(path, "r+b") as f:
+        size = f.seek(0, 2)
+        f.seek(max(0, size - (1 << 20)))
+        tail = f.read()
+        body = tail.rstrip(b"\r\n")
+        nl = tail[len(body):] or b"\n"
+        cut = body.rfind(b"\n")
+        if cut < 0 and size > len(tail):
+            return False
+        line = body[cut + 1:]
+        try:
+            last = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return False
+        if (not isinstance(last, dict) or last.get("cycle") != rec["cycle"] or last.get("ran") != rec["ran"] or key in last
+                or not line.endswith(b"}")):
+            return False
+        new = line[:-1] + (b", " if last else b"") + json.dumps(key).encode() + b": " + json.dumps(value, default=str).encode("utf-8") + b"}"
+        f.seek(size - len(tail) + cut + 1)
+        f.write(new + nl)
+        f.truncate()
+        f.flush()
+        os.fsync(f.fileno())
+    return True
 
 
 def _status(state: Path, d: dict) -> dict:
@@ -435,6 +556,11 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         save_owned(venue, spot, state)
         _, pos = venue.account()
         st.update(real_legs=sorted(c for c in pos if venue.real_coin(c)), shadow_legs=sorted(c for c in pos if not venue.real_coin(c)))
+        try:                                                       # testnet and mainnet prices of what is held, for the gap measurement
+            if amend_journal(state / "journal.jsonl", rec, "marks", venue.journal_marks(pos)):
+                st["marks"] = "journal"
+        except Exception as e:                                     # a record only: the cycle and its snapshot stand
+            st["marks"] = f"not written: {type(e).__name__}: {str(e)[:120]}"
     except Exception as e:                                         # the next start reconciles from the fills under its own ids
         st.update(status="unsnapshotted", reason=f"could not save what the account holds: {type(e).__name__}: {str(e)[:200]}")
     _status(state, st)

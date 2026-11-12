@@ -24,6 +24,10 @@ positive number, no spot holding for the hedge (its sells are then not counted a
 
 Tickets: one plain-words line per order, PASS or BLOCK and why, appended to <state>/tickets.log before the first order goes. The orders
 that pass are added to the day's count at the same moment. Should either write fail, the Executioner sends reductions only.
+
+Venue skips: an order the venue cannot take (under its minimum order value, the testnet copy) is taken out before the gate and never
+counted as sent. The Executioner sets venue_skipped just before check, and each is ticketed as a SKIP line. One skipped by the venue
+only at submit, after the gate, is given back with release().
 """
 from __future__ import annotations
 
@@ -82,6 +86,8 @@ class OrderGate:
         self.day = str(now.date())
         self._count: Optional[int] = None
         self._note = ""
+        self.venue_skipped: Dict[str, str] = {}             # {coin: why}, orders the venue cannot take, set by the Executioner before check
+        self._reserved = 0
 
     # ------------------------------------------------------------------ the day's count
     def sent_today(self) -> int:
@@ -110,6 +116,18 @@ class OrderGate:
         _save(self.state / GATE_FILE, {"day": self.day, "orders": n, "at": self.now.isoformat()})
         self._count = n
         return n
+
+    def release(self, n: int) -> int:
+        """Takes back up to n of this cycle's reserved submissions that the venue skipped at submit (under its minimum), so they are not
+        counted as sent. Never more than this cycle reserved. Returns the new count."""
+        k = min(max(int(n), 0), self._reserved)
+        if not k:
+            return self.sent_today()
+        self._reserved -= k
+        n2 = max(self.sent_today() - k, 0)
+        _save(self.state / GATE_FILE, {"day": self.day, "orders": n2, "at": self.now.isoformat()})
+        self._count = n2
+        return n2
 
     # ------------------------------------------------------------------ the checks
     def _reduces(self, o, pos: Mapping[str, float]) -> bool:
@@ -201,10 +219,14 @@ class OrderGate:
         head = (f"{self.now.isoformat()} {self.label} {cycle_id} {self.venue}: {len(orders)} order(s), equity "
                 f"{'$%s' % format(equity, ',.2f') if eq_ok else repr(equity)}, day loss {'unknown' if loss is None else f'{loss:+.2%}'} "
                 f"(new risk stops at {soft:.2%}), {before} sent today before this")
+        skips = [f"  SKIP {c}: {why}, not sent and not counted" for c, why in sorted((self.venue_skipped or {}).items())]
+        if skips:
+            head += f", {len(skips)} skipped by the venue"
         self.state.mkdir(parents=True, exist_ok=True)
         with open(self.state / TICKETS, "a", encoding="utf-8") as f:
-            f.write("\n".join([head] + lines) + "\n")
+            f.write("\n".join([head] + lines + skips) + "\n")
         sent = self.record(passed, counts)    # reserve all children before submission; failed writes leave reductions only
+        self._reserved = reserved
         summary = {"checked": len(orders), "passed": len(passed), "blocked": blocked, "sent_today_before": before, "sent_today": sent,
                    "submissions_planned": planned_submissions, "submissions_reserved": reserved,
                    "day_loss": None if loss is None else round(loss, 5), "day_loss_soft": round(soft, 5)}

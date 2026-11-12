@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 import requests
 
-from apex.desk.execution import Order
+from apex.desk.execution import VENUE_SKIP, Order
 from apex.live import stack_testnet as tn
 from apex.live import testnet_gap as tg
 
@@ -43,7 +43,7 @@ def venue(tmp_path, held=0):
 def test_minimum_uses_rounded_quantity_and_sent_limit(tmp_path, side, qty, mid):
     v, sent = venue(tmp_path)
     f = v.submit(Order("LIT", side, qty, False, mid, "0x1"))
-    assert f.ok and f.filled_qty == 0
+    assert not f.ok and f.filled_qty == 0 and f.error.startswith(VENUE_SKIP)      # a skip, reported as one: not ok, and not a failure
     assert sent == [] and not (v.state / tn.OWNED).exists()
     skipped = tg._lines(tmp_path / tn.SKIPPED)
     assert len(skipped) == 1 and skipped[0]["usd"] < tn.MIN_ORDER_USD
@@ -91,7 +91,7 @@ def test_gap_costs_and_execution_counts_use_journal_window(tmp_path):
              {"t": end.isoformat(), "coin": "CCC", "ok": False, "error": "Order could not immediately match against any resting orders"}]
     write_lines(state / tn.FILLS, rows)
     write_lines(state / tn.SKIPPED, [{"t": start.isoformat(), "coin": "BBB", "usd": 6, "why": "under the $10 minimum"}])
-    g = tg.gap("stack_max", tmp_path, closes)
+    g = tg.gap("stack_max", tmp_path, closes, minutes=lambda wants, url: {}, rates=lambda *a: {}, user_funding=None)
     assert g["parts"]["fees"] == pytest.approx(-0.001)
     assert g["fill_notional"] == 100
     assert g["execution"]["minimum_rejections"] == 1

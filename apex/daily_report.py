@@ -90,8 +90,9 @@ def book_progress():
 def gap_lines():
     saved = read_json("state/hl_core_exec/stack_max/testnet/gap.json")
     # The saved output is sufficient; never call gap(), which fetches prices and writes state.
+    # status_line carries the same-span figures (testnet, paper over the identical hours, gap) and the split of the gap.
     short = call("live.testnet_gap", "status_line")
-    execution = [s for s in call("live.testnet_gap", "lines", saved) if s.strip().startswith("execution:")]
+    execution = [s for s in [call("live.testnet_gap", "execution_line", saved)] if s]
     return ([short] + execution) if short else call("live.testnet_gap", "lines", saved)
 
 

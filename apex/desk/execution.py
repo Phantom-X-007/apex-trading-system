@@ -91,6 +91,16 @@ class Fill:
     error: str = ""
 
 
+# An order the venue cannot take because it is under the venue's minimum order value. It is not sent and not a failure: the Executioner
+# reports it under "skipped" and counts it apart (venue_skipped), and the order gate does not count it as sent. A Fill with this error is not ok.
+VENUE_SKIP = "skipped: under venue minimum"
+
+
+def is_venue_skip(f) -> bool:
+    err = f.get("error") if isinstance(f, dict) else getattr(f, "error", "")
+    return isinstance(err, str) and err.startswith(VENUE_SKIP)
+
+
 class Venue(ABC):
     name = "venue"
 
@@ -326,8 +336,37 @@ class Executioner:
             return
         plan.orders.append(Order(c, 1 if dq > 0 else -1, q, False, px, _cloid(d.cycle_id, c, leg)))
 
+    def _venue_checked(self, plan: Plan, pos: Dict[str, float]) -> Tuple[Optional[Dict[str, str]], Dict[str, str]]:
+        """Asks a venue with a minimum order value (one with venue_order, the testnet copy) about each planned order before the gate sees it.
+        The venue may drop an order it cannot take, or raise a reduce-only order's size up to its minimum, never past closing the position.
+        Anything else it returns is ignored and the planned order kept. (None, {}) for a venue without the hook: the plan is untouched."""
+        check = getattr(self.venue, "venue_order", None)
+        if not callable(check):
+            return None, {}
+        skipped, adjusted, kept = {}, {}, []
+        for o in plan.orders:
+            try:
+                new, why = check(o, pos)
+            except Exception:                                   # a fault in the check sends the order as planned; submit checks again
+                new, why = o, ""
+            if new is None:
+                skipped[o.coin] = why if isinstance(why, str) and why.startswith(VENUE_SKIP) else VENUE_SKIP
+                continue
+            held = abs(float(pos.get(o.coin, 0.0)))
+            if new != o:
+                same = (new.coin, new.side, new.reduce_only, new.mid, new.cloid) == (o.coin, o.side, o.reduce_only, o.mid, o.cloid)
+                if (same and o.reduce_only and math.isfinite(new.qty) and o.qty < new.qty <= held * (1 + 1e-9)):
+                    adjusted[o.coin] = why
+                else:                                           # an opening order never grows; a reduction never passes the position
+                    new = o
+            kept.append(new)
+        plan.orders = kept
+        plan.skipped.update(skipped)
+        return skipped, adjusted
+
     def execute(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float]) -> dict:
         plan = self.plan(d, equity, pos, mids, self.venue.tradable())
+        venue_skipped, adjusted = self._venue_checked(plan, pos)
         gate = None
         if self.gate is not None:
             original = tuple(plan.orders)
@@ -335,6 +374,8 @@ class Executioner:
                 counts = ({o.cloid: len(slices(o, self.slice_usd)) for o in original}
                           if self.slice_usd else None)
                 options = {"submission_counts": counts} if counts is not None else {}
+                if venue_skipped and hasattr(self.gate, "venue_skipped"):
+                    self.gate.venue_skipped = dict(venue_skipped)  # ticketed as SKIP lines, never counted as sent
                 allowed, blocked, gate = self.gate.check(list(original), d, equity, pos, **options)
                 # Select from the immutable original plan: no duplicates, injected orders or reordering.
                 allowed = [o for o in original if o in allowed]
@@ -356,8 +397,21 @@ class Executioner:
                         o = Order(o.coin, o.side, o.qty, o.reduce_only, fresh, o.cloid)
                 sent.append(o)
                 fills.append(self.venue.submit(o))
+        late = [(o, f) for o, f in zip(sent, fills) if not f.ok and is_venue_skip(f)]     # skipped by the venue at submit, after the gate
+        for o, f in late:
+            plan.skipped[o.coin] = f.error
         out = {"orders": [asdict(o) for o in sent], "fills": [asdict(f) for f in fills], "skipped": plan.skipped,
-               "failed": sum(not f.ok for f in fills), "sliced": len(sent) - len(plan.orders)}
+               "failed": sum(not f.ok and not is_venue_skip(f) for f in fills), "sliced": len(sent) - len(plan.orders)}
+        if venue_skipped is not None or late:
+            out["venue_skipped"] = len(venue_skipped or {}) + len(late)
+            out["venue_adjusted"] = adjusted
+        if late and self.gate is not None and callable(getattr(self.gate, "release", None)):
+            try:
+                self.gate.release(len(late))                    # not sent, so not in the day's count
+            except Exception:                                   # an overcount is the safe side
+                pass
         if gate is not None:
+            if "venue_skipped" in out:
+                gate = {**gate, "venue_skipped": out["venue_skipped"], "venue_adjusted": adjusted}
             out["gate"] = gate
         return out
