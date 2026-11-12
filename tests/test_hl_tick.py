@@ -99,3 +99,97 @@ def test_the_heartbeat_is_off_without_a_url_and_never_raises(monkeypatch):
         raise ConnectionError("no route")
 
     assert tick.heartbeat("https://hc.example/abc", get=down) == "failed: ConnectionError"
+
+
+fspec = importlib.util.spec_from_file_location("fund_tick_for_tests", Path("scripts/fund_tick.py"))
+ft = importlib.util.module_from_spec(fspec)
+fspec.loader.exec_module(ft)
+
+SLOW = """
+import json, os, subprocess, sys, time
+DETACHED = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+g = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+k = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"] + EXTRA, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True, creationflags=DETACHED, start_new_session=os.name != "nt")
+open(PIDS, "w").write(json.dumps([os.getpid(), g.pid, k.pid]))
+time.sleep(120)
+"""
+
+
+def _slow(pids, extra):
+    return "PIDS = %r\nEXTRA = %r\n" % (str(pids), extra) + SLOW
+
+
+def _wait_for(path, s=30):
+    stop = time.monotonic() + s
+    while not path.exists() or not path.read_text():
+        assert time.monotonic() < stop
+        time.sleep(0.05)
+    import json
+    return json.loads(path.read_text())
+
+
+def _gone(pid):
+    psutil = pytest.importorskip("psutil")
+    try:
+        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+@pytest.mark.parametrize("by", ["command line", "lock"])
+def test_a_child_past_the_deadline_is_killed_with_its_tree_but_the_forecast_is_spared(tmp_path, monkeypatch, capsys, by):
+    psutil = pytest.importorskip("psutil")
+    pids = tmp_path / "pids.json"
+    monkeypatch.setattr(ft, "STARTED", time.monotonic() - (ft.DEADLINE_S - 4))         # 4 seconds left
+    monkeypatch.setattr(ft, "KRONOS_LOCK", tmp_path / "running.json")
+    extra = ["apex.fwd_desk", "kronos"] if by == "command line" else []
+    started = time.monotonic()
+    import threading
+    if by == "lock":                                                                       # the forecast is known by the pid fwd_desk wrote down
+        threading.Thread(target=lambda: (ft.KRONOS_LOCK.write_text('{"pid": %d, "started": "x"}' % _wait_for(pids)[2]))).start()
+    with pytest.raises(ft.TimedOut):
+        ft.run_child("fwd_desk", _slow(pids, extra), 45 * 60)
+    child, grandchild, forecast = _wait_for(pids)
+    try:
+        assert time.monotonic() - started < 40
+        assert _gone(child) and _gone(grandchild)
+        assert psutil.pid_exists(forecast) and not _gone(forecast)
+        assert "fwd_desk killed at" in capsys.readouterr().out
+    finally:
+        try:
+            psutil.Process(forecast).kill()
+        except psutil.Error:
+            pass
+
+
+def test_isolated_marks_a_cut_step_timed_out(capsys):
+    def cut():
+        raise ft.TimedOut("killed after 3 s")
+    ft.isolated("tape_lab", cut)
+    assert "tape_lab timed out: killed after 3 s" in capsys.readouterr().out
+
+
+def test_past_the_deadline_a_step_is_not_started_but_the_ledger_keeps_its_own_allowance(monkeypatch):
+    monkeypatch.setattr(ft, "STARTED", time.monotonic() - ft.DEADLINE_S - 60)
+    with pytest.raises(ft.TimedOut, match="not started"):
+        ft.run_child("tape_lab", "print('ran')", 20 * 60)
+    assert ft.run_child("ledger", "print('ran')", ft.LEDGER_LIMIT_S, own_allowance=True) == "ran"
+    with pytest.raises(RuntimeError, match="boom"):
+        ft.run_child("ledger", "raise ValueError('boom')", ft.LEDGER_LIMIT_S, own_allowance=True)
+
+
+def test_a_step_gets_only_what_is_left_of_the_deadline(monkeypatch):
+    monkeypatch.setattr(ft, "STARTED", time.monotonic() - (ft.DEADLINE_S - 2))
+    started = time.monotonic()
+    with pytest.raises(ft.TimedOut):
+        ft.run_child("tape_lab", "import time; time.sleep(60)", 20 * 60)
+    assert time.monotonic() - started < 30
+
+
+def test_the_pc_tick_runs_the_ledger_early_on_its_own_allowance_and_cuts_the_rest_at_the_deadline():
+    src = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
+    assert "subprocess.run(" not in src                                                    # every child goes through run_child
+    assert src.index('isolated("ledger"') < src.index('isolated("hl_outcomes"') < src.index('isolated("tape_lab"')
+    assert 'LEDGER_LIMIT_S, own_allowance=True)' in src and src.count("own_allowance=True)") == 1
+    assert ft.DEADLINE_S < 45 * 60 < ft.LOCK_STALE_S

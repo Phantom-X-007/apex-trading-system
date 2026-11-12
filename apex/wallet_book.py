@@ -27,13 +27,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import numpy as np
 import pandas as pd
 import requests
+
+from . import http_keepalive as keepalive
 
 STATE = Path("state/wallet_book")
 INFO = "https://api.hyperliquid.xyz/info"
@@ -94,7 +97,7 @@ def _state(wallet: str, tries: int = 4) -> Optional[dict]:
     for i in range(tries):
         time.sleep(PAUSE_S)
         try:
-            r = requests.post(INFO, json={"type": "clearinghouseState", "user": wallet}, timeout=30)
+            r = keepalive.post(INFO, json={"type": "clearinghouseState", "user": wallet}, timeout=30)     # one kept-alive connection for all 300
         except requests.RequestException:
             continue
         if r.status_code == 429 or r.status_code >= 500:
@@ -177,12 +180,59 @@ def lever_tilt(d: pd.DataFrame) -> pd.Series:
     return tilt.where(d.groupby("coin")["wallet"].nunique() >= MIN_HOLDERS).dropna()
 
 
-def signals(index: pd.DatetimeIndex, state: Path = STATE) -> Dict[str, pd.DataFrame]:
-    """hour x coin for each registered signal, on the tape lab's hours. An hour with no snapshot has no signal; nothing is carried forward."""
+def derived_path(cache: Path, hour: pd.Timestamp) -> Path:
+    return Path(cache) / f"{hour:%Y-%m-%d}" / f"{hour:%H}.parquet"
+
+
+def cached_hour_signals(state: Path, hour: pd.Timestamp, cache: Optional[Path]) -> pd.DataFrame:
+    """hour_signals of one snapshot, worked out once and kept beside the book: the hourly callers read every snapshot each hour, which grew
+    with the record. The kept frame is only a copy: it is used while it is newer than its snapshot and is rebuilt the same way when it is
+    missing or older, so deleting the folder changes nothing. A copy that would not read back as computed is not kept."""
+    src = snap_path(state, hour)
+    if cache is None:
+        return hour_signals(pd.read_parquet(src))
+    st = src.stat()
+    key = (str(src.resolve()), st.st_mtime_ns, st.st_size, str(Path(cache).resolve()))
+    if key in _SEEN:                                            # the desk, the learner and the books each ask in one process
+        return _SEEN[key]
+    _SEEN[key] = f = _derive(src, st, derived_path(cache, hour))
+    return f
+
+
+_SEEN: Dict[tuple, pd.DataFrame] = {}
+
+
+def _derive(src: Path, st: os.stat_result, p: Path) -> pd.DataFrame:
+    try:
+        if p.stat().st_mtime_ns >= st.st_mtime_ns:
+            return pd.read_parquet(p)
+    except (OSError, ValueError):
+        pass
+    f = hour_signals(pd.read_parquet(src))
+    if len(f):                                                  # an empty frame's column types need not survive the round trip
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp")
+            f.to_parquet(tmp)
+            try:
+                pd.testing.assert_frame_equal(pd.read_parquet(tmp), f)
+            except AssertionError:
+                tmp.unlink(missing_ok=True)
+                return f
+            tmp.replace(p)
+        except OSError:                                         # another process has it open, or the disk is full: work without the copy
+            pass
+    return f
+
+
+def signals(index: pd.DatetimeIndex, state: Path = STATE, cache: Union[Path, bool, None] = True) -> Dict[str, pd.DataFrame]:
+    """hour x coin for each registered signal, on the tape lab's hours. An hour with no snapshot has no signal; nothing is carried forward.
+    cache: True keeps each hour's derived frame under state/derived, a folder puts it there instead, False works from the snapshots alone."""
+    cache = Path(state) / "derived" if cache is True else (Path(cache) if cache else None)
     per = {}
     for h in snap_hours(state):
         if h in index:
-            per[h] = hour_signals(pd.read_parquet(snap_path(state, h)))
+            per[h] = cached_hour_signals(state, h, cache)
     if not per:
         return {}
     wide = lambda col: pd.DataFrame({h: f[col] for h, f in per.items() if col in f}).T.reindex(index)

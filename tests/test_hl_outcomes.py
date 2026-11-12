@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -327,3 +329,100 @@ def test_unique_trade_lines_leave_the_maker_score_as_it_was(tmp_path):
     pd.testing.assert_frame_equal(full.drop_duplicates("tid").reset_index(drop=True), once.drop_duplicates("tid").reset_index(drop=True))
     assert o.maker_score(full, res) == o.maker_score(once, res)
     assert o.load_trades(tmp_path / "none", unique=True).empty
+
+
+HAMMER = """
+import sys, pandas as pd
+from pathlib import Path
+from apex import hl_outcomes as o
+path, tag, n = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+for i in range(n):
+    o.append(path, pd.DataFrame({"tag": [tag] * 3, "i": [i] * 3, "k": [0, 1, 2]}))
+"""
+
+
+def test_two_processes_appending_the_same_day_file_lose_no_rows(tmp_path):
+    """The recorder and the hourly tick wrote the same day's file at once and one side's rows were lost (two reads, two replaces)."""
+    import subprocess
+    import sys
+    path, n = tmp_path / "2026-11-12.parquet", 40
+    ps = [subprocess.Popen([sys.executable, "-c", HAMMER, str(path), tag, str(n)], cwd=Path(__file__).resolve().parents[1]) for tag in ("a", "b", "c")]
+    assert [p.wait(timeout=240) for p in ps] == [0, 0, 0]
+    d = pd.read_parquet(path)
+    assert len(d) == 3 * n * 3
+    assert d.groupby("tag")["i"].nunique().to_dict() == {"a": n, "b": n, "c": n}
+
+
+def test_threads_appending_the_same_day_file_lose_no_rows(tmp_path):
+    import threading
+    path, n = tmp_path / "q.parquet", 25
+    errors = []
+
+    def go(tag):
+        try:
+            for i in range(n):
+                o.append(path, pd.DataFrame({"tag": [tag], "i": [i]}))
+        except Exception as e:                  # pragma: no cover - reported below
+            errors.append(e)
+
+    ts = [threading.Thread(target=go, args=(t,)) for t in "abcd"]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert errors == [] and len(pd.read_parquet(path)) == 4 * n
+
+
+def test_a_killed_holder_leaves_no_stale_lock(tmp_path):
+    import subprocess
+    import sys
+    import time
+    path = tmp_path / "x.parquet"
+    code = "import sys, time; from pathlib import Path; from apex import hl_outcomes as o\nwith o.locked(Path(sys.argv[1])):\n    print('held', flush=True); time.sleep(120)"
+    p = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True, cwd=Path(__file__).resolve().parents[1])
+    assert p.stdout.readline().strip() == "held"
+    with pytest.raises(TimeoutError):
+        with o.locked(path, wait=0.3):
+            pass
+    p.kill()
+    p.wait(timeout=30)
+    started = time.monotonic()
+    with o.locked(path, wait=10):
+        pass
+    assert time.monotonic() - started < 5
+
+
+def test_score_keeps_a_trade_the_other_process_entered_while_it_read_the_venue(tmp_path):
+    first = []
+    o.tick(NOW, tmp_path / "other", tmp_path / "r0", fake_fetch(first))
+    foreign = pd.read_parquet(tmp_path / "other" / "outcome_fair.parquet").assign(outcome=99)
+    state, base, wrote = tmp_path / "s", fake_fetch([]), []
+
+    def fetch(body):
+        if body["type"] == "candleSnapshot" and not wrote:          # the recorder's tick lands while this one waits on candles
+            state.mkdir(parents=True, exist_ok=True)
+            foreign.to_parquet(state / "outcome_fair.parquet")
+            wrote.append(1)
+        return base(body)
+
+    o.tick(NOW, state, tmp_path / "r", fetch)
+    t = pd.read_parquet(state / "outcome_fair.parquet")
+    assert sorted(t["outcome"]) == [7, 99]
+
+
+def test_score_reads_each_settling_price_once():
+    calls = []
+    at = o._once(lambda perp, t: calls.append(perp) or 1.0)
+    assert at("BTC", NOW) == at("BTC", NOW) == 1.0 and at("ETH", NOW) == 1.0
+    assert calls == ["BTC", "ETH"]
+
+
+def test_a_half_written_trade_line_is_skipped_and_whole_files_read_as_before(tmp_path):
+    import json
+    (tmp_path / "trades").mkdir()
+    rows = [{"outcome": 1, "px": 0.5, "sz": 1.0, "taker_buys": True, "time": i, "tid": i, "buyer": None, "seller": None} for i in range(5)]
+    whole = "".join(json.dumps(r) + "\n" for r in rows)
+    f = tmp_path / "trades" / "2026-11-12.jsonl"
+    f.write_text(whole, encoding="utf-8")
+    before = o.load_trades(tmp_path, unique=True)
+    f.write_text(whole + json.dumps(rows[0])[:17], encoding="utf-8")       # the feed is mid-write
+    pd.testing.assert_frame_equal(o.load_trades(tmp_path, unique=True), before)
+    pd.testing.assert_frame_equal(o.load_trades(tmp_path), before)

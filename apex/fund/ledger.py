@@ -104,8 +104,8 @@ def archive(dirs, folder: Path) -> Dict[str, str]:
             for name, fh in files.items():
                 b = blobs / f"{fh}.gz"
                 if not b.exists():
-                    b.write_bytes(gzip.compress((d / name).read_bytes()))
-            (blobs / f"{h}.json.gz").write_bytes(gzip.compress(manifest))
+                    write_whole(b, gzip.compress((d / name).read_bytes()))
+            write_whole(blobs / f"{h}.json.gz", gzip.compress(manifest))
         out[str(d).replace("\\", "/")] = h
     return out
 
@@ -151,6 +151,17 @@ def last_line(folder: Path, recover: bool = False) -> Optional[bytes]:
     return lines[-1] if lines else None
 
 
+def write_whole(path: Path, data: bytes) -> None:
+    """A blob or anchor appears whole or not at all: archive() skips a blob that exists, so a half-written one would stay and fail the checks
+    if the ledger step were killed mid-write."""
+    tmp = Path(str(path) + ".part")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def append(folder: Path, entry: dict) -> bytes:
     raw = lv.dumps(entry)
     with open(Path(folder) / "ledger.jsonl", "ab") as f:
@@ -186,7 +197,7 @@ def stamp(folder: Path, seq: int, h: str, send: Callable = _send) -> Dict[str, s
             token = send(url, tsa_request(digest, os.urandom(8)), {"Content-Type": "application/timestamp-query"})
             if lv.tsa_time(token, digest) is None:
                 raise ValueError("not granted for this digest")
-            (root / f"{seq:06d}.{name}.tsr").write_bytes(token)
+            write_whole(root / f"{seq:06d}.{name}.tsr", token)
             out[name] = "ok"
         except (OSError, ValueError, IndexError) as e:
             out[name] = f"failed: {type(e).__name__}"
@@ -195,7 +206,7 @@ def stamp(folder: Path, seq: int, h: str, send: Callable = _send) -> Dict[str, s
             reply = send(url + "/digest", digest, {"Accept": "application/vnd.opentimestamps.v1"})
             proof = lv.ots_proof(digest, reply)
             lv.ots_attestations(proof, digest)                 # it must parse before it is kept
-            (root / f"{seq:06d}.{name}.ots").write_bytes(proof)
+            write_whole(root / f"{seq:06d}.{name}.ots", proof)
             out[name] = "ok"
         except (OSError, ValueError, IndexError) as e:
             out[name] = f"failed: {type(e).__name__}"

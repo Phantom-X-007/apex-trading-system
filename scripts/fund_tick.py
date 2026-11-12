@@ -24,6 +24,99 @@ STATE.mkdir(parents=True, exist_ok=True)
 LOCK = STATE / "tick.lock"
 HEALTH = STATE / "health.json"
 LOCK_STALE_S = 50 * 60      # past the task's 45-minute limit: a lock younger than that may belong to a cycle still placing orders
+DEADLINE_S = 42 * 60        # the scheduler ends this process at 45 minutes but not its children, which then overlapped the next hour
+                            # (2026-11-11 12:06 UTC: learner files still being written 49.8 minutes in). Every child is gone before then.
+LEDGER_LIMIT_S = 15 * 60    # the ledger's own allowance, not cut by the deadline: it runs early, and a cut can leave a half-written input
+                            # copy or anchor file that the chain's checks then refuse (apex/fund/ledger.py archive and stamp)
+STARTED = time.monotonic()
+KRONOS_LOCK = ROOT / "state" / "kronos_fwd" / "running.json"
+KRONOS_ARGS = ("apex.fwd_desk", "kronos")      # the forecast fwd_desk starts detached (section 58) keeps running when its parent is cut
+
+
+class TimedOut(RuntimeError):
+    pass
+
+
+def remaining() -> float:
+    return DEADLINE_S - (time.monotonic() - STARTED)
+
+
+def _spared(procs) -> set:
+    """The detached forecast and whatever it started: found by the pid in its lock and by its command line."""
+    import psutil
+    try:
+        lock_pid = int(json.loads(KRONOS_LOCK.read_text(encoding="utf-8"))["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        lock_pid = None
+    keep = set()
+    for p in procs:
+        try:
+            args = p.cmdline()
+            if p.pid == lock_pid or all(a in args for a in KRONOS_ARGS):
+                keep |= {p.pid} | {c.pid for c in p.children(recursive=True)}
+        except psutil.Error:
+            continue
+    return keep
+
+
+def kill_tree(pid: int) -> dict:
+    """Ends a child and every process under it, except the detached forecast. taskkill /T or a job object would end that too: it is a
+    descendant of fwd_desk and, started without breakaway, would be in fwd_desk's job."""
+    try:
+        import psutil
+    except ImportError:                                            # without psutil only the child itself can be found
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+        return {"killed": [pid], "spared": [], "alive": [], "note": "no psutil: grandchildren not reached"}
+    try:
+        root = psutil.Process(pid)
+        try:
+            root.suspend()                                         # it can start nothing more while its tree is read
+        except psutil.Error:
+            pass
+        procs = [root] + root.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return {"killed": [], "spared": [], "alive": []}
+    keep = _spared(procs)
+    victims = [p for p in procs if p.pid not in keep]
+    if pid in keep:
+        try:
+            root.resume()
+        except psutil.Error:
+            pass
+    for p in victims:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(victims, timeout=15)
+    return {"killed": [p.pid for p in victims], "spared": sorted(keep), "alive": [p.pid for p in alive]}
+
+
+def run_child(label: str, code: str, limit_s: float, own_allowance: bool = False) -> str:
+    """code in its own process, for at most limit_s and never past the deadline unless own_allowance. Past it, the child's whole tree is
+    ended (kill_tree), the kill is logged and the step raises TimedOut."""
+    import subprocess
+    budget = limit_s if own_allowance else min(limit_s, remaining())
+    if budget <= 0:
+        raise TimedOut(f"not started: {-remaining():.0f} s past the {DEADLINE_S // 60}-minute deadline")
+    p = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                         text=True, encoding="utf-8", errors="replace")
+    try:
+        out, err = p.communicate(timeout=budget)
+    except subprocess.TimeoutExpired:
+        k = kill_tree(p.pid)
+        try:
+            p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:                          # a survivor still holds the pipes; the child itself is gone
+            pass
+        print(f"{label} killed at {budget:.0f} s, {time.monotonic() - STARTED:.0f} s into the tick:", json.dumps(k))
+        raise TimedOut(f"killed after {budget:.0f} s")
+    if p.returncode:
+        raise RuntimeError(err[-800:])
+    return out.strip()[-400:]
 
 
 def now_iso():
@@ -78,6 +171,8 @@ def build_fund():
 def isolated(label, fn):
     try:
         print(label, json.dumps(fn(), default=str)[:800])
+    except TimedOut as e:
+        print(label, "timed out:", e)
     except Exception:
         print(label, "failed")
         traceback.print_exc()
@@ -88,6 +183,7 @@ if __name__ == "__main__":
         LOG.replace(LOG.with_suffix(".log.1"))
     log = open(LOG, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = log
+    STARTED = time.monotonic()
     print(f"--- {now_iso()} fund tick")
     if not acquire_lock():
         print("another cycle is running; skipped")
@@ -198,13 +294,9 @@ if __name__ == "__main__":
 
         def ledger():
             """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.
-            Its own process with a time limit, since it calls outside time-stamp services and a hang must not stop later hours."""
-            import subprocess
-            r = subprocess.run([sys.executable, "-c", "import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))"],
-                               cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15 * 60)
-            if r.returncode:
-                raise RuntimeError(r.stderr[-800:])
-            return r.stdout.strip()[-400:]
+            Its own process with a time limit, since it calls outside time-stamp services and a hang must not stop later hours. The limit is
+            its own (LEDGER_LIMIT_S), not the tick's deadline, so a slow hour before it can never cut it mid-write."""
+            return run_child("ledger", "import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))", LEDGER_LIMIT_S, own_allowance=True)
         isolated("ledger", ledger)
 
         def hl_outcomes():
@@ -223,21 +315,13 @@ if __name__ == "__main__":
         isolated("estate", estate)                                     # after the orders, as its refresh can take minutes
 
         def tape_lab():
-            import subprocess
-            r = subprocess.run([sys.executable, "-c", "import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))"],
-                               cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20 * 60)
-            if r.returncode:
-                raise RuntimeError(r.stderr[-800:])
-            return r.stdout.strip()[-400:]                              # reads the tape and scores fixed signals: no orders, no keys
+            return run_child("tape_lab", "import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))", 20 * 60)
+                                                                       # reads the tape and scores fixed signals: no orders, no keys
         isolated("tape_lab", tape_lab)
 
         def fwd_desk():
-            import subprocess
-            r = subprocess.run([sys.executable, "-c", "import json; from apex import fwd_desk; print(json.dumps(fwd_desk.tick(), default=str))"],
-                               cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45 * 60)
-            if r.returncode:
-                raise RuntimeError(r.stderr[-800:])
-            return r.stdout.strip()[-400:]                              # records wallet positions, refits the learner, scores forward: public reads only
+            return run_child("fwd_desk", "import json; from apex import fwd_desk; print(json.dumps(fwd_desk.tick(), default=str))", 45 * 60)
+                                                                       # records wallet positions, refits the learner, scores forward: public reads only
 
         def execution_audit():
             from scripts.hl_tick import execution_audit as audit
@@ -257,7 +341,8 @@ if __name__ == "__main__":
             return alert()
         isolated("hl_health", hl_health)
         isolated("fwd_desk", fwd_desk)                                 # last: on a Kronos hour it runs past the task's 45-minute limit, and the
-                                                                       # scheduler then ends this process; the steps above must not wait behind it
+                                                                       # scheduler then ends this process; the steps above must not wait behind it.
+                                                                       # It gets what is left of DEADLINE_S, and its tree (not the forecast) is ended there
     except Exception as e:
         traceback.print_exc()
         try:

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import math
+import os
 import time
 import urllib.error
 import urllib.request
@@ -122,13 +124,74 @@ def snapshot(now: pd.Timestamp, fetch: Callable = post, root: Path = ROOT, pause
     return d
 
 
+LOCK_WAIT_S = 120.0            # a holder reads, adds to and rewrites one file, a second or two; this long means something is wrong
+
+if os.name == "nt":
+    import msvcrt
+
+    def _try_lock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def locked(path: Path, wait: float = LOCK_WAIT_S):
+    """One writer at a time for path, across processes: the 10-minute recorder and the hourly tick both read, add to and replace the same
+    files, and two at once lost one side's rows. The lock is the operating system's on the first byte of <name>.lock, held only for the
+    read, add and replace. A process that is killed holding it loses it with its handles, so no stale lock is left to clear."""
+    lock = Path(path).with_name(Path(path).name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        stop = time.monotonic() + wait
+        while True:
+            try:
+                _try_lock(fd)
+                break
+            except OSError:
+                if time.monotonic() > stop:
+                    raise TimeoutError(f"{lock} was held for over {wait:.0f} s")
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace(tmp: Path, path: Path, tries: int = 100) -> None:
+    """Windows refuses to replace a file another process has open, as a scorer reading the day's file may for a moment."""
+    for i in range(tries):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
 def append(path: Path, d: pd.DataFrame) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        d = pd.concat([pd.read_parquet(path), d], ignore_index=True)
-    tmp = path.with_suffix(".tmp")
-    d.to_parquet(tmp)
-    tmp.replace(path)
+    with locked(path):
+        if path.exists():
+            d = pd.concat([pd.read_parquet(path), d], ignore_index=True)
+        tmp = path.with_suffix(".tmp")
+        d.to_parquet(tmp)
+        _replace(tmp, path)
 
 
 def question_gaps(questions: List[dict], books: pd.DataFrame) -> pd.DataFrame:
@@ -321,12 +384,27 @@ def load_trades(root: Path = ROOT, unique: bool = False) -> pd.DataFrame:
                     x = x.strip()
                     if x:
                         lines.setdefault(x, None)
-        return pd.DataFrame(json.loads("[" + ",".join(lines) + "]") if lines else [])
+        return pd.DataFrame(_parse(list(lines)) if lines else [])
     rows = []
     for f in sorted((Path(root) / "trades").glob("*.jsonl")):
         with open(f, encoding="utf-8") as h:
-            rows += [json.loads(x) for x in h if x.strip()]
+            rows += _parse([x for x in h if x.strip()])
     return pd.DataFrame(rows)
+
+
+def _parse(lines: List[str]) -> List[dict]:
+    """The feed appends while the scorer reads, so the last line can be half written, and a feed killed mid-line leaves one behind. Such a
+    line is not a trade and is skipped; when every line is whole, which is the usual case, this is one json.loads as before."""
+    try:
+        return json.loads("[" + ",".join(lines) + "]")
+    except ValueError:
+        out = []
+        for x in lines:
+            try:
+                out.append(json.loads(x))
+            except ValueError:
+                continue
+        return out
 
 
 def load_snapshots(root: Path = ROOT) -> pd.DataFrame:
@@ -354,10 +432,10 @@ async def _stream(root: Path, seconds: float = REFRESH_S) -> int:
             m = json.loads(raw)
             if m.get("channel") != "trades":
                 continue
+            batch = "".join(json.dumps(trade_row(t)) + "\n" for t in m["data"])
             with open(out / f"{pd.Timestamp.now(tz='UTC').date()}.jsonl", "a", encoding="utf-8") as f:
-                for t in m["data"]:
-                    f.write(json.dumps(trade_row(t)) + "\n")
-                    n += 1
+                f.write(batch)                             # one write: a reader sees at most one part-written line, which load_trades skips
+            n += len(m["data"])
     return n
 
 
@@ -406,16 +484,33 @@ def score(d: pd.DataFrame, now: pd.Timestamp, state: Path = STATE, root: Path = 
     trades = pd.read_parquet(p) if p.exists() else pd.DataFrame()
     perps = sorted(d["perp"].dropna().unique()) if len(d) else []
     c = candidates(d, now, candle_variances(perps, now, fetch)) if len(perps) else pd.DataFrame()
-    trades = settle(enter(c, trades), now, candle_price(fetch)) if len(trades) or len(c) else trades
-    if len(trades):
-        tmp = p.with_suffix(".tmp")
-        trades.to_parquet(tmp)
-        tmp.replace(p)
+    price = _once(candle_price(fetch))
+    if len(trades) or len(c):
+        settle(enter(c, trades), now, price)               # the venue reads, outside the lock; the answers are kept for the pass below
+    with locked(p):                                        # the other process may have entered or settled since the read above
+        trades = pd.read_parquet(p) if p.exists() else pd.DataFrame()
+        trades = settle(enter(c, trades), now, price) if len(trades) or len(c) else trades
+        if len(trades):
+            tmp = p.with_suffix(".tmp")
+            trades.to_parquet(tmp)
+            _replace(tmp, p)
     out = {"ran": now.isoformat(timespec="seconds"), "books": int(len(d)), "outcome_fair": verdict(trades), "question_arb": question_score(root), "maker": maker_score(load_trades(root, unique=True), results(load_snapshots(root)))}
-    tmp = state / "summary.tmp"
-    tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
-    tmp.replace(state / "summary.json")
+    with locked(state / "summary.json"):
+        tmp = state / "summary.tmp"
+        tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
+        _replace(tmp, state / "summary.json")
     return out
+
+
+def _once(price_at: Callable[[str, pd.Timestamp], Optional[float]]) -> Callable[[str, pd.Timestamp], Optional[float]]:
+    """Each contract's settling price read from the venue once, so the pass under the lock costs no venue time."""
+    seen: Dict[Tuple[str, pd.Timestamp], Optional[float]] = {}
+
+    def at(perp: str, t: pd.Timestamp) -> Optional[float]:
+        if (perp, t) not in seen:
+            seen[(perp, t)] = price_at(perp, t)
+        return seen[(perp, t)]
+    return at
 
 
 def tick(now: Optional[pd.Timestamp] = None, state: Path = STATE, root: Path = ROOT, fetch: Callable = post) -> dict:
