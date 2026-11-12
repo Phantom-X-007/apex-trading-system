@@ -437,11 +437,19 @@ def popup(text: str) -> None:
     with open(ALERT_LOG, "a", encoding="utf-8") as f:
         f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
     url = os.environ.get("APEX_ALERT_URL")           # a server has no screen. Anything that takes a plain POST, such as a private ntfy topic
+    sent = False
     if url:
         import requests
         requests.post(url, data=text.encode("utf-8"), timeout=15).raise_for_status()
+        sent = True
     if sys.platform == "win32":
-        subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30)
+        # From an S4U task (the hourly tasks since 2026-11-12) there may be no screen to reach. A phone push that went out
+        # is enough; with nothing delivered this raises, nothing is saved, and the next hour tries again.
+        try:
+            subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            if not sent:
+                raise
 
 
 class MemoryWatch:

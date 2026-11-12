@@ -6,6 +6,8 @@ import importlib
 import json
 import re
 import shutil
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -80,6 +82,20 @@ def ledger_lines():
     return out
 
 
+def ledger_online(end):
+    """The newest saved online ledger check (keepalive runs one a day): its verdict, its last line and how old it is."""
+    files = sorted(p for p in Path("reports/ledger_online").glob("*.txt") if p.stem <= f"{end:%Y-%m-%d}")
+    if not files:
+        raise FileNotFoundError("no saved online check")
+    newest = files[-1]
+    text = newest.read_text(encoding="utf-8", errors="replace").splitlines()
+    verdict = text[-1].strip() if text and text[-1].strip() in ("PASS", "FAIL") else "unfinished or crashed (no PASS/FAIL line)"
+    head = next((s for s in text if s.startswith("Ledger ")), "")
+    age = (end.date() - datetime.strptime(newest.stem, "%Y-%m-%d").date()).days
+    note = "" if verdict == "PASS" and age <= 1 else "; alert: " + ("the check did not pass" if verdict != "PASS" else f"newest check is {age} days old")
+    return f"{newest.stem}: {verdict}" + (f"; {head.split(': ', 1)[-1]}" if head else "") + note
+
+
 def book_progress():
     groups = {}
     for row in call("desk_books", "summary"):
@@ -97,7 +113,7 @@ def gap_lines():
 
 
 def recorder(path, end, hourly=False):
-    files = [p for p in Path(path).rglob("*") if p.is_file() and p.suffix in (".gz", ".parquet", ".jsonl")]
+    files = [p for p in Path(path).rglob("*") if p.is_file() and p.suffix in (".gz", ".parquet", ".jsonl", ".xz")]
     if not files:
         raise FileNotFoundError("no recorder files")
     latest = max(p.stat().st_mtime for p in files)
@@ -180,6 +196,20 @@ def tickets(end):
     return f"Order gate last 24h: {passed+blocked} tickets; {passed} passed; {blocked} blocked (tickets are checks, not fills)"
 
 
+def machine_errors(end, run=None):
+    """Corrected hardware errors Windows logged (WHEA-Logger), last 24 h and 7 days. The i9-14900KF here logs internal
+    parity errors on the same cores with current microcode (0x12F, 2026-11-12): a rising count means the CPU is getting worse."""
+    if sys.platform != "win32" and run is None:
+        raise OSError("Windows event log only")
+    script = ("$e = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; "
+              "StartTime=(Get-Date).AddDays(-7)} -ErrorAction SilentlyContinue; "
+              "$e | ForEach-Object { $_.TimeCreated.ToUniversalTime().ToString('o') }")
+    run = run or (lambda: subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, timeout=60).stdout)
+    times = [stamp(s.strip()[:19]) for s in run().splitlines() if s.strip()]
+    day = sum(t >= end - timedelta(hours=24) for t in times)
+    return f"Corrected hardware errors (WHEA): {day} in the last 24h, {len(times)} in 7 days" + ("; alert: new errors today" if day else "")
+
+
 def disk(end):
     free = shutil.disk_usage(Path.cwd()).free
     previous = Path("reports") / f"daily_{end.date()-timedelta(days=1)}.md"
@@ -214,6 +244,7 @@ def build_report(day=None, now=None):
     add("Testnet", lambda: equity_line(end))
     add("Runners", runner_lines)
     add("Ledger", ledger_lines)
+    add("Ledger online check", lambda: ledger_online(end))
     add("Saved testnet gap", gap_lines)
     lines += ["", "## 2. Data recorders", ""]
     sources = {f"Tape {k}": (f"data/hl/tape/{k}", True) for k in ("bbo", "book", "ctx", "trades")}
@@ -237,6 +268,7 @@ def build_report(day=None, now=None):
     add("Forecasts", lambda: kronos(end))
     add("Gate", lambda: tickets(end))
     add("Storage", lambda: disk(end))
+    add("Machine", lambda: machine_errors(end))
     lines += ["", "## 5. Owner actions", ""]
     if issues:
         lines.append("- Inspect unavailable or unhealthy sources: " + ", ".join(dict.fromkeys(issues)) + ".")

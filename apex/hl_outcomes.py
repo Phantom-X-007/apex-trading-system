@@ -549,6 +549,9 @@ if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument("cmd", choices=["record", "tick", "trades", "status"])
     x = a.parse_args()
+    if x.cmd in ("record", "trades"):                     # one copy of each feed, whichever session started it
+        from . import singleton
+        lock = singleton.hold_or_exit("hl_outcomes_" + x.cmd)
     if x.cmd == "record":
         record()
     elif x.cmd == "trades":

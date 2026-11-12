@@ -586,11 +586,13 @@ def main(argv=None) -> int:
     a = argparse.ArgumentParser(description="The testnet copy of one stack runner (APEX_STACK_TESTNET). Testnet only; there is no mainnet option.")
     a.add_argument("--loop", action="store_true", help=f"one pass now, then one each hour at HH:{LOOP_MINUTE:02d}")
     loop = a.parse_args(argv).loop
-    from .. import runtime_release
+    from .. import runtime_release, singleton
     from ..desk import execution, risk
     from . import order_gate, stack_exec
     import sys
-    runtime_release.record("testnet", [sys.modules[__name__], hx, stack_exec, execution, risk, order_gate, tc])
+    if loop:
+        lock = singleton.hold_or_exit("stack_testnet")              # one copy, whichever session started it  # noqa: F841
+    runtime_release.record("testnet",[sys.modules[__name__], hx, stack_exec, execution, risk, order_gate, tc])
     while True:
         try:
             r = one_pass()

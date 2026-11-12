@@ -13,8 +13,17 @@ Set-Location $root
 $log = Join-Path $root "state\testnet\keepalive.log"
 New-Item -ItemType Directory -Force (Split-Path -Parent $log) | Out-Null
 
-function Running($what) {
-    $found = Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" |
+function Running($what, $lockName = $null) {
+    # A loop holds state\locks\<name>.lock while it lives (apex.singleton), which this sees from any Windows session.
+    # The command-line check below only covers loops started before they took the lock.
+    if ($lockName -and (Test-Path (Join-Path $root "apex\singleton.py"))) {
+        $before = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"                 # PowerShell 5.1 turns any stderr line into a stop
+        try { & $python -m apex.singleton held $lockName 2>$null | Out-Null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
+        if ($code -eq 0) { return $true }
+        if ($code -ne 1) { throw "Cannot read the $lockName lock (exit $code); refusing a duplicate launch" }
+    }
+    $found =Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" |
         Where-Object { $_.CommandLine -and $_.CommandLine -match ("(?<!\S)" + [regex]::Escape($what) + "(?!\S)") }
     foreach ($candidate in $found) {
         $cwd = & $python -c "import psutil,sys; p=psutil.Process(int(sys.argv[1])); print(p.cwd())" $candidate.ProcessId 2>$null
@@ -74,25 +83,36 @@ if ($lines.Count -eq 3) {
 }
 
 # Paper limits work without keys; configured testnet limits inherit the same identity as the runner.
-if (-not (Running "apex.live.fast_watch --loop")) {
+if (-not (Running "apex.live.fast_watch --loop" "fast_watch")) {
     Launch "apex.live.fast_watch --loop" "state\testnet\fast_watch.log" $haveTestnet
 }
 
 # Missed outcome trades cannot be recovered, and this feed has no scheduled task unless the owner installs one.
-if (-not (Running "apex.hl_outcomes trades")) {
+if (-not (Running "apex.hl_outcomes trades" "hl_outcomes_trades")) {
     Launch "apex.hl_outcomes trades" "logs\hl_outcome_trades.log"
 }
 
 # The 10-minute outcome book recorder: it died at the 2026-11-10 restart and stayed down until the owner asked for it here (2026-11-12).
-if (-not (Running "apex.hl_outcomes record")) {
+if (-not (Running "apex.hl_outcomes record" "hl_outcomes_record")) {
     Launch "apex.hl_outcomes record" "logs\hl_outcomes_record.log"
 }
 
 # The testnet copy starts only when the owner's three lines exist.
-if (-not (Running "apex.live.stack_testnet --loop")) {
+if (-not (Running "apex.live.stack_testnet --loop" "stack_testnet")) {
     if ($haveTestnet) {
         Launch "apex.live.stack_testnet --loop" "state\testnet\loop.log" $true
     } else {
         Note "stack_testnet not started: state\testnet\run.ps1 does not set the three variables"
     }
+}
+
+# Once a day after 01:00 UTC: the full online check of the forward ledger (Bitcoin proofs, and every price and funding
+# payment against Hyperliquid's public history; about 15 minutes of public reads, no key). The daily report reads the
+# newest file. A file that exists is never rerun the same day, finished or not, so a failing check cannot loop.
+$utc = (Get-Date).ToUniversalTime()
+$verifyDir = Join-Path $root "reports\ledger_online"
+$verifyOut = Join-Path $verifyDir ($utc.ToString("yyyy-MM-dd") + ".txt")
+if ($utc.Hour -ge 1 -and -not (Test-Path $verifyOut)) {
+    New-Item -ItemType Directory -Force $verifyDir | Out-Null
+    Launch "apex.fund.ledger_verify --online" ("reports\ledger_online\" + $utc.ToString("yyyy-MM-dd") + ".txt")
 }

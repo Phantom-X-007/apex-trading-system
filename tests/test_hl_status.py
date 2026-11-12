@@ -193,6 +193,28 @@ def test_alert_goes_to_the_webhook_when_one_is_set(tmp_path, monkeypatch):
     assert sent["data"] == b"recorder stopped" and "recorder stopped" in (tmp_path / "a.log").read_text()
 
 
+def test_a_screen_message_that_cannot_be_shown_fails_only_when_no_push_went_out(tmp_path, monkeypatch):
+    import subprocess
+    import requests
+
+    class Ok:
+        def raise_for_status(self):
+            pass
+
+    def no_screen(*a, **k):
+        raise subprocess.CalledProcessError(1, "msg.exe")
+
+    monkeypatch.setattr(hl_status, "ALERT_LOG", tmp_path / "a.log")
+    monkeypatch.setattr(hl_status.sys, "platform", "win32")
+    monkeypatch.setattr(hl_status.subprocess, "run", no_screen)
+    monkeypatch.delenv("APEX_ALERT_URL", raising=False)
+    with pytest.raises(subprocess.CalledProcessError):        # nothing reached anyone: the hour must try again
+        hl_status.popup("recorder stopped")
+    monkeypatch.setenv("APEX_ALERT_URL", "https://example.invalid/topic")
+    monkeypatch.setattr(requests, "post", lambda url, data, timeout: Ok())
+    hl_status.popup("recorder stopped")                       # the push went out: no error
+
+
 def test_nothing_on_disk_is_not_healthy(tmp_path):
     bad = " ".join(check(shadow=tmp_path / "a", exec_dir=tmp_path / "b", tape=tmp_path / "c")[1])
     assert "never run" in bad and "recorded nothing" in bad

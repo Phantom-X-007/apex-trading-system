@@ -229,3 +229,18 @@ For the owner:
 - (5) MAX_ORDERS_DAY (1,200) was calibrated on counts that included skips. It is left as it is.
 
 No staging, commits, pushes, orders, process control, key/env reads or mainnet paths.
+
+## Claude: operations pass (2026-11-12, 08:30 UTC)
+
+- `apex/singleton.py`: the four session loops (stack_testnet, fast_watch, hl_outcomes trades/record) each hold `state/locks/<name>.lock`
+  for life; a second copy exits with code 3. `keepalive.ps1` checks the lock first (visible from any Windows session), then the old
+  command-line check for loops started before this code. Running loops do not hold the lock until restarted. Once they do, keepalive
+  can run as S4U, so the loops come back after an unattended Windows Update restart (no auto-logon here; active hours 08-02 local).
+- keepalive runs `apex.fund.ledger_verify --online` once a day after 01:00 UTC into `reports/ledger_online/<day>.txt`, never twice a day.
+  `daily_report` reports its verdict ("Ledger online check") and corrected hardware errors ("Machine", WHEA-Logger), and counts `.xz`.
+- `hl_status.popup`: a screen message that cannot be shown (possible from an S4U task) no longer fails the alert when a push
+  (APEX_ALERT_URL) went out; with nothing delivered it still raises so the next hour retries.
+- `scripts/evidence_backup.py`: dry run by default; `--push` mirrors state/ (minus anything testnet, locks, *_before_compact, key-like
+  files, files over 50 MB; about 190 MB) into its own repository C:\Users\User\apex-evidence and pushes the `evidence` branch of origin.
+  Not pushed yet: waits for the owner.
+- Full suite 1,715 passed.
