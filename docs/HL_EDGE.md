@@ -2547,3 +2547,54 @@ under 5 days or on a degenerate spread. Display only: cells, verdicts and stored
 offline and goes to the hub only when the cache lacks them, and its log line is stamped when the forecast ends rather than when it starts.
 The outcome book recorder is restarted by keepalive.ps1 from today.
 
+## 62. TWAP lifecycle archive compacted (2026-11-12, operations only, nothing scored changes)
+
+Section 51's recorder appended every polled wallet's full `twapHistory` response to one `raw.jsonl` and every validated event to one `events.jsonl`. Each read parsed both whole files. After 14.9 hours they held 145.0 MB and 96.3 MB and were growing about 390 MB a day. One fwd_desk tick spent 9.9 s on lifecycle reads, and a single raw parse peaked near 590 MB of memory. Projected linearly, day 28 reaches about 6.5 GB raw and 4.4 GB events, with about 8 minutes of reads per tick and tens of GB of memory per parse. Day 182 reaches about 42 GB and 28 GB, with reads longer than the 45-minute hourly task. That would have stopped collection long before the registered looks.
+
+**New layout** (`state/twap_lifecycle/`):
+- `raw/<poll>.jsonl.gz` holds one gzip file per poll, written whole: temporary file, fsync, read back and compared, then renamed. A response is stored in full unless it is byte-identical to that wallet's last stored response. In that case a stub records the wallet, the time it was seen, the response's SHA-256 and length, and the segment that holds the full copy.
+- `events/<poll>.jsonl.gz` holds the events that poll added, written the same way.
+- `polls.jsonl` is unchanged and append-only. New poll lines also name their two segments.
+- `index.sqlite` is derived only and can be rebuilt from the segments. It holds each wallet's archived event keys (for dedup), each wallet's last stored response hash, and the terminal events since recorder start in their order of record. Each segment is indexed in one transaction after it is published. Readers take one read transaction on the index and then parse only segments not yet indexed (normally none). The writer indexes any such segment before its next poll, so a crash between publishing and indexing loses nothing and counts nothing twice.
+
+**Provenance restated.** Every response a poll received is still archived with its wallet, its seen time and its exact bytes. A stub's response is recoverable by hash, and `twap_lifecycle.expand_raw` returns every response in order. Raw responses are now made durable once per poll rather than once per wallet. If a poll dies part-way, the responses already fetched are still published, but a hard process kill can lose them, along with that poll's events, which the old code also never wrote in that case. Line ends are no longer kept: the first 73 raw lines, 37,575 events and 5 polls were written with Windows line ends. The migrated events segment holds the original bytes verbatim. Migrated raw records carry a `crlf` flag, so the original file can be rebuilt byte for byte.
+
+**Unchanged:** `twap_abort`, its availability rule (latest poll at most 2 hours old, at least one success, no failure), the parse and dedup rules, the 7 bp cost, t 3.9, days 28/56/112/182, the poll budget and pacing, and the lock. The signal predicate is applied verbatim to the indexed rows. The index only narrows rows by terminal status, event at or after recorder start, and event time. Dedup by key stays exact: every key begins with its wallet (checked on all 228,468 archived events), so a per-wallet key set is the same as the global one. Poll completion, and so `available_at`, is now timed after the raw segment is durable, a fraction of a second later than before.
+
+**Migration** (2026-11-12 10:26 local, between hourly polls, under `poll.lock`, `twap_lifecycle.migrate_legacy`). The new layout was built in a staging folder, verified, and then swapped in. The originals moved, not deleted, to `state/twap_lifecycle_before_compact/`; their SHA-256 values are unchanged (`raw` d4271c44…, `events` 1aee54f1…). Checks against the pre-change module reading those originals, on a frozen copy of the migrated store:
+- the 228,468 events are equal record for record;
+- all 673 raw lines are rebuilt byte for byte (541 full, 132 identical stubs);
+- availability and abandoned units are equal, bitwise and in order, at every 5 minutes from an hour before the recorder to 3 hours after the last poll: 232 readings, 192 nonzero, 37 coins;
+- `signal()` is equal at every hourly close, valued and unvalued (38 readings);
+- health and status are equal.
+
+Mismatches: 0. The flat archive holds 20,239 duplicate event rows from the five overlapping polls of the first hour, before the lock existed. They are kept and counted exactly as before. None has a poll completion time and none is terminal after start, so none can enter the signal.
+
+**Measured:**
+
+| | before | after |
+|---|---|---|
+| raw | 145.0 MB | 8.9 MB |
+| events | 96.3 MB | 7.7 MB |
+| index | none | 3.7 MB |
+| lifecycle reads per tick | 9.9 s | 0.035 s |
+| one available/abandoned/health/status pass | 1.5–2.3 s per call | ≤ 0.04 s |
+
+Projected at today's rates, the archive grows about 33 MB a day (gzip 12–16x, plus the index), about 0.9 GB by day 28 and about 6 GB by day 182. Disk still grows with the archive, but tick reads no longer do. A synthetic day-182 store (4,368 polls, 8,736 segments, 1.1 M indexed terminal rows) measured 0.29–0.37 s of reads per tick.
+
+**Robustness:** unpublished `*.tmp` files are ignored. Readers reject a damaged segment, an index naming a missing segment, or an unmigrated flat archive as corrupt, which makes twap_abort unavailable instead of flat. A complete malformed line in `polls.jsonl` still blocks collection, and an unterminated tail is still backed up to `quarantine/` before it is cut. Regression tests cover each of these: signal identity, dedup and stubs, a crash while publishing, a crash before indexing, a poll that lands while a reader is mid-read, index rebuild, the lock during migration, a failed migration check that leaves the flat store in use, and memoised `polls.jsonl` reads that see appended data.
+
+**Machine note:** during this work, valid files failed to parse three times, at random places, and parsed cleanly every time they were re-read. This is consistent with the suspected CPU fault. Each failure raised rather than being accepted, and the migration was verified again afterwards. The old code read about 700 MB per tick, so it was more exposed to such faults than the new code.
+
+## 63. The hourly tick: kept-alive reads, locked outcome files, a deadline (2026-11-12, operations only, nothing scored changes)
+
+A profile of 48 hours of ticks found a normal fund tick takes about 15 minutes (about 31 when the shadow books are due), almost all of it
+waiting on paced reads. Public reads now reuse one connection per thread (apex/http_keepalive.py: same request, no cookies, a stale socket
+re-sent once, a timeout never re-sent), proven equal on the same answers; the order path is untouched. The wallet book's hourly signals are
+derived once per snapshot and kept, proven equal to the full recompute on the real record. The outcome recorder and the hourly tick rewrote
+the same day files without a lock: three writers at once corrupted a day file in a test of the old code, so every shared write in
+hl_outcomes now holds an OS byte-range lock, and the processes were restarted on it at 02:20 UTC. fund_tick now gives its subprocess steps
+what remains of a 42-minute deadline and kills a late child with its tree, sparing the detached Kronos forecast; the ledger keeps its own
+allowance, and its input blobs and anchors are written whole and then renamed, so a killed ledger step cannot leave a half file behind.
+Disk: about 1 GB a day in all with 137 GB free, so storage needs a decision within about three months.
+
