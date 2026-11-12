@@ -17,7 +17,8 @@ it does not prove every future venue/network/hardware event or a trading edge.
 | Checkout-specific process recognition | Implemented | Keepalive now checks candidate working directories and refuses duplicate launch when identity cannot be established. Audit also binds PIDs and proof paths to this checkout. |
 | Server service parity | Configuration passed | Compose now includes recorder, hourly tick, five-minute watch and both outcome feeds. Tick owns hourly testnet work; a duplicate testnet loop is not added. `docker compose ... config --quiet` passed. |
 | Container image/runtime proof | Blocked: engine stopped | Docker returned missing `dockerDesktopLinuxEngine` pipe. No image build, container start, stop or deployment occurred. Do not mark reboot/container recovery proven from YAML tests. |
-| Active runner release proof | Pending scoped restart | Existing testnet/watch processes predate the implementation and have no startup records. Preserve positions. Restart between passes under the shared lock, then verify one process each, release proof, heartbeat and account reconciliation. Specific approval remains required by AGENTS.md. |
+| Active runner release proof | Passed scoped activation | Approved guarded restart at 2026-11-12 05:55 UTC: verified old PIDs, critical code against the final bundle and shared lock before stopping. New testnet PID27708 and watch PID13464 have matching required source records and no source drift. One instance each. |
+| Testnet watch coverage after activation | Observed passing | Both new processes have the selected stack identity (presence checked without printing secrets). Watch heartbeat explicitly contains `stack_max/testnet`. New cycle at05:55:37 UTC checked/passed16 orders, reserved16 submissions, blocked none, and reported zero failed orders. Existing positions/limits were not reset by the restart. |
 | Off-machine recovery | Pending destination | Local bundle is prepared, but no authorized bucket/drive/path was supplied. Never call a same-disk ZIP off-machine protection. No upload occurred. Exclusion rules are filename-based, not a secret-content scanner; review/encrypt before export. |
 | Regression evidence | JUnit artifact | Latest full run is written to `reports/control_suite.xml`; record the latest counts in the handoff. Adversarial cases were first reproduced failing, then passed after root fixes. |
 | Market-data and ledger health | Observed, time-bounded | `reports/ops_latest.json` and offline ledger verification. Not full historical correctness, independent online price validation, or proof of expected returns. |
@@ -51,6 +52,14 @@ The evidence XML files are `reports/control_suite.xml` and
 `reports/control_adversarial.xml`. Windows junction escapes, timestamp-preserving
 source rewrites, empty/malformed release records and owned-fill replay races were
 all reproduced failing before their repairs.
+
+Final expanded recovery drill: `reports/recovery_controls_final_20261112.zip`
+contains **1,799 files / 26,712,589 uncompressed bytes**. Restored to
+`reports/recovery_controls_final_drill`; the restored 95-entry ledger passed its
+offline verifier. Newest captured hash:
+`2d3d7407caf10a8b56b174787a045db5605bc3c5c779d1069ff85fdafb86fd95`.
+This captures the named snapshot; later documentation/activation evidence is
+kept separately and does not rewrite that archive.
 
 ## Commands
 

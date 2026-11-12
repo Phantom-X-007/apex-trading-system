@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CHILD_ERRORS = ROOT / "logs" / "child_errors"          # a failed step's whole stderr; tests point it elsewhere
 os.chdir(ROOT)
 sys.path.insert(0, str(ROOT))
 LOGS = ROOT / "logs"
@@ -116,7 +117,7 @@ def run_child(label: str, code: str, limit_s: float, own_allowance: bool = False
         raise TimedOut(f"killed after {budget:.0f} s")
     if p.returncode:
         # A native crash prints its stack first and the extension module list last, so the tail alone hid where it happened (2026-11-12 03:06)
-        keep = Path(ROOT) / "logs" / "child_errors" / f"{label}_{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.txt"
+        keep = Path(CHILD_ERRORS) / f"{label}_{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.txt"
         keep.parent.mkdir(parents=True, exist_ok=True)
         keep.write_text(f"exit {p.returncode}\n{err}", encoding="utf-8")
         head = err[:600] if "Fatal Python error" in err or "Windows fatal exception" in err else err[-600:]

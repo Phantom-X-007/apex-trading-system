@@ -103,11 +103,49 @@ Latest full suite: **1,649 passed / 111 dependency warnings / 169.19s**.
 Latest consolidated adversarial run: **71 passed / 3.75s**, counts overlap.
 Persistent XML evidence: reports/control_suite.xml, reports/control_adversarial.xml.
 Acceptance and remaining operational blocks are in docs/CONTROL_ACCEPTANCE.md.
-Scoped restarts of testnet PID17668 and watch PID38788 still require approval;
-new releases cannot be claimed loaded while old processes remain running.
+Scoped restarts were subsequently approved through the escalation request.
+At05:55 UTC a guard verified both old PID identities and critical source hashes
+against the final backup, acquired the shared lock, stopped only those loops,
+and ran the reviewed keepalive script. New PIDs: testnet27708, watch13464.
+Both have matching startup records and no changed required modules. The watch
+now includes stack_max/testnet and both processes have its identity (only presence
+booleans were read). First new cycle05:55:37 UTC:16 checked/passed/submissions
+reserved, no blocks, zero failed orders. No positions or risk limits were reset.
+
+Final expanded backup:1,799 files /26,712,589 bytes, at
+reports/recovery_controls_final_20261112.zip. Restored into
+reports/recovery_controls_final_drill; offline ledger verifier passed95 entries.
+Docker Desktop startup was subsequently approved to permit isolated image tests;
+no live Compose deployment is authorized by that startup approval.
 
 Load a fresh Codex session to verify the effective project model settings. Source code is not committed or deployed. Do not restart active runners or apply compaction without checking operational authorization. Compactor apply requires quiescent closed days because the recorder does not share its lock. ORB journal currently assumes a single scheduler writer; do not run both tick entry points against one state directory concurrently. Hardcoded exchange calendar covers only 2026–2027. No model-cost benchmark or claimed trading-performance improvement was measured.
 
 ## Authorization and runtime limits
 
 Local inspection, workflow edits, isolated tests and continuation of authorized development are requested. This handoff grants no deployment, process restart, mainnet trading, funds movement or change to registered research thresholds. Existing running collectors and state files have not been altered by Codex. No paid model benchmark was run; token savings and client activation are unverified.
+
+## Codex: daily report
+
+Scope: created only `apex/daily_report.py`, `tests/test_daily_report.py`, and
+`docs/DAILY_REPORT.md`; this heading is the only Codex edit to this existing file.
+Existing concurrent edits, including CONTROL_ACCEPTANCE.md, were preserved.
+The local-only CLI writes/prints `reports/daily_<day>.md`, reuses runner and
+ledger summaries and read-only status functions, reports checkpoint progress,
+and summarizes recorder gaps, tick failures, child errors, forecasts, tickets
+and disk. Saved testnet-gap output is read; its network calculation is not run.
+
+Verification: `python -m pytest -q tests/test_daily_report.py`: **10 passed in
+0.77s**. An intermediate attempt failed at fixture setup with Windows temp-root
+PermissionError; the identical command passed on retry. Real
+`python -m apex.daily_report` succeeded and wrote `reports/daily_2026-11-12.md`.
+Observed in that snapshot: testnet equity 980.18, daily balance change +0.62;
+one failed tick among the last 24, nine recent child-error files, four Kronos
+forecast batches and 16 gate tickets / zero blocks. These are observations,
+not trading verdicts. Scoped diff whitespace check passed; no full suite run.
+
+Remaining limits: status snapshots are current even for --day; file-presence
+coverage does not establish row/market completeness; non-hourly recorder gap
+counts remain unavailable; tick duration is only an observed lower bound.
+Disk growth needs a previous dated report and measures the whole volume.
+Claude reviews/commits. No staging, commits, pushes, task registration, process
+control, network requests, key reads or live-account operations were performed.

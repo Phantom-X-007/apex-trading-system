@@ -180,13 +180,15 @@ def test_isolated_marks_a_cut_step_timed_out(capsys):
     assert "tape_lab timed out: killed after 3 s" in capsys.readouterr().out
 
 
-def test_past_the_deadline_a_step_is_not_started_but_the_ledger_keeps_its_own_allowance(monkeypatch):
+def test_past_the_deadline_a_step_is_not_started_but_the_ledger_keeps_its_own_allowance(monkeypatch, tmp_path):
     monkeypatch.setattr(ft, "STARTED", time.monotonic() - ft.DEADLINE_S - 60)
+    monkeypatch.setattr(ft, "CHILD_ERRORS", tmp_path / "child_errors")          # a test's failure must not land in the real crash folder
     with pytest.raises(ft.TimedOut, match="not started"):
         ft.run_child("tape_lab", "print('ran')", 20 * 60)
     assert ft.run_child("ledger", "print('ran')", ft.LEDGER_LIMIT_S, own_allowance=True) == "ran"
     with pytest.raises(RuntimeError, match="boom"):
         ft.run_child("ledger", "raise ValueError('boom')", ft.LEDGER_LIMIT_S, own_allowance=True)
+    assert len(list((tmp_path / "child_errors").glob("ledger_*.txt"))) == 1
 
 
 def test_a_step_gets_only_what_is_left_of_the_deadline(monkeypatch):
