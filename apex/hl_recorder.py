@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import csv
 import gzip
 import io
@@ -26,6 +27,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from apex.compact import writer_lock
 from apex.hl_status import MemoryWatch
 
 WS_URL = "wss://api.hyperliquid.xyz/ws"
@@ -98,21 +100,26 @@ class Tape:
         self.rows += 1
 
     def flush(self) -> int:
-        """A file that cannot be written, say one held open by a scanner, keeps its rows for the next flush. It must not stop the recording or write the others twice."""
+        """A file that cannot be written, say one held open by a scanner, keeps its rows for the next flush. It must not stop the recording or write the others twice.
+        A replayed old trade lands in a closed day. Those appends take the compactor's lock (apex.compact), and wait for the next flush while it is held."""
         n = 0
+        today = time.strftime("%Y-%m-%d", time.gmtime())
         for key in list(self.buf):
             kind, stamp = key
             path = self.root / kind / f"{stamp}.csv.gz"
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                new = not path.exists()
-                data = io.StringIO(newline="")
-                w = csv.writer(data)
-                if new:
-                    w.writerow(FIELDS[kind])
-                w.writerows(self.buf[key])
-                with open(path, "ab") as f:                # one write of one whole gzip member, so a failure leaves nothing half done
-                    f.write(gzip.compress(data.getvalue().encode("utf-8")))
+                with writer_lock(self.root, wait=0) if stamp[:10] < today else contextlib.nullcontext(True) as held:
+                    if not held:
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    new = not path.exists()
+                    data = io.StringIO(newline="")
+                    w = csv.writer(data)
+                    if new:
+                        w.writerow(FIELDS[kind])
+                    w.writerows(self.buf[key])
+                    with open(path, "ab") as f:                # one write of one whole gzip member, so a failure leaves nothing half done
+                        f.write(gzip.compress(data.getvalue().encode("utf-8")))
             except OSError as e:
                 note(f"could not write {path}: {type(e).__name__}: {str(e)[:120]}. Kept {len(self.buf[key])} rows for the next flush")
                 continue

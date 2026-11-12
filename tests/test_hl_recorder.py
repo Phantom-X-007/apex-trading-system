@@ -3,6 +3,7 @@ import ast
 import gzip
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -125,3 +126,17 @@ def test_recorder_cannot_trade_or_sign():
     names = {n.names[0].name for n in ast.walk(tree) if isinstance(n, ast.Import)} | {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     assert not any("ccxt" in x or "eth_account" in x or "execution" in x or "desk" in x for x in names)
     assert "/exchange" not in src and '"type": "order"' not in src
+
+
+def test_a_closed_day_append_waits_while_the_compactor_holds_the_lock_and_today_never_waits(tmp_path):
+    from apex import compact
+    t = hr.Tape(tmp_path)
+    now = int(time.time() * 1000)
+    t.add("trades", [T, "BTC", "B", 1, 1, 1, "a", "b"])                 # a replayed old trade: a closed day
+    t.add("trades", [now, "BTC", "B", 1, 1, 2, "a", "b"])
+    with compact.writer_lock(tmp_path) as held:
+        assert held
+        assert t.flush() == 1                                           # today's row is written, the old one kept
+        assert len(t.buf) == 1
+    assert t.flush() == 1 and not t.buf
+    assert sorted(hr.read_tape("trades", tmp_path)["tid"]) == [1, 2]

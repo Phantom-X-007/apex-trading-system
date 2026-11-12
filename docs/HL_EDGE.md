@@ -2633,3 +2633,43 @@ broker, all US cash equity outside the venues. The pack's pre-trade checklist be
 
 Nothing registered, scored or sized changes. Full suite 1,649 passed on the reviewed tree.
 
+## 66. Closed-day compaction applied; the recorder now shares the compactor's lock (2026-11-12, operations only, nothing scored changes)
+
+Recorded data grows about 1 GB a day against about 121-137 GB free. `apex.compact` had never been applied. Its own note said applying needed quiescent closed days because the recorder did not share its lock.
+
+**Closed days are not quiet.** `hl_recorder.Tape.add` files each row by its own feed timestamp, not by the wall clock. Each reconnect replays every coin's recent trades, so a thin coin's last trade lands in an old hour. The file times on disk show it: trade hours were appended up to 24.9 hours after they closed (`trades/2026-11-07/11.csv.gz`), and in older hours of the xyz store too. bbo and book rows carry the feed's current time, and ctx rows the wall clock, so in practice those kinds only reach the current hour. For trades, no code bound limits how old a replayed trade can be: a coin silent for days would reopen a day that old. No proof of quiet was possible, so the recorder and the compactor now share a lock:
+
+- `apex.compact.writer_lock(root)` is the operating-system lock on the first byte of `<root>/.tape.lock`. The operating system releases it with the handle, so nothing stale is left to clear.
+- `Tape.flush` takes it without waiting for any append to a closed UTC day. If the lock is held, those rows stay buffered for the next 15-second flush. Appends to the current day never take it.
+- The compactor holds the lock for each file's publication. A recorder still running the old code takes no lock, so publication does not depend on it. The original is hard-linked into the backup folder before the atomic replace. Its size is checked again afterwards, and any whole gzip members appended in that window are carried over to the new file. The live file must then decompress to a prefix equal to the original's full content. Windows also refuses to replace a file that a writer or reader has open. Each file is also checked for size and mtime before recompression, after it, and again under the lock.
+
+The outcome trade feed (`hl_outcomes._stream`) names its file from the wall-clock UTC date at the moment it writes, so it only ever writes today's file. Closed outcome days are provably quiet. Their last writes on disk are all at 23:59 UTC.
+
+**Formats.**
+- Tape (`data/hl/tape`, and the dead `data/hl/xyz/tape` store whose last write was 2026-11-09 06:48 UTC): gzip CSV at the same path. A dozen modules read `<kind>/<day>/<HH>.csv.gz` directly with `pandas.read_csv` or `gzip.open`, so the path and container stay. The recorder's per-flush gzip members are rejoined into one level-9 stream. A file is rewritten only if it saves at least 5 %.
+- Outcome trades (`data/hl/outcomes/trades`): `<day>.jsonl` becomes `<day>.jsonl.xz` (xz preset 6), byte for byte, CRLF line ends included. `hl_outcomes.load_trades` reads either layout through `trade_files()`, one file a day in day order. While both exist mid-compaction it reads the `.jsonl`, so no day is counted twice. Duplicate lines are kept: `load_trades(unique=False)` still sees them, and xz already removes the redundancy.
+
+**Measured on every closed day (dry run, all files recompressed for real):**
+
+| store | closed bytes | after | ratio |
+|---|---:|---:|---:|
+| tape bbo | 443.3 MB | 399.8 MB | 0.902 |
+| tape book | 1,908.9 MB | 1,905.6 MB | 0.998 |
+| tape ctx | 44.7 MB | 33.4 MB | 0.748 |
+| tape trades | 987.7 MB | 934.1 MB | 0.946 |
+| xyz tape (all kinds) | 536.1 MB | 503.6 MB | 0.939 |
+| outcome trades | 953.3 MB | 34.3 MB | 0.036 |
+
+Gzip recompression of the tape is worth about 3 %. Outcome trades are worth 96 %. Parquet with zstd measured 0.49 to 0.60 of the gzip size for trades and book hours. That would be the next real lever, about 1.5 GB of the 3.9 GB tape, but it needs every tape reader changed and is not done.
+
+**Applied** to closed days older than 2 days (through 2026-11-09). Originals were moved to `data/hl/_before_compact/{tape,xyz_tape,outcomes_trades}` on the same drive and nothing was deleted. Outcome trades: 3 days, 536,232,806 bytes now in the backup, 19,431,060 bytes of xz live. Main tape: 322 hour files rewritten and 146 (all book, and some others) left as they were, below the 5 % threshold, saving 66,439,697 bytes, with 620,498,318 bytes of originals in the backup. xyz tape: 212 rewritten and 77 left, saving 29,390,247 bytes, with 181,930,320 bytes of originals in the backup. No errors. No late appends occurred during the run. Deleting the backup folder frees 1,338,661,444 bytes in all. An independent pass found every one of the 537 originals equal to its live file's content. Reader outputs were compared before and after, as digests of `load_trades` in both modes and `maker_score` on all five closed outcome days, and of `read_tape`, `tape_lab._read`, `exec_meter.Mids`, `hl_capacity._read`, `maker_exec.Tape.market`, `ops_audit.tape_audit` and plain `read_csv` on every hour of 2026-11-06 and 2026-11-09. Every one was identical.
+
+**Running.**
+```
+python -m apex.compact --root data/hl/tape                                    # dry run; trial copies go to the system temp folder
+python -m apex.compact --root data/hl/tape --apply --min-age-days 2 --backup data/hl/_before_compact/tape --summary
+python -m apex.compact --root data/hl/outcomes/trades --format jsonl --apply --min-age-days 2 --backup data/hl/_before_compact/outcomes_trades --summary
+```
+`--apply` refuses to run without `--backup`. The backup must lie outside `--root`. Rerunning skips files that are already compact. Deleting `data/hl/_before_compact` is the owner's step, and it frees the bytes listed above.
+
+**Restart note.** Processes started before this change keep the old code. The old recorder is covered by the carry-over above. The old `hl_outcomes record` loop reads only `*.jsonl`, so until it is restarted its 10-minute summary scores makers on 2026-11-10 onward only. The hourly `hl_tick` step imports fresh code and scores all days. The ledger does not read that summary.

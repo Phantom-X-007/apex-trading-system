@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import lzma
 import math
 import os
 import time
@@ -378,18 +379,34 @@ def load_trades(root: Path = ROOT, unique: bool = False) -> pd.DataFrame:
     the same print more than once; maker_score keeps a trade id's first row, which this leaves where it was, so its score is the same."""
     if unique:
         lines: Dict[str, None] = {}
-        for f in sorted((Path(root) / "trades").glob("*.jsonl")):
-            with open(f, encoding="utf-8") as h:
+        for f in trade_files(root):
+            with _open_text(f) as h:
                 for x in h:
                     x = x.strip()
                     if x:
                         lines.setdefault(x, None)
         return pd.DataFrame(_parse(list(lines)) if lines else [])
     rows = []
-    for f in sorted((Path(root) / "trades").glob("*.jsonl")):
-        with open(f, encoding="utf-8") as h:
+    for f in trade_files(root):
+        with _open_text(f) as h:
             rows += _parse([x for x in h if x.strip()])
     return pd.DataFrame(rows)
+
+
+def trade_files(root: Path = ROOT) -> List[Path]:
+    """One file a day, in day order: <day>.jsonl as the feed writes it, or <day>.jsonl.xz once apex.compact has packed a closed day.
+    While both exist, mid-compaction, the .jsonl is the one read, so a day is never counted twice."""
+    days: Dict[str, Path] = {}
+    for f in (Path(root) / "trades").glob("*.jsonl.xz"):
+        days[f.name[:-len(".jsonl.xz")]] = f
+    for f in (Path(root) / "trades").glob("*.jsonl"):
+        days[f.name[:-len(".jsonl")]] = f
+    return [days[d] for d in sorted(days)]
+
+
+def _open_text(f: Path):
+    """The same text either way: universal newlines turn the feed's \\r\\n into \\n for both, as open() did."""
+    return lzma.open(f, "rt", encoding="utf-8") if f.name.endswith(".xz") else open(f, encoding="utf-8")
 
 
 def _parse(lines: List[str]) -> List[dict]:
