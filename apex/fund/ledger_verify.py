@@ -33,6 +33,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -445,9 +446,18 @@ def _http(url: str, body: Optional[dict] = None, timeout: float = 30) -> bytes:
         return r.read()
 
 
-def info(body: dict, pause: float = 0.7) -> object:
-    time.sleep(pause)
-    return json.loads(_http(INFO, body))
+def info(body: dict, pause: float = 0.7, tries: int = 6, sleep: Callable[[float], None] = time.sleep) -> object:
+    """A read of the public info endpoint. Its rate limit is shared with the hourly tasks on this machine, so a 429 or a server error is
+    waited out and retried (30 s, 60 s, ...) instead of ending the whole online check (it did on 2026-11-12, 12 minutes in). Reads only."""
+    for i in range(tries):
+        sleep(pause)
+        try:
+            return json.loads(_http(INFO, body))
+        except urllib.error.HTTPError as e:
+            if (e.code == 429 or e.code >= 500) and i < tries - 1:
+                sleep(30 * (i + 1))
+                continue
+            raise
 
 
 def check_funding(entries: List[dict], post: Callable = info) -> List[str]:

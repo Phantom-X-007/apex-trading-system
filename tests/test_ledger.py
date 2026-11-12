@@ -639,3 +639,23 @@ def test_a_held_coin_with_no_mid_and_no_funding_does_not_stop_the_ledger():
     book = {'b': {'units': {'BTC': 1., 'ETH': -2.}, 'applied': {'BTC': 0.1, 'ETH': -0.1}}}
     result = L.gather({'t': str(T0)}, reg, {'b': {'body': None}}, T0 + pd.Timedelta(hours=3), delisted, book)
     assert result['funding']['ETH'] == [] and len(result['funding']['BTC']) == 3
+
+
+def test_the_online_check_waits_out_a_rate_limit_and_still_raises_other_errors(monkeypatch):
+    import io
+    import urllib.error
+    calls, slept = [], []
+    def http(url, body):
+        calls.append(body)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+        return b'{"ok": 1}'
+    monkeypatch.setattr(lv, "_http", http)
+    assert lv.info({"type": "x"}, pause=0, sleep=slept.append) == {"ok": 1}
+    assert len(calls) == 3 and slept == [0, 30, 0, 60, 0]
+    def bad(url, body):
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b""))
+    monkeypatch.setattr(lv, "_http", bad)
+    with pytest.raises(urllib.error.HTTPError):
+        lv.info({"type": "x"}, pause=0, sleep=slept.append)
+
