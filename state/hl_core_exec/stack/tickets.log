@@ -1,0 +1,5 @@
+2026-11-12T14:07:06.908139 state\hl_core_exec\stack hlcore-2026-11-10-2026111214 paper: 4 order(s), equity $10,222.98, day loss -0.98% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/4 PASS: BUY 173.035 CRV at about 0.2336, $40.42 (0.4% of equity), market IOC, adds to a long toward +0.0238
+  ORDER 2/4 PASS: SELL 9.15765 HYPE at about 70.0525, $641.52 (6.3% of equity), market IOC, adds to a short toward -1.0318
+  ORDER 3/4 PASS: BUY 113.939 WLD at about 0.29997, $34.18 (0.3% of equity), market IOC, adds to a long toward +0.0190
+  ORDER 4/4 PASS: SELL 9819.17 kPEPE at about 0.004359, $42.80 (0.4% of equity), market IOC, adds to a short toward -0.0225

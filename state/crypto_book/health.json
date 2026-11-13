@@ -1,13 +1,13 @@
 {
-  "last_attempt": "2026-11-12T11:02:07+00:00",
-  "last_ok": "2026-11-12T11:02:07+00:00",
+  "last_attempt": "2026-11-13T06:02:11+00:00",
+  "last_ok": "2026-11-13T06:02:11+00:00",
   "consecutive_errors": 0,
-  "equity": 100372.0,
-  "last_bar": "2026-11-12 10:00:00",
+  "equity": 100593.7,
+  "last_bar": "2026-11-13 05:00:00",
   "warnings": [
-    "stale coin TON: last bar 2026-06-15 09:00:00, 3601 h behind the others, skipped (delisted?)"
+    "stale coin TON: last bar 2026-06-15 09:00:00, 3620 h behind the others, skipped (delisted?)"
   ],
   "trades": 0,
-  "last_error": "2026-11-11T18:01:44+00:00",
-  "error": "URLError(gaierror(11001, 'getaddrinfo failed'))"
+  "last_error": "2026-11-12T12:02:52+00:00",
+  "error": "URLError(TimeoutError('_ssl.c:1011: The handshake operation timed out'))"
 }

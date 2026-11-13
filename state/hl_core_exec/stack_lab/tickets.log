@@ -1,0 +1,7 @@
+2026-11-12T17:07:06.593789 state\hl_core_exec\stack_lab hlcore-2026-11-10-2026111217 paper: 6 order(s), equity $10,104.05, day loss -1.21% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/6 PASS: SELL 184.542 ADA at about 0.17031, $31.43 (0.3% of equity), market IOC, opens a short toward -0.0031
+  ORDER 2/6 PASS: BUY 60.0176 AERO at about 0.523025, $31.39 (0.3% of equity), market IOC, adds to a long toward +0.0199
+  ORDER 3/6 PASS: SELL 240.731 ENA at about 0.138365, $33.31 (0.3% of equity), market IOC, adds to a short toward -0.0170
+  ORDER 4/6 PASS: SELL 52.0014 ETHFI at about 0.61982, $32.23 (0.3% of equity), market IOC, adds to a short toward -0.0183
+  ORDER 5/6 PASS: SELL 3.58389 HYPE at about 71.075, $254.72 (2.5% of equity), market IOC, adds to a short toward -1.0322
+  ORDER 6/6 PASS: SELL 10.4526 NEAR at about 3.40085, $35.55 (0.4% of equity), market IOC, adds to a short toward -0.0120

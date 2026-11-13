@@ -1,0 +1,16 @@
+2026-11-12T14:07:09.768267 state\hl_core_exec\stack_c hlcore-2026-11-10-2026111214 paper: 15 order(s), equity $10,054.78, day loss -1.02% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/15 PASS: SELL 42.1599 GRAM at about 1.23205, $51.94 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/15 PASS: BUY 1.88916 LTC at about 48.8145, $92.22 (0.9% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/15 PASS: BUY 1757.93 WLFI at about 0.047444, $83.40 (0.8% of equity), market IOC, reduce-only, cuts a short
+  ORDER 4/15 PASS: BUY 0.411217 AAVE at about 111.695, $45.93 (0.5% of equity), market IOC, adds to a long toward +0.0118
+  ORDER 5/15 PASS: BUY 70.2848 AERO at about 0.51051, $35.88 (0.4% of equity), market IOC, adds to a long toward +0.0199
+  ORDER 6/15 PASS: BUY 131.282 CRV at about 0.2336, $30.67 (0.3% of equity), market IOC, adds to a long toward +0.0227
+  ORDER 7/15 PASS: SELL 253.014 ENA at about 0.139845, $35.38 (0.4% of equity), market IOC, adds to a short toward -0.0170
+  ORDER 8/15 PASS: SELL 60.4886 ETHFI at about 0.61217, $37.03 (0.4% of equity), market IOC, adds to a short toward -0.0183
+  ORDER 9/15 PASS: SELL 82.449 GRASS at about 0.43795, $36.11 (0.4% of equity), market IOC, adds to a short toward -0.0133
+  ORDER 10/15 PASS: SELL 8.72643 HYPE at about 70.0525, $611.31 (6.1% of equity), market IOC, adds to a short toward -1.0322
+  ORDER 11/15 PASS: SELL 259.136 MET at about 0.284025, $73.60 (0.7% of equity), market IOC, opens a short toward -0.0073
+  ORDER 12/15 PASS: BUY 613.837 NIL at about 0.055223, $33.90 (0.3% of equity), market IOC, adds to a long toward +0.0134
+  ORDER 13/15 PASS: BUY 478.799 OP at about 0.09366, $44.84 (0.4% of equity), market IOC, opens a long toward +0.0045
+  ORDER 14/15 PASS: BUY 28.7822 PENDLE at about 1.48245, $42.67 (0.4% of equity), market IOC, adds to a long toward +0.0112
+  ORDER 15/15 PASS: BUY 5040.27 ZK at about 0.008977, $45.25 (0.4% of equity), market IOC, opens a long toward +0.0045

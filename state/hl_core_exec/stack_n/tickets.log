@@ -1,0 +1,14 @@
+2026-11-12T14:07:13.205451 state\hl_core_exec\stack_n hlcore-2026-11-10-2026111214 paper: 13 order(s), equity $9,928.10, day loss -0.47% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/13 PASS: SELL 43.0318 GRAM at about 1.2329, $53.05 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/13 PASS: BUY 1.89335 LTC at about 48.807, $92.41 (0.9% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/13 PASS: BUY 1787.66 WLFI at about 0.047444, $84.81 (0.9% of equity), market IOC, reduce-only, cuts a short
+  ORDER 4/13 PASS: BUY 4370.93 ZK at about 0.008976, $39.23 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 5/13 PASS: BUY 0.630376 AAVE at about 111.72, $70.43 (0.7% of equity), market IOC, adds to a long toward +0.0383
+  ORDER 6/13 PASS: SELL 370.997 ENA at about 0.139815, $51.87 (0.5% of equity), market IOC, adds to a short toward -0.0335
+  ORDER 7/13 PASS: SELL 57.9764 ETHFI at about 0.61183, $35.47 (0.4% of equity), market IOC, adds to a short toward -0.0183
+  ORDER 8/13 PASS: SELL 7.26473 HYPE at about 70.0535, $508.92 (5.1% of equity), market IOC, adds to a short toward -1.0053
+  ORDER 9/13 PASS: SELL 255.835 MET at about 0.284065, $72.67 (0.7% of equity), market IOC, opens a short toward -0.0073
+  ORDER 10/13 PASS: BUY 472.868 OP at about 0.09364, $44.28 (0.4% of equity), market IOC, opens a long toward +0.0045
+  ORDER 11/13 PASS: BUY 36.7769 PENDLE at about 1.48245, $54.52 (0.5% of equity), market IOC, adds to a long toward +0.0338
+  ORDER 12/13 PASS: BUY 5.11123 UNI at about 6.04105, $30.88 (0.3% of equity), market IOC, adds to a long toward +0.0203
+  ORDER 13/13 PASS: SELL 0.0654483 XMR at about 537.075, $35.15 (0.4% of equity), market IOC, adds to a short toward -0.0406
