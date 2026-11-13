@@ -2820,3 +2820,20 @@ the same `record()` and `settle()`: the rule reads only what hl_outcomes had alr
 nothing it reads; no return, price or side tally was looked at (the run prints counts: 3 hours, 53 positions, 2 outcomes settled).
 fund_tick now runs the step after hl_outcomes; a test fails if any hl_tick step is missing from fund_tick; and hl_status shows the
 outcome_taker line, with an alert, whenever the outcome feed exists, so a tick without the step can no longer stay silent.
+
+## 71. The testnet account follows `stack` (full_stack's runner) from 2026-11-13 (registered 2026-11-13 before the switch, operations, nothing scored changes)
+
+Why. The owner asked for the best book on the one testnet account. Of the stack runners, `stack` is the one whose design passed an untouched
+holdout (full_stack, 65.5 % a year over 10 months, section 10); the others add parts chosen after seeing dates (stack_max, cluster 138) or
+parts that failed or were not tested out of sample. It also fits the account as it is: on the 2026-11-13 targets at $985 equity its carry
+holds 31 legs, none under Hyperliquid's $10 minimum (smallest $11.05; stack_c has 17 under $10, stack_n's and stack_max's carry 17), so the
+copy can hold the registered book with no concentration and no new rule: the concentration of section 69 is not applied to it. Its paper
+runner's record so far (+2.23 % over 6.2 days, drawdown 0.31 %) is not the reason and is no evidence: section 5's rule still decides at
+the checkpoints, and the switch is not reversed or repeated on any running figure.
+
+What changes. state/testnet/runner.txt says `stack`; keepalive restarts the testnet loop and the fast watch with it. The new folder
+state/hl_core_exec/stack/testnet takes over stack_max_1k's ownership snapshot once (section 69's handover), and stack_max_1k's copy ends
+there ("handed_over"). The account then trades to full_stack's targets: carry, the HYPE hedge and the weekend fade at the runner's stress-tested
+size, at the account's own equity, with every limit, the order gate and the emergency exits unchanged. Builder (xyz) legs have no testnet
+market and stay in the paper shadow as before. stack_max_1k keeps running on paper as a book. The copy is compared with its own paper runner
+(`python -m apex.live.testnet_gap --runner stack`); that gap is read only at days 28, 56, 112 and 182 after the switch.
