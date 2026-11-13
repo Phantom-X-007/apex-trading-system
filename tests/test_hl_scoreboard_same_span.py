@@ -41,8 +41,10 @@ def test_stale_flag_after_two_hours_of_no_journal_writes(tmp_path):
     assert not copy["stale"]
     assert not sb.runner_row(ex / "stack_max" / "journal.jsonl", now=pd.Timestamp("2026-11-12 01:00"))["stale"]
     rows = {l.split()[0]: l for l in sb.runner_lines(tmp_path / "shadow", ex, now=NOW) if l.startswith("stack_max")}
-    assert "stale (7.2 h)" in rows["stack_max"] and "11-11 23:21" in rows["stack_max"]
+    assert "last trade, 11-11 23:21 UTC (7.2 h ago)" in rows["stack_max"] and "stale" not in rows["stack_max"]
     assert "stale" not in rows["stack_max/testnet"]
+    later = {l.split()[0]: l for l in sb.runner_lines(tmp_path / "shadow", ex, now=NOW + pd.Timedelta(hours=24)) if l.startswith("stack_max")}
+    assert "stale (31." in later["stack_max"] and "no trade in over a day" in later["stack_max"]
 
 
 def test_runner_figures_are_unchanged_by_the_flag(tmp_path):

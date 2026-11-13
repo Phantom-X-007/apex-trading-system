@@ -320,6 +320,12 @@ if __name__ == "__main__":
             return ho.tick()                                           # reads and scores only: it has no orders or keys
         isolated("hl_outcomes", hl_outcomes)
 
+        def outcome_taker():
+            # HL_EDGE section 70: the taker-flow paper book, from hl_outcomes' records only (no orders, no keys). Catches up every due hour.
+            from apex import outcome_taker as ot
+            return {"record": ot.record(), "settle": ot.settle()}
+        isolated("outcome_taker", outcome_taker)
+
         def hl_xyz():
             from apex.fund import xyz_shadow
             return xyz_shadow.tick()

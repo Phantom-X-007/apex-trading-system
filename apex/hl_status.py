@@ -300,7 +300,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     if xyz_orb.STATE.exists():
         lines.append(xyz_orb.status_line())
     from . import outcome_taker
-    if outcome_taker.STATE.exists():
+    if outcome_taker.STATE.exists() or Path(outcome_taker.ROOT).exists():   # with the outcome feed but no state, the tick lacks the step
         ot_line = outcome_taker.status_line()
         lines.append(ot_line)
         if "ALERT:" in ot_line:

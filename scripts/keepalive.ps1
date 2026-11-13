@@ -129,7 +129,9 @@ $evidenceDir = Join-Path $root "reports\evidence"
 $evidenceOut = Join-Path $evidenceDir ($utc.ToString("yyyy-MM-dd") + ".txt")
 if ($utc.Hour -ge 2 -and -not (Test-Path $evidenceOut)) {
     New-Item -ItemType Directory -Force $evidenceDir | Out-Null
-    $line = "`"$python`" scripts\evidence_backup.py --push >> `"$evidenceOut`" 2>&1"
+    # Relative and unquoted, as in Launch: cmd /c strips the first and last quote of a line holding more than two, so a quoted
+    # output path broke the line and nothing ran, every 15 minutes of 2026-11-13 until it was seen at 06:10 UTC.
+    $line = "`"$python`" scripts\evidence_backup.py --push >> reports\evidence\" + $utc.ToString("yyyy-MM-dd") + ".txt 2>&1"
     Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
     Note "started evidence backup"
 }

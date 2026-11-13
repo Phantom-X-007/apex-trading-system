@@ -73,6 +73,8 @@ RUNNERS: Tuple[Tuple[str, str], ...] = (("paper", "hl_core"), ("stack", "full_st
                                         ("stack_max_1k/testnet", ""))     # stack_max_1k: the $1,000 copy's paper twin, not a scored book (section 69)
 TRANSFER = 0.10              # one cycle's equity change past this is a deposit or withdrawal, not a return (the day limit is 8 %)
 STALE_H = 2.0                # a runner whose journal was last written longer ago than this shows its equity as stale
+LATE_H = 26.0                # ...but the word "stale" (which the daily report lists as a problem) only past a day: the stacks trade daily,
+                             # so 2-26 h is normal and every morning's report flagged all runners (seen 2026-11-13)
 
 
 def _naive_utc(t) -> pd.Timestamp:
@@ -160,7 +162,10 @@ def runner_lines(shadow: Path = SHADOW, exec_dir: Optional[Path] = None, now: Op
         scored = row(book, book, shadow) if book else None
         tail = f"  scored {book} {scored['total']:+.2%} over {scored['days']} days" if scored else ""
         tail += f"  ({r['transfers']} transfer left out)" if r["transfers"] else ""
-        tail += f"  equity as of {r['last_write']:%m-%d %H:%M} UTC, stale ({r['age_h']:.1f} h)" if r["stale"] else ""
+        if r["stale"] and r["age_h"] <= LATE_H:        # a runner writes only when it trades; the stacks trade once a day on schedule
+            tail += f"  equity as of its last trade, {r['last_write']:%m-%d %H:%M} UTC ({r['age_h']:.1f} h ago)"
+        elif r["stale"]:
+            tail += f"  equity as of {r['last_write']:%m-%d %H:%M} UTC, stale ({r['age_h']:.1f} h): no trade in over a day"
         out.append(f"{name:18s} {r['days']:5.1f} {r['total']:+9.2%} {r['dd']:8.2%}  equity {r['equity']:>10,.2f}{tail}")
         if name.endswith("/testnet"):
             out += same_span_lines(name, r, exec_dir, now)

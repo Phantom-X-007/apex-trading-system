@@ -96,6 +96,22 @@ def ledger_online(end):
     return f"{newest.stem}: {verdict}" + (f"; {head.split(': ', 1)[-1]}" if head else "") + note
 
 
+def evidence_copy(end):
+    """The newest off-PC evidence copy (keepalive runs scripts/evidence_backup.py --push once a day). On 2026-11-13 a quoting error
+    stopped every run before python started and nothing said so; this line is how a missing or failed copy gets seen."""
+    files = sorted(p for p in Path("reports/evidence").glob("*.txt") if p.stem <= f"{end:%Y-%m-%d}")
+    if not files:
+        raise FileNotFoundError("no saved evidence copy")
+    newest = files[-1]
+    text = [s.strip() for s in newest.read_text(encoding="utf-8", errors="replace").splitlines() if s.strip()]
+    ok = any(s.startswith("Pushed to origin") for s in text)
+    failed = next((s for s in text if s.startswith("push failed") or s.startswith("Traceback")), None)
+    age = (end.date() - datetime.strptime(newest.stem, "%Y-%m-%d").date()).days
+    verdict = "pushed" if ok else (failed[:160] if failed else "unfinished or crashed (no 'Pushed' line)")
+    note = "" if ok and age <= 1 else "; alert: " + ("the copy did not reach origin" if not ok else f"newest copy is {age} days old")
+    return f"{newest.stem}: {verdict}" + note
+
+
 def book_progress():
     groups = {}
     for row in call("desk_books", "summary"):
@@ -246,6 +262,7 @@ def build_report(day=None, now=None):
     add("Runners", runner_lines)
     add("Ledger", ledger_lines)
     add("Ledger online check", lambda: ledger_online(end))
+    add("Evidence copy off the PC", lambda: evidence_copy(end))
     add("Saved testnet gap", gap_lines)
     lines += ["", "## 2. Data recorders", ""]
     sources = {f"Tape {k}": (f"data/hl/tape/{k}", True) for k in ("bbo", "book", "ctx", "trades")}

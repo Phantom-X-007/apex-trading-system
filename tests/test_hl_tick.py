@@ -79,6 +79,13 @@ def test_the_pc_tick_runs_the_forward_desk_last():
     assert calls.count('isolated("fwd_desk"') == 1
 
 
+def test_the_pc_tick_runs_every_step_the_server_tick_runs():
+    """outcome_taker was added to hl_tick only (2026-11-13): the PC runs fund_tick, so its first three hours waited for a hand run."""
+    src = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
+    on_pc = {line.strip().split('"')[1] for line in src.splitlines() if line.strip().startswith('isolated("')}
+    assert set(tick.STEPS) - on_pc == set()
+
+
 def test_no_source_file_is_left_out_of_git():
     """`data/` once matched apex/data too, so a clean clone could not import and a backup would have looked complete without it."""
     if not Path(".git").exists() or not shutil.which("git"):

@@ -302,3 +302,10 @@ def test_stale_execution_attribution_is_reported(tmp_path):
     target.write_text(json.dumps({"built_at": "2000-01-01T00:00:00Z", "summary": {}, "mainnet_replay": {}}), encoding="utf-8")
     problems = check(**setup(tmp_path))[1]
     assert any("execution attribution is stale" in p for p in problems)
+
+
+def test_outcome_taker_missing_from_the_tick_is_an_alert(tmp_path):
+    """2026-11-13: the step was in hl_tick but not the PC's fund_tick, and the line stayed hidden because no state was ever written."""
+    (tmp_path / "data" / "hl" / "outcomes").mkdir(parents=True)
+    bad = check(**setup(tmp_path), commit_gb=30.0)[1]
+    assert any("outcome_taker" in x for x in bad)

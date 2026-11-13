@@ -90,6 +90,23 @@ def test_the_daily_report_reads_the_newest_online_ledger_check(tmp_path, monkeyp
     assert "2 days old" in d.ledger_online(datetime(2026, 11, 14, 12, tzinfo=timezone.utc))
 
 
+def test_the_daily_report_reads_the_newest_evidence_copy(tmp_path, monkeypatch):
+    from apex import daily_report as d
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "reports" / "evidence"
+    folder.mkdir(parents=True)
+    end = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
+    with pytest.raises(FileNotFoundError):
+        d.evidence_copy(end)
+    (folder / "2026-11-12.txt").write_text("2837 files, 194.5 MB to x\nCommitted 9 changed files.\nPushed to origin evidence.\n", encoding="utf-8")
+    assert d.evidence_copy(end) == "2026-11-12: pushed"
+    assert "2 days old" in d.evidence_copy(datetime(2026, 11, 14, 12, tzinfo=timezone.utc))
+    (folder / "2026-11-13.txt").write_text("2837 files\npush failed: fatal: could not read Username\n", encoding="utf-8")
+    assert "push failed" in d.evidence_copy(end) and "did not reach origin" in d.evidence_copy(end)
+    (folder / "2026-11-13.txt").write_text("2837 files\n", encoding="utf-8")
+    assert "unfinished" in d.evidence_copy(end)
+
+
 def test_the_daily_report_counts_corrected_hardware_errors():
     from apex import daily_report as d
     end = datetime(2026, 11, 12, 12, tzinfo=timezone.utc)

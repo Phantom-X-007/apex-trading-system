@@ -2813,3 +2813,10 @@ Code: `apex/outcome_taker.py` (`record`, `settle`, `status_line`, `verdict`), ru
 keys. An hour is decided once its book window has shut (30 minutes after H). State: `state/outcome_taker/{positions,hours,settlements}.jsonl`,
 each position with every input needed to re-score it (counts, buy and sell notional, the book's time, bid, ask and sizes, side, price, fee,
 shares, and the control's side, price and shares). Tests: `tests/test_outcome_taker.py`, offline fixtures only.
+
+Start, recorded 2026-11-13 06:10 UTC. The step was added to `scripts/hl_tick.py` (the server's tick) but not to `scripts/fund_tick.py`, which
+is the tick this PC runs, so the 03:00, 04:00 and 05:00 hours were not decided on time. They were decided at 06:10 UTC by one hand run of
+the same `record()` and `settle()`: the rule reads only what hl_outcomes had already recorded for each hour, so deciding later changes
+nothing it reads; no return, price or side tally was looked at (the run prints counts: 3 hours, 53 positions, 2 outcomes settled).
+fund_tick now runs the step after hl_outcomes; a test fails if any hl_tick step is missing from fund_tick; and hl_status shows the
+outcome_taker line, with an alert, whenever the outcome feed exists, so a tick without the step can no longer stay silent.

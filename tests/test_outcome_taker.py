@@ -198,7 +198,7 @@ def test_status_shows_counts_only_and_creates_nothing(tmp_path):
     for word in ("$", "%", "mean", " t ", "win", "return", "0.5", "yes", "1.0"):
         assert word not in line
     missing = tmp_path / "none"
-    assert "Not started" in ot.status_line(missing, now=H)
+    assert "Not started" in ot.status_line(missing, now=ot.START)
     assert not missing.exists()
 
 
@@ -219,3 +219,5 @@ def test_status_alerts_on_undecided_hours(tmp_path):
     s.mkdir()
     assert "ALERT" in ot.status_line(s, now=ot.START + pd.Timedelta(hours=5))
     assert "ALERT" not in ot.status_line(s, now=ot.START - pd.Timedelta(hours=1))
+    # no state at all is the step missing from the tick, not "not started" (2026-11-13: fund_tick lacked it for three hours)
+    assert "ALERT" in ot.status_line(tmp_path / "never", now=ot.START + pd.Timedelta(hours=5))

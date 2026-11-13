@@ -330,10 +330,10 @@ def status_line(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> str:
            + (f"; next look day {nxt[0]} at {nxt[1]:%Y-%m-%d}" if nxt else "; all looks reached")
            + "; no figure is read before a look.")
     pending = len(due_hours(now, {r["hour"] for r in hours}))
-    if not Path(state).exists():
-        msg += " Not started: no state yet."
-    elif pending > 2:
+    if pending > 2:                    # with or without state: a step left out of the tick shows as no state (2026-11-13, 03:00-06:00)
         msg += f" ALERT: {pending} due hours not yet decided."
+    elif not Path(state).exists():
+        msg += " Not started: no state yet."
     return msg
 
 
