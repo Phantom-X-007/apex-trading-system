@@ -147,6 +147,8 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
     fills = [f for f in _jsonl(Path(d) / "testnet_fills.jsonl") if f.get("ok")]
     if not st and not fills:
         return [], []
+    if st.get("status") == "handed_over":               # the copy now runs another runner (stack_testnet.handover); this record has ended
+        return [f"Runner {mode} TESTNET: handed over to {st.get('to')} at {str(st.get('ran'))[:16]} UTC; its record ends there"], []
     lines, bad = [], []
     run, risk = _json(t / "last_run.json"), _json(t / "risk.json")
     if run.get("equity") is None:                       # last_run.json carries no equity; the journal's last line does
@@ -297,6 +299,12 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     from . import xyz_orb
     if xyz_orb.STATE.exists():
         lines.append(xyz_orb.status_line())
+    from . import outcome_taker
+    if outcome_taker.STATE.exists():
+        ot_line = outcome_taker.status_line()
+        lines.append(ot_line)
+        if "ALERT:" in ot_line:
+            bad.append("outcome_taker has due hours not yet decided: is the hourly tick's outcome_taker step failing?")
     from . import fwd_desk
     lines.extend(fwd_desk.status_lines())
     from . import twap_lifecycle
@@ -331,7 +339,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         bad.append(f"xs_ml_net's paper score failed, so its forward record has a gap: {s['ml_error']}")
     if s.get("pm_error"):
         bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
-    for mode in ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "testnet"):
+    for mode in ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_max_1k", "stack_lab", "testnet"):
         d = Path(exec_dir) / mode
         run = _json(d / "last_run.json")
         if not run:

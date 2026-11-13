@@ -71,6 +71,11 @@ def stack_max_limits():
     return stack_exec.hourly(limits_only=True, maxed=True)
 
 
+def stack_max_1k_limits():
+    from apex.live import stack_exec
+    return stack_exec.hourly(limits_only=True, max1k=True)
+
+
 def stack_lab_limits():
     from apex.live import stack_exec
     return stack_exec.hourly(limits_only=True, lab=True)
@@ -84,6 +89,11 @@ def stack_lab():
 def stack_max():
     from apex.live import stack_exec
     return stack_exec.hourly(maxed=True)            # paper, as above. The macro sleeve is scored by fund_tick, so on a server without it that sleeve adds nothing
+
+
+def stack_max_1k():
+    from apex.live import stack_exec
+    return stack_exec.hourly(max1k=True)            # paper twin of the $1,000 testnet copy: stack_max concentrated at a fixed $1,000 (HL_EDGE section 69)
 
 
 def hl_books():
@@ -142,6 +152,11 @@ def hl_outcomes():
     return limited("import json; from apex import hl_outcomes; print(json.dumps(hl_outcomes.tick(), default=str))", 10 * 60)
 
 
+def outcome_taker():
+    """After the outcome snapshot: the taker-flow paper book (apex/outcome_taker.py, HL_EDGE section 70). Reads hl_outcomes' records only; counts out."""
+    return limited("import json; from apex import outcome_taker as ot; print(json.dumps({'record': ot.record(), 'settle': ot.settle()}))", 10 * 60)
+
+
 def tape_lab():
     """Fixed signals from the recorded tape, scored forward (apex/tape_lab.py). Reads only; on a server without the recorder it finds no hours."""
     return limited("import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))", 20 * 60)
@@ -162,7 +177,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "estate": estate, "hl_outcomes": hl_outcomes, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "estate": estate, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

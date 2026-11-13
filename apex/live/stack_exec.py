@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import pandas as pd
 import requests
@@ -183,9 +184,11 @@ def weekend_of(now: pd.Timestamp) -> Tuple[pd.Timestamp, bool, bool]:
     return s, start <= now < s + 22 * x.HOUR, start <= now < s + 28 * x.HOUR
 
 
-def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader: Callable = x.load, held: Optional[set] = None) -> Tuple[Dict[str, float], str]:
+def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader: Callable = x.load, held: Optional[set] = None,
+                 shape: Optional[Callable[[Dict[str, float]], Dict[str, float]]] = None) -> Tuple[Dict[str, float], str]:
     """Positions are set once per weekend at entry and held to the exit, as the rule says, whatever the prices do in between.
-    held: the weekend legs open now. Past the entry window a leg that was chosen but never opened, because that cycle was held or failed, is not opened late."""
+    held: the weekend legs open now. Past the entry window a leg that was chosen but never opened, because that cycle was held or failed, is not opened late.
+    shape: applied once to the entry's stress-sized legs before they are saved (stack_max_1k's concentration); None changes nothing."""
     s, can_enter, hold = weekend_of(now)
     if not hold:
         return {}, ""
@@ -206,6 +209,8 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
     raw = {c: float(r["side"] * r["w"]) for c, r in legs.iterrows()}
     k = fade_stress_scale(raw)
     targets = {c: round(w * k, 5) for c, w in raw.items()}
+    if shape is not None:
+        targets = {c: round(w, 5) for c, w in shape(targets).items()}
     hx._save(p, {"sunday": str(s.date()), "targets": targets, "stress_scale": round(k, 4), "sized": False})
     return targets, ""
 
@@ -498,16 +503,20 @@ def delisted_legs(targets: dict, modes: Optional[Dict[str, dict]]) -> list:
     return sorted(c for c, w in targets["binance_sleeve_perps"].items() if w and (modes or {}).get(c, {}).get("delisted"))
 
 
-def max_extras(now: pd.Timestamp, sleeves=SLEEVES_MAX, macro: Path = MACRO) -> Tuple[Dict[str, float], List[str]]:
-    """The sleeves full_stack_max adds, summed per market. A sleeve whose file is missing or stale adds nothing that day, as in its score."""
+def max_extras(now: pd.Timestamp, sleeves=SLEEVES_MAX, macro: Path = MACRO, per: Optional[Dict[str, Dict[str, float]]] = None) -> Tuple[Dict[str, float], List[str]]:
+    """The sleeves full_stack_max adds, summed per market. A sleeve whose file is missing or stale adds nothing that day, as in its score.
+    per: if given, also filled with each sleeve's own legs by name (trend, ml, macro), for stack_max_1k. The sum returned is the same."""
     from ..perp_book import INVERTED, PROXY
     out: Dict[str, float] = {}
     notes: List[str] = []
 
-    def add(legs: Dict[str, float]):
+    def add(legs: Dict[str, float], name: str = "macro"):
         for c, w in legs.items():
             if c and w and abs(float(w)) < 10:                # a weight this large is a damaged file, not a position
                 out[c] = out.get(c, 0.0) + float(w)
+                if per is not None:
+                    s = per.setdefault(name, {})
+                    s[c] = s.get(c, 0.0) + float(w)
     for name, path in sleeves:
         try:
             t = hx.read_targets(path)
@@ -518,7 +527,7 @@ def max_extras(now: pd.Timestamp, sleeves=SLEEVES_MAX, macro: Path = MACRO) -> T
         if age > LIMITS_MAX.max_data_age_h:
             notes.append(f"{name}: targets {age:.0f} h old, adds nothing")
             continue
-        add(t.get("perps", {}))
+        add(t.get("perps", {}), name)
     m = hx._load(Path(macro))
     try:
         age = hx.data_age_hours(m["last_signal_day"], now)
@@ -547,14 +556,82 @@ def _max_all_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     return out, na + nb
 
 
+# stack_max_1k (docs/HL_EDGE.md section 69, registered 2026-11-13, operations): stack_max's rules with each sleeve concentrated onto the legs a
+# $1,000 account can hold, so the testnet copy can track its targets. Paper twin at a fixed rule equity; the testnet copy at its own equity.
+STATE_MAX_1K = Path("state/hl_core_exec/stack_max_1k")
+RULE_EQUITY_1K = 1_000.0
+KEEP_MIN_USD = 10.0            # Hyperliquid's minimum order value
+KEEP_USD = 20.0                # each kept leg's size at the rule equity: twice the minimum, room for the net caps and the margin fit to cut it
+ACCOUNT = "account"            # concentrate_equity for the testnet copy: the book's own equity each cycle
+CONCENTRATE_EXEMPT = frozenset({hx.HEDGE_COIN})      # the hedge coin keeps its own handling (stack_testnet.PAPER_ON_TESTNET is the same set)
+
+
+def concentrate(sleeve_targets: Mapping[str, Mapping[str, float]], equity: float, min_usd: float = KEEP_MIN_USD,
+                keep_usd: float = KEEP_USD) -> Dict[str, Dict[str, float]]:
+    """Within each sleeve separately: keep its largest legs by |weight| (ties by coin name), dropping the smallest one at a time until every kept
+    leg, after the sleeve's gross is rescaled onto the kept legs, is at least keep_usd at equity. The sleeve's gross, each kept leg's sign and the
+    kept legs' relative sizes are unchanged. A sleeve that cannot keep one leg at keep_usd is dropped ({}). The hedge coin, zero and non-finite
+    weights are not counted: the hedge coin and non-finite weights pass through as they are, zeros are left out. Pure: nothing is read or saved."""
+    if keep_usd < min_usd:
+        raise ValueError(f"keep_usd {keep_usd} is under the venue minimum {min_usd}")
+    out: Dict[str, Dict[str, float]] = {}
+    for name, legs in sleeve_targets.items():
+        fixed = {c: w for c, w in legs.items() if c in CONCENTRATE_EXEMPT or not math.isfinite(float(w))}
+        live = sorted(((c, float(w)) for c, w in legs.items() if c not in fixed and float(w)), key=lambda cw: (-abs(cw[1]), cw[0]))
+        gross = sum(abs(w) for _, w in live)
+        kept: Dict[str, float] = {}
+        if math.isfinite(equity) and equity > 0:
+            for n in range(len(live), 0, -1):
+                k = gross / sum(abs(w) for _, w in live[:n])
+                if abs(live[n - 1][1]) * k * equity >= keep_usd * (1 - 1e-12):
+                    kept = {c: w * k for c, w in live[:n]}
+                    break
+        out[name] = {c: (fixed[c] if c in fixed else kept[c]) for c in legs if c in fixed or c in kept}     # in the sleeve's own order
+    return out
+
+
+def concentrate_carry(base: dict, equity: float) -> dict:
+    """The carry targets file concentrated as one sleeve, judged at the weight stack_targets gives it (twice the file's)."""
+    kept = concentrate({"carry": {c: 2.0 * float(w) for c, w in base["binance_sleeve_perps"].items()}}, equity)["carry"]
+    return {**base, "binance_sleeve_perps": {c: w / 2.0 for c, w in kept.items()}}
+
+
+def max_sleeves(now: pd.Timestamp) -> Tuple[Dict[str, Dict[str, float]], List[str]]:
+    """stack_max's added sleeves one by one (trend, ml, macro, bayes_band), as _max_all_extras sums them."""
+    from ..fund.estate_shadow import bayes_band_extras
+    per: Dict[str, Dict[str, float]] = {}
+    _, na = max_extras(now, per=per)
+    b, nb = bayes_band_extras(now, weight=STACK_BAND_WEIGHT)
+    if b:
+        per["bayes_band"] = dict(b)
+    return per, na + nb
+
+
+def _max_1k_extras(now: pd.Timestamp, equity: float = RULE_EQUITY_1K) -> Tuple[Dict[str, float], List[str]]:
+    """stack_max_1k's added sleeves: each of stack_max's concentrated at equity, then summed per market in the same order."""
+    per, notes = max_sleeves(now)
+    kept = concentrate(per, equity)
+    out: Dict[str, float] = {}
+    for legs in kept.values():
+        for c, w in legs.items():
+            out[c] = out.get(c, 0.0) + w
+    counts = ", ".join(f"{n} {len(kept[n])}/{len(per[n])}" for n in per)
+    gone = [n for n in per if per[n] and not kept[n]]
+    notes = notes + [f"concentrated at ${equity:,.0f}: sleeves keep {counts}" + (f"; dropped {','.join(gone)}" if gone else "")]
+    return out, notes
+
+
 def build(state: Path, now: pd.Timestamp) -> Tuple[FundedPaperVenue, hx.PaperSpot]:
     return FundedPaperVenue(state, all_mids, hourly_rates, now), hx.PaperSpot(state)
 
 
 def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False, limits_only: bool = False, built=None, targets_path: Path = hx.TARGETS, loader: Callable = x.load,
         extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None,
-        cut_order: Tuple[str, ...] = ("fade", "extra", "carry"), rates: Optional[Dict[str, float]] = None) -> dict:
+        cut_order: Tuple[str, ...] = ("fade", "extra", "carry"), rates: Optional[Dict[str, float]] = None,
+        concentrate_equity: Union[None, float, str] = None) -> dict:
     """limits_only: act on a limit or a large move and leave trading alone, as in hl_core_exec. It runs before the hour's scoring, which can be slow.
+    concentrate_equity: stack_max_1k only. Each sleeve (the carry, the fade at entry, and each added sleeve; extras is then called with equity=)
+    is concentrated as if the account's equity were this many dollars, or the book's own equity this cycle when it is ACCOUNT. None: unchanged.
     rates: funding rates an hour, which the fast watch passes to a limit pass. A held weekend leg paying at EMERGENCY_RATE is then closed, as the hourly pass would.
     extras: a function of the hour giving added sleeves' weights and notes, for full_stack_max. Builder markets they hold are not weekend legs.
     margin_target: what fit_margin fits a traded book to; the hourly watch cuts the book back to it whenever the held book passes MARGIN_CAP.
@@ -580,7 +657,18 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     moved = bool(trigger and trigger.startswith(hx.MOVE_PREFIX))
     if base is None and (moved or margin_hit or not trigger):
         return {"status": "no_targets", "reason": note}
-    want, extra_notes = extras(now) if extras is not None else ({}, [])
+    conc_eq: Optional[float] = None
+    if concentrate_equity is not None:
+        conc_eq = (hx._equity(venue, spot, px) if px else venue.account()[0]) if concentrate_equity == ACCOUNT else float(concentrate_equity)
+    conc_info: dict = {}
+    if base is not None and conc_eq is not None:
+        n0 = sum(1 for c, w in base["binance_sleeve_perps"].items() if w and c != hx.HEDGE_COIN)
+        base = concentrate_carry(base, conc_eq)
+        conc_info = {"equity": round(conc_eq, 2), "carry_legs": [sum(1 for c, w in base["binance_sleeve_perps"].items() if w and c != hx.HEDGE_COIN), n0]}
+    if extras is None:
+        want, extra_notes = {}, []
+    else:
+        want, extra_notes = extras(now) if conc_eq is None else extras(now, equity=conc_eq)
     fade: Dict[str, float] = {}
     builder = {c for c in venue.account()[1] if c.startswith("xyz:")}
     held = builder - set(want)                              # weekend legs: builder positions no added sleeve holds
@@ -606,7 +694,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         trigger = f"{EMERGENCY_PREFIX} {','.join(hot)}"
     fade_fixed = limits_only or fade_sized(state, now)
     if base is not None and not limits_only:
-        fade, why = fade_targets(state, now, getattr(venue, "signal_mids", venue.mids)(), loader, builder)     # a testnet venue's own prices are not the signal's
+        shape = None if conc_eq is None else (lambda legs: concentrate({"fade": legs}, conc_eq)["fade"])     # stack_max_1k: once, at the fade's entry
+        fade, why = fade_targets(state, now, getattr(venue, "signal_mids", venue.mids)(), loader, builder, shape=shape)     # a testnet venue's own prices are not the signal's
         note = why or note
         if fade:
             try:
@@ -655,7 +744,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     idle, rates = idle_cash(targets, modes), usdc_rates()
     cut = [f"{p} at {v:.0%}" for p, v in fit.items() if v < 1.0]
     capped = [f"{p} at {v:.0%}" for p, v in net_k.items() if v < 1.0]
-    for n in ([note] if note else []) + extra_notes + ([f"cut to fit the margin: {', '.join(cut)}"] if cut else []) + ([f"net direction capped: {', '.join(capped)}"] if capped else []):
+    conc_notes = ([f"concentrated at ${conc_eq:,.0f}: carry keeps {conc_info['carry_legs'][0]} of {conc_info['carry_legs'][1]} legs"]
+                  if conc_eq is not None and conc_info else [])
+    for n in ([note] if note else []) + extra_notes + conc_notes + ([f"cut to fit the margin: {', '.join(cut)}"] if cut else []) + ([f"net direction capped: {', '.join(capped)}"] if capped else []):
         rec.setdefault("notes", []).append(n)
     st = hx._load(state / "risk.json")
     if px and not rec.get("failed") and rec["status"] in ("traded", "resized", "flattened"):
@@ -666,7 +757,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                                        "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": sum(1 for w in fade.values() if abs(w * fit.get("fade", 1.0)) > 1e-9), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
                                        "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_stopped": sorted(stopped), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if done else last.get("last_traded"),
-                                       "extra_applied": applied_extras(rec, want, applied, under_min=bool(venue_min)) if done else last.get("extra_applied", {})})
+                                       "extra_applied": applied_extras(rec, want, applied, under_min=bool(venue_min)) if done else last.get("extra_applied", {}),
+                                       **({"concentrated": conc_info} if conc_eq is not None else {})})
     return rec
 
 
@@ -728,6 +820,10 @@ def runner_args(name: str) -> dict:
         # carry and unlocks netted (full_stack_n's targets), the HYPE hedge, the fade, trend, ML, macro and bayes_band: eight parts (2026-11-09, owner)
         return dict(state=STATE_MAX, targets_path=TARGETS_N, extras=_max_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
                     net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
+    if name == "stack_max_1k":
+        # stack_max with each sleeve concentrated as if equity were $1,000 (section 69). The testnet copy concentrates at its own equity instead
+        return dict(state=STATE_MAX_1K, targets_path=TARGETS_N, extras=_max_1k_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
+                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, concentrate_equity=RULE_EQUITY_1K)
     if name == "stack_n":
         return dict(state=STATE_N, targets_path=TARGETS_N)
     if name == "stack_c":
@@ -738,13 +834,14 @@ def runner_args(name: str) -> dict:
 SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
 
 
-def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None) -> dict:
+def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None,
+           max1k: bool = False) -> dict:
     """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
     from . import stack_testnet
-    name = "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
-    if maxed and not (STATE_MAX / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
-        return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
+    name = "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
     kw = runner_args(name)
+    if (maxed or max1k) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
+        return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
     with state_lock():                                      # waits for a fast-watch pass, so the two never write this state at once
         r = run(limits_only=limits_only, **kw)
         out = {k: r.get(k) for k in SUMMARY}

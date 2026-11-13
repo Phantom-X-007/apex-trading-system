@@ -1,7 +1,8 @@
 """Why the testnet copy and its paper runner earn different amounts: the gap between them split into its causes.
 
-python -m apex.live.testnet_gap                 stack_max, from the first testnet cycle to the last
-python -m apex.live.testnet_gap --runner stack_c
+python -m apex.live.testnet_gap                 the runner the copy runs now (live_runner), from its first testnet cycle to the last
+python -m apex.live.testnet_gap --runner stack_max_1k   the $1,000 copy against its paper twin stack_max_1k (both in that runner's folder)
+python -m apex.live.testnet_gap --runner stack_max      the stack_max copy's own record, up to its handover
 python -m apex.live.testnet_gap --address 0x..  the testnet account, for its public funding (else read from state/testnet_check/log.jsonl)
 
 Reads the journals and fill logs, plus public candles and funding from mainnet and testnet and the testnet account's public userFunding.
@@ -623,6 +624,25 @@ def execution_line(g: dict) -> str:
             f"{e['minimum_skips']} skipped below minimum; {e['no_book_rejections']} no-book rejections")
 
 
+STACK_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k")    # as stack_testnet.RUNNERS
+
+
+def live_runner(exec_dir: Path = EXEC, default: str = "stack_max") -> str:
+    """The runner the testnet copy runs now: the one whose testnet status was written last and was not handed over to another
+    (stack_testnet.handover). stack_max_1k's copy is compared with its own paper twin, stack_max_1k, which is in the same folder."""
+    best, at = default, None
+    for n in STACK_RUNNERS:
+        p = Path(exec_dir) / n / "testnet" / "testnet_status.json"
+        try:
+            st = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+            t = _utc(st["ran"]) if st.get("ran") and st.get("status") != "handed_over" else None
+        except (ValueError, KeyError, TypeError):
+            t = None
+        if t is not None and (at is None or t > at):
+            best, at = n, t
+    return best
+
+
 def saved(runner: str = "stack_max", exec_dir: Path = EXEC) -> dict:
     """The last computed split, or {} until the gap has been run once."""
     p = Path(exec_dir) / runner / "testnet" / OUT
@@ -659,7 +679,7 @@ def status_line(runner: str = "stack_max", exec_dir: Path = EXEC) -> str:
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    a.add_argument("--runner", default="stack_max")
+    a.add_argument("--runner", default=None, help="the runner whose copy to measure (default: the one the copy runs now, see live_runner)")
     a.add_argument("--address", default=None, help="the testnet account's public address, for its funding")
     x = a.parse_args()
-    print("\n".join(lines(gap(x.runner, address=x.address))))
+    print("\n".join(lines(gap(x.runner or live_runner(), address=x.address))))

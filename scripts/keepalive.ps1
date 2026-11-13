@@ -75,9 +75,15 @@ if ($lines.Count -eq 3) {
     foreach ($l in $lines) {
         if ($l -match '^\s*\$env:(\w+)\s*=\s*"([^"]*)"\s*$') { $values[$Matches[1]] = $Matches[2] }
     }
+    # state\testnet\runner.txt (no secret in it) picks which runner the copy follows, so switching never means editing the key's file.
+    $runnerFile = Join-Path $root "state\testnet\runner.txt"
+    if ($values.ContainsKey("APEX_STACK_TESTNET") -and (Test-Path $runnerFile)) {
+        $chosen = ([string](Get-Content $runnerFile -TotalCount 1)).Trim()
+        if ($chosen) { $values["APEX_STACK_TESTNET"] = $chosen }      # an unknown name fails the check below: the copy does not start
+    }
     if ($values.Count -eq 3 -and $values.ContainsKey("HL_TESTNET_ADDRESS") -and
         $values.ContainsKey("HL_TESTNET_KEY") -and $values["HL_TESTNET_ADDRESS"] -and $values["HL_TESTNET_KEY"] -and
-        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab")) {
+        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k")) {
         $haveTestnet = $true
     }
 }

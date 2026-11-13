@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
@@ -38,7 +39,7 @@ from . import hl_core_exec as hx
 from . import testnet_check as tc
 
 ENV = "APEX_STACK_TESTNET"
-RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab")
+RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k")    # stack_max_1k: stack_max concentrated for a $1,000 account
 SUB = "testnet"
 FILLS = "testnet_fills.jsonl"
 SHADOW_FILLS = "shadow_fills.jsonl"
@@ -62,6 +63,13 @@ NO_BOOK_HOURS = 24
 NO_BOOK_ERROR = "could not immediately match"
 STATUS = "testnet_status.json"
 MAX_CLOIDS = 20_000
+# Switching APEX_STACK_TESTNET to another runner: the account still holds the last runner's book, which its owned.json explains. The new runner's
+# testnet folder takes that snapshot over once, with the files that belong to the account rather than to a runner's rules, and then trades the
+# book to its own targets. check_owned verifies the account against the snapshot as on any start. The old folder's snapshot is renamed, so
+# the account is never claimed by two runners, and its status says where it went.
+HANDOVER = "handover.json"
+HANDED_OVER = "owned.handed_over.json"
+HANDOVER_FILES = ("risk.json", NO_BOOK, "funding_stop.json", "fade_legs.json", "order_gate.json")
 
 
 class Refused(RuntimeError):
@@ -459,6 +467,38 @@ def save_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
     hx._save(p, o)
 
 
+def handover(state: Path, runner_name: str, now: pd.Timestamp) -> Optional[str]:
+    """When this runner's testnet folder has no snapshot and exactly one other runner's has, takes that one over (see HANDOVER). Returns the
+    runner it came from, or None. Two other snapshots: Refused, as which runner the account's book belongs to is then not known."""
+    state = Path(state)
+    if (state / OWNED).exists():
+        return None
+    root = state.parent.parent
+    froms = [n for n in RUNNERS if n != runner_name and (root / n / SUB / OWNED).exists()]
+    if not froms:
+        return None
+    if len(froms) > 1:
+        raise Refused(f"the testnet snapshots of {', '.join(froms)} both claim the account; keep the one that ran last and rename the others' {OWNED}")
+    src = root / froms[0] / SUB
+    state.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for f in HANDOVER_FILES:
+        if (src / f).exists():
+            shutil.copy2(src / f, state / f)
+            copied.append(f)
+    if (src / "shadow").is_dir():
+        shutil.copytree(src / "shadow", state / "shadow", dirs_exist_ok=True)
+        copied.append("shadow/")
+    shutil.copy2(src / OWNED, state / OWNED)                       # last: until it is here the old folder still owns the account
+    (src / OWNED).replace(src / HANDED_OVER)
+    copied.append(OWNED)
+    t = now.isoformat()
+    hx._save(state / HANDOVER, {"t": t, "from": froms[0], "to": runner_name, "files": copied})
+    _status(src, {"ran": t, "status": "handed_over", "to": runner_name,
+                  "reason": f"the testnet copy now runs {runner_name}; this folder's snapshot is {HANDED_OVER}"})
+    return froms[0]
+
+
 def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[str, str] = os.environ, post: Callable = requests.post,
                exchange=None, mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None):
     """(venue, spot). Raises Refused on the URL or the account, which holds the copy; RuntimeError on anything else, which does not."""
@@ -475,6 +515,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     except RuntimeError as e:
         raise Refused(str(e)) from e
     del key
+    handover(state, runner_name, now)                              # only after a runner switch; check_owned below verifies what it took over
     real = HyperliquidTestnetVenue(exchange=ex, post=post)            # checks the URL again, refuses a unified account, loads markets
     listed = testnet_markets(post)
     shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
@@ -542,6 +583,9 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     state = Path(kw.get("state") or "state/hl_core_exec/stack") / SUB
     state.mkdir(parents=True, exist_ok=True)
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    if kw.get("concentrate_equity") is not None:                  # stack_max_1k: concentrated at the testnet book's own equity each cycle
+        from . import stack_exec as se
+        kw = {**kw, "concentrate_equity": se.ACCOUNT}
     try:
         venue, spot = open_venue(runner_name, state, now, env, post, exchange, mids_fn, rates_fn)
     except Refused as e:

@@ -220,6 +220,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(limits_only=True, maxed=True)
         isolated("stack_max_limits", stack_max_limits)
 
+        def stack_max_1k_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, max1k=True)
+        isolated("stack_max_1k_limits", stack_max_1k_limits)
+
         def stack_lab_limits():
             from apex.live import stack_exec
             return stack_exec.hourly(limits_only=True, lab=True)
@@ -293,6 +298,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(maxed=True)                       # full_stack_max, as above
         isolated("stack_max", stack_max)
 
+        def stack_max_1k():
+            from apex.live import stack_exec
+            return stack_exec.hourly(max1k=True)                       # stack_max concentrated at a fixed $1,000: the testnet copy's paper twin
+        isolated("stack_max_1k", stack_max_1k)
+
         def stack_lab():
             from apex.live import stack_exec
             return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, as above
@@ -341,7 +351,7 @@ if __name__ == "__main__":
 
         def testnet_gap():
             from apex.live import testnet_gap as tg
-            g = tg.gap()                                               # why the testnet copy and its paper runner differ; public candles only
+            g = tg.gap(tg.live_runner())                               # why the testnet copy and its paper runner differ; public candles only
             return {k: g.get(k) for k in ("status", "gap_to_paper_prices", "parts")}
         isolated("testnet_gap", testnet_gap)
         isolated("committee", committee)

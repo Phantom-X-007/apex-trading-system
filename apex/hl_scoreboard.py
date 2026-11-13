@@ -69,7 +69,8 @@ def verdicts(shadow: Path) -> Dict[str, str]:
 
 
 RUNNERS: Tuple[Tuple[str, str], ...] = (("paper", "hl_core"), ("stack", "full_stack"), ("stack_c", "full_stack_c"), ("stack_n", "full_stack_n"),
-                                        ("stack_max", "full_stack_max"), ("stack_lab", ""), ("stack_max/testnet", ""))
+                                        ("stack_max", "full_stack_max"), ("stack_max_1k", ""), ("stack_lab", ""), ("stack_max/testnet", ""),
+                                        ("stack_max_1k/testnet", ""))     # stack_max_1k: the $1,000 copy's paper twin, not a scored book (section 69)
 TRANSFER = 0.10              # one cycle's equity change past this is a deposit or withdrawal, not a return (the day limit is 8 %)
 STALE_H = 2.0                # a runner whose journal was last written longer ago than this shows its equity as stale
 

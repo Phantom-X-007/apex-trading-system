@@ -321,3 +321,93 @@ window after 10:00 UTC); they now settle the mtime. Full suite 1,740 passed. No 
 unfinished, and trades/bbo/ctx measured 0.52/0.94/0.70 of gzip size with parquet reads about 1.6x slower (bbo barely
 gains). Apply is still a separate decision.
 
+## Claude agent: outcome_taker (2026-11-13, 01:30 UTC)
+
+Scope: the taker-side outcome market paper book the owner asked for, design fixed by the caller (HL_EDGE section 70 drafted, not
+applied: `C:\Users\User\AppData\Local\Temp\claude\283a49e73fbbc311\8676db67-c9f4-4c9f-abf9-579bd5306212\scratchpad\hl_edge_70_draft.md`;
+docs/HL_EDGE.md not edited). Registered 2026-11-13 before any value was read; the maker figure that motivated it was seen, so only
+positions opened from 2026-11-13 03:00 UTC are written or scored.
+
+Files (mine): new `apex/outcome_taker.py`, new `tests/test_outcome_taker.py`; one step `outcome_taker` added right after `hl_outcomes`
+in `scripts/hl_tick.py` (subprocess under `limited`, 10 min); a counts-only status line (plus an alert when over 2 due hours are
+undecided) in `apex/hl_status.py` after the xyz ORB line; an "Outcome taker" line in `apex/daily_report.py` section 3. Those three shared
+files also carry another agent's uncommitted changes; mine are only those lines. Nothing staged, committed or pushed; no process started
+or stopped; no task registered.
+
+Implementation choices beyond the caller's design (documented in the draft): an hour H is decided once H + 30 min has passed (book window
+shut, in-flight snapshots written); the book is the first snapshot row of that outcome in [H, H + 15 min]; a book empty on either side
+counts as missing so the control is always priced; expired (expiry <= book time) or already-settled outcomes are skipped; fee 0 because
+hl_outcomes has no fee model (fee kept per row); prints deduplicated by tid as maker_score does; settlement is `hl_outcomes.results` plus a
+guard that the outcome has been gone from the books for at least an hour; control side from SHA-256 of (outcome, hour). Snapshot parquet
+files are read under `hl_outcomes.locked()`; the trade feed (unlocked appends) is read with hl_outcomes' half-line-tolerant parser. State:
+`state/outcome_taker/{positions,hours,settlements}.jsonl`. `verdict()` exists but reads nothing before day 28 (2026-12-11 03:00 UTC); it
+is not called by the tick or status.
+
+Tests: `tests/test_outcome_taker.py` 21 passed (netting, No-coin side mapping, 20-trade and $500 thresholds, window edges, stale /
+before-hour / one-sided / expired / missing book, first book used, duplicate prints, idempotence including a crash between the two writes,
+forward-only cut, control determinism and pricing, settlement payout and the one-hour guard, settled market not entered, verdict silent
+before day 28, status counts only and creates nothing, alert, tick order). Full suite `python -m pytest -q -p no:cacheprovider`:
+**1,764 passed, 112 warnings, 189.60 s**, no native crash; another agent was editing shared files during the run, so it is a
+moving-checkout run.
+
+Real `record` not run: it was 01:28 UTC, before the 03:00 start. The 03:06 hourly tick decides 03:00 only once the step's new code is
+loaded (each step imports fresh in a subprocess, so the running `hl_tick --loop` picks it up; the first due hour, 03:00, is decided at the
+04:06 tick, as 03:00 is not due until 03:30). Count only, read-only scan of the 12 closed hours 2026-11-12 13:00 to 2026-11-13 00:00: 42-122
+markets an hour with >= 20 taker trades, 10-27 with |net| >= $500, 10-26 with a usable book (about 20 positions an hour). No price, side or
+return was read.
+
+Next: apply section 70 to docs/HL_EDGE.md (the doc owner; a cluster number is not assigned in the draft), review, commit and push.
+
+## Claude agent: stack_max_1k (2026-11-13, 02:00 UTC)
+
+Scope: a version of stack_max sized for the $1,000 testnet account (design fixed by the caller, HL_EDGE section 69 drafted, not applied:
+`C:\Users\User\AppData\Local\Temp\claude\283a49e73fbbc311\8676db67-c9f4-4c9f-abf9-579bd5306212\scratchpad\hl_edge_69_draft.md`).
+`stack_exec.concentrate(sleeve_targets, equity, min_usd=10, keep_usd=20)` keeps each sleeve's largest legs until every kept leg, with the
+sleeve's gross rescaled onto them, is >= $20 at `equity` (ties by name; HYPE passes through uncounted; a sleeve with no $20 leg is dropped).
+Sleeves: carry (judged at 2x the file weight), trend, ML, macro, bayes_band, and the fade once at entry. Everything after (funding stop,
+net caps, margin fit, gate) is stack_max's. Paper twin `stack_max_1k` concentrates at a fixed $1,000 on its $10,000 paper book; the testnet
+copy (APEX_STACK_TESTNET=stack_max_1k) at its own equity each cycle, in `state/hl_core_exec/stack_max_1k/testnet` beside the twin.
+
+Files (mine): `apex/live/stack_exec.py` (concentrate, concentrate_carry, max_sleeves, _max_1k_extras, run(concentrate_equity=),
+fade_targets(shape=), max_extras(per=), runner_args/hourly(max1k=)), `apex/live/stack_testnet.py` (RUNNERS, ACCOUNT equity for the copy,
+`handover`), `apex/live/testnet_gap.py` (`live_runner`, CLI default), new `tests/test_stack_max_1k.py`; in shared files only these lines:
+`scripts/hl_tick.py` and `scripts/fund_tick.py` (twin's limit pass and pass; fund_tick's gap step measures `live_runner()`),
+`apex/hl_status.py` (twin in the runner list; a handed-over copy is one line, not an alert), `apex/hl_scoreboard.py` (twin and its copy),
+`apex/daily_report.py` (testnet equity/gap follow `live_runner`), `scripts/keepalive.ps1` (allowed name). Other agents' edits in those
+files were preserved. fast_watch takes tn.RUNNERS, so the twin and its copy are watched with no edit there.
+
+Runner switch (new, needed for this): the account holds stack_max's book under `stack_max/testnet/owned.json`. On the first start as
+stack_max_1k, `stack_testnet.handover` copies owned.json, risk.json, no_book.json, funding_stop.json, fade_legs.json, order_gate.json and
+shadow/ into the new folder, renames the old snapshot `owned.handed_over.json`, writes `handover.json`, and sets the old folder's status to
+`handed_over`. check_owned then verifies the account as on any start; two claimants refuse. Without this the switch would REFUSE.
+
+Current targets (2026-11-13 01:30 UTC, offline, prices from the paper venue's last marks; script `scratchpad\analyze_1k.py`): at $1,000
+carry keeps 37/66 legs, trend 11/48, ML 24/32, macro 12/13, bayes_band 2/20. Book handed to the cycle: stack_max_1k 57 perp legs besides
+HYPE (stack_max 85), 5 under $10 at $1,000 (stack_max 24), largest leg 0.090 of equity (gate cap 0.40, nothing blocked). Legs can still
+land under $10 where two sleeves net on one coin or the xyz net cap (about 0.39) cuts a $20 leg.
+
+Checks:
+- stack_max identity, HEAD stack_exec.run vs the tree, byte for byte on the record and every state file (paths normalised; tickets name
+  the folder): real stack_max paper state and real targets, hourly + limit passes 02:06-23:59 on 2026-11-13: **44/44**; synthetic weekend
+  through fade entry/hold/emergency/exit: **28/28**; max_extras on random sleeve files: **400/400**. Script `scratchpad\identity_1k.py`.
+- `tests/test_stack_max_1k.py` 23 passed (concentrate: gross, signs, relative sizes, >= keep_usd, per sleeve, dropped sleeve, no equity,
+  ties, empty, zeros, hedge, carry at 2x; twin: args, wiring, waiting, trades at $1,000 on $10k, limit pass keeps the concentration, fade
+  at entry only, 1k extras, max_sleeves sums to stack_max's; testnet: name, keepalive list, ACCOUNT equity, handover once/back/two
+  claimants/refusal kept, status line; live_runner; gate cap). Touched suites (stack_exec, testnet min order/tracking/gap, fast_watch,
+  hl_status, scoreboard, daily_report, hl_tick, runtime_controls, live_meters, new file): 254 passed.
+- Full suite `python -m pytest -q -p no:cacheprovider`: **1,787 passed, 112 warnings, 188.09 s**, no native crash; moving checkout
+  (another agent's outcome_taker/ledger_verify/ops_audit edits present).
+
+For the owner / root (not done by me):
+1. Review, then set `APEX_STACK_TESTNET=stack_max_1k` in state/testnet/run.ps1 (root does it; I did not read or edit that file).
+2. Restart the testnet loop (`apex.live.stack_testnet --loop`) and the fast watch so both load the new code and the new name; keepalive
+   accepts the name. The first pass hands over the snapshot and rebuilds the account from stack_max's book to the 1k book (dropped legs closed, kept legs resized).
+3. The twin starts in the next fund_tick after the trend/ML targets exist (they do). Its record and the copy's start at the switch;
+   compare with `python -m apex.live.testnet_gap --runner stack_max_1k`. Verdicts only at days 28/56/112/182 after the switch.
+4. Apply section 69 to docs/HL_EDGE.md; commit and push.
+
+Noted, not changed: testnet_status.json last ran 2026-11-13 01:20 UTC; `apex/maker_exec.py` and `apex/live/execution_audit.py` /
+`apex/exec_meter.py` still default to stack_max's testnet fills; the copy concentrates at about $980, so at the margin it can keep a leg
+or two fewer than the twin's fixed $1,000. Nothing staged, committed or pushed; no process started or stopped; no task registered; no
+key, env value or run.ps1 read; no mainnet path.
+

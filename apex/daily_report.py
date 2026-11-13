@@ -36,7 +36,7 @@ def progress(name, days):
 
 def equity_line(end):
     import pandas as pd
-    path = Path("state/hl_core_exec/stack_max/testnet/journal.jsonl")
+    path = Path(f"state/hl_core_exec/{call('live.testnet_gap', 'live_runner')}/testnet/journal.jsonl")     # stack_max, or stack_max_1k after the switch
     rows = [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines() if s.strip()]
     eq = call("live.testnet_gap", "equity_series", rows)
     eq = eq[eq.index < pd.Timestamp(end).tz_localize(None)]
@@ -104,10 +104,11 @@ def book_progress():
 
 
 def gap_lines():
-    saved = read_json("state/hl_core_exec/stack_max/testnet/gap.json")
+    runner = call("live.testnet_gap", "live_runner")                 # the runner the testnet copy runs now
+    saved = read_json(f"state/hl_core_exec/{runner}/testnet/gap.json")
     # The saved output is sufficient; never call gap(), which fetches prices and writes state.
     # status_line carries the same-span figures (testnet, paper over the identical hours, gap) and the split of the gap.
-    short = call("live.testnet_gap", "status_line")
+    short = call("live.testnet_gap", "status_line", runner)
     execution = [s for s in [call("live.testnet_gap", "execution_line", saved)] if s]
     return ([short] + execution) if short else call("live.testnet_gap", "lines", saved)
 
@@ -262,6 +263,7 @@ def build_report(day=None, now=None):
     add("Desk books", book_progress)
     add("Tape lab", lambda: call("tape_lab", "status_line"))
     add("XYZ ORB", lambda: call("xyz_orb", "status_line"))
+    add("Outcome taker", lambda: call("outcome_taker", "status_line"))
     lines += ["", "## 4. Operations", ""]
     add("Hourly tick", lambda: tick_health(end))
     add("Crashes", lambda: crashes(end))

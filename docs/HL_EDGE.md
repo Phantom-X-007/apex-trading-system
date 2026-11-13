@@ -2720,3 +2720,96 @@ figures differed by cents (full_stack_b 9,906.41 against 9,906.95, from prices 1
 Fix: `ledger.run` takes an OS lock (`state/ledger/.writer.lock`), so a second writer waits and then finds the hour done. The
 bare `python -m apex.fund.ledger` now prints usage and writes nothing; writing by hand needs `write`.
 
+## 69. stack_max_1k: stack_max concentrated onto the legs a $1,000 account can hold (registered 2026-11-13, operations, forward only)
+
+Why. The testnet copy of stack_max trades a $1,000 testnet account. Many of stack_max's legs are under Hyperliquid's $10 minimum order at
+that size, so the copy cannot hold its targets: over 2026-11-09 05:05 to 11-12 06:20 UTC tracking was -0.78 % of a -0.69 % gap
+(section 67). On the 2026-11-13 targets stack_max holds 85 perp legs besides HYPE, 24 of them under $10 at $1,000 equity. The owner asked for a
+version sized for $1,000. Its purpose is operations: to measure execution on a book the $1,000 account can actually hold. It is not a new
+strategy, it scores nothing, and no scored book or registered parameter of stack_max changes.
+
+Rule (fixed before anything was run on it, and not to be tuned on results). `stack_exec.concentrate(sleeve_targets, equity, min_usd=10,
+keep_usd=20)`, a pure function: within each sleeve separately, keep the largest legs by |weight| and drop the smallest one at a time until
+every kept leg, after the sleeve's gross is rescaled onto the kept legs, is at least keep_usd at `equity`. The sleeve's gross, each kept leg's
+sign and the kept legs' relative sizes are unchanged. A sleeve that cannot keep one leg at keep_usd is dropped. Ties break by coin name.
+The hedge coin (HYPE) is not counted and passes through as it is; zero weights are left out.
+- Sleeves: the carry (stack_n's netted carry and unlocks, judged at the twice-the-file weight the stack gives it), trend, ML, macro and
+  bayes_band, each on its own; the weekend fade once, at entry, after its stress sizing, and then held to the exit as before.
+- Everything after is stack_max's: the HYPE hedge, the funding stop (a stopped leg goes to 0, not redistributed), the net caps, the margin fit
+  and its cut order, the limits, the emergency exits, the order gate. The gate's caps stay (40 % of equity in one order); on the 2026-11-13
+  targets the largest concentrated leg was 9 % of equity. A sleeve concentrated onto one or two legs could pass 40 %; the gate blocks that order.
+- keep_usd is twice the minimum so that the net caps (about 0.55-0.64 crypto and 0.39 xyz lately) and the margin fit can cut a leg without
+  taking it under $10. Legs can still land under $10 where two sleeves net against each other on one coin.
+
+Two places, one function:
+- Paper twin `stack_max_1k` (state/hl_core_exec/stack_max_1k): rule equity fixed at $1,000. The concentration is worked out as if equity were
+  $1,000, then the weights apply to the paper runner's own equity ($10,000 paper). It runs in both hourly ticks after its own limit pass,
+  in the fast watch, hl_status and the scoreboard, like the other stack runners.
+- The testnet copy, when APEX_STACK_TESTNET=stack_max_1k: concentrated at the testnet book's own equity each cycle. Its state is
+  state/hl_core_exec/stack_max_1k/testnet, beside its twin, so `python -m apex.live.testnet_gap --runner stack_max_1k` compares the copy with
+  the twin and the gap measures execution on the same book. (The copy's equity is about $980, so at the margin its kept legs can differ from
+  the twin's fixed $1,000 by a leg or two.)
+- Switching runners: the account still holds stack_max's book. The new runner's testnet folder takes over the last runner's ownership snapshot
+  once (owned.json, risk, funding stop, no-book list, fade legs, gate counts and the paper shadow), the old snapshot is renamed
+  owned.handed_over.json and its status says where it went, and check_owned verifies the account as on any start. Two claimants refuse.
+
+On the 2026-11-13 01:30 UTC targets at $1,000: carry keeps 37 of 66 legs, trend 11 of 48, ML 24 of 32, macro 12 of 13, bayes_band 2 of 20.
+After netting, the net caps and the margin fit, the book handed to the cycle holds 57 perp legs besides HYPE (stack_max: 85), 5 of them under
+$10 at $1,000 (stack_max: 24).
+
+Proof that stack_max is unchanged: HEAD's stack_exec.run against the working tree's, the whole runner, compared byte for byte after every pass
+(the record and every state file: journal, tickets, gate, venue, spot, risk, last_run, fade legs, funding stop): 44 of 44 hourly and limit
+passes on the real stack_max paper state and the real target files, 28 of 28 passes through a synthetic weekend fade (entry, hold, emergency,
+exit), and max_extras identical in 400 of 400 random sleeve files. stack_max's runner arguments carry no concentration.
+
+Verdicts. This is an execution measurement, not a test of an edge. The gap between the copy and its twin is read only at days 28, 56, 112 and
+182 after the switch, with no change to the rule in between. No running figure is evidence.
+
+Switch: `state/testnet/runner.txt` names the runner the copy follows (keepalive reads it over run.ps1's line, so the key's file is not edited).
+
+Files: apex/live/stack_exec.py, apex/live/stack_testnet.py, apex/live/testnet_gap.py, apex/hl_status.py, apex/hl_scoreboard.py,
+apex/daily_report.py, scripts/hl_tick.py, scripts/fund_tick.py, scripts/keepalive.ps1; tests/test_stack_max_1k.py (new).
+
+## 70. Outcome markets, the taker side: `outcome_taker`, registered forward from 2026-11-13 03:00 UTC (registered 2026-11-13, before any value of it was read)
+
+Why: the status line has shown "Makers -0.0082 a dollar on 786,643 settled trades" (cluster 139, section 17's maker score): in these
+books the resting side lost to settlement on average, so takers gained before fees. That figure was seen before this design, so it
+motivates the rule and is not evidence for it. Only positions opened from 2026-11-13 03:00 UTC are written or scored, ever; no past hour
+is replayed, and no figure of this rule on past data was computed.
+
+The rule, fixed here and not to be tuned:
+
+- Every whole UTC hour H, each outcome market that is listed, unexpired and not settled. Each outcome id is its own Yes/No book (Yes coin
+  `#<id>0`, No coin `#<id>1`, one book), so a question with more than two outcomes gives one market per outcome.
+- Signal: at least 20 recorded taker trades in [H - 1 h, H), each print once by trade id. Net = taker-buy notional less taker-sell notional
+  of the Yes side, with every print stated as Yes as `hl_outcomes.trade_row` and the maker score already state it (a print on the No coin
+  at p is a Yes print at 1 - p with the taker's side turned; notional is Yes price times size).
+- If |net| >= $500, buy $100 of the side takers net bought: Yes at the recorded best ask, No at 1 less the best bid (the one-book model
+  of `hl_outcomes.touch`), from the first recorded snapshot of that outcome at or after H and no more than 15 minutes after it. No position
+  if that book is missing, older than 15 minutes, or empty on either side (both sides are needed to price the control).
+- Fee: `hl_outcomes` has no fee model (the venue charges zero "during initial testing"), so 0 is charged, and each row keeps its fee field
+  so a fee can be applied on re-scoring if the venue starts charging.
+- Held to settlement; 1 a share for the winning side. One position per outcome per hour; no cap on concurrent positions; $100 each.
+- Control: a random side, seeded by (outcome, hour) through SHA-256, the same $100 at the same book's price for that side.
+
+Settlement is the maker score's own reading of the books (`hl_outcomes.results`): an outcome gone from the latest snapshot whose last mid
+was 0.9 or above (Yes) or 0.1 or below (No). One guard is added: it must have been gone for at least an hour, so a book that one snapshot
+failed to fetch is not read as settled. An outcome that vanishes between 0.1 and 0.9 stays unsettled and is not scored. This is a stand-in
+for the venue's settlement record, as it is for the maker score.
+
+Score: per dollar staked (payout / stake - 1 per position) and the total in dollars, the control the same way. Looks at days 28, 56, 112 and
+182 from the start (2026-12-11, 2027-01-08, 2027-03-05, 2027-05-14, 03:00 UTC), each on the positions opened before that date and settled
+by it. **CANDIDATE at a look with t >= 3.9 against zero on per-position returns, a positive mean, and the control's mean at or below zero;
+FAILED at day 182 otherwise.** Positions in the same hour and market are correlated, so t is optimistic; the bar is not lowered for it.
+Nothing but counts (positions opened, settled, open, hours decided) is shown before a look. Reads: 1 cell x 4 looks = 4, the running total
+from 1,264 (section 64) to 1,268, unless sections in between have added reads.
+
+Size, read before the start and as a count only: over the twelve closed hours 2026-11-12 13:00 to 2026-11-13 00:00 UTC, 42 to 122 markets an
+hour had 20 or more taker trades, and 10 to 27 had |net| of $500 or more, of which 10 to 26 had a usable book. About 20 positions an hour,
+nearly 500 a day. No price, side or return was read.
+
+Code: `apex/outcome_taker.py` (`record`, `settle`, `status_line`, `verdict`), run by the hourly tick as its own step right after
+`hl_outcomes`. It reads only what hl_outcomes records, the snapshots under its writer lock and the trade feed; no venue reads, no orders, no
+keys. An hour is decided once its book window has shut (30 minutes after H). State: `state/outcome_taker/{positions,hours,settlements}.jsonl`,
+each position with every input needed to re-score it (counts, buy and sell notional, the book's time, bid, ask and sizes, side, price, fee,
+shares, and the control's side, price and shares). Tests: `tests/test_outcome_taker.py`, offline fixtures only.
