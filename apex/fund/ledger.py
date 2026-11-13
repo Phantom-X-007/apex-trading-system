@@ -1,6 +1,6 @@
 """The forward ledger: each hour, what two registered books hold in units, and what that was set from, written down and time-stamped by outsiders before it earns.
 
-python -m apex.fund.ledger           one hour's line, then its time-stamps (the hourly tick runs this)
+python -m apex.fund.ledger write     one hour's line, then its time-stamps (the hourly tick calls run() itself)
 python -m apex.fund.ledger board     each book against the band its backtest promised, from the checked ledger only
 python apex/fund/ledger_verify.py state/ledger --online     the check anyone can run, with nothing else from APEX
 
@@ -334,9 +334,37 @@ def due(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> bool:
     return (now - pd.Timestamp(json.loads(last)["t"])) >= pd.Timedelta(minutes=MIN_GAP_MIN)
 
 
-def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable = post, send: Callable = _send) -> dict:
+LOCK_WAIT_S = 900.0
+
+
+def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable = post, send: Callable = _send, wait: float = LOCK_WAIT_S) -> dict:
+    """One writer at a time. On 2026-11-13 a run by hand and the hourly tick both wrote seq 114, and the second's time-stamps
+    replaced the first's (the hand-made line was removed, see state/ledger_removed). A second writer now waits, then finds
+    the hour done."""
+    from ..compact import _try_lock, _unlock
+    import time as _time
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder / ".writer.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        stop = _time.monotonic() + wait
+        while True:
+            try:
+                _try_lock(fd)
+                break
+            except OSError:
+                if _time.monotonic() >= stop:
+                    return {"status": "busy: another ledger writer holds the lock"}
+                _time.sleep(0.2)
+        try:
+            return _run(folder, now, fetch, send)
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Callable) -> dict:
     now = pd.Timestamp.now(tz="UTC") if now is None else (now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC"))
     now = now.floor("s")
     iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -429,5 +457,8 @@ if __name__ == "__main__":
         print("\n".join(board_lines()))
     elif sys.argv[1:2] == ["verify"]:
         sys.exit(lv.main(sys.argv[2:] or [str(ROOT)]))
-    else:
+    elif sys.argv[1:] == ["write"]:                           # the hourly tick calls run(); by hand it must be asked for
         print(json.dumps(run(), indent=1, default=str))
+    else:
+        print("usage: python -m apex.fund.ledger board | verify [folder] | write   (write appends this hour's line)", file=sys.stderr)
+        sys.exit(2)

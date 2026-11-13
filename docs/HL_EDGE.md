@@ -2704,3 +2704,19 @@ funding, reads the account's public funding as its own line and closes the split
 06:20 UTC: testnet copy -1.81 %, paper over the same hours -1.12 %, gap -0.69 % (testnet prices -0.40, tracking -0.78, testnet funding
 +0.46, fees and slippage -0.12, paper costs -0.03, rest +0.18). The scoreboard shows that same-span row and flags runner equity older than
 2 hours as stale. The headline -1.89 % against +0.22 % compared different spans.
+
+## 68. A duplicate ledger line, removed within the hour; the ledger now has one writer (2026-11-13, operations, nothing scored changes)
+
+At 01:07 UTC Claude ran `python -m apex.fund.ledger` by hand, taking it for the read-only board, while the hourly tick's
+ledger step ran. Both appended seq 114 on line 113: the hand-made one at 01:07:04Z, the tick's at 01:07:16Z. Anchor files
+are named by seq, so the tick's (written last) replaced the first's: the outside time-stamps cover the tick's line only. The
+offline check failed (line 115 numbered 114, and recomputation off the doubled line).
+
+Repair, 01:20 UTC: the hand-made line was removed, so the chain reads 113, then the tick's 114, as if the manual run had not
+happened. It is kept byte for byte with its hash in `state/ledger_removed/` together with the whole file as it was. Its
+figures differed by cents (full_stack_b 9,906.41 against 9,906.95, from prices 12 s apart). The offline check passes again:
+115 lines, all covered by in-time stamps. Whoever audits the record should know that one appended line was removed, and why.
+
+Fix: `ledger.run` takes an OS lock (`state/ledger/.writer.lock`), so a second writer waits and then finds the hour done. The
+bare `python -m apex.fund.ledger` now prints usage and writes nothing; writing by hand needs `write`.
+

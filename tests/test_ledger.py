@@ -659,3 +659,22 @@ def test_the_online_check_waits_out_a_rate_limit_and_still_raises_other_errors(m
     with pytest.raises(urllib.error.HTTPError):
         lv.info({"type": "x"}, pause=0, sleep=slept.append)
 
+
+
+def test_a_second_writer_waits_for_the_first_and_the_bare_command_does_not_write(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from apex.compact import _try_lock, _unlock
+    from apex.fund import ledger as lg
+    fd = os.open(tmp_path / ".writer.lock", os.O_RDWR | os.O_CREAT)
+    _try_lock(fd)
+    try:
+        assert lg.run(tmp_path, wait=0.3)["status"].startswith("busy")
+        assert not (tmp_path / "ledger.jsonl").exists()
+    finally:
+        _unlock(fd)
+        os.close(fd)
+    r = subprocess.run([sys.executable, "-m", "apex.fund.ledger"], capture_output=True, text=True,
+                       cwd=Path(__file__).resolve().parents[1])
+    assert r.returncode == 2 and "usage" in r.stderr
