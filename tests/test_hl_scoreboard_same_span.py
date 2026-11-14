@@ -82,3 +82,10 @@ def test_since_starts_from_the_cycle_at_or_before_it(tmp_path):
     r = sb.runner_row(ex / "stack_max" / "journal.jsonl", since=pd.Timestamp("2026-11-09 05:03"), until=pd.Timestamp("2026-11-11 00:00"), now=NOW)
     assert r["start"] == pd.Timestamp("2026-11-09 02:06") and r["last"] == pd.Timestamp("2026-11-10 06:18")
     assert r["total"] == pytest.approx(10073.0 / 10148.0 - 1)
+
+
+def test_a_handed_over_copy_is_an_ended_record_not_stale(tmp_path):
+    ex = journals(tmp_path)
+    (ex / "stack_max" / "testnet" / "testnet_status.json").write_text(json.dumps({"status": "handed_over", "to": "stack"}), encoding="utf-8")
+    rows = {l.split()[0]: l for l in sb.runner_lines(tmp_path / "shadow", ex, now=NOW + pd.Timedelta(days=3)) if l.startswith("stack_max")}
+    assert "handed over to stack" in rows["stack_max/testnet"] and "stale" not in rows["stack_max/testnet"]

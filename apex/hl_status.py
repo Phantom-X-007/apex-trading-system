@@ -123,6 +123,53 @@ def _jsonl(p: Path) -> List[dict]:
 FUNDING_STOP_LATE_H = 1.5       # a funding-stopped leg still held this long after its stop was not cut
 
 
+def failed_detail(journal: Path, look_back: int = 48) -> str:
+    """Which orders failed in the latest cycle, why, and for how many cycles in a row (SPX, 2026-11-13: a close with no testnet seller
+    inside the price band failed every hour and the alert never said which order or why). Empty when the journal cannot be read."""
+    try:
+        rows = [json.loads(s) for s in Path(journal).read_text(encoding="utf-8").splitlines()[-look_back:] if s.strip()]
+    except (OSError, ValueError):
+        return ""
+    def failed(r):
+        return {f.get("coin"): str(f.get("error") or "") for f in (r.get("fills") or []) if isinstance(f, dict) and not f.get("ok")}
+    rows = [r for r in rows if r.get("fills")]
+    if not rows or not failed(rows[-1]):
+        return ""
+    parts = []
+    for coin, err in sorted(failed(rows[-1]).items()):
+        n = 0
+        for r in reversed(rows):
+            if coin not in failed(r):
+                break
+            n += 1
+        why = "no resting order inside the price band (thin testnet book), retried each cycle" if "could not immediately match" in err.lower() else err[:80]
+        parts.append(f"{coin}: {why}, {n} cycle{'s' if n != 1 else ''} in a row")
+    return " (" + "; ".join(parts) + ")"
+
+
+STUCK_CLOSE_SHARE = 0.05
+
+
+def stuck_closes_only(journal: Path, equity: float, share: float = STUCK_CLOSE_SHARE) -> bool:
+    """True when every failed order of the latest cycle was a reduce-only order the testnet could not match, and together they are at most
+    share of equity at their mids. Anything unreadable is False, so it alerts."""
+    try:
+        last = next(json.loads(s) for s in reversed(Path(journal).read_text(encoding="utf-8").splitlines()) if s.strip())
+    except (OSError, ValueError, StopIteration):
+        return False
+    bad = [f for f in (last.get("fills") or []) if isinstance(f, dict) and not f.get("ok")]
+    orders = {o.get("coin"): o for o in (last.get("orders") or []) if isinstance(o, dict)}
+    if not bad or equity <= 0:
+        return False
+    total = 0.0
+    for f in bad:
+        o = orders.get(f.get("coin"))
+        if not o or not o.get("reduce_only") or "could not immediately match" not in str(f.get("error") or "").lower():
+            return False
+        total += abs(float(o.get("qty") or 0.0)) * float(o.get("mid") or 0.0)
+    return total <= share * equity
+
+
 def funding_stop_lines(d: Path, now: pd.Timestamp, held: Optional[dict] = None, label: str = "") -> Tuple[List[str], List[str]]:
     """Coins a runner holds out under the funding stop (apex/live/stack_exec.py FUNDING_STOP_RATE), and an alert for one still held after it."""
     stopped = _json(Path(d) / "funding_stop.json").get("stopped") or {}
@@ -176,7 +223,14 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
     if age is not None and age > WATCH_STALE_H:
         bad.append(f"{mode} testnet copy has not run for {age:.0f} h, so its limits are not being checked")
     if run.get("failed"):
-        bad.append(f"{mode} testnet copy's latest cycle had {run['failed']} failed orders")
+        msg = f"{mode} testnet copy's latest cycle had {run['failed']} failed orders" + failed_detail(t / "journal.jsonl")
+        # A close with no testnet seller can only leave a small position the book no longer wants, and it is retried every cycle. Up to
+        # STUCK_CLOSE_SHARE of equity it is a line, not an alert, or it raised the hourly alert all day (SPX, 2026-11-13/14). A failed
+        # opening order, or anything larger, still alerts.
+        if stuck_closes_only(t / "journal.jsonl", float(st.get("equity") or run.get("equity") or 0.0)):
+            lines.append("  " + msg + "; a small close only, so not an alert")
+        else:
+            bad.append(msg)
     if run.get("status") == "error":
         bad.append(f"{mode} testnet copy's latest cycle stopped part way: read {t / 'journal.jsonl'}")
     if risk.get("tripped"):

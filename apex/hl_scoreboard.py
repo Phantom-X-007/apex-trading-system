@@ -162,7 +162,10 @@ def runner_lines(shadow: Path = SHADOW, exec_dir: Optional[Path] = None, now: Op
         scored = row(book, book, shadow) if book else None
         tail = f"  scored {book} {scored['total']:+.2%} over {scored['days']} days" if scored else ""
         tail += f"  ({r['transfers']} transfer left out)" if r["transfers"] else ""
-        if r["stale"] and r["age_h"] <= LATE_H:        # a runner writes only when it trades; the stacks trade once a day on schedule
+        ended = name.endswith("/testnet") and _json(exec_dir / name / "testnet_status.json").get("status") == "handed_over"
+        if ended:                                      # a copy handed to another runner has no more cycles to come: not stale
+            tail += f"  record ended {r['last_write']:%m-%d %H:%M} UTC, handed over to {_json(exec_dir / name / 'testnet_status.json').get('to')}"
+        elif r["stale"] and r["age_h"] <= LATE_H:        # a runner writes only when it trades; the stacks trade once a day on schedule
             tail += f"  equity as of its last trade, {r['last_write']:%m-%d %H:%M} UTC ({r['age_h']:.1f} h ago)"
         elif r["stale"]:
             tail += f"  equity as of {r['last_write']:%m-%d %H:%M} UTC, stale ({r['age_h']:.1f} h): no trade in over a day"

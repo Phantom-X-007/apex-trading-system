@@ -309,3 +309,29 @@ def test_outcome_taker_missing_from_the_tick_is_an_alert(tmp_path):
     (tmp_path / "data" / "hl" / "outcomes").mkdir(parents=True)
     bad = check(**setup(tmp_path), commit_gb=30.0)[1]
     assert any("outcome_taker" in x for x in bad)
+
+
+def test_a_failed_testnet_order_is_named_with_its_reason_and_streak(tmp_path):
+    """SPX, 2026-11-13: one close failed every hour for a day and the alert said only '1 failed orders'."""
+    err = "InvalidOrder: Order could not immediately match against any resting orders. asset=146"
+    rows = [{"ran": f"t{i}", "fills": [{"coin": "SPX", "ok": False, "error": err}, {"coin": "BTC", "ok": True, "error": ""}]} for i in range(3)]
+    rows.insert(0, {"ran": "t", "fills": [{"coin": "SPX", "ok": True, "error": ""}]})
+    j = tmp_path / "journal.jsonl"
+    j.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    d = hl_status.failed_detail(j)
+    assert "SPX: no resting order inside the price band" in d and "3 cycles in a row" in d and "BTC" not in d
+    assert hl_status.failed_detail(tmp_path / "missing.jsonl") == ""
+
+
+def test_a_small_stuck_close_is_a_line_but_a_failed_open_or_a_large_close_alerts(tmp_path):
+    err = "Order could not immediately match against any resting orders."
+    def write(orders, fills):
+        j = tmp_path / "journal.jsonl"
+        j.write_text(json.dumps({"ran": "t", "orders": orders, "fills": fills}), encoding="utf-8")
+        return j
+    spx = {"coin": "SPX", "qty": 64.1, "mid": 0.37, "reduce_only": True}
+    assert hl_status.stuck_closes_only(write([spx], [{"coin": "SPX", "ok": False, "error": err}]), 980.0)          # $24 of $980
+    assert not hl_status.stuck_closes_only(write([{**spx, "reduce_only": False}], [{"coin": "SPX", "ok": False, "error": err}]), 980.0)
+    assert not hl_status.stuck_closes_only(write([{**spx, "qty": 640.0}], [{"coin": "SPX", "ok": False, "error": err}]), 980.0)
+    assert not hl_status.stuck_closes_only(write([spx], [{"coin": "SPX", "ok": False, "error": "Insufficient margin"}]), 980.0)
+    assert not hl_status.stuck_closes_only(tmp_path / "none.jsonl", 980.0)
