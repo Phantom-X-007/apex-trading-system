@@ -1,2 +1,4 @@
 2026-11-13T00:06:52.229148 state\hl_core_exec\paper hlcore-2026-11-11-2026111300 paper: 1 order(s), equity $10,173.21, day loss -0.00% (new risk stops at 1.50%), 0 sent today before this
   ORDER 1/1 PASS: BUY 0.550618 HYPE at about 72.5885, $39.97 (0.4% of equity), market IOC, reduce-only, cuts a short
+2026-11-13T20:07:08.630229 state\hl_core_exec\paper hlcore-2026-11-12-2026111320 paper: 1 order(s), equity $10,170.98, day loss +0.02% (new risk stops at 1.50%), 1 sent today before this
+  ORDER 1/1 PASS: SELL 0.0607541 XMR at about 532.19, $32.33 (0.3% of equity), market IOC, adds to a short toward -0.0204

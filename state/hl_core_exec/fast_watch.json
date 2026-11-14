@@ -1,10 +1,13 @@
 {
- "ran": "2026-11-13T06:10:20.004552",
+ "ran": "2026-11-14T02:00:20.001159",
  "loop": true,
  "every_min": 5,
- "pid": 7180,
+ "pid": 5568,
  "runners": {
   "stack": {
+   "status": "ok"
+  },
+  "stack/testnet": {
    "status": "ok"
   },
   "stack_c": {
@@ -20,9 +23,6 @@
    "status": "ok"
   },
   "stack_max_1k": {
-   "status": "ok"
-  },
-  "stack_max_1k/testnet": {
    "status": "ok"
   }
  },

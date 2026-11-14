@@ -1,11 +1,11 @@
 {
-  "last_attempt": "2026-11-13T06:02:11+00:00",
-  "last_ok": "2026-11-13T06:02:11+00:00",
+  "last_attempt": "2026-11-14T02:02:04+00:00",
+  "last_ok": "2026-11-14T02:02:04+00:00",
   "consecutive_errors": 0,
-  "equity": 100593.7,
-  "last_bar": "2026-11-13 05:00:00",
+  "equity": 100911.74,
+  "last_bar": "2026-11-14 01:00:00",
   "warnings": [
-    "stale coin TON: last bar 2026-06-15 09:00:00, 3620 h behind the others, skipped (delisted?)"
+    "stale coin TON: last bar 2026-06-15 09:00:00, 3640 h behind the others, skipped (delisted?)"
   ],
   "trades": 0,
   "last_error": "2026-11-12T12:02:52+00:00",

@@ -3,3 +3,6 @@
   ORDER 2/4 PASS: SELL 9.15765 HYPE at about 70.0525, $641.52 (6.3% of equity), market IOC, adds to a short toward -1.0318
   ORDER 3/4 PASS: BUY 113.939 WLD at about 0.29997, $34.18 (0.3% of equity), market IOC, adds to a long toward +0.0190
   ORDER 4/4 PASS: SELL 9819.17 kPEPE at about 0.004359, $42.80 (0.4% of equity), market IOC, adds to a short toward -0.0225
+2026-11-13T11:06:59.175628 state\hl_core_exec\stack hlcore-2026-11-11-2026111311 paper: 2 order(s), equity $10,168.90, day loss +0.07% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/2 PASS: BUY 6.8211 HYPE at about 72.9885, $497.86 (4.9% of equity), market IOC, reduce-only, cuts a short
+  ORDER 2/2 PASS: SELL 0.0599856 BNB at about 639.44, $38.36 (0.4% of equity), market IOC, adds to a short toward -0.0496
