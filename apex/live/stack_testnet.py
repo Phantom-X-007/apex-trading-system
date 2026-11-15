@@ -61,6 +61,9 @@ REFUSED = "REFUSED"
 NO_BOOK = "no_book.json"
 NO_BOOK_HOURS = 24
 NO_BOOK_ERROR = "could not immediately match"
+# A testnet market whose own prices sit away from its oracle (BTC, 2026-11-15: every order "Price too far from oracle"). Its opening
+# orders cannot fill either, so it goes to the shadow for a day like a market with no book.
+ORACLE_ERROR = "too far from oracle"
 STATUS = "testnet_status.json"
 MAX_CLOIDS = 20_000
 # Gear (owner, 2026-11-15: "use the $1000 properly, max it out"): every real testnet leg is this many times what the runner's rules size it at.
@@ -445,7 +448,7 @@ class StackTestnetVenue(Venue):
                     fee = self._fee(oid, t0)
         except Exception as e:                                     # ccxt raises many types; none may stop the other orders
             f = Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
-            if NO_BOOK_ERROR in str(e).lower() and not o.reduce_only:
+            if (NO_BOOK_ERROR in str(e).lower() or ORACLE_ERROR in str(e).lower()) and not o.reduce_only:
                 self._mark_no_book(o.coin)
         _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
                                             None if fee is None else float(fee), oid, f.error))

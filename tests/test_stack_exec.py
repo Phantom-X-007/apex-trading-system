@@ -993,6 +993,16 @@ def test_a_testnet_market_with_no_book_goes_to_the_paper_shadow_for_a_day_unless
     assert v.drop_no_book({}) == {"BTC"}
 
 
+
+def test_a_testnet_market_priced_away_from_its_oracle_goes_to_the_shadow_like_one_with_no_book(tmp_path):
+    class Away(FakeEx):
+        def create_order(self, sym, kind, side, amount, price, params):
+            if sym.startswith("ETH/"):
+                raise ValueError('hyperliquid {"statuses":[{"error":"Price too far from oracle asset=3"}]}')
+            return super().create_order(sym, kind, side, amount, price, params)
+    v, _ = tn_open(tmp_path, Away())
+    assert not v.submit(Order("ETH", -1, 5.0, False, 11.0, "0x1")).ok and v.no_book() == {"ETH"}
+
 # ---- funding stop: a held perp leg paying FUNDING_STOP_RATE against it for two hourly prints is cut and held out
 
 FS_T0 = pd.Timestamp("2026-11-10 09:06")
