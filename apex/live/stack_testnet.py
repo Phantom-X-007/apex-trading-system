@@ -73,6 +73,7 @@ GEAR_FILE = Path("state/testnet/gear.txt")
 GEAR_MAX = 5.0
 REAL_MARGIN_MAX = 0.80
 GEAR_SKIP = "skipped: testnet margin over"
+FORCE_FILE = Path("state/testnet/FORCE")      # one pass of the loop trades to its targets now (a new gear or balance), then it is deleted
 
 
 def gear(path: Optional[Path] = None) -> float:
@@ -257,6 +258,21 @@ class StackTestnetVenue(Venue):
         for c, q in pos.items():
             out[c] = out.get(c, 0.0) + q / self.gear                # the runner's units; the account holds gear times this
         return eq + sh_eq, out
+
+    def balance_real(self, targets: dict) -> dict:
+        """Geared copies only (owner, 2026-11-15): the side of the real legs that is larger is cut to the size of the other, so the account
+        is not left net long or short when the legs that would offset it sit on the paper shadow (no testnet market, no testnet book, the
+        HYPE hedge). Shadow legs and the hedge are untouched. Ungeared, the targets are returned as they are."""
+        if self.gear == 1.0:
+            return targets
+        perps = targets["binance_sleeve_perps"]
+        real = {c: float(w) for c, w in perps.items() if w and c != hx.HEDGE_COIN and self.real_coin(c)}
+        long_, short = sum(w for w in real.values() if w > 0), -sum(w for w in real.values() if w < 0)
+        if long_ <= 0 or short <= 0 or abs(long_ - short) <= 1e-12:
+            return targets
+        k_long, k_short = (short / long_, 1.0) if long_ > short else (1.0, long_ / short)
+        out = {c: (w * (k_long if w > 0 else k_short) if c in real else w) for c, w in perps.items()}
+        return {**targets, "binance_sleeve_perps": out}
 
     def real_margin_share(self) -> Optional[float]:
         """The account's margin in use over its value, from the clearinghouse. None when it cannot be read."""
@@ -676,7 +692,11 @@ def one_pass(env: Mapping[str, str] = os.environ) -> dict:
     if name is None:
         return {"status": "off", "reason": f"{ENV} names no runner; one of {', '.join(RUNNERS)}"}
     with se.state_lock():                                          # shared with the paper tick and the fast watch
-        return run_testnet(name, {"state": se.STATE, **se.runner_args(name)}, se.run, env=env)
+        kw = {"state": se.STATE, **se.runner_args(name)}
+        if FORCE_FILE.exists():                                    # the owner's one-off: trade this pass to the targets, then the flag is gone
+            FORCE_FILE.unlink()
+            kw["force"] = True
+        return run_testnet(name, kw, se.run, env=env)
 
 
 LOOP_MINUTE = 20             # after fund_tick's paper pass has begun, so the hour's targets are fresh

@@ -91,3 +91,26 @@ def test_no_gear_leaves_orders_untouched(tmp_path):
     assert v.gear == 1.0 and not math.isnan(v.min_order_usd)
     v.submit(Order("AAA", 1, 12.0, False, 1.0, "0xa"))
     assert ex.sent[0]["amount"] == pytest.approx(12.0)
+
+
+def balancer(g, real):
+    v = object.__new__(tn.StackTestnetVenue)
+    v.gear = g
+    v.real_coin = lambda c: c in real
+    return v
+
+
+def test_a_geared_copy_cuts_its_larger_real_side_to_the_smaller():
+    t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.20, "C": -0.10, "S": 0.30, "HYPE": -1.0}, "hype_sleeve": {"spot_HYPE": 1.0}}
+    out = balancer(4.0, {"A", "B", "C", "HYPE"}).balance_real(t)["binance_sleeve_perps"]
+    assert out["A"] == pytest.approx(0.10)
+    assert out["B"] == pytest.approx(-0.20 / 3) and out["C"] == pytest.approx(-0.10 / 3)      # shorts 0.30 cut to the longs' 0.10
+    assert out["S"] == 0.30 and out["HYPE"] == -1.0                                          # shadow leg and hedge untouched
+    assert t["binance_sleeve_perps"]["B"] == -0.20                                           # the input is not changed
+
+
+def test_balance_leaves_ungeared_or_one_sided_books_alone():
+    t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.30}, "hype_sleeve": {"spot_HYPE": 0.0}}
+    assert balancer(1.0, {"A", "B"}).balance_real(t) is t
+    one = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": 0.30}, "hype_sleeve": {"spot_HYPE": 0.0}}
+    assert balancer(4.0, {"A", "B"}).balance_real(one) is one
