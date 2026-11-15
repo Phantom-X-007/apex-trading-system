@@ -122,3 +122,23 @@ def test_a_geared_copy_holds_no_real_leg_in_an_isolated_only_market():
     out = balancer(4.0, {"A", "B", "ISO"}).balance_real(t, modes)["binance_sleeve_perps"]
     assert out["ISO"] == 0.0 and out["S"] == -0.20                       # a real isolated leg closes; a shadow one is untouched
     assert out["A"] == pytest.approx(0.10) and out["B"] == pytest.approx(-0.10)
+
+
+def test_the_testnets_own_isolated_only_markets_count_even_where_mainnet_is_cross():
+    t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.10, "ZRO": -0.10}, "hype_sleeve": {"spot_HYPE": 0.0}}
+    v = balancer(5.0, {"A", "B", "ZRO"})
+    v.iso_only = {"ZRO"}
+    out = v.balance_real(t, {"ZRO": {"mode": "cross"}})["binance_sleeve_perps"]
+    assert out["ZRO"] == 0.0 and out["A"] == pytest.approx(0.10) and out["B"] == pytest.approx(-0.10)
+
+
+def test_testnet_isolated_reads_only_strict_markets():
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"universe": [{"name": "A", "marginMode": "strictIsolated", "onlyIsolated": True}, {"name": "B"},
+                                 {"name": "C", "marginMode": "noCross"}]}
+
+    assert tn.testnet_isolated(lambda *a, **k: R()) == {"A", "C"}

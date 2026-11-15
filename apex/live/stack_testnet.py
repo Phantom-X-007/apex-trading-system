@@ -123,6 +123,16 @@ def _info(post: Callable, body: dict):
     return r.json()
 
 
+def testnet_isolated(post: Callable = requests.post) -> Set[str]:
+    """Main-venue markets the testnet takes in isolated margin only. They can differ from mainnet's (ZRO, ZK, ASTER: cross there,
+    strictIsolated here, 2026-11-15). Unreadable: empty, and the mainnet modes still apply."""
+    try:
+        return {u["name"] for u in _info(post, {"type": "meta"})["universe"]
+                if u.get("onlyIsolated") or u.get("marginMode") in ("strictIsolated", "noCross")}
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return set()
+
+
 def testnet_markets(post: Callable = requests.post) -> Set[str]:
     """Perp markets the testnet lists now, main venue and builder dex. No main meta, no start; no builder meta, every builder leg on paper."""
     out = {u["name"] for u in _info(post, {"type": "meta"})["universe"] if not u.get("isDelisted")}
@@ -155,6 +165,7 @@ class StackTestnetVenue(Venue):
 
     min_order_usd = MIN_ORDER_USD                                  # stack_exec.run reads it for the sleeves trigger; paper venues have none
     gear = 1.0                                                     # see GEAR_FILE; __init__ sets each copy's own
+    iso_only: Set[str] = frozenset()                               # the testnet's isolated-only markets, read at start when geared
     _marks: Dict[str, float] = {}
 
     def __init__(self, real: HyperliquidTestnetVenue, shadow, listed: Set[str], state: Path, fills: Path, runner_name: str,
@@ -268,7 +279,7 @@ class StackTestnetVenue(Venue):
         if self.gear == 1.0:
             return targets
         from . import stack_exec as se
-        perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and se.isolated(c, modes) else w)
+        perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and (c in self.iso_only or se.isolated(c, modes)) else w)
                  for c, w in targets["binance_sleeve_perps"].items()}
         targets = {**targets, "binance_sleeve_perps": perps}
         real = {c: float(w) for c, w in perps.items() if w and c != hx.HEDGE_COIN and self.real_coin(c)}
@@ -601,6 +612,8 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     listed = testnet_markets(post)
     shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
     venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post, gear=gear())
+    if venue.gear != 1.0:
+        venue.iso_only = testnet_isolated(post)
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
     perp_eq, held = venue.real_account()
