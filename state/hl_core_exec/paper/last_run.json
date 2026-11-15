@@ -1,8 +1,8 @@
 {
- "ran": "2026-11-13T20:07:08.630229",
+ "ran": "2026-11-14T17:06:55.676304",
  "status": "traded",
  "trigger": "schedule",
- "hedge_gap": -6e-05,
+ "hedge_gap": 0.0,
  "failed": 0,
- "last_traded": "2026-11-13T20:07:08.630229"
+ "last_traded": "2026-11-14T17:06:55.676304"
 }

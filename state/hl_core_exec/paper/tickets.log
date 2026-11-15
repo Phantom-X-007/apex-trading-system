@@ -2,3 +2,10 @@
   ORDER 1/1 PASS: BUY 0.550618 HYPE at about 72.5885, $39.97 (0.4% of equity), market IOC, reduce-only, cuts a short
 2026-11-13T20:07:08.630229 state\hl_core_exec\paper hlcore-2026-11-12-2026111320 paper: 1 order(s), equity $10,170.98, day loss +0.02% (new risk stops at 1.50%), 1 sent today before this
   ORDER 1/1 PASS: SELL 0.0607541 XMR at about 532.19, $32.33 (0.3% of equity), market IOC, adds to a short toward -0.0204
+2026-11-14T17:06:55.676304 state\hl_core_exec\paper hlcore-2026-11-13-2026111417 paper: 6 order(s), equity $10,216.25, day loss -0.39% (new risk stops at 1.50%), 0 sent today before this
+  ORDER 1/6 PASS: BUY 70.007 APT at about 0.4708, $32.96 (0.3% of equity), market IOC, adds to a long toward +0.0109
+  ORDER 2/6 PASS: BUY 174.841 CRV at about 0.21073, $36.84 (0.4% of equity), market IOC, adds to a long toward +0.0119
+  ORDER 3/6 PASS: SELL 5.45207 HYPE at about 65.589, $357.60 (3.5% of equity), market IOC, adds to a short toward -0.3492
+  ORDER 4/6 PASS: BUY 104.295 TIA at about 0.35003, $36.51 (0.4% of equity), market IOC, adds to a long toward +0.0092
+  ORDER 5/6 PASS: BUY 126.295 WLD at about 0.26171, $33.05 (0.3% of equity), market IOC, adds to a long toward +0.0095
+  ORDER 6/6 PASS: SELL 8165.67 kPEPE at about 0.00387, $31.60 (0.3% of equity), market IOC, adds to a short toward -0.0113

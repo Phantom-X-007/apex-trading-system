@@ -1,15 +1,15 @@
 {
- "ran": "2026-11-13T21:07:15.277767",
+ "ran": "2026-11-14T18:07:15.557383",
  "status": "traded",
- "trigger": "sleeves",
+ "trigger": "schedule",
  "hedge_gap": -0.0,
  "failed": 0,
- "margin_use": 0.484,
+ "margin_use": 0.494,
  "isolated_cash": 0.0,
  "delisted_legs": [],
  "idle_cash": 0.0,
  "usdc_rates": {
-  "supply": 0.0306603895,
+  "supply": 0.030071929,
   "borrow": 0.05
  },
  "fade_legs": 0,
@@ -23,12 +23,12 @@
   "xyz": 1.0
  },
  "funding_stopped": [],
- "funding_paid": -37.03,
+ "funding_paid": -38.9,
  "notes": [],
- "last_traded": "2026-11-13T21:07:15.277767",
+ "last_traded": "2026-11-14T18:07:15.557383",
  "extra_applied": {
   "ADA": -0.00311,
-  "AVAX": -0.00093,
+  "AVAX": -0.00279,
   "BNB": -0.00539,
   "BTC": -0.00649,
   "DOGE": -0.00382,
@@ -44,7 +44,7 @@
   "DOT": -0.00248,
   "UNI": -0.0024,
   "AAVE": -0.00275,
-  "NEAR": -0.00191,
+  "NEAR": -0.0021,
   "ARB": -0.00221,
   "INJ": 0.00063
  }

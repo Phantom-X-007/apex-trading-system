@@ -6,3 +6,10 @@
 2026-11-13T11:06:59.175628 state\hl_core_exec\stack hlcore-2026-11-11-2026111311 paper: 2 order(s), equity $10,168.90, day loss +0.07% (new risk stops at 4.00%), 0 sent today before this
   ORDER 1/2 PASS: BUY 6.8211 HYPE at about 72.9885, $497.86 (4.9% of equity), market IOC, reduce-only, cuts a short
   ORDER 2/2 PASS: SELL 0.0599856 BNB at about 639.44, $38.36 (0.4% of equity), market IOC, adds to a short toward -0.0496
+2026-11-14T08:07:08.523147 state\hl_core_exec\stack hlcore-2026-11-12-2026111408 paper: 6 order(s), equity $10,203.84, day loss -0.19% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/6 PASS: BUY 85.1248 AERO at about 0.458105, $39.00 (0.4% of equity), market IOC, adds to a long toward +0.0222
+  ORDER 2/6 PASS: SELL 299.663 ENA at about 0.127375, $38.17 (0.4% of equity), market IOC, adds to a short toward -0.0169
+  ORDER 3/6 PASS: SELL 7.40444 HYPE at about 69.6515, $515.73 (5.1% of equity), market IOC, adds to a short toward -1.0318
+  ORDER 4/6 PASS: BUY 3422.7 W at about 0.00948, $32.45 (0.3% of equity), market IOC, adds to a long toward +0.0148
+  ORDER 5/6 PASS: SELL 35.8036 XRP at about 0.98408, $35.23 (0.3% of equity), market IOC, adds to a short toward -0.0407
+  ORDER 6/6 PASS: SELL 0.0356439 ZEC at about 907.6, $32.35 (0.3% of equity), market IOC, adds to a short toward -0.0214

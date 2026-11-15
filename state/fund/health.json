@@ -1,8 +1,8 @@
 {
-  "last_attempt": "2026-11-14T02:06:58+00:00",
-  "last_ok": "2026-11-14T02:06:58+00:00",
+  "last_attempt": "2026-11-15T01:06:54+00:00",
+  "last_ok": "2026-11-15T01:06:54+00:00",
   "consecutive_errors": 0,
   "reason": "ok",
   "failed_orders": 0,
-  "equity": 101762.17
+  "equity": 102562.33
 }
