@@ -197,3 +197,22 @@ def test_checkpoint_never_publishes_unverified_second_account_observation(tmp_pa
         owned = json.loads((venue.state / tn.OWNED).read_text(encoding="utf-8"))
         assert not owned["perp"], "an account read after verification must not be adopted"
     assert not ex.calls
+
+
+def test_the_venue_liquidating_this_runners_own_leg_explains_the_gap(tmp_path):
+    venue, spot, ex = build(tmp_path)
+    venue.own("0xaa")
+    hx._save(venue.state / tn.OWNED, {**hx._load(venue.state / tn.OWNED), "perp": {"BTC": -0.5}, "at_ms": 1000})
+    ex.fills = [{"coin": "BTC", "sz": "0.5", "side": "B", "cloid": None, "time": 1001, "tid": 7,
+                 "liquidation": {"liquidatedUser": "mock-account", "markPx": "101", "method": "market"}}]
+    tn.check_owned(venue, spot, venue.state)
+
+
+def test_a_liquidation_of_another_account_explains_nothing(tmp_path):
+    venue, spot, ex = build(tmp_path)
+    venue.own("0xaa")
+    hx._save(venue.state / tn.OWNED, {**hx._load(venue.state / tn.OWNED), "perp": {"BTC": -0.5}, "at_ms": 1000})
+    ex.fills = [{"coin": "BTC", "sz": "0.5", "side": "B", "cloid": None, "time": 1001, "tid": 7,
+                 "liquidation": {"liquidatedUser": "someone-else", "markPx": "101", "method": "market"}}]
+    with pytest.raises(tn.Refused, match="BTC held"):
+        tn.check_owned(venue, spot, venue.state)

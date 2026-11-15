@@ -259,13 +259,18 @@ class StackTestnetVenue(Venue):
             out[c] = out.get(c, 0.0) + q / self.gear                # the runner's units; the account holds gear times this
         return eq + sh_eq, out
 
-    def balance_real(self, targets: dict) -> dict:
-        """Geared copies only (owner, 2026-11-15): the side of the real legs that is larger is cut to the size of the other, so the account
-        is not left net long or short when the legs that would offset it sit on the paper shadow (no testnet market, no testnet book, the
-        HYPE hedge). Shadow legs and the hedge are untouched. Ungeared, the targets are returned as they are."""
+    def balance_real(self, targets: dict, modes: Optional[Dict[str, dict]] = None) -> dict:
+        """Geared copies only (owner, 2026-11-15). First, no real leg in a market that takes isolated margin only: the venue opens it at that
+        market's top leverage, so at gear its own margin is thin (ZRO at 10x was liquidated on a 5 % move, 2026-11-15 02:20). Then the side
+        of the real legs that is larger is cut to the size of the other, so the account is not left net long or short when the legs that would
+        offset it sit on the paper shadow (no testnet market, no testnet book, the HYPE hedge). Shadow legs and the hedge are untouched.
+        Ungeared, the targets are returned as they are."""
         if self.gear == 1.0:
             return targets
-        perps = targets["binance_sleeve_perps"]
+        from . import stack_exec as se
+        perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and se.isolated(c, modes) else w)
+                 for c, w in targets["binance_sleeve_perps"].items()}
+        targets = {**targets, "binance_sleeve_perps": perps}
         real = {c: float(w) for c, w in perps.items() if w and c != hx.HEDGE_COIN and self.real_coin(c)}
         long_, short = sum(w for w in real.values() if w > 0), -sum(w for w in real.values() if w < 0)
         if long_ <= 0 or short <= 0 or abs(long_ - short) <= 1e-12:
@@ -502,7 +507,9 @@ def check_owned(venue: StackTestnetVenue, spot, state: Path) -> dict:
             raise Refused("fill history coverage is incomplete; reconcile before resuming")
         replay = bool(bad) or "accounted_fill_ids" in o
         for f in fills:
-            if str(f.get("cloid") or "").lower() not in ours:
+            liquidated = (isinstance(f.get("liquidation"), dict) and str(f["liquidation"].get("liquidatedUser") or "").lower()
+                          == str(getattr(venue, "address", "")).lower() and f.get("coin") in exp)
+            if str(f.get("cloid") or "").lower() not in ours and not liquidated:    # the venue's liquidation of this runner's own leg counts
                 continue
             if f.get("tid") is None or f.get("time") is None:
                 raise Refused("owned fill lacks stable identity/time; reconcile before resuming")

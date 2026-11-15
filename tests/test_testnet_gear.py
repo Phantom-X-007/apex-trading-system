@@ -113,4 +113,12 @@ def test_balance_leaves_ungeared_or_one_sided_books_alone():
     t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.30}, "hype_sleeve": {"spot_HYPE": 0.0}}
     assert balancer(1.0, {"A", "B"}).balance_real(t) is t
     one = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": 0.30}, "hype_sleeve": {"spot_HYPE": 0.0}}
-    assert balancer(4.0, {"A", "B"}).balance_real(one) is one
+    assert balancer(4.0, {"A", "B"}).balance_real(one) == one
+
+
+def test_a_geared_copy_holds_no_real_leg_in_an_isolated_only_market():
+    t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.10, "ISO": -0.20, "S": -0.20}, "hype_sleeve": {"spot_HYPE": 0.0}}
+    modes = {"ISO": {"mode": "strictIsolated"}, "S": {"mode": "strictIsolated"}, "A": {"mode": "cross"}, "B": {"mode": "cross"}}
+    out = balancer(4.0, {"A", "B", "ISO"}).balance_real(t, modes)["binance_sleeve_perps"]
+    assert out["ISO"] == 0.0 and out["S"] == -0.20                       # a real isolated leg closes; a shadow one is untouched
+    assert out["A"] == pytest.approx(0.10) and out["B"] == pytest.approx(-0.10)

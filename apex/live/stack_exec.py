@@ -738,7 +738,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
     balance = getattr(venue, "balance_real", None)          # the geared testnet copy: its real legs long and short in equal size
     if balance is not None and base is not None:
-        targets = balance(targets)
+        targets = balance(targets, modes)
     exits = sorted(held - set(fade)) if not limits_only else hot        # weekend legs due out: closed even if the carry targets are stale
     exits = sorted(set(exits) | set(still))                 # a funding-stopped leg too
     rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=MAX_DD, max_day=MAX_DAY_LOSS, max_order_frac=MAX_ORDER_FRAC, exits=exits)
