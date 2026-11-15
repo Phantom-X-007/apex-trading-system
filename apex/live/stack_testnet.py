@@ -63,6 +63,29 @@ NO_BOOK_HOURS = 24
 NO_BOOK_ERROR = "could not immediately match"
 STATUS = "testnet_status.json"
 MAX_CLOIDS = 20_000
+# Gear (owner, 2026-11-15: "use the $1000 properly, max it out"): every real testnet leg is this many times what the runner's rules size it at.
+# The runner sees the account's real equity and its real legs divided by the gear, so its targets, limits and order gate work in the same units
+# as on paper, while the account holds gear times the exposure. Its drawdown and day-loss halts read the real equity, so they fire on real losses.
+# The paper shadow legs (the HYPE hedge, markets the testnet does not list) are not geared. Read from state/testnet/gear.txt each pass; missing
+# or unreadable is 1 (no gear). Hyperliquid's own per-coin leverage caps (3-10x here) bound it: past REAL_MARGIN_MAX of equity in margin, no
+# order that adds exposure is sent.
+GEAR_FILE = Path("state/testnet/gear.txt")
+GEAR_MAX = 5.0
+REAL_MARGIN_MAX = 0.80
+GEAR_SKIP = "skipped: testnet margin over"
+
+
+def gear(path: Optional[Path] = None) -> float:
+    """The testnet copy's gear, 1 to GEAR_MAX. Anything unreadable or out of range is 1, never more."""
+    try:
+        g = float(Path(GEAR_FILE if path is None else path).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 1.0
+    return g if math.isfinite(g) and 1.0 <= g <= GEAR_MAX else 1.0
+
+
+def _geared(o: Order, g: float) -> Order:
+    return Order(o.coin, o.side, o.qty * g, o.reduce_only, o.mid, o.cloid)
 # Switching APEX_STACK_TESTNET to another runner: the account still holds the last runner's book, which its owned.json explains. The new runner's
 # testnet folder takes that snapshot over once, with the files that belong to the account rather than to a runner's rules, and then trades the
 # book to its own targets. check_owned verifies the account against the snapshot as on any start. The old folder's snapshot is renamed, so
@@ -130,10 +153,13 @@ class StackTestnetVenue(Venue):
     name = "hyperliquid-testnet"
 
     min_order_usd = MIN_ORDER_USD                                  # stack_exec.run reads it for the sleeves trigger; paper venues have none
+    gear = 1.0                                                     # see GEAR_FILE; __init__ sets each copy's own
     _marks: Dict[str, float] = {}
 
     def __init__(self, real: HyperliquidTestnetVenue, shadow, listed: Set[str], state: Path, fills: Path, runner_name: str,
-                 address: str, post: Callable = requests.post):
+                 address: str, post: Callable = requests.post, gear: float = 1.0):
+        self.gear = float(gear) if math.isfinite(float(gear)) and float(gear) >= 1.0 else 1.0
+        self.min_order_usd = MIN_ORDER_USD / self.gear              # in the runner's units: a geared order clears the minimum at this size
         self.real, self.ex, self.shadow = real, real.ex, shadow
         self._marks = {}
         self.listed = {c for c in listed if c not in PAPER_ON_TESTNET and market_symbol(self.ex, c) in self.ex.markets}
@@ -229,8 +255,17 @@ class StackTestnetVenue(Venue):
         sh_eq, sh_pos = self.shadow.account()                      # the shadow starts at 0, so its equity is its P&L
         out = dict(sh_pos)
         for c, q in pos.items():
-            out[c] = out.get(c, 0.0) + q
+            out[c] = out.get(c, 0.0) + q / self.gear                # the runner's units; the account holds gear times this
         return eq + sh_eq, out
+
+    def real_margin_share(self) -> Optional[float]:
+        """The account's margin in use over its value, from the clearinghouse. None when it cannot be read."""
+        try:
+            j = _info(self._post, {"type": "clearinghouseState", "user": self.address})
+            v = float(j["marginSummary"]["accountValue"])
+            return float(j["marginSummary"]["totalMarginUsed"]) / v if v > 0 else float("inf")
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return None
 
     def own(self, cloid: str) -> None:
         """Written before the order goes, so a crash after it still explains the position at the next start."""
@@ -287,6 +322,13 @@ class StackTestnetVenue(Venue):
         return f"{VENUE_SKIP} ${MIN_ORDER_USD:.0f} ({'reduce-only' if o.reduce_only else 'opening'} ${usd:.2f}, {why})"
 
     def venue_order(self, o: Order, pos: Mapping[str, float]) -> Tuple[Optional[Order], str]:
+        """The geared view of _venue_order: the order and the position in the account's units, the answer back in the runner's."""
+        if self.gear == 1.0 or not self.real_coin(o.coin):
+            return self._venue_order(o, pos)
+        r, note = self._venue_order(_geared(o, self.gear), {**pos, o.coin: float(pos.get(o.coin, 0.0)) * self.gear})
+        return (None if r is None else _geared(r, 1.0 / self.gear)), note
+
+    def _venue_order(self, o: Order, pos: Mapping[str, float]) -> Tuple[Optional[Order], str]:
         """The Executioner asks this before the order gate: (the order to send, a note) or (None, why it is skipped). A real leg's order
         under the minimum is skipped, except a reduce-only order that closes the whole position, which the venue takes. A reduce-only order
         whose gap is at least ROUND_UP_FROM of the minimum is raised to the minimum, never past the position: it can only take risk off.
@@ -322,6 +364,22 @@ class StackTestnetVenue(Venue):
         return None, self._skip(o, gap if gap < MIN_ORDER_USD else sent, why)
 
     def submit(self, o: Order) -> Fill:
+        """A real leg's order goes at gear times its size, and its fill comes back in the runner's units. An order that adds exposure is not
+        sent while the account's margin is past REAL_MARGIN_MAX of its value, or cannot be read."""
+        if self.gear == 1.0 or not self.real_coin(o.coin):
+            return self._submit(o)
+        if not o.reduce_only:
+            share = self.real_margin_share()
+            if share is None or share > REAL_MARGIN_MAX:
+                why = f"{GEAR_SKIP} {REAL_MARGIN_MAX:.0%} of equity" + ("" if share is None else f" ({share:.0%})")
+                _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side,
+                                                       "qty": o.qty * self.gear, "usd": round(abs(o.qty) * o.mid * self.gear, 2),
+                                                       "reduce_only": False, "why": why})
+                return Fill(o.coin, False, 0.0, None, why)
+        f = self._submit(_geared(o, self.gear))
+        return Fill(f.coin, f.ok, None if f.filled_qty is None else float(f.filled_qty) / self.gear, f.avg_px, f.error)
+
+    def _submit(self, o: Order) -> Fill:
         if not self.real_coin(o.coin):
             f = self.shadow.submit(o)
             _append(self.state / SHADOW_FILLS, {**_fill_line(self.runner, "shadow", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok,
@@ -519,7 +577,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     real = HyperliquidTestnetVenue(exchange=ex, post=post)            # checks the URL again, refuses a unified account, loads markets
     listed = testnet_markets(post)
     shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
-    venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post)
+    venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post, gear=gear())
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
     perp_eq, held = venue.real_account()
@@ -595,7 +653,7 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     except Exception as e:                                         # ccxt, requests and a missing key raise many types
         return _status(state, {"ran": now.isoformat(), "status": "fallback_paper", "reason": f"TESTNET NOT STARTED, paper only: {type(e).__name__}: {str(e)[:300]}"})
     rec = run_fn(**{**kw, "state": state}, now=now, limits_only=limits_only, built=(venue, spot))
-    st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow"}
+    st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow", "gear": venue.gear}
     try:
         save_owned(venue, spot, state)
         _, pos = venue.account()

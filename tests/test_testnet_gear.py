@@ -1,0 +1,93 @@
+"""The testnet copy's gear: real legs at gear times the runner's size, seen back in the runner's units, and the margin stop on new exposure.
+Stand-in exchange and temporary state only; nothing here reaches a network."""
+import json
+import math
+
+import pytest
+import requests
+
+from apex.desk.execution import Order
+from apex.live import stack_testnet as tn
+from tests.test_testnet_min_order import venue
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("network access in an offline test")
+    monkeypatch.setattr(requests.Session, "request", refuse)
+
+
+def geared(tmp_path, held, g, margin=0.10):
+    v, ex = venue(tmp_path, held)
+    v.gear = g
+    v.real_margin_share = lambda: margin
+    return v, ex
+
+
+@pytest.mark.parametrize("text,want", [("4", 4.0), ("2.5\n", 2.5), ("0.5", 1.0), ("9", 1.0), ("nan", 1.0), ("inf", 1.0), ("x", 1.0), ("", 1.0)])
+def test_the_gear_file_is_read_between_1_and_the_cap_and_anything_else_is_1(tmp_path, text, want):
+    p = tmp_path / "gear.txt"
+    p.write_text(text, encoding="utf-8")
+    assert tn.gear(p) == want
+
+
+def test_no_gear_file_is_no_gear(tmp_path):
+    assert tn.gear(tmp_path / "missing.txt") == 1.0
+
+
+def test_an_opening_order_goes_at_gear_times_and_its_fill_comes_back_in_runner_units(tmp_path):
+    v, ex = geared(tmp_path, {}, 4.0)
+    f = v.submit(Order("AAA", 1, 5.0, False, 1.0, "0xa"))
+    assert ex.sent[0]["amount"] == pytest.approx(20.0)                       # $5 of the runner's is $20 on the account
+    assert f.ok and f.filled_qty == pytest.approx(5.0)
+    line = json.loads((tmp_path / tn.FILLS).read_text(encoding="utf-8").splitlines()[0])
+    assert line["qty"] == pytest.approx(20.0)                                # the fill log keeps the account's size
+
+
+def test_the_minimum_is_judged_on_the_geared_size(tmp_path):
+    v, _ = geared(tmp_path, {}, 4.0)
+    new, why = v.venue_order(Order("AAA", 1, 3.0, False, 1.0, "0xa"), {})
+    assert new is not None and new.qty == pytest.approx(3.0) and why == ""   # $12 on the account clears $10
+    new, why = v.venue_order(Order("AAA", 1, 2.0, False, 1.0, "0xb"), {})
+    assert new is None and "under the $10 minimum" in why                   # $8 does not
+
+
+def test_a_whole_close_in_runner_units_closes_the_whole_real_position(tmp_path):
+    v, ex = geared(tmp_path, {"AAA": 40.0}, 4.0)
+    new, _ = v.venue_order(Order("AAA", -1, 10.0, True, 1.0, "0xa"), {"AAA": 10.0})
+    assert new is not None and new.qty == pytest.approx(10.0)
+    v.submit(new)
+    assert ex.sent[0]["amount"] == pytest.approx(40.0) and ex.sent[0]["params"]["reduceOnly"] is True
+
+
+def test_no_new_exposure_past_the_margin_line_or_when_margin_cannot_be_read(tmp_path):
+    for margin in (0.81, None):
+        v, ex = geared(tmp_path / str(margin), {}, 4.0, margin=margin)
+        f = v.submit(Order("AAA", 1, 5.0, False, 1.0, "0xa"))
+        assert not f.ok and f.error.startswith(tn.GEAR_SKIP) and not ex.sent
+
+
+def test_a_reduction_goes_even_past_the_margin_line(tmp_path):
+    v, ex = geared(tmp_path, {"AAA": 40.0}, 4.0, margin=0.95)
+    f = v.submit(Order("AAA", -1, 5.0, True, 1.0, "0xa"))
+    assert f.ok and ex.sent[0]["amount"] == pytest.approx(20.0)
+
+
+def test_the_runner_sees_real_legs_divided_by_the_gear():
+    class Shadow:
+        def account(self):
+            return 5.0, {"HYPE": -2.0}
+
+    v = object.__new__(tn.StackTestnetVenue)
+    v.shadow, v.gear = Shadow(), 4.0
+    v.real_account = lambda: (1000.0, {"AAA": 40.0})
+    eq, pos = v.account()
+    assert eq == 1005.0 and pos == {"HYPE": -2.0, "AAA": 10.0}             # real equity, real legs in runner units, shadow unchanged
+
+
+def test_no_gear_leaves_orders_untouched(tmp_path):
+    v, ex = venue(tmp_path, {})
+    assert v.gear == 1.0 and not math.isnan(v.min_order_usd)
+    v.submit(Order("AAA", 1, 12.0, False, 1.0, "0xa"))
+    assert ex.sent[0]["amount"] == pytest.approx(12.0)

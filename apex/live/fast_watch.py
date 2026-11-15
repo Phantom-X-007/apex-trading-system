@@ -106,6 +106,7 @@ def mark_testnet(state: Path, mids: Dict[str, float], address: str, post: Callab
     """The testnet copy as StackTestnetVenue sees it: real legs from the testnet's clearinghouse, valued at its own marks, plus the paper shadow."""
     eq, pos, px, marks, spot = mark_paper(Path(state) / "shadow", mids)
     owned = hx._load(Path(state) / tn.OWNED).get("perp") or {}
+    g = tn.gear()                                           # real legs in the runner's units, as StackTestnetVenue.account gives them
     for dex in [""] + (["xyz"] if any(c.startswith("xyz:") for c in owned) else []):
         j = tn._info(post, {"type": "clearinghouseState", "user": address, **({"dex": dex} if dex else {})})
         eq += float(j["marginSummary"]["accountValue"])
@@ -113,7 +114,7 @@ def mark_testnet(state: Path, mids: Dict[str, float], address: str, post: Callab
             p = a.get("position") or {}
             q = float(p.get("szi") or 0.0)
             if q:
-                pos[p["coin"]] = pos.get(p["coin"], 0.0) + q
+                pos[p["coin"]] = pos.get(p["coin"], 0.0) + q / g
                 px[p["coin"]] = abs(float(p.get("positionValue") or 0.0) / q)
     return eq, pos, px, marks, spot
 
