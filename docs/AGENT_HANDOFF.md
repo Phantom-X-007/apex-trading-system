@@ -411,3 +411,44 @@ Noted, not changed: testnet_status.json last ran 2026-11-13 01:20 UTC; `apex/mak
 or two fewer than the twin's fixed $1,000. Nothing staged, committed or pushed; no process started or stopped; no task registered; no
 key, env value or run.ps1 read; no mainnet path.
 
+
+## Codex completion check (2026-11-13, 01:46 UTC)
+
+See `docs/COMPLETION_CHECK_2026-11-13.md` for current evidence and unresolved operations.
+Owned changes: ledger snapshot/concurrent-anchor fix and regression, ops audit's incomplete-process classification and regression, corrected stale compaction instructions, completion report and this appended handoff.
+Final full suite: 1,787 passed, 112 warnings, 226.14 seconds, exit 0 (`reports/completion_check_20261113_final.xml`). Moving checkout: other agents committed `b4c2ca1` during the check. No files staged or committed by this check.
+All 288 parquet dry runs complete; summary `reports/tape_parquet_summary_20261113.json`. No active parquet conversion. Image build and isolated imports/round-trip passed. Offline ledger PASS (115 entries); online recheck INCOMPLETE after 600 seconds. November 12 evidence push confirmed; no new remote restore established.
+Runtime at 01:41 UTC: testnet/watch running but fingerprints differ from newly changed source; recorder identity unverified, fresh tape across 135 markets, 2,387,553 structurally valid rows in the checked closed hour. New stack_max_1k switch/restarts were not performed. New outcome_taker forward window begins 03:00 UTC. No operational approvals requested or consumed by this check.
+
+## Claude pass (2026-11-13, 06:00-06:40 UTC), committed 66d0050
+
+- fund_tick (the PC's tick) lacked outcome_taker; 03:00-05:00 UTC were decided by one catch-up run at 06:10 (counts only, HL_EDGE 70 note).
+  test_hl_tick now fails if any hl_tick step is missing from fund_tick.
+- keepalive's evidence backup never started on 2026-11-13 (quoted path broke cmd /c). Fixed; the S4U run then pushed 3,266 files.
+  daily_report has an "Evidence copy off the PC" line.
+- hl_scoreboard: "stale" only past 26 h (stacks trade daily); 2-26 h reads "equity as of its last trade".
+- Today's ledger online check FAILed at 01:22 on line 114's anchors (the concurrent append Codex's uncommitted ledger_verify change covers).
+  A rerun with the working tree is writing reports/ledger_online/rerun_2026-11-13.txt (outside the daily report's file pattern).
+- Codex's uncommitted files (ledger_verify.py, ops_audit.py, their tests, TAPE_COMPACTION.md, COMPLETION_CHECK, its handoff section) left as they are.
+- 06:29 UTC: testnet switched to `stack` (HL_EDGE 71, owner's request), runner.txt=stack, loops restarted by keepalive. First cycle 70/72 filled (SPX, PUMP: no testnet liquidity; retried next cycle). Ledger online rerun with the working tree: PASS (120 lines).
+
+## Claude catch-up (2026-11-15, 04:20-04:40 UTC)
+
+Work since the last entry (times +0800 commit time), all pushed on `feat/agent-desk`:
+- cadcb54 (11-13): testnet followed `stack` (HL_EDGE 71). a443684 (11-14): status names a failed testnet order and its streak; a small stuck close is a line, not an alert.
+- 11-15, e0110d2..3a25546: the testnet copy takes a gear (real legs = gear x runner size, no new exposure past 80% margin); keepalive honours
+  `state/testnet/RESTART`; `state/testnet/FORCE` trades one pass; real legs balanced long vs short; no real isolated-only leg, read from the
+  testnet's own margin table (ZRO, ZK, ASTER differ from mainnet); a market far from its oracle or with no book goes to the shadow for a day;
+  a held real leg that cannot fill is closed; dust in a bookless market is skipped.
+- Now: `runner.txt` = stack_max, `gear.txt` = 5. 04:20 UTC cycle traded, 0 failed, equity $980.34, 34 real / 31 shadow legs.
+  Earlier: 02:28 one REFUSED cycle (ZRO held 0 vs runner -57.5, cleared), 03:31 one fallback_paper (ConnectionError reading margin mode).
+  Fast watch ok every 5 min.
+- Tape current (write age 12 s); closed 03:00 hour: bbo 172,794 rows/128 coins, book 1,176,160 rows/129 coins, 0 malformed.
+- Ledger online: 2026-11-14 PASS (137 lines), 2026-11-15 PASS (160 lines).
+- Ops audit marks all five services "unverified": 7 Python processes were inaccessible to enumeration. Logs/tape show them alive.
+- Codex's Nov 13 ledger_verify / ops_audit fixes, tests, TAPE_COMPACTION and COMPLETION_CHECK committed as c7780ff.
+  Full suite before commit: **1,819 passed, 112 warnings, 194.60 s** (run with `-p no:faulthandler`; the first attempt with faulthandler on
+  ended in a faulthandler traceback dump with no test failure shown; not investigated).
+
+Still open: outcome_taker forward window collecting (verdicts only at checkpoint dates); no server; no fresh off-machine restore test.
+No process started or stopped, no flag file written, no key or run.ps1 read.
