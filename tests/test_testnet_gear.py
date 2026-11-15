@@ -97,6 +97,7 @@ def balancer(g, real):
     v = object.__new__(tn.StackTestnetVenue)
     v.gear = g
     v.real_coin = lambda c: c in real
+    v.no_book = lambda now=None: set()
     return v
 
 
@@ -142,3 +143,10 @@ def test_testnet_isolated_reads_only_strict_markets():
                                  {"name": "C", "marginMode": "noCross"}]}
 
     assert tn.testnet_isolated(lambda *a, **k: R()) == {"A", "C"}
+
+
+def test_a_held_real_leg_whose_orders_cannot_fill_is_closed():
+    t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.10, "SPX": -0.05}, "hype_sleeve": {"spot_HYPE": 0.0}}
+    v = balancer(5.0, {"A", "B", "SPX"})
+    v.no_book = lambda now=None: {"SPX"}
+    assert v.balance_real(t)["binance_sleeve_perps"]["SPX"] == 0.0

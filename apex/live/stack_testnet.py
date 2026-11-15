@@ -282,7 +282,8 @@ class StackTestnetVenue(Venue):
         if self.gear == 1.0:
             return targets
         from . import stack_exec as se
-        perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and (c in self.iso_only or se.isolated(c, modes)) else w)
+        stuck = self.no_book()                                     # held for real, but its orders cannot fill: closed, then the shadow takes it
+        perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and (c in self.iso_only or c in stuck or se.isolated(c, modes)) else w)
                  for c, w in targets["binance_sleeve_perps"].items()}
         targets = {**targets, "binance_sleeve_perps": perps}
         real = {c: float(w) for c, w in perps.items() if w and c != hx.HEDGE_COIN and self.real_coin(c)}
