@@ -150,3 +150,13 @@ def test_a_held_real_leg_whose_orders_cannot_fill_is_closed():
     v = balancer(5.0, {"A", "B", "SPX"})
     v.no_book = lambda now=None: {"SPX"}
     assert v.balance_real(t)["binance_sleeve_perps"]["SPX"] == 0.0
+
+
+def test_dust_in_a_market_with_no_book_is_skipped_not_failed(tmp_path):
+    v, ex = venue(tmp_path, {"SPX": -1.0})
+    v.no_book = lambda now=None: {"SPX"}
+    new, why = v.venue_order(Order("SPX", 1, 1.0, True, 0.35, "0xa"), {"SPX": -1.0})
+    assert new is None and why.startswith(tn.VENUE_SKIP) and not ex.sent
+    v.no_book = lambda now=None: set()
+    new, _ = v.venue_order(Order("SPX", 1, 1.0, True, 0.35, "0xb"), {"SPX": -1.0})
+    assert new is not None                                                 # with a book, the whole close still goes

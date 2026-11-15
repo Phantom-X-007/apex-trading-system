@@ -378,6 +378,8 @@ class StackTestnetVenue(Venue):
             return o, ""
         held = abs(float(pos.get(o.coin, 0.0)))
         if o.reduce_only and held and abs(o.qty) >= held * (1 - 1e-6):
+            if o.coin in self.no_book():                           # dust in a market with nobody to take it: left, not failed every hour
+                return None, self._skip(o, gap, "dust in a market with no testnet book")
             return o, ""                                           # a whole close, which the venue takes below its minimum
         if o.reduce_only and held and gap >= MIN_ORDER_USD * ROUND_UP_FROM - 1e-9:
             px = sent_price(self.ex, sym, o.mid, o.side)
