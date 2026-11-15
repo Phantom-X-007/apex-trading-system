@@ -137,6 +137,10 @@ def audit(root=Path("."), now=None, processes=None):
     root = Path(root).resolve()
     rows, denied = process_snapshot() if processes is None else (processes, 0)
     services = runtime(root, rows)
+    if denied:
+        for service in services.values():
+            if service["status"] == "missing":
+                service["status"] = "unverified"
     tape = tape_audit(root / "data/hl/tape", now)
     issues = [f"{name}: {s['status']}" for name, s in services.items() if s["status"] != "running"]
     for name, service in services.items():

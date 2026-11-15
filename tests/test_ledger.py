@@ -131,6 +131,16 @@ def test_fractions_follow_each_runner():
     assert lv.fractions("stack", {**body, "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": 0.0}}) == {"BTC": 0.2, "HYPE": 0.1}
 
 
+def test_verifier_snapshot_does_not_call_valid_new_append_an_orphan(world):
+    folder = three_hours(world)
+    snapshot = lv.replay(folder)
+    tick(world, T0 + pd.Timedelta(hours=4))
+    a = lv.anchors(folder, snapshot["hashes"])
+    assert not a["problems"]
+    assert len(a["covered"]) == len(snapshot["hashes"])
+    assert a["concurrent_anchors_left_out"] > 0
+
+
 def test_one_hour_by_hand():
     reg = L.REGISTRY
     prev = {"equity": 1000.0, "units": {"BTC": 2.0, "spot:HYPE": 10.0, "HYPE": -10.0}, "marks": {"BTC": 100.0, "spot:HYPE": 40.0, "HYPE": 40.0}, "applied": {"BTC": 0.2, "spot:HYPE": 0.4, "HYPE": -0.4}}

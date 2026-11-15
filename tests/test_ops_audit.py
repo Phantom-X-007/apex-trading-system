@@ -44,3 +44,10 @@ def test_audit_reports_missing_services_and_rejects_naive_time(tmp_path):
     assert "watch: missing" in r["attention"]
     with pytest.raises(ValueError, match="timezone"):
         ops.audit(tmp_path, now=datetime(2026, 11, 12), processes=[])
+
+
+def test_inaccessible_process_inventory_is_unverified_not_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(ops, 'process_snapshot', lambda: ([], 1))
+    report = ops.audit(tmp_path)
+    assert report['services']['recorder']['status'] == 'unverified'
+    assert 'recorder: missing' not in report['attention']

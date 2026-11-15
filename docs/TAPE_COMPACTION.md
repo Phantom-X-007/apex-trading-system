@@ -57,7 +57,7 @@ refuses the move while an unlocked writer has the source open; a detected change
 during the move restores it. Files that grow remain CSV. Existing parquet-plus-CSV
 pairs are left alone rather than recompacting a tail or interrupted transaction.
 
-Only after all checks, including the exception below, pass:
+Only after all checks pass and a specific migration is approved:
 
 ```powershell
 python -m apex.compact --root data/hl/tape --format parquet --apply --backup data/hl/_before_compact/tape --summary
@@ -68,41 +68,33 @@ deleted. `reclaimed_bytes` is the active tape reduction, not newly free disk:
 retaining backups initially consumes the parquet size in additional space.
 `freeable_bytes` is the originals' size. Backup deletion is the owner's decision.
 
-## Required ownership exception
+## Execution cache correction and measurements
 
-Permitted tape data reads now use the helper. The remaining CSV literal in
-`apex/live/execution_audit.py` is its cache signature; data reads already delegate
-to `tape_lab._read`. An offline reproduction shows a missing-to-parquet transition
-reuses a cached missing result: cached coverage 0%, fresh coverage 100%. Ordinary
-CSV-to-parquet conversion and a later CSV tail invalidate correctly.
+The earlier ownership exception is resolved in source: execution audit now uses
+`hour_signature`, and the missing-to-parquet cache regression is an ordinary
+passing test with no xfail marker. This corrects the earlier 0% cached versus
+100% fresh coverage discrepancy. It does not authorize migration or restarts.
 
-The regression in `tests/test_tape_io.py` is explicitly strict xfail; running it
-with `--runxfail` reproduces the failure. **This is a failed acceptance check,
-not permission to apply.** The task excludes `apex/live/*`; authorization for this
-specific change is pending:
+The November 13 completion check finished 288 hourly dry runs: 72 hours each of
+book, trades, BBO and context across November 6, 8 and 9. Each successful row has
+per-reader input digests. `reports/tape_parquet_summary_20261113.json` records the
+aggregate, with no missing hours and no parquet files in the active tape root.
 
-```diff
- from ..tape_lab import _read
-+from ..tape_io import hour_signature
-@@
--                p = Path(tape) / kind / f"{h:%Y-%m-%d}" / f"{h:%H}.csv.gz"
--                try:
--                    st = p.stat()
--                    signature.append([st.st_mtime_ns, st.st_size])
--                except FileNotFoundError:
--                    signature.append(None)
-+                signature.append(hour_signature(tape, kind, f"{h:%Y-%m-%d}", f"{h:%H}"))
-```
+Parquet size relative to gzip was 41.0% for book, 52.2% for trades, 94.3% for BBO
+and 69.7% for context. The measured read times were respectively 3.14x, 1.61x,
+1.27x and 3.52x the CSV times. These are samples from multiple runs, not a
+controlled latency benchmark or full strategy replay. Storage savings therefore
+come with a measured read-time cost in this implementation. Retained originals
+also mean conversion initially uses additional disk space.
 
-After authorization, apply this change, remove the xfail marker, rerun the
-regression/full suite and repeat the batch dry run before applying. Long-lived
-processes importing old readers require a separately authorized reload before
-using converted history; no restarts are authorized by this task.
+Long-lived processes importing old readers require a separately authorized
+reload before using converted history. No parquet migration or process restart
+was performed by this completion check.
 
 ## Draft HL_EDGE entry: Codex tape parquet
 
 Operations only; nothing scored changes. Added mixed CSV/parquet reads and
 closed-day preparation with per-reader input digests, shared-lock publication
 and retained originals. Open-day writer format is unchanged. Measurements and
-final verification results follow below when complete. No migration proceeds
-while the excluded execution-audit cache regression remains unresolved.
+verification are recorded in `docs/COMPLETION_CHECK_2026-11-13.md`. The execution
+cache correction is complete; applying a migration remains a separate decision.

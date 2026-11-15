@@ -586,9 +586,20 @@ def anchors(folder: Path, hashes: List[str], online: bool = False, get: Callable
                     bitcoin.setdefault(seq, None)
         times.append(best)
         parsed.append(seen)
+    concurrent_anchors_left_out = 0
+    extension = None
     for f in root.glob("*.*") if root.exists() else []:
         seq = f.name.split(".")[0]
         if seq.isdigit() and int(seq) >= len(hashes):
+            # Online checks can outlive an hourly append. Accept only a fully
+            # verified extension of exactly the prefix being checked; never
+            # count its anchors as proof for this older snapshot.
+            if extension is None:
+                extension = replay(folder)
+            if (not extension["problems"] and extension["hashes"][:len(hashes)] == hashes
+                    and int(seq) < len(extension["hashes"])):
+                concurrent_anchors_left_out += 1
+                continue
             problems.append(f"{f.name}: line {int(seq)} was time-stamped but is not in the ledger")
     covered: List[Optional[float]] = [None] * len(times)
     run = None
@@ -596,7 +607,8 @@ def anchors(folder: Path, hashes: List[str], online: bool = False, get: Callable
         if times[i] is not None:
             run = times[i] if run is None else min(run, times[i])
         covered[i] = run
-    return {"covered": covered, "parsed": parsed, "problems": problems, "signatures_unchecked": unchecked, "bitcoin": bitcoin, "pending": pending}
+    return {"covered": covered, "parsed": parsed, "problems": problems, "signatures_unchecked": unchecked,
+            "bitcoin": bitcoin, "pending": pending, "concurrent_anchors_left_out": concurrent_anchors_left_out}
 
 
 def coverage_problems(a: dict) -> List[str]:
