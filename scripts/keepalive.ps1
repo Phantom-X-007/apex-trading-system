@@ -88,6 +88,31 @@ if ($lines.Count -eq 3) {
     }
 }
 
+# A restart the owner asked for: state\testnet\RESTART makes this run stop the testnet copy and the fast watch (the PIDs their locks
+# name, only if they are python) so they start again below on the current code, runner.txt and gear.txt. The loops run in the task's
+# own session, where an ordinary window cannot stop them (2026-11-15). Never while a pass holds the runners' state lock, so no order
+# is cut off mid-cycle; the flag then waits for the next run.
+$restartFlag = Join-Path $root "state\testnet\RESTART"
+if (Test-Path $restartFlag) {
+    if (Test-Path (Join-Path $root "state\hl_core_exec\.lock")) {
+        Note "restart requested, waiting: a runner pass holds state\hl_core_exec\.lock"
+    } else {
+        foreach ($n in @("stack_testnet", "fast_watch")) {
+            $pidFile = Join-Path $root "state\locks\$n.pid"
+            if (-not (Test-Path $pidFile)) { continue }
+            $procId = 0
+            if (-not [int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$procId)) { continue }
+            $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+            if ($p -and $p.ProcessName -match '^pythonw?$') {
+                Stop-Process -Id $procId -Force
+                Note "stopped $n PID $procId on the owner's restart request"
+            }
+        }
+        Remove-Item -LiteralPath $restartFlag -Force
+        Start-Sleep -Seconds 3
+    }
+}
+
 # Paper limits work without keys; configured testnet limits inherit the same identity as the runner.
 if (-not (Running "apex.live.fast_watch --loop" "fast_watch")) {
     Launch "apex.live.fast_watch --loop" "state\testnet\fast_watch.log" $haveTestnet
