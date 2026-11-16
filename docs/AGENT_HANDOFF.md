@@ -567,3 +567,8 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - Phone layout (<=860 px): one-row header (tap the health state for the 7 services and the clock), iOS-style bottom tab bar (Overview, Strategies, Go live, Runners, More = the drawer), every table becomes one card per row (labels from the column headers), confirm dialog as a bottom sheet, 16 px inputs (no iPhone zoom), safe-area padding, toasts above the tab bar.
 - Fixes: the confirm dialog showed an empty "Type to confirm" box on actions without a phrase (CSS overrode [hidden]); its footer said "Paper and testnet only" on mainnet controls; Stop app is hidden on phones (it would cut the phone off).
 - Phone access is on (the-plug-xe-69.tail3fa9ca.ts.net, self-check reachable); team links: Vito, Nino. Their phones still need the owner's Tailscale invite.
+## 2026-11-16 Claude: trading desk home page and the owner's brand (HL_EDGE 84)
+
+- New home page `#/desk` (apex/app/trading.py, /api/desk): live account from Hyperliquid userFills (feed, closed positions, win rate net of fees, open positions), paper books rebuilt from journal fills (verified against paper venues; HYPE spot leg included), strategy winning-day rings, equity chart, book leaderboard that filters the closed-positions table. Refreshes every 15 s. tests/test_trading_desk.py.
+- Brand: the owner's mark and wordmark traced to vector (static/icons/apex-mark.svg, apex-word.svg; inline in index.html), brand green #D6FB3E replaces #B6FF1F across the app, new home-screen icons and favicon. On phones the lockup sits in the header and the drawer clears the status bar.
+- Owner steps left: invite Vito and Nino to the Tailscale network; the five Go live steps.

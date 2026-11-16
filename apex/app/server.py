@@ -30,6 +30,7 @@ from pathlib import Path
 from . import controls as C
 from . import data as D
 from . import remote as R
+from . import trading as T
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
@@ -95,6 +96,7 @@ def routes():
         "/api/attention": lambda q: {"growth_lost": D.growth_lost()},
         "/api/research": lambda q: D.research(),
         "/api/strategies": lambda q: D.strategies(),
+        "/api/desk": lambda q: T.desk(),
         "/api/mainnet": lambda q: D.mainnet(),
         "/api/services": lambda q: D.services(),
         "/api/logs": lambda q: {"logs": D.logs_list()},
