@@ -1327,4 +1327,13 @@ def overview() -> dict:
             flags.append({"runner": b, "flag": f"CIRCUIT L{c.get('level')}"})
     return {"now": iso_now(), "health": {"bad": h.get("bad"), "at": h.get("at"), "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
             "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
-            "flags": flags, "machine": machine()}
+            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief()}
+
+
+def _mainnet_brief() -> dict:
+    try:
+        from apex.live import mainnet as _mn
+        a = _mn.armed()
+        return {"armed": bool(a), "cap": _mn.config().get("cap_usd"), "since": (a or {}).get("at")}
+    except Exception as e:
+        return {"error": type(e).__name__}

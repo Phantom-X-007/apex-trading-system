@@ -99,7 +99,10 @@ function moneyPill(kind) {
   return kind === "testnet" ? '<span class="pill money-tn" title="Hyperliquid practice exchange: real orders, demo money">testnet demo</span>'
     : '<span class="pill money-paper" title="Simulated money at real market prices">paper</span>';
 }
-const NO_REAL_MONEY = `<div class="nomoney"><b>No real money is in this system.</b> <span>Paper accounts are simulations at real market prices. The testnet account trades on Hyperliquid's practice exchange with demo funds. There is no mainnet path anywhere in APEX.</span> <a href="#/guide">How to read this app</a></div>`;
+function moneyBanner(mn) {
+  if (mn && mn.armed) return `<div class="nomoney" style="border-left-color:var(--loss)"><b style="color:var(--loss)">Real money is armed.</b> <span>The mainnet pilot trades your Hyperliquid account, sized on at most $${num(mn.cap, 0)}, since ${when(mn.since)}. Paper and testnet accounts are unchanged.</span> <a href="#/golive">Go live: halt, flatten or disarm</a></div>`;
+  return `<div class="nomoney"><b>No real money is trading.</b> <span>Paper accounts are simulations at real market prices. The testnet account trades on Hyperliquid's practice exchange with demo funds. The mainnet pilot is built and disarmed: it trades only after you arm it on Go live.</span> <a href="#/guide">How to read this app</a></div>`;
+}
 
 
 /* ------------------------------------------------------------------------------------------ what each warning means */
@@ -499,7 +502,7 @@ pages.overview = async () => {
   ];
   const board = boardTable(o.runners, o.books, tn, true);
   view.innerHTML = verdict +
-    NO_REAL_MONEY +
+    moneyBanner(o.mainnet) +
     `<div class="figures">${figs.map((f) => `<div class="fig" title="${esc(f[3] || "")}"><div class="k">${f[0]}</div><div class="v">${f[1]}</div><div class="s">${f[2]}</div></div>`).join("")}</div>` +
     `<div class="grid g-main"><div class="stack">
       <section class="panel"><div class="panel-head"><h2>Accounts</h2><span class="hint">Hover a name for what it is. Click a row to open it.</span></div>${board}</section>
@@ -1020,7 +1023,7 @@ pages.guide = async () => {
     <table><tbody>${rows([
       [moneyPill("paper") + " Paper", "Simulated money. Orders are filled in software at real Hyperliquid prices, and real funding rates are charged, so the result shows what the strategy would have done. The Fund and the Crypto book each started with $100,000 of simulated money; each stack runner started with $10,000."],
       [moneyPill("testnet") + " Testnet", "Hyperliquid's practice exchange. Orders are real and fill against other testnet traders, so slippage and fees are real, but the funds are demo money that cannot be withdrawn. This is the step before real money."],
-      ["Real money", "None. APEX has no mainnet path. Going live would need new code and your decision after the forward results come in."]])}</tbody></table>
+      ["Real money", "None until you arm it. The mainnet pilot (Go live) runs stack_combo on your own Hyperliquid account at the shares you approve, sized on at most $5,000, flattening at a 10 % drawdown or a 3 % day. It signs with an API wallet that cannot withdraw."]])}</tbody></table>
    </section>
    <section class="panel"><h2>The accounts</h2><table><tbody>${rows(acct)}</tbody></table>
     <p class="small muted" style="margin-top:10px">The Fund and the Crypto book run the same three strategies on the same coins. The Crypto book is the plain version; the Fund puts a CIO and a risk officer around it (its advisory committee is switched off until a model provider is set). If the Fund drifts away from the Crypto book, one of them is doing something unexpected. The stack runners are a separate family: they trade the Hyperliquid books in docs/HL_EDGE.md, and one of them is copied to the testnet account.</p>
@@ -1142,7 +1145,7 @@ async function render() {
   try {
     if (key !== lastKey) view.innerHTML = '<div class="empty">Loading…</div>';
     await pages[page](arg || undefined);
-    if (key === lastKey) window.scrollTo(0, y); else { window.scrollTo(0, 0); view.focus({ preventScroll: true }); }
+    if (key === lastKey) window.scrollTo(0, y); else { window.scrollTo(0, 0); view.focus({ preventScroll: true }); view.classList.remove("enter"); void view.offsetWidth; view.classList.add("enter"); setTimeout(() => view.classList.remove("enter"), 400); }
     lastKey = key;
   } catch (e) {
     view.innerHTML = head("Could not load this page", esc(e.message)) + `<button class="ghost" data-goto="reload">Reload</button>`;
