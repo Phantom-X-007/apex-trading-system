@@ -26,6 +26,7 @@ The app's "How to read this" page explains every account, number and control in 
 | Paper scoring | `state/fund/hl_shadow` summaries and daily parquet curves; estate shadow rules. Annualised figures under four weeks are not shown |
 | Forward tests | every non-runner block of `hl_status.check()` |
 | Research & registry | `apex.registry`, cluster verdicts in `docs/ESTATE_LEDGER.md`, the forward ledger, the latest online ledger check |
+| Strategies | every strategy and arbitrage, stack by stack (stack_best on the testnet account first), each with what it does, how far it has been tested (fully tested and passed, first read promising, tested weak, not tested alone, failed) and its forward record; then the books scored on paper in no stack, then the retired ones. Built from `data.CATALOG` and `data.STACKS`, joined to the scorers' own files |
 | Services | the last fund tick step by step in plain words (raw log folded underneath), session-loop locks (`apex.singleton.held`) and PIDs, Windows scheduled tasks (`schtasks`, read-only), tape freshness, ticks, child errors, latest ops audit, jobs |
 | Logs, Docs, Control log | whitelisted logs (redacted), docs and reports, `state/app/audit.jsonl` |
 
@@ -67,3 +68,6 @@ cleared from the fee watch from the overview, only when no scored book can trade
 `growth_seen.json` under `acknowledged`.
 
 On a phone-width window the side bar becomes one scrolling row of sections.
+
+Jobs added on 2026-11-16: "Run a stack_best paper pass now" and "Re-run the order-book twin test" (`python -m apex.twin_tape`). The stat-arb
+"Score now" job imported `hl_xyz` from the wrong package and could not have run; fixed, and `tests/test_app.py` now imports every inline job's names.

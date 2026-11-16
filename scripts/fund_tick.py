@@ -230,6 +230,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(limits_only=True, everything=True)
         isolated("stack_all_limits", stack_all_limits)
 
+        def stack_best_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, best=True)
+        isolated("stack_best_limits", stack_best_limits)
+
         def stack_lab_limits():
             from apex.live import stack_exec
             return stack_exec.hourly(limits_only=True, lab=True)
@@ -312,6 +317,11 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(everything=True)                  # stack_max plus the chassis rules (HL_EDGE section 73)
         isolated("stack_all", stack_all)
+
+        def stack_best():
+            from apex.live import stack_exec
+            return stack_exec.hourly(best=True)                        # stack_all plus the owner's three forward picks (HL_EDGE section 76)
+        isolated("stack_best", stack_best)
 
         def stack_lab():
             from apex.live import stack_exec

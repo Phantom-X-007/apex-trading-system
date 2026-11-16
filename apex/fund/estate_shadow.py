@@ -576,5 +576,62 @@ def chassis_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = CH
     return out, notes
 
 
+OWNER_PICK_WEIGHT = 0.12       # each owner-picked rule in stack_best, the share each chassis rule has in stack_all (HL_EDGE section 76)
+
+
+def _closed_1h(path: Path, now: pd.Timestamp) -> Optional[pd.DataFrame]:
+    raw = pd.read_parquet(path) if Path(path).exists() else None
+    if raw is None or not len(raw):
+        return None
+    raw = raw[raw.index + HOUR <= now]
+    if not len(raw) or (now - (raw.index[-1] + HOUR)) > pd.Timedelta(hours=LAB_STALE_H):
+        return None
+    return raw
+
+
+def superatr_extras(now: pd.Timestamp, root: Path = HOURS_DIR, bars_path: Path = BARS, weight: float = OWNER_PICK_WEIGHT):
+    """Weights for stack_exec's extras hook: what superatr_stop_1h (PAXG, cluster 214) and superatr_breadth (10 perps, cluster 219) hold now,
+    each at `weight` of equity as its record is scored (breadth: a coin a tenth). The size is the open lots' unsold share, so a take-profit
+    level already sold shows as a smaller leg. A market with stale bars adds nothing and is named."""
+    out: Dict[str, float] = {}
+    notes = []
+    try:
+        market_check("superatr_stop_1h", [COIN])
+        b5 = pd.read_parquet(bars_path) if Path(bars_path).exists() else pd.DataFrame()
+        h1 = g.resample(b5, "1h") if len(b5) else b5
+        h1 = h1[h1.index + HOUR <= now] if len(h1) else h1
+        if len(h1) and (now - (h1.index[-1] + HOUR)) <= pd.Timedelta(hours=LAB_STALE_H):
+            size = float(g.simulate_superatr(h1, prm=g.SUPERATR_STOP).attrs.get("open_size", 0.0))
+            if size:
+                out[COIN] = weight * size
+        else:
+            notes.append("superatr_stop_1h: PAXG bars stale, adds nothing")
+    except Exception as e:
+        notes.append(f"superatr_stop_1h: {type(e).__name__}, adds nothing")
+    market_check("superatr_breadth", BREADTH)
+    per, stale = weight / len(BREADTH), []
+    for coin in BREADTH:
+        raw = _closed_1h(Path(root) / f"{coin}_1h.parquet", now)
+        if raw is None:
+            stale.append(coin)
+            continue
+        size = float(g.simulate_superatr(raw, prm=g.SUPERATR_STOP).attrs.get("open_size", 0.0))
+        if size:
+            out[coin] = out.get(coin, 0.0) + per * size
+    if stale:
+        notes.append(f"superatr_breadth: {len(stale)} coins without fresh bars this hour")
+    return out, notes
+
+
+def lab_family_extras(now: pd.Timestamp, family: str = "bayesian_trend", root: Path = HOURS_DIR, weight: float = OWNER_PICK_WEIGHT):
+    """One lab family (cluster 225) as stack weights: its side on each lab coin now, a coin a twentieth of `weight`, as lab_extras sizes it."""
+    market_check(f"lab_{family}", LAB_COINS)
+    pos = lab_positions(now, root).get(family, {})
+    per = weight / len(LAB_COINS)
+    out = {c: per * s for c, s in pos.items() if s}
+    notes = [] if pos else [f"lab_{family}: no fresh venue bars, adds nothing"]
+    return out, notes
+
+
 if __name__ == "__main__":      # last, so every function run() calls is defined
     print(json.dumps(run(), indent=1, default=str))

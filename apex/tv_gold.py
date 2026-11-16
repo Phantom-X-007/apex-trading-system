@@ -126,10 +126,12 @@ def simulate_superatr(d: pd.DataFrame, sig: Optional[pd.Series] = None, prm: Opt
         if pos != 0 and not np.isnan(a[i]):
             avg = float(np.average([x["px"] for x in lots], weights=[max(x["left"], 1e-12) for x in lots]))
             levels = [avg + pos * m * a[i] for m in prm["atr_tp"]] + [avg * (1 + pos * pc / 100) for pc in prm["pct_tp"]]
+    open_size = float(pos * sum(lot["left"] for lot in lots))    # what is still held after the last bar: side times the lots' unsold share
     for lot in lots:
         finish(lot, c[-1], True)                                  # marked at the last close; not a finished trade
     out = pd.DataFrame(rows, columns=["time", "side", "units", "gross", "open"])
     out.attrs["pyramiding"] = prm["pyramiding"]
+    out.attrs["open_size"] = open_size
     return out
 
 

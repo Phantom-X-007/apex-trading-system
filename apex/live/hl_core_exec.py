@@ -39,6 +39,21 @@ SPOT_SYMBOL = "HYPE/USDC"
 LIMITS = RiskLimits(max_gross=1.5, max_coin=0.40, max_turnover=2.0, max_data_age_h=48.0)
 BAND = 0.003                 # no order for a gap under this share of equity
 MIN_NOTIONAL = 10.0
+
+
+def planner_min(venue) -> float:
+    """The smallest order the planner sends, in the runner's units. A geared testnet copy states its own (the venue minimum over its gear, since
+    each leg is sent at gear times the runner's size) and its venue_order check then judges each order at the size really sent. Without this a
+    $1,000 copy at gear 5 dropped every leg under 1 % of equity although it would have cleared the $10 minimum geared (2026-11-16, stack_best:
+    the added rules' legs were all skipped). Paper venues state none and keep MIN_NOTIONAL."""
+    own = getattr(venue, "min_order_usd", None)
+    try:
+        own = float(own) if own is not None else None
+    except (TypeError, ValueError):
+        own = None
+    return min(MIN_NOTIONAL, own) if own is not None and own > 0 and own == own else MIN_NOTIONAL
+
+
 MAX_DD = 0.10
 MAX_DAY_LOSS = 0.03
 RUN_EVERY_H = 20
@@ -232,7 +247,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     today = str(now.date())
     gate = OrderGate(state, now, limits.max_coin, float(st["day_start"]) if st.get("day") == today and st.get("day_start") is not None else None,
                      MAX_DAY_LOSS if max_day is None else max_day, HEDGE_COIN, label=str(state), venue=venue.name)     # can only take orders away
-    ex = Executioner(venue, band=BAND, min_notional=MIN_NOTIONAL, max_order_frac=max_order_frac,
+    ex = Executioner(venue, band=BAND, min_notional=planner_min(venue), max_order_frac=max_order_frac,
                      slice_usd=SLICE_USD if venue.name != "paper" else None, gate=gate)          # paper fills at the mid, so slicing would only add time
     rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
 

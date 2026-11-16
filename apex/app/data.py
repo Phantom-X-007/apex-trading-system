@@ -23,8 +23,8 @@ EXEC = STATE / "hl_core_exec"
 TESTNET = STATE / "testnet"
 APP = STATE / "app"
 TESTNET_SUB = "testnet"
-RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all")
-TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all")
+RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best")
+TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best")
 LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record")
 LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit watch", "hl_outcomes_trades": "Outcome trade feed",
               "hl_outcomes_record": "Outcome book recorder"}
@@ -764,6 +764,9 @@ STATARB_BOOKS = {
     "xa_pairs_gated": "The same spreads, entering only when the expected move pays three round trips of fees and slippage and the position is not paying funding.",
     "twin_gated": "One asset listed twice on Hyperliquid (SK Hynix twice, KOSPI vs EWY, Nikkei vs EWJ, same name on two dexes): trade the gap back, only when it pays three round trips.",
     "lever_gated": "Leveraged ETFs against their index (SOXL vs 3x SMH, KORU vs 3x EWY): trade a day's drift back, only when it pays three round trips.",
+    "twin_tape": "The twins on the recorded order book at real bid and ask: short the rich listing, buy the cheap one when the gap is 1 % off its 30-day norm, out at 0.25 %. Both legs cross the spread.",
+    "twin_maker": "The same trades with resting limit orders at the best price on both legs, crossing whatever is unfilled after 5 minutes.",
+    "twin_tight": "Resting orders at a third of the gap: in at 0.30 %, out at 0.10 %, because the real cost on these markets is a few basis points.",
 }
 
 
@@ -785,6 +788,163 @@ def statarb() -> dict:
         books.append({"name": name, "what": what, **v, "backtest": (s.get("backtest") or {}).get(name), "holding": (s.get("holding") or {}).get(name, []), "curve": curve})
     return {"ran": s.get("ran"), "ran_age_s": age_of(s.get("ran")), "start": s.get("start"), "bar": s.get("bar"), "books": books, "now": s.get("now") or [],
             "errors": s.get("book_errors"), "missing": not s}
+
+
+# ------------------------------------------------------------------------------------------------ every strategy, where it runs
+# where: testnet = a part of stack_all, which the testnet account copies; runner = a $10,000 paper runner sending simulated orders;
+# fund = a $100,000 paper fund; forward = scored daily on paper with no orders; retired = tested and dropped (from the registry).
+# tested: passed, weak (kept in a stack at the owner's request on a weak record), failed, promising (first read only), none.
+CATALOG = [
+    # in stack_all, so on the testnet account
+    ("binance_carry", "Carry", "testnet", "passed", "Collects funding: short the coins paying the most, long those paying the least, ranked on Binance's funding and traded on Hyperliquid."),
+    ("unlock_hl", "Event", "testnet", "passed", "Short coins with large token unlocks ahead, netted against the carry book."),
+    ("hype_carry", "Carry", "testnet", "passed", "Holds HYPE spot and shorts the HYPE perp to collect its funding."),
+    ("weekend_fade", "Event", "testnet", "passed", "Bets against the weekend's move in builder markets (stocks, indices, commodities) until they reopen. Holdout Sharpe 3.69. On the testnet these legs are paper shadows."),
+    ("ts_trend", "Trend", "testnet", "weak", "Time-series trend across large coins, also one of the Fund's three teams. Sharpe 0.3 to 0.7 alone; kept small inside the stacks."),
+    ("xs_ml_net", "ML", "testnet", "weak", "A model ranking coins by what a book keeps after costs. 0.64 on its holdout; small inside the stack."),
+    ("macro_perp_book", "Macro", "testnet", "weak", "ETF-style macro book (indices, bonds, gold, currencies) on builder perps. 0.62 alone; small inside the stack, paper shadows on the testnet."),
+    ("bayes_band", "Trend", "testnet", "passed", "The owner's Bayesian Trend rebuilt as a volatility-targeted 4-hour trend book on 20 coins, at 12 % of equity."),
+    ("chassis_robot_breakout", "Trend", "testnet", "passed", "Robot breakout rule on the trend chassis, 20 coins, 12 % of equity. Passed 2020-23 and 2026."),
+    ("chassis_refined_gold", "Trend", "testnet", "passed", "Refined gold rule on the trend chassis, 20 coins, 12 % of equity. Passed 2020-23 and 2026."),
+    # the Fund and the crypto book
+    ("xs_carry", "Carry", "fund", "weak", "Ranks about 30 large coins by funding: long the cheapest to hold, short the dearest. One of the Fund's three teams."),
+    ("xs_mom", "Trend", "fund", "weak", "Cross-sectional momentum: long the recent winners, short the losers. One of the Fund's three teams."),
+    # arbitrage
+    ("twin_tight", "Arb", "forward", "promising", "Same asset listed twice (SK Hynix x2, KOSPI vs EWY, Nikkei vs EWJ) on the recorded order book: resting orders, in at 0.30 % gap, out at 0.10 %. First 11-day read 19 of 20 won. Builder markets: mainnet only."),
+    ("twin_tape", "Arb", "forward", "promising", "The twins at a 1 % gap, crossing the real spread. 8 of 8 won in 11 days: too few trades for a read."),
+    ("twin_maker", "Arb", "forward", "promising", "The twins at a 1 % gap with resting orders. 8 of 8 won in 11 days: too few trades for a read."),
+    ("twin_gap", "Arb", "forward", "failed", "The twins on 4-hour bars with a high cost estimate. Failed on that cost model; rebuilt above on real prices."),
+    ("twin_gated", "Arb", "forward", "failed", "twin_gap trading only gaps that pay three round trips. 1.80 before costs, -0.20 after the 4-hour cost model."),
+    ("dex_gap", "Arb", "forward", "failed", "One asset on two builder dexes: short the side paying more funding, long the other."),
+    ("lever_gap", "Arb", "forward", "failed", "Leveraged ETFs (SOXL, KORU, SNXX) against three times their index. The drift does not come back within a day."),
+    ("lever_gated", "Arb", "forward", "failed", "lever_gap trading only drifts that pay three round trips. No edge even before costs."),
+    ("xa_pairs", "Arb", "forward", "failed", "15 cross-asset spreads (gold/silver, WTI/Brent, S&P/Nasdaq, Nasdaq vs megacaps, EUR/JPY, NVDA/AMD...) traded back to their hedge line."),
+    ("xa_pairs_gated", "Arb", "forward", "failed", "The cross-asset spreads, only when the move pays three round trips."),
+    ("premium_fade", "Arb", "forward", "failed", "Fades a builder market's premium over its oracle while the home exchange is open."),
+    ("outcome_taker", "Outcome", "forward", "none", "Takes mispriced outcome-market contracts (Hyperliquid's prediction markets) against a fair value. Forward from 2026-11-13."),
+    # carry and the core
+    ("hl_core", "Carry", "forward", "passed", "Half Binance-ranked carry, half the HYPE hedge: the core both stacks are built on."),
+    ("core_turbo_20", "Carry", "forward", "none", "hl_core with only the carry half levered, cut as the book falls. Paper only until hl_core's verdict."),
+    ("core_turbo_30", "Carry", "forward", "none", "As core_turbo_20, more lever."),
+    ("pm_core_10", "Carry", "forward", "none", "The core at 1x leverage with borrowing charged."),
+    ("pm_core_15", "Carry", "forward", "none", "The core at 1.5x leverage."),
+    ("pm_core_20", "Carry", "forward", "none", "The core at 2x leverage."),
+    ("multi_10", "Combined", "forward", "none", "The core plus the weekend fade at 10 % of capital."),
+    ("multi_20", "Combined", "forward", "none", "The core plus the weekend fade at 20 %."),
+    ("multi_30", "Combined", "forward", "none", "The core plus the weekend fade at 30 %."),
+    ("floor_carry", "Carry", "forward", "none", "Long spot, short perp on five coins, with the margin model."),
+    ("rotation_calm", "Carry", "forward", "none", "Hedged carry across every pair, refusing coins in a crash."),
+    ("unlock_30_hl", "Event", "forward", "none", "The unlock short at a 30-day horizon."),
+    ("night_fade", "Event", "forward", "failed", "Fades the move made while a builder market's home exchange is shut, Monday to Thursday nights."),
+    ("overnight", "Event", "forward", "failed", "Holds builder markets only overnight."),
+    ("weekend_nh", "Event", "forward", "passed", "The weekend fade without the holiday Mondays."),
+    ("xyz_carry", "Carry", "forward", "failed", "Funding carry across builder markets. -3.06 on development."),
+    ("xyz_crowd", "Carry", "forward", "failed", "The opposite of xyz_carry: 2.68 on development, -2.65 on its holdout."),
+    # trend and other estate rules
+    ("superatr_stop_1h", "Trend", "testnet", "failed", "The owner's TradingView SuperATR on gold, slower and with a stop. Beat its controls, missed the bar. Owner's pick: in stack_best on its first forward week."),
+    ("superatr_breadth", "Trend", "testnet", "failed", "SuperATR on 10 perps: passed there, failed on 21 fresh coins. Owner's pick: in stack_best on its first forward week."),
+    ("lab_bayesian_trend", "Trend", "testnet", "failed", "The lab five, rebuilt: failed in 2026. Owner's pick: in stack_best on its first forward week."),
+    ("lab_super_volume", "Trend", "forward", "failed", "Lab five: super volume. Failed in 2026."),
+    ("lab_robot_momentum", "Trend", "forward", "failed", "Lab five: robot momentum. Failed in 2026."),
+    ("lab_scalp_slayer", "Trend", "forward", "failed", "Lab five: scalp slayer. Failed in 2026."),
+    ("lab_scalper_dd", "Trend", "forward", "failed", "Lab five: scalper with drawdown stop. Failed in 2026."),
+    ("lab_blend", "Trend", "forward", "failed", "The lab five blended. Failed in 2026."),
+]
+# What each stack holds, in the order the app shows them. The testnet account copies whichever runner state/testnet/runner.txt names.
+CORE3 = ["binance_carry", "hype_carry", "weekend_fade"]
+MAX8 = ["binance_carry", "unlock_hl", "hype_carry", "weekend_fade", "ts_trend", "xs_ml_net", "macro_perp_book", "bayes_band"]
+STACKS = [
+    ("stack_best", "stack_all plus the owner's three picks from the estate's first forward week. The picks failed their own tests.",
+     MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend"]),
+    ("stack_all", "Every running part that has held up: stack_max's eight plus the two chassis trend rules. Kept on paper as the tested-only comparison.",
+     MAX8 + ["chassis_robot_breakout", "chassis_refined_gold"]),
+    ("stack_max", "The eight-part book: carry and unlocks netted, the HYPE hedge, the weekend fade, trend, ML, macro and bayes_band.", MAX8),
+    ("stack_max_1k", "stack_max concentrated onto the legs a $1,000 account can hold.", MAX8),
+    ("stack_lab", "The three core books with carry capped at 5 % a coin, plus bayes_band.", CORE3 + ["bayes_band"]),
+    ("stack_n", "The three core books with carry and token unlocks netted against each other.", ["binance_carry", "unlock_hl", "hype_carry", "weekend_fade"]),
+    ("stack_c", "The three core books with carry spread over 100 coins, no coin above 5 %.", CORE3),
+    ("stack", "full_stack: the three core books at full size at once.", CORE3),
+    ("paper", "hl_core: Binance-ranked carry and the HYPE hedge.", ["binance_carry", "hype_carry"]),
+    ("fund", "The $100,000 paper fund: three teams, a CIO's risk budgets, a risk officer, hourly orders.", ["xs_carry", "xs_mom", "ts_trend"]),
+    ("crypto_book", "The original $100,000 paper book of the same three teams, sized straight from the backtest.", ["xs_carry", "xs_mom", "ts_trend"]),
+]
+TESTED_ORDER = {"passed": 0, "promising": 1, "weak": 2, "none": 3, "failed": 4}
+
+STACK_VARIANTS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", "full_stack_c2", "full_stack_u", "full_stack_u30", "full_stack_n", "full_stack_m",
+                  "full_stack_b", "full_stack_90", "full_stack_max", "stack_guard", "multi_fade_25", "multi_fade_50", "multi_fade_100",
+                  "pm_core_n", "pm_core_m", "pm_core_b", "pm_core_band", "pm_core_slow", "pm_core_90")
+
+
+def strategies() -> dict:
+    """Every strategy and arb with where it runs and its forward record so far, joined from the scorers' own files."""
+    def build():
+        fwd: Dict[str, dict] = {}
+        try:
+            for b in paper_books().get("books", []):
+                fwd[b["name"]] = {"return": b.get("total_return"), "weeks": b.get("weeks"), "verdict": b.get("verdict"), "due": b.get("verdict_due"), "dd": b.get("max_dd")}
+        except Exception:
+            pass
+        try:
+            for r in estate().get("rules", []):
+                fwd[r["name"]] = {"return": r.get("total_net"), "weeks": r.get("weeks"), "verdict": r.get("verdict"), "due": r.get("verdict_due"), "trades": r.get("closed")}
+        except Exception:
+            pass
+        try:
+            for b in statarb().get("books", []):
+                fwd[b["name"]] = {"return": b.get("total_return"), "weeks": b.get("weeks"), "verdict": b.get("verdict"), "trades": b.get("trades"), "open": len(b.get("holding") or [])}
+        except Exception:
+            pass
+        settled = STATE / "outcome_taker" / "settlements.jsonl"
+        if settled.exists():
+            fwd["outcome_taker"] = {"trades": sum(1 for ln in tail_lines(settled, 100000) if ln.strip()), "verdict": "COLLECTING"}
+        rows = []
+        for name, kind, where, tested, what in CATALOG:
+            rows.append({"name": name, "kind": kind, "where": where, "tested": tested, "what": what, "forward": fwd.get(name)})
+        for name in STACK_VARIANTS:
+            rows.append({"name": name, "kind": "Combined", "where": "forward", "tested": "none",
+                         "what": "A variant of the combined stack (carry, HYPE hedge, fade and more at different sizes, caps or nettings), scored to choose between them.",
+                         "forward": fwd.get(name)})
+        runners = []
+        try:
+            for r in runners_overview():
+                runners.append({"name": r["name"], "testnet": r.get("testnet"), "return": r.get("return"), "equity": r.get("equity"), "status": r.get("status")})
+        except Exception:
+            pass
+        seen = {r["name"] for r in rows}
+        try:
+            from apex.registry import REGISTRY
+            for p in REGISTRY:
+                if p.name in seen or p.kind not in ("strategy", "model", "llm_signal", "discretionary", "concept"):
+                    continue
+                if p.status == "retired":
+                    rows.append({"name": p.name, "kind": "Retired", "where": "retired", "tested": "failed", "what": p.evidence[:220], "forward": None})
+        except Exception:
+            pass
+        tn_runner = (text(TESTNET / "runner.txt") or "").strip() or None
+        by = {r["name"]: r for r in rows}
+        key = lambda r: (TESTED_ORDER.get(r["tested"], 9), -((r.get("forward") or {}).get("return") or 0.0), r["name"])
+        stacks = []
+        rmap = {r["name"]: r for r in runners}
+        for name, what, parts in STACKS:
+            ps = sorted([by[p] for p in parts if p in by], key=key)
+            run = rmap.get(name) or {}
+            books = {}
+            if name in ("fund", "crypto_book"):
+                try:
+                    bk = book(name)
+                    run = {"equity": bk.get("equity"), "return": (bk.get("equity") or 0) / (bk.get("start_equity") or 1) - 1 if bk.get("equity") else None}
+                except Exception:
+                    pass
+            stacks.append({"name": name, "what": what, "testnet": name == tn_runner, "equity": run.get("equity"), "return": run.get("return"),
+                           "parts": [p["name"] for p in ps], "fully_tested": sum(1 for p in ps if p["tested"] == "passed"), "n": len(ps)})
+        in_stack = {p for _, _, parts in STACKS for p in parts}
+        for r in rows:
+            r["stacks"] = [n for n, _, parts in STACKS if r["name"] in parts]
+        forward_only = sorted([r for r in rows if r["name"] not in in_stack and r["where"] != "retired"], key=key)
+        retired = [r for r in rows if r["where"] == "retired"]
+        return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "forward_only": [r["name"] for r in forward_only],
+                "retired": [r["name"] for r in retired], "testnet_runner": tn_runner}
+    return CACHE.get("strategies", 120, build)
 
 
 # ------------------------------------------------------------------------------------------------ the attention list, explained

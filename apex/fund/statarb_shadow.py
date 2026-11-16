@@ -1,4 +1,5 @@
-"""Forward paper scores for clusters 254 to 257 (cross-asset spreads and gated same-asset gaps, docs/HL_EDGE.md sections 72 and 74), run whatever their backtests showed.
+"""Forward paper scores for clusters 254 to 260 (cross-asset spreads, gated same-asset gaps, and the twins on the recorded order book: docs/HL_EDGE.md
+sections 72, 74 and 75), run whatever their backtests showed.
 No capital and no orders. Reads the builder-market bars that xyz_shadow keeps current, so it runs after that step in the hourly tick.
 
 Writes state/fund/statarb_shadow/: one daily parquet per book (a scored day is never rewritten) and summary.json with each book's verdict,
@@ -65,6 +66,46 @@ def holding(trace: list) -> list:
     return list(open_.values())
 
 
+TAPE_BOOKS = ("twin_tape", "twin_maker", "twin_tight")       # section 75: the twins on the recorded order book
+TAPE_STATE = "tape_books.json"
+
+
+def tape_books(d: Dict[str, object], now: pd.Timestamp, state: Path, out: dict, start: pd.Timestamp = START) -> None:
+    """Carries each tape book's open positions and last decision in tape_books.json, so a tick reads only the hours since the last one."""
+    from .. import twin_tape as tt
+    p = Path(state) / TAPE_STATE
+    st = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    t0 = int(start.value // 1_000_000)
+    t1 = int((now.floor("h") - pd.Timedelta(minutes=10)).value // 1_000_000)        # leaves room for a 5-minute resting order to finish
+    begin = min((st.get(b) or {}).get("last_t") or t0 for b in TAPE_BOOKS)
+    if t1 > begin:
+        M = tt.load_markets(pd.Timestamp(begin, unit="ms") - pd.Timedelta(hours=1), now.floor("h"))
+        base, F = tt.baselines(d["H4"]), tt.funding_rates(d["H"])
+        growth = {c: bool(d["growth"].get(c, True)) for c in tt.COINS}
+        for b in TAPE_BOOKS:
+            try:
+                bk = tt.Book(b, growth, st.get(b))
+                bk.run(M, base, F, t0, t1)
+                st[b] = bk.state
+            except Exception as e:
+                out.setdefault("book_errors", {})[b] = f"{type(e).__name__}: {str(e)[:160]}"
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, default=float), encoding="utf-8")
+        tmp.replace(p)
+    last_day = now.floor("D") - pd.Timedelta(days=1)
+    for b in TAPE_BOOKS:
+        bs = st.get(b) or {"trades": [], "open": {}}
+        if last_day >= start:
+            r = tt.daily(bs["trades"], start, last_day)
+            kept = append_days(Path(state) / f"{b}_daily.parquet", r)
+        else:
+            kept = pd.Series(dtype=float)
+        out["books"][b] = {**verdict(kept, now, start), "trades": len(bs["trades"])}
+        out["holding"][b] = [{"spread": k.replace("xyz:", "").replace("|", "/"), "since": str(pd.Timestamp(v["t"], unit="ms")),
+                              "side": "short a, long b" if v["sign"] > 0 else "long a, short b", "gap_at_entry": round(v["gap"] * 100, 2)}
+                             for k, v in (bs.get("open") or {}).items()]
+
+
 def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     if not (Path(x.ROOT) / x.COMPLETE).exists():
         return False
@@ -96,6 +137,10 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         except Exception as e:
             out.setdefault("book_errors", {})[book] = f"{type(e).__name__}: {str(e)[:160]}"
     try:
+        tape_books(d, now, state, out, start)
+    except Exception as e:
+        out.setdefault("book_errors", {})["tape"] = f"{type(e).__name__}: {str(e)[:160]}"
+    try:
         out["now"] = sa.now_view(d, prep)
         out["bar"] = str(prep["index"][-1])
     except Exception as e:
@@ -103,6 +148,13 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
     try:
         bt = json.loads(BACKTEST.read_text(encoding="utf-8"))
         out["backtest"] = {b: {k: bt[b].get(k) for k in ("dev_sharpe", "before_cost_sharpe", "late_sharpe", "double_cost_sharpe", "control_mean", "dev_total", "verdict")} for b in bt}
+        tape = Path("reports/twin_tape_258.json")
+        if tape.exists():
+            tp = json.loads(tape.read_text(encoding="utf-8"))
+            out["backtest"].update({b: {"dev_sharpe": v.get("sharpe"), "before_cost_sharpe": v.get("before_cost"), "late_sharpe": v.get("late"),
+                                        "double_cost_sharpe": v.get("double_cost"), "control_mean": v.get("control_mean"), "dev_total": v.get("total"),
+                                        "trades": v.get("trades"), "verdict": v.get("read"), "window": f"{tp.get('start', '')[:10]} to {tp.get('end', '')[:10]}"}
+                                    for b, v in tp.get("rules", {}).items()})
         gaps = Path("reports/statarb_256.json")
         if gaps.exists():
             g = json.loads(gaps.read_text(encoding="utf-8"))

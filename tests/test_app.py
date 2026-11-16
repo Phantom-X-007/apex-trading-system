@@ -297,3 +297,25 @@ def test_the_last_fund_tick_reads_as_one_plain_line_per_step():
     assert s["hl_health"]["level"] == "warn" and s["hl_health"]["summary"].startswith("1 item to look at")
     assert s["xyz_orb"]["level"] == "bad"
     assert D.last_tick_steps([]) == {"at": None, "steps": []}
+
+
+def test_every_inline_job_imports_what_it_names():
+    """The Score now job once imported hl_xyz from apex.fund, where it does not live; every -c job's imports must resolve."""
+    import importlib
+    import re as _re
+    for name, job in C.JOBS.items():
+        cmd = job["cmd"]()
+        if "-c" not in cmd:
+            continue
+        code = cmd[cmd.index("-c") + 1]
+        for stmt in code.split(";"):
+            stmt = stmt.strip()
+            m = _re.match(r"from ([\w.]+) import (.+)", stmt)
+            if m:
+                mod = importlib.import_module(m.group(1))
+                for part in m.group(2).split(","):
+                    attr = part.strip().split(" as ")[0]
+                    assert hasattr(mod, attr) or importlib.util.find_spec(f"{m.group(1)}.{attr}"), f"{name}: {m.group(1)}.{attr}"
+            elif stmt.startswith("import "):
+                for part in stmt[7:].split(","):
+                    importlib.import_module(part.strip().split(" as ")[0])

@@ -76,7 +76,9 @@ const ACCOUNTS = {
   stack_lab: { short: "stack_lab", money: "paper", start: "$10,000 simulated",
     what: "stack_c plus the Bayesian trend sleeve, the one estate rule that held in every period tested." },
   stack_all: { short: "stack_all", money: "paper", start: "$10,000 simulated",
-    what: "Everything that has held up, in one book: stack_max's eight parts (carry, unlocks, HYPE hedge, weekend fade, trend, ML, macro, bayes_band) plus the two chassis trend rules that passed their tests. The testnet account copies this stack." },
+    what: "Everything that has held up, in one book: stack_max's eight parts (carry, unlocks, HYPE hedge, weekend fade, trend, ML, macro, bayes_band) plus the two chassis trend rules that passed their tests. Kept on paper as the tested-only comparison to stack_best." },
+  stack_best: { short: "stack_best", money: "paper", start: "$10,000 simulated",
+    what: "stack_all plus the owner's three picks from the estate's first forward week (superatr_stop_1h, superatr_breadth, lab_bayesian_trend), each at 12 % of equity. The picks failed their own tests; they run here on the owner's instruction. The testnet account copies this stack." },
   stack_max_1k: { short: "stack_max_1k", money: "paper", start: "$10,000 simulated",
     what: "stack_max with every sleeve concentrated as if the account were $1,000, to show a book a small real account could actually hold." },
 };
@@ -799,20 +801,22 @@ function barClose(bar) {
 }
 pages.statarb = async () => {
   const s = await api("/api/statarb");
-  const btRow = (b) => b.backtest ? `${pct(b.backtest.dev_total)} <span class="small muted">Sharpe ${num(b.backtest.dev_sharpe, 2)}, before costs ${num(b.backtest.before_cost_sharpe, 2)}</span>` : DASH;
+  const btRow = (b) => b.backtest ? `${pct(b.backtest.dev_total)} <span class="small muted">Sharpe ${num(b.backtest.dev_sharpe, 2)}, before costs ${num(b.backtest.before_cost_sharpe, 2)}${b.backtest.trades != null ? `, ${b.backtest.trades} trades` : ""}${b.backtest.window ? `, order book ${esc(b.backtest.window)}` : ""}</span>` : DASH;
+  const btPill = (v) => !v ? "" : /PASS|promising/i.test(v) ? `<span class="pill ok">${/promising/i.test(v) ? "promising" : "passed"}</span>` : /too few/i.test(v) ? '<span class="pill muted">too few trades yet</span>' : '<span class="pill bad">failed</span>';
   const cards = s.books.map((b) => `<div class="multiple" style="padding:14px 16px">
       <div class="t"><b style="font-size:16px">${esc(b.name)}</b>${verdictPill(b.verdict || "COLLECTING")}</div>
       <p class="small" style="margin:6px 0 8px;color:#cbd2c3">${esc(b.what)}</p>
-      <div class="small"><span class="muted">Backtest:</span> ${btRow(b)} ${b.backtest ? `<span class="pill ${/PASS/.test(b.backtest.verdict) ? "ok" : "bad"}">${/PASS/.test(b.backtest.verdict) ? "passed" : "failed"}</span>` : ""}</div>
+      <div class="small"><span class="muted">${b.backtest && b.backtest.window ? "First read:" : "Backtest:"}</span> ${btRow(b)} ${b.backtest ? btPill(b.backtest.verdict) : ""}</div>
       <div class="small"><span class="muted">Forward on paper:</span> ${pct(b.total_return)} over ${b.days ?? 0} days, week ${b.weeks ?? 0} of ${b.verdict_weeks ?? 12}${b.holding && b.holding.length ? ` · holding ${b.holding.length}` : ""}</div>
       <div class="chart" data-sb="${esc(b.name)}" style="margin-top:6px"></div></div>`).join("");
   const zcell = (z) => isNum(z) ? `<div style="display:flex;gap:8px;align-items:center"><div class="zbar"><span class="mid"></span><i style="left:${50 + Math.max(-1, Math.min(1, z / 4)) * 50}%;background:${Math.abs(z) >= 2 ? "var(--acid)" : "var(--text)"}"></i></div><span class="num small" style="min-width:42px">${num(z, 2)}</span></div>` : DASH;
   const holdAll = s.books.flatMap((b) => (b.holding || []).map((h) => ({ book: b.name, ...h })));
-  view.innerHTML = head("Statistical arbitrage", `Spread trades across Hyperliquid's builder markets: commodities, indices, an index against its biggest stocks, currencies, sector peers, and assets listed twice. Every book here runs forward on paper from ${esc(s.start || "2026-11-16")}, with no capital and no orders, and none is in a trading stack: each failed its backtest. Last scored ${ago(s.ran_age_s)}.`,
+  view.innerHTML = head("Statistical arbitrage", `Spread trades across Hyperliquid's builder markets: commodities, indices, an index against its biggest stocks, currencies, sector peers, and assets listed twice. Every book here runs forward on paper from ${esc(s.start || "2026-11-16")}, with no capital and no orders, and none is in a trading stack. The first four failed their backtests; the three order-book twin books passed their first 11-day read and now have to hold up forward. None can trade on the testnet, which lists no builder markets. Last scored ${ago(s.ran_age_s)}.`,
     act("job.run", { target: "statarb_now", _title: "Score the stat-arb books now", _desc: "Runs the forward scoring and refreshes today's spreads.", _level: "safe" }, "Score now", "ghost")) +
     (s.missing ? `<div class="panel warnc" style="margin-bottom:16px">Not scored yet: the hourly tick scores these every 4 hours, or press Score now.</div>` : "") +
     `<section class="panel" style="margin-bottom:16px"><h2>What the tests found</h2>
-      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: <a href="#/docs/docs%2FHL_EDGE.md">docs/HL_EDGE.md</a> sections 72 and 74.</p>
+      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: <a href="#/docs/docs%2FHL_EDGE.md">docs/HL_EDGE.md</a> sections 72 to 75.</p>
+      <p><b>Then the twins were rebuilt on the recorded order book</b>, at the real bid and ask every 5 minutes instead of a 4-hour cost estimate. Real costs are about 10 bp per leg, a fraction of what the backtest charged, and over 11 days every 1 % trade made money (8 of 8, +1.1 % on $10,000). The tighter version won 19 of 20 (+1.2 %), stayed positive 5 minutes late and at double cost, and beat random sides: <b class="up">promising</b>. Eleven days is too short for a verdict, so all three run forward on paper from the live recorder, verdict at 12 weeks. They trade builder markets, which the testnet does not list, so running them for real would mean mainnet: your decision once the forward record is in.</p>
       <p class="small muted" style="margin-bottom:0">Crypto pairs on Hyperliquid were tested before these and failed too: cointegrated pairs picked from the data (<code>pairs_arb</code>, cluster 245), every coin's leftover move after the market's (<code>pca_statarb</code>, cluster 76: Sharpe 1.21 before costs, 0.30 after), the same traded slowly (<code>statarb_slow</code>, cluster 87: 0.75, just short of a pass with its holdout still unopened) and on Hyperliquid's own top 50 (<code>hl_statarb</code>: −0.80). The pattern repeats: the effect is real before costs and too small to pay a taker.</p></section>
     <div class="multiples" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr));margin-bottom:16px">${cards}</div>
     <section class="panel"><div class="panel-head"><h2>The spreads right now</h2><span class="hint">z is how many standard deviations a spread is from its 30-day hedge line. Beyond ±2 (the green marks) the plain book trades it.</span></div>
@@ -829,7 +833,7 @@ pages.statarb = async () => {
     ], s.now, { empty: "No spreads scored yet." })}</section>
     <section class="panel" style="margin-top:16px"><h2>What the paper books hold</h2>${table([
       { h: "Book", f: (h) => esc(h.book) }, { h: "Spread", f: (h) => `<b>${esc(h.spread)}</b>` }, { h: "Position", f: (h) => esc(h.side) },
-      { h: "Since", f: (h) => when(h.since) }, { h: "z at entry", n: 1, f: (h) => num(h.z_at_entry, 2) }, { h: "Hedge", n: 1, f: (h) => num(h.beta, 2) }], holdAll, { empty: "Flat: no spread is open." })}</section>`;
+      { h: "Since", f: (h) => when(h.since) }, { h: "At entry", n: 1, f: (h) => h.gap_at_entry != null ? `gap ${num(h.gap_at_entry, 2)} %` : `z ${num(h.z_at_entry, 2)}` }, { h: "Hedge", n: 1, f: (h) => h.beta != null ? num(h.beta, 2) : "1 : 1" }], holdAll, { empty: "Flat: no spread is open." })}</section>`;
   $$("[data-sb]").forEach((el) => { const b = s.books.find((x) => x.name === el.dataset.sb); lineChart(el, [{ name: b.name, points: b.curve, color: ACID }], { height: 80, padL: 44, base: 1, fmt: (v) => ((v - 1) * 100).toFixed(1) + "%", empty: "Forward record starts with the first full day." }); });
 };
 
@@ -847,6 +851,43 @@ pages.forward = async () => {
 };
 
 /* ---- research and registry */
+/* ---- strategies: every strategy and arb, stack by stack */
+const TESTED = {
+  passed: ["fully tested, passed", "ok", "Passed its registered backtest and holdout gates: Sharpe 0.75 or more, still positive a bar late and at double cost, above random controls."],
+  promising: ["first read promising", "info", "Passed a short first read (11 days of real order book). Needs its forward record before it counts."],
+  weak: ["tested, weak", "warn", "Tested with a weak record (Sharpe under the bar). Kept small inside a stack on purpose."],
+  none: ["not tested alone", "muted", "A sizing or combination variant of tested books, scored forward to choose between them."],
+  failed: ["failed its test", "bad", "Failed its registered test. Runs forward on paper, or in stack_best on the owner's instruction."],
+};
+function testedPill(t) { const k = TESTED[t] || [t, "muted"]; return `<span class="pill ${k[1]}" title="${esc(k[2] || "")}">${esc(k[0])}</span>`; }
+function fwdCell(f) {
+  if (!f) return '<span class="muted small">no forward record yet</span>';
+  const bits = [];
+  if (isNum(f.return)) bits.push(pct(f.return));
+  if (f.weeks != null) bits.push(`<span class="small muted">week ${esc(f.weeks)}</span>`);
+  if (f.trades != null) bits.push(`<span class="small muted">${esc(f.trades)} trades</span>`);
+  return `${bits.join(" ")} ${f.verdict ? verdictPill(f.verdict) : ""}`;
+}
+pages.strategies = async () => {
+  const s = await api("/api/strategies");
+  const R = s.rows;
+  const partRows = (names) => table([
+    { h: "Strategy", f: (n) => `<b>${esc(n)}</b><div class="small muted">${esc(R[n].kind)}</div>` },
+    { h: "What it does", f: (n) => `<span class="small">${esc(R[n].what)}</span>` },
+    { h: "Tested", f: (n) => testedPill(R[n].tested) },
+    { h: "Forward so far", f: (n) => fwdCell(R[n].forward) },
+  ], names);
+  const stacks = s.stacks.map((st) => `<section class="panel" style="margin-bottom:16px">
+      <div class="panel-head"><h2>${esc(st.name)} ${st.testnet ? '<span class="pill money-tn">on the testnet account</span>' : `<span class="pill money-paper">paper</span>`}</h2>
+        <span class="hint">${st.fully_tested} of ${st.n} parts fully tested${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since start` : ""}</span></div>
+      <p class="small" style="margin:0 0 10px;color:#cbd2c3">${esc(st.what)}</p>${partRows(st.parts)}</section>`).join("");
+  view.innerHTML = head("Strategies", `Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One week of forward data says very little: verdicts come at 12 or 26 weeks.`) +
+    `<section class="panel" style="margin-bottom:16px"><h2>How to read "Tested"</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
+    stacks +
+    `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Scored on paper, in no stack</h2><span class="hint">${s.forward_only.length} books: no orders, scored daily so their record builds before any of them is given money.</span></div>${partRows(s.forward_only)}</section>` +
+    `<details class="panel"><summary><b>Retired: tested and dropped (${s.retired.length})</b></summary>${partRows(s.retired)}</details>`;
+};
+
 pages.research = async () => {
   const r = await api("/api/research");
   const f = UI.regFilter, q = UI.regSearch.toLowerCase();

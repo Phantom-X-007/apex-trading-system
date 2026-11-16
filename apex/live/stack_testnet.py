@@ -39,7 +39,7 @@ from . import hl_core_exec as hx
 from . import testnet_check as tc
 
 ENV = "APEX_STACK_TESTNET"
-RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all")    # stack_max_1k: stack_max concentrated for a $1,000 account
+RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best")    # stack_max_1k: stack_max concentrated for a $1,000 account
 SUB = "testnet"
 FILLS = "testnet_fills.jsonl"
 SHADOW_FILLS = "shadow_fills.jsonl"

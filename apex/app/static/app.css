@@ -322,3 +322,4 @@ dialog.danger #cf-ok { background: var(--loss); border-color: var(--loss); color
   table { font-size: 12.5px; }
   .panel { overflow-x: auto; }
 }
+.pill.info { color: var(--info); border-color: rgba(127,178,255,.45); }
