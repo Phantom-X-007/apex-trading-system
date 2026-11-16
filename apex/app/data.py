@@ -884,7 +884,7 @@ STACK_VARIANTS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", 
 READY_WEEKS = 4
 
 
-def notices(rows: List[dict], dyn: dict) -> List[dict]:
+def notices(rows: List[dict], dyn: dict, desk: Optional[dict] = None) -> List[dict]:
     """What the owner should hear about: a sleeve that earned admission and waits for them, a paper book whose forward record reached its
     candidate bar, and what the dynamic stack changed today."""
     out = []
@@ -898,9 +898,74 @@ def notices(rows: List[dict], dyn: dict) -> List[dict]:
                                                           and r["where"] == "forward" and r["tested"] in ("passed", "promising")):
             out.append({"kind": "candidate", "name": r["name"], "text": f"{r['name']} has {f.get('weeks')} weeks forward at {100 * (f.get('return') or 0):+.2f}%"
                         f" ({f.get('verdict')}): ready for review to join a stack."})
+    for b in (desk or {}).get("books") or []:
+        if b.get("ready"):
+            out.append({"kind": "candidate", "name": b["name"], "text": f"Desk book {b['name']} has {b['days']} scored days at {100 * b['return']:+.2f}%: ready for review."})
+    for c in (desk or {}).get("candidates") or []:
+        out.append({"kind": "candidate", "name": str(c.get("signal") or c.get("name")), "text": f"{c['scorer']} signal {c.get('signal') or c.get('name')} cleared its t bar at its look: ready for review."})
     for c in dyn.get("changes") or []:
-        out.append({"kind": "change", "name": c["sleeve"], "text": f"{c['sleeve']}: share {c['from']:.3f} -> {c['to']:.3f} ({c['why']})."})
+        out.append({"kind": "change", "name": c["sleeve"], "major": not c["from"] or not c["to"],
+                    "text": f"{c['sleeve']}: share {c['from']:.3f} -> {c['to']:.3f} ({c['why']})."})
     return out
+
+
+def research_desk() -> dict:
+    """The research that is not a stack part yet: the desk books (tradable versions of the newer signals), the signal cells the forward desk,
+    tape lab and timing scorers rank against their t bar, the xyz opening-range journal and the Kronos price model. Read only."""
+    def build():
+        out: dict = {"books": [], "cells": [], "orb": None, "kronos": None, "candidates": []}
+        by: Dict[str, List[dict]] = {}
+        for ln in tail_lines(STATE / "desk_books" / "journal.jsonl", 20000):
+            try:
+                j = json.loads(ln)
+            except ValueError:
+                continue
+            by.setdefault(j.get("book", "?"), []).append(j)
+        for b, xs in by.items():
+            sc = [x for x in xs if x.get("scored")]
+            eq = fnum(xs[-1].get("equity")) or 1.0
+            out["books"].append({"name": b, "days": len(sc), "first": (sc[0] if sc else xs[0]).get("day"), "last": xs[-1].get("day"), "return": eq - 1,
+                                 "ready": len(sc) >= 7 * READY_WEEKS and eq > 1})
+        out["books"].sort(key=lambda r: -(r["return"] or 0))
+        for src, f in (("forward desk", "fwd_desk"), ("tape lab", "tape_lab"), ("timing", "tape_timing")):
+            sm = jload(STATE / f / "summary.json")
+            for c in sm.get("cells") or []:
+                t = c.get("t_net") if c.get("t_net") is not None else c.get("t_ic")
+                out["cells"].append({"scorer": src, "source": c.get("source") or "tape", "universe": c.get("universe"), "signal": c.get("signal"),
+                                     "hold_h": c.get("hold_h"), "days": c.get("days"), "net_bp_day": c.get("net_bp_day"), "t": t, "metric": "net" if c.get("t_net") is not None else "ic",
+                                     "bar": sm.get("t_bar"), "look_in": sm.get("next_look"), "scored": sm.get("scored")})
+            for c in sm.get("candidates") or []:
+                out["candidates"].append({"scorer": src, **(c if isinstance(c, dict) else {"name": str(c)})})
+        out["cells"].sort(key=lambda c: -(c["t"] if c["t"] is not None else -99))
+        days = [json.loads(ln) for ln in tail_lines(STATE / "xyz_orb" / "journal.jsonl", 2000) if ln.strip().startswith("{")]
+        sc = [d for d in days if d.get("status") == "scored"]
+        if sc:
+            out["orb"] = {"days": len(sc), "long_trades": sum(d.get("long_trades") or 0 for d in sc), "short_trades": sum(d.get("short_trades") or 0 for d in sc),
+                          "long_bp": sum((d.get("long_bp") or 0) for d in sc), "short_bp": sum((d.get("short_bp") or 0) for d in sc), "last": sc[-1].get("day")}
+        kd = STATE / "kronos_fwd"
+        if (kd / "enabled").exists():
+            preds = sorted(p.name for p in (kd / "preds").glob("*")) if (kd / "preds").exists() else []
+            out["kronos"] = {"since": (text(kd / "enabled") or "")[:10], "days": len(preds), "last": preds[-1] if preds else None}
+        return out
+    return CACHE.get("research_desk", 120, build)
+
+
+NOTICES_SENT = STATE / "app" / "notices_sent.json"
+
+
+def announce(notify=None, path: Path = NOTICES_SENT) -> List[str]:
+    """Tell the owner, once each, about what waits for them: a strategy ready for review or confirmation, and every admission or cut the
+    dynamic stack makes. It uses the same channel as the hourly health alerts (a pop-up on this PC, and a phone push when APEX_ALERT_URL is set)."""
+    if notify is None:
+        from apex.hl_status import popup as notify
+    items = [n for n in strategies().get("notices") or [] if n.get("kind") != "change" or n.get("major")]
+    sent = set(jload(path).get("sent") or [])
+    fresh = [n for n in items if n["text"] not in sent]
+    if fresh:
+        notify("APEX: " + " | ".join(n["text"] for n in fresh)[:900] + " Open the Control Center, Strategies.")    # raises: nothing saved, next hour retries
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"sent": sorted(sent | {n["text"] for n in fresh})[-500:]}), encoding="utf-8")
+    return [n["text"] for n in fresh]
 
 
 def strategies() -> dict:
@@ -980,11 +1045,27 @@ def strategies() -> dict:
                     shares["unlock_hl"] = {**lever, "why": "netted with the carry, at its lever"}
                 for k in ("hype_carry", "weekend_fade"):
                     shares[k] = {"share": 1.0, "start": 1.0, "why": "core, fixed: the hedge backs the margin, the fade is stress-sized"}
+            started, day = None, None
+            try:
+                if name not in ("fund", "crypto_book"):
+                    cv, _ = _journal_curve(runner_dir(name) / "journal.jsonl")
+                    if cv:
+                        started = time.strftime("%Y-%m-%d", time.gmtime(cv[0][0] / 1000))
+                        t24 = cv[-1][0] - 86400000
+                        w = [p for p in cv if p[0] >= t24]
+                        day = (cv[-1][1] / w[0][1] - 1) if len(w) > 1 and w[0][1] else None
+            except Exception:
+                pass
             stacks.append({"name": name, "what": what, "testnet": name == tn_runner, "equity": run.get("equity"), "return": run.get("return"), "shares": shares,
+                           "started": started, "last_24h": day,
                            "parts": [p["name"] for p in ps], "fully_tested": sum(1 for p in ps if p["tested"] == "passed"), "n": len(ps)})
         in_stack = {p for _, _, parts in STACKS for p in parts}
         for r in rows:
             r["stacks"] = [n for n, _, parts in STACKS if r["name"] in parts]
+        if "hl_core" in by:                       # hl_core is binance_carry plus the HYPE hedge: every stack holding both holds hl_core
+            by["hl_core"]["stacks"] = [n for n, _, parts in STACKS if "binance_carry" in parts and "hype_carry" in parts]
+            by["hl_core"]["note"] = "runs in these stacks as its two halves, binance_carry and hype_carry"
+            in_stack = in_stack | {"hl_core"}
         forward_only = sorted([r for r in rows if r["name"] not in in_stack and r["where"] != "retired"], key=key)
         retired = [r for r in rows if r["where"] == "retired"]
         alloc = jload(STATE / "fund" / "dynamic" / "allocation.json")
@@ -997,7 +1078,12 @@ def strategies() -> dict:
         dyn.update(day=alloc.get("day"), changes=alloc.get("changes") or [], ml=alloc.get("ml"),
                    ready=[{"sleeve": k, "why": v.get("why")} for k, v in (alloc.get("sleeves") or {}).items() if str(v.get("why", "")).startswith("READY")],
                    alias=alias)
-        return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "dynamic": dyn, "notices": notices(rows, dyn), "forward_only": [r["name"] for r in forward_only],
+        try:
+            desk = research_desk()
+        except Exception:
+            desk = {}
+        return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "dynamic": dyn, "notices": notices(rows, dyn, desk), "desk": desk,
+                "forward_only": [r["name"] for r in forward_only],
                 "retired": [r["name"] for r in retired], "testnet_runner": tn_runner}
     return CACHE.get("strategies", 120, build)
 
@@ -1364,7 +1450,7 @@ def overview() -> dict:
 
 def _notices_brief() -> List[dict]:
     try:
-        return strategies().get("notices") or []
+        return [n for n in strategies().get("notices") or [] if n.get("kind") != "change" or n.get("major")]   # the overview: admissions, cuts and reviews only
     except Exception:
         return []
 

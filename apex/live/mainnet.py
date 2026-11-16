@@ -245,7 +245,9 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     d = _load(DRY)
     dage = (now - pd.Timestamp(d["ran"])) / pd.Timedelta(hours=1) if d.get("ran") else None
     items.append(_item("dry_run", bool(d.get("ok")) and dage is not None and dage <= DRY_MAX_AGE_H, "Dry run passed in the last 24 h",
-                       f"{d.get('orders', 0)} orders, gross {d.get('gross', 0):.2f}x" if d.get("ran") else "run the dry run"))
+                       (f"preview only, nothing approved yet: {d.get('orders', 0)} orders, gross {d.get('gross', 0):.2f}x. Approve shares, then run it again"
+                        if d.get("preview") else f"{d.get('orders', 0)} orders, gross {d.get('gross', 0):.2f}x"
+                        + ("" if d.get("ok") or dage is None or dage <= DRY_MAX_AGE_H else f", {dage:.0f} h old: run it again")) if d.get("ran") else "run the dry run"))
     a = armed()
     items.append(_item("armed", a is not None, "Armed by the owner", f"since {a['at']}" if a else f"type {arm_phrase(cfg)} once everything above is green"))
     items.append(_item("halt", not HALT.exists() and not FLATTEN.exists(), "No HALT or FLATTEN", "HALT or FLATTEN is in place" if HALT.exists() or FLATTEN.exists() else ""))

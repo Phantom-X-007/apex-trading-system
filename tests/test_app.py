@@ -319,3 +319,22 @@ def test_every_inline_job_imports_what_it_names():
             elif stmt.startswith("import "):
                 for part in stmt[7:].split(","):
                     importlib.import_module(part.strip().split(" as ")[0])
+
+
+def test_announce_once_each(tmp_path, monkeypatch):
+    """A notice reaches the owner once; a repeat is silent, a new one goes out, and a failed send saves nothing."""
+    from apex.app import data
+    items = [{"kind": "candidate", "text": "a is ready"}, {"kind": "change", "major": False, "text": "minor move"}]
+    monkeypatch.setattr(data, "strategies", lambda: {"notices": list(items)})
+    got = []
+    path = tmp_path / "sent.json"
+    assert data.announce(notify=got.append, path=path) == ["a is ready"] and len(got) == 1
+    assert data.announce(notify=got.append, path=path) == [] and len(got) == 1
+    items.append({"kind": "change", "major": True, "text": "b cut"})
+    def boom(_):
+        raise OSError("no screen")
+    try:
+        data.announce(notify=boom, path=path)
+    except OSError:
+        pass
+    assert data.announce(notify=got.append, path=path) == ["b cut"]

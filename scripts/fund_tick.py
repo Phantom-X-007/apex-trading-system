@@ -343,6 +343,16 @@ if __name__ == "__main__":
             return stack_exec.hourly(combo=True)                       # half stack_best fixed, half stack_dyn governed (HL_EDGE section 80)
         isolated("stack_combo", stack_combo)
 
+        def mainnet_readiness():
+            from apex.live import mainnet
+            return {"ready": mainnet.readiness().get("ready")}         # the Go live checklist stays current; reads only, signs nothing
+        isolated("mainnet_readiness", mainnet_readiness)
+
+        def notices():
+            from apex.app import data
+            return {"sent": data.announce()}                           # once each: strategies ready for review, admissions and cuts (HL_EDGE 82)
+        isolated("notices", notices)
+
         def stack_lab():
             from apex.live import stack_exec
             return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, as above

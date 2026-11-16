@@ -386,6 +386,8 @@ function table(cols, rows, opts = {}) {
   setTimeout(() => {
     const t = document.getElementById(id);
     if (!t) return;
+    const w = t.parentElement, edge = () => { w.classList.toggle("more-r", w.scrollLeft + w.clientWidth < w.scrollWidth - 4); w.classList.toggle("more-l", w.scrollLeft > 4); };
+    edge(); w.addEventListener("scroll", edge, { passive: true });
     t.querySelectorAll("th.sortable").forEach((th) => th.addEventListener("click", () => {
       const c = cols[+th.dataset.i], dir = th.dataset.dir === "asc" ? "desc" : "asc";
       th.dataset.dir = dir;
@@ -948,6 +950,12 @@ function fwdCell(f) {
   if (f.trades != null) bits.push(`<span class="small muted">${esc(f.trades)} trades</span>`);
   return `${bits.join(" ")} ${f.verdict ? verdictPill(f.verdict) : ""}`;
 }
+const LEAD_WHY = {
+  core_turbo_30: "in the stack as the carry lever (1x to 3x), today 2x",
+  core_turbo_20: "the same carry at 20 % volatility; core_turbo_30 is the one wired in",
+  hl_core: "in the stack as binance_carry plus hype_carry",
+  full_stack_max: "every sleeve at full size: run as the stack_max paper book",
+};
 pages.strategies = async () => {
   const s = await api("/api/strategies");
   const R = s.rows;
@@ -968,19 +976,38 @@ pages.strategies = async () => {
       : `${act("dynamic.switch", { target: k, value: "in" }, "In", "ghost small")} ${act("dynamic.switch", { target: k, value: "out" }, "Out", "ghost small")}`;
   }
   const dynPanel = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Dynamic control</h2><span class="hint">decision for ${esc(D.day || "today")}</span></div>
-      <div class="control-row"><div class="what"><b>Admission: ${D.mode === "confirm" ? "you confirm each new strategy" : "automatic on evidence"}</b><span>Cuts are always automatic. In confirm mode a strategy that earns its place appears below and on the overview, and joins when you switch it in.</span></div>
+      <div class="control-row"><div class="what"><b>Admission: ${D.mode === "confirm" ? "you confirm each new strategy" : "automatic on evidence"}</b><span>Cuts are always automatic. In confirm mode a strategy that earns its place pops up on this PC (and your phone, if the alert link is set), is listed below and on the overview, and joins when you switch it in.</span></div>
         ${D.mode === "confirm" ? act("dynamic.mode", { value: "auto" }, "Switch to auto", "ghost") : act("dynamic.mode", { value: "confirm" }, "Switch to confirm", "ghost")}</div>
       <div class="control-row"><div class="what"><b>Waiting for you</b><span>${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span></div></div>
       <div class="control-row"><div class="what"><b>Changed today</b><span>${(D.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span></div></div>
       <div class="control-row"><div class="what"><b>ML allocator</b><span>${esc(((D.ml || {}).status) || "not run yet")}${(D.ml || {}).switch ? ` · ${esc(D.ml.switch)}` : ""}. In shadow until its own record earns it.</span></div></div></section>`;
   const stacks = s.stacks.map((st) => `<section class="panel" style="margin-bottom:16px">
       <div class="panel-head"><h2>${esc(st.name)} ${st.testnet ? '<span class="pill money-tn">on the testnet account</span>' : `<span class="pill money-paper">paper</span>`}</h2>
-        <span class="hint">${st.fully_tested} of ${st.n} parts fully tested${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since start` : ""}</span></div>
+        <span class="hint">${st.fully_tested} of ${st.n} parts fully tested${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since ${esc(st.started || "start")}` : ""}${isNum(st.last_24h) ? ` · ${pct(st.last_24h)} last 24 h` : ""}</span></div>
       <p class="small" style="margin:0 0 10px;color:#cbd2c3">${esc(st.what)}</p>${partRows(st.parts, st.shares)}</section>`).join("");
-  view.innerHTML = head("Strategies", `Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One week of forward data says very little: verdicts come at 12 or 26 weeks.`) +
-    dynPanel + `<section class="panel" style="margin-bottom:16px"><h2>How to read "Tested"</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
+  const board = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Stacks side by side</h2><span class="hint">stacks started on different days, so compare the last 24 h column, not the totals</span></div>
+      ${table([{ h: "Stack", f: (st) => `<b>${esc(st.name)}</b> ${st.testnet ? '<span class="pill money-tn">testnet</span>' : ""}`, sort: (st) => st.name },
+               { h: "Started", f: (st) => esc(st.started || "–"), sort: (st) => st.started || "" },
+               { h: "Since start", n: 1, f: (st) => (isNum(st.return) ? pct(st.return) : DASH), sort: (st) => st.return ?? -9 },
+               { h: "Last 24 h", n: 1, f: (st) => (isNum(st.last_24h) ? pct(st.last_24h) : DASH), sort: (st) => st.last_24h ?? -9 },
+               { h: "Fully tested parts", n: 1, f: (st) => `${st.fully_tested} of ${st.n}` }], s.stacks.filter((st) => !["fund", "crypto_book"].includes(st.name)))}</section>`;
+  const top = Object.values(R).filter((r) => r.forward && isNum(r.forward.return) && r.where !== "retired").sort((a, b) => b.forward.return - a.forward.return).slice(0, 15);
+  const leaders = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Best forward records so far</h2><span class="hint">8 to 21 days each: a ranking to watch, not a verdict</span></div>
+      ${table([{ h: "Strategy", f: (r) => `<b>${esc(r.name)}</b><div class="small muted">${esc(r.kind)}</div>` }, { h: "Forward", f: (r) => fwdCell(r.forward) }, { h: "Tested", f: (r) => testedPill(r.tested) },
+               { h: "In the testnet stack", f: (r) => ((r.stacks || []).includes(s.testnet_runner) ? `<span class="pill ok">yes</span>${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ""}` : `<span class="small muted">${esc(LEAD_WHY[r.name] || (r.kind === "Combined" ? "a combined variant: its parts are in the stack at other sizes" : "paper only"))}</span>`) }], top)}</section>`;
+  const K = s.desk || {}, cells = (K.cells || []).filter((c) => isNum(c.t)).slice(0, 10);
+  const deskPanel = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Research desk: the newest signals</h2><span class="hint">forward only, no orders · first formal look at 28 days</span></div>
+      <p class="small" style="margin:0 0 10px;color:#cbd2c3">Tradable books built from the order-flow, wallet, TWAP, learner and Kronos signals, and the raw signals ranked by their t statistic against the bar of ${esc(String((cells[0] || {}).bar || 3.9))}. A signal must clear the bar at its look and its book must hold up before it can join a stack. When one does, you get a pop-up on this PC (and a phone push if the alert link is set), and it is listed here and on the overview.</p>
+      ${table([{ h: "Desk book", f: (b) => `<b>${esc(b.name)}</b>` }, { h: "Scored days", n: 1, f: (b) => num(b.days, 0) }, { h: "Since", f: (b) => esc(b.first || "–") }, { h: "Return", n: 1, f: (b) => pct(b.return) }], K.books || [], { empty: "No desk books yet." })}
+      <h3 style="margin:18px 0 8px">Strongest signals</h3>
+      ${table([{ h: "Signal", f: (c) => `<b>${esc(c.signal)}</b><div class="small muted">${esc(c.scorer)} · ${esc(c.source)} · ${esc(c.universe)}</div>` }, { h: "Hold", n: 1, f: (c) => (c.hold_h ? `${c.hold_h} h` : "timing") }, { h: "Days", n: 1, f: (c) => num(c.days, 0) },
+               { h: "Net bp a day", n: 1, f: (c) => (isNum(c.net_bp_day) ? num(c.net_bp_day, 0) : DASH) }, { h: "t", n: 1, f: (c) => `<b>${num(c.t, 2)}</b>${c.metric === "ic" ? '<div class="small muted">of the IC</div>' : ""}` },
+               { h: "Against the bar", f: (c) => (isNum(c.bar) ? (c.t >= c.bar ? '<span class="pill ok">above, look at 28 days</span>' : '<span class="pill muted">below</span>') : '<span class="pill muted">timing only</span>') }], cells, { empty: "No signals scored yet." })}
+      <p class="small muted" style="margin:10px 0 0">${K.orb ? `xyz opening range: ${K.orb.days} day scored, longs ${num(K.orb.long_bp, 0)} bp over ${K.orb.long_trades} trades, shorts ${num(K.orb.short_bp, 0)} bp over ${K.orb.short_trades}. ` : ""}${K.kronos ? `Kronos price model: on since ${esc(K.kronos.since)}, ${K.kronos.days} days of forecasts, scored in the forward desk as k4 and k24.` : ""}</p></section>`;
+  view.innerHTML = head("Strategies", `Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.`) +
+    board + leaders + dynPanel + `<section class="panel" style="margin-bottom:16px"><h2>How to read "Tested"</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
     stacks +
-    `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Scored on paper, in no stack</h2><span class="hint">${s.forward_only.length} books: no orders, scored daily so their record builds before any of them is given money.</span></div>${partRows(s.forward_only)}</section>` +
+    deskPanel + `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Scored on paper, in no stack</h2><span class="hint">${s.forward_only.length} books: no orders, scored daily so their record builds before any of them is given money.</span></div>${partRows(s.forward_only)}</section>` +
     `<details class="panel"><summary><b>Retired: tested and dropped (${s.retired.length})</b></summary>${partRows(s.retired)}</details>`;
 };
 
@@ -1183,7 +1210,7 @@ function busy() {
   const a = document.activeElement;
   return $("#confirm").open || (a && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) || window.getSelection().toString().length > 0;
 }
-const REFRESH = { guide: 0, statarb: 60, overview: 15, runners: 20, runner: 20, testnet: 20, books: 30, papers: 120, forward: 60, research: 0, services: 20, logs: 0, docs: 0, audit: 15 };
+const REFRESH = { golive: 30, strategies: 60, guide: 0, statarb: 60, overview: 15, runners: 20, runner: 20, testnet: 20, books: 30, papers: 120, forward: 60, research: 0, services: 20, logs: 0, docs: 0, audit: 15 };
 let ticks = 0;
 async function refreshNow() { await refreshStrip(); if (!busy()) render(); }
 setInterval(async () => {
@@ -1203,5 +1230,31 @@ $("#btn-stop").onclick = async () => {
   await post("/api/shutdown", {});
   document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#8b98aa;font:15px Segoe UI,system-ui">The Control Center is stopped. Start it again with APEX Control Center.bat.</div>';
 };
+/* ------------------------------------------------------------------------------------------ navigation: slide in and out */
+const NAV_KEY = "apex.nav", narrow = window.matchMedia("(max-width: 860px)");
+function navPref(v) { try { if (v === undefined) return localStorage.getItem(NAV_KEY); localStorage.setItem(NAV_KEY, v); } catch (e) { return null; } }
+function navSync() {
+  const open = narrow.matches ? document.body.classList.contains("nav-open") : !document.body.classList.contains("nav-mini");
+  $("#btn-nav").setAttribute("aria-expanded", String(open));
+  $("#scrim").hidden = !(narrow.matches && open);
+  const mini = !narrow.matches && document.body.classList.contains("nav-mini");
+  $$(".rail a[data-nav]").forEach((a) => { if (mini) a.title = a.textContent.trim(); else a.removeAttribute("title"); });
+}
+function navToggle(force) {
+  if (narrow.matches) document.body.classList.toggle("nav-open", force);
+  else { const mini = document.body.classList.toggle("nav-mini", force === undefined ? undefined : !force); navPref(mini ? "mini" : "full"); }
+  navSync();
+}
+function navClose() { if (narrow.matches && document.body.classList.contains("nav-open")) { document.body.classList.remove("nav-open"); navSync(); $("#btn-nav").focus(); } }
+if (navPref() === "mini") document.body.classList.add("nav-mini");
+$("#btn-nav").onclick = () => navToggle();
+$("#scrim").onclick = navClose;
+$$(".rail a").forEach((a) => a.addEventListener("click", () => { if (narrow.matches) setTimeout(navClose, 60); }));
+narrow.addEventListener("change", () => { document.body.classList.remove("nav-open"); navSync(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") navClose();
+  if (e.key === "[" && !e.ctrlKey && !e.metaKey && !e.altKey && !busy()) { e.preventDefault(); navToggle(); }
+});
+navSync();
 clock();
 refreshStrip().then(render);

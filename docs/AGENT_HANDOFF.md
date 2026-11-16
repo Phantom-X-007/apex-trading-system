@@ -546,3 +546,14 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - docs/HQ_REVIEW_2026-11-16.md: nothing in HQ adds an untested rule.
 - Tests: Windows tests_all 1951 passed.
 - Next: forward records accrue; confidence is 7-11 % after 7 days, so shares barely move until ~4 weeks. ML allocator collecting (27 of 60 sleeve-days). Owner steps for mainnet unchanged (address, agent key in launcher, approvals, dry run, arm).
+
+## 2026-11-16 Claude: final sweep, research desk on Strategies, notices sent, sliding nav (HL_EDGE 82)
+
+- Ranked every forward record. Leaders (core_turbo_30, full_stack_max, core_turbo_20) are carry-leverage variants already in stack_combo via the carry lever (2x) or run as stack_max. On a shared window the new stacks are not behind the old ones.
+- Strategies page: stacks side by side (start date, last 24 h), best 15 forward records with where each runs, research desk (14 desk books, signal cells vs t bar, xyz ORB, Kronos). hl_core now shows as held through binance_carry + hype_carry.
+- New strongest signal: tape_learner gbm_24 crypto t 5.16 on 6 days (bar 3.9, look at 28 days); its book gbm_day +0.1 %. Watch it.
+- PC sweep: apex-evidence is the nightly state backup; Plug_os_super_app - new holds the retired Gemini bot only. Nothing new.
+- fund_tick: mainnet_readiness (hourly, read only) and notices (data.announce: once each via hl_status.popup; state/app/notices_sent.json).
+- Go live: dry-run line explains the preview (nothing approved). Strategies and Go live pages auto-refresh.
+- UI: sliding rail with icons ([ key, remembered), phone drawer with scrim/Esc; wide tables show scrollbar and edge fade.
+- Tests: Windows tests_all 1952 passed.

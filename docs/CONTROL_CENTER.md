@@ -32,6 +32,10 @@ The app's "How to read this" page explains every account, number and control in 
 
 The testnet identity file `state/testnet/run.ps1` is never read or served; anything that looks like a key is redacted from logs.
 
+## Getting around
+
+The menu on the left slides in and out: the button at the top left, or the `[` key. Folded, it shows icons only (hover one for its name) and stays folded the next time the app opens. On a phone-sized window it becomes a drawer that closes when you pick a page, tap outside it or press Esc. Wide tables scroll sideways; a fade on an edge means there are more columns that way.
+
 ## Controls
 
 Every control writes an operator file the system already reads. Nothing new can reach an exchange; paper and testnet only.
