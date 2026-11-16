@@ -28,6 +28,8 @@ class Part:
 REGISTRY: List[Part] = [
     Part("stack_all", "execution", "apex/live/stack_exec.py, apex/fund/estate_shadow.py", SHADOW,
          "HL_EDGE section 73, owner 2026-11-16: stack_max's eight parts plus chassis_robot_breakout and chassis_refined_gold at 0.12 each. Own paper record from its first pass; the testnet account follows it."),
+    Part("stack_combo", "execution", "apex/live/dynamic.py, apex/live/stack_exec.py", SHADOW,
+         "HL_EDGE section 80, owner 2026-11-16: every sleeve half at stack_best's fixed weight and half at stack_dyn's governed share, the carry lever half 1x and half governed. The testnet account and the mainnet pilot run it."),
     Part("stack_dyn", "execution", "apex/live/dynamic.py, apex/live/stack_exec.py", SHADOW,
          "HL_EDGE section 77, owner 2026-11-16: every sleeve in one stack, its share set daily from its own forward record (cut at 10 % from peak or a FAILED verdict, admitted on 28 days at Sharpe 1+, tilted within 0.5-1.5x of its start after 28 days); the carry leg levered 1-3x on core_turbo_30 against hl_core, the lever the first thing the margin fit gives up. The testnet account follows it from 2026-11-16 08:52."),
     Part("mainnet_pilot", "execution", "apex/live/mainnet.py", SHADOW,

@@ -47,6 +47,12 @@ TILT_LO, TILT_HI, TILT_K, TILT_AT = 0.5, 1.5, 0.5, 0.5
 DAY_STEP = 0.25                     # of the starting share a day
 ADMIT_SHARPE, ADMIT_DD = 1.0, 0.05
 CARRY_START, CARRY_MIN, CARRY_MAX, CARRY_STEP = 2.0, 1.0, 3.0, 0.25
+# section 79: confidence. The forward Sharpe is shrunk to a prior by K days of weight; tilting starts at CONF_DAYS
+CONF_K, CONF_DAYS = 90.0, 7
+PRIOR = {"bayes_band": 1.0, "chassis_robot_breakout": 1.0, "chassis_refined_gold": 1.0, "trend": 0.5, "ml": 0.5, "macro": 0.5}   # failed: 0.0
+ADMITTED_PRIOR = 0.5
+# section 79: the ML allocator, in shadow until its own record earns the switch
+ML_RIDGE, ML_K, ML_MIN_ROWS, ML_ON_DAYS, ML_ON_T = 10.0, 0.25, 60, 56, 2.0
 TURBO_DD, TURBO_MAX_DD = 0.25, 0.10
 
 
@@ -101,7 +107,8 @@ def _save(p: Path, d: dict) -> None:
     tmp.replace(p)
 
 
-def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series) -> dict:
+def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series,
+           ml_mult: Optional[Dict[str, float]] = None) -> dict:
     """One day's decision from yesterday's. Pure: every input is passed in."""
     sleeves: Dict[str, dict] = {}
     for name, start in START.items():
@@ -124,13 +131,20 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
             base = start if start else ADMIT_SHARE
             if cur == 0.0 and cut_until:                          # back from a cut: re-enters at its starting share
                 cur = base
-            if st["days"] >= MIN_DAYS:
-                goal = base * float(np.clip(1 + TILT_K * (st["sharpe"] - TILT_AT), TILT_LO, TILT_HI))
+            prior = PRIOR.get(name, 0.0) if start else ADMITTED_PRIOR
+            if ml_mult is not None and name in ml_mult:          # the ML allocator, once its own record earned it (section 79)
+                goal = base * float(ml_mult[name])
                 step = DAY_STEP * base
                 share = cur + float(np.clip(goal - cur, -step, step))
-                why = f"tilt to {goal:.3f} on Sharpe {st['sharpe']:.2f} over {st['days']} days"
+                why = f"ML allocator: to {goal:.3f}"
+            elif st["days"] >= CONF_DAYS:
+                est = (CONF_K * prior + st["days"] * st["sharpe"]) / (CONF_K + st["days"])
+                goal = base * float(np.clip(1 + TILT_K * (est - TILT_AT), TILT_LO, TILT_HI))
+                step = DAY_STEP * base
+                share = cur + float(np.clip(goal - cur, -step, step))
+                why = f"confidence {st['days'] / (CONF_K + st['days']):.0%}: Sharpe {st['sharpe']:.2f} shrunk to {est:.2f} (prior {prior:.1f}), goal {goal:.3f}"
             else:
-                share, why = cur, f"starting share: {st['days']} of {MIN_DAYS} days"
+                share, why = cur, f"starting share: {st['days']} of {CONF_DAYS} days"
             cut_until = None
         sleeves[name] = {"share": round(max(share, 0.0), 6), "start": start, "why": why, "cut_until": cut_until,
                          **{k: round(v, 5) if isinstance(v, float) else v for k, v in st.items()}}
@@ -149,6 +163,80 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
             "carry": {"mult": round(mult, 4), "week": this_week, "why": cwhy, "hl_core": sc, "core_turbo_30": stb}}
 
 
+# ------------------------------------------------------------------------------------------------ the ML allocator (section 79, shadow)
+def _features(r: pd.Series, prior: float) -> pd.DataFrame:
+    eq = (1 + r).cumprod()
+    f = pd.DataFrame({"m5": r.rolling(5, min_periods=3).mean(), "m20": r.rolling(20, min_periods=5).mean(),
+                      "v20": r.rolling(20, min_periods=5).std(), "dd": 1 - eq / eq.cummax().clip(lower=1.0), "prior": prior})
+    return f
+
+
+def ml_suggest(recs: Dict[str, pd.Series]) -> Tuple[Optional[Dict[str, float]], dict]:
+    """Ridge on every sleeve-day: next-day return from trailing features. None until there are ML_MIN_ROWS rows."""
+    X, y, last = [], [], {}
+    for name, r in recs.items():
+        if name not in START or len(r) < 6:
+            continue
+        f = _features(r, PRIOR.get(name, 0.0) if START[name] else ADMITTED_PRIOR)
+        nxt = r.shift(-1)
+        ok = f.notna().all(axis=1) & nxt.notna()
+        X.append(f[ok].to_numpy())
+        y.append(nxt[ok].to_numpy())
+        if f.notna().all(axis=1).iloc[-1]:
+            last[name] = (f.iloc[-1].to_numpy(), float(f["v20"].iloc[-1]))
+    rows = int(sum(len(a) for a in y))
+    if rows < ML_MIN_ROWS or not last:
+        return None, {"rows": rows, "status": f"collecting: {rows} of {ML_MIN_ROWS} sleeve-days"}
+    Xa, ya = np.vstack(X), np.concatenate(y)
+    mu, sd = Xa.mean(axis=0), Xa.std(axis=0)
+    sd[sd == 0] = 1.0
+    Z = np.column_stack([np.ones(len(Xa)), (Xa - mu) / sd])
+    w = np.linalg.solve(Z.T @ Z + ML_RIDGE * np.eye(Z.shape[1]), Z.T @ ya)
+    out = {}
+    for name, (x, vol) in last.items():
+        pred = float(np.r_[1.0, (x - mu) / sd] @ w)
+        out[name] = round(float(np.clip(1 + ML_K * pred / vol, TILT_LO, TILT_HI)) if vol > 0 else 1.0, 4)
+    return out, {"rows": rows, "status": "fitted"}
+
+
+def ml_shadow(history: List[dict], recs: Dict[str, pd.Series]) -> pd.Series:
+    """Each day's return the ML shares would have added over the applied ones, on the next day's sleeve returns, as a share of equity."""
+    rows = {}
+    for h in history:
+        ml, used = h.get("ml") or {}, h.get("shares") or {}
+        if not ml:
+            continue
+        d = pd.Timestamp(h["day"]) + pd.Timedelta(days=1)
+        tot, seen = 0.0, False
+        for name, m in ml.items():
+            r = recs.get(name)
+            if r is None or d not in r.index:
+                continue
+            start = START.get(name) or ADMIT_SHARE
+            tot += (start * float(m) - float(used.get(name, 0.0))) * float(r.loc[d])
+            seen = True
+        if seen:
+            rows[d] = tot
+    return pd.Series(rows, dtype=float).sort_index()
+
+
+def ml_switch(shadow: pd.Series) -> Tuple[bool, str]:
+    n = len(shadow)
+    if n < ML_ON_DAYS:
+        return False, f"shadow record {n} of {ML_ON_DAYS} days"
+    t = float(shadow.mean() / shadow.std() * math.sqrt(n)) if shadow.std() > 0 else 0.0
+    ok = shadow.sum() > 0 and t >= ML_ON_T
+    return ok, f"shadow {shadow.sum():+.2%} over {n} days, t {t:.2f}" + (": on" if ok else ": off")
+
+
+def _history(state: Path) -> List[dict]:
+    p = Path(state) / "allocation_history.jsonl"
+    try:
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+    except (OSError, ValueError):
+        return []
+
+
 def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: Optional[Dict[str, Path]] = None) -> dict:
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     day = now.floor("D")
@@ -157,11 +245,20 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
     if prev.get("day") == str(day.date()):
         return prev
     recs = {n: record(path) for n, path in (records or RECORDS).items()}
-    out = decide(prev, day, recs, verdicts(), record(CARRY_RECORD), record(TURBO_RECORD))
+    try:
+        sugg, ml_info = ml_suggest(recs)
+        shadow = ml_shadow(_history(state), recs)
+        on, why = ml_switch(shadow)
+    except Exception as e:                                   # the ML allocator's fault never stops the day's decision
+        sugg, ml_info, shadow, on, why = None, {"status": f"error: {type(e).__name__}"}, pd.Series(dtype=float), False, "error"
+    out = decide(prev, day, recs, verdicts(), record(CARRY_RECORD), record(TURBO_RECORD), ml_mult=sugg if on else None)
+    out["ml"] = {**ml_info, "suggested": sugg, "applied": bool(on and sugg), "switch": why,
+                 "shadow_total": round(float(shadow.sum()), 6) if len(shadow) else 0.0, "shadow_days": int(len(shadow))}
     out["ran"] = now.isoformat(timespec="seconds")
     _save(p, out)
     with open(Path(state) / "allocation_history.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"day": out["day"], "shares": {k: v["share"] for k, v in out["sleeves"].items()}, "carry": out["carry"]["mult"]}) + "\n")
+        f.write(json.dumps({"day": out["day"], "shares": {k: v["share"] for k, v in out["sleeves"].items()}, "carry": out["carry"]["mult"],
+                            "ml": sugg or {}}) + "\n")
     return out
 
 
@@ -252,37 +349,72 @@ def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE) -> Tuple[float, s
     return m * t, f"carry at {m:.2f}x" + (f", throttled to {m * t:.2f}x by the drawdown" if t < 1 else "")
 
 
+# ------------------------------------------------------------------------------------------------ stack_combo (section 80): half fixed, half dynamic
+COMBO_STATE = Path("state/hl_core_exec/stack_combo")
+COMBO_FIXED = 0.5                       # the share of every sleeve held at its fixed (stack_best) weight; the rest follows the governed share
+
+
+def combo_shares(alloc: dict) -> Tuple[Dict[str, float], float]:
+    """Each sleeve at COMBO_FIXED x its fixed weight (START, which is stack_best's) plus the rest x its governed share; the carry lever likewise
+    between 1x and the governed lever. A sleeve the dynamic half cut keeps its fixed half: that half is the fixed stack, as the owner asked."""
+    sl = {k: COMBO_FIXED * START[k] + (1 - COMBO_FIXED) * float(v["share"]) for k, v in alloc["sleeves"].items()}
+    return sl, COMBO_FIXED * 1.0 + (1 - COMBO_FIXED) * float(alloc["carry"]["mult"])
+
+
+def _extras_at(now: pd.Timestamp, shares: Dict[str, float]) -> Tuple[Dict[str, float], List[str]]:
+    shares = {k: v for k, v in shares.items() if v > 0}
+    legs, notes = sleeve_legs(now, shares)
+    out: Dict[str, float] = {}
+    for k, sh in shares.items():
+        for c, w in legs.get(k, {}).items():
+            out[c] = out.get(c, 0.0) + sh * float(w)
+    return out, notes
+
+
+def combo_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    return _extras_at(now, combo_shares(allocate(now))[0])
+
+
+def combo_carry(now: pd.Timestamp, state: Path = COMBO_STATE) -> Tuple[float, str]:
+    m = combo_shares(allocate(now))[1]
+    t = throttle(state)
+    return m * t, f"carry at {m:.2f}x (half fixed 1x, half governed)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
+
+
 # ------------------------------------------------------------------------------------------------ mainnet: cuts at once, increases on approval
 APPROVED = STATE / "approved.json"
 
 
-def mainnet_shares(alloc: Optional[dict] = None, approved: Path = APPROVED) -> dict:
+def mainnet_shares(alloc: Optional[dict] = None, approved: Path = APPROVED, combo: bool = True) -> dict:
+    """combo: the mainnet copy runs stack_combo (section 80), so its targets are the combined shares."""
     alloc = alloc or allocate()
     ok = _load(approved)
     sl, props = {}, []
+    csl, ccarry = combo_shares(alloc)
     for k, v in alloc["sleeves"].items():
         a = float((ok.get("sleeves") or {}).get(k, 0.0))
-        t = float(v["share"])
+        t = float(csl[k]) if combo else float(v["share"])
         sl[k] = min(a, t)
         if t > a + 1e-9:
             props.append({"sleeve": k, "from": a, "to": t, "why": v["why"]})
     ca = float((ok.get("carry") or {}).get("mult", 0.0))           # nothing approved, nothing traded: the carry too waits for the owner
-    ct = float(alloc["carry"]["mult"])
+    ct = ccarry if combo else float(alloc["carry"]["mult"])
     if ct > ca + 1e-9:
         props.append({"sleeve": "carry", "from": ca, "to": ct, "why": alloc["carry"]["why"]})
     return {"sleeves": sl, "carry": min(ca, ct), "proposals": props, "approved_at": ok.get("at")}
 
 
-def approve(sleeve: str, approved: Path = APPROVED, alloc: Optional[dict] = None, by: str = "owner") -> dict:
-    """The owner raises one mainnet share to what the testnet allocation holds now. 'all' approves every open proposal."""
+def approve(sleeve: str, approved: Path = APPROVED, alloc: Optional[dict] = None, by: str = "owner", combo: bool = True) -> dict:
+    """The owner raises one mainnet share to what the testnet book holds now (the combined share by default). 'all' approves every proposal."""
     alloc = alloc or allocate()
     ok = _load(approved) or {"sleeves": {}, "carry": {"mult": 0.0}}
-    names = [p["sleeve"] for p in mainnet_shares(alloc, approved)["proposals"]] if sleeve == "all" else [sleeve]
+    csl, ccarry = combo_shares(alloc)
+    names = [p["sleeve"] for p in mainnet_shares(alloc, approved, combo)["proposals"]] if sleeve == "all" else [sleeve]
     for n in names:
         if n == "carry":
-            ok["carry"] = {"mult": float(alloc["carry"]["mult"])}
+            ok["carry"] = {"mult": float(ccarry if combo else alloc["carry"]["mult"])}
         elif n in alloc["sleeves"]:
-            ok.setdefault("sleeves", {})[n] = float(alloc["sleeves"][n]["share"])
+            ok.setdefault("sleeves", {})[n] = float(csl[n] if combo else alloc["sleeves"][n]["share"])
         else:
             raise KeyError(f"unknown sleeve {n}")
     ok["at"], ok["by"] = pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"), by

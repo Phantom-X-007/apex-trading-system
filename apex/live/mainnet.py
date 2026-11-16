@@ -1,8 +1,8 @@
 """The real-money copy on Hyperliquid mainnet (docs/HL_EDGE.md section 78). Disarmed until the owner arms it; nothing here moves funds.
 
 What it is
-  The dynamic stack (stack_dyn, section 77) on the owner's own mainnet account, with three differences from the testnet copy:
-  - capital: the book is sized on min(account equity, cap_usd). The cap is $15,000 (owner, 2026-11-16; first $5,000). Raising it is the owner's
+  The combined stack (stack_combo, section 80: half stack_best fixed, half stack_dyn governed) on the owner's own mainnet account, with three differences from the testnet copy:
+  - capital: the book is sized on min(account equity, cap_usd). The cap is $5,000 (owner, 2026-11-16). Raising it is the owner's
     decision in the app; above HARD_CAP_USD it needs a code change.
   - shares: dynamic.mainnet_shares(): never above what the owner approved. A cut applies at once; an increase waits for the owner.
   - hedge: off. A plain account cannot use spot HYPE as perp margin, so the HYPE spot-and-short sleeve stays on paper and testnet.
@@ -49,13 +49,13 @@ FLATTEN = BOOK / "FLATTEN"                       # hl_core_exec.cycle's own oper
 LAUNCHER = STATE / "run.ps1"                     # the owner's; its content is never read here
 DRY = STATE / "dry_run.json"
 READY = STATE / "readiness.json"
-HARD_CAP_USD = 15_000.0                          # owner, 2026-11-16: "the mainnet account will start with 15k$" (first $5,000). A larger cap is a code change
+HARD_CAP_USD = 5_000.0                           # owner, 2026-11-16: "it can be 5k real money" (after briefly 15k). A larger cap is a code change
 MIN_EQUITY_USD = 100.0
 MIN_ORDER_USD = 10.0
 MARGIN_MAX = 0.80
 ALLOWED_ACTIONS = ("order", "cancelByCloid")
 PLAIN_MODES = ("default", "disabled")
-DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_dyn", "address": "", "agent_address": "", "hedge": False}
+DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_combo", "address": "", "agent_address": "", "hedge": False}
 TESTNET_MAX_AGE_H = 2.0
 TESTNET_CLEAN_H = 24.0
 DRY_MAX_AGE_H = 24.0
@@ -257,15 +257,9 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
 
 # ------------------------------------------------------------------------------------------------ what the book holds
 def mainnet_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
-    """stack_dyn's sleeves at the owner-approved shares (never above the testnet allocation)."""
+    """stack_combo's sleeves (section 80) at the owner-approved shares, never above what the testnet book holds."""
     from . import dynamic
-    shares = {k: v for k, v in dynamic.mainnet_shares()["sleeves"].items() if v > 0}
-    legs, notes = dynamic.sleeve_legs(now, shares)
-    out: Dict[str, float] = {}
-    for k, s in shares.items():
-        for c, w in legs.get(k, {}).items():
-            out[c] = out.get(c, 0.0) + s * float(w)
-    return out, notes
+    return dynamic._extras_at(now, dynamic.mainnet_shares()["sleeves"])
 
 
 def mainnet_carry(now: pd.Timestamp, state: Path = BOOK) -> Tuple[float, str]:
@@ -279,8 +273,8 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
     """preview: the testnet allocation in place of the owner-approved shares, for a dry run that shows what approving everything would send."""
     from . import dynamic
     from . import stack_exec as se
-    extras = (lambda now: dynamic.dyn_extras(now)) if preview else mainnet_extras
-    carry = (lambda now: (float(dynamic.allocate(now)["carry"]["mult"]), "preview: the testnet carry lever")) if preview else mainnet_carry
+    extras = (lambda now: dynamic.combo_extras(now)) if preview else mainnet_extras
+    carry = (lambda now: (dynamic.combo_shares(dynamic.allocate(now))[1], "preview: the testnet book's carry lever")) if preview else mainnet_carry
     from ..desk.risk import RiskLimits
     limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
     return dict(targets_path=se.TARGETS_N, extras=extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,

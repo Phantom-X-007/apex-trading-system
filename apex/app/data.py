@@ -23,8 +23,8 @@ EXEC = STATE / "hl_core_exec"
 TESTNET = STATE / "testnet"
 APP = STATE / "app"
 TESTNET_SUB = "testnet"
-RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn")
-TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn")
+RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
+TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
 LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record")
 LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit watch", "hl_outcomes_trades": "Outcome trade feed",
               "hl_outcomes_record": "Outcome book recorder"}
@@ -856,6 +856,8 @@ MAX8 = ["binance_carry", "unlock_hl", "hype_carry", "weekend_fade", "ts_trend", 
 DYN_PARTS = MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend",
                     "lab_scalp_slayer", "lab_super_volume", "lab_scalper_dd", "lab_robot_momentum", "core_turbo_30"]
 STACKS = [
+    ("stack_combo", "The book the testnet account runs and the mainnet pilot would run: every sleeve half at stack_best's fixed weight and half at stack_dyn's governed share, the carry lever half 1x and half governed (HL_EDGE section 80).",
+     DYN_PARTS),
     ("stack_dyn", "Every sleeve in one stack, its share set each day by its own forward record: failing parts cut automatically, new ones admitted on evidence, the carry leg levered towards core_turbo_30 while that record leads (HL_EDGE section 77).",
      DYN_PARTS),
     ("stack_best", "stack_all plus the owner's three picks from the estate's first forward week. The picks failed their own tests.",
@@ -940,8 +942,13 @@ def strategies() -> dict:
                 except Exception:
                     pass
             shares = None
-            if name == "stack_dyn":
+            if name in ("stack_dyn", "stack_combo"):
                 alloc = jload(STATE / "fund" / "dynamic" / "allocation.json")
+                if name == "stack_combo" and alloc.get("sleeves"):
+                    from apex.live import dynamic as _dyn
+                    csl, ccar = _dyn.combo_shares(alloc)
+                    alloc = {**alloc, "sleeves": {k: {**v, "share": round(csl[k], 4), "why": f"half fixed {_dyn.START[k]:.2f}, half governed {v.get('share', 0):.2f}"} for k, v in alloc["sleeves"].items()},
+                             "carry": {**alloc.get("carry", {}), "mult": round(ccar, 3)}}
                 alias = {"trend": "ts_trend", "ml": "xs_ml_net", "macro": "macro_perp_book"}        # the allocator's sleeve names, as the catalogue lists them
                 shares = {alias.get(k, k): {"share": v.get("share"), "start": v.get("start"), "why": v.get("why")} for k, v in (alloc.get("sleeves") or {}).items()}
                 if alloc.get("carry"):
@@ -978,7 +985,7 @@ def mainnet() -> dict:
         out["allocation"] = {"day": alloc.get("day"), "carry": alloc.get("carry"),
                              "sleeves": {k: {"share": v.get("share"), "start": v.get("start"), "why": v.get("why"), "days": v.get("days"),
                                              "sharpe": v.get("sharpe"), "dd": v.get("dd"), "mainnet": ms["sleeves"].get(k, 0.0)} for k, v in alloc["sleeves"].items()},
-                             "mainnet_carry": ms["carry"], "proposals": ms["proposals"], "approved_at": ms.get("approved_at")}
+                             "mainnet_carry": ms["carry"], "proposals": ms["proposals"], "approved_at": ms.get("approved_at"), "ml": alloc.get("ml")}
     except Exception as e:
         out["allocation_error"] = f"{type(e).__name__}: {str(e)[:160]}"
     book = mn.BOOK

@@ -26,8 +26,8 @@ def none():
     return pd.Series(dtype=float)
 
 
-def decide(recs=None, verd=None, prev=None, carry=None, turbo=None, day=DAY):
-    return D.decide(prev or {}, day, recs or {}, verd or {}, carry if carry is not None else none(), turbo if turbo is not None else none())
+def decide(recs=None, verd=None, prev=None, carry=None, turbo=None, day=DAY, ml_mult=None):
+    return D.decide(prev or {}, day, recs or {}, verd or {}, carry if carry is not None else none(), turbo if turbo is not None else none(), ml_mult=ml_mult)
 
 
 def test_every_sleeve_starts_at_its_registered_share():
@@ -99,13 +99,14 @@ def test_mainnet_takes_cuts_at_once_and_increases_only_on_approval(tmp_path):
     assert all(v == 0 for v in m["sleeves"].values()) and m["carry"] == 0.0                 # nothing approved yet: nothing live, the carry included
     assert {p["sleeve"] for p in m["proposals"]} == {k for k, v in D.START.items() if v} | {"carry"}
     D.approve("trend", approved, alloc)
-    assert D.mainnet_shares(alloc, approved)["sleeves"]["trend"] == 1.0
+    assert D.mainnet_shares(alloc, approved)["sleeves"]["trend"] == pytest.approx(D.combo_shares(alloc)[0]["trend"])
     D.approve("all", approved, alloc)
     m = D.mainnet_shares(alloc, approved)
-    assert not m["proposals"] and m["carry"] == D.CARRY_START
+    assert not m["proposals"] and m["carry"] == pytest.approx(D.combo_shares(alloc)[1])
     cut = json.loads(json.dumps(alloc))
     cut["sleeves"]["trend"]["share"] = 0.0
-    assert D.mainnet_shares(cut, approved)["sleeves"]["trend"] == 0.0                       # a cut needs no approval
+    assert D.mainnet_shares(cut, approved)["sleeves"]["trend"] == pytest.approx(0.5)        # a cut needs no approval: down to the fixed half
+    assert D.mainnet_shares(cut, approved, combo=False)["sleeves"]["trend"] == 0.0          # all-dynamic: out
     with pytest.raises(KeyError):
         D.approve("nonsense", approved, alloc)
 
@@ -155,3 +156,61 @@ def test_a_levered_carry_gives_up_its_lever_before_any_sleeve_is_cut(monkeypatch
     # without floors the old behaviour is unchanged
     t, k = se.fit_margin(base, {}, extra, cap=1.0, order=se.MAX_CUT_ORDER)
     assert k["extra"] < 1e-6 and k["carry"] == 1.0                   # stack_max's order: the sleeves go first
+
+
+def test_confidence_shrinks_a_short_record_toward_its_prior():
+    # a week of a superb record barely moves a failed rule (prior 0), and moves a passed one less than the raw Sharpe would
+    a = decide({"superatr_stop_1h": rec(7, 0.01), "bayes_band": rec(7, 0.01)})["sleeves"]
+    assert "confidence 7%" in a["superatr_stop_1h"]["why"]
+    est_failed = float(a["superatr_stop_1h"]["why"].split("shrunk to ")[1].split(" ")[0])
+    est_passed = float(a["bayes_band"]["why"].split("shrunk to ")[1].split(" ")[0])
+    raw = a["bayes_band"]["sharpe"]
+    assert est_failed < est_passed < raw
+    # under 7 days nothing moves
+    b = decide({"bayes_band": rec(5, 0.01)})["sleeves"]["bayes_band"]
+    assert b["share"] == 0.12 and "starting share" in b["why"]
+    # a long good record earns most of its tilt, still capped at 1.5x and 0.25 of the start a day
+    c = decide({"bayes_band": rec(300, 0.004)}, prev={"sleeves": {"bayes_band": {"share": 0.12}}})["sleeves"]["bayes_band"]
+    assert 0.12 < c["share"] <= 0.12 * 1.25 + 1e-9
+
+
+def test_the_ml_allocator_waits_for_rows_then_suggests_bounded_shares():
+    few = {"trend": rec(10, 0.001)}
+    s, info = D.ml_suggest(few)
+    assert s is None and "collecting" in info["status"]
+    many = {n: rec(40, 0.001 * (i + 1), seed=i) for i, n in enumerate(["trend", "ml", "macro", "bayes_band"])}
+    s, info = D.ml_suggest(many)
+    assert info["status"] == "fitted" and set(s) == set(many)
+    assert all(D.TILT_LO <= v <= D.TILT_HI for v in s.values())
+
+
+def test_the_ml_allocator_switches_on_only_on_its_own_shadow_record():
+    r = rec(80, 0.002)
+    hist = [{"day": str(d.date()), "shares": {"trend": 1.0}, "ml": {"trend": 1.5}} for d in r.index[:-1]]
+    shadow = D.ml_shadow(hist, {"trend": r})
+    assert len(shadow) == 79 and shadow.sum() == pytest.approx(0.5 * r.iloc[1:].sum())
+    on, why = D.ml_switch(shadow)
+    assert on and ": on" in why
+    assert not D.ml_switch(shadow.iloc[:30])[0]                  # too short
+    assert not D.ml_switch(-shadow)[0]                           # a loss never switches it on
+    a = decide({"trend": rec(30, 0.0)}, ml_mult={"trend": 1.4})
+    assert "ML allocator" in a["sleeves"]["trend"]["why"]
+
+
+def test_combo_is_half_fixed_and_half_governed_and_mainnet_follows_it(tmp_path):
+    alloc = decide(verd={"superatr_stop_1h": "FAILED"})                    # cut by the dynamic half
+    alloc["sleeves"]["trend"]["share"] = 1.4
+    sl, carry = D.combo_shares(alloc)
+    assert sl["superatr_stop_1h"] == pytest.approx(0.06)                   # the fixed half keeps it
+    assert sl["trend"] == pytest.approx(1.2) and sl["lab_super_volume"] == 0.0
+    assert carry == pytest.approx(0.5 + 0.5 * alloc["carry"]["mult"])
+    approved = tmp_path / "a.json"
+    D.approve("all", approved, alloc)
+    m = D.mainnet_shares(alloc, approved)
+    assert m["sleeves"]["trend"] == pytest.approx(1.2) and m["carry"] == pytest.approx(carry) and not m["proposals"]
+
+
+def test_stack_combo_is_known_everywhere():
+    assert "stack_combo" in tn.RUNNERS
+    a = se.runner_args("stack_combo")
+    assert a["extras"] is D.combo_extras and a["carry_scale"] is D.combo_carry and a["state"] == se.STATE_COMBO

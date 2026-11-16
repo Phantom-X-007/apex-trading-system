@@ -77,8 +77,10 @@ const ACCOUNTS = {
     what: "stack_c plus the Bayesian trend sleeve, the one estate rule that held in every period tested." },
   stack_all: { short: "stack_all", money: "paper", start: "$10,000 simulated",
     what: "Everything that has held up, in one book: stack_max's eight parts (carry, unlocks, HYPE hedge, weekend fade, trend, ML, macro, bayes_band) plus the two chassis trend rules that passed their tests. Kept on paper as the tested-only comparison to stack_best." },
+  stack_combo: { short: "stack_combo", money: "paper", start: "$10,000 simulated",
+    what: "The combined book: every sleeve half at stack_best's fixed weight and half at stack_dyn's governed share, the carry lever half 1x and half governed. The testnet account copies this stack, and the mainnet pilot would run it." },
   stack_dyn: { short: "stack_dyn", money: "paper", start: "$10,000 simulated",
-    what: "The dynamic stack: every sleeve at once, each sleeve's share set daily from its own forward record. Failing parts are cut automatically, new ones admitted on evidence, the carry leg levered between 1x and 3x on core_turbo_30's record. The testnet account copies this stack." },
+    what: "The dynamic stack: every sleeve at once, each sleeve's share set daily from its own forward record. Failing parts are cut automatically, new ones admitted on evidence, the carry leg levered between 1x and 3x on core_turbo_30's record. Paper, as the all-dynamic comparison." },
   stack_best: { short: "stack_best", money: "paper", start: "$10,000 simulated",
     what: "stack_all plus the owner's three picks from the estate's first forward week (superatr_stop_1h, superatr_breadth, lab_bayesian_trend), each at 12 % of equity. The picks failed their own tests; they run here on the owner's instruction. Paper, as a fixed-weight comparison to stack_dyn." },
   stack_max_1k: { short: "stack_max_1k", money: "paper", start: "$10,000 simulated",
@@ -884,7 +886,7 @@ pages.golive = async () => {
     : '<div class="empty">Not checked yet: press Check readiness.</div>';
   const props = (al.proposals || []);
   const sleeves = Object.entries(al.sleeves || {});
-  view.innerHTML = head("Go live", `The real-money account on Hyperliquid mainnet. It runs the dynamic stack at the shares <b>you</b> approve, sized on at most <b>$${num(c.cap_usd, 0)}</b>, and flattens itself at a <b>${(c.max_dd * 100).toFixed(0)} % drawdown</b> or a <b>${(c.max_day * 100).toFixed(0)} % day</b>. Cuts happen on their own; increases wait for your approval. It signs with an API wallet, which can trade and can never withdraw. ${state}`,
+  view.innerHTML = head("Go live", `The real-money account on Hyperliquid mainnet. It runs the combined stack (half fixed best stack, half dynamic) at the shares <b>you</b> approve, sized on at most <b>$${num(c.cap_usd, 0)}</b>, and flattens itself at a <b>${(c.max_dd * 100).toFixed(0)} % drawdown</b> or a <b>${(c.max_day * 100).toFixed(0)} % day</b>. Cuts happen on their own; increases wait for your approval. It signs with an API wallet, which can trade and can never withdraw. ${state}`,
       act("job.run", { target: "mainnet_check", _title: "Check mainnet readiness", _desc: "Reads the mainnet account publicly, no key.", _level: "safe" }, "Check readiness", "ghost") + " " +
       act("job.run", { target: "mainnet_dry_run", _title: "Mainnet dry run", _desc: "What the first pass would send at the cap, on a paper copy. Nothing is signed.", _level: "safe" }, "Dry run", "ghost")) +
     `<div class="g2">
@@ -904,6 +906,7 @@ pages.golive = async () => {
       ${d.legs && d.legs.length ? table([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b>` }, { h: "Side", f: (r) => r.side > 0 ? "buy" : "sell" }, { h: "USD", n: 1, f: (r) => "$" + num(Math.abs(r.usd), 2) }], d.legs.slice(0, 40)) : '<div class="empty">Run the dry run to see the first pass.</div>'}
       ${(d.notes || []).length ? `<p class="small muted">${d.notes.map(esc).join(" · ")}</p>` : ""}</section>
     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Shares: testnet now and what real money may hold</h2><span class="hint">Carry lever ${num((al.carry || {}).mult, 2)}× on the testnet, ${num(al.mainnet_carry, 2)}× approved for mainnet</span></div>
+      <p class="small muted" style="margin:0 0 10px">Shares move by confidence: a sleeve's live Sharpe counts in proportion to its days against 90 days of its tested prior, so a week of luck barely moves it. ML allocator (shadow): ${esc((al.ml || {}).status || "not run yet")}${(al.ml || {}).switch ? ` · ${esc(al.ml.switch)}` : ""}${(al.ml || {}).applied ? ' · <b class="up">applied</b>' : " · not applied until its own record earns it"}.</p>
       ${props.length ? `<div class="control-row"><div class="what"><b>${props.length} increase${props.length > 1 ? "s" : ""} waiting for you</b><span>The testnet allocation holds more than real money is allowed. Approve one at a time below, or all at once.</span></div>${act("mainnet.approve", { target: "all" }, "Approve all", "danger")}</div>` : ""}
       ${table([{ h: "Sleeve", f: (r) => `<b>${esc(r[0])}</b><div class="small muted">${esc(r[1].why || "")}</div>` },
         { h: "Testnet share", n: 1, f: (r) => num(r[1].share, 2) }, { h: "Mainnet share", n: 1, f: (r) => num(r[1].mainnet, 2) },

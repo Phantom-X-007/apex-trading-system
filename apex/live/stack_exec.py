@@ -565,6 +565,7 @@ def _max_all_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
 # $1,000 account can hold, so the testnet copy can track its targets. Paper twin at a fixed rule equity; the testnet copy at its own equity.
 STATE_MAX_1K = Path("state/hl_core_exec/stack_max_1k")
 STATE_ALL = Path("state/hl_core_exec/stack_all")      # HL_EDGE section 73: stack_max plus the two cluster-235 chassis rules, owner 2026-11-16
+STATE_COMBO = Path("state/hl_core_exec/stack_combo")  # HL_EDGE section 80: half stack_best fixed, half stack_dyn governed, one book
 STATE_DYN = Path("state/hl_core_exec/stack_dyn")      # HL_EDGE section 77: every sleeve, shares set by apex.live.dynamic each day
 STATE_BEST = Path("state/hl_core_exec/stack_best")    # HL_EDGE section 76: stack_all plus the owner's three forward picks, owner 2026-11-16
 RULE_EQUITY_1K = 1_000.0
@@ -881,6 +882,10 @@ def runner_args(name: str) -> dict:
         # stack_max's eight parts plus the two chassis rules that passed cluster 235, owner 2026-11-16 (HL_EDGE section 73): same targets, limits, margin target, caps and cut order
         return dict(state=STATE_ALL, targets_path=TARGETS_N, extras=_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
                     net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
+    if name == "stack_combo":
+        from . import dynamic
+        return dict(state=STATE_COMBO, targets_path=TARGETS_N, extras=dynamic.combo_extras, carry_scale=dynamic.combo_carry, limits=LIMITS_MAX,
+                    margin_target=MARGIN_TARGET, net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
     if name == "stack_dyn":
         # every sleeve at the day's governed share, the carry leg scaled (HL_EDGE section 77); stack_max's limits, margin target, caps and cut order
         from . import dynamic
@@ -905,12 +910,12 @@ SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
 
 
 def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None,
-           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False) -> dict:
+           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False, combo: bool = False) -> dict:
     """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
     from . import stack_testnet
-    name = "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
+    name = "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
     kw = runner_args(name)
-    if (maxed or max1k or everything or best or dyn) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
+    if (maxed or max1k or everything or best or dyn or combo) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
     with state_lock():                                      # waits for a fast-watch pass, so the two never write this state at once
         r = run(limits_only=limits_only, **kw)

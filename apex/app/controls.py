@@ -249,6 +249,11 @@ JOBS: Dict[str, dict] = {
                        "cmd": lambda: [_python(), "-c", "import json, os; os.environ.pop('APEX_STACK_TESTNET', None); from apex.live import stack_exec as se; "
                                        "lock = se.state_lock(); lock.__enter__(); r = se.run(force=True, **{'state': se.STATE, **se.runner_args('stack_dyn')}); "
                                        "print(json.dumps({k: r.get(k) for k in ('status', 'trigger', 'failed', 'equity', 'notes')}, default=str))"]},
+    "stack_combo_pass": {"title": "Trade the stack_combo paper book to its targets now", "level": CAUTION,
+                         "desc": "One forced paper pass of stack_combo (half stack_best fixed, half stack_dyn governed), the book the testnet account runs. Paper only.",
+                         "cmd": lambda: [_python(), "-c", "import json, os; os.environ.pop('APEX_STACK_TESTNET', None); from apex.live import stack_exec as se; "
+                                         "lock = se.state_lock(); lock.__enter__(); r = se.run(force=True, **{'state': se.STATE, **se.runner_args('stack_combo')}); "
+                                         "print(json.dumps({k: r.get(k) for k in ('status', 'trigger', 'failed', 'equity', 'notes')}, default=str))"]},
     "mainnet_check": {"title": "Check mainnet readiness", "level": SAFE,
                       "desc": "python -m apex.live.mainnet --check: reads the mainnet account publicly (no key) and lists what is green and what is not.",
                       "cmd": lambda: [_python(), "-m", "apex.live.mainnet", "--check"]},

@@ -54,7 +54,7 @@ def test_config_takes_only_addresses_and_a_cap_within_the_hard_cap():
     c = M.set_config({"address": ADDR, "agent_address": AGENT, "cap_usd": 2500})
     assert c["cap_usd"] == 2500 and c["max_dd"] == 0.10 and c["max_day"] == 0.03 and c["hedge"] is False
     with pytest.raises(ValueError):
-        M.set_config({"cap_usd": 16000})
+        M.set_config({"cap_usd": 6000})
     with pytest.raises(ValueError):
         M.set_config({"max_dd": 0.5})
     with pytest.raises(ValueError):
@@ -90,7 +90,7 @@ def test_arming_needs_the_exact_phrase_and_everything_else_green():
         M.arm(M.arm_phrase(), check=red)
     assert M.armed() is None
     rec = M.arm(M.arm_phrase(), now=NOW, check=green)
-    assert M.armed()["cap_usd"] == 15000.0 and rec["runner"] == "stack_dyn"
+    assert M.armed()["cap_usd"] == 5000.0 and rec["runner"] == "stack_combo"
     M.set_config({"cap_usd": 1000})                  # a new cap disarms: the owner arms again at the new figure
     assert M.armed() is None and list(Path("state/mainnet").glob("ARMED.disarmed_*"))
 
