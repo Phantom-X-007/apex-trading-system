@@ -557,3 +557,8 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - Go live: dry-run line explains the preview (nothing approved). Strategies and Go live pages auto-refresh.
 - UI: sliding rail with icons ([ key, remembered), phone drawer with scrim/Esc; wide tables show scrollbar and edge fade.
 - Tests: Windows tests_all 1952 passed.
+## 2026-11-16 Claude: phone access (HL_EDGE 83)
+
+- apex/app/remote.py: Tailscale status/enable/disable, view-only team links, QR codes (a QR library is present on the PC). Server answers the tailnet host only while state/app/remote.json is on; team links are refused on every POST and on /api/phone.
+- App: Phones page (owner only), view-only mode (badge, no controls, no Stop app), web manifest + icons (static/icons) for Add to Home Screen.
+- Owner steps left: install Tailscale on the PC and sign in, press Turn on phone access, send links. Tested live on this PC with a temporary team link (refused a halt, then deleted).

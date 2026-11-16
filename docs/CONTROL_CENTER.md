@@ -75,3 +75,6 @@ On a phone-width window the side bar becomes one scrolling row of sections.
 
 Jobs added on 2026-11-16: "Run a stack_best paper pass now" and "Re-run the order-book twin test" (`python -m apex.twin_tape`). The stat-arb
 "Score now" job imported `hl_xyz` from the wrong package and could not have run; fixed, and `tests/test_app.py` now imports every inline job's names.
+## Phones
+
+Open the **Phones** page (System). Four steps, once: install Tailscale on this PC and sign in; turn on phone access; send your own link to your phone; make a view-only link for each team member. On each phone: install the Tailscale app and sign in (team members accept your invite, or you share this PC with them from the Tailscale admin page), open the link once, then Share, Add to Home Screen. Team links see every page and cannot press any control; remove one and it stops at once. The app is never on the open internet: only devices in your Tailscale network reach it.

@@ -271,6 +271,8 @@ JOBS: Dict[str, dict] = {
                  "cmd": lambda: ["git", "push", "origin", "HEAD"]},
     "tests_app": {"title": "Control Center tests", "level": SAFE, "desc": "python -m pytest -q tests/test_app.py (offline fixtures).",
                   "cmd": lambda: [_python(), "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_app.py"]},
+    "qr_support": {"title": "Install QR support", "level": CAUTION, "desc": "python -m pip install --user segno: a small pure-Python QR code library from PyPI, so the Phones page shows a code to scan for each link.",
+                   "cmd": lambda: [_python(), "-m", "pip", "install", "--user", "segno"]},
     "tests_all": {"title": "Full test suite", "level": SAFE, "desc": "python -m pytest -q (about 3 minutes, offline fixtures).",
                   "cmd": lambda: [_python(), "-m", "pytest", "-q", "-p", "no:cacheprovider"]},
     "keepalive": {"title": "Run keepalive now", "level": CAUTION, "windows": True,
@@ -455,7 +457,28 @@ def a_mainnet_approve(p: dict) -> dict:
     return {"approved": name, "now": ok}
 
 
+def a_phone(p: dict) -> dict:
+    """Phone access (HL_EDGE section 83): on and off, and the team's view-only links."""
+    from . import remote as R
+    what = str(p.get("value", ""))
+    try:
+        if what == "on":
+            return R.enable()
+        if what == "off":
+            return R.disable()
+        if what == "add":
+            r = R.add_viewer(str(p.get("target", "")))
+            return {**r, "note": f"view-only link made for {r['name']}"}
+        if what == "remove":
+            r = R.remove_viewer(str(p.get("target", "")))
+            return {**r, "note": "link removed: it stops working at once"}
+    except (RuntimeError, ValueError, KeyError, FileNotFoundError) as e:
+        raise Refusal(str(e).strip("'\""))
+    raise Refusal(f"unknown phone action {what!r}")
+
+
 ACTIONS: Dict[str, dict] = {
+    "phone": {"fn": a_phone, "level": lambda p: CAUTION if p.get("value") in ("on", "add") else SAFE, "confirm": None},
     "runner.halt": {"fn": a_runner_halt, "level": _flag_level, "confirm": None},
     "runner.flatten": {"fn": a_runner_flatten, "level": _flatten_level, "confirm": lambda p: f"FLATTEN {p.get('target')}" if p.get("value") is True else None},
     "testnet.gear": {"fn": a_testnet_gear, "level": lambda p: CAUTION, "confirm": None},

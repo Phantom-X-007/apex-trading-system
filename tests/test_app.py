@@ -338,3 +338,59 @@ def test_announce_once_each(tmp_path, monkeypatch):
     except OSError:
         pass
     assert data.announce(notify=got.append, path=path) == ["b cut"]
+
+
+# ------------------------------------------------------------------------------------------------ phones (HL_EDGE 83)
+@pytest.fixture()
+def phones(server, tmp_path, monkeypatch):
+    from apex.app import remote as R
+    monkeypatch.setattr(R, "REMOTE", tmp_path / "remote.json")
+    monkeypatch.setattr(R, "VIEWERS", tmp_path / "viewers.json")
+    R._cache.clear()
+    v = R.add_viewer("Dan")
+    tok = R.viewers()[0]["token"]
+    return R, v, tok
+
+
+def test_a_team_link_sees_every_page_and_no_control(server, phones):
+    R, v, tok = phones
+    assert R.role(tok, TOKEN) == "viewer" and R.role(TOKEN, TOKEN) == "owner" and R.role("x" * 40, TOKEN) is None
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": tok})[0] == 200
+    assert _req(server, "/api/phone", headers={"X-APEX-Token": tok})[0] == 403          # the links page is the owner's
+    for body in ({"action": "runner.halt", "params": {"target": "paper", "value": True}}, {"action": "mainnet.arm", "params": {}}):
+        code, out, _ = _req(server, "/api/control", "POST", body, {"X-APEX-Token": tok, "Content-Type": "application/json"})
+        assert code == 403 and "view-only" in json.loads(out)["error"]
+    assert _req(server, "/api/shutdown", "POST", {}, {"X-APEX-Token": tok, "Content-Type": "application/json"})[0] == 403
+    code, body, _ = _req(server, "/", headers={"Cookie": f"{S.COOKIE}={tok}"})
+    assert code == 200 and b'content="viewer"' in body and TOKEN.encode() not in body      # the page never carries the owner token
+
+
+def test_a_removed_team_link_stops_at_once(server, phones):
+    R, v, tok = phones
+    R.remove_viewer(v["id"])
+    R._cache.clear()
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": tok})[0] == 401
+    assert _req(server, "/?t=" + tok)[0] == 403
+
+
+def test_the_tailnet_name_is_answered_only_while_phone_access_is_on(server, phones):
+    R, v, tok = phones
+    ts = {"Host": "apex-pc.tail1234.ts.net", "X-APEX-Token": TOKEN}
+    assert _req(server, "/api/testnet", headers=ts)[0] == 421
+    R._save(R.REMOTE, {"on": True, "hosts": ["apex-pc.tail1234.ts.net"]})
+    assert _req(server, "/api/testnet", headers=ts)[0] == 200
+    code, _, h = _req(server, "/?t=" + tok, headers={"Host": "apex-pc.tail1234.ts.net"})
+    assert code == 200 and "Secure" in h["Set-Cookie"]                                   # a phone keeps its link for the home screen
+    body = {"action": "runner.halt", "params": {"target": "paper", "value": False}}
+    assert _req(server, "/api/control", "POST", body, {**ts, "Content-Type": "application/json", "Origin": "https://apex-pc.tail1234.ts.net"})[0] == 200
+    assert _req(server, "/api/control", "POST", body, {**ts, "Content-Type": "application/json", "Origin": "https://evil.ts.net"})[0] == 403
+    R._save(R.REMOTE, {"on": False, "hosts": ["apex-pc.tail1234.ts.net"]})
+    assert _req(server, "/api/testnet", headers=ts)[0] == 421
+
+
+def test_team_link_names_are_unique_and_never_empty(server, phones):
+    R, v, tok = phones
+    with pytest.raises(ValueError):
+        R.add_viewer("dan")
+    with pytest.raises(ValueError):
+        R.add_viewer("   ")

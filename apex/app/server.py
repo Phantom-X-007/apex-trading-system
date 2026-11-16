@@ -3,6 +3,10 @@
 Access: a random token in state/app/token (created on first start, git-ignored with the rest of state/). The launcher opens
 the page with it once; the server then keeps it in a same-site cookie. Every API call also needs the token in a header, so
 no other web page can drive the controls (cross-site requests cannot set it), and only the local host names are answered.
+
+Phones (remote.py, HL_EDGE section 83): while the owner has phone access on, the server also answers this PC's Tailscale
+name, which `tailscale serve` forwards from inside the owner's private network. Team links open every page and no control:
+their posts are refused here, whatever the page shows.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from pathlib import Path
 
 from . import controls as C
 from . import data as D
+from . import remote as R
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
@@ -138,9 +143,22 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj):
         self._send(code, json.dumps(_clean(obj), default=_json_default).encode("utf-8"), "application/json; charset=utf-8")
 
+    def _host(self) -> str:
+        return (self.headers.get("Host") or "").lower()
+
+    def _local(self) -> bool:
+        return self._host() in (f"127.0.0.1:{self.server.port}", f"localhost:{self.server.port}")
+
     def _host_ok(self) -> bool:
-        host = (self.headers.get("Host") or "").lower()
-        return host in (f"127.0.0.1:{self.server.port}", f"localhost:{self.server.port}")
+        h = self._host()
+        return self._local() or h in R.hosts() or h.removesuffix(":443") in R.hosts()
+
+    def _role(self, tok: str):
+        return R.role(tok, self.server.token)
+
+    def _who(self) -> str:
+        login = self.headers.get("Tailscale-User-Login")         # set by tailscale serve: which tailnet member is asking
+        return f"{self.client_address[0]} {login}" if login else self.client_address[0]
 
     def _cookie_token(self) -> str:
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -161,16 +179,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(421, b"wrong host", "text/plain")
         url = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(url.query)
-        if url.path == "/" and "t" in q:                     # first visit from the launcher: keep the token in a cookie, drop it from the address bar
-            if not self._ok(q["t"][0]):
-                return self._send(403, b"bad token: start the app with its launcher", "text/plain")
-            return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": f"{COOKIE}={self.server.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"})
-        authed = self._ok(self._cookie_token()) or self._ok(self.headers.get("X-APEX-Token", ""))
+        if url.path == "/" and "t" in q:                     # first visit from a link: keep the token in a cookie
+            t = q["t"][0]
+            role = self._role(t)
+            if not role:
+                return self._send(403, LOCKED.encode(), "text/html; charset=utf-8")
+            cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" + ("" if self._local() else "; Secure")
+            if self._local():                                # on the PC: drop it from the address bar
+                return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
+            return self._page(t, role, {"Set-Cookie": cookie})   # on a phone: keep the link, so Add to Home Screen saves one that opens
+        tok = self._cookie_token() or self.headers.get("X-APEX-Token", "")
+        role = self._role(tok)
+        authed = role is not None
         if url.path in ("/", "/index.html"):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
-            html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", self.server.token).replace("{{VERSION}}", VERSION)
-            return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+            return self._page(tok, role)
+        if url.path == "/manifest.webmanifest":              # makes the page installable; opened from the home screen it carries its own link
+            start = f"/?t={tok}" if authed else "/"
+            man = {"name": "APEX Control Center", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
+                   "background_color": "#060706", "theme_color": "#060706",
+                   "icons": [{"src": "/static/icons/apex-192.png", "sizes": "192x192", "type": "image/png"},
+                             {"src": "/static/icons/apex-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]}
+            return self._send(200, json.dumps(man).encode("utf-8"), "application/manifest+json")
         if url.path.startswith("/static/"):
             name = url.path[len("/static/"):]
             p = (STATIC / name).resolve()
@@ -187,8 +218,13 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/api/"):
             if url.path == "/api/ping":
                 return self._json(200, self.server.routes["/api/ping"](q))
-            if not self._ok(self.headers.get("X-APEX-Token", "")):
+            hrole = self._role(self.headers.get("X-APEX-Token", ""))
+            if not hrole:
                 return self._json(401, {"error": "unauthorized"})
+            if url.path == "/api/phone":                     # carries the links: owner only
+                if hrole != "owner":
+                    return self._json(403, {"error": "view-only link"})
+                return self._json(200, R.page(self.server.token))
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})
@@ -211,10 +247,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._send(421, b"wrong host", "text/plain")
         origin = self.headers.get("Origin")
-        if origin and origin.lower() not in (f"http://127.0.0.1:{self.server.port}", f"http://localhost:{self.server.port}"):
+        allowed = {f"http://127.0.0.1:{self.server.port}", f"http://localhost:{self.server.port}"} | {f"https://{h}" for h in R.hosts()}
+        if origin and origin.lower() not in allowed:
             return self._json(403, {"ok": False, "error": "cross-origin request refused"})
-        if not self._ok(self.headers.get("X-APEX-Token", "")):
+        prole = self._role(self.headers.get("X-APEX-Token", ""))
+        if not prole:
             return self._json(401, {"ok": False, "error": "unauthorized"})
+        if prole != "owner":                                 # team links look, they never act
+            C.audit({"action": "view_only.refused", "path": self.path, "ok": False, "error": "view-only link", "client": self._who()})
+            return self._json(403, {"ok": False, "error": "This is a view-only link: only the owner can change anything."})
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             return self._json(415, {"ok": False, "error": "json only"})
         url = urllib.parse.urlparse(self.path)
@@ -225,20 +266,27 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return self._json(400, {"ok": False, "error": "bad json"})
         if url.path == "/api/control":
-            res = C.execute(str(body.get("action", "")), body.get("params") or {}, client=self.client_address[0])
+            res = C.execute(str(body.get("action", "")), body.get("params") or {}, client=self._who())
             return self._json(200 if res.get("ok") else 400, res)
         if url.path == "/api/shutdown":
-            C.audit({"action": "app.shutdown", "ok": True, "client": self.client_address[0]})
+            C.audit({"action": "app.shutdown", "ok": True, "client": self._who()})
             self._json(200, {"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
         return self._json(404, {"ok": False, "error": "not found"})
 
+    def _page(self, tok: str, role: str, extra: dict = None):
+        name = R.viewer_name(tok) if role == "viewer" else "owner"
+        html = ((STATIC / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
+                .replace("{{ROLE}}", role).replace("{{WHO}}", (name or "team").replace("<", "").replace('"', "")))
+        return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", extra)
+
 
 LOCKED = """<!doctype html><meta charset=utf-8><title>APEX Control Center</title>
 <body style="background:#0b0e13;color:#c9d1d9;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0">
 <div style="text-align:center"><h2 style="color:#e6edf3">APEX Control Center</h2>
-<p>Open it with <b>APEX Control Center.bat</b> in the apex-trading-system folder (or the desktop shortcut).</p></div>"""
+<p>On the APEX PC, open it with <b>APEX Control Center.bat</b> (or the desktop shortcut).</p>
+<p>On a phone, open the APEX link the owner sent you. If it stopped working, it was replaced or removed: ask for a new one.</p></div>"""
 
 
 # ------------------------------------------------------------------------------------------------ start

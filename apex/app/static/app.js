@@ -2,6 +2,9 @@
 "use strict";
 
 const TOKEN = document.querySelector('meta[name="apex-token"]').content;
+const ROLE = (document.querySelector('meta[name="apex-role"]') || {}).content || "owner";
+const VIEWER = ROLE === "viewer", WHO = (document.querySelector('meta[name="apex-who"]') || {}).content || "";
+if (VIEWER) document.body.classList.add("viewer");
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
 const view = $("#view");
@@ -235,6 +238,11 @@ function describe(action, p) {
       return p.value === "in" ? { title: `Switch ${p.target} in`, level: "caution", effect: `Holds ${esc(p.target)} in the dynamic stack (at its starting share, 0.12 if it starts at 0) until you clear the switch. A risk cut still takes it out. Today's shares are recomputed now; the books trade it at their next pass.`, ok: "Switch in" }
         : p.value === "out" ? { title: `Switch ${p.target} out`, level: "caution", effect: `Holds ${esc(p.target)} at 0 in the dynamic stack until you clear the switch. The fixed half of stack_combo keeps its own share.`, ok: "Switch out" }
         : { title: `Clear the switch on ${p.target}`, level: "safe", effect: "The dynamic rule decides its share again.", ok: "Clear" };
+    case "phone":
+      return p.value === "on" ? { title: "Turn on phone access", level: "caution", effect: "Runs <code>tailscale serve</code> on this PC: the app answers at this PC's Tailscale address, reachable only from devices in your private Tailscale network, never the open internet. Each phone still needs its own APEX link.", ok: "Turn on" }
+        : p.value === "off" ? { title: "Turn off phone access", level: "safe", effect: "Phones stop reaching the app at once. Links are kept and work again when you turn it back on.", ok: "Turn off" }
+        : p.value === "add" ? { title: `Make a view-only link for ${esc(p.target)}`, level: "caution", effect: "Anyone with this link, on a device inside your Tailscale network, can see every page. It cannot press any control. You can remove it at any time.", ok: "Make link" }
+        : { title: "Remove this team link", level: "safe", effect: "The link stops working at once. Its phone shows the locked page.", ok: "Remove" };
     case "mainnet.config":
       return { title: "Save the mainnet settings", level: "caution", effect: "Writes <code>state/mainnet/config.json</code>. A new cap disarms the copy; you arm it again at the new figure.", ok: "Save" };
     case "mainnet.arm":
@@ -276,6 +284,7 @@ function confirmDialog(d, phrase) {
   });
 }
 async function control(action, params) {
+  if (VIEWER) { toast("View only", "This link can look but not change anything.", true); return { ok: false }; }
   const d = describe(action, params);
   const phrase = PHRASE[action] ? PHRASE[action](params) : null;
   const typed = await confirmDialog(d, phrase);
@@ -291,6 +300,8 @@ async function control(action, params) {
   return res;
 }
 document.addEventListener("click", (e) => {
+  const cp = e.target.closest("[data-copy]");
+  if (cp) { e.preventDefault(); copyText(cp.dataset.copy, cp.dataset.copyWhat || "Link"); return; }
   const b = e.target.closest("[data-act]");
   if (!b || b.disabled) return;
   e.preventDefault();
@@ -298,7 +309,7 @@ document.addEventListener("click", (e) => {
   try { params = JSON.parse(b.dataset.params || "{}"); } catch (_) { }
   control(b.dataset.act, params);
 });
-const act = (action, params, label, cls = "ghost", extra = "") => `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
+const act = (action, params, label, cls = "ghost", extra = "") => VIEWER ? "" : `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
 
 /* ------------------------------------------------------------------------------------------ charts */
 function niceTicks(lo, hi, n = 4) {
@@ -1174,6 +1185,34 @@ pages.docs = async (name) => {
 };
 
 /* ---- control log */
+async function copyText(text, what) {
+  try { await navigator.clipboard.writeText(text); toast(`${what} copied`, "Paste it into a message to that phone."); }
+  catch (e) { window.prompt(`Copy the ${what.toLowerCase()}:`, text); }
+}
+pages.phones = async () => {
+  if (VIEWER) { view.innerHTML = head("Phones", "You are on a view-only link: every page, no controls. Ask the owner for anything that needs changing."); return; }
+  const P = await api("/api/phone"), T = P.tailscale || {};
+  const step = (n, title, ok, body) => `<section class="panel phone-step ${ok ? "done" : ""}"><div class="panel-head"><h2><span class="step-n">${ok ? "✓" : n}</span>${title}</h2></div>${body}</section>`;
+  const linkCard = (who, url, qr, extra = "") => url ? `<div class="link-card">${qr ? `<div class="qr" aria-label="QR code for ${esc(who)}'s link">${qr}</div>` : ""}<div class="link-body"><b>${esc(who)}</b><div class="small muted mono link-url">${esc(url.replace(/\?t=.*/, "?t=…"))}</div>
+      <div class="actions"><button class="ghost small" data-copy="${esc(url)}" data-copy-what="${esc(who)}'s link">Copy link</button>${extra}</div>${qr ? '<div class="small muted">Scan with the phone camera, or copy and send it.</div>' : ""}</div></div>` : "";
+  const s1 = !T.installed
+    ? `<p>Tailscale is not on this PC yet. It makes a private network between this PC and the phones you choose: nothing is opened to the internet.</p><ol class="small"><li>Download and install Tailscale for Windows from <a href="https://tailscale.com/download/windows" target="_blank" rel="noopener noreferrer">tailscale.com/download</a>.</li><li>Open it from the tray and sign in (Google, Microsoft or Apple account).</li><li>Come back here: this step turns green.</li></ol>`
+    : T.state !== "Running" ? `<p>Tailscale is installed but not signed in (${esc(T.state || "stopped")}). Open it from the tray and log in.</p>`
+    : `<p>Signed in as <b>${esc(T.user || "you")}</b>. This PC is <span class="mono">${esc(T.dns || "")}</span> on your private network.</p>`;
+  const s2 = P.on
+    ? `<p>On. Phones in your Tailscale network reach the app at <span class="mono">https://${esc(P.host || T.dns || "")}/</span>.</p>${act("phone", { value: "off" }, "Turn off phone access", "ghost")}`
+    : `<p>Off. Turning it on serves the app at this PC's private Tailscale address. It stays off the open internet.</p>${T.state === "Running" ? act("phone", { value: "on" }, "Turn on phone access") : '<span class="small muted">Finish step 1 first.</span>'}`;
+  const s3 = P.owner ? `<p class="small">Full control, the same as this PC. Keep it on your own phone only.</p>${linkCard("Your phone", P.owner.url, P.owner.qr)}` : '<p class="small muted">Appears when phone access is on.</p>';
+  const team = (P.viewers || []).map((v) => linkCard(v.name, v.url, v.qr, act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")) || `<div class="link-card"><div class="link-body"><b>${esc(v.name)}</b><div class="small muted">Link ready; it shows here when phone access is on.</div>${act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")}</div></div>`).join("");
+  const s4 = `<p class="small">Each person gets their own link: every page, no controls. Remove one and it stops working at once.</p>
+      <div class="actions" style="margin:6px 0 14px"><input id="ph-name" placeholder="Name, e.g. Dan" maxlength="40" autocomplete="off"><button id="ph-add">Make view-only link</button></div>${team || '<p class="small muted">No team links yet.</p>'}`;
+  view.innerHTML = head("Phones", "Open APEX on your phone and your team's phones, with an icon on the home screen. Four steps, once. The app never goes on the open internet.") +
+    step(1, "Tailscale on this PC", T.installed && T.state === "Running", s1) + step(2, "Phone access", P.on, s2) + step(3, "Your phone", !!P.owner, s3) + step(4, "Team phones, view only", (P.viewers || []).length > 0, s4) +
+    `<section class="panel"><h2>On each phone</h2><ol class="small"><li>Install the <b>Tailscale</b> app and sign in. Your own phone: your account. A team member: invite them from the Tailscale admin page (Users, Invite), or share this PC with them (Machines, this PC, Share).</li><li>Open the link you sent them. The first time, it signs that phone in to APEX.</li><li>Add it to the home screen. iPhone: Safari, Share, <b>Add to Home Screen</b>. Android: Chrome, menu, <b>Add to Home screen</b> or <b>Install app</b>.</li></ol><p class="small muted">${P.qr ? "" : "QR codes appear once the segno package is installed (Services, Install QR support). Links can be copied meanwhile."}</p></section>`;
+  const add = $("#ph-add");
+  if (add) add.onclick = () => { const n = $("#ph-name").value.trim(); if (!n) return toast("Name needed", "Type the team member's name first.", true); control("phone", { value: "add", target: n }); };
+};
+
 pages.audit = async () => {
   const a = await api("/api/audit", { n: 500 });
   view.innerHTML = head("Control log", "Every control used from this app, including refused ones, from state/app/audit.jsonl.") +
@@ -1192,7 +1231,7 @@ async function render() {
   const { page, arg } = route();
   const key = page + "|" + arg;
   $$(".rail a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === page || (page === "runner" && a.dataset.nav === "runners")));
-  document.body.dataset.section = { statarb: "research", papers: "research", forward: "research", research: "research", services: "system", logs: "system", docs: "system", audit: "system", guide: "system" }[page] || "trading";
+  document.body.dataset.section = { statarb: "research", papers: "research", forward: "research", research: "research", services: "system", phones: "system", logs: "system", docs: "system", audit: "system", guide: "system" }[page] || "trading";
   if (rendering) return;
   rendering = true;
   const y = key === lastKey ? window.scrollY : 0;
@@ -1210,7 +1249,7 @@ function busy() {
   const a = document.activeElement;
   return $("#confirm").open || (a && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) || window.getSelection().toString().length > 0;
 }
-const REFRESH = { golive: 30, strategies: 60, guide: 0, statarb: 60, overview: 15, runners: 20, runner: 20, testnet: 20, books: 30, papers: 120, forward: 60, research: 0, services: 20, logs: 0, docs: 0, audit: 15 };
+const REFRESH = { phones: 0, golive: 30, strategies: 60, guide: 0, statarb: 60, overview: 15, runners: 20, runner: 20, testnet: 20, books: 30, papers: 120, forward: 60, research: 0, services: 20, logs: 0, docs: 0, audit: 15 };
 let ticks = 0;
 async function refreshNow() { await refreshStrip(); if (!busy()) render(); }
 setInterval(async () => {
@@ -1255,6 +1294,12 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") navClose();
   if (e.key === "[" && !e.ctrlKey && !e.metaKey && !e.altKey && !busy()) { e.preventDefault(); navToggle(); }
 });
+if (VIEWER) {
+  const st = $("#strip-state");
+  st.insertAdjacentHTML("afterend", `<span class="pill muted view-badge" title="This link can look at everything and change nothing">View only${WHO ? " · " + esc(WHO) : ""}</span>`);
+  const stop = $("#btn-stop"); if (stop) stop.remove();
+  $$('.rail a[data-nav="phones"]').forEach((a) => a.remove());
+}
 navSync();
 clock();
 refreshStrip().then(render);
