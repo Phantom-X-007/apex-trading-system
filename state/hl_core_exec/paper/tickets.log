@@ -9,3 +9,6 @@
   ORDER 4/6 PASS: BUY 104.295 TIA at about 0.35003, $36.51 (0.4% of equity), market IOC, adds to a long toward +0.0092
   ORDER 5/6 PASS: BUY 126.295 WLD at about 0.26171, $33.05 (0.3% of equity), market IOC, adds to a long toward +0.0095
   ORDER 6/6 PASS: SELL 8165.67 kPEPE at about 0.00387, $31.60 (0.3% of equity), market IOC, adds to a short toward -0.0113
+2026-11-15T14:07:07.055148 state\hl_core_exec\paper hlcore-2026-11-14-2026111514 paper: 2 order(s), equity $10,239.50, day loss +0.35% (new risk stops at 1.50%), 0 sent today before this
+  ORDER 1/2 PASS: BUY 1.29497 HYPE at about 67.3415, $87.21 (0.9% of equity), market IOC, reduce-only, cuts a short
+  ORDER 2/2 PASS: SELL 100.717 ASTER at about 0.52769, $53.15 (0.5% of equity), market IOC, adds to a short toward -0.0260

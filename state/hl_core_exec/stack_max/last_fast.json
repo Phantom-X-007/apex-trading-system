@@ -1,12 +1,25 @@
 {
- "ran": "2026-11-15T02:00:20.000178",
+ "ran": "2026-11-16T02:00:20.000708",
  "runner": "stack_max",
  "testnet": false,
  "status": "ok",
- "reasons": [],
+ "reasons": [
+  "funding stop: SKR at -0.40 %/h"
+ ],
  "moves": [],
- "equity": 10230.15,
- "drawdown": 0.0064,
- "day_loss": 0.0019,
- "margin_use": 0.694
+ "funding_stopped": [
+  "SKR"
+ ],
+ "equity": 10208.59,
+ "drawdown": 0.0085,
+ "day_loss": 0.0024,
+ "margin_use": 0.678,
+ "fired": true,
+ "result": {
+  "status": "traded",
+  "trigger": "funding stop: SKR at -0.40 %/h",
+  "failed": 0,
+  "equity": 10208.55,
+  "reason": "ok"
+ }
 }

@@ -1,14 +1,23 @@
 {
- "sunday": "2026-11-08",
+ "sunday": "2026-11-15",
  "targets": {
-  "xyz:SKHX": -0.03488,
-  "xyz:PURRDAT": 0.03617,
-  "xyz:ZHIPU": -0.03438,
-  "xyz:SKHY": -0.04067,
-  "xyz:CXMT": -0.04135,
-  "xyz:KORU": -0.01715,
-  "xyz:IREN": -0.02751,
-  "xyz:ANT": -0.03456
+  "xyz:NVDA": -0.021,
+  "xyz:HOOD": 0.01772,
+  "xyz:INTC": 0.00958,
+  "xyz:COIN": 0.01746,
+  "xyz:MSTR": 0.01559,
+  "xyz:CRCL": 0.01667,
+  "xyz:SILVER": 0.02944,
+  "xyz:PLATINUM": 0.03574,
+  "xyz:KIOXIA": 0.00818,
+  "xyz:HIMS": 0.01134,
+  "xyz:PURRDAT": 0.0126,
+  "xyz:SPCX": -0.01714,
+  "xyz:MINIMAX": 0.01131,
+  "xyz:ZHIPU": 0.01063,
+  "xyz:KORU": 0.00563,
+  "xyz:IREN": 0.00966,
+  "xyz:CRWD": 0.01699
  },
  "stress_scale": 0.2667,
  "sized": true
