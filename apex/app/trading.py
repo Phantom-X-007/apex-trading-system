@@ -13,6 +13,7 @@ fill that opened it to the fill that closed it.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import time
 from pathlib import Path
@@ -21,6 +22,16 @@ from typing import Dict, List, Optional
 from . import data as D
 
 EPS_USD = 1.0          # a position worth less than this is closed
+# The owner (2026-11-16): the testnet win rate counts from yesterday, 15 November, midnight in Bali (UTC+8). Earlier fills were
+# other runners' and set-up passes. state/app/desk.json {"testnet_since": "..."} moves it; mainnet counts from its first fill.
+TESTNET_SINCE = "2026-11-14T16:00:00Z"
+
+
+def track_since(testnet: bool) -> Optional[str]:
+    if not testnet:
+        return None
+    v = D.jload(D.APP / "desk.json").get("testnet_since")
+    return str(v) if v else TESTNET_SINCE
 
 
 # ------------------------------------------------------------------------------------------------ shared arithmetic
@@ -123,7 +134,7 @@ def paper_book(name: str) -> dict:
     return D.CACHE.get(f"desk:{name}", 60, build, watch=[jp])
 
 
-# ------------------------------------------------------------------------------------------------ the live account
+# ------------------------------------------------------------------------------------------------ the live accounts
 def _info(body: dict, testnet: bool = True, timeout: float = 12):
     import urllib.request
     url = "https://api.hyperliquid-testnet.xyz/info" if testnet else "https://api.hyperliquid.xyz/info"
@@ -132,55 +143,199 @@ def _info(body: dict, testnet: bool = True, timeout: float = 12):
         return json.loads(r.read())
 
 
-def live_account(address: Optional[str] = None, testnet: bool = True, info=None) -> dict:
-    """The live account's real fills, closed positions and win rate, as the exchange reports them. Cached 20 s."""
-    addr = address or D.testnet_address()
+def _paged(info, kind: str, addr: str, page: int, key) -> List[dict]:
+    """Every record since the account began, a page at a time (fills come 2,000 to a page, funding 500)."""
+    out, seen, start = [], set(), 0
+    for _ in range(40):
+        batch = info({"type": kind, "user": addr, "startTime": start}) or []
+        fresh = [b for b in batch if key(b) not in seen]
+        for b in fresh:
+            seen.add(key(b))
+        out += fresh
+        if len(batch) < page or not fresh:
+            break
+        start = max(int(b.get("time") or 0) for b in batch)
+    return out
+
+
+def _f(v, d=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return d
+
+
+def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None) -> dict:
+    """Positions from the exchange's own fills. Each fill states the position before it (startPosition), so a position is
+    followed exactly from the fill that opens it to the fill that brings it back to zero, however many fills that takes.
+    Its P&L is the exchange's closed P&L on those fills, less every fee paid on them, opening fees included, plus the funding it
+    was paid while it was open: a carry position earns its keep in funding, not in price."""
+    eps, closed, tiny = {}, [], 1e-9
+    events = [(int(x.get("time") or 0), 0, "f", x) for x in fills] + [(int(x.get("time") or 0), 1, "u", x) for x in (funding or [])]
+    for ts, _, kind, f in sorted(events, key=lambda e: (e[0], e[1], int((e[3].get("tid") or 0)) if e[2] == "f" else 0)):
+        if kind == "u":                                     # a funding payment goes to the position open in that coin
+            dl = f.get("delta") or {}
+            e = eps.get(dl.get("coin"))
+            if e is not None:
+                e["funding"] += _f(dl.get("usdc"))
+            continue
+        coin, sz, px, fee = f.get("coin"), _f(f.get("sz")), _f(f.get("px")), _f(f.get("fee"))
+        sgn = 1 if f.get("side") == "B" else -1
+        sp = _f(f.get("startPosition"))
+        end = sp + sgn * sz
+        t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(f.get("time") or 0) / 1000))
+        e = eps.get(coin)
+        if e is None or abs(sp) <= tiny:
+            e = eps[coin] = {"book": book, "coin": coin, "side": "long" if (end if abs(end) > tiny else sgn) > 0 else "short", "opened": t,
+                             "in_n": 0.0, "in_q": 0.0, "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": 0.0, "funding": 0.0, "carried": abs(sp) > tiny}
+        adding = abs(end) > abs(sp) + tiny and (sp == 0 or (sp > 0) == (end > 0))
+        if adding:
+            e["in_n"] += sz * px
+            e["in_q"] += sz
+            e["fees"] += fee
+            continue
+        part = min(sz, abs(sp)) if abs(sp) > tiny else sz
+        share = part / sz if sz else 1.0
+        e["out_n"] += part * px
+        e["out_q"] += part
+        e["pnl"] += _f(f.get("closedPnl"))
+        e["fees"] += fee * share
+        if abs(end) <= tiny or (end > 0) != (sp > 0):
+            net = e["pnl"] - e["fees"] + e["funding"]
+            closed.append({"book": book, "coin": coin, "side": e["side"], "opened": e["opened"], "closed": t, "qty": e["in_q"] or e["out_q"],
+                           "entry": (e["in_n"] / e["in_q"]) if e["in_q"] else None, "exit": (e["out_n"] / e["out_q"]) if e["out_q"] else None,
+                           "gross": e["pnl"], "fees": e["fees"], "funding": e["funding"], "pnl": net, "notional": e["in_n"] or e["out_n"],
+                           "ret": (net / e["in_n"]) if e["in_n"] else None, "carried_in": e["carried"]})
+            del eps[coin]
+            rest = sz - part
+            if abs(end) > tiny and rest > tiny:                 # a flip: the rest opens the other side
+                eps[coin] = {"book": book, "coin": coin, "side": "long" if end > 0 else "short", "opened": t, "in_n": rest * px, "in_q": rest,
+                             "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": fee * (1 - share), "funding": 0.0, "carried": False}
+    return {"closed": closed, "open_episodes": eps}
+
+
+def account_state(addr: str, testnet: bool, info) -> dict:
+    """Perp positions and margin, plus, on mainnet, spot balances valued at mid: the HYPE hedge holds spot there, and spot is not
+    in the perp account value. On testnet the spot wallet holds faucet HYPE and test tokens the system never traded, so it is
+    left out and the account is its perp value, as the testnet runner counts it."""
+    ch = info({"type": "clearinghouseState", "user": addr}) or {}
+    ms = ch.get("marginSummary") or {}
+    pos = []
+    for ap in ch.get("assetPositions") or []:
+        p = ap.get("position") or {}
+        q = _f(p.get("szi"))
+        if not q:
+            continue
+        val = _f(p.get("positionValue"))
+        pos.append({"coin": p.get("coin"), "side": "long" if q > 0 else "short", "qty": abs(q), "entry": _f(p.get("entryPx"), None),
+                    "mark": (val / abs(q)) if q else None, "value": val, "upnl": _f(p.get("unrealizedPnl")),
+                    "funding": _f(((p.get("cumFunding") or {}).get("sinceOpen")))})
+    spot_val, spot = 0.0, []
+    try:
+        if testnet:
+            raise LookupError("testnet spot is faucet tokens")
+        sp = info({"type": "spotClearinghouseState", "user": addr}) or {}
+        mids = info({"type": "allMids"}) or {}
+        for b in sp.get("balances") or []:
+            tot = _f(b.get("total"))
+            if not tot:
+                continue
+            coin = b.get("coin")
+            px = 1.0 if coin in ("USDC", "USDT", "USDH") else _f(mids.get(coin), 0.0)
+            v = tot * px
+            if v < 1.0:                                     # dust and unpriced tokens
+                continue
+            spot_val += v
+            if coin not in ("USDC",):
+                entry_n = _f(b.get("entryNtl"), 0.0)
+                spot.append({"coin": f"{coin} spot", "side": "long", "qty": tot, "entry": (entry_n / tot) if tot and entry_n else None, "mark": px or None,
+                             "value": v, "upnl": (v - entry_n) if entry_n else None, "funding": None})
+    except Exception:
+        pass
+    perp = _f(ms.get("accountValue"))
+    return {"perp_value": perp, "spot_value": spot_val, "equity": perp + spot_val, "positions": sorted(pos + spot, key=lambda r: -(r["value"] or 0)),
+            "upnl": sum(p["upnl"] or 0 for p in pos + spot), "margin_used": _f(ms.get("totalMarginUsed"))}
+
+
+def live_account(address: Optional[str] = None, testnet: bool = True, info=None, label: Optional[str] = None) -> dict:
+    """One live account as the exchange reports it: every fill and funding payment since it began, positions open and closed,
+    win rate. Works the same for the testnet account and the mainnet account. Cached 20 s."""
+    addr = address or (D.testnet_address() if testnet else None)
+    name = label or ("testnet account" if testnet else "mainnet account")
+    venue = "Hyperliquid testnet" if testnet else "Hyperliquid mainnet"
     if not addr:
-        return {"ok": False, "error": "no account address recorded"}
+        return {"ok": False, "book": name, "venue": venue, "error": "no account address yet"}
     info = info or (lambda body: _info(body, testnet))
 
     def build():
         try:
-            fills = info({"type": "userFills", "user": addr}) or []
+            fills = _paged(info, "userFillsByTime", addr, 2000, lambda f: (f.get("tid"), f.get("hash"), f.get("oid"), f.get("time")))
+        except Exception:
+            try:
+                fills = info({"type": "userFills", "user": addr}) or []
+            except Exception as e:
+                return {"ok": False, "book": name, "venue": venue, "error": f"{type(e).__name__}: {str(e)[:160]}", "at": D.iso_now()}
+        try:
+            funding = _paged(info, "userFunding", addr, 500, lambda f: (f.get("hash"), f.get("time"), (f.get("delta") or {}).get("coin")))
+        except Exception:
+            funding = []
+        try:
+            st = account_state(addr, testnet, info)
         except Exception as e:
-            return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}", "at": D.iso_now()}
-        fills = sorted(fills, key=lambda f: f.get("time") or 0)
-        feed, groups = [], {}
-        for f in fills:
-            px, sz = D.fnum(f.get("px"), 0.0), D.fnum(f.get("sz"), 0.0)
-            pnl, fee = D.fnum(f.get("closedPnl"), 0.0), D.fnum(f.get("fee"), 0.0)
-            t = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime((f.get("time") or 0) / 1000))
+            st = {"equity": None, "positions": [], "upnl": None, "error": f"{type(e).__name__}"}
+        ep = episodes(fills, name, funding)
+        history, history_note = {}, None
+        try:                                                # the exchange's own P&L and account-value history, per period
+            raw = info({"type": "portfolio", "user": addr}) or []
+            items = raw.items() if isinstance(raw, dict) else raw
+            for item in items:
+                period, h = item[0], item[1]
+                history[period] = {"pnl": [[int(t), _f(v)] for t, v in (h.get("pnlHistory") or [])],
+                                   "value": [[int(t), _f(v)] for t, v in (h.get("accountValueHistory") or [])]}
+            if not history:
+                history_note = f"portfolio returned {type(raw).__name__} {str(raw)[:120]}"
+        except Exception as e:
+            history_note = f"{type(e).__name__}: {str(e)[:160]}"
+        closed = ep["closed"]
+        feed = []
+        for f in sorted(fills, key=lambda x: (int(x.get("time") or 0), int(x.get("tid") or 0)))[-150:][::-1]:
+            px, sz = _f(f.get("px")), _f(f.get("sz"))
             dirn = str(f.get("dir") or "")
-            feed.append({"t": t, "coin": f.get("coin"), "dir": dirn, "side": "buy" if f.get("side") == "B" else "sell", "qty": sz, "px": px,
-                         "usd": sz * px, "pnl": pnl if ("Close" in dirn or "Long >" in dirn or "Short >" in dirn) else None, "fee": fee})
-            if "Close" in dirn or ">" in dirn:                 # closing fills, grouped per coin and hour into one closed position
-                k = (f.get("coin"), t[:13])
-                g = groups.setdefault(k, {"book": "testnet account", "coin": f.get("coin"), "side": "long" if "Long" in dirn else "short",
-                                          "closed": t, "opened": None, "qty": 0.0, "n": 0.0, "pnl": 0.0, "fees": 0.0, "entry": None})
-                g["qty"] += sz
-                g["n"] += sz * px
-                g["pnl"] += pnl
-                g["fees"] += fee
-                g["closed"] = t
-        closed = []
-        for g in groups.values():
-            g["exit"] = g["n"] / g["qty"] if g["qty"] else None
-            g["pnl"] = g["pnl"] - g["fees"]                   # net of the fees on the closing fills
-            g["notional"] = g["n"]
-            g["ret"] = (g["pnl"] / g["n"]) if g["n"] else None
-            closed.append({k: v for k, v in g.items() if k != "n"})
-        closed.sort(key=lambda c: c["closed"])
-        acct = D.live_testnet_account() if testnet else {}
-        opens = [{"book": "testnet account", "coin": p["coin"], "side": "long" if (p["qty"] or 0) > 0 else "short", "qty": abs(p["qty"] or 0),
-                  "entry": p["entry"], "mark": (p["value"] / abs(p["qty"])) if p.get("qty") and p.get("value") else None, "value": p["value"],
-                  "upnl": p["upnl"], "funding": p.get("funding_since_open")} for p in (acct.get("positions") or [])]
-        st = stats(closed)
-        st["fees"] = sum(f["fee"] for f in feed)
-        st["gross_closed_pnl"] = sum(f["pnl"] or 0 for f in feed)
-        return {"ok": True, "at": D.iso_now(), "venue": "Hyperliquid testnet" if testnet else "Hyperliquid mainnet", "address": addr[:6] + "…" + addr[-4:],
-                "equity": acct.get("account_value"), "upnl": acct.get("upnl"), "open": opens, "closed": closed, "feed": feed[-150:][::-1], "stats": st,
-                "fills": len(fills), "first": feed[0]["t"] if feed else None}
+            closing = "Close" in dirn or ">" in dirn
+            feed.append({"t": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(f.get("time") or 0) / 1000)), "coin": f.get("coin"), "dir": dirn,
+                         "side": "buy" if f.get("side") == "B" else "sell", "qty": sz, "px": px, "usd": sz * px,
+                         "pnl": _f(f.get("closedPnl")) if closing else None, "fee": _f(f.get("fee"))})
+        def window(since_ms: int) -> dict:
+            """Everything that happened from since_ms on: closed positions by their closing time, fills, fees and funding by theirs."""
+            since_ms = max(0, since_ms)                     # Windows cannot format a time before 1970
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since_ms / 1000))
+            cl = [c for c in closed if (c["closed"] or "") >= iso]
+            fl = [f for f in fills if int(f.get("time") or 0) >= since_ms]
+            fu = [x for x in funding if int(x.get("time") or 0) >= since_ms]
+            gross, fees, fund = sum(_f(f.get("closedPnl")) for f in fl), sum(_f(f.get("fee")) for f in fl), sum(_f((x.get("delta") or {}).get("usdc")) for x in fu)
+            w = stats(cl)
+            w.update(closed_pnl=gross, fees=fees, funding=fund, net_realized=gross - fees + fund, fills=len(fl), since=iso)
+            return w
+        now_ms = int(time.time() * 1000)
+        since = track_since(testnet)
+        track_ms = calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ")) * 1000 if since else 0
+        windows = {"track": window(track_ms), "1d": window(now_ms - 86_400_000), "2d": window(now_ms - 2 * 86_400_000), "7d": window(now_ms - 7 * 86_400_000), "all": window(0)}
+        s = dict(windows["track"])
+        opens = [{**p, "book": name} for p in st.get("positions") or []]
+        return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
+                "equity": st.get("equity"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"), "upnl": st.get("upnl"),
+                "open": opens, "closed": closed, "feed": feed, "stats": s, "windows": windows, "track_since": since or (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None),
+                "history": history, "history_note": history_note, "fills": len(fills), "funding_payments": len(funding),
+                "first": time.strftime("%Y-%m-%d", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None}
     return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build)
+
+
+def mainnet_address() -> Optional[str]:
+    try:
+        from apex.live import mainnet as mn
+        return (mn.config().get("address") or "").strip() or None
+    except Exception:
+        return None
 
 
 # ------------------------------------------------------------------------------------------------ strategies by day
@@ -224,6 +379,15 @@ def desk() -> dict:
             except Exception as e:
                 books.append({"book": name, "error": f"{type(e).__name__}: {e}", "open": [], "closed": [], "trades": [], "stats": stats([])})
     live = live_account()
+    mn_addr = mainnet_address()
+    main = live_account(mn_addr, testnet=False) if mn_addr else {"ok": False, "book": "mainnet account", "venue": "Hyperliquid mainnet",
+                                                                 "error": "not connected yet: enter the account address on Go live"}
+    try:
+        from apex.live import mainnet as mn
+        armed = bool(mn.armed())
+    except Exception:
+        armed = False
+    active = "mainnet" if (armed and main.get("ok")) else "testnet"
     every = [c for b in books for c in b["closed"]]
     tn = (D.text(D.TESTNET / "runner.txt") or "").strip() or None
     curves = {}
@@ -239,10 +403,10 @@ def desk() -> dict:
     except Exception:
         pass
     return {
-        "at": D.iso_now(), "testnet_runner": tn, "live": live,
+        "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed,
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],
                   "stats": stats(every), "upnl": sum(b.get("upnl") or 0 for b in books)},
-        "closed": sorted(([*every, *(live.get("closed") or [])]), key=lambda c: c.get("closed") or "")[-600:][::-1],
+        "closed": sorted(every, key=lambda c: c.get("closed") or "")[-800:][::-1],          # paper books; each live account carries its own
         "open": sorted([p for b in books for p in b["open"]], key=lambda p: -(p["value"] or 0))[:400],
         "trades": sorted([t for b in books for t in b["trades"]], key=lambda t: t["t"] or "")[-120:][::-1],
         "strategies": strategy_days(), "curves": curves,

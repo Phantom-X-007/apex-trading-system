@@ -572,3 +572,8 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - New home page `#/desk` (apex/app/trading.py, /api/desk): live account from Hyperliquid userFills (feed, closed positions, win rate net of fees, open positions), paper books rebuilt from journal fills (verified against paper venues; HYPE spot leg included), strategy winning-day rings, equity chart, book leaderboard that filters the closed-positions table. Refreshes every 15 s. tests/test_trading_desk.py.
 - Brand: the owner's mark and wordmark traced to vector (static/icons/apex-mark.svg, apex-word.svg; inline in index.html), brand green #D6FB3E replaces #B6FF1F across the app, new home-screen icons and favicon. On phones the lockup sits in the header and the drawer clears the status bar.
 - Owner steps left: invite Vito and Nino to the Tailscale network; the five Go live steps.
+## 2026-11-16 Claude: desk v2 (HL_EDGE 84 amendment)
+
+- trading.py: exact live positions from startPosition with funding attributed, paged userFillsByTime/userFunding, period windows (1d/2d/7d/all), portfolio history, testnet = perp only, mainnet adds spot; desk() picks the active account (mainnet once armed).
+- app: desk tabs Live / Positions / Paper books / Strategies, period selector (2 days default), rankings best to worst, Show more instead of inner scroll areas, panel blur removed for smooth scrolling, tab/filter changes redraw locally; nav regrouped (Desk, Overview / Money / Strategies / System).
+- 2026-11-16: desk headline counts from the tracking start (testnet 2026-11-14T16:00Z = 15 Nov Bali; trading.TESTNET_SINCE, override state/app/desk.json); mainnet from its first fill.

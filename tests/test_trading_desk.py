@@ -1,4 +1,4 @@
-"""Trading desk arithmetic: average-cost closed positions, flips, win rates, and the live account read from exchange fills."""
+"""Trading desk arithmetic: average-cost closed positions, flips, win rates, and live accounts read from exchange fills."""
 from __future__ import annotations
 
 import pytest
@@ -33,17 +33,91 @@ def test_win_rate_and_profit_factor():
     assert T.stats([])["win_rate"] is None
 
 
-def test_the_live_account_uses_the_exchanges_closed_pnl_net_of_fees(monkeypatch):
-    fills = [
-        {"time": 1_763_280_000_000, "coin": "SOL", "dir": "Open Long", "side": "B", "px": "100", "sz": "2", "closedPnl": "0", "fee": "0.1"},
-        {"time": 1_763_283_600_000, "coin": "SOL", "dir": "Close Long", "side": "A", "px": "105", "sz": "1", "closedPnl": "5", "fee": "0.05"},
-        {"time": 1_763_283_700_000, "coin": "SOL", "dir": "Close Long", "side": "A", "px": "107", "sz": "1", "closedPnl": "7", "fee": "0.05"},
-        {"time": 1_763_290_000_000, "coin": "XRP", "dir": "Close Short", "side": "B", "px": "2", "sz": "10", "closedPnl": "-3", "fee": "0.02"},
-    ]
-    monkeypatch.setattr(T.D, "live_testnet_account", lambda: {"account_value": 1000.0, "upnl": 1.5, "positions": []})
-    out = T.live_account(address="0x" + "a" * 40, info=lambda body: fills)
-    assert out["ok"] and out["stats"]["closed"] == 2                      # two SOL closes in one hour are one closed position
-    sol = [c for c in out["closed"] if c["coin"] == "SOL"][0]
-    assert sol["pnl"] == pytest.approx(12 - 0.1) and sol["qty"] == pytest.approx(2)
-    assert out["stats"]["wins"] == 1 and out["stats"]["fees"] == pytest.approx(0.22)
-    assert out["feed"][0]["coin"] == "XRP"                                 # newest first
+def F(t, coin, side, sz, px, start, pnl=0.0, fee=0.1, d="", tid=0):
+    return {"time": t, "coin": coin, "side": side, "sz": str(sz), "px": str(px), "startPosition": str(start), "closedPnl": str(pnl), "fee": str(fee), "dir": d, "tid": tid or t}
+
+
+FILLS = [
+    F(1_000, "SOL", "B", 2, 100, 0, d="Open Long"),
+    F(2_000, "SOL", "B", 1, 103, 2, d="Open Long"),                       # one position, three coins at 101 avg
+    F(9_000_000, "SOL", "A", 1, 105, 3, pnl=4, d="Close Long"),           # hours later, partly closed
+    F(9_500_000, "SOL", "A", 2, 99, 2, pnl=-4, d="Close Long"),           # back to zero: one closed position
+    F(10_000_000, "XRP", "A", 10, 2, 0, d="Open Short"),
+    F(11_000_000, "XRP", "B", 15, 1.9, -10, pnl=1, fee=0.15, d="Short > Long"),   # flip: closes the short, opens 5 long
+]
+
+
+def info_for(fills, funding=(), state=None):
+    def info(body):
+        k = body["type"]
+        if k == "userFillsByTime":
+            return [f for f in fills if f["time"] >= body["startTime"]][:2000] if body["startTime"] == 0 else []
+        if k == "userFunding":
+            return list(funding) if body["startTime"] == 0 else []
+        if k == "clearinghouseState":
+            return state or {"marginSummary": {"accountValue": "1000"}, "assetPositions": [{"position": {"coin": "XRP", "szi": "5", "entryPx": "1.9", "positionValue": "10", "unrealizedPnl": "0.5"}}]}
+        if k == "spotClearinghouseState":
+            return {"balances": [{"coin": "USDC", "total": "20"}, {"coin": "HYPE", "total": "2", "entryNtl": "100"}]}
+        if k == "allMids":
+            return {"HYPE": "45"}
+        raise AssertionError(k)
+    return info
+
+
+def test_a_position_closed_over_hours_is_one_closed_position_net_of_all_its_fees():
+    out = T.live_account(address="0x" + "b" * 40, info=info_for(FILLS, funding=[{"time": 5_000, "hash": "h", "delta": {"coin": "SOL", "usdc": "0.7"}},
+                                                                                {"time": 30_000_000, "hash": "h2", "delta": {"coin": "SOL", "usdc": "9"}}]))
+    assert out["ok"]
+    sol = [c for c in out["closed"] if c["coin"] == "SOL"]
+    assert len(sol) == 1 and sol[0]["entry"] == pytest.approx(101) and sol[0]["qty"] == pytest.approx(3)
+    assert sol[0]["pnl"] == pytest.approx(0 - 0.4 + 0.7)                    # gross 0, four fees of 0.10, the funding paid while it was open
+    assert sol[0]["funding"] == pytest.approx(0.7)                         # the later payment came after it closed
+    xrp = [c for c in out["closed"] if c["coin"] == "XRP"][0]
+    assert xrp["side"] == "short" and xrp["pnl"] == pytest.approx(1 - 0.1 - 0.1)   # its opening fee and two-thirds of the flip's fee
+    s = out["windows"]["all"]
+    assert s["closed"] == 2 and s["funding"] == pytest.approx(9.7) and s["fees"] == pytest.approx(0.65)   # 4 x 0.10 SOL, 0.10 + 0.15 XRP
+    assert s["net_realized"] == pytest.approx(1 - 0.65 + 9.7)
+    assert out["equity"] == pytest.approx(1000)                            # testnet: the perp account only, the spot wallet is faucet tokens
+    assert not any("spot" in p["coin"] for p in out["open"])
+    main = T.live_account(address="0x" + "f" * 40, testnet=False, info=info_for(FILLS))
+    assert main["equity"] == pytest.approx(1000 + 20 + 90)                 # mainnet: perp plus spot USDC plus HYPE at mid
+    assert any(p["coin"] == "HYPE spot" and p["upnl"] == pytest.approx(-10) for p in main["open"]) and main["venue"] == "Hyperliquid mainnet"
+    assert out["feed"][0]["coin"] == "XRP" and out["feed"][0]["pnl"] == pytest.approx(1)
+
+
+def test_fills_are_read_page_by_page_without_repeats():
+    many = [F(i, "BTC", "B" if i % 2 == 0 else "A", 1, 100, 0 if i % 2 == 0 else 1, tid=i + 1) for i in range(2500)]
+
+    def info(body):
+        if body["type"] == "userFillsByTime":
+            return [f for f in many if f["time"] >= body["startTime"]][:2000]
+        return info_for([])(body)
+    out = T.live_account(address="0x" + "c" * 40, info=info)
+    assert out["fills"] == 2500 and out["windows"]["all"]["closed"] == 1250
+
+
+def test_no_mainnet_address_means_not_connected():
+    assert T.live_account(None, testnet=False)["ok"] is False
+
+
+def test_each_period_counts_only_what_happened_in_it(monkeypatch):
+    now_ms = 20_000_000
+    monkeypatch.setattr(T.time, "time", lambda: now_ms / 1000)
+    out = T.live_account(address="0x" + "d" * 40, info=info_for(FILLS))
+    w = out["windows"]
+    assert w["all"]["closed"] == 2
+    assert w["1d"]["closed"] == 2                                          # both closed within the last day of this clock
+    monkeypatch.setattr(T.time, "time", lambda: (now_ms + 3 * 86_400_000) / 1000)
+    monkeypatch.setattr(T.D.CACHE, "get", lambda key, ttl, fn, watch=None: fn())   # no cache: recompute at the later clock
+    later = T.live_account(address="0x" + "e" * 40, info=info_for(FILLS))
+    assert later["windows"]["2d"]["closed"] == 0 and later["windows"]["2d"]["fees"] == 0 and later["windows"]["all"]["closed"] == 2
+
+
+def test_the_testnet_win_rate_counts_from_its_tracking_start(monkeypatch, tmp_path):
+    monkeypatch.setattr(T.D, "APP", tmp_path)
+    (tmp_path / "desk.json").write_text('{"testnet_since": "1970-01-01T03:00:00Z"}')     # after SOL closed (2.6 h), before XRP (3.1 h)
+    out = T.live_account(address="0x" + "1" * 40, info=info_for(FILLS))
+    assert out["track_since"] == "1970-01-01T03:00:00Z"
+    assert out["windows"]["track"]["closed"] == 1 and out["stats"]["closed"] == 1 and out["windows"]["all"]["closed"] == 2
+    main = T.live_account(address="0x" + "2" * 40, testnet=False, info=info_for(FILLS))
+    assert main["stats"]["closed"] == 2                                     # mainnet counts from its first fill

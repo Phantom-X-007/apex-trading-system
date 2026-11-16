@@ -648,7 +648,7 @@ body.nav-mini .rail .mark .brand svg.b-word { display: none; }
 .hero-sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
 .hero-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 20px; }
 .hero-row div { padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.06); }
-.hero-row span, .kpi span { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+.hero-row > div > span, .kpi > span { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
 .hero-row b, .kpi b { font-family: var(--num); font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .hero-ring { display: grid; justify-items: center; gap: 8px; text-align: center; }
 .ring-cap { font-size: 12.5px; line-height: 1.35; }
@@ -686,7 +686,7 @@ body.nav-mini .rail .mark .brand svg.b-word { display: none; }
 .board-row.live { background: linear-gradient(90deg, rgba(214,251,62,.10), rgba(255,255,255,.02)); }
 .board-row .ring { grid-row: 1 / span 2; }
 .board-row .bn b { display: block; font-size: 14px; }
-.board-row .bn i, .board-row .bv span { display: block; font-style: normal; font-size: 11px; color: var(--muted); }
+.board-row .bn i, .board-row .bv > span:first-child { display: block; font-style: normal; font-size: 11px; color: var(--muted); }
 .board-row .bv { font-family: var(--num); font-size: 13.5px; text-align: right; }
 .board-row .bbar { grid-column: 2 / -1; height: 3px; border-radius: 3px; background: rgba(255,255,255,.06); overflow: hidden; }
 .board-row .bbar span { display: block; height: 100%; border-radius: 3px; }
@@ -719,3 +719,55 @@ body.nav-mini .rail .mark .brand svg.b-word { display: none; }
 .desk .panel-head h2 { display: flex; align-items: center; gap: 9px; }
 .kpi b { white-space: nowrap; }
 .kpi b .faint { margin: 0 2px; }
+
+/* ---------------------------------------------------------------- desk v2: tabs, ranking, smooth scrolling (2026-11-16) */
+/* no scroll areas inside the page: lists grow with "Show more", so a swipe always moves the page */
+.feed { max-height: none; overflow: visible; }
+.scroll-y { max-height: none; overflow: visible; }
+th { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+.more-btn { display: block; width: 100%; margin-top: 10px; min-height: 40px; }
+/* lighter glass: one blur on the bars, not on every card, so scrolling stays smooth */
+.panel, .figures, .verdict, .board-row, .kpi, .hero-row div { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+.panel { background: linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,.008)), rgba(10,12,10,.78); }
+.hero { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; background-color: rgba(8,10,8,.86); }
+html { scroll-behavior: auto; -webkit-text-size-adjust: 100%; }
+body { overscroll-behavior-y: none; }
+
+.hero-period { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; }
+.seg.period button { min-height: 32px; padding: 4px 12px; }
+.hero-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.hero-row div.big { grid-row: span 2; display: flex; flex-direction: column; justify-content: center; background: rgba(214,251,62,.06); border-color: rgba(214,251,62,.18); }
+.hero-row div.big b { font-size: 24px; }
+.hero-row i { display: block; font-style: normal; font-size: 11px; color: var(--muted); margin-top: 3px; }
+.hero.real { border-color: rgba(255,170,60,.45); background: radial-gradient(120% 140% at 0% 0%, rgba(255,170,60,.12), transparent 55%), rgba(10,8,6,.9); }
+.hero.real .hero-tag { color: #ffb347; }
+.hint-line { font-size: 12px; color: var(--muted); margin: -8px 4px 16px; }
+.desk-tabs { display: flex; gap: 4px; padding: 4px; margin: 0 0 16px; border-radius: 14px; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.06); position: sticky; top: 52px; z-index: 4; }
+.desk-tabs button { flex: 1; min-height: 40px; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font-weight: 600; font-size: 13.5px; }
+.desk-tabs button.on { background: var(--acid); color: #0c0c0d; box-shadow: 0 0 18px rgba(214,251,62,.25); }
+.desk-tabs button:not(.on):hover { color: var(--text); background: rgba(255,255,255,.05); }
+.desk > section.panel, .desk .desk-grid + section, .desk section.hud.panel { margin-bottom: 16px; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.filters #dk-q { width: 140px; min-height: 34px; }
+.board-row { grid-template-columns: 26px 46px minmax(0, 1fr) auto; }
+.board-row .rank, .strat .rank { font-family: var(--num); font-size: 13px; font-weight: 600; color: var(--muted); text-align: center; }
+.board-row .ring { grid-row: 1 / span 2; grid-column: 2; }
+.board-row .rank { grid-row: 1 / span 2; }
+.board-row .bbar { grid-column: 3 / -1; }
+.board-row:first-child .rank, .strat:first-child .rank { color: var(--acid); }
+.strat-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 8px; }
+.strat { grid-template-columns: 24px 48px minmax(0, 1fr) auto; }
+.strat .sv { font-family: var(--num); text-align: right; font-size: 14px; }
+.strat .sv i, .strat .sn i { display: block; font-style: normal; font-size: 11px; color: var(--muted); }
+.strat .sn b { display: block; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1180px) { .hero-row { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 860px) {
+  .desk-tabs { top: calc(52px + env(safe-area-inset-top)); margin: 0 -4px 14px; }
+  .desk-tabs button { font-size: 12.5px; padding: 0 4px; }
+  .hero-row { grid-template-columns: 1fr 1fr; }
+  .hero-row div.big { grid-column: 1 / -1; grid-row: auto; }
+  .seg.period { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); }
+  .strat-list { grid-template-columns: minmax(0, 1fr); }
+  .filters .seg { flex: 1 1 auto; } .filters #dk-q { flex: 1 1 100%; width: auto; }
+  .board-row { grid-template-columns: 22px 46px minmax(0, 1fr) auto; }
+}
