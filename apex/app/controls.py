@@ -472,7 +472,7 @@ def a_phone(p: dict) -> dict:
         if what == "remove":
             r = R.remove_viewer(str(p.get("target", "")))
             return {**r, "note": "link removed: it stops working at once"}
-    except (RuntimeError, ValueError, KeyError, FileNotFoundError) as e:
+    except (RuntimeError, ValueError, KeyError, FileNotFoundError, subprocess.SubprocessError) as e:
         raise Refusal(str(e).strip("'\""))
     raise Refusal(f"unknown phone action {what!r}")
 

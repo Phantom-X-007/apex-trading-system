@@ -499,3 +499,6 @@ body.nav-open .scrim { opacity: 1; }
 .viewer button[data-act], .viewer #btn-stop, .viewer .owner-only { display: none !important; }
 @supports (padding: env(safe-area-inset-top)) { .strip { padding-top: max(8px, env(safe-area-inset-top)); } }
 @media (max-width: 560px) { .link-card { flex-direction: column; } .link-card .qr { width: 168px; height: 168px; } }
+.callout { padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,.1); background: rgba(255,255,255,.04); font-size: 13px; line-height: 1.5; }
+.callout.warn { border-color: rgba(255,196,61,.4); background: rgba(255,196,61,.08); }
+.callout a { color: var(--acid); text-decoration: underline; }

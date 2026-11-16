@@ -15,6 +15,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -153,11 +154,23 @@ def enable() -> dict:
         raise RuntimeError("install Tailscale on this PC first (tailscale.com/download), then sign in")
     if ts["state"] != "Running" or not ts["dns"]:
         raise RuntimeError("Tailscale is installed but not signed in: open Tailscale from the tray and log in")
-    r = _ts(["serve", "--bg", f"http://127.0.0.1:{_port()}"], 30)
-    if r.returncode != 0:
-        raise RuntimeError("tailscale serve failed: " + (r.stderr or r.stdout).strip()[:300])
+    try:
+        r = _ts(["serve", "--bg", f"http://127.0.0.1:{_port()}"], 25)
+        said, ok = (r.stdout or "") + (r.stderr or ""), r.returncode == 0
+    except subprocess.TimeoutExpired as e:        # Tailscale waits while the owner has not yet allowed Serve (and HTTPS) on the tailnet
+        said, ok = _text(e.stdout) + _text(e.stderr), False
+    if not ok:
+        url = (re.findall(r"https://login\.tailscale\.com/\S+", said) or [None])[0]
+        _save(REMOTE, {**_load(REMOTE), "on": False, "needs": url, "said": said.strip()[-400:], "at": D.iso_now()})
+        if url:
+            raise RuntimeError("Tailscale needs your OK once: open the link on the Phones page, click Enable, then press Turn on phone access again")
+        raise RuntimeError("tailscale serve failed: " + said.strip()[:300])
     _save(REMOTE, {"on": True, "hosts": [ts["dns"]], "since": D.iso_now()})
     return {"url": f"https://{ts['dns']}/", "note": f"phone access on at https://{ts['dns']}/"}
+
+
+def _text(b) -> str:
+    return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
 
 
 def disable() -> dict:
@@ -202,7 +215,7 @@ def page(owner_token: str) -> dict:
     """Everything the Phones page shows. Owner only: it carries the links."""
     ts = tailscale()
     on = bool(_load(REMOTE).get("on"))
-    out = {"tailscale": ts, "on": on, "host": (hosts() or [None])[0], "qr": True, "viewers": []}
+    out = {"tailscale": ts, "on": on, "host": (hosts() or [None])[0], "qr": True, "viewers": [], "needs": None if on else _load(REMOTE).get("needs")}
     me = links_url(owner_token)
     out["owner"] = {"url": me, "qr": qr_svg(me) if me else None} if me else None
     for v in viewers():
