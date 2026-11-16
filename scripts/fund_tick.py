@@ -235,6 +235,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(limits_only=True, best=True)
         isolated("stack_best_limits", stack_best_limits)
 
+        def stack_dyn_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, dyn=True)
+        isolated("stack_dyn_limits", stack_dyn_limits)
+
         def stack_lab_limits():
             from apex.live import stack_exec
             return stack_exec.hourly(limits_only=True, lab=True)
@@ -322,6 +327,11 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(best=True)                        # stack_all plus the owner's three forward picks (HL_EDGE section 76)
         isolated("stack_best", stack_best)
+
+        def stack_dyn():
+            from apex.live import stack_exec
+            return stack_exec.hourly(dyn=True)                         # every sleeve, governed shares (HL_EDGE section 77)
+        isolated("stack_dyn", stack_dyn)
 
         def stack_lab():
             from apex.live import stack_exec

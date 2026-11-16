@@ -23,8 +23,8 @@ EXEC = STATE / "hl_core_exec"
 TESTNET = STATE / "testnet"
 APP = STATE / "app"
 TESTNET_SUB = "testnet"
-RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best")
-TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best")
+RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn")
+TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn")
 LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record")
 LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit watch", "hl_outcomes_trades": "Outcome trade feed",
               "hl_outcomes_record": "Outcome book recorder"}
@@ -825,7 +825,7 @@ CATALOG = [
     # carry and the core
     ("hl_core", "Carry", "forward", "passed", "Half Binance-ranked carry, half the HYPE hedge: the core both stacks are built on."),
     ("core_turbo_20", "Carry", "forward", "none", "hl_core with only the carry half levered, cut as the book falls. Paper only until hl_core's verdict."),
-    ("core_turbo_30", "Carry", "forward", "none", "As core_turbo_20, more lever."),
+    ("core_turbo_30", "Carry", "forward", "none", "hl_core with the carry half at 30 % volatility, cut as the book falls. In stack_dyn it sets the carry leg's lever, 1x to 3x, stepped weekly on its record against hl_core's."),
     ("pm_core_10", "Carry", "forward", "none", "The core at 1x leverage with borrowing charged."),
     ("pm_core_15", "Carry", "forward", "none", "The core at 1.5x leverage."),
     ("pm_core_20", "Carry", "forward", "none", "The core at 2x leverage."),
@@ -844,16 +844,20 @@ CATALOG = [
     ("superatr_stop_1h", "Trend", "testnet", "failed", "The owner's TradingView SuperATR on gold, slower and with a stop. Beat its controls, missed the bar. Owner's pick: in stack_best on its first forward week."),
     ("superatr_breadth", "Trend", "testnet", "failed", "SuperATR on 10 perps: passed there, failed on 21 fresh coins. Owner's pick: in stack_best on its first forward week."),
     ("lab_bayesian_trend", "Trend", "testnet", "failed", "The lab five, rebuilt: failed in 2026. Owner's pick: in stack_best on its first forward week."),
-    ("lab_super_volume", "Trend", "forward", "failed", "Lab five: super volume. Failed in 2026."),
-    ("lab_robot_momentum", "Trend", "forward", "failed", "Lab five: robot momentum. Failed in 2026."),
-    ("lab_scalp_slayer", "Trend", "forward", "failed", "Lab five: scalp slayer. Failed in 2026."),
-    ("lab_scalper_dd", "Trend", "forward", "failed", "Lab five: scalper with drawdown stop. Failed in 2026."),
+    ("lab_super_volume", "Trend", "forward", "failed", "Lab five: super volume. Failed in 2026. In stack_dyn at 0 until its record earns admission."),
+    ("lab_robot_momentum", "Trend", "forward", "failed", "Lab five: robot momentum. Failed in 2026. In stack_dyn at 0 until its record earns admission."),
+    ("lab_scalp_slayer", "Trend", "forward", "failed", "Lab five: scalp slayer. Failed in 2026. In stack_dyn at 0 until its record earns admission."),
+    ("lab_scalper_dd", "Trend", "forward", "failed", "Lab five: scalper with drawdown stop. Failed in 2026. In stack_dyn at 0 until its record earns admission."),
     ("lab_blend", "Trend", "forward", "failed", "The lab five blended. Failed in 2026."),
 ]
 # What each stack holds, in the order the app shows them. The testnet account copies whichever runner state/testnet/runner.txt names.
 CORE3 = ["binance_carry", "hype_carry", "weekend_fade"]
 MAX8 = ["binance_carry", "unlock_hl", "hype_carry", "weekend_fade", "ts_trend", "xs_ml_net", "macro_perp_book", "bayes_band"]
+DYN_PARTS = MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend",
+                    "lab_scalp_slayer", "lab_super_volume", "lab_scalper_dd", "lab_robot_momentum", "core_turbo_30"]
 STACKS = [
+    ("stack_dyn", "Every sleeve in one stack, its share set each day by its own forward record: failing parts cut automatically, new ones admitted on evidence, the carry leg levered towards core_turbo_30 while that record leads (HL_EDGE section 77).",
+     DYN_PARTS),
     ("stack_best", "stack_all plus the owner's three picks from the estate's first forward week. The picks failed their own tests.",
      MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend"]),
     ("stack_all", "Every running part that has held up: stack_max's eight plus the two chassis trend rules. Kept on paper as the tested-only comparison.",
@@ -935,7 +939,19 @@ def strategies() -> dict:
                     run = {"equity": bk.get("equity"), "return": (bk.get("equity") or 0) / (bk.get("start_equity") or 1) - 1 if bk.get("equity") else None}
                 except Exception:
                     pass
-            stacks.append({"name": name, "what": what, "testnet": name == tn_runner, "equity": run.get("equity"), "return": run.get("return"),
+            shares = None
+            if name == "stack_dyn":
+                alloc = jload(STATE / "fund" / "dynamic" / "allocation.json")
+                alias = {"trend": "ts_trend", "ml": "xs_ml_net", "macro": "macro_perp_book"}        # the allocator's sleeve names, as the catalogue lists them
+                shares = {alias.get(k, k): {"share": v.get("share"), "start": v.get("start"), "why": v.get("why")} for k, v in (alloc.get("sleeves") or {}).items()}
+                if alloc.get("carry"):
+                    lever = {"share": alloc["carry"].get("mult"), "start": 2.0, "why": "carry lever: " + str(alloc["carry"].get("why"))}
+                    shares["core_turbo_30"] = lever
+                    shares["binance_carry"] = {**lever, "why": "carry and unlocks netted, at the lever above (core_turbo_30)"}
+                    shares["unlock_hl"] = {**lever, "why": "netted with the carry, at its lever"}
+                for k in ("hype_carry", "weekend_fade"):
+                    shares[k] = {"share": 1.0, "start": 1.0, "why": "core, fixed: the hedge backs the margin, the fade is stress-sized"}
+            stacks.append({"name": name, "what": what, "testnet": name == tn_runner, "equity": run.get("equity"), "return": run.get("return"), "shares": shares,
                            "parts": [p["name"] for p in ps], "fully_tested": sum(1 for p in ps if p["tested"] == "passed"), "n": len(ps)})
         in_stack = {p for _, _, parts in STACKS for p in parts}
         for r in rows:
@@ -945,6 +961,31 @@ def strategies() -> dict:
         return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "forward_only": [r["name"] for r in forward_only],
                 "retired": [r["name"] for r in retired], "testnet_runner": tn_runner}
     return CACHE.get("strategies", 120, build)
+
+
+# ------------------------------------------------------------------------------------------------ going live (HL_EDGE section 78)
+def mainnet() -> dict:
+    """The mainnet copy as the owner needs to see it: config, the last readiness check and dry run, arming, approvals, the live book."""
+    from apex.live import dynamic, mainnet as mn
+    cfg = mn.config()
+    out = {"config": {k: cfg[k] for k in ("address", "agent_address", "cap_usd", "max_dd", "max_day", "runner", "hedge")},
+           "hard_cap": mn.HARD_CAP_USD, "arm_phrase": mn.arm_phrase(cfg), "armed": mn.armed(),
+           "halt": mn.HALT.exists(), "flatten": mn.FLATTEN.exists(), "launcher": mn.LAUNCHER.exists(),
+           "readiness": jload(mn.READY), "dry_run": jload(mn.DRY)}
+    try:
+        alloc = dynamic.allocate()
+        ms = dynamic.mainnet_shares(alloc)
+        out["allocation"] = {"day": alloc.get("day"), "carry": alloc.get("carry"),
+                             "sleeves": {k: {"share": v.get("share"), "start": v.get("start"), "why": v.get("why"), "days": v.get("days"),
+                                             "sharpe": v.get("sharpe"), "dd": v.get("dd"), "mainnet": ms["sleeves"].get(k, 0.0)} for k, v in alloc["sleeves"].items()},
+                             "mainnet_carry": ms["carry"], "proposals": ms["proposals"], "approved_at": ms.get("approved_at")}
+    except Exception as e:
+        out["allocation_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+    book = mn.BOOK
+    last = jload(book / "last_run.json")
+    out["book"] = {"last_run": last, "journal": [json.loads(x) for x in tail_lines(book / "journal.jsonl", 5) if x.strip().startswith("{")][-5:]
+                   if (book / "journal.jsonl").exists() else []}
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ the attention list, explained

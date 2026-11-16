@@ -90,6 +90,7 @@ def routes():
         "/api/attention": lambda q: {"growth_lost": D.growth_lost()},
         "/api/research": lambda q: D.research(),
         "/api/strategies": lambda q: D.strategies(),
+        "/api/mainnet": lambda q: D.mainnet(),
         "/api/services": lambda q: D.services(),
         "/api/logs": lambda q: {"logs": D.logs_list()},
         "/api/log": lambda q: D.log_tail(q1(q, "name"), int(q1(q, "n", "400") or 400), q1(q, "grep")),

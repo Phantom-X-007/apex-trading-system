@@ -1,0 +1,462 @@
+"""The real-money copy on Hyperliquid mainnet (docs/HL_EDGE.md section 78). Disarmed until the owner arms it; nothing here moves funds.
+
+What it is
+  The dynamic stack (stack_dyn, section 77) on the owner's own mainnet account, with three differences from the testnet copy:
+  - capital: the book is sized on min(account equity, cap_usd). The cap is $15,000 (owner, 2026-11-16; first $5,000). Raising it is the owner's
+    decision in the app; above HARD_CAP_USD it needs a code change.
+  - shares: dynamic.mainnet_shares(): never above what the owner approved. A cut applies at once; an increase waits for the owner.
+  - hedge: off. A plain account cannot use spot HYPE as perp margin, so the HYPE spot-and-short sleeve stays on paper and testnet.
+  Its own limits: a 10 % drawdown from peak or a 3 % day flattens the book and holds it flat until the owner resets risk.json (owner,
+  2026-11-16). The venue refuses any order that would take real margin use past MARGIN_MAX.
+
+Keys
+  An API wallet (agent) the owner creates on app.hyperliquid.xyz and approves for the account. An agent can place and cancel orders and
+  can never withdraw or transfer. The key lives only in the owner's launcher (state/mainnet/run.ps1, which this repository never reads)
+  and in the loop's process. The exchange object is wrapped so nothing but an order or a cancel by client id can be signed.
+
+Arming
+  readiness() must be all green, then the owner types ARM MAINNET $<cap> in the app. state/mainnet/ARMED records who and when.
+  Disarming, HALT and FLATTEN are always one click: they only take risk off.
+
+  python -m apex.live.mainnet --check        the readiness list (public reads only, no key)
+  python -m apex.live.mainnet --dry-run      what the first pass would send at the cap, on a paper copy: nothing is signed
+  python -m apex.live.mainnet --loop         the armed loop (the owner's launcher only): a full pass hourly at :25, limits every 5 minutes
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
+
+import pandas as pd
+import requests
+
+from ..desk.execution import CCXT_QUIET, MAX_SLIPPAGE, Fill, Order, Venue, price_band_breach, sent_price
+from . import hl_core_exec as hx
+
+MAINNET_API = "https://api.hyperliquid.xyz"
+STATE = Path("state/mainnet")
+BOOK = STATE / "book"
+CONFIG = STATE / "config.json"
+ARMED = STATE / "ARMED"
+HALT = STATE / "HALT"
+FLATTEN = BOOK / "FLATTEN"                       # hl_core_exec.cycle's own operator flatten: closes everything and holds it flat
+LAUNCHER = STATE / "run.ps1"                     # the owner's; its content is never read here
+DRY = STATE / "dry_run.json"
+READY = STATE / "readiness.json"
+HARD_CAP_USD = 15_000.0                          # owner, 2026-11-16: "the mainnet account will start with 15k$" (first $5,000). A larger cap is a code change
+MIN_EQUITY_USD = 100.0
+MIN_ORDER_USD = 10.0
+MARGIN_MAX = 0.80
+ALLOWED_ACTIONS = ("order", "cancelByCloid")
+PLAIN_MODES = ("default", "disabled")
+DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_dyn", "address": "", "agent_address": "", "hedge": False}
+TESTNET_MAX_AGE_H = 2.0
+TESTNET_CLEAN_H = 24.0
+DRY_MAX_AGE_H = 24.0
+LOOP_MINUTE = 25                                 # after the testnet copy's :20 pass
+MAX_GROSS, MAX_COIN, MAX_TURNOVER = 2.0, 0.25, 4.0   # the pilot's own risk officer limits: with no hedge there is no margin model to fit, so
+                                                     # the book is scaled to 2x gross and 25 % a coin, and the venue still refuses past MARGIN_MAX
+WATCH_MIN = 5
+
+
+def is_mainnet_url(url) -> bool:
+    return str(url).rstrip("/").startswith(MAINNET_API)
+
+
+# ------------------------------------------------------------------------------------------------ config and flags
+def _load(p: Path) -> dict:
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(p: Path, d: dict) -> None:
+    Path(p).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(p).with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1, default=str), encoding="utf-8")
+    tmp.replace(p)
+
+
+def config(path: Path = CONFIG) -> dict:
+    return {**DEFAULTS, **_load(path)}
+
+
+def _addr(a) -> str:
+    a = str(a or "").strip()
+    if a and not (a.startswith("0x") and len(a) == 42 and all(c in "0123456789abcdefABCDEF" for c in a[2:])):
+        raise ValueError(f"not an address: {a[:12]}...")
+    return a
+
+
+def set_config(updates: dict, path: Path = CONFIG) -> dict:
+    """Only the account address, the agent's address and a cap at or under HARD_CAP_USD can be set here. The limits are fixed by the owner's
+    decision of 2026-11-16 and change only in code. A cap change disarms: the owner arms again at the new figure."""
+    c = config(path)
+    allowed = {"address", "agent_address", "cap_usd"}
+    bad = set(updates) - allowed
+    if bad:
+        raise ValueError(f"not settable here: {', '.join(sorted(bad))}")
+    if "address" in updates:
+        c["address"] = _addr(updates["address"])
+    if "agent_address" in updates:
+        c["agent_address"] = _addr(updates["agent_address"])
+    if c["address"] and c["agent_address"] and c["address"].lower() == c["agent_address"].lower():
+        raise ValueError("the agent must be an API wallet, not the account itself: the account's own key can withdraw")
+    if "cap_usd" in updates:
+        cap = float(updates["cap_usd"])
+        if not (MIN_EQUITY_USD <= cap <= HARD_CAP_USD):
+            raise ValueError(f"cap must be between ${MIN_EQUITY_USD:,.0f} and ${HARD_CAP_USD:,.0f}")
+        if cap != float(c["cap_usd"]):
+            disarm("cap changed")
+        c["cap_usd"] = cap
+    _save(path, c)
+    return c
+
+
+def arm_phrase(cfg: Optional[dict] = None) -> str:
+    return f"ARM MAINNET ${float((cfg or config())['cap_usd']):,.0f}"
+
+
+def armed(path: Path = ARMED) -> Optional[dict]:
+    return _load(path) if Path(path).exists() else None
+
+
+def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post: Callable = requests.post, check: Optional[Callable] = None) -> dict:
+    cfg = config()
+    if phrase.strip() != arm_phrase(cfg):
+        raise ValueError(f"type {arm_phrase(cfg)} to arm")
+    r = (check or readiness)(now=now, post=post, cfg=cfg)
+    blocking = [i for i in r["items"] if not i["ok"] and i["key"] != "armed"]
+    if blocking:
+        raise ValueError("not ready: " + "; ".join(i["label"] for i in blocking))
+    rec = {"at": (now or pd.Timestamp.now(tz="UTC")).isoformat(), "by": by, "cap_usd": cfg["cap_usd"], "runner": cfg["runner"]}
+    _save(ARMED, rec)
+    return rec
+
+
+def disarm(why: str = "owner") -> bool:
+    if not ARMED.exists():
+        return False
+    dst = ARMED.with_name(f"ARMED.disarmed_{pd.Timestamp.now(tz='UTC'):%Y%m%dT%H%M%S}")
+    shutil.move(str(ARMED), str(dst))
+    with open(dst, "a", encoding="utf-8") as f:
+        f.write(f"\n# disarmed: {why}\n")
+    return True
+
+
+# ------------------------------------------------------------------------------------------------ public reads (no key)
+def info(body: dict, post: Callable = requests.post):
+    r = post(MAINNET_API + "/info", json=body, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def account_read(address: str, post: Callable = requests.post) -> dict:
+    """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents."""
+    st = info({"type": "clearinghouseState", "user": address}, post)
+    ms = st.get("marginSummary") or {}
+    equity = float(ms.get("accountValue") or 0.0)
+    used = float(st.get("crossMarginSummary", {}).get("totalMarginUsed") or ms.get("totalMarginUsed") or 0.0)
+    pos = {}
+    for p in st.get("assetPositions") or []:
+        q = float((p.get("position") or {}).get("szi") or 0.0)
+        if q:
+            pos[p["position"]["coin"]] = q
+    mode = str(info({"type": "userAbstraction", "user": address}, post)).strip('"')
+    spot = info({"type": "spotClearinghouseState", "user": address}, post)
+    usdc = sum(float(b.get("total") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")
+    agents = info({"type": "extraAgents", "user": address}, post) or []
+    return {"equity": equity, "margin_used": used, "positions": pos, "mode": mode, "spot_usdc": usdc,
+            "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)]}
+
+
+# ------------------------------------------------------------------------------------------------ readiness
+def _item(key: str, ok: bool, label: str, detail: str = "") -> dict:
+    return {"key": key, "ok": bool(ok), "label": label, "detail": detail}
+
+
+def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_core_exec")) -> Tuple[bool, str]:
+    t = root / runner / "testnet"
+    st = _load(t / "testnet_status.json")
+    if not st.get("ran"):
+        return False, f"{runner} has no testnet copy yet"
+    ran = pd.Timestamp(st["ran"])
+    age = (now - (ran.tz_convert(None) if ran.tzinfo else ran)) / pd.Timedelta(hours=1)
+    if st.get("status") not in ("ok",) or age > TESTNET_MAX_AGE_H:
+        return False, f"testnet copy {st.get('status')} {age:.1f} h ago"
+    if (t / "REFUSED").exists():
+        return False, "testnet copy is refused"
+    failed = 0
+    try:
+        for ln in (t / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-200:]:
+            j = json.loads(ln)
+            jr = pd.Timestamp(j["ran"])
+            if (now - (jr.tz_convert(None) if jr.tzinfo else jr)) / pd.Timedelta(hours=1) <= TESTNET_CLEAN_H:
+                failed += int(j.get("failed") or 0)
+    except (OSError, ValueError, KeyError):
+        return False, "testnet journal unreadable"
+    if failed:
+        return False, f"{failed} failed testnet orders in the last {TESTNET_CLEAN_H:.0f} h"
+    return True, f"ran {age:.1f} h ago, no failed orders in {TESTNET_CLEAN_H:.0f} h"
+
+
+def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post, cfg: Optional[dict] = None, save: bool = True) -> dict:
+    """Every check the armed loop also makes before each pass. Public reads only."""
+    from . import dynamic
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    cfg = cfg or config()
+    items: List[dict] = []
+    items.append(_item("limits", cfg["max_dd"] <= 0.10 and cfg["max_day"] <= 0.03 and 0 < cfg["cap_usd"] <= HARD_CAP_USD,
+                       "Limits set", f"cap ${cfg['cap_usd']:,.0f}, flatten at {cfg['max_dd']:.0%} drawdown or a {cfg['max_day']:.0%} day"))
+    items.append(_item("address", bool(cfg["address"]), "Account address entered", cfg["address"] or "enter the mainnet account's address in the app"))
+    items.append(_item("agent", bool(cfg["agent_address"]) and cfg["agent_address"].lower() != cfg["address"].lower(),
+                       "API wallet (agent) address entered", cfg["agent_address"] or "create an API wallet on app.hyperliquid.xyz and enter its address"))
+    items.append(_item("launcher", LAUNCHER.exists(), "Key launcher in place", "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner)"))
+    acct = None
+    if cfg["address"]:
+        try:
+            acct = account_read(cfg["address"], post)
+        except Exception as e:                       # requests and JSON raise many types; no answer is not ready
+            items.append(_item("account", False, "Mainnet account readable", f"{type(e).__name__}: {str(e)[:120]}"))
+    if acct is not None:
+        items.append(_item("account", True, "Mainnet account readable", f"perp equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions"))
+        items.append(_item("mode", acct["mode"] in PLAIN_MODES, "Plain (non-unified) account", f"mode {acct['mode']!r}"))
+        items.append(_item("agent_approved", bool(cfg["agent_address"]) and cfg["agent_address"].lower() in acct["agents"],
+                           "API wallet approved on the account", "it can trade and can never withdraw" if cfg["agent_address"].lower() in acct["agents"] else "approve the API wallet on app.hyperliquid.xyz"))
+        items.append(_item("funds", acct["equity"] >= MIN_EQUITY_USD, "Funds in the perp account",
+                           f"${acct['equity']:,.2f}; the book uses up to ${min(acct['equity'], cfg['cap_usd']):,.2f}"))
+        items.append(_item("flat_start", not acct["positions"], "No positions it does not own", "the copy starts flat" if not acct["positions"] else
+                           f"close {', '.join(sorted(acct['positions']))} first: the copy only manages what it opened"))
+    ok, why = testnet_health(now, cfg["runner"])
+    items.append(_item("testnet", ok, f"{cfg['runner']} healthy on the testnet", why))
+    try:
+        ms = dynamic.mainnet_shares()
+        n = sum(1 for v in ms["sleeves"].values() if v > 0)
+        items.append(_item("approved", n > 0 or ms["carry"] > 0, "Owner-approved shares", f"{n} sleeves approved, carry at {ms['carry']:.2f}x, {len(ms['proposals'])} waiting"))
+    except Exception as e:
+        items.append(_item("approved", False, "Owner-approved shares", f"{type(e).__name__}"))
+    d = _load(DRY)
+    dage = (now - pd.Timestamp(d["ran"])) / pd.Timedelta(hours=1) if d.get("ran") else None
+    items.append(_item("dry_run", bool(d.get("ok")) and dage is not None and dage <= DRY_MAX_AGE_H, "Dry run passed in the last 24 h",
+                       f"{d.get('orders', 0)} orders, gross {d.get('gross', 0):.2f}x" if d.get("ran") else "run the dry run"))
+    a = armed()
+    items.append(_item("armed", a is not None, "Armed by the owner", f"since {a['at']}" if a else f"type {arm_phrase(cfg)} once everything above is green"))
+    items.append(_item("halt", not HALT.exists() and not FLATTEN.exists(), "No HALT or FLATTEN", "HALT or FLATTEN is in place" if HALT.exists() or FLATTEN.exists() else ""))
+    out = {"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"]}
+    if save:
+        _save(READY, out)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ what the book holds
+def mainnet_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    """stack_dyn's sleeves at the owner-approved shares (never above the testnet allocation)."""
+    from . import dynamic
+    shares = {k: v for k, v in dynamic.mainnet_shares()["sleeves"].items() if v > 0}
+    legs, notes = dynamic.sleeve_legs(now, shares)
+    out: Dict[str, float] = {}
+    for k, s in shares.items():
+        for c, w in legs.get(k, {}).items():
+            out[c] = out.get(c, 0.0) + s * float(w)
+    return out, notes
+
+
+def mainnet_carry(now: pd.Timestamp, state: Path = BOOK) -> Tuple[float, str]:
+    from . import dynamic
+    m = float(dynamic.mainnet_shares()["carry"])
+    t = dynamic.throttle(state)
+    return m * t, f"mainnet carry at {m:.2f}x (owner-approved)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
+
+
+def run_kwargs(cfg: dict, preview: bool = False) -> dict:
+    """preview: the testnet allocation in place of the owner-approved shares, for a dry run that shows what approving everything would send."""
+    from . import dynamic
+    from . import stack_exec as se
+    extras = (lambda now: dynamic.dyn_extras(now)) if preview else mainnet_extras
+    carry = (lambda now: (float(dynamic.allocate(now)["carry"]["mult"]), "preview: the testnet carry lever")) if preview else mainnet_carry
+    from ..desk.risk import RiskLimits
+    limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
+    return dict(targets_path=se.TARGETS_N, extras=extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
+                net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
+
+
+def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equity: Optional[float] = None) -> dict:
+    """The first live pass on a fresh paper copy at the cap (or the account's equity when lower): the orders it would send. Nothing is signed."""
+    from . import stack_exec as se
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    cfg = cfg or config()
+    eq = float(cfg["cap_usd"]) if equity is None else min(float(cfg["cap_usd"]), float(equity))
+    tmp = STATE / "dry"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    from . import dynamic
+    ms = dynamic.mainnet_shares()
+    preview = not (ms["carry"] > 0 or any(v > 0 for v in ms["sleeves"].values()))     # nothing approved: show what approving everything would send
+    venue = se.FundedPaperVenue(tmp, se.all_mids, se.hourly_rates, now, equity=eq)
+    spot = hx.PaperSpot(tmp)
+    rec = se.run(state=tmp, now=now, force=True, built=(venue, spot), **run_kwargs(cfg, preview=preview))
+    orders = rec.get("orders") or []
+    small = [o["coin"] for o in orders if abs(float(o.get("qty", 0)) * float(o.get("mid", 0))) < MIN_ORDER_USD]
+    gross = sum(abs(float(o.get("qty", 0)) * float(o.get("mid", 0))) for o in orders) / eq if eq else 0.0
+    last = _load(tmp / "last_run.json")
+    ok = rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + 1e-6 and not preview
+    out = {"ran": now.isoformat(timespec="seconds"), "ok": bool(ok), "preview": preview, "equity": eq, "status": rec.get("status"), "orders": len(orders), "gross": round(gross, 3),
+           "under_min": small, "margin_use_model": last.get("margin_use"), "notes": (rec.get("notes") or [])[-5:],
+           "legs": sorted(({"coin": o["coin"], "side": int(o["side"]), "usd": round(float(o["qty"]) * float(o["mid"]), 2)} for o in orders), key=lambda r: -r["usd"])}
+    _save(DRY, out)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the live venue (armed only)
+def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
+    """ccxt pointed at mainnet, with the signer wrapped: nothing but an order or a cancel by client id can leave this process."""
+    if factory is None:
+        import ccxt
+        factory = ccxt.hyperliquid
+    ex = factory({"walletAddress": address, "privateKey": key, "options": dict(CCXT_QUIET)})
+    require_mainnet(ex)
+    raw = ex.privatePostExchange
+
+    def only_orders(request, *a, **k):
+        kind = (request.get("action") or {}).get("type") if isinstance(request, dict) else None
+        if kind not in ALLOWED_ACTIONS:
+            raise RuntimeError(f"refusing to send a {kind!r} action on mainnet")
+        require_mainnet(ex)
+        if not armed():
+            raise RuntimeError("refusing: mainnet is not armed")
+        return raw(request, *a, **k)
+    ex.privatePostExchange = only_orders
+    return ex
+
+
+def require_mainnet(ex) -> None:
+    urls = ex.urls.get("api", {})
+    vals = list(urls.values()) if isinstance(urls, dict) else [urls]
+    if not vals or not all(is_mainnet_url(u) for u in vals):
+        raise RuntimeError("refusing: exchange is not pointed at Hyperliquid mainnet")
+    if (ex.options or {}).get("sandboxMode"):
+        raise RuntimeError("refusing: sandbox mode is on")
+
+
+class MainnetVenue(Venue):
+    """Real orders, sized on min(equity, cap). Market IOC within MAX_SLIPPAGE; an order is a success only with a confirmed size and price."""
+    name = "hyperliquid-mainnet"
+    min_order_usd = MIN_ORDER_USD
+
+    def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post):
+        self.ex, self.address, self.cap, self._post = ex, address, float(cap_usd), post
+        require_mainnet(ex)
+        self.ex.load_markets()
+        self._m: Optional[Dict[str, float]] = None
+
+    def tradable(self):
+        return {m["base"] for m in self.ex.markets.values() if m.get("swap") and m.get("quote") == "USDC" and m.get("active", True)}
+
+    def mids(self):
+        if self._m is None:
+            self._m = {k: float(v) for k, v in info({"type": "allMids"}, self._post).items() if not k.startswith("@")}
+        return self._m
+
+    def real_account(self) -> Tuple[float, Dict[str, float], float]:
+        a = account_read(self.address, self._post)
+        return a["equity"], a["positions"], (a["margin_used"] / a["equity"] if a["equity"] > 0 else float("inf"))
+
+    def account(self):
+        eq, pos, _ = self.real_account()
+        return min(eq, self.cap), pos
+
+    def submit(self, o: Order) -> Fill:
+        require_mainnet(self.ex)
+        if not armed() or HALT.exists():
+            return Fill(o.coin, False, error="not armed or halted")
+        from .stack_testnet import market_symbol
+        sym = market_symbol(self.ex, o.coin)
+        try:
+            if not o.reduce_only:
+                eq, _, use = self.real_account()
+                if not math.isfinite(use) or use < 0 or use > MARGIN_MAX:
+                    return Fill(o.coin, False, error=f"skipped: real margin use {use:.0%} over {MARGIN_MAX:.0%}")
+            amount = float(self.ex.amount_to_precision(sym, o.qty))
+            if amount <= 0 or amount * o.mid < MIN_ORDER_USD and not o.reduce_only:
+                return Fill(o.coin, False, error="below venue minimum 10")
+            price = float(self.ex.price_to_precision(sym, o.mid))
+            band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side))
+            if band:
+                return Fill(o.coin, False, error=band)
+            r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
+                                     {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
+        except Exception as e:                       # ccxt raises many types; none may stop the other orders
+            return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+        filled, avg = r.get("filled"), r.get("average")
+        try:
+            ok = all(math.isfinite(float(v)) and float(v) > 0 for v in (filled, avg))
+        except (TypeError, ValueError):
+            ok = False
+        return Fill(o.coin, True, float(filled), float(avg)) if ok else Fill(o.coin, False, error="unconfirmed fill: reconcile before retry")
+
+
+class NoSpot(hx.PaperSpot):
+    """The hedge is off on mainnet: a spot leg that holds nothing and is never asked to trade."""
+
+
+def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None) -> dict:
+    from . import stack_exec as se
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    cfg = config()
+    if not armed():
+        return {"status": "off", "reason": "mainnet is not armed"}
+    r = readiness(now, post, cfg)
+    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run")]
+    if blocking:
+        disarm("readiness failed: " + "; ".join(i["key"] for i in blocking))
+        return {"status": "disarmed", "reason": "readiness failed: " + "; ".join(i["label"] for i in blocking)}
+    addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
+    if not key or addr.lower() != cfg["address"].lower():
+        return {"status": "off", "reason": "the launcher did not set HL_MAINNET_ADDRESS (matching the app) and HL_MAINNET_AGENT_KEY"}
+    ex = exchange if exchange is not None else make_exchange(addr, key)
+    del key
+    venue = MainnetVenue(ex, addr, cfg["cap_usd"], post)
+    BOOK.mkdir(parents=True, exist_ok=True)
+    if HALT.exists():
+        return {"status": "halted", "reason": "HALT in place"}
+    with se.state_lock():
+        return se.run(state=BOOK, now=now, limits_only=limits_only and not FLATTEN.exists(), built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+
+
+def main(argv=None) -> int:
+    a = argparse.ArgumentParser(description="The mainnet copy. Disarmed unless the owner armed it in the app.")
+    g = a.add_mutually_exclusive_group(required=True)
+    g.add_argument("--check", action="store_true")
+    g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--loop", action="store_true")
+    args = a.parse_args(argv)
+    if args.check:
+        print(json.dumps(readiness(), indent=1, default=str))
+        return 0
+    if args.dry_run:
+        print(json.dumps(dry_run(), indent=1, default=str))
+        return 0
+    from .. import singleton
+    lock = singleton.hold_or_exit("mainnet")      # noqa: F841
+    while True:
+        now = pd.Timestamp.now(tz="UTC")
+        full = now.minute == LOOP_MINUTE or (now.minute > LOOP_MINUTE and not (BOOK / "last_run.json").exists())
+        try:
+            r = one_pass(limits_only=not full)
+            print(now.isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason")}, default=str), flush=True)
+            if r.get("status") in ("off", "disarmed"):
+                return 1
+        except Exception as e:                       # one bad pass must not end the loop
+            print(now.isoformat(), f"pass failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
+        time.sleep(max(60 * WATCH_MIN - (time.time() % (60 * WATCH_MIN)), 1.0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

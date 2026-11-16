@@ -1,0 +1,294 @@
+"""stack_dyn (docs/HL_EDGE.md section 77): one stack over every sleeve, governed by each sleeve's own forward record.
+
+Cluster 240 found that moving weight towards what did well (inverse vol, risk parity) does not beat fixed weights out of sample, so this is a
+governor, not a return chaser: fixed starting shares, automatic cuts, admission by evidence and a bounded tilt once a record exists.
+
+  allocate(now)      the day's shares, from the scorers' daily files, saved to state/fund/dynamic/allocation.json (one decision a UTC day;
+                     later calls that day return it) and appended to allocation_history.jsonl
+  dyn_extras(now)    stack_exec's extras hook: every sleeve's legs at its share, summed per market
+  carry_scale(now)   stack_exec's carry hook: the carry leg's multiplier times cluster 54's drawdown throttle
+  mainnet_shares()   what a real-money copy may hold: the testnet allocation, never above the owner's approved shares. A cut applies at
+                     once; an increase waits as a proposal until the owner approves it in the app (approve()).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+STATE = Path("state/fund/dynamic")
+HL = Path("state/fund/hl_shadow")
+ESTATE = Path("state/fund/estate")
+RUNNER_STATE = Path("state/hl_core_exec/stack_dyn")
+
+# starting shares (section 77): stack_max's added sleeves at 1.0, the estate rules at 0.12, four lab families admitted only by evidence
+START: Dict[str, float] = {
+    "trend": 1.0, "ml": 1.0, "macro": 1.0,
+    "bayes_band": 0.12, "chassis_robot_breakout": 0.12, "chassis_refined_gold": 0.12,
+    "superatr_stop_1h": 0.12, "superatr_breadth": 0.12, "lab_bayesian_trend": 0.12,
+    "lab_scalp_slayer": 0.0, "lab_super_volume": 0.0, "lab_scalper_dd": 0.0, "lab_robot_momentum": 0.0,
+}
+RECORDS: Dict[str, Path] = {
+    "trend": HL / "trend_daily.parquet", "ml": HL / "xs_ml_net_daily.parquet", "macro": Path("state/fund/macro_shadow/daily.parquet"),
+    **{n: ESTATE / f"{n}_daily.parquet" for n in START if n not in ("trend", "ml", "macro")},
+}
+VERDICTS = (Path("state/fund/estate_shadow/summary.json"), HL / "summary.json")
+CARRY_RECORD, TURBO_RECORD = HL / "hl_core_daily.parquet", HL / "core_turbo_30_daily.parquet"
+
+ADMIT_SHARE = 0.12
+CUT_DD, CUT_DAYS = 0.10, 28
+MIN_DAYS = 28
+TILT_LO, TILT_HI, TILT_K, TILT_AT = 0.5, 1.5, 0.5, 0.5
+DAY_STEP = 0.25                     # of the starting share a day
+ADMIT_SHARPE, ADMIT_DD = 1.0, 0.05
+CARRY_START, CARRY_MIN, CARRY_MAX, CARRY_STEP = 2.0, 1.0, 3.0, 0.25
+TURBO_DD, TURBO_MAX_DD = 0.25, 0.10
+
+
+# ------------------------------------------------------------------------------------------------ records
+def record(path: Path) -> pd.Series:
+    try:
+        d = pd.read_parquet(path)
+    except (OSError, ValueError):
+        return pd.Series(dtype=float)
+    r = d["net"] if "net" in d else d.iloc[:, 0]
+    return r.astype(float).dropna().sort_index()
+
+
+def stats(r: pd.Series) -> dict:
+    if not len(r):
+        return {"days": 0, "total": 0.0, "sharpe": 0.0, "dd": 0.0}
+    eq = (1 + r).cumprod()
+    dd = float((1 - eq / eq.cummax().clip(lower=1.0)).max())
+    sd = float(r.std())
+    return {"days": int(len(r)), "total": float(eq.iloc[-1] - 1), "sharpe": float(r.mean() / sd * math.sqrt(365)) if sd > 0 else 0.0, "dd": dd}
+
+
+def verdicts(paths=VERDICTS) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for p in paths:
+        try:
+            j = json.loads(Path(p).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        rows = j.get("rules", j) if isinstance(j, dict) else {}
+        for k, v in rows.items():
+            if isinstance(v, dict) and v.get("verdict"):
+                out[k] = str(v["verdict"])
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the rule
+def _load(p: Path) -> dict:
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(p: Path, d: dict) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(d, indent=1, default=float))
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(p)
+
+
+def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series) -> dict:
+    """One day's decision from yesterday's. Pure: every input is passed in."""
+    sleeves: Dict[str, dict] = {}
+    for name, start in START.items():
+        p = (prev.get("sleeves") or {}).get(name, {})
+        cur = float(p.get("share", start))
+        st = stats(recs.get(name, pd.Series(dtype=float)))
+        cut_until = p.get("cut_until")
+        why: str
+        if cut_until and pd.Timestamp(cut_until) > day:
+            share, why = 0.0, f"cut until {cut_until}"
+        elif verd.get(name) == "FAILED" or (st["days"] and st["dd"] >= CUT_DD):
+            share, cut_until = 0.0, str((day + pd.Timedelta(days=CUT_DAYS)).date())
+            why = "cut: verdict FAILED" if verd.get(name) == "FAILED" else f"cut: {st['dd']:.1%} from its peak"
+        elif start == 0.0 and cur == 0.0:
+            ok = st["days"] >= MIN_DAYS and st["sharpe"] >= ADMIT_SHARPE and st["total"] > 0 and st["dd"] < ADMIT_DD
+            share = ADMIT_SHARE if ok else 0.0
+            why = "admitted on its record" if ok else f"waiting: {st['days']} days, Sharpe {st['sharpe']:.2f}"
+            cut_until = None
+        else:
+            base = start if start else ADMIT_SHARE
+            if cur == 0.0 and cut_until:                          # back from a cut: re-enters at its starting share
+                cur = base
+            if st["days"] >= MIN_DAYS:
+                goal = base * float(np.clip(1 + TILT_K * (st["sharpe"] - TILT_AT), TILT_LO, TILT_HI))
+                step = DAY_STEP * base
+                share = cur + float(np.clip(goal - cur, -step, step))
+                why = f"tilt to {goal:.3f} on Sharpe {st['sharpe']:.2f} over {st['days']} days"
+            else:
+                share, why = cur, f"starting share: {st['days']} of {MIN_DAYS} days"
+            cut_until = None
+        sleeves[name] = {"share": round(max(share, 0.0), 6), "start": start, "why": why, "cut_until": cut_until,
+                         **{k: round(v, 5) if isinstance(v, float) else v for k, v in st.items()}}
+    c_prev = prev.get("carry") or {}
+    mult = float(c_prev.get("mult", CARRY_START))
+    week = c_prev.get("week")
+    this_week = str((day - pd.Timedelta(days=day.dayofweek)).date())
+    sc, stb = stats(carry), stats(turbo)
+    cwhy = c_prev.get("why", "starting level")
+    if week != this_week and week is not None:
+        if stb["days"] >= 7 and stb["sharpe"] >= sc["sharpe"] and stb["dd"] < TURBO_MAX_DD:
+            mult, cwhy = min(CARRY_MAX, mult + CARRY_STEP), f"core_turbo_30 Sharpe {stb['sharpe']:.2f} >= hl_core {sc['sharpe']:.2f}: up a step"
+        else:
+            mult, cwhy = max(CARRY_MIN, mult - CARRY_STEP), "core_turbo_30 not ahead of hl_core: down a step"
+    return {"day": str(day.date()), "sleeves": sleeves,
+            "carry": {"mult": round(mult, 4), "week": this_week, "why": cwhy, "hl_core": sc, "core_turbo_30": stb}}
+
+
+def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: Optional[Dict[str, Path]] = None) -> dict:
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    day = now.floor("D")
+    p = Path(state) / "allocation.json"
+    prev = _load(p)
+    if prev.get("day") == str(day.date()):
+        return prev
+    recs = {n: record(path) for n, path in (records or RECORDS).items()}
+    out = decide(prev, day, recs, verdicts(), record(CARRY_RECORD), record(TURBO_RECORD))
+    out["ran"] = now.isoformat(timespec="seconds")
+    _save(p, out)
+    with open(Path(state) / "allocation_history.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"day": out["day"], "shares": {k: v["share"] for k, v in out["sleeves"].items()}, "carry": out["carry"]["mult"]}) + "\n")
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ legs
+def sleeve_legs(now: pd.Timestamp, names) -> Tuple[Dict[str, Dict[str, float]], List[str]]:
+    """Each named sleeve's legs at a share of 1.0, as its own module builds them."""
+    from ..fund import estate_shadow as es
+    from . import stack_exec as se
+    legs: Dict[str, Dict[str, float]] = {}
+    notes: List[str] = []
+    names = set(names)
+    if names & {"trend", "ml", "macro"}:
+        per: Dict[str, Dict[str, float]] = {}
+        _, n = se.max_extras(now, per=per)
+        notes += n
+        for k in ("trend", "ml", "macro"):
+            if k in names:
+                legs[k] = per.get(k, {})
+    one = {"bayes_band": lambda: es.bayes_band_extras(now, weight=1.0),
+           "chassis_robot_breakout": lambda: es.chassis_extras(now, weight=1.0, families=("robot_breakout",)),
+           "chassis_refined_gold": lambda: es.chassis_extras(now, weight=1.0, families=("refined_gold",)),
+           "superatr_stop_1h": lambda: es.superatr_extras(now, weight=1.0, breadth=False),
+           "superatr_breadth": lambda: es.superatr_extras(now, weight=1.0, stop=False)}
+    for k, fn in one.items():
+        if k in names:
+            try:
+                legs[k], n = fn()
+                notes += n
+            except Exception as e:                        # one sleeve's fault costs only that sleeve this hour
+                notes.append(f"{k}: {type(e).__name__}, adds nothing")
+    labs = [k for k in names if k.startswith("lab_")]
+    if labs:
+        try:
+            pos = es.lab_positions(now)
+            per_coin = 1.0 / len(es.LAB_COINS)
+            for k in labs:
+                legs[k] = {c: per_coin * s for c, s in pos.get(k[4:], {}).items() if s}
+        except Exception as e:
+            notes.append(f"lab: {type(e).__name__}, adds nothing")
+    return legs, notes
+
+
+def dyn_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    alloc = allocate(now)
+    shares = {k: float(v["share"]) for k, v in alloc["sleeves"].items() if float(v["share"]) > 0}
+    legs, notes = sleeve_legs(now, shares)
+    out: Dict[str, float] = {}
+    for k, share in shares.items():
+        for c, w in legs.get(k, {}).items():
+            out[c] = out.get(c, 0.0) + share * float(w)
+    return out, notes
+
+
+def _last_equity(path: Path) -> Optional[float]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200_000))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for ln in reversed(lines):
+        try:
+            e = json.loads(ln).get("equity")
+        except ValueError:
+            continue
+        if e is not None:
+            return float(e)
+    return None
+
+
+def throttle(state: Path = RUNNER_STATE) -> float:
+    """Cluster 54: x max(0, 1 - drawdown / 25 %), the stack's drawdown from its peak through its last pass."""
+    r = _load(Path(state) / "risk.json")
+    try:
+        peak = float(r["peak"])
+        eq = _last_equity(Path(state) / "journal.jsonl") or float(r.get("day_start") or peak)
+    except (KeyError, TypeError, ValueError):
+        return 1.0
+    dd = max(0.0, 1 - eq / peak) if peak > 0 else 0.0
+    return max(0.0, 1 - dd / TURBO_DD)
+
+
+def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE) -> Tuple[float, str]:
+    alloc = allocate(now)
+    m = float(alloc["carry"]["mult"])
+    t = throttle(state)
+    return m * t, f"carry at {m:.2f}x" + (f", throttled to {m * t:.2f}x by the drawdown" if t < 1 else "")
+
+
+# ------------------------------------------------------------------------------------------------ mainnet: cuts at once, increases on approval
+APPROVED = STATE / "approved.json"
+
+
+def mainnet_shares(alloc: Optional[dict] = None, approved: Path = APPROVED) -> dict:
+    alloc = alloc or allocate()
+    ok = _load(approved)
+    sl, props = {}, []
+    for k, v in alloc["sleeves"].items():
+        a = float((ok.get("sleeves") or {}).get(k, 0.0))
+        t = float(v["share"])
+        sl[k] = min(a, t)
+        if t > a + 1e-9:
+            props.append({"sleeve": k, "from": a, "to": t, "why": v["why"]})
+    ca = float((ok.get("carry") or {}).get("mult", 0.0))           # nothing approved, nothing traded: the carry too waits for the owner
+    ct = float(alloc["carry"]["mult"])
+    if ct > ca + 1e-9:
+        props.append({"sleeve": "carry", "from": ca, "to": ct, "why": alloc["carry"]["why"]})
+    return {"sleeves": sl, "carry": min(ca, ct), "proposals": props, "approved_at": ok.get("at")}
+
+
+def approve(sleeve: str, approved: Path = APPROVED, alloc: Optional[dict] = None, by: str = "owner") -> dict:
+    """The owner raises one mainnet share to what the testnet allocation holds now. 'all' approves every open proposal."""
+    alloc = alloc or allocate()
+    ok = _load(approved) or {"sleeves": {}, "carry": {"mult": 0.0}}
+    names = [p["sleeve"] for p in mainnet_shares(alloc, approved)["proposals"]] if sleeve == "all" else [sleeve]
+    for n in names:
+        if n == "carry":
+            ok["carry"] = {"mult": float(alloc["carry"]["mult"])}
+        elif n in alloc["sleeves"]:
+            ok.setdefault("sleeves", {})[n] = float(alloc["sleeves"][n]["share"])
+        else:
+            raise KeyError(f"unknown sleeve {n}")
+    ok["at"], ok["by"] = pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"), by
+    _save(approved, ok)
+    return ok
+
+
+if __name__ == "__main__":
+    print(json.dumps(allocate(), indent=1, default=float))

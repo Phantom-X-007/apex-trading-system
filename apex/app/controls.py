@@ -244,6 +244,17 @@ JOBS: Dict[str, dict] = {
     "stack_best_pass": {"title": "Run a stack_best paper pass now", "level": CAUTION,
                         "desc": "One paper pass of stack_best, the stack the testnet account copies (the hourly tick does this at :06). Paper only: the testnet copy runs only from its own loop.",
                         "cmd": lambda: [_python(), "-c", "import json, os; os.environ.pop('APEX_STACK_TESTNET', None); from apex.live import stack_exec as se; print(json.dumps(se.hourly(best=True, env={}), default=str))"]},
+    "stack_dyn_pass": {"title": "Trade the stack_dyn paper book to its targets now", "level": CAUTION,
+                       "desc": "One forced paper pass of stack_dyn, the dynamic stack: it trades to today's shares now instead of waiting for a trigger. Paper only: the testnet copy runs only from its own loop.",
+                       "cmd": lambda: [_python(), "-c", "import json, os; os.environ.pop('APEX_STACK_TESTNET', None); from apex.live import stack_exec as se; "
+                                       "lock = se.state_lock(); lock.__enter__(); r = se.run(force=True, **{'state': se.STATE, **se.runner_args('stack_dyn')}); "
+                                       "print(json.dumps({k: r.get(k) for k in ('status', 'trigger', 'failed', 'equity', 'notes')}, default=str))"]},
+    "mainnet_check": {"title": "Check mainnet readiness", "level": SAFE,
+                      "desc": "python -m apex.live.mainnet --check: reads the mainnet account publicly (no key) and lists what is green and what is not.",
+                      "cmd": lambda: [_python(), "-m", "apex.live.mainnet", "--check"]},
+    "mainnet_dry_run": {"title": "Mainnet dry run", "level": SAFE,
+                        "desc": "What the first live pass would send at the cap, on a paper copy at real prices with the owner-approved shares. Nothing is signed.",
+                        "cmd": lambda: [_python(), "-m", "apex.live.mainnet", "--dry-run"]},
     "twin_tape_read": {"title": "Re-run the order-book twin test", "level": SAFE,
                        "desc": "python -m apex.twin_tape: the twin-listing arb on every recorded hour of the order book so far, at real prices. Writes reports/twin_tape_258.md. Research only.",
                        "cmd": lambda: [_python(), "-m", "apex.twin_tape"]},
@@ -375,6 +386,52 @@ def _book_level(p: dict) -> str:
     return DANGER if c == "flatten_all" else (CAUTION if c in ("pause", "size_multiplier", "disable_strategy", "disable_symbol", "circuit_level") else SAFE)
 
 
+# ------------------------------------------------------------------------------------------------ mainnet (HL_EDGE section 78)
+def _mn():
+    from apex.live import mainnet
+    return mainnet
+
+
+def a_mainnet_config(p: dict) -> dict:
+    v = p.get("value") or {}
+    if not isinstance(v, dict):
+        raise Refusal("value must be {address, agent_address, cap_usd}")
+    try:
+        c = _mn().set_config({k: v[k] for k in ("address", "agent_address", "cap_usd") if k in v and v[k] not in (None, "")})
+    except ValueError as e:
+        raise Refusal(str(e))
+    return {"config": {k: c[k] for k in ("address", "agent_address", "cap_usd", "max_dd", "max_day", "runner")}}
+
+
+def a_mainnet_arm(p: dict) -> dict:
+    try:
+        return {"armed": _mn().arm(str(p.get("confirm", "")), by="owner (app)")}
+    except ValueError as e:
+        raise Refusal(str(e))
+
+
+def a_mainnet_disarm(p: dict) -> dict:
+    return {"disarmed": _mn().disarm("owner (app)")}
+
+
+def a_mainnet_halt(p: dict) -> dict:
+    return _flag(_mn().HALT, bool(p.get("value")), "mainnet HALT from the Control Center")
+
+
+def a_mainnet_flatten(p: dict) -> dict:
+    return _flag(_mn().FLATTEN, bool(p.get("value")), "mainnet FLATTEN from the Control Center")
+
+
+def a_mainnet_approve(p: dict) -> dict:
+    from apex.live import dynamic
+    name = str(p.get("target", "")).strip()
+    try:
+        ok = dynamic.approve(name, by="owner (app)")
+    except KeyError as e:
+        raise Refusal(str(e).strip("'\""))
+    return {"approved": name, "now": ok}
+
+
 ACTIONS: Dict[str, dict] = {
     "runner.halt": {"fn": a_runner_halt, "level": _flag_level, "confirm": None},
     "runner.flatten": {"fn": a_runner_flatten, "level": _flatten_level, "confirm": lambda p: f"FLATTEN {p.get('target')}" if p.get("value") is True else None},
@@ -389,6 +446,13 @@ ACTIONS: Dict[str, dict] = {
     "job.run": {"fn": a_job_run, "level": lambda p: JOBS.get(str(p.get("target")), {}).get("level", SAFE), "confirm": None},
     "health.refresh": {"fn": a_health_refresh, "level": lambda p: SAFE, "confirm": None},
     "alert.ack_growth": {"fn": a_ack_growth, "level": lambda p: SAFE, "confirm": None},
+    "mainnet.config": {"fn": a_mainnet_config, "level": lambda p: CAUTION, "confirm": None},
+    "mainnet.arm": {"fn": a_mainnet_arm, "level": lambda p: DANGER, "confirm": lambda p: _mn().arm_phrase()},
+    "mainnet.disarm": {"fn": a_mainnet_disarm, "level": lambda p: SAFE, "confirm": None},
+    "mainnet.halt": {"fn": a_mainnet_halt, "level": lambda p: SAFE if p.get("value") else CAUTION, "confirm": None},
+    "mainnet.flatten": {"fn": a_mainnet_flatten, "level": lambda p: DANGER if p.get("value") else CAUTION,
+                        "confirm": lambda p: "FLATTEN MAINNET" if p.get("value") else None},
+    "mainnet.approve": {"fn": a_mainnet_approve, "level": lambda p: DANGER, "confirm": lambda p: f"APPROVE {p.get('target')}"},
 }
 
 

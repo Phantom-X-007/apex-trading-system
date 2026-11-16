@@ -1,0 +1,17 @@
+# APEX real-money launcher (docs/HL_EDGE.md section 78).
+#
+# 1. In your browser: app.hyperliquid.xyz -> More -> API -> Generate an API wallet, approve it for your account,
+#    and copy its PRIVATE KEY. An API wallet can place and cancel orders. It can never withdraw or move funds.
+#    Never put your main wallet's key here.
+# 2. Replace the two values below and save this file (it stays only on this PC: state/ is never committed).
+# 3. In the Control Center, Go live: enter the same two ADDRESSES, run the dry run, approve the shares, arm.
+# 4. Double-click "APEX Mainnet.bat". Keep its window open: closing it stops the real-money copy (positions stay).
+
+$env:HL_MAINNET_ADDRESS   = "0xYOUR_ACCOUNT_ADDRESS"
+$env:HL_MAINNET_AGENT_KEY = "0xYOUR_API_WALLET_PRIVATE_KEY"
+
+if ($env:HL_MAINNET_AGENT_KEY -like "*YOUR_*") { Write-Host "Fill in state\mainnet\run.ps1 first."; exit 1 }
+Set-Location (Join-Path $PSScriptRoot "..\..")
+$py = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $py -and (Test-Path "C:\Python313\python.exe")) { $py = "C:\Python313\python.exe" }
+& $py -m apex.live.mainnet --loop

@@ -550,12 +550,13 @@ def score_chassis(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Tim
 CHASSIS_STACK_WEIGHT = 0.12    # each chassis rule in stack_all, the same share bayes_band has in the stacks (cluster 234)
 
 
-def chassis_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = CHASSIS_STACK_WEIGHT, coins=LAB_COINS):
+def chassis_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = CHASSIS_STACK_WEIGHT, coins=LAB_COINS, families=None):
     """Weights for stack_exec's extras hook: what each cluster-235 chassis rule holds now, each at `weight` across the lab coins, as its record
     is scored (a coin a twentieth). A coin with stale bars is left out (cash) and named. stack_all trades these (HL_EDGE section 73)."""
     from .. import chassis_lab as ch
     from .. import strat_lab as L
-    for fam in CHASSIS:
+    fams = {f: CHASSIS[f] for f in (families or CHASSIS)}     # one family alone for stack_dyn, both by default
+    for fam in fams:
         market_check(f"chassis_{fam}", coins)               # crypto perps only, as tested
     out: Dict[str, float] = {}
     stale = []
@@ -568,7 +569,7 @@ def chassis_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = CH
             continue
         raw = complete_4h(raw)
         d = L.clock(raw.assign(volume=raw["volume"].fillna(1.0) if "volume" in raw else 1.0), "4h")
-        for fam, flt in CHASSIS.items():
+        for fam, flt in fams.items():
             w = ch.weights(d, L.FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), flt, "4h")
             if len(w) and np.isfinite(w.iloc[-1]) and w.iloc[-1]:
                 out[coin] = out.get(coin, 0.0) + per * float(w.iloc[-1])
@@ -589,13 +590,19 @@ def _closed_1h(path: Path, now: pd.Timestamp) -> Optional[pd.DataFrame]:
     return raw
 
 
-def superatr_extras(now: pd.Timestamp, root: Path = HOURS_DIR, bars_path: Path = BARS, weight: float = OWNER_PICK_WEIGHT):
+class _Skip(Exception):
+    """superatr_extras asked for the breadth rule alone."""
+
+
+def superatr_extras(now: pd.Timestamp, root: Path = HOURS_DIR, bars_path: Path = BARS, weight: float = OWNER_PICK_WEIGHT, stop: bool = True, breadth: bool = True):
     """Weights for stack_exec's extras hook: what superatr_stop_1h (PAXG, cluster 214) and superatr_breadth (10 perps, cluster 219) hold now,
     each at `weight` of equity as its record is scored (breadth: a coin a tenth). The size is the open lots' unsold share, so a take-profit
     level already sold shows as a smaller leg. A market with stale bars adds nothing and is named."""
     out: Dict[str, float] = {}
     notes = []
     try:
+        if not stop:
+            raise _Skip
         market_check("superatr_stop_1h", [COIN])
         b5 = pd.read_parquet(bars_path) if Path(bars_path).exists() else pd.DataFrame()
         h1 = g.resample(b5, "1h") if len(b5) else b5
@@ -606,8 +613,12 @@ def superatr_extras(now: pd.Timestamp, root: Path = HOURS_DIR, bars_path: Path =
                 out[COIN] = weight * size
         else:
             notes.append("superatr_stop_1h: PAXG bars stale, adds nothing")
+    except _Skip:
+        pass
     except Exception as e:
         notes.append(f"superatr_stop_1h: {type(e).__name__}, adds nothing")
+    if not breadth:
+        return out, notes
     market_check("superatr_breadth", BREADTH)
     per, stale = weight / len(BREADTH), []
     for coin in BREADTH:

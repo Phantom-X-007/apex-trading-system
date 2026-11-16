@@ -77,8 +77,10 @@ const ACCOUNTS = {
     what: "stack_c plus the Bayesian trend sleeve, the one estate rule that held in every period tested." },
   stack_all: { short: "stack_all", money: "paper", start: "$10,000 simulated",
     what: "Everything that has held up, in one book: stack_max's eight parts (carry, unlocks, HYPE hedge, weekend fade, trend, ML, macro, bayes_band) plus the two chassis trend rules that passed their tests. Kept on paper as the tested-only comparison to stack_best." },
+  stack_dyn: { short: "stack_dyn", money: "paper", start: "$10,000 simulated",
+    what: "The dynamic stack: every sleeve at once, each sleeve's share set daily from its own forward record. Failing parts are cut automatically, new ones admitted on evidence, the carry leg levered between 1x and 3x on core_turbo_30's record. The testnet account copies this stack." },
   stack_best: { short: "stack_best", money: "paper", start: "$10,000 simulated",
-    what: "stack_all plus the owner's three picks from the estate's first forward week (superatr_stop_1h, superatr_breadth, lab_bayesian_trend), each at 12 % of equity. The picks failed their own tests; they run here on the owner's instruction. The testnet account copies this stack." },
+    what: "stack_all plus the owner's three picks from the estate's first forward week (superatr_stop_1h, superatr_breadth, lab_bayesian_trend), each at 12 % of equity. The picks failed their own tests; they run here on the owner's instruction. Paper, as a fixed-weight comparison to stack_dyn." },
   stack_max_1k: { short: "stack_max_1k", money: "paper", start: "$10,000 simulated",
     what: "stack_max with every sleeve concentrated as if the account were $1,000, to show a book a small real account could actually hold." },
 };
@@ -169,6 +171,9 @@ const PHRASE = {
   "testnet.runner": (p) => `SWITCH ${p.value}`,
   "testnet.clear_refused": (p) => `CLEAR ${p.target}`,
   "book.command": (p) => (p.value && p.value.cmd === "flatten_all" ? `FLATTEN ${p.target}` : null),
+  "mainnet.arm": (p) => p._phrase,
+  "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : null),
+  "mainnet.approve": (p) => `APPROVE ${p.target}`,
 };
 function describe(action, p) {
   const t = p.target ? runnerLabel(p.target) : "";
@@ -215,6 +220,20 @@ function describe(action, p) {
       return { title: `Clear ${p.target} from the fee watch`, level: "safe", effect: `${esc(p.target)} lost Hyperliquid's growth-mode fee discount. No scored book trades it, so it changes no result. Clearing removes it from <code>state/fund/hl_shadow/growth_seen.json</code>; it comes back only if it regains the discount and loses it again.`, ok: "Clear it" };
     case "job.run":
       return { title: p._title || `Run ${p.target}`, level: p._level || "safe", effect: esc(p._desc || ""), ok: "Run" };
+    case "mainnet.config":
+      return { title: "Save the mainnet settings", level: "caution", effect: "Writes <code>state/mainnet/config.json</code>. A new cap disarms the copy; you arm it again at the new figure.", ok: "Save" };
+    case "mainnet.arm":
+      return { title: "Arm the real-money account", level: "danger", effect: `Writes <code>state/mainnet/ARMED</code>. Once your launcher runs, the copy trades <b>real money</b>: the dynamic stack at your approved shares, sized on at most $${num(p._cap, 0)}, flattening itself at a 10 % drawdown or a 3 % day. Every check must be green or this is refused.`, ok: "Arm" };
+    case "mainnet.disarm":
+      return { title: "Disarm the real-money account", level: "safe", effect: "Moves <code>state/mainnet/ARMED</code> aside. The copy sends nothing more; what it holds stays until you flatten or arm again.", ok: "Disarm" };
+    case "mainnet.halt":
+      return p.value ? { title: "Halt the real-money copy", level: "safe", effect: "Creates <code>state/mainnet/HALT</code>: no orders at all, not even exits by its rules, until lifted.", ok: "Halt" }
+        : { title: "Lift the mainnet halt", level: "caution", effect: "Removes <code>state/mainnet/HALT</code>; the next pass trades to its targets.", ok: "Lift" };
+    case "mainnet.flatten":
+      return p.value ? { title: "Flatten the real-money account", level: "danger", effect: "Creates <code>state/mainnet/book/FLATTEN</code>: the next pass (within 5 minutes) <b>closes every position with real orders</b> and holds the book flat while the file exists.", ok: "Flatten" }
+        : { title: "Lift the mainnet flatten", level: "caution", effect: "Removes the flatten; the book rebuilds toward its targets at the next full pass.", ok: "Lift" };
+    case "mainnet.approve":
+      return { title: `Approve ${p.target === "all" ? "every proposal" : p.target} for real money`, level: "danger", effect: `Raises the mainnet share${p.target === "all" ? "s" : ""} to what the testnet allocation holds now. Cuts never wait for you; this is the only way a share goes up with real money.`, ok: "Approve" };
     default:
       return { title: action, level: "caution", effect: "", ok: "Confirm" };
   }
@@ -851,6 +870,50 @@ pages.forward = async () => {
 };
 
 /* ---- research and registry */
+/* ---- go live: the real-money account (HL_EDGE section 78) */
+pages.golive = async () => {
+  const m = await api("/api/mainnet");
+  const c = m.config, rd = m.readiness || {}, d = m.dry_run || {}, al = m.allocation || {};
+  const items = rd.items || [];
+  const green = items.filter((i) => i.ok).length;
+  const state = m.armed ? '<span class="pill solid-bad">ARMED: real money</span>' : '<span class="pill muted">disarmed</span>';
+  const check = items.length ? table([
+    { h: "", f: (i) => `<span class="dot ${i.ok ? "ok" : "bad"}"></span>` },
+    { h: "Check", f: (i) => `<b>${esc(i.label)}</b>` },
+    { h: "Detail", f: (i) => `<span class="small">${esc(i.detail || "")}</span>` }], items)
+    : '<div class="empty">Not checked yet: press Check readiness.</div>';
+  const props = (al.proposals || []);
+  const sleeves = Object.entries(al.sleeves || {});
+  view.innerHTML = head("Go live", `The real-money account on Hyperliquid mainnet. It runs the dynamic stack at the shares <b>you</b> approve, sized on at most <b>$${num(c.cap_usd, 0)}</b>, and flattens itself at a <b>${(c.max_dd * 100).toFixed(0)} % drawdown</b> or a <b>${(c.max_day * 100).toFixed(0)} % day</b>. Cuts happen on their own; increases wait for your approval. It signs with an API wallet, which can trade and can never withdraw. ${state}`,
+      act("job.run", { target: "mainnet_check", _title: "Check mainnet readiness", _desc: "Reads the mainnet account publicly, no key.", _level: "safe" }, "Check readiness", "ghost") + " " +
+      act("job.run", { target: "mainnet_dry_run", _title: "Mainnet dry run", _desc: "What the first pass would send at the cap, on a paper copy. Nothing is signed.", _level: "safe" }, "Dry run", "ghost")) +
+    `<div class="g2">
+      <section class="panel"><div class="panel-head"><h2>Readiness</h2><span class="hint">${items.length ? `${green} of ${items.length} green · checked ${when(rd.ran)}` : ""}</span></div>${check}
+        <div class="control-row" style="margin-top:12px"><div class="what"><b>${m.armed ? "Armed" : "Arm"}</b><span>${m.armed ? `since ${when(m.armed.at)} at $${num(m.armed.cap_usd, 0)}` : `Type <code>${esc(m.arm_phrase)}</code> once every other check is green.`}</span></div>
+          ${m.armed ? act("mainnet.disarm", {}, "Disarm", "ghost") : act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }, "Arm", "danger", rd.ready === false && items.some((i) => !i.ok && i.key !== "armed") ? "disabled" : "")}</div>
+        <div class="control-row"><div class="what"><b>Emergency</b><span>Halt stops all orders. Flatten closes everything with real orders and holds it flat.</span></div>
+          ${act("mainnet.halt", { value: !m.halt }, m.halt ? "Lift halt" : "Halt", "ghost")} ${act("mainnet.flatten", { value: !m.flatten }, m.flatten ? "Lift flatten" : "Flatten", m.flatten ? "ghost" : "danger")}</div></section>
+      <section class="panel"><h2>Account</h2>
+        <div class="control-row"><div class="what"><b>Mainnet account address</b><span>Your Hyperliquid account (public).</span></div><input id="mn-addr" value="${esc(c.address)}" placeholder="0x…" style="width:330px"></div>
+        <div class="control-row"><div class="what"><b>API wallet address</b><span>Create it on app.hyperliquid.xyz → API, approve it, and put its key only in the launcher.</span></div><input id="mn-agent" value="${esc(c.agent_address)}" placeholder="0x…" style="width:330px"></div>
+        <div class="control-row"><div class="what"><b>Capital cap</b><span>At most $${num(m.hard_cap, 0)}. Changing it disarms.</span></div><input id="mn-cap" type="number" min="100" max="${m.hard_cap}" step="100" value="${c.cap_usd}" style="width:120px"></div>
+        <div style="text-align:right;margin-top:8px"><button class="ghost" id="mn-save">Save</button></div>
+        <p class="small muted" style="margin-top:10px">Key launcher: ${m.launcher ? '<span class="pill ok">in place</span>' : '<span class="pill warn">missing</span>'} <code>state/mainnet/run.ps1</code>. Copy <code>run.ps1.template</code> beside it, paste the API wallet's key where it says, and start it with <b>APEX Mainnet.bat</b>. The key never goes into this app.</p></section>
+    </div>
+    <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>What would trade</h2><span class="hint">${d.ran ? `dry run ${when(d.ran)} · ${d.orders} orders · gross ${num(d.gross, 2)}× · ${d.preview ? "preview: nothing approved yet, so this is what approving every share would send" : d.ok ? "passed" : "did not pass"}` : "No dry run yet."}</span></div>
+      ${d.legs && d.legs.length ? table([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b>` }, { h: "Side", f: (r) => r.side > 0 ? "buy" : "sell" }, { h: "USD", n: 1, f: (r) => "$" + num(Math.abs(r.usd), 2) }], d.legs.slice(0, 40)) : '<div class="empty">Run the dry run to see the first pass.</div>'}
+      ${(d.notes || []).length ? `<p class="small muted">${d.notes.map(esc).join(" · ")}</p>` : ""}</section>
+    <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Shares: testnet now and what real money may hold</h2><span class="hint">Carry lever ${num((al.carry || {}).mult, 2)}× on the testnet, ${num(al.mainnet_carry, 2)}× approved for mainnet</span></div>
+      ${props.length ? `<div class="control-row"><div class="what"><b>${props.length} increase${props.length > 1 ? "s" : ""} waiting for you</b><span>The testnet allocation holds more than real money is allowed. Approve one at a time below, or all at once.</span></div>${act("mainnet.approve", { target: "all" }, "Approve all", "danger")}</div>` : ""}
+      ${table([{ h: "Sleeve", f: (r) => `<b>${esc(r[0])}</b><div class="small muted">${esc(r[1].why || "")}</div>` },
+        { h: "Testnet share", n: 1, f: (r) => num(r[1].share, 2) }, { h: "Mainnet share", n: 1, f: (r) => num(r[1].mainnet, 2) },
+        { h: "Forward", n: 1, f: (r) => r[1].days ? `${r[1].days} d · Sharpe ${num(r[1].sharpe, 2)}` : DASH },
+        { h: "", f: (r) => r[1].share > r[1].mainnet + 1e-9 ? act("mainnet.approve", { target: r[0] }, "Approve", "ghost small") : "" }], sleeves)}</section>
+    <section class="panel" style="margin-top:16px"><h2>Live book</h2>${(m.book.journal || []).length ? table([{ h: "Pass", f: (j) => when(j.ran) }, { h: "Status", f: (j) => statusPill(j.status) }, { h: "Orders", n: 1, f: (j) => (j.orders || []).length }, { h: "Failed", n: 1, f: (j) => j.failed || 0 }, { h: "Equity", n: 1, f: (j) => "$" + num(j.equity, 2) }], m.book.journal.slice().reverse()) : '<div class="empty">No live pass yet.</div>'}</section>`;
+  const save = $("#mn-save");
+  if (save) save.onclick = () => control("mainnet.config", { value: { address: $("#mn-addr").value.trim(), agent_address: $("#mn-agent").value.trim(), cap_usd: Number($("#mn-cap").value) } });
+};
+
 /* ---- strategies: every strategy and arb, stack by stack */
 const TESTED = {
   passed: ["fully tested, passed", "ok", "Passed its registered backtest and holdout gates: Sharpe 0.75 or more, still positive a bar late and at double cost, above random controls."],
@@ -871,16 +934,17 @@ function fwdCell(f) {
 pages.strategies = async () => {
   const s = await api("/api/strategies");
   const R = s.rows;
-  const partRows = (names) => table([
+  const partRows = (names, shares) => table([
     { h: "Strategy", f: (n) => `<b>${esc(n)}</b><div class="small muted">${esc(R[n].kind)}</div>` },
     { h: "What it does", f: (n) => `<span class="small">${esc(R[n].what)}</span>` },
     { h: "Tested", f: (n) => testedPill(R[n].tested) },
     { h: "Forward so far", f: (n) => fwdCell(R[n].forward) },
+    ...(shares ? [{ h: "Share today", n: 1, f: (n) => shares[n] ? `<b>${num(shares[n].share, 2)}</b><div class="small muted" title="${esc(shares[n].why || "")}">${esc((shares[n].why || "").slice(0, 60))}</div>` : DASH }] : []),
   ], names);
   const stacks = s.stacks.map((st) => `<section class="panel" style="margin-bottom:16px">
       <div class="panel-head"><h2>${esc(st.name)} ${st.testnet ? '<span class="pill money-tn">on the testnet account</span>' : `<span class="pill money-paper">paper</span>`}</h2>
         <span class="hint">${st.fully_tested} of ${st.n} parts fully tested${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since start` : ""}</span></div>
-      <p class="small" style="margin:0 0 10px;color:#cbd2c3">${esc(st.what)}</p>${partRows(st.parts)}</section>`).join("");
+      <p class="small" style="margin:0 0 10px;color:#cbd2c3">${esc(st.what)}</p>${partRows(st.parts, st.shares)}</section>`).join("");
   view.innerHTML = head("Strategies", `Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One week of forward data says very little: verdicts come at 12 or 26 weeks.`) +
     `<section class="panel" style="margin-bottom:16px"><h2>How to read "Tested"</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
     stacks +

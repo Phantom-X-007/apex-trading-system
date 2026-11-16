@@ -28,6 +28,10 @@ class Part:
 REGISTRY: List[Part] = [
     Part("stack_all", "execution", "apex/live/stack_exec.py, apex/fund/estate_shadow.py", SHADOW,
          "HL_EDGE section 73, owner 2026-11-16: stack_max's eight parts plus chassis_robot_breakout and chassis_refined_gold at 0.12 each. Own paper record from its first pass; the testnet account follows it."),
+    Part("stack_dyn", "execution", "apex/live/dynamic.py, apex/live/stack_exec.py", SHADOW,
+         "HL_EDGE section 77, owner 2026-11-16: every sleeve in one stack, its share set daily from its own forward record (cut at 10 % from peak or a FAILED verdict, admitted on 28 days at Sharpe 1+, tilted within 0.5-1.5x of its start after 28 days); the carry leg levered 1-3x on core_turbo_30 against hl_core, the lever the first thing the margin fit gives up. The testnet account follows it from 2026-11-16 08:52."),
+    Part("mainnet_pilot", "execution", "apex/live/mainnet.py", SHADOW,
+         "HL_EDGE section 78: stack_dyn on the owner's mainnet account at owner-approved shares, sized on at most $5,000, no hedge, 2x gross, flattening at 10 % drawdown or a 3 % day. Disarmed until the owner arms it with every readiness check green; an API wallet that cannot withdraw."),
     Part("stack_best", "execution", "apex/live/stack_exec.py, apex/fund/estate_shadow.py", SHADOW,
          "HL_EDGE section 76, owner 2026-11-16: stack_all plus the owner's three picks from the estate's first forward week, superatr_stop_1h, superatr_breadth and lab_bayesian_trend, each at 0.12 of equity. Each pick failed its own test; they trade here on the owner's instruction. The testnet account follows it; stack_all keeps its paper record as the tested-only comparison."),
     Part("xa_pairs", "strategy", "apex/statarb.py, apex/fund/statarb_shadow.py", SHADOW,

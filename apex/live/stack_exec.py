@@ -467,13 +467,15 @@ def held_margin_use(venue, spot, px: float, modes: Optional[Dict[str, dict]] = N
 
 def fit_margin(base: dict, fade: Dict[str, float], extra: Dict[str, float], modes: Optional[Dict[str, dict]] = None, cap: float = MARGIN_CAP,
                start: Optional[Dict[str, float]] = None, fixed: tuple = (), hedge_held: Optional[float] = None,
-               order: Tuple[str, ...] = ("fade", "extra", "carry")) -> Tuple[dict, Dict[str, float]]:
+               order: Tuple[str, ...] = ("fade", "extra", "carry"), floors: Optional[Dict[str, float]] = None) -> Tuple[dict, Dict[str, float]]:
     """Targets that fit within cap of what the book's HYPE can back, and the scale kept on each part. Cut in order of the evidence behind each part:
     the weekend fade first, then the added sleeves, then the carry. The hedge is never cut, as it is what backs the rest. Margin use rises with each
     scale, so each is found by bisection. With no hedge the book rests on cash, which this model does not cover, so nothing is cut.
     start: scales to begin from, which are only ever cut further. fixed: parts that may not be cut, such as a weekend fade already sized at entry.
     hedge_held: the HYPE spot as a share of equity now, when it is less than the target's: the fit is measured on it, as buying back after a fall needs cash.
-    order: which part is cut first. stack_max cuts its added sleeves before the fade, which is already stress-sized to 4 % at a 15 % move."""
+    order: which part is cut first. stack_max cuts its added sleeves before the fade, which is already stress-sized to 4 % at a 15 % move.
+    floors: the lowest scale a part's FIRST place in order may cut it to; a later place in order may cut it further. stack_dyn puts the carry
+    first with a floor of 1/its multiplier, so a levered carry gives up its extra lever before any other sleeve loses anything (section 77)."""
     k = {"fade": 1.0, "extra": 1.0, "carry": 1.0, **(start or {})}
 
     def build(kk):
@@ -484,13 +486,16 @@ def fit_margin(base: dict, fade: Dict[str, float], extra: Dict[str, float], mode
     t, use = build(k)
     if use <= cap or float(t["hype_sleeve"]["spot_HYPE"]) <= 0:
         return t, k
+    seen = set()
     for part in order:
         if part in fixed:
             continue
-        if build({**k, part: 0.0})[1] > cap:
-            k[part] = 0.0
+        floor = min(float((floors or {}).get(part, 0.0)), k[part]) if part not in seen else 0.0
+        seen.add(part)
+        if build({**k, part: floor})[1] > cap:
+            k[part] = floor
             continue
-        lo, hi = 0.0, k[part]
+        lo, hi = floor, k[part]
         for _ in range(30):
             mid = (lo + hi) / 2
             lo, hi = (mid, hi) if build({**k, part: mid})[1] <= cap else (lo, mid)
@@ -560,6 +565,7 @@ def _max_all_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
 # $1,000 account can hold, so the testnet copy can track its targets. Paper twin at a fixed rule equity; the testnet copy at its own equity.
 STATE_MAX_1K = Path("state/hl_core_exec/stack_max_1k")
 STATE_ALL = Path("state/hl_core_exec/stack_all")      # HL_EDGE section 73: stack_max plus the two cluster-235 chassis rules, owner 2026-11-16
+STATE_DYN = Path("state/hl_core_exec/stack_dyn")      # HL_EDGE section 77: every sleeve, shares set by apex.live.dynamic each day
 STATE_BEST = Path("state/hl_core_exec/stack_best")    # HL_EDGE section 76: stack_all plus the owner's three forward picks, owner 2026-11-16
 RULE_EQUITY_1K = 1_000.0
 KEEP_MIN_USD = 10.0            # Hyperliquid's minimum order value
@@ -657,8 +663,12 @@ def build(state: Path, now: pd.Timestamp) -> Tuple[FundedPaperVenue, hx.PaperSpo
 def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False, limits_only: bool = False, built=None, targets_path: Path = hx.TARGETS, loader: Callable = x.load,
         extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None,
         cut_order: Tuple[str, ...] = ("fade", "extra", "carry"), rates: Optional[Dict[str, float]] = None,
-        concentrate_equity: Union[None, float, str] = None) -> dict:
-    """limits_only: act on a limit or a large move and leave trading alone, as in hl_core_exec. It runs before the hour's scoring, which can be slow.
+        concentrate_equity: Union[None, float, str] = None, carry_scale: Optional[Callable] = None, hedge: bool = True,
+        max_dd: Optional[float] = None, max_day: Optional[float] = None) -> dict:
+    """hedge: False drops the HYPE spot-and-short hedge (the mainnet pilot, whose plain account cannot use spot HYPE as perp margin; section 78).
+    max_dd, max_day: this book's own limits instead of the stack runners' MAX_DD and MAX_DAY_LOSS (the mainnet pilot's 10 % and 3 %).
+    carry_scale: stack_dyn only. A function of the hour giving (multiplier, note) for the netted carry-and-unlock leg (HL_EDGE section 77).
+    limits_only: act on a limit or a large move and leave trading alone, as in hl_core_exec. It runs before the hour's scoring, which can be slow.
     concentrate_equity: stack_max_1k only. Each sleeve (the carry, the fade at entry, and each added sleeve; extras is then called with equity=)
     is concentrated as if the account's equity were this many dollars, or the book's own equity this cycle when it is ACCOUNT. None: unchanged.
     rates: funding rates an hour, which the fast watch passes to a limit pass. A held weekend leg paying at EMERGENCY_RATE is then closed, as the hourly pass would.
@@ -669,7 +679,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     state.mkdir(parents=True, exist_ok=True)
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     venue, spot = built or build(state, now)
-    trigger, px = hx.watch(venue, spot, state, now, MAX_DD, MAX_DAY_LOSS)
+    max_dd = MAX_DD if max_dd is None else float(max_dd)
+    max_day = MAX_DAY_LOSS if max_day is None else float(max_day)
+    trigger, px = hx.watch(venue, spot, state, now, max_dd, max_day)
     stuck = sorted(c for c in venue.account()[1] if not venue.mids().get(c))      # a position with no price cannot be closed or valued
     modes = margin_modes()
     held_use = held_margin_use(venue, spot, px, modes)
@@ -683,6 +695,19 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     except (OSError, ValueError) as e:                     # JSONDecodeError is a ValueError
         base = None
         note = f"{type(e).__name__}: {str(e)[:200]}"
+    if base is not None and not hedge:                     # no spot HYPE and no HYPE short: the hedge is out of this book
+        base = {**base, "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": 0.0}}
+    carry_note, carry_floor = "", None
+    if base is not None and carry_scale is not None:
+        try:
+            k, carry_note = carry_scale(now)
+            k = float(k) if math.isfinite(float(k)) and float(k) >= 0 else 1.0
+        except Exception as e:                              # no allocation this hour: the carry leg stays at 1.0, named
+            k, carry_note = 1.0, f"carry scale unavailable ({type(e).__name__}), at 1.0"
+        base = {**base, "binance_sleeve_perps": {c: float(w) * k for c, w in base["binance_sleeve_perps"].items()}}
+        if k > 1.0:                                         # the lever above 1x is the first thing the margin fit gives up, and only down to 1x
+            cut_order = ("carry",) + tuple(p for p in cut_order) + ("carry",)
+            carry_floor = {"carry": 1.0 / k}
     moved = bool(trigger and trigger.startswith(hx.MOVE_PREFIX))
     if base is None and (moved or margin_hit or not trigger):
         return {"status": "no_targets", "reason": note}
@@ -760,9 +785,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                                 {c: w * fit["extra"] for c, w in extra.items()})
         if margin_hit or margin_use(targets, modes) > MARGIN_CAP + 1e-6:      # the cut is measured on the spot held now, not on the target's
             h = spot.holding() * px / max(hx._equity(venue, spot, px), 1e-9) if px else None
-            targets, fit = fit_margin(base, fade, extra, modes, min(margin_target, MARGIN_CAP - MARGIN_REFIT_ROOM), start=fit, fixed=("fade",), hedge_held=h, order=cut_order)
+            targets, fit = fit_margin(base, fade, extra, modes, min(margin_target, MARGIN_CAP - MARGIN_REFIT_ROOM), start=fit, fixed=("fade",), hedge_held=h, order=cut_order, floors=carry_floor)
     else:
-        targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order)
+        targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order, floors=carry_floor)
         if fade and not fade_fixed:                        # the entry size, held to the exit
             fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
     balance = getattr(venue, "balance_real", None)          # the geared testnet copy: its real legs long and short in equal size
@@ -770,7 +795,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         targets = balance(targets, modes)
     exits = sorted(held - set(fade)) if not limits_only else hot        # weekend legs due out: closed even if the carry targets are stale
     exits = sorted(set(exits) | set(still))                 # a funding-stopped leg too
-    rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=MAX_DD, max_day=MAX_DAY_LOSS, max_order_frac=MAX_ORDER_FRAC, exits=exits)
+    rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits)
     rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else "schedule")))
     use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
     idle, rates = idle_cash(targets, modes), usdc_rates()
@@ -778,7 +803,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     capped = [f"{p} at {v:.0%}" for p, v in net_k.items() if v < 1.0]
     conc_notes = ([f"concentrated at ${conc_eq:,.0f}: carry keeps {conc_info['carry_legs'][0]} of {conc_info['carry_legs'][1]} legs"]
                   if conc_eq is not None and conc_info else [])
-    for n in ([note] if note else []) + extra_notes + conc_notes + ([f"cut to fit the margin: {', '.join(cut)}"] if cut else []) + ([f"net direction capped: {', '.join(capped)}"] if capped else []):
+    for n in ([note] if note else []) + ([carry_note] if carry_note else []) + extra_notes + conc_notes + ([f"cut to fit the margin: {', '.join(cut)}"] if cut else []) + ([f"net direction capped: {', '.join(capped)}"] if capped else []):
         rec.setdefault("notes", []).append(n)
     st = hx._load(state / "risk.json")
     if px and not rec.get("failed") and rec["status"] in ("traded", "resized", "flattened"):
@@ -856,6 +881,11 @@ def runner_args(name: str) -> dict:
         # stack_max's eight parts plus the two chassis rules that passed cluster 235, owner 2026-11-16 (HL_EDGE section 73): same targets, limits, margin target, caps and cut order
         return dict(state=STATE_ALL, targets_path=TARGETS_N, extras=_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
                     net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
+    if name == "stack_dyn":
+        # every sleeve at the day's governed share, the carry leg scaled (HL_EDGE section 77); stack_max's limits, margin target, caps and cut order
+        from . import dynamic
+        return dict(state=STATE_DYN, targets_path=TARGETS_N, extras=dynamic.dyn_extras, carry_scale=dynamic.carry_scale, limits=LIMITS_MAX,
+                    margin_target=MARGIN_TARGET, net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
     if name == "stack_best":
         # stack_all plus the owner's three forward picks (HL_EDGE section 76): same targets, limits, margin target, caps and cut order
         return dict(state=STATE_BEST, targets_path=TARGETS_N, extras=_best_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
@@ -875,12 +905,12 @@ SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
 
 
 def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None,
-           max1k: bool = False, everything: bool = False, best: bool = False) -> dict:
+           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False) -> dict:
     """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
     from . import stack_testnet
-    name = "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
+    name = "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
     kw = runner_args(name)
-    if (maxed or max1k or everything or best) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
+    if (maxed or max1k or everything or best or dyn) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
     with state_lock():                                      # waits for a fast-watch pass, so the two never write this state at once
         r = run(limits_only=limits_only, **kw)
