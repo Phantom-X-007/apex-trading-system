@@ -1139,6 +1139,7 @@ async function render() {
   const { page, arg } = route();
   const key = page + "|" + arg;
   $$(".rail a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === page || (page === "runner" && a.dataset.nav === "runners")));
+  document.body.dataset.section = { statarb: "research", papers: "research", forward: "research", research: "research", services: "system", logs: "system", docs: "system", audit: "system", guide: "system" }[page] || "trading";
   if (rendering) return;
   rendering = true;
   const y = key === lastKey ? window.scrollY : 0;

@@ -395,3 +395,23 @@ dialog::backdrop { background: rgba(0,0,0,.55); backdrop-filter: blur(6px); }
   @keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } button:active { transform: none; } }
+
+/* ================================================================ brand backdrop: the owner's three images, toned down behind the work.
+   Trading pages use the crosshair and carbon, research the golden spiral, system the green wave. Fixed, never scrolling, never animated. */
+body::before { content: ""; position: fixed; inset: 0; z-index: -2; background: var(--bg-img, url("/static/bg/apex-bg-1.jpg")) center / cover no-repeat;
+  opacity: .7; filter: saturate(.95) brightness(.95); transition: opacity .4s var(--ease); pointer-events: none; }
+body::after { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background: linear-gradient(90deg, rgba(4,5,4,.82) 0%, rgba(4,5,4,.55) 32%, rgba(4,5,4,.30) 72%, rgba(4,5,4,.42) 100%),
+              linear-gradient(180deg, rgba(4,5,4,.05) 0%, rgba(4,5,4,.50) 100%); }
+body { background: var(--ink); }
+body[data-section="trading"] { --bg-img: url("/static/bg/apex-bg-1.jpg"); }
+body[data-section="research"] { --bg-img: url("/static/bg/apex-bg-2.jpg"); }
+body[data-section="system"] { --bg-img: url("/static/bg/apex-bg-3.jpg"); }
+/* glass over the image: panels stay readable, the image shows at the edges */
+.panel, .figures, .verdict { background: linear-gradient(180deg, rgba(255,255,255,.025), rgba(255,255,255,0) 40%), rgba(11,13,11,.78);
+  backdrop-filter: saturate(140%) blur(14px); -webkit-backdrop-filter: saturate(140%) blur(14px); }
+.fig { background: rgba(11,13,11,.72); }
+.rail { background: rgba(4,5,4,.72); }
+.strip { background: rgba(5,6,5,.6); }
+@media (max-width: 860px) { body::before { opacity: .45; } }
+@media (prefers-reduced-transparency: reduce) { body::before { display: none; } .panel, .figures, .verdict { backdrop-filter: none; background: var(--deck); } }

@@ -531,3 +531,9 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - Tests: tests/test_mainnet.py, tests/test_dynamic.py (+ fit_margin floors). Full suite on the PC: 1944 passed.
 - Not verified: a signed mainnet order (needs the owner's key and arming). Owner steps: create and approve an API wallet, fill run.ps1, enter both addresses on Go live, approve shares, dry run, arm, start APEX Mainnet.bat, watch the first pass.
 - state/_to_delete_mainnet_vm: an empty VM-made folder moved aside (Windows refused renames in it); safe to delete.
+
+## Combined book, confidence, ML shadow, polish (Claude, 2026-11-16, 09:00-09:30 UTC)
+- Cap back to $5,000 (owner). HL_EDGE 79: confidence-shrunk tilt (applied from the 2026-11-17 decision; today's was made under section 77), ML ridge allocator in shadow. HL_EDGE 80: stack_combo (half stack_best fixed, half stack_dyn governed); testnet handover stack_dyn -> stack_combo 09:22:40 (0 orders: the books coincide until the allocator moves). Mainnet config runner stack_combo.
+- statarb shadow ran 09:14 with the three tape twin books live (holding 2, 2, 3).
+- App: Apple-style polish, the owner's three background images (static/bg, one per rail section, dimmed), real-money banner tells the truth, Go live shows confidence/ML status. 17 pages render without script errors.
+- Full suite on the PC before the polish: 1949 passed.
