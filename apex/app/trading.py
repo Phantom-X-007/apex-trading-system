@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 from . import data as D
 
 EPS_USD = 1.0          # a position worth less than this is closed
+RAW: Dict[tuple, tuple] = {}   # (address, testnet) -> (fills, funding), for the accounting export
 # The owner (2026-11-16): the testnet win rate counts from yesterday, 15 November, midnight in Bali (UTC+8). Earlier fills were
 # other runners' and set-up passes. state/app/desk.json {"testnet_since": "..."} moves it; mainnet counts from its first fill.
 TESTNET_SINCE = "2026-11-14T16:00:00Z"
@@ -229,7 +230,8 @@ def account_state(addr: str, testnet: bool, info) -> dict:
         val = _f(p.get("positionValue"))
         pos.append({"coin": p.get("coin"), "side": "long" if q > 0 else "short", "qty": abs(q), "entry": _f(p.get("entryPx"), None),
                     "mark": (val / abs(q)) if q else None, "value": val, "upnl": _f(p.get("unrealizedPnl")),
-                    "funding": _f(((p.get("cumFunding") or {}).get("sinceOpen")))})
+                    "funding": _f(((p.get("cumFunding") or {}).get("sinceOpen"))), "liq": _f(p.get("liquidationPx"), None),
+                    "lev": (p.get("leverage") or {}).get("value"), "margin": _f(p.get("marginUsed"))})
     spot_val, spot = 0.0, []
     try:
         if testnet:
@@ -283,6 +285,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
             st = account_state(addr, testnet, info)
         except Exception as e:
             st = {"equity": None, "positions": [], "upnl": None, "error": f"{type(e).__name__}"}
+        RAW[(addr, testnet)] = (fills, funding)
         ep = episodes(fills, name, funding)
         history, history_note = {}, None
         try:                                                # the exchange's own P&L and account-value history, per period
@@ -321,13 +324,133 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         track_ms = calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ")) * 1000 if since else 0
         windows = {"track": window(track_ms), "1d": window(now_ms - 86_400_000), "2d": window(now_ms - 2 * 86_400_000), "7d": window(now_ms - 7 * 86_400_000), "all": window(0)}
         s = dict(windows["track"])
+        tr_fills = [f for f in fills if int(f.get("time") or 0) >= track_ms]
+        notional = sum(_f(f.get("sz")) * _f(f.get("px")) for f in tr_fills)
+        execution = {"fills": len(tr_fills), "notional": notional,
+                     "fee_bp": (sum(_f(f.get("fee")) for f in tr_fills) / notional * 1e4) if notional else None,
+                     "taker_share": (sum(1 for f in tr_fills if f.get("crossed")) / len(tr_fills)) if tr_fills else None,
+                     "avg_fill_usd": (notional / len(tr_fills)) if tr_fills else None}
         opens = [{**p, "book": name} for p in st.get("positions") or []]
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
                 "equity": st.get("equity"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"), "upnl": st.get("upnl"),
-                "open": opens, "closed": closed, "feed": feed, "stats": s, "windows": windows, "track_since": since or (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None),
+                "open": opens, "closed": closed, "feed": feed, "stats": s, "windows": windows, "execution": execution, "track_since": since or (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None),
                 "history": history, "history_note": history_note, "fills": len(fills), "funding_payments": len(funding),
                 "first": time.strftime("%Y-%m-%d", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None}
     return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build)
+
+
+def risk_view(A: dict, tn: Optional[str], active: str) -> dict:
+    """What the account is carrying now and how far it is from its stops."""
+    if not A.get("ok"):
+        return {}
+    eq = A.get("equity") or 0.0
+    pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]
+    longs = sum(p["value"] or 0 for p in pos if p["side"] == "long")
+    shorts = sum(p["value"] or 0 for p in pos if p["side"] == "short")
+    gross = longs + shorts
+    liq = []
+    for p in pos:
+        if p.get("liq") and p.get("mark"):
+            liq.append({"coin": p["coin"], "side": p["side"], "dist": abs(p["mark"] - p["liq"]) / p["mark"], "liq": p["liq"], "mark": p["mark"]})
+    liq.sort(key=lambda r: r["dist"])
+    try:
+        from apex.live import mainnet as mn
+        cfg = mn.config()
+        max_dd, max_day = float(cfg.get("max_dd") or 0.10), float(cfg.get("max_day") or 0.03)
+    except Exception:
+        max_dd, max_day = 0.10, 0.03
+    dd = day = None
+    hist = A.get("history") or {}
+    base = "" if active == "mainnet" else "perp"
+    since = A.get("track_since")
+    vals = [v for v in (hist.get(base + ("AllTime" if base else "allTime")) or {}).get("value", []) if not since or v[0] >= _ms(since)]
+    if vals and eq:
+        peak = max([v[1] for v in vals] + [eq])
+        dd = 1 - eq / peak if peak else None
+    dayv = (hist.get(base + ("Day" if base else "day")) or {}).get("value") or []
+    if dayv and eq and dayv[0][1]:
+        day = eq / dayv[0][1] - 1
+    top = sorted(pos, key=lambda p: -(p["value"] or 0))[:10]
+    return {"equity": eq, "gross": gross, "net": longs - shorts, "longs": longs, "shorts": shorts, "leverage": (gross / eq) if eq else None,
+            "margin_used": sum(p.get("margin") or 0 for p in pos), "positions": len(pos),
+            "top": [{"coin": p["coin"], "side": p["side"], "value": p["value"], "share": (p["value"] / gross) if gross else None} for p in top],
+            "liquidation": liq[:8], "drawdown": dd, "max_dd": max_dd, "day": day, "max_day": max_day,
+            "limits_note": "the real-money limits (Go live); the testnet copy is held to its own runner's limits",
+            "gear": (D.fnum(D.text(D.TESTNET / "gear.txt")) if active == "testnet" else None)}
+
+
+def _ms(iso: str) -> int:
+    return calendar.timegm(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S")) * 1000
+
+
+HLP = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
+
+
+def benchmark(since: Optional[str]) -> dict:
+    """BTC and Hyperliquid's own HLP vault over the same period, from Hyperliquid mainnet's public data. Cached 10 minutes."""
+    def build():
+        out = {"since": since}
+        start = _ms(since) if since else int(time.time() * 1000) - 7 * 86_400_000
+        try:
+            c = _info({"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1h", "startTime": start, "endTime": int(time.time() * 1000)}}, testnet=False)
+            if c:
+                out["btc"] = [[int(k["t"]), _f(k["c"])] for k in c]
+                out["btc_return"] = _f(c[-1]["c"]) / _f(c[0]["o"]) - 1
+        except Exception as e:
+            out["btc_error"] = f"{type(e).__name__}"
+        try:
+            v = _info({"type": "vaultDetails", "vaultAddress": HLP}, testnet=False) or {}
+            out["hlp_name"] = v.get("name")
+            out["hlp_apr"] = _f(v.get("apr"), None)
+            for period, h in v.get("portfolio") or []:
+                if period == "week":
+                    pts = [[int(t), _f(x)] for t, x in h.get("pnlHistory") or []]
+                    av = [[int(t), _f(x)] for t, x in h.get("accountValueHistory") or []]
+                    out["hlp_week"] = {"pnl": pts, "value": av}
+        except Exception as e:
+            out["hlp_error"] = f"{type(e).__name__}"
+        return out
+    return D.CACHE.get(f"desk:bench:{since}", 600, build)
+
+
+def testnet_slippage(since: Optional[str]) -> dict:
+    """Slippage the testnet copy recorded against the mid at each order, from its journals, since tracking began."""
+    vals = []
+    for f in (D.EXEC).glob("*/testnet/journal.jsonl"):
+        for ln in D.tail_lines(f, 3000):
+            try:
+                j = json.loads(ln)
+            except ValueError:
+                continue
+            if since and str(j.get("ran") or "") < since[:19]:
+                continue
+            vals += [float(v) for v in (j.get("slippage_bp") or {}).values() if isinstance(v, (int, float))]
+    vals.sort()
+    return {"n": len(vals), "mean_bp": (sum(vals) / len(vals)) if vals else None, "median_bp": vals[len(vals) // 2] if vals else None,
+            "worst_bp": max(vals, key=abs) if vals else None}
+
+
+def export_rows(kind: str, account: str = "testnet") -> List[dict]:
+    """Rows for the accounting CSV: every fill, every funding payment, or every closed position, for one live account."""
+    testnet = account != "mainnet"
+    addr = D.testnet_address() if testnet else mainnet_address()
+    if not addr:
+        return []
+    acct = live_account(addr, testnet=testnet)
+    fills, funding = RAW.get((addr, testnet), ([], []))
+    iso = lambda ms: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(ms or 0) / 1000))
+    if kind == "fills":
+        return [{"time_utc": iso(f.get("time")), "coin": f.get("coin"), "direction": f.get("dir"), "side": "buy" if f.get("side") == "B" else "sell",
+                 "size": f.get("sz"), "price": f.get("px"), "notional_usd": round(_f(f.get("sz")) * _f(f.get("px")), 6), "fee_usd": f.get("fee"),
+                 "fee_token": f.get("feeToken"), "closed_pnl_usd": f.get("closedPnl"), "liquidity": "taker" if f.get("crossed") else "maker",
+                 "order_id": f.get("oid"), "trade_id": f.get("tid"), "tx_hash": f.get("hash")} for f in sorted(fills, key=lambda x: int(x.get("time") or 0))]
+    if kind == "funding":
+        return [{"time_utc": iso(x.get("time")), "coin": (x.get("delta") or {}).get("coin"), "funding_usd": (x.get("delta") or {}).get("usdc"),
+                 "position_size": (x.get("delta") or {}).get("szi"), "rate": (x.get("delta") or {}).get("fundingRate"), "tx_hash": x.get("hash")}
+                for x in sorted(funding, key=lambda x: int(x.get("time") or 0))]
+    return [{"opened_utc": c.get("opened"), "closed_utc": c.get("closed"), "coin": c.get("coin"), "side": c.get("side"), "size": c.get("qty"),
+             "entry": c.get("entry"), "exit": c.get("exit"), "closed_pnl_usd": c.get("gross"), "fees_usd": c.get("fees"), "funding_usd": c.get("funding"),
+             "net_pnl_usd": c.get("pnl")} for c in acct.get("closed") or []]
 
 
 def mainnet_address() -> Optional[str]:
@@ -388,6 +511,8 @@ def desk() -> dict:
     except Exception:
         armed = False
     active = "mainnet" if (armed and main.get("ok")) else "testnet"
+    A = main if active == "mainnet" else live
+    risk = risk_view(A, None, active)
     every = [c for b in books for c in b["closed"]]
     tn = (D.text(D.TESTNET / "runner.txt") or "").strip() or None
     curves = {}
@@ -404,6 +529,7 @@ def desk() -> dict:
         pass
     return {
         "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed,
+        "risk": risk, "benchmark": benchmark(A.get("track_since")), "slippage": testnet_slippage(live.get("track_since")) if active == "testnet" else None,
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],
                   "stats": stats(every), "upnl": sum(b.get("upnl") or 0 for b in books)},
         "closed": sorted(every, key=lambda c: c.get("closed") or "")[-800:][::-1],          # paper books; each live account carries its own

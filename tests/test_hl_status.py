@@ -186,7 +186,7 @@ def test_alert_goes_to_the_webhook_when_one_is_set(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setenv("APEX_ALERT_URL", "https://example.invalid/topic")
-    monkeypatch.setattr(requests, "post", lambda url, data, timeout: sent.update(url=url, data=data) or Ok())
+    monkeypatch.setattr(requests, "post", lambda url, data, timeout, **kw: sent.update(url=url, data=data) or Ok())
     monkeypatch.setattr(hl_status, "ALERT_LOG", tmp_path / "a.log")
     monkeypatch.setattr(hl_status.sys, "platform", "linux")
     hl_status.popup("recorder stopped")
@@ -211,7 +211,7 @@ def test_a_screen_message_that_cannot_be_shown_fails_only_when_no_push_went_out(
     with pytest.raises(subprocess.CalledProcessError):        # nothing reached anyone: the hour must try again
         hl_status.popup("recorder stopped")
     monkeypatch.setenv("APEX_ALERT_URL", "https://example.invalid/topic")
-    monkeypatch.setattr(requests, "post", lambda url, data, timeout: Ok())
+    monkeypatch.setattr(requests, "post", lambda url, data, timeout, **kw: Ok())
     hl_status.popup("recorder stopped")                       # the push went out: no error
 
 

@@ -185,3 +185,13 @@ def test_testnet_health_needs_a_recent_clean_copy():
     (t / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-16T07:20:00", "failed": 2}) + "\n")
     ok, why = M.testnet_health(NOW, "stack_dyn")
     assert not ok and "2 failed" in why
+
+
+def test_the_mainnet_pass_carries_the_owners_hard_limits():
+    """The 10 % drawdown and 3 % day stops and the 2x / 25 % / 4x limits reach the runner on every pass (HL_EDGE 85 audit)."""
+    kw = M.run_kwargs(M.config())
+    assert kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03
+    lim = kw["limits"]
+    assert lim.max_gross <= 2.0 and lim.max_coin <= 0.25 and lim.max_turnover <= 4.0
+    assert kw["hedge"] is False and M.HARD_CAP_USD == 5_000.0 and M.MARGIN_MAX <= 0.80
+    assert M.ALLOWED_ACTIONS == ("order", "cancelByCloid")

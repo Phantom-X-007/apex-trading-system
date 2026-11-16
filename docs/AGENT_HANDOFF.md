@@ -577,3 +577,17 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - trading.py: exact live positions from startPosition with funding attributed, paged userFillsByTime/userFunding, period windows (1d/2d/7d/all), portfolio history, testnet = perp only, mainnet adds spot; desk() picks the active account (mainnet once armed).
 - app: desk tabs Live / Positions / Paper books / Strategies, period selector (2 days default), rankings best to worst, Show more instead of inner scroll areas, panel blur removed for smooth scrolling, tab/filter changes redraw locally; nav regrouped (Desk, Overview / Money / Strategies / System).
 - 2026-11-16: desk headline counts from the tracking start (testnet 2026-11-14T16:00Z = 15 Nov Bali; trading.TESTNET_SINCE, override state/app/desk.json); mainnet from its first fill.
+## 2026-11-16 Claude: HL_EDGE 85 and 86
+
+- Alerts: apex/alert_config.py (state/app/alerts.json), Phones & alerts page (ntfy setup/test, daily summary toggle, healthchecks.io address); fund_tick steps heartbeat and daily_summary; hl_status.popup and hl_tick.heartbeat read the app config.
+- Desk: Risk tab (stops, exposure, liquidation, execution costs), vs BTC chart mode, HLP rate, CSV export at /export/{fills,funding,closed}.csv (cookie auth).
+- Labels: proven / promising / small edge / variant / didn't pass; scaling plan draft on Go live.
+- Portfolio page: accounts registry (state/portfolio/accounts.json), plans (plans.json), client-side builder.
+- Owner steps: set up phone alerts (Phones & alerts → Set up, install ntfy, subscribe, Send test); optional healthchecks.io check; decide on the scaling plan; Tailscale invites; Go live.
+## 2026-11-17 Claude: audit, Go live panels, builder v2 (HL_EDGE 85/86 amendments)
+
+- Charts: desk trims the zero-padded start of Hyperliquid history; Testnet page chart uses /api/desk live.history (perpWeek).
+- Go live: What real money will run, Hard shut-offs, Security checklist. Portfolio: explainer, builder v2, live-stack preset (portfolio.live_stack()).
+- tests/test_hl_status.py stand-ins take **kw; tests/test_mainnet.py asserts the owner's hard limits.
+- Waiting on the owner: approve or decline exchange-side protective stops for when the PC is offline.
+

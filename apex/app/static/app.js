@@ -238,6 +238,15 @@ function describe(action, p) {
       return p.value === "in" ? { title: `Switch ${p.target} in`, level: "caution", effect: `Holds ${esc(p.target)} in the dynamic stack (at its starting share, 0.12 if it starts at 0) until you clear the switch. A risk cut still takes it out. Today's shares are recomputed now; the books trade it at their next pass.`, ok: "Switch in" }
         : p.value === "out" ? { title: `Switch ${p.target} out`, level: "caution", effect: `Holds ${esc(p.target)} at 0 in the dynamic stack until you clear the switch. The fixed half of stack_combo keeps its own share.`, ok: "Switch out" }
         : { title: `Clear the switch on ${p.target}`, level: "safe", effect: "The dynamic rule decides its share again.", ok: "Clear" };
+    case "portfolio":
+      return p.value === "add_account" ? { title: "Watch another account", level: "safe", effect: "Adds the account to the Portfolio page. It is read from the exchange only: no orders, no keys.", ok: "Add" }
+        : p.value === "save_plan" ? { title: "Save this plan", level: "safe", effect: "Saves the mix as a draft. It trades nothing; running it on an account is a separate step you approve.", ok: "Save" }
+        : { title: p.value === "remove_plan" ? "Delete this plan" : "Stop watching this account", level: "safe", effect: "Removes it from the Portfolio page. Nothing on any account changes.", ok: "Remove" };
+    case "alerts":
+      return p.value === "setup" ? { title: "Set up phone alerts", level: "safe", effect: "Makes a private alert topic on ntfy.sh with a long random name (like a password). Alerts go to every phone subscribed to it: nobody else can guess it.", ok: "Set up" }
+        : p.value === "test" ? { title: "Send a test alert", level: "safe", effect: "Sends one test message to the phones subscribed to your APEX topic.", ok: "Send test" }
+        : p.value === "heartbeat" ? { title: "Save the offline watchdog", level: "safe", effect: "The PC pings this address every hour. If the pings stop (PC off, asleep or offline), the watchdog service alerts you.", ok: "Save" }
+        : { title: p.value === "daily_on" ? "Turn the daily summary on" : "Turn the daily summary off", level: "safe", effect: "A short message every morning at 08:00 Bali: the live account's day, its record, open risk and anything waiting for you.", ok: "Save" };
     case "phone":
       return p.value === "on" ? { title: "Turn on phone access", level: "caution", effect: "Runs <code>tailscale serve</code> on this PC: the app answers at this PC's Tailscale address, reachable only from devices in your private Tailscale network, never the open internet. Each phone still needs its own APEX link.", ok: "Turn on" }
         : p.value === "off" ? { title: "Turn off phone access", level: "safe", effect: "Phones stop reaching the app at once. Links are kept and work again when you turn it back on.", ok: "Turn off" }
@@ -722,7 +731,11 @@ pages.testnet = async () => {
     <section class="panel" style="margin-top:16px">
       <div class="tabs" id="tn-tabs">${[["fills", "Fills"], ["skipped", "Skipped orders"], ["handover", "Copies and handovers"], ["keepalive", "Keepalive log"], ["loop", "Loop log"], ["profit", "Profitability report"]].map(([k, x]) => `<button data-tab="${k}" class="${UI.testnetTab === k ? "on" : ""}">${x}</button>`).join("")}</div>
       <div id="tn-body"></div></section>`;
-  lineChart($("#tn-chart"), [{ name: "testnet", points: s.curve || [], color: ACID }], { height: 240, area: true, base: s.start_equity, fmt: (v) => "$" + num(v, 0) });
+  api("/api/desk").then((dk) => {                                   // the account's own value history from Hyperliquid, not the copy's journal
+    const H = ((dk.live || {}).history || {}), v = ((H.perpWeek || {}).value || []).filter((p) => p[1] > 1);
+    lineChart($("#tn-chart"), v.length > 1 ? [{ name: "Account value (Hyperliquid)", points: v, color: ACID }] : [{ name: "testnet", points: s.curve || [], color: ACID }],
+      { height: 240, area: true, fmt: (x) => "$" + num(x, 0) });
+  }).catch(() => lineChart($("#tn-chart"), [{ name: "testnet", points: s.curve || [], color: ACID }], { height: 240, area: true, base: s.start_equity, fmt: (v) => "$" + num(v, 0) }));
   const g = $("#gear"), gv = $("#gear-v"), gs = $("#gear-set");
   g.oninput = () => { UI.gearPick = +g.value; gv.textContent = num(+g.value, 1) + "×"; gs.disabled = +g.value === t.gear; };
   gs.onclick = async () => { const r = await control("testnet.gear", { value: +g.value }); if (r && r.ok) UI.gearPick = null; };
@@ -942,17 +955,59 @@ pages.golive = async () => {
         { h: "Forward", n: 1, f: (r) => r[1].days ? `${r[1].days} d · Sharpe ${num(r[1].sharpe, 2)}` : DASH },
         { h: "", f: (r) => r[1].share > r[1].mainnet + 1e-9 ? act("mainnet.approve", { target: r[0] }, "Approve", "ghost small") : "" }], sleeves)}</section>
     <section class="panel" style="margin-top:16px"><h2>Live book</h2>${(m.book.journal || []).length ? table([{ h: "Pass", f: (j) => when(j.ran) }, { h: "Status", f: (j) => statusPill(j.status) }, { h: "Orders", n: 1, f: (j) => (j.orders || []).length }, { h: "Failed", n: 1, f: (j) => j.failed || 0 }, { h: "Equity", n: 1, f: (j) => "$" + num(j.equity, 2) }], m.book.journal.slice().reverse()) : '<div class="empty">No live pass yet.</div>'}</section>`;
+  // ---- what real money will run, the hard shut-offs, security (HL_EDGE 85 audit)
+  api("/api/strategies").then((st) => {
+    const C = (st.stacks || []).find((x) => x.name === "stack_combo"); if (!C) return;
+    const R = st.rows || {}, sh = C.shares || {};
+    const fam = { Carry: [], Event: [], Trend: [], ML: [], Macro: [], Other: [] };
+    C.parts.forEach((n) => { const r = R[n] || {}, k = fam[r.kind] ? r.kind : "Other"; fam[k].push({ n, r, s: sh[n] }); });
+    const famName = { Carry: "Carry: paid funding to hold hedged positions", Event: "Events: token unlocks and weekend moves", Trend: "Trend: following price", ML: "Machine learning", Macro: "Macro: indices, bonds, gold, currencies", Other: "Other" };
+    const rows = Object.entries(fam).filter(([, v]) => v.length).map(([k, v]) => `<div class="mstack-fam"><h3>${famName[k]}</h3>${v.sort((a, b) => ((b.s || {}).share || 0) - ((a.s || {}).share || 0)).map((x) => `<div class="mstack-row ${((x.s || {}).share || 0) === 0 ? "off" : ""}"><b>${esc(x.n)}</b>${testedPill(x.r.tested)}<span class="mstack-share">${x.s ? (x.s.share === 0 ? "held at 0" : (x.n === "core_turbo_30" || x.n === "binance_carry" || x.n === "unlock_hl" ? num(x.s.share, 2) + "x" : num(x.s.share, 2))) : DASH}</span><span class="small muted mstack-what">${esc((x.r.what || "").slice(0, 120))}</span></div>`).join("")}</div>`).join("");
+    const html = `<section class="panel mstack" style="margin-bottom:16px"><div class="panel-head"><h2>What real money will run</h2><span class="pill money-live">stack_combo</span></div>
+      <p class="small" style="margin:0 0 10px;color:#cbd2c3">The same book the testnet account runs now: <b>${C.n} strategies, ${C.fully_tested} proven</b>, combined into one book and netted coin by coin. Half of each share is fixed, half is set daily from each strategy's live record, so losers are cut and winners grow slowly. Real money holds the <b>smaller</b> of your approved share and today's share, so the allocator can lower real exposure but never raise it. Shares below are today's.</p>
+      <div class="mstack-grid">${rows}</div><p class="small muted" style="margin:10px 0 0">Builder markets (stocks, indices, commodities) trade for real only on mainnet; on the testnet those legs run as paper.</p></section>
+    <section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Hard shut-offs</h2><span class="hint">built in, tested, not changeable from the app</span></div>
+      ${table([{ h: "Protection", f: (r) => `<b>${r[0]}</b>` }, { h: "What it does", f: (r) => `<span class="small">${r[1]}</span>` }, { h: "", f: (r) => `<span class="pill ${r[2] ? "ok" : "warn"}">${r[2] ? "in place" : "proposed"}</span>` }], [
+        ["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
+        ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true],
+        ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
+        ["Leverage and size caps", "At most 2x gross leverage, 25% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused.", true],
+        ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true],
+        ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
+        ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
+        ["Offline protection", "If this PC is off or offline, the stops above cannot run. Stop orders resting on Hyperliquid itself would close positions anyway. Proposed: needs your approval before it is built.", false],
+      ])}</section>
+    <section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Security checklist</h2><span class="hint">your accounts: do these once</span></div>
+      <ul class="checklist small">
+        <li>Two-factor sign-in on the wallet or email that owns the Hyperliquid account.</li>
+        <li>Two-factor sign-in on your Tailscale account (it controls who reaches this app).</li>
+        <li>Trade with an API wallet only: it cannot withdraw. Never put the main wallet's key on this PC.</li>
+        <li>A Windows password on this PC, and BitLocker on its drive: the launcher file holds the trading key.</li>
+        <li>Keep the ntfy topic and team links private; remove a link the moment someone leaves.</li>
+        <li>Set Windows to never sleep while plugged in, and keep the PC on a UPS if power is unreliable.</li>
+      </ul></section>`;
+    const anchor = view.querySelector(".page-head"); if (anchor) anchor.insertAdjacentHTML("afterend", html);
+  }).catch(() => {});
+  view.insertAdjacentHTML("beforeend", `<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Scaling plan</h2><span class="pill warn">draft for your decision</span></div>
+    <p class="small muted" style="margin:0 0 10px">How real money would grow, step by step, only when the record earns it. Nothing here happens on its own: each step is your approval on this page. Edit or reject any of it.</p>
+    ${table([{ h: "Step", f: (r) => `<b>${r[0]}</b>` }, { h: "Capital", f: (r) => r[1] }, { h: "Move up when", f: (r) => `<span class="small">${r[2]}</span>` }], [
+      ["1 · First week", "$5,000 at half the testnet shares", "Day one. Each day, live fees and slippage are compared with the testnet's (Desk, Risk tab)."],
+      ["2 · Full pilot", "$5,000 at full shares", "After 7 days: no stop hit, live costs no more than 1.5 times the testnet's, every order accounted for."],
+      ["3 · Double", "$10,000", "After 8 weeks at full shares: net positive after fees and funding, worst drawdown under 6%, no stop hit."],
+      ["4 · Scale", "$25,000", "After the 12-week verdicts on the carry book and the main strategies: they pass, and step 3 held for 4 more weeks."],
+      ["Step back", "one step down", "Any stop hit, or two weeks below zero: shares drop a step until the record recovers."],
+    ])}</section>`);
   const save = $("#mn-save");
   if (save) save.onclick = () => control("mainnet.config", { value: { address: $("#mn-addr").value.trim(), agent_address: $("#mn-agent").value.trim(), cap_usd: Number($("#mn-cap").value) } });
 };
 
 /* ---- strategies: every strategy and arb, stack by stack */
 const TESTED = {
-  passed: ["fully tested, passed", "ok", "Passed its registered backtest and holdout gates: Sharpe 0.75 or more, still positive a bar late and at double cost, above random controls."],
-  promising: ["first read promising", "info", "Passed a short first read (11 days of real order book). Needs its forward record before it counts."],
-  weak: ["tested, weak", "warn", "Tested with a weak record (Sharpe under the bar). Kept small inside a stack on purpose."],
-  none: ["not tested alone", "muted", "A sizing or combination variant of tested books, scored forward to choose between them."],
-  failed: ["failed its test", "bad", "Failed its registered test. Runs forward on paper, or in stack_best on the owner's instruction."],
+  passed: ["proven", "ok", "Passed every test before going in: made money on past data, held up on data it was never tuned on, still made money with trading costs doubled, and beat random versions of itself."],
+  promising: ["promising", "info", "Looked good in a short first read (11 days of real order book). Needs a longer live record before it counts."],
+  weak: ["small edge", "warn", "Real but small results. Kept at a small size inside a stack on purpose."],
+  none: ["variant", "muted", "A bigger, smaller or regrouped version of proven strategies, scored side by side to choose between them."],
+  failed: ["didn't pass", "bad", "Missed the bar in testing. Runs on paper, or at a small share where the owner chose it; the dynamic allocator cuts it if it loses."],
 };
 function testedPill(t) { const k = TESTED[t] || [t, "muted"]; return `<span class="pill ${k[1]}" title="${esc(k[2] || "")}">${esc(k[0])}</span>`; }
 function fwdCell(f) {
@@ -975,7 +1030,7 @@ pages.strategies = async () => {
   const partRows = (names, shares) => table([
     { h: "Strategy", f: (n) => `<b>${esc(n)}</b><div class="small muted">${esc(R[n].kind)}</div>` },
     { h: "What it does", f: (n) => `<span class="small">${esc(R[n].what)}</span>` },
-    { h: "Tested", f: (n) => testedPill(R[n].tested) },
+    { h: "Test result", f: (n) => testedPill(R[n].tested) },
     { h: "Forward so far", f: (n) => fwdCell(R[n].forward) },
     ...(shares ? [{ h: "Share today", n: 1, f: (n) => shares[n] ? `<b>${num(shares[n].share, 2)}</b><div class="small muted" title="${esc(shares[n].why || "")}">${esc((shares[n].why || "").slice(0, 60))}</div>` : DASH }] : []),
     ...(shares ? [{ h: "Switch", f: (n) => switchCell(n) }] : []),
@@ -996,17 +1051,17 @@ pages.strategies = async () => {
       <div class="control-row"><div class="what"><b>ML allocator</b><span>${esc(((D.ml || {}).status) || "not run yet")}${(D.ml || {}).switch ? ` · ${esc(D.ml.switch)}` : ""}. In shadow until its own record earns it.</span></div></div></section>`;
   const stacks = s.stacks.map((st) => `<section class="panel" style="margin-bottom:16px">
       <div class="panel-head"><h2>${esc(st.name)} ${st.testnet ? '<span class="pill money-tn">on the testnet account</span>' : `<span class="pill money-paper">paper</span>`}</h2>
-        <span class="hint">${st.fully_tested} of ${st.n} parts fully tested${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since ${esc(st.started || "start")}` : ""}${isNum(st.last_24h) ? ` · ${pct(st.last_24h)} last 24 h` : ""}</span></div>
+        <span class="hint">${st.fully_tested} of ${st.n} strategies proven${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since ${esc(st.started || "start")}` : ""}${isNum(st.last_24h) ? ` · ${pct(st.last_24h)} last 24 h` : ""}</span></div>
       <p class="small" style="margin:0 0 10px;color:#cbd2c3">${esc(st.what)}</p>${partRows(st.parts, st.shares)}</section>`).join("");
-  const board = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Stacks side by side</h2><span class="hint">stacks started on different days, so compare the last 24 h column, not the totals</span></div>
+  const board = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Stacks side by side</h2><span class="hint">a stack is a bundle of strategies traded as one book · they started on different days, so compare the last 24 h, not the totals</span></div>
       ${table([{ h: "Stack", f: (st) => `<b>${esc(st.name)}</b> ${st.testnet ? '<span class="pill money-tn">testnet</span>' : ""}`, sort: (st) => st.name },
                { h: "Started", f: (st) => esc(st.started || "–"), sort: (st) => st.started || "" },
                { h: "Since start", n: 1, f: (st) => (isNum(st.return) ? pct(st.return) : DASH), sort: (st) => st.return ?? -9 },
                { h: "Last 24 h", n: 1, f: (st) => (isNum(st.last_24h) ? pct(st.last_24h) : DASH), sort: (st) => st.last_24h ?? -9 },
-               { h: "Fully tested parts", n: 1, f: (st) => `${st.fully_tested} of ${st.n}` }], s.stacks.filter((st) => !["fund", "crypto_book"].includes(st.name)))}</section>`;
+               { h: "Proven strategies", n: 1, f: (st) => `${st.fully_tested} of ${st.n}` }], s.stacks.filter((st) => !["fund", "crypto_book"].includes(st.name)))}</section>`;
   const top = Object.values(R).filter((r) => r.forward && isNum(r.forward.return) && r.where !== "retired").sort((a, b) => b.forward.return - a.forward.return).slice(0, 15);
   const leaders = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Best forward records so far</h2><span class="hint">8 to 21 days each: a ranking to watch, not a verdict</span></div>
-      ${table([{ h: "Strategy", f: (r) => `<b>${esc(r.name)}</b><div class="small muted">${esc(r.kind)}</div>` }, { h: "Forward", f: (r) => fwdCell(r.forward) }, { h: "Tested", f: (r) => testedPill(r.tested) },
+      ${table([{ h: "Strategy", f: (r) => `<b>${esc(r.name)}</b><div class="small muted">${esc(r.kind)}</div>` }, { h: "Forward", f: (r) => fwdCell(r.forward) }, { h: "Test result", f: (r) => testedPill(r.tested) },
                { h: "In the testnet stack", f: (r) => ((r.stacks || []).includes(s.testnet_runner) ? `<span class="pill ok">yes</span>${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ""}` : `<span class="small muted">${esc(LEAD_WHY[r.name] || (r.kind === "Combined" ? "a combined variant: its parts are in the stack at other sizes" : "paper only"))}</span>`) }], top)}</section>`;
   const K = s.desk || {}, cells = (K.cells || []).filter((c) => isNum(c.t)).slice(0, 10);
   const deskPanel = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Research desk: the newest signals</h2><span class="hint">forward only, no orders · first formal look at 28 days</span></div>
@@ -1018,7 +1073,7 @@ pages.strategies = async () => {
                { h: "Against the bar", f: (c) => (isNum(c.bar) ? (c.t >= c.bar ? '<span class="pill ok">above, look at 28 days</span>' : '<span class="pill muted">below</span>') : '<span class="pill muted">timing only</span>') }], cells, { empty: "No signals scored yet." })}
       <p class="small muted" style="margin:10px 0 0">${K.orb ? `xyz opening range: ${K.orb.days} day scored, longs ${num(K.orb.long_bp, 0)} bp over ${K.orb.long_trades} trades, shorts ${num(K.orb.short_bp, 0)} bp over ${K.orb.short_trades}. ` : ""}${K.kronos ? `Kronos price model: on since ${esc(K.kronos.since)}, ${K.kronos.days} days of forecasts, scored in the forward desk as k4 and k24.` : ""}</p></section>`;
   view.innerHTML = head("Strategies", `Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.`) +
-    board + leaders + dynPanel + `<section class="panel" style="margin-bottom:16px"><h2>How to read "Tested"</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
+    board + leaders + dynPanel + `<section class="panel" style="margin-bottom:16px"><h2>What the labels mean</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
     stacks +
     deskPanel + `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Scored on paper, in no stack</h2><span class="hint">${s.forward_only.length} books: no orders, scored daily so their record builds before any of them is given money.</span></div>${partRows(s.forward_only)}</section>` +
     `<details class="panel"><summary><b>Retired: tested and dropped (${s.retired.length})</b></summary>${partRows(s.retired)}</details>`;
@@ -1208,9 +1263,21 @@ pages.phones = async () => {
   const team = (P.viewers || []).map((v) => linkCard(v.name, v.url, v.qr, act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")) || `<div class="link-card"><div class="link-body"><b>${esc(v.name)}</b><div class="small muted">Link ready; it shows here when phone access is on.</div>${act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")}</div></div>`).join("");
   const s4 = `<p class="small">Each person gets their own link: every page, no controls. Remove one and it stops working at once.</p>
       <div class="actions" style="margin:6px 0 14px"><input id="ph-name" placeholder="Name, e.g. Dan" maxlength="40" autocomplete="off"><button id="ph-add">Make view-only link</button></div>${team || '<p class="small muted">No team links yet.</p>'}`;
-  view.innerHTML = head("Phones", "Open APEX on your phone and your team's phones, with an icon on the home screen. Four steps, once. The app never goes on the open internet.") +
+  const AL = P.alerts || {};
+  const alertsHtml = `<section class="panel phone-step ${AL.url ? "done" : ""}"><div class="panel-head"><h2><span class="step-n">${AL.url ? "✓" : "!"}</span>Phone alerts</h2></div>
+      ${AL.url ? `<p class="small">Alerts go to every phone subscribed to your private topic: risk stops, failed orders, strategies ready, admitted or cut, and the morning summary.</p>
+        <div class="link-card">${AL.qr ? `<div class="qr">${AL.qr}</div>` : ""}<div class="link-body"><b>Topic: <span class="mono">${esc(AL.topic || "")}</span></b>
+          <ol class="small"><li>Install the free <b>ntfy</b> app (App Store / Google Play).</li><li>Tap <b>+</b>, type the topic above exactly (or scan the code), Subscribe.</li><li>Press <b>Send test</b> below.</li></ol>
+          <div class="actions">${act("alerts", { value: "test" }, "Send test")} <button class="ghost small" data-copy="${esc(AL.topic || "")}" data-copy-what="Topic">Copy topic</button></div>
+          <div class="small muted">Keep the topic private: anyone with it can read the alerts. Give it to your team so they get them too.</div></div></div>
+        <div class="control-row"><div class="what"><b>Morning summary</b><span>Every day at 08:00 Bali${AL.last_daily ? ` · last sent ${esc(AL.last_daily)}` : ""}.</span></div>${AL.daily ? act("alerts", { value: "daily_off" }, "Turn off", "ghost") : act("alerts", { value: "daily_on" }, "Turn on", "ghost")}</div>`
+      : `<p>Phone alerts are not set up, so warnings only reach this PC's screen. With real money you want them on your phone.</p>${act("alerts", { value: "setup" }, "Set up phone alerts")}`}
+      <div class="control-row"><div class="what"><b>Offline watchdog</b><span>This PC cannot tell you it has switched off. A free check at <b>healthchecks.io</b> can: make a check (period 1 hour, grace 1 hour), point its alerts at your phone, paste its ping address here.${AL.heartbeat_url ? ' <span class="pill ok">on</span>' : ""}</span></div>
+        <div class="actions"><input id="hb-url" placeholder="https://hc-ping.com/…" value="${esc(AL.heartbeat_url || "")}" autocomplete="off"><button class="ghost" id="hb-save">Save</button></div></div></section>`;
+  view.innerHTML = head("Phones & alerts", "Open APEX on your phone and your team's phones, and get alerts there. Set up once. The app never goes on the open internet.") + alertsHtml +
     step(1, "Tailscale on this PC", T.installed && T.state === "Running", s1) + step(2, "Phone access", P.on, s2) + step(3, "Your phone", !!P.owner, s3) + step(4, "Team phones, view only", (P.viewers || []).length > 0, s4) +
     `<section class="panel"><h2>On each phone</h2><ol class="small"><li>Install the <b>Tailscale</b> app and sign in. Your own phone: your account. A team member: invite them from the Tailscale admin page (Users, Invite), or share this PC with them (Machines, this PC, Share).</li><li>Open the link you sent them. The first time, it signs that phone in to APEX.</li><li>Add it to the home screen. iPhone: Safari, Share, <b>Add to Home Screen</b>. Android: Chrome, menu, <b>Add to Home screen</b> or <b>Install app</b>.</li></ol><p class="small muted">${P.qr ? "" : "QR codes appear once the segno package is installed (Services, Install QR support). Links can be copied meanwhile."}</p></section>`;
+  const hb = $("#hb-save"); if (hb) hb.onclick = () => control("alerts", { value: "heartbeat", target: $("#hb-url").value.trim() });
   const add = $("#ph-add");
   if (add) add.onclick = () => { const n = $("#ph-name").value.trim(); if (!n) return toast("Name needed", "Type the team member's name first.", true); control("phone", { value: "add", target: n }); };
 };
@@ -1296,7 +1363,7 @@ pages.desk = async (arg, local) => {
       </div>
     </section>
     ${real ? "" : `<div class="hint-line">Real money: ${D.mainnet && D.mainnet.ok ? (D.mainnet_armed ? "armed" : "connected, not armed") : "not connected yet"}. The figures above switch to the mainnet account the moment it is armed.</div>`}`;
-  const tabs = [["live", "Live"], ["positions", "Positions"], ["books", "Paper books"], ["strategies", "Strategies"]];
+  const tabs = [["live", "Live"], ["positions", "Positions"], ["risk", "Risk"], ["books", "Books"], ["strategies", "Strategies"]];
   const tabBar = `<div class="desk-tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" aria-selected="${S.tab === k}" data-dtab="${k}" class="${S.tab === k ? "on" : ""}">${l}</button>`).join("")}</div>`;
   let body = "";
   if (S.tab === "live") {
@@ -1305,7 +1372,7 @@ pages.desk = async (arg, local) => {
       <div class="feed">${feed.map((f) => { const id = f.t + f.coin + f.qty, fresh = !DESK_FIRST && !DESK_SEEN.has(id);
         return `<div class="feed-row ${fresh ? "flash" : ""}"><span class="ft">${zt(f.t)}</span><b class="fc">${esc(f.coin)}</b>${dirPill(f.dir, f.side)}<span class="fq">${money(f.usd, 0)} <i>@ ${fpx(f.px)}</i></span><span class="fp">${f.pnl !== null && f.pnl !== undefined ? signed$(f.pnl) : '<span class="faint">open</span>'}</span></div>`; }).join("") || '<div class="empty">No fills on the account yet.</div>'}</div>${moreBtn("feed", feed.length, feedAll.length)}</section>`;
     DESK_SEEN = new Set(feedAll.slice(0, 40).map((f) => f.t + f.coin + f.qty));
-    body = `<div class="desk-grid"><section class="hud panel desk-chart"><div class="panel-head"><h2>P&L, ${esc(WIN_LABEL[S.win].toLowerCase())}</h2><div class="seg">${[["pnl", "P&L"], ["value", "Account value"]].map(([v, l]) => `<button data-cmode="${v}" class="${(S.cmode || "pnl") === v ? "on" : ""}">${l}</button>`).join("")}</div></div><div id="desk-curve"></div><div class="small muted">From Hyperliquid's own account history. Hover for values.</div></section>${feedHtml}</div>`;
+    body = `<div class="desk-grid"><section class="hud panel desk-chart"><div class="panel-head"><h2>P&L, ${esc(WIN_LABEL[S.win].toLowerCase())}</h2><div class="seg">${[["pnl", "P&L"], ["value", "Value"], ["bench", "vs BTC"]].map(([v, l]) => `<button data-cmode="${v}" class="${(S.cmode || "pnl") === v ? "on" : ""}">${l}</button>`).join("")}</div></div><div id="desk-curve"></div><div class="small muted">From Hyperliquid's own account history${(D.benchmark || {}).hlp_apr != null ? ` · Hyperliquid's own HLP vault is earning ${(D.benchmark.hlp_apr * 100).toFixed(1)}% a year right now, the passive alternative` : ""}. Hover for values.</div></section>${feedHtml}</div>`;
   } else if (S.tab === "positions") {
     const iso = (W.since || "");
     const cl = (A.closed || []).filter((c) => (S.win === "all" || (c.closed || "") >= iso) && (S.outcome === "all" || (S.outcome === "win" ? c.pnl > 0 : c.pnl < 0)) && (!S.q || String(c.coin).toLowerCase().includes(S.q.toLowerCase())));
@@ -1318,7 +1385,25 @@ pages.desk = async (arg, local) => {
         <div class="filters"><div class="seg">${[["all", "All"], ["win", "Wins"], ["loss", "Losses"]].map(([v, l]) => `<button data-outcome="${v}" class="${S.outcome === v ? "on" : ""}">${l}</button>`).join("")}</div>
           <div class="seg">${[["new", "Newest"], ["best", "Best"], ["worst", "Worst"]].map(([v, l]) => `<button data-sortc="${v}" class="${S.sortClosed === v ? "on" : ""}">${l}</button>`).join("")}</div>
           <input id="dk-q" placeholder="Coin" value="${esc(S.q)}" autocomplete="off" inputmode="search"></div>
-        <div class="closed-sum">${sum}</div>${closedTable(sorted.slice(0, nC))}${moreBtn("closed", Math.min(nC, sorted.length), sorted.length)}</section>`;
+        <div class="closed-sum">${sum}</div>${closedTable(sorted.slice(0, nC))}${moreBtn("closed", Math.min(nC, sorted.length), sorted.length)}</section>
+      <section class="hud panel"><div class="panel-head"><h2>Download for accounting</h2><span class="hint">${esc(A.book || "")} · every record since the account began · CSV for Excel</span></div>
+        <div class="actions">${["closed", "fills", "funding"].map((k) => `<a class="button ghost" href="/export/${k}.csv?account=${real ? "mainnet" : "testnet"}" download>${{ closed: "Closed positions", fills: "Every fill", funding: "Funding payments" }[k]}</a>`).join("")}</div></section>`;
+  } else if (S.tab === "risk") {
+    const R = D.risk || {}, X = A.execution || {}, SL = D.slippage || {};
+    const meter = (v, max, label, sub) => { const f = isNum(v) && max ? Math.min(1, Math.max(0, v / max)) : 0, tone = f < 0.5 ? "ok" : f < 0.8 ? "warn" : "bad";
+      return `<div class="meter-card"><div class="mc-top"><span>${label}</span><b>${isNum(v) ? (v * 100).toFixed(2) + "%" : DASH}</b></div><div class="meter ${tone}"><span style="width:${(f * 100).toFixed(1)}%"></span></div><i>${sub}</i></div>`; };
+    const lev = R.leverage, levTone = !isNum(lev) || !real ? "" : lev < 1.5 ? "up" : lev < 2 ? "" : "down";
+    body = `<section class="hud panel"><div class="panel-head"><h2>Distance to the stops</h2><span class="hint">${esc(R.limits_note || "")}</span></div>
+        <div class="meters">${meter(R.drawdown, R.max_dd, "Drawdown from peak", `the stop closes everything at ${isNum(R.max_dd) ? (R.max_dd * 100).toFixed(0) : "10"}%`)}${meter(isNum(R.day) ? Math.max(0, -R.day) : null, R.max_day, "Today's loss", `the stop closes everything at a ${isNum(R.max_day) ? (R.max_day * 100).toFixed(0) : "3"}% day${isNum(R.day) && R.day > 0 ? " · today is up " + (R.day * 100).toFixed(2) + "%" : ""}`)}</div></section>
+      <section class="hud panel"><div class="panel-head"><h2>Exposure</h2><span class="hint">${num(R.positions || 0, 0)} perp positions</span></div>
+        <div class="hero-row risk-row"><div><span>Leverage</span><b class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</b><i>gross ÷ equity · ${!real && R.gear ? `the testnet copy runs at ${num(R.gear, 0)}x the paper book so its orders clear the $10 minimum; real money is capped at 2x` : "the cap is 2x"}</i></div><div><span>Gross</span><b>${money(R.gross, 0)}</b></div><div><span>Net</span><b>${signed$(R.net, 0)}</b><i>long ${money(R.longs, 0)} · short ${money(R.shorts, 0)}</i></div><div><span>Margin used</span><b>${money(R.margin_used, 0)}</b></div></div>
+        <h3 style="margin:16px 0 8px">Largest positions</h3><div class="conc">${(R.top || []).map((p) => `<div class="conc-row"><b>${esc(p.coin)}</b> <span class="dir open ${p.side}">${p.side}</span><span class="conc-bar"><span class="${p.side}" style="width:${((p.share || 0) * 100).toFixed(1)}%"></span></span><span class="conc-v">${money(p.value, 0)} <i>${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</i></span></div>`).join("") || '<div class="empty">No open positions.</div>'}</div>
+        <p class="small muted" style="margin:8px 0 0">The real-money cap is 25% of equity in one coin.</p></section>
+      <section class="hud panel"><div class="panel-head"><h2>Nearest liquidation</h2><span class="hint">how far the price must move against a position before the exchange closes it</span></div>
+        ${table([{ h: "Position", f: (r) => `<b>${esc(r.coin)}</b> <span class="dir open ${r.side}">${r.side}</span>` }, { h: "Mark", n: 1, f: (r) => fpx(r.mark) }, { h: "Liquidation", n: 1, f: (r) => fpx(r.liq) }, { h: "Distance", n: 1, f: (r) => `<b class="${r.dist < 0.15 ? "down" : r.dist < 0.3 ? "" : "up"}">${(r.dist * 100).toFixed(1)}%</b>` }], R.liquidation || [], { empty: "No liquidation prices: positions are well covered or the account is flat." })}</section>
+      <section class="hud panel"><div class="panel-head"><h2>Execution costs</h2><span class="hint">${esc(WIN_LABEL.track || "since tracking began")} · what trading actually costs</span></div>
+        <div class="hero-row risk-row"><div><span>Fees</span><b>${isNum(X.fee_bp) ? X.fee_bp.toFixed(2) + " bp" : DASH}</b><i>of traded value</i></div><div><span>Slippage vs mid</span><b>${isNum(SL.mean_bp) ? SL.mean_bp.toFixed(2) + " bp" : DASH}</b><i>${SL.n ? `average of ${SL.n} orders` : real ? "measured on mainnet from its first week" : "not recorded yet"}</i></div><div><span>Took liquidity</span><b>${isNum(X.taker_share) ? Math.round(X.taker_share * 100) + "%" : DASH}</b><i>of fills paid the taker fee</i></div><div><span>Traded</span><b>${money(X.notional, 0)}</b><i>${num(X.fills || 0, 0)} fills · avg ${money(X.avg_fill_usd, 0)}</i></div></div>
+        <p class="small muted" style="margin:10px 0 0">On mainnet the first week is compared with these testnet numbers: if real costs run well above them, shares stay small until they come down.</p></section>`;
   } else if (S.tab === "books") {
     const P = D.paper || {};
     const key = S.rankBy === "win" ? (b) => (b.stats || {}).win_rate ?? -1 : (b) => ((b.stats || {}).realized || 0) + (b.upnl || 0);
@@ -1345,12 +1430,23 @@ pages.desk = async (arg, local) => {
   }
   view.innerHTML = `<div class="desk">${head("Trading desk", real ? "The real-money account, straight from Hyperliquid mainnet." : "The live testnet account, straight from Hyperliquid. Real money appears here once mainnet is armed.")}${hero}${tabBar}${body}</div>`;
   if (S.tab === "live") {
-    const H = A.history || {}, mode = S.cmode || "pnl";
+    const H = A.history || {}, mode0 = S.cmode || "pnl", mode = mode0 === "bench" ? "value" : mode0;
     const base = { track: "week", "1d": "day", "7d": "week", all: "allTime" }[S.win];
     const src = real ? base : "perp" + base.charAt(0).toUpperCase() + base.slice(1);   // testnet: perp only, its spot wallet is faucet tokens
     let pts = ((H[src] || {})[mode] || []).slice();
+    const vals = (H[src] || {}).value || [];
+    const live0 = vals.findIndex((p) => p[1] > 1);                     // the exchange pads its history with zeros from before the account existed
+    if (live0 > 0) { const t0 = vals[live0][0]; pts = pts.filter((p) => p[0] >= t0); }
     if (S.win === "track" && A.track_since && pts.length) { const cut = Date.parse(A.track_since); pts = pts.filter((p) => p[0] >= cut); }
     if (mode === "pnl" && pts.length) { const b0 = pts[0][1]; pts = pts.map((p) => [p[0], p[1] - b0]); }   // P&L from the start of the period
+    if (mode0 === "bench") {
+      const B = D.benchmark || {}, t0 = pts.length ? pts[0][0] : 0;
+      const acc = pts.length > 1 ? pts.map((p) => [p[0], p[1] / pts[0][1] - 1]) : [];
+      let btc = (B.btc || []).filter((p) => p[0] >= t0);
+      btc = btc.length > 1 ? btc.map((p) => [p[0], p[1] / btc[0][1] - 1]) : [];
+      lineChart($("#desk-curve"), [...(acc.length ? [{ name: real ? "Account" : "Testnet account", points: acc, color: ACID }] : []), ...(btc.length ? [{ name: "BTC", points: btc, color: "#f7a531" }] : [])],
+        { height: 240, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet." });
+    } else
     lineChart($("#desk-curve"), pts.length > 1 ? [{ name: mode === "pnl" ? "P&L" : "Account value", points: pts, color: ACID }] : [], { height: 240, area: true, fmt: (v) => money(v, Math.abs(v) < 100 ? 2 : 0), empty: "No history for this period yet." });
     view.querySelectorAll("[data-cmode]").forEach((b) => (b.onclick = () => { S.cmode = b.dataset.cmode; pages.desk(undefined, true); }));
   }
@@ -1366,6 +1462,198 @@ pages.desk = async (arg, local) => {
   view.querySelectorAll("[data-strat]").forEach((b) => (b.onclick = () => { S.stratBy = b.dataset.strat; again(); }));
   view.querySelectorAll("[data-book]").forEach((b) => (b.onclick = () => { S.book = S.book === b.dataset.book ? "all" : b.dataset.book; S.more.bclosed = 1; again().then(() => { const c = $("#desk-closed"); if (c && S.book !== "all") c.scrollIntoView({ behavior: "smooth", block: "start" }); }); }));
   const q = $("#dk-q"); if (q) { let tq; q.oninput = () => { clearTimeout(tq); tq = setTimeout(() => { S.q = q.value.trim(); again().then(() => { const n = $("#dk-q"); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }); }, 300); }; }
+};
+
+/* ------------------------------------------------------------------------------------------ portfolio: accounts and the builder (HL_EDGE 86) */
+UI.pf = UI.pf || { picks: null, method: "erc", capital: 5000, cap: 0.4, showVariants: false };
+let PF = null;
+const pfMean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+const pfStd = (a) => { const m = pfMean(a); return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / Math.max(1, a.length - 1)); };
+function pfCorr(a, b) { const ma = pfMean(a), mb = pfMean(b); let n = 0, da = 0, db = 0; for (let i = 0; i < a.length; i++) { n += (a[i] - ma) * (b[i] - mb); da += (a[i] - ma) ** 2; db += (b[i] - mb) ** 2; } return da && db ? n / Math.sqrt(da * db) : 0; }
+function pfAlign(names) {
+  // a day counts when at least 60 % of the picks have a record; a pick with no record that day counts as flat (not yet running)
+  const R = PF.returns, has = (n, i) => R.series[n] && R.series[n][i] !== null && R.series[n][i] !== undefined;
+  const need = Math.max(1, Math.ceil(names.length * 0.6)), idx = R.dates.map((_, i) => i).filter((i) => names.filter((n) => has(n, i)).length >= need);
+  const full = idx.filter((i) => names.every((n) => has(n, i))).length;
+  return { dates: idx.map((i) => R.dates[i]), full, cols: Object.fromEntries(names.map((n) => [n, idx.map((i) => (has(n, i) ? R.series[n][i] : 0))])) };
+}
+function pfStats(r) {
+  if (r.length < 2) return { days: r.length };
+  let eq = 1, pk = 1, dd = 0; for (const x of r) { eq *= 1 + x; pk = Math.max(pk, eq); dd = Math.max(dd, 1 - eq / pk); }
+  const m = pfMean(r), sd = pfStd(r);
+  return { days: r.length, total: eq - 1, ann: m * 365, vol: sd * Math.sqrt(365), sharpe: sd ? (m / sd) * Math.sqrt(365) : null, maxdd: dd, up: r.filter((x) => x > 0).length / r.length };
+}
+/* Short records lie: correlations are pulled towards their average and returns towards zero, harder the fewer days there are. */
+function pfModel(names, cols) {
+  const T = cols[names[0]].length, n = names.length, sd = names.map((k) => pfStd(cols[k]) || 1e-6);
+  const C = names.map((a) => names.map((b) => (a === b ? 1 : pfCorr(cols[a], cols[b]))));
+  let avg = 0, c = 0; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { avg += C[i][j]; c++; } avg = c ? avg / c : 0;
+  const delta = Math.min(0.9, Math.max(0.3, 1 - T / 60));
+  const S = names.map((_, i) => names.map((_, j) => (i === j ? sd[i] ** 2 : ((1 - delta) * C[i][j] + delta * avg) * sd[i] * sd[j])));
+  const mu = names.map((k) => pfMean(cols[k]) * (T / (T + 90)));
+  return { S, mu, sd, delta, avgCorr: avg, T };
+}
+const mv = (S, w) => S.map((row) => row.reduce((x, s, j) => x + s * w[j], 0));
+const dot = (a, b) => a.reduce((x, v, i) => x + v * b[i], 0);
+function project(w, cap) {                                    // long only, sums to one, nothing above the cap
+  let v = w.map((x) => Math.max(0, x)); if (v.every((x) => x === 0)) v = w.map(() => 1);
+  for (let k = 0; k < 50; k++) { const s = v.reduce((a, b) => a + b, 0); v = v.map((x) => x / s); const over = v.filter((x) => x > cap + 1e-12).length; if (!over) break;
+    const free = v.map((x) => x < cap - 1e-12), excess = v.reduce((a, x) => a + Math.max(0, x - cap), 0), fs = v.reduce((a, x, i) => a + (free[i] ? x : 0), 0);
+    v = v.map((x, i) => (x > cap ? cap : free[i] && fs > 0 ? x + (excess * x) / fs : x)); }
+  const s = v.reduce((a, b) => a + b, 0); return v.map((x) => x / s);
+}
+function pfWeights(names, cols, method, cap) {
+  const n = names.length, md = pfModel(names, cols), { S, mu, sd } = md;
+  cap = n * cap < 1 ? 1 / n : cap;
+  let w = names.map(() => 1 / n);
+  if (method === "eq") return { w: project(w, cap), md };
+  if (method === "iv") return { w: project(sd.map((s) => 1 / s), cap), md };
+  if (method === "erc") {                                    // each strategy contributes the same share of the mix's risk
+    w = project(sd.map((s) => 1 / s), cap);
+    for (let k = 0; k < 300; k++) { const Sw = mv(S, w), vp = dot(w, Sw); w = project(w.map((x, i) => x * Math.sqrt((vp / n) / Math.max(1e-18, x * Sw[i]))), cap); }
+    return { w, md };
+  }
+  if (method === "minvar") {
+    const scale = 1 / Math.max(...S.map((r, i) => r[i]));
+    for (let k = 0; k < 600; k++) { const g = mv(S, w); w = project(w.map((x, i) => x - 0.5 * scale * g[i]), cap); }
+    return { w, md };
+  }
+  if (method === "sharpe") {                                 // best return per unit of risk, on shrunk returns
+    if (mu.every((m) => m <= 0)) return { w: project(sd.map((s) => 1 / s), cap), md, note: "no pick has a positive shrunk return: risk-balanced instead" };
+    for (let k = 0; k < 800; k++) { const Sw = mv(S, w), vp = dot(w, Sw), sp = Math.sqrt(vp), r = dot(w, mu);
+      const g = mu.map((m, i) => m / sp - (r * Sw[i]) / (vp * sp)); const step = 0.02 * sp / (Math.max(...g.map(Math.abs)) || 1); w = project(w.map((x, i) => x + step * g[i]), cap); }
+    return { w, md };
+  }
+  return { w: project(w, cap), md };
+}
+function pfSuggest() {
+  const R = PF.returns, M = R.meta || {};
+  const base = Object.keys(R.series).filter((n) => !(M[n] || {}).variant && R.series[n].filter((v) => v !== null).length >= 5);
+  const sh = (n) => { const r = R.series[n].filter((v) => v !== null); const s = pfStd(r); return s ? (pfMean(r) / s) * (r.length / (r.length + 30)) : -9; };
+  const ranked = base.sort((a, b) => sh(b) - sh(a)), picks = [];
+  for (const n of ranked) { if (picks.length >= 6) break; if (sh(n) <= 0) break; const al = pfAlign([...picks, n]); if (al.dates.length < 4) continue; if (picks.every((p) => Math.abs(pfCorr(al.cols[p], al.cols[n])) < 0.7)) picks.push(n); }
+  return picks;
+}
+function pfLivePreset() {
+  const L = PF.live_stack || {}, R = PF.returns.series, out = {};
+  Object.entries(L).forEach(([k, v]) => { if (R[k] && v > 0) out[k] = v; });
+  return out;
+}
+function rng(seed) { return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function pfMonteCarlo(r, days = 365, paths = 1000) {        // the record replayed in random order, many times: a range, not a forecast
+  const rand = rng(12345), finals = [], dds = [], band = Array.from({ length: Math.floor(days / 7) + 1 }, () => []);
+  for (let p = 0; p < paths; p++) { let eq = 1, pk = 1, dd = 0; band[0].push(0);
+    for (let d = 1; d <= days; d++) { eq *= 1 + r[Math.floor(rand() * r.length)]; pk = Math.max(pk, eq); dd = Math.max(dd, 1 - eq / pk); if (d % 7 === 0) band[d / 7].push(eq - 1); }
+    finals.push(eq - 1); dds.push(dd); }
+  const q = (a, x) => { const s = [...a].sort((u, v) => u - v); return s[Math.min(s.length - 1, Math.floor(x * s.length))]; };
+  return { p5: q(finals, 0.05), p50: q(finals, 0.5), p95: q(finals, 0.95), dd50: q(dds, 0.5), dd95: q(dds, 0.95), stop: dds.filter((x) => x >= 0.1).length / paths, loss: finals.filter((x) => x < 0).length / paths,
+    fan: band.map((b, i) => ({ t: i * 7, p5: q(b, 0.05), p50: q(b, 0.5), p95: q(b, 0.95) })) };
+}
+function heatmap(names, cols) {
+  const n = names.length, cell = Math.max(22, Math.min(44, Math.floor(420 / Math.max(1, n)))), lab = 128, W = lab + n * cell + 8, H = n * cell + 96;
+  const col = (c) => (c >= 0 ? `rgba(214,251,62,${(0.12 + 0.75 * c).toFixed(2)})` : `rgba(255,107,107,${(0.12 + 0.75 * -c).toFixed(2)})`);
+  let g = "";
+  names.forEach((a, i) => names.forEach((b, j) => { const c = i === j ? 1 : pfCorr(cols[a], cols[b]);
+    g += `<rect x="${lab + j * cell}" y="${i * cell}" width="${cell - 2}" height="${cell - 2}" rx="4" fill="${col(c)}"><title>${esc(a)} × ${esc(b)}: ${c.toFixed(2)}</title></rect>${cell >= 30 ? `<text x="${lab + j * cell + cell / 2 - 1}" y="${i * cell + cell / 2 + 3}" text-anchor="middle" class="hm-v">${c.toFixed(1)}</text>` : ""}`; }));
+  names.forEach((a, i) => { g += `<text x="${lab - 8}" y="${i * cell + cell / 2 + 4}" text-anchor="end" class="hm-l">${esc(a.length > 18 ? a.slice(0, 17) + "…" : a)}</text>`; });
+  names.forEach((a, j) => { g += `<text transform="translate(${lab + j * cell + cell / 2},${n * cell + 8}) rotate(50)" class="hm-l">${esc(a.length > 14 ? a.slice(0, 13) + "…" : a)}</text>`; });
+  return `<svg class="heatmap" viewBox="0 0 ${W} ${H}" role="img" aria-label="Correlation between the picked strategies">${g}</svg>`;
+}
+function scatter(points, mix) {                               // risk against return: up and to the left is better
+  const all = [...points, mix].filter((p) => isNum(p.x) && isNum(p.y)); if (all.length < 2) return "";
+  const W = 640, H = 300, L = 54, B = 34, xs = all.map((p) => p.x), ys = all.map((p) => p.y);
+  const x0 = 0, x1 = Math.max(...xs) * 1.12 || 1, y0 = Math.min(0, ...ys) * 1.15, y1 = Math.max(0, ...ys) * 1.15 || 1;
+  const X = (v) => L + ((v - x0) / (x1 - x0)) * (W - L - 16), Y = (v) => 12 + (1 - (v - y0) / (y1 - y0)) * (H - B - 12);
+  let g = `<line x1="${L}" x2="${W - 16}" y1="${Y(0)}" y2="${Y(0)}" class="sc-zero"/>`;
+  for (const t of niceTicks(y0, y1, 4)) g += `<text x="${L - 6}" y="${Y(t) + 4}" text-anchor="end" class="sc-t">${(t * 100).toFixed(0)}%</text>`;
+  for (const t of niceTicks(x0, x1, 4)) g += `<text x="${X(t)}" y="${H - 12}" text-anchor="middle" class="sc-t">${(t * 100).toFixed(0)}%</text>`;
+  points.forEach((p) => { if (isNum(p.x) && isNum(p.y)) g += `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="${4 + 10 * (p.w || 0)}" class="sc-dot"><title>${esc(p.name)}: ${(p.y * 100).toFixed(1)}% a year at ${(p.x * 100).toFixed(1)}% volatility, ${Math.round((p.w || 0) * 100)}% of the mix</title></circle><text x="${X(p.x) + 8}" y="${Y(p.y) - 6}" class="sc-l">${esc(p.name.length > 16 ? p.name.slice(0, 15) + "…" : p.name)}</text>`; });
+  if (isNum(mix.x) && isNum(mix.y)) g += `<circle cx="${X(mix.x)}" cy="${Y(mix.y)}" r="9" class="sc-mix"><title>Your mix</title></circle><text x="${X(mix.x) + 12}" y="${Y(mix.y) + 4}" class="sc-ml">Your mix</text>`;
+  return `<svg class="scatter" viewBox="0 0 ${W} ${H}" role="img" aria-label="Risk against return for each pick and the mix">${g}<text x="${W - 16}" y="${H - 1}" text-anchor="end" class="sc-ax">volatility a year →</text><text x="4" y="10" class="sc-ax">return a year ↑</text></svg>`;
+}
+pages.portfolio = async (arg, local) => {
+  if (!local || !PF) PF = await api("/api/portfolio");
+  const S = UI.pf, R = PF.returns || { dates: [], series: {}, meta: {} }, M = R.meta || {};
+  if (!S.picks) { const lp = pfLivePreset(); S.picks = Object.keys(lp).length >= 2 ? Object.keys(lp) : pfSuggest(); S.preset = Object.keys(lp).length >= 2 ? "live" : "suggest"; }
+  S.picks = S.picks.filter((n) => R.series[n]);
+  const acc = PF.accounts || [], vsum = (v) => acc.filter((a) => a.venue === v && isNum(a.equity)).reduce((x, a) => x + a.equity, 0);
+  const accCards = acc.map((a) => `<div class="acc-card ${a.venue}">
+      <div class="acc-top"><span class="pill ${a.venue === "mainnet" ? "money-live" : "money-tn"}">${a.venue === "mainnet" ? "REAL MONEY" : "TESTNET"}</span><span class="pill ${a.status === "live" || a.status === "armed" ? "ok" : "muted"}">${esc(a.status)}</span></div>
+      <b class="acc-name">${esc(a.name)}</b><div class="small muted">runs ${esc(a.stack || "no stack")}${a.cap_usd ? ` · cap ${money(a.cap_usd, 0)}` : ""}${a.address_short ? ` · ${esc(a.address_short)}` : ""}</div>
+      ${a.ok ? `<div class="acc-eq">${money(a.equity)}</div><div class="acc-row"><span>Net ${esc(trackLabel(a.since).toLowerCase())}</span>${signed$(a.net)}</div><div class="acc-row"><span>Win rate</span><b>${isNum(a.win_rate) ? Math.round(a.win_rate * 100) + "% of " + a.closed : DASH}</b></div><div class="acc-row"><span>Open</span><b>${num(a.open || 0, 0)} · ${signed$(a.upnl)}</b></div>${a.history && a.history.length > 1 ? spark(a.history.filter((p) => p[1] > 1)) : ""}`
+        : `<div class="small muted" style="margin-top:10px">${esc(a.error || (a.address_short ? "not readable yet" : "no address yet: enter it on Go live"))}</div>`}
+      <div class="small faint" style="margin-top:8px">${esc(a.note || "")}</div>
+      ${!a.fixed && !VIEWER ? act("portfolio", { value: "remove_account", target: a.id }, "Remove", "ghost small") : ""}</div>`).join("");
+  const addForm = VIEWER ? "" : `<details class="acc-add"><summary>Add an account to watch</summary><div class="acc-form">
+      <input id="pa-name" placeholder="Name, e.g. Carry account" maxlength="40"><select id="pa-venue"><option value="mainnet">Mainnet (real money)</option><option value="testnet">Testnet</option></select>
+      <input id="pa-addr" placeholder="0x… account address" autocomplete="off"><select id="pa-stack">${(PF.stacks || []).map((s) => `<option>${esc(s)}</option>`).join("")}</select>
+      <input id="pa-cap" type="number" min="0" step="100" placeholder="Capital cap, $"><button id="pa-save">Add</button></div>
+      <p class="small muted">Added accounts are watched: read from the exchange, no orders. Running a stack on another account is a separate step you approve, like the mainnet pilot.</p></details>`;
+  // ---- builder
+  const names = S.picks, al = names.length ? pfAlign(names) : { dates: [], cols: {} }, enough = al.dates.length >= 3 && names.length >= 1;
+  const res = enough ? pfWeights(names, al.cols, S.method, S.cap) : { w: [], md: {} }, w = res.w, md = res.md;
+  const port = enough ? al.dates.map((_, i) => names.reduce((x, n, k) => x + w[k] * al.cols[n][i], 0)) : [];
+  const ps = pfStats(port), singles = enough ? names.map((n) => pfStats(al.cols[n])) : [];
+  const divRatio = enough && ps.vol ? names.reduce((x, n, k) => x + w[k] * (singles[k].vol || 0), 0) / ps.vol : null;
+  const rc = enough && names.length > 1 ? (() => { const Sw = mv(md.S, w), vp = dot(w, Sw); return w.map((x, i) => (vp ? (x * Sw[i]) / vp : 0)); })() : names.map(() => 1);
+  const mc = enough && port.length >= 10 ? pfMonteCarlo(port) : null;
+  const all = Object.keys(R.series).sort((a, b) => ((M[a] || {}).variant - (M[b] || {}).variant) || a.localeCompare(b));
+  const chip = (n) => `<button class="chip ${names.includes(n) ? "on" : ""}" data-pick="${esc(n)}" title="${esc((M[n] || {}).what || "")}">${esc(n)}</button>`;
+  const METHODS = [["erc", "Risk-balanced", "Each pick adds the same share of the mix's risk, allowing for how they move together."], ["minvar", "Lowest risk", "The calmest mix the picks allow."],
+    ["sharpe", "Best risk-adjusted", "Most return per unit of risk, on returns shrunk towards zero because the records are short."], ["eq", "Equal", "The same money in each."], ["iv", "Calmer gets more", "Money in inverse proportion to each pick's swings."]];
+  const mInfo = METHODS.find((m) => m[0] === S.method) || METHODS[0];
+  const picker = `<div class="pf-pick">
+      <div class="small muted" style="margin-bottom:6px">Start from</div>
+      <div class="actions" style="margin-bottom:12px"><button class="ghost small ${S.preset === "live" ? "on-outline" : ""}" data-preset="live">The live stack</button><button class="ghost small ${S.preset === "suggest" ? "on-outline" : ""}" data-preset="suggest">Suggest a mix</button><button class="ghost small" data-preset="clear">Clear</button></div>
+      <div class="small muted" style="margin-bottom:6px">Strategies · tap to add or remove</div><div class="chips">${all.filter((n) => !(M[n] || {}).variant).map(chip).join("")}</div>
+      <button class="ghost small" data-variants style="margin-top:8px">${S.showVariants ? "Hide" : "Show"} sizing variants (${all.filter((n) => (M[n] || {}).variant).length})</button>${S.showVariants ? `<div class="chips" style="margin-top:8px">${all.filter((n) => (M[n] || {}).variant).map(chip).join("")}</div>` : ""}
+      <div class="small muted" style="margin:14px 0 6px">Most in any one strategy: <b id="pf-capv">${Math.round(S.cap * 100)}%</b></div><input id="pf-cap" type="range" min="10" max="100" step="5" value="${Math.round(S.cap * 100)}" style="width:100%">
+      <div class="small muted" style="margin:12px 0 6px">Capital</div><input id="pf-capital" type="number" min="100" step="100" value="${S.capital}" style="width:100%"></div>`;
+  const kp = (label, v, sub) => `<div><span>${label}</span><b>${v}</b>${sub ? `<i>${sub}</i>` : ""}</div>`;
+  const short = ps.days < 30;
+  const results = !names.length ? '<div class="empty">Pick strategies, or start from the live stack.</div>' : !enough ? `<div class="empty">These picks share only ${al.dates.length} days of record: pick strategies with longer histories.</div>` : `
+      ${res.note ? `<div class="callout warn" style="margin-bottom:10px">${esc(res.note)}</div>` : ""}
+      <div class="hero-row pf-kpis">${kp("Return so far", pct(ps.total), al.full < ps.days ? `${ps.days} days, ${al.full} with every pick` : `${ps.days} shared days`)}${kp("Volatility", pct(ps.vol, 1, false), "a year")}${kp("Worst drawdown", pct(-ps.maxdd), "so far")}${kp("Diversification", isNum(divRatio) ? divRatio.toFixed(2) + "x" : DASH, `average correlation ${(md.avgCorr ?? 0).toFixed(2)}`)}${kp("Yearly pace", `<span class="${short ? "faint" : ""}">${pct(ps.ann, 1, !short)}</span>`, short ? "too few days to trust" : "if these days repeated")}${kp("Sharpe", `<span class="${short ? "faint" : ""}">${isNum(ps.sharpe) ? ps.sharpe.toFixed(2) : DASH}</span>`, short ? `needs 30+ days; ${ps.days} so far` : "return per unit of risk")}</div>
+      <h3 style="margin:16px 0 4px">Allocation of ${money(S.capital, 0)}</h3><div class="small muted" style="margin-bottom:8px">${esc(mInfo[2])} The thin bar is each pick's share of the mix's risk.</div>
+      <div class="alloc">${names.map((n, k) => ({ n, w: w[k], rc: rc[k], s: singles[k] })).sort((a, b) => b.w - a.w).map((x) => `<div class="alloc-row"><b>${esc(x.n)}</b><span class="alloc-bar"><span style="width:${(x.w * 100).toFixed(1)}%"></span><em style="width:${(Math.max(0, x.rc) * 100).toFixed(1)}%"></em></span><span class="alloc-v">${money(S.capital * x.w, 0)} <i>${(x.w * 100).toFixed(1)}%</i></span><span class="alloc-s small muted">${pct(x.s.total)} so far · vol ${pct(x.s.vol, 0, false)} · ${Math.round(Math.max(0, x.rc) * 100)}% of the risk</span></div>`).join("")}</div>
+      <h3 style="margin:18px 0 8px">Risk against return</h3>${scatter(names.map((n, k) => ({ name: n, x: singles[k].vol, y: singles[k].ann, w: w[k] })), { x: ps.vol, y: ps.ann })}
+      <h3 style="margin:18px 0 8px">Growth: the mix against its parts</h3><div id="pf-curve"></div>
+      <h3 style="margin:18px 0 4px">A year of these days, replayed 1,000 times</h3>${!mc ? `<div class="empty">Needs at least 10 days of record; these picks have ${ps.days}. With fewer days the replay can only repeat a handful of good or bad days and would mislead.</div>` : `<div class="small muted" style="margin-bottom:8px">The ${ps.days} days of record drawn in random order for a year, a thousand times. It shows the spread a mix like this produces, not a forecast: with so few days it can only be as good as those days.</div>
+      <div class="hero-row pf-kpis">${kp("Middle outcome", pct(mc.p50, 1), "half did better")}${kp("Bad year (1 in 20)", pct(mc.p5, 1), "")}${kp("Good year (1 in 20)", pct(mc.p95, 1), "")}${kp("Typical worst drawdown", pct(-mc.dd50, 1), `1 in 20: ${pct(-mc.dd95, 1)}`)}${kp("Hit the 10% stop", `<b class="${mc.stop > 0.2 ? "down" : ""}">${Math.round(mc.stop * 100)}%</b>`, "of the replays")}${kp("Year ended down", Math.round(mc.loss * 100) + "%", "of the replays")}</div>
+      <div id="pf-fan"></div>`}
+      ${names.length > 1 ? `<h3 style="margin:18px 0 8px">How the picks move together</h3><div class="small muted" style="margin-bottom:8px">Green moves together, red moves opposite. Low or opposite pairs make the mix steadier than any one of them.</div>${heatmap(names, al.cols)}` : ""}
+      ${VIEWER ? "" : `<div class="actions" style="margin-top:16px"><input id="pf-name" placeholder="Plan name" maxlength="50"><button id="pf-save">Save plan</button></div>`}`;
+  const planList = (PF.plans || []).slice().reverse().map((p) => `<div class="plan"><b>${esc(p.name)}</b><span class="small muted">${money(p.capital, 0)} · ${Object.keys(p.weights).length} strategies · ${esc((METHODS.find((m) => m[0] === p.method) || [0, p.method])[1])} · ${esc(String(p.created).slice(0, 10))}</span><span class="small">${Object.entries(p.weights).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([n, x]) => `${esc(n)} ${(x * 100).toFixed(0)}%`).join(" · ")}</span><div class="actions"><button class="ghost small" data-load="${esc(p.id)}">Load</button>${VIEWER ? "" : act("portfolio", { value: "remove_plan", target: p.id }, "Delete", "ghost small")}</div></div>`).join("");
+  view.innerHTML = head("Portfolio", "Your accounts, and a lab for combining strategies. Nothing on this page trades.") +
+    `<section class="panel pf-explain"><div class="pf-ex-grid">
+       <div><b>Accounts</b><span>Every account APEX runs or watches, with its live results. The testnet account runs <b>${esc(PF.live_stack_name || "stack_combo")}</b> now; the mainnet pilot will run the same stack once you connect and arm it. See exactly what that is on <a href="#/golive">Go live → What real money will run</a>.</span></div>
+       <div><b>Builder</b><span>A what-if lab. Pick strategies and it shows how they would combine, from each one's own daily record: the money split, how they move together, the swings, and a year replayed a thousand ways. It changes nothing that is running. A plan you like can be saved and, once registered and approved, run on an account.</span></div>
+       <div><b>Strategies vs the live stack</b><span>The chips are every strategy scored on paper each day. "The live stack" loads the ones running now at their real shares, so you can see how the live book behaves as a mix and try changes safely.</span></div></div></section>
+     <div class="acc-totals"><span>Real money <b>${money(vsum("mainnet"))}</b></span><span>Testnet <b>${money(vsum("testnet"))}</b></span><span class="muted small">kept apart: testnet is demo money</span></div>
+     <div class="acc-grid">${accCards}</div>${addForm}
+     <section class="hud panel pf-builder"><div class="panel-head"><h2>Portfolio builder</h2><div class="seg pf-methods">${METHODS.map(([k, l]) => `<button data-method="${k}" class="${S.method === k ? "on" : ""}">${l}</button>`).join("")}</div></div>
+       <p class="small muted" style="margin:0 0 12px">${R.dates.length} days of record so far (${esc(R.dates[0] || "")} to ${esc(R.dates.at(-1) || "")}). Short records flatter some strategies and punish others, so the builder pulls correlations towards their average and returns towards zero, and the weight of a strategy's own numbers grows as its record does.</p>
+       <div class="pf-grid">${picker}<div class="pf-out">${results}</div></div></section>
+     ${planList ? `<section class="hud panel"><div class="panel-head"><h2>Saved plans</h2><span class="hint">drafts: a plan runs only after it is registered and you approve it</span></div><div class="plans">${planList}</div></section>` : ""}`;
+  if (enough) {
+    let eq = 1; const pts = al.dates.map((d, i) => [Date.parse(d + "T00:00:00Z"), (eq *= 1 + port[i]) - 1]);
+    const ser = [{ name: "Your mix", points: pts, color: ACID }], partCols = ["#3fe0d0", "#c08cff", "#ffb224", "#ff6fae", "#7fb2ff", "#ff7a59"];
+    names.slice(0, 6).forEach((n, k) => { let e = 1; ser.push({ name: n, points: al.dates.map((d, i) => [Date.parse(d + "T00:00:00Z"), (e *= 1 + al.cols[n][i]) - 1]), color: partCols[k % partCols.length] }); });
+    lineChart($("#pf-curve"), ser, { height: 220, fmt: (v) => (v * 100).toFixed(2) + "%" });
+    if (mc) { const now = Date.now(), f = mc.fan;
+    lineChart($("#pf-fan"), [{ name: "Good year (95th)", points: f.map((x) => [now + x.t * 864e5, x.p95]), color: "#7aa7ff" }, { name: "Middle", points: f.map((x) => [now + x.t * 864e5, x.p50]), color: ACID }, { name: "Bad year (5th)", points: f.map((x) => [now + x.t * 864e5, x.p5]), color: "#ff6b6b" }], { height: 220, fmt: (v) => (v * 100).toFixed(1) + "%" }); }
+  }
+  const again = () => pages.portfolio(undefined, true);
+  view.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => { const n = b.dataset.pick; S.picks = S.picks.includes(n) ? S.picks.filter((x) => x !== n) : [...S.picks, n]; S.preset = null; again(); }));
+  view.querySelectorAll("[data-method]").forEach((b) => (b.onclick = () => { S.method = b.dataset.method; again(); }));
+  view.querySelectorAll("[data-preset]").forEach((b) => (b.onclick = () => { const k = b.dataset.preset; S.picks = k === "live" ? Object.keys(pfLivePreset()) : k === "suggest" ? pfSuggest() : []; S.preset = k === "clear" ? null : k; again(); }));
+  view.querySelectorAll("[data-load]").forEach((b) => (b.onclick = () => { const p = (PF.plans || []).find((x) => x.id === b.dataset.load); if (p) { S.picks = Object.keys(p.weights); S.method = p.method || S.method; S.capital = p.capital || S.capital; S.preset = null; again(); window.scrollTo({ top: $(".pf-builder").offsetTop - 70, behavior: "smooth" }); } }));
+  const vb = view.querySelector("[data-variants]"); if (vb) vb.onclick = () => { S.showVariants = !S.showVariants; again(); };
+  const cp = $("#pf-cap"); if (cp) { cp.oninput = () => { $("#pf-capv").textContent = cp.value + "%"; }; cp.onchange = () => { S.cap = Number(cp.value) / 100; again(); }; }
+  const cap = $("#pf-capital"); if (cap) cap.onchange = () => { S.capital = Math.max(100, Number(cap.value) || 5000); again(); };
+  const sv = $("#pf-save"); if (sv) sv.onclick = () => control("portfolio", { value: "save_plan", target: { name: $("#pf-name").value.trim() || "Plan", capital: S.capital, method: S.method,
+    weights: Object.fromEntries(names.map((n, k) => [n, +w[k].toFixed(4)])), stats: { total: ps.total, vol: ps.vol, sharpe: ps.sharpe, maxdd: ps.maxdd, days: ps.days, mc_p50: mc && mc.p50, mc_stop: mc && mc.stop } } }).then((r) => { if (r && r.ok) { PF = null; pages.portfolio(); } });
+  const pa = $("#pa-save"); if (pa) pa.onclick = () => control("portfolio", { value: "add_account", target: { name: $("#pa-name").value.trim(), venue: $("#pa-venue").value, address: $("#pa-addr").value.trim(), stack: $("#pa-stack").value, cap_usd: Number($("#pa-cap").value) || null } }).then((r) => { if (r && r.ok) { PF = null; pages.portfolio(); } });
 };
 
 /* ------------------------------------------------------------------------------------------ router and refresh */
@@ -1398,7 +1686,7 @@ function busy() {
   const a = document.activeElement;
   return $("#confirm").open || (a && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) || window.getSelection().toString().length > 0;
 }
-const REFRESH = { desk: 15, phones: 0, golive: 30, strategies: 60, guide: 0, statarb: 60, overview: 15, runners: 20, runner: 20, testnet: 20, books: 30, papers: 120, forward: 60, research: 0, services: 20, logs: 0, docs: 0, audit: 15 };
+const REFRESH = { portfolio: 0, desk: 15, phones: 0, golive: 30, strategies: 60, guide: 0, statarb: 60, overview: 15, runners: 20, runner: 20, testnet: 20, books: 30, papers: 120, forward: 60, research: 0, services: 20, logs: 0, docs: 0, audit: 15 };
 let ticks = 0;
 async function refreshNow() { await refreshStrip(); if (!busy()) render(); }
 setInterval(async () => {

@@ -500,11 +500,12 @@ def popup(text: str) -> None:
     ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(ALERT_LOG, "a", encoding="utf-8") as f:
         f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
-    url = os.environ.get("APEX_ALERT_URL")           # a server has no screen. Anything that takes a plain POST, such as a private ntfy topic
+    from .alert_config import alert_url
+    url = alert_url()                                # the env var, or the topic set on the Phones page: a private ntfy topic
     sent = False
     if url:
         import requests
-        requests.post(url, data=text.encode("utf-8"), timeout=15).raise_for_status()
+        requests.post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "chart_with_upwards_trend"}, timeout=15).raise_for_status()
         sent = True
     if sys.platform == "win32":
         # From an S4U task (the hourly tasks since 2026-11-12) there may be no screen to reach. A phone push that went out

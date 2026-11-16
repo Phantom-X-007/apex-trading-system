@@ -477,7 +477,62 @@ def a_phone(p: dict) -> dict:
     raise Refusal(f"unknown phone action {what!r}")
 
 
+def a_alerts(p: dict) -> dict:
+    """Phone alerts (HL_EDGE section 85): a private ntfy topic, a test message, the daily summary, the offline watchdog."""
+    from apex import alert_config as AC
+    what, cfg = str(p.get("value", "")), AC.load()
+    if what == "setup":
+        if cfg.get("topic") and not p.get("target") == "new":
+            return {"note": "phone alerts already set up", "topic": cfg["topic"]}
+        cfg.update(server="https://ntfy.sh", topic="apex-" + secrets.token_urlsafe(18).replace("_", "x").replace("-", "y").lower(), daily=cfg.get("daily", True))
+        AC.save(cfg)
+        return {"note": "a private alert topic was made: subscribe to it on your phone", "topic": cfg["topic"]}
+    if what == "test":
+        if not AC.alert_url():
+            raise Refusal("set up phone alerts first")
+        import requests
+        r = requests.post(AC.alert_url(), data="APEX test: phone alerts work. Real alerts look like this.".encode(), headers={"Title": "APEX", "Tags": "white_check_mark"}, timeout=15)
+        if r.status_code >= 300:
+            raise Refusal(f"ntfy answered {r.status_code}")
+        return {"note": "test sent: it should be on your phone within seconds"}
+    if what in ("daily_on", "daily_off"):
+        cfg["daily"] = what == "daily_on"
+        AC.save(cfg)
+        return {"note": "daily summary " + ("on: every morning at 08:00 Bali" if cfg["daily"] else "off")}
+    if what == "heartbeat":
+        url = str(p.get("target") or "").strip()
+        if url and not url.startswith("https://"):
+            raise Refusal("the watchdog address must start with https://")
+        cfg["heartbeat_url"] = url
+        AC.save(cfg)
+        return {"note": "offline watchdog " + ("saved: the PC pings it every hour" if url else "removed")}
+    raise Refusal(f"unknown alerts action {what!r}")
+
+
+def a_portfolio(p: dict) -> dict:
+    """Portfolio (HL_EDGE section 86): monitored accounts and saved allocation plans. Nothing here places an order."""
+    from . import portfolio as PF
+    what, v = str(p.get("value", "")), p.get("target")
+    try:
+        if what == "add_account":
+            v = v or {}
+            a = PF.add_account(v.get("name"), v.get("venue"), v.get("address"), v.get("stack"), v.get("cap_usd"))
+            return {"note": f"{a['name']} added: monitored, read from the exchange only", "id": a["id"]}
+        if what == "remove_account":
+            return {**PF.remove_account(str(v)), "note": "account removed from the list"}
+        if what == "save_plan":
+            pl = PF.save_plan(v or {})
+            return {"note": f"plan '{pl['name']}' saved as a draft", "id": pl["id"]}
+        if what == "remove_plan":
+            return {**PF.remove_plan(str(v)), "note": "plan deleted"}
+    except (ValueError, KeyError) as e:
+        raise Refusal(str(e).strip("'\""))
+    raise Refusal(f"unknown portfolio action {what!r}")
+
+
 ACTIONS: Dict[str, dict] = {
+    "alerts": {"fn": a_alerts, "level": lambda p: SAFE, "confirm": None},
+    "portfolio": {"fn": a_portfolio, "level": lambda p: SAFE, "confirm": None},
     "phone": {"fn": a_phone, "level": lambda p: CAUTION if p.get("value") in ("on", "add") else SAFE, "confirm": None},
     "runner.halt": {"fn": a_runner_halt, "level": _flag_level, "confirm": None},
     "runner.flatten": {"fn": a_runner_flatten, "level": _flatten_level, "confirm": lambda p: f"FLATTEN {p.get('target')}" if p.get("value") is True else None},

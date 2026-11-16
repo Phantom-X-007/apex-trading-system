@@ -197,7 +197,8 @@ def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:
 def heartbeat(url: str = "", get: Callable = None) -> str:
     """A dead-man signal to an outside check such as healthchecks.io, which tells the owner when the pings stop. The alerts in hl_health run on
     this server, so they cannot say that the server itself has stopped. Sent after every pass, whatever its steps did: step faults are hl_health's to report."""
-    url = (url or os.environ.get("APEX_HEARTBEAT_URL", "")).strip()
+    from apex.alert_config import heartbeat_url
+    url = (url or heartbeat_url()).strip()
     if not url:
         return "off"
     try:

@@ -223,6 +223,11 @@ def page(owner_token: str) -> dict:
         out["viewers"].append({"id": v["id"], "name": v["name"], "created": v.get("created"), "url": u, "qr": qr_svg(u) if u else None})
     out["qr"] = qr_svg("apex") is not None
     out["check"] = self_check() if on else None
+    from apex import alert_config as AC
+    ac = AC.load()
+    url = AC.alert_url()
+    out["alerts"] = {"url": url or None, "topic": ac.get("topic"), "qr": qr_svg(url) if url else None, "daily": ac.get("daily", True),
+                     "last_daily": ac.get("last_daily"), "heartbeat_url": ac.get("heartbeat_url") or "", "env": bool(os.environ.get("APEX_ALERT_URL"))}
     return out
 
 

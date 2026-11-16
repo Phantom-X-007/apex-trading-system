@@ -31,6 +31,7 @@ from . import controls as C
 from . import data as D
 from . import remote as R
 from . import trading as T
+from . import portfolio as PF
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
@@ -97,6 +98,7 @@ def routes():
         "/api/research": lambda q: D.research(),
         "/api/strategies": lambda q: D.strategies(),
         "/api/desk": lambda q: T.desk(),
+        "/api/portfolio": lambda q: PF.page(),
         "/api/mainnet": lambda q: D.mainnet(),
         "/api/services": lambda q: D.services(),
         "/api/logs": lambda q: {"logs": D.logs_list()},
@@ -212,6 +214,22 @@ class Handler(BaseHTTPRequestHandler):
             ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
             ctype = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8"}.get(p.suffix, ctype)   # the Windows registry can map these wrongly
             return self._send(200, p.read_bytes(), ctype)
+        if url.path.startswith("/export/") and url.path.endswith(".csv"):      # accounting export: every fill, funding payment or closed position
+            if not authed:
+                return self._send(401, b"unauthorized", "text/plain")
+            kind = url.path[len("/export/"):-4].split("-")[0]
+            if kind not in ("fills", "funding", "closed"):
+                return self._send(404, b"not found", "text/plain")
+            account = "mainnet" if (q.get("account") or [""])[0] == "mainnet" else "testnet"
+            import csv, io
+            rows = T.export_rows(kind, account)
+            buf = io.StringIO()
+            if rows:
+                w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+            name = f"apex-{account}-{kind}-{time.strftime('%Y-%m-%d')}.csv"
+            return self._send(200, buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", {"Content-Disposition": f'attachment; filename="{name}"'})
         if url.path == "/reports/dashboard.html":
             if not authed:
                 return self._send(401, b"unauthorized", "text/plain")

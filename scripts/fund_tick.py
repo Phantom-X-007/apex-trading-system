@@ -421,6 +421,16 @@ if __name__ == "__main__":
             from apex.hl_status import alert
             return alert()
         isolated("hl_health", hl_health)
+
+        def heartbeat():
+            from scripts.hl_tick import heartbeat as hb
+            return hb()                                                # the outside check that knows when this PC has stopped (HL_EDGE 85)
+        isolated("heartbeat", heartbeat)
+
+        def daily_summary():
+            from apex.app import daily
+            return daily.send_if_due()                                 # once a day after 00:00 UTC, 08:00 in Bali, when phone alerts are on
+        isolated("daily_summary", daily_summary)
         isolated("fwd_desk", fwd_desk)                                 # last: on a Kronos hour it runs past the task's 45-minute limit, and the
                                                                        # scheduler then ends this process; the steps above must not wait behind it.
                                                                        # It gets what is left of DEADLINE_S, and its tree (not the forecast) is ended there
