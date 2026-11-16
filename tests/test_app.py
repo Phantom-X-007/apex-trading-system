@@ -267,3 +267,33 @@ def test_a_fee_watch_market_is_cleared_only_when_no_book_trades_it(root, monkeyp
     assert seen["lost"] == ["xyz:GOLD", "io:NVDA"] and "io:PRL" not in seen["on"] and "io:PRL" in seen["acknowledged"]
     assert json.loads((g.parent / "xyz_summary.json").read_text())["growth_lost"] == ["xyz:GOLD", "io:NVDA"]
     assert not C.execute("alert.ack_growth", {"target": "io:PRL"})["ok"]            # already cleared
+
+
+def test_the_last_fund_tick_reads_as_one_plain_line_per_step():
+    lines = [
+        "old step \"x\"",
+        "--- 2026-11-16T04:06:31+00:00 fund tick",
+        'stack_all_limits {"status": "watched", "trigger": null, "failed": null, "equity": null, "hedge_gap": null, "reason": null}',
+        '{"approved": true, "reason": "ok", "orders": 3, "failed": 0, "equity": 101993.04}',
+        'hl_xyz "not_due"',
+        'stack_all {"status": "traded", "trigger": "sleeves", "failed": 0, "equity": 10000.0, "hedge_gap": -0.0, "reason": "ok"}',
+        'ledger "{\\"seq\\": 188, \\"status\\": \\"written\\", \\"equity\\": {\\"a\\": 1}, \\"anchors\\": {\\"digicert\\": \\"ok\\", \\"bob\\": \\"down\\"}}"',
+        'estate {"ran": "2026-11-16T04:17:41", "bars": 7184, "rules": {"superatr',          # cut by the log
+        'statarb {"xa_pairs": "COLLECTING", "twin_gated": "COLLECTING"}',
+        'hl_health ["stack_all testnet copy\'s latest cycle had 1 failed orders"]',
+        'xyz_orb {"error": "boom"}',
+    ]
+    t = D.last_tick_steps(lines)
+    assert t["at"] == "2026-11-16T04:06:31+00:00"
+    s = {x["step"]: x for x in t["steps"]}
+    assert "old" not in s
+    assert s["stack_all_limits"]["label"] == "stack_all limits" and s["stack_all_limits"]["level"] == "muted"
+    assert s["fund"]["summary"].startswith("3 orders, 0 failed") and s["fund"]["level"] == "ok"
+    assert s["hl_xyz"]["summary"] == "not due this hour"
+    assert "equity $10,000.00" in s["stack_all"]["summary"] and s["stack_all"]["label"] == "stack_all runner"
+    assert "anchors not ok: bob" in s["ledger"]["summary"] and s["ledger"]["level"] == "warn"
+    assert s["estate"]["summary"] == "ran 04:17 UTC"
+    assert s["statarb"]["summary"] == "2 books: collecting"
+    assert s["hl_health"]["level"] == "warn" and s["hl_health"]["summary"].startswith("1 item to look at")
+    assert s["xyz_orb"]["level"] == "bad"
+    assert D.last_tick_steps([]) == {"at": None, "steps": []}

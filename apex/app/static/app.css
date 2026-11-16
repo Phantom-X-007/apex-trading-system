@@ -303,3 +303,22 @@ dialog.danger #cf-ok { background: var(--loss); border-color: var(--loss); color
 .zbar::after { left: calc(50% + 50% * 2 / 4); }
 .zbar i { position: absolute; top: 2px; bottom: 2px; width: 3px; margin-left: -1.5px; border-radius: 1px; background: var(--text); }
 .zbar .mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--line); }
+
+/* status dots for rows with nothing to do */
+.dot.muted { background: var(--faint); }
+
+/* phones: one scrolling row of sections instead of a wrapped cloud */
+@media (max-width: 860px) {
+  .rail { position: sticky; top: 0; z-index: 20; flex-wrap: nowrap; overflow-x: auto; gap: 2px; background: var(--ink); border-bottom: 1px solid var(--line-soft); scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .rail::-webkit-scrollbar { display: none; }
+  .rail a { white-space: nowrap; flex: 0 0 auto; }
+  .rail .rail-group { display: none; }
+  .rail a.help { margin-top: 0; }
+  .strip { gap: 6px 12px; }
+  .strip-items { font-size: 12px; }
+  .attn-item { grid-template-columns: 1fr; }
+  .attn-item .act { grid-row: auto; grid-column: 1; }
+  .attn-item .means { grid-column: 1; }
+  table { font-size: 12.5px; }
+  .panel { overflow-x: auto; }
+}

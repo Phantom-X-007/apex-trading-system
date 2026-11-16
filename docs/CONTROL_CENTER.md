@@ -26,7 +26,7 @@ The app's "How to read this" page explains every account, number and control in 
 | Paper scoring | `state/fund/hl_shadow` summaries and daily parquet curves; estate shadow rules. Annualised figures under four weeks are not shown |
 | Forward tests | every non-runner block of `hl_status.check()` |
 | Research & registry | `apex.registry`, cluster verdicts in `docs/ESTATE_LEDGER.md`, the forward ledger, the latest online ledger check |
-| Services | session-loop locks (`apex.singleton.held`) and PIDs, Windows scheduled tasks (`schtasks`, read-only), tape freshness, ticks, child errors, latest ops audit, jobs |
+| Services | the last fund tick step by step in plain words (raw log folded underneath), session-loop locks (`apex.singleton.held`) and PIDs, Windows scheduled tasks (`schtasks`, read-only), tape freshness, ticks, child errors, latest ops audit, jobs |
 | Logs, Docs, Control log | whitelisted logs (redacted), docs and reports, `state/app/audit.jsonl` |
 
 The testnet identity file `state/testnet/run.ps1` is never read or served; anything that looks like a key is redacted from logs.
@@ -60,6 +60,10 @@ ones included, go to `state/app/audit.jsonl`. Port: `--port` or `APEX_APP_PORT`.
 
 ## Warnings
 
-Each line of the status check's attention list is shown with what it means and what to do. A builder market that left growth mode can be
+Each line of the status check's attention list is shown with what it means and the page to act from. The table that matches a line
+to its explanation is `ATTENTION` in `apex/app/static/app.js`, most specific first: every message `apex/hl_status.py` can raise
+has its own entry (testnet orders with no counterparty, loops stopped, forward-record gaps, recorder, funding, margin and so on). A builder market that left growth mode can be
 cleared from the fee watch from the overview, only when no scored book can trade it (`alert.ack_growth`); the clear is logged and kept in
 `growth_seen.json` under `acknowledged`.
+
+On a phone-width window the side bar becomes one scrolling row of sections.

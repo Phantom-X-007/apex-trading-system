@@ -908,6 +908,95 @@ def machine() -> dict:
     return out
 
 
+STEP_NAMES = {"fund": "Fund paper book", "hl_health": "Status check", "hl_limits": "Paper runner limits", "fwd_desk": "Forward desk data",
+              "ledger": "Tamper-evident ledger", "hl_xyz": "Builder market data", "statarb": "Stat arb books", "estate": "Estate shadow rules",
+              "testnet_gap": "Testnet vs paper gap", "execution_audit": "Execution cost audit", "tape_lab": "Tape lab", "xyz_orb": "Opening-range study",
+              "macro": "Macro sleeve", "unlocks": "Token unlocks", "hl_books": "Paper scoring", "shadow": "Shadow books", "memo": "Daily memo",
+              "committee": "Committee", "outcome_taker": "Outcome taker", "hl_outcomes": "Outcome markets", "hl_core_exec": "Paper runner"}
+
+
+def _step_summary(name: str, v: Any) -> Tuple[str, str]:
+    """One plain line and a level (ok / wait / warn / bad / muted) for a step's logged result."""
+    if isinstance(v, str):
+        try:
+            inner = json.loads(v)
+            if isinstance(inner, (dict, list)):
+                return _step_summary(name, inner)
+        except ValueError:
+            pass
+        if v.startswith("{"):                              # the log cuts long results: read what survives
+            m = re.search(r'"ran": "[0-9-]+T(\d\d:\d\d)', v)
+            return (f"ran {m.group(1)} UTC" if m else "logged; details in the raw log"), "ok"
+        low = v.lower()
+        if low == "not_due":
+            return "not due this hour", "muted"
+        if low in ("refreshing", "started"):
+            return low, "wait"
+        if "error" in low or "traceback" in low or "fail" in low:
+            return v[:200], "bad"
+        return v[:200], "ok"
+    if isinstance(v, list):
+        if name == "hl_health":
+            return ("all clear", "ok") if not v else (f"{len(v)} item{'s' if len(v) != 1 else ''} to look at: " + "; ".join(str(x)[:120] for x in v[:2]), "warn")
+        return f"{len(v)} item{'s' if len(v) != 1 else ''}", "ok"
+    if isinstance(v, dict):
+        if v.get("error"):
+            return f"error: {str(v['error'])[:180]}", "bad"
+        if "seq" in v:
+            anchors = v.get("anchors") or {}
+            bad = [k for k, x in anchors.items() if x != "ok"]
+            return f"entry {v['seq']} {v.get('status', '')}" + (f", anchors not ok: {','.join(bad)}" if bad else ", all anchors ok"), "warn" if bad else "ok"
+        if "approved" in v:
+            return (f"{v.get('orders', 0)} orders, {v.get('failed', 0)} failed, equity ${float(v.get('equity') or 0):,.0f}",
+                    "bad" if v.get("failed") else "ok")
+        if "status" in v and len(v) <= 8 and not isinstance(v.get("status"), dict):
+            st = str(v.get("status"))
+            bits = ["checked limits, nothing to do" if st == "watched" else st]
+            if v.get("trigger"):
+                bits.append(f"trigger {v['trigger']}")
+            if v.get("failed"):
+                bits.append(f"{v['failed']} failed")
+            if isinstance(v.get("equity"), (int, float)):
+                bits.append(f"equity ${float(v['equity']):,.2f}")
+            lvl = "bad" if v.get("failed") or st in ("error", "refused") else "muted" if st in ("watched", "off", "not_due") else "ok"
+            return ", ".join(bits), lvl
+        if all(isinstance(x, str) for x in v.values()) and v:
+            vals = list(v.values())
+            if len(set(vals)) == 1:
+                return f"{len(vals)} books: {vals[0].lower()}", "ok"
+            return ", ".join(f"{k} {x.lower()}" for k, x in list(v.items())[:6]), "ok"
+        if all(isinstance(x, dict) and "status" in x for x in v.values()) and v:
+            return _step_summary(name, next(iter(v.values())))
+        if "ran" in v:
+            return f"ran {str(v['ran'])[11:16]} UTC" + (f", {len(v['rules'])} rules" if isinstance(v.get("rules"), dict) else ""), "ok"
+        return ", ".join(f"{k.replace('_', ' ')}: {x}" if not isinstance(x, (dict, list)) else f"{k.replace('_', ' ')} done" for k, x in list(v.items())[:5]), "ok"
+    return str(v)[:200], "ok"
+
+
+def last_tick_steps(lines: List[str]) -> dict:
+    """The latest fund tick, one row per step, from logs/fund_tick.log ("--- <time> fund tick" then "<step> <json>" lines)."""
+    start = max((i for i, ln in enumerate(lines) if ln.startswith("--- ")), default=None)
+    if start is None:
+        return {"at": None, "steps": []}
+    at = lines[start][4:].split(" ")[0]
+    steps = []
+    for ln in lines[start + 1:]:
+        ln = ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("{"):
+            name, raw = "fund", ln
+        else:
+            name, _, raw = ln.partition(" ")
+        try:
+            val = json.loads(raw)
+        except ValueError:
+            val = raw
+        text, level = _step_summary(name, val)
+        steps.append({"step": name, "label": STEP_NAMES.get(name) or (f"{name[:-7]} limits" if name.endswith("_limits") else f"{name} runner" if name.startswith("stack") else name.replace("_", " ")), "summary": redact(text), "level": level})
+    return {"at": at, "steps": steps}
+
+
 def ticks() -> dict:
     """The scheduled hourly cycles: when each last ran and how it ended."""
     fund_lock = STATE / "fund" / "tick.lock"
@@ -915,7 +1004,8 @@ def ticks() -> dict:
     ch = jload(STATE / "crypto_book" / "health.json")
     return {
         "fund": {"last_ok": fh.get("last_ok"), "age_s": age_of(fh.get("last_ok")), "errors": fh.get("consecutive_errors"), "reason": fh.get("reason"),
-                 "running": fund_lock.exists() and (age_s(fund_lock) or 1e9) < 50 * 60, "log": [redact(x) for x in tail_lines(ROOT / "logs" / "fund_tick.log", 40)]},
+                 "running": fund_lock.exists() and (age_s(fund_lock) or 1e9) < 50 * 60, "log": [redact(x) for x in tail_lines(ROOT / "logs" / "fund_tick.log", 40)],
+                 "last": last_tick_steps(tail_lines(ROOT / "logs" / "fund_tick.log", 120))},
         "crypto_book": {"last_ok": ch.get("last_ok"), "age_s": age_of(ch.get("last_ok")), "errors": ch.get("consecutive_errors"), "warnings": ch.get("warnings") or [],
                         "last_error": ch.get("error"), "last_error_at": ch.get("last_error"), "log": [redact(x) for x in tail_lines(ROOT / "logs" / "paper_tick.log", 30)]},
         "fast_watch": jload(EXEC / "fast_watch.json"),

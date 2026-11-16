@@ -500,3 +500,15 @@ Owner asked for stat arb across Hyperliquid (cross asset, creative), all working
 - App: grouped navigation, Stat arb page, warnings explained with actions; io:PRL cleared from the fee watch (no book trades it).
 - Verified: 261 affected existing tests plus 48 new/app tests passed in the VM. On the PC: the 04:06 UTC tick ran stack_all (traded, 76 orders, 0 failed, margin 0.69) and statarb (four books COLLECTING); runner.txt switched to stack_all through the app (owner's approval), the scheduled keepalive restarted the copy and the watch at 04:22 (the app's own keepalive run cannot stop loops in the task's session: Access denied, as designed), handover stack_max -> stack_all at 04:22:40, first testnet pass 18 of 19 orders (SPX: no testnet book, the existing no-book rule shadows it for a day), equity 1,024.12.
 - Not mine and left uncommitted on purpose (AGENTS.md): apex/research.py, apex/validation/overfit.py, apex/live/testnet_profitability.py, tests/test_research_integrity.py, tests/test_testnet_profitability.py, tests/test_testnet_gear.py, docs/OPTIMIZER_IMPROVEMENTS_2026-11-15.md, docs/TESTNET_IMPROVEMENTS_2026-11-15.md, and the other hunks of apex/live/stack_testnet.py and docs/AGENT_HANDOFF.md (Codex, 2026-11-15).
+
+## Completion pass (Claude, 2026-11-16, 04:40-05:00 UTC)
+
+Owner asked to finish everything that was missed.
+- Committed Codex's finished 2026-11-15 work as 8691fdc (reviewed; 95 tests pass). Its stack_testnet fill-confirmation patch has been
+  loaded since the 04:22 restart: "active runner loading unverified" in Codex's entry is now verified, 18 confirmed fills at 04:22.
+- App: warning explanations rewritten (the old table matched "old" inside "hold" and sent hedge-gap lines to the stale-feed advice;
+  a failed testnet order sent people to Logs). Every hl_status message now has a specific meaning and page. Services shows the last fund
+  tick as one plain row per step (`data.last_tick_steps`), crypto-book notes, and a recovered network error as recovered. Stat arb
+  says which 4-hour bar its prices are from (builder data refreshes daily). Phone layout: one scrolling row of sections.
+- Tests: tests/test_app.py 37 passed in the VM; full suite on the PC (Python 3.13, app job tests_all, working tree with all of the above): 1908 passed, 0 failed, 5 min 28 s. Stat arb page also notes the earlier crypto-pair stat arb tests (clusters 76, 87, 245, hl_statarb).
+- No orders, flags, limits or runner settings changed in this pass. App restarted from the desktop shortcut to load data.py.

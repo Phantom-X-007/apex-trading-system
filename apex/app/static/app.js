@@ -97,23 +97,43 @@ const NO_REAL_MONEY = `<div class="nomoney"><b>No real money is in this system.<
 
 
 /* ------------------------------------------------------------------------------------------ what each warning means */
+/* Each status-check line, matched most specific first, gets what it means in plain words and the page to fix it from. */
 const ATTENTION = [
-  [/growth mode/i, "A builder market lost Hyperliquid's growth-mode fee discount, so taking trades there now costs about ten times more. It only matters if a scored book trades that market.", "growth"],
-  [/TWAP lifecycle failed/i, "One of the hourly public data reads for the TWAP study failed. It retries on its own next hour; nothing to do unless it repeats for hours.", null],
-  [/stale|gap|old/i, "A record or feed has not updated on time, so its history has a hole. Check Services: the tick, the loop or the tape behind it.", "services"],
-  [/HEDGE GAP/i, "The HYPE spot and its short no longer match, so part of the book is unhedged. The runner fixes it on its next pass; if it persists, look at the runner's notes.", null],
-  [/margin/i, "A runner is using more margin than its cap. The 5-minute watch cuts it back; if it repeats, lower the gear or check the runner.", null],
-  [/failed|error|refused/i, "Something did not complete. Open Logs for the step named here.", "logs"],
-  [/disk|memory|commit/i, "The PC is short of disk or memory, which can stop the tick from starting. Free space or close programs.", "services"],
+  [/growth mode|ten times the fee/i, "A builder market lost Hyperliquid's growth-mode fee discount, so taking trades there now costs about ten times more. It only matters if a scored book trades that market.", "growth"],
+  [/testnet copy's latest cycle had \d+ failed orders?.*(no resting order|thin testnet book|no testnet (buyer|seller))/i, "The practice exchange had nobody on the other side of this order within the allowed price range. Nothing is wrong with APEX: the market is kept on paper for a day and tried again. This clears by itself after the next hourly pass.", "testnet"],
+  [/testnet copy's latest cycle had \d+ failed/i, "Some testnet orders were rejected. The copy tries again every hour. The Testnet account page lists each order and the exchange's reason.", "testnet"],
+  [/testnet copy has not run/i, "The loop that copies a runner to the testnet account has stopped, so its losses are not being checked. The keepalive task restarts it within 15 minutes; Services shows whether it is back.", "services"],
+  [/testnet copy: /i, "The testnet copy refused to trade, for example because of a wrong account, a missing key or a failed safety check. The Testnet account page shows the reason and a button to clear it once fixed.", "testnet"],
+  [/runner's latest cycle had \d+ failed/i, "Some of a paper runner's simulated orders failed, usually because a market had no price that hour. It tries again next hour; the runner's page lists them.", "runners"],
+  [/flat after a limit/i, "A loss limit closed every position. The runner stays flat until someone clears its risk file, on purpose, once the cause is understood.", "runners"],
+  [/stopped part way/i, "A pass crashed in the middle, so some of its orders may not have been sent. The runner tries again next hour; read the journal or log if it repeats.", "logs"],
+  [/operator HALT or FLATTEN/i, "Someone halted or flattened this runner, possibly from this app. Lift it from the runner's page when you want it to trade again.", "runners"],
+  [/fast watch/i, "The 5-minute limit watch is not running, so losses are checked only once an hour. Services → Run keepalive now starts it again.", "services"],
+  [/hedge gap/i, "The HYPE spot and its short no longer match, so part of the book is unhedged. The runner fixes it on its next pass; if it persists, read the runner's notes.", "runners"],
+  [/margin/i, "A runner is using more margin than its cap, or its margin could not be measured. The 5-minute watch cuts it back; if it repeats, lower the testnet gear or check the runner.", "runners"],
+  [/delisted|holds markets with no price/i, "A runner holds or wants a market Hyperliquid has removed, so it cannot be priced or closed normally. The runner page shows which.", "runners"],
+  [/FAILED its forward rule/i, "A forward test broke its pre-registered rule. That is a result, not a fault: the strategy does not get capital.", "forward"],
+  [/funding is low/i, "Market conditions, not a fault: funding rates are low, so the carry and HYPE strategies earn far less than usual. Nothing to fix.", "papers"],
+  [/funding (feed|missing)|could not read funding/i, "A funding-rate download failed or lagged, so a forward test is not being charged funding correctly. It usually catches up next hour.", "forward"],
+  [/slippage/i, "Real fills cost more than the backtest assumed. The forward test's record already uses the real cost.", "forward"],
+  [/record has a gap|was not scored today|score failed|missing coins|bars have a gap/i, "One scoring run failed, so that forward test misses a day or an hour of its record. Usually a data download; check Logs if it repeats.", "forward"],
+  [/TWAP lifecycle failed/i, "One of the hourly public data reads for the TWAP study failed. It retries next hour; nothing to do unless it repeats for hours.", null],
+  [/disk is low|memory is nearly gone/i, "The PC is short of disk or memory, which can stop the tick or the recorder. Free space or close programs.", "services"],
+  [/recorder|tape covers|not taping/i, "The market recorder saves order books and trades that cannot be downloaded later, so a gap here is permanent. Services shows the recorder and the PC.", "services"],
+  [/outcome/i, "An outcome-market feed or scorer is behind. These markets keep no history, so missed hours cannot be filled. Services shows the loops behind it.", "services"],
+  [/\bstale\b|has not (run|traded)|not been checked|never run|last (wrote|write)/i, "Something has not updated on time, so its record has a hole. Services shows the tick, loop or feed behind it.", "services"],
+  [/ledger|anchor/i, "The tamper-evident record of results failed a check. Logs shows the online ledger log.", "logs"],
+  [/failed|error|refused/i, "Something did not complete. Logs has the step named here.", "logs"],
 ];
-function explain(msg) { for (const [rx, means, link] of ATTENTION) if (rx.test(msg)) return { means, link }; return { means: "See Forward tests for the line this comes from.", link: "forward" }; }
+const PAGE_NAMES = { testnet: "Testnet account", services: "Services", runners: "Runners", forward: "Forward tests", papers: "Paper scoring", logs: "Logs", statarb: "Stat arb" };
+function explain(msg) { for (const [rx, means, link] of ATTENTION) if (rx.test(msg)) return { means, link }; return { means: "The status check flagged this line. Forward tests shows the full check it comes from.", link: "forward" }; }
 let GROWTH_LOST = null;
 async function attentionList(bad) {
   if (!bad.length) return "";
   if (bad.some((b) => /growth mode/i.test(b)) && GROWTH_LOST === null) { try { GROWTH_LOST = (await api("/api/attention")).growth_lost; } catch (_) { GROWTH_LOST = []; } }
   return `<div class="attn">${bad.map((b) => {
     const e = explain(b);
-    let action = e.link ? `<a href="#/${e.link}">Open ${e.link}</a>` : "";
+    let action = e.link ? `<a href="#/${e.link}">Open ${PAGE_NAMES[e.link] || e.link}</a>` : "";
     if (e.link === "growth") {
       action = (GROWTH_LOST || []).map((g) => g.used_by_books ? `<span class="pill warn" title="${esc(g.why)}">${esc(g.market)} is traded: keep</span>` : act("alert.ack_growth", { target: g.market }, `Clear ${esc(g.market)}`, "ghost small", `title="${esc(g.why)}"`)).join(" ");
     }
@@ -771,6 +791,12 @@ pages.papers = async () => {
 
 
 /* ---- statistical arbitrage */
+function barClose(bar) {
+  const t = new Date(String(bar).replace(" ", "T") + "Z");
+  if (isNaN(t)) return String(bar);
+  t.setUTCHours(t.getUTCHours() + 4);
+  return t.toISOString().slice(0, 16).replace("T", " ");
+}
 pages.statarb = async () => {
   const s = await api("/api/statarb");
   const btRow = (b) => b.backtest ? `${pct(b.backtest.dev_total)} <span class="small muted">Sharpe ${num(b.backtest.dev_sharpe, 2)}, before costs ${num(b.backtest.before_cost_sharpe, 2)}</span>` : DASH;
@@ -786,9 +812,11 @@ pages.statarb = async () => {
     act("job.run", { target: "statarb_now", _title: "Score the stat-arb books now", _desc: "Runs the forward scoring and refreshes today's spreads.", _level: "safe" }, "Score now", "ghost")) +
     (s.missing ? `<div class="panel warnc" style="margin-bottom:16px">Not scored yet: the hourly tick scores these every 4 hours, or press Score now.</div>` : "") +
     `<section class="panel" style="margin-bottom:16px"><h2>What the tests found</h2>
-      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: <a href="#/docs/docs%2FHL_EDGE.md">docs/HL_EDGE.md</a> sections 72 and 74.</p></section>
+      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: <a href="#/docs/docs%2FHL_EDGE.md">docs/HL_EDGE.md</a> sections 72 and 74.</p>
+      <p class="small muted" style="margin-bottom:0">Crypto pairs on Hyperliquid were tested before these and failed too: cointegrated pairs picked from the data (<code>pairs_arb</code>, cluster 245), every coin's leftover move after the market's (<code>pca_statarb</code>, cluster 76: Sharpe 1.21 before costs, 0.30 after), the same traded slowly (<code>statarb_slow</code>, cluster 87: 0.75, just short of a pass with its holdout still unopened) and on Hyperliquid's own top 50 (<code>hl_statarb</code>: −0.80). The pattern repeats: the effect is real before costs and too small to pay a taker.</p></section>
     <div class="multiples" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr));margin-bottom:16px">${cards}</div>
-    <section class="panel"><div class="panel-head"><h2>The spreads right now</h2><span class="hint">z is how many standard deviations a spread is from its 30-day hedge line. Beyond ±2 (the amber marks) the plain book trades it.</span></div>
+    <section class="panel"><div class="panel-head"><h2>The spreads right now</h2><span class="hint">z is how many standard deviations a spread is from its 30-day hedge line. Beyond ±2 (the green marks) the plain book trades it.</span></div>
+    ${s.bar ? `<p class="small muted" style="margin:0 0 10px">Prices from the 4-hour bar that closed ${esc(barClose(s.bar))} UTC. Builder market prices are downloaded once a day, so this table can be up to a day behind the live market; the forward record is replayed bar by bar, so a late download delays it but does not change it.</p>` : ""}
     ${table([
       { h: "Spread", f: (r) => `<b>${esc(r.spread)}</b><div class="small muted">${esc(r.a.join(" + ").replace(/xyz:/g, ""))} vs ${esc(r.b.join(" + ").replace(/xyz:/g, ""))}</div>`, sort: (r) => r.spread },
       { h: "Family", f: (r) => esc(r.family), sort: (r) => r.family },
@@ -849,9 +877,12 @@ pages.services = async () => {
       <section class="panel"><h2>Scheduled tasks</h2>${table([{ h: "Task", f: (x) => `<b>${esc(x.name)}</b>` }, { h: "Status", f: (x) => (x.status === "not installed" && /outcome/i.test(x.name) ? '<span class="pill muted" title="Keepalive runs this loop instead">via keepalive</span>' : statusPill(x.status)) }, { h: "Last run", f: (x) => esc(x.last_run || "–") }, { h: "Last result", f: (x) => taskResult(x) }, { h: "Next run", f: (x) => esc(x.next_run || "–") }], s.tasks)}</section>
       <section class="panel"><h2>Hourly ticks</h2>
         <div class="control-row"><div class="what"><b>Fund tick</b><span>last ok ${when(t.fund.last_ok)} (${ago(t.fund.age_s)}) · ${t.fund.errors || 0} errors in a row ${t.fund.running ? "· running now" : ""}</span></div>${statusPill(t.fund.reason)}</div>
-        <div class="control-row"><div class="what"><b>Crypto book tick</b><span>last ok ${when(t.crypto_book.last_ok)} (${ago(t.crypto_book.age_s)}) · ${t.crypto_book.errors || 0} errors in a row${t.crypto_book.last_error ? `<br>last error ${when(t.crypto_book.last_error_at)}: ${esc(t.crypto_book.last_error)}` : ""}</span></div>${statusPill(t.crypto_book.errors ? "error" : "ok")}</div>
+        <div class="control-row"><div class="what"><b>Crypto book tick</b><span>last ok ${when(t.crypto_book.last_ok)} (${ago(t.crypto_book.age_s)}) · ${t.crypto_book.errors || 0} errors in a row${t.crypto_book.last_error ? `<br>${t.crypto_book.errors ? "last error" : "earlier error, since recovered"} ${when(t.crypto_book.last_error_at)}: ${esc(/getaddrinfo|URLError|timed out|ConnectionError/i.test(t.crypto_book.last_error) ? "the internet connection dropped for a moment (" + t.crypto_book.last_error.slice(0, 60) + ")" : t.crypto_book.last_error)}` : ""}</span></div>${statusPill(t.crypto_book.errors ? "error" : "ok")}</div>
         <div class="control-row"><div class="what"><b>5-minute watch</b><span>${when(t.fast_watch.ran)} · every ${esc(t.fast_watch.every_min ?? "?")} min · ${Object.entries(t.fast_watch.runners || {}).map(([k, v]) => `${esc(k)} ${esc(v.status)}`).join(", ")}</span></div>${statusPill(t.fast_watch.status)}</div>
-        <h4 style="margin-top:12px">Fund tick log</h4><pre class="block" style="max-height:240px">${hlLog(t.fund.log.slice(-25).reverse().join("\n"))}</pre></section>
+        ${(t.crypto_book.warnings || []).length ? `<div class="small" style="margin:8px 0 0">${t.crypto_book.warnings.map((w) => `<div class="muted">Crypto book note: ${esc(w)}</div>`).join("")}</div>` : ""}
+        <h4 style="margin-top:14px">Last fund tick, step by step${t.fund.last && t.fund.last.at ? ` · started ${when(t.fund.last.at)}` : ""}</h4>
+        ${t.fund.last && t.fund.last.steps.length ? table([{ h: "Step", f: (x) => `<b>${esc(x.label)}</b>` }, { h: "Result", f: (x) => `<span class="small">${esc(x.summary)}</span>` }, { h: "", n: 1, f: (x) => `<span class="dot ${x.level === "ok" ? "ok" : x.level === "bad" ? "bad" : x.level === "warn" ? "warn" : "muted"}" title="${esc(x.level)}"></span>` }], t.fund.last.steps) : '<div class="empty">No tick on file yet.</div>'}
+        <details style="margin-top:10px"><summary class="small muted">Raw tick log</summary><pre class="block" style="max-height:240px">${hlLog(t.fund.log.slice(-25).reverse().join("\n"))}</pre></details></section>
       <section class="panel"><h2>Market tape and machine</h2>${table([{ h: "Feed", f: (x) => esc(x[0]) }, { h: "Newest file", f: (x) => `<span class="mono small">${esc(x[1].file || "none today")}</span>` }, { h: "Last write", n: 1, f: (x) => `<span class="dot ${fresh(x[1].age_s, 120, 600)}"></span> ${ago(x[1].age_s)}` }], Object.entries(s.tape))}
         <hr class="rule">${machineMini(m)}</section>
       <section class="panel"><h2>Jobs</h2><p class="small muted">Run the system's own tools from here. Output lands in state/app/jobs and opens in Logs.</p>${jobs}</section>
