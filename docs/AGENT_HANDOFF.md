@@ -452,3 +452,20 @@ Work since the last entry (times +0800 commit time), all pushed on `feat/agent-d
 
 Still open: outcome_taker forward window collecting (verdicts only at checkpoint dates); no server; no fresh off-machine restore test.
 No process started or stopped, no flag file written, no key or run.ps1 read.
+
+## Control Center (Claude, 2026-11-16)
+
+Owned files: `apex/app/` (server, data, controls, static UI), `tests/test_app.py`, `scripts/verify_control_center.py`, `docs/CONTROL_CENTER.md`, `APEX Control Center.bat`, one README line, and the owner's desktop shortcut. No existing module was changed.
+The app reads the system's files and writes only the operator files it already honours (HALT, FLATTEN, gear.txt, FORCE, RESTART, runner.txt, REFUSED moved aside, fund/crypto_book command inbox), each logged to `state/app/audit.jsonl`. Inbox command names sort in send order (a real ordering bug found and fixed during verification).
+Verified on the Windows PC (Python 3.13, live state, app started from the .bat and the desktop shortcut): all 16 pages and 17 API endpoints load; loop locks, psutil, schtasks and the public testnet account read work; `tests/test_app.py` 35 passed; `scripts/verify_control_center.py` 85 of 85 (sandbox copy: every control through the server, then apex.live.control, stack_testnet.gear, fast_watch.check and hl_core_exec.cycle read the results); jobs hl_status, dashboard, daily_report, scoreboard, ops_audit, ledger_offline, keepalive and shortcut all ran. Full suite on Windows: 1,893 passed, 1 failed (a test_app cross-site case that aborted the connection on Windows); fixed and that file re-run at 35 passed, the full suite was not re-run after the fix.
+No control was used against the live state. `state/app/dev_snapshot.tar.gz` and `state/app/verify_sandbox/` are test leftovers and can be deleted.
+
+## Stat arb, stack_all, warnings (Claude, 2026-11-16, continued)
+
+Owner asked for stat arb across Hyperliquid (cross asset, creative), all working strategies in one stack on the testnet account, and the app's warnings fixed.
+- `apex/statarb.py`: clusters 254-257 (HL_EDGE sections 72, 74), registered before results. All four fail; twin gaps close before cost (Sharpe 1.80) and lose to taker cost (-0.20). FIRM_TRIALS 249. Tests: tests/test_statarb.py.
+- `apex/fund/statarb_shadow.py` scores the four forward on paper from 2026-11-16; fund_tick step `statarb` after `hl_xyz`. Registry: xa_pairs, xa_pairs_gated.
+- `stack_all` (HL_EDGE section 73): stack_max + chassis_robot_breakout + chassis_refined_gold (estate_shadow.chassis_extras, 0.12 each). stack_exec runner_args/hourly(everything=True), fund_tick steps stack_all_limits and stack_all, runner lists in stack_testnet, testnet_gap, hl_status, keepalive.ps1. Tests: tests/test_stack_all.py. Owner approved the testnet account following it.
+- App: grouped navigation, Stat arb page, warnings explained with actions; io:PRL cleared from the fee watch (no book trades it).
+- Verified: 261 affected existing tests plus 48 new/app tests passed in the VM. On the PC: the 04:06 UTC tick ran stack_all (traded, 76 orders, 0 failed, margin 0.69) and statarb (four books COLLECTING); runner.txt switched to stack_all through the app (owner's approval), the scheduled keepalive restarted the copy and the watch at 04:22 (the app's own keepalive run cannot stop loops in the task's session: Access denied, as designed), handover stack_max -> stack_all at 04:22:40, first testnet pass 18 of 19 orders (SPX: no testnet book, the existing no-book rule shadows it for a day), equity 1,024.12.
+- Not mine and left uncommitted on purpose (AGENTS.md): apex/research.py, apex/validation/overfit.py, apex/live/testnet_profitability.py, tests/test_research_integrity.py, tests/test_testnet_profitability.py, tests/test_testnet_gear.py, docs/OPTIMIZER_IMPROVEMENTS_2026-11-15.md, docs/TESTNET_IMPROVEMENTS_2026-11-15.md, and the other hunks of apex/live/stack_testnet.py and docs/AGENT_HANDOFF.md (Codex, 2026-11-15).

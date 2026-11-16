@@ -2837,3 +2837,59 @@ there ("handed_over"). The account then trades to full_stack's targets: carry, t
 size, at the account's own equity, with every limit, the order gate and the emergency exits unchanged. Builder (xyz) legs have no testnet
 market and stay in the paper shadow as before. stack_max_1k keeps running on paper as a book. The copy is compared with its own paper runner
 (`python -m apex.live.testnet_gap --runner stack`); that gap is read only at days 28, 56, 112 and 182 after the switch.
+## 72. Cross-asset spreads on builder markets: `xa_pairs` and `xa_pairs_gated` (clusters 254 and 255, registered 2026-11-16 before any spread, z-score or return of these pairs was computed)
+
+Asked for by the owner: statistical arbitrage across Hyperliquid, cross asset, with creative pairings. What the estate already holds and how this differs: cluster 245 (`pairs_arb`) picked cointegrated crypto pairs by data and failed; cluster 76 (`pca_statarb`) traded residuals of all coins and made 1.21 before cost, 0.30 after; `twin_gap`, `lever_gap` and `dex_gap` trade one asset listed twice or a fixed multiple, beat their random controls and lost to cost; `proxy_gap` (110) traded crypto stocks against BTC and failed. Here the pairs are chosen by economic tie alone, before any data was read, across commodities, indices, currencies and sector peers on the builder dexes, plus one index against a basket of its largest members. The second book adds the lesson of every test above: it trades only when the expected reversion pays three times its own round trip and the position is not paying funding while it waits.
+
+**Spreads, fixed now (15):**
+- Commodities: `xyz:GOLD`~`xyz:SILVER`, `xyz:PLATINUM`~`xyz:PALLADIUM`, `xyz:CL`~`xyz:BRENTOIL`, `xyz:PLATINUM`~`xyz:GOLD`
+- Indices: `xyz:SP500`~`xyz:XYZ100`; `xyz:XYZ100`~ an equal-weight basket of `xyz:NVDA`, `xyz:AAPL`, `xyz:MSFT`, `xyz:AMZN`, `xyz:GOOGL`, `xyz:META`, `xyz:TSLA` (the basket's log price is the mean of its members' log prices, each from its first bar; it is traded as equal weights across the members)
+- Currencies: `xyz:EUR`~`xyz:GBP`, `xyz:EUR`~`xyz:JPY`
+- Sector peers: `xyz:NVDA`~`xyz:AMD`, `xyz:MU`~`xyz:SNDK`, `xyz:AAPL`~`xyz:MSFT`, `xyz:GOOGL`~`xyz:META`, `xyz:COIN`~`xyz:HOOD`, `xyz:MSTR`~`xyz:COIN`, `xyz:TSM`~`xyz:NVDA`
+
+**Rule (`xa_pairs`, cluster 254):** 4-hour bars. Hedge: rolling OLS of log a on log b (with intercept) over the last 180 bars (30 days), at least 120, using bars up to and including the decision bar; beta held to 0.2..5. z is the decision bar's residual over the window's residual standard deviation. Enter when |z| >= 2 and <= 4: long a and short b when z < 0, the reverse when z > 0. Leave when z reaches 0 or crosses it, after 30 bars (5 days), when |z| > 4.5, or when a price is missing. Decided on one bar's close, filled at the next (delay 1). At most 5 spreads open, the largest |z| first; each gets gross 2 / (5 x 1.5) of capital, split between the legs as 1 : beta. Both legs need $100k a day trailing 30-day median volume. Costs: each leg pays its market's taker fee (growth mode as today) and the rank-based slippage of `hl_xyz.slip_bp`, on entry and on exit. Funding charged on both legs every bar.
+
+**Rule (`xa_pairs_gated`, cluster 255):** the same, entering only when (a) |z| times the residual standard deviation is at least 3 times the round trip of both legs (fee plus slippage, in and out), and (b) the position's trailing 7-day funding, long leg's received less short leg's paid, is not negative.
+
+**Dates and bar (as section 11):** development to 2026-06-30, holdout 2026-07-01 to 2026-11-15. A book passes development with Sharpe >= 0.75, positive a further bar late and at double cost, and above the mean of 30 random-side controls (same entries and exits, side drawn at random). Only a book that passes development has its holdout read; it then needs Sharpe >= 0.5 there. DSR is reported at the firm trial count, which goes to 247. Code: `apex/statarb.py`.
+
+**Forward run, whatever the backtest shows:** both books are scored forward on paper from 2026-11-16 by `apex/fund/statarb_shadow.py` in the hourly tick, no capital and no orders, like the builder books in section 11. Verdict at 12 weeks: FAILED at any time on a 10 % drawdown; CANDIDATE at 12 weeks with a net gain and Sharpe above 0.5, otherwise FAILED.
+
+Known gaps, stated now: builder markets started trading between October 2025 and May 2026, so several spreads have short or no development history and the holdout carries more of the evidence; delisted markets have no history (survivorship, as in every builder test); growth-mode fees are today's status applied to all dates; GBP and PALLADIUM may sit under the volume floor and trade little or never.
+### Clusters 254 and 255 results (recorded 2026-11-16)
+
+Development, 2025-10 to 2026-06-30 (about 200 scored days; builder markets start at different dates):
+
+| Book | Sharpe | Before cost | A bar late | Double cost | Random-side control mean / 95th | Total | Max DD | DSR at 247 | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| `xa_pairs` | -1.99 | -1.37 | -1.94 | -2.61 | -0.48 / 1.14 | -12.1 % | 14.3 % | 0.00 | fails development, holdout stays locked |
+| `xa_pairs_gated` | -0.47 | -0.11 | -0.38 | -0.83 | -0.09 / 2.22 | -3.2 % | 9.6 % | 0.01 | fails development, holdout stays locked |
+
+Both fail before cost, so this is not a cost problem as in clusters 70, 71 and 76: over five days on 4-hour bars these spreads kept going more often than they came back, and the plain book sits well under its random-side control. The gate halved the trades and most of the loss, which is what it is for, and still had nothing to keep. Single spreads differ (development Sharpe from -3.2 to 2.9, with `nvda_amd`, `mstr_coin` and `sp500_xyz100` above 1.5), but fifteen spreads on about 200 days will show some like that by chance, so none is picked out, and the opposite rule (spread momentum) is not tried on these dates: `hl_resid_mom` (cluster 99) already found residual momentum here and failed its holdout. Engine checks in `tests/test_statarb.py`: it earns on a synthetic spread that truly reverts, its random control does not, costs and funding only take away, and no decision reads a later bar.
+
+One fault found while checking and fixed before this was recorded: a position closed when z reached the side it held, so a random-side control trade on the wrong side closed a bar later while a right-side one was held to reversion, and the control looked nearly as good as the rule. Positions now close when the spread is back, whatever side was taken. `twin_gap` (cluster 70) closes the same way (`np.sign(g) == side`), so its random-side control was mostly one-bar round trips; its own result does not change.
+
+Both books run forward on paper from 2026-11-16 as registered (`apex/fund/statarb_shadow.py`), verdict at 12 weeks. Firm-wide trial count goes to 247.
+## 73. `stack_all`: every running book that has held up, in one stack on the testnet account (registered 2026-11-16, operations, forward only)
+
+The owner, 2026-11-16: "all of the best strategies that work and run should be in their own stack running on the testnet account". `stack_all` is `stack_max`'s runner unchanged (carry and unlocks netted, the HYPE hedge, the weekend fade, trend, ML, macro and `bayes_band` at 0.12, the same targets, limits, margin target 0.80, net caps and cut order) plus the two rules that passed cluster 235, `chassis_robot_breakout` and `chassis_refined_gold`, each at 0.12 of equity across the 20 lab coins (`estate_shadow.CHASSIS_STACK_WEIGHT`, the share cluster 234 gave `bayes_band`). They give way first in the margin fit, as `stack_max`'s added sleeves do. Not in it: the lab five (failed 2026, cluster 227), `superatr_*` (gold-only or failed fresh coins), the stat-arb books of section 72 (failed development) and anything still under its first verdict date on its own.
+
+It has its own paper record in `state/hl_core_exec/stack_all` from its first pass, and `stack_max`'s record is left as it is. The testnet copy is switched to it by `state/testnet/runner.txt`, with a restart, through the existing handover (section 71): the owner's instruction is the approval for that switch. One week of forward data says almost nothing about any of these parts; the testnet run measures fills and costs on the combined book, it does not prove the parts.
+## 74. Gated same-asset gaps: `twin_gated` and `lever_gated` (clusters 256 and 257, registered 2026-11-16 before either was run)
+
+The owner asked to keep building statistical arbitrage until something holds, in better places. The one place on this venue where spreads were seen to close is where they must: one asset listed twice (`twin_gap`, cluster 70) and a leveraged ETF against its index (`lever_gap`, 71). Both beat random sides and lost to cost. Section 72's gate (trade only when the move pays three round trips and the position is not paying funding over the last week) goes onto exactly those rules, nothing else changed:
+
+- `twin_gated`: `twin_gap`'s pairs, gap, 1 % entry, exits, five pairs, sizes, volume floor, doubled slippage and funding, entering only when |gap| is at least 3 times the pair's round trip (both legs, in and out, at that doubled slippage) and the position's trailing 7-day funding is not negative. A position leaves when the gap returns or flips relative to its entry, whichever side was taken (the control fault found in section 72).
+- `lever_gated`: `lever_gap`'s three pairs, 24-hour drift, 1.5 % entry and 24-hour hold, sizes and costs, entering only when the drift times the ETF leg's weight is at least 3 times the pair's round trip and the trailing 7-day funding of the position is not negative.
+
+These dates have been read for the ungated rules, so this is weaker evidence than a fresh holdout, and it is written as such. History is short, so each is judged on its whole record as clusters 70 and 71 were: Sharpe above 0.75, positive a bar late and at double cost, and above the mean of 30 random-side controls through the same entries and exits. Before-cost Sharpe is printed beside it. Firm-wide trial count goes to 249. Code: `apex/statarb.py`. A pass is scored forward on paper before anything else; it is not added to any stack on this record.
+### Clusters 256 and 257 results (recorded 2026-11-16)
+
+Whole records to 2026-11-15, as registered:
+
+| Rule | Sharpe | Before cost | A bar late | Double cost | Random-side control mean / 95th | Total | Days | Ungated, exit fixed (before cost) | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| `twin_gated` | -0.20 | 1.80 | -0.40 | -2.17 | -1.92 / -0.20 | -0.37 % | 210 from 2026-04-20 | -2.38 (1.32) | fails |
+| `lever_gated` | -2.77 | -0.56 | -2.62 | -4.64 | -3.38 / -0.28 | -1.69 % | 90 from 2026-08-17 | -5.10 (-0.58) | fails |
+
+`twin_gap`'s gaps do close: 1.80 before cost on the gated trades, 1.32 on all of them, against a random-side control far below. The gate keeps the larger gaps and cut the loss after cost from -2.38 to -0.20, and taker fees with twice the rank slippage still take the rest. So the next question is execution, not selection: whether resting orders on both legs can be filled at these gaps without the adverse selection that sank maker execution for the stacks (reports/maker_exec_251). The tape has recorded these books since 2026-11-06; that test is registered once it holds four weeks of them. `lever_gap` has nothing before cost here: its drift does not come back inside a day. Both run forward on paper from 2026-11-16 with section 72's books. Firm-wide trial count goes to 249.

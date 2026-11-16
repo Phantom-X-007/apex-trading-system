@@ -225,6 +225,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(limits_only=True, max1k=True)
         isolated("stack_max_1k_limits", stack_max_1k_limits)
 
+        def stack_all_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, everything=True)
+        isolated("stack_all_limits", stack_all_limits)
+
         def stack_lab_limits():
             from apex.live import stack_exec
             return stack_exec.hourly(limits_only=True, lab=True)
@@ -303,6 +308,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(max1k=True)                       # stack_max concentrated at a fixed $1,000: the testnet copy's paper twin
         isolated("stack_max_1k", stack_max_1k)
 
+        def stack_all():
+            from apex.live import stack_exec
+            return stack_exec.hourly(everything=True)                  # stack_max plus the chassis rules (HL_EDGE section 73)
+        isolated("stack_all", stack_all)
+
         def stack_lab():
             from apex.live import stack_exec
             return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, as above
@@ -330,6 +340,10 @@ if __name__ == "__main__":
             from apex.fund import xyz_shadow
             return xyz_shadow.tick()
         isolated("hl_xyz", hl_xyz)
+        def statarb():
+            from apex.fund import statarb_shadow                     # HL_EDGE section 72: cross-asset spreads on paper, no capital, no orders
+            return statarb_shadow.tick()                             # reads the builder bars hl_xyz just refreshed
+        isolated("statarb", statarb)
 
         def xyz_orb():
             from apex import xyz_orb as orb, hl_xyz as xyz_data

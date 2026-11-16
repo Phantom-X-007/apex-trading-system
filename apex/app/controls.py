@@ -1,0 +1,410 @@
+"""The Control Center's controls. Each one writes an operator file the system already reads, nothing more.
+
+Runner flags (state/hl_core_exec/<runner>[/testnet]/):
+    HALT      the runner sends no orders at all (risk review holds with operator_paused). Its own drawdown and
+              day-loss flattens still fire. Remove it to resume.
+    FLATTEN   the runner closes everything: the 5-minute watch fires a cycle within minutes, the hourly pass at latest.
+              Stays flat while the file exists.
+Testnet copy (state/testnet/):
+    gear.txt  1..5, read every pass. FORCE makes the next pass trade to targets now (then the loop deletes it).
+    RESTART   keepalive stops and restarts the testnet copy and the watch at its next run (every 15 min), never mid-pass.
+    runner.txt  which stack runner the testnet copy follows; takes effect on restart, with the runner's handover.
+    REFUSED   written by the copy when the account or URL is not what it left; it holds until the owner deletes it.
+Paper books with a command inbox (state/fund, state/crypto_book): one JSON command in control/commands/, executed by
+apex.live.control on the next hourly cycle and moved to commands/done/ with its result.
+
+Every call is appended to state/app/audit.jsonl, refused ones included. Danger-level actions need the confirmation
+phrase the page asks for, checked here as well as in the page.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from . import data as D
+
+AUDIT = D.APP / "audit.jsonl"
+JOBS_DIR = D.APP / "jobs"
+SAFE, CAUTION, DANGER = "safe", "caution", "danger"
+BOOK_CMDS = {"pause", "resume", "size_multiplier", "disable_strategy", "enable_strategy", "disable_symbol", "enable_symbol",
+             "circuit_level", "circuit_reset", "flatten_all"}
+BOOK_STRATEGIES = ("xs_carry", "xs_mom", "ts_trend")
+_SYMBOL = re.compile(r"^[A-Za-z0-9:#._\-]{1,24}$")
+_lock = threading.Lock()
+
+
+class Refusal(ValueError):
+    pass
+
+
+def _atomic_write(p: Path, body: str) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".{secrets.token_hex(4)}.tmp")       # never matches a reader's *.json glob
+    tmp.write_text(body, encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _flag(p: Path, on: bool, note: str) -> dict:
+    before = p.exists()
+    if on and not before:
+        _atomic_write(p, f"{D.iso_now()}Z {note}\n")
+    elif not on and before:
+        p.unlink()
+    return {"file": str(p.relative_to(D.ROOT)), "before": before, "after": p.exists()}
+
+
+def audit(entry: dict) -> None:
+    D.APP.mkdir(parents=True, exist_ok=True)
+    with _lock, open(AUDIT, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": D.iso_now() + "Z", **entry}, default=str) + "\n")
+
+
+def audit_tail(n: int = 300) -> List[dict]:
+    return list(reversed(D.tail_jsonl(AUDIT, n)))
+
+
+# ------------------------------------------------------------------------------------------------ the actions
+def _runner(params: dict) -> Path:
+    name = str(params.get("target", ""))
+    try:
+        return D.runner_dir(name)
+    except KeyError as e:
+        raise Refusal(str(e))
+
+
+def _bool(params: dict) -> bool:
+    v = params.get("value")
+    if isinstance(v, bool):
+        return v
+    raise Refusal("value must be true or false")
+
+
+def a_runner_halt(p: dict) -> dict:
+    d = _runner(p)
+    return _flag(d / "HALT", _bool(p), "operator halt from the Control Center")
+
+
+def a_runner_flatten(p: dict) -> dict:
+    d = _runner(p)
+    return _flag(d / "FLATTEN", _bool(p), "operator flatten from the Control Center")
+
+
+def a_testnet_gear(p: dict) -> dict:
+    try:
+        g = float(p.get("value"))
+    except (TypeError, ValueError):
+        raise Refusal("gear must be a number")
+    if not math.isfinite(g) or not 1.0 <= g <= 5.0:
+        raise Refusal("gear must be between 1 and 5 (the copy reads anything else as 1)")
+    path = D.TESTNET / "gear.txt"
+    before = D._first_line(path)
+    _atomic_write(path, f"{g:g}\n")
+    return {"file": "state/testnet/gear.txt", "before": before, "after": f"{g:g}", "note": "read on the next pass; FORCE trades to it now"}
+
+
+def a_testnet_force(p: dict) -> dict:
+    return _flag(D.TESTNET / "FORCE", True, "one pass to targets, from the Control Center")
+
+
+def a_testnet_restart(p: dict) -> dict:
+    return _flag(D.TESTNET / "RESTART", True, "restart requested from the Control Center")
+
+
+def a_testnet_cancel_flag(p: dict) -> dict:
+    which = str(p.get("value", ""))
+    if which not in ("FORCE", "RESTART"):
+        raise Refusal("value must be FORCE or RESTART")
+    return _flag(D.TESTNET / which, False, "")
+
+
+def a_testnet_runner(p: dict) -> dict:
+    v = str(p.get("value", "")).strip()
+    if v not in D.TESTNET_RUNNERS:
+        raise Refusal(f"runner must be one of {', '.join(D.TESTNET_RUNNERS)}")
+    path = D.TESTNET / "runner.txt"
+    before = D._first_line(path)
+    if before == v:
+        return {"file": "state/testnet/runner.txt", "before": before, "after": v, "note": "unchanged"}
+    if before:
+        backup = D.TESTNET / f"runner.txt.bak_{time.strftime('%Y%m%d%H%M%S', time.gmtime())}"
+        _atomic_write(backup, before + "\n")
+    _atomic_write(path, v + "\n")
+    return {"file": "state/testnet/runner.txt", "before": before, "after": v,
+            "note": "takes effect when the copy restarts (request RESTART); the new runner takes the account over via its handover"}
+
+
+def a_testnet_clear_refused(p: dict) -> dict:
+    name = str(p.get("target", ""))
+    if name not in D.TESTNET_RUNNERS:
+        raise Refusal("target must be a testnet runner")
+    path = D.EXEC / name / D.TESTNET_SUB / "REFUSED"
+    if not path.exists():
+        raise Refusal("no REFUSED file for that runner")
+    reason = path.read_text(encoding="utf-8", errors="replace")[:600]
+    keep = path.with_name(f"REFUSED.cleared_{time.strftime('%Y%m%d%H%M%S', time.gmtime())}")
+    os.replace(path, keep)                                  # kept beside it, so the reason is never lost
+    return {"file": str(path.relative_to(D.ROOT)), "before": True, "after": False, "kept_as": keep.name, "reason": D.redact(reason)}
+
+
+_seq = {"last": 0}
+
+
+def _inbox_name() -> str:
+    """apex.live.control runs the inbox in sorted file-name order, so names must sort in the order the commands were sent,
+    even several within one second: nanosecond time, forced strictly increasing."""
+    with _lock:
+        n = max(time.time_ns(), _seq["last"] + 1)
+        _seq["last"] = n
+    return f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime(n / 1e9))}.{n % 1_000_000_000:09d}-app.json"
+
+
+def a_book_command(p: dict) -> dict:
+    book = str(p.get("target", ""))
+    if book not in D.BOOKS:
+        raise Refusal(f"book must be one of {', '.join(D.BOOKS)}")
+    cmd = p.get("value")
+    if not isinstance(cmd, dict) or cmd.get("cmd") not in BOOK_CMDS:
+        raise Refusal(f"command must be one of {', '.join(sorted(BOOK_CMDS))}")
+    name, clean = cmd["cmd"], {"cmd": cmd["cmd"]}
+    if name == "size_multiplier":
+        try:
+            v = float(cmd.get("value"))
+        except (TypeError, ValueError):
+            raise Refusal("size_multiplier needs a number")
+        if not math.isfinite(v) or not 0.0 <= v <= 2.0:
+            raise Refusal("size_multiplier must be within 0..2")
+        clean["value"] = v
+    elif name in ("disable_strategy", "enable_strategy"):
+        if cmd.get("strategy") not in BOOK_STRATEGIES:
+            raise Refusal(f"strategy must be one of {', '.join(BOOK_STRATEGIES)}")
+        clean["strategy"] = cmd["strategy"]
+    elif name in ("disable_symbol", "enable_symbol"):
+        s = str(cmd.get("symbol", "")).strip()
+        if not _SYMBOL.match(s):
+            raise Refusal("symbol looks wrong")
+        clean["symbol"] = s
+    elif name == "circuit_level":
+        lvl = cmd.get("level")
+        if lvl is not None:
+            try:
+                lvl = int(lvl)
+            except (TypeError, ValueError):
+                raise Refusal("level must be 0..5 or null")
+            if lvl not in range(6):
+                raise Refusal("level must be 0..5 or null")
+        clean["level"] = lvl
+    elif name == "flatten_all":
+        clean["reason"] = "operator flatten from the Control Center"
+    inbox = D.BOOKS[book] / "control" / "commands"
+    fname = _inbox_name()
+    _atomic_write(inbox / fname, json.dumps(clean))
+    return {"file": str((inbox / fname).relative_to(D.ROOT)), "command": clean, "note": "executed by the book on its next hourly cycle"}
+
+
+# ------------------------------------------------------------------------------------------------ jobs
+def _python() -> str:
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and (exe.parent / "python.exe").exists():
+        return str(exe.parent / "python.exe")
+    return str(exe)
+
+
+def _ps(*args: str) -> List[str]:
+    return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", *args]
+
+
+JOBS: Dict[str, dict] = {
+    "hl_status": {"title": "Full status check", "level": SAFE, "desc": "python -m apex.hl_status: every health line, read-only.",
+                  "cmd": lambda: [_python(), "-m", "apex.hl_status"]},
+    "dashboard": {"title": "Rebuild static dashboard", "level": SAFE, "desc": "python -m apex.dashboard writes reports/dashboard.html.",
+                  "cmd": lambda: [_python(), "-m", "apex.dashboard"]},
+    "daily_report": {"title": "Daily evidence report", "level": SAFE, "desc": "python -m apex.daily_report writes reports/daily_<day>.md.",
+                     "cmd": lambda: [_python(), "-m", "apex.daily_report"]},
+    "scoreboard": {"title": "Paper scoreboard", "level": SAFE, "desc": "python -m apex.hl_scoreboard: every forward book in one table.",
+                   "cmd": lambda: [_python(), "-m", "apex.hl_scoreboard"]},
+    "ops_audit": {"title": "Runtime and tape audit", "level": SAFE, "desc": "python -m apex.ops_audit --out reports/ops_latest.json (read-only).",
+                  "cmd": lambda: [_python(), "-m", "apex.ops_audit", "--out", "reports/ops_latest.json"]},
+    "ledger_offline": {"title": "Verify forward ledger (offline)", "level": SAFE, "desc": "python -m apex.fund.ledger_verify: hash chain and inputs, no network.",
+                       "cmd": lambda: [_python(), "-m", "apex.fund.ledger_verify"]},
+    "verify_controls": {"title": "Verify every control (sandbox)", "level": SAFE,
+                        "desc": "Copies the live state into state/app/verify_sandbox and drives every control there through this server; the system's own watch, executor and command inbox then read the results. Live state is only read.",
+                        "cmd": lambda: [_python(), str(D.ROOT / "scripts" / "verify_control_center.py")]},
+    "stack_all_pass": {"title": "Run a stack_all paper pass now", "level": CAUTION,
+                       "desc": "One paper pass of the combined stack (the hourly tick does this at :06). Paper only: the testnet copy runs only from its own loop.",
+                       "cmd": lambda: [_python(), "-c", "import json, os; os.environ.pop('APEX_STACK_TESTNET', None); from apex.live import stack_exec as se; print(json.dumps(se.hourly(everything=True, env={}), default=str))"]},
+    "statarb_now": {"title": "Score the stat-arb books now", "level": SAFE, "desc": "python -m apex.fund.statarb_shadow scoring and today's spreads (the hourly tick does this every 4 hours).",
+                    "cmd": lambda: [_python(), "-c", "import json; from apex.fund import statarb_shadow as s, hl_xyz as x; import pandas as pd; n=pd.Timestamp.now(tz='UTC').tz_localize(None); print(json.dumps(s.score(x.load(n), n)['books'], default=str))"]},
+    "tests_app": {"title": "Control Center tests", "level": SAFE, "desc": "python -m pytest -q tests/test_app.py (offline fixtures).",
+                  "cmd": lambda: [_python(), "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_app.py"]},
+    "tests_all": {"title": "Full test suite", "level": SAFE, "desc": "python -m pytest -q (about 3 minutes, offline fixtures).",
+                  "cmd": lambda: [_python(), "-m", "pytest", "-q", "-p", "no:cacheprovider"]},
+    "keepalive": {"title": "Run keepalive now", "level": CAUTION, "windows": True,
+                  "desc": "scripts\\keepalive.ps1: starts any session loop that is down. A pending RESTART is carried out by the scheduled keepalive task (every 15 minutes), since the loops run in that task's own Windows session.",
+                  "cmd": lambda: _ps("-File", str(D.ROOT / "scripts" / "keepalive.ps1"))},
+    "shortcut": {"title": "Add desktop shortcut", "level": SAFE, "windows": True, "desc": "Puts an 'APEX Control Center' shortcut on your desktop.",
+                 "cmd": lambda: _ps("-Command", _shortcut_ps())},
+}
+_RUNNING: Dict[str, subprocess.Popen] = {}
+
+
+def _shortcut_ps() -> str:
+    target = str(D.ROOT / "APEX Control Center.bat").replace("'", "''")
+    root = str(D.ROOT).replace("'", "''")
+    return ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\APEX Control Center.lnk');"
+            f"$s.TargetPath='{target}';$s.WorkingDirectory='{root}';$s.WindowStyle=7;$s.Description='APEX Control Center';$s.Save();"
+            "Write-Output ('Shortcut created: '+$s.FullName)")
+
+
+def _job_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("HL_TESTNET_KEY", "HL_TESTNET_ADDRESS", "APEX_STACK_TESTNET")}
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def _alive(pid) -> bool:
+    """A job's process is still running (a reused PID belonging to something else does not count)."""
+    try:
+        import psutil
+        return bool(pid) and any(n in psutil.Process(int(pid)).name().lower() for n in ("python", "powershell"))
+    except Exception:
+        return False
+
+
+def jobs_state() -> List[dict]:
+    out = []
+    for jid, spec in JOBS.items():
+        p = _RUNNING.get(jid)
+        last = sorted(JOBS_DIR.glob(f"*-{jid}.json"))
+        meta = D.jload(last[-1]) if last else {}
+        if meta.get("status") == "running":
+            if p is not None and p.poll() is not None:
+                meta.update(status="done", code=p.returncode, ended=D.iso_now() + "Z")
+                _atomic_write(last[-1], json.dumps(meta))
+            elif p is None and not _alive(meta.get("pid")):     # started by an earlier run of the app, now finished
+                meta.update(status="done", code=None, ended="unknown (the app restarted while it ran)")
+                _atomic_write(last[-1], json.dumps(meta))
+        out.append({"id": jid, "title": spec["title"], "level": spec["level"], "desc": spec["desc"],
+                    "available": not spec.get("windows") or sys.platform == "win32",
+                    "running": p is not None and p.poll() is None, "last": meta or None})
+    return out
+
+
+def a_job_run(p: dict) -> dict:
+    jid = str(p.get("target", ""))
+    spec = JOBS.get(jid)
+    if not spec:
+        raise Refusal(f"unknown job {jid!r}")
+    if spec.get("windows") and sys.platform != "win32":
+        raise Refusal("this job runs on the Windows PC only")
+    cur = _RUNNING.get(jid)
+    if cur is not None and cur.poll() is None:
+        raise Refusal("already running")
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+    log = JOBS_DIR / f"{stamp}-{jid}.log"
+    cmd = spec["cmd"]()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    fh = open(log, "wb")
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(D.ROOT), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=_job_env(), creationflags=flags)
+    finally:
+        fh.close()
+    _RUNNING[jid] = proc
+    meta = {"job": jid, "status": "running", "pid": proc.pid, "started": D.iso_now() + "Z", "log": str(log.relative_to(D.ROOT)).replace("\\", "/")}
+    _atomic_write(JOBS_DIR / f"{stamp}-{jid}.json", json.dumps(meta))
+    return meta
+
+
+def a_ack_growth(p: dict) -> dict:
+    """Clear a market from the growth-mode watch by hand, as xyz_shadow.watch_growth asks, only when no scored book can trade it."""
+    m = str(p.get("target", ""))
+    rows = {r["market"]: r for r in D.growth_lost()}
+    if m not in rows:
+        raise Refusal(f"{m} is not on the growth-mode list")
+    if rows[m]["used_by_books"]:
+        raise Refusal(f"{m} matters to the books ({rows[m]['why']}): it stays on the list until the books' fees are dealt with")
+    seen = D.jload(D.GROWTH)
+    seen["lost"] = [x for x in seen.get("lost", []) if x != m]
+    seen["on"] = [x for x in seen.get("on", []) if x != m]      # so it is not reported again unless it re-enters growth mode and leaves again
+    seen.setdefault("acknowledged", {})[m] = D.iso_now() + "Z"
+    _atomic_write(D.GROWTH, json.dumps(seen))
+    summ = D.GROWTH.parent / "xyz_summary.json"           # hl_status reads the list from the last scoring run's summary, which xyz_shadow
+    s = D.jload(summ)                                     # rewrites only every 20 hours: bring its derived growth_lost field in line now
+    if isinstance(s.get("growth_lost"), list) and m in s["growth_lost"]:
+        s["growth_lost"] = [x for x in s["growth_lost"] if x != m]
+        _atomic_write(summ, json.dumps(s, indent=1))
+    D.HEALTH.refresh()
+    return {"file": "state/fund/hl_shadow/growth_seen.json", "cleared": m, "why": rows[m]["why"], "note": "cleared; the status check runs again now"}
+
+
+def a_health_refresh(p: dict) -> dict:
+    D.HEALTH.refresh()
+    return {"note": "status check started; the page updates when it finishes"}
+
+
+# ------------------------------------------------------------------------------------------------ registry and dispatch
+def _flag_level(p: dict) -> str:
+    return CAUTION if p.get("value") is True else SAFE
+
+
+def _flatten_level(p: dict) -> str:
+    return DANGER if p.get("value") is True else CAUTION
+
+
+def _book_level(p: dict) -> str:
+    c = (p.get("value") or {}).get("cmd") if isinstance(p.get("value"), dict) else None
+    return DANGER if c == "flatten_all" else (CAUTION if c in ("pause", "size_multiplier", "disable_strategy", "disable_symbol", "circuit_level") else SAFE)
+
+
+ACTIONS: Dict[str, dict] = {
+    "runner.halt": {"fn": a_runner_halt, "level": _flag_level, "confirm": None},
+    "runner.flatten": {"fn": a_runner_flatten, "level": _flatten_level, "confirm": lambda p: f"FLATTEN {p.get('target')}" if p.get("value") is True else None},
+    "testnet.gear": {"fn": a_testnet_gear, "level": lambda p: CAUTION, "confirm": None},
+    "testnet.force": {"fn": a_testnet_force, "level": lambda p: CAUTION, "confirm": None},
+    "testnet.restart": {"fn": a_testnet_restart, "level": lambda p: CAUTION, "confirm": None},
+    "testnet.cancel_flag": {"fn": a_testnet_cancel_flag, "level": lambda p: SAFE, "confirm": None},
+    "testnet.runner": {"fn": a_testnet_runner, "level": lambda p: DANGER, "confirm": lambda p: f"SWITCH {p.get('value')}"},
+    "testnet.clear_refused": {"fn": a_testnet_clear_refused, "level": lambda p: DANGER, "confirm": lambda p: f"CLEAR {p.get('target')}"},
+    "book.command": {"fn": a_book_command, "level": _book_level,
+                     "confirm": lambda p: f"FLATTEN {p.get('target')}" if isinstance(p.get("value"), dict) and p["value"].get("cmd") == "flatten_all" else None},
+    "job.run": {"fn": a_job_run, "level": lambda p: JOBS.get(str(p.get("target")), {}).get("level", SAFE), "confirm": None},
+    "health.refresh": {"fn": a_health_refresh, "level": lambda p: SAFE, "confirm": None},
+    "alert.ack_growth": {"fn": a_ack_growth, "level": lambda p: SAFE, "confirm": None},
+}
+
+
+def catalog() -> dict:
+    return {"actions": sorted(ACTIONS), "book_commands": sorted(BOOK_CMDS), "strategies": list(BOOK_STRATEGIES), "jobs": jobs_state()}
+
+
+def execute(action: str, params: dict, client: str = "") -> dict:
+    spec = ACTIONS.get(action)
+    safe_params = {k: v for k, v in (params or {}).items() if k != "confirm"}
+    if spec is None:
+        res = {"ok": False, "error": f"unknown action {action!r}"}
+        audit({"action": action, "params": safe_params, "client": client, **res})
+        return res
+    level = spec["level"](params or {})
+    want = spec["confirm"](params or {}) if spec["confirm"] else None
+    if want and str((params or {}).get("confirm", "")).strip() != want:
+        res = {"ok": False, "error": f"confirmation phrase required: type {want}", "need_confirm": want, "level": level}
+        audit({"action": action, "params": safe_params, "client": client, "level": level, "ok": False, "error": "missing confirmation"})
+        return res
+    try:
+        result = spec["fn"](params or {})
+        res = {"ok": True, "result": result, "level": level}
+    except Refusal as e:
+        res = {"ok": False, "error": str(e), "level": level}
+    except OSError as e:
+        res = {"ok": False, "error": f"{type(e).__name__}: {e}", "level": level}
+    audit({"action": action, "params": safe_params, "client": client, **res})
+    return res

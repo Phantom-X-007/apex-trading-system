@@ -83,7 +83,7 @@ if ($lines.Count -eq 3) {
     }
     if ($values.Count -eq 3 -and $values.ContainsKey("HL_TESTNET_ADDRESS") -and
         $values.ContainsKey("HL_TESTNET_KEY") -and $values["HL_TESTNET_ADDRESS"] -and $values["HL_TESTNET_KEY"] -and
-        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k")) {
+        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all")) {
         $haveTestnet = $true
     }
 }

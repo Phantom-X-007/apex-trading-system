@@ -1,0 +1,298 @@
+"""The Control Center's local web server. Standard library only; listens on 127.0.0.1 and nowhere else.
+
+Access: a random token in state/app/token (created on first start, git-ignored with the rest of state/). The launcher opens
+the page with it once; the server then keeps it in a same-site cookie. Every API call also needs the token in a header, so
+no other web page can drive the controls (cross-site requests cannot set it), and only the local host names are answered.
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import mimetypes
+import os
+import secrets
+import socket
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from . import controls as C
+from . import data as D
+
+STATIC = Path(__file__).resolve().parent / "static"
+TOKEN_FILE = D.APP / "token"
+DEFAULT_PORT = 8765
+COOKIE = "apex_cc"
+VERSION = "1.0.0"
+
+
+def token() -> str:
+    D.APP.mkdir(parents=True, exist_ok=True)
+    try:
+        t = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if len(t) >= 32:
+            return t
+    except OSError:
+        pass
+    t = secrets.token_urlsafe(32)
+    TOKEN_FILE.write_text(t, encoding="utf-8")
+    return t
+
+
+def _json_default(o):
+    if isinstance(o, (set, frozenset)):
+        return sorted(o)
+    if isinstance(o, Path):
+        return str(o)
+    if hasattr(o, "isoformat"):
+        return o.isoformat()
+    try:
+        import numpy as np
+        if isinstance(o, np.generic):
+            return o.item()
+    except ImportError:
+        pass
+    return str(o)
+
+
+def _clean(o):
+    """NaN and infinities are not JSON: they go out as null."""
+    if isinstance(o, float):
+        return o if o == o and o not in (float("inf"), float("-inf")) else None
+    if isinstance(o, dict):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    return o
+
+
+def routes():
+    q1 = lambda q, k, d="": (q.get(k) or [d])[0]
+    return {
+        "/api/ping": lambda q: {"app": "apex-control-center", "version": VERSION, "now": D.iso_now()},
+        "/api/overview": lambda q: D.overview(),
+        "/api/health": lambda q: {**D.HEALTH.get(), "blocks": D.health_blocks(D.HEALTH.get().get("lines") or [])},
+        "/api/runners": lambda q: {"runners": D.runners_overview()},
+        "/api/runner": lambda q: D.runner_detail(q1(q, "name")),
+        "/api/testnet": lambda q: D.testnet(),
+        "/api/testnet/live": lambda q: D.live_testnet_account(),
+        "/api/book": lambda q: D.book(q1(q, "name")),
+        "/api/papers": lambda q: D.paper_books(),
+        "/api/estate": lambda q: D.estate(),
+        "/api/statarb": lambda q: D.statarb(),
+        "/api/attention": lambda q: {"growth_lost": D.growth_lost()},
+        "/api/research": lambda q: D.research(),
+        "/api/services": lambda q: D.services(),
+        "/api/logs": lambda q: {"logs": D.logs_list()},
+        "/api/log": lambda q: D.log_tail(q1(q, "name"), int(q1(q, "n", "400") or 400), q1(q, "grep")),
+        "/api/docs": lambda q: {"docs": D.docs_list()},
+        "/api/doc": lambda q: D.doc(q1(q, "name")),
+        "/api/controls": lambda q: C.catalog(),
+        "/api/audit": lambda q: {"audit": C.audit_tail(int(q1(q, "n", "300") or 300))},
+    }
+
+
+class App(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = sys.platform != "win32"      # on Windows it would let a second server bind the same port
+
+    def __init__(self, addr, tok: str):
+        super().__init__(addr, Handler)
+        self.token = tok
+        self.routes = routes()
+        self.port = addr[1]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: App
+    server_version = "APEX-CC/" + VERSION
+
+    # ------------------------------------------------------------------ plumbing
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict = None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code: int, obj):
+        self._send(code, json.dumps(_clean(obj), default=_json_default).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _host_ok(self) -> bool:
+        host = (self.headers.get("Host") or "").lower()
+        return host in (f"127.0.0.1:{self.server.port}", f"localhost:{self.server.port}")
+
+    def _cookie_token(self) -> str:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == COOKIE:
+                return v
+        return ""
+
+    def _ok(self, t: str) -> bool:
+        return bool(t) and hmac.compare_digest(t.encode(), self.server.token.encode())
+
+    # ------------------------------------------------------------------ GET
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(421, b"wrong host", "text/plain")
+        url = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(url.query)
+        if url.path == "/" and "t" in q:                     # first visit from the launcher: keep the token in a cookie, drop it from the address bar
+            if not self._ok(q["t"][0]):
+                return self._send(403, b"bad token: start the app with its launcher", "text/plain")
+            return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": f"{COOKIE}={self.server.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"})
+        authed = self._ok(self._cookie_token()) or self._ok(self.headers.get("X-APEX-Token", ""))
+        if url.path in ("/", "/index.html"):
+            if not authed:
+                return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
+            html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", self.server.token).replace("{{VERSION}}", VERSION)
+            return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        if url.path.startswith("/static/"):
+            name = url.path[len("/static/"):]
+            p = (STATIC / name).resolve()
+            if STATIC.resolve() not in p.parents or not p.is_file():
+                return self._send(404, b"not found", "text/plain")
+            ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+            ctype = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8"}.get(p.suffix, ctype)   # the Windows registry can map these wrongly
+            return self._send(200, p.read_bytes(), ctype)
+        if url.path == "/reports/dashboard.html":
+            if not authed:
+                return self._send(401, b"unauthorized", "text/plain")
+            p = D.ROOT / "reports" / "dashboard.html"
+            return self._send(200, p.read_bytes(), "text/html; charset=utf-8") if p.exists() else self._send(404, b"run 'Rebuild static dashboard' first", "text/plain")
+        if url.path.startswith("/api/"):
+            if url.path == "/api/ping":
+                return self._json(200, self.server.routes["/api/ping"](q))
+            if not self._ok(self.headers.get("X-APEX-Token", "")):
+                return self._json(401, {"error": "unauthorized"})
+            fn = self.server.routes.get(url.path)
+            if fn is None:
+                return self._json(404, {"error": "not found"})
+            try:
+                return self._json(200, fn(q))
+            except KeyError as e:
+                return self._json(404, {"error": str(e).strip("'\"")})
+            except Exception as e:
+                tb = traceback.format_exc(limit=4)
+                return self._json(500, {"error": f"{type(e).__name__}: {e}", "trace": D.redact(tb)})
+        return self._send(404, b"not found", "text/plain")
+
+    # ------------------------------------------------------------------ POST
+    def do_POST(self):
+        try:                                                 # read the body first: answering before it is read makes Windows abort the connection
+            n = min(max(int(self.headers.get("Content-Length", "0")), 0), 65536)
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n) if n else b""
+        if not self._host_ok():
+            return self._send(421, b"wrong host", "text/plain")
+        origin = self.headers.get("Origin")
+        if origin and origin.lower() not in (f"http://127.0.0.1:{self.server.port}", f"http://localhost:{self.server.port}"):
+            return self._json(403, {"ok": False, "error": "cross-origin request refused"})
+        if not self._ok(self.headers.get("X-APEX-Token", "")):
+            return self._json(401, {"ok": False, "error": "unauthorized"})
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self._json(415, {"ok": False, "error": "json only"})
+        url = urllib.parse.urlparse(self.path)
+        try:
+            body = json.loads(raw or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("not an object")
+        except (ValueError, json.JSONDecodeError):
+            return self._json(400, {"ok": False, "error": "bad json"})
+        if url.path == "/api/control":
+            res = C.execute(str(body.get("action", "")), body.get("params") or {}, client=self.client_address[0])
+            return self._json(200 if res.get("ok") else 400, res)
+        if url.path == "/api/shutdown":
+            C.audit({"action": "app.shutdown", "ok": True, "client": self.client_address[0]})
+            self._json(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        return self._json(404, {"ok": False, "error": "not found"})
+
+
+LOCKED = """<!doctype html><meta charset=utf-8><title>APEX Control Center</title>
+<body style="background:#0b0e13;color:#c9d1d9;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0">
+<div style="text-align:center"><h2 style="color:#e6edf3">APEX Control Center</h2>
+<p>Open it with <b>APEX Control Center.bat</b> in the apex-trading-system folder (or the desktop shortcut).</p></div>"""
+
+
+# ------------------------------------------------------------------------------------------------ start
+def _already_running(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=2) as r:
+            return json.loads(r.read()).get("app") == "apex-control-center"
+    except Exception:
+        return False
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="APEX Control Center: local dashboard and controls")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("APEX_APP_PORT", DEFAULT_PORT)))
+    ap.add_argument("--open", action="store_true", help="open the page in the browser")
+    ap.add_argument("--no-health", action="store_true", help="do not run the background status check (tests)")
+    a = ap.parse_args(argv)
+    if sys.stdout is None or sys.stderr is None:          # started by pythonw (the launcher): no console, so keep a log instead
+        D.APP.mkdir(parents=True, exist_ok=True)
+        log = open(D.APP / "server.log", "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or log
+        sys.stderr = sys.stderr or log
+    os.chdir(D.ROOT)                                     # the system's modules read state/ and data/ relative to the checkout
+    if str(D.ROOT) not in sys.path:
+        sys.path.insert(0, str(D.ROOT))
+    tok = token()
+    url = f"http://127.0.0.1:{a.port}/?t={tok}"
+    if _already_running(a.port):
+        if a.open:
+            webbrowser.open(url)
+        print(f"APEX Control Center is already running on port {a.port}")
+        return 0
+    if not _port_free(a.port):
+        print(f"port {a.port} is taken by another program; start with --port <n> or set APEX_APP_PORT", file=sys.stderr)
+        return 2
+    D.APP.mkdir(parents=True, exist_ok=True)
+    srv = App(("127.0.0.1", a.port), tok)
+    if not a.no_health:
+        D.HEALTH.start()
+    C.audit({"action": "app.start", "ok": True, "port": a.port, "pid": os.getpid()})
+    print(f"APEX Control Center on http://127.0.0.1:{a.port}  (Ctrl+C to stop)", flush=True)
+    if a.open:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0

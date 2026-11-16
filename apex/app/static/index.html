@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apex-token" content="{{TOKEN}}">
+<meta name="apex-version" content="{{VERSION}}">
+<title>APEX Control Center</title>
+<meta name="theme-color" content="#060706">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 L29 28 H3 Z' fill='none' stroke='%23b6ff1f' stroke-width='3'/%3E%3Cpath d='M10 22 H22' stroke='%23b6ff1f' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="shell">
+  <nav class="rail" aria-label="Sections">
+    <a class="mark" href="#/overview" aria-label="APEX overview">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 L29 28 H3 Z"/><path d="M10 22 H22"/></svg>
+      <span>APEX</span>
+    </a>
+    <a href="#/overview" data-nav="overview">Overview</a>
+    <div class="rail-group">Trading</div>
+    <a href="#/runners" data-nav="runners">Runners</a>
+    <a href="#/testnet" data-nav="testnet">Testnet account</a>
+    <a href="#/books" data-nav="books">Fund &amp; crypto book</a>
+    <div class="rail-group">Research</div>
+    <a href="#/statarb" data-nav="statarb">Stat arb</a>
+    <a href="#/papers" data-nav="papers">Paper scoring</a>
+    <a href="#/forward" data-nav="forward">Forward tests</a>
+    <a href="#/research" data-nav="research">Registry &amp; verdicts</a>
+    <div class="rail-group">System</div>
+    <a href="#/services" data-nav="services">Services &amp; jobs</a>
+    <a href="#/logs" data-nav="logs">Logs</a>
+    <a href="#/docs" data-nav="docs">Docs</a>
+    <a href="#/audit" data-nav="audit">Control log</a>
+    <a href="#/guide" data-nav="guide" class="help">How to read this</a>
+    <div class="rail-foot">
+      <button class="ghost small" id="btn-stop" title="Stop the Control Center server">Stop app</button>
+      <span class="ver">v{{VERSION}}</span>
+    </div>
+  </nav>
+  <div class="main">
+    <header class="strip" id="strip" aria-live="polite">
+      <div class="strip-state" id="strip-state"><span class="dot wait"></span>Loading</div>
+      <div class="strip-items" id="strip-items"></div>
+      <div class="strip-clock" id="strip-clock"></div>
+    </header>
+    <main id="view" tabindex="-1"></main>
+  </div>
+</div>
+<div id="toasts" aria-live="assertive"></div>
+<dialog id="confirm">
+  <form method="dialog" id="confirm-form">
+    <h3 id="cf-title"></h3>
+    <div id="cf-body"></div>
+    <label id="cf-phrase-wrap" hidden>Type <code id="cf-phrase"></code> to confirm
+      <input id="cf-input" autocomplete="off" spellcheck="false">
+    </label>
+    <menu>
+      <button value="cancel" class="ghost" id="cf-cancel">Cancel</button>
+      <button value="ok" id="cf-ok">Confirm</button>
+    </menu>
+  </form>
+</dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>

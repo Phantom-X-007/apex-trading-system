@@ -559,6 +559,7 @@ def _max_all_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
 # stack_max_1k (docs/HL_EDGE.md section 69, registered 2026-11-13, operations): stack_max's rules with each sleeve concentrated onto the legs a
 # $1,000 account can hold, so the testnet copy can track its targets. Paper twin at a fixed rule equity; the testnet copy at its own equity.
 STATE_MAX_1K = Path("state/hl_core_exec/stack_max_1k")
+STATE_ALL = Path("state/hl_core_exec/stack_all")      # HL_EDGE section 73: stack_max plus the two cluster-235 chassis rules, owner 2026-11-16
 RULE_EQUITY_1K = 1_000.0
 KEEP_MIN_USD = 10.0            # Hyperliquid's minimum order value
 KEEP_USD = 20.0                # each kept leg's size at the rule equity: twice the minimum, room for the net caps and the margin fit to cut it
@@ -594,6 +595,18 @@ def concentrate_carry(base: dict, equity: float) -> dict:
     """The carry targets file concentrated as one sleeve, judged at the weight stack_targets gives it (twice the file's)."""
     kept = concentrate({"carry": {c: 2.0 * float(w) for c, w in base["binance_sleeve_perps"].items()}}, equity)["carry"]
     return {**base, "binance_sleeve_perps": {c: w / 2.0 for c, w in kept.items()}}
+
+
+def _all_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    """stack_all's added sleeves: stack_max's four (trend, ML, macro, bayes_band) plus chassis_robot_breakout and chassis_refined_gold, each at
+    estate_shadow.CHASSIS_STACK_WEIGHT, summed per market (HL_EDGE section 73)."""
+    from ..fund.estate_shadow import chassis_extras
+    a, na = _max_all_extras(now)
+    b, nb = chassis_extras(now)
+    out = dict(a)
+    for c, w in b.items():
+        out[c] = out.get(c, 0.0) + w
+    return out, na + nb
 
 
 def max_sleeves(now: pd.Timestamp) -> Tuple[Dict[str, Dict[str, float]], List[str]]:
@@ -823,6 +836,10 @@ def runner_args(name: str) -> dict:
         # carry and unlocks netted (full_stack_n's targets), the HYPE hedge, the fade, trend, ML, macro and bayes_band: eight parts (2026-11-09, owner)
         return dict(state=STATE_MAX, targets_path=TARGETS_N, extras=_max_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
                     net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
+    if name == "stack_all":
+        # stack_max's eight parts plus the two chassis rules that passed cluster 235, owner 2026-11-16 (HL_EDGE section 73): same targets, limits, margin target, caps and cut order
+        return dict(state=STATE_ALL, targets_path=TARGETS_N, extras=_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
+                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
     if name == "stack_max_1k":
         # stack_max with each sleeve concentrated as if equity were $1,000 (section 69). The testnet copy concentrates at its own equity instead
         return dict(state=STATE_MAX_1K, targets_path=TARGETS_N, extras=_max_1k_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
@@ -838,12 +855,12 @@ SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
 
 
 def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None,
-           max1k: bool = False) -> dict:
+           max1k: bool = False, everything: bool = False) -> dict:
     """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
     from . import stack_testnet
-    name = "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
+    name = "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
     kw = runner_args(name)
-    if (maxed or max1k) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
+    if (maxed or max1k or everything) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
     with state_lock():                                      # waits for a fast-watch pass, so the two never write this state at once
         r = run(limits_only=limits_only, **kw)

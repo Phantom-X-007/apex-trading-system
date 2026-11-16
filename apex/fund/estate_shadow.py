@@ -547,5 +547,34 @@ def score_chassis(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Tim
     return out
 
 
+CHASSIS_STACK_WEIGHT = 0.12    # each chassis rule in stack_all, the same share bayes_band has in the stacks (cluster 234)
+
+
+def chassis_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = CHASSIS_STACK_WEIGHT, coins=LAB_COINS):
+    """Weights for stack_exec's extras hook: what each cluster-235 chassis rule holds now, each at `weight` across the lab coins, as its record
+    is scored (a coin a twentieth). A coin with stale bars is left out (cash) and named. stack_all trades these (HL_EDGE section 73)."""
+    from .. import chassis_lab as ch
+    from .. import strat_lab as L
+    for fam in CHASSIS:
+        market_check(f"chassis_{fam}", coins)               # crypto perps only, as tested
+    out: Dict[str, float] = {}
+    stale = []
+    per = weight / len(LAB_COINS)
+    for coin in coins:
+        p = Path(root) / f"{coin}_1h.parquet"
+        raw = pd.read_parquet(p) if p.exists() else None
+        if raw is None or not len(raw) or (now - (raw.index[-1] + HOUR)) > pd.Timedelta(hours=LAB_STALE_H):
+            stale.append(coin)
+            continue
+        raw = complete_4h(raw)
+        d = L.clock(raw.assign(volume=raw["volume"].fillna(1.0) if "volume" in raw else 1.0), "4h")
+        for fam, flt in CHASSIS.items():
+            w = ch.weights(d, L.FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), flt, "4h")
+            if len(w) and np.isfinite(w.iloc[-1]) and w.iloc[-1]:
+                out[coin] = out.get(coin, 0.0) + per * float(w.iloc[-1])
+    notes = [f"chassis: {len(stale)} coins without fresh bars this hour"] if stale else []
+    return out, notes
+
+
 if __name__ == "__main__":      # last, so every function run() calls is defined
     print(json.dumps(run(), indent=1, default=str))

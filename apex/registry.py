@@ -26,6 +26,12 @@ class Part:
 
 
 REGISTRY: List[Part] = [
+    Part("stack_all", "execution", "apex/live/stack_exec.py, apex/fund/estate_shadow.py", SHADOW,
+         "HL_EDGE section 73, owner 2026-11-16: stack_max's eight parts plus chassis_robot_breakout and chassis_refined_gold at 0.12 each. Own paper record from its first pass; the testnet account follows it."),
+    Part("xa_pairs", "strategy", "apex/statarb.py, apex/fund/statarb_shadow.py", SHADOW,
+         "Cluster 254, HL_EDGE section 72: 15 cross-asset spreads on builder markets (commodities, indices, XYZ100 against its megacap basket, currencies, sector peers), rolling-OLS z-score reversion on 4h bars. Development -1.99, -1.37 before cost, under its random-side control: fails, holdout locked. Paper forward run from 2026-11-16, verdict at 12 weeks."),
+    Part("xa_pairs_gated", "strategy", "apex/statarb.py, apex/fund/statarb_shadow.py", SHADOW,
+         "Cluster 255: xa_pairs entering only when the reversion pays three round trips and the position is not paying funding. Development -0.47, -0.11 before cost: fails, holdout locked. Paper forward run from 2026-11-16, verdict at 12 weeks."),
     # ---------------------------------------------------------------- return sources
     Part("crypto_book", "strategy", "apex/live/crypto_book.py", FUNDED,
          "xs_carry + xs_mom + ts_trend. Survivorship-free backtest Sharpe 0.77. Clustered DSR about 0, so it must earn it forward in the 12-week paper run. Warning from cluster 42: that benchmark ranks on Binance funding, and the paper book ranks on Hyperliquid's, where the same carry idea scored 0.07 in development, so the paper run may understate or miss what was tested."),

@@ -12,6 +12,8 @@ Agent workflow: [`AGENTS.md`](AGENTS.md), [Astra configuration](docs/AGENT_WORKF
 
 Current priorities and known gaps: [project-wide operations and rules audit](docs/PROJECT_AUDIT_2026-11-12.md).
 
+Control Center: double-click `APEX Control Center.bat` for the live dashboard and operator controls ([docs/CONTROL_CENTER.md](docs/CONTROL_CENTER.md)).
+
 Recent completion: [testnet tracking and order gates](docs/TESTNET_TRACKING.md), [xyz opening-range research](docs/XYZ_ORB.md), and [closed-day tape compaction](docs/TAPE_COMPACTION.md).
 
 ## Components

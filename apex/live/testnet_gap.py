@@ -624,7 +624,7 @@ def execution_line(g: dict) -> str:
             f"{e['minimum_skips']} skipped below minimum; {e['no_book_rejections']} no-book rejections")
 
 
-STACK_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k")    # as stack_testnet.RUNNERS
+STACK_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all")    # as stack_testnet.RUNNERS
 
 
 def live_runner(exec_dir: Path = EXEC, default: str = "stack_max") -> str:

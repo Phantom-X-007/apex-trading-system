@@ -1,0 +1,269 @@
+"""Control Center: access, controls and readers, on temporary state folders only. Nothing here touches the real state/ or the network."""
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from apex.app import controls as C
+from apex.app import data as D
+from apex.app import server as S
+
+TOKEN = "t" * 40
+
+
+@pytest.fixture()
+def root(tmp_path, monkeypatch):
+    """A miniature checkout: two runners (one with a testnet copy), the testnet folder and the two command-inbox books."""
+    st = tmp_path / "state"
+    for r in ("stack_max", "paper"):
+        d = st / "hl_core_exec" / r
+        d.mkdir(parents=True)
+        (d / "last_run.json").write_text(json.dumps({"ran": "2026-11-16T02:00:00", "status": "traded", "margin_use": 0.5}))
+        (d / "risk.json").write_text(json.dumps({"peak": 10100, "day": "2026-11-16", "day_start": 10000}))
+        (d / "journal.jsonl").write_text("\n".join(json.dumps({"ran": f"2026-11-1{i}T02:00:00", "equity": 10000 + 10 * i, "status": "traded", "orders": [], "fills": []}) for i in range(5)) + "\n")
+        (d / "paper_venue.json").write_text(json.dumps({"equity": 10040, "qty": {"BTC": -0.01, "ETH": 1.0}, "px": {"BTC": 60000, "ETH": 2000}}))
+    tn = st / "hl_core_exec" / "stack_max" / "testnet"
+    tn.mkdir()
+    (tn / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-15T21:00:00", "equity": 1000, "status": "traded", "marks": {"testnet": {"SOL": 70}}}) + "\n")
+    (tn / "owned.json").write_text(json.dumps({"perp": {"SOL": 2.0}, "at": "2026-11-16T01:20:00"}))
+    (st / "testnet").mkdir()
+    (st / "testnet" / "runner.txt").write_text("stack_max\n")
+    (st / "testnet" / "gear.txt").write_text("2\n")
+    (st / "testnet" / "run.ps1").write_text('$env:HL_TESTNET_KEY = "0x' + "ab" * 32 + '"\n')
+    for b in ("fund", "crypto_book"):
+        (st / b / "control" / "commands" / "done").mkdir(parents=True)
+    monkeypatch.setattr(D, "ROOT", tmp_path)
+    monkeypatch.setattr(D, "STATE", st)
+    monkeypatch.setattr(D, "EXEC", st / "hl_core_exec")
+    monkeypatch.setattr(D, "TESTNET", st / "testnet")
+    monkeypatch.setattr(D, "APP", st / "app")
+    monkeypatch.setattr(D, "BOOKS", {"fund": st / "fund", "crypto_book": st / "crypto_book"})
+    monkeypatch.setattr(C, "AUDIT", st / "app" / "audit.jsonl")
+    monkeypatch.setattr(C, "JOBS_DIR", st / "app" / "jobs")
+    D.CACHE._d.clear()
+    return tmp_path
+
+
+# ------------------------------------------------------------------------------------------------ controls
+def test_halt_and_flatten_write_and_remove_the_runner_flags(root):
+    d = root / "state" / "hl_core_exec" / "stack_max"
+    assert C.execute("runner.halt", {"target": "stack_max", "value": True})["ok"]
+    assert (d / "HALT").exists()
+    assert C.execute("runner.halt", {"target": "stack_max", "value": False})["ok"]
+    assert not (d / "HALT").exists()
+    assert C.execute("runner.flatten", {"target": "stack_max/testnet", "value": True, "confirm": "FLATTEN stack_max/testnet"})["ok"]
+    assert (d / "testnet" / "FLATTEN").exists()
+
+
+def test_flatten_needs_its_phrase_and_the_refusal_is_logged(root):
+    res = C.execute("runner.flatten", {"target": "stack_max", "value": True, "confirm": "yes"})
+    assert not res["ok"] and res["need_confirm"] == "FLATTEN stack_max"
+    assert not (root / "state" / "hl_core_exec" / "stack_max" / "FLATTEN").exists()
+    last = C.audit_tail(1)[0]
+    assert last["action"] == "runner.flatten" and last["ok"] is False and "confirm" not in last["params"]
+
+
+@pytest.mark.parametrize("target", ["../../etc", "stack_max/../paper", "stack_max/shadow", "nope", ""])
+def test_runner_targets_outside_the_known_folders_are_refused(root, target):
+    res = C.execute("runner.halt", {"target": target, "value": True})
+    assert not res["ok"]
+    assert not list(root.rglob("HALT"))
+
+
+def test_flags_need_a_real_boolean(root):
+    assert not C.execute("runner.halt", {"target": "paper", "value": "true"})["ok"]
+
+
+@pytest.mark.parametrize("gear,ok", [(1, True), (2.5, True), (5, True), (0.5, False), (5.5, False), ("nan", False), ("x", False), (None, False)])
+def test_gear_stays_inside_what_the_copy_accepts(root, gear, ok):
+    res = C.execute("testnet.gear", {"value": gear})
+    assert res["ok"] is ok
+    assert (root / "state" / "testnet" / "gear.txt").read_text().strip() == (f"{float(gear):g}" if ok else "2")
+
+
+def test_runner_switch_backs_up_the_old_choice_and_refuses_unknown_runners(root):
+    assert not C.execute("testnet.runner", {"value": "mainnet", "confirm": "SWITCH mainnet"})["ok"]
+    assert not C.execute("testnet.runner", {"value": "stack_c"})["ok"]             # no phrase
+    assert C.execute("testnet.runner", {"value": "stack_c", "confirm": "SWITCH stack_c"})["ok"]
+    t = root / "state" / "testnet"
+    assert (t / "runner.txt").read_text().strip() == "stack_c"
+    assert [p.read_text().strip() for p in t.glob("runner.txt.bak_*")] == ["stack_max"]
+
+
+def test_force_restart_and_cancel(root):
+    t = root / "state" / "testnet"
+    assert C.execute("testnet.force", {})["ok"] and (t / "FORCE").exists()
+    assert C.execute("testnet.restart", {})["ok"] and (t / "RESTART").exists()
+    assert C.execute("testnet.cancel_flag", {"value": "FORCE"})["ok"] and not (t / "FORCE").exists()
+    assert not C.execute("testnet.cancel_flag", {"value": "gear.txt"})["ok"]
+
+
+def test_clearing_a_refusal_keeps_its_reason(root):
+    ref = root / "state" / "hl_core_exec" / "stack_max" / "testnet" / "REFUSED"
+    assert not C.execute("testnet.clear_refused", {"target": "stack_max", "confirm": "CLEAR stack_max"})["ok"]   # nothing to clear
+    ref.write_text("2026-11-16 account is not what this runner left\n")
+    res = C.execute("testnet.clear_refused", {"target": "stack_max", "confirm": "CLEAR stack_max"})
+    assert res["ok"] and not ref.exists()
+    kept = list(ref.parent.glob("REFUSED.cleared_*"))
+    assert len(kept) == 1 and "not what this runner left" in kept[0].read_text()
+
+
+def test_book_commands_are_validated_then_dropped_in_the_inbox(root):
+    inbox = root / "state" / "fund" / "control" / "commands"
+    assert C.execute("book.command", {"target": "fund", "value": {"cmd": "size_multiplier", "value": 0.5}})["ok"]
+    assert C.execute("book.command", {"target": "crypto_book", "value": {"cmd": "disable_strategy", "strategy": "xs_mom"}})["ok"]
+    for bad in ({"cmd": "set", "key": "risk_pct", "value": 1}, {"cmd": "kill"}, {"cmd": "size_multiplier", "value": 3},
+                {"cmd": "disable_strategy", "strategy": "x"}, {"cmd": "circuit_level", "level": 9}, {"cmd": "disable_symbol", "symbol": "a b/../"}):
+        assert not C.execute("book.command", {"target": "fund", "value": bad})["ok"], bad
+    assert not C.execute("book.command", {"target": "desk", "value": {"cmd": "pause"}})["ok"]
+    assert not C.execute("book.command", {"target": "fund", "value": {"cmd": "flatten_all"}})["ok"]           # phrase missing
+    files = sorted(inbox.glob("*.json"))
+    assert [json.loads(f.read_text()) for f in files] == [{"cmd": "size_multiplier", "value": 0.5}]
+    assert not list(inbox.glob("*.tmp"))
+
+
+def test_the_inbox_command_is_understood_by_the_runner_control(root):
+    from types import SimpleNamespace
+    from apex.live.control import Control
+    C.execute("book.command", {"target": "fund", "value": {"cmd": "pause"}})
+    C.execute("book.command", {"target": "fund", "value": {"cmd": "circuit_level", "level": 2}})
+    ctl = Control(root / "state" / "fund" / "control", SimpleNamespace())
+    done = ctl.poll_inbox()
+    assert all(r["ok"] for r in done) and ctl.state.paused and ctl.state.level == 2
+
+
+def test_commands_sent_in_one_second_run_in_the_order_sent(root):
+    from types import SimpleNamespace
+    from apex.live.control import Control
+    for c in ({"cmd": "pause"}, {"cmd": "resume"}, {"cmd": "size_multiplier", "value": 0.25}, {"cmd": "size_multiplier", "value": 1.5},
+              {"cmd": "disable_strategy", "strategy": "xs_mom"}, {"cmd": "enable_strategy", "strategy": "xs_mom"}) * 5:
+        assert C.execute("book.command", {"target": "crypto_book", "value": c})["ok"]
+    ctl = Control(root / "state" / "crypto_book" / "control", SimpleNamespace())
+    assert len(ctl.poll_inbox()) == 30
+    assert not ctl.state.paused and ctl.state.size_multiplier == 1.5 and not ctl.state.disabled_strategies
+
+
+def test_unknown_actions_and_jobs_are_refused(root):
+    assert not C.execute("shell", {"cmd": "rm -rf /"})["ok"]
+    assert not C.execute("job.run", {"target": "anything"})["ok"]
+
+
+# ------------------------------------------------------------------------------------------------ readers
+def test_readers_build_from_the_files_the_system_writes(root):
+    s = D.runner_summary("stack_max")
+    assert s["equity"] == 10040 and s["curve"][0][1] == 10000 and s["flags"] == {"HALT": False, "FLATTEN": False, "REFUSED": False}
+    det = D.runner_detail("stack_max")
+    assert {p["coin"] for p in det["positions"]} == {"BTC", "ETH"}
+    assert det["exposure"]["gross"] == pytest.approx(2600)
+    tn = D.runner_detail("stack_max/testnet")
+    assert tn["positions"][0]["coin"] == "SOL" and tn["positions"][0]["notional"] == pytest.approx(140)
+    t = D.testnet()
+    assert t["runner"] == "stack_max" and t["gear"] == 2.0 and t["configured"] is True
+
+
+def test_the_testnet_key_never_reaches_any_reader(root):
+    t = json.dumps(D.testnet(), default=str)
+    assert "abab" not in t
+    assert all("run.ps1" not in x["name"] for x in D.logs_list())
+    with pytest.raises(KeyError):
+        D.log_tail("state/testnet/run.ps1")
+
+
+@pytest.mark.parametrize("name", ["../etc/passwd", "state/testnet/run.ps1", "/etc/passwd", "logs/../state/testnet/run.ps1"])
+def test_logs_and_docs_are_whitelisted(root, name):
+    with pytest.raises(KeyError):
+        D.log_tail(name)
+    with pytest.raises(KeyError):
+        D.doc(name)
+
+
+def test_redaction():
+    line = 'HL_TESTNET_KEY="0x' + "1f" * 32 + '" and sk-abcdefghijklmnopqrstu'
+    out = D.redact(line)
+    assert "1f1f1f" not in out and "abcdefghijk" not in out
+    assert D.redact("address 0x4638364eb43798ce22d9179580cbf83290f1f9c3 stays") .endswith("f9c3 stays")
+
+
+def test_health_blocks_group_hl_status_lines():
+    blocks = D.health_blocks(["Runner stack: last traded 1 h ago", "  cash: idle", "Tape lab: 10 days", "Paper scoring: ran"])
+    assert [b["group"] for b in blocks] == ["runner", "tape", "books"] and blocks[0]["detail"] == ["cash: idle"]
+
+
+# ------------------------------------------------------------------------------------------------ the server
+@pytest.fixture()
+def server(root):
+    srv = S.App(("127.0.0.1", 0), TOKEN)
+    srv.port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def _req(srv, path, method="GET", body=None, headers=None):
+    h = {"Host": f"127.0.0.1:{srv.port}", **(headers or {})}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://127.0.0.1:{srv.port}{path}", data=data, method=method, headers=h)
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=5) as r:
+            return r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
+
+
+def test_api_needs_the_token_and_the_local_host_name(server):
+    assert _req(server, "/api/testnet")[0] == 401
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": "wrong" * 8})[0] == 401
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": TOKEN})[0] == 200
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": TOKEN, "Host": "evil.example"})[0] == 421
+    assert _req(server, "/")[0] == 401
+
+
+def test_the_launcher_link_sets_a_strict_cookie(server):
+    code, _, h = _req(server, "/?t=" + TOKEN)
+    assert code == 303 and "HttpOnly" in h["Set-Cookie"] and "SameSite=Strict" in h["Set-Cookie"]
+    code, body, _ = _req(server, "/", headers={"Cookie": f"{S.COOKIE}={TOKEN}"})
+    assert code == 200 and TOKEN.encode() in body
+
+
+def test_controls_refuse_cross_site_posts_even_with_the_cookie(server):
+    body = {"action": "runner.halt", "params": {"target": "paper", "value": True}}
+    ck = {"Cookie": f"{S.COOKIE}={TOKEN}", "Content-Type": "application/json"}
+    assert _req(server, "/api/control", "POST", body, ck)[0] == 401
+    assert _req(server, "/api/control", "POST", body, {**ck, "X-APEX-Token": TOKEN, "Origin": "https://evil.example"})[0] == 403
+    assert _req(server, "/api/control", "POST", body, {"X-APEX-Token": TOKEN, "Content-Type": "text/plain"})[0] == 415
+    code, out, _ = _req(server, "/api/control", "POST", body, {"X-APEX-Token": TOKEN, "Content-Type": "application/json"})
+    assert code == 200 and json.loads(out)["ok"]
+    assert (D.EXEC / "paper" / "HALT").exists()
+
+
+def test_static_files_cannot_escape_their_folder(server):
+    assert _req(server, "/static/../server.py")[0] == 404
+    assert _req(server, "/static/%2e%2e/server.py")[0] == 404
+    assert _req(server, "/static/app.js")[0] == 200
+
+
+def test_a_fee_watch_market_is_cleared_only_when_no_book_trades_it(root, monkeypatch):
+    g = root / "state" / "fund" / "hl_shadow" / "growth_seen.json"
+    g.parent.mkdir(parents=True, exist_ok=True)
+    g.write_text(json.dumps({"on": ["io:PRL", "xyz:GOLD", "io:NVDA", "xyz:NVDA"], "lost": ["io:PRL", "xyz:GOLD", "io:NVDA"]}))
+    (g.parent / "xyz_summary.json").write_text(json.dumps({"ran": "x", "growth_lost": ["io:PRL", "xyz:GOLD", "io:NVDA"]}))
+    monkeypatch.setattr(D, "GROWTH", g)
+    rows = {r["market"]: r for r in D.growth_lost()}
+    assert not rows["io:PRL"]["used_by_books"] and rows["xyz:GOLD"]["used_by_books"] and rows["io:NVDA"]["used_by_books"]
+    assert not C.execute("alert.ack_growth", {"target": "xyz:GOLD"})["ok"]          # an xyz book market stays
+    assert not C.execute("alert.ack_growth", {"target": "io:NVDA"})["ok"]           # paired with xyz:NVDA in twin_gap/dex_gap
+    assert C.execute("alert.ack_growth", {"target": "io:PRL"})["ok"]
+    seen = json.loads(g.read_text())
+    assert seen["lost"] == ["xyz:GOLD", "io:NVDA"] and "io:PRL" not in seen["on"] and "io:PRL" in seen["acknowledged"]
+    assert json.loads((g.parent / "xyz_summary.json").read_text())["growth_lost"] == ["xyz:GOLD", "io:NVDA"]
+    assert not C.execute("alert.ack_growth", {"target": "io:PRL"})["ok"]            # already cleared

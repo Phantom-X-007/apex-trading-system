@@ -1,0 +1,1038 @@
+/* APEX Control Center — front end. No libraries: the page works offline and answers only to this machine. */
+"use strict";
+
+const TOKEN = document.querySelector('meta[name="apex-token"]').content;
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+const view = $("#view");
+const PALETTE = ["#b6ff1f", "#3fe0d0", "#c08cff", "#ffb224", "#ff6fae", "#7fb2ff", "#efff7a", "#ff7a59", "#7dffb3", "#a3ab9c", "#ff9f43", "#2bb3a3"];
+const ACID = "#b6ff1f";
+
+/* ------------------------------------------------------------------------------------------ formatting */
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const isNum = (v) => typeof v === "number" && isFinite(v);
+const DASH = '<span class="faint">–</span>';
+function money(v, d = 2) { return isNum(v) ? (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : DASH; }
+function smoney(v, d = 2) { if (!isNum(v)) return DASH; const s = (v > 0 ? "+" : v < 0 ? "−" : "") + "$" + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }); return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>`; }
+function pct(v, d = 2, signed = true) { if (!isNum(v)) return DASH; const s = (signed && v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v * 100).toFixed(d) + "%"; return signed ? `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>` : s; }
+function upct(v, d = 1) { return isNum(v) ? (v * 100).toFixed(d) + "%" : DASH; }
+function num(v, d = 2) { return isNum(v) ? v.toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: Math.min(d, 0) }) : DASH; }
+function qty(v) { if (!isNum(v)) return DASH; const a = Math.abs(v); return v.toLocaleString("en-US", { maximumFractionDigits: a >= 1000 ? 0 : a >= 1 ? 3 : 6 }); }
+function px(v) { if (!isNum(v)) return DASH; const a = Math.abs(v); return v.toLocaleString("en-US", { maximumFractionDigits: a >= 100 ? 2 : a >= 1 ? 4 : 6 }); }
+function ago(s) {
+  if (!isNum(s)) return DASH;
+  if (s < 60) return Math.round(s) + " s ago";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 172800) return (s / 3600).toFixed(1) + " h ago";
+  return (s / 86400).toFixed(1) + " d ago";
+}
+function ageOf(stamp) {
+  if (!stamp) return null;
+  let t = String(stamp).replace(" ", "T");
+  if (!/[zZ]|[+-]\d\d:?\d\d$/.test(t)) t += "Z";
+  const ms = Date.parse(t);
+  return isFinite(ms) ? (Date.now() - ms) / 1000 : null;
+}
+function when(stamp) {
+  if (!stamp) return DASH;
+  let t = String(stamp).replace(" ", "T");
+  if (!/[zZ]|[+-]\d\d:?\d\d$/.test(t)) t += "Z";
+  const d = new Date(t);
+  if (isNaN(d)) return esc(stamp);
+  return `<span title="${esc(stamp)} UTC">${d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>`;
+}
+const fresh = (s, okBelow, warnBelow) => (!isNum(s) ? "muted" : s <= okBelow ? "ok" : s <= warnBelow ? "warn" : "bad");
+function statusPill(s) {
+  if (!s) return '<span class="pill muted">none</span>';
+  const k = /^(ok|traded|watched|flat|resized|exited|running|ready|PASS|done)$/i.test(s) ? "ok" : /held|skipped|COLLECTING|waiting|handed|queued/i.test(s) ? "wait" : /flatten|error|refused|fail|bad|not installed|disabled|stopped/i.test(s) ? "bad" : "muted";
+  return `<span class="pill ${k}">${esc(s)}</span>`;
+}
+function verdictPill(v) { const k = { CANDIDATE: "ok", PASSED: "ok", FAILED: "bad", COLLECTING: "wait" }[v] || "muted"; return `<span class="pill ${k}">${esc(v)}</span>`; }
+function marginBar(m) { if (!isNum(m)) return DASH; const w = Math.min(100, m * 100); return `<div class="bar ${m >= 1 ? "over" : m >= 0.8 ? "hi" : ""}" title="${(m * 100).toFixed(1)}% margin use"><i style="width:${w}%"></i></div><span class="small num">${(m * 100).toFixed(0)}%</span>`; }
+function wbar(w, max) {
+  if (!isNum(w)) return DASH;
+  const p = Math.min(50, (Math.abs(w) / (max || 0.1)) * 50);
+  return `<div class="wbar"><div class="track"><i class="${w >= 0 ? "l" : "s"}" style="width:${p}%"></i></div><span class="num small" style="min-width:52px;text-align:right">${pct(w, 2)}</span></div>`;
+}
+const runnerLabel = (n) => n.endsWith("/testnet") ? `${n.split("/")[0]} · testnet` : n;
+
+
+/* ------------------------------------------------------------------------------------------ what each account is, in plain words */
+const ACCOUNTS = {
+  fund: { short: "Fund", money: "paper", start: "$100,000 simulated",
+    what: "A simulated hedge fund. Three strategy teams (carry, momentum, trend) each propose positions in about 30 large crypto coins; a CIO gives each team a risk budget, one combined book is built, a risk officer checks it, and it trades every hour on a paper account at real Hyperliquid prices." },
+  crypto_book: { short: "Crypto book", money: "paper", start: "$100,000 simulated",
+    what: "The original paper book of the same three strategies (xs_carry, xs_mom, ts_trend) on the same coins, sized straight from the backtest with no committee in between. It is the registry's one 'funded' strategy: funded with paper money, on a 12-week forward trial. The Fund is checked against it." },
+  paper: { short: "paper (hl_core)", money: "paper", start: "$10,000 simulated",
+    what: "Trades hl_core's daily targets: funding carry across coins plus a HYPE spot-and-short hedge. Flattens itself at a 10% drawdown or a −3% day." },
+  stack: { short: "stack", money: "paper", start: "$10,000 simulated",
+    what: "full_stack: the three best books at full size at once: daily carry, the HYPE hedge and the weekend fade, going on and off at their hours." },
+  stack_c: { short: "stack_c", money: "paper", start: "$10,000 simulated",
+    what: "stack with carry spread across 100 coins and no coin above 5% of capital." },
+  stack_n: { short: "stack_n", money: "paper", start: "$10,000 simulated",
+    what: "stack with the carry and token-unlock books netted against each other first." },
+  stack_max: { short: "stack_max", money: "paper", start: "$10,000 simulated",
+    what: "The largest book: stack_n plus trend, ML, macro and the bayes_band trend sleeve, eight parts in all, with a margin target and net-direction caps." },
+  stack_lab: { short: "stack_lab", money: "paper", start: "$10,000 simulated",
+    what: "stack_c plus the Bayesian trend sleeve, the one estate rule that held in every period tested." },
+  stack_all: { short: "stack_all", money: "paper", start: "$10,000 simulated",
+    what: "Everything that has held up, in one book: stack_max's eight parts (carry, unlocks, HYPE hedge, weekend fade, trend, ML, macro, bayes_band) plus the two chassis trend rules that passed their tests. The testnet account copies this stack." },
+  stack_max_1k: { short: "stack_max_1k", money: "paper", start: "$10,000 simulated",
+    what: "stack_max with every sleeve concentrated as if the account were $1,000, to show a book a small real account could actually hold." },
+};
+function accountInfo(name) {
+  if (name.endsWith("/testnet")) {
+    const base = name.split("/")[0];
+    return { short: `${base} on testnet`, money: "testnet", start: "about $1,000 of demo funds",
+      what: `The Hyperliquid testnet account copying ${base}: real orders and fills on Hyperliquid's practice exchange, with demo money that cannot be withdrawn. Every real leg is the runner's size times the gear. Markets the testnet cannot fill are carried on paper ("shadow legs").` };
+  }
+  const a = ACCOUNTS[name] || { short: name, money: "paper", start: "simulated", what: "A paper runner." };
+  return name.startsWith("stack") ? { ...a, what: a.what + " Flattens itself at a 25% drawdown or a −8% day." } : a;
+}
+function moneyPill(kind) {
+  return kind === "testnet" ? '<span class="pill money-tn" title="Hyperliquid practice exchange: real orders, demo money">testnet demo</span>'
+    : '<span class="pill money-paper" title="Simulated money at real market prices">paper</span>';
+}
+const NO_REAL_MONEY = `<div class="nomoney"><b>No real money is in this system.</b> <span>Paper accounts are simulations at real market prices. The testnet account trades on Hyperliquid's practice exchange with demo funds. There is no mainnet path anywhere in APEX.</span> <a href="#/guide">How to read this app</a></div>`;
+
+
+/* ------------------------------------------------------------------------------------------ what each warning means */
+const ATTENTION = [
+  [/growth mode/i, "A builder market lost Hyperliquid's growth-mode fee discount, so taking trades there now costs about ten times more. It only matters if a scored book trades that market.", "growth"],
+  [/TWAP lifecycle failed/i, "One of the hourly public data reads for the TWAP study failed. It retries on its own next hour; nothing to do unless it repeats for hours.", null],
+  [/stale|gap|old/i, "A record or feed has not updated on time, so its history has a hole. Check Services: the tick, the loop or the tape behind it.", "services"],
+  [/HEDGE GAP/i, "The HYPE spot and its short no longer match, so part of the book is unhedged. The runner fixes it on its next pass; if it persists, look at the runner's notes.", null],
+  [/margin/i, "A runner is using more margin than its cap. The 5-minute watch cuts it back; if it repeats, lower the gear or check the runner.", null],
+  [/failed|error|refused/i, "Something did not complete. Open Logs for the step named here.", "logs"],
+  [/disk|memory|commit/i, "The PC is short of disk or memory, which can stop the tick from starting. Free space or close programs.", "services"],
+];
+function explain(msg) { for (const [rx, means, link] of ATTENTION) if (rx.test(msg)) return { means, link }; return { means: "See Forward tests for the line this comes from.", link: "forward" }; }
+let GROWTH_LOST = null;
+async function attentionList(bad) {
+  if (!bad.length) return "";
+  if (bad.some((b) => /growth mode/i.test(b)) && GROWTH_LOST === null) { try { GROWTH_LOST = (await api("/api/attention")).growth_lost; } catch (_) { GROWTH_LOST = []; } }
+  return `<div class="attn">${bad.map((b) => {
+    const e = explain(b);
+    let action = e.link ? `<a href="#/${e.link}">Open ${e.link}</a>` : "";
+    if (e.link === "growth") {
+      action = (GROWTH_LOST || []).map((g) => g.used_by_books ? `<span class="pill warn" title="${esc(g.why)}">${esc(g.market)} is traded: keep</span>` : act("alert.ack_growth", { target: g.market }, `Clear ${esc(g.market)}`, "ghost small", `title="${esc(g.why)}"`)).join(" ");
+    }
+    return `<div class="attn-item"><div class="msg">${esc(b)}</div><div class="act">${action}</div><div class="means">${esc(e.means)}${e.link === "growth" && GROWTH_LOST ? " " + GROWTH_LOST.map((g) => `${esc(g.market)}: ${esc(g.why)}.`).join(" ") : ""}</div></div>`;
+  }).join("")}</div>`;
+}
+
+/* ------------------------------------------------------------------------------------------ network */
+async function api(path, params) {
+  const q = params ? "?" + new URLSearchParams(params).toString() : "";
+  const r = await fetch(path + q, { headers: { "X-APEX-Token": TOKEN }, cache: "no-store" });
+  const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+  if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+  return body;
+}
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "X-APEX-Token": TOKEN, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  return r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+}
+function toast(title, msg, bad) {
+  const el = document.createElement("div");
+  el.className = "toast" + (bad ? " bad" : "");
+  el.innerHTML = `<b>${esc(title)}</b>${esc(msg || "")}`;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), bad ? 9000 : 5000);
+}
+
+/* ------------------------------------------------------------------------------------------ controls */
+const PHRASE = {
+  "runner.flatten": (p) => (p.value === true ? `FLATTEN ${p.target}` : null),
+  "testnet.runner": (p) => `SWITCH ${p.value}`,
+  "testnet.clear_refused": (p) => `CLEAR ${p.target}`,
+  "book.command": (p) => (p.value && p.value.cmd === "flatten_all" ? `FLATTEN ${p.target}` : null),
+};
+function describe(action, p) {
+  const t = p.target ? runnerLabel(p.target) : "";
+  const dir = p.target ? `state/hl_core_exec/${p.target}/` : "";
+  switch (action) {
+    case "runner.halt":
+      return p.value
+        ? { title: `Halt ${t}`, level: "caution", effect: `Creates <code>${dir}HALT</code>. The runner sends no orders at all from its next pass — no entries, no rebalancing, no exits by its own rules. Its drawdown and day-loss flattens still fire.`, ok: "Halt" }
+        : { title: `Resume ${t}`, level: "safe", effect: `Removes <code>${dir}HALT</code>. The runner trades to its targets again on its next pass.`, ok: "Resume" };
+    case "runner.flatten":
+      return p.value
+        ? { title: `Flatten ${t}`, level: "danger", effect: `Creates <code>${dir}FLATTEN</code>. The 5-minute watch fires a cycle that closes every position (the hourly pass at the latest), and the runner stays flat while the file exists.${t.includes("testnet") ? " <b>This sends real testnet orders.</b>" : ""}`, ok: "Flatten" }
+        : { title: `Lift flatten on ${t}`, level: "caution", effect: `Removes <code>${dir}FLATTEN</code>. The runner rebuilds its book toward its targets on its next scheduled pass.`, ok: "Lift flatten" };
+    case "testnet.gear":
+      return { title: `Set testnet gear to ${p.value}×`, level: "caution", effect: `Writes <code>state/testnet/gear.txt</code> = ${esc(p.value)}. Every real testnet leg becomes ${esc(p.value)}× the runner's size from the next pass that trades. No order adding exposure is sent past 80% margin. Add FORCE to trade to it now.`, ok: "Set gear" };
+    case "testnet.force":
+      return { title: "Force one pass", level: "caution", effect: "Creates <code>state/testnet/FORCE</code>. The next loop pass trades the testnet account to its targets now, then deletes the flag. <b>Sends testnet orders.</b>", ok: "Force a pass" };
+    case "testnet.restart":
+      return { title: "Restart the testnet copy and watch", level: "caution", effect: "Creates <code>state/testnet/RESTART</code>. The scheduled keepalive task (every 15 minutes) stops the testnet copy and the fast watch and starts them on the current code, runner and gear. It waits if a pass holds the runners' lock, so no order is cut off.", ok: "Request restart" };
+    case "testnet.cancel_flag":
+      return { title: `Cancel pending ${p.value}`, level: "safe", effect: `Removes <code>state/testnet/${esc(p.value)}</code> before the loop acts on it.`, ok: "Cancel it" };
+    case "testnet.runner":
+      return { title: `Switch the testnet copy to ${p.value}`, level: "danger", effect: `Writes <code>state/testnet/runner.txt</code> = ${esc(p.value)} (the old value is backed up). On the next restart, ${esc(p.value)} takes the account over through its handover and trades the book to its own targets. <b>Real testnet orders follow.</b> Request a restart afterwards.`, ok: "Switch runner" };
+    case "testnet.clear_refused":
+      return { title: `Clear the refusal on ${p.target}`, level: "danger", effect: `Moves <code>state/hl_core_exec/${esc(p.target)}/testnet/REFUSED</code> aside (kept as REFUSED.cleared_…). The copy was holding because the account or URL was not what it left. It resumes checking and trading on its next pass, so only clear it once you understand the reason.`, ok: "Clear refusal" };
+    case "book.command": {
+      const c = p.value || {}, b = p.target === "fund" ? "the fund" : "the crypto book";
+      const inbox = `<code>state/${esc(p.target)}/control/commands/</code>`;
+      const what = {
+        pause: [`Pause ${b}`, "caution", "No trades at all until resumed; open positions are held."],
+        resume: [`Resume ${b}`, "safe", "Trading resumes on the next cycle."],
+        size_multiplier: [`Size ${b} at ${c.value}×`, "caution", `Every target is scaled by ${esc(c.value)} on the next cycle (0 to 2).`],
+        disable_strategy: [`Take ${c.strategy} out of ${b}`, "caution", `The ${esc(c.strategy)} pod is dropped from the book on the next cycle.`],
+        enable_strategy: [`Put ${c.strategy} back into ${b}`, "safe", `The ${esc(c.strategy)} pod rejoins the book on the next cycle.`],
+        disable_symbol: [`Disable ${c.symbol} in ${b}`, "caution", `${esc(c.symbol)} goes to zero on the next cycle.`],
+        enable_symbol: [`Enable ${c.symbol} in ${b}`, "safe", `${esc(c.symbol)} may be held again.`],
+        circuit_level: [c.level == null ? `Clear the manual circuit level on ${b}` : `Set ${b}'s circuit breaker to level ${c.level}`, "caution", "L1 size ×0.75, L2 ×0.5, L3 ×0.25, L4 no new entries, L5 flatten and halt until reset."],
+        circuit_reset: [`Reset ${b}'s circuit breaker`, "safe", "Clears the automatic and manual levels."],
+        flatten_all: [`Flatten ${b}`, "danger", "Every position is closed on the next cycle and the pods are disabled."],
+      }[c.cmd] || [c.cmd, "caution", ""];
+      return { title: what[0], level: what[1], effect: `${what[2]} Drops one command into ${inbox}; the book runs it on its next hourly cycle and files the result in commands/done/.`, ok: "Send command" };
+    }
+    case "alert.ack_growth":
+      return { title: `Clear ${p.target} from the fee watch`, level: "safe", effect: `${esc(p.target)} lost Hyperliquid's growth-mode fee discount. No scored book trades it, so it changes no result. Clearing removes it from <code>state/fund/hl_shadow/growth_seen.json</code>; it comes back only if it regains the discount and loses it again.`, ok: "Clear it" };
+    case "job.run":
+      return { title: p._title || `Run ${p.target}`, level: p._level || "safe", effect: esc(p._desc || ""), ok: "Run" };
+    default:
+      return { title: action, level: "caution", effect: "", ok: "Confirm" };
+  }
+}
+function confirmDialog(d, phrase) {
+  return new Promise((resolve) => {
+    const dlg = $("#confirm");
+    dlg.className = d.level === "danger" ? "danger" : "";
+    $("#cf-title").textContent = d.title;
+    $("#cf-body").innerHTML = `<div class="effect">${d.effect}</div><div class="small muted">Recorded in the control log. Paper and testnet only.</div>`;
+    $("#cf-ok").textContent = d.ok || "Confirm";
+    $("#cf-ok").className = d.level === "danger" ? "" : d.level === "caution" ? "" : "";
+    const wrap = $("#cf-phrase-wrap"), input = $("#cf-input");
+    wrap.hidden = !phrase;
+    input.value = "";
+    $("#cf-phrase").textContent = phrase || "";
+    const okBtn = $("#cf-ok");
+    const sync = () => { okBtn.disabled = !!phrase && input.value.trim() !== phrase; };
+    input.oninput = sync;
+    sync();
+    dlg.onclose = () => resolve(dlg.returnValue === "ok" ? input.value.trim() : null);
+    dlg.returnValue = "";
+    dlg.showModal();
+    (phrase ? input : okBtn).focus();
+  });
+}
+async function control(action, params) {
+  const d = describe(action, params);
+  const phrase = PHRASE[action] ? PHRASE[action](params) : null;
+  const typed = await confirmDialog(d, phrase);
+  if (typed === null) return null;
+  const clean = Object.fromEntries(Object.entries(params).filter(([k]) => !k.startsWith("_")));
+  if (phrase) clean.confirm = typed;
+  const res = await post("/api/control", { action, params: clean });
+  if (res.ok) {
+    const r = res.result || {};
+    toast(d.title, r.note || (r.file ? `${r.file}: done` : "done"));
+  } else toast(`${d.title}: not done`, res.error, true);
+  refreshNow();
+  return res;
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b || b.disabled) return;
+  e.preventDefault();
+  let params = {};
+  try { params = JSON.parse(b.dataset.params || "{}"); } catch (_) { }
+  control(b.dataset.act, params);
+});
+const act = (action, params, label, cls = "ghost", extra = "") => `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
+
+/* ------------------------------------------------------------------------------------------ charts */
+function niceTicks(lo, hi, n = 4) {
+  const span = hi - lo || Math.abs(hi) || 1;
+  const step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => span / s <= n) || step0;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+function lineChart(el, series, opts = {}) {
+  el.classList.add("chart");
+  const H = opts.height || 220, W = Math.max(320, el.clientWidth || 800);
+  const padL = opts.padL ?? 64, padR = 12, padT = 10, padB = 24;
+  const live = series.filter((s) => s.points && s.points.length && !s.off);
+  if (!live.length) { el.innerHTML = `<div class="empty">${opts.empty || "No data yet."}</div>`; return; }
+  const xs = live.flatMap((s) => [s.points[0][0], s.points[s.points.length - 1][0]]);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs);
+  if (x1 === x0) { x0 -= 3600e3; x1 += 3600e3; }
+  let ys = live.flatMap((s) => s.points.map((p) => p[1]));
+  if (isNum(opts.base)) ys.push(opts.base);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (y1 - y0 < 1e-12) { y0 -= Math.abs(y0) * 0.01 || 1; y1 += Math.abs(y1) * 0.01 || 1; }
+  const padY = (y1 - y0) * 0.06; y0 -= padY; y1 += padY;
+  const X = (t) => padL + ((t - x0) / (x1 - x0)) * (W - padL - padR);
+  const Y = (v) => padT + (1 - (v - y0) / (y1 - y0)) * (H - padT - padB);
+  const fmt = opts.fmt || ((v) => num(v, 2));
+  let g = `<g class="grid">`;
+  for (const v of niceTicks(y0, y1, 4)) g += `<line x1="${padL}" x2="${W - padR}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${padL - 8}" y="${Y(v) + 4}" text-anchor="end">${fmt(v)}</text>`;
+  const days = (x1 - x0) / 86400e3;
+  const tf = (t) => new Date(t).toLocaleString(undefined, days > 2 ? { month: "short", day: "numeric" } : { hour: "2-digit", minute: "2-digit" });
+  for (let i = 0; i <= 4; i++) { const t = x0 + ((x1 - x0) * i) / 4; g += `<text x="${X(t)}" y="${H - 6}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${tf(t)}</text>`; }
+  g += `</g>`;
+  let paths = "";
+  if (isNum(opts.base)) paths += `<line class="base" x1="${padL}" x2="${W - padR}" y1="${Y(opts.base)}" y2="${Y(opts.base)}"/>`;
+  live.forEach((s) => {
+    const d = s.points.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("");
+    if (opts.area && live.length === 1) paths += `<path class="area" fill="${s.color}" d="${d}L${X(s.points[s.points.length - 1][0])},${H - padB}L${X(s.points[0][0])},${H - padB}Z"/>`;
+    paths += `<path class="ln" stroke="${s.color}" d="${d}"/>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label || "chart")}">${g}${paths}<line class="cross" y1="${padT}" y2="${H - padB}" x1="0" x2="0" visibility="hidden"/><g class="dots"></g><rect x="${padL}" y="0" width="${W - padL - padR}" height="${H}" fill="transparent"/></svg><div class="tip" hidden></div>`;
+  const svg = $("svg", el), tip = $(".tip", el), cross = $(".cross", el), dots = $(".dots", el);
+  const nearest = (pts, t) => { let lo = 0, hi = pts.length - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (pts[m][0] < t) lo = m; else hi = m; } return Math.abs(pts[lo][0] - t) <= Math.abs(pts[hi][0] - t) ? pts[lo] : pts[hi]; };
+  svg.addEventListener("mousemove", (ev) => {
+    const r = svg.getBoundingClientRect();
+    const sx = ((ev.clientX - r.left) / r.width) * W;
+    const t = x0 + ((sx - padL) / (W - padL - padR)) * (x1 - x0);
+    const hits = live.map((s) => ({ s, p: nearest(s.points, t) }));
+    const tx = X(hits[0].p[0]);
+    cross.setAttribute("x1", tx); cross.setAttribute("x2", tx); cross.setAttribute("visibility", "visible");
+    dots.innerHTML = hits.map((h) => `<circle cx="${X(h.p[0])}" cy="${Y(h.p[1])}" r="3.2" fill="${h.s.color}"/>`).join("");
+    tip.hidden = false;
+    tip.style.left = (tx / W) * r.width + "px";
+    tip.style.top = (Math.min(...hits.map((h) => Y(h.p[1]))) / H) * r.height + "px";
+    tip.innerHTML = `<div class="muted">${new Date(hits[0].p[0]).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</div>` +
+      hits.slice(0, 10).map((h) => `<div><i style="background:${h.s.color}"></i>${esc(h.s.name || "")}<span style="margin-left:auto">${fmt(h.p[1])}</span></div>`).join("");
+  });
+  svg.addEventListener("mouseleave", () => { tip.hidden = true; dots.innerHTML = ""; cross.setAttribute("visibility", "hidden"); });
+}
+function chartWithLegend(el, series, opts) {
+  el.innerHTML = `<div class="chart"></div><div class="legend"></div>`;
+  const c = $(".chart", el), lg = $(".legend", el);
+  const draw = () => lineChart(c, series, opts);
+  if (series.length > 1) {
+    lg.innerHTML = series.map((s, i) => `<span data-i="${i}" class="${s.off ? "off" : ""}"><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join("");
+    lg.onclick = (e) => { const sp = e.target.closest("span[data-i]"); if (!sp) return; const s = series[+sp.dataset.i]; s.off = !s.off; sp.classList.toggle("off", s.off); draw(); };
+  }
+  draw();
+}
+function spark(points, color) {
+  if (!points || points.length < 2) return '<span class="faint small">–</span>';
+  const vs = points.map((p) => p[1]), lo = Math.min(...vs), hi = Math.max(...vs), t0 = points[0][0], t1 = points[points.length - 1][0];
+  const X = (t) => 2 + ((t - t0) / (t1 - t0 || 1)) * 116, Y = (v) => 28 - ((v - lo) / (hi - lo || 1)) * 26;
+  const c = color || (vs[vs.length - 1] >= vs[0] ? "var(--gain)" : "var(--loss)");
+  return `<svg class="spark" viewBox="0 0 120 30" preserveAspectRatio="none"><polyline stroke="${c}" points="${points.map((p) => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ")}"/></svg>`;
+}
+const growth = (pts) => (pts && pts.length ? pts.map((p) => [p[0], p[1] / pts[0][1]]) : []);
+
+/* ------------------------------------------------------------------------------------------ tables */
+function table(cols, rows, opts = {}) {
+  if (!rows.length) return `<div class="empty">${opts.empty || "Nothing here yet."}</div>`;
+  const id = "t" + Math.random().toString(36).slice(2, 8);
+  const head = cols.map((c, i) => `<th class="${c.n ? "n" : ""} ${c.sort ? "sortable" : ""}" data-i="${i}">${c.h}</th>`).join("");
+  const body = rows.map((r) => `<tr class="${opts.rowClass ? opts.rowClass(r) : ""}" ${opts.rowAttr ? opts.rowAttr(r) : ""}>${cols.map((c) => `<td class="${c.n ? "n" : ""}">${c.f(r)}</td>`).join("")}</tr>`).join("");
+  setTimeout(() => {
+    const t = document.getElementById(id);
+    if (!t) return;
+    t.querySelectorAll("th.sortable").forEach((th) => th.addEventListener("click", () => {
+      const c = cols[+th.dataset.i], dir = th.dataset.dir === "asc" ? "desc" : "asc";
+      th.dataset.dir = dir;
+      const tb = t.tBodies[0], trs = Array.from(tb.rows), idx = rows.map((_, i) => i);
+      idx.sort((a, b) => { const va = c.sort(rows[a]), vb = c.sort(rows[b]); return (va > vb ? 1 : va < vb ? -1 : 0) * (dir === "asc" ? 1 : -1); });
+      idx.forEach((i) => tb.appendChild(trs[i]));
+    }));
+  });
+  return `<div class="tbl-wrap ${opts.scroll ? "scroll-y" : ""}"><table id="${id}" class="${opts.cls || ""}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+const S = (k) => (r) => (isNum(r[k]) ? r[k] : -Infinity);
+
+/* ------------------------------------------------------------------------------------------ markdown (small and safe) */
+function md(src) {
+  const lines = src.replace(/\r/g, "").split("\n");
+  let out = "", i = 0;
+  const inline = (s) => esc(s)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, t, u) => /^(https?:)?\/\//.test(u) ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>` : `<a href="#/docs/${encodeURIComponent(resolveDoc(u))}">${t}</a>`);
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^```/.test(l)) { let b = ""; i++; while (i < lines.length && !/^```/.test(lines[i])) b += lines[i++] + "\n"; i++; out += `<pre><code>${esc(b)}</code></pre>`; continue; }
+    const h = l.match(/^(#{1,4})\s+(.*)/);
+    if (h) { out += `<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`; i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const cells = (s) => s.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      let t = `<div class="tbl-wrap"><table><thead><tr>${cells(l).map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>`;
+      i += 2;
+      while (i < lines.length && /^\s*\|/.test(lines[i])) { t += `<tr>${cells(lines[i]).map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`; i++; }
+      out += t + "</tbody></table></div>"; continue;
+    }
+    if (/^\s*([-*]|\d+\.)\s+/.test(l)) {
+      const ordered = /^\s*\d+\./.test(l); let t = ordered ? "<ol>" : "<ul>";
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
+        let item = lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ""); i++;
+        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*]|\d+\.)\s+/.test(lines[i])) item += " " + lines[i++].trim();
+        t += `<li>${inline(item)}</li>`;
+      }
+      out += t + (ordered ? "</ol>" : "</ul>"); continue;
+    }
+    if (/^>\s?/.test(l)) { let b = ""; while (i < lines.length && /^>\s?/.test(lines[i])) b += lines[i++].replace(/^>\s?/, "") + " "; out += `<blockquote>${inline(b)}</blockquote>`; continue; }
+    if (/^\s*$/.test(l)) { i++; continue; }
+    if (/^-{3,}\s*$/.test(l)) { out += "<hr class=rule>"; i++; continue; }
+    let p = l; i++;
+    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|```|\s*([-*]|\d+\.)\s|\s*\||>)/.test(lines[i])) p += " " + lines[i++];
+    out += `<p>${inline(p)}</p>`;
+  }
+  return out;
+}
+let currentDoc = "";
+function resolveDoc(u) {
+  const clean = u.split("#")[0];
+  if (!clean) return currentDoc;
+  const base = currentDoc.includes("/") ? currentDoc.slice(0, currentDoc.lastIndexOf("/") + 1) : "";
+  const parts = (clean.startsWith("/") ? clean.slice(1) : base + clean).split("/");
+  const st = [];
+  for (const p of parts) { if (p === "..") st.pop(); else if (p && p !== ".") st.push(p); }
+  return st.join("/");
+}
+
+/* ------------------------------------------------------------------------------------------ status strip (always on) */
+let OVERVIEW = null;
+async function refreshStrip() {
+  try {
+    OVERVIEW = await api("/api/overview");
+  } catch (e) {
+    $("#strip-state").innerHTML = `<span class="dot bad"></span>Server unreachable`;
+    $("#strip-items").innerHTML = `<span class="muted">${esc(e.message)}. Start it again with APEX Control Center.bat.</span>`;
+    return;
+  }
+  const o = OVERVIEW, bad = (o.health.bad || []).length, flags = o.flags.length;
+  const st = o.health.at == null ? `<span class="dot wait"></span>Checking…` : bad ? `<span class="dot warn"></span>${bad} need${bad === 1 ? "s" : ""} a look` : `<span class="dot ok"></span>All healthy`;
+  $("#strip-state").innerHTML = st;
+  const SHORT = { stack_testnet: "Testnet copy", fast_watch: "Watch", hl_outcomes_trades: "Trade feed", hl_outcomes_record: "Book recorder" };
+  const loops = o.loops.map((l) => `<span title="${esc(l.label)}${l.pid ? ", PID " + l.pid : ""}: ${l.running === true ? "running" : l.running === false ? "stopped" : "unknown"}"><span class="dot ${l.running === true ? "ok" : l.running === false ? "bad" : "muted"}"></span>${esc(SHORT[l.name] || l.label)}</span>`).join("");
+  document.title = (bad ? `(${bad}) ` : "") + "APEX Control Center";
+  const tapeAge = Math.max(...Object.values(o.tape).map((t) => (isNum(t.age_s) ? t.age_s : 1e9)));
+  const fund = o.ticks.fund || {}, cb = o.ticks.crypto_book || {};
+  $("#strip-items").innerHTML = loops +
+    `<span title="Newest market tape write"><span class="dot ${fresh(tapeAge, 120, 600)}"></span>Tape ${tapeAge < 1e8 ? ago(tapeAge) : "missing"}</span>` +
+    `<span title="Last good fund cycle"><span class="dot ${fresh(fund.age_s, 3900, 7500)}"></span>Fund ${ago(fund.age_s)}</span>` +
+    `<span title="Last good crypto book cycle"><span class="dot ${fresh(cb.age_s, 3900, 7500)}"></span>Crypto ${ago(cb.age_s)}</span>` +
+    (flags ? `<span><span class="pill solid-halt">${flags} flag${flags > 1 ? "s" : ""} set</span></span>` : "");
+}
+function clock() {
+  const d = new Date();
+  $("#strip-clock").innerHTML = `<b>${d.toISOString().slice(11, 16)}</b> UTC &nbsp; <b>${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</b> local`;
+}
+
+/* ------------------------------------------------------------------------------------------ pages */
+const pages = {};
+const UI = { runnerTab: "positions", bookTab: "fund", fwdGroup: "all", regFilter: "all", regSearch: "", papersView: "table", logName: "", logGrep: "", logN: 400, logFollow: true, docName: "", testnetTab: "fills", showInactive: false };
+
+function head(title, sub, actions = "") { return `<div class="page-head"><div><h1>${title}</h1>${sub ? `<div class="sub">${sub}</div>` : ""}</div><div class="actions">${actions}</div></div>`; }
+function flagPills(f) {
+  if (!f) return "";
+  return [f.HALT ? '<span class="pill solid-halt">HALT</span>' : "", f.FLATTEN ? '<span class="pill solid-bad">FLATTEN</span>' : "", f.REFUSED ? '<span class="pill solid-bad">REFUSED</span>' : ""].join(" ");
+}
+function activeCopy(r, tn) { return !r.testnet || (tn && r.base === tn.runner); }
+
+/* ---- overview */
+pages.overview = async () => {
+  const o = OVERVIEW || (await api("/api/overview"));
+  const h = o.health, bad = h.bad || [];
+  const tn = o.testnet || {};
+  const rn = o.runners.filter((r) => !r.error && activeCopy(r, tn));
+  const paperRunners = rn.filter((r) => !r.testnet);
+  const today = paperRunners.reduce((a, r) => a + (isNum(r.day_pnl) ? r.day_pnl : 0), 0);
+  const fund = o.books.fund || {}, cb = o.books.crypto_book || {};
+  const verdict = h.at == null
+    ? `<div class="verdict ok"><div class="glyph">…</div><div><h1>Running the first status check</h1><div class="meta">It reads the tape and every scorer; about ten seconds.</div></div></div>`
+    : `<div class="verdict ${bad.length ? "bad" : "ok"}"><div class="glyph">${bad.length ? bad.length : "✓"}</div><div>
+        <h1>${bad.length ? (bad.length === 1 ? "One thing needs a look." : `${bad.length} things need a look.`) : "Everything is running and inside its limits."}</h1>
+        ${await attentionList(bad)}
+        <div class="meta">Status check ${when(h.at)} (${h.took_s ?? "?"} s, ${h.n_lines} lines). ${act("health.refresh", {}, "Check again", "ghost small")}</div></div></div>`;
+  const figs = [
+    [`Fund ${moneyPill("paper")}`, money(fund.equity), `${smoney(fund.day_pnl)} today, from $100,000 simulated`, ACCOUNTS.fund.what],
+    [`Crypto book ${moneyPill("paper")}`, money(cb.equity), `${smoney(cb.day_pnl)} today, from $100,000 simulated`, ACCOUNTS.crypto_book.what],
+    [`Testnet account ${moneyPill("testnet")}`, money(tn.equity), `${smoney(tn.day_pnl)} today, copying ${esc(tn.runner || "?")} at ${num(tn.gear, 1)}×`, accountInfo((tn.runner || "stack_max") + "/testnet").what],
+    [`Paper runners today`, smoney(today), `${paperRunners.length} runners, $10,000 simulated each`, "The hourly paper runners together: how much their simulated $10,000 accounts made or lost since 00:00 UTC."],
+    ["Operator flags", `<span class="${o.flags.length ? "warnc" : ""}">${o.flags.length}</span>`, o.flags.length ? o.flags.map((f) => `${esc(f.flag)} ${esc(runnerLabel(f.runner))}`).join(", ") : "nothing halted or flattened", "Halt, flatten, pause and circuit-breaker switches currently set by you."],
+  ];
+  const board = boardTable(o.runners, o.books, tn, true);
+  view.innerHTML = verdict +
+    NO_REAL_MONEY +
+    `<div class="figures">${figs.map((f) => `<div class="fig" title="${esc(f[3] || "")}"><div class="k">${f[0]}</div><div class="v">${f[1]}</div><div class="s">${f[2]}</div></div>`).join("")}</div>` +
+    `<div class="grid g-main"><div class="stack">
+      <section class="panel"><div class="panel-head"><h2>Accounts</h2><span class="hint">Hover a name for what it is. Click a row to open it.</span></div>${board}</section>
+      <section class="panel"><div class="panel-head"><h2>Growth of 1, every account</h2><span class="hint">Click a name to hide it</span></div><div id="ov-chart"></div></section>
+     </div><div class="stack">
+      <section class="panel"><h3>Services</h3>${servicesMini(o)}</section>
+      <section class="panel"><h3>Recent controls</h3><div id="ov-audit" class="small muted">Loading…</div></section>
+      <section class="panel"><h3>Machine</h3>${machineMini(o.machine)}</section>
+     </div></div>`;
+  const series = [];
+  rn.forEach((r) => r.curve && r.curve.length > 1 && series.push({ name: runnerLabel(r.name), points: growth(r.curve) }));
+  [fund, cb].forEach((b) => b.curve && b.curve.length > 1 && series.push({ name: b.name === "fund" ? "fund" : "crypto book", points: growth(b.curve) }));
+  series.forEach((s, i) => (s.color = PALETTE[i % PALETTE.length]));
+  chartWithLegend($("#ov-chart"), series, { height: 260, base: 1, fmt: (v) => ((v - 1) * 100).toFixed(1) + "%" });
+  api("/api/audit", { n: 6 }).then((a) => { $("#ov-audit").innerHTML = auditList(a.audit.filter((x) => !String(x.action).startsWith("app.")).slice(0, 6)) || "No controls used yet."; }).catch(() => { });
+};
+function boardTable(runners, books, tn, compact) {
+  const rows = [];
+  runners.forEach((r) => { if (!r.error && (activeCopy(r, tn) || UI.showInactive)) rows.push({ kind: "runner", ...r, inactive: !activeCopy(r, tn) }); });
+  Object.values(books || {}).forEach((b) => !b.error && rows.push({ kind: "book", name: b.name, equity: b.equity, day_pnl: b.day_pnl, day_return: b.day_return, return: b.return, drawdown: b.drawdown, curve: b.curve, control: b.control, health: b.health, ran_age_s: b.health_age_s, status: b.health && b.health.consecutive_errors ? "error" : "ok" }));
+  const cols = [
+    { h: "Account", f: (r) => { const a = accountInfo(r.name); return `<div class="name" title="${esc(a.what)}">${esc(r.kind === "book" ? a.short : runnerLabel(r.name))}${a.money === "testnet" ? " " + moneyPill("testnet") : ""}<small>${r.inactive ? "handed over, no longer trading" : "from " + esc(a.start)}</small></div>`; }, sort: (r) => r.name },
+    { h: "Equity", n: 1, f: (r) => money(r.equity), sort: S("equity") },
+    { h: "Today", n: 1, f: (r) => `${smoney(r.day_pnl)}<div class="small">${pct(r.day_return)}</div>`, sort: S("day_pnl") },
+    { h: "Since start", n: 1, f: (r) => pct(r.return), sort: S("return") },
+    { h: "Drawdown", n: 1, f: (r) => `<span class="${r.drawdown > 0.05 ? "down" : ""}">${upct(r.drawdown, 2)}</span>`, sort: S("drawdown") },
+    { h: "Margin", f: (r) => (r.kind === "book" ? DASH : `<div style="display:flex;gap:6px;align-items:center">${marginBar(r.margin_use)}</div>`), sort: S("margin_use") },
+    { h: "Last cycle", f: (r) => `<div style="white-space:nowrap" title="${esc(r.trigger || "")}">${statusPill(r.status)} <span class="small muted">${ago(r.ran_age_s)}</span></div>${r.trigger ? `<div class="small faint trig">${esc(String(r.trigger))}</div>` : ""}` },
+    { h: "Flags", f: (r) => r.kind === "book" ? [(r.control || {}).paused ? '<span class="pill solid-halt">PAUSED</span>' : "", (r.control || {}).level ? `<span class="pill warn">L${r.control.level}</span>` : ""].join(" ") || '<span class="faint">–</span>' : flagPills(r.flags) || '<span class="faint">–</span>' },
+    { h: "Curve", f: (r) => spark(r.curve) },
+  ];
+  return table(cols, rows, { cls: "board", rowClass: (r) => "click" + (r.inactive ? " dim" : ""), rowAttr: (r) => `data-href="${r.kind === "book" ? "#/books/" + r.name : "#/runner/" + encodeURIComponent(r.name)}"` });
+}
+document.addEventListener("click", (e) => {
+  const g = e.target.closest("[data-goto]");
+  if (g) { if (g.dataset.goto === "reload") location.reload(); else location.hash = g.dataset.goto; return; }
+  const tr = e.target.closest("tr[data-href]");
+  if (tr && !e.target.closest("button,a,input,select")) location.hash = tr.dataset.href;
+});
+function servicesMini(o) {
+  const rows = o.loops.map((l) => `<div class="control-row"><div class="what"><b>${esc(l.label)}</b><span>${l.pid ? "PID " + l.pid : "no PID file"}${l.proc ? ` · ${l.proc.rss_mb} MB` : ""}</span></div>${l.running === true ? '<span class="pill ok">running</span>' : l.running === false ? '<span class="pill bad">stopped</span>' : '<span class="pill muted">unknown</span>'}</div>`).join("");
+  const tape = Object.entries(o.tape).map(([k, t]) => `<span title="${esc(t.file || "")}"><span class="dot ${fresh(t.age_s, 120, 600)}"></span>${k} ${ago(t.age_s)}</span>`).join(" &nbsp; ");
+  return rows + `<div class="control-row"><div class="what"><b>Market tape</b><span>${tape}</span></div></div><div style="margin-top:10px"><a href="#/services">All services, tasks and jobs</a></div>`;
+}
+function machineMini(m) {
+  if (!m) return "";
+  return `<div class="small">${[["Disk free", isNum(m.disk_free_gb) ? m.disk_free_gb + " GB" : null], ["Memory", isNum(m.mem_used_pct) ? m.mem_used_pct + "% used" : null], ["Commit free", isNum(m.commit_free_gb) ? m.commit_free_gb + " GB" : null], ["CPU", isNum(m.cpu_pct) ? m.cpu_pct + "%" : null], ["Python", m.python]].filter((x) => x[1]).map((x) => `<div class="control-row" style="padding:6px 0"><span class="muted">${x[0]}</span><span class="num">${esc(x[1])}</span></div>`).join("")}</div>`;
+}
+function auditList(rows) {
+  return rows.map((a) => `<div class="control-row" style="padding:7px 0"><div class="what"><b style="font-weight:500">${esc(a.action)} ${esc(a.params && (a.params.target || "") || "")} ${a.params && a.params.value !== undefined ? esc(typeof a.params.value === "object" ? a.params.value.cmd : a.params.value) : ""}</b><span>${when(a.t)}</span></div>${a.ok ? '<span class="pill ok">done</span>' : `<span class="pill bad" title="${esc(a.error || "")}">refused</span>`}</div>`).join("");
+}
+
+/* ---- runners list */
+pages.runners = async () => {
+  const [r, o] = await Promise.all([api("/api/runners"), OVERVIEW ? Promise.resolve(OVERVIEW) : api("/api/overview")]);
+  const tn = o.testnet || {};
+  view.innerHTML = head("Runners", "The stack runners trade paper books hourly from the same targets; one of them is copied to the Hyperliquid testnet account. The 5-minute watch checks their limits between passes.",
+    `<label class="small muted"><input type="checkbox" id="show-inactive" ${UI.showInactive ? "checked" : ""}> show handed-over testnet copies</label>`) +
+    `<section class="panel">${boardTable(r.runners, {}, tn)}</section>
+     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Equity, paper runners</h2></div><div id="rn-chart"></div></section>`;
+  $("#show-inactive").onchange = (e) => { UI.showInactive = e.target.checked; render(); };
+  const series = r.runners.filter((x) => !x.error && !x.testnet && x.curve && x.curve.length > 1).map((x, i) => ({ name: x.name, points: x.curve, color: PALETTE[i % PALETTE.length] }));
+  chartWithLegend($("#rn-chart"), series, { height: 280, fmt: (v) => "$" + num(v, 0) });
+};
+
+/* ---- one runner */
+pages.runner = async (name) => {
+  const r = await api("/api/runner", { name });
+  const testnet = r.testnet;
+  const f = r.flags || {};
+  const controls = `
+    <div class="control-row"><div class="what"><b>Halt</b><span>${f.HALT ? "Halted: no orders are sent. Its own limit flattens still fire." : "Stop every order from this runner until resumed."}</span></div>
+      ${f.HALT ? act("runner.halt", { target: name, value: false }, "Resume", "halt on") : act("runner.halt", { target: name, value: true }, "Halt", "halt")}</div>
+    <div class="control-row"><div class="what"><b>Flatten</b><span>${f.FLATTEN ? "Flatten in force: the runner closes everything and stays flat." : "Close every position within minutes and stay flat."}</span></div>
+      ${f.FLATTEN ? act("runner.flatten", { target: name, value: false }, "Lift flatten", "danger on") : act("runner.flatten", { target: name, value: true }, "Flatten", "danger")}</div>
+    ${r.has_testnet ? `<div class="control-row"><div class="what"><b>Testnet copy</b><span>This runner's testnet account folder.</span></div><a href="#/runner/${encodeURIComponent(name + "/testnet")}">Open</a></div>` : ""}
+    ${testnet ? `<div class="control-row"><div class="what"><b>Gear, force, restart</b><span>Account-wide testnet settings.</span></div><a href="#/testnet">Testnet page</a></div>` : ""}`;
+  const figs = [
+    ["Equity", money(r.equity), `peak ${money(r.peak)}`],
+    ["Today", smoney(r.day_pnl), pct(r.day_return)],
+    ["Since start", pct(r.return), `from ${money(r.start_equity)}`],
+    ["Drawdown", upct(r.drawdown, 2), `worst ${upct(r.max_dd, 2)}`],
+    ["Margin use", upct(r.margin_use, 1), r.exposure ? `gross ${num(r.exposure.gross_x, 2)}× · net ${num(r.exposure.net_x, 2)}×` : ""],
+    ["Funding", smoney(r.funding_paid), testnet ? `shadow equity ${money(r.shadow_equity)}` : "paid (−) or received (+)"],
+  ];
+  const ai = accountInfo(name);
+  view.innerHTML = head(`${esc(runnerLabel(name))} ${moneyPill(ai.money)} ${flagPills(f)}`,
+    `<span class="what">${esc(ai.what)} Started with ${esc(ai.start)}.</span><br>${statusPill(r.status)} last cycle ${when(r.ran)} (${ago(r.ran_age_s)})${r.trigger ? ", trigger: " + esc(r.trigger) : ""}. Last traded ${ago(r.traded_age_s)}. 5-minute watch ${statusPill(r.fast.status)} ${ago(r.fast.age_s)}.`,
+    `<button class="ghost" data-goto="#/runners">All runners</button>`) +
+    `<div class="figures">${figs.map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v">${x[1]}</div><div class="s">${x[2]}</div></div>`).join("")}</div>
+    <div class="grid g-main">
+      <section class="panel"><div class="panel-head"><h2>Equity</h2><span class="hint">${r.cycles_n} journal cycles</span></div><div id="rd-chart"></div></section>
+      <section class="panel"><h3>Controls</h3>${controls}
+        ${(r.notes || []).length || (r.fast.reasons || []).length ? `<hr class="rule"><h4>Notes</h4><ul class="small" style="padding-left:16px;margin:6px 0">${[...r.notes, ...r.fast.reasons].map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+        ${r.funding_stopped && r.funding_stopped.length ? `<div class="small muted">Funding stop holds out: ${r.funding_stopped.map(esc).join(", ")}</div>` : ""}
+      </section>
+    </div>
+    <section class="panel" style="margin-top:16px">
+      <div class="tabs" id="rd-tabs">${[["positions", `Positions (${r.positions.length})`], ["cycles", "Cycles"], ["tickets", "Order tickets"], ["targets", "Targets"], ["raw", "Funding stops, fade legs, last run"]].map(([k, t]) => `<button data-tab="${k}" class="${UI.runnerTab === k ? "on" : ""}">${t}</button>`).join("")}</div>
+      <div id="rd-body"></div>
+    </section>`;
+  lineChart($("#rd-chart"), [{ name: runnerLabel(name), points: r.curve, color: ACID }], { height: 240, area: true, base: r.start_equity, fmt: (v) => "$" + num(v, 0) });
+  const body = $("#rd-body");
+  const drawTab = () => {
+    $$("#rd-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === UI.runnerTab));
+    if (UI.runnerTab === "positions") body.innerHTML = positionsBlock(r.positions, r.exposure, testnet);
+    if (UI.runnerTab === "cycles") body.innerHTML = cyclesTable(r.cycles);
+    if (UI.runnerTab === "tickets") body.innerHTML = `<pre class="block" style="max-height:560px">${hlLog(r.tickets.slice().reverse().join("\n"))}</pre>`;
+    if (UI.runnerTab === "targets") {
+      const t = Object.entries(r.extra_applied || {}).map(([coin, w]) => ({ coin, w })).sort((a, b) => Math.abs(b.w) - Math.abs(a.w));
+      const mx = Math.max(0.01, ...t.map((x) => Math.abs(x.w)));
+      body.innerHTML = `<p class="small muted">The overlay weights applied on the last pass (share of equity).</p>` + table([{ h: "Market", f: (x) => esc(x.coin), sort: (x) => x.coin }, { h: "Weight", f: (x) => wbar(x.w, mx), sort: (x) => x.w }], t, { scroll: true, empty: "No overlay targets on the last pass." });
+    }
+    if (UI.runnerTab === "raw") body.innerHTML = `<div class="grid g3"><div><h4>Last run</h4><pre class="block">${esc(JSON.stringify(r.last_run, null, 1))}</pre></div><div><h4>Funding stops</h4><pre class="block">${esc(JSON.stringify(r.funding_stop, null, 1))}</pre></div><div><h4>Fade legs</h4><pre class="block">${esc(JSON.stringify(r.fade_legs_detail, null, 1))}</pre><h4 style="margin-top:12px">Files</h4><div class="small muted">${r.files.map(esc).join(", ")}</div></div></div>`;
+  };
+  $("#rd-tabs").onclick = (e) => { const b = e.target.closest("button[data-tab]"); if (b) { UI.runnerTab = b.dataset.tab; drawTab(); } };
+  drawTab();
+};
+function positionsBlock(pos, ex, testnet) {
+  if (!pos.length) return '<div class="empty">Flat: no positions.</div>';
+  const mx = Math.max(0.01, ...pos.map((p) => Math.abs(p.weight || 0)));
+  const groups = {};
+  pos.forEach((p) => { const g = p.venue; groups[g] = groups[g] || { n: 0, net: 0, gross: 0 }; groups[g].n++; groups[g].net += p.notional || 0; groups[g].gross += Math.abs(p.notional || 0); });
+  const sum = ex ? `<div class="figures" style="margin-bottom:14px">${[["Long", money(ex.long, 0)], ["Short", money(-ex.short, 0)], ["Net", smoney(ex.net, 0)], ["Gross", `${money(ex.gross, 0)} <span class="small muted">${num(ex.gross_x, 2)}×</span>`], ...Object.entries(groups).map(([g, v]) => [`${g} (${v.n})`, `${smoney(v.net, 0)} <span class="small muted">net</span>`])].map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v" style="font-size:19px">${x[1]}</div></div>`).join("")}</div>` : "";
+  const cols = [
+    { h: "Market", f: (p) => `<b>${esc(p.coin)}</b>${testnet ? ` <span class="pill ${p.leg === "real" ? "ok" : "muted"}">${p.leg}</span>` : ""}`, sort: (p) => p.coin },
+    { h: "Side", f: (p) => `<span class="${p.side === "long" ? "up" : "down"}">${p.side}</span>`, sort: (p) => p.side },
+    { h: "Quantity", n: 1, f: (p) => qty(p.qty), sort: S("qty") },
+    { h: "Mark", n: 1, f: (p) => px(p.px), sort: S("px") },
+    { h: "Notional", n: 1, f: (p) => smoney(p.notional, 0), sort: (p) => Math.abs(p.notional || 0) },
+    { h: "Weight of equity", f: (p) => wbar(p.weight, mx), sort: (p) => p.weight || 0 },
+  ];
+  return sum + table(cols, pos, { scroll: true });
+}
+function cyclesTable(cycles) {
+  return table([
+    { h: "Ran", f: (c) => when(c.ran), sort: (c) => c.ran },
+    { h: "Cycle", f: (c) => `<span class="small mono">${esc(c.cycle || "")}</span>` },
+    { h: "Status", f: (c) => statusPill(c.status) },
+    { h: "Equity", n: 1, f: (c) => money(c.equity), sort: S("equity") },
+    { h: "Orders", n: 1, f: (c) => `${c.fills_ok}/${c.orders}${c.failed ? ` <span class="down">${c.failed} failed</span>` : ""}`, sort: (c) => c.orders },
+    { h: "Notes", f: (c) => `<span class="small">${esc([c.reason && c.reason !== "ok" ? c.reason : "", ...c.notes, ...(c.blocked.length ? ["gate blocked " + c.blocked.join(", ")] : [])].filter(Boolean).join(" · ").slice(0, 300))}</span>` },
+  ], cycles, { scroll: true });
+}
+function hlLog(t) {
+  return esc(t).split("\n").map((l) => /error|traceback|failed|refused|exception|BLOCK/i.test(l) ? `<span class="hl-err">${l}</span>` : /warn|stale|skipped|held/i.test(l) ? `<span class="hl-warn">${l}</span>` : / PASS|\bok\b|traded/i.test(l) ? `<span class="hl-ok">${l}</span>` : l).join("\n");
+}
+
+/* ---- testnet */
+pages.testnet = async () => {
+  const t = await api("/api/testnet");
+  const s = t.summary || {}, st = t.status || {}, gap = t.gap || {}, fl = t.flags || {};
+  const sub = t.runner ? `state/hl_core_exec/${t.runner}/testnet` : "";
+  const ctrl = `
+    <div class="control-row wrap"><div class="what"><b>Gear</b><span>Real legs at gear × the runner's size. Read every pass; 1 to 5.</span></div>
+      <div class="gear"><input type="range" id="gear" min="1" max="5" step="0.5" value="${UI.gearPick ?? t.gear}"><span class="gv" id="gear-v">${num(UI.gearPick ?? t.gear, 1)}×</span><button class="caution small" id="gear-set" ${(UI.gearPick ?? t.gear) === t.gear ? "disabled" : ""}>Set</button></div></div>
+    <div class="control-row"><div class="what"><b>Force one pass</b><span>${fl.FORCE ? "Pending: the next loop pass trades to targets, then removes the flag." : "Trade to targets on the next loop pass (after a gear or balance change)."}</span></div>
+      ${fl.FORCE ? act("testnet.cancel_flag", { value: "FORCE" }, "Cancel", "ghost small") : act("testnet.force", {}, "Force", "caution")}</div>
+    <div class="control-row"><div class="what"><b>Restart copy and watch</b><span>${fl.RESTART ? "Pending: the scheduled keepalive restarts them within 15 minutes." : "Restarts on the current code, runner and gear at keepalive's next scheduled run (every 15 minutes)."}</span></div>
+      ${fl.RESTART ? act("testnet.cancel_flag", { value: "RESTART" }, "Cancel", "ghost small") : act("testnet.restart", {}, "Restart", "caution")}</div>
+    <div class="control-row"><div class="what"><b>Runner followed</b><span>Switching hands the account to another stack runner at the next restart.</span></div>
+      <div class="actions"><select id="tn-runner">${t.runners.map((r) => `<option ${r === (UI.tnPick || t.runner) ? "selected" : ""}>${r}</option>`).join("")}</select><button class="danger small" id="tn-switch" ${(UI.tnPick || t.runner) === t.runner ? "disabled" : ""}>Switch</button></div></div>
+    ${t.runner ? `<div class="control-row"><div class="what"><b>Halt / flatten this account</b><span>Per-account flags in ${esc(sub)}.</span></div><a href="#/runner/${encodeURIComponent(t.runner + "/testnet")}">Open the account</a></div>` : ""}`;
+  const refusedNote = t.refused ? `<section class="panel" style="border-color:rgba(227,115,95,.6);margin-bottom:16px"><h2 class="down">The testnet copy is holding after a refusal</h2><pre class="block">${esc(t.refused)}</pre><div class="actions" style="margin-top:10px">${act("testnet.clear_refused", { target: t.runner }, "Clear refusal", "danger")}</div></section>` : "";
+  const figs = [
+    ["Account equity", money(s.equity), `${smoney(s.day_pnl)} today`],
+    ["Drawdown", upct(s.drawdown, 2), `peak ${money(s.peak)}`],
+    ["Margin use", upct(s.margin_use, 1), `cap 80% for new exposure`],
+    ["Return vs paper", pct(gap.testnet_return), `paper modelled ${pct(gap.paper_return_modelled)} · gap ${pct(gap.gap_to_paper)}`],
+    ["Fills (last 150)", `${(t.fill_stats || {}).ok ?? "–"}<span class="small muted"> ok</span>`, `${(t.fill_stats || {}).failed ?? 0} failed · avg slip ${num((t.fill_stats || {}).avg_slip_bp, 2)} bp`],
+    ["Copy status", statusPill(st.status), `${esc(st.cycle || "")} ${when(st.ran)}`],
+  ];
+  view.innerHTML = head(`Testnet account ${moneyPill("testnet")} ${flagPills(s.flags)}`,
+    `<span class="what">Real orders on Hyperliquid's practice exchange with demo money that cannot be withdrawn. It copies one paper runner, each real position sized at the runner's size times the gear. Markets the testnet cannot fill are carried on paper as shadow legs.</span><br>Following <b>${esc(t.runner || "nothing")}</b> at <b>${num(t.gear, 1)}×</b>. ${t.configured ? "Identity file present (never read here)." : '<span class="down">state/testnet/run.ps1 is missing: the copy cannot start.</span>'} ${t.address ? `Account <span class="mono">${esc(t.address.slice(0, 8))}…${esc(t.address.slice(-4))}</span>.` : ""}`,
+    `<button class="ghost" id="tn-live">Read the account from the exchange</button>`) + refusedNote +
+    `<div class="figures">${figs.map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v">${x[1]}</div><div class="s">${x[2]}</div></div>`).join("")}</div>
+    <div class="grid g-main">
+      <div class="stack">
+        <section class="panel"><div class="panel-head"><h2>Account equity</h2><span class="hint">real legs plus the paper shadow legs</span></div><div id="tn-chart"></div></section>
+        <section class="panel" id="tn-live-panel" hidden></section>
+      </div>
+      <section class="panel"><h3>Controls</h3>${ctrl}</section>
+    </div>
+    <div class="grid g2" style="margin-top:16px">
+      <section class="panel"><div class="panel-head"><h2>Why testnet differs from paper</h2><span class="hint">${esc(gap.from || "")} to ${esc(gap.to || "")}, ${num(gap.hours, 1)} h</span></div>${waterfall(gap.parts)}<p class="small muted" style="margin-top:10px">${esc(gap.funding_source || "")}</p></section>
+      <section class="panel"><h2>Legs</h2><p class="small muted">Real legs trade on the testnet. Shadow legs are markets the testnet cannot fill (no book, priced off the oracle, or not listed) and are carried on paper.</p>
+        <h4>Real (${(st.real_legs || []).length})</h4><p class="small">${(st.real_legs || []).map(esc).join(", ") || "–"}</p>
+        <h4>Shadow (${(st.shadow_legs || []).length})</h4><p class="small">${(st.shadow_legs || []).map(esc).join(", ") || "–"}</p>
+        ${t.no_book && Object.keys(t.no_book).length ? `<h4>Sent to the shadow for a day</h4><pre class="block">${esc(JSON.stringify(t.no_book, null, 1))}</pre>` : ""}</section>
+    </div>
+    <section class="panel" style="margin-top:16px">
+      <div class="tabs" id="tn-tabs">${[["fills", "Fills"], ["skipped", "Skipped orders"], ["handover", "Copies and handovers"], ["keepalive", "Keepalive log"], ["loop", "Loop log"], ["profit", "Profitability report"]].map(([k, x]) => `<button data-tab="${k}" class="${UI.testnetTab === k ? "on" : ""}">${x}</button>`).join("")}</div>
+      <div id="tn-body"></div></section>`;
+  lineChart($("#tn-chart"), [{ name: "testnet", points: s.curve || [], color: ACID }], { height: 240, area: true, base: s.start_equity, fmt: (v) => "$" + num(v, 0) });
+  const g = $("#gear"), gv = $("#gear-v"), gs = $("#gear-set");
+  g.oninput = () => { UI.gearPick = +g.value; gv.textContent = num(+g.value, 1) + "×"; gs.disabled = +g.value === t.gear; };
+  gs.onclick = async () => { const r = await control("testnet.gear", { value: +g.value }); if (r && r.ok) UI.gearPick = null; };
+  const sel = $("#tn-runner"), sw = $("#tn-switch");
+  sel.onchange = () => { UI.tnPick = sel.value; sw.disabled = sel.value === t.runner; };
+  sw.onclick = async () => { const r = await control("testnet.runner", { value: sel.value }); if (r && r.ok) UI.tnPick = null; };
+  $("#tn-live").onclick = () => liveAccount();
+  const body = $("#tn-body");
+  const draw = () => {
+    $$("#tn-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === UI.testnetTab));
+    if (UI.testnetTab === "fills") body.innerHTML = table([
+      { h: "Time", f: (x) => when(x.t), sort: (x) => x.t }, { h: "Market", f: (x) => esc(x.coin), sort: (x) => x.coin },
+      { h: "Side", f: (x) => `<span class="${x.side > 0 ? "up" : "down"}">${x.side > 0 ? "buy" : "sell"}</span>${x.reduce_only ? ' <span class="pill muted">reduce</span>' : ""}` },
+      { h: "Filled", n: 1, f: (x) => qty(x.filled) }, { h: "Price", n: 1, f: (x) => px(x.avg_px) },
+      { h: "Slippage", n: 1, f: (x) => (isNum(x.slippage_bp) ? `${num(x.slippage_bp, 2)} bp` : DASH), sort: S("slippage_bp") },
+      { h: "Fee", n: 1, f: (x) => money(x.fee, 4) },
+      { h: "Result", f: (x) => (x.ok ? '<span class="pill ok">filled</span>' : `<span class="pill bad">failed</span> <span class="small">${esc(String(x.error || "").slice(0, 90))}</span>`) },
+    ], t.fills || [], { scroll: true });
+    if (UI.testnetTab === "skipped") body.innerHTML = table([{ h: "Time", f: (x) => when(x.t) }, { h: "Market", f: (x) => esc(x.coin) }, { h: "Side", f: (x) => (x.side > 0 ? "buy" : "sell") }, { h: "USD", n: 1, f: (x) => money(x.usd) }, { h: "Why", f: (x) => `<span class="small">${esc(x.why || "")}</span>` }], t.skipped || [], { scroll: true });
+    if (UI.testnetTab === "handover") body.innerHTML = table([{ h: "Runner", f: (x) => `<b>${esc(x.runner)}</b>` }, { h: "Status", f: (x) => statusPill(x.status) }, { h: "Last pass", f: (x) => when(x.ran) }, { h: "Handover", f: (x) => (x.handover ? `${esc(x.handover.from)} → ${esc(x.handover.to)} ${when(x.handover.t)}` : DASH) }, { h: "Refusal", f: (x) => (x.refused ? `<span class="down small">${esc(x.refused.slice(0, 120))}</span>` : DASH) }], t.copies || []);
+    if (UI.testnetTab === "keepalive") body.innerHTML = `<pre class="block">${hlLog((t.keepalive || []).slice().reverse().join("\n"))}</pre>`;
+    if (UI.testnetTab === "loop") body.innerHTML = `<pre class="block">${hlLog((t.loop_log || []).slice().reverse().join("\n"))}</pre>`;
+    if (UI.testnetTab === "profit") body.innerHTML = t.profitability ? `<p class="small muted">${esc(t.profitability.file)}</p><pre class="block" style="max-height:520px">${esc(JSON.stringify(t.profitability.data, null, 1))}</pre>` : '<div class="empty">No profitability report yet.</div>';
+  };
+  $("#tn-tabs").onclick = (e) => { const b = e.target.closest("button[data-tab]"); if (b) { UI.testnetTab = b.dataset.tab; draw(); } };
+  draw();
+};
+function waterfall(parts) {
+  if (!parts) return '<div class="empty">No gap measurement yet.</div>';
+  const rows = Object.entries(parts).filter(([, v]) => isNum(v));
+  const mx = Math.max(0.001, ...rows.map(([, v]) => Math.abs(v)));
+  const label = { testnet_prices: "Testnet prices", tracking: "Tracking", funding_testnet: "Funding (testnet)", funding_tracking: "Funding tracking", fees: "Fees", slippage: "Slippage", paper_costs: "Paper costs", rest: "Unexplained" };
+  return `<div class="wf">${rows.map(([k, v]) => `<div class="row"><span>${esc(label[k] || k)}</span><div class="track"><i style="${v >= 0 ? `left:50%;width:${(v / mx) * 50}%;background:var(--gain)` : `right:50%;width:${(-v / mx) * 50}%;background:var(--loss)`}"></i></div><span class="num" style="text-align:right">${pct(v, 2)}</span></div>`).join("")}</div>`;
+}
+async function liveAccount() {
+  const p = $("#tn-live-panel");
+  p.hidden = false;
+  p.innerHTML = `<h2>From the exchange</h2><div class="empty">Reading Hyperliquid testnet…</div>`;
+  try {
+    const a = await api("/api/testnet/live");
+    if (!a.ok) { p.innerHTML = `<h2>From the exchange</h2><div class="down">${esc(a.error)}</div>`; return; }
+    p.innerHTML = `<div class="panel-head"><h2>From the exchange</h2><span class="hint">public clearinghouse read ${when(a.at)}, no key used</span></div>
+      <div class="figures">${[["Account value", money(a.account_value)], ["Unrealised P&L", smoney(a.upnl)], ["Margin used", money(a.margin_used)], ["Open notional", money(a.ntl, 0)], ["Withdrawable", money(a.withdrawable)]].map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v" style="font-size:20px">${x[1]}</div></div>`).join("")}</div>` +
+      table([{ h: "Market", f: (x) => `<b>${esc(x.coin)}</b>`, sort: (x) => x.coin }, { h: "Size", n: 1, f: (x) => `<span class="${x.qty > 0 ? "up" : "down"}">${qty(x.qty)}</span>` }, { h: "Entry", n: 1, f: (x) => px(x.entry) }, { h: "Value", n: 1, f: (x) => money(x.value, 0), sort: S("value") }, { h: "Unrealised", n: 1, f: (x) => smoney(x.upnl), sort: S("upnl") }, { h: "Leverage", n: 1, f: (x) => `${esc(x.lev ?? "")}× ${esc(x.lev_type || "")}` }, { h: "Liquidation", n: 1, f: (x) => px(x.liq) }, { h: "Funding", n: 1, f: (x) => smoney(isNum(x.funding_since_open) ? -x.funding_since_open : null) }], a.positions, { scroll: true });
+  } catch (e) { p.innerHTML = `<h2>From the exchange</h2><div class="down">${esc(e.message)}</div>`; }
+}
+
+/* ---- fund and crypto book */
+pages.books = async (which) => {
+  if (which && which !== UI.bookTab) { UI.bookTab = which; UI.bkSize = UI.bkLvl = UI.bkSym = null; }
+  const b = await api("/api/book", { name: UI.bookTab });
+  const c = b.control || {};
+  const nm = UI.bookTab === "fund" ? "fund" : "crypto book";
+  const strat = (b.strategies || []).map((s) => {
+    const off = (c.disabled_strategies || []).includes(s);
+    return `<div class="control-row"><div class="what"><b>${esc(s)}</b><span>${off ? "Out of the book" : "In the book"}${b.last_cycle && b.last_cycle.budgets && isNum(b.last_cycle.budgets[s]) ? ` · risk budget ${num(b.last_cycle.budgets[s], 2)}` : ""}</span></div>${off ? act("book.command", { target: UI.bookTab, value: { cmd: "enable_strategy", strategy: s } }, "Put back", "ghost small") : act("book.command", { target: UI.bookTab, value: { cmd: "disable_strategy", strategy: s } }, "Take out", "caution small")}</div>`;
+  }).join("");
+  const ctrl = `
+    <div class="control-row"><div class="what"><b>Trading</b><span>${c.paused ? "Paused: no trades until resumed." : "Trading each hourly cycle."}</span></div>${c.paused ? act("book.command", { target: UI.bookTab, value: { cmd: "resume" } }, "Resume", "halt on") : act("book.command", { target: UI.bookTab, value: { cmd: "pause" } }, "Pause", "halt")}</div>
+    <div class="control-row"><div class="what"><b>Size multiplier</b><span>Now ${num(c.size_multiplier ?? 1, 2)}× on every target.</span></div><div class="actions"><input id="bk-size" type="number" min="0" max="2" step="0.05" value="${UI.bkSize ?? c.size_multiplier ?? 1}" style="width:80px"><button class="caution small" id="bk-size-set">Set</button></div></div>
+    <div class="control-row"><div class="what"><b>Circuit breaker</b><span>Level ${c.level ?? 0}${c.manual_level != null ? " (manual)" : c.auto_level ? " (automatic)" : ""}. Size L1 ×0.75, L2 ×0.5, L3 ×0.25, L4 no entries, L5 flat.</span></div><div class="actions"><select id="bk-lvl">${[0, 1, 2, 3, 4, 5].map((l) => `<option ${l === (UI.bkLvl ?? c.level ?? 0) ? "selected" : ""}>${l}</option>`).join("")}</select><button class="caution small" id="bk-lvl-set">Set</button>${act("book.command", { target: UI.bookTab, value: { cmd: "circuit_reset" } }, "Reset", "ghost small")}</div></div>
+    ${strat}
+    <div class="control-row"><div class="what"><b>Disable a market</b><span>${(c.disabled_symbols || []).length ? "Disabled: " + c.disabled_symbols.map((x) => `${esc(x)} ${act("book.command", { target: UI.bookTab, value: { cmd: "enable_symbol", symbol: x } }, "enable", "ghost small")}`).join(" ") : "None disabled."}</span></div><div class="actions"><input id="bk-sym" placeholder="e.g. DOGE" style="width:100px" value="${esc(UI.bkSym || "")}"><button class="caution small" id="bk-sym-set">Disable</button></div></div>
+    <div class="control-row"><div class="what"><b>Flatten</b><span>Close every position on the next cycle.</span></div>${act("book.command", { target: UI.bookTab, value: { cmd: "flatten_all" } }, "Flatten", "danger")}</div>`;
+  const figs = [["Equity", money(b.equity), `peak ${money(b.peak)}`], ["Today", smoney(b.day_pnl), pct(b.day_return)], ["Since start", pct(b.return), `from ${money(b.start_equity)}`], ["Drawdown", upct(b.drawdown, 2), `worst ${upct(b.max_dd, 2)}`], ["Gross", `${num(b.exposure.gross_x, 2)}×`, `net ${num(b.exposure.net_x, 2)}× · ${b.exposure.n} markets`], ["Last cycle", statusPill(b.health.reason || (b.health.consecutive_errors ? "error" : "ok")), `${ago(b.health_age_s)} · ${b.health.consecutive_errors || 0} errors in a row`]];
+  const pend = (b.commands_pending || []).length ? `<div class="small warnc" style="margin:8px 0">${b.commands_pending.length} command${b.commands_pending.length > 1 ? "s" : ""} waiting for the next cycle: ${b.commands_pending.map((x) => esc(x.cmd)).join(", ")}</div>` : "";
+  view.innerHTML = head(`${UI.bookTab === "fund" ? "Fund" : "Crypto book"} ${moneyPill("paper")} ${c.paused ? '<span class="pill solid-halt">PAUSED</span>' : ""} ${c.level ? `<span class="pill warn">CIRCUIT L${c.level}</span>` : ""}`,
+    `<span class="what">${esc(ACCOUNTS[UI.bookTab].what)}</span> Started with ${ACCOUNTS[UI.bookTab].start}; nothing here is real money. ${UI.bookTab === "fund" ? "Compare it with the Crypto book: same strategies, built the plain way." : "Compare it with the Fund: the same strategies run through a CIO and a risk officer."}`,
+    `<div class="seg"><button class="${UI.bookTab === "fund" ? "on" : ""}" data-goto="#/books/fund">Fund</button><button class="${UI.bookTab === "crypto_book" ? "on" : ""}" data-goto="#/books/crypto_book">Crypto book</button></div>`) +
+    `<div class="figures">${figs.map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v">${x[1]}</div><div class="s">${x[2]}</div></div>`).join("")}</div>
+     <div class="grid g-main"><div class="stack">
+       <section class="panel"><h2>Equity</h2><div id="bk-chart"></div></section>
+       <section class="panel"><h2>Positions</h2>${positionsBlock(b.positions, b.exposure, false)}</section>
+       <section class="panel"><h2>Recent cycles</h2>${UI.bookTab === "fund" ? table([{ h: "Cycle", f: (x) => esc(x.cycle_id) }, { h: "Equity", n: 1, f: (x) => money(x.equity) }, { h: "Level", n: 1, f: (x) => esc(x.level) }, { h: "Gross", n: 1, f: (x) => num(x.gross, 3) }, { h: "Leverage", n: 1, f: (x) => num(x.leverage, 2) }, { h: "Budgets", f: (x) => `<span class="small">${x.budgets ? Object.entries(x.budgets).map(([k, v]) => `${esc(k)} ${num(v, 2)}`).join(" · ") : ""}</span>` }, { h: "Risk", f: (x) => (x.approved ? '<span class="pill ok">approved</span>' : `<span class="pill warn">${esc(x.reason || "held")}</span>`) }], b.recent, { scroll: true }) : `<pre class="block">${esc(JSON.stringify(b.recent.slice(0, 12), null, 1))}</pre>`}</section>
+     </div><div class="stack">
+       <section class="panel"><h3>Controls</h3><p class="small muted">Each control drops a command for the book's next hourly cycle.</p>${pend}${ctrl}</section>
+       <section class="panel"><h3>Command results</h3>${(b.commands_done || []).length ? b.commands_done.map((x) => `<div class="control-row" style="padding:7px 0"><div class="what"><b style="font-weight:500">${esc((x.command || {}).cmd || x.file)}</b><span>${esc(x.result || x.error || "")}</span></div>${x.ok ? '<span class="pill ok">done</span>' : '<span class="pill bad">refused</span>'}</div>`).join("") : '<div class="empty">No commands run yet.</div>'}</section>
+       ${b.health.warnings && b.health.warnings.length ? `<section class="panel"><h3>Warnings</h3><ul class="small">${b.health.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></section>` : ""}
+     </div></div>`;
+  lineChart($("#bk-chart"), [{ name: nm, points: b.curve, color: ACID }], { height: 250, area: true, base: b.start_equity, fmt: (v) => "$" + num(v, 0) });
+  $("#bk-size").oninput = (e) => (UI.bkSize = e.target.value);
+  $("#bk-lvl").onchange = (e) => (UI.bkLvl = +e.target.value);
+  $("#bk-sym").oninput = (e) => (UI.bkSym = e.target.value);
+  const sent = (r, key) => { if (r && r.ok) UI[key] = null; };
+  $("#bk-size-set").onclick = async () => sent(await control("book.command", { target: UI.bookTab, value: { cmd: "size_multiplier", value: +$("#bk-size").value } }), "bkSize");
+  $("#bk-lvl-set").onclick = async () => sent(await control("book.command", { target: UI.bookTab, value: { cmd: "circuit_level", level: +$("#bk-lvl").value } }), "bkLvl");
+  $("#bk-sym-set").onclick = async () => { const s = $("#bk-sym").value.trim(); if (s) sent(await control("book.command", { target: UI.bookTab, value: { cmd: "disable_symbol", symbol: s } }), "bkSym"); };
+};
+
+/* ---- paper scoring */
+pages.papers = async () => {
+  const [p, e] = await Promise.all([api("/api/papers"), api("/api/estate")]);
+  const books = p.books;
+  const prog = (r) => { const w = Math.min(1, (r.weeks || 0) / (r.verdict_weeks || 12)); return `<div style="display:flex;gap:6px;align-items:center"><div class="bar" style="min-width:60px"><i style="width:${w * 100}%;background:var(--brass)"></i></div><span class="small num">${num(r.weeks, 1)}/${r.verdict_weeks} wk</span></div>`; };
+  const cols = [
+    { h: "Book", f: (r) => `<b>${esc(r.name)}</b>`, sort: (r) => r.name },
+    { h: "Verdict", f: (r) => verdictPill(r.verdict), sort: (r) => r.verdict },
+    { h: "Evidence", f: prog, sort: S("weeks") },
+    { h: "Return", n: 1, f: (r) => pct(r.total_return), sort: S("total_return") },
+    { h: "Annualised", n: 1, f: (r) => ((r.weeks || 0) < 4 ? `<span class="faint" title="Annualising under four weeks of evidence says nothing">${isNum(r.ann_return) ? "n/m" : "–"}</span>` : pct(r.ann_return, 1)), sort: S("ann_return") },
+    { h: "Max DD", n: 1, f: (r) => upct(r.max_dd, 2), sort: S("max_dd") },
+    { h: "Worst day", n: 1, f: (r) => pct(r.worst_day), sort: S("worst_day") },
+    { h: "Verdict due", f: (r) => esc(r.verdict_due || ""), sort: (r) => r.verdict_due || "" },
+    { h: "Curve", f: (r) => spark(r.curve) },
+  ];
+  const group = (g) => books.filter((b) => b.group === g);
+  const multiples = (rows) => `<div class="multiples">${rows.map((r) => `<div class="multiple"><div class="t"><b>${esc(r.name)}</b>${pct(r.total_return)}</div><div class="chart" data-book="${esc(r.name)}"></div><div class="small muted">${verdictPill(r.verdict)} max DD ${upct(r.max_dd, 2)}</div></div>`).join("")}</div>`;
+  view.innerHTML = head("Paper scoring", `Forward paper books scored daily net of modelled costs. A verdict is only read at its registered window; nothing is promoted before. Core books last scored ${ago(p.ran_age_s)}, builder-market books ${ago(p.xyz_ran_age_s)}.`,
+    `<div class="seg"><button class="${UI.papersView === "table" ? "on" : ""}" data-pv="table">Table</button><button class="${UI.papersView === "charts" ? "on" : ""}" data-pv="charts">Charts</button></div>`) +
+    (p.missing.length ? `<div class="panel warnc" style="margin-bottom:16px">Missing: ${p.missing.map(esc).join(", ")}</div>` : "") +
+    `<section class="panel"><div class="panel-head"><h2>Core Hyperliquid books (${group("core").length})</h2><span class="hint">started ${esc(p.start || "")}</span></div>${UI.papersView === "table" ? table(cols, group("core")) : multiples(group("core"))}</section>
+     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Builder-market books (${group("builder").length})</h2><span class="hint">xyz cross-asset perps, weekend fades and gaps</span></div>${UI.papersView === "table" ? table(cols, group("builder")) : multiples(group("builder"))}</section>
+     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Estate shadow rules (${e.rules.length})</h2><span class="hint">last run ${ago(e.ran_age_s)}, last bar ${esc(e.last_bar || "")}; verdict at 26 weeks</span></div>
+     ${table([{ h: "Rule", f: (r) => `<b>${esc(r.name)}</b>${r.design ? `<div class="small muted">${esc(r.design)}</div>` : ""}`, sort: (r) => r.name }, { h: "Cluster", n: 1, f: (r) => esc(r.cluster), sort: S("cluster") }, { h: "Verdict", f: (r) => verdictPill(r.verdict) }, { h: "Weeks", n: 1, f: (r) => num(r.weeks, 1) }, { h: "Closed", n: 1, f: (r) => esc(r.closed ?? "–"), sort: S("closed") }, { h: "Open", n: 1, f: (r) => esc(r.open ?? "–") }, { h: "Net", n: 1, f: (r) => pct(r.total_net), sort: S("total_net") }, { h: "Mean / trade", n: 1, f: (r) => (isNum(r.mean_net_bp) ? num(r.mean_net_bp, 1) + " bp" : DASH) }, { h: "Sharpe", n: 1, f: (r) => num(r.sharpe, 2), sort: S("sharpe") }, { h: "Due", f: (r) => esc(r.verdict_due || "") }], e.rules)}</section>`;
+  $$("[data-pv]").forEach((b) => (b.onclick = () => { UI.papersView = b.dataset.pv; render(); }));
+  if (UI.papersView === "charts") $$(".multiple .chart").forEach((el) => { const r = books.find((x) => x.name === el.dataset.book); lineChart(el, [{ name: r.name, points: r.curve, color: (r.total_return || 0) >= 0 ? ACID : "#ff4f5e" }], { height: 90, padL: 40, base: 1, fmt: (v) => ((v - 1) * 100).toFixed(1) + "%" }); });
+};
+
+
+/* ---- statistical arbitrage */
+pages.statarb = async () => {
+  const s = await api("/api/statarb");
+  const btRow = (b) => b.backtest ? `${pct(b.backtest.dev_total)} <span class="small muted">Sharpe ${num(b.backtest.dev_sharpe, 2)}, before costs ${num(b.backtest.before_cost_sharpe, 2)}</span>` : DASH;
+  const cards = s.books.map((b) => `<div class="multiple" style="padding:14px 16px">
+      <div class="t"><b style="font-size:16px">${esc(b.name)}</b>${verdictPill(b.verdict || "COLLECTING")}</div>
+      <p class="small" style="margin:6px 0 8px;color:#cbd2c3">${esc(b.what)}</p>
+      <div class="small"><span class="muted">Backtest:</span> ${btRow(b)} ${b.backtest ? `<span class="pill ${/PASS/.test(b.backtest.verdict) ? "ok" : "bad"}">${/PASS/.test(b.backtest.verdict) ? "passed" : "failed"}</span>` : ""}</div>
+      <div class="small"><span class="muted">Forward on paper:</span> ${pct(b.total_return)} over ${b.days ?? 0} days, week ${b.weeks ?? 0} of ${b.verdict_weeks ?? 12}${b.holding && b.holding.length ? ` · holding ${b.holding.length}` : ""}</div>
+      <div class="chart" data-sb="${esc(b.name)}" style="margin-top:6px"></div></div>`).join("");
+  const zcell = (z) => isNum(z) ? `<div style="display:flex;gap:8px;align-items:center"><div class="zbar"><span class="mid"></span><i style="left:${50 + Math.max(-1, Math.min(1, z / 4)) * 50}%;background:${Math.abs(z) >= 2 ? "var(--acid)" : "var(--text)"}"></i></div><span class="num small" style="min-width:42px">${num(z, 2)}</span></div>` : DASH;
+  const holdAll = s.books.flatMap((b) => (b.holding || []).map((h) => ({ book: b.name, ...h })));
+  view.innerHTML = head("Statistical arbitrage", `Spread trades across Hyperliquid's builder markets: commodities, indices, an index against its biggest stocks, currencies, sector peers, and assets listed twice. Every book here runs forward on paper from ${esc(s.start || "2026-11-16")}, with no capital and no orders, and none is in a trading stack: each failed its backtest. Last scored ${ago(s.ran_age_s)}.`,
+    act("job.run", { target: "statarb_now", _title: "Score the stat-arb books now", _desc: "Runs the forward scoring and refreshes today's spreads.", _level: "safe" }, "Score now", "ghost")) +
+    (s.missing ? `<div class="panel warnc" style="margin-bottom:16px">Not scored yet: the hourly tick scores these every 4 hours, or press Score now.</div>` : "") +
+    `<section class="panel" style="margin-bottom:16px"><h2>What the tests found</h2>
+      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: <a href="#/docs/docs%2FHL_EDGE.md">docs/HL_EDGE.md</a> sections 72 and 74.</p></section>
+    <div class="multiples" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr));margin-bottom:16px">${cards}</div>
+    <section class="panel"><div class="panel-head"><h2>The spreads right now</h2><span class="hint">z is how many standard deviations a spread is from its 30-day hedge line. Beyond ±2 (the amber marks) the plain book trades it.</span></div>
+    ${table([
+      { h: "Spread", f: (r) => `<b>${esc(r.spread)}</b><div class="small muted">${esc(r.a.join(" + ").replace(/xyz:/g, ""))} vs ${esc(r.b.join(" + ").replace(/xyz:/g, ""))}</div>`, sort: (r) => r.spread },
+      { h: "Family", f: (r) => esc(r.family), sort: (r) => r.family },
+      { h: "z now", f: (r) => zcell(r.z), sort: (r) => Math.abs(r.z || 0) },
+      { h: "Hedge", n: 1, f: (r) => num(r.beta, 2) },
+      { h: "Gap vs cost", n: 1, f: (r) => isNum(r.resid_bp) ? `${num(r.resid_bp, 0)} bp / ${num(r.round_trip_bp, 0)} bp` : DASH, sort: (r) => Math.abs(r.resid_bp || 0) },
+      { h: "7-day funding", n: 1, f: (r) => isNum(r.carry_7d_bp) ? `<span class="${r.carry_7d_bp >= 0 ? "up" : "down"}">${num(r.carry_7d_bp, 1)} bp</span>` : DASH },
+      { h: "Signal", f: (r) => r.signal === "none" ? '<span class="faint">none</span>' : `${esc(r.signal)} ${r.gated_would_enter ? '<span class="pill ok">gate passes</span>' : '<span class="pill muted">gate says no</span>'}` },
+      { h: "Liquid", f: (r) => (r.liquid ? '<span class="up">yes</span>' : '<span class="faint">no</span>') },
+    ], s.now, { empty: "No spreads scored yet." })}</section>
+    <section class="panel" style="margin-top:16px"><h2>What the paper books hold</h2>${table([
+      { h: "Book", f: (h) => esc(h.book) }, { h: "Spread", f: (h) => `<b>${esc(h.spread)}</b>` }, { h: "Position", f: (h) => esc(h.side) },
+      { h: "Since", f: (h) => when(h.since) }, { h: "z at entry", n: 1, f: (h) => num(h.z_at_entry, 2) }, { h: "Hedge", n: 1, f: (h) => num(h.beta, 2) }], holdAll, { empty: "Flat: no spread is open." })}</section>`;
+  $$("[data-sb]").forEach((el) => { const b = s.books.find((x) => x.name === el.dataset.sb); lineChart(el, [{ name: b.name, points: b.curve, color: ACID }], { height: 80, padL: 44, base: 1, fmt: (v) => ((v - 1) * 100).toFixed(1) + "%", empty: "Forward record starts with the first full day." }); });
+};
+
+/* ---- forward tests (hl_status blocks) */
+pages.forward = async () => {
+  const h = await api("/api/health");
+  const blocks = h.blocks.filter((b) => b.group !== "runner");
+  const g = UI.fwdGroup;
+  const show = blocks.filter((b) => g === "all" || b.group === g);
+  view.innerHTML = head("Forward tests", `Every forward experiment, recorder and scorer as the status check reads them (${when(h.at)}). A figure is only judged at its registered look.`,
+    `<div class="seg">${[["all", "All"], ["forward", "Experiments"], ["books", "Books"], ["tape", "Data and recorders"]].map(([k, t]) => `<button data-g="${k}" class="${g === k ? "on" : ""}">${t}</button>`).join("")}</div> ${act("health.refresh", {}, "Check again", "ghost")}`) +
+    ((h.bad || []).length ? `<section class="panel" style="margin-bottom:16px"><h3 class="warnc">Needs attention</h3>${await attentionList(h.bad)}</section>` : "") +
+    `<div class="hblocks">${show.map((b) => `<div class="hblock"><h3>${esc(b.title)}</h3>${b.text ? `<p>${esc(b.text)}</p>` : ""}${b.detail.length ? `<ul>${b.detail.slice(0, 40).map((d) => `<li>${esc(d)}</li>`).join("")}</ul>` : ""}</div>`).join("") || '<div class="empty">The status check has not finished yet.</div>'}</div>`;
+  $$("[data-g]").forEach((b) => (b.onclick = () => { UI.fwdGroup = b.dataset.g; render(); }));
+};
+
+/* ---- research and registry */
+pages.research = async () => {
+  const r = await api("/api/research");
+  const f = UI.regFilter, q = UI.regSearch.toLowerCase();
+  const rows = r.registry.filter((p) => (f === "all" || p.status === f) && (!q || (p.name + " " + p.evidence + " " + p.kind).toLowerCase().includes(q)));
+  const lo = r.ledger_online || {};
+  view.innerHTML = head("Research and registry", "Capital follows evidence: every part of the estate with its status and the evidence behind it, the cluster verdicts from the estate ledger, and the hash-chained forward ledger.") +
+    `<div class="figures">${[["Forward ledger", `${num(r.ledger && r.ledger.entries, 0)}<span class="small muted"> entries</span>`, r.ledger ? `last ${when(r.ledger.last)} · ${esc(r.ledger.kind || "")}` : "not found"], ["Online verification", statusPill(lo.verdict), esc(lo.file || "never run")], ...Object.entries(r.counts).map(([k, v]) => [k.replace("_", " "), v, ""])].map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v">${x[1]}</div><div class="s">${x[2]}</div></div>`).join("")}</div>
+     <section class="panel"><div class="panel-head"><h2>Registry (${rows.length} of ${r.registry.length})</h2><div class="actions"><div class="seg">${["all", ...Object.keys(r.counts)].map((k) => `<button data-f="${k}" class="${f === k ? "on" : ""}">${esc(k.replace("_", " "))}</button>`).join("")}</div><input id="reg-q" placeholder="Search" value="${esc(UI.regSearch)}"></div></div>
+     ${table([{ h: "Part", f: (p) => `<b>${esc(p.name)}</b><div class="small muted mono">${esc(p.source)}</div>`, sort: (p) => p.name }, { h: "Kind", f: (p) => esc(p.kind), sort: (p) => p.kind }, { h: "Status", f: (p) => `<span class="pill ${{ funded: "ok", shadow: "wait", retired: "muted", infrastructure: "muted", no_venue: "warn" }[p.status] || "muted"}">${esc(p.status)}</span>`, sort: (p) => p.status }, { h: "Evidence", f: (p) => `<div class="small" style="max-width:80ch">${esc(p.evidence)}</div>` }], rows, { scroll: true })}</section>
+     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Cluster verdicts</h2><span class="hint"><a href="#/docs/docs%2FESTATE_LEDGER.md">docs/ESTATE_LEDGER.md</a></span></div>
+     ${table([{ h: "Cluster", n: 1, f: (c) => esc(c.clusters), sort: S("cluster") }, { h: "Test", f: (c) => esc(c.title) }, { h: "", f: (c) => `<span class="pill ${c.tag === "pass" ? "ok" : c.tag === "fail" ? "bad" : "muted"}">${c.tag}</span>` }, { h: "Verdict", f: (c) => `<span class="small">${esc(c.verdict)}</span>` }], r.clusters, { scroll: true })}</section>
+     ${lo.tail ? `<section class="panel" style="margin-top:16px"><h3>Online ledger check, last lines</h3><pre class="block">${esc(lo.tail.join("\n"))}</pre></section>` : ""}`;
+  $$("[data-f]").forEach((b) => (b.onclick = () => { UI.regFilter = b.dataset.f; render(); }));
+  const qi = $("#reg-q");
+  qi.oninput = () => { UI.regSearch = qi.value; clearTimeout(qi._t); qi._t = setTimeout(() => { render().then(() => { const n = $("#reg-q"); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }); }, 250); };
+};
+
+/* ---- services */
+pages.services = async () => {
+  const [s, c] = await Promise.all([api("/api/services"), api("/api/controls")]);
+  const m = s.machine, t = s.ticks;
+  const jobs = c.jobs.map((j) => `<div class="control-row"><div class="what"><b>${esc(j.title)}</b><span>${esc(j.desc)}${j.last ? `<br>${j.last.status === "running" ? "started" : "ran"} ${when(j.last.started)} ${j.last.code == null ? "" : j.last.code === 0 ? '<span class="pill ok">finished</span>' : `<span class="pill warn" title="${j.id === "hl_status" ? "exit 1 means the status check listed something that needs a look" : "non-zero exit"}">exit ${j.last.code}</span>`} <a href="#/logs/${encodeURIComponent(j.last.log)}">see output</a>` : ""}</span></div>
+      ${!j.available ? '<span class="pill muted">PC only</span>' : j.running ? '<span class="pill wait">running</span>' : act("job.run", { target: j.id, _title: j.title, _desc: j.desc, _level: j.level }, "Run", j.level === "caution" ? "caution small" : "ghost small")}</div>`).join("");
+  view.innerHTML = head("Services", "The session loops (kept alive by the keepalive task), the scheduled hourly ticks, the market tape and this PC.") +
+    `<div class="grid g2">
+      <section class="panel"><h2>Session loops</h2>${table([{ h: "Loop", f: (l) => `<b>${esc(l.label)}</b><div class="small muted mono">${esc(l.name)}</div>` }, { h: "State", f: (l) => (l.running === true ? '<span class="pill ok">running</span>' : l.running === false ? '<span class="pill bad">stopped</span>' : '<span class="pill muted">unknown</span>') }, { h: "PID", n: 1, f: (l) => esc(l.pid ?? "–") }, { h: "Since", f: (l) => (l.proc ? `<span style="white-space:nowrap">${when(new Date(l.proc.started * 1000).toISOString())}</span>` : DASH) }, { h: "Memory", n: 1, f: (l) => (l.proc ? l.proc.rss_mb + " MB" : DASH) }], s.loops)}
+        <p class="small muted" style="margin-top:10px">A loop holds state/locks/&lt;name&gt;.lock while it lives. A stopped loop is restarted by the scheduled keepalive within 15 minutes; "Run keepalive now" below can start a missing loop sooner.</p></section>
+      <section class="panel"><h2>Scheduled tasks</h2>${table([{ h: "Task", f: (x) => `<b>${esc(x.name)}</b>` }, { h: "Status", f: (x) => (x.status === "not installed" && /outcome/i.test(x.name) ? '<span class="pill muted" title="Keepalive runs this loop instead">via keepalive</span>' : statusPill(x.status)) }, { h: "Last run", f: (x) => esc(x.last_run || "–") }, { h: "Last result", f: (x) => taskResult(x) }, { h: "Next run", f: (x) => esc(x.next_run || "–") }], s.tasks)}</section>
+      <section class="panel"><h2>Hourly ticks</h2>
+        <div class="control-row"><div class="what"><b>Fund tick</b><span>last ok ${when(t.fund.last_ok)} (${ago(t.fund.age_s)}) · ${t.fund.errors || 0} errors in a row ${t.fund.running ? "· running now" : ""}</span></div>${statusPill(t.fund.reason)}</div>
+        <div class="control-row"><div class="what"><b>Crypto book tick</b><span>last ok ${when(t.crypto_book.last_ok)} (${ago(t.crypto_book.age_s)}) · ${t.crypto_book.errors || 0} errors in a row${t.crypto_book.last_error ? `<br>last error ${when(t.crypto_book.last_error_at)}: ${esc(t.crypto_book.last_error)}` : ""}</span></div>${statusPill(t.crypto_book.errors ? "error" : "ok")}</div>
+        <div class="control-row"><div class="what"><b>5-minute watch</b><span>${when(t.fast_watch.ran)} · every ${esc(t.fast_watch.every_min ?? "?")} min · ${Object.entries(t.fast_watch.runners || {}).map(([k, v]) => `${esc(k)} ${esc(v.status)}`).join(", ")}</span></div>${statusPill(t.fast_watch.status)}</div>
+        <h4 style="margin-top:12px">Fund tick log</h4><pre class="block" style="max-height:240px">${hlLog(t.fund.log.slice(-25).reverse().join("\n"))}</pre></section>
+      <section class="panel"><h2>Market tape and machine</h2>${table([{ h: "Feed", f: (x) => esc(x[0]) }, { h: "Newest file", f: (x) => `<span class="mono small">${esc(x[1].file || "none today")}</span>` }, { h: "Last write", n: 1, f: (x) => `<span class="dot ${fresh(x[1].age_s, 120, 600)}"></span> ${ago(x[1].age_s)}` }], Object.entries(s.tape))}
+        <hr class="rule">${machineMini(m)}</section>
+      <section class="panel"><h2>Jobs</h2><p class="small muted">Run the system's own tools from here. Output lands in state/app/jobs and opens in Logs.</p>${jobs}</section>
+      <section class="panel"><h2>Child errors</h2>${s.child_errors.length ? table([{ h: "File", f: (x) => `<a href="#/logs/${encodeURIComponent("logs/child_errors/" + x.name)}">${esc(x.name)}</a>` }, { h: "When", n: 1, f: (x) => ago(x.age_s) }, { h: "Size", n: 1, f: (x) => num(x.size / 1024, 1) + " KB" }], s.child_errors) : '<div class="empty">No crashed tick steps on file.</div>'}
+        ${s.ops_audit ? `<h4 style="margin-top:14px">Latest ops audit · ${esc(s.ops_audit.file)}</h4>${table([{ h: "Service", f: (x) => esc(x[0]) }, { h: "Status", f: (x) => statusPill(x[1].status) }, { h: "Instances", n: 1, f: (x) => (x[1].instances || []).length }], Object.entries((s.ops_audit.data || {}).services || {}))}` : ""}</section>
+    </div>`;
+};
+
+const TASK_CODES = { "0": ["ok", "ok"], "267009": ["running now", "wait"], "267011": ["not run yet", "muted"], "267014": ["stopped by user", "warn"],
+  "-2147020576": ["skipped: already running", "muted"], "-2147216609": ["skipped: an instance is running", "muted"], "2147946720": ["skipped: already running", "muted"], "1": ["exit 1", "warn"] };
+function taskResult(x) {
+  if (x.last_result == null) return DASH;
+  const k = TASK_CODES[String(x.last_result).trim()];
+  return k ? `<span class="pill ${k[1]}" title="code ${esc(x.last_result)}">${k[0]}</span>` : `<span class="pill warn" title="Windows task result code">code ${esc(x.last_result)}</span>`;
+}
+
+
+/* ---- guide: how to read and use this app */
+pages.guide = async () => {
+  const rows = (list) => list.map(([a, b]) => `<tr><td style="white-space:nowrap"><b>${a}</b></td><td>${b}</td></tr>`).join("");
+  const acct = Object.entries(ACCOUNTS).map(([k, a]) => [`${esc(a.short)} ${moneyPill(a.money)}`, `${esc(a.what)} <span class="muted">Started with ${esc(a.start)}.</span>`]);
+  acct.splice(2, 0, [`Testnet account ${moneyPill("testnet")}`, esc(accountInfo("stack_max/testnet").what.replace("stack_max", "the runner named on the Testnet page")) + ' <span class="muted">About $1,000 of demo funds.</span>']);
+  view.innerHTML = head("How to read this app", "Everything on these pages comes from files the trading system writes. The controls write the same switch files the system already obeys. This page explains the money, the accounts, the numbers and every control.") +
+  `<div class="guide">
+   <section class="panel"><h2>Is any of this real money?</h2>
+    <p><b>No.</b> There are two kinds of account, and neither holds real money:</p>
+    <table><tbody>${rows([
+      [moneyPill("paper") + " Paper", "Simulated money. Orders are filled in software at real Hyperliquid prices, and real funding rates are charged, so the result shows what the strategy would have done. The Fund and the Crypto book each started with $100,000 of simulated money; each stack runner started with $10,000."],
+      [moneyPill("testnet") + " Testnet", "Hyperliquid's practice exchange. Orders are real and fill against other testnet traders, so slippage and fees are real, but the funds are demo money that cannot be withdrawn. This is the step before real money."],
+      ["Real money", "None. APEX has no mainnet path. Going live would need new code and your decision after the forward results come in."]])}</tbody></table>
+   </section>
+   <section class="panel"><h2>The accounts</h2><table><tbody>${rows(acct)}</tbody></table>
+    <p class="small muted" style="margin-top:10px">The Fund and the Crypto book run the same three strategies on the same coins. The Crypto book is the plain version; the Fund puts a CIO and a risk officer around it (its advisory committee is switched off until a model provider is set). If the Fund drifts away from the Crypto book, one of them is doing something unexpected. The stack runners are a separate family: they trade the Hyperliquid books in docs/HL_EDGE.md, and one of them is copied to the testnet account.</p>
+   </section>
+   <section class="panel"><h2>How a trade happens</h2>
+    <ol>
+     <li><b>Targets.</b> Each hour the scorers turn market data into target positions for every book.</li>
+     <li><b>Runner.</b> Each runner compares its targets with what it holds and decides what to change.</li>
+     <li><b>Risk review.</b> Limits on size, data age, drawdown and day loss can shrink or stop the orders.</li>
+     <li><b>Order gate.</b> A last check per order: count, size against equity, and reductions first.</li>
+     <li><b>Fill.</b> Paper accounts fill in software; the testnet account sends real orders to the practice exchange.</li>
+     <li><b>Watch.</b> Every five minutes the limit watch re-checks drawdown, day loss, margin and funding, and acts between the hourly passes.</li>
+    </ol></section>
+   <section class="panel"><h2>The controls</h2><table><tbody>${rows([
+     ["Halt / Resume", "Halt stops every order from that runner, including its normal exits, until you resume it. Its own safety limits still close positions (paper runner: 10% drawdown or a −3% day; stack runners: 25% drawdown or a −8% day). Use it to freeze a runner while you look into something."],
+     ["Flatten / Lift flatten", "Closes every position within about five minutes and keeps the runner flat until you lift it. Lifting lets the runner rebuild its book on its next pass. On a testnet row this sends real testnet orders. You type the name to confirm."],
+     ["Gear (testnet)", "How big the testnet copy is compared with its runner: 1× to 5×. It takes effect on the next pass that trades; press Force to trade to it now. No order that adds exposure is sent past 80% margin."],
+     ["Force one pass (testnet)", "Trades the testnet account to its targets on the next loop pass instead of waiting. You can cancel it until the loop picks it up."],
+     ["Restart (testnet)", "Asks keepalive to restart the testnet copy and the 5-minute watch on the current code, runner and gear. It waits if a pass is placing orders. The scheduled keepalive task does this within 15 minutes."],
+     ["Switch runner (testnet)", "Points the testnet account at a different stack runner. It hands over at the next restart and then trades the account to the new runner's targets. You type the name to confirm."],
+     ["Clear refusal (testnet)", "The testnet copy stops itself when the account or exchange is not what it left. Read the reason first. Clearing it moves the note aside (it is kept) and lets the copy resume."],
+     ["Pause / Resume (Fund, Crypto book)", "No trades at all until resumed, from the book's next hourly cycle."],
+     ["Size multiplier", "Scales every target of the book, from 0 to 2. 0.5 halves every position on the next cycle."],
+     ["Circuit breaker", "Level 1 sizes at 75%, 2 at 50%, 3 at 25%, 4 allows no new entries, 5 closes everything and halts. The book also raises it by itself after losses. Reset clears it."],
+     ["Take out / Put back (strategies)", "Removes one strategy team (carry, momentum or trend) from the book, or brings it back."],
+     ["Disable a market", "Sends that coin's target to zero in the book until you enable it again."],
+     ["Flatten (Fund, Crypto book)", "Closes every position on the next cycle. You type the name to confirm."],
+     ["Stat arb page", "Spread trades between related markets. All four books failed their backtests, so they run on paper only and are in no stack; the page shows why, what each holds and every spread's distance from its mean right now."],
+     ["Jobs (Services page)", "Run the system's own tools: status check, reports, the ledger check, the tests, keepalive, and a full check of every control on a sandbox copy that never touches the live accounts."],
+     ["Every control", "Shows exactly what it will do before it does it, and is written to the Control log, refused attempts included."]])}</tbody></table></section>
+   <section class="panel"><h2>Reading the numbers</h2><table><tbody>${rows([
+     ["Equity", "What the account is worth now: cash plus positions at current prices."],
+     ["Today", "Change since 00:00 UTC (08:00 in Bali)."],
+     ["Since start", "Change since the account's first recorded value. For the testnet account it starts after the demo funds were added."],
+     ["Drawdown", "How far the account is below its highest value. Worst is the deepest it has been."],
+     ["Margin use", "Share of the account tied up as exchange margin. Above 80% is amber, above 100% is red."],
+     ["Funding", "Perpetual futures pay or charge funding every hour. Negative means the account paid."],
+     ["Gross / Net", "Gross is all positions added up regardless of side; net is longs minus shorts. Both are shown as a multiple of equity."],
+     ["Weight of equity", "One position's size as a share of the account. Green bars are longs, red bars are shorts."],
+     ["Real / shadow legs", "On the testnet account, real legs trade on the exchange; shadow legs are markets the testnet cannot fill, carried on paper so the book stays whole."],
+     ["Verdict", "COLLECTING means still gathering forward evidence. A book is judged only at its registered date (Verdict due), as CANDIDATE or FAILED. Nothing earns capital before that."],
+     ["Evidence", "Weeks of forward record against the weeks needed for a verdict. Annualised figures are hidden under four weeks because they mean nothing yet."],
+     ["Hedge gap", "How far the HYPE spot and short are from matching. Near zero is right."]])}</tbody></table></section>
+   <section class="panel"><h2>Colours and the top bar</h2><table><tbody>${rows([
+     ['<span class="up">Green</span>', "Money made, or a service running and fresh."],
+     ['<span class="down">Red</span>', "Money lost, or a service stopped."],
+     ['<span class="warnc">Amber</span>', "Something to look at: the status check's attention list, high margin, a stale feed."],
+     ['<span style="color:var(--halt)">Purple</span>', "An operator switch you set: halted or paused."],
+     ["Top bar", "The status check's verdict, the four always-on loops (testnet copy, 5-minute watch, outcome trade feed, outcome book recorder), how fresh the market tape is, and when the Fund and Crypto book last completed a cycle."]])}</tbody></table></section>
+  </div>`;
+};
+
+/* ---- logs */
+let logTimer = null;
+pages.logs = async (name) => {
+  if (name) UI.logName = name;
+  const l = await api("/api/logs");
+  if (!UI.logName && l.logs.length) UI.logName = l.logs[0].name;
+  view.innerHTML = head("Logs", "Everything the loops, ticks and jobs write. Anything that looks like a key is redacted before it reaches this page.") +
+    `<div class="grid" style="grid-template-columns:300px minmax(0,1fr)"><section class="panel loglist">${l.logs.map((x) => `<a href="#/logs/${encodeURIComponent(x.name)}" class="${x.name === UI.logName ? "on" : ""}"><span>${esc(x.name)}</span><span>${ago(x.age_s)}</span></a>`).join("")}</section>
+     <section class="panel"><div class="panel-head"><h3 class="mono" style="font-size:14px">${esc(UI.logName)}</h3><div class="actions"><input id="lg-grep" placeholder="Filter lines" value="${esc(UI.logGrep)}"><select id="lg-n">${[200, 400, 1000, 3000].map((n) => `<option ${n === UI.logN ? "selected" : ""}>${n}</option>`).join("")}</select><label class="small muted"><input type="checkbox" id="lg-follow" ${UI.logFollow ? "checked" : ""}> follow</label></div></div><div class="logbox" id="lg-box">Loading…</div></section></div>`;
+  const load = async () => {
+    if (!UI.logName) return;
+    try {
+      const d = await api("/api/log", { name: UI.logName, n: UI.logN, grep: UI.logGrep });
+      const box = $("#lg-box");
+      if (!box) return;
+      const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+      box.innerHTML = hlLog(d.lines.join("\n")) || '<span class="faint">empty</span>';
+      if (UI.logFollow && atBottom) box.scrollTop = box.scrollHeight;
+    } catch (e) { const box = $("#lg-box"); if (box) box.textContent = e.message; }
+  };
+  await load();
+  $("#lg-box").scrollTop = 1e9;
+  $("#lg-grep").oninput = (e) => { UI.logGrep = e.target.value; clearTimeout(e.target._t); e.target._t = setTimeout(load, 250); };
+  $("#lg-n").onchange = (e) => { UI.logN = +e.target.value; load(); };
+  $("#lg-follow").onchange = (e) => (UI.logFollow = e.target.checked);
+  clearInterval(logTimer);
+  logTimer = setInterval(() => { if (route().page !== "logs") return clearInterval(logTimer); if (UI.logFollow && !document.hidden) load(); }, 5000);
+};
+
+/* ---- docs */
+pages.docs = async (name) => {
+  if (name) UI.docName = name;
+  const l = await api("/api/docs");
+  if (!UI.docName) UI.docName = (l.docs.find((d) => d.name === "docs/SYSTEM.md") || l.docs[0] || {}).name || "";
+  currentDoc = UI.docName;
+  let body = '<div class="empty">Choose a document.</div>';
+  if (UI.docName) { try { const d = await api("/api/doc", { name: UI.docName }); body = `<div class="small muted" style="margin-bottom:10px">${esc(d.name)} · changed ${ago(Date.now() / 1000 - d.mtime)}</div><div class="md">${md(d.text)}</div>`; } catch (e) { body = `<div class="down">${esc(e.message)}</div>`; } }
+  const groups = { docs: [], reports: [], other: [] };
+  l.docs.forEach((d) => (d.name.startsWith("docs/") ? groups.docs : d.name.startsWith("reports/") ? groups.reports : groups.other).push(d));
+  const list = (title, rows) => rows.length ? `<h4 style="margin:10px 8px 4px">${title}</h4>` + rows.map((d) => `<a href="#/docs/${encodeURIComponent(d.name)}" class="${d.name === UI.docName ? "on" : ""}"><span>${esc(d.name.replace(/^(docs|reports)\//, ""))}</span><span>${num(d.size / 1024, 0)} KB</span></a>`).join("") : "";
+  view.innerHTML = head("Docs", "The system's own documentation: plans, audits, handoffs and daily reports.") +
+    `<div class="grid" style="grid-template-columns:300px minmax(0,1fr)"><section class="panel loglist">${list("Project", groups.other)}${list("Docs", groups.docs)}${list("Reports", groups.reports)}</section><section class="panel">${body}</section></div>`;
+};
+
+/* ---- control log */
+pages.audit = async () => {
+  const a = await api("/api/audit", { n: 500 });
+  view.innerHTML = head("Control log", "Every control used from this app, including refused ones, from state/app/audit.jsonl.") +
+    `<section class="panel">${table([{ h: "When", f: (x) => when(x.t), sort: (x) => x.t }, { h: "Action", f: (x) => `<b>${esc(x.action)}</b>` , sort: (x) => x.action }, { h: "Target", f: (x) => esc((x.params || {}).target || "") }, { h: "Value", f: (x) => `<span class="mono small">${esc(JSON.stringify((x.params || {}).value ?? ""))}</span>` }, { h: "Level", f: (x) => (x.level ? `<span class="pill ${x.level === "danger" ? "bad" : x.level === "caution" ? "warn" : "muted"}">${esc(x.level)}</span>` : "") }, { h: "Result", f: (x) => (x.ok ? `<span class="pill ok">done</span> <span class="small muted">${esc(((x.result || {}).file || (x.result || {}).note || ""))}</span>` : `<span class="pill bad">refused</span> <span class="small">${esc(x.error || "")}</span>`) }], a.audit, { empty: "No controls used yet." })}</section>`;
+};
+
+/* ------------------------------------------------------------------------------------------ router and refresh */
+function route() {
+  const parts = location.hash.replace(/^#\/?/, "").split("/");
+  const page = parts[0] || "overview";
+  const arg = parts.slice(1).map(decodeURIComponent).join("/");
+  return { page: pages[page] ? page : "overview", arg };
+}
+let rendering = false, lastKey = "";
+async function render() {
+  const { page, arg } = route();
+  const key = page + "|" + arg;
+  $$(".rail a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === page || (page === "runner" && a.dataset.nav === "runners")));
+  if (rendering) return;
+  rendering = true;
+  const y = key === lastKey ? window.scrollY : 0;
+  try {
+    if (key !== lastKey) view.innerHTML = '<div class="empty">Loading…</div>';
+    await pages[page](arg || undefined);
+    if (key === lastKey) window.scrollTo(0, y); else { window.scrollTo(0, 0); view.focus({ preventScroll: true }); }
+    lastKey = key;
+  } catch (e) {
+    view.innerHTML = head("Could not load this page", esc(e.message)) + `<button class="ghost" data-goto="reload">Reload</button>`;
+    lastKey = key;
+  } finally { rendering = false; }
+}
+function busy() {
+  const a = document.activeElement;
+  return $("#confirm").open || (a && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) || window.getSelection().toString().length > 0;
+}
+const REFRESH = { guide: 0, statarb: 60, overview: 15, runners: 20, runner: 20, testnet: 20, books: 30, papers: 120, forward: 60, research: 0, services: 20, logs: 0, docs: 0, audit: 15 };
+let ticks = 0;
+async function refreshNow() { await refreshStrip(); if (!busy()) render(); }
+setInterval(async () => {
+  if (document.hidden) return;
+  ticks += 5;
+  if (ticks % 15 === 0) await refreshStrip();
+  const { page } = route(), every = REFRESH[page];
+  if (every && ticks % every === 0 && !busy()) render();
+}, 5000);
+setInterval(clock, 10000);
+window.addEventListener("hashchange", render);
+let resizeT;
+window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (!busy()) render(); }, 300); });
+$("#btn-stop").onclick = async () => {
+  const ok = await confirmDialog({ title: "Stop the Control Center", level: "safe", effect: "Stops this app's server. The runners, loops and scheduled tasks are not touched. Start it again with APEX Control Center.bat.", ok: "Stop app" });
+  if (ok === null) return;
+  await post("/api/shutdown", {});
+  document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#8b98aa;font:15px Segoe UI,system-ui">The Control Center is stopped. Start it again with APEX Control Center.bat.</div>';
+};
+clock();
+refreshStrip().then(render);

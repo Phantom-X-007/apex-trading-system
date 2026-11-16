@@ -58,6 +58,11 @@ Status: DONE, NEXT, OPEN. Worked top to bottom. Each test is registered before i
 35. DONE (owner, 2026-11-09). stack_max runs eight parts: carry and unlocks netted (full_stack_n targets), the HYPE hedge, the weekend fade, trend, ML, macro and bayes_band at 0.12. The added sleeves give way to the stress-sized fade in the margin fit. Margin target 0.80 (owner; the stress test suggested 0.70), hard cap 0.90 kept. reports/stack_full_250.md: every registered stack reproduced exactly; 108 configs and 4 weightings on the seen ten months, none distinguishable (worst-half Sharpe all within one standard error), so fixed weights and the live config stay. The fade crash limit (4 % now; 6 % adds about 6 %/yr) is for the owner after a few real fade weekends
 36. READY, needs the owner. `APEX_STACK_TESTNET=stack_max` plus `python -m apex.live.stack_testnet --loop` runs a testnet copy with real fills beside the paper book; needs a funded testnet account and an API wallet
 
+**G. Round five (owner, 2026-11-16: "statistical arbitrage across all on Hyperliquid, cross asset, creative pairs; build and test it")**
+37. DONE (fails). Cross-asset spreads on builder markets (254 `xa_pairs`, 255 `xa_pairs_gated`, `apex/statarb.py`, HL_EDGE section 72): commodities, indices, an index against its megacap basket, currencies and sector peers; development -1.99 and -0.47, both under zero before cost, holdouts locked. Both run forward on paper from 2026-11-16
+38. DONE (fails, with a lead). Gated same-asset gaps (256 `twin_gated`, 257 `lever_gated`, HL_EDGE section 74): twin gaps close, Sharpe 1.80 before cost, -0.20 after; lever drift does not. Next: resting-order execution for twin gaps on the tape once it holds four weeks
+39. DONE (owner, 2026-11-16). `stack_all` (HL_EDGE section 73): stack_max plus the two chassis rules, its own paper record, and the testnet account switched to it
+
 ## New this round
 
 ### TradingView work (HQ/03_TRADING/Backtests, Docs, Params_and_Algos), never read before
