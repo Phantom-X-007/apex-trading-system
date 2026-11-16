@@ -90,15 +90,32 @@ def walk_forward_purged(event_start: pd.Series, event_end: pd.Series, n_folds: i
 # --------------------------------------------------------------------------- Monte Carlo
 def monte_carlo_trades(r_multiples: Sequence[float], risk_pct: float, n_paths: int = 5000,
                        n_trades: int | None = None, seed: int = 7) -> Dict[str, float]:
-    """Bootstrap trade R-multiples into equity paths at fixed fractional risk."""
+    """Bootstrap at fixed fractional risk, including initial equity in drawdown.
+
+    Exhausted capital stays at zero: a later loss cannot turn negative equity
+    positive. This is a limited-capital stress model, not a model of debt.
+    """
     r = np.asarray(r_multiples, dtype=float)
+    if r.ndim != 1 or not np.isfinite(r).all():
+        raise ValueError("R-multiples must be a finite one-dimensional sequence")
+    if not math.isfinite(risk_pct) or risk_pct < 0:
+        raise ValueError("risk_pct must be finite and nonnegative")
+    for name, value in (("n_paths", n_paths), ("n_trades", n_trades)):
+        if value is None and name == "n_trades":
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
     if len(r) == 0:
         return {}
     rng = np.random.default_rng(seed)
-    n = n_trades or len(r)
+    n = len(r) if n_trades is None else n_trades
     draws = rng.choice(r, size=(n_paths, n), replace=True)
-    paths = np.cumprod(1 + risk_pct * draws, axis=1)
-    peak = np.maximum.accumulate(paths, axis=1)
+    with np.errstate(over="raise", invalid="raise"):
+        try:
+            paths = np.cumprod(np.maximum(1 + risk_pct * draws, 0), axis=1)
+        except FloatingPointError as exc:
+            raise ValueError("Monte Carlo equity overflow; check returns and risk") from exc
+    peak = np.maximum(np.maximum.accumulate(paths, axis=1), 1.0)
     mdd = (1 - paths / peak).max(axis=1)
     final = paths[:, -1]
     return {"mdd_p50": float(np.percentile(mdd, 50)), "mdd_p95": float(np.percentile(mdd, 95)),

@@ -453,6 +453,37 @@ Work since the last entry (times +0800 commit time), all pushed on `feat/agent-d
 Still open: outcome_taker forward window collecting (verdicts only at checkpoint dates); no server; no fresh off-machine restore test.
 No process started or stopped, no flag file written, no key or run.ps1 read.
 
+## Codex read-only testnet status (2026-11-15 10:25 UTC)
+Scope: report current testnet performance and data. Read local journal/status/watch/gap and tape metadata; no orders, flags, configuration or processes changed. Latest journal 10:20 UTC: equity 990.40, failed 0; stack_max gear 5, 34 real / 31 shadow legs. Change against gap report baseline 997.89: -7.49 (-0.7506%); baseline comparison is indicative, not newly transfer-reconciled. Saved gap ends 04:20 UTC (-1.7587% testnet vs +0.5466% modelled paper); not current and funding attribution is flagged. Tape bbo/book/trades write ages 11 s, ctx 26 s at inspection. No tests needed for read-only reporting; only this handoff appended. No operational approvals requested or consumed.
+
+## Codex testnet improvements (2026-11-15 10:33 UTC)
+
+Scope: local execution safeguards and reproducible profitability diagnostics, following the owner's enhancement request. Owned files: apex/live/stack_testnet.py, apex/live/testnet_profitability.py, tests/test_testnet_gear.py, tests/test_testnet_profitability.py, docs/TESTNET_IMPROVEMENTS_2026-11-15.md and this handoff. Generated report: reports/testnet_profitability_20261115.json (ignored local artifact).
+
+Fixed nonfinite/negative margin readings permitting geared openings and unconfirmed exchange fills being recorded as success. Reductions, positive partial fills and owned-ID reconciliation are preserved; no in-function retries added. Offline report uses actual exchange order IDs, not reused client IDs, and flags unknown fees and detectable missing history. Earlier conversational win-rate calculation is superseded: known-fee subset is 39/111 profitable closes, -25.4393 estimated net; 1 additional close has unknown fees. Liquidations, funding, external trades and initial holdings remain unreconciled. Journal equity includes simulated shadow P&L.
+
+Verification: six execution regression cases failed before the fix. Final seven-suite targeted run: 98 passed, 2.78 seconds, using -p no:cacheprovider -p no:faulthandler; exact command in the improvement document. One intermediate fixture setup failure cleared on retry. Report CLI completed offline. No full repository suite run. Final diff reviewed for unrelated edits.
+
+No deployment, restart, order, funds, live limits, strategy parameters or research clocks changed; no operational approval requested or consumed. Patch is local, active runner loading unverified. Remaining: exchange accounting reconciliation before strategy selection, preserve registered forward checkpoints, separately authorize any deployment/restart. No claim of improved profitability or faster trading is supported yet.
+
+## Codex optimizer continuation (2026-11-15)
+
+Owner requested further optimization and better signals/profit. Owned this pass: apex/research.py, apex/validation/overfit.py, tests/test_research_integrity.py, docs/OPTIMIZER_IMPROVEMENTS_2026-11-15.md, this appended handoff. Prior turn's local execution/profitability changes preserved.
+
+Fixed evaluator defects: initial drawdown omitted in Monte Carlo and SQN score; negative equity falsely recovering after repeated losses; negative SQN scores rewarded by higher drawdown; no-valid-candidate optimizer falling back to trial zero. Added explicit input validation. No registered strategy, thresholds, weights, risk limits or research data changed. No new signal is claimed profitable.
+
+Verification: 12 regression cases failed on original behavior; final tests/test_research_integrity.py plus tests/test_core.py: 55 passed, 1.44 s (-p no:cacheprovider -p no:faulthandler). Sandbox attempt hit WinError 5 on pytest temp root; elevated offline rerun passed. Full suite not run. Final diff reviewed, whitespace check passed. No operational deployment/restart/order approval consumed; only offline test escalation.
+
+Remaining: reconcile testnet account cash flows and liquidations separately from shadows before a new signal trial; register future studies before outcome reads. Preserve evaluator provenance when comparing future results to existing reports. Existing active strategy remains unchanged.
+
+## Codex performance/runtime inspection (2026-11-16 01:47?01:51 UTC)
+
+Read-only check requested by owner. Local report: reports/performance_health_20261116.md, tape audit reports/ops_check_20261116.json, process-only reports/runtime_check_20261116.json. Prior uncommitted source/test files preserved. Latest watch 01:45 UTC ok, combined equity 1019.31 (includes shadow); last trade 21:20 UTC zero failed. Fresh tape, 2,116,723 rows/133 coins in closed 00:00 hour, zero malformed. Fund/paper/keepalive scheduler results 0. Today online ledger log PASS (line 184); previous evidence push confirmed, today's not yet due at 02:00 UTC.
+
+Open issues: io:PRL growth-mode fee assumption; one TWAP poll failure and unavailable twap_abort; active testnet/watch manifests differ from local stack_testnet.py so previous patch not loaded. Five Python processes inaccessible even with escalation; PID existence and heartbeats verified, duplicate writers not excluded. Elevated full audit suffered fatal Python 3.13.2 'Executing a cache' in tape parsing; earlier audit passed, no root cause established. Recorder task Running/IgnoreNew with nonzero last scheduler result; tape fresh. Closed-fill estimate still unreconciled (known-fee subset 40/112 wins, -23.15 net).
+
+No operational changes or orders; only read-only inspection escalations. No tests run for report-only work. No live risk, research parameters or runtime restart approval consumed. Detailed limitations in report. Source changes from prior turns remain local.
+
 ## Control Center (Claude, 2026-11-16)
 
 Owned files: `apex/app/` (server, data, controls, static UI), `tests/test_app.py`, `scripts/verify_control_center.py`, `docs/CONTROL_CENTER.md`, `APEX Control Center.bat`, one README line, and the owner's desktop shortcut. No existing module was changed.

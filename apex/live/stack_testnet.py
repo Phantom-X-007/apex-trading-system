@@ -408,7 +408,7 @@ class StackTestnetVenue(Venue):
             return self._submit(o)
         if not o.reduce_only:
             share = self.real_margin_share()
-            if share is None or share > REAL_MARGIN_MAX:
+            if share is None or not math.isfinite(share) or share < 0 or share > REAL_MARGIN_MAX:
                 why = f"{GEAR_SKIP} {REAL_MARGIN_MAX:.0%} of equity" + ("" if share is None else f" ({share:.0%})")
                 _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side,
                                                        "qty": o.qty * self.gear, "usd": round(abs(o.qty) * o.mid * self.gear, 2),
@@ -444,7 +444,15 @@ class StackTestnetVenue(Venue):
                 self.guard()
                 r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
                                          {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
-                f = Fill(o.coin, True, r.get("filled"), r.get("average"))
+                filled, avg = r.get("filled"), r.get("average")
+                try:
+                    confirmed = all(math.isfinite(float(x)) and float(x) > 0 for x in (filled, avg))
+                except (TypeError, ValueError, OverflowError):
+                    confirmed = False
+                # An accepted order is not proof of a fill. Keep its owned ID for
+                # reconciliation; never resend an ambiguous response here.
+                f = (Fill(o.coin, True, float(filled), float(avg)) if confirmed else
+                     Fill(o.coin, False, error="unconfirmed fill: reconcile owned order before retry"))
                 oid = r.get("id")
                 fee = (r.get("fee") or {}).get("cost")
                 if fee is None and oid:

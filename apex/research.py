@@ -26,11 +26,17 @@ def sqn_score(res: BacktestResult, min_trades: int = 30) -> float:
     if len(res.trades) < min_trades:
         return -np.inf
     r = np.array([t.r_multiple for t in res.trades])
-    if r.std() == 0:
+    if not np.isfinite(r).all() or r.std() == 0:
         return -np.inf
     eq = res.equity
-    mdd = float((1 - eq / eq.cummax()).max())
-    return float(r.mean() / r.std() * math.sqrt(min(len(r), 100)) * (1 - min(mdd, 0.9)))
+    if (eq.empty or not np.isfinite(eq.to_numpy()).all() or (eq <= 0).any()
+            or not math.isfinite(res.initial_equity) or res.initial_equity <= 0):
+        return -np.inf
+    mdd = float((1 - eq / eq.cummax().clip(lower=res.initial_equity)).max())
+    raw = float(r.mean() / r.std() * math.sqrt(min(len(r), 100)))
+    penalty = 1 - min(mdd, 0.9)
+    # Multiplication would reward drawdown when raw is negative (closer to zero).
+    return raw * penalty if raw >= 0 else raw / penalty
 
 
 def backtest_alpha(alpha: Alpha, df: pd.DataFrame, ctx: pd.DataFrame, spec: SymbolSpec, risk: RiskConfig | None = None,
@@ -57,6 +63,8 @@ class OptResult:
 def optimize(alpha_cls: Type[Alpha], df: pd.DataFrame, ctx: pd.DataFrame, spec: SymbolSpec, n_trials: int = 60,
              base_params: Dict | None = None, risk: RiskConfig | None = None, seed: int = 11,
              space_keys: Optional[List[str]] = None, score: Callable = sqn_score, include_base: bool = True) -> OptResult:
+    if isinstance(n_trials, bool) or not isinstance(n_trials, (int, np.integer)) or n_trials <= 0:
+        raise ValueError("n_trials must be a positive integer")
     rng = np.random.default_rng(seed)
     proto = alpha_cls(base_params)
     space = proto.search_space()
@@ -78,7 +86,7 @@ def optimize(alpha_cls: Type[Alpha], df: pd.DataFrame, ctx: pd.DataFrame, spec: 
     elif len(finite):
         best = int(finite["score"].idxmax())
     else:
-        best = 0
+        raise ValueError(f"no valid candidate among {n_trials} trials; no strategy selected")
     best_params = {**(base_params or {}), **{k: table.loc[best, k] for k in space}}
     for k, (_, _, kind) in space.items():
         if kind == "int":

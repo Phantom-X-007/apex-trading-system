@@ -74,6 +74,36 @@ def test_a_reduction_goes_even_past_the_margin_line(tmp_path):
     assert f.ok and ex.sent[0]["amount"] == pytest.approx(20.0)
 
 
+@pytest.mark.parametrize("margin", [float("nan"), float("inf"), -0.1])
+def test_invalid_margin_blocks_openings_but_preserves_reductions(tmp_path, margin):
+    v, ex = geared(tmp_path, {"AAA": 40.0}, 4.0, margin=margin)
+    assert not v.submit(Order("AAA", 1, 5.0, False, 1.0, "0xa")).ok
+    assert not ex.sent
+    assert v.submit(Order("AAA", -1, 5.0, True, 1.0, "0xb")).ok
+    assert len(ex.sent) == 1
+
+
+@pytest.mark.parametrize("filled,price", [(0, 1), (None, None), (float("nan"), 1), (2, None)])
+def test_unconfirmed_fill_is_not_success_and_is_not_retried(tmp_path, filled, price):
+    v, ex = geared(tmp_path, {}, 4.0)
+    calls = []
+    def response(*args):
+        calls.append(args)
+        return {"id": "1", "filled": filled, "average": price, "fee": {"cost": 0}}
+    ex.create_order = response
+    f = v.submit(Order("AAA", 1, 5, False, 1, "0xa"))
+    assert not f.ok and "unconfirmed" in f.error
+    assert len(calls) == 1
+    assert "0xa" in json.loads((v.state / tn.OWNED).read_text())["cloids"]
+
+
+def test_confirmed_partial_fill_keeps_actual_quantity(tmp_path):
+    v, ex = geared(tmp_path, {}, 4.0)
+    ex.create_order = lambda *a: {"id": "1", "filled": 8, "average": 1, "fee": {"cost": 0}}
+    f = v.submit(Order("AAA", 1, 5, False, 1, "0xa"))
+    assert f.ok and f.filled_qty == 2
+
+
 def test_the_runner_sees_real_legs_divided_by_the_gear():
     class Shadow:
         def account(self):
