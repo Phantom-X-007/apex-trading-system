@@ -562,3 +562,8 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - apex/app/remote.py: Tailscale status/enable/disable, view-only team links, QR codes (a QR library is present on the PC). Server answers the tailnet host only while state/app/remote.json is on; team links are refused on every POST and on /api/phone.
 - App: Phones page (owner only), view-only mode (badge, no controls, no Stop app), web manifest + icons (static/icons) for Add to Home Screen.
 - Owner steps left: install Tailscale on the PC and sign in, press Turn on phone access, send links. Tested live on this PC with a temporary team link (refused a halt, then deleted).
+## 2026-11-16 Claude: phone polish
+
+- Phone layout (<=860 px): one-row header (tap the health state for the 7 services and the clock), iOS-style bottom tab bar (Overview, Strategies, Go live, Runners, More = the drawer), every table becomes one card per row (labels from the column headers), confirm dialog as a bottom sheet, 16 px inputs (no iPhone zoom), safe-area padding, toasts above the tab bar.
+- Fixes: the confirm dialog showed an empty "Type to confirm" box on actions without a phrase (CSS overrode [hidden]); its footer said "Paper and testnet only" on mainnet controls; Stop app is hidden on phones (it would cut the phone off).
+- Phone access is on (the-plug-xe-69.tail3fa9ca.ts.net, self-check reachable); team links: Vito, Nino. Their phones still need the owner's Tailscale invite.

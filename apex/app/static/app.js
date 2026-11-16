@@ -266,7 +266,7 @@ function confirmDialog(d, phrase) {
     const dlg = $("#confirm");
     dlg.className = d.level === "danger" ? "danger" : "";
     $("#cf-title").textContent = d.title;
-    $("#cf-body").innerHTML = `<div class="effect">${d.effect}</div><div class="small muted">Recorded in the control log. Paper and testnet only.</div>`;
+    $("#cf-body").innerHTML = `<div class="effect">${d.effect}</div><div class="small muted">Recorded in the control log${d.real ? ". <b>This touches the real-money account.</b>" : "."}</div>`;
     $("#cf-ok").textContent = d.ok || "Confirm";
     $("#cf-ok").className = d.level === "danger" ? "" : d.level === "caution" ? "" : "";
     const wrap = $("#cf-phrase-wrap"), input = $("#cf-input");
@@ -285,7 +285,7 @@ function confirmDialog(d, phrase) {
 }
 async function control(action, params) {
   if (VIEWER) { toast("View only", "This link can look but not change anything.", true); return { ok: false }; }
-  const d = describe(action, params);
+  const d = { ...describe(action, params), real: /^mainnet\.(arm|approve|flatten|halt)$/.test(action) };
   const phrase = PHRASE[action] ? PHRASE[action](params) : null;
   const typed = await confirmDialog(d, phrase);
   if (typed === null) return null;
@@ -393,7 +393,8 @@ function table(cols, rows, opts = {}) {
   if (!rows.length) return `<div class="empty">${opts.empty || "Nothing here yet."}</div>`;
   const id = "t" + Math.random().toString(36).slice(2, 8);
   const head = cols.map((c, i) => `<th class="${c.n ? "n" : ""} ${c.sort ? "sortable" : ""}" data-i="${i}">${c.h}</th>`).join("");
-  const body = rows.map((r) => `<tr class="${opts.rowClass ? opts.rowClass(r) : ""}" ${opts.rowAttr ? opts.rowAttr(r) : ""}>${cols.map((c) => `<td class="${c.n ? "n" : ""}">${c.f(r)}</td>`).join("")}</tr>`).join("");
+  const labels = cols.map((c) => esc(String(c.h).replace(/<[^>]*>/g, "").trim()));
+  const body = rows.map((r) => `<tr class="${opts.rowClass ? opts.rowClass(r) : ""}" ${opts.rowAttr ? opts.rowAttr(r) : ""}>${cols.map((c, i) => `<td class="${c.n ? "n" : ""}" data-label="${labels.at(i)}">${c.f(r)}</td>`).join("")}</tr>`).join("");
   setTimeout(() => {
     const t = document.getElementById(id);
     if (!t) return;
@@ -473,7 +474,7 @@ async function refreshStrip() {
   }
   const o = OVERVIEW, bad = (o.health.bad || []).length, flags = o.flags.length;
   const st = o.health.at == null ? `<span class="dot wait"></span>Checking…` : bad ? `<span class="dot warn"></span>${bad} need${bad === 1 ? "s" : ""} a look` : `<span class="dot ok"></span>All healthy`;
-  $("#strip-state").innerHTML = st;
+  $("#strip-state").innerHTML = st + `<span class="strip-more" aria-hidden="true">${o.loops.length + 3} services</span>`;
   const SHORT = { stack_testnet: "Testnet copy", fast_watch: "Watch", hl_outcomes_trades: "Trade feed", hl_outcomes_record: "Book recorder" };
   const loops = o.loops.map((l) => `<span title="${esc(l.label)}${l.pid ? ", PID " + l.pid : ""}: ${l.running === true ? "running" : l.running === false ? "stopped" : "unknown"}"><span class="dot ${l.running === true ? "ok" : l.running === false ? "bad" : "muted"}"></span>${esc(SHORT[l.name] || l.label)}</span>`).join("");
   document.title = (bad ? `(${bad}) ` : "") + "APEX Control Center";
@@ -1300,6 +1301,24 @@ if (VIEWER) {
   const stop = $("#btn-stop"); if (stop) stop.remove();
   $$('.rail a[data-nav="phones"]').forEach((a) => a.remove());
 }
+const REMOTE = !["127.0.0.1", "localhost"].includes(location.hostname);
+if (REMOTE) { const stop = $("#btn-stop"); if (stop) stop.remove(); }       // stopping the server from a phone would cut the phone off
+$("#strip-state").addEventListener("click", () => { if (narrow.matches) { const s = $("#strip"); s.classList.toggle("open"); $("#strip-state").setAttribute("aria-expanded", String(s.classList.contains("open"))); } });
+$("#strip-state").setAttribute("role", "button"); $("#strip-state").tabIndex = 0;
+$("#strip-state").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#strip-state").click(); } });
+(() => {
+  const tabs = [["overview", "Overview"], ["strategies", "Strategies"], ["golive", "Go live"], ["runners", "Runners"]];
+  const icon = (k) => ($(`.rail a[data-nav="${k}"] svg`) || {}).outerHTML || "";
+  const bar = document.createElement("nav");
+  bar.className = "tabbar"; bar.setAttribute("aria-label", "Main sections");
+  bar.innerHTML = tabs.map(([k, l]) => `<a href="#/${k}" data-tab="${k}">${icon(k)}<span>${l}</span></a>`).join("") +
+    `<button type="button" data-tab="more" aria-controls="rail"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>More</span></button>`;
+  document.body.appendChild(bar);
+  bar.querySelector('[data-tab="more"]').onclick = () => navToggle(true);
+  const mark = () => { const { page } = route(); bar.querySelectorAll("[data-tab]").forEach((a) => a.classList.toggle("on", a.dataset.tab === page || (page === "runner" && a.dataset.tab === "runners") || (a.dataset.tab === "more" && !tabs.some(([k]) => k === page || (page === "runner" && k === "runners"))))); };
+  window.addEventListener("hashchange", () => { mark(); $("#strip").classList.remove("open"); });
+  mark();
+})();
 navSync();
 clock();
 refreshStrip().then(render);
