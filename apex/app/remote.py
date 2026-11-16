@@ -222,4 +222,20 @@ def page(owner_token: str) -> dict:
         u = links_url(v["token"])
         out["viewers"].append({"id": v["id"], "name": v["name"], "created": v.get("created"), "url": u, "qr": qr_svg(u) if u else None})
     out["qr"] = qr_svg("apex") is not None
+    out["check"] = self_check() if on else None
     return out
+
+
+def self_check() -> dict:
+    """Fetch this app through its own tailnet address, as a phone would: proves the name, the certificate and the forward."""
+    hs = hosts()
+    if not hs:
+        return {"ok": False, "why": "phone access is off"}
+    import ssl
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"https://{hs[0]}/api/ping", timeout=8, context=ssl.create_default_context()) as r:
+            body = json.loads(r.read().decode("utf-8"))
+        return {"ok": body.get("app") == "apex-control-center", "why": "reached the app over https"}
+    except Exception as e:
+        return {"ok": False, "why": f"{type(e).__name__}: {str(e)[:200]}"}
