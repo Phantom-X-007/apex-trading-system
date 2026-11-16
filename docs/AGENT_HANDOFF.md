@@ -537,3 +537,12 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - statarb shadow ran 09:14 with the three tape twin books live (holding 2, 2, 3).
 - App: Apple-style polish, the owner's three background images (static/bg, one per rail section, dimmed), real-money banner tells the truth, Go live shows confidence/ML status. 17 pages render without script errors.
 - Full suite on the PC before the polish: 1949 passed.
+
+## 2026-11-16 Claude: owner switches, notices, HQ review (HL_EDGE 81)
+
+- `apex/live/dynamic.py`: mode auto|confirm (`state/fund/dynamic/mode.json`), per-sleeve overrides in|out (`overrides.json`); a change re-makes today's decision from `prev`. Risk cuts override an "in" switch.
+- App: Strategies page has a "Dynamic control" panel (mode toggle, waiting-for-you list, changes today, ML status) and an In/Out/Clear switch column on the dynamic tables; the overview shows a "For you" panel when anything waits. Controls `dynamic.mode` (phrase MODE AUTO|CONFIRM) and `dynamic.switch` (phrase SWITCH <sleeve> IN|OUT), both audited.
+- Verified live: the switch is refused without its phrase, sets share 0 with it, and clears back cleanly (lab_robot_momentum, already at 0).
+- docs/HQ_REVIEW_2026-11-16.md: nothing in HQ adds an untested rule.
+- Tests: Windows tests_all 1951 passed.
+- Next: forward records accrue; confidence is 7-11 % after 7 days, so shares barely move until ~4 weeks. ML allocator collecting (27 of 60 sleeve-days). Owner steps for mainnet unchanged (address, agent key in launcher, approvals, dry run, arm).

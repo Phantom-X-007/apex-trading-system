@@ -177,6 +177,8 @@ const PHRASE = {
   "testnet.clear_refused": (p) => `CLEAR ${p.target}`,
   "book.command": (p) => (p.value && p.value.cmd === "flatten_all" ? `FLATTEN ${p.target}` : null),
   "mainnet.arm": (p) => p._phrase,
+  "dynamic.mode": (p) => `MODE ${String(p.value).toUpperCase()}`,
+  "dynamic.switch": (p) => (p.value === "in" || p.value === "out" ? `SWITCH ${p.target} ${p.value.toUpperCase()}` : null),
   "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : null),
   "mainnet.approve": (p) => `APPROVE ${p.target}`,
 };
@@ -225,6 +227,14 @@ function describe(action, p) {
       return { title: `Clear ${p.target} from the fee watch`, level: "safe", effect: `${esc(p.target)} lost Hyperliquid's growth-mode fee discount. No scored book trades it, so it changes no result. Clearing removes it from <code>state/fund/hl_shadow/growth_seen.json</code>; it comes back only if it regains the discount and loses it again.`, ok: "Clear it" };
     case "job.run":
       return { title: p._title || `Run ${p.target}`, level: p._level || "safe", effect: esc(p._desc || ""), ok: "Run" };
+    case "dynamic.mode":
+      return p.value === "confirm"
+        ? { title: "Confirm mode: you admit new strategies", level: "caution", effect: "A strategy that earns its place in the dynamic stack waits for your click instead of joining on its own. Cuts still happen on their own.", ok: "Switch to confirm" }
+        : { title: "Auto mode: the stack admits on evidence", level: "caution", effect: "A strategy that earns its place (28 days, Sharpe 1+, a gain, under 5 % drawdown) joins the dynamic stack at 0.12 on its own. Cuts happen on their own either way.", ok: "Switch to auto" };
+    case "dynamic.switch":
+      return p.value === "in" ? { title: `Switch ${p.target} in`, level: "caution", effect: `Holds ${esc(p.target)} in the dynamic stack (at its starting share, 0.12 if it starts at 0) until you clear the switch. A risk cut still takes it out. Today's shares are recomputed now; the books trade it at their next pass.`, ok: "Switch in" }
+        : p.value === "out" ? { title: `Switch ${p.target} out`, level: "caution", effect: `Holds ${esc(p.target)} at 0 in the dynamic stack until you clear the switch. The fixed half of stack_combo keeps its own share.`, ok: "Switch out" }
+        : { title: `Clear the switch on ${p.target}`, level: "safe", effect: "The dynamic rule decides its share again.", ok: "Clear" };
     case "mainnet.config":
       return { title: "Save the mainnet settings", level: "caution", effect: "Writes <code>state/mainnet/config.json</code>. A new cap disarms the copy; you arm it again at the new figure.", ok: "Save" };
     case "mainnet.arm":
@@ -503,6 +513,7 @@ pages.overview = async () => {
   const board = boardTable(o.runners, o.books, tn, true);
   view.innerHTML = verdict +
     moneyBanner(o.mainnet) +
+    ((o.notices || []).length ? `<section class="panel" style="margin-bottom:18px;border-color:rgba(182,255,31,.35)"><div class="panel-head"><h2>For you</h2><a href="#/strategies">Open Strategies</a></div>${o.notices.map((x) => `<div class="small" style="padding:4px 0"><span class="pill ${x.kind === "change" ? "muted" : "ok"}">${x.kind === "change" ? "changed" : x.kind === "ready" ? "ready" : "candidate"}</span> ${esc(x.text)}</div>`).join("")}</section>` : "") +
     `<div class="figures">${figs.map((f) => `<div class="fig" title="${esc(f[3] || "")}"><div class="k">${f[0]}</div><div class="v">${f[1]}</div><div class="s">${f[2]}</div></div>`).join("")}</div>` +
     `<div class="grid g-main"><div class="stack">
       <section class="panel"><div class="panel-head"><h2>Accounts</h2><span class="hint">Hover a name for what it is. Click a row to open it.</span></div>${board}</section>
@@ -946,13 +957,28 @@ pages.strategies = async () => {
     { h: "Tested", f: (n) => testedPill(R[n].tested) },
     { h: "Forward so far", f: (n) => fwdCell(R[n].forward) },
     ...(shares ? [{ h: "Share today", n: 1, f: (n) => shares[n] ? `<b>${num(shares[n].share, 2)}</b><div class="small muted" title="${esc(shares[n].why || "")}">${esc((shares[n].why || "").slice(0, 60))}</div>` : DASH }] : []),
+    ...(shares ? [{ h: "Switch", f: (n) => switchCell(n) }] : []),
   ], names);
+  const D = s.dynamic || {}, rev = Object.fromEntries(Object.entries(D.alias || {}).map(([k, v]) => [v, k]));
+  function switchCell(n) {
+    const k = rev[n] || n;
+    if (!(D.sleeves || []).includes(k)) return '<span class="small muted">core</span>';
+    const o = (D.overrides || {})[k];
+    return o ? `<span class="pill ${o === "in" ? "ok" : "warn"}">${o}</span> ${act("dynamic.switch", { target: k, value: "none" }, "Clear", "ghost small")}`
+      : `${act("dynamic.switch", { target: k, value: "in" }, "In", "ghost small")} ${act("dynamic.switch", { target: k, value: "out" }, "Out", "ghost small")}`;
+  }
+  const dynPanel = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Dynamic control</h2><span class="hint">decision for ${esc(D.day || "today")}</span></div>
+      <div class="control-row"><div class="what"><b>Admission: ${D.mode === "confirm" ? "you confirm each new strategy" : "automatic on evidence"}</b><span>Cuts are always automatic. In confirm mode a strategy that earns its place appears below and on the overview, and joins when you switch it in.</span></div>
+        ${D.mode === "confirm" ? act("dynamic.mode", { value: "auto" }, "Switch to auto", "ghost") : act("dynamic.mode", { value: "confirm" }, "Switch to confirm", "ghost")}</div>
+      <div class="control-row"><div class="what"><b>Waiting for you</b><span>${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span></div></div>
+      <div class="control-row"><div class="what"><b>Changed today</b><span>${(D.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span></div></div>
+      <div class="control-row"><div class="what"><b>ML allocator</b><span>${esc(((D.ml || {}).status) || "not run yet")}${(D.ml || {}).switch ? ` · ${esc(D.ml.switch)}` : ""}. In shadow until its own record earns it.</span></div></div></section>`;
   const stacks = s.stacks.map((st) => `<section class="panel" style="margin-bottom:16px">
       <div class="panel-head"><h2>${esc(st.name)} ${st.testnet ? '<span class="pill money-tn">on the testnet account</span>' : `<span class="pill money-paper">paper</span>`}</h2>
         <span class="hint">${st.fully_tested} of ${st.n} parts fully tested${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since start` : ""}</span></div>
       <p class="small" style="margin:0 0 10px;color:#cbd2c3">${esc(st.what)}</p>${partRows(st.parts, st.shares)}</section>`).join("");
   view.innerHTML = head("Strategies", `Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One week of forward data says very little: verdicts come at 12 or 26 weeks.`) +
-    `<section class="panel" style="margin-bottom:16px"><h2>How to read "Tested"</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
+    dynPanel + `<section class="panel" style="margin-bottom:16px"><h2>How to read "Tested"</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
     stacks +
     `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Scored on paper, in no stack</h2><span class="hint">${s.forward_only.length} books: no orders, scored daily so their record builds before any of them is given money.</span></div>${partRows(s.forward_only)}</section>` +
     `<details class="panel"><summary><b>Retired: tested and dropped (${s.retired.length})</b></summary>${partRows(s.retired)}</details>`;

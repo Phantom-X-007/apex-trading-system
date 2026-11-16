@@ -214,3 +214,36 @@ def test_stack_combo_is_known_everywhere():
     assert "stack_combo" in tn.RUNNERS
     a = se.runner_args("stack_combo")
     assert a["extras"] is D.combo_extras and a["carry_scale"] is D.combo_carry and a["state"] == se.STATE_COMBO
+
+
+def test_the_owner_switches_and_confirm_mode():
+    good = rec(40, 0.004)                                                   # earns admission: 28+ days, Sharpe >= 1, a gain, small drawdown
+    auto = decide({"lab_super_volume": good})["sleeves"]["lab_super_volume"]
+    assert auto["share"] == D.ADMIT_SHARE
+    held = decide({"lab_super_volume": good}, ml_mult=None)
+    conf = D.decide({}, DAY, {"lab_super_volume": good}, {}, none(), none(), confirm=True)["sleeves"]["lab_super_volume"]
+    assert conf["share"] == 0.0 and conf["why"].startswith("READY")
+    out = D.decide({}, DAY, {}, {}, none(), none(), over={"trend": "out"})["sleeves"]["trend"]
+    assert out["share"] == 0.0 and out["override"] == "out"
+    inn = D.decide({}, DAY, {}, {}, none(), none(), over={"lab_scalp_slayer": "in"})["sleeves"]["lab_scalp_slayer"]
+    assert inn["share"] == D.ADMIT_SHARE and "owner" in inn["why"]
+    # a risk cut beats the owner's switch-in
+    cut = D.decide({}, DAY, {}, {"trend": "FAILED"}, none(), none(), over={"trend": "in"})["sleeves"]["trend"]
+    assert cut["share"] == 0.0 and cut["why"].startswith("cut")
+
+
+def test_mode_and_switch_files_redecide_today(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "MODE", tmp_path / "mode.json")
+    monkeypatch.setattr(D, "OVERRIDES", tmp_path / "over.json")
+    monkeypatch.setattr(D, "STATE", tmp_path)
+    (tmp_path / "allocation.json").write_text(json.dumps({"day": "2026-12-16", "sleeves": {}}))
+    D.set_mode("confirm", path=tmp_path / "mode.json")
+    assert D.mode(tmp_path / "mode.json") == "confirm"
+    with pytest.raises(ValueError):
+        D.set_mode("yolo", path=tmp_path / "mode.json")
+    D.set_override("trend", "out", path=tmp_path / "over.json")
+    assert D.overrides(tmp_path / "over.json") == {"trend": "out"}
+    D.set_override("trend", None, path=tmp_path / "over.json")
+    assert D.overrides(tmp_path / "over.json") == {}
+    with pytest.raises(KeyError):
+        D.set_override("nope", "in", path=tmp_path / "over.json")

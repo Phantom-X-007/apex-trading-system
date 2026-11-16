@@ -107,9 +107,55 @@ def _save(p: Path, d: dict) -> None:
     tmp.replace(p)
 
 
+MODE = STATE / "mode.json"                # {"mode": "auto" | "confirm"}: who admits a sleeve that earned its place (section 81)
+OVERRIDES = STATE / "overrides.json"      # {"sleeve": "in" | "out"}: the owner's switch, which only a risk cut overrides
+
+
+def mode(path: Path = MODE) -> str:
+    m = str(_load(path).get("mode", "auto"))
+    return m if m in ("auto", "confirm") else "auto"
+
+
+def overrides(path: Path = OVERRIDES) -> Dict[str, str]:
+    return {k: v for k, v in _load(path).items() if k in START and v in ("in", "out")}
+
+
+def set_mode(m: str, path: Path = MODE, by: str = "owner") -> dict:
+    if m not in ("auto", "confirm"):
+        raise ValueError("mode is auto or confirm")
+    d = {"mode": m, "at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"), "by": by}
+    _save(path, d)
+    _redecide()
+    return d
+
+
+def set_override(sleeve: str, v: Optional[str], path: Path = OVERRIDES) -> dict:
+    if sleeve not in START:
+        raise KeyError(f"unknown sleeve {sleeve}")
+    if v not in (None, "in", "out"):
+        raise ValueError("in, out or none")
+    d = _load(path)
+    if v is None:
+        d.pop(sleeve, None)
+    else:
+        d[sleeve] = v
+    _save(path, d)
+    _redecide()
+    return d
+
+
+def _redecide(state: Optional[Path] = None) -> None:
+    """An owner change takes effect now: today's decision is made again from yesterday's, not at tomorrow's."""
+    p = Path(state if state is not None else STATE) / "allocation.json"
+    cur = _load(p)
+    if cur:
+        _save(p, {"day": None, "prev": cur.get("prev") if cur.get("prev") is not None else {k: v for k, v in cur.items() if k != "prev"}})
+
+
 def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series,
-           ml_mult: Optional[Dict[str, float]] = None) -> dict:
-    """One day's decision from yesterday's. Pure: every input is passed in."""
+           ml_mult: Optional[Dict[str, float]] = None, over: Optional[Dict[str, str]] = None, confirm: bool = False) -> dict:
+    """One day's decision from yesterday's. Pure: every input is passed in. over: the owner's switches; confirm: admission waits for the owner."""
+    over = over or {}
     sleeves: Dict[str, dict] = {}
     for name, start in START.items():
         p = (prev.get("sleeves") or {}).get(name, {})
@@ -122,11 +168,18 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
         elif verd.get(name) == "FAILED" or (st["days"] and st["dd"] >= CUT_DD):
             share, cut_until = 0.0, str((day + pd.Timedelta(days=CUT_DAYS)).date())
             why = "cut: verdict FAILED" if verd.get(name) == "FAILED" else f"cut: {st['dd']:.1%} from its peak"
-        elif start == 0.0 and cur == 0.0:
+        elif over.get(name) == "out":
+            share, why, cut_until = 0.0, "switched out by the owner", None
+        elif start == 0.0 and cur == 0.0 and over.get(name) != "in":
             ok = st["days"] >= MIN_DAYS and st["sharpe"] >= ADMIT_SHARPE and st["total"] > 0 and st["dd"] < ADMIT_DD
-            share = ADMIT_SHARE if ok else 0.0
-            why = "admitted on its record" if ok else f"waiting: {st['days']} days, Sharpe {st['sharpe']:.2f}"
+            if ok and confirm:
+                share, why = 0.0, "READY: earned admission, waiting for the owner (confirm mode)"
+            else:
+                share = ADMIT_SHARE if ok else 0.0
+                why = "admitted on its record" if ok else f"waiting: {st['days']} days, Sharpe {st['sharpe']:.2f}"
             cut_until = None
+        elif start == 0.0 and cur == 0.0 and over.get(name) == "in":
+            share, why, cut_until = ADMIT_SHARE, "switched in by the owner", None
         else:
             base = start if start else ADMIT_SHARE
             if cur == 0.0 and cut_until:                          # back from a cut: re-enters at its starting share
@@ -146,7 +199,9 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
             else:
                 share, why = cur, f"starting share: {st['days']} of {CONF_DAYS} days"
             cut_until = None
-        sleeves[name] = {"share": round(max(share, 0.0), 6), "start": start, "why": why, "cut_until": cut_until,
+        if over.get(name) == "in" and share == 0.0 and not why.startswith("cut"):
+            share, why = (start or ADMIT_SHARE), "switched in by the owner"
+        sleeves[name] = {"share": round(max(share, 0.0), 6), "start": start, "why": why, "cut_until": cut_until, "override": over.get(name),
                          **{k: round(v, 5) if isinstance(v, float) else v for k, v in st.items()}}
     c_prev = prev.get("carry") or {}
     mult = float(c_prev.get("mult", CARRY_START))
@@ -241,9 +296,10 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     day = now.floor("D")
     p = Path(state) / "allocation.json"
-    prev = _load(p)
-    if prev.get("day") == str(day.date()):
-        return prev
+    cur = _load(p)
+    if cur.get("day") == str(day.date()):
+        return cur
+    prev = cur.get("prev") if cur.get("day") is None and cur.get("prev") is not None else cur      # a re-decision starts from yesterday's
     recs = {n: record(path) for n, path in (records or RECORDS).items()}
     try:
         sugg, ml_info = ml_suggest(recs)
@@ -251,7 +307,12 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
         on, why = ml_switch(shadow)
     except Exception as e:                                   # the ML allocator's fault never stops the day's decision
         sugg, ml_info, shadow, on, why = None, {"status": f"error: {type(e).__name__}"}, pd.Series(dtype=float), False, "error"
-    out = decide(prev, day, recs, verdicts(), record(CARRY_RECORD), record(TURBO_RECORD), ml_mult=sugg if on else None)
+    out = decide(prev, day, recs, verdicts(), record(CARRY_RECORD), record(TURBO_RECORD), ml_mult=sugg if on else None,
+                 over=overrides(), confirm=mode() == "confirm")
+    out["prev"] = {k: v for k, v in prev.items() if k != "prev"}
+    out["mode"] = mode()
+    out["changes"] = [{"sleeve": k, "from": float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])), "to": v["share"], "why": v["why"]}
+                      for k, v in out["sleeves"].items() if abs(float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])) - v["share"]) > 1e-9]
     out["ml"] = {**ml_info, "suggested": sugg, "applied": bool(on and sugg), "switch": why,
                  "shadow_total": round(float(shadow.sum()), 6) if len(shadow) else 0.0, "shadow_days": int(len(shadow))}
     out["ran"] = now.isoformat(timespec="seconds")

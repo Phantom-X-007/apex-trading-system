@@ -427,6 +427,24 @@ def a_mainnet_flatten(p: dict) -> dict:
     return _flag(_mn().FLATTEN, bool(p.get("value")), "mainnet FLATTEN from the Control Center")
 
 
+def a_dynamic_mode(p: dict) -> dict:
+    from apex.live import dynamic
+    try:
+        return {"mode": dynamic.set_mode(str(p.get("value")), by="owner (app)")}
+    except ValueError as e:
+        raise Refusal(str(e))
+
+
+def a_dynamic_switch(p: dict) -> dict:
+    from apex.live import dynamic
+    v = p.get("value")
+    v = None if v in (None, "", "none", "auto") else str(v)
+    try:
+        return {"overrides": dynamic.set_override(str(p.get("target", "")), v)}
+    except (KeyError, ValueError) as e:
+        raise Refusal(str(e).strip("'\""))
+
+
 def a_mainnet_approve(p: dict) -> dict:
     from apex.live import dynamic
     name = str(p.get("target", "")).strip()
@@ -451,6 +469,9 @@ ACTIONS: Dict[str, dict] = {
     "job.run": {"fn": a_job_run, "level": lambda p: JOBS.get(str(p.get("target")), {}).get("level", SAFE), "confirm": None},
     "health.refresh": {"fn": a_health_refresh, "level": lambda p: SAFE, "confirm": None},
     "alert.ack_growth": {"fn": a_ack_growth, "level": lambda p: SAFE, "confirm": None},
+    "dynamic.mode": {"fn": a_dynamic_mode, "level": lambda p: CAUTION, "confirm": lambda p: f"MODE {str(p.get('value', '')).upper()}"},
+    "dynamic.switch": {"fn": a_dynamic_switch, "level": lambda p: CAUTION if p.get("value") in ("in", "out") else SAFE,
+                       "confirm": lambda p: f"SWITCH {p.get('target')} {str(p.get('value')).upper()}" if p.get("value") in ("in", "out") else None},
     "mainnet.config": {"fn": a_mainnet_config, "level": lambda p: CAUTION, "confirm": None},
     "mainnet.arm": {"fn": a_mainnet_arm, "level": lambda p: DANGER, "confirm": lambda p: _mn().arm_phrase()},
     "mainnet.disarm": {"fn": a_mainnet_disarm, "level": lambda p: SAFE, "confirm": None},

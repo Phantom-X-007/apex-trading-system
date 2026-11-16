@@ -881,6 +881,28 @@ STACK_VARIANTS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", 
                   "pm_core_n", "pm_core_m", "pm_core_b", "pm_core_band", "pm_core_slow", "pm_core_90")
 
 
+READY_WEEKS = 4
+
+
+def notices(rows: List[dict], dyn: dict) -> List[dict]:
+    """What the owner should hear about: a sleeve that earned admission and waits for them, a paper book whose forward record reached its
+    candidate bar, and what the dynamic stack changed today."""
+    out = []
+    for r in dyn.get("ready") or []:
+        out.append({"kind": "ready", "name": r["sleeve"], "text": f"{r['sleeve']} earned a place in the dynamic stack and waits for you (confirm mode)."})
+    for r in rows:
+        f = r.get("forward") or {}
+        if r["where"] == "retired" or not f:
+            continue
+        if f.get("verdict") in ("CANDIDATE", "PASSED") or ((f.get("weeks") or 0) >= READY_WEEKS and (f.get("return") or 0) > 0 and f.get("verdict") != "FAILED"
+                                                          and r["where"] == "forward" and r["tested"] in ("passed", "promising")):
+            out.append({"kind": "candidate", "name": r["name"], "text": f"{r['name']} has {f.get('weeks')} weeks forward at {100 * (f.get('return') or 0):+.2f}%"
+                        f" ({f.get('verdict')}): ready for review to join a stack."})
+    for c in dyn.get("changes") or []:
+        out.append({"kind": "change", "name": c["sleeve"], "text": f"{c['sleeve']}: share {c['from']:.3f} -> {c['to']:.3f} ({c['why']})."})
+    return out
+
+
 def strategies() -> dict:
     """Every strategy and arb with where it runs and its forward record so far, joined from the scorers' own files."""
     def build():
@@ -965,7 +987,17 @@ def strategies() -> dict:
             r["stacks"] = [n for n, _, parts in STACKS if r["name"] in parts]
         forward_only = sorted([r for r in rows if r["name"] not in in_stack and r["where"] != "retired"], key=key)
         retired = [r for r in rows if r["where"] == "retired"]
-        return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "forward_only": [r["name"] for r in forward_only],
+        alloc = jload(STATE / "fund" / "dynamic" / "allocation.json")
+        alias = {"trend": "ts_trend", "ml": "xs_ml_net", "macro": "macro_perp_book"}
+        try:
+            from apex.live import dynamic as _dyn
+            dyn = {"mode": _dyn.mode(), "overrides": _dyn.overrides(), "sleeves": list(_dyn.START)}
+        except Exception:
+            dyn = {"mode": "auto", "overrides": {}, "sleeves": []}
+        dyn.update(day=alloc.get("day"), changes=alloc.get("changes") or [], ml=alloc.get("ml"),
+                   ready=[{"sleeve": k, "why": v.get("why")} for k, v in (alloc.get("sleeves") or {}).items() if str(v.get("why", "")).startswith("READY")],
+                   alias=alias)
+        return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "dynamic": dyn, "notices": notices(rows, dyn), "forward_only": [r["name"] for r in forward_only],
                 "retired": [r["name"] for r in retired], "testnet_runner": tn_runner}
     return CACHE.get("strategies", 120, build)
 
@@ -1327,7 +1359,14 @@ def overview() -> dict:
             flags.append({"runner": b, "flag": f"CIRCUIT L{c.get('level')}"})
     return {"now": iso_now(), "health": {"bad": h.get("bad"), "at": h.get("at"), "took_s": h.get("took_s"), "running": h.get("running"), "n_lines": len(h.get("lines") or [])},
             "runners": rn, "books": books, "testnet": tn, "loops": loops(), "tape": tape(), "ticks": {k: {kk: vv for kk, vv in v.items() if kk != "log"} if isinstance(v, dict) else v for k, v in ticks().items()},
-            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief()}
+            "flags": flags, "machine": machine(), "mainnet": _mainnet_brief(), "notices": _notices_brief()}
+
+
+def _notices_brief() -> List[dict]:
+    try:
+        return strategies().get("notices") or []
+    except Exception:
+        return []
 
 
 def _mainnet_brief() -> dict:
