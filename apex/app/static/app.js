@@ -976,7 +976,7 @@ pages.golive = async () => {
     const fam = { Carry: [], Event: [], Trend: [], ML: [], Macro: [], Other: [] };
     C.parts.forEach((n) => { const r = R[n] || {}, k = fam[r.kind] ? r.kind : "Other"; fam[k].push({ n, r, s: sh[n] }); });
     const famName = { Carry: "Carry: paid funding to hold hedged positions", Event: "Events: token unlocks and weekend moves", Trend: "Trend: following price", ML: "Machine learning", Macro: "Macro: indices, bonds, gold, currencies", Other: "Other" };
-    const rows = Object.entries(fam).filter(([, v]) => v.length).map(([k, v]) => `<div class="mstack-fam"><h3>${famName[k]}</h3>${v.sort((a, b) => ((b.s || {}).share || 0) - ((a.s || {}).share || 0)).map((x) => `<div class="mstack-row ${((x.s || {}).share || 0) === 0 ? "off" : ""}"><b>${esc(x.n)}</b>${testedPill(x.r.tested)}<span class="mstack-share">${x.s ? (x.s.share === 0 ? "held at 0" : (x.n === "core_turbo_30" || x.n === "binance_carry" || x.n === "unlock_hl" ? num(x.s.share, 2) + "x" : num(x.s.share, 2))) : DASH}</span><span class="small muted mstack-what">${esc((x.r.what || "").slice(0, 120))}</span></div>`).join("")}</div>`).join("");
+    const rows = Object.entries(fam).filter(([, v]) => v.length).map(([k, v]) => `<div class="mstack-fam"><h3>${famName[k]}</h3>${v.sort((a, b) => ((b.s || {}).share || 0) - ((a.s || {}).share || 0)).map((x) => `<div class="mstack-row ${((x.s || {}).share || 0) === 0 ? "off" : ""}"><b>${esc(x.n)}</b>${testedPill(x.r.tested)}<span class="mstack-share">${x.s ? (x.s.share === 0 ? "held at 0" : (x.n === "core_turbo_30" || x.n === "binance_carry" || x.n === "unlock_hl" ? num(x.s.share, 2) + "x" : num(x.s.share, 2))) : DASH}</span><span class="small muted mstack-what">${esc((x.r.guide || {}).plain || x.r.what || "")}</span>${x.r.guide ? `<div class="mstack-guide">${guideBlock(x.r.guide)}</div>` : ""}</div>`).join("")}</div>`).join("");
     const html = `<section class="panel mstack" style="margin-bottom:16px"><div class="panel-head"><h2>What real money will run</h2><span class="pill money-live">stack_combo</span></div>
       <p class="small" style="margin:0 0 10px;color:#cbd2c3">The same book the testnet account runs now: <b>${C.n} strategies, ${C.fully_tested} proven</b>, combined into one book and netted coin by coin. Half of each share is fixed, half is set daily from each strategy's live record, so losers are cut and winners grow slowly. Real money holds the <b>smaller</b> of your approved share and today's share, so the allocator can lower real exposure but never raise it. Shares below are today's.</p>
       <div class="mstack-grid">${rows}</div><p class="small muted" style="margin:10px 0 0">Builder markets (stocks, indices, commodities) trade for real only on mainnet; on the testnet those legs run as paper.</p></section>
@@ -1038,12 +1038,22 @@ const LEAD_WHY = {
   hl_core: "in the stack as binance_carry plus hype_carry",
   full_stack_max: "every sleeve at full size: run as the stack_max paper book",
 };
+// full explanation of a strategy or stack (apex/app/guide.py)
+function guideBlock(g, open = false) {
+  if (!g) return "";
+  const steps = (g.how || []).map((x) => `<li>${esc(x)}</li>`).join("");
+  return `<details class="guide"${open ? " open" : ""}><summary>How it works</summary>
+    ${steps ? `<h4>What it does, step by step</h4><ol>${steps}</ol>` : ""}
+    ${g.edge || g.why ? `<h4>Why it should make money</h4><p>${esc(g.edge || g.why)}</p>` : ""}
+    ${g.risk ? `<h4>When it loses</h4><p>${esc(g.risk)}</p>` : ""}
+    ${g.where ? `<h4>Where it runs</h4><p>${esc(g.where)}</p>` : ""}</details>`;
+}
 pages.strategies = async () => {
   const s = await api("/api/strategies");
   const R = s.rows;
   const partRows = (names, shares) => table([
     { h: "Strategy", f: (n) => `<b>${esc(n)}</b><div class="small muted">${esc(R[n].kind)}</div>` },
-    { h: "What it does", f: (n) => `<span class="small">${esc(R[n].what)}</span>` },
+    { h: "What it does", f: (n) => `<div class="small what-plain">${esc((R[n].guide || {}).plain || R[n].what)}</div>${R[n].guide ? guideBlock(R[n].guide) : ""}` },
     { h: "Test result", f: (n) => testedPill(R[n].tested) },
     { h: "Forward so far", f: (n) => fwdCell(R[n].forward) },
     ...(shares ? [{ h: "Share today", n: 1, f: (n) => shares[n] ? `<b>${num(shares[n].share, 2)}</b><div class="small muted" title="${esc(shares[n].why || "")}">${esc((shares[n].why || "").slice(0, 60))}</div>` : DASH }] : []),
@@ -1066,7 +1076,7 @@ pages.strategies = async () => {
   const stacks = s.stacks.map((st) => `<section class="panel" style="margin-bottom:16px">
       <div class="panel-head"><h2>${esc(st.name)} ${st.testnet ? '<span class="pill money-tn">on the testnet account</span>' : `<span class="pill money-paper">paper</span>`}</h2>
         <span class="hint">${st.fully_tested} of ${st.n} strategies proven${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since ${esc(st.started || "start")}` : ""}${isNum(st.last_24h) ? ` · ${pct(st.last_24h)} last 24 h` : ""}</span></div>
-      <p class="small" style="margin:0 0 10px;color:#cbd2c3">${esc(st.what)}</p>${partRows(st.parts, st.shares)}</section>`).join("");
+      <p class="small" style="margin:0 0 6px;color:#e4e9dc">${esc((st.guide || {}).plain || st.what)}</p>${st.guide ? guideBlock(st.guide, st.testnet) : ""}${partRows(st.parts, st.shares)}</section>`).join("");
   const board = `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Stacks side by side</h2><span class="hint">a stack is a bundle of strategies traded as one book · they started on different days, so compare the last 24 h, not the totals</span></div>
       ${table([{ h: "Stack", f: (st) => `<b>${esc(st.name)}</b> ${st.testnet ? '<span class="pill money-tn">testnet</span>' : ""}`, sort: (st) => st.name },
                { h: "Started", f: (st) => esc(st.started || "–"), sort: (st) => st.started || "" },
@@ -1087,6 +1097,7 @@ pages.strategies = async () => {
                { h: "Against the bar", f: (c) => (isNum(c.bar) ? (c.t >= c.bar ? '<span class="pill ok">above, look at 28 days</span>' : '<span class="pill muted">below</span>') : '<span class="pill muted">timing only</span>') }], cells, { empty: "No signals scored yet." })}
       <p class="small muted" style="margin:10px 0 0">${K.orb ? `xyz opening range: ${K.orb.days} day scored, longs ${num(K.orb.long_bp, 0)} bp over ${K.orb.long_trades} trades, shorts ${num(K.orb.short_bp, 0)} bp over ${K.orb.short_trades}. ` : ""}${K.kronos ? `Kronos price model: on since ${esc(K.kronos.since)}, ${K.kronos.days} days of forecasts, scored in the forward desk as k4 and k24.` : ""}</p></section>`;
   view.innerHTML = head("Strategies", `Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.`) +
+    `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>How APEX works</h2><span class="hint">the words used on this page</span></div>${table([{ h: "", f: (r) => `<b>${esc(r[0])}</b>` }, { h: "", f: (r) => `<span class="small">${esc(r[1])}</span>` }], s.overview || [])}<p class="small muted" style="margin:10px 0 0">Every strategy below has a <b>How it works</b> button: what it does step by step, why it should make money, when it loses, and where it runs.</p></section>` +
     board + leaders + dynPanel + `<section class="panel" style="margin-bottom:16px"><h2>What the labels mean</h2>${table([{ h: "Label", f: (k) => testedPill(k) }, { h: "Means", f: (k) => esc(TESTED[k][2]) }], Object.keys(TESTED))}</section>` +
     stacks +
     deskPanel + `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Scored on paper, in no stack</h2><span class="hint">${s.forward_only.length} books: no orders, scored daily so their record builds before any of them is given money.</span></div>${partRows(s.forward_only)}</section>` +

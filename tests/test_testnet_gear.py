@@ -142,7 +142,7 @@ def test_a_geared_copy_cuts_its_larger_real_side_to_the_smaller():
 
 def test_balance_leaves_ungeared_or_one_sided_books_alone():
     t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.30}, "hype_sleeve": {"spot_HYPE": 0.0}}
-    assert balancer(1.0, {"A", "B"}).balance_real(t) is t
+    assert balancer(1.0, {"A", "B"}).balance_real(t) == t               # ungeared: no side balancing
     one = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": 0.30}, "hype_sleeve": {"spot_HYPE": 0.0}}
     assert balancer(4.0, {"A", "B"}).balance_real(one) == one
 
@@ -190,3 +190,12 @@ def test_dust_in_a_market_with_no_book_is_skipped_not_failed(tmp_path):
     v.no_book = lambda now=None: set()
     new, _ = v.venue_order(Order("SPX", 1, 1.0, True, 0.35, "0xb"), {"SPX": -1.0})
     assert new is not None                                                 # with a book, the whole close still goes
+
+
+def test_an_ungeared_copy_still_moves_isolated_only_markets_to_the_shadow():
+    """2026-11-17 at gear 1: ZRO, ASTER and ZK shorts opened at the venue's top isolated leverage, 5-14 % from liquidation."""
+    t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.30, "ZRO": -0.10}, "hype_sleeve": {"spot_HYPE": 0.0}}
+    v = balancer(1.0, {"A", "B", "ZRO"})
+    v.iso_only = {"ZRO"}
+    out = v.balance_real(t, {})["binance_sleeve_perps"]
+    assert out == {"A": 0.10, "B": -0.30, "ZRO": 0.0}                    # isolated leg out, the rest untouched (no balancing at gear 1)

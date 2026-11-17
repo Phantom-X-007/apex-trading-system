@@ -133,5 +133,5 @@ def test_a_unified_account_is_its_spot_dollars_not_perp_plus_spot():
         if k == "spotClearinghouseState":
             return {"balances": [{"coin": "USDC", "total": "1063.13"}, {"coin": "HYPE", "total": "1225"}]}
         return info_for(FILLS, state=st, mode="unifiedAccount")(body)
-    out = T.live_account(address="0x" + "9" * 40, info=info)
+    out = T.live_account(address="0x" + "7" * 40, info=info)
     assert out["equity"] == pytest.approx(1063.13)

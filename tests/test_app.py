@@ -394,3 +394,27 @@ def test_team_link_names_are_unique_and_never_empty(server, phones):
         R.add_viewer("dan")
     with pytest.raises(ValueError):
         R.add_viewer("   ")
+
+
+def test_a_stale_value_is_served_at_once_and_refreshed_in_the_background():
+    """Phones waited 40 s+ while the desk re-read the exchange; a recent stale value now answers immediately."""
+    import threading
+    from apex.app import data as D
+    c, calls, gate = D.Cache(), [], threading.Event()
+    def slow():
+        calls.append(1)
+        if len(calls) > 1:
+            gate.wait(2)
+        return len(calls)
+    assert c.get("k", 10, slow) == 1
+    t, v, sig = c._d["k"]
+    c._d["k"] = (t - 30, v, sig)                                 # 30 s old: past its 10 s life, inside STALE_MAX
+    assert c.get("k", 10, slow) == 1                             # answered with the old value, without waiting
+    gate.set()
+    for _ in range(50):
+        if c._d["k"][1] == 2:
+            break
+        threading.Event().wait(0.05)
+    assert c._d["k"][1] == 2 and c.get("k", 10, slow) == 2
+    c._d["k"] = (c._d["k"][0] - 10_000, 2, None)                 # far too old: the caller waits for a fresh one
+    assert c.get("k", 10, slow) == 3

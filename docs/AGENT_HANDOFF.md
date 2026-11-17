@@ -592,3 +592,12 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - Waiting on the owner: approve or decline exchange-side protective stops for when the PC is offline.
 
 - 2026-11-17: app icon = the owner's supplied app icon (static/icons/apex-four-vane-*.png, same as apex-*.png); index.html and the web manifest point at the new names so phones and browsers drop the cached icon. Checked: all loops, tasks and the 5-minute watch running, testnet loop hourly with no gaps overnight, API pages 4-250 ms; server.log WinError 10053 lines are browsers closing a page mid-load, harmless.
+## 2026-11-17 Claude: unified testnet account, $202k top-up, guides, phone speed
+
+- Hyperliquid moved the testnet account to unifiedAccount (2026-11-17 ~04:00 UTC): the dollars sit in the spot wallet and the perp accountValue is only part of them (measured perp 811.68 vs spot USDC 1,063.13 = the account). The runner refused to start (fallback paper from 04:20) and fast_watch read a false 23.8 % day loss. stack_testnet.account_value now reads spot dollars under unified (never perp + spot) for the runner, its margin share and fast_watch; execution.HyperliquidTestnetVenue accepts unified on testnet and refuses ccxt's one-wallet balance. Mainnet still accepts plain accounts only: if the mainnet account is unified, readiness stays red until the owner approves the same change there.
+- Owner topped the testnet account up to ~$202k USDC and asked for gear 5 (state/testnet/gear.txt = 5). First pass at 04:52: equity $202.7k, 42 real legs, 32 on the paper shadow, gross ~$190k (0.94x), margin ~$30k.
+- balance_real now sends isolated-only and no-book markets to the shadow at every gear (ZRO/ASTER/ZK shorts sat 5-14 % from liquidation at gear 1). A $620 ZRO isolated short remained after the pass; the runner is cutting it.
+- risk.json day_start was 1,066.70 on the top-up day; it resets at the next UTC day.
+- apex/app/guide.py: plain explanations for every non-retired strategy and stack, shown as "How it works" on Strategies and Go live, plus "How APEX works".
+- Phones: static files gzipped and cached immutable by ?v=mtime, dark first paint, data.Cache serves a recent stale value while refreshing in the background (STALE_MAX 600 s).
+

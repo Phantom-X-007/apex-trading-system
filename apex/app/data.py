@@ -154,14 +154,36 @@ class Cache:
 
     def __init__(self):
         self._d: Dict[str, Tuple[float, Any, Any]] = {}
+        self._busy: set = set()
         self._lock = threading.Lock()
+
+    STALE_MAX = 600.0      # a value up to this old is served at once while a fresh one is built; older, the caller waits
 
     def get(self, key: str, ttl: float, fn: Callable[[], Any], watch: Optional[List[Path]] = None):
         sig = tuple(mtime(p) for p in watch) if watch else None
         with self._lock:
             hit = self._d.get(key)
-        if hit and now_utc() - hit[0] < ttl and (sig is None or hit[2] == sig):
-            return hit[1]
+        if hit and (sig is None or hit[2] == sig):
+            age = now_utc() - hit[0]
+            if age < ttl:
+                return hit[1]
+            if age < max(ttl, self.STALE_MAX):               # stale but recent: answer now, refresh in the background (one at a time)
+                with self._lock:
+                    busy = key in self._busy
+                    self._busy.add(key)
+                if not busy:
+                    def refresh():
+                        try:
+                            v = fn()
+                            with self._lock:
+                                self._d[key] = (now_utc(), v, sig)
+                        except Exception:
+                            pass
+                        finally:
+                            with self._lock:
+                                self._busy.discard(key)
+                    threading.Thread(target=refresh, daemon=True, name=f"cache:{key}").start()
+                return hit[1]
         val = fn()
         with self._lock:
             self._d[key] = (now_utc(), val, sig)
@@ -1059,9 +1081,13 @@ def strategies() -> dict:
             stacks.append({"name": name, "what": what, "testnet": name == tn_runner, "equity": run.get("equity"), "return": run.get("return"), "shares": shares,
                            "started": started, "last_24h": day,
                            "parts": [p["name"] for p in ps], "fully_tested": sum(1 for p in ps if p["tested"] == "passed"), "n": len(ps)})
+        from . import guide as _guide                # plain-language explanations (apex/app/guide.py)
+        for st in stacks:
+            st["guide"] = _guide.stack(st["name"])
         in_stack = {p for _, _, parts in STACKS for p in parts}
         for r in rows:
             r["stacks"] = [n for n, _, parts in STACKS if r["name"] in parts]
+            r["guide"] = _guide.strategy(r["name"], r["kind"], r["tested"], r["where"])
         if "hl_core" in by:                       # hl_core is binance_carry plus the HYPE hedge: every stack holding both holds hl_core
             by["hl_core"]["stacks"] = [n for n, _, parts in STACKS if "binance_carry" in parts and "hype_carry" in parts]
             by["hl_core"]["note"] = "runs in these stacks as its two halves, binance_carry and hype_carry"
@@ -1082,7 +1108,7 @@ def strategies() -> dict:
             desk = research_desk()
         except Exception:
             desk = {}
-        return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "dynamic": dyn, "notices": notices(rows, dyn, desk), "desk": desk,
+        return {"rows": {r["name"]: r for r in rows}, "stacks": stacks, "overview": __import__("apex.app.guide", fromlist=["OVERVIEW"]).OVERVIEW, "dynamic": dyn, "notices": notices(rows, dyn, desk), "desk": desk,
                 "forward_only": [r["name"] for r in forward_only],
                 "retired": [r["name"] for r in retired], "testnet_runner": tn_runner}
     return CACHE.get("strategies", 120, build)
