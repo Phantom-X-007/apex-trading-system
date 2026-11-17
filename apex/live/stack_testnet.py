@@ -454,8 +454,9 @@ class StackTestnetVenue(Venue):
 
     def book_slippage(self, o: Order, amount: float) -> Tuple[Optional[str], float]:
         """(the slippage to send this real order with, how much of it the book can take inside that) from the testnet's own order book.
-        None when nothing rests inside the limit the order may pay. An unreadable book gives the usual slippage, as before."""
-        cap = CLOSE_SLIP_MAX if o.reduce_only else OPEN_SLIP_MAX
+        None when nothing rests inside the limit the order may pay. An unreadable book gives the usual slippage, as before.
+        An order that adds exposure, or trims a position, pays at most OPEN_SLIP_MAX and takes what rests inside it; the rest waits for
+        the next cycle. Only an order that closes a whole position (a flatten, a market being left) may reach CLOSE_SLIP_MAX."""
         post = getattr(self, "_post", None)
         if post is None or not o.mid or o.mid <= 0:
             return MAX_SLIPPAGE, amount
@@ -466,15 +467,23 @@ class StackTestnetVenue(Venue):
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return MAX_SLIPPAGE, amount
         d = 1.0 if o.side > 0 else -1.0
-        need, got = None, 0.0
-        for px, sz in levels:
-            away = (px / o.mid - 1.0) * d
-            if away > cap:
-                break
-            got += sz
-            need = away
-            if got >= amount:
-                break
+
+        def reach(cap: float) -> Tuple[Optional[float], float]:
+            need, got = None, 0.0
+            for px, sz in levels:
+                away = (px / o.mid - 1.0) * d
+                if away > cap:
+                    break
+                got += sz
+                need = away
+                if got >= amount:
+                    break
+            return need, got
+        cap = OPEN_SLIP_MAX
+        need, got = reach(cap)
+        if o.reduce_only and (need is None or got < amount) and self._closes(o):
+            cap = CLOSE_SLIP_MAX
+            need, got = reach(cap)
         if need is None:
             return None, 0.0
         if need + SLIP_ROOM <= float(MAX_SLIPPAGE):                # a normal book: the usual slippage, exactly as before
@@ -498,7 +507,7 @@ class StackTestnetVenue(Venue):
             if slip is None:                                       # nobody to trade with inside the limit: not sent, tried again next cycle
                 if not o.reduce_only:
                     self._mark_no_book(o.coin)
-                why = f"{BOOK_SKIP} within {(CLOSE_SLIP_MAX if o.reduce_only else OPEN_SLIP_MAX):.1%} of the price on this book"
+                why = f"{BOOK_SKIP} within {OPEN_SLIP_MAX:.1%} of the price on this book" + (f" ({CLOSE_SLIP_MAX:.0%} for a whole close)" if o.reduce_only else "")
                 _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
                                                        "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
                 return Fill(o.coin, False, 0.0, None, why)

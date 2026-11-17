@@ -1201,5 +1201,10 @@ def test_a_real_order_reads_the_book_and_pays_only_what_it_needs_inside_the_band
     assert v.book_slippage(o, 2.0) == (None, 0.0)
     f = v.submit(o)
     assert not f.ok and f.error.startswith(tn.BOOK_SKIP) and is_venue_skip(f) and ex.sent == [] and v.no_book() == {"ETH"}
-    close = Order("ETH", 1, 2.0, True, m, "0x" + "2" * 32)                         # an order that only reduces may pay up to 2 %
+    close = Order("ETH", 1, 2.0, True, m, "0x" + "2" * 32)
+    ex.pos["ETH"] = -2.0                                                           # closing the whole position may pay up to 2 %
     assert v.book_slippage(close, 2.0)[0] == "0.0155"
+    ex.pos["ETH"] = -10.0                                                          # a trim pays no more than an opening order: it waits
+    assert v.book_slippage(close, 2.0) == (None, 0.0)
+    ex.books = {"ETH": [lv((m * 0.99, 5)), lv((m * 1.007, 1.5), (m * 1.015, 50))]}
+    assert v.book_slippage(close, 2.0) == ("0.0075", pytest.approx(1.5))            # takes what rests inside 0.9 %, the rest next cycle
