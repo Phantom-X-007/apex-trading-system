@@ -84,7 +84,7 @@ def routes():
     q1 = lambda q, k, d="": (q.get(k) or [d])[0]
     return {
         "/api/ping": lambda q: {"app": "apex-control-center", "version": VERSION, "now": D.iso_now()},
-        "/api/overview": lambda q: D.overview(),
+        "/api/overview": lambda q: _overview(),
         "/api/health": lambda q: {**D.HEALTH.get(), "blocks": D.health_blocks(D.HEALTH.get().get("lines") or [])},
         "/api/runners": lambda q: {"runners": D.runners_overview()},
         "/api/runner": lambda q: D.runner_detail(q1(q, "name")),
@@ -99,6 +99,7 @@ def routes():
         "/api/strategies": lambda q: D.strategies(),
         "/api/desk": lambda q: T.desk(),
         "/api/desk/timings": lambda q: dict(T.TIMINGS),
+        "/api/account/raw": lambda q: {"raw": (T.live_account() or {}).get("raw")},
         "/api/portfolio": lambda q: PF.page(),
         "/api/mainnet": lambda q: D.mainnet(),
         "/api/services": lambda q: D.services(),
@@ -109,6 +110,19 @@ def routes():
         "/api/controls": lambda q: C.catalog(),
         "/api/audit": lambda q: {"audit": C.audit_tail(int(q1(q, "n", "300") or 300))},
     }
+
+
+def _overview() -> dict:
+    """The overview, with the testnet account's figures as the exchange gives them. The runner's own day figure is equity against the
+    day's opening balance, so money paid in reads as profit (2026-11-17: a top-up showed as +$201,835 'today')."""
+    o = D.overview()
+    try:
+        a = T.live_account()
+        if a.get("ok") and isinstance(o.get("testnet"), dict):
+            o = {**o, "testnet": {**o["testnet"], "equity": a.get("equity"), "day_pnl": ((a.get("windows") or {}).get("1d") or {}).get("total_pnl")}}
+    except Exception:
+        pass
+    return o
 
 
 class App(ThreadingHTTPServer):

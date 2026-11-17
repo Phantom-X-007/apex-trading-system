@@ -106,7 +106,7 @@ const ACCOUNTS = {
 function accountInfo(name) {
   if (name.endsWith("/testnet")) {
     const base = name.split("/")[0];
-    return { short: `${base} on testnet`, money: "testnet", start: "about $1,000 of demo funds",
+    return { short: `${base} on testnet`, money: "testnet", start: "demo funds",
       what: `The Hyperliquid testnet account copying ${base}: real orders and fills on Hyperliquid's practice exchange, with demo money that cannot be withdrawn. Every real leg is the runner's size times the gear. Markets the testnet cannot fill are carried on paper ("shadow legs").` };
   }
   const a = ACCOUNTS[name] || { short: name, money: "paper", start: "simulated", what: "A paper runner." };
@@ -499,7 +499,7 @@ async function refreshStrip() {
   const o = OVERVIEW, bad = (o.health.bad || []).length, flags = o.flags.length;
   const st = o.health.at == null ? `<span class="dot wait"></span>Checking…` : bad ? `<span class="dot warn"></span>${bad} need${bad === 1 ? "s" : ""} a look` : `<span class="dot ok"></span>All healthy`;
   $("#strip-state").innerHTML = st + `<span class="strip-more" aria-hidden="true">${o.loops.length + 3} services</span>`;
-  const SHORT = { stack_testnet: "Testnet copy", fast_watch: "Watch", hl_outcomes_trades: "Trade feed", hl_outcomes_record: "Book recorder" };
+  const SHORT = { stack_testnet: "Trading loop", fast_watch: "Watch", hl_outcomes_trades: "Trade feed", hl_outcomes_record: "Book recorder" };
   const loops = o.loops.map((l) => `<span title="${esc(l.label)}${l.pid ? ", PID " + l.pid : ""}: ${l.running === true ? "running" : l.running === false ? "stopped" : "unknown"}"><span class="dot ${l.running === true ? "ok" : l.running === false ? "bad" : "muted"}"></span>${esc(SHORT[l.name] || l.label)}</span>`).join("");
   document.title = (bad ? `(${bad}) ` : "") + "APEX Control Center";
   const tapeAge = Math.max(...Object.values(o.tape).map((t) => (isNum(t.age_s) ? t.age_s : 1e9)));
@@ -544,7 +544,7 @@ pages.overview = async () => {
   const figs = [
     [`Fund ${moneyPill("paper")}`, money(fund.equity), `${smoney(fund.day_pnl)} today, from $100,000 simulated`, ACCOUNTS.fund.what],
     [`Crypto book ${moneyPill("paper")}`, money(cb.equity), `${smoney(cb.day_pnl)} today, from $100,000 simulated`, ACCOUNTS.crypto_book.what],
-    [`Testnet account ${moneyPill("testnet")}`, money(tn.equity), `${smoney(tn.day_pnl)} today, copying ${esc(tn.runner || "?")} at ${num(tn.gear, 1)}×`, accountInfo((tn.runner || "stack_max") + "/testnet").what],
+    [`Testnet account ${moneyPill("testnet")}`, money(tn.equity), `${smoney(tn.day_pnl)} in 24 h, copying ${esc(tn.runner || "?")} at ${num(tn.gear, 1)}×`, accountInfo((tn.runner || "stack_max") + "/testnet").what],
     [`Paper runners today`, smoney(today), `${paperRunners.length} runners, $10,000 simulated each`, "The hourly paper runners together: how much their simulated $10,000 accounts made or lost since 00:00 UTC."],
     ["Operator flags", `<span class="${o.flags.length ? "warnc" : ""}">${o.flags.length}</span>`, o.flags.length ? o.flags.map((f) => `${esc(f.flag)} ${esc(runnerLabel(f.runner))}`).join(", ") : "nothing halted or flattened", "Halt, flatten, pause and circuit-breaker switches currently set by you."],
   ];
@@ -1161,7 +1161,7 @@ function taskResult(x) {
 pages.guide = async () => {
   const rows = (list) => list.map(([a, b]) => `<tr><td style="white-space:nowrap"><b>${a}</b></td><td>${b}</td></tr>`).join("");
   const acct = Object.entries(ACCOUNTS).map(([k, a]) => [`${esc(a.short)} ${moneyPill(a.money)}`, `${esc(a.what)} <span class="muted">Started with ${esc(a.start)}.</span>`]);
-  acct.splice(2, 0, [`Testnet account ${moneyPill("testnet")}`, esc(accountInfo("stack_max/testnet").what.replace("stack_max", "the runner named on the Testnet page")) + ' <span class="muted">About $1,000 of demo funds.</span>']);
+  acct.splice(2, 0, [`Testnet account ${moneyPill("testnet")}`, esc(accountInfo("stack_max/testnet").what.replace("stack_max", "the runner named on the Testnet page")) + ' <span class="muted">Demo funds.</span>']);
   view.innerHTML = head("How to read this app", "Everything on these pages comes from files the trading system writes. The controls write the same switch files the system already obeys. This page explains the money, the accounts, the numbers and every control.") +
   `<div class="guide">
    <section class="panel"><h2>Is any of this real money?</h2>
@@ -1357,6 +1357,55 @@ function openTable(rows, withBook) {
     { h: "Size", n: 1, f: (p) => money(p.value, 0), sort: (p) => p.value || 0 }, { h: "Entry", n: 1, f: (p) => fpx(p.entry) }, { h: "Mark", n: 1, f: (p) => fpx(p.mark) },
     { h: "Open P&L", n: 1, f: (p) => signed$(p.upnl), sort: (p) => p.upnl || 0 }], rows, { empty: "No open positions." });
 }
+// ---- desk visuals: instrument arc, position map, bars
+function dial(frac, big, label, sub, tone = "") {
+  const v = isNum(frac) ? Math.max(0, Math.min(1, frac)) : 0, r = 46, c = Math.PI * r;
+  return `<div class="dial ${tone}"><svg viewBox="0 0 108 62" role="img" aria-label="${esc(label)} ${esc(String(big).replace(/<[^>]+>/g, ""))}">
+      <path d="M8 56 A46 46 0 0 1 100 56" class="dial-bg"/><path d="M8 56 A46 46 0 0 1 100 56" class="dial-fg" stroke-dasharray="${(c * v).toFixed(1)} ${c.toFixed(1)}"/></svg>
+    <b>${big}</b><span>${label}</span><i>${sub || ""}</i></div>`;
+}
+function squarify(items, W, H) {                               // a treemap: rectangles whose areas are the values, as square as they can be
+  const total = items.reduce((a, i) => a + i.v, 0), out = [];
+  if (!total || W <= 0 || H <= 0) return out;
+  const k = (W * H) / total;
+  let x = 0, y = 0, w = W, h = H, row = [];
+  const rest = items.map((i) => ({ i, a: i.v * k }));
+  const worst = (r, side) => { const s = r.reduce((a, b) => a + b.a, 0), mx = Math.max(...r.map((b) => b.a)), mn = Math.min(...r.map((b) => b.a)); return Math.max((side * side * mx) / (s * s), (s * s) / (side * side * mn)); };
+  const lay = (r) => { const s = r.reduce((a, b) => a + b.a, 0);
+    if (w >= h) { const cw = s / h; let cy = y; r.forEach((b) => { const ch = b.a / cw; out.push({ x, y: cy, w: cw, h: ch, item: b.i }); cy += ch; }); x += cw; w -= cw; }
+    else { const ch = s / w; let cx = x; r.forEach((b) => { const cw = b.a / ch; out.push({ x: cx, y, w: cw, h: ch, item: b.i }); cx += cw; }); y += ch; h -= ch; } };
+  while (rest.length) {
+    const side = Math.min(w, h), nxt = rest[0];
+    if (!row.length || worst([...row, nxt], side) <= worst(row, side)) { row.push(nxt); rest.shift(); } else { lay(row); row = []; }
+  }
+  if (row.length) lay(row);
+  return out;
+}
+function positionMap(el, open) {
+  const items = open.filter((p) => p.value > 0).map((p) => ({ v: p.value, p })).sort((a, b) => b.v - a.v);
+  const W = el.clientWidth, H = el.clientHeight;
+  if (!items.length || !W || !H) { el.innerHTML = '<div class="empty">No open positions.</div>'; return; }
+  el.innerHTML = squarify(items, W, H).map((c) => {
+    const p = c.item.p, r = p.value ? (p.upnl || 0) / p.value : 0, t = Math.min(1, Math.abs(r) / 0.02);
+    const bg = r >= 0 ? `rgba(214,251,62,${(0.07 + 0.6 * t).toFixed(2)})` : `rgba(255,79,94,${(0.1 + 0.6 * t).toFixed(2)})`;
+    const big = c.w > 74 && c.h > 46, mid = c.w > 44 && c.h > 22;
+    return `<div class="pm-cell ${r >= 0 ? "g" : "l"} ${t > 0.55 && r >= 0 ? "ink" : ""}" style="left:${(c.x / W * 100).toFixed(2)}%;top:${(c.y / H * 100).toFixed(2)}%;width:${(c.w / W * 100).toFixed(2)}%;height:${(c.h / H * 100).toFixed(2)}%;background:${bg}"
+      title="${esc(p.coin)} ${p.side} · ${money(p.value, 0).replace("−", "-")} · open P&L ${(p.upnl >= 0 ? "+" : "-") + "$" + Math.abs(p.upnl || 0).toFixed(2)} (${(r * 100).toFixed(2)}%)">
+      ${mid ? `<b>${esc(p.coin)}</b>` : ""}${big ? `<span>${(p.upnl >= 0 ? "+" : "−") + "$" + Math.abs(p.upnl || 0).toFixed(Math.abs(p.upnl) >= 100 ? 0 : 2)}</span><i>${p.side} ${money(p.value, 0)}</i>` : ""}</div>`; }).join("");
+}
+let DESK_ST = null, DESK_ST_AT = 0;
+function engineHtml(s) {
+  const C = (s.stacks || []).find((x) => x.testnet) || (s.stacks || [])[0];
+  if (!C) return '<div class="empty">No stack is running.</div>';
+  const R = s.rows || {}, sh = C.shares || {}, fam = { Carry: [], Event: [], Trend: [], ML: [], Macro: [] };
+  C.parts.forEach((n) => { const k = (R[n] || {}).kind; (fam[k] || (fam.Other = fam.Other || [])).push(n); });
+  const label = { Carry: "Carry", Event: "Events", Trend: "Trend", ML: "Machine learning", Macro: "Macro", Other: "Other" };
+  const lever = new Set(["core_turbo_30", "binance_carry", "unlock_hl"]);
+  const on = C.parts.filter((n) => ((sh[n] || {}).share || 0) > 0).length;
+  return `<div class="eng-sum"><b>${on}</b> of ${C.parts.length} strategies trading in <b>${esc(C.name)}</b> · shares set daily from each one's live record</div>
+    <div class="eng-grid">${Object.entries(fam).filter(([, v]) => v.length).map(([k, v]) => `<div class="eng-fam"><h3>${label[k]}</h3><div class="eng-chips">${v.sort((a, b) => ((sh[b] || {}).share || 0) - ((sh[a] || {}).share || 0)).map((n) => { const x = (sh[n] || {}).share || 0;
+      return `<a class="eng-chip ${x > 0 ? "on" : "off"}" href="#/strategies" title="${esc(((R[n] || {}).guide || {}).plain || (R[n] || {}).what || "")}"><i></i>${esc(n)}<em>${x > 0 ? num(x, 2) + (lever.has(n) ? "x" : "") : "bench"}</em></a>`; }).join("")}</div></div>`).join("")}</div>`;
+}
 pages.desk = async (arg, local) => {
   const D = local && DESK ? DESK : (DESK = await api("/api/desk")), S = UI.desk;
   const A = D.active === "mainnet" ? D.mainnet : D.live, real = D.active === "mainnet";
@@ -1364,40 +1413,90 @@ pages.desk = async (arg, local) => {
   WIN_LABEL.track = trackLabel(A.track_since);
   const W = ((A.windows || {})[S.win]) || A.stats || {};
   const winSeg = `<div class="seg period">${Object.entries(WIN_LABEL).map(([k, l]) => `<button data-win="${k}" class="${S.win === k ? "on" : ""}">${l}</button>`).join("")}</div>`;
-  const hero = `<section class="hud hero ${real ? "real" : ""}">
-      <div class="hero-main">
-        <div class="hero-tag"><span class="live-dot"></span>${real ? "LIVE · REAL MONEY" : "LIVE · TESTNET"} <span class="muted">· ${esc(A.venue || "")}${D.testnet_runner && !real ? " · " + esc(D.testnet_runner) : ""}</span></div>
-        <div class="hero-eq"><span data-count="${A.equity || 0}">${equity(A.equity)}</span>${hideBtn()}</div>
-        <div class="hero-sub">account equity${A.ok ? (isNum(A.spot_value) && A.spot_value > 1 && !HIDE ? ` · perp ${money(A.perp_value, 0)} + spot ${money(A.spot_value, 0)}` : "") : ` · <span class="down">${esc(A.error || "unreachable")}</span>`}</div>
-        <div class="hero-period">${winSeg}<span class="small muted">${S.win === "track" ? (real ? "since the real-money account's first trade" : "the testnet account as it trades now, from " + esc(new Date(A.track_since).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))) : S.win === "all" ? `since ${esc(A.first || "the first fill")}` : "closed positions, fills, fees and funding in this period"}</span></div>
-        <div class="hero-row">
-          <div class="big"><span>Net realized</span><b>${signed$(W.net_realized)}</b><i>closed P&L − fees + funding</i></div>
-          <div><span>Closed P&L</span><b>${signed$(W.closed_pnl)}</b></div>
-          <div><span>Fees</span><b>${isNum(W.fees) ? "−" + money(W.fees) : DASH}</b></div>
-          <div><span>Funding</span><b>${signed$(W.funding)}</b></div>
-          <div><span>Open P&L now</span><b>${signed$(A.upnl)}</b></div>
-          <div><span>Open positions</span><b>${num((A.open || []).length, 0)}</b></div>
+  const E = D.engine || {}, CV = (A.curves || {})[S.win] || {}, R0 = D.risk || {}, opens = (A.open || []).filter((p) => !/spot/.test(p.coin));
+  const tot = W.total_pnl, eq0 = isNum(tot) && isNum(A.equity) ? A.equity - tot : null;
+  const totPct = S.win === "track" && isNum(tot) && eq0 > 0 ? tot / eq0 : null;
+  const mshare = isNum(A.margin_used) && A.equity ? A.margin_used / A.equity : null;
+  const lev = R0.leverage, levMax = real ? 2 : Math.max(3, (R0.gear || 1) * 1.2);
+  const paused = !real && E.status && E.on_account === false;
+  const stale = !real && isNum(E.age_s) && E.age_s > 2.2 * 3600;
+  const banner = paused ? `<div class="dk-alert bad"><b>Trading is paused on the account.</b> ${esc(String(E.reason || "").replace(/^TESTNET NOT STARTED, paper only: /, "").slice(0, 220))} Open positions are held and the 5-minute stop check keeps running.</div>`
+    : stale ? `<div class="dk-alert warn"><b>The trading loop last ran ${ago(E.age_s)}.</b> It should run every hour: check Services.</div>` : "";
+  const tapeItems = [...opens].sort((a, b) => (b.value || 0) - (a.value || 0)).map((p) => `<span class="tk"><b>${esc(p.coin)}</b><i class="${p.side}">${p.side === "long" ? "L" : "S"}</i>${money(p.value, 0)}<em class="${(p.upnl || 0) >= 0 ? "up" : "down"}">${(p.upnl || 0) >= 0 ? "+" : "−"}$${Math.abs(p.upnl || 0).toFixed(2)}</em></span>`).join("");
+  const tape = opens.length > 6 ? `<div class="tape" aria-hidden="true"><div class="tape-run" style="animation-delay:-${((Date.now() / 1000) % 120).toFixed(1)}s">${tapeItems}${tapeItems}</div></div>` : "";
+  const pnlLabel = S.win === "track" ? `P&L ${WIN_LABEL.track.replace(/^S/, "s")}` : S.win === "all" ? "P&L, all time" : `P&L, last ${WIN_LABEL[S.win].toLowerCase()}`;
+  const hero = `${banner}${tape}<section class="hud dk-hero ${real ? "real" : ""}">
+      <div class="dk-top">
+        <div class="dk-id"><span class="live-dot"></span><b>Live</b>${D.testnet_runner && !real ? `<span>${esc(D.testnet_runner)}</span>` : ""}<span>Hyperliquid</span>
+          <span class="env-chip ${real ? "real" : ""}" title="${real ? "The real-money account on Hyperliquid mainnet." : "Hyperliquid's practice exchange: real orders and fills, demo funds. This switches to the real-money account the moment it is armed."}">${real ? "real money" : "demo capital"}</span>
+          ${E.at && !paused ? `<span class="dk-pass">last pass ${ago(E.age_s)}${E.real_legs ? ` · ${E.real_legs} markets` : ""}</span>` : ""}</div>
+        ${winSeg}
+      </div>
+      <div class="dk-main">
+        <div class="dk-fig">
+          <span class="dk-k">Account equity</span>
+          <div class="hero-eq"><span data-count="${A.equity || 0}">${equity(A.equity)}</span>${hideBtn()}</div>
+          <span class="dk-s">${A.ok ? (HIDE ? "balance hidden" : `${isNum(A.available) ? `<b>${money(A.available, 0)}</b> available · ` : ""}${isNum(A.margin_used) ? `<b>${money(A.margin_used, 0)}</b> margin in use` : ""}`) : `<span class="down">${esc(A.error || "unreachable")}</span>`}</span>
+        </div>
+        <div class="dk-fig pnl">
+          <span class="dk-k">${esc(pnlLabel)}</span>
+          <div class="dk-pnl ${isNum(tot) ? (tot >= 0 ? "up" : "down") : ""}">${isNum(tot) ? (tot >= 0 ? "+" : "−") + "$" + Math.abs(tot).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "–"}${isNum(totPct) ? `<small>${(totPct >= 0 ? "+" : "−") + Math.abs(totPct * 100).toFixed(3)}%</small>` : ""}</div>
+          <span class="dk-s">realized ${signed$(W.net_realized)} · open positions ${signed$(W.open_change)}</span>
+        </div>
+        <div class="dk-dials">
+          ${dial(mshare, isNum(mshare) ? (mshare * 100).toFixed(1) + "%" : "–", "Margin in use", isNum(A.available) && !HIDE ? money(A.available, 0) + " free" : "", isNum(mshare) && mshare > 0.8 ? "bad" : isNum(mshare) && mshare > 0.6 ? "warn" : "")}
+          ${dial(isNum(lev) ? lev / levMax : null, isNum(lev) ? lev.toFixed(2) + "x" : "–", "Leverage", `long ${money(R0.longs, 0)} · short ${money(R0.shorts, 0)}`)}
+          ${dial(W.win_rate, isNum(W.win_rate) ? Math.round(W.win_rate * 100) + "%" : "–", "Win rate", `${W.wins || 0} of ${W.closed || 0} closed`)}
         </div>
       </div>
-      <div class="hero-ring">${ring(W.win_rate, 168, 13, "Win rate", `${W.wins || 0} of ${W.closed || 0} won`)}<div class="ring-cap">win rate, ${esc(WIN_LABEL[S.win].toLowerCase())}<br><span class="muted">closed positions, net of fees</span></div></div>
-      <div class="hero-side">
-        <div class="kpi"><span>Closed positions</span><b>${num(W.closed || 0, 0)}</b><i>${num(W.wins || 0, 0)} won · ${num(W.losses || 0, 0)} lost</i></div>
-        <div class="kpi"><span>Profit factor</span><b>${pf(W.profit_factor)}</b><i>gross wins ÷ gross losses</i></div>
-        <div class="kpi"><span>Average win / loss</span><b>${signed$(W.avg_win)} <span class="faint">/</span> ${signed$(W.avg_loss)}</b><i>per closed position</i></div>
-        <div class="kpi"><span>Best / worst</span><b>${signed$(W.best)} <span class="faint">/</span> ${signed$(W.worst)}</b><i>one closed position</i></div>
-      </div>
+      <div class="dk-chart-head"><div class="seg">${[["pnl", "P&L"], ["value", "Value"], ["bench", "vs BTC"]].map(([v, l]) => `<button data-cmode="${v}" class="${(S.cmode || "pnl") === v ? "on" : ""}">${l}</button>`).join("")}</div>
+        <span class="small muted">${S.win === "track" && A.baseline_equity ? `counted from ${esc(new Date(A.track_since).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}${HIDE ? "" : ", at " + money(A.baseline_equity, 0)}` : "realized and open together, as Hyperliquid counts it"}</span></div>
+      <div id="desk-curve" class="dk-curve"></div>
     </section>
-    ${real ? "" : `<div class="hint-line">Real money: ${D.mainnet && D.mainnet.ok ? (D.mainnet_armed ? "armed" : "connected, not armed") : "not connected yet"}. The figures above switch to the mainnet account the moment it is armed.</div>`}`;
-  const tabs = [["live", "Live"], ["positions", "Positions"], ["risk", "Risk"], ["books", "Books"], ["strategies", "Strategies"]];
+    <div class="dk-kpis">
+      <div><span>Realized</span><b>${signed$(W.net_realized)}</b><i>closed − fees + funding</i></div>
+      <div><span>Open P&L now</span><b>${signed$(A.upnl)}</b><i>${num(opens.length, 0)} positions</i></div>
+      <div><span>Fees</span><b>${isNum(W.fees) ? "−" + money(W.fees) : DASH}</b><i>${isNum(W.notional) && W.notional ? (W.fees / W.notional * 1e4).toFixed(1) + " bp of volume" : ""}</i></div>
+      <div><span>Funding</span><b>${signed$(W.funding)}</b><i>paid to hold positions</i></div>
+      <div><span>Volume</span><b>${isNum(W.notional) ? money(W.notional, 0) : DASH}</b><i>${num(W.fills || 0, 0)} fills</i></div>
+      <div><span>Closed positions</span><b>${num(W.closed || 0, 0)}</b><i>${num(W.wins || 0, 0)} won · ${num(W.losses || 0, 0)} lost${W.closed ? " · PF " + pf(W.profit_factor) : ""}</i></div>
+    </div>`;
+  const tabs = [["live", "Live"], ["positions", "Positions"], ["risk", "Risk"], ["books", "Models"], ["strategies", "Strategies"]];
+  const acctName = real ? "Mainnet account" : "Main account";
   const tabBar = `<div class="desk-tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" aria-selected="${S.tab === k}" data-dtab="${k}" class="${S.tab === k ? "on" : ""}">${l}</button>`).join("")}</div>`;
   let body = "";
   if (S.tab === "live") {
-    const feedAll = A.feed || [], nFeed = 12 * (S.more.feed || 1), feed = feedAll.slice(0, nFeed);
+    const feedAll = A.feed || [], nFeed = 10 * (S.more.feed || 1), feed = feedAll.slice(0, nFeed);
     const feedHtml = `<section class="hud panel desk-feed"><div class="panel-head"><h2><span class="live-dot"></span>Live trades</h2><span class="hint">${num(A.fills || 0, 0)} fills · refreshes every 15 s</span></div>
       <div class="feed">${feed.map((f) => { const id = f.t + f.coin + f.qty, fresh = !DESK_FIRST && !DESK_SEEN.has(id);
         return `<div class="feed-row ${fresh ? "flash" : ""}"><span class="ft">${zt(f.t)}</span><b class="fc">${esc(f.coin)}</b>${dirPill(f.dir, f.side)}<span class="fq">${money(f.usd, 0)} <i>@ ${fpx(f.px)}</i></span><span class="fp">${f.pnl !== null && f.pnl !== undefined ? signed$(f.pnl) : '<span class="faint">open</span>'}</span></div>`; }).join("") || '<div class="empty">No fills on the account yet.</div>'}</div>${moreBtn("feed", feed.length, feedAll.length)}</section>`;
     DESK_SEEN = new Set(feedAll.slice(0, 40).map((f) => f.t + f.coin + f.qty));
-    body = `<div class="desk-grid"><section class="hud panel desk-chart"><div class="panel-head"><h2>P&L, ${esc(WIN_LABEL[S.win].toLowerCase())}</h2><div class="seg">${[["pnl", "P&L"], ["value", "Value"], ["bench", "vs BTC"]].map(([v, l]) => `<button data-cmode="${v}" class="${(S.cmode || "pnl") === v ? "on" : ""}">${l}</button>`).join("")}</div></div><div id="desk-curve"></div><div class="small muted">From Hyperliquid's own account history${(D.benchmark || {}).hlp_apr != null ? ` · Hyperliquid's own HLP vault is earning ${(D.benchmark.hlp_apr * 100).toFixed(1)}% a year right now, the passive alternative` : ""}. Hover for values.</div></section>${feedHtml}</div>`;
+    const bc = (A.by_coin || []).filter((r) => Math.abs(r.total) >= 0.005), best = bc.slice(0, 5), worst = bc.slice(-5).filter((r) => !best.includes(r)).reverse();
+    const bmax = Math.max(1e-9, ...bc.map((r) => Math.abs(r.total)));
+    const brow = (r) => `<div class="pl-row"><b>${esc(r.coin)}</b><span class="pl-bar"><span class="${r.total >= 0 ? "pos" : "neg"}" style="width:${(Math.abs(r.total) / bmax * 50).toFixed(1)}%"></span></span><span class="pl-v">${signed$(r.total)}</span></div>`;
+    const act = A.activity || [], amax = Math.max(1, ...act.map((b) => b[2])), afills = act.reduce((a, b) => a + b[1], 0), avol = act.reduce((a, b) => a + b[2], 0);
+    const hh = (t) => new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    const lsum = (R0.longs || 0) + (R0.shorts || 0), liq = (R0.liquidation || [])[0];
+    body = `<div class="dk-grid a">
+        <section class="hud panel"><div class="panel-head"><h2>Position map</h2><span class="hint">area is position size · colour is open P&L <span class="pm-key"><i class="l"></i>−2%<i class="z"></i>0<i class="g"></i>+2%</span></span></div><div id="dk-map" class="pm"></div></section>
+        ${feedHtml}</div>
+      <div class="dk-grid b">
+        <section class="hud panel"><div class="panel-head"><h2>P&L by market</h2><span class="hint">${esc(WIN_LABEL.track.replace(/^S/, "s"))} · realized net of fees, plus open</span></div>
+          ${bc.length ? `<div class="pl">${best.map(brow).join("")}${worst.length ? '<div class="pl-gap"></div>' + worst.map(brow).join("") : ""}</div>` : '<div class="empty">No trades in this period yet.</div>'}</section>
+        <section class="hud panel"><div class="panel-head"><h2>Exposure</h2><span class="hint">${num(opens.length, 0)} markets</span></div>
+          <div class="ls"><span class="l" style="width:${lsum ? (R0.longs / lsum * 100).toFixed(1) : 50}%"><b>Long</b>${money(R0.longs, 0)}</span><span class="s"><b>Short</b>${money(R0.shorts, 0)}</span></div>
+          <dl class="dk-dl"><div><dt>Net</dt><dd>${signed$(R0.net, 0)}</dd></div><div><dt>Gross</dt><dd>${money(R0.gross, 0)}</dd></div>
+            <div><dt>Largest position</dt><dd>${(R0.top || [])[0] ? `${esc(R0.top[0].coin)} ${money(R0.top[0].value, 0)} <i>${A.equity ? (R0.top[0].value / A.equity * 100).toFixed(1) + "% of equity" : ""}</i>` : DASH}</dd></div>
+            <div><dt>Maintenance margin</dt><dd>${isNum(A.maintenance) ? money(A.maintenance, 0) : DASH} <i>${isNum(A.maintenance) && A.equity ? "equity is " + (A.equity / Math.max(1, A.maintenance)).toFixed(1) + "x this" : ""}</i></dd></div>
+            <div><dt>Nearest liquidation</dt><dd>${liq && liq.dist < 1 ? `${esc(liq.coin)} <i>${(liq.dist * 100).toFixed(0)}% away</i>` : '<i>none within 100%</i>'}</dd></div></dl></section>
+        <section class="hud panel"><div class="panel-head"><h2>Activity</h2><span class="hint">last 24 hours</span></div>
+          <div class="actbars">${act.map((b) => `<span title="${hh(b[0])} · ${b[1]} fills · $${Math.round(b[2]).toLocaleString("en-US")} traded" class="${b[1] ? "" : "z"}" style="height:${b[1] ? Math.max(6, b[2] / amax * 100).toFixed(1) : 2}%"></span>`).join("")}</div>
+          <div class="act-x"><span>${act.length ? hh(act[0][0]) : ""}</span><span>now</span></div>
+          <dl class="dk-dl"><div><dt>Fills</dt><dd>${num(afills, 0)}</dd></div><div><dt>Traded</dt><dd>${money(avol, 0)}</dd></div>
+            <div><dt>Cost</dt><dd>${isNum((A.execution || {}).fee_bp) ? A.execution.fee_bp.toFixed(1) + " bp fees" : DASH}${isNum((D.slippage || {}).mean_bp) ? ` <i>+ ${D.slippage.mean_bp.toFixed(1)} bp slippage</i>` : ""}</dd></div></dl></section>
+      </div>
+      <section class="hud panel"><div class="panel-head"><h2>Strategy engine</h2><a class="hint" href="#/strategies">how each one works</a></div><div id="dk-engine">${DESK_ST ? engineHtml(DESK_ST) : '<div class="small muted">Loading…</div>'}</div>
+        ${!real && E.shadow_legs ? `<p class="small muted eng-note">${E.real_legs} markets trade on the account at ${num(E.gear || 1, 0)}x the stack's base size. ${E.shadow_legs} more are carried beside it in simulation: the HYPE hedge, and markets that are missing or too thin to fill here (${esc((E.shadow_top || []).filter((c) => c !== "HYPE").slice(0, 4).join(", "))}…): ${money(E.shadow_gross, 0)} of positions, ${signed$(E.shadow_pnl, 0)} to date. They are not in the figures above.</p>` : ""}</section>`;
   } else if (S.tab === "positions") {
     const iso = (W.since || "");
     const cl = (A.closed || []).filter((c) => (S.win === "all" || (c.closed || "") >= iso) && (S.outcome === "all" || (S.outcome === "win" ? c.pnl > 0 : c.pnl < 0)) && (!S.q || String(c.coin).toLowerCase().includes(S.q.toLowerCase())));
@@ -1405,37 +1504,38 @@ pages.desk = async (arg, local) => {
     const nC = 25 * (S.more.closed || 1);
     const sum = cl.length ? `<span><b>${cl.length}</b> positions</span><span><b>${Math.round((cl.filter((c) => c.pnl > 0).length / cl.length) * 100)}%</b> won</span><span>${signed$(cl.reduce((a, c) => a + c.pnl, 0))} net</span>` : '<span class="muted">Nothing matches.</span>';
     const op = [...(A.open || [])].sort((a, b) => (b.upnl || 0) - (a.upnl || 0)), nO = 15 * (S.more.open || 1);
-    body = `<section class="hud panel"><div class="panel-head"><h2>Open positions</h2><span class="hint">${esc(A.book || "")} · best to worst open P&L</span></div>${openTable(op.slice(0, nO))}${moreBtn("open", Math.min(nO, op.length), op.length)}</section>
+    body = `<section class="hud panel"><div class="panel-head"><h2>Open positions</h2><span class="hint">${esc(acctName)} · best to worst open P&L</span></div>${openTable(op.slice(0, nO))}${moreBtn("open", Math.min(nO, op.length), op.length)}</section>
       <section class="hud panel" id="desk-closed"><div class="panel-head"><h2>Closed positions</h2><span class="hint">${esc(WIN_LABEL[S.win].toLowerCase())} · net of fees</span></div>
         <div class="filters"><div class="seg">${[["all", "All"], ["win", "Wins"], ["loss", "Losses"]].map(([v, l]) => `<button data-outcome="${v}" class="${S.outcome === v ? "on" : ""}">${l}</button>`).join("")}</div>
           <div class="seg">${[["new", "Newest"], ["best", "Best"], ["worst", "Worst"]].map(([v, l]) => `<button data-sortc="${v}" class="${S.sortClosed === v ? "on" : ""}">${l}</button>`).join("")}</div>
           <input id="dk-q" placeholder="Coin" value="${esc(S.q)}" autocomplete="off" inputmode="search"></div>
         <div class="closed-sum">${sum}</div>${closedTable(sorted.slice(0, nC))}${moreBtn("closed", Math.min(nC, sorted.length), sorted.length)}</section>
-      <section class="hud panel"><div class="panel-head"><h2>Download for accounting</h2><span class="hint">${esc(A.book || "")} · every record since the account began · CSV for Excel</span></div>
+      <section class="hud panel"><div class="panel-head"><h2>Download for accounting</h2><span class="hint">${esc(acctName)} · every record since the account began · CSV for Excel</span></div>
+        ${A.conversions ? `<p class="small muted" style="margin:0 0 10px">Not counted as trading: ${num(A.conversions.fills, 0)} spot sales that turned ${money(A.conversions.notional, 0)} of tokens into dollars (last ${zt(A.conversions.last)}), fee ${money(A.conversions.fees)}. They are in the "Every fill" file.</p>` : ""}
         <div class="actions">${["closed", "fills", "funding"].map((k) => `<a class="button ghost" href="/export/${k}.csv?account=${real ? "mainnet" : "testnet"}" download>${{ closed: "Closed positions", fills: "Every fill", funding: "Funding payments" }[k]}</a>`).join("")}</div></section>`;
   } else if (S.tab === "risk") {
     const R = D.risk || {}, X = A.execution || {}, SL = D.slippage || {};
     const meter = (v, max, label, sub) => { const f = isNum(v) && max ? Math.min(1, Math.max(0, v / max)) : 0, tone = f < 0.5 ? "ok" : f < 0.8 ? "warn" : "bad";
       return `<div class="meter-card"><div class="mc-top"><span>${label}</span><b>${isNum(v) ? (v * 100).toFixed(2) + "%" : DASH}</b></div><div class="meter ${tone}"><span style="width:${(f * 100).toFixed(1)}%"></span></div><i>${sub}</i></div>`; };
     const lev = R.leverage, levTone = !isNum(lev) || !real ? "" : lev < 1.5 ? "up" : lev < 2 ? "" : "down";
-    body = `<section class="hud panel"><div class="panel-head"><h2>Distance to the stops</h2><span class="hint">${esc(R.limits_note || "")}</span></div>
+    body = `<section class="hud panel"><div class="panel-head"><h2>Distance to the stops</h2><span class="hint">${real ? "the real-money limits" : "measured against the real-money limits; this account runs to its stack's own"}</span></div>
         <div class="meters">${meter(R.drawdown, R.max_dd, "Drawdown from peak", `the stop closes everything at ${isNum(R.max_dd) ? (R.max_dd * 100).toFixed(0) : "10"}%`)}${meter(isNum(R.day) ? Math.max(0, -R.day) : null, R.max_day, "Today's loss", `the stop closes everything at a ${isNum(R.max_day) ? (R.max_day * 100).toFixed(0) : "3"}% day${isNum(R.day) && R.day > 0 ? " · today is up " + (R.day * 100).toFixed(2) + "%" : ""}`)}</div></section>
       <section class="hud panel"><div class="panel-head"><h2>Exposure</h2><span class="hint">${num(R.positions || 0, 0)} perp positions</span></div>
-        <div class="hero-row risk-row"><div><span>Leverage</span><b class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</b><i>gross ÷ equity · ${!real && R.gear ? `the testnet copy runs at ${num(R.gear, 0)}x the stack's size (your setting); real money is capped at 2x` : "the cap is 2x"}</i></div><div><span>Gross</span><b>${money(R.gross, 0)}</b></div><div><span>Net</span><b>${signed$(R.net, 0)}</b><i>long ${money(R.longs, 0)} · short ${money(R.shorts, 0)}</i></div><div><span>Margin used</span><b>${money(R.margin_used, 0)}</b><i>${isNum(R.margin_used) && R.equity ? `${(R.margin_used / R.equity * 100).toFixed(1)}% of equity · ${money(R.equity - R.margin_used, 0)} free` : ""}</i></div></div>
+        <div class="hero-row risk-row"><div><span>Leverage</span><b class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</b><i>gross ÷ equity · ${!real && R.gear ? `running at ${num(R.gear, 0)}x the stack's base size (your setting); real money is capped at 2x` : "the cap is 2x"}</i></div><div><span>Gross</span><b>${money(R.gross, 0)}</b></div><div><span>Net</span><b>${signed$(R.net, 0)}</b><i>long ${money(R.longs, 0)} · short ${money(R.shorts, 0)}</i></div><div><span>Margin used</span><b>${money(R.margin_used, 0)}</b><i>${isNum(R.margin_used) && R.equity ? `${(R.margin_used / R.equity * 100).toFixed(1)}% of equity${isNum(R.available) ? ` · ${money(R.available, 0)} available` : ""}` : ""}</i></div></div>
         <h3 style="margin:16px 0 8px">Largest positions</h3><div class="conc">${(R.top || []).map((p) => `<div class="conc-row"><b>${esc(p.coin)}</b> <span class="dir open ${p.side}">${p.side}</span><span class="conc-bar"><span class="${p.side}" style="width:${((p.share || 0) * 100).toFixed(1)}%"></span></span><span class="conc-v">${money(p.value, 0)} <i>${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</i></span></div>`).join("") || '<div class="empty">No open positions.</div>'}</div>
         <p class="small muted" style="margin:8px 0 0">The real-money cap is 25% of equity in one coin.</p></section>
       <section class="hud panel"><div class="panel-head"><h2>Nearest liquidation</h2><span class="hint">how far the price must move against a position before the exchange closes it</span></div>
         ${table([{ h: "Position", f: (r) => `<b>${esc(r.coin)}</b> <span class="dir open ${r.side}">${r.side}</span>` }, { h: "Mark", n: 1, f: (r) => fpx(r.mark) }, { h: "Liquidation", n: 1, f: (r) => fpx(r.liq) }, { h: "Distance", n: 1, f: (r) => `<b class="${r.dist < 0.15 ? "down" : r.dist < 0.3 ? "" : "up"}">${(r.dist * 100).toFixed(1)}%</b>` }], R.liquidation || [], { empty: "No liquidation prices: positions are well covered or the account is flat." })}</section>
       <section class="hud panel"><div class="panel-head"><h2>Execution costs</h2><span class="hint">${esc(WIN_LABEL.track || "since tracking began")} · what trading actually costs</span></div>
         <div class="hero-row risk-row"><div><span>Fees</span><b>${isNum(X.fee_bp) ? X.fee_bp.toFixed(2) + " bp" : DASH}</b><i>of traded value</i></div><div><span>Slippage vs mid</span><b>${isNum(SL.mean_bp) ? SL.mean_bp.toFixed(2) + " bp" : DASH}</b><i>${SL.n ? `average of ${SL.n} orders` : real ? "measured on mainnet from its first week" : "not recorded yet"}</i></div><div><span>Took liquidity</span><b>${isNum(X.taker_share) ? Math.round(X.taker_share * 100) + "%" : DASH}</b><i>of fills paid the taker fee</i></div><div><span>Traded</span><b>${money(X.notional, 0)}</b><i>${num(X.fills || 0, 0)} fills · avg ${money(X.avg_fill_usd, 0)}</i></div></div>
-        <p class="small muted" style="margin:10px 0 0">On mainnet the first week is compared with these testnet numbers: if real costs run well above them, shares stay small until they come down.</p></section>`;
+        <p class="small muted" style="margin:10px 0 0">When real money starts, its first week is compared with these numbers: if real costs run well above them, shares stay small until they come down.</p></section>`;
   } else if (S.tab === "books") {
     const P = D.paper || {};
     const key = S.rankBy === "win" ? (b) => (b.stats || {}).win_rate ?? -1 : (b) => ((b.stats || {}).realized || 0) + (b.upnl || 0);
     const ranked = [...(P.books || [])].sort((a, b) => key(b) - key(a));
     const maxAbs = Math.max(1, ...ranked.map((b) => Math.abs(((b.stats || {}).realized || 0) + (b.upnl || 0))));
-    const board = `<section class="hud panel"><div class="panel-head"><h2>Paper books, best to worst</h2><div class="seg">${[["pnl", "By P&L"], ["win", "By win rate"]].map(([v, l]) => `<button data-rank="${v}" class="${S.rankBy === v ? "on" : ""}">${l}</button>`).join("")}</div></div>
-      <p class="small muted" style="margin:0 0 10px">Simulated $10,000 books at real prices, no money. P&L here is trade P&L: realized on closed positions plus open P&L now; funding and fees are in each book's equity. Tap a book for its closed positions.</p>
+    const board = `<section class="hud panel"><div class="panel-head"><h2>Model books, best to worst</h2><div class="seg">${[["pnl", "By P&L"], ["win", "By win rate"]].map(([v, l]) => `<button data-rank="${v}" class="${S.rankBy === v ? "on" : ""}">${l}</button>`).join("")}</div></div>
+      <p class="small muted" style="margin:0 0 10px">Each stack as a simulated $10,000 book at real prices, no orders. P&L here is trade P&L: realized on closed positions plus open P&L now; funding and fees are in each book's equity. Tap a book for its closed positions.</p>
       <div class="board">${ranked.map((b, i) => { const s = b.stats || {}, tot = (s.realized || 0) + (b.upnl || 0);
         return `<button class="board-row ${S.book === b.book ? "on" : ""}" data-book="${esc(b.book)}"><span class="rank">${i + 1}</span>
           ${ring(s.win_rate, 46, 5)}
@@ -1444,36 +1544,33 @@ pages.desk = async (arg, local) => {
           <span class="bbar"><span class="${tot >= 0 ? "pos" : "neg"}" style="width:${Math.min(100, (Math.abs(tot) / maxAbs) * 100).toFixed(1)}%"></span></span></button>`; }).join("")}</div></section>`;
     const fl = (D.closed || []).filter((c) => S.book === "all" || c.book === S.book), nB = 25 * (S.more.bclosed || 1);
     const ps = P.stats || {};
-    body = board + `<section class="hud panel" id="desk-closed"><div class="panel-head"><h2>${S.book === "all" ? "All paper books" : esc(S.book)}: closed positions</h2>${S.book !== "all" ? '<button class="ghost small" data-book="all">Show all books</button>' : `<span class="hint">${num(ps.closed || 0, 0)} closed · ${isNum(ps.win_rate) ? Math.round(ps.win_rate * 100) + "% won" : ""}</span>`}</div>${closedTable(fl.slice(0, nB), S.book === "all")}${moreBtn("bclosed", Math.min(nB, fl.length), fl.length)}</section>`;
+    body = board + `<section class="hud panel" id="desk-closed"><div class="panel-head"><h2>${S.book === "all" ? "All model books" : esc(S.book)}: closed positions</h2>${S.book !== "all" ? '<button class="ghost small" data-book="all">Show all books</button>' : `<span class="hint">${num(ps.closed || 0, 0)} closed · ${isNum(ps.win_rate) ? Math.round(ps.win_rate * 100) + "% won" : ""}</span>`}</div>${closedTable(fl.slice(0, nB), S.book === "all")}${moreBtn("bclosed", Math.min(nB, fl.length), fl.length)}</section>`;
   } else {
     const all = (D.strategies || []).filter((s) => isNum(s.win_rate) && s.days >= 3);
     const ranked = all.sort(S.stratBy === "win" ? (a, b) => b.win_rate - a.win_rate || b.total - a.total : (a, b) => b.total - a.total);
     const nS = 30 * (S.more.strat || 1);
     body = `<section class="hud panel"><div class="panel-head"><h2>Strategies, best to worst</h2><div class="seg">${[["ret", "By return"], ["win", "By winning days"]].map(([v, l]) => `<button data-strat="${v}" class="${S.stratBy === v ? "on" : ""}">${l}</button>`).join("")}</div></div>
-      <p class="small muted" style="margin:0 0 10px">Every strategy scored forward on paper each day, no orders. The ring is its share of days that made money.</p>
+      <p class="small muted" style="margin:0 0 10px">Every strategy scored forward each day in simulation, no orders. The ring is its share of days that made money.</p>
       <div class="strat-list">${ranked.slice(0, nS).map((s, i) => `<div class="strat"><span class="rank">${i + 1}</span>${ring(s.win_rate, 48, 5)}<div class="sn"><b>${esc(s.name)}</b><i>${s.up} of ${s.up + s.down} days up · worst day ${pct(s.worst)}</i></div><div class="sv">${pct(s.total)}<i>max DD ${pct(s.max_dd, 2, false)}</i></div></div>`).join("")}</div>${moreBtn("strat", Math.min(nS, ranked.length), ranked.length)}</section>`;
   }
-  view.innerHTML = `<div class="desk">${head("Trading desk", real ? "The real-money account, straight from Hyperliquid mainnet." : "The live testnet account, straight from Hyperliquid. Real money appears here once mainnet is armed.")}${hero}${tabBar}${body}</div>`;
+  view.innerHTML = `<div class="desk">${head("Trading desk", real ? "The real-money account, read straight from Hyperliquid." : "The live account, read straight from Hyperliquid.")}${hero}${tabBar}${body}</div>`;
   if (S.tab === "live") {
-    const H = A.history || {}, mode0 = S.cmode || "pnl", mode = mode0 === "bench" ? "value" : mode0;
-    const base = { track: "week", "1d": "day", "7d": "week", all: "allTime" }[S.win];
-    const src = real ? base : "perp" + base.charAt(0).toUpperCase() + base.slice(1);   // testnet: perp only, its spot wallet is faucet tokens
-    let pts = ((H[src] || {})[mode] || []).slice();
-    const vals = (H[src] || {}).value || [];
-    const live0 = vals.findIndex((p) => p[1] > 1);                     // the exchange pads its history with zeros from before the account existed
-    if (live0 > 0) { const t0 = vals[live0][0]; pts = pts.filter((p) => p[0] >= t0); }
-    if (S.win === "track" && A.track_since && pts.length) { const cut = Date.parse(A.track_since); pts = pts.filter((p) => p[0] >= cut); }
-    if (mode === "pnl" && pts.length) { const b0 = pts[0][1]; pts = pts.map((p) => [p[0], p[1] - b0]); }   // P&L from the start of the period
+    const mode0 = S.cmode || "pnl", mode = mode0 === "bench" ? "value" : mode0;
+    const pts = (CV[mode] || []).slice();
+    const chartH = window.innerWidth < 860 ? 200 : 280;
     if (mode0 === "bench") {
       const B = D.benchmark || {}, t0 = pts.length ? pts[0][0] : 0;
       const acc = pts.length > 1 ? pts.map((p) => [p[0], p[1] / pts[0][1] - 1]) : [];
       let btc = (B.btc || []).filter((p) => p[0] >= t0);
       btc = btc.length > 1 ? btc.map((p) => [p[0], p[1] / btc[0][1] - 1]) : [];
-      lineChart($("#desk-curve"), [...(acc.length ? [{ name: real ? "Account" : "Testnet account", points: acc, color: ACID }] : []), ...(btc.length ? [{ name: "BTC", points: btc, color: "#f7a531" }] : [])],
-        { height: 240, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet." });
+      lineChart($("#desk-curve"), [...(acc.length ? [{ name: "Account", points: acc, color: ACID }] : []), ...(btc.length ? [{ name: "BTC", points: btc, color: "#f7a531" }] : [])],
+        { height: chartH, base: 0, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet." });
     } else
-    lineChart($("#desk-curve"), pts.length > 1 ? [{ name: mode === "pnl" ? "P&L" : "Account value", points: pts, color: ACID }] : [], { height: 240, area: true, fmt: (v) => (mode === "pnl" ? money(v, Math.abs(v) < 100 ? 2 : 0) : equity(v, 0)), empty: "No history for this period yet." });
+      lineChart($("#desk-curve"), pts.length > 1 ? [{ name: mode === "pnl" ? "P&L" : "Account value", points: pts, color: mode === "pnl" && pts[pts.length - 1][1] < 0 ? "#ff4f5e" : ACID }] : [],
+        { height: chartH, area: true, base: mode === "pnl" ? 0 : undefined, fmt: (v) => (mode === "pnl" ? money(v, Math.abs(v) < 1000 ? 2 : 0) : equity(v, 0)), empty: "The curve starts with the next reading, within a minute." });
     view.querySelectorAll("[data-cmode]").forEach((b) => (b.onclick = () => { S.cmode = b.dataset.cmode; pages.desk(undefined, true); }));
+    const pm = $("#dk-map"); if (pm) positionMap(pm, opens);
+    if (!DESK_ST || Date.now() - DESK_ST_AT > 60000) api("/api/strategies").then((s) => { DESK_ST = s; DESK_ST_AT = Date.now(); const e = $("#dk-engine"); if (e) e.innerHTML = engineHtml(s); }).catch(() => {});
   }
   countUp(view);
   DESK_FIRST = false;

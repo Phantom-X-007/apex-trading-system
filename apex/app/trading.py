@@ -35,6 +35,54 @@ def track_since(testnet: bool) -> Optional[str]:
     return str(v) if v else TESTNET_SINCE
 
 
+def track_base(testnet: bool) -> Optional[float]:
+    """The account's equity at the tracking start, when the owner reset the count at a known balance (state/app/desk.json).
+    With it, P&L since the reset is simply equity now less that balance less anything paid in since: the number the exchange shows."""
+    if not testnet:
+        return None
+    return D.fnum(D.jload(D.APP / "desk.json").get("testnet_baseline_equity"))
+
+
+def is_spot(coin) -> bool:
+    """Hyperliquid names spot pairs '@107' or 'HYPE/USDC'; perps are plain tickers ('ETH', 'xyz:SP500')."""
+    c = str(coin or "")
+    return c.startswith("@") or "/" in c
+
+
+# The account's equity, read from the exchange about once a minute while the app runs. The exchange's own history is too coarse for a
+# period that began an hour ago (about one point an hour, with gaps), so the desk's P&L curve is drawn from these readings as well.
+EQ_LOG = "equity_log.jsonl"
+_EQ: Dict[str, list] = {}
+
+
+def equity_log(key: str) -> List[list]:
+    if key not in _EQ:
+        rows = []
+        for ln in D.tail_lines(D.APP / EQ_LOG, 20000):
+            try:
+                j = json.loads(ln)
+                if j.get("k") == key:
+                    rows.append([int(j["t"]), float(j["eq"])])
+            except Exception:
+                continue
+        _EQ[key] = sorted(rows)
+    return _EQ[key]
+
+
+def log_equity(key: str, t_ms: int, eq: Optional[float], every_ms: int = 60_000) -> None:
+    if not eq:
+        return
+    rows = equity_log(key)
+    if rows and t_ms - rows[-1][0] < every_ms:
+        return
+    rows.append([t_ms, float(eq)])
+    try:
+        with open(D.APP / EQ_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"k": key, "t": t_ms, "eq": round(float(eq), 6)}) + "\n")
+    except OSError:
+        pass
+
+
 # ------------------------------------------------------------------------------------------------ shared arithmetic
 def stats(closed: List[dict]) -> dict:
     pnl = [c["pnl"] for c in closed]
@@ -258,9 +306,13 @@ def account_state(addr: str, testnet: bool, info) -> dict:
                     "mark": (val / abs(q)) if q else None, "value": val, "upnl": _f(p.get("unrealizedPnl")),
                     "funding": _f(((p.get("cumFunding") or {}).get("sinceOpen"))), "liq": _f(p.get("liquidationPx"), None),
                     "lev": (p.get("leverage") or {}).get("value"), "margin": _f(p.get("marginUsed"))})
-    spot_val, spot = 0.0, []
+    spot_val, spot, usd_total, usd_hold, sp = 0.0, [], 0.0, 0.0, {}
     try:
         sp = info({"type": "spotClearinghouseState", "user": addr}) or {}
+        for b in sp.get("balances") or []:
+            if b.get("coin") in ("USDC", "USDT", "USDH"):
+                usd_total += _f(b.get("total"))
+                usd_hold += _f(b.get("hold"))
         mids = {} if testnet else (info({"type": "allMids"}) or {})
         for b in sp.get("balances") or []:
             tot = _f(b.get("total"))
@@ -285,9 +337,94 @@ def account_state(addr: str, testnet: bool, info) -> dict:
         mode = str(info({"type": "userAbstraction", "user": addr})).strip('"')
     except Exception:
         mode = ""
-    unified = mode == "unifiedAccount"
-    return {"perp_value": perp, "spot_value": spot_val, "equity": spot_val if unified and spot_val >= perp else perp + spot_val, "mode": mode, "positions": sorted(pos + spot, key=lambda r: -(r["value"] or 0)),
-            "upnl": sum(p["upnl"] or 0 for p in pos + spot), "margin_used": _f(ms.get("totalMarginUsed"))}
+    unified = mode == "unifiedAccount" and spot_val >= perp
+    eq = spot_val if unified else perp + spot_val
+    used = _f(ms.get("totalMarginUsed"))
+    # What can still be put to work. Unified: the exchange holds the margin against the spot dollars, so free = dollars - hold.
+    # Plain: the perp wallet's withdrawable. Either way it is the exchange's own figure, not equity minus margin worked out here.
+    avail = max(0.0, usd_total - usd_hold) if unified else _f(ch.get("withdrawable"), None)
+    return {"perp_value": perp, "spot_value": spot_val, "equity": eq, "mode": mode, "unified": unified,
+            "positions": sorted(pos + spot, key=lambda r: -(r["value"] or 0)),
+            "upnl": sum(p["upnl"] or 0 for p in pos + spot), "margin_used": used, "available": avail,
+            "maintenance": _f(ch.get("crossMaintenanceMarginUsed"), None),
+            "raw": {"mode": mode, "marginSummary": ms, "crossMarginSummary": ch.get("crossMarginSummary"), "withdrawable": ch.get("withdrawable"),
+                    "crossMaintenanceMarginUsed": ch.get("crossMaintenanceMarginUsed"),
+                    "spot_dollars": [b for b in sp.get("balances") or [] if b.get("coin") in ("USDC", "USDT", "USDH")],
+                    "spot_keys": sorted(k for k in sp if k != "balances")}}
+
+
+def pnl_curve(history: dict, prefix: str, since_ms: int, now_ms: int, equity: Optional[float], rebuilt: bool = False,
+              readings: Optional[List[list]] = None, readings_from: int = 0) -> dict:
+    """P&L since since_ms from the exchange's own history, starting at zero, and the account value along it.
+
+    The exchange keeps a day, a week, a month and an all-time history, finer for the shorter ones. The finest one that reaches back to
+    since_ms is used (a period that began an hour ago has no points in the weekly history, which is why today's P&L did not show).
+    rebuilt: value = today's equity less the P&L made since each point, for accounts whose own value history cannot be used as it is
+    (the testnet's perp-only history, a unified account, a deposit in the period)."""
+    names = [prefix + n if not prefix else prefix + n[0].upper() + n[1:] for n in ("day", "week", "month", "allTime")]
+    best = None
+    for n in names:
+        h = history.get(n) or {}
+        pts = [p for p in h.get("pnl") or [] if h.get("from") is None or p[0] >= h["from"]]
+        if len(pts) < 2:
+            continue
+        if readings and equity:
+            # an equity reading as a point on this history: its last point is now, so P&L then = P&L now - (equity now - equity then).
+            # Only readings taken since the last time money was paid in or out (readings_from), when equity moves with P&L alone.
+            last = pts[-1][1]
+            have = [p[0] for p in pts]
+            add = [[t, last - (equity - e)] for t, e in readings
+                   if readings_from <= t < pts[-1][0] and all(abs(t - x) > 45_000 for x in have[-40:])]
+            pts = sorted(pts + add)
+        best = (n, pts, h)
+        if pts[0][0] <= since_ms + 900_000:                  # this history reaches back far enough
+            break
+    if not best:
+        return {"pnl": [], "value": [], "total": None, "src": None}
+    n, pts, h = best
+    before = [p for p in pts if p[0] <= since_ms]
+    after = [p for p in pts if p[0] > since_ms]
+    if before and after:                                     # the level at since_ms, between the two points around it
+        a, b = before[-1], after[0]
+        base = a[1] + (b[1] - a[1]) * ((since_ms - a[0]) / (b[0] - a[0])) if b[0] > a[0] else a[1]
+        out = [[since_ms, 0.0]] + [[t, v - base] for t, v in after]
+    elif after:
+        base = after[0][1]
+        out = [[t, v - base] for t, v in after]
+    else:                                                    # nothing after since_ms yet
+        return {"pnl": [], "value": [], "total": None, "src": n}
+    total = out[-1][1]
+    if rebuilt and equity:
+        value = [[t, equity - (total - v)] for t, v in out]
+    else:
+        vv = dict(h.get("value") or [])
+        value = [[t, vv[t]] for t, _ in out if t in vv]
+    return {"pnl": out, "value": value, "total": total, "src": n, "last": out[-1][0]}
+
+
+def engine() -> dict:
+    """The trading loop's last pass, for the desk's status line: did it trade on the account, and if not, why."""
+    try:
+        ln = D.tail_lines(D.TESTNET / "loop.log", 1)[-1]
+        ts, _, body = ln.partition(" ")
+        j = json.loads(body)
+        t = j.get("testnet") or {}
+        on = j.get("status") != "fallback_paper" and bool(t)
+        sh = {}
+        try:                                                  # the legs the account cannot hold, carried beside it in simulation
+            tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
+            v = D.jload(D.runner_dir(tn) / D.TESTNET_SUB / "shadow" / "paper_venue.json")
+            px = v.get("px") or {}
+            legs = {c: float(q) * float(px.get(c) or 0) for c, q in (v.get("qty") or {}).items() if float(q)}
+            sh = {"shadow_pnl": D.fnum(v.get("equity")), "shadow_gross": sum(abs(x) for x in legs.values()),
+                  "shadow_top": [c for c, _ in sorted(legs.items(), key=lambda r: -abs(r[1]))[:6]]}
+        except Exception:
+            pass
+        return {**sh, "at": ts[:19] + "Z", "status": j.get("status"), "reason": j.get("reason"), "failed": j.get("failed"), "trigger": j.get("trigger"),
+                "gear": t.get("gear"), "real_legs": len(t.get("real_legs") or []), "shadow_legs": len(t.get("shadow_legs") or []), "on_account": on,
+                "age_s": time.time() - calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))}
+    except Exception as e:
+        return {"error": type(e).__name__}
 
 
 def live_account(address: Optional[str] = None, testnet: bool = True, info=None, label: Optional[str] = None) -> dict:
@@ -325,7 +462,18 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
             st = account_state(addr, testnet, info)
         except Exception as e:
             st = {"equity": None, "positions": [], "upnl": None, "error": f"{type(e).__name__}"}
-        RAW[(addr, testnet)] = (fills, funding)
+        RAW[(addr, testnet)] = (fills, funding)                 # the export lists every record, spot included
+        # On the testnet the system trades perps only (its spot hedge is simulated), so a spot fill there is the owner converting faucet
+        # tokens to dollars, not a trade: counted apart. 2026-11-17: 207 spot fills sold $202,054 of tokens for the top-up, fee $141.44,
+        # and were being counted as trading fees.
+        conv = [f for f in fills if is_spot(f.get("coin"))] if testnet else []
+        if conv:
+            fills = [f for f in fills if not is_spot(f.get("coin"))]
+        conversions = {"fills": len(conv), "notional": sum(_f(f.get("sz")) * _f(f.get("px")) for f in conv), "fees": sum(_f(f.get("fee")) for f in conv),
+                       "last": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(int(f.get("time") or 0) for f in conv) / 1000))} if conv else None
+        log_key = ("tn" if testnet else "mn") + addr[-6:]
+        if keep:
+            log_equity(log_key, int(time.time() * 1000), st.get("equity"))
         ep = episodes(fills, name, funding)
         history, history_note = {}, None
         try:                                                # the exchange's own P&L and account-value history, per period
@@ -335,6 +483,8 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 period, h = item[0], item[1]
                 history[period] = {"pnl": [[int(t), _f(v)] for t, v in (h.get("pnlHistory") or [])],
                                    "value": [[int(t), _f(v)] for t, v in (h.get("accountValueHistory") or [])]}
+                # the exchange pads a history with zeros from before the account existed
+                history[period]["from"] = next((t for t, v in history[period]["value"] if v > 1), None)
             if not history:
                 history_note = f"portfolio returned {type(raw).__name__} {str(raw)[:120]}"
             elif st.get("mode") == "unifiedAccount" and st.get("equity"):
@@ -343,7 +493,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 for period, h in history.items():
                     if period.startswith("perp") and h["pnl"]:
                         last = h["pnl"][-1][1]
-                        h["value"] = [[t, st["equity"] - (last - v)] for t, v in h["pnl"]]
+                        h["value"] = [[t, st["equity"] - (last - v)] for t, v in h["pnl"] if h["from"] is None or t >= h["from"]]
                 history_note = "unified account: value rebuilt from today's balance and the perp P&L"
         except Exception as e:
             history_note = f"{type(e).__name__}: {str(e)[:160]}"
@@ -381,14 +531,55 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
             fu = [x for x in funding if int(x.get("time") or 0) >= since_ms]
             gross, fees, fund = sum(_f(f.get("closedPnl")) for f in fl), sum(_f(f.get("fee")) for f in fl), sum(_f((x.get("delta") or {}).get("usdc")) for x in fu)
             w = stats(cl)
-            w.update(closed_pnl=gross, fees=fees, funding=fund, net_realized=gross - fees + fund, fills=len(fl), since=iso)
+            w.update(closed_pnl=gross, fees=fees, funding=fund, net_realized=gross - fees + fund, fills=len(fl), since=iso,
+                     notional=sum(_f(f.get("sz")) * _f(f.get("px")) for f in fl))
             return w
         now_ms = int(time.time() * 1000)
         since = track_since(testnet)
         track_ms = calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ")) * 1000 if since else 0
         windows = {"track": window(track_ms), "1d": window(now_ms - 86_400_000), "2d": window(now_ms - 2 * 86_400_000), "7d": window(now_ms - 7 * 86_400_000), "all": window(0)}
+        curves = {}
+        starts = {"track": track_ms, "1d": now_ms - 86_400_000, "7d": now_ms - 7 * 86_400_000, "all": 0}
+        base_eq = track_base(testnet)
+        moved = [calendar.timegm(time.strptime(x["t"], "%Y-%m-%dT%H:%M:%SZ")) * 1000 for x in transfers if x.get("t") and x.get("usd")]
+        conv_ms = max((int(f.get("time") or 0) for f in conv), default=0)
+        readings_from = max([track_ms if base_eq else 0, conv_ms] + moved)   # equity moves with P&L alone only after the last money movement
+        readings = equity_log(log_key) if keep else []
+        if base_eq and track_ms >= readings_from:
+            readings = sorted([[track_ms, base_eq]] + [r for r in readings if r[0] > track_ms])
+        for k, since_ms in starts.items():
+            cv = pnl_curve(history, "perp" if testnet else "", since_ms, now_ms, st.get("equity"), rebuilt=testnet or bool(st.get("unified")),
+                           readings=readings, readings_from=readings_from)
+            if k == "track" and base_eq and st.get("equity") and readings_from <= track_ms:
+                cv["total"] = st["equity"] - base_eq                        # exact: equity now less the balance the count was reset at
+                cv["src"] = "equity"
+            curves[k] = cv
+            windows[k]["total_pnl"] = cv.get("total")                     # realized and open together, as the exchange counts it
+            windows[k]["open_change"] = (cv["total"] - windows[k]["net_realized"]) if cv.get("total") is not None else None
         s = dict(windows["track"])
         tr_fills = [f for f in fills if int(f.get("time") or 0) >= track_ms]
+        # P&L by market since tracking began: what its trades realized (net of fees) plus what its open position shows now
+        by = {}
+        for f in tr_fills:
+            r = by.setdefault(f.get("coin"), {"coin": f.get("coin"), "realized": 0.0, "open": 0.0, "volume": 0.0})
+            r["realized"] += _f(f.get("closedPnl")) - _f(f.get("fee"))
+            r["volume"] += _f(f.get("sz")) * _f(f.get("px"))
+        for x in funding:
+            if int(x.get("time") or 0) >= track_ms:
+                c = (x.get("delta") or {}).get("coin")
+                by.setdefault(c, {"coin": c, "realized": 0.0, "open": 0.0, "volume": 0.0})["realized"] += _f((x.get("delta") or {}).get("usdc"))
+        for p in st.get("positions") or []:
+            by.setdefault(p["coin"], {"coin": p["coin"], "realized": 0.0, "open": 0.0, "volume": 0.0})["open"] += p.get("upnl") or 0.0
+        by_coin = sorted(({**r, "total": r["realized"] + r["open"]} for r in by.values()), key=lambda r: -r["total"])
+        # fills and traded value per hour, the last 24 hours
+        hour0 = (now_ms // 3_600_000 - 23) * 3_600_000
+        act = [[hour0 + i * 3_600_000, 0, 0.0] for i in range(24)]
+        for f in fills:
+            t = int(f.get("time") or 0)
+            if t >= hour0:
+                b = act[min(23, (t - hour0) // 3_600_000)]
+                b[1] += 1
+                b[2] += _f(f.get("sz")) * _f(f.get("px"))
         notional = sum(_f(f.get("sz")) * _f(f.get("px")) for f in tr_fills)
         execution = {"fills": len(tr_fills), "notional": notional,
                      "fee_bp": (sum(_f(f.get("fee")) for f in tr_fills) / notional * 1e4) if notional else None,
@@ -397,6 +588,9 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         opens = [{**p, "book": name} for p in st.get("positions") or []]
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
                 "equity": st.get("equity"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"), "upnl": st.get("upnl"),
+                "mode": st.get("mode"), "unified": bool(st.get("unified")), "margin_used": st.get("margin_used"), "available": st.get("available"),
+                "maintenance": st.get("maintenance"), "raw": st.get("raw"), "curves": curves, "by_coin": by_coin, "activity": act,
+                "conversions": conversions, "baseline_equity": base_eq,
                 "open": opens, "closed": closed, "feed": feed, "stats": s, "windows": windows, "execution": execution, "track_since": since or (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None),
                 "history": history, "history_note": history_note, "transfers": transfers[-50:], "fills": len(fills), "funding_payments": len(funding),
                 "first": time.strftime("%Y-%m-%d", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None}
@@ -436,7 +630,8 @@ def risk_view(A: dict, tn: Optional[str], active: str) -> dict:
         day = eq / dayv[0][1] - 1
     top = sorted(pos, key=lambda p: -(p["value"] or 0))[:10]
     return {"equity": eq, "gross": gross, "net": longs - shorts, "longs": longs, "shorts": shorts, "leverage": (gross / eq) if eq else None,
-            "margin_used": sum(p.get("margin") or 0 for p in pos), "positions": len(pos),
+            "margin_used": A.get("margin_used") if A.get("margin_used") is not None else sum(p.get("margin") or 0 for p in pos),
+            "available": A.get("available"), "maintenance": A.get("maintenance"), "positions": len(pos),
             "top": [{"coin": p["coin"], "side": p["side"], "value": p["value"], "share": (p["value"] / gross) if gross else None} for p in top],
             "liquidation": liq[:8], "drawdown": dd, "max_dd": max_dd, "day": day, "max_day": max_day,
             "limits_note": "the real-money limits (Go live); the testnet copy is held to its own runner's limits",
@@ -612,7 +807,7 @@ def desk() -> dict:
     lap("strategy_days")
     return {
         "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed,
-        "risk": risk, "benchmark": bench, "slippage": slip, "timings": dict(TIMINGS),
+        "risk": risk, "benchmark": bench, "slippage": slip, "timings": dict(TIMINGS), "engine": engine() if active == "testnet" else {},
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],
                   "stats": stats(every), "upnl": sum(b.get("upnl") or 0 for b in books)},
         "closed": sorted(every, key=lambda c: c.get("closed") or "")[-800:][::-1],          # paper books; each live account carries its own

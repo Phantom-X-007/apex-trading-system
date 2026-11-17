@@ -149,3 +149,36 @@ def test_a_second_read_fetches_only_from_an_hour_before_the_newest_record():
     rows.append({"time": 10_500_000, "hash": "new"})
     out = T._paged(info, "userFunding", "0xa", 500, key, keep=True)
     assert len(out) == 4 and asked[-1] == 10_000_000 - T._OVERLAP_MS     # not from the start again, and no duplicates
+
+
+def test_spot_sales_on_the_testnet_are_not_trades(monkeypatch):
+    """2026-11-17: the owner sold faucet tokens for dollars (207 spot fills, fee 141.44) and the desk counted the fee as a trading cost."""
+    spot = [{"time": 50_000, "coin": "@107", "side": "A", "sz": "10", "px": "70", "startPosition": "0", "closedPnl": "0", "fee": "0.49", "dir": "Sell", "tid": 900},
+            {"time": 50_001, "coin": "PURR/USDC", "side": "A", "sz": "5", "px": "1", "startPosition": "0", "closedPnl": "0", "fee": "0.01", "dir": "Sell", "tid": 901}]
+    out = T.live_account(address="0x" + "5" * 40, info=info_for(FILLS + spot))
+    assert out["windows"]["all"]["fees"] == pytest.approx(0.65) and out["conversions"]["fills"] == 2
+    assert out["conversions"]["notional"] == pytest.approx(705) and out["conversions"]["fees"] == pytest.approx(0.50)
+    assert not any(f["coin"] in ("@107", "PURR/USDC") for f in out["feed"])
+    main = T.live_account(address="0x" + "6" * 40, testnet=False, info=info_for(FILLS + spot))
+    assert main["conversions"] is None and main["windows"]["all"]["fees"] == pytest.approx(1.15)   # mainnet trades spot: the hedge
+
+
+def test_pnl_since_a_reset_is_equity_now_less_the_reset_balance(monkeypatch, tmp_path):
+    monkeypatch.setattr(T.D, "APP", tmp_path)
+    (tmp_path / "desk.json").write_text('{"testnet_since": "1970-01-01T00:00:01Z", "testnet_baseline_equity": 990.0}', encoding="utf-8")
+    out = T.live_account(address="0x" + "4" * 40, info=info_for(FILLS))
+    w = out["windows"]["track"]
+    assert out["equity"] == pytest.approx(1020) and w["total_pnl"] == pytest.approx(30) and out["curves"]["track"]["src"] == "equity"
+    assert w["open_change"] == pytest.approx(30 - w["net_realized"])
+
+
+def test_the_pnl_curve_uses_the_finest_history_and_the_desks_own_readings():
+    hist = {"perpDay": {"pnl": [[0, 0.0], [3_600_000, 10.0], [10_800_000, 40.0]], "value": [], "from": None},
+            "perpWeek": {"pnl": [[-500_000_000, 0.0], [10_800_000, 90.0]], "value": [], "from": None}}
+    readings = [[7_200_000, 990.0], [9_000_000, 1005.0]]                 # equity read by the desk; equity now is 1,000
+    cv = T.pnl_curve(hist, "perp", 7_200_000, 10_800_000, 1000.0, rebuilt=True, readings=readings, readings_from=7_200_000)
+    assert cv["src"] == "perpDay" and cv["pnl"][0] == [7_200_000, 0.0]
+    assert [round(v, 6) for _, v in cv["pnl"]] == [0.0, 15.0, 10.0] and cv["total"] == pytest.approx(10.0)
+    assert [round(v, 6) for _, v in cv["value"]] == [990.0, 1005.0, 1000.0]
+    assert T.pnl_curve(hist, "perp", -400_000_000, 10_800_000, 1000.0)["src"] == "perpWeek"   # a period the day history does not reach
+    assert T.is_spot("@107") and T.is_spot("HYPE/USDC") and not T.is_spot("xyz:SP500") and not T.is_spot("ETH")

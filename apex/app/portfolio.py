@@ -86,7 +86,7 @@ def account_views() -> List[dict]:
                 L = T.live_account(a["address"], testnet=a["venue"] == "testnet", label=a["name"])
                 tr = L.get("stats") or {}
                 v.update(ok=L.get("ok"), error=L.get("error"), equity=L.get("equity"), upnl=L.get("upnl"), open=len(L.get("open") or []),
-                         net=tr.get("net_realized"), win_rate=tr.get("win_rate"), closed=tr.get("closed"), since=L.get("track_since"),
+                         net=tr.get("total_pnl") if tr.get("total_pnl") is not None else tr.get("net_realized"), win_rate=tr.get("win_rate"), closed=tr.get("closed"), since=L.get("track_since"),
                          history=((L.get("history") or {}).get("perpWeek" if a["venue"] == "testnet" else "week") or {}).get("value", [])[-80:])
             except Exception as e:
                 v.update(ok=False, error=f"{type(e).__name__}")
