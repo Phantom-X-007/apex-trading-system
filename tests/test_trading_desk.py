@@ -47,7 +47,7 @@ FILLS = [
 ]
 
 
-def info_for(fills, funding=(), state=None):
+def info_for(fills, funding=(), state=None, mode="default"):
     def info(body):
         k = body["type"]
         if k == "userFillsByTime":
@@ -60,6 +60,8 @@ def info_for(fills, funding=(), state=None):
             return {"balances": [{"coin": "USDC", "total": "20"}, {"coin": "HYPE", "total": "2", "entryNtl": "100"}]}
         if k == "allMids":
             return {"HYPE": "45"}
+        if k == "userAbstraction":
+            return mode
         raise AssertionError(k)
     return info
 
@@ -77,7 +79,7 @@ def test_a_position_closed_over_hours_is_one_closed_position_net_of_all_its_fees
     s = out["windows"]["all"]
     assert s["closed"] == 2 and s["funding"] == pytest.approx(9.7) and s["fees"] == pytest.approx(0.65)   # 4 x 0.10 SOL, 0.10 + 0.15 XRP
     assert s["net_realized"] == pytest.approx(1 - 0.65 + 9.7)
-    assert out["equity"] == pytest.approx(1000)                            # testnet: the perp account only, the spot wallet is faucet tokens
+    assert out["equity"] == pytest.approx(1020)                            # testnet: the perp account plus spot dollars; faucet HYPE is left out
     assert not any("spot" in p["coin"] for p in out["open"])
     main = T.live_account(address="0x" + "f" * 40, testnet=False, info=info_for(FILLS))
     assert main["equity"] == pytest.approx(1000 + 20 + 90)                 # mainnet: perp plus spot USDC plus HYPE at mid
@@ -121,3 +123,15 @@ def test_the_testnet_win_rate_counts_from_its_tracking_start(monkeypatch, tmp_pa
     assert out["windows"]["track"]["closed"] == 1 and out["stats"]["closed"] == 1 and out["windows"]["all"]["closed"] == 2
     main = T.live_account(address="0x" + "2" * 40, testnet=False, info=info_for(FILLS))
     assert main["stats"]["closed"] == 2                                     # mainnet counts from its first fill
+
+
+def test_a_unified_account_is_its_spot_dollars_not_perp_plus_spot():
+    """2026-11-17: the testnet account moved to Hyperliquid's unified account; perp 811.68 and spot USDC 1,063.13 were one account of 1,063.13."""
+    st = {"marginSummary": {"accountValue": "811.68"}, "assetPositions": []}
+    def info(body):
+        k = body["type"]
+        if k == "spotClearinghouseState":
+            return {"balances": [{"coin": "USDC", "total": "1063.13"}, {"coin": "HYPE", "total": "1225"}]}
+        return info_for(FILLS, state=st, mode="unifiedAccount")(body)
+    out = T.live_account(address="0x" + "9" * 40, info=info)
+    assert out["equity"] == pytest.approx(1063.13)

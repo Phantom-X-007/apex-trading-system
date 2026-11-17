@@ -70,6 +70,7 @@ def price_band_breach(mid, price, band_bp: float = PRICE_BAND_BP) -> Optional[st
     bp = abs(p / m - 1) * 1e4
     return f"price band: limit {p:g} is {bp:.0f} bp from the mid {m:g}, over {band_bp:.0f} bp" if bp > band_bp + 1e-9 else None
 PLAIN_MODES = frozenset({"default", "disabled"})    # Hyperliquid's userAbstraction answers with separate perp and spot wallets
+TESTNET_MODES = PLAIN_MODES | {"unifiedAccount"}  # unified measured on the testnet account 2026-11-17 (stack_testnet.account_value); mainnet stays plain only
 
 
 @dataclass(frozen=True)
@@ -212,9 +213,12 @@ class HyperliquidTestnetVenue(Venue):
             mode = str(r.json()).strip('"')
         except Exception as e:                                # requests and JSON raise many types; no answer is no start
             raise RuntimeError(f"refusing to start: could not read the account's margin mode ({type(e).__name__})") from e
-        if mode not in PLAIN_MODES:
-            raise RuntimeError(f"refusing to start: account mode {mode!r}. Equity is only read correctly in {sorted(PLAIN_MODES)}; "
+        if mode not in TESTNET_MODES:
+            raise RuntimeError(f"refusing to start: account mode {mode!r}. Equity is only read correctly in {sorted(TESTNET_MODES)}; "
                                "measure how this mode reports equity on a testnet account before allowing it")
+        if mode not in PLAIN_MODES:
+            self.unified = True                                # account() below must not be used: ccxt would read one wallet only
+            return mode
         if isinstance(getattr(self.ex, "options", None), dict):
             self.ex.options["enableUnifiedMargin"] = False     # read the perp account, as checked above, and never guess again
         return mode
@@ -235,6 +239,8 @@ class HyperliquidTestnetVenue(Venue):
 
     def account(self):
         self._require_testnet()
+        if getattr(self, "unified", False):
+            raise RuntimeError("unified account: read equity with apex.live.stack_testnet.account_value, not ccxt's balance")
         bal = self.ex.fetch_balance()
         equity = float(bal.get("USDC", {}).get("total") or bal.get("total", {}).get("USDC") or 0.0)
         pos = {}

@@ -107,9 +107,10 @@ def mark_testnet(state: Path, mids: Dict[str, float], address: str, post: Callab
     eq, pos, px, marks, spot = mark_paper(Path(state) / "shadow", mids)
     owned = hx._load(Path(state) / tn.OWNED).get("perp") or {}
     g = tn.gear()                                           # real legs in the runner's units, as StackTestnetVenue.account gives them
+    mode = tn.account_mode(post, address)                  # unified: the account's dollars are in the spot wallet (stack_testnet.account_value)
     for dex in [""] + (["xyz"] if any(c.startswith("xyz:") for c in owned) else []):
-        j = tn._info(post, {"type": "clearinghouseState", "user": address, **({"dex": dex} if dex else {})})
-        eq += float(j["marginSummary"]["accountValue"])
+        v, _, j = tn.account_value(post, address, dex, mode)
+        eq += v
         for a in j.get("assetPositions") or []:
             p = a.get("position") or {}
             q = float(p.get("szi") or 0.0)

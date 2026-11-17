@@ -126,6 +126,34 @@ def _info(post: Callable, body: dict):
     return r.json()
 
 
+UNIFIED = "unifiedAccount"
+
+
+def account_mode(post: Callable, address: str) -> str:
+    """The account's mode as the testnet reports it: default, disabled, unifiedAccount or portfolio margin."""
+    return str(_info(post, {"type": "userAbstraction", "user": address})).strip('"')
+
+
+def account_value(post: Callable, address: str, dex: str = "", mode: Optional[str] = None) -> Tuple[float, float, dict]:
+    """(account value, margin in use, the clearinghouse answer) for the testnet account, in either account mode.
+
+    A plain account keeps its collateral in the perp wallet, so the clearinghouse's accountValue is the account. Under Hyperliquid's unified
+    account (the testnet account was moved to it on 2026-11-17) the dollars live in the spot wallet and the perp accountValue is only part of
+    them: measured that morning, perp accountValue 811.68 against USDC 1,063.13 in spot, and 1,063.13 is the account (deposit 1,000, realized
+    -4, open +67, and the runner's own risk file at 1,066.70 an hour before). So under the unified account the value is the spot wallet's
+    dollars, never the sum of the two. Only dollars count: the testnet spot wallet also holds faucet tokens the system never traded."""
+    j = _info(post, {"type": "clearinghouseState", "user": address, **({"dex": dex} if dex else {})})
+    ms = j.get("marginSummary") or {}
+    perp, used = float(ms.get("accountValue") or 0.0), float(ms.get("totalMarginUsed") or 0.0)
+    if dex or mode != UNIFIED:                                    # a plain account, or a builder dex's own collateral, as before
+        return perp, used, j
+    sp = _info(post, {"type": "spotClearinghouseState", "user": address}) or {}
+    usd = sum(float(b.get("total") or 0.0) for b in sp.get("balances") or [] if b.get("coin") in ("USDC", "USDT", "USDH"))
+    if usd < perp - 1e-6:                                         # the spot dollars must hold at least the perp side; anything else is unread
+        raise RuntimeError(f"unified account: spot dollars {usd:.2f} below the perp value {perp:.2f}, refusing to guess the equity")
+    return usd, used, j
+
+
 def testnet_isolated(post: Callable = requests.post) -> Set[str]:
     """Main-venue markets the testnet takes in isolated margin only. They can differ from mainnet's (ZRO, ZK, ASTER: cross there,
     strictIsolated here, 2026-11-15). Unreadable: empty, and the mainnet modes still apply."""
@@ -249,8 +277,8 @@ class StackTestnetVenue(Venue):
         self.guard()
         eq, pos, marks = 0.0, {}, {}
         for dex in [""] + (["xyz"] if any(c.startswith("xyz:") for c in self.listed) else []):
-            j = _info(self._post, {"type": "clearinghouseState", "user": self.address, **({"dex": dex} if dex else {})})
-            eq += float(j["marginSummary"]["accountValue"])
+            v, _, j = account_value(self._post, self.address, dex, getattr(self.real, "mode", None))
+            eq += v
             for a in j.get("assetPositions") or []:
                 p = a.get("position") or {}
                 q = float(p.get("szi") or 0.0)
@@ -297,10 +325,9 @@ class StackTestnetVenue(Venue):
     def real_margin_share(self) -> Optional[float]:
         """The account's margin in use over its value, from the clearinghouse. None when it cannot be read."""
         try:
-            j = _info(self._post, {"type": "clearinghouseState", "user": self.address})
-            v = float(j["marginSummary"]["accountValue"])
-            return float(j["marginSummary"]["totalMarginUsed"]) / v if v > 0 else float("inf")
-        except (requests.RequestException, ValueError, KeyError, TypeError):
+            v, used, _ = account_value(self._post, self.address, mode=getattr(self.real, "mode", None))
+            return used / v if v > 0 else float("inf")
+        except (requests.RequestException, ValueError, KeyError, TypeError, RuntimeError):
             return None
 
     def own(self, cloid: str) -> None:
@@ -622,7 +649,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
         raise Refused(str(e)) from e
     del key
     handover(state, runner_name, now)                              # only after a runner switch; check_owned below verifies what it took over
-    real = HyperliquidTestnetVenue(exchange=ex, post=post)            # checks the URL again, refuses a unified account, loads markets
+    real = HyperliquidTestnetVenue(exchange=ex, post=post)            # checks the URL again, reads the account mode (plain or unified), loads markets
     listed = testnet_markets(post)
     shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
     venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post, gear=gear())
@@ -631,7 +658,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
     perp_eq, held = venue.real_account()
-    if not isinstance(spot, RecordedSpot):                         # the hedge is on the shadow, so no spot USDC is needed and none is counted
+    if not isinstance(spot, RecordedSpot) and getattr(real, "mode", None) != UNIFIED:   # unified: the spot dollars are the account, counted above
         usdc = spot_usdc(post, addr)
         limit = max(MIN_ORDER_USD, SPOT_USDC_MAX_SHARE * max(perp_eq, 0.0))
         if usdc > limit:

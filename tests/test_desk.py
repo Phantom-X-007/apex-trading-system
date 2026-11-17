@@ -165,8 +165,9 @@ class Answer:
         return self.body
 
 
-def test_testnet_venue_starts_only_on_a_plain_account():
-    """A unified account makes ccxt read the spot wallet as the perp one, and the hedge's spot is counted twice: equity and orders about double."""
+def test_testnet_venue_starts_only_on_a_plain_or_measured_unified_account():
+    """A unified account makes ccxt read the spot wallet as the perp one, so its ccxt balance is refused; its equity is read by
+    stack_testnet.account_value instead (measured 2026-11-17). Portfolio margin and anything unread still refuse to start."""
     def with_mode(answer):
         ex = FakeExchange()
         ex.walletAddress, ex.options, asked = "0xabc", {}, []
@@ -180,7 +181,12 @@ def test_testnet_venue_starts_only_on_a_plain_account():
     v = HyperliquidTestnetVenue(exchange=ex, post=post)
     assert v.mode == "default" and ex.options["enableUnifiedMargin"] is False
     assert asked == [{"type": "userAbstraction", "user": "0xabc"}]
-    for bad in (Answer("unifiedAccount"), Answer("portfolioMargin"), Answer("dexAbstraction"), Answer({}, 500), requests.ConnectionError("down")):
+    ex, post, _ = with_mode(Answer("unifiedAccount"))
+    v = HyperliquidTestnetVenue(exchange=ex, post=post)
+    assert v.mode == "unifiedAccount" and v.unified
+    with pytest.raises(RuntimeError, match="unified account"):
+        v.account()
+    for bad in (Answer("portfolioMargin"), Answer("dexAbstraction"), Answer({}, 500), requests.ConnectionError("down")):
         ex, post, _ = with_mode(bad)
         with pytest.raises(RuntimeError, match="refusing to start"):
             HyperliquidTestnetVenue(exchange=ex, post=post)

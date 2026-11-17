@@ -165,7 +165,7 @@ def test_the_testnet_copy_is_marked_from_its_clearinghouse_and_its_shadow(tmp_pa
     calls = []
     r = fw.check("stack_max", NOW, dict(MIDS), testnet=True, env=env, act=lambda *a: calls.append(a) or {}, post=post, state=base, modes={}, rates_fn=lambda: {})
     assert calls == [] and r["status"] == "ok" and r["equity"] == pytest.approx(1_000.0)        # 1,000 on the testnet, the hedge nets to 0
-    assert bodies and all("testnet" in u for u, _ in bodies) and bodies[0][1]["type"] == "clearinghouseState"
+    assert bodies and all("testnet" in u for u, _ in bodies) and [b["type"] for _, b in bodies[:2]] == ["userAbstraction", "clearinghouseState"]
     r = fw.check("stack_max", NOW, {"BTC": 109.0, "HYPE": 50.0}, testnet=True, env=env, act=lambda *a: calls.append(a) or {}, post=post, state=base, modes={}, rates_fn=lambda: {})
     assert len(calls) == 1 and calls[0][1] is True and r["moves"] == ["BTC +9.0%"]               # mainnet BTC against the shadow's hourly mark
     (t / "REFUSED").write_text("x", encoding="utf-8")
@@ -235,3 +235,31 @@ def test_the_testnet_copy_funding_stops_its_real_and_shadow_legs(tmp_path):
     assert len(calls) == n0 + 1 and calls[-1][1] is True and r["funding_stopped"] == ["BTC", "ETH"]      # the testnet's BTC and the shadow's ETH
     assert any(x.startswith("funding stop: BTC") for x in r["reasons"])
     assert set(se.funding_stopped(t)) == {"BTC", "ETH"} and not (base / se.FUNDING_STOP).exists()       # the copy keeps its own record
+
+
+def test_a_unified_account_is_valued_by_its_spot_dollars_never_the_perp_part():
+    """Measured on the testnet 2026-11-17: perp accountValue 811.68, spot USDC 1,063.13, the account 1,063.13."""
+    from apex.live import stack_testnet as tn
+
+    class R:
+        def __init__(self, v):
+            self.v = v
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return self.v
+
+    def post(url, json=None, timeout=None):
+        return R({"clearinghouseState": {"marginSummary": {"accountValue": "811.68", "totalMarginUsed": "801.3"}, "assetPositions": []},
+                  "userAbstraction": "unifiedAccount",
+                  "spotClearinghouseState": {"balances": [{"coin": "USDC", "total": "1063.13"}, {"coin": "HYPE", "total": "1225"}]}}[json["type"]])
+    v, used, _ = tn.account_value(post, "0xabc", mode="unifiedAccount")
+    assert v == 1063.13 and used == 801.3                         # faucet HYPE is left out
+    assert tn.account_value(post, "0xabc", mode="default")[0] == 811.68
+    assert tn.account_mode(post, "0xabc") == "unifiedAccount"
+
+    def short(url, json=None, timeout=None):
+        r = post(url, json, timeout)
+        return R({"balances": [{"coin": "USDC", "total": "500"}]}) if json["type"] == "spotClearinghouseState" else r
+    with pytest.raises(RuntimeError, match="refusing to guess"):
+        tn.account_value(short, "0xabc", mode="unifiedAccount")

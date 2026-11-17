@@ -216,9 +216,9 @@ def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None)
 
 
 def account_state(addr: str, testnet: bool, info) -> dict:
-    """Perp positions and margin, plus, on mainnet, spot balances valued at mid: the HYPE hedge holds spot there, and spot is not
-    in the perp account value. On testnet the spot wallet holds faucet HYPE and test tokens the system never traded, so it is
-    left out and the account is its perp value, as the testnet runner counts it."""
+    """Perp positions and margin, plus spot balances: on mainnet every spot balance valued at mid (the HYPE hedge holds spot there, and
+    spot is not in the perp account value); on testnet only dollar balances, because its spot wallet also holds faucet HYPE and test tokens
+    the system never traded. Dollars sitting on the spot side are still the account's money."""
     ch = info({"type": "clearinghouseState", "user": addr}) or {}
     ms = ch.get("marginSummary") or {}
     pos = []
@@ -234,15 +234,15 @@ def account_state(addr: str, testnet: bool, info) -> dict:
                     "lev": (p.get("leverage") or {}).get("value"), "margin": _f(p.get("marginUsed"))})
     spot_val, spot = 0.0, []
     try:
-        if testnet:
-            raise LookupError("testnet spot is faucet tokens")
         sp = info({"type": "spotClearinghouseState", "user": addr}) or {}
-        mids = info({"type": "allMids"}) or {}
+        mids = {} if testnet else (info({"type": "allMids"}) or {})
         for b in sp.get("balances") or []:
             tot = _f(b.get("total"))
             if not tot:
                 continue
             coin = b.get("coin")
+            if testnet and coin not in ("USDC", "USDT", "USDH"):   # testnet spot also holds faucet HYPE and test tokens the system never traded
+                continue
             px = 1.0 if coin in ("USDC", "USDT", "USDH") else _f(mids.get(coin), 0.0)
             v = tot * px
             if v < 1.0:                                     # dust and unpriced tokens
@@ -255,7 +255,12 @@ def account_state(addr: str, testnet: bool, info) -> dict:
     except Exception:
         pass
     perp = _f(ms.get("accountValue"))
-    return {"perp_value": perp, "spot_value": spot_val, "equity": perp + spot_val, "positions": sorted(pos + spot, key=lambda r: -(r["value"] or 0)),
+    try:                                                    # unified account: the perp collateral is inside the spot dollars, so never add the two
+        mode = str(info({"type": "userAbstraction", "user": addr})).strip('"')
+    except Exception:
+        mode = ""
+    unified = mode == "unifiedAccount"
+    return {"perp_value": perp, "spot_value": spot_val, "equity": spot_val if unified and spot_val >= perp else perp + spot_val, "mode": mode, "positions": sorted(pos + spot, key=lambda r: -(r["value"] or 0)),
             "upnl": sum(p["upnl"] or 0 for p in pos + spot), "margin_used": _f(ms.get("totalMarginUsed"))}
 
 
@@ -299,6 +304,22 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 history_note = f"portfolio returned {type(raw).__name__} {str(raw)[:120]}"
         except Exception as e:
             history_note = f"{type(e).__name__}: {str(e)[:160]}"
+        transfers = []                                      # deposits, withdrawals and moves between the account's perp and spot sides
+        try:
+            for x in info({"type": "userNonFundingLedgerUpdates", "user": addr, "startTime": 0}) or []:
+                dl = x.get("delta") or {}
+                kind = str(dl.get("type") or "")
+                usd = _f(dl.get("usdc"))
+                if kind == "accountClassTransfer":
+                    usd = usd if dl.get("toPerp") else -usd
+                elif kind in ("withdraw", "subAccountTransfer", "send", "spotTransfer") and str(dl.get("user") or "").lower() == addr.lower():
+                    usd = -abs(usd)
+                elif kind == "withdraw":
+                    usd = -abs(usd)
+                transfers.append({"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(x.get("time") or 0) / 1000)), "kind": kind, "usd": usd,
+                                  "to_perp": dl.get("toPerp"), "raw": {k: v for k, v in dl.items() if k not in ("user", "destination")}})
+        except Exception as e:
+            transfers = [{"error": f"{type(e).__name__}: {str(e)[:120]}"}]
         closed = ep["closed"]
         feed = []
         for f in sorted(fills, key=lambda x: (int(x.get("time") or 0), int(x.get("tid") or 0)))[-150:][::-1]:
@@ -334,7 +355,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
                 "equity": st.get("equity"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"), "upnl": st.get("upnl"),
                 "open": opens, "closed": closed, "feed": feed, "stats": s, "windows": windows, "execution": execution, "track_since": since or (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None),
-                "history": history, "history_note": history_note, "fills": len(fills), "funding_payments": len(funding),
+                "history": history, "history_note": history_note, "transfers": transfers[-50:], "fills": len(fills), "funding_payments": len(funding),
                 "first": time.strftime("%Y-%m-%d", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None}
     return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build)
 
