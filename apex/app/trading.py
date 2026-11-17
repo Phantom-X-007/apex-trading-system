@@ -628,6 +628,57 @@ def testnet_markets() -> dict:
     return D.CACHE.get("desk:testnet_markets", 120, build)
 
 
+def latency_probe(n: int = 8) -> dict:
+    """How long this machine takes to reach Hyperliquid, split into its parts, so a decision about speed rests on a measurement:
+    the TCP connect (one round trip to the nearest edge), a first request on a new connection (connect + TLS + the request, which is what
+    every requests.post and urlopen call in this codebase pays), and n requests on one kept-alive connection (what a session would pay).
+    Public reads of allMids only. Nothing is cached: it is run on request."""
+    import http.client
+    import socket
+    import ssl
+    import statistics
+    out = {"ok": True, "at": D.iso_now(), "n": n}
+    body = json.dumps({"type": "allMids"}).encode()
+    for name, host in (("mainnet", "api.hyperliquid.xyz"), ("testnet", "api.hyperliquid-testnet.xyz")):
+        v: dict = {"host": host}
+        try:
+            v["ip"] = socket.gethostbyname(host)
+            tc = []
+            for _ in range(4):
+                t0 = time.perf_counter()
+                sk = socket.create_connection((host, 443), timeout=8)
+                tc.append((time.perf_counter() - t0) * 1000)
+                sk.close()
+            v["tcp_connect_ms"] = round(statistics.median(tc), 1)
+            new = []
+            for _ in range(3):                                # a new connection each time, as requests.post does
+                t0 = time.perf_counter()
+                c = http.client.HTTPSConnection(host, timeout=10, context=ssl.create_default_context())
+                c.request("POST", "/info", body, {"Content-Type": "application/json"})
+                r = c.getresponse()
+                r.read()
+                new.append((time.perf_counter() - t0) * 1000)
+                c.close()
+            v["new_connection_ms"] = round(statistics.median(new), 1)
+            c = http.client.HTTPSConnection(host, timeout=10, context=ssl.create_default_context())
+            keep, hdr = [], {}
+            for i in range(n + 1):
+                t0 = time.perf_counter()
+                c.request("POST", "/info", body, {"Content-Type": "application/json"})
+                r = c.getresponse()
+                r.read()
+                if i:                                         # the first one pays the handshake
+                    keep.append((time.perf_counter() - t0) * 1000)
+                hdr = {k.lower(): val for k, val in r.getheaders() if k.lower() in ("via", "x-cache", "x-amz-cf-pop", "server", "cf-ray")}
+            c.close()
+            keep.sort()
+            v.update(kept_alive_ms=round(statistics.median(keep), 1), kept_alive_min_ms=round(keep[0], 1), kept_alive_max_ms=round(keep[-1], 1), edge=hdr)
+        except Exception as e:
+            v["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        out[name] = v
+    return out
+
+
 def builder_check() -> dict:
     """Can the builder markets the stack holds (commodities, indices, FX: xyz:...) be traded on the mainnet account and rehearsed on the
     testnet? Public reads only: each venue's builder dexes, the xyz universe with margin mode and top leverage, the book for the stack's
