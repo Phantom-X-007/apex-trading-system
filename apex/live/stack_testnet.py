@@ -34,7 +34,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import BOOK_SKIP, HL_TESTNET_API, MAX_SLIPPAGE, VENUE_SKIP, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
+from ..desk.execution import BOOK_SKIP, HL_TESTNET_API, MAX_SLIPPAGE, TIER_SKIP, VENUE_SKIP, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
 from . import hl_core_exec as hx
 from . import testnet_check as tc
 
@@ -68,6 +68,11 @@ NO_BOOK_ERROR = "could not immediately match"
 # applies) and CLOSE_SLIP_MAX for one that only reduces it. If nothing rests inside that, the order is not sent at all (BOOK_SKIP).
 OPEN_SLIP_MAX = 0.009
 CLOSE_SLIP_MAX = 0.02
+# Hyperliquid limits a position's size by the leverage set for its market, and the testnet's limits are small (AVAX and ICP stopped at about
+# $10,000 at 10x, 2026-11-17 06:52, at gear 5 on the $203k account). The market's cross leverage is stepped down one notch, which raises the
+# limit and the margin the position posts (the 80 % margin ceiling still applies), and the order goes again next cycle (TIER_SKIP).
+TIER_ERROR = "exceed maximum position size for current leverage"
+LEV_STEPS = (20, 10, 5, 3, 2, 1)
 SLIP_ROOM = 0.0005            # sent this much past the level the book shows, since the book moves between the read and the order
 # A testnet market whose own prices sit away from its oracle (BTC, 2026-11-15: every order "Price too far from oracle"). Its opening
 # orders cannot fill either, so it goes to the shadow for a day like a market with no book.
@@ -490,6 +495,23 @@ class StackTestnetVenue(Venue):
             return MAX_SLIPPAGE, min(got, amount)
         return f"{min(cap, need + SLIP_ROOM):.4f}", min(got, amount)
 
+    def lower_leverage(self, coin: str, sym: str) -> Optional[int]:
+        """Step this market's cross leverage down one notch on the testnet account. The new leverage, or None when it is isolated, already
+        at 1x, unreadable or refused."""
+        try:
+            lev = (_info(self._post, {"type": "activeAssetData", "user": self.address, "coin": coin}) or {}).get("leverage") or {}
+            if lev.get("type") != "cross":
+                return None
+            cur = float(lev["value"])
+            nxt = max((x for x in LEV_STEPS if x < cur), default=None)
+            if nxt is None:
+                return None
+            self.guard()
+            self.ex.set_leverage(nxt, sym, {"marginMode": "cross"})
+            return nxt
+        except Exception:                                          # a failed change leaves the order skipped; nothing else depends on it
+            return None
+
     def _submit(self, o: Order) -> Fill:
         if not self.real_coin(o.coin):
             f = self.shadow.submit(o)
@@ -542,6 +564,12 @@ class StackTestnetVenue(Venue):
             f = Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
             if (NO_BOOK_ERROR in str(e).lower() or ORACLE_ERROR in str(e).lower()) and not o.reduce_only:
                 self._mark_no_book(o.coin)
+            elif TIER_ERROR in str(e).lower() and not o.reduce_only:
+                lev = self.lower_leverage(o.coin, sym)
+                why = TIER_SKIP + (f": leverage set to {lev}x, sent again next cycle" if lev else ": leverage could not be lowered")
+                _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
+                                                       "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
+                f = Fill(o.coin, False, 0.0, None, why) if lev else f       # a limit that cannot be raised stays a failure
         _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
                                             None if fee is None else float(fee), oid, f.error))
         return f

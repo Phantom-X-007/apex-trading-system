@@ -451,6 +451,21 @@ def book_depth(coins: List[str], testnet: bool = True, band: float = DEPTH_BAND)
         return dict(ex.map(one, list(coins)))
 
 
+def size_limits(coins: List[str], testnet: bool = False) -> Dict[str, Optional[float]]:
+    """For each market, the position value up to which its top leverage applies (the exchange refuses an order that would take a position
+    past it until the leverage is lowered). None when the market has one tier, so no such limit. A market the answer lacks is left out."""
+    meta = _info({"type": "meta"}, testnet, timeout=10)
+    tables = {int(k): v for k, v in (meta.get("marginTables") or [])}
+    out: Dict[str, Optional[float]] = {}
+    want = set(coins)
+    for u in meta.get("universe") or []:
+        if u.get("name") not in want:
+            continue
+        tiers = sorted(float(t["lowerBound"]) for t in (tables.get(int(u.get("marginTableId", -1))) or {}).get("marginTiers") or [])
+        out[u["name"]] = tiers[1] if len(tiers) > 1 else None
+    return out
+
+
 def liquidity() -> dict:
     """Each open position on the active account against what its market's book can take inside the band: how much of it could be
     closed in one order, and how much more could be added. Cached a minute."""
@@ -479,6 +494,45 @@ def liquidity() -> dict:
                 "covered": (sum(min(r["value"], r["exit_usd"]) for r in ok) / tot) if tot else None, "fits": fits,
                 "median_spread_bp": (sorted(r["spread_bp"] for r in ok)[len(ok) // 2] if ok else None)}
     return D.CACHE.get("desk:liquidity", 60, build)
+
+
+def mainnet_liquidity() -> dict:
+    """The dry run's orders (the first real pass at the cap) against mainnet's own order books: for each, what rests on the side it
+    would take within the 0.5 % a mainnet order may pay. Public reads, no key. Cached five minutes."""
+    def build():
+        try:
+            from apex.live import mainnet as mn
+            d = D.jload(mn.DRY)
+        except Exception as e:
+            return {"ok": False, "error": type(e).__name__}
+        legs = d.get("legs") or []
+        if not legs:
+            return {"ok": False, "error": "run the dry run first"}
+        band = 0.005
+        books = book_depth(sorted({x["coin"] for x in legs}), False, band)
+        rows = []
+        for x in legs:
+            b = books.get(x["coin"]) or {}
+            depth = b.get("ask_usd") if x["side"] > 0 else b.get("bid_usd")
+            rows.append({"coin": x["coin"], "side": "buy" if x["side"] > 0 else "sell", "usd": abs(x["usd"]), "spread_bp": b.get("spread_bp"),
+                         "depth_usd": depth, "cover": (depth / abs(x["usd"])) if depth is not None and x["usd"] else None, "error": b.get("error")})
+        ok = [r for r in rows if r["cover"] is not None]
+        tiers: dict = {}
+        try:                                                  # the exchange's position-size limit at top leverage, against the largest position
+            lim = size_limits([x["coin"] for x in legs], False)
+            capped = sorted(((v, c) for c, v in lim.items() if v is not None))
+            biggest = max((abs(x["usd"]) for x in legs), default=0.0)
+            tiers = {"read": len(lim), "limited": len(capped), "lowest_usd": capped[0][0] if capped else None, "lowest_coin": capped[0][1] if capped else None,
+                     "largest_position_usd": biggest, "over": sorted(c for c, v in lim.items() if v is not None and biggest > v)}
+        except Exception as e:
+            tiers = {"error": type(e).__name__}
+        return {"ok": True, "at": D.iso_now(), "dry_ran": d.get("ran"), "band": band, "orders": len(rows), "read": len(ok), "tiers": tiers,
+                "fillable": sum(1 for r in ok if r["cover"] >= 1), "thinnest": sorted(ok, key=lambda r: r["cover"])[:8],
+                "unread": [r["coin"] for r in rows if r["cover"] is None],
+                "median_spread_bp": (sorted(r["spread_bp"] for r in ok)[len(ok) // 2] if ok else None),
+                "worst_spread_bp": max((r["spread_bp"] for r in ok), default=None),
+                "median_cover": (sorted(r["cover"] for r in ok)[len(ok) // 2] if ok else None), "total_usd": sum(r["usd"] for r in rows)}
+    return D.CACHE.get("desk:mainnet_liquidity", 300, build)
 
 
 def engine() -> dict:

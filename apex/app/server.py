@@ -100,6 +100,7 @@ def routes():
         "/api/desk": lambda q: T.desk(),
         "/api/desk/timings": lambda q: dict(T.TIMINGS),
         "/api/liquidity": lambda q: T.liquidity(),
+        "/api/mainnet/liquidity": lambda q: T.mainnet_liquidity(),
         "/api/account/raw": lambda q: {"raw": (T.live_account() or {}).get("raw")},
         "/api/portfolio": lambda q: PF.page(),
         "/api/mainnet": lambda q: D.mainnet(),
@@ -392,6 +393,10 @@ def main(argv=None) -> int:
                         fn()
                     except Exception:
                         pass
+                try:
+                    C.gear_glide_tick()                  # the testnet gear, one step an hour toward its target
+                except Exception:
+                    pass
                 _t.sleep(15)
         threading.Thread(target=warm, daemon=True, name="warm").start()
     C.audit({"action": "app.start", "ok": True, "port": a.port, "pid": os.getpid()})

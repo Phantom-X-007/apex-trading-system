@@ -428,3 +428,25 @@ def test_a_stale_value_is_served_at_once_and_refreshed_in_the_background():
     assert c._d["k"][1] == 2 and c.get("k", 10, slow) == 2
     c._d["k"] = (c._d["k"][0] - 10_000, 2, None)                 # far too old: the caller waits for a fresh one
     assert c.get("k", 10, slow) == 3
+
+
+def test_the_gear_glides_to_its_target_one_step_an_hour(root):
+    """A jump from 5x to 2x would sweep thin testnet books in one pass; the glide trades a fifth of the book or less each hour."""
+    import datetime as dt
+    (D.TESTNET).mkdir(parents=True, exist_ok=True)
+    (D.TESTNET / "gear.txt").write_text("5\n", encoding="utf-8")
+    res = C.execute("testnet.gear_glide", {"value": 2})
+    assert res["ok"] and D._first_line(D.TESTNET / "gear.txt") == "4"            # the first step at once
+    t0 = dt.datetime.fromisoformat(D.jload(D.TESTNET / C.GEAR_GLIDE)["at"])
+    at = lambda h, m: (t0 + dt.timedelta(hours=h)).replace(minute=m)
+    (D.TESTNET / C.GEAR_GLIDE).write_text(json.dumps({"at": at(0, 5).isoformat()}), encoding="utf-8")
+    assert C.gear_glide_tick(at(0, 20)) is None                                   # too soon after the last step
+    assert C.gear_glide_tick(at(1, 10)) is None                                   # an hour on, but outside :30 to :50
+    assert C.gear_glide_tick(at(1, 35))["to"] == 3 and D._first_line(D.TESTNET / "gear.txt") == "3"
+    assert C.gear_glide_tick(at(1, 45)) is None
+    assert C.gear_glide_tick(at(2, 40))["to"] == 2 and not (D.TESTNET / C.GEAR_TARGET).exists()   # arrived: the target is cleared
+    assert C.gear_glide_tick(at(3, 40)) is None and D._first_line(D.TESTNET / "gear.txt") == "2"
+    C.execute("testnet.gear_glide", {"value": 4})
+    C.execute("testnet.gear", {"value": 2.5})                                    # setting it outright ends a glide
+    assert not (D.TESTNET / C.GEAR_TARGET).exists() and D._first_line(D.TESTNET / "gear.txt") == "2.5"
+    assert not C.execute("testnet.gear_glide", {"value": 9})["ok"]

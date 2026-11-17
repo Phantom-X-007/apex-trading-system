@@ -791,6 +791,8 @@ def fake_info(ex, listed=("BTC", "ETH", "HYPE")):
             return Resp(list(ex.fills))
         if t == "spotClearinghouseState":                       # the spot wallet, apart from the stand-in's spot leg (ex.spot)
             return Resp({"balances": [{"coin": "USDC", "total": str(getattr(ex, "spot_wallet_usdc", 0.0))}]})
+        if t == "activeAssetData":                              # the leverage set for one market (ex.lev), cross unless the test says so
+            return Resp({"leverage": {"type": getattr(ex, "lev_type", "cross"), "value": getattr(ex, "lev", {}).get(json["coin"], 10)}})
         if t == "l2Book":                                       # a deep book at the testnet's mid, unless the test gives its own (ex.books)
             m = float(TN_MIDS.get(json["coin"], 100.0))
             book = getattr(ex, "books", {}).get(json["coin"])
@@ -973,6 +975,36 @@ def test_a_small_partial_reduction_is_skipped_but_a_full_close_is_sent(tmp_path)
     with pytest.raises(RuntimeError):
         v.submit(Order("AAVE", 1, 0.05, True, 300.0, "0x2"))                           # all of it: goes to the venue
     assert sent
+
+
+def test_an_order_past_the_venues_size_limit_lowers_that_markets_leverage_and_is_not_a_failure(tmp_path):
+    """AVAX and ICP, 2026-11-17 06:52: about $10,000 is all the testnet lets a 10x position hold. One notch down, and again next cycle."""
+    from apex.desk.execution import is_venue_skip
+
+    class Tiered(FakeEx):
+        lev = {"ETH": 10}
+        set = []
+
+        def set_leverage(self, lev, sym, params):
+            assert params == {"marginMode": "cross"}
+            self.set.append((lev, sym))
+            self.lev = {**self.lev, sym.split("/")[0]: lev}
+
+        def create_order(self, sym, kind, side, amount, price, params):
+            if sym.startswith("ETH/") and self.lev["ETH"] > 5 and not params["reduceOnly"]:
+                raise ValueError('hyperliquid {"statuses":[{"error":"Order would exceed maximum position size for current leverage. Reduce leverage to increase maximum position size. asset=4"}]}')
+            return super().create_order(sym, kind, side, amount, price, params)
+    ex = Tiered()
+    v, _ = tn_open(tmp_path, ex)
+    f = v.submit(Order("ETH", 1, 5.0, False, 11.0, "0x1"))
+    assert not f.ok and is_venue_skip(f) and "5x" in f.error and ex.set == [(5, "ETH/USDC:USDC")]
+    assert v.real_coin("ETH") and not v.no_book()                                 # still a real market: nothing goes to the shadow
+    assert v.submit(Order("ETH", 1, 5.0, False, 11.0, "0x2")).ok                  # the next cycle's order fits
+    ex.lev, ex.lev_type = {"ETH": 10}, "isolated"                                # an isolated market is left alone, and the refusal is a failure
+    f = v.submit(Order("ETH", 1, 5.0, False, 11.0, "0x3"))
+    assert not f.ok and not is_venue_skip(f) and len(ex.set) == 1
+    ex.lev, ex.lev_type = {"ETH": 1}, "cross"                                    # nothing below 1x
+    assert v.lower_leverage("ETH", "ETH/USDC:USDC") is None
 
 
 def test_a_testnet_market_with_no_book_goes_to_the_paper_shadow_for_a_day_unless_it_is_held(tmp_path):

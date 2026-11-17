@@ -173,7 +173,7 @@ input:focus, select:focus { border-color: var(--acid); outline: none; }
 .control-row .what { min-width: 0; }
 .control-row .what b { display: block; font-weight: 600; color: #f4f8ee; }
 .control-row .what span { color: var(--muted); font-size: 12.5px; }
-.gear { display: flex; align-items: center; gap: 10px; }
+.gear { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .gear input[type=range] { width: 180px; accent-color: var(--acid); padding: 0; background: none; border: 0; }
 .gear .gv { font-family: var(--num); font-size: 22px; min-width: 44px; text-align: center; }
 
@@ -824,7 +824,7 @@ a.button:hover { border-color: var(--acid); color: var(--acid); }
 .heatmap .hm-l { fill: var(--muted); font-size: 10.5px; } .heatmap .hm-v { fill: #0c0c0d; font-size: 10px; font-weight: 600; }
 .plans { display: grid; gap: 8px; } .plan { display: grid; gap: 3px; padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,.03); border: 1px solid rgba(255,255,255,.06); }
 @media (max-width: 860px) { .pf-grid { grid-template-columns: minmax(0, 1fr); } .pf-kpis { grid-template-columns: 1fr 1fr; } .alloc-row { grid-template-columns: minmax(0, 1fr) 96px; } .alloc-bar { grid-column: 1 / -1; grid-row: 2; } .alloc-s { grid-column: 1 / -1; } }
-@media (max-width: 860px) { .control-row { flex-direction: column; align-items: stretch; gap: 10px; } .control-row .actions { width: 100%; } .control-row .actions input { flex: 1; min-width: 0; } }
+@media (max-width: 860px) { .control-row { flex-direction: column; align-items: stretch; gap: 10px; } .control-row.wrap { flex-wrap: nowrap; } .control-row.wrap .what { flex: 0 0 auto; } .gear input[type=range] { flex: 1 1 120px; width: auto; min-width: 0; } .control-row .actions { width: 100%; } .control-row .actions input { flex: 1; min-width: 0; } }
 
 /* go live: what real money will run */
 .mstack { border-color: rgba(255,170,60,.3); }

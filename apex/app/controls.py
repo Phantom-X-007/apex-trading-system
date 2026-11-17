@@ -18,6 +18,7 @@ phrase the page asks for, checked here as well as in the page.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
 import os
@@ -108,7 +109,81 @@ def a_testnet_gear(p: dict) -> dict:
     path = D.TESTNET / "gear.txt"
     before = D._first_line(path)
     _atomic_write(path, f"{g:g}\n")
+    (D.TESTNET / GEAR_TARGET).unlink(missing_ok=True)             # setting it outright ends any glide
     return {"file": "state/testnet/gear.txt", "before": before, "after": f"{g:g}", "note": "read on the next pass; FORCE trades to it now"}
+
+
+GEAR_TARGET = "gear_target.txt"
+GEAR_GLIDE = "gear_glide.json"
+GLIDE_STEP = 1.0
+GLIDE_EVERY_MIN = 50.0
+
+
+def _glide_step(now: dt.datetime, target: float) -> Optional[dict]:
+    path = D.TESTNET / "gear.txt"
+    try:
+        cur = float(D._first_line(path) or 1.0)
+    except (TypeError, ValueError):
+        cur = 1.0
+    if abs(cur - target) < 1e-9:
+        return None
+    nxt = cur + max(-GLIDE_STEP, min(GLIDE_STEP, target - cur))
+    _atomic_write(path, f"{nxt:g}\n")
+    rec = {"at": now.isoformat(), "from": cur, "to": nxt, "target": target}
+    _atomic_write(D.TESTNET / GEAR_GLIDE, json.dumps(rec))
+    audit({"action": "testnet.gear_glide.step", "ok": True, "result": rec})
+    return rec
+
+
+def a_testnet_gear_glide(p: dict) -> dict:
+    """Move the gear to a target one step an hour, so each pass trades a fifth of the book or less and stays near the top of thin testnet
+    books (2026-11-17: a single jump from 5x would sweep them). The first step is taken now; the app takes the rest (gear_glide_tick)."""
+    try:
+        g = float(p.get("value"))
+    except (TypeError, ValueError):
+        raise Refusal("the gear target must be a number")
+    if not math.isfinite(g) or not 1.0 <= g <= 5.0:
+        raise Refusal("the gear target must be between 1 and 5")
+    _atomic_write(D.TESTNET / GEAR_TARGET, f"{g:g}\n")
+    step = _glide_step(dt.datetime.now(dt.timezone.utc), g)
+    if step is None:
+        (D.TESTNET / GEAR_TARGET).unlink(missing_ok=True)
+        return {"file": "state/testnet/gear.txt", "note": f"already at {g:g}x"}
+    return {"file": "state/testnet/gear.txt", "before": f"{step['from']:g}", "after": f"{step['to']:g}", "note": f"moving to {g:g}x, one step an hour"}
+
+
+def gear_glide_tick(now: Optional[dt.datetime] = None) -> Optional[dict]:
+    """Called by the app every few seconds: takes the next step toward the target between :30 and :50, once the hour's pass is done and
+    well before the next, and not within GLIDE_EVERY_MIN of the last step. Clears the target on arrival."""
+    tp = D.TESTNET / GEAR_TARGET
+    if not tp.exists():
+        return None
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        target = float(D._first_line(tp))
+    except (TypeError, ValueError):
+        tp.unlink(missing_ok=True)
+        return None
+    try:
+        cur = float(D._first_line(D.TESTNET / "gear.txt") or 1.0)
+    except (TypeError, ValueError):
+        cur = 1.0
+    if abs(cur - target) < 1e-9:
+        tp.unlink(missing_ok=True)
+        return None
+    if not 30 <= now.minute <= 50:
+        return None
+    last = D.jload(D.TESTNET / GEAR_GLIDE).get("at")
+    if last:
+        try:
+            if (now - dt.datetime.fromisoformat(last)).total_seconds() < GLIDE_EVERY_MIN * 60:
+                return None
+        except ValueError:
+            pass
+    step = _glide_step(now, target)
+    if step and abs(step["to"] - target) < 1e-9:
+        tp.unlink(missing_ok=True)
+    return step
 
 
 def a_testnet_force(p: dict) -> dict:
@@ -538,6 +613,7 @@ ACTIONS: Dict[str, dict] = {
     "runner.halt": {"fn": a_runner_halt, "level": _flag_level, "confirm": None},
     "runner.flatten": {"fn": a_runner_flatten, "level": _flatten_level, "confirm": lambda p: f"FLATTEN {p.get('target')}" if p.get("value") is True else None},
     "testnet.gear": {"fn": a_testnet_gear, "level": lambda p: CAUTION, "confirm": None},
+    "testnet.gear_glide": {"fn": a_testnet_gear_glide, "level": lambda p: CAUTION, "confirm": None},
     "testnet.force": {"fn": a_testnet_force, "level": lambda p: CAUTION, "confirm": None},
     "testnet.restart": {"fn": a_testnet_restart, "level": lambda p: CAUTION, "confirm": None},
     "testnet.cancel_flag": {"fn": a_testnet_cancel_flag, "level": lambda p: SAFE, "confirm": None},

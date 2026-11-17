@@ -478,6 +478,7 @@ def testnet() -> dict:
     out = {
         "runner": runner, "runner_valid": runner in TESTNET_RUNNERS, "runners": list(TESTNET_RUNNERS),
         "gear": gear if gear and 1 <= gear <= 5 else 1.0, "gear_raw": gear_raw, "gear_max": 5.0,
+        "gear_target": fnum(_first_line(TESTNET / "gear_target.txt")),
         "flags": {"RESTART": (TESTNET / "RESTART").exists(), "FORCE": (TESTNET / "FORCE").exists()},
         "configured": (TESTNET / "run.ps1").exists(),                    # only whether it exists: it is never read here
         "address": testnet_address(),

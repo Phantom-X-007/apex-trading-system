@@ -76,8 +76,14 @@ def test_readiness_reads_the_account_publicly_and_names_each_gap(monkeypatch):
     assert items["account"]["ok"] and items["mode"]["ok"] and items["funds"]["ok"]
     assert not items["agent_approved"]["ok"] and not items["flat_start"]["ok"] and not items["testnet"]["ok"] and not items["armed"]["ok"]
     assert not r["ready"]
-    r = M.readiness(NOW, fake_post(mode="unifiedAccount"), save=False)
+    assert items["within_cap"]["ok"]
+    over = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=6000.0), save=False)["items"]}["within_cap"]
+    assert not over["ok"] and "stops" in over["detail"]                             # money above the cap is outside the stops
+    r = M.readiness(NOW, fake_post(mode="portfolioMargin"), save=False)             # a mode nobody has measured: not accepted
     assert not {i["key"]: i for i in r["items"]}["mode"]["ok"]
+    r = M.readiness(NOW, fake_post(mode="unifiedAccount"), save=False)              # unified with no spot dollars behind the perp value: unread
+    items = {i["key"]: i for i in r["items"]}
+    assert not items["account"]["ok"] and "mode" not in items
 
 
 def test_arming_needs_the_exact_phrase_and_everything_else_green():
@@ -162,9 +168,63 @@ def test_a_pass_does_nothing_unarmed_and_disarms_itself_when_readiness_fails(mon
     assert M.one_pass(env={})["status"] == "off"
     ready_cfg()
     M._save(M.ARMED, {"at": "now"})
-    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "testnet", "ok": False, "label": "testnet copy unhealthy"}]})
+    said = []
+    monkeypatch.setattr(M, "_alert", said.append)
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}]})
     r = M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"})
     assert r["status"] == "disarmed" and M.armed() is None
+    assert len(said) == 1 and "DISARMED" in said[0]              # the owner hears of it: nothing manages the account after this
+
+
+def test_a_passing_fault_holds_with_the_stops_running_and_does_not_disarm(monkeypatch):
+    """Disarming on an unanswered read or a late testnet twin ended the loop and left open real positions with no stop running."""
+    ready_cfg()
+    M._save(M.ARMED, {"at": "now"})
+    said, runs = [], []
+    monkeypatch.setattr(M, "_alert", said.append)
+    monkeypatch.setattr(M, "MainnetVenue", lambda ex, addr, cap, post: object())
+    from apex.live import stack_exec as se
+    monkeypatch.setattr(se, "run", lambda **k: runs.append(k["limits_only"]) or {"status": "watched"})
+    env = {"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"}
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "testnet", "ok": False, "label": "stack_dyn healthy on the testnet", "detail": "testnet copy fallback_paper 2.4 h ago"}]})
+    r = M.one_pass(env=env, exchange=object())
+    assert r["status"] == "watched" and "testnet" in r["held"] and runs == [True] and M.armed()       # a full pass became a stops-only pass
+    assert M.HELD.exists() and said == []
+    h = M._load(M.HELD)
+    M._save(M.HELD, {**h, "since": str(pd.Timestamp(h["since"]) - pd.Timedelta(minutes=20))})
+    M.one_pass(env=env, exchange=object())
+    M.one_pass(env=env, exchange=object())
+    assert len(said) == 1 and "holding" in said[0]                # told once, after 15 minutes
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "account", "ok": False, "label": "Mainnet account readable", "detail": "ConnectionError"}]})
+    r = M.one_pass(env=env, exchange=object())
+    assert r["status"] == "held" and M.armed() and len(runs) == 3  # nothing can be read or sent: wait, armed, and try again
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": []})
+    assert M.one_pass(env=env, exchange=object())["status"] == "watched" and runs[-1] is False and not M.HELD.exists()
+
+
+def test_a_unified_account_is_read_by_its_spot_dollars():
+    """Measured on the testnet account 2026-11-17: under the unified account the perp accountValue is only the margin posted."""
+    def post(url, json=None, timeout=None):
+        t = json["type"]
+        if t == "clearinghouseState":
+            return Resp({"marginSummary": {"accountValue": "380.0", "totalMarginUsed": "375.0"}, "assetPositions": []})
+        if t == "userAbstraction":
+            return Resp("unifiedAccount")
+        if t == "spotClearinghouseState":
+            return Resp({"balances": [{"coin": "USDC", "total": "5003.12", "hold": "379.5"}, {"coin": "HYPE", "total": "3"}]})
+        if t == "extraAgents":
+            return Resp([])
+        raise AssertionError(t)
+    a = M.account_read(ADDR, post)
+    assert a["equity"] == pytest.approx(5003.12) and a["mode"] == "unifiedAccount" and a["margin_used"] == 375.0
+    v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, post)
+    eq, _, use = v.real_account()
+    assert v.account()[0] == 5000.0 and use == pytest.approx(375.0 / 5003.12)
+    def short(url, json=None, timeout=None):
+        return Resp({"balances": [{"coin": "USDC", "total": "100"}]}) if json["type"] == "spotClearinghouseState" else post(url, json, timeout)
+    with pytest.raises(RuntimeError, match="unified account"):
+        M.account_read(ADDR, short)
+    assert "portfolioMargin" not in M.MODES_OK and "unifiedAccount" in M.MODES_OK
 
 
 def test_a_pass_refuses_a_key_for_another_account(monkeypatch):

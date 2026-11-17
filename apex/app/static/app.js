@@ -222,6 +222,8 @@ function describe(action, p) {
         : { title: `Lift flatten on ${t}`, level: "caution", effect: `Removes <code>${dir}FLATTEN</code>. The runner rebuilds its book toward its targets on its next scheduled pass.`, ok: "Lift flatten" };
     case "testnet.gear":
       return { title: `Set testnet gear to ${p.value}×`, level: "caution", effect: `Writes <code>state/testnet/gear.txt</code> = ${esc(p.value)}. Every real testnet leg becomes ${esc(p.value)}× the runner's size from the next pass that trades. No order adding exposure is sent past 80% margin. Add FORCE to trade to it now.`, ok: "Set gear" };
+    case "testnet.gear_glide":
+      return { title: `Glide testnet gear to ${p.value}×`, level: "caution", effect: `Moves <code>state/testnet/gear.txt</code> toward ${esc(p.value)} one step now and one step an hour after that, so each pass trades a small part of the book and pays less on thin markets. Set stops it where it is. <b>Sends testnet orders.</b>`, ok: "Start" };
     case "testnet.force":
       return { title: "Force one pass", level: "caution", effect: "Creates <code>state/testnet/FORCE</code>. The next loop pass trades the testnet account to its targets now, then deletes the flag. <b>Sends testnet orders.</b>", ok: "Force a pass" };
     case "testnet.restart":
@@ -715,8 +717,8 @@ pages.testnet = async () => {
   const s = t.summary || {}, st = t.status || {}, gap = t.gap || {}, fl = t.flags || {};
   const sub = t.runner ? `state/hl_core_exec/${t.runner}/testnet` : "";
   const ctrl = `
-    <div class="control-row wrap"><div class="what"><b>Gear</b><span>Real legs at gear × the runner's size. Read every pass; 1 to 5.</span></div>
-      <div class="gear"><input type="range" id="gear" min="1" max="5" step="0.5" value="${UI.gearPick ?? t.gear}"><span class="gv" id="gear-v">${num(UI.gearPick ?? t.gear, 1)}×</span><button class="caution small" id="gear-set" ${(UI.gearPick ?? t.gear) === t.gear ? "disabled" : ""}>Set</button></div></div>
+    <div class="control-row wrap"><div class="what"><b>Gear</b><span>Real legs at gear × the runner's size. Read every pass; 1 to 5.${isNum(t.gear_target) && t.gear_target !== t.gear ? ` <b class="warnc">Moving to ${num(t.gear_target, 1)}×, one step an hour.</b> Set stops it here.` : " Set jumps at once; Glide moves one step an hour, which costs less on thin books."}</span></div>
+      <div class="gear"><input type="range" id="gear" min="1" max="5" step="0.5" value="${UI.gearPick ?? t.gear}"><span class="gv" id="gear-v">${num(UI.gearPick ?? t.gear, 1)}×</span><button class="caution small" id="gear-set" ${(UI.gearPick ?? t.gear) === t.gear && !isNum(t.gear_target) ? "disabled" : ""}>Set</button><button class="ghost small" id="gear-glide" ${(UI.gearPick ?? t.gear) === t.gear ? "disabled" : ""}>Glide</button></div></div>
     <div class="control-row"><div class="what"><b>Force one pass</b><span>${fl.FORCE ? "Pending: the next loop pass trades to targets, then removes the flag." : "Trade to targets on the next loop pass (after a gear or balance change)."}</span></div>
       ${fl.FORCE ? act("testnet.cancel_flag", { value: "FORCE" }, "Cancel", "ghost small") : act("testnet.force", {}, "Force", "caution")}</div>
     <div class="control-row"><div class="what"><b>Restart copy and watch</b><span>${fl.RESTART ? "Pending: the scheduled keepalive restarts them within 15 minutes." : "Restarts on the current code, runner and gear at keepalive's next scheduled run (every 15 minutes)."}</span></div>
@@ -764,7 +766,9 @@ pages.testnet = async () => {
       { height: 240, area: true, fmt: (x) => usd0(x) });
   }).catch(() => lineChart($("#tn-chart"), [{ name: "testnet", points: s.curve || [], color: ACID }], { height: 240, area: true, base: s.start_equity, fmt: (v) => usd0(v) }));
   const g = $("#gear"), gv = $("#gear-v"), gs = $("#gear-set");
-  g.oninput = () => { UI.gearPick = +g.value; gv.textContent = num(+g.value, 1) + "×"; gs.disabled = +g.value === t.gear; };
+  const gg = $("#gear-glide");
+  g.oninput = () => { UI.gearPick = +g.value; gv.textContent = num(+g.value, 1) + "×"; gs.disabled = +g.value === t.gear && !isNum(t.gear_target); if (gg) gg.disabled = +g.value === t.gear; };
+  if (gg) gg.onclick = async () => { const r = await control("testnet.gear_glide", { value: +g.value }); if (r && r.ok) UI.gearPick = null; };
   gs.onclick = async () => { const r = await control("testnet.gear", { value: +g.value }); if (r && r.ok) UI.gearPick = null; };
   const sel = $("#tn-runner"), sw = $("#tn-switch");
   sel.onchange = () => { UI.tnPick = sel.value; sw.disabled = sel.value === t.runner; };
@@ -1002,6 +1006,8 @@ pages.golive = async () => {
         ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true],
         ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
         ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
+        ["A fault mid-flight", "If Hyperliquid does not answer, or the testnet twin misses its hour, the real account holds: stops keep running, nothing new is traded, and your phone is told after 15 minutes. If something real changes (the API wallet is removed, the account mode changes) it disarms and alerts you at once.", true],
+        ["Money above the cap", "The stops watch the capped amount only, so arming is refused while the account holds more than the cap. Keep only what you want traded in this account.", true],
         ["Offline protection", "If this PC is off or offline, the stops above cannot run. Stop orders resting on Hyperliquid itself would close positions anyway. Proposed: needs your approval before it is built.", false],
       ])}</section>
     <section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Security checklist</h2><span class="hint">your accounts: do these once</span></div>
@@ -1014,6 +1020,19 @@ pages.golive = async () => {
         <li>Set Windows to never sleep while plugged in, and keep the PC on a UPS if power is unreliable.</li>
       </ul></section>`;
     const anchor = view.querySelector(".page-head"); if (anchor) anchor.insertAdjacentHTML("afterend", html);
+    api("/api/mainnet/liquidity").then((L) => {
+      const host = [...view.querySelectorAll("section.panel")].find((x) => /Hard shut-offs/.test((x.querySelector("h2") || {}).textContent || "")); if (!host) return;
+      const body = !L.ok ? `<div class="empty">${esc(L.error || "Not read yet.")}</div>` : `
+        <div class="hero-row risk-row"><div><span>Orders that fit the book</span><b>${L.fillable} of ${L.read}</b><i>the first pass at the cap, ${money(L.total_usd, 0)} in all</i></div>
+          <div><span>Typical cover</span><b>${isNum(L.median_cover) ? Math.round(L.median_cover).toLocaleString("en-US") + "x" : DASH}</b><i>book within 0.5% ÷ order size, median</i></div>
+          <div><span>Typical spread</span><b>${isNum(L.median_spread_bp) ? L.median_spread_bp.toFixed(1) + " bp" : DASH}</b><i>widest ${isNum(L.worst_spread_bp) ? L.worst_spread_bp.toFixed(0) + " bp" : "–"}</i></div>
+          <div><span>Not readable</span><b>${(L.unread || []).length}</b><i>${esc((L.unread || []).slice(0, 4).join(", ") || "every market read")}</i></div></div>
+        ${L.tiers && !L.tiers.error && L.tiers.read ? `<p class="small muted" style="margin:12px 0 0">Position size limits: ${L.tiers.limited ? `the lowest the exchange sets at top leverage in these markets is <b>${money(L.tiers.lowest_usd, 0)}</b> (${esc(L.tiers.lowest_coin)})` : "none of these markets has one"}; the largest position here is ${money(L.tiers.largest_position_usd, 0)}. ${(L.tiers.over || []).length ? `<b class="down">Over the limit: ${esc(L.tiers.over.join(", "))}</b>` : "Nothing is near a limit."}</p>` : ""}
+        <h3 style="margin:14px 0 8px">Thinnest markets for this book</h3>
+        ${table([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b> <span class="small muted">${r.side}</span>` }, { h: "Order", n: 1, f: (r) => money(r.usd, 0) }, { h: "Book within 0.5%", n: 1, f: (r) => money(r.depth_usd, 0) },
+          { h: "Cover", n: 1, f: (r) => `<b class="${r.cover >= 5 ? "up" : r.cover >= 1 ? "" : "down"}">${r.cover >= 10 ? Math.round(r.cover).toLocaleString("en-US") : r.cover.toFixed(1)}x</b>` }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(1) + " bp" : DASH) }], L.thinnest || [])}`;
+      host.insertAdjacentHTML("afterend", `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>Mainnet liquidity</h2><span class="hint">the dry run's orders against Hyperliquid mainnet's own order books, read just now · no key used</span></div>${body}</section>`);
+    }).catch(() => {});
   }).catch(() => {});
   view.insertAdjacentHTML("beforeend", `<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Scaling plan</h2><span class="pill warn">draft for your decision</span></div>
     <p class="small muted" style="margin:0 0 10px">How real money would grow, step by step, only when the record earns it. Nothing here happens on its own: each step is your approval on this page. Edit or reject any of it.</p>

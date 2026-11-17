@@ -186,3 +186,15 @@ def test_the_pnl_curve_uses_the_finest_history_and_the_desks_own_readings():
     assert [round(v, 6) for _, v in cv["value"]] == [990.0, 1005.0, 1000.0]
     assert T.pnl_curve(hist, "perp", -400_000_000, 10_800_000, 1000.0)["src"] == "perpWeek"   # a period the day history does not reach
     assert T.is_spot("@107") and T.is_spot("HYPE/USDC") and not T.is_spot("xyz:SP500") and not T.is_spot("ETH")
+
+
+def test_size_limits_reads_the_first_tier_ceiling_of_each_market(monkeypatch):
+    """The exchange refuses an order that takes a position past its tier at the leverage set (AVAX on the testnet, 2026-11-17)."""
+    meta = {"universe": [{"name": "BTC", "marginTableId": 56}, {"name": "AVAX", "marginTableId": 51}, {"name": "ZRO", "marginTableId": 5}, {"name": "DOGE", "marginTableId": 51}],
+            "marginTables": [[56, {"marginTiers": [{"lowerBound": "0.0", "maxLeverage": 40}, {"lowerBound": "150000000.0", "maxLeverage": 20}]}],
+                             [51, {"marginTiers": [{"lowerBound": "20000.0", "maxLeverage": 5}, {"lowerBound": "0.0", "maxLeverage": 10}]}],
+                             [5, {"marginTiers": [{"lowerBound": "0.0", "maxLeverage": 5}]}]]}
+    seen = []
+    monkeypatch.setattr(T, "_info", lambda body, testnet=True, timeout=12: seen.append((body, testnet)) or meta)
+    assert T.size_limits(["BTC", "AVAX", "ZRO", "NOPE"]) == {"BTC": 150_000_000.0, "AVAX": 20_000.0, "ZRO": None}
+    assert seen == [({"type": "meta"}, False)]

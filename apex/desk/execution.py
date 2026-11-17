@@ -98,11 +98,15 @@ VENUE_SKIP = "skipped: under venue minimum"
 # An order not sent because nothing rests on the venue's book inside the price it may pay (a thin testnet book). Sending it could only be
 # rejected, so it is skipped and tried again next cycle: not a failure of the system, and counted with the venue skips.
 BOOK_SKIP = "skipped: nothing to trade against"
+# An opening order the venue refuses because the position would pass its size limit at the leverage set for that market (the testnet's
+# tiers are small: about $10,000 at 10x, met at gear 5 on 2026-11-17). The testnet copy steps that market's leverage down and the order goes
+# again next cycle. Counted with the venue skips.
+TIER_SKIP = "skipped: at the venue's size limit for this leverage"
 
 
 def is_venue_skip(f) -> bool:
     err = f.get("error") if isinstance(f, dict) else getattr(f, "error", "")
-    return isinstance(err, str) and (err.startswith(VENUE_SKIP) or err.startswith(BOOK_SKIP))
+    return isinstance(err, str) and err.startswith((VENUE_SKIP, BOOK_SKIP, TIER_SKIP))
 
 
 class Venue(ABC):

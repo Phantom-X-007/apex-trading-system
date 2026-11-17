@@ -55,6 +55,13 @@ MIN_ORDER_USD = 10.0
 MARGIN_MAX = 0.80
 ALLOWED_ACTIONS = ("order", "cancelByCloid")
 PLAIN_MODES = ("default", "disabled")
+UNIFIED = "unifiedAccount"                       # one pot of dollars for spot and perps: read as measured on the testnet (account_read)
+MODES_OK = PLAIN_MODES + (UNIFIED,)              # portfolio margin and anything else: not measured, not accepted
+# A readiness item that can fail for a passing reason: the exchange did not answer, or the testnet twin missed its hour. Disarming on
+# one of these ended the loop and left any open real positions with no stop running. They hold instead (one_pass).
+SOFT_ITEMS = ("account", "testnet")
+HELD = STATE / "held.json"
+HOLD_ALERT_MIN = 15.0
 DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_combo", "address": "", "agent_address": "", "hedge": False}
 TESTNET_MAX_AGE_H = 2.0
 TESTNET_CLEAN_H = 24.0
@@ -172,6 +179,14 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
     mode = str(info({"type": "userAbstraction", "user": address}, post)).strip('"')
     spot = info({"type": "spotClearinghouseState", "user": address}, post)
     usdc = sum(float(b.get("total") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")
+    if mode == UNIFIED:
+        # Hyperliquid's unified account keeps the dollars in the spot wallet; the perp accountValue is only the margin posted from them
+        # (measured on the testnet account, 2026-11-17: perp 37,994 = hold 37,954 + withdrawable 40, inside spot USDC 203,003, and that
+        # USDC total moved one for one with the perp P&L). So the account's equity is the spot USDC, never the two added. If the spot
+        # dollars do not cover the perp value this is not that picture, and the account is not read at all.
+        if usdc + 1.0 < equity:
+            raise RuntimeError(f"unified account: spot USDC {usdc:.2f} below the perp value {equity:.2f}; not reading an equity from it")
+        equity = usdc
     agents = info({"type": "extraAgents", "user": address}, post) or []
     return {"equity": equity, "margin_used": used, "positions": pos, "mode": mode, "spot_usdc": usdc,
             "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)]}
@@ -233,12 +248,17 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
         except Exception as e:                       # requests and JSON raise many types; no answer is not ready
             items.append(_item("account", False, "Mainnet account readable", f"{type(e).__name__}: {str(e)[:120]}"))
     if acct is not None:
-        items.append(_item("account", True, "Mainnet account readable", f"perp equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions"))
-        items.append(_item("mode", acct["mode"] in PLAIN_MODES, "Plain (non-unified) account", f"mode {acct['mode']!r}"))
+        items.append(_item("account", True, "Mainnet account readable", f"equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions"))
+        items.append(_item("mode", acct["mode"] in MODES_OK, "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")))
         items.append(_item("agent_approved", bool(cfg["agent_address"]) and cfg["agent_address"].lower() in acct["agents"],
                            "API wallet approved on the account", "it can trade and can never withdraw" if cfg["agent_address"].lower() in acct["agents"] else "approve the API wallet on app.hyperliquid.xyz"))
-        items.append(_item("funds", acct["equity"] >= MIN_EQUITY_USD, "Funds in the perp account",
+        items.append(_item("funds", acct["equity"] >= MIN_EQUITY_USD, "Funds in the account",
                            f"${acct['equity']:,.2f}; the book uses up to ${min(acct['equity'], cfg['cap_usd']):,.2f}"))
+        # The book and its stops read min(equity, cap), so money above the cap is outside the stops: a fall from $6,000 to $5,000 would
+        # not be seen. Checked when arming only (profits may carry the account past the cap later; that must not disarm it).
+        items.append(_item("within_cap", acct["equity"] <= cfg["cap_usd"] * 1.02, "No more than the cap in the account",
+                           f"${acct['equity']:,.2f} against a ${cfg['cap_usd']:,.0f} cap" + ("" if acct["equity"] <= cfg["cap_usd"] * 1.02 else
+                           ": the stops only watch the capped amount, so keep the rest elsewhere")))
         items.append(_item("flat_start", not acct["positions"], "No positions it does not own", "the copy starts flat" if not acct["positions"] else
                            f"close {', '.join(sorted(acct['positions']))} first: the copy only manages what it opened"))
     ok, why = testnet_health(now, cfg["runner"])
@@ -416,10 +436,17 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     if not armed():
         return {"status": "off", "reason": "mainnet is not armed"}
     r = readiness(now, post, cfg)
-    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run")]
-    if blocking:
-        disarm("readiness failed: " + "; ".join(i["key"] for i in blocking))
-        return {"status": "disarmed", "reason": "readiness failed: " + "; ".join(i["label"] for i in blocking)}
+    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap")]
+    hard = [i for i in blocking if i["key"] not in SOFT_ITEMS]
+    if hard:
+        disarm("readiness failed: " + "; ".join(i["key"] for i in hard))
+        why = "; ".join(i["label"] for i in hard)
+        _alert(f"APEX MAINNET DISARMED: {why}. Nothing manages the real account now: open it and check its positions.")
+        return {"status": "disarmed", "reason": "readiness failed: " + why}
+    soft = [i for i in blocking if i["key"] in SOFT_ITEMS]
+    hold = _hold(now, soft)
+    if any(i["key"] == "account" for i in soft):     # the exchange did not answer: nothing can be read or sent; try again next pass
+        return {"status": "held", "reason": "the mainnet account could not be read; trying again in a few minutes"}
     addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
     if not key or addr.lower() != cfg["address"].lower():
         return {"status": "off", "reason": "the launcher did not set HL_MAINNET_ADDRESS (matching the app) and HL_MAINNET_AGENT_KEY"}
@@ -429,8 +456,41 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     BOOK.mkdir(parents=True, exist_ok=True)
     if HALT.exists():
         return {"status": "halted", "reason": "HALT in place"}
-    with se.state_lock():
-        return se.run(state=BOOK, now=now, limits_only=limits_only and not FLATTEN.exists(), built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+    with se.state_lock():                            # while the testnet twin is unhealthy: the stops and nothing else
+        out = se.run(state=BOOK, now=now, limits_only=(limits_only or hold) and not FLATTEN.exists(), built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+    if hold and isinstance(out, dict):
+        out = {**out, "held": "; ".join(i["label"] + (": " + str(i.get("detail")) if i.get("detail") else "") for i in soft)}
+    return out
+
+
+def _alert(msg: str) -> None:
+    """To the owner's phone and screen, as every other alert goes. Never raises: an alert that cannot be sent must not stop a pass."""
+    try:
+        from ..hl_status import popup
+        popup(msg)
+    except Exception:
+        pass
+
+
+def _hold(now: pd.Timestamp, soft: List[dict]) -> bool:
+    """Records a hold and alerts once when it has lasted HOLD_ALERT_MIN. True while holding."""
+    if not soft:
+        if HELD.exists():
+            try:
+                HELD.unlink()
+            except OSError:
+                pass
+        return False
+    h = _load(HELD)
+    since = pd.Timestamp(h["since"]) if h.get("since") else now
+    mins = (now - since) / pd.Timedelta(minutes=1)
+    why = "; ".join(i["label"] + (": " + str(i.get("detail")) if i.get("detail") else "") for i in soft)
+    alerted = bool(h.get("alerted"))
+    if mins >= HOLD_ALERT_MIN and not alerted:
+        _alert(f"APEX mainnet is holding ({why}) for {mins:.0f} min: stops still run where the account can be read, nothing new is traded.")
+        alerted = True
+    _save(HELD, {"since": str(since), "why": why, "alerted": alerted})
+    return True
 
 
 def main(argv=None) -> int:
