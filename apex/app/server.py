@@ -299,6 +299,11 @@ class Handler(BaseHTTPRequestHandler):
         name = R.viewer_name(tok) if role == "viewer" else "owner"
         html = ((STATIC / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
                 .replace("{{ROLE}}", role).replace("{{WHO}}", (name or "team").replace("<", "").replace('"', "")))
+        for asset in ("app.js", "app.css"):                       # a new version reaches every browser and phone at once
+            try:
+                html = html.replace(f"/static/{asset}\"", f"/static/{asset}?v={int((STATIC / asset).stat().st_mtime)}\"")
+            except OSError:
+                pass
         return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", extra)
 
 

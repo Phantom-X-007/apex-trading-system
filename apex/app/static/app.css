@@ -855,3 +855,13 @@ a.button:hover { border-color: var(--acid); color: var(--acid); }
 .scatter .sc-mix { fill: var(--acid); stroke: #0c0c0d; stroke-width: 2; filter: drop-shadow(0 0 8px rgba(214,251,62,.6)); }
 .scatter .sc-ml { fill: var(--acid); font-size: 12px; font-weight: 600; }
 @media (max-width: 860px) { .pf-ex-grid { grid-template-columns: minmax(0, 1fr); } .pf-methods { display: flex; flex-wrap: wrap; } }
+
+/* hide balances */
+.hide-bal { display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 10px; border: 1px solid rgba(255,255,255,.12); background: rgba(255,255,255,.04); color: var(--muted); cursor: pointer; vertical-align: middle; transition: color .15s, border-color .15s, background .15s; }
+.hide-bal:hover { color: #fff; border-color: rgba(255,255,255,.25); }
+.hide-bal[aria-pressed="true"] { color: var(--acid); border-color: rgba(214,251,62,.45); background: rgba(214,251,62,.08); }
+.hide-bal:focus-visible { outline: 2px solid var(--acid); outline-offset: 2px; }
+.hero-eq { display: flex; align-items: center; gap: 14px; }
+.hero-eq .hide-bal { width: 40px; height: 40px; flex: none; }
+.strip .hide-bal.in-strip { margin-left: 8px; width: 32px; height: 32px; }
+.bal-hidden .chart .tip, .bal-hidden svg.chart-svg .y-lab { filter: blur(0); }

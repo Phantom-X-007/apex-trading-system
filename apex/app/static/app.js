@@ -15,6 +15,20 @@ const ACID = "#d6fb3e";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const isNum = (v) => typeof v === "number" && isFinite(v);
 const DASH = '<span class="faint">–</span>';
+// hide balance: the account equity shows as $•••• (everything else stays); remembered on this device
+let HIDE = (() => { try { return localStorage.getItem("apex.hide") === "1"; } catch (e) { return false; } })();
+const usd0 = (v) => "$" + num(v, 0);
+const equity = (v, d = 2) => (HIDE && isNum(v) ? "$••••" : money(v, d));
+const EYE = (off) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>${off ? '<path d="M3 3l18 18"/>' : ""}</svg>`;
+const hideBtn = (cls = "") => `<button class="hide-bal ${cls}" data-hide-bal aria-pressed="${HIDE}" title="${HIDE ? "Show balance" : "Hide balance"}" aria-label="${HIDE ? "Show balance" : "Hide balance"}">${EYE(HIDE)}</button>`;
+function setHide(v) {
+  HIDE = v; try { localStorage.setItem("apex.hide", v ? "1" : "0"); } catch (e) {}
+  document.body.classList.toggle("bal-hidden", v);
+  document.querySelectorAll("[data-hide-bal]").forEach((b) => { b.outerHTML = hideBtn(b.classList.contains("in-strip") ? "in-strip" : ""); });
+  render();
+}
+document.addEventListener("DOMContentLoaded", () => { document.body.classList.toggle("bal-hidden", HIDE); document.querySelectorAll("[data-hide-bal]").forEach((b) => { b.outerHTML = hideBtn(b.classList.contains("in-strip") ? "in-strip" : ""); }); });
+document.addEventListener("click", (e) => { if (e.target.closest("[data-hide-bal]")) { e.preventDefault(); setHide(!HIDE); } });
 function money(v, d = 2) { return isNum(v) ? (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : DASH; }
 function smoney(v, d = 2) { if (!isNum(v)) return DASH; const s = (v > 0 ? "+" : v < 0 ? "−" : "") + "$" + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }); return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>`; }
 function pct(v, d = 2, signed = true) { if (!isNum(v)) return DASH; const s = (signed && v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v * 100).toFixed(d) + "%"; return signed ? `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>` : s; }
@@ -600,7 +614,7 @@ pages.runners = async () => {
      <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Equity, paper runners</h2></div><div id="rn-chart"></div></section>`;
   $("#show-inactive").onchange = (e) => { UI.showInactive = e.target.checked; render(); };
   const series = r.runners.filter((x) => !x.error && !x.testnet && x.curve && x.curve.length > 1).map((x, i) => ({ name: x.name, points: x.curve, color: PALETTE[i % PALETTE.length] }));
-  chartWithLegend($("#rn-chart"), series, { height: 280, fmt: (v) => "$" + num(v, 0) });
+  chartWithLegend($("#rn-chart"), series, { height: 280, fmt: (v) => usd0(v) });
 };
 
 /* ---- one runner */
@@ -639,7 +653,7 @@ pages.runner = async (name) => {
       <div class="tabs" id="rd-tabs">${[["positions", `Positions (${r.positions.length})`], ["cycles", "Cycles"], ["tickets", "Order tickets"], ["targets", "Targets"], ["raw", "Funding stops, fade legs, last run"]].map(([k, t]) => `<button data-tab="${k}" class="${UI.runnerTab === k ? "on" : ""}">${t}</button>`).join("")}</div>
       <div id="rd-body"></div>
     </section>`;
-  lineChart($("#rd-chart"), [{ name: runnerLabel(name), points: r.curve, color: ACID }], { height: 240, area: true, base: r.start_equity, fmt: (v) => "$" + num(v, 0) });
+  lineChart($("#rd-chart"), [{ name: runnerLabel(name), points: r.curve, color: ACID }], { height: 240, area: true, base: r.start_equity, fmt: (v) => usd0(v) });
   const body = $("#rd-body");
   const drawTab = () => {
     $$("#rd-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === UI.runnerTab));
@@ -734,8 +748,8 @@ pages.testnet = async () => {
   api("/api/desk").then((dk) => {                                   // the account's own value history from Hyperliquid, not the copy's journal
     const H = ((dk.live || {}).history || {}), v = ((H.perpWeek || {}).value || []).filter((p) => p[1] > 1);
     lineChart($("#tn-chart"), v.length > 1 ? [{ name: "Account value (Hyperliquid)", points: v, color: ACID }] : [{ name: "testnet", points: s.curve || [], color: ACID }],
-      { height: 240, area: true, fmt: (x) => "$" + num(x, 0) });
-  }).catch(() => lineChart($("#tn-chart"), [{ name: "testnet", points: s.curve || [], color: ACID }], { height: 240, area: true, base: s.start_equity, fmt: (v) => "$" + num(v, 0) }));
+      { height: 240, area: true, fmt: (x) => usd0(x) });
+  }).catch(() => lineChart($("#tn-chart"), [{ name: "testnet", points: s.curve || [], color: ACID }], { height: 240, area: true, base: s.start_equity, fmt: (v) => usd0(v) }));
   const g = $("#gear"), gv = $("#gear-v"), gs = $("#gear-set");
   g.oninput = () => { UI.gearPick = +g.value; gv.textContent = num(+g.value, 1) + "×"; gs.disabled = +g.value === t.gear; };
   gs.onclick = async () => { const r = await control("testnet.gear", { value: +g.value }); if (r && r.ok) UI.gearPick = null; };
@@ -815,7 +829,7 @@ pages.books = async (which) => {
        <section class="panel"><h3>Command results</h3>${(b.commands_done || []).length ? b.commands_done.map((x) => `<div class="control-row" style="padding:7px 0"><div class="what"><b style="font-weight:500">${esc((x.command || {}).cmd || x.file)}</b><span>${esc(x.result || x.error || "")}</span></div>${x.ok ? '<span class="pill ok">done</span>' : '<span class="pill bad">refused</span>'}</div>`).join("") : '<div class="empty">No commands run yet.</div>'}</section>
        ${b.health.warnings && b.health.warnings.length ? `<section class="panel"><h3>Warnings</h3><ul class="small">${b.health.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></section>` : ""}
      </div></div>`;
-  lineChart($("#bk-chart"), [{ name: nm, points: b.curve, color: ACID }], { height: 250, area: true, base: b.start_equity, fmt: (v) => "$" + num(v, 0) });
+  lineChart($("#bk-chart"), [{ name: nm, points: b.curve, color: ACID }], { height: 250, area: true, base: b.start_equity, fmt: (v) => usd0(v) });
   $("#bk-size").oninput = (e) => (UI.bkSize = e.target.value);
   $("#bk-lvl").onchange = (e) => (UI.bkLvl = +e.target.value);
   $("#bk-sym").oninput = (e) => (UI.bkSym = e.target.value);
@@ -945,7 +959,7 @@ pages.golive = async () => {
         <p class="small muted" style="margin-top:10px">Key launcher: ${m.launcher ? '<span class="pill ok">in place</span>' : '<span class="pill warn">missing</span>'} <code>state/mainnet/run.ps1</code>. Copy <code>run.ps1.template</code> beside it, paste the API wallet's key where it says, and start it with <b>APEX Mainnet.bat</b>. The key never goes into this app.</p></section>
     </div>
     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>What would trade</h2><span class="hint">${d.ran ? `dry run ${when(d.ran)} · ${d.orders} orders · gross ${num(d.gross, 2)}× · ${d.preview ? "preview: nothing approved yet, so this is what approving every share would send" : d.ok ? "passed" : "did not pass"}` : "No dry run yet."}</span></div>
-      ${d.legs && d.legs.length ? table([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b>` }, { h: "Side", f: (r) => r.side > 0 ? "buy" : "sell" }, { h: "USD", n: 1, f: (r) => "$" + num(Math.abs(r.usd), 2) }], d.legs.slice(0, 40)) : '<div class="empty">Run the dry run to see the first pass.</div>'}
+      ${d.legs && d.legs.length ? table([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b>` }, { h: "Side", f: (r) => r.side > 0 ? "buy" : "sell" }, { h: "USD", n: 1, f: (r) => money(Math.abs(r.usd), 2) }], d.legs.slice(0, 40)) : '<div class="empty">Run the dry run to see the first pass.</div>'}
       ${(d.notes || []).length ? `<p class="small muted">${d.notes.map(esc).join(" · ")}</p>` : ""}</section>
     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Shares: testnet now and what real money may hold</h2><span class="hint">Carry lever ${num((al.carry || {}).mult, 2)}× on the testnet, ${num(al.mainnet_carry, 2)}× approved for mainnet</span></div>
       <p class="small muted" style="margin:0 0 10px">Shares move by confidence: a sleeve's live Sharpe counts in proportion to its days against 90 days of its tested prior, so a week of luck barely moves it. ML allocator (shadow): ${esc((al.ml || {}).status || "not run yet")}${(al.ml || {}).switch ? ` · ${esc(al.ml.switch)}` : ""}${(al.ml || {}).applied ? ' · <b class="up">applied</b>' : " · not applied until its own record earns it"}.</p>
@@ -954,7 +968,7 @@ pages.golive = async () => {
         { h: "Testnet share", n: 1, f: (r) => num(r[1].share, 2) }, { h: "Mainnet share", n: 1, f: (r) => num(r[1].mainnet, 2) },
         { h: "Forward", n: 1, f: (r) => r[1].days ? `${r[1].days} d · Sharpe ${num(r[1].sharpe, 2)}` : DASH },
         { h: "", f: (r) => r[1].share > r[1].mainnet + 1e-9 ? act("mainnet.approve", { target: r[0] }, "Approve", "ghost small") : "" }], sleeves)}</section>
-    <section class="panel" style="margin-top:16px"><h2>Live book</h2>${(m.book.journal || []).length ? table([{ h: "Pass", f: (j) => when(j.ran) }, { h: "Status", f: (j) => statusPill(j.status) }, { h: "Orders", n: 1, f: (j) => (j.orders || []).length }, { h: "Failed", n: 1, f: (j) => j.failed || 0 }, { h: "Equity", n: 1, f: (j) => "$" + num(j.equity, 2) }], m.book.journal.slice().reverse()) : '<div class="empty">No live pass yet.</div>'}</section>`;
+    <section class="panel" style="margin-top:16px"><h2>Live book</h2>${(m.book.journal || []).length ? table([{ h: "Pass", f: (j) => when(j.ran) }, { h: "Status", f: (j) => statusPill(j.status) }, { h: "Orders", n: 1, f: (j) => (j.orders || []).length }, { h: "Failed", n: 1, f: (j) => j.failed || 0 }, { h: "Equity", n: 1, f: (j) => money(j.equity, 2) }], m.book.journal.slice().reverse()) : '<div class="empty">No live pass yet.</div>'}</section>`;
   // ---- what real money will run, the hard shut-offs, security (HL_EDGE 85 audit)
   api("/api/strategies").then((st) => {
     const C = (st.stacks || []).find((x) => x.name === "stack_combo"); if (!C) return;
@@ -1308,7 +1322,7 @@ const pf = (v) => (v === null || v === undefined ? DASH : !isFinite(v) ? "∞" :
 const fpx = (v) => num(v, isNum(v) && Math.abs(v) < 1 ? 5 : 2);
 const zt = (t) => when(String(t || "").endsWith("Z") ? t : t + "Z");
 function countUp(root) {
-  if (!DESK_FIRST || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  if (HIDE || !DESK_FIRST || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   root.querySelectorAll("[data-count]").forEach((el) => {
     const end = Number(el.dataset.count), t0 = performance.now();
     const step = (t) => { const k = Math.min(1, (t - t0) / 900), e = 1 - Math.pow(1 - k, 3); el.textContent = money(end * e); if (k < 1) requestAnimationFrame(step); else el.textContent = money(end); };
@@ -1342,8 +1356,8 @@ pages.desk = async (arg, local) => {
   const hero = `<section class="hud hero ${real ? "real" : ""}">
       <div class="hero-main">
         <div class="hero-tag"><span class="live-dot"></span>${real ? "LIVE · REAL MONEY" : "LIVE · TESTNET"} <span class="muted">· ${esc(A.venue || "")}${D.testnet_runner && !real ? " · " + esc(D.testnet_runner) : ""}</span></div>
-        <div class="hero-eq"><span data-count="${A.equity || 0}">${money(A.equity)}</span></div>
-        <div class="hero-sub">account equity${A.ok ? (isNum(A.spot_value) && A.spot_value > 1 ? ` · perp ${money(A.perp_value, 0)} + spot ${money(A.spot_value, 0)}` : "") : ` · <span class="down">${esc(A.error || "unreachable")}</span>`}</div>
+        <div class="hero-eq"><span data-count="${A.equity || 0}">${equity(A.equity)}</span>${hideBtn()}</div>
+        <div class="hero-sub">account equity${A.ok ? (isNum(A.spot_value) && A.spot_value > 1 && !HIDE ? ` · perp ${money(A.perp_value, 0)} + spot ${money(A.spot_value, 0)}` : "") : ` · <span class="down">${esc(A.error || "unreachable")}</span>`}</div>
         <div class="hero-period">${winSeg}<span class="small muted">${S.win === "track" ? (real ? "since the real-money account's first trade" : "the testnet account as it trades now, from " + esc(new Date(A.track_since).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))) : S.win === "all" ? `since ${esc(A.first || "the first fill")}` : "closed positions, fills, fees and funding in this period"}</span></div>
         <div class="hero-row">
           <div class="big"><span>Net realized</span><b>${signed$(W.net_realized)}</b><i>closed P&L − fees + funding</i></div>
@@ -1447,7 +1461,7 @@ pages.desk = async (arg, local) => {
       lineChart($("#desk-curve"), [...(acc.length ? [{ name: real ? "Account" : "Testnet account", points: acc, color: ACID }] : []), ...(btc.length ? [{ name: "BTC", points: btc, color: "#f7a531" }] : [])],
         { height: 240, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet." });
     } else
-    lineChart($("#desk-curve"), pts.length > 1 ? [{ name: mode === "pnl" ? "P&L" : "Account value", points: pts, color: ACID }] : [], { height: 240, area: true, fmt: (v) => money(v, Math.abs(v) < 100 ? 2 : 0), empty: "No history for this period yet." });
+    lineChart($("#desk-curve"), pts.length > 1 ? [{ name: mode === "pnl" ? "P&L" : "Account value", points: pts, color: ACID }] : [], { height: 240, area: true, fmt: (v) => (mode === "pnl" ? money(v, Math.abs(v) < 100 ? 2 : 0) : equity(v, 0)), empty: "No history for this period yet." });
     view.querySelectorAll("[data-cmode]").forEach((b) => (b.onclick = () => { S.cmode = b.dataset.cmode; pages.desk(undefined, true); }));
   }
   countUp(view);
@@ -1580,7 +1594,7 @@ pages.portfolio = async (arg, local) => {
   const accCards = acc.map((a) => `<div class="acc-card ${a.venue}">
       <div class="acc-top"><span class="pill ${a.venue === "mainnet" ? "money-live" : "money-tn"}">${a.venue === "mainnet" ? "REAL MONEY" : "TESTNET"}</span><span class="pill ${a.status === "live" || a.status === "armed" ? "ok" : "muted"}">${esc(a.status)}</span></div>
       <b class="acc-name">${esc(a.name)}</b><div class="small muted">runs ${esc(a.stack || "no stack")}${a.cap_usd ? ` · cap ${money(a.cap_usd, 0)}` : ""}${a.address_short ? ` · ${esc(a.address_short)}` : ""}</div>
-      ${a.ok ? `<div class="acc-eq">${money(a.equity)}</div><div class="acc-row"><span>Net ${esc(trackLabel(a.since).toLowerCase())}</span>${signed$(a.net)}</div><div class="acc-row"><span>Win rate</span><b>${isNum(a.win_rate) ? Math.round(a.win_rate * 100) + "% of " + a.closed : DASH}</b></div><div class="acc-row"><span>Open</span><b>${num(a.open || 0, 0)} · ${signed$(a.upnl)}</b></div>${a.history && a.history.length > 1 ? spark(a.history.filter((p) => p[1] > 1)) : ""}`
+      ${a.ok ? `<div class="acc-eq">${equity(a.equity)}</div><div class="acc-row"><span>Net ${esc(trackLabel(a.since).toLowerCase())}</span>${signed$(a.net)}</div><div class="acc-row"><span>Win rate</span><b>${isNum(a.win_rate) ? Math.round(a.win_rate * 100) + "% of " + a.closed : DASH}</b></div><div class="acc-row"><span>Open</span><b>${num(a.open || 0, 0)} · ${signed$(a.upnl)}</b></div>${a.history && a.history.length > 1 ? spark(a.history.filter((p) => p[1] > 1)) : ""}`
         : `<div class="small muted" style="margin-top:10px">${esc(a.error || (a.address_short ? "not readable yet" : "no address yet: enter it on Go live"))}</div>`}
       <div class="small faint" style="margin-top:8px">${esc(a.note || "")}</div>
       ${!a.fixed && !VIEWER ? act("portfolio", { value: "remove_account", target: a.id }, "Remove", "ghost small") : ""}</div>`).join("");
@@ -1629,7 +1643,7 @@ pages.portfolio = async (arg, local) => {
        <div><b>Accounts</b><span>Every account APEX runs or watches, with its live results. The testnet account runs <b>${esc(PF.live_stack_name || "stack_combo")}</b> now; the mainnet pilot will run the same stack once you connect and arm it. See exactly what that is on <a href="#/golive">Go live → What real money will run</a>.</span></div>
        <div><b>Builder</b><span>A what-if lab. Pick strategies and it shows how they would combine, from each one's own daily record: the money split, how they move together, the swings, and a year replayed a thousand ways. It changes nothing that is running. A plan you like can be saved and, once registered and approved, run on an account.</span></div>
        <div><b>Strategies vs the live stack</b><span>The chips are every strategy scored on paper each day. "The live stack" loads the ones running now at their real shares, so you can see how the live book behaves as a mix and try changes safely.</span></div></div></section>
-     <div class="acc-totals"><span>Real money <b>${money(vsum("mainnet"))}</b></span><span>Testnet <b>${money(vsum("testnet"))}</b></span><span class="muted small">kept apart: testnet is demo money</span></div>
+     <div class="acc-totals"><span>Real money <b>${equity(vsum("mainnet"))}</b></span><span>Testnet <b>${equity(vsum("testnet"))}</b></span><span class="muted small">kept apart: testnet is demo money</span></div>
      <div class="acc-grid">${accCards}</div>${addForm}
      <section class="hud panel pf-builder"><div class="panel-head"><h2>Portfolio builder</h2><div class="seg pf-methods">${METHODS.map(([k, l]) => `<button data-method="${k}" class="${S.method === k ? "on" : ""}">${l}</button>`).join("")}</div></div>
        <p class="small muted" style="margin:0 0 12px">${R.dates.length} days of record so far (${esc(R.dates[0] || "")} to ${esc(R.dates.at(-1) || "")}). Short records flatter some strategies and punish others, so the builder pulls correlations towards their average and returns towards zero, and the weight of a strategy's own numbers grows as its record does.</p>
