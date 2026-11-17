@@ -678,7 +678,7 @@ body.nav-mini .rail .mark .brand svg.b-word { display: none; }
 .dir.long { color: #9cff8a; background: rgba(120,255,110,.10); border-color: rgba(120,255,110,.22); }
 .dir.short { color: #ff8c8c; background: rgba(255,100,100,.10); border-color: rgba(255,100,100,.22); }
 .dir.close { background: transparent; }
-.board { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 8px; }
+div.board { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 8px; }
 .board-row { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto auto; grid-template-rows: auto 4px; gap: 4px 12px; align-items: center; text-align: left; padding: 10px 12px; min-height: 0;
   border-radius: 14px; border: 1px solid rgba(255,255,255,.07); background: rgba(255,255,255,.025); color: var(--text); cursor: pointer; transition: border-color .15s, background .15s, transform .15s; }
 .board-row:hover { border-color: rgba(214,251,62,.35); background: rgba(214,251,62,.05); transform: translateY(-1px); }
@@ -708,7 +708,7 @@ body.nav-mini .rail .mark .brand svg.b-word { display: none; }
   .hero-ring { grid-row: 2; }
   .hero-row { grid-template-columns: 1fr 1fr; }
   .hero-side { grid-template-columns: 1fr 1fr; }
-  .board { grid-template-columns: minmax(0, 1fr); }
+  div.board { grid-template-columns: minmax(0, 1fr); }
   .feed-row { grid-template-columns: 1fr auto; grid-template-areas: "c p" "d q" "t t"; gap: 2px 10px; }
   .feed-row .fc { grid-area: c; } .feed-row .dir { grid-area: d; justify-self: start; } .feed-row .fq { grid-area: q; } .feed-row .fp { grid-area: p; } .feed-row .ft { grid-area: t; }
   .strat-grid { grid-template-columns: 1fr 1fr; }
@@ -841,7 +841,7 @@ a.button:hover { border-color: var(--acid); color: var(--acid); }
 /* portfolio v2 */
 .pf-explain { margin-bottom: 14px; }
 .pf-ex-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.pf-ex-grid b { display: block; font-size: 14px; margin-bottom: 4px; }
+.pf-ex-grid > div > b { display: block; font-size: 14px; margin-bottom: 4px; }
 .pf-ex-grid span { font-size: 12.5px; color: #c9d0c1; line-height: 1.5; }
 .pf-methods button { font-size: 12px; }
 .on-outline { border-color: var(--acid) !important; color: var(--acid) !important; }
@@ -995,3 +995,10 @@ a.button:hover { border-color: var(--acid); color: var(--acid); }
 .dk-skel span:first-child { height: 300px; } @keyframes skel { to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) { .dk-skel span { animation: none; } }
 #dk-liq .risk-row b { white-space: normal; font-size: 15px; }
+.attn-why { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; font-weight: 400; } .attn-why b { font-weight: 600; }
+.dk-main { grid-template-columns: max-content minmax(0, 1fr) auto; }
+.dk-hero .hero-eq { font-size: clamp(34px, 3.5vw, 56px); white-space: nowrap; }
+.dk-pnl { font-size: clamp(26px, 2.6vw, 40px); }
+@media (max-width: 1560px) and (min-width: 1241px) { .dk-main { gap: 18px 26px; } .dk-dials { grid-template-columns: repeat(3, 106px); gap: 8px; } .dial svg { width: 84px; height: 49px; } .dial b { font-size: 16px; margin-top: -22px; } .dial i { white-space: normal; } }
+@media (max-width: 1240px) { .dk-main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+@media (max-width: 860px) { .dk-main { grid-template-columns: minmax(0, 1fr); } .dk-hero .hero-eq { font-size: clamp(34px, 10vw, 44px); } .dk-pnl { font-size: clamp(28px, 8vw, 36px); } }

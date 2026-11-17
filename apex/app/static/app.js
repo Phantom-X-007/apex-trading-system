@@ -154,6 +154,15 @@ const ATTENTION = [
 const PAGE_NAMES = { testnet: "Testnet account", services: "Services", runners: "Runners", forward: "Forward tests", papers: "Paper scoring", logs: "Logs", statarb: "Stat arb" };
 function explain(msg) { for (const [rx, means, link] of ATTENTION) if (rx.test(msg)) return { means, link }; return { means: "The status check flagged this line. Forward tests shows the full check it comes from.", link: "forward" }; }
 let GROWTH_LOST = null;
+// "… had 9 failed orders (CHIP: reason, 1 cycle in a row; FIL: reason, …)" reads as a wall: say each reason once, with its markets
+function tidyHealth(b) {
+  const m = /^(.*?had \d+ failed orders?) \((.+)\)$/.exec(b);
+  if (!m) return esc(b);
+  const groups = {};
+  m[2].split("; ").forEach((part) => { const k = /^([^:]+): (.*?)(?:, (\d+) cycles? in a row)?$/.exec(part); if (!k) { (groups[part] = groups[part] || []); return; }
+    (groups[k[2]] = groups[k[2]] || []).push(k[1] + (k[3] && +k[3] > 1 ? ` (${k[3]} passes running)` : "")); });
+  return `${esc(m[1])}.<ul class="attn-why">${Object.entries(groups).map(([why, coins]) => `<li><b>${esc(coins.join(", ") || "")}</b>${coins.length ? ": " : ""}${esc(why)}</li>`).join("")}</ul>`;
+}
 async function attentionList(bad) {
   if (!bad.length) return "";
   if (bad.some((b) => /growth mode/i.test(b)) && GROWTH_LOST === null) { try { GROWTH_LOST = (await api("/api/attention")).growth_lost; } catch (_) { GROWTH_LOST = []; } }
@@ -163,7 +172,7 @@ async function attentionList(bad) {
     if (e.link === "growth") {
       action = (GROWTH_LOST || []).map((g) => g.used_by_books ? `<span class="pill warn" title="${esc(g.why)}">${esc(g.market)} is traded: keep</span>` : act("alert.ack_growth", { target: g.market }, `Clear ${esc(g.market)}`, "ghost small", `title="${esc(g.why)}"`)).join(" ");
     }
-    return `<div class="attn-item"><div class="msg">${esc(b)}</div><div class="act">${action}</div><div class="means">${esc(e.means)}${e.link === "growth" && GROWTH_LOST ? " " + GROWTH_LOST.map((g) => `${esc(g.market)}: ${esc(g.why)}.`).join(" ") : ""}</div></div>`;
+    return `<div class="attn-item"><div class="msg">${tidyHealth(b)}</div><div class="act">${action}</div><div class="means">${esc(e.means)}${e.link === "growth" && GROWTH_LOST ? " " + GROWTH_LOST.map((g) => `${esc(g.market)}: ${esc(g.why)}.`).join(" ") : ""}</div></div>`;
   }).join("")}</div>`;
 }
 
@@ -717,9 +726,9 @@ pages.testnet = async () => {
     ${t.runner ? `<div class="control-row"><div class="what"><b>Halt / flatten this account</b><span>Per-account flags in ${esc(sub)}.</span></div><a href="#/runner/${encodeURIComponent(t.runner + "/testnet")}">Open the account</a></div>` : ""}`;
   const refusedNote = t.refused ? `<section class="panel" style="border-color:rgba(227,115,95,.6);margin-bottom:16px"><h2 class="down">The testnet copy is holding after a refusal</h2><pre class="block">${esc(t.refused)}</pre><div class="actions" style="margin-top:10px">${act("testnet.clear_refused", { target: t.runner }, "Clear refusal", "danger")}</div></section>` : "";
   const figs = [
-    ["Account equity", money(s.equity), `${smoney(s.day_pnl)} today`],
+    ["Account equity", `<span id="tn-eq">${money(s.equity)}</span>`, `<span id="tn-day">reading the exchange…</span>`],
     ["Drawdown", upct(s.drawdown, 2), `peak ${money(s.peak)}`],
-    ["Margin use", upct(s.margin_use, 1), `cap 80% for new exposure`],
+    ["Stack margin model", upct(s.margin_use, 1), `every leg, simulated ones included · cap 80%`],
     ["Return vs paper", pct(gap.testnet_return), `paper modelled ${pct(gap.paper_return_modelled)} · gap ${pct(gap.gap_to_paper)}`],
     ["Fills (last 150)", `${(t.fill_stats || {}).ok ?? "–"}<span class="small muted"> ok</span>`, `${(t.fill_stats || {}).failed ?? 0} failed · avg slip ${num((t.fill_stats || {}).avg_slip_bp, 2)} bp`],
     ["Copy status", statusPill(st.status), `${esc(st.cycle || "")} ${when(st.ran)}`],
@@ -730,7 +739,7 @@ pages.testnet = async () => {
     `<div class="figures">${figs.map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v">${x[1]}</div><div class="s">${x[2]}</div></div>`).join("")}</div>
     <div class="grid g-main">
       <div class="stack">
-        <section class="panel"><div class="panel-head"><h2>Account equity</h2><span class="hint">real legs plus the paper shadow legs</span></div><div id="tn-chart"></div></section>
+        <section class="panel"><div class="panel-head"><h2>Account equity</h2><span class="hint" id="tn-chart-hint">from Hyperliquid</span></div><div id="tn-chart"></div></section>
         <section class="panel" id="tn-live-panel" hidden></section>
       </div>
       <section class="panel"><h3>Controls</h3>${ctrl}</section>
@@ -746,7 +755,11 @@ pages.testnet = async () => {
       <div class="tabs" id="tn-tabs">${[["fills", "Fills"], ["skipped", "Skipped orders"], ["handover", "Copies and handovers"], ["keepalive", "Keepalive log"], ["loop", "Loop log"], ["profit", "Profitability report"]].map(([k, x]) => `<button data-tab="${k}" class="${UI.testnetTab === k ? "on" : ""}">${x}</button>`).join("")}</div>
       <div id="tn-body"></div></section>`;
   api("/api/desk").then((dk) => {                                   // the account's own value history from Hyperliquid, not the copy's journal
-    const H = ((dk.live || {}).history || {}), v = ((H.perpWeek || {}).value || []).filter((p) => p[1] > 1);
+    const L = dk.live || {}, W = (L.windows || {}).track || {}, v = (((L.curves || {}).track || {}).value || []);
+    const de = $("#tn-day"), ee = $("#tn-eq"), ch = $("#tn-chart-hint");
+    if (ee && isNum(L.equity)) ee.innerHTML = money(L.equity);
+    if (de) de.innerHTML = isNum(W.total_pnl) ? `${signed$(W.total_pnl)} ${esc(trackLabel(L.track_since).replace(/^S/, "s"))}` : "";
+    if (ch) ch.textContent = `${trackLabel(L.track_since).replace(/^S/, "s")} · read from Hyperliquid each minute`;
     lineChart($("#tn-chart"), v.length > 1 ? [{ name: "Account value (Hyperliquid)", points: v, color: ACID }] : [{ name: "testnet", points: s.curve || [], color: ACID }],
       { height: 240, area: true, fmt: (x) => usd0(x) });
   }).catch(() => lineChart($("#tn-chart"), [{ name: "testnet", points: s.curve || [], color: ACID }], { height: 240, area: true, base: s.start_equity, fmt: (v) => usd0(v) }));
@@ -1423,7 +1436,7 @@ pages.desk = async (arg, local) => {
   const stale = !real && isNum(E.age_s) && E.age_s > 2.2 * 3600;
   const banner = paused ? `<div class="dk-alert bad"><b>Trading is paused on the account.</b> ${esc(String(E.reason || "").replace(/^TESTNET NOT STARTED, paper only: /, "").slice(0, 220))} Open positions are held and the 5-minute stop check keeps running.</div>`
     : stale ? `<div class="dk-alert warn"><b>The trading loop last ran ${ago(E.age_s)}.</b> It should run every hour: check Services.</div>` : "";
-  const tapeItems = [...opens].sort((a, b) => (b.value || 0) - (a.value || 0)).map((p) => `<span class="tk"><b>${esc(p.coin)}</b><i class="${p.side}">${p.side === "long" ? "L" : "S"}</i>${money(p.value, 0)}<em class="${(p.upnl || 0) >= 0 ? "up" : "down"}">${(p.upnl || 0) >= 0 ? "+" : "−"}$${Math.abs(p.upnl || 0).toFixed(2)}</em></span>`).join("");
+  const tapeItems = opens.filter((p) => (p.value || 0) >= 50).sort((a, b) => (b.value || 0) - (a.value || 0)).map((p) => `<span class="tk"><b>${esc(p.coin)}</b><i class="${p.side}">${p.side === "long" ? "L" : "S"}</i>${money(p.value, 0)}<em class="${(p.upnl || 0) >= 0 ? "up" : "down"}">${(p.upnl || 0) >= 0 ? "+" : "−"}$${Math.abs(p.upnl || 0).toFixed(2)}</em></span>`).join("");
   const tape = opens.length > 6 ? `<div class="tape" aria-hidden="true"><div class="tape-run" style="animation-delay:-${((Date.now() / 1000) % 120).toFixed(1)}s">${tapeItems}${tapeItems}</div></div>` : "";
   const pnlLabel = S.win === "track" ? `P&L ${WIN_LABEL.track.replace(/^S/, "s")}` : S.win === "all" ? "P&L, all time" : `P&L, last ${WIN_LABEL[S.win].toLowerCase()}`;
   const hero = `${banner}${tape}<section class="hud dk-hero ${real ? "real" : ""}">
@@ -1719,7 +1732,7 @@ pages.portfolio = async (arg, local) => {
   const accCards = acc.map((a) => `<div class="acc-card ${a.venue}">
       <div class="acc-top"><span class="pill ${a.venue === "mainnet" ? "money-live" : "money-tn"}">${a.venue === "mainnet" ? "REAL MONEY" : "TESTNET"}</span><span class="pill ${a.status === "live" || a.status === "armed" ? "ok" : "muted"}">${esc(a.status)}</span></div>
       <b class="acc-name">${esc(a.name)}</b><div class="small muted">runs ${esc(a.stack || "no stack")}${a.cap_usd ? ` · cap ${money(a.cap_usd, 0)}` : ""}${a.address_short ? ` · ${esc(a.address_short)}` : ""}</div>
-      ${a.ok ? `<div class="acc-eq">${equity(a.equity)}</div><div class="acc-row"><span>Net ${esc(trackLabel(a.since).toLowerCase())}</span>${signed$(a.net)}</div><div class="acc-row"><span>Win rate</span><b>${isNum(a.win_rate) ? Math.round(a.win_rate * 100) + "% of " + a.closed : DASH}</b></div><div class="acc-row"><span>Open</span><b>${num(a.open || 0, 0)} · ${signed$(a.upnl)}</b></div>${a.history && a.history.length > 1 ? spark(a.history.filter((p) => p[1] > 1)) : ""}`
+      ${a.ok ? `<div class="acc-eq">${equity(a.equity)}</div><div class="acc-row"><span>P&L ${esc(trackLabel(a.since).replace(/^S/, "s"))}</span>${signed$(a.net)}</div><div class="acc-row"><span>Win rate</span><b>${isNum(a.win_rate) ? Math.round(a.win_rate * 100) + "% of " + a.closed : DASH}</b></div><div class="acc-row"><span>Open</span><b>${num(a.open || 0, 0)} · ${signed$(a.upnl)}</b></div>${a.history && a.history.length > 1 ? spark(a.history.filter((p) => p[1] > 1)) : ""}`
         : `<div class="small muted" style="margin-top:10px">${esc(a.error || (a.address_short ? "not readable yet" : "no address yet: enter it on Go live"))}</div>`}
       <div class="small faint" style="margin-top:8px">${esc(a.note || "")}</div>
       ${!a.fixed && !VIEWER ? act("portfolio", { value: "remove_account", target: a.id }, "Remove", "ghost small") : ""}</div>`).join("");
