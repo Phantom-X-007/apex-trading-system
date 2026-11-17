@@ -306,14 +306,14 @@ class StackTestnetVenue(Venue):
         market's top leverage, so at gear its own margin is thin (ZRO at 10x was liquidated on a 5 % move, 2026-11-15 02:20). Then the side
         of the real legs that is larger is cut to the size of the other, so the account is not left net long or short when the legs that would
         offset it sit on the paper shadow (no testnet market, no testnet book, the HYPE hedge). Shadow legs and the hedge are untouched.
-        Ungeared, the targets are returned as they are."""
-        if self.gear == 1.0:
-            return targets
+        Ungeared, only the first step applies."""
         from . import stack_exec as se
         stuck = self.no_book()                                     # held for real, but its orders cannot fill: closed, then the shadow takes it
         perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and (c in self.iso_only or c in stuck or se.isolated(c, modes)) else w)
                  for c, w in targets["binance_sleeve_perps"].items()}
         targets = {**targets, "binance_sleeve_perps": perps}
+        if self.gear == 1.0:                                       # ungeared: isolated-only markets still go to the shadow (ZRO, ASTER and ZK
+            return targets                                         # shorts sat 5-14 % from liquidation at 1x, 2026-11-17), no side balancing
         real = {c: float(w) for c, w in perps.items() if w and c != hx.HEDGE_COIN and self.real_coin(c)}
         long_, short = sum(w for w in real.values() if w > 0), -sum(w for w in real.values() if w < 0)
         if long_ <= 0 or short <= 0 or abs(long_ - short) <= 1e-12:
@@ -653,8 +653,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     listed = testnet_markets(post)
     shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
     venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post, gear=gear())
-    if venue.gear != 1.0:
-        venue.iso_only = testnet_isolated(post)
+    venue.iso_only = testnet_isolated(post)                        # at every gear: the venue opens these at their top leverage
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
     perp_eq, held = venue.real_account()
