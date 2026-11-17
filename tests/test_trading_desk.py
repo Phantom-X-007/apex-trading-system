@@ -135,3 +135,17 @@ def test_a_unified_account_is_its_spot_dollars_not_perp_plus_spot():
         return info_for(FILLS, state=st, mode="unifiedAccount")(body)
     out = T.live_account(address="0x" + "7" * 40, info=info)
     assert out["equity"] == pytest.approx(1063.13)
+
+
+def test_a_second_read_fetches_only_from_an_hour_before_the_newest_record():
+    rows = [{"time": t, "hash": f"h{t}"} for t in (1_000, 2_000, 10_000_000)]
+    asked = []
+    def info(body):
+        asked.append(body["startTime"])
+        return [r for r in rows if r["time"] >= body["startTime"]]
+    key = lambda r: (r["hash"], r["time"])
+    T._KEPT.clear()
+    assert len(T._paged(info, "userFunding", "0xa", 500, key, keep=True)) == 3 and asked == [0]
+    rows.append({"time": 10_500_000, "hash": "new"})
+    out = T._paged(info, "userFunding", "0xa", 500, key, keep=True)
+    assert len(out) == 4 and asked[-1] == 10_000_000 - T._OVERLAP_MS     # not from the start again, and no duplicates

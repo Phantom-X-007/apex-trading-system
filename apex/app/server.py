@@ -98,6 +98,7 @@ def routes():
         "/api/research": lambda q: D.research(),
         "/api/strategies": lambda q: D.strategies(),
         "/api/desk": lambda q: T.desk(),
+        "/api/desk/timings": lambda q: dict(T.TIMINGS),
         "/api/portfolio": lambda q: PF.page(),
         "/api/mainnet": lambda q: D.mainnet(),
         "/api/services": lambda q: D.services(),
@@ -211,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
                    "icons": [{"src": "/static/icons/apex-four-vane-192.png", "sizes": "192x192", "type": "image/png"},
                              {"src": "/static/icons/apex-four-vane-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]}
             return self._send(200, json.dumps(man).encode("utf-8"), "application/manifest+json")
+        if url.path == "/sw.js":                             # the app-shell cache (static/sw.js); served from the root so it covers every page
+            return self._send(200, (STATIC / "sw.js").read_bytes(), "text/javascript; charset=utf-8", {"Service-Worker-Allowed": "/"}, cache="no-cache")
         if url.path.startswith("/static/"):
             name = url.path[len("/static/"):]
             p = (STATIC / name).resolve()
@@ -366,6 +369,16 @@ def main(argv=None) -> int:
     srv = App(("127.0.0.1", a.port), tok)
     if not a.no_health:
         D.HEALTH.start()
+        def warm():                                      # keep the busiest pages built, so a phone never waits on the exchange
+            import time as _t
+            while True:
+                for fn in (T.desk, D.overview, D.strategies, PF.page):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                _t.sleep(15)
+        threading.Thread(target=warm, daemon=True, name="warm").start()
     C.audit({"action": "app.start", "ok": True, "port": a.port, "pid": os.getpid()})
     print(f"APEX Control Center on http://127.0.0.1:{a.port}  (Ctrl+C to stop)", flush=True)
     if a.open:

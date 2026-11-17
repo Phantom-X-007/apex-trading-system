@@ -542,8 +542,24 @@ def live_testnet_account(post=None) -> dict:
                         "liq": fnum(p.get("liquidationPx")), "margin": fnum(p.get("marginUsed")),
                         "funding_since_open": fnum(((p.get("cumFunding") or {}).get("sinceOpen")))})
         pos.sort(key=lambda r: -abs(r["value"] or 0))
-        return {"ok": True, "at": iso_now(), "account_value": fnum(ms.get("accountValue")), "margin_used": fnum(ms.get("totalMarginUsed")),
-                "ntl": fnum(ms.get("totalNtlPos")), "withdrawable": fnum(d.get("withdrawable")), "positions": pos,
+        value, free, mode = fnum(ms.get("accountValue")), fnum(d.get("withdrawable")), "default"
+        try:                                            # unified account: the dollars are in the spot wallet (stack_testnet.account_value)
+            def ask(b):
+                rq = urllib.request.Request("https://api.hyperliquid-testnet.xyz/info", data=json.dumps(b).encode(), headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(rq, timeout=10) as r:
+                    return json.loads(r.read())
+            mode = str(ask({"type": "userAbstraction", "user": addr})).strip('"')
+            if mode == "unifiedAccount":
+                usd = [b for b in (ask({"type": "spotClearinghouseState", "user": addr}) or {}).get("balances") or [] if b.get("coin") in ("USDC", "USDT", "USDH")]
+                total, hold = sum(fnum(b.get("total")) or 0 for b in usd), sum(fnum(b.get("hold")) or 0 for b in usd)
+                if total >= (value or 0):
+                    value, free = total, total - hold
+        except Exception:
+            pass
+        used = fnum(ms.get("totalMarginUsed"))
+        return {"ok": True, "at": iso_now(), "account_value": value, "margin_used": used, "mode": mode,
+                "ntl": fnum(ms.get("totalNtlPos")), "withdrawable": free, "positions": pos,
+                "margin_share": (used / value) if value and used is not None else None,
                 "upnl": sum(p["upnl"] or 0 for p in pos)}
     with _LIVE_LOCK:
         return CACHE.get("live_testnet", 15, fetch)

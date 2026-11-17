@@ -601,3 +601,4 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - apex/app/guide.py: plain explanations for every non-retired strategy and stack, shown as "How it works" on Strategies and Go live, plus "How APEX works".
 - Phones: static files gzipped and cached immutable by ?v=mtime, dark first paint, data.Cache serves a recent stale value while refreshing in the background (STALE_MAX 600 s).
 
+- 2026-11-17 (later): desk counts trades and P&L from 2026-11-17T04:52Z (state/app/desk.json, owner's reset after the top-up). Desk speed: fills and funding are read incrementally (trading._KEPT, last hour re-read), a warm thread keeps desk/overview/strategies/portfolio built, static/sw.js keeps the app shell on phones (https only). Unified account: perp value history is rebuilt from today's balance and the perp P&L; Testnet page shows Available and Margin in use from the spot dollars. /api/desk/timings shows what each part of the desk build costs.

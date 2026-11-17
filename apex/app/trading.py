@@ -144,8 +144,32 @@ def _info(body: dict, testnet: bool = True, timeout: float = 12):
         return json.loads(r.read())
 
 
-def _paged(info, kind: str, addr: str, page: int, key) -> List[dict]:
-    """Every record since the account began, a page at a time (fills come 2,000 to a page, funding 500)."""
+_KEPT: Dict[tuple, dict] = {}          # (kind, address) -> {"rows": [...], "seen": set of keys}: what was already read
+_OVERLAP_MS = 3_600_000               # re-read the last hour each time, so a record that arrived late is still picked up
+
+
+def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False) -> List[dict]:
+    """Every record since the account began, a page at a time (fills come 2,000 to a page, funding 500).
+    keep: remember what was read and fetch only from an hour before the newest record next time. The full history took over a
+    minute to page through on the testnet account (thousands of hourly funding payments), so every refresh made the desk wait."""
+    kept = _KEPT.get((kind, addr)) if keep else None
+    if kept and kept["rows"]:
+        start = max(0, max(int(r.get("time") or 0) for r in kept["rows"]) - _OVERLAP_MS)
+        out, seen = list(kept["rows"]), set(kept["seen"])
+        for _ in range(40):
+            batch = info({"type": kind, "user": addr, "startTime": start}) or []
+            fresh = [b for b in batch if key(b) not in seen]
+            for b in fresh:
+                seen.add(key(b))
+            out += fresh
+            if len(batch) < page or not batch:
+                break
+            nxt = max(int(b.get("time") or 0) for b in batch)
+            if nxt <= start:
+                break
+            start = nxt
+        _KEPT[(kind, addr)] = {"rows": out, "seen": seen}
+        return out
     out, seen, start = [], set(), 0
     for _ in range(40):
         batch = info({"type": kind, "user": addr, "startTime": start}) or []
@@ -156,6 +180,8 @@ def _paged(info, kind: str, addr: str, page: int, key) -> List[dict]:
         if len(batch) < page or not fresh:
             break
         start = max(int(b.get("time") or 0) for b in batch)
+    if keep:
+        _KEPT[(kind, addr)] = {"rows": out, "seen": seen}
     return out
 
 
@@ -272,18 +298,27 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
     venue = "Hyperliquid testnet" if testnet else "Hyperliquid mainnet"
     if not addr:
         return {"ok": False, "book": name, "venue": venue, "error": "no account address yet"}
-    info = info or (lambda body: _info(body, testnet))
+    keep = info is None                                   # the real exchange: remember what was read; a stand-in in tests: read it all
+    if info is None:
+        def info(body, _testnet=testnet):                 # each request's time, for /api/desk/timings
+            import time as _t
+            a = _t.time()
+            try:
+                return _info(body, _testnet)
+            finally:
+                k = f"req.{'tn' if _testnet else 'mn'}.{body.get('type')}"
+                TIMINGS[k] = round(TIMINGS.get(k, 0) + _t.time() - a, 2)
 
     def build():
         try:
-            fills = _paged(info, "userFillsByTime", addr, 2000, lambda f: (f.get("tid"), f.get("hash"), f.get("oid"), f.get("time")))
+            fills = _paged(info, "userFillsByTime", addr, 2000, lambda f: (f.get("tid"), f.get("hash"), f.get("oid"), f.get("time")), keep=keep)
         except Exception:
             try:
                 fills = info({"type": "userFills", "user": addr}) or []
             except Exception as e:
                 return {"ok": False, "book": name, "venue": venue, "error": f"{type(e).__name__}: {str(e)[:160]}", "at": D.iso_now()}
         try:
-            funding = _paged(info, "userFunding", addr, 500, lambda f: (f.get("hash"), f.get("time"), (f.get("delta") or {}).get("coin")))
+            funding = _paged(info, "userFunding", addr, 500, lambda f: (f.get("hash"), f.get("time"), (f.get("delta") or {}).get("coin")), keep=keep)
         except Exception:
             funding = []
         try:
@@ -302,6 +337,14 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                                    "value": [[int(t), _f(v)] for t, v in (h.get("accountValueHistory") or [])]}
             if not history:
                 history_note = f"portfolio returned {type(raw).__name__} {str(raw)[:120]}"
+            elif st.get("mode") == "unifiedAccount" and st.get("equity"):
+                # unified: the perp history's account value is only the perp part of the dollars, and the full history counts faucet
+                # tokens. Trading is all on perps, so the perp P&L is right: value then = value now - P&L made since then.
+                for period, h in history.items():
+                    if period.startswith("perp") and h["pnl"]:
+                        last = h["pnl"][-1][1]
+                        h["value"] = [[t, st["equity"] - (last - v)] for t, v in h["pnl"]]
+                history_note = "unified account: value rebuilt from today's balance and the perp P&L"
         except Exception as e:
             history_note = f"{type(e).__name__}: {str(e)[:160]}"
         transfers = []                                      # deposits, withdrawals and moves between the account's perp and spot sides
@@ -514,7 +557,16 @@ def strategy_days() -> List[dict]:
 
 
 # ------------------------------------------------------------------------------------------------ the page
+TIMINGS: Dict[str, float] = {}       # seconds each part of the last desk build took; /api/desk returns them
+
+
 def desk() -> dict:
+    import time as _t
+    t0 = _t.time()
+    def lap(k):
+        nonlocal t0
+        TIMINGS[k] = round(_t.time() - t0, 2)
+        t0 = _t.time()
     books = []
     for name in D.RUNNER_ORDER:
         if (D.runner_dir(name) / "journal.jsonl").exists():
@@ -522,7 +574,9 @@ def desk() -> dict:
                 books.append(paper_book(name))
             except Exception as e:
                 books.append({"book": name, "error": f"{type(e).__name__}: {e}", "open": [], "closed": [], "trades": [], "stats": stats([])})
+    lap("paper_books")
     live = live_account()
+    lap("testnet_account")
     mn_addr = mainnet_address()
     main = live_account(mn_addr, testnet=False) if mn_addr else {"ok": False, "book": "mainnet account", "venue": "Hyperliquid mainnet",
                                                                  "error": "not connected yet: enter the account address on Go live"}
@@ -532,6 +586,7 @@ def desk() -> dict:
     except Exception:
         armed = False
     active = "mainnet" if (armed and main.get("ok")) else "testnet"
+    lap("mainnet_account")
     A = main if active == "mainnet" else live
     risk = risk_view(A, None, active)
     every = [c for b in books for c in b["closed"]]
@@ -548,13 +603,20 @@ def desk() -> dict:
         curves["testnet account"] = tsum.get("curve") or []
     except Exception:
         pass
+    lap("curves")
+    bench = benchmark(A.get("track_since"))
+    lap("benchmark")
+    slip = testnet_slippage(live.get("track_since")) if active == "testnet" else None
+    lap("slippage")
+    sdays = strategy_days()
+    lap("strategy_days")
     return {
         "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed,
-        "risk": risk, "benchmark": benchmark(A.get("track_since")), "slippage": testnet_slippage(live.get("track_since")) if active == "testnet" else None,
+        "risk": risk, "benchmark": bench, "slippage": slip, "timings": dict(TIMINGS),
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],
                   "stats": stats(every), "upnl": sum(b.get("upnl") or 0 for b in books)},
         "closed": sorted(every, key=lambda c: c.get("closed") or "")[-800:][::-1],          # paper books; each live account carries its own
         "open": sorted([p for b in books for p in b["open"]], key=lambda p: -(p["value"] or 0))[:400],
         "trades": sorted([t for b in books for t in b["trades"]], key=lambda t: t["t"] or "")[-120:][::-1],
-        "strategies": strategy_days(), "curves": curves,
+        "strategies": sdays, "curves": curves,
     }

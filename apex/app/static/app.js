@@ -792,7 +792,7 @@ async function liveAccount() {
     const a = await api("/api/testnet/live");
     if (!a.ok) { p.innerHTML = `<h2>From the exchange</h2><div class="down">${esc(a.error)}</div>`; return; }
     p.innerHTML = `<div class="panel-head"><h2>From the exchange</h2><span class="hint">public clearinghouse read ${when(a.at)}, no key used</span></div>
-      <div class="figures">${[["Account value", money(a.account_value)], ["Unrealised P&L", smoney(a.upnl)], ["Margin used", money(a.margin_used)], ["Open notional", money(a.ntl, 0)], ["Withdrawable", money(a.withdrawable)]].map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v" style="font-size:20px">${x[1]}</div></div>`).join("")}</div>` +
+      <div class="figures">${[["Account value", money(a.account_value)], ["Unrealised P&L", smoney(a.upnl)], ["Margin used", money(a.margin_used)], ["Open notional", money(a.ntl, 0)], ["Available", money(a.withdrawable)], ["Margin in use", isNum(a.margin_share) ? (a.margin_share * 100).toFixed(1) + "%" : DASH]].map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v" style="font-size:20px">${x[1]}</div></div>`).join("")}</div>` +
       table([{ h: "Market", f: (x) => `<b>${esc(x.coin)}</b>`, sort: (x) => x.coin }, { h: "Size", n: 1, f: (x) => `<span class="${x.qty > 0 ? "up" : "down"}">${qty(x.qty)}</span>` }, { h: "Entry", n: 1, f: (x) => px(x.entry) }, { h: "Value", n: 1, f: (x) => money(x.value, 0), sort: S("value") }, { h: "Unrealised", n: 1, f: (x) => smoney(x.upnl), sort: S("upnl") }, { h: "Leverage", n: 1, f: (x) => `${esc(x.lev ?? "")}× ${esc(x.lev_type || "")}` }, { h: "Liquidation", n: 1, f: (x) => px(x.liq) }, { h: "Funding", n: 1, f: (x) => smoney(isNum(x.funding_since_open) ? -x.funding_since_open : null) }], a.positions, { scroll: true });
   } catch (e) { p.innerHTML = `<h2>From the exchange</h2><div class="down">${esc(e.message)}</div>`; }
 }
@@ -1421,7 +1421,7 @@ pages.desk = async (arg, local) => {
     body = `<section class="hud panel"><div class="panel-head"><h2>Distance to the stops</h2><span class="hint">${esc(R.limits_note || "")}</span></div>
         <div class="meters">${meter(R.drawdown, R.max_dd, "Drawdown from peak", `the stop closes everything at ${isNum(R.max_dd) ? (R.max_dd * 100).toFixed(0) : "10"}%`)}${meter(isNum(R.day) ? Math.max(0, -R.day) : null, R.max_day, "Today's loss", `the stop closes everything at a ${isNum(R.max_day) ? (R.max_day * 100).toFixed(0) : "3"}% day${isNum(R.day) && R.day > 0 ? " · today is up " + (R.day * 100).toFixed(2) + "%" : ""}`)}</div></section>
       <section class="hud panel"><div class="panel-head"><h2>Exposure</h2><span class="hint">${num(R.positions || 0, 0)} perp positions</span></div>
-        <div class="hero-row risk-row"><div><span>Leverage</span><b class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</b><i>gross ÷ equity · ${!real && R.gear ? `the testnet copy runs at ${num(R.gear, 0)}x the paper book so its orders clear the $10 minimum; real money is capped at 2x` : "the cap is 2x"}</i></div><div><span>Gross</span><b>${money(R.gross, 0)}</b></div><div><span>Net</span><b>${signed$(R.net, 0)}</b><i>long ${money(R.longs, 0)} · short ${money(R.shorts, 0)}</i></div><div><span>Margin used</span><b>${money(R.margin_used, 0)}</b></div></div>
+        <div class="hero-row risk-row"><div><span>Leverage</span><b class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</b><i>gross ÷ equity · ${!real && R.gear ? `the testnet copy runs at ${num(R.gear, 0)}x the stack's size (your setting); real money is capped at 2x` : "the cap is 2x"}</i></div><div><span>Gross</span><b>${money(R.gross, 0)}</b></div><div><span>Net</span><b>${signed$(R.net, 0)}</b><i>long ${money(R.longs, 0)} · short ${money(R.shorts, 0)}</i></div><div><span>Margin used</span><b>${money(R.margin_used, 0)}</b><i>${isNum(R.margin_used) && R.equity ? `${(R.margin_used / R.equity * 100).toFixed(1)}% of equity · ${money(R.equity - R.margin_used, 0)} free` : ""}</i></div></div>
         <h3 style="margin:16px 0 8px">Largest positions</h3><div class="conc">${(R.top || []).map((p) => `<div class="conc-row"><b>${esc(p.coin)}</b> <span class="dir open ${p.side}">${p.side}</span><span class="conc-bar"><span class="${p.side}" style="width:${((p.share || 0) * 100).toFixed(1)}%"></span></span><span class="conc-v">${money(p.value, 0)} <i>${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</i></span></div>`).join("") || '<div class="empty">No open positions.</div>'}</div>
         <p class="small muted" style="margin:8px 0 0">The real-money cap is 25% of equity in one coin.</p></section>
       <section class="hud panel"><div class="panel-head"><h2>Nearest liquidation</h2><span class="hint">how far the price must move against a position before the exchange closes it</span></div>
@@ -1783,3 +1783,8 @@ $("#strip-state").addEventListener("keydown", (e) => { if (e.key === "Enter" || 
 navSync();
 clock();
 refreshStrip().then(render);
+
+// app-shell cache: the page opens at once from the copy kept on this device (static/sw.js). Not on the PC itself, which is local.
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {}));
+}

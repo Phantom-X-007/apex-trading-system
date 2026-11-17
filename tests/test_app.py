@@ -252,6 +252,16 @@ def test_static_files_cannot_escape_their_folder(server):
     assert _req(server, "/static/app.js")[0] == 200
 
 
+def test_phones_get_small_cached_files_and_the_shell_worker(server):
+    """Phones were slow: 280 KB uncompressed on every visit. Versioned files are gzipped and kept; the shell worker is served from the root."""
+    code, body, h = _req(server, "/static/app.js?v=1", headers={"Accept-Encoding": "gzip"})
+    assert code == 200 and h["Content-Encoding"] == "gzip" and "immutable" in h["Cache-Control"]
+    import gzip
+    assert b"pages" in gzip.decompress(body)
+    code, body, h = _req(server, "/sw.js")
+    assert code == 200 and h["Service-Worker-Allowed"] == "/" and h["Cache-Control"] == "no-cache" and b"apex-shell" in body
+
+
 def test_a_fee_watch_market_is_cleared_only_when_no_book_trades_it(root, monkeypatch):
     g = root / "state" / "fund" / "hl_shadow" / "growth_seen.json"
     g.parent.mkdir(parents=True, exist_ok=True)
