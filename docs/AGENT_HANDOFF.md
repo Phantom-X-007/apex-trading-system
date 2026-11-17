@@ -638,3 +638,16 @@ Next, in order:
 5. Known and left: the MORPHO short cannot be closed until its testnet book is quoted; a profit-lock rule is untested (register and score on paper if wanted); feat/agent-desk is not merged to main.
 Read first: AGENTS.md, CLAUDE.md, this file's 2026-11-17 entries, docs/ARCHITECTURE_REVIEW.md, docs/HL_EDGE.md section 78 and its amendments.
 
+## 2026-11-17 Claude (Fable 5.2), new session after the handover: takeover, research, FOUNDRY build in progress
+
+Verified at takeover (11:02 to 11:15 UTC): app up, four loops running, hourly tick clean at 10:07; testnet equity $202,160.40 (P&L since the 09:42 reset -$155.81); gear 2 then 1 at 11:30:14 (gear_target.txt gone, FORCE set for the 12:20 pass); mainnet not armed, no address, cap $5,000, dry run 70 orders at 1.86x; `tests_all` through the app: 1,999 passed in 329 s. Scorers and allocator ran (13 sleeves, three shares raised by confidence, ML allocator 29 of 60 sleeve-days, `ready` empty).
+
+Owner's instructions this session: "complete everything up until just the live connection of mainnet and the server"; "what about the real arb trade and hft"; "deploy foundry to tackle it all"; "Yes" to the six decisions as recommended (Tokyo server yes but not rented without him; exchange-side stops yes; quiet-loop alert yes; provisional daily mark yes; HYPE hedge not in the pilot; profit-lock on paper yes).
+
+Done:
+- docs/INTAFACED_APEX.md: the Intafaced read (origin/main 133b2a249, read-only snapshot; nothing written to that repo), Hyperliquid's rules from the official docs, the three-plane design, mechanics ranked, conflict and legal flags, Rust view, staged plan, launch-readiness list. Headline: the Hyperliquid adapter is testnet-only and unwired, nothing is deployed, 499 of 1,607 journey steps fail in the 7 November baseline, and the repo's own notes say seeds are disclosed in git history.
+- FOUNDRY (HQ/_SYSTEM/FOUNDRY): architect/reviewer/security-auditor now inherit the session model; apex-evidence and Drop.ship added to its directories; changelog updated. Its night shift has never run (Windows setup not done) and the morning brief of 2026-11-16 22:38 UTC failed on the plan's usage limit.
+
+In progress (built in the cloud container from commit e1d5530, not yet in this checkout): seven lanes per FOUNDRY spec `apex-prelaunch`: L1 order path (exchange object once per process, several orders in one action behind state/testnet/BATCH, fast_watch on the kept-alive connection); L2 exchange-side protective stops (off by default); L3 quiet-loop alert, hourly latency log, provisional daily mark for cuts only; L4 profit-lock on paper (three variants); L5 twin arbitrage executor, paper only; L6 full-rate Hyperliquid and Binance quote recorder and gap study; L7 deploy/ files for a Tokyo server (not rented). Nothing from these lanes is on the PC until an entry below says so.
+
+Pending: the 12:20 UTC pass at gear 1, then RESTART the testnet loops, read timings, run /api/latency (a scheduled check fires at 12:35 UTC in this session).
