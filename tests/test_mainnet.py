@@ -159,6 +159,7 @@ def test_the_book_is_sized_on_the_cap_and_orders_need_arming_and_margin_room(mon
     assert not v.submit(o).ok                        # not armed
     M._save(M.ARMED, {"at": "now"})
     monkeypatch.setattr(M, "sent_price", lambda ex, sym, mid, side, slippage=None: mid)
+    monkeypatch.setattr(M, "MARGIN_TTL_S", 0.0)      # every order reads the account, as before the readings were shared (next test)
     assert v.submit(o).ok
     monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, 0.95))
     f = v.submit(o)
@@ -170,6 +171,30 @@ def test_the_book_is_sized_on_the_cap_and_orders_need_arming_and_margin_room(mon
     assert not f.ok and "unconfirmed" in f.error
     M.HALT.write_text("x")
     assert not v.submit(o).ok
+
+
+def test_the_margin_reading_is_shared_for_a_few_seconds_and_can_only_run_high(monkeypatch):
+    """Six reads before every opening order made a 70-order first pass take minutes. One reading now serves MARGIN_TTL_S, and each
+    opening order sent since is added at its full value, so the 80 % ceiling is reached early or on time, never late."""
+    M._save(M.ARMED, {"at": "now"})
+    monkeypatch.setattr(M, "sent_price", lambda ex, sym, mid, side, slippage=None: mid)
+    clock = [100.0]
+    monkeypatch.setattr(M.time, "monotonic", lambda: clock[0])
+    v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, fake_post(equity=1000.0))
+    reads = []
+    monkeypatch.setattr(v, "real_account", lambda: reads.append(1) or (1000.0, {}, 0.30))
+    o = Order("BTC", 1, 0.002, False, 100000.0, "0x1")               # $200 on $1,000: counted as 20 % of equity until the next reading
+    assert v.submit(o).ok and len(reads) == 1 and v._use == pytest.approx(0.50)
+    assert v.submit(o).ok and len(reads) == 1 and v._use == pytest.approx(0.70)       # no second read inside the window
+    assert v.submit(Order("BTC", -1, 0.001, True, 100000.0, "0x2")).ok and v._use == pytest.approx(0.70)   # a reduction adds nothing
+    assert v.submit(o).ok and v._use == pytest.approx(0.90)
+    f = v.submit(o)
+    assert not f.ok and "margin" in f.error and len(reads) == 1      # the running figure passed 80 %: refused without waiting for a read
+    clock[0] += M.MARGIN_TTL_S                                        # the window over: the exchange's own figure again
+    assert v.submit(o).ok and len(reads) == 2 and v._use == pytest.approx(0.50)
+    monkeypatch.setattr(v, "real_account", lambda: (1000.0, {}, float("nan")))
+    clock[0] += M.MARGIN_TTL_S
+    assert not v.submit(o).ok                                         # an unreadable figure refuses, as before
 
 
 def test_a_pass_does_nothing_unarmed_and_disarms_itself_when_readiness_fails(monkeypatch):

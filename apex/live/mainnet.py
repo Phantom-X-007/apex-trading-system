@@ -53,6 +53,11 @@ HARD_CAP_USD = 5_000.0                           # owner, 2026-11-16: "it can be
 MIN_EQUITY_USD = 100.0
 MIN_ORDER_USD = 10.0
 MARGIN_MAX = 0.80
+# The margin check before an opening order read the whole account each time: six reads, 1.3 s from this PC (measured 2026-11-17: 222 ms a
+# read on a new connection), so a first pass of 70 orders took over two minutes and its last orders were priced from a two-minute-old mid.
+# The account is now read at most every MARGIN_TTL_S; between readings each opening order sent is added to the figure at its full value
+# (as if at 1x leverage, which no market is below), so the ceiling can only be reached early, never late.
+MARGIN_TTL_S = 5.0
 ALLOWED_ACTIONS = ("order", "cancelByCloid")
 PLAIN_MODES = ("default", "disabled")
 UNIFIED = "unifiedAccount"                       # one pot of dollars for spot and perps: read as measured on the testnet (account_read)
@@ -425,6 +430,8 @@ class MainnetVenue(Venue):
         self.ex.load_markets()
         self._m: Optional[Dict[str, float]] = None
         self._held: Dict[str, float] = {}
+        self._use: Optional[float] = None            # margin in use over equity: the last reading plus what was sent since (MARGIN_TTL_S)
+        self._use_at, self._use_eq = 0.0, 0.0
         from .stack_testnet import market_symbol
         self.builder = {c for c in (builder or set()) if market_symbol(ex, c) in ex.markets}      # see builder_markets: only those ccxt lists
 
@@ -459,6 +466,14 @@ class MainnetVenue(Venue):
         eq, pos, _ = self.real_account()
         return min(eq, self.cap), pos
 
+    def margin_use(self) -> float:
+        """Margin in use over equity for the check before an opening order: read from the exchange when the last reading is older than
+        MARGIN_TTL_S, otherwise that reading plus every opening order sent since."""
+        if self._use is None or time.monotonic() - self._use_at >= MARGIN_TTL_S:
+            eq, _, use = self.real_account()
+            self._use, self._use_at, self._use_eq = use, time.monotonic(), eq
+        return self._use
+
     def submit(self, o: Order) -> Fill:
         require_mainnet(self.ex)
         if not armed() or HALT.exists():
@@ -467,7 +482,7 @@ class MainnetVenue(Venue):
         sym = market_symbol(self.ex, o.coin)
         try:
             if not o.reduce_only:
-                eq, _, use = self.real_account()
+                use = self.margin_use()
                 if not math.isfinite(use) or use < 0 or use > MARGIN_MAX:
                     return Fill(o.coin, False, error=f"skipped: real margin use {use:.0%} over {MARGIN_MAX:.0%}")
             amount = float(self.ex.amount_to_precision(sym, o.qty))
@@ -477,6 +492,8 @@ class MainnetVenue(Venue):
             band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side))
             if band:
                 return Fill(o.coin, False, error=band)
+            if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
+                self._use += amount * o.mid / self._use_eq if self._use_eq > 0 else float("inf")
             r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
                                      {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                       # ccxt raises many types; none may stop the other orders
@@ -509,6 +526,7 @@ class NoSpot(hx.PaperSpot):
 def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None) -> dict:
     from . import stack_exec as se
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    t_start = time.monotonic()
     cfg = config()
     if not armed():
         return {"status": "off", "reason": "mainnet is not armed"}
@@ -533,8 +551,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     BOOK.mkdir(parents=True, exist_ok=True)
     if HALT.exists():
         return {"status": "halted", "reason": "HALT in place"}
+    t_open = time.monotonic()
     with se.state_lock():                            # while the testnet twin is unhealthy: the stops and nothing else
         out = se.run(state=BOOK, now=now, limits_only=(limits_only or hold) and not FLATTEN.exists(), built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+    if isinstance(out, dict):                        # how long the pass took, for the record: before the venue was ready, and the run itself
+        out["timing"] = {"ready_s": round(t_open - t_start, 1), "run_s": round(time.monotonic() - t_open, 1), "orders": len(out.get("orders") or [])}
     if hold and isinstance(out, dict):
         out = {**out, "held": "; ".join(i["label"] + (": " + str(i.get("detail")) if i.get("detail") else "") for i in soft)}
     return out
@@ -583,14 +604,14 @@ def main(argv=None) -> int:
     if args.dry_run:
         print(json.dumps(dry_run(), indent=1, default=str))
         return 0
-    from .. import singleton
+    from .. import http_keepalive, singleton
     lock = singleton.hold_or_exit("mainnet")      # noqa: F841
     while True:
         now = pd.Timestamp.now(tz="UTC")
         full = now.minute == LOOP_MINUTE or (now.minute > LOOP_MINUTE and not (BOOK / "last_run.json").exists())
         try:
-            r = one_pass(limits_only=not full)
-            print(now.isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason")}, default=str), flush=True)
+            r = one_pass(limits_only=not full, post=http_keepalive.post)     # the loop's public reads on one kept-alive connection; orders go through ccxt as before
+            print(now.isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "timing")}, default=str), flush=True)
             if r.get("status") in ("off", "disarmed"):
                 return 1
         except Exception as e:                       # one bad pass must not end the loop

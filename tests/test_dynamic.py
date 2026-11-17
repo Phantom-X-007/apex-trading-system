@@ -54,6 +54,25 @@ def test_a_zero_share_sleeve_is_admitted_only_on_a_full_strong_record():
     assert decide({"lab_super_volume": rec(30, -0.001)})["sleeves"]["lab_super_volume"]["share"] == 0    # a loss
 
 
+def test_one_lucky_trade_and_a_month_of_nothing_is_not_a_record():
+    """lab_scalp_slayer and lab_super_volume, 2026-11-17: one winning day each, idle since. Such a record has a Sharpe of sqrt(365/28) = 3.6
+    whatever the day made, no drawdown and a gain, so it met every old test of admission after 28 days."""
+    idx = pd.date_range(end=DAY - pd.Timedelta(days=1), periods=30, freq="D")
+    one = pd.Series(0.0, index=idx)
+    one.iloc[2] = 0.00694
+    st = D.stats(one)
+    assert st["days"] == 30 and st["active"] == 1 and st["sharpe"] > 3 and st["total"] > 0 and st["dd"] == 0
+    out = decide({"lab_scalp_slayer": one})["sleeves"]["lab_scalp_slayer"]
+    assert out["share"] == 0 and "1 with a position" in out["why"]
+    few = one.copy()
+    few.iloc[5:13] = 0.002                                                    # nine active days: still one short
+    assert decide({"lab_scalp_slayer": few})["sleeves"]["lab_scalp_slayer"]["share"] == 0
+    few.iloc[13] = 0.002                                                      # ten
+    assert decide({"lab_scalp_slayer": few})["sleeves"]["lab_scalp_slayer"]["share"] == D.ADMIT_SHARE
+    held = decide({"bayes_band": one})["sleeves"]["bayes_band"]               # a sleeve already in the stack is not judged by this rule
+    assert held["share"] > 0
+
+
 def test_the_tilt_is_bounded_and_moves_a_quarter_of_the_start_a_day():
     great = rec(40, 0.01, 0.001)                                            # Sharpe far above 2.5: the tilt hits its 1.5 bound
     one = decide({"trend": great})

@@ -46,6 +46,10 @@ MIN_DAYS = 28
 TILT_LO, TILT_HI, TILT_K, TILT_AT = 0.5, 1.5, 0.5, 0.5
 DAY_STEP = 0.25                     # of the starting share a day
 ADMIT_SHARPE, ADMIT_DD = 1.0, 0.05
+# A record of one winning day and 27 idle ones has a Sharpe of sqrt(365/28) = 3.6 whatever the day's size, and passed every other test of
+# admission (2026-11-17: lab_scalp_slayer and lab_super_volume, one trade each, would have entered the testnet stack on 2026-12-07). A
+# sleeve now also needs ADMIT_ACTIVE days on which its record moved. Stricter only: nothing already in a stack is affected.
+ADMIT_ACTIVE = 10
 CARRY_START, CARRY_MIN, CARRY_MAX, CARRY_STEP = 2.0, 1.0, 3.0, 0.25
 # section 79: confidence. The forward Sharpe is shrunk to a prior by K days of weight; tilting starts at CONF_DAYS
 CONF_K, CONF_DAYS = 90.0, 7
@@ -68,11 +72,12 @@ def record(path: Path) -> pd.Series:
 
 def stats(r: pd.Series) -> dict:
     if not len(r):
-        return {"days": 0, "total": 0.0, "sharpe": 0.0, "dd": 0.0}
+        return {"days": 0, "total": 0.0, "sharpe": 0.0, "dd": 0.0, "active": 0}
     eq = (1 + r).cumprod()
     dd = float((1 - eq / eq.cummax().clip(lower=1.0)).max())
     sd = float(r.std())
-    return {"days": int(len(r)), "total": float(eq.iloc[-1] - 1), "sharpe": float(r.mean() / sd * math.sqrt(365)) if sd > 0 else 0.0, "dd": dd}
+    return {"days": int(len(r)), "total": float(eq.iloc[-1] - 1), "sharpe": float(r.mean() / sd * math.sqrt(365)) if sd > 0 else 0.0, "dd": dd,
+            "active": int((r != 0).sum())}
 
 
 def verdicts(paths=VERDICTS) -> Dict[str, str]:
@@ -171,12 +176,14 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
         elif over.get(name) == "out":
             share, why, cut_until = 0.0, "switched out by the owner", None
         elif start == 0.0 and cur == 0.0 and over.get(name) != "in":
-            ok = st["days"] >= MIN_DAYS and st["sharpe"] >= ADMIT_SHARPE and st["total"] > 0 and st["dd"] < ADMIT_DD
+            ok = (st["days"] >= MIN_DAYS and st.get("active", st["days"]) >= ADMIT_ACTIVE and st["sharpe"] >= ADMIT_SHARPE
+                  and st["total"] > 0 and st["dd"] < ADMIT_DD)
             if ok and confirm:
                 share, why = 0.0, "READY: earned admission, waiting for the owner (confirm mode)"
             else:
                 share = ADMIT_SHARE if ok else 0.0
-                why = "admitted on its record" if ok else f"waiting: {st['days']} days, Sharpe {st['sharpe']:.2f}"
+                why = "admitted on its record" if ok else (f"waiting: {st['days']} days ({st.get('active', st['days'])} with a position, {ADMIT_ACTIVE} needed), "
+                                                           f"Sharpe {st['sharpe']:.2f}")
             cut_until = None
         elif start == 0.0 and cur == 0.0 and over.get(name) == "in":
             share, why, cut_until = ADMIT_SHARE, "switched in by the owner", None

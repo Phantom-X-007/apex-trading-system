@@ -884,6 +884,7 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     if kw.get("concentrate_equity") is not None:                  # stack_max_1k: concentrated at the testnet book's own equity each cycle
         from . import stack_exec as se
         kw = {**kw, "concentrate_equity": se.ACCOUNT}
+    t0 = time.monotonic()
     try:
         venue, spot = open_venue(runner_name, state, now, env, post, exchange, mids_fn, rates_fn)
     except Refused as e:
@@ -903,8 +904,10 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     tries = hx._load(state / PARTIAL) if not limits_only else {}
     if not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists() and any(int(n) < PARTIAL_TRIES for n in tries.values()):
         kw = {**kw, "force": True}                                 # the last pass left a leg part-filled: take the next slice this hour
+    t1 = time.monotonic()
     rec = run_fn(**{**kw, "state": state}, now=now, limits_only=limits_only, built=(venue, spot))
-    st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow", "gear": venue.gear}
+    st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow", "gear": venue.gear,
+          "timing": {"open_s": round(t1 - t0, 1), "run_s": round(time.monotonic() - t1, 1), "orders": len(rec.get("orders") or [])}}     # where a pass's time goes
     if back:
         st["returned"] = back
     if not limits_only:                                            # markets part-filled again count one more hour; the rest are done
@@ -927,8 +930,10 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     return {**rec, "testnet": st}
 
 
-def one_pass(env: Mapping[str, str] = os.environ) -> dict:
-    """The testnet copy of the runner APEX_STACK_TESTNET names, for this hour: its schedule, its fade and its limits, as in hourly()."""
+def one_pass(env: Mapping[str, str] = os.environ, post: Callable = requests.post) -> dict:
+    """The testnet copy of the runner APEX_STACK_TESTNET names, for this hour: its schedule, its fade and its limits, as in hourly().
+    post: how the venue's public reads are sent. The loop passes http_keepalive.post (one kept-alive connection: 126 ms a read from this
+    PC against 222 ms on a new connection each time, measured 2026-11-17). Orders go through ccxt either way."""
     from . import stack_exec as se
     name = runner(env)
     if name is None:
@@ -938,7 +943,7 @@ def one_pass(env: Mapping[str, str] = os.environ) -> dict:
         if FORCE_FILE.exists():                                    # the owner's one-off: trade this pass to the targets, then the flag is gone
             FORCE_FILE.unlink()
             kw["force"] = True
-        return run_testnet(name, kw, se.run, env=env)
+        return run_testnet(name, kw, se.run, env=env, post=post)
 
 
 LOOP_MINUTE = 20             # after fund_tick's paper pass has begun, so the hour's targets are fresh
@@ -950,7 +955,7 @@ def main(argv=None) -> int:
     a = argparse.ArgumentParser(description="The testnet copy of one stack runner (APEX_STACK_TESTNET). Testnet only; there is no mainnet option.")
     a.add_argument("--loop", action="store_true", help=f"one pass now, then one each hour at HH:{LOOP_MINUTE:02d}")
     loop = a.parse_args(argv).loop
-    from .. import runtime_release, singleton
+    from .. import http_keepalive, runtime_release, singleton
     from ..desk import execution, risk
     from . import order_gate, stack_exec
     import sys
@@ -959,7 +964,7 @@ def main(argv=None) -> int:
     runtime_release.record("testnet",[sys.modules[__name__], hx, stack_exec, execution, risk, order_gate, tc])
     while True:
         try:
-            r = one_pass()
+            r = one_pass(post=http_keepalive.post)
             print(pd.Timestamp.now(tz="UTC").isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "testnet")}, default=str), flush=True)
         except Exception as e:                                     # one bad hour must not end the loop; hl_status reports a stale copy
             print(pd.Timestamp.now(tz="UTC").isoformat(), f"pass failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
