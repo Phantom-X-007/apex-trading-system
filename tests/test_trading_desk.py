@@ -243,3 +243,21 @@ def test_testnet_markets_says_where_each_leg_trades_and_what_the_testnets_prices
     assert rows["TRX"]["why"] == "not listed on the testnet" and rows["HYPE"]["why"].startswith("the hedge")
     assert rows["ZRO"]["why"] == "isolated margin only: kept simulated" and rows["BTC"]["why"] == "its book holds less than half the leg at 5x"
     assert M["by_gear"][1]["legs"] == 2 and M["by_gear"][5]["legs"] == 1                       # MORPHO (340 a leg) fits at 5x; ETH only at 1x; BTC at none
+
+
+def test_a_reset_with_positions_held_counts_them_from_their_marks_then():
+    """Owner, 2026-11-17: "reset the performance data and win rate". A position held across the reset is counted as if opened at its
+    mark then; the exchange's closed P&L (from the original entry) would carry gains and losses from before."""
+    t0 = 1_000_000
+    fills = [F(t0 - 500, "BTC", "B", 1.0, 100.0, 0.0, fee=0.1),                         # before the reset: long 1 at 100
+             F(t0 + 100, "BTC", "A", 1.0, 130.0, 1.0, pnl=30.0, fee=0.2),             # closed after it at 130: the exchange says +30
+             F(t0 + 200, "ETH", "A", 2.0, 50.0, 0.0, fee=0.1),                        # opened and closed after the reset
+             F(t0 + 300, "ETH", "B", 2.0, 45.0, -2.0, pnl=10.0, fee=0.1),
+             F(t0 + 400, "SOL", "B", 1.0, 20.0, 3.0, fee=0.05)]                       # added to a held SOL long
+    ep = T.episodes(fills, "b", rebase={"BTC": (1.0, 120.0), "SOL": (3.0, 10.0)}, rebase_ms=t0)
+    cl = {c["coin"]: c for c in ep["closed"]}
+    assert cl["BTC"]["pnl"] == pytest.approx(10.0 - 0.2) and cl["BTC"]["carried_in"]       # 120 -> 130, not 100 -> 130
+    assert cl["ETH"]["pnl"] == pytest.approx(10.0 - 0.2)
+    assert ep["open_episodes"]["SOL"]["avg"] == pytest.approx((3 * 10.0 + 20.0) / 4)
+    plain = T.episodes(fills, "b")                                                        # without a reset, as before
+    assert {c["coin"]: c for c in plain["closed"]}["BTC"]["pnl"] == pytest.approx(30.0 - 0.3)

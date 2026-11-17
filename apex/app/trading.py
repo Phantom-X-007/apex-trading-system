@@ -35,6 +35,22 @@ def track_since(testnet: bool) -> Optional[str]:
     return str(v) if v else TESTNET_SINCE
 
 
+def track_marks(testnet: bool) -> Dict[str, tuple]:
+    """The positions the account held when the owner reset the count, each with its mark then: {coin: (signed qty, mark)}. From the
+    reset on, a position held across it is counted as if opened at that mark, so P&L, win rate and P&L by market start fresh."""
+    if not testnet:
+        return {}
+    out = {}
+    for c, v in (D.jload(D.APP / "desk.json").get("testnet_baseline_positions") or {}).items():
+        try:
+            q, m = float(v[0]), float(v[1])
+            if q and m > 0:
+                out[c] = (q, m)
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out
+
+
 def track_base(testnet: bool) -> Optional[float]:
     """The account's equity at the tracking start, when the owner reset the count at a known balance (state/app/desk.json).
     With it, P&L since the reset is simply equity now less that balance less anything paid in since: the number the exchange shows."""
@@ -267,12 +283,24 @@ def _f(v, d=0.0) -> float:
         return d
 
 
-def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None) -> dict:
+def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None, rebase: Optional[Dict[str, tuple]] = None,
+             rebase_ms: int = 0) -> dict:
     """Positions from the exchange's own fills. Each fill states the position before it (startPosition), so a position is
     followed exactly from the fill that opens it to the fill that brings it back to zero, however many fills that takes.
     Its P&L is the exchange's closed P&L on those fills, less every fee paid on them, opening fees included, plus the funding it
-    was paid while it was open: a carry position earns its keep in funding, not in price."""
+    was paid while it was open: a carry position earns its keep in funding, not in price.
+    rebase ({coin: (signed qty, mark)}) with rebase_ms: count from a reset instead. Only what happened from rebase_ms on is read; each
+    position held then starts there as if opened at its mark, and every closing P&L is figured on average cost from those entries
+    (the exchange's closed P&L is figured from the original entry, so it would carry gains and losses from before the reset)."""
     eps, closed, tiny = {}, [], 1e-9
+    fresh = rebase is not None
+    if fresh:
+        t0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(rebase_ms / 1000))
+        for c, (q, m) in rebase.items():
+            eps[c] = {"book": book, "coin": c, "side": "long" if q > 0 else "short", "opened": t0, "in_n": abs(q) * m, "in_q": abs(q),
+                      "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": 0.0, "funding": 0.0, "carried": True, "avg": m}
+        fills = [x for x in fills if int(x.get("time") or 0) >= rebase_ms]
+        funding = [x for x in (funding or []) if int(x.get("time") or 0) >= rebase_ms]
     events = [(int(x.get("time") or 0), 0, "f", x) for x in fills] + [(int(x.get("time") or 0), 1, "u", x) for x in (funding or [])]
     for ts, _, kind, f in sorted(events, key=lambda e: (e[0], e[1], int((e[3].get("tid") or 0)) if e[2] == "f" else 0)):
         if kind == "u":                                     # a funding payment goes to the position open in that coin
@@ -289,9 +317,11 @@ def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None)
         e = eps.get(coin)
         if e is None or abs(sp) <= tiny:
             e = eps[coin] = {"book": book, "coin": coin, "side": "long" if (end if abs(end) > tiny else sgn) > 0 else "short", "opened": t,
-                             "in_n": 0.0, "in_q": 0.0, "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": 0.0, "funding": 0.0, "carried": abs(sp) > tiny}
+                             "in_n": 0.0, "in_q": 0.0, "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": 0.0, "funding": 0.0, "carried": abs(sp) > tiny,
+                             "avg": px}
         adding = abs(end) > abs(sp) + tiny and (sp == 0 or (sp > 0) == (end > 0))
         if adding:
+            e["avg"] = (abs(sp) * e.get("avg", px) + sz * px) / abs(end) if abs(end) > tiny else px
             e["in_n"] += sz * px
             e["in_q"] += sz
             e["fees"] += fee
@@ -300,7 +330,7 @@ def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None)
         share = part / sz if sz else 1.0
         e["out_n"] += part * px
         e["out_q"] += part
-        e["pnl"] += _f(f.get("closedPnl"))
+        e["pnl"] += part * (px - e.get("avg", px)) * (1 if sp > 0 else -1) if fresh else _f(f.get("closedPnl"))
         e["fees"] += fee * share
         if abs(end) <= tiny or (end > 0) != (sp > 0):
             net = e["pnl"] - e["fees"] + e["funding"]
@@ -312,7 +342,7 @@ def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None)
             rest = sz - part
             if abs(end) > tiny and rest > tiny:                 # a flip: the rest opens the other side
                 eps[coin] = {"book": book, "coin": coin, "side": "long" if end > 0 else "short", "opened": t, "in_n": rest * px, "in_q": rest,
-                             "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": fee * (1 - share), "funding": 0.0, "carried": False}
+                             "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": fee * (1 - share), "funding": 0.0, "carried": False, "avg": px}
     return {"closed": closed, "open_episodes": eps}
 
 
@@ -833,7 +863,18 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         now_ms = int(time.time() * 1000)
         since = track_since(testnet)
         track_ms = calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ")) * 1000 if since else 0
-        windows = {"track": window(track_ms), "1d": window(now_ms - 86_400_000), "2d": window(now_ms - 2 * 86_400_000), "7d": window(now_ms - 7 * 86_400_000), "all": window(0)}
+        marks0 = track_marks(testnet)
+        fresh = episodes(fills, name, funding, rebase=marks0, rebase_ms=track_ms) if (marks0 and track_ms) else None
+        if fresh is not None:                               # the count was reset with positions held: the track window starts at their marks then
+            iso0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(track_ms / 1000))
+            def window_track(since_ms: int, _w=window) -> dict:
+                w = _w(since_ms)
+                cl = [c for c in fresh["closed"] if (c["closed"] or "") >= iso0]
+                w.update({k: v for k, v in stats(cl).items()})
+                w["closed_pnl"] = sum(c["gross"] for c in cl)
+                w["net_realized"] = w["closed_pnl"] - w["fees"] + w["funding"]
+                return w
+        windows = {"track": (window_track(track_ms) if fresh is not None else window(track_ms)), "1d": window(now_ms - 86_400_000), "2d": window(now_ms - 2 * 86_400_000), "7d": window(now_ms - 7 * 86_400_000), "all": window(0)}
         curves = {}
         starts = {"track": track_ms, "1d": now_ms - 86_400_000, "7d": now_ms - 7 * 86_400_000, "all": 0}
         base_eq = track_base(testnet)
@@ -856,16 +897,31 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         tr_fills = [f for f in fills if int(f.get("time") or 0) >= track_ms]
         # P&L by market since tracking began: what its trades realized (net of fees) plus what its open position shows now
         by = {}
-        for f in tr_fills:
-            r = by.setdefault(f.get("coin"), {"coin": f.get("coin"), "realized": 0.0, "open": 0.0, "volume": 0.0})
-            r["realized"] += _f(f.get("closedPnl")) - _f(f.get("fee"))
-            r["volume"] += _f(f.get("sz")) * _f(f.get("px"))
-        for x in funding:
-            if int(x.get("time") or 0) >= track_ms:
-                c = (x.get("delta") or {}).get("coin")
-                by.setdefault(c, {"coin": c, "realized": 0.0, "open": 0.0, "volume": 0.0})["realized"] += _f((x.get("delta") or {}).get("usdc"))
-        for p in st.get("positions") or []:
-            by.setdefault(p["coin"], {"coin": p["coin"], "realized": 0.0, "open": 0.0, "volume": 0.0})["open"] += p.get("upnl") or 0.0
+        if fresh is not None:                               # from the reset: closed and open both measured from the marks then
+            for c in fresh["closed"]:
+                r = by.setdefault(c["coin"], {"coin": c["coin"], "realized": 0.0, "open": 0.0, "volume": 0.0})
+                r["realized"] += c["pnl"]
+            held = {p["coin"]: p for p in st.get("positions") or [] if not is_spot(p.get("coin"))}
+            for c, e in fresh["open_episodes"].items():
+                r = by.setdefault(c, {"coin": c, "realized": 0.0, "open": 0.0, "volume": 0.0})
+                r["realized"] += e["pnl"] - e["fees"] + e["funding"]
+                p = held.get(c)
+                if p and p.get("mark"):
+                    q = abs(_f(p.get("qty"))) * (1 if p.get("side") == "long" else -1)
+                    r["open"] += q * (_f(p.get("mark")) - e.get("avg", _f(p.get("mark"))))
+            for f in tr_fills:
+                by.setdefault(f.get("coin"), {"coin": f.get("coin"), "realized": 0.0, "open": 0.0, "volume": 0.0})["volume"] += _f(f.get("sz")) * _f(f.get("px"))
+        else:
+            for f in tr_fills:
+                r = by.setdefault(f.get("coin"), {"coin": f.get("coin"), "realized": 0.0, "open": 0.0, "volume": 0.0})
+                r["realized"] += _f(f.get("closedPnl")) - _f(f.get("fee"))
+                r["volume"] += _f(f.get("sz")) * _f(f.get("px"))
+            for x in funding:
+                if int(x.get("time") or 0) >= track_ms:
+                    c = (x.get("delta") or {}).get("coin")
+                    by.setdefault(c, {"coin": c, "realized": 0.0, "open": 0.0, "volume": 0.0})["realized"] += _f((x.get("delta") or {}).get("usdc"))
+            for p in st.get("positions") or []:
+                by.setdefault(p["coin"], {"coin": p["coin"], "realized": 0.0, "open": 0.0, "volume": 0.0})["open"] += p.get("upnl") or 0.0
         by_coin = sorted(({**r, "total": r["realized"] + r["open"]} for r in by.values()), key=lambda r: -r["total"])
         # fills and traded value per hour, the last 24 hours
         hour0 = (now_ms // 3_600_000 - 23) * 3_600_000

@@ -738,7 +738,7 @@ pages.testnet = async () => {
     ["Drawdown", upct(s.drawdown, 2), `peak ${money(s.peak)}`],
     ["Stack margin model", upct(s.margin_use, 1), `every leg, simulated ones included · cap 80%`],
     ["Return vs paper", pct(gap.testnet_return), `paper modelled ${pct(gap.paper_return_modelled)} · gap ${pct(gap.gap_to_paper)}`],
-    ["Fills (last 150)", `${(t.fill_stats || {}).ok ?? "–"}<span class="small muted"> ok</span>`, `${(t.fill_stats || {}).failed ?? 0} failed · avg slip ${num((t.fill_stats || {}).avg_slip_bp, 2)} bp`],
+    [(t.fill_stats || {}).since ? "Fills since the reset" : "Fills (last 150)", `${(t.fill_stats || {}).ok ?? "–"}<span class="small muted"> ok</span>`, `${(t.fill_stats || {}).failed ?? 0} failed · avg slip ${num((t.fill_stats || {}).avg_slip_bp, 2)} bp`],
     ["Copy status", statusPill(st.status), `${esc(st.cycle || "")} ${when(st.ran)}`],
   ];
   view.innerHTML = head(`Testnet account ${moneyPill("testnet")} ${flagPills(s.flags)}`,

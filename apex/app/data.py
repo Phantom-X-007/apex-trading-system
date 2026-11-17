@@ -504,10 +504,12 @@ def testnet() -> dict:
         out["handover"] = jload(sub / "handover.json")
         out["fills"] = list(reversed(tail_jsonl(EXEC / runner / "testnet_fills.jsonl", 150)))
         out["skipped"] = list(reversed(tail_jsonl(EXEC / runner / "testnet_skipped.jsonl", 80)))
-        fills_ok = [f for f in out["fills"] if f.get("ok")]
+        since = str(jload(APP / "desk.json").get("testnet_since") or "")[:19]          # the owner's reset: the figures count from it
+        counted = [f for f in out["fills"] if str(f.get("t") or "")[:19] >= since]
+        fills_ok = [f for f in counted if f.get("ok")]
         sl = [fnum(f.get("slippage_bp")) for f in fills_ok if fnum(f.get("slippage_bp")) is not None]
         fees = [fnum(f.get("fee"), 0.0) for f in fills_ok]
-        out["fill_stats"] = {"n": len(out["fills"]), "ok": len(fills_ok), "failed": len(out["fills"]) - len(fills_ok),
+        out["fill_stats"] = {"n": len(counted), "ok": len(fills_ok), "failed": len(counted) - len(fills_ok), "since": since or None,
                              "avg_slip_bp": (sum(sl) / len(sl)) if sl else None, "fees": sum(fees)}
         out["summary"] = runner_summary(runner + "/" + TESTNET_SUB)
     prof = sorted((ROOT / "reports").glob("testnet_profitability_*.json"))
