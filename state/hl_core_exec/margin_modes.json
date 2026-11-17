@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-15T04:06:47.698435",
+ "ran": "2026-11-16T04:08:25.511579",
  "markets": {
   "BTC": {
    "mode": "cross",
@@ -1188,7 +1188,7 @@
   },
   "xyz:NVDA": {
    "mode": "cross",
-   "lev": 20,
+   "lev": 10,
    "delisted": false
   },
   "xyz:GOLD": {

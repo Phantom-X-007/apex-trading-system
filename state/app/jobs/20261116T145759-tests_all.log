@@ -1,0 +1,80 @@
+........................................................................ [  3%]
+........................................................................ [  7%]
+........................................................................ [ 11%]
+........................................................................ [ 14%]
+........................................................................ [ 18%]
+........................................................................ [ 22%]
+........................................................................ [ 25%]
+........................................................................ [ 29%]
+........................................................................ [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 40%]
+........................................................................ [ 44%]
+........................................................................ [ 47%]
+........................................................................ [ 51%]
+........................................................................ [ 55%]
+........................................................................ [ 58%]
+........................................................................ [ 62%]
+........................................................................ [ 66%]
+........................................................................ [ 69%]
+........................................................................ [ 73%]
+........................................................................ [ 77%]
+........................................................................ [ 80%]
+........................................................................ [ 84%]
+........................................................................ [ 88%]
+..............................................................F......... [ 91%]
+........................................................................ [ 95%]
+........................................................................ [ 99%]
+...................                                                      [100%]
+================================== FAILURES ===================================
+______________ test_each_period_counts_only_what_happened_in_it _______________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001E78FF334D0>
+
+    def test_each_period_counts_only_what_happened_in_it(monkeypatch):
+        now_ms = 20_000_000
+        monkeypatch.setattr(T.time, "time", lambda: now_ms / 1000)
+>       out = T.live_account(address="0x" + "d" * 40, info=info_for(FILLS))
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_trading_desk.py:106: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+apex\app\trading.py:315: in live_account
+    return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+apex\app\data.py:165: in get
+    val = fn()
+          ^^^^
+apex\app\trading.py:308: in build
+    windows = {"1d": window(now_ms - 86_400_000), "2d": window(now_ms - 2 * 86_400_000), "7d": window(now_ms - 7 * 86_400_000), "all": window(0)}
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+since_ms = -66400000
+
+    def window(since_ms: int) -> dict:
+        """Everything that happened from since_ms on: closed positions by their closing time, fills, fees and funding by theirs."""
+>       iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since_ms / 1000))
+                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       OSError: [Errno 22] Invalid argument
+
+apex\app\trading.py:299: OSError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_trading_desk.py::test_each_period_counts_only_what_happened_in_it
+1 failed, 1962 passed, 112 warnings in 315.40s (0:05:15)

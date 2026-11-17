@@ -1,0 +1,78 @@
+........................................................................ [  3%]
+........................................................................ [  7%]
+........................................................................ [ 11%]
+........................................................................ [ 14%]
+........................................................................ [ 18%]
+........................................................................ [ 22%]
+........................................................................ [ 25%]
+........................................................................ [ 29%]
+........................................................................ [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 40%]
+........................................................................ [ 44%]
+........................................................................ [ 48%]
+........................................................................ [ 51%]
+........................................................................ [ 55%]
+........................................................................ [ 59%]
+........................................................................ [ 62%]
+........................................................................ [ 66%]
+........................................................................ [ 70%]
+........................................................................ [ 73%]
+........................................................................ [ 77%]
+............F......F.................................................... [ 81%]
+........................................................................ [ 85%]
+........................................................................ [ 88%]
+........................................................................ [ 92%]
+........................................................................ [ 96%]
+........................................................................ [ 99%]
+...                                                                      [100%]
+================================== FAILURES ===================================
+___________________ test_every_runner_list_knows_stack_all ____________________
+
+    def test_every_runner_list_knows_stack_all():
+        assert "stack_all" in tn.RUNNERS and "stack_all" in tg.STACK_RUNNERS
+        ps1 = (ROOT / "scripts" / "keepalive.ps1").read_text(encoding="utf-8")
+        listed = re.search(r'-in @\(([^)]*)\)', ps1).group(1)
+>       assert set(re.findall(r'"([a-z0-9_]+)"', listed)) == set(tn.RUNNERS)
+E       AssertionError: assert {'stack', 'st...ack_dyn', ...} == {'stack', 'st...ack_lab', ...}
+E         
+E         Extra items in the left set:
+E         'stack_combo'
+E         Use -v to get more diff
+
+tests\test_stack_all.py:58: AssertionError
+___________________ test_every_runner_list_knows_stack_best ___________________
+
+    def test_every_runner_list_knows_stack_best():
+        assert "stack_best" in tn.RUNNERS and "stack_best" in tg.STACK_RUNNERS
+        assert "stack_best" in D.RUNNER_ORDER and "stack_best" in D.TESTNET_RUNNERS
+        ps1 = (ROOT / "scripts" / "keepalive.ps1").read_text(encoding="utf-8")
+        listed = re.search(r'-in @\(([^)]*)\)', ps1).group(1)
+>       assert set(re.findall(r'"([a-z0-9_]+)"', listed)) == set(tn.RUNNERS)
+E       AssertionError: assert {'stack', 'st...ack_dyn', ...} == {'stack', 'st...ack_lab', ...}
+E         
+E         Extra items in the left set:
+E         'stack_combo'
+E         Use -v to get more diff
+
+tests\test_stack_best.py:88: AssertionError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_stack_all.py::test_every_runner_list_knows_stack_all - Asse...
+FAILED tests/test_stack_best.py::test_every_runner_list_knows_stack_best - As...
+2 failed, 1945 passed, 112 warnings in 370.74s (0:06:10)

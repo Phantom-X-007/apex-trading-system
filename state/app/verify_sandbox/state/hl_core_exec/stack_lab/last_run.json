@@ -1,0 +1,55 @@
+{
+ "ran": "2026-11-16T02:00:20.000708",
+ "status": "traded",
+ "trigger": "funding stop: SKR at -0.40 %/h",
+ "hedge_gap": 0.0,
+ "failed": 0,
+ "margin_use": 0.557,
+ "isolated_cash": 0.029,
+ "delisted_legs": [],
+ "idle_cash": -0.029,
+ "usdc_rates": {
+  "supply": 0.0271841938,
+  "borrow": 0.05
+ },
+ "fade_legs": 16,
+ "margin_fit": {
+  "fade": 1.0,
+  "extra": 1.0,
+  "carry": 1.0
+ },
+ "net_cap": {
+  "crypto": 1.0,
+  "xyz": 1.0
+ },
+ "funding_stopped": [
+  "SKR"
+ ],
+ "funding_paid": -42.82,
+ "notes": [
+  "funding stop holds out SKR"
+ ],
+ "last_traded": "2026-11-15T21:07:11.950677",
+ "extra_applied": {
+  "ADA": -0.00311,
+  "AVAX": -0.00279,
+  "BNB": -0.00539,
+  "BTC": -0.00649,
+  "DOGE": -0.00382,
+  "ETH": -0.00426,
+  "LINK": -0.00322,
+  "SOL": -0.00455,
+  "SUI": -0.00278,
+  "XRP": -0.00454,
+  "LTC": -0.00399,
+  "TRX": -0.00731,
+  "XLM": -0.00383,
+  "BCH": -0.00351,
+  "DOT": -0.00248,
+  "UNI": -0.0024,
+  "AAVE": -0.00275,
+  "NEAR": -0.0021,
+  "ARB": -0.00221,
+  "INJ": -0.00205
+ }
+}

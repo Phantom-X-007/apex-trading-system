@@ -1,0 +1,17 @@
+{
+ "ran": "2026-11-16T08:49:09",
+ "ok": false,
+ "preview": true,
+ "equity": 5000.0,
+ "status": "error",
+ "orders": 0,
+ "gross": 0.0,
+ "under_min": [],
+ "margin_use_model": null,
+ "notes": [
+  "cycle stopped part way: PermissionError: [WinError 5] Access is denied: 'state\\\\mainnet\\\\dry\\\\20261116T084909\\\\paper_venue.tmp' -> 'state\\\\mainnet\\\\dry\\\\20261116T084909\\\\paper_venue.json'. Retried next hour",
+  "preview: the testnet carry lever",
+  "net direction capped: crypto at 26%, xyz at 43%"
+ ],
+ "legs": []
+}

@@ -1,0 +1,87 @@
+PASS sandbox has no testnet key file
+PASS halt paper
+PASS resume paper
+PASS flatten paper refused without phrase
+PASS flatten paper
+PASS lift flatten paper
+PASS halt stack
+PASS resume stack
+PASS flatten stack refused without phrase
+PASS flatten stack
+PASS lift flatten stack
+PASS halt stack/testnet
+PASS resume stack/testnet
+PASS flatten stack/testnet refused without phrase
+PASS flatten stack/testnet
+PASS lift flatten stack/testnet
+PASS halt stack_c
+PASS resume stack_c
+PASS flatten stack_c refused without phrase
+PASS flatten stack_c
+PASS lift flatten stack_c
+PASS halt stack_n
+PASS resume stack_n
+PASS flatten stack_n refused without phrase
+PASS flatten stack_n
+PASS lift flatten stack_n
+PASS halt stack_max
+PASS resume stack_max
+PASS flatten stack_max refused without phrase
+PASS flatten stack_max
+PASS lift flatten stack_max
+PASS halt stack_max/testnet
+PASS resume stack_max/testnet
+PASS flatten stack_max/testnet refused without phrase
+PASS flatten stack_max/testnet
+PASS lift flatten stack_max/testnet
+PASS halt stack_lab
+PASS resume stack_lab
+PASS flatten stack_lab refused without phrase
+PASS flatten stack_lab
+PASS lift flatten stack_lab
+PASS halt stack_max_1k
+PASS resume stack_max_1k
+PASS flatten stack_max_1k refused without phrase
+PASS flatten stack_max_1k
+PASS lift flatten stack_max_1k
+PASS halt stack_max_1k/testnet
+PASS resume stack_max_1k/testnet
+PASS flatten stack_max_1k/testnet refused without phrase
+PASS flatten stack_max_1k/testnet
+PASS lift flatten stack_max_1k/testnet
+PASS gear 1 read back by stack_testnet.gear()
+PASS gear 2.5 read back by stack_testnet.gear()
+PASS gear 5 read back by stack_testnet.gear()
+PASS gear 6 refused
+PASS force
+PASS cancel force
+PASS restart
+PASS cancel restart
+PASS switch runner refused without phrase
+PASS switch runner to stack
+PASS switch back to stack_max
+PASS runner.txt backups kept
+PASS fast_watch holds the testnet copy while REFUSED exists  [the testnet copy is held after a refusal]
+PASS clear refusal refused without phrase
+PASS clear refusal
+PASS fast_watch sees the app's FLATTEN and fires  [['operator flatten']]
+PASS without FLATTEN the watch does not name an operator flatten  [[]]
+PASS executor holds under the app's HALT (no orders)  [held operator_paused]
+PASS executor flattens under the app's FLATTEN  [flattened operator flatten]
+PASS fund: 12 commands queued
+PASS fund: all executed by apex.live.control  [[]]
+PASS fund: resulting state  [{"paused": false, "disabled_symbols": ["SEI"], "disabled_strategies": ["ts_trend"], "size_multiplier": 0.5, "auto_level": 0, "manual_level": null, "overrides": {}, "level": 0}]
+PASS crypto_book: 12 commands queued
+PASS crypto_book: all executed by apex.live.control  [[]]
+PASS crypto_book: resulting state  [{"paused": false, "disabled_symbols": ["SEI"], "disabled_strategies": ["ts_trend"], "size_multiplier": 0.5, "auto_level": 0, "manual_level": null, "overrides": {}, "level": 0}]
+PASS GET /api/overview
+PASS GET /api/testnet
+PASS GET /api/book?name=fund
+PASS GET /api/book?name=crypto_book
+PASS GET /api/audit
+PASS GET /api/controls
+PASS every call is in the audit log  [93 entries]
+PASS refusals are logged too
+PASS no confirmation phrase is stored
+
+85 of 85 checks passed

@@ -1,51 +1,50 @@
 {
- "ran": "2026-11-15T20:07:27.477446",
+ "ran": "2026-11-16T06:19:49.641456",
  "status": "traded",
- "trigger": "fade",
+ "trigger": "sleeves",
  "hedge_gap": -0.0,
  "failed": 0,
- "margin_use": 0.723,
- "isolated_cash": 0.045,
+ "margin_use": 0.745,
+ "isolated_cash": 0.055,
  "delisted_legs": [],
- "idle_cash": -0.045,
+ "idle_cash": -0.055,
  "usdc_rates": {
   "supply": 0.0271841938,
   "borrow": 0.05
  },
- "fade_legs": 9,
+ "fade_legs": 0,
  "margin_fit": {
   "fade": 1.0,
   "extra": 1.0,
   "carry": 1.0
  },
  "net_cap": {
-  "crypto": 0.78,
-  "xyz": 0.259
+  "crypto": 0.821,
+  "xyz": 0.44
  },
  "funding_stopped": [],
- "funding_paid": -7.05,
+ "funding_paid": -9.32,
  "notes": [
   "concentrated at $1,000: sleeves keep trend 9/48, ml 24/32, macro 12/13, bayes_band 3/20",
-  "concentrated at $1,000: carry keeps 37 of 68 legs",
-  "net direction capped: crypto at 78%, xyz at 26%"
+  "concentrated at $1,000: carry keeps 39 of 68 legs",
+  "net direction capped: crypto at 82%, xyz at 44%"
  ],
- "last_traded": "2026-11-15T20:07:27.477446",
+ "last_traded": "2026-11-16T06:19:49.641456",
  "extra_applied": {
-  "BNB": -0.00587,
-  "BTC": -0.05288,
-  "ETH": -0.03007,
-  "HYPE": 0.01652,
-  "PAXG": 0.03167,
-  "SOL": 0.01343,
-  "TRX": -0.05465,
-  "WLFI": -0.02793,
-  "XRP": 0.01067,
+  "BNB": -0.00548,
+  "BTC": -0.05247,
+  "DOGE": 0.01289,
+  "ETH": -0.02938,
+  "HYPE": 0.01677,
+  "PAXG": 0.03442,
+  "SOL": 0.01421,
+  "TRX": -0.05502,
+  "WLFI": -0.02801,
   "ADA": 0.02737,
   "AERO": -0.02019,
   "ARB": -0.025,
   "AVAX": -0.03735,
   "BCH": 0.02583,
-  "DOGE": 0.03349,
   "DOT": 0.02606,
   "ETHFI": -0.02306,
   "FARTCOIN": 0.0201,
@@ -56,6 +55,7 @@
   "TRUMP": -0.02152,
   "UNI": -0.02308,
   "VVV": -0.02339,
+  "XRP": 0.03271,
   "ZEC": -0.02373,
   "xyz:SP500": 0.04491,
   "xyz:XYZ100": 0.03675,
@@ -71,7 +71,7 @@
  "concentrated": {
   "equity": 1000.0,
   "carry_legs": [
-   37,
+   39,
    68
   ]
  }

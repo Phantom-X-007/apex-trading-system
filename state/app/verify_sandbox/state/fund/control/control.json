@@ -1,0 +1,14 @@
+{
+  "paused": false,
+  "disabled_symbols": [
+    "SEI"
+  ],
+  "disabled_strategies": [
+    "ts_trend"
+  ],
+  "size_multiplier": 0.5,
+  "auto_level": 0,
+  "manual_level": null,
+  "overrides": {},
+  "level": 0
+}

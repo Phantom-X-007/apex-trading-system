@@ -1,0 +1,109 @@
+Paper scoring: last ran 17.0 h ago, started 2026-11-05
+  pm_core_n       COLLECTING    1 weeks, return +0.53%, max DD 0.51%
+  pm_core_m       COLLECTING    1 weeks, return +0.53%, max DD 0.51%
+  pm_core_b       COLLECTING    1 weeks, return +0.45%, max DD 0.67%
+  pm_core_band    COLLECTING    1 weeks, return +0.43%, max DD 0.63%
+  pm_core_slow    COLLECTING    1 weeks, return +0.45%, max DD 0.67%
+  pm_core_90      COLLECTING    1 weeks, return +0.25%, max DD 0.82%
+  unlock_30_hl    COLLECTING    1 weeks, return -2.84%, max DD 3.24%
+  unlock_hl       COLLECTING    1 weeks, return -1.66%, max DD 1.97%
+  xs_ml_net       COLLECTING    1 weeks, return -0.07%, max DD 1.47%
+  pm_core_10      COLLECTING    1 weeks, return +2.41%, max DD 0.00%
+  pm_core_15      COLLECTING    1 weeks, return +2.44%, max DD 0.00%
+  pm_core_20      COLLECTING    1 weeks, return +2.46%, max DD 0.00%
+  hl_core         COLLECTING    1 weeks, return +3.32%, max DD 0.00%
+  multi_10        COLLECTING    1 weeks, return +2.09%, max DD 0.06%
+  multi_20        COLLECTING    1 weeks, return +4.13%, max DD 0.13%
+  multi_30        COLLECTING    1 weeks, return +6.19%, max DD 0.20%
+  core_turbo_20   COLLECTING    1 weeks, return +6.65%, max DD 0.00%
+  core_turbo_30   COLLECTING    1 weeks, return +10.07%, max DD 0.00%
+  hype_carry      COLLECTING    1 weeks, return +0.16%
+  binance_carry   COLLECTING    3 weeks, return +1.86%
+  floor_carry     COLLECTING    1 weeks, return +0.18%
+  rotation_calm   COLLECTING    1 weeks, return +0.22%
+Carry universe: 5 observed days, 145 legacy reconstructed; latest 2026-11-14. Reconstructed history is not forward evidence
+Execution audit: testnet slip +5.74 bp by dollars (+6.01 by fill); mainnet sweep 2.48 bp, 60% covered; venue comparison only
+Builder market paper books: last scored 7.9 h ago, started 2026-11-07
+  full_stack      COLLECTING    1 weeks, return +5.39%, max DD 0.00%
+  full_stack_7    COLLECTING    1 weeks, return +3.87%, max DD 0.11%
+  full_stack_w    COLLECTING    1 weeks, return +4.23%, max DD 0.24%
+  full_stack_c    COLLECTING    1 weeks, return +4.08%, max DD 0.21%
+  full_stack_c2   COLLECTING    1 weeks, return +3.51%, max DD 0.45%
+  full_stack_u    COLLECTING    1 weeks, return +2.36%, max DD 0.45%
+  full_stack_u30  COLLECTING    1 weeks, return +1.14%, max DD 1.24%
+  full_stack_n    COLLECTING    1 weeks, return +1.57%, max DD 1.04%
+  full_stack_m    COLLECTING    1 weeks, return +1.57%, max DD 1.04%
+  full_stack_b    COLLECTING    1 weeks, return +1.41%, max DD 1.35%
+  full_stack_90   COLLECTING    1 weeks, return +0.99%, max DD 1.36%
+  full_stack_max  COLLECTING    1 weeks, return +8.06%, max DD 0.41%
+  stack_guard     COLLECTING    1 weeks, return +5.39%, max DD 0.00%
+  multi_fade_25   COLLECTING    1 weeks, return +1.94%, max DD 0.00%
+  multi_fade_50   COLLECTING    1 weeks, return +2.07%, max DD 0.00%
+  multi_fade_100  COLLECTING    1 weeks, return +2.34%, max DD 0.00%
+  weekend_fade    COLLECTING    1 weeks, return +0.53%, max DD 0.00%
+  weekend_nh      COLLECTING    1 weeks, return +0.53%, max DD 0.00%
+  twin_gap        COLLECTING    1 weeks, return +0.16%, max DD 0.35%
+  lever_gap       COLLECTING    1 weeks, return -1.73%, max DD 1.81%
+  premium_fade    COLLECTING    1 weeks, return -5.61%, max DD 8.50%
+  night_fade      COLLECTING    1 weeks, return +1.35%, max DD 3.62%
+  overnight       COLLECTING    1 weeks, return +0.63%, max DD 0.87%
+  xyz_carry       COLLECTING    1 weeks, return -1.52%, max DD 2.57%
+  xyz_crowd       COLLECTING    1 weeks, return +1.44%, max DD 1.07%
+  dex_gap         COLLECTING    1 weeks, return +0.25%, max DD 0.14%
+  weekend_fade real cost: 1 weekends measured, 0 with no tape. Paper return +0.53% as assumed, +0.61% at real slippage
+    $ 10,000: slippage 3.6 bp against 12.5 assumed, 92% of the book measured, weekend of 2026-11-08
+    $100,000: slippage 6.1 bp against 11.7 assumed, 86% of the book measured, weekend of 2026-11-08
+Estate shadow (docs/ESTATE_LEDGER.md): last run 0.9 h ago. superatr_stop_1h COLLECTING, 2 closed; superatr_breadth COLLECTING, 6 closed; bayes_band COLLECTING, 0 closed; chassis_robot_breakout COLLECTING, 0 closed; chassis_refined_gold COLLECTING, 0 closed; lab_bayesian_trend COLLECTING, 3 closed; lab_scalp_slayer COLLECTING, 0 closed; lab_super_volume COLLECTING, 1 closed; lab_scalper_dd COLLECTING, 0 closed; lab_robot_momentum COLLECTING, 11 closed; lab_blend COLLECTING, 15 closed
+Tape lab: 10 scored days of tape, 13 signals, first look at 28 days. No verdict yet, and nothing here is evidence before a look
+xyz ORB: 1 sessions scored from 2026-11-13 (6 long, 32 short trades); next look at 28 sessions; no figure is read before a look.
+outcome_taker: 1248 positions opened from 2026-11-13 03:00 UTC (807 settled, 441 open), 71 hours decided; next look day 28 at 2026-12-11; no figure is read before a look.
+Wallet book: 116 hourly snapshots since 2026-11-11 06:00, newest 11-16 02:00 UTC with 300 wallets and 2301 positions.
+Vault book: 97 hourly snapshots since 2026-11-12 01:00, newest 11-16 02:00 UTC with 58 vaults (8 HLP) and 1276 positions; signals defined from 2026-12-10, nothing scored before.
+Fresh flow: 93684 taker wallets tracked through 2026-11-16 01:00 UTC; the signal is defined from 2026-12-04, nothing scored before.
+Declared flow: 12395 TWAP orders recorded since 2026-11-11 07:11, 919 still running on 118 markets.
+TWAP lifecycle: 465189 events archived; latest 2026-11-16 02:25:08.878013, 40/1031 wallets read, failed 0; age 0.7h. Monitored cohort only; twap_abort needs 12 nonzero coins, no evidence yet.
+Gate recorder: hourly snapshots so far upbit_flags 115, upbit_wallets 115, binance_gates 115, binance_borrow 115. Record only; events are counted on 2026-12-09, no price read before.
+Price model (Kronos): 27 forecasts stored, one every 4 hours.
+Timing model: 8 scored days of minutes, first look at 28. No verdict yet. Waiting rule on stack_max: 13 cycles so far, read once at 60.
+Desk books (paper, daily, since 2026-11-12): 4 scored days; whale_follow -1.70%, whale_edge -1.08%, whale_fresh -0.29%, whale_breadth -0.05%, informed_flow -0.51%, learner_day +0.85%, desk_blend -1.20%, twap_follow +1.85%, kronos_day +0.36%, gbm_day +0.13%, kronos_whale -1.10%, twap_abort -0.31%, lever_fade -1.11%. First look at 28 days.
+Forward desk: scored days wallet 4, declared 4, model 3, learner 7; first look at 28 days of each. No verdict yet, and nothing here is evidence before a look
+Outcome markets: last scored 0.2 h ago, 224 books. outcome_fair COLLECTING, 54 settled, 13 open. Locked gaps $1.88 a day over 10 days. Makers 0.0014 a dollar on 2621157 settled trades
+Funding watch: book's carry spread +38.4% a year over 30 days, usually +19.9%. HYPE funding +11.8%
+Runner paper: last traded 13.0 h ago, latest cycle traded on schedule, peak equity 10,277.15, hedge gap 0.0
+  cash: +67% of equity idle, lent at 2.72% under portfolio margin, +1.81% a year that no score counts
+Runner stack: last traded 7.0 h ago, latest cycle traded on fade, peak equity 10,399.43, hedge gap -0.0
+  full size book: 17 weekend legs held, funding received 36.84, margin use 0.525, isolated cash 6% of equity
+  cash: -6% of equity borrowed at 5.00%, -0.29% a year that no score counts
+Runner stack TESTNET: handed over to stack_max at 2026-11-15T02:08 UTC; its record ends there
+Runner stack_c: last traded 7.0 h ago, latest cycle traded on funding stop: SKR at -0.40 %/h, peak equity 10,283.14, hedge gap 0.0
+  full size book: 17 weekend legs held, funding received 42.50, margin use 0.613, isolated cash 6% of equity
+  cash: -6% of equity borrowed at 5.00%, -0.29% a year that no score counts
+  funding stopped (held out): SKR short at -0.40 %/h, 1 h ago
+Runner stack_n: last traded 7.0 h ago, latest cycle traded on funding stop: SKR at -0.40 %/h, peak equity 10,103.73, hedge gap 0.0
+  full size book: 17 weekend legs held, funding received 25.96, margin use 0.705, isolated cash 6% of equity
+  cash: -6% of equity borrowed at 5.00%, -0.29% a year that no score counts
+  funding stopped (held out): INIT short at -0.13 %/h, 140 h ago, calm 2 of 24 h; SKR short at -0.40 %/h, 1 h ago
+Runner stack_max: last traded 6.0 h ago, latest cycle traded on funding stop: SKR at -0.40 %/h, peak equity 10,295.70, hedge gap -0.0
+  full size book: 9 weekend legs held, funding received 32.62, margin use 0.693, isolated cash 5% of equity
+  cash: -5% of equity borrowed at 5.00%, -0.24% a year that no score counts
+  funding stopped (held out): INIT short at -0.13 %/h, 140 h ago, calm 2 of 24 h; SKR short at -0.40 %/h, 1 h ago
+Runner stack_max TESTNET: ok 0.8 h ago, latest cycle traded, equity 1015.97; average slippage +6.0 bp over 181 real fills against 2.0 bp assumed on paper, fees 4.5 bp against 4.5
+  testnet legs AAVE,AERO,APT,ARB,AVAX,BNB,CC,CHIP,ETH,FARTCOIN,FIL,GRASS,HBAR,ICP,MON,MORPHO,NIL,ONDO,PAXG,PENGU,PONS,PUMP,RENDER,RUNE,SOL,SPX,TIA,TRUMP,USELESS,VVV,WLFI,XMR,XPL,kPEPE; paper shadow legs (no testnet market) BCH,BTC,CRV,DOT,ENA,ETHFI,FET,HYPE,JUP,LDO,LINK,MEGA,PYTH,SEI,STRK,SUI,TAO,TRX,XLM,XRP,ZEC,xyz:CL,xyz:COPPER,xyz:EUR,xyz:EWJ,xyz:JPY,xyz:NATGAS,xyz:SILVER,xyz:SP500,xyz:TLT,xyz:XYZ100; spot paper shadow
+  testnet against paper, same span to 2026-11-15 21h: testnet +1.81%, paper +1.00%, gap +0.81% = testnet prices +1.96%, tracking -0.45%, funding testnet unavailable, funding tracking -0.10%, fees and slippage -0.54%, paper costs +0.03%, rest -0.09% (python -m apex.live.testnet_gap)
+  funding stopped (held out): INIT short at -0.13 %/h, 140 h ago, calm 2 of 24 h
+Runner stack_max_1k: last traded 7.0 h ago, latest cycle traded on fade, peak equity 10,117.77, hedge gap -0.0
+  full size book: 9 weekend legs held, funding received 8.38, margin use 0.723, isolated cash 4% of equity
+  cash: -4% of equity borrowed at 5.00%, -0.22% a year that no score counts
+Runner stack_max_1k TESTNET: handed over to stack at 2026-11-13T06:29 UTC; its record ends there
+Runner stack_lab: last traded 6.0 h ago, latest cycle traded on funding stop: SKR at -0.40 %/h, peak equity 10,405.85, hedge gap 0.0
+  full size book: 16 weekend legs held, funding received 43.13, margin use 0.557, isolated cash 3% of equity
+  cash: -3% of equity borrowed at 5.00%, -0.15% a year that no score counts
+  funding stopped (held out): SKR short at -0.40 %/h, 1 h ago
+fast watch: last ran 8m ago, ok
+Recorder: last write 0.2 min ago, 10.9 days of tape, 5.71 GB
+Tape coverage since it started: 98% of hours
+Disk free: 115 GB
+Memory free including page file: 41 GB
+
+Needs attention:
+ - markets out of growth mode pay ten times the fee: io:PRL. The builder market books assume the lower fee

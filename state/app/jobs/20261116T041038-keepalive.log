@@ -1,0 +1,8 @@
+Stop-Process : Cannot stop process "python (4240)" because of the following error: Access is denied
+At C:\Users\User\apex-trading-system\scripts\keepalive.ps1:107 char:17
++                 Stop-Process -Id $procId -Force
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : CloseError: (System.Diagnostics.Process (python):Process) [Stop-Process], ProcessCommand 
+   Exception
+    + FullyQualifiedErrorId : CouldNotStopProcess,Microsoft.PowerShell.Commands.StopProcessCommand
+ 

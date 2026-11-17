@@ -1,0 +1,62 @@
+{
+ "ran": "2026-11-17T01:08:49",
+ "ready": false,
+ "items": [
+  {
+   "key": "limits",
+   "ok": true,
+   "label": "Limits set",
+   "detail": "cap $5,000, flatten at 10% drawdown or a 3% day"
+  },
+  {
+   "key": "address",
+   "ok": false,
+   "label": "Account address entered",
+   "detail": "enter the mainnet account's address in the app"
+  },
+  {
+   "key": "agent",
+   "ok": false,
+   "label": "API wallet (agent) address entered",
+   "detail": "create an API wallet on app.hyperliquid.xyz and enter its address"
+  },
+  {
+   "key": "launcher",
+   "ok": false,
+   "label": "Key launcher in place",
+   "detail": "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner)"
+  },
+  {
+   "key": "testnet",
+   "ok": false,
+   "label": "stack_combo healthy on the testnet",
+   "detail": "testnet copy fallback_paper 0.8 h ago"
+  },
+  {
+   "key": "approved",
+   "ok": true,
+   "label": "Owner-approved shares",
+   "detail": "9 sleeves approved, carry at 1.50x, 3 waiting"
+  },
+  {
+   "key": "dry_run",
+   "ok": false,
+   "label": "Dry run passed in the last 24 h",
+   "detail": "preview only, nothing approved yet: 74 orders, gross 1.99x. Approve shares, then run it again"
+  },
+  {
+   "key": "armed",
+   "ok": false,
+   "label": "Armed by the owner",
+   "detail": "type ARM MAINNET $5,000 once everything above is green"
+  },
+  {
+   "key": "halt",
+   "ok": true,
+   "label": "No HALT or FLATTEN",
+   "detail": ""
+  }
+ ],
+ "account": null,
+ "cap_usd": 5000.0
+}

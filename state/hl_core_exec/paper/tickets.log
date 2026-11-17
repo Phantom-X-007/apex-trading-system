@@ -12,3 +12,5 @@
 2026-11-15T14:07:07.055148 state\hl_core_exec\paper hlcore-2026-11-14-2026111514 paper: 2 order(s), equity $10,239.50, day loss +0.35% (new risk stops at 1.50%), 0 sent today before this
   ORDER 1/2 PASS: BUY 1.29497 HYPE at about 67.3415, $87.21 (0.9% of equity), market IOC, reduce-only, cuts a short
   ORDER 2/2 PASS: SELL 100.717 ASTER at about 0.52769, $53.15 (0.5% of equity), market IOC, adds to a short toward -0.0260
+2026-11-16T10:07:32.241579 state\hl_core_exec\paper hlcore-2026-11-15-2026111610 paper: 1 order(s), equity $10,236.58, day loss +0.16% (new risk stops at 1.50%), 0 sent today before this
+  ORDER 1/1 PASS: SELL 266.669 ENA at about 0.11671, $31.12 (0.3% of equity), market IOC, adds to a short toward -0.0085

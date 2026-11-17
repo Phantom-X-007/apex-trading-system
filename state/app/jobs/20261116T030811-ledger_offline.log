@@ -1,0 +1,23 @@
+Ledger state/ledger: 187 lines, last 2026-11-16T02:07:53Z
+Chain and numbers: OK
+Outside time-stamps: 187 lines covered by a verified time-stamp, 0 not in time, 0 with a time read but not verified, 32 OpenTimestamps proofs still waiting for Bitcoin, 183 lines with a Bitcoin proof (not checked offline)
+The code that sets the targets changed at lines 1, 2, 3, 4, 5, 9, 10, 14, 23, 26, 49, 69, 72, 73, 77, 78, 91, 93, 94, 96, 97, 99, 115, 163: compare each line's code hashes to see which files
+Run with --online to check the Bitcoin blocks, and the funding and prices against Hyperliquid's public data.
+full_stack_b  registered 2026-11-07, in this ledger since 2026-11-08T03:16Z, 8.0 days, 8.0 of them proven
+  proven: 186 intervals, +2.68: +0.03%, max drawdown 2.79%, worst day -0.75%, Sharpe 0.14
+  unproven: 0 intervals (0 hours) not covered in time by a verified time-stamp, +0.00, left out of every figure here
+  equity over all intervals, proven or not: 10,002.68 from 10,000
+  its backtest (91.2% a year at 16.5% vol) puts 8 proven days at -2.56% to +5.57% (90 %): inside
+  rule: 26 weeks, a gain with Sharpe above 0.5, drawdown under 25 %. Verdict now, on proven intervals: COLLECTING
+  outside audit's planning range: 5% to 25% a year
+  funding and borrow are modelled: the venue's published rates on the units held, each settlement at the close of its hour's public candle (the oracle price has no public history); borrow at the venue's USDC rate on modelled margin
+hl_core  registered 2026-11-05, in this ledger since 2026-11-08T03:16Z, 8.0 days, 8.0 of them proven
+  proven: 186 intervals, +163.96: +1.64%, max drawdown 0.94%, worst day -0.35%, Sharpe 9.19
+  unproven: 0 intervals (0 hours) not covered in time by a verified time-stamp, +0.00, left out of every figure here
+  equity over all intervals, proven or not: 10,163.96 from 10,000
+  its backtest (12.9% a year at 5.2% vol) puts 8 proven days at -0.99% to +1.54% (90 %): above
+  rule: 12 weeks, at least 4 % a year, drawdown under 10 %, no day under -3 %. Verdict now, on proven intervals: COLLECTING
+  outside audit's planning range: 3% to 8% a year
+  funding and borrow are modelled: the venue's published rates on the units held, each settlement at the close of its hour's public candle (the oracle price has no public history); borrow at the venue's USDC rate on modelled margin
+Newest line: 186, hash ead7b40cb589ba0fbf0fc87a2c41587009e7b6d32e25e54a7d015452501cc789. Whoever judges the record keeps this; any ledger shown later must contain it
+PASS

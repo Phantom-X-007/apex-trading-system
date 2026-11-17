@@ -1,2 +1,4 @@
 {"sunday": "2026-11-08", "size": 10000.0, "legs": 18, "measured": 17, "weight_measured": 0.9187691897742389, "real_bp": 3.6247981701300134, "assumed_bp": 12.485322008938295}
 {"sunday": "2026-11-08", "size": 100000.0, "legs": 18, "measured": 16, "weight_measured": 0.8635060513755761, "real_bp": 6.063516024431121, "assumed_bp": 11.748399271196753}
+{"sunday": "2026-11-15", "size": 10000.0, "legs": 18, "measured": 18, "weight_measured": 1.0000000000000002, "real_bp": 5.130405848850808, "assumed_bp": 17.624663745480664}
+{"sunday": "2026-11-15", "size": 100000.0, "legs": 18, "measured": 17, "weight_measured": 0.9696989065506987, "real_bp": 8.255415348746963, "assumed_bp": 17.425447619409052}

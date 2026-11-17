@@ -1,0 +1,135 @@
+........................................................................ [  3%]
+........................................................................ [  7%]
+........................................................................ [ 10%]
+........................................................................ [ 14%]
+........................................................................ [ 18%]
+........................................................................ [ 21%]
+........................................................................ [ 25%]
+........................................................................ [ 29%]
+........................................................................ [ 32%]
+........................................................................ [ 36%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 47%]
+.................................................FF..................... [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 58%]
+........................................................................ [ 62%]
+........................................................................ [ 65%]
+........................................................................ [ 69%]
+........................................................................ [ 73%]
+........................................................................ [ 76%]
+........................................................................ [ 80%]
+........................................................................ [ 84%]
+........................................................................ [ 87%]
+........................................................................ [ 91%]
+........................................................................ [ 95%]
+........................................................................ [ 98%]
+..........................                                               [100%]
+================================== FAILURES ===================================
+_______________ test_alert_goes_to_the_webhook_when_one_is_set ________________
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1344/test_alert_goes_to_the_webhook0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000023D2D1FC3D0>
+
+    def test_alert_goes_to_the_webhook_when_one_is_set(tmp_path, monkeypatch):
+        import requests
+        sent = {}
+    
+        class Ok:
+            def raise_for_status(self):
+                pass
+    
+        monkeypatch.setenv("APEX_ALERT_URL", "https://example.invalid/topic")
+        monkeypatch.setattr(requests, "post", lambda url, data, timeout: sent.update(url=url, data=data) or Ok())
+        monkeypatch.setattr(hl_status, "ALERT_LOG", tmp_path / "a.log")
+        monkeypatch.setattr(hl_status.sys, "platform", "linux")
+>       hl_status.popup("recorder stopped")
+
+C:\Users\User\apex-trading-system\tests\test_hl_status.py:192: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+text = 'recorder stopped'
+
+    def popup(text: str) -> None:
+        """A message on the owner's screen, with a line in logs/hl_alerts.log to show it was sent. Windows only for the message."""
+        ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(ALERT_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
+        from .alert_config import alert_url
+        url = alert_url()                                # the env var, or the topic set on the Phones page: a private ntfy topic
+        sent = False
+        if url:
+            import requests
+>           requests.post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "chart_with_upwards_trend"}, timeout=15).raise_for_status()
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           TypeError: test_alert_goes_to_the_webhook_when_one_is_set.<locals>.<lambda>() got an unexpected keyword argument 'headers'
+
+C:\Users\User\apex-trading-system\apex\hl_status.py:508: TypeError
+_ test_a_screen_message_that_cannot_be_shown_fails_only_when_no_push_went_out _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1344/test_a_screen_message_that_can0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000023DC014EA50>
+
+    def test_a_screen_message_that_cannot_be_shown_fails_only_when_no_push_went_out(tmp_path, monkeypatch):
+        import subprocess
+        import requests
+    
+        class Ok:
+            def raise_for_status(self):
+                pass
+    
+        def no_screen(*a, **k):
+            raise subprocess.CalledProcessError(1, "msg.exe")
+    
+        monkeypatch.setattr(hl_status, "ALERT_LOG", tmp_path / "a.log")
+        monkeypatch.setattr(hl_status.sys, "platform", "win32")
+        monkeypatch.setattr(hl_status.subprocess, "run", no_screen)
+        monkeypatch.delenv("APEX_ALERT_URL", raising=False)
+        with pytest.raises(subprocess.CalledProcessError):        # nothing reached anyone: the hour must try again
+            hl_status.popup("recorder stopped")
+        monkeypatch.setenv("APEX_ALERT_URL", "https://example.invalid/topic")
+        monkeypatch.setattr(requests, "post", lambda url, data, timeout: Ok())
+>       hl_status.popup("recorder stopped")                       # the push went out: no error
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+C:\Users\User\apex-trading-system\tests\test_hl_status.py:215: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+text = 'recorder stopped'
+
+    def popup(text: str) -> None:
+        """A message on the owner's screen, with a line in logs/hl_alerts.log to show it was sent. Windows only for the message."""
+        ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(ALERT_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
+        from .alert_config import alert_url
+        url = alert_url()                                # the env var, or the topic set on the Phones page: a private ntfy topic
+        sent = False
+        if url:
+            import requests
+>           requests.post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "chart_with_upwards_trend"}, timeout=15).raise_for_status()
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           TypeError: test_a_screen_message_that_cannot_be_shown_fails_only_when_no_push_went_out.<locals>.<lambda>() got an unexpected keyword argument 'headers'
+
+C:\Users\User\apex-trading-system\apex\hl_status.py:508: TypeError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_hl_status.py::test_alert_goes_to_the_webhook_when_one_is_set
+FAILED tests/test_hl_status.py::test_a_screen_message_that_cannot_be_shown_fails_only_when_no_push_went_out
+2 failed, 1968 passed, 112 warnings in 311.15s (0:05:11)

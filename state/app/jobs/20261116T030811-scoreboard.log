@@ -1,0 +1,85 @@
+Book              Days    Return   Max DD  Worst day  Verdict     Backtest
+full_stack           8    +5.39%    0.00%     +0.18%  COLLECTING  65.5 % a year, 10 months, passed
+full_stack_7         8    +3.87%    0.11%     -0.11%  COLLECTING  71.0 % a year, 10 months, carry on all seven weekdays, seen dates
+full_stack_w         8    +4.23%    0.24%     -0.24%  COLLECTING  82.0 % a year, 10 months, carry on 100 coins and all seven weekdays, seen dates
+full_stack_c         8    +4.08%    0.21%     -0.21%  COLLECTING  full_stack_w with no coin past 5 % of capital. Holdout Sharpe of its carry 1.96 against 1.97
+full_stack_c2        8    +3.51%    0.45%     -0.26%  COLLECTING  full_stack_c with carry at 20 % vol and the same cap per coin, cluster 148
+full_stack_u         8    +2.36%    0.45%     -0.33%  COLLECTING  full_stack_c plus the unlock book, cluster 150, seen dates
+unlock_hl            8    -1.66%    1.97%     -0.57%  COLLECTING  1.77 then 0.60 on this venue's coins, survives; 0.82 then 1.46 on Binance's
+full_stack_u30       8    +1.14%    1.24%     -0.61%  COLLECTING  full_stack_c plus the 30-day unlock book, cluster 152, seen dates
+unlock_30_hl         8    -2.84%    3.24%     -1.14%  COLLECTING  1.80 then 1.45 on this venue's coins, survives; 1.28 then 1.50 on Binance's
+full_stack_n         8    +1.57%    1.04%     -0.56%  COLLECTING  carry and unlocks as one netted book, with HYPE and the fade, cluster 160, seen dates
+full_stack_m         8    +1.57%    1.04%     -0.56%  COLLECTING  the same, with risk moved from carry as funding shrinks, cluster 159, seen dates
+full_stack_b         8    +1.41%    1.35%     -0.60%  COLLECTING  the netted book with the unlock blend, fixed before its holdout, 91.2 %, seen dates
+full_stack_90        8    +0.99%    1.36%     -0.68%  COLLECTING  the netted book with unlock_90, chosen after seeing it, 108.2 %, seen dates
+full_stack_max       8    +8.06%    0.41%     -0.41%  COLLECTING  the sleeves summed, cluster 138, seen dates
+stack_guard          8    +5.39%    0.00%     +0.18%  COLLECTING  56.5 % a year, 10 months, no better than full_stack
+multi_fade_100       8    +2.34%    0.00%     +0.07%  COLLECTING  43.0 % a year, 10 months, passed
+multi_fade_50        8    +2.07%    0.00%     +0.07%  COLLECTING  25.7 % a year, 10 months, passed
+multi_fade_25        8    +1.94%    0.00%     +0.07%  COLLECTING  17.8 % a year, 10 months, passed
+pm_core_10           8    +2.41%    0.00%     +0.07%  COLLECTING  16.3 % a year, 22 months, passed. Lead book
+hl_core             10    +3.32%    0.00%     +0.07%  COLLECTING  12.9 % a year, 22 months, passed
+weekend_fade         3    +0.53%    0.00%     +0.00%  COLLECTING  +30.5 % over 43 weekends, passed its holdout
+weekend_nh           3    +0.53%    0.00%     +0.00%  COLLECTING  +32.0 % over 40 weekends, seen first
+multi_10             8    +2.09%    0.06%     -0.06%  COLLECTING  12.3 % a year, passed
+xs_ml_net            8    -0.07%    1.47%     -0.64%  COLLECTING  Sharpe 2.09 then 0.64 on a holdout it had partly seen. Survived, fails the gates
+night_fade           7    +1.35%    3.61%     -3.61%  COLLECTING  failed its holdout
+twin_gap             8    +0.16%    0.35%     -0.34%  COLLECTING  failed
+lever_gap            8    -1.73%    1.81%     -0.77%  COLLECTING  failed
+premium_fade         7    -5.61%    8.50%     -4.51%  COLLECTING  failed development
+overnight            7    +0.63%    0.87%     -0.87%  COLLECTING  failed development
+xyz_carry            7    -1.52%    2.57%     -0.91%  COLLECTING  failed development
+xyz_crowd            7    +1.44%    1.07%     -0.90%  COLLECTING  failed its holdout
+dex_gap              8    +0.25%    0.14%     -0.14%  COLLECTING  failed
+
+weekend_fade at real slippage: +0.61%, against +0.53% as assumed, over 1 measured weekends
+superatr_stop_1h          +3.10%                      COLLECTING  estate shadow, cluster 214, from 2026-11-09, 2 closed trades
+superatr_breadth          +0.00%                      COLLECTING  estate shadow, cluster 219, from 2026-11-09, 6 closed trades
+bayes_band                +8.91%                      COLLECTING  estate shadow, cluster 231, from 2026-11-09, 0 closed trades
+chassis_robot_breakout          +8.13%                      COLLECTING  estate shadow, cluster 235, from 2026-11-09, 0 closed trades
+chassis_refined_gold          +8.13%                      COLLECTING  estate shadow, cluster 235, from 2026-11-09, 0 closed trades
+lab_bayesian_trend          +1.88%                      COLLECTING  estate shadow, cluster 225, from 2026-11-09, 3 closed trades
+lab_scalp_slayer          +0.00%                      COLLECTING  estate shadow, cluster 225, from 2026-11-09, 0 closed trades
+lab_super_volume          +0.17%                      COLLECTING  estate shadow, cluster 225, from 2026-11-09, 1 closed trades
+lab_scalper_dd            +0.00%                      COLLECTING  estate shadow, cluster 225, from 2026-11-09, 0 closed trades
+lab_robot_momentum          +0.00%                      COLLECTING  estate shadow, cluster 225, from 2026-11-09, 11 closed trades
+lab_blend                 +0.00%                      COLLECTING  estate shadow, cluster 225, from 2026-11-09, 15 closed trades
+
+Order runners (orders at the hour's prices, funding charged, at the size really held; the testnet line is real fills on demo money)
+Runner              Days    Return   Max DD
+paper               10.5    +2.40%    0.13%  equity  10,239.50  scored hl_core +3.32% over 10 days  equity as of its last trade, 11-15 14:07 UTC (13.0 h ago)
+stack                9.4    +3.02%    0.53%  equity  10,301.91  scored full_stack +5.39% over 8 days  equity as of its last trade, 11-15 20:07 UTC (7.0 h ago)
+stack_c              8.4    +1.71%    0.94%  equity  10,171.33  scored full_stack_c +4.08% over 8 days
+stack_n              8.4    -0.22%    1.82%  equity   9,978.22  scored full_stack_n +1.57% over 8 days
+stack_max            7.5    +2.09%    1.16%  equity  10,208.55  scored full_stack_max +8.06% over 8 days
+stack_max_1k         2.8    +0.39%    0.76%  equity  10,039.42  equity as of its last trade, 11-15 20:07 UTC (7.0 h ago)
+stack_lab            7.8    +2.52%    1.57%  equity  10,251.53
+stack_max/testnet    6.7    +1.81%    2.66%  equity   1,015.97  (1 transfer left out)  equity as of its last trade, 11-15 21:19 UTC (5.8 h ago)
+  same span 2026-11-09 05:05 to 2026-11-15 21:19 UTC: testnet copy +1.81%, stack_max paper +1.00% (modelled over those hours), gap +0.81%
+  stack_max journal over its nearest cycles, 11-09 02:06 to 11-15 21:07 UTC: -0.07% against the copy's 11-09 05:03 to 11-15 21:19
+stack/testnet        1.6    +1.61%    0.55%  equity     998.45  record ended 11-14 20:20 UTC, handed over to stack_max
+  same span 2026-11-13 06:29 to 2026-11-14 20:20 UTC: testnet copy +1.61%, stack paper +1.76% (modelled over those hours), gap -0.15%
+  stack journal over its nearest cycles, 11-12 14:07 to 11-14 08:07 UTC: -0.19% against the copy's 11-13 06:29 to 11-14 20:20
+  A runner under its scored book is mostly the weekend fade: scored at full size, held at the stress-tested size. Quote the runner.
+
+Forward ledger (units, real mids, modelled funding and borrow, verified outside time-stamps): verifies offline; ledger_verify --online checks it against the venue
+full_stack_b  registered 2026-11-07, in this ledger since 2026-11-08T03:16Z, 8.0 days, 8.0 of them proven
+  proven: 186 intervals, +2.68: +0.03%, max drawdown 2.79%, worst day -0.75%, Sharpe 0.14
+  unproven: 0 intervals (0 hours) not covered in time by a verified time-stamp, +0.00, left out of every figure here
+  equity over all intervals, proven or not: 10,002.68 from 10,000
+  its backtest (91.2% a year at 16.5% vol) puts 8 proven days at -2.56% to +5.57% (90 %): inside
+  rule: 26 weeks, a gain with Sharpe above 0.5, drawdown under 25 %. Verdict now, on proven intervals: COLLECTING
+  outside audit's planning range: 5% to 25% a year
+  funding and borrow are modelled: the venue's published rates on the units held, each settlement at the close of its hour's public candle (the oracle price has no public history); borrow at the venue's USDC rate on modelled margin
+hl_core  registered 2026-11-05, in this ledger since 2026-11-08T03:16Z, 8.0 days, 8.0 of them proven
+  proven: 186 intervals, +163.96: +1.64%, max drawdown 0.94%, worst day -0.35%, Sharpe 9.19
+  unproven: 0 intervals (0 hours) not covered in time by a verified time-stamp, +0.00, left out of every figure here
+  equity over all intervals, proven or not: 10,163.96 from 10,000
+  its backtest (12.9% a year at 5.2% vol) puts 8 proven days at -0.99% to +1.54% (90 %): above
+  rule: 12 weeks, at least 4 % a year, drawdown under 10 %, no day under -3 %. Verdict now, on proven intervals: COLLECTING
+  outside audit's planning range: 3% to 8% a year
+  funding and borrow are modelled: the venue's published rates on the units held, each settlement at the close of its hour's public candle (the oracle price has no public history); borrow at the venue's USDC rate on modelled margin
+  full_stack_b's scored record over the same days: +0.85%
+  hl_core's scored record over the same days: +2.15%
+
+Paper only. No real money. A forward return under about 12 weeks says almost nothing.

@@ -1,0 +1,76 @@
+{
+  "at": "2026-11-16T03:08:12.237777+00:00",
+  "services": {
+    "recorder": {
+      "status": "unverified",
+      "instances": []
+    },
+    "testnet": {
+      "status": "unverified",
+      "instances": []
+    },
+    "watch": {
+      "status": "unverified",
+      "instances": []
+    },
+    "outcome_trades": {
+      "status": "unverified",
+      "instances": []
+    },
+    "outcome_books": {
+      "status": "unverified",
+      "instances": []
+    }
+  },
+  "tape": {
+    "bbo": {
+      "latest_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\bbo\\2026-11-16\\03.csv.gz",
+      "latest_write_age_s": 0,
+      "status": "ok",
+      "validated_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\bbo\\2026-11-16\\02.csv.gz",
+      "rows": 305530,
+      "coins": 134,
+      "malformed_rows": 0,
+      "latest_event_ms": 1794797999970.0
+    },
+    "book": {
+      "latest_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\book\\2026-11-16\\03.csv.gz",
+      "latest_write_age_s": 0,
+      "status": "ok",
+      "validated_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\book\\2026-11-16\\02.csv.gz",
+      "rows": 1558560,
+      "coins": 134,
+      "malformed_rows": 0,
+      "latest_event_ms": 1794797994167.0
+    },
+    "ctx": {
+      "latest_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\ctx\\2026-11-16\\03.csv.gz",
+      "latest_write_age_s": 0,
+      "status": "ok",
+      "validated_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\ctx\\2026-11-16\\02.csv.gz",
+      "rows": 7874,
+      "coins": 134,
+      "malformed_rows": 0,
+      "latest_event_ms": 1794797999855.0
+    },
+    "trades": {
+      "latest_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\trades\\2026-11-16\\03.csv.gz",
+      "latest_write_age_s": 0,
+      "status": "ok",
+      "validated_file": "C:\\Users\\User\\apex-trading-system\\data\\hl\\tape\\trades\\2026-11-16\\02.csv.gz",
+      "rows": 229241,
+      "coins": 134,
+      "malformed_rows": 0,
+      "latest_event_ms": 1794797999970.0
+    }
+  },
+  "attention": [
+    "recorder: unverified",
+    "testnet: unverified",
+    "watch: unverified",
+    "outcome_trades: unverified",
+    "outcome_books: unverified",
+    "7 Python processes inaccessible; process inventory may be incomplete"
+  ],
+  "scope": "Local processes and one closed hour per tape kind. Source mtimes indicate possible release drift, not proof of loaded code. Scheduler and research verdicts are checked separately."
+}

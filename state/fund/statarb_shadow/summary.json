@@ -1,0 +1,491 @@
+{
+ "ran": "2026-11-16T23:14:26",
+ "start": "2026-11-16",
+ "capital": 0,
+ "rules": "docs/HL_EDGE.md section 72",
+ "books": {
+  "xa_pairs": {
+   "weeks": 0,
+   "verdict_weeks": 12,
+   "total_return": 0.0,
+   "max_dd": 0.0,
+   "worst_day": 0.0,
+   "days": 0,
+   "verdict": "COLLECTING"
+  },
+  "xa_pairs_gated": {
+   "weeks": 0,
+   "verdict_weeks": 12,
+   "total_return": 0.0,
+   "max_dd": 0.0,
+   "worst_day": 0.0,
+   "days": 0,
+   "verdict": "COLLECTING"
+  },
+  "twin_gated": {
+   "weeks": 0,
+   "verdict_weeks": 12,
+   "total_return": 0.0,
+   "max_dd": 0.0,
+   "worst_day": 0.0,
+   "days": 0,
+   "verdict": "COLLECTING"
+  },
+  "lever_gated": {
+   "weeks": 0,
+   "verdict_weeks": 12,
+   "total_return": 0.0,
+   "max_dd": 0.0,
+   "worst_day": 0.0,
+   "days": 0,
+   "verdict": "COLLECTING"
+  },
+  "twin_tape": {
+   "weeks": 0,
+   "verdict_weeks": 12,
+   "total_return": 0.0,
+   "max_dd": 0.0,
+   "worst_day": 0.0,
+   "days": 0,
+   "verdict": "COLLECTING",
+   "trades": 0
+  },
+  "twin_maker": {
+   "weeks": 0,
+   "verdict_weeks": 12,
+   "total_return": 0.0,
+   "max_dd": 0.0,
+   "worst_day": 0.0,
+   "days": 0,
+   "verdict": "COLLECTING",
+   "trades": 0
+  },
+  "twin_tight": {
+   "weeks": 0,
+   "verdict_weeks": 12,
+   "total_return": 0.0,
+   "max_dd": 0.0,
+   "worst_day": 0.0,
+   "days": 0,
+   "verdict": "COLLECTING",
+   "trades": 0
+  }
+ },
+ "holding": {
+  "xa_pairs": [],
+  "xa_pairs_gated": [],
+  "twin_tape": [
+   {
+    "spread": "SKHX/SKHY",
+    "since": "2026-11-16 01:10:00",
+    "side": "long a, short b",
+    "gap_at_entry": -1.12
+   },
+   {
+    "spread": "JP225/EWJ",
+    "since": "2026-11-16 02:00:00",
+    "side": "long a, short b",
+    "gap_at_entry": -1.0
+   }
+  ],
+  "twin_maker": [
+   {
+    "spread": "SKHX/SKHY",
+    "since": "2026-11-16 01:10:00",
+    "side": "long a, short b",
+    "gap_at_entry": -1.12
+   },
+   {
+    "spread": "JP225/EWJ",
+    "since": "2026-11-16 02:00:00",
+    "side": "long a, short b",
+    "gap_at_entry": -1.0
+   }
+  ],
+  "twin_tight": [
+   {
+    "spread": "SKHX/SKHY",
+    "since": "2026-11-16 00:00:00",
+    "side": "long a, short b",
+    "gap_at_entry": -0.35
+   },
+   {
+    "spread": "JP225/EWJ",
+    "since": "2026-11-16 00:40:00",
+    "side": "long a, short b",
+    "gap_at_entry": -0.62
+   },
+   {
+    "spread": "KR200/EWY",
+    "since": "2026-11-16 02:35:00",
+    "side": "long a, short b",
+    "gap_at_entry": -0.5
+   }
+  ]
+ },
+ "now": [
+  {
+   "spread": "gold_silver",
+   "family": "commodities",
+   "a": [
+    "xyz:GOLD"
+   ],
+   "b": [
+    "xyz:SILVER"
+   ],
+   "z": null,
+   "beta": 0.391,
+   "resid_bp": null,
+   "round_trip_bp": 27.0,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "platinum_palladium",
+   "family": "commodities",
+   "a": [
+    "xyz:PLATINUM"
+   ],
+   "b": [
+    "xyz:PALLADIUM"
+   ],
+   "z": null,
+   "beta": 0.932,
+   "resid_bp": null,
+   "round_trip_bp": 34.4,
+   "carry_7d_bp": 0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "wti_brent",
+   "family": "commodities",
+   "a": [
+    "xyz:CL"
+   ],
+   "b": [
+    "xyz:BRENTOIL"
+   ],
+   "z": null,
+   "beta": 0.9,
+   "resid_bp": null,
+   "round_trip_bp": 7.2,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "platinum_gold",
+   "family": "commodities",
+   "a": [
+    "xyz:PLATINUM"
+   ],
+   "b": [
+    "xyz:GOLD"
+   ],
+   "z": null,
+   "beta": 1.38,
+   "resid_bp": null,
+   "round_trip_bp": 50.9,
+   "carry_7d_bp": 0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "sp500_xyz100",
+   "family": "indices",
+   "a": [
+    "xyz:SP500"
+   ],
+   "b": [
+    "xyz:XYZ100"
+   ],
+   "z": null,
+   "beta": 0.429,
+   "resid_bp": null,
+   "round_trip_bp": 5.4,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "xyz100_megacaps",
+   "family": "indices",
+   "a": [
+    "xyz:XYZ100"
+   ],
+   "b": [
+    "xyz:NVDA",
+    "xyz:AAPL",
+    "xyz:MSFT",
+    "xyz:AMZN",
+    "xyz:GOOGL",
+    "xyz:META",
+    "xyz:TSLA"
+   ],
+   "z": null,
+   "beta": 1.103,
+   "resid_bp": null,
+   "round_trip_bp": 13.4,
+   "carry_7d_bp": 0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "eur_gbp",
+   "family": "currencies",
+   "a": [
+    "xyz:EUR"
+   ],
+   "b": [
+    "xyz:GBP"
+   ],
+   "z": null,
+   "beta": 0.951,
+   "resid_bp": null,
+   "round_trip_bp": 34.7,
+   "carry_7d_bp": -0.0,
+   "liquid": false,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "eur_jpy",
+   "family": "currencies",
+   "a": [
+    "xyz:EUR"
+   ],
+   "b": [
+    "xyz:JPY"
+   ],
+   "z": null,
+   "beta": 0.2,
+   "resid_bp": null,
+   "round_trip_bp": 21.4,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "nvda_amd",
+   "family": "sector peers",
+   "a": [
+    "xyz:NVDA"
+   ],
+   "b": [
+    "xyz:AMD"
+   ],
+   "z": null,
+   "beta": 0.2,
+   "resid_bp": null,
+   "round_trip_bp": 5.4,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "mu_sndk",
+   "family": "sector peers",
+   "a": [
+    "xyz:MU"
+   ],
+   "b": [
+    "xyz:SNDK"
+   ],
+   "z": null,
+   "beta": 0.528,
+   "resid_bp": null,
+   "round_trip_bp": 5.8,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "aapl_msft",
+   "family": "sector peers",
+   "a": [
+    "xyz:AAPL"
+   ],
+   "b": [
+    "xyz:MSFT"
+   ],
+   "z": null,
+   "beta": 0.2,
+   "resid_bp": null,
+   "round_trip_bp": 9.4,
+   "carry_7d_bp": 0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "googl_meta",
+   "family": "sector peers",
+   "a": [
+    "xyz:GOOGL"
+   ],
+   "b": [
+    "xyz:META"
+   ],
+   "z": null,
+   "beta": 1.22,
+   "resid_bp": null,
+   "round_trip_bp": 17.3,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "coin_hood",
+   "family": "sector peers",
+   "a": [
+    "xyz:COIN"
+   ],
+   "b": [
+    "xyz:HOOD"
+   ],
+   "z": null,
+   "beta": 1.282,
+   "resid_bp": null,
+   "round_trip_bp": 40.6,
+   "carry_7d_bp": 0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "mstr_coin",
+   "family": "sector peers",
+   "a": [
+    "xyz:MSTR"
+   ],
+   "b": [
+    "xyz:COIN"
+   ],
+   "z": null,
+   "beta": 0.795,
+   "resid_bp": null,
+   "round_trip_bp": 48.2,
+   "carry_7d_bp": 0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  },
+  {
+   "spread": "tsm_nvda",
+   "family": "sector peers",
+   "a": [
+    "xyz:TSM"
+   ],
+   "b": [
+    "xyz:NVDA"
+   ],
+   "z": null,
+   "beta": 0.273,
+   "resid_bp": null,
+   "round_trip_bp": 18.8,
+   "carry_7d_bp": -0.0,
+   "liquid": true,
+   "signal": "none",
+   "plain_would_enter": false,
+   "gated_would_enter": false
+  }
+ ],
+ "bar": "2026-11-16 12:00:00",
+ "backtest": {
+  "xa_pairs": {
+   "dev_sharpe": -1.9927144349167025,
+   "before_cost_sharpe": -1.3670709508308188,
+   "late_sharpe": -1.9422303090963806,
+   "double_cost_sharpe": -2.607735438109851,
+   "control_mean": -0.4764600844590478,
+   "dev_total": -0.12119538555592901,
+   "verdict": "FAILS development; holdout stays locked"
+  },
+  "xa_pairs_gated": {
+   "dev_sharpe": -0.47350610802847165,
+   "before_cost_sharpe": -0.1067368084381176,
+   "late_sharpe": -0.3800572267676618,
+   "double_cost_sharpe": -0.8261994791449853,
+   "control_mean": -0.09354317159708056,
+   "dev_total": -0.032372716196044204,
+   "verdict": "FAILS development; holdout stays locked"
+  },
+  "twin_tape": {
+   "dev_sharpe": 15.06,
+   "before_cost_sharpe": 16.04,
+   "late_sharpe": 15.9,
+   "double_cost_sharpe": 13.58,
+   "control_mean": -0.61,
+   "dev_total": 0.01123,
+   "trades": 8,
+   "verdict": "too few trades to read",
+   "window": "2026-11-06 to 2026-11-16"
+  },
+  "twin_maker": {
+   "dev_sharpe": 15.4,
+   "before_cost_sharpe": 16.21,
+   "late_sharpe": 15.73,
+   "double_cost_sharpe": 12.29,
+   "control_mean": -1.92,
+   "dev_total": 0.01035,
+   "trades": 8,
+   "verdict": "too few trades to read",
+   "window": "2026-11-06 to 2026-11-16"
+  },
+  "twin_tight": {
+   "dev_sharpe": 9.89,
+   "before_cost_sharpe": 12.07,
+   "late_sharpe": 10.36,
+   "double_cost_sharpe": 6.34,
+   "control_mean": -3.38,
+   "dev_total": 0.01167,
+   "trades": 20,
+   "verdict": "promising",
+   "window": "2026-11-06 to 2026-11-16"
+  },
+  "twin_gated": {
+   "dev_sharpe": -0.1966667643857928,
+   "before_cost_sharpe": 1.800375096627423,
+   "late_sharpe": -0.3966064655169053,
+   "double_cost_sharpe": -2.1679502930658,
+   "control_mean": -1.9160612154359242,
+   "dev_total": -0.003698418305518647,
+   "verdict": "FAILS"
+  },
+  "lever_gated": {
+   "dev_sharpe": -2.766293420836767,
+   "before_cost_sharpe": -0.5636850547147747,
+   "late_sharpe": -2.6242118171488524,
+   "double_cost_sharpe": -4.641754354263508,
+   "control_mean": -3.377386858095684,
+   "dev_total": -0.01690852028534129,
+   "verdict": "FAILS"
+  }
+ }
+}

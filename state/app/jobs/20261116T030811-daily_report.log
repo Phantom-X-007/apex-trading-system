@@ -1,0 +1,79 @@
+# APEX daily evidence - 2026-11-16
+
+Generated 2026-11-16 03:08 UTC. Activity window ends 2026-11-16 03:08 UTC; statuses are current local snapshots, not historical reconstruction.
+
+## 1. Headline
+
+Operational monitoring only; running returns are not research evidence.
+
+- Testnet: Testnet equity 1,015.97 at 2026-11-15 21:19:59.997340 UTC; day change unavailable: missing boundary or current-day mark
+- Runners: Order runners (orders at the hour's prices, funding charged, at the size really held; the testnet line is real fills on demo money)
+- Runners: Runner              Days    Return   Max DD
+- Runners: paper               10.5    +2.40%    0.13%  equity  10,239.50  equity as of its last trade, 11-15 14:07 UTC (13.0 h ago)
+- Runners: stack                9.4    +3.02%    0.53%  equity  10,301.91  equity as of its last trade, 11-15 20:07 UTC (7.0 h ago)
+- Runners: stack_c              8.4    +1.71%    0.94%  equity  10,171.33
+- Runners: stack_n              8.4    -0.22%    1.82%  equity   9,978.22
+- Runners: stack_max            7.5    +2.09%    1.16%  equity  10,208.55
+- Runners: stack_max_1k         2.8    +0.39%    0.76%  equity  10,039.42  equity as of its last trade, 11-15 20:07 UTC (7.0 h ago)
+- Runners: stack_lab            7.8    +2.52%    1.57%  equity  10,251.53
+- Runners: stack_max/testnet    6.7    +1.81%    2.66%  equity   1,015.97  (1 transfer left out)  equity as of its last trade, 11-15 21:19 UTC (5.8 h ago)
+- Runners:   same span 2026-11-09 05:05 to 2026-11-15 21:19 UTC: testnet copy +1.81%, stack_max paper +1.00% (modelled over those hours), gap +0.81%
+- Runners:   stack_max journal over its nearest cycles, 11-09 02:06 to 11-15 21:07 UTC: -0.07% against the copy's 11-09 05:03 to 11-15 21:19
+- Runners: stack/testnet        1.6    +1.61%    0.55%  equity     998.45  record ended 11-14 20:20 UTC, handed over to stack_max
+- Runners:   same span 2026-11-13 06:29 to 2026-11-14 20:20 UTC: testnet copy +1.61%, stack paper +1.76% (modelled over those hours), gap -0.15%
+- Runners:   stack journal over its nearest cycles, 11-12 14:07 to 11-14 08:07 UTC: -0.19% against the copy's 11-13 06:29 to 11-14 20:20
+- Ledger: Forward ledger (units, real mids, modelled funding and borrow, verified outside time-stamps): verifies offline; ledger_verify --online checks it against the venue
+- Ledger: full_stack_b  registered 2026-11-07, in this ledger since 2026-11-08T03:16Z, 8.0 days, 8.0 of them proven; proven: 186 intervals, +2.68: +0.03%, max drawdown 2.79%, worst day -0.75%
+- Ledger: hl_core  registered 2026-11-05, in this ledger since 2026-11-08T03:16Z, 8.0 days, 8.0 of them proven; proven: 186 intervals, +163.96: +1.64%, max drawdown 0.94%, worst day -0.35%
+- Ledger online check: 2026-11-16: PASS; 185 lines, last 2026-11-16T00:07:30Z
+- Evidence copy off the PC: 2026-11-16: pushed
+- Saved testnet gap:   testnet against paper, same span to 2026-11-15 21h: testnet +1.81%, paper +1.00%, gap +0.81% = testnet prices +1.96%, tracking -0.45%, funding testnet unavailable, funding tracking -0.10%, fees and slippage -0.54%, paper costs +0.03%, rest -0.09% (python -m apex.live.testnet_gap)
+- Saved testnet gap:   execution: 148 filled; 162 minimum rejections; 647 skipped below minimum; 72 no-book rejections
+
+## 2. Data recorders
+
+- Tape bbo: last write 2026-11-16 03:08 UTC; age -0.0h; 0/24 closed hourly files missing (file presence only)
+- Tape book: last write 2026-11-16 03:08 UTC; age -0.0h; 0/24 closed hourly files missing (file presence only)
+- Tape ctx: last write 2026-11-16 03:08 UTC; age -0.0h; 0/24 closed hourly files missing (file presence only)
+- Tape trades: last write 2026-11-16 03:08 UTC; age -0.0h; 0/24 closed hourly files missing (file presence only)
+- Wallets: last write 2026-11-16 02:24 UTC; age 0.7h; 0/24 closed hourly files missing (file presence only)
+- Vaults: last write 2026-11-16 02:26 UTC; age 0.7h; 0/24 closed hourly files missing (file presence only)
+- Declared TWAP: last write 2026-11-16 02:24 UTC; age 0.7h; gaps unavailable: non-hourly archive
+- Native TWAP: last write 2026-11-16 02:25 UTC; age 0.7h; gaps unavailable: non-hourly archive
+- Gate upbit_flags: last write 2026-11-16 02:25 UTC; age 0.7h; 0/24 closed hourly files missing (file presence only)
+- Gate upbit_wallets: last write 2026-11-16 02:25 UTC; age 0.7h; 0/24 closed hourly files missing (file presence only)
+- Gate binance_gates: last write 2026-11-16 02:25 UTC; age 0.7h; 0/24 closed hourly files missing (file presence only)
+- Gate binance_borrow: last write 2026-11-16 02:25 UTC; age 0.7h; 0/24 closed hourly files missing (file presence only)
+- Vault status: Vault book: 97 hourly snapshots since 2026-11-12 01:00, newest 11-16 02:00 UTC with 58 vaults (8 HLP) and 1276 positions; signals defined from 2026-12-10, nothing scored before.
+- TWAP lifecycle: TWAP lifecycle: 465189 events archived; latest 2026-11-16 02:25:08.878013, 40/1031 wallets read, failed 0; age 0.7h. Monitored cohort only; twap_abort needs 12 nonzero coins, no evidence yet.
+
+## 3. Forward research
+
+House rule: verdicts come only at days 28/56/112/182 at t 3.9, with the registered gates. No running figures are evidence.
+
+- Forward desk status: Forward desk: scored days wallet 4, declared 4, model 3, learner 7; first look at 28 days of each. No verdict yet, and nothing here is evidence before a look
+- Families: declared: 4 scored days; next checkpoint 28 (24 remaining); learner: 5 scored days; next checkpoint 28 (23 remaining); cells range 5-7 days; model: 3 scored days; next checkpoint 28 (25 remaining); wallet: 3 scored days; next checkpoint 28 (25 remaining); cells range 3-4 days; fresh: unavailable: no scored cells in saved summary; next checkpoint 28; vault: unavailable: no scored cells in saved summary; next checkpoint 28
+- Desk books: fresh_fade: 0 scored days; next checkpoint 28 (28 remaining)
+- Desk books: whale_fresh: 3 scored days; next checkpoint 28 (25 remaining)
+- Desk books: whale_follow, whale_edge, whale_breadth, informed_flow, learner_day, desk_blend, twap_follow, kronos_day, gbm_day, kronos_whale, twap_abort, lever_fade: 4 scored days; next checkpoint 28 (24 remaining)
+- Tape lab: Tape lab: 10 scored days of tape, 13 signals, first look at 28 days. No verdict yet, and nothing here is evidence before a look
+- XYZ ORB: xyz ORB: 1 sessions scored from 2026-11-13 (6 long, 32 short trades); next look at 28 sessions; no figure is read before a look.
+- Outcome taker: outcome_taker: 1248 positions opened from 2026-11-13 03:00 UTC (807 settled, 441 open), 71 hours decided; next look day 28 at 2026-12-11; no figure is read before a look.
+
+## 4. Operations
+
+- Hourly tick: Last 24 ticks: 11-15 04:06 to 11-16 03:06 UTC; latest age 0.0h; 2 with failure markers
+- Hourly tick: Duration: observed lower bounds 4.0–19.1 min; no completion marker, exact durations unavailable
+- Hourly tick: Failed/timed out/killed steps: 11-15 04:06 hl_health; 11-16 02:06 hl_health
+- Crashes: Child error files: 0 retained, 0 written in last 24h; 
+- Forecasts: Kronos: 6 forecast batches in last 24h; latest stored forecast 2026-11-16 00:00 UTC
+- Gate: Order gate last 24h: 411 tickets; 411 passed; 0 blocked (tickets are checks, not fills)
+- Storage: Disk free 107.43 GiB; growth unavailable: no previous daily disk baseline. <!-- disk_free_bytes=115354943488 -->
+- Machine: Corrected hardware errors (WHEA): 1 in the last 24h, 3 in 7 days; alert: new errors today
+
+## 5. Owner actions
+
+- Inspect unavailable or unhealthy sources: Testnet, Saved testnet gap, Declared TWAP, Native TWAP, Families, Hourly tick, Storage, Machine.
+- Review tick failures, child error files, recorder gaps and blocked tickets above; investigate before considering any operational change.
+- Keep collecting to registered checkpoints. No promotion or risk-limit change follows from this report.
+

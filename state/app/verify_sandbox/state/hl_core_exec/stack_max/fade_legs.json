@@ -1,0 +1,24 @@
+{
+ "sunday": "2026-11-15",
+ "targets": {
+  "xyz:NVDA": -0.00499,
+  "xyz:HOOD": 0.00421,
+  "xyz:INTC": 0.00228,
+  "xyz:COIN": 0.00415,
+  "xyz:MSTR": 0.00371,
+  "xyz:CRCL": 0.00396,
+  "xyz:SILVER": 0.007,
+  "xyz:PLATINUM": 0.0085,
+  "xyz:KIOXIA": 0.00194,
+  "xyz:HIMS": 0.0027,
+  "xyz:PURRDAT": 0.003,
+  "xyz:SPCX": -0.00408,
+  "xyz:MINIMAX": 0.00269,
+  "xyz:ZHIPU": 0.00253,
+  "xyz:KORU": 0.00134,
+  "xyz:IREN": 0.0023,
+  "xyz:CRWD": 0.00404
+ },
+ "stress_scale": 0.2667,
+ "sized": true
+}

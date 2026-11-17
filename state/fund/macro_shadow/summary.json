@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-15T08:07:08",
+ "ran": "2026-11-17T01:07:31",
  "start": "2026-11-05",
  "last_signal_day": "2026-11-13",
  "targets": {
@@ -19,8 +19,8 @@
  },
  "gross": 0.637,
  "weeks": 3,
- "t": 0.47,
- "total_return": 0.00565,
+ "t": 0.15,
+ "total_return": 0.00171,
  "verdict": "COLLECTING",
- "fees_and_funding": -0.00241
+ "fees_and_funding": -0.00237
 }

@@ -1,0 +1,402 @@
+{
+ "ran": "2026-11-16T08:49:34",
+ "ok": false,
+ "preview": true,
+ "equity": 5000.0,
+ "status": "traded",
+ "orders": 77,
+ "gross": 3.051,
+ "under_min": [],
+ "margin_use_model": null,
+ "notes": [
+  "preview: the testnet carry lever",
+  "net direction capped: crypto at 26%, xyz at 43%"
+ ],
+ "legs": [
+  {
+   "coin": "BTC",
+   "side": -1,
+   "usd": 511.4
+  },
+  {
+   "coin": "WLFI",
+   "side": -1,
+   "usd": 460.51
+  },
+  {
+   "coin": "ASTER",
+   "side": -1,
+   "usd": 446.59
+  },
+  {
+   "coin": "RUNE",
+   "side": 1,
+   "usd": 434.6
+  },
+  {
+   "coin": "AVAX",
+   "side": 1,
+   "usd": 423.73
+  },
+  {
+   "coin": "TRX",
+   "side": 1,
+   "usd": 392.32
+  },
+  {
+   "coin": "XRP",
+   "side": -1,
+   "usd": 388.06
+  },
+  {
+   "coin": "XMR",
+   "side": -1,
+   "usd": 371.56
+  },
+  {
+   "coin": "ETH",
+   "side": 1,
+   "usd": 363.04
+  },
+  {
+   "coin": "XPL",
+   "side": -1,
+   "usd": 353.51
+  },
+  {
+   "coin": "XLM",
+   "side": 1,
+   "usd": 349.16
+  },
+  {
+   "coin": "CRV",
+   "side": 1,
+   "usd": 347.12
+  },
+  {
+   "coin": "BCH",
+   "side": 1,
+   "usd": 344.77
+  },
+  {
+   "coin": "DOT",
+   "side": 1,
+   "usd": 334.4
+  },
+  {
+   "coin": "AERO",
+   "side": 1,
+   "usd": 333.74
+  },
+  {
+   "coin": "GRASS",
+   "side": -1,
+   "usd": 332.86
+  },
+  {
+   "coin": "ENA",
+   "side": -1,
+   "usd": 323.44
+  },
+  {
+   "coin": "TAO",
+   "side": -1,
+   "usd": 317.57
+  },
+  {
+   "coin": "LINK",
+   "side": 1,
+   "usd": 312.79
+  },
+  {
+   "coin": "CC",
+   "side": -1,
+   "usd": 304.6
+  },
+  {
+   "coin": "AAVE",
+   "side": 1,
+   "usd": 298.04
+  },
+  {
+   "coin": "MORPHO",
+   "side": -1,
+   "usd": 295.8
+  },
+  {
+   "coin": "xyz:EUR",
+   "side": -1,
+   "usd": 291.49
+  },
+  {
+   "coin": "PAXG",
+   "side": -1,
+   "usd": 287.48
+  },
+  {
+   "coin": "HBAR",
+   "side": 1,
+   "usd": 261.2
+  },
+  {
+   "coin": "MEGA",
+   "side": 1,
+   "usd": 241.4
+  },
+  {
+   "coin": "FARTCOIN",
+   "side": -1,
+   "usd": 220.89
+  },
+  {
+   "coin": "STRK",
+   "side": -1,
+   "usd": 218.89
+  },
+  {
+   "coin": "ICP",
+   "side": 1,
+   "usd": 217.4
+  },
+  {
+   "coin": "SPX",
+   "side": -1,
+   "usd": 210.8
+  },
+  {
+   "coin": "SOL",
+   "side": 1,
+   "usd": 204.36
+  },
+  {
+   "coin": "MON",
+   "side": -1,
+   "usd": 199.64
+  },
+  {
+   "coin": "SEI",
+   "side": -1,
+   "usd": 198.2
+  },
+  {
+   "coin": "LDO",
+   "side": 1,
+   "usd": 183.2
+  },
+  {
+   "coin": "FIL",
+   "side": 1,
+   "usd": 179.4
+  },
+  {
+   "coin": "JUP",
+   "side": 1,
+   "usd": 178.38
+  },
+  {
+   "coin": "PENGU",
+   "side": -1,
+   "usd": 175.2
+  },
+  {
+   "coin": "ONDO",
+   "side": 1,
+   "usd": 173.74
+  },
+  {
+   "coin": "SUI",
+   "side": 1,
+   "usd": 167.52
+  },
+  {
+   "coin": "ZK",
+   "side": -1,
+   "usd": 161.4
+  },
+  {
+   "coin": "TIA",
+   "side": 1,
+   "usd": 159.71
+  },
+  {
+   "coin": "UNI",
+   "side": 1,
+   "usd": 151.74
+  },
+  {
+   "coin": "xyz:COPPER",
+   "side": 1,
+   "usd": 148.57
+  },
+  {
+   "coin": "PUMP",
+   "side": -1,
+   "usd": 144.27
+  },
+  {
+   "coin": "ETHFI",
+   "side": -1,
+   "usd": 139.26
+  },
+  {
+   "coin": "USELESS",
+   "side": -1,
+   "usd": 137.37
+  },
+  {
+   "coin": "PYTH",
+   "side": 1,
+   "usd": 135.8
+  },
+  {
+   "coin": "PONS",
+   "side": -1,
+   "usd": 132.67
+  },
+  {
+   "coin": "SKR",
+   "side": -1,
+   "usd": 131.6
+  },
+  {
+   "coin": "NIL",
+   "side": 1,
+   "usd": 131.2
+  },
+  {
+   "coin": "xyz:JPY",
+   "side": 1,
+   "usd": 129.45
+  },
+  {
+   "coin": "APT",
+   "side": 1,
+   "usd": 129.2
+  },
+  {
+   "coin": "xyz:EWJ",
+   "side": 1,
+   "usd": 119.03
+  },
+  {
+   "coin": "ARB",
+   "side": -1,
+   "usd": 114.23
+  },
+  {
+   "coin": "xyz:CL",
+   "side": 1,
+   "usd": 113.16
+  },
+  {
+   "coin": "LIT",
+   "side": 1,
+   "usd": 107.54
+  },
+  {
+   "coin": "ALT",
+   "side": -1,
+   "usd": 101.8
+  },
+  {
+   "coin": "CHIP",
+   "side": 1,
+   "usd": 100.88
+  },
+  {
+   "coin": "FET",
+   "side": 1,
+   "usd": 99.4
+  },
+  {
+   "coin": "ZRO",
+   "side": -1,
+   "usd": 97.82
+  },
+  {
+   "coin": "xyz:SP500",
+   "side": 1,
+   "usd": 96.87
+  },
+  {
+   "coin": "xyz:SILVER",
+   "side": 1,
+   "usd": 96.0
+  },
+  {
+   "coin": "xyz:XYZ100",
+   "side": 1,
+   "usd": 79.28
+  },
+  {
+   "coin": "RENDER",
+   "side": -1,
+   "usd": 78.0
+  },
+  {
+   "coin": "GRAM",
+   "side": 1,
+   "usd": 75.91
+  },
+  {
+   "coin": "INJ",
+   "side": -1,
+   "usd": 72.96
+  },
+  {
+   "coin": "ADA",
+   "side": 1,
+   "usd": 67.41
+  },
+  {
+   "coin": "VVV",
+   "side": 1,
+   "usd": 57.51
+  },
+  {
+   "coin": "xyz:NATGAS",
+   "side": -1,
+   "usd": 57.12
+  },
+  {
+   "coin": "xyz:TLT",
+   "side": 1,
+   "usd": 56.69
+  },
+  {
+   "coin": "PENDLE",
+   "side": 1,
+   "usd": 35.0
+  },
+  {
+   "coin": "TRUMP",
+   "side": -1,
+   "usd": 34.62
+  },
+  {
+   "coin": "ZEC",
+   "side": -1,
+   "usd": 31.92
+  },
+  {
+   "coin": "W",
+   "side": -1,
+   "usd": 28.6
+  },
+  {
+   "coin": "BNB",
+   "side": 1,
+   "usd": 20.21
+  },
+  {
+   "coin": "CASHCAT",
+   "side": -1,
+   "usd": 18.53
+  },
+  {
+   "coin": "kPEPE",
+   "side": -1,
+   "usd": 15.17
+  }
+ ]
+}
