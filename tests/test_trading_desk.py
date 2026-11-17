@@ -213,6 +213,7 @@ def test_testnet_markets_says_where_each_leg_trades_and_what_the_testnets_prices
     (base / "shadow" / "paper_venue.json").write_text(json.dumps({"qty": {"BTC": -0.2, "TRX": 1000.0, "HYPE": -10.0, "ZRO": -100.0, "OLD": 0.0}, "px": {"BTC": 60000.0, "TRX": 0.3, "HYPE": 40.0, "ZRO": 2.0}}))
     (base / "no_book.json").write_text("{}")
     monkeypatch.setattr(D, "TESTNET", tn)
+    monkeypatch.setattr(D, "EXEC", tmp_path / "exec")
     monkeypatch.setattr(D, "runner_dir", lambda name: tmp_path / "exec" / name)
     monkeypatch.setattr(D.CACHE, "get", lambda key, ttl, build: build())
     monkeypatch.setattr(T, "live_account", lambda *a, **k: {"ok": True, "open": [
@@ -240,5 +241,5 @@ def test_testnet_markets_says_where_each_leg_trades_and_what_the_testnets_prices
     assert rows["ETH"]["price_effect"] == pytest.approx(10.0 * 2.0) and M["real"]["price_effect"] == pytest.approx(80.0)
     assert rows["ETH"]["usd_1x"] == pytest.approx(4000.0) and rows["ETH"]["fits_gear"] == pytest.approx(1.0)   # $4,000 a side takes the leg once, not five times
     assert rows["TRX"]["why"] == "not listed on the testnet" and rows["HYPE"]["why"].startswith("the hedge")
-    assert rows["ZRO"]["why"] == "isolated margin only on the testnet" and rows["BTC"]["why"] == "its book holds less than half the leg at 5x"
+    assert rows["ZRO"]["why"] == "isolated margin only: kept simulated" and rows["BTC"]["why"] == "its book holds less than half the leg at 5x"
     assert M["by_gear"][1]["legs"] == 2 and M["by_gear"][5]["legs"] == 1                       # MORPHO (340 a leg) fits at 5x; ETH only at 1x; BTC at none

@@ -1026,8 +1026,9 @@ def test_the_testnet_signer_sends_a_leverage_cut_only_with_the_owners_switch(tmp
     assert not tc.leverage_cut_allowed({"type": "usdSend"}) and not tc.leverage_cut_allowed({"type": "withdraw3"}) and not tc.leverage_cut_allowed(None)
 
 
-def test_a_simulated_leg_returns_to_the_account_when_its_testnet_book_can_take_it(tmp_path):
+def test_a_simulated_leg_returns_to_the_account_when_its_testnet_book_can_take_it(tmp_path, monkeypatch):
     """BTC sat in simulation from 2026-11-15 although its testnet book was working: once on the shadow, a leg stayed until the strategy closed it."""
+    monkeypatch.setattr(s, "margin_modes", lambda *a, **k: {"ETH": {"mode": "cross", "lev": 20}})
     ex = FakeEx()
     v, _ = tn_open(tmp_path, ex)
     v.listed.discard("ETH")                                                       # as after a no-book mark: the shadow holds the leg
@@ -1050,7 +1051,39 @@ def test_a_simulated_leg_returns_to_the_account_when_its_testnet_book_can_take_i
     assert v.readmit(later) == []                                                 # nothing left in simulation that the testnet lists
 
 
+def test_a_part_filled_leg_asks_the_next_hours_to_trade_and_stops_after_three(tmp_path):
+    """A $9,000 leg in a market resting $4,500 a side fills in two or three hourly slices instead of waiting for the next signal change."""
+    class Half(FakeEx):
+        def create_order(self, sym, kind, side, amount, price, params):
+            r = super().create_order(sym, kind, side, amount, price, params)
+            return {**r, "filled": amount / 2} if sym.startswith("ETH/") else r
+    ex = Half()
+    v, _ = tn_open(tmp_path, ex)
+    assert v.submit(Order("ETH", 1, 4.0, False, TN_MIDS["ETH"], "0x1")).filled_qty == 2.0 and v.partial == {"ETH"}
+    assert v.submit(Order("BTC", 1, 1.0, False, TN_MIDS["BTC"], "0x2")).ok and v.partial == {"ETH"}       # a whole fill is not one
+    assert v.submit(Order("ETH", -1, 1.0, True, TN_MIDS["ETH"], "0x3")).ok and v.partial == {"ETH"}       # nor is a reduction
+    seen = []
+
+    def run_fn(**k):
+        seen.append(bool(k.get("force")))
+        k["built"][0].__dict__.setdefault("partial", set()).update(part)
+        return {"status": "traded", "cycle": "c", "ran": "r"}
+    state = tmp_path / "stack_c"
+    part = {"ETH"}
+    for _ in range(5):
+        tn.run_testnet("stack_c", {"state": state}, run_fn, now=SAT, env=KEYS, post=fake_info(ex), exchange=ex, mids_fn=lambda: MIDS, rates_fn=lambda: {})
+    assert seen == [False, True, True, False, False]                 # asked for twice more, then left alone: three hours in all
+    assert json.loads((state / "testnet" / tn.PARTIAL).read_text())["ETH"] == 5
+    part = set()
+    tn.run_testnet("stack_c", {"state": state}, run_fn, now=SAT, env=KEYS, post=fake_info(ex), exchange=ex, mids_fn=lambda: MIDS, rates_fn=lambda: {})
+    assert json.loads((state / "testnet" / tn.PARTIAL).read_text()) == {}           # filled whole: the count starts again next time
+    tn.run_testnet("stack_c", {"state": state}, run_fn, limits_only=True, now=SAT, env=KEYS, post=fake_info(ex), exchange=ex, mids_fn=lambda: MIDS, rates_fn=lambda: {})
+    assert seen[-2:] == [False, False]
+
+
 def test_a_market_priced_far_from_mainnet_or_isolated_stays_simulated(tmp_path, monkeypatch):
+    modes = {"ETH": {"mode": "cross", "lev": 20}}
+    monkeypatch.setattr(s, "margin_modes", lambda *a, **k: modes)
     ex = FakeEx()
     v, _ = tn_open(tmp_path, ex)
     v.listed.discard("ETH")
@@ -1064,6 +1097,11 @@ def test_a_market_priced_far_from_mainnet_or_isolated_stays_simulated(tmp_path, 
     v.iso_only = {"ETH"}
     assert v.readmit() == []
     v.iso_only = set()
+    modes["ETH"] = {"mode": "strictIsolated", "lev": 3}                           # isolated-only on mainnet (W, CASHCAT): balance_real keeps it on
+    assert v.readmit() == []                                                      # the shadow, so bringing it back would only churn
+    modes.clear()
+    assert v.readmit() == []                                                      # the modes unreadable: nothing moves
+    modes["ETH"] = {"mode": "cross", "lev": 20}
     assert v.readmit() == ["ETH"]                                                 # the same book in a cross-margin market: back
 
 
@@ -1190,6 +1228,17 @@ def test_the_sleeves_trigger_ignores_drift_the_venue_cannot_trade_only_when_give
     assert not s.sleeves_moved({"AAA": 0.004}, {"AAA": -0.004}, floor=10 / 980)          # a flip of $8 in all
     for a, w in (({}, {"X": 0.004}), ({"X": 0.02}, {"X": 0.031}), ({"X": 0.01}, {"X": -0.001}), ({"X": 0.005}, {})):
         assert s.sleeves_moved(a, w) == s.sleeves_moved(a, w, floor=0.0)     # paper's floor of 0 changes nothing
+
+
+def test_a_market_the_venue_cannot_trade_at_all_does_not_make_every_hour_a_trading_hour():
+    """2026-11-17, the $203k account: MORPHO (empty book) and AVAX, PUMP (at the size their leverage allows) were skipped each pass, kept
+    their old records, and so each hour re-traded the whole book. The day before, with $1,000, the copy traded four times in twenty hours."""
+    from apex.desk.execution import BOOK_SKIP, TIER_SKIP
+    want, before = {"MORPHO": -0.03, "AVAX": 0.05, "ETH": 0.02}, {"MORPHO": 0.0, "AVAX": 0.01, "ETH": 0.02}
+    rec = {"skipped": {"MORPHO": BOOK_SKIP + " within 0.9% of the price on this book", "AVAX": TIER_SKIP + ": the position stays at the size the testnet allows"}}
+    held = s.applied_extras(rec, want, before, under_min=True)
+    assert held == want and not s.sleeves_moved(held, want)                     # recorded as applied: the next hour only watches
+    assert s.sleeves_moved(s.applied_extras(rec, want, before), want)           # a paper venue has no such skips and keeps its rule
 
 
 def test_applied_extras_counts_a_venue_minimum_skip_as_applied_only_on_the_testnet():

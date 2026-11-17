@@ -84,6 +84,12 @@ READMIT_COVER = 0.5
 READMIT_GAP = 0.05
 READMIT_WAIT_H = 2.0
 READMIT_MAX = 6
+# An opening order larger than its book fills in part and the rest waits for the next pass that trades, which without a signal change can
+# be hours away. A pass that left such a remainder asks the next hourly pass to trade as well, at most PARTIAL_TRIES hours running for
+# one market, so a leg the book can take in two or three slices is whole within two or three hours and one it cannot take is left alone.
+PARTIAL = "partial.json"
+PARTIAL_TRIES = 3
+PARTIAL_SHARE = 0.9
 SLIP_ROOM = 0.0005            # sent this much past the level the book shows, since the book moves between the read and the order
 # A testnet market whose own prices sit away from its oracle (BTC, 2026-11-15: every order "Price too far from oracle"). Its opening
 # orders cannot fill either, so it goes to the shadow for a day like a market with no book.
@@ -220,6 +226,7 @@ class StackTestnetVenue(Venue):
 
     min_order_usd = MIN_ORDER_USD                                  # stack_exec.run reads it for the sleeves trigger; paper venues have none
     gear = 1.0                                                     # see GEAR_FILE; __init__ sets each copy's own
+    partial: Set[str] = frozenset()                                # markets whose opening order this pass filled only in part (PARTIAL)
     iso_only: Set[str] = frozenset()                               # the testnet's isolated-only markets, read at start when geared
     _marks: Dict[str, float] = {}
 
@@ -275,10 +282,15 @@ class StackTestnetVenue(Venue):
         """Simulated legs whose testnet market can take them again: the shadow closes each on paper, its no-book mark is lifted, and the
         account opens it in this pass. Returns the markets that came back. See READMIT_COVER."""
         now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+        from . import stack_exec as se
+        modes = se.margin_modes()                                  # mainnet's margin modes: balance_real keeps its isolated-only markets on the shadow too
+        if not modes:
+            return []
         marks = hx._load(self.state / NO_BOOK)
         main = self.shadow.mids()
         back: List[str] = []
-        legs = sorted(((c, float(q)) for c, q in self.shadow.s["qty"].items() if q and c in self.markets and c not in self.iso_only),
+        legs = sorted(((c, float(q)) for c, q in self.shadow.s["qty"].items()
+                       if q and c in self.markets and c not in self.iso_only and not se.isolated(c, modes)),
                       key=lambda r: abs(r[1]) * float(main.get(r[0]) or 0.0))          # the smallest first: the ones a thin book takes whole
         for c, q in legs:
             if len(back) >= READMIT_MAX:
@@ -620,6 +632,8 @@ class StackTestnetVenue(Venue):
                     confirmed = all(math.isfinite(float(x)) and float(x) > 0 for x in (filled, avg))
                 except (TypeError, ValueError, OverflowError):
                     confirmed = False
+                if confirmed and not o.reduce_only and float(filled) < PARTIAL_SHARE * amount:      # the book held only part of it
+                    self.__dict__.setdefault("partial", set()).add(o.coin)
                 # An accepted order is not proof of a fill. Keep its owned ID for
                 # reconciliation; never resend an ambiguous response here.
                 f = (Fill(o.coin, True, float(filled), float(avg)) if confirmed else
@@ -886,10 +900,18 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
             back = []
         if back:
             kw = {**kw, "force": True}                             # trade this pass, so the legs are opened on the account in the hour they left the shadow
+    tries = hx._load(state / PARTIAL) if not limits_only else {}
+    if not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists() and any(int(n) < PARTIAL_TRIES for n in tries.values()):
+        kw = {**kw, "force": True}                                 # the last pass left a leg part-filled: take the next slice this hour
     rec = run_fn(**{**kw, "state": state}, now=now, limits_only=limits_only, built=(venue, spot))
     st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow", "gear": venue.gear}
     if back:
         st["returned"] = back
+    if not limits_only:                                            # markets part-filled again count one more hour; the rest are done
+        left = {c: int(tries.get(c, 0)) + 1 for c in sorted(venue.partial)}
+        hx._save(state / PARTIAL, left)
+        if left:
+            st["part_filled"] = left
     try:
         save_owned(venue, spot, state)
         _, pos = venue.account()

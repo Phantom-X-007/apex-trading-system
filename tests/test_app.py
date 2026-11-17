@@ -437,6 +437,7 @@ def test_the_gear_glides_to_its_target_one_step_an_hour(root):
     (D.TESTNET / "gear.txt").write_text("5\n", encoding="utf-8")
     res = C.execute("testnet.gear_glide", {"value": 2})
     assert res["ok"] and D._first_line(D.TESTNET / "gear.txt") == "4"            # the first step at once
+    assert (D.TESTNET / "FORCE").exists()                                         # and a pass that trades it: a new gear alone moves nothing
     t0 = dt.datetime.fromisoformat(D.jload(D.TESTNET / C.GEAR_GLIDE)["at"])
     at = lambda h, m: (t0 + dt.timedelta(hours=h)).replace(minute=m)
     (D.TESTNET / C.GEAR_GLIDE).write_text(json.dumps({"at": at(0, 5).isoformat()}), encoding="utf-8")

@@ -21,7 +21,7 @@ import pandas as pd
 import requests
 
 from .. import hl_xyz as x
-from ..desk.execution import VENUE_SKIP, PaperVenue
+from ..desk.execution import BOOK_SKIP, TIER_SKIP, VENUE_SKIP, PaperVenue
 from ..desk.risk import RiskLimits
 from . import hl_core_exec as hx
 
@@ -820,14 +820,19 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     return rec
 
 
-UNDER_MIN = ("below venue minimum", VENUE_SKIP)    # the planner's and the venue's reasons for an order too small to send
+# The planner's and the venue's reasons for an order the venue could not take at all: too small to send, nothing resting on its book, or
+# the position at the size the venue allows for its leverage. Each is the venue's limit, not a gap the next hour can close.
+UNDER_MIN = ("below venue minimum", VENUE_SKIP, BOOK_SKIP, TIER_SKIP)
 
 
 def applied_extras(rec: dict, want: Dict[str, float], before: Dict[str, float], under_min: bool = False) -> Dict[str, float]:
     """The sleeve weights the venue now holds: coins whose order went out, or that needed none. A coin the executioner skipped (no price,
     under the venue minimum, not listed) keeps its earlier record, so sleeves_moved still sees it as due and it is tried again within the hour.
     under_min (the testnet copy only): a coin skipped only because its order was under the venue's minimum counts as applied, since the
-    venue cannot trade that gap. Retrying it each hour re-traded the whole book hourly (78 of 78 testnet cycles, 2026-11-09 to 11-12)."""
+    venue cannot trade that gap. Retrying it each hour re-traded the whole book hourly (78 of 78 testnet cycles, 2026-11-09 to 11-12).
+    The same holds for a market with nothing on its book and for a position at the venue's size limit (2026-11-17: with the account at
+    $203k a skipped MORPHO, AVAX or PUMP kept its old record, so every hour traded the whole book again on thin books, 36 bp a trade,
+    where the $1,000 account the day before had traded four times in twenty hours). They are tried again whenever the book next trades."""
     skipped = {c for c, why in (rec.get("skipped") or {}).items() if not c.endswith(":clip")       # a clipped order still went out
                and not (under_min and isinstance(why, str) and why.startswith(UNDER_MIN))}
     out = {c: round(w, 5) for c, w in want.items() if c not in skipped}

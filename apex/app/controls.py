@@ -129,6 +129,7 @@ def _glide_step(now: dt.datetime, target: float) -> Optional[dict]:
         return None
     nxt = cur + max(-GLIDE_STEP, min(GLIDE_STEP, target - cur))
     _atomic_write(path, f"{nxt:g}\n")
+    _flag(D.TESTNET / "FORCE", True, f"gear glide step to {nxt:g}x")       # a new gear is traded only by a pass that trades: the next hourly one
     rec = {"at": now.isoformat(), "from": cur, "to": nxt, "target": target}
     _atomic_write(D.TESTNET / GEAR_GLIDE, json.dumps(rec))
     audit({"action": "testnet.gear_glide.step", "ok": True, "result": rec})

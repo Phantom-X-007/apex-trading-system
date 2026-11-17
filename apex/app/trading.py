@@ -515,6 +515,8 @@ def testnet_markets() -> dict:
             return {"ok": False, "error": f"the exchange did not answer: {type(e).__name__}"}
         uni = {u["name"]: u for u in meta.get("universe") or [] if not u.get("isDelisted")}
         iso = {n for n, u in uni.items() if u.get("onlyIsolated") or u.get("marginMode") in ("strictIsolated", "noCross")}
+        iso |= {c for c, m in (D.jload(D.EXEC / "margin_modes.json").get("markets") or {}).items()      # isolated-only on mainnet: the copy keeps
+                if isinstance(m, dict) and m.get("mode") in ("strictIsolated", "noCross")}                   # those simulated as well
         marked = D.jload(base / "no_book.json")
         try:
             from apex.live.stack_testnet import READMIT_COVER as RC, READMIT_GAP as RG, READMIT_WAIT_H as RW
@@ -557,7 +559,7 @@ def testnet_markets() -> dict:
                 cover = depth / (r["usd_1x"] * gear) if depth is not None and r["usd_1x"] else None
                 gap = abs(r.get("gap_bp") or 0.0) / 1e4
                 r["why"] = ("the hedge, simulated by design" if c == "HYPE" else "not listed on the testnet" if c not in uni
-                            else "isolated margin only on the testnet" if c in iso
+                            else "isolated margin only: kept simulated" if c in iso
                             else "no orders on its testnet book" if depth is None or depth < 10
                             else "the testnet prices it more than 5% from mainnet" if gap > RG
                             else "an order of its found no one to trade with; read again within two hours" if age_h is not None and age_h < RW
