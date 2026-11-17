@@ -287,8 +287,9 @@ _RUNNING: Dict[str, subprocess.Popen] = {}
 def _shortcut_ps() -> str:
     target = str(D.ROOT / "APEX Control Center.bat").replace("'", "''")
     root = str(D.ROOT).replace("'", "''")
+    icon = str(D.ROOT / "apex" / "app" / "static" / "icons" / "apex.ico").replace("'", "''")
     return ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\APEX Control Center.lnk');"
-            f"$s.TargetPath='{target}';$s.WorkingDirectory='{root}';$s.WindowStyle=7;$s.Description='APEX Control Center';$s.Save();"
+            f"$s.TargetPath='{target}';$s.WorkingDirectory='{root}';$s.WindowStyle=7;$s.Description='APEX Control Center';$s.IconLocation='{icon},0';$s.Save();"
             "Write-Output ('Shortcut created: '+$s.FullName)")
 
 
