@@ -540,6 +540,7 @@ body.nav-open .scrim { opacity: 1; }
   .tbl-wrap td { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 5px 0; border: 0; text-align: right; min-width: 0; }
   .tbl-wrap td::before { content: attr(data-label); color: var(--muted); font-size: 12px; text-align: left; flex: 0 0 auto; max-width: 45%; }
   .tbl-wrap td[data-label=""]::before { content: none; }
+  .tbl-wrap td .cellstack { text-align: right; min-width: 0; max-width: 66%; }
   .tbl-wrap td:first-child { display: block; text-align: left; padding: 0 0 6px; margin-bottom: 4px; border-bottom: 1px solid rgba(255,255,255,.06); font-size: 15px; }
   .tbl-wrap td:first-child::before { content: none; }
   .tbl-wrap td > * { min-width: 0; }
