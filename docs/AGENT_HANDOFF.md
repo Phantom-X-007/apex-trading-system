@@ -591,3 +591,4 @@ Owner: combine everything, switch strategies on results, add hl_core and core_tu
 - tests/test_hl_status.py stand-ins take **kw; tests/test_mainnet.py asserts the owner's hard limits.
 - Waiting on the owner: approve or decline exchange-side protective stops for when the PC is offline.
 
+- 2026-11-17: app icon = the owner's supplied app icon (static/icons/apex-four-vane-*.png, same as apex-*.png); index.html and the web manifest point at the new names so phones and browsers drop the cached icon. Checked: all loops, tasks and the 5-minute watch running, testnet loop hourly with no gaps overnight, API pages 4-250 ms; server.log WinError 10053 lines are browsers closing a page mid-load, harmless.

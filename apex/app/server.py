@@ -203,8 +203,8 @@ class Handler(BaseHTTPRequestHandler):
             start = f"/?t={tok}" if authed else "/"
             man = {"name": "APEX Control Center", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
                    "background_color": "#060706", "theme_color": "#060706",
-                   "icons": [{"src": "/static/icons/apex-192.png", "sizes": "192x192", "type": "image/png"},
-                             {"src": "/static/icons/apex-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]}
+                   "icons": [{"src": "/static/icons/apex-four-vane-192.png", "sizes": "192x192", "type": "image/png"},
+                             {"src": "/static/icons/apex-four-vane-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]}
             return self._send(200, json.dumps(man).encode("utf-8"), "application/manifest+json")
         if url.path.startswith("/static/"):
             name = url.path[len("/static/"):]
