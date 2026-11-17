@@ -709,7 +709,7 @@ def test_stack_max_extras_add_bayes_band(monkeypatch):
 # The testnet copy (apex/live/stack_testnet.py), against a stand-in exchange and info endpoint: nothing here reaches a network.
 import requests
 
-from apex.desk.execution import VENUE_SKIP, Order, PaperVenue
+from apex.desk.execution import VENUE_SKIP, Order, PaperVenue, is_venue_skip
 from apex.live import stack_testnet as tn
 from apex.live import order_gate as og
 
@@ -791,6 +791,11 @@ def fake_info(ex, listed=("BTC", "ETH", "HYPE")):
             return Resp(list(ex.fills))
         if t == "spotClearinghouseState":                       # the spot wallet, apart from the stand-in's spot leg (ex.spot)
             return Resp({"balances": [{"coin": "USDC", "total": str(getattr(ex, "spot_wallet_usdc", 0.0))}]})
+        if t == "l2Book":                                       # a deep book at the testnet's mid, unless the test gives its own (ex.books)
+            m = float(TN_MIDS.get(json["coin"], 100.0))
+            book = getattr(ex, "books", {}).get(json["coin"])
+            return Resp({"coin": json["coin"], "levels": book if book is not None else
+                         [[{"px": str(m * 0.9999), "sz": "1000000", "n": 1}], [{"px": str(m * 1.0001), "sz": "1000000", "n": 1}]]})
         raise AssertionError(t)
     return post
 
@@ -1177,3 +1182,24 @@ def test_amend_journal_touches_only_this_cycles_last_line(tmp_path):
     assert tn.amend_journal(p, {"cycle": "b", "ran": "2"}, "marks", {"testnet": {"A": 1.0}, "mainnet": {}})
     assert p.read_bytes() == before[:-2] + b', "marks": {"testnet": {"A": 1.0}, "mainnet": {}}}\n'
     assert not tn.amend_journal(p, {"cycle": "b", "ran": "2"}, "marks", {})        # once only
+
+
+def test_a_real_order_reads_the_book_and_pays_only_what_it_needs_inside_the_band(tmp_path):
+    """Owner, 2026-11-17: orders should fill on thin testnet books. The nearest resting order was often past the usual 0.5 %, so the whole
+    order was rejected and counted as a failure. The book is read first; nothing inside the limit means the order is not sent at all."""
+    ex = FakeEx()
+    v, _ = tn_open(tmp_path, ex)
+    m = TN_MIDS["ETH"]
+    o = Order("ETH", 1, 2.0, False, m, "0x" + "1" * 32)
+    lv = lambda *rows: [{"px": str(p), "sz": str(q), "n": 1} for p, q in rows]
+    ex.books = {"ETH": [lv((m * 0.99, 5)), lv((m * 1.0002, 5))]}
+    assert v.book_slippage(o, 2.0) == (tn.MAX_SLIPPAGE, 2.0)                       # a normal book: the usual slippage
+    ex.books = {"ETH": [lv((m * 0.99, 5)), lv((m * 1.007, 1.5), (m * 1.02, 50))]}   # 0.7 % away, and not enough of it
+    slip, room = v.book_slippage(o, 2.0)
+    assert slip == "0.0075" and room == pytest.approx(1.5)                         # what the book needs plus a little, and what it can take
+    ex.books = {"ETH": [lv((m * 0.99, 5)), lv((m * 1.015, 50))]}                    # nothing inside 0.9 %
+    assert v.book_slippage(o, 2.0) == (None, 0.0)
+    f = v.submit(o)
+    assert not f.ok and f.error.startswith(tn.BOOK_SKIP) and is_venue_skip(f) and ex.sent == [] and v.no_book() == {"ETH"}
+    close = Order("ETH", 1, 2.0, True, m, "0x" + "2" * 32)                         # an order that only reduces may pay up to 2 %
+    assert v.book_slippage(close, 2.0)[0] == "0.0155"

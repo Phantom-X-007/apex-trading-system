@@ -200,7 +200,7 @@ def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False) -> Li
     """Every record since the account began, a page at a time (fills come 2,000 to a page, funding 500).
     keep: remember what was read and fetch only from an hour before the newest record next time. The full history took over a
     minute to page through on the testnet account (thousands of hourly funding payments), so every refresh made the desk wait."""
-    kept = _KEPT.get((kind, addr)) if keep else None
+    kept = (_KEPT.get((kind, addr)) or _kept_load(kind, addr, key)) if keep else None
     if kept and kept["rows"]:
         start = max(0, max(int(r.get("time") or 0) for r in kept["rows"]) - _OVERLAP_MS)
         out, seen = list(kept["rows"]), set(kept["seen"])
@@ -216,6 +216,8 @@ def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False) -> Li
             if nxt <= start:
                 break
             start = nxt
+        if len(out) != len(kept["rows"]) or (kind, addr) not in _KEPT:
+            _kept_save(kind, addr, out)
         _KEPT[(kind, addr)] = {"rows": out, "seen": seen}
         return out
     out, seen, start = [], set(), 0
@@ -230,7 +232,32 @@ def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False) -> Li
         start = max(int(b.get("time") or 0) for b in batch)
     if keep:
         _KEPT[(kind, addr)] = {"rows": out, "seen": seen}
+        _kept_save(kind, addr, out)
     return out
+
+
+def _kept_path(kind: str, addr: str) -> Path:
+    return D.APP / "cache" / f"{kind}_{addr[-8:].lower()}.json"
+
+
+def _kept_load(kind: str, addr: str, key) -> Optional[dict]:
+    """What was read before the app last stopped: the first desk after a restart took 15-20 s to page the whole history again."""
+    try:
+        rows = json.loads(_kept_path(kind, addr).read_text(encoding="utf-8"))
+        return {"rows": rows, "seen": {key(r) for r in rows}} if isinstance(rows, list) and rows else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _kept_save(kind: str, addr: str, rows: List[dict]) -> None:
+    try:
+        p = _kept_path(kind, addr)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rows), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
 
 
 def _f(v, d=0.0) -> float:
@@ -400,6 +427,58 @@ def pnl_curve(history: dict, prefix: str, since_ms: int, now_ms: int, equity: Op
         vv = dict(h.get("value") or [])
         value = [[t, vv[t]] for t, _ in out if t in vv]
     return {"pnl": out, "value": value, "total": total, "src": n, "last": out[-1][0]}
+
+
+DEPTH_BAND = 0.009        # the furthest an order that adds exposure may pay from the mid (stack_testnet.OPEN_SLIP_MAX)
+
+
+def book_depth(coins: List[str], testnet: bool = True, band: float = DEPTH_BAND) -> Dict[str, dict]:
+    """For each market: its spread and the dollars resting on each side within band of the mid, from the exchange's order book."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(c):
+        try:
+            bids, asks = _info({"type": "l2Book", "coin": c}, testnet, timeout=8)["levels"]
+            if not bids or not asks:
+                return c, {"error": "empty book"}
+            bb, ba = float(bids[0]["px"]), float(asks[0]["px"])
+            mid = (bb + ba) / 2
+            usd = lambda side, d: sum(float(x["px"]) * float(x["sz"]) for x in side if (float(x["px"]) / mid - 1) * d <= band)
+            return c, {"mid": mid, "spread_bp": (ba / bb - 1) * 1e4, "bid_usd": usd(bids, -1), "ask_usd": usd(asks, 1)}
+        except Exception as e:
+            return c, {"error": type(e).__name__}
+    with ThreadPoolExecutor(8) as ex:
+        return dict(ex.map(one, list(coins)))
+
+
+def liquidity() -> dict:
+    """Each open position on the active account against what its market's book can take inside the band: how much of it could be
+    closed in one order, and how much more could be added. Cached a minute."""
+    def build():
+        A = live_account()
+        if not A.get("ok"):
+            return {"ok": False, "error": A.get("error")}
+        pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]
+        books = book_depth([p["coin"] for p in pos], True)
+        gear = D.fnum(D.text(D.TESTNET / "gear.txt")) or 1.0
+        rows = []
+        for p in pos:
+            b = books.get(p["coin"]) or {}
+            long_ = p["side"] == "long"
+            exit_usd, add_usd = (b.get("bid_usd"), b.get("ask_usd")) if long_ else (b.get("ask_usd"), b.get("bid_usd"))
+            rows.append({"coin": p["coin"], "side": p["side"], "value": p["value"], "spread_bp": b.get("spread_bp"), "exit_usd": exit_usd, "add_usd": add_usd,
+                         "exit_share": (min(1.0, exit_usd / p["value"]) if exit_usd is not None and p["value"] else None), "error": b.get("error")})
+        ok = [r for r in rows if r["exit_usd"] is not None]
+        tot = sum(r["value"] for r in ok)
+        # the largest whole gear at which nine positions in ten (by value) could still be closed in one order inside the band
+        fits = {}
+        for g in (1, 2, 3, 4, 5):
+            k = g / gear
+            fits[g] = (sum(r["value"] for r in ok if r["value"] * k <= r["exit_usd"]) / tot) if tot else None
+        return {"ok": True, "at": D.iso_now(), "band": DEPTH_BAND, "gear": gear, "rows": sorted(rows, key=lambda r: (r["exit_share"] if r["exit_share"] is not None else -1)),
+                "covered": (sum(min(r["value"], r["exit_usd"]) for r in ok) / tot) if tot else None, "fits": fits,
+                "median_spread_bp": (sorted(r["spread_bp"] for r in ok)[len(ok) // 2] if ok else None)}
+    return D.CACHE.get("desk:liquidity", 60, build)
 
 
 def engine() -> dict:

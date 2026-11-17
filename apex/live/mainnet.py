@@ -182,6 +182,9 @@ def _item(key: str, ok: bool, label: str, detail: str = "") -> dict:
     return {"key": key, "ok": bool(ok), "label": label, "detail": detail}
 
 
+THIN_BOOK = "could not immediately match"      # Hyperliquid's answer when no resting order is inside an order's limit
+
+
 def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_core_exec")) -> Tuple[bool, str]:
     t = root / runner / "testnet"
     st = _load(t / "testnet_status.json")
@@ -199,7 +202,11 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
             j = json.loads(ln)
             jr = pd.Timestamp(j["ran"])
             if (now - (jr.tz_convert(None) if jr.tzinfo else jr)) / pd.Timedelta(hours=1) <= TESTNET_CLEAN_H:
-                failed += int(j.get("failed") or 0)
+                n = int(j.get("failed") or 0)
+                # An order that found nobody on a thin testnet book says nothing about the system or about mainnet's books (owner,
+                # 2026-11-17: "failures shouldn't block go live"). Any other failed order (rejected, unconfirmed, an error) still counts.
+                thin = sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and not f.get("ok") and THIN_BOOK in str(f.get("error") or "").lower())
+                failed += max(0, n - thin)
     except (OSError, ValueError, KeyError):
         return False, "testnet journal unreadable"
     if failed:

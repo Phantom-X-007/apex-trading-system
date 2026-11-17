@@ -185,6 +185,14 @@ def test_testnet_health_needs_a_recent_clean_copy():
     (t / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-16T07:20:00", "failed": 2}) + "\n")
     ok, why = M.testnet_health(NOW, "stack_dyn")
     assert not ok and "2 failed" in why
+    # an order that found nobody on a thin testnet book is not a system failure; a rejected one still is (owner, 2026-11-17)
+    thin = {"coin": "GRASS", "ok": False, "error": 'InvalidOrder: {"error":"Order could not immediately match against any resting orders. asset=126"}'}
+    (t / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-16T07:20:00", "failed": 2, "fills": [thin, thin, {"coin": "ETH", "ok": True}]}) + "\n")
+    assert M.testnet_health(NOW, "stack_dyn")[0]
+    bad = {"coin": "SOL", "ok": False, "error": "InsufficientFunds: margin"}
+    (t / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-16T07:20:00", "failed": 2, "fills": [thin, bad]}) + "\n")
+    ok, why = M.testnet_health(NOW, "stack_dyn")
+    assert not ok and "1 failed" in why
 
 
 def test_the_mainnet_pass_carries_the_owners_hard_limits():

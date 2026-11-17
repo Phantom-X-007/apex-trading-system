@@ -76,6 +76,8 @@ def build(tmp_path, exchange=None):
                 {"position": {"coin": c, "szi": str(q)}} for c, q in ex.pos.items() if q]})
         if json["type"] == "userFillsByTime":
             return Response([dict(f) for f in ex.fills if f["time"] >= json["startTime"]])
+        if json["type"] == "l2Book":                              # a deep book at the mid: the order goes with the usual slippage
+            return Response({"levels": [[{"px": "99.99", "sz": "1000000", "n": 1}], [{"px": "100.01", "sz": "1000000", "n": 1}]]})
         raise AssertionError(json)
 
     real = SimpleNamespace(ex=ex, _require_testnet=lambda: tn.tc.require_testnet(ex), mids=lambda: {"BTC": 100.0})

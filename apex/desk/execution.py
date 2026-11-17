@@ -95,11 +95,14 @@ class Fill:
 # An order the venue cannot take because it is under the venue's minimum order value. It is not sent and not a failure: the Executioner
 # reports it under "skipped" and counts it apart (venue_skipped), and the order gate does not count it as sent. A Fill with this error is not ok.
 VENUE_SKIP = "skipped: under venue minimum"
+# An order not sent because nothing rests on the venue's book inside the price it may pay (a thin testnet book). Sending it could only be
+# rejected, so it is skipped and tried again next cycle: not a failure of the system, and counted with the venue skips.
+BOOK_SKIP = "skipped: nothing to trade against"
 
 
 def is_venue_skip(f) -> bool:
     err = f.get("error") if isinstance(f, dict) else getattr(f, "error", "")
-    return isinstance(err, str) and err.startswith(VENUE_SKIP)
+    return isinstance(err, str) and (err.startswith(VENUE_SKIP) or err.startswith(BOOK_SKIP))
 
 
 class Venue(ABC):

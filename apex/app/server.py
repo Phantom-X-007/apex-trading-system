@@ -99,6 +99,7 @@ def routes():
         "/api/strategies": lambda q: D.strategies(),
         "/api/desk": lambda q: T.desk(),
         "/api/desk/timings": lambda q: dict(T.TIMINGS),
+        "/api/liquidity": lambda q: T.liquidity(),
         "/api/account/raw": lambda q: {"raw": (T.live_account() or {}).get("raw")},
         "/api/portfolio": lambda q: PF.page(),
         "/api/mainnet": lambda q: D.mainnet(),

@@ -991,3 +991,7 @@ a.button:hover { border-color: var(--acid); color: var(--acid); }
 }
 .desk-tabs { background: rgba(9,11,9,.94); box-shadow: 0 8px 20px rgba(0,0,0,.35); }
 .eng-note { margin: 14px 0 0; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.06); line-height: 1.5; max-width: 90ch; }
+.dk-skel { display: grid; gap: 14px; } .dk-skel span { display: block; height: 120px; border-radius: 18px; background: linear-gradient(90deg, rgba(255,255,255,.03), rgba(255,255,255,.07), rgba(255,255,255,.03)); background-size: 200% 100%; animation: skel 1.4s linear infinite; }
+.dk-skel span:first-child { height: 300px; } @keyframes skel { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .dk-skel span { animation: none; } }
+#dk-liq .risk-row b { white-space: normal; font-size: 15px; }

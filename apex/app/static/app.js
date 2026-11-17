@@ -1407,6 +1407,7 @@ function engineHtml(s) {
       return `<a class="eng-chip ${x > 0 ? "on" : "off"}" href="#/strategies" title="${esc(((R[n] || {}).guide || {}).plain || (R[n] || {}).what || "")}"><i></i>${esc(n)}<em>${x > 0 ? num(x, 2) + (lever.has(n) ? "x" : "") : "bench"}</em></a>`; }).join("")}</div></div>`).join("")}</div>`;
 }
 pages.desk = async (arg, local) => {
+  if (!DESK && !local) view.innerHTML = `<div class="desk">${head("Trading desk", "Reading the account from Hyperliquid…")}<div class="dk-skel"><span></span><span></span><span></span></div></div>`;
   const D = local && DESK ? DESK : (DESK = await api("/api/desk")), S = UI.desk;
   const A = D.active === "mainnet" ? D.mainnet : D.live, real = D.active === "mainnet";
   if (!WIN_LABEL[S.win]) S.win = "track";
@@ -1428,7 +1429,7 @@ pages.desk = async (arg, local) => {
   const hero = `${banner}${tape}<section class="hud dk-hero ${real ? "real" : ""}">
       <div class="dk-top">
         <div class="dk-id"><span class="live-dot"></span><b>Live</b>${D.testnet_runner && !real ? `<span>${esc(D.testnet_runner)}</span>` : ""}<span>Hyperliquid</span>
-          <span class="env-chip ${real ? "real" : ""}" title="${real ? "The real-money account on Hyperliquid mainnet." : "Hyperliquid's practice exchange: real orders and fills, demo funds. This switches to the real-money account the moment it is armed."}">${real ? "real money" : "demo capital"}</span>
+          ${real ? '<span class="env-chip real" title="The real-money account on Hyperliquid mainnet.">real money</span>' : ""}
           ${E.at && !paused ? `<span class="dk-pass">last pass ${ago(E.age_s)}${E.real_legs ? ` · ${E.real_legs} markets` : ""}</span>` : ""}</div>
         ${winSeg}
       </div>
@@ -1526,6 +1527,7 @@ pages.desk = async (arg, local) => {
         <p class="small muted" style="margin:8px 0 0">The real-money cap is 25% of equity in one coin.</p></section>
       <section class="hud panel"><div class="panel-head"><h2>Nearest liquidation</h2><span class="hint">how far the price must move against a position before the exchange closes it</span></div>
         ${table([{ h: "Position", f: (r) => `<b>${esc(r.coin)}</b> <span class="dir open ${r.side}">${r.side}</span>` }, { h: "Mark", n: 1, f: (r) => fpx(r.mark) }, { h: "Liquidation", n: 1, f: (r) => fpx(r.liq) }, { h: "Distance", n: 1, f: (r) => `<b class="${r.dist < 0.15 ? "down" : r.dist < 0.3 ? "" : "up"}">${(r.dist * 100).toFixed(1)}%</b>` }], R.liquidation || [], { empty: "No liquidation prices: positions are well covered or the account is flat." })}</section>
+      <section class="hud panel"><div class="panel-head"><h2>Liquidity</h2><span class="hint">each position against its market's order book, within 0.9% of the price</span></div><div id="dk-liq"><div class="small muted">Reading the order books…</div></div></section>
       <section class="hud panel"><div class="panel-head"><h2>Execution costs</h2><span class="hint">${esc(WIN_LABEL.track || "since tracking began")} · what trading actually costs</span></div>
         <div class="hero-row risk-row"><div><span>Fees</span><b>${isNum(X.fee_bp) ? X.fee_bp.toFixed(2) + " bp" : DASH}</b><i>of traded value</i></div><div><span>Slippage vs mid</span><b>${isNum(SL.mean_bp) ? SL.mean_bp.toFixed(2) + " bp" : DASH}</b><i>${SL.n ? `average of ${SL.n} orders` : real ? "measured on mainnet from its first week" : "not recorded yet"}</i></div><div><span>Took liquidity</span><b>${isNum(X.taker_share) ? Math.round(X.taker_share * 100) + "%" : DASH}</b><i>of fills paid the taker fee</i></div><div><span>Traded</span><b>${money(X.notional, 0)}</b><i>${num(X.fills || 0, 0)} fills · avg ${money(X.avg_fill_usd, 0)}</i></div></div>
         <p class="small muted" style="margin:10px 0 0">When real money starts, its first week is compared with these numbers: if real costs run well above them, shares stay small until they come down.</p></section>`;
@@ -1572,6 +1574,21 @@ pages.desk = async (arg, local) => {
     const pm = $("#dk-map"); if (pm) positionMap(pm, opens);
     if (!DESK_ST || Date.now() - DESK_ST_AT > 60000) api("/api/strategies").then((s) => { DESK_ST = s; DESK_ST_AT = Date.now(); const e = $("#dk-engine"); if (e) e.innerHTML = engineHtml(s); }).catch(() => {});
   }
+  if (S.tab === "risk" && !real) api("/api/liquidity").then((L) => {
+    const el = $("#dk-liq"); if (!el) return;
+    if (!L.ok) { el.innerHTML = `<div class="empty">${esc(L.error || "Order books unreadable right now.")}</div>`; return; }
+    const thin = L.rows.filter((r) => isNum(r.exit_share) && r.exit_share < 1), n = (S.more.liq || 0) ? L.rows.length : 12;
+    el.innerHTML = `<div class="hero-row risk-row"><div><span>Closable in one order</span><b>${isNum(L.covered) ? Math.round(L.covered * 100) + "%" : DASH}</b><i>of position value, at these books</i></div>
+        <div><span>Thin markets</span><b>${thin.length}</b><i>positions larger than their book</i></div>
+        <div><span>Typical spread</span><b>${isNum(L.median_spread_bp) ? L.median_spread_bp.toFixed(0) + " bp" : DASH}</b><i>median across positions</i></div>
+        <div><span>Would fit at</span><b>${[1, 2, 3, 4, 5].map((g) => `${g}x ${isNum(L.fits[g]) ? Math.round(L.fits[g] * 100) + "%" : "–"}`).slice(0, 5).join(" · ")}</b><i>share of value closable in one order, by size multiplier</i></div></div>
+      ${table([{ h: "Position", f: (r) => `<b>${esc(r.coin)}</b> <span class="dir open ${r.side}">${r.side}</span>` }, { h: "Size", n: 1, f: (r) => money(r.value, 0), sort: (r) => r.value },
+        { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(0) + " bp" : DASH), sort: (r) => r.spread_bp ?? 1e9 },
+        { h: "Book to close", n: 1, f: (r) => (isNum(r.exit_usd) ? money(r.exit_usd, 0) : `<span class="faint">${esc(r.error || "–")}</span>`), sort: (r) => r.exit_usd ?? -1 },
+        { h: "Closable now", n: 1, f: (r) => (isNum(r.exit_share) ? `<b class="${r.exit_share >= 1 ? "up" : r.exit_share >= 0.5 ? "" : "down"}">${Math.round(r.exit_share * 100)}%</b>` : DASH), sort: (r) => r.exit_share ?? -1 }], L.rows.slice(0, n))}
+      ${L.rows.length > n ? `<button class="ghost small more-btn" data-liqmore>Show all ${L.rows.length}</button>` : ""}`;
+    const mb = el.querySelector("[data-liqmore]"); if (mb) mb.onclick = () => { S.more.liq = 1; pages.desk(undefined, true); };
+  }).catch(() => { const el = $("#dk-liq"); if (el) el.innerHTML = '<div class="empty">Order books unreadable right now.</div>'; });
   countUp(view);
   DESK_FIRST = false;
   const again = () => pages.desk(undefined, true);             // a tab, a period or a filter: redraw from what is loaded

@@ -34,7 +34,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import HL_TESTNET_API, MAX_SLIPPAGE, VENUE_SKIP, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
+from ..desk.execution import BOOK_SKIP, HL_TESTNET_API, MAX_SLIPPAGE, VENUE_SKIP, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
 from . import hl_core_exec as hx
 from . import testnet_check as tc
 
@@ -61,6 +61,14 @@ REFUSED = "REFUSED"
 NO_BOOK = "no_book.json"
 NO_BOOK_HOURS = 24
 NO_BOOK_ERROR = "could not immediately match"
+# Thin testnet books (owner, 2026-11-17: "they should all fill correctly even on thin books"). A market order here is an immediate-or-cancel
+# limit at the mid moved by MAX_SLIPPAGE (0.5 %). On a thin book the nearest resting order is often further than that, so the whole order was
+# rejected, counted as a failure, and the market moved to the paper shadow for a day. Now the book is read first: the order is sent with just
+# enough slippage to reach the size it needs, up to OPEN_SLIP_MAX for an order that adds exposure (inside the 1 % price band, which still
+# applies) and CLOSE_SLIP_MAX for one that only reduces it. If nothing rests inside that, the order is not sent at all (BOOK_SKIP).
+OPEN_SLIP_MAX = 0.009
+CLOSE_SLIP_MAX = 0.02
+SLIP_ROOM = 0.0005            # sent this much past the level the book shows, since the book moves between the read and the order
 # A testnet market whose own prices sit away from its oracle (BTC, 2026-11-15: every order "Price too far from oracle"). Its opening
 # orders cannot fill either, so it goes to the shadow for a day like a market with no book.
 ORACLE_ERROR = "too far from oracle"
@@ -444,6 +452,35 @@ class StackTestnetVenue(Venue):
         f = self._submit(_geared(o, self.gear))
         return Fill(f.coin, f.ok, None if f.filled_qty is None else float(f.filled_qty) / self.gear, f.avg_px, f.error)
 
+    def book_slippage(self, o: Order, amount: float) -> Tuple[Optional[str], float]:
+        """(the slippage to send this real order with, how much of it the book can take inside that) from the testnet's own order book.
+        None when nothing rests inside the limit the order may pay. An unreadable book gives the usual slippage, as before."""
+        cap = CLOSE_SLIP_MAX if o.reduce_only else OPEN_SLIP_MAX
+        post = getattr(self, "_post", None)
+        if post is None or not o.mid or o.mid <= 0:
+            return MAX_SLIPPAGE, amount
+        try:
+            bids, asks = _info(post, {"type": "l2Book", "coin": o.coin})["levels"]
+            side = asks if o.side > 0 else bids
+            levels = [(float(x["px"]), float(x["sz"])) for x in side]
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return MAX_SLIPPAGE, amount
+        d = 1.0 if o.side > 0 else -1.0
+        need, got = None, 0.0
+        for px, sz in levels:
+            away = (px / o.mid - 1.0) * d
+            if away > cap:
+                break
+            got += sz
+            need = away
+            if got >= amount:
+                break
+        if need is None:
+            return None, 0.0
+        if need + SLIP_ROOM <= float(MAX_SLIPPAGE):                # a normal book: the usual slippage, exactly as before
+            return MAX_SLIPPAGE, min(got, amount)
+        return f"{min(cap, need + SLIP_ROOM):.4f}", min(got, amount)
+
     def _submit(self, o: Order) -> Fill:
         if not self.real_coin(o.coin):
             f = self.shadow.submit(o)
@@ -457,7 +494,15 @@ class StackTestnetVenue(Venue):
         oid, fee = None, None
         try:
             amount = float(self.ex.amount_to_precision(sym, o.qty))
-            band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side))    # an opening order's limit too far from its mid
+            slip, room = self.book_slippage(o, amount) if amount > 0 else (MAX_SLIPPAGE, 0.0)
+            if slip is None:                                       # nobody to trade with inside the limit: not sent, tried again next cycle
+                if not o.reduce_only:
+                    self._mark_no_book(o.coin)
+                why = f"{BOOK_SKIP} within {(CLOSE_SLIP_MAX if o.reduce_only else OPEN_SLIP_MAX):.1%} of the price on this book"
+                _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
+                                                       "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
+                return Fill(o.coin, False, 0.0, None, why)
+            band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side, slip))    # an opening order's limit too far from its mid
             if amount <= 0:
                 f = Fill(o.coin, False, error="quantity rounds to zero")
             elif band:
@@ -470,7 +515,7 @@ class StackTestnetVenue(Venue):
                 self.own(o.cloid)
                 self.guard()
                 r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
-                                         {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
+                                         {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": slip})
                 filled, avg = r.get("filled"), r.get("average")
                 try:
                     confirmed = all(math.isfinite(float(x)) and float(x) > 0 for x in (filled, avg))
