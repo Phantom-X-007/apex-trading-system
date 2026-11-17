@@ -102,6 +102,7 @@ def routes():
         "/api/liquidity": lambda q: T.liquidity(),
         "/api/mainnet/liquidity": lambda q: T.mainnet_liquidity(),
         "/api/testnet/markets": lambda q: T.testnet_markets(),
+        "/api/builder/check": lambda q: T.builder_check(),
         "/api/account/raw": lambda q: {"raw": (T.live_account() or {}).get("raw")},
         "/api/portfolio": lambda q: PF.page(),
         "/api/mainnet": lambda q: D.mainnet(),

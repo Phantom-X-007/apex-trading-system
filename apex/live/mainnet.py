@@ -62,7 +62,31 @@ MODES_OK = PLAIN_MODES + (UNIFIED,)              # portfolio margin and anything
 SOFT_ITEMS = ("account", "testnet")
 HELD = STATE / "held.json"
 HOLD_ALERT_MIN = 15.0
-DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_combo", "address": "", "agent_address": "", "hedge": False}
+DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_combo", "address": "", "agent_address": "", "hedge": False,
+            "builder": True}
+# Builder markets (commodities, indices, FX on the xyz dex; owner, 2026-11-17: "should be in the pilot if it checks out"). Checked that day
+# against mainnet (trading.builder_check): all ten the stack holds are listed, quoted in USDC, with $63k to $6.8M resting within 0.5 % for
+# legs of $57 to $290, and the installed ccxt lists them. They are traded only
+#   - under a unified account, where one USDC balance backs Hyperliquid's own perps and the xyz dex alike. A standard account keeps a
+#     separate balance on each dex, and moving money there is a transfer this loop can never make;
+#   - in cross-margin markets (CL, SILVER, SP500, XYZ100 that day). An isolated-only one (EUR, JPY, COPPER, EWJ, NATGAS, TLT) opens at the
+#     account's leverage for that market, up to 50x, and how a unified account reports isolated margin has not been measured, so the
+#     equity the stops read could be wrong by that margin. They stay out until that is measured on the live account;
+#   - until a builder order fails: the testnet's xyz books are empty, so the first live order is the first test of this path. A failed
+#     opening order writes BUILDER_OFF, the owner is told, and no new builder market is opened until the file is removed.
+BUILDER_DEX = "xyz"
+BUILDER_OFF = STATE / "BUILDER_OFF"
+
+
+def builder_markets(mode: Optional[str], cfg: Optional[dict] = None, modes: Optional[Dict[str, dict]] = None) -> set:
+    """The builder markets this account may open now. Empty unless the account is unified, the switch is on and no builder order has failed."""
+    cfg = cfg or config()
+    if not cfg.get("builder") or mode != UNIFIED or BUILDER_OFF.exists():
+        return set()
+    if modes is None:
+        from . import stack_exec as se
+        modes = se.margin_modes()
+    return {c for c, m in (modes or {}).items() if c.startswith(BUILDER_DEX + ":") and isinstance(m, dict) and m.get("mode") == "cross" and not m.get("delisted")}
 TESTNET_MAX_AGE_H = 2.0
 TESTNET_CLEAN_H = 24.0
 DRY_MAX_AGE_H = 24.0
@@ -187,6 +211,16 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         if usdc + 1.0 < equity:
             raise RuntimeError(f"unified account: spot USDC {usdc:.2f} below the perp value {equity:.2f}; not reading an equity from it")
         equity = usdc
+    # Positions on the builder dex are read whatever the mode, so one that is there is never invisible to the book or to the flat-start check.
+    bx = info({"type": "clearinghouseState", "user": address, "dex": BUILDER_DEX}, post) or {}
+    for p in bx.get("assetPositions") or []:
+        q = float((p.get("position") or {}).get("szi") or 0.0)
+        if q:
+            pos[p["position"]["coin"]] = q
+    used += float((bx.get("crossMarginSummary") or {}).get("totalMarginUsed") or (bx.get("marginSummary") or {}).get("totalMarginUsed") or 0.0)
+    if mode == UNIFIED:                              # the margin posted from the one USDC balance, as the exchange holds it (hold 37,954 of
+        hold = sum(float(b.get("hold") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")     # 203,003 on the testnet)
+        used = max(used, hold)
     agents = info({"type": "extraAgents", "user": address}, post) or []
     return {"equity": equity, "margin_used": used, "positions": pos, "mode": mode, "spot_usdc": usdc,
             "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)]}
@@ -253,7 +287,10 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
             items.append(_item("account", False, "Mainnet account readable", f"{type(e).__name__}: {str(e)[:120]}"))
     if acct is not None:
         items.append(_item("account", True, "Mainnet account readable", f"equity ${acct['equity']:,.2f}, {len(acct['positions'])} positions"))
-        items.append(_item("mode", acct["mode"] in MODES_OK, "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")))
+        nb = len(builder_markets(acct["mode"], cfg))
+        items.append(_item("mode", acct["mode"] in MODES_OK, "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")
+                           + (f"; {nb} builder markets (commodities, indices) on" if nb else "; builder markets off after a failed order: see state/mainnet/BUILDER_OFF" if BUILDER_OFF.exists()
+                              else "; builder markets (commodities, indices, FX) are skipped: they need a unified account" if cfg.get("builder") else "")))
         items.append(_item("agent_approved", bool(cfg["agent_address"]) and cfg["agent_address"].lower() in acct["agents"],
                            "API wallet approved on the account", "it can trade and can never withdraw" if cfg["agent_address"].lower() in acct["agents"] else "approve the API wallet on app.hyperliquid.xyz"))
         items.append(_item("funds", acct["equity"] >= MIN_EQUITY_USD, "Funds in the account",
@@ -329,7 +366,8 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     venue = se.FundedPaperVenue(tmp, se.all_mids, se.hourly_rates, now, equity=eq)
     # The mainnet venue trades Hyperliquid's own perp markets. A builder market (xyz:...) keeps its collateral apart from the account and
     # the venue does not list it, so the live pass skips those legs: the dry run does the same, and names them.
-    venue.tradable = lambda: {c for c in venue.mids() if ":" not in c}
+    bm = builder_markets(UNIFIED, cfg)                 # as a unified account would trade it; any other mode skips every builder market
+    venue.tradable = lambda: {c for c in venue.mids() if ":" not in c or c in bm}
     spot = hx.PaperSpot(tmp)
     rec = se.run(state=tmp, now=now, force=True, built=(venue, spot), **run_kwargs(cfg, preview=preview))
     orders = rec.get("orders") or []
@@ -339,7 +377,7 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     last = _load(tmp / "last_run.json")
     ok = rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + 1e-6 and not preview
     out = {"ran": now.isoformat(timespec="seconds"), "ok": bool(ok), "preview": preview, "equity": eq, "status": rec.get("status"), "orders": len(orders), "gross": round(gross, 3),
-           "under_min": small, "builder_skipped": builder, "margin_use_model": last.get("margin_use"), "notes": (rec.get("notes") or [])[-5:],
+           "under_min": small, "builder_skipped": builder, "builder_traded": sorted({o["coin"] for o in orders if ":" in o["coin"]}), "margin_use_model": last.get("margin_use"), "notes": (rec.get("notes") or [])[-5:],
            "legs": sorted(({"coin": o["coin"], "side": int(o["side"]), "usd": round(float(o["qty"]) * float(o["mid"]), 2)} for o in orders), key=lambda r: -r["usd"])}
     _save(DRY, out)
     return out
@@ -381,22 +419,40 @@ class MainnetVenue(Venue):
     name = "hyperliquid-mainnet"
     min_order_usd = MIN_ORDER_USD
 
-    def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post):
+    def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post, builder: Optional[set] = None):
         self.ex, self.address, self.cap, self._post = ex, address, float(cap_usd), post
         require_mainnet(ex)
         self.ex.load_markets()
         self._m: Optional[Dict[str, float]] = None
+        self._held: Dict[str, float] = {}
+        from .stack_testnet import market_symbol
+        self.builder = {c for c in (builder or set()) if market_symbol(ex, c) in ex.markets}      # see builder_markets: only those ccxt lists
+
+    def _builder(self) -> set:
+        """Builder markets this pass may trade: the ones allowed to open, and any the account already holds, so a held one is always
+        priced and can always be reduced or closed."""
+        return self.builder | {c for c in self._held if ":" in c}
 
     def tradable(self):
-        return {m["base"] for m in self.ex.markets.values() if m.get("swap") and m.get("quote") == "USDC" and m.get("active", True)}
+        return {m["base"] for m in self.ex.markets.values() if m.get("swap") and m.get("quote") == "USDC" and m.get("active", True)} | self._builder()
 
     def mids(self):
         if self._m is None:
-            self._m = {k: float(v) for k, v in info({"type": "allMids"}, self._post).items() if not k.startswith("@")}
+            m = {k: float(v) for k, v in info({"type": "allMids"}, self._post).items() if not k.startswith("@")}
+            want = self._builder()
+            if want:
+                try:                                 # no builder price this pass: those legs have no price and are left alone
+                    m.update({k: float(v) for k, v in info({"type": "allMids", "dex": BUILDER_DEX}, self._post).items() if k in want})
+                except (requests.RequestException, ValueError, TypeError, AttributeError):
+                    pass
+            self._m = m
         return self._m
 
     def real_account(self) -> Tuple[float, Dict[str, float], float]:
         a = account_read(self.address, self._post)
+        if set(a["positions"]) != set(self._held):
+            self._m = None                           # a builder market newly held (or gone) changes which prices are read
+        self._held = dict(a["positions"])
         return a["equity"], a["positions"], (a["margin_used"] / a["equity"] if a["equity"] > 0 else float("inf"))
 
     def account(self):
@@ -424,6 +480,8 @@ class MainnetVenue(Venue):
             r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
                                      {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                       # ccxt raises many types; none may stop the other orders
+            if ":" in o.coin and not o.reduce_only:
+                _builder_off(o.coin, e)
             return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
         filled, avg = r.get("filled"), r.get("average")
         try:
@@ -431,6 +489,17 @@ class MainnetVenue(Venue):
         except (TypeError, ValueError):
             ok = False
         return Fill(o.coin, True, float(filled), float(avg)) if ok else Fill(o.coin, False, error="unconfirmed fill: reconcile before retry")
+
+
+def _builder_off(coin: str, e: Exception) -> None:
+    """A builder market's opening order failed: no new builder market is opened until the owner removes the file. Never raises."""
+    try:
+        if not BUILDER_OFF.exists():
+            STATE.mkdir(parents=True, exist_ok=True)
+            BUILDER_OFF.write_text(f"{pd.Timestamp.now(tz='UTC').isoformat()} {coin}: {type(e).__name__}: {str(e)[:300]}\n", encoding="utf-8")
+            _alert(f"APEX mainnet: the first order in {coin} failed ({type(e).__name__}). Builder markets are off until you remove state/mainnet/BUILDER_OFF; the rest of the book trades as before.")
+    except Exception:
+        pass
 
 
 class NoSpot(hx.PaperSpot):
@@ -460,7 +529,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         return {"status": "off", "reason": "the launcher did not set HL_MAINNET_ADDRESS (matching the app) and HL_MAINNET_AGENT_KEY"}
     ex = exchange if exchange is not None else make_exchange(addr, key)
     del key
-    venue = MainnetVenue(ex, addr, cfg["cap_usd"], post)
+    venue = MainnetVenue(ex, addr, cfg["cap_usd"], post, builder_markets((r.get("account") or {}).get("mode"), cfg))
     BOOK.mkdir(parents=True, exist_ok=True)
     if HALT.exists():
         return {"status": "halted", "reason": "HALT in place"}

@@ -598,6 +598,67 @@ def testnet_markets() -> dict:
     return D.CACHE.get("desk:testnet_markets", 120, build)
 
 
+def builder_check() -> dict:
+    """Can the builder markets the stack holds (commodities, indices, FX: xyz:...) be traded on the mainnet account and rehearsed on the
+    testnet? Public reads only: each venue's builder dexes, the xyz universe with margin mode and top leverage, the book for the stack's
+    legs at the pilot's size, and whether the installed ccxt lists those markets. Nothing is signed. Cached ten minutes."""
+    def build():
+        out: dict = {"ok": True, "at": D.iso_now()}
+        try:
+            from apex.live import mainnet as mn
+            cap = float(mn.config()["cap_usd"])
+        except Exception:
+            cap = 5000.0
+        tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
+        pv = D.jload(D.runner_dir(tn) / "paper_venue.json")
+        eq = D.fnum(D.jload(D.runner_dir(tn) / "last_fast.json").get("equity")) or 0.0
+        legs = {c: float(q) * float((pv.get("px") or {}).get(c) or 0.0) / eq * cap for c, q in (pv.get("qty") or {}).items() if ":" in c and float(q) and eq}
+        out["legs"] = {c: round(v, 2) for c, v in legs.items()}
+        for name, testnet in (("mainnet", False), ("testnet", True)):
+            v: dict = {}
+            try:
+                dexs = _info({"type": "perpDexs"}, testnet, timeout=10)
+                v["dexes"] = [d.get("name") for d in dexs if isinstance(d, dict)]
+                meta = _info({"type": "meta", "dex": "xyz"}, testnet, timeout=10)
+                uni = {u["name"]: u for u in meta.get("universe") or [] if not u.get("isDelisted")}
+                v["collateral_token"] = meta.get("collateralToken")
+                v["markets"] = len(uni)
+                v["listed"] = sorted(c for c in legs if c in uni)
+                v["missing"] = sorted(c for c in legs if c not in uni)
+                books = book_depth(v["listed"], testnet, 0.005)
+                v["rows"] = [{"coin": c, "usd": round(abs(legs[c]), 2), "mode": uni[c].get("marginMode") or ("isolated only" if uni[c].get("onlyIsolated") else "cross"),
+                              "max_lev": uni[c].get("maxLeverage"), "spread_bp": (books.get(c) or {}).get("spread_bp"),
+                              "depth_usd": ((books.get(c) or {}).get("ask_usd") if legs[c] > 0 else (books.get(c) or {}).get("bid_usd")),
+                              "error": (books.get(c) or {}).get("error")} for c in v["listed"]]
+            except Exception as e:
+                v["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            out[name] = v
+        try:                                                  # does the installed ccxt list these markets, and under which symbols
+            import ccxt
+            c: dict = {"version": getattr(ccxt, "__version__", None)}
+            for label, opts in (("default", {}), ("hip3_xyz", {"fetchMarkets": {"hip3": {"dexes": ["xyz"]}}})):
+                try:
+                    ex = ccxt.hyperliquid({"options": opts})
+                    ex.load_markets()
+                    syms = [m["symbol"] for m in ex.markets.values() if "XYZ" in str(m.get("symbol", "")).upper() and m.get("swap")]
+                    f = getattr(ex, "coin_to_market_id", None)
+                    mapped = {}
+                    for coin in list(legs)[:12]:
+                        try:
+                            sym = f(coin) if f else None
+                        except Exception as e:
+                            sym = f"error {type(e).__name__}"
+                        mapped[coin] = [sym, bool(sym in ex.markets)]
+                    c[label] = {"markets": len(ex.markets), "xyz_symbols": len(syms), "sample": syms[:4], "mapped": mapped}
+                except Exception as e:
+                    c[label] = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+            out["ccxt"] = c
+        except Exception as e:
+            out["ccxt"] = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
+        return out
+    return D.CACHE.get("desk:builder_check", 600, build)
+
+
 def mainnet_liquidity() -> dict:
     """The dry run's orders (the first real pass at the cap) against mainnet's own order books: for each, what rests on the side it
     would take within the 0.5 % a mainnet order may pay. Public reads, no key. Cached five minutes."""

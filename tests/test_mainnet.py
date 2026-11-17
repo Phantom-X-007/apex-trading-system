@@ -32,9 +32,17 @@ class Resp:
         return self.j
 
 
-def fake_post(equity=1000.0, positions=None, mode="default", agents=(AGENT,), mids=None):
+def fake_post(equity=1000.0, positions=None, mode="default", agents=(AGENT,), mids=None, builder=None, spot=None, builder_mids=None):
     def post(url, json=None, timeout=None):
         t = json["type"]
+        if t == "clearinghouseState" and json.get("dex"):          # the builder dex: its own positions, nothing else of meaning
+            assert json["dex"] == "xyz"
+            return Resp({"marginSummary": {"accountValue": "0", "totalMarginUsed": "0"},
+                         "assetPositions": [{"position": {"coin": c, "szi": str(q)}} for c, q in (builder or {}).items()]})
+        if t == "allMids" and json.get("dex"):
+            return Resp(builder_mids or {})
+        if t == "spotClearinghouseState" and spot is not None:
+            return Resp({"balances": [{"coin": "USDC", "total": str(spot), "hold": "0"}]})
         if t == "clearinghouseState":
             return Resp({"marginSummary": {"accountValue": str(equity), "totalMarginUsed": "0"},
                          "assetPositions": [{"position": {"coin": c, "szi": str(q)}} for c, q in (positions or {}).items()]})
@@ -182,7 +190,7 @@ def test_a_passing_fault_holds_with_the_stops_running_and_does_not_disarm(monkey
     M._save(M.ARMED, {"at": "now"})
     said, runs = [], []
     monkeypatch.setattr(M, "_alert", said.append)
-    monkeypatch.setattr(M, "MainnetVenue", lambda ex, addr, cap, post: object())
+    monkeypatch.setattr(M, "MainnetVenue", lambda ex, addr, cap, post, builder=None: object())
     from apex.live import stack_exec as se
     monkeypatch.setattr(se, "run", lambda **k: runs.append(k["limits_only"]) or {"status": "watched"})
     env = {"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"}
@@ -206,6 +214,8 @@ def test_a_unified_account_is_read_by_its_spot_dollars():
     """Measured on the testnet account 2026-11-17: under the unified account the perp accountValue is only the margin posted."""
     def post(url, json=None, timeout=None):
         t = json["type"]
+        if t == "clearinghouseState" and json.get("dex"):
+            return Resp({"marginSummary": {"accountValue": "0", "totalMarginUsed": "0"}, "assetPositions": []})
         if t == "clearinghouseState":
             return Resp({"marginSummary": {"accountValue": "380.0", "totalMarginUsed": "375.0"}, "assetPositions": []})
         if t == "userAbstraction":
@@ -216,15 +226,81 @@ def test_a_unified_account_is_read_by_its_spot_dollars():
             return Resp([])
         raise AssertionError(t)
     a = M.account_read(ADDR, post)
-    assert a["equity"] == pytest.approx(5003.12) and a["mode"] == "unifiedAccount" and a["margin_used"] == 375.0
+    assert a["equity"] == pytest.approx(5003.12) and a["mode"] == "unifiedAccount" and a["margin_used"] == 379.5   # what the exchange holds from the one balance
     v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, post)
     eq, _, use = v.real_account()
-    assert v.account()[0] == 5000.0 and use == pytest.approx(375.0 / 5003.12)
+    assert v.account()[0] == 5000.0 and use == pytest.approx(379.5 / 5003.12)
     def short(url, json=None, timeout=None):
         return Resp({"balances": [{"coin": "USDC", "total": "100"}]}) if json["type"] == "spotClearinghouseState" else post(url, json, timeout)
     with pytest.raises(RuntimeError, match="unified account"):
         M.account_read(ADDR, short)
     assert "portfolioMargin" not in M.MODES_OK and "unifiedAccount" in M.MODES_OK
+
+
+MODES = {"BTC": {"mode": "cross", "lev": 40, "delisted": False}, "xyz:CL": {"mode": "cross", "lev": 20, "delisted": False},
+         "xyz:SP500": {"mode": "cross", "lev": 50, "delisted": False}, "xyz:EUR": {"mode": "noCross", "lev": 50, "delisted": False},
+         "xyz:OLD": {"mode": "cross", "lev": 20, "delisted": True}}
+
+
+class BuilderEx(FakeEx):
+    def __init__(self, fail=False, **k):
+        super().__init__(**k)
+        self.markets = {"BTC/USDC:USDC": {"swap": True, "quote": "USDC", "base": "BTC"}, "XYZ-CL/USDC:USDC": {"swap": True, "quote": "USDC", "base": "XYZ-CL"},
+                        "XYZ-EUR/USDC:USDC": {"swap": True, "quote": "USDC", "base": "XYZ-EUR"}}
+        self.fail = fail
+
+    def coin_to_market_id(self, coin):
+        return f"XYZ-{coin.split(':')[1]}/USDC:USDC" if ":" in coin else f"{coin}/USDC:USDC"
+
+    def create_order(self, sym, *a, **k):
+        if self.fail and sym.startswith("XYZ-"):
+            raise ValueError("Insufficient margin on this dex")
+        self.sent.append((sym,) + a)
+        return self.resp
+
+
+def test_builder_markets_open_only_under_a_unified_account_in_cross_margin_and_stop_at_a_failed_order(monkeypatch):
+    """Commodities, indices and FX (owner, 2026-11-17: "should be in the pilot if it checks out"). A standard account keeps a separate
+    balance on the builder dex, an isolated-only market's margin under a unified account is unmeasured, and the testnet cannot rehearse it."""
+    cfg = M.config()
+    assert M.builder_markets("unifiedAccount", cfg, MODES) == {"xyz:CL", "xyz:SP500"}      # cross only: EUR is isolated-only, OLD delisted
+    assert M.builder_markets("default", cfg, MODES) == set() and M.builder_markets(None, cfg, MODES) == set()
+    assert M.builder_markets("unifiedAccount", {**cfg, "builder": False}, MODES) == set()
+    post = fake_post(mode="unifiedAccount", spot=5000.0, mids={"BTC": "100000"}, builder_mids={"xyz:CL": "60", "xyz:SP500": "6000", "xyz:EUR": "1.1"})
+    v = M.MainnetVenue(BuilderEx(), ADDR, 5000.0, post, M.builder_markets("unifiedAccount", cfg, MODES))
+    assert v.builder == {"xyz:CL"}                                         # SP500 is not in this ccxt's markets: not offered
+    assert v.tradable() >= {"BTC", "xyz:CL"} and "xyz:EUR" not in v.tradable() and "xyz:SP500" not in v.tradable()
+    assert v.mids() == {"BTC": 100000.0, "xyz:CL": 60.0}                   # only the builder prices it may use
+    plain = M.MainnetVenue(BuilderEx(), ADDR, 5000.0, fake_post(mids={"BTC": "100000"}))
+    assert "xyz:CL" not in plain.tradable() and "xyz:CL" not in plain.mids()   # the pilot as it was
+    M._save(M.ARMED, {"at": "now"})
+    monkeypatch.setattr(M, "sent_price", lambda ex, sym, mid, side, slippage=None: mid)
+    said = []
+    monkeypatch.setattr(M, "_alert", said.append)
+    assert v.submit(Order("xyz:CL", 1, 2.0, False, 60.0, "0x1")).ok and v.ex.sent[-1][0] == "XYZ-CL/USDC:USDC"
+    assert not M.BUILDER_OFF.exists()
+    bad = M.MainnetVenue(BuilderEx(fail=True), ADDR, 5000.0, post, {"xyz:CL"})
+    f = bad.submit(Order("xyz:CL", 1, 2.0, False, 60.0, "0x2"))
+    assert not f.ok and M.BUILDER_OFF.exists() and len(said) == 1 and "xyz:CL" in said[0]
+    assert M.builder_markets("unifiedAccount", cfg, MODES) == set()        # nothing new opens until the owner removes the file
+    assert bad.submit(Order("BTC", 1, 0.001, False, 100000.0, "0x3")).ok   # and the rest of the book trades as before
+
+
+def test_a_builder_position_is_always_seen_priced_and_closable(monkeypatch):
+    """Whatever the account's mode or the switch: a position on the builder dex is in the book's positions and in the flat-start check."""
+    post = fake_post(mode="default", positions={"BTC": 0.01}, builder={"xyz:CL": 3.0}, mids={"BTC": "100000"}, builder_mids={"xyz:CL": "60", "xyz:EUR": "1.1"})
+    a = M.account_read(ADDR, post)
+    assert a["positions"] == {"BTC": 0.01, "xyz:CL": 3.0}
+    v = M.MainnetVenue(BuilderEx(), ADDR, 5000.0, post)                    # builder markets not allowed to open
+    assert v.builder == set() and "xyz:CL" not in v.tradable()
+    v.account()
+    assert "xyz:CL" in v.tradable() and v.mids()["xyz:CL"] == 60.0 and "xyz:EUR" not in v.mids()
+    M._save(M.ARMED, {"at": "now"})
+    monkeypatch.setattr(M, "sent_price", lambda ex, sym, mid, side, slippage=None: mid)
+    assert v.submit(Order("xyz:CL", -1, 3.0, True, 60.0, "0x1")).ok       # the close goes
+    M.set_config({"address": ADDR, "agent_address": AGENT})
+    items = {i["key"]: i for i in M.readiness(NOW, post, save=False)["items"]}
+    assert not items["flat_start"]["ok"] and "xyz:CL" in items["flat_start"]["detail"]
 
 
 def test_a_pass_refuses_a_key_for_another_account(monkeypatch):
