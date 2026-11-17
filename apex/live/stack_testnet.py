@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import shutil
 import time
 from pathlib import Path
@@ -73,6 +74,16 @@ CLOSE_SLIP_MAX = 0.02
 # limit and the margin the position posts (the 80 % margin ceiling still applies), and the order goes again next cycle (TIER_SKIP).
 TIER_ERROR = "exceed maximum position size for current leverage"
 LEV_STEPS = (20, 10, 5, 3, 2, 1)
+# A leg on the paper shadow used to stay there until the strategy closed it, and a market whose order found nobody stayed off the account
+# for a day (NO_BOOK_HOURS), so a market with a working book could sit in simulation for days (BTC since 2026-11-15; owner, 2026-11-17:
+# "it shouldn't be shadowed and make our data stale and not trade the signal"). Now each hourly pass reads the book of every simulated leg
+# the testnet lists in cross margin: when each side holds at least READMIT_COVER of the leg at this gear inside OPEN_SLIP_MAX, the testnet's
+# price is within READMIT_GAP of mainnet's, and READMIT_WAIT_H have passed since an order of its found nobody, the shadow closes its leg on
+# paper and the account opens it for real in the same pass. At most READMIT_MAX markets a pass.
+READMIT_COVER = 0.5
+READMIT_GAP = 0.05
+READMIT_WAIT_H = 2.0
+READMIT_MAX = 6
 SLIP_ROOM = 0.0005            # sent this much past the level the book shows, since the book moves between the read and the order
 # A testnet market whose own prices sit away from its oracle (BTC, 2026-11-15: every order "Price too far from oracle"). Its opening
 # orders cannot fill either, so it goes to the shadow for a day like a market with no book.
@@ -219,6 +230,7 @@ class StackTestnetVenue(Venue):
         self.real, self.ex, self.shadow = real, real.ex, shadow
         self._marks = {}
         self.listed = {c for c in listed if c not in PAPER_ON_TESTNET and market_symbol(self.ex, c) in self.ex.markets}
+        self.markets = set(self.listed)                            # every market the testnet could hold, before any is moved to the shadow for the day
         self._coin = {market_symbol(self.ex, c): c for c in self.listed}
         self.state, self.fills_path, self.runner, self.address, self._post = Path(state), Path(fills), runner_name, address, post
         self.rates_fn, self.s = shadow.rates_fn, shadow.s          # funding paid is the shadow's; the testnet charges its own
@@ -248,6 +260,54 @@ class StackTestnetVenue(Venue):
         d = hx._load(p)
         d[coin] = pd.Timestamp.now(tz="UTC").tz_localize(None).isoformat()
         hx._save(p, d)
+
+    def book_cover(self, coin: str, usd: float) -> Tuple[Optional[float], Optional[float]]:
+        """(the thinner side of this market's testnet book inside OPEN_SLIP_MAX, over usd; the book's mid). (None, None) when unreadable."""
+        try:
+            bids, asks = _info(self._post, {"type": "l2Book", "coin": coin})["levels"]
+            mid = (float(bids[0]["px"]) + float(asks[0]["px"])) / 2
+            side = lambda lv, d: sum(float(x["px"]) * float(x["sz"]) for x in lv if (float(x["px"]) / mid - 1) * d <= OPEN_SLIP_MAX)
+            return (min(side(bids, -1), side(asks, 1)) / usd if usd > 0 else None), mid
+        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
+            return None, None
+
+    def readmit(self, now: Optional[pd.Timestamp] = None) -> List[str]:
+        """Simulated legs whose testnet market can take them again: the shadow closes each on paper, its no-book mark is lifted, and the
+        account opens it in this pass. Returns the markets that came back. See READMIT_COVER."""
+        now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+        marks = hx._load(self.state / NO_BOOK)
+        main = self.shadow.mids()
+        back: List[str] = []
+        legs = sorted(((c, float(q)) for c, q in self.shadow.s["qty"].items() if q and c in self.markets and c not in self.iso_only),
+                      key=lambda r: abs(r[1]) * float(main.get(r[0]) or 0.0))          # the smallest first: the ones a thin book takes whole
+        for c, q in legs:
+            if len(back) >= READMIT_MAX:
+                break
+            try:
+                if c in marks and now - pd.Timestamp(marks[c]) < pd.Timedelta(hours=READMIT_WAIT_H):
+                    continue
+            except (ValueError, TypeError):
+                pass
+            px = float(main.get(c) or 0.0)
+            if px <= 0:
+                continue
+            cover, mid = self.book_cover(c, abs(q) * self.gear * px)
+            if cover is None or cover < READMIT_COVER or not mid or abs(mid / px - 1.0) > READMIT_GAP or abs(q) * self.gear * px < MIN_ORDER_USD:
+                continue
+            o = Order(c, -1 if q > 0 else 1, abs(q), True, px, "0x" + secrets.token_hex(16))
+            f = self.shadow.submit(o)
+            _append(self.state / SHADOW_FILLS, {**_fill_line(self.runner, "shadow", o.coin, o.side, o.qty, o.mid, o.cloid, True, f.ok, f.filled_qty, f.avg_px,
+                                                             None, error=f.error), "venue": "paper shadow", "note": "back to the account: its testnet book can take the leg"})
+            if not f.ok or self.shadow.s["qty"].get(c):
+                continue
+            if c in marks:
+                marks.pop(c)
+                hx._save(self.state / NO_BOOK, marks)
+            self.listed.add(c)
+            back.append(c)
+        if back:
+            self._m = None
+        return back
 
     def guard(self) -> None:
         self.real._require_testnet()
@@ -304,6 +364,7 @@ class StackTestnetVenue(Venue):
                     except (KeyError, TypeError, ValueError, ZeroDivisionError):
                         pass
         self._marks = marks
+        self._held = dict(pos)
         return eq, pos
 
     def account(self):
@@ -321,6 +382,13 @@ class StackTestnetVenue(Venue):
         offset it sit on the paper shadow (no testnet market, no testnet book, the HYPE hedge). Shadow legs and the hedge are untouched.
         Ungeared, only the first step applies."""
         from . import stack_exec as se
+        listed, held = getattr(self, "listed", None), getattr(self, "_held", None) or {}
+        if listed is not None:                                     # an isolated-only market the account does not hold: the shadow carries the leg from
+            for c, w in targets["binance_sleeve_perps"].items():   # this pass on. Before 2026-11-17 its weight was only set to zero, so the leg was
+                if (w and c != hx.HEDGE_COIN and c in listed and not held.get(c) and self.real_coin(c)      # held nowhere (ASTER, ZK, ZRO, W, CASHCAT:
+                        and (c in self.iso_only or se.isolated(c, modes))):                                  # 9 % of the book, not traded at all)
+                    listed.discard(c)
+                    self._m = None
         stuck = self.no_book()                                     # held for real, but its orders cannot fill: closed, then the shadow takes it
         perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and (c in self.iso_only or c in stuck or se.isolated(c, modes)) else w)
                  for c, w in targets["binance_sleeve_perps"].items()}
@@ -495,22 +563,22 @@ class StackTestnetVenue(Venue):
             return MAX_SLIPPAGE, min(got, amount)
         return f"{min(cap, need + SLIP_ROOM):.4f}", min(got, amount)
 
-    def lower_leverage(self, coin: str, sym: str) -> Optional[int]:
-        """Step this market's cross leverage down one notch on the testnet account. The new leverage, or None when it is isolated, already
-        at 1x, unreadable or refused."""
+    def lower_leverage(self, coin: str, sym: str) -> Tuple[Optional[int], str]:
+        """Step this market's cross leverage down one notch on the testnet account: (the new leverage, "") or (None, why not) when it is
+        isolated, already at 1x, unreadable or refused."""
         try:
             lev = (_info(self._post, {"type": "activeAssetData", "user": self.address, "coin": coin}) or {}).get("leverage") or {}
             if lev.get("type") != "cross":
-                return None
+                return None, f"margin is {lev.get('type') or 'unreadable'}, not cross"
             cur = float(lev["value"])
             nxt = max((x for x in LEV_STEPS if x < cur), default=None)
             if nxt is None:
-                return None
+                return None, f"already at {cur:g}x"
             self.guard()
             self.ex.set_leverage(nxt, sym, {"marginMode": "cross"})
-            return nxt
-        except Exception:                                          # a failed change leaves the order skipped; nothing else depends on it
-            return None
+            return nxt, ""
+        except Exception as e:                                     # a failed change leaves the order failed; nothing else depends on it
+            return None, f"{type(e).__name__}: {str(e)[:160]}"
 
     def _submit(self, o: Order) -> Fill:
         if not self.real_coin(o.coin):
@@ -565,11 +633,11 @@ class StackTestnetVenue(Venue):
             if (NO_BOOK_ERROR in str(e).lower() or ORACLE_ERROR in str(e).lower()) and not o.reduce_only:
                 self._mark_no_book(o.coin)
             elif TIER_ERROR in str(e).lower() and not o.reduce_only:
-                lev = self.lower_leverage(o.coin, sym)
-                why = TIER_SKIP + (f": leverage set to {lev}x, sent again next cycle" if lev else ": leverage could not be lowered")
+                lev, why_not = self.lower_leverage(o.coin, sym) if tc.LEVERAGE_SWITCH.exists() else (None, "the owner's switch for lowering leverage is off")
+                why = TIER_SKIP + (f": leverage set to {lev}x, sent again next cycle" if lev else f": the position stays at the size the testnet allows ({why_not})")
                 _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
                                                        "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
-                f = Fill(o.coin, False, 0.0, None, why) if lev else f       # a limit that cannot be raised stays a failure
+                f = Fill(o.coin, False, 0.0, None, why)                    # the venue's limit, not a fault: counted with the venue skips
         _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
                                             None if fee is None else float(fee), oid, f.error))
         return f
@@ -810,8 +878,18 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         return _status(state, {"ran": now.isoformat(), "status": "refused", "reason": f"TESTNET REFUSED, paper only: {e}. Delete {state / REFUSED} once understood"})
     except Exception as e:                                         # ccxt, requests and a missing key raise many types
         return _status(state, {"ran": now.isoformat(), "status": "fallback_paper", "reason": f"TESTNET NOT STARTED, paper only: {type(e).__name__}: {str(e)[:300]}"})
+    back: List[str] = []
+    if not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists():
+        try:
+            back = venue.readmit(now)
+        except Exception:                                          # a record-keeping step: the cycle runs as it would have
+            back = []
+        if back:
+            kw = {**kw, "force": True}                             # trade this pass, so the legs are opened on the account in the hour they left the shadow
     rec = run_fn(**{**kw, "state": state}, now=now, limits_only=limits_only, built=(venue, spot))
     st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow", "gear": venue.gear}
+    if back:
+        st["returned"] = back
     try:
         save_owned(venue, spot, state)
         _, pos = venue.account()

@@ -977,9 +977,13 @@ def test_a_small_partial_reduction_is_skipped_but_a_full_close_is_sent(tmp_path)
     assert sent
 
 
-def test_an_order_past_the_venues_size_limit_lowers_that_markets_leverage_and_is_not_a_failure(tmp_path):
-    """AVAX and ICP, 2026-11-17 06:52: about $10,000 is all the testnet lets a 10x position hold. One notch down, and again next cycle."""
+def test_an_order_past_the_venues_size_limit_is_a_venue_skip_and_lowers_leverage_only_with_the_owners_switch(tmp_path, monkeypatch):
+    """AVAX and ICP, 2026-11-17 06:52: about $10,000 is all the testnet lets a 10x position hold. Not a fault of the system: a skip.
+    With the owner's switch on, that market's leverage goes one notch down and the order goes again next cycle."""
     from apex.desk.execution import is_venue_skip
+    from apex.live import testnet_check as tc
+    switch = tmp_path / "LEVERAGE_AUTO"
+    monkeypatch.setattr(tc, "LEVERAGE_SWITCH", switch)
 
     class Tiered(FakeEx):
         lev = {"ETH": 10}
@@ -996,15 +1000,71 @@ def test_an_order_past_the_venues_size_limit_lowers_that_markets_leverage_and_is
             return super().create_order(sym, kind, side, amount, price, params)
     ex = Tiered()
     v, _ = tn_open(tmp_path, ex)
+    f = v.submit(Order("ETH", 1, 5.0, False, 11.0, "0x0"))
+    assert not f.ok and is_venue_skip(f) and "switch" in f.error and not ex.set       # switch off: skipped, nothing changed on the account
+    switch.write_text("on", encoding="utf-8")
     f = v.submit(Order("ETH", 1, 5.0, False, 11.0, "0x1"))
     assert not f.ok and is_venue_skip(f) and "5x" in f.error and ex.set == [(5, "ETH/USDC:USDC")]
     assert v.real_coin("ETH") and not v.no_book()                                 # still a real market: nothing goes to the shadow
     assert v.submit(Order("ETH", 1, 5.0, False, 11.0, "0x2")).ok                  # the next cycle's order fits
-    ex.lev, ex.lev_type = {"ETH": 10}, "isolated"                                # an isolated market is left alone, and the refusal is a failure
+    ex.lev, ex.lev_type = {"ETH": 10}, "isolated"                                # an isolated market is left alone; still the venue's limit
     f = v.submit(Order("ETH", 1, 5.0, False, 11.0, "0x3"))
-    assert not f.ok and not is_venue_skip(f) and len(ex.set) == 1
+    assert not f.ok and is_venue_skip(f) and len(ex.set) == 1
     ex.lev, ex.lev_type = {"ETH": 1}, "cross"                                    # nothing below 1x
-    assert v.lower_leverage("ETH", "ETH/USDC:USDC") is None
+    assert v.lower_leverage("ETH", "ETH/USDC:USDC") == (None, "already at 1x")
+
+
+def test_the_testnet_signer_sends_a_leverage_cut_only_with_the_owners_switch(tmp_path, monkeypatch):
+    from apex.live import testnet_check as tc
+    switch = tmp_path / "LEVERAGE_AUTO"
+    monkeypatch.setattr(tc, "LEVERAGE_SWITCH", switch)
+    cut = {"type": "updateLeverage", "asset": 4, "isCross": True, "leverage": 5}
+    assert not tc.leverage_cut_allowed(cut)
+    switch.write_text("on", encoding="utf-8")
+    assert tc.leverage_cut_allowed(cut)
+    assert not tc.leverage_cut_allowed({**cut, "isCross": False}) and not tc.leverage_cut_allowed({**cut, "leverage": 50})
+    assert not tc.leverage_cut_allowed({"type": "usdSend"}) and not tc.leverage_cut_allowed({"type": "withdraw3"}) and not tc.leverage_cut_allowed(None)
+
+
+def test_a_simulated_leg_returns_to_the_account_when_its_testnet_book_can_take_it(tmp_path):
+    """BTC sat in simulation from 2026-11-15 although its testnet book was working: once on the shadow, a leg stayed until the strategy closed it."""
+    ex = FakeEx()
+    v, _ = tn_open(tmp_path, ex)
+    v.listed.discard("ETH")                                                       # as after a no-book mark: the shadow holds the leg
+    v._m = None
+    assert v.submit(Order("ETH", -1, 5.0, False, MIDS["ETH"], "0x1")).ok and v.shadow.s["qty"]["ETH"] == -5.0 and not v.real_coin("ETH")
+    (v.state / tn.NO_BOOK).write_text(json.dumps({"ETH": (pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timedelta(minutes=30)).isoformat()}), encoding="utf-8")
+    assert v.readmit() == [] and not v.real_coin("ETH")                           # too soon after its order found nobody
+    later = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=tn.READMIT_WAIT_H + 1)
+    ex.books = {"ETH": [[{"px": str(TN_MIDS["ETH"] * 0.9999), "sz": "0.01", "n": 1}], [{"px": str(TN_MIDS["ETH"] * 1.0001), "sz": "0.01", "n": 1}]]}
+    assert v.readmit(later) == []                                                 # a book that cannot take half the leg: it stays simulated
+    near = MIDS["ETH"] * 1.02                                                     # a working book, priced within 5 % of mainnet
+    ex.books = {"ETH": [[{"px": str(near * 0.9999), "sz": "1000000", "n": 1}], [{"px": str(near * 1.0001), "sz": "1000000", "n": 1}]]}
+    assert v.readmit(later) == ["ETH"]
+    assert v.real_coin("ETH") and not v.shadow.s["qty"].get("ETH") and "ETH" not in v.no_book(later)
+    assert v.mids()["ETH"] == TN_MIDS["ETH"]                                      # priced on the testnet again
+    ex.books = {}                                                                 # the stand-in's usual book, at its own mid
+    assert v.submit(Order("ETH", -1, 5.0, False, TN_MIDS["ETH"], "0x2")).ok and ex.sent[-1] == "ETH/USDC:USDC"   # and opened for real
+    lines = [json.loads(x) for x in (v.state / tn.SHADOW_FILLS).read_text(encoding="utf-8").splitlines()]
+    assert lines[-1]["coin"] == "ETH" and lines[-1]["reduce_only"] and "back to the account" in lines[-1]["note"]
+    assert v.readmit(later) == []                                                 # nothing left in simulation that the testnet lists
+
+
+def test_a_market_priced_far_from_mainnet_or_isolated_stays_simulated(tmp_path, monkeypatch):
+    ex = FakeEx()
+    v, _ = tn_open(tmp_path, ex)
+    v.listed.discard("ETH")
+    v._m = None
+    assert v.submit(Order("ETH", 1, 5.0, False, MIDS["ETH"], "0x1")).ok
+    far = MIDS["ETH"] * 1.2                                                       # HYPE on the testnet, 2026-11-17: 47 % from mainnet
+    ex.books = {"ETH": [[{"px": str(far * 0.9999), "sz": "1000000", "n": 1}], [{"px": str(far * 1.0001), "sz": "1000000", "n": 1}]]}
+    assert v.readmit() == []
+    near = MIDS["ETH"] * 1.02
+    ex.books = {"ETH": [[{"px": str(near * 0.9999), "sz": "1000000", "n": 1}], [{"px": str(near * 1.0001), "sz": "1000000", "n": 1}]]}
+    v.iso_only = {"ETH"}
+    assert v.readmit() == []
+    v.iso_only = set()
+    assert v.readmit() == ["ETH"]                                                 # the same book in a cross-margin market: back
 
 
 def test_a_testnet_market_with_no_book_goes_to_the_paper_shadow_for_a_day_unless_it_is_held(tmp_path):

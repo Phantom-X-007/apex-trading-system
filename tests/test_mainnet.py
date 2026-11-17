@@ -249,6 +249,9 @@ def test_testnet_health_needs_a_recent_clean_copy():
     thin = {"coin": "GRASS", "ok": False, "error": 'InvalidOrder: {"error":"Order could not immediately match against any resting orders. asset=126"}'}
     (t / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-16T07:20:00", "failed": 2, "fills": [thin, thin, {"coin": "ETH", "ok": True}]}) + "\n")
     assert M.testnet_health(NOW, "stack_dyn")[0]
+    tier = {"coin": "AVAX", "ok": False, "error": 'ExchangeError: {"error":"Order would exceed maximum position size for current leverage. Reduce leverage"}'}
+    (t / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-16T07:20:00", "failed": 2, "fills": [thin, tier]}) + "\n")
+    assert M.testnet_health(NOW, "stack_dyn")[0]                 # the testnet's small position tiers: not mainnet's at this size
     bad = {"coin": "SOL", "ok": False, "error": "InsufficientFunds: margin"}
     (t / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-16T07:20:00", "failed": 2, "fills": [thin, bad]}) + "\n")
     ok, why = M.testnet_health(NOW, "stack_dyn")

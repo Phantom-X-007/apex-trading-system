@@ -35,6 +35,18 @@ OFFSET = 0.05                # 5 % below the mid: rests, never takes
 REST_S = 3.0
 STATE = Path("state/testnet_check")
 ALLOWED_ACTIONS = ("order", "cancelByCloid")
+# One more action, and only while the owner's switch file exists (the Control Center's "Lower leverage at a size limit"): a cut in one
+# market's cross leverage on the testnet account. Hyperliquid refuses to grow a position past the size its leverage tier allows
+# (about $10,000 at 10x on the testnet, 2026-11-17), and a lower leverage is the exchange's own remedy. Never on mainnet: mainnet.py has its own signer.
+LEVERAGE_SWITCH = Path("state/testnet/LEVERAGE_AUTO")
+
+
+def leverage_cut_allowed(action) -> bool:
+    try:
+        return (LEVERAGE_SWITCH.exists() and action.get("type") == "updateLeverage" and action.get("isCross") is True
+                and isinstance(action.get("leverage"), int) and 1 <= action["leverage"] <= 20)
+    except AttributeError:
+        return False
 TESTNET_SOURCE = "b"         # phantom-agent source: "a" is mainnet, "b" testnet
 
 
@@ -53,7 +65,7 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
 
     def only_ours(request, *a, **k):                                 # nothing but an order or a cancel by client id leaves this script
         kind = (request.get("action") or {}).get("type") if isinstance(request, dict) else None
-        if kind not in ALLOWED_ACTIONS:
+        if kind not in ALLOWED_ACTIONS and not leverage_cut_allowed(request.get("action")):
             raise RuntimeError(f"refusing to send a {kind!r} action")
         require_testnet(ex)
         return raw(request, *a, **k)

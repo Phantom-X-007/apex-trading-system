@@ -496,6 +496,106 @@ def liquidity() -> dict:
     return D.CACHE.get("desk:liquidity", 60, build)
 
 
+def testnet_markets() -> dict:
+    """Every leg the running stack holds, on the account or simulated beside it, against the testnet market it trades (or would trade)
+    on: is the market listed, does it take cross margin, what rests on its book, its price against mainnet's, and at which multiplier
+    the leg would fit the book. Public reads. Cached two minutes."""
+    def build():
+        tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
+        base = D.runner_dir(tn) / D.TESTNET_SUB
+        gear = D.fnum(D.text(D.TESTNET / "gear.txt")) or 1.0
+        A = live_account()
+        if not A.get("ok"):
+            return {"ok": False, "error": A.get("error")}
+        try:
+            meta = _info({"type": "meta"}, True, timeout=10)
+            tmid = {k: float(v) for k, v in _info({"type": "allMids"}, True, timeout=10).items()}
+            mmid = {k: float(v) for k, v in _info({"type": "allMids"}, False, timeout=10).items()}
+        except Exception as e:
+            return {"ok": False, "error": f"the exchange did not answer: {type(e).__name__}"}
+        uni = {u["name"]: u for u in meta.get("universe") or [] if not u.get("isDelisted")}
+        iso = {n for n, u in uni.items() if u.get("onlyIsolated") or u.get("marginMode") in ("strictIsolated", "noCross")}
+        marked = D.jload(base / "no_book.json")
+        try:
+            from apex.live.stack_testnet import READMIT_COVER as RC, READMIT_GAP as RG, READMIT_WAIT_H as RW
+        except Exception:
+            RC, RG, RW = 0.5, 0.05, 2.0
+        sh = D.jload(base / "shadow" / "paper_venue.json")
+        spx = sh.get("px") or {}
+        legs = {}
+        for p in A.get("open") or []:
+            if "spot" in str(p.get("coin")):
+                continue
+            sgn = 1 if p["side"] == "long" else -1
+            legs[p["coin"]] = {"coin": p["coin"], "where": "account", "side": p["side"], "usd_1x": abs(p["value"]) / gear, "held_usd": abs(p["value"]),
+                               "qty": sgn * abs(float(p["qty"])), "mark": p.get("mark"), "upnl": p.get("upnl"), "lev": p.get("lev")}
+        for c, q in (sh.get("qty") or {}).items():
+            q = float(q)
+            if not q or c in legs:
+                continue
+            legs[c] = {"coin": c, "where": "simulated", "side": "long" if q > 0 else "short", "usd_1x": abs(q) * float(spx.get(c) or mmid.get(c) or 0.0)}
+        books = book_depth([c for c in legs if c in uni], True)
+        now = time.time()
+        for c, r in legs.items():
+            b = books.get(c) or {}
+            r.update(listed=c in uni, isolated=c in iso, bid_usd=b.get("bid_usd"), ask_usd=b.get("ask_usd"), spread_bp=b.get("spread_bp"),
+                     testnet_px=tmid.get(c), mainnet_px=mmid.get(c))
+            if r["testnet_px"] and r["mainnet_px"]:
+                r["gap_bp"] = (r["testnet_px"] / r["mainnet_px"] - 1) * 1e4
+            depth = min(b["bid_usd"], b["ask_usd"]) if b.get("bid_usd") is not None and b.get("ask_usd") is not None else None
+            r["depth_usd"] = depth
+            r["fits_gear"] = (min(5.0, depth / r["usd_1x"]) if depth is not None and r["usd_1x"] else None)      # the multiplier at which one order fills it
+            if r["where"] == "account" and r.get("mark") and r["mainnet_px"]:                                      # what the testnet's own price adds to the open P&L
+                r["price_effect"] = r["qty"] * (float(r["mark"]) - r["mainnet_px"])
+            if r["where"] == "simulated":
+                t = marked.get(c)
+                age_h = None
+                try:
+                    age_h = (now - calendar.timegm(time.strptime(str(t)[:19], "%Y-%m-%dT%H:%M:%S"))) / 3600 if t else None
+                except ValueError:
+                    pass
+                cover = depth / (r["usd_1x"] * gear) if depth is not None and r["usd_1x"] else None
+                gap = abs(r.get("gap_bp") or 0.0) / 1e4
+                r["why"] = ("the hedge, simulated by design" if c == "HYPE" else "not listed on the testnet" if c not in uni
+                            else "isolated margin only on the testnet" if c in iso
+                            else "no orders on its testnet book" if depth is None or depth < 10
+                            else "the testnet prices it more than 5% from mainnet" if gap > RG
+                            else "an order of its found no one to trade with; read again within two hours" if age_h is not None and age_h < RW
+                            else f"its book holds less than half the leg at {gear:g}x" if cover is None or cover < RC
+                            else "returns to the account at the next hourly pass")
+        # what trading on the testnet's books has cost since the count was reset: fees, and the distance of each fill from the mid it was sent at
+        costs = {"notional": 0.0, "fees": 0.0, "slippage": 0.0, "fills": 0}
+        since = str(track_since(True) or "")[:19]
+        for f in D.tail_jsonl(D.runner_dir(tn) / "testnet_fills.jsonl", 5000):
+            try:
+                if not f.get("ok") or f.get("kind") != "perp" or str(f.get("t"))[:19] < since:
+                    continue
+                n = float(f["filled"]) * float(f["avg_px"])
+                costs["notional"] += n
+                costs["fees"] += float(f.get("fee") or 0.0)
+                costs["slippage"] += float(f["filled"]) * (float(f["avg_px"]) - float(f["mid"])) * int(f["side"])
+                costs["fills"] += 1
+            except (KeyError, TypeError, ValueError):
+                continue
+        costs["slip_bp"] = costs["slippage"] / costs["notional"] * 1e4 if costs["notional"] else None
+        rows = sorted(legs.values(), key=lambda r: -r["usd_1x"])
+        real = [r for r in rows if r["where"] == "account"]
+        sim = [r for r in rows if r["where"] == "simulated"]
+        can = [r for r in rows if r["listed"] and not r["isolated"] and r["coin"] != "HYPE" and r["depth_usd"] is not None]
+        by_gear = {}
+        for g in (1, 2, 3, 5):
+            fit = [r for r in can if r["usd_1x"] * g <= r["depth_usd"]]
+            by_gear[g] = {"legs": len(fit), "usd": sum(r["usd_1x"] * g for r in fit)}
+        why = {}
+        for r in sim:
+            why[r["why"]] = why.get(r["why"], 0.0) + r["usd_1x"]
+        return {"ok": True, "at": D.iso_now(), "gear": gear, "band": DEPTH_BAND, "rows": rows, "by_gear": by_gear, "costs": costs, "since": since,
+                "real": {"legs": len(real), "usd": sum(r["held_usd"] for r in real), "upnl": sum(r.get("upnl") or 0.0 for r in real),
+                         "price_effect": sum(r.get("price_effect") or 0.0 for r in real)},
+                "simulated": {"legs": len(sim), "usd_1x": sum(r["usd_1x"] for r in sim), "why": why}, "book_usd_1x": sum(r["usd_1x"] for r in rows)}
+    return D.CACHE.get("desk:testnet_markets", 120, build)
+
+
 def mainnet_liquidity() -> dict:
     """The dry run's orders (the first real pass at the cap) against mainnet's own order books: for each, what rests on the side it
     would take within the 0.5 % a mainnet order may pay. Public reads, no key. Cached five minutes."""

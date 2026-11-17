@@ -450,3 +450,10 @@ def test_the_gear_glides_to_its_target_one_step_an_hour(root):
     C.execute("testnet.gear", {"value": 2.5})                                    # setting it outright ends a glide
     assert not (D.TESTNET / C.GEAR_TARGET).exists() and D._first_line(D.TESTNET / "gear.txt") == "2.5"
     assert not C.execute("testnet.gear_glide", {"value": 9})["ok"]
+
+
+def test_the_leverage_switch_is_a_file_only_the_owner_sets(root):
+    assert not C.execute("testnet.leverage_auto", {"value": "yes"})["ok"]
+    assert C.execute("testnet.leverage_auto", {"value": True})["ok"] and (D.TESTNET / "LEVERAGE_AUTO").exists()
+    assert D.testnet()["flags"]["LEVERAGE_AUTO"] is True
+    assert C.execute("testnet.leverage_auto", {"value": False})["ok"] and not (D.TESTNET / "LEVERAGE_AUTO").exists()

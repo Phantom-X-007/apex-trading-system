@@ -190,6 +190,14 @@ def a_testnet_force(p: dict) -> dict:
     return _flag(D.TESTNET / "FORCE", True, "one pass to targets, from the Control Center")
 
 
+def a_testnet_leverage_auto(p: dict) -> dict:
+    """The owner's switch: while on, the testnet copy may lower one market's cross leverage when the testnet refuses to grow a position past
+    the size that leverage allows. The testnet signer sends no leverage change without it (apex.live.testnet_check.LEVERAGE_SWITCH)."""
+    if not isinstance(p.get("value"), bool):
+        raise Refusal("value must be true or false")
+    return _flag(D.TESTNET / "LEVERAGE_AUTO", p["value"], "the testnet copy may lower leverage at a size limit, from the Control Center")
+
+
 def a_testnet_restart(p: dict) -> dict:
     return _flag(D.TESTNET / "RESTART", True, "restart requested from the Control Center")
 
@@ -615,6 +623,7 @@ ACTIONS: Dict[str, dict] = {
     "testnet.gear": {"fn": a_testnet_gear, "level": lambda p: CAUTION, "confirm": None},
     "testnet.gear_glide": {"fn": a_testnet_gear_glide, "level": lambda p: CAUTION, "confirm": None},
     "testnet.force": {"fn": a_testnet_force, "level": lambda p: CAUTION, "confirm": None},
+    "testnet.leverage_auto": {"fn": a_testnet_leverage_auto, "level": _flag_level, "confirm": None},
     "testnet.restart": {"fn": a_testnet_restart, "level": lambda p: CAUTION, "confirm": None},
     "testnet.cancel_flag": {"fn": a_testnet_cancel_flag, "level": lambda p: SAFE, "confirm": None},
     "testnet.runner": {"fn": a_testnet_runner, "level": lambda p: DANGER, "confirm": lambda p: f"SWITCH {p.get('value')}"},

@@ -198,3 +198,47 @@ def test_size_limits_reads_the_first_tier_ceiling_of_each_market(monkeypatch):
     monkeypatch.setattr(T, "_info", lambda body, testnet=True, timeout=12: seen.append((body, testnet)) or meta)
     assert T.size_limits(["BTC", "AVAX", "ZRO", "NOPE"]) == {"BTC": 150_000_000.0, "AVAX": 20_000.0, "ZRO": None}
     assert seen == [({"type": "meta"}, False)]
+
+
+def test_testnet_markets_says_where_each_leg_trades_and_what_the_testnets_prices_add(tmp_path, monkeypatch):
+    """MORPHO, 2026-11-17: a short showing +$419 on the testnet's own price while mainnet's had not moved."""
+    import json
+    from apex.app import data as D
+    tn = tmp_path / "testnet"
+    base = tmp_path / "exec" / "stack_x" / "testnet"
+    (base / "shadow").mkdir(parents=True)
+    tn.mkdir()
+    (tn / "runner.txt").write_text("stack_x\n")
+    (tn / "gear.txt").write_text("5\n")
+    (base / "shadow" / "paper_venue.json").write_text(json.dumps({"qty": {"BTC": -0.2, "TRX": 1000.0, "HYPE": -10.0, "ZRO": -100.0, "OLD": 0.0}, "px": {"BTC": 60000.0, "TRX": 0.3, "HYPE": 40.0, "ZRO": 2.0}}))
+    (base / "no_book.json").write_text("{}")
+    monkeypatch.setattr(D, "TESTNET", tn)
+    monkeypatch.setattr(D, "runner_dir", lambda name: tmp_path / "exec" / name)
+    monkeypatch.setattr(D.CACHE, "get", lambda key, ttl, build: build())
+    monkeypatch.setattr(T, "live_account", lambda *a, **k: {"ok": True, "open": [
+        {"coin": "MORPHO", "side": "short", "qty": 1000.0, "value": 1700.0, "mark": 1.70, "upnl": 60.0, "lev": 5},
+        {"coin": "ETH", "side": "long", "qty": 10.0, "value": 20000.0, "mark": 2000.0, "upnl": 5.0, "lev": 20}]})
+
+    def info(body, testnet=True, timeout=12):
+        if body["type"] == "meta":
+            return {"universe": [{"name": "MORPHO"}, {"name": "ETH"}, {"name": "BTC"}, {"name": "HYPE", "onlyIsolated": True}, {"name": "ZRO", "marginMode": "strictIsolated"}]}
+        return ({"MORPHO": "1.70", "ETH": "2000", "BTC": "60100", "HYPE": "60", "ZRO": "2"} if testnet else
+                {"MORPHO": "1.76", "ETH": "1998", "BTC": "60000", "TRX": "0.3", "HYPE": "40", "ZRO": "2"})
+    monkeypatch.setattr(T, "_info", info)
+    monkeypatch.setattr(T, "book_depth", lambda coins, testnet=True, band=T.DEPTH_BAND: {c: {"bid_usd": 4000.0, "ask_usd": 5000.0, "spread_bp": 10.0} for c in coins})
+    (tmp_path / "exec" / "stack_x" / "testnet_fills.jsonl").write_text("\n".join(json.dumps(x) for x in [
+        {"t": "2026-11-17T05:00:00+00:00", "kind": "perp", "ok": True, "side": 1, "filled": 10.0, "avg_px": 101.0, "mid": 100.0, "fee": 0.5},
+        {"t": "2026-11-17T05:01:00+00:00", "kind": "perp", "ok": True, "side": -1, "filled": 10.0, "avg_px": 99.5, "mid": 100.0, "fee": 0.5},
+        {"t": "2026-11-17T05:02:00+00:00", "kind": "perp", "ok": False, "side": 1, "filled": 0.0, "avg_px": None, "mid": 100.0, "error": "x"},
+        {"t": "2026-11-16T05:00:00+00:00", "kind": "perp", "ok": True, "side": 1, "filled": 10.0, "avg_px": 150.0, "mid": 100.0, "fee": 9.0}]) + "\n")
+    monkeypatch.setattr(T, "track_since", lambda testnet: "2026-11-17T04:32:00Z")
+    M = T.testnet_markets()
+    assert M["costs"]["fills"] == 2 and M["costs"]["fees"] == pytest.approx(1.0) and M["costs"]["slippage"] == pytest.approx(10.0 + 5.0)   # paid above the mid, sold below it
+    rows = {r["coin"]: r for r in M["rows"]}
+    assert M["ok"] and M["real"]["legs"] == 2 and M["simulated"]["legs"] == 4 and "OLD" not in rows
+    assert rows["MORPHO"]["price_effect"] == pytest.approx(-1000.0 * (1.70 - 1.76))          # the short gains 60 only on the testnet's price
+    assert rows["ETH"]["price_effect"] == pytest.approx(10.0 * 2.0) and M["real"]["price_effect"] == pytest.approx(80.0)
+    assert rows["ETH"]["usd_1x"] == pytest.approx(4000.0) and rows["ETH"]["fits_gear"] == pytest.approx(1.0)   # $4,000 a side takes the leg once, not five times
+    assert rows["TRX"]["why"] == "not listed on the testnet" and rows["HYPE"]["why"].startswith("the hedge")
+    assert rows["ZRO"]["why"] == "isolated margin only on the testnet" and rows["BTC"]["why"] == "its book holds less than half the leg at 5x"
+    assert M["by_gear"][1]["legs"] == 2 and M["by_gear"][5]["legs"] == 1                       # MORPHO (340 a leg) fits at 5x; ETH only at 1x; BTC at none

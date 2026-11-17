@@ -198,6 +198,9 @@ def _item(key: str, ok: bool, label: str, detail: str = "") -> dict:
 
 
 THIN_BOOK = "could not immediately match"      # Hyperliquid's answer when no resting order is inside an order's limit
+# The testnet's own limits, which mainnet does not share at the pilot's size: its thin books, and its small position-size tiers (about
+# $10,000 at 10x on the testnet, 2026-11-17, against $3,000,000 or more on mainnet and a $5,000 cap).
+TESTNET_LIMITS = (THIN_BOOK, "exceed maximum position size")
 
 
 def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_core_exec")) -> Tuple[bool, str]:
@@ -218,9 +221,10 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
             jr = pd.Timestamp(j["ran"])
             if (now - (jr.tz_convert(None) if jr.tzinfo else jr)) / pd.Timedelta(hours=1) <= TESTNET_CLEAN_H:
                 n = int(j.get("failed") or 0)
-                # An order that found nobody on a thin testnet book says nothing about the system or about mainnet's books (owner,
+                # An order that found nobody on a thin testnet book, or met the testnet's position-size tier, says nothing about the system or about mainnet (owner,
                 # 2026-11-17: "failures shouldn't block go live"). Any other failed order (rejected, unconfirmed, an error) still counts.
-                thin = sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and not f.get("ok") and THIN_BOOK in str(f.get("error") or "").lower())
+                thin = sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and not f.get("ok")
+                           and any(x in str(f.get("error") or "").lower() for x in TESTNET_LIMITS))
                 failed += max(0, n - thin)
     except (OSError, ValueError, KeyError):
         return False, "testnet journal unreadable"
@@ -323,15 +327,19 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     ms = dynamic.mainnet_shares()
     preview = not (ms["carry"] > 0 or any(v > 0 for v in ms["sleeves"].values()))     # nothing approved: show what approving everything would send
     venue = se.FundedPaperVenue(tmp, se.all_mids, se.hourly_rates, now, equity=eq)
+    # The mainnet venue trades Hyperliquid's own perp markets. A builder market (xyz:...) keeps its collateral apart from the account and
+    # the venue does not list it, so the live pass skips those legs: the dry run does the same, and names them.
+    venue.tradable = lambda: {c for c in venue.mids() if ":" not in c}
     spot = hx.PaperSpot(tmp)
     rec = se.run(state=tmp, now=now, force=True, built=(venue, spot), **run_kwargs(cfg, preview=preview))
     orders = rec.get("orders") or []
+    builder = sorted(c for c, why in (rec.get("skipped") or {}).items() if ":" in c and "not listed" in str(why))
     small = [o["coin"] for o in orders if abs(float(o.get("qty", 0)) * float(o.get("mid", 0))) < MIN_ORDER_USD]
     gross = sum(abs(float(o.get("qty", 0)) * float(o.get("mid", 0))) for o in orders) / eq if eq else 0.0
     last = _load(tmp / "last_run.json")
     ok = rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + 1e-6 and not preview
     out = {"ran": now.isoformat(timespec="seconds"), "ok": bool(ok), "preview": preview, "equity": eq, "status": rec.get("status"), "orders": len(orders), "gross": round(gross, 3),
-           "under_min": small, "margin_use_model": last.get("margin_use"), "notes": (rec.get("notes") or [])[-5:],
+           "under_min": small, "builder_skipped": builder, "margin_use_model": last.get("margin_use"), "notes": (rec.get("notes") or [])[-5:],
            "legs": sorted(({"coin": o["coin"], "side": int(o["side"]), "usd": round(float(o["qty"]) * float(o["mid"]), 2)} for o in orders), key=lambda r: -r["usd"])}
     _save(DRY, out)
     return out

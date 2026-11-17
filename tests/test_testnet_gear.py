@@ -199,3 +199,20 @@ def test_an_ungeared_copy_still_moves_isolated_only_markets_to_the_shadow():
     v.iso_only = {"ZRO"}
     out = v.balance_real(t, {})["binance_sleeve_perps"]
     assert out == {"A": 0.10, "B": -0.30, "ZRO": 0.0}                    # isolated leg out, the rest untouched (no balancing at gear 1)
+
+
+def test_an_isolated_only_market_the_account_does_not_hold_is_carried_by_the_shadow_not_dropped():
+    """ASTER, ZK, ZRO, W and CASHCAT, 2026-11-17: their weights were set to zero on the account and nothing held them, 9 % of the book."""
+    t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.10, "ZRO": -0.10, "HELD": -0.05}, "hype_sleeve": {"spot_HYPE": 0.0}}
+    v = object.__new__(tn.StackTestnetVenue)
+    v.gear, v.listed, v.iso_only, v._held, v._m = 5.0, {"A", "B", "ZRO", "HELD"}, {"ZRO", "HELD"}, {"HELD": -3.0}, {}
+
+    class Shadow:
+        s = {"qty": {}}
+    v.shadow = Shadow()
+    v.no_book = lambda now=None: set()
+    out = v.balance_real(t, {})["binance_sleeve_perps"]
+    assert out["ZRO"] == -0.10 and not v.real_coin("ZRO") and v._m is None     # its weight stands and the shadow takes its orders
+    assert out["HELD"] == 0.0 and v.real_coin("HELD")                          # one the account holds is closed first, then follows next pass
+    assert out["A"] == pytest.approx(0.10) and out["B"] == pytest.approx(-0.10)
+

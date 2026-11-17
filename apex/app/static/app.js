@@ -224,6 +224,10 @@ function describe(action, p) {
       return { title: `Set testnet gear to ${p.value}×`, level: "caution", effect: `Writes <code>state/testnet/gear.txt</code> = ${esc(p.value)}. Every real testnet leg becomes ${esc(p.value)}× the runner's size from the next pass that trades. No order adding exposure is sent past 80% margin. Add FORCE to trade to it now.`, ok: "Set gear" };
     case "testnet.gear_glide":
       return { title: `Glide testnet gear to ${p.value}×`, level: "caution", effect: `Moves <code>state/testnet/gear.txt</code> toward ${esc(p.value)} one step now and one step an hour after that, so each pass trades a small part of the book and pays less on thin markets. Set stops it where it is. <b>Sends testnet orders.</b>`, ok: "Start" };
+    case "testnet.leverage_auto":
+      return p.value
+        ? { title: "Let the copy lower leverage", level: "caution", effect: "Creates <code>state/testnet/LEVERAGE_AUTO</code>. The testnet copy may then send one more kind of instruction besides orders: a cut in one market's cross leverage, one notch at a time, and only when the exchange has refused an order for position size. Lower leverage lets the position grow and posts more margin for it; the 80% margin ceiling still applies. Testnet only: the mainnet loop cannot do this.", ok: "Turn on" }
+        : { title: "Stop lowering leverage", level: "safe", effect: "Removes <code>state/testnet/LEVERAGE_AUTO</code>. Leverage already lowered stays as it is on the exchange.", ok: "Turn off" };
     case "testnet.force":
       return { title: "Force one pass", level: "caution", effect: "Creates <code>state/testnet/FORCE</code>. The next loop pass trades the testnet account to its targets now, then deletes the flag. <b>Sends testnet orders.</b>", ok: "Force a pass" };
     case "testnet.restart":
@@ -723,6 +727,8 @@ pages.testnet = async () => {
       ${fl.FORCE ? act("testnet.cancel_flag", { value: "FORCE" }, "Cancel", "ghost small") : act("testnet.force", {}, "Force", "caution")}</div>
     <div class="control-row"><div class="what"><b>Restart copy and watch</b><span>${fl.RESTART ? "Pending: the scheduled keepalive restarts them within 15 minutes." : "Restarts on the current code, runner and gear at keepalive's next scheduled run (every 15 minutes)."}</span></div>
       ${fl.RESTART ? act("testnet.cancel_flag", { value: "RESTART" }, "Cancel", "ghost small") : act("testnet.restart", {}, "Restart", "caution")}</div>
+    <div class="control-row"><div class="what"><b>Lower leverage at a size limit</b><span>${fl.LEVERAGE_AUTO ? "On: when the exchange refuses to grow a position past the size its leverage allows, that market's leverage is stepped down one notch and the order goes again next pass." : "Off: a position that reaches the size its leverage allows stays there (the order is skipped, not failed). Turn on to let the copy step that market's leverage down and keep building."}</span></div>
+      ${fl.LEVERAGE_AUTO ? act("testnet.leverage_auto", { value: false }, "Turn off", "ghost small") : act("testnet.leverage_auto", { value: true }, "Turn on", "caution")}</div>
     <div class="control-row"><div class="what"><b>Runner followed</b><span>Switching hands the account to another stack runner at the next restart.</span></div>
       <div class="actions"><select id="tn-runner">${t.runners.map((r) => `<option ${r === (UI.tnPick || t.runner) ? "selected" : ""}>${r}</option>`).join("")}</select><button class="danger small" id="tn-switch" ${(UI.tnPick || t.runner) === t.runner ? "disabled" : ""}>Switch</button></div></div>
     ${t.runner ? `<div class="control-row"><div class="what"><b>Halt / flatten this account</b><span>Per-account flags in ${esc(sub)}.</span></div><a href="#/runner/${encodeURIComponent(t.runner + "/testnet")}">Open the account</a></div>` : ""}`;
@@ -748,11 +754,12 @@ pages.testnet = async () => {
     </div>
     <div class="grid g2" style="margin-top:16px">
       <section class="panel"><div class="panel-head"><h2>Why testnet differs from paper</h2><span class="hint">${esc(gap.from || "")} to ${esc(gap.to || "")}, ${num(gap.hours, 1)} h</span></div>${waterfall(gap.parts)}<p class="small muted" style="margin-top:10px">${esc(gap.funding_source || "")}</p></section>
-      <section class="panel"><h2>Legs</h2><p class="small muted">Real legs trade on the testnet. Shadow legs are markets the testnet cannot fill (no book, priced off the oracle, or not listed) and are carried on paper.</p>
+      <section class="panel"><h2>Legs</h2><p class="small muted">Real legs trade on the testnet. Shadow legs are markets the testnet cannot fill (no book, priced off the oracle, or not listed) and are carried on paper. A shadow leg returns to the account as soon as its book can take it.</p>
         <h4>Real (${(st.real_legs || []).length})</h4><p class="small">${(st.real_legs || []).map(esc).join(", ") || "–"}</p>
         <h4>Shadow (${(st.shadow_legs || []).length})</h4><p class="small">${(st.shadow_legs || []).map(esc).join(", ") || "–"}</p>
         ${t.no_book && Object.keys(t.no_book).length ? `<h4>Sent to the shadow for a day</h4><pre class="block">${esc(JSON.stringify(t.no_book, null, 1))}</pre>` : ""}</section>
     </div>
+    <section class="panel" style="margin-top:16px" id="tn-markets"><div class="panel-head"><h2>Every leg, and where it trades</h2><span class="hint">reading the exchange…</span></div><div class="skeleton" style="height:120px"></div></section>
     <section class="panel" style="margin-top:16px">
       <div class="tabs" id="tn-tabs">${[["fills", "Fills"], ["skipped", "Skipped orders"], ["handover", "Copies and handovers"], ["keepalive", "Keepalive log"], ["loop", "Loop log"], ["profit", "Profitability report"]].map(([k, x]) => `<button data-tab="${k}" class="${UI.testnetTab === k ? "on" : ""}">${x}</button>`).join("")}</div>
       <div id="tn-body"></div></section>`;
@@ -774,6 +781,28 @@ pages.testnet = async () => {
   sel.onchange = () => { UI.tnPick = sel.value; sw.disabled = sel.value === t.runner; };
   sw.onclick = async () => { const r = await control("testnet.runner", { value: sel.value }); if (r && r.ok) UI.tnPick = null; };
   $("#tn-live").onclick = () => liveAccount();
+  // every leg the stack holds: on the account or simulated, why, its book, and the testnet's price against mainnet's
+  api("/api/testnet/markets").then((M) => {
+    const host = $("#tn-markets"); if (!host) return;
+    if (!M.ok) { host.innerHTML = `<div class="panel-head"><h2>Every leg, and where it trades</h2></div><div class="empty">${esc(M.error || "Not read.")}</div>`; return; }
+    const why = Object.entries((M.simulated || {}).why || {}).sort((a, b) => b[1] - a[1]);
+    const fx = M.real.price_effect, bg = M.by_gear || {};
+    const gapCell = (r) => (isNum(r.gap_bp) ? `<span class="${Math.abs(r.gap_bp) >= 100 ? "down" : Math.abs(r.gap_bp) >= 30 ? "warnc" : "muted"}">${r.gap_bp >= 0 ? "+" : "−"}${(Math.abs(r.gap_bp) / 100).toFixed(2)}%</span>` : DASH);
+    host.innerHTML = `<div class="panel-head"><h2>Every leg, and where it trades</h2><span class="hint">read from the exchange ${when(M.at)} · book = what rests within ${(M.band * 100).toFixed(1)}% of the price</span></div>
+      <div class="hero-row risk-row"><div><span>On the account</span><b>${M.real.legs} legs</b><i>${money(M.real.usd, 0)} in real orders, at ${num(M.gear, 1)}× the stack's size</i></div>
+        <div><span>Simulated beside it</span><b>${M.simulated.legs} legs</b><i>${money(M.simulated.usd_1x, 0)} at the stack's own size, mainnet prices</i></div>
+        <div><span>Open P&L from testnet pricing</span><b>${signed$(fx, 0)}</b><i>of ${signed$(M.real.upnl, 0)} open. Not bankable: it is the gap between the testnet's prices and mainnet's</i></div>
+        <div><span>Legs one order can fill</span><b>${[1, 2, 3, 5].map((g) => (bg[g] || {}).legs ?? "–").join(" · ")}</b><i>at 1×, 2×, 3× and 5×, of ${M.rows.filter((r) => r.listed && !r.isolated && r.coin !== "HYPE").length} markets</i></div></div>
+      ${M.costs && M.costs.fills ? `<p class="small muted" style="margin:12px 0 0">Trading cost since the count was reset: ${money(M.costs.notional, 0)} traded in ${M.costs.fills} fills, <b>${money(M.costs.fees, 0)}</b> in fees and <b>${money(M.costs.slippage, 0)}</b> lost to the distance between each fill and the market price (${isNum(M.costs.slip_bp) ? M.costs.slip_bp.toFixed(0) : "–"} bp a trade; mainnet's books for the pilot's sizes are about 3 bp wide).</p>` : ""}
+      ${why.length ? `<p class="small muted" style="margin:12px 0 0">Why legs are simulated: ${why.map(([k, v]) => `${esc(k)} <b>${money(v, 0)}</b>`).join(" · ")}.</p>` : ""}
+      ${table([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b> <span class="small muted">${r.side}</span>`, sort: (r) => r.coin },
+        { h: "Where", f: (r) => (r.where === "account" ? '<span class="pill ok">account</span>' : `<span class="pill muted">simulated</span><div class="small muted" style="margin-top:3px;white-space:normal">${esc(r.why || "")}</div>`), sort: (r) => r.where },
+        { h: "Leg at 1×", n: 1, f: (r) => money(r.usd_1x, 0), sort: S("usd_1x") },
+        { h: "Book", n: 1, f: (r) => (isNum(r.depth_usd) ? money(r.depth_usd, 0) : DASH), sort: S("depth_usd") },
+        { h: "Fits up to", n: 1, f: (r) => (isNum(r.fits_gear) ? `<b class="${r.fits_gear >= M.gear ? "up" : r.fits_gear >= 1 ? "" : "down"}">${r.fits_gear >= 5 ? "5×+" : r.fits_gear.toFixed(1) + "×"}</b>` : DASH), sort: S("fits_gear") },
+        { h: "Testnet vs mainnet price", n: 1, f: gapCell, sort: S("gap_bp") },
+        { h: "P&L from that", n: 1, f: (r) => (isNum(r.price_effect) ? signed$(r.price_effect, 0) : DASH), sort: S("price_effect") }], M.rows, { scroll: true })}`;
+  }).catch(() => {});
   const body = $("#tn-body");
   const draw = () => {
     $$("#tn-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === UI.testnetTab));
@@ -977,6 +1006,7 @@ pages.golive = async () => {
     </div>
     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>What would trade</h2><span class="hint">${d.ran ? `dry run ${when(d.ran)} · ${d.orders} orders · gross ${num(d.gross, 2)}× · ${d.preview ? "preview: nothing approved yet, so this is what approving every share would send" : d.ok ? "passed" : "did not pass"}` : "No dry run yet."}</span></div>
       ${d.legs && d.legs.length ? table([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b>` }, { h: "Side", f: (r) => r.side > 0 ? "buy" : "sell" }, { h: "USD", n: 1, f: (r) => money(Math.abs(r.usd), 2) }], d.legs.slice(0, 40)) : '<div class="empty">Run the dry run to see the first pass.</div>'}
+      ${(d.builder_skipped || []).length ? `<p class="small muted">Not traded by the pilot: ${d.builder_skipped.map(esc).join(", ")}. These are builder markets, which keep their collateral apart from the account, so the mainnet loop skips them and the rest of the book trades as shown.</p>` : ""}
       ${(d.notes || []).length ? `<p class="small muted">${d.notes.map(esc).join(" · ")}</p>` : ""}</section>
     <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Shares: testnet now and what real money may hold</h2><span class="hint">Carry lever ${num((al.carry || {}).mult, 2)}× on the testnet, ${num(al.mainnet_carry, 2)}× approved for mainnet</span></div>
       <p class="small muted" style="margin:0 0 10px">Shares move by confidence: a sleeve's live Sharpe counts in proportion to its days against 90 days of its tested prior, so a week of luck barely moves it. ML allocator (shadow): ${esc((al.ml || {}).status || "not run yet")}${(al.ml || {}).switch ? ` · ${esc(al.ml.switch)}` : ""}${(al.ml || {}).applied ? ' · <b class="up">applied</b>' : " · not applied until its own record earns it"}.</p>
