@@ -47,6 +47,14 @@ FILLS = [
 ]
 
 
+@pytest.fixture
+def from_the_start(monkeypatch, tmp_path):
+    """Tracking from 1970, so the fixtures' fills (stamped in 1970) are inside every window. Since 2026-11-18 no window reaches back past the
+    tracking start (the owner: "all time starts from today along with 24 hr and 7 days")."""
+    monkeypatch.setattr(T.D, "APP", tmp_path)
+    (tmp_path / "desk.json").write_text('{"testnet_since": "1970-01-01T00:00:00Z"}')
+
+
 def info_for(fills, funding=(), state=None, mode="default"):
     def info(body):
         k = body["type"]
@@ -66,7 +74,7 @@ def info_for(fills, funding=(), state=None, mode="default"):
     return info
 
 
-def test_a_position_closed_over_hours_is_one_closed_position_net_of_all_its_fees():
+def test_a_position_closed_over_hours_is_one_closed_position_net_of_all_its_fees(from_the_start):
     out = T.live_account(address="0x" + "b" * 40, info=info_for(FILLS, funding=[{"time": 5_000, "hash": "h", "delta": {"coin": "SOL", "usdc": "0.7"}},
                                                                                 {"time": 30_000_000, "hash": "h2", "delta": {"coin": "SOL", "usdc": "9"}}]))
     assert out["ok"]
@@ -87,7 +95,7 @@ def test_a_position_closed_over_hours_is_one_closed_position_net_of_all_its_fees
     assert out["feed"][0]["coin"] == "XRP" and out["feed"][0]["pnl"] == pytest.approx(1)
 
 
-def test_fills_are_read_page_by_page_without_repeats():
+def test_fills_are_read_page_by_page_without_repeats(from_the_start):
     many = [F(i, "BTC", "B" if i % 2 == 0 else "A", 1, 100, 0 if i % 2 == 0 else 1, tid=i + 1) for i in range(2500)]
 
     def info(body):
@@ -102,7 +110,7 @@ def test_no_mainnet_address_means_not_connected():
     assert T.live_account(None, testnet=False)["ok"] is False
 
 
-def test_each_period_counts_only_what_happened_in_it(monkeypatch):
+def test_each_period_counts_only_what_happened_in_it(monkeypatch, from_the_start):
     now_ms = 20_000_000
     monkeypatch.setattr(T.time, "time", lambda: now_ms / 1000)
     out = T.live_account(address="0x" + "d" * 40, info=info_for(FILLS))
@@ -118,9 +126,15 @@ def test_each_period_counts_only_what_happened_in_it(monkeypatch):
 def test_the_testnet_win_rate_counts_from_its_tracking_start(monkeypatch, tmp_path):
     monkeypatch.setattr(T.D, "APP", tmp_path)
     (tmp_path / "desk.json").write_text('{"testnet_since": "1970-01-01T03:00:00Z"}')     # after SOL closed (2.6 h), before XRP (3.1 h)
+    monkeypatch.setattr(T.time, "time", lambda: 20_000)                                  # 5.6 h into 1970: the reset was 2.6 h ago, inside every period
     out = T.live_account(address="0x" + "1" * 40, info=info_for(FILLS))
     assert out["track_since"] == "1970-01-01T03:00:00Z"
-    assert out["windows"]["track"]["closed"] == 1 and out["stats"]["closed"] == 1 and out["windows"]["all"]["closed"] == 2
+    assert out["windows"]["track"]["closed"] == 1 and out["stats"]["closed"] == 1
+    # 2026-11-18, the owner: after a reset every period starts at the reset. All time, 7 days and 24 hours show what tracking shows
+    # (they were reading the whole history: all time said 2 here) until that much time has passed since the reset.
+    for k in ("all", "7d", "2d", "1d"):
+        w = out["windows"][k]
+        assert w["closed"] == 1 and w["fees"] == out["windows"]["track"]["fees"] and w["since"] == "1970-01-01T03:00:00Z", k
     main = T.live_account(address="0x" + "2" * 40, testnet=False, info=info_for(FILLS))
     assert main["stats"]["closed"] == 2                                     # mainnet counts from its first fill
 
@@ -155,7 +169,7 @@ def test_a_second_read_fetches_only_from_an_hour_before_the_newest_record(monkey
     assert len(T._paged(info, "userFunding", "0xa", 500, key, keep=True)) == 4 and asked == [10_500_000 - T._OVERLAP_MS]
 
 
-def test_spot_sales_on_the_testnet_are_not_trades(monkeypatch):
+def test_spot_sales_on_the_testnet_are_not_trades(monkeypatch, from_the_start):
     """2026-11-17: the owner sold faucet tokens for dollars (207 spot fills, fee 141.44) and the desk counted the fee as a trading cost."""
     spot = [{"time": 50_000, "coin": "@107", "side": "A", "sz": "10", "px": "70", "startPosition": "0", "closedPnl": "0", "fee": "0.49", "dir": "Sell", "tid": 900},
             {"time": 50_001, "coin": "PURR/USDC", "side": "A", "sz": "5", "px": "1", "startPosition": "0", "closedPnl": "0", "fee": "0.01", "dir": "Sell", "tid": 901}]
@@ -261,3 +275,20 @@ def test_a_reset_with_positions_held_counts_them_from_their_marks_then():
     assert ep["open_episodes"]["SOL"]["avg"] == pytest.approx((3 * 10.0 + 20.0) / 4)
     plain = T.episodes(fills, "b")                                                        # without a reset, as before
     assert {c["coin"]: c for c in plain["closed"]}["BTC"]["pnl"] == pytest.approx(30.0 - 0.3)
+
+
+def test_after_a_reset_with_positions_held_the_open_pnl_shown_is_counted_from_the_reset(monkeypatch, tmp_path):
+    """2026-11-18, the owner: the open P&L tile said +$120 (from each position's original entry) beside "open positions -$468" (since
+    the reset). A position held across a reset is shown from its mark at the reset, as P&L by market already counted it; the exchange's
+    own figure from the original entry is kept beside it."""
+    monkeypatch.setattr(T.D, "APP", tmp_path)
+    monkeypatch.setattr(T.time, "time", lambda: 20_000)
+    monkeypatch.setattr(T.D.CACHE, "get", lambda key, ttl, fn, watch=None: fn())          # no cache: this clock is in 1970
+    (tmp_path / "desk.json").write_text('{"testnet_since": "1970-01-01T03:00:00Z", "testnet_baseline_equity": 1000, "testnet_baseline_positions": {"XRP": [5, 2.0]}}')
+    state = {"marginSummary": {"accountValue": "1000"}, "assetPositions": [{"position": {"coin": "XRP", "szi": "5", "entryPx": "1.5", "positionValue": "9", "unrealizedPnl": "1.5"}}]}
+    out = T.live_account(address="0x" + "7" * 40, info=info_for([F(1_000, "XRP", "B", 5, 1.5, 0, d="Open Long")], state=state))
+    p = out["open"][0]
+    assert p["upnl"] == pytest.approx(-1.0)                                  # 5 x (1.80 now - 2.00 at the reset); from the original 1.50 it reads +1.50
+    assert p["coin"] == "XRP" and p["upnl_entry"] == pytest.approx(1.5) and p["entry"] == pytest.approx(2.0)
+    assert p["upnl"] == pytest.approx(5 * (p["mark"] - 2.0)) and out["upnl"] == pytest.approx(p["upnl"])
+    assert sum(r["open"] for r in out["by_coin"]) == pytest.approx(out["upnl"])       # the tile, the table and P&L by market are one figure

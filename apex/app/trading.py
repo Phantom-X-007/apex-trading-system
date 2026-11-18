@@ -917,17 +917,23 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         marks0 = track_marks(testnet)
         fresh = episodes(fills, name, funding, rebase=marks0, rebase_ms=track_ms) if (marks0 and track_ms) else None
         if fresh is not None:                               # the count was reset with positions held: the track window starts at their marks then
-            iso0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(track_ms / 1000))
             def window_track(since_ms: int, _w=window) -> dict:
                 w = _w(since_ms)
+                iso0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(since_ms, track_ms) / 1000))
                 cl = [c for c in fresh["closed"] if (c["closed"] or "") >= iso0]
                 w.update({k: v for k, v in stats(cl).items()})
                 w["closed_pnl"] = sum(c["gross"] for c in cl)
                 w["net_realized"] = w["closed_pnl"] - w["fees"] + w["funding"]
                 return w
-        windows = {"track": (window_track(track_ms) if fresh is not None else window(track_ms)), "1d": window(now_ms - 86_400_000), "2d": window(now_ms - 2 * 86_400_000), "7d": window(now_ms - 7 * 86_400_000), "all": window(0)}
+        # No window reaches back past the owner's reset (2026-11-18: "all time starts from today along with 24 hr and 7 days"): after a
+        # reset the 24-hour, 7-day and all-time figures are the count since the reset until that much time has passed, and every window
+        # counts closed positions the way the reset does (from the marks then), so the pages cannot show two different histories.
+        def since_reset(since_ms: int) -> dict:
+            start = max(since_ms, track_ms)
+            return window_track(start) if fresh is not None else window(start)
+        windows = {"track": since_reset(track_ms), "1d": since_reset(now_ms - 86_400_000), "2d": since_reset(now_ms - 2 * 86_400_000), "7d": since_reset(now_ms - 7 * 86_400_000), "all": since_reset(0)}
         curves = {}
-        starts = {"track": track_ms, "1d": now_ms - 86_400_000, "7d": now_ms - 7 * 86_400_000, "all": 0}
+        starts = {"track": track_ms, "1d": max(track_ms, now_ms - 86_400_000), "7d": max(track_ms, now_ms - 7 * 86_400_000), "all": track_ms}
         base_eq = track_base(testnet)
         moved = [calendar.timegm(time.strptime(x["t"], "%Y-%m-%dT%H:%M:%SZ")) * 1000 for x in transfers if x.get("t") and x.get("usd")]
         conv_ms = max((int(f.get("time") or 0) for f in conv), default=0)
@@ -938,7 +944,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         for k, since_ms in starts.items():
             cv = pnl_curve(history, "perp" if testnet else "", since_ms, now_ms, st.get("equity"), rebuilt=testnet or bool(st.get("unified")),
                            readings=readings, readings_from=readings_from)
-            if k == "track" and base_eq and st.get("equity") and readings_from <= track_ms:
+            if since_ms == track_ms and base_eq and st.get("equity") and readings_from <= track_ms:
                 cv["total"] = st["equity"] - base_eq                        # exact: equity now less the balance the count was reset at
                 cv["src"] = "equity"
             curves[k] = cv
@@ -988,9 +994,19 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                      "fee_bp": (sum(_f(f.get("fee")) for f in tr_fills) / notional * 1e4) if notional else None,
                      "taker_share": (sum(1 for f in tr_fills if f.get("crossed")) / len(tr_fills)) if tr_fills else None,
                      "avg_fill_usd": (notional / len(tr_fills)) if tr_fills else None}
-        opens = [{**p, "book": name} for p in st.get("positions") or []]
+        positions, upnl_now = list(st.get("positions") or []), st.get("upnl")
+        if fresh is not None:                               # the count was reset with positions held: open P&L is shown from the reset too, as by_coin counts
+            shown = []                                      # it (2026-11-18: the tile read +$120 from original entries beside "open positions -$468")
+            for p in positions:
+                e = fresh["open_episodes"].get(p.get("coin"))
+                if e and e.get("avg") and p.get("mark") and not is_spot(p.get("coin")):
+                    q = abs(_f(p.get("qty"))) * (1 if p.get("side") == "long" else -1)
+                    p = {**p, "upnl_entry": p.get("upnl"), "entry_exchange": p.get("entry"), "entry": e["avg"], "upnl": q * (_f(p.get("mark")) - e["avg"])}
+                shown.append(p)
+            positions, upnl_now = shown, sum(_f(p.get("upnl")) for p in shown)
+        opens = [{**p, "book": name} for p in positions]
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
-                "equity": st.get("equity"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"), "upnl": st.get("upnl"),
+                "equity": st.get("equity"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"), "upnl": upnl_now, "upnl_exchange": st.get("upnl"),
                 "mode": st.get("mode"), "unified": bool(st.get("unified")), "margin_used": st.get("margin_used"), "available": st.get("available"),
                 "maintenance": st.get("maintenance"), "raw": st.get("raw"), "curves": curves, "by_coin": by_coin, "activity": act,
                 "conversions": conversions, "baseline_equity": base_eq,
