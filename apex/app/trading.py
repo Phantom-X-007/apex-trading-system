@@ -1384,6 +1384,12 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                        f"what {them} made or lost before the reset. The total since the reset (equity less the reset balance) does not, so the "
                        f"two differ by that amount, shown as \"not split by market\" (or \"other\"). Reset again to save the prices.")
         first_ms = min((r["t"] for r in rows), default=None)
+        mf = None
+        if testnet and track_ms:                           # the testnet's funding re-priced at mainnet's rates (see funding_at_mainnet)
+            coins = sorted({str((x.get("delta") or {}).get("coin")) for x in tr_funding if (x.get("delta") or {}).get("coin")})
+            if coins and keep:
+                _start_mf_refresh(coins, track_ms - 3_600_000)
+            mf = funding_at_mainnet(tr_funding)
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
                 "equity": eq, "equity_error": st.get("error"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"),
                 "upnl": upnl_now, "upnl_exchange": st.get("upnl"), "rebased": fresh is not None,
@@ -1398,8 +1404,119 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 "track_since": since or (_iso(min(int(f.get("time") or 0) for f in fills)) if fills else None),
                 "history": history, "history_note": history_note, "transfers": transfers[-50:],
                 "fills": len(rows), "fills_all": len(fills), "funding_payments": len(tr_funding), "funding_payments_all": len(funding),
+                "funding_mainnet": mf,
                 "first": time.strftime("%Y-%m-%d", time.gmtime(first_ms / 1000)) if first_ms is not None else None}
     return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build, watch=[D.APP / "desk.json"])
+
+
+# ------------------------------------------------------------------------------------------------ the testnet's funding at mainnet's rates
+# 2026-11-18: the testnet account paid $335 of funding in its first 7 hours after the reset, where the same positions at Hyperliquid's
+# resting rate would have paid about $8: thin testnet books put several coins' funding at 500-1,300 % a year, often against the side the
+# carry sleeve takes on mainnet. Mainnet will not charge that, so the desk also shows each payment re-priced at mainnet's rate for the
+# same coin and hour (payment x mainnet rate / testnet rate: the size and the oracle price cancel out). Rates come from mainnet's public
+# fundingHistory, cached per coin under state/app/cache/mainnet_funding and refreshed off the request path at most once an hour.
+
+MFUND_DIR = "mainnet_funding"
+MFUND_PAGE = 500
+_MF_RUNNING = {"on": False}
+_MF_LOCK = threading.Lock()
+
+
+def _mf_path(coin: str) -> Path:
+    return D.APP / "cache" / MFUND_DIR / (re.sub(r"[^A-Za-z0-9_.-]", "_", coin) + ".json")
+
+
+def mainnet_rates(coin: str) -> Dict[int, float]:
+    """{hour start in ms: mainnet funding rate} from the cache; empty when not fetched or not listed on mainnet."""
+    rec = D.jload(_mf_path(coin))
+    return {int(t) // 3_600_000 * 3_600_000: float(r) for t, r in rec.get("rows") or []}
+
+
+def refresh_mainnet_rates(coins, start_ms: int, info=None, now_ms: Optional[int] = None) -> dict:
+    """Fetches each coin's mainnet funding history from its cached last hour (or start_ms) to now and appends it. A coin mainnet does not
+    list (an error or nothing at all from its start) is marked and asked again after 6 hours. Returns {coin: rows added or the reason}."""
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    ask = info or (lambda body: _info(body, False))
+    out = {}
+    for coin in sorted(set(coins)):
+        p = _mf_path(coin)
+        rec = D.jload(p)
+        rows = [list(x) for x in rec.get("rows") or []]
+        if rec.get("missing") and now_ms - int(rec.get("checked") or 0) < 6 * 3_600_000:
+            out[coin] = "not on mainnet"
+            continue
+        last = max((int(t) for t, _ in rows), default=None)
+        if last is not None and now_ms - last < 3_600_000 + 300_000:     # the latest settled hour is already here
+            out[coin] = 0
+            continue
+        start, added, err = (last + 1) if last is not None else int(start_ms), 0, None
+        for _ in range(20):
+            try:
+                got = ask({"type": "fundingHistory", "coin": coin, "startTime": start}) or []
+            except Exception as e:
+                err = type(e).__name__
+                break
+            fresh = [[int(x["time"]), float(x["fundingRate"])] for x in got if D.fnum(x.get("fundingRate")) is not None and x.get("time") is not None]
+            rows += fresh
+            added += len(fresh)
+            if len(got) < MFUND_PAGE or not fresh:
+                break
+            start = fresh[-1][0] + 1
+        missing = not rows and err is None
+        rec = {"coin": coin, "rows": sorted({t: r for t, r in rows}.items()), "checked": now_ms, "missing": missing}
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _write_atomic(p, json.dumps(rec))
+        except OSError:
+            pass
+        out[coin] = err or ("not on mainnet" if missing else added)
+    return out
+
+
+def _start_mf_refresh(coins, start_ms: int) -> None:
+    with _MF_LOCK:
+        if _MF_RUNNING["on"]:
+            return
+        _MF_RUNNING["on"] = True
+
+    def run():
+        try:
+            refresh_mainnet_rates(coins, start_ms)
+        except Exception as e:
+            print("mainnet funding refresh failed:", type(e).__name__)
+        finally:
+            _MF_RUNNING["on"] = False
+    threading.Thread(target=run, daemon=True, name="mainnet-funding").start()
+
+
+def funding_at_mainnet(payments: List[dict], rates_of=mainnet_rates) -> dict:
+    """Pure apart from rates_of. Each testnet funding payment (userFunding: time, delta {coin, usdc, fundingRate}) re-priced at mainnet's
+    rate for the same coin and hour. A payment with no mainnet rate for its hour, or a testnet rate of zero (nothing to scale), is kept at
+    its testnet amount and counted as not matched, so the result is always the account's funding with every matched payment replaced."""
+    cache: Dict[str, Dict[int, float]] = {}
+    paid = matched_tn = matched_mn = 0.0
+    n = hit = 0
+    missing = set()
+    last = 0
+    for x in payments or []:
+        d = x.get("delta") or {}
+        coin, usdc, rate, t = str(d.get("coin")), D.fnum(d.get("usdc")), D.fnum(d.get("fundingRate")), int(x.get("time") or 0)
+        if usdc is None:
+            continue
+        n += 1
+        paid += usdc
+        if coin not in cache:
+            cache[coin] = rates_of(coin)
+        mr = cache[coin].get(t // 3_600_000 * 3_600_000)
+        if mr is None or not rate:
+            missing.add(coin)
+            continue
+        hit += 1
+        matched_tn += usdc
+        matched_mn += usdc * mr / rate
+        last = max(last, t)
+    return {"testnet": paid, "at_mainnet": paid - matched_tn + matched_mn, "matched_testnet": matched_tn, "matched_mainnet": matched_mn,
+            "payments": n, "matched": hit, "unmatched_coins": sorted(missing), "matched_to": _iso(last) if last else None}
 
 
 # ------------------------------------------------------------------------------------------------ the full stack (HL_EDGE section 84)

@@ -701,3 +701,9 @@ Built in the cloud while the PC was offline; installed from one patch when it ca
 - Track record pack (apex/fund/track_record.py, job "track_record", GET /track_record.html, buttons on Research): figures from ledger_verify's own functions, how to verify, limits; addresses redacted. ledger_verify.py unchanged.
 - tape_lab's "3 hours failing" cleared by itself at 06:15 (failed_steps empty); most likely the PC's network outages. Not changed.
 - The server image could not be built from the cloud workspace (Docker Hub blocked there). Still unbuilt and unrented.
+
+## 2026-11-18 (evening) Claude: testnet funding at mainnet's rates; ma50_trend registered
+
+- The testnet account paid $335 of funding in its first 7 hours after the reset; at Hyperliquid's resting rate the same positions pay about $8. Thin testnet books put MORPHO, WLFI, CC, TAO, PONS and others at 500-1,300 % a year, often against the carry sleeve's side. trading.funding_at_mainnet re-prices each payment at mainnet's rate for the same coin and hour (payment x mainnet rate / testnet rate); rates from mainnet's fundingHistory, cached under state/app/cache/mainnet_funding, refreshed off the request path at most hourly; unmatched payments keep their testnet amount and are named. The desk shows the account and the full stack with mainnet's funding. Read only; nothing a loop trades changes.
+- research/ma_timing: the owner's 30-day moving-average rule. Stocks (10 years of underlyings): holding won everywhere at real costs. Hyperliquid's own perps: stocks one year, 26 of 40 ahead (mostly names that fell); crypto 2020-26, the 50-day version ahead on 8 of 10. Registered forward only as ma50_trend, cluster 264, HL_EDGE section 93 (apex/fund/ma_trend.py, run in the estate shadow, start 2026-11-19, verdict 2027-05-20). In no stack.
+- Full suite on the PC: 2,453 passed (09:22 run) before these two.

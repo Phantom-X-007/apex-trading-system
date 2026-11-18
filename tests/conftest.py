@@ -34,3 +34,10 @@ def no_carried_backfill(monkeypatch):
     Tests of the rebuild call carried_backfill directly or replace _start_backfill themselves."""
     from apex.app import trading as T
     monkeypatch.setattr(T, "_start_backfill", lambda key, *a: None)
+
+
+@pytest.fixture(autouse=True)
+def no_mainnet_funding_fetch(monkeypatch):
+    """The desk re-prices testnet funding at mainnet's rates, fetched from mainnet in a thread: no test may start that fetch."""
+    from apex.app import trading as T
+    monkeypatch.setattr(T, "_start_mf_refresh", lambda coins, start_ms: None)

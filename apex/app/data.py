@@ -968,6 +968,7 @@ CATALOG = [
     ("lab_scalp_slayer", "Trend", "forward", "failed", "Lab five: scalp slayer. Failed in 2026. In stack_dyn at 0 until its record earns admission."),
     ("lab_scalper_dd", "Trend", "forward", "failed", "Lab five: scalper with drawdown stop. Failed in 2026. In stack_dyn at 0 until its record earns admission."),
     ("lab_blend", "Trend", "forward", "failed", "The lab five blended. Failed in 2026."),
+    ("ma50_trend", "Trend", "forward", "none", "Long or cash on the 20 lab coins by the 50-day average of daily closes (owner's request, 2026-11-18). Forward record only: the length was picked after seeing six, and the idea repeats majors_trend, which failed. In no stack."),
 ]
 # What each stack holds, in the order the app shows them. The testnet account copies whichever runner state/testnet/runner.txt names.
 CORE3 = ["binance_carry", "hype_carry", "weekend_fade"]

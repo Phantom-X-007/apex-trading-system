@@ -39,6 +39,11 @@ Rules, each registered with its verdict before its first forward bar:
                     control's 95th percentile: 2020-23 robot_breakout +0.39 (0.99 against 0.60), refined_gold +0.12 (0.88 against 0.76); 2026
                     only +0.05 (1.10 against 1.05) and +0.03 (0.79 against 0.77).
                     Records only, in no stack. Same verdict rule as bayes_band, its own 100 shifted controls.
+  ma50_trend        cluster 264, forward only (apex/fund/ma_trend.py). Long or cash on each of the 20 lab coins, 1/20 a coin, while its UTC daily
+                    close is above its 50-day simple average; 9 bp a switch, Hyperliquid funding while long. N=50 was picked after seeing six
+                    lengths and two modes on Hyperliquid's crypto perps 2020-26, and it repeats cluster 59's failed idea: no development or holdout
+                    claim. Verdict at 26 weeks from 2026-11-19: CANDIDATE if Sharpe net of costs and funding >= 0.75, above always holding the same
+                    coins (control A) and above the 95th percentile of 100 timings shifted round by 30+ days (control B), otherwise FAILED.
 CANDIDATE changes nothing by itself: funding a part is the owner's call, recorded in apex/registry.py.
 
 python -m apex.fund.estate_shadow
@@ -363,6 +368,12 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
     except Exception as e:                                    # its own fault must not cost the others' records
         out["rules"]["bayes_band"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     try:
+        from . import ma_trend
+        market_check(ma_trend.NAME, hrs)
+        out["rules"][ma_trend.NAME] = ma_trend.score(hrs, now, funding_own=hours_root, store=daily, hold=hold_f)
+    except Exception as e:                                    # its own fault must not cost the others' records
+        out["rules"]["ma50_trend"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    try:
         for fam in CHASSIS:
             market_check(f"chassis_{fam}", hrs)
         out["rules"].update(score_chassis(hrs, now, store=daily, hold=hold_f))
@@ -430,7 +441,7 @@ BAYES_BAND_LENGTHS = (30, 60, 120)
 # (estate_screen.DESIGN_MARKET), but the chassis rule recorded here was built, selected and passed on the lab's crypto perps (cluster 235,
 # data/lab) and was never tested on gold, so its forward record is a crypto record and it gets crypto coins only.
 MARKET_OF_RULE = {"bayes_band": "crypto", "chassis_robot_breakout": "crypto", "chassis_refined_gold": "crypto", "superatr_breadth": "crypto",
-                  "superatr_stop_1h": "gold", "lab_blend": "crypto", **{f"lab_{f}": "crypto" for f in LAB}}
+                  "superatr_stop_1h": "gold", "lab_blend": "crypto", "ma50_trend": "crypto", **{f"lab_{f}": "crypto" for f in LAB}}
 MARKET_COINS = {"crypto": frozenset(LAB_COINS), "gold": frozenset({COIN})}
 
 
