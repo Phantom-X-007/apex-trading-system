@@ -1796,6 +1796,36 @@ def mainnet_mids(coins) -> Mids:
     return out
 
 
+def account_at_mainnet(A: dict, mids_fn=None) -> dict:
+    """The testnet account's open positions valued at mainnet's prices now instead of the testnet's marks (owner, 2026-11-18: "check the
+    testnet data is showing the mainnet prices properly"). The testnet marks its positions at its own prices, and on thin testnet markets
+    those drift from mainnet's. Per position: its open P&L since the reset plus its size times (mainnet mid - testnet mark), signed by
+    side. A market mainnet does not list keeps its testnet figure and is named. Reads mainnet's public mids only (cached 20 s)."""
+    rows = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin")) and D.fnum(p.get("mark")) and D.fnum(p.get("qty"))]
+    if not A.get("ok") or not rows:
+        return {"ok": False, "error": "no open positions to price"}
+    try:
+        mids = (mids_fn or mainnet_mids)([str(p["coin"]) for p in rows])
+    except Exception as e:
+        return {"ok": False, "error": f"mainnet prices could not be read ({type(e).__name__})"}
+    out, missing = [], []
+    for p in rows:
+        c, mark, qty, up = str(p["coin"]), float(p["mark"]), float(p["qty"]), D.fnum(p.get("upnl"), 0.0) or 0.0
+        mn = D.fnum(mids.get(c))
+        sgn = 1.0 if p.get("side") == "long" else -1.0
+        if not mn:
+            missing.append(c)
+            out.append({"coin": c, "side": p.get("side"), "testnet": mark, "mainnet": None, "gap_bp": None, "upnl": up, "upnl_at_mainnet": up})
+            continue
+        out.append({"coin": c, "side": p.get("side"), "testnet": mark, "mainnet": mn, "gap_bp": (mark / mn - 1) * 1e4, "upnl": up,
+                    "upnl_at_mainnet": up + sgn * qty * (mn - mark)})
+    gaps = sorted(abs(r["gap_bp"]) for r in out if r["gap_bp"] is not None)
+    return {"ok": True, "at": D.iso_now(), "rows": sorted(out, key=lambda r: -abs(r["upnl_at_mainnet"] - r["upnl"])),
+            "open": sum(r["upnl"] for r in out), "open_at_mainnet": sum(r["upnl_at_mainnet"] for r in out),
+            "median_gap_bp": gaps[len(gaps) // 2] if gaps else None, "max_gap_bp": gaps[-1] if gaps else None,
+            "not_on_mainnet": missing, "errors": list(getattr(mids, "errors", []) or [])}
+
+
 class ShadowUnavailable(RuntimeError):
     """The simulated legs' files cannot be read: they are not available, never zero."""
 
@@ -2649,6 +2679,7 @@ def desk() -> dict:
             full = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
     lap("full_stack")
     compare = paper_compare() if active == "testnet" else {"ok": False, "error": "the comparison is the testnet copy's"}
+    at_mainnet = account_at_mainnet(live) if active == "testnet" else {"ok": False, "error": "the real-money account is on mainnet's prices"}
     lap("compare")
     A = main if active == "mainnet" else live
     risk = risk_view(A, None, active)
@@ -2674,7 +2705,7 @@ def desk() -> dict:
     sdays = strategy_days()
     lap("strategy_days")
     return {
-        "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed, "mainnet_readiness": ready, "full": full, "compare": compare,
+        "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed, "mainnet_readiness": ready, "full": full, "compare": compare, "at_mainnet": at_mainnet,
         "risk": risk, "benchmark": bench, "slippage": slip, "timings": dict(TIMINGS), "engine": engine() if active == "testnet" else {},
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],
                   "stats": stats(every), "upnl": sum(b.get("upnl") or 0 for b in books)},

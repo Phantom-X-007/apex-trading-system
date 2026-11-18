@@ -50,3 +50,22 @@ def test_a_failed_read_writes_nothing_wrong(tmp_path, monkeypatch):
     out = T.refresh_mainnet_rates(["BTC"], T0, info=lambda b: (_ for _ in ()).throw(OSError("down")), now_ms=T0 + 3 * H)
     assert out == {"BTC": "OSError"} and T.mainnet_rates("BTC") == {}
     assert json.loads((tmp_path / "cache" / T.MFUND_DIR / "BTC.json").read_text())["missing"] is False
+
+
+def test_the_accounts_positions_at_mainnet_prices():
+    A = {"ok": True, "open": [{"coin": "SOL", "side": "long", "qty": 10.0, "mark": 101.0, "upnl": 5.0},
+                              {"coin": "WLFI", "side": "short", "qty": 1000.0, "mark": 0.050, "upnl": -2.0},
+                              {"coin": "TESTONLY", "side": "long", "qty": 1.0, "mark": 3.0, "upnl": 1.0},
+                              {"coin": "USDC spot", "side": "long", "qty": 5.0, "mark": 1.0, "upnl": 0.0}]}
+    R = T.account_at_mainnet(A, mids_fn=lambda coins: {"SOL": 100.0, "WLFI": 0.045})
+    rows = {r["coin"]: r for r in R["rows"]}
+    assert rows["SOL"]["upnl_at_mainnet"] == pytest.approx(5.0 + 10 * (100.0 - 101.0))       # long, mainnet lower: less
+    assert rows["WLFI"]["upnl_at_mainnet"] == pytest.approx(-2.0 - 1000 * (0.045 - 0.050))   # short, mainnet lower: more
+    assert rows["SOL"]["gap_bp"] == pytest.approx(100.0) and R["not_on_mainnet"] == ["TESTONLY"] and "USDC spot" not in rows
+    assert R["open"] == pytest.approx(4.0) and R["open_at_mainnet"] == pytest.approx(-5.0 + 3.0 + 1.0)
+
+
+def test_no_mainnet_prices_says_so():
+    R = T.account_at_mainnet({"ok": True, "open": [{"coin": "SOL", "side": "long", "qty": 1.0, "mark": 1.0, "upnl": 0.0}]},
+                             mids_fn=lambda c: (_ for _ in ()).throw(OSError("down")))
+    assert R == {"ok": False, "error": "mainnet prices could not be read (OSError)"}
