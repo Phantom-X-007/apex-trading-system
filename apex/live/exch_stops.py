@@ -1,0 +1,401 @@
+"""Protective stops that rest on the exchange: a disaster backstop for the mainnet pilot. Off unless the owner switches it on.
+
+Why it exists
+  The pilot's stops (10 % from peak, 3 % in a day) run in the loop on the owner's PC. While that PC is off, asleep or offline nothing
+  closes a position (docs/HL_EDGE.md, amendment 2026-11-17 to section 85: "the stops run on this PC, so while it is off nothing closes
+  positions; exchange-side protective stop orders would"). An order resting on Hyperliquid works with the machine off.
+
+What it is
+  For every open position one reduce-only stop-market order (Hyperliquid's trigger order, tpsl "sl"), for the whole position, at
+  exch_stop_pct (default 20 %) against the position from the mid at the time of the pass. Hyperliquid triggers it on its mark price and
+  then sells or buys at the market within 10 % (its docs, "Take profit and stop loss orders", read 2026-11-17). Reduce-only: it can only
+  shrink a position, never open or add to one, and with no position left it does nothing.
+  - One per market. A stop is replaced only when the position's size changed or the mid has moved more than a quarter of the distance
+    (5 % at the default) since the stop was set, so an hour's small moves send nothing. The new one is placed and seen resting before
+    the old one is cancelled: a fault part way leaves the old stop, or two, never none.
+  - A closed position's stop is cancelled in the same pass. A FLATTEN and a disarm by the loop cancel every stop first.
+  - What rests is read from the exchange's open orders each pass. The state file is a record for the app and holds one thing the
+    exchange cannot tell: when an order was last rejected, so a stop the exchange refuses is tried again hourly, not every five minutes.
+  - Hyperliquid takes no new trigger order on an account with more than 1,000 open orders (its docs); the pilot holds about 70 positions.
+  - A stop's client order id starts with STOP_PREFIX and ends with a hash of the market, side, size and trigger, so the same stop always
+    has the same id, ours are told from anything else by the id alone, and each is cancelled by that id. The mainnet signer
+    (mainnet.make_exchange) lets a trigger order through only when it is reduce-only, "sl", market, ungrouped and carries such an id.
+
+Why so wide
+  The book is long and short at about 1.86x gross (the 2026-11-17 dry run: 70 legs). Its legs hedge each other, so a 10 % day in one
+  market is ordinary and largely offset elsewhere. A tight stop on each leg would close single legs on such a day and leave the rest
+  of the book unhedged: more risk, not less, and it would change what the stack holds. At 20 % a stop acts only in a move no hedge is
+  expected to cover. While the loop runs, the account-level 10 % and 3 % stops are unchanged and act first, and the stop follows the mid
+  both ways, so it is never nearer than about 15 %. With the PC off it stays where it was last set. The trade-off is plain: this bounds
+  the loss on one leg in a disaster and does not stand in for the account's own stops.
+
+Not armed anywhere by this file: sync() sends through the venue's own exchange object and its own checks.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+
+import pandas as pd
+
+STOP_PCT = 0.20                                  # FOUNDRY spec apex-prelaunch L2, 2026-11-17: 20 % from the mid, wide on purpose (docstring)
+PCT_MIN, PCT_MAX = 0.10, 0.50                    # a hand-edited config outside this is refused: nearer than 10 % breaks the hedge on a normal move
+REANCHOR_SHARE = 0.25                            # the mid may move this share of the distance before the stop is set again
+# The limit price sent with the stop: 10 % past the trigger, the tolerance Hyperliquid's docs state for a market TP/SL. Its API page does
+# not say whether the price field is read for a market trigger, so the two are kept the same.
+TRIGGER_SLIPPAGE = "0.1"
+REJECT_RETRY_H = 1.0                             # a stop the exchange rejected is not sent again for an hour, unless the position changed
+def switched_on(cfg) -> bool:
+    """The switch is on only as the JSON value true. It is set by hand in a config file, and a hand-typed "false" (a string) or 1
+    read as true would rest orders on the exchange and open the signer to them: found in review, 2026-11-18."""
+    return isinstance(cfg, dict) and cfg.get("exch_stops") is True
+
+
+STOP_PREFIX = "0x" + hashlib.sha256(b"apex.live.exch_stops").hexdigest()[:16]     # 64 bits: no other order id of this system starts with it
+STATUS = "exch_stops.json"
+DEXES = ("", "xyz")                              # Hyperliquid's own perps and the builder dex the stack trades: each has its own open-order list
+SELL, BUY = -1, 1
+
+
+@dataclass(frozen=True)
+class Stop:
+    coin: str
+    side: int                # the stop order's side: -1 sells a long, +1 buys back a short
+    qty: float
+    trigger: float
+    cloid: str = ""
+
+
+def stop_cloid(coin: str, side: int, qty: float, trigger: float) -> str:
+    return STOP_PREFIX + hashlib.sha256(f"{coin}|{int(side)}|{float(qty):.12g}|{float(trigger):.12g}".encode()).hexdigest()[:16]
+
+
+def is_stop_cloid(c) -> bool:
+    if not isinstance(c, str) or len(c) != 34 or not c.lower().startswith(STOP_PREFIX):
+        return False
+    return all(ch in "0123456789abcdef" for ch in c.lower()[2:])
+
+
+def plain_order(o) -> bool:
+    """An entry of an order action that is the ordinary limit or market order: no trigger of any kind."""
+    return isinstance(o, dict) and isinstance(o.get("t"), dict) and set(o["t"]) == {"limit"}
+
+
+def is_stop_order(o) -> bool:
+    """An entry of an order action, as ccxt 4.5.45 builds it, that is one of these stops and nothing else: reduce-only, a stop loss
+    (never a take-profit), a market trigger, under a stop id. The mainnet signer asks this of every trigger order."""
+    if not isinstance(o, dict) or o.get("r") is not True or not is_stop_cloid(o.get("c")):
+        return False
+    t = o.get("t")
+    if not isinstance(t, dict) or set(t) != {"trigger"} or not isinstance(t["trigger"], dict):
+        return False
+    return t["trigger"].get("tpsl") == "sl" and t["trigger"].get("isMarket") is True
+
+
+def pct_of(cfg: Mapping) -> float:
+    raw = cfg.get("exch_stop_pct", STOP_PCT)
+    try:
+        p = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"exch_stop_pct {raw!r} is not a number") from None
+    if isinstance(raw, bool) or not (math.isfinite(p) and PCT_MIN <= p <= PCT_MAX):
+        raise ValueError(f"exch_stop_pct {raw!r} is outside {PCT_MIN:.0%} to {PCT_MAX:.0%}")
+    return p
+
+
+def plan(positions: Mapping[str, float], mids: Mapping[str, float], pct: float) -> List[Stop]:
+    """The stop each position would get, before the venue's rounding. Pure: the dry run lists these."""
+    out = []
+    for coin, q in sorted(positions.items()):
+        mid = mids.get(coin)
+        if q and mid and math.isfinite(float(mid)) and float(mid) > 0:
+            side = SELL if q > 0 else BUY
+            out.append(Stop(coin, side, abs(float(q)), float(mid) * (1 + side * pct)))
+    return out
+
+
+def moved(trigger: float, side: int, mid: float, pct: float) -> float:
+    """How far the mid is from where it was when a stop with this trigger was set, as a share of that mid."""
+    return abs(float(mid) / (float(trigger) / (1 + side * pct)) - 1)
+
+
+def _same_qty(a: float, b: float) -> bool:
+    return abs(a - b) <= 1e-9 * max(abs(a), abs(b), 1e-12)
+
+
+def fresh(rest: dict, want: Stop, mid: float, pct: float) -> bool:
+    """A resting stop that still serves: the right side, the position's size, and set at a mid within a quarter of the distance of today's."""
+    if rest["side"] != want.side or not _same_qty(rest["qty"], want.qty) or not rest["trigger"] > 0:
+        return False
+    return moved(rest["trigger"], want.side, mid, pct) <= pct * REANCHOR_SHARE + 1e-12
+
+
+def _symbol(ex, coin: str) -> str:
+    from .stack_testnet import market_symbol
+    return market_symbol(ex, coin)
+
+
+def _row(o) -> Optional[dict]:
+    """One open order as ccxt's fetch_open_orders returns it, read from the exchange's own fields where it carries them."""
+    if not isinstance(o, dict):
+        return None
+    info = o.get("info") if isinstance(o.get("info"), dict) else {}
+    cloid = info.get("cloid") or o.get("clientOrderId")
+    coin = info.get("coin")
+    try:
+        side = {"A": SELL, "B": BUY}.get(info.get("side")) or {"sell": SELL, "buy": BUY}[o.get("side")]
+        qty = float(info["sz"] if info.get("sz") is not None else o.get("remaining"))
+        trigger = float(info["triggerPx"] if info.get("triggerPx") is not None else (o.get("triggerPrice") or 0.0))
+    except (KeyError, TypeError, ValueError):
+        side, qty, trigger = 0, 0.0, 0.0               # ours by its id, unreadable otherwise: it can serve no position and is cancelled
+    return {"coin": coin, "cloid": cloid, "side": side, "qty": qty, "trigger": trigger}
+
+
+def foreign(open_orders: Iterable) -> list:
+    """Open orders that are not these stops. The testnet copy refuses to run on an account with open orders it did not expect
+    (stack_testnet.check_owned): with stops resting it asks about the rest."""
+    return [o for o in open_orders or [] if not is_stop_cloid(((_row(o) or {}).get("cloid")))]
+
+
+def resting(ex, dexes: Iterable[str] = DEXES) -> Tuple[Dict[str, List[dict]], int]:
+    """(this system's stops resting on the exchange by market, how many other open orders there are). Raises if any list cannot be read:
+    half a picture would place a second stop beside one that was not seen."""
+    stops: Dict[str, List[dict]] = {}
+    other, seen = 0, set()
+    for dex in dexes:
+        for o in ex.fetch_open_orders(None, None, None, {"dex": dex} if dex else {}):
+            r = _row(o)
+            if r is None or not is_stop_cloid(r["cloid"]) or not r["coin"]:
+                other += 1
+                continue
+            if r["cloid"].lower() in seen:             # one order in two lists is one order: counted twice it would be cancelled as its own twin
+                continue
+            seen.add(r["cloid"].lower())
+            stops.setdefault(r["coin"], []).append(r)
+    return stops, other
+
+
+def status(state: Optional[Path]) -> dict:
+    """The record of the last sync, for the app and the readiness line. Never the ground for placing an order: that is the exchange's list."""
+    if state is None:
+        return {}
+    try:
+        d = json.loads((Path(state) / STATUS).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write(state: Optional[Path], d: dict) -> dict:
+    if state is not None:
+        Path(state).mkdir(parents=True, exist_ok=True)
+        tmp = Path(state) / (STATUS + ".tmp")
+        tmp.write_text(json.dumps(d, indent=1, default=str), encoding="utf-8")
+        tmp.replace(Path(state) / STATUS)
+    return d
+
+
+def remember(state: Optional[Path], **changes) -> dict:
+    """Change single fields of the record and keep the rest (the loop's note of what it has told the owner)."""
+    return _write(state, {**status(state), **changes})
+
+
+def _record(state: Optional[Path], out: dict, rejected: Optional[dict] = None) -> dict:
+    """The record is this sync and nothing of the one before, but for what the owner was last told."""
+    _write(state, {**out, "rejected": rejected or {}, "told": status(state).get("told")})
+    return out
+
+
+def _err(e: Exception) -> str:
+    return f"{type(e).__name__}: {str(e)[:200]}"
+
+
+def _uncertain(e: Exception) -> bool:
+    """A failure that does not say whether the order arrived: no answer, a timeout, a dropped connection."""
+    from ccxt.base.errors import NetworkError
+    return isinstance(e, (NetworkError, OSError, TimeoutError))
+
+
+def _held_back(rej: Mapping, w: Stop, now: pd.Timestamp) -> Optional[str]:
+    r = rej.get(w.coin)
+    if not isinstance(r, dict) or r.get("side") != w.side or not _same_qty(float(r.get("qty") or 0.0), w.qty):
+        return None
+    try:
+        age = (now - pd.Timestamp(r["at"])) / pd.Timedelta(hours=1)
+    except (KeyError, ValueError, TypeError):
+        return None
+    return f"rejected {age:.1f} h ago, tried again after {REJECT_RETRY_H:.0f} h: {r.get('error')}" if 0 <= age < REJECT_RETRY_H else None
+
+
+def _cancel(ex, coin: str, cloids: List[str]) -> None:
+    ex.cancel_orders([], _symbol(ex, coin), {"clientOrderId": list(cloids)})         # ccxt: one cancelByCloid action for this market
+
+
+def _place(ex, w: Stop) -> None:
+    # ccxt 4.5.45 create_order_request: type "market" with stopLossPrice gives t = {"trigger": {"isMarket": True, "triggerPx", "tpsl": "sl"}},
+    # reduceOnly gives r = True, clientOrderId gives c, and the price field is the trigger moved by the slippage against the order.
+    ex.create_order(_symbol(ex, w.coin), "market", "buy" if w.side > 0 else "sell", w.qty, w.trigger,
+                    {"stopLossPrice": w.trigger, "reduceOnly": True, "clientOrderId": w.cloid, "slippage": TRIGGER_SLIPPAGE})
+
+
+def _rounded(ex, coin: str, q: float, mid: float, pct: float) -> Optional[Stop]:
+    sym = _symbol(ex, coin)
+    side = SELL if q > 0 else BUY
+    qty = float(ex.amount_to_precision(sym, abs(q)))
+    trigger = float(ex.price_to_precision(sym, mid * (1 + side * pct)))
+    if not (qty > 0 and math.isfinite(trigger) and trigger > 0):
+        return None
+    return Stop(coin, side, qty, trigger, stop_cloid(coin, side, qty, trigger))
+
+
+def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: Mapping, *, guard: Optional[Callable] = None,
+         state: Optional[Path] = None, now: Optional[pd.Timestamp] = None) -> dict:
+    """Bring the stops resting on the exchange into line with the positions held. Call it after a pass, with the account's real positions.
+
+    venue: anything with .ex, a ccxt hyperliquid object (create_order, cancel_orders, fetch_open_orders, the precision helpers).
+    cfg: exch_stops (bool, default off) and exch_stop_pct. guard: the venue's own check, called before every order and cancel
+    (the mainnet loop: mainnet URL, armed, no HALT; the testnet copy: testnet URL). state: where the record is kept.
+    Off, and nothing recorded as resting: returns at once, nothing read, nothing sent. Off with stops recorded: they are cancelled.
+    Returns what it did; a market it could not serve is under "failed" and is tried again next pass from the exchange's own list."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    mem = status(state)
+    on = switched_on(cfg)
+    if not on and not mem.get("resting"):
+        return {"on": False}
+    out: dict = {"on": on, "ran": now.isoformat(timespec="seconds"), "placed": [], "kept": [], "cancelled": [], "failed": {}, "notes": [],
+                 "resting": mem.get("resting") or {}}          # as last recorded, until the exchange's list has been read and acted on
+    rej = dict(mem.get("rejected") or {}) if on else {}
+
+    def done() -> dict:
+        return _record(state, out, rej)
+
+    def check() -> None:                               # the venue's own check, before everything that is sent
+        if guard is not None:
+            guard()
+
+    try:
+        pct = pct_of(cfg) if on else STOP_PCT
+        out["pct"] = pct
+    except ValueError as e:                            # a config nobody should trade on: what rests stays, nothing new is placed
+        out["error"] = f"{e}: no stop placed or changed"
+        return done()
+    ex, dexes = venue.ex, tuple(cfg.get("exch_stop_dexes") or DEXES)
+    try:
+        check()
+        rest, out["other_orders"] = resting(ex, dexes)
+    except Exception as e:                             # ccxt and the guard raise many types; what rests is unknown, so nothing is sent
+        out["error"] = f"open orders not read, nothing sent: {_err(e)}"
+        return done()
+    after = {c: list(v) for c, v in rest.items()}
+    gone = sorted(c for c in (mem.get("resting") or {}) if c not in rest)
+    if gone:                                           # recorded as resting last time, not on the exchange now: it fired, or was cancelled there or by hand
+        out["gone"] = gone
+    held = {c for c, q in positions.items() if q} if on else set()
+
+    def cancel(coin: str, rows: List[dict]) -> None:
+        try:
+            check()
+            _cancel(ex, coin, [r["cloid"] for r in rows])
+            ids = {r["cloid"] for r in rows}
+            after[coin] = [r for r in after.get(coin, []) if r["cloid"] not in ids]
+            out["cancelled"].append(coin)
+        except Exception as e:                         # it stays in the exchange's list, where the next pass finds it
+            out["failed"][coin] = "cancel: " + _err(e)
+
+    for coin in sorted(c for c in rest if c not in held):          # a position that is gone: its stop goes in the same pass
+        cancel(coin, rest[coin])
+    sent: List[Tuple[Stop, Optional[Exception]]] = []
+    replaced: Dict[str, List[dict]] = {}
+    for coin in sorted(held):
+        mid = mids.get(coin)
+        try:
+            w = _rounded(ex, coin, float(positions[coin]), float(mid), pct) if mid and math.isfinite(float(mid)) and float(mid) > 0 else None
+        except Exception as e:                         # a market ccxt does not list, a size it cannot round: this market only
+            out["failed"][coin] = _err(e)
+            continue
+        if w is None:
+            out["notes"].append(f"{coin}: no price or a size that rounds to zero; what rests is left as it is")
+            continue
+        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), pct)]
+        if good:
+            out["kept"].append(coin)
+            rej.pop(coin, None)
+            extra = [r for r in rest[coin] if r["cloid"] != good[0]["cloid"]]
+            after[coin] = [good[0]] + extra
+            if extra:                                  # a second stop for one position: one is enough
+                cancel(coin, extra)
+            continue
+        back = _held_back(rej, w, now)
+        if back:
+            out["failed"][coin] = back
+            continue
+        try:
+            check()
+        except Exception as e:                         # not armed, halted, the wrong venue: this is not the exchange's answer
+            out["failed"][coin] = _err(e)
+            continue
+        replaced[coin] = rest.get(coin, [])
+        try:
+            _place(ex, w)
+            sent.append((w, None))
+        except Exception as e:                         # refused, or no answer: the open-order list below says which
+            sent.append((w, e))
+    if sent:
+        try:
+            seen: Optional[Dict[str, List[dict]]] = resting(ex, dexes)[0]
+        except Exception as e:
+            seen = None
+            out["notes"].append(f"open orders not read after placing ({_err(e)}): replaced stops are cancelled next pass")
+        for w, e in sent:
+            landed = seen is not None and any(r["cloid"] == w.cloid for r in seen.get(w.coin, []))
+            if landed:
+                after[w.coin] = sorted(seen[w.coin], key=lambda r: r["cloid"] != w.cloid)      # the one that serves first
+                out["placed"].append(w.coin)
+                rej.pop(w.coin, None)
+                old = [r for r in replaced[w.coin] if r["cloid"] != w.cloid]
+                if old:                                # only once the new one is seen resting
+                    cancel(w.coin, old)
+            elif e is None:
+                if seen is not None:                   # accepted and not in the list: it triggered at once or the list lags; the next pass reads again
+                    out["failed"][w.coin] = "accepted but not resting when read back"
+                else:
+                    out["placed"].append(w.coin)
+                    after[w.coin] = [asdict(w)] + after.get(w.coin, [])
+            else:
+                out["failed"][w.coin] = _err(e)
+                if not _uncertain(e):                  # the exchange said no: not again for REJECT_RETRY_H unless the position changes
+                    rej[w.coin] = {"at": now.isoformat(timespec="seconds"), "side": w.side, "qty": w.qty, "error": _err(e)}
+    for c in [c for c in rej if c not in held]:
+        del rej[c]
+    out["resting"] = {c: v[0] for c, v in sorted(after.items()) if v}
+    return done()
+
+
+def cancel_all(venue, *, guard: Optional[Callable] = None, state: Optional[Path] = None, now: Optional[pd.Timestamp] = None,
+               why: str = "", dexes: Iterable[str] = DEXES) -> dict:
+    """Cancel every one of these stops that rests on the exchange, as read from it. Before a flatten and before the loop disarms."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    out: dict = {"ran": now.isoformat(timespec="seconds"), "why": why, "placed": [], "kept": [], "cancelled": [], "failed": {}, "notes": []}
+    try:
+        if guard is not None:
+            guard()
+        rest, out["other_orders"] = resting(venue.ex, tuple(dexes))
+    except Exception as e:                             # what rests is unknown: said, and the record of what rested is kept
+        out.update(error=f"open orders not read, nothing cancelled: {_err(e)}", resting=status(state).get("resting") or {})
+        return _record(state, out)
+    left = {}
+    for coin in sorted(rest):
+        try:
+            if guard is not None:
+                guard()
+            _cancel(venue.ex, coin, [r["cloid"] for r in rest[coin]])
+            out["cancelled"].append(coin)
+        except Exception as e:                         # it stays in the exchange's list, and in the record
+            out["failed"][coin] = "cancel: " + _err(e)
+            left[coin] = rest[coin][0]
+    out["resting"] = left
+    return _record(state, out)

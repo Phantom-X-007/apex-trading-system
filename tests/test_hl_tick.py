@@ -96,8 +96,45 @@ def test_no_source_file_is_left_out_of_git():
 
 
 def test_tick_has_no_mainnet_option():
+    """The one step that names it is the quiet-loop backstop, which reads state files and can only alert (2026-11-17). Nothing here
+    imports the mainnet module, reads its key or names its loop."""
     src = Path("scripts/hl_tick.py").read_text(encoding="utf-8")
-    assert "mainnet" not in src.replace("There is no mainnet path", "")
+    assert "mainnet" not in src.replace("There is no mainnet path", "").replace("mainnet_quiet", "")
+    assert "HL_MAINNET" not in src and "live.mainnet" not in src and "import mainnet" not in src
+    assert src.count("mainnet_quiet") == 4 and "return quiet_alert.backstop()" in src       # the sentence above, the step, and its entry in STEPS
+
+
+def test_the_server_tick_runs_the_pilots_twin_and_the_steps_the_pc_tick_gained(monkeypatch):
+    """stack_best, stack_dyn and stack_combo ran on the PC only, so on a server the mainnet readiness item "stack_combo healthy on the
+    testnet" went stale within two hours (deploy/README.md, 2026-11-17)."""
+    order = list(tick.STEPS)
+    limits = [n for n in order if n.endswith("_limits")]
+    assert {"stack_best_limits", "stack_dyn_limits", "stack_combo_limits"} <= set(limits)
+    assert max(order.index(n) for n in limits) < order.index("mainnet_quiet") < order.index("unlocks") < order.index("hl_books")     # every limit check, then the backstop, before any scoring
+    assert order.index("stack_max_1k") < order.index("stack_best") < order.index("stack_dyn") < order.index("stack_combo") < order.index("profit_lock") < order.index("ledger")
+    assert order.index("execution_audit") < order.index("latency") < order.index("hl_health")
+    from apex import profit_lock as pl
+    from apex.live import quiet_alert, stack_exec
+    seen = []
+    monkeypatch.setattr(stack_exec, "hourly", lambda **k: seen.append(k) or {"status": "watched"})
+    for name in ("stack_best", "stack_dyn", "stack_combo"):
+        tick.STEPS[name + "_limits"]()
+        tick.STEPS[name]()
+    assert seen == [{"limits_only": True, "best": True}, {"best": True}, {"limits_only": True, "dyn": True}, {"dyn": True}, {"limits_only": True, "combo": True}, {"combo": True}]
+    monkeypatch.setattr(quiet_alert, "backstop", lambda: {"status": "watched"})
+    monkeypatch.setattr(pl, "tick", lambda: {"status": "before_start"})
+    monkeypatch.setattr(tick, "limited", lambda code, *a: seen.append(code) or "line")
+    assert tick.mainnet_quiet() == {"status": "watched"} and tick.profit_lock() == {"status": "before_start"}
+    assert tick.latency() == "line" and "latency_log.record()" in seen[-1]
+
+
+def test_the_pc_tick_scores_the_profit_lock_right_after_stack_combo():
+    src = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
+    calls = [line.strip().split('"')[1] for line in src.splitlines() if line.strip().startswith('isolated("')]
+    at = calls.index("stack_combo")
+    assert calls[at:at + 3] == ["stack_combo", "profit_lock", "mainnet_readiness"] and calls.count("profit_lock") == 1
+    assert "from apex import profit_lock as pl\n            return pl.tick()" in src
+    assert len(calls) == len(set(calls))                                    # no step runs twice
 
 
 def test_the_heartbeat_is_off_without_a_url_and_never_raises(monkeypatch):

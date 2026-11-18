@@ -1,5 +1,7 @@
 # docker compose -f deploy/compose.yml up -d --build
-# Both restart by themselves after a crash or a server reboot. Paper only unless APEX_HL_CORE_TESTNET=1 is set. No mainnet path exists.
+# With no profile this starts the five paper and testnet services below and nothing else, as before 2026-11-17. Each restarts by itself after a
+# crash or a server reboot. Paper only unless APEX_HL_CORE_TESTNET=1 is set.
+# Four more services sit behind profiles and never start unless the owner names one (deploy/README.md): mainnet (real money), app, twin, fullrate.
 x-apex: &apex
   build:
     context: ..
@@ -70,3 +72,60 @@ services:
       owner:
         condition: service_completed_successfully
     command: python -m apex.hl_outcomes record
+
+  # ------------------------------------------------------------------------------------------------ off unless a profile names them
+  # docker compose -f deploy/compose.yml --profile <name> up -d <service>. Read deploy/README.md first: the mainnet one is real money.
+
+  mainnet:                  # REAL MONEY (docs/HL_EDGE.md section 78). Starts only with --profile mainnet, and trades only once armed on this server
+    <<: *apex
+    profiles: ["mainnet"]
+    depends_on:
+      owner:
+        condition: service_completed_successfully
+    # mainnet_start.py waits until the key matches the app's addresses and the account was armed on this server, then becomes
+    # `python -m apex.live.mainnet --loop`: the hourly pass at :25 and the limits every 5 minutes, in one process.
+    command: python -m deploy.mainnet_start
+    # The agent key comes from this one file and nowhere else. It lives on the server, outside the repo, the image and the git bundle, owned by
+    # root with mode 600. Compose refuses to start the service without it. HL_MAINNET_* must never appear under `environment:` in any service.
+    env_file:
+      - path: ${APEX_MAINNET_ENV_FILE:-/etc/apex/mainnet.env}
+        required: true
+    environment:
+      APEX_HOST_ID: ${APEX_HOST_ID:-apex-server}      # which machine armed: a container's own hostname changes each time it is rebuilt
+      APEX_ALERT_URL: ${APEX_ALERT_URL:-}             # a disarm or a hold reaches the owner's phone
+    volumes:                # the three shared folders (a YAML merge replaces a list, so they are repeated) plus the start guard, read-only
+      - ../data:/app/data
+      - ../state:/app/state
+      - ../logs:/app/logs
+      - ./mainnet_start.py:/app/deploy/mainnet_start.py:ro
+
+  app:                      # the Control Center on the server's state: where the owner arms, disarms, halts and flattens the server's loop. No key
+    <<: *apex
+    profiles: ["app"]
+    depends_on:
+      owner:
+        condition: service_completed_successfully
+    # The app listens on 127.0.0.1 and nowhere else (apex/app/server.py). On the host's network that is the server's own loopback, which
+    # `tailscale serve` or an SSH tunnel forwards from inside the owner's tailnet. No port is published to the internet.
+    network_mode: host
+    command: python -m apex.app
+    environment:
+      APEX_APP_PORT: ${APEX_APP_PORT:-8766}           # not the PC app's 8765, so both can be open on the PC through a tunnel
+      APEX_HOST_ID: ${APEX_HOST_ID:-apex-server}
+      APEX_ALERT_URL: ${APEX_ALERT_URL:-}
+
+  twin:                     # the twin-listing arbitrage executor on paper (SPEC lane L5). Public data, no key. Needs apex/live/twin_exec.py to have landed
+    <<: *apex
+    profiles: ["twin"]
+    depends_on:
+      owner:
+        condition: service_completed_successfully
+    command: python -m apex.live.twin_exec --paper --loop
+
+  fullrate:                 # full-rate quotes from Hyperliquid and Binance for the speed study (SPEC lane L6). Public data, no key. Needs apex/fullrate.py to have landed
+    <<: *apex
+    profiles: ["fullrate"]
+    depends_on:
+      owner:
+        condition: service_completed_successfully
+    command: python -m apex.fullrate --loop

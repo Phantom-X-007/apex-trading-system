@@ -1,4 +1,5 @@
-# The Hyperliquid recorder and hourly tick, for a server. Holds no keys: they come from the environment, and only the testnet ones are used.
+# The Hyperliquid loops, for a server. The image holds no keys. The testnet ones come from the environment of tick and watch; the mainnet
+# agent key reaches only the mainnet service, from an env file on the server (deploy/compose.yml, profile "mainnet"; deploy/README.md).
 FROM python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1

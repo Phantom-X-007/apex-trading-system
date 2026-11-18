@@ -4,6 +4,7 @@ python scripts/hl_tick.py          one pass
 python scripts/hl_tick.py --loop   one pass now, then each hour at HH:06:30
 
 Paper unless APEX_HL_CORE_TESTNET=1, which adds the testnet. There is no mainnet path. One step failing never stops the others or the loop.
+The one step that concerns the real-money loop, mainnet_quiet, reads state files and can only send the owner an alert.
 """
 from __future__ import annotations
 
@@ -79,6 +80,56 @@ def stack_max_1k_limits():
 def stack_lab_limits():
     from apex.live import stack_exec
     return stack_exec.hourly(limits_only=True, lab=True)
+
+
+# stack_best, stack_dyn and stack_combo ran in fund_tick only, so on a server they never ran and the pilot's testnet twin (stack_combo)
+# went stale within two hours: arming refused, and an armed loop held to its stops (found 2026-11-17, deploy/README.md).
+def stack_best_limits():
+    from apex.live import stack_exec
+    return stack_exec.hourly(limits_only=True, best=True)
+
+
+def stack_dyn_limits():
+    from apex.live import stack_exec
+    return stack_exec.hourly(limits_only=True, dyn=True)
+
+
+def stack_combo_limits():
+    from apex.live import stack_exec
+    return stack_exec.hourly(limits_only=True, combo=True)
+
+
+def mainnet_quiet():
+    """As in fund_tick: the backstop of the watcher of the armed real-money loop (apex/live/quiet_alert.py), which has its own loop. While
+    that loop is not running the same check is made here once an hour. Reads state files only; nothing is sent unless the account is armed."""
+    from apex.live import quiet_alert
+    return quiet_alert.backstop()
+
+
+def stack_best():
+    from apex.live import stack_exec
+    return stack_exec.hourly(best=True)             # stack_all plus the owner's three forward picks (HL_EDGE section 76)
+
+
+def stack_dyn():
+    from apex.live import stack_exec
+    return stack_exec.hourly(dyn=True)              # every sleeve, governed shares (HL_EDGE section 77)
+
+
+def stack_combo():
+    from apex.live import stack_exec
+    return stack_exec.hourly(combo=True)            # half stack_best fixed, half stack_dyn governed (HL_EDGE section 80); the pilot's twin
+
+
+def profit_lock():
+    """Paper only, after stack_combo's pass: reads that book's files, writes its own, trades nothing (apex/profit_lock.py)."""
+    from apex import profit_lock as pl
+    return pl.tick()
+
+
+def latency():
+    """One line an hour in state/app/latency.jsonl: how long this machine takes to reach Hyperliquid (apex/app/latency_log.py). Public reads only."""
+    return limited("import json; from apex.app import latency_log; print(json.dumps(latency_log.record(), default=str))", 150)
 
 
 def stack_lab():
@@ -177,7 +228,7 @@ def hl_health():
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_lab_limits": stack_lab_limits, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "estate": estate, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "hl_health": hl_health}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "estate": estate, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health}
 
 
 def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:

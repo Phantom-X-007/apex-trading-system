@@ -9,6 +9,14 @@ governor, not a return chaser: fixed starting shares, automatic cuts, admission 
   carry_scale(now)   stack_exec's carry hook: the carry leg's multiplier times cluster 54's drawdown throttle
   mainnet_shares()   what a real-money copy may hold: the testnet allocation, never above the owner's approved shares. A cut applies at
                      once; an increase waits as a proposal until the owner approves it in the app (approve()).
+
+Provisional marks (2026-11-17, off unless state/fund/dynamic/MARK_CUTS exists): a trade rule that has held a position since its start
+stores no day (estate_shadow books a trade on its entry day and stores a day only once final), so the 10 % cut could not see it:
+superatr_breadth, in the stacks at 0.12 with six open trades and no record. With the flag, a sleeve with NO stored day is also cut when
+its provisional mark (estate_shadow.provisional: the open trades closed at the last bar) is 10 % down. The mark does nothing else: it
+is not a record, it is not read for a sleeve that stores days, and it feeds no admission, tilt or statistic. allocate() also carries the
+decision the rule would have made without marks and holds every share at or under it, so marks can lower a share and never raise one.
+Removing the flag returns to that decision the next day.
 """
 from __future__ import annotations
 
@@ -58,6 +66,9 @@ ADMITTED_PRIOR = 0.5
 # section 79: the ML allocator, in shadow until its own record earns the switch
 ML_RIDGE, ML_K, ML_MIN_ROWS, ML_ON_DAYS, ML_ON_T = 10.0, 0.25, 60, 56, 2.0
 TURBO_DD, TURBO_MAX_DD = 0.25, 0.10
+MARKS = Path("state/fund/estate_marks")       # estate_shadow.provisional writes <sleeve>.json here every run
+MARK_CUTS = STATE / "MARK_CUTS"               # the switch: absent (the default), no mark is read and every decision is as before
+MARK_MAX_AGE_H = 6.0                          # the scorer runs hourly; a mark older than this is from a scorer that has stopped, and is not used
 
 
 # ------------------------------------------------------------------------------------------------ records
@@ -78,6 +89,21 @@ def stats(r: pd.Series) -> dict:
     sd = float(r.std())
     return {"days": int(len(r)), "total": float(eq.iloc[-1] - 1), "sharpe": float(r.mean() / sd * math.sqrt(365)) if sd > 0 else 0.0, "dd": dd,
             "active": int((r != 0).sum())}
+
+
+def mark(path: Path, now: pd.Timestamp) -> pd.Series:
+    """A sleeve's provisional mark as a daily series, or an empty one when the file is missing, unreadable, not finite or older than
+    MARK_MAX_AGE_H. An empty mark changes nothing, which is how the rule ran before marks existed."""
+    try:
+        j = json.loads(Path(path).read_text(encoding="utf-8"))
+        ran = pd.Timestamp(j["ran"])
+        s = pd.Series({pd.Timestamp(k): float(v) for k, v in j["days"].items()}, dtype=float).sort_index()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return pd.Series(dtype=float)
+    age = (now - (ran.tz_convert(None) if ran.tzinfo else ran)) / pd.Timedelta(hours=1)
+    if not (0 <= age <= MARK_MAX_AGE_H) or not np.isfinite(s.to_numpy()).all():
+        return pd.Series(dtype=float)
+    return s
 
 
 def verdicts(paths=VERDICTS) -> Dict[str, str]:
@@ -158,21 +184,26 @@ def _redecide(state: Optional[Path] = None) -> None:
 
 
 def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series,
-           ml_mult: Optional[Dict[str, float]] = None, over: Optional[Dict[str, str]] = None, confirm: bool = False) -> dict:
-    """One day's decision from yesterday's. Pure: every input is passed in. over: the owner's switches; confirm: admission waits for the owner."""
+           ml_mult: Optional[Dict[str, float]] = None, over: Optional[Dict[str, str]] = None, confirm: bool = False,
+           marks: Optional[Dict[str, pd.Series]] = None) -> dict:
+    """One day's decision from yesterday's. Pure: every input is passed in. over: the owner's switches; confirm: admission waits for the owner.
+    marks: provisional marks by sleeve (see the module's note). Read in one place, the cut, and only for a sleeve whose record has no day."""
     over = over or {}
     sleeves: Dict[str, dict] = {}
     for name, start in START.items():
         p = (prev.get("sleeves") or {}).get(name, {})
         cur = float(p.get("share", start))
         st = stats(recs.get(name, pd.Series(dtype=float)))
+        m = (marks or {}).get(name)
+        mark_dd = stats(m)["dd"] if m is not None and len(m) and not st["days"] else None      # only where no day is stored; used below and nowhere else
         cut_until = p.get("cut_until")
         why: str
         if cut_until and pd.Timestamp(cut_until) > day:
             share, why = 0.0, f"cut until {cut_until}"
-        elif verd.get(name) == "FAILED" or (st["days"] and st["dd"] >= CUT_DD):
+        elif verd.get(name) == "FAILED" or (st["days"] and st["dd"] >= CUT_DD) or (mark_dd is not None and mark_dd >= CUT_DD):
             share, cut_until = 0.0, str((day + pd.Timedelta(days=CUT_DAYS)).date())
-            why = "cut: verdict FAILED" if verd.get(name) == "FAILED" else f"cut: {st['dd']:.1%} from its peak"
+            why = ("cut: verdict FAILED" if verd.get(name) == "FAILED" else f"cut: {st['dd']:.1%} from its peak" if st["days"]
+                   else f"cut: {mark_dd:.1%} down with its open trades marked (provisional: no day stored yet)")
         elif over.get(name) == "out":
             share, why, cut_until = 0.0, "switched out by the owner", None
         elif start == 0.0 and cur == 0.0 and over.get(name) != "in":
@@ -209,7 +240,7 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
         if over.get(name) == "in" and share == 0.0 and not why.startswith("cut"):
             share, why = (start or ADMIT_SHARE), "switched in by the owner"
         sleeves[name] = {"share": round(max(share, 0.0), 6), "start": start, "why": why, "cut_until": cut_until, "override": over.get(name),
-                         **{k: round(v, 5) if isinstance(v, float) else v for k, v in st.items()}}
+                         **{k: round(v, 5) if isinstance(v, float) else v for k, v in st.items()}, **({"mark_dd": round(mark_dd, 5)} if mark_dd is not None else {})}
     c_prev = prev.get("carry") or {}
     mult = float(c_prev.get("mult", CARRY_START))
     week = c_prev.get("week")
@@ -314,8 +345,18 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
         on, why = ml_switch(shadow)
     except Exception as e:                                   # the ML allocator's fault never stops the day's decision
         sugg, ml_info, shadow, on, why = None, {"status": f"error: {type(e).__name__}"}, pd.Series(dtype=float), False, "error"
-    out = decide(prev, day, recs, verdicts(), record(CARRY_RECORD), record(TURBO_RECORD), ml_mult=sugg if on else None,
-                 over=overrides(), confirm=mode() == "confirm")
+    kw = dict(day=day, recs=recs, verd=verdicts(), carry=record(CARRY_RECORD), turbo=record(TURBO_RECORD), ml_mult=sugg if on else None,
+              over=overrides(), confirm=mode() == "confirm")
+    # The day as the rule has always decided it. "unmarked" is that chain of days, kept apart while marks are in use, so removing the flag
+    # returns to exactly where the rule would have stood had marks never been read. With no flag ever set this is prev itself, as before.
+    out = decide(prev.get("unmarked") or prev, **kw)
+    if (Path(state) / MARK_CUTS.name).exists():
+        plain, out = out, decide(prev, marks={n: mark(MARKS / f"{n}.json", now) for n in START}, **kw)
+        for k, v in out["sleeves"].items():         # the lower of the two, every day: a mark can take a share down and can never leave one higher
+            lo = float(plain["sleeves"][k]["share"])
+            if lo < float(v["share"]):
+                v["share"], v["why"] = lo, v["why"] + f"; held at {lo:.3f}, where the rule stands without marks"
+        out["unmarked"] = {"sleeves": plain["sleeves"], "carry": plain["carry"]}
     out["prev"] = {k: v for k, v in prev.items() if k != "prev"}
     out["mode"] = mode()
     out["changes"] = [{"sleeve": k, "from": float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])), "to": v["share"], "why": v["why"]}

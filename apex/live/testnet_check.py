@@ -12,7 +12,8 @@ What --send does, and nothing else:
 The dry run does steps 1, 3 and 4 with a throwaway key made in memory and thrown away, reading only public testnet market data.
 Keys come only from HL_TESTNET_ADDRESS (the main testnet account) and HL_TESTNET_KEY (a testnet API wallet), set for one command.
 There is no mainnet option. ccxt's create_order is not used, its own setReferrer and builder-fee actions are switched off, and a
-guard on the exchange object refuses to send any action but an order or a cancel by client id.
+guard on the exchange object refuses to send any action but an order or a cancel by client id, and of trigger orders any but the
+testnet copy's own reduce-only protective stop (trigger_refusal).
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Optional
 
 from ..desk.execution import CCXT_QUIET, HL_TESTNET_API, MAX_SLIPPAGE, is_testnet_url
+from . import exch_stops as xs
 
 COIN = "BTC"
 NOTIONAL_USD = 12.0          # Hyperliquid's minimum order is $10
@@ -47,6 +49,30 @@ def leverage_cut_allowed(action) -> bool:
                 and isinstance(action.get("leverage"), int) and 1 <= action["leverage"] <= 20)
     except AttributeError:
         return False
+# The owner's switch for the testnet rehearsal of the protective stops that rest on the exchange (exch_stops.py). The file is made
+# by hand: the Control Center has no control for it yet. stack_testnet reads the same file, so the copy and its signer cannot disagree.
+STOPS_SWITCH = Path("state/testnet/EXCH_STOPS")
+
+
+def trigger_refusal(action) -> Optional[str]:
+    """Why an order action must not be signed for what it carries besides plain orders, or None: the mainnet signer's rule
+    (mainnet.trigger_refusal), with the testnet's switch file in place of the mainnet config key. Until 2026-11-17 this signer passed
+    any "order" action, a trigger order of any kind included, though nothing here ever built one. Now an entry that is not a plain limit
+    or market order passes only as the protective stop exch_stops places (reduce-only, a stop loss, a market trigger, under a stop id,
+    ungrouped) and only while the switch file exists. Its cancel is a cancelByCloid, which always passed."""
+    orders = action.get("orders") if isinstance(action, dict) else None
+    if isinstance(action, dict) and "orders" in action and not isinstance(orders, list):      # as mainnet.trigger_refusal: a tuple goes out as a list does
+        return "an order action whose orders are not a list"
+    odd = [o for o in (orders or []) if not xs.plain_order(o)]
+    if not odd:
+        return None
+    if not STOPS_SWITCH.exists():
+        return f"a trigger order while {STOPS_SWITCH.as_posix()} is absent"
+    if action.get("grouping", "na") != "na":
+        return "a grouped trigger order"
+    if not all(xs.is_stop_order(o) for o in odd):
+        return "a trigger order that is not this copy's reduce-only stop"
+    return None
 TESTNET_SOURCE = "b"         # phantom-agent source: "a" is mainnet, "b" testnet
 
 
@@ -67,6 +93,9 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
         kind = (request.get("action") or {}).get("type") if isinstance(request, dict) else None
         if kind not in ALLOWED_ACTIONS and not leverage_cut_allowed(request.get("action")):
             raise RuntimeError(f"refusing to send a {kind!r} action")
+        why = trigger_refusal(request.get("action")) if kind == "order" else None
+        if why:
+            raise RuntimeError(f"refusing to send {why}")
         require_testnet(ex)
         return raw(request, *a, **k)
     ex.privatePostExchange = only_ours

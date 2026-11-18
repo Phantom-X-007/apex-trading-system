@@ -13,10 +13,11 @@ import hashlib
 import json
 import math
 import os
+import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
 import requests
@@ -125,6 +126,17 @@ class Venue(ABC):
     @abstractmethod
     def submit(self, order: Order) -> Fill: ...
 
+    def submit_many(self, orders: Sequence[Order]) -> List[Fill]:
+        """Send several orders as ONE signed action so they land in the same block. Returns one Fill per order, in order.
+        A venue that cannot batch falls back to submit() one by one. Per-order checks (gate, margin, price band, book
+        slippage) still apply to each order; an order that fails a check is returned as a refused Fill and the rest go."""
+        return [self.submit(o) for o in orders]
+
+    def batches(self) -> bool:
+        """True when submit_many would send its orders as one action now. The Executioner asks once a cycle before it groups orders;
+        a venue that says no (every venue but the testnet ones behind BATCH_FILE) gets each order through submit, as before."""
+        return False
+
     def refresh(self) -> None:
         """Forget any prices kept for this cycle, so the next read is a new one. A venue that reads every time has nothing to forget."""
 
@@ -184,6 +196,256 @@ class PaperVenue(Venue):
 
 def _symbol(coin: str) -> str:
     return f"{coin}/USDC:USDC"
+
+
+# ------------------------------------------------------------------ several orders in one signed action (ARCHITECTURE_REVIEW B5)
+# Hyperliquid takes many orders in one signed "order" action and answers with one status per order, in order; they land in one block.
+# Measured 2026-11-17: 2.1 s between consecutive testnet orders, most of it the round trip each order pays on its own.
+# Off unless the owner creates BATCH_FILE. Testnet venues only: no mainnet class reads it.
+BATCH_FILE = Path("state/testnet/BATCH")
+BATCH_MAX = 40                # orders in one action: Hyperliquid weighs an action 1 + floor(orders / 40), and a lost answer leaves at most this many to look up
+# What ccxt 4.5.45 does (ccxt/hyperliquid.py, read 2026-11-17), which is why create_orders itself is not called:
+#   - create_order is create_orders with a list of one; each order's own params carry clientOrderId, reduceOnly and slippage, and when
+#     one order has a client id all must. create_orders_request builds and signs that action and sends nothing.
+#   - on the answer, handle_errors raises on the FIRST order the exchange refused and drops the other statuses, although the other
+#     orders of that action went. The error's text is "hyperliquid " + the exchange's whole answer, so the statuses are read from it.
+#   - create_orders_request cannot set Hyperliquid's expiresAfter ("a timestamp in milliseconds after which the action will be
+#     rejected", exchange-endpoint docs); sign_l1_action can. The action is signed with one, so that an action whose answer never came
+#     can be PROVEN dead: once the exchange's own clock is past it and the exchange knows none of its client ids, none can still land.
+BATCH_EXPIRES_S = 15.0        # ccxt gives up on the answer after 10 s (its timeout); the action dies 5 s after that
+BATCH_SETTLE_S = 3.0          # the exchange's clock must be this far past the expiry before an unknown client id is taken as never sent
+BATCH_CLOCK_TRIES = 10        # looks at the exchange's clock, BATCH_CLOCK_WAIT_S apart, before giving up on the proof (nothing is then resent)
+BATCH_CLOCK_WAIT_S = 2.0
+LEG_FILLED, LEG_REFUSED, LEG_UNCONFIRMED, LEG_UNSENT = "filled", "refused", "unconfirmed", "unsent"
+
+
+def batch_on(path: Optional[Path] = None) -> bool:
+    """The owner's switch for sending a cycle's orders in one action. No file, no batching: every order goes through submit, as before."""
+    return Path(BATCH_FILE if path is None else path).exists()
+
+
+@dataclass(frozen=True)
+class BatchLeg:
+    """One order as it goes into a batch, already through its venue's checks: ccxt's symbol, the size to the venue's step, the mid to its
+    tick, and the slippage ccxt moves that price by (what create_order is given for one order)."""
+    order: Order
+    sym: str
+    amount: float
+    price: float
+    slippage: str = MAX_SLIPPAGE
+
+
+@dataclass
+class BatchResult:
+    """What became of one order of a batch. LEG_FILLED: the exchange gave a size and a price. LEG_REFUSED: the exchange refused this order.
+    LEG_UNCONFIRMED: it went, or may have, and what happened is not established: never resent, the owned client id reconciles it.
+    LEG_UNSENT: established that it never reached the book and cannot any more, so the caller may send it on its own."""
+    state: str
+    filled: Optional[float] = None
+    avg: Optional[float] = None
+    oid: Optional[str] = None
+    error: str = ""
+    fee: Optional[float] = None      # set only when the fills were read to establish the order
+    status: str = ""                 # Hyperliquid's order status name, when it was looked up by client id
+    via: str = "answer"              # answer: the action's own answer. lookup: orderStatus and the fills, after no usable answer.
+                                     # expired: unknown to the exchange after the action's expiry. unbuilt: the action was never signed
+
+
+def _num(x) -> Optional[float]:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def batch_request(ex, legs: Sequence[BatchLeg]) -> dict:
+    """The one signed action for these legs: built by ccxt's create_orders_request, checked against the legs field by field, then signed
+    again with an expiry. Raises when the action is not exactly these orders. Nothing is sent here."""
+    raw = [{"symbol": l.sym, "type": "market", "side": "buy" if l.order.side > 0 else "sell", "amount": l.amount, "price": l.price,
+            "params": {"reduceOnly": l.order.reduce_only, "clientOrderId": l.order.cloid, "slippage": l.slippage}} for l in legs]
+    req = ex.create_orders_request(raw)
+    action = req["action"]
+    wire = action.get("orders")
+    if (action.get("type") != "order" or action.get("grouping") != "na" or "builder" in action or req.get("vaultAddress")
+            or not isinstance(wire, list) or len(wire) != len(legs) or len({l.order.cloid for l in legs}) != len(legs)):
+        raise RuntimeError("the action built is not one plain order per leg")
+    for l, w in zip(legs, wire):
+        o = l.order
+        bad = []
+        if w.get("c") != o.cloid:
+            bad.append("client id")
+        if w.get("b") is not (o.side > 0):
+            bad.append("side")
+        if w.get("r") is not bool(o.reduce_only):
+            bad.append("reduce-only")
+        if w.get("t") != {"limit": {"tif": "Ioc"}}:
+            bad.append("not immediate-or-cancel")
+        size = _num(w.get("s"))
+        if size is None or abs(size - l.amount) > 1e-9 * max(1.0, abs(l.amount)):
+            bad.append("size")
+        band = None if o.reduce_only else price_band_breach(o.mid, w.get("p"))      # the limit actually signed, not the one expected
+        if band:
+            bad.append(band)
+        if bad:
+            raise RuntimeError(f"the action built differs from the {o.coin} order: " + ", ".join(bad))
+    expires = int(req["nonce"]) + int(BATCH_EXPIRES_S * 1000)
+    req["signature"] = ex.sign_l1_action(action, req["nonce"], None, expires)
+    req["expiresAfter"] = expires
+    return req
+
+
+def _answer_in(e: BaseException) -> Optional[dict]:
+    """The exchange's own answer inside a ccxt error, or None. ccxt's text for an answered request is its id, a space and the body."""
+    text = str(e)
+    i = text.find("{")
+    if i < 0:
+        return None
+    try:
+        j = json.loads(text[i:])
+    except ValueError:
+        return None
+    return j if isinstance(j, dict) else None
+
+
+def _order_statuses(answer, n: int) -> Optional[list]:
+    """The per-order statuses of an order action's answer, only when there is exactly one for each order sent."""
+    try:
+        if answer.get("status") != "ok" or answer["response"].get("type") != "order":
+            return None
+        statuses = answer["response"]["data"]["statuses"]
+    except (AttributeError, KeyError, TypeError):
+        return None
+    return statuses if isinstance(statuses, list) and len(statuses) == n else None
+
+
+def _from_status(s) -> BatchResult:
+    if isinstance(s, dict) and isinstance(s.get("filled"), dict):
+        f = s["filled"]
+        return BatchResult(LEG_FILLED, _num(f.get("totalSz")), _num(f.get("avgPx")), None if f.get("oid") is None else str(f["oid"]))
+    if isinstance(s, dict) and s.get("error") is not None:
+        return BatchResult(LEG_REFUSED, error=str(s["error"]))
+    oid = (s.get("resting") or {}).get("oid") if isinstance(s, dict) and isinstance(s.get("resting"), dict) else None
+    return BatchResult(LEG_UNCONFIRMED, oid=None if oid is None else str(oid), error=f"accepted without a fill: {str(s)[:120]}")
+
+
+def _looked_up(lookup: Callable[[dict], object], address: str, legs: Sequence[BatchLeg], since_ms: int) -> List[Optional[BatchResult]]:
+    """What the exchange knows of each leg's client id: orderStatus by client id, and the account's fills since the action was built.
+    None for a leg the exchange has no order for and no fill under. A leg whose look-up fails is LEG_UNCONFIRMED, never None."""
+    try:
+        fills = lookup({"type": "userFillsByTime", "user": address, "startTime": int(since_ms)})
+        if not isinstance(fills, list) or len(fills) >= 2000:          # 2000 is the most one answer holds: more may exist, so nothing is concluded
+            fills = None
+    except Exception:                                        # requests and JSON raise many types; without the fills less is established
+        fills = None
+    out: List[Optional[BatchResult]] = []
+    for l in legs:
+        cloid = str(l.order.cloid).lower()
+        try:
+            r = lookup({"type": "orderStatus", "user": address, "oid": l.order.cloid})
+            kind = r.get("status")
+            inner = r.get("order") if kind == "order" else None
+            if kind == "order" and not isinstance(inner, dict):
+                raise ValueError("orderStatus without an order")
+            if kind not in ("order", "unknownOid"):
+                raise ValueError(f"orderStatus answered {str(kind)[:40]!r}")
+        except Exception as e:                               # this leg stays unknown: not resent
+            out.append(BatchResult(LEG_UNCONFIRMED, error=f"could not look the order up ({type(e).__name__})", via="lookup"))
+            continue
+        status = str(inner.get("status") or "") if inner else ""
+        oid = (inner.get("order") or {}).get("oid") if inner else None
+        got = [f for f in fills or [] if isinstance(f, dict) and (str(f.get("cloid") or "").lower() == cloid
+                                                                  or (oid is not None and str(f.get("oid")) == str(oid)))]
+        size = sum(_num(f.get("sz")) or 0.0 for f in got)
+        if got and size > 0:
+            oid = oid if oid is not None else got[0].get("oid")
+            out.append(BatchResult(LEG_FILLED, size, sum((_num(f.get("sz")) or 0.0) * (_num(f.get("px")) or 0.0) for f in got) / size,
+                                   None if oid is None else str(oid), fee=sum(_num(f.get("fee")) or 0.0 for f in got), status=status, via="lookup"))
+        elif got:
+            out.append(BatchResult(LEG_UNCONFIRMED, status=status, via="lookup", error="a fill under this client id has no size"))
+        elif fills is None:
+            out.append(BatchResult(LEG_UNCONFIRMED, oid=None if oid is None else str(oid), status=status, via="lookup",
+                                   error=f"order status {status or 'unknown'}, and the fills could not be read"))
+        elif not inner:
+            out.append(None)
+        elif status == "rejected" or status.endswith(("Rejected", "Canceled")) or status == "canceled":
+            asked, rest = _num((inner.get("order") or {}).get("origSz")), _num((inner.get("order") or {}).get("sz"))
+            if asked is not None and rest is not None and rest < asked:      # part of it traded before the rest was cancelled, and its fills are not in yet
+                out.append(BatchResult(LEG_UNCONFIRMED, oid=None if oid is None else str(oid), status=status, via="lookup",
+                                       error=f"order status {status} with {asked - rest:g} filled and no fill seen"))
+            else:
+                out.append(BatchResult(LEG_REFUSED, oid=None if oid is None else str(oid), error=f"order status {status}", status=status, via="lookup"))
+        else:
+            out.append(BatchResult(LEG_UNCONFIRMED, oid=None if oid is None else str(oid), status=status, via="lookup",
+                                   error=f"order status {status or 'unknown'} with no fill seen"))
+    return out
+
+
+def _exchange_past(lookup: Callable[[dict], object], address: str, when_ms: int, sleep: Callable[[float], None]) -> bool:
+    """True once the exchange's own clock (the time on its clearinghouse answer) is past when_ms. Our clock alone is not proof."""
+    for k in range(BATCH_CLOCK_TRIES):
+        if k:
+            sleep(BATCH_CLOCK_WAIT_S)
+        try:
+            t = _num(lookup({"type": "clearinghouseState", "user": address}).get("time"))
+        except Exception:                                    # unreadable: looked at again, and no proof without it
+            t = None
+        if t is not None and t >= when_ms:
+            return True
+    return False
+
+
+def send_batch(ex, legs: Sequence[BatchLeg], guard: Callable[[], None], lookup: Optional[Callable[[dict], object]] = None, address: str = "",
+               sleep: Optional[Callable[[float], None]] = None, clock_ms: Optional[Callable[[], int]] = None) -> List[BatchResult]:
+    """Sends the legs as one action and says what became of each, in order. It never sends an order twice and never sends one alone:
+    a leg that provably did not go comes back LEG_UNSENT for the caller's one-by-one path.
+    guard: the venue's testnet check, run just before the action goes; when it raises nothing is sent and the cycle stops, as in submit.
+    lookup: the venue's info read (a body in, the parsed answer out), used only when the action's answer is missing or unusable."""
+    legs = list(legs)
+    sleep = sleep or time.sleep
+    clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+    try:
+        req = batch_request(ex, legs)
+    except Exception as e:                                   # nothing was signed or sent, so each order can still go on its own
+        return [BatchResult(LEG_UNSENT, error=f"batch not built ({type(e).__name__}: {str(e)[:160]})", via="unbuilt") for _ in legs]
+    guard()                                                  # outside the try: a failed check stops the cycle, and nothing is sent
+    try:
+        answer, fault = ex.privatePostExchange(req), ""
+    except Exception as e:                                   # ccxt raises on one refused order as on a lost connection; the answer decides
+        answer, fault = _answer_in(e), f"{type(e).__name__}: {str(e)[:160]}"
+    statuses = _order_statuses(answer, len(legs))
+    if statuses is not None:
+        return [_from_status(s) for s in statuses]
+    # No status for each order: the action may have gone, in whole, or not at all. Nothing is sent again until that is established.
+    fault = fault or f"unexpected answer {str(answer)[:120]}"
+    if lookup is None or not address:
+        return [BatchResult(LEG_UNCONFIRMED, error=f"no answer for the batch ({fault}) and no way to look it up", via="lookup") for _ in legs]
+    since = int(req["nonce"]) - 60_000                       # fills are matched by client id, so a wide window only guards against a clock that is off
+    found = _looked_up(lookup, address, legs, since)
+    unknown = [i for i, r in enumerate(found) if r is None]
+    if unknown:
+        dead_at = int(req["expiresAfter"]) + int(BATCH_SETTLE_S * 1000)
+        sleep(max(0.0, (dead_at - clock_ms()) / 1000.0))
+        proven = _exchange_past(lookup, address, dead_at, sleep)
+        again = _looked_up(lookup, address, [legs[i] for i in unknown], since)      # after the expiry: what it knows now is final
+        for i, r in zip(unknown, again):
+            if r is not None:
+                found[i] = r
+            elif proven:
+                found[i] = BatchResult(LEG_UNSENT, error=f"the batch never reached the book ({fault}); its action has expired", via="expired")
+            else:
+                found[i] = BatchResult(LEG_UNCONFIRMED, error=f"no answer for the batch ({fault}), and its expiry could not be confirmed on the exchange's clock", via="lookup")
+    return found
+
+
+def batch_groups(legs: Sequence[Tuple[int, BatchLeg]]) -> List[List[Tuple[int, BatchLeg]]]:
+    """Splits (index, leg) pairs into actions: at most BATCH_MAX orders each, and never two orders in one market, so a close and the
+    opening order that follows it (a flip) keep their order and the second is priced after the first has gone."""
+    groups: List[List[Tuple[int, BatchLeg]]] = []
+    for pair in legs:
+        if not groups or len(groups[-1]) >= BATCH_MAX or any(l.order.coin == pair[1].order.coin for _, l in groups[-1]):
+            groups.append([])
+        groups[-1].append(pair)
+    return groups
 
 
 class HyperliquidTestnetVenue(Venue):
@@ -273,6 +535,49 @@ class HyperliquidTestnetVenue(Venue):
         except Exception as e:                                # ccxt raises many types; none may stop the other orders
             return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
         return Fill(o.coin, True, r.get("filled"), r.get("average"))
+
+    def batches(self) -> bool:
+        return batch_on()
+
+    def _lookup(self, body: dict):
+        r = self._post(HL_TESTNET_API + "/info", json=body, timeout=15)
+        r.raise_for_status()
+        return r.json()
+
+    def submit_many(self, orders: Sequence[Order]) -> List[Fill]:
+        """With BATCH_FILE: submit's own checks on each order, then those that pass go as one action (see send_batch). Without it, or for
+        a single order, each goes through submit as before."""
+        orders = list(orders)
+        if len(orders) < 2 or not batch_on():
+            return [self.submit(o) for o in orders]
+        self._require_testnet()
+        out: List[Optional[Fill]] = [None] * len(orders)
+        legs: List[Tuple[int, BatchLeg]] = []
+        for i, o in enumerate(orders):
+            sym = _symbol(o.coin)
+            try:
+                amount = float(self.ex.amount_to_precision(sym, o.qty))
+                price = float(self.ex.price_to_precision(sym, o.mid)) if amount > 0 else 0.0
+                band = None if o.reduce_only or amount <= 0 else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side))
+            except Exception as e:                            # ccxt raises many types; none may stop the other orders
+                out[i] = Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+                continue
+            if amount <= 0:
+                out[i] = Fill(o.coin, False, error="quantity rounds to zero")
+            elif band:
+                out[i] = Fill(o.coin, False, error=band)
+            else:
+                legs.append((i, BatchLeg(o, sym, amount, price)))
+        address = str(getattr(self.ex, "walletAddress", "") or "").strip()
+        for group in batch_groups(legs):
+            for (i, l), r in zip(group, send_batch(self.ex, [l for _, l in group], self._require_testnet, self._lookup, address)):
+                if r.state == LEG_UNSENT:                         # it provably did not go: this order's own send, as before
+                    out[i] = self.submit(l.order)
+                elif r.state == LEG_FILLED:
+                    out[i] = Fill(l.order.coin, True, r.filled, r.avg)
+                else:
+                    out[i] = Fill(l.order.coin, False, error=("venue refused: " if r.state == LEG_REFUSED else "unconfirmed fill: reconcile before retry: ") + r.error[:200])
+        return out
 
 
 def _cloid(cycle_id: str, coin: str, leg: str) -> str:
@@ -399,8 +704,26 @@ class Executioner:
             plan.skipped.update(blocked)
             plan.orders = allowed
         sent, fills = [], []
+        try:                                                    # B5: a venue that batches now (the testnet copy behind its flag file)
+            batch = bool(self.venue.batches())
+        except Exception:                                       # unknown: one by one, as before
+            batch = False
+        waiting: List[Order] = []                               # whole orders held for one action; always empty unless the venue batches
+
+        def flush() -> None:
+            if waiting:
+                got = list(self.venue.submit_many(list(waiting)))
+                if len(got) != len(waiting):
+                    raise RuntimeError(f"the venue answered {len(got)} fills for {len(waiting)} orders")
+                sent.extend(waiting)
+                fills.extend(got)
+                waiting.clear()
         for parent in plan.orders:
             kids = slices(parent, self.slice_usd)
+            if batch and len(kids) == 1:                        # a sliced parent keeps its pauses and fresh mids: it goes alone, in its place
+                waiting.append(kids[0])
+                continue
+            flush()
             for k, o in enumerate(kids):
                 if k:
                     self.pause(SLICE_PAUSE_S)
@@ -410,6 +733,7 @@ class Executioner:
                         o = Order(o.coin, o.side, o.qty, o.reduce_only, fresh, o.cloid)
                 sent.append(o)
                 fills.append(self.venue.submit(o))
+        flush()
         late = [(o, f) for o, f in zip(sent, fills) if not f.ok and is_venue_skip(f)]     # skipped by the venue at submit, after the gate
         for o, f in late:
             plan.skipped[o.coin] = f.error

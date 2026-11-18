@@ -12,6 +12,10 @@ Guards:
     order ids and what the account held after its last cycle; the account's fills under those ids since then explain any change.
   - A refusal on the account or the URL is written to REFUSED and holds the testnet copy until the owner reads it and deletes the file.
     Nothing is retried blindly, and the paper book goes on.
+    With the owner's file state/testnet/EXCH_STOPS the copy rehearses the protective stops that rest on the exchange (exch_stops.py,
+    built for the mainnet pilot): after each pass one reduce-only stop for every real position, at its real (geared) size. Those orders,
+    known by their client ids, are the one kind of open order the start check accepts, and a fill of one counts as this runner's own.
+    With no file and none recorded as resting, nothing of this runs and any open order refuses the start, as before.
   - Markets the testnet does not list (its meta, read at start), builder (xyz:) markets among them, stay on a paper venue in
     testnet/shadow at mainnet prices. Their P&L counts in the book's equity, so its limits see the whole book, but they are reported apart.
 
@@ -20,9 +24,14 @@ Real fills (price, size, fee, slippage against the mid at the decision) go to st
 Two ways to run it. With the three variables set for the scheduled tick, stack_exec.hourly() runs the copy after the paper pass. Or, keeping
 the key out of every stored environment, set them in one PowerShell window and leave it open:
     python -m apex.live.stack_testnet --loop      one pass now, then one each hour
+
+The order path (docs/ARCHITECTURE_REVIEW.md section B). The loop keeps one exchange object for its process (B4, shared_exchange). With the
+owner's file state/testnet/BATCH a cycle's real perp orders go in one signed action (B5, submit_many); with no file every order goes alone
+through submit, as it always has. Each pass's status records where its time went (timing: open_s, run_s, first_order_s, per_order_s).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -30,12 +39,14 @@ import secrets
 import shutil
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import pandas as pd
 import requests
 
-from ..desk.execution import BOOK_SKIP, HL_TESTNET_API, MAX_SLIPPAGE, TIER_SKIP, VENUE_SKIP, Fill, HyperliquidTestnetVenue, Order, Venue, price_band_breach, sent_price
+from ..desk.execution import (BATCH_MAX, BOOK_SKIP, HL_TESTNET_API, LEG_FILLED, LEG_REFUSED, LEG_UNSENT, MAX_SLIPPAGE, TIER_SKIP, VENUE_SKIP, BatchLeg, Fill,
+                              HyperliquidTestnetVenue, Order, Venue, batch_on, price_band_breach, send_batch, sent_price)
+from . import exch_stops as xs
 from . import hl_core_exec as hx
 from . import testnet_check as tc
 
@@ -107,6 +118,18 @@ GEAR_MAX = 5.0
 REAL_MARGIN_MAX = 0.80
 GEAR_SKIP = "skipped: testnet margin over"
 FORCE_FILE = Path("state/testnet/FORCE")      # one pass of the loop trades to its targets now (a new gear or balance), then it is deleted
+# B5 (docs/ARCHITECTURE_REVIEW.md): with the owner's file state/testnet/BATCH (execution.BATCH_FILE) a cycle's real orders go in one signed
+# action instead of one action each (2.1 s an order, measured 2026-11-17). Every check an order gets today it still gets, one order at a
+# time, before the action is built. Without the file nothing here runs. When a batch's outcome has to be looked up by client id instead of
+# read from its answer, these are Hyperliquid's order status names (info-endpoint docs) for the refusals _submit acts on.
+STATUS_ERRORS = {"iocCancelRejected": NO_BOOK_ERROR, "marketOrderNoLiquidityRejected": NO_BOOK_ERROR, "oracleRejected": ORACLE_ERROR,
+                 "perpMaxPositionRejected": TIER_ERROR}
+# B4: the loop keeps one exchange object for the life of its process instead of building one a pass (ccxt's load_markets reads every
+# market of the testnet each time). It is built again after EX_MAX_AGE_H, when the testnet lists a market it has not loaded, and after
+# any pass that failed to start; its pooled connections are closed before each pass, so no pass begins on an hour-old socket.
+EX_MAX_AGE_H = 6.0
+STALE_MARKET_ERRORS = ("divisible by tick size", "invalid size")     # Hyperliquid's refusals when a market's tick or size step is not the one loaded
+_EX: Dict[str, object] = {}                   # this process's exchange: ex, address, key (a digest, never the key), built, unloaded
 
 
 def gear(path: Optional[Path] = None) -> float:
@@ -126,7 +149,7 @@ def _geared(o: Order, g: float) -> Order:
 # the account is never claimed by two runners, and its status says where it went.
 HANDOVER = "handover.json"
 HANDED_OVER = "owned.handed_over.json"
-HANDOVER_FILES = ("risk.json", NO_BOOK, "funding_stop.json", "fade_legs.json", "order_gate.json")
+HANDOVER_FILES = ("risk.json", NO_BOOK, "funding_stop.json", "fade_legs.json", "order_gate.json", xs.STATUS)     # the stops rest on the account, whichever runner it follows
 
 
 class Refused(RuntimeError):
@@ -227,6 +250,11 @@ class StackTestnetVenue(Venue):
     min_order_usd = MIN_ORDER_USD                                  # stack_exec.run reads it for the sleeves trigger; paper venues have none
     gear = 1.0                                                     # see GEAR_FILE; __init__ sets each copy's own
     partial: Set[str] = frozenset()                                # markets whose opening order this pass filled only in part (PARTIAL)
+    first_order_at: Optional[float] = None                         # time.monotonic() when this pass's first order reached the venue (_clocked)
+    last_order_at: Optional[float] = None                          # and when its last one came back
+    orders_seen = 0
+    batch_log: Sequence[dict] = ()                                 # one entry for each action a batching pass sent (_send_legs)
+    exchange_how = ""                                              # built, reused or rebuilt, when the loop keeps its exchange object (B4)
     iso_only: Set[str] = frozenset()                               # the testnet's isolated-only markets, read at start when geared
     _marks: Dict[str, float] = {}
 
@@ -521,9 +549,23 @@ class StackTestnetVenue(Venue):
         why = f"under the ${MIN_ORDER_USD:.0f} minimum" + ("" if gap < MIN_ORDER_USD else " after rounding")
         return None, self._skip(o, gap if gap < MIN_ORDER_USD else sent, why)
 
+    def _clocked(self, started: float, n: int) -> None:
+        """For the pass's timing line (run_testnet): when its first order reached the venue, when its last came back, how many there were."""
+        d = self.__dict__
+        d.setdefault("first_order_at", started)
+        d["last_order_at"] = time.monotonic()
+        d["orders_seen"] = d.get("orders_seen", 0) + n
+
     def submit(self, o: Order) -> Fill:
         """A real leg's order goes at gear times its size, and its fill comes back in the runner's units. An order that adds exposure is not
         sent while the account's margin is past REAL_MARGIN_MAX of its value, or cannot be read."""
+        t = time.monotonic()
+        try:
+            return self._geared_submit(o)
+        finally:
+            self._clocked(t, 1)
+
+    def _geared_submit(self, o: Order) -> Fill:
         if self.gear == 1.0 or not self.real_coin(o.coin):
             return self._submit(o)
         if not o.reduce_only:
@@ -656,6 +698,207 @@ class StackTestnetVenue(Venue):
                                             None if fee is None else float(fee), oid, f.error))
         return f
 
+    # ------------------------------------------------------------------ B5: a cycle's real orders in one action, behind state/testnet/BATCH
+    def batches(self) -> bool:
+        return batch_on()
+
+    def submit_many(self, orders: Sequence[Order]) -> List[Fill]:
+        """Without the owner's BATCH file, or for a single order: submit, order by order, exactly as before. With it: every order gets the
+        checks submit and _submit make (the margin line, the minimum, the book, the price band), one order at a time; those that pass go
+        as one signed action, at most BATCH_MAX orders and one order a market in each; each fill is recorded as _submit records it."""
+        orders = list(orders)
+        if len(orders) < 2 or not batch_on():
+            return [self.submit(o) for o in orders]
+        t = time.monotonic()
+        try:
+            return self._submit_batch(orders)
+        finally:
+            self._clocked(t, len(orders))
+
+    def _margin_reading(self) -> Optional[Tuple[float, float, Dict[str, float]]]:
+        """(margin in use, account value, the leverage of each market held) from one clearinghouse reading. None when it cannot be read."""
+        try:
+            v, used, j = account_value(self._post, self.address, mode=getattr(self.real, "mode", None))
+        except (requests.RequestException, ValueError, KeyError, TypeError, RuntimeError):
+            return None
+        lev: Dict[str, float] = {}
+        for a in j.get("assetPositions") or []:
+            p = a.get("position") or {}
+            try:
+                x = float((p.get("leverage") or {}).get("value"))
+            except (TypeError, ValueError):
+                continue
+            if p.get("coin") and math.isfinite(x) and x >= 1.0:
+                lev[p["coin"]] = x
+        return used, v, lev
+
+    def _submit_batch(self, orders: List[Order]) -> List[Fill]:
+        """The margin line in a batch: submit reads the account before each opening order, so it sees what the orders before it took or
+        freed. A batch has one reading for all its orders, so each opening order accepted is added to that reading before the next is
+        judged: at its market's own leverage when the account holds that market, and in full (as at 1x, which no market is below) when
+        it does not. The figure can only run high. When it is past the line while orders are still waiting to go (the batch's own
+        openings counted high, or reductions that will free margin), they are sent, the account is read again and the order is judged on
+        the new reading. So an order is refused here only on a reading taken with every earlier order gone, as in submit."""
+        out: List[Optional[Fill]] = [None] * len(orders)
+        legs: List[Tuple[int, BatchLeg]] = []
+        reading: Optional[Tuple[float, float, Dict[str, float]]] = None
+        read, added = False, 0.0
+
+        def send() -> None:
+            nonlocal read, added
+            if legs:
+                self._send_legs(orders, legs, out)
+            legs.clear()
+            read, added = False, 0.0
+        for i, o in enumerate(orders):
+            if not self.real_coin(o.coin):                         # a paper shadow leg: filled now, as submit does
+                out[i] = self._submit(o)
+                continue
+            geared = self.gear != 1.0
+            g = _geared(o, self.gear) if geared else o
+            if any(l.order.coin == o.coin for _, l in legs):       # one order a market in an action: a flip's opening order is priced
+                send()                                             # from the book its close has left
+            if geared and not o.reduce_only:
+                share: Optional[float] = None
+                for _ in range(2):
+                    if not read or reading is None:                # an unreadable account is read again for the next order, as in submit
+                        reading, read = self._margin_reading(), True
+                    share = None if reading is None else ((reading[0] + added) / reading[1] if reading[1] > 0 else float("inf"))
+                    over = share is None or not math.isfinite(share) or share < 0 or share > REAL_MARGIN_MAX
+                    if not over or not legs:
+                        break
+                    send()                                         # the orders before it go first, as they would have one by one
+                if over:
+                    why = f"{GEAR_SKIP} {REAL_MARGIN_MAX:.0%} of equity" + ("" if share is None else f" ({share:.0%})")
+                    _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side,
+                                                           "qty": o.qty * self.gear, "usd": round(abs(o.qty) * o.mid * self.gear, 2),
+                                                           "reduce_only": False, "why": why})
+                    out[i] = Fill(o.coin, False, 0.0, None, why)
+                    continue
+            f, leg = self._prepare(g)
+            if leg is None:
+                out[i] = self._runner_fill(f, geared)
+                continue
+            if geared and not o.reduce_only and reading is not None:
+                added += leg.amount * g.mid / reading[2].get(o.coin, 1.0)
+            legs.append((i, leg))
+            if len(legs) >= BATCH_MAX:
+                send()
+        send()
+        return out
+
+    def _runner_fill(self, f: Fill, geared: bool) -> Fill:
+        """A real leg's fill in the runner's units, as submit returns it."""
+        return Fill(f.coin, f.ok, None if f.filled_qty is None else float(f.filled_qty) / self.gear, f.avg_px, f.error) if geared else f
+
+    def _record(self, o: Order, f: Fill, fee: Optional[float], oid) -> None:
+        _append(self.fills_path, _fill_line(self.runner, "perp", o.coin, o.side, o.qty, o.mid, o.cloid, o.reduce_only, f.ok, f.filled_qty, f.avg_px,
+                                            None if fee is None else float(fee), oid, f.error))
+
+    def _refused(self, o: Order, sym: str, shown: str, text: str) -> Fill:
+        """What _submit does with an order the venue refused: an opening order nobody could take, or priced too far from the oracle, marks
+        its market as having no book; one at the size limit for its leverage steps the leverage down and is a venue skip."""
+        f = Fill(o.coin, False, error=shown)
+        low = text.lower()
+        if (NO_BOOK_ERROR in low or ORACLE_ERROR in low) and not o.reduce_only:
+            self._mark_no_book(o.coin)
+        elif TIER_ERROR in low and not o.reduce_only:
+            lev, why_not = self.lower_leverage(o.coin, sym) if tc.LEVERAGE_SWITCH.exists() else (None, "the owner's switch for lowering leverage is off")
+            why = TIER_SKIP + (f": leverage set to {lev}x, sent again next cycle" if lev else f": the position stays at the size the testnet allows ({why_not})")
+            _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
+                                                   "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
+            f = Fill(o.coin, False, 0.0, None, why)
+        return f
+
+    def _prepare(self, o: Order) -> Tuple[Optional[Fill], Optional[BatchLeg]]:
+        """_submit's checks on a real order, in its order and with its lines written, up to the point where it would send: (the Fill of an
+        order skipped or refused here, None), or (None, the leg to put in the batch). o is in the account's units."""
+        if abs(o.qty) * o.mid < MIN_ORDER_USD and not (o.reduce_only and self._closes(o)):
+            return Fill(o.coin, False, 0.0, None, self._skip(o, abs(o.qty) * o.mid, f"under the ${MIN_ORDER_USD:.0f} minimum")), None
+        self.guard()                                               # outside the try: a failed check stops the cycle, and nothing is sent
+        sym = market_symbol(self.ex, o.coin)
+        try:
+            amount = float(self.ex.amount_to_precision(sym, o.qty))
+            slip, _ = self.book_slippage(o, amount) if amount > 0 else (MAX_SLIPPAGE, 0.0)
+            if slip is None:                                       # nobody to trade with inside the limit: not sent, tried again next cycle
+                if not o.reduce_only:
+                    self._mark_no_book(o.coin)
+                why = f"{BOOK_SKIP} within {OPEN_SLIP_MAX:.1%} of the price on this book" + (f" ({CLOSE_SLIP_MAX:.0%} for a whole close)" if o.reduce_only else "")
+                _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
+                                                       "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
+                return Fill(o.coin, False, 0.0, None, why), None
+            band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side, slip))
+            if amount <= 0:
+                f = Fill(o.coin, False, error="quantity rounds to zero")
+            elif band:
+                f = Fill(o.coin, False, error=band)
+            elif amount * sent_price(self.ex, sym, o.mid, o.side) < MIN_ORDER_USD and not (o.reduce_only and self._closes(o)):
+                return Fill(o.coin, False, 0.0, None, self._skip(o, amount * sent_price(self.ex, sym, o.mid, o.side),
+                                                                 f"under the ${MIN_ORDER_USD:.0f} minimum after rounding")), None
+            else:
+                return None, BatchLeg(o, sym, amount, float(self.ex.price_to_precision(sym, o.mid)), slip)
+        except Exception as e:                                     # ccxt raises many types; none may stop the other orders
+            f = self._refused(o, sym, f"{type(e).__name__}: {str(e)[:200]}", str(e))
+        self._record(o, f, None, None)
+        return f, None
+
+    def own_many(self, cloids: Sequence[str]) -> None:
+        """own, for every order of an action in one write, before the action goes."""
+        p = self.state / OWNED
+        o = hx._load(p)
+        o["cloids"] = (o.get("cloids") or [])[-MAX_CLOIDS:] + [c.lower() for c in cloids]
+        hx._save(p, o)
+
+    def _fees(self, oids: Sequence[str], since_ms: int) -> Dict[str, float]:
+        """_fee for several orders from one read of the account's fills: the fee charged on each order id that has fills."""
+        want, out = {str(x) for x in oids}, {}
+        if not want:
+            return out
+        try:
+            for f in self.user_fills(since_ms):
+                k = str(f.get("oid"))
+                if k in want:
+                    out[k] = out.get(k, 0.0) + float(f.get("fee") or 0.0)
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
+            return {}
+        return out
+
+    def _send_legs(self, orders: List[Order], legs: List[Tuple[int, BatchLeg]], out: List[Optional[Fill]]) -> None:
+        """One action for these legs, then for each what _submit does after its own send: the confirmed-fill rule, the part-fill mark, the
+        fee, the refusal handling and the fills line. A leg whose action provably never reached the book goes through submit's own path;
+        one whose outcome is not established is a failed order under its owned client id, and is never sent again here."""
+        started, t0 = time.monotonic(), int(time.time() * 1000) - 5_000
+        self.own_many([l.order.cloid for _, l in legs])            # before the action goes, as own is before each order
+        results = send_batch(self.ex, [l for _, l in legs], self.guard, lambda body: _info(self._post, body), self.address)
+        fees = self._fees([r.oid for r in results if r.state == LEG_FILLED and r.fee is None and r.oid], t0)
+        geared = self.gear != 1.0
+        for (i, leg), r in zip(legs, results):
+            o = leg.order
+            if r.state == LEG_UNSENT:
+                out[i] = self._geared_submit(orders[i])
+                continue
+            fee = None
+            if r.state == LEG_FILLED:
+                confirmed = all(x is not None and math.isfinite(x) and x > 0 for x in (r.filled, r.avg))
+                if confirmed and not o.reduce_only and r.filled < PARTIAL_SHARE * leg.amount:      # the book held only part of it
+                    self.__dict__.setdefault("partial", set()).add(o.coin)
+                f = (Fill(o.coin, True, float(r.filled), float(r.avg)) if confirmed else
+                     Fill(o.coin, False, error="unconfirmed fill: reconcile owned order before retry"))
+                fee = r.fee if r.fee is not None else fees.get(str(r.oid))
+            elif r.state == LEG_REFUSED:
+                f = self._refused(o, leg.sym, f"venue refused: {r.error[:200]}", f"{r.error} {STATUS_ERRORS.get(r.status, '')}")
+            else:
+                f = Fill(o.coin, False, error=f"unconfirmed fill: reconcile owned order before retry ({r.error[:160]})")
+            self._record(o, f, fee, r.oid)
+            out[i] = self._runner_fill(f, geared)
+        states = [r.state for r in results]
+        entry = {"orders": len(legs), "s": round(time.monotonic() - started, 2), "one_by_one": states.count(LEG_UNSENT),
+                 "unconfirmed": sum(x not in (LEG_FILLED, LEG_REFUSED, LEG_UNSENT) for x in states)}
+        notes = sorted({r.error[:160] for r in results if r.via != "answer" and r.error})
+        if notes:
+            entry["notes"] = notes[:3]
+        self.__dict__.setdefault("batch_log", []).append(entry)
+
 
 class RecordedSpot(hx.TestnetSpot):
     """hl_core's testnet spot leg, with its client ids owned and its fills recorded like the perps'."""
@@ -725,7 +968,9 @@ def check_owned(venue: StackTestnetVenue, spot, state: Path) -> dict:
         for f in fills:
             liquidated = (isinstance(f.get("liquidation"), dict) and str(f["liquidation"].get("liquidatedUser") or "").lower()
                           == str(getattr(venue, "address", "")).lower() and f.get("coin") in exp)
-            if str(f.get("cloid") or "").lower() not in ours and not liquidated:    # the venue's liquidation of this runner's own leg counts
+            # The venue's liquidation of this runner's own leg counts, and so does one of the copy's protective stops firing (exch_stops):
+            # reduce-only, under an id nothing else carries. Unexplained, a fired stop would refuse every start after it.
+            if str(f.get("cloid") or "").lower() not in ours and not liquidated and not xs.is_stop_cloid(f.get("cloid")):
                 continue
             if f.get("tid") is None or f.get("time") is None:
                 raise Refused("owned fill lacks stable identity/time; reconcile before resuming")
@@ -748,10 +993,36 @@ def check_owned(venue: StackTestnetVenue, spot, state: Path) -> dict:
     if bad:
         raise Refused("the testnet account holds what this runner did not open: " + "; ".join(bad))
     left = venue.ex.fetch_open_orders()
+    if stops_on() or xs.status(state).get("resting"):               # the copy's own protective stops rest by design; anything else still refuses
+        left = xs.foreign(left)
     if left:
         raise Refused(f"the testnet account has {len(left)} open order(s), and this runner sends only orders that fill or cancel at once")
     return {"perp": dict(held), "spot": spot_held, "at_ms": at_ms,
             "accounted_fill_ids": sorted(seen)}
+
+
+def stops_on() -> bool:
+    """The owner's switch for the rehearsal of the exchange-side stops: the file the testnet signer reads too (testnet_check.STOPS_SWITCH)."""
+    return tc.STOPS_SWITCH.exists()
+
+
+def exch_stops(venue: StackTestnetVenue, state: Path, now: pd.Timestamp) -> Optional[dict]:
+    """The testnet rehearsal of the mainnet pilot's protective stops (exch_stops.sync), after a pass, on what the account really holds:
+    its positions at their real, geared size, and the testnet's own mids, which is what its mark follows. With the switch file gone and
+    stops still recorded as resting, they are cancelled. With no switch file and none recorded this returns None before anything is read
+    or sent. Never raises: the pass has run, and its snapshot must still be saved. What it returns goes in the pass's status; the full
+    record is exch_stops.json beside it."""
+    on = stops_on()
+    if not on and not xs.status(state).get("resting"):
+        return None
+    try:
+        _, pos = venue.real_account()                              # after the pass's orders, and not divided by the gear
+        r = xs.sync(venue, pos, venue._testnet_mids(), {"exch_stops": on}, guard=venue.guard, state=state, now=now)
+    except Exception as e:                                         # the account read and ccxt raise many types
+        return {"on": on, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    out = {"on": on, "ran": r.get("ran"), "resting": len(r.get("resting") or {}), **{k: len(r.get(k) or []) for k in ("placed", "kept", "cancelled")}}
+    out.update({k: r[k] for k in ("failed", "gone", "error") if r.get(k)})
+    return out
 
 
 def save_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
@@ -796,9 +1067,43 @@ def handover(state: Path, runner_name: str, now: pd.Timestamp) -> Optional[str]:
     return froms[0]
 
 
+def drop_exchange() -> None:
+    """Forget this process's exchange object, so the next pass builds one."""
+    ex = _EX.get("ex")
+    _EX.clear()
+    _fresh_connections(ex)
+
+
+def _fresh_connections(ex) -> None:
+    """Close the connections ccxt's session has pooled. The session opens new ones on its next request."""
+    close = getattr(getattr(ex, "session", None), "close", None)
+    if callable(close):
+        close()
+
+
+def shared_exchange(addr: str, key: str, factory: Optional[Callable] = None) -> Tuple[object, str]:
+    """(this process's exchange object for the account, "built" or "reused"). Built by testnet_check.make_exchange, so it carries the same
+    guard as one built for a single pass. Kept only for the same address and key, and for at most EX_MAX_AGE_H."""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    ex = _EX.get("ex")
+    if ex is not None and _EX.get("address") == addr and _EX.get("key") == digest and abs(time.time() - float(_EX["built"])) < EX_MAX_AGE_H * 3600:
+        _fresh_connections(ex)                                     # no pass starts on a socket that sat idle since the last one
+        return ex, "reused"
+    drop_exchange()
+    ex = (factory or tc.make_exchange)(addr, key)
+    _EX.update(ex=ex, address=addr, key=digest, built=time.time(), unloaded=None)
+    return ex, "built"
+
+
+def _unloaded(ex, listed: Set[str]) -> Set[str]:
+    """Markets the testnet lists that this exchange object has not loaded (builder markets ccxt does not carry, or a new listing)."""
+    return {c for c in listed if c not in PAPER_ON_TESTNET and market_symbol(ex, c) not in ex.markets}
+
+
 def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[str, str] = os.environ, post: Callable = requests.post,
-               exchange=None, mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None):
-    """(venue, spot). Raises Refused on the URL or the account, which holds the copy; RuntimeError on anything else, which does not."""
+               exchange=None, mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None, reuse_exchange: bool = False):
+    """(venue, spot). Raises Refused on the URL or the account, which holds the copy; RuntimeError on anything else, which does not.
+    reuse_exchange: the loop's passes share one exchange object (shared_exchange) instead of building one each."""
     from . import stack_exec as se
     state = Path(state)
     if (state / REFUSED).exists():
@@ -806,18 +1111,43 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     addr, key = env.get("HL_TESTNET_ADDRESS", "").strip(), env.get("HL_TESTNET_KEY", "").strip()
     if not addr or not key:
         raise RuntimeError("HL_TESTNET_ADDRESS and HL_TESTNET_KEY are not set in this process")
-    ex = exchange if exchange is not None else tc.make_exchange(addr, key)
+    how = ""
+    if exchange is not None:
+        ex = exchange
+    elif reuse_exchange:
+        ex, how = shared_exchange(addr, key)
+    else:
+        ex = tc.make_exchange(addr, key)
     try:
         tc.require_testnet(ex)
     except RuntimeError as e:
         raise Refused(str(e)) from e
-    del key
     handover(state, runner_name, now)                              # only after a runner switch; check_owned below verifies what it took over
     real = HyperliquidTestnetVenue(exchange=ex, post=post)            # checks the URL again, reads the account mode (plain or unified), loads markets
     listed = testnet_markets(post)
+    if how:                                                        # a kept object must be what a new one would be: every market the testnet
+        unloaded, known, mode = _unloaded(ex, listed), _EX.get("unloaded"), getattr(real, "mode", None)      # lists now, and the account's mode
+        why = ""
+        if how == "reused" and known is not None and unloaded - known:
+            why = ",".join(sorted(unloaded - known))[:80] + " newly listed"
+        elif how == "reused" and "mode" in _EX and _EX["mode"] != mode:
+            why = f"the account's mode is now {mode}"                # ccxt keeps what it read of the mode in the object's options
+        if why:
+            drop_exchange()
+            ex, _ = shared_exchange(addr, key)
+            how = f"rebuilt: {why}"
+            try:
+                tc.require_testnet(ex)
+            except RuntimeError as e:
+                raise Refused(str(e)) from e
+            real = HyperliquidTestnetVenue(exchange=ex, post=post)
+            unloaded = _unloaded(ex, listed)
+        _EX.update(unloaded=unloaded, mode=mode)
+    del key
     shadow = se.FundedPaperVenue(state / "shadow", mids_fn or se.all_mids, rates_fn or se.hourly_rates, now, equity=0.0)
     venue = StackTestnetVenue(real, shadow, listed, state, state.parent / FILLS, runner_name, addr, post, gear=gear())
     venue.iso_only = testnet_isolated(post)                        # at every gear: the venue opens these at their top leverage
+    venue.exchange_how = how
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
     check_owned(venue, spot, state)
     perp_eq, held = venue.real_account()
@@ -876,8 +1206,9 @@ def _status(state: Path, d: dict) -> dict:
 
 def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool = False, now: Optional[pd.Timestamp] = None,
                 env: Mapping[str, str] = os.environ, post: Callable = requests.post, exchange=None,
-                mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None) -> dict:
-    """The runner's testnet copy for this hour. On any refusal or failure to start it sends nothing, says so loudly, and the paper book stands."""
+                mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None, reuse_exchange: bool = False) -> dict:
+    """The runner's testnet copy for this hour. On any refusal or failure to start it sends nothing, says so loudly, and the paper book stands.
+    reuse_exchange: only the loop sets it (B4). A pass that does not start drops the kept object, so the next pass builds a new one."""
     state = Path(kw.get("state") or "state/hl_core_exec/stack") / SUB
     state.mkdir(parents=True, exist_ok=True)
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
@@ -886,12 +1217,16 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         kw = {**kw, "concentrate_equity": se.ACCOUNT}
     t0 = time.monotonic()
     try:
-        venue, spot = open_venue(runner_name, state, now, env, post, exchange, mids_fn, rates_fn)
+        venue, spot = open_venue(runner_name, state, now, env, post, exchange, mids_fn, rates_fn, reuse_exchange)
     except Refused as e:
+        if reuse_exchange:
+            drop_exchange()
         if not (state / REFUSED).exists():
             (state / REFUSED).write_text(f"{now.isoformat()} {e}\n", encoding="utf-8")
         return _status(state, {"ran": now.isoformat(), "status": "refused", "reason": f"TESTNET REFUSED, paper only: {e}. Delete {state / REFUSED} once understood"})
     except Exception as e:                                         # ccxt, requests and a missing key raise many types
+        if reuse_exchange:
+            drop_exchange()
         return _status(state, {"ran": now.isoformat(), "status": "fallback_paper", "reason": f"TESTNET NOT STARTED, paper only: {type(e).__name__}: {str(e)[:300]}"})
     back: List[str] = []
     if not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists():
@@ -908,6 +1243,21 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     rec = run_fn(**{**kw, "state": state}, now=now, limits_only=limits_only, built=(venue, spot))
     st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow", "gear": venue.gear,
           "timing": {"open_s": round(t1 - t0, 1), "run_s": round(time.monotonic() - t1, 1), "orders": len(rec.get("orders") or [])}}     # where a pass's time goes
+    first, last, seen = getattr(venue, "first_order_at", None), getattr(venue, "last_order_at", None), int(getattr(venue, "orders_seen", 0) or 0)
+    # first_order_s: from the start of the pass to its first order reaching the venue (about 55 s on 2026-11-17, whatever the order count).
+    # per_order_s: from there to the last order's answer, over the orders the venue was given (2.1 s between orders on 2026-11-17).
+    st["timing"].update(first_order_s=None if first is None else round(first - t0, 1),
+                        per_order_s=round((last - first) / seen, 2) if first is not None and last is not None and seen else None)
+    if getattr(venue, "exchange_how", ""):
+        st["timing"]["exchange"] = venue.exchange_how
+        if any(x in str(f.get("error") or "").lower() for f in rec.get("fills") or [] if isinstance(f, dict) for x in STALE_MARKET_ERRORS):
+            drop_exchange()                                        # a market changed under the kept object: the next pass loads them all again
+            st["timing"]["exchange"] += ", dropped: an order was refused on its tick or size step"
+    log = list(getattr(venue, "batch_log", None) or [])
+    if log:                                                        # B5: what the pass's batches did, and whether any order fell back or is unknown
+        st["batch"] = {"actions": len(log), "orders": sum(b["orders"] for b in log), "s": round(sum(b["s"] for b in log), 2),
+                       "one_by_one": sum(b["one_by_one"] for b in log), "unconfirmed": sum(b["unconfirmed"] for b in log),
+                       **({"notes": sorted({n for b in log for n in b.get("notes", [])})[:3]} if any(b.get("notes") for b in log) else {})}
     if back:
         st["returned"] = back
     if not limits_only:                                            # markets part-filled again count one more hour; the rest are done
@@ -915,6 +1265,11 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         hx._save(state / PARTIAL, left)
         if left:
             st["part_filled"] = left
+    t2 = time.monotonic()
+    stops = exch_stops(venue, state, now)                          # None, and nothing read or sent, without the owner's EXCH_STOPS file
+    if stops is not None:
+        st["exch_stops"] = stops
+        st["timing"]["stops_s"] = round(time.monotonic() - t2, 1)
     try:
         save_owned(venue, spot, state)
         _, pos = venue.account()
@@ -930,10 +1285,11 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     return {**rec, "testnet": st}
 
 
-def one_pass(env: Mapping[str, str] = os.environ, post: Callable = requests.post) -> dict:
+def one_pass(env: Mapping[str, str] = os.environ, post: Callable = requests.post, reuse_exchange: bool = False) -> dict:
     """The testnet copy of the runner APEX_STACK_TESTNET names, for this hour: its schedule, its fade and its limits, as in hourly().
     post: how the venue's public reads are sent. The loop passes http_keepalive.post (one kept-alive connection: 126 ms a read from this
-    PC against 222 ms on a new connection each time, measured 2026-11-17). Orders go through ccxt either way."""
+    PC against 222 ms on a new connection each time, measured 2026-11-17). Orders go through ccxt either way.
+    reuse_exchange: the loop's passes share one exchange object (shared_exchange), built once instead of each hour."""
     from . import stack_exec as se
     name = runner(env)
     if name is None:
@@ -943,7 +1299,7 @@ def one_pass(env: Mapping[str, str] = os.environ, post: Callable = requests.post
         if FORCE_FILE.exists():                                    # the owner's one-off: trade this pass to the targets, then the flag is gone
             FORCE_FILE.unlink()
             kw["force"] = True
-        return run_testnet(name, kw, se.run, env=env, post=post)
+        return run_testnet(name, kw, se.run, env=env, post=post, reuse_exchange=reuse_exchange)
 
 
 LOOP_MINUTE = 20             # after fund_tick's paper pass has begun, so the hour's targets are fresh
@@ -964,10 +1320,11 @@ def main(argv=None) -> int:
     runtime_release.record("testnet",[sys.modules[__name__], hx, stack_exec, execution, risk, order_gate, tc])
     while True:
         try:
-            r = one_pass(post=http_keepalive.post)
+            r = one_pass(post=http_keepalive.post, reuse_exchange=loop)
             print(pd.Timestamp.now(tz="UTC").isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "testnet")}, default=str), flush=True)
         except Exception as e:                                     # one bad hour must not end the loop; hl_status reports a stale copy
             print(pd.Timestamp.now(tz="UTC").isoformat(), f"pass failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
+            drop_exchange()                                        # whatever broke the pass, the next one starts from a new exchange object
             if not loop:
                 return 1
         if not loop:

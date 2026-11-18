@@ -1,0 +1,300 @@
+"""The server deployment (deploy/, SPEC lane L7): what starts with no profile, where the mainnet key may come from, and the start guard
+that keeps an ARMED file copied from another machine from starting a second loop. No network, no real key: keys here are random bytes."""
+import importlib.util
+import json
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import yaml
+
+COMPOSE = Path("deploy/compose.yml")
+TODAY = {"owner", "recorder", "tick", "watch", "outcome-trades", "outcome-books"}        # the one-shot owner step and the five services
+PROFILED = {"mainnet": "python -m deploy.mainnet_start", "app": "python -m apex.app", "twin": "python -m apex.live.twin_exec --paper --loop",
+            "fullrate": "python -m apex.fullrate --loop"}
+SHARED = ["../data:/app/data", "../state:/app/state", "../logs:/app/logs"]
+NOW = pd.Timestamp("2026-11-17T12:00:00+00:00")
+
+
+def services() -> dict:
+    return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
+
+
+@pytest.fixture
+def guard(monkeypatch, tmp_path):
+    """deploy/mainnet_start.py loaded from its file, with state/ in an empty folder."""
+    spec = importlib.util.spec_from_file_location("apex_deploy_mainnet_start", Path("deploy/mainnet_start.py").resolve())
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.chdir(tmp_path)
+    return mod
+
+
+def wallet():
+    """(private key, its address): random, made for one test and never stored."""
+    from eth_account import Account
+    key = "0x" + secrets.token_hex(32)
+    return key, str(Account.from_key(key).address)
+
+
+def configure(guard, account: str, agent: str) -> dict:
+    return guard.mn.set_config({"address": account, "agent_address": agent})
+
+
+def write_armed(guard, at: pd.Timestamp) -> dict:
+    rec = {"at": at.isoformat(), "by": "owner (app)", "cap_usd": 5000.0, "runner": "stack_combo"}
+    guard.mn.ARMED.parent.mkdir(parents=True, exist_ok=True)
+    guard.mn.ARMED.write_text(json.dumps(rec), encoding="utf-8")
+    return rec
+
+
+# ------------------------------------------------------------------------------------------------ compose
+def test_no_profile_starts_exactly_todays_services_and_every_new_one_is_behind_its_own_profile():
+    s = services()
+    assert {n for n, c in s.items() if not c.get("profiles")} == TODAY
+    assert set(s) == TODAY | set(PROFILED)
+    for name, command in PROFILED.items():
+        c = s[name]
+        assert c["profiles"] == [name] and c["command"] == command
+        assert c["restart"] == "always" and c["init"] is True                      # the same restart policy as the five
+        assert c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
+    assert not any("mainnet" in str(c.get("command")) for n, c in s.items() if n != "mainnet")
+
+
+def test_the_mainnet_key_comes_only_from_an_env_file_outside_the_repo():
+    s = services()
+    assert s["mainnet"]["env_file"] == [{"path": "${APEX_MAINNET_ENV_FILE:-/etc/apex/mainnet.env}", "required": True}]
+    assert [n for n, c in s.items() if "env_file" in c] == ["mainnet"]
+    for name, c in s.items():                                                      # never through `environment:`, which reads deploy/.env and the shell
+        assert not any(str(k).startswith("HL_MAINNET") for k in c.get("environment", {})), name
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert "HL_MAINNET_AGENT_KEY" not in text and "HL_MAINNET_ADDRESS" not in text
+    for name in PROFILED:                                                          # and the testnet key stays with tick and watch
+        assert not any(str(k).startswith("HL_TESTNET") for k in s[name].get("environment", {})), name
+
+
+def test_mainnet_starts_through_the_guard_and_shares_the_same_state():
+    c = services()["mainnet"]
+    assert c["volumes"] == SHARED + ["./mainnet_start.py:/app/deploy/mainnet_start.py:ro"]
+    assert all("mainnet.env" not in v and "/etc/apex" not in v for v in c["volumes"])     # the env file is read by compose, never mounted
+    assert "APEX_HOST_ID" in c["environment"] and "APEX_ALERT_URL" in c["environment"]
+
+
+def test_no_service_publishes_a_port_and_the_app_stays_on_loopback():
+    s = services()
+    assert not any("ports" in c or "expose" in c for c in s.values())
+    assert s["app"]["network_mode"] == "host"                                      # the app binds 127.0.0.1 itself (apex/app/server.py)
+    assert [n for n, c in s.items() if "network_mode" in c] == ["app"]
+    assert "HL_" not in json.dumps(s["app"])
+
+
+def test_nothing_in_deploy_looks_like_a_key():
+    for name in ("Dockerfile", "compose.yml", "README.md", "requirements.txt", "mainnet_start.py"):      # the committed files only: the owner's deploy/.env is never read
+        assert not re.search(r"(?<![0-9a-fA-F])(0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])", (Path("deploy") / name).read_text(encoding="utf-8")), name
+
+
+def compose(*args: str, env: dict = None) -> subprocess.CompletedProcess:
+    import os
+    return subprocess.run(["docker", "compose", "-f", str(COMPOSE), *args], capture_output=True, text=True, timeout=120, env={**os.environ, **(env or {})})
+
+
+@pytest.fixture
+def docker_compose():
+    if not shutil.which("docker") or subprocess.run(["docker", "compose", "version"], capture_output=True, timeout=60).returncode != 0:
+        pytest.skip("docker compose is not installed here")
+
+
+def test_docker_compose_accepts_the_file_and_resolves_the_same_default_services(docker_compose):
+    r = compose("config", "--services")
+    assert r.returncode == 0, r.stderr
+    assert set(r.stdout.split()) == TODAY
+    for name in ("app", "twin", "fullrate"):
+        r = compose("--profile", name, "config", "--services")
+        assert r.returncode == 0 and set(r.stdout.split()) == TODAY | {name}, r.stderr
+
+
+def test_docker_compose_refuses_the_mainnet_profile_without_the_servers_env_file(docker_compose, tmp_path):
+    missing = compose("--profile", "mainnet", "config", "--quiet", env={"APEX_MAINNET_ENV_FILE": str(tmp_path / "absent.env")})
+    assert missing.returncode != 0 and "absent.env" in missing.stderr
+    f = tmp_path / "mainnet.env"
+    f.write_text("HL_MAINNET_ADDRESS=0xYOUR_ACCOUNT_ADDRESS\nHL_MAINNET_AGENT_KEY=0xYOUR_SERVER_API_WALLET_PRIVATE_KEY\n", encoding="utf-8")
+    there = compose("--profile", "mainnet", "config", "--services", env={"APEX_MAINNET_ENV_FILE": str(f)})
+    assert there.returncode == 0 and set(there.stdout.split()) == TODAY | {"mainnet"}, there.stderr
+    assert compose("config", "--quiet", env={"APEX_MAINNET_ENV_FILE": str(tmp_path / "absent.env")}).returncode == 0    # no profile: the file is not needed
+
+
+# ------------------------------------------------------------------------------------------------ the start guard: the key
+def test_key_check_refuses_everything_but_the_api_wallet_the_app_names(guard):
+    key, agent = wallet()
+    own_key, account = wallet()
+    other_key, _ = wallet()
+    cfg = configure(guard, account, agent)
+    env = {"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}
+    assert guard.key_problem(env, cfg) is None
+    assert "env file does not hold" in guard.key_problem({}, cfg)
+    assert "env file does not hold" in guard.key_problem({"HL_MAINNET_ADDRESS": "0xYOUR_ACCOUNT_ADDRESS", "HL_MAINNET_AGENT_KEY": "0xYOUR_SERVER_API_WALLET_PRIVATE_KEY"}, cfg)
+    assert "not entered in the server's app" in guard.key_problem(env, guard.mn.DEFAULTS)
+    assert "is not the account" in guard.key_problem({**env, "HL_MAINNET_ADDRESS": agent}, cfg)
+    assert "not a private key" in guard.key_problem({**env, "HL_MAINNET_AGENT_KEY": "0x1234"}, cfg)
+    assert "ACCOUNT'S OWN key" in guard.key_problem({**env, "HL_MAINNET_AGENT_KEY": own_key}, cfg)
+    assert "belongs to" in guard.key_problem({**env, "HL_MAINNET_AGENT_KEY": other_key}, cfg)
+    for bad in ({**env, "HL_MAINNET_AGENT_KEY": own_key}, {**env, "HL_MAINNET_AGENT_KEY": other_key}, {**env, "HL_MAINNET_AGENT_KEY": "0x1234"}):
+        said = guard.key_problem(bad, cfg)
+        assert bad["HL_MAINNET_AGENT_KEY"] not in said and bad["HL_MAINNET_AGENT_KEY"][2:] not in said     # a reason never carries the key
+
+
+# ------------------------------------------------------------------------------------------------ the start guard: which machine armed
+def test_an_armed_file_is_accepted_only_when_it_was_made_on_this_server(guard):
+    assert "not armed" in guard.arm_problem(None, {}, "tokyo", NOW)[0]
+    fresh = {"at": (NOW - pd.Timedelta(seconds=20)).isoformat()}
+    why, pin = guard.arm_problem(fresh, {}, "tokyo", NOW)
+    assert why is None and pin == {"at": fresh["at"], "host": "tokyo", "seen": NOW.isoformat(timespec="seconds")}
+    # the same ARMED a week later, after a reboot: the pin matches, nothing new is written
+    assert guard.arm_problem(fresh, pin, "tokyo", NOW + pd.Timedelta(days=7)) == (None, None)
+    # an ARMED that came with the PC's state: made yesterday, no pin here
+    copied = {"at": (NOW - pd.Timedelta(hours=20)).isoformat()}
+    why, pin2 = guard.arm_problem(copied, {}, "tokyo", NOW)
+    assert "was not made on this server" in why and pin2 is None
+    # a pin for an earlier arming does not carry over to a different ARMED record
+    why, pin3 = guard.arm_problem(copied, pin, "tokyo", NOW)
+    assert "was not made on this server" in why and pin3 is None
+    # this server's state restored on a machine with another name: refused until the owner says it replaces the first
+    why, pin4 = guard.arm_problem(fresh, pin, "osaka", NOW + pd.Timedelta(days=7))
+    assert "accepted on host 'tokyo'" in why and "APEX_HOST_ID=tokyo" in why and pin4 is None
+    # an ARMED that names the machine it was made on (mainnet.arm since 2026-11-17): another machine's is refused however fresh, its own is pinned
+    why, pin5 = guard.arm_problem({**fresh, "host": "owners-pc"}, {}, "tokyo", NOW)
+    assert "made on 'owners-pc'" in why and pin5 is None
+    assert guard.arm_problem({**fresh, "host": "owners-pc"}, pin, "tokyo", NOW)[0] == why          # a pin does not outrank what the record itself says
+    why, pin6 = guard.arm_problem({**fresh, "host": "tokyo"}, {}, "tokyo", NOW)
+    assert why is None and pin6["host"] == "tokyo"
+
+
+@pytest.mark.parametrize("at", ["", "not a time", None, (NOW + pd.Timedelta(minutes=5)).isoformat(), (NOW - pd.Timedelta(seconds=601)).isoformat()])
+def test_an_unreadable_future_or_stale_arming_time_is_never_pinned(guard, at):
+    why, pin = guard.arm_problem({"at": at}, {}, "tokyo", NOW)
+    assert why and pin is None
+
+
+def test_an_arming_time_without_a_zone_is_read_as_utc(guard):
+    why, pin = guard.arm_problem({"at": "2026-11-17T11:59:30"}, {}, "tokyo", NOW)
+    assert why is None and pin["host"] == "tokyo"
+
+
+def test_rearming_after_a_disarm_is_pinned_again(guard):
+    key, agent = wallet()
+    _, account = wallet()
+    configure(guard, account, agent)
+    env = {"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}
+    write_armed(guard, NOW - pd.Timedelta(seconds=5))
+    assert guard.step(env, "tokyo", NOW) is None
+    first = json.loads(guard.PIN.read_text())
+    assert guard.mn.disarm("owner (app)")
+    assert "not armed" in guard.step(env, "tokyo", NOW + pd.Timedelta(hours=1))
+    second_at = NOW + pd.Timedelta(hours=2)
+    write_armed(guard, second_at)
+    assert guard.step(env, "tokyo", second_at + pd.Timedelta(seconds=10)) is None
+    assert json.loads(guard.PIN.read_text())["at"] == second_at.isoformat() != first["at"]
+
+
+def test_step_records_the_key_check_without_the_key_and_withdraws_it_when_the_check_fails(guard):
+    key, agent = wallet()
+    wrong, _ = wallet()
+    _, account = wallet()
+    configure(guard, account, agent)
+    env = {"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}
+    assert "not armed" in guard.step(env, "tokyo", NOW)                             # the key is right, nothing is armed
+    mark = json.loads(guard.KEY_OK.read_text())
+    assert mark["ok"] is True and mark["host"] == "tokyo" and mark["agent_address"] == agent.lower()
+    before = guard.KEY_OK.read_text()
+    assert "not armed" in guard.step(env, "tokyo", NOW + pd.Timedelta(minutes=5)) and guard.KEY_OK.read_text() == before   # not rewritten every look
+    write_armed(guard, NOW)
+    assert "belongs to" in guard.step({**env, "HL_MAINNET_AGENT_KEY": wrong}, "tokyo", NOW)
+    assert not guard.KEY_OK.exists() and not guard.PIN.exists()                     # a wrong key: no mark, and the fresh ARMED is not pinned
+    for p in guard.mn.STATE.rglob("*"):
+        if p.is_file():
+            assert key[2:] not in p.read_text() and wrong[2:] not in p.read_text()
+
+
+def test_restart_of_an_armed_server_starts_at_once_and_a_copied_armed_never_does(guard):
+    key, agent = wallet()
+    _, account = wallet()
+    configure(guard, account, agent)
+    env = {"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}
+    write_armed(guard, NOW - pd.Timedelta(seconds=30))
+    assert guard.step(env, "tokyo", NOW) is None
+    pinned = guard.PIN.read_text()
+    for later in (pd.Timedelta(minutes=30), pd.Timedelta(days=30)):                 # every later start, however old the arming
+        assert guard.step(env, "tokyo", NOW + later) is None
+    assert guard.PIN.read_text() == pinned
+    guard.PIN.unlink()                                                              # the same file arriving on a server that never saw it made
+    assert "was not made on this server" in guard.step(env, "tokyo", NOW + pd.Timedelta(days=1))
+    assert not guard.PIN.exists()
+
+
+def test_main_waits_quietly_then_becomes_the_loop_and_never_prints_the_key(guard, monkeypatch, capsys):
+    key, agent = wallet()
+    _, account = wallet()
+    configure(guard, account, agent)
+    monkeypatch.setenv("HL_MAINNET_ADDRESS", account)
+    monkeypatch.setenv("HL_MAINNET_AGENT_KEY", key)
+    monkeypatch.setenv("APEX_HOST_ID", "tokyo")
+    sleeps, started = [], []
+
+    def sleep(s):                                                                   # the owner arms in the app during the third wait
+        sleeps.append(s)
+        if len(sleeps) == 3:
+            write_armed(guard, pd.Timestamp.now(tz="UTC"))
+    monkeypatch.setattr(guard.time, "sleep", sleep)
+    monkeypatch.setattr(guard.os, "execv", lambda exe, argv: started.append((exe, argv)))
+    assert guard.main([]) == 0
+    assert started == [(sys.executable, [sys.executable, "-m", "apex.live.mainnet", "--loop"])]
+    assert sleeps == [guard.POLL_S] * 3
+    out = capsys.readouterr().out
+    assert out.count("waiting") == 1 and "not armed" in out and "armed on tokyo" in out   # one line for three waits
+    assert key not in out and key[2:] not in out
+    assert json.loads(guard.PIN.read_text())["host"] == "tokyo"
+
+
+def test_main_never_starts_the_loop_on_an_armed_file_from_another_machine(guard, monkeypatch, capsys):
+    key, agent = wallet()
+    _, account = wallet()
+    configure(guard, account, agent)
+    monkeypatch.setenv("HL_MAINNET_ADDRESS", account)
+    monkeypatch.setenv("HL_MAINNET_AGENT_KEY", key)
+    monkeypatch.delenv("APEX_HOST_ID", raising=False)
+    write_armed(guard, pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=3))
+    started = []
+
+    class Stop(Exception):
+        pass
+
+    def sleep(s, n=[0]):
+        n[0] += 1
+        if n[0] >= 5:
+            raise Stop
+    monkeypatch.setattr(guard.time, "sleep", sleep)
+    monkeypatch.setattr(guard.os, "execv", lambda exe, argv: started.append(argv))
+    with pytest.raises(Stop):
+        guard.main([])
+    assert started == [] and not guard.PIN.exists()
+    assert "was not made on this server" in capsys.readouterr().out
+
+
+def test_the_key_check_shows_nothing_of_an_address_line_that_is_not_an_address(guard):
+    """Security review, 2026-11-18: with the two lines of the env file swapped, HL_MAINNET_ADDRESS holds the private key, and the
+    message that it "is not the account entered" printed its first six and last four characters to the container's log."""
+    key, agent = wallet()
+    _, account = wallet()
+    cfg = configure(guard, account, agent)
+    why = guard.key_problem({"HL_MAINNET_ADDRESS": key, "HL_MAINNET_AGENT_KEY": account}, cfg)      # swapped
+    bare = key[2:] if key.startswith("0x") else key
+    assert "not an address" in why and "swapped" in why
+    assert not any(bare[i:i + 4].lower() in why.lower() for i in range(0, len(bare) - 3))         # no four characters of the key, anywhere in it
+    for junk in ("0x123", account + "00", account[2:], "not-an-address", account.replace("0x", "0X")):
+        assert "not an address" in guard.key_problem({"HL_MAINNET_ADDRESS": junk, "HL_MAINNET_AGENT_KEY": key}, cfg)
+    assert guard.key_problem({"HL_MAINNET_ADDRESS": account, "HL_MAINNET_AGENT_KEY": key}, cfg) is None   # the right way round, as before

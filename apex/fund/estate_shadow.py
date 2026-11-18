@@ -5,6 +5,10 @@ something worth a forward record without yet passing. Each run re-simulates from
 missed hour loses nothing. A rule's record only counts trades entered from its START and already closed. Each rule's daily net is then appended
 to state/fund/estate/<rule>_daily.parquet once that day is final (its bars complete on every live coin, its funding in, no trade entered on it
 still open), and a stored day is never rewritten: the verdict is scored from those rows, so a revised bar cannot change a past day.
+A trade rule that has held a position since its start therefore stores nothing (2026-11-17: superatr_breadth, six open trades, no stored day
+after eight). For those rules each run also writes a provisional mark to state/fund/estate_marks/<rule>.json (`provisional`): the same daily
+net with the open trades closed at the last bar. It is never appended to a record and no verdict reads it; its one use is the allocator's
+drawdown cut for a sleeve with no stored day (apex/live/dynamic.py).
 
 Rules, each registered with its verdict before its first forward bar:
   superatr_stop_1h  cluster 214. The owner's SuperATR 7-Step on 1-hour bars with a 2 ATR stop and no stacking, on Hyperliquid's PAXG perp.
@@ -120,8 +124,30 @@ def keep(name: str, fresh: pd.Series, final: pd.Timestamp, store: Optional[Path]
     return kept
 
 
+MARKS = Path("state/fund/estate_marks")   # its own folder: everything that lists estate/*_daily.parquet (the app, the allocator) cannot pick one up
+
+
+def provisional(name: str, fresh: Callable[[], pd.Series], marks: Optional[Path], now: pd.Timestamp, open_trades: int, r: dict) -> None:
+    """The rule's provisional mark: its daily net as it would stand if every open trade closed at the last bar's close, costs charged, each
+    trade booked on its entry day as the record books it. Written whole on every run to <marks>/<name>.json and nowhere else. `keep` has
+    already run and never sees it, so it cannot reach a stored day, a total or a verdict. Its one reader is the allocator's drawdown cut for
+    a sleeve with no stored day (dynamic.mark). With marks None (a direct call) nothing is written. A fault here is noted on the rule's row
+    and costs only the mark: the reader then finds an old one and ignores it."""
+    if marks is None:
+        return
+    try:
+        s = fresh().astype(float)
+        Path(marks).mkdir(parents=True, exist_ok=True)
+        tmp = Path(marks) / f"{name}.tmp"
+        tmp.write_text(json.dumps({"ran": now.isoformat(timespec="seconds"), "rule": name, "open": int(open_trades), "total": round(float(s.sum()), 6),
+                                   "days": {str(d.date()): round(float(v), 8) for d, v in s.items()}}), encoding="utf-8")
+        tmp.replace(Path(marks) / f"{name}.json")
+    except Exception as e:                                    # the mark is extra: the stored record and the summary must not depend on it
+        r["mark_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+
+
 def score_breadth(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timestamp, weeks_needed: int = 26, cost_bp: float = 9.0,
-                  rng: Optional[np.random.Generator] = None, store: Optional[Path] = None, hold: Optional[str] = None) -> dict:
+                  rng: Optional[np.random.Generator] = None, store: Optional[Path] = None, hold: Optional[str] = None, marks: Optional[Path] = None) -> dict:
     n = len(hrs)
     real = {c: g.simulate_superatr(b, prm=g.SUPERATR_STOP) for c, b in hrs.items()}
     closed = sum(int(((t["time"] >= start) & ~t["open"]).sum()) for t in real.values())
@@ -133,6 +159,8 @@ def score_breadth(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Tim
     book = sum(g.daily(t[~t["open"]], cost_bp, start, now) for t in real.values()) / n
     final = final_from(now, [b.index[-1] + HOUR for b in hrs.values() if len(b)], [t.loc[t["open"], "time"].min() for t in real.values()])
     book = keep("superatr_breadth", book, final, store, out, hold)
+    if not hold:                                              # with a coin not read the basket is short a member: no mark from it either
+        provisional("superatr_breadth", lambda: sum(g.daily(t, cost_bp, start, now) for t in real.values()) / n, marks, now, out["open"], out)
     out.update(total_net=round(float(book.sum()), 5), sharpe=round(g.sharpe(book), 2))
     if weeks >= weeks_needed:
         rng = rng or np.random.default_rng(219)
@@ -183,7 +211,7 @@ MARKET_OF = {"PAXG": "gold"}           # what each stored bar series is; a rule 
 
 
 def score(name: str, b5: pd.DataFrame, now: pd.Timestamp, rng: Optional[np.random.Generator] = None, market: str = "gold",
-          store: Optional[Path] = None, hold: Optional[str] = None) -> dict:
+          store: Optional[Path] = None, hold: Optional[str] = None, marks: Optional[Path] = None) -> dict:
     rule = RULES[name]
     if rule.get("market") and rule["market"] != market:
         raise ValueError(f"{name} is designed for {rule['market']}, not {market}: the estate scores a rule only on its own market")
@@ -201,6 +229,8 @@ def score(name: str, b5: pd.DataFrame, now: pd.Timestamp, rng: Optional[np.rando
     if store is not None:
         daily = keep(name, daily, final_from(now, [b5.index[-1] + FIVE] if len(b5) else [], [tr.loc[tr["open"], "time"].min()]), store, out, hold)
         out["total_net"] = round(float(daily.sum()), 5)
+    if not hold:
+        provisional(name, lambda: g.daily(tr, COST_BP, start, now), marks, now, out["open"], out)
     out["sharpe"] = round(g.sharpe(daily), 2)
     if weeks >= rule["weeks"]:
         rng = rng or np.random.default_rng(rule["cluster"])
@@ -230,13 +260,24 @@ LAB = {"bayesian_trend": ("4h", "bracket", "trend"), "scalp_slayer": ("4h", "tra
        "scalper_dd": ("1h", "hold", "none"), "robot_momentum": ("4h", "trail", "calm")}
 
 
+def _with_open(t: pd.DataFrame, d: pd.DataFrame, start: pd.Timestamp) -> pd.DataFrame:
+    """A lab coin's trades from the rule's start, with the position still open added as a trade closed at the last bar's close. Only for
+    the provisional mark: strat_lab.simulate lists closed trades and names the open one by its side and entry bar (attrs pos, since)."""
+    done = t[t["time"] >= start]
+    pos, since = int(t.attrs.get("pos") or 0), t.attrs.get("since")
+    if not pos or since is None or since < start:
+        return done
+    row = pd.DataFrame([(since, pos, pos * (float(d["close"].iloc[-1]) / float(d["open"].loc[since]) - 1))], columns=["time", "side", "gross"])
+    return pd.concat([done, row], ignore_index=True) if len(done) else row
+
+
 def score_lab(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timestamp = BREADTH_START, weeks_needed: int = 26,
-              rng: Optional[np.random.Generator] = None, store: Optional[Path] = None, hold: Optional[str] = None) -> Dict[str, dict]:
+              rng: Optional[np.random.Generator] = None, store: Optional[Path] = None, hold: Optional[str] = None, marks: Optional[Path] = None) -> Dict[str, dict]:
     from .. import strat_lab as L
     out, series, finals = {}, {}, []
     weeks = max(0.0, (now - start) / pd.Timedelta(weeks=1))
     for fam, (tf, ex, flt) in LAB.items():
-        trades, ends = {}, []
+        trades, ends, frames = {}, [], {}
         for coin, raw in hrs.items():
             raw = complete_4h(raw) if tf == "4h" else raw          # a hold exit at a half-built bar's close would book a price that never closed
             if not len(raw):
@@ -245,6 +286,7 @@ def score_lab(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timesta
             d = L.clock(raw.assign(volume=raw.get("volume", 1.0)), tf)
             side = L.filtered(L.FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), d, flt)
             trades[coin] = L.simulate(d, side, ex, L.HOLD[tf])
+            frames[coin] = d
         closed = sum(int((t["time"] >= start).sum()) for t in trades.values())
         r = {"cluster": 225, "start": str(start.date()), "weeks": round(weeks, 1), "coins": len(hrs), "closed": closed, "verdict": "COLLECTING",
              "design": f"{tf} {ex} {flt}"}
@@ -254,6 +296,9 @@ def score_lab(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timesta
             finals.append(final)
             series[fam] = b
             b = keep(f"lab_{fam}", b, final, store, r, hold)
+            if not hold:
+                held = sum(1 for t in trades.values() if t.attrs.get("pos") and t.attrs.get("since") is not None and t.attrs["since"] >= start)
+                provisional(f"lab_{fam}", lambda: L.basket({c: _with_open(t, frames[c], start) for c, t in trades.items()}, start, now), marks, now, held, r)
             r.update(total_net=round(float(b.sum()), 5), sharpe=round(L.sharpe(b), 2))
             if weeks >= weeks_needed:
                 ctrl = [L._control((fam, tf, ex, flt, str(HOURS_DIR), 225000 + k, str(start))) for k in range(100)]
@@ -273,9 +318,10 @@ def score_lab(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timesta
 
 
 def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable = _post, bars_path: Path = BARS, hours_root: Path = HOURS_DIR,
-        daily: Optional[Path] = None) -> dict:
+        daily: Optional[Path] = None, marks: Optional[Path] = None) -> dict:
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     daily = Path(daily) if daily is not None else Path(state).parent / "estate"      # DAILY, beside state/fund/estate_shadow
+    marks = Path(marks) if marks is not None else Path(state).parent / "estate_marks"      # MARKS, beside it and never inside it
     b5 = refresh(now, bars_path, post)
     out = {"ran": now.isoformat(timespec="seconds"), "bars": int(len(b5)), "last_bar": str(b5.index[-1]) if len(b5) else None, "rules": {}}
     gap = b5.index.to_series().diff().max() if len(b5) > 1 else pd.Timedelta(0)
@@ -285,7 +331,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
         try:
             coin = RULES[name].get("venue_coin", COIN)
             market_check(name, [coin])
-            out["rules"][name] = score(name, b5, now, market=MARKET_OF[coin], store=daily)
+            out["rules"][name] = score(name, b5, now, market=MARKET_OF[coin], store=daily, marks=marks)
         except Exception as e:                                # one rule's fault must not stop the others' records
             out["rules"][name] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     try:
@@ -297,7 +343,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
                 missing.append(f"{c}: {type(e).__name__}")
         gone = [m for m in missing if m.split(":")[0] in BREADTH]
         market_check("superatr_breadth", [c for c in BREADTH if c in hrs])
-        out["rules"]["superatr_breadth"] = {**score_breadth({c: hrs[c] for c in BREADTH if c in hrs}, now, BREADTH_START, store=daily,
+        out["rules"]["superatr_breadth"] = {**score_breadth({c: hrs[c] for c in BREADTH if c in hrs}, now, BREADTH_START, store=daily, marks=marks,
                                                             hold=f"coins not read this hour: {','.join(gone)}" if gone else None),
                                             **({"missing": missing} if missing else {})}
     except Exception as e:
@@ -325,7 +371,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable 
     try:
         for name in [f"lab_{f}" for f in LAB] + ["lab_blend"]:
             market_check(name, hrs)
-        out["rules"].update(score_lab(hrs, now, store=daily, hold=hold))
+        out["rules"].update(score_lab(hrs, now, store=daily, hold=hold, marks=marks))
     except Exception as e:                                    # the lab books must not cost the others' records
         out["rules"]["lab_blend"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     state.mkdir(parents=True, exist_ok=True)

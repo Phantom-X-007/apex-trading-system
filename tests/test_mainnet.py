@@ -367,3 +367,439 @@ def test_the_mainnet_pass_carries_the_owners_hard_limits():
     assert lim.max_gross <= 2.0 and lim.max_coin <= 0.25 and lim.max_turnover <= 4.0
     assert kw["hedge"] is False and M.HARD_CAP_USD == 5_000.0 and M.MARGIN_MAX <= 0.80
     assert M.ALLOWED_ACTIONS == ("order", "cancelByCloid")
+
+
+# ------------------------------------------------------------------------------------------------ stops resting on the exchange (exch_stops)
+from apex.live import exch_stops as xs  # noqa: E402
+
+STOP_ID = xs.stop_cloid("BTC", -1, 0.01, 80000.0)
+
+
+def stop_action(**change):
+    o = {"a": 3, "b": False, "p": "72000", "s": "0.01", "r": True, "t": {"trigger": {"isMarket": True, "triggerPx": "80000", "tpsl": "sl"}}, "c": STOP_ID}
+    return {"type": "order", "grouping": "na", "orders": [{**o, **change}]}
+
+
+def test_the_signer_passes_a_trigger_order_only_as_this_loops_reduce_only_stop_and_only_with_the_switch_on():
+    """The shape is what ccxt 4.5.45 really builds (tests/test_exch_stops.py takes it from ccxt itself). Until 2026-11-17 any "order"
+    action passed the signer, a trigger order included."""
+    fake = FakeEx()
+    ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+    M._save(M.ARMED, {"at": "now"})
+    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
+    ex.privatePostExchange({"action": plain})                         # the loop's own order: as before
+    with pytest.raises(RuntimeError, match="refusing.*exch_stops is off"):
+        ex.privatePostExchange({"action": stop_action()})             # the default config: not even a well-formed stop is signed
+    assert len(fake.sent) == 1
+    M.set_config({"exch_stops": True})
+    ex.privatePostExchange({"action": stop_action()})
+    assert len(fake.sent) == 2
+    refused = [stop_action(r=False),                                                                       # could open or add
+               stop_action(t={"trigger": {"isMarket": True, "triggerPx": "120000", "tpsl": "tp"}}),         # a take-profit
+               stop_action(c="0x" + "1" * 32),                                                             # somebody else's id
+               stop_action(c=None),
+               stop_action(t={"trigger": {"isMarket": False, "triggerPx": "80000", "tpsl": "sl"}}),        # a stop-limit
+               {**stop_action(), "grouping": "normalTpsl"}, {**stop_action(), "grouping": "positionTpsl"},
+               {"type": "order", "grouping": "na", "orders": plain["orders"] + stop_action(r=False)["orders"]},   # one bad entry refuses the action
+               {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "1", "s": "1", "r": False}]}]   # no order type at all
+    for act in refused:
+        with pytest.raises(RuntimeError, match="refusing"):
+            ex.privatePostExchange({"action": act})
+    for kind in ("withdraw3", "usdClassTransfer", "usdSend", "approveAgent", "spotSend", "updateLeverage", "cancel", "modify", "batchModify", "twapOrder", "scheduleCancel", None):
+        with pytest.raises(RuntimeError, match="refusing"):
+            ex.privatePostExchange({"action": {"type": kind, "orders": stop_action()["orders"]}})
+    assert len(fake.sent) == 2
+    ex.privatePostExchange({"action": {"type": "order", "grouping": "na", "orders": plain["orders"] + stop_action()["orders"]}})
+    ex.privatePostExchange({"action": {"type": "cancelByCloid", "cancels": [{"asset": 3, "cloid": STOP_ID}]}})
+    assert len(fake.sent) == 4
+    M.disarm("test")
+    with pytest.raises(RuntimeError, match="not armed"):
+        ex.privatePostExchange({"action": stop_action()})
+    with pytest.raises(RuntimeError, match="not armed"):
+        ex.privatePostExchange({"action": {"type": "cancelByCloid", "cancels": [{"asset": 3, "cloid": STOP_ID}]}})
+    assert len(fake.sent) == 4
+
+
+class StopEx(FakeEx):
+    """FakeEx with the exchange's open-order list, for the stops that rest on it. Every call it gets is in events, in order."""
+
+    def __init__(self, events=None, **k):
+        super().__init__(**k)
+        self.open, self.events = [], events if events is not None else []
+
+    def fetch_open_orders(self, symbol=None, since=None, limit=None, params=None):
+        self.events.append("read")
+        return [{"clientOrderId": r["cloid"], "info": dict(r)} for r in self.open] if not (params or {}).get("dex") else []
+
+    def create_order(self, sym, type_, side, amount, price, params):
+        if "stopLossPrice" not in params:
+            self.events.append("order")
+            return super().create_order(sym, type_, side, amount, price, params)
+        assert params["reduceOnly"] is True and xs.is_stop_cloid(params["clientOrderId"])
+        self.events.append("stop")
+        self.open.append({"coin": sym.split("/")[0], "cloid": params["clientOrderId"], "side": "B" if side == "buy" else "A", "sz": str(amount), "triggerPx": str(price)})
+        return {"status": "waitingForTrigger"}
+
+    def cancel_orders(self, ids, symbol, params):
+        self.events.append("cancel")
+        self.open = [r for r in self.open if r["cloid"] not in params["clientOrderId"]]
+        return [{"status": "success"}]
+
+
+ENV = {"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"}
+
+
+def armed_pass(monkeypatch, positions, events=None, run=None):
+    """An armed pass on a real MainnetVenue over StopEx, the runner replaced by a stand-in that only says it ran."""
+    ready_cfg()
+    M._save(M.ARMED, {"at": "now"})
+    events = events if events is not None else []
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [], "account": {"mode": "default"}})
+    from apex.live import stack_exec as se
+    monkeypatch.setattr(se, "run", run or (lambda **k: events.append("run") or {"status": "watched"}))
+    said = []
+    monkeypatch.setattr(M, "_alert", said.append)
+    ex = StopEx(events)
+    post = fake_post(positions=positions, mids={"BTC": "100000", "ETH": "3000"})
+    return ex, post, events, said
+
+
+def test_with_the_default_config_a_pass_sends_and_reads_nothing_new(monkeypatch):
+    """exch_stops is off unless set: no open-order read, no stop, no cancel, no record, and the pass's result says so."""
+    assert M.config()["exch_stops"] is False and M.config()["exch_stop_pct"] == 0.20
+    ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01, "ETH": -1.0})
+    r = M.one_pass(env=ENV, post=post, exchange=ex)
+    assert r["status"] == "watched" and r["exch_stops"] == {"on": False} and "stops_s" not in r["timing"]
+    assert events == ["run"] and ex.sent == [] and ex.open == [] and said == []
+    assert not (M.STATE / xs.STATUS).exists()
+    M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
+    M.FLATTEN.write_text("x")                                           # nor before a flatten
+    M.one_pass(env=ENV, post=post, exchange=ex)
+    assert events == ["run", "run"] and not (M.STATE / xs.STATUS).exists()
+
+
+def test_switched_on_a_pass_leaves_one_stop_for_every_position_it_holds_afterwards(monkeypatch):
+    ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01, "ETH": -1.0})
+    M.set_config({"exch_stops": True})
+    r = M.one_pass(env=ENV, post=post, exchange=ex)
+    assert events[0] == "run" and events.count("stop") == 2 and "order" not in events            # after the pass, and no ordinary order from it
+    assert r["exch_stops"]["placed"] == ["BTC", "ETH"] and M.armed() and said == []
+    assert sorted((o["coin"], o["side"], float(o["sz"]), float(o["triggerPx"])) for o in ex.open) == [("BTC", "A", 0.01, 80000.0), ("ETH", "B", 1.0, 3600.0)]
+    n = len(events)
+    r = M.one_pass(env=ENV, post=post, exchange=ex, limits_only=True)   # the five-minute watch: reads, sends nothing
+    assert r["exch_stops"]["kept"] == ["BTC", "ETH"] and "stop" not in events[n:] and "cancel" not in events[n:]
+    gone = fake_post(positions={"ETH": -1.0}, mids={"BTC": "100000", "ETH": "3000"})
+    r = M.one_pass(env=ENV, post=gone, exchange=ex)                     # BTC was closed: its stop goes in the same pass
+    assert r["exch_stops"]["cancelled"] == ["BTC"] and [o["coin"] for o in ex.open] == ["ETH"]
+    M.HALT.write_text("x")                                              # HALT: nothing is sent, and what rests stays
+    n = len(events)
+    assert M.one_pass(env=ENV, post=post, exchange=ex)["status"] == "halted" and events[n:] == [] and len(ex.open) == 1
+    M.HALT.unlink()
+    M.set_config({"exch_stops": False})                                 # switched off again: the next pass takes them down, then nothing
+    r = M.one_pass(env=ENV, post=gone, exchange=ex)
+    assert r["exch_stops"]["cancelled"] == ["ETH"] and ex.open == []
+    n = len(events)
+    assert M.one_pass(env=ENV, post=gone, exchange=ex)["exch_stops"] == {"on": False} and events[n:] == ["run"]
+
+
+def test_a_flatten_cancels_the_stops_before_it_closes_anything(monkeypatch):
+    ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01})
+    M.set_config({"exch_stops": True})
+    M.one_pass(env=ENV, post=post, exchange=ex)
+    assert len(ex.open) == 1
+    M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
+    M.FLATTEN.write_text("x")
+    del events[:]
+    flat = fake_post(positions={}, mids={"BTC": "100000"})
+    M.one_pass(env=ENV, post=flat, exchange=ex)
+    assert events.index("cancel") < events.index("run") and ex.open == [] and "stop" not in events
+    M.FLATTEN.unlink()
+    M.one_pass(env=ENV, post=post, exchange=ex)                         # a limit that tripped holds the book flat the same way
+    M._save(M.BOOK / "risk.json", {"tripped": "drawdown 10.2%"})
+    del events[:]
+    M.one_pass(env=ENV, post=flat, exchange=ex)
+    assert events.index("cancel") < events.index("run") and ex.open == []
+
+
+def test_the_loop_cancels_its_stops_before_it_disarms_itself_and_says_what_may_be_left(monkeypatch):
+    ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01})
+    M.set_config({"exch_stops": True})
+    M.one_pass(env=ENV, post=post, exchange=ex)
+    assert len(ex.open) == 1
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}]})
+    armed_at_cancel = []
+    real = ex.cancel_orders
+    ex.cancel_orders = lambda *a, **k: armed_at_cancel.append(bool(M.armed())) or real(*a, **k)
+    r = M.one_pass(env=ENV, post=post, exchange=ex)
+    assert r["status"] == "disarmed" and M.armed() is None and ex.open == [] and armed_at_cancel == [True]
+    assert len(said) == 1 and "DISARMED" in said[0] and "stop order" not in said[0]              # none left: nothing more to say
+    # the cancel fails (the agent was revoked): the owner is told what rests
+    M._save(M.ARMED, {"at": "now"})
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [], "account": {"mode": "default"}})
+    M.one_pass(env=ENV, post=post, exchange=ex)
+    assert len(ex.open) == 1
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": [{"key": "agent_approved", "ok": False, "label": "API wallet approved on the account"}]})
+    ex.cancel_orders = lambda *a, **k: (_ for _ in ()).throw(ValueError("User or API Wallet does not exist"))
+    r = M.one_pass(env=ENV, post=post, exchange=ex)
+    assert r["status"] == "disarmed" and M.armed() is None and len(ex.open) == 1
+    assert "1 protective stop order" in said[-1] and "BTC" in said[-1] and "reduce-only" in said[-1]
+    # disarmed from outside the loop (the app): the key is only in the loop and the signer sends nothing unarmed, so the owner is told, once
+    n = len(said)
+    assert M.one_pass(env=ENV, post=post, exchange=ex)["status"] == "off"
+    assert M.one_pass(env=ENV, post=post, exchange=ex)["status"] == "off"
+    assert len(said) == n + 1 and "disarmed" in said[-1] and "1 protective stop order" in said[-1] and len(ex.open) == 1
+
+
+def test_a_stop_that_cannot_be_placed_never_fails_the_pass_and_the_owner_hears_once(monkeypatch):
+    ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01})
+    M.set_config({"exch_stops": True})
+    ex.fetch_open_orders = lambda *a, **k: (_ for _ in ()).throw(ConnectionError("no answer"))
+    r = M.one_pass(env=ENV, post=post, exchange=ex)
+    assert r["status"] == "watched" and "nothing sent" in r["exch_stops"]["error"] and ex.open == []
+    M.one_pass(env=ENV, post=post, exchange=ex)
+    assert len(said) == 1 and "protective stop" in said[0] and M.armed()
+    del ex.fetch_open_orders                                            # the exchange answers again
+    r = M.one_pass(env=ENV, post=post, exchange=ex)
+    assert r["exch_stops"]["placed"] == ["BTC"] and len(said) == 1
+    def no_account():
+        raise RuntimeError("unified account: spot USDC below the perp value")
+    monkeypatch.setattr(M.MainnetVenue, "real_account", lambda self: no_account())
+    r = M.one_pass(env=ENV, post=post, exchange=ex)                     # the positions cannot be read: nothing is guessed
+    assert r["status"] == "watched" and "unified account" in r["exch_stops"]["error"] and len(ex.open) == 1 and len(said) == 2
+
+
+def test_the_stop_switch_and_distance_are_settable_and_bounded():
+    c = M.set_config({"exch_stops": True, "exch_stop_pct": 0.25})
+    assert c["exch_stops"] is True and c["exch_stop_pct"] == 0.25 and M.config()["exch_stop_pct"] == 0.25
+    for bad in ({"exch_stop_pct": 0.03}, {"exch_stop_pct": 0.9}, {"exch_stop_pct": "x"}, {"exch_stops": "yes"}, {"exch_stops": 1}):
+        with pytest.raises(ValueError):
+            M.set_config(bad)
+    assert M.config()["exch_stop_pct"] == 0.25
+    M._save(M.ARMED, {"at": "now"})
+    M.set_config({"exch_stops": False})                                 # only ever takes risk off: it does not disarm
+    assert M.armed() and M.config()["exch_stops"] is False
+
+
+def test_the_readiness_line_for_the_stops_informs_and_never_blocks():
+    ready_cfg()
+    line = lambda: {i["key"]: i for i in M.readiness(NOW, fake_post(), save=False)["items"]}["exch_stops"]
+    assert line()["ok"] and line()["detail"].startswith("off")
+    M.set_config({"exch_stops": True})
+    assert line()["ok"] and "20%" in line()["detail"] and "none placed yet" in line()["detail"]
+    xs.remember(M.STATE, ran="2026-11-17T12:25:00", resting={"BTC": {}, "ETH": {}}, failed={"SOL": "InvalidOrder"}, error="")
+    assert line()["ok"] and "2 resting" in line()["detail"] and "SOL" in line()["detail"]
+    M._save(M.CONFIG, {**M.config(), "exch_stop_pct": 0.01})            # a hand-edited config out of range: said, still not a blocker
+    assert line()["ok"] and "outside" in line()["detail"]
+    M.set_config({"exch_stops": False})
+    assert line()["ok"] and "2 still recorded as resting" in line()["detail"]
+    green = lambda now=None, post=None, cfg=None: {"items": [i for i in M.readiness(NOW, fake_post(), save=False)["items"] if i["key"] in ("limits", "exch_stops")]}
+    assert M.arm(M.arm_phrase(), now=NOW, check=green)                  # arming never waits on it
+
+
+def test_the_dry_run_lists_the_stops_it_would_place(monkeypatch):
+    from apex.live import dynamic
+    from apex.live import stack_exec as se
+    monkeypatch.setattr(se, "all_mids", lambda: {"BTC": 100000.0, "ETH": 3000.0, "HYPE": 40.0})
+    monkeypatch.setattr(se, "hourly_rates", lambda: {})
+    monkeypatch.setattr(dynamic, "mainnet_shares", lambda *a, **k: {"sleeves": {"x": 0.5}, "carry": 1.0, "proposals": []})
+    monkeypatch.setattr(M, "builder_markets", lambda *a, **k: set())
+    monkeypatch.setattr(M, "run_kwargs", lambda cfg, preview=False: {})
+
+    def run(state, now, force, built):
+        built[0].s["qty"] = {"BTC": 0.01, "ETH": -1.0}
+        return {"status": "traded", "orders": [{"coin": "BTC", "side": 1, "qty": 0.01, "mid": 100000.0}, {"coin": "ETH", "side": -1, "qty": 1.0, "mid": 3000.0}]}
+    monkeypatch.setattr(se, "run", run)
+    d = M.dry_run(NOW)
+    assert d["ok"] and d["exch_stops"]["on"] is False and d["exch_stops"]["pct"] == 0.20
+    assert d["exch_stops"]["stops"] == [{"coin": "BTC", "side": -1, "qty": 0.01, "trigger": pytest.approx(80000.0), "usd": 1000.0},
+                                        {"coin": "ETH", "side": 1, "qty": 1.0, "trigger": pytest.approx(3600.0), "usd": 3000.0}]
+    assert M._load(M.DRY)["exch_stops"]["stops"][0]["coin"] == "BTC"
+    M._save(M.CONFIG, {**M.config(), "exch_stops": True, "exch_stop_pct": 0.9})
+    d = M.dry_run(NOW)
+    assert d["ok"] and d["exch_stops"]["on"] is True and "outside" in d["exch_stops"]["error"] and d["exch_stops"]["stops"] == []
+
+
+# ------------------------------------------------------------------------------------------------ the loop's start
+def test_the_loop_takes_its_lock_and_reaches_its_first_pass(here, monkeypatch, capsys):
+    """Until 2026-11-17 `--loop` raised ValueError("unknown loop 'mainnet'") at singleton.hold_or_exit, before any pass: the name was
+    missing from singleton.NAMES and nothing ran the loop's start. Unarmed, the first pass answers "off" and the loop ends with 1."""
+    from apex import singleton
+    monkeypatch.setattr(singleton, "ROOT", here)
+    seen = []
+
+    def one_pass(**k):
+        seen.append((k["limits_only"], singleton.held("mainnet")))
+        return {"status": "off", "reason": "mainnet is not armed"}
+    monkeypatch.setattr(M, "one_pass", one_pass)
+    monkeypatch.setattr(M.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("slept: the loop did not end on 'off'")))
+    assert M.main(["--loop"]) == 1
+    assert len(seen) == 1 and seen[0][1] is True                 # one pass, made while this process held the mainnet lock
+    assert '"status": "off"' in capsys.readouterr().out
+    assert (here / "state" / "locks" / "mainnet.lock").exists()
+
+
+# ------------------------------------------------------------------------------------------------ which machine armed, and a server's key
+def test_arming_records_this_machine_and_a_pass_on_another_machine_is_off_before_anything_is_read(monkeypatch):
+    """ARMED travels with a copy of state/. A loop started on the copy would trade the account a second time (2026-11-17)."""
+    ready_cfg()
+    green = lambda now=None, post=None, cfg=None: {"items": []}
+    monkeypatch.setenv("APEX_HOST_ID", "tokyo-1")
+    rec = M.arm(M.arm_phrase(), check=green)
+    assert rec["host"] == "tokyo-1" == M.armed()["host"] and M.host_id() == "tokyo-1" and M.armed_elsewhere() is None
+    monkeypatch.delenv("APEX_HOST_ID")
+    assert M.host_id() == __import__("socket").gethostname() and M.host_id({"APEX_HOST_ID": " pc "}) == "pc"
+    real_readiness = M.readiness
+    monkeypatch.setattr(M, "readiness", lambda *a, **k: pytest.fail("the account was read on a machine that did not arm"))
+    monkeypatch.setattr(M, "make_exchange", lambda *a, **k: pytest.fail("an exchange was built on a machine that did not arm"))
+    monkeypatch.setattr(M, "disarm", lambda *a, **k: pytest.fail("another machine's ARMED was disarmed from here"))
+    env = {"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"}
+    told = []
+    monkeypatch.setattr(M, "_alert", told.append)
+    for e in (env, {**env, "APEX_HOST_ID": "pc"}):
+        r = M.one_pass(env=e, post=lambda *a, **k: pytest.fail("a read went out"))
+        assert r["status"] == "off" and "'tokyo-1'" in r["reason"] and "does not run" in r["reason"]
+    assert M.armed()["host"] == "tokyo-1"                        # left as it was: the other machine's loop may be running on it
+    # Review, 2026-11-18. The loop ends on "off", so if THIS was the trading machine (its name changed) real positions were left with no
+    # limit check and the owner heard nothing; and the "armed" item stayed green. He is told once for each ARMED and machine name, not
+    # at every start of the launcher, and the item is red with the reason.
+    assert len(told) == 2 and all("NOT RUNNING HERE" in t and "'tokyo-1'" in t and "NOTHING is watching" in t for t in told) and "'pc'" in told[1]
+    for _ in range(3):
+        M.one_pass(env={**env, "APEX_HOST_ID": "pc"}, post=lambda *a, **k: pytest.fail("a read went out"))
+    assert len(told) == 2
+    r = {i["key"]: i for i in real_readiness(NOW, fake_post(), save=False)["items"]}["armed"]
+    assert not r["ok"] and "on tokyo-1" in r["detail"] and "not this machine" in r["detail"]
+
+
+def test_an_armed_file_from_before_hosts_were_recorded_and_one_from_this_machine_both_run(monkeypatch):
+    ready_cfg()
+    seen = []
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: seen.append(1) or {"items": [{"key": "account", "ok": False, "label": "Mainnet account readable"}]})
+    M._save(M.ARMED, {"at": "2026-11-16T09:00:00+00:00", "by": "owner"})          # armed before 2026-11-17: no host in it
+    assert M.armed_elsewhere() is None and M.one_pass(env={})["status"] == "held"
+    M._save(M.ARMED, {"at": "2026-11-17T09:00:00+00:00", "by": "owner", "host": M.host_id()})
+    assert M.armed_elsewhere() is None and M.one_pass(env={})["status"] == "held"
+    assert M.one_pass(env={"APEX_HOST_ID": "tokyo-1"})["status"] == "off" and len(seen) == 2
+    M._save(M.ARMED, {"at": "2026-11-17T09:00:00+00:00", "host": "  "})
+    assert M.armed_elsewhere() is None                           # an empty host is no host
+
+
+def test_the_signer_sends_nothing_under_an_armed_file_from_another_machine():
+    fake = FakeEx()
+    ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
+    cancel = {"type": "cancelByCloid", "cancels": [{"asset": 3, "cloid": "0x" + "1" * 32}]}
+    M._save(M.ARMED, {"at": "now", "host": M.host_id()})
+    ex.privatePostExchange({"action": plain})
+    M._save(M.ARMED, {"at": "now", "host": "some-other-machine"})
+    for act in (plain, cancel):
+        with pytest.raises(RuntimeError, match="armed on another machine"):
+            ex.privatePostExchange({"action": act})
+    assert len(fake.sent) == 1
+    M._save(M.ARMED, {"at": "now"})                              # no host: as before
+    ex.privatePostExchange({"action": cancel})
+    assert len(fake.sent) == 2
+
+
+def test_the_key_step_is_the_pcs_launcher_or_a_servers_checked_env_file_for_this_wallet_and_this_machine(monkeypatch):
+    """A server has no run.ps1: deploy/mainnet_start.py records that the env file's key is the API wallet the app names. Without this the
+    armed loop on a server disarmed itself at its first pass ("Key launcher in place")."""
+    M.set_config({"address": ADDR, "agent_address": AGENT})
+    item = lambda: {i["key"]: i for i in M.readiness(NOW, fake_post(), save=False)["items"]}["launcher"]
+    assert not item()["ok"] and "env file" in item()["detail"]
+    monkeypatch.setenv("APEX_HOST_ID", "tokyo-1")
+    M._save(M.SERVER_KEY, {"ok": True, "host": "tokyo-1", "agent_address": AGENT.lower(), "checked": "2026-11-17T10:00:00+00:00"})
+    assert item()["ok"] and "checked 2026-11-17T10:00:00" in item()["detail"] and M.key_in_place() == (True, item()["detail"])
+    M._save(M.SERVER_KEY, {"ok": True, "host": "tokyo-1", "agent_address": "0x" + "c" * 40})
+    assert not item()["ok"] and "another API wallet" in item()["detail"]            # the app's wallet changed since the check
+    M._save(M.SERVER_KEY, {"ok": True, "host": "tokyo-0", "agent_address": AGENT.lower()})
+    assert not item()["ok"] and "'tokyo-0'" in item()["detail"]                     # copied with another machine's state
+    for bad in ({"ok": "yes", "host": "tokyo-1", "agent_address": AGENT.lower()}, {"ok": False, "host": "tokyo-1", "agent_address": AGENT.lower()}, {}):
+        M._save(M.SERVER_KEY, bad)
+        assert not item()["ok"]
+    M.LAUNCHER.write_text("owner's", encoding="utf-8")                              # the PC: the launcher file, as before
+    assert item()["ok"] and item()["detail"].startswith("state/mainnet/run.ps1")
+
+
+def test_the_servers_start_guard_writes_the_record_the_readiness_list_accepts(monkeypatch):
+    """The two must agree: what deploy/mainnet_start.mark_key writes is what key_in_place reads."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mainnet_start_for_readiness", Path(__file__).resolve().parents[1] / "deploy" / "mainnet_start.py")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    assert guard.KEY_OK == M.SERVER_KEY and guard.host_id({"APEX_HOST_ID": " tokyo-1 "}) == M.host_id({"APEX_HOST_ID": " tokyo-1 "}) == "tokyo-1"
+    assert guard.host_id({}) == M.host_id({})
+    cfg = M.set_config({"address": ADDR, "agent_address": AGENT})
+    monkeypatch.setenv("APEX_HOST_ID", "tokyo-1")
+    guard.mark_key(None, cfg, guard.host_id({"APEX_HOST_ID": "tokyo-1"}), pd.Timestamp("2026-11-17 10:00", tz="UTC"))
+    assert M.key_in_place(cfg)[0]
+    guard.mark_key("the key is wrong", cfg, "tokyo-1", pd.Timestamp("2026-11-17 10:01", tz="UTC"))
+    assert not M.key_in_place(cfg)[0] and not M.SERVER_KEY.exists()
+
+
+# ------------------------------------------------------------------------------------------------ review fixes, 2026-11-18
+def test_the_signer_refuses_an_order_action_whose_orders_are_not_a_list():
+    """Security review, 2026-11-18: the trigger check looked at `orders` only when it was a list, and a tuple is hashed, signed and
+    sent exactly as a list is. A take-profit inside a tuple passed with the stops switched off."""
+    fake = FakeEx()
+    ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+    M._save(M.ARMED, {"at": "now"})
+    take_profit = stop_action(r=False, t={"trigger": {"isMarket": True, "triggerPx": "120000", "tpsl": "tp"}})["orders"]
+    for on in (False, True):
+        M.set_config({"exch_stops": on})
+        for orders in (tuple(take_profit), tuple(stop_action()["orders"]), {"0": take_profit[0]}, "orders", 7, None):
+            with pytest.raises(RuntimeError, match="refusing.*not a list"):
+                ex.privatePostExchange({"action": {"type": "order", "grouping": "na", "orders": orders}})
+    assert fake.sent == []
+    ex.privatePostExchange({"action": {"type": "order"}})             # no orders key at all: nothing in it to be an order, as before
+
+
+@pytest.mark.parametrize("typed", ["false", "true", "False", 1, 0.5, "on", [True], {"on": True}])
+def test_the_stops_switch_is_on_only_as_the_json_value_true(typed):
+    """Review, 2026-11-18: the switch was read by truthiness and is set by hand in a file. "exch_stops": "false" turned the stops on
+    and opened the signer to trigger orders."""
+    from apex.live import exch_stops as xs
+    M._save(M.CONFIG, {**M.config(), "exch_stops": typed})
+    cfg = M.config()
+    assert cfg["exch_stops"] == typed and not xs.switched_on(cfg)
+    fake = FakeEx()
+    ex = M.make_exchange(ADDR, "key", factory=lambda c: fake)
+    M._save(M.ARMED, {"at": "now"})
+    with pytest.raises(RuntimeError, match="refusing.*exch_stops is off"):
+        ex.privatePostExchange({"action": stop_action()})
+    assert fake.sent == [] and M.stops_line(cfg).startswith("off")
+    assert xs.sync(None, {"BTC": 0.01}, {"BTC": 100000.0}, cfg, state=M.STATE) == {"on": False}     # nothing read, nothing sent: the venue is never touched
+    assert xs.switched_on({"exch_stops": True}) and not xs.switched_on({}) and not xs.switched_on(None)
+
+
+def test_only_hyperliquids_own_mainnet_host_is_mainnet():
+    """Security review, 2026-11-18: a prefix test let https://api.hyperliquid.xyz.example.com through."""
+    for good in (M.MAINNET_API, M.MAINNET_API + "/", M.MAINNET_API + "/exchange", "https://api.hyperliquid.xyz:443/info"):
+        assert M.is_mainnet_url(good), good
+    for bad in ("https://api.hyperliquid.xyz.example.com", "https://api.hyperliquid.xyz.example.com/exchange", "http://api.hyperliquid.xyz",
+                "https://api.hyperliquid.xyz@example.com/", "https://user@api.hyperliquid.xyz/", "https://api.hyperliquid.xyz:8443",
+                "https://api.hyperliquid-testnet.xyz", "https://example.com/https://api.hyperliquid.xyz", "api.hyperliquid.xyz", "", None, "https://[bad"):
+        assert not M.is_mainnet_url(bad), bad
+    with pytest.raises(RuntimeError, match="mainnet"):
+        M.make_exchange(ADDR, "key", factory=lambda cfg: FakeEx(url="https://api.hyperliquid.xyz.example.com"))
+
+
+def test_a_stop_that_cannot_be_cancelled_before_a_flatten_is_reported_before_the_flatten_runs(monkeypatch):
+    """Review, 2026-11-18. The cancel before a flatten returned without the report. The owner was still told, by the sync at the end
+    of the same pass, so nothing was hidden; but that is after the runner has closed the book, and not at all if the runner raises.
+    Now he is told before the runner is called, and once."""
+    ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01})
+    monkeypatch.setattr(M, "_alert", lambda msg: (said.append(msg), events.append("told")))
+    M.set_config({"exch_stops": True})
+    M.one_pass(env=ENV, post=post, exchange=ex)
+    assert len(ex.open) == 1 and said == []
+    ex.cancel_orders = lambda *a, **k: (_ for _ in ()).throw(ValueError("exchange said no"))
+    M.FLATTEN.parent.mkdir(parents=True, exist_ok=True)
+    M.FLATTEN.write_text("x")
+    flat = fake_post(positions={}, mids={"BTC": "100000"})
+    del events[:]
+    r = M.one_pass(env=ENV, post=flat, exchange=ex)
+    assert isinstance(r, dict) and len(ex.open) == 1                     # the pass itself went on: the backstop never fails it
+    assert len(said) == 1 and "could not be placed or cancelled" in said[0]
+    assert events.index("told") < events.index("run")                    # before the book is closed, not after
+    M.one_pass(env=ENV, post=flat, exchange=ex)
+    assert len(said) == 1                                                # the same state of affairs is not reported again

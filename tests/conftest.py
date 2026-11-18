@@ -10,6 +10,14 @@ def no_owner_gear(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_owner_exch_stops(monkeypatch, tmp_path_factory):
+    """The owner's state/testnet/EXCH_STOPS must not reach a test: each one starts with the rehearsal of the exchange-side stops off
+    (no trigger order passes the testnet signer, no stop is synced) unless it creates the file itself."""
+    from apex.live import testnet_check as tc
+    monkeypatch.setattr(tc, "STOPS_SWITCH", tmp_path_factory.mktemp("exch_stops") / "EXCH_STOPS")
+
+
+@pytest.fixture(autouse=True)
 def no_owner_alerts(monkeypatch, tmp_path_factory):
     """The owner's phone-alert topic (state/app/alerts.json) must not reach a test: once it was set up, a test of the alert path
     read it and sent a real "recorder stopped" push (2026-11-17). Each test starts with no alert config unless it writes its own."""

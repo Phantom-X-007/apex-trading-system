@@ -19,12 +19,23 @@ from typing import Optional
 from .compact import _try_lock, _unlock
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record")
+# "mainnet" was missing until 2026-11-17, so `python -m apex.live.mainnet --loop` raised "unknown loop 'mainnet'" at its first line and
+# the armed loop could not have started (found by two builders; tests/test_singleton.py now checks every literal against this list).
+# quiet_alert and fullrate take the same lock at the same path themselves (their own hold()), so listing them is what lets
+# `python -m apex.singleton held <name>`, and so the keepalive script, see them.
+NAMES = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "mainnet", "quiet_alert", "fullrate", "twin_exec")
+# A loop that keeps its lock in its own state folder: the twin executor's is one per state folder (twin_exec.hold_lock), and a second
+# lock beside it would be a second thing to get wrong. The name reads that same file.
+ELSEWHERE = {"twin_exec": Path("state") / "twin_exec" / "loop.lock"}
 
 
 def _path(name: str, root: Optional[Path] = None) -> Path:
     if name not in NAMES:
         raise ValueError(f"unknown loop {name!r}; expected one of {', '.join(NAMES)}")
+    if name in ELSEWHERE:
+        path = Path(root or ROOT) / ELSEWHERE[name]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
     folder = Path(root or ROOT) / "state" / "locks"
     folder.mkdir(parents=True, exist_ok=True)
     return folder / f"{name}.lock"

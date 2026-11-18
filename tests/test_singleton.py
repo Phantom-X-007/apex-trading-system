@@ -1,3 +1,4 @@
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -66,7 +67,54 @@ def test_the_loops_take_their_lock_before_anything_else_runs():
     assert '"hl_outcomes_" + x.cmd' in (REPO / "apex/hl_outcomes.py").read_text(encoding="utf-8")
     ps = (REPO / "scripts/keepalive.ps1").read_text(encoding="utf-8")
     for name in singleton.NAMES:
-        assert f'"{name}")' in ps
+        if name != "mainnet":                                     # the keepalive starts every loop but the real-money one: the owner's launcher only
+            assert f'"{name}")' in ps
+    assert "apex.live.mainnet" not in ps and '"mainnet"' not in ps
+
+
+def test_every_lock_name_a_loop_asks_for_is_one_the_module_knows(tmp_path, monkeypatch):
+    """`python -m apex.live.mainnet --loop` raised "unknown loop 'mainnet'" at its first line until 2026-11-17: the name was asked for
+    and never listed, and no test ran the loop's start. Every literal in the code and in the keepalive script is checked here."""
+    asked = {}
+    for folder in ("apex", "scripts"):
+        for f in sorted((REPO / folder).rglob("*.py")):
+            for name in re.findall(r'singleton\.(?:hold_or_exit|hold|held)\(\s*"([^"]+)"', f.read_text(encoding="utf-8")):
+                asked.setdefault(name, f.name)
+    assert {"stack_testnet", "fast_watch", "mainnet"} <= set(asked)                 # the pattern still finds the calls
+    assert asked["hl_outcomes_"] == "hl_outcomes.py"                               # a prefix: "hl_outcomes_" + the command
+    src = (REPO / "apex/hl_outcomes.py").read_text(encoding="utf-8")
+    cmds = re.search(r'if x\.cmd in \(([^)]*)\):[^\n]*\n\s+from \. import singleton', src).group(1)
+    names = (set(asked) - {"hl_outcomes_"}) | {"hl_outcomes_" + c for c in re.findall(r'"(\w+)"', cmds)}
+    ps = (REPO / "scripts/keepalive.ps1").read_text(encoding="utf-8")
+    in_ps = set(re.findall(r'Running "[^"]+" "(\w+)"', ps))
+    assert in_ps and len(re.findall(r'\(Running "', ps)) == len(in_ps)              # every loop the keepalive starts is found by its lock
+    assert not (names | in_ps) - set(singleton.NAMES), sorted((names | in_ps) - set(singleton.NAMES))
+    monkeypatch.setattr(singleton, "ROOT", tmp_path)                               # never this checkout's own locks: a loop may hold or be taking one
+    for name in singleton.NAMES:                                                   # and each one answers on the command line the keepalive uses
+        assert singleton.main(["held", name]) == 1
+
+
+def test_the_loops_that_take_their_own_lock_are_seen_by_name(tmp_path, monkeypatch):
+    """quiet_alert and fullrate lock state/locks/<name>.lock themselves and twin_exec locks its state folder: `held <name>` reads those files."""
+    import os
+    from apex import fullrate
+    from apex.live import quiet_alert, twin_exec
+    monkeypatch.setattr(singleton, "ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(quiet_alert, "LOCK", tmp_path / "state" / "locks" / "quiet_alert.lock")
+    for name in ("quiet_alert", "fullrate", "twin_exec"):
+        assert singleton.main(["held", name]) == 1
+    fd = quiet_alert.hold()
+    assert singleton.held("quiet_alert") and not singleton.held("fullrate")
+    os.close(fd)
+    h = fullrate.hold()
+    assert singleton.held("fullrate") and not singleton.held("quiet_alert")
+    h.release()
+    fd = twin_exec.hold_lock(tmp_path / twin_exec.STATE)
+    assert singleton.main(["held", "twin_exec"]) == 0 and singleton.hold("twin_exec") is None
+    os.close(fd)
+    assert not any(singleton.held(n) for n in ("quiet_alert", "fullrate", "twin_exec"))
+    assert twin_exec.hold_lock(tmp_path / twin_exec.STATE) is not None             # asking by name did not leave it taken
 
 
 def test_the_daily_report_reads_the_newest_online_ledger_check(tmp_path, monkeypatch):

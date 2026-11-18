@@ -32,6 +32,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 import pandas as pd
 import requests
 
+from .. import http_keepalive
 from . import hl_core_exec as hx
 from . import stack_exec as se
 from . import stack_testnet as tn
@@ -131,8 +132,8 @@ def weekend_legs(state: Path, now: pd.Timestamp, pos: Dict[str, float]) -> List[
 def _act(runner: str, testnet: bool, now: pd.Timestamp, rates: Optional[Dict[str, float]], env: Mapping[str, str]) -> dict:
     """The runner's limits-only pass, as the hourly tick runs it. The caller holds the lock."""
     kw = {"state": se.STATE, **se.runner_args(runner), **({"rates": rates} if rates else {})}
-    if testnet:
-        return tn.run_testnet(runner, kw, se.run, limits_only=True, now=now, env=env)
+    if testnet:                                             # its public reads on the kept-alive connection, as the testnet loop's own passes
+        return tn.run_testnet(runner, kw, se.run, limits_only=True, now=now, env=env, post=http_keepalive.post)
     return se.run(limits_only=True, now=now, **kw)
 
 
@@ -292,8 +293,8 @@ def main(argv=None) -> int:
             if now.minute in SKIP_MINUTES and loop:
                 r = {"status": "skipped: the hourly tick's minutes"}
             else:
-                try:
-                    r = run_pass(now, loop=loop)
+                try:                                        # every read of the watch on one kept-alive connection: 126 ms a read from this PC
+                    r = run_pass(now, loop=loop, post=http_keepalive.post)      # against 222 ms on a new one each time (measured 2026-11-17)
                 except Exception as e:                      # one bad pass must not end the loop; hl_status reports a stale heartbeat
                     r = {"status": "error", "reason": f"{type(e).__name__}: {str(e)[:300]}"}
             fired = {k: v for k, v in (r.get("runners") or {}).items() if v.get("fired")}

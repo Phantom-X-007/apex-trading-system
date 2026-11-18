@@ -29,6 +29,7 @@ DEADLINE_S = 42 * 60        # the scheduler ends this process at 45 minutes but 
                             # (2026-11-11 12:06 UTC: learner files still being written 49.8 minutes in). Every child is gone before then.
 LEDGER_LIMIT_S = 15 * 60    # the ledger's own allowance, not cut by the deadline: it runs early, and a cut can leave a half-written input
                             # copy or anchor file that the chain's checks then refuse (apex/fund/ledger.py archive and stamp)
+LATENCY_LIMIT_S = 150       # the probe's own socket timeouts add up to about five minutes if every call hangs: an hour's line is not worth that
 STARTED = time.monotonic()
 KRONOS_LOCK = ROOT / "state" / "kronos_fwd" / "running.json"
 KRONOS_ARGS = ("apex.fwd_desk", "kronos")      # the forecast fwd_desk starts detached (section 58) keeps running when its parent is cut
@@ -174,6 +175,19 @@ def build_fund():
     return Fund(venue, volumes=volumes)
 
 
+def mainnet_quiet():
+    """The watcher of the armed mainnet loop (apex/live/quiet_alert.py) has its own loop, looking every minute. This is its backstop:
+    while that loop is not running the same check is made here once an hour. Reads state files only; nothing is sent unless mainnet is armed."""
+    from apex.live import quiet_alert
+    return quiet_alert.backstop()
+
+
+def latency():
+    """One line an hour in state/app/latency.jsonl: how long this PC takes to reach Hyperliquid (apex/app/latency_log.py). Public reads only.
+    Its own process with a short limit, so a network that hangs costs the hour's line and nothing else."""
+    return run_child("latency", "import json; from apex.app import latency_log; print(json.dumps(latency_log.record(), default=str))", LATENCY_LIMIT_S)
+
+
 def isolated(label, fn):
     try:
         print(label, json.dumps(fn(), default=str)[:800])
@@ -249,6 +263,7 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(limits_only=True, lab=True)
         isolated("stack_lab_limits", stack_lab_limits)
+        isolated("mainnet_quiet", mainnet_quiet)                       # before the older fund cycle, which can raise and end the tick
 
         rec = build_fund().cycle()
         print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
@@ -343,6 +358,11 @@ if __name__ == "__main__":
             return stack_exec.hourly(combo=True)                       # half stack_best fixed, half stack_dyn governed (HL_EDGE section 80)
         isolated("stack_combo", stack_combo)
 
+        def profit_lock():
+            from apex import profit_lock as pl
+            return pl.tick()                                           # paper only, after stack_combo's pass: reads that book's files, writes its own, trades nothing
+        isolated("profit_lock", profit_lock)
+
         def mainnet_readiness():
             from apex.live import mainnet
             return {"ready": mainnet.readiness().get("ready")}         # the Go live checklist stays current; reads only, signs nothing
@@ -416,6 +436,7 @@ if __name__ == "__main__":
         isolated("testnet_gap", testnet_gap)
         isolated("committee", committee)
         isolated("memo", memo)
+        isolated("latency", latency)                                   # after the hour's orders and scoring: it measures, and must not delay them
 
         def hl_health():
             from apex.hl_status import alert

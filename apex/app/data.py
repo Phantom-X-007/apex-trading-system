@@ -1140,7 +1140,8 @@ def mainnet() -> dict:
     cfg = mn.config()
     out = {"config": {k: cfg[k] for k in ("address", "agent_address", "cap_usd", "max_dd", "max_day", "runner", "hedge")},
            "hard_cap": mn.HARD_CAP_USD, "arm_phrase": mn.arm_phrase(cfg), "armed": mn.armed(),
-           "halt": mn.HALT.exists(), "flatten": mn.FLATTEN.exists(), "launcher": mn.LAUNCHER.exists(),
+           "halt": mn.HALT.exists(), "flatten": mn.FLATTEN.exists(), "launcher": mn.key_in_place(cfg)[0],      # the PC's launcher file, or a server's checked env-file key
+           "host": mn.host_id(), "armed_elsewhere": mn.armed_elsewhere(),
            "readiness": jload(mn.READY), "dry_run": jload(mn.DRY)}
     try:
         alloc = dynamic.allocate()

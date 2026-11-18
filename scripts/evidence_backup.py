@@ -29,6 +29,10 @@ BRANCH = "evidence"
 MAX_BYTES = 50 * 2**20
 SKIP_DIRS = ("locks",)
 SKIP_SUFFIXES = (".ps1", ".env", ".key", ".pem", ".lock", ".pid", ".part", ".tmp")
+# The Control Center's own credentials, which are state but not evidence: the owner token that authorises every control (halt, flatten,
+# arm), the team's view-only links, the remote-access host and the private alert topic. Until 2026-11-18 nothing excluded them and the
+# copy of 2026-11-17 committed the first three (security review). A copy is not a place for anything that opens a door.
+SKIP_FILES = ("app/token", "app/viewers.json", "app/remote.json", "app/alerts.json")
 
 
 def wanted(rel: Path) -> bool:
@@ -38,6 +42,8 @@ def wanted(rel: Path) -> bool:
     if any("testnet" in p for p in rel.parts):          # e.g. state/hl_core_exec/stack_max/testnet: the account's own files
         return False
     name = rel.name.lower()
+    if rel.as_posix().lower() in SKIP_FILES:            # these exact files and no pattern: a word match would also drop evidence such as the token-unlock books
+        return False
     return not (name.endswith(SKIP_SUFFIXES) or name.startswith(".env") or "secret" in name)
 
 

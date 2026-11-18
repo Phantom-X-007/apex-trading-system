@@ -1,5 +1,7 @@
 # Starts the session loops if they are not running: the testnet copy of one stack runner, the five-minute limit watch, the
-# outcome market trade feed and the outcome book recorder (public data, no key).
+# outcome market trade feed and the outcome book recorder (public data, no key), and the watcher that tells the owner when an armed
+# mainnet loop goes quiet (it reads state files and sends alerts; no key). Two more only where the owner asked for them with a RUN
+# file: the full-rate quote recorder and the paper twin executor (both public data, no key).
 # They used to live in a window the owner kept open, so a restart of the PC ended them without a word (2026-11-11, 05:44).
 # Safe to run any number of times: a loop that is already running is left alone. Testnet only; there is no mainnet path in any of them.
 #
@@ -88,8 +90,8 @@ if ($lines.Count -eq 3) {
     }
 }
 
-# A restart the owner asked for: state\testnet\RESTART makes this run stop the testnet copy and the fast watch (the PIDs their locks
-# name, only if they are python) so they start again below on the current code, runner.txt and gear.txt. The loops run in the task's
+# A restart the owner asked for: state\testnet\RESTART makes this run stop the testnet copy and the fast watch
+# (the PIDs their locks name, only if they are python) so they start again below on the current code, runner.txt and gear.txt. The loops run in the task's
 # own session, where an ordinary window cannot stop them (2026-11-15). Never while a pass holds the runners' state lock, so no order
 # is cut off mid-cycle; the flag then waits for the next run.
 $restartFlag = Join-Path $root "state\testnet\RESTART"
@@ -118,6 +120,10 @@ if (-not (Running "apex.live.fast_watch --loop" "fast_watch")) {
     Launch "apex.live.fast_watch --loop" "state\testnet\fast_watch.log" $haveTestnet
 }
 
+# Always on: it does nothing until mainnet is armed, and then it is the only thing on this PC that notices the mainnet loop has gone
+# quiet for 12 minutes (2026-11-17). It must not be the mainnet loop itself, and this script never starts that one.
+if (-not (Running "apex.live.quiet_alert --loop" "quiet_alert")) { Launch "apex.live.quiet_alert --loop" "logs\quiet_alert.log" }
+
 # Missed outcome trades cannot be recovered, and this feed has no scheduled task unless the owner installs one.
 if (-not (Running "apex.hl_outcomes trades" "hl_outcomes_trades")) {
     Launch "apex.hl_outcomes trades" "logs\hl_outcome_trades.log"
@@ -126,6 +132,18 @@ if (-not (Running "apex.hl_outcomes trades" "hl_outcomes_trades")) {
 # The 10-minute outcome book recorder: it died at the 2026-11-10 restart and stayed down until the owner asked for it here (2026-11-12).
 if (-not (Running "apex.hl_outcomes record" "hl_outcomes_record")) {
     Launch "apex.hl_outcomes record" "logs\hl_outcomes_record.log"
+}
+
+# Opt-in (2026-11-17): the full-rate quote recorder for the cross-venue measurement, only once the owner has put state\fullrate\RUN
+# there, and never while state\fullrate\STOP is. Up to 1.5 GB a day of public quotes, so it is not started unasked.
+if ((Test-Path (Join-Path $root "state\fullrate\RUN")) -and -not (Test-Path (Join-Path $root "state\fullrate\STOP")) -and -not (Running "apex.fullrate --loop" "fullrate")) {
+    Launch "apex.fullrate --loop" "logs\fullrate_loop.log"
+}
+
+# Opt-in (2026-11-17): the twin-listing arbitrage executor on paper, only once the owner has put state\twin_exec\RUN there. It has a
+# paper venue and no other. state\twin_exec\HALT stops its entries without ending the loop; removing RUN stops this restarting it.
+if ((Test-Path (Join-Path $root "state\twin_exec\RUN")) -and -not (Running "apex.live.twin_exec --paper --loop" "twin_exec")) {
+    Launch "apex.live.twin_exec --paper --loop" "logs\twin_exec.log"
 }
 
 # The testnet copy starts only when the owner's three lines exist.
