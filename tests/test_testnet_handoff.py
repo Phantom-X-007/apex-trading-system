@@ -1,0 +1,79 @@
+"""A leg the account closes so the paper shadow can carry it (no testnet book, an isolated-only market, testnet funding) must reach the
+shadow at the next pass, not at the next pass that happens to trade (finding 6, 2026-11-18); and a dust position left in a market with no
+book must not keep that market's leg off both books (finding 5: SPX, $0.37 on the account, its ~$5k short held nowhere).
+Stand-in exchange and info endpoint only: nothing here reaches a network."""
+import json
+
+import pytest
+
+from apex.live import hl_core_exec as hx
+from apex.live import stack_exec as s
+from apex.live import stack_testnet as tn
+from tests import test_stack_exec as X
+from tests.test_stack_exec import _no_venue_meta  # noqa: F401
+
+
+def go(tmp_path, ex, now, force=False):
+    t = tmp_path / "targets.json"
+    t.write_text(json.dumps(X.BASE), encoding="utf-8")
+    kw = {"state": tmp_path / "stack_c", "targets_path": t, "extras": lambda n: ({"xyz:AAA": 0.1}, [])}
+    if force:
+        kw["force"] = True
+    return tn.run_testnet("stack_c", kw, s.run, now=now, env=X.KEYS, post=X.fake_info(ex), exchange=ex, mids_fn=lambda: X.MIDS,
+                          rates_fn=lambda: {c: 0.0 for c in X.MIDS})
+
+
+def shadow_qty(tmp_path):
+    p = tmp_path / "stack_c" / "testnet" / "shadow" / "paper_venue.json"
+    return json.loads(p.read_text(encoding="utf-8"))["qty"] if p.exists() else {}
+
+
+def test_a_leg_closed_on_the_account_for_the_shadow_is_opened_there_at_the_next_pass(tmp_path):
+    ex = X.FakeEx()
+    go(tmp_path, ex, X.SAT)
+    assert ex.pos["ETH"] < 0
+    t = tmp_path / "stack_c" / "testnet"
+    hx._save(t / tn.NO_BOOK, {"ETH": X.SAT.isoformat()})                         # an order of ETH's found nobody
+    r = go(tmp_path, ex, X.SAT + X.HOUR, force=True)                               # held for real: closed, the shadow takes it next
+    assert not ex.pos.get("ETH") and "ETH" not in shadow_qty(tmp_path)
+    r = go(tmp_path, ex, X.SAT + 2 * X.HOUR)                                       # nothing else would trade this hour
+    assert r["status"] == "traded" and r["testnet"]["handed_to_shadow"] == ["ETH"]
+    assert shadow_qty(tmp_path)["ETH"] == pytest.approx(-0.2 * r["equity"] / X.MIDS["ETH"], rel=0.02)
+    assert go(tmp_path, ex, X.SAT + 3 * X.HOUR)["status"] == "watched"            # once
+
+
+def test_dust_left_in_a_market_with_no_book_does_not_keep_its_leg_off_both_books(tmp_path):
+    ex = X.FakeEx()
+    go(tmp_path, ex, X.SAT)
+    t = tmp_path / "stack_c" / "testnet"
+    owned = hx._load(t / tn.OWNED)
+    ex.pos["ETH"] = owned["perp"]["ETH"] = -0.5                                    # $5.50 left of the short: under the $10 minimum
+    hx._save(t / tn.OWNED, owned)
+    hx._save(t / tn.NO_BOOK, {"ETH": X.SAT.isoformat()})                         # and nobody on its book
+    r = go(tmp_path, ex, X.SAT + X.HOUR, force=True)
+    assert ex.pos["ETH"] == -0.5                                                   # the dust is left alone, as before
+    assert "ETH" in r["testnet"]["shadow_legs"]                                    # the leg is carried by the shadow instead of by nobody
+    assert shadow_qty(tmp_path)["ETH"] == pytest.approx(-0.2 * r["equity"] / X.MIDS["ETH"] + 0.5, rel=0.02)
+    _, pos = tn.open_venue("stack_c", t, X.SAT + 2 * X.HOUR, X.KEYS, X.fake_info(ex), ex, lambda: X.MIDS, lambda: {})[0].account()
+    assert pos["ETH"] == pytest.approx(-0.2 * r["equity"] / X.MIDS["ETH"], rel=0.02)    # the runner sees one leg: dust and shadow together
+
+
+def test_a_real_position_over_the_minimum_is_never_moved(tmp_path):
+    ex = X.FakeEx()
+    go(tmp_path, ex, X.SAT)
+    hx._save(tmp_path / "stack_c" / "testnet" / tn.NO_BOOK, {"ETH": X.SAT.isoformat()})
+    v, _ = tn.open_venue("stack_c", tmp_path / "stack_c" / "testnet", X.SAT + X.HOUR, X.KEYS, X.fake_info(ex), ex, lambda: X.MIDS, lambda: {})
+    assert v.real_coin("ETH") and "ETH" not in v.dropped
+
+
+def test_a_market_left_as_dust_is_handed_to_the_shadow_at_the_next_pass_without_waiting_for_a_trade(tmp_path):
+    ex = X.FakeEx()
+    go(tmp_path, ex, X.SAT)
+    t = tmp_path / "stack_c" / "testnet"
+    hx._save(t / tn.HANDOFF, {"coins": ["ETH"]})                                  # zeroed last pass while held, and only dust is left
+    owned = hx._load(t / tn.OWNED)
+    ex.pos["ETH"] = owned["perp"]["ETH"] = -0.5
+    hx._save(t / tn.OWNED, owned)
+    hx._save(t / tn.NO_BOOK, {"ETH": X.SAT.isoformat()})
+    r = go(tmp_path, ex, X.SAT + X.HOUR)
+    assert r["status"] == "traded" and r["testnet"]["handed_to_shadow"] == ["ETH"] and shadow_qty(tmp_path)["ETH"] < 0

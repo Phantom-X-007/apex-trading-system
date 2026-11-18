@@ -195,9 +195,48 @@ def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Cal
             st.update(trial)
             return why
         why = check_halt(_equity(venue, spot, again), st, day, max_dd, max_day)
-        return why
+        return why or _account_halt(venue, st, day, pause, max_dd, max_day)
     st.update(trial)
-    return why
+    return why or _account_halt(venue, st, day, pause, max_dd, max_day)
+
+
+def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Optional[float], max_day: Optional[float]) -> Optional[str]:
+    """The same limits on the account's own value, for a venue that states one apart from its book (the testnet copy, limit_equity):
+    its book adds the paper shadow's P&L since that book began (+$781 at the 2026-11-18 reset), so a loss on the account itself could sit
+    inside the whole book's figure. Its own peak and day start are kept in st["real"]; a trip, confirmed on a second read like the book's,
+    sets st["tripped"] and holds like any other. An unreadable account leaves the whole book's check as the answer."""
+    fn = getattr(venue, "limit_equity", None)
+    if not callable(fn) or st.get("tripped"):
+        return st.get("tripped") if callable(fn) else None
+
+    def read() -> Optional[float]:
+        try:
+            v = float(fn())
+        except Exception:                                   # requests and ccxt raise many types
+            return None
+        return v if math.isfinite(v) and v > 0 else None
+    eq = read()
+    if eq is None:
+        return None
+    sub = {k: v for k, v in (st.get("real") or {}).items() if k != "tripped"}
+    trial = dict(sub)
+    why = check_halt(eq, trial, day, max_dd, max_day)
+    if why:
+        pause(CONFIRM_S)
+        getattr(venue, "refresh", lambda: None)()
+        again = read()
+        if again is None:                                   # no second reading: the first stands, as flat is the safe side
+            sub = trial
+        else:
+            why = check_halt(again, sub, day, max_dd, max_day)
+    else:
+        sub = trial
+    sub.pop("tripped", None)
+    st["real"] = sub
+    if why:
+        st["tripped"] = f"real account {why}"
+        return st["tripped"]
+    return None
 
 
 def _load(path: Path) -> dict:
@@ -307,11 +346,19 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             if excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
                 ok, err = spot.trade(-1, excess, px, _cloid(cycle_id, HEDGE_COIN, "spot-sell"))
                 rec["spot_orders"].append({"side": -1, "qty": excess, "ok": ok, "error": err})
-        gap = hedge_gap(targets, spot.holding(), venue.account()[1].get(HEDGE_COIN, 0.0), px, equity)
+        held_after = venue.account()[1]
+        gap = hedge_gap(targets, spot.holding(), held_after.get(HEDGE_COIN, 0.0), px, equity)
         rec["hedge_gap"] = round(gap, 5)
+        left = sorted(c for c, q in held_after.items() if q) if why and d.approved else []
+        if left:                                            # a venue skip is not a failed order, so "flattened" alone would read as flat
+            rec["flatten_left"] = left
+            rec["notes"].append(f"FLATTEN INCOMPLETE: {','.join(left)} still held after the flatten (" +
+                                "; ".join(f"{c}: {str((rec.get('skipped') or {}).get(c) or 'no fill')[:80]}" for c in left[:6]) + ")")
         if abs(gap) >= HEDGE_GAP_ALERT and not why:
             rec["notes"].append(f"HEDGE GAP: {gap:+.2%} of equity unhedged")
         rec["status"] = "flattened" if why else ("resized" if hedge_only else ("exited" if exited else ("traded" if d.approved else "held")))
+        if left and str(getattr(venue, "name", "")).endswith("testnet"):    # the testnet copy: a flatten that left positions is not "flattened"
+            rec["status"], rec["unclosed"] = "flatten_incomplete", len(left)
     except Exception as e:                                  # ccxt and requests raise many types
         rec["status"] = "error"
         rec["notes"].append(f"cycle stopped part way: {type(e).__name__}: {str(e)[:200]}. Retried next hour")

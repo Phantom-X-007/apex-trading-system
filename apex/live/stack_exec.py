@@ -768,7 +768,11 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         eq_now = hx._equity(venue, spot, px)
         floor = float(venue_min) / eq_now if eq_now > 0 else 0.0
     extra_due = (not limits_only and base is not None and extras is not None and sleeves_moved(applied, want, floor=floor))
-    if not (force or trigger or fade_due or extra_due or (not limits_only and hx.due(state, now))):
+    # A reduce-only order the testnet copy's book could not take (a whole close or a trim the targets want) is tried again the next
+    # hour, whatever the schedule says (2026-11-18: MORPHO, AERO, XPL and WLFI closes waited on forced passes while paying testnet funding).
+    exit_due = (sorted(c for c in (last.get("exits_due") or []) if pos_now.get(c))
+                if venue_min and not limits_only and base is not None else [])
+    if not (force or trigger or fade_due or extra_due or exit_due or (not limits_only and hx.due(state, now))):
         return {"status": "watched"}
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
         fade = limit_fade(state, now, venue, max(hx._equity(venue, spot, px), 1e-9), want)
@@ -797,7 +801,10 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     exits = sorted(held - set(fade)) if not limits_only else hot        # weekend legs due out: closed even if the carry targets are stale
     exits = sorted(set(exits) | set(still))                 # a funding-stopped leg too
     rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits)
-    rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else "schedule")))
+    rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else ("exit retry" if exit_due else "schedule"))))
+    left = reduce_skips(rec) if venue_min else set()
+    if left:
+        rec.setdefault("notes", []).append(f"reductions the book could not take, tried again next hour: {','.join(sorted(left))}")
     use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
     idle, rates = idle_cash(targets, modes), usdc_rates()
     cut = [f"{p} at {v:.0%}" for p, v in fit.items() if v < 1.0]
@@ -815,7 +822,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                                        "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": sum(1 for w in fade.values() if abs(w * fit.get("fade", 1.0)) > 1e-9), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
                                        "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_stopped": sorted(stopped), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if done else last.get("last_traded"),
-                                       "extra_applied": applied_extras(rec, want, applied, under_min=bool(venue_min)) if done else last.get("extra_applied", {}),
+                                       "extra_applied": applied_extras(rec, want, applied, under_min=bool(venue_min), retry=left) if done else last.get("extra_applied", {}),
+                                       "exits_due": sorted(left) if "orders" in rec else [c for c in (last.get("exits_due") or [])],
+                                       **({"unclosed": rec["unclosed"], "flatten_left": rec.get("flatten_left")} if rec.get("unclosed") else {}),
                                        **({"concentrated": conc_info} if conc_eq is not None else {})})
     return rec
 
@@ -825,16 +834,29 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
 UNDER_MIN = ("below venue minimum", VENUE_SKIP, BOOK_SKIP, TIER_SKIP)
 
 
-def applied_extras(rec: dict, want: Dict[str, float], before: Dict[str, float], under_min: bool = False) -> Dict[str, float]:
+def reduce_skips(rec: dict) -> set:
+    """Coins with a reduce-only order this cycle sent to the venue that its book could not take (BOOK_SKIP): the position the targets
+    no longer want is still held, so the next hour tries again. An order under the venue's minimum is not one: no hour can trade it."""
+    out = set()
+    for o, f in zip(rec.get("orders") or [], rec.get("fills") or []):
+        if isinstance(o, dict) and isinstance(f, dict) and o.get("reduce_only") and not f.get("ok") and str(f.get("error") or "").startswith(BOOK_SKIP):
+            out.add(o.get("coin"))
+    return out
+
+
+def applied_extras(rec: dict, want: Dict[str, float], before: Dict[str, float], under_min: bool = False,
+                   retry: frozenset = frozenset()) -> Dict[str, float]:
     """The sleeve weights the venue now holds: coins whose order went out, or that needed none. A coin the executioner skipped (no price,
     under the venue minimum, not listed) keeps its earlier record, so sleeves_moved still sees it as due and it is tried again within the hour.
     under_min (the testnet copy only): a coin skipped only because its order was under the venue's minimum counts as applied, since the
     venue cannot trade that gap. Retrying it each hour re-traded the whole book hourly (78 of 78 testnet cycles, 2026-11-09 to 11-12).
     The same holds for a market with nothing on its book and for a position at the venue's size limit (2026-11-17: with the account at
     $203k a skipped MORPHO, AVAX or PUMP kept its old record, so every hour traded the whole book again on thin books, 36 bp a trade,
-    where the $1,000 account the day before had traded four times in twenty hours). They are tried again whenever the book next trades."""
+    where the $1,000 account the day before had traded four times in twenty hours). They are tried again whenever the book next trades.
+    retry: coins whose reduce-only order found nothing on its book (reduce_skips). Those are never counted as applied: what the targets
+    took off is still held, and it was recorded as done (2026-11-18), so the sleeve trigger never saw it again."""
     skipped = {c for c, why in (rec.get("skipped") or {}).items() if not c.endswith(":clip")       # a clipped order still went out
-               and not (under_min and isinstance(why, str) and why.startswith(UNDER_MIN))}
+               and (c in retry or not (under_min and isinstance(why, str) and why.startswith(UNDER_MIN)))}
     out = {c: round(w, 5) for c, w in want.items() if c not in skipped}
     out.update({c: before[c] for c in skipped if c in before})
     return out

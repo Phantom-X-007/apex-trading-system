@@ -179,14 +179,14 @@ def test_a_levered_carry_gives_up_its_lever_before_any_sleeve_is_cut(monkeypatch
 
 def test_confidence_shrinks_a_short_record_toward_its_prior():
     # a week of a superb record barely moves a failed rule (prior 0), and moves a passed one less than the raw Sharpe would
-    a = decide({"superatr_stop_1h": rec(7, 0.01), "bayes_band": rec(7, 0.01)})["sleeves"]
-    assert "confidence 7%" in a["superatr_stop_1h"]["why"]
+    a = decide({"superatr_stop_1h": rec(28, 0.01), "bayes_band": rec(28, 0.01)})["sleeves"]
+    assert "confidence 24%" in a["superatr_stop_1h"]["why"]
     est_failed = float(a["superatr_stop_1h"]["why"].split("shrunk to ")[1].split(" ")[0])
     est_passed = float(a["bayes_band"]["why"].split("shrunk to ")[1].split(" ")[0])
     raw = a["bayes_band"]["sharpe"]
     assert est_failed < est_passed < raw
-    # under 7 days nothing moves
-    b = decide({"bayes_band": rec(5, 0.01)})["sleeves"]["bayes_band"]
+    # under 28 days nothing moves (2026-11-18: 7 days let 8-12 days of noise push shares to the cap)
+    b = decide({"bayes_band": rec(20, 0.01)})["sleeves"]["bayes_band"]
     assert b["share"] == 0.12 and "starting share" in b["why"]
     # a long good record earns most of its tilt, still capped at 1.5x and 0.25 of the start a day
     c = decide({"bayes_band": rec(300, 0.004)}, prev={"sleeves": {"bayes_band": {"share": 0.12}}})["sleeves"]["bayes_band"]
@@ -266,3 +266,14 @@ def test_mode_and_switch_files_redecide_today(tmp_path, monkeypatch):
     assert D.overrides(tmp_path / "over.json") == {}
     with pytest.raises(KeyError):
         D.set_override("nope", "in", path=tmp_path / "over.json")
+
+
+
+def test_a_share_tilted_on_a_short_record_glides_back_to_its_start():
+    # 2026-11-18: bayes_band had reached 0.18 (the 1.5x cap) on 8 days. Under 28 days it returns to 0.12, a quarter of the start a day
+    prev = {"sleeves": {"bayes_band": {"share": 0.18}, "trend": {"share": 1.259}}}
+    s = decide({"bayes_band": rec(9, 0.01), "trend": rec(11, 0.01)}, prev=prev)["sleeves"]
+    assert s["bayes_band"]["share"] == pytest.approx(0.15) and "gliding back from 0.180" in s["bayes_band"]["why"]
+    assert s["trend"]["share"] == pytest.approx(1.009) and "starting share: 11 of 28 days" in s["trend"]["why"]
+    s2 = decide({"bayes_band": rec(10, 0.01)}, prev={"sleeves": {"bayes_band": {"share": 0.15}}})["sleeves"]["bayes_band"]
+    assert s2["share"] == pytest.approx(0.12)

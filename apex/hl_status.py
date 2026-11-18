@@ -264,6 +264,10 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
             lines.append("  " + msg + "; a small close only, so not an alert")
         else:
             bad.append(msg)
+    from .live import stack_testnet
+    bad += [f"{mode} {a}" for a in stack_testnet.stuck_alerts(t)]       # a book skip is not a failed order, so the line above never sees it
+    if run.get("status") == "flatten_incomplete":                       # hl_core_exec.cycle: closes the book could not take
+        bad.append(f"{mode} testnet copy's flatten left {run.get('unclosed')} position(s) open: {','.join(run.get('flatten_left') or [])}")
     if run.get("status") == "error":
         bad.append(f"{mode} testnet copy's latest cycle stopped part way: read {t / 'journal.jsonl'}")
     if risk.get("tripped"):

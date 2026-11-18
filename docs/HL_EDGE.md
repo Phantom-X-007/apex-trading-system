@@ -3077,6 +3077,19 @@ The owner, 2026-11-18, asked to test a moving-average timing rule from a social 
 Scored hourly with the estate rules (`apex/fund/ma_trend.py`, called from `estate_shadow.run`): daily rows to `state/fund/estate/ma50_trend_daily.parquet`, appended once the day is final on every live coin and its funding is in, never rewritten. One new trial: trial count 255 to 256.
 Not verified: it has not run on the PC's venue data; only on synthetic bars in tests/test_ma_trend.py.
 
+## 94. The testnet copy's exits, funding and limits, and the allocator's warm-up (2026-11-18, the owner's go; operations, no new trial)
+
+The owner, after a -$1,246 day on the testnet account: "make all the correct fixes so we stop encountering these errors". A forensic read of every fill and funding payment since the reset found the strategy's own result in line with its paper book at mainnet prices (-0.37 %), and three testnet artefacts on top: $479 of testnet funding (mainnet's rates would have charged about $0), closes the testnet's thin books refused for hours (MORPHO, WLFI, AERO, XPL), and fills 35-43 bp off mainnet's prices. Changes, none to a target, signal or weight:
+
+- A reduction the testnet book could not take is due again the next hour (`exits_due`), never recorded as applied; before, a skipped close counted as done and waited up to 20 hours.
+- Stuck whole closes are recorded and alerted from their second hour; with `state/testnet/EXIT_ESCALATE` a whole close may cross 3 %, then 4 %, then at most 5 % from the third failed hour (trims and openings stay at 0.9 %).
+- With `state/testnet/FUNDING_SHADOW` a real leg paying the testnet's own funding at 0.1 %/h or more against it for two hourly prints moves to the paper shadow (the funding stop's own numbers), and is readmitted only after 24 hours and while that funding is under 0.05 %/h.
+- A flatten that leaves positions journals `flatten_incomplete`; dust in a market with no testnet book no longer keeps its leg off both books; a leg handed to the shadow opens there at the next pass.
+- The testnet copy's drawdown and day-loss limits also act on the account's own value (the runner's equity includes the shadow book's P&L since it began).
+- stack_dyn's tilts wait for 28 scored days (CONF_DAYS 7 -> 28) and a share tilted on a shorter record glides back to its start: 8-12 days of annualised Sharpe (5 to 17) had pushed bayes_band and both chassis rules to the 1.5x cap. Stricter only.
+
+The mainnet pilot's own path is unchanged by the testnet-only items; its book depth makes a refused close unlikely, and its limits (10 % drawdown, 3 % day) already act on the account's value.
+
 ## Operations, no section: the server path and three fixes
 
 - `apex/singleton.py`: `NAMES` gains `mainnet` (and `quiet_alert`, `fullrate`, `twin_exec`). Before this, `python -m apex.live.mainnet --loop` raised "unknown loop 'mainnet'" at its first line: the armed loop could not have started.

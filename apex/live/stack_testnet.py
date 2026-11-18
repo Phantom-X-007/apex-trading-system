@@ -99,9 +99,45 @@ READMIT_MAX = 6
 # An opening order larger than its book fills in part and the rest waits for the next pass that trades, which without a signal change can
 # be hours away. A pass that left such a remainder asks the next hourly pass to trade as well, at most PARTIAL_TRIES hours running for
 # one market, so a leg the book can take in two or three slices is whole within two or three hours and one it cannot take is left alone.
+# A real leg balance_real closes so the shadow can carry it reaches the shadow when the next pass opens (drop_no_book, or balance_real for
+# an isolated-only market), but only if that pass trades; one that only watched left the leg on neither book until the schedule or a
+# signal traded again (finding 6, 2026-11-18). HANDOFF names the legs closed for the shadow; the next pass trades if one is not yet there.
+HANDOFF = "handoff.json"
 PARTIAL = "partial.json"
 PARTIAL_TRIES = 3
 PARTIAL_SHARE = 0.9
+# Whole closes the testnet book cannot take (2026-11-18: MORPHO, AERO, XPL and WLFI, $4-8k each, nothing inside CLOSE_SLIP_MAX for five
+# and more hourly passes, while each paid 500-1,300 %/yr of testnet funding: about $12 an hour on MORPHO alone). A book skip is not a
+# failure, so the cycle counts as done and nothing retries the close until the book next trades (up to RUN_EVERY_H), and hl_status, which
+# alerts on failed orders only, said nothing. Each pass now records, per coin, the clock hours in which a whole close found nothing to
+# trade against (STUCK, a record only: no order changes), and hl_status alerts from the STUCK_AFTER_H-th such hour.
+# The retry itself is no longer behind a switch: a reduction the book could not take is due the next hour (stack_exec.reduce_skips).
+# NEEDS OWNER GO: with the owner's file EXIT_SWITCH (absent by default) such a close, from the STUCK_AFTER_H-th failed hour on, may
+# pay STUCK_STEPS (3 %, 4 %, then 5 %) instead of CLOSE_SLIP_MAX. Only an order
+# that takes the whole position off is widened; a trim or an opening order keeps OPEN_SLIP_MAX. Splitting the close would not help: the
+# immediate-or-cancel order already takes whatever rests inside its band, and these were skipped because nothing rested there at all.
+# Why 5 %: against the leg's testnet funding at about 0.15 %/h (MORPHO, 2026-11-18), 5 % once is about 33 hours of what it pays held, and
+# the closes had been stuck 7 hours with nothing arriving; past 5 % the price is no longer a testnet market worth recording a fill at.
+EXIT_SWITCH = Path("state/testnet/EXIT_ESCALATE")
+STUCK = "stuck_exits.json"
+STUCK_AFTER_H = 2
+STUCK_STEPS = (0.03, 0.04, 0.05)
+STUCK_SLIP_MAX = STUCK_STEPS[-1]
+# Testnet funding is not mainnet's (2026-11-18 02:11-11:20: the account paid -$479 of testnet funding where mainnet's rates on the same
+# positions came to about +$4). The strategy's carry holds the side mainnet pays, and its funding stop (stack_exec.funding_stop_update)
+# reads mainnet's rates, as it should, so nothing sees the testnet's. Ten legs paid 0.1 %/h or more against them (MORPHO, CC, WLFI, AERO,
+# JUP, TAO, PONS, XPL, LIT, PYTH), most of them legs readmit() had just brought back to the account.
+# NEEDS OWNER GO: with the owner's file FUNDING_SWITCH (absent by default) each hourly pass reads the testnet's own funding, and a real leg
+# that paid TN_FUNDING_RATE or more against its side for TN_FUNDING_PRINTS hourly prints in a row is moved to the paper shadow, the path a
+# market with no book takes: closed on the account this pass (balance_real), carried by the shadow at mainnet prices and funding from the
+# next, which trades at once so the leg is held nowhere for at most an hour. readmit() keeps it there for TN_FUNDING_HOLD_H, and after that
+# while the testnet still charges its side half the rate. Its target, signal and weight are untouched: only which book holds it changes.
+# TN_FUNDING_RATE and the two prints are the registered funding stop's own numbers (0.1 %/h, about 876 %/yr).
+FUNDING_SWITCH = Path("state/testnet/FUNDING_SHADOW")
+TN_FUNDING = "testnet_funding.json"
+TN_FUNDING_RATE = 0.001
+TN_FUNDING_PRINTS = 2
+TN_FUNDING_HOLD_H = 24.0
 SLIP_ROOM = 0.0005            # sent this much past the level the book shows, since the book moves between the read and the order
 # A testnet market whose own prices sit away from its oracle (BTC, 2026-11-15: every order "Price too far from oracle"). Its opening
 # orders cannot fill either, so it goes to the shadow for a day like a market with no book.
@@ -140,6 +176,70 @@ def gear(path: Optional[Path] = None) -> float:
     except (OSError, ValueError):
         return 1.0
     return g if math.isfinite(g) and 1.0 <= g <= GEAR_MAX else 1.0
+
+
+def exit_on() -> bool:
+    """The owner's switch for the escalation of stuck whole closes (EXIT_SWITCH). NEEDS OWNER GO; absent, nothing of it runs."""
+    return EXIT_SWITCH.exists()
+
+
+def update_stuck(state: Path, venue, now: pd.Timestamp, cycle_ran: bool) -> dict:
+    """The STUCK record after a pass. A coin whose whole close found nothing on its book counts one more failed hour (once per clock hour,
+    so the fast watch's limit passes in the same hour add nothing). A coin the account no longer holds is dropped; so is one for which a
+    cycle ran and planned no whole close (the targets want it again). One whose close was sent at its band keeps its count: the next
+    attempt starts from the band that reached the book."""
+    p = Path(state) / STUCK
+    old = hx._load(p).get("coins") or {}
+    held = getattr(venue, "_held", None) or {}
+    seen = dict(getattr(venue, "stuck_now", None) or {})
+    sent = set(getattr(venue, "whole_sent", None) or ())
+    hour = now.floor("h").isoformat()
+    out = {}
+    for c in sorted(set(old) | set(seen)):
+        if not held.get(c):
+            continue
+        r = dict(old.get(c) or {})
+        if c in seen:
+            if r.get("hour") != hour:
+                r["n"], r["hour"] = int(r.get("n", 0)) + 1, hour
+            r.setdefault("since", now.isoformat())
+            r["usd"] = round(float(seen[c]), 2)
+            out[c] = r
+        elif r and (c in sent or not cycle_ran):
+            out[c] = r
+    hx._save(p, {"ran": now.isoformat(), "coins": out})
+    return out
+
+
+def stuck_alerts(state: Path) -> List[str]:
+    """hl_status's alert lines for whole closes stuck STUCK_AFTER_H or more hourly passes. Unreadable: none."""
+    try:
+        coins = hx._load(Path(state) / STUCK).get("coins") or {}
+    except (OSError, ValueError):
+        return []
+    out = []
+    for c, r in sorted(coins.items()):
+        try:
+            n, usd = int(r.get("n", 0)), float(r.get("usd") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if n >= STUCK_AFTER_H:
+            how = (f"retried every hour, escalating (up to {STUCK_SLIP_MAX:.0%})" if exit_on() else
+                   f"retried every hour at {CLOSE_SLIP_MAX:.0%}; escalation is off ({EXIT_SWITCH.as_posix()} absent)")
+            out.append(f"testnet copy: whole close of {c} (${usd:,.0f}) found nothing to trade against for {n} hourly passes since "
+                       f"{str(r.get('since'))[:16]} UTC, and pays testnet funding while held; {how}")
+    return out
+
+
+def funding_on() -> bool:
+    """The owner's switch for moving legs that pay testnet funding to the paper shadow (FUNDING_SWITCH). NEEDS OWNER GO."""
+    return FUNDING_SWITCH.exists()
+
+
+def testnet_rates(post: Callable) -> Dict[str, float]:
+    """The testnet's own funding rate an hour for each main-venue market, as the account is charged it."""
+    meta, ctx = _info(post, {"type": "metaAndAssetCtxs"})
+    return {u["name"]: float(c.get("funding") or 0.0) for u, c in zip(meta["universe"], ctx)}
 
 
 def _geared(o: Order, g: float) -> Order:
@@ -274,7 +374,7 @@ class StackTestnetVenue(Venue):
 
     def no_book(self, now: Optional[pd.Timestamp] = None) -> Set[str]:
         """Coins whose testnet order found no resting orders within the last NO_BOOK_HOURS."""
-        now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+        now = now if now is not None else (self.__dict__.get("pass_now") or pd.Timestamp.now(tz="UTC").tz_localize(None))
         out = set()
         for c, t in hx._load(self.state / NO_BOOK).items():
             try:
@@ -284,12 +384,74 @@ class StackTestnetVenue(Venue):
                 continue
         return out
 
+    def funding_moved(self, now: Optional[pd.Timestamp] = None) -> Set[str]:
+        """Coins moved to the shadow for testnet funding (FUNDING_SWITCH) within the last TN_FUNDING_HOLD_H. Without the switch: none."""
+        if not funding_on():
+            return set()
+        now = now if now is not None else (self.__dict__.get("pass_now") or pd.Timestamp.now(tz="UTC").tz_localize(None))
+        out = set()
+        for c, r in (hx._load(Path(self.state) / TN_FUNDING).get("moved") or {}).items():
+            try:
+                if now - pd.Timestamp(r["since"]) < pd.Timedelta(hours=TN_FUNDING_HOLD_H):
+                    out.add(c)
+            except (ValueError, TypeError, KeyError):
+                continue
+        return out
+
+    def testnet_funding(self, now: pd.Timestamp, rates: Optional[Dict[str, float]] = None) -> List[str]:
+        """NEEDS OWNER GO (FUNDING_SWITCH). Records this hour's testnet funding print against each real leg held (its side from the last
+        account read) and marks a leg that paid TN_FUNDING_RATE or more against it for TN_FUNDING_PRINTS hourly prints in a row. Returns
+        the legs marked now. Keeps the rates for readmit(). The HYPE hedge is never moved by this."""
+        rates = testnet_rates(self._post) if rates is None else rates
+        self.__dict__["tn_rates"] = rates
+        p = Path(self.state) / TN_FUNDING
+        s = hx._load(p)
+        moved = dict(s.get("moved") or {})
+        hour = now.floor("h")
+        prints, new = {}, []
+        for c, q in sorted((getattr(self, "_held", None) or {}).items()):
+            if not q or c == hx.HEDGE_COIN or c not in rates or not self.real_coin(c):
+                continue
+            side = 1 if q > 0 else -1
+            old = (s.get("prints") or {}).get(c) or {}
+            hrs = ({h: v for h, v in (old.get("hours") or {}).items() if pd.Timestamp(h) >= hour - pd.Timedelta(hours=TN_FUNDING_PRINTS)}
+                   if old.get("side") == side else {})
+            hrs[hour.isoformat()] = side * float(rates[c])
+            recent = [hrs.get((hour - pd.Timedelta(hours=k)).isoformat()) for k in range(TN_FUNDING_PRINTS)]
+            if all(v is not None and v >= TN_FUNDING_RATE for v in recent):
+                moved[c] = {"since": now.isoformat(), "side": side, "rate": float(rates[c])}
+                new.append(c)
+            else:
+                prints[c] = {"side": side, "hours": hrs}
+        hx._save(p, {"ran": now.isoformat(), "rate": TN_FUNDING_RATE, "prints": prints, "moved": moved})
+        return new
+
+    def _testnet_against(self, c: str, q: float) -> float:
+        """The testnet funding this pass read against a position of q in c, a share an hour; 0 when not read."""
+        r = (self.__dict__.get("tn_rates") or {}).get(c)
+        return (1 if q > 0 else -1) * float(r) if r is not None and q else 0.0
+
     def drop_no_book(self, held: Mapping[str, float], now: Optional[pd.Timestamp] = None) -> Set[str]:
-        """Moves the empty-book coins this account does not hold to the shadow for this cycle. Returns those moved."""
-        moved = {c for c in self.no_book(now) if c in self.listed and not held.get(c)}
+        """Moves the empty-book coins this account does not hold to the shadow for this cycle (and, with FUNDING_SWITCH, the coins moved
+        for testnet funding). Returns those moved."""
+        moved = {c for c in self.no_book(now) | self.funding_moved(now) if c in self.listed and (not held.get(c) or self.dust(c, held[c]))}
         self.listed -= moved
         self._m = None
         return moved
+
+    def dust(self, coin: str, q: float) -> bool:
+        """A real position (account units) worth less than the venue's minimum order at the testnet's price: too small to trade on its
+        own. Left in a market with no book (SPX, 2026-11-18: $0.37), it used to count as held, so the market was never handed to the
+        shadow, balance_real zeroed the leg, and the strategy's ~$5k SPX short was carried by neither book. Unpriced: not dust."""
+        if not q:
+            return False
+        px = (self.__dict__.get("_marks") or {}).get(coin)
+        if not px:
+            try:
+                px = float(self._testnet_mids().get(coin) or 0.0)
+            except Exception:                                      # requests and ccxt raise many types; unpriced is not dust
+                px = 0.0
+        return bool(px) and abs(float(q)) * px < MIN_ORDER_USD
 
     def _mark_no_book(self, coin: str) -> None:
         p = self.state / NO_BOOK
@@ -318,12 +480,15 @@ class StackTestnetVenue(Venue):
         marks = hx._load(self.state / NO_BOOK)
         main = self.shadow.mids()
         back: List[str] = []
+        kept_out = self.funding_moved(now)                         # FUNDING_SWITCH only: empty without it
         legs = sorted(((c, float(q)) for c, q in self.shadow.s["qty"].items()
                        if q and c in self.markets and c not in self.iso_only and not se.isolated(c, modes)),
                       key=lambda r: abs(r[1]) * float(main.get(r[0]) or 0.0))          # the smallest first: the ones a thin book takes whole
         for c, q in legs:
             if len(back) >= READMIT_MAX:
                 break
+            if c in kept_out or (funding_on() and self._testnet_against(c, q) >= TN_FUNDING_RATE / 2):
+                continue                                           # the testnet would charge it funding mainnet does not
             try:
                 if c in marks and now - pd.Timestamp(marks[c]) < pd.Timedelta(hours=READMIT_WAIT_H):
                     continue
@@ -355,7 +520,8 @@ class StackTestnetVenue(Venue):
         tc.require_testnet(self.ex)
 
     def real_coin(self, c: str) -> bool:
-        """A leg the shadow already holds stays there until closed, so one market is never split between two books."""
+        """A leg the shadow already holds stays there until closed, so one market is never split between two books, except for dust
+        under the minimum the account could not close (drop_no_book): the runner sees the two as one position (account())."""
         return c in self.listed and not self.shadow.s["qty"].get(c)
 
     def _testnet_mids(self) -> Dict[str, float]:
@@ -408,6 +574,10 @@ class StackTestnetVenue(Venue):
         self._held = dict(pos)
         return eq, pos
 
+    def limit_equity(self) -> float:
+        """The account's own value, without the paper shadow's P&L: hl_core_exec checks the drawdown and day-loss limits on it too."""
+        return self.real_account()[0]
+
     def account(self):
         eq, pos = self.real_account()
         sh_eq, sh_pos = self.shadow.account()                      # the shadow starts at 0, so its equity is its P&L
@@ -424,16 +594,20 @@ class StackTestnetVenue(Venue):
         Ungeared, only the first step applies."""
         from . import stack_exec as se
         listed, held = getattr(self, "listed", None), getattr(self, "_held", None) or {}
+        targets_in = dict(targets["binance_sleeve_perps"])
         if listed is not None:                                     # an isolated-only market the account does not hold: the shadow carries the leg from
             for c, w in targets["binance_sleeve_perps"].items():   # this pass on. Before 2026-11-17 its weight was only set to zero, so the leg was
                 if (w and c != hx.HEDGE_COIN and c in listed and not held.get(c) and self.real_coin(c)      # held nowhere (ASTER, ZK, ZRO, W, CASHCAT:
                         and (c in self.iso_only or se.isolated(c, modes))):                                  # 9 % of the book, not traded at all)
                     listed.discard(c)
                     self._m = None
-        stuck = self.no_book()                                     # held for real, but its orders cannot fill: closed, then the shadow takes it
+        stuck = self.no_book() | self.funding_moved()              # held for real, but its orders cannot fill (or, FUNDING_SWITCH, it pays testnet
+                                                                   # funding): closed, then the shadow takes it
         perps = {c: (0.0 if c != hx.HEDGE_COIN and self.real_coin(c) and (c in self.iso_only or c in stuck or se.isolated(c, modes)) else w)
                  for c, w in targets["binance_sleeve_perps"].items()}
         targets = {**targets, "binance_sleeve_perps": perps}
+        self.__dict__["handing"] = sorted(c for c, w in targets["binance_sleeve_perps"].items()   # closed here for the shadow to carry (HANDOFF)
+                                          if not w and held.get(c) and float(targets_in.get(c) or 0.0))
         if self.gear == 1.0:                                       # ungeared: isolated-only markets still go to the shadow (ZRO, ASTER and ZK
             return targets                                         # shorts sat 5-14 % from liquidation at 1x, 2026-11-17), no side balancing
         real = {c: float(w) for c, w in perps.items() if w and c != hx.HEDGE_COIN and self.real_coin(c)}
@@ -608,15 +782,46 @@ class StackTestnetVenue(Venue):
                     break
             return need, got
         cap = OPEN_SLIP_MAX
+        self.__dict__["last_cap"] = (o.coin, cap)
         need, got = reach(cap)
         if o.reduce_only and (need is None or got < amount) and self._closes(o):
-            cap = CLOSE_SLIP_MAX
+            cap = self.close_cap(o.coin)
+            self.__dict__["last_cap"] = (o.coin, cap)
             need, got = reach(cap)
+            if need is None:                                       # for the STUCK record (update_stuck); no order depends on it
+                self.__dict__.setdefault("stuck_now", {})[o.coin] = abs(amount) * o.mid
+            else:
+                self.__dict__.setdefault("whole_sent", set()).add(o.coin)
         if need is None:
             return None, 0.0
         if need + SLIP_ROOM <= float(MAX_SLIPPAGE):                # a normal book: the usual slippage, exactly as before
             return MAX_SLIPPAGE, min(got, amount)
         return f"{min(cap, need + SLIP_ROOM):.4f}", min(got, amount)
+
+    def _book_skip_why(self, o: Order) -> str:
+        """The book skip's reason, naming the band this order was really tried at: a trim was tried at OPEN_SLIP_MAX only, though the
+        line used to say '(2% for a whole close)' for every reduce-only order."""
+        coin, cap = self.__dict__.get("last_cap") or (None, OPEN_SLIP_MAX)
+        whole = coin == o.coin and cap > OPEN_SLIP_MAX
+        return f"{BOOK_SKIP} within {OPEN_SLIP_MAX:.1%} of the price on this book" + (f" ({cap:.0%} for a whole close)" if whole else "")
+
+    def close_cap(self, coin: str) -> float:
+        """The most a whole close of this market may pay: CLOSE_SLIP_MAX, or with the owner's EXIT_SWITCH, once its close has found
+        nothing for STUCK_AFTER_H hourly passes, the next of STUCK_STEPS for each further failed hour, never past STUCK_SLIP_MAX."""
+        if not exit_on():
+            return CLOSE_SLIP_MAX
+        rec = self.__dict__.get("_stuck_rec")
+        if rec is None:
+            try:
+                rec = hx._load(Path(self.state) / STUCK).get("coins") or {}
+            except (OSError, ValueError, AttributeError, TypeError):
+                rec = {}
+            self.__dict__["_stuck_rec"] = rec
+        try:
+            n = int((rec.get(coin) or {}).get("n", 0))
+        except (TypeError, ValueError, AttributeError):
+            n = 0
+        return CLOSE_SLIP_MAX if n < STUCK_AFTER_H else STUCK_STEPS[min(n - STUCK_AFTER_H, len(STUCK_STEPS) - 1)]
 
     def lower_leverage(self, coin: str, sym: str) -> Tuple[Optional[int], str]:
         """Step this market's cross leverage down one notch on the testnet account: (the new leverage, "") or (None, why not) when it is
@@ -652,7 +857,7 @@ class StackTestnetVenue(Venue):
             if slip is None:                                       # nobody to trade with inside the limit: not sent, tried again next cycle
                 if not o.reduce_only:
                     self._mark_no_book(o.coin)
-                why = f"{BOOK_SKIP} within {OPEN_SLIP_MAX:.1%} of the price on this book" + (f" ({CLOSE_SLIP_MAX:.0%} for a whole close)" if o.reduce_only else "")
+                why = self._book_skip_why(o)
                 _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
                                                        "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
                 return Fill(o.coin, False, 0.0, None, why)
@@ -824,7 +1029,7 @@ class StackTestnetVenue(Venue):
             if slip is None:                                       # nobody to trade with inside the limit: not sent, tried again next cycle
                 if not o.reduce_only:
                     self._mark_no_book(o.coin)
-                why = f"{BOOK_SKIP} within {OPEN_SLIP_MAX:.1%} of the price on this book" + (f" ({CLOSE_SLIP_MAX:.0%} for a whole close)" if o.reduce_only else "")
+                why = self._book_skip_why(o)
                 _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side, "qty": o.qty,
                                                        "usd": round(abs(o.qty) * o.mid, 2), "reduce_only": o.reduce_only, "why": why})
                 return Fill(o.coin, False, 0.0, None, why), None
@@ -1158,7 +1363,8 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
         if usdc > limit:
             raise RuntimeError(f"${usdc:,.2f} USDC sits in the testnet spot wallet, outside the perp account's ${perp_eq:,.2f} the book is sized on. "
                                f"Move it to the perp wallet (or out) and the copy starts at the next pass; it does not start with more than ${limit:,.2f} there")
-    venue.drop_no_book(held, now)
+    venue.pass_now = now                                           # the pass's hour, for funding_moved() where no time is passed
+    venue.dropped = venue.drop_no_book(held, now)
     return venue, spot
 
 
@@ -1242,6 +1448,15 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
             drop_exchange()
         return _status(state, {"ran": now.isoformat(), "status": "fallback_paper", "reason": f"TESTNET NOT STARTED, paper only: {type(e).__name__}: {str(e)[:300]}"})
     back: List[str] = []
+    funding_moves: List[str] = []
+    if funding_on() and not limits_only:                           # NEEDS OWNER GO: legs paying the testnet's own funding go to the shadow
+        try:
+            funding_moves = venue.testnet_funding(now)
+        except Exception as e:                                     # no testnet rates this hour: nothing is moved, and the next pass reads again
+            funding_moves = []
+            venue.__dict__["tn_rates_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        if funding_moves and not (state / "HALT").exists():
+            kw = {**kw, "force": True}                             # closed on the account now; HANDOFF opens it on the shadow next pass
     if not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists():
         try:
             back = venue.readmit(now)
@@ -1249,6 +1464,16 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
             back = []
         if back:
             kw = {**kw, "force": True}                             # trade this pass, so the legs are opened on the account in the hour they left the shadow
+    handed: List[str] = []
+    if not limits_only and not (state / "HALT").exists():
+        try:
+            held_now = getattr(venue, "_held", None) or {}
+            handed = sorted(c for c in (hx._load(state / HANDOFF).get("coins") or [])
+                            if (not held_now.get(c) or venue.dust(c, held_now[c])) and not venue.shadow.s["qty"].get(c))
+        except (OSError, ValueError, TypeError, AttributeError):
+            handed = []
+        if handed:
+            kw = {**kw, "force": True}                             # the account closed it last pass for the shadow: open it there now
     tries = hx._load(state / PARTIAL) if not limits_only else {}
     if not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists() and any(int(n) < PARTIAL_TRIES for n in tries.values()):
         kw = {**kw, "force": True}                                 # the last pass left a leg part-filled: take the next slice this hour
@@ -1274,6 +1499,11 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
                        **({"notes": sorted({n for b in log for n in b.get("notes", [])})[:3]} if any(b.get("notes") for b in log) else {})}
     if back:
         st["returned"] = back
+    if handed:
+        st["handed_to_shadow"] = handed
+    if funding_on() and not limits_only:
+        st["testnet_funding"] = {"moved_now": funding_moves, "held_out": sorted(venue.funding_moved(now)),
+                                 **({"error": venue.__dict__["tn_rates_error"]} if venue.__dict__.get("tn_rates_error") else {})}
     if not limits_only:                                            # markets part-filled again count one more hour; the rest are done
         left = {c: int(tries.get(c, 0)) + 1 for c in sorted(venue.partial)}
         hx._save(state / PARTIAL, left)
@@ -1288,6 +1518,18 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         save_owned(venue, spot, state)
         _, pos = venue.account()
         st.update(real_legs=sorted(c for c in pos if venue.real_coin(c)), shadow_legs=sorted(c for c in pos if not venue.real_coin(c)))
+        try:                                                       # HANDOFF: legs closed this pass for the shadow, now off the account
+            gone = [c for c in (venue.__dict__.get("handing") or []) if not (venue._held or {}).get(c) or venue.dust(c, venue._held[c])]
+            if not limits_only or gone:
+                hx._save(state / HANDOFF, {"ran": now.isoformat(), "coins": gone})
+        except Exception:                                          # timing only: the next trading pass still moves the leg
+            pass
+        try:                                                       # a record only (STUCK): what is held was just read, by venue.account()
+            stuck = update_stuck(state, venue, now, cycle_ran="orders" in rec)
+            if stuck:
+                st["stuck_exits"] = {c: r["n"] for c, r in stuck.items()}
+        except Exception as e:                                     # the cycle and its snapshot stand
+            st["stuck_exits"] = f"not recorded: {type(e).__name__}: {str(e)[:120]}"
         try:                                                       # testnet and mainnet prices of what is held, for the gap measurement
             if amend_journal(state / "journal.jsonl", rec, "marks", venue.journal_marks(pos)):
                 st["marks"] = "journal"

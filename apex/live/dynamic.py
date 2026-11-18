@@ -60,7 +60,10 @@ ADMIT_SHARPE, ADMIT_DD = 1.0, 0.05
 ADMIT_ACTIVE = 10
 CARRY_START, CARRY_MIN, CARRY_MAX, CARRY_STEP = 2.0, 1.0, 3.0, 0.25
 # section 79: confidence. The forward Sharpe is shrunk to a prior by K days of weight; tilting starts at CONF_DAYS
-CONF_K, CONF_DAYS = 90.0, 7
+CONF_K, CONF_DAYS = 90.0, 28
+# 28, not 7 (owner, 2026-11-18, after the review): an annualised Sharpe from 8-12 days runs to 5-17 whatever the sleeve's quality, and
+# even at 8 % weight it pushed bayes_band and both chassis rules to the 1.5x cap. Until a sleeve has 28 scored days its share glides
+# back to its start (one DAY_STEP a day), as section 77 first had it.
 PRIOR = {"bayes_band": 1.0, "chassis_robot_breakout": 1.0, "chassis_refined_gold": 1.0, "trend": 0.5, "ml": 0.5, "macro": 0.5}   # failed: 0.0
 ADMITTED_PRIOR = 0.5
 # section 79: the ML allocator, in shadow until its own record earns the switch
@@ -235,7 +238,9 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
                 share = cur + float(np.clip(goal - cur, -step, step))
                 why = f"confidence {st['days'] / (CONF_K + st['days']):.0%}: Sharpe {st['sharpe']:.2f} shrunk to {est:.2f} (prior {prior:.1f}), goal {goal:.3f}"
             else:
-                share, why = cur, f"starting share: {st['days']} of {CONF_DAYS} days"
+                step = DAY_STEP * base
+                share = cur + float(np.clip(base - cur, -step, step))
+                why = f"starting share: {st['days']} of {CONF_DAYS} days" + (f" (gliding back from {cur:.3f})" if abs(cur - base) > 1e-9 else "")
             cut_until = None
         if over.get(name) == "in" and share == 0.0 and not why.startswith("cut"):
             share, why = (start or ADMIT_SHARE), "switched in by the owner"

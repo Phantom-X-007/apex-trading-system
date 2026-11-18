@@ -103,21 +103,26 @@ def mark_paper(state: Path, mids: Dict[str, float]) -> Tuple[float, Dict[str, fl
     return eq, pos, {**marks, **mids}, marks, _Spot(float(sp.get("qty", 0.0)), float(sp.get("cash", 0.0)))
 
 
-def mark_testnet(state: Path, mids: Dict[str, float], address: str, post: Callable = requests.post):
-    """The testnet copy as StackTestnetVenue sees it: real legs from the testnet's clearinghouse, valued at its own marks, plus the paper shadow."""
+def mark_testnet(state: Path, mids: Dict[str, float], address: str, post: Callable = requests.post, out: Optional[dict] = None):
+    """The testnet copy as StackTestnetVenue sees it: real legs from the testnet's clearinghouse, valued at its own marks, plus the paper shadow.
+    out: if given, out["real"] is set to the account's own value (the limits are checked on it too: hl_core_exec._account_halt)."""
     eq, pos, px, marks, spot = mark_paper(Path(state) / "shadow", mids)
+    real = 0.0
     owned = hx._load(Path(state) / tn.OWNED).get("perp") or {}
     g = tn.gear()                                           # real legs in the runner's units, as StackTestnetVenue.account gives them
     mode = tn.account_mode(post, address)                  # unified: the account's dollars are in the spot wallet (stack_testnet.account_value)
     for dex in [""] + (["xyz"] if any(c.startswith("xyz:") for c in owned) else []):
         v, _, j = tn.account_value(post, address, dex, mode)
         eq += v
+        real += v
         for a in j.get("assetPositions") or []:
             p = a.get("position") or {}
             q = float(p.get("szi") or 0.0)
             if q:
                 pos[p["coin"]] = pos.get(p["coin"], 0.0) + q / g
                 px[p["coin"]] = abs(float(p.get("positionValue") or 0.0) / q)
+    if out is not None:
+        out["real"] = real
     return eq, pos, px, marks, spot
 
 
@@ -153,9 +158,10 @@ def check(runner: str, now: Optional[pd.Timestamp] = None, mids: Optional[Dict[s
         return {"status": "held", "reason": "the testnet copy is held after a refusal"}
     mids = mids if mids is not None else fetch_mids(post, builder=True)
     out = {"ran": now.isoformat(), "runner": runner, "testnet": testnet, "status": "ok", "reasons": [], "moves": []}
+    acct: dict = {}
     try:
         if testnet:
-            eq, pos, px, marks, spot = mark_testnet(d, mids, env.get("HL_TESTNET_ADDRESS", "").strip(), post)
+            eq, pos, px, marks, spot = mark_testnet(d, mids, env.get("HL_TESTNET_ADDRESS", "").strip(), post, out=acct)
         else:
             eq, pos, px, marks, spot = mark_paper(d, mids)
     except (requests.RequestException, ValueError, KeyError, TypeError) as e:
@@ -185,6 +191,15 @@ def check(runner: str, now: Optional[pd.Timestamp] = None, mids: Optional[Dict[s
         reasons.append(f"drawdown {dd:.1%}")
     if day_loss >= se.MAX_DAY_LOSS:
         reasons.append(f"day loss {day_loss:.1%}")
+    real, rr = acct.get("real"), risk.get("real") or {}
+    if real and real > 0:                                   # the testnet account's own value, as hl_core_exec._account_halt checks it
+        rpeak = max(float(rr.get("peak", real)), real)
+        rdd = 1 - real / rpeak
+        rday = 1 - real / float(rr["day_start"]) if rr.get("day") == str(now.date()) and rr.get("day_start") else 0.0
+        if rdd >= se.MAX_DD:
+            reasons.append(f"real account drawdown {rdd:.1%}")
+        if rday >= se.MAX_DAY_LOSS:
+            reasons.append(f"real account day loss {rday:.1%}")
     use = se.held_margin_use(_View(eq, pos, px), spot, hype, modes if modes is not None else hx._load(se.MODES).get("markets", {}))
     if se.MARGIN_CAP < use < float("inf"):
         reasons.append(f"{se.MARGIN_PREFIX} {use:.2f} over the cap {se.MARGIN_CAP:.2f}")

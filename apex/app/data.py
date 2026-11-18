@@ -1471,7 +1471,7 @@ def _step_summary(name: str, v: Any) -> Tuple[str, str]:
                 bits.append(f"{v['failed']} failed")
             if isinstance(v.get("equity"), (int, float)):
                 bits.append(f"equity ${float(v['equity']):,.2f}")
-            lvl = "bad" if v.get("failed") or st in ("error", "refused") else "muted" if st in ("watched", "off", "not_due") else "ok"
+            lvl = "bad" if v.get("failed") or st in ("error", "refused", "flatten_incomplete") else "muted" if st in ("watched", "off", "not_due") else "ok"
             return ", ".join(bits), lvl
         if all(isinstance(x, str) for x in v.values()) and v:
             vals = list(v.values())

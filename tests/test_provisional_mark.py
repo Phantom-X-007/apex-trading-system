@@ -313,9 +313,10 @@ def test_with_the_flag_the_cut_applies_and_reaches_mainnet_as_a_cut_only(alloc_e
     assert all(with_cut["sleeves"][k] <= without["sleeves"][k] for k in D.START) and with_cut["proposals"] == [] and with_cut["carry"] == without["carry"]
 
 
-def test_over_sixty_days_no_share_is_ever_above_the_rule_without_marks(alloc_env):
+def test_over_sixty_days_no_share_is_ever_above_the_rule_without_marks(alloc_env, monkeypatch):
     """The one path by which a cut could later leave a share higher: a sleeve cut on its mark comes back at its starting share (section 77)
     while the same sleeve, never cut, has by then been tilted below it. allocate holds every share at the unmarked rule's, so it cannot."""
+    monkeypatch.setattr(D, "CONF_DAYS", 7)       # the path needs a tilt before the cut ends; since 2026-11-18 tilts wait 28 days by default
     on, off = alloc_env / "on", alloc_env / "off"
     on.mkdir()
     (on / "MARK_CUTS").write_text("on", encoding="utf-8")

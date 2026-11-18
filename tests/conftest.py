@@ -50,3 +50,17 @@ def no_mainnet_minutes_fetch(monkeypatch):
     monkeypatch.setattr(T, "_start_m1_refresh", lambda coins, start_ms: None)
     monkeypatch.setattr(T, "mainnet_minutes", lambda coin: [])
     monkeypatch.setattr(T, "_trade_mids", lambda coins: {})
+
+
+@pytest.fixture(autouse=True)
+def no_owner_exit_escalation(monkeypatch, tmp_path_factory):
+    """The owner's state/testnet/EXIT_ESCALATE must not reach a test: stuck whole closes are only recorded unless a test creates it."""
+    from apex.live import stack_testnet as tn
+    monkeypatch.setattr(tn, "EXIT_SWITCH", tmp_path_factory.mktemp("exit_escalate") / "EXIT_ESCALATE")
+
+
+@pytest.fixture(autouse=True)
+def no_owner_funding_shadow(monkeypatch, tmp_path_factory):
+    """The owner's state/testnet/FUNDING_SHADOW must not reach a test: no testnet funding is read unless a test creates it."""
+    from apex.live import stack_testnet as tn
+    monkeypatch.setattr(tn, "FUNDING_SWITCH", tmp_path_factory.mktemp("funding_shadow") / "FUNDING_SHADOW")
