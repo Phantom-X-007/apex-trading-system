@@ -161,7 +161,9 @@ def test_verdict_on_synthetic_series(tmp_path, monkeypatch):
     assert early["verdict"] == "COLLECTING"
 
 
-def test_market_check_accepts_its_coins_and_run_scores_it(tmp_path):
+def test_market_check_accepts_its_coins_and_run_scores_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(es, "HL_FUNDING", tmp_path / "no_funding_feed")     # the PC's real data/live_hl must not reach the test (its funding
+                                                                           # stops before these synthetic days and held every day back)
     es.market_check("ma50_trend", es.LAB_COINS)
     assert es.MARKET_OF_RULE["ma50_trend"] == "crypto"
     with pytest.raises(ValueError, match="ma50_trend is a crypto rule"):
