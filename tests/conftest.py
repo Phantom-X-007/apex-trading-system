@@ -41,3 +41,12 @@ def no_mainnet_funding_fetch(monkeypatch):
     """The desk re-prices testnet funding at mainnet's rates, fetched from mainnet in a thread: no test may start that fetch."""
     from apex.app import trading as T
     monkeypatch.setattr(T, "_start_mf_refresh", lambda coins, start_ms: None)
+
+
+@pytest.fixture(autouse=True)
+def no_mainnet_minutes_fetch(monkeypatch):
+    """The desk re-prices the testnet's trades at mainnet's 1-minute closes, fetched in a thread: no test may start that fetch, or read mainnet's mids."""
+    from apex.app import trading as T
+    monkeypatch.setattr(T, "_start_m1_refresh", lambda coins, start_ms: None)
+    monkeypatch.setattr(T, "mainnet_minutes", lambda coin: [])
+    monkeypatch.setattr(T, "_trade_mids", lambda coins: {})

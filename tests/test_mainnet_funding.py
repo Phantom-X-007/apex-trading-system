@@ -69,3 +69,43 @@ def test_no_mainnet_prices_says_so():
     R = T.account_at_mainnet({"ok": True, "open": [{"coin": "SOL", "side": "long", "qty": 1.0, "mark": 1.0, "upnl": 0.0}]},
                              mids_fn=lambda c: (_ for _ in ()).throw(OSError("down")))
     assert R == {"ok": False, "error": "mainnet prices could not be read (OSError)"}
+
+
+def test_the_same_trades_at_mainnet_prices_reprice_every_step():
+    M = 60_000
+    t0 = T0
+    marks0 = {"SOL": (-2.0, 100.0)}                                        # short 2 at the reset, marked 100 on the testnet
+    fills = [{"coin": "SOL", "side": "B", "sz": "1", "px": "98", "time": t0 + 10 * M},          # bought 1 back at the testnet's 98
+             {"coin": "ETH", "side": "B", "sz": "1", "px": "2000", "time": t0 + 20 * M},
+             {"coin": "ETH", "side": "A", "sz": "1", "px": "2010", "time": t0 + 30 * M}]
+    positions = [{"coin": "SOL", "side": "short", "qty": 1.0, "mark": 97.0}]
+    mins = {"SOL": [[t0 - M, 101.0], [t0 + 9 * M, 99.0]], "ETH": [[t0 + 19 * M, 2002.0], [t0 + 29 * M, 2009.0]]}
+    R = T.trades_at_mainnet(fills, marks0, positions, t0, minutes_of=lambda c: mins.get(c, []), mids={"SOL": 98.5})
+    rows = {r["coin"]: r for r in R["rows"]}
+    # testnet: SOL -1*97 - (-2*100) - (+1*98) = 5 ; ETH 0 - 0 - (2000 - 2010) = 10
+    assert rows["SOL"]["testnet"] == pytest.approx(5.0) and rows["ETH"]["testnet"] == pytest.approx(10.0)
+    # mainnet: SOL -1*98.5 - (-2*101) - (1*99) = 4.5 ; ETH -(2002 - 2009) = 7
+    assert rows["SOL"]["mainnet"] == pytest.approx(4.5) and rows["ETH"]["mainnet"] == pytest.approx(7.0)
+    assert R["matched"] == 2 and R["missing"] == []
+
+
+def test_a_coin_without_mainnet_minutes_keeps_its_testnet_figure():
+    R = T.trades_at_mainnet([{"coin": "ONLYTEST", "side": "B", "sz": "1", "px": "3", "time": T0 + 120_000}], {}, [], T0,
+                            minutes_of=lambda c: [], mids={})
+    assert R["missing"] == ["ONLYTEST"] and R["mainnet"] == pytest.approx(R["testnet"]) == pytest.approx(-3.0)
+
+
+def test_minutes_are_fetched_from_the_last_cached_one_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(T.D, "APP", tmp_path)
+    asked = []
+
+    def info(body):
+        r = body["req"]
+        asked.append(r["startTime"])
+        return [{"t": t, "c": "1.5"} for t in range(r["startTime"], min(r["endTime"], T0 + 10 * 60_000), 60_000)]
+    T.refresh_mainnet_minutes(["SOL"], T0, info=info, now_ms=T0 + 10 * 60_000)
+    rows = T.D.jload(T._m1_path("SOL"))["rows"]
+    assert [r[0] for r in rows] == list(range(T0, T0 + 10 * 60_000, 60_000))
+    asked.clear()
+    T.refresh_mainnet_minutes(["SOL"], T0, info=info, now_ms=T0 + 12 * 60_000)
+    assert asked == [T0 + 10 * 60_000]

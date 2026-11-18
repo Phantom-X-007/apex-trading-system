@@ -1390,6 +1390,17 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
             if coins and keep:
                 _start_mf_refresh(coins, track_ms - 3_600_000)
             mf = funding_at_mainnet(tr_funding)
+        tm = None
+        if testnet and track_ms:                           # the same trades at mainnet's prices (see trades_at_mainnet)
+            coins = sorted({str(f.get("coin")) for f in tr_fills} | set(marks0) | {str(p.get("coin")) for p in opens if "spot" not in str(p.get("coin"))})
+            if coins and keep:
+                _start_m1_refresh(coins, track_ms)
+            try:
+                held = [p for p in opens if "spot" not in str(p.get("coin"))]
+                mids = _trade_mids([str(p["coin"]) for p in held]) if held else {}
+                tm = trades_at_mainnet(tr_fills, marks0, held, track_ms, mids=mids)
+            except Exception as e:
+                tm = {"ok": False, "error": f"mainnet prices could not be read ({type(e).__name__})"}
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
                 "equity": eq, "equity_error": st.get("error"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"),
                 "upnl": upnl_now, "upnl_exchange": st.get("upnl"), "rebased": fresh is not None,
@@ -1404,7 +1415,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 "track_since": since or (_iso(min(int(f.get("time") or 0) for f in fills)) if fills else None),
                 "history": history, "history_note": history_note, "transfers": transfers[-50:],
                 "fills": len(rows), "fills_all": len(fills), "funding_payments": len(tr_funding), "funding_payments_all": len(funding),
-                "funding_mainnet": mf,
+                "funding_mainnet": mf, "trades_mainnet": tm,
                 "first": time.strftime("%Y-%m-%d", time.gmtime(first_ms / 1000)) if first_ms is not None else None}
     return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build, watch=[D.APP / "desk.json"])
 
@@ -1487,6 +1498,118 @@ def _start_mf_refresh(coins, start_ms: int) -> None:
         finally:
             _MF_RUNNING["on"] = False
     threading.Thread(target=run, daemon=True, name="mainnet-funding").start()
+
+
+# The same trades at mainnet's prices. Valuing today's positions at mainnet's price while their entries stay at the testnet's mixes two
+# venues (2026-11-18: it read $1,800 worse, mostly from testnet prices that had been off at entry too). The fair comparison re-prices
+# every step: the positions held at the reset at mainnet's price then, every fill since at mainnet's 1-minute close at its time, and what
+# is held now at mainnet's mid now. Fees are unchanged (the same trades pay the same fee rate).
+M1_DIR = "mainnet_1m"
+_M1_RUNNING = {"on": False, "at": 0.0}
+
+
+def _m1_path(coin: str) -> Path:
+    return D.APP / "cache" / M1_DIR / (re.sub(r"[^A-Za-z0-9_.-]", "_", coin) + ".json")
+
+
+def mainnet_minutes(coin: str) -> List[list]:
+    """[[minute open ms, close], ...] sorted, from the cache."""
+    return sorted([int(t), float(c)] for t, c in D.jload(_m1_path(coin)).get("rows") or [])
+
+
+def refresh_mainnet_minutes(coins, start_ms: int, info=None, now_ms: Optional[int] = None) -> dict:
+    """Mainnet 1-minute closes for each coin from its cached last minute (or start_ms) to now, a page of up to 5,000 minutes a read."""
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    ask = info or (lambda body: _info(body, False))
+    out = {}
+    for coin in sorted(set(coins)):
+        p = _m1_path(coin)
+        rows = {int(t): float(c) for t, c in D.jload(p).get("rows") or []}
+        start = (max(rows) + 60_000) if rows else int(start_ms)
+        added, err = 0, None
+        while start < now_ms - 60_000:
+            try:
+                got = ask({"type": "candleSnapshot", "req": {"coin": coin, "interval": "1m", "startTime": start, "endTime": now_ms}}) or []
+            except Exception as e:
+                err = type(e).__name__
+                break
+            fresh = {int(x["t"]): float(x["c"]) for x in got if D.fnum(x.get("c"))}
+            if not fresh:
+                break
+            rows.update(fresh)
+            added += len(fresh)
+            nxt = max(fresh) + 60_000
+            if nxt <= start or len(got) < 4_000:
+                break
+            start = nxt
+        keep_from = int(start_ms) - 3_600_000
+        rows = {t: c for t, c in rows.items() if t >= keep_from}
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _write_atomic(p, json.dumps({"coin": coin, "rows": sorted(rows.items()), "checked": now_ms}))
+        except OSError:
+            pass
+        out[coin] = err or added
+    return out
+
+
+def _trade_mids(coins):
+    return mainnet_mids(coins)
+
+
+def _start_m1_refresh(coins, start_ms: int) -> None:
+    with _MF_LOCK:
+        if _M1_RUNNING["on"] or time.time() - _M1_RUNNING["at"] < 240:
+            return
+        _M1_RUNNING.update(on=True, at=time.time())
+
+    def run():
+        try:
+            refresh_mainnet_minutes(coins, start_ms)
+        except Exception as e:
+            print("mainnet minute refresh failed:", type(e).__name__)
+        finally:
+            _M1_RUNNING["on"] = False
+    threading.Thread(target=run, daemon=True, name="mainnet-minutes").start()
+
+
+def trades_at_mainnet(fills: List[dict], marks0: Dict[str, tuple], positions: List[dict], track_ms: int,
+                      minutes_of=None, mids: Optional[Dict[str, float]] = None) -> dict:
+    """Pure apart from minutes_of. Per coin, the trading P&L since the reset before fees, twice: at the testnet's prices (held at the reset at
+    its saved mark, each fill at its price, held now at the mark now) and at mainnet's (the 1-minute close at or before each moment, held
+    now at mids[coin]). A coin with any mainnet price missing keeps its testnet figure and is named. Positions are signed sizes."""
+    minutes_of = minutes_of or mainnet_minutes
+    q0 = {c: float(v[0]) for c, v in (marks0 or {}).items()}
+    p0 = {c: float(v[1]) for c, v in (marks0 or {}).items()}
+    now = {str(p["coin"]): (float(p["qty"]) * (1 if p.get("side") == "long" else -1), float(p["mark"]))
+           for p in positions or [] if "spot" not in str(p.get("coin")) and D.fnum(p.get("qty")) and D.fnum(p.get("mark"))}
+    by: Dict[str, list] = {}
+    for f in fills or []:
+        c = str(f.get("coin"))
+        sz, px, t = D.fnum(f.get("sz")), D.fnum(f.get("px")), int(f.get("time") or 0)
+        if sz and px and t >= track_ms and not c.startswith("@") and "/" not in c:
+            by.setdefault(c, []).append((t, sz if f.get("side") == "B" else -sz, px))
+    rows, missing = [], []
+    for c in sorted(set(q0) | set(by) | set(now)):
+        fl = by.get(c, [])
+        qn, mk = now.get(c, (0.0, 0.0))
+        tn = qn * mk - q0.get(c, 0.0) * p0.get(c, 0.0) - sum(q * px for _, q, px in fl)
+        mins = minutes_of(c)
+        keys = [m[0] for m in mins]
+
+        def at(t):
+            i = bisect.bisect_right(keys, t - 60_000)        # the last minute that has closed by t
+            return mins[i - 1][1] if i else None
+        need = [at(t) for t, _, _ in fl] + ([at(track_ms)] if q0.get(c) else [])
+        mid = (mids or {}).get(c) if qn else 0.0
+        if any(x is None for x in need) or (qn and not mid):
+            missing.append(c)
+            rows.append({"coin": c, "testnet": tn, "mainnet": tn, "fills": len(fl), "matched": False})
+            continue
+        mn = qn * (mid or 0.0) - (q0.get(c, 0.0) * at(track_ms) if q0.get(c) else 0.0) - sum(q * at(t) for t, q, _ in fl)
+        rows.append({"coin": c, "testnet": tn, "mainnet": mn, "fills": len(fl), "matched": True})
+    return {"ok": True, "rows": sorted(rows, key=lambda r: -abs(r["mainnet"] - r["testnet"])), "testnet": sum(r["testnet"] for r in rows),
+            "mainnet": sum(r["mainnet"] for r in rows), "matched": sum(1 for r in rows if r["matched"]), "coins": len(rows), "missing": missing}
 
 
 def funding_at_mainnet(payments: List[dict], rates_of=mainnet_rates) -> dict:
