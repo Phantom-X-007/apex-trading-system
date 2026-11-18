@@ -1518,6 +1518,10 @@ pages.desk = async (arg, local) => {
   S.view = S.view || deskView();
   const FULL = !real && D.full ? D.full : null, FS = FULL && FULL.ok && S.view !== "account" ? FULL : null;
   const FW = FS ? (FS.windows || {})[S.win] || {} : {}, fsOk = FS && isNum(FW.total);      // a later period whose start was not recorded has no full figure
+  // the full stack's realized split like the account's (closed, fees and costs, funding), so the cards read one set of figures that adds up
+  const FX = fsOk && FW.from_reset && isNum(FW.realized) && isNum(FS.carried_cost) && isNum(W.fees) && isNum(W.funding) && isNum(W.notional) ? FS : null;
+  const fFees = FX ? W.fees + FS.carried_cost : null, fFund = FX ? W.funding + (FS.carried_funding || 0) : null;
+  const fClosed = FX ? FW.realized + fFees - fFund - (FS.carried_other || 0) : null;
   const viewSeg = FULL ? `<div class="seg view" title="Full stack: the account plus the legs carried in simulation at mainnet prices. Account only: the testnet account's real fills.">${[["full", "Full stack (real + simulated)"], ["account", "Account only"]].map(([k, l]) => `<button data-view="${k}" class="${S.view === k || (k === "full" && S.view !== "account") ? "on" : ""}">${l}</button>`).join("")}</div>` : "";
   const E = D.engine || {}, CV = (A.curves || {})[S.win] || {}, R0 = D.risk || {}, opens = (A.open || []).filter((p) => !/spot/.test(p.coin));
   const tot = fsOk ? FW.total : W.total_pnl, eqShown = FS ? FS.equity : A.equity, eq0 = isNum(tot) && isNum(eqShown) ? eqShown - tot : null;
@@ -1549,7 +1553,7 @@ pages.desk = async (arg, local) => {
   const FWt = FULL && FULL.ok ? (FULL.windows || {}).track || {} : {}, fullPct = isNum(FWt.total) && isNum(FULL.equity) && FULL.equity - FWt.total > 0 ? FWt.total / (FULL.equity - FWt.total) : null;
   const gearX = (FULL && FULL.gear) || E.gear || 1;
   const compare = !real && fromStart(A, S.win) && D.compare ? `<span class="dk-s dk-compare" id="dk-compare" title="${esc(CP.ok ? `${CP.runner}: $10,000 in simulation at mainnet prices with modelled costs, at the stack's base size, from ${money(CP.base_equity)} at ${resetStamp(CP.base_at)}. The mainnet pilot holds neither the HYPE hedge nor the isolated builder markets. Not part of either figure.` : CP.error || "")}">
-      account <b>${pc(acctPct)}</b> · full stack <b>${pc(fullPct)}</b> · paper at mainnet prices <b>${CP.ok ? pc(CP.return) : "–"}</b>${CP.ok && isNum(CP.margin_use) ? ` <i>(margin in use ${Math.round(CP.margin_use * 100)}% of 80% allowed)</i>` : ""}${CP.ok && gearX > 1 ? ` <i>(≈${pc(CP.return * gearX)} at ${num(gearX, 0)}x)</i>` : ""}${CP.ok ? "" : ` <i>${esc(CP.error || "")}</i>`}</span>` : "";
+      account <b>${pc(acctPct)}</b> · full stack <b>${pc(fullPct)}</b> · paper at mainnet prices <b>${CP.ok ? pc(CP.return) : "–"}</b>${CP.ok && isNum(CP.margin_use) ? ` <i>(sized to use ${Math.round(CP.margin_use * 100)}% of its margin; the ceiling is 80%)</i>` : ""}${CP.ok && gearX > 1 ? ` <i>(≈${pc(CP.return * gearX)} at ${num(gearX, 0)}x)</i>` : ""}${CP.ok ? "" : ` <i>${esc(CP.error || "")}</i>`}</span>` : "";
   // From the tracking start the open part is the open P&L shown on the tile; what is left over, if anything, is named.
   const openPart = W.exact && isNum(W.open_pnl) ? W.open_pnl : W.open_change;
   const other = W.exact && isNum(W.residual) && Math.abs(W.residual) >= 0.005 ? ` · other ${signed$(W.residual)}` : "";
@@ -1593,12 +1597,14 @@ pages.desk = async (arg, local) => {
       <div><span>Full stack</span><b>${signed$(FW.total)}</b><i>${esc(PL)}</i></div>
     </div>` : ""}
     <div class="dk-kpis">
-      <div><span>Realized${fsOk && isNum(FW.realized) ? ", full stack" : FS ? ", account" : ""}</span><b>${signed$(fsOk && isNum(FW.realized) ? FW.realized : W.net_realized)}</b><i>closed − fees + funding · ${esc(PL)}</i></div>
-      <div><span>Open P&L now${FS ? ", full stack" : ""}</span><b>${signed$(FS ? FS.upnl : A.upnl)}</b><i>${FS ? `${num(opens.length, 0)} on the account ${signed$(A.upnl)} + ${num(FS.legs, 0)} carried ${signed$(FS.carried_upnl)}` : `${num(opens.length, 0)} positions${A.rebased ? ` · ${esc(PT)}` : ""}`}</i>${A.rebased && isNum(A.upnl_exchange) ? `<i class="orig">${signed$(A.upnl_exchange)} from original entry</i>` : ""}</div>
-      <div><span>Fees</span><b>${isNum(W.fees) ? "−" + money(W.fees) : DASH}</b><i>${isNum(W.notional) && W.notional ? (W.fees / W.notional * 1e4).toFixed(1) + " bp of volume" : ""}</i></div>
+      <div><span>Realized${fsOk && isNum(FW.realized) ? ", full stack" : FS ? ", account" : ""}</span><b>${signed$(fsOk && isNum(FW.realized) ? FW.realized : W.net_realized)}</b><i>${FX ? `closed ${signed$(fClosed)} − fees ${money(fFees)} + funding ${signed$(fFund)}${Math.abs(FS.carried_other) >= 0.01 ? ` + other ${signed$(FS.carried_other)}` : ""}` : `closed − fees + funding · ${esc(PL)}`}</i></div>
+      <div><span>Open P&L now${FS ? ", full stack" : ""}</span><b>${signed$(FS ? FS.upnl : A.upnl)}</b><i>${FS ? `${num(opens.length, 0)} on the account ${signed$(A.upnl)} + ${num(FS.legs, 0)} carried ${signed$(FS.carried_upnl)}` : `${num(opens.length, 0)} positions${A.rebased ? ` · ${esc(PT)}` : ""}`}</i>${A.rebased && isNum(A.upnl_exchange) ? `<i class="orig">${FS ? "account: " : ""}${signed$(A.upnl_exchange)} from each position's original entry, before the reset</i>` : ""}</div>
+      ${FX ? `<div><span>Fees and costs, full stack</span><b>−${money(fFees)}</b><i>account ${money(W.fees)} + carried ${money(FS.carried_cost)} (modelled)</i></div>
+      <div><span>Funding, full stack</span><b>${signed$(fFund)}</b><i>account ${signed$(W.funding)} + carried ${signed$(FS.carried_funding || 0)}</i></div>
+      <div><span>Volume, full stack</span><b>${money(W.notional + FS.carried_volume, 0)}</b><i>account ${money(W.notional, 0)} + carried ${money(FS.carried_volume, 0)}</i></div>` : `<div><span>Fees</span><b>${isNum(W.fees) ? "−" + money(W.fees) : DASH}</b><i>${isNum(W.notional) && W.notional ? (W.fees / W.notional * 1e4).toFixed(1) + " bp of volume" : ""}</i></div>
       <div><span>Funding</span><b>${signed$(W.funding)}</b><i>paid to hold positions</i></div>
-      <div><span>Volume</span><b>${isNum(W.notional) ? money(W.notional, 0) : DASH}</b><i>${num(W.fills || 0, 0)} fills</i></div>
-      <div><span>Closed positions</span><b>${num(W.closed || 0, 0)}</b><i>${num(W.wins || 0, 0)} won · ${num(W.losses || 0, 0)} lost${W.closed ? " · PF " + pf(W.profit_factor) : ""}</i></div>
+      <div><span>Volume</span><b>${isNum(W.notional) ? money(W.notional, 0) : DASH}</b><i>${num(W.fills || 0, 0)} fills</i></div>`}
+      <div><span>Closed positions${FS ? ", account" : ""}</span><b>${num(W.closed || 0, 0)}</b><i>${num(W.wins || 0, 0)} won · ${num(W.losses || 0, 0)} lost${W.closed ? " · PF " + pf(W.profit_factor) : ""}</i></div>
     </div>`;
   const tabs = [["live", "Live"], ["positions", "Positions"], ["risk", "Risk"], ["books", "Models"], ["strategies", "Strategies"]];
   const acctName = real ? "Mainnet account" : "Main account";

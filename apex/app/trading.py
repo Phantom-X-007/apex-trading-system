@@ -14,6 +14,7 @@ fill that opened it to the fill that closed it.
 from __future__ import annotations
 
 import bisect
+import hashlib
 import calendar
 import json
 import os
@@ -1835,7 +1836,9 @@ def shadow_view(mids_fn=None) -> dict:
             c = r["coin"].replace(" spot", "")
             r["why"] = ("the hedge, simulated by design" if c == HEDGE else "isolated margin only: kept simulated" if (c.startswith("xyz:") and not r["pilot"])
                         else "an order of its found no one to trade with on the testnet" if c in marked else None)
-        key = "sh:" + tn
+        # the curve's points are carried figures counted from this baseline: keyed by it, so a corrected or new baseline never draws
+        # on points counted from an old one (2026-11-18: points from before the baseline's correction drew a +$480 spike)
+        key = "sh:" + tn + (("@" + hashlib.sha1(json.dumps(base, sort_keys=True, default=str).encode()).hexdigest()[:10]) if base else "")
         if not stale:                                          # every held leg at a price read just now: a point of the curve
             log_equity(key, now_ms, S["total"], allow_zero=True)
         G = gear_since(since_ms)
@@ -1952,8 +1955,9 @@ def full_stack(A: dict, S: dict) -> dict:
             if len(pts) > 600:                                  # every n-th recorded point, and always the last
                 step = -(-len(pts) // 600)
                 pts = pts[:-1][::step] + [pts[-1]]
-            if from_reset and pts and pts[0][0] > s_ms:
-                pts.insert(0, [s_ms, 0.0])                      # at the reset both counts are zero by definition
+            if from_reset and pts and s_ms < pts[0][0] <= s_ms + 600_000:
+                pts.insert(0, [s_ms, 0.0])                      # at the reset both counts are zero by definition; over a longer unrecorded
+                                                                # stretch a straight line from zero would hide what the account did, so none
         first = pts[1][0] if (from_reset and len(pts) > 1 and pts[0][1] == 0.0 and pts[0][0] == s_ms) else (pts[0][0] if pts else None)
         if k in (A.get("curves") or {}):
             curves[k] = {"pnl": pts, "first_recorded": _iso(first) if first is not None else None,
@@ -1966,7 +1970,10 @@ def full_stack(A: dict, S: dict) -> dict:
     return {"ok": True, "at": A.get("at"), "since": tr.get("since"), "account": acct, "carried": carried, "total": total,
             "carried_held": S["held"], "carried_not_held": S["not_held"], "carried_unsplit": S["unsplit"], "carried_funding": S.get("funding"),
             "realized": (tr.get("net_realized") + S["realized"]) if tr.get("net_realized") is not None else None, "upnl": upnl,
-            "account_upnl": a_upnl, "carried_upnl": S["open"], "equity": feq, "account_equity": eq,
+            "account_upnl": a_upnl, "carried_upnl": S["open"],
+            # the carried legs' realized part split the way the account's is (closed, costs, funding), so the cards can show each in full
+            "carried_closed": sum(r.get("gross") or 0.0 for r in S["rows"]), "carried_cost": sum(r.get("cost") or 0.0 for r in S["rows"]),
+            "carried_volume": sum(r.get("volume") or 0.0 for r in S["rows"]), "carried_other": S.get("other") or 0.0, "equity": feq, "account_equity": eq,
             "by_coin": sorted(by, key=lambda r: -r["total"]), "open": opens, "windows": windows, "curves": curves, "exposure": X,
             "carried_gross": sum(abs(r["value"] or 0.0) for r in carried_open),
             "legs": len(carried_open), "priced": S.get("priced"), "stale": list(S.get("stale") or []), "marked_at": S.get("marked_at"),

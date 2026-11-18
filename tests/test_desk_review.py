@@ -435,3 +435,21 @@ def test_the_pieces_of_one_order_are_applied_in_the_exchanges_sequence_not_by_tr
     ep = T.episodes(fills, "b", rebase={}, rebase_ms=reset)
     e = ep["open_episodes"]["AAVE"]
     assert e["avg"] == pytest.approx((10.42 * 100.5 + 4.0 * 101 + 2.0 * 101.5) / 16.42)
+
+
+def test_the_full_stacks_realized_splits_into_closed_costs_and_funding_that_add_up(out):
+    S = {**shadow(), "ok": True, "readings": []}
+    Fs = T.full_stack(out, S)
+    split = Fs["carried_closed"] - Fs["carried_cost"] + (S.get("funding") or 0.0) + Fs["carried_other"]
+    assert split == pytest.approx(S["realized"]) and Fs["carried_volume"] == pytest.approx(sum(r["volume"] for r in S["rows"]))
+
+
+def test_a_long_unrecorded_stretch_after_the_reset_is_not_drawn_as_a_straight_line(out):
+    acc = [[T0, 0.0], [T0 + 3 * 3_600_000, -50.0], [T0 + 3 * 3_600_000 + 60_000, -40.0]]
+    A = {**out, "curves": {**out["curves"], "track": {**out["curves"]["track"], "pnl": acc}}}
+    late = {**shadow(), "ok": True, "readings": [[T0 + 3 * 3_600_000, 5.0]]}
+    pts = T.full_stack(A, late)["curves"]["track"]["pnl"]
+    assert pts and pts[0][0] == T0 + 3 * 3_600_000                     # starts where the carried figure was first recorded
+    soon = {**shadow(), "ok": True, "readings": [[T0 + 120_000, 5.0]]}
+    A2 = {**out, "curves": {**out["curves"], "track": {**out["curves"]["track"], "pnl": [[T0, 0.0], [T0 + 120_000, 1.0], [T0 + 180_000, 2.0]]}}}
+    assert T.full_stack(A2, soon)["curves"]["track"]["pnl"][0] == [T0, 0.0]   # a short wait: the reset's zero is kept
