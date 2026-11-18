@@ -453,3 +453,59 @@ def test_a_long_unrecorded_stretch_after_the_reset_is_not_drawn_as_a_straight_li
     soon = {**shadow(), "ok": True, "readings": [[T0 + 120_000, 5.0]]}
     A2 = {**out, "curves": {**out["curves"], "track": {**out["curves"]["track"], "pnl": [[T0, 0.0], [T0 + 120_000, 1.0], [T0 + 180_000, 2.0]]}}}
     assert T.full_stack(A2, soon)["curves"]["track"]["pnl"][0] == [T0, 0.0]   # a short wait: the reset's zero is kept
+
+
+def test_the_carried_closes_are_counted_like_the_accounts_closed_positions():
+    shut = []
+    T._walk(0.0, 0.0, [(1, 2.0, 100.0), (-1, 1.0, 110.0), (-1, 1.0, 120.0), (-1, 1.0, 90.0), (1, 1.0, 80.0)], 0.0, shut)
+    # long 2 at 100, sold 1 at 110 and 1 at 120 (+30, one close); short 1 at 90, bought back at 80 (+10, a second close)
+    assert shut == [pytest.approx(30.0), pytest.approx(10.0)]
+    shut = []
+    T._walk(0.0, 0.0, [(1, 1.0, 100.0), (-1, 2.0, 90.0), (1, 1.0, 95.0)], 10.0, shut)          # a flip closes one and opens the next
+    assert len(shut) == 2 and shut[0] == pytest.approx(-10.0 - 0.1 - 0.09) and shut[1] == pytest.approx(-5.0 - 0.09 - 0.095)
+
+
+def test_the_accounts_reads_are_sent_together(monkeypatch):
+    import threading
+    seen, gate = [], threading.Barrier(3, timeout=5)
+
+    def info(body):
+        gate.wait()                                         # each answer waits for the other two: only reads sent together get past
+        seen.append(body["type"])
+        return {"clearinghouseState": {"marginSummary": {"accountValue": "100"}, "assetPositions": []},
+                "spotClearinghouseState": {"balances": [{"coin": "USDC", "total": "100", "hold": "0"}]},
+                "userAbstraction": "unifiedAccount"}[body["type"]]
+    st = T.account_state("0xabc", True, info)
+    assert st["equity"] == 100.0 and sorted(seen) == ["clearinghouseState", "spotClearinghouseState", "userAbstraction"]
+
+
+def test_the_carried_curve_is_drawn_from_the_reset_with_the_rebuilt_stretch_before_recording_began(copy, desk_file, monkeypatch):
+    import hashlib
+    base = {"runner": "stack_x", "positions": {}, "funding_paid": 10.0, "spot": [0, 40.0]}
+    desk_file(testnet_baseline_shadow=base)
+    tmp, _ = copy()
+    key = "sh:stack_x@" + hashlib.sha1(json.dumps(base, sort_keys=True, default=str).encode()).hexdigest()[:10]
+    first = T0 + 3 * 3_600_000
+    (tmp / T.EQ_LOG).write_text(json.dumps({"k": key, "t": first, "eq": 5.0}) + "\n")
+    started = []
+    monkeypatch.setattr(T, "_start_backfill", lambda k, *a: started.append(k))
+    S = T.shadow_view(mids_fn=ALL_MIDS)
+    assert started == [key] and S["rebuilt_until"] is None          # not rebuilt yet: asked for once, off the request path
+    (tmp / T.CARRIED_BACKFILL).write_text(json.dumps({"key": key, "points": [[T0, 0.0], [T0 + 300_000, 1.0], [first - 300_000, 4.0]]}))
+    T._EQ.clear()
+    S = T.shadow_view(mids_fn=ALL_MIDS)
+    assert [r[0] for r in S["readings"]][:2] == [T0, T0 + 300_000] and S["readings"][-1][0] >= first and S["rebuilt_until"]
+
+
+def test_what_earned_and_what_cost_adds_up_to_the_full_stack_and_puts_the_hedge_on_its_own(out):
+    S = {**shadow(), "ok": True, "readings": []}
+    F = T.full_stack(out, S)
+    R = T.attribution(out, S, F)
+    g = {x["key"]: x for x in R["groups"]}
+    assert R["ok"] and R["total"] == pytest.approx(F["total"])
+    assert g["account"]["total"] == pytest.approx(F["account"])
+    from tests.test_desk_reset import SH_ROWS
+    assert g["hedge"]["total"] == pytest.approx(sum(v for k, v in SH_ROWS.items() if k.startswith("HYPE")))
+    for x in R["groups"]:
+        assert x["total"] == pytest.approx(x["closed"] - x["costs"] + x["funding"] + x["open"] + x["other"])
+    assert R["before_costs"] - R["costs"] + R["funding"] + sum(x["other"] for x in R["groups"]) == pytest.approx(R["total"])

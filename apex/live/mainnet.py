@@ -293,6 +293,39 @@ def _item(key: str, ok: bool, label: str, detail: str = "") -> dict:
     return {"key": key, "ok": bool(ok), "label": label, "detail": detail}
 
 
+# Who acts when a readiness item is red, and what to do, in plain words for the owner's phone. "owner": only the owner can do it.
+# "system": it clears by itself at a later check. Wording only: nothing here arms, sends, or changes a limit or a check. {cap},
+# {phrase} and {min} are filled in by ready_who from the config and the constants above.
+READY_WHO: Dict[str, Dict[str, str]] = {
+    "limits": {"who": "owner", "todo": "Set the capital cap on Go live to ${hard} or less; the loss stops stay at a 10% drawdown and a 3% day or tighter."},
+    "address": {"who": "owner", "todo": "Paste your Hyperliquid mainnet account address (it starts with 0x) into Go live, under Account, and press Save."},
+    "agent": {"who": "owner", "todo": "On app.hyperliquid.xyz, open API and create an API wallet, then paste its address (not your main account's) into Go live and press Save."},
+    "launcher": {"who": "owner", "todo": "Copy run.ps1.template to state/mainnet/run.ps1 on this PC and paste the API wallet's private key where it says; the key never goes into the app."},
+    "account": {"who": "system", "todo": "Nothing to do: Hyperliquid did not answer this check, and it reads the account again at the next hourly check. If it stays red, check the address you entered."},
+    "mode": {"who": "owner", "todo": "On app.hyperliquid.xyz, set the account to the standard mode or to a unified account; portfolio margin is not supported."},
+    "agent_approved": {"who": "owner", "todo": "On app.hyperliquid.xyz, open API and approve the API wallet entered here for this account; it can trade but can never withdraw."},
+    "funds": {"who": "owner", "todo": "Send between ${min} and ${cap} in USDC to the mainnet account."},
+    "within_cap": {"who": "owner", "todo": "Move everything above ${cap} out of the mainnet account; the stops only watch up to the cap."},
+    "flat_start": {"who": "owner", "todo": "Close the open positions on app.hyperliquid.xyz yourself; the app only manages positions it opened."},
+    "testnet": {"who": "system", "todo": "Nothing to do: it turns green by itself after a clean hourly testnet pass with no failed orders in the last 24 hours."},
+    "approved": {"who": "owner", "todo": "Approve the strategy shares for real money on Go live, under Shares (Approve, or Approve all)."},
+    "dry_run": {"who": "owner", "todo": "Press Dry run at the top of Go live once shares are approved; it only simulates and sends nothing. Repeat it if the last one is over 24 hours old."},
+    "armed": {"who": "owner", "todo": "Arming is yours alone and comes last: when every other check is green, type {phrase} in the Arm box on Go live. The app never arms itself."},
+    "halt": {"who": "owner", "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on."},
+    "exch_stops": {"who": "system", "todo": "Nothing to do: this line is for information and never blocks arming."},
+}
+
+
+def ready_who(key: str, cfg: Optional[dict] = None) -> dict:
+    """{"who", "todo"} for one readiness item, its amounts and phrase filled in from the config. An unknown key gets neither."""
+    w = READY_WHO.get(key)
+    if not w:
+        return {}
+    cfg = cfg or config()
+    cap = float(cfg.get("cap_usd") or HARD_CAP_USD)
+    return {"who": w["who"], "todo": w["todo"].format(cap=f"{cap:,.0f}", min=f"{MIN_EQUITY_USD:,.0f}", hard=f"{HARD_CAP_USD:,.0f}", phrase=arm_phrase(cfg))}
+
+
 THIN_BOOK = "could not immediately match"      # Hyperliquid's answer when no resting order is inside an order's limit
 # The testnet's own limits, which mainnet does not share at the pilot's size: its thin books, and its small position-size tiers (about
 # $10,000 at 10x on the testnet, 2026-11-17, against $3,000,000 or more on mainnet and a $5,000 cap).
@@ -386,7 +419,9 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
                        if a else f"type {arm_phrase(cfg)} once everything above is green"))
     items.append(_item("halt", not HALT.exists() and not FLATTEN.exists(), "No HALT or FLATTEN", "HALT or FLATTEN is in place" if HALT.exists() or FLATTEN.exists() else ""))
     items.append(_item("exch_stops", True, "Stops resting on the exchange", stops_line(cfg)))      # for information: always green, never blocks arming or a pass
-    out = {"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"]}
+    for i in items:                                  # who acts when it is red, and what to do: wording for the owner, saved with the check
+        i.update(ready_who(i["key"], cfg))
+    out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"]}
     if save:
         _save(READY, out)
     return out

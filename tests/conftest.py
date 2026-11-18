@@ -25,3 +25,12 @@ def no_owner_alerts(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(alert_config, "FILE", tmp_path_factory.mktemp("alerts") / "alerts.json")
     monkeypatch.delenv("APEX_ALERT_URL", raising=False)
     monkeypatch.delenv("APEX_HEARTBEAT_URL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_carried_backfill(monkeypatch):
+    """The desk's carried-curve rebuild reads mainnet candles in a thread and writes state/app/carried_backfill.json: a test that builds
+    the full stack must start neither (the review of 2026-11-18 found a test run calling mainnet and clobbering the owner's record).
+    Tests of the rebuild call carried_backfill directly or replace _start_backfill themselves."""
+    from apex.app import trading as T
+    monkeypatch.setattr(T, "_start_backfill", lambda key, *a: None)

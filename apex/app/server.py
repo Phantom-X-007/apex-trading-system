@@ -322,6 +322,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, b"unauthorized", "text/plain")
             p = D.ROOT / "reports" / "dashboard.html"
             return self._send(200, p.read_bytes(), "text/html; charset=utf-8") if p.exists() else self._send(404, b"run 'Rebuild static dashboard' first", "text/plain")
+        if url.path == "/track_record.html":                 # the investor pack (apex.fund.track_record): this one file of state/app, nothing else there
+            if not authed:
+                return self._send(401, b"unauthorized", "text/plain")
+            if role != "owner":                              # the owner decides who is handed it
+                return self._send(403, b"view-only link", "text/plain")
+            p = D.APP / "track_record.html"
+            return self._send(200, p.read_bytes(), "text/html; charset=utf-8") if p.is_file() else self._send(404, b"run 'Build the track record pack' first", "text/plain")
         if url.path.startswith("/api/"):
             if url.path == "/api/ping":
                 return self._json(200, self.server.routes["/api/ping"](q))

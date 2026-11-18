@@ -803,3 +803,41 @@ def test_a_stop_that_cannot_be_cancelled_before_a_flatten_is_reported_before_the
     assert events.index("told") < events.index("run")                    # before the book is closed, not after
     M.one_pass(env=ENV, post=flat, exchange=ex)
     assert len(said) == 1                                                # the same state of affairs is not reported again
+
+
+# ------------------------------------------------------------------------------------------------ who acts on a red check (owner's phone)
+def _emitted_keys():
+    import inspect
+    import re
+    return set(re.findall(r'_item\("([a-z_]+)"', inspect.getsource(M.readiness)))
+
+
+def test_every_readiness_item_says_who_acts_and_what_to_do():
+    """Each item carries who ("owner" or "system") and a plain todo, saved with the check. Labels, details and ok are as before."""
+    ready_cfg()
+    for post in (fake_post(positions={"ETH": 1.0}, agents=()), fake_post(equity=6000.0), fake_post(mode="unifiedAccount")):
+        r = M.readiness(NOW, post, save=False)
+        for i in r["items"]:
+            assert set(i) >= {"key", "ok", "label", "detail", "who", "todo"}, i["key"]
+            assert i["who"] in ("owner", "system") and i["todo"].strip() and "{" not in i["todo"], i["key"]
+            assert (i["who"], i["todo"]) == (M.ready_who(i["key"])["who"], M.ready_who(i["key"])["todo"])
+    items = {i["key"]: i for i in M.readiness(NOW, fake_post(), save=True)["items"]}
+    assert {i["key"] for i in json.loads(M.READY.read_text(encoding="utf-8"))["items"] if i.get("who") and i.get("todo")} == set(items)   # the saved file carries them
+    assert items["funds"]["todo"] == "Send between $100 and $5,000 in USDC to the mainnet account."
+    arm = items["armed"]
+    assert arm["who"] == "owner" and M.arm_phrase() in arm["todo"] and "never arms itself" in arm["todo"]
+    assert not M.ARMED.exists()                                          # wording only: nothing armed by building it
+    assert {k for k, v in M.READY_WHO.items() if v["who"] == "system"} == {"account", "testnet", "exch_stops"}
+    M.set_config({"cap_usd": 2500})
+    assert "$2,500" in M.ready_who("funds")["todo"] and "ARM MAINNET $2,500" in M.ready_who("armed")["todo"]
+    assert M.ready_who("no_such_check") == {}
+
+
+def test_every_key_readiness_can_emit_has_an_entry():
+    keys = _emitted_keys()
+    assert {"limits", "address", "agent", "launcher", "account", "mode", "agent_approved", "funds", "within_cap", "flat_start", "testnet",
+            "approved", "dry_run", "armed", "halt", "exch_stops"} <= keys                # the reader of the source still finds them all
+    assert keys <= set(M.READY_WHO), keys - set(M.READY_WHO)
+    assert set(M.READY_WHO) <= keys, set(M.READY_WHO) - keys                          # and no stale entries
+    ready_cfg()
+    assert {i["key"] for i in M.readiness(NOW, fake_post(), save=False)["items"]} <= set(M.READY_WHO)

@@ -1,7 +1,7 @@
 /* APEX app shell cache. The page always comes from the PC when the PC answers, so an update to the app shows at the next open (the
    page names the current app.js?v=...; a kept page pinned the old one). The copy kept on the phone is used only when the PC cannot be
    reached in time. Versioned scripts and styles (app.js?v=...) never change, so they are kept until a new version replaces them. Live
-   data (/api/...) and exports are never cached: they always come from the PC.
+   data (/api/...), exports and the track record pack are never cached: they always come from the PC.
 
    After an update the PC is preferred even when it is slow (2026-11-18 review). Why: a kept copy is an old page, and an old page asks
    for the old app.js?v=..., so serving it because the PC took more than a few seconds pins the old app for that whole visit. Right after
@@ -35,7 +35,7 @@ self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
-  if (url.origin !== location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/export/")) return;
+  if (url.origin !== location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/export/") || url.pathname === "/track_record.html") return;   // the investor pack: always the PC's newest
   if (req.mode === "navigate") {                                   // the page: from the PC first, the kept copy only when the PC is out of reach
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);

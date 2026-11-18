@@ -910,6 +910,11 @@ a.button:hover { border-color: var(--acid); color: var(--acid); }
 .env-chip { font-size: 11px; padding: 2px 8px !important; border: 1px solid rgba(255,255,255,.16) !important; border-radius: 999px; color: var(--muted); cursor: help; }
 .env-chip.real { color: #ffb347; border-color: rgba(255,170,60,.55) !important; }
 .dk-pass { color: var(--faint); }
+a.env-chip.dk-ready { cursor: pointer; text-decoration: none; color: var(--info); border-color: rgba(127,178,255,.45) !important; }
+a.env-chip.dk-ready.need { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, transparent) !important; }
+.ready-sum { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.ready-todo { margin-top: 4px; color: var(--text, #e7ecdf); }
+.ready-todo b { color: var(--warn); font-weight: 600; }
 .dk-main { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto; gap: 18px 36px; align-items: end; margin-top: 18px; }
 .dk-fig { min-width: 0; }
 .dk-k { display: block; font-size: 12px; color: var(--muted); }

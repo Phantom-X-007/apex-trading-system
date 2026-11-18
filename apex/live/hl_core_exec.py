@@ -29,6 +29,7 @@ import requests
 
 from ..desk.execution import MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach, sent_price
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
+from ..fsutil import replace_retry
 from .order_gate import OrderGate
 
 TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
@@ -89,7 +90,7 @@ class PaperSpot:
         self.s["cash"] -= side * qty * px + qty * px * self.cost_bp * 1e-4
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.s), encoding="utf-8")
-        tmp.replace(self.path)
+        replace_retry(tmp, self.path)                         # the Control Center may be reading it (Windows refuses a replace then)
         return True, ""
 
 
@@ -206,7 +207,7 @@ def _load(path: Path) -> dict:
 def _save(path: Path, d: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    replace_retry(tmp, path)
 
 
 def hedge_gap(targets: dict, spot_qty: float, perp_qty: float, px: float, equity: float) -> float:

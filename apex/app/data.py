@@ -1212,6 +1212,36 @@ def strategies() -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ going live (HL_EDGE section 78)
+def ready_filled(rd: dict, cfg: Optional[dict] = None) -> dict:
+    """A saved readiness check with who acts and what to do on each item. A file saved before readiness() wrote them gets them from
+    the same table (mainnet.READY_WHO); an item already carrying them keeps its own. Display only: the saved file is not changed."""
+    from apex.live import mainnet as mn
+    if not isinstance(rd, dict) or not isinstance(rd.get("items"), list):
+        return rd
+    items = []
+    for i in rd["items"]:
+        if isinstance(i, dict) and not (i.get("who") and i.get("todo")):
+            try:
+                i = {**i, **{k: v for k, v in mn.ready_who(str(i.get("key", "")), cfg).items() if not i.get(k)}}
+            except Exception:                        # a config that cannot be read: the item shows its detail as before
+                pass
+        items.append(i)
+    return {**rd, "items": items}
+
+
+def readiness_brief() -> Optional[dict]:
+    """The last readiness check in one line for the desk: how many are green, and how many red ones need the owner. Reads the saved
+    file only (fund_tick refreshes it hourly); None when there is none."""
+    from apex.live import mainnet as mn
+    rd = ready_filled(jload(mn.READY))
+    items = [i for i in (rd.get("items") if isinstance(rd, dict) else None) or [] if isinstance(i, dict)]
+    if not items:
+        return None
+    red = [i for i in items if not i.get("ok")]
+    return {"ran": rd.get("ran"), "ready": bool(rd.get("ready")), "green": len(items) - len(red), "total": len(items),
+            "need_you": sum(1 for i in red if i.get("who") == "owner")}
+
+
 def mainnet() -> dict:
     """The mainnet copy as the owner needs to see it: config, the last readiness check and dry run, arming, approvals, the live book."""
     from apex.live import dynamic, mainnet as mn
@@ -1220,7 +1250,7 @@ def mainnet() -> dict:
            "hard_cap": mn.HARD_CAP_USD, "arm_phrase": mn.arm_phrase(cfg), "armed": mn.armed(),
            "halt": mn.HALT.exists(), "flatten": mn.FLATTEN.exists(), "launcher": mn.key_in_place(cfg)[0],      # the PC's launcher file, or a server's checked env-file key
            "host": mn.host_id(), "armed_elsewhere": mn.armed_elsewhere(),
-           "readiness": jload(mn.READY), "dry_run": jload(mn.DRY)}
+           "readiness": ready_filled(jload(mn.READY), cfg), "dry_run": jload(mn.DRY)}
     try:
         alloc = dynamic.allocate()
         ms = dynamic.mainnet_shares(alloc)

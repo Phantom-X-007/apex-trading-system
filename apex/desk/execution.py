@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from ..fsutil import replace_retry
 from .risk import RiskDecision
 
 HL_TESTNET_API = "https://api.hyperliquid-testnet.xyz"
@@ -168,7 +169,7 @@ class PaperVenue(Venue):
     def _save(self):
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.s, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        replace_retry(tmp, self.path)                         # the Control Center may be reading it (Windows refuses a replace then)
 
     def account(self):
         m = self.mids()

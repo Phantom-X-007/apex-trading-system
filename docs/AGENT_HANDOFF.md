@@ -684,3 +684,20 @@ A three-way audit of the app (accounting, screens, server and health), fixes by 
 - Margin: the paper stack_combo at mainnet prices is sized to the 80% margin ceiling by the stack's own model (last_run.json margin_use 0.80); the testnet account shows about 16% because the exchange posts less margin on the real legs (3-20x) and the HYPE hedge and about 30 legs are simulated. The desk now shows the paper book's margin use beside its return.
 - Not changed: what any loop trades. Owner decisions still open: a self-disarm cancels the exchange stops (reviewer: keep them); a new owner token; the Tokyo server.
 - A test run on the PC wrote state/app/cache/*_99999999.json (a fixture address) into the real cache: harmless, to be fixed in the test.
+
+## 2026-11-18 (later) Claude: full stack as the default top line, what earned and what cost, the mainnet line, readiness, track record
+
+Built in the cloud while the PC was offline; installed from one patch when it came back.
+- Desk, full-stack view: the dials (margin, leverage, win rate) and the cards (realized, fees and costs, funding, volume, closed positions) are the whole book's, real fills plus the carried legs. Margin there is the testnet copy's own margin model (last_run.json margin_use, ceiling 80%); the account's exchange margin is shown beside it. Account only is unchanged.
+- Carried closes are counted like the account's (trading._walk closes; a flip closes one position and opens the next).
+- "What earned, what cost" (trading.attribution): account, carried pilot legs, isolated extras, the HYPE hedge (perp short + spot), carried funding; closed, costs, funding, open, other, total; the groups add to the full stack's total exactly. Hedge payback = its costs since the reset over the carried funding's daily rate (estimate: the shadow keeps funding as one total).
+- The paper book at mainnet prices (paper_compare curve) drawn on the P&L chart at the account's starting size, for periods from the reset.
+- The carried curve before recording began is rebuilt once from the shadow's fills and mainnet 5-minute closes (carried_backfill, state/app/carried_backfill.json, keyed to the baseline), with the gap to the first recorded point (funding, close against mid) spread evenly. Labelled on the chart.
+- The carried curve's log key carries a hash of the simulated legs' baseline, so a corrected baseline never draws on old points (points before the 05:24 correction were left behind).
+- account_state sends its three reads together: read one after another, "other" moved by $11 between refreshes.
+- apex/fsutil.replace_retry: paper venue and paper spot files are replaced with a short retry on Windows PermissionError (stack_combo's paper pass stopped part way at 06:08 on paper_venue.json while the app read it).
+- Readiness: each check carries who acts and what to do (mainnet.READY_WHO; only account, testnet and exch_stops clear by themselves: the dry run is the owner's button); a chip on the desk links to Go live. Display only: nothing arms, sends or relaxes a check.
+- Independent review of the desk work: no blockers; its seven should-fix findings fixed (bounded backfill retries, tests stubbed off mainnet, margin colours outside the full stack unchanged, the mainnet line geared and from the reset, funding vs other named apart, payback over the hours funding was counted, attribution in its own try).
+- Track record pack (apex/fund/track_record.py, job "track_record", GET /track_record.html, buttons on Research): figures from ledger_verify's own functions, how to verify, limits; addresses redacted. ledger_verify.py unchanged.
+- tape_lab's "3 hours failing" cleared by itself at 06:15 (failed_steps empty); most likely the PC's network outages. Not changed.
+- The server image could not be built from the cloud workspace (Docker Hub blocked there). Still unbuilt and unrented.

@@ -14,6 +14,7 @@ fill that opened it to the fill that closed it.
 from __future__ import annotations
 
 import bisect
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import calendar
 import json
@@ -673,6 +674,18 @@ def account_state(addr: str, testnet: bool, info) -> dict:
     """Perp positions and margin, plus spot balances: on mainnet every spot balance valued at mid (the HYPE hedge holds spot there, and
     spot is not in the perp account value); on testnet only dollar balances, because its spot wallet also holds faucet HYPE and test tokens
     the system never traded. Dollars sitting on the spot side are still the account's money."""
+    # The positions (with their open P&L) and the dollar balances (which hold that P&L in a unified account) are separate requests. Read
+    # one after the other they straddled price moves, and the desk's "other" (equity less closed, fees, funding and open) moved by $11
+    # between two refreshes (2026-11-18). Sent together, they describe one moment as closely as the exchange allows.
+    asks = [{"type": "clearinghouseState", "user": addr}, {"type": "spotClearinghouseState", "user": addr}, {"type": "userAbstraction", "user": addr}]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        sent = [pool.submit(info, a) for a in asks]
+
+    def info(body, _plain=info):                             # the answers sent together, each read in the order the code below asks
+        for a, f in zip(asks, sent):
+            if a == body:
+                return f.result()
+        return _plain(body)
     ch = info({"type": "clearinghouseState", "user": addr}) or {}
     ms = ch.get("marginSummary") or {}
     pos = []
@@ -1420,23 +1433,38 @@ def pilot_holds(coin: str, modes: Optional[dict] = None) -> tuple:
     return True, ""
 
 
-def _walk(q: float, avg: float, fills: List[tuple], cost_bp: float) -> tuple:
-    """Average cost over (side, qty, px) fills from a starting position: (qty, average entry, realized, cost, traded value, fills)."""
+def _walk(q: float, avg: float, fills: List[tuple], cost_bp: float, closes: Optional[list] = None) -> tuple:
+    """Average cost over (side, qty, px) fills from a starting position: (qty, average entry, realized, cost, traded value, fills).
+    closes: when given, each position that went back to zero (or flipped) is appended as its P&L net of its cost: what it realized from
+    its opening to its close, less the cost of every fill in it. Funding is not in it (the shadow keeps funding as one total), where the
+    account's closed positions include theirs. A remainder below a billionth of the position is float dust and counts as flat."""
     realized = cost = vol = 0.0
+    ep = 0.0                                                  # the open position's P&L so far: realized on its partial closes less its fills' cost
     for side, qty, px in fills:
-        cost += qty * px * cost_bp * 1e-4
+        c_fill = qty * px * cost_bp * 1e-4
+        cost += c_fill
         vol += qty * px
         if abs(q) < 1e-12 or (q > 0) == (side > 0):
             avg = (abs(q) * avg + qty * px) / (abs(q) + qty)
             q += side * qty
+            ep -= c_fill
             continue
-        close, sgn = min(qty, abs(q)), (1 if q > 0 else -1)
+        close, sgn, before = min(qty, abs(q)), (1 if q > 0 else -1), abs(q)
         realized += close * (px - avg) * sgn
+        ep += close * (px - avg) * sgn - c_fill * close / qty
         q -= sgn * close
+        if abs(q) <= 1e-9 * max(before, 1.0):
+            q = 0.0
         if qty - close > 1e-12:                               # a flip: the rest opens the other side at this price
             q, avg = side * (qty - close), px
+            if closes is not None:
+                closes.append(ep)
+            ep = -c_fill * (qty - close) / qty
         elif abs(q) < 1e-12:
             q = 0.0
+            if closes is not None:
+                closes.append(ep)
+            ep = 0.0
     return q, avg, realized, cost, vol, len(fills)
 
 
@@ -1488,7 +1516,8 @@ def shadow_since(fills: List[dict], qty: Dict[str, float], px: Dict[str, float],
     rows, unreconciled = [], []
     for c in sorted(set(start) | {r[1] for r in norm if r[0] >= since_ms} | set(held_now)):
         sq, sp = start.get(c, (0.0, 0.0))
-        q, avg, realized, cost, vol, n = _walk(sq, sp, [(sd, fq, p) for t, cc, sd, fq, p in norm if cc == c and t >= since_ms], cost_bp)
+        shut: List[float] = []
+        q, avg, realized, cost, vol, n = _walk(sq, sp, [(sd, fq, p) for t, cc, sd, fq, p in norm if cc == c and t >= since_ms], cost_bp, shut)
         held, m = held_now.get(c, 0.0), mark(c)
         if abs(held - q) * (m or avg or 0.0) >= EPS_USD:          # the fill lines do not explain what the shadow holds
             unreconciled.append(c)
@@ -1498,7 +1527,7 @@ def shadow_since(fills: List[dict], qty: Dict[str, float], px: Dict[str, float],
         ok, why = pilot_holds(c, modes)
         rows.append({"coin": c, "side": ("long" if held > 0 else "short") if held else None, "qty": abs(held), "entry": avg if held else None,
                      "mark": m, "value": abs(held) * (m or 0.0), "upnl": upnl, "gross": realized, "cost": cost, "realized": realized - cost,
-                     "volume": vol, "fills": n, "total": realized - cost + upnl, "carried": True, "kind": "perp", "pilot": ok, "pilot_why": why,
+                     "volume": vol, "fills": n, "total": realized - cost + upnl, "carried": True, "kind": "perp", "pilot": ok, "pilot_why": why, "closes": shut,
                      "priced": priced(c)})
     if unreconciled:
         approx = True
@@ -1530,11 +1559,12 @@ def shadow_since(fills: List[dict], qty: Dict[str, float], px: Dict[str, float],
                 approx = True
                 notes.append(f"the HYPE spot leg held {sq:,.1f} HYPE at the reset and no price then was saved: counted from the first price after it")
         spot_flat = sq == 0.0
-        q, avg, realized, cost, vol, n = _walk(sq, sp, trades, spot_cost_bp)
+        shut = []
+        q, avg, realized, cost, vol, n = _walk(sq, sp, trades, spot_cost_bp, shut)
         upnl = held * (m - avg) if (held and m and avg) else 0.0
         rows.append({"coin": HEDGE + " spot", "side": "long" if held > 0 else ("short" if held < 0 else None), "qty": abs(held), "entry": avg if held else None,
                      "mark": m, "value": abs(held) * (m or 0.0), "upnl": upnl, "gross": realized, "cost": cost, "realized": realized - cost,
-                     "volume": vol, "fills": n, "total": realized - cost + upnl, "carried": True, "kind": "spot", "pilot": False,
+                     "volume": vol, "fills": n, "total": realized - cost + upnl, "carried": True, "kind": "spot", "pilot": False, "closes": shut,
                      "pilot_why": pilot_holds(HEDGE)[1], "priced": priced(HEDGE)})
 
     fb = D.fnum((base or {}).get("funding_paid")) if base is not None and D.fnum((base or {}).get("funding_paid")) is not None else funding_base
@@ -1675,6 +1705,147 @@ def _shadow_files() -> tuple:
     return tn, base_dir, v, sp or {}
 
 
+# ----------------------------------------------------------------------------------------- the carried curve before it was recorded
+# The carried figure is logged once a minute from when the app first sees a reset's simulated legs (shadow_view). After the reset of
+# 2026-11-18 02:11:30 that was three hours later, so the full-stack line had nothing to draw from 02:11 to 05:25 (owner: "the data still
+# doesn't match"). The stretch is rebuilt once from the shadow's own fills and mainnet's 5-minute candles, written to CARRIED_BACKFILL
+# and drawn as such: the figure the desk would have logged then, priced at each 5-minute close instead of the mid at that minute.
+
+CARRIED_BACKFILL = "carried_backfill.json"
+BACKFILL_STEP_MS = 300_000
+_BACKFILL_RUNNING: Dict[str, bool] = {}
+_BACKFILL_LOCK = threading.Lock()
+BACKFILL_TRIES = 3                   # a rebuild that gets no prices or fails is tried again, at most this many times per baseline
+BACKFILL_RETRY_MS = 30 * 60_000      # and no sooner than this after the last try
+
+
+def _price_at(candles: Dict[str, List[list]], coin: str, t: int) -> Optional[float]:
+    """The last 5-minute close at or before t ([[close time ms, close], ...] sorted); before the first close, that candle's open."""
+    rows = candles.get(coin) or []
+    if not rows:
+        return None
+    i = bisect.bisect_right([r[0] for r in rows], t)
+    if i:
+        return rows[i - 1][1]
+    return rows[0][2] if len(rows[0]) > 2 else None
+
+
+def carried_path(fills: List[dict], base: dict, spot_orders: List[dict], since_ms: int, times: List[int],
+                 candles: Dict[str, List[list]], modes: Optional[dict] = None) -> List[list]:
+    """Pure. [[t, carried P&L since the reset at t], ...] for each t in times, by shadow_since itself on the fills up to t, what they
+    leave held, and the 5-minute closes at t: the same counting as the live figure. Funding is left out (the shadow keeps no history
+    of it); carried_backfill adds it in step with the first recorded point. A time where a held leg has no price is skipped."""
+    b = {k: v for k, v in (base or {}).items() if k not in ("equity", "spot_net")}   # their checks need the shadow's cash then, not kept
+    start = {c: float(v[0]) for c, v in (b.get("positions") or {}).items() if isinstance(v, (list, tuple)) and v and D.fnum(v[0])}
+    bs = b.get("spot")
+    spot0 = float(bs[0]) if isinstance(bs, (list, tuple)) and bs and D.fnum(bs[0]) is not None else 0.0
+    norm = []
+    for f in fills or []:
+        t, q = parse_ms(f.get("t")), D.fnum(f.get("filled"))
+        if f.get("ok") is False or t is None or not q or not D.fnum(f.get("avg_px")) or f.get("side") is None:
+            continue
+        norm.append((t, f))
+    norm.sort(key=lambda x: x[0])
+    out = []
+    for t in times:
+        upto = [f for tt, f in norm if tt <= t]
+        held = dict(start)
+        for f in upto:
+            if parse_ms(f["t"]) >= since_ms:
+                c = str(f["coin"])
+                held[c] = held.get(c, 0.0) + (1 if float(f["side"]) > 0 else -1) * abs(float(f["filled"]))
+        held = {c: q for c, q in held.items() if abs(q) > 1e-12}
+        so = [o for o in spot_orders or [] if o.get("t") is not None and o["t"] <= t]
+        sq = spot0 + sum((1 if float(o["side"]) > 0 else -1) * abs(float(o["qty"])) for o in so if o["t"] >= since_ms and D.fnum(o.get("qty")))
+        coins = set(held) | ({HEDGE} if abs(sq) > 1e-12 else set())
+        mids = {c: _price_at(candles, c, t) for c in coins | {HEDGE}}
+        if any(not mids.get(c) for c in coins):
+            continue
+        S = shadow_since(upto, held, {}, since_ms, mids=mids, base=b, spot={"qty": sq} if (sq or so or bs) else None, spot_orders=so, modes=modes)
+        out.append([t, S["total"] - (S.get("funding") or 0.0)])
+    return out
+
+
+def _candles(coins, start_ms: int, end_ms: int, info=None) -> Dict[str, List[list]]:
+    """Mainnet 5-minute candles: {coin: [[close time, close, open], ...]}. A coin that cannot be read is left out."""
+    out = {}
+    for c in sorted(coins):
+        try:
+            rows = (info or (lambda body: _info(body, False)))({"type": "candleSnapshot", "req": {"coin": c, "interval": "5m",
+                                                                "startTime": int(start_ms) - BACKFILL_STEP_MS, "endTime": int(end_ms)}}) or []
+            out[c] = sorted([int(r["T"]), float(r["c"]), float(r["o"])] for r in rows if D.fnum(r.get("c")))
+        except Exception:
+            continue
+    return out
+
+
+def carried_backfill(key: str, fills, base: dict, spot_orders, since_ms: int, first_t: int, first_x: float, modes=None, info=None) -> dict:
+    """The carried curve from the reset to its first recorded point, rebuilt (carried_path) and written to CARRIED_BACKFILL for this
+    baseline key. What the rebuild does not have (funding, and mid against close) is the gap between it and the first recorded figure at
+    that time; it is spread evenly from zero at the reset to that gap, so the line meets the recorded one without a step, and said so."""
+    times = list(range(since_ms + BACKFILL_STEP_MS, first_t, BACKFILL_STEP_MS)) + [first_t]
+    coins = {str(f.get("coin")) for f in fills or []} | set((base or {}).get("positions") or {}) | {HEDGE}
+    pts = carried_path(fills, base, spot_orders, since_ms, times, _candles(coins, since_ms, first_t, info), modes)
+    rec = {"key": key, "since": since_ms, "until": first_t, "made": D.iso_now(), "points": [], "gap": None,
+           "how": "rebuilt from the shadow's fills and mainnet 5-minute closes; funding spread evenly to meet the first recorded point"}
+    if pts and pts[-1][0] == first_t:
+        gap = first_x - pts[-1][1]
+        span = max(1, first_t - since_ms)
+        rec["gap"] = gap
+        rec["points"] = [[since_ms, 0.0]] + [[t, x + gap * (t - since_ms) / span] for t, x in pts[:-1]]
+    else:                                                     # no prices (a network blip, a rate limit): a try, not a result
+        rec["why"] = "no price for a held leg at the first recorded point" if pts else "no prices could be read"
+    _backfill_note_try(key, rec)
+    return rec
+
+
+def _backfill_note_try(key: str, rec: Optional[dict] = None) -> None:
+    """Writes the result, or counts a try that found nothing, so _backfill_due can wait and stop after BACKFILL_TRIES."""
+    old = D.jload(D.APP / CARRIED_BACKFILL)
+    tries = (int(old.get("tries") or 0) if old.get("key") == key else 0) + 1
+    out = dict(rec or {"key": key, "points": [], "why": "the rebuild failed"})
+    out.update(key=key, tries=tries, tried_ms=int(time.time() * 1000))
+    _write_atomic(D.APP / CARRIED_BACKFILL, json.dumps(out))
+
+
+def _backfill_due(key: str) -> bool:
+    """A rebuild for this key: none kept with points, fewer than BACKFILL_TRIES tries, the last over BACKFILL_RETRY_MS ago, none running."""
+    if _BACKFILL_RUNNING.get(key):
+        return False
+    rec = D.jload(D.APP / CARRIED_BACKFILL)
+    if rec.get("key") != key:
+        return True
+    if rec.get("points"):
+        return False
+    return int(rec.get("tries") or 0) < BACKFILL_TRIES and time.time() * 1000 - int(rec.get("tried_ms") or 0) >= BACKFILL_RETRY_MS
+
+
+def _backfill_points(key: str) -> List[list]:
+    rec = D.jload(D.APP / CARRIED_BACKFILL)
+    return [list(p) for p in rec.get("points") or []] if rec.get("key") == key else []
+
+
+def _start_backfill(key: str, *args) -> None:
+    """carried_backfill for a baseline key when _backfill_due, off the request path (35 candle reads take a few seconds)."""
+    with _BACKFILL_LOCK:
+        if not _backfill_due(key):
+            return
+        _BACKFILL_RUNNING[key] = True
+
+    def run():
+        try:
+            carried_backfill(key, *args)
+        except Exception as e:                                # the line just starts where recording began, as before; tried again later
+            print("carried backfill failed:", type(e).__name__)
+            try:
+                _backfill_note_try(key)
+            except Exception:
+                pass
+        finally:
+            _BACKFILL_RUNNING.pop(key, None)
+    threading.Thread(target=run, daemon=True, name="carried-backfill").start()
+
+
 GEAR_MAX = 5.0             # stack_testnet.GEAR_MAX
 
 
@@ -1720,7 +1891,8 @@ def _scale_shadow(S: dict, g: float) -> dict:
     if g == 1.0:
         return S
     out = dict(S)
-    out["rows"] = [{**r, **{k: (r[k] * g if isinstance(r.get(k), (int, float)) else r.get(k)) for k in _SCALED}} for r in S["rows"]]
+    out["rows"] = [{**r, **{k: (r[k] * g if isinstance(r.get(k), (int, float)) else r.get(k)) for k in _SCALED},
+                    "closes": [x * g for x in r.get("closes") or []]} for r in S["rows"]]
     for k in ("funding", "other", "realized", "open", "held", "not_held", "unsplit", "total"):
         if isinstance(S.get(k), (int, float)):
             out[k] = S[k] * g
@@ -1807,7 +1979,7 @@ def shadow_view(mids_fn=None) -> dict:
         desk = D.jload(D.APP / "desk.json")
         base, bnote = _shadow_baseline(desk, tn)
         fpaid = D.fnum(v.get("funding_paid"), 0.0) or 0.0
-        fbase, fnote = None, None
+        fbase, fnote, funding_from = None, None, since_ms
         if base is None or D.fnum(base.get("funding_paid")) is None:
             # The shadow keeps one running funding total and no history. The first time this reset is seen the total is written down;
             # funding counts from then, so the hours between the reset and that moment are missing from the carried figure.
@@ -1820,6 +1992,7 @@ def shadow_view(mids_fn=None) -> dict:
                     pass
             fbase = float(rec["funding_paid"])
             at_ms = parse_ms(rec.get("at")) or now_ms
+            funding_from = max(at_ms, since_ms)
             if at_ms - since_ms > 120_000:
                 fnote = f"funding on the carried legs is counted from {_iso(at_ms)}, when it was first recorded: what they paid or earned between the reset and then is not in the figure"
         S = shadow_since(fills, vqty, vpx, since_ms, mids=mids, base=base, funding_paid=fpaid, funding_base=fbase,
@@ -1848,9 +2021,18 @@ def shadow_view(mids_fn=None) -> dict:
                     f"to do it exactly, so the full stack is not shown for this reset. Reset the count to see it again; Account only is unaffected")}
         g = float(G["gear"])
         S = _scale_shadow(S, g)
+        lr = D.jload(base_dir / "last_run.json")          # the copy's own margin model for the whole book, the legs it carries included
+        logged = [r for r in equity_log(key) if r[0] >= since_ms]
+        filled: List[list] = []
+        if base is not None and logged and logged[0][0] - since_ms > 600_000:
+            filled = [p for p in _backfill_points(key) if since_ms <= p[0] < logged[0][0]]
+            if not filled and _backfill_due(key):
+                _start_backfill(key, list(fills), base, journal_spot_orders(base_dir / "journal.jsonl", since_ms), since_ms,
+                                logged[0][0], logged[0][1], D.jload(D.EXEC / "margin_modes.json").get("markets") or {})
         S.update(ok=True, at=D.iso_now(), runner=tn, since=reset["since"], priced=priced, stale=stale, marked_at=marked_at if stale else None,
+                 margin_use=D.fnum(lr.get("margin_use")), margin_at=lr.get("ran"), funding_from=funding_from,
                  gear=g, funded_at=v.get("funded_at"), cumulative=D.fnum(v.get("equity")),
-                 readings=[[t, x * g] for t, x in equity_log(key) if t >= since_ms])
+                 readings=[[t, x * g] for t, x in filled + logged], rebuilt_until=_iso(logged[0][0]) if filled else None)
         return S
     tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
     try:
@@ -1962,6 +2144,7 @@ def full_stack(A: dict, S: dict) -> dict:
         if k in (A.get("curves") or {}):
             curves[k] = {"pnl": pts, "first_recorded": _iso(first) if first is not None else None,
                          "gap": bool(first is not None and first - s_ms > 600_000)}
+    shut = [x for r in S["rows"] for x in r.get("closes") or []]
     eq = A.get("equity")
     feq = (eq + carried) if eq is not None else None
     acct_pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]      # the account's dollar balances are not positions
@@ -1973,12 +2156,63 @@ def full_stack(A: dict, S: dict) -> dict:
             "account_upnl": a_upnl, "carried_upnl": S["open"],
             # the carried legs' realized part split the way the account's is (closed, costs, funding), so the cards can show each in full
             "carried_closed": sum(r.get("gross") or 0.0 for r in S["rows"]), "carried_cost": sum(r.get("cost") or 0.0 for r in S["rows"]),
-            "carried_volume": sum(r.get("volume") or 0.0 for r in S["rows"]), "carried_other": S.get("other") or 0.0, "equity": feq, "account_equity": eq,
+            "carried_volume": sum(r.get("volume") or 0.0 for r in S["rows"]), "carried_other": S.get("other") or 0.0,
+            # the whole book's closed positions, margin and leverage, so the desk's top line can be the full stack's (owner, 2026-11-18)
+            "carried_closed_n": len(shut), "carried_wins": sum(1 for x in shut if x > 0), "carried_losses": sum(1 for x in shut if x < 0),
+            "carried_won": sum(x for x in shut if x > 0), "carried_lost": -sum(x for x in shut if x < 0),
+            "margin_use": S.get("margin_use"), "margin_at": S.get("margin_at"), "rebuilt_until": S.get("rebuilt_until"), "equity": feq, "account_equity": eq,
             "by_coin": sorted(by, key=lambda r: -r["total"]), "open": opens, "windows": windows, "curves": curves, "exposure": X,
             "carried_gross": sum(abs(r["value"] or 0.0) for r in carried_open),
             "legs": len(carried_open), "priced": S.get("priced"), "stale": list(S.get("stale") or []), "marked_at": S.get("marked_at"),
             "gear": S.get("gear"), "approximate": bool(S.get("approximate")), "notes": list(S.get("notes") or []),
             "flat_at_reset": S.get("flat_at_reset"), "spot_flat_at_reset": S.get("spot_flat_at_reset"), "from_baseline": S.get("from_baseline")}
+
+
+def attribution(A: dict, S: dict, F: dict) -> dict:
+    """Pure. What earned and what cost since the reset, by part of the book (owner, 2026-11-18: "how is real + simulated not more profit?").
+    A: live_account; S: shadow_view (after the gear); F: full_stack(A, S). Groups: the account's real fills; the carried legs the mainnet
+    pilot would hold; the isolated extra markets it would not; the HYPE hedge (its perp short and its spot); the carried funding, which
+    the shadow keeps as one total. Each: closed (gross), costs, funding, open, total. The groups add up to the full stack's total exactly:
+    the account's part is its own total (equity less the baseline), with what its fills do not explain as "other".
+    The hedge's payback: its costs since the reset over the carried funding's rate so far (the shadow does not split funding by market,
+    and the hedge's short is most of the carried size), so it is said as an estimate."""
+    W = ((A.get("windows") or {}).get("track") or {})
+    fees, fund, nr = W.get("fees"), W.get("funding"), W.get("net_realized")
+    acct = F.get("account")
+    if acct is None or fees is None or fund is None or nr is None:
+        return {"ok": False, "error": "the account's figures since the reset are not available"}
+    closed_a = nr + fees - fund
+    groups = [{"key": "account", "name": "Real account (testnet fills)", "closed": closed_a, "costs": fees, "funding": fund,
+               "open": A.get("upnl") or 0.0, "other": acct - (nr + (A.get("upnl") or 0.0)), "total": acct, "simulated": False}]
+    part = {"pilot": [], "extra": [], "hedge": []}
+    for r in S.get("rows") or []:
+        c = str(r["coin"])
+        k = "hedge" if c in (HEDGE, HEDGE + " spot") else ("pilot" if r.get("pilot") else "extra")
+        part[k].append(r)
+    names = {"pilot": "Carried: legs the mainnet pilot would hold", "extra": "Carried: isolated extra markets",
+             "hedge": "Carried: HYPE hedge (perp short + spot)"}
+    for k in ("pilot", "extra", "hedge"):
+        rs = part[k]
+        g = {"key": k, "name": names[k], "closed": sum(r.get("gross") or 0.0 for r in rs), "costs": sum(r.get("cost") or 0.0 for r in rs),
+             "funding": 0.0, "open": sum(r.get("upnl") or 0.0 for r in rs), "other": 0.0, "simulated": True, "legs": len([r for r in rs if r.get("qty")]),
+             "size": sum(abs(r.get("value") or 0.0) for r in rs)}
+        g["total"] = g["closed"] - g["costs"] + g["open"]
+        groups.append(g)
+    cf, co = S.get("funding") or 0.0, S.get("other") or 0.0
+    groups.append({"key": "carried_funding", "name": "Carried funding, and what is not split by market", "closed": 0.0, "costs": 0.0, "funding": cf,
+                   "open": 0.0, "other": co, "total": cf + co, "simulated": True})
+    since = S.get("funding_from") or parse_ms(W.get("since"))   # funding is counted from here: the reset, or later when it was first seen
+    hours = max((time.time() * 1000 - since) / 3_600_000, 0.0) if since else 0.0
+    h = next(g for g in groups if g["key"] == "hedge")
+    per_day = cf / hours * 24 if hours >= 1 else None
+    payback = {"cost": h["costs"], "funding_per_day": per_day, "hours": hours,
+               "days": (h["costs"] / per_day) if (per_day and per_day > 0 and h["costs"] > 0) else None,
+               "funding_from": _iso(int(since)) if since else None,
+               "note": "the hedge's trading costs since the reset (putting it on and every rebalance) over the carried funding's rate; that funding "
+                       "is one total for every carried leg and the hedge's short is most of the carried size, so this is an estimate"}
+    return {"ok": True, "groups": groups, "total": sum(g["total"] for g in groups), "full_total": F.get("total"), "hedge_payback": payback,
+            "before_costs": sum(g["closed"] + g["open"] for g in groups), "costs": sum(g["costs"] for g in groups),
+            "funding": sum(g["funding"] for g in groups), "other": sum(g["other"] for g in groups)}
 
 
 COMPARE_RUNNER = "stack_combo"
@@ -2007,8 +2241,10 @@ def paper_compare(runner: str = COMPARE_RUNNER) -> dict:
     # how much of its margin the paper book uses, by the stack's own margin model (owner, 2026-11-18: "the simulated mainnet should be
     # trading with the sizing that uses 80% of the margin"): stack_exec sizes the book to that ceiling, and last_run.json says what it used
     last = D.jload(D.runner_dir(runner) / "last_run.json")
+    # its return at each pass from the base on, so the desk can draw it beside the full stack (owner, 2026-11-18: "what mainnet would look like")
+    curve = [[max(b[0], since), 0.0]] + [[t, e / b[1] - 1] for t, e in after if t > max(b[0], since)]   # from the reset, never before it
     return {"ok": True, "runner": runner, "since": reset["since"], "base_equity": b[1], "base_at": _iso(b[0]), "equity": n[1], "at": _iso(n[0]),
-            "return": n[1] / b[1] - 1, "base_after_reset": not before, "label": "paper at mainnet prices",
+            "return": n[1] / b[1] - 1, "base_after_reset": not before, "label": "paper at mainnet prices", "curve": curve,
             "margin_use": D.fnum(last.get("margin_use")), "margin_at": last.get("ran")}
 
 
@@ -2275,11 +2511,23 @@ def desk() -> dict:
     except Exception:
         armed = False
     active = "mainnet" if (armed and main.get("ok")) else "testnet"
+    ready = None
+    if not armed:                                           # the owner's mainnet checklist in one line, from the saved check only
+        try:
+            ready = D.readiness_brief()
+        except Exception:
+            ready = None
     lap("mainnet_account")
     full = {"ok": False, "error": "the full stack is the testnet copy's: real money shows the account alone"}
     if active == "testnet":                                 # the account and the legs carried beside it, as one book since the reset
         try:
-            full = full_stack(live, shadow_view())
+            sv = shadow_view()
+            full = full_stack(live, sv)
+            if full.get("ok") and sv.get("ok"):
+                try:
+                    full["attribution"] = attribution(live, sv, full)
+                except Exception as e:                      # the table goes, the full stack stays
+                    full["attribution"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
         except Exception as e:
             full = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
     lap("full_stack")
@@ -2309,7 +2557,7 @@ def desk() -> dict:
     sdays = strategy_days()
     lap("strategy_days")
     return {
-        "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed, "full": full, "compare": compare,
+        "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed, "mainnet_readiness": ready, "full": full, "compare": compare,
         "risk": risk, "benchmark": bench, "slippage": slip, "timings": dict(TIMINGS), "engine": engine() if active == "testnet" else {},
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],
                   "stats": stats(every), "upnl": sum(b.get("upnl") or 0 for b in books)},

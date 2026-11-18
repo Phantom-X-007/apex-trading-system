@@ -116,6 +116,32 @@ function moneyPill(kind) {
   return kind === "testnet" ? '<span class="pill money-tn" title="Hyperliquid practice exchange: real orders, demo money">testnet demo</span>'
     : '<span class="pill money-paper" title="Simulated money at real market prices">paper</span>';
 }
+/* ready-helpers: the mainnet checklist in the owner's words (tests/test_app.py runs this block in node). Display only.
+   An item saved before the checklist carried who/todo shows its detail as it always did. */
+const READY_WHO = { owner: ["You", "warn", "Only you can do this"], system: ["Automatic", "muted", "Clears by itself at a later check"] };
+function readyWho(i) {
+  const w = READY_WHO[(i || {}).who];
+  if (i && i.ok) return '<span class="small muted">done</span>';
+  return w ? `<span class="pill ${w[1]}" title="${w[2]}">${w[0]}</span>` : "";
+}
+function readyDetail(i) {
+  const d = `<span class="small">${esc((i || {}).detail || "")}</span>`;
+  return i && !i.ok && i.todo ? `${d}<div class="small ready-todo"><b>What to do:</b> ${esc(i.todo)}</div>` : d;
+}
+function readyCount(items) {
+  const all = (items || []).filter((i) => i && typeof i === "object"), red = all.filter((i) => !i.ok);
+  return { green: all.length - red.length, total: all.length, need: red.filter((i) => i.who === "owner").length, known: all.some((i) => i.who) };
+}
+function readySum(items) {
+  const c = readyCount(items);
+  return `${c.green} of ${c.total} checks green${c.known ? ` · ${c.need} need${c.need === 1 ? "s" : ""} you` : ""}`;
+}
+function readyChip(b) {
+  if (!b || !b.total) return "";
+  const need = b.need_you || 0;
+  return `<a class="env-chip dk-ready ${need ? "need" : ""}" id="dk-ready" href="#/golive" title="The last mainnet readiness check${b.ran ? ", " + esc(b.ran) : ""}. Open Go live to see each check and what to do.">Mainnet readiness: ${b.green} of ${b.total} · ${need} need${need === 1 ? "s" : ""} you</a>`;
+}
+/* /ready-helpers */
 function moneyBanner(mn) {
   if (mn && mn.armed) return `<div class="nomoney" style="border-left-color:var(--loss)"><b style="color:var(--loss)">Real money is armed.</b> <span>The mainnet pilot trades your Hyperliquid account, sized on at most $${num(mn.cap, 0)}, since ${when(mn.since)}. Paper and testnet accounts are unchanged.</span> <a href="#/golive">Go live: halt, flatten or disarm</a></div>`;
   return `<div class="nomoney"><b>No real money is trading.</b> <span>Paper accounts are simulations at real market prices. The testnet account trades on Hyperliquid's practice exchange with demo funds. The mainnet pilot is built and disarmed: it trades only after you arm it on Go live.</span> <a href="#/guide">How to read this app</a></div>`;
@@ -991,10 +1017,11 @@ pages.golive = async () => {
   const items = rd.items || [];
   const green = items.filter((i) => i.ok).length;
   const state = m.armed ? '<span class="pill solid-bad">ARMED: real money</span>' : '<span class="pill muted">disarmed</span>';
-  const check = items.length ? table([
+  const check = items.length ? `<p class="ready-sum" id="mn-ready-sum">${readySum(items)}</p>` + table([
     { h: "", f: (i) => `<span class="dot ${i.ok ? "ok" : "bad"}"></span>` },
     { h: "Check", f: (i) => `<b>${esc(i.label)}</b>` },
-    { h: "Detail", f: (i) => `<span class="small">${esc(i.detail || "")}</span>` }], items)
+    { h: "Who", f: readyWho },
+    { h: "Detail", f: readyDetail }], items)
     : '<div class="empty">Not checked yet: press Check readiness.</div>';
   const props = (al.proposals || []);
   const sleeves = Object.entries(al.sleeves || {});
@@ -1182,7 +1209,9 @@ pages.research = async () => {
   const f = UI.regFilter, q = UI.regSearch.toLowerCase();
   const rows = r.registry.filter((p) => (f === "all" || p.status === f) && (!q || (p.name + " " + p.evidence + " " + p.kind).toLowerCase().includes(q)));
   const lo = r.ledger_online || {};
-  view.innerHTML = head("Research and registry", "Capital follows evidence: every part of the estate with its status and the evidence behind it, the cluster verdicts from the estate ledger, and the hash-chained forward ledger.") +
+  view.innerHTML = head("Research and registry", "Capital follows evidence: every part of the estate with its status and the evidence behind it, the cluster verdicts from the estate ledger, and the hash-chained forward ledger.",
+      act("job.run", { target: "track_record", _title: "Build the track record pack", _desc: "One printable page for outside investors, every figure from the ledger's own verifier. Read-only, no network.", _level: "safe" }, "Build track record pack", "ghost") +
+      (VIEWER ? "" : ' <a class="button ghost" href="/track_record.html" target="_blank" rel="noopener">Open track record pack</a>')) +
     `<div class="figures">${[["Forward ledger", `${num(r.ledger && r.ledger.entries, 0)}<span class="small muted"> entries</span>`, r.ledger ? `last ${when(r.ledger.last)} · ${esc(r.ledger.kind || "")}` : "not found"], ["Online verification", statusPill(lo.verdict), esc(lo.file || "never run")], ...Object.entries(r.counts).map(([k, v]) => [k.replace("_", " "), v, ""])].map((x) => `<div class="fig"><div class="k">${x[0]}</div><div class="v">${x[1]}</div><div class="s">${x[2]}</div></div>`).join("")}</div>
      <section class="panel"><div class="panel-head"><h2>Registry (${rows.length} of ${r.registry.length})</h2><div class="actions"><div class="seg">${["all", ...Object.keys(r.counts)].map((k) => `<button data-f="${k}" class="${f === k ? "on" : ""}">${esc(k.replace("_", " "))}</button>`).join("")}</div><input id="reg-q" placeholder="Search" value="${esc(UI.regSearch)}"></div></div>
      ${table([{ h: "Part", f: (p) => `<b>${esc(p.name)}</b><div class="small muted mono">${esc(p.source)}</div>`, sort: (p) => p.name }, { h: "Kind", f: (p) => esc(p.kind), sort: (p) => p.kind }, { h: "Status", f: (p) => `<span class="pill ${{ funded: "ok", shadow: "wait", retired: "muted", infrastructure: "muted", no_venue: "warn" }[p.status] || "muted"}">${esc(p.status)}</span>`, sort: (p) => p.status }, { h: "Evidence", f: (p) => `<div class="small" style="max-width:80ch">${esc(p.evidence)}</div>` }], rows, { scroll: true })}</section>
@@ -1526,8 +1555,16 @@ pages.desk = async (arg, local) => {
   const E = D.engine || {}, CV = (A.curves || {})[S.win] || {}, R0 = D.risk || {}, opens = (A.open || []).filter((p) => !/spot/.test(p.coin));
   const tot = fsOk ? FW.total : W.total_pnl, eqShown = FS ? FS.equity : A.equity, eq0 = isNum(tot) && isNum(eqShown) ? eqShown - tot : null;
   const totPct = S.win === "track" && isNum(tot) && eq0 > 0 ? tot / eq0 : null;
-  const mshare = isNum(A.margin_used) && A.equity ? A.margin_used / A.equity : null;
-  const lev = R0.leverage, levMax = real ? 2 : Math.max(3, (R0.gear || 1) * 1.2);
+  // In the full-stack view the dials are the whole book's: margin by the stack's own model (what mainnet would post for every leg,
+  // carried ones included), leverage over real and carried positions, win rate over the account's and the carried legs' closes.
+  const FX0 = FS && fsOk && FW.from_reset ? FS : null;
+  const mshare = FX0 && isNum(FS.margin_use) ? FS.margin_use : isNum(A.margin_used) && A.equity ? A.margin_used / A.equity : null;
+  const FE = FX0 && isNum((FS.exposure || {}).leverage) ? FS.exposure : null;     // the account's own figures when the whole book's are missing
+  const lev = FE && isNum(FE.leverage) ? FE.leverage : R0.leverage, levMax = real ? 2 : Math.max(FE ? 5 : 3, (R0.gear || 1) * 1.2);
+  const LS = FE ? FE : R0;
+  const cN = FX0 ? (W.closed || 0) + (FS.carried_closed_n || 0) : W.closed || 0, cW = FX0 ? (W.wins || 0) + (FS.carried_wins || 0) : W.wins || 0;
+  const cL = FX0 ? (W.losses || 0) + (FS.carried_losses || 0) : W.losses || 0;
+  const wr = FX0 ? (cN ? cW / cN : null) : W.win_rate;
   const paused = !real && E.status && E.on_account === false;
   const stale = !real && isNum(E.age_s) && E.age_s > 2.2 * 3600;
   const banner = paused ? `<div class="dk-alert bad"><b>Trading is paused on the account.</b> ${esc(String(E.reason || "").replace(/^TESTNET NOT STARTED, paper only: /, "").slice(0, 220))} Open positions are held and the 5-minute stop check keeps running.</div>`
@@ -1544,7 +1581,23 @@ pages.desk = async (arg, local) => {
   // A blank P&L says why: money paid in or out since the reset could not be read (or could only be taken from a read minutes old)
   const totWhy = A.total_error && fromStart(A, S.win) ? `<span class="dk-s ${isNum(W.total_pnl) ? "warnc" : "down"}" id="dk-total-why">${esc(A.total_error)}</span>` : "";
   const staleNote = FS && (FS.stale || []).length ? ` <b>${num(FS.stale.length, 0)} leg${FS.stale.length === 1 ? " is" : "s are"} at the shadow's last marks</b> (${esc(FS.stale.slice(0, 6).join(", "))}${FS.stale.length > 6 ? "…" : ""}), marked at ${esc(hhmm(FS.marked_at))}: mainnet's price could not be read just now.` : "";
-  const fsNotes = FS ? `<div class="small muted dk-banner" id="dk-fs-note">The carried part is a simulation, not money in any account: ${num(FS.legs, 0)} legs the testnet cannot hold (perp and HYPE spot), counted from the same reset${isNum(FS.gear) && FS.gear !== 1 ? ` at the account's ${num(FS.gear, 0)}x` : ""}, priced at ${esc(FS.priced || "mainnet prices")}. Fees, funding, volume, closed positions, win rate and margin are the account's real fills; the Exposure panel shows the full stack.${staleNote}${(FS.notes || []).length ? ` <b>${FS.approximate ? "Approximate" : "Note"}:</b> ${esc(FS.notes.join("; "))}.` : ""}</div>`
+  // What earned and what cost, by part of the book (owner, 2026-11-18: "how is real + simulated not more profit?"). Since the reset only.
+  const AT = FS && fsOk && FW.from_reset ? FS.attribution : null;
+  const attrHtml = AT && AT.ok ? (() => {
+    const v$ = (v) => (isNum(v) && Math.abs(v) >= 0.005 ? signed$(v) : "–");
+    const tbl = table([
+      { h: "Part of the book", f: (g) => `<b>${esc(g.name)}</b>${g.simulated ? ' <span class="pill muted">simulated</span>' : ""}${isNum(g.size) && g.size ? `<div class="small muted">${money(g.size, 0)} held now${g.legs ? ` · ${num(g.legs, 0)} leg${g.legs === 1 ? "" : "s"}` : ""}</div>` : ""}` },
+      { h: "Closed", n: 1, f: (g) => v$(g.closed) }, { h: "Costs", n: 1, f: (g) => v$(isNum(g.costs) ? -g.costs : null) },
+      { h: "Funding", n: 1, f: (g) => v$(g.funding) }, { h: "Open now", n: 1, f: (g) => v$(g.open) }, { h: "Other", n: 1, f: (g) => v$(g.other) },
+      { h: "Total", n: 1, f: (g) => `<b>${signed$(g.total)}</b>` }], AT.groups);
+    const P = AT.hedge_payback || {};
+    const pay = isNum(P.days) ? `The hedge's trading costs since the reset (putting it on and every rebalance) were ${money(P.cost)}; at the carried funding's rate so far (${money(P.funding_per_day)} a day) that is paid back in about <b>${P.days < 1 ? "under a day" : num(P.days, 1) + " days"}</b>. An estimate: the simulation keeps funding as one total for every carried leg, and the hedge's short is most of them.`
+      : isNum(P.cost) && P.cost > 0 ? `The hedge's trading costs since the reset (putting it on and every rebalance) were ${money(P.cost)}. ${isNum(P.funding_per_day) ? "The carried funding so far is not positive, so there is no payback estimate yet." : "Too early for a payback estimate (under an hour of funding)."}` : "";
+    return `<section class="panel" id="dk-attr" style="margin-top:14px"><div class="panel-head"><h2>What earned, what cost</h2><span class="hint">since the reset · adds up to the full stack's ${signed$(AT.total)}</span></div>
+      ${tbl}
+      <p class="small muted" style="margin:8px 0 0">Before costs the whole book made ${signed$(AT.before_costs)}; trading costs were ${money(AT.costs)}, funding ${signed$(AT.funding)}${Math.abs(AT.other || 0) >= 0.005 ? ` and what is not split by market ${signed$(AT.other)}` : ""}. Costs on the simulated legs are the paper venue's modelled ones. ${pay}</p></section>`;
+  })() : "";
+  const fsNotes = FS ? `<div class="small muted dk-banner" id="dk-fs-note">The carried part is a simulation, not money in any account: ${num(FS.legs, 0)} legs the testnet cannot hold (perp and HYPE spot), counted from the same reset${isNum(FS.gear) && FS.gear !== 1 ? ` at the account's ${num(FS.gear, 0)}x` : ""}, priced at ${esc(FS.priced || "mainnet prices")}. Every figure in this view is the whole book: the account's real fills plus the carried legs (their costs are the paper venue's modelled ones). Margin is the stack's own model for every leg, what mainnet would post. Account only shows the real fills alone.${staleNote}${(FS.notes || []).length ? ` <b>${FS.approximate ? "Approximate" : "Note"}:</b> ${esc(FS.notes.join("; "))}.` : ""}</div>`
     : FULL && !FULL.ok && S.view !== "account" ? `<div class="small dk-banner warn" id="dk-fs-none">Full stack (real + simulated) is not available: ${esc(FULL.error || "the carried legs could not be read")}. Showing the account alone.</div>` : "";
   // The mainnet comparison: the paper runner the pilot copies, at mainnet prices with modelled costs, beside the account and the full stack.
   // Never added to either. Only for a period that starts at the reset (its return is counted from the reset).
@@ -1561,7 +1614,8 @@ pages.desk = async (arg, local) => {
       <div class="dk-top">
         <div class="dk-id"><span class="live-dot"></span><b>Live</b>${D.testnet_runner && !real ? `<span>${esc(D.testnet_runner)}</span>` : ""}<span>Hyperliquid</span>
           ${real ? '<span class="env-chip real" title="The real-money account on Hyperliquid mainnet.">real money</span>' : ""}
-          ${E.at && !paused ? `<span class="dk-pass">last pass ${ago(E.age_s)}${E.real_legs ? ` · ${E.real_legs} markets` : ""}</span>` : ""}</div>
+          ${E.at && !paused ? `<span class="dk-pass">last pass ${ago(E.age_s)}${E.real_legs ? ` · ${E.real_legs} markets` : ""}</span>` : ""}
+          ${!D.mainnet_armed && !real ? readyChip(D.mainnet_readiness) : ""}</div>
         ${viewSeg}${winSeg}
       </div>
       <div class="dk-main">
@@ -1579,20 +1633,20 @@ pages.desk = async (arg, local) => {
           ${compare}
         </div>
         <div class="dk-dials">
-          ${dial(mshare, isNum(mshare) ? (mshare * 100).toFixed(1) + "%" : "–", "Margin in use", isNum(A.available) && !HIDE ? money(A.available, 0) + " free" : "", isNum(mshare) && mshare > 0.8 ? "bad" : isNum(mshare) && mshare > 0.6 ? "warn" : "")}
-          ${dial(isNum(lev) ? lev / levMax : null, isNum(lev) ? lev.toFixed(2) + "x" : "–", FS ? "Leverage, account" : "Leverage", `long ${money(R0.longs, 0)} · short ${money(R0.shorts, 0)}`)}
-          ${dial(W.win_rate, isNum(W.win_rate) ? Math.round(W.win_rate * 100) + "%" : "–", "Win rate", `${W.wins || 0} of ${W.closed || 0} closed`)}
+          ${dial(mshare, isNum(mshare) ? (mshare * 100).toFixed(1) + "%" : "–", FX0 && isNum(FS.margin_use) ? "Margin in use, full stack" : "Margin in use", FX0 && isNum(FS.margin_use) ? `stack's margin model · ceiling 80% · account alone ${isNum(A.margin_used) && A.equity ? (A.margin_used / A.equity * 100).toFixed(0) + "%" : "–"}` : isNum(A.available) && !HIDE ? money(A.available, 0) + " free" : "", FX0 && isNum(FS.margin_use) ? (mshare > 0.85 ? "bad" : mshare > 0.8 ? "warn" : "") : isNum(mshare) && mshare > 0.8 ? "bad" : isNum(mshare) && mshare > 0.6 ? "warn" : "")}
+          ${dial(isNum(lev) ? lev / levMax : null, isNum(lev) ? lev.toFixed(2) + "x" : "–", FE ? "Leverage, full stack" : FS ? "Leverage, account" : "Leverage", `long ${money(LS.longs, 0)} · short ${money(LS.shorts, 0)}`)}
+          ${dial(wr, isNum(wr) ? Math.round(wr * 100) + "%" : "–", FX0 ? "Win rate, full stack" : "Win rate", FX0 ? `${cW} of ${cN} closed · account ${W.wins || 0}/${W.closed || 0} + carried ${FS.carried_wins || 0}/${FS.carried_closed_n || 0}` : `${W.wins || 0} of ${W.closed || 0} closed`)}
         </div>
       </div>
       <div class="dk-chart-head"><div class="seg">${[["pnl", "P&L"], ["value", "Value"], ["bench", "vs BTC"]].map(([v, l]) => `<button data-cmode="${v}" class="${(S.cmode || "pnl") === v ? "on" : ""}">${l}</button>`).join("")}</div>
-        <span class="small muted">${fromStart(A, S.win) && A.baseline_equity ? `counted from ${esc(resetStamp(A.track_since))}${HIDE ? "" : ", at " + money(A.baseline_equity, 0)}${!HIDE && A.flows && isNum(A.flows.net) && Math.abs(A.flows.net) >= 0.005 ? `, ${A.flows.net > 0 ? "less " + money(A.flows.net, 0) + " paid in" : "plus " + money(-A.flows.net, 0) + " taken out"} since` : ""}` : "realized and open together, as Hyperliquid counts it"}${fsOk ? ` · ${((FS.curves || {})[S.win] || {}).first_recorded ? `full-stack line: the account's curve plus the carried legs' figure at each minute it was recorded${FS.curves[S.win].gap ? `, from ${esc(resetStamp(FS.curves[S.win].first_recorded))} (nothing was recorded between the reset and then)` : ""}` : "the carried legs have no recorded points yet: the full-stack line starts with the next reading"}` : ""}</span></div>
+        <span class="small muted">${fromStart(A, S.win) && A.baseline_equity ? `counted from ${esc(resetStamp(A.track_since))}${HIDE ? "" : ", at " + money(A.baseline_equity, 0)}${!HIDE && A.flows && isNum(A.flows.net) && Math.abs(A.flows.net) >= 0.005 ? `, ${A.flows.net > 0 ? "less " + money(A.flows.net, 0) + " paid in" : "plus " + money(-A.flows.net, 0) + " taken out"} since` : ""}` : "realized and open together, as Hyperliquid counts it"}${fsOk ? ` · ${((FS.curves || {})[S.win] || {}).first_recorded ? `full-stack line: the account's curve plus the carried legs' figure at each minute it was recorded${FS.rebuilt_until ? `; until ${esc(resetStamp(FS.rebuilt_until))}, when recording began, the carried figure is rebuilt from the simulated legs' own fills at mainnet 5-minute prices` : ""}${FS.curves[S.win].gap ? `, from ${esc(resetStamp(FS.curves[S.win].first_recorded))} (nothing was recorded between the reset and then)` : ""}` : "the carried legs have no recorded points yet: the full-stack line starts with the next reading"}` : ""}</span></div>
       <div id="desk-curve" class="dk-curve"></div>
     </section>
     ${fsNotes}${fsOk ? `<div class="dk-kpis" id="dk-fs-split">
       <div><span>Account</span><b>${signed$(FW.account)}</b><i>real testnet fills</i></div>
       <div><span>Carried, in the mainnet pilot</span><b>${FW.from_reset ? signed$(FS.carried_held) : DASH}</b><i>simulated · legs the pilot would hold</i></div>
       <div><span>Carried, not in the pilot</span><b>${FW.from_reset ? signed$(FS.carried_not_held) : DASH}</b><i>simulated · HYPE hedge, isolated builder markets</i></div>
-      <div><span>Carried funding</span><b>${FW.from_reset ? signed$(FS.carried_unsplit) : DASH}</b><i>simulated · not split by market</i></div>
+      <div><span>Carried funding${Math.abs(FS.carried_other || 0) >= 0.005 ? " and other" : ""}</span><b>${FW.from_reset ? signed$(FS.carried_unsplit) : DASH}</b><i>simulated · not split by market${Math.abs(FS.carried_other || 0) >= 0.005 ? ` · funding ${signed$(FS.carried_funding || 0)}, other ${signed$(FS.carried_other)}` : ""}</i></div>
       <div><span>Carried, all</span><b>${signed$(FW.carried)}</b><i>simulated at mainnet prices</i></div>
       <div><span>Full stack</span><b>${signed$(FW.total)}</b><i>${esc(PL)}</i></div>
     </div>` : ""}
@@ -1604,8 +1658,8 @@ pages.desk = async (arg, local) => {
       <div><span>Volume, full stack</span><b>${money(W.notional + FS.carried_volume, 0)}</b><i>account ${money(W.notional, 0)} + carried ${money(FS.carried_volume, 0)}</i></div>` : `<div><span>Fees</span><b>${isNum(W.fees) ? "−" + money(W.fees) : DASH}</b><i>${isNum(W.notional) && W.notional ? (W.fees / W.notional * 1e4).toFixed(1) + " bp of volume" : ""}</i></div>
       <div><span>Funding</span><b>${signed$(W.funding)}</b><i>paid to hold positions</i></div>
       <div><span>Volume</span><b>${isNum(W.notional) ? money(W.notional, 0) : DASH}</b><i>${num(W.fills || 0, 0)} fills</i></div>`}
-      <div><span>Closed positions${FS ? ", account" : ""}</span><b>${num(W.closed || 0, 0)}</b><i>${num(W.wins || 0, 0)} won · ${num(W.losses || 0, 0)} lost${W.closed ? " · PF " + pf(W.profit_factor) : ""}</i></div>
-    </div>`;
+      ${FX0 ? `<div><span>Closed positions, full stack</span><b>${num(cN, 0)}</b><i>${num(cW, 0)} won · ${num(cL, 0)} lost · account ${num(W.closed || 0, 0)} + carried ${num(FS.carried_closed_n || 0, 0)}</i></div>` : `<div><span>Closed positions${FS ? ", account" : ""}</span><b>${num(W.closed || 0, 0)}</b><i>${num(W.wins || 0, 0)} won · ${num(W.losses || 0, 0)} lost${W.closed ? " · PF " + pf(W.profit_factor) : ""}</i></div>`}
+    </div>${attrHtml}`;
   const tabs = [["live", "Live"], ["positions", "Positions"], ["risk", "Risk"], ["books", "Models"], ["strategies", "Strategies"]];
   const acctName = real ? "Mainnet account" : "Main account";
   const tabBar = `<div class="desk-tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" aria-selected="${S.tab === k}" data-dtab="${k}" class="${S.tab === k ? "on" : ""}">${l}</button>`).join("")}</div>`;
@@ -1706,6 +1760,15 @@ pages.desk = async (arg, local) => {
       <div class="strat-list">${ranked.slice(0, nS).map((s, i) => `<div class="strat"><span class="rank">${i + 1}</span>${ring(s.win_rate, 48, 5)}<div class="sn"><b>${esc(s.name)}</b><i>${s.up} of ${s.up + s.down} days up · worst day ${pct(s.worst)}</i></div><div class="sv">${pct(s.total)}<i>max DD ${pct(s.max_dd, 2, false)}</i></div></div>`).join("")}</div>${moreBtn("strat", Math.min(nS, ranked.length), ranked.length)}</section>`;
   }
   view.innerHTML = `<div class="desk">${head("Trading desk", real ? "The real-money account, read straight from Hyperliquid." : "The live account, read straight from Hyperliquid.")}${hero}${tabBar}${body}</div>`;
+  // The paper book at mainnet prices with modelled costs, at the account's starting size: what the same stack would have done on mainnet.
+  // P&L view only, and only for periods that start at the reset, where both lines count from the same moment.
+  const mainnetLine = (mode) => {
+    // at the account's starting value and gear, like the full-stack line beside it (the paper book trades the stack's base size)
+    const C = D.compare || {}, base = A.baseline_equity, g = (FS && FS.gear) || 1;
+    if (real || mode !== "pnl" || !fsOk || !FW.from_reset || !C.ok || !(C.curve || []).length || !isNum(base)) return [];
+    const p = C.curve.map((x) => [x[0], x[1] * base * g]);
+    return p.length > 1 ? [{ name: `Paper at mainnet prices, at the account's size${g !== 1 ? ` and ${num(g, 0)}x` : ""}`, points: p, color: "#5ab0ff" }] : [];
+  };
   if (S.tab === "live") {
     const mode0 = S.cmode || "pnl", mode = mode0 === "bench" ? "value" : mode0;
     let pts = (CV[mode] || []).slice();
@@ -1720,7 +1783,7 @@ pages.desk = async (arg, local) => {
       lineChart($("#desk-curve"), [...(acc.length ? [{ name: "Account", points: acc, color: ACID }] : []), ...(btc.length ? [{ name: "BTC", points: btc, color: "#f7a531" }] : [])],
         { height: chartH, base: 0, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet." });
     } else
-      lineChart($("#desk-curve"), fsOk ? [...(pts.length > 1 ? [{ name: mode === "pnl" ? "Full stack P&L" : "Full-stack value", points: pts, color: mode === "pnl" && pts[pts.length - 1][1] < 0 ? "#ff4f5e" : ACID }] : []), ...(acctPts.length > 1 ? [{ name: mode === "pnl" ? "Account only" : "Account value", points: acctPts, color: "#8a927f" }] : [])]
+      lineChart($("#desk-curve"), fsOk ? [...(pts.length > 1 ? [{ name: mode === "pnl" ? "Full stack P&L" : "Full-stack value", points: pts, color: mode === "pnl" && pts[pts.length - 1][1] < 0 ? "#ff4f5e" : ACID }] : []), ...(acctPts.length > 1 ? [{ name: mode === "pnl" ? "Account only" : "Account value", points: acctPts, color: "#8a927f" }] : []), ...mainnetLine(mode)]
         : pts.length > 1 ? [{ name: mode === "pnl" ? "P&L" : "Account value", points: pts, color: mode === "pnl" && pts[pts.length - 1][1] < 0 ? "#ff4f5e" : ACID }] : [],
         { height: chartH, area: true, base: mode === "pnl" ? 0 : undefined, fmt: (v) => (mode === "pnl" ? money(v, Math.abs(v) < 1000 ? 2 : 0) : equity(v, 0)), empty: "The curve starts with the next reading, within a minute." });
     view.querySelectorAll("[data-cmode]").forEach((b) => (b.onclick = () => { S.cmode = b.dataset.cmode; pages.desk(undefined, true); }));

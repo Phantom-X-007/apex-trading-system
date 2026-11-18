@@ -262,6 +262,24 @@ def test_phones_get_small_cached_files_and_the_shell_worker(server):
     assert code == 200 and h["Service-Worker-Allowed"] == "/" and h["Cache-Control"] == "no-cache" and b"apex-shell" in body
 
 
+def test_the_track_record_pack_is_served_to_the_owner_only_and_nothing_else_in_state_app(server, root, phones):
+    R, v, tok = phones
+    ck = {"Cookie": f"{S.COOKIE}={TOKEN}"}
+    assert _req(server, "/track_record.html")[0] == 401
+    assert _req(server, "/track_record.html", headers=ck)[0] == 404                       # not built yet
+    (root / "state" / "app").mkdir(parents=True, exist_ok=True)
+    (root / "state" / "app" / "track_record.html").write_text("<!DOCTYPE html><p>pack</p>", encoding="utf-8")
+    (root / "state" / "app" / "token").write_text(TOKEN, encoding="utf-8")
+    code, body, h = _req(server, "/track_record.html", headers=ck)
+    assert code == 200 and b"pack" in body and h["Content-Type"].startswith("text/html")
+    assert _req(server, "/track_record.html", headers={"X-APEX-Token": TOKEN})[0] == 200
+    assert _req(server, "/track_record.html", headers={"Cookie": f"{S.COOKIE}={tok}"})[0] == 403      # a team link: no
+    for p in ("/token", "/state/app/token", "/track_record.json", "/track_record.html/../token", "/static/../../../state/app/token"):
+        code, body, _ = _req(server, p, headers=ck)
+        assert code == 404 and TOKEN.encode() not in body
+    assert "track_record" in C.JOBS and C.JOBS["track_record"]["level"] == C.SAFE
+
+
 def test_a_fee_watch_market_is_cleared_only_when_no_book_trades_it(root, monkeypatch):
     g = root / "state" / "fund" / "hl_shadow" / "growth_seen.json"
     g.parent.mkdir(parents=True, exist_ok=True)
@@ -464,3 +482,69 @@ def test_the_leverage_switch_is_a_file_only_the_owner_sets(root):
     assert C.execute("testnet.leverage_auto", {"value": True})["ok"] and (D.TESTNET / "LEVERAGE_AUTO").exists()
     assert D.testnet()["flags"]["LEVERAGE_AUTO"] is True
     assert C.execute("testnet.leverage_auto", {"value": False})["ok"] and not (D.TESTNET / "LEVERAGE_AUTO").exists()
+
+
+# ------------------------------------------------------------------------------------------------ mainnet readiness in the owner's words
+OLD_READY = {"ran": "2026-11-17T10:00:00", "ready": False, "items": [                  # saved before items carried who/todo
+    {"key": "limits", "ok": True, "label": "Limits set", "detail": "cap $5,000, flatten at 10% drawdown or a 3% day"},
+    {"key": "address", "ok": False, "label": "Account address entered", "detail": "enter the mainnet account's address in the app"},
+    {"key": "testnet", "ok": False, "label": "stack_combo healthy on the testnet", "detail": "testnet copy fallback_paper 2.4 h ago"},
+    {"key": "armed", "ok": False, "label": "Armed by the owner", "detail": "type ARM MAINNET $5,000 once everything above is green"},
+    {"key": "halt", "ok": True, "label": "No HALT or FLATTEN", "detail": ""},
+    {"key": "later_check", "ok": False, "label": "A check this app does not know yet", "detail": "its own words"}]}
+
+
+def _old_ready_file(root, monkeypatch):
+    monkeypatch.chdir(root)                          # the mainnet module's state paths are relative
+    from apex.live import mainnet as mn
+    mn.READY.parent.mkdir(parents=True, exist_ok=True)
+    mn.READY.write_text(json.dumps(OLD_READY), encoding="utf-8")
+    return mn
+
+
+def test_an_old_readiness_file_is_shown_with_who_acts_and_its_details_unchanged(root, monkeypatch):
+    mn = _old_ready_file(root, monkeypatch)
+    rd = D.mainnet()["readiness"]
+    by = {i["key"]: i for i in rd["items"]}
+    for old in OLD_READY["items"]:                   # every saved field is kept as it was, an empty detail included
+        assert {k: by[old["key"]][k] for k in old} == old
+    assert by["address"]["who"] == "owner" and "Save" in by["address"]["todo"]
+    assert by["testnet"]["who"] == "system" and by["armed"]["who"] == "owner" and "ARM MAINNET $5,000" in by["armed"]["todo"]
+    assert "who" not in by["later_check"] and "todo" not in by["later_check"]       # unknown: shown with its detail alone
+    assert json.loads(mn.READY.read_text(encoding="utf-8")) == OLD_READY             # display only: the file is not rewritten
+    assert D.readiness_brief() == {"ran": "2026-11-17T10:00:00", "ready": False, "green": 2, "total": 6, "need_you": 2}
+    mn.READY.unlink()
+    assert D.readiness_brief() is None and D.mainnet()["readiness"] == {}
+
+
+def _run_ready_js(script: str) -> dict:
+    import re
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    src = (Path(__file__).resolve().parents[1] / "apex" / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    esc = re.search(r"^const esc = .*$", src, re.M).group(0)
+    block = src[src.index("/* ready-helpers"):src.index("/* /ready-helpers */")]
+    out = subprocess.run([node, "-e", esc + "\n" + block + "\n" + script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def test_the_go_live_checklist_and_the_desk_chip_render_old_and_new_files():
+    new = [dict(OLD_READY["items"][1], who="owner", todo="Paste your address <b>"), dict(OLD_READY["items"][2], who="system", todo="Nothing to do."),
+           dict(OLD_READY["items"][0], who="owner", todo="never shown: green")]
+    r = _run_ready_js(f"""const OLD = {json.dumps(OLD_READY["items"])}, NEW = {json.dumps(new)};
+      console.log(JSON.stringify({{oldSum: readySum(OLD), newSum: readySum(NEW), oldWho: OLD.map(readyWho), oldDetail: OLD.map(readyDetail),
+        newWho: NEW.map(readyWho), newDetail: NEW.map(readyDetail),
+        chip: readyChip({{green: 10, total: 16, need_you: 5, ran: "2026-11-18T09:25:00"}}), chip1: readyChip({{green: 15, total: 16, need_you: 1}}),
+        none: [readyChip(null), readyChip({{total: 0}})]}}));""")
+    assert r["oldSum"] == "2 of 6 checks green"                                   # no who in the file: no count of what needs the owner
+    assert r["oldWho"][1] == "" and "done" in r["oldWho"][0]
+    assert r["oldDetail"][1] == '<span class="small">enter the mainnet account&#39;s address in the app</span>' and "What to do" not in "".join(r["oldDetail"])
+    assert r["newSum"] == "1 of 3 checks green · 1 needs you"
+    assert ">You<" in r["newWho"][0] and ">Automatic<" in r["newWho"][1] and "done" in r["newWho"][2]
+    assert "What to do:</b> Paste your address &lt;b&gt;" in r["newDetail"][0] and "never shown" not in r["newDetail"][2]
+    assert 'href="#/golive"' in r["chip"] and ">Mainnet readiness: 10 of 16 · 5 need you<" in r["chip"]
+    assert "15 of 16 · 1 needs you" in r["chip1"] and r["none"] == ["", ""]

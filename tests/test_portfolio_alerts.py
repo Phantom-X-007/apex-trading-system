@@ -81,7 +81,8 @@ def test_risk_reads_exposure_liquidation_and_distance_to_the_stops():
     assert r["drawdown"] == pytest.approx(1 - 1000 / 1100) and r["day"] == pytest.approx(1000 / 1020 - 1)
 
 
-def test_the_accounting_export_lists_every_fill_and_closed_position(monkeypatch):
+def test_the_accounting_export_lists_every_fill_and_closed_position(monkeypatch, tmp_path):
+    monkeypatch.setattr(T.D, "APP", tmp_path)              # its fill cache goes in a temporary folder, never the real state/app/cache
     monkeypatch.setattr(T.D, "testnet_address", lambda: "0x" + "9" * 40)
     fills = [{"time": 1000, "coin": "SOL", "side": "B", "sz": "1", "px": "100", "startPosition": "0", "closedPnl": "0", "fee": "0.1", "dir": "Open Long", "tid": 1, "crossed": True},
              {"time": 2000, "coin": "SOL", "side": "A", "sz": "1", "px": "110", "startPosition": "1", "closedPnl": "10", "fee": "0.1", "dir": "Close Long", "tid": 2}]
