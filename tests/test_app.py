@@ -527,7 +527,7 @@ def _run_ready_js(script: str) -> dict:
     src = (Path(__file__).resolve().parents[1] / "apex" / "app" / "static" / "app.js").read_text(encoding="utf-8")
     esc = re.search(r"^const esc = .*$", src, re.M).group(0)
     block = src[src.index("/* ready-helpers"):src.index("/* /ready-helpers */")]
-    out = subprocess.run([node, "-e", esc + "\n" + block + "\n" + script], capture_output=True, text=True, timeout=30)
+    out = subprocess.run([node, "-e", esc + "\n" + block + "\n" + script], capture_output=True, text=True, encoding="utf-8", timeout=30)   # node writes UTF-8; Windows would decode as cp1252
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
