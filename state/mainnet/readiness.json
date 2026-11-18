@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-17T01:08:49",
+ "ran": "2026-11-18T02:07:35",
  "ready": false,
  "items": [
   {
@@ -24,25 +24,25 @@
    "key": "launcher",
    "ok": false,
    "label": "Key launcher in place",
-   "detail": "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner)"
+   "detail": "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner); on a server, the env file of the mainnet service (deploy/README.md)"
   },
   {
    "key": "testnet",
    "ok": false,
    "label": "stack_combo healthy on the testnet",
-   "detail": "testnet copy fallback_paper 0.8 h ago"
+   "detail": "22 failed testnet orders in the last 24 h"
   },
   {
    "key": "approved",
    "ok": true,
    "label": "Owner-approved shares",
-   "detail": "9 sleeves approved, carry at 1.50x, 3 waiting"
+   "detail": "9 sleeves approved, carry at 1.50x, 4 waiting"
   },
   {
    "key": "dry_run",
-   "ok": false,
+   "ok": true,
    "label": "Dry run passed in the last 24 h",
-   "detail": "preview only, nothing approved yet: 74 orders, gross 1.99x. Approve shares, then run it again"
+   "detail": "70 orders, gross 1.86x"
   },
   {
    "key": "armed",
@@ -55,6 +55,12 @@
    "ok": true,
    "label": "No HALT or FLATTEN",
    "detail": ""
+  },
+  {
+   "key": "exch_stops",
+   "ok": true,
+   "label": "Stops resting on the exchange",
+   "detail": "off: while this PC is off nothing closes a position. Set exch_stops in state/mainnet/config.json to rest a stop on Hyperliquid for each one"
   }
  ],
  "account": null,

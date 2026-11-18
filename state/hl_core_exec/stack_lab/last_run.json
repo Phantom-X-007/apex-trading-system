@@ -1,15 +1,15 @@
 {
- "ran": "2026-11-17T01:08:49.255008",
+ "ran": "2026-11-17T14:07:34.380841",
  "status": "traded",
- "trigger": "schedule",
- "hedge_gap": -0.0,
+ "trigger": "sleeves",
+ "hedge_gap": 0.0,
  "failed": 0,
- "margin_use": 0.495,
+ "margin_use": 0.488,
  "isolated_cash": 0.0,
  "delisted_legs": [],
  "idle_cash": 0.0,
  "usdc_rates": {
-  "supply": 0.0260458856,
+  "supply": 0.0276114988,
   "borrow": 0.05
  },
  "fade_legs": 0,
@@ -25,31 +25,11 @@
  "funding_stopped": [
   "SKR"
  ],
- "funding_paid": -49.95,
+ "funding_paid": -52.26,
  "notes": [
+  "bayes_band: 20 coins without fresh bars this hour",
   "funding stop holds out SKR"
  ],
- "last_traded": "2026-11-17T01:08:49.255008",
- "extra_applied": {
-  "AVAX": -0.00279,
-  "BNB": -0.00539,
-  "BTC": -0.00649,
-  "DOGE": -0.00382,
-  "ETH": -0.00426,
-  "LINK": -0.00322,
-  "SOL": -0.00455,
-  "SUI": -0.00278,
-  "XRP": -0.00454,
-  "LTC": -0.00399,
-  "TRX": -0.00731,
-  "XLM": -0.00383,
-  "BCH": -0.00351,
-  "DOT": -0.00248,
-  "UNI": -0.0024,
-  "AAVE": -0.00275,
-  "NEAR": -0.0021,
-  "ARB": -0.00221,
-  "INJ": -0.00205,
-  "ADA": -0.00311
- }
+ "last_traded": "2026-11-17T14:07:34.380841",
+ "extra_applied": {}
 }

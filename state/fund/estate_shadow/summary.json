@@ -1,7 +1,7 @@
 {
- "ran": "2026-11-17T01:15:06",
- "bars": 7436,
- "last_bar": "2026-11-17 01:10:00",
+ "ran": "2026-11-17T11:14:56",
+ "bars": 7555,
+ "last_bar": "2026-11-17 11:05:00",
  "rules": {
   "superatr_stop_1h": {
    "cluster": 214,
@@ -36,11 +36,11 @@
    "coins": 20,
    "verdict": "COLLECTING",
    "design": "band_vt 4h, lengths 30/60/120 blended, 9 bp + Hyperliquid funding",
-   "stored_days": 7,
-   "stored_through": "2026-11-15",
-   "total_net": 0.06628,
-   "sharpe": 7.5,
-   "funding_through": "2026-11-17 01:00:00",
+   "stored_days": 8,
+   "stored_through": "2026-11-16",
+   "total_net": 0.07441,
+   "sharpe": 7.96,
+   "funding_through": "2026-11-17 11:00:00",
    "no_funding": []
   },
   "chassis_robot_breakout": {
@@ -50,10 +50,10 @@
    "coins": 20,
    "verdict": "COLLECTING",
    "design": "robot_breakout on the trend chassis, 4h, filter trend, 9 bp + Hyperliquid funding",
-   "stored_days": 7,
-   "stored_through": "2026-11-15",
-   "total_net": 0.05795,
-   "sharpe": 6.44
+   "stored_days": 8,
+   "stored_through": "2026-11-16",
+   "total_net": 0.06612,
+   "sharpe": 6.94
   },
   "chassis_refined_gold": {
    "cluster": 235,
@@ -62,10 +62,10 @@
    "coins": 20,
    "verdict": "COLLECTING",
    "design": "refined_gold on the trend chassis, 4h, filter trend, 9 bp + Hyperliquid funding",
-   "stored_days": 7,
-   "stored_through": "2026-11-15",
-   "total_net": 0.05803,
-   "sharpe": 6.41
+   "stored_days": 8,
+   "stored_through": "2026-11-16",
+   "total_net": 0.06593,
+   "sharpe": 6.89
   },
   "lab_bayesian_trend": {
    "cluster": 225,

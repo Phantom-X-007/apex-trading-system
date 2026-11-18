@@ -1,0 +1,59 @@
+........................................................................ [  3%]
+........................................................................ [  7%]
+........................................................................ [ 10%]
+........................................................................ [ 14%]
+........................................................................ [ 18%]
+........................................................................ [ 21%]
+........................................................................ [ 25%]
+........................................................................ [ 29%]
+........................................................................ [ 32%]
+........................................................................ [ 36%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 47%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 58%]
+........................................................................ [ 62%]
+........................................................................ [ 65%]
+........................................................................ [ 69%]
+........................................................................ [ 72%]
+........................................................................ [ 76%]
+........................................................................ [ 80%]
+........................................................................ [ 83%]
+........................................................................ [ 87%]
+.............................F.......................................... [ 91%]
+........................................................................ [ 94%]
+........................................................................ [ 98%]
+..............................                                           [100%]
+================================== FAILURES ===================================
+____________ test_balance_leaves_ungeared_or_one_sided_books_alone ____________
+
+    def test_balance_leaves_ungeared_or_one_sided_books_alone():
+        t = {"as_of": "x", "binance_sleeve_perps": {"A": 0.10, "B": -0.30}, "hype_sleeve": {"spot_HYPE": 0.0}}
+>       assert balancer(1.0, {"A", "B"}).balance_real(t) is t
+E       AssertionError: assert {'as_of': 'x', 'binance_sleeve_perps': {'A': 0.1, 'B': -0.3}, 'hype_sleeve': {'spot_HYPE': 0.0}} is {'as_of': 'x', 'binance_sleeve_perps': {'A': 0.1, 'B': -0.3}, 'hype_sleeve': {'spot_HYPE': 0.0}}
+E        +  where {'as_of': 'x', 'binance_sleeve_perps': {'A': 0.1, 'B': -0.3}, 'hype_sleeve': {'spot_HYPE': 0.0}} = balance_real({'as_of': 'x', 'binance_sleeve_perps': {'A': 0.1, 'B': -0.3}, 'hype_sleeve': {'spot_HYPE': 0.0}})
+E        +    where balance_real = <apex.live.stack_testnet.StackTestnetVenue object at 0x000002BD1CC947D0>.balance_real
+E        +      where <apex.live.stack_testnet.StackTestnetVenue object at 0x000002BD1CC947D0> = balancer(1.0, {'A', 'B'})
+
+tests\test_testnet_gear.py:145: AssertionError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_testnet_gear.py::test_balance_leaves_ungeared_or_one_sided_books_alone
+1 failed, 1973 passed, 112 warnings in 345.29s (0:05:45)

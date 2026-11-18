@@ -1,0 +1,1 @@
+[{"time": 1000, "coin": "SOL", "side": "B", "sz": "1", "px": "100", "startPosition": "0", "closedPnl": "0", "fee": "0.1", "dir": "Open Long", "tid": 1, "crossed": true}, {"time": 2000, "coin": "SOL", "side": "A", "sz": "1", "px": "110", "startPosition": "1", "closedPnl": "10", "fee": "0.1", "dir": "Close Long", "tid": 2}]

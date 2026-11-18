@@ -1,0 +1,11 @@
+{
+ "checked": "2026-11-18T02:07:34",
+ "host": "loop",
+ "status": "off",
+ "episode": null,
+ "tried": null,
+ "error": null,
+ "deadman": {
+  "status": "off"
+ }
+}

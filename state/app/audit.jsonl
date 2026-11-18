@@ -133,3 +133,114 @@
 {"t": "2026-11-16T16:16:04Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
 {"t": "2026-11-16T16:22:05Z", "action": "app.start", "ok": true, "port": 8765, "pid": 45860}
 {"t": "2026-11-16T16:23:37Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 41896, "started": "2026-11-16T16:23:37Z", "log": "state/app/jobs/20261116T162337-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T04:10:32Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T04:11:22Z", "action": "app.start", "ok": true, "port": 8765, "pid": 37476}
+{"t": "2026-11-17T04:11:25Z", "action": "job.run", "params": {"target": "shortcut"}, "client": "127.0.0.1", "ok": true, "result": {"job": "shortcut", "status": "running", "pid": 12308, "started": "2026-11-17T04:11:25Z", "log": "state/app/jobs/20261117T041125-shortcut.log"}, "level": "safe"}
+{"t": "2026-11-17T04:11:44Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 23476, "started": "2026-11-17T04:11:44Z", "log": "state/app/jobs/20261117T041143-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T04:14:36Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T04:16:00Z", "action": "app.start", "ok": true, "port": 8765, "pid": 14452}
+{"t": "2026-11-17T04:17:34Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 41076, "started": "2026-11-17T04:17:34Z", "log": "state/app/jobs/20261117T041734-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T04:22:48Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T04:22:59Z", "action": "app.start", "ok": true, "port": 8765, "pid": 33700}
+{"t": "2026-11-17T04:23:41Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T04:24:05Z", "action": "app.start", "ok": true, "port": 8765, "pid": 45792}
+{"t": "2026-11-17T04:31:30Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T04:31:41Z", "action": "app.start", "ok": true, "port": 8765, "pid": 3184}
+{"t": "2026-11-17T04:32:19Z", "action": "testnet.gear", "params": {"value": 1}, "client": "127.0.0.1", "ok": true, "result": {"file": "state/testnet/gear.txt", "before": "5", "after": "1", "note": "read on the next pass; FORCE trades to it now"}, "level": "caution"}
+{"t": "2026-11-17T04:32:19Z", "action": "testnet.restart", "params": {"value": true}, "client": "127.0.0.1", "ok": true, "result": {"file": "state\\testnet\\RESTART", "before": false, "after": true}, "level": "caution"}
+{"t": "2026-11-17T04:32:24Z", "action": "job.run", "params": {"target": "keepalive"}, "client": "127.0.0.1", "ok": true, "result": {"job": "keepalive", "status": "running", "pid": 45232, "started": "2026-11-17T04:32:24Z", "log": "state/app/jobs/20261117T043224-keepalive.log"}, "level": "caution"}
+{"t": "2026-11-17T04:38:53Z", "action": "testnet.force", "params": {"value": true}, "client": "127.0.0.1", "ok": true, "result": {"file": "state\\testnet\\FORCE", "before": false, "after": true}, "level": "caution"}
+{"t": "2026-11-17T04:49:08Z", "action": "testnet.gear", "params": {"value": 5}, "client": "127.0.0.1", "ok": true, "result": {"file": "state/testnet/gear.txt", "before": "1", "after": "5", "note": "read on the next pass; FORCE trades to it now"}, "level": "caution"}
+{"t": "2026-11-17T05:00:57Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:01:19Z", "action": "app.start", "ok": true, "port": 8765, "pid": 39024}
+{"t": "2026-11-17T05:02:48Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:03:01Z", "action": "app.start", "ok": true, "port": 8765, "pid": 42500}
+{"t": "2026-11-17T05:03:34Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 45200, "started": "2026-11-17T05:03:34Z", "log": "state/app/jobs/20261117T050334-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T05:09:50Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 43084, "started": "2026-11-17T05:09:50Z", "log": "state/app/jobs/20261117T050950-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T05:12:22Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:12:33Z", "action": "app.start", "ok": true, "port": 8765, "pid": 14892}
+{"t": "2026-11-17T05:13:14Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:13:30Z", "action": "app.start", "ok": true, "port": 8765, "pid": 47100}
+{"t": "2026-11-17T05:16:21Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:16:33Z", "action": "app.start", "ok": true, "port": 8765, "pid": 47356}
+{"t": "2026-11-17T05:18:22Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:18:33Z", "action": "app.start", "ok": true, "port": 8765, "pid": 15264}
+{"t": "2026-11-17T05:20:24Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:20:31Z", "action": "app.start", "ok": true, "port": 8765, "pid": 18236}
+{"t": "2026-11-17T05:22:30Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:22:44Z", "action": "app.start", "ok": true, "port": 8765, "pid": 35448}
+{"t": "2026-11-17T05:23:57Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 35956, "started": "2026-11-17T05:23:57Z", "log": "state/app/jobs/20261117T052357-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T05:30:17Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:30:31Z", "action": "app.start", "ok": true, "port": 8765, "pid": 44296}
+{"t": "2026-11-17T05:37:10Z", "action": "alerts", "params": {"value": "setup"}, "client": "127.0.0.1", "ok": true, "result": {"note": "a private alert topic was made: subscribe to it on your phone", "topic": "apex-bnufezggxzvssxjjubquzza7"}, "level": "safe"}
+{"t": "2026-11-17T05:38:27Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:39:23Z", "action": "app.start", "ok": true, "port": 8765, "pid": 20552}
+{"t": "2026-11-17T05:41:26Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 48868, "started": "2026-11-17T05:41:26Z", "log": "state/app/jobs/20261117T054126-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T05:48:51Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T05:49:02Z", "action": "app.start", "ok": true, "port": 8765, "pid": 32456}
+{"t": "2026-11-17T05:51:03Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 42840, "started": "2026-11-17T05:51:03Z", "log": "state/app/jobs/20261117T055103-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T05:54:31Z", "action": "mainnet.approve", "params": {"target": "all"}, "client": "127.0.0.1 intafaced@gmail.com", "ok": true, "result": {"approved": "all", "now": {"sleeves": {"trend": 1.113819, "ml": 1.0404, "macro": 1.0953629999999999, "bayes_band": 0.149081, "chassis_robot_breakout": 0.146775, "chassis_refined_gold": 0.1467215, "superatr_stop_1h": 0.12063299999999999, "superatr_breadth": 0.12, "lab_bayesian_trend": 0.12}, "carry": {"mult": 1.5}, "at": "2026-11-17T05:54:31+00:00", "by": "owner (app)"}}, "level": "danger"}
+{"t": "2026-11-17T06:07:22Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T06:07:40Z", "action": "app.start", "ok": true, "port": 8765, "pid": 47200}
+{"t": "2026-11-17T06:23:35Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 35588, "started": "2026-11-17T06:23:35Z", "log": "state/app/jobs/20261117T062335-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T06:42:18Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 43412, "started": "2026-11-17T06:42:18Z", "log": "state/app/jobs/20261117T064218-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T06:48:30Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 37200, "started": "2026-11-17T06:48:30Z", "log": "state/app/jobs/20261117T064830-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T06:48:44Z", "action": "job.run", "params": {"target": "mainnet_dry_run"}, "client": "127.0.0.1", "ok": true, "result": {"job": "mainnet_dry_run", "status": "running", "pid": 3632, "started": "2026-11-17T06:48:44Z", "log": "state/app/jobs/20261117T064844-mainnet_dry_run.log"}, "level": "safe"}
+{"t": "2026-11-17T07:00:54Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T07:01:58Z", "action": "app.start", "ok": true, "port": 8765, "pid": 20712}
+{"t": "2026-11-17T07:03:05Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 25536, "started": "2026-11-17T07:03:05Z", "log": "state/app/jobs/20261117T070305-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T07:11:39Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T07:12:43Z", "action": "app.start", "ok": true, "port": 8765, "pid": 45976}
+{"t": "2026-11-17T07:13:42Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 24824, "started": "2026-11-17T07:13:42Z", "log": "state/app/jobs/20261117T071342-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T07:20:13Z", "action": "alerts", "params": {"value": "test"}, "client": "127.0.0.1", "ok": true, "result": {"note": "test sent: it should be on your phone within seconds"}, "level": "safe"}
+{"t": "2026-11-17T07:22:55Z", "action": "testnet.force", "params": {}, "client": "127.0.0.1", "ok": true, "result": {"file": "state\\testnet\\FORCE", "before": false, "after": true}, "level": "caution"}
+{"t": "2026-11-17T07:23:04Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 17428, "started": "2026-11-17T07:23:04Z", "log": "state/app/jobs/20261117T072304-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T07:42:24Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T07:42:58Z", "action": "app.start", "ok": true, "port": 8765, "pid": 48256}
+{"t": "2026-11-17T07:52:31Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T07:52:53Z", "action": "app.start", "ok": true, "port": 8765, "pid": 42080}
+{"t": "2026-11-17T07:53:28Z", "action": "job.run", "params": {"target": "mainnet_dry_run"}, "client": "127.0.0.1", "ok": true, "result": {"job": "mainnet_dry_run", "status": "running", "pid": 46620, "started": "2026-11-17T07:53:28Z", "log": "state/app/jobs/20261117T075328-mainnet_dry_run.log"}, "level": "safe"}
+{"t": "2026-11-17T07:55:08Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T07:55:23Z", "action": "app.start", "ok": true, "port": 8765, "pid": 26616}
+{"t": "2026-11-17T07:56:06Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 25280, "started": "2026-11-17T07:56:06Z", "log": "state/app/jobs/20261117T075606-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T07:57:52Z", "action": "job.run", "params": {"target": "mainnet_check"}, "client": "127.0.0.1", "ok": true, "result": {"job": "mainnet_check", "status": "running", "pid": 41232, "started": "2026-11-17T07:57:52Z", "log": "state/app/jobs/20261117T075752-mainnet_check.log"}, "level": "safe"}
+{"t": "2026-11-17T08:02:29Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 14536, "started": "2026-11-17T08:02:29Z", "log": "state/app/jobs/20261117T080229-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T08:08:06Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T08:08:26Z", "action": "app.start", "ok": true, "port": 8765, "pid": 6812}
+{"t": "2026-11-17T08:08:57Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 44580, "started": "2026-11-17T08:08:57Z", "log": "state/app/jobs/20261117T080857-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T08:26:05Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 37276, "started": "2026-11-17T08:26:05Z", "log": "state/app/jobs/20261117T082605-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T08:27:57Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T08:28:30Z", "action": "app.start", "ok": true, "port": 8765, "pid": 37336}
+{"t": "2026-11-17T08:29:06Z", "action": "testnet.gear_glide.step", "ok": true, "result": {"at": "2026-11-17T08:29:06.675070+00:00", "from": 5.0, "to": 4.0, "target": 1.0}}
+{"t": "2026-11-17T08:29:06Z", "action": "testnet.gear_glide", "params": {"value": 1}, "client": "127.0.0.1", "ok": true, "result": {"file": "state/testnet/gear.txt", "before": "5", "after": "4", "note": "moving to 1x, one step an hour"}, "level": "caution"}
+{"t": "2026-11-17T08:29:06Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 32404, "started": "2026-11-17T08:29:06Z", "log": "state/app/jobs/20261117T082906-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T08:35:52Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 24824, "started": "2026-11-17T08:35:52Z", "log": "state/app/jobs/20261117T083552-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T08:51:33Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T08:51:50Z", "action": "app.start", "ok": true, "port": 8765, "pid": 32116}
+{"t": "2026-11-17T09:01:58Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T09:02:14Z", "action": "app.start", "ok": true, "port": 8765, "pid": 45340}
+{"t": "2026-11-17T09:02:51Z", "action": "job.run", "params": {"target": "mainnet_dry_run"}, "client": "127.0.0.1", "ok": true, "result": {"job": "mainnet_dry_run", "status": "running", "pid": 32256, "started": "2026-11-17T09:02:51Z", "log": "state/app/jobs/20261117T090251-mainnet_dry_run.log"}, "level": "safe"}
+{"t": "2026-11-17T09:03:43Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 37596, "started": "2026-11-17T09:03:43Z", "log": "state/app/jobs/20261117T090343-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T09:12:30Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 44916, "started": "2026-11-17T09:12:30Z", "log": "state/app/jobs/20261117T091230-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T09:12:30Z", "action": "job.run", "params": {"target": "mainnet_check"}, "client": "127.0.0.1", "ok": true, "result": {"job": "mainnet_check", "status": "running", "pid": 47924, "started": "2026-11-17T09:12:30Z", "log": "state/app/jobs/20261117T091230-mainnet_check.log"}, "level": "safe"}
+{"t": "2026-11-17T09:30:15Z", "action": "testnet.gear_glide.step", "ok": true, "result": {"at": "2026-11-17T09:30:15.088392+00:00", "from": 4.0, "to": 3.0, "target": 1.0}}
+{"t": "2026-11-17T09:40:21Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T09:42:18Z", "action": "app.start", "ok": true, "port": 8765, "pid": 6160}
+{"t": "2026-11-17T09:44:00Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 35524, "started": "2026-11-17T09:44:00Z", "log": "state/app/jobs/20261117T094400-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T09:50:20Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 19992, "started": "2026-11-17T09:50:20Z", "log": "state/app/jobs/20261117T095020-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T09:58:19Z", "action": "app.shutdown", "ok": true, "client": "127.0.0.1"}
+{"t": "2026-11-17T10:15:23Z", "action": "app.start", "ok": true, "port": 8765, "pid": 22952}
+{"t": "2026-11-17T10:17:13Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 45716, "started": "2026-11-17T10:17:13Z", "log": "state/app/jobs/20261117T101713-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T10:26:44Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 13296, "started": "2026-11-17T10:26:44Z", "log": "state/app/jobs/20261117T102644-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T10:30:09Z", "action": "testnet.gear_glide.step", "ok": true, "result": {"at": "2026-11-17T10:30:09.006445+00:00", "from": 3.0, "to": 2.0, "target": 1.0}}
+{"t": "2026-11-17T10:41:58Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 1700, "started": "2026-11-17T10:41:58Z", "log": "state/app/jobs/20261117T104158-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T10:49:52Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 15588, "started": "2026-11-17T10:49:52Z", "log": "state/app/jobs/20261117T104952-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T10:53:40Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 28676, "started": "2026-11-17T10:53:40Z", "log": "state/app/jobs/20261117T105340-git_push.log"}, "level": "caution"}
+{"t": "2026-11-17T11:07:28Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 16056, "started": "2026-11-17T11:07:28Z", "log": "state/app/jobs/20261117T110728-tests_all.log"}, "level": "safe"}
+{"t": "2026-11-17T11:30:14Z", "action": "testnet.gear_glide.step", "ok": true, "result": {"at": "2026-11-17T11:30:14.394966+00:00", "from": 2.0, "to": 1.0, "target": 1.0}}
+{"t": "2026-11-17T11:36:43Z", "action": "job.run", "params": {"target": "git_push"}, "client": "127.0.0.1", "ok": true, "result": {"job": "git_push", "status": "running", "pid": 5384, "started": "2026-11-17T11:36:43Z", "log": "state/app/jobs/20261117T113643-git_push.log"}, "level": "caution"}
+{"t": "2026-11-18T01:23:28Z", "action": "app.start", "ok": true, "port": 8765, "pid": 14792}
+{"t": "2026-11-18T01:29:35Z", "action": "health.refresh", "params": {}, "client": "127.0.0.1", "ok": true, "result": {"note": "status check started; the page updates when it finishes"}, "level": "safe"}
+{"t": "2026-11-18T01:29:45Z", "action": "health.refresh", "params": {}, "client": "127.0.0.1", "ok": true, "result": {"note": "status check started; the page updates when it finishes"}, "level": "safe"}
+{"t": "2026-11-18T01:35:25Z", "action": "runner.flatten", "params": {"target": "stack_combo/testnet", "value": true}, "client": "127.0.0.1", "ok": true, "result": {"file": "state\\hl_core_exec\\stack_combo\\testnet\\FLATTEN", "before": false, "after": true}, "level": "danger"}
+{"t": "2026-11-18T02:02:42Z", "action": "job.run", "params": {"target": "tests_all"}, "client": "127.0.0.1", "ok": true, "result": {"job": "tests_all", "status": "running", "pid": 33212, "started": "2026-11-18T02:02:42Z", "log": "state/app/jobs/20261118T020242-tests_all.log"}, "level": "safe"}

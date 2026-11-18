@@ -3,9 +3,9 @@
   "trend": 1.113819,
   "ml": 1.0404,
   "macro": 1.0953629999999999,
-  "bayes_band": 0.135,
-  "chassis_robot_breakout": 0.135,
-  "chassis_refined_gold": 0.135,
+  "bayes_band": 0.149081,
+  "chassis_robot_breakout": 0.146775,
+  "chassis_refined_gold": 0.1467215,
   "superatr_stop_1h": 0.12063299999999999,
   "superatr_breadth": 0.12,
   "lab_bayesian_trend": 0.12
@@ -13,6 +13,6 @@
  "carry": {
   "mult": 1.5
  },
- "at": "2026-11-16T14:15:54+00:00",
+ "at": "2026-11-17T05:54:31+00:00",
  "by": "owner (app)"
 }

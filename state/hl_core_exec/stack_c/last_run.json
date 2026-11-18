@@ -1,15 +1,15 @@
 {
- "ran": "2026-11-17T01:08:01.336693",
+ "ran": "2026-11-18T01:28:45.464629",
  "status": "traded",
  "trigger": "schedule",
- "hedge_gap": 0.0,
+ "hedge_gap": -0.00112,
  "failed": 0,
- "margin_use": 0.493,
+ "margin_use": 0.479,
  "isolated_cash": 0.0,
  "delisted_legs": [],
  "idle_cash": 0.0,
  "usdc_rates": {
-  "supply": 0.0260458856,
+  "supply": 0.0276114988,
   "borrow": 0.05
  },
  "fade_legs": 0,
@@ -22,10 +22,10 @@
  "funding_stopped": [
   "SKR"
  ],
- "funding_paid": -48.66,
+ "funding_paid": -52.68,
  "notes": [
   "funding stop holds out SKR"
  ],
- "last_traded": "2026-11-17T01:08:01.336693",
+ "last_traded": "2026-11-18T01:28:45.464629",
  "extra_applied": {}
 }
