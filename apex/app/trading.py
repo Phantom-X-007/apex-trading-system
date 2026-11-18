@@ -13,8 +13,12 @@ fill that opened it to the fill that closed it.
 """
 from __future__ import annotations
 
+import bisect
 import calendar
 import json
+import os
+import re
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -28,11 +32,60 @@ RAW: Dict[tuple, tuple] = {}   # (address, testnet) -> (fills, funding), for the
 TESTNET_SINCE = "2026-11-14T16:00:00Z"
 
 
-def track_since(testnet: bool) -> Optional[str]:
-    if not testnet:
+def parse_ms(v) -> Optional[int]:
+    """Epoch milliseconds from a time as people and programs write it: "2026-11-18T02:11:00Z", "+00:00" or any other offset, with or
+    without milliseconds, a space for the T, or a number of seconds or milliseconds. None when it cannot be read. A stamp without a
+    zone is UTC, as everything this system writes is."""
+    if v is None or isinstance(v, bool):
         return None
+    if isinstance(v, (int, float)):
+        return int(v if v > 1e11 else v * 1000) if v > 0 else None
+    t = str(v).strip()
+    if not t:
+        return None
+    try:
+        x = float(t)
+        return int(x if x > 1e11 else x * 1000) if x > 0 else None
+    except ValueError:
+        pass
+    from datetime import datetime, timezone
+    t = re.sub(r"[zZ]$", "+00:00", t)
+    if " " in t and "T" not in t:
+        t = t.replace(" ", "T", 1)
+    t = re.sub(r"\s*(UTC|GMT)$", "+00:00", t)
+    t = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", t)          # +0800 -> +08:00
+    t = re.sub(r"(\.\d{6})\d+", r"\1", t)                    # more than microseconds
+    for cand in (t, t[:19]):
+        try:
+            d = datetime.fromisoformat(cand)
+        except ValueError:
+            continue
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return int(round(d.timestamp() * 1000))
+    return None
+
+
+def _iso(ms: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(0, int(ms)) / 1000))   # Windows cannot format a time before 1970
+
+
+def track_reset(testnet: bool) -> dict:
+    """Where the live account's count starts: {"since": "YYYY-MM-DDTHH:MM:SSZ" in UTC or None, "ms", "explicit": the owner set it in
+    state/app/desk.json, "error": what was written there when it could not be read}. Whatever form the time was written in, it is handed
+    on in one form, to the whole second, so every reader compares the same instant."""
+    if not testnet:
+        return {"since": None, "ms": 0, "explicit": False, "error": None}
     v = D.jload(D.APP / "desk.json").get("testnet_since")
-    return str(v) if v else TESTNET_SINCE
+    ms = parse_ms(v) if v else None
+    if ms is None:
+        return {"since": TESTNET_SINCE, "ms": parse_ms(TESTNET_SINCE), "explicit": False, "error": str(v)[:60] if v else None}
+    ms = ms // 1000 * 1000
+    return {"since": _iso(ms), "ms": ms, "explicit": True, "error": None}
+
+
+def track_since(testnet: bool) -> Optional[str]:
+    return track_reset(testnet)["since"]
 
 
 def track_marks(testnet: bool) -> Dict[str, tuple]:
@@ -65,18 +118,141 @@ def is_spot(coin) -> bool:
     return c.startswith("@") or "/" in c
 
 
+# ------------------------------------------------------------------------------------------------ files
+def _read_state(p: Path) -> tuple:
+    """A JSON state file read strictly: (the dict, None), or (None, why not): "missing", or "could not be read" for a file that is
+    there but does not parse (half-written by a pass that is saving it). data.jload answers {} for both, which is right for a page that
+    shows a missing file as missing but wrong for a figure: an empty spot leg is a leg of zero, an unreadable one is unknown."""
+    try:
+        raw = Path(p).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as e:
+        return None, f"could not be read ({type(e).__name__})"
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return None, "could not be read (cut short or not JSON)"
+    return (d, None) if isinstance(d, dict) else (None, "could not be read (not an object)")
+
+
+def _write_atomic(p: Path, text: str) -> None:
+    """Write a whole file or nothing: a temporary file beside it, then a rename over it (atomic on Windows and Linux)."""
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
+
+
+READ_SINCE_MAX = 64 * 1024 * 1024        # the most read from a log for one period; past it the reader says it was cut (truncated)
+_SINCE: Dict[tuple, dict] = {}           # (path, since_ms) -> {"end": byte offset read to, "rows": parsed, "size", "ino"}
+
+
+def _line_ms(line: bytes, t_of) -> Optional[int]:
+    try:
+        return t_of(json.loads(line))
+    except Exception:
+        return None
+
+
+def _read_since(p: Path, since_ms: int, t_of, max_bytes: int = READ_SINCE_MAX, raw: bool = False) -> List:
+    """Every JSON line of an append-only log written in time order whose time (t_of(record) in ms) is at or after since_ms, however far
+    back that is: the start is found by bisecting the file's bytes on the line times, then the rest is read forward. A data.tail_lines
+    read stops at 2 MB, which is two to three days of the shadow's fills, so fills since an older reset fell off the start (2026-11-18
+    review). Kept between calls and extended by what was appended since. raw: t_of takes the line's bytes instead of its JSON. Lines
+    that do not parse are skipped. When more than max_bytes lie after the start, only the last max_bytes are read and the answer's
+    `truncated` attribute is True."""
+    p = Path(p)
+    tf = t_of if raw else (lambda b: _line_ms(b, t_of))
+    try:
+        st = p.stat()
+    except OSError:
+        return _Rows()
+    key = (str(p), int(since_ms), raw)
+    kept = _SINCE.get(key)
+    if kept and kept["size"] <= st.st_size and kept["ino"] == getattr(st, "st_ino", 0) and kept["mt"] <= st.st_mtime:
+        start, rows, trunc = kept["end"], list(kept["rows"]), kept["truncated"]
+    else:
+        start, rows, trunc = None, [], False
+    try:
+        with open(p, "rb") as f:
+            if start is None:
+                lo, hi = 0, st.st_size                        # the first line start at or after which every line is >= since_ms
+                while hi - lo > 4096:
+                    mid = (lo + hi) // 2
+                    f.seek(mid)
+                    f.readline()                              # to the start of the next whole line
+                    t = None
+                    while t is None:
+                        ln = f.readline()
+                        if not ln:
+                            break
+                        t = tf(ln.strip()) if ln.strip() else None
+                    if t is None or t >= since_ms:
+                        hi = mid
+                    else:
+                        lo = mid
+                start = lo
+                if st.st_size - start > max_bytes:
+                    start, trunc = st.st_size - max_bytes, True
+                f.seek(start)
+                if start:
+                    f.readline()                              # a cut line: the next whole one is the first read
+                    start = f.tell()
+            else:
+                f.seek(start)
+            for ln in f:
+                if not ln.endswith(b"\n"):                       # a line still being written: read it next time
+                    break
+                start = f.tell()
+                b = ln.strip()
+                if not b:
+                    continue
+                try:
+                    rec = b if raw else json.loads(b)
+                    t = t_of(rec)
+                except Exception:
+                    continue
+                if t is not None and t >= since_ms:
+                    rows.append(rec)
+            end = start
+    except OSError:
+        return _Rows()
+    if len(_SINCE) >= 32 and key not in _SINCE:                 # a handful of logs and periods are read; never let the memory grow
+        _SINCE.pop(next(iter(_SINCE)))
+    _SINCE[key] = {"end": end, "rows": rows, "size": st.st_size, "ino": getattr(st, "st_ino", 0), "mt": st.st_mtime, "truncated": trunc}
+    out = _Rows(rows)
+    out.truncated = trunc
+    return out
+
+
+class _Rows(list):
+    truncated = False
+
+
 # The account's equity, read from the exchange about once a minute while the app runs. The exchange's own history is too coarse for a
 # period that began an hour ago (about one point an hour, with gaps), so the desk's P&L curve is drawn from these readings as well.
+# Bounded: when the file passes EQ_LOG_MAX_BYTES it is rewritten with the lines from the reset on (or the last EQ_LOG_KEEP_MS, whichever
+# reaches further back), so it never grows without end and never loses a reading the desk draws.
 EQ_LOG = "equity_log.jsonl"
+EQ_LOG_MAX_BYTES = 24 * 1024 * 1024
+EQ_LOG_KEEP_MS = 14 * 86_400_000
 _EQ: Dict[str, list] = {}
+
+
+def _eq_from() -> int:
+    """The oldest reading kept and read: the reset, or EQ_LOG_KEEP_MS ago when that is earlier."""
+    now = int(time.time() * 1000)
+    reset = int(track_reset(True)["ms"] or 0)
+    return max(0, min(reset or now, now - EQ_LOG_KEEP_MS))
 
 
 def equity_log(key: str) -> List[list]:
     if key not in _EQ:
         rows = []
-        for ln in D.tail_lines(D.APP / EQ_LOG, 20000):
+        for j in _read_since(D.APP / EQ_LOG, _eq_from(), lambda j: int(j["t"])):
             try:
-                j = json.loads(ln)
                 if j.get("k") == key:
                     rows.append([int(j["t"]), float(j["eq"])])
             except Exception:
@@ -85,16 +261,37 @@ def equity_log(key: str) -> List[list]:
     return _EQ[key]
 
 
-def log_equity(key: str, t_ms: int, eq: Optional[float], every_ms: int = 60_000) -> None:
-    if not eq:
+def _eq_compact(p: Path) -> None:
+    """Rewrite the equity log with the lines from _eq_from() on, atomically."""
+    keep_from = _eq_from()
+    try:
+        with open(p, "rb") as f:
+            lines = [ln.strip() for ln in f if ln.strip() and (_line_ms(ln.strip(), lambda j: int(j["t"])) or 0) >= keep_from]
+        # each line stripped and ended with one "\n", written in binary: on Windows a text-mode rewrite of "\r\n" lines doubled the "\r"
+        # and the log then read as blank lines (found by the suite on the owner's PC, 2026-11-18)
+        body = b"".join(ln + b"\n" for ln in lines)
+        tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+        tmp.write_bytes(body)
+        os.replace(tmp, p)
+        _SINCE.clear()
+    except OSError:
+        pass
+
+
+def log_equity(key: str, t_ms: int, eq: Optional[float], every_ms: int = 60_000, allow_zero: bool = False) -> None:
+    """allow_zero: the figure may rightly be 0 (a P&L); an account's equity never is, and a 0 there is a read that failed."""
+    if eq is None or (not eq and not allow_zero):
         return
     rows = equity_log(key)
     if rows and t_ms - rows[-1][0] < every_ms:
         return
     rows.append([t_ms, float(eq)])
+    p = D.APP / EQ_LOG
     try:
-        with open(D.APP / EQ_LOG, "a", encoding="utf-8") as f:
+        with open(p, "a", encoding="utf-8", newline="\n") as f:      # one line ending on every platform
             f.write(json.dumps({"k": key, "t": t_ms, "eq": round(float(eq), 6)}) + "\n")
+        if p.stat().st_size > EQ_LOG_MAX_BYTES:
+            _eq_compact(p)
     except OSError:
         pass
 
@@ -284,25 +481,37 @@ def _f(v, d=0.0) -> float:
 
 
 def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None, rebase: Optional[Dict[str, tuple]] = None,
-             rebase_ms: int = 0) -> dict:
+             rebase_ms: int = 0, unmarked=()) -> dict:
     """Positions from the exchange's own fills. Each fill states the position before it (startPosition), so a position is
     followed exactly from the fill that opens it to the fill that brings it back to zero, however many fills that takes.
     Its P&L is the exchange's closed P&L on those fills, less every fee paid on them, opening fees included, plus the funding it
     was paid while it was open: a carry position earns its keep in funding, not in price.
     rebase ({coin: (signed qty, mark)}) with rebase_ms: count from a reset instead. Only what happened from rebase_ms on is read; each
     position held then starts there as if opened at its mark, and every closing P&L is figured on average cost from those entries
-    (the exchange's closed P&L is figured from the original entry, so it would carry gains and losses from before the reset)."""
+    (the exchange's closed P&L is figured from the original entry, so it would carry gains and losses from before the reset).
+    unmarked: coins held at the reset whose price then was not saved ({coin: signed qty then}, or just the names). They are left out of the rebase: every fill of theirs counts the
+    exchange's own closed P&L, from the original entry, and their open position keeps the exchange's entry (avg None here). Counting them
+    from their first fill after the reset instead made a close at that fill's price realize nothing (2026-11-18 review).
+    Also returns "realized": one row per fill {t (ms), coin, gross, fee, reducing, fill}."""
     eps, closed, tiny = {}, [], 1e-9
+    rows = []                                                # one per fill: what it realized, when, and its fee (see the return)
     fresh = rebase is not None
+    held = dict(unmarked) if isinstance(unmarked, dict) else {c: None for c in unmarked or ()}
+    unmarked = set(held) - set(rebase or {})
     if fresh:
         t0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(rebase_ms / 1000))
         for c, (q, m) in rebase.items():
             eps[c] = {"book": book, "coin": c, "side": "long" if q > 0 else "short", "opened": t0, "in_n": abs(q) * m, "in_q": abs(q),
                       "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": 0.0, "funding": 0.0, "carried": True, "avg": m}
+        for c in unmarked:                                   # open from the reset, so funding paid before its first fill is its own
+            if held.get(c):
+                eps[c] = {"book": book, "coin": c, "side": "long" if held[c] > 0 else "short", "opened": t0, "in_n": 0.0, "in_q": 0.0,
+                          "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": 0.0, "funding": 0.0, "carried": True, "avg": None, "exchange": True}
         fills = [x for x in fills if int(x.get("time") or 0) >= rebase_ms]
         funding = [x for x in (funding or []) if int(x.get("time") or 0) >= rebase_ms]
+    rank = fill_order(fills)                                 # the exchange's own sequence within one order's pieces, not tid order
     events = [(int(x.get("time") or 0), 0, "f", x) for x in fills] + [(int(x.get("time") or 0), 1, "u", x) for x in (funding or [])]
-    for ts, _, kind, f in sorted(events, key=lambda e: (e[0], e[1], int((e[3].get("tid") or 0)) if e[2] == "f" else 0)):
+    for ts, _, kind, f in sorted(events, key=lambda e: (e[0], e[1], rank.get(id(e[3]), 0) if e[2] == "f" else 0)):
         if kind == "u":                                     # a funding payment goes to the position open in that coin
             dl = f.get("delta") or {}
             e = eps.get(dl.get("coin"))
@@ -316,25 +525,31 @@ def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None,
         t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(f.get("time") or 0) / 1000))
         e = eps.get(coin)
         if e is None or abs(sp) <= tiny:
+            held_before = fresh and coin in unmarked and abs(sp) > tiny        # opened before the reset at a price this does not have
             e = eps[coin] = {"book": book, "coin": coin, "side": "long" if (end if abs(end) > tiny else sgn) > 0 else "short", "opened": t,
                              "in_n": 0.0, "in_q": 0.0, "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": 0.0, "funding": 0.0, "carried": abs(sp) > tiny,
-                             "avg": px}
+                             "avg": None if held_before else px, "exchange": held_before}
+        own = not fresh or e.get("exchange")                                   # this position counts the exchange's own closed P&L
         adding = abs(end) > abs(sp) + tiny and (sp == 0 or (sp > 0) == (end > 0))
         if adding:
-            e["avg"] = (abs(sp) * e.get("avg", px) + sz * px) / abs(end) if abs(end) > tiny else px
+            if e.get("avg") is not None:
+                e["avg"] = (abs(sp) * e["avg"] + sz * px) / abs(end) if abs(end) > tiny else px
             e["in_n"] += sz * px
             e["in_q"] += sz
             e["fees"] += fee
+            rows.append({"t": ts, "coin": coin, "gross": _f(f.get("closedPnl")) if own else 0.0, "fee": fee, "reducing": False, "fill": f})
             continue
         part = min(sz, abs(sp)) if abs(sp) > tiny else sz
         share = part / sz if sz else 1.0
         e["out_n"] += part * px
         e["out_q"] += part
-        e["pnl"] += part * (px - e.get("avg", px)) * (1 if sp > 0 else -1) if fresh else _f(f.get("closedPnl"))
+        got = _f(f.get("closedPnl")) if own else part * (px - (e["avg"] if e.get("avg") is not None else px)) * (1 if sp > 0 else -1)
+        e["pnl"] += got
         e["fees"] += fee * share
+        rows.append({"t": ts, "coin": coin, "gross": got, "fee": fee, "reducing": True, "fill": f})
         if abs(end) <= tiny or (end > 0) != (sp > 0):
             net = e["pnl"] - e["fees"] + e["funding"]
-            closed.append({"book": book, "coin": coin, "side": e["side"], "opened": e["opened"], "closed": t, "qty": e["in_q"] or e["out_q"],
+            closed.append({"book": book, "coin": coin, "side": e["side"], "opened": e["opened"], "closed": t, "closed_ms": ts, "qty": e["in_q"] or e["out_q"],
                            "entry": (e["in_n"] / e["in_q"]) if e["in_q"] else None, "exit": (e["out_n"] / e["out_q"]) if e["out_q"] else None,
                            "gross": e["pnl"], "fees": e["fees"], "funding": e["funding"], "pnl": net, "notional": e["in_n"] or e["out_n"],
                            "ret": (net / e["in_n"]) if e["in_n"] else None, "carried_in": e["carried"]})
@@ -343,7 +558,114 @@ def episodes(fills: List[dict], book: str, funding: Optional[List[dict]] = None,
             if abs(end) > tiny and rest > tiny:                 # a flip: the rest opens the other side
                 eps[coin] = {"book": book, "coin": coin, "side": "long" if end > 0 else "short", "opened": t, "in_n": rest * px, "in_q": rest,
                              "out_n": 0.0, "out_q": 0.0, "pnl": 0.0, "fees": fee * (1 - share), "funding": 0.0, "carried": False, "avg": px}
-    return {"closed": closed, "open_episodes": eps}
+    # realized: every fill in time order with the P&L it realized (a partial close of a position still open included), counted the
+    # same way as the closed positions above, so a period's realized P&L is the sum of the fills inside it.
+    return {"closed": closed, "open_episodes": eps, "realized": rows}
+
+
+DOLLARS = ("USDC", "USDT", "USDH")
+_TRANSFERS: Dict[tuple, tuple] = {}    # (address, testnet) -> (read at ms, the ledger as then read), for a refresh on which that read fails
+TRANSFERS_STALE_MS = 600_000           # a list read longer ago than this does not stand in for a failed read: money moved since is unknown
+
+
+def external_flow(dl: dict, addr: str, testnet: bool) -> Optional[float]:
+    """What one ledger entry (userNonFundingLedgerUpdates) added to the account's equity from outside (+) or took out of it (-), in
+    dollars. 0.0: money that stayed inside the account, such as a move between its own spot and perp sides (equity counts both sides,
+    unified or not). None: a kind this cannot place; the caller then does not claim an exact P&L."""
+    kind, me = str(dl.get("type") or ""), addr.lower()
+    usdc = abs(_f(dl.get("usdc")))
+    user, dest = str(dl.get("user") or "").lower(), str(dl.get("destination") or "").lower()
+    if kind in ("accountClassTransfer", "liquidation"):
+        return 0.0
+    if kind == "deposit":
+        return usdc
+    if kind == "withdraw":
+        return -usdc
+    if kind in ("internalTransfer", "subAccountTransfer", "spotTransfer", "send"):
+        if kind in ("spotTransfer", "send"):
+            tok = str(dl.get("token") or "").split(":")[0]
+            if testnet and tok not in DOLLARS:              # the testnet's equity counts dollar balances only (faucet tokens are left out)
+                return 0.0
+            usdc = abs(_f(dl.get("usdcValue"), _f(dl.get("amount")) if tok in DOLLARS else float("nan")))
+            if usdc != usdc:
+                return None
+        if user and user == dest:                           # between the account's own balances
+            return 0.0
+        if dest == me:
+            return usdc
+        if user == me:
+            return -usdc
+        return None
+    if kind in ("vaultDeposit", "vaultCreate"):             # a vault's balance is not in the account's equity
+        return -usdc
+    if kind == "vaultWithdraw":
+        got = _f(dl.get("netWithdrawnUsd"), _f(dl.get("usdc"), float("nan")))
+        return None if got != got else abs(got)
+    if kind == "cStakingTransfer" and testnet:              # staking moves HYPE, which the testnet's equity leaves out
+        return 0.0
+    return None
+
+
+def _conversion_dollars(f: dict) -> float:
+    """The dollars a spot conversion on the testnet put into the account's equity (a sale of faucet tokens) or took out (a purchase).
+    The testnet's equity counts dollar balances only, so a sale's proceeds arrive like a deposit: they are not P&L."""
+    n, fee, tok = _f(f.get("sz")) * _f(f.get("px")), _f(f.get("fee")), f.get("feeToken")
+    if f.get("side") == "A":
+        return n - (fee if (tok is None or tok in DOLLARS) else 0.0)
+    return -(n + (fee if tok in DOLLARS else 0.0))
+
+
+def fill_order(fills: List[dict]) -> Dict[int, int]:
+    """{id(fill): rank}: the order the exchange applied the fills in. One order that meets several resting orders gives several fills with
+    the same time, and their trade ids (tid) are not in sequence, so sorting by (time, tid) could put a later piece first: its
+    startPosition then said a position opened after the owner's reset was already held at it, and 44 such positions were counted from the
+    wrong start (2026-11-18, on the owner's account). Within one coin and one time the pieces are chained instead: each piece's
+    startPosition is where the one before it ended."""
+    groups: Dict[tuple, List[dict]] = {}
+    for f in fills:
+        groups.setdefault((f.get("coin"), int(f.get("time") or 0)), []).append(f)
+    rank: Dict[int, int] = {}
+    n = 0
+    for key in sorted(groups, key=lambda k: k[1]):
+        g = groups[key]
+        if len(g) > 1:
+            def end(x):
+                return _f(x.get("startPosition")) + (1 if x.get("side") == "B" else -1) * _f(x.get("sz"))
+            left, chain = list(g), []
+            ends = [end(x) for x in g]
+            tol = 1e-9 + 1e-9 * max(abs(_f(x.get("startPosition"))) for x in g)
+            heads = [x for x in g if not any(abs(_f(x.get("startPosition")) - e) <= max(tol, 1e-6 * abs(e)) for y, e in zip(g, ends) if y is not x)]
+            cur = heads[0] if len(heads) == 1 else min(g, key=lambda x: int(x.get("tid") or 0))
+            while cur is not None:
+                chain.append(cur)
+                left.remove(cur)
+                e = end(cur)
+                nxt = [x for x in left if abs(_f(x.get("startPosition")) - e) <= max(tol, 1e-6 * abs(e))]
+                cur = nxt[0] if nxt else (min(left, key=lambda x: int(x.get("tid") or 0)) if left else None)
+            g = chain
+        for f in g:
+            rank[id(f)] = n
+            n += 1
+    return rank
+
+
+def positions_at(fills: List[dict], t_ms: int) -> Dict[str, float]:
+    """The perp positions the account held at t_ms, from its fills: each fill states the position before it, so the last fill before
+    t_ms gives what was left, and the first one after it what was there. {coin: signed qty}, flat coins left out."""
+    before, after, tiny = {}, {}, 1e-9
+    rank = fill_order(fills)
+    for f in sorted(fills, key=lambda x: rank[id(x)]):
+        c, t = f.get("coin"), int(f.get("time") or 0)
+        if is_spot(c):
+            continue
+        sp = _f(f.get("startPosition"))
+        if t < t_ms:
+            before[c] = sp + (1 if f.get("side") == "B" else -1) * _f(f.get("sz"))
+        elif c not in after:
+            after[c] = sp
+    out = dict(before)
+    out.update(after)                                       # the fill after says it outright
+    return {c: q for c, q in out.items() if abs(q) > tiny}
 
 
 def account_state(addr: str, testnet: bool, info) -> dict:
@@ -364,6 +686,7 @@ def account_state(addr: str, testnet: bool, info) -> dict:
                     "funding": _f(((p.get("cumFunding") or {}).get("sinceOpen"))), "liq": _f(p.get("liquidationPx"), None),
                     "lev": (p.get("leverage") or {}).get("value"), "margin": _f(p.get("marginUsed"))})
     spot_val, spot, usd_total, usd_hold, sp = 0.0, [], 0.0, 0.0, {}
+    failed = None                                           # a read that failed: the account's value cannot be stated without it
     try:
         sp = info({"type": "spotClearinghouseState", "user": addr}) or {}
         for b in sp.get("balances") or []:
@@ -387,20 +710,26 @@ def account_state(addr: str, testnet: bool, info) -> dict:
                 entry_n = _f(b.get("entryNtl"), 0.0)
                 spot.append({"coin": f"{coin} spot", "side": "long", "qty": tot, "entry": (entry_n / tot) if tot and entry_n else None, "mark": px or None,
                              "value": v, "upnl": (v - entry_n) if entry_n else None, "funding": None})
-    except Exception:
-        pass
+    except Exception as e:
+        failed = f"the spot balances could not be read ({type(e).__name__})"
     perp = _f(ms.get("accountValue"))
     try:                                                    # unified account: the perp collateral is inside the spot dollars, so never add the two
         mode = str(info({"type": "userAbstraction", "user": addr})).strip('"')
-    except Exception:
+    except Exception as e:
         mode = ""
-    unified = mode == "unifiedAccount" and spot_val >= perp
-    eq = spot_val if unified else perp + spot_val
+        failed = failed or f"the account mode could not be read ({type(e).__name__})"
+    # Unified: the spot dollars ARE the account and the perp accountValue is a view of part of them, whichever is larger at the moment
+    # (stack_testnet.account_value). Adding them when the perp side read higher counted the collateral twice (2026-11-18 review).
+    unified = mode == "unifiedAccount"
+    # Without the spot balances a unified account would read as its perp side alone, and without the mode a unified account would
+    # read as perp plus spot (2026-11-18 audit: both were logged and charted as the account's equity). No figure is better than that.
+    eq = None if failed else (spot_val if unified else perp + spot_val)
     used = _f(ms.get("totalMarginUsed"))
     # What can still be put to work. Unified: the exchange holds the margin against the spot dollars, so free = dollars - hold.
     # Plain: the perp wallet's withdrawable. Either way it is the exchange's own figure, not equity minus margin worked out here.
-    avail = max(0.0, usd_total - usd_hold) if unified else _f(ch.get("withdrawable"), None)
-    return {"perp_value": perp, "spot_value": spot_val, "equity": eq, "mode": mode, "unified": unified,
+    avail = None if failed else (max(0.0, usd_total - usd_hold) if unified else _f(ch.get("withdrawable"), None))
+    return {"perp_value": perp, "spot_value": None if failed else spot_val, "equity": eq, "equity_ok": not failed, "error": failed,
+            "mode": mode, "unified": unified,
             "positions": sorted(pos + spot, key=lambda r: -(r["value"] or 0)),
             "upnl": sum(p["upnl"] or 0 for p in pos + spot), "margin_used": used, "available": avail,
             "maintenance": _f(ch.get("crossMaintenanceMarginUsed"), None),
@@ -523,7 +852,7 @@ def liquidity() -> dict:
         return {"ok": True, "at": D.iso_now(), "band": DEPTH_BAND, "gear": gear, "rows": sorted(rows, key=lambda r: (r["exit_share"] if r["exit_share"] is not None else -1)),
                 "covered": (sum(min(r["value"], r["exit_usd"]) for r in ok) / tot) if tot else None, "fits": fits,
                 "median_spread_bp": (sorted(r["spread_bp"] for r in ok)[len(ok) // 2] if ok else None)}
-    return D.CACHE.get("desk:liquidity", 60, build)
+    return D.CACHE.get("desk:liquidity", 60, build, watch=[D.APP / "desk.json"])
 
 
 def testnet_markets() -> dict:
@@ -625,7 +954,7 @@ def testnet_markets() -> dict:
                 "real": {"legs": len(real), "usd": sum(r["held_usd"] for r in real), "upnl": sum(r.get("upnl") or 0.0 for r in real),
                          "price_effect": sum(r.get("price_effect") or 0.0 for r in real)},
                 "simulated": {"legs": len(sim), "usd_1x": sum(r["usd_1x"] for r in sim), "why": why}, "book_usd_1x": sum(r["usd_1x"] for r in rows)}
-    return D.CACHE.get("desk:testnet_markets", 120, build)
+    return D.CACHE.get("desk:testnet_markets", 120, build, watch=[D.APP / "desk.json"])
 
 
 def latency_probe(n: int = 8) -> dict:
@@ -787,17 +1116,9 @@ def engine() -> dict:
         j = json.loads(body)
         t = j.get("testnet") or {}
         on = j.get("status") != "fallback_paper" and bool(t)
-        sh = {}
-        try:                                                  # the legs the account cannot hold, carried beside it in simulation
-            tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
-            v = D.jload(D.runner_dir(tn) / D.TESTNET_SUB / "shadow" / "paper_venue.json")
-            px = v.get("px") or {}
-            legs = {c: float(q) * float(px.get(c) or 0) for c, q in (v.get("qty") or {}).items() if float(q)}
-            sh = {"shadow_pnl": D.fnum(v.get("equity")), "shadow_gross": sum(abs(x) for x in legs.values()),
-                  "shadow_top": [c for c, _ in sorted(legs.items(), key=lambda r: -abs(r[1]))[:6]]}
-        except Exception:
-            pass
-        return {**sh, "at": ts[:19] + "Z", "status": j.get("status"), "reason": j.get("reason"), "failed": j.get("failed"), "trigger": j.get("trigger"),
+        # No figure for the simulated legs here: paper_venue's equity is the perp side alone, cumulative since the shadow began, and left
+        # the HYPE spot leg out (+$4,997 shown against +$687 with it, 2026-11-18). The page takes them from the full stack (shadow_view).
+        return {"at": ts[:19] + "Z", "status": j.get("status"), "reason": j.get("reason"), "failed": j.get("failed"), "trigger": j.get("trigger"),
                 "gear": t.get("gear"), "real_legs": len(t.get("real_legs") or []), "shadow_legs": len(t.get("shadow_legs") or []), "on_account": on,
                 "age_s": time.time() - calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))}
     except Exception as e:
@@ -849,7 +1170,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         conversions = {"fills": len(conv), "notional": sum(_f(f.get("sz")) * _f(f.get("px")) for f in conv), "fees": sum(_f(f.get("fee")) for f in conv),
                        "last": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(int(f.get("time") or 0) for f in conv) / 1000))} if conv else None
         log_key = ("tn" if testnet else "mn") + addr[-6:]
-        if keep:
+        if keep and st.get("equity_ok") and st.get("equity"):   # never a value from a read that failed part-way
             log_equity(log_key, int(time.time() * 1000), st.get("equity"))
         ep = episodes(fills, name, funding)
         history, history_note = {}, None
@@ -874,9 +1195,12 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 history_note = "unified account: value rebuilt from today's balance and the perp P&L"
         except Exception as e:
             history_note = f"{type(e).__name__}: {str(e)[:160]}"
-        transfers = []                                      # deposits, withdrawals and moves between the account's perp and spot sides
+        transfers, transfers_error = [], None               # deposits, withdrawals and moves between the account's perp and spot sides
+        flows_known, flows_stale = True, None
         try:
-            for x in info({"type": "userNonFundingLedgerUpdates", "user": addr, "startTime": 0}) or []:
+            ledger = _paged(info, "userNonFundingLedgerUpdates", addr, 500,
+                            lambda x: (x.get("hash"), x.get("time"), (x.get("delta") or {}).get("type"), str((x.get("delta") or {}).get("usdc"))), keep=keep)
+            for x in ledger:
                 dl = x.get("delta") or {}
                 kind = str(dl.get("type") or "")
                 usd = _f(dl.get("usdc"))
@@ -886,117 +1210,69 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                     usd = -abs(usd)
                 elif kind == "withdraw":
                     usd = -abs(usd)
-                transfers.append({"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(x.get("time") or 0) / 1000)), "kind": kind, "usd": usd,
+                t_ms = int(x.get("time") or 0)
+                transfers.append({"t": _iso(t_ms), "t_ms": t_ms, "kind": kind, "usd": usd, "ext": external_flow(dl, addr, testnet),
                                   "to_perp": dl.get("toPerp"), "raw": {k: v for k, v in dl.items() if k not in ("user", "destination")}})
+            _TRANSFERS[(addr, testnet)] = (int(time.time() * 1000), transfers)
         except Exception as e:
-            transfers = [{"error": f"{type(e).__name__}: {str(e)[:120]}"}]
-        closed = ep["closed"]
+            # Money paid in or out since the reset is then unknown, and so is the P&L since it (2026-11-18 review: a $1,000 deposit read as
+            # +$1,000 of "exact" P&L when the first read after a restart failed). A list read in this process in the last ten minutes
+            # stands in, and the figure is no longer called exact; with none, no figure is given.
+            transfers_error = f"{type(e).__name__}: {str(e)[:120]}"
+            kept_at, kept = _TRANSFERS.get((addr, testnet)) or (0, [])
+            if kept_at and int(time.time() * 1000) - kept_at <= TRANSFERS_STALE_MS:
+                transfers, flows_stale = list(kept), _iso(kept_at)
+            else:
+                transfers, flows_known = [], False
+        now_ms = int(time.time() * 1000)
+        reset = track_reset(testnet)
+        since, track_ms = reset["since"], int(reset["ms"] or 0)
+        marks0 = track_marks(testnet)
+        held0 = positions_at(fills, track_ms) if (reset["explicit"] and track_ms) else {}
+        unmarked = sorted(c for c in held0 if c not in marks0)          # held at the reset, no price then saved: counted as the exchange does
+        fresh = (episodes(fills, name, funding, rebase=marks0, rebase_ms=track_ms, unmarked={c: held0[c] for c in unmarked})
+                 if (marks0 and track_ms) else None)
+        # After a reset everything shown counts from it (the owner, 2026-11-18). acc is the one account of the period the page reads:
+        # counted from the marks at the reset when positions were held then, otherwise from the exchange's own closed P&L.
+        acc = fresh if fresh is not None else ep
+        rows = [r for r in acc["realized"] if r["t"] >= track_ms]            # every fill since the tracking start, with what it realized
+        tr_fills = [r["fill"] for r in rows]
+        tr_funding = [x for x in funding if int(x.get("time") or 0) >= track_ms]
+        closed_all = ep["closed"]                           # the whole history at original entries: the accounting export
+        closed = [c for c in acc["closed"] if c["closed_ms"] >= track_ms]
         feed = []
-        for f in sorted(fills, key=lambda x: (int(x.get("time") or 0), int(x.get("tid") or 0)))[-150:][::-1]:
+        for r in rows[-150:][::-1]:
+            f = r["fill"]
             px, sz = _f(f.get("px")), _f(f.get("sz"))
             dirn = str(f.get("dir") or "")
-            closing = "Close" in dirn or ">" in dirn
-            feed.append({"t": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(f.get("time") or 0) / 1000)), "coin": f.get("coin"), "dir": dirn,
+            closing = r["reducing"] or (fresh is None and ("Close" in dirn or ">" in dirn))
+            feed.append({"t": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(r["t"] / 1000)), "coin": f.get("coin"), "dir": dirn,
                          "side": "buy" if f.get("side") == "B" else "sell", "qty": sz, "px": px, "usd": sz * px,
-                         "pnl": _f(f.get("closedPnl")) if closing else None, "fee": _f(f.get("fee"))})
+                         "pnl": r["gross"] if closing else None, "fee": r["fee"],
+                         "pnl_exchange": _f(f.get("closedPnl")) if (closing and fresh is not None) else None})
+
         def window(since_ms: int) -> dict:
-            """Everything that happened from since_ms on: closed positions by their closing time, fills, fees and funding by theirs."""
-            since_ms = max(0, since_ms)                     # Windows cannot format a time before 1970
-            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since_ms / 1000))
-            cl = [c for c in closed if (c["closed"] or "") >= iso]
-            fl = [f for f in fills if int(f.get("time") or 0) >= since_ms]
-            fu = [x for x in funding if int(x.get("time") or 0) >= since_ms]
-            gross, fees, fund = sum(_f(f.get("closedPnl")) for f in fl), sum(_f(f.get("fee")) for f in fl), sum(_f((x.get("delta") or {}).get("usdc")) for x in fu)
+            """Everything that happened from since_ms on: closed positions by their closing time, and what each fill realized, its fee
+            and each funding payment by theirs (so a partial close of a position still open is in Realized). No window reaches back past
+            the tracking start (2026-11-18: "all time starts from today along with 24 hr and 7 days")."""
+            since_ms = max(0, track_ms, since_ms)
+            cl = [c for c in closed if c["closed_ms"] >= since_ms]
+            rs = [r for r in rows if r["t"] >= since_ms]
+            fu = [x for x in tr_funding if int(x.get("time") or 0) >= since_ms]
+            gross, fees, fund = sum(r["gross"] for r in rs), sum(r["fee"] for r in rs), sum(_f((x.get("delta") or {}).get("usdc")) for x in fu)
             w = stats(cl)
-            w.update(closed_pnl=gross, fees=fees, funding=fund, net_realized=gross - fees + fund, fills=len(fl), since=iso,
-                     notional=sum(_f(f.get("sz")) * _f(f.get("px")) for f in fl))
+            w.update(closed_pnl=gross, fees=fees, funding=fund, net_realized=gross - fees + fund, fills=len(rs), since=_iso(since_ms),
+                     from_reset=since_ms == track_ms, notional=sum(_f(r["fill"].get("sz")) * _f(r["fill"].get("px")) for r in rs))
             return w
-        now_ms = int(time.time() * 1000)
-        since = track_since(testnet)
-        track_ms = calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ")) * 1000 if since else 0
-        marks0 = track_marks(testnet)
-        fresh = episodes(fills, name, funding, rebase=marks0, rebase_ms=track_ms) if (marks0 and track_ms) else None
-        if fresh is not None:                               # the count was reset with positions held: the track window starts at their marks then
-            def window_track(since_ms: int, _w=window) -> dict:
-                w = _w(since_ms)
-                iso0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(since_ms, track_ms) / 1000))
-                cl = [c for c in fresh["closed"] if (c["closed"] or "") >= iso0]
-                w.update({k: v for k, v in stats(cl).items()})
-                w["closed_pnl"] = sum(c["gross"] for c in cl)
-                w["net_realized"] = w["closed_pnl"] - w["fees"] + w["funding"]
-                return w
-        # No window reaches back past the owner's reset (2026-11-18: "all time starts from today along with 24 hr and 7 days"): after a
-        # reset the 24-hour, 7-day and all-time figures are the count since the reset until that much time has passed, and every window
-        # counts closed positions the way the reset does (from the marks then), so the pages cannot show two different histories.
-        def since_reset(since_ms: int) -> dict:
-            start = max(since_ms, track_ms)
-            return window_track(start) if fresh is not None else window(start)
-        windows = {"track": since_reset(track_ms), "1d": since_reset(now_ms - 86_400_000), "2d": since_reset(now_ms - 2 * 86_400_000), "7d": since_reset(now_ms - 7 * 86_400_000), "all": since_reset(0)}
-        curves = {}
-        starts = {"track": track_ms, "1d": max(track_ms, now_ms - 86_400_000), "7d": max(track_ms, now_ms - 7 * 86_400_000), "all": track_ms}
-        base_eq = track_base(testnet)
-        moved = [calendar.timegm(time.strptime(x["t"], "%Y-%m-%dT%H:%M:%SZ")) * 1000 for x in transfers if x.get("t") and x.get("usd")]
-        conv_ms = max((int(f.get("time") or 0) for f in conv), default=0)
-        readings_from = max([track_ms if base_eq else 0, conv_ms] + moved)   # equity moves with P&L alone only after the last money movement
-        readings = equity_log(log_key) if keep else []
-        if base_eq and track_ms >= readings_from:
-            readings = sorted([[track_ms, base_eq]] + [r for r in readings if r[0] > track_ms])
-        for k, since_ms in starts.items():
-            cv = pnl_curve(history, "perp" if testnet else "", since_ms, now_ms, st.get("equity"), rebuilt=testnet or bool(st.get("unified")),
-                           readings=readings, readings_from=readings_from)
-            if since_ms == track_ms and base_eq and st.get("equity") and readings_from <= track_ms:
-                cv["total"] = st["equity"] - base_eq                        # exact: equity now less the balance the count was reset at
-                cv["src"] = "equity"
-            curves[k] = cv
-            windows[k]["total_pnl"] = cv.get("total")                     # realized and open together, as the exchange counts it
-            windows[k]["open_change"] = (cv["total"] - windows[k]["net_realized"]) if cv.get("total") is not None else None
-        s = dict(windows["track"])
-        tr_fills = [f for f in fills if int(f.get("time") or 0) >= track_ms]
-        # P&L by market since tracking began: what its trades realized (net of fees) plus what its open position shows now
-        by = {}
-        if fresh is not None:                               # from the reset: closed and open both measured from the marks then
-            for c in fresh["closed"]:
-                r = by.setdefault(c["coin"], {"coin": c["coin"], "realized": 0.0, "open": 0.0, "volume": 0.0})
-                r["realized"] += c["pnl"]
-            held = {p["coin"]: p for p in st.get("positions") or [] if not is_spot(p.get("coin"))}
-            for c, e in fresh["open_episodes"].items():
-                r = by.setdefault(c, {"coin": c, "realized": 0.0, "open": 0.0, "volume": 0.0})
-                r["realized"] += e["pnl"] - e["fees"] + e["funding"]
-                p = held.get(c)
-                if p and p.get("mark"):
-                    q = abs(_f(p.get("qty"))) * (1 if p.get("side") == "long" else -1)
-                    r["open"] += q * (_f(p.get("mark")) - e.get("avg", _f(p.get("mark"))))
-            for f in tr_fills:
-                by.setdefault(f.get("coin"), {"coin": f.get("coin"), "realized": 0.0, "open": 0.0, "volume": 0.0})["volume"] += _f(f.get("sz")) * _f(f.get("px"))
-        else:
-            for f in tr_fills:
-                r = by.setdefault(f.get("coin"), {"coin": f.get("coin"), "realized": 0.0, "open": 0.0, "volume": 0.0})
-                r["realized"] += _f(f.get("closedPnl")) - _f(f.get("fee"))
-                r["volume"] += _f(f.get("sz")) * _f(f.get("px"))
-            for x in funding:
-                if int(x.get("time") or 0) >= track_ms:
-                    c = (x.get("delta") or {}).get("coin")
-                    by.setdefault(c, {"coin": c, "realized": 0.0, "open": 0.0, "volume": 0.0})["realized"] += _f((x.get("delta") or {}).get("usdc"))
-            for p in st.get("positions") or []:
-                by.setdefault(p["coin"], {"coin": p["coin"], "realized": 0.0, "open": 0.0, "volume": 0.0})["open"] += p.get("upnl") or 0.0
-        by_coin = sorted(({**r, "total": r["realized"] + r["open"]} for r in by.values()), key=lambda r: -r["total"])
-        # fills and traded value per hour, the last 24 hours
-        hour0 = (now_ms // 3_600_000 - 23) * 3_600_000
-        act = [[hour0 + i * 3_600_000, 0, 0.0] for i in range(24)]
-        for f in fills:
-            t = int(f.get("time") or 0)
-            if t >= hour0:
-                b = act[min(23, (t - hour0) // 3_600_000)]
-                b[1] += 1
-                b[2] += _f(f.get("sz")) * _f(f.get("px"))
-        notional = sum(_f(f.get("sz")) * _f(f.get("px")) for f in tr_fills)
-        execution = {"fills": len(tr_fills), "notional": notional,
-                     "fee_bp": (sum(_f(f.get("fee")) for f in tr_fills) / notional * 1e4) if notional else None,
-                     "taker_share": (sum(1 for f in tr_fills if f.get("crossed")) / len(tr_fills)) if tr_fills else None,
-                     "avg_fill_usd": (notional / len(tr_fills)) if tr_fills else None}
+        starts = {"track": track_ms, "1d": max(track_ms, now_ms - 86_400_000), "2d": max(track_ms, now_ms - 2 * 86_400_000),
+                  "7d": max(track_ms, now_ms - 7 * 86_400_000), "all": track_ms}
+        windows = {k: window(v) for k, v in starts.items()}
+
+        # Open positions. Reset with positions held: each is shown from its mark at the reset (the exchange's figure from the original
+        # entry is kept beside it), so the tile, the table and P&L by market are one figure.
         positions, upnl_now = list(st.get("positions") or []), st.get("upnl")
-        if fresh is not None:                               # the count was reset with positions held: open P&L is shown from the reset too, as by_coin counts
-            shown = []                                      # it (2026-11-18: the tile read +$120 from original entries beside "open positions -$468")
+        if fresh is not None:
+            shown = []
             for p in positions:
                 e = fresh["open_episodes"].get(p.get("coin"))
                 if e and e.get("avg") and p.get("mark") and not is_spot(p.get("coin")):
@@ -1005,22 +1281,793 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 shown.append(p)
             positions, upnl_now = shown, sum(_f(p.get("upnl")) for p in shown)
         opens = [{**p, "book": name} for p in positions]
+
+        # Money paid in or out since the tracking start. P&L since a reset is equity now, less the balance at the reset, less what was
+        # paid in since (plus what was taken out). A move between the account's own spot and perp sides is neither.
+        eq, base_eq = st.get("equity"), track_base(testnet)
+        flows = [x for x in transfers if x["t_ms"] >= track_ms and x.get("ext") != 0.0]
+        unknown = sorted({x["kind"] for x in flows if x.get("ext") is None})
+        conv_net = sum(_conversion_dollars(f) for f in conv if int(f.get("time") or 0) >= track_ms)
+        net_ext = sum(x["ext"] for x in flows if x.get("ext") is not None) + conv_net
+        events = sorted([[x["t_ms"], x["ext"]] for x in flows if x.get("ext") is not None]
+                        + [[int(f.get("time") or 0), _conversion_dollars(f)] for f in conv if int(f.get("time") or 0) >= track_ms])
+        moved = [x["t_ms"] for x in transfers if x.get("ext") != 0.0]
+        conv_ms = max((int(f.get("time") or 0) for f in conv), default=0)
+        readings_from = max([track_ms if base_eq else 0, conv_ms] + moved)   # equity moves with P&L alone only after the last money movement
+        readings = equity_log(log_key) if (keep and flows_known) else []
+        if base_eq and track_ms >= readings_from and flows_known:
+            readings = sorted([[track_ms, base_eq]] + [r for r in readings if r[0] > track_ms])
+        by_equity = bool(base_eq) and eq is not None and not unknown and flows_known     # equity less the balance less the money moved
+        exact = by_equity and not flows_stale
+        total_error = None
+        if not flows_known:
+            total_error = (f"the deposits and withdrawals since the reset could not be read ({transfers_error}), so the P&L since the reset "
+                           f"is not known until the next read")
+        elif flows_stale:
+            total_error = f"the deposits and withdrawals could not be read just now: counted as read at {flows_stale}"
+        elif unknown:
+            total_error = f"the ledger holds {', '.join(unknown)}, which this cannot place as money in or out: the P&L is the exchange's history, not exact" 
+        curves = {}
+        for k, since_ms in starts.items():
+            cv = pnl_curve(history, "perp" if testnet else "", since_ms, now_ms, eq, rebuilt=testnet or bool(st.get("unified")),
+                           readings=readings, readings_from=readings_from)
+            if since_ms == track_ms and by_equity:
+                cv["total"] = eq - base_eq - net_ext                        # exact: equity now less the balance the count was reset at
+                cv["src"] = "equity" if exact else "equity, money moved as last read"
+            if k != "2d":                                                 # the page draws track, 24 hours, 7 days and all time
+                curves[k] = cv
+            if since_ms == track_ms and not flows_known:
+                cv["total"], cv["src"] = None, None                       # money moved since the reset is unknown: no figure, a reason
+            w = windows[k]
+            w["total_pnl"] = cv.get("total")                              # realized and open together, as the exchange counts it
+            w["open_change"] = (cv["total"] - w["net_realized"]) if cv.get("total") is not None else None
+            if since_ms == track_ms:
+                # from the tracking start the open part is the open P&L shown now; anything left over (a mark read a moment
+                # apart from the balance, a rounding) is named rather than folded into "open positions"
+                w["exact"] = cv.get("src") == "equity" and exact
+                w["open_pnl"] = upnl_now
+                w["residual"] = (w["open_change"] - upnl_now) if (w["open_change"] is not None and upnl_now is not None) else None
+        s = dict(windows["track"])
+
+        # P&L by market since tracking began: what each fill realized less its fee, plus funding, plus what its open position shows now
+        by = {}
+        row = lambda c: by.setdefault(c, {"coin": c, "realized": 0.0, "open": 0.0, "volume": 0.0})
+        for r in rows:
+            b = row(r["coin"])
+            b["realized"] += r["gross"] - r["fee"]
+            b["volume"] += _f(r["fill"].get("sz")) * _f(r["fill"].get("px"))
+        for x in tr_funding:
+            row((x.get("delta") or {}).get("coin"))["realized"] += _f((x.get("delta") or {}).get("usdc"))
+        for p in positions:
+            row(p["coin"])["open"] += p.get("upnl") or 0.0
+        by_coin = sorted(({**r, "total": r["realized"] + r["open"]} for r in by.values()), key=lambda r: -r["total"])
+
+        # fills and traded value per hour, the last 24 hours (never from before the tracking start)
+        hour0 = (now_ms // 3_600_000 - 23) * 3_600_000
+        act = [[hour0 + i * 3_600_000, 0, 0.0] for i in range(24)]
+        for r in rows:
+            if r["t"] >= hour0:
+                b = act[min(23, (r["t"] - hour0) // 3_600_000)]
+                b[1] += 1
+                b[2] += _f(r["fill"].get("sz")) * _f(r["fill"].get("px"))
+        notional = sum(_f(f.get("sz")) * _f(f.get("px")) for f in tr_fills)
+        execution = {"fills": len(tr_fills), "notional": notional, "since": _iso(track_ms),
+                     "fee_bp": (sum(_f(f.get("fee")) for f in tr_fills) / notional * 1e4) if notional else None,
+                     "taker_share": (sum(1 for f in tr_fills if f.get("crossed")) / len(tr_fills)) if tr_fills else None,
+                     "avg_fill_usd": (notional / len(tr_fills)) if tr_fills else None}
+
+        # A reset without the marks of the positions held then cannot count them from the reset: say so instead of quietly showing
+        # their P&L from the original entry.
+        warning = None
+        if reset["error"]:
+            warning = (f"The reset time in state/app/desk.json (\"{reset['error']}\") could not be read, so the count starts at the "
+                       f"built-in date instead. Write it as 2026-11-18T02:11:00Z.")
+        elif reset["explicit"] and track_ms and unmarked:
+            n, them = len(unmarked), ("them" if len(unmarked) != 1 else "it")
+            warning = (f"The count was reset while {n} position{'s were' if n != 1 else ' was'} open ({', '.join(unmarked[:6])}"
+                       f"{'…' if n > 6 else ''}) but no price at the reset was saved for {them}. {'Each' if n != 1 else 'It'} is counted as the exchange "
+                       f"counts it, from {'its' if n == 1 else 'their'} original entry: realized, open P&L, closed positions and P&L by market include "
+                       f"what {them} made or lost before the reset. The total since the reset (equity less the reset balance) does not, so the "
+                       f"two differ by that amount, shown as \"not split by market\" (or \"other\"). Reset again to save the prices.")
+        first_ms = min((r["t"] for r in rows), default=None)
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
-                "equity": st.get("equity"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"), "upnl": upnl_now, "upnl_exchange": st.get("upnl"),
+                "equity": eq, "equity_error": st.get("error"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"),
+                "upnl": upnl_now, "upnl_exchange": st.get("upnl"), "rebased": fresh is not None,
                 "mode": st.get("mode"), "unified": bool(st.get("unified")), "margin_used": st.get("margin_used"), "available": st.get("available"),
                 "maintenance": st.get("maintenance"), "raw": st.get("raw"), "curves": curves, "by_coin": by_coin, "activity": act,
-                "conversions": conversions, "baseline_equity": base_eq,
-                "open": opens, "closed": closed, "feed": feed, "stats": s, "windows": windows, "execution": execution, "track_since": since or (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None),
-                "history": history, "history_note": history_note, "transfers": transfers[-50:], "fills": len(fills), "funding_payments": len(funding),
-                "first": time.strftime("%Y-%m-%d", time.gmtime(min(int(f.get("time") or 0) for f in fills) / 1000)) if fills else None}
-    return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build)
+                "conversions": conversions, "baseline_equity": base_eq, "reset": bool(reset["explicit"]), "reset_warning": warning,
+                "flows": {"net": net_ext if flows_known else None, "count": len(flows) + sum(1 for f in conv if int(f.get("time") or 0) >= track_ms),
+                          "unknown": unknown, "error": transfers_error, "known": flows_known, "stale": flows_stale,
+                          "events": events if flows_known else None},
+                "total_error": total_error, "unmarked": unmarked,
+                "open": opens, "closed": closed, "closed_all": closed_all, "feed": feed, "stats": s, "windows": windows, "execution": execution,
+                "track_since": since or (_iso(min(int(f.get("time") or 0) for f in fills)) if fills else None),
+                "history": history, "history_note": history_note, "transfers": transfers[-50:],
+                "fills": len(rows), "fills_all": len(fills), "funding_payments": len(tr_funding), "funding_payments_all": len(funding),
+                "first": time.strftime("%Y-%m-%d", time.gmtime(first_ms / 1000)) if first_ms is not None else None}
+    return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build, watch=[D.APP / "desk.json"])
+
+
+# ------------------------------------------------------------------------------------------------ the full stack (HL_EDGE section 84)
+# The owner, 2026-11-18: "the testnet balance should really add these figures [the legs carried in simulation] to the data on the
+# dashboard so we are tracking what it would actually be like when we are live on mainnet". The stack holds more than the testnet account
+# can: the HYPE hedge and the markets the testnet does not list or cannot fill are carried beside it on a paper book priced at mainnet
+# (stack_testnet's shadow). Full stack = the account (real testnet fills) + those carried legs, both counted from the reset. The carried
+# part is a simulation at mainnet prices and is never called money. Everything here reads; nothing a trading loop decides is touched.
+SHADOW_COST_BP = 6.5        # what the paper shadow charges a fill: desk.execution TAKER_BP + SLIP_BP (its fill lines carry no fee)
+SPOT_COST_BP = 9.0          # hl_core_exec.PaperSpot's cost on the HYPE spot leg
+HEDGE = "HYPE"
+PILOT_ISOLATED = ("xyz:EUR", "xyz:JPY", "xyz:COPPER", "xyz:EWJ", "xyz:NATGAS", "xyz:TLT")   # mainnet.py, 2026-11-17: isolated-only, left out
+SHADOW_BASE = "shadow_baseline.json"
+
+
+def pilot_holds(coin: str, modes: Optional[dict] = None) -> tuple:
+    """Would the mainnet pilot hold this carried leg? (yes or no, why not). It does not hold the HYPE hedge (the owner, 2026-11-17) and
+    trades a builder market (xyz:...) only when it takes cross margin (mainnet.builder_markets). modes: mainnet's margin modes as
+    stack_exec keeps them; without them the six isolated-only markets named in mainnet.py are the ones left out. The whole HYPE leg is
+    counted as the hedge: the carry sleeve's own HYPE short cannot be told apart from it in the shadow's book."""
+    c = str(coin or "").replace(" spot", "")
+    if c == HEDGE:
+        return False, "the HYPE hedge: the mainnet pilot does not hold it"
+    if c.startswith("xyz:"):
+        m = (modes or {}).get(c)
+        if isinstance(m, dict) and m.get("mode"):
+            if m.get("delisted"):
+                return False, "delisted on mainnet"
+            return (True, "") if m["mode"] == "cross" else (False, "isolated-margin builder market: the pilot leaves it out")
+        return (False, "isolated-margin builder market: the pilot leaves it out") if c in PILOT_ISOLATED else (True, "")
+    return True, ""
+
+
+def _walk(q: float, avg: float, fills: List[tuple], cost_bp: float) -> tuple:
+    """Average cost over (side, qty, px) fills from a starting position: (qty, average entry, realized, cost, traded value, fills)."""
+    realized = cost = vol = 0.0
+    for side, qty, px in fills:
+        cost += qty * px * cost_bp * 1e-4
+        vol += qty * px
+        if abs(q) < 1e-12 or (q > 0) == (side > 0):
+            avg = (abs(q) * avg + qty * px) / (abs(q) + qty)
+            q += side * qty
+            continue
+        close, sgn = min(qty, abs(q)), (1 if q > 0 else -1)
+        realized += close * (px - avg) * sgn
+        q -= sgn * close
+        if qty - close > 1e-12:                               # a flip: the rest opens the other side at this price
+            q, avg = side * (qty - close), px
+        elif abs(q) < 1e-12:
+            q = 0.0
+    return q, avg, realized, cost, vol, len(fills)
+
+
+def shadow_since(fills: List[dict], qty: Dict[str, float], px: Dict[str, float], since_ms: int, mids: Optional[Dict[str, float]] = None,
+                 base: Optional[dict] = None, funding_paid: Optional[float] = None, funding_base: Optional[float] = None,
+                 spot: Optional[dict] = None, spot_orders: Optional[List[dict]] = None, equity: Optional[float] = None,
+                 modes: Optional[dict] = None, cost_bp: float = SHADOW_COST_BP, spot_cost_bp: float = SPOT_COST_BP) -> dict:
+    """The carried legs' P&L since the reset at since_ms, market by market. Pure: everything it needs is passed in.
+
+    fills: the shadow's fill lines (shadow_fills.jsonl: t, coin, side, filled, avg_px, ok). qty, px: what the shadow holds now and its
+    last marks (shadow/paper_venue.json). mids: mainnet prices now, used before px. For each market: the cash its fills since the reset
+    paid and received, less the shadow's cost on each, plus what it holds now at the current price, less what it held at the reset at
+    the price then. That is kept as realized (average cost from the reset) and open, so it reads like the account's own rows.
+    base: the shadow as it stood at the reset, when the reset saved it (desk.json testnet_baseline_shadow: {"runner", "positions": {coin: [qty,
+    px]}, "equity", "funding_paid", "spot": [qty, px], "spot_net"}). Without it the positions at the reset are worked out from the fills
+    before it; when that is not flat, each is counted from its last fill's price and the result is marked approximate.
+    funding_paid / funding_base: the shadow's running funding total now and at the reset (it keeps no per-market figure, so funding is
+    one line, not split by market). spot, spot_orders: the simulated HYPE spot leg ({"qty", "cash"}) and its trades ({"t" ms, "side",
+    "qty", "px"}), on the same basis. equity: the shadow's own running P&L, used with base["equity"] to check the sum of the rows."""
+    mids, base, notes, approx = mids or {}, base if isinstance(base, dict) else None, [], False
+    mark = lambda c: D.fnum(mids.get(c)) or D.fnum((px or {}).get(c))
+    priced = lambda c: "mainnet now" if D.fnum(mids.get(c)) else ("last mark" if D.fnum((px or {}).get(c)) else None)
+    norm = []
+    for f in fills or []:
+        t, q, p = parse_ms(f.get("t")), D.fnum(f.get("filled")), D.fnum(f.get("avg_px"))
+        if f.get("ok") is False or t is None or not q or not p or f.get("side") is None:
+            continue
+        norm.append((t, str(f.get("coin")), 1 if float(f["side"]) > 0 else -1, abs(q), p))
+    norm.sort(key=lambda r: r[0])
+    if base is not None and isinstance(base.get("positions"), dict):
+        start = {}
+        for c, v in base["positions"].items():
+            try:
+                if float(v[0]) and float(v[1]) > 0:
+                    start[c] = (float(v[0]), float(v[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+    else:
+        was = {}
+        for t, c, sd, q, p in norm:
+            if t < since_ms:
+                was[c] = (was.get(c, (0.0, 0.0))[0] + sd * q, p)
+        start = {c: v for c, v in was.items() if abs(v[0] * v[1]) >= EPS_USD}
+        if start:
+            approx = True
+            notes.append(f"{len(start)} carried leg{'s were' if len(start) != 1 else ' was'} open at the reset and no price then was saved "
+                         f"({', '.join(sorted(start)[:6])}): counted from the last fill before it")
+    held_now = {c: float(q) for c, q in (qty or {}).items() if D.fnum(q)}
+    rows, unreconciled = [], []
+    for c in sorted(set(start) | {r[1] for r in norm if r[0] >= since_ms} | set(held_now)):
+        sq, sp = start.get(c, (0.0, 0.0))
+        q, avg, realized, cost, vol, n = _walk(sq, sp, [(sd, fq, p) for t, cc, sd, fq, p in norm if cc == c and t >= since_ms], cost_bp)
+        held, m = held_now.get(c, 0.0), mark(c)
+        if abs(held - q) * (m or avg or 0.0) >= EPS_USD:          # the fill lines do not explain what the shadow holds
+            unreconciled.append(c)
+            if abs(q) < 1e-12 or (q > 0) != (held > 0):
+                avg = D.fnum((px or {}).get(c)) or m or 0.0     # counted from the shadow's own last mark: no open P&L is made up
+        upnl = held * (m - avg) if (held and m and avg) else 0.0
+        ok, why = pilot_holds(c, modes)
+        rows.append({"coin": c, "side": ("long" if held > 0 else "short") if held else None, "qty": abs(held), "entry": avg if held else None,
+                     "mark": m, "value": abs(held) * (m or 0.0), "upnl": upnl, "gross": realized, "cost": cost, "realized": realized - cost,
+                     "volume": vol, "fills": n, "total": realized - cost + upnl, "carried": True, "kind": "perp", "pilot": ok, "pilot_why": why,
+                     "priced": priced(c)})
+    if unreconciled:
+        approx = True
+        notes.append(f"the shadow's fill lines do not add up to what it holds in {', '.join(unreconciled[:6])}: the difference is counted from its last mark")
+
+    spot_flat = None
+    if spot and (D.fnum(spot.get("qty")) or spot_orders or (base or {}).get("spot")):
+        m = mark(HEDGE)
+        held = D.fnum(spot.get("qty"), 0.0) or 0.0
+        orders = sorted((o for o in spot_orders or [] if o.get("t") is not None and o["t"] >= since_ms and D.fnum(o.get("qty"))), key=lambda o: o["t"])
+        known = [D.fnum(o.get("px")) for o in orders]
+        unpriced = sum(1 for k in known if not k)
+        for i, k in enumerate(known):                           # a trade whose price the journal does not carry: the nearest one that it does
+            if not k:
+                known[i] = next((x for x in reversed(known[:i]) if x), None) or next((x for x in known[i + 1:] if x), None) or m
+        trades = [(1 if float(o["side"]) > 0 else -1, abs(float(o["qty"])), float(k)) for o, k in zip(orders, known) if k]
+        if unpriced:
+            approx = True
+            notes.append(f"{unpriced} HYPE spot trade{'s' if unpriced != 1 else ''} since the reset had no price in the journal: the nearest known price is used")
+        bs = (base or {}).get("spot")
+        if isinstance(bs, (list, tuple)) and len(bs) >= 2 and D.fnum(bs[0]) is not None:
+            sq, sp = float(bs[0]), float(bs[1] or 0.0)
+        else:
+            sq = held - sum(sd * q for sd, q, _ in trades)       # what it must have held at the reset, from what it holds now
+            sp = trades[0][2] if trades else (m or 0.0)
+            if abs(sq) * (m or sp or 0.0) < EPS_USD:
+                sq = 0.0
+            else:
+                approx = True
+                notes.append(f"the HYPE spot leg held {sq:,.1f} HYPE at the reset and no price then was saved: counted from the first price after it")
+        spot_flat = sq == 0.0
+        q, avg, realized, cost, vol, n = _walk(sq, sp, trades, spot_cost_bp)
+        upnl = held * (m - avg) if (held and m and avg) else 0.0
+        rows.append({"coin": HEDGE + " spot", "side": "long" if held > 0 else ("short" if held < 0 else None), "qty": abs(held), "entry": avg if held else None,
+                     "mark": m, "value": abs(held) * (m or 0.0), "upnl": upnl, "gross": realized, "cost": cost, "realized": realized - cost,
+                     "volume": vol, "fills": n, "total": realized - cost + upnl, "carried": True, "kind": "spot", "pilot": False,
+                     "pilot_why": pilot_holds(HEDGE)[1], "priced": priced(HEDGE)})
+
+    fb = D.fnum((base or {}).get("funding_paid")) if base is not None and D.fnum((base or {}).get("funding_paid")) is not None else funding_base
+    funding = -(float(funding_paid) - float(fb)) if (funding_paid is not None and fb is not None) else None
+    # With the shadow's own P&L saved at the reset, its P&L since is known outright; what the rows do not explain is shown as one line.
+    other = 0.0
+    if base is not None and D.fnum(base.get("equity")) is not None and equity is not None:
+        perp_now = float(equity) + sum(held_now.get(r["coin"], 0.0) * ((r["mark"] or 0.0) - (D.fnum((px or {}).get(r["coin"])) or r["mark"] or 0.0))
+                                       for r in rows if r["kind"] == "perp")
+        other += (perp_now - float(base["equity"])) - (sum(r["total"] for r in rows if r["kind"] == "perp") + (funding or 0.0))
+    if base is not None and D.fnum(base.get("spot_net")) is not None and spot:
+        m = mark(HEDGE)
+        if m:
+            net = (D.fnum(spot.get("qty"), 0.0) or 0.0) * m + (D.fnum(spot.get("cash"), 0.0) or 0.0)
+            other += (net - float(base["spot_net"])) - sum(r["total"] for r in rows if r["kind"] == "spot")
+    if abs(other) < 0.005:
+        other = 0.0
+    held_t = sum(r["total"] for r in rows if r["pilot"])
+    not_held = sum(r["total"] for r in rows if not r["pilot"])
+    unsplit = (funding or 0.0) + other
+    return {"rows": sorted(rows, key=lambda r: -abs(r["total"])), "funding": funding, "other": other,
+            "realized": sum(r["realized"] for r in rows) + unsplit, "open": sum(r["upnl"] for r in rows),
+            "held": held_t, "not_held": not_held, "unsplit": unsplit, "total": held_t + not_held + unsplit,
+            "flat_at_reset": not start, "spot_flat_at_reset": spot_flat, "from_baseline": base is not None,
+            "approximate": approx, "notes": notes, "unreconciled": unreconciled}
+
+
+def journal_spot_orders(path: Path, since_ms: int, n: Optional[int] = None) -> List[dict]:
+    """The simulated HYPE spot leg's trades since since_ms, from the testnet copy's journal: each cycle lists its spot orders (side,
+    qty) but not their price. The paper spot fills at the cycle's HYPE price, which is the mid on the HYPE perp order of the same
+    cycle when there is one; a cycle without one leaves px None. Every cycle since since_ms is read (_read_since), not a tail: a
+    4,000-line tail capped at 2 MB lost the start of a reset a few days old. n is accepted and ignored (older callers)."""
+    out = []
+    for j in _read_since(path, since_ms, lambda j: parse_ms(j.get("ran"))):
+        so = [o for o in j.get("spot_orders") or [] if isinstance(o, dict) and o.get("ok") and D.fnum(o.get("qty"))]
+        t = parse_ms(j.get("ran"))
+        if not so or t is None or t < since_ms:
+            continue
+        hype = None
+        for o, fl in zip(j.get("orders") or [], j.get("fills") or [{}] * len(j.get("orders") or [])):
+            if isinstance(o, dict) and o.get("coin") == HEDGE:
+                hype = D.fnum(o.get("mid")) or D.fnum((fl or {}).get("avg_px"))
+                break
+        out += [{"t": t, "side": int(o["side"]), "qty": float(o["qty"]), "px": hype} for o in so]
+    return out
+
+
+# Mainnet's mids for marking the simulated legs at the moment the page is built. One kept-alive connection (a new TLS handshake for every
+# desk build, twice, cost about as much as the request), a short timeout so a slow answer never holds the desk, and a few seconds of cache
+# so the desk, the reset control and the testnet page share one read.
+MAINNET_HOST = "api.hyperliquid.xyz"
+MIDS_TTL_S = 5.0
+_MN_LOCK = threading.Lock()
+_MN_CONN: Dict[str, object] = {}
+_MIDS_CACHE: Dict[str, tuple] = {}
+
+
+def _mn_post(body: dict, timeout: float = 4.0):
+    """POST one info request to mainnet on the kept connection; a connection the server closed is opened again, once."""
+    import http.client
+    import ssl
+    data = json.dumps(body).encode()
+    with _MN_LOCK:
+        for attempt in (0, 1):
+            c = _MN_CONN.get("c")
+            if c is None:
+                c = _MN_CONN["c"] = http.client.HTTPSConnection(MAINNET_HOST, timeout=timeout, context=ssl.create_default_context())
+            try:
+                c.request("POST", "/info", data, {"Content-Type": "application/json"})
+                r = c.getresponse()
+                raw = r.read()
+                if r.status != 200:
+                    raise OSError(f"HTTP {r.status}")
+                return json.loads(raw)
+            except Exception:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+                _MN_CONN.pop("c", None)
+                if attempt:
+                    raise
+
+
+class Mids(dict):
+    """Mids by market; .errors names what could not be read (an empty list when everything was)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.errors: List[str] = []
+
+
+def mainnet_mids(coins) -> Mids:
+    """Mainnet's mids for these markets: Hyperliquid's own and, when one is asked for, the xyz builder dex's. Public reads. Raises when
+    the main read fails (no mainnet price at all); a failed builder-dex read is recorded in .errors, and those markets are left out."""
+    now = time.time()
+
+    def dex(name: str) -> Dict[str, float]:
+        hit = _MIDS_CACHE.get(name)
+        if hit and now - hit[0] < MIDS_TTL_S:
+            return hit[1]
+        got = {k: float(v) for k, v in (_mn_post({"type": "allMids", **({"dex": name} if name else {})}) or {}).items() if D.fnum(v)}
+        _MIDS_CACHE[name] = (now, got)
+        return got
+    out, allm = Mids(), dict(dex(""))
+    if any(str(c).startswith("xyz:") for c in coins):
+        try:
+            allm.update({k: v for k, v in dex("xyz").items() if k.startswith("xyz:")})
+        except Exception as e:
+            out.errors.append(f"the xyz builder markets' mainnet prices could not be read ({type(e).__name__})")
+    out.update({c: allm[c] for c in coins if c in allm})
+    return out
+
+
+class ShadowUnavailable(RuntimeError):
+    """The simulated legs' files cannot be read: they are not available, never zero."""
+
+
+def _shadow_files() -> tuple:
+    """(runner, its testnet folder, paper_venue, paper_spot) for the running testnet copy, read strictly. Raises ShadowUnavailable with
+    the reason when the copy, its venue or (while it holds the HYPE hedge) its spot leg cannot be read. A missing or half-written
+    paper_spot.json used to read as {} and the hedge's spot leg (thousands of dollars on the real book) silently vanished."""
+    tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
+    if not tn:
+        raise ShadowUnavailable("no testnet copy is running")
+    base_dir = D.runner_dir(tn) / D.TESTNET_SUB
+    v, ve = _read_state(base_dir / "shadow" / "paper_venue.json")
+    if v is None:
+        raise ShadowUnavailable("the testnet copy has no simulated legs on file (shadow/paper_venue.json is missing)" if ve == "missing" else
+                                f"the simulated legs' book (shadow/paper_venue.json) {ve}: the simulated legs are not available until it can be read")
+    hedged = abs(D.fnum((v.get("qty") or {}).get(HEDGE), 0.0) or 0.0) > 0
+    sp, se = _read_state(base_dir / "shadow" / "paper_spot.json")
+    if sp is None and (hedged or se != "missing"):
+        raise ShadowUnavailable(f"the HYPE hedge's spot leg (shadow/paper_spot.json) {'is missing' if se == 'missing' else se}: the simulated legs "
+                                f"are not available until it can be read")
+    if sp is not None and hedged and D.fnum(sp.get("qty")) is None:
+        raise ShadowUnavailable("the HYPE hedge's spot leg (shadow/paper_spot.json) holds no quantity: the simulated legs are not available until it does")
+    return tn, base_dir, v, sp or {}
+
+
+GEAR_MAX = 5.0             # stack_testnet.GEAR_MAX
+
+
+def _gear_file() -> float:
+    """state/testnet/gear.txt by stack_testnet.gear()'s rule: 1 to GEAR_MAX, anything else 1."""
+    g = D.fnum((D.text(D.TESTNET / "gear.txt") or "").strip())
+    return g if g is not None and 1.0 <= g <= GEAR_MAX else 1.0
+
+
+def gear_since(since_ms: int, use_saved: bool = True) -> dict:
+    """The gear the account's real legs were traded at from since_ms to now, from the loop's own passes (state/testnet/loop.log, one line
+    a pass: "<time> {json}", the gear in its "testnet" part). {"gear": the gear of the last pass (what the positions held now were sized
+    at), "at_reset": the gear in force at since_ms, "changed": whether it differed in any pass since, "values"}. Before any pass: the gear
+    saved with the reset, else gear.txt."""
+    def t_of(b: bytes):
+        return parse_ms(b.split(b" ", 1)[0].decode("ascii", "replace"))
+    before, after = None, []
+    for ln in _read_since(D.TESTNET / "loop.log", since_ms - 6 * 3_600_000, t_of, raw=True):
+        ts, _, body = ln.partition(b" ")
+        try:
+            g = D.fnum(((json.loads(body) or {}).get("testnet") or {}).get("gear"))
+        except ValueError:
+            continue
+        t = t_of(ln)
+        if g is None or t is None:
+            continue
+        if t < since_ms:
+            before = g
+        else:
+            after.append(g)
+    saved = D.fnum(D.jload(D.APP / "desk.json").get("testnet_baseline_gear")) if use_saved else None
+    g0 = before if before is not None else saved if saved is not None else (after[0] if after else _gear_file())
+    vals = [g0] + after
+    return {"gear": vals[-1], "at_reset": g0, "changed": len(set(vals)) > 1, "values": sorted(set(vals))}
+
+
+_SCALED = ("qty", "value", "upnl", "gross", "cost", "realized", "volume", "total")
+
+
+def _scale_shadow(S: dict, g: float) -> dict:
+    """The simulated legs at g times their size: the shadow trades the stack's base size (stack_testnet: "the paper shadow legs are not
+    geared"), the account's real legs gear times it. Every dollar figure and quantity scales; prices do not."""
+    if g == 1.0:
+        return S
+    out = dict(S)
+    out["rows"] = [{**r, **{k: (r[k] * g if isinstance(r.get(k), (int, float)) else r.get(k)) for k in _SCALED}} for r in S["rows"]]
+    for k in ("funding", "other", "realized", "open", "held", "not_held", "unsplit", "total"):
+        if isinstance(S.get(k), (int, float)):
+            out[k] = S[k] * g
+    return out
+
+
+def shadow_baseline_now(mids: Optional[Dict[str, float]] = None, now_ms: Optional[int] = None) -> dict:
+    """For the reset control (controls.py): exactly the keys to merge into state/app/desk.json so that the simulated legs count from the
+    reset exactly, with no reconstruction: {"testnet_baseline_shadow": {...}, "testnet_baseline_shadow_note": "..."}. reset_record()
+    calls it and is what the control should use; call this alone only to save the simulated legs for a reset already made at this instant.
+
+    Pure apart from reading the testnet copy's files. mids: mainnet prices at the reset (mainnet_mids); each position is valued at its
+    mid and the book's equity moved from the shadow's last marks to the mids by the same amounts, so the baseline is one instant. Without
+    a mid a position stays at the shadow's last mark and the note says so. "runner" is checked against the running copy when the
+    baseline is read: a baseline from another runner is not used. Raises ShadowUnavailable when the files cannot be read (no baseline
+    is better than a wrong one: the caller writes testnet_baseline_shadow None with the reason)."""
+    tn, _, v, sp = _shadow_files()
+    mids = mids or {}
+    vpx = {c: D.fnum(x) for c, x in (v.get("px") or {}).items()}
+    qty = {c: float(q) for c, q in (v.get("qty") or {}).items() if D.fnum(q)}
+    at = {c: D.fnum(mids.get(c)) or vpx.get(c) for c in set(qty) | {HEDGE}}
+    old = sorted(c for c in qty if not D.fnum(mids.get(c)))
+    eq = D.fnum(v.get("equity"))
+    if eq is not None:
+        eq += sum(q * (at[c] - vpx[c]) for c, q in qty.items() if at.get(c) and vpx.get(c))
+    sq, cash, hype = D.fnum(sp.get("qty"), 0.0) or 0.0, D.fnum(sp.get("cash"), 0.0) or 0.0, at.get(HEDGE)
+    when = int(now_ms if now_ms is not None else time.time() * 1000)
+    base = {"at": _iso(when), "runner": tn, "equity": eq, "funding_paid": D.fnum(v.get("funding_paid"), 0.0),
+            "positions": {c: [q, at[c]] for c, q in qty.items() if at.get(c)}, "spot": [sq, hype],
+            "spot_net": (sq * hype + cash) if hype else None, "priced": "mainnet mids" if not old else "the shadow's last marks for " + ", ".join(old)}
+    note = (f"The simulated legs of {tn} as they stood at the reset, {_iso(when)}: the paper perp book's equity and funding total, each "
+            f"position {'at mainnet mids read then' if not old else 'at mainnet mids read then, except ' + ', '.join(old[:6]) + ' at the shadow' + chr(39) + 's last marks'}, "
+            f"and the HYPE spot leg ({sq:,.2f} HYPE, value {base['spot_net'] if base['spot_net'] is not None else 'unknown'}). Exact at that instant: "
+            f"nothing is reconstructed from fills.")
+    return {"testnet_baseline_shadow": base, "testnet_baseline_shadow_note": note}
+
+
+def _shadow_baseline(desk: dict, tn: str) -> tuple:
+    """(the saved baseline for the running copy or None, a note when one was saved for another runner). The spec's key is
+    testnet_baseline_shadow; testnet_shadow_baseline (the name first used) is still read."""
+    raw = desk.get("testnet_baseline_shadow")
+    if not isinstance(raw, dict):
+        raw = desk.get("testnet_shadow_baseline")
+    if not isinstance(raw, dict):
+        return None, None
+    if raw.get("runner") == tn:
+        return raw, None
+    return None, (f"the simulated legs' baseline saved with this reset is {'for ' + str(raw.get('runner')) if raw.get('runner') else 'not marked with its runner'}, "
+                  f"not {tn}: it is not used, and the legs are counted from their fills")
+
+
+SHADOW_HISTORY_MS = 14 * 86_400_000      # the fills read before the reset, to work out what was held then when no baseline was saved
+
+
+def shadow_view(mids_fn=None) -> dict:
+    """The legs the running stack carries beside the testnet account, counted from the reset (shadow_since), read from the testnet
+    copy's own files and put on the account's gear. Its figure (at the stack's base size) is logged once a minute like the account's
+    equity, so a curve can be drawn from here on, but only when every held leg was priced at mainnet just now: a figure on old marks is
+    shown as such and never becomes a point of the curve. Not available (ok False, with the reason) when a file cannot be read or the
+    gear changed since the reset. Cached 20 s."""
+    def build():
+        try:
+            tn, base_dir, v, spot = _shadow_files()
+        except ShadowUnavailable as e:
+            return {"ok": False, "error": str(e)}
+        reset = track_reset(True)
+        since_ms, now_ms = int(reset["ms"] or 0), int(time.time() * 1000)
+        vqty, vpx = v.get("qty") or {}, {c: D.fnum(p) for c, p in (v.get("px") or {}).items()}
+        fills = _read_since(base_dir / "shadow_fills.jsonl", since_ms - SHADOW_HISTORY_MS, lambda j: parse_ms(j.get("t")))
+        coins = sorted(set(vqty) | {str(f.get("coin")) for f in fills} | {HEDGE})
+        errors: List[str] = []
+        try:
+            mids = (mids_fn or mainnet_mids)(coins) or {}
+            errors += list(getattr(mids, "errors", None) or [])
+        except Exception as e:
+            mids = {}
+            errors.append(f"mainnet prices could not be read ({type(e).__name__})")
+        held = {c for c, q in vqty.items() if D.fnum(q)} | ({HEDGE} if D.fnum(spot.get("qty")) else set())
+        stale = sorted(c for c in held if not D.fnum(mids.get(c)))
+        vm = D.mtime(base_dir / "shadow" / "paper_venue.json")
+        marked_at = _iso(int(vm * 1000)) if vm else None
+        priced = ("mainnet prices read just now" if not stale else "the shadow's last marks" if len(stale) == len(held)
+                  else f"mainnet prices read just now; {len(stale)} leg{'s' if len(stale) != 1 else ''} at the shadow's last marks")
+        desk = D.jload(D.APP / "desk.json")
+        base, bnote = _shadow_baseline(desk, tn)
+        fpaid = D.fnum(v.get("funding_paid"), 0.0) or 0.0
+        fbase, fnote = None, None
+        if base is None or D.fnum(base.get("funding_paid")) is None:
+            # The shadow keeps one running funding total and no history. The first time this reset is seen the total is written down;
+            # funding counts from then, so the hours between the reset and that moment are missing from the carried figure.
+            rec = D.jload(D.APP / SHADOW_BASE)
+            if rec.get("since") != reset["since"] or rec.get("runner") != tn or D.fnum(rec.get("funding_paid")) is None:
+                rec = {"since": reset["since"], "runner": tn, "at": D.iso_now(), "funding_paid": fpaid}
+                try:
+                    _write_atomic(D.APP / SHADOW_BASE, json.dumps(rec))
+                except OSError:
+                    pass
+            fbase = float(rec["funding_paid"])
+            at_ms = parse_ms(rec.get("at")) or now_ms
+            if at_ms - since_ms > 120_000:
+                fnote = f"funding on the carried legs is counted from {_iso(at_ms)}, when it was first recorded: what they paid or earned between the reset and then is not in the figure"
+        S = shadow_since(fills, vqty, vpx, since_ms, mids=mids, base=base, funding_paid=fpaid, funding_base=fbase,
+                         spot=spot, spot_orders=journal_spot_orders(base_dir / "journal.jsonl", since_ms),
+                         equity=D.fnum(v.get("equity")), modes=D.jload(D.EXEC / "margin_modes.json").get("markets") or {})
+        for n, cond in ((bnote, bnote), (fnote, fnote), ("the shadow's fill file is longer than this reads at once: the oldest fills were left out",
+                                                          getattr(fills, "truncated", False))):
+            if cond:
+                S["notes"].append(n)
+                S["approximate"] = True
+        S["notes"] += errors
+        marked = D.jload(base_dir / "no_book.json")
+        for r in S["rows"]:                                    # why the leg is carried, as far as the copy's own files say; the page adds the rest
+            c = r["coin"].replace(" spot", "")
+            r["why"] = ("the hedge, simulated by design" if c == HEDGE else "isolated margin only: kept simulated" if (c.startswith("xyz:") and not r["pilot"])
+                        else "an order of its found no one to trade with on the testnet" if c in marked else None)
+        key = "sh:" + tn
+        if not stale:                                          # every held leg at a price read just now: a point of the curve
+            log_equity(key, now_ms, S["total"], allow_zero=True)
+        G = gear_since(since_ms)
+        if G["changed"]:
+            return {"ok": False, "gear": G, "error": (f"the gear changed since the reset ({' → '.join(f'{g:g}x' for g in G['values'])}). The simulated legs "
+                    f"would have to be scaled by the gear in force in each hour they were held, and the shadow keeps no hourly record of its value "
+                    f"to do it exactly, so the full stack is not shown for this reset. Reset the count to see it again; Account only is unaffected")}
+        g = float(G["gear"])
+        S = _scale_shadow(S, g)
+        S.update(ok=True, at=D.iso_now(), runner=tn, since=reset["since"], priced=priced, stale=stale, marked_at=marked_at if stale else None,
+                 gear=g, funded_at=v.get("funded_at"), cumulative=D.fnum(v.get("equity")),
+                 readings=[[t, x * g] for t, x in equity_log(key) if t >= since_ms])
+        return S
+    tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
+    try:
+        sh = D.runner_dir(tn) / D.TESTNET_SUB / "shadow" if tn else D.APP
+    except Exception:
+        sh = D.APP
+    return D.CACHE.get("desk:shadow", 20, build, watch=[D.APP / "desk.json", sh / "paper_venue.json", sh / "paper_spot.json"])
+
+
+def _at(points: List[list], t: int, keys: Optional[List[int]] = None) -> Optional[float]:
+    """The value of a curve at t: between the two points around it, never beyond its ends. keys: the points' times, when the caller
+    asks many times of one curve (bisect, not a scan)."""
+    if not points or t < points[0][0] or t > points[-1][0]:
+        return None
+    ks = keys if keys is not None else [p[0] for p in points]
+    i = bisect.bisect_right(ks, t)
+    lo = points[i - 1]
+    if i >= len(points) or lo[0] == t:
+        return lo[1]
+    hi = points[i]
+    return lo[1] + (hi[1] - lo[1]) * (t - lo[0]) / (hi[0] - lo[0]) if hi[0] > lo[0] else lo[1]
+
+
+def _at_many(points: List[list], ts: List[int]) -> List[Optional[float]]:
+    """_at for sorted times ts, in one pass over both (two pointers): linear, where one _at per time was quadratic (5.7 s a desk build
+    at a week of minute readings, 2026-11-18 review)."""
+    out, j, n = [], 0, len(points)
+    for t in ts:
+        if not n or t < points[0][0] or t > points[-1][0]:
+            out.append(None)
+            continue
+        while j + 1 < n and points[j + 1][0] <= t:
+            j += 1
+        lo = points[j]
+        if lo[0] == t or j + 1 >= n:
+            out.append(lo[1])
+            continue
+        hi = points[j + 1]
+        out.append(lo[1] + (hi[1] - lo[1]) * (t - lo[0]) / (hi[0] - lo[0]) if hi[0] > lo[0] else lo[1])
+    return out
+
+
+def _exposure(rows: List[dict], equity: Optional[float]) -> dict:
+    longs = sum(abs(r.get("value") or 0.0) for r in rows if r.get("side") == "long")
+    shorts = sum(abs(r.get("value") or 0.0) for r in rows if r.get("side") == "short")
+    gross = longs + shorts
+    return {"longs": longs, "shorts": shorts, "gross": gross, "net": longs - shorts, "positions": len(rows),
+            "leverage": (gross / equity) if equity else None}
+
+
+def full_stack(A: dict, S: dict) -> dict:
+    """The account and the carried legs as one book since the reset. Pure. A: live_account's answer; S: shadow_view's.
+    total = account + carried; carried = legs the mainnet pilot would hold + legs it would not + what cannot be split by market (the
+    shadow's funding). by_coin sums to total and open sums to upnl, the same identities the account's own figures keep."""
+    if not A.get("ok") or not S.get("ok"):
+        return {"ok": False, "error": (A.get("error") if not A.get("ok") else S.get("error")) or "not available"}
+    W = A.get("windows") or {}
+    tr = W.get("track") or {}
+    acct, carried = tr.get("total_pnl"), S["total"]
+    total = (acct + carried) if acct is not None else None
+    by = [{**r, "carried": False} for r in A.get("by_coin") or []]
+    left = (acct - sum(r["total"] for r in by)) if acct is not None else 0.0
+    if abs(left) >= 0.005:                                    # the account's total is equity less the baseline; what its markets do not add up to
+        by.append({"coin": "account, not split by market", "realized": left, "open": 0.0, "volume": 0.0, "total": left, "carried": False, "note": True})
+    by += [{"coin": r["coin"], "realized": r["realized"], "open": r["upnl"], "volume": r["volume"], "total": r["total"], "carried": True,
+            "pilot": r["pilot"], "why": r.get("why")} for r in S["rows"] if abs(r["total"]) >= 0.005 or r["qty"]]
+    if S.get("funding"):
+        by.append({"coin": "carried funding", "realized": S["funding"], "open": 0.0, "volume": 0.0, "total": S["funding"], "carried": True, "note": True})
+    if S.get("other"):
+        by.append({"coin": "carried, not split by market", "realized": S["other"], "open": 0.0, "volume": 0.0, "total": S["other"], "carried": True, "note": True})
+    carried_open = [{"book": "carried", "coin": r["coin"], "side": r["side"], "qty": r["qty"], "entry": r["entry"], "mark": r["mark"],
+                     "value": r["value"], "upnl": r["upnl"], "carried": True, "pilot": r["pilot"], "pilot_why": r["pilot_why"],
+                     "why": r.get("why"), "priced": r.get("priced"),
+                     "marked_at": S.get("marked_at") if r.get("priced") == "last mark" else None} for r in S["rows"] if r["qty"]]
+    opens = list(A.get("open") or []) + carried_open
+    a_upnl = A.get("upnl")
+    upnl = (a_upnl or 0.0) + S["open"]
+    t0 = parse_ms(tr.get("since")) or 0
+    readings = sorted(r for r in S.get("readings") or [] if r[0] >= t0)
+    rkeys = [r[0] for r in readings]
+    windows, curves = {}, {}
+    for k, w in W.items():
+        from_reset = bool(w.get("from_reset"))
+        s_ms = parse_ms(w.get("since")) or 0
+        c0 = 0.0 if from_reset else _at(readings, s_ms, rkeys)  # the carried figure when the period began; unknown when it was not being recorded
+        c = (carried - c0) if c0 is not None else None
+        a = w.get("total_pnl")
+        windows[k] = {"since": w.get("since"), "from_reset": from_reset, "account": a, "carried": c, "total": (a + c) if (a is not None and c is not None) else None,
+                      "realized": (w.get("net_realized") + S["realized"]) if (from_reset and w.get("net_realized") is not None) else None,
+                      "open": upnl if from_reset else None}
+        acc = ((A.get("curves") or {}).get(k) or {}).get("pnl") or []
+        pts = []
+        if c0 is not None and acc:
+            # one point per recorded carried figure, the account's curve read at that instant; then the account curve's last point with the
+            # carried figure now, so the line ends on the same two sources it is drawn from (no step to the headline at the end)
+            rs = readings[bisect.bisect_left(rkeys, s_ms):]
+            for (t, v), av in zip(rs, _at_many(acc, [t for t, _ in rs])):
+                if av is not None:
+                    pts.append([t, av + v - c0])
+            if acc[-1][0] >= s_ms and (not pts or acc[-1][0] > pts[-1][0]):
+                pts.append([acc[-1][0], acc[-1][1] + carried - c0])
+            if len(pts) > 600:                                  # every n-th recorded point, and always the last
+                step = -(-len(pts) // 600)
+                pts = pts[:-1][::step] + [pts[-1]]
+            if from_reset and pts and pts[0][0] > s_ms:
+                pts.insert(0, [s_ms, 0.0])                      # at the reset both counts are zero by definition
+        first = pts[1][0] if (from_reset and len(pts) > 1 and pts[0][1] == 0.0 and pts[0][0] == s_ms) else (pts[0][0] if pts else None)
+        if k in (A.get("curves") or {}):
+            curves[k] = {"pnl": pts, "first_recorded": _iso(first) if first is not None else None,
+                         "gap": bool(first is not None and first - s_ms > 600_000)}
+    eq = A.get("equity")
+    feq = (eq + carried) if eq is not None else None
+    acct_pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]      # the account's dollar balances are not positions
+    X = _exposure(acct_pos + carried_open, feq)
+    X.update(account_gross=_exposure(acct_pos, eq)["gross"], account_positions=len(acct_pos), carried_positions=len(carried_open))
+    return {"ok": True, "at": A.get("at"), "since": tr.get("since"), "account": acct, "carried": carried, "total": total,
+            "carried_held": S["held"], "carried_not_held": S["not_held"], "carried_unsplit": S["unsplit"], "carried_funding": S.get("funding"),
+            "realized": (tr.get("net_realized") + S["realized"]) if tr.get("net_realized") is not None else None, "upnl": upnl,
+            "account_upnl": a_upnl, "carried_upnl": S["open"], "equity": feq, "account_equity": eq,
+            "by_coin": sorted(by, key=lambda r: -r["total"]), "open": opens, "windows": windows, "curves": curves, "exposure": X,
+            "carried_gross": sum(abs(r["value"] or 0.0) for r in carried_open),
+            "legs": len(carried_open), "priced": S.get("priced"), "stale": list(S.get("stale") or []), "marked_at": S.get("marked_at"),
+            "gear": S.get("gear"), "approximate": bool(S.get("approximate")), "notes": list(S.get("notes") or []),
+            "flat_at_reset": S.get("flat_at_reset"), "spot_flat_at_reset": S.get("spot_flat_at_reset"), "from_baseline": S.get("from_baseline")}
+
+
+COMPARE_RUNNER = "stack_combo"
+
+
+def paper_compare(runner: str = COMPARE_RUNNER) -> dict:
+    """The mainnet comparison line: the paper runner that is what the mainnet pilot would trade ($10,000 at mainnet prices with modelled
+    costs, at the stack's base size), its return since the testnet reset, from its own journal. The pilot holds neither the HYPE hedge nor
+    the isolated-only builder markets, so this is a yardstick beside the account and the full stack, never added to either. Base: the last
+    equity at or before the reset (the first after it when the journal starts later, said so)."""
+    reset = track_reset(True)
+    since = int(reset["ms"] or 0)
+    try:
+        jp = D.runner_dir(runner) / "journal.jsonl"
+    except Exception:
+        return {"ok": False, "runner": runner, "error": f"no paper runner {runner} on this PC"}
+    pts = []
+    for j in _read_since(jp, since - 6 * 3_600_000, lambda j: parse_ms(j.get("ran"))):
+        t, e = parse_ms(j.get("ran")), D.fnum(j.get("equity"))
+        if t is not None and e:
+            pts.append((t, e))
+    before, after = [p for p in pts if p[0] <= since], [p for p in pts if p[0] > since]
+    if not before and not after:
+        return {"ok": False, "runner": runner, "error": f"{runner}'s journal has no equity since the reset"}
+    b, n = (before[-1] if before else after[0]), (after or before)[-1]
+    # how much of its margin the paper book uses, by the stack's own margin model (owner, 2026-11-18: "the simulated mainnet should be
+    # trading with the sizing that uses 80% of the margin"): stack_exec sizes the book to that ceiling, and last_run.json says what it used
+    last = D.jload(D.runner_dir(runner) / "last_run.json")
+    return {"ok": True, "runner": runner, "since": reset["since"], "base_equity": b[1], "base_at": _iso(b[0]), "equity": n[1], "at": _iso(n[0]),
+            "return": n[1] / b[1] - 1, "base_after_reset": not before, "label": "paper at mainnet prices",
+            "margin_use": D.fnum(last.get("margin_use")), "margin_at": last.get("ran")}
+
+
+RESET_KEYS = ("testnet_since", "testnet_baseline_equity", "testnet_baseline_positions", "testnet_baseline_shadow", "testnet_baseline_shadow_note",
+              "testnet_baseline_gear", "testnet_shadow_baseline")
+
+
+def reset_record(now=None, info=None, mids_fn=None) -> dict:
+    """now: epoch milliseconds or an ISO time (default: the clock); info, mids_fn: stand-ins for the exchange reads (tests).
+    For the Reset control (controls.py, owner only, DANGER, typed "RESET TESTNET"): the complete new content of state/app/desk.json
+    for a reset at this instant. The control writes the returned dict as it is (atomically: temp file + os.replace) and audits it; this
+    writes nothing, sends nothing and changes no trading state. Pure apart from the reads: the testnet account (balance and positions at
+    their marks), the testnet copy's simulated-legs files, mainnet mids, the loop's gear, desk.json itself.
+
+    Returns every key desk.json holds now except the reset's own, and: testnet_since (now, to the second, UTC "Z"),
+    testnet_baseline_equity (the account's equity now), testnet_baseline_positions ({coin: [signed qty, mark]} for every perp held),
+    testnet_baseline_shadow and testnet_baseline_shadow_note (shadow_baseline_now; None with the reason when the simulated legs cannot be
+    read), testnet_baseline_gear (the gear of the loop's last pass), and previous_resets: the old list plus the reset keys desk.json held
+    until now, with replaced_at. The legacy key testnet_shadow_baseline moves into previous_resets. Raises ValueError, and nothing
+    should be written, when the account's balance cannot be read: a reset needs the balance it counts from."""
+    now_ms = (int(now) if isinstance(now, (int, float)) else parse_ms(now) if now is not None else int(time.time() * 1000)) // 1000 * 1000
+    addr = D.testnet_address()
+    if not addr:
+        raise ValueError("there is no testnet account address yet, so there is no balance to reset the count to")
+    st = account_state(addr, True, info or (lambda body: _info(body, True)))
+    if not st.get("equity_ok") or not st.get("equity"):
+        raise ValueError(f"the account balance could not be read ({st.get('error') or 'no equity'}): the reset was not recorded; try again")
+    positions = {}
+    for p in st.get("positions") or []:
+        c = str(p.get("coin") or "")
+        if "spot" in c or is_spot(c) or not p.get("qty") or not p.get("mark"):
+            continue
+        positions[c] = [float(p["qty"]) * (1 if p.get("side") == "long" else -1), float(p["mark"])]
+    try:
+        tn = (D.text(D.TESTNET / "runner.txt") or "").strip()
+        v = _read_state(D.runner_dir(tn) / D.TESTNET_SUB / "shadow" / "paper_venue.json")[0] if tn else None
+        coins = sorted(set((v or {}).get("qty") or {}) | {HEDGE})
+        try:
+            mids = (mids_fn or mainnet_mids)(coins) or {}
+        except Exception:
+            mids = {}
+        sh = shadow_baseline_now(mids=mids, now_ms=now_ms)
+    except ShadowUnavailable as e:
+        sh = {"testnet_baseline_shadow": None, "testnet_baseline_shadow_note": f"Not saved at the reset, {_iso(now_ms)}: {e}. The simulated legs are "
+              f"counted from their fills and marked approximate."}
+    except Exception as e:
+        sh = {"testnet_baseline_shadow": None, "testnet_baseline_shadow_note": f"Not saved at the reset, {_iso(now_ms)}: {type(e).__name__}: {str(e)[:120]}"}
+    old = D.jload(D.APP / "desk.json")
+    if (D.APP / "desk.json").exists() and not (isinstance(old, dict) and old):    # unreadable: a reset would silently drop previous_resets (review)
+        raise ValueError("state/app/desk.json exists but cannot be read, so the reset would lose the record of earlier resets: nothing was written")
+    old = old if isinstance(old, dict) else {}
+    prev = list(old.get("previous_resets") or [])
+    was = {k: old[k] for k in RESET_KEYS if k in old}
+    if was:
+        prev.append({**was, "replaced_at": _iso(now_ms)})
+    out = {k: v for k, v in old.items() if k not in RESET_KEYS and k != "previous_resets"}
+    out.update(testnet_since=_iso(now_ms), testnet_baseline_equity=float(st["equity"]), testnet_baseline_positions=positions,
+               testnet_baseline_gear=gear_since(now_ms, use_saved=False)["gear"], previous_resets=prev, **sh)
+    return out
 
 
 def risk_view(A: dict, tn: Optional[str], active: str) -> dict:
     """What the account is carrying now and how far it is from its stops."""
     if not A.get("ok"):
         return {}
-    eq = A.get("equity") or 0.0
+    eq = A.get("equity") or None                            # None when the exchange's balance could not be read: no ratio is made up from it
     pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]
     longs = sum(p["value"] or 0 for p in pos if p["side"] == "long")
     shorts = sum(p["value"] or 0 for p in pos if p["side"] == "short")
@@ -1040,12 +2087,33 @@ def risk_view(A: dict, tn: Optional[str], active: str) -> dict:
     hist = A.get("history") or {}
     base = "" if active == "mainnet" else "perp"
     since = A.get("track_since")
-    vals = [v for v in (hist.get(base + ("AllTime" if base else "allTime")) or {}).get("value", []) if not since or v[0] >= _ms(since)]
-    if vals and eq:
-        peak = max([v[1] for v in vals] + [eq])
+    t0 = _ms(since) if since else 0
+    # The peak is the highest the account has stood since the count began: the balance at a reset, the exchange's history from then
+    # and the desk's own curve since then (finer than the history, and the only one that has the hours just after a reset).
+    vals = [v for v in (hist.get(base + ("AllTime" if base else "allTime")) or {}).get("value", []) if v[0] >= t0]
+    vals += [v for v in ((A.get("curves") or {}).get("track") or {}).get("value") or [] if v[0] >= t0]
+    fl = A.get("flows") or {}
+    base_eq = D.fnum(A.get("baseline_equity"))
+    peak = None
+    if eq and base_eq:
+        # From a reset the peak is counted on P&L, then put in today's money: each value less the reset balance less what had been paid in
+        # by then is the P&L then, and the peak is the balance plus everything paid in since plus the best P&L. A $50,000 withdrawal is not a
+        # 25% drawdown (2026-11-18 review). Without the times of the payments, each value is taken as after all of them.
+        net = D.fnum(fl.get("net"), 0.0) or 0.0
+        ev = sorted((int(t), float(x)) for t, x in (fl.get("events") or []))
+        paid = lambda t: sum(x for te, x in ev if te <= t) if ev else net
+        best = max([0.0, eq - base_eq - net] + [v - base_eq - paid(t) for t, v in vals])
+        peak = base_eq + net + best
+        dd = max(0.0, 1 - eq / peak) if peak > 0 else None
+    elif eq:
+        peak = max([v for _, v in vals] + [eq])
         dd = 1 - eq / peak if peak else None
+    # The last 24 hours, a rolling window that never reaches back past a reset: the window's P&L over the balance it started from.
+    w1 = (A.get("windows") or {}).get("1d") or {}
     dayv = (hist.get(base + ("Day" if base else "day")) or {}).get("value") or []
-    if dayv and eq and dayv[0][1]:
+    if eq and w1.get("total_pnl") is not None and eq - w1["total_pnl"] > 0:
+        day = w1["total_pnl"] / (eq - w1["total_pnl"])
+    elif dayv and eq and dayv[0][1] and dayv[0][0] >= t0:
         day = eq / dayv[0][1] - 1
     top = sorted(pos, key=lambda p: -(p["value"] or 0))[:10]
     return {"equity": eq, "gross": gross, "net": longs - shorts, "longs": longs, "shorts": shorts, "leverage": (gross / eq) if eq else None,
@@ -1053,12 +2121,13 @@ def risk_view(A: dict, tn: Optional[str], active: str) -> dict:
             "available": A.get("available"), "maintenance": A.get("maintenance"), "positions": len(pos),
             "top": [{"coin": p["coin"], "side": p["side"], "value": p["value"], "share": (p["value"] / gross) if gross else None} for p in top],
             "liquidation": liq[:8], "drawdown": dd, "max_dd": max_dd, "day": day, "max_day": max_day,
+            "day_label": "last 24 h", "day_since": w1.get("since"), "day_from_reset": bool(w1.get("from_reset")), "peak": peak,
             "limits_note": "the real-money limits (Go live); the testnet copy is held to its own runner's limits",
             "gear": (D.fnum(D.text(D.TESTNET / "gear.txt")) if active == "testnet" else None)}
 
 
 def _ms(iso: str) -> int:
-    return calendar.timegm(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S")) * 1000
+    return parse_ms(iso) or 0
 
 
 HLP = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
@@ -1094,14 +2163,9 @@ def benchmark(since: Optional[str]) -> dict:
 def testnet_slippage(since: Optional[str]) -> dict:
     """Slippage the testnet copy recorded against the mid at each order, from its journals, since tracking began."""
     vals = []
-    for f in (D.EXEC).glob("*/testnet/journal.jsonl"):
-        for ln in D.tail_lines(f, 3000):
-            try:
-                j = json.loads(ln)
-            except ValueError:
-                continue
-            if since and str(j.get("ran") or "") < since[:19]:
-                continue
+    since_ms = parse_ms(since) or 0
+    for f in (D.EXEC).glob("*/testnet/journal.jsonl"):           # every pass since the tracking start, not a 2 MB tail
+        for j in _read_since(f, since_ms, lambda j: parse_ms(j.get("ran"))):
             vals += [float(v) for v in (j.get("slippage_bp") or {}).values() if isinstance(v, (int, float))]
     vals.sort()
     return {"n": len(vals), "mean_bp": (sum(vals) / len(vals)) if vals else None, "median_bp": vals[len(vals) // 2] if vals else None,
@@ -1128,7 +2192,7 @@ def export_rows(kind: str, account: str = "testnet") -> List[dict]:
                 for x in sorted(funding, key=lambda x: int(x.get("time") or 0))]
     return [{"opened_utc": c.get("opened"), "closed_utc": c.get("closed"), "coin": c.get("coin"), "side": c.get("side"), "size": c.get("qty"),
              "entry": c.get("entry"), "exit": c.get("exit"), "closed_pnl_usd": c.get("gross"), "fees_usd": c.get("fees"), "funding_usd": c.get("funding"),
-             "net_pnl_usd": c.get("pnl")} for c in acct.get("closed") or []]
+             "net_pnl_usd": c.get("pnl")} for c in (acct.get("closed_all") if acct.get("closed_all") is not None else acct.get("closed")) or []]
 
 
 def mainnet_address() -> Optional[str]:
@@ -1183,11 +2247,15 @@ def desk() -> dict:
         t0 = _t.time()
     books = []
     for name in D.RUNNER_ORDER:
-        if (D.runner_dir(name) / "journal.jsonl").exists():
-            try:
-                books.append(paper_book(name))
-            except Exception as e:
-                books.append({"book": name, "error": f"{type(e).__name__}: {e}", "open": [], "closed": [], "trades": [], "stats": stats([])})
+        try:                                                # a runner folder that is missing or unreadable costs that one book, not the desk
+            if not (D.runner_dir(name) / "journal.jsonl").exists():
+                continue
+        except Exception:
+            continue
+        try:
+            books.append(paper_book(name))
+        except Exception as e:
+            books.append({"book": name, "error": f"{type(e).__name__}: {e}", "open": [], "closed": [], "trades": [], "stats": stats([])})
     lap("paper_books")
     live = live_account()
     lap("testnet_account")
@@ -1201,6 +2269,15 @@ def desk() -> dict:
         armed = False
     active = "mainnet" if (armed and main.get("ok")) else "testnet"
     lap("mainnet_account")
+    full = {"ok": False, "error": "the full stack is the testnet copy's: real money shows the account alone"}
+    if active == "testnet":                                 # the account and the legs carried beside it, as one book since the reset
+        try:
+            full = full_stack(live, shadow_view())
+        except Exception as e:
+            full = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
+    lap("full_stack")
+    compare = paper_compare() if active == "testnet" else {"ok": False, "error": "the comparison is the testnet copy's"}
+    lap("compare")
     A = main if active == "mainnet" else live
     risk = risk_view(A, None, active)
     every = [c for b in books for c in b["closed"]]
@@ -1225,7 +2302,7 @@ def desk() -> dict:
     sdays = strategy_days()
     lap("strategy_days")
     return {
-        "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed,
+        "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed, "full": full, "compare": compare,
         "risk": risk, "benchmark": bench, "slippage": slip, "timings": dict(TIMINGS), "engine": engine() if active == "testnet" else {},
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],
                   "stats": stats(every), "upnl": sum(b.get("upnl") or 0 for b in books)},

@@ -30,6 +30,12 @@ RUNNER_STALE_H = 30
 MIN_COVERAGE = 0.9
 MIN_COVERAGE_HOURS = 24          # too early to judge before a day of tape
 WATCH_STALE_H = 3               # the runner's limits are only as good as this hourly look
+NOT_TRADING_H = 3               # a testnet copy that runs each hour but has not ended a pass ok for this long is alive, not trading
+FLAG_PENDING_MIN = 90           # RESTART is read every 15 minutes and FORCE each hour: one still there after this was not acted on
+EVIDENCE_STALE_H = 26           # the evidence copy runs once a day after 02:00 UTC
+TESTNET_FLAGS = Path("state/testnet")
+EVIDENCE = Path("reports/evidence")
+ALERT_LAST = "last_delivery"    # in state/hl_alerts.json: which channels the last alert reached
 TAPE_STALE_MIN = 10
 TRADE_STALE_H = 3
 TARGET_TAPE_GRACE_H = 3          # the recorder looks hourly and this reads the last full hour, so a new coin can take two hours to show
@@ -54,13 +60,31 @@ def _json(p: Path) -> dict:
 def _age_h(iso: Optional[str], now: pd.Timestamp) -> Optional[float]:
     if not iso:
         return None
-    stamp = pd.Timestamp(iso)
-    if stamp.tzinfo is not None:
-        stamp = stamp.tz_convert("UTC").tz_localize(None)
-    current = pd.Timestamp(now)
-    if current.tzinfo is not None:
-        current = current.tz_convert("UTC").tz_localize(None)
-    return (current - stamp) / pd.Timedelta(hours=1)
+    try:
+        stamp = pd.Timestamp(iso)
+        if stamp is pd.NaT:
+            return None
+        if stamp.tzinfo is not None:
+            stamp = stamp.tz_convert("UTC").tz_localize(None)
+        current = pd.Timestamp(now)
+        if current.tzinfo is not None:
+            current = current.tz_convert("UTC").tz_localize(None)
+        return float((current - stamp) / pd.Timedelta(hours=1))
+    except (ValueError, TypeError, OverflowError):            # a half-written or hand-edited file: no age, and the caller says which file
+        return None
+
+
+def _file_age(d: dict, key: str, name, now: pd.Timestamp, bad: List[str]) -> Optional[float]:
+    """The age of d[key] in hours. One malformed summary used to raise TypeError and blank the whole health page ("hl_status.check
+    failed", 2026-11-18): now it is one problem naming the file, and every other check still runs."""
+    age = _age_h(d.get(key), now)
+    if age is None:
+        bad.append(f"{name} has no readable '{key}' time (malformed or half-written), so its age cannot be checked")
+    return age
+
+
+def _ago(age: Optional[float], unit: str = "h") -> str:
+    return "at an unknown time" if age is None else f"{age:.1f} {unit} ago"
 
 
 def commit_free_gb() -> Optional[float]:
@@ -222,6 +246,15 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
         bad.append(f"{mode} testnet copy: {st.get('reason')}")
     if age is not None and age > WATCH_STALE_H:
         bad.append(f"{mode} testnet copy has not run for {age:.0f} h, so its limits are not being checked")
+    if age is None and st:
+        bad.append(f"{t / 'testnet_status.json'} has no readable 'ran' time (malformed or half-written), so whether the {mode} testnet copy runs is unknown")
+    # Alive but not trading: every fallback pass rewrites `ran`, so the line above never fires while the copy keeps falling back
+    # (12 hours of "could not read the account's margin mode (ConnectionError)", 2026-11-17/18). last_ok is the last pass that ended ok.
+    ok_age = _age_h(st.get("last_ok"), now)
+    if st.get("status") != "ok" and ok_age is not None and ok_age > NOT_TRADING_H:
+        why = f"{st.get('status', '?')}: {str(st.get('reason') or 'no reason recorded')[:300]}"
+        lines.append(f"  no ok pass for {ok_age:.1f} h (last at {str(st.get('last_ok'))[:16]} UTC): the copy is alive but not trading")
+        bad.append(f"{mode} testnet copy is alive but has not completed an ok pass for {ok_age:.0f} h, so it is not trading or checking its limits. Latest pass {why}")
     if run.get("failed"):
         msg = f"{mode} testnet copy's latest cycle had {run['failed']} failed orders" + failed_detail(t / "journal.jsonl")
         # A close with no testnet seller can only leave a small position the book no longer wants, and it is retried every cycle. Up to
@@ -246,9 +279,12 @@ def fast_watch_lines(exec_dir: Path, now: pd.Timestamp) -> Tuple[List[str], List
     hb = _json(Path(exec_dir) / "fast_watch.json")
     if not hb.get("ran"):
         return ["fast watch: not started (python -m apex.live.fast_watch --loop)"], []
-    age = _age_h(hb["ran"], now) * 60
+    age = _age_h(hb["ran"], now)
+    if age is None:
+        return ["fast watch: last ran at an unknown time"], [f"{Path(exec_dir) / 'fast_watch.json'} has no readable 'ran' time (malformed or half-written), so whether the fast watch runs is unknown"]
+    age *= 60
     if hb.get("stopped"):
-        return [f"fast watch: stopped by hand at {hb['stopped'][:16]}, last ran {age:.0f}m ago"], []
+        return [f"fast watch: stopped by hand at {str(hb['stopped'])[:16]}, last ran {age:.0f}m ago"], []
     fired = [f"{k} ({', '.join((v.get('reasons') or []) + (v.get('moves') or []))})" for k, v in (hb.get("runners") or {}).items() if v.get("fired")]
     lines = [f"fast watch: last ran {age:.0f}m ago, {hb.get('status')}" + (f"; ran a limit pass for {'; '.join(fired)}" if fired else "")]
     bad = []
@@ -260,13 +296,99 @@ def fast_watch_lines(exec_dir: Path, now: pd.Timestamp) -> Tuple[List[str], List
     return lines, bad
 
 
+def step_lines(health: Path) -> Tuple[List[str], List[str]]:
+    """Steps of the hourly tick that raised (scripts/fund_tick.py isolated() records them in its health file) and have not succeeded since.
+    Until 2026-11-18 a failed step was a traceback in logs/fund_tick.log and nothing else."""
+    failed = _json(Path(health)).get("failed_steps")
+    if not isinstance(failed, dict) or not failed:
+        return [], []
+    bad = []
+    for name, f in sorted(failed.items()):
+        f = f if isinstance(f, dict) else {}
+        n = int(f.get("count") or 1)
+        bad.append(f"hourly step {name} failed at {str(f.get('at') or 'an unknown time')[:16]} UTC ({f.get('type') or 'unknown error'})"
+                   + (f", {n} hours in a row" if n > 1 else "") + ": read logs/fund_tick.log")
+    return [f"Hourly tick: {len(bad)} step{'s' if len(bad) != 1 else ''} failing ({', '.join(sorted(failed))})"], bad
+
+
+def pending_flag_lines(folder: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
+    """A RESTART, FORCE or gear target the owner set that nothing has acted on for FLAG_PENDING_MIN: the keepalive task, the testnet
+    loop or the app that should have read it is not running, or its passes are not ending ok. The gear target counts from the glide's
+    last step, since a glide takes one step an hour by design."""
+    lines, bad = [], []
+    current = pd.Timestamp(now)
+    if current.tzinfo is not None:
+        current = current.tz_convert("UTC").tz_localize(None)
+    reader = {"RESTART": "the keepalive task acts on it every 15 minutes: is APEX keepalive running?",
+              "FORCE": "the testnet copy uses it up on its next ok pass: is the copy trading?",
+              "gear_target.txt": "the app moves the gear a step after each ok pass: is the Control Center running and the copy trading?"}
+    for name, who in reader.items():
+        stamps = []
+        for f in ((name, "gear_glide.json") if name == "gear_target.txt" else (name,)):
+            try:
+                stamps.append((Path(folder) / f).stat().st_mtime)
+            except OSError:
+                if f == name:
+                    stamps = []
+                    break
+        if not stamps:
+            continue
+        minutes = (current - pd.Timestamp(max(stamps), unit="s")) / pd.Timedelta(minutes=1)
+        if minutes > FLAG_PENDING_MIN:
+            lines.append(f"Testnet flag {name}: pending {minutes / 60:.1f} h")
+            bad.append(f"{Path(folder) / name} has been pending for {minutes / 60:.1f} h; {who}")
+    return lines, bad
+
+
+def evidence_lines(folder: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
+    """The daily copy of the forward record off this PC (scripts/evidence_backup.py --push, started by keepalive, output in
+    reports/evidence/<day>.txt). A line, not an alert."""
+    try:
+        files = sorted(p for p in Path(folder).glob("*.txt") if p.is_file())
+    except OSError:
+        files = []
+    if not files:
+        return ["Evidence backup: no run on record (reports/evidence is empty), so the forward record exists only on this PC"], []
+    last = files[-1]
+    current = pd.Timestamp(now)
+    if current.tzinfo is not None:
+        current = current.tz_convert("UTC").tz_localize(None)
+    try:
+        hours = (current - pd.Timestamp(last.stat().st_mtime, unit="s")) / pd.Timedelta(hours=1)
+        body = last.read_text(encoding="utf-8", errors="replace")[-4000:]
+    except OSError:
+        return [f"Evidence backup: {last.name} could not be read"], []
+    if hours > EVIDENCE_STALE_H:
+        return [f"Evidence backup: DID NOT RUN in the last {EVIDENCE_STALE_H} h (latest {last.name}, {hours:.0f} h ago). Is APEX keepalive running?"], []
+    if "Pushed to origin" in body:
+        return [f"Evidence backup: pushed {hours:.1f} h ago ({last.name})"], []
+    if "push failed" in body:
+        return [f"Evidence backup: PUSH FAILED {hours:.1f} h ago ({last.name}); the copy is on this PC only. Read reports/evidence/{last.name}"], []
+    return [f"Evidence backup: started {hours:.1f} h ago and did not report a push ({last.name}); read reports/evidence/{last.name}"], []
+
+
+def heartbeat_lines() -> Tuple[List[str], List[str]]:
+    """Whether anything off this PC would notice it stopping. A line, not an alert: the owner may not have set one up."""
+    from .alert_config import alert_url, heartbeat_url
+    out = []
+    if not heartbeat_url():
+        out.append("Outside heartbeat: not set (heartbeat_url on the Phones page), so nothing outside this PC notices when it or its internet stops")
+    else:
+        out.append("Outside heartbeat: set; the hourly tick pings it")
+    if not alert_url():
+        out.append("Phone alerts: no topic set, so alerts reach this PC's screen only")
+    return out, []
+
+
 def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None, ledger: Path = LEDGER) -> Tuple[List[str], List[str]]:
     """(lines to print, problems)"""
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
     lines, bad = [], []
     s = _json(Path(shadow) / "summary.json")
     age = _age_h(s.get("ran"), now)
-    if age is None:
+    if age is None and s:
+        bad.append(f"{Path(shadow) / 'summary.json'} has no readable 'ran' time (malformed or half-written), so paper scoring's age cannot be checked")
+    elif age is None:
         bad.append("paper scoring has never run")
     else:
         lines.append(f"Paper scoring: last ran {age:.1f} h ago, started {s.get('start')}")
@@ -297,8 +419,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             bad.append("execution attribution is stale or has no build timestamp; check hourly execution_audit step")
     xyz = _json(Path(shadow) / "xyz_summary.json")
     if xyz:
-        xyz_age = _age_h(xyz.get("ran"), now)
-        lines.append(f"Builder market paper books: last scored {xyz_age:.1f} h ago, started {xyz.get('start')}")
+        xyz_age = _file_age(xyz, "ran", Path(shadow) / "xyz_summary.json", now, bad)
+        lines.append(f"Builder market paper books: last scored {_ago(xyz_age)}, started {xyz.get('start')}")
         for b in XYZ_BOOKS:
             v = xyz.get(b)
             if v:
@@ -320,13 +442,13 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             bad.append(f"markets out of growth mode pay ten times the fee: {','.join(xyz['growth_lost'][:12])}. The builder market books assume the lower fee")
         if xyz.get("fade_cost_error"):
             bad.append(f"weekend_fade's cost check failed: {xyz['fade_cost_error']}")
-        if xyz_age > BOOK_STALE_H:
+        if xyz_age is not None and xyz_age > BOOK_STALE_H:
             bad.append(f"builder market paper scoring is stale: {xyz_age:.0f} h old, so its forward record has a gap")
     est = _json(Path(shadow).parent / "estate_shadow" / "summary.json")
     if est:
-        ea = _age_h(est.get("ran"), now)
+        ea = _file_age(est, "ran", Path(shadow).parent / "estate_shadow" / "summary.json", now, bad)
         parts = [f"{k} {v.get('verdict', 'error')}, {v.get('closed', 0)} closed" for k, v in (est.get("rules") or {}).items()]
-        lines.append(f"Estate shadow (docs/ESTATE_LEDGER.md): last run {ea:.1f} h ago. " + "; ".join(parts))
+        lines.append(f"Estate shadow (docs/ESTATE_LEDGER.md): last run {_ago(ea)}. " + "; ".join(parts))
         for k, v in (est.get("rules") or {}).items():
             if v.get("error"):
                 bad.append(f"estate shadow rule {k} failed, so its forward record has a gap: {v['error']}")
@@ -366,15 +488,15 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         bad.extend(twap_lifecycle.health(now=now))
     out_sum = _json(SHADOW / "outcomes" / "summary.json")
     if out_sum:
-        oa = _age_h(out_sum.get("ran"), now)
+        oa = _file_age(out_sum, "ran", SHADOW / "outcomes" / "summary.json", now, bad)
         f_, q_ = out_sum.get("outcome_fair", {}), out_sum.get("question_arb", {})
-        lines.append(f"Outcome markets: last scored {oa:.1f} h ago, {out_sum.get('books')} books. outcome_fair {f_.get('verdict')}, {f_.get('settled', 0)} settled, {f_.get('open', 0)} open. Locked gaps ${q_.get('usd_a_day', 0)} a day over {q_.get('days', 0)} days. Makers {out_sum.get('maker', {}).get('maker_gain_per_usd', 'n/a')} a dollar on {out_sum.get('maker', {}).get('trades', 0)} settled trades")
+        lines.append(f"Outcome markets: last scored {_ago(oa)}, {out_sum.get('books')} books. outcome_fair {f_.get('verdict')}, {f_.get('settled', 0)} settled, {f_.get('open', 0)} open. Locked gaps ${q_.get('usd_a_day', 0)} a day over {q_.get('days', 0)} days. Makers {out_sum.get('maker', {}).get('maker_gain_per_usd', 'n/a')} a dollar on {out_sum.get('maker', {}).get('trades', 0)} settled trades")
         tf = sorted((Path("data/hl/outcomes/trades")).glob("*.jsonl"))
         if tf:
             ta = (pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timestamp(tf[-1].stat().st_mtime, unit="s")) / pd.Timedelta(hours=1)
             if ta > TRADE_STALE_H:
                 bad.append(f"the outcome market trade feed last wrote {ta:.0f} h ago, and missed trades cannot be recovered. Is the APEX outcome trades task running?")
-        if oa > BOOK_STALE_H:
+        if oa is not None and oa > BOOK_STALE_H:
             bad.append(f"outcome market recording is stale: {oa:.0f} h old, and these markets keep no history, so the gap cannot be filled")
     fw = s.get("funding_watch") or {}
     if fw:
@@ -403,9 +525,11 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 lines.append(f"Runner {mode}: has not traded yet (waiting for its inputs, or not scheduled)")
             continue
         age = _age_h(run.get("last_traded") or run.get("ran"), now)
+        if age is None:
+            bad.append(f"{d / 'last_run.json'} has no readable 'ran' time (malformed or half-written), so the {mode} runner's age cannot be checked")
         risk = _json(d / "risk.json")
-        lines.append(f"Runner {mode}: last traded {age:.1f} h ago, latest cycle {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
-        if age > RUNNER_STALE_H:
+        lines.append(f"Runner {mode}: last traded {_ago(age)}, latest cycle {run.get('status')} on {run.get('trigger', '?')}, peak equity {risk.get('peak', 0):,.2f}, hedge gap {run.get('hedge_gap')}")
+        if age is not None and age > RUNNER_STALE_H:
             bad.append(f"{mode} runner has not traded for {age:.0f} h")
         stuck = _json(d / "last_watch.json").get("no_price")
         if stuck:
@@ -437,7 +561,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             lines += fl
             bad += fb
         looked = _age_h(_json(d / "last_watch.json").get("ran") or run.get("ran"), now)
-        if looked > WATCH_STALE_H:
+        if looked is None and age is not None:                # with no age at all, the line above has already named the file
+            bad.append(f"neither {d / 'last_watch.json'} nor {d / 'last_run.json'} has a readable 'ran' time (malformed or half-written), so whether the {mode} runner's limits are being checked is unknown")
+        if looked is not None and looked > WATCH_STALE_H:
             bad.append(f"{mode} runner's limits have not been checked for {looked:.0f} h, so a loss would go unseen")
         if run.get("failed"):
             bad.append(f"{mode} runner's latest cycle had {run['failed']} failed orders")
@@ -447,6 +573,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             bad.append(f"{mode} runner is flat after a limit: {risk['tripped']}. Clear risk.json by hand once understood")
         if (d / "HALT").exists() or (d / "FLATTEN").exists():
             bad.append(f"{mode} runner has an operator HALT or FLATTEN file in place")
+        held_flags = [f for f in ("HALT", "FLATTEN") if (d / "testnet" / f).exists()]
+        if held_flags:                                        # the check above reads the runner's folder only; the copy's own flags went unreported
+            lines.append(f"  {mode} testnet copy has an operator {' and '.join(held_flags)} file in place ({d / 'testnet'}), so it sends no new orders")
         gap = run.get("hedge_gap")
         if gap is not None and abs(float(gap)) >= HEDGE_GAP_ALERT and not risk.get("tripped"):
             bad.append(f"{mode} hedge gap {float(gap):+.2%} of equity")
@@ -483,6 +612,14 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     if (Path(ledger) / "ledger.jsonl").exists():
         from .fund.ledger import health
         bad += health(ledger, now.tz_localize("UTC") if now.tzinfo is None else now)
+    for part in (lambda: step_lines(Path(shadow).parent / "health.json"), lambda: pending_flag_lines(TESTNET_FLAGS, now),
+                 lambda: evidence_lines(EVIDENCE, now), heartbeat_lines, delivery_lines):
+        try:
+            l, b = part()
+        except Exception as e:                                # a reporting line must never take the rest of the page with it
+            l, b = [f"a status line could not be built ({type(e).__name__})"], []
+        lines += l
+        bad += b
     free = shutil.disk_usage(".").free / 1e9
     lines.append(f"Disk free: {free:.0f} GB")
     if free < MIN_DISK_GB:
@@ -495,26 +632,54 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     return lines, bad
 
 
-def popup(text: str) -> None:
-    """A message on the owner's screen, with a line in logs/hl_alerts.log to show it was sent. Windows only for the message."""
+class AlertFailed(RuntimeError):
+    """No channel delivered. Its text names channels, error types and HTTP statuses only: never the topic or its address."""
+
+
+def _why(e: BaseException) -> str:
+    """An error as it may be stored: its type, and the HTTP status if it has one. A requests error's own text holds the full address."""
+    code = getattr(getattr(e, "response", None), "status_code", None)
+    return type(e).__name__ + (f" HTTP {int(code)}" if isinstance(code, int) else "")
+
+
+def popup(text: str) -> dict:
+    """A message to the owner by every channel there is: the phone topic (ntfy) and, on Windows, this PC's screen. Each is always tried:
+    the phone push used to run first and raise, so with the internet down the screen message (the only channel that works offline) was
+    never attempted and nothing was recorded (three outages, 2026-11-17/18). Raises only when nothing was delivered, so the hour tries
+    again. Returns {channel: "sent" | "failed: <error type>"}, also written to logs/hl_alerts.log."""
     ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(ALERT_LOG, "a", encoding="utf-8") as f:
         f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
-    from .alert_config import alert_url
-    url = alert_url()                                # the env var, or the topic set on the Phones page: a private ntfy topic
-    sent = False
+    out, screen_error = {}, None
+    try:
+        from .alert_config import alert_url
+        url = alert_url()                            # the env var, or the topic set on the Phones page: a private ntfy topic
+    except Exception as e:
+        url, out["phone"] = "", f"failed: {type(e).__name__}"
     if url:
-        import requests
-        requests.post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "chart_with_upwards_trend"}, timeout=15).raise_for_status()
-        sent = True
+        try:
+            import requests
+            requests.post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "chart_with_upwards_trend"}, timeout=15).raise_for_status()
+            out["phone"] = "sent"
+        except Exception as e:                       # no network, a refused topic, a rate limit: the screen is still tried
+            out["phone"] = f"failed: {_why(e)}"
     if sys.platform == "win32":
-        # From an S4U task (the hourly tasks since 2026-11-12) there may be no screen to reach. A phone push that went out
-        # is enough; with nothing delivered this raises, nothing is saved, and the next hour tries again.
+        # From an S4U task (the hourly tasks since 2026-11-12) there may be no screen to reach. A phone push that went out is enough.
         try:
             subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30, capture_output=True)
-        except (OSError, subprocess.SubprocessError):
-            if not sent:
-                raise
+            out["screen"] = "sent"
+        except (OSError, subprocess.SubprocessError) as e:
+            out["screen"], screen_error = f"failed: {type(e).__name__}", e
+    try:
+        with open(ALERT_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{pd.Timestamp.now(tz='UTC')}   delivery: {'; '.join(f'{k} {v}' for k, v in out.items()) or 'no channel on this machine'}\n")
+    except OSError:
+        pass
+    if out and "sent" not in out.values():           # with nothing delivered nothing is saved as told, and the next hour tries again
+        if screen_error is not None and "phone" not in out:
+            raise screen_error                       # the screen was the only channel: its own error, as before
+        raise AlertFailed("no alert channel delivered: " + "; ".join(f"{k} {v}" for k, v in out.items())) from None
+    return out
 
 
 class MemoryWatch:
@@ -545,19 +710,49 @@ class MemoryWatch:
 
 
 def _kind(problem: str) -> str:
+    problem = re.sub(r"0x[0-9a-fA-F]+", "#", problem)        # an object's address in an error text is not a new problem (review, 2026-11-18)
     return re.sub(r"[-+]?\d[\d.,]*%?", "#", problem)         # "stopped 12 min ago" and "stopped 72 min ago" are one problem
 
 
 def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
-    """Run the checks each hour and tell the owner once when a problem appears, and again only if it clears and comes back."""
+    """Run the checks each hour and tell the owner once when a problem appears, and again only if it clears and comes back.
+    What the last message reached is kept beside the problems (ALERT_LAST): channels and error types, never the topic."""
     bad = check(**kw)[1]
-    known = _json(Path(path)).get("problems", [])
+    saved = _json(Path(path))
+    known = saved.get("problems", [])
     fresh = [x for x in bad if _kind(x) not in known]
+    last = saved.get(ALERT_LAST)
     if fresh:
-        notify("APEX needs attention. " + " | ".join(fresh))         # if this raises, nothing is saved and the next hour tries again
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps({"problems": [_kind(x) for x in bad]}), encoding="utf-8")
+        at = pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")
+        try:
+            sent = notify("APEX needs attention. " + " | ".join(fresh))
+        except Exception as e:                       # nothing reached anyone: the problems are not saved as told, so the next hour tries again
+            channels = str(e)[len("no alert channel delivered: "):] if isinstance(e, AlertFailed) else f"failed: {_why(e)}"
+            try:
+                _save_alerts(Path(path), {**saved, "problems": known, ALERT_LAST: {"at": at, "delivered": False, "channels": channels, "problems": len(fresh)}})
+            except OSError:
+                pass
+            raise
+        last = {"at": at, "delivered": True, "channels": sent if isinstance(sent, dict) else "sent", "problems": len(fresh)}
+    _save_alerts(Path(path), {"problems": [_kind(x) for x in bad], **({ALERT_LAST: last} if last else {})})
     return bad
+
+
+def _save_alerts(path: Path, d: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(d), encoding="utf-8")
+
+
+def delivery_lines(path: Path = None) -> Tuple[List[str], List[str]]:
+    """Whether the last alert reached anyone, from what alert() recorded."""
+    last = _json(Path(path or ALERTS)).get(ALERT_LAST)
+    if not isinstance(last, dict):
+        return [], []
+    ch = last.get("channels")
+    how = "; ".join(f"{k} {v}" for k, v in ch.items()) if isinstance(ch, dict) else str(ch or "")
+    if last.get("delivered"):
+        return [f"Last alert: {str(last.get('at'))[:16]} UTC, {how or 'sent'}"], []
+    return [f"Last alert: NOT DELIVERED at {str(last.get('at'))[:16]} UTC ({how}); it is tried again each hour"], []
 
 
 def main() -> int:

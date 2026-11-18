@@ -188,14 +188,43 @@ def latency():
     return run_child("latency", "import json; from apex.app import latency_log; print(json.dumps(latency_log.record(), default=str))", LATENCY_LIMIT_S)
 
 
+def note_step(label, error=None):
+    """Keeps HEALTH's failed_steps: {step: {at, type, count}} for every step whose last run raised, removed when it next succeeds
+    (apex/hl_status.py reports them). A failed step used to be a traceback in the log and nothing else. With nothing failing and nothing
+    recorded the file is not written. The exception's type only: its text can hold an address or a path."""
+    try:
+        h = json.loads(HEALTH.read_text(encoding="utf-8")) if HEALTH.exists() else {}
+        failed = h.get("failed_steps") if isinstance(h, dict) and isinstance(h.get("failed_steps"), dict) else {}
+        if error is None:
+            if label not in failed:
+                return
+            failed.pop(label)
+        else:
+            before = failed.get(label) if isinstance(failed.get(label), dict) else {}
+            failed[label] = {"at": now_iso(), "type": type(error).__name__, "count": int(before.get("count") or 0) + 1}
+        if not isinstance(h, dict):
+            h = {}
+        h["failed_steps"] = failed
+        tmp = HEALTH.with_suffix(".steps.tmp")
+        tmp.write_text(json.dumps(h, indent=2), encoding="utf-8")
+        tmp.replace(HEALTH)
+    except Exception as e:                                             # bookkeeping: it must never stop a step or the tick
+        print("step record not written:", type(e).__name__)
+
+
 def isolated(label, fn):
     try:
         print(label, json.dumps(fn(), default=str)[:800])
     except TimedOut as e:
         print(label, "timed out:", e)
-    except Exception:
+        note_step(label, e)
+        return
+    except Exception as e:
         print(label, "failed")
         traceback.print_exc()
+        note_step(label, e)
+        return
+    note_step(label)
 
 
 if __name__ == "__main__":

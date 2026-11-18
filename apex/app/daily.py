@@ -13,6 +13,30 @@ def _m(v) -> str:
     return "–" if v is None else f"{'+' if v > 0 else '−' if v < 0 else ''}${abs(v):,.2f}"
 
 
+def _plus(v) -> str:
+    """A term added to a sum: "+ $3.00" or "− $3.00", the sign written once (not "+ −$3.00")."""
+    return "+ –" if v is None else f"{'−' if v < 0 else '+'} ${abs(v):,.2f}"
+
+
+def _stamp(iso, clock: bool = True) -> str:
+    """A UTC stamp as the desk shows it: day, month and (for a reset) the time, on this PC's clock, which is the owner's (the page
+    uses the browser's). The UTC date read a day early every morning in Bali."""
+    try:
+        from .trading import parse_ms
+        ms = parse_ms(iso)
+        if ms is None:
+            return str(iso or "")[:10]
+        lt = time.localtime(ms / 1000)
+        return f"{lt.tm_mday} {time.strftime('%b', lt)}" + (time.strftime(" %H:%M", lt) if clock else "")
+    except Exception:
+        return str(iso or "")[:10]
+
+
+def _total(w: dict):
+    """The period's P&L as the desk's headline has it: realized and open together. Realized alone only when no total could be worked out."""
+    return w.get("total_pnl") if w.get("total_pnl") is not None else w.get("net_realized")
+
+
 def text(desk: dict, notices: Optional[list] = None) -> str:
     A = desk["mainnet"] if desk.get("active") == "mainnet" else desk["live"]
     tag = "REAL MONEY" if desk.get("active") == "mainnet" else "testnet"
@@ -20,14 +44,36 @@ def text(desk: dict, notices: Optional[list] = None) -> str:
         return f"APEX daily ({tag}): the account could not be read: {A.get('error')}. Check the Control Center."
     d1, tr = (A.get("windows") or {}).get("1d") or {}, (A.get("windows") or {}).get("track") or {}
     wr = lambda w: f"{round(100 * w['win_rate'])}% of {w['closed']}" if w.get("win_rate") is not None else f"0 of {w.get('closed', 0)}"
+    part = lambda w: f"P&L {_m(_total(w))}" + (f" (realized {_m(w.get('net_realized'))})" if w.get("total_pnl") is not None else " realized")
     risk = desk.get("risk") or {}
     books = sorted((desk.get("paper") or {}).get("books") or [], key=lambda b: -(((b.get("stats") or {}).get("realized") or 0) + (b.get("upnl") or 0)))
     best = books[0] if books else None
-    lines = [f"APEX daily · {tag} · equity ${A.get('equity') or 0:,.2f}",
-             f"Last 24 h: net {_m(d1.get('net_realized'))}, {wr(d1)} won",
-             f"Since {str(A.get('track_since') or '')[:10]}: net {_m(tr.get('net_realized'))}, {wr(tr)} won, funding {_m(tr.get('funding'))}",
-             f"Open: {len(A.get('open') or [])} positions, P&L {_m(A.get('upnl'))}" + (f", leverage {risk['leverage']:.2f}x" if risk.get("leverage") is not None else "")
-             + (f", drawdown {100 * risk['drawdown']:.1f}% of the {100 * risk['max_dd']:.0f}% stop" if risk.get("drawdown") is not None and risk.get("max_dd") else "")]
+    reset = bool(A.get("reset"))
+    since = f"Since the reset, {_stamp(A.get('track_since'))}" if reset else f"Since {_stamp(A.get('track_since'), clock=False)}"
+    eq = A.get("equity")
+    lines = [f"APEX daily · {tag} · equity " + (f"${eq:,.2f}" if isinstance(eq, (int, float)) and eq else "– (the balance could not be read)")]
+    if not d1.get("from_reset"):                         # the 24 hours began after the count did: a period of its own
+        lines.append(f"Last 24 h: {part(d1)}, {wr(d1)} won")
+    F = desk.get("full") or {}
+    full = desk.get("active") != "mainnet" and bool(F.get("ok"))             # the desk's default view is the full stack: so is this summary's
+    dd = (f", drawdown {100 * risk['drawdown']:.1f}% of the {100 * risk['max_dd']:.0f}% stop" if risk.get("drawdown") is not None and risk.get("max_dd") else "")
+    if full:
+        X = F.get("exposure") or {}
+        open_line = (f"Open: {len(F.get('open') or [])} positions ({X.get('account_positions', 0)} on the account, {F.get('legs', 0)} carried in simulation), "
+                     f"P&L {_m(F.get('upnl'))}" + (f", leverage {X['leverage']:.2f}x full stack" if X.get("leverage") is not None else "") + dd)
+    else:
+        open_line = (f"Open: {len(A.get('open') or [])} positions, P&L {_m(A.get('upnl'))}"
+                     + (f", leverage {risk['leverage']:.2f}x" if risk.get("leverage") is not None else "") + dd)
+    lines += [f"{since}{' (under 24 h ago)' if d1.get('from_reset') else ''}: {part(tr)}, {wr(tr)} won, funding {_m(tr.get('funding'))}", open_line]
+    if full and F.get("total") is not None:                                    # the desk's default headline: the account plus the carried legs
+        lines.insert(len(lines) - 1, f"Full stack {since[0].lower() + since[1:]}: P&L {_m(F['total'])} = account {_m(F.get('account'))} real fills "
+                     f"{_plus(F.get('carried'))} carried legs, simulated at mainnet prices" + (" (approximate)" if F.get("approximate") else ""))
+    elif desk.get("active") != "mainnet" and F and not F.get("ok") and F.get("error"):
+        lines.insert(len(lines) - 1, f"Full stack: not available ({F['error']})")
+    if A.get("total_error"):
+        lines.append("! P&L since the reset: " + A["total_error"])
+    if A.get("reset_warning"):
+        lines.append("! " + A["reset_warning"])
     if best:
         s = best.get("stats") or {}
         lines.append(f"Best paper book: {best['book']} {_m((s.get('realized') or 0) + (best.get('upnl') or 0))}")

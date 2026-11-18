@@ -25,9 +25,14 @@ APP = STATE / "app"
 TESTNET_SUB = "testnet"
 RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
 TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
-LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record")
+LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "quiet_alert", "fullrate", "twin_exec", "mainnet")
 LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit watch", "hl_outcomes_trades": "Outcome trade feed",
-              "hl_outcomes_record": "Outcome book recorder"}
+              "hl_outcomes_record": "Outcome book recorder", "quiet_alert": "Mainnet quiet watch", "fullrate": "Full-rate quote recorder",
+              "twin_exec": "Twin executor (paper)", "mainnet": "Mainnet loop"}
+# Loops nothing starts unasked. Where the file that asks for one is absent it is "not started: opt-in", not "stopped".
+LOOP_OPT_IN = {"fullrate": ("fullrate", "RUN"), "twin_exec": ("twin_exec", "RUN"), "mainnet": None}     # mainnet: the owner starts it by hand, never keepalive
+LOOP_LOCK_ELSEWHERE = {"twin_exec": ("twin_exec", "loop.lock")}      # as apex.singleton.ELSEWHERE
+LOOP_HEARTBEAT = {"twin_exec": (("twin_exec", "status.json"), 300.0)}   # a loop that writes no PID file: its own status file, and how old it may be
 TASKS = ("APEX fund", "APEX crypto paper book", "APEX keepalive", "APEX recorder", "APEX outcomes", "APEX outcome trades")
 TAPE_KINDS = ("bbo", "book", "ctx", "trades")
 BOOKS = {"fund": STATE / "fund", "crypto_book": STATE / "crypto_book"}
@@ -149,6 +154,48 @@ def fnum(v, d: Optional[float] = None) -> Optional[float]:
         return d
 
 
+# ------------------------------------------------------------------------------------------------ this process, and what failed in it
+PROCESS: Dict[str, Any] = {"started": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "warm_last_ok": None, "last_error": None}
+SERVER_LOG_MAX = 1_000_000
+_ERRORS_SEEN: set = set()
+_ERRORS_LOCK = threading.Lock()
+
+
+def note_error(where: str, e: BaseException) -> bool:
+    """A failure in the app's own background work (the warm thread, a cache refresh, a reader). These were swallowed without a trace, so a
+    page that stopped refreshing looked the same as one with nothing new. Each distinct error is written once to state/app/server.log
+    (kept under SERVER_LOG_MAX with one older file); every one updates PROCESS['last_error'], which /api/ping shows as its type.
+    True when a line was written. Never raises."""
+    try:
+        kind = type(e).__name__
+        PROCESS["last_error"] = {"type": kind, "where": where, "at": iso_now()}
+        msg = redact(str(e))[:300].replace("\n", " ")
+        key = (where, kind, re.sub(r"\d+", "#", msg)[:160])
+        with _ERRORS_LOCK:
+            if key in _ERRORS_SEEN:
+                return False
+            if len(_ERRORS_SEEN) >= 2000:                          # a process that has met 2000 different errors starts again rather than grow
+                _ERRORS_SEEN.clear()
+            _ERRORS_SEEN.add(key)
+            log = APP / "server.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if log.stat().st_size > SERVER_LOG_MAX:
+                    os.replace(log, log.with_name("server.log.1"))
+            except OSError:                                        # no log yet, or held open by this process's own stdout (pythonw on Windows)
+                pass
+            try:
+                if log.stat().st_size > 4 * SERVER_LOG_MAX:        # could not be rotated: stop adding to it
+                    return False
+            except OSError:
+                pass
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"{iso_now()}Z {where}: {kind}: {msg} (logged once per distinct error)\n")
+        return True
+    except Exception:
+        return False
+
+
 class Cache:
     """Values recomputed when their time-to-live passes or a watched file changes."""
 
@@ -177,8 +224,8 @@ class Cache:
                             v = fn()
                             with self._lock:
                                 self._d[key] = (now_utc(), v, sig)
-                        except Exception:
-                            pass
+                        except Exception as e:               # the stale value stands; the failure is on record, once
+                            note_error(f"cache:{key}", e)
                         finally:
                             with self._lock:
                                 self._busy.discard(key)
@@ -188,6 +235,11 @@ class Cache:
         with self._lock:
             self._d[key] = (now_utc(), val, sig)
         return val
+
+    def clear(self) -> None:
+        """Forget every value: the next request of each builds it fresh (after the owner's reset, so no page shows the old count)."""
+        with self._lock:
+            self._d.clear()
 
 
 CACHE = Cache()
@@ -471,6 +523,31 @@ def testnet_address() -> Optional[str]:
     return None
 
 
+def glide_wait() -> Optional[str]:
+    """Why the gear glide may not take its next step yet, or None when it may: the testnet copy must have completed an ok pass at the
+    current gear since the glide's last step. The glide used to step every hour whatever the copy did, so through an outage the gear
+    walked to its target untraded and the first good pass took the whole jump at once (2026-11-17/18), which is what a glide is for avoiding.
+    Reads files only. With no step on record there is nothing to wait for."""
+    last = parse_ts(jload(TESTNET / "gear_glide.json").get("at"))
+    if last is None:
+        return None
+    if (TESTNET / "FORCE").exists():
+        return "the pass that trades the last step has not run ok yet (FORCE is still pending)"
+    runner = _first_line(TESTNET / "runner.txt")
+    if runner not in TESTNET_RUNNERS:
+        return "state/testnet/runner.txt names no testnet runner, so no pass can have traded the last step"
+    st = jload(EXEC / runner / TESTNET_SUB / "testnet_status.json")
+    ok = parse_ts(st.get("last_ok") or (st.get("ran") if st.get("status") == "ok" else None))     # a loop on code from before last_ok (review, 2026-11-18)
+    if ok is None or ok < last:
+        return f"the testnet copy has not completed an ok pass since the last step (latest pass: {st.get('status') or 'none on record'})"
+    if st.get("status") != "ok":
+        return f"the testnet copy's latest pass was {st.get('status')}, not ok"
+    cur, at = fnum(_first_line(TESTNET / "gear.txt"), 1.0), fnum(st.get("gear"))
+    if at is None or abs(at - cur) > 1e-9:
+        return f"the testnet copy's last ok pass ran at gear {at}, not the current {cur:g}"
+    return None
+
+
 def testnet() -> dict:
     runner = _first_line(TESTNET / "runner.txt")
     gear_raw = _first_line(TESTNET / "gear.txt")
@@ -479,6 +556,7 @@ def testnet() -> dict:
         "runner": runner, "runner_valid": runner in TESTNET_RUNNERS, "runners": list(TESTNET_RUNNERS),
         "gear": gear if gear and 1 <= gear <= 5 else 1.0, "gear_raw": gear_raw, "gear_max": 5.0,
         "gear_target": fnum(_first_line(TESTNET / "gear_target.txt")),
+        "gear_wait": glide_wait() if (TESTNET / "gear_target.txt").exists() else None,
         "flags": {"RESTART": (TESTNET / "RESTART").exists(), "FORCE": (TESTNET / "FORCE").exists(), "LEVERAGE_AUTO": (TESTNET / "LEVERAGE_AUTO").exists()},
         "configured": (TESTNET / "run.ps1").exists(),                    # only whether it exists: it is never read here
         "address": testnet_address(),
@@ -1190,23 +1268,55 @@ def _proc_info(pid: int) -> Optional[dict]:
         return None
 
 
+def _loop_state(name: str) -> Tuple[Optional[bool], Optional[int], Optional[dict], str]:
+    """(running, pid, process, note) for one loop, WITHOUT touching its lock. The app used to find out by taking the lock and dropping
+    it, every 15 seconds for every loop: a loop starting in that instant found its lock taken and exited as "another copy is running".
+    Instead: the PID file the loop writes beside its lock, and whether that process is alive, is Python, and is not younger than the file
+    (a PID reused after a restart would be). Where that cannot be told the answer is None (unknown), never a guess."""
+    pid_t = _first_line(STATE / "locks" / f"{name}.pid")
+    pid = int(pid_t) if pid_t and pid_t.isdigit() else None
+    opt = LOOP_OPT_IN.get(name, ())
+    asked = True if opt == () else (STATE.joinpath(*opt).exists() if opt else False)
+    info = None
+    if pid is not None:
+        try:
+            import psutil
+        except ImportError:
+            return None, pid, None, "unknown: psutil is not installed, so the PID cannot be checked"
+        info = _proc_info(pid)
+        written = mtime(STATE / "locks" / f"{name}.pid")
+        if info and info.get("alive") and "python" in str(info.get("name") or "").lower() and (written is None or info["started"] <= written + 5):
+            return True, pid, info, ""
+        info = None                                                 # not this loop's process: show nothing of it
+    hb = LOOP_HEARTBEAT.get(name)
+    if hb:
+        a = age_s(STATE.joinpath(*hb[0]))
+        if a is not None and a < hb[1]:
+            return True, pid, None, f"its status file was written {a:.0f} s ago"
+    if pid is not None:                                             # it was started and its process is gone: stopped, not "opt-in" (a dead armed loop)
+        return False, pid, None, "stopped: its last process is gone"
+    if not asked:
+        return None, pid, None, "not started: opt-in" + ("" if opt else " (the owner starts it by hand; keepalive never does)")
+    if name == "fullrate" and (STATE / "fullrate" / "STOP").exists():
+        return False, pid, None, "stopped: state/fullrate/STOP is in place"
+    if hb:
+        return None, pid, None, "unknown: this loop writes no PID file and its status file is not fresh"
+    lock = STATE.joinpath(*LOOP_LOCK_ELSEWHERE[name]) if name in LOOP_LOCK_ELSEWHERE else STATE / "locks" / f"{name}.lock"
+    if pid is None:
+        return (None, None, None, "unknown: a lock file but no PID file") if lock.exists() else (False, None, None, "never started on this PC")
+    return False, pid, None, "stopped: the process its PID file names is gone"
+
+
 def loops() -> List[dict]:
     out = []
-    try:
-        from apex import singleton
-    except Exception:
-        singleton = None
     for n in LOOPS:
-        held = None
-        if singleton is not None:
-            try:
-                held = singleton.held(n, ROOT)
-            except Exception:
-                held = None
-        pid_t = _first_line(STATE / "locks" / f"{n}.pid")
-        pid = int(pid_t) if pid_t and pid_t.isdigit() else None
-        info = _proc_info(pid) if pid else None
-        out.append({"name": n, "label": LOOP_LABEL.get(n, n), "running": held, "pid": pid, "proc": info})
+        try:
+            running, pid, info, note = _loop_state(n)
+        except Exception as e:
+            note_error(f"loops:{n}", e)
+            running, pid, info, note = None, None, None, f"unknown: {type(e).__name__}"
+        label = LOOP_LABEL.get(n, n)
+        out.append({"name": n, "label": f"{label} ({note})" if note.startswith("not started") else label, "running": running, "pid": pid, "proc": info, "note": note})
     return out
 
 

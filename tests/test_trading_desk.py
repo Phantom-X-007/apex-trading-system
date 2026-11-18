@@ -70,6 +70,8 @@ def info_for(fills, funding=(), state=None, mode="default"):
             return {"HYPE": "45"}
         if k == "userAbstraction":
             return mode
+        if k == "userNonFundingLedgerUpdates":                   # no money moved: a read that answers, not one that fails
+            return []
         raise AssertionError(k)
     return info
 
@@ -229,7 +231,7 @@ def test_testnet_markets_says_where_each_leg_trades_and_what_the_testnets_prices
     monkeypatch.setattr(D, "TESTNET", tn)
     monkeypatch.setattr(D, "EXEC", tmp_path / "exec")
     monkeypatch.setattr(D, "runner_dir", lambda name: tmp_path / "exec" / name)
-    monkeypatch.setattr(D.CACHE, "get", lambda key, ttl, build: build())
+    monkeypatch.setattr(D.CACHE, "get", lambda key, ttl, build, watch=None: build())
     monkeypatch.setattr(T, "live_account", lambda *a, **k: {"ok": True, "open": [
         {"coin": "MORPHO", "side": "short", "qty": 1000.0, "value": 1700.0, "mark": 1.70, "upnl": 60.0, "lev": 5},
         {"coin": "ETH", "side": "long", "qty": 10.0, "value": 20000.0, "mark": 2000.0, "upnl": 5.0, "lev": 20}]})

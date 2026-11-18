@@ -31,6 +31,7 @@ through submit, as it always has. Each pass's status records where its time went
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -1200,7 +1201,19 @@ def amend_journal(path: Path, rec: dict, key: str, value) -> bool:
 
 
 def _status(state: Path, d: dict) -> dict:
-    hx._save(Path(state) / STATUS, d)
+    """last_ok: when a pass last ended ok, carried over by every pass that did not. Each fallback pass rewrites `ran`, so without it a
+    copy that was alive but sent nothing for 12 hours (no network, 2026-11-17/18) looked as fresh as one that traded; hl_status reads it."""
+    path = Path(state) / STATUS
+    if d.get("status") == "ok":
+        d = {**d, "last_ok": d.get("ran")}
+    elif "last_ok" not in d:
+        try:
+            before = hx._load(path).get("last_ok")
+        except Exception:                                          # a record only: an unreadable old file must not stop this one being written
+            before = None
+        if before:
+            d = {**d, "last_ok": before}
+    hx._save(path, d)
     return d
 
 
@@ -1240,6 +1253,7 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     if not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists() and any(int(n) < PARTIAL_TRIES for n in tries.values()):
         kw = {**kw, "force": True}                                 # the last pass left a leg part-filled: take the next slice this hour
     t1 = time.monotonic()
+    CYCLE["entered"] = True                                      # from here on orders may go out: a FORCE has been used (one_pass)
     rec = run_fn(**{**kw, "state": state}, now=now, limits_only=limits_only, built=(venue, spot))
     st = {"ran": now.isoformat(), "status": "ok", "cycle": rec.get("status"), "spot": "testnet" if isinstance(spot, RecordedSpot) else "paper shadow", "gear": venue.gear,
           "timing": {"open_s": round(t1 - t0, 1), "run_s": round(time.monotonic() - t1, 1), "orders": len(rec.get("orders") or [])}}     # where a pass's time goes
@@ -1285,6 +1299,14 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
     return {**rec, "testnet": st}
 
 
+def _force_stamp() -> Optional[int]:
+    """The FORCE flag's modification time, or None when there is none."""
+    try:
+        return FORCE_FILE.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def one_pass(env: Mapping[str, str] = os.environ, post: Callable = requests.post, reuse_exchange: bool = False) -> dict:
     """The testnet copy of the runner APEX_STACK_TESTNET names, for this hour: its schedule, its fade and its limits, as in hourly().
     post: how the venue's public reads are sent. The loop passes http_keepalive.post (one kept-alive connection: 126 ms a read from this
@@ -1296,12 +1318,23 @@ def one_pass(env: Mapping[str, str] = os.environ, post: Callable = requests.post
         return {"status": "off", "reason": f"{ENV} names no runner; one of {', '.join(RUNNERS)}"}
     with se.state_lock():                                          # shared with the paper tick and the fast watch
         kw = {"state": se.STATE, **se.runner_args(name)}
-        if FORCE_FILE.exists():                                    # the owner's one-off: trade this pass to the targets, then the flag is gone
-            FORCE_FILE.unlink()
+        forced = _force_stamp()                                    # the owner's one-off: trade this pass to the targets, then the flag is gone
+        if forced is not None:
             kw["force"] = True
-        return run_testnet(name, kw, se.run, env=env, post=post, reuse_exchange=reuse_exchange)
+        CYCLE["entered"] = False
+        try:
+            return run_testnet(name, kw, se.run, env=env, post=post, reuse_exchange=reuse_exchange)
+        finally:
+            # Used up once the cycle was entered, whatever happened after: it used to be deleted before the pass, so a pass that fell back
+            # to paper (no network, 2026-11-17/18) used it up without trading; and a cycle that raised after orders went out must not force
+            # every following hour (review, 2026-11-18). A pass that never reached the cycle keeps it. Not removed if it was written again
+            # during the pass: that request has not been traded yet.
+            if forced is not None and CYCLE["entered"] and _force_stamp() == forced:
+                with contextlib.suppress(OSError):
+                    FORCE_FILE.unlink(missing_ok=True)
 
 
+CYCLE = {"entered": False}  # set by run_testnet as the cycle starts; read by one_pass for FORCE
 LOOP_MINUTE = 20             # after fund_tick's paper pass has begun, so the hour's targets are fresh
 
 

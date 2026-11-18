@@ -23,6 +23,9 @@ function Running($what, $lockName = $null) {
         $ErrorActionPreference = "Continue"                 # PowerShell 5.1 turns any stderr line into a stop
         try { & $python -m apex.singleton held $lockName 2>$null | Out-Null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
         if ($code -eq 0) { return $true }
+        # 2 (2026-11-18): apex.singleton could not tell (an error, not "free"). Before, any error also exited 1 and read as "free", so a live
+        # loop could be started twice. Unknown is not free: nothing is launched for this loop this run, and the other loops still are.
+        if ($code -eq 2) { Note "cannot tell whether $lockName is running (apex.singleton exit 2); not starting it this run"; return $true }
         if ($code -ne 1) { throw "Cannot read the $lockName lock (exit $code); refusing a duplicate launch" }
     }
     $found =Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" |

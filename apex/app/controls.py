@@ -146,6 +146,13 @@ def a_testnet_gear_glide(p: dict) -> dict:
     if not math.isfinite(g) or not 1.0 <= g <= 5.0:
         raise Refusal("the gear target must be between 1 and 5")
     _atomic_write(D.TESTNET / GEAR_TARGET, f"{g:g}\n")
+    wait = D.glide_wait()
+    try:
+        at_target = abs(float(D._first_line(D.TESTNET / "gear.txt") or 1.0) - g) < 1e-9
+    except (TypeError, ValueError):
+        at_target = False
+    if wait and not at_target:                                    # an earlier step is still untraded: this glide's first step follows that pass
+        return {"file": "state/testnet/gear.txt", "note": f"moving to {g:g}x, one step after each ok pass; the first step waits: {wait}"}
     step = _glide_step(dt.datetime.now(dt.timezone.utc), g)
     if step is None:
         (D.TESTNET / GEAR_TARGET).unlink(missing_ok=True)
@@ -155,7 +162,9 @@ def a_testnet_gear_glide(p: dict) -> dict:
 
 def gear_glide_tick(now: Optional[dt.datetime] = None) -> Optional[dict]:
     """Called by the app every few seconds: takes the next step toward the target between :30 and :50, once the hour's pass is done and
-    well before the next, and not within GLIDE_EVERY_MIN of the last step. Clears the target on arrival."""
+    well before the next, not within GLIDE_EVERY_MIN of the last step, and only once the testnet copy has completed an ok pass at the
+    current gear since that step (D.glide_wait): a pass that fell back to paper traded nothing, so the gear stays where it is until one
+    does. Clears the target on arrival."""
     tp = D.TESTNET / GEAR_TARGET
     if not tp.exists():
         return None
@@ -181,6 +190,8 @@ def gear_glide_tick(now: Optional[dt.datetime] = None) -> Optional[dict]:
                 return None
         except ValueError:
             pass
+    if D.glide_wait():                                            # the last step has not been traded: no second step on top of it
+        return None
     step = _glide_step(now, target)
     if step and abs(step["to"] - target) < 1e-9:
         tp.unlink(missing_ok=True)
@@ -201,6 +212,22 @@ def a_testnet_leverage_auto(p: dict) -> dict:
 
 def a_testnet_restart(p: dict) -> dict:
     return _flag(D.TESTNET / "RESTART", True, "restart requested from the Control Center")
+
+
+def a_testnet_reset(p: dict) -> dict:
+    """The owner's reset of the testnet account's performance count (2026-11-18: resets had been hand edits of desk.json). Reads the
+    account now and writes state/app/desk.json in one atomic replace: the count, win rate, every period and the full-stack view start
+    from this instant at the balance and marks read now; the previous reset is kept in previous_resets. It closes nothing and changes
+    no trading state (risk.json, the strategies' records, the loops). Refused when the balance cannot be read."""
+    from . import trading as T
+    try:
+        rec = T.reset_record()
+    except ValueError as e:
+        raise Refusal(str(e))
+    _atomic_write(D.APP / "desk.json", json.dumps(rec, indent=1, default=str))
+    D.CACHE.clear()                                       # every page shows the new count at once
+    return {"since": rec.get("testnet_since"), "baseline_equity": rec.get("testnet_baseline_equity"),
+            "positions_at_marks": len(rec.get("testnet_baseline_positions") or {}), "simulated_legs": rec.get("testnet_baseline_shadow_note")}
 
 
 def a_testnet_cancel_flag(p: dict) -> dict:
@@ -626,6 +653,7 @@ ACTIONS: Dict[str, dict] = {
     "testnet.force": {"fn": a_testnet_force, "level": lambda p: CAUTION, "confirm": None},
     "testnet.leverage_auto": {"fn": a_testnet_leverage_auto, "level": _flag_level, "confirm": None},
     "testnet.restart": {"fn": a_testnet_restart, "level": lambda p: CAUTION, "confirm": None},
+    "testnet.reset": {"fn": a_testnet_reset, "level": lambda p: DANGER, "confirm": lambda p: "RESET TESTNET"},
     "testnet.cancel_flag": {"fn": a_testnet_cancel_flag, "level": lambda p: SAFE, "confirm": None},
     "testnet.runner": {"fn": a_testnet_runner, "level": lambda p: DANGER, "confirm": lambda p: f"SWITCH {p.get('value')}"},
     "testnet.clear_refused": {"fn": a_testnet_clear_refused, "level": lambda p: DANGER, "confirm": lambda p: f"CLEAR {p.get('target')}"},
@@ -652,6 +680,10 @@ def catalog() -> dict:
 
 
 def execute(action: str, params: dict, client: str = "") -> dict:
+    if params is not None and not isinstance(params, dict):       # a list or a string here raised AttributeError and dropped the connection, unaudited
+        res = {"ok": False, "error": "params must be an object"}
+        audit({"action": str(action)[:80], "params": f"refused: {type(params).__name__}", "client": client, **res})
+        return res
     spec = ACTIONS.get(action)
     safe_params = {k: v for k, v in (params or {}).items() if k != "confirm"}
     if spec is None:
@@ -669,7 +701,10 @@ def execute(action: str, params: dict, client: str = "") -> dict:
         res = {"ok": True, "result": result, "level": level}
     except Refusal as e:
         res = {"ok": False, "error": str(e), "level": level}
-    except OSError as e:
-        res = {"ok": False, "error": f"{type(e).__name__}: {e}", "level": level}
-    audit({"action": action, "params": safe_params, "client": client, **res})
+    except OSError as e:                                   # a failed request's text carries its URL, and an alert's URL is the private topic
+        res = {"ok": False, "error": type(e).__name__ + (f" (HTTP {e.response.status_code})" if getattr(getattr(e, "response", None), "status_code", None) else ""), "level": level}
+    kept = dict(res)
+    if isinstance(kept.get("result"), dict) and "topic" in kept["result"]:
+        kept["result"] = {**kept["result"], "topic": "(kept out of the audit)"}        # the owner sees it; the audit file never holds it (review, 2026-11-18)
+    audit({"action": action, "params": safe_params, "client": client, **kept})
     return res

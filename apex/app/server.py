@@ -38,6 +38,46 @@ TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
 VERSION = "1.0.0"
+OWNER_ONLY = ("/api/log", "/api/audit", "/api/account/raw")     # raw logs, the control audit trail and the exchange's raw answer: not for view-only links
+
+
+def app_build() -> int:
+    """The newest modification time of the app's own code (apex/app/*.py and static/app.js). Taken once when the process starts
+    (APP_BUILD); a later, larger value means the files on disk are newer than the code this process is running."""
+    here = Path(__file__).resolve().parent
+    newest = 0.0
+    for f in list(here.glob("*.py")) + [here / "static" / "app.js"]:
+        try:
+            newest = max(newest, f.stat().st_mtime)
+        except OSError:
+            continue
+    return int(newest)
+
+
+APP_BUILD = app_build()
+
+
+def ping() -> dict:
+    """Open to anyone who can reach the port, so it carries no detail: the last error is its type only."""
+    err = D.PROCESS.get("last_error") or {}
+    return {"app": "apex-control-center", "version": VERSION, "now": D.iso_now(), "started": D.PROCESS.get("started"), "app_build": APP_BUILD,
+            "code_changed_since_start": app_build() > APP_BUILD, "warm_last_ok": D.PROCESS.get("warm_last_ok"), "last_error": err.get("type")}
+
+
+def warm_once() -> bool:
+    """One round of what the warm thread keeps built. Every failure is logged once per distinct error (D.note_error) instead of being
+    swallowed; warm_last_ok moves only when the whole round worked."""
+    ok = True
+    for name, fn in (("desk", lambda: T.desk()), ("overview", lambda: D.overview()), ("strategies", lambda: D.strategies()), ("portfolio", lambda: PF.page()),
+                     ("gear_glide", lambda: C.gear_glide_tick())):       # last: the testnet gear, one step toward its target after each ok pass
+        try:
+            fn()
+        except Exception as e:
+            ok = False
+            D.note_error(f"warm:{name}", e)
+    if ok:
+        D.PROCESS["warm_last_ok"] = D.iso_now()
+    return ok
 
 
 def token() -> str:
@@ -83,7 +123,7 @@ def _clean(o):
 def routes():
     q1 = lambda q, k, d="": (q.get(k) or [d])[0]
     return {
-        "/api/ping": lambda q: {"app": "apex-control-center", "version": VERSION, "now": D.iso_now()},
+        "/api/ping": lambda q: ping(),
         "/api/overview": lambda q: _overview(),
         "/api/health": lambda q: {**D.HEALTH.get(), "blocks": D.health_blocks(D.HEALTH.get().get("lines") or [])},
         "/api/runners": lambda q: {"runners": D.runners_overview()},
@@ -121,13 +161,20 @@ def _overview() -> dict:
     """The overview, with the testnet account's figures as the exchange gives them. The runner's own day figure is equity against the
     day's opening balance, so money paid in reads as profit (2026-11-17: a top-up showed as +$201,835 'today')."""
     o = D.overview()
+    if not isinstance(o.get("testnet"), dict):
+        return o
     try:
         a = T.live_account()
-        if a.get("ok") and isinstance(o.get("testnet"), dict):
-            o = {**o, "testnet": {**o["testnet"], "equity": a.get("equity"), "day_pnl": ((a.get("windows") or {}).get("1d") or {}).get("total_pnl")}}
-    except Exception:
-        pass
-    return o
+        if a.get("ok"):
+            return {**o, "testnet": {**o["testnet"], "equity": a.get("equity"), "day_pnl": ((a.get("windows") or {}).get("1d") or {}).get("total_pnl"),
+                                     "equity_source": "exchange"}}
+        why = D.redact(str(a.get("error") or "the exchange read did not succeed"))[:200]
+    except Exception as e:
+        D.note_error("overview:live_account", e)
+        why = type(e).__name__
+    # The exchange could not be read: what is shown is the runner's own last figure, and the page is told so instead of being left to
+    # take it for the live one (through the outage of 2026-11-17/18 the equity simply stopped moving).
+    return {**o, "testnet": {**o["testnet"], "equity_source": "runner", "equity_error": why}}
 
 
 class App(ThreadingHTTPServer):
@@ -204,6 +251,16 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        try:
+            return self._get()
+        except Exception as e:                                # a missing static file, an export that failed: an answer, not a dropped connection
+            D.note_error(f"GET {urllib.parse.urlparse(self.path).path[:80]}", e)
+            try:
+                return self._send(500, b"server error", "text/plain")
+            except Exception:                                 # the client has gone, or the answer was already part sent
+                return None
+
+    def _get(self):
         if not self._host_ok():
             return self._send(421, b"wrong host", "text/plain")
         url = urllib.parse.urlparse(self.path)
@@ -245,6 +302,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/export/") and url.path.endswith(".csv"):      # accounting export: every fill, funding payment or closed position
             if not authed:
                 return self._send(401, b"unauthorized", "text/plain")
+            if role != "owner":                              # every fill and payment of the account: the owner's only
+                return self._send(403, b"view-only link", "text/plain")
             kind = url.path[len("/export/"):-4].split("-")[0]
             if kind not in ("fills", "funding", "closed"):
                 return self._send(404, b"not found", "text/plain")
@@ -273,6 +332,8 @@ class Handler(BaseHTTPRequestHandler):
                 if hrole != "owner":
                     return self._json(403, {"error": "view-only link"})
                 return self._json(200, R.page(self.server.token))
+            if url.path in OWNER_ONLY and hrole != "owner":
+                return self._json(403, {"error": "view-only link"})
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})
@@ -281,12 +342,26 @@ class Handler(BaseHTTPRequestHandler):
             except KeyError as e:
                 return self._json(404, {"error": str(e).strip("'\"")})
             except Exception as e:
+                D.note_error(f"GET {url.path}", e)
+                if hrole != "owner":                         # a view-only link learns that it failed, not where in the code or why
+                    return self._json(500, {"error": f"server error ({type(e).__name__})"})
                 tb = traceback.format_exc(limit=4)
-                return self._json(500, {"error": f"{type(e).__name__}: {e}", "trace": D.redact(tb)})
+                return self._json(500, {"error": D.redact(f"{type(e).__name__}: {e}"), "trace": D.redact(tb)})
         return self._send(404, b"not found", "text/plain")
 
     # ------------------------------------------------------------------ POST
     def do_POST(self):
+        try:
+            return self._post()
+        except Exception as e:                                # a control that raised something unforeseen: an answer and a line, not a dropped connection
+            D.note_error(f"POST {urllib.parse.urlparse(self.path).path[:80]}", e)
+            try:
+                C.audit({"action": "server.error", "path": self.path[:200], "ok": False, "error": type(e).__name__, "client": self._who()})
+                return self._json(500, {"ok": False, "error": f"server error ({type(e).__name__})"})
+            except Exception:
+                return None
+
+    def _post(self):
         try:                                                 # read the body first: answering before it is read makes Windows abort the connection
             n = min(max(int(self.headers.get("Content-Length", "0")), 0), 65536)
         except ValueError:
@@ -314,7 +389,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return self._json(400, {"ok": False, "error": "bad json"})
         if url.path == "/api/control":
-            res = C.execute(str(body.get("action", "")), body.get("params") or {}, client=self._who())
+            params = body.get("params")                      # anything but an object is refused there with 400 and an audit line
+            res = C.execute(str(body.get("action", "")), {} if params is None else params, client=self._who())
             return self._json(200 if res.get("ok") else 400, res)
         if url.path == "/api/shutdown":
             C.audit({"action": "app.shutdown", "ok": True, "client": self._who()})
@@ -391,15 +467,10 @@ def main(argv=None) -> int:
         def warm():                                      # keep the busiest pages built, so a phone never waits on the exchange
             import time as _t
             while True:
-                for fn in (T.desk, D.overview, D.strategies, PF.page):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
                 try:
-                    C.gear_glide_tick()                  # the testnet gear, one step an hour toward its target
-                except Exception:
-                    pass
+                    warm_once()
+                except BaseException as e:               # nothing may end this thread: the gear glide and every warm page ride on it
+                    D.note_error("warm", e)
                 _t.sleep(15)
         threading.Thread(target=warm, daemon=True, name="warm").start()
     C.audit({"action": "app.start", "ok": True, "port": a.port, "pid": os.getpid()})

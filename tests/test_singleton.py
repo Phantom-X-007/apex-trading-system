@@ -161,3 +161,31 @@ def test_the_daily_report_counts_corrected_hardware_errors():
     seen = "2026-11-12T03:00:00.1234567Z\n2026-11-09T17:47:13.0000000Z\n\n"
     assert d.machine_errors(end, run=lambda: seen) == "Corrected hardware errors (WHEA): 1 in the last 24h, 2 in 7 days; alert: new errors today"
     assert d.machine_errors(end, run=lambda: "") == "Corrected hardware errors (WHEA): 0 in the last 24h, 0 in 7 days"
+
+
+def test_the_probe_answers_held_free_or_unknown_and_an_error_is_never_free(tmp_path, monkeypatch, capsys):
+    """Python exits 1 on an uncaught error, which the keepalive script read as "the lock is free" and started a second copy (audit 2026-11-18)."""
+    monkeypatch.setattr(singleton, "ROOT", tmp_path)
+    assert singleton.main(["held", "fast_watch"]) == 1 and capsys.readouterr().out.strip() == "free"
+    h = singleton.hold("fast_watch")
+    assert singleton.main(["held", "fast_watch"]) == 0 and capsys.readouterr().out.strip() == "held"
+    h.release()
+
+    def broken(name, root=None):
+        raise PermissionError("the lock folder cannot be opened")
+    monkeypatch.setattr(singleton, "held", broken)
+    assert singleton.main(["held", "fast_watch"]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "PermissionError" in out.err
+
+
+def test_the_probe_run_as_a_program_exits_2_when_the_lock_cannot_be_read(tmp_path):
+    """The real command line the keepalive script runs, with a state folder it cannot use: a file where state/locks should be."""
+    code = ("import sys, runpy; from pathlib import Path; import apex.singleton as s; s.ROOT = Path(sys.argv[1]); "
+            "sys.argv = ['apex.singleton', 'held', 'stack_testnet']; "
+            "import apex.singleton; sys.modules['__main__'] = apex.singleton; sys.exit(apex.singleton.main())")
+    (tmp_path / "state").write_text("not a folder", encoding="utf-8")
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 2 and r.stdout == "" and "could not read the lock" in r.stderr
+    r = subprocess.run([sys.executable, "-m", "apex.singleton", "held", "nope"], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 2
