@@ -404,3 +404,11 @@ def test_builder_markets_also_record_every_oracle_update():
     assert rows == [("ctx", [5, 6, "", "", "xyz:GOLD", "4010.1", "4009.8", "4010.05", "0.00001", "0.0001"])]
     assert len(fr.FIELDS["ctx"]) == len(rows[0][1])
     assert "ctx" not in fr.feeds({"BTC": "btcusdt"})[0].kinds
+
+
+def test_a_market_with_no_binance_twin_is_recorded_on_hyperliquid_only():
+    fs = fr.feeds({"xyz:NVDA": "nvdausdt", "io:NVDA": ""})
+    hl_coins = {json.loads(s)["subscription"]["coin"] for s in fs[0].subs}
+    assert {"xyz:NVDA", "io:NVDA"} <= hl_coins
+    assert [f.url.count("@") for f in fs[1:]] == [1, 1]
+    assert [f.venue for f in fr.feeds({"io:NVDA": ""})] == ["hl"]

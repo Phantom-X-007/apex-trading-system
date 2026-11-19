@@ -201,7 +201,8 @@ def feeds(markets: Dict[str, str], trades: bool = True) -> List[Feed]:
     answers; its page documents nothing about pings from the client, so none are sent. Hyperliquid gets the same 20-second protocol ping
     the main recorder has always used."""
     kinds = KINDS if trades else ("bbo",)
-    names = {s.upper(): coin for coin, s in markets.items()}
+    names = {s.upper(): coin for coin, s in markets.items() if s}      # "" : a Hyperliquid market with no Binance twin (HL_EDGE 104, dex_twins)
+    syms = [s for s in markets.values() if s]
     subs = tuple(json.dumps({"method": "subscribe", "subscription": {"type": k, "coin": c}}) for c in markets for k in kinds)
     # Builder markets also record every oracle update (HL_EDGE 103, oracle_lead): the deployer's oracle follows the real stock or
     # commodity, so it is the faster reference these markets have while Binance's live feed is blocked here.
@@ -210,10 +211,11 @@ def feeds(markets: Dict[str, str], trades: bool = True) -> List[Feed]:
     def binance(msg: dict, recv_ms: int, mono_us: int) -> List[Row]:
         return parse_binance(msg, recv_ms, mono_us, names)
 
-    out = [Feed("hl", "ws", HL_WS, subs, kinds + (("ctx",) if any(":" in c for c in markets) else ()), 20.0, parse_hl),
-           Feed("binance", "public", f"{BINANCE_WS}/public/stream?streams=" + "/".join(f"{s.lower()}@bookTicker" for s in markets.values()), (), ("bbo",), None, binance)]
-    if trades:
-        out.append(Feed("binance", "market", f"{BINANCE_WS}/market/stream?streams=" + "/".join(f"{s.lower()}@aggTrade" for s in markets.values()), (), ("trades",), None, binance))
+    out = [Feed("hl", "ws", HL_WS, subs, kinds + (("ctx",) if any(":" in c for c in markets) else ()), 20.0, parse_hl)]
+    if syms:
+        out.append(Feed("binance", "public", f"{BINANCE_WS}/public/stream?streams=" + "/".join(f"{s.lower()}@bookTicker" for s in syms), (), ("bbo",), None, binance))
+    if trades and syms:
+        out.append(Feed("binance", "market", f"{BINANCE_WS}/market/stream?streams=" + "/".join(f"{s.lower()}@aggTrade" for s in syms), (), ("trades",), None, binance))
     return out
 
 

@@ -3350,3 +3350,17 @@ plus the latency, at the ask to buy and the bid to sell, out 30 s later the same
 makes money at 1.8 bp. Then the locked last third. At least 10 recorded days. Reported, never gates: the mid's move over 3 to 60 s against
 g, the US-hours split, the 10 ms and 9 bp readings, and each market. Combination: if it passes, the oracle gap becomes the gate of
 section 102's quotes, read under cluster 274's registration as a variant before any of its holdout is opened. One cluster.
+
+## 104. The same stock on two builder dexes, at real quotes: `dex_twins` (cluster 276, registered 2026-11-19 before its data was recorded)
+
+The owner: arbitrage pays; find more of it. Section 75's twins are the one family that has paid on real prices. 21 names on the xyz dex
+are also listed on io (growth mode, same fees) or para (standard fees): NVDA, AAPL, META, INTC, CRCL, SNDK, NBIS, EWY, DRAM, SKHX on io;
+AVGO, CRWD, SMH, IREN, AAOI, UNITREE, TTWO, GLW, LRCX, NET, RDDT on para. Each listing has its own deployer, oracle and book. Cluster 65
+(`dex_gap`) read them on 4-hour bars at the backtest's assumed costs, which section 75 showed were several times too high, and lost. The
+main recorder tapes only xyz, so from 12:24 UTC today the full-rate recorder keeps every quote and trade of all 37 listings involved
+(state/fullrate/config.json; 64 markets, Hyperliquid only for these). `apex/dex_twins.py` converts them into the tape's layout and runs
+`apex.twin_tape.evaluate` unchanged on the 21 to 23 cross-dex pairs: `twin_tape` (1 % / 0.25 %, taker) for reference and `twin_tight`
+(0.30 % / 0.10 %, resting, crossing after 5 minutes), section 75's baseline, sizing, fees by each listing's mode, funding, readings 5
+minutes late and at double cost, and 30 random-side controls. No book is recorded for these, so a taker fills at the touch. Read as section
+75 (promising: Sharpe above 0.75, positive late and at double cost, above the controls, 10 closed trades or more), first after two weeks
+of recording; promising pairs are scored forward on paper beside `twin_tight`. Nothing trades on this read. One cluster.
