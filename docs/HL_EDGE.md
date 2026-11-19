@@ -3132,6 +3132,20 @@ An audit of how the forward records are written found places where a record coul
 
 Known limits, not changed here: `bayes_band` and `ma50_trend` still treat a coin with no funding file at all as paying none, because `final_from` sees no funding end for it; the trade rules above now hold such a day back. `night_fade` keeps its hindsight exit rule in the forward record, since it was not in the audit's list.
 
+## 96. The testnet copy goes back to stack_max (owner's decision, 2026-11-19; operations, no new trial)
+
+The owner asked to run what was running when the account made its profit. Until 2026-11-16 the testnet copy followed stack_max (section 77's
+eight parts: carry and unlocks netted, the HYPE hedge, the weekend fade, trend, ML, macro, bayes_band). stack_combo (section 80) added the two
+chassis rules, superatr_stop_1h, superatr_breadth and lab_bayesian_trend at about 0.12 each, the daily allocator and a 1.5x carry dial. From
+2026-11-16 to 2026-11-18 those five additions' own forward records were flat or losing (chassis -0.56 % and -0.37 %, superatr_stop_1h -0.77 %,
+superatr_breadth and lab_bayesian_trend 0 %), about -0.2 % of the book at their shares; over the same days the stack_max paper runner made
++0.51 % and stack_combo +0.62 %, a difference inside noise. Told plainly to the owner: the profitable stretch (2026-11-05 to 11-14) was the
+carry regime, not the stack; every carry book has been near flat since 11-15, and the testnet's loss since the reset is mostly the testnet's own
+funding ($2,036 paid; mainnet's rates would have paid about +$23). Decision: state/testnet/runner.txt = stack_max from 2026-11-19 05:4x UTC
+(control testnet.runner, audited). stack_combo and every other runner keep running on paper, so the comparison continues. The mainnet pilot is
+still configured on stack_combo's shares (mainnet.DEFAULTS["runner"]); moving it to stack_max needs a code change and the owner's go when he
+arms it. The performance count (reset of 2026-11-18 02:11 UTC) is not reset.
+
 ## Operations, no section: the server path and three fixes
 
 - `apex/singleton.py`: `NAMES` gains `mainnet` (and `quiet_alert`, `fullrate`, `twin_exec`). Before this, `python -m apex.live.mainnet --loop` raised "unknown loop 'mainnet'" at its first line: the armed loop could not have started.
