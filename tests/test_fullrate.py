@@ -391,3 +391,16 @@ def test_main_reports_a_broken_settings_file_and_exits_without_looping(tmp_path,
     assert fr.main(["--minutes", "1"], state, tmp_path / "data", None) == 1
     assert "dayly_cap_gb" in (tmp_path / "logs" / "fullrate.log").read_text()
     assert fr.hold() is not None                                                    # the lock was given back
+
+
+def test_builder_markets_also_record_every_oracle_update():
+    fs = fr.feeds({"BTC": "btcusdt", "xyz:GOLD": "xauusdt"})
+    hl = fs[0]
+    subs = [json.loads(s)["subscription"] for s in hl.subs]
+    assert {"type": "activeAssetCtx", "coin": "xyz:GOLD"} in subs and {"type": "activeAssetCtx", "coin": "BTC"} not in subs
+    assert "ctx" in hl.kinds
+    rows = fr.parse_hl({"channel": "activeAssetCtx", "data": {"coin": "xyz:GOLD", "ctx": {"markPx": "4010.1", "oraclePx": "4009.8",
+                                                                                          "midPx": "4010.05", "funding": "0.00001", "premium": "0.0001"}}}, 5, 6)
+    assert rows == [("ctx", [5, 6, "", "", "xyz:GOLD", "4010.1", "4009.8", "4010.05", "0.00001", "0.0001"])]
+    assert len(fr.FIELDS["ctx"]) == len(rows[0][1])
+    assert "ctx" not in fr.feeds({"BTC": "btcusdt"})[0].kinds

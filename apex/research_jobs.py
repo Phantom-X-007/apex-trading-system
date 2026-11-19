@@ -30,6 +30,7 @@ RESEARCH = {
     "per_market": (["-m", "apex.per_market", "run"], None),                         # HL_EDGE 100, cluster 271
     "corr_map": (["-m", "apex.corr_map"], None),                                    # every stream's correlation (a measurement)
     "xyz_mm": (["-m", "apex.xyz_mm"], None),                                        # HL_EDGE 102, cluster 274
+    "oracle_lead": (["-m", "apex.oracle_lead"], None),                              # HL_EDGE 103, cluster 275 (needs 10 days of ctx)
 }
 TIMEOUT_S = 3 * 3600
 

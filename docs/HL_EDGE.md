@@ -3333,3 +3333,20 @@ t of 2 or more, beats random paired with t of 2 or more, and improves the 30-sec
 third) on every growth-mode xyz market the tape holds on 10 days or more, at 0.3 / 0.9 bp. Reported beside it at the standard 3 / 9 bp, the
 stress of growth mode ending. Combination taken from section 101: when the full-rate recording has Binance's TradFi quotes, the same
 quotes pulled on Binance's move is `leadlag_mm`'s reading on these markets, read under that cluster. One cluster.
+
+## 103. Does a builder market lag its own oracle? `oracle_lead` (cluster 275, registered 2026-11-19 before its data exists)
+
+The faster market that cluster 273 needs from Binance, found on Hyperliquid itself. A builder market's deployer publishes an oracle that
+follows the real stock, index or commodity every few seconds, and the thin book may follow it late. If it does, a taker at growth-mode
+fees (0.9 bp) can scalp the gap, and section 102's quotes can be pulled on the oracle's move, with nothing from Binance, whose live feed
+this PC cannot reach. The recorder kept the oracle once a minute (data/hl/tape/ctx), too coarse; from 2026-11-19 `apex/fullrate.py`
+records every oracle update on the builder markets it follows.
+
+**Rule (`apex/oracle_lead.py`).** At each oracle change, g = oracle / mid - 1 in bp, mid from the last quote (no older than 5 s). Trade
+when |g| is at least half the spread + 0.9 bp + 1 bp, on g's side, one position per market. Filled at the first quote after the moment
+plus the latency, at the ask to buy and the bid to sell, out 30 s later the same way. Fees 0.9 bp a side, also 1.8 and 9 bp; latency 130 ms
+(this PC) and 10 ms (a Tokyo server). Control: the same moments with random sides, 50 draws. **Bar** on the first two thirds of days, at
+130 ms and 0.9 bp: mean net per trade above zero with t of 2 or more over days, beats the random side with paired t of 2 or more, and still
+makes money at 1.8 bp. Then the locked last third. At least 10 recorded days. Reported, never gates: the mid's move over 3 to 60 s against
+g, the US-hours split, the 10 ms and 9 bp readings, and each market. Combination: if it passes, the oracle gap becomes the gate of
+section 102's quotes, read under cluster 274's registration as a variant before any of its holdout is opened. One cluster.

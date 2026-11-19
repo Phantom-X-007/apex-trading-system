@@ -70,6 +70,7 @@ KINDS = ("bbo", "trades")
 MARKETS = {"BTC": "btcusdt", "ETH": "ethusdt", "SOL": "solusdt", "HYPE": "hypeusdt", "XRP": "xrpusdt", "DOGE": "dogeusdt"}     # Hyperliquid coin -> Binance stream symbol
 FIELDS = {"bbo": ["recv_ms", "mono_us", "exch_ms", "event_ms", "coin", "bid", "bid_sz", "ask", "ask_sz", "seq"],
           "trades": ["recv_ms", "mono_us", "exch_ms", "event_ms", "coin", "side", "px", "sz", "tid"],
+          "ctx": ["recv_ms", "mono_us", "exch_ms", "event_ms", "coin", "mark", "oracle", "mid", "funding", "premium"],
           "conn": ["recv_ms", "mono_us", "kinds", "event", "detail"]}
 QUIET_S = 30.0               # both feeds tick many times a second on these markets, so half a minute of silence is a dead socket
 MAX_BACKOFF_S = 60.0
@@ -160,6 +161,10 @@ def parse_hl(msg: dict, recv_ms: int, mono_us: int) -> List[Row]:
         return [("bbo", [recv_ms, mono_us, d["time"], "", d["coin"], bid["px"] if bid else "", bid["sz"] if bid else "", ask["px"] if ask else "", ask["sz"] if ask else "", ""])]
     if ch == "trades":
         return [("trades", [recv_ms, mono_us, x["time"], "", x["coin"], x["side"], x["px"], x["sz"], x["tid"]]) for x in d]
+    if ch == "activeAssetCtx":                                  # {coin, ctx: {markPx, oraclePx, midPx, funding, premium, ...}}; no exchange time
+        c = d["ctx"]
+        return [("ctx", [recv_ms, mono_us, "", "", d["coin"], c.get("markPx", ""), c.get("oraclePx", ""), c.get("midPx", ""), c.get("funding", ""),
+                         c.get("premium", "")])]
     return []                                                  # subscriptionResponse, pong
 
 
@@ -198,11 +203,14 @@ def feeds(markets: Dict[str, str], trades: bool = True) -> List[Feed]:
     kinds = KINDS if trades else ("bbo",)
     names = {s.upper(): coin for coin, s in markets.items()}
     subs = tuple(json.dumps({"method": "subscribe", "subscription": {"type": k, "coin": c}}) for c in markets for k in kinds)
+    # Builder markets also record every oracle update (HL_EDGE 103, oracle_lead): the deployer's oracle follows the real stock or
+    # commodity, so it is the faster reference these markets have while Binance's live feed is blocked here.
+    subs += tuple(json.dumps({"method": "subscribe", "subscription": {"type": "activeAssetCtx", "coin": c}}) for c in markets if ":" in c)
 
     def binance(msg: dict, recv_ms: int, mono_us: int) -> List[Row]:
         return parse_binance(msg, recv_ms, mono_us, names)
 
-    out = [Feed("hl", "ws", HL_WS, subs, kinds, 20.0, parse_hl),
+    out = [Feed("hl", "ws", HL_WS, subs, kinds + (("ctx",) if any(":" in c for c in markets) else ()), 20.0, parse_hl),
            Feed("binance", "public", f"{BINANCE_WS}/public/stream?streams=" + "/".join(f"{s.lower()}@bookTicker" for s in markets.values()), (), ("bbo",), None, binance)]
     if trades:
         out.append(Feed("binance", "market", f"{BINANCE_WS}/market/stream?streams=" + "/".join(f"{s.lower()}@aggTrade" for s in markets.values()), (), ("trades",), None, binance))
