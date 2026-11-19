@@ -570,7 +570,7 @@ def test_a_torn_paxg_file_is_set_aside_and_its_rules_skip_the_run(tmp_path):
 
 def test_only_lock_contention_is_waited_out_and_a_broken_lock_is_remembered(monkeypatch):
     import errno
-    import fcntl
+    fcntl = pytest.importorskip("fcntl")                      # the POSIX lock path; Windows (msvcrt) is covered by the same rule in ratelimit
     tries = []
     real = fcntl.flock
 

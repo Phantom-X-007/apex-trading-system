@@ -16,6 +16,14 @@ from apex import tv_gold as g
 from apex.fund import estate_shadow as es
 from apex.live import dynamic as D
 
+
+@pytest.fixture(autouse=True)
+def _no_real_funding(tmp_path, monkeypatch):
+    """The estate rules pay funding from data/live_hl and data/live_estate (HL_EDGE 95): on the owner's PC those hold real files, which
+    these synthetic-price tests must not read (2026-11-19: the basket mark test failed there and passed here)."""
+    monkeypatch.setattr(es, "HL_FUNDING", tmp_path / "no_live_hl")
+    monkeypatch.setattr(es, "HOURS_DIR", tmp_path / "no_live_estate")
+
 DAY = pd.Timestamp("2026-12-16")
 COINS = ("BTC", "ETH", "SOL")
 
