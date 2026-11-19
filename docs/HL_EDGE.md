@@ -3322,3 +3322,14 @@ both controls with t of 2 or more. Reported beside it: the same at 0 bp (the vol
 discounts, so the fee a pass needs is known. A pass at 10 ms only is a case for the server, not for trading from Bali.
 
 Two clusters; the count rises by one for each when it is first read.
+
+## 102. Market making where the fee is a tenth: `xyz_mm` (cluster 274, registered 2026-11-19 before running)
+
+Section 97's question on the markets where it can pay. Hyperliquid's builder markets (xyz: stocks, indices, metals, energy) in growth mode
+charge about 0.3 bp to rest and 0.9 bp to cross (a tenth of the doubled builder fee; apex/hl_xyz.py), against 1.5 and 4.5 on the crypto
+majors, and they have few makers and wider spreads. `apex/xyz_mm.py` runs `flow_mm` unchanged (snapshot, ridge gate refitted daily on
+earlier days, Avellaneda-Stoikov quotes, fills by queue, the plain, gated, random and skew variants, the same bar: the gate makes money with
+t of 2 or more, beats random paired with t of 2 or more, and improves the 30-second markout by 0.5 bp over plain; then the locked last
+third) on every growth-mode xyz market the tape holds on 10 days or more, at 0.3 / 0.9 bp. Reported beside it at the standard 3 / 9 bp, the
+stress of growth mode ending. Combination taken from section 101: when the full-rate recording has Binance's TradFi quotes, the same
+quotes pulled on Binance's move is `leadlag_mm`'s reading on these markets, read under that cluster. One cluster.

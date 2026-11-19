@@ -117,3 +117,15 @@ def test_a_planted_gate_is_found_and_no_gate_where_there_is_none():
     none = _run(False)
     ic0 = none[none["variant"] == "model"]["ic"]
     assert (ic0.abs() < 0.1).all()                           # nothing planted, nothing found
+
+
+def test_xyz_mm_takes_growth_mode_builder_markets_seen_on_enough_days(tmp_path, monkeypatch):
+    import json as _json
+    from apex import xyz_mm as XM
+    (tmp_path / "u.json").write_text(_json.dumps({"xyz": [{"name": "xyz:GOLD", "growthMode": "enabled"}, {"name": "xyz:OLD"},
+                                                          {"name": "xyz:NVDA", "growthMode": "enabled"}]}))
+    days = [f"2026-11-{d:02d}" for d in range(1, 13)]
+    monkeypatch.setattr(XM.F, "days_of", lambda root: days)
+    monkeypatch.setattr(XM.F, "hour_paths", lambda root, kind, day: [day])
+    monkeypatch.setattr(XM.F, "read_path", lambda p: pd.DataFrame({"coin": ["xyz:GOLD", "xyz:OLD"] + (["xyz:NVDA"] if p < "2026-11-05" else [])}))
+    assert XM.markets(tmp_path, tmp_path / "u.json") == ["xyz:GOLD"]          # NVDA seen on 4 days, OLD not in growth mode

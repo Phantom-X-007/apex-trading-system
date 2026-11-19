@@ -199,6 +199,7 @@ def filled(side: int, px: float, best: float, shown: float, tr_px: np.ndarray, t
 
 
 def simulate(snap: pd.DataFrame, trades: pd.DataFrame, pred: Optional[np.ndarray], threshold: float, rng: np.random.Generator,
+             maker_bp: float = None, taker_bp: float = None,
              variants: Sequence[str] = VARIANTS) -> Dict[str, dict]:
     """One coin, one day, from flat to flat. pred: the model's predicted move at each decision (None: no gate, no skew)."""
     tr = trades.sort_values("time")
@@ -238,7 +239,7 @@ def simulate(snap: pd.DataFrame, trades: pd.DataFrame, pred: Optional[np.ndarray
                 if want and filled(side, px, best, shown, *seg):
                     inv += side * units
                     cash -= side * units * px
-                    fee = units * px * MAKER_BP * 1e-4
+                    fee = units * px * (MAKER_BP if maker_bp is None else maker_bp) * 1e-4
                     fees += fee
                     cash -= fee
                     notional += units * px
@@ -246,7 +247,7 @@ def simulate(snap: pd.DataFrame, trades: pd.DataFrame, pred: Optional[np.ndarray
                     marks.append(side * (m * (1 + FWD[k] * 1e-4) / px - 1) * 1e4)   # the fill against the mid 30 s after the decision
         last = len(T) - 1
         exit_px = BA[last] if inv < 0 else BB[last]
-        exit_fee = abs(inv) * exit_px * TAKER_BP * 1e-4
+        exit_fee = abs(inv) * exit_px * (TAKER_BP if taker_bp is None else taker_bp) * 1e-4
         cash += inv * exit_px - exit_fee
         out[v] = {"pnl": cash, "fees": fees + exit_fee, "notional": notional, "fills": n_fill,
                   "markout_30s_bp": float(np.mean(marks)) if marks else float("nan"),
@@ -276,7 +277,8 @@ def load_day(root: Path, day: str, coins: Sequence[str]) -> Dict[str, pd.DataFra
     return out
 
 
-def run(root: Path = ROOT, coins: Sequence[str] = COINS, days: Optional[Sequence[str]] = None) -> pd.DataFrame:
+def run(root: Path = ROOT, coins: Sequence[str] = COINS, days: Optional[Sequence[str]] = None, fees: Optional[Dict[str, tuple]] = None) -> pd.DataFrame:
+    """fees: {coin: (maker bp, taker bp)} where a coin's venue charges other than the base tier (the builder markets, cluster 274)."""
     """One row per coin, day and variant. A coin's model for a day is fitted on its earlier days only."""
     days = list(days or days_of(root))
     rng = np.random.default_rng(SEED)
@@ -295,7 +297,8 @@ def run(root: Path = ROOT, coins: Sequence[str] = COINS, days: Optional[Sequence
                 continue
             model = fit(pd.concat(hist[c], ignore_index=True)) if len(hist[c]) >= TRAIN_DAYS else None
             pred = model.predict(snap[list(FEATURES)].to_numpy(float)) if model else None
-            res = simulate(snap, tr, pred, model.threshold if model else 0.0, rng)
+            mk, tk = (fees or {}).get(c, (None, None))
+            res = simulate(snap, tr, pred, model.threshold if model else 0.0, rng, mk, tk)
             for v, r in res.items():
                 rows.append({"day": day, "coin": c, "variant": v, "scored": model is not None, **r})
             if model is not None:

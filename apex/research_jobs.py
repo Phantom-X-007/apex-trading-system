@@ -29,6 +29,7 @@ RESEARCH = {
     "cross_venue": (["-m", "apex.cross_venue", "run"], ["--open-holdout"]),         # HL_EDGE 100, cluster 270
     "per_market": (["-m", "apex.per_market", "run"], None),                         # HL_EDGE 100, cluster 271
     "corr_map": (["-m", "apex.corr_map"], None),                                    # every stream's correlation (a measurement)
+    "xyz_mm": (["-m", "apex.xyz_mm"], None),                                        # HL_EDGE 102, cluster 274
 }
 TIMEOUT_S = 3 * 3600
 
