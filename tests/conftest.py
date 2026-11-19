@@ -178,3 +178,14 @@ def no_owner_empty_sleeves(monkeypatch, tmp_path_factory):
     """dynamic.empty_sleeves (lane D) records sleeves with a share but no legs in state/fund/dynamic: never the owner's file in a test."""
     from apex.live import dynamic
     monkeypatch.setattr(dynamic, "EMPTY_PATH", tmp_path_factory.mktemp("dyn") / "empty_sleeves.json")
+
+
+@pytest.fixture(autouse=True)
+def no_owner_alerts(monkeypatch, tmp_path_factory):
+    """2026-11-19: running the suite on the PC put real "could not be read" popups on the owner's screen and lines in logs/hl_alerts.log.
+    No test reaches the owner's screen or alert log."""
+    monkeypatch.setenv("APEX_NO_SCREEN", "1")
+    from apex import hl_status
+    monkeypatch.setattr(hl_status, "ALERT_LOG", tmp_path_factory.mktemp("alerts") / "hl_alerts.log")
+    from apex import alert_config                                    # and never the owner's alert settings (his ntfy topic): a test saving
+    monkeypatch.setattr(alert_config, "FILE", tmp_path_factory.mktemp("alertcfg") / "alerts.json")   # them wrote state/app/alerts.json

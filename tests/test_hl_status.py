@@ -197,6 +197,7 @@ def test_alert_goes_to_the_webhook_when_one_is_set(tmp_path, monkeypatch):
 
 
 def test_a_screen_message_that_cannot_be_shown_fails_only_when_no_push_went_out(tmp_path, monkeypatch):
+    monkeypatch.delenv("APEX_NO_SCREEN", raising=False)              # this test drives the screen channel itself
     import subprocess
     import requests
 

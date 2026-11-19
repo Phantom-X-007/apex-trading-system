@@ -187,3 +187,13 @@ def test_market_check_accepts_its_coins_and_run_scores_it(tmp_path, monkeypatch)
     assert set(out["rules"]) <= set(es.MARKET_OF_RULE)
     stored = pd.read_parquet(tmp_path / "estate" / "ma50_trend_daily.parquet")
     assert stored.index[0] == mt.START
+
+
+def test_the_first_hours_of_the_start_day_score_without_error(tmp_path):
+    """2026-11-19: on START's own day every coin's book is empty (RangeIndex) and comparing it with the final day raised TypeError."""
+    import pandas as pd
+    from apex.fund import ma_trend as mt
+    idx = pd.date_range("2026-09-01", "2026-11-19 03:00", freq="h")
+    hrs = {"BTC": pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}, index=idx)}
+    r = mt.score(hrs, pd.Timestamp("2026-11-19 04:06"), funding_root=tmp_path, funding_own=tmp_path, store=tmp_path / "daily", draws=2)
+    assert r["verdict"] == "COLLECTING" and "error" not in r

@@ -134,7 +134,7 @@ def score(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.Timestamp =
     kept_hold = es.keep(f"{NAME}_hold", hold_fresh, final, store, side, hold)
     kept_hold = kept_hold.reindex(kept.index, fill_value=0.0)
     books = {c: coin_daily(closes[c], sigs[c], fund[c], start) for c in hrs if len(closes[c])}
-    books = {c: b[b.index < final] if store is not None else b for c, b in books.items()}
+    books = {c: b[b.index < final] if store is not None and isinstance(b.index, pd.DatetimeIndex) else b for c, b in books.items()}   # an empty book (no day since START yet) has a RangeIndex
     exits = sum(int(((b["pos"].diff() < 0)).sum()) for b in books.values())
     long_now = sorted(c for c, s in sigs.items() if len(s.dropna()) and s.dropna().iloc[-1] == 1.0)
     rng = np.random.default_rng(SEED)

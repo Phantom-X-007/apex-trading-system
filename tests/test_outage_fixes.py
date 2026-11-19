@@ -139,6 +139,7 @@ class _Ok:
 
 
 def test_with_the_internet_down_the_screen_message_is_still_shown_and_both_outcomes_are_recorded(sys_dir, monkeypatch):
+    monkeypatch.delenv("APEX_NO_SCREEN", raising=False)              # this test drives the screen channel itself
     import requests
     shown = []
 
@@ -156,6 +157,7 @@ def test_with_the_internet_down_the_screen_message_is_still_shown_and_both_outco
 
 
 def test_popup_raises_only_when_every_channel_failed_and_never_names_the_topic(sys_dir, monkeypatch):
+    monkeypatch.delenv("APEX_NO_SCREEN", raising=False)              # this test drives the screen channel itself
     import requests
 
     class Refused:

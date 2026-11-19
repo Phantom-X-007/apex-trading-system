@@ -896,7 +896,7 @@ def popup(text: str, screen: bool = True, strict: bool = False) -> dict:
             out["phone"] = "sent"
         except Exception as e:                       # no network, a refused topic, a rate limit: the screen is still tried
             out["phone"] = f"failed: {_why(e)}"
-    if screen and sys.platform == "win32":
+    if screen and sys.platform == "win32" and not os.environ.get("APEX_NO_SCREEN"):     # the test suite sets it: no popups on the PC
         # From an S4U task (the hourly tasks since 2026-11-12) there may be no screen to reach. A phone push that went out is enough.
         try:
             subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30, capture_output=True)
