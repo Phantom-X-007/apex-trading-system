@@ -3293,3 +3293,32 @@ market-years, with t of 2 or more. Failing, no running rule is tuned per market;
 the owner's go.
 
 Run order: venues_bybit, venues_okx, venues_mt5, cross_venue, per_market. Two clusters; the count rises by one for each when it runs.
+
+## 101. Arbitrage and speed, where they can pay here: `venue_twins` and `leadlag_mm` (clusters 272 and 273, registered 2026-11-19 before any of their data existed)
+
+The owner: "HFT and arbitrage are profitable, and so is scalping: make it work." What the estate already shows: the same asset listed twice
+on Hyperliquid is the one family that has made money each time it was looked at (section 75: `twin_tight` 19 of 20 trades won, scored
+forward on paper since 2026-11-16), while every minute-scale directional rule met the cost wall (13 bp of taker round trip against a few bp
+of follow-through), and resting at the touch at the base maker fee lost to adverse selection. So the build goes where the costs are low or
+the information is real: the same asset across venues, and Binance's faster price as the warning for resting quotes on Hyperliquid.
+Data: `apex.fullrate` switched on today (state/fullrate/RUN, owner's direction), recording every best bid and offer and trade on both venues
+for the six crypto perps and 21 assets listed both as Hyperliquid builder perps (xyz) and as Binance USD-M TradFi perps (gold, silver,
+platinum, WTI, Brent, copper, natural gas, TSLA, NVDA, AAPL, MSFT, GOOGL, AMZN, META, COIN, MSTR, HOOD, PLTR, INTC, TSM, CRCL); 3 GB a day
+at most, 10 days kept (state/fullrate/config.json).
+
+**Cluster 272: `venue_twins`.** `twin_tight`'s rule, unchanged, across venues: the gap between the Hyperliquid builder perp and the Binance
+TradFi perp of the same asset, measured against its own trailing 24-hour median (funding keeps a standing basis), in at 0.30 %, out at
+0.10 %, both legs at the touch as takers; costs each venue's own fee as the account pays it (the builder market's fee from the venue's
+answer, growth mode included; Binance's base taker until its TradFi fee is read from the account) plus the half-spreads crossed. Scored
+forward on paper from the first full recorded day, CANDIDATE at 12 weeks on section 72's rule (net gain, Sharpe above 0.5, no 10 %
+drawdown); a first read at 10 days is information only.
+
+**Cluster 273: `leadlag_mm`.** Two-sided quotes at Hyperliquid's touch on the six crypto perps, pulled on the side Binance's mid has
+moved through by 2 bp or more in the last 250 ms (the faster venue's move as the informed-flow warning, the video of section 97 with its
+gate taken from the market rather than a model); fills by queue as `flow_mm`; marked 1, 10 and 60 s on. Read at two reaction delays:
+130 ms (this PC, measured 2026-11-17) and 10 ms (a Tokyo server, where both venues' engines are). Controls: the same quotes never pulled,
+and pulled at random at the same rate. Pass: net positive at the base maker fee (1.5 bp) at 10 ms over at least 7 recorded days, above
+both controls with t of 2 or more. Reported beside it: the same at 0 bp (the volume tier from $500M a fortnight) and with HYPE-staking
+discounts, so the fee a pass needs is known. A pass at 10 ms only is a case for the server, not for trading from Bali.
+
+Two clusters; the count rises by one for each when it is first read.
