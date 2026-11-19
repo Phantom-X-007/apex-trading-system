@@ -1,0 +1,72 @@
+"""The research queue: the Control Center's "research_queue" job runs this, which runs each queued research module in turn.
+
+state/app/research_queue.txt, one entry a line:   NAME                 the module's development run
+                                                   NAME holdout READING the module's locked period for one reading, once
+Only the modules in RESEARCH run, with the arguments written here; anything else in the queue is reported and dropped. Each run's output
+goes to reports/research/NAME_<time>.log; the queue keeps what has not run yet. This file is read afresh at every run, so a new study is
+added here without restarting the Control Center. Research only: none of these places an order.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+QUEUE = Path("state/app/research_queue.txt")
+LOGS = Path("reports/research")
+RESEARCH = {
+    "flow_mm": (["-m", "apex.flow_mm"], None),                                      # HL_EDGE 97, cluster 265
+    "perp_ohlcv": (["-m", "apex.data.perp_ohlcv"], None),                           # data for 98
+    "factor_zoo": (["-m", "apex.factor_zoo"], ["--open-holdout"]),                  # HL_EDGE 98, cluster 266
+    "move_fade": (["-m", "apex.move_fade", "run"], ["--open-holdout"]),             # HL_EDGE 99, cluster 267
+    "lvn_reject": (["-m", "apex.lvn_reject", "run"], ["--open-holdout"]),           # cluster 268 (no reading name)
+    "hl_inflow": (["-m", "apex.hl_inflow", "run"], ["--open-holdout"]),             # cluster 269
+}
+TIMEOUT_S = 3 * 3600
+
+
+def command(entry: str) -> Optional[List[str]]:
+    parts = entry.split()
+    if not parts or parts[0] not in RESEARCH:
+        return None
+    base, hold = RESEARCH[parts[0]]
+    if len(parts) == 1:
+        return [sys.executable, *base]
+    if parts[1] == "holdout" and hold:
+        if parts[0] == "lvn_reject" and len(parts) == 2:
+            return [sys.executable, *base, *hold]
+        if len(parts) == 3 and parts[2].replace("_", "").isalnum():
+            return [sys.executable, *base, *hold, parts[2]]
+    return None
+
+
+def main() -> int:
+    LOGS.mkdir(parents=True, exist_ok=True)
+    entries = [ln.strip() for ln in QUEUE.read_text(encoding="utf-8").splitlines() if ln.strip()] if QUEUE.exists() else []
+    if not entries:
+        print("research queue is empty")
+        return 0
+    left = list(entries)
+    for e in entries:
+        cmd = command(e)
+        left.remove(e)
+        if cmd is None:
+            print(f"refused: {e!r} is not a known study or form")
+        else:
+            log = LOGS / f"{e.replace(' ', '_')}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.log"
+            print(f"running {e}: {' '.join(cmd[1:])} -> {log}", flush=True)
+            t0 = time.time()
+            with open(log, "w", encoding="utf-8") as f:
+                try:
+                    rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=TIMEOUT_S).returncode
+                except subprocess.TimeoutExpired:
+                    rc = "timeout"
+            print(f"  done in {time.time() - t0:.0f} s, exit {rc}", flush=True)
+        QUEUE.write_text("".join(x + "\n" for x in left), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
