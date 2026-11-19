@@ -1,64 +1,37 @@
-# APEX: unified research-to-live trading system
+# APEX
 
-APEX combines what worked across your trading estate (the MT5 gold EAs, FRAMA-V3, the SMC
-Pine work and the crypto-bot execution stack) into one system. It does not trust a backtest
-until the backtest survives walk-forward testing and overfitting checks.
+APEX is the owner's algorithmic trading system on Hyperliquid. It records the market, scores a set of rules forward on paper, runs a
+copy of the chosen book on the Hyperliquid testnet, and is prepared for a small real-money pilot that only the owner can arm. It runs on
+the owner's Windows PC today; a server deployment for Tokyo is prepared (`deploy/`) but has not been built.
 
-**Rules generate. ML filters and sizes. Risk decides. Lifecycle harvests. Validation gates.**
+**Running it day to day: [`docs/RUNBOOK.md`](docs/RUNBOOK.md)** (daily checks, what each alert means, power cuts, restoring onto a new PC,
+moving to the server, the owner token). Everything there is done by double-clicking a file in this folder or from the Control Center.
 
-See [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) for the forensic inventory and design rationale.
+## The files you double-click
 
-Agent workflow: [`AGENTS.md`](AGENTS.md), [Astra configuration](docs/AGENT_WORKFLOW.md), and [current handoff](docs/AGENT_HANDOFF.md).
+| File | What it does |
+|---|---|
+| `APEX Control Center.bat` | Opens the dashboard and controls (http://127.0.0.1:8765), [docs/CONTROL_CENTER.md](docs/CONTROL_CENTER.md) |
+| `APEX Install Tasks.bat` | Once, and after moving the folder or reinstalling Python: makes APEX start by itself after a restart, keeps the PC awake on mains power and its clock right |
+| `APEX Install Packages.bat` | On a new PC, or when the package list changed: installs the exact package versions APEX was tested with (`requirements.lock`) |
+| `APEX Mainnet.bat` | The real-money loop. Runs only when armed in the Control Center; never started automatically |
+| `deploy\pc_handover.bat` | Once the server runs APEX: makes the PC stop trading the testnet account, so one account never has two machines |
 
-Current priorities and known gaps: [project-wide operations and rules audit](docs/PROJECT_AUDIT_2026-11-12.md).
+## Where things are
 
-Control Center: double-click `APEX Control Center.bat` for the live dashboard and operator controls ([docs/CONTROL_CENTER.md](docs/CONTROL_CENTER.md)).
+- `apex/`: the code. `scripts/`: the hourly ticks, the keepalive and the installers. `deploy/`: the server ([deploy/README.md](deploy/README.md)).
+- `state/` (not in git): every book's state, the forward ledger and the app's settings. Copied off the PC daily by `scripts/evidence_backup.py`.
+- `data/` (not in git): the recorded market tape. `logs/`, `reports/` (not in git): logs and daily reports.
+- Design and evidence: [docs/SYSTEM.md](docs/SYSTEM.md), [docs/HL_EDGE.md](docs/HL_EDGE.md), [docs/ARCHITECTURE_REVIEW.md](docs/ARCHITECTURE_REVIEW.md),
+  [docs/PROJECT_AUDIT_2026-11-12.md](docs/PROJECT_AUDIT_2026-11-12.md). Agent workflow: [AGENTS.md](AGENTS.md), [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md).
+- The original MT5 research stack (gold EAs, walk-forward and overfitting gates) is still in `apex/` with its design in
+  [docs/BLUEPRINT.md](docs/BLUEPRINT.md); it is not what runs day to day.
 
-Recent completion: [testnet tracking and order gates](docs/TESTNET_TRACKING.md), [xyz opening-range research](docs/XYZ_ORB.md), and [closed-day tape compaction](docs/TAPE_COMPACTION.md).
+## For developers
 
-## Components
-
-| Layer | Module | Origin |
-|---|---|---|
-| Alphas | `alpha/fast_hull.py` | Port of `algo_v1.3-fast-hull` (XAUUSD M5): Hull+Donchian flip, session SL/TP/trail, 6-rung ladder. Defaults are decoded from your 7 613-pass `.opt` cache |
-| | `alpha/frama_regime.py` | Port of FRAMA-V3: ADX regime switch, FRAMA trend vs Fisher mean-reversion, causal HTF filter |
-| | `alpha/smc.py` | Pine SMC concepts made causal: daily bias + BoS/CHoCH + order-block/FVG pullback; SuperTrend/MACD/EMA confluence |
-| Context | `features/` | Causal indicators (MT5 smoothing conventions), lag-confirmed pivots, regime classifier, GMT sessions |
-| Arbiter | `ensemble/arbiter.py` | Regime-weighted merge with conflict margin; reversals handled by the owning lifecycle (fixes the crypto-bot arbiter gap) |
-| Meta-model | `ml/meta.py` | Labels each signal by simulating it through the real lifecycle, then a calibrated GBM trained on purged walk-forward folds predicts p(win). Replaces direction-LSTMs |
-| Risk | `risk/governor.py` | 0.5 % base risk × session weight × fractional Kelly(p) × drawdown throttle; daily-loss halt, 20 % DD kill, loss-streak cooldown, same-direction exposure cap |
-| Lifecycle | `trade/lifecycle.py` | One exit engine for backtest and live: stop, TP ladder, BE, trail, profit-lock, time stop, thesis decay, structure-failure exit |
-| Backtest | `backtest/` | Event-driven; next-open fills; bid/ask aware; stop-first intrabar ordering; commission, slippage, swap |
-| Validation | `validation/overfit.py`, `research.py` | Walk-forward + plateau selection, CPCV purge/embargo, PBO (CSCV), PSR/Deflated Sharpe, Monte-Carlo drawdown, go-live gates |
-| Execution | `execution/brokers.py` | Paper/replay, MetaTrader 5 (filling-mode detect, lot split, retries, broker-side SL), ccxt futures (reduce-only stop) |
-| Live | `live/runner.py` | Reconcile → tick management → bar-close decisions, crash-safe state, JSONL journal, `KILL` file |
-
-## Quick start
-
-```bash
-pip install -e .[dev,mt5,crypto]
-pytest                                                 # 34 tests: causality, fills, sizing, purging, PBO, live replay
-
-apex fetch --source ccxt --symbol PAXG/USDT --timeframe 5m --since 2024-06-01T00:00:00Z --out data/PAXGUSDT_M5.csv
-apex fetch --source mt5  --symbol XAUUSD --timeframe M5 --out data/XAUUSD_M5.csv     # terminal must be open
-
-apex backtest -c configs/gold_paxg.yaml --alpha fast_hull   # single alpha
-apex backtest -c configs/gold_paxg.yaml                     # regime-weighted ensemble
-apex wfo      -c configs/gold_paxg.yaml --alpha fast_hull   # walk-forward + gates
-apex research -c configs/gold_paxg.yaml                     # all alphas → reports/research_*.json
-apex meta     -c configs/gold_paxg.yaml                     # meta-labels, OOS evaluation, saves model
-apex paper    -c configs/gold_paxg.yaml --replay 5000       # offline paper replay through the live runner
-apex paper    -c configs/xauusd_mt5.yaml                    # paper-trade on the live MT5 feed
 ```
-
-Reports (HTML tear sheets) are written to `reports/`. The journal and crash-safe state go to `state/`.
-
-## Going live (deliberately hard)
-
-1. `apex research` must pass every gate for each enabled alpha: OOS PF > 1.2, WF efficiency > 0.4,
-   DSR > 0.90, PBO < 0.30, Monte-Carlo 95th-percentile DD < 25 %, at least 100 OOS trades.
-2. Set `live.live: true` in the config **and** `export APEX_LIVE_CONFIRM=I_UNDERSTAND`.
-3. `apex live -c configs/xauusd_mt5.yaml`. Create `state/<name>/KILL` at any time to flatten and stop.
-
-Start on a demo account. Every position carries a broker-side stop that is moved as the trail
-ratchets, so a crash or disconnect never leaves exposure unprotected.
+python -m pip install -r requirements.lock      # the versions the tests pass with; optional: pip install .[research] for statsmodels
+python -m pytest -q
+python scripts/make_lock.py --write             # after changing a dependency, in the environment the full suite passed in
+python scripts/check_lock_wheels.py             # then, with internet, before shipping it: a wheel for the PC and the server image
+```

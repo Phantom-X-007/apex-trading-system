@@ -10,3 +10,12 @@ __pycache__/
 .env.*
 *.key
 *.pem
+# The server move's archives (deploy/README.md): a bundle and a state archive made in the repo root must never be committed.
+/apex.bundle
+/state.tgz
+/*.tgz
+# Already inside /state/ above; named as well so that no later exception for state/ can let the Control Center's credentials in.
+/state/app/alerts.json
+/state/app/viewers.json
+/state/app/token*
+/state/app/remote.json

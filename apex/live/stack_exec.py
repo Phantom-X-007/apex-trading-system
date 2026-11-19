@@ -23,7 +23,7 @@ import pandas as pd
 import requests
 
 from .. import hl_xyz as x
-from ..desk.execution import BOOK_SKIP, TIER_SKIP, VENUE_SKIP, PaperVenue
+from ..desk.execution import BOOK_SKIP, NOT_OPENABLE, TIER_SKIP, VENUE_SKIP, PaperVenue
 from ..desk.risk import RiskLimits
 from . import hl_core_exec as hx
 
@@ -1180,7 +1180,10 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         note = why or note
         if fade:
             try:
-                fade, closed = emergency_exits(state, fade, fr if fr is not None else venue.rates_fn())
+                rates_fn = getattr(venue, "rates_fn", None)       # a venue with no funding reader (none today) holds the legs: as no rates this hour
+                if fr is None and rates_fn is None:
+                    raise ValueError("this venue has no funding reader")
+                fade, closed = emergency_exits(state, fade, fr if fr is not None else rates_fn())
                 if closed:
                     note = f"funding emergency: closed {','.join(closed)} for the rest of the weekend"
             except (requests.RequestException, ValueError, KeyError) as e:      # no rates this hour: the legs stay, and the next look tries again
@@ -1287,7 +1290,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         due_after = due_n
     hx._save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0), "margin_use": round(use, 3) if use != float("inf") else None,
                                        "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": sum(1 for w in fade.values() if abs(w * fit.get("fade", 1.0)) > 1e-9), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
-                                       "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_stopped": sorted(stopped), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
+                                       "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_stopped": sorted(stopped), "funding_paid": round(float((getattr(venue, "s", None) or {}).get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if done else last.get("last_traded"),
                                        "extra_applied": (kept if exit_only else applied_extras(rec, want, applied, under_min=bool(venue_min), retry=left) if done
                                                          else last.get("extra_applied", {})),
@@ -1300,8 +1303,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
 
 
 # The planner's and the venue's reasons for an order the venue could not take at all: too small to send, nothing resting on its book, or
-# the position at the size the venue allows for its leverage. Each is the venue's limit, not a gap the next hour can close.
-UNDER_MIN = ("below venue minimum", VENUE_SKIP, BOOK_SKIP, TIER_SKIP)
+# the position at the size the venue allows for its leverage, or a market the venue will not open in (mainnet: isolated-only, delisted).
+# Each is the venue's limit, not a gap the next hour can close.
+UNDER_MIN = ("below venue minimum", VENUE_SKIP, BOOK_SKIP, TIER_SKIP, NOT_OPENABLE)
 
 
 def exits_due_counts(last: dict) -> Dict[str, int]:

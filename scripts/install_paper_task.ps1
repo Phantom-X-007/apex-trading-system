@@ -1,7 +1,10 @@
+# Prefer "APEX Install Tasks.bat" (scripts\install_all_tasks.ps1): it installs this task to run whether or not anyone is logged on.
 # Registers the hourly APEX crypto paper-book task (runs at HH:01:30, only while you are logged on).
 # Remove it with:  Unregister-ScheduledTask -TaskName "APEX crypto paper book" -Confirm:$false
 $root = Split-Path -Parent $PSScriptRoot
-$action  = New-ScheduledTaskAction -Execute "C:\Python313\pythonw.exe" -Argument "`"$root\scripts\paper_tick.py`"" -WorkingDirectory $root
+. (Join-Path $PSScriptRoot "python_path.ps1")
+$pyw = Get-ApexPython -Windowless      # the one interpreter choice for every APEX task (scripts\python_path.ps1)
+$action  = New-ScheduledTaskAction -Execute $pyw -Argument "`"$root\scripts\paper_tick.py`"" -WorkingDirectory $root
 $start   = (Get-Date).Date.AddHours((Get-Date).Hour + 1).AddSeconds(90)
 $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Hours 1)
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `

@@ -2,6 +2,8 @@
 !apex
 !configs
 !scripts/hl_tick.py
+!scripts/prune_data.py
+!requirements.lock
 !deploy/requirements.txt
 !pyproject.toml
 **/__pycache__

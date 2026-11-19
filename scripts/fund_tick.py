@@ -229,9 +229,12 @@ def isolated(label, fn):
 
 
 if __name__ == "__main__":
-    if LOG.exists() and LOG.stat().st_size > 5_000_000:
-        LOG.replace(LOG.with_suffix(".log.1"))
-    log = open(LOG, "a", encoding="utf-8", buffering=1)
+    try:                                                               # a full disk or a locked log must not stop the tick, or its alerts (lane E1)
+        if LOG.exists() and LOG.stat().st_size > 5_000_000:
+            LOG.replace(LOG.with_suffix(".log.1"))
+        log = open(LOG, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        log = open(os.devnull, "w", encoding="utf-8")
     sys.stdout = sys.stderr = log
     STARTED = time.monotonic()
     print(f"--- {now_iso()} fund tick")
@@ -239,6 +242,11 @@ if __name__ == "__main__":
         print("another cycle is running; skipped")
         sys.exit(0)
     try:
+        def beat():
+            from apex.alert_config import beat as b
+            return b("tick")                                           # at the start too: the quiet_alert loop and an outside check see the tick alive
+        isolated("beat", beat)
+
         def hl_limits():
             from apex.live import hl_core_exec as hx
             return hx.hourly(limits_only=True)
@@ -483,7 +491,8 @@ if __name__ == "__main__":
         isolated("latency", latency)                                   # after the hour's orders and scoring: it measures, and must not delay them
 
         def hl_health():
-            from apex.hl_status import alert
+            from apex.hl_status import alert, record_clock
+            record_clock()                                             # the PC clock against Hyperliquid's, for the check below; never raises
             return alert()
         isolated("hl_health", hl_health)
 

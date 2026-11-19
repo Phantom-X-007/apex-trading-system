@@ -38,7 +38,8 @@ LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit wat
 LOOP_OPT_IN = {"fullrate": ("fullrate", "RUN"), "twin_exec": ("twin_exec", "RUN"), "mainnet": None}     # mainnet: the owner starts it by hand, never keepalive
 LOOP_LOCK_ELSEWHERE = {"twin_exec": ("twin_exec", "loop.lock")}      # as apex.singleton.ELSEWHERE
 LOOP_HEARTBEAT = {"twin_exec": (("twin_exec", "status.json"), 300.0)}   # a loop that writes no PID file: its own status file, and how old it may be
-TASKS = ("APEX fund", "APEX crypto paper book", "APEX keepalive", "APEX recorder", "APEX outcomes", "APEX outcome trades")
+TASKS = ("APEX fund", "APEX crypto paper book", "APEX keepalive", "APEX recorder", "APEX outcomes", "APEX outcome trades",
+         "APEX Control Center", "APEX time sync")       # the last two from scripts/install_all_tasks.ps1 (lane E2)
 TAPE_KINDS = ("bbo", "book", "ctx", "trades")
 BOOKS = {"fund": STATE / "fund", "crypto_book": STATE / "crypto_book"}
 
@@ -51,9 +52,33 @@ _SECRET_RE = [
 ]
 
 
+_BARE_HEX64 = re.compile(r"(?<![0-9a-fA-Fx])[0-9a-fA-F]{64}(?![0-9a-fA-F])")       # a private key without its 0x (lane E1)
+
+
+def _topics() -> list:
+    """The configured ntfy topic and the path of APEX_ALERT_URL: whoever has either can read and send the owner's alerts."""
+    out = []
+    try:
+        from urllib.parse import urlsplit
+        from apex import alert_config as AC
+        t = str(AC.load().get("topic") or "").strip()
+        if t:
+            out.append(t)
+        env = os.environ.get("APEX_ALERT_URL", "").strip()
+        tail = urlsplit(env).path.strip("/") if env else ""
+        if tail:
+            out.append(tail)
+    except Exception:
+        pass
+    return [t for t in out if len(t) >= 6]
+
+
 def redact(text: str) -> str:
     for rx, rep in _SECRET_RE:
         text = rx.sub(rep, text)
+    text = _BARE_HEX64.sub("[redacted-64-hex]", text)
+    for t in _topics():
+        text = text.replace(t, "[alert-topic]")
     return text
 
 

@@ -14,10 +14,10 @@ import pytest
 import yaml
 
 COMPOSE = Path("deploy/compose.yml")
-TODAY = {"owner", "recorder", "tick", "watch", "outcome-trades", "outcome-books"}        # the one-shot owner step and the five services
+TODAY = {"owner", "recorder", "tick", "watch", "outcome-trades", "outcome-books", "quiet-alert"}   # the one-shot owner step and the six services
 PROFILED = {"mainnet": "python -m deploy.mainnet_start", "app": "python -m apex.app", "twin": "python -m apex.live.twin_exec --paper --loop",
             "fullrate": "python -m apex.fullrate --loop"}
-SHARED = ["../data:/app/data", "../state:/app/state", "../logs:/app/logs"]
+SHARED = ["../data:/app/data", "../state:/app/state", "../logs:/app/logs", "../reports:/app/reports"]
 NOW = pd.Timestamp("2026-11-17T12:00:00+00:00")
 
 
@@ -100,7 +100,8 @@ def test_nothing_in_deploy_looks_like_a_key():
 
 def compose(*args: str, env: dict = None) -> subprocess.CompletedProcess:
     import os
-    return subprocess.run(["docker", "compose", "-f", str(COMPOSE), *args], capture_output=True, text=True, timeout=120, env={**os.environ, **(env or {})})
+    return subprocess.run(["docker", "compose", "-f", str(COMPOSE), *args], capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "APEX_HOST_ID": "tokyo-test", **(env or {})})
 
 
 @pytest.fixture
@@ -126,6 +127,82 @@ def test_docker_compose_refuses_the_mainnet_profile_without_the_servers_env_file
     there = compose("--profile", "mainnet", "config", "--services", env={"APEX_MAINNET_ENV_FILE": str(f)})
     assert there.returncode == 0 and set(there.stdout.split()) == TODAY | {"mainnet"}, there.stderr
     assert compose("config", "--quiet", env={"APEX_MAINNET_ENV_FILE": str(tmp_path / "absent.env")}).returncode == 0    # no profile: the file is not needed
+
+
+def test_docker_compose_refuses_to_start_without_a_host_id(docker_compose):
+    r = compose("config", "--quiet", env={"APEX_HOST_ID": ""})
+    assert r.returncode != 0 and "APEX_HOST_ID" in r.stderr
+
+
+# ------------------------------------------------------------------------------------------------ 2026-11-18: lane E2
+def test_the_host_id_has_no_shared_default_and_is_given_to_every_service_that_compares_it_with_armed():
+    """Until 2026-11-18 every server defaulted to "apex-server", so a second server from the same files took the first one's name."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert ":-apex-server" not in text and "APEX_HOST_ID:-" not in text
+    s = services()
+    for name in ("tick", "quiet-alert", "mainnet", "app"):
+        assert s[name]["environment"]["APEX_HOST_ID"].startswith("${APEX_HOST_ID:?"), name
+
+
+def test_the_quiet_loop_watcher_runs_without_a_profile_and_without_a_key():
+    c = services()["quiet-alert"]
+    assert c["command"] == "python -m apex.live.quiet_alert --loop" and not c.get("profiles")
+    assert c["restart"] == "always" and c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
+    assert not any(str(k).startswith("HL_") for k in c["environment"]) and "env_file" not in c
+    assert c["volumes"] == SHARED
+
+
+def test_every_continuous_service_has_a_healthcheck_and_reports_are_mounted():
+    s = services()
+    held = {"watch": "fast_watch", "outcome-trades": "hl_outcomes_trades", "outcome-books": "hl_outcomes_record", "quiet-alert": "quiet_alert",
+            "twin": "twin_exec", "fullrate": "fullrate"}
+    from apex import singleton
+    for name, lock in held.items():
+        assert s[name]["healthcheck"]["test"] == ["CMD", "python", "-m", "apex.singleton", "held", lock] and lock in singleton.NAMES
+    for name in ("recorder", "tick", "app"):
+        assert s[name]["healthcheck"]["test"][:3] == ["CMD", "python", "-c"]
+    assert "state/fund/hl_tick.json" in s["tick"]["healthcheck"]["test"][-1]
+    for name, c in s.items():
+        if name not in ("owner", "mainnet"):
+            assert c["healthcheck"]["interval"] and c["healthcheck"]["retries"], name
+        if name != "app":
+            assert "../reports:/app/reports" in c["volumes"], name
+    assert "/app/reports" in s["owner"]["command"]
+
+
+def test_the_healthcheck_commands_run(tmp_path, monkeypatch):
+    """The recorder's and the tick's checks are Python one-liners: run them against a fresh and a stale folder."""
+    import os, time
+    s = services()
+    monkeypatch.chdir(tmp_path)
+    rec, tick = s["recorder"]["healthcheck"]["test"][-1], s["tick"]["healthcheck"]["test"][-1]
+    run = lambda code: subprocess.run([sys.executable, "-c", code], capture_output=True).returncode
+    assert run(rec) == 1 and run(tick) == 1                                         # nothing yet
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    f = tmp_path / "data" / "hl" / "tape" / "trades" / day / "05.csv.gz"
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"x")
+    (tmp_path / "state" / "fund").mkdir(parents=True)
+    (tmp_path / "state" / "fund" / "hl_tick.json").write_text(json.dumps({"at": pd.Timestamp.now(tz="UTC").isoformat()}))
+    assert run(rec) == 0 and run(tick) == 0
+    old = time.time() - 3 * 3600
+    os.utime(f, (old, old))
+    (tmp_path / "state" / "fund" / "hl_tick.json").write_text(json.dumps({"at": (pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=3)).isoformat()}))
+    assert run(rec) == 1 and run(tick) == 1
+
+
+def test_the_handover_is_a_script_that_refuses_an_armed_pc_and_writes_the_marker_the_pc_reads():
+    ps = Path("deploy/pc_handover.ps1").read_text(encoding="utf-8")
+    ops = Path("scripts/apex_ops.ps1").read_text(encoding="utf-8")                   # the armed check is shared with install_deps.ps1
+    assert 'state\\mainnet\\ARMED' in ops and "held mainnet" in ops and '. (Join-Path $root "scripts\\apex_ops.ps1")' in ps
+    assert ps.index("$why = Get-ArmedReason $root $py") < ps.index("Disable-ScheduledTask -TaskName $t")
+    for task in ("APEX keepalive", "APEX fund", "APEX recorder"):
+        assert f'"{task}"' in ps
+    assert 'state\\HANDED_OVER.json' in ps and "Undo" in ps
+    for reader in ("scripts/keepalive.ps1", "scripts/install_all_tasks.ps1", "scripts/evidence_backup.py"):
+        assert "HANDED_OVER.json" in Path(reader).read_text(encoding="utf-8"), reader
+    bat = Path("deploy/pc_handover.bat").read_bytes()
+    assert b"\r\n" in bat and b"-Verb RunAs" in bat and b"pc_handover.ps1" in bat
 
 
 # ------------------------------------------------------------------------------------------------ the start guard: the key

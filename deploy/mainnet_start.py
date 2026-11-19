@@ -67,12 +67,9 @@ def short(address: str) -> str:
 
 
 def agent_of(key: str) -> Optional[str]:
-    """The public address a private key signs as, or None when it is not a private key."""
-    from eth_account import Account
-    try:
-        return str(Account.from_key(key).address).lower()
-    except Exception:                                # eth_account raises several types; the message is dropped so nothing derived from the key is printed
-        return None
+    """The public address a private key signs as, or None when it is not a private key. The loop's own check before it builds the
+    exchange (mainnet.key_refusal) uses this same function: mainnet.agent_of."""
+    return mn.agent_of(key)
 
 
 def key_problem(env: Mapping[str, str], cfg: dict) -> Optional[str]:
@@ -136,6 +133,9 @@ def mark_key(why: Optional[str], cfg: dict, host: str, now: pd.Timestamp) -> Non
 
 def step(env: Mapping[str, str], host: str, now: pd.Timestamp) -> Optional[str]:
     """One look. None when the loop may start now; otherwise what the owner has to do."""
+    why = mn.host_problem(env) or mn.bad_host(host)  # unnamed in a container, or the old shared default: the loop would refuse it at its first pass
+    if why is not None:
+        return why
     cfg = mn.config()
     why = key_problem(env, cfg)
     mark_key(why, cfg, host, now)

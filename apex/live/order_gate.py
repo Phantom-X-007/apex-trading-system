@@ -39,7 +39,7 @@ from datetime import date
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
-from ..fsutil import replace_retry
+from ..fsutil import read_json_safe, write_durable
 
 GATE_FILE = "order_gate.json"
 TICKETS = "tickets.log"
@@ -59,19 +59,13 @@ def _finite_pos(x) -> bool:
 
 
 def _load(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    """{} when there is none; a damaged file falls back to its .bak, and raises only with neither readable (fsutil.read_json_safe)."""
+    return read_json_safe(Path(path), {}, strict=True)
 
 
 def _save(path: Path, d: dict) -> None:
-    """A temporary file of this write's own, then a replace retried while Windows refuses it (the Control Center reading the file):
-    one PermissionError here used to make the whole cycle reductions only."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
-    try:
-        replace_retry(tmp, path)
-    except OSError:
-        tmp.unlink(missing_ok=True)
-        raise
+    """Durable: flushed to disk before the rename, the last good version kept as .bak (fsutil.write_durable, lane E1)."""
+    write_durable(Path(path), json.dumps(d, indent=1))
 
 
 def _sides(q: float) -> str:

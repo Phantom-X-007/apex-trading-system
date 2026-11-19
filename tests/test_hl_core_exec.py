@@ -487,7 +487,7 @@ def test_a_move_in_the_limit_pass_does_not_use_up_the_days_fresh_trade(tmp_path,
     monkeypatch.setattr(hx, "read_targets", lambda path=None: targets(as_of="2026-11-05"))
     monkeypatch.setattr(hx, "build", lambda testnet, state: (PaperVenue(state, lambda: moved, equity=10_000.0, cost_bp=0.0), hx.PaperSpot(state, cost_bp=0.0)))
     first = hx.run(state=tmp_path, now=later, limits_only=True)
-    assert "moved" in first["trigger"] and first["cycle"].endswith("-limit")
+    assert "moved" in first["trigger"] and "-limit-" in first["cycle"] and first["cycle"].endswith(f"-limit-{first['ran'][14:16]}")     # a limit pass's ids carry the minute
     second = hx.run(state=tmp_path, now=later)
     assert second["trigger"] == "schedule" and second["cycle"] != first["cycle"]     # the same id would make the venue refuse its orders as repeats
 

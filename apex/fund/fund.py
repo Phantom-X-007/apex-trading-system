@@ -19,6 +19,7 @@ from ..desk.execution import Executioner, PaperVenue, Venue
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
 from ..desk.trace import DecisionTrace
 from ..edges import EDGES, hourly_vol, run_edge
+from ..fsutil import read_json_safe, write_durable
 from ..live.control import Control
 from ..live.crypto_book import HL_TAKER_BP, SLEEVES, SLIP_BP
 from .allocator import TARGET_VOL, Allocation, allocate
@@ -129,7 +130,7 @@ class Fund:
         self.flat_reason: Optional[str] = None
         self.control.actions.update({"flatten_all": self._flatten, "kill": self._flatten, "flatten_symbol": lambda sym, why: self._disable(sym)})
         self.state_path = self.dir / "state.json"
-        self.state = json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.exists() else {"peak": 0.0, "day": "", "day_start": 0.0, "last_cycle": None}
+        self.state = read_json_safe(self.state_path, {"peak": 0.0, "day": "", "day_start": 0.0, "last_cycle": None}, strict=True)     # a damaged file: its .bak
 
     def _flatten(self, reason: str) -> str:
         self.flat_reason = reason
@@ -179,9 +180,7 @@ class Fund:
         if d.approved and not result["failed"]:
             st["last_cycle"] = cycle_id
         after_eq, after_pos = self.venue.account() if result["orders"] else (equity, pos)
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(st, indent=2), encoding="utf-8")
-        tmp.replace(self.state_path)
+        write_durable(self.state_path, json.dumps(st, indent=2))     # flushed before the rename, last good kept as .bak (lane E1)
         return self.trace.log("cycle", venue=self.venue.name, cycle_id=cycle_id, data_age_h=round(float(age), 2), equity=round(equity, 2), funding_paid=round(funding, 2), level=cs.level,
                               pods={"budgets": {k: round(v, 4) for k, v in alloc.budgets.items()}, "leverage": round(alloc.leverage, 3), "drawdown_rule": alloc.drawdown_scale, "rule_active": alloc.rule_active, "notes": alloc.notes},
                               book={"gross": round(book.gross, 3), "gross_before_netting": round(book.gross_before_netting, 3), "notes": book.notes + limit_notes, "targets": {k: round(v, 5) for k, v in targets.items()}},

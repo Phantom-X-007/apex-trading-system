@@ -268,7 +268,8 @@ def test_the_state_writers_retry_a_refused_replace_through_their_own_temporary_f
     monkeypatch.setattr(fsutil.os, "replace", refused_twice)
     write(tmp_path)
     write(tmp_path)
-    assert len(tried) == 4 and tried[0] == tried[1] == tried[2] != tried[3]           # retried on its own file; the next write has another
+    assert any(tried.count(n) >= 3 for n in tried) and len(set(tried)) >= 2       # retried on its own file; the next write has another
+                                                                                   # (write_durable also writes <name>.bak first: lane E1)
     assert all(n.endswith(".tmp") and str(os.getpid()) in n for n in tried)
     assert not list(tmp_path.glob("*.tmp")) and [p.name for p in tmp_path.iterdir()]
 

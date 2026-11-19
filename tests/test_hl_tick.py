@@ -1,5 +1,6 @@
 """The server loop: one step failing must not stop the limit checks, and the timing must hold across the hour."""
 import importlib.util
+import json
 import shutil
 import subprocess
 import time
@@ -18,14 +19,105 @@ def test_next_run_is_at_six_thirty_past(now, seconds):
     assert tick.seconds_to_next(pd.Timestamp(now)) == seconds
 
 
-def test_a_failed_step_does_not_stop_the_next():
+def test_a_failed_step_does_not_stop_the_next(tmp_path):
     ran = []
 
     def bad():
         raise ConnectionError("venue down")
 
-    assert tick.once({"a": bad, "b": lambda: ran.append(1) or "ok"}) == {"a": False, "b": True}
+    assert tick.once({"a": bad, "b": lambda: ran.append(1) or "ok"}, health=tmp_path / "health.json", last_pass=tmp_path / "last.json") == {"a": False, "b": True}
     assert ran == [1]
+
+
+def test_a_failed_step_is_recorded_as_fund_tick_records_it_and_cleared_when_it_next_succeeds(tmp_path):
+    """2026-11-18: on a server a failed step was a traceback in the container's log and nothing else; fund_tick (the PC) recorded it in
+    state/fund/health.json, where apex.hl_status's step_lines alerts on it. The same file, the same shape, the same reader."""
+    health, last = tmp_path / "health.json", tmp_path / "last.json"
+    health.write_text(json.dumps({"last_ok": "2026-11-18T01:06:30+00:00", "consecutive_errors": 0}), encoding="utf-8")
+    fail = {"on": True}
+
+    def flaky():
+        if fail["on"]:
+            raise ConnectionError("https://api.example/secret-path down")
+        return "ok"
+
+    for _ in range(2):
+        tick.once({"flaky": flaky, "fine": lambda: "ok"}, health=health, last_pass=last)
+    h = json.loads(health.read_text(encoding="utf-8"))
+    assert h["last_ok"] == "2026-11-18T01:06:30+00:00"                              # fund_tick's own keys are kept
+    assert set(h["failed_steps"]) == {"flaky"} and h["failed_steps"]["flaky"]["count"] == 2
+    assert h["failed_steps"]["flaky"]["type"] == "ConnectionError" and "secret" not in health.read_text(encoding="utf-8")
+    from apex.hl_status import step_lines
+    lines, bad = step_lines(health)
+    assert "flaky" in lines[0] and "2 hours in a row" in bad[0]
+    assert json.loads(last.read_text(encoding="utf-8"))["failed"] == ["flaky"]
+    fail["on"] = False
+    tick.once({"flaky": flaky, "fine": lambda: "ok"}, health=health, last_pass=last)
+    assert json.loads(health.read_text(encoding="utf-8"))["failed_steps"] == {} and step_lines(health) == ([], [])
+    assert json.loads(last.read_text(encoding="utf-8"))["failed"] == []
+
+
+def test_nothing_is_written_when_nothing_failed_and_nothing_was_recorded(tmp_path):
+    tick.once({"fine": lambda: "ok"}, health=tmp_path / "health.json", last_pass=tmp_path / "last.json")
+    assert not (tmp_path / "health.json").exists() and (tmp_path / "last.json").exists()
+
+
+def test_the_server_tick_runs_the_estate_refresh_before_the_stacks_and_the_three_pc_steps(monkeypatch):
+    """estate's bars feed the stacks' bayes_band, chassis and superatr sleeves: after them they traded an hour late (fix/laneF moved it
+    in fund_tick). mainnet_readiness, notices and daily_summary ran on the PC only, so a server's checklist went stale (2026-11-18)."""
+    order = list(tick.STEPS)
+    assert order.index("hl_core_exec") < order.index("estate") < order.index("stack") < order.index("stack_combo")
+    assert order.index("profit_lock") < order.index("mainnet_readiness") < order.index("notices") < order.index("stack_lab")
+    assert order[-1] == "daily_summary" and order.index("hl_health") < order.index("daily_summary")
+    from apex.app import daily, data
+    from apex.live import mainnet
+    monkeypatch.setattr(mainnet, "readiness", lambda: {"ready": False, "items": ["x"]})
+    monkeypatch.setattr(data, "announce", lambda: ["a"])
+    monkeypatch.setattr(daily, "send_if_due", lambda: "sent")
+    monkeypatch.setenv("APEX_TICK_MESSAGES", "1")
+    assert tick.mainnet_readiness() == {"ready": False} and tick.notices() == {"sent": ["a"]} and tick.daily_summary() == "sent"
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "yes", "true"])
+def test_the_server_sends_no_notice_or_summary_until_it_is_told_it_is_the_live_machine(monkeypatch, value):
+    """Review, 2026-11-18: a server started before the PC's handover would send every notice and the daily summary a second time, from
+    the same copied state. One rule: only with APEX_TICK_MESSAGES=1, set in deploy/.env in the handover step (deploy/README.md)."""
+    from apex.app import daily, data
+    sent = []
+    monkeypatch.setattr(data, "announce", lambda: sent.append("n") or ["n"])
+    monkeypatch.setattr(daily, "send_if_due", lambda: sent.append("d") or "sent")
+    if value is None:
+        monkeypatch.delenv("APEX_TICK_MESSAGES", raising=False)
+    else:
+        monkeypatch.setenv("APEX_TICK_MESSAGES", value)
+    assert tick.notices().startswith("off") and tick.daily_summary().startswith("off") and sent == []
+    c = yaml_services()["tick"]["environment"]
+    assert c["APEX_TICK_MESSAGES"] == "${APEX_TICK_MESSAGES:-0}" and c["APEX_HL_CORE_TESTNET"] == "${APEX_HL_CORE_TESTNET:-0}"
+
+
+def yaml_services():
+    import yaml
+    return yaml.safe_load(Path("deploy/compose.yml").read_text(encoding="utf-8"))["services"]
+
+
+@pytest.mark.parametrize("takes_budget", [True, False])
+def test_the_estate_step_passes_its_time_budget_only_where_run_takes_one(monkeypatch, takes_budget):
+    """fix/laneF gives estate_shadow.run a budget_s (fund_tick passes 120 s, as it runs before the stack passes). Asked of the signature,
+    so the server tick works on either side of that merge."""
+    from apex.fund import estate_shadow
+    if takes_budget:
+        def run(state=None, budget_s=None):
+            return {}
+    else:
+        def run(state=None):
+            return {}
+    monkeypatch.setattr(estate_shadow, "run", run)
+    monkeypatch.setattr(estate_shadow, "due", lambda *a, **k: True)
+    seen = []
+    monkeypatch.setattr(tick, "limited", lambda code, *a: seen.append(code) or "ok")
+    assert tick.estate() == "ok"
+    assert ("estate_shadow.run(budget_s=120)" in seen[0]) is takes_budget and ("estate_shadow.run()" in seen[0]) is not takes_budget
+    assert tick.ESTATE_BUDGET_S == 120
 
 
 def test_limits_run_before_scoring_and_the_trade_after_it():
@@ -99,6 +191,11 @@ def test_tick_has_no_mainnet_option():
     """The one step that names it is the quiet-loop backstop, which reads state files and can only alert (2026-11-17). Nothing here
     imports the mainnet module, reads its key or names its loop."""
     src = Path("scripts/hl_tick.py").read_text(encoding="utf-8")
+    # 2026-11-18: the Go live checklist's refresh, as fund_tick runs it: the module's readiness() and nothing else of it, which reads and signs nothing
+    readiness = ('def mainnet_readiness():\n    from apex.live import mainnet as checklist\n'
+                 '    return {"ready": checklist.readiness().get("ready")}')
+    assert src.count(readiness) == 1 and src.count("checklist.") == 1 and src.count(" as checklist") == 1
+    src = src.replace(readiness, "").replace('"mainnet_readiness": mainnet_readiness', "").replace("mainnet_readiness and notices", "")
     assert "mainnet" not in src.replace("There is no mainnet path", "").replace("mainnet_quiet", "")
     assert "HL_MAINNET" not in src and "live.mainnet" not in src and "import mainnet" not in src
     assert src.count("mainnet_quiet") == 4 and "return quiet_alert.backstop()" in src       # the sentence above, the step, and its entry in STEPS
@@ -217,7 +314,9 @@ def test_a_child_past_the_deadline_is_killed_with_its_tree_but_the_forecast_is_s
             pass
 
 
-def test_isolated_marks_a_cut_step_timed_out(capsys):
+def test_isolated_marks_a_cut_step_timed_out(capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(ft, "HEALTH", tmp_path / "health.json")          # note_step records the step: never in the owner's state/fund/health.json
+
     def cut():
         raise ft.TimedOut("killed after 3 s")
     ft.isolated("tape_lab", cut)

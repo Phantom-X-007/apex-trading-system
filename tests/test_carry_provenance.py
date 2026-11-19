@@ -38,6 +38,7 @@ def test_refresh_retains_signal_and_funding_for_coin_outside_latest_top65(tmp_pa
         return pd.DataFrame({"c": 10., "v": v, "h": 11., "l": 9.}, index=idx)
     monkeypatch.setattr(hs, "_candles", candles)
     monkeypatch.setattr(hs, "premium_day", lambda *a: None)
+    monkeypatch.setattr(hs, "same_market", lambda *a, **k: None)          # the Binance identity check (lane F) reads the network
     called = []
     def funding(c, *args):
         called.append(c)
@@ -115,6 +116,7 @@ def _world(tmp_path, monkeypatch, funding):
         return pd.DataFrame({"c": 10., "v": 100., "h": 11., "l": 9.}, index=idx[:n])
     monkeypatch.setattr(hs, "_candles", candles)
     monkeypatch.setattr(hs, "premium_day", lambda *a: None)
+    monkeypatch.setattr(hs, "same_market", lambda *a, **k: None)          # the Binance identity check (lane F) reads the network
     monkeypatch.setattr(hs, "_funding", funding)
     meta = {"universe": [{"name": c} for c in coins[:3]] + [{"name": "GONE", "isDelisted": True}]}
     (tmp_path / "d1").mkdir(exist_ok=True)

@@ -8,13 +8,13 @@ def test_compose_supervises_every_continuous_role_and_keeps_keys_scoped():
     services = {name: s for name, s in every.items() if not s.get("profiles")}     # what `up` starts with no profile: unchanged by the profiled services (tests/test_deploy_server.py)
     expected = {"recorder": "python -m apex.hl_recorder run", "tick": "python scripts/hl_tick.py --loop",
                 "watch": "python -m apex.live.fast_watch --loop", "outcome-trades": "python -m apex.hl_outcomes trades",
-                "outcome-books": "python -m apex.hl_outcomes record"}
+                "outcome-books": "python -m apex.hl_outcomes record", "quiet-alert": "python -m apex.live.quiet_alert --loop"}
     assert set(services) == set(expected) | {"owner"}
     for name, command in expected.items():
         config = services[name]
         assert config["command"] == command and config["restart"] == "always" and config["init"] is True
         assert config["depends_on"]["owner"]["condition"] == "service_completed_successfully"
-    for name in ("recorder", "outcome-trades", "outcome-books"):
+    for name in ("recorder", "outcome-trades", "outcome-books", "quiet-alert"):
         assert "HL_TESTNET_KEY" not in services[name].get("environment", {})
     assert "APEX_STACK_TESTNET" in services["tick"]["environment"]
     assert "APEX_STACK_TESTNET" in services["watch"]["environment"]

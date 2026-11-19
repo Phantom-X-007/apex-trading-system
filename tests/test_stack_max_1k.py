@@ -201,7 +201,7 @@ def test_stack_max_is_unchanged_when_concentration_cannot_drop_a_leg(tmp_path):
             u.go(t, extras=ex, limits=s.LIMITS_MAX, net_cap=(s.NET_CRYPTO_CAP, s.NET_XYZ_CAP), **kw)
         u.go(SUN + 21 * HOUR + pd.Timedelta(minutes=30), extras=ex, limits=s.LIMITS_MAX, limits_only=True, force=True, **kw)
         out = {}
-        for p in sorted(d.iterdir()):
+        for p in sorted(x for x in d.iterdir() if not x.name.endswith((".bak", ".corrupt"))):      # fsutil's copies of earlier versions
             b = p.read_text(encoding="utf-8").replace(str(d), "<STATE>").replace(json.dumps(str(d))[1:-1], "<STATE>")
             if p.name in ("last_run.json", "journal.jsonl"):
                 rows = [json.loads(b)] if p.name == "last_run.json" else [json.loads(x) for x in b.splitlines() if x.strip()]

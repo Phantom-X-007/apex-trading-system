@@ -568,8 +568,9 @@ def test_score_stagger_writes_the_runners_file(tmp_path, monkeypatch):
     assert t["binance_sleeve_perps"]["A"] == pytest.approx(hs.COIN_CAP * 0.5)
 
 
-def test_hourly_capped_uses_its_own_state_and_targets(monkeypatch):
+def test_hourly_capped_uses_its_own_state_and_targets(monkeypatch, tmp_path):
     from apex.live import stack_exec as se
+    monkeypatch.setattr(se, "LOCK", tmp_path / ".lock")             # never the runners' real lock in state/hl_core_exec (lane E1 guard)
     seen = {}
 
     def run(**k):
@@ -776,8 +777,9 @@ def test_the_netted_book_is_both_signals_and_differs_from_carry_alone(tmp_path, 
     assert against.any() and (x[against].abs() < hs.COIN_CAP).all()
 
 
-def test_hourly_netted_uses_its_own_state_and_targets(monkeypatch):
+def test_hourly_netted_uses_its_own_state_and_targets(monkeypatch, tmp_path):
     from apex.live import stack_exec as se
+    monkeypatch.setattr(se, "LOCK", tmp_path / ".lock")             # never the runners' real lock in state/hl_core_exec (lane E1 guard)
     seen = {}
 
     def run(**k):

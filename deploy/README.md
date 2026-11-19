@@ -2,18 +2,24 @@
 
 Why: the owner's PC was asleep 142 of the last 336 hours and shut down unexpectedly 7 times in 14 days, 5 of them blue screens. Market data missed then is gone for good, and the runner's limits cannot act on a stopped PC. For the real-money pilot the same holds for its stops (docs/ARCHITECTURE_REVIEW.md section A).
 
-**Status, 2026-11-17: prepared, not rented.** No server exists, no account was created, nothing was deployed. The compose file passes `docker compose config --quiet` for every profile (always with `--quiet`: without it the mainnet profile prints the key). The image has never been built or run on a Docker engine (see docs/CONTROL_ACCEPTANCE.md), and the code changes the real-money service was waiting for landed on 2026-11-17 (listed under "Real money on the server"); none of it has run on a server.
+**Status, 2026-11-17: prepared, not rented.** No server exists, no account was created, nothing was deployed. The compose file passes `docker compose config --quiet` for every profile (always with `--quiet`: without it the mainnet profile prints the key). The image has never been built or run on a Docker engine (see docs/CONTROL_ACCEPTANCE.md), and the code changes the real-money service was waiting for landed on 2026-11-17 (listed under "Real money on the server"); none of it has run on a server. The changes of 2026-11-18 (the quiet-alert service, healthchecks, `reports/`, the required `APEX_HOST_ID`, the pinned `requirements.lock`) were checked by parsing the file with a YAML loader and running the healthcheck commands outside a container; `docker compose config` was not run on them (no Docker engine where they were made).
 
 ## What runs
 
-With no profile, `docker compose -f deploy/compose.yml up -d --build` starts five continuous services, each with a restart policy, exactly as before. A one-shot `owner` step runs first and hands `data`, `state` and `logs` to the services' user, since folders made or copied as root on a server are otherwise not writable and the recorder would crash-loop:
+With no profile, `docker compose -f deploy/compose.yml up -d --build` starts six continuous services, each with a restart policy. A one-shot `owner` step runs first and hands `data`, `state`, `logs` and `reports` to the services' user, since folders made or copied as root on a server are otherwise not writable and the recorder would crash-loop:
 
 - `recorder`: the market tape. No keys, no orders.
 - `tick`: each hour, paper scoring, the paper runner, and the health checks.
 - `watch`: five-minute limits between hourly passes, sharing the runner lock.
 - `outcome-trades`: public outcome trade capture.
 - `outcome-books`: ten-minute public outcome book snapshots and scoring.
+- `quiet-alert` (since 2026-11-18): the dead-man on an armed real-money loop. It tells the owner when the `mainnet` service has gone quiet for 12 minutes. Reads state files, sends alerts, holds no key; does nothing while nothing is armed. On the PC the keepalive task runs the same watcher.
 
+Every continuous service has a healthcheck, shown by `docker compose -f deploy/compose.yml ps` as healthy or unhealthy: the loops by the lock they hold while alive (`python -m apex.singleton held <name>`), the recorder by a tape file written in the last 15 minutes, the tick by `state/fund/hl_tick.json` (written after every pass) being under 2.5 hours old, the app by an answer on its port. Docker does not restart an unhealthy container by itself; a process that exits is restarted by the restart policy, and the hourly status alerts cover the rest. The tick also records a step that raised in `state/fund/health.json` (`failed_steps`), as the PC's `fund_tick` does, so the status check alerts on it (its text says "read logs/fund_tick.log"; on the server read `docker compose -f deploy/compose.yml logs tick`). Since 2026-11-18 the tick also runs the PC tick's readiness, notices and daily summary steps, and the estate refresh before the stack passes.
+
+`reports/` is mounted too, so the daily report, the ledger's online check and the evidence copy's logs stay on the server's disk.
+
+**`APEX_HOST_ID` is required.** `deploy/.env` must hold `APEX_HOST_ID=<this server's own name>` (for example `tokyo-1`); compose refuses every command without it. It is the name an arming is recorded under. Until 2026-11-18 it defaulted to `apex-server` everywhere, so a second server built from the same files would have carried the first one's name, and the rule that an arming belongs to the machine it names could not tell the two apart. Give each server a name used nowhere else, and never change it while armed.
 Four more services exist and never start unless a profile names them:
 
 | Profile | Service | What it is | Key |
@@ -27,7 +33,28 @@ Set `APEX_STACK_TESTNET` only when a specific stack copy is authorized; the tick
 
 ## What to rent
 
-Any small Linux server with Docker and the compose plugin, in Tokyo: 2 CPUs, 4 GB of memory, 80 GB of disk, x86_64. The tape grew about 0.1 GB a day before the stock and index markets joined it. Expect about twice that, which is still about a year on 80 GB; the `fullrate` profile adds its own files under `data/fullrate` (it has a daily cap and 21-day retention; its size here is not measured).
+Any small Linux server with Docker and the compose plugin, in Tokyo: 2 CPUs, 4 GB of memory, **400 GB of disk**, x86_64.
+
+Disk, corrected 2026-11-18: this README said 80 GB from an early 0.1 GB a day. Measured on the PC since the stock and index markets joined, recorded data grows **about 1 GB a day** (docs/HL_EDGE.md), so 80 GB fills in under three months. Plan 400 GB for a year with headroom, or a smaller disk only together with the pruning below and a check of `Disk free` in the status every week. The `fullrate` profile adds up to 1.5 GB a day kept 21 days (about 32 GB at most). The status check alerts below 20 GB free, where the recorder stops itself.
+
+### Disk: compaction and pruning
+
+Two steps, both from the `apex` folder on the server, both safe to repeat:
+
+1. **Compact** closed days (lossless, docs/TAPE_COMPACTION.md). It keeps every original under `data/hl/_before_compact`, so at first it uses more disk, not less:
+   ```
+   docker compose -f deploy/compose.yml exec -T tick python -m apex.compact --root data/hl/outcomes/trades --format jsonl --apply --min-age-days 2 --backup data/hl/_before_compact/outcomes_trades
+   docker compose -f deploy/compose.yml exec -T tick python -m apex.compact --root data/hl/tape --apply --min-age-days 2 --backup data/hl/_before_compact/tape
+   ```
+2. **Prune** the kept originals once they are older than N recorded days (default 30, never under 7) and their compacted copy exists (`scripts/prune_data.py`; a dry run without `--apply`). Raw outcome trade `.jsonl` files and tape hours whose `.jsonl.xz` / recompressed / `.parquet` copy is in place are the only things it deletes:
+   ```
+   docker compose -f deploy/compose.yml exec -T tick python scripts/prune_data.py --days 30            # what would go
+   docker compose -f deploy/compose.yml exec -T tick python scripts/prune_data.py --days 30 --apply
+   ```
+   As a weekly cron line on the host (`crontab -e`), after the compaction lines above:
+   `30 3 * * 0 cd ~/apex && docker compose -f deploy/compose.yml exec -T tick python scripts/prune_data.py --days 30 --apply >> logs/prune.log 2>&1`
+
+Pruning removes only duplicates of what compaction already holds, so the history still grows by the compacted size (about 40 to 95 % of the raw size depending on the kind, docs/TAPE_COMPACTION.md). It slows the growth; it does not stop it.
 
 Why Tokyo: Hyperliquid's validators are there, so a read takes about 5 ms instead of 126 ms from Bali (ARCHITECTURE_REVIEW). Uptime is the reason; latency is the by-product.
 
@@ -37,7 +64,7 @@ On AWS, read from AWS's own pages on 2026-11-17:
 - **`t3.medium` is 2 vCPUs and 4 GiB**, x86_64. It is a burstable type: a baseline CPU share, bursting on CPU credits. [EC2 general purpose specifications](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html) If the hourly scoring pass (about 15 minutes of CPU) runs it out of credits, move to a non-burstable 2-vCPU type.
 - Not checked: prices, and whether a given type is offered in every zone. Look in the console before choosing.
 
-x86_64 rather than ARM because the image installs wheels only (`--only-binary :all:`) and that set has only ever been installed on x86_64.
+x86_64 rather than ARM because the image installs wheels only (`--only-binary :all:`) and that set has only ever been installed on x86_64. The pinned set (`requirements.lock`) was made without network, so whether each version has a manylinux wheel was not checked where it was made: run `python scripts/check_lock_wheels.py` on a machine with internet before the first build, and after every new lock.
 
 Check first that Hyperliquid may be used from the server's country. This was not checked for Japan.
 
@@ -62,7 +89,7 @@ Stop the PC's loops first when the testnet copy or a real-money loop is running 
 `state/` on the PC holds things that must not travel. Pack it without them:
 
 ```
-tar -czf state.tgz --exclude=state/mainnet/run.ps1 --exclude=state/testnet/run.ps1 --exclude=state/mainnet/ARMED --exclude=state/mainnet/ARMED.host --exclude=state/mainnet/server_key.json --exclude=state/locks --exclude=state/app/token --exclude=state/app/remote.json state
+tar -czf state.tgz --exclude=state/HANDED_OVER.json --exclude=state/mainnet/run.ps1 --exclude=state/testnet/run.ps1 --exclude=state/mainnet/ARMED --exclude=state/mainnet/ARMED.host --exclude=state/mainnet/server_key.json --exclude=state/locks --exclude=state/app/token --exclude=state/app/remote.json state
 tar -tzf state.tgz | findstr run.ps1
 ```
 
@@ -82,9 +109,10 @@ scp -r data/hl <server>:apex/data/      # includes data/hl/xyz. Without it, run 
 
 The exclusions were tested with GNU tar; Windows ships a different tar, so the `findstr` check is not optional. Delete `state.tgz` on the PC afterwards.
 
-Start it, on the server, from the `apex` folder:
+Start it, on the server, from the `apex` folder. First name the server (once; see "What runs"):
 
 ```
+echo "APEX_HOST_ID=tokyo-1" >> deploy/.env
 docker compose -f deploy/compose.yml up -d --build
 docker compose -f deploy/compose.yml exec tick python -m apex.hl_status
 ```
@@ -99,25 +127,47 @@ Those alerts run on the server, so they cannot say the server itself has stopped
 
 ## Testnet
 
-In `deploy/.env` on the server, never in the repo or in chat. Use a wallet made only for testnet:
+**Not before the handover.** Until the PC has been handed over ("After it is running" below), start the server with `APEX_HL_CORE_TESTNET=0`
+and no testnet lines (the compose default), and with `APEX_TICK_MESSAGES=0` (also the default): the PC still trades the testnet account
+and sends the owner's notices and daily summary, and one account must never have two machines, nor the owner two copies of each message.
+
+Then, in `deploy/.env` on the server, never in the repo or in chat. Use a wallet made only for testnet:
 
 ```
 APEX_HL_CORE_TESTNET=1
 HL_TESTNET_ADDRESS=...
 HL_TESTNET_KEY=...
+APEX_TICK_MESSAGES=1        # the server now sends the notices and the daily summary (scripts/hl_tick.py messages_here)
 ```
+
+and `docker compose -f deploy/compose.yml up -d` to apply it.
 
 ## After it is running
 
-One record only. Once the server's status view reads healthy, stop the PC's tasks so two runners do not diverge:
+One record only, and one machine per account. Once the server's status view reads healthy, on the PC double-click **`deploy\pc_handover.bat`** (it asks for administrator rights). It:
 
-```
-Disable-ScheduledTask -TaskName "APEX fund"
-Disable-ScheduledTask -TaskName "APEX recorder"
-Disable-ScheduledTask -TaskName "APEX keepalive"     # it restarts the testnet loop and the watch
-```
+- refuses while the PC is armed for real money or its mainnet loop runs (flatten and disarm first: "The order" below);
+- takes the runners' state lock (both its token file `.lock` and the operating-system lock on `.lock.os.lock`, opened and locked even before the engine has made it), waiting up to 15 minutes for a pass placing orders; if it cannot, it exits having changed nothing;
+- writes `state\HANDED_OVER.json` first, then disables the PC tasks the server replaces (APEX keepalive, APEX fund, APEX recorder, and APEX outcomes / outcome trades / fullrate where installed), stops the running recorder, outcome and fullrate tasks (never a running fund pass), waits up to 2 minutes for a keepalive run in progress to end, and stops the PC's testnet copy, five-minute watch and the outcome and full-rate recorders keepalive started (only a process `apex.singleton` reports alive), then lets the lock go. The marker is saved again after each task it disables.
+
+While `state\HANDED_OVER.json` is there the PC's keepalive starts neither loop and makes no evidence copy, "APEX Install Tasks.bat" installs no trading task, and `scripts/evidence_backup.py` refuses to push from the PC (the server's copy is the live one).
+
+The Control Center and the crypto paper book keep running on the PC; the paper book (`scripts/paper_tick.py`) does not run on the server. `deploy\pc_handover_undo.bat` gives the PC its role back, after the server has been stopped the same way and its state copied back.
 
 Copy the tape back to the PC when research needs it. A gap between the PC's last tape and the server's first cannot be filled.
+
+## Backups off the server
+
+The server is one disk at one provider. Two copies leave it:
+
+1. **The evidence copy** (`state/`, the forward record) runs on the server as it ran on the PC, hourly from 02:00 UTC until the day's copy succeeds, from the host's cron (the image has no git, and the script needs only Python's standard library and git, which the host has). Push it to a **separate private repository** made for it (for example `apex-evidence`) with a **deploy key that has write access to that repository only**, so the server never holds a credential for the code. Then on the host:
+   ```
+   ssh-keygen -t ed25519 -N "" -f ~/.ssh/apex_evidence          # add ~/.ssh/apex_evidence.pub as a write deploy key of the evidence repository
+   # crontab -e:
+   5 * * * * cd ~/apex && GIT_SSH_COMMAND="ssh -i ~/.ssh/apex_evidence -o IdentitiesOnly=yes" APEX_EVIDENCE_REMOTE=git@github.com:<owner>/apex-evidence.git APEX_EVIDENCE_DIR=$HOME/apex-evidence python3 scripts/evidence_backup.py --push --if-due >> reports/evidence/$(date -u +\%F).txt 2>&1
+   ```
+   Its result is `state/app/backup_status.json` (the contract is in the script's docstring); a file over 50 MB, a push that fails, or a copy with more than 20 % fewer files than the last one is reported there, and the last of these is refused unless `state/app/BACKUP_FORCE` exists. If the PC's evidence branch was in the code repository, seed the new repository from it once (`git push git@github.com:<owner>/apex-evidence.git origin/evidence:refs/heads/evidence` from the PC), so the server's first copy is compared against it.
+2. **The tape** (`data/hl`) is too large for git. Copy it to storage at another provider (for example `rclone sync data/hl remote:apex-tape` weekly, or the provider's own snapshot product); without it a lost server loses the market history, which cannot be downloaded again.
 
 ## The app, over Tailscale
 
@@ -143,7 +193,7 @@ Nothing here is needed for paper or testnet. Do none of it until the owner has d
 
 ### What must land in code first
 
-Found on 2026-11-17 while preparing this. **All four landed in code the same day** (`apex/singleton.py`, `mainnet.key_in_place`, `scripts/hl_tick.py`, the machine name in `ARMED`), so the `mainnet` profile is no longer inert by construction: what stands between this file and real orders is the env file, the owner's entries in the server's app, and arming. They are kept here as what the server path depends on. Still missing: a compose service for the quiet-loop watcher (`python -m apex.live.quiet_alert --loop`); until it exists a server's hourly tick is the only thing that notices a quiet armed loop.
+Found on 2026-11-17 while preparing this. **All four landed in code the same day** (`apex/singleton.py`, `mainnet.key_in_place`, `scripts/hl_tick.py`, the machine name in `ARMED`), so the `mainnet` profile is no longer inert by construction: what stands between this file and real orders is the env file, the owner's entries in the server's app, and arming. They are kept here as what the server path depends on. The compose service for the quiet-loop watcher (`quiet-alert`) was added on 2026-11-18; before it, a server's hourly tick was the only thing that noticed a quiet armed loop.
 
 1. `python -m apex.live.mainnet --loop` stops with `ValueError: unknown loop 'mainnet'` before its first pass, on any machine: `apex/singleton.py` does not list `mainnet`.
 2. The readiness item "Key launcher in place" looks for `state/mainnet/run.ps1`, the PC's launcher. A server has the env file instead. Do not copy or create a `run.ps1` on the server to turn it green.
@@ -187,21 +237,25 @@ If the pilot has never been armed on the PC, prefer to keep it that way and let 
 4. **Take the key away from the PC.** Approve the server's new API wallet as above, so the PC's is deregistered, and delete the key from `state\mainnet\run.ps1`. In the PC app, Check readiness now shows "API wallet approved on the account" red. That is the confirmation that the PC can no longer trade.
 5. **Move the state** as above (the archive leaves `ARMED` and the launchers behind), start the five services and the app, and let the testnet twin run an hour.
 6. **In the server's app**, Go live: enter the account address and the server API wallet's address, Save. Lift Flatten if it came across.
-7. **Create the env file** (above), then `sudo docker compose -f deploy/compose.yml --profile mainnet up -d mainnet`. `sudo docker compose -f deploy/compose.yml logs mainnet` shows `mainnet start is waiting: mainnet is not armed`.
-8. **Arm in the server's app**: Check readiness, Dry run, all green, type the arm phrase. Within 15 seconds the log shows `armed on apex-server: starting the mainnet loop`. The first full pass is at the next :25.
+7. **Name this server.** In `deploy/.env` set `APEX_HOST_ID=` to a name no other machine uses (for example `tokyo-1`; never `apex-server`, the old shared default, which the loop now refuses). Its orders and protective stops carry this name, so another machine's on the same account are seen and HALT the loop.
+   **Create the env file** (above), then `sudo docker compose -f deploy/compose.yml --profile mainnet up -d mainnet`. `sudo docker compose -f deploy/compose.yml logs mainnet` shows `mainnet start is waiting: mainnet is not armed`.
+8. **Arm in the server's app**: Check readiness, Dry run, all green, type the arm phrase. Within 15 seconds the log shows `armed on <your APEX_HOST_ID>: starting the mainnet loop`. The first full pass is at the next :25 (or at once, if it is past :25 and this hour has had none).
 
 Going back to the PC, or to another server, is the same eight steps in the other direction.
+
+Two checks guard a move. **Arming waits** while protective stops placed by the other machine still rest on the account (readiness line "No other machine's stops resting on the account"): Flatten on that machine, or cancel them on app.hyperliquid.xyz: a disarm from the app leaves its stops resting. A failed read of the open orders shows as its own line, "Open orders could not be read: check again". **Once armed**, every pass reads the account's fills of the last 6 hours, but only those after this machine's `ARMED` time and after it began recording the order ids it sends (`state/mainnet/sent_cloids.jsonl`, 7 days). A fill in that window under an id this machine did not send (another machine's, or an older copy of the loop) writes HALT and alerts. So the old machine's last orders, made before you armed here, never halt the new one; any order it sends after you armed here does. Fills without an id (yours, by hand) are never flagged.
 
 ### What the start guard does (`deploy/mainnet_start.py`)
 
 The `mainnet` service does not start the loop directly. It waits, and its log says for what:
 
-- the env file's key must be the API wallet the server's app names (and not the account's own key);
+- `APEX_HOST_ID` must be set, and not to `apex-server` (the old default every server shared). The loop refuses the same, and its order and stop ids carry this name: a fill on the account under another machine's name writes HALT and alerts;
+- the env file's key must be the API wallet the server's app names (and not the account's own key). The loop checks this again before it builds the exchange, on the PC too;
 - the account must be armed, **on this server**. An `ARMED` file is accepted when the guard sees it within 10 minutes of its own timestamp, and is then pinned to this host in `state/mainnet/ARMED.host`. An `ARMED` that arrived with a copy of another machine's state has no pin and is refused until the owner disarms and arms again here.
 
 A restart, a crash or a reboot of an armed server finds its pin and starts the loop at once. If the service was down for more than 10 minutes when the owner armed, it asks for a disarm and a new arming; the account is still flat then.
 
-What it cannot see: **a clone.** A disk snapshot or machine image of an armed server holds the env file, `ARMED` and the pin, and would start a second armed loop when booted. Disarm before imaging the server, and never boot a copy of it.
+What it cannot see: **a clone.** A disk snapshot or machine image of an armed server holds the env file, `ARMED` and the pin, and would start a second armed loop when booted. (Its orders would carry the same `APEX_HOST_ID`, so the foreign-fill check cannot tell the two apart either.) Disarm before imaging the server, and never boot a copy of it.
 
 ### Stopping
 
@@ -241,11 +295,14 @@ Run drills 1 to 3 before any real money is on the server, and write the results 
 docker compose -f deploy/compose.yml down
 ```
 
+Compose refuses every command without `APEX_HOST_ID`, stopping included. If `deploy/.env` is missing or broken, stop with any name:
+`APEX_HOST_ID=stop docker compose -f deploy/compose.yml --profile mainnet --profile app down`, or `docker stop $(docker ps -q)`.
+
 Name any profile that is running (`--profile mainnet --profile app ...`) to be sure its service is included, and read "Stopping" first if the mainnet loop is armed.
 
 ## Not covered
 
 - Hyperliquid's API being down: the limits can't act then, wherever this runs.
-- The server's disk or provider failing: back up `state/` and `data/hl/tape`, and see "If the server is lost while armed".
-- An alert when the armed loop goes quiet, and stops resting on the exchange: other work (SPEC lanes L3 and L2). Neither is wired into this folder.
+- The server's disk or provider failing: see "Backups off the server" and "If the server is lost while armed".
+- Stops resting on the exchange: other work (SPEC lane L2). The quiet-loop alert is the `quiet-alert` service.
 - Whether real money should run at all: that still needs the forward verdict, a passed testnet run and the owner's decision. This folder only makes the place ready.

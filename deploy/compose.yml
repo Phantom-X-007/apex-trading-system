@@ -1,7 +1,18 @@
 # docker compose -f deploy/compose.yml up -d --build
-# With no profile this starts the five paper and testnet services below and nothing else, as before 2026-11-17. Each restarts by itself after a
-# crash or a server reboot. Paper only unless APEX_HL_CORE_TESTNET=1 is set.
-# Four more services sit behind profiles and never start unless the owner names one (deploy/README.md): mainnet (real money), app, twin, fullrate.
+# With no profile this starts the six paper and testnet services below and nothing else: the five of 2026-11-17 and, since 2026-11-18, the
+# quiet-loop watcher (it does nothing until the server is armed). Each restarts by itself after a crash or a server reboot. Paper only unless
+# APEX_HL_CORE_TESTNET=1 is set. Four more services sit behind profiles and never start unless the owner names one (deploy/README.md):
+# mainnet (real money), app, twin, fullrate.
+# deploy/.env must set APEX_HOST_ID (this server's own name, e.g. tokyo-1): compose refuses to start without it. Until 2026-11-18 it defaulted
+# to "apex-server" on every server, so a second server built from the same files took the first one's name and its arming (deploy/README.md).
+# Healthchecks show in `docker compose ps` (healthy / unhealthy). Docker does not restart an unhealthy container by itself; the restart policy
+# covers a process that exits, and hl_status's alerts cover the rest.
+x-health: &health
+  interval: 5m
+  timeout: 60s
+  retries: 3
+  start_period: 10m
+
 x-apex: &apex
   build:
     context: ..
@@ -14,6 +25,7 @@ x-apex: &apex
     - ../data:/app/data
     - ../state:/app/state
     - ../logs:/app/logs
+    - ../reports:/app/reports   # the daily report, the ledger's online check and the evidence logs, kept on the server's disk
   logging:
     driver: json-file
     options:
@@ -25,7 +37,7 @@ services:
     <<: *apex
     user: root
     restart: "no"
-    command: chown -R 1000:1000 /app/data /app/state /app/logs
+    command: chown -R 1000:1000 /app/data /app/state /app/logs /app/reports
 
   recorder:
     <<: *apex
@@ -33,6 +45,9 @@ services:
       owner:
         condition: service_completed_successfully
     command: python -m apex.hl_recorder run
+    healthcheck:              # a tape file of this or the last UTC day written in the last 15 minutes
+      <<: *health
+      test: ["CMD", "python", "-c", "import pathlib,sys,time; d=[time.strftime('%Y-%m-%d', time.gmtime(time.time()-k)) for k in (0, 3600)]; t=max((p.stat().st_mtime for x in d for p in pathlib.Path('data/hl/tape').glob('*/'+x+'/*')), default=0); sys.exit(0 if time.time()-t < 900 else 1)"]
 
   tick:
     <<: *apex
@@ -40,10 +55,16 @@ services:
       owner:
         condition: service_completed_successfully
     command: python scripts/hl_tick.py --loop
+    healthcheck:              # hl_tick writes state/fund/hl_tick.json after every pass; a pass can take 45 minutes and the next starts within the hour
+      <<: *health
+      start_period: 90m
+      test: ["CMD", "python", "-c", "import json,sys,time,datetime as d; t=d.datetime.fromisoformat(json.load(open('state/fund/hl_tick.json'))['at']).timestamp(); sys.exit(0 if time.time()-t < 2.5*3600 else 1)"]
     environment:
+      APEX_HOST_ID: ${APEX_HOST_ID:?set APEX_HOST_ID in deploy/.env to this server's own name}   # the hourly quiet-loop backstop and the readiness step compare it with ARMED
       APEX_ALERT_URL: ${APEX_ALERT_URL:-}
       APEX_HEARTBEAT_URL: ${APEX_HEARTBEAT_URL:-}
-      APEX_HL_CORE_TESTNET: ${APEX_HL_CORE_TESTNET:-0}
+      APEX_TICK_MESSAGES: ${APEX_TICK_MESSAGES:-0}    # 1 only after the PC's handover: until then the PC sends the notices and the daily summary
+      APEX_HL_CORE_TESTNET: ${APEX_HL_CORE_TESTNET:-0}  # 0 until the PC's handover (deploy/README.md): one machine per account
       APEX_STACK_TESTNET: ${APEX_STACK_TESTNET:-}
       HL_TESTNET_ADDRESS: ${HL_TESTNET_ADDRESS:-}
       HL_TESTNET_KEY: ${HL_TESTNET_KEY:-}
@@ -54,6 +75,9 @@ services:
       owner:
         condition: service_completed_successfully
     command: python -m apex.live.fast_watch --loop
+    healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
+      <<: *health
+      test: ["CMD", "python", "-m", "apex.singleton", "held", "fast_watch"]
     environment:
       APEX_STACK_TESTNET: ${APEX_STACK_TESTNET:-}
       HL_TESTNET_ADDRESS: ${HL_TESTNET_ADDRESS:-}
@@ -65,6 +89,9 @@ services:
       owner:
         condition: service_completed_successfully
     command: python -m apex.hl_outcomes trades
+    healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
+      <<: *health
+      test: ["CMD", "python", "-m", "apex.singleton", "held", "hl_outcomes_trades"]
 
   outcome-books:
     <<: *apex
@@ -72,6 +99,23 @@ services:
       owner:
         condition: service_completed_successfully
     command: python -m apex.hl_outcomes record
+    healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
+      <<: *health
+      test: ["CMD", "python", "-m", "apex.singleton", "held", "hl_outcomes_record"]
+
+  quiet-alert:              # the dead-man on an armed real-money loop: tells the owner when it has gone quiet for 12 minutes. It reads state files and
+    <<: *apex               # sends alerts; no key, no orders. On the PC the keepalive task starts it; here it was missing until 2026-11-18, so only the
+    depends_on:             # hourly tick's backstop would have noticed a dead mainnet service, up to an hour late (deploy/README.md)
+      owner:
+        condition: service_completed_successfully
+    command: python -m apex.live.quiet_alert --loop
+    healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
+      <<: *health
+      test: ["CMD", "python", "-m", "apex.singleton", "held", "quiet_alert"]
+    environment:
+      APEX_HOST_ID: ${APEX_HOST_ID:?set APEX_HOST_ID in deploy/.env to this server's own name}   # an ARMED made on another machine is not this server's to watch
+      APEX_ALERT_URL: ${APEX_ALERT_URL:-}
+      APEX_HEARTBEAT_URL: ${APEX_HEARTBEAT_URL:-}
 
   # ------------------------------------------------------------------------------------------------ off unless a profile names them
   # docker compose -f deploy/compose.yml --profile <name> up -d <service>. Read deploy/README.md first: the mainnet one is real money.
@@ -91,12 +135,13 @@ services:
       - path: ${APEX_MAINNET_ENV_FILE:-/etc/apex/mainnet.env}
         required: true
     environment:
-      APEX_HOST_ID: ${APEX_HOST_ID:-apex-server}      # which machine armed: a container's own hostname changes each time it is rebuilt
+      APEX_HOST_ID: ${APEX_HOST_ID:?set APEX_HOST_ID in deploy/.env to this server's own name}   # which machine armed: a container's own hostname changes each rebuild
       APEX_ALERT_URL: ${APEX_ALERT_URL:-}             # a disarm or a hold reaches the owner's phone
     volumes:                # the three shared folders (a YAML merge replaces a list, so they are repeated) plus the start guard, read-only
       - ../data:/app/data
       - ../state:/app/state
       - ../logs:/app/logs
+      - ../reports:/app/reports
       - ./mainnet_start.py:/app/deploy/mainnet_start.py:ro
 
   app:                      # the Control Center on the server's state: where the owner arms, disarms, halts and flattens the server's loop. No key
@@ -109,9 +154,12 @@ services:
     # `tailscale serve` or an SSH tunnel forwards from inside the owner's tailnet. No port is published to the internet.
     network_mode: host
     command: python -m apex.app
+    healthcheck:              # anything that answers on its loopback port, a refusal for want of the token included, is alive
+      <<: *health
+      test: ["CMD", "python", "-c", "import os,sys,urllib.request as u,urllib.error as e\ntry: u.urlopen('http://127.0.0.1:%s/' % os.environ.get('APEX_APP_PORT', '8766'), timeout=20)\nexcept e.HTTPError: pass\nexcept Exception: sys.exit(1)"]
     environment:
       APEX_APP_PORT: ${APEX_APP_PORT:-8766}           # not the PC app's 8765, so both can be open on the PC through a tunnel
-      APEX_HOST_ID: ${APEX_HOST_ID:-apex-server}
+      APEX_HOST_ID: ${APEX_HOST_ID:?set APEX_HOST_ID in deploy/.env to this server's own name}
       APEX_ALERT_URL: ${APEX_ALERT_URL:-}
 
   twin:                     # the twin-listing arbitrage executor on paper (SPEC lane L5). Public data, no key. Needs apex/live/twin_exec.py to have landed
@@ -121,6 +169,9 @@ services:
       owner:
         condition: service_completed_successfully
     command: python -m apex.live.twin_exec --paper --loop
+    healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
+      <<: *health
+      test: ["CMD", "python", "-m", "apex.singleton", "held", "twin_exec"]
 
   fullrate:                 # full-rate quotes from Hyperliquid and Binance for the speed study (SPEC lane L6). Public data, no key. Needs apex/fullrate.py to have landed
     <<: *apex
@@ -129,3 +180,6 @@ services:
       owner:
         condition: service_completed_successfully
     command: python -m apex.fullrate --loop
+    healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
+      <<: *health
+      test: ["CMD", "python", "-m", "apex.singleton", "held", "fullrate"]

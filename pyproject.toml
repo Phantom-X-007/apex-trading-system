@@ -12,6 +12,7 @@ crypto = ["ccxt>=4.2"]
 llm = ["anthropic>=0.40"]
 ops = ["psutil", "requests", "pyarrow", "websockets"]  # operational audit, HTTP, parquet and public feeds
 dev = ["pytest>=8", "anthropic>=0.40"]       # tests/test_fund.py imports anthropic for its error types
+research = ["statsmodels>=0.14"]            # apex/pairs_arb.py (Engle-Granger coint): research only, no loop or tick imports it
 
 [project.scripts]
 apex = "apex.cli:main"

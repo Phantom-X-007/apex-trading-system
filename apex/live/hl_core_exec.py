@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import secrets
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -27,9 +28,9 @@ from typing import Callable, Dict, Iterable, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach, sent_price
+from ..desk.execution import MARGIN_SKIP, MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach, sent_price
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
-from ..fsutil import replace_retry
+from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
 from .order_gate import OrderGate
 
 TARGETS = Path("state/fund/hl_shadow/hl_core_targets.json")
@@ -250,13 +251,46 @@ def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Opt
 
 
 def _load(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    """The runner file's JSON, {} when there is none. A damaged one (zeros or half a document after a power cut) falls back to its .bak
+    and the owner hears once; only with neither readable does it raise, as before (fsutil.read_json_safe, lane E1 2026-11-18: a torn
+    risk.json failed every hourly pass of its runner)."""
+    p, st = Path(path), {}
+    if p.name != RISK_NAME:
+        return read_json_safe(p, {}, strict=True)
+    d = read_json_safe(p, {}, status=st)
+    if st.get("source") in ("bak", "unreadable"):         # a risk state read from anything but its own file is sticky-tripped (review of
+        d = dict(d) if isinstance(d, dict) else {}         # lane E1): a trip must never be erased by a damaged file, whatever the .bak holds
+        d["tripped"] = d.get("tripped") or (RISK_UNREADABLE_TRIP + (" (its backup was read)" if st["source"] == "bak" else " (no readable backup)"))
+        d["risk_unreadable"] = True
+    return d
 
 
 def _save(path: Path, d: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
-    replace_retry(tmp, path)
+    """A temporary file of this write's own: the mainnet loop and the testnet runners both write margin_modes.json and usdc_rates.json
+    (review, 2026-11-18), and through one shared .tmp name one could move the other's half-written file into place. Durable: flushed to
+    disk before the rename, the last good version kept as .bak (fsutil.write_durable)."""
+    p = Path(path)
+    if p.name == RISK_NAME:
+        set_aside_if_damaged(p)                             # never written over: the damaged bytes are kept for the owner to look at
+        d = {k: v for k, v in d.items() if k != "risk_unreadable"}
+    write_durable(p, json.dumps(d, indent=1))
+
+
+RISK_NAME = "risk.json"
+RISK_UNREADABLE_TRIP = ("risk.json could not be read (damaged, perhaps by a power cut), so it counts as tripped. Look at the copy kept beside it "
+                        "(risk.json.damaged-*), then reset risk.json by hand")
+
+
+def set_aside_if_damaged(p: Path) -> Optional[Path]:
+    """A risk.json that does not read is renamed risk.json.damaged-<UTC time> before anything is written in its place. Never raises."""
+    try:
+        if not is_corrupt(p, tries=1):
+            return None
+        dst = p.with_name(f"{p.name}.damaged-{pd.Timestamp.now(tz='UTC'):%Y%m%dT%H%M%S}")
+        os.replace(p, dst)
+        return dst
+    except OSError:
+        return None
 
 
 def hedge_gap(targets: dict, spot_qty: float, perp_qty: float, px: float, equity: float) -> float:
@@ -280,6 +314,10 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     """resize: HYPE has moved far enough to matter for the short's margin. Stale targets must not block taking that risk down.
     exits: positions that must close this cycle whatever the targets' age, such as a weekend leg at its exit hour. Closing cuts risk.
     tag keeps a limit pass's order ids apart from the scheduled pass later in the same hour, which the venue would refuse as repeats.
+    The hourly pass's ids stay one per hour, so a crash and restart inside the same pass sends the same ids and the venue drops the
+    repeats. A limit pass and a flatten also carry the minute (UTC): they run every five minutes, and their retry within the hour (a
+    flatten that filled in part, a limit cut tried again) went out under the ids of the first try, which the venue refuses as repeats
+    (review of 2026-11-18). A repeat inside the same minute still dedupes; a later one is worked out again from the positions held.
     only_reduce: a pass run only to retry reductions that did not fill (stack_exec's exits_due): these coins may move towards their
     targets if that reduces them, every other leg is held where it is, and the HYPE spot is not traded. A halt still flattens.
     The hedge coin's short moves only when the caller lists it (stack_exec: a margin cut or a HYPE resize in a held pass).
@@ -289,7 +327,8 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     only = None if only_reduce is None else set(only_reduce)
     limits = limits or LIMITS
     state.mkdir(parents=True, exist_ok=True)
-    cycle_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}{tag}"
+    hour_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}"
+    cycle_id = hour_id + tag
     mids = venue.mids()
     px = mids.get(HEDGE_COIN)
     if not px:
@@ -301,6 +340,8 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     _save(state / "risk.json", st)
     if (state / "FLATTEN").exists():
         why = "operator flatten"
+    if why or tag.startswith("-limit"):                     # retried every few minutes: one set of ids a minute, not one an hour
+        cycle_id = f"{hour_id}{tag or '-flatten'}-{now.strftime('%M')}"
     today = str(now.date())
     gate = OrderGate(state, now, limits.max_coin, float(st["day_start"]) if st.get("day") == today and st.get("day_start") is not None else None,
                      MAX_DAY_LOSS if max_day is None else max_day, HEDGE_COIN, label=str(state), venue=venue.name)     # can only take orders away
@@ -433,8 +474,10 @@ def due(state: Path, now: pd.Timestamp) -> bool:
 
 
 def did_its_job(rec: dict) -> bool:
-    """A gate that failed (rec["gate"]["error"]: its record could not be written, say) let only reductions go: not the day's trade."""
-    return (rec["status"] == "traded" and not rec.get("failed") and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
+    """Traded in full. A gate that failed (rec["gate"]["error"]: its record could not be written) let only reductions go, and an
+    opening held back at the margin ceiling (MARGIN_SKIP) leaves the book short: neither is the day's trade, so the next hour tries again."""
+    held_back = any(isinstance(f, dict) and str(f.get("error") or "").startswith(MARGIN_SKIP) for f in rec.get("fills") or [])
+    return (rec["status"] == "traded" and not rec.get("failed") and not held_back and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
             and not (rec.get("gate") or {}).get("error"))
 
 

@@ -118,11 +118,17 @@ BOOK_SKIP = "skipped: nothing to trade against"
 # tiers are small: about $10,000 at 10x, met at gear 5 on 2026-11-17). The testnet copy steps that market's leverage down and the order goes
 # again next cycle. Counted with the venue skips.
 TIER_SKIP = "skipped: at the venue's size limit for this leverage"
+# An opening order in a market the venue lists but will not open in (the mainnet pilot: an isolated-only, delisted or inactive market).
+# A reduction or close in it still goes: what is held can always be taken off. Not sent, so not a failure.
+NOT_OPENABLE = "skipped: not open to new positions on this venue"
+# An opening order the mainnet venue holds back because the account's real margin use would pass its ceiling (mainnet.MARGIN_MAX). Not
+# sent, so not a failure: until 2026-11-18 it read as a failed order, alerted and was re-traded every hour (lane G).
+MARGIN_SKIP = "skipped: real margin use at its ceiling"
 
 
 def is_venue_skip(f) -> bool:
     err = f.get("error") if isinstance(f, dict) else getattr(f, "error", "")
-    return isinstance(err, str) and err.startswith((VENUE_SKIP, BOOK_SKIP, TIER_SKIP))
+    return isinstance(err, str) and err.startswith((VENUE_SKIP, BOOK_SKIP, TIER_SKIP, NOT_OPENABLE, MARGIN_SKIP))
 
 
 class Venue(ABC):
@@ -646,7 +652,10 @@ class Executioner:
             pause = time.sleep
         self.pause = pause
 
-    def plan(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float], tradable: Set[str]) -> Plan:
+    def plan(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float], tradable: Set[str],
+             openable: Optional[Set[str]] = None) -> Plan:
+        """openable: the markets the venue will open or add to (a venue with an openable() method; None: every tradable one). In a
+        tradable market outside it only a reduction or a close is planned."""
         if not isinstance(d, RiskDecision) or not d.approved:
             raise PermissionError("the Executioner only acts on an approved RiskDecision")
         plan = Plan()
@@ -662,11 +671,17 @@ class Executioner:
             closing = tgt == 0.0 and cur != 0.0
             if abs(tgt - cur) * px <= self.band * equity and not closing:   # <= so that "at target" is never an order
                 continue
+            may_open = openable is None or c in openable
             if cur * tgt < 0:                                 # flip: close first, then open the other side
                 plan.orders.append(Order(c, 1 if cur < 0 else -1, abs(cur), True, px, _cloid(d.cycle_id, c, "close")))
-                self._open(plan, d, c, tgt, px, equity, "open")
+                if may_open:
+                    self._open(plan, d, c, tgt, px, equity, "open")
+                else:
+                    plan.skipped[c] = NOT_OPENABLE + ": closed, not opened on the other side"
             elif abs(tgt) < abs(cur):
                 plan.orders.append(Order(c, 1 if cur < 0 else -1, abs(cur) - abs(tgt), True, px, _cloid(d.cycle_id, c, "reduce")))
+            elif not may_open:
+                plan.skipped[c] = NOT_OPENABLE
             else:
                 self._open(plan, d, c, tgt - cur, px, equity, "add")
         plan.orders.sort(key=lambda o: not o.reduce_only)     # reductions first
@@ -711,7 +726,13 @@ class Executioner:
         return skipped, adjusted
 
     def execute(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float]) -> dict:
-        plan = self.plan(d, equity, pos, mids, self.venue.tradable())
+        opener, openable = getattr(self.venue, "openable", None), None
+        if callable(opener):
+            try:
+                openable = set(opener())
+            except Exception:                                   # not known which markets may open: reductions only
+                openable = set()
+        plan = self.plan(d, equity, pos, mids, self.venue.tradable(), openable=openable)
         venue_skipped, adjusted = self._venue_checked(plan, pos)
         gate = None
         if self.gate is not None:

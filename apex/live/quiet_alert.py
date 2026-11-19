@@ -5,8 +5,9 @@ Why
   hangs or cannot reach the exchange, nothing on the PC closes the real positions, and the loop's own alerts stop with it.
 
 What it watches
-  state/mainnet/book/last_watch.json, which stack_exec.run writes after every limit check the loop completes: every 5 minutes, and at the
-  start of each hourly pass. With state/mainnet/ARMED in place and no check completed for more than QUIET_MIN (12) minutes the owner is
+  state/mainnet/alive.json, which mainnet.one_pass writes at the end of every pass that completed: every 5 minutes. (Until lane G's
+  audit it was book/last_watch.json, which stack_exec.run writes before the pass trades, so a pass that crashed after its orders looked
+  alive.) With state/mainnet/ARMED in place and no check completed for more than QUIET_MIN (12) minutes the owner is
   told once, by the path every other alert takes (hl_status.popup: the ntfy topic and the screen). A reminder follows an hour later and
   then at doubling gaps up to every six hours, and one all-clear when a check completes again. Nothing is sent while mainnet is not armed.
   Under HALT the loop does not check limits by design (mainnet.one_pass returns first), so the watch is paused and counts again from the
@@ -16,11 +17,18 @@ Where it runs
   Its own loop, started by the keepalive task, looking every minute:    python -m apex.live.quiet_alert --loop
   The hourly tick calls backstop(): while this loop is not running it makes the same check itself and says once that the watcher is down.
 
+The other loops (lane E1, 2026-11-18)
+  The hourly tick and the testnet loop each write state/app/beat_<source>.json (alert_config.beat) as they run. This loop tells the owner
+  once when one has been quiet for LOOP_QUIET_H, and once when it is back ("the hourly tick is running again after 3 h 12 m"), armed or
+  not. After this PC slept, each loop gets LOOP_QUIET_H from the wake before it counts as quiet.
+
 When the whole PC is off
-  Nothing on the PC can say so. With "deadman": true in state/app/alerts.json (off by default) the loop keeps ONE delayed message waiting
-  on the ntfy server while mainnet is armed: published with X-Delay to <topic>/apex-deadman every DEADMAN_EVERY_MIN minutes, each one
-  replacing the last, so it is only ever delivered if the replacements stop for DEADMAN_AFTER_MIN minutes. On disarm it is deleted. This
-  is ntfy's own documented dead man's switch (docs.ntfy.sh/publish, "Scheduled delivery", read 2026-11-17: a message published with the
+  Nothing on the PC can say so. Whenever a phone topic is set (unless "deadman": false in state/app/alerts.json; until lane E1 it was off
+  unless true, and only while mainnet was armed) the loop keeps ONE delayed message waiting on the ntfy server: published with X-Delay to
+  <topic>/apex-deadman every DEADMAN_EVERY_MIN minutes, each one replacing the last, so it is only ever delivered if the replacements stop
+  for DEADMAN_AFTER_MIN minutes. When the refreshes resume after one was delivered the owner hears "PC back online after 3 h 12 m".
+  Switched off, it is deleted. While this loop is not running the hourly tick keeps one of its own (<topic>/apex-deadman-tick, delivered
+  after TICK_DEADMAN_AFTER_MIN without a tick), which the loop deletes when it runs again. This is ntfy's own documented dead man's switch (docs.ntfy.sh/publish, "Scheduled delivery", read 2026-11-17: a message published with the
   same sequence id replaces a scheduled one; DELETE /<topic>/<sequence_id> cancels it; delays from 10 seconds to 3 days). ntfy.sh allows
   250 messages a day, so the refresh is every 15 minutes (96 a day), not every minute as the documentation's example does.
 
@@ -45,7 +53,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MAINNET = ROOT / "state" / "mainnet"
 ARMED = MAINNET / "ARMED"
 HALT = MAINNET / "HALT"
-WATCH = MAINNET / "book" / "last_watch.json"      # the loop's sign of life: written after every completed limit check
+WATCH = MAINNET / "alive.json"                    # the loop's sign of life: written by mainnet.one_pass at the END of every completed pass
+                                                  # (book/last_watch.json, which stack_exec writes before trading, looked alive after a crash)
 HELD = MAINNET / "held.json"                      # the loop's own note that it is holding (account unreadable, testnet twin unhealthy)
 STATE = MAINNET / "quiet_alert.json"
 
@@ -79,6 +88,12 @@ CHECK_S = 60.0
 # refreshes and five minutes, so one refresh lost to the network does not raise a false alarm.
 DEADMAN_EVERY_MIN = 15.0
 DEADMAN_AFTER_MIN = 35.0
+TICK_DEADMAN_AFTER_MIN = 150.0   # the tick's own: it runs hourly, so two missed hours and a half
+LOOP_QUIET_H = 2.5               # the hourly tick and the testnet loop each beat once an hour
+WAKE_GAP_MIN = 10.0              # a gap this long since this loop's last look: the PC slept, and the other loops get LOOP_QUIET_H from the wake
+LOOPS = {"tick": "the hourly tick (the APEX fund task: paper scoring, the runners' hourly limits, the health alerts)",
+         "testnet": "the testnet loop (python -m apex.live.stack_testnet --loop)"}
+BEATS: Optional[Path] = None     # where the beat files are; None: alert_config.BEATS
 
 
 def _load(p: Path) -> dict:
@@ -118,9 +133,27 @@ def _mins(a: pd.Timestamp, b: pd.Timestamp) -> float:
     return float((a - b) / pd.Timedelta(minutes=1))
 
 
+_SHOWN: set = set()             # messages (by kind) this process has shown on the screen: a retry goes to the phone only
+
+
 def _popup(text: str) -> None:
-    from ..hl_status import popup
-    popup(text)
+    """hl_status.popup, strict: with a phone topic set a message counts as sent only once the phone took it (lane E1), so a message the
+    screen showed is retried for the phone after RETRY_MIN, without showing it on the screen again."""
+    from ..hl_status import AlertFailed, _kind, popup
+    k = _kind(text)[:80]
+    try:
+        popup(text, screen=k not in _SHOWN, strict=True)
+    except AlertFailed as e:
+        if (getattr(e, "channels", None) or {}).get("screen") == "sent":
+            _SHOWN.add(k)
+        raise
+    _SHOWN.discard(k)
+
+
+def _span(minutes: float) -> str:
+    """3 h 12 m, or 41 m."""
+    m = int(round(max(minutes, 0.0)))
+    return f"{m // 60} h {m % 60} m" if m >= 60 else f"{m} m"
 
 
 def _gap(sent: int) -> float:
@@ -228,6 +261,19 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
             out["watcher_down_told"] = told
         elif host != "loop" and st.get("watcher_down_told"):
             out["watcher_down_told"] = True          # a look by hand does not make the tick say it again
+    awake = _ts(st.get("awake_since"))
+    last_look = _ts(st.get("checked"))
+    if last_look is None or awake is None or _mins(now, last_look) > WAKE_GAP_MIN:
+        awake = now                                  # first look, or the PC slept: the other loops count from now
+    out["awake_since"] = awake.isoformat(timespec="seconds")
+    out["loops"] = _loops(st.get("loops") if isinstance(st.get("loops"), dict) else {}, now, awake, send)
+    prev_tdm = st.get("tick_deadman") if isinstance(st.get("tick_deadman"), dict) else {}
+    if host == "tick":
+        out["tick_deadman"] = _tick_deadman(prev_tdm, now, is_armed, send, post, delete)
+    elif host == "loop":
+        out["tick_deadman"] = _cancel_tick_deadman(prev_tdm, now, delete)
+    else:
+        out["tick_deadman"] = prev_tdm
     prev_dm = st.get("deadman") if isinstance(st.get("deadman"), dict) else {}
     if deadman and away:                             # neither refreshed nor cancelled: both act on the one message id the arming machine keeps alive, and a copied
         out["deadman"] = {**prev_dm, "status": f"left alone: mainnet was armed on {away!r}, not this machine"}     # state file can say one of ours is still waiting
@@ -237,18 +283,95 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
     return out
 
 
-def backstop(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], None]] = None, is_running: Callable[[], bool] = running) -> dict:
-    """For the hourly tick: the same check, only while the watcher's own loop is not running. Never schedules the dead-man message."""
+def backstop(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], None]] = None, is_running: Callable[[], bool] = running,
+             post: Optional[Callable] = None, delete: Optional[Callable] = None) -> dict:
+    """For the hourly tick: the same check, only while the watcher's own loop is not running, and then the tick's own dead-man message
+    (TICK_DEADMAN_ID, delivered if no tick replaces it for TICK_DEADMAN_AFTER_MIN). Never schedules the loop's dead-man message."""
     if is_running():
         return {"status": "watched", "by": "the quiet_alert loop"}
-    r = check(now, notify, deadman=False, host="tick")
-    return {k: r.get(k) for k in ("status", "quiet_min", "last_watch", "error", "watcher_down_told")}
+    r = check(now, notify, deadman=False, post=post, delete=delete, host="tick")
+    return {k: r.get(k) for k in ("status", "quiet_min", "last_watch", "error", "watcher_down_told", "tick_deadman")}
+
+
+# ------------------------------------------------------------------------------------------------ the other loops' beats
+def _loops(prev: dict, now: pd.Timestamp, awake: pd.Timestamp, send: Callable[[str], bool]) -> dict:
+    """One alert when the hourly tick or the testnet loop has been quiet for LOOP_QUIET_H, one all-clear when it beats again. Only a
+    loop that has ever beaten (its beat file exists) is watched. Never raises."""
+    out = {}
+    for src, what in LOOPS.items():
+        p = dict(prev.get(src) or {}) if isinstance(prev.get(src), dict) else {}
+        try:
+            seen = _ts(alert_config.last_beat(src, BEATS))
+            if seen is None:
+                continue
+            age = _mins(now, max(seen, awake))
+            if age > LOOP_QUIET_H * 60:
+                p.setdefault("since", seen.isoformat(timespec="seconds"))
+                if not p.get("alerted") and send(f"APEX: {what} has not run for {_span(_mins(now, seen))} (last at {seen:%Y-%m-%d %H:%M} UTC). "
+                                                 "Its alerts and checks are not running. Open the Control Center and restart it, or restart the PC."):
+                    p["alerted"] = now.isoformat(timespec="seconds")
+                out[src] = p
+            elif p.get("alerted"):
+                if not send(f"APEX: {what.split(' (')[0]} is running again after {_span(_mins(seen, _ts(p.get('since')) or seen))}."):
+                    out[src] = p                     # the all-clear is still owed
+        except Exception:
+            if p:
+                out[src] = p
+    return out
+
+
+def _tick_deadman(dm: dict, now: pd.Timestamp, is_armed: bool, send: Callable[[str], bool], post: Optional[Callable], delete: Optional[Callable]) -> dict:
+    """The hourly tick's own delayed message, refreshed each hour while the quiet_alert loop is not running. Never raises."""
+    url = alert_config.deadman_url(seq=alert_config.TICK_DEADMAN_ID)
+    if not url:
+        return {"status": "off"}
+    sent = _ts(dm.get("sent"))
+    stamp = now.isoformat(timespec="seconds")
+    try:
+        if post is None:
+            import requests
+            post = requests.post
+        text = (f"APEX has stopped reporting: this PC, or its internet, went quiet after {now:%H:%M} UTC (no hourly tick since). Alerts from "
+                "the PC cannot reach you meanwhile." + (" Mainnet is ARMED: check the account on app.hyperliquid.xyz." if is_armed else
+                                                         " Check the PC is on and online."))
+        post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "warning", "X-Delay": f"{TICK_DEADMAN_AFTER_MIN:.0f}m"}, timeout=15).raise_for_status()
+        out = {"status": "scheduled", "sent": stamp}
+        owed = dm.get("owed")
+        if sent is not None and _mins(now, sent) > TICK_DEADMAN_AFTER_MIN:
+            owed = f"APEX: PC back online after {_span(_mins(now, sent))} (the hourly tick is running again)."
+        if owed and not send(owed):
+            out["owed"] = owed
+        return out
+    except Exception as e:
+        return {**dm, "tried": stamp, "error": _err(e)}
+
+
+def _cancel_tick_deadman(dm: dict, now: pd.Timestamp, delete: Optional[Callable]) -> dict:
+    """The quiet_alert loop runs again: it keeps its own dead-man message, so the tick's waiting one is deleted. Never raises."""
+    sent = _ts(dm.get("sent"))
+    if sent is None or _mins(now, sent) > TICK_DEADMAN_AFTER_MIN:
+        return {}
+    url = alert_config.deadman_url(even_if_off=True, seq=alert_config.TICK_DEADMAN_ID)
+    if not url:
+        return {}
+    tried = _ts(dm.get("tried"))
+    if tried is not None and _mins(now, tried) < RETRY_MIN:
+        return dm
+    try:
+        if delete is None:
+            import requests
+            delete = requests.delete
+        delete(url, timeout=15).raise_for_status()
+        return {}
+    except Exception as e:
+        return {**dm, "tried": now.isoformat(timespec="seconds"), "error": _err(e)}
 
 
 # ------------------------------------------------------------------------------------------------ the off-machine dead-man message
 def _deadman(dm: dict, now: pd.Timestamp, is_armed: bool, send: Callable[[str], bool], post: Optional[Callable], delete: Optional[Callable]) -> dict:
-    """Keeps one delayed message on the ntfy server while mainnet is armed and the switch is on; cancels it otherwise. Never raises.
-    A refresh is a replacement under one sequence id and a cancel is a DELETE of that id, so repeating either is safe."""
+    """Keeps one delayed message on the ntfy server while the switch is on (by default whenever a topic is set), armed or not; cancels it
+    when switched off. Never raises. A refresh is a replacement under one sequence id and a cancel is a DELETE of that id, so repeating
+    either is safe. The all-clear after a delivered message is retried until it is sent ("owed")."""
     url = alert_config.deadman_url()
     sent, tried = _ts(dm.get("sent")), _ts(dm.get("tried"))
     waiting = sent is not None and _mins(now, sent) <= DEADMAN_AFTER_MIN       # a scheduled message not yet delivered
@@ -256,20 +379,28 @@ def _deadman(dm: dict, now: pd.Timestamp, is_armed: bool, send: Callable[[str], 
         return dm
     stamp = now.isoformat(timespec="seconds")
     try:
-        if is_armed and url:
+        if url:
+            owed = dm.get("owed")
             if sent is not None and _mins(now, sent) < DEADMAN_EVERY_MIN:
+                if owed and send(owed):
+                    return {k: v for k, v in dm.items() if k != "owed"}
                 return dm
             if post is None:
                 import requests
                 post = requests.post
-            text = (f"APEX has stopped reporting: this PC, or the watcher on it, went quiet after {now:%H:%M} UTC with mainnet ARMED. "
-                    "Nothing on the PC may be managing the real account: check it on app.hyperliquid.xyz.")
+            text = (f"APEX has stopped reporting: this PC, or the watcher on it, went quiet after {now:%H:%M} UTC"
+                    + (" with mainnet ARMED. Nothing on the PC may be managing the real account: check it on app.hyperliquid.xyz."
+                       if is_armed else ". Its loops and alerts cannot reach you while it is off or offline: check the PC is on and online."))
             post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "warning", "X-Delay": f"{DEADMAN_AFTER_MIN:.0f}m"}, timeout=15).raise_for_status()
             if sent is not None and not waiting:     # the last one was delivered: the PC or this loop was off for longer than the delay
-                send(f"APEX is reporting again after {_mins(now, sent):.0f} min of silence from this PC. Mainnet is still armed: check the account.")
-            return {"status": "scheduled", "sent": stamp, "delivers": (now + pd.Timedelta(minutes=DEADMAN_AFTER_MIN)).isoformat(timespec="seconds")}
+                owed = (f"APEX: PC back online after {_span(_mins(now, sent))} of silence (reporting again after {_mins(now, sent):.0f} min)."
+                        + (" Mainnet is still armed: check the account." if is_armed else ""))
+            out = {"status": "scheduled", "sent": stamp, "delivers": (now + pd.Timedelta(minutes=DEADMAN_AFTER_MIN)).isoformat(timespec="seconds")}
+            if owed and not send(owed):
+                out["owed"] = owed
+            return out
         if not waiting:
-            return {"status": "off"} if not url else {"status": "idle: mainnet is not armed"}
+            return {"status": "off"}
         cancel = alert_config.deadman_url(even_if_off=True)
         if not cancel:
             return {"status": "not cancelled: the ntfy topic is gone", "sent": dm.get("sent")}

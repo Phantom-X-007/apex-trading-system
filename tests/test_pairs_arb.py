@@ -1,6 +1,7 @@
 """Cluster 245: the pairs rule knows each value at the bar's close. Truncating the data must not change any earlier z, position or weight."""
 import numpy as np
 import pandas as pd
+import pytest
 
 from apex import pairs_arb as pa
 
@@ -64,6 +65,7 @@ def test_rules_of_exit():
 
 
 def test_pick_uses_only_given_data():
+    pytest.importorskip("statsmodels", reason="the research extra (pip install .[research]); not in requirements.lock")
     a, b = _pair()
     rng = np.random.default_rng(1)
     c = pd.Series(np.exp(np.cumsum(rng.normal(0, 0.01, len(a))) + 3), index=a.index)

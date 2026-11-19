@@ -1,14 +1,5 @@
-# Registers "APEX keepalive": at logon and every 15 minutes it runs scripts\keepalive.ps1, which restarts the testnet copy and the
-# five-minute limit watch if either has stopped. Runs as the logged-on user, like the other APEX tasks. Remove with:
+# Superseded on 2026-11-18 by scripts\install_all_tasks.ps1 ("APEX Install Tasks.bat"), which registers "APEX keepalive" to run whether
+# or not anyone is logged on, at startup and every 15 minutes, together with the other APEX tasks. This only hands over to it; it needs
+# an administrator PowerShell, as the S4U tasks do. Remove the task with:
 #   Unregister-ScheduledTask -TaskName "APEX keepalive" -Confirm:$false
-$ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $PSScriptRoot
-$script = Join-Path $root "scripts\keepalive.ps1"
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -WorkingDirectory $root `
-    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`""
-$atLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 15)
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName "APEX keepalive" -Action $action -Trigger $atLogon, $every -Settings $settings -Force | Out-Null
-Get-ScheduledTask -TaskName "APEX keepalive" | Select-Object TaskName, State
+& (Join-Path $PSScriptRoot "install_all_tasks.ps1") -NoPause

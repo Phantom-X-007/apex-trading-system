@@ -36,6 +36,8 @@ def setup(tmp_path, ran_h=1.0, verdict="COLLECTING", run_h=1.0, risk=None, gap=0
 
 
 def test_healthy(tmp_path):
+    from apex import alert_config
+    alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc"})       # phone alerts set up: the dead-man is on by default
     bad = check(**setup(tmp_path), commit_gb=30.0)[1]
     assert all("disk" in x for x in bad)
 
@@ -87,10 +89,11 @@ def test_owner_is_told_once_and_again_only_if_it_returns(tmp_path):
     alert(**kw, **dirs)                                                # same problem, a different number of minutes
     assert len(sent) == 1
     os.utime(next((tmp_path / "tape").rglob("*.gz")))
-    alert(**kw, **dirs)                                                # cleared
+    alert(**kw, **dirs)                                                # cleared: one message saying so (lane E1)
+    assert len(sent) == 2 and sent[1].startswith("APEX: Cleared: the market recorder has stopped")
     os.utime(next((tmp_path / "tape").rglob("*.gz")), (time.time() - 3600, time.time() - 3600))
     alert(**kw, **dirs)                                                # back again
-    assert len(sent) == 2
+    assert len(sent) == 3 and "recorder has stopped" in sent[2]
 
 
 def test_a_failed_message_is_tried_again_next_hour(tmp_path):

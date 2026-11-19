@@ -1,3 +1,4 @@
+# After installing with this script, run "APEX Install Tasks.bat" once: it switches this task to run whether or not anyone is logged on.
 # Registers the full-rate quote recorder (apex.fullrate): starts at logon, restarts if it stops, only one copy at a time.
 # It records best bid and offer and trades for six perps on Hyperliquid and Binance futures to data\fullrate, for the tier-3
 # measurement (python -m apex.fullrate_study). Public market data only. It has no keys and cannot place orders.
@@ -7,7 +8,9 @@
 # Start it again:    Remove-Item state\fullrate\STOP
 # Remove it with:    Unregister-ScheduledTask -TaskName "APEX fullrate" -Confirm:$false
 $root = Split-Path -Parent $PSScriptRoot
-$action  = New-ScheduledTaskAction -Execute "C:\Python313\pythonw.exe" -Argument "-m apex.fullrate --loop" -WorkingDirectory $root
+. (Join-Path $PSScriptRoot "python_path.ps1")
+$pyw = Get-ApexPython -Windowless      # the one interpreter choice for every APEX task (scripts\python_path.ps1)
+$action  = New-ScheduledTaskAction -Execute $pyw -Argument "-m apex.fullrate --loop" -WorkingDirectory $root
 $logon   = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 # Restart settings do not cover a process that dies after it started (tested on the recorder task: it stayed down). So try every
 # 5 minutes; IgnoreNew makes that do nothing while it is running, and with the STOP file in place each try exits at once.

@@ -30,11 +30,12 @@ Arming
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import secrets
 import shutil
-import socket
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
@@ -42,7 +43,8 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import CCXT_QUIET, MAX_SLIPPAGE, Fill, Order, Venue, price_band_breach, sent_price
+from ..desk.execution import CCXT_QUIET, MARGIN_SKIP, MAX_SLIPPAGE, NOT_OPENABLE, Fill, Order, Venue, price_band_breach, sent_price
+from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
 from . import exch_stops as xs
 from . import hl_core_exec as hx
 
@@ -63,8 +65,9 @@ MIN_ORDER_USD = 10.0
 MARGIN_MAX = 0.80
 # The margin check before an opening order read the whole account each time: six reads, 1.3 s from this PC (measured 2026-11-17: 222 ms a
 # read on a new connection), so a first pass of 70 orders took over two minutes and its last orders were priced from a two-minute-old mid.
-# The account is now read at most every MARGIN_TTL_S; between readings each opening order sent is added to the figure at its full value
-# (as if at 1x leverage, which no market is below), so the ceiling can only be reached early, never late.
+# The account is now read at most every MARGIN_TTL_S; between readings each opening order sent is added to the figure at the margin it
+# takes at its market's own leverage (activeAssetData, read once a pass for each market opened; 1x, the high side, when it cannot be read).
+# At 1x for every order, as until 2026-11-18, a 2x book's first pass refused 7 of its 12 orders at "91% over 80%" (lane G).
 MARGIN_TTL_S = 5.0
 ALLOWED_ACTIONS = ("order", "cancelByCloid")
 PLAIN_MODES = ("default", "disabled")
@@ -109,6 +112,56 @@ LOOP_MINUTE = 25                                 # after the testnet copy's :20 
 MAX_GROSS, MAX_COIN, MAX_TURNOVER = 2.0, 0.25, 4.0   # the pilot's own risk officer limits: with no hedge there is no margin model to fit, so
                                                      # the book is scaled to 2x gross and 25 % a coin, and the venue still refuses past MARGIN_MAX
 WATCH_MIN = 5
+LOCK = STATE / ".lock"                           # the mainnet book's own writer lock: never the testnet runners' (stack_exec.LOCK)
+LOCK_WAIT_S = 120.0
+FULL_PASS = STATE / "full_pass.json"             # the UTC hour of the last full pass: one a hour, the first look at or after :LOOP_MINUTE
+# A unique name for each machine that may arm (APEX_HOST_ID). "apex-server" was deploy/compose.yml's default until 2026-11-18: two
+# servers left at it would each take the other's ARMED, stops and orders for their own.
+SHARED_HOST_IDS = ("apex-server",)
+AGENT_EXPIRY_WARN_D = 14.0                       # a readiness line warns when the API wallet expires within this many days
+# Order ids on mainnet carry this system's mark and the machine's tag (exch_stops.host_tag), so a fill under an id another machine made
+# is seen: two loops on one account (review, 2026-11-18). The rest of the id is fixed by the planner's own id, so a retry still dedupes.
+ORDER_PREFIX = "0x" + hashlib.sha256(b"apex.live.mainnet.order").hexdigest()[:8]
+FOREIGN = STATE / "foreign_fills.json"
+FILLS_LOOKBACK_H = 6.0                           # fills read each pass: the last 6 hours, and never from before the ARMED file's own time
+# Every client order id this machine sends, appended BEFORE the order goes (so a crash cannot leave one of ours unrecorded), kept for
+# SENT_KEEP_D days. A fill under an id that is neither in it nor one of this machine's stops is another loop's (review, 2026-11-18: a
+# loop on the old code sends untagged ids, which the tag check alone cannot see). The first line holds when the record began.
+SENT = STATE / "sent_cloids.jsonl"
+SENT_KEEP_D = 7.0
+# Legacy (pre-tag) stop ids this machine's stop record has held: remembered, as the sync drops a stop from the record once it filled or
+# was cancelled, and its fill must not then read as another loop's (review of f896566, 2026-11-18). A legacy stop this machine's
+# record never held is still judged: it is an older loop's.
+LEGACY_SEEN = STATE / "legacy_stops.json"
+FOREIGN_CHECK = STATE / "foreign_check.json"     # consecutive passes whose foreign-fill check could not run: told at FOREIGN_FAIL_TELL
+FOREIGN_FAIL_TELL = 2
+DOCKERENV = Path("/.dockerenv")                  # inside a container the hostname changes at every rebuild: APEX_HOST_ID is required there
+# Every notice to the owner goes through a durable outbox (lane E1, 2026-11-18): until then a notice whose sending failed was lost, and
+# told.json recorded it as told anyway, so a DISARMED sent while the internet was down never reached the phone. A notice stays in
+# OUTBOX until the phone (ntfy) took it, retried at every pass and by the hourly tick, with a backoff, at most OUTBOX_MAX_TRIES times;
+# one past its tries stays in the file and hl_status reports it. Notices are deduplicated by id while they wait.
+OUTBOX = STATE / "outbox.jsonl"
+OUTBOX_LOCK = STATE / "outbox.lock"
+OUTBOX_MAX_TRIES = 60
+OUTBOX_BACKOFF_MAX_MIN = 60.0
+OUTBOX_PER_FLUSH = 5                             # a pass offline must not spend minutes on timeouts: the rest wait for the next flush
+OUTBOX_KEEP_D = 7.0
+RISK = BOOK / "risk.json"
+LEV_CACHE = STATE / "leverage.json"              # each market's leverage on the account, as activeAssetData last said (weight 20 a read)
+LEV_TTL_H = 12.0
+LEV_READS_PER_PASS = 10
+
+
+def _hours_since(iso) -> Optional[float]:
+    try:
+        t = pd.Timestamp(str(iso))
+        t = t.tz_localize("UTC") if t.tzinfo is None else t
+        return float((pd.Timestamp.now(tz="UTC") - t) / pd.Timedelta(hours=1))
+    except (ValueError, TypeError):
+        return None
+# The loop's sign of life for apex/live/quiet_alert.py, written at the END of every pass whose limit check completed. stack_exec.run's own
+# book/last_watch.json is written before the pass trades, so a pass that crashed after its orders still looked alive (lane G, 2026-11-18).
+ALIVE = STATE / "alive.json"
 
 
 def is_mainnet_url(url) -> bool:
@@ -124,17 +177,39 @@ def is_mainnet_url(url) -> bool:
 
 # ------------------------------------------------------------------------------------------------ config and flags
 def _load(p: Path) -> dict:
+    """The file's JSON object, {} when there is none. A damaged file falls back to its .bak and the owner hears once
+    (fsutil.read_json_safe). A risk.json that does not read is never "not tripped": it reads as {"tripped": RISK_UNREADABLE}, whatever
+    its .bak holds (fail closed, lane E1)."""
+    if Path(p).name == "risk.json" and is_corrupt(p):
+        return {"tripped": RISK_UNREADABLE}
     try:
-        return json.loads(Path(p).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        d = read_json_safe(Path(p), {})
+    except OSError:
         return {}
+    return d if isinstance(d, dict) else {}
 
 
 def _save(p: Path, d: dict) -> None:
-    Path(p).parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(p).with_suffix(".tmp")
-    tmp.write_text(json.dumps(d, indent=1, default=str), encoding="utf-8")
-    tmp.replace(p)
+    """Durable and atomic, with a temporary name of its own (fsutil.write_durable: flushed to disk before the rename, the last good
+    version kept as .bak): one_pass and the hourly tick (fund_tick's mainnet_readiness) both write readiness.json, and through one
+    shared .tmp name one could move the other's half-written file into place (review, 2026-11-18)."""
+    write_durable(Path(p), d, indent=1, default=str)
+
+
+RISK_UNREADABLE = "state/mainnet/book/risk.json could not be read (damaged), so it counts as tripped"
+
+
+def risk_tripped(path: Optional[Path] = None) -> str:
+    """Why the mainnet book's limit tripped, "" when it has not. FAILS CLOSED: a risk.json that exists and does not read (zeros after
+    a power cut, half a document) is RISK_UNREADABLE, never "not tripped" (lane E1 audit, 2026-11-18: it read as {} and so as clear)."""
+    p = Path(path or RISK)
+    if is_corrupt(p):
+        return RISK_UNREADABLE
+    try:
+        d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except (OSError, ValueError):
+        return RISK_UNREADABLE
+    return str((d or {}).get("tripped") or "") if isinstance(d, dict) else RISK_UNREADABLE
 
 
 def config(path: Path = CONFIG) -> dict:
@@ -190,8 +265,69 @@ def armed(path: Path = ARMED) -> Optional[dict]:
 
 def host_id(env: Mapping[str, str] = os.environ) -> str:
     """This machine, as ARMED records it: APEX_HOST_ID where it is set (a container's own hostname changes each time it is rebuilt, so
-    deploy/compose.yml gives the app and the loop one name), otherwise the hostname. deploy/mainnet_start.py names the host the same way."""
-    return str(env.get("APEX_HOST_ID") or "").strip() or socket.gethostname()
+    deploy/compose.yml gives the app and the loop one name), otherwise the hostname. deploy/mainnet_start.py names the host the same way,
+    and so does exch_stops.host_id, whose tag is in this machine's order and stop ids."""
+    return xs.host_id(env)
+
+
+def bad_host(host: str) -> Optional[str]:
+    """Why this machine's name may not arm or run the loop, or None. A name another machine may share is no name: ARMED, the order ids
+    and the stops would all read as this machine's on both."""
+    h = str(host or "").strip()
+    if not h:
+        return "this machine has no name: set APEX_HOST_ID"
+    if h.lower() in SHARED_HOST_IDS:
+        return (f"this machine is named {h!r}, the old default every server shared: set APEX_HOST_ID in deploy/.env to a name no other "
+                "machine uses, then recreate the services")
+    return None
+
+
+def host_problem(env: Mapping[str, str] = os.environ) -> Optional[str]:
+    """bad_host, and in a container (DOCKERENV) an APEX_HOST_ID that is not set: the container's hostname is new at each rebuild, so its
+    ARMED, order ids and stops would read as another machine's after every rebuild."""
+    if DOCKERENV.exists() and not str(env.get("APEX_HOST_ID") or "").strip():
+        return "set APEX_HOST_ID: in a container the hostname changes at every rebuild. Set it in deploy/.env to a name no other machine uses"
+    return bad_host(host_id(env))
+
+
+def agent_of(key: str) -> Optional[str]:
+    """The public address a private key signs as (lower case), or None when it is not a private key. Nothing derived from the key but
+    that public address leaves here: eth_account's message is dropped."""
+    try:
+        from eth_account import Account
+        return str(Account.from_key(key).address).lower()
+    except Exception:                                # eth_account raises several types; the message could carry the key
+        return None
+
+
+def key_refusal(key: str, cfg: dict) -> Optional[str]:
+    """Why this key may not sign for the account, or None. It must be the API wallet the app checks (agent_address, which readiness
+    finds approved on the account) and never the account's own key, which can withdraw. Never returns or prints the key."""
+    account, agent = str(cfg.get("address") or "").lower(), str(cfg.get("agent_address") or "").lower()
+    signer = agent_of(key)
+    if signer is None:
+        return "HL_MAINNET_AGENT_KEY is not a private key"
+    if signer == account:
+        return "HL_MAINNET_AGENT_KEY is the ACCOUNT'S OWN key, which can withdraw: remove it and use the API wallet's key"
+    if not agent or signer != agent:
+        return f"HL_MAINNET_AGENT_KEY belongs to {signer[:6]}..{signer[-4:]}, not the API wallet entered in the app ({agent[:6]}..{agent[-4:]})"
+    return None
+
+
+def order_cloid(cloid: str, host: Optional[str] = None) -> str:
+    """The id a planned order goes out under on mainnet: ORDER_PREFIX, this machine's tag, then 64 bits fixed by the planner's id."""
+    return ORDER_PREFIX + xs.host_tag(host) + hashlib.sha256(str(cloid).encode()).hexdigest()[:16]
+
+
+def foreign_cloid(c, host: Optional[str] = None) -> bool:
+    """An id this system makes (an order or a stop) under another machine's tag."""
+    if not isinstance(c, str) or len(c) != 34:
+        return False
+    c = c.lower()
+    for pre in (ORDER_PREFIX, xs.STOP_PREFIX_V2):
+        if c.startswith(pre):
+            return c[len(pre):len(pre) + 8] != xs.host_tag(host)
+    return False
 
 
 def armed_elsewhere(rec: Optional[dict] = None, env: Mapping[str, str] = os.environ) -> Optional[str]:
@@ -255,9 +391,12 @@ def info(body: dict, post: Callable = requests.post):
 def account_read(address: str, post: Callable = requests.post) -> dict:
     """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents."""
     st = info({"type": "clearinghouseState", "user": address}, post)
-    ms = st.get("marginSummary") or {}
-    equity = float(ms.get("accountValue") or 0.0)
-    used = float(st.get("crossMarginSummary", {}).get("totalMarginUsed") or ms.get("totalMarginUsed") or 0.0)
+    ms = st.get("marginSummary") if isinstance(st, dict) else None
+    if not isinstance(ms, dict) or ms.get("accountValue") in (None, ""):
+        # Read as $0 this was a "funds" failure, which disarms with positions open (review, 2026-11-18). An answer without the figure is no answer.
+        raise RuntimeError("the account's answer carried no accountValue: not reading an equity from it")
+    equity = float(ms["accountValue"])
+    used = float(ms.get("totalMarginUsed") or 0.0)     # the whole account's margin, isolated included; crossMarginSummary leaves isolated out
     pos = {}
     for p in st.get("assetPositions") or []:
         q = float((p.get("position") or {}).get("szi") or 0.0)
@@ -280,18 +419,32 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         q = float((p.get("position") or {}).get("szi") or 0.0)
         if q:
             pos[p["position"]["coin"]] = q
-    used += float((bx.get("crossMarginSummary") or {}).get("totalMarginUsed") or (bx.get("marginSummary") or {}).get("totalMarginUsed") or 0.0)
+    used += float((bx.get("marginSummary") or {}).get("totalMarginUsed") or 0.0)
     if mode == UNIFIED:                              # the margin posted from the one USDC balance, as the exchange holds it (hold 37,954 of
         hold = sum(float(b.get("hold") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")     # 203,003 on the testnet)
         used = max(used, hold)
+    if equity <= 0 and pos:                          # nothing of value behind positions held: a wrong reading, not an empty account
+        raise RuntimeError(f"equity {equity:.2f} read while {len(pos)} positions are held: not reading an equity from it")
     agents = info({"type": "extraAgents", "user": address}, post) or []
+    until = {}
+    for a in agents:
+        try:
+            if isinstance(a, dict) and a.get("validUntil") is not None:
+                until[str(a.get("address", "")).lower()] = int(a["validUntil"])
+        except (TypeError, ValueError):
+            pass
     return {"equity": equity, "margin_used": used, "positions": pos, "mode": mode, "spot_usdc": usdc,
-            "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)]}
+            "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
 
 
 # ------------------------------------------------------------------------------------------------ readiness
-def _item(key: str, ok: bool, label: str, detail: str = "") -> dict:
-    return {"key": key, "ok": bool(ok), "label": label, "detail": detail}
+def _item(key: str, ok: bool, label: str, detail: str = "", soft: bool = False) -> dict:
+    """soft: red for a passing reason (an answer that could not be read), so the armed loop holds on it instead of disarming."""
+    return {"key": key, "ok": bool(ok), "label": label, "detail": detail, **({"soft": True} if soft and not ok else {})}
+
+
+def is_soft(i: dict) -> bool:
+    return i.get("key") in SOFT_ITEMS or bool(i.get("soft"))
 
 
 # Who acts when a readiness item is red, and what to do, in plain words for the owner's phone. "owner": only the owner can do it.
@@ -314,6 +467,10 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "armed": {"who": "owner", "todo": "Arming is yours alone and comes last: when every other check is green, type {phrase} in the Arm box on Go live. The app never arms itself."},
     "halt": {"who": "owner", "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on."},
     "exch_stops": {"who": "system", "todo": "Nothing to do: this line is for information and never blocks arming."},
+    "host": {"who": "owner", "todo": "Set APEX_HOST_ID in deploy/.env to a name no other machine uses (not apex-server), then recreate the services."},
+    "agent_expiry": {"who": "owner", "todo": "Before the date shown, renew the API wallet on app.hyperliquid.xyz (or make a new one and enter its address). Once it has expired this blocks arming and the armed loop holds."},
+    "foreign_stops": {"who": "owner", "todo": "Flatten on that machine, or cancel them on app.hyperliquid.xyz (open orders): disarming there leaves its protective stops resting. Then check again."},
+    "open_orders": {"who": "system", "todo": "Nothing to change: Hyperliquid did not answer the read of the account's open orders. Check again in a minute; if it stays red, check the address you entered."},
 }
 
 
@@ -389,8 +546,24 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
         items.append(_item("mode", acct["mode"] in MODES_OK, "Account mode supported", f"mode {acct['mode']!r}" + (" (unified: equity is the spot USDC)" if acct["mode"] == UNIFIED else "")
                            + (f"; {nb} builder markets (commodities, indices) on" if nb else "; builder markets off after a failed order: see state/mainnet/BUILDER_OFF" if BUILDER_OFF.exists()
                               else "; builder markets (commodities, indices, FX) are skipped: they need a unified account" if cfg.get("builder") else "")))
-        items.append(_item("agent_approved", bool(cfg["agent_address"]) and cfg["agent_address"].lower() in acct["agents"],
-                           "API wallet approved on the account", "it can trade and can never withdraw" if cfg["agent_address"].lower() in acct["agents"] else "approve the API wallet on app.hyperliquid.xyz"))
+        approved = bool(cfg["agent_address"]) and cfg["agent_address"].lower() in acct["agents"]
+        # An empty list is what a failed or partial read also gives: it holds the loop (soft) rather than disarm it with positions open.
+        # A list that names other wallets and not this one is a real answer: the wallet was removed.
+        items.append(_item("agent_approved", approved, "API wallet approved on the account",
+                           "it can trade and can never withdraw" if approved else ("the account named no API wallet at all: approve it on app.hyperliquid.xyz, "
+                           "or the exchange's list was not read in full" if not acct["agents"] else "approve the API wallet on app.hyperliquid.xyz"),
+                           soft=not acct["agents"]))
+        exp_line, exp_state = agent_expiry(cfg, acct, now)
+        items.append({**_item("agent_expiry", exp_state != "expired", "API wallet not expired", exp_line, soft=True),
+                      **({"warn": True} if exp_state == "soon" else {})})
+        others, why_not = other_hosts_stops(address=cfg["address"], post=post)
+        if why_not is not None:                      # not read is not "another machine's stops": its own line and to-do (review of f896566)
+            items.append(_item("open_orders", False, "Open orders could not be read: check again", why_not, soft=True))
+        else:
+            items.append(_item("foreign_stops", not others, "No other machine's stops resting on the account",
+                               (f"{len(others)} protective stop(s) placed by another machine rest on the account ({', '.join(sorted(others))[:120]}): "
+                                "flatten on that machine, or cancel them on app.hyperliquid.xyz (disarming there leaves them resting), before arming here"
+                                if others else "none")))
         items.append(_item("funds", acct["equity"] >= MIN_EQUITY_USD, "Funds in the account",
                            f"${acct['equity']:,.2f}; the book uses up to ${min(acct['equity'], cfg['cap_usd']):,.2f}"))
         # The book is sized on min(equity, cap). Its limits also read the whole account (limit_equity), so a fall from $6,000 to $5,000
@@ -407,8 +580,8 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
         ms = dynamic.mainnet_shares()
         n = sum(1 for v in ms["sleeves"].values() if v > 0)
         items.append(_item("approved", n > 0 or ms["carry"] > 0, "Owner-approved shares", f"{n} sleeves approved, carry at {ms['carry']:.2f}x, {len(ms['proposals'])} waiting"))
-    except Exception as e:
-        items.append(_item("approved", False, "Owner-approved shares", f"{type(e).__name__}"))
+    except Exception as e:                           # the shares could not be read: hold, as for an unread account; never disarm on it
+        items.append(_item("approved", False, "Owner-approved shares", f"could not be read ({type(e).__name__})", soft=True))
     d = _load(DRY)
     dage = (now - pd.Timestamp(d["ran"])) / pd.Timedelta(hours=1) if d.get("ran") else None
     items.append(_item("dry_run", bool(d.get("ok")) and dage is not None and dage <= DRY_MAX_AGE_H, "Dry run passed in the last 24 h",
@@ -421,6 +594,8 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
                        + (f". That is not this machine ({host_id()}): the loop here does not run on it. Disarm, then arm here if this machine is to trade" if away else ""))
                        if a else f"type {arm_phrase(cfg)} once everything above is green"))
     items.append(_item("halt", not HALT.exists() and not FLATTEN.exists(), "No HALT or FLATTEN", "HALT or FLATTEN is in place" if HALT.exists() or FLATTEN.exists() else ""))
+    hp = host_problem()
+    items.append(_item("host", hp is None, "This machine has a name of its own", hp or f"{host_id()}: its orders and stops carry this name"))
     items.append(_item("exch_stops", True, "Stops resting on the exchange", stops_line(cfg)))      # for information: always green, never blocks arming or a pass
     for i in items:                                  # who acts when it is red, and what to do: wording for the owner, saved with the check
         i.update(ready_who(i["key"], cfg))
@@ -428,6 +603,43 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     if save:
         _save(READY, out)
     return out
+
+
+def agent_expiry(cfg: dict, acct: dict, now: pd.Timestamp) -> Tuple[str, str]:
+    """(the line, its state): "expired" (red: no order can be signed; soft, so the armed loop holds and alerts rather than disarms),
+    "soon" (amber, within AGENT_EXPIRY_WARN_D days), "ok", or "unknown" when the exchange does not say."""
+    ms = (acct.get("agent_valid_until") or {}).get(str(cfg.get("agent_address") or "").lower())
+    if ms is None:
+        return "the exchange did not say when this API wallet expires", "unknown"
+    try:
+        until = pd.Timestamp(int(ms), unit="ms")
+    except (TypeError, ValueError, OverflowError):
+        return "the exchange's expiry date for this API wallet could not be read", "unknown"
+    days = (until - (now.tz_convert(None) if now.tzinfo else now)) / pd.Timedelta(days=1)
+    if days <= 0:
+        return f"this API wallet EXPIRED on {until:%Y-%m-%d %H:%M} UTC: no order can be signed. Make a new one and enter its address", "expired"
+    if days <= AGENT_EXPIRY_WARN_D:
+        return f"WARNING: this API wallet expires in {days:.1f} days ({until:%Y-%m-%d %H:%M} UTC): renew it before then", "soon"
+    return f"valid until {until:%Y-%m-%d} ({days:.0f} days)", "ok"
+
+
+def other_hosts_stops(address: str, post: Callable = requests.post) -> Tuple[List[str], Optional[str]]:
+    """(the coins with a protective stop another machine placed resting on the account, why they could not be read or None). A public
+    read of the open orders. After a move from one machine to another the old machine's stops are not this one's to cancel (cancel_all
+    touches only its own), so arming waits until they are gone (review, 2026-11-18)."""
+    if not address:
+        return [], None
+    out = []
+    try:
+        for dex in xs.DEXES:
+            rows = info({"type": "frontendOpenOrders", "user": address, **({"dex": dex} if dex else {})}, post) or []
+            for o in rows if isinstance(rows, list) else []:
+                c = o.get("cloid") if isinstance(o, dict) else None
+                if xs.is_stop_cloid(c) and not xs.is_own_stop(c):
+                    out.append(str(o.get("coin")))
+    except Exception as e:                           # requests and JSON raise many types: not known, so not green
+        return [], f"the account's open orders could not be read ({type(e).__name__})"
+    return out, None
 
 
 def stops_line(cfg: dict) -> str:
@@ -455,10 +667,17 @@ def mainnet_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     return dynamic._extras_at(now, dynamic.mainnet_shares()["sleeves"])
 
 
-def mainnet_carry(now: pd.Timestamp, state: Path = BOOK) -> Tuple[float, str]:
+def mainnet_carry(now: pd.Timestamp, state: Path = BOOK, equity: Optional[float] = None, book: Optional[Path] = None) -> Tuple[float, str]:
+    """equity, book: the asking pass's equity now and its folder (stack_exec.run passes them to a hook that takes them). The equity goes to
+    the drawdown throttle only when it was read for this same book; a dynamic.throttle without an equity argument is called as before."""
     from . import dynamic
     m = float(dynamic.mainnet_shares()["carry"])
-    t = dynamic.throttle(state)
+    same = book is None or os.path.normcase(os.path.abspath(state)) == os.path.normcase(os.path.abspath(book))
+    eq = equity if same else None
+    try:
+        t = dynamic.throttle(state, equity=eq) if eq is not None else dynamic.throttle(state)
+    except TypeError:                                # a throttle from before it took the pass's equity
+        t = dynamic.throttle(state)
     return m * t, f"mainnet carry at {m:.2f}x (owner-approved)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
 
 
@@ -474,8 +693,79 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
                 net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
 
 
-def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equity: Optional[float] = None) -> dict:
-    """The first live pass on a fresh paper copy at the cap (or the account's equity when lower): the orders it would send. Nothing is signed."""
+def _dry_exchange(factory: Optional[Callable] = None):
+    """A public ccxt Hyperliquid (no key: it cannot sign) pointed at mainnet, for the dry run's market list and precision."""
+    if factory is None:
+        import ccxt
+        factory = ccxt.hyperliquid
+    ex = factory({"options": dict(CCXT_QUIET)})
+    _implode_hosts(ex)
+    return ex
+
+
+def _record_only(ex, sent: list) -> None:
+    """The dry run's exchange: create_order records the order and answers it as filled at its price; nothing can be signed or sent."""
+    def create_order(symbol, kind, side, amount, price=None, params=None):
+        sent.append({"symbol": symbol, "type": kind, "side": side, "amount": float(amount), "price": None if price is None else float(price),
+                     "params": dict(params or {})})
+        return {"filled": float(amount), "average": float(price) if price is not None else None, "status": "closed"}
+
+    def refuse(*a, **k):
+        raise RuntimeError("refusing: the dry run sends nothing")
+
+    def refuse_check(params) -> None:
+        raise RuntimeError("refusing: the dry run sends nothing")
+    ex.create_order = create_order
+    for name in ("privatePostExchange", "private_post_exchange", "create_orders", "cancel_order", "cancel_orders", "edit_order", "set_leverage",
+                 "set_margin_mode"):
+        setattr(ex, name, refuse)
+    _guard_exchange_path(ex, refuse_check)
+
+
+def _dry_venue_class():
+    """The live venue (MainnetVenue: its market list, precision, price band, margin line and minimums) on a simulated account that starts
+    flat at the dry run's equity; orders are recorded by the exchange (_record_only), never signed or sent (lane G, 2026-11-18: the dry
+    run used FundedPaperVenue and turned green on a path the live pass does not take). Defined late: MainnetVenue is below."""
+    class _Dry(MainnetVenue):
+        name = "hyperliquid-mainnet-dry"
+        dry = True
+
+        def __init__(self, ex, address, cap, post, builder, equity: float):
+            super().__init__(ex, address, cap, post, builder)
+            self.dry_eq, self.dry_pos = float(equity), {}
+            self.held_back: List[str] = []           # openings the live venue would hold back at submit (margin ceiling, not openable)
+
+        def openable(self) -> set:
+            return self._listed_open()               # HALT ignored: the dry run shows what the first pass sends once HALT is lifted
+
+        def real_account(self):
+            m = self.mids()
+            used = sum(abs(q) * float(m.get(c, 0.0)) / self.leverage(c) for c, q in self.dry_pos.items())
+            self._held = dict(self.dry_pos)
+            return self.dry_eq, dict(self.dry_pos), (used / self.dry_eq if self.dry_eq > 0 else float("inf"))
+
+        def leverage(self, coin: str) -> float:
+            return super().leverage(coin) if self.address else 1.0
+
+        def recent_fills(self, since_ms: int) -> list:
+            return []
+
+        def submit(self, o: Order) -> Fill:
+            f = super().submit(o)
+            if not f.ok and not o.reduce_only and str(f.error or "").startswith((MARGIN_SKIP, NOT_OPENABLE)):
+                self.held_back.append(o.coin)
+            if f.ok:
+                q = self.dry_pos.get(o.coin, 0.0) + o.side * float(f.filled_qty)
+                self.dry_pos = {**self.dry_pos, o.coin: q} if abs(q) > 1e-12 else {k: v for k, v in self.dry_pos.items() if k != o.coin}
+                self._use = None                     # the next margin reading includes it
+            return f
+    return _Dry
+
+
+def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equity: Optional[float] = None, exchange=None,
+            post: Callable = requests.post) -> dict:
+    """The first live pass at the cap (or the account's equity when lower) through the live venue, on a simulated flat account in a fresh
+    folder: the orders it would send, recorded by an exchange that sends nothing (DryMainnetVenue). Nothing is signed."""
     from . import stack_exec as se
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     cfg = cfg or config()
@@ -486,13 +776,12 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     from . import dynamic
     ms = dynamic.mainnet_shares()
     preview = not (ms["carry"] > 0 or any(v > 0 for v in ms["sleeves"].values()))     # nothing approved: show what approving everything would send
-    venue = se.FundedPaperVenue(tmp, se.all_mids, se.hourly_rates, now, equity=eq)
-    # The mainnet venue trades Hyperliquid's own perp markets. A builder market (xyz:...) keeps its collateral apart from the account and
-    # the venue does not list it, so the live pass skips those legs: the dry run does the same, and names them.
-    bm = builder_markets(UNIFIED, cfg)                 # as a unified account would trade it; any other mode skips every builder market
-    venue.tradable = lambda: {c for c in venue.mids() if ":" not in c or c in bm}
-    spot = hx.PaperSpot(tmp)
-    rec = se.run(state=tmp, now=now, force=True, built=(venue, spot), **run_kwargs(cfg, preview=preview))
+    sent: list = []
+    ex = exchange if exchange is not None else _dry_exchange()
+    _record_only(ex, sent)
+    # Builder markets as a unified account would trade them; any other mode skips every builder market, as the live pass does.
+    venue = _dry_venue_class()(ex, cfg.get("address") or "", eq, post, builder_markets(UNIFIED, cfg), equity=eq)
+    rec = se.run(state=tmp, now=now, force=True, built=(venue, NoSpot(tmp)), **run_kwargs(cfg, preview=preview))
     orders = rec.get("orders") or []
     builder = sorted(c for c, why in (rec.get("skipped") or {}).items() if ":" in c and "not listed" in str(why))
     small = [o["coin"] for o in orders if abs(float(o.get("qty", 0)) * float(o.get("mid", 0))) < MIN_ORDER_USD]
@@ -505,26 +794,72 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
                  "stops": [{"coin": w.coin, "side": w.side, "qty": w.qty, "trigger": w.trigger, "usd": round(w.qty * m[w.coin], 2)} for w in xs.plan(venue.account()[1], m, pct)]}
     except ValueError as e:
         stops = {"on": xs.switched_on(cfg), "error": str(e), "stops": []}
-    ok = rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + 1e-6 and not preview
+    # Green only with orders to send and none held back at submit: under HALT, or with most openings over the margin ceiling, an
+    # empty or cut first pass used to pass (review of lane E1).
+    ok = (rec.get("status") in ("traded", "resized") and not rec.get("failed") and gross <= MAX_GROSS + 1e-6 and not preview
+          and len(orders) >= 1 and not venue.held_back)
+    notes = (rec.get("notes") or [])[-5:]
+    if HALT.exists():
+        notes = ["HALT is in place: the dry run ignores it and shows what the first pass sends once HALT is lifted"] + notes
+    if venue.held_back:
+        notes = [f"{len(venue.held_back)} opening order(s) the live venue would hold back ({', '.join(sorted(set(venue.held_back)))[:120]})"] + notes
     out = {"ran": now.isoformat(timespec="seconds"), "ok": bool(ok), "preview": preview, "equity": eq, "status": rec.get("status"), "orders": len(orders), "gross": round(gross, 3),
-           "under_min": small, "builder_skipped": builder, "builder_traded": sorted({o["coin"] for o in orders if ":" in o["coin"]}), "margin_use_model": last.get("margin_use"), "notes": (rec.get("notes") or [])[-5:], "exch_stops": stops,
+           "path": "the live venue, orders recorded and none sent", "sent": len(sent), "failed": rec.get("failed", 0), "held_back": sorted(set(venue.held_back)),
+           "under_min": small, "builder_skipped": builder, "builder_traded": sorted({o["coin"] for o in orders if ":" in o["coin"]}), "margin_use_model": last.get("margin_use"), "notes": notes, "exch_stops": stops,
            "legs": sorted(({"coin": o["coin"], "side": int(o["side"]), "usd": round(float(o["qty"]) * float(o["mid"]), 2)} for o in orders), key=lambda r: -r["usd"])}
     _save(DRY, out)
     return out
 
 
 # ------------------------------------------------------------------------------------------------ the live venue (armed only)
+def ccxt_refusal() -> Optional[str]:
+    """Why the installed ccxt may not sign on mainnet, None when it may: apex.version_guard.assert_ccxt_ok (lane E2: a tested version, and
+    a Hyperliquid class that signs through privatePostExchange alone, which the wrapper below guards). Before that module is merged:
+    None, as before."""
+    try:
+        from ..version_guard import assert_ccxt_ok
+    except ModuleNotFoundError as e:
+        if e.name in ("apex.version_guard", __package__.rsplit(".", 1)[0] + ".version_guard"):
+            return None                              # the module itself is not there yet (before lane E2 is merged)
+        return f"the ccxt check could not be loaded ({type(e).__name__}: {e.name})"
+    except Exception as e:                           # the module is there and broken: refuse rather than sign unchecked (review of lane E1)
+        return f"the ccxt check could not be loaded ({type(e).__name__})"
+    try:
+        assert_ccxt_ok()
+        return None
+    except Exception as e:
+        return f"{type(e).__name__}: {str(e)[:300]}"
+
+
+def _implode_hosts(ex) -> None:
+    """ccxt 4.5.45 keeps its API addresses as the template https://api.{hostname} until a request is signed, so require_mainnet refused
+    every real exchange object and the armed loop could never build one (lane G, 2026-11-18). The hostname is filled in here, as ccxt
+    itself would at the first request; the result is what require_mainnet then checks."""
+    api = getattr(ex, "urls", {}).get("api") if isinstance(getattr(ex, "urls", None), dict) else None
+    fill = getattr(ex, "implode_hostname", None)
+    if not callable(fill) or api is None:
+        return
+    if isinstance(api, dict):
+        ex.urls["api"] = {k: fill(v) if isinstance(v, str) else v for k, v in api.items()}
+    elif isinstance(api, str):
+        ex.urls["api"] = fill(api)
+
+
 def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
     """ccxt pointed at mainnet, with the signer wrapped: nothing but an order or a cancel by client id can leave this process, and of
-    trigger orders only this loop's own protective stop (trigger_refusal)."""
+    trigger orders only this loop's own protective stop (trigger_refusal). Refuses a ccxt the signer was not tested with (ccxt_refusal)."""
     if factory is None:
+        why = ccxt_refusal()
+        if why:
+            raise RuntimeError(f"refusing to sign with this ccxt: {why}")
         import ccxt
         factory = ccxt.hyperliquid
     ex = factory({"walletAddress": address, "privateKey": key, "options": dict(CCXT_QUIET)})
+    _implode_hosts(ex)
     require_mainnet(ex)
     raw = ex.privatePostExchange
 
-    def only_orders(request, *a, **k):
+    def check(request) -> None:
         action = (request.get("action") or {}) if isinstance(request, dict) else {}
         kind = action.get("type")
         if kind not in ALLOWED_ACTIONS:
@@ -537,9 +872,28 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
             raise RuntimeError("refusing: mainnet is not armed")
         if armed_elsewhere():
             raise RuntimeError("refusing: mainnet was armed on another machine, not this one")
+
+    def only_orders(request, *a, **k):
+        check(request)
         return raw(request, *a, **k)
     ex.privatePostExchange = only_orders
+    ex.private_post_exchange = only_orders           # the snake-case name is a second way in (review of lane E1)
+    _guard_exchange_path(ex, check)
     return ex
+
+
+def _guard_exchange_path(ex, check: Callable[[dict], None]) -> None:
+    """ccxt's request() and fetch2() reach the exchange endpoint too: a call for path "exchange" is checked as privatePostExchange is."""
+    for name in ("request", "fetch2"):
+        raw = getattr(ex, name, None)
+        if not callable(raw):
+            continue
+
+        def guarded(path, api="public", method="GET", params=None, *a, _raw=raw, **k):
+            if str(path).strip("/").endswith("exchange"):
+                check(params if isinstance(params, dict) else {})
+            return _raw(path, api, method, params if params is not None else {}, *a, **k)
+        setattr(ex, name, guarded)
 
 
 def trigger_refusal(action: dict) -> Optional[str]:
@@ -575,8 +929,10 @@ class MainnetVenue(Venue):
     """Real orders, sized on min(equity, cap). Market IOC within MAX_SLIPPAGE; an order is a success only with a confirmed size and price."""
     name = "hyperliquid-mainnet"
     min_order_usd = MIN_ORDER_USD
+    dry = False                                      # the dry run's subclass: no ARMED needed, no id recorded, the exchange records only
 
-    def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post, builder: Optional[set] = None):
+    def __init__(self, ex, address: str, cap_usd: float, post: Callable = requests.post, builder: Optional[set] = None,
+                 modes: Optional[Dict[str, dict]] = None):
         self.ex, self.address, self.cap, self._post = ex, address, float(cap_usd), post
         require_mainnet(ex)
         self.ex.load_markets()
@@ -584,16 +940,82 @@ class MainnetVenue(Venue):
         self._held: Dict[str, float] = {}
         self._use: Optional[float] = None            # margin in use over equity: the last reading plus what was sent since (MARGIN_TTL_S)
         self._use_at, self._use_eq = 0.0, 0.0
+        self._lev: Dict[str, float] = {}             # each market's cross leverage on this account, read once per venue (per pass)
+        self._lev_reads, self._lev_cache = 0, None
+        self._modes = modes                          # each market's margin mode and delisting (stack_exec.margin_modes), read on first use
         from .stack_testnet import market_symbol
         self.builder = {c for c in (builder or set()) if market_symbol(ex, c) in ex.markets}      # see builder_markets: only those ccxt lists
+        # stack_exec.run reads these of any venue (C1, review of 2026-11-18: without them every full pass raised after its orders had gone,
+        # so last_run.json was never written and every 5-minute pass traded again). Funding on mainnet is the exchange's own and is in the
+        # account's value, so nothing is accrued here; rates_fn feeds the funding stop and the weekend fade's emergency check.
+        self.s: dict = {}
+
+    def rates_fn(self) -> Dict[str, float]:
+        """Each market's funding rate an hour, from mainnet: the reader the testnet copy's shadow uses, through this venue's post. A
+        failure is raised as one stack_exec.run knows (a read that waits for the next pass), never as a type that would stop the pass."""
+        from . import stack_exec as se
+        try:
+            return se.hourly_rates(self._post)
+        except (requests.RequestException, ValueError, KeyError):
+            raise
+        except Exception as e:                       # a malformed answer: TypeError, AttributeError and the like
+            raise ValueError(f"funding rates unreadable: {type(e).__name__}") from None
+
+    def refresh(self) -> None:
+        """Forget the prices kept for this pass: the second look before a limit trips (hl_core_exec.confirmed_halt) must be a new read."""
+        self._m = None
 
     def _builder(self) -> set:
         """Builder markets this pass may trade: the ones allowed to open, and any the account already holds, so a held one is always
         priced and can always be reduced or closed."""
         return self.builder | {c for c in self._held if ":" in c}
 
+    def _mode_info(self) -> Dict[str, dict]:
+        if self._modes is None:
+            from . import stack_exec as se
+            try:
+                self._modes = se.margin_modes(post=self._post) or {}
+            except Exception:                        # unknown modes: ccxt's own market flags still apply
+                self._modes = {}
+        return self._modes
+
+    def openable(self) -> set:
+        """Markets a new position may be opened or added to: listed, active, cross margin and not delisted, plus the builder markets
+        allowed to open that pass the same checks. An isolated-only market opens at its own leverage outside the margin the loop reads,
+        and a delisted one only reduces (review, 2026-11-18). Under HALT: none, so the planner skips every opening (NOT_OPENABLE) and no
+        refusal reads as a failed order. Coins are Hyperliquid's own names (kPEPE), from the market's info, where ccxt's base is KPEPE."""
+        return set() if HALT.exists() else self._listed_open()
+
+    def _listed_open(self) -> set:
+        """openable() without HALT: the markets this venue lists as open to new positions."""
+        from .stack_exec import ISOLATED
+        from .stack_testnet import market_symbol
+        modes = self._mode_info()
+
+        def shut(m: Optional[dict], coin: str) -> bool:
+            if m is not None:
+                info_ = m.get("info") if isinstance(m.get("info"), dict) else {}
+                if not m.get("active", True) or info_.get("onlyIsolated") is True or info_.get("isDelisted") is True or info_.get("marginMode") in ISOLATED:
+                    return True
+            mm = modes.get(coin) if isinstance(modes, dict) else None
+            return isinstance(mm, dict) and bool(mm.get("delisted") or mm.get("mode") in ISOLATED)
+        out = set()
+        for m in self.ex.markets.values():
+            if not (m.get("swap") and m.get("quote") == "USDC"):
+                continue
+            info_ = m.get("info") if isinstance(m.get("info"), dict) else {}
+            coin = str(info_.get("name") or m.get("base") or "")
+            if not coin or ":" in coin or shut(m, coin):  # a builder market opens only through self.builder, below
+                continue
+            out.add(coin)
+        for c in self.builder:
+            if not shut(self.ex.markets.get(market_symbol(self.ex, c)), c):
+                out.add(c)
+        return out
+
     def tradable(self):
-        return {m["base"] for m in self.ex.markets.values() if m.get("swap") and m.get("quote") == "USDC" and m.get("active", True)} | self._builder()
+        """Openable markets and every coin the account holds: what is held can always be reduced or closed, whatever its market's state."""
+        return self._listed_open() | self._builder() | {c for c, q in self._held.items() if q}
 
     def mids(self):
         if self._m is None:
@@ -624,6 +1046,13 @@ class MainnetVenue(Venue):
         money out, reset state/mainnet/book/risk.json."""
         return self.real_account()[0]
 
+    def recent_fills(self, since_ms: int) -> list:
+        """The account's fills since since_ms, as the exchange lists them (public read). Raises when they cannot be read."""
+        out = info({"type": "userFillsByTime", "user": self.address, "startTime": int(since_ms)}, self._post)
+        if not isinstance(out, list):
+            raise ValueError("the fills answer is not a list")
+        return out
+
     def margin_use(self) -> float:
         """Margin in use over equity for the check before an opening order: read from the exchange when the last reading is older than
         MARGIN_TTL_S, otherwise that reading plus every opening order sent since."""
@@ -632,17 +1061,70 @@ class MainnetVenue(Venue):
             self._use, self._use_at, self._use_eq = use, time.monotonic(), eq
         return self._use
 
+    def leverage(self, coin: str) -> float:
+        """The leverage a new position in coin opens at on this account (its cross setting). Each read (activeAssetData, weight 20) is kept
+        in LEV_CACHE for LEV_TTL_H and at most LEV_READS_PER_PASS are made a venue (pass); past that, or when a read fails or is not
+        cross, 1.0: the most margin an order can take, so the margin figure runs high, never low (review of lane E1)."""
+        if coin in self._lev:
+            return self._lev[coin]
+        cache = self._lev_disk()
+        c = cache.get(coin) if isinstance(cache.get(coin), dict) else None
+        if c is not None:
+            age = _hours_since(c.get("at"))
+            try:
+                v = float(c.get("lev"))
+            except (TypeError, ValueError):
+                v = float("nan")
+            if age is not None and age <= LEV_TTL_H and math.isfinite(v) and v >= 1.0:
+                self._lev[coin] = v
+                return v
+        x, read = 1.0, False
+        if self._lev_reads < LEV_READS_PER_PASS:
+            self._lev_reads += 1
+            try:
+                try:
+                    from .. import ratelimit
+                except ImportError:
+                    ratelimit = None
+                if ratelimit is not None:
+                    ratelimit.acquire(20, "trade")
+                lev = (info({"type": "activeAssetData", "user": self.address, "coin": coin}, self._post) or {}).get("leverage") or {}
+                v = float(lev.get("value"))
+                if lev.get("type") == "cross" and math.isfinite(v) and v >= 1.0:
+                    x, read = v, True
+            except Exception:
+                pass
+        self._lev[coin] = x
+        if read:
+            try:
+                cache = {**self._lev_disk(), coin: {"lev": x, "at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}}
+                self._lev_cache = cache
+                _save(LEV_CACHE, cache)
+            except OSError:
+                pass
+        return x
+
+    def _lev_disk(self) -> dict:
+        if self._lev_cache is None:
+            self._lev_cache = _load(LEV_CACHE)
+        return self._lev_cache
+
     def submit(self, o: Order) -> Fill:
         require_mainnet(self.ex)
-        if not armed() or HALT.exists():
-            return Fill(o.coin, False, error="not armed or halted")
+        if not armed() and not self.dry:
+            return Fill(o.coin, False, error="not armed")
+        if HALT.exists() and not o.reduce_only and not self.dry:      # HALT: nothing new; a trip's or a FLATTEN's closes still go
+            return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
         from .stack_testnet import market_symbol
         sym = market_symbol(self.ex, o.coin)
         try:
             if not o.reduce_only:
+                if o.coin not in self.openable():
+                    return Fill(o.coin, False, error=NOT_OPENABLE + " (isolated-only, delisted or inactive)")
                 use = self.margin_use()
                 if not math.isfinite(use) or use < 0 or use > MARGIN_MAX:
-                    return Fill(o.coin, False, error=f"skipped: real margin use {use:.0%} over {MARGIN_MAX:.0%}")
+                    return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {use:.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
+                                                    "not sent, tried again at the next full pass")
             amount = float(self.ex.amount_to_precision(sym, o.qty))
             if amount <= 0 or amount * o.mid < MIN_ORDER_USD and not o.reduce_only:
                 return Fill(o.coin, False, error="below venue minimum 10")
@@ -651,11 +1133,18 @@ class MainnetVenue(Venue):
             if band:
                 return Fill(o.coin, False, error=band)
             if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
-                self._use += amount * o.mid / self._use_eq if self._use_eq > 0 else float("inf")
+                self._use += amount * o.mid / self.leverage(o.coin) / self._use_eq if self._use_eq > 0 else float("inf")
+            cid = order_cloid(o.cloid)
+            try:
+                if not self.dry:
+                    record_sent(cid)                 # before it goes: a fill under it is never taken for another loop's
+            except OSError:                          # disk full, a file held open: an opening order is refused; a close still goes, as a
+                if not o.reduce_only:                # trip's or a FLATTEN's close matters more than a false HALT later
+                    raise
             r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
-                                     {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": MAX_SLIPPAGE})
+                                     {"reduceOnly": o.reduce_only, "clientOrderId": cid, "slippage": MAX_SLIPPAGE})
         except Exception as e:                       # ccxt raises many types; none may stop the other orders
-            if ":" in o.coin and not o.reduce_only:
+            if ":" in o.coin and not o.reduce_only and refused_by_exchange(e):
                 _builder_off(o.coin, e)
             return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
         filled, avg = r.get("filled"), r.get("average")
@@ -664,6 +1153,79 @@ class MainnetVenue(Venue):
         except (TypeError, ValueError):
             ok = False
         return Fill(o.coin, True, float(filled), float(avg)) if ok else Fill(o.coin, False, error="unconfirmed fill: reconcile before retry")
+
+
+TRANSIENT_WORDS = ("429", "too many requests", "rate limit", "timeout", "timed out", "temporarily", "unavailable", "connection",
+                   "network", "502", "503", "504", "bad gateway", "gateway")
+
+
+def record_sent(cid: str, now_ms: Optional[int] = None) -> None:
+    """Appends one id this machine is about to send to SENT. Raises if it cannot be written: an order that could not be recorded is not
+    sent, as its fill would read as another loop's and HALT the book."""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    STATE.mkdir(parents=True, exist_ok=True)
+    new = not SENT.exists()
+    with open(SENT, "ab") as f:
+        if new or f.tell() == 0:                     # a record that came back empty begins again here (sent_record does the same)
+            f.write((json.dumps({"since": now_ms}) + "\n").encode("utf-8"))
+        else:                           # a power cut mid-append left a last line with no end: this id must not join it
+            with open(SENT, "rb") as r:
+                r.seek(-1, os.SEEK_END)
+                if r.read(1) != b"\n":
+                    f.write(b"\n")
+        f.write((json.dumps({"c": str(cid).lower(), "t": now_ms}) + "\n").encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())                         # on disk before the order goes, or a power cut can lose it after the fill
+
+
+def sent_record(now_ms: Optional[int] = None) -> Tuple[set, Optional[int]]:
+    """(the ids this machine sent in the last SENT_KEEP_D days, when the record began or None if there is none). Older lines are dropped
+    from the file. A record that does not exist yet is begun now: fills from before it are this machine's own history, not judged."""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    if not SENT.exists():
+        STATE.mkdir(parents=True, exist_ok=True)
+        write_durable(SENT, json.dumps({"since": now_ms}) + "\n", backup=False)
+        return set(), now_ms
+    since, keep, ids, old = None, [], set(), 0
+    floor = now_ms - int(SENT_KEEP_D * 86400 * 1000)
+    for ln in SENT.read_text(encoding="utf-8", errors="replace").splitlines():      # bad bytes from a torn write: that line only is lost
+        try:
+            j = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(j, dict):                  # valid JSON that is not a line of this record
+            continue
+        try:
+            if "since" in j:
+                since = int(j["since"]) if since is None else min(since, int(j["since"]))
+            elif int(j.get("t") or 0) >= floor:
+                keep.append(ln)
+                ids.add(str(j.get("c")).lower())
+            else:
+                old += 1
+        except (TypeError, ValueError):
+            continue
+    if since is None:
+        # No start line (the file came back empty or torn after a power cut): the record starts now, so fills before now, which may be
+        # this machine's own orders whose ids were lost, are not judged. Rewritten with its start at once.
+        since, old = now_ms, old + 1001
+    if old > 1000:                                   # rewritten now and then, not at every pass
+        write_durable(SENT, "\n".join([json.dumps({"since": since})] + keep) + "\n", backup=False)
+    return ids, since
+
+
+def refused_by_exchange(e: BaseException) -> bool:
+    """The exchange looked at the order and said no (ccxt's ExchangeError family: invalid order, insufficient margin, ...). A rate limit,
+    a timeout, a dropped connection or anything raised before the exchange answered is not: until 2026-11-18 any of those turned the
+    builder markets off for good."""
+    try:
+        from ccxt.base.errors import ExchangeError, NetworkError
+    except ImportError:                              # no ccxt: no way to tell, so not a refusal
+        return False
+    if isinstance(e, NetworkError) or not isinstance(e, ExchangeError):
+        return False
+    text = str(e).lower()
+    return not any(w in text for w in TRANSIENT_WORDS)
 
 
 def _builder_off(coin: str, e: Exception) -> None:
@@ -682,89 +1244,309 @@ class NoSpot(hx.PaperSpot):
 
 
 def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, post: Callable = requests.post, exchange=None) -> dict:
+    """One pass of the armed loop. "full" in the result is True when the book's full pass ran (not the limits alone): main() counts the
+    hour's full pass done only then.
+    HALT: no opening order is sent; the limits are still checked every pass and a trip's or a FLATTEN's closing orders still go (review,
+    2026-11-18: under HALT nothing ran, so a 10 % fall went unflattened). FLATTEN goes before HALT. Under HALT alone the stops on the
+    exchange are left as they rest; under HALT with a FLATTEN or a trip they are cancelled before the book is closed and synced after it
+    (reduce-only stops and cancels can only take risk off)."""
     from . import stack_exec as se
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     t_start = time.monotonic()
+    flush_outbox()                                   # every pass, armed or not: a notice the phone has not taken yet is tried again
     cfg = config()
     if not armed():
         _stops_left_unarmed()
         return {"status": "off", "reason": "mainnet is not armed"}
+    hp = host_problem(env)
+    if hp:                                           # a name another machine may share: ARMED, the order ids and the stops would read as both machines'
+        _tell_once("host", hp, f"APEX MAINNET IS NOT RUNNING: {hp}. If positions are open nothing is watching them: check app.hyperliquid.xyz.")
+        return {"status": "off", "reason": hp}
     away = armed_elsewhere(env=env)
     if away:                                         # before anything is read or built: this machine's loop has no business with that account
         _told_away(away, env)                        # the loop ends on "off": without this the owner heard nothing (review, 2026-11-18)
         return {"status": "off", "reason": f"state/mainnet/ARMED was made on {away!r} and this machine is {host_id(env)!r}, so this loop does not run: two armed "
                                            "loops on one account would each trade the whole book. Disarm in the app, check that no other loop runs, and arm again on this machine"}
     r = readiness(now, post, cfg)
-    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap")]
-    hard = [i for i in blocking if i["key"] not in SOFT_ITEMS]
+    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap", "host", "foreign_stops", "open_orders")]      # host: checked above
+    hard = [i for i in blocking if not is_soft(i)]
     if hard:
         left = _stops_before_disarm(env, cfg, now, exchange)       # while still armed: once disarmed the signer sends nothing, a cancel included
         disarm("readiness failed: " + "; ".join(i["key"] for i in hard))
         why = "; ".join(i["label"] for i in hard)
         _alert(f"APEX MAINNET DISARMED: {why}. Nothing manages the real account now: open it and check its positions.{left}")
         return {"status": "disarmed", "reason": "readiness failed: " + why}
-    soft = [i for i in blocking if i["key"] in SOFT_ITEMS]
+    soft = [i for i in blocking if is_soft(i)]
     hold = _hold(now, soft)
+    fs = next((i for i in r["items"] if i.get("key") == "foreign_stops" and not i.get("ok") and not i.get("soft")), None)
+    _tell_once("foreign_stops", str(fs["detail"]) if fs else "", f"APEX mainnet: {fs['detail']}." if fs else "")    # they block arming, not the armed loop
     if any(i["key"] == "account" for i in soft):     # the exchange did not answer: nothing can be read or sent; try again next pass
         return {"status": "held", "reason": "the mainnet account could not be read; trying again in a few minutes"}
     addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
     if not key or addr.lower() != cfg["address"].lower():
         return {"status": "off", "reason": "the launcher did not set HL_MAINNET_ADDRESS (matching the app) and HL_MAINNET_AGENT_KEY"}
+    if exchange is None:
+        bad = key_refusal(key, cfg)                  # before the key reaches ccxt: only the approved API wallet, never the account's own key
+        if bad:
+            del key
+            _tell_once("key", bad, f"APEX MAINNET IS HOLDING: {bad}. Nothing is sent until the launcher holds the right key; positions are not watched meanwhile.")
+            return {"status": "held", "reason": bad}
+        why = ccxt_refusal()                         # an untested ccxt could sign around the wrapper: hold, and say so once
+        _tell_once("ccxt", why or "", f"APEX MAINNET IS HOLDING: the installed ccxt is not one the signer was tested with ({why}). Nothing is "
+                   "sent and positions are not watched until it is reinstalled (APEX Install Packages.bat): check app.hyperliquid.xyz.")
+        if why:
+            del key
+            return {"status": "held", "reason": f"untested ccxt: {why}"}
     ex = exchange if exchange is not None else make_exchange(addr, key)
     del key
+    _tell_once("key", "", "")
     venue = MainnetVenue(ex, addr, cfg["cap_usd"], post, builder_markets((r.get("account") or {}).get("mode"), cfg))
     BOOK.mkdir(parents=True, exist_ok=True)
-    if HALT.exists():
-        return {"status": "halted", "reason": "HALT in place"}
+    foreign = _foreign_fills(venue, now)             # another machine's orders on this account: HALT before this pass sends anything
+    tripped = risk_tripped()
+    if tripped == RISK_UNREADABLE:
+        held = _risk_unreadable(venue, cfg, now)     # the first pass holds and looks again; the second HALTs and restores the limits
+        if held is not None:
+            return held
+        tripped = risk_tripped()
+    else:
+        if RISK_CHECK.exists():
+            try:
+                RISK_CHECK.unlink()
+            except OSError:
+                pass
+        if not _load(TOLD).get("risk_unreadable", "").startswith("restored"):
+            _tell_once("risk_unreadable", "", "")
+    halted, flat = HALT.exists(), FLATTEN.exists()
+    closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
     t_open = time.monotonic()
-    if FLATTEN.exists() or _load(BOOK / "risk.json").get("tripped"):      # everything is about to be closed: the stops come off first
+    if closing:                                      # everything is about to be closed: the stops come off first, under HALT too
         _exch_stops(venue, cfg, now, flatten=True)
-    with se.state_lock():                            # while the testnet twin is unhealthy: the stops and nothing else
-        out = se.run(state=BOOK, now=now, limits_only=(limits_only or hold) and not FLATTEN.exists(), built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+    lo = (limits_only or hold or halted) and not flat      # while the testnet twin is unhealthy, or under HALT: the limits and nothing else
+    try:
+        with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
+            _tell_once("locked", "", "")
+            out = se.run(state=BOOK, now=now, limits_only=lo, built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+    except se.Locked as e:                           # main() takes the lock over at start-up, so this is another process in this folder
+        _tell_once("locked", "held", f"APEX MAINNET: the pass could not take state/mainnet/.lock ({str(e)[:120]}): no limit check runs while it "
+                   "is held. Check that no second mainnet process runs, then restart the loop (it takes the lock over at start-up).")
+        raise
+    except Exception as e:                           # whatever stopped the pass, possibly after orders went: the owner hears (through the outbox)
+        _tell_once("pass_failed", type(e).__name__, f"APEX MAINNET: a pass failed ({type(e).__name__}) and the loop tries again in {WATCH_MIN} "
+                   "minutes; it may have stopped after some orders went: check the account on app.hyperliquid.xyz.")
+        raise
     t_run = time.monotonic()
-    stops = _exch_stops(venue, cfg, now)             # last, on what the account holds after the pass. {"on": False} by default: nothing read or sent
+    # last, on what the account holds after the pass. {"on": False} by default: nothing read or sent. Under HALT what rests stays as it
+    # is, unless the book is being closed (FLATTEN or a trip): then the sync cancels the stops of the positions closed.
+    stops = _exch_stops(venue, cfg, now) if not halted or closing else {"on": xs.switched_on(cfg), "held": "HALT in place: the stops on the exchange are left as they rest"}
     if isinstance(out, dict):                        # how long the pass took, for the record: before the venue was ready, and the run itself
+        out["full"] = not lo
         out["timing"] = {"ready_s": round(t_open - t_start, 1), "run_s": round(t_run - t_open, 1), "orders": len(out.get("orders") or [])}
         out["exch_stops"] = stops
         if stops.get("on") or stops.get("ran"):
             out["timing"]["stops_s"] = round(time.monotonic() - t_run, 1)
+        if halted:
+            out["halt"] = "HALT in place: limits checked, reductions only" + (f"; another machine's orders on the account: {', '.join(foreign)[:120]}" if foreign else "")
     if hold and isinstance(out, dict):
         out = {**out, "held": "; ".join(i["label"] + (": " + str(i.get("detail")) if i.get("detail") else "") for i in soft)}
     if isinstance(out, dict):
         _tell_owner(out)
+        try:                                         # last: the pass and its limit check completed
+            _save(ALIVE, {"ran": pd.Timestamp.now(tz="UTC").tz_localize(None).isoformat(timespec="seconds"), "status": out.get("status"), "full": out.get("full")})
+        except OSError as e:
+            print(f"sign of life not written: {type(e).__name__}", flush=True)
     return out
+
+
+RISK_CHECK = STATE / "risk_check.json"           # passes in a row that found book/risk.json unreadable: HALT from the second (review of lane E1)
+
+
+def _risk_unreadable(venue, cfg: dict, now: pd.Timestamp) -> Optional[dict]:
+    """book/risk.json does not read. The first pass that finds it holds (nothing is run or sent) and the next one looks again: a file
+    held for a moment by a scanner is not a damaged one. From the second pass: HALT (nothing new opens), the damaged file kept aside
+    (risk.json.damaged-*), and the limits restored, from its .bak (the last state written, with any trip in it) or, with none, from a
+    fresh state whose peak and day start are the equity now, so the 10 % and 3 % limits run again. Nothing is closed for the damage
+    itself; the owner is told FLATTEN is there. None once restored (the pass goes on); a result to return while holding."""
+    n = int(_load(RISK_CHECK).get("passes") or 0) + 1
+    _save(RISK_CHECK, {"passes": n, "last": now.isoformat(timespec="seconds")})
+    if n < 2:
+        return {"status": "held", "reason": "state/mainnet/book/risk.json could not be read; it is looked at again at the next pass before anything is decided"}
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not HALT.exists():
+        HALT.write_text(f"{now.isoformat()}Z {RISK_UNREADABLE}: nothing new opens until the owner lifts HALT\n", encoding="utf-8")
+    try:
+        bak = json.loads(RISK.with_name(RISK.name + ".bak").read_text(encoding="utf-8"))
+        bak = bak if isinstance(bak, dict) else None
+    except (OSError, ValueError):
+        bak = None
+    kept = hx.set_aside_if_damaged(RISK)
+    if bak is not None:
+        state, how = bak, "its last saved state (risk.json.bak)" + (f", which holds a trip: {bak['tripped']}" if bak.get("tripped") else "")
+    else:
+        eq_cap, _ = venue.account()
+        eq_real = venue.limit_equity()
+        day = str(now.date())
+        state = {"peak": eq_cap, "day": day, "day_start": eq_cap, "real": {"peak": eq_real, "day": day, "day_start": eq_real},
+                 "restored": f"{now.isoformat(timespec='seconds')} from nothing: risk.json was damaged with no backup"}
+        how = f"a fresh start: peak and day start are the equity now (${eq_real:,.2f} on the account)"
+    _save(RISK, state)
+    try:
+        RISK_CHECK.unlink()
+    except OSError:
+        pass
+    _tell_once("risk_unreadable", f"restored {now.isoformat(timespec='seconds')}",
+               f"APEX MAINNET HALTED: state/mainnet/book/risk.json was damaged (kept as {kept.name if kept else 'risk.json.damaged-*'}). HALT is in "
+               f"place, so nothing new opens. The 10 % and 3 % limits run again from {how}. Nothing was closed for this: FLATTEN in the app "
+               "closes everything if you want that. Check the account on app.hyperliquid.xyz, then lift HALT.")
+    return None
+
+
+def _tell_once(key: str, value: str, msg: str) -> None:
+    """msg to the owner when told.json's key changes to a new non-empty value; an empty value clears it. Never raises."""
+    try:
+        told = _load(TOLD)
+        if told.get(key, "") == value:
+            return
+        if value and _alert(msg) is False:
+            return                                   # not even queued: not recorded as told, so the next pass tries again
+        told[key] = value
+        _save(TOLD, told)
+    except Exception:                                # telling the owner must not fail the pass
+        pass
+
+
+def _armed_ms() -> Optional[int]:
+    """The ARMED file's own time in ms, or None when it carries none that reads as a time."""
+    try:
+        t = pd.Timestamp(str((armed() or {}).get("at") or ""))
+        return int((t.tz_convert("UTC") if t.tzinfo else t.tz_localize("UTC")).timestamp() * 1000)
+    except (ValueError, TypeError):
+        return None
+
+
+def _foreign_fills(venue, now: pd.Timestamp) -> List[str]:
+    """Fills on the account under a client id this machine did not send: another loop is trading this account. Read for the last
+    FILLS_LOOKBACK_H hours, and only from the ARMED file's own time and the start of this machine's record of what it sent (SENT): what
+    filled before this machine was armed (the old machine's last orders after a move, or this machine's own under an earlier name) is not
+    judged. A fill is this machine's when its id is in SENT, or is one of this machine's stops (its tag), or a legacy stop this machine's
+    stop record holds. A fill with no id is the owner's by hand and is not flagged. Each new one writes HALT and tells the owner; one
+    already reported does not again, so lifting HALT is the owner's call. Returns the ids newly found. Never raises."""
+    fn = getattr(venue, "recent_fills", None)
+    if not callable(fn):
+        return []
+    try:
+        now_ms = int(now.tz_localize("UTC").timestamp() * 1000) if now.tzinfo is None else int(now.timestamp() * 1000)
+        ours, began = sent_record(now_ms)
+        cutoff = max(x for x in (now_ms - int(FILLS_LOOKBACK_H * 3600 * 1000), _armed_ms(), began) if x is not None)
+        fills = fn(cutoff)
+        mine_legacy = {str((r or {}).get("cloid") or "").lower() for r in (xs.status(STATE).get("resting") or {}).values() if isinstance(r, dict)}
+        mine_legacy.discard("")
+        remembered = set(_load(LEGACY_SEEN).get("cloids") or [])
+        if not mine_legacy <= remembered:
+            remembered |= mine_legacy
+            _save(LEGACY_SEEN, {"cloids": sorted(remembered)[-500:]})
+        mine_legacy |= remembered
+        seen = _load(FOREIGN)
+        known = set(seen.get("cloids") or [])
+
+        def theirs(f) -> bool:
+            c = str(f.get("cloid") or "").lower() if isinstance(f, dict) else ""
+            if not c:
+                return False                         # no id: placed by hand
+            try:
+                if int(f.get("time")) < cutoff:
+                    return False
+            except (TypeError, ValueError):
+                pass                                 # no time: judged, as the safe side
+            if c in ours or (xs.is_own_stop(c) and not xs.is_legacy_stop(c)) or (xs.is_legacy_stop(c) and c in mine_legacy):
+                return False
+            return True
+        new = sorted({str(f.get("cloid")).lower() for f in fills if theirs(f)} - known)
+        _foreign_check_ok(True)
+        if not new:
+            return []
+        STATE.mkdir(parents=True, exist_ok=True)
+        if not HALT.exists():
+            HALT.write_text(f"{now.isoformat()}Z another loop's orders on this account ({len(new)} fills under ids this machine did not send)\n", encoding="utf-8")
+        _save(FOREIGN, {"cloids": sorted(known | set(new))[-500:], "last": now.isoformat(), "host": host_id()})
+        _alert(f"APEX MAINNET HALTED: {len(new)} fill(s) on the account carry client ids this machine ({host_id()!r}) did not send: ANOTHER machine "
+               "or an older copy of the loop may be trading this account. HALT is in place here (limits still run, nothing new opens). Stop the "
+               "other loop, check the account, then lift HALT.")
+        return new
+    except Exception as e:                           # a read that failed finds nothing this pass; the next pass reads again
+        _foreign_check_ok(False, e)
+        return []
+
+
+def _foreign_check_ok(ok: bool, e: Optional[BaseException] = None) -> None:
+    """Counts the passes in a row whose foreign-fill check could not run; from FOREIGN_FAIL_TELL on, the owner is told once (it was
+    silent: detection was off and nobody knew). Cleared when it runs again. Never raises."""
+    try:
+        n = 0 if ok else int(_load(FOREIGN_CHECK).get("fails") or 0) + 1
+        if ok and not FOREIGN_CHECK.exists():
+            _tell_once("foreign_check", "", "")
+            return
+        _save(FOREIGN_CHECK, {"fails": n, **({"error": type(e).__name__} if e is not None else {})})
+        _tell_once("foreign_check", "failing" if n >= FOREIGN_FAIL_TELL else "",
+                   f"APEX mainnet: for {n} passes in a row the check for another machine's orders on the account could not run "
+                   f"({type(e).__name__ if e is not None else 'error'}), so a second loop trading this account would not be seen. The limits run as before; "
+                   "check the account on app.hyperliquid.xyz.")
+    except Exception:
+        pass
+
+
+def full_due(now: pd.Timestamp) -> bool:
+    """The hour's full pass is due: at or after :LOOP_MINUTE (UTC) and none yet this hour. Until 2026-11-18 only the look at exactly :25
+    ran it (or a first start), so a pass that ran late past :29 skipped the hour's trading."""
+    now = now.tz_convert("UTC") if now.tzinfo else now
+    return now.minute >= LOOP_MINUTE and _load(FULL_PASS).get("hour") != now.strftime("%Y-%m-%dT%H")
+
+
+def mark_full(now: pd.Timestamp) -> None:
+    now = now.tz_convert("UTC") if now.tzinfo else now
+    _save(FULL_PASS, {"hour": now.strftime("%Y-%m-%dT%H"), "at": now.isoformat()})
 
 
 TOLD = STATE / "told.json"
 
 
 def _tell_owner(out: dict) -> None:
-    """The owner hears of a tripped limit, failed orders, a flatten that left positions open, and a reduction not filled for
-    EXIT_DUE_ALERT hourly passes: once for each new state of affairs, again only after it has cleared (review, 2026-11-18: on mainnet
+    """The owner hears of a tripped limit, failed orders, a flatten that left positions open, a pass that stopped part way or held on a
+    fault (status "error", or a "fault" in the result), and a reduction not filled for EXIT_DUE_ALERT hourly passes: once for each new state of affairs, again only after it has cleared (review, 2026-11-18: on mainnet
     none of these reached the owner). Never raises."""
     from . import stack_exec as se
     from ..desk.execution import is_venue_skip, Fill
     try:
         told = _load(TOLD)
-        risk, last = _load(BOOK / "risk.json"), _load(BOOK / "last_run.json")
+        last = _load(BOOK / "last_run.json")
         bad = [f for f in out.get("fills") or [] if isinstance(f, dict) and not f.get("ok")
                and not is_venue_skip(Fill(str(f.get("coin")), False, error=str(f.get("error") or "")))]
         now_ = {
-            "trip": str(risk.get("tripped") or ""),
+            "trip": (lambda t: "" if t == RISK_UNREADABLE else t)(risk_tripped()),     # unreadable: one_pass's own notice (HALT, not a flatten)
             "failed": ",".join(sorted({str(f.get("coin")) for f in bad})) or (str(out["failed"]) if out.get("failed") else ""),
             "flatten": ",".join(out.get("flatten_left") or []) if out.get("status") == "flatten_incomplete" else "",
             "exits": ",".join(c for c, n in sorted(se.exits_due_counts(last).items()) if n >= se.EXIT_DUE_ALERT),
+            # openings held back at the margin ceiling: once per episode (it stays set while any is held back, cleared by a pass with none)
+            "margin": (("held" if any(str(f.get("error") or "").startswith(MARGIN_SKIP) for f in out.get("fills") or [] if isinstance(f, dict)) else "")
+                       if out.get("full") else told.get("margin", "")),          # a limits pass opens nothing: the episode stands until a full pass
+            # a pass that stopped part way (status "error") or held on a fault in building its targets (the engine's fault=)
+            "error": str(out.get("fault") or ("; ".join(str(n) for n in (out.get("notes") or [])[-1:]) or out.get("reason") or "error"
+                                              if out.get("status") == "error" else ""))[:200],
         }
         msgs = {
             "trip": lambda v: f"APEX MAINNET: a limit tripped ({v}). The loop is flattening the book and holds it flat until you reset state/mainnet/book/risk.json.",
             "failed": lambda v: f"APEX mainnet: {out.get('failed') or len(bad)} failed order(s) in the last pass ({v}). Open the account and check its positions.",
             "flatten": lambda v: f"APEX MAINNET: the flatten left {v} still open. The loop tries again every pass; close it on app.hyperliquid.xyz if it stays.",
             "exits": lambda v: f"APEX mainnet: a reduction of {v} has not filled in full for {se.EXIT_DUE_ALERT}+ hourly passes; it is retried every hour, reductions only.",
+            "margin": lambda v: (f"APEX mainnet: {sum(1 for f in out.get('fills') or [] if isinstance(f, dict) and str(f.get('error') or '').startswith(MARGIN_SKIP))} "
+                                 f"opening order(s) were held back: the account's real margin use would pass {MARGIN_MAX:.0%}. The book is smaller than planned; "
+                                 "each full pass tries again. Nothing to do unless it lasts."),
+            "error": lambda v: f"APEX MAINNET: the last pass did not complete ({v}); it may have stopped after some orders went: check the account. It is tried again at the next pass.",
         }
         changed = False
         for k, v in now_.items():
-            if v and told.get(k) != v:
-                _alert(msgs[k](v))
+            if v and told.get(k) != v and _alert(msgs[k](v)) is False:
+                continue                             # not even queued: not recorded as told, so the next pass tries again
             if told.get(k) != v:
                 told[k], changed = v, True
         if changed:
@@ -775,10 +1557,10 @@ def _tell_owner(out: dict) -> None:
 
 
 def _stops_guard(ex) -> Callable[[], None]:
-    def guard() -> None:                             # as MainnetVenue.submit: mainnet, armed, no HALT, before each stop or cancel
-        require_mainnet(ex)
-        if not armed() or HALT.exists():
-            raise RuntimeError("not armed or halted")
+    def guard() -> None:                             # mainnet and armed, before each stop or cancel. Not HALT: a stop is reduce-only and a
+        require_mainnet(ex)                          # cancel opens nothing, and under HALT with a FLATTEN or a trip they must still come off
+        if not armed():
+            raise RuntimeError("not armed")
     return guard
 
 
@@ -821,7 +1603,7 @@ def _stops_before_disarm(env: Mapping[str, str], cfg: dict, now: pd.Timestamp, e
             return ""
         from types import SimpleNamespace
         addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
-        if exchange is None and (not key or addr.lower() != cfg["address"].lower()):
+        if exchange is None and (not key or addr.lower() != cfg["address"].lower() or key_refusal(key, cfg)):
             return _stops_left(xs.status(STATE))
         ex = exchange if exchange is not None else make_exchange(addr, key)
         del key
@@ -861,13 +1643,176 @@ def _told_away(away: str, env: Mapping[str, str] = os.environ) -> None:
         print(f"could not record the armed-elsewhere notice: {type(e).__name__}", flush=True)
 
 
-def _alert(msg: str) -> None:
-    """To the owner's phone and screen, as every other alert goes. Never raises: an alert that cannot be sent must not stop a pass."""
+def _alert(msg: str, nid: Optional[str] = None) -> bool:
+    """To the owner's phone and screen, through the durable outbox: queued first, then sent at once if it can be. True once it is queued
+    (or, when the outbox cannot be written, delivered straight away); False when it is neither, so a caller keeping a told-record does not
+    record it. Never raises: an alert that cannot be sent must not stop a pass."""
     try:
-        from ..hl_status import popup
-        popup(msg)
+        queued = notice(msg, nid)
     except Exception:
-        pass
+        queued = False
+    if queued:
+        try:
+            flush_outbox()
+        except Exception:
+            pass
+        return True
+    try:                                             # the disk refused the outbox: one direct try, the phone or nothing
+        from ..hl_status import popup
+        popup(msg, strict=True)
+        return True
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------------------------------------ the outbox
+class _OutboxLock:
+    """An operating-system lock on OUTBOX_LOCK for the short read-change-write of the outbox (the loop, the hourly tick and the app may
+    all touch it). Waits up to wait_s; without it the change goes ahead, as a lost notice is worse than a doubled one."""
+
+    def __init__(self, wait_s: float = 10.0):
+        self.wait_s, self.fd = wait_s, None
+
+    def __enter__(self):
+        from ..compact import _try_lock
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+            fd = os.open(OUTBOX_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            return self
+        end = time.monotonic() + self.wait_s
+        while True:
+            try:
+                _try_lock(fd)
+                self.fd = fd
+                return self
+            except OSError:
+                if time.monotonic() >= end:
+                    os.close(fd)
+                    return self
+                time.sleep(0.05)
+
+    def __exit__(self, *a):
+        if self.fd is not None:
+            from ..compact import _unlock
+            try:
+                _unlock(self.fd)
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = None
+        return False
+
+
+def outbox_rows() -> List[dict]:
+    """The outbox's notices. Bad bytes and lines that are not objects are skipped, never fatal."""
+    try:
+        raw = OUTBOX.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out = []
+    for ln in raw.splitlines():
+        try:
+            j = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(j, dict) and j.get("id") and j.get("text"):
+            out.append(j)
+    return out
+
+
+def _outbox_write(rows: List[dict]) -> None:
+    write_durable(OUTBOX, "".join(json.dumps(r, default=str) + "\n" for r in rows), backup=False)
+
+
+def notice(msg: str, nid: Optional[str] = None, now: Optional[pd.Timestamp] = None) -> bool:
+    """Queues one notice in OUTBOX, durably, unless one with the same id is still waiting. True when it is queued (or already was).
+    Raises OSError when the outbox cannot be written."""
+    nid = str(nid or hashlib.sha256(msg.encode("utf-8")).hexdigest()[:16])
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    with _OutboxLock():
+        rows = outbox_rows()
+        if any(r.get("id") == nid and not r.get("sent") and not r.get("gave_up") for r in rows):
+            return True
+        rows.append({"id": nid, "text": msg, "at": now.isoformat(timespec="seconds"), "tries": 0, "next": now.isoformat(timespec="seconds")})
+        _outbox_write(rows)
+    return True
+
+
+def _backoff_min(tries: int) -> float:
+    """Minutes before the next try after `tries` failed ones: 1, 2, 4, ... up to OUTBOX_BACKOFF_MAX_MIN."""
+    return min(2.0 ** max(tries - 1, 0), OUTBOX_BACKOFF_MAX_MIN)
+
+
+def flush_outbox(now: Optional[pd.Timestamp] = None, send: Optional[Callable] = None) -> dict:
+    """Sends the waiting notices that are due, oldest first, at most OUTBOX_PER_FLUSH, stopping at the first one the phone did not take
+    (the rest would fail the same way). send(text, screen) -> None, raising when the phone did not take it; default hl_status.popup
+    strict (the screen alone does not count when a phone topic is set), the screen shown only on a notice's first try.
+    {"sent": n, "waiting": n, "failed": n}. Never raises."""
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    if now.tzinfo is None:
+        now = now.tz_localize("UTC")
+    stats = {"sent": 0, "waiting": 0, "failed": 0}
+    try:
+        if not OUTBOX.exists():
+            return stats
+        if send is None:
+            from ..hl_status import popup
+
+            def send(text, screen):
+                popup(text, screen=screen, strict=True)
+        due = []
+        for r in outbox_rows():
+            if r.get("sent") or r.get("gave_up"):
+                continue
+            nxt = pd.Timestamp(str(r.get("next") or r.get("at") or now.isoformat()))
+            nxt = nxt.tz_localize("UTC") if nxt.tzinfo is None else nxt
+            if nxt <= now:
+                due.append(r)
+        results: Dict[str, dict] = {}
+        for r in due[:OUTBOX_PER_FLUSH]:
+            try:
+                text = str(r["text"])
+                if int(r.get("tries") or 0) > 0:     # late: the owner sees when it was written (review of lane E1)
+                    try:
+                        text = f"(from {pd.Timestamp(str(r.get('at'))):%H:%M} UTC) " + text
+                    except (ValueError, TypeError):
+                        pass
+                send(text, not r.get("shown"))
+                results[r["id"]] = {"sent": now.isoformat(timespec="seconds")}
+            except Exception as e:
+                tries = int(r.get("tries") or 0) + 1
+                ch = getattr(e, "channels", None) or {}
+                upd = {"tries": tries, "error": type(e).__name__, "next": (now + pd.Timedelta(minutes=_backoff_min(tries))).isoformat(timespec="seconds")}
+                if ch.get("screen") == "sent" or r.get("shown"):
+                    upd["shown"] = True
+                if tries >= OUTBOX_MAX_TRIES:
+                    upd["gave_up"] = now.isoformat(timespec="seconds")
+                results[r["id"]] = upd
+                break
+        floor = now - pd.Timedelta(days=OUTBOX_KEEP_D)
+        with _OutboxLock():
+            rows, keep = outbox_rows(), []
+            for r in rows:
+                if r.get("id") in results and not r.get("sent"):
+                    r = {**r, **results[r["id"]]}
+                done = r.get("sent") or r.get("gave_up")
+                if done:
+                    try:
+                        t = pd.Timestamp(str(done))
+                        if (t.tz_localize("UTC") if t.tzinfo is None else t) < floor:
+                            continue
+                    except (ValueError, TypeError):
+                        pass
+                keep.append(r)
+            if results or len(keep) != len(rows):
+                _outbox_write(keep)
+        stats["sent"] = sum(1 for v in results.values() if v.get("sent"))
+        stats["failed"] = sum(1 for v in results.values() if not v.get("sent"))
+        stats["waiting"] = sum(1 for r in keep if not r.get("sent") and not r.get("gave_up"))
+    except Exception as e:                           # the outbox must never stop a pass; what is in it stays for the next flush
+        stats["error"] = type(e).__name__
+    return stats
 
 
 def _hold(now: pd.Timestamp, soft: List[dict]) -> bool:
@@ -891,6 +1836,36 @@ def _hold(now: pd.Timestamp, soft: List[dict]) -> bool:
     return True
 
 
+def take_over_lock() -> None:
+    """At the loop's start, while it holds the one-loop OS lock (singleton "mainnet"): state/mainnet/.lock can only have been left by an
+    earlier loop of this folder that was killed in a pass (a docker stop, a closed window), so it is removed. Kept, it held every pass
+    for LOCK_WAIT_S and then failed them all, the limits included (review, 2026-11-18)."""
+    try:
+        LOCK.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _release_on_signal() -> None:
+    """SIGTERM (docker stop) releases state/mainnet/.lock, then ends the loop. SIGBREAK is caught too, but on Windows closing the console
+    window rarely gives a handler time to run, so a lock may still be left behind: take_over_lock removes it when the loop next starts."""
+    import signal
+
+    def stop(signum, frame):
+        try:
+            LOCK.unlink()
+        except OSError:
+            pass
+        raise SystemExit(128 + int(signum))
+    for name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, stop)
+            except (ValueError, OSError):            # not the main thread, or not allowed here
+                pass
+
+
 def main(argv=None) -> int:
     a = argparse.ArgumentParser(description="The mainnet copy. Disarmed unless the owner armed it in the app.")
     g = a.add_mutually_exclusive_group(required=True)
@@ -906,16 +1881,24 @@ def main(argv=None) -> int:
         return 0
     from .. import http_keepalive, singleton
     lock = singleton.hold_or_exit("mainnet")      # noqa: F841
+    take_over_lock()
+    _release_on_signal()
     while True:
         now = pd.Timestamp.now(tz="UTC")
-        full = now.minute == LOOP_MINUTE or (now.minute > LOOP_MINUTE and not (BOOK / "last_run.json").exists())
+        full = full_due(now)                         # the first look at or after :25 with no full pass yet this hour
         try:
             r = one_pass(limits_only=not full, post=http_keepalive.post)     # the loop's public reads on one kept-alive connection; orders go through ccxt as before
-            print(now.isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "timing")}, default=str), flush=True)
+            print(now.isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "timing", "halt")}, default=str), flush=True)
+            if full and r.get("full"):                # held, or limits only (an unhealthy twin, HALT): the next look tries the full pass again
+                mark_full(now)
+            _tell_once("pass_failed", "", "")
             if r.get("status") in ("off", "disarmed"):
+                flush_outbox()                       # the DISARMED notice: one more try before the loop ends; the hourly tick retries after
                 return 1
         except Exception as e:                       # one bad pass must not end the loop
             print(now.isoformat(), f"pass failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
+            _tell_once("pass_failed", type(e).__name__, f"APEX MAINNET: a pass failed ({type(e).__name__}) and the loop tries again in {WATCH_MIN} "
+                       "minutes; it may have stopped after some orders went: check the account on app.hyperliquid.xyz.")
         time.sleep(max(60 * WATCH_MIN - (time.time() % (60 * WATCH_MIN)), 1.0))
 
 

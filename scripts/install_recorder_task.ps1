@@ -1,7 +1,10 @@
+# Prefer "APEX Install Tasks.bat" (scripts\install_all_tasks.ps1): it installs this task to run whether or not anyone is logged on.
 # Registers the market recorder: starts at logon, restarts if it stops, only one copy at a time. It stops itself below 20 GB of free disk.
 # Public market data only. It has no keys. Remove it with:  Unregister-ScheduledTask -TaskName "APEX recorder" -Confirm:$false
 $root = Split-Path -Parent $PSScriptRoot
-$action  = New-ScheduledTaskAction -Execute "C:\Python313\pythonw.exe" -Argument "-m apex.hl_recorder run" -WorkingDirectory $root
+. (Join-Path $PSScriptRoot "python_path.ps1")
+$pyw = Get-ApexPython -Windowless      # the one interpreter choice for every APEX task (scripts\python_path.ps1)
+$action  = New-ScheduledTaskAction -Execute $pyw -Argument "-m apex.hl_recorder run" -WorkingDirectory $root
 $logon   = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 # Restart settings do not cover a process that dies after it started (tested: it stayed down). So try every 5 minutes; IgnoreNew makes that do nothing while it is running.
 $every   = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)

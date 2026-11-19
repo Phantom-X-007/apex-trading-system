@@ -100,13 +100,19 @@ def test_a_flat_or_never_run_runner_is_not_acted_on(tmp_path):
     assert look(tmp_path / "never", MIDS)[0]["status"] == "not_running"
 
 
+def _no_rates(*a, **k):
+    """The funding read the pass makes for the funding stop: offline here, as the default requests.post reached api.hyperliquid.xyz (lane G)."""
+    import requests
+    raise requests.ConnectionError("offline in tests")
+
+
 def test_one_price_read_covers_every_runner_and_the_heartbeat_is_written(tmp_path, monkeypatch):
     book(se.STATE)
     monkeypatch.setattr(se, "STATE_C", book(tmp_path / "stack_c", peak=14_000.0))
     reads, acts = [], []
     hb = tmp_path / "fast_watch.json"
     out = fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a[0]) or {"status": "flattened"}, runners=("stack", "stack_c", "stack_n"),
-                      mids_fn=lambda: reads.append(1) or dict(MIDS), loop=True, heartbeat=hb)
+                      mids_fn=lambda: reads.append(1) or dict(MIDS), loop=True, heartbeat=hb, post=_no_rates)
     assert reads == [1] and acts == ["stack_c"] and out["status"] == "ok"
     beat = json.loads(hb.read_text(encoding="utf-8"))
     assert beat["loop"] and beat["runners"]["stack_c"]["fired"] and "fired" not in beat["runners"]["stack"] and "stack_n" not in beat["runners"]
@@ -117,7 +123,7 @@ def test_the_lock_keeps_the_fast_watch_out_while_the_hourly_pass_writes(tmp_path
     book(se.STATE, peak=14_000.0)
     acts, hb = [], tmp_path / "fast_watch.json"
     with se.state_lock():
-        out = fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a) or {}, runners=("stack",), mids_fn=lambda: dict(MIDS), loop=True, heartbeat=hb)
+        out = fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a) or {}, runners=("stack",), mids_fn=lambda: dict(MIDS), loop=True, heartbeat=hb, post=_no_rates)
         with pytest.raises(se.Locked):
             with se.state_lock(wait_s=0):
                 pass

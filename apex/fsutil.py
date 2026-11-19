@@ -1,10 +1,13 @@
 """File helpers shared by the loops."""
 from __future__ import annotations
 
+import copy
+import json
 import os
+import secrets
 import time
 from pathlib import Path
-from typing import Union
+from typing import Callable, Optional, Union
 
 
 def replace_retry(src: Union[str, Path], dst: Union[str, Path], tries: int = 40, wait_s: float = 0.05) -> None:
@@ -20,6 +23,176 @@ def replace_retry(src: Union[str, Path], dst: Union[str, Path], tries: int = 40,
             if i == tries - 1:
                 raise
             time.sleep(wait_s * (1 + i // 10))
+
+
+# ------------------------------------------------------------------------------------------------ durable writes and safe reads
+# A state file was written as tmp + os.replace with no flush to disk. After a power cut NTFS can keep the rename and lose the data, so
+# the file reads as zeros or half a document (lane E audit, 2026-11-18: risk.json of 120 NUL bytes failed every hourly pass of the
+# runner that owned it, and the mainnet loop read the same file as "not tripped"). write_durable forces the bytes to disk before the
+# rename and keeps the last good version beside the file as <name>.bak, which read_json_safe falls back to.
+BAK = ".bak"
+CORRUPT_MARK = ".corrupt"
+
+
+class CorruptFile(ValueError):
+    """A state file and its .bak could not be read. A ValueError, as json's own error is, so existing handlers still catch it."""
+
+
+def _encode(data, indent: Optional[int], default) -> bytes:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    return json.dumps(data, indent=indent, default=default).encode("utf-8")
+
+
+def _good(raw: bytes, as_json: bool) -> bool:
+    if not raw or not raw.strip(b"\x00 \r\n\t"):
+        return False
+    if not as_json:
+        return True
+    try:
+        json.loads(raw.decode("utf-8"))
+        return True
+    except ValueError:
+        return False
+
+
+def _fsync_dir(d: Path) -> None:
+    if os.name == "nt":                              # Windows cannot open a directory to flush it; NTFS journals the rename itself
+        return
+    try:
+        fd = os.open(str(d), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_replace(path: Path, raw: bytes) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        replace_retry(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def write_durable(path: Union[str, Path], data, indent: Optional[int] = 1, default=None, backup: bool = True) -> None:
+    """Writes data (bytes, str, or anything json.dumps takes) to path so that a power cut leaves either the old file or the new one:
+    a temporary name of this write's own, flushed and fsync'd, then replace_retry. With backup, the NEW bytes are written first to
+    path + '.bak' the same way, then to path: a reader falling back to the .bak never gets a version older than the last one written
+    (review of lane E1: keeping the previous version as .bak let a damaged, newly tripped risk.json fall back to the untripped state
+    before it). A torn .bak write leaves path, the version before, intact. Raises OSError as open() does."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    raw = _encode(data, indent, default)
+    as_json = not isinstance(data, (bytes, bytearray, memoryview, str)) or p.suffix == ".json"
+    if backup and _good(raw, as_json):
+        _write_replace(p.with_name(p.name + BAK), raw)
+    _write_replace(p, raw)
+    _fsync_dir(p.parent)
+
+
+def _tell_corrupt(p: Path, used_bak: bool, notify: Optional[Callable[[str], object]]) -> None:
+    """Once for each bad version of a file (its size and time): the owner hears that it was unreadable and what was read instead.
+    The marker beside it is removed when the file next reads well. Never raises."""
+    try:
+        st = p.stat()
+        sig = f"{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        sig = "missing"
+    mark = p.with_name(p.name + CORRUPT_MARK)
+    try:
+        if mark.read_text(encoding="utf-8").strip() == sig:
+            return
+    except OSError:
+        pass
+    msg = (f"APEX: {p} could not be read (damaged, perhaps by a power cut). "
+           + ("The previous good copy (.bak) was read instead; the next write repairs it." if used_bak
+              else "There was no good previous copy: it reads as empty or the step that needs it stops. Check the Control Center."))
+    try:
+        if notify is None:
+            from .hl_status import popup as notify
+        notify(msg)
+    except Exception:                                # the reader must go on; the marker is left unwritten so a later read tells again
+        return
+    try:
+        mark.write_text(sig, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_json_safe(path: Union[str, Path], default=None, strict: bool = False, notify: Optional[Callable[[str], object]] = None,
+                   status: Optional[dict] = None):
+    """The JSON in path; a copy of default when there is no file. A file that cannot be read as JSON (zeros after a power cut, half a
+    document, bad bytes) falls back to path + '.bak' and tells the owner once. With neither readable: strict raises CorruptFile (for a
+    caller that must not run on a guess), otherwise default. OSError other than a missing file is raised as before. status, when given,
+    gets "source": "main", "bak", "default" (no file) or "unreadable" (neither file read: the default returned, or CorruptFile)."""
+    p = Path(path)
+    st = status if status is not None else {}
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        st["source"] = "default"
+        return copy.deepcopy(default)
+    try:
+        out = json.loads(raw.decode("utf-8"))
+        st["source"] = "main"
+        mark = p.with_name(p.name + CORRUPT_MARK)
+        if mark.exists():
+            try:
+                mark.unlink()
+            except OSError:
+                pass
+        return out
+    except ValueError:
+        pass
+    try:
+        out = json.loads(p.with_name(p.name + BAK).read_bytes().decode("utf-8"))
+        st["source"] = "bak"
+        _tell_corrupt(p, True, notify)
+        return out
+    except (OSError, ValueError):
+        pass
+    st["source"] = "unreadable"
+    _tell_corrupt(p, False, notify)
+    if strict:
+        raise CorruptFile(f"{p} and its {BAK} cannot be read as JSON")
+    return copy.deepcopy(default)
+
+
+def is_corrupt(path: Union[str, Path], tries: int = 4, wait_s: float = 0.25) -> bool:
+    """True when path exists and does not read as JSON (whatever its .bak holds): for the callers that must fail closed on it. A read
+    refused for a moment (PermissionError while OneDrive or a virus scanner holds the file) is tried again up to `tries` times."""
+    raw = None
+    for i in range(max(tries, 1)):
+        try:
+            raw = Path(path).read_bytes()
+            break
+        except FileNotFoundError:
+            return False
+        except OSError:
+            if i == max(tries, 1) - 1:
+                return True
+            time.sleep(wait_s)
+    try:
+        json.loads(raw.decode("utf-8"))
+        return False
+    except ValueError:
+        return True
 
 
 # ------------------------------------------------------------------------------------------------ lane F (fix/laneD): cache frames

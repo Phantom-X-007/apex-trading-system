@@ -4,11 +4,15 @@ python scripts/hl_tick.py          one pass
 python scripts/hl_tick.py --loop   one pass now, then each hour at HH:06:30
 
 Paper unless APEX_HL_CORE_TESTNET=1, which adds the testnet. There is no mainnet path. One step failing never stops the others or the loop.
-The one step that concerns the real-money loop, mainnet_quiet, reads state files and can only send the owner an alert.
+The one step that concerns the real-money loop, mainnet_quiet, reads state files and can only send the owner an alert. The readiness step
+refreshes the Go live checklist as fund_tick does: it reads and signs nothing.
+A failed step is recorded in state/fund/health.json (failed_steps), as fund_tick records it, so apex.hl_status alerts on it; each pass also
+writes state/fund/hl_tick.json (when, and which steps failed), which the container's healthcheck reads (deploy/compose.yml).
 """
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import subprocess
@@ -22,6 +26,9 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+HEALTH = ROOT / "state" / "fund" / "health.json"      # fund_tick's health file: apex.hl_status reads failed_steps from it (step_lines)
+LAST_PASS = ROOT / "state" / "fund" / "hl_tick.json"  # this loop's own last pass, for the healthcheck
+ESTATE_BUDGET_S = 120       # the estate step's reads stop here (as fund_tick's): it runs before the stack passes
 SCORING_LIMIT_S = 45 * 60    # a normal pass takes about 15 minutes. This leaves room for it and still reaches the next hour's limits on time
 
 
@@ -192,11 +199,14 @@ def xyz_orb():
 
 
 def estate():
-    """Rules brought over from the owner's other projects, scored forward on their venue. docs/ESTATE_LEDGER.md."""
+    """Rules brought over from the owner's other projects, scored forward on their venue. docs/ESTATE_LEDGER.md. It runs before the stack
+    passes, so its reads stop after ESTATE_BUDGET_S where estate_shadow.run takes a budget (fund_tick does the same, fix/laneF); stored
+    bars stand in for the rest. Asked of the signature, so this works with and without that parameter."""
     from apex.fund import estate_shadow
     if not estate_shadow.due():
         return "not_due"
-    return limited("import json; from apex.fund import estate_shadow; print(json.dumps(estate_shadow.run(), default=str)[-600:])", 10 * 60)
+    budget = f"budget_s={ESTATE_BUDGET_S}" if "budget_s" in inspect.signature(estate_shadow.run).parameters else ""
+    return limited(f"import json; from apex.fund import estate_shadow; print(json.dumps(estate_shadow.run({budget}), default=str)[-600:])", 10 * 60)
 
 
 def hl_outcomes():
@@ -224,42 +234,106 @@ def execution_audit():
 
 
 def hl_health():
-    from apex.hl_status import alert
+    from apex.hl_status import alert, record_clock
+    record_clock()                         # the PC clock against Hyperliquid's, for the check in alert(); never raises
     return alert()
 
 
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "estate": estate, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health}
+# The three steps fund_tick runs on the PC and this loop lacked (found 2026-11-18): without them a server's Go live checklist went stale,
+# its owner was never told about strategies waiting for review, and no daily summary reached the phone. The same functions as fund_tick.
+def mainnet_readiness():
+    from apex.live import mainnet as checklist
+    return {"ready": checklist.readiness().get("ready")}       # the Go live checklist stays current; reads only, signs nothing
 
 
-def once(steps: Dict[str, Callable] = STEPS) -> Dict[str, bool]:
+def messages_here(env=os.environ) -> bool:
+    """Whether this machine sends the owner's notices and daily summary. The PC sends them from fund_tick until it is handed over
+    (deploy/pc_handover.ps1 disables that task); a server started before the handover would send each a second time, from the same copied
+    state. So the server sends them only once deploy/.env says APEX_TICK_MESSAGES=1, set in the same step as the handover (deploy/README.md)."""
+    return str(env.get("APEX_TICK_MESSAGES") or "").strip() == "1"
+
+
+def notices():
+    if not messages_here():
+        return "off: APEX_TICK_MESSAGES is not 1 (the PC sends them until it is handed over)"
+    from apex.app import data
+    return {"sent": data.announce()}                           # once each: strategies ready for review, admissions and cuts (HL_EDGE 82)
+
+
+def daily_summary():
+    if not messages_here():
+        return "off: APEX_TICK_MESSAGES is not 1 (the PC sends it until it is handed over)"
+    from apex.app import daily
+    return daily.send_if_due()                                 # once a day after 00:00 UTC when phone alerts are on
+
+
+# estate before the stack passes (as fund_tick since fix/laneF): their bayes_band, chassis and superatr sleeves read the bars it refreshes,
+# and after them they traded an hour late. mainnet_readiness and notices after profit_lock, daily_summary last, as on the PC.
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "estate": estate, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "mainnet_readiness": mainnet_readiness, "notices": notices, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health, "daily_summary": daily_summary}
+
+
+def _now_iso() -> str:
+    return pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")
+
+
+def _write_json(path: Path, rec: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def note_step(label: str, error: BaseException = None, health: Path = None) -> None:
+    """fund_tick.note_step's record, in the same file and shape: failed_steps {step: {at, type, count}} for every step whose last run
+    raised, removed when it next succeeds (apex/hl_status.py step_lines reports them). Until 2026-11-18 a failed step here was a traceback
+    in the container's log and nothing else. The exception's type only: its text can hold an address or a path."""
+    health = HEALTH if health is None else Path(health)
+    try:
+        h = json.loads(health.read_text(encoding="utf-8")) if health.exists() else {}
+        if not isinstance(h, dict):
+            h = {}
+        failed = h.get("failed_steps") if isinstance(h.get("failed_steps"), dict) else {}
+        if error is None:
+            if label not in failed:
+                return
+            failed.pop(label)
+        else:
+            before = failed.get(label) if isinstance(failed.get(label), dict) else {}
+            failed[label] = {"at": _now_iso(), "type": type(error).__name__, "count": int(before.get("count") or 0) + 1}
+        h["failed_steps"] = failed
+        _write_json(health, h)
+    except Exception as e:                 # bookkeeping: it must never stop a step or the loop
+        print("step record not written:", type(e).__name__, flush=True)
+
+
+def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Path = None) -> Dict[str, bool]:
     done = {}
-    print(f"--- {pd.Timestamp.now(tz='UTC').isoformat()} hl tick", flush=True)
+    started = _now_iso()
+    print(f"--- {started} hl tick", flush=True)
     for label, fn in steps.items():
         try:
             print(label, json.dumps(fn(), default=str)[:800], flush=True)
             done[label] = True
-        except Exception:                  # a venue or data fault in one step must not stop the limit checks in the next
+        except Exception as e:             # a venue or data fault in one step must not stop the limit checks in the next
             print(label, "failed", flush=True)
             traceback.print_exc()
             done[label] = False
+            note_step(label, e, health)
+            continue
+        note_step(label, None, health)
+    try:
+        _write_json(LAST_PASS if last_pass is None else Path(last_pass),
+                    {"started": started, "at": _now_iso(), "failed": sorted(k for k, ok in done.items() if not ok)})
+    except Exception as e:
+        print("last pass not written:", type(e).__name__, flush=True)
     return done
 
 
 def heartbeat(url: str = "", get: Callable = None) -> str:
     """A dead-man signal to an outside check such as healthchecks.io, which tells the owner when the pings stop. The alerts in hl_health run on
     this server, so they cannot say that the server itself has stopped. Sent after every pass, whatever its steps did: step faults are hl_health's to report."""
-    from apex.alert_config import heartbeat_url
-    url = (url or heartbeat_url()).strip()
-    if not url:
-        return "off"
-    try:
-        if get is None:
-            import requests
-            get = requests.get
-        get(url, timeout=10).raise_for_status()
-        return "sent"
-    except Exception as e:                 # a failed ping must never stop the loop; the outside check then alerts, which is right
-        return f"failed: {type(e).__name__}"
+    from apex.alert_config import beat
+    return beat("tick", get=get, url=url)  # the beat file the quiet_alert loop watches, then the ping; a failed one never stops the loop
 
 
 if __name__ == "__main__":

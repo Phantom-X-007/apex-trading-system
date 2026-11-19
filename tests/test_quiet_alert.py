@@ -1,5 +1,5 @@
 """The quiet-loop alert (apex/live/quiet_alert.py): one alert when the armed mainnet loop stops checking limits, reminders at widening
-gaps, one all-clear; nothing while mainnet is not armed; and the off-machine dead-man message, off unless switched on.
+gaps, one all-clear; nothing while mainnet is not armed; and the off-machine dead-man message, on whenever a phone topic is set (lane E1).
 
 No test here can reach the owner: every send is a fake, and the autouse fixture below makes a real one fail the test."""
 from __future__ import annotations
@@ -226,7 +226,7 @@ def test_an_all_clear_that_could_not_be_sent_is_still_owed():
 def test_it_reads_the_files_the_loop_writes_and_does_not_import_the_loop():
     from apex.live import mainnet
     assert REAL["ARMED"] == qa.ROOT / mainnet.ARMED and REAL["HALT"] == qa.ROOT / mainnet.HALT and REAL["HELD"] == qa.ROOT / mainnet.HELD
-    assert REAL["WATCH"] == qa.ROOT / mainnet.BOOK / "last_watch.json"
+    assert REAL["WATCH"] == qa.ROOT / mainnet.ALIVE                     # written at the end of a completed pass (lane G), not stack_exec's last_watch
     assert 'hx._save(state / "last_watch.json", {"ran": now.isoformat()' in (qa.ROOT / "apex" / "live" / "stack_exec.py").read_text(encoding="utf-8")
     code = "import sys; import apex.live.quiet_alert; print(sorted(m for m in sys.modules if m in ('apex.live.mainnet', 'apex.live.stack_exec', 'ccxt')))"
     assert subprocess.run([sys.executable, "-c", code], cwd=qa.ROOT, capture_output=True, text=True, check=True).stdout.strip() == "[]"
@@ -261,14 +261,21 @@ def test_the_tick_checks_only_while_the_watcher_loop_is_down_and_says_so_once():
     assert len(phone.got) == 3
 
 
-def test_the_tick_backstop_sends_nothing_while_not_armed_and_never_schedules_the_dead_man(monkeypatch):
-    phone = Phone()
+def test_the_tick_backstop_sends_nothing_while_not_armed_and_keeps_only_its_own_dead_man(monkeypatch):
+    """Lane E1: while the quiet_alert loop is down the tick keeps a dead-man message of its own (apex-deadman-tick, 150 min), never the loop's."""
+    phone, n = Phone(), Ntfy()
     alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc", "deadman": True})
-    assert qa.backstop(at(0), phone, is_running=lambda: False)["status"] == "off" and phone.got == []
+    r = qa.backstop(at(0), phone, is_running=lambda: False, post=n.post, delete=n.delete)
+    assert r["status"] == "off" and phone.got == []
+    assert [u for u, _, _ in n.posts] == ["https://ntfy.example/apex-abc/apex-deadman-tick"] and n.posts[0][2]["X-Delay"] == "150m"
+    assert "no hourly tick since" in n.posts[0][1] and "ARMED" not in n.posts[0][1]
     arm(at(-600))
     watched(at(0))
-    qa.backstop(at(1), phone, is_running=lambda: False)                      # requests.post is a failing fake: a call would fail this test
-    assert json.loads(qa.STATE.read_text(encoding="utf-8"))["deadman"] == {}
+    qa.backstop(at(1), phone, is_running=lambda: False, post=n.post, delete=n.delete)
+    st = json.loads(qa.STATE.read_text(encoding="utf-8"))
+    assert st["deadman"] == {} and st["tick_deadman"]["status"] == "scheduled" and "ARMED" in n.posts[-1][1]
+    qa.check(at(2), phone, post=n.post, delete=n.delete)                     # the loop runs again: the tick's waiting message is deleted
+    assert n.deletes == ["https://ntfy.example/apex-abc/apex-deadman-tick"]
 
 
 def test_the_hourly_tick_runs_the_backstop_before_the_step_that_can_end_it():
@@ -302,22 +309,25 @@ class Ntfy:
         return self._answer()
 
 
-def test_the_dead_man_is_off_unless_switched_on_and_never_built_from_the_env_address(monkeypatch):
+def test_the_dead_man_is_on_with_a_topic_unless_switched_off_and_never_built_from_the_env_address(monkeypatch):
+    """Lane E1: on by default whenever a phone topic is set (it was off unless "deadman": true, and only while armed)."""
     phone, n = Phone(), Ntfy()
-    arm(at(-600))
-    assert alert_config.deadman_url() == ""
-    alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc"})                 # phone alerts set up, the switch not set
-    for m in range(0, 60):
-        watched(at(m))
+    assert alert_config.deadman_url() == ""                                                    # no topic: nothing to schedule
+    monkeypatch.setenv("APEX_ALERT_URL", "https://hooks.example/not-ntfy")
+    alert_config.save({"deadman": True})                                                       # the switch without a topic
+    assert alert_config.deadman_url() == "" and alert_config.deadman_url(even_if_off=True) == ""
+    qa.check(at(0), phone, deadman=True, post=n.post, delete=n.delete)
+    assert n.posts == []
+    alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc", "deadman": False})   # switched off by the owner
+    assert alert_config.deadman_url() == "" and not alert_config.deadman_on()
+    for m in range(1, 30):
         r = qa.check(at(m), phone, deadman=True, post=n.post, delete=n.delete)
     assert n.posts == [] and n.deletes == [] and r["deadman"] == {"status": "off"}
-    alert_config.save({"deadman": True})                                                       # the switch without a topic
-    monkeypatch.setenv("APEX_ALERT_URL", "https://hooks.example/not-ntfy")
-    assert alert_config.deadman_url() == "" and alert_config.deadman_url(even_if_off=True) == ""
-    qa.check(at(61), phone, deadman=True, post=n.post, delete=n.delete)
-    assert n.posts == []
-    alert_config.save({"topic": "apex-abc", "deadman": "yes"})                                 # only the JSON value true switches it on
-    assert alert_config.deadman_url() == ""
+    alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc"})                 # phone alerts set up, the switch not set: on
+    assert alert_config.deadman_url() == "https://ntfy.example/apex-abc/apex-deadman" and alert_config.deadman_on()
+    r = qa.check(at(30), phone, deadman=True, post=n.post, delete=n.delete)                    # not armed: the testnet and paper loops need it too
+    assert [u for u, _, _ in n.posts] == ["https://ntfy.example/apex-abc/apex-deadman"] and r["deadman"]["status"] == "scheduled"
+    assert "ARMED" not in n.posts[0][1] and "check the PC is on and online" in n.posts[0][1] and phone.got == []
 
 
 def test_while_armed_one_delayed_message_is_kept_waiting_and_replaced_every_fifteen_minutes():
@@ -336,21 +346,24 @@ def test_while_armed_one_delayed_message_is_kept_waiting_and_replaced_every_fift
     assert 24 * 60 / qa.DEADMAN_EVERY_MIN <= 100                                               # well inside ntfy.sh's 250 messages a day
 
 
-def test_disarming_cancels_the_waiting_message_and_a_failed_cancel_is_retried():
+def test_disarming_keeps_the_message_waiting_and_a_failed_cancel_after_switching_off_is_retried():
     phone, n = Phone(), Ntfy()
     alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc", "deadman": True})
     arm(at(-600))
     watched(at(0))
     qa.check(at(0), phone, deadman=True, post=n.post, delete=n.delete)
     qa.ARMED.unlink()
+    r = run(phone, range(1, 16), deadman=True, post=n.post, delete=n.delete)
+    assert n.deletes == [] and len(n.posts) == 2 and r["deadman"]["status"] == "scheduled" and "ARMED" not in n.posts[-1][1]
+    alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc", "deadman": False})
     n.down = True
-    r = run(phone, range(1, 5), deadman=True, post=n.post, delete=n.delete)
+    r = run(phone, range(16, 20), deadman=True, post=n.post, delete=n.delete)
     assert len(n.deletes) == 1 and r["deadman"]["error"].startswith("ConnectionError") and r["deadman"]["sent"]       # one try, then wait five minutes
     n.down = False
-    r = run(phone, range(5, 7), deadman=True, post=n.post, delete=n.delete)
+    r = run(phone, range(20, 22), deadman=True, post=n.post, delete=n.delete)
     assert n.deletes == ["https://ntfy.example/apex-abc/apex-deadman"] * 2 and r["deadman"]["status"] == "cancelled"
-    r = run(phone, range(7, 120), deadman=True, post=n.post, delete=n.delete)
-    assert len(n.deletes) == 2 and len(n.posts) == 1 and r["deadman"]["status"].startswith("idle") and phone.got == []
+    r = run(phone, range(22, 120), deadman=True, post=n.post, delete=n.delete)
+    assert len(n.deletes) == 2 and len(n.posts) == 2 and r["deadman"]["status"] == "off" and phone.got == []
 
 
 def test_switching_it_off_while_a_message_waits_cancels_that_message():

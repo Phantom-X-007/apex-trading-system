@@ -17,9 +17,13 @@ What it is
   - What rests is read from the exchange's open orders each pass. The state file is a record for the app and holds one thing the
     exchange cannot tell: when an order was last rejected, so a stop the exchange refuses is tried again hourly, not every five minutes.
   - Hyperliquid takes no new trigger order on an account with more than 1,000 open orders (its docs); the pilot holds about 70 positions.
-  - A stop's client order id starts with STOP_PREFIX and ends with a hash of the market, side, size and trigger, so the same stop always
-    has the same id, ours are told from anything else by the id alone, and each is cancelled by that id. The mainnet signer
-    (mainnet.make_exchange) lets a trigger order through only when it is reduce-only, "sl", market, ungrouped and carries such an id.
+  - A stop's client order id starts with STOP_PREFIX_V2 and a tag of this machine's name (host_id, as mainnet.host_id names it) and ends
+    with a hash of the market, side, size and trigger, so the same stop always has the same id, ours are told from anything else by the id
+    alone, and each is cancelled by that id. Until 2026-11-18 the id carried no machine (STOP_PREFIX, now LEGACY): two machines on one
+    account each took the other's stops for their own and cancelled them. A sync and cancel_all now act only on this machine's stops and
+    on legacy ones (so stops placed before the change are still cleaned up); another machine's stops count as other open orders. The
+    mainnet signer (mainnet.make_exchange) lets a trigger order through only when it is reduce-only, "sl", market, ungrouped and carries
+    such an id.
 
 Why so wide
   The book is long and short at about 1.86x gross (the 2026-11-17 dry run: 70 legs). Its legs hedge each other, so a 10 % day in one
@@ -38,6 +42,7 @@ import json
 import math
 import os
 import secrets
+import socket
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -59,7 +64,26 @@ def switched_on(cfg) -> bool:
     return isinstance(cfg, dict) and cfg.get("exch_stops") is True
 
 
-STOP_PREFIX = "0x" + hashlib.sha256(b"apex.live.exch_stops").hexdigest()[:16]     # 64 bits: no other order id of this system starts with it
+STOP_PREFIX = "0x" + hashlib.sha256(b"apex.live.exch_stops").hexdigest()[:16]     # LEGACY (to 2026-11-18): 64 bits, no machine in it
+LEGACY_PREFIX = STOP_PREFIX
+# Since 2026-11-18: 32 bits that say "this system's stop", then 32 bits of the machine's name, then the 64-bit hash of the stop.
+STOP_PREFIX_V2 = "0x" + hashlib.sha256(b"apex.live.exch_stops.v2").hexdigest()[:8]
+assert not LEGACY_PREFIX.startswith(STOP_PREFIX_V2)
+
+
+def host_id(env: Mapping[str, str] = os.environ) -> str:
+    """This machine's name: APEX_HOST_ID where it is set, otherwise the hostname (mainnet.host_id is this)."""
+    return str(env.get("APEX_HOST_ID") or "").strip() or socket.gethostname()
+
+
+def host_tag(host: Optional[str] = None) -> str:
+    """8 hex characters naming a machine inside an order id."""
+    return hashlib.sha256(str(host if host is not None else host_id()).encode()).hexdigest()[:8]
+
+
+def stop_prefix(host: Optional[str] = None) -> str:
+    """The start of every stop id this machine places."""
+    return STOP_PREFIX_V2 + host_tag(host)
 STATUS = "exch_stops.json"
 DEXES = ("", "xyz")                              # Hyperliquid's own perps and the builder dex the stack trades: each has its own open-order list
 SELL, BUY = -1, 1
@@ -74,14 +98,27 @@ class Stop:
     cloid: str = ""
 
 
-def stop_cloid(coin: str, side: int, qty: float, trigger: float) -> str:
-    return STOP_PREFIX + hashlib.sha256(f"{coin}|{int(side)}|{float(qty):.12g}|{float(trigger):.12g}".encode()).hexdigest()[:16]
+def stop_cloid(coin: str, side: int, qty: float, trigger: float, host: Optional[str] = None) -> str:
+    return stop_prefix(host) + hashlib.sha256(f"{coin}|{int(side)}|{float(qty):.12g}|{float(trigger):.12g}".encode()).hexdigest()[:16]
+
+
+def _hex34(c) -> bool:
+    return isinstance(c, str) and len(c) == 34 and c[:2].lower() == "0x" and all(ch in "0123456789abcdef" for ch in c.lower()[2:])
+
+
+def is_legacy_stop(c) -> bool:
+    """A stop placed before ids carried the machine (to 2026-11-18). Still recognised, so it can be cleaned up."""
+    return _hex34(c) and c.lower().startswith(LEGACY_PREFIX)
 
 
 def is_stop_cloid(c) -> bool:
-    if not isinstance(c, str) or len(c) != 34 or not c.lower().startswith(STOP_PREFIX):
-        return False
-    return all(ch in "0123456789abcdef" for ch in c.lower()[2:])
+    """One of this system's stops, placed by any machine, or a legacy one."""
+    return _hex34(c) and (c.lower().startswith(LEGACY_PREFIX) or c.lower().startswith(STOP_PREFIX_V2))
+
+
+def is_own_stop(c, host: Optional[str] = None) -> bool:
+    """One of THIS machine's stops, or a legacy one: what sync and cancel_all may act on."""
+    return is_legacy_stop(c) or (_hex34(c) and c.lower().startswith(stop_prefix(host)))
 
 
 def plain_order(o) -> bool:
@@ -165,15 +202,15 @@ def foreign(open_orders: Iterable) -> list:
     return [o for o in open_orders or [] if not is_stop_cloid(((_row(o) or {}).get("cloid")))]
 
 
-def resting(ex, dexes: Iterable[str] = DEXES) -> Tuple[Dict[str, List[dict]], int]:
-    """(this system's stops resting on the exchange by market, how many other open orders there are). Raises if any list cannot be read:
-    half a picture would place a second stop beside one that was not seen."""
+def resting(ex, dexes: Iterable[str] = DEXES, host: Optional[str] = None) -> Tuple[Dict[str, List[dict]], int]:
+    """(this machine's stops, and legacy ones, resting on the exchange by market, how many other open orders there are: another
+    machine's stops among them). Raises if any list cannot be read: half a picture would place a second stop beside one that was not seen."""
     stops: Dict[str, List[dict]] = {}
     other, seen = 0, set()
     for dex in dexes:
         for o in ex.fetch_open_orders(None, None, None, {"dex": dex} if dex else {}):
             r = _row(o)
-            if r is None or not is_stop_cloid(r["cloid"]) or not r["coin"]:
+            if r is None or not is_own_stop(r["cloid"], host) or not r["coin"]:
                 other += 1
                 continue
             if r["cloid"].lower() in seen:             # one order in two lists is one order: counted twice it would be cancelled as its own twin
@@ -328,7 +365,7 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
         if w is None:
             out["notes"].append(f"{coin}: no price or a size that rounds to zero; what rests is left as it is")
             continue
-        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), pct)]
+        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), pct) and not is_legacy_stop(r["cloid"])]     # a legacy stop is replaced, then cancelled
         if good:
             out["kept"].append(coin)
             rej.pop(coin, None)
@@ -385,7 +422,8 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
 
 def cancel_all(venue, *, guard: Optional[Callable] = None, state: Optional[Path] = None, now: Optional[pd.Timestamp] = None,
                why: str = "", dexes: Iterable[str] = DEXES) -> dict:
-    """Cancel every one of these stops that rests on the exchange, as read from it. Before a flatten and before the loop disarms."""
+    """Cancel every one of this machine's stops (and any legacy one) that rests on the exchange, as read from it. Another machine's stops
+    are left alone. Before a flatten and before the loop disarms."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     out: dict = {"ran": now.isoformat(timespec="seconds"), "why": why, "placed": [], "kept": [], "cancelled": [], "failed": {}, "notes": []}
     try:

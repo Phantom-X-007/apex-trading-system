@@ -326,6 +326,8 @@ def test_a_flag_nothing_has_acted_on_for_ninety_minutes_is_an_alert(sys_dir, mon
 
 
 def test_a_halt_under_the_testnet_folder_the_evidence_copy_and_the_heartbeat_each_get_a_line_and_no_alert(sys_dir, monkeypatch):
+    from apex import alert_config
+    alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc"})       # the phone dead-man covers the PC: no heartbeat alert (lane E1)
     kw, now = _setup(sys_dir)
     base = hl_status.check(**kw, commit_gb=30.0)
     text = "\n".join(base[0])

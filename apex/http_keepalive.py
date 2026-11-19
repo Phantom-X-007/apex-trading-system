@@ -15,6 +15,8 @@ from __future__ import annotations
 import http.cookiejar
 import threading
 import time
+from email.utils import parsedate_to_datetime
+from typing import Optional, Tuple
 
 import requests
 
@@ -48,21 +50,65 @@ def reset() -> None:
         s.close()
 
 
-def post(url, **kw) -> requests.Response:
+def date_of(r) -> Optional[float]:
+    """The server's time (epoch seconds) from an answer's Date header, None without one."""
     try:
-        return session().post(url, **kw)
+        d = (getattr(r, "headers", None) or {}).get("Date")
+        return parsedate_to_datetime(d).timestamp() if d else None
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+# The server's clock as the last Hyperliquid answer had it: (server epoch s, this PC's epoch s when it came). The hourly clock check
+# (hl_status.record_clock) reads it, so measuring the PC's clock costs no request of its own (lane E1, 2026-11-18). Memory only.
+_clock: Optional[Tuple[float, float]] = None
+CLOCK_FRESH_S = 900.0
+
+
+def _note(url, r, started: Optional[float] = None):
+    """Keeps the server's Date against this PC's clock at the answer: the request's start plus its elapsed time (r.elapsed), not the
+    moment Python got round to looking, which a slow body or a busy PC pushes later (review of lane E1)."""
+    global _clock
+    try:
+        if "hyperliquid" in str(url):
+            t = date_of(r)
+            if t is not None:
+                el = getattr(r, "elapsed", None)
+                here = (started + el.total_seconds()) if started is not None and el is not None else time.time()
+                _clock = (t, here)
+    except Exception:
+        pass
+    return r
+
+
+def server_clock(max_age_s: float = CLOCK_FRESH_S) -> Optional[float]:
+    """Hyperliquid's time now, worked out from the last answer's Date header plus the time since it came; None when there is none this
+    fresh. The header is to the second, so this is good to about a second, which is all the 5 s check needs."""
+    c = _clock
+    if c is None or abs(time.time() - c[1]) > max_age_s:
+        return None
+    return c[0] + (time.time() - c[1])
+
+
+def post(url, **kw) -> requests.Response:
+    t0 = time.time()
+    try:
+        return _note(url, session().post(url, **kw), t0)
     except requests.ConnectionError as e:
         reset()
         if isinstance(e, requests.Timeout):
             raise
-        return requests.post(url, **kw)
+        t0 = time.time()
+        return _note(url, requests.post(url, **kw), t0)
 
 
 def get(url, **kw) -> requests.Response:
+    t0 = time.time()
     try:
-        return session().get(url, **kw)
+        return _note(url, session().get(url, **kw), t0)
     except requests.ConnectionError as e:
         reset()
         if isinstance(e, requests.Timeout):
             raise
-        return requests.get(url, **kw)
+        t0 = time.time()
+        return _note(url, requests.get(url, **kw), t0)

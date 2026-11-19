@@ -5,34 +5,92 @@ Why: state/ is git-ignored, so the forward ledger, the paper journals and every 
 this disk, on a PC with a CPU that logs corrected machine-check errors. The ledger's Bitcoin time-stamps prove when a
 hash existed, not what the lines said; lose the disk and the record is gone.
 
-It works in its own repository (default C:\\Users\\User\\apex-evidence), never in the trading checkout, and commits only
-when something changed. The branch holds data only, no code. Nothing under state/testnet* is ever copied (the testnet
-key's file and the account's fills live there), nor any *.ps1, .env, .key or .pem file, nor a file over 50 MB.
+It works in its own repository (default C:\\Users\\User\\apex-evidence, ~/apex-evidence off Windows, or APEX_EVIDENCE_DIR), never in the
+trading checkout, and commits only when something changed. The branch holds data only, no code. Nothing under state/testnet* is ever
+copied (the testnet key's file and the account's fills live there), nor any *.ps1, .env, .key or .pem file, nor a file with run.ps1 or .env anywhere in its name, nor a file over 50 MB.
+The remote is the trading checkout's origin, or APEX_EVIDENCE_REMOTE (a server, whose checkout came from a git bundle, sets it).
 
-    python scripts/evidence_backup.py            dry run: what would be copied, and how much
-    python scripts/evidence_backup.py --push     copy, commit and push to origin's `evidence` branch
+    python scripts/evidence_backup.py                 dry run: what would be copied, and how much
+    python scripts/evidence_backup.py --push          copy, commit and push to the `evidence` branch
+    python scripts/evidence_backup.py --push --if-due the keepalive's call, every 15 minutes: does nothing (and prints nothing) unless a
+                                                      copy is due, so it retries hourly from 02:00 UTC until the day's copy succeeds
+
+Safeguards (2026-11-18):
+  - A file over 50 MB is not copied and the run counts as FAILED (it used to be one printed line in a log nobody reads).
+  - The push is REFUSED when the copy would hold more than 20 % fewer files than the last pushed copy (its manifest.json): an empty or
+    half-restored state/ on a new PC would otherwise mirror its deletions onto the only copy. To accept a real drop, create the file
+    state/app/BACKUP_FORCE (empty is fine); it is used once and removed after the next successful push.
+  - On a PC handed over to a server (state/HANDED_OVER.json, deploy/pc_handover.ps1) the push is refused the same way: the server's copy
+    is the live one, and this PC's older state would overwrite it.
+
+Status contract: state/app/backup_status.json, written atomically after every --push attempt (not by a dry run, and not when --if-due
+finds nothing due). Readers (apex/hl_status.py, the Control Center) may rely on these keys:
+    ok          bool        true only if the copy was pushed with nothing skipped and nothing refused
+    at          str         ISO-8601 UTC time of this attempt, e.g. "2026-11-18T02:00:41+00:00"
+    day         str         the UTC day of this attempt, "YYYY-MM-DD"
+    files       int         files in the planned copy
+    skipped     list        [{"path": "state/...", "mb": 61.2}] files over 50 MB left out; non-empty means ok is false
+    refused     str | null  why the push was refused (a drop in file count, a handed-over PC), else null
+    error       str | null  what failed (skipped files, git, the push), else null; never holds the remote's address
+    last_ok_at  str | null  "at" of the most recent attempt with ok true, carried over from attempt to attempt
+    baseline    int | null  the file count of the last pushed manifest the drop was measured against
+Suggested alerts: ok is false; or last_ok_at is missing or older than 26 hours (a day's copy and its retries all missed).
+Exit status: 0 for a successful push, a dry run or nothing due; 1 for anything else.
 """
 from __future__ import annotations
 
 import argparse
 import filecmp
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parents[1]
-DEST = Path(os.environ.get("APEX_EVIDENCE_DIR", r"C:\Users\User\apex-evidence"))
+DEST = Path(os.environ.get("APEX_EVIDENCE_DIR") or (r"C:\Users\User\apex-evidence" if os.name == "nt" else str(Path.home() / "apex-evidence")))
 BRANCH = "evidence"
 MAX_BYTES = 50 * 2**20
+MAX_DROP = 0.20                       # a copy with more than this share fewer files than the last pushed one is refused
+DUE_HOUR_UTC = 2                      # the day's first try; then once an hour until one succeeds
+RETRY_S = 3600 - 300                  # keepalive looks every 15 minutes, so "an hour after the last try" lands on the 4th look
+LOCK_STALE_S = 3 * 3600
+MANIFEST = "manifest.json"            # in DEST, committed with each copy: what the drop check compares against
 SKIP_DIRS = ("locks",)
 SKIP_SUFFIXES = (".ps1", ".env", ".key", ".pem", ".lock", ".pid", ".part", ".tmp")
+# Until 2026-11-18 only the end of a name was looked at, so a copy such as run.ps1.bak or mainnet.env.old (a key in it) went into the
+# backup. These are refused wherever they stand in the name.
+SKIP_INFIX = ("run.ps1", ".env")
 # The Control Center's own credentials, which are state but not evidence: the owner token that authorises every control (halt, flatten,
 # arm), the team's view-only links, the remote-access host and the private alert topic. Until 2026-11-18 nothing excluded them and the
 # copy of 2026-11-17 committed the first three (security review). A copy is not a place for anything that opens a door.
-SKIP_FILES = ("app/token", "app/viewers.json", "app/remote.json", "app/alerts.json")
+# This script's own status and force flag are left out too: the status changes on every try and would make every copy a commit.
+SKIP_FILES = ("app/token", "app/viewers.json", "app/remote.json", "app/alerts.json", "app/backup_status.json", "app/backup_force")
+
+
+def state_dir() -> Path:
+    return ROOT / "state"
+
+
+def status_path() -> Path:
+    return state_dir() / "app" / "backup_status.json"
+
+
+def force_path() -> Path:
+    return state_dir() / "app" / "BACKUP_FORCE"
+
+
+def handover_path() -> Path:
+    return state_dir() / "HANDED_OVER.json"
+
+
+def lock_path() -> Path:
+    return state_dir() / "locks" / "evidence_backup.lock"
 
 
 def wanted(rel: Path) -> bool:
@@ -44,11 +102,14 @@ def wanted(rel: Path) -> bool:
     name = rel.name.lower()
     if rel.as_posix().lower() in SKIP_FILES:            # these exact files and no pattern: a word match would also drop evidence such as the token-unlock books
         return False
+    if any(w in name for w in SKIP_INFIX) or name.endswith((".key", ".pem")):     # run.ps1.bak, mainnet.env.old, .env.local: anywhere in the name
+        return False
     return not (name.endswith(SKIP_SUFFIXES) or name.startswith(".env") or "secret" in name)
 
 
-def plan(src: Path = ROOT / "state"):
-    """(files to copy as (relative path, size), skipped for size)."""
+def plan(src: Optional[Path] = None):
+    """(files to copy as (relative path, size), skipped for size as (relative path, size))."""
+    src = state_dir() if src is None else src
     keep, big = [], []
     for p in sorted(src.rglob("*")):
         if not p.is_file():
@@ -61,12 +122,45 @@ def plan(src: Path = ROOT / "state"):
     return keep, big
 
 
-def git(*args, cwd=DEST, check=True):
-    return subprocess.run(["git", *args], cwd=cwd, check=check, capture_output=True, text=True, encoding="utf-8")
+GIT_TIMEOUT_S = 600
+# Run by a scheduled task with nobody at the screen: a credential prompt would wait for ever, holding the lock and every later try.
+GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+
+
+NETWORK = ("push", "fetch", "ls-remote", "clone", "pull")
+# A transfer slower than 1 kB/s for a minute is given up (git's own setting), well before the timeout below.
+SLOW = ("-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60")
+
+
+def _kill_tree(p: subprocess.Popen) -> None:
+    """git push starts helpers (git-remote-https, the credential manager); killing git alone left them holding the pipes on Windows."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, timeout=60)
+    else:
+        p.kill()
+
+
+def git(*args, cwd=None, check=True):
+    cmd = ["git", *(SLOW if args and args[0] in NETWORK else ()), *args]
+    p = subprocess.Popen(cmd, cwd=DEST if cwd is None else cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                         text=True, encoding="utf-8", errors="replace", env={**os.environ, **GIT_ENV})
+    try:
+        out, err = p.communicate(timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _kill_tree(p)
+        try:
+            p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+        raise subprocess.TimeoutExpired(cmd, GIT_TIMEOUT_S) from None
+    r = subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    if check and r.returncode:
+        raise subprocess.CalledProcessError(r.returncode, cmd, out, err)
+    return r
 
 
 def origin_url() -> str:
-    return git("remote", "get-url", "origin", cwd=ROOT).stdout.strip()
+    return os.environ.get("APEX_EVIDENCE_REMOTE") or git("remote", "get-url", "origin", cwd=ROOT).stdout.strip()
 
 
 def ensure_repo():
@@ -76,7 +170,7 @@ def ensure_repo():
         git("remote", "add", "origin", origin_url())
         if git("ls-remote", "--exit-code", "--heads", "origin", BRANCH, check=False).returncode == 0:
             git("fetch", "origin", BRANCH)
-            git("reset", "--hard", f"origin/{BRANCH}")
+            git("reset", "--hard", f"origin/{BRANCH}")      # brings the last pushed manifest, so a new PC is checked against it
         (DEST / "README.md").write_text(
             "# APEX forward evidence\n\nData only: a daily copy of the trading checkout's git-ignored `state/` folder, made by\n"
             "`scripts/evidence_backup.py`. No code, no testnet account files, no keys. Verify the ledger with\n"
@@ -85,13 +179,41 @@ def ensure_repo():
         raise SystemExit(f"{DEST} has a different origin than the trading checkout; refusing")
 
 
+def baseline() -> Optional[int]:
+    """Files in the last copy: its manifest, or (a copy made before manifests) the files under DEST/state. None without a copy."""
+    try:
+        n = json.loads((DEST / MANIFEST).read_text(encoding="utf-8")).get("files")
+        if isinstance(n, int) and n >= 0:
+            return n
+    except (OSError, ValueError, AttributeError):
+        pass
+    d = DEST / "state"
+    if d.is_dir():
+        return sum(1 for p in d.rglob("*") if p.is_file())
+    return None
+
+
+def refusal(files: int, base: Optional[int], forced: bool, handed_over: bool = False) -> Optional[str]:
+    """Why this copy must not be pushed, or None. FORCE overrides either reason once."""
+    if forced:
+        return None
+    if handed_over:
+        return ("this PC was handed over to the server (state/HANDED_OVER.json): the server's copy is the live one and this PC's would "
+                "overwrite it. Create state/app/BACKUP_FORCE to push anyway")
+    if base and files < base * (1 - MAX_DROP):
+        return (f"the copy would hold {files} files against {base} in the last pushed copy, a drop of {1 - files / base:.0%} (over "
+                f"{MAX_DROP:.0%}). If state/ is empty or half restored, restore it first (docs/RUNBOOK.md). If the drop is real, create "
+                "state/app/BACKUP_FORCE and run again")
+    return None
+
+
 def sync(keep) -> int:
     """Mirror the planned files into DEST/state; returns how many changed. Files no longer planned are removed."""
     dst_root = DEST / "state"
     changed = 0
     planned = {rel for rel, _ in keep}
     for rel, _ in keep:
-        s, d = ROOT / "state" / rel, dst_root / rel
+        s, d = state_dir() / rel, dst_root / rel
         if d.exists() and filecmp.cmp(s, d, shallow=False):
             continue
         d.parent.mkdir(parents=True, exist_ok=True)
@@ -107,35 +229,179 @@ def sync(keep) -> int:
     return changed
 
 
+def write_manifest(files: int, total: int, stamp: str) -> None:
+    """Rewritten only when the count or size changed, so an unchanged state/ stays an unchanged commit."""
+    p = DEST / MANIFEST
+    try:
+        old = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = {}
+    if isinstance(old, dict) and old.get("files") == files and old.get("bytes") == total:
+        return
+    p.write_text(json.dumps({"files": files, "bytes": total, "at": stamp}, indent=1) + "\n", encoding="utf-8")
+
+
+# ------------------------------------------------------------------------------------------------ status and scheduling
+def read_status() -> dict:
+    try:
+        s = json.loads(status_path().read_text(encoding="utf-8"))
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_status(rec: dict) -> dict:
+    p = status_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+    return rec
+
+
+def _parse(at) -> Optional[datetime]:
+    try:
+        t = datetime.fromisoformat(str(at))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def due(status: dict, now: datetime) -> bool:
+    """From 02:00 UTC: due until an attempt of today has succeeded, at most once an hour."""
+    now = now.astimezone(timezone.utc)
+    if now.hour < DUE_HOUR_UTC:
+        return False
+    today = now.strftime("%Y-%m-%d")
+    last = _parse(status.get("at"))
+    if last is None:
+        return True
+    if status.get("ok") is True and status.get("day") == today:
+        return False
+    return (now - last).total_seconds() >= RETRY_S
+
+
+def take_lock() -> bool:
+    p = lock_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {datetime.now(timezone.utc).isoformat(timespec='seconds')}".encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - p.stat().st_mtime > LOCK_STALE_S:
+                    p.unlink()
+                    continue
+            except OSError:
+                continue
+            return False
+    return False
+
+
+def _verb(cmd) -> list:
+    """git's subcommand and its first argument, past any -c settings."""
+    parts = [str(c) for c in cmd[1:]]
+    while len(parts) >= 2 and parts[0] == "-c":
+        parts = parts[2:]
+    return parts[:2]
+
+
+def _clean(text: str) -> str:
+    """git's own message, without any URL (the remote's address can carry a token)."""
+    return re.sub(r"\S+://\S+", "<remote>", text or "").strip()[:300]
+
+
+def push(now: Optional[datetime] = None) -> dict:
+    """One attempt: plan, check, copy, commit, push. Always returns (and writes) the status record."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    prev = read_status()
+    rec = {"ok": False, "at": now.isoformat(timespec="seconds"), "day": now.strftime("%Y-%m-%d"), "files": 0, "skipped": [],
+           "refused": None, "error": None, "last_ok_at": prev.get("last_ok_at"), "baseline": None}
+    try:
+        keep, big = plan()
+        total = sum(s for _, s in keep)
+        rec["files"] = len(keep)
+        rec["skipped"] = [{"path": f"state/{rel.as_posix()}", "mb": round(size / 2**20, 1)} for rel, size in big]
+        print(f"{len(keep)} files, {total / 2**20:.1f} MB to {DEST} (branch {BRANCH})")
+        for rel, size in big:
+            print(f"  not copied, over 50 MB: state/{rel.as_posix()} ({size / 2**20:.0f} MB)")
+        ensure_repo()
+        rec["baseline"] = base = baseline()
+        forced = force_path().exists()
+        why = refusal(len(keep), base, forced, handover_path().exists())
+        if why:
+            rec["refused"] = why
+            print("REFUSED, nothing was copied or pushed:", why)
+            return write_status(rec)
+        if forced:
+            print("BACKUP_FORCE is present: the file-count check is skipped for this copy")
+        changed = sync(keep)
+        stamp = now.strftime("%Y-%m-%dT%H:%MZ")
+        write_manifest(len(keep), total, stamp)
+        git("add", "-A", ".")                              # this repository holds only the copy, never the trading checkout
+        if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+            print("Nothing changed since the last copy.")
+        else:
+            head = git("rev-parse", "--short", "HEAD", cwd=ROOT, check=False).stdout.strip() or "unknown"
+            git("-c", "user.name=APEX evidence", "-c", "user.email=evidence@apex.invalid", "commit", "-q", "-m",
+                f"Evidence copy {stamp}: {changed} files changed (code {head})")
+            print(f"Committed {changed} changed files.")
+        r = git("push", "-q", "origin", f"HEAD:refs/heads/{BRANCH}", check=False)   # never forced: a diverged branch fails loudly
+        if r.returncode != 0:
+            rec["error"] = "push failed: " + _clean(r.stderr)
+            print("push failed:", _clean(r.stderr), file=sys.stderr)
+            return write_status(rec)
+        print(f"Pushed to origin {BRANCH}.")
+        if forced:
+            force_path().unlink(missing_ok=True)
+        if big:
+            rec["error"] = f"{len(big)} file(s) over 50 MB were not copied: " + ", ".join(s["path"] for s in rec["skipped"][:5])
+            print("FAILED:", rec["error"])
+            return write_status(rec)
+        rec["ok"] = True
+        rec["last_ok_at"] = rec["at"]
+        return write_status(rec)
+    except SystemExit as e:
+        rec["error"] = str(e)[:300]
+    except subprocess.CalledProcessError as e:
+        rec["error"] = f"git {' '.join(_verb(e.cmd))} failed: {_clean(e.stderr)}"
+    except subprocess.TimeoutExpired as e:
+        rec["error"] = f"git {' '.join(_verb(e.cmd))} gave no answer in {GIT_TIMEOUT_S} s (a network or sign-in problem)"
+    except Exception as e:                                  # anything else is still a failed attempt the status must show
+        rec["error"] = f"{type(e).__name__}: {_clean(str(e))}"
+    print("FAILED:", rec["error"], file=sys.stderr)
+    return write_status(rec)
+
+
 def main(argv=None) -> int:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--push", action="store_true", help="copy, commit and push; without it, only report")
+    a.add_argument("--if-due", action="store_true", help="with --push: only when today's copy has not yet succeeded, at most hourly")
     x = a.parse_args(argv)
-    keep, big = plan()
-    total = sum(s for _, s in keep)
-    print(f"{len(keep)} files, {total / 2**20:.1f} MB to {DEST} (branch {BRANCH} of origin)")
-    for rel, size in big:
-        print(f"  not copied, over 50 MB: state/{rel} ({size / 2**20:.0f} MB)")
     if not x.push:
+        keep, big = plan()
+        total = sum(s for _, s in keep)
+        print(f"{len(keep)} files, {total / 2**20:.1f} MB to {DEST} (branch {BRANCH} of origin)")
+        for rel, size in big:
+            print(f"  not copied, over 50 MB: state/{rel.as_posix()} ({size / 2**20:.0f} MB)")
         print("Dry run. Pass --push to copy, commit and push.")
         return 0
-    ensure_repo()
-    changed = sync(keep)
-    git("add", "-A", ".")                                  # this repository holds only the copy, never the trading checkout
-    if git("diff", "--cached", "--quiet", check=False).returncode == 0:
-        print("Nothing changed since the last copy.")
-    else:
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-        head = git("rev-parse", "--short", "HEAD", cwd=ROOT).stdout.strip()
-        git("-c", "user.name=APEX evidence", "-c", "user.email=evidence@apex.invalid", "commit", "-q", "-m",
-            f"Evidence copy {stamp}: {changed} files changed (code {head})")
-        print(f"Committed {changed} changed files.")
-    r = git("push", "-q", "origin", f"HEAD:refs/heads/{BRANCH}", check=False)   # never forced: a diverged branch fails loudly
-    if r.returncode != 0:
-        print("push failed:", r.stderr.strip()[:300], file=sys.stderr)
-        return 1
-    print(f"Pushed to origin {BRANCH}.")
-    return 0
+    now = datetime.now(timezone.utc)
+    if x.if_due and not due(read_status(), now):
+        return 0                                           # silent: keepalive appends this output to the day's log every 15 minutes
+    if not take_lock():
+        if not x.if_due:
+            print("another evidence copy is running; try again later")
+        return 0 if x.if_due else 1
+    try:
+        print(f"--- {now.isoformat(timespec='seconds')} evidence copy")
+        rec = push(now)
+    finally:
+        lock_path().unlink(missing_ok=True)
+    return 0 if rec["ok"] else 1
 
 
 if __name__ == "__main__":

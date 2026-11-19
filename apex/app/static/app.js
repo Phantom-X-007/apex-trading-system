@@ -316,7 +316,7 @@ function describe(action, p) {
     case "mainnet.disarm":
       return { title: "Disarm the real-money account", level: "safe", effect: "Moves <code>state/mainnet/ARMED</code> aside. The copy sends nothing more; what it holds stays until you flatten or arm again.", ok: "Disarm" };
     case "mainnet.halt":
-      return p.value ? { title: "Halt the real-money copy", level: "safe", effect: "Creates <code>state/mainnet/HALT</code>: no orders at all, not even exits by its rules, until lifted.", ok: "Halt" }
+      return p.value ? { title: "Halt the real-money copy", level: "safe", effect: "Creates <code>state/mainnet/HALT</code>: nothing new is opened until lifted. The 10% / 3% limits are still checked every 5 minutes, and a limit trip or a Flatten still closes positions.", ok: "Halt" }
         : { title: "Lift the mainnet halt", level: "caution", effect: "Removes <code>state/mainnet/HALT</code>; the next pass trades to its targets.", ok: "Lift" };
     case "mainnet.flatten":
       return p.value ? { title: "Flatten the real-money account", level: "danger", effect: "Creates <code>state/mainnet/book/FLATTEN</code>: the next pass (within 5 minutes) <b>closes every position with real orders</b> and holds the book flat while the file exists.", ok: "Flatten" }

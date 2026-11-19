@@ -8,7 +8,9 @@
 # The testnet account and key are read from state\testnet\run.ps1 (git-ignored), the same lines the owner already keeps there.
 # They are set in this process only, inherited by the loop it starts, and stored nowhere else.
 # Run by hand:    powershell -ExecutionPolicy Bypass -File scripts\keepalive.ps1
-# Run by itself:  scripts\install_keepalive_task.ps1 registers it at logon and every 15 minutes.
+# Run by itself:  "APEX Install Tasks.bat" (scripts\install_all_tasks.ps1) registers it at startup and every 15 minutes, logged on or not.
+# After deploy\pc_handover.ps1 (state\HANDED_OVER.json) the server runs the testnet copy, the watch and the evidence copy: this
+# script then starts neither of the first two on this PC and makes no evidence copy, whoever runs it.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -60,8 +62,9 @@ function Launch($what, $logPath, $withTestnet = $false) {
     Note "started $what"
 }
 
-$python = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $python) { $python = "C:\Python313\python.exe" }
+. (Join-Path $PSScriptRoot "python_path.ps1")      # the one interpreter choice shared with the task installers
+. (Join-Path $PSScriptRoot "apex_ops.ps1")         # the runners' OS lock, for the restart below
+try { $python = Get-ApexPython } catch { Note "not started anything: $($_.Exception.Message)"; exit 1 }
 $env:PYTHONIOENCODING = "utf-8"
 foreach ($name in @("APEX_STACK_TESTNET", "HL_TESTNET_ADDRESS", "HL_TESTNET_KEY")) {
     Remove-Item -LiteralPath ("Env:" + $name) -ErrorAction SilentlyContinue
@@ -103,6 +106,15 @@ if (Test-Path $restartFlag) {
     if (Test-Path $stateLock) {
         Note "restart requested, waiting: a runner pass holds state\hl_core_exec\.lock"
     } else {
+      # The engine's own lock (byte 0 of state\hl_core_exec\.lock.os.lock, fix/laneA fd17cce): a pass on the new code holds it for its
+      # whole run. Held by this run while it stops the loops, so no pass can start in between; the token-file look below stays for
+      # loops still on the older code, which take the token file alone.
+      $osLock = $null
+      try { $osLock = Lock-RunnersOs $root (Get-Date) } catch { Note "restart requested, waiting: the runners' lock file could not be opened ($($_.Exception.GetType().Name))" }
+      if (-not $osLock) {
+        Note "restart requested, waiting: a runner pass holds state\hl_core_exec\.lock.os.lock (or it could not be opened)"
+      } else {
+      try {
         $deferred = $false
         foreach ($n in @("stack_testnet", "fast_watch")) {
             $pidFile = Join-Path $root "state\locks\$n.pid"
@@ -125,17 +137,48 @@ if (Test-Path $restartFlag) {
             Remove-Item -LiteralPath $restartFlag -Force
             Start-Sleep -Seconds 3
         }
+      } finally { Unlock-Runners $osLock }
+      }
+    }
+}
+
+# One machine per account (deploy\README.md): once handed over, the server's tick and watch run the account, and a second copy here
+# would trade the same testnet book from an older state.
+$handedOver = Test-Path (Join-Path $root "state\HANDED_OVER.json")
+if ($handedOver) { Note "handed over to the server (state\HANDED_OVER.json): not starting the testnet copy, the watch or the evidence copy" }
+
+# scripts\install_deps.ps1 is replacing packages: a loop started now would load half old, half new files, or hold a file it must replace.
+# It writes "<pid> <time>" and removes the flag when done. Honoured while that process lives; without a live PID, for 30 minutes after it
+# was written (a crashed install then no longer stops anything).
+$installing = Join-Path $root "state\app\INSTALLING"
+if (Test-Path $installing) {
+    $pauseFor = $null
+    try {
+        $installer = 0
+        if ([int]::TryParse(((Get-Content $installing -Raw) -split '\s+')[0], [ref]$installer) -and $installer -gt 0 -and (Get-Process -Id $installer -ErrorAction SilentlyContinue)) {
+            $pauseFor = "the installer (PID $installer) is still running"
+        } elseif (((Get-Date) - (Get-Item $installing).LastWriteTime).TotalMinutes -lt 30) {
+            $pauseFor = "written under 30 minutes ago"
+        }
+    } catch { $pauseFor = "unreadable" }
+    if ($pauseFor) {
+        Note "packages are being installed (state\app\INSTALLING, $pauseFor): nothing started this run"
+        exit 0
     }
 }
 
 # Paper limits work without keys; configured testnet limits inherit the same identity as the runner.
-if (-not (Running "apex.live.fast_watch --loop" "fast_watch")) {
+if (-not $handedOver -and -not (Running "apex.live.fast_watch --loop" "fast_watch")) {
     Launch "apex.live.fast_watch --loop" "state\testnet\fast_watch.log" $haveTestnet
 }
 
 # Always on: it does nothing until mainnet is armed, and then it is the only thing on this PC that notices the mainnet loop has gone
 # quiet for 12 minutes (2026-11-17). It must not be the mainnet loop itself, and this script never starts that one.
 if (-not (Running "apex.live.quiet_alert --loop" "quiet_alert")) { Launch "apex.live.quiet_alert --loop" "logs\quiet_alert.log" }
+
+# Handed over: the server records the outcome feeds and full-rate quotes and makes the daily checks and the evidence copy. This PC stops
+# here; only the quiet-loop watcher above is left (it does nothing unless this PC is armed).
+if ($handedOver) { exit 0 }
 
 # Missed outcome trades cannot be recovered, and this feed has no scheduled task unless the owner installs one.
 if (-not (Running "apex.hl_outcomes trades" "hl_outcomes_trades")) {
@@ -160,7 +203,7 @@ if ((Test-Path (Join-Path $root "state\twin_exec\RUN")) -and -not (Running "apex
 }
 
 # The testnet copy starts only when the owner's three lines exist.
-if (-not (Running "apex.live.stack_testnet --loop" "stack_testnet")) {
+if (-not $handedOver -and -not (Running "apex.live.stack_testnet --loop" "stack_testnet")) {
     if ($haveTestnet) {
         Launch "apex.live.stack_testnet --loop" "state\testnet\loop.log" $true
     } else {
@@ -179,15 +222,15 @@ if ($utc.Hour -ge 1 -and -not (Test-Path $verifyOut)) {
     Launch "apex.fund.ledger_verify --online" ("reports\ledger_online\" + $utc.ToString("yyyy-MM-dd") + ".txt")
 }
 
-# Once a day after 02:00 UTC: copy state\ (no testnet files, no keys) to the evidence branch of the private origin,
-# so the forward record survives this PC (owner's approval 2026-11-12). Same once-a-day rule as above.
-$evidenceDir = Join-Path $root "reports\evidence"
-$evidenceOut = Join-Path $evidenceDir ($utc.ToString("yyyy-MM-dd") + ".txt")
-if ($utc.Hour -ge 2 -and -not (Test-Path $evidenceOut)) {
+# From 02:00 UTC: copy state\ (no testnet files, no keys) to the evidence branch of the private origin, so the forward record survives
+# this PC (owner's approval 2026-11-12). Until 2026-11-18 it was tried once a day: a day whose 02:00 push failed (no internet, a
+# sleeping PC) had no copy at all. Now every run hands it to the script with --if-due, which decides: due from 02:00 until the day's
+# copy has succeeded, at most once an hour, and silent otherwise. Its result is in state\app\backup_status.json (the script's docstring).
+if ($utc.Hour -ge 2 -and -not $handedOver) {
+    $evidenceDir = Join-Path $root "reports\evidence"
     New-Item -ItemType Directory -Force $evidenceDir | Out-Null
     # Relative and unquoted, as in Launch: cmd /c strips the first and last quote of a line holding more than two, so a quoted
     # output path broke the line and nothing ran, every 15 minutes of 2026-11-13 until it was seen at 06:10 UTC.
-    $line = "`"$python`" scripts\evidence_backup.py --push >> reports\evidence\" + $utc.ToString("yyyy-MM-dd") + ".txt 2>&1"
+    $line = "`"$python`" scripts\evidence_backup.py --push --if-due >> reports\evidence\" + $utc.ToString("yyyy-MM-dd") + ".txt 2>&1"
     Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
-    Note "started evidence backup"
 }

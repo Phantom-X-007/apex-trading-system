@@ -36,6 +36,14 @@ EVIDENCE_STALE_H = 26           # the evidence copy runs once a day after 02:00 
 TESTNET_FLAGS = Path("state/testnet")
 EVIDENCE = Path("reports/evidence")
 ALERT_LAST = "last_delivery"    # in state/hl_alerts.json: which channels the last alert reached
+MAINNET = Path("state/mainnet")
+OUTBOX_LATE_MIN = 15            # a mainnet notice still not taken by the phone after this is a problem of its own
+MAINNET_READ_STALE_H = 3        # readiness.json's account reading is used for "disarmed with positions open" only while this fresh
+CLOCK_SKEW_S = 5.0              # the PC's clock against Hyperliquid's: orders carry a time the exchange checks, and every age here is the PC's.
+CLOCK_SKEW_HARD_S = 10.0        # above CLOCK_SKEW_S an alert needs two readings in a row; above this one is enough (the Date header is to the second)
+CLOCK_STALE_H = 3
+DAILY_REMIND_H = 24             # a problem whose kind starts with one of DAILY_KINDS is sent again this often while it lasts
+DAILY_KINDS = ("nothing outside this PC",)
 TAPE_STALE_MIN = 10
 TRADE_STALE_H = 3
 TARGET_TAPE_GRACE_H = 3          # the recorder looks hourly and this reads the last full hour, so a new coin can take two hours to show
@@ -88,7 +96,17 @@ def _ago(age: Optional[float], unit: str = "h") -> str:
 
 
 def commit_free_gb() -> Optional[float]:
-    """Memory plus page file still available to programs. None where it cannot be read."""
+    """Memory plus page file still available to programs. None where it cannot be read. apex/sysmem.py (lane E2) answers on Linux too
+    (MemAvailable + SwapFree, capped by a container's limit); before that module is merged, Windows only as before."""
+    try:
+        from .sysmem import commit_free_gb as _sysmem
+    except ImportError:
+        _sysmem = None
+    if _sysmem is not None:
+        try:
+            return _sysmem()
+        except Exception:
+            pass
     if sys.platform != "win32":
         return None
     import ctypes
@@ -329,18 +347,31 @@ def fast_watch_lines(exec_dir: Path, now: pd.Timestamp) -> Tuple[List[str], List
     return lines, bad
 
 
+def _tick_log_hint(health: Path) -> str:
+    """Where the failed step's traceback is: logs/fund_tick.log on the PC; on a server, where scripts/hl_tick.py runs and writes
+    state/fund/hl_tick.json, the tick service's own log (lane E2)."""
+    server = Path(health).with_name("hl_tick.json")
+    try:
+        if server.exists() and (not TICK_LOG.exists() or server.stat().st_mtime > TICK_LOG.stat().st_mtime):
+            return "see the tick service's log (docker compose -f deploy/compose.yml logs tick)"
+    except OSError:
+        pass
+    return "read logs/fund_tick.log"
+
+
 def step_lines(health: Path) -> Tuple[List[str], List[str]]:
     """Steps of the hourly tick that raised (scripts/fund_tick.py isolated() records them in its health file) and have not succeeded since.
     Until 2026-11-18 a failed step was a traceback in logs/fund_tick.log and nothing else."""
     failed = _json(Path(health)).get("failed_steps")
     if not isinstance(failed, dict) or not failed:
         return [], []
+    hint = _tick_log_hint(Path(health))
     bad = []
     for name, f in sorted(failed.items()):
         f = f if isinstance(f, dict) else {}
         n = int(f.get("count") or 1)
         bad.append(f"hourly step {name} failed at {str(f.get('at') or 'an unknown time')[:16]} UTC ({f.get('type') or 'unknown error'})"
-                   + (f", {n} hours in a row" if n > 1 else "") + ": read logs/fund_tick.log")
+                   + (f", {n} hours in a row" if n > 1 else "") + f": {hint}")
     return [f"Hourly tick: {len(bad)} step{'s' if len(bad) != 1 else ''} failing ({', '.join(sorted(failed))})"], bad
 
 
@@ -373,6 +404,33 @@ def pending_flag_lines(folder: Path, now: pd.Timestamp) -> Tuple[List[str], List
     return lines, bad
 
 
+BACKUP_STATUS = Path("state/app/backup_status.json")
+BACKUP_STALE_H = 36
+
+
+def backup_lines(path: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
+    """The off-PC evidence copy from its status file (scripts/evidence_backup.py --push, lane E2's contract): an alert when the last
+    attempt was refused, skipped files or failed, or when no copy has succeeded for BACKUP_STALE_H. Nothing until the file exists."""
+    st = _json(Path(path))
+    if not st:
+        return [], []
+    last_ok = _age_h(st.get("last_ok_at"), now)
+    line = (f"Evidence copy: last attempt {str(st.get('at'))[:16]} UTC {'ok' if st.get('ok') else 'NOT ok'}, {st.get('files', '?')} files"
+            + (f"; last good copy {last_ok:.0f} h ago" if last_ok is not None else "; no good copy on record"))
+    bad = []
+    if st.get("refused"):
+        bad.append(f"the evidence copy was REFUSED: {str(st['refused'])[:200]}. The off-PC copy is not being updated")
+    skipped = st.get("skipped") if isinstance(st.get("skipped"), list) else []
+    if skipped:
+        bad.append(f"the evidence copy left out {len(skipped)} file(s) over 50 MB ({', '.join(str((x or {}).get('path')) for x in skipped[:3] if isinstance(x, dict))})")
+    if st.get("error") and not skipped:
+        bad.append(f"the evidence copy failed: {str(st['error'])[:200]}")
+    if last_ok is None or last_ok > BACKUP_STALE_H:
+        bad.append("no evidence copy has succeeded " + (f"for {last_ok:.0f} h" if last_ok is not None else "yet")
+                   + ", so the forward record exists only on this machine. Is APEX keepalive running?")
+    return [line], bad
+
+
 def evidence_lines(folder: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
     """The daily copy of the forward record off this PC (scripts/evidence_backup.py --push, started by keepalive, output in
     reports/evidence/<day>.txt). A line, not an alert."""
@@ -401,16 +459,120 @@ def evidence_lines(folder: Path, now: pd.Timestamp) -> Tuple[List[str], List[str
 
 
 def heartbeat_lines() -> Tuple[List[str], List[str]]:
-    """Whether anything off this PC would notice it stopping. A line, not an alert: the owner may not have set one up."""
-    from .alert_config import alert_url, heartbeat_url
-    out = []
-    if not heartbeat_url():
-        out.append("Outside heartbeat: not set (heartbeat_url on the Phones page), so nothing outside this PC notices when it or its internet stops")
-    else:
-        out.append("Outside heartbeat: set; the hourly tick pings it")
+    """Whether anything off this PC would notice it stopping: the ntfy dead-man (on by default with a topic) or an outside heartbeat
+    (opt-in). With neither it is an alert, repeated once a day until one is set (DAILY_KINDS): until lane E1 it was a line on a page
+    the owner does not read, and a PC that was off or offline reached nobody."""
+    from .alert_config import alert_url, deadman_on, heartbeat_url
+    out, bad = [], []
+    hb, dm = bool(heartbeat_url()), deadman_on()
+    out.append("Outside heartbeat: " + ("set; the hourly tick and the testnet loop ping it" if hb else "not set (optional: heartbeat_url on the Phones page)"))
+    out.append("Phone dead-man: " + ("on: a delayed ntfy message reaches the phone if this PC stops replacing it" if dm
+                                     else "off" + ("" if alert_url() else " (no phone topic set)")))
     if not alert_url():
         out.append("Phone alerts: no topic set, so alerts reach this PC's screen only")
-    return out, []
+    if not hb and not dm:
+        bad.append("nothing outside this PC notices when it or its internet stops: set up phone alerts on the Phones page (the dead-man "
+                   "message is then on by default), or enter an outside heartbeat address. Reminded once a day until one is set")
+    return out, bad
+
+
+def clock_lines(health: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
+    """The PC's clock against Hyperliquid's, as record_clock last measured it (health.json "clock")."""
+    c = _json(Path(health)).get("clock")
+    if not isinstance(c, dict) or c.get("skew_s") is None:
+        return [], []
+    try:
+        skew = float(c["skew_s"])
+    except (TypeError, ValueError):
+        return [], []
+    age = _age_h(c.get("at"), now)
+    line = f"PC clock: {skew:+.1f} s against Hyperliquid's ({_ago(age)})"
+    try:
+        prev = float(c.get("prev_skew_s")) if c.get("prev_skew_s") is not None else None
+    except (TypeError, ValueError):
+        prev = None
+    off = abs(skew) > CLOCK_SKEW_HARD_S or (abs(skew) > CLOCK_SKEW_S and prev is not None and abs(prev) > CLOCK_SKEW_S)
+    if off and (age is None or age <= CLOCK_STALE_H):
+        return [line], [f"this PC's clock is {abs(skew):.0f} s {'ahead of' if skew > 0 else 'behind'} Hyperliquid's: every age and limit "
+                        "check here uses it. Turn on Windows time sync (Settings, Time and language, Sync now)"]
+    return [line], []
+
+
+def server_time(post=None) -> Optional[float]:
+    """Hyperliquid's time in epoch seconds: from the Date header of the last answer this process got through http_keepalive (no new
+    request), else from one public read. None when neither is to be had."""
+    from . import http_keepalive
+    t = http_keepalive.server_clock()
+    if t is not None:
+        return t
+    try:
+        if post is None:
+            import requests
+            post = requests.post
+        r = post("https://api.hyperliquid.xyz/info", json={"type": "exchangeStatus"}, timeout=10)
+        return http_keepalive.date_of(r)
+    except Exception:
+        return None
+
+
+def record_clock(fetch=None, health: Optional[Path] = None, local=None) -> dict:
+    """Measures the PC clock against Hyperliquid's and records it in health.json "clock" (hourly, from the tick). fetch() gives the
+    server's epoch seconds (default server_time); local() this PC's. Never raises."""
+    import time as _time
+    try:
+        srv = (fetch or server_time)()
+        if srv is None:
+            return {"status": "no server time"}
+        here = (local or _time.time)()
+        rec = {"skew_s": round(here - float(srv), 2), "at": pd.Timestamp(here, unit="s").isoformat(timespec="seconds")}
+        p = Path(health or Path(SHADOW).parent / "health.json")
+        h = _json(p)
+        before = h.get("clock") if isinstance(h.get("clock"), dict) else {}
+        if before.get("skew_s") is not None:
+            rec["prev_skew_s"] = before["skew_s"]
+        h["clock"] = rec
+        from .fsutil import write_durable
+        write_durable(p, h, indent=2)
+        return rec
+    except Exception as e:
+        return {"status": f"failed: {type(e).__name__}"}
+
+
+def mainnet_lines(now: pd.Timestamp, folder: Path = None) -> Tuple[List[str], List[str]]:
+    """The mainnet pilot from its files: disarmed with positions open, a tripped (or unreadable) limit, notices the phone has not taken."""
+    folder = Path(folder or MAINNET)
+    if not folder.exists():
+        return [], []
+    lines, bad = [], []
+    from .fsutil import is_corrupt
+    risk_p = folder / "book" / "risk.json"
+    if is_corrupt(risk_p):
+        bad.append(f"mainnet's {risk_p} cannot be read, so it counts as TRIPPED: nothing new opens until it is repaired (see its .bak) and HALT is lifted")
+    else:
+        tripped = _json(risk_p).get("tripped")
+        if tripped:
+            bad.append(f"mainnet is flat after a limit: {tripped}." + TRIP_CLEAR)
+    if not (folder / "ARMED").exists():
+        ready = _json(folder / "readiness.json")
+        pos = (ready.get("account") or {}).get("positions") if isinstance(ready.get("account"), dict) else None
+        age = _age_h(ready.get("ran"), now)
+        was_armed = any(folder.glob("ARMED.disarmed_*"))
+        if pos and was_armed and age is not None and age <= MAINNET_READ_STALE_H:
+            bad.append(f"mainnet is DISARMED with {len(pos)} position(s) open ({', '.join(sorted(pos))[:120]}): nothing manages them and no limit "
+                       "closes them. Open app.hyperliquid.xyz and close them, or arm again")
+    late, failed = [], 0
+    for n in _jsonl(folder / "outbox.jsonl"):
+        if n.get("sent"):
+            continue
+        a = _age_h(n.get("at"), now)
+        if n.get("gave_up"):
+            failed += 1
+        if a is not None and a * 60 > OUTBOX_LATE_MIN:
+            late.append(n)
+    if late:
+        lines.append(f"Mainnet notices waiting for the phone: {len(late)}" + (f" ({failed} past their retries)" if failed else ""))
+        bad.append(f"{len(late)} mainnet notice(s) have not reached the phone for over {OUTBOX_LATE_MIN} min: {' | '.join(str(n.get('text'))[:160] for n in late[:3])}")
+    return lines, bad
 
 
 def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: Path = EXEC, tape: Path = TAPE, commit_gb: Optional[float] = None, ledger: Path = LEDGER) -> Tuple[List[str], List[str]]:
@@ -661,7 +823,9 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         from .fund.ledger import health
         bad += health(ledger, now.tz_localize("UTC") if now.tzinfo is None else now)
     for part in (lambda: step_lines(Path(shadow).parent / "health.json"), lambda: pending_flag_lines(TESTNET_FLAGS, now),
-                 lambda: evidence_lines(EVIDENCE, now), heartbeat_lines, delivery_lines):
+                 lambda: evidence_lines(EVIDENCE, now), heartbeat_lines, delivery_lines,
+                 lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now),
+                 lambda: backup_lines(BACKUP_STATUS, now)):
         try:
             l, b = part()
         except Exception as e:                                # a reporting line must never take the rest of the page with it
@@ -690,14 +854,35 @@ def _why(e: BaseException) -> str:
     return type(e).__name__ + (f" HTTP {int(code)}" if isinstance(code, int) else "")
 
 
-def popup(text: str) -> dict:
+def phone_taken(sent) -> bool:
+    """A notify() result counts as delivered: with a phone topic set, only when the phone (ntfy) took it; the PC's screen alone does
+    not, as nobody may be at the PC (lane E1, 2026-11-18). Without a topic, any channel that took it (or a notify that returns no
+    report, as tests' do)."""
+    if not isinstance(sent, dict):
+        return True
+    if "phone" in sent:
+        return sent["phone"] == "sent"
+    return not sent or "sent" in sent.values()
+
+
+def _log_alert(text: str, out: dict) -> None:
+    """After the sending, never before it, and never raising: a full disk or a locked log must not stop an alert (lane E1)."""
+    try:
+        ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(ALERT_LOG, "a", encoding="utf-8") as f:
+            stamp = pd.Timestamp.now(tz="UTC")
+            f.write(f"{stamp} {text}\n{stamp}   delivery: {'; '.join(f'{k} {v}' for k, v in out.items()) or 'no channel on this machine'}\n")
+    except Exception:
+        pass
+
+
+def popup(text: str, screen: bool = True, strict: bool = False) -> dict:
     """A message to the owner by every channel there is: the phone topic (ntfy) and, on Windows, this PC's screen. Each is always tried:
     the phone push used to run first and raise, so with the internet down the screen message (the only channel that works offline) was
     never attempted and nothing was recorded (three outages, 2026-11-17/18). Raises only when nothing was delivered, so the hour tries
-    again. Returns {channel: "sent" | "failed: <error type>"}, also written to logs/hl_alerts.log."""
-    ALERT_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with open(ALERT_LOG, "a", encoding="utf-8") as f:
-        f.write(f"{pd.Timestamp.now(tz='UTC')} {text}\n")
+    again; with strict, also when a phone topic is set and the phone did not take it (phone_taken), the error's .channels saying what
+    did. screen=False: the phone only, for a retry of a message the screen already showed. Returns {channel: "sent" | "failed: <error
+    type>"}, written to logs/hl_alerts.log after the sending."""
     out, screen_error = {}, None
     try:
         from .alert_config import alert_url
@@ -711,22 +896,24 @@ def popup(text: str) -> dict:
             out["phone"] = "sent"
         except Exception as e:                       # no network, a refused topic, a rate limit: the screen is still tried
             out["phone"] = f"failed: {_why(e)}"
-    if sys.platform == "win32":
+    if screen and sys.platform == "win32":
         # From an S4U task (the hourly tasks since 2026-11-12) there may be no screen to reach. A phone push that went out is enough.
         try:
             subprocess.run(["msg.exe", "*", "/TIME:3600", text[:255]], check=True, timeout=30, capture_output=True)
             out["screen"] = "sent"
         except (OSError, subprocess.SubprocessError) as e:
             out["screen"], screen_error = f"failed: {type(e).__name__}", e
-    try:
-        with open(ALERT_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{pd.Timestamp.now(tz='UTC')}   delivery: {'; '.join(f'{k} {v}' for k, v in out.items()) or 'no channel on this machine'}\n")
-    except OSError:
-        pass
+    _log_alert(text, out)
     if out and "sent" not in out.values():           # with nothing delivered nothing is saved as told, and the next hour tries again
         if screen_error is not None and "phone" not in out:
             raise screen_error                       # the screen was the only channel: its own error, as before
-        raise AlertFailed("no alert channel delivered: " + "; ".join(f"{k} {v}" for k, v in out.items())) from None
+        e = AlertFailed("no alert channel delivered: " + "; ".join(f"{k} {v}" for k, v in out.items()))
+        e.channels = out
+        raise e from None
+    if strict and not phone_taken(out):
+        e = AlertFailed("the phone did not take it: " + "; ".join(f"{k} {v}" for k, v in out.items()))
+        e.channels = out
+        raise e
     return out
 
 
@@ -757,38 +944,111 @@ class MemoryWatch:
         return False
 
 
+# A measure that changes from hour to hour. A number inside a name (multi_fade_25, pm_core_10, XYZ100) is part of the name: until
+# lane E1 every digit was replaced, so a problem with multi_fade_25 and then one with multi_fade_50 read as the same problem and the
+# second was never sent.
+_UNIT = r"(?:%|bp\b|x\b|[hms]\b|min(?:ute)?s?\b|hours?\b|hrs?\b|hourly\b|days?\b|d\b|weeks?\b|sec(?:ond)?s?\b|ms\b|GB\b|cycles?\b|passes\b|in a row\b)"
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[+-]\d{2}:?\d{2}|Z)?)?|\b\d{1,2}:\d{2}(?::\d{2})?\b")
+# Any number that is not part of a name: not right after a letter, digit, underscore or dot, and followed by a unit or by nothing that
+# continues a word. Counts, prices, HTTP codes and equity fold too (review of lane E1); multi_fade_25, XYZ100 and v2 stay as they are.
+_MEASURE = re.compile(r"(?<![A-Za-z0-9_.])(?:[-+−]?\$\s?\d[\d,]*(?:\.\d+)?|[-+−]?\d[\d,]*(?:\.\d+)?(?:(?=\s?" + _UNIT + r")|(?![A-Za-z0-9_])))")
+
+
 def _kind(problem: str) -> str:
     problem = re.sub(r"0x[0-9a-fA-F]+", "#", problem)        # an object's address in an error text is not a new problem (review, 2026-11-18)
-    return re.sub(r"[-+]?\d[\d.,]*%?", "#", problem)         # "stopped 12 min ago" and "stopped 72 min ago" are one problem
+    problem = _STAMP.sub("#", problem)                        # a time stamp in the text moves every hour
+    return _MEASURE.sub("#", problem)                         # "stopped 12 min ago" and "stopped 72 min ago" are one problem
+
+
+def _send(notify, text: str, screen: bool):
+    """notify(text); for the default popup, with screen=False when the screen has already shown this message and only the phone is owed."""
+    if notify is popup:
+        return popup(text, screen=screen)
+    return notify(text)
+
+
+def _flush_mainnet_outbox() -> Optional[dict]:
+    """The hourly tick retries mainnet's undelivered notices too: after the loop disarms itself it exits, and its DISARMED notice must
+    still reach the phone. Only when the outbox exists. Never raises."""
+    try:
+        if not (MAINNET / "outbox.jsonl").exists():
+            return None
+        from .live import mainnet
+        return mainnet.flush_outbox()
+    except Exception as e:
+        return {"error": type(e).__name__}
 
 
 def alert(path: Path = ALERTS, notify=popup, **kw) -> List[str]:
-    """Run the checks each hour and tell the owner once when a problem appears, and again only if it clears and comes back.
-    What the last message reached is kept beside the problems (ALERT_LAST): channels and error types, never the topic."""
+    """Run the checks each hour and tell the owner once when a problem appears, once when it clears, and again only if it comes back
+    (a DAILY_KINDS problem: once a day while it lasts). A problem counts as told only when phone_taken: with a topic set, a message the
+    screen showed but the phone did not take is sent to the phone again next hour (not to the screen again). What the last message
+    reached is kept beside the problems (ALERT_LAST): channels and error types, never the topic."""
+    _flush_mainnet_outbox()
     bad = check(**kw)[1]
     saved = _json(Path(path))
-    known = saved.get("problems", [])
-    fresh = [x for x in bad if _kind(x) not in known]
+    known = [k for k in saved.get("problems", []) if isinstance(k, str)]
+    shown = set(saved.get("screen_only") or [])                # on the screen, still owed to the phone
+    told_at = saved.get("told_at") if isinstance(saved.get("told_at"), dict) else {}
+    texts = saved.get("texts") if isinstance(saved.get("texts"), dict) else {}
+    now = pd.Timestamp.now(tz="UTC")
+    at = now.isoformat(timespec="seconds")
+    kinds = {_kind(x): x for x in bad}
+
+    def again(k: str) -> bool:
+        if not k.startswith(DAILY_KINDS):
+            return False
+        a = _age_h(told_at.get(k), now)
+        return a is None or a >= DAILY_REMIND_H
+    fresh = [x for k, x in kinds.items() if k not in known or again(k)]
+    cleared = [k for k in known if k not in kinds] + [k for k in saved.get("cleared_owed") or [] if k not in kinds and k not in known]
+    cleared = list(dict.fromkeys(cleared))
     last = saved.get(ALERT_LAST)
-    if fresh:
-        at = pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")
+    told = [k for k in known if k in kinds]                    # still open, already told
+    owed_clear: List[str] = []
+    screen_only = sorted(k for k in shown if k in kinds and k not in known)
+    if fresh or cleared:
+        parts = (["APEX needs attention. " + " | ".join(fresh)] if fresh else []) + (
+            ["Cleared: " + " | ".join(str(texts.get(k) or k)[:200] for k in cleared)] if cleared else [])
+        text = ("" if fresh else "APEX: ") + " ".join(parts)
+        screen = not fresh or any(_kind(x) not in shown for x in fresh)
         try:
-            sent = notify("APEX needs attention. " + " | ".join(fresh))
+            sent = _send(notify, text, screen)
         except Exception as e:                       # nothing reached anyone: the problems are not saved as told, so the next hour tries again
             channels = str(e)[len("no alert channel delivered: "):] if isinstance(e, AlertFailed) else f"failed: {_why(e)}"
-            try:
-                _save_alerts(Path(path), {**saved, "problems": known, ALERT_LAST: {"at": at, "delivered": False, "channels": channels, "problems": len(fresh)}})
-            except OSError:
-                pass
+            _save_alerts(Path(path), {**saved, "problems": known, ALERT_LAST: {"at": at, "delivered": False, "channels": channels, "problems": len(fresh)}})
             raise
-        last = {"at": at, "delivered": True, "channels": sent if isinstance(sent, dict) else "sent", "problems": len(fresh)}
-    _save_alerts(Path(path), {"problems": [_kind(x) for x in bad], **({ALERT_LAST: last} if last else {})})
+        ok = phone_taken(sent)
+        last = {"at": at, "delivered": ok, "channels": sent if isinstance(sent, dict) else "sent", "problems": len(fresh), "cleared": len(cleared)}
+        if ok:
+            told += [_kind(x) for x in fresh]
+            told_at.update({_kind(x): at for x in fresh})
+            screen_only = [k for k in screen_only if k not in told]
+        else:                                        # the screen showed it, the phone did not take it: the phone is tried again next hour
+            screen_only = sorted(set(screen_only) | {_kind(x) for x in fresh})
+            told += [k for k in (_kind(x) for x in fresh) if k in known]      # a daily reminder that did not go stays told; it is tried again
+            owed_clear = cleared
+    told = list(dict.fromkeys(told))
+    _save_alerts(Path(path), {"problems": told, "screen_only": screen_only, "cleared_owed": owed_clear,
+                              "told_at": {k: v for k, v in told_at.items() if k in kinds},
+                              "texts": {k: x[:300] for k, x in kinds.items()}, **({ALERT_LAST: last} if last else {})})
     return bad
 
 
+def open_problems(path: Path = ALERTS) -> List[str]:
+    """The problems alert() last found open, in their own words: for the daily summary's reminder."""
+    saved = _json(Path(path))
+    texts = saved.get("texts") if isinstance(saved.get("texts"), dict) else {}
+    return [str(x) for x in texts.values()]
+
+
 def _save_alerts(path: Path, d: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(d), encoding="utf-8")
+    """Durable (fsutil.write_durable). Never raises: a disk that cannot take the record must not stop the alert itself."""
+    try:
+        from .fsutil import write_durable
+        write_durable(Path(path), d, indent=None)
+    except Exception as e:
+        print(f"alert record not written: {type(e).__name__}", flush=True)
 
 
 def delivery_lines(path: Path = None) -> Tuple[List[str], List[str]]:

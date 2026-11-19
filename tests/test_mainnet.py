@@ -54,6 +54,8 @@ def fake_post(equity=1000.0, positions=None, mode="default", agents=(AGENT,), mi
             return Resp([{"address": a, "name": "apex"} for a in agents])
         if t == "allMids":
             return Resp(mids or {"BTC": "100000"})
+        if t in ("userFillsByTime", "frontendOpenOrders"):         # no fills, no open orders: read each pass since the foreign-fill check
+            return Resp([])
         raise AssertionError(t)
     return post
 
@@ -114,7 +116,7 @@ class FakeEx:
         self.urls = {"api": {"public": url, "private": url}}
         self.options = {"sandboxMode": sandbox}
         self.sent, self.resp = [], resp or {"filled": 1.0, "average": 100000.0}
-        self.markets = {"BTC/USDC:USDC": {}}
+        self.markets = {"BTC/USDC:USDC": {"swap": True, "quote": "USDC", "base": "BTC"}}     # a listed perp: the venue opens only in those
 
     def privatePostExchange(self, request, *a, **k):
         self.sent.append(request)
@@ -279,7 +281,8 @@ class BuilderEx(FakeEx):
 
     def create_order(self, sym, *a, **k):
         if self.fail and sym.startswith("XYZ-"):
-            raise ValueError("Insufficient margin on this dex")
+            import ccxt
+            raise (self.fail if isinstance(self.fail, Exception) else ccxt.InsufficientFunds("Insufficient margin on this dex"))
         self.sent.append((sym,) + a)
         return self.resp
 
@@ -307,6 +310,15 @@ def test_builder_markets_open_only_under_a_unified_account_in_cross_margin_and_s
     bad = M.MainnetVenue(BuilderEx(fail=True), ADDR, 5000.0, post, {"xyz:CL"})
     f = bad.submit(Order("xyz:CL", 1, 2.0, False, 60.0, "0x2"))
     assert not f.ok and M.BUILDER_OFF.exists() and len(said) == 1 and "xyz:CL" in said[0]
+    M.BUILDER_OFF.unlink()                                                 # review of 2026-11-18: only the exchange's own refusal turns them off
+    import ccxt
+    for passing in (ccxt.RateLimitExceeded("429 Too Many Requests"), ccxt.RequestTimeout("timed out"), ccxt.NetworkError("connection reset"),
+                    ccxt.ExchangeError("HTTP 502 Bad Gateway"), ValueError("bad precision"), OSError("socket")):
+        flaky = M.MainnetVenue(BuilderEx(fail=passing), ADDR, 5000.0, post, {"xyz:CL"})
+        assert not flaky.submit(Order("xyz:CL", 1, 2.0, False, 60.0, "0x5")).ok and not M.BUILDER_OFF.exists(), passing
+    assert len(said) == 1
+    bad.submit(Order("xyz:CL", 1, 2.0, False, 60.0, "0x6"))
+    assert M.BUILDER_OFF.exists()
     assert M.builder_markets("unifiedAccount", cfg, MODES) == set()        # nothing new opens until the owner removes the file
     assert bad.submit(Order("BTC", 1, 0.001, False, 100000.0, "0x3")).ok   # and the rest of the book trades as before
 
@@ -491,9 +503,10 @@ def test_switched_on_a_pass_leaves_one_stop_for_every_position_it_holds_afterwar
     gone = fake_post(positions={"ETH": -1.0}, mids={"BTC": "100000", "ETH": "3000"})
     r = M.one_pass(env=ENV, post=gone, exchange=ex)                     # BTC was closed: its stop goes in the same pass
     assert r["exch_stops"]["cancelled"] == ["BTC"] and [o["coin"] for o in ex.open] == ["ETH"]
-    M.HALT.write_text("x")                                              # HALT: nothing is sent, and what rests stays
+    M.HALT.write_text("x")                                              # HALT: the limits still run (review, 2026-11-18); no stop is touched
     n = len(events)
-    assert M.one_pass(env=ENV, post=post, exchange=ex)["status"] == "halted" and events[n:] == [] and len(ex.open) == 1
+    r = M.one_pass(env=ENV, post=post, exchange=ex)
+    assert r["status"] == "watched" and "HALT" in r["halt"] and r["full"] is False and events[n:] == ["run"] and len(ex.open) == 1
     M.HALT.unlink()
     M.set_config({"exch_stops": False})                                 # switched off again: the next pass takes them down, then nothing
     r = M.one_pass(env=ENV, post=gone, exchange=ex)
@@ -597,25 +610,32 @@ def test_the_readiness_line_for_the_stops_informs_and_never_blocks():
 
 
 def test_the_dry_run_lists_the_stops_it_would_place(monkeypatch):
+    """Through the live venue (lane G): the dry run's run gets a MainnetVenue subclass whose exchange records and sends nothing."""
     from apex.live import dynamic
     from apex.live import stack_exec as se
-    monkeypatch.setattr(se, "all_mids", lambda: {"BTC": 100000.0, "ETH": 3000.0, "HYPE": 40.0})
-    monkeypatch.setattr(se, "hourly_rates", lambda: {})
     monkeypatch.setattr(dynamic, "mainnet_shares", lambda *a, **k: {"sleeves": {"x": 0.5}, "carry": 1.0, "proposals": []})
     monkeypatch.setattr(M, "builder_markets", lambda *a, **k: set())
     monkeypatch.setattr(M, "run_kwargs", lambda cfg, preview=False: {})
 
     def run(state, now, force, built):
-        built[0].s["qty"] = {"BTC": 0.01, "ETH": -1.0}
+        v = built[0]
+        assert isinstance(v, M.MainnetVenue) and v.dry
+        for o in (Order("BTC", 1, 0.01, False, 100000.0, "0xa"), Order("ETH", -1, 1.0, False, 3000.0, "0xb")):
+            assert v.submit(o).ok
         return {"status": "traded", "orders": [{"coin": "BTC", "side": 1, "qty": 0.01, "mid": 100000.0}, {"coin": "ETH", "side": -1, "qty": 1.0, "mid": 3000.0}]}
     monkeypatch.setattr(se, "run", run)
-    d = M.dry_run(NOW)
-    assert d["ok"] and d["exch_stops"]["on"] is False and d["exch_stops"]["pct"] == 0.20
+    monkeypatch.setattr(M, "sent_price", lambda ex, sym, mid, side, slippage=None: mid)
+    def two():
+        ex = FakeEx()
+        ex.markets["ETH/USDC:USDC"] = {"swap": True, "quote": "USDC", "base": "ETH"}
+        return ex
+    d = M.dry_run(NOW, exchange=two(), post=fake_post(mids={"BTC": "100000", "ETH": "3000"}))
+    assert d["ok"] and d["sent"] == 2 and d["exch_stops"]["on"] is False and d["exch_stops"]["pct"] == 0.20
     assert d["exch_stops"]["stops"] == [{"coin": "BTC", "side": -1, "qty": 0.01, "trigger": pytest.approx(80000.0), "usd": 1000.0},
                                         {"coin": "ETH", "side": 1, "qty": 1.0, "trigger": pytest.approx(3600.0), "usd": 3000.0}]
-    assert M._load(M.DRY)["exch_stops"]["stops"][0]["coin"] == "BTC"
+    assert M._load(M.DRY)["exch_stops"]["stops"][0]["coin"] == "BTC" and not M.SENT.exists() and not M.ARMED.exists()
     M._save(M.CONFIG, {**M.config(), "exch_stops": True, "exch_stop_pct": 0.9})
-    d = M.dry_run(NOW)
+    d = M.dry_run(NOW, exchange=two(), post=fake_post(mids={"BTC": "100000", "ETH": "3000"}))
     assert d["ok"] and d["exch_stops"]["on"] is True and "outside" in d["exch_stops"]["error"] and d["exch_stops"]["stops"] == []
 
 
@@ -827,7 +847,7 @@ def test_every_readiness_item_says_who_acts_and_what_to_do():
     arm = items["armed"]
     assert arm["who"] == "owner" and M.arm_phrase() in arm["todo"] and "never arms itself" in arm["todo"]
     assert not M.ARMED.exists()                                          # wording only: nothing armed by building it
-    assert {k for k, v in M.READY_WHO.items() if v["who"] == "system"} == {"account", "testnet", "exch_stops"}
+    assert {k for k, v in M.READY_WHO.items() if v["who"] == "system"} == {"account", "testnet", "exch_stops", "open_orders"}
     M.set_config({"cap_usd": 2500})
     assert "$2,500" in M.ready_who("funds")["todo"] and "ARM MAINNET $2,500" in M.ready_who("armed")["todo"]
     assert M.ready_who("no_such_check") == {}

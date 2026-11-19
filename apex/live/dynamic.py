@@ -539,6 +539,7 @@ def sleeve_legs(now: pd.Timestamp, names, faults_out: Optional[Dict[str, str]] =
     return legs, notes
 
 
+EMPTY_PATH: Optional[Path] = None              # tests point this elsewhere; None: beside the allocator's state
 EMPTY = STATE / "empty_sleeves.json"           # sleeves with a share whose legs could not be built at the last pass (hl_status reads it)
 
 
@@ -547,7 +548,7 @@ def empty_sleeves(now: pd.Timestamp, faults: Dict[str, str], path: Optional[Path
     A sleeve that is simply flat is not listed. Written whole; a fault here never stops the pass."""
     try:
         from ..fsutil import replace_retry
-        p = Path(path) if path is not None else Path(STATE) / EMPTY.name
+        p = Path(path) if path is not None else (Path(EMPTY_PATH) if EMPTY_PATH is not None else Path(STATE) / EMPTY.name)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps({"ran": now.isoformat(timespec="seconds"), "sleeves": faults}), encoding="utf-8")

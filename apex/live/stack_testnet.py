@@ -1984,6 +1984,8 @@ def main(argv=None) -> int:
                 return 1
         if not loop:
             return 0 if r.get("status") not in ("off", "refused", "fallback_paper") else 1
+        from ..alert_config import beat
+        print("beat", beat("testnet"), flush=True)                # the quiet_alert loop's sign of this loop, and the outside heartbeat (lane E1)
         now = pd.Timestamp.now(tz="UTC")
         at = now.floor("h") + pd.Timedelta(minutes=LOOP_MINUTE)
         time.sleep(max(((at if at > now else at + pd.Timedelta(hours=1)) - now).total_seconds(), 1.0))

@@ -37,7 +37,7 @@ def _total(w: dict):
     return w.get("total_pnl") if w.get("total_pnl") is not None else w.get("net_realized")
 
 
-def text(desk: dict, notices: Optional[list] = None) -> str:
+def text(desk: dict, notices: Optional[list] = None, problems: Optional[list] = None) -> str:
     A = desk["mainnet"] if desk.get("active") == "mainnet" else desk["live"]
     tag = "REAL MONEY" if desk.get("active") == "mainnet" else "testnet"
     if not A.get("ok"):
@@ -84,7 +84,17 @@ def text(desk: dict, notices: Optional[list] = None) -> str:
         lines.append(f"Best paper book: {best['book']} {_m((s.get('realized') or 0) + (best.get('upnl') or 0))}")
     for n in (notices or [])[:3]:
         lines.append("• " + n.get("text", ""))
+    if problems:                                     # the hourly alert tells a problem once: this is its daily reminder while it lasts (lane E1)
+        lines.append(f"Still open ({len(problems)}): " + " | ".join(str(p)[:140] for p in problems[:3]) + (" | ..." if len(problems) > 3 else ""))
     return "\n".join(lines)
+
+
+def _open_problems() -> list:
+    try:
+        from apex.hl_status import open_problems
+        return open_problems()
+    except Exception:
+        return []
 
 
 def send_if_due(now: Optional[float] = None, notify: Optional[Callable] = None, build: Optional[Callable] = None) -> str:
@@ -100,6 +110,6 @@ def send_if_due(now: Optional[float] = None, notify: Optional[Callable] = None, 
     desk, notices = build()
     if notify is None:
         from apex.hl_status import popup as notify
-    notify(text(desk, notices))                      # raises if nothing was delivered: nothing saved, the next hour tries again
+    notify(text(desk, notices, _open_problems()))    # raises if nothing was delivered: nothing saved, the next hour tries again
     AC.save({**AC.load(), "last_daily": day})
     return "sent"

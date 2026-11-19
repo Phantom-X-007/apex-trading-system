@@ -73,3 +73,108 @@ def no_owner_rate_budget(monkeypatch, tmp_path_factory):
     from apex import ratelimit
     monkeypatch.setattr(ratelimit, "DIR", tmp_path_factory.mktemp("ratelimit"))
     monkeypatch.delenv("APEX_RATELIMIT", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_owner_beats_or_clock(monkeypatch, tmp_path_factory):
+    """The loops' beat files (state/app/beat_<source>.json, alert_config.beat) and the clock reading http_keepalive keeps from the last
+    Hyperliquid answer must not leak between tests or reach the owner's state/ (lane E1)."""
+    from apex import alert_config, http_keepalive
+    monkeypatch.setattr(alert_config, "BEATS", tmp_path_factory.mktemp("beats"))
+    monkeypatch.setattr(http_keepalive, "_clock", None)
+
+
+# ------------------------------------------------------------------------------------------------ no test writes the owner's state/
+# tests/test_hl_tick.py wrote the live state/fund/health.json for months (lane E1 audit, 2026-11-18). This guard records every open
+# for writing, rename and removal under the repository's own state/ while a test runs, and fails that test. A test that must write
+# there (none should) adds the path to STATE_WRITE_ALLOW: monkeypatch.setattr(conftest, "STATE_WRITE_ALLOW", (str(path),)).
+import os as _os
+import sys as _sys
+from pathlib import Path as _Path
+
+def _norm(p: str) -> str:
+    """One spelling of a path for comparing: real (links resolved), and on Windows case-folded with one kind of separator."""
+    return _os.path.normcase(_os.path.realpath(p))
+
+
+REAL_STATE = _norm(str(_Path(__file__).resolve().parents[1] / "state"))
+STATE_WRITE_ALLOW: tuple = ()
+_GUARD = {"on": False, "hits": []}
+# No test may reach the network (lane G found tests/test_fast_watch.py calling api.hyperliquid.xyz through a default requests.post): a
+# connection to anything but this machine is refused with OSError and fails the test. Unix sockets and loopback stay open.
+_NET = {"on": False, "hits": []}
+_LOCAL = {"localhost", "::1", "0.0.0.0", ""}
+_WRITE_FLAGS = _os.O_WRONLY | _os.O_RDWR | _os.O_CREAT | _os.O_APPEND | _os.O_TRUNC
+
+
+def _under_real_state(p) -> bool:
+    if isinstance(p, int) or p is None:
+        return False
+    try:
+        s = _os.fsdecode(p)
+    except TypeError:
+        return False
+    if "state" not in s.lower():
+        return False
+    a = _norm(s)
+    if not (a == REAL_STATE or a.startswith(REAL_STATE + _os.sep)):
+        return False
+    return not any(a == x or a.startswith(x.rstrip(_os.sep) + _os.sep) for x in (_norm(str(y)) for y in _sys.modules[__name__].STATE_WRITE_ALLOW))
+
+
+def _audit(event, args):
+    if not _GUARD["on"]:
+        return
+    blocked = None
+    try:
+        if event == "open":
+            path, mode, flags = (tuple(args) + (None, None, None))[:3]
+            writes = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (mode is None and isinstance(flags, int) and flags & _WRITE_FLAGS)
+            if writes and _under_real_state(path):
+                _GUARD["hits"].append(f"open {path!s} ({mode or flags})")
+        elif event in ("socket.connect", "socket.getaddrinfo") and _NET["on"]:
+            if event == "socket.getaddrinfo":
+                host = tuple(args)[0] if args else None
+                host = host.decode() if isinstance(host, bytes) else host
+            else:
+                addr = tuple(args)[1] if len(tuple(args)) > 1 else None
+                host = addr[0] if isinstance(addr, tuple) and addr else addr
+            if isinstance(host, str) and host not in _LOCAL and not host.startswith("127."):
+                _NET["hits"].append(str(host))
+                blocked = host                       # raised below, outside this try: inside it the except swallowed it and nothing was blocked
+        elif event in ("os.rename", "os.remove", "os.rmdir", "shutil.rmtree", "shutil.move"):
+            for p in [a for a in tuple(args)[:2] if not isinstance(a, int)]:
+                if _under_real_state(p):
+                    _GUARD["hits"].append(f"{event} {p!s}")
+    except Exception:
+        pass
+    if blocked is not None:
+        raise OSError(f"network blocked in tests (tests/conftest.py): {blocked}")
+
+
+_sys.addaudithook(_audit)
+
+
+@pytest.fixture(autouse=True)
+def no_writes_to_owner_state(request, monkeypatch):
+    for k in [k for k in _os.environ if k.lower() in ("http_proxy", "https_proxy", "all_proxy")]:
+        monkeypatch.delenv(k)                        # a proxy on this machine would carry a request out past the loopback check
+    _GUARD["hits"], _NET["hits"] = [], []
+    _GUARD["on"] = _NET["on"] = True
+    yield
+    _GUARD["on"] = _NET["on"] = False
+    net, _NET["hits"] = list(dict.fromkeys(_NET["hits"])), []
+    if net:
+        pytest.fail(f"this test tried to reach the network: {', '.join(net[:5])}. Stub the request (requests.post, http_keepalive, the venue's post)",
+                    pytrace=False)
+    hits, _GUARD["hits"] = list(dict.fromkeys(_GUARD["hits"])), []
+    if hits:
+        pytest.fail(f"this test wrote under the repository's real state/ folder ({REAL_STATE}): {'; '.join(hits[:5])}. "
+                    "Point the module's paths at tmp_path, or add the path to tests.conftest.STATE_WRITE_ALLOW", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def no_owner_empty_sleeves(monkeypatch, tmp_path_factory):
+    """dynamic.empty_sleeves (lane D) records sleeves with a share but no legs in state/fund/dynamic: never the owner's file in a test."""
+    from apex.live import dynamic
+    monkeypatch.setattr(dynamic, "EMPTY_PATH", tmp_path_factory.mktemp("dyn") / "empty_sleeves.json")

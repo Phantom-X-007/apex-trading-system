@@ -60,11 +60,12 @@ def _flag(p: Path, on: bool, note: str) -> dict:
         _atomic_write(p, f"{D.iso_now()}Z {note}\n")
     elif not on and before:
         p.unlink()
-    return {"file": str(p.relative_to(D.ROOT)), "before": before, "after": p.exists()}
+    return {"file": str(p.relative_to(D.ROOT) if p.is_relative_to(D.ROOT) else p), "before": before, "after": p.exists()}
 
 
 def audit(entry: dict) -> None:
     D.APP.mkdir(parents=True, exist_ok=True)
+    Path(AUDIT).parent.mkdir(parents=True, exist_ok=True)
     with _lock, open(AUDIT, "a", encoding="utf-8") as f:
         f.write(json.dumps({"t": D.iso_now() + "Z", **entry}, default=str) + "\n")
 
@@ -536,12 +537,19 @@ def a_mainnet_disarm(p: dict) -> dict:
     return {"disarmed": _mn().disarm("owner (app)")}
 
 
+def _mn_path(rel: Path) -> Path:
+    """mainnet's flag paths are relative to the loop's working folder, the checkout: the app's own may differ. Until 2026-11-18 the
+    relative path went to _flag, whose relative_to(D.ROOT) raised ValueError, so the owner's HALT and FLATTEN buttons failed (and setting
+    or lifting the flag depended on the app's working folder)."""
+    return rel if Path(rel).is_absolute() else D.ROOT / rel
+
+
 def a_mainnet_halt(p: dict) -> dict:
-    return _flag(_mn().HALT, bool(p.get("value")), "mainnet HALT from the Control Center")
+    return _flag(_mn_path(_mn().HALT), bool(p.get("value")), "mainnet HALT from the Control Center")
 
 
 def a_mainnet_flatten(p: dict) -> dict:
-    return _flag(_mn().FLATTEN, bool(p.get("value")), "mainnet FLATTEN from the Control Center")
+    return _flag(_mn_path(_mn().FLATTEN), bool(p.get("value")), "mainnet FLATTEN from the Control Center")
 
 
 def a_dynamic_mode(p: dict) -> dict:
