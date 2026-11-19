@@ -866,3 +866,19 @@ def test_the_testnet_runner_counts_from_the_owners_reset_not_the_first_deposit(t
     assert D.runner_summary("stack/testnet")["start_equity"] == 1014.4          # an old copy keeps its own start
     r = D.runner_summary("stack_combo/testnet")
     assert r["start_equity"] == 200120.24 and abs(r["return"] - (198445.0 / 200120.24 - 1)) < 1e-12
+
+
+def test_a_runner_switch_keeps_the_carried_legs_baseline(tmp_path, monkeypatch):
+    """2026-11-19: the testnet copy switched stack_combo -> stack_max; the handover copied the shadow book, but the desk dropped the reset's
+    shadow baseline (saved for stack_combo) and the carried figure jumped from -$614 to +$1,419."""
+    import json
+    from apex.app import data as D, trading as T
+    monkeypatch.setattr(D, "EXEC", tmp_path)
+    (tmp_path / "stack_max" / "testnet").mkdir(parents=True)
+    (tmp_path / "stack_max" / "testnet" / "handover.json").write_text(json.dumps({"t": "2026-11-19T05:52:37", "from": "stack_combo", "to": "stack_max"}))
+    since = T.parse_ms("2026-11-18T02:11:30Z")
+    assert T._lineage("stack_max", since) == ["stack_max", "stack_combo"]
+    assert T._lineage("stack_max", T.parse_ms("2026-11-20T00:00:00Z")) == ["stack_max"]      # a handover before the reset is not part of it
+    desk = {"testnet_baseline_shadow": {"runner": "stack_combo", "equity": 5230.37}}
+    assert T._shadow_baseline(desk, "stack_max", ["stack_max", "stack_combo"])[0]["equity"] == 5230.37
+    assert T._shadow_baseline(desk, "stack_max")[0] is None

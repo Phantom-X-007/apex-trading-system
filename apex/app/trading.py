@@ -2557,7 +2557,23 @@ def shadow_baseline_now(mids: Optional[Dict[str, float]] = None, now_ms: Optiona
     return {"testnet_baseline_shadow": base, "testnet_baseline_shadow_note": note}
 
 
-def _shadow_baseline(desk: dict, tn: str) -> tuple:
+def _lineage(tn: str, since_ms: int) -> List[str]:
+    """The runner now followed, then each runner whose testnet folder handed the account (and its shadow book) over to it after the reset,
+    newest first: the carried legs are one book through a runner switch (stack_testnet.handover copies the shadow), so the reset's baseline,
+    its funding record and its curve stay valid across it (2026-11-19: switching to stack_max dropped them and the carried figure jumped
+    from -$614 to +$1,419)."""
+    out, cur = [tn], tn
+    for _ in range(8):
+        h = D.jload(D.EXEC / cur / D.TESTNET_SUB / "handover.json")
+        frm, t = str(h.get("from") or ""), parse_ms(h.get("t"))
+        if not frm or frm in out or not t or t < since_ms:
+            break
+        out.append(frm)
+        cur = frm
+    return out
+
+
+def _shadow_baseline(desk: dict, tn: str, lineage: Optional[List[str]] = None) -> tuple:
     """(the saved baseline for the running copy or None, a note when one was saved for another runner). The spec's key is
     testnet_baseline_shadow; testnet_shadow_baseline (the name first used) is still read."""
     raw = desk.get("testnet_baseline_shadow")
@@ -2565,7 +2581,7 @@ def _shadow_baseline(desk: dict, tn: str) -> tuple:
         raw = desk.get("testnet_shadow_baseline")
     if not isinstance(raw, dict):
         return None, None
-    if raw.get("runner") == tn:
+    if raw.get("runner") == tn or (lineage and raw.get("runner") in lineage):
         return raw, None
     return None, (f"the simulated legs' baseline saved with this reset is {'for ' + str(raw.get('runner')) if raw.get('runner') else 'not marked with its runner'}, "
                   f"not {tn}: it is not used, and the legs are counted from their fills")
@@ -2604,14 +2620,15 @@ def shadow_view(mids_fn=None) -> dict:
         priced = ("mainnet prices read just now" if not stale else "the shadow's last marks" if len(stale) == len(held)
                   else f"mainnet prices read just now; {len(stale)} leg{'s' if len(stale) != 1 else ''} at the shadow's last marks")
         desk = D.jload(D.APP / "desk.json")
-        base, bnote = _shadow_baseline(desk, tn) if reset["explicit"] else (None, None)     # the reset's own record, only at the reset's own time
+        lineage = _lineage(tn, since_ms)
+        base, bnote = _shadow_baseline(desk, tn, lineage) if reset["explicit"] else (None, None)     # the reset's own record, only at the reset's own time
         fpaid = D.fnum(v.get("funding_paid"), 0.0) or 0.0
         fbase, fnote, funding_from = None, None, since_ms
         if base is None or D.fnum(base.get("funding_paid")) is None:
             # The shadow keeps one running funding total and no history. The first time this reset is seen the total is written down;
             # funding counts from then, so the hours between the reset and that moment are missing from the carried figure.
             rec = D.jload(D.APP / SHADOW_BASE)
-            if rec.get("since") != reset["since"] or rec.get("runner") != tn or D.fnum(rec.get("funding_paid")) is None:
+            if rec.get("since") != reset["since"] or rec.get("runner") not in lineage or D.fnum(rec.get("funding_paid")) is None:
                 rec = {"since": reset["since"], "runner": tn, "at": D.iso_now(), "funding_paid": fpaid}
                 try:
                     _write_atomic(D.APP / SHADOW_BASE, json.dumps(rec))
@@ -2638,7 +2655,7 @@ def shadow_view(mids_fn=None) -> dict:
                         else "an order of its found no one to trade with on the testnet" if c in marked else None)
         # the curve's points are carried figures counted from this baseline: keyed by it, so a corrected or new baseline never draws
         # on points counted from an old one (2026-11-18: points from before the baseline's correction drew a +$480 spike)
-        key = "sh:" + tn + (("@" + hashlib.sha1(json.dumps(base, sort_keys=True, default=str).encode()).hexdigest()[:10]) if base else "")
+        key = "sh:" + lineage[-1] + (("@" + hashlib.sha1(json.dumps(base, sort_keys=True, default=str).encode()).hexdigest()[:10]) if base else "")
         if not stale:                                          # every held leg at a price read just now: a point of the curve
             log_equity(key, now_ms, S["total"], allow_zero=True)
         G = gear_since(since_ms)
