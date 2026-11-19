@@ -741,3 +741,14 @@ SIMULATION, profit rising while its own BTC fell; nothing to copy into the stack
   folded); fixed in the next commit.
 
 Next: watch that the Overview stays clean through the next internet drop, and that the Desk cards fill as the parts' records grow.
+
+### 2026-11-19 12:25 UTC (session_01NPHR6jaGVNvPe1bzX8BL8F, continued)
+- Registered before running: 102 xyz_mm (cluster 274, flow_mm on 73 growth-mode builder markets at 0.3/0.9 bp), 103 oracle_lead (275, does
+  a builder book lag its own oracle; taker scalp at 130 ms and 10 ms), 104 dex_twins (276, twin_tight's rule on the 21 names listed on xyz
+  and io/para). Research jobs added: xyz_mm, oracle_lead, dex_twins. Trial count NOT yet raised for 265-276: raise per cluster as each runs.
+- Full-rate recorder: now keeps every oracle update (ctx kind) on builder markets and 37 more builder listings (HL only, "" in
+  state/fullrate/config.json; old config in config.json.bak). Restarted twice via state/fullrate/STOP; keepalive brings it back.
+  Binance live side still blocked by the ISP (owner to choose NordVPN or a Tokyo server).
+- docs/DIRECTION.md: fees, speed, own venue / HIP-3 / builder codes / vault, written for the owner.
+- research_queue job running since 11:22 (perp_ohlcv done 900 files, factor_zoo running). Next queue: flow_mm, xyz_mm, venues_bybit,
+  venues_okx, venues_mt5, cross_venue, per_market, corr_map. oracle_lead after 10 days of ctx; dex_twins after 2 weeks.
