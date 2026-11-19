@@ -1406,6 +1406,13 @@ def _lab_extras(now: pd.Timestamp):
     return out, na + nb
 
 
+def _max_carry(now, state: Path = STATE_MAX, equity=None, book=None):
+    """stack_max's carry lever (HL_EDGE section 96 amendment, owner 2026-11-19: keep what was useful from stack_combo): stack_combo's lever, half
+    fixed 1x and half governed by core_turbo_30's record, throttled by stack_max's own drawdown."""
+    from . import dynamic
+    return dynamic.combo_carry(now, state=state, equity=equity, book=book)
+
+
 def runner_args(name: str) -> dict:
     """run's arguments for each runner, by the name of its state folder."""
     if name == "stack_lab":
@@ -1413,7 +1420,7 @@ def runner_args(name: str) -> dict:
     if name == "stack_max":
         # carry and unlocks netted (full_stack_n's targets), the HYPE hedge, the fade, trend, ML, macro and bayes_band: eight parts (2026-11-09, owner)
         return dict(state=STATE_MAX, targets_path=TARGETS_N, extras=_max_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
-                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER)
+                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, carry_scale=_max_carry)
     if name == "stack_all":
         # stack_max's eight parts plus the two chassis rules that passed cluster 235, owner 2026-11-16 (HL_EDGE section 73): same targets, limits, margin target, caps and cut order
         return dict(state=STATE_ALL, targets_path=TARGETS_N, extras=_all_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,

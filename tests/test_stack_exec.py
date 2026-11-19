@@ -1351,3 +1351,15 @@ def test_a_real_order_reads_the_book_and_pays_only_what_it_needs_inside_the_band
     assert v.book_slippage(close, 2.0) == (None, 0.0)
     ex.books = {"ETH": [lv((m * 0.99, 5)), lv((m * 1.007, 1.5), (m * 1.015, 50))]}
     assert v.book_slippage(close, 2.0) == ("0.0075", pytest.approx(1.5))            # takes what rests inside 0.9 %, the rest next cycle
+
+
+def test_stack_max_carries_stack_combos_carry_lever(monkeypatch):
+    """HL_EDGE 96 amendment (owner 2026-11-19): going back to stack_max must not drop the one part of stack_combo that earned, its carry lever."""
+    from apex.live import stack_exec as se, dynamic
+    a = se.runner_args("stack_max")
+    assert a["carry_scale"] is se._max_carry
+    seen = {}
+    monkeypatch.setattr(dynamic, "combo_carry", lambda now, state=None, equity=None, book=None: (seen.update(state=state) or (1.5, "x")))
+    assert se._max_carry(pd.Timestamp("2026-11-19 06:00"))[0] == 1.5 and seen["state"] == se.STATE_MAX
+    kw = se._carry_kw(se._max_carry, lambda: 123.0, se.STATE_MAX)
+    assert kw == {"equity": 123.0, "book": se.STATE_MAX}

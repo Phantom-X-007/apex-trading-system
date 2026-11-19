@@ -3146,6 +3146,13 @@ funding ($2,036 paid; mainnet's rates would have paid about +$23). Decision: sta
 still configured on stack_combo's shares (mainnet.DEFAULTS["runner"]); moving it to stack_max needs a code change and the owner's go when he
 arms it. The performance count (reset of 2026-11-18 02:11 UTC) is not reset.
 
+Amendment, same day (the owner: "make sure stack_max has not cut anything useful from stack_combo"). Checked part by part, 2026-11-16 to 11-18,
+each part's own forward record: the five trend rules stack_combo added were flat or losing (above); the one part of stack_combo that earned is
+its carry lever, which runs the carry-and-unlock leg at half fixed 1x and half governed by core_turbo_30's record (1.5x now; core_turbo_30 is
+the best forward book, +9.1 % since 11-05, +0.18 % since 11-16). stack_max now carries that lever (stack_exec._max_carry, the same
+dynamic.combo_carry, throttled by stack_max's own drawdown). stack_max_1k keeps the plain 1x carry, so the twin comparison stays. Not added: books
+that look good on paper but failed their research tests (overnight, xyz_crowd, night_fade) or are variants of the carry already held.
+
 ## Operations, no section: the server path and three fixes
 
 - `apex/singleton.py`: `NAMES` gains `mainnet` (and `quiet_alert`, `fullrate`, `twin_exec`). Before this, `python -m apex.live.mainnet --loop` raised "unknown loop 'mainnet'" at its first line: the armed loop could not have started.

@@ -88,7 +88,7 @@ def test_the_carry_is_judged_at_twice_the_files_weight():
 def test_the_twin_is_stack_max_concentrated_at_a_fixed_1000_and_wired_like_the_others(tmp_path, monkeypatch):
     a, m = s.runner_args("stack_max_1k"), s.runner_args("stack_max")
     assert a["state"] == s.STATE_MAX_1K and a["extras"] is s._max_1k_extras and a["concentrate_equity"] == 1_000.0
-    assert {k: v for k, v in a.items() if k not in ("state", "extras", "concentrate_equity")} == {k: v for k, v in m.items() if k not in ("state", "extras")}
+    assert {k: v for k, v in a.items() if k not in ("state", "extras", "concentrate_equity")} == {k: v for k, v in m.items() if k not in ("state", "extras", "carry_scale")}   # stack_max alone has the carry lever (HL_EDGE 96)
     assert "concentrate_equity" not in m                                                    # stack_max itself is not concentrated
     (tmp_path / "last_run.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(s, "STATE_MAX_1K", tmp_path)
