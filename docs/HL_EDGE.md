@@ -3166,3 +3166,57 @@ Amendment 2026-11-18 (84, 85, 87; operations, the Control Center and the testnet
 - **Reset control.** Testnet → "Reset the performance count" (owner only, typed RESET TESTNET): reads the account and writes state/app/desk.json in one atomic replace (balance, positions at their marks, the simulated legs' value, the gear), keeping the previous reset. It closes nothing and changes no trading state. Resets stop being hand edits.
 - **Silent failures.** Phone and screen alerts are both tried every time (an outage used to stop the screen alert too); the testnet copy alerts when it has not completed an ok pass for 3 hours; a failed hourly step is reported until it next succeeds; one malformed summary file no longer blanks the health page; the app logs its own errors once each and /api/ping says when it started, its build, and whether newer code is on disk (the page shows a banner telling the owner to stop and start the app); evidence backup, pending RESTART/FORCE/gear_target flags, HALT or FLATTEN under a testnet folder and an unset heartbeat are health lines. View-only links can no longer read logs, the audit, the raw account or exports.
 - **The testnet loop's flags (stricter, no trading change).** state/testnet/FORCE is removed only after a pass that ran its cycle: a pass that fell back to paper during an outage used to consume it without trading. The gear glide steps only after an ok pass at the current gear: during the outage of 2026-11-17 it kept stepping, so the first good pass would have taken the whole jump. testnet_status.json carries last_ok. `python -m apex.singleton held` exits 2 when it cannot tell, and keepalive then starts nothing for that loop instead of a possible second copy.
+
+## 97. Flow-gated market making: `flow_mm` (cluster 265, registered 2026-11-19 before any result)
+
+The owner sent a video ("How to build a HFT trading bot with Jev", raycfu): summarise the live feed into a small snapshot (buyer share,
+trend, depth within 1 %, spread, the gap to another venue), ask a hosted model whether the incoming flow is informed, then quote with
+Avellaneda-Stoikov, check the account's limits and cancel or post. The model's claimed speed (70 to 500 ms) and its calibration are the
+vendor's; the video shows no trading result. What can be tested here is the idea underneath: can a gate on informed flow turn resting
+quotes, which reports/maker_exec_251 and section 31 found lose to adverse selection at the base maker fee, into a gain?
+
+Code: `apex/flow_mm.py` (tests: tests/test_flow_mm.py, which plant a gate in synthetic tape and find it, and find none where none is).
+- Coins, fixed now: BTC, ETH, SOL, HYPE, XRP, DOGE, SUI, BNB, AVAX, LINK. Every recorded day.
+- Every 5 s a decision; the snapshot uses the tape up to then only. The model: ridge on the eight snapshot readings predicting the mid's
+  move over the next 30 s, each coin refitted each day on its earlier days; a coin's first three days train only.
+- Quotes: Avellaneda-Stoikov with apex/micro/mm.py's form, gamma 0.1, kappa 1.5, tau 60 s, $1,000 a side, at most 5 orders of inventory.
+  Fills as the module's docstring says (better than the touch: first in line; at the touch: last in line; behind it: through only).
+  Maker fee 1.5 bp on every fill, no rebate; flat at each day's end across the spread at 4.5 bp.
+- Variants: `as` (plain), `gate` (pulls the side a predicted move beyond the training days' 80th percentile of |prediction| would run
+  over), `random` (pulls sides at random at the gate's rate: the control), `skew` (moves the reservation by the prediction).
+- Bar, on the first two thirds of the scored days (development): `gate` makes money after fees in total, with t of 2 or more over
+  coin-days; it beats `random` paired by coin-day with t of 2 or more; and its fills' 30-second markout is at least 0.5 bp better than
+  `as`'s. Only then is the last third opened, and it must make money too. Passing earns a paper book, not orders.
+- Limits stated now: the tape has 1-second quotes and 10-second books, so nothing here can speak to the video's 100 ms; queue position
+  is assumed, not known; the PC's network drops (four on 2026-11-19) would stop any live quoting. A hosted LLM in place of the ridge
+  would be a second test, run only if this one shows the gate matters.
+- One cluster: the firm-wide count rises by one when it runs.
+
+## 98. The formulaic factor libraries of Vibe-Trading on the Binance perp universe: `factor_zoo` (cluster 266, registered 2026-11-19, before any of it ran)
+
+The owner asked what is worth taking from two repositories that circulate as "free quant desks":
+- **Fincept-Corporation/FinceptTerminal** (AGPL-3.0): a C++/Qt desktop research terminal (news, equities, economics, a node editor),
+  whose bundled strategies are QuantConnect LEAN examples for equities and options. Nothing in it is a crypto signal or something
+  APEX's execution lacks, and its licence would bind anything copied from it. Nothing taken.
+- **HKUDS/Vibe-Trading** (MIT): an LLM agent that writes and backtests strategies across markets, with live-trading guards. Its guards
+  (reduce-only flattens, a daily order count, a persisted halt, reconcile before trading) match what apex/live/mainnet.py and
+  order_gate.py already do. One it has and APEX has not: a mandate that expires and must be re-granted; left for the owner (arming
+  expiring is a change to how he arms, not to trading). What it has that APEX has never tested: its factor libraries, 458 formulas
+  (Kakushadze's 101 Formulaic Alphas, Guotai Junan's 191, Microsoft Qlib's Alpha158, academic price proxies). Vendored, with their
+  licences, at apex/vendor/vibe_zoo (formulas and operators only; apex/factor_zoo.py refuses any file importing more than numpy,
+  pandas, math and those operators, and a test checks every file).
+
+Test: `apex/factor_zoo.py` (tests/test_factor_zoo.py). Data: daily open, high, low, close and volume of every Binance USD-M perp ever
+listed (`apex/data/perp_ohlcv.py`, data/universe_ohlcv), funding from data/universe.
+- Every formula this data can feed (438 of 458; the 19 needing a sector and one needing fundamentals are skipped) is a cross-sectional
+  signal through cluster 57's book: the 50 most traded perps, top third long and bottom third short, same count each side,
+  inverse-volatility, rebalanced every `decay_horizon` days its own metadata declares (1 to 20), costs and funding as cluster 57, at
+  10 % volatility. Development 2022-03 to 2024-12; holdout 2025-01 to 2026-09, locked.
+- Development bar: Sharpe above 0.75; one day late and at double cost both above 0; random signals through the same book at the same
+  rebalance average 0 or below; and report()'s gates, with the deflated Sharpe at the firm's trial count plus all 438. Only a formula
+  passing all of that opens its holdout, once (reports/factor_zoo_holdouts_opened.txt), where it needs Sharpe above 0.5, late and
+  double cost above 0. A survivor would then need its correlation to the running sleeves measured before a paper book is proposed.
+- On synthetic noise in this setup (60 coins, 2022 to 2025): the best of 436 formulas reached Sharpe 1.54 in development and none
+  passed the bar; that is the size of the luck the deflated Sharpe has to remove.
+- One cluster: the firm-wide count rises by one when it runs, as for every cluster with several readings; inside it, each formula's deflated
+  Sharpe is computed at the firm's count plus all 438, which is the stricter reading.
