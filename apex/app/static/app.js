@@ -417,7 +417,7 @@ function lineChart(el, series, opts = {}) {
     if (opts.area && live.length === 1) paths += `<path class="area" fill="${s.color}" d="${d}L${X(s.points[s.points.length - 1][0])},${H - padB}L${X(s.points[0][0])},${H - padB}Z"/>`;
     // A stretch with no readings (the PC offline, an outage) is drawn faint and dashed, not as a solid straight line that looks like data
     const steps = s.points.slice(1).map((p, i) => p[0] - s.points[i][0]).sort((a, b) => a - b);
-    const med = steps.length ? steps[steps.length >> 1] : 0, gapMs = Math.max(2 * 3600e3, 8 * med);
+    const med = steps.length ? steps[steps.length >> 1] : 0, gapMs = Math.min(6 * 3600e3, Math.max(2 * 3600e3, 8 * med));   // never more than 6 h of straight line
     let solid = "", dashed = "";
     s.points.forEach((p, i) => {
       const pt = `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`;
