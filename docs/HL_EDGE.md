@@ -3411,3 +3411,14 @@ MORPHO, RUNE, WLFI, about $33,000): the testnet's own books have nothing resting
 escalation finds nothing; and three more (MON, PAXG, FARTCOIN, about $11,900) sit on the account in markets that lost their testnet book,
 counted with their paper shadow as one position. Mainnet's books are deep, so this is a testnet limit, not a strategy fault, but it
 distorts the testnet record and is reported on the desk.
+
+### Cluster 266 result: `factor_zoo` (development, run 2026-11-19 12:00 to 12:54 UTC; nothing reaches a holdout)
+
+438 formulas from Vibe-Trading's four libraries (Alpha101, GTJA 191, Qlib 158, academic), 20 skipped for want of a field, 1 error, each
+through cluster 57's book at the rebalance horizon its decay sets, deflated at the firm's count plus all 438 (694). **None passed
+development.** The best: `academic_bab` (betting against beta, every 20 days) Sharpe 1.36, late 1.36, double cost 1.31, DSR 0.01;
+`academic_high52w` 1.26; `gtja191_096` 1.18; `alpha101_019` 1.08; fifteen above 0.75, every one with a deflated Sharpe of 0.01 or less.
+The random-signal control lost at every horizon (-3.73 at one day to -0.28 at twenty), so the costs and the book are not flattering the
+formulas. With 438 tries, a best of 1.36 is what chance alone gives, which is what the deflation says. Betting against beta and the 52-week
+high are known published effects, but at this number of tries their figures here are not evidence of them, so nothing is admitted and
+nothing goes to paper. Log: reports/research/factor_zoo_20261119T115943Z.log. One cluster as registered: trial count 259 to 260.

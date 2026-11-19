@@ -5,4 +5,4 @@ there (section 93: "trial count 255 to 256"). hl_edge.FIRM_TRIALS, statarb.TRIAL
 deflated Sharpe computed now is deflated by every trial run so far. Before this they were set by hand and had drifted (252, 247, 252, 33).
 tests/test_evidence_laneD.py holds this equal to the registry's latest count.
 """
-REGISTRY_TRIALS = 259
+REGISTRY_TRIALS = 260
