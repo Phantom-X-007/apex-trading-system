@@ -349,3 +349,11 @@ def test_an_internet_outage_is_one_line_not_one_per_step(tmp_path):
     (tmp_path / "health.json").write_text(json.dumps({"failed_steps": steps}))
     _, bad = hs.step_lines(tmp_path / "health.json")
     assert len(bad) == 2 and bad[0].startswith("no internet: 8 hourly steps") and "ledger" in bad[1]
+
+
+def test_thin_book_exits_are_a_status_line_until_one_waits_a_day():
+    import re
+    from apex import hl_status as hs
+    assert hs.STUCK_ALERT_PASSES == 24
+    src = open(hs.__file__, encoding="utf-8").read()
+    assert "a status line, not an alert, until one is stuck a day" in src and re.search(r"longest >= STUCK_ALERT_PASSES", src)

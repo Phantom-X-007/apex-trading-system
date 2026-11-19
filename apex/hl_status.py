@@ -305,8 +305,13 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
     dues = exit_due_alerts(run, skip=stuck)
     if len(stuck) + len(dues) >= 3:                                     # thin testnet books: one line naming them, not one each (owner, 2026-11-19)
         coins = sorted({m.group(1) for a in stuck + dues for m in re.finditer(r"(?:whole close of|reduction of) (\S+)", a)})
-        bad.append(f"{mode} testnet copy: {len(stuck) + len(dues)} exits the thin testnet books have not filled ({', '.join(coins)}); "
-                   f"retried every hour, reductions only, whole closes escalating up to 5%")
+        msg = (f"{mode} testnet copy: {len(stuck) + len(dues)} exits the thin testnet books have not filled ({', '.join(coins)}); "
+               f"retried every hour, reductions only, whole closes escalating up to 5%")
+        longest = max([int(m.group(1)) for a in stuck + dues for m in re.finditer(r"for (\d+) hourly passes", a)] or [0])
+        if longest >= STUCK_ALERT_PASSES:                               # a day without a seller: worth the owner's look
+            bad.append(msg + f" (the oldest for {longest} hours)")
+        else:                                                           # the practice exchange's thin books: nothing for the owner to do
+            lines.append("  " + msg + "; a status line, not an alert, until one is stuck a day")
         lines += ["  " + a for a in stuck] + [f"  testnet copy: {a}" for a in dues]
     else:
         bad += [f"{mode} {a}" for a in stuck]                           # a book skip is not a failed order, so the line above never sees it
@@ -366,6 +371,7 @@ def _tick_log_hint(health: Path) -> str:
     return "read logs/fund_tick.log"
 
 
+STUCK_ALERT_PASSES = 24            # thin-book exits alert only once one has waited this many hourly passes (owner, 2026-11-19: "too many errors")
 NET_ERRORS = {"ConnectionError", "URLError", "NameResolutionError", "Timeout", "ReadTimeout", "ConnectTimeout", "gaierror", "NetworkError",
               "RequestTimeout", "ExchangeNotAvailable"}
 
