@@ -1219,6 +1219,15 @@ pages.strategies = async () => {
     `<details class="panel"><summary><b>Retired: tested and dropped (${s.retired.length})</b></summary>${partRows(s.retired)}</details>`;
 };
 
+// The research queue's studies (apex/research_jobs.py): newest first, each with its verdict in its own words (HL_EDGE sections 97 on).
+function studiesPanel(st) {
+  if (!st.length) return "";
+  const pill = (v) => `<span class="pill ${{ passes: "ok", fails: "bad", running: "wait", void: "muted" }[v] || "muted"}">${esc(v)}</span>`;
+  return `<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Studies from the research queue</h2><span class="hint">reports/research · rules fixed before each ran (docs/HL_EDGE.md)</span></div>
+    <p class="small muted" style="margin:0 0 10px">A study that passes opens its locked period once; one that passes that gets a paper book, and the self-adjusting stack admits it only on its own forward record.</p>
+    ${st.map((x) => `<details class="study"${x.verdict === "passes" ? " open" : ""}><summary>${pill(x.verdict)} <b>${esc(x.study)}</b> <span class="small muted">${x.section ? "section " + x.section + " · " : ""}${when(x.ran)}${x.note ? " · " + esc(x.note) : ""}</span></summary>
+      <pre class="block" style="max-height:260px">${esc(x.lines.join("\n"))}</pre></details>`).join("")}</section>`;
+}
 pages.research = async () => {
   const r = await api("/api/research");
   const f = UI.regFilter, q = UI.regSearch.toLowerCase();
@@ -1232,6 +1241,7 @@ pages.research = async () => {
      ${table([{ h: "Part", f: (p) => `<b>${esc(p.name)}</b><div class="small muted mono">${esc(p.source)}</div>`, sort: (p) => p.name }, { h: "Kind", f: (p) => esc(p.kind), sort: (p) => p.kind }, { h: "Status", f: (p) => `<span class="pill ${{ funded: "ok", shadow: "wait", retired: "muted", infrastructure: "muted", no_venue: "warn" }[p.status] || "muted"}">${esc(p.status)}</span>`, sort: (p) => p.status }, { h: "Evidence", f: (p) => `<div class="small" style="max-width:80ch">${esc(p.evidence)}</div>` }], rows, { scroll: true })}</section>
      <section class="panel" style="margin-top:16px"><div class="panel-head"><h2>Cluster verdicts</h2><span class="hint"><a href="#/docs/docs%2FESTATE_LEDGER.md">docs/ESTATE_LEDGER.md</a></span></div>
      ${table([{ h: "Cluster", n: 1, f: (c) => esc(c.clusters), sort: S("cluster") }, { h: "Test", f: (c) => esc(c.title) }, { h: "", f: (c) => `<span class="pill ${c.tag === "pass" ? "ok" : c.tag === "fail" ? "bad" : "muted"}">${c.tag}</span>` }, { h: "Verdict", f: (c) => `<span class="small">${esc(c.verdict)}</span>` }], r.clusters, { scroll: true })}</section>
+     ${studiesPanel(r.studies || [])}
      ${lo.tail ? `<section class="panel" style="margin-top:16px"><h3>Online ledger check, last lines</h3><pre class="block">${esc(lo.tail.join("\n"))}</pre></section>` : ""}`;
   $$("[data-f]").forEach((b) => (b.onclick = () => { UI.regFilter = b.dataset.f; render(); }));
   const qi = $("#reg-q");

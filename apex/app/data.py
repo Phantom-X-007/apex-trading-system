@@ -970,8 +970,46 @@ def research() -> dict:
         for p in parts:
             counts[p["status"]] = counts.get(p["status"], 0) + 1
         return {"registry": parts, "counts": counts, "clusters": ledger_clusters(ROOT / "docs" / "ESTATE_LEDGER.md"),
-                "ledger": ledger_tail(STATE / "ledger"), "ledger_online": _ledger_online()}
-    return CACHE.get("research", 300, build, watch=[ROOT / "apex" / "registry.py", ROOT / "docs" / "ESTATE_LEDGER.md", STATE / "ledger" / "ledger.jsonl"])
+                "ledger": ledger_tail(STATE / "ledger"), "ledger_online": _ledger_online(), "studies": research_studies()}
+    return CACHE.get("research", 60, build, watch=[ROOT / "apex" / "registry.py", ROOT / "docs" / "ESTATE_LEDGER.md", STATE / "ledger" / "ledger.jsonl",
+                                                   ROOT / "reports" / "research"])
+
+
+STUDY_SECTION = {"flow_mm": 97, "factor_zoo": 98, "perp_ohlcv": 98, "move_fade": 99, "lvn_reject": 99, "hl_inflow": 99, "venues_bybit": 100,
+                 "venues_okx": 100, "venues_mt5": 100, "cross_venue": 100, "per_market": 100, "corr_map": None}
+VOID_RUNS = {"flow_mm_20261119T112221Z.log": "void: a fill-rule bug fixed before its result was read (commit cfed889); re-run queued"}
+
+
+def research_studies(folder: Path = None) -> List[dict]:
+    """The research queue's runs (apex/research_jobs.py), newest first per study: when, a verdict read from the run's own words, and the
+    lines that carry its figures. A run that is still writing shows as running."""
+    folder = folder or ROOT / "reports" / "research"
+    out = []
+    if not folder.exists():
+        return out
+    for p in sorted(folder.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True):
+        name = p.stem.rsplit("_", 1)[0]
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = [ln.rstrip() for ln in text.splitlines() if ln.strip() and "Warning" not in ln and "return pd.read_csv" not in ln]
+        low = text.lower()
+        if p.name in VOID_RUNS:
+            verdict = "void"
+        elif "passes:" in low or "passes development" in low or '"passes": true' in low or "passes: register" in low:
+            verdict = "passes"
+        elif "fails" in low or '"passes": false' in low or "fails the bar" in low:
+            verdict = "fails"
+        elif time.time() - p.stat().st_mtime < 120:
+            verdict = "running"
+        else:
+            verdict = "done"
+        keep = [ln for ln in lines if any(k in ln for k in ("Sharpe", "verdict", "passes", "fails", "symbols with", "formulas", "PASS", "trades", "t_vs"))]
+        out.append({"study": name, "file": p.name, "ran": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(p.stat().st_mtime)),
+                    "section": STUDY_SECTION.get(name), "verdict": verdict, "note": VOID_RUNS.get(p.name),
+                    "lines": (keep or lines)[-12:]})
+    return out
 
 
 def _ledger_online() -> Optional[dict]:
