@@ -185,17 +185,15 @@ def filled(side: int, px: float, best: float, shown: float, tr_px: np.ndarray, t
         return False
     taker = "A" if side > 0 else "B"                      # sellers reach a bid, buyers an ask
     mine = tr_side == taker
-    if side > 0:
-        through, at = mine & (tr_px < px), mine & (tr_px == px)
-        better = px > best
-    else:
-        through, at = mine & (tr_px > px), mine & (tr_px == px)
-        better = px < best
+    eps = tick_of(px) / 2                                 # prices are compared on the venue's grid: a computed quote carries float noise
+    at = mine & (np.abs(tr_px - px) < eps)
+    through = mine & ((tr_px < px - eps) if side > 0 else (tr_px > px + eps))
     if through.any():
         return True
+    better = (px > best + eps) if side > 0 else (px < best - eps)
     if better:
         return bool(at.any())
-    if px == best:
+    if abs(px - best) < eps:
         return float(tr_sz[at].sum()) > shown
     return False
 

@@ -85,6 +85,9 @@ def test_the_fill_rules():
     assert F.filled(1, 100.05, 100.0, 9.9, np.array([100.05]), np.array([0.01]), np.array(["A"]))  # better than the touch: first in line
     assert not F.filled(1, 100.0, 100.0, 0.0, np.array([99.0]), np.array([1.0]), np.array(["B"]))  # a buyer never reaches a bid
     assert F.filled(-1, 100.0, 100.0, 0.5, np.array([100.1]), np.array([0.1]), np.array(["B"]))
+    noisy = 100.0 + 1e-11                                 # a computed quote at the touch carries float noise; it is still at the touch
+    assert noisy != 100.0 and F.filled(1, noisy, 100.0, 0.7, np.array([100.0, 100.0]), np.array([0.4, 0.4]), np.array(["A", "A"]))
+    assert not F.filled(1, noisy, 100.0, 0.9, np.array([100.0, 100.0]), np.array([0.4, 0.4]), np.array(["A", "A"]))
 
 
 def _run(informed: bool, days: int = 6):
