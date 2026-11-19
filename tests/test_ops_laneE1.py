@@ -241,7 +241,8 @@ def test_popup_sends_first_and_a_log_that_cannot_be_written_does_not_stop_it(mon
     blocked = tmp_path / "logs" / "dir"
     blocked.mkdir()
     monkeypatch.setattr(H, "ALERT_LOG", blocked)                              # open() of a directory fails: as a full disk would
-    assert H.popup("APEX test") == {"phone": "sent"} and order == ["post"]
+    out = H.popup("APEX test")                                                     # on Windows the screen message is sent too
+    assert out.get("phone") == "sent" and order[0] == "post"
     monkeypatch.setattr(requests, "post", lambda url, **k: (_ for _ in ()).throw(requests.ConnectionError("x")))
     with pytest.raises(H.AlertFailed):
         H.popup("APEX test")

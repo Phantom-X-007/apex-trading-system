@@ -1,4 +1,7 @@
 """requirements.lock: the pinned set the tests run with, used by the server image and the PC installer (scripts/make_lock.py)."""
+import sys
+
+import pytest
 import importlib.util
 from pathlib import Path
 
@@ -7,6 +10,7 @@ ml = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ml)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the lock is made in the Linux build environment; the PC's packages differ until APEX Install Packages runs")
 def test_the_lock_is_the_closure_of_the_project_as_installed_here():
     """Fails when a dependency changed without `python scripts/make_lock.py --write` in the environment the suite passed in."""
     assert ml.read_lock() == {ml.canonicalize_name(n): v for n, v in ml.closure(ml.roots()).values()}

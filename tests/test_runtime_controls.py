@@ -138,6 +138,9 @@ def _keepalive_fixture(tmp_path, identity=None):
     scripts.mkdir()
     source = Path(__file__).resolve().parents[1] / "scripts/keepalive.ps1"
     shutil.copyfile(source, scripts / "keepalive.ps1")
+    for sib in ("python_path.ps1", "apex_ops.ps1"):                               # dot-sourced by keepalive.ps1 (lane E2)
+        if (source.parent / sib).exists():
+            shutil.copyfile(source.parent / sib, scripts / sib)
     if identity is not None:
         state = tmp_path / "state/testnet"
         state.mkdir(parents=True)
