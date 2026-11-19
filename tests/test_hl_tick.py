@@ -49,7 +49,8 @@ def test_a_failed_step_is_recorded_as_fund_tick_records_it_and_cleared_when_it_n
     assert h["failed_steps"]["flaky"]["type"] == "ConnectionError" and "secret" not in health.read_text(encoding="utf-8")
     from apex.hl_status import step_lines
     lines, bad = step_lines(health)
-    assert "flaky" in lines[0] and "2 hours in a row" in bad[0]
+    assert "flaky" in lines[0] and bad[0].startswith("no internet: 1 hourly step")       # a network failure is the internet line
+    assert h["failed_steps"]["flaky"]["net"] is True
     assert json.loads(last.read_text(encoding="utf-8"))["failed"] == ["flaky"]
     fail["on"] = False
     tick.once({"flaky": flaky, "fine": lambda: "ok"}, health=health, last_pass=last)

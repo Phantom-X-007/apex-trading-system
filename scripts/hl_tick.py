@@ -300,6 +300,9 @@ def note_step(label: str, error: BaseException = None, health: Path = None) -> N
         else:
             before = failed.get(label) if isinstance(failed.get(label), dict) else {}
             failed[label] = {"at": _now_iso(), "type": type(error).__name__, "count": int(before.get("count") or 0) + 1}
+            from apex.netcause import net_caused
+            if net_caused(error):                  # the status page folds these into one "internet" line
+                failed[label]["net"] = True
         h["failed_steps"] = failed
         _write_json(health, h)
     except Exception as e:                 # bookkeeping: it must never stop a step or the loop

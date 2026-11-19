@@ -239,7 +239,7 @@ def test_bayes_band_funding_gaps_and_a_failed_estate_rule_are_reported(tmp_path)
     fresh = {"bayes_band": {"verdict": "COLLECTING", "no_funding": [], "funding_through": str(now - pd.Timedelta(hours=2))}}
     assert "bayes_band" not in _estate(tmp_path / "a", fresh)
     bad = _estate(tmp_path / "b", {"bayes_band": {"verdict": "COLLECTING", "no_funding": ["XLM"], "funding_through": str(now - pd.Timedelta(hours=20))},
-                                   "chassis_refined_gold": {"verdict": "FAILED"}}, funding_errors=["XLM: ConnectionError"])
+                                   "chassis_refined_gold": {"verdict": "FAILED"}}, funding_errors=["XLM: KeyError"])
     assert "no funding feed for XLM" in bad and "funding feed stops 20 h ago" in bad
     assert "could not read funding for XLM" in bad and "chassis_refined_gold has FAILED" in bad
 
@@ -357,3 +357,46 @@ def test_thin_book_exits_are_a_status_line_until_one_waits_a_day():
     assert hs.STUCK_ALERT_PASSES == 24
     src = open(hs.__file__, encoding="utf-8").read()
     assert "a status line, not an alert, until one is stuck a day" in src and re.search(r"longest >= STUCK_ALERT_PASSES", src)
+
+
+def test_an_outage_that_is_over_is_a_status_line_and_one_still_on_is_one_problem(tmp_path):
+    """Owner, 2026-11-19: six 'needs a look' items after a 20-minute drop ("this should always be clean"). Everything the drop caused
+    is one line; it is a problem only while the PC is offline or the same steps keep failing."""
+    import json
+    from apex import hl_status as hs
+    health = tmp_path / "health.json"
+    health.write_text(json.dumps({"failed_steps": {
+        "hl_core_exec": {"at": "2026-11-19T07:21:00+00:00", "type": "RuntimeError", "count": 1, "net": True},
+        "hl_limits": {"at": "2026-11-19T07:07:00+00:00", "type": "RuntimeError", "count": 1, "net": True}}}))
+    _, step_bad = hs.step_lines(health)
+    assert len(step_bad) == 1 and step_bad[0].startswith("no internet: 2 hourly steps")
+    bad = step_bad + [
+        "estate shadow rule superatr_breadth is missing coins this hour: ADA: not read (no answer (URLError)),BTC: not read (no answer (URLError))",
+        "stack_max testnet copy: TESTNET NOT STARTED, paper only: RuntimeError: refusing to start: could not read the account's margin mode (ConnectionError)",
+        "stack_max testnet copy's shadow-only pass error: ConnectionError: HTTPSConnectionPool(host='api.hyperliquid.xyz', port=443): Max retries exceeded",
+        "disk is low: 12 GB free, and the recorder stops at 20"]
+    lines, left = hs.fold_internet(bad, health, tape_min=0.4)                  # the recorder is writing: the PC is back online
+    assert left == ["disk is low: 12 GB free, and the recorder stops at 20"]
+    assert len(lines) == 1 and lines[0].startswith("Internet: the PC lost its connection") and "4 checks" in lines[0]
+    lines, left = hs.fold_internet(bad, health, tape_min=45.0)                 # the recorder is silent too: still offline
+    assert lines == [] and len(left) == 2 and left[1].startswith("no internet: 4 checks") and "recorder is not writing" in left[1]
+    steps = json.loads(health.read_text())
+    steps["failed_steps"]["hl_limits"]["count"] = hs.NET_ALERT_PASSES                # online, but the same step keeps failing
+    health.write_text(json.dumps(steps))
+    lines, left = hs.fold_internet(bad, health, tape_min=0.4)
+    assert lines == [] and "3 hourly passes in a row" in left[-1]
+    assert hs.fold_internet(["disk is low"], health, 0.4) == ([], ["disk is low"])
+
+
+def test_a_step_that_failed_for_the_internet_says_so_without_its_text():
+    from apex.netcause import net_caused
+    assert net_caused(ConnectionError("x"))
+    assert net_caused(RuntimeError("paper: ConnectionError: HTTPSConnectionPool(... Max retries exceeded"))     # hl_limits gathers its faults
+    try:
+        try:
+            raise OSError("[Errno 11001] getaddrinfo failed")
+        except OSError:
+            raise RuntimeError("refusing to start: could not read the account's margin mode")
+    except RuntimeError as e:
+        assert net_caused(e)                                                         # through the chain
+    assert not net_caused(RuntimeError("Insufficient margin")) and not net_caused(KeyError("XLM"))

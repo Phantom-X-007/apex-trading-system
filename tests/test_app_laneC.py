@@ -866,6 +866,13 @@ def test_the_testnet_runner_counts_from_the_owners_reset_not_the_first_deposit(t
     assert D.runner_summary("stack/testnet")["start_equity"] == 1014.4          # an old copy keeps its own start
     r = D.runner_summary("stack_combo/testnet")
     assert r["start_equity"] == 200120.24 and abs(r["return"] - (198445.0 / 200120.24 - 1)) < 1e-12
+    # owner, 2026-11-19: "the drawdown should calculate from the reset, not before". The runner's stop keeps its all-time peak, shown beside it.
+    (d / "risk.json").write_text(json.dumps({"peak": 203531.33}))
+    (d / "last_fast.json").write_text(json.dumps({"equity": 198445.0, "drawdown": 1 - 198445.0 / 203531.33}))
+    r = D.runner_summary("stack_combo/testnet")
+    assert r["peak"] == 200120.24 and abs(r["drawdown"] - (1 - 198445.0 / 200120.24)) < 1e-12
+    assert r["stop_peak"] == 203531.33 and abs(r["stop_drawdown"] - (1 - 198445.0 / 203531.33)) < 1e-12
+    assert D.runner_summary("stack/testnet")["peak"] == 198445.0                   # an old copy counts from its own start, like its return
 
 
 def test_a_runner_switch_keeps_the_carried_legs_baseline(tmp_path, monkeypatch):

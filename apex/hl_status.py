@@ -376,6 +376,34 @@ NET_ERRORS = {"ConnectionError", "URLError", "NameResolutionError", "Timeout", "
               "RequestTimeout", "ExchangeNotAvailable"}
 
 
+NET_RX = re.compile(r"URLError|NameResolutionError|ConnectionError|getaddrinfo|Max retries exceeded|ConnectTimeout|ReadTimeout|"
+                    r"RemoteDisconnected|Failed to resolve|^no internet:", re.I)
+NET_ALERT_PASSES = 3               # a step that still cannot reach the exchange after this many hourly passes in a row is worth a look
+
+
+def fold_internet(bad: List[str], health: Path, tape_min: Optional[float]) -> Tuple[List[str], List[str]]:
+    """Every problem an internet drop caused (steps, scorers, the testnet copy, each naming a network error) becomes one line, and that
+    line is a problem only while the drop lasts. The market recorder streams from the exchange all the time, so a recent write means the
+    PC is back online and what missed a pass catches up at the next one (owner, 2026-11-19: "this should always be clean").
+    Returns (status lines, problems)."""
+    net = [b for b in bad if NET_RX.search(b)]
+    if not net:
+        return [], bad
+    rest = [b for b in bad if not NET_RX.search(b)]
+    failed = _json(Path(health)).get("failed_steps")
+    failed = failed if isinstance(failed, dict) else {}
+    runs = max([int(f.get("count") or 1) for f in failed.values()
+                if isinstance(f, dict) and (str(f.get("type")) in NET_ERRORS or f.get("net"))] or [0])
+    online = tape_min is not None and tape_min <= TAPE_STALE_MIN
+    what = f"{len(net)} check{'s' if len(net) != 1 else ''} could not reach the exchange"
+    if online and runs < NET_ALERT_PASSES:
+        return [f"Internet: the PC lost its connection for a while and {what}. It is back (the recorder wrote {tape_min:.0f} min ago); "
+                f"each one retries at its next hourly pass, nothing for you to do"], rest
+    why = (f"the same steps have failed {runs} hourly passes in a row" if online else
+           "the market recorder is not writing either" if tape_min is not None else "the PC looks offline")
+    return [], rest + [f"no internet: {what} and {why}. Check the PC's Wi-Fi or router; everything retries by itself once it is back"]
+
+
 def step_lines(health: Path) -> Tuple[List[str], List[str]]:
     """Steps of the hourly tick that raised (scripts/fund_tick.py isolated() records them in its health file) and have not succeeded since.
     Until 2026-11-18 a failed step was a traceback in logs/fund_tick.log and nothing else."""
@@ -384,8 +412,8 @@ def step_lines(health: Path) -> Tuple[List[str], List[str]]:
         return [], []
     hint = _tick_log_hint(Path(health))
     bad = []
-    net = {n: f for n, f in failed.items() if isinstance(f, dict) and str(f.get("type")) in NET_ERRORS}
-    if len(net) >= 3:                                                # an internet outage: one line, not one per step (owner, 2026-11-19)
+    net = {n: f for n, f in failed.items() if isinstance(f, dict) and (str(f.get("type")) in NET_ERRORS or f.get("net"))}
+    if net:                                                          # an internet outage: one line, not one per step (owner, 2026-11-19)
         last = max(str(f.get("at") or "")[:16] for f in net.values())
         bad.append(f"no internet: {len(net)} hourly steps could not reach the exchange (last at {last} UTC). They run again next hour; "
                    f"check the PC's Wi-Fi if this stays")
@@ -821,7 +849,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     l, b = fast_watch_lines(exec_dir, now)
     lines += l
     bad += b
-    newest, size, hours = None, 0, set()
+    newest, size, hours, tape_min = None, 0, set(), None
     if Path(tape).exists():
         for f in (p for pattern in ("*.csv.gz", "*.parquet") for p in Path(tape).rglob(pattern)):
             st = f.stat()
@@ -832,7 +860,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     if newest is None:
         bad.append("the market recorder has recorded nothing")
     else:
-        minutes = (now - pd.Timestamp(newest, unit="s")) / pd.Timedelta(minutes=1)
+        minutes = tape_min = (now - pd.Timestamp(newest, unit="s")) / pd.Timedelta(minutes=1)
         lines.append(f"Recorder: last write {minutes:.1f} min ago, {len(hours) / 24:.1f} days of tape, {size / 1e9:.2f} GB")
         cover = tape_coverage(hours, now)
         if cover is not None:
@@ -857,6 +885,11 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             l, b = [f"a status line could not be built ({type(e).__name__})"], []
         lines += l
         bad += b
+    try:
+        l, bad = fold_internet(bad, Path(shadow).parent / "health.json", tape_min)
+        lines += l
+    except Exception as e:                                    # never lose the problems over the folding
+        lines.append(f"the internet line could not be built ({type(e).__name__})")
     free = shutil.disk_usage(".").free / 1e9
     lines.append(f"Disk free: {free:.0f} GB")
     if free < MIN_DISK_GB:

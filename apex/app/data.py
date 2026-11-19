@@ -507,12 +507,20 @@ def runner_summary(name: str) -> dict:
             start_eq, baseline = e0, gap.get("from")
     eq_now = fnum(fast.get("equity")) or (curve[-1][1] if curve else None) or fnum(venue.get("equity"))
     peak = max([fnum(risk.get("peak"), 0.0) or 0.0] + [v for _, v in curve] + ([eq_now] if eq_now else [])) or None
+    stop_peak, stop_dd = peak, (fnum(fast.get("drawdown")) if fast.get("drawdown") is not None else ((1 - eq_now / peak) if (eq_now and peak) else None))
+    drawdown = stop_dd
+    if baseline and start_eq:
+        # From the owner's reset the page counts from the reset (owner, 2026-11-19: "the drawdown should calculate from the reset, not before"):
+        # the peak is the highest the account has stood since then. The runner's own drawdown stop keeps its all-time peak (risk.json),
+        # which is stricter; it is shown beside the figure, never replaced by it.
+        peak = max([start_eq] + [v for _, v in curve] + ([eq_now] if eq_now else []))
+        drawdown = max(0.0, 1 - eq_now / peak) if (eq_now and peak) else None
     day_start = fnum(risk.get("day_start")) if risk.get("day") == time.strftime("%Y-%m-%d", time.gmtime()) else None
     out = {
         "name": name, "testnet": testnet, "base": name.split("/")[0], "baseline_from": baseline,
         "equity": eq_now, "start_equity": start_eq, "peak": peak,
         "return": (eq_now / start_eq - 1) if (eq_now and start_eq) else None,
-        "drawdown": fnum(fast.get("drawdown")) if fast.get("drawdown") is not None else ((1 - eq_now / peak) if (eq_now and peak) else None),
+        "drawdown": drawdown, "stop_peak": stop_peak, "stop_drawdown": stop_dd,
         "day_pnl": (eq_now - day_start) if (eq_now and day_start) else None,
         "day_return": (eq_now / day_start - 1) if (eq_now and day_start) else None,
         "max_dd": _dd(curve),
@@ -1206,6 +1214,9 @@ def strategies() -> dict:
                 fwd[b["name"]] = {"return": b.get("total_return"), "weeks": b.get("weeks"), "verdict": b.get("verdict"), "trades": b.get("trades"), "open": len(b.get("holding") or [])}
         except Exception:
             pass
+        macro = jload(STATE / "fund" / "macro_shadow" / "summary.json")       # the macro book's own paper record (its shadow scorer)
+        if macro.get("total_return") is not None:
+            fwd["macro_perp_book"] = {"return": macro.get("total_return"), "weeks": macro.get("weeks"), "verdict": macro.get("verdict")}
         settled = STATE / "outcome_taker" / "settlements.jsonl"
         if settled.exists():
             fwd["outcome_taker"] = {"trades": sum(1 for ln in tail_lines(settled, 100000) if ln.strip()), "verdict": "COLLECTING"}

@@ -203,6 +203,9 @@ def note_step(label, error=None):
         else:
             before = failed.get(label) if isinstance(failed.get(label), dict) else {}
             failed[label] = {"at": now_iso(), "type": type(error).__name__, "count": int(before.get("count") or 0) + 1}
+            from apex.netcause import net_caused
+            if net_caused(error):                                      # the status page folds these into one "internet" line
+                failed[label]["net"] = True
         if not isinstance(h, dict):
             h = {}
         h["failed_steps"] = failed

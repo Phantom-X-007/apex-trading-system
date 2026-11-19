@@ -155,6 +155,7 @@ const ATTENTION = [
   [/testnet copy's latest cycle had \d+ failed orders?.*(no resting order|thin testnet book|no testnet (buyer|seller))/i, "The practice exchange had nobody on the other side of this order within the allowed price range. Nothing is wrong with APEX: the market is kept on paper for a day and tried again. This clears by itself after the next hourly pass.", "testnet"],
   [/testnet copy's latest cycle had \d+ failed/i, "Some testnet orders were rejected. The copy tries again every hour. The Testnet account page lists each order and the exchange's reason.", "testnet"],
   [/testnet copy has not run/i, "The loop that copies a runner to the testnet account has stopped, so its losses are not being checked. The keepalive task restarts it within 15 minutes; Services shows whether it is back.", "services"],
+  [/^no internet:/i, "The PC cannot reach the internet right now, so everything that reads the exchange is missing its pass. Nothing is lost: each one retries by itself every hour. If it stays, check the PC's Wi-Fi or router.", "logs"],
   [/exits the thin testnet books have not filled/i, "The practice exchange has almost nobody trading these coins, so the copy cannot sell them yet. It tries every hour, closing only, and widens its price step by step up to 5%. Nothing for you to do; on mainnet these books are deep.", "testnet"],
   [/testnet copy: /i, "The testnet copy refused to trade, for example because of a wrong account, a missing key or a failed safety check. The Testnet account page shows the reason and a button to clear it once fixed.", "testnet"],
   [/runner's latest cycle had \d+ failed/i, "Some of a paper runner's simulated orders failed, usually because a market had no price that hour. It tries again next hour; the runner's page lists them.", "runners"],
@@ -785,7 +786,7 @@ pages.testnet = async () => {
   const refusedNote = t.refused ? `<section class="panel" style="border-color:rgba(227,115,95,.6);margin-bottom:16px"><h2 class="down">The testnet copy is holding after a refusal</h2><pre class="block">${esc(t.refused)}</pre><div class="actions" style="margin-top:10px">${act("testnet.clear_refused", { target: t.runner }, "Clear refusal", "danger")}</div></section>` : "";
   const figs = [
     ["Account equity", `<span id="tn-eq">${money(s.equity)}</span>`, `<span id="tn-day">reading the exchange…</span>`],
-    ["Drawdown", upct(s.drawdown, 2), `peak ${money(s.peak)}`],
+    ["Drawdown", upct(s.drawdown, 2), s.baseline_from ? `from the peak since the reset, ${money(s.peak)}${isNum(s.stop_peak) && s.stop_peak > s.peak + 0.5 ? ` · the stop still counts from the all-time peak ${money(s.stop_peak)} (${upct(s.stop_drawdown, 2)})` : ""}` : `peak ${money(s.peak)}`],
     ["Model margin (portfolio-margin assumption)", upct(s.margin_use, 1), `every leg, simulated ones included${isNum(s.margin_trigger) ? ` · target 80%, the hourly watch cuts past ${upct(s.margin_trigger, 0)}` : ""} · not the exchange's margin: mainnet takes no portfolio margin`],
     ["Return vs paper", pct(gap.testnet_return), `paper modelled ${pct(gap.paper_return_modelled)} · gap ${pct(gap.gap_to_paper)}`],
     [(t.fill_stats || {}).since ? "Fills since the reset" : "Fills (last 150)", `${(t.fill_stats || {}).ok ?? "–"}<span class="small muted"> ok</span>`, `${(t.fill_stats || {}).failed ?? 0} failed · avg slip ${num((t.fill_stats || {}).avg_slip_bp, 2)} bp`],
@@ -1535,18 +1536,40 @@ function engineNote(E, F, view) {
   const what = `${money(F.carried_gross, 0)} of positions at ${num(F.gear || 1, 0)}x, ${signed$(F.carried)} since the reset (${esc(resetStamp(F.since))}), perp and HYPE spot legs together, priced at ${esc(F.priced || "mainnet prices")}`;
   return `${head}: ${what}. ${view === "account" ? "They are not in the Account only figures above; the Full stack view adds them." : "They are in the Full stack figures above."}`;
 }
-function engineHtml(s) {
+// The running stack's parts as a board of cards (owner, 2026-11-19, after an "agent swarm" video: one card per part, what it does and how it
+// is doing). Each card is that part's own forward paper record, scored alone at mainnet prices; how much of the account's P&L each part
+// made is not measured, and the board says so rather than inventing a split.
+const FAM = { Carry: ["CA", "#d6fb3e"], Event: ["EV", "#ffb224"], Trend: ["TR", "#7fb2ff"], ML: ["ML", "#c08cff"], Macro: ["MA", "#5fd4c4"], Other: ["··", "#8d9686"] };
+const FAM_LABEL = { Carry: "Carry", Event: "Events", Trend: "Trend", ML: "Machine learning", Macro: "Macro", Other: "Other" };
+function engineHtml(s, papers) {
   const C = (s.stacks || []).find((x) => x.testnet) || (s.stacks || [])[0];
   if (!C) return '<div class="empty">No stack is running.</div>';
-  const R = s.rows || {}, sh = C.shares || {}, fam = { Carry: [], Event: [], Trend: [], ML: [], Macro: [] };
-  C.parts.forEach((n) => { const k = (R[n] || {}).kind; (fam[k] || (fam.Other = fam.Other || [])).push(n); });
-  const label = { Carry: "Carry", Event: "Events", Trend: "Trend", ML: "Machine learning", Macro: "Macro", Other: "Other" };
+  const R = s.rows || {}, sh = C.shares, fixed = !sh;
   const lever = new Set(["core_turbo_30", "binance_carry", "unlock_hl"]);
-  const on = C.parts.filter((n) => ((sh[n] || {}).share || 0) > 0).length;
-  return `<div class="eng-sum"><b>${on}</b> of ${C.parts.length} strategies trading in <b>${esc(C.name)}</b> · shares set daily from each one's live record</div>
-    <div class="eng-grid">${Object.entries(fam).filter(([, v]) => v.length).map(([k, v]) => `<div class="eng-fam"><h3>${label[k]}</h3><div class="eng-chips">${v.sort((a, b) => ((sh[b] || {}).share || 0) - ((sh[a] || {}).share || 0)).map((n) => { const x = (sh[n] || {}).share || 0;
-      return `<a class="eng-chip ${x > 0 ? "on" : "off"}" href="#/strategies" title="${esc(((R[n] || {}).guide || {}).plain || (R[n] || {}).what || "")}"><i></i>${esc(n)}<em>${x > 0 ? num(x, 2) + (lever.has(n) ? "x" : "") : "bench"}</em></a>`; }).join("")}</div></div>`).join("")}</div>`;
+  const curves = {};
+  ((papers || {}).books || []).forEach((b) => { if ((b.curve || []).length > 1) curves[b.name] = b.curve; });
+  const share = (n) => (fixed ? 1 : ((sh[n] || {}).share || 0));
+  const parts = [...C.parts].sort((a, b) => share(b) - share(a) || (((R[b] || {}).forward || {}).return ?? -9) - (((R[a] || {}).forward || {}).return ?? -9));
+  const on = parts.filter((n) => share(n) > 0).length;
+  const first = (t) => { const m = String(t || "").match(/^.*?[.!?](\s|$)/); return (m ? m[0] : String(t || "")).trim(); };
+  const due = (d) => { const t = Date.parse(d); return isNaN(t) ? "" : " · verdict " + new Date(t).toLocaleDateString("en-GB", { month: "short", year: "numeric" }); };
+  const card = (n) => {
+    const r = R[n] || {}, f = r.forward || {}, fam = FAM[r.kind] ? r.kind : "Other", [code, col] = FAM[fam], x = share(n), live = x > 0;
+    const ret = isNum(f.return) ? f.return : null, wk = isNum(f.weeks) ? f.weeks : null, cv = curves[n];
+    const tested = r.tested === "passed" ? ["passed its test", "ok"] : r.tested === "weak" ? ["weak alone, kept for balance", "warn"] : [r.tested || "untested", "muted"];
+    return `<a class="pc ${live ? "" : "off"}" href="#/strategies" style="--pc:${col}">
+      <div class="pc-top"><span class="pc-av">${code}</span><span class="pc-id"><b>${esc(n)}</b><i>${FAM_LABEL[fam]}</i></span>
+        <em class="pc-sh">${fixed ? "fixed" : live ? num(x, 2) + (lever.has(n) ? "x" : "") : "bench"}</em></div>
+      <p class="pc-what">${esc(first(((r.guide || {}).plain) || r.what || ""))}</p>
+      <div class="pc-num">${ret !== null ? pct(ret) : `<span class="faint">${wk !== null ? "no result yet" : "no own record"}</span>`}<span>${ret !== null ? `own paper record, ${wk} week${wk === 1 ? "" : "s"}` : wk !== null ? `on paper ${wk} weeks, no figure yet` : "scored only inside the stack and the paper Fund"}</span></div>
+      <div class="pc-spark">${cv ? spark(cv) : ""}</div>
+      <div class="pc-foot"><span class="pill ${tested[1]}">${tested[0]}</span><span>${esc(String(f.verdict || "").toLowerCase() || "")}${f.due ? due(f.due) : ""}${isNum(f.dd) ? ` · worst dip ${upct(f.dd, 1)}` : ""}</span></div></a>`;
+  };
+  return `<div class="eng-sum"><b>${esc(C.name)}</b>: ${on} of ${parts.length} parts trading in one book${fixed ? ", each at its fixed size" : ", shares set daily from each one's record"}${isNum(C.return) ? ` · the whole book on paper ${pct(C.return)} since ${esc(C.started || "it started")}` : ""}</div>
+    <div class="pc-grid">${parts.map(card).join("")}</div>
+    <p class="small muted pc-note">Each card is that part's own paper record at mainnet prices, scored alone and counted from when its record started. How much of the account's profit each part made is not measured, so no card claims a share of it. Tap a card for how it works.</p>`;
 }
+let DESK_PAPERS = null;
 pages.desk = async (arg, local) => {
   if (!DESK && !local) view.innerHTML = `<div class="desk">${head("Trading desk", "Reading the account from Hyperliquid…")}<div class="dk-skel"><span></span><span></span><span></span></div></div>`;
   const D = local && DESK ? DESK : (DESK = await api("/api/desk")), S = UI.desk;
@@ -1736,7 +1759,7 @@ pages.desk = async (arg, local) => {
           <dl class="dk-dl"><div><dt>Fills</dt><dd>${num(afills, 0)}</dd></div><div><dt>Traded</dt><dd>${money(avol, 0)}</dd></div>
             <div><dt>Cost, ${esc(P1)}</dt><dd>${isNum(cost1) ? cost1.toFixed(1) + " bp fees" : DASH}${isNum((D.slippage || {}).mean_bp) ? ` <i>slippage ${D.slippage.mean_bp.toFixed(1)} bp ${esc(PT)}</i>` : ""}</dd></div></dl></section>
       </div>
-      <section class="hud panel"><div class="panel-head"><h2>Strategy engine</h2><a class="hint" href="#/strategies">how each one works</a></div><div id="dk-engine">${DESK_ST ? engineHtml(DESK_ST) : '<div class="small muted">Loading…</div>'}</div>
+      <section class="hud panel"><div class="panel-head"><h2>The stack's parts</h2><a class="hint" href="#/strategies">how each one works</a></div><div id="dk-engine">${DESK_ST ? engineHtml(DESK_ST, DESK_PAPERS) : '<div class="small muted">Loading…</div>'}</div>
         ${!real && E.shadow_legs ? `<p class="small muted eng-note">${engineNote(E, FULL, S.view)}</p>` : ""}</section>`;
   } else if (S.tab === "positions") {
     const iso = (W.since || "");
@@ -1827,7 +1850,7 @@ pages.desk = async (arg, local) => {
         { height: chartH, area: true, base: mode === "pnl" ? 0 : undefined, fmt: (v) => (mode === "pnl" ? money(v, Math.abs(v) < 1000 ? 2 : 0) : equity(v, 0)), empty: "The curve starts with the next reading, within a minute." });
     view.querySelectorAll("[data-cmode]").forEach((b) => (b.onclick = () => { S.cmode = b.dataset.cmode; pages.desk(undefined, true); }));
     const pm = $("#dk-map"); if (pm) { if (posUnknown) pm.innerHTML = '<div class="empty">The open positions could not be read just now.</div>'; else positionMap(pm, opens); }
-    if (!DESK_ST || Date.now() - DESK_ST_AT > 60000) api("/api/strategies").then((s) => { DESK_ST = s; DESK_ST_AT = Date.now(); const e = $("#dk-engine"); if (e) e.innerHTML = engineHtml(s); }).catch(() => {});
+    if (!DESK_ST || Date.now() - DESK_ST_AT > 60000) Promise.all([api("/api/strategies"), api("/api/papers").catch(() => null)]).then(([s, p]) => { DESK_ST = s; DESK_PAPERS = p || DESK_PAPERS; DESK_ST_AT = Date.now(); const e = $("#dk-engine"); if (e) e.innerHTML = engineHtml(s, DESK_PAPERS); }).catch(() => {});
   }
   if (S.tab === "risk" && !real) api("/api/liquidity").then((L) => {
     const el = $("#dk-liq"); if (!el) return;
