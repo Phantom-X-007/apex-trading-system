@@ -3364,3 +3364,50 @@ main recorder tapes only xyz, so from 12:24 UTC today the full-rate recorder kee
 minutes late and at double cost, and 30 random-side controls. No book is recorded for these, so a taker fills at the touch. Read as section
 75 (promising: Sharpe above 0.75, positive late and at double cost, above the controls, 10 closed trades or more), first after two weeks
 of recording; promising pairs are scored forward on paper beside `twin_tight`. Nothing trades on this read. One cluster.
+
+### Clusters 267 to 269 results (development, run 2026-11-19 11:43 UTC; holdouts stay locked)
+
+| Rule | Trades | Sharpe | A minute / day late | Double cost | Before cost | Control mean / bar | Result |
+|---|---|---|---|---|---|---|---|
+| `move_fade` (267) | 1,873 | -0.93 | -1.19 | -1.26 | -0.60 | coin-flip -0.79 / 0.56 | fails |
+| `move_fade_crowd` | 309 | -0.71 | -0.91 | -0.94 | -0.48 | coin-flip -0.26 / 1.29 | fails |
+| `move_fade_lvn` | 763 | -0.51 | -0.72 | -0.77 | -0.24 | coin-flip -0.34 / 0.83 | fails |
+| `lvn_reject` (268) | 443 | -2.41 | -3.49 | -3.89 | -0.63 | coin-flip -2.26 / -0.91 | fails |
+| `inflow_majors` (269) | 43 % of days | 0.78 | 0.97 | 0.71 | | always on 1.60; random timing 0.75 / 1.50 | fails |
+| `inflow_carry` | 43 % of days | 0.20 | -0.57 | 0.20 | | always on 0.00; random timing 0.12 / 1.58 | fails |
+
+Read: fading a move to the expected-move band loses before cost as well (-0.60, -0.48, -0.24), so on these ten coins a day's move to
+1.5 expected sd tends to keep going, not come back; crowding and thin-volume zones do not change that. Rejection at thin-volume zones loses
+mostly to the stop shape (coin-flip sides lose almost as much). Inflows into Hyperliquid time nothing: holding the majors all the time
+beat the signal (1.60 against 0.78) and random timing is as good. No opposite rule is tried: none was registered. All three clusters are
+closed; nothing goes to paper. Logs: reports/research/move_fade_20261119T114347Z.log, lvn_reject_..., hl_inflow_.... Trial count 256 to 259.
+
+## 105. Closing a leg that has run into profit: `leg_exits` (cluster 277, three rules, registered 2026-11-19 before running)
+
+The owner, 2026-11-19: "the positions don't close properly as most ran into good profit". Measured that day on the paper books, from
+the tape's hourly marks (descriptive, not a test; the tape misses the hours the PC was off, so peaks are if anything understated):
+
+| Book | Open legs | Reached +3 % at some hour | Of those, now at or under 0 | Median given back | Closed legs | Reached +3 % | Ended at or under 0 |
+|---|---|---|---|---|---|---|---|
+| `stack_max` | 63 | 53 | 49 % | 10.9 points | 37 | 17 | 35 % |
+| `stack_combo` | 59 | 27 | 33 % | 3.6 | 14 | 3 | 0 % |
+| `stack` | 32 | 22 | 27 % | 10.3 | 53 | 34 | 35 % |
+
+No stack has a take-profit or a trailing exit: each holds its targets until its signal changes, by design. A leg's gain is not the book's
+gain, since the books are near market-neutral and a rally that lifts the longs costs the shorts, and section 90's profit lock already
+reads the book-level question forward. Whether closing single legs would have paid is a question about a rule, so it is tested on the
+long record. `apex/leg_exits.py`: the three daily sleeves of `apex.broad` on the Binance perp universe (xs_carry and xs_mom weekly,
+ts_trend daily; broad's costs, funding and 1 % risk units), the closest long-record stand-ins for the stack's carry and trend legs. A leg's
+gain is side x (close / entry - 1) in units of its 30-day daily volatility at entry; decided on a close, traded the next day; a closed leg
+is flat until the sleeve's next rebalance that still holds it (Monday) or, for trend, until its sign changes; its weight is not handed to
+other legs. Rules: `tp4` closes at +4 sigma; `trail2` arms at +2 sigma and closes 2 sigma under the peak; `trail3` arms at +3 and closes
+1.5 under. Control: the same number of exits at random held days, 20 draws. Bar on development (2022-06-01 to 2024-12-31), in every sleeve:
+the daily difference against the sleeve held as it is has a mean above zero with t of 2 or more, the rule's Sharpe beats the random-exit
+mean by two of its sd, and the difference stays above zero at double cost. Holdout 2025-01-01 to 2026-09-30, once, after a pass. A pass
+changes no stack: it becomes a registration for the stack's own exits and the owner's decision.
+
+Found in the same check (operations): the testnet copy holds five legs it has been trying to close since about 06:00 UTC (CC, GRASS,
+MORPHO, RUNE, WLFI, about $33,000): the testnet's own books have nothing resting within 3 % of their price, so even the owner's 3-5 %
+escalation finds nothing; and three more (MON, PAXG, FARTCOIN, about $11,900) sit on the account in markets that lost their testnet book,
+counted with their paper shadow as one position. Mainnet's books are deep, so this is a testnet limit, not a strategy fault, but it
+distorts the testnet record and is reported on the desk.
