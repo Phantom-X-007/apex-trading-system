@@ -1,66 +1,86 @@
 {
- "ran": "2026-11-18T02:07:35",
+ "ran": "2026-11-19T01:24:13",
  "ready": false,
  "items": [
   {
    "key": "limits",
    "ok": true,
    "label": "Limits set",
-   "detail": "cap $5,000, flatten at 10% drawdown or a 3% day"
+   "detail": "cap $5,000, flatten at 10% drawdown or a 3% day, on the capped book and on the whole account; a withdrawal counts as a loss, so reset state/mainnet/book/risk.json after moving money out",
+   "who": "owner",
+   "todo": "Set the capital cap on Go live to $5,000 or less; the loss stops stay at a 10% drawdown and a 3% day or tighter."
   },
   {
    "key": "address",
    "ok": false,
    "label": "Account address entered",
-   "detail": "enter the mainnet account's address in the app"
+   "detail": "enter the mainnet account's address in the app",
+   "who": "owner",
+   "todo": "Paste your Hyperliquid mainnet account address (it starts with 0x) into Go live, under Account, and press Save."
   },
   {
    "key": "agent",
    "ok": false,
    "label": "API wallet (agent) address entered",
-   "detail": "create an API wallet on app.hyperliquid.xyz and enter its address"
+   "detail": "create an API wallet on app.hyperliquid.xyz and enter its address",
+   "who": "owner",
+   "todo": "On app.hyperliquid.xyz, open API and create an API wallet, then paste its address (not your main account's) into Go live and press Save."
   },
   {
    "key": "launcher",
    "ok": false,
    "label": "Key launcher in place",
-   "detail": "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner); on a server, the env file of the mainnet service (deploy/README.md)"
+   "detail": "state/mainnet/run.ps1 (from run.ps1.template, filled in by the owner); on a server, the env file of the mainnet service (deploy/README.md)",
+   "who": "owner",
+   "todo": "Copy run.ps1.template to state/mainnet/run.ps1 on this PC and paste the API wallet's private key where it says; the key never goes into the app."
   },
   {
    "key": "testnet",
-   "ok": false,
+   "ok": true,
    "label": "stack_combo healthy on the testnet",
-   "detail": "22 failed testnet orders in the last 24 h"
+   "detail": "ran 0.1 h ago, no failed orders in 24 h",
+   "who": "system",
+   "todo": "Nothing to do: it turns green by itself after a clean hourly testnet pass with no failed orders in the last 24 hours."
   },
   {
    "key": "approved",
    "ok": true,
    "label": "Owner-approved shares",
-   "detail": "9 sleeves approved, carry at 1.50x, 4 waiting"
+   "detail": "9 sleeves approved, carry at 1.50x, 0 waiting",
+   "who": "owner",
+   "todo": "Approve the strategy shares for real money on Go live, under Shares (Approve, or Approve all)."
   },
   {
    "key": "dry_run",
-   "ok": true,
+   "ok": false,
    "label": "Dry run passed in the last 24 h",
-   "detail": "70 orders, gross 1.86x"
+   "detail": "70 orders, gross 1.86x",
+   "who": "owner",
+   "todo": "Press Dry run at the top of Go live once shares are approved; it only simulates and sends nothing. Repeat it if the last one is over 24 hours old."
   },
   {
    "key": "armed",
    "ok": false,
    "label": "Armed by the owner",
-   "detail": "type ARM MAINNET $5,000 once everything above is green"
+   "detail": "type ARM MAINNET $5,000 once everything above is green",
+   "who": "owner",
+   "todo": "Arming is yours alone and comes last: when every other check is green, type ARM MAINNET $5,000 in the Arm box on Go live. The app never arms itself."
   },
   {
    "key": "halt",
    "ok": true,
    "label": "No HALT or FLATTEN",
-   "detail": ""
+   "detail": "",
+   "who": "owner",
+   "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on."
   },
   {
    "key": "exch_stops",
    "ok": true,
    "label": "Stops resting on the exchange",
-   "detail": "off: while this PC is off nothing closes a position. Set exch_stops in state/mainnet/config.json to rest a stop on Hyperliquid for each one"
+   "detail": "off: while this PC is off nothing closes a position. Set exch_stops in state/mainnet/config.json to rest a stop on Hyperliquid for each one",
+   "who": "system",
+   "todo": "Nothing to do: this line is for information and never blocks arming."
   }
  ],
  "account": null,

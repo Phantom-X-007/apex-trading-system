@@ -43,3 +43,7 @@
   ORDER 26/28 PASS: SELL 4913.22 WLFI at about 0.046025, $226.13 (2.2% of equity), market IOC, opens a short toward -0.0221
   ORDER 27/28 PASS: SELL 2164.54 XPL at about 0.045346, $98.15 (1.0% of equity), market IOC, opens a short toward -0.0096
   ORDER 28/28 PASS: BUY 23584 kPEPE at about 0.003941, $92.94 (0.9% of equity), market IOC, opens a long toward +0.0091
+2026-11-18T03:07:25.892149 state\hl_core_exec\paper hlcore-2026-11-17-2026111803 paper: 1 order(s), equity $10,227.93, day loss -0.05% (new risk stops at 1.50%), 0 sent today before this
+  ORDER 1/1 PASS: SELL 1.06602 HYPE at about 68.6655, $73.20 (0.7% of equity), market IOC, adds to a short toward -0.3471
+2026-11-19T01:22:11.437597 state\hl_core_exec\paper hlcore-2026-11-18-2026111901 paper: 1 order(s), equity $10,233.56, day loss -0.01% (new risk stops at 1.50%), 0 sent today before this
+  ORDER 1/1 PASS: SELL 1.43993 HYPE at about 66.8415, $96.25 (0.9% of equity), market IOC, adds to a short toward -0.3471

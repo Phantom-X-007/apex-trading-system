@@ -1,8 +1,8 @@
 {
- "ran": "2026-11-18T02:00:20.000206",
+ "ran": "2026-11-19T02:00:20.004141",
  "loop": true,
  "every_min": 5,
- "pid": 2604,
+ "pid": 8276,
  "runners": {
   "stack": {
    "status": "ok"
@@ -35,18 +35,7 @@
    "status": "ok"
   },
   "stack_combo/testnet": {
-   "status": "ok",
-   "reasons": [
-    "operator flatten"
-   ],
-   "fired": true,
-   "result": {
-    "status": "flattened",
-    "trigger": "operator flatten",
-    "failed": 0,
-    "equity": 201037.92,
-    "reason": "operator flatten"
-   }
+   "status": "ok"
   }
  },
  "status": "ok"

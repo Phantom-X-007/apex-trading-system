@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-17T04:38:04.443059",
+ "ran": "2026-11-18T05:06:33.996647",
  "markets": {
   "BTC": {
    "mode": "cross",
@@ -1897,6 +1897,11 @@
    "delisted": true
   },
   "xyz:TENCENT": {
+   "mode": "noCross",
+   "lev": 10,
+   "delisted": true
+  },
+  "xyz:SNOW": {
    "mode": "noCross",
    "lev": 10,
    "delisted": true

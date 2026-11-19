@@ -1,130 +1,45 @@
 {
- "testnet_since": "2026-11-17T09:42:49Z",
- "testnet_baseline_equity": 202316.211436,
+ "testnet_since": "2026-11-18T02:11:30Z",
+ "testnet_baseline_equity": 200120.244265,
  "testnet_baseline_positions": {
-  "XMR": [
-   -66.91,
-   509.0431
-  ],
-  "PENGU": [
-   -4360203,
-   0.004714
-  ],
-  "PUMP": [
-   -7228044,
-   0.00274
-  ],
-  "HBAR": [
-   286144,
-   0.056669
-  ],
-  "ETH": [
-   8.728,
-   1809.1
-  ],
-  "USELESS": [
-   -153175,
-   0.091992
-  ],
-  "AAVE": [
-   121.15,
-   112.237
-  ],
-  "ONDO": [
-   43453,
-   0.30556
-  ],
-  "APT": [
-   25110.13,
-   0.4523
-  ],
-  "AVAX": [
-   1400.73,
-   7.154
-  ],
-  "ICP": [
-   4084.13,
-   2.4349
-  ],
-  "TIA": [
-   24298.9,
-   0.35938
-  ],
-  "INJ": [
-   -1159.4,
-   7.307
-  ],
-  "ALT": [
-   -1756381,
-   0.004623
-  ],
   "MORPHO": [
    -4679.9,
-   1.732
+   1.6585
   ],
-  "ADA": [
-   42764,
-   0.15274
-  ],
-  "NIL": [
-   114644,
-   0.052133
-  ],
-  "CHIP": [
-   158667,
-   0.028055
-  ],
-  "ARB": [
-   -31727,
-   0.13086
-  ],
-  "DOGE": [
-   -70482,
-   0.058376
-  ],
-  "RENDER": [
-   -3005,
-   1.3637
-  ],
-  "FET": [
-   29981,
-   0.13098
-  ],
-  "TRUMP": [
-   -2755.3,
-   0.95094
-  ],
-  "PENDLE": [
-   1220,
-   1.4404
-  ],
-  "VVV": [
-   32.22,
-   21.403
-  ],
-  "GRAM": [
-   28,
-   1.0245
-  ],
-  "BNB": [
-   0.031,
-   588.2
-  ],
-  "kPEPE": [
-   -880,
-   0.003846
+  "WLFI": [
+   -95710,
+   0.044628
   ],
   "SPX": [
    -1,
-   0.36137
+   0.36683
   ]
  },
- "note": "owner, 2026-11-17 09:4x UTC: \"reset the performance data and win rate now\". Counted from $202,316.21 read at 09:42:49 UTC; the 29 positions held then count from their marks then. No position was closed.",
+ "note": "owner, 2026-11-18: \"flatten everything and reset the account from a fresh start\". Flattened 01:56 to 02:11 UTC (operator FLATTEN). Counted from $200,120.24 read at 02:11:30 UTC. Three positions could not be closed (no quotes on the testnet: MORPHO, WLFI, SPX dust) and count from their marks then.",
  "previous_resets": [
   {
    "testnet_since": "2026-11-17T04:32:00Z",
    "testnet_baseline_equity": 202975.7,
    "note": "owner, 2026-11-17: count from the balance right after the top-up (spot tokens sold 04:2x UTC, $202,975.70 read at 04:32, before the first perp pass at 04:37)"
+  },
+  {
+   "testnet_since": "2026-11-17T09:42:49Z",
+   "testnet_baseline_equity": 202316.211436,
+   "note": "owner, 2026-11-17 09:4x UTC: \"reset the performance data and win rate now\". Counted from $202,316.21 read at 09:42:49 UTC; the 29 positions held then count from their marks then. No position was closed."
   }
- ]
+ ],
+ "testnet_baseline_shadow": {
+  "at": "2026-11-18T02:11:30Z",
+  "runner": "stack_combo",
+  "equity": 5230.372976,
+  "funding_paid": -67.9572,
+  "positions": {},
+  "spot": [
+   0.0,
+   68.5265
+  ],
+  "spot_net": -4449.434478,
+  "priced": "reconstructed 2026-11-18 05:2x UTC from the shadow's fills since the reset"
+ },
+ "testnet_baseline_shadow_note": "Reconstructed on 2026-11-18 at about 05:25 UTC for the reset of 02:11:30 UTC, which saved no simulated legs. The owner's FLATTEN closed the simulated book before the reset (all perp shadow fills 01:56-02:11 reduce-only; the HYPE spot leg sold at 01:55), and replaying every shadow fill since the reset gives exactly the book held now, so the book was flat at the reset. Perp equity at the reset = equity now less the P&L of every fill since, at the same marks, plus the paper venue's own cost on them (6.5 bp of $435,793 traded = $283.27), less funding since; HYPE spot = cash now plus the 2,927.74 HYPE bought at 02:20 at 68.5265 plus its 9 bp cost ($180.56). Funding at the reset is estimated: the running total was -70.3572 at 03:20 and moved -4.81 over the next two hours, so one hour (-2.40) is taken off. Error about $2. Exact resets come from the app's Reset control."
 }

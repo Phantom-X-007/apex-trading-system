@@ -21,4 +21,80 @@
 ........................................................................ [ 65%]
 ........................................................................ [ 68%]
 ........................................................................ [ 71%]
-...
+..........FF............................................................ [ 74%]
+........................................................................ [ 77%]
+........................................................................ [ 80%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+........................................................................ [ 89%]
+........................................................................ [ 92%]
+........................................................................ [ 95%]
+........................................................................ [ 99%]
+......................                                                   [100%]
+================================== FAILURES ===================================
+_____ test_without_the_flag_no_mark_is_read_and_the_decision_is_as_before _____
+
+alloc_env = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1360/test_without_the_flag_no_mark_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000014ECB7FE510>
+
+    def test_without_the_flag_no_mark_is_read_and_the_decision_is_as_before(alloc_env, monkeypatch):
+        now = DAY + pd.Timedelta(minutes=9)
+        write_mark(alloc_env, "superatr_breadth", now, FALLING)
+        monkeypatch.setattr(D, "mark", lambda *a, **k: pytest.fail("a mark was read with no MARK_CUTS flag"))
+        out = D.allocate(now, state=alloc_env / "dyn", records={})
+        assert "unmarked" not in out and not any("mark_dd" in v for v in out["sleeves"].values())
+>       assert {k: v["share"] for k, v in out["sleeves"].items()} == D.START
+E       AssertionError: assert {'bayes_band'...d': 0.12, ...} == {'bayes_band'...d': 0.12, ...}
+E         
+E         Omitting 6 identical items, use -vv to show
+E         Differing items:
+E         {'trend': 1.189825} != {'trend': 1.0}
+E         {'ml': 0.976376} != {'ml': 1.0}
+E         {'chassis_refined_gold': 0.15} != {'chassis_refined_gold': 0.12}
+E         {'macro': 0.998118} != {'macro': 1.0}...
+E         
+E         ...Full output truncated (4 lines hidden), use '-vv' to show
+
+tests\test_provisional_mark.py:291: AssertionError
+____ test_with_the_flag_the_cut_applies_and_reaches_mainnet_as_a_cut_only _____
+
+alloc_env = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1360/test_with_the_flag_the_cut_app0')
+
+    def test_with_the_flag_the_cut_applies_and_reaches_mainnet_as_a_cut_only(alloc_env):
+        state = alloc_env / "dyn"
+        state.mkdir()
+        (state / "MARK_CUTS").write_text("on", encoding="utf-8")
+        now = DAY + pd.Timedelta(minutes=9)
+        write_mark(alloc_env, "superatr_breadth", now - pd.Timedelta(hours=1), FALLING)
+        write_mark(alloc_env, "lab_robot_momentum", now - pd.Timedelta(hours=1), SOARING)
+        out = D.allocate(now, state=state, records={})
+        assert out["sleeves"]["superatr_breadth"]["share"] == 0 and out["sleeves"]["lab_robot_momentum"]["share"] == 0
+        assert out["unmarked"]["sleeves"]["superatr_breadth"]["share"] == 0.12   # what the rule holds without marks, kept beside it
+>       assert [c["sleeve"] for c in out["changes"]] == ["superatr_breadth"]
+E       AssertionError: assert ['trend', 'ml...ed_gold', ...] == ['superatr_breadth']
+E         
+E         At index 0 diff: 'trend' != 'superatr_breadth'
+E         Left contains 7 more items, first extra item: 'ml'
+E         Use -v to get more diff
+
+tests\test_provisional_mark.py:306: AssertionError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_provisional_mark.py::test_without_the_flag_no_mark_is_read_and_the_decision_is_as_before
+FAILED tests/test_provisional_mark.py::test_with_the_flag_the_cut_applies_and_reaches_mainnet_as_a_cut_only
+2 failed, 2324 passed, 112 warnings in 408.22s (0:06:48)

@@ -1,45 +1,45 @@
 {
- "ran": "2026-11-18T01:28:55.652360",
+ "ran": "2026-11-19T01:23:25.086388",
  "status": "traded",
- "trigger": "fade",
+ "trigger": "sleeves",
  "hedge_gap": 0.0,
  "failed": 0,
- "margin_use": 0.8,
- "isolated_cash": 0.048,
+ "margin_use": 0.782,
+ "isolated_cash": 0.068,
  "delisted_legs": [],
- "idle_cash": -0.048,
+ "idle_cash": -0.068,
  "usdc_rates": {
-  "supply": 0.0276114988,
+  "supply": 0.0274984337,
   "borrow": 0.05
  },
  "fade_legs": 0,
  "margin_fit": {
   "fade": 1.0,
-  "extra": 0.998169,
+  "extra": 1.0,
   "carry": 1.0
  },
  "net_cap": {
-  "crypto": 0.861,
-  "xyz": 0.419
+  "crypto": 0.521,
+  "xyz": 0.507
  },
  "funding_stopped": [],
- "funding_paid": -17.12,
+ "funding_paid": -19.27,
  "notes": [
-  "concentrated at $1,000: carry keeps 38 of 69 legs",
-  "cut to fit the margin: extra at 100%",
-  "net direction capped: crypto at 86%, xyz at 42%"
+  "concentrated at $1,000: sleeves keep trend 9/48, ml 23/32, macro 12/13, bayes_band 3/20",
+  "concentrated at $1,000: carry keeps 38 of 66 legs",
+  "net direction capped: crypto at 52%, xyz at 51%"
  ],
- "last_traded": "2026-11-18T01:28:55.652360",
+ "last_traded": "2026-11-19T01:23:25.086388",
  "extra_applied": {
-  "BNB": 0.01162,
-  "BTC": -0.07526,
-  "DOGE": -0.02035,
-  "ETH": -0.03068,
-  "HYPE": -0.0051,
-  "PAXG": -0.05058,
-  "SOL": 0.01177,
-  "TRX": 0.01274,
-  "WLFI": 0.01329,
+  "BNB": -0.00914,
+  "BTC": -0.10109,
+  "DOGE": -0.02042,
+  "ETH": -0.03183,
+  "HYPE": -0.00501,
+  "PAXG": -0.04818,
+  "SOL": 0.01157,
+  "TRX": -0.01535,
+  "WLFI": 0.0113,
   "ADA": 0.02609,
   "AERO": -0.02491,
   "ARB": 0.02069,
@@ -58,21 +58,25 @@
   "XPL": -0.02154,
   "XRP": 0.02965,
   "kPEPE": -0.0202,
-  "xyz:SP500": 0.05756,
-  "xyz:XYZ100": 0.04542,
-  "xyz:EWJ": 0.06575,
-  "xyz:SILVER": 0.04822,
-  "xyz:COPPER": 0.05942,
-  "xyz:CL": 0.05372,
-  "xyz:NATGAS": -0.02873,
-  "xyz:EUR": -0.12766,
-  "xyz:JPY": 0.06492
+  "xyz:SP500": 0.0582,
+  "xyz:XYZ100": 0.04605,
+  "xyz:EWJ": 0.06741,
+  "xyz:TLT": -0.04555,
+  "xyz:SILVER": 0.04909,
+  "xyz:COPPER": 0.06023,
+  "xyz:CL": 0.05496,
+  "xyz:NATGAS": -0.02956,
+  "xyz:EUR": -0.13047,
+  "xyz:JPY": 0.06701
  },
+ "exits_due": {},
+ "margin_trigger": 0.9,
+ "margin_use_coinlev": 0.807,
  "concentrated": {
   "equity": 1000.0,
   "carry_legs": [
    38,
-   69
+   66
   ]
  }
 }

@@ -1,10 +1,27 @@
 {
-  "last_attempt": "2026-11-18T02:07:04+00:00",
-  "last_ok": "2026-11-18T02:07:04+00:00",
+  "last_attempt": "2026-11-19T02:07:23+00:00",
+  "last_ok": "2026-11-19T02:07:23+00:00",
   "consecutive_errors": 0,
   "reason": "ok",
   "failed_orders": 0,
-  "equity": 102341.98,
-  "last_error": "2026-11-17T23:18:18+00:00",
-  "error": "URLError(gaierror(11001, 'getaddrinfo failed'))"
+  "equity": 102611.62,
+  "last_error": "2026-11-19T00:18:38+00:00",
+  "error": "URLError(gaierror(11001, 'getaddrinfo failed'))",
+  "failed_steps": {
+    "ledger": {
+      "at": "2026-11-19T01:26:26+00:00",
+      "type": "RuntimeError",
+      "count": 2
+    },
+    "hl_outcomes": {
+      "at": "2026-11-19T01:27:00+00:00",
+      "type": "URLError",
+      "count": 2
+    },
+    "hl_xyz": {
+      "at": "2026-11-19T01:27:04+00:00",
+      "type": "ConnectionError",
+      "count": 1
+    }
+  }
 }

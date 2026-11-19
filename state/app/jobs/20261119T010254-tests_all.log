@@ -1,0 +1,97 @@
+........................................................................ [  2%]
+ss.....s................................................................ [  5%]
+........................................................................ [  7%]
+........................................................................ [ 10%]
+..................s......................F.............................. [ 13%]
+........................................................................ [ 15%]
+........................................................................ [ 18%]
+........................................................................ [ 21%]
+........................................................................ [ 23%]
+........................................................................ [ 26%]
+........................................................................ [ 29%]
+........................................................................ [ 31%]
+........................................................................ [ 34%]
+........................................................................ [ 37%]
+........................................................................ [ 39%]
+........................................................................ [ 42%]
+........................................................................ [ 45%]
+........................................................................ [ 47%]
+........................................................................ [ 50%]
+........................................................................ [ 53%]
+........................................................................ [ 55%]
+........................................................................ [ 58%]
+........................................................................ [ 61%]
+........................................................................ [ 63%]
+........................................................................ [ 66%]
+........................................................................ [ 69%]
+........................................................................ [ 71%]
+.............................................F.......................... [ 74%]
+........................................................................ [ 77%]
+........................................................................ [ 79%]
+........................................................................ [ 82%]
+........................................................................ [ 85%]
+........................................................................ [ 87%]
+........................................................................ [ 90%]
+........................................................................ [ 93%]
+........................................................................ [ 95%]
+........................................................................ [ 98%]
+.........................................                                [100%]
+================================== FAILURES ===================================
+___ test_only_lock_contention_is_waited_out_and_a_broken_lock_is_remembered ___
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x00000151CFABAAC0>
+
+    def test_only_lock_contention_is_waited_out_and_a_broken_lock_is_remembered(monkeypatch):
+        import errno
+>       import fcntl
+E       ModuleNotFoundError: No module named 'fcntl'
+
+tests\test_data_laneF.py:573: ModuleNotFoundError
+__________ test_the_basket_and_lab_marks_add_exactly_the_open_trades __________
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1371/test_the_basket_and_lab_marks_0')
+
+    def test_the_basket_and_lab_marks_add_exactly_the_open_trades(tmp_path):
+        hrs = {c: hourly(24 * 170, seed=i + 5) for i, c in enumerate(COINS)}
+        start, now = pd.Timestamp("2026-10-01"), pd.Timestamp("2026-11-17 03:00")
+        cut = {c: h[h.index + es.HOUR <= now] for c, h in hrs.items()}
+        es.score_breadth(cut, now, start, marks=tmp_path)
+        real = {c: g.simulate_superatr(h, prm=g.SUPERATR_STOP) for c, h in cut.items()}
+        want = sum(g.daily(t, 9.0, start, now) for t in real.values()) / len(cut)
+        j, m = read_mark(tmp_path, "superatr_breadth")
+        assert j["open"] == sum(int(((t["time"] >= start) & t["open"]).sum()) for t in real.values()) > 0
+>       np.testing.assert_allclose(m.to_numpy(), want.to_numpy(), atol=1e-7)
+E       AssertionError: 
+E       Not equal to tolerance rtol=1e-07, atol=1e-07
+E       
+E       Mismatched elements: 37 / 48 (77.1%)
+E       Max absolute difference among violations: 0.00034664
+E       Max relative difference among violations: 0.11627952
+E        ACTUAL: array([-0.007876, -0.032998,  0.019705, -0.004424, -0.023448, -0.013461,
+E              -0.017401,  0.      , -0.007539, -0.015292,  0.      ,  0.05145 ,
+E               0.014764,  0.      ,  0.      , -0.006995,  0.      , -0.015744,...
+E        DESIRED: array([-0.007852, -0.033028,  0.019674, -0.004487, -0.023402, -0.013388,
+E              -0.017213,  0.      , -0.007539, -0.01527 ,  0.      ,  0.051159,
+E               0.01449 ,  0.      ,  0.      , -0.006992,  0.      , -0.015738,...
+
+tests\test_provisional_mark.py:97: AssertionError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_data_laneF.py::test_only_lock_contention_is_waited_out_and_a_broken_lock_is_remembered
+FAILED tests/test_provisional_mark.py::test_the_basket_and_lab_marks_add_exactly_the_open_trades
+2 failed, 2699 passed, 4 skipped, 112 warnings in 764.67s (0:12:44)

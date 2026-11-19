@@ -3158,3 +3158,135 @@ APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
 APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
 APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
 APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center is already running on port 8765
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 58582)
+Traceback (most recent call last):
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 280, in do_GET
+    return self._json(200, fn(q))
+           ~~~~~~~~~~^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 173, in _json
+    self._send(code, json.dumps(_clean(obj), default=_json_default).encode("utf-8"), "application/json; charset=utf-8")
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 170, in _send
+    self.wfile.write(body)
+    ~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 845, in write
+    self._sock.sendall(b)
+    ~~~~~~~~~~~~~~~~~~^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 436, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 424, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 285, in do_GET
+    return self._json(500, {"error": f"{type(e).__name__}: {e}", "trace": D.redact(tb)})
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 173, in _json
+    self._send(code, json.dumps(_clean(obj), default=_json_default).encode("utf-8"), "application/json; charset=utf-8")
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 168, in _send
+    self.end_headers()
+    ~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 538, in end_headers
+    self.flush_headers()
+    ~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 542, in flush_headers
+    self.wfile.write(b"".join(self._headers_buffer))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 845, in write
+    self._sock.sendall(b)
+    ~~~~~~~~~~~~~~~~~~^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+----------------------------------------
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 52790)
+Traceback (most recent call last):
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 280, in do_GET
+    return self._json(200, fn(q))
+           ~~~~~~~~~~^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 173, in _json
+    self._send(code, json.dumps(_clean(obj), default=_json_default).encode("utf-8"), "application/json; charset=utf-8")
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 170, in _send
+    self.wfile.write(body)
+    ~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 845, in write
+    self._sock.sendall(b)
+    ~~~~~~~~~~~~~~~~~~^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 436, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 424, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 285, in do_GET
+    return self._json(500, {"error": f"{type(e).__name__}: {e}", "trace": D.redact(tb)})
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 173, in _json
+    self._send(code, json.dumps(_clean(obj), default=_json_default).encode("utf-8"), "application/json; charset=utf-8")
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\User\apex-trading-system\apex\app\server.py", line 168, in _send
+    self.end_headers()
+    ~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 538, in end_headers
+    self.flush_headers()
+    ~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\http\server.py", line 542, in flush_headers
+    self.wfile.write(b"".join(self._headers_buffer))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\socketserver.py", line 845, in write
+    self._sock.sendall(b)
+    ~~~~~~~~~~~~~~~~~~^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+----------------------------------------
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+2026-11-18T05:22:12Z GET /api/overview: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+2026-11-18T06:03:55Z GET /api/overview: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+2026-11-18T08:50:58Z GET /api/overview: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center is already running on port 8765
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+2026-11-18T11:39:48Z GET /api/overview: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
+2026-11-18T13:08:49Z GET /api/desk: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)
