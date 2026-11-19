@@ -23,6 +23,11 @@ RESEARCH = {
     "move_fade": (["-m", "apex.move_fade", "run"], ["--open-holdout"]),             # HL_EDGE 99, cluster 267
     "lvn_reject": (["-m", "apex.lvn_reject", "run"], ["--open-holdout"]),           # cluster 268 (no reading name)
     "hl_inflow": (["-m", "apex.hl_inflow", "run"], ["--open-holdout"]),             # cluster 269
+    "venues_bybit": (["-m", "apex.venues", "bybit"], None),                         # data for HL_EDGE 100
+    "venues_okx": (["-m", "apex.venues", "okx"], None),
+    "venues_mt5": (["-m", "apex.venues", "mt5"], None),                             # the PC's MetaTrader 5 terminal, read only
+    "cross_venue": (["-m", "apex.cross_venue", "run"], ["--open-holdout"]),         # HL_EDGE 100, cluster 270
+    "per_market": (["-m", "apex.per_market", "run"], None),                         # HL_EDGE 100, cluster 271
 }
 TIMEOUT_S = 3 * 3600
 
