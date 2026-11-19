@@ -498,7 +498,8 @@ def runner_summary(name: str) -> dict:
         gap = jload(d / "gap.json")
         t0, e0 = parse_ts(gap.get("from")), fnum(gap.get("testnet_equity_from"))
         desk = jload(STATE / "app" / "desk.json")                       # the owner's reset (Desk, Reset control) wins: since it is the count
-        if parse_ts(desk.get("testnet_since")) and fnum(desk.get("testnet_baseline_equity")):
+        followed = (text(TESTNET / "runner.txt") or "").strip()
+        if followed == name.split("/")[0] and parse_ts(desk.get("testnet_since")) and fnum(desk.get("testnet_baseline_equity")):   # only the copy now running
             t0, e0 = parse_ts(desk.get("testnet_since")), fnum(desk.get("testnet_baseline_equity"))
             gap = {"from": desk.get("testnet_since")}
         if t0 and e0:

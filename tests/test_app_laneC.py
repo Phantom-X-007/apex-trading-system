@@ -860,5 +860,9 @@ def test_the_testnet_runner_counts_from_the_owners_reset_not_the_first_deposit(t
     (tmp_path / "state" / "app" / "desk.json").write_text(json.dumps({"testnet_since": "2026-11-18T02:11:30Z", "testnet_baseline_equity": 200120.24}))
     monkeypatch.setattr(D, "STATE", tmp_path / "state")
     monkeypatch.setattr(D, "runner_dir", lambda name: d)
+    (tmp_path / "testnet").mkdir()
+    (tmp_path / "testnet" / "runner.txt").write_text("stack_combo")
+    monkeypatch.setattr(D, "TESTNET", tmp_path / "testnet")
+    assert D.runner_summary("stack/testnet")["start_equity"] == 1014.4          # an old copy keeps its own start
     r = D.runner_summary("stack_combo/testnet")
     assert r["start_equity"] == 200120.24 and abs(r["return"] - (198445.0 / 200120.24 - 1)) < 1e-12
