@@ -375,17 +375,18 @@ def test_an_outage_that_is_over_is_a_status_line_and_one_still_on_is_one_problem
         "stack_max testnet copy: TESTNET NOT STARTED, paper only: RuntimeError: refusing to start: could not read the account's margin mode (ConnectionError)",
         "stack_max testnet copy's shadow-only pass error: ConnectionError: HTTPSConnectionPool(host='api.hyperliquid.xyz', port=443): Max retries exceeded",
         "disk is low: 12 GB free, and the recorder stops at 20"]
-    lines, left = hs.fold_internet(bad, health, tape_min=0.4)                  # the recorder is writing: the PC is back online
+    nolog = tmp_path / "no_watch.log"                                           # without the five-minute watch: the recorder decides
+    lines, left = hs.fold_internet(bad, health, tape_min=0.4, watch_log=nolog)  # the recorder is writing: the PC is back online
     assert left == ["disk is low: 12 GB free, and the recorder stops at 20"]
-    assert len(lines) == 1 and lines[0].startswith("Internet: the PC lost its connection") and "4 checks" in lines[0]
-    lines, left = hs.fold_internet(bad, health, tape_min=45.0)                 # the recorder is silent too: still offline
-    assert lines == [] and len(left) == 2 and left[1].startswith("no internet: 4 checks") and "recorder is not writing" in left[1]
+    assert len(lines) == 1 and lines[0].startswith("Internet: the PC lost its connection") and "2 hourly steps" in lines[0]
+    lines, left = hs.fold_internet(bad, health, tape_min=45.0, watch_log=nolog)  # the recorder is silent too: still offline
+    assert lines == [] and len(left) == 2 and left[1].startswith("no internet: 2 hourly steps") and "recorder is not writing" in left[1]
     steps = json.loads(health.read_text())
     steps["failed_steps"]["hl_limits"]["count"] = hs.NET_ALERT_PASSES                # online, but the same step keeps failing
     health.write_text(json.dumps(steps))
-    lines, left = hs.fold_internet(bad, health, tape_min=0.4)
+    lines, left = hs.fold_internet(bad, health, tape_min=0.4, watch_log=nolog)
     assert lines == [] and "3 hourly passes in a row" in left[-1]
-    assert hs.fold_internet(["disk is low"], health, 0.4) == ([], ["disk is low"])
+    assert hs.fold_internet(["disk is low"], health, 0.4, watch_log=nolog) == ([], ["disk is low"])
 
 
 def test_a_step_that_failed_for_the_internet_says_so_without_its_text():
@@ -400,3 +401,36 @@ def test_a_step_that_failed_for_the_internet_says_so_without_its_text():
     except RuntimeError as e:
         assert net_caused(e)                                                         # through the chain
     assert not net_caused(RuntimeError("Insufficient margin")) and not net_caused(KeyError("XLM"))
+
+
+def test_an_outage_is_judged_by_whether_the_five_minute_watch_reads_the_exchange(tmp_path):
+    """Owner, 2026-11-19 17:55: two items after the PC came back ("no internet ... 3 hourly passes in a row" and the paper runner's limits
+    unchecked for 4 h): the steps had failed at 09:07 to 09:26 while the watch also failed, and the watch read the exchange from 09:30.
+    That is an outage that ended: one status line. A step failing while the watch reads fine is something else, and alerts."""
+    import json
+    import pandas as pd
+    from apex import hl_status as hs
+    health, log = tmp_path / "health.json", tmp_path / "fast_watch.log"
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("min")
+    at = lambda m: (now - pd.Timedelta(minutes=m))
+    steps = {"hl_limits": {"at": at(40).isoformat() + "+00:00", "type": "RuntimeError", "count": 3, "net": True},
+             "stack_max": {"at": at(30).isoformat() + "+00:00", "type": "ConnectionError", "count": 3, "net": True}}
+    health.write_text(json.dumps({"failed_steps": steps}))
+    bad = ["no internet: 2 hourly steps could not reach the exchange (last at x UTC)",
+           "paper runner's limits have not been checked for 4 h, so a loss would go unseen", "disk is low: 12 GB free"]
+    log.write_text("\n".join(f"{at(m).isoformat()} {s} " for m, s in ((45, "error"), (40, "skipped:"), (35, "skipped:"), (25, "ok"), (20, "ok"))))
+    lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
+    assert left == ["disk is low: 12 GB free"] and lines[0].startswith("Internet: the PC lost its connection") and "2 times since" in lines[0]
+    log.write_text("\n".join(f"{at(m).isoformat()} {s} " for m, s in ((33, "ok"), (25, "ok"))))       # the watch read fine just before
+    lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
+    assert lines == [] and left[-1].startswith("exchange reads failing: 2 hourly steps") and "3 hourly passes" in left[-1]
+    log.write_text(f"{at(50).isoformat()} ok \n{at(29).isoformat()} error ")                         # no answer since: still down
+    lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
+    assert lines == [] and left[-1].startswith("no internet: 2 hourly steps") and "has not answered since" in left[-1]
+    steps["stack_max"]["at"] = at(3).isoformat() + "+00:00"                                          # minutes old: wait for the watch
+    health.write_text(json.dumps({"failed_steps": steps}))
+    lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
+    assert left == ["disk is low: 12 GB free"] and "Waiting for it" in lines[0]
+    health.write_text(json.dumps({"failed_steps": {"fund": {"at": at(30).isoformat() + "+00:00", "type": "KeyError", "count": 1}}}))
+    lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)                        # limits not failed by the internet
+    assert "paper runner's limits have not been checked for 4 h, so a loss would go unseen" in left

@@ -378,29 +378,74 @@ NET_ERRORS = {"ConnectionError", "URLError", "NameResolutionError", "Timeout", "
 
 NET_RX = re.compile(r"URLError|NameResolutionError|ConnectionError|getaddrinfo|Max retries exceeded|ConnectTimeout|ReadTimeout|"
                     r"RemoteDisconnected|Failed to resolve|^no internet:", re.I)
+NET_GRACE_MIN = 12                 # minutes after a failure before "not answered since" alerts (the watch's next reading)
+LIMITS_RX = re.compile(r"runner's limits have not been checked for")   # the hourly limits steps that the internet failed
 NET_KEEP = re.compile(r"has not completed an ok pass for")   # the testnet copy alive but failing for hours: its own 3-hour alert stands
 NET_ALERT_PASSES = 3               # a step that still cannot reach the exchange after this many hourly passes in a row is worth a look
 
 
-def fold_internet(bad: List[str], health: Path, tape_min: Optional[float]) -> Tuple[List[str], List[str]]:
-    """Every problem an internet drop caused (steps, scorers, the testnet copy, each naming a network error) becomes one line, and that
-    line is a problem only while the drop lasts. The market recorder streams from the exchange all the time, so a recent write means the
-    PC is back online and what missed a pass catches up at the next one (owner, 2026-11-19: "this should always be clean").
-    Returns (status lines, problems)."""
-    folds = lambda b: NET_RX.search(b) and not NET_KEEP.search(b)      # a line that already says it has lasted hours keeps its alert
+def _watch_oks(log: Path, keep: int = 400) -> List[pd.Timestamp]:
+    """When the five-minute watch last read the exchange without error: its log's "ok" lines (state/testnet/fast_watch.log, written
+    by keepalive's fast_watch loop; naive UTC times)."""
+    out = []
+    try:
+        lines = Path(log).read_text(encoding="utf-8", errors="replace").splitlines()[-keep:]
+    except OSError:
+        return out
+    for ln in lines:
+        parts = ln.split(" ", 2)
+        if len(parts) >= 2 and parts[1] == "ok":
+            try:
+                out.append(pd.Timestamp(parts[0]).tz_localize(None))
+            except (ValueError, TypeError):
+                continue
+    return out
+
+
+def fold_internet(bad: List[str], health: Path, tape_min: Optional[float], watch_log: Optional[Path] = None) -> Tuple[List[str], List[str]]:
+    """Every problem an internet drop caused (steps, scorers, the testnet copy, each naming a network error, and the paper runners'
+    limit checks when the limits steps are what failed) becomes one line, and that line is a problem only while the drop lasts
+    (owner, 2026-11-19: "this should always be clean").
+    Whether it lasts: the five-minute watch reads the exchange all the time. If it has answered since the steps last failed, and had not
+    answered in the 15 minutes before that failure, the internet was down when they failed and is back: a status line, however many
+    passes it took. If it was answering when they failed, something other than the internet is wrong: a problem from the third failing
+    pass in a row. Without the watch's log, the market recorder's last write stands in for it. Returns (status lines, problems)."""
+    failed = _json(Path(health)).get("failed_steps")
+    failed = failed if isinstance(failed, dict) else {}
+    nets = {k: f for k, f in failed.items() if isinstance(f, dict) and (str(f.get("type")) in NET_ERRORS or f.get("net"))}
+    limits_down = any(k.endswith("limits") for k in nets)
+    folds = lambda b: (NET_RX.search(b) or (limits_down and LIMITS_RX.search(b))) and not NET_KEEP.search(b)
     net = [b for b in bad if folds(b)]
     if not net:
         return [], bad
     rest = [b for b in bad if not folds(b)]
-    failed = _json(Path(health)).get("failed_steps")
-    failed = failed if isinstance(failed, dict) else {}
-    runs = max([int(f.get("count") or 1) for f in failed.values()
-                if isinstance(f, dict) and (str(f.get("type")) in NET_ERRORS or f.get("net"))] or [0])
+    runs = max([int(f.get("count") or 1) for f in nets.values()] or [0])
+    fails = [t for t in (pd.Timestamp(str(f.get("at"))) for f in nets.values() if f.get("at")) if not pd.isna(t)]
+    last_fail = max(fails).tz_convert(None) if fails and max(fails).tzinfo else (max(fails) if fails else None)
+    oks = _watch_oks(TESTNET_FLAGS / "fast_watch.log" if watch_log is None else watch_log)
+    n, unit = (len(nets), "hourly step") if nets else (len(net), "check")
+    what = f"{n} {unit}{'s' if n != 1 else ''} could not reach the exchange"
+    retry = "each one retries at its next hourly pass, nothing for you to do"
+    if oks and last_fail is not None:
+        back = [t for t in oks if t > last_fail]
+        up_then = any(last_fail - pd.Timedelta(minutes=15) <= t <= last_fail for t in oks)
+        if back and not up_then:
+            return [f"Internet: the PC lost its connection and {what}. It is back: the exchange answered at {back[0]:%H:%M} UTC and "
+                    f"{len(back)} times since; {retry}"], rest
+        if back and runs < NET_ALERT_PASSES:
+            return [f"Internet: {what} although the exchange was answering; {retry}"], rest
+        if back:
+            return [], rest + [f"exchange reads failing: {what} for {runs} hourly passes in a row while the exchange was answering, so "
+                               f"something besides the internet is wrong. Logs has the step"]
+        if (pd.Timestamp.now(tz="UTC").tz_localize(None) - last_fail) < pd.Timedelta(minutes=NET_GRACE_MIN):
+            # the watch waits while the hourly tick holds the lock, so a failure minutes old may simply not have been re-tried yet
+            return [f"Internet: {what} at {last_fail:%H:%M} UTC; the five-minute watch has not read the exchange since. Waiting for it"], rest
+        return [], rest + [f"no internet: {what} and the exchange has not answered since {last_fail:%H:%M} UTC. Check the PC's Wi-Fi "
+                           f"or router; everything retries by itself once it is back"]
     online = tape_min is not None and tape_min <= TAPE_STALE_MIN
-    what = f"{len(net)} check{'s' if len(net) != 1 else ''} could not reach the exchange"
     if online and runs < NET_ALERT_PASSES:
         return [f"Internet: the PC lost its connection for a while and {what}. It is back (the recorder wrote {tape_min:.0f} min ago); "
-                f"each one retries at its next hourly pass, nothing for you to do"], rest
+                f"{retry}"], rest
     why = (f"the same steps have failed {runs} hourly passes in a row" if online else
            "the market recorder is not writing either" if tape_min is not None else "the PC looks offline")
     return [], rest + [f"no internet: {what} and {why}. Check the PC's Wi-Fi or router; everything retries by itself once it is back"]
