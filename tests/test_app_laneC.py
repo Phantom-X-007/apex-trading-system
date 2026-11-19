@@ -846,3 +846,19 @@ def test_only_a_runner_with_the_margin_watch_names_its_trigger(tmp_path, monkeyp
         (tmp_path / name / "last_run.json").write_text(json.dumps(last))
     assert D.runner_summary("paper")["margin_trigger"] is None
     assert D.runner_summary("stack_combo")["margin_trigger"] == 0.9
+
+
+def test_the_testnet_runner_counts_from_the_owners_reset_not_the_first_deposit(tmp_path, monkeypatch):
+    """2026-11-19: Overview showed the testnet copy at +19,494 % since start (counted from $1,014 before the demo funds)."""
+    import json
+    from apex.app import data as D
+    d = tmp_path / "state" / "hl_core_exec" / "stack_combo" / "testnet"
+    d.mkdir(parents=True)
+    (d / "gap.json").write_text(json.dumps({"from": "2026-11-16 09:22:40", "testnet_equity_from": 1014.4}))
+    (d / "last_fast.json").write_text(json.dumps({"equity": 198445.0}))
+    (tmp_path / "state" / "app").mkdir(parents=True)
+    (tmp_path / "state" / "app" / "desk.json").write_text(json.dumps({"testnet_since": "2026-11-18T02:11:30Z", "testnet_baseline_equity": 200120.24}))
+    monkeypatch.setattr(D, "STATE", tmp_path / "state")
+    monkeypatch.setattr(D, "runner_dir", lambda name: d)
+    r = D.runner_summary("stack_combo/testnet")
+    assert r["start_equity"] == 200120.24 and abs(r["return"] - (198445.0 / 200120.24 - 1)) < 1e-12

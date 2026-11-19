@@ -415,7 +415,20 @@ function lineChart(el, series, opts = {}) {
   live.forEach((s) => {
     const d = s.points.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("");
     if (opts.area && live.length === 1) paths += `<path class="area" fill="${s.color}" d="${d}L${X(s.points[s.points.length - 1][0])},${H - padB}L${X(s.points[0][0])},${H - padB}Z"/>`;
-    paths += `<path class="ln" stroke="${s.color}" d="${d}"/>`;
+    // A stretch with no readings (the PC offline, an outage) is drawn faint and dashed, not as a solid straight line that looks like data
+    const steps = s.points.slice(1).map((p, i) => p[0] - s.points[i][0]).sort((a, b) => a - b);
+    const med = steps.length ? steps[steps.length >> 1] : 0, gapMs = Math.max(2 * 3600e3, 8 * med);
+    let solid = "", dashed = "";
+    s.points.forEach((p, i) => {
+      const pt = `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`;
+      if (i && p[0] - s.points[i - 1][0] > gapMs) {
+        const q = s.points[i - 1];
+        dashed += `M${X(q[0]).toFixed(1)},${Y(q[1]).toFixed(1)}L${pt}`;
+        solid += `M${pt}`;
+      } else solid += `${i ? "L" : "M"}${pt}`;
+    });
+    paths += `<path class="ln" stroke="${s.color}" d="${solid}"/>`;
+    if (dashed) paths += `<path class="ln" stroke="${s.color}" stroke-dasharray="3 4" opacity="0.45" d="${dashed}"/>`;
   });
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label || "chart")}">${g}${paths}<line class="cross" y1="${padT}" y2="${H - padB}" x1="0" x2="0" visibility="hidden"/><g class="dots"></g><rect x="${padL}" y="0" width="${W - padL - padR}" height="${H}" fill="transparent"/></svg><div class="tip" hidden></div>`;
   const svg = $("svg", el), tip = $(".tip", el), cross = $(".cross", el), dots = $(".dots", el);

@@ -497,6 +497,10 @@ def runner_summary(name: str) -> dict:
         # The account was funded after its first passes; the gap measurement names the comparable start. Before it, deposits are not returns.
         gap = jload(d / "gap.json")
         t0, e0 = parse_ts(gap.get("from")), fnum(gap.get("testnet_equity_from"))
+        desk = jload(STATE / "app" / "desk.json")                       # the owner's reset (Desk, Reset control) wins: since it is the count
+        if parse_ts(desk.get("testnet_since")) and fnum(desk.get("testnet_baseline_equity")):
+            t0, e0 = parse_ts(desk.get("testnet_since")), fnum(desk.get("testnet_baseline_equity"))
+            gap = {"from": desk.get("testnet_since")}
         if t0 and e0:
             curve = [p for p in curve if p[0] >= t0 * 1000] or curve
             start_eq, baseline = e0, gap.get("from")
