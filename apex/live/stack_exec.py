@@ -9,9 +9,11 @@ python -m apex.live.stack_exec
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import os
+import socket
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -81,48 +83,182 @@ FUNDING_STOP_PREFIX = "funding stop"
 MARGIN_PREFIX = "margin use"
 EMERGENCY_PREFIX = "funding emergency on"
 # One writer of the stack runners' state at a time: the hourly pass (hourly(), stack_testnet.one_pass) and the fast watch share this file.
+# The lock is the OS's on LOCK.os.lock (state_lock): released with the holder's process, in whichever container (deploy/compose.yml's tick, watch
+# and app share state/ but not PIDs). LOCK names its holder ("<pid> <time taken> <host id>") and its modification time is refreshed
+# (refresh_lock) at each phase and each order or batch, for diagnosis and for a token left by the code before the OS lock, which is judged
+# as that code judged it. The file's age alone used to decide, so a live pass past 30 minutes lost the lock (review, 2026-11-18).
 LOCK = Path("state/hl_core_exec/.lock")
-LOCK_STALE_S = 30 * 60        # longer than any one runner's pass: a lock this old was left by a process that died, and is taken over
+LOCK_STALE_S = 30 * 60        # a token from before the OS lock whose heartbeat is this old: its holder hung, and the lock is taken over
 LOCK_WAIT_S = 10 * 60         # the hourly pass waits this long for a fast-watch pass to finish; the fast watch does not wait
+_HELD: Dict[str, str] = {}    # this process's locks: {path: token}, for refresh_lock
 
 
 class Locked(RuntimeError):
     """Another pass holds the runners' state."""
 
 
+def host_id() -> str:
+    """Where this process's PIDs mean something: the host name, and on Linux the PID namespace's inode (two containers on one host share
+    neither). No spaces, so it is the lock token's third field."""
+    out = socket.gethostname() or "host"
+    try:
+        out += f":{os.stat('/proc/self/ns/pid').st_ino}"
+    except OSError:                                         # not Linux, or /proc unreadable: the host name alone
+        pass
+    return out.replace(" ", "_")
+
+
+def pid_alive(pid: int, since: Optional[float] = None) -> bool:
+    """Whether process pid is running. since: when it took the lock; a process started after that is another one under a reused PID.
+    psutil where installed (the ops extra); otherwise OpenProcess on Windows (os.kill would end the process there) and signal 0 on POSIX.
+    Anything that cannot be told counts as alive, so the heartbeat's age decides."""
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            p = psutil.Process(pid)
+            if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
+                return False
+            return since is None or p.create_time() <= since + 1.0
+        except psutil.NoSuchProcess:
+            return False
+        except Exception:                                   # AccessDenied and the rest: it exists, or cannot be told
+            return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes, k32.OpenProcess.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes, k32.GetExitCodeProcess.restype = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)), wintypes.BOOL
+            k32.CloseHandle.argtypes, k32.CloseHandle.restype = (wintypes.HANDLE,), wintypes.BOOL
+            h = k32.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5           # ERROR_ACCESS_DENIED: it exists; anything else (87): no such process
+            try:
+                code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259                      # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:                                         # PermissionError: another user's live process
+        return True
+    return True
+
+
+def _lock_free(p: Path, held_by: str) -> bool:
+    """Asked only by the holder of the OS lock (state_lock): may the token file it finds be replaced? A token naming a host ("<pid> <time>
+    <host>") was written by an OS-lock holder, and that lock is free now, so its holder is gone. A token without one (the code before the
+    OS lock, which took the file alone) keeps that rule: free once its holder's process is gone or its heartbeat is LOCK_STALE_S old."""
+    parts = held_by.split()
+    if len(parts) != 2:
+        return True
+    try:
+        if time.time() - p.stat().st_mtime > LOCK_STALE_S:
+            return True
+        return not pid_alive(int(parts[0]), float(parts[1]))
+    except (ValueError, OSError):                           # unreadable: the OS lock is the answer
+        return True
+
+
+def _os_lock(fd: int) -> bool:
+    """Takes the OS's exclusive lock on the open lock file without waiting. Released by _os_unlock, or by the OS when the process dies."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:                                         # held by another process (or another open of it in this one)
+        return False
+
+
+def _os_unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _read(p: Path) -> Optional[str]:
+    try:
+        return p.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def refresh_lock() -> None:
+    """The heartbeat: touches every state lock this process holds, so a long pass is not taken for a dead one. Never raises."""
+    for path, token in list(_HELD.items()):
+        try:
+            p = Path(path)
+            if p.read_text(encoding="utf-8") == token:
+                os.utime(p, None)
+        except OSError:
+            pass
+
+
 @contextmanager
 def state_lock(wait_s: Optional[float] = None, path: Optional[Path] = None, pause: Callable = time.sleep):
-    """Holds LOCK for the block, waiting up to wait_s (LOCK_WAIT_S) for it. Not re-entrant: a holder must call run(), not hourly()."""
+    """Holds LOCK for the block, waiting up to wait_s (LOCK_WAIT_S) for it. Not re-entrant: a holder must call run(), not hourly().
+    The lock itself is the OS's (flock on POSIX, msvcrt.locking on Windows) on <LOCK>.os.lock (a .lock name, so backups and checks that skip *.lock skip it), a file that is never removed: the OS lets it go
+    when the holder's process dies, in any container sharing the folder, so no PID has to be judged and no file raced over. LOCK, the token
+    file ("<pid> <time> <host>"), is still written while held and removed after, for the keepalive's restart check and for diagnosis."""
     p = Path(path or LOCK)
     wait_s = LOCK_WAIT_S if wait_s is None else wait_s
     p.parent.mkdir(parents=True, exist_ok=True)
-    token = f"{os.getpid()} {time.time():.6f}"
+    token = f"{os.getpid()} {time.time():.6f} {host_id()}"
     end = time.time() + wait_s
-    while True:
-        try:
-            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, token.encode())
-            os.close(fd)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - p.stat().st_mtime > LOCK_STALE_S:
-                    p.unlink()
-                    continue
-                held_by = p.read_text(encoding="utf-8")
-            except OSError:                                 # released, or taken over, between the two looks
-                continue
+    fd = os.open(p.with_name(p.name + ".os.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+    try:
+        while True:
+            held_by = None
+            if _os_lock(fd):
+                held_by = _read(p)
+                if held_by is None or _lock_free(p, held_by):
+                    try:
+                        p.write_text(token, encoding="utf-8")
+                        break
+                    except OSError as e:                    # Windows: a reader has it open this moment; tried again after the pause
+                        held_by = f"(token file not writable: {type(e).__name__})"
+                _os_unlock(fd)                              # a holder from before the OS lock is still alive: wait for it
+            held_by = held_by or _read(p) or "another process"
             if time.time() >= end:
                 raise Locked(f"{p} is held by {held_by}")
             pause(1.0)
-    try:
-        yield
-    finally:
+        _HELD[str(p)] = token
         try:
-            if p.read_text(encoding="utf-8") == token:
-                p.unlink()
-        except OSError:
-            pass
+            yield
+        finally:
+            _HELD.pop(str(p), None)
+            try:
+                if p.read_text(encoding="utf-8") == token:
+                    p.unlink()
+            except OSError:
+                pass
+            _os_unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def all_mids(post: Callable = requests.post) -> Dict[str, float]:
@@ -137,41 +273,245 @@ def all_mids(post: Callable = requests.post) -> Dict[str, float]:
     return out
 
 
+def _rate(c: dict) -> Optional[float]:
+    """A market's funding from its asset context, or None when the venue gave none: unknown, never 0."""
+    try:
+        v = c.get("funding")
+        return float(v) if v is not None and v != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
 def hourly_rates(post: Callable = requests.post) -> Dict[str, float]:
-    """Each market's current funding rate per hour."""
+    """Each market's current funding rate per hour. A market the venue gave no rate for is left out, so the funding stop and the
+    emergency check see it as unknown (they hold it) rather than as a rate of 0."""
     out: Dict[str, float] = {}
     for body in ({"type": "metaAndAssetCtxs"}, {"type": "metaAndAssetCtxs", "dex": "xyz"}):
         r = post(hx.HL_MAINNET_INFO, json=body, timeout=15)
         r.raise_for_status()
         meta, ctx = r.json()
-        out.update({u["name"]: float(c.get("funding") or 0.0) for u, c in zip(meta["universe"], ctx)})
+        out.update({u["name"]: v for u, c in zip(meta["universe"], ctx) if (v := _rate(c)) is not None})
     return out
 
 
-class FundedPaperVenue(PaperVenue):
-    """PaperVenue with funding, which the older runner leaves out. A long pays a positive rate and a short collects it."""
+_LIVE_RATES = hourly_rates          # the live read, before any test replaces the name: a venue given it charges settled funding
+H_MS = 3_600_000
+FUNDING_PAGE = 500                  # fundingHistory answers at most this many rows a request
+SETTLE_TIMEOUT_S = 5.0              # one fundingHistory read
+SETTLE_BUDGET_S = 20.0              # a pass's funding reads stop here; the coins left stay owed to the next pass
+_DOWN = "__down__"
+_SETTLED: Dict[str, dict] = {}      # coin -> {"from", "hour", "rows"} or {"failed": hour}; _DOWN -> {"failed": hour}: one read a coin an hour
 
-    def __init__(self, state_dir: Path, mids_fn: Callable, rates_fn: Callable, now: pd.Timestamp, equity: float = PAPER_EQUITY):
-        super().__init__(state_dir, mids_fn, equity=equity)
+
+class SettledUnavailable(requests.RequestException):
+    """No settled funding read this hour: an earlier read in it failed, for this coin or for the venue."""
+
+
+def settled_funding(coin: str, start_ms: int, end_ms: int, post: Callable = requests.post,
+                    timeout: float = SETTLE_TIMEOUT_S) -> Optional[List[Tuple[int, float]]]:
+    """Mainnet's settled hourly rates for coin with start_ms < time <= end_ms, as (time ms, rate). None when the shared request budget is
+    short (the read yields). A failed read raises, and is remembered for the rest of the clock hour: a dropped connection, a timeout, a 429
+    or a 5xx for the venue (every coin waits for the next hour), any other fault for that coin. One read a coin an hour serves every book."""
+    from .. import ratelimit
+    hour = end_ms // H_MS
+    for key in (_DOWN, coin):
+        if (_SETTLED.get(key) or {}).get("failed") == hour:
+            raise SettledUnavailable(f"{'the venue' if key == _DOWN else coin}: an earlier read failed this hour")
+    cached = _SETTLED.get(coin)
+    if not (cached and "rows" in cached and cached["from"] <= start_ms and cached["hour"] == hour):
+        rows: List[Tuple[int, float]] = []
+        t = start_ms + 1
+        try:
+            while t <= end_ms:
+                body = {"type": "fundingHistory", "coin": coin, "startTime": t, "endTime": end_ms}
+                if not ratelimit.acquire(ratelimit.info_weight(body), "research", block=False):
+                    return None
+                r = post(hx.HL_MAINNET_INFO, json=body, timeout=timeout)
+                r.raise_for_status()
+                page = r.json()
+                ratelimit.charge_items(body, page)
+                rows += [(int(x["time"]), float(x["fundingRate"])) for x in page]
+                if len(page) < FUNDING_PAGE or int(page[-1]["time"]) + 1 <= t:
+                    break
+                t = int(page[-1]["time"]) + 1
+        except (requests.ConnectionError, requests.Timeout):
+            _SETTLED[_DOWN] = {"failed": hour}
+            raise
+        except requests.HTTPError as e:
+            code = getattr(e.response, "status_code", None)
+            _SETTLED[_DOWN if code is None or code == 429 or code >= 500 else coin] = {"failed": hour}
+            raise
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            _SETTLED[coin] = {"failed": hour}
+            raise
+        cached = _SETTLED[coin] = {"from": start_ms, "hour": hour, "rows": rows}
+    return [(t, f) for t, f in cached["rows"] if start_ms < t <= end_ms]
+
+
+def _ms(iso: str) -> int:
+    return int(pd.Timestamp(iso).timestamp() * 1000)
+
+
+def settle_after(venue, now: pd.Timestamp, rec: dict) -> dict:
+    """A scheduled pass's settled funding charge, once its limit check and cycle are done: the paper venue's, or a testnet copy's shadow's.
+    Owed coins are named in rec's notes."""
+    settle = getattr(venue, "charge_settled", None) or getattr(getattr(venue, "shadow", None), "charge_settled", None)
+    note = settle(now) if settle is not None else None
+    if note:
+        rec.setdefault("notes", []).append(note)
+    return rec
+
+
+class FundedPaperVenue(PaperVenue):
+    """PaperVenue with funding, which the older runner leaves out. A long pays a positive rate and a short collects it.
+
+    Given the live rates read (hourly_rates, as every runner is), funding is charged from each coin's settled rates (fundingHistory), as
+    FundVenue.settle_funding does, by charge_settled(), which run() calls once a scheduled pass has traded. account() reads nothing: it is
+    called before the limit check, and a limit pass must never wait on funding reads. It records the size held (state funding_book), so
+    each settlement is charged at the size held when it settled, a coin closed while its hours were owed included.
+    history_fn(coin, start_ms, end_ms) -> [(time ms, rate)] or None (not now) replaces the read.
+    Given any other rates_fn (a test, a what-if), that rate stands for every hour since the last charge, capped at MAX_ACCRUE_H, charged in
+    account() as before. Either way a coin with no rate, no mark or no answer is not charged 0: its hours stay owed (state funding_owed)."""
+
+    def __init__(self, state_dir: Path, mids_fn: Callable, rates_fn: Callable, now: pd.Timestamp, equity: float = PAPER_EQUITY,
+                 history_fn: Optional[Callable] = None, cost_fn: Optional[Callable[[str], float]] = None):
+        super().__init__(state_dir, mids_fn, equity=equity, cost_fn=cost_fn)
         self.rates_fn, self.now = rates_fn, now
+        self.history_fn = history_fn if history_fn is not None else (settled_funding if rates_fn is _LIVE_RATES else None)
+
+    # ---------------------------------------------------------------------------------------- settled funding (the live venue)
+    def _snapshot(self) -> None:
+        """The size and mark of every coin held now, or held since its last charged settlement. A later look in the same pass replaces it."""
+        at = self.now.isoformat()
+        first = "funding_book" not in self.s
+        book = self.s.setdefault("funding_book", {})
+        through = self.s.setdefault("funded_through", {})
+        for c in sorted(set(self.s["qty"]) | set(book)):
+            q = float(self.s["qty"].get(c) or 0.0)
+            seg = book.get(c) or []
+            if not seg and not q:
+                continue
+            px = self.s["px"].get(c) or (seg[-1][2] if seg else None)
+            if not seg and first and self.s.get("funded_at"):        # a book from before the size record: held as now since its last charge
+                seg = [[self.s["funded_at"], q, px]]
+                through.setdefault(c, self.s["funded_at"])
+                if self.s["funded_at"] != at:
+                    self.s.setdefault("funding_approx", []).append(c)
+            if seg and seg[-1][0] == at:
+                seg[-1] = [at, q, px]
+            elif not (seg and seg[-1][1] == q == 0.0):
+                seg.append([at, q, px])
+            book[c] = seg
+
+    def charge_settled(self, now: Optional[pd.Timestamp] = None, budget_s: float = SETTLE_BUDGET_S, clock: Callable = time.monotonic) -> Optional[str]:
+        """Charges each coin's settlements since the last one charged, at the size and mark held when each settled. Reads stop at the first
+        failure or yield, or past budget_s: the coins left stay owed, with no read. Returns a note when any are owed."""
+        if self.history_fn is None:
+            return None
+        if now is not None:
+            self.now = now
+        self._snapshot()
+        book, through = self.s["funding_book"], self.s["funded_through"]
+        now_ms, t0 = int(self.now.timestamp() * 1000), clock()
+        paid, owed, stop = 0.0, {}, None
+        for c in sorted(book):
+            seg = [(_ms(t), float(q), p) for t, q, p in book[c]]
+            if c not in through:
+                held = [t for t, q, _ in seg if q]
+                if not held:
+                    continue
+                through[c] = pd.Timestamp(held[0], unit="ms").isoformat()
+            start = _ms(through[c])
+            live = [s for s in seg if s[0] > start]
+            carry = [s for s in seg if s[0] <= start][-1:]
+            sizes = carry + live
+            if not any(q for _, q, _ in sizes) or now_ms // H_MS * H_MS <= start:     # nothing held, or no hour has settled since
+                continue
+            if any(q and not p for _, q, p in sizes):              # no mark to price it at: owed, and no read spent on it
+                owed[c] = through[c]
+                continue
+            if stop is None and clock() - t0 > budget_s:
+                stop = "time budget"
+            if stop is not None:
+                owed[c] = through[c]
+                continue
+            try:
+                rows = self.history_fn(c, start, now_ms)
+            except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+                rows, stop = None, f"{type(e).__name__}"
+            if rows is None:
+                stop = stop or "request budget"
+                owed[c] = through[c]
+                continue
+            for t, f in rows:
+                before = [s for s in sizes if s[0] < t]
+                _, q, p = before[-1] if before else sizes[0]
+                paid += q * float(p) * f
+            if rows:
+                through[c] = pd.Timestamp(max(t for t, _ in rows), unit="ms").isoformat()
+        for c in list(book):                                       # keep the sizes the next charge needs: from the last one charged on
+            if c not in through:
+                continue
+            x = _ms(through[c])
+            seg = book[c]
+            keep = [s for s in seg if _ms(s[0]) <= x][-1:] + [s for s in seg if _ms(s[0]) > x]
+            if c not in owed and not any(s[1] for s in keep) and not self.s["qty"].get(c):
+                book.pop(c)
+                through.pop(c)
+            else:
+                book[c] = keep
+        self.s["equity"] -= paid
+        self.s["funding_paid"] = float(self.s.get("funding_paid", 0.0)) + paid
+        self.s["funding_owed"] = owed
+        self._save()
+        return f"funding owed for {len(owed)} coin(s), charged next pass ({stop or 'no mark'})" if owed else None
+
+    # ---------------------------------------------------------------------------------------- a caller's own rates (rate x hours)
+    def _charge_funding(self, last: pd.Timestamp) -> None:
+        held = {c: q for c, q in self.s["qty"].items() if q}
+        through = {c: v for c, v in (self.s.get("funded_through") or {}).items() if c in held}
+        start = {c: pd.Timestamp(through.get(c, last)) for c in held}
+        px = None
+        paid, owed = 0.0, {}
+        try:
+            rates = self.rates_fn()
+        except (requests.RequestException, ValueError, KeyError):    # the hours stay owed, and the next look charges them
+            return
+        for c, q in held.items():
+            hours = min((self.now - start[c]) / pd.Timedelta(hours=1), MAX_ACCRUE_H)
+            if hours <= 0:
+                continue
+            m = self.s["px"].get(c)
+            if m is None:
+                px = self.mids() if px is None else px
+                m = px.get(c)
+            rate = rates.get(c)
+            if rate is None or not m:
+                owed[c] = start[c].isoformat()
+                continue
+            paid += q * m * float(rate) * hours
+            through[c] = self.now.isoformat()
+        through.update(owed)
+        self.s["equity"] -= paid
+        self.s["funding_paid"] = float(self.s.get("funding_paid", 0.0)) + paid
+        self.s["funded_through"] = through
+        self.s["funding_owed"] = owed
+        self.s["funded_at"] = self.now.isoformat()
 
     def account(self):
+        if self.history_fn is not None:
+            if self.s["qty"] or self.s.get("funding_book"):
+                self._snapshot()                                   # sizes only: no read before the limit check
+            self.s["funded_at"] = self.now.isoformat()
+            return super().account()
         last = self.s.get("funded_at")
         if not self.s["qty"]:
             self.s["funded_at"] = self.now.isoformat()
+            self.s.pop("funded_through", None)
+            self.s.pop("funding_owed", None)
         elif last:
-            hours = min((self.now - pd.Timestamp(last)) / pd.Timedelta(hours=1), MAX_ACCRUE_H)
-            if hours > 0:
-                try:
-                    rates = self.rates_fn()
-                except (requests.RequestException, ValueError, KeyError):    # the hours stay owed, and the next look charges them
-                    rates = None
-                if rates is not None:
-                    px = self.mids()
-                    paid = sum(q * self.s["px"].get(c, px.get(c, 0.0)) * rates.get(c, 0.0) * hours for c, q in self.s["qty"].items())
-                    self.s["equity"] -= paid
-                    self.s["funding_paid"] = float(self.s.get("funding_paid", 0.0)) + paid
-                    self.s["funded_at"] = self.now.isoformat()
+            if self.now > pd.Timestamp(last):                 # once a pass: owed hours wait for the next one, not the next look in this pass
+                self._charge_funding(pd.Timestamp(last))
         else:
             self.s["funded_at"] = self.now.isoformat()
         return super().account()
@@ -211,8 +551,9 @@ def fade_targets(state: Path, now: pd.Timestamp, mids: Dict[str, float], loader:
     targets = {c: round(w * k, 5) for c, w in raw.items()}
     if shape is not None:
         targets = {c: round(w, 5) for c, w in shape(targets).items()}
-    hx._save(p, {"sunday": str(s.date()), "targets": targets, "stress_scale": round(k, 4), "sized": False})
-    return targets, ""
+    bad = legs.attrs.get("bad_mids") or {}
+    hx._save(p, {"sunday": str(s.date()), "targets": targets, "stress_scale": round(k, 4), "sized": False, **({"bad_mids": bad} if bad else {})})
+    return targets, (f"weekend of {s.date()}: bad mids left out of the fade: " + ", ".join(f"{c} ({w})" for c, w in bad.items())) if bad else ""
 
 
 def fade_stress_scale(legs: Dict[str, float], move: float = FADE_STRESS_MOVE, loss: float = FADE_STRESS_LOSS) -> float:
@@ -435,12 +776,24 @@ def isolated_cash(targets: dict, modes: Optional[Dict[str, dict]] = None) -> flo
     return sum(abs(w) for c, w in targets["binance_sleeve_perps"].items() if isolated(c, modes)) / ISO_LEV
 
 
-def margin_use(targets: dict, modes: Optional[Dict[str, dict]] = None) -> float:
+def perp_lev(coin: str, modes: Optional[Dict[str, dict]] = None) -> float:
+    """PERP_LEV, or the market's own top leverage where the venue allows less (lane H M2). Used only by margin_use(coin_lev=True), a
+    figure shown beside the decision's (last_run margin_use_coinlev): fitting and the hourly watch on it wait for the owner's go."""
+    try:
+        top = float(((modes or {}).get(coin) or {}).get("lev") or 0.0)
+    except (TypeError, ValueError):
+        top = 0.0
+    return min(PERP_LEV, top) if top >= 1.0 else PERP_LEV
+
+
+def margin_use(targets: dict, modes: Optional[Dict[str, dict]] = None, coin_lev: bool = False) -> float:
     """Margin the book needs over what its HYPE could back, at assumed leverage. Above 1 it would not fit. Isolated legs cannot rest on the HYPE, so their cash
-    has to be borrowed against it, and they count in full at ISO_LEV. The venue's real answer needs an account."""
+    has to be borrowed against it, and they count in full at ISO_LEV. The venue's real answer needs an account.
+    coin_lev: each cross leg at perp_lev instead of PERP_LEV, for the diagnostic only (pending the owner's go; never the fit or the watch)."""
     perps = targets["binance_sleeve_perps"]
     hedge = float(targets["hype_sleeve"]["spot_HYPE"])
-    need = sum(abs(w) for c, w in perps.items() if not isolated(c, modes)) / PERP_LEV + isolated_cash(targets, modes) + hedge / HYPE_LEV
+    lev = (lambda c: perp_lev(c, modes)) if coin_lev else (lambda c: PERP_LEV)
+    need = sum(abs(w) / lev(c) for c, w in perps.items() if not isolated(c, modes)) + isolated_cash(targets, modes) + hedge / HYPE_LEV
     room = hedge * HYPE_LTV
     return need / room if room > 0 else (float("inf") if need > 0 else 0.0)
 
@@ -661,6 +1014,52 @@ def build(state: Path, now: pd.Timestamp) -> Tuple[FundedPaperVenue, hx.PaperSpo
     return FundedPaperVenue(state, all_mids, hourly_rates, now), hx.PaperSpot(state)
 
 
+def _rounded(x: float) -> Optional[float]:
+    return round(x, 3) if math.isfinite(x) else None
+
+
+def flatten_now(venue, spot, state: Path, now: pd.Timestamp, trigger: str, px: float, limits: RiskLimits, max_dd: float, max_day: float,
+                limits_only: bool = False) -> dict:
+    """The watch found a tripped limit or an operator FLATTEN while the book holds positions: the flatten cycle, with nothing else built
+    first. Getting out must not wait on a sleeve's file, the fade's prices or a funding read (review, 2026-11-18: an extras fault raised
+    out of run() and the 25 % drawdown flatten never ran). The last run's other records stand; nothing here counts as a trade."""
+    rec = hx.cycle(venue, spot, hx.flat_targets(now), state, now, tag="-limit" if limits_only else "", limits=limits, max_dd=max_dd, max_day=max_day,
+                   max_order_frac=MAX_ORDER_FRAC)
+    refresh_lock()
+    rec["trigger"] = trigger
+    st = hx._load(state / "risk.json")
+    if px and not rec.get("failed") and rec["status"] == "flattened":
+        st["hedge_ref"] = px
+    hx._save(state / "risk.json", st)
+    last = {k: v for k, v in hx._load(state / "last_run.json").items() if k not in ("unclosed", "flatten_left")}
+    hx._save(state / "last_run.json", {**last, "ran": now.isoformat(), "status": rec["status"], "trigger": trigger, "hedge_gap": rec.get("hedge_gap"),
+                                       "failed": rec.get("failed", 0), "notes": rec.get("notes", [])[-3:], "exits_due": {},      # flat: nothing is due
+                                       **({"unclosed": rec["unclosed"], "flatten_left": rec.get("flatten_left")} if rec.get("unclosed") else {})})
+    return rec
+
+
+def _carry_kw(fn: Callable, equity: Callable[[], float], state: Path) -> dict:
+    """The carry hook's current equity and book folder, for a hook that takes them (dynamic.carry_scale and combo_carry): the drawdown
+    throttle then compares this pass's equity with the peak in the same book's risk.json. The equity is read (equity()) only when the
+    hook's own book (its state default) is this pass's, and a failed read gives none: the throttle then reads the journal, as before,
+    and the carry multiplier is kept. Other hooks are called as before."""
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "equity" not in ps or "book" not in ps:
+        return {}
+    own = ps["state"].default if "state" in ps else inspect.Parameter.empty
+    same = own not in (inspect.Parameter.empty, None) and os.path.normcase(os.path.abspath(own)) == os.path.normcase(os.path.abspath(state))
+    eq = None
+    if same:
+        try:
+            eq = equity()
+        except Exception:                                   # requests and ccxt raise many types: no equity, the journal's is used
+            eq = None
+    return {"equity": eq, "book": state}
+
+
 def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force: bool = False, limits_only: bool = False, built=None, targets_path: Path = hx.TARGETS, loader: Callable = x.load,
         extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None,
         cut_order: Tuple[str, ...] = ("fade", "extra", "carry"), rates: Optional[Dict[str, float]] = None,
@@ -687,6 +1086,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     modes = margin_modes()
     held_use = held_margin_use(venue, spot, px, modes)
     hx._save(state / "last_watch.json", {"ran": now.isoformat(), "no_price": stuck, "margin_use": round(held_use, 3) if held_use != float("inf") else None})
+    refresh_lock()
+    if trigger and not trigger.startswith(hx.MOVE_PREFIX):  # a tripped limit (drawdown, day loss, the account's own) or an operator FLATTEN: flat
+        return flatten_now(venue, spot, state, now, trigger, px, limits, max_dd, max_day, limits_only)     # at once, building no targets
     margin_hit = not trigger and MARGIN_CAP < held_use < float("inf")
     if margin_hit:                                          # checked every hour, not only when HYPE has moved 25 %
         trigger = f"{MARGIN_PREFIX} {held_use:.2f} over the cap {MARGIN_CAP:.2f}"
@@ -701,7 +1103,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     carry_note, carry_floor = "", None
     if base is not None and carry_scale is not None:
         try:
-            k, carry_note = carry_scale(now)
+            k, carry_note = carry_scale(now, **_carry_kw(carry_scale, lambda: hx._equity(venue, spot, px) if px else None, state))
             k = float(k) if math.isfinite(float(k)) and float(k) >= 0 else 1.0
         except Exception as e:                              # no allocation this hour: the carry leg stays at 1.0, named
             k, carry_note = 1.0, f"carry scale unavailable ({type(e).__name__}), at 1.0"
@@ -720,10 +1122,18 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         n0 = sum(1 for c, w in base["binance_sleeve_perps"].items() if w and c != hx.HEDGE_COIN)
         base = concentrate_carry(base, conc_eq)
         conc_info = {"equity": round(conc_eq, 2), "carry_legs": [sum(1 for c, w in base["binance_sleeve_perps"].items() if w and c != hx.HEDGE_COIN), n0]}
+    # A step that builds the targets (the sleeves, the fade, the funding records) may fail on a file or a read. The pass then holds: nothing
+    # new is opened, the fault is journalled and alerted (status "error"), and only the reductions due that do not rest on the failed step
+    # go out. One such fault used to raise out of run() and stop that hour's work, the limits pass's included (review, 2026-11-18).
+    fault: List[str] = []
     if extras is None:
         want, extra_notes = {}, []
     else:
-        want, extra_notes = extras(now) if conc_eq is None else extras(now, equity=conc_eq)
+        try:
+            want, extra_notes = extras(now) if conc_eq is None else extras(now, equity=conc_eq)
+        except Exception as e:                              # the sleeves stay where they were last applied, so none reads as an exit
+            want, extra_notes = dict(hx._load(state / "last_run.json").get("extra_applied") or {}), []
+            fault.append(f"added sleeves: {type(e).__name__}: {str(e)[:160]}")
     fade: Dict[str, float] = {}
     builder = {c for c in venue.account()[1] if c.startswith("xyz:")}
     held = builder - set(want)                              # weekend legs: builder positions no added sleeve holds
@@ -734,7 +1144,11 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
             fr = venue.rates_fn()
         except (requests.RequestException, ValueError, KeyError) as e:      # the stop's record waits for the next read; nothing is released on no data
             extra_notes = extra_notes + [f"could not read funding for the funding stop: {type(e).__name__}"]
-    stopped, new_stops = funding_stop_update(state, now, pos_now, fr, skip=held)
+    try:
+        stopped, new_stops = funding_stop_update(state, now, pos_now, fr, skip=held)
+    except Exception as e:                                  # no stop is cut or released on an unread record; nothing opens either (held)
+        stopped, new_stops = {}, []
+        fault.append(f"funding stop: {type(e).__name__}: {str(e)[:160]}")
     still = sorted(c for c in stopped if c != hx.HEDGE_COIN and pos_now.get(c))      # stopped and not yet cut
     if base is not None and still and not trigger:          # never with no targets file, where a trigger would flatten the whole book
         trigger = "; ".join(stop_note(c, stopped[c]) for c in still)
@@ -744,13 +1158,25 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         want = drop_stopped(want, stopped)
         older = sorted(c for c in stopped if c not in new_stops)
         extra_notes = extra_notes + [stop_note(c, stopped[c]) for c in new_stops] + ([f"{FUNDING_STOP_PREFIX} holds out {','.join(older)}"] if older else [])
-    hot = emergency_legs(state, venue, held, rates) if limits_only and rates and base is not None else []
+    try:
+        hot = emergency_legs(state, venue, held, rates) if limits_only and rates and base is not None else []
+    except Exception as e:
+        hot = []
+        fault.append(f"funding emergency: {type(e).__name__}: {str(e)[:160]}")
     if hot and not trigger:
         trigger = f"{EMERGENCY_PREFIX} {','.join(hot)}"
-    fade_fixed = limits_only or fade_sized(state, now)
+    try:
+        fade_fixed = limits_only or fade_sized(state, now)
+    except Exception as e:                                  # its size record unreadable: nothing may resize the fade
+        fade_fixed = True
+        fault.append(f"weekend fade: {type(e).__name__}: {str(e)[:160]}")
     if base is not None and not limits_only:
         shape = None if conc_eq is None else (lambda legs: concentrate({"fade": legs}, conc_eq)["fade"])     # stack_max_1k: once, at the fade's entry
-        fade, why = fade_targets(state, now, getattr(venue, "signal_mids", venue.mids)(), loader, builder, shape=shape)     # a testnet venue's own prices are not the signal's
+        try:
+            fade, why = fade_targets(state, now, getattr(venue, "signal_mids", venue.mids)(), loader, builder, shape=shape)     # a testnet venue's own prices are not the signal's
+        except Exception as e:                              # every weekend leg held where it is: none reads as an exit
+            fade, why = {c: 0.0 for c in held}, ""
+            fault.append(f"weekend fade: {type(e).__name__}: {str(e)[:160]}")
         note = why or note
         if fade:
             try:
@@ -770,41 +1196,66 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     extra_due = (not limits_only and base is not None and extras is not None and sleeves_moved(applied, want, floor=floor))
     # A reduce-only order the testnet copy's book could not take (a whole close or a trim the targets want) is tried again the next
     # hour, whatever the schedule says (2026-11-18: MORPHO, AERO, XPL and WLFI closes waited on forced passes while paying testnet funding).
-    exit_due = (sorted(c for c in (last.get("exits_due") or []) if pos_now.get(c))
-                if venue_min and not limits_only and base is not None else [])
-    if not (force or trigger or fade_due or extra_due or exit_due or (not limits_only and hx.due(state, now))):
-        return {"status": "watched"}
+    due_n = exits_due_counts(last)
+    exit_due = sorted(c for c in due_n if pos_now.get(c)) if venue_min and not limits_only and base is not None else []
+    if exit_due and extra_due:                              # a sleeve's own exit that is due is the retry's, not a reason to trade the book
+        extra_due = sleeves_moved({**applied, **{c: want.get(c, 0.0) for c in exit_due}}, want, floor=floor)
+    scheduled = not limits_only and hx.due(state, now)
+    exit_only = bool(exit_due) and not (force or trigger or fade_due or extra_due or scheduled)     # review of 2026-11-18: reductions only
+    if not (force or trigger or fade_due or extra_due or exit_due or scheduled or fault):
+        return {"status": "watched"} if limits_only else settle_after(venue, now, {"status": "watched"})     # nothing to trade: still charged
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
-        fade = limit_fade(state, now, venue, max(hx._equity(venue, spot, px), 1e-9), want)
+        try:
+            fade = limit_fade(state, now, venue, max(hx._equity(venue, spot, px), 1e-9), want)
+        except Exception as e:
+            fade = {c: 0.0 for c in held}
+            fault.append(f"weekend fade: {type(e).__name__}: {str(e)[:160]}")
         fade.update({c: 0.0 for c in hot})
     fit = {"fade": 1.0, "extra": 1.0, "carry": 1.0}
     extra, net_k = dict(want), {}
-    if base is not None and net_cap:
-        extra, fade, net_k = net_caps(want, fade, fade_fixed, net_cap)
-    if base is None:
-        targets = hx.flat_targets(now)
-    elif limits_only:                                      # the last scheduled pass's cuts stand, so a limit pass moves nothing it was not asked about
-        prev = last.get("margin_fit") or {}
-        fit = {"fade": 1.0, "extra": float(prev.get("extra", 1.0)), "carry": float(prev.get("carry", 1.0))}
-        targets = stack_targets({**base, "binance_sleeve_perps": {c: w * fit["carry"] for c, w in base["binance_sleeve_perps"].items()}}, fade,
-                                {c: w * fit["extra"] for c, w in extra.items()})
-        if margin_hit or margin_use(targets, modes) > MARGIN_CAP + 1e-6:      # the cut is measured on the spot held now, not on the target's
-            h = spot.holding() * px / max(hx._equity(venue, spot, px), 1e-9) if px else None
-            targets, fit = fit_margin(base, fade, extra, modes, min(margin_target, MARGIN_CAP - MARGIN_REFIT_ROOM), start=fit, fixed=("fade",), hedge_held=h, order=cut_order, floors=carry_floor)
-    else:
-        targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order, floors=carry_floor)
-        if fade and not fade_fixed:                        # the entry size, held to the exit
-            fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
-    balance = getattr(venue, "balance_real", None)          # the geared testnet copy: its real legs long and short in equal size
-    if balance is not None and base is not None:
-        targets = balance(targets, modes)
+    try:
+        if base is not None and net_cap:
+            extra, fade, net_k = net_caps(want, fade, fade_fixed, net_cap)
+        if base is None:
+            targets = hx.flat_targets(now)
+        elif limits_only:                                  # the last scheduled pass's cuts stand, so a limit pass moves nothing it was not asked about
+            prev = last.get("margin_fit") or {}
+            fit = {"fade": 1.0, "extra": float(prev.get("extra", 1.0)), "carry": float(prev.get("carry", 1.0))}
+            targets = stack_targets({**base, "binance_sleeve_perps": {c: w * fit["carry"] for c, w in base["binance_sleeve_perps"].items()}}, fade,
+                                    {c: w * fit["extra"] for c, w in extra.items()})
+            if margin_hit or margin_use(targets, modes) > MARGIN_CAP + 1e-6:      # the cut is measured on the spot held now, not on the target's
+                h = spot.holding() * px / max(hx._equity(venue, spot, px), 1e-9) if px else None
+                targets, fit = fit_margin(base, fade, extra, modes, min(margin_target, MARGIN_CAP - MARGIN_REFIT_ROOM), start=fit, fixed=("fade",), hedge_held=h, order=cut_order, floors=carry_floor)
+        else:
+            targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order, floors=carry_floor)
+            if fade and not fade_fixed and not fault:      # the entry size, held to the exit
+                fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
+        balance = getattr(venue, "balance_real", None)      # the geared testnet copy: its real legs long and short in equal size
+        if balance is not None and base is not None:
+            targets = balance(targets, modes)
+        built_ok = True
+    except Exception as e:                                  # no targets at all: only legs whose target is 0 whatever they say can be cut
+        targets, built_ok = hx.flat_targets(now), False
+        fault.append(f"targets: {type(e).__name__}: {str(e)[:160]}")
     exits = sorted(held - set(fade)) if not limits_only else hot        # weekend legs due out: closed even if the carry targets are stale
     exits = sorted(set(exits) | set(still))                 # a funding-stopped leg too
-    rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ""), limits=limits, max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits)
+    only = [c for c in exit_due if c != hx.HEDGE_COIN]
+    if fault:                                               # held: the reductions due that do not rest on a failed step, and nothing else
+        exit_only = True
+        no_fade = any(f.startswith("weekend fade") for f in fault)
+        only = sorted(c for c in set(exits) | (set(only) if built_ok else set()) if pos_now.get(c) and not (no_fade and c in held))
+        if built_ok and (margin_hit or moved):              # the margin cut or the HYPE resize: every held leg, the hedge too, may come down
+            only = sorted(set(only) | {c for c, q in pos_now.items() if q and not (no_fade and c in held)} | {hx.HEDGE_COIN})
+    rec = hx.cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else ("-fade" if fade_due else ("-exit" if exit_only else "")), limits=limits,
+                   max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits, only_reduce=only if exit_only else None,
+                   fault=(f"TARGETS NOT BUILT, held with reductions only ({','.join(only) or 'none due'}): " + "; ".join(fault))[:600] if fault else None)
+    refresh_lock()
     rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else ("exit retry" if exit_due else "schedule"))))
-    left = reduce_skips(rec) if venue_min else set()
+    if not limits_only:                                    # settled funding: after the limit check and the cycle, never in a limit pass
+        settle_after(venue, now, rec)
+    left = reduce_skips(rec, getattr(venue, "sent_qty", None)) if venue_min else set()
     if left:
-        rec.setdefault("notes", []).append(f"reductions the book could not take, tried again next hour: {','.join(sorted(left))}")
+        rec.setdefault("notes", []).append(f"reductions the book could not take in full, tried again next hour: {','.join(sorted(left))}")
     use, cash, gone = margin_use(targets, modes), isolated_cash(targets, modes), delisted_legs(targets, modes)
     idle, rates = idle_cash(targets, modes), usdc_rates()
     cut = [f"{p} at {v:.0%}" for p, v in fit.items() if v < 1.0]
@@ -817,13 +1268,32 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     if px and not rec.get("failed") and rec["status"] in ("traded", "resized", "flattened"):
         st["hedge_ref"] = px
     hx._save(state / "risk.json", st)
-    done = hx.did_its_job(rec) and not limits_only
+    done = hx.did_its_job(rec) and not limits_only and not exit_only
+    if fault:                                               # the last scheduled pass's margin cuts stand: the next limit pass starts from them
+        fit = {p: float(v) for p, v in (last.get("margin_fit") or fit).items()}
+    if exit_only:                                           # the rest of the book did not trade: its records stand; a due exit now done is applied
+        kept = dict(last.get("extra_applied") or {})
+        for c in exit_due:
+            if c in only and c not in left and "orders" in rec:
+                if round(want.get(c, 0.0), 5):
+                    kept[c] = round(want[c], 5)
+                else:
+                    kept.pop(c, None)
+    if "orders" in rec:                                     # passes each coin has been due; a limit pass does not count an hour
+        due_after = {c: (due_n.get(c, 0) + (0 if limits_only else 1)) or 1 for c in sorted(left)}
+        if fault:                                           # held back by a fault: still due, as it was
+            due_after.update({c: due_n[c] for c in exit_due if c not in only})
+    else:
+        due_after = due_n
     hx._save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0), "margin_use": round(use, 3) if use != float("inf") else None,
                                        "isolated_cash": round(cash, 3), "delisted_legs": gone, "idle_cash": round(idle, 3), "usdc_rates": rates, "fade_legs": sum(1 for w in fade.values() if abs(w * fit.get("fade", 1.0)) > 1e-9), "margin_fit": {p: round(v, 6) for p, v in fit.items()},
                                        "net_cap": {p: round(v, 3) for p, v in net_k.items()}, "funding_stopped": sorted(stopped), "funding_paid": round(float(venue.s.get("funding_paid", 0.0)), 2), "notes": rec.get("notes", [])[-3:],
                                        "last_traded": now.isoformat() if done else last.get("last_traded"),
-                                       "extra_applied": applied_extras(rec, want, applied, under_min=bool(venue_min), retry=left) if done else last.get("extra_applied", {}),
-                                       "exits_due": sorted(left) if "orders" in rec else [c for c in (last.get("exits_due") or [])],
+                                       "extra_applied": (kept if exit_only else applied_extras(rec, want, applied, under_min=bool(venue_min), retry=left) if done
+                                                         else last.get("extra_applied", {})),
+                                       "exits_due": due_after,
+                                       "margin_trigger": MARGIN_CAP,          # the hourly watch cuts past this (0.90); the fit aims at margin_target
+                                       "margin_use_coinlev": _rounded(margin_use(targets, modes, coin_lev=True)),     # diagnostic: owner's go pending
                                        **({"unclosed": rec["unclosed"], "flatten_left": rec.get("flatten_left")} if rec.get("unclosed") else {}),
                                        **({"concentrated": conc_info} if conc_eq is not None else {})})
     return rec
@@ -834,13 +1304,48 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
 UNDER_MIN = ("below venue minimum", VENUE_SKIP, BOOK_SKIP, TIER_SKIP)
 
 
-def reduce_skips(rec: dict) -> set:
-    """Coins with a reduce-only order this cycle sent to the venue that its book could not take (BOOK_SKIP): the position the targets
-    no longer want is still held, so the next hour tries again. An order under the venue's minimum is not one: no hour can trade it."""
+def exits_due_counts(last: dict) -> Dict[str, int]:
+    """last_run.json's exits_due: {coin: hourly passes it has been due}. A list (before 2026-11-18's review) reads as one pass each."""
+    d = last.get("exits_due") or {}
+    if isinstance(d, list):
+        return {str(c): 1 for c in d}
+    out = {}
+    for c, n in (d.items() if isinstance(d, dict) else []):
+        try:
+            out[str(c)] = max(int(n), 1)
+        except (TypeError, ValueError):
+            out[str(c)] = 1
+    return out
+
+
+EXIT_DUE_ALERT = 2            # hl_status (and the mainnet loop) tell the owner from a reduction's second hourly pass without a full fill
+
+
+EXIT_FILLED = 0.99            # a reduction filled at least this share of its size is done: the venue's size rounding is not a part fill
+
+
+def reduce_skips(rec: dict, sent: Optional[Mapping[str, float]] = None) -> set:
+    """Coins with a reduce-only order this cycle sent to the venue that its book could not take (BOOK_SKIP), or that filled less than
+    EXIT_FILLED of its size (a thin book's part fill, which the venue reports as a success: review of 2026-11-18). The position the
+    targets no longer want is still held, so the next hour tries again. An order under the venue's minimum is not one: no hour can trade it.
+    sent: {client id: the size the venue really asked of its book}, in the runner's units (StackTestnetVenue.sent_qty): rounded to the
+    market's step and never past the position its book held. A fill is measured against that, not the planner's unrounded size, and an
+    order with nothing left to reduce (the paper shadow's leg already closed, real dust beside it: SPX, 2026-11-18) is not a part fill."""
     out = set()
     for o, f in zip(rec.get("orders") or [], rec.get("fills") or []):
-        if isinstance(o, dict) and isinstance(f, dict) and o.get("reduce_only") and not f.get("ok") and str(f.get("error") or "").startswith(BOOK_SKIP):
+        if not (isinstance(o, dict) and isinstance(f, dict) and o.get("reduce_only")):
+            continue
+        if not f.get("ok") and str(f.get("error") or "").startswith(BOOK_SKIP):
             out.add(o.get("coin"))
+        elif f.get("ok"):
+            try:
+                q = abs(float(o.get("qty")))
+                if sent is not None and o.get("cloid") in sent:
+                    q = min(q, abs(float(sent[o["cloid"]])))
+                if q > 0 and float(f.get("filled_qty")) < EXIT_FILLED * q:
+                    out.add(o.get("coin"))
+            except (TypeError, ValueError):                 # the venue did not say how much: the next cycle reconciles from positions
+                pass
     return out
 
 
@@ -856,7 +1361,7 @@ def applied_extras(rec: dict, want: Dict[str, float], before: Dict[str, float], 
     retry: coins whose reduce-only order found nothing on its book (reduce_skips). Those are never counted as applied: what the targets
     took off is still held, and it was recorded as done (2026-11-18), so the sleeve trigger never saw it again."""
     skipped = {c for c, why in (rec.get("skipped") or {}).items() if not c.endswith(":clip")       # a clipped order still went out
-               and (c in retry or not (under_min and isinstance(why, str) and why.startswith(UNDER_MIN)))}
+               and (c in retry or not (under_min and isinstance(why, str) and why.startswith(UNDER_MIN)))} | set(retry)      # retry: part fills too
     out = {c: round(w, 5) for c, w in want.items() if c not in skipped}
     out.update({c: before[c] for c in skipped if c in before})
     return out

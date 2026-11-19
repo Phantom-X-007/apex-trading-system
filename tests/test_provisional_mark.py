@@ -127,7 +127,11 @@ def test_no_mark_from_a_short_basket_and_a_mark_fault_costs_only_the_mark(tmp_pa
     assert r["held_back"] and not (tmp_path / "marks").exists()              # a basket short a coin is not marked either
     blocked = tmp_path / "blocked"
     blocked.write_text("a file where the marks folder should be", encoding="utf-8")
-    r = es.score_breadth(hrs, now, start, store=tmp_path / "estate", marks=blocked)
+    fund = tmp_path / "funding"                                              # settled funding through `now` (HL_EDGE 95: no funding, no stored day)
+    fund.mkdir()
+    for c in COINS:
+        pd.DataFrame({"rate": 0.0}, index=pd.date_range("2026-06-01", now, freq="1h")).to_parquet(fund / f"{c}_funding.parquet")
+    r = es.score_breadth(hrs, now, start, store=tmp_path / "estate", marks=blocked, funding_root=fund)
     assert r["mark_error"] and r["stored_days"] > 0 and "sharpe" in r        # the record was stored and scored; only the mark is missing
 
 
@@ -274,6 +278,7 @@ def alloc_env(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "MODE", tmp_path / "mode.json")
     monkeypatch.setattr(D, "OVERRIDES", tmp_path / "over.json")
     monkeypatch.setattr(D, "MARKS", tmp_path / "estate_marks")
+    monkeypatch.setattr(D, "scorer_ran", lambda *a, **k: None)      # simulated dates: the scorers' real run times would read as stale (HL_EDGE 95)
     (tmp_path / "estate_marks").mkdir()
     return tmp_path
 

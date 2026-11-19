@@ -461,7 +461,7 @@ def _rising(days=85):
 def test_review_2_a_record_with_no_timestamps_is_never_a_candidate():
     """reproduce.py: 84 days rising with no coverage at all printed CANDIDATE."""
     text = "\n".join(lv.board(_rising(), {"covered": [None] * 85}))
-    assert "CANDIDATE" not in text and "COLLECTING" in text
+    assert "CANDIDATE" not in text and "Verdict now (return and Sharpe on proven intervals, drawdown and worst day with unproven losses): UNPROVEN" in text      # all of it unproven (HL_EDGE 95)
     assert "unproven: 84 intervals" in text and "+875.83" in text and "proven: 0 intervals" in text
     assert " hours not time-stamped" not in text
 
@@ -469,7 +469,7 @@ def test_review_2_a_record_with_no_timestamps_is_never_a_candidate():
 def test_review_2_proven_intervals_alone_make_the_verdict_and_failures_rule_it_out():
     r = _rising()
     covered = [lv.ts(t) + 5 for t, _, _ in r["paths"]["hl_core"]]
-    assert "on proven intervals: CANDIDATE" in "\n".join(lv.board(r, {"covered": covered}))
+    assert "with unproven losses): CANDIDATE" in "\n".join(lv.board(r, {"covered": covered}))      # the verdict line (HL_EDGE 95 wording)
     assert "CANDIDATE" not in "\n".join(lv.board({**r, "problems": ["line 3: does not follow the line before it"]}, {"covered": covered}))
     assert "CANDIDATE" not in "\n".join(lv.board(r, {"covered": covered, "problems": ["000004.digicert.tsr: not a valid time-stamp of line 4"]}))
     half = covered[:40] + [None] * 45

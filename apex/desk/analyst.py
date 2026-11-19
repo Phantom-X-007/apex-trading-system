@@ -39,25 +39,27 @@ def load_cached_panel(cache_dir: str = "data/live_hl", coins: Optional[List[str]
     d = Path(cache_dir)
     names = coins or sorted(p.name[:-len("_1h.parquet")] for p in d.glob("*_1h.parquet"))
     close, vol, fund, bars = {}, {}, {}, {}
+    from ..fsutil import read_parquet_safe
+    unreadable: List[str] = []
     for c in names:
-        path = d / f"{c}_1h.parquet"
-        if not path.exists():
+        x = read_parquet_safe(d / f"{c}_1h.parquet", unreadable)     # lane F, F-3: one torn file leaves that coin out, noted, not the tick
+        if x is None:
             continue
-        x = pd.read_parquet(path)
         bars[c] = x[x.index + pd.Timedelta(hours=1) <= now]
     from ..edges import fresh_coins
     live, skipped = fresh_coins({c: (x.index[-1] if len(x) else None) for c, x in bars.items()})
     for c in live:                                           # a delisted coin (TON, from 2026-06-15) is skipped, not shown at its last price
         x = bars[c]
         close[c], vol[c] = x["close"], x["volume"] * x["close"]
-        fp = d / f"{c}_funding.parquet"
-        if fp.exists():
-            f = pd.read_parquet(fp)["rate"]
+        f = read_parquet_safe(d / f"{c}_funding.parquet", unreadable)
+        if f is not None and "rate" in f:
+            f = f["rate"]
             fund[c] = f[f.index <= now]
     P = pd.concat(close, axis=1).sort_index() if close else pd.DataFrame()
     V = pd.concat(vol, axis=1).reindex(P.index) if vol else pd.DataFrame()
     F = pd.concat(fund, axis=1).sort_index() if fund else pd.DataFrame()
     P.attrs["skipped"] = skipped
+    P.attrs["unreadable"] = unreadable
     return P, V, F
 
 

@@ -97,3 +97,34 @@ def test_a_shadow_leg_is_not_readmitted_while_held_out_or_while_the_testnet_stil
     ex.tn_funding = {"ETH": 0.0}
     r = go(tmp_path, ex, X.SAT + 31 * X.HOUR, reads)                               # calm again: back to the account, as any shadow leg
     assert "ETH" in r["testnet"]["returned"] and ex.pos.get("ETH", 0.0) < 0
+
+
+def test_when_the_testnet_funding_cannot_be_read_every_leg_moved_for_it_stays_on_the_shadow(tmp_path, monkeypatch):
+    """Review of 2026-11-18: an unread funding counted as 0 %/h, so a leg past its 24-hour hold was readmitted blind."""
+    monkeypatch.setattr(s, "margin_modes", lambda *a, **k: {c: {"mode": "cross", "lev": 10, "delisted": False} for c in X.MIDS})
+    monkeypatch.setitem(X.TN_MIDS, "ETH", 10.1)
+    tn.FUNDING_SWITCH.write_text("", encoding="utf-8")
+    ex, reads = X.FakeEx(), []
+    go(tmp_path, ex, X.SAT, reads)
+    ex.tn_funding = {"ETH": -0.0015}
+    for h in (1, 2, 3):
+        go(tmp_path, ex, X.SAT + h * X.HOUR, reads)
+    assert shadow_qty(tmp_path).get("ETH", 0.0) < 0
+
+    def broken(ex, reads):
+        base = post_with(ex, reads)
+
+        def post(url, json, timeout):
+            if json["type"] == "metaAndAssetCtxs":
+                raise X.requests.ConnectionError("no answer")
+            return base(url, json, timeout)
+        return post
+    t = tmp_path / "targets.json"
+    kw = {"state": tmp_path / "stack_c", "targets_path": t, "extras": lambda n: ({"xyz:AAA": 0.1}, [])}
+    r = tn.run_testnet("stack_c", kw, s.run, now=X.SAT + 30 * X.HOUR, env=X.KEYS, post=broken(ex, reads), exchange=ex,
+                       mids_fn=lambda: X.MIDS, rates_fn=lambda: {c: 0.0 for c in X.MIDS})
+    assert "ETH" not in (r["testnet"].get("returned") or []) and not ex.pos.get("ETH") and "error" in r["testnet"]["testnet_funding"]
+    ex.tn_funding = {"ETH": 0.0}
+    r = go(tmp_path, ex, X.SAT + 31 * X.HOUR, reads)                               # read again and calm: back, and its mark is gone
+    assert "ETH" in r["testnet"]["returned"]
+    assert "ETH" not in json.loads((tmp_path / "stack_c" / "testnet" / tn.TN_FUNDING).read_text(encoding="utf-8"))["moved"]

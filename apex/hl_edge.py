@@ -18,17 +18,66 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from .trials import REGISTRY_TRIALS
 from .backtest.metrics import deflated_sharpe, probabilistic_sharpe, sharpe
 from .factors import BOOK_VAR_SR, RISK_UNIT
 from .hl_data import CARRY, ROOT
 from .portfolio import PORTFOLIO_GATES, block_bootstrap_mdd, risk_parity, vol_target
 
-FIRM_TRIALS = 252                        # through cluster 260 (258 twin_tape, 259 twin_maker, 260 twin_tight: apex/twin_tape.py, docs/HL_EDGE.md section 75; before them, through cluster 257: 254 xa_pairs, 255 xa_pairs_gated, 256 twin_gated, 257 lever_gated: apex/statarb.py, docs/HL_EDGE.md sections 72 and 74; before them, through cluster 249: 211 to 237: the owner's TradingView gold rules, Throne's LSTMs and their rebuilds; 238b bayes_fresh2, 240 meta_alloc, 241 hour_season, 242 oi_div, 243 lead_lag, 244 cascade_fade, 245 pairs_arb, 246 listing_long, 247 alt_btc_trend, 248 idio_trend, 249 vol_band; docs/ESTATE_LEDGER.md). Clusters 56, 60 and 239 (a re-run of 46, stopped) have not run, so they are not counted
+FIRM_TRIALS = REGISTRY_TRIALS            # apex/trials.py (HL_EDGE 95): 256, through cluster 264 (sections 90 and 93). Was 252: through cluster 260 (258 twin_tape, 259 twin_maker, 260 twin_tight: apex/twin_tape.py, docs/HL_EDGE.md section 75; before them, through cluster 257: 254 xa_pairs, 255 xa_pairs_gated, 256 twin_gated, 257 lever_gated: apex/statarb.py, docs/HL_EDGE.md sections 72 and 74; before them, through cluster 249: 211 to 237: the owner's TradingView gold rules, Throne's LSTMs and their rebuilds; 238b bayes_fresh2, 240 meta_alloc, 241 hour_season, 242 oi_div, 243 lead_lag, 244 cascade_fade, 245 pairs_arb, 246 listing_long, 247 alt_btc_trend, 248 idio_trend, 249 vol_band; docs/ESTATE_LEDGER.md). Clusters 56, 60 and 239 (a re-run of 46, stopped) have not run, so they are not counted
 PERP_TAKER_BP = 4.5
 SPOT_TAKER_BP = 7.0
 SPOT_SLIP_BP = 2.0
 SLIP_LARGE_BP = 2.0
 SLIP_SMALL_BP = 6.0
+DELIST_PENALTY_BP = max(SLIP_LARGE_BP, SLIP_SMALL_BP)   # HL_EDGE 95: the slippage model's max, charged on top when a held coin's data stops
+
+
+def delist_mask(P: pd.DataFrame, delist_exit: bool) -> pd.DataFrame:
+    """Where a weight may be held into the next day. Research (delist_exit False, the backtests as they were): not into a day with no price, read
+    with hindsight, so a delisted coin is closed at its last close at normal cost the day before its data stops. Forward (delist_exit True,
+    HL_EDGE 95): only what is known that day, a price; a held coin whose data stops is closed on the first day without it (delist_penalty)."""
+    if delist_exit:
+        return P.notna()
+    t = P.shift(-1).notna()
+    if len(t):
+        t.iloc[-1] = P.iloc[-1].notna()                # the newest day has no next price for anyone yet, so use its own
+    return t
+
+
+DELIST_CONFIRM_ROWS = 2        # a coin's data has stopped once it has no price on this many trailing rows (or the venue no longer lists it)
+
+
+def _stopped(P: pd.DataFrame, listed=None, min_rows: int = DELIST_CONFIRM_ROWS) -> Tuple[pd.DataFrame, pd.Series]:
+    """(no price on this day or any later one, per cell; whether that stop is confirmed, per coin). Confirmed: no price on the last min_rows
+    rows, or not in `listed` (the venue's current list) when one is given."""
+    have = P.notna()
+    stop = ~have[::-1].cummax()[::-1]
+    trail = (~have)[::-1].cumprod()[::-1].sum() if len(P) else pd.Series(0, index=P.columns)
+    confirmed = trail >= min_rows
+    if listed is not None:
+        confirmed |= ~P.columns.isin(list(listed))
+    return stop, confirmed
+
+
+def delist_gone(held: pd.DataFrame, P: pd.DataFrame, listed=None, min_rows: int = DELIST_CONFIRM_ROWS) -> pd.DataFrame:
+    """Held into a day on which the coin has no price and none later, and the stop is confirmed (no price on min_rows trailing rows, or no
+    longer listed): its data has stopped. The position is booked closed at the last price."""
+    stop, confirmed = _stopped(P.reindex_like(held), listed, min_rows)
+    return held.ne(0) & stop & confirmed.reindex(held.columns, fill_value=False)
+
+
+def delist_pending(held: pd.DataFrame, P: pd.DataFrame, listed=None, min_rows: int = DELIST_CONFIRM_ROWS) -> pd.DataFrame:
+    """Held into a trailing day with no price that is not yet a confirmed stop (one missing newest row of a listed coin, as a fetch that failed
+    for one coin looks): the day is held back, as before HL_EDGE 95, rather than booked as an exit."""
+    stop, confirmed = _stopped(P.reindex_like(held), listed, min_rows)
+    return held.ne(0) & stop & ~confirmed.reindex(held.columns, fill_value=False)
+
+
+def delist_penalty(held: pd.DataFrame, P: pd.DataFrame, bp: float = DELIST_PENALTY_BP, listed=None) -> pd.Series:
+    """Per day, the extra cost of closing positions whose data stopped that day: bp on the notional held (HL_EDGE 95)."""
+    gone = delist_gone(held, P, listed)
+    return (held.abs().where(gone, 0.0) * bp * 1e-4).sum(axis=1)
 FLOOR_HOURLY = 0.0000125
 HOLDOUT_START = "2025-07-01"
 BULK_END = "2026-04-03"
@@ -226,7 +275,8 @@ def placebo(d: Dict[str, pd.DataFrame], freq: str = "weekly", top: int = 50, n: 
     return float(np.mean(out)), float(np.std(out)), float(np.max(out))
 
 
-def xs_book(sig: pd.DataFrame, freq: str, d: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, top: int = 50) -> Tuple[pd.Series, int]:
+def xs_book(sig: pd.DataFrame, freq: str, d: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, top: int = 50,
+            delist_exit: bool = False) -> Tuple[pd.Series, int]:
     P, V, F = d["P"], d["V"], d["F"]
     elig, large = universe(V, top)
     R = P.pct_change(fill_method=None)
@@ -238,12 +288,14 @@ def xs_book(sig: pd.DataFrame, freq: str, d: Dict[str, pd.DataFrame], delay: int
         keep = _mondays(w.index)
         w = w.where(keep, np.nan).ffill()
     w = w.fillna(0.0).shift(delay).fillna(0.0)
-    tradable = P.shift(-1).notna()                      # no position can be held into a day with no price: delisting closes it at the last close
+    tradable = P.shift(-1).notna() if not delist_exit else delist_mask(P, True)   # research: delisting closes at the last close (hindsight)
     w = w.where(tradable, 0.0)
     held = w.shift(1).fillna(0.0)
     change = w.diff().abs().fillna(0.0)
     bp = pd.DataFrame(np.where(large.reindex_like(w).fillna(False), SLIP_LARGE_BP, SLIP_SMALL_BP), index=w.index, columns=w.columns) + PERP_TAKER_BP
     cost = (change * bp * 1e-4 * cost_mult).sum(axis=1)
+    if delist_exit:                                     # HL_EDGE 95: the exit on the day the data stops, plus the slippage model's max
+        cost = cost + delist_penalty(held, P) * cost_mult
     net = (held * R.fillna(0.0)).sum(axis=1) - (held * F.fillna(0.0)).sum(axis=1) - cost
     start = (held.abs().sum(axis=1) > 0).idxmax()
     trades = int((change > 0).sum().sum())

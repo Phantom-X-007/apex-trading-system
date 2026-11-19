@@ -98,10 +98,12 @@ if ($lines.Count -eq 3) {
 # own session, where an ordinary window cannot stop them (2026-11-15). Never while a pass holds the runners' state lock, so no order
 # is cut off mid-cycle; the flag then waits for the next run.
 $restartFlag = Join-Path $root "state\testnet\RESTART"
+$stateLock = Join-Path $root "state\hl_core_exec\.lock"
 if (Test-Path $restartFlag) {
-    if (Test-Path (Join-Path $root "state\hl_core_exec\.lock")) {
+    if (Test-Path $stateLock) {
         Note "restart requested, waiting: a runner pass holds state\hl_core_exec\.lock"
     } else {
+        $deferred = $false
         foreach ($n in @("stack_testnet", "fast_watch")) {
             $pidFile = Join-Path $root "state\locks\$n.pid"
             if (-not (Test-Path $pidFile)) { continue }
@@ -109,12 +111,20 @@ if (Test-Path $restartFlag) {
             if (-not [int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$procId)) { continue }
             $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
             if ($p -and $p.ProcessName -match '^pythonw?$') {
+                # Looked at again just before each stop: a pass may have taken the lock since the look above (review, 2026-11-18).
+                if (Test-Path $stateLock) {
+                    $deferred = $true
+                    Note "restart requested, waiting: a runner pass took state\hl_core_exec\.lock before $n was stopped"
+                    break
+                }
                 Stop-Process -Id $procId -Force
                 Note "stopped $n PID $procId on the owner's restart request"
             }
         }
-        Remove-Item -LiteralPath $restartFlag -Force
-        Start-Sleep -Seconds 3
+        if (-not $deferred) {
+            Remove-Item -LiteralPath $restartFlag -Force
+            Start-Sleep -Seconds 3
+        }
     }
 }
 

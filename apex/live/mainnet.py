@@ -7,7 +7,8 @@ What it is
   - shares: dynamic.mainnet_shares(): never above what the owner approved. A cut applies at once; an increase waits for the owner.
   - hedge: off. A plain account cannot use spot HYPE as perp margin, so the HYPE spot-and-short sleeve stays on paper and testnet.
   Its own limits: a 10 % drawdown from peak or a 3 % day flattens the book and holds it flat until the owner resets risk.json (owner,
-  2026-11-16). The venue refuses any order that would take real margin use past MARGIN_MAX.
+  2026-11-16). Both are checked on the capped book and on the account's own value (limit_equity), so a withdrawal reads as a loss:
+  reset risk.json after moving money out. The venue refuses any order that would take real margin use past MARGIN_MAX.
 
 Keys
   An API wallet (agent) the owner creates on app.hyperliquid.xyz and approves for the account. An agent can place and cancel orders and
@@ -369,7 +370,8 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     cfg = cfg or config()
     items: List[dict] = []
     items.append(_item("limits", cfg["max_dd"] <= 0.10 and cfg["max_day"] <= 0.03 and 0 < cfg["cap_usd"] <= HARD_CAP_USD,
-                       "Limits set", f"cap ${cfg['cap_usd']:,.0f}, flatten at {cfg['max_dd']:.0%} drawdown or a {cfg['max_day']:.0%} day"))
+                       "Limits set", f"cap ${cfg['cap_usd']:,.0f}, flatten at {cfg['max_dd']:.0%} drawdown or a {cfg['max_day']:.0%} day, on the capped book "
+                       "and on the whole account; a withdrawal counts as a loss, so reset state/mainnet/book/risk.json after moving money out"))
     items.append(_item("address", bool(cfg["address"]), "Account address entered", cfg["address"] or "enter the mainnet account's address in the app"))
     items.append(_item("agent", bool(cfg["agent_address"]) and cfg["agent_address"].lower() != cfg["address"].lower(),
                        "API wallet (agent) address entered", cfg["agent_address"] or "create an API wallet on app.hyperliquid.xyz and enter its address"))
@@ -391,11 +393,12 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
                            "API wallet approved on the account", "it can trade and can never withdraw" if cfg["agent_address"].lower() in acct["agents"] else "approve the API wallet on app.hyperliquid.xyz"))
         items.append(_item("funds", acct["equity"] >= MIN_EQUITY_USD, "Funds in the account",
                            f"${acct['equity']:,.2f}; the book uses up to ${min(acct['equity'], cfg['cap_usd']):,.2f}"))
-        # The book and its stops read min(equity, cap), so money above the cap is outside the stops: a fall from $6,000 to $5,000 would
-        # not be seen. Checked when arming only (profits may carry the account past the cap later; that must not disarm it).
+        # The book is sized on min(equity, cap). Its limits also read the whole account (limit_equity), so a fall from $6,000 to $5,000
+        # is seen; but taking the money above the cap out would read as the same loss. Checked when arming only (profits may carry the
+        # account past the cap later; that must not disarm it).
         items.append(_item("within_cap", acct["equity"] <= cfg["cap_usd"] * 1.02, "No more than the cap in the account",
                            f"${acct['equity']:,.2f} against a ${cfg['cap_usd']:,.0f} cap" + ("" if acct["equity"] <= cfg["cap_usd"] * 1.02 else
-                           ": the stops only watch the capped amount, so keep the rest elsewhere")))
+                           ": keep the rest elsewhere; moving it out later reads as a loss to the limits, so reset state/mainnet/book/risk.json after any withdrawal")))
         items.append(_item("flat_start", not acct["positions"], "No positions it does not own", "the copy starts flat" if not acct["positions"] else
                            f"close {', '.join(sorted(acct['positions']))} first: the copy only manages what it opened"))
     ok, why = testnet_health(now, cfg["runner"])
@@ -615,6 +618,12 @@ class MainnetVenue(Venue):
         eq, pos, _ = self.real_account()
         return min(eq, self.cap), pos
 
+    def limit_equity(self) -> float:
+        """The account's own value, not capped: hl_core_exec._account_halt checks the drawdown and day limits on it as well as on the
+        capped book, so a loss in money above the cap is seen (review, 2026-11-18). A withdrawal reads as a loss too: after moving
+        money out, reset state/mainnet/book/risk.json."""
+        return self.real_account()[0]
+
     def margin_use(self) -> float:
         """Margin in use over equity for the check before an opening order: read from the exchange when the last reading is older than
         MARGIN_TTL_S, otherwise that reading plus every opening order sent since."""
@@ -721,7 +730,48 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
             out["timing"]["stops_s"] = round(time.monotonic() - t_run, 1)
     if hold and isinstance(out, dict):
         out = {**out, "held": "; ".join(i["label"] + (": " + str(i.get("detail")) if i.get("detail") else "") for i in soft)}
+    if isinstance(out, dict):
+        _tell_owner(out)
     return out
+
+
+TOLD = STATE / "told.json"
+
+
+def _tell_owner(out: dict) -> None:
+    """The owner hears of a tripped limit, failed orders, a flatten that left positions open, and a reduction not filled for
+    EXIT_DUE_ALERT hourly passes: once for each new state of affairs, again only after it has cleared (review, 2026-11-18: on mainnet
+    none of these reached the owner). Never raises."""
+    from . import stack_exec as se
+    from ..desk.execution import is_venue_skip, Fill
+    try:
+        told = _load(TOLD)
+        risk, last = _load(BOOK / "risk.json"), _load(BOOK / "last_run.json")
+        bad = [f for f in out.get("fills") or [] if isinstance(f, dict) and not f.get("ok")
+               and not is_venue_skip(Fill(str(f.get("coin")), False, error=str(f.get("error") or "")))]
+        now_ = {
+            "trip": str(risk.get("tripped") or ""),
+            "failed": ",".join(sorted({str(f.get("coin")) for f in bad})) or (str(out["failed"]) if out.get("failed") else ""),
+            "flatten": ",".join(out.get("flatten_left") or []) if out.get("status") == "flatten_incomplete" else "",
+            "exits": ",".join(c for c, n in sorted(se.exits_due_counts(last).items()) if n >= se.EXIT_DUE_ALERT),
+        }
+        msgs = {
+            "trip": lambda v: f"APEX MAINNET: a limit tripped ({v}). The loop is flattening the book and holds it flat until you reset state/mainnet/book/risk.json.",
+            "failed": lambda v: f"APEX mainnet: {out.get('failed') or len(bad)} failed order(s) in the last pass ({v}). Open the account and check its positions.",
+            "flatten": lambda v: f"APEX MAINNET: the flatten left {v} still open. The loop tries again every pass; close it on app.hyperliquid.xyz if it stays.",
+            "exits": lambda v: f"APEX mainnet: a reduction of {v} has not filled in full for {se.EXIT_DUE_ALERT}+ hourly passes; it is retried every hour, reductions only.",
+        }
+        changed = False
+        for k, v in now_.items():
+            if v and told.get(k) != v:
+                _alert(msgs[k](v))
+            if told.get(k) != v:
+                told[k], changed = v, True
+        if changed:
+            STATE.mkdir(parents=True, exist_ok=True)
+            _save(TOLD, told)
+    except Exception:                                # telling the owner must not fail the pass
+        pass
 
 
 def _stops_guard(ex) -> Callable[[], None]:

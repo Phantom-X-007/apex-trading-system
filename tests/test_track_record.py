@@ -52,7 +52,7 @@ def test_the_figures_are_the_verifiers_own(world):
         assert (b["unproven_intervals"], b["unproven_pnl"]) == lv.unproven(path, a["covered"])
         assert (b["band_low"], b["band_high"]) == lv.band(spec["band"], s["days"])
         assert b["verdict"] == lv.verdict(spec["rule"], s, True)
-        assert f"Verdict now, on proven intervals: {b['verdict']}" in board          # the verifier's own printout says the same
+        assert f"Verdict now (return and Sharpe on proven intervals, drawdown and worst day with unproven losses): {b['verdict']}" in board          # the verifier's own printout says the same
         assert f"{s['total']:+.2%}" in board and f"{s['days']:.1f} of them proven" in board
         assert math.prod(1 + x for _, x in b["daily_proven"]) - 1 == pytest.approx(s["total"])
         assert min(x for _, x in b["daily_proven"]) == pytest.approx(s["worst_day"])
@@ -77,7 +77,8 @@ def test_a_day_long_clean_ledger_reaches_its_verdict_and_a_tampered_line_takes_i
     assert rep["verifies"] is False and rep["checks"]["numbers"]["ok"] is False and rep["checks"]["chain"]["ok"] is False
     assert "line 5 hl_core: equity does not recompute" in rep["checks"]["numbers"]["first"] and rep["first_problem"]
     assert all(b["verdict"] != "CANDIDATE" for b in rep["books"])
-    assert [b for b in rep["books"] if b["book"] == "hl_core"][0]["verdict"] == "BLOCKED: the ledger does not verify"
+    # the tampered line breaks the chain, so every later line loses its time-stamp cover: UNPROVEN (HL_EDGE 95), never a pass
+    assert [b for b in rep["books"] if b["book"] == "hl_core"][0]["verdict"] in ("BLOCKED: the ledger does not verify", "UNPROVEN")
     html = TR.render_html(rep)
     assert "The ledger does not verify." in html and "CANDIDATE" not in html
 

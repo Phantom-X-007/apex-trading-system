@@ -30,6 +30,7 @@ DEADLINE_S = 42 * 60        # the scheduler ends this process at 45 minutes but 
 LEDGER_LIMIT_S = 15 * 60    # the ledger's own allowance, not cut by the deadline: it runs early, and a cut can leave a half-written input
                             # copy or anchor file that the chain's checks then refuse (apex/fund/ledger.py archive and stamp)
 LATENCY_LIMIT_S = 150       # the probe's own socket timeouts add up to about five minutes if every call hangs: an hour's line is not worth that
+ESTATE_BUDGET_S = 120       # the estate step's reads stop here: it runs before the stack passes, and stored bars stand in for the rest
 STARTED = time.monotonic()
 KRONOS_LOCK = ROOT / "state" / "kronos_fwd" / "running.json"
 KRONOS_ARGS = ("apex.fwd_desk", "kronos")      # the forecast fwd_desk starts detached (section 58) keeps running when its parent is cut
@@ -294,9 +295,19 @@ if __name__ == "__main__":
         isolated("stack_lab_limits", stack_lab_limits)
         isolated("mainnet_quiet", mainnet_quiet)                       # before the older fund cycle, which can raise and end the tick
 
-        rec = build_fund().cycle()
-        print(json.dumps({"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}))
-        write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
+        fund_rec: dict = {}
+
+        def fund():
+            """The older fund cycle, isolated like every other step: one 502 or reset on its allMids read used to end the whole hour."""
+            try:
+                rec = build_fund().cycle()
+            except Exception as e:
+                write_health(False, {"error": repr(e)[:400]})
+                raise
+            fund_rec["rec"] = rec
+            write_health(True, {"reason": rec["risk"]["reason"], "failed_orders": rec["execution"]["failed"], "equity": rec["equity_after"]})
+            return {"approved": rec["risk"]["approved"], "reason": rec["risk"]["reason"], "orders": len(rec["execution"]["orders"]), "failed": rec["execution"]["failed"], "equity": rec["equity_after"]}
+        isolated("fund", fund)
 
         def shadow_book():
             from apex.desk import shadow
@@ -324,6 +335,9 @@ if __name__ == "__main__":
             c = build(os.environ)
             if c.client is None:
                 return {"status": "off"}
+            rec = fund_rec.get("rec")
+            if rec is None:
+                return {"status": "no fund record this hour"}
             macro_summary = STATE / "macro_shadow" / "summary.json"
             book = ROOT / "state" / "crypto_book" / "health.json"
             return c.write_memo({"fund": {k: rec[k] for k in ("equity_after", "positions_after", "funding_paid", "level", "pods", "data_age_h")},
@@ -341,6 +355,12 @@ if __name__ == "__main__":
             u.download()
             return "refreshed"
         isolated("unlocks", unlocks)
+
+        def estate():
+            from apex.fund import estate_shadow
+            return estate_shadow.run(budget_s=ESTATE_BUDGET_S) if estate_shadow.due() else "not_due"     # rules from the owner's other projects, no capital
+        isolated("estate", estate)                                     # before the stack passes: their bayes_band, chassis and superatr sleeves
+                                                                       # read the bars it refreshes, and after them they traded an hour late
 
         def stack():
             from apex.live import stack_exec
@@ -438,11 +458,6 @@ if __name__ == "__main__":
             from apex import xyz_orb as orb, hl_xyz as xyz_data
             return orb.tick(funding_fetch=xyz_data._funding)
         isolated("xyz_orb", xyz_orb)                            # forward research after xyz refresh
-
-        def estate():
-            from apex.fund import estate_shadow
-            return estate_shadow.run() if estate_shadow.due() else "not_due"     # rules from the owner's other projects, no capital
-        isolated("estate", estate)                                     # after the orders, as its refresh can take minutes
 
         def tape_lab():
             return run_child("tape_lab", "import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))", 20 * 60)

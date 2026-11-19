@@ -34,6 +34,7 @@ VERDICT_MEANS = {
     "FAILED": "the book broke the rule registered for it (drawdown, worst day, or return and Sharpe at the end of its period)",
     "CANDIDATE": "the book met the rule registered for it over its full period, on proven intervals only, and every check passed",
     "BLOCKED: the ledger does not verify": "the proven figures would meet the rule, but a check failed, so no pass is given",
+    "UNPROVEN": "more than 5 % of the book's intervals are not covered in time by a verified time-stamp, so no pass can be read from it",
 }
 
 
@@ -83,7 +84,7 @@ def book_figures(name: str, spec: dict, path: List[tuple], a: dict, verifies: bo
         return {**out, "intervals": 0, "verdict": None, "note": "no intervals yet"}
     iv = lv.proven(path, a["covered"])
     good = [x for x in iv if x[4]]
-    s = lv.stats(good)
+    s = lv.stats(iv)                                         # unproven losses count in drawdown and worst day (HL_EDGE 95)
     lo, hi = lv.band(spec["band"], s["days"])
     n_bad, pnl_bad = lv.unproven(path, a["covered"])
     at_mid = sum(x[2].get("funding_at_mid", 0) for x in path[1:] if x[2])
@@ -100,6 +101,7 @@ def book_figures(name: str, spec: dict, path: List[tuple], a: dict, verifies: bo
             "worst_day": s["worst_day"],
             "sharpe": s["sharpe"],
             "unproven_intervals": n_bad,
+            "unproven_share": s.get("unproven_share", 0.0),
             "unproven_hours": sum(x[3] for x in iv if not x[4]) * 24,
             "unproven_pnl": pnl_bad,
             "equity_start": path[0][1],
@@ -256,7 +258,8 @@ def render_html(rep: dict) -> str:
 
     # results
     out.append("<h2>Results per book</h2>")
-    out.append("<p>All return figures are from proven intervals only (see the next section). Unproven intervals are counted and shown, and left out of every figure.</p>")
+    out.append("<p>Return, Sharpe and proven days are from proven intervals only (see the next section). An unproven interval's loss still counts in the "
+               "maximum drawdown and the worst day, and its gain counts nowhere; a book with more than 5 % of its intervals unproven is given the verdict UNPROVEN.</p>")
     rows = []
     for b in books:
         if not b.get("intervals"):
@@ -270,7 +273,7 @@ def render_html(rep: dict) -> str:
             f"<td class=\"n\">{_e(_pct(b['max_drawdown'], False))}</td>",
             f"<td class=\"n\">{_e(_pct(b['worst_day']))}</td>",
             f"<td class=\"n\">{b['sharpe']:.2f}</td>",
-            f"<td class=\"n\">{b['unproven_hours']:.0f} h<div class=\"muted\">{_e(_usd(b['unproven_pnl']))}, left out</div></td>",
+            f"<td class=\"n\">{b['unproven_hours']:.0f} h<div class=\"muted\">{_e(_usd(b['unproven_pnl']))}, losses in drawdown only</div></td>",
             f"<td>{_e(b['verdict'])}</td>",
             f"<td>{equity_svg(b['daily_proven'])}</td>"]) + "</tr>")
     out.append("<table><thead><tr><th>Book</th><th>Days in ledger</th><th>Proven days</th><th>Proven return</th><th>Max drawdown</th><th>Worst day</th>"
@@ -283,9 +286,9 @@ def render_html(rep: dict) -> str:
         out.append(f"<h3>{_e(b['book'])}</h3>")
         al = b.get("audit_range")
         out.append("<ul>"
-                   f"<li>Registered rule: {_e(b['rule'])}. Verdict now, on proven intervals: <b>{_e(b['verdict'])}</b>.</li>"
+                   f"<li>Registered rule: {_e(b['rule'])}. Verdict now (return and Sharpe on proven intervals, drawdown and worst day with unproven losses): <b>{_e(b['verdict'])}</b>.</li>"
                    f"<li>In this ledger since {_e(_day(b['since']))}: {b['intervals']} intervals, {b['proven_intervals']} proven, "
-                   f"{b['unproven_intervals']} not proven ({b['unproven_hours']:.0f} hours, {_e(_usd(b['unproven_pnl']))}, left out).</li>"
+                   f"{b['unproven_intervals']} not proven ({b['unproven_hours']:.0f} hours, {_e(_usd(b['unproven_pnl']))}; losses counted in drawdown and worst day, gains left out).</li>"
                    f"<li>Backtest band: the backtest gave {_e(_pct(b['band_annual'], False, 1))} a year at {_e(_pct(b['band_vol'], False, 1))} volatility "
                    f"({_e(b['band_source'])}). If that were the truth, {b['proven_days']:.1f} proven days would land between "
                    f"{_e(_pct(b['band_low']))} and {_e(_pct(b['band_high']))} nine times in ten. The proven return, {_e(_pct(b['proven_return']))}, is "

@@ -126,7 +126,7 @@ def _book() -> dict:
     sig = -binance_funding(cols, P.index).rolling(7, min_periods=5).sum().reindex(columns=cols)
     w50, w100 = hl_weights(sig, D), hl_weights(sig, D, top=100)
     raw50, raw100 = hl_net(w50, D)[0], hl_net(w100, D)[0]
-    w_trend = trend_weights(P, V)
+    w_trend = trend_weights(P, V, delist_exit=False)               # research: the backtest as it was (HL_EDGE 95)
     raw_trend = hl_net(w_trend, D)[0]
     pairs = load_pairs(quiet=True)
     h = pairs["HYPE"]

@@ -327,6 +327,9 @@ def test_the_scoreboard_shows_each_order_runner_and_leaves_a_deposit_out(tmp_pat
     pd.Series([0.03], index=pd.date_range("2026-11-07", periods=1, freq="D")).to_frame("net").to_parquet(shadow / "full_stack_daily.parquet")
     rows = [("2026-11-07T00:00:00", 700.0), ("2026-11-07T01:00:00", 1000.0), ("2026-11-08T00:00:00", 990.0), ("2026-11-09T00:00:00", 1009.8)]
     (ex / "stack" / "journal.jsonl").write_text("".join(json.dumps({"ran": t, "equity": e}) + "\n" for t, e in rows) + "not json\n", encoding="utf-8")
+    assert sb.runner_row(ex / "stack" / "journal.jsonl")["transfers"] == 0      # HL_EDGE 95: a big move alone is P&L, not a transfer
+    with open(ex / "stack" / "journal.jsonl", "a", encoding="utf-8") as f:     # the runner says the deposit happened
+        f.write(json.dumps({"ran": "2026-11-07T00:30:00", "event": "deposit"}) + "\n")
     r = sb.runner_row(ex / "stack" / "journal.jsonl")
     assert r["transfers"] == 1 and abs(r["total"] - 0.0098) < 1e-9 and abs(r["dd"] - 0.01) < 1e-9 and r["equity"] == 1009.8
     text = "\n".join(sb.table(shadow))
@@ -454,7 +457,11 @@ def test_full_stack_max_sums_the_added_books_and_waits_for_its_base(tmp_path):
     assert zs.score_stack_max(state, now) is not None
     r = pd.read_parquet(state / "full_stack_max_daily.parquet")["net"]
     assert r.iloc[0] == pytest.approx(0.01 + 0.001 * zs.TREND_SCALE + 0.002 + 0.003)
-    assert r.iloc[1] == pytest.approx(0.01 + 0.001 * zs.TREND_SCALE + 0.002)
+    assert len(r) == 1                                                       # HL_EDGE 95: macro lags, so its later days wait for it
+    pd.DataFrame({"net": [0.003, 0.0]}, index=days[:2]).to_parquet(tmp_path / "macro_shadow" / "daily.parquet")
+    zs.score_stack_max(state, now)
+    r = pd.read_parquet(state / "full_stack_max_daily.parquet")["net"]
+    assert len(r) == 2 and r.iloc[1] == pytest.approx(0.01 + 0.001 * zs.TREND_SCALE + 0.002)
     assert zs.DD_LIMIT["full_stack_max"] == 0.25 and zs.WEEKS["full_stack_max"] == 26
 
 
@@ -608,7 +615,7 @@ def test_full_stack_u_adds_the_unlock_book_and_waits_for_both(tmp_path):
     pd.DataFrame({"net": 0.002}, index=days[:2]).to_parquet(tmp_path / "unlock_hl_daily.parquet")
     assert zs.score_stack_u(tmp_path, now) is not None
     r = pd.read_parquet(tmp_path / "full_stack_u_daily.parquet")["net"]
-    assert r.tolist() == pytest.approx([0.012, 0.012, 0.01])
+    assert r.tolist() == pytest.approx([0.012, 0.012])                      # HL_EDGE 95: the third day waits for the unlock book
     assert zs.DD_LIMIT["full_stack_u"] == 0.25 and zs.WEEKS["full_stack_u"] == 26
 
 

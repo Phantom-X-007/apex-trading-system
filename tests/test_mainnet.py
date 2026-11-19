@@ -86,7 +86,7 @@ def test_readiness_reads_the_account_publicly_and_names_each_gap(monkeypatch):
     assert not r["ready"]
     assert items["within_cap"]["ok"]
     over = {i["key"]: i for i in M.readiness(NOW, fake_post(equity=6000.0), save=False)["items"]}["within_cap"]
-    assert not over["ok"] and "stops" in over["detail"]                             # money above the cap is outside the stops
+    assert not over["ok"] and "risk.json" in over["detail"]                         # taking money above the cap out reads as a loss
     r = M.readiness(NOW, fake_post(mode="portfolioMargin"), save=False)             # a mode nobody has measured: not accepted
     assert not {i["key"]: i for i in r["items"]}["mode"]["ok"]
     r = M.readiness(NOW, fake_post(mode="unifiedAccount"), save=False)              # unified with no spot dollars behind the perp value: unread
@@ -841,3 +841,48 @@ def test_every_key_readiness_can_emit_has_an_entry():
     assert set(M.READY_WHO) <= keys, set(M.READY_WHO) - keys                          # and no stale entries
     ready_cfg()
     assert {i["key"] for i in M.readiness(NOW, fake_post(), save=False)["items"]} <= set(M.READY_WHO)
+
+
+def test_the_limits_also_read_the_accounts_own_value_above_the_cap():
+    """Review of 2026-11-18: the book reads min(equity, cap), so with $12,000 in the account a fall to $7,000 read as no loss at all.
+    limit_equity is the account's own value, which hl_core_exec._account_halt checks the same limits on."""
+    from apex.live import hl_core_exec as hx
+    v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, fake_post(equity=12000.0))
+    assert v.account()[0] == 5000.0 and v.limit_equity() == 12000.0
+    st = {}
+    assert hx.confirmed_halt(v, M.NoSpot(M.BOOK), 100000.0, st, "2026-11-16", pause=lambda s: None, max_dd=0.10, max_day=0.03) is None
+    assert st["real"]["peak"] == 12000.0 and st["peak"] == 5000.0
+    v._post = fake_post(equity=7000.0)                                # $5,000 gone from the account; the capped book still reads 5,000
+    why = hx.confirmed_halt(v, M.NoSpot(M.BOOK), 100000.0, st, "2026-11-16", pause=lambda s: None, max_dd=0.10, max_day=0.03)
+    assert why == "real account drawdown 41.7%" and st["tripped"] == why
+
+
+def test_the_readiness_list_says_a_withdrawal_counts_as_a_loss():
+    ready_cfg()
+    item = next(i for i in M.readiness(NOW, fake_post(), save=False)["items"] if i["key"] == "limits")
+    assert "withdrawal" in item["detail"] and "risk.json" in item["detail"]
+
+
+def test_the_loop_tells_the_owner_of_a_trip_a_failed_order_an_unfinished_flatten_and_a_stuck_exit_once_each(monkeypatch):
+    """Review of 2026-11-18: on mainnet none of these reached the owner."""
+    outs = []
+    ex, post, events, said = armed_pass(monkeypatch, {"BTC": 0.01}, run=lambda **k: outs.pop(0))
+
+    def run(out, risk=None):
+        if risk is not None:
+            M._save(M.BOOK / "risk.json", risk)
+        outs.append(out)
+        del said[:]
+        M.one_pass(env=ENV, post=post, exchange=ex)
+        return list(said)
+    assert run({"status": "watched"}) == []
+    assert run({"status": "traded", "failed": 0}) == []
+    got = run({"status": "traded", "failed": 2, "fills": [{"coin": "BTC", "ok": False, "error": "venue refused: x"}]})
+    assert len(got) == 1 and "2 failed" in got[0] and "BTC" in got[0]
+    assert run({"status": "traded", "failed": 2, "fills": [{"coin": "BTC", "ok": False, "error": "venue refused: x"}]}) == []     # once
+    got = run({"status": "flatten_incomplete", "unclosed": 1, "flatten_left": ["ETH"]}, risk={"tripped": "drawdown 10.4%"})
+    assert any("drawdown 10.4%" in g for g in got) and any("ETH" in g and "still open" in g for g in got)
+    assert run({"status": "flatten_incomplete", "unclosed": 1, "flatten_left": ["ETH"]}) == []                                    # once
+    M._save(M.BOOK / "last_run.json", {"exits_due": {"SOL": 2}})
+    got = run({"status": "exited"})
+    assert len(got) == 1 and "SOL" in got[0]

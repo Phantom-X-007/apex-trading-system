@@ -37,6 +37,7 @@ import pandas as pd
 import requests
 
 from . import http_keepalive as keepalive
+from . import ratelimit
 
 STATE = Path("state/wallet_book")
 INFO = "https://api.hyperliquid.xyz/info"
@@ -96,6 +97,7 @@ def cohort(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch=None) 
 def _state(wallet: str, tries: int = 4) -> Optional[dict]:
     for i in range(tries):
         time.sleep(PAUSE_S)
+        ratelimit.acquire(ratelimit.info_weight({"type": "clearinghouseState"}), "research")      # the budget every process shares
         try:
             r = keepalive.post(INFO, json={"type": "clearinghouseState", "user": wallet}, timeout=30)     # one kept-alive connection for all 300
         except requests.RequestException:

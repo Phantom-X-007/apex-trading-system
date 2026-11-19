@@ -62,11 +62,11 @@ def all_rates(post: Callable = requests.post) -> Dict[str, float]:
 
 
 def builder_rates(post: Callable = requests.post) -> Dict[str, float]:
-    """The builder dex's funding rates an hour."""
+    """The builder dex's funding rates an hour. A market with no rate in the answer is left out (unknown), not read as 0."""
     r = post(hx.HL_MAINNET_INFO, json={"type": "metaAndAssetCtxs", "dex": "xyz"}, timeout=15)
     r.raise_for_status()
     meta, ctx = r.json()
-    return {u["name"]: float(c.get("funding") or 0.0) for u, c in zip(meta["universe"], ctx)}
+    return {u["name"]: v for u, c in zip(meta["universe"], ctx) if (v := se._rate(c)) is not None}
 
 
 class _View:
@@ -108,10 +108,12 @@ def mark_testnet(state: Path, mids: Dict[str, float], address: str, post: Callab
     out: if given, out["real"] is set to the account's own value (the limits are checked on it too: hl_core_exec._account_halt)."""
     eq, pos, px, marks, spot = mark_paper(Path(state) / "shadow", mids)
     real = 0.0
-    owned = hx._load(Path(state) / tn.OWNED).get("perp") or {}
+    rec = hx._load(Path(state) / tn.OWNED)
+    owned = rec.get("perp") or {}
+    dexes = rec.get("dexes") or ([""] + (["xyz"] if any(c.startswith("xyz:") for c in owned) else []))     # as the last pass read them
     g = tn.gear()                                           # real legs in the runner's units, as StackTestnetVenue.account gives them
     mode = tn.account_mode(post, address)                  # unified: the account's dollars are in the spot wallet (stack_testnet.account_value)
-    for dex in [""] + (["xyz"] if any(c.startswith("xyz:") for c in owned) else []):
+    for dex in dexes:
         v, _, j = tn.account_value(post, address, dex, mode)
         eq += v
         real += v
@@ -164,7 +166,7 @@ def check(runner: str, now: Optional[pd.Timestamp] = None, mids: Optional[Dict[s
             eq, pos, px, marks, spot = mark_testnet(d, mids, env.get("HL_TESTNET_ADDRESS", "").strip(), post, out=acct)
         else:
             eq, pos, px, marks, spot = mark_paper(d, mids)
-    except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+    except Exception as e:                                  # requests, ccxt, an unreadable unified account (RuntimeError): many types
         out.update(status="error", reason=f"could not mark the book: {type(e).__name__}: {str(e)[:200]}")
         hx._save(d / LAST, out)
         return out
@@ -180,6 +182,11 @@ def check(runner: str, now: Optional[pd.Timestamp] = None, mids: Optional[Dict[s
     total = eq + spot.net_value(hype)
     risk = hx._load(d / "risk.json")
     reasons = out["reasons"]
+    floor = min(hx.MIN_NOTIONAL, tn.MIN_ORDER_USD / tn.gear()) if testnet else hx.MIN_NOTIONAL      # the planner's minimum, as the flatten's
+    if risk.get("tripped") and spot.holding() * hype < floor and all(px.get(c) and abs(q) * float(px[c]) < floor for c, q in pos.items()):
+        out.update(status="flat", reason=f"tripped ({risk['tripped']}); only dust under the ${floor:g} minimum is held, which no order can close")
+        hx._save(d / LAST, out)                             # it fired the whole limit pass every five minutes (SPX, $0.37, 2026-11-18)
+        return out
     if risk.get("tripped"):
         reasons.append(f"tripped ({risk['tripped']}) and still holding")
     if (d / "FLATTEN").exists():
@@ -259,23 +266,39 @@ def run_pass(now: Optional[pd.Timestamp] = None, env: Optional[Mapping[str, str]
     try:
         with se.state_lock(wait_s=0):
             tnet = testnet_on(env)
-            active = [n for n in runners if (Path({"state": se.STATE, **se.runner_args(n)}["state"]) / "last_run.json").exists()]
-            if active:
-                mids = mids_fn() if mids_fn else fetch_mids(post, builder=_held_builder(active, tnet))
+            folder = lambda n: Path({"state": se.STATE, **se.runner_args(n)}["state"])
+            active = [n for n in runners if (folder(n) / "last_run.json").exists()]
+            # The testnet copy is looked at on its own record: it used to be checked only beside its paper twin, so without the twin's
+            # last_run.json the heartbeat said ok while nothing looked at the account (lane G, 2026-11-18).
+            looks = [(n, False) for n in active] + ([(tnet, True)] if tnet in runners and (folder(tnet) / tn.SUB / "last_run.json").exists() else [])
+            if looks:
+                mids = mids_fn() if mids_fn else fetch_mids(post, builder=_held_builder(active or [tnet], tnet))
                 cache: Dict[str, Dict[str, float]] = {}
 
                 def rates_fn():
                     if "r" not in cache:
                         cache["r"] = all_rates(post)
                     return cache["r"]
-                for n in active:
-                    for t in (False, True) if n == tnet else (False,):
+                for n, t in looks:
+                    try:                                    # one runner's fault must not stop the others' looks, nor the heartbeat
                         r = check(n, now, mids, testnet=t, env=env, act=act, post=post, rates_fn=rates_fn)
-                        beat["runners"][n + ("/testnet" if t else "")] = {k: r.get(k) for k in ("status", "reasons", "moves", "fired", "result", "reason") if r.get(k)}
+                    except Exception as e:
+                        r = {"status": "error", "reason": f"look failed: {type(e).__name__}: {str(e)[:200]}"}
+                    beat["runners"][n + ("/testnet" if t else "")] = {k: r.get(k) for k in ("status", "reasons", "moves", "fired", "result", "reason") if r.get(k)}
             beat["status"] = "ok"
     except se.Locked:
         beat["status"] = "skipped: the hourly pass holds the lock"
-    except (requests.RequestException, ValueError) as e:
+        try:                                                # how long: a hung holder is never taken over now, so hl_status must see it
+            prev = hx._load(hb)
+        except Exception:
+            prev = {}
+        since = prev.get("skipped_since") if str(prev.get("status", "")).startswith("skipped") else None
+        beat["skipped_since"] = since or now.isoformat()
+        try:
+            beat["lock_token_age_min"] = round((time.time() - Path(se.LOCK).stat().st_mtime) / 60, 1)
+        except OSError:
+            pass
+    except Exception as e:                                  # se.Locked is caught above; no prices, or anything else: said, and the heartbeat written
         beat.update(status="error", reason=f"no prices: {type(e).__name__}: {str(e)[:200]}")
     hb.parent.mkdir(parents=True, exist_ok=True)
     hx._save(hb, beat)

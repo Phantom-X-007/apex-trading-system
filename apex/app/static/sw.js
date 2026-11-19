@@ -10,8 +10,11 @@
    - for UPDATE_WINDOW_MS after this worker took over (a new sw.js) or after the PC served a page different from the kept one, the page
      waits up to PAGE_WAIT_UPDATED_MS for the PC instead of PAGE_WAIT_MS;
    - when the kept copy was served and the PC's page then arrives and differs, every open page is told (app.js reloads once for it);
-   - /static/app.js and app.css asked for without ?v= come from the PC first: only a versioned address is known never to change. */
-const SHELL = "apex-shell-v3";
+   - /static/app.js and app.css asked for without ?v= come from the PC first: only a versioned address is known never to change.
+   Never kept (2026-11-18 review): /reports/ pages, always the PC's (offline: the "can't reach the PC" page). The home-screen app
+   opens /?t=<token> (the manifest's start_url), so that page is kept like any other: it is what opens offline. A 401 or 403 from the
+   PC (a link that was revoked) deletes whatever was kept for that address, so the phone stops showing it. */
+const SHELL = "apex-shell-v4";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
@@ -27,6 +30,10 @@ self.addEventListener("activate", (e) => e.waitUntil((async () => {
   await self.clients.claim();
 })()));
 
+async function forget(req) {                                       // the PC refused this address: no kept copy of it may be shown again
+  try { const cache = await caches.open(SHELL); await cache.delete(req, { ignoreSearch: false, ignoreVary: true }); } catch (e) { }
+}
+
 async function tellPages(id) {
   try { for (const c of await self.clients.matchAll({ type: "window" })) c.postMessage({ type: "apex-page-updated", id }); } catch (e) { }
 }
@@ -36,6 +43,10 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/export/") || url.pathname === "/track_record.html") return;   // the investor pack: always the PC's newest
+  if (url.pathname.startsWith("/reports/")) {                    // never kept; a refusal also clears any old copy of it
+    e.respondWith(fetch(req).then(async (res) => { if (res.status === 401 || res.status === 403) await forget(req); return res; }).catch(() => offline()));
+    return;
+  }
   if (req.mode === "navigate") {                                   // the page: from the PC first, the kept copy only when the PC is out of reach
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
@@ -43,7 +54,8 @@ self.addEventListener("fetch", (e) => {
       const keptBody = kept ? bodyOf(kept) : Promise.resolve(null);
       let changed = null;
       const fresh = fetch(req).then(async (res) => {
-        if (res.ok && !res.redirected && res.type === "basic") {
+        if (res.status === 401 || res.status === 403) await forget(req);
+        else if (res.ok && !res.redirected && res.type === "basic") {
           const [was, now] = await Promise.all([keptBody, bodyOf(res)]);
           if (was !== null && now !== null && was !== now) { updatedAt = Date.now(); changed = String(now.length) + ":" + updatedAt; }
           await cache.put(req, res.clone());
@@ -69,6 +81,7 @@ self.addEventListener("fetch", (e) => {
         try {
           const res = await fetch(req);
           if (res.ok) cache.put(req, res.clone());
+          else if (res.status === 401 || res.status === 403) await forget(req);
           return res;
         } catch (err) {
           const kept = await cache.match(req);
@@ -80,6 +93,7 @@ self.addEventListener("fetch", (e) => {
       if (kept) return kept;
       const res = await fetch(req);
       if (res.ok) cache.put(req, res.clone());
+      else if (res.status === 401 || res.status === 403) await forget(req);
       return res;
     })());
   }

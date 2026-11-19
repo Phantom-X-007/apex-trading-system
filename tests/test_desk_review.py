@@ -291,11 +291,15 @@ def test_a_new_build_reloads_the_page_once_even_when_session_storage_is_blocked(
 
 
 # ------------------------------------------------------------------------------------------------ 12 NOTES
-def test_a_unified_account_is_its_spot_dollars_whatever_the_perp_side_says(desk_file):
+def test_a_unified_account_is_its_spot_dollars_and_never_fewer_than_the_perp_side(desk_file):
     desk_file()
+    st = T.account_state(ADDR, True, info_of())                              # perp 2,000 inside 10,535 spot dollars: the dollars are the account
+    assert st["unified"] is True and st["equity"] == pytest.approx(BASE + 500 + TOTAL) and st["equity_ok"]
+    # 2026-11-18 lane C review: the trading loop refuses a read whose spot dollars are below the perp value (stack_testnet.account_value);
+    # the desk now does too, instead of taking the spot side as the equity and logging it
     big = {**info_of.__defaults__[3], "marginSummary": {"accountValue": str(BASE + 500 + TOTAL + 1)}}
     st = T.account_state(ADDR, True, info_of(state=big))
-    assert st["unified"] is True and st["equity"] == pytest.approx(BASE + 500 + TOTAL)
+    assert st["unified"] is True and st["equity"] is None and st["equity_ok"] is False and "below the perp value" in st["error"]
 
 
 def test_the_funding_record_is_written_whole(copy, monkeypatch):

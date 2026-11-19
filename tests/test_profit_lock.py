@@ -219,6 +219,7 @@ def test_a_reset_of_the_paper_book_is_not_a_return(tmp_path):
     t.at("2026-11-17 23:07", 10_000.0)
     t.at("2026-11-18 00:07", 10_000.0)
     t.at("2026-11-18 01:07", 10_030.0)
+    (t.base / "journal.jsonl").write_text(json.dumps({"ran": "2026-11-18T02:00:00", "event": "reset"}) + "\n", encoding="utf-8")   # HL_EDGE 95: said
     r = t.at("2026-11-18 02:07", 5_015.0)                                     # the book re-funded at half: the day's +0.30 % carries on
     assert r["gain"] == pytest.approx(0.003) and set(r["scales"].values()) == {1.0} and "reset" in r["events"][0]
     t.at("2026-11-19 00:07", 5_015.0)

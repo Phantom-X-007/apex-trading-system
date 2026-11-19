@@ -394,6 +394,8 @@ def test_the_glide_does_not_step_through_an_outage_so_the_first_good_pass_takes_
     status.write_text(json.dumps({"ran": naive(at(13, 20)), "status": "unsnapshotted", "last_ok": naive(at(13, 20)), "gear": 4.0}))
     assert C.gear_glide_tick(at(13, 40)) is None
     status.write_text(json.dumps({"ran": naive(at(13, 20)), "status": "ok", "last_ok": naive(at(13, 20)), "gear": 4.0}))
+    assert "has not traded since the last step" in D.glide_wait()                   # ok, at this gear, but a pass that only watched (lane A 8)
+    (status.parent / "gear_traded.json").write_text(json.dumps({"at": naive(at(13, 20)), "gear": 4.0}))
     assert D.glide_wait() is None
     assert C.gear_glide_tick(at(13, 40))["to"] == 3 and gear() == "3"
     assert C.gear_glide_tick(at(14, 40)) is None and gear() == "3"                     # and again it waits for its pass
@@ -627,9 +629,11 @@ def test_force_is_used_up_once_the_cycle_was_entered_even_if_it_raised(tmp_path,
         tn.CYCLE["entered"] = True
         raise RuntimeError("sharing violation after the orders")
     monkeypatch.setattr(tn, "run_testnet", boom)
-    with pytest.raises(RuntimeError):
-        tn.one_pass(env={})
-    assert not force.exists()
+    for n in range(1, tn.FORCE_TRIES + 1):                                          # lane G: a lost connection keeps it, for FORCE_TRIES passes
+        with pytest.raises(RuntimeError):
+            tn.one_pass(env={})
+        assert force.exists() == (n < tn.FORCE_TRIES)
+    assert json.loads((tmp_path / "FORCE.tries").read_text())["dropped"]
     force.write_text("x", encoding="utf-8")
 
     def refused(*a, **k):                                                           # never reached the cycle: kept for the next pass

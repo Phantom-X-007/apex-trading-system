@@ -88,3 +88,54 @@ def test_the_fast_watch_fires_on_the_accounts_own_drawdown(tmp_path, monkeypatch
                  act=lambda *a: fired.append(a) or {"status": "flattened"}, rates_fn=lambda: {}, modes={})
     assert fired and any(x.startswith("real account drawdown 28.6%") for x in r["reasons"]), r["reasons"]
     assert not any("day loss" in x for x in r["reasons"])
+
+
+def test_clearing_a_trip_by_hand_restarts_the_accounts_own_record_too():
+    """Review of 2026-11-18: clearing 'tripped' left risk.json["real"] with its old peak, so the account's check tripped again at once."""
+    st = {"real": {"peak": 200_000.0, "day": DAY, "day_start": 200_000.0}}
+    v = Book([170_000.0, 170_000.0], whole=170_000.0)
+    assert hx.confirmed_halt(v, Flat(), 50.0, st, DAY, pause=lambda s: None, max_dd=0.10, max_day=0.50)
+    st.pop("tripped")                                                              # the owner clears the trip, as hl_status says
+    st.update(peak=170_000.0, day_start=170_000.0)
+    v = Book([170_000.0, 170_000.0], whole=170_000.0)
+    assert hx.confirmed_halt(v, Flat(), 50.0, st, DAY, pause=lambda s: None, max_dd=0.10, max_day=0.50) is None
+    assert st["real"]["peak"] == 170_000.0 and not st.get("tripped")
+
+
+def test_the_status_line_says_how_to_clear_a_trip(tmp_path):
+    from apex import hl_status
+    d = tmp_path / "stack_c"
+    (d / "testnet").mkdir(parents=True)
+    (d / "testnet" / "testnet_status.json").write_text(json.dumps({"ran": "2026-11-18T03:00:00", "status": "ok"}), encoding="utf-8")
+    (d / "testnet" / "risk.json").write_text(json.dumps({"tripped": "real account drawdown 26.0%"}), encoding="utf-8")
+    _, bad = hl_status.testnet_lines("stack_c", d, pd.Timestamp(DAY + " 03:10"))
+    line = next(b for b in bad if "flat after a limit" in b)
+    assert "remove \"tripped\"" in line and "real" in line
+
+
+def test_the_fast_watch_reads_the_same_dexes_as_the_pass(tmp_path):
+    """Review of 2026-11-18 (nit): the pass read the builder dex whenever the testnet lists builder markets, the fast watch only when the
+    account held one, so their account values could differ by the builder dex's collateral."""
+    ex = X.FakeEx(coins=("BTC", "ETH", "HYPE", "xyz:AAA"))
+    seen = []
+    base = X.fake_info(ex, listed=("BTC", "ETH", "HYPE"))
+
+    def post(url, json, timeout):
+        if json["type"] == "meta" and json.get("dex") == "xyz":
+            return X.Resp({"universe": [{"name": "xyz:AAA"}]})
+        if json["type"] == "clearinghouseState":
+            seen.append(json.get("dex", ""))
+            if json.get("dex") == "xyz":
+                return X.Resp({"marginSummary": {"accountValue": "250"}, "assetPositions": []})
+        if json["type"] == "userAbstraction":
+            return X.Resp("default")
+        return base(url, json, timeout)
+    t = tmp_path / "stack_c"
+    targets = tmp_path / "targets.json"
+    targets.write_text(json.dumps(X.BASE), encoding="utf-8")
+    tn.run_testnet("stack_c", {"state": t, "targets_path": targets, "extras": lambda n: ({}, [])}, X.s.run, now=X.SAT, env=X.KEYS,
+                   post=post, exchange=ex, mids_fn=lambda: X.MIDS, rates_fn=lambda: {c: 0.0 for c in X.MIDS})
+    assert "xyz" in seen and json.loads((t / "testnet" / tn.OWNED).read_text(encoding="utf-8"))["dexes"] == ["", "xyz"]
+    out = {}
+    fw.mark_testnet(t / "testnet", X.MIDS, "0xabc", post, out=out)
+    assert out["real"] == pytest.approx(10_250.0)

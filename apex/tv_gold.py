@@ -76,11 +76,48 @@ TUNED = dict(short_period=6, long_period=71, momentum_period=112, atr_sma_period
              pct_tp=(1.9, 1.6, 4.2), atr_slice=10.0, pct_slice=17.0, pyramiding=5)
 
 
-def simulate_superatr(d: pd.DataFrame, sig: Optional[pd.Series] = None, prm: Optional[dict] = None) -> pd.DataFrame:
+def bar_funding(index: pd.DatetimeIndex, rate: Optional[pd.Series]) -> np.ndarray:
+    """For each bar i, the sum of Hyperliquid's hourly funding settlements in (t_i, t_i+1] (the next bar's start; the last bar one bar on). A settlement
+    at T charges what was held just before T, so a position still held at the end of bar i pays exactly these. Settled funding only: no estimate."""
+    n = len(index)
+    if rate is None or not len(rate) or not n:
+        return np.zeros(n)
+    r = rate.sort_index()
+    r = r[~r.index.duplicated(keep="last")]
+    cum = np.r_[0.0, np.cumsum(r.to_numpy(float))]
+    t = r.index.to_numpy()
+    step = (index[1] - index[0]) if n > 1 else pd.Timedelta(hours=1)
+    ends = np.r_[index[1:].to_numpy(), (index[-1] + step).to_datetime64()]
+    return cum[np.searchsorted(t, ends, side="right")] - cum[np.searchsorted(t, index.to_numpy(), side="right")]
+
+
+def settled(rate: Optional[pd.Series], lo, hi) -> float:
+    """Sum of funding settlements in (lo, hi]."""
+    return settler(rate)(lo, hi)
+
+
+def settler(rate: Optional[pd.Series]):
+    """settled() for many spans over one series: sorted once, each span by binary search on its cumulative sum."""
+    if rate is None or not len(rate):
+        return lambda lo, hi: 0.0
+    r = rate.sort_index()
+    r = r[~r.index.duplicated(keep="last")]
+    t, cum = r.index.to_numpy(), np.r_[0.0, np.cumsum(r.to_numpy(float))]
+
+    def f(lo, hi) -> float:
+        a = np.searchsorted(t, pd.Timestamp(lo).to_datetime64(), side="right")
+        b = np.searchsorted(t, pd.Timestamp(hi).to_datetime64(), side="right")
+        return float(cum[b] - cum[a]) if b > a else 0.0
+    return f
+
+
+def simulate_superatr(d: pd.DataFrame, sig: Optional[pd.Series] = None, prm: Optional[dict] = None, rate: Optional[pd.Series] = None) -> pd.DataFrame:
     """As Pine runs it. A signal on a bar's close fills at the next open: an opposite one closes every lot first, and a same-side one adds a lot while
     fewer than `pyramiding` are open. Each lot has its own exits, as strategy.exit(from_entry=...) gives each entry its own: each level sells its share
     of the lot once, at a limit priced from the position's average entry and the ATR at the last close. No stop: what the levels leave closes on the
-    next opposite signal. One row per lot: entry time, side, units traded (entry plus exits, in lots) and the lot's return before cost."""
+    next opposite signal. One row per lot: entry time, side, units traded (entry plus exits, in lots) and the lot's return before cost; exit, the start of the
+    bar it finished in; fund, the Hyperliquid funding it paid (negative) or earned while held (HL_EDGE 95, given `rate`, else 0): each settlement
+    charged on the part of the lot still held just before it."""
     prm = {**DEFAULTS, **(prm or {})}
     if sig is None:
         sig = superatr_signals(d, prm["short_period"], prm["long_period"], prm["momentum_period"], prm["atr_sma_period"], prm["threshold"])
@@ -88,10 +125,12 @@ def simulate_superatr(d: pd.DataFrame, sig: Optional[pd.Series] = None, prm: Opt
     s, a = sig.to_numpy(), atr(d, prm["atr_len"]).to_numpy()
     slices = [prm["atr_slice"] / 100] * len(prm["atr_tp"]) + [prm["pct_slice"] / 100] * len(prm["pct_tp"])
     lots, rows, pos, levels = [], [], 0, None
+    fund = bar_funding(d.index, rate) if rate is not None else None
+    i = 0
 
     def finish(lot, px, still_open=False):
         lot["pnl"] += pos * lot["left"] * (px / lot["px"] - 1)
-        rows.append((d.index[lot["i"]], pos, 1.0 + lot["traded"] + lot["left"], lot["pnl"], still_open))
+        rows.append((d.index[lot["i"]], pos, 1.0 + lot["traded"] + lot["left"], lot["pnl"], still_open, d.index[i], lot["fund"]))
 
     for i in range(1, len(d)):
         want = s[i - 1]
@@ -103,7 +142,7 @@ def simulate_superatr(d: pd.DataFrame, sig: Optional[pd.Series] = None, prm: Opt
             pos = int(np.sign(want))
             k = prm["stop_atr"]
             stop = o[i] - pos * k * a[i - 1] if k and np.isfinite(a[i - 1]) else None
-            lots.append({"i": i, "px": o[i], "left": 1.0, "traded": 0.0, "pnl": 0.0, "done": [False] * len(slices), "stop": stop})
+            lots.append({"i": i, "px": o[i], "left": 1.0, "traded": 0.0, "pnl": 0.0, "done": [False] * len(slices), "stop": stop, "fund": 0.0})
         if pos != 0 and prm["stop_atr"]:                          # cluster 214: a stop, checked before the bar's targets
             hit = [x for x in lots if x["stop"] is not None and x["i"] != i and ((l[i] <= x["stop"]) if pos > 0 else (h[i] >= x["stop"]))]
             for lot in hit:
@@ -126,19 +165,24 @@ def simulate_superatr(d: pd.DataFrame, sig: Optional[pd.Series] = None, prm: Opt
         if pos != 0 and not np.isnan(a[i]):
             avg = float(np.average([x["px"] for x in lots], weights=[max(x["left"], 1e-12) for x in lots]))
             levels = [avg + pos * m * a[i] for m in prm["atr_tp"]] + [avg * (1 + pos * pc / 100) for pc in prm["pct_tp"]]
+        if fund is not None and pos != 0:                         # held into the settlements up to the next bar's start
+            for lot in lots:
+                lot["fund"] -= pos * lot["left"] * fund[i]
     open_size = float(pos * sum(lot["left"] for lot in lots))    # what is still held after the last bar: side times the lots' unsold share
     for lot in lots:
         finish(lot, c[-1], True)                                  # marked at the last close; not a finished trade
-    out = pd.DataFrame(rows, columns=["time", "side", "units", "gross", "open"])
+    out = pd.DataFrame(rows, columns=["time", "side", "units", "gross", "open", "exit", "fund"])
     out.attrs["pyramiding"] = prm["pyramiding"]
     out.attrs["open_size"] = open_size
     return out
 
 
 def daily(trades: pd.DataFrame, cost_bp: float, start, end) -> pd.Series:
-    """Return a day, booked on the entry day. Each lot is 1/pyramiding of capital, so a full stack is the whole of it."""
+    """Return a day, booked on the entry day. Each lot is 1/pyramiding of capital, so a full stack is the whole of it. A lot's funding (column fund,
+    0 when the simulation was given no rates) is booked with it, as its cost is."""
     t = trades[(trades["time"] >= start) & (trades["time"] <= end)]
-    r = (t["gross"] - t["units"] * cost_bp / 2 * 1e-4) / trades.attrs.get("pyramiding", 1)
+    f = t["fund"].fillna(0.0) if "fund" in t else 0.0
+    r = (t["gross"] + f - t["units"] * cost_bp / 2 * 1e-4) / trades.attrs.get("pyramiding", 1)
     return r.groupby(t["time"].dt.floor("D")).sum().reindex(pd.date_range(start.floor("D"), end.floor("D"), freq="D"), fill_value=0.0)
 
 

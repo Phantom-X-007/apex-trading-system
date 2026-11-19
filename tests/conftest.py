@@ -64,3 +64,12 @@ def no_owner_funding_shadow(monkeypatch, tmp_path_factory):
     """The owner's state/testnet/FUNDING_SHADOW must not reach a test: no testnet funding is read unless a test creates it."""
     from apex.live import stack_testnet as tn
     monkeypatch.setattr(tn, "FUNDING_SWITCH", tmp_path_factory.mktemp("funding_shadow") / "FUNDING_SHADOW")
+
+
+@pytest.fixture(autouse=True)
+def no_owner_rate_budget(monkeypatch, tmp_path_factory):
+    """The shared Hyperliquid request budget (apex.ratelimit, state/ratelimit) must not reach a test: each one starts with a full bucket of
+    its own, so a test never waits on the owner's loops and never spends their budget."""
+    from apex import ratelimit
+    monkeypatch.setattr(ratelimit, "DIR", tmp_path_factory.mktemp("ratelimit"))
+    monkeypatch.delenv("APEX_RATELIMIT", raising=False)

@@ -23,6 +23,11 @@ EXEC = STATE / "hl_core_exec"
 TESTNET = STATE / "testnet"
 APP = STATE / "app"
 TESTNET_SUB = "testnet"
+# The stacks' margin is a model, not an exchange's figure: portfolio margin, the spot HYPE as collateral at 65% LTV, perps at 5x and the
+# hedge at 10x (stack_exec.margin_use). Mainnet refuses portfolio margin. The book is fitted to MODEL_MARGIN_TARGET; the hourly watch
+# cuts it back when it passes the trigger (stack_exec.MARGIN_CAP), which a runner's last_run.json names as margin_trigger when it does.
+MODEL_MARGIN_TARGET = 0.80
+MODEL_MARGIN_TRIGGER = 0.90
 RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
 TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
 LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "quiet_alert", "fullrate", "twin_exec", "mainnet")
@@ -197,14 +202,43 @@ def note_error(where: str, e: BaseException) -> bool:
 
 
 class Cache:
-    """Values recomputed when their time-to-live passes or a watched file changes."""
+    """Values recomputed when their time-to-live passes or a watched file changes. One build at a time per key (2026-11-18 review: a cold
+    cache or a changed watched file sent every request at once into the same build, eight account reads for eight requests): while one
+    caller builds, the others get the value from before if there is one no older than STALE_MAX (it is served, stale or built for a
+    watched file since changed, while the new one is built), or wait for the build and get its value, or the exception it raised.
+
+    A build (fn) must not CACHE.get its own key: it would build it again inside itself. The per-key lock is reentrant so that mistake
+    costs a second build instead of a thread waiting on itself for ever. Builds of other keys are fine (the desk's liquidity build reads
+    the cached account), as long as no two keys' builds wait on each other from two threads."""
 
     def __init__(self):
         self._d: Dict[str, Tuple[float, Any, Any]] = {}
         self._busy: set = set()
         self._lock = threading.Lock()
+        self._keys: Dict[str, threading.RLock] = {}
+        self._gen: Dict[str, int] = {}                      # key -> the number of the latest build started
+        self._failed: Dict[str, Tuple[int, BaseException]] = {}   # key -> (that build's number, what it raised), until one succeeds
 
     STALE_MAX = 600.0      # a value up to this old is served at once while a fresh one is built; older, the caller waits
+
+    def _key_lock(self, key: str):
+        with self._lock:
+            return self._keys.setdefault(key, threading.RLock())
+
+    def _build(self, key: str, fn: Callable[[], Any], sig) -> Any:
+        """Run fn with the key's lock held by the caller; record the value, or the failure for the callers waiting on this build."""
+        with self._lock:
+            g = self._gen[key] = self._gen.get(key, 0) + 1
+        try:
+            val = fn()
+        except Exception as e:
+            with self._lock:
+                self._failed[key] = (g, e)
+            raise
+        with self._lock:
+            self._d[key] = (now_utc(), val, sig)
+            self._failed.pop(key, None)
+        return val
 
     def get(self, key: str, ttl: float, fn: Callable[[], Any], watch: Optional[List[Path]] = None):
         sig = tuple(mtime(p) for p in watch) if watch else None
@@ -220,10 +254,14 @@ class Cache:
                     self._busy.add(key)
                 if not busy:
                     def refresh():
+                        kl = self._key_lock(key)
                         try:
-                            v = fn()
-                            with self._lock:
-                                self._d[key] = (now_utc(), v, sig)
+                            if not kl.acquire(blocking=False):   # a build of this key is running already: its value is the refresh
+                                return
+                            try:
+                                self._build(key, fn, sig)
+                            finally:
+                                kl.release()
                         except Exception as e:               # the stale value stands; the failure is on record, once
                             note_error(f"cache:{key}", e)
                         finally:
@@ -231,10 +269,33 @@ class Cache:
                                 self._busy.discard(key)
                     threading.Thread(target=refresh, daemon=True, name=f"cache:{key}").start()
                 return hit[1]
-        val = fn()
-        with self._lock:
-            self._d[key] = (now_utc(), val, sig)
-        return val
+        kl = self._key_lock(key)
+        if not kl.acquire(blocking=False):
+            # Another caller is building this key. The value from before, at once, while it is no older than STALE_MAX (also when a
+            # watched file changed since: the new one is a moment away); otherwise wait for that build.
+            if hit is not None and now_utc() - hit[0] < max(ttl, self.STALE_MAX):
+                return hit[1]
+            with self._lock:
+                waited_on = self._gen.get(key, 0)                # the build running now
+            kl.acquire()
+            try:
+                with self._lock:
+                    done, failed = self._d.get(key), self._failed.get(key)
+                if failed is not None and failed[0] == waited_on:
+                    raise failed[1]                              # the build waited on failed: its error, not a second build in a row
+                if done is not None and done is not hit and (sig is None or done[2] == sig):
+                    return done[1]
+                return self._build(key, fn, sig)                 # built for another file state, or nothing recorded: build here
+            finally:
+                kl.release()
+        try:
+            with self._lock:
+                done = self._d.get(key)
+            if done is not None and done is not hit and (sig is None or done[2] == sig) and now_utc() - done[0] < ttl:
+                return done[1]                               # built by another caller a moment ago
+            return self._build(key, fn, sig)
+        finally:
+            kl.release()
 
     def clear(self) -> None:
         """Forget every value: the next request of each builds it fresh (after the owner's reset, so no page shows the old count)."""
@@ -426,6 +487,8 @@ def runner_summary(name: str) -> dict:
         "day_return": (eq_now / day_start - 1) if (eq_now and day_start) else None,
         "max_dd": _dd(curve),
         "margin_use": fnum(fast.get("margin_use")) if fast.get("margin_use") is not None else fnum(last.get("margin_use")),
+        # what the hourly margin watch acts on (see MODEL_MARGIN_TRIGGER); only a stack runner has the watch (its last_run has margin_use)
+        "margin_trigger": fnum(last.get("margin_trigger")) or (MODEL_MARGIN_TRIGGER if last.get("margin_use") is not None else None),
         "funding_paid": fnum(last.get("funding_paid")),
         "hedge_gap": fnum(last.get("hedge_gap")),
         "status": last.get("status"), "trigger": last.get("trigger"), "ran": last.get("ran"), "last_traded": last.get("last_traded"),
@@ -545,6 +608,12 @@ def glide_wait() -> Optional[str]:
     cur, at = fnum(_first_line(TESTNET / "gear.txt"), 1.0), fnum(st.get("gear"))
     if at is None or abs(at - cur) > 1e-9:
         return f"the testnet copy's last ok pass ran at gear {at}, not the current {cur:g}"
+    tr = jload(EXEC / runner / TESTNET_SUB / "gear_traded.json")      # stack_testnet.GEAR_TRADED: a full cycle reached its orders
+    traded = parse_ts(tr.get("at"))
+    if traded is None or traded < last:                  # an ok pass that only watched, or whose cycle held before its orders, traded no step
+        return "the testnet copy has not traded since the last step (an ok pass that only watched or held does not count)"
+    if fnum(tr.get("gear")) is None or abs(fnum(tr.get("gear")) - cur) > 1e-9:
+        return f"the testnet copy last traded at gear {tr.get('gear')}, not the current {cur:g}"
     return None
 
 
@@ -1612,7 +1681,7 @@ def overview() -> dict:
         tn["ran"] = (t.get("status") or {}).get("ran")
         tn["gap"] = {k: (t.get("gap") or {}).get(k) for k in ("testnet_return", "paper_return_modelled", "gap_to_paper", "hours", "to")}
         s = t.get("summary") or {}
-        tn.update({"equity": s.get("equity"), "drawdown": s.get("drawdown"), "margin_use": s.get("margin_use"), "day_pnl": s.get("day_pnl"),
+        tn.update({"equity": s.get("equity"), "drawdown": s.get("drawdown"), "margin_use": s.get("margin_use"), "margin_trigger": s.get("margin_trigger"), "day_pnl": s.get("day_pnl"),
                    "flags_runner": s.get("flags"), "fast": s.get("fast")})
     except Exception as e:
         tn = {"error": f"{type(e).__name__}: {e}"}

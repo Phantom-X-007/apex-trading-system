@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from .trials import REGISTRY_TRIALS
 from . import hl_xyz as x
 from .maker_exec import Market, simulate
 from .tape_io import hour_path, read_path
@@ -47,12 +48,23 @@ RULES = {
                    "what": "twin_maker at a third of the gap: in at 0.30 %, out at 0.10 %, since the real cost is a few basis points."},
 }
 CONTROLS = 30
-TRIALS = 252
+TRIALS = REGISTRY_TRIALS                 # HL_EDGE 95: the registry's count (apex/trials.py); was 252
 
 
 # ------------------------------------------------------------------------------------------------ data
 def hours(start: pd.Timestamp, end: pd.Timestamp) -> List[pd.Timestamp]:
     return list(pd.date_range(start.floor("h"), end.floor("h"), freq="h"))
+
+
+COVER_MIN = 5                     # lane F: an hour's bbo must start within this many minutes of the hour and end within it of the next
+
+
+def covers_hour(d: pd.DataFrame, h: pd.Timestamp) -> bool:
+    """Whether a recorded hour runs from near its start to near its end (the bbo ticks every few seconds while the recorder runs)."""
+    if not len(d) or "time" not in d:
+        return False
+    t = pd.to_datetime(d["time"], unit="ms") if np.issubdtype(d["time"].dtype, np.number) else pd.to_datetime(d["time"])
+    return t.min() <= h + pd.Timedelta(minutes=COVER_MIN) and t.max() >= h + pd.Timedelta(minutes=60 - COVER_MIN)
 
 
 def _cached(kind: str, h: pd.Timestamp, root: Path, cache: Path, coins: Sequence[str]) -> Optional[pd.DataFrame]:
@@ -62,8 +74,11 @@ def _cached(kind: str, h: pd.Timestamp, root: Path, cache: Path, coins: Sequence
         return None
     finished = h + pd.Timedelta(hours=1, minutes=5) < pd.Timestamp.now(tz="UTC").tz_localize(None)
     c = Path(cache) / kind / h.strftime("%Y-%m-%d") / f"{h:%H}.parquet"
-    if finished and c.exists():
-        return pd.read_parquet(c)
+    if finished and c.exists() and c.stat().st_mtime >= src.stat().st_mtime:      # lane F: a source written after the cache was made is read again
+        try:
+            return pd.read_parquet(c)
+        except Exception:                                      # a torn cache file: read the source again
+            pass
     try:
         d = read_path(src, low_memory=False)
     except Exception:                                          # a file cut by a reboot: the hour counts as missing
@@ -71,6 +86,8 @@ def _cached(kind: str, h: pd.Timestamp, root: Path, cache: Path, coins: Sequence
     d = d[d["coin"].isin(coins)].reset_index(drop=True)
     if kind == "trades" and len(d):
         d = d.drop_duplicates(subset=["coin", "tid"], keep="first")      # each connection replays recent trades
+    if finished and kind == "bbo" and not covers_hour(d, h):
+        finished = False                                       # lane F: a partly recorded hour is not cached as complete; it is read fresh each time
     if finished:
         c.parent.mkdir(parents=True, exist_ok=True)
         tmp = c.with_suffix(".tmp")

@@ -15,6 +15,7 @@ import hmac
 import json
 import mimetypes
 import os
+import re
 import secrets
 import socket
 import sys
@@ -38,7 +39,46 @@ TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
 VERSION = "1.0.0"
-OWNER_ONLY = ("/api/log", "/api/audit", "/api/account/raw")     # raw logs, the control audit trail and the exchange's raw answer: not for view-only links
+OWNER_ONLY = ("/api/log", "/api/audit", "/api/account/raw", "/api/latency")   # raw logs, the control audit trail, the exchange's raw answer and
+                                                                                # a probe that sends requests to the exchange: not for view-only links
+# What a view-only (team) link is not shown of an account the desk reads: the exchange's raw answer, every closed position at original
+# entries (the accounting export's), the deposits and withdrawals, and the exchange's full value history (2026-11-18 review: the desk
+# handed a team link what /api/account/raw refuses it).
+VIEWER_DROP = ("raw", "closed_all", "transfers", "history")
+_ADDR = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")      # an address, not the start of a 64-digit hash
+
+
+def mask_addresses(o):
+    """Every full 0x address in o as the portfolio page shows it to anyone: its first six and last four characters."""
+    if isinstance(o, str):
+        return _ADDR.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], o)
+    if isinstance(o, dict):
+        return {k: mask_addresses(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [mask_addresses(v) for v in o]
+    return o
+
+
+def for_viewer(path: str, obj):
+    """The answer a view-only link gets: the owner's, less what only the owner sees. Never changes obj (it can be a cached value)."""
+    if not isinstance(obj, dict):
+        return obj
+    out = dict(obj)
+    if path == "/api/desk":
+        for k in ("live", "mainnet"):
+            a = out.get(k)
+            if isinstance(a, dict):
+                a = {kk: v for kk, v in a.items() if kk not in VIEWER_DROP}
+                if isinstance(a.get("flows"), dict):          # when money moved in or out, and how much: the ledger again
+                    a["flows"] = {kk: v for kk, v in a["flows"].items() if kk != "events"}
+                out[k] = a
+        out = mask_addresses(out)
+    elif path in ("/api/mainnet", "/api/testnet", "/api/testnet/live"):
+        out = mask_addresses(out)
+    if isinstance(out.get("machine"), dict):                   # the PC's folder path (overview, services)
+        out["machine"] = {k: v for k, v in out["machine"].items() if k != "root"}
+    return out
+
 
 
 def app_build() -> int:
@@ -143,7 +183,7 @@ def routes():
         "/api/mainnet/liquidity": lambda q: T.mainnet_liquidity(),
         "/api/testnet/markets": lambda q: T.testnet_markets(),
         "/api/builder/check": lambda q: T.builder_check(),
-        "/api/latency": lambda q: T.latency_probe(),
+        "/api/latency": lambda q: D.CACHE.get("latency", 30, T.latency_probe),     # eight requests to the exchange: at most one probe in 30 s
         "/api/account/raw": lambda q: {"raw": (T.live_account() or {}).get("raw")},
         "/api/portfolio": lambda q: PF.page(),
         "/api/mainnet": lambda q: D.mainnet(),
@@ -345,7 +385,8 @@ class Handler(BaseHTTPRequestHandler):
             if fn is None:
                 return self._json(404, {"error": "not found"})
             try:
-                return self._json(200, fn(q))
+                res = fn(q)
+                return self._json(200, res if hrole == "owner" else for_viewer(url.path, res))
             except KeyError as e:
                 return self._json(404, {"error": str(e).strip("'\"")})
             except Exception as e:

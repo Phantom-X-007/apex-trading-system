@@ -71,7 +71,14 @@ def verdicts(shadow: Path) -> Dict[str, str]:
 RUNNERS: Tuple[Tuple[str, str], ...] = (("paper", "hl_core"), ("stack", "full_stack"), ("stack_c", "full_stack_c"), ("stack_n", "full_stack_n"),
                                         ("stack_max", "full_stack_max"), ("stack_max_1k", ""), ("stack_lab", ""), ("stack_max/testnet", ""),
                                         ("stack_max_1k/testnet", ""), ("stack/testnet", ""))   # stack/testnet: the account from 2026-11-13 (section 71)     # stack_max_1k: the $1,000 copy's paper twin, not a scored book (section 69)
-TRANSFER = 0.10              # one cycle's equity change past this is a deposit or withdrawal, not a return (the day limit is 8 %)
+TRANSFER = 0.10              # a cycle's equity change past this, AT a recorded reset of the count, is read as the reset's re-funding (HL_EDGE 95)
+RESET_EVENTS = ("reset", "transfer", "deposit", "withdrawal", "refund")
+# HL_EDGE 95 (FOUNDRY audit 2026-11-18). Until then any cycle move over 10 % was dropped as a "transfer", so a real 10 %+ loss in one cycle vanished
+# from a runner's return and drawdown. Now a move is left out only where an explicit event says the equity was reset or moved:
+#   - a journal line that says so: "event" one of RESET_EVENTS, or a truthy "reset"/"transfer" key: the move up to that line is left out, any size;
+#   - for a testnet copy, a reset of its count by the owner in state/app/desk.json (testnet_since, previous_resets[].testnet_since): a move over
+#     TRANSFER across that time is left out (the testnet account is re-funded at such resets; nothing smaller is assumed to be a transfer).
+# No other source of such events exists (paper runners write none). Every move left out is listed; every other move, however large, is P&L.
 STALE_H = 2.0                # a runner whose journal was last written longer ago than this shows its equity as stale
 LATE_H = 26.0                # ...but the word "stale" (which the daily report lists as a problem) only past a day: the stacks trade daily,
                              # so 2-26 h is normal and every morning's report flagged all runners (seen 2026-11-13)
@@ -86,25 +93,41 @@ def _now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC").tz_localize(None)
 
 
+def desk_resets(desk: Path) -> List[pd.Timestamp]:
+    """The testnet count's resets the owner recorded (apex/app/trading.reset_record): the current testnet_since and each previous one."""
+    d = _json(Path(desk))
+    out = []
+    for r in [d] + list(d.get("previous_resets") or []):
+        try:
+            if r.get("testnet_since"):
+                out.append(_naive_utc(r["testnet_since"]))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return sorted(out)
+
+
 def runner_row(journal: Path, since: Optional[pd.Timestamp] = None, until: Optional[pd.Timestamp] = None,
-               now: Optional[pd.Timestamp] = None) -> Optional[dict]:
+               now: Optional[pd.Timestamp] = None, resets: Optional[List[pd.Timestamp]] = None) -> Optional[dict]:
     """An order runner's own record from its journal: the orders it sent at the prices of the hour, funding charged, at the size it really holds.
     since/until cut it to a span: from its last cycle at or before since (its equity then) to its last cycle at or before until.
     stale: the journal's last write is older than STALE_H hours, so its equity is that old (a paper runner writes only when it trades)."""
     import json
     if not Path(journal).exists():
         return None
-    eq, wrote = [], None
+    eq, wrote, marked = [], None, []
     for line in Path(journal).read_text(encoding="utf-8").splitlines():
         try:
             j = json.loads(line)
             if j.get("ran"):
                 t = _naive_utc(j["ran"])
                 wrote = t if wrote is None or t > wrote else wrote
+                if str(j.get("event") or "").lower() in RESET_EVENTS or j.get("reset") or j.get("transfer"):
+                    marked.append(t)                       # an explicit reset or transfer, written by the runner
             if j.get("equity") and j.get("ran"):
                 eq.append((_naive_utc(j["ran"]), float(j["equity"])))
         except (ValueError, TypeError):
             continue
+    resets = [_naive_utc(r) for r in (resets or [])]
     if since is not None:
         since = _naive_utc(since)
         base = [e for e in eq if e[0] <= since][-1:]
@@ -113,18 +136,24 @@ def runner_row(journal: Path, since: Optional[pd.Timestamp] = None, until: Optio
         eq = [e for e in eq if e[0] <= _naive_utc(until)]
     if len(eq) < 2:
         return None
-    level, peak, dd, moved = 1.0, 1.0, 0.0, 0
-    for (_, a), (_, b) in zip(eq, eq[1:]):
-        if abs(b / a - 1) > TRANSFER:
+    level, peak, dd, moved, dropped, big_kept = 1.0, 1.0, 0.0, 0, [], 0
+    for (ta, a), (tb, b) in zip(eq, eq[1:]):
+        move = b / a - 1
+        said = any(ta < m <= tb for m in marked)
+        at_reset = abs(move) > TRANSFER and any(ta < r <= tb for r in resets)
+        if said or at_reset:
             moved += 1
+            dropped.append({"from": ta, "to": tb, "move": move, "why": "journal event" if said else "testnet count reset"})
             continue
+        big_kept += abs(move) > TRANSFER
         level *= b / a
         peak = max(peak, level)
         dd = max(dd, 1 - level / peak)
     now = _naive_utc(now) if now is not None else _now()
     age = (now - wrote).total_seconds() / 3600 if wrote is not None else None
     return {"start": eq[0][0], "last": eq[-1][0], "days": (eq[-1][0] - eq[0][0]).total_seconds() / 86400, "total": level - 1, "dd": dd,
-            "equity": eq[-1][1], "transfers": moved, "last_write": wrote, "age_h": age, "stale": age is not None and age > STALE_H}
+            "equity": eq[-1][1], "transfers": moved, "dropped": dropped, "large_moves_kept": big_kept,
+            "last_write": wrote, "age_h": age, "stale": age is not None and age > STALE_H}
 
 
 def same_span_lines(name: str, r: dict, exec_dir: Path, now: Optional[pd.Timestamp] = None) -> List[str]:
@@ -155,13 +184,15 @@ def runner_lines(shadow: Path = SHADOW, exec_dir: Optional[Path] = None, now: Op
     """The order runners beside the scored book each one follows. They differ: the runners cut the weekend fade for the stress test and fit margin."""
     exec_dir = Path(exec_dir) if exec_dir is not None else Path(shadow).parent.parent / "hl_core_exec"
     out = []
+    desk = Path(exec_dir).parent / "app" / "desk.json"
     for name, book in RUNNERS:
-        r = runner_row(exec_dir / name / "journal.jsonl", now=now)
+        r = runner_row(exec_dir / name / "journal.jsonl", now=now, resets=desk_resets(desk) if name.endswith("/testnet") else None)
         if r is None:
             continue
         scored = row(book, book, shadow) if book else None
         tail = f"  scored {book} {scored['total']:+.2%} over {scored['days']} days" if scored else ""
         tail += f"  ({r['transfers']} transfer left out)" if r["transfers"] else ""
+        tail += f"  ({r['large_moves_kept']} cycle move over {TRANSFER:.0%} kept as P&L: no reset recorded)" if r["large_moves_kept"] else ""
         ended = name.endswith("/testnet") and _json(exec_dir / name / "testnet_status.json").get("status") == "handed_over"
         if ended:                                      # a copy handed to another runner has no more cycles to come: not stale
             tail += f"  record ended {r['last_write']:%m-%d %H:%M} UTC, handed over to {_json(exec_dir / name / 'testnet_status.json').get('to')}"
@@ -170,6 +201,7 @@ def runner_lines(shadow: Path = SHADOW, exec_dir: Optional[Path] = None, now: Op
         elif r["stale"]:
             tail += f"  equity as of {r['last_write']:%m-%d %H:%M} UTC, stale ({r['age_h']:.1f} h): no trade in over a day"
         out.append(f"{name:18s} {r['days']:5.1f} {r['total']:+9.2%} {r['dd']:8.2%}  equity {r['equity']:>10,.2f}{tail}")
+        out += [f"  left out: {x['move']:+.1%} from {x['from']:%m-%d %H:%M} to {x['to']:%m-%d %H:%M} UTC ({x['why']})" for x in r["dropped"]]
         if name.endswith("/testnet"):
             out += same_span_lines(name, r, exec_dir, now)
     if out:

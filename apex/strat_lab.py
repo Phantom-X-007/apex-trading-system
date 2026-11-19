@@ -29,7 +29,7 @@ import math
 from concurrent.futures import ProcessPoolExecutor
 from itertools import product
 from pathlib import Path
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -119,15 +119,23 @@ def filtered(side: pd.Series, d: pd.DataFrame, f: str) -> pd.Series:
     return side
 
 
-def simulate(d: pd.DataFrame, side: pd.Series, exit_mode: str, hold: int) -> pd.DataFrame:
-    """One position per coin. A signal on a close fills at the next open; an opposite one reverses. Stop before target inside a bar."""
+def simulate(d: pd.DataFrame, side: pd.Series, exit_mode: str, hold: int, rate: Optional[pd.Series] = None) -> pd.DataFrame:
+    """One position per coin. A signal on a close fills at the next open; an opposite one reverses. Stop before target inside a bar.
+    Each trade row also carries exit, the end of the span it was held for funding (an exit at a bar's open: that open; at its close: the bar's end;
+    a stop or target inside a bar: just before the bar's end, so the settlements inside that bar are charged and the one at its end is not), and
+    fund, the Hyperliquid funding settled in (entry, exit] on the position (HL_EDGE 95; 0 without `rate`). attrs open_fund: the same for the
+    position still open, through the last bar's end."""
     o, h, l, c = (d[k].to_numpy(float) for k in ("open", "high", "low", "close"))
     a = g.atr(d, 14).to_numpy()
     s = side.to_numpy()
     rows, pos, px, stop, tgt, best, i0 = [], 0, 0.0, 0.0, 0.0, 0.0, 0
+    bar = (d.index[1:] - d.index[:-1]).min() if len(d) > 1 else pd.Timedelta(hours=1)
+    at = {"open": pd.Timedelta(0), "close": bar, "inside": bar - pd.Timedelta(milliseconds=1)}
+    paid = g.settler(rate)
 
-    def close(i, ex):
-        rows.append((d.index[i0], pos, pos * (ex / px - 1)))
+    def close(i, ex, when="open"):
+        end = d.index[i] + at[when]
+        rows.append((d.index[i0], pos, pos * (ex / px - 1), end, -pos * paid(d.index[i0], end) if rate is not None else 0.0))
 
     for i in range(1, len(d)):
         want = s[i - 1]
@@ -141,11 +149,11 @@ def simulate(d: pd.DataFrame, side: pd.Series, exit_mode: str, hold: int) -> pd.
         if pos == 0:
             continue
         if stop is not None and ((l[i] <= stop) if pos > 0 else (h[i] >= stop)):
-            close(i, min(o[i], stop) if pos > 0 else max(o[i], stop))
+            close(i, min(o[i], stop) if pos > 0 else max(o[i], stop), "inside")
             pos = 0
             continue
         if tgt is not None and ((h[i] >= tgt) if pos > 0 else (l[i] <= tgt)):
-            close(i, max(o[i], tgt) if pos > 0 else min(o[i], tgt))
+            close(i, max(o[i], tgt) if pos > 0 else min(o[i], tgt), "inside")
             pos = 0
             continue
         if exit_mode == "trail":
@@ -153,11 +161,12 @@ def simulate(d: pd.DataFrame, side: pd.Series, exit_mode: str, hold: int) -> pd.
             trail = best - pos * 3 * atr_in
             stop = max(stop, trail) if pos > 0 else min(stop, trail)
         if exit_mode == "hold" and i - i0 + 1 >= hold:
-            close(i, c[i])
+            close(i, c[i], "close")
             pos = 0
-    out = pd.DataFrame(rows, columns=["time", "side", "gross"])
+    out = pd.DataFrame(rows, columns=["time", "side", "gross", "exit", "fund"])
     out.attrs["pos"] = int(pos)                              # the position still open after the last bar: what a live runner holds now
     out.attrs["since"] = d.index[i0] if pos else None        # its entry bar: a trade is booked on its entry day, so that day is not final yet
+    out.attrs["open_fund"] = (-pos * paid(d.index[i0], d.index[-1] + bar)) if (pos and rate is not None) else 0.0
     return out
 
 
@@ -166,7 +175,8 @@ def basket(trades: Dict[str, pd.DataFrame], start, end) -> pd.Series:
     tot = pd.Series(0.0, index=days)
     for t in trades.values():
         if len(t):
-            r = (t["gross"] - COST_BP * 1e-4).groupby(t["time"].dt.floor("D")).sum()
+            f = t["fund"].fillna(0.0) if "fund" in t else 0.0          # funding booked with the trade, as its cost is (0 when not given rates)
+            r = (t["gross"] + f - COST_BP * 1e-4).groupby(t["time"].dt.floor("D")).sum()
             tot = tot.add(r.reindex(days, fill_value=0.0), fill_value=0.0)
     return tot / max(len(trades), 1)
 
@@ -193,6 +203,7 @@ def _variant(job):
 def _control(job):
     fam, tf, ex, flt, root, seed = job[:6]
     start = pd.Timestamp(job[6]) if len(job) > 6 and job[6] else None      # a forward verdict counts only trades from its own start
+    fund_dirs = job[7] if len(job) > 7 and job[7] else None                # (feed, own): the forward controls pay funding as the record does
     data = load(Path(root))
     rng = np.random.default_rng(seed)
     trades = {}
@@ -201,7 +212,11 @@ def _control(job):
         real = filtered(FAMILIES[fam](d).reindex(d.index).fillna(0).astype(int), d, flt)
         rate = float((real != 0).mean())
         fake = pd.Series(np.where(rng.random(len(d)) < rate, rng.choice([-1, 1], size=len(d)), 0), index=d.index)
-        t = simulate(d, filtered(fake, d, flt), ex, HOLD[tf])
+        fr = None
+        if fund_dirs:
+            from .fund.estate_shadow import _hl_funding
+            fr = _hl_funding(coin, Path(fund_dirs[0]), Path(fund_dirs[1]))
+        t = simulate(d, filtered(fake, d, flt), ex, HOLD[tf], fr)
         trades[coin] = t[t["time"] >= start] if start is not None else t
     idx = pd.concat(data.values()).index
     return sharpe(basket(trades, start if start is not None else idx.min(), idx.max()))

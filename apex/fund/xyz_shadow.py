@@ -54,17 +54,62 @@ def to_refresh(listed: Dict[str, List[dict]]) -> List[str]:
 BAR_LENGTH = {"h4": pd.Timedelta(hours=4), "d1": pd.Timedelta(days=1)}
 
 
+def moved_aside(coin: str, root: Path) -> bool:
+    """A file of this market was moved aside (unreadable) and none has replaced it: it must be fetched whole again."""
+    for kind in ("h4", "d1", "funding"):
+        f = x._file(coin, kind, root)
+        if not f.exists() and any(f.parent.glob(f"{f.name}.bad-*")):
+            return True
+    return False
+
+
+def stored_from(path: Path, notes: Optional[list] = None) -> int:
+    """Where a refresh of this file must start (ms): its last stored row, or 0 (the whole history) when it has none. Lane F, F-7: re-reading
+    only LOOK_BACK_DAYS left a permanent hole after a longer outage. A file that does not parse is moved aside, noted, and fetched whole
+    (fsutil.read_parquet_or_aside); one that cannot be opened now (OSError) is raised, so this market is skipped this pass."""
+    from ..fsutil import read_parquet_or_aside
+    old = read_parquet_or_aside(path, notes)
+    return int(old.index.max().timestamp() * 1000) if old is not None and len(old) else 0
+
+
+BAR_STOP_DAYS = 2                      # a market whose last 4-hour bar is this far behind the newest market's has stopped (delisted)
+
+
+BAR_MIN_USD = 1e5                      # the lowest volume floor any builder book trades at (statarb.MIN_USD; hl_xyz.MIN_USD is 1e6)
+
+
+def bars_complete_until(d: Dict[str, object], min_usd: float = BAR_MIN_USD) -> Optional[pd.Timestamp]:
+    """Lane F, F-1: the first day whose bars are not all on disk. A day is complete once its last 4-hour bar (20:00) is stored for every leg:
+    every market in H4 that a book can trade (trailing median daily volume at least min_usd, when volumes are given; a thin market no book
+    may trade does not hold the others, review of lane F item 7) and that has not stopped (last bar within BAR_STOP_DAYS of the newest).
+    None when there are no bars."""
+    C = d.get("H4")
+    if C is None or not len(C):
+        return None
+    Q = d.get("Q")
+    if Q is not None and len(Q):
+        med = x.median_usd(Q).ffill().iloc[-1]
+        C = C[[c for c in C.columns if c in med.index and med[c] >= min_usd]]
+        if not C.shape[1]:
+            return None
+    last = C.apply(lambda c: c.last_valid_index()).dropna()
+    if not len(last):
+        return None
+    last = pd.to_datetime(last)
+    live = last[last >= last.max() - pd.Timedelta(days=BAR_STOP_DAYS)]
+    return (live.min() + pd.Timedelta(hours=4)).floor("D")
+
+
 def _merge(path: Path, new: pd.DataFrame, last_open: Optional[pd.Timestamp] = None) -> None:
     """last_open: the newest bar that has closed. A stored bar after it was saved while forming by an older version, and is dropped."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        new = pd.concat([pd.read_parquet(path), new])
+    from ..fsutil import read_parquet_or_aside, write_parquet
+    old = read_parquet_or_aside(path)                         # lane F review: a torn file is moved aside, not concatenated or raised every hour
+    if old is not None:
+        new = pd.concat([old, new])
     new = new[~new.index.duplicated(keep="last")].sort_index()
     if last_open is not None:
         new = new[new.index <= last_open]
-    tmp = path.with_suffix(".tmp")
-    new.to_parquet(tmp)
-    tmp.replace(path)
+    write_parquet(new, path)
 
 
 def refresh(now: pd.Timestamp, root: Path = x.ROOT, budget_s: float = BUDGET_S, fetch_meta: Callable = x.markets, candles: Callable = x._candles, funding: Callable = x._funding, clock: Callable = time.monotonic) -> bool:
@@ -79,20 +124,27 @@ def refresh(now: pd.Timestamp, root: Path = x.ROOT, budget_s: float = BUDGET_S, 
     if state.get("day") != day:
         listed = {dex: fetch_meta(dex) for dex in x.DEXES}
         (root / "universe.json").write_text(json.dumps(listed), encoding="utf-8")
-        state = {"day": day, "done": []}
+        state = {"day": day, "done": [], **({"complete": state["complete"]} if state.get("complete") else {})}
     listed = json.loads((root / "universe.json").read_text(encoding="utf-8"))
     since = int((now - pd.Timedelta(days=LOOK_BACK_DAYS)).timestamp() * 1000)
     began = clock()
     ok = True
+    notes: list = []
     for coin in to_refresh(listed):
-        if coin in state["done"]:
+        if coin in state["done"] and not moved_aside(coin, root):          # a file moved aside since is fetched again the same day
             continue
         if clock() - began >= budget_s:
             ok = False
             break
-        new = not x._file(coin, "d1", root).exists()         # a market listed since yesterday needs its whole short history
-        start = 0 if new else since
+        new = not x._file(coin, "d1", root).exists()         # a market listed since yesterday (or whose file was moved aside) needs its whole history
+        skip = False
         for kind, fetch in (("h4", lambda c, s: candles(c, "4h", s)), ("d1", lambda c, s: candles(c, "1d", s)), ("funding", funding)):
+            try:
+                start = 0 if new else min(since, stored_from(x._file(coin, kind, root), notes))   # lane F, F-7: from the last stored row
+            except OSError as e:                             # cannot be opened now: this market waits for the next pass, the day is not complete
+                notes.append(f"{coin} {kind}: {type(e).__name__}, skipped this pass")
+                skip, ok = True, False
+                break
             try:
                 d = fetch(coin, start)
             except (KeyError, ValueError):                   # no rows for this market in this window
@@ -101,8 +153,19 @@ def refresh(now: pd.Timestamp, root: Path = x.ROOT, budget_s: float = BUDGET_S, 
             if last_open is not None and len(d):
                 d = d[d.index <= last_open]                  # only bars that have closed: a forming bar's close is not a close
             if len(d):
-                _merge(x._file(coin, kind, root), d, last_open)
-        state["done"].append(coin)
+                try:
+                    _merge(x._file(coin, kind, root), d, last_open)
+                except OSError as e:                         # held by another process now: tried again next pass, the day is not complete
+                    notes.append(f"{coin} {kind}: {type(e).__name__} writing, skipped this pass")
+                    skip, ok = True, False
+                    break
+        if skip:
+            continue
+        if coin not in state["done"]:
+            state["done"].append(coin)
+    if ok:                                                    # every market read on `day`, after its midnight: bars through that midnight (HL_EDGE 95)
+        state["complete"] = day
+    state["notes"] = notes[-20:]                              # files moved aside or skipped this pass (lane F review)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(state), encoding="utf-8")
     tmp.replace(p)
@@ -187,12 +250,88 @@ def watch_growth(growth: pd.Series, state: Path) -> List[str]:
     return lost
 
 
-def score_stack_core(book: str, core_file: str, state: Path, now: pd.Timestamp, start: pd.Timestamp = START) -> Optional[dict]:
-    """Clusters 98 and 126. The core is written by the other scoring run, so until it has been, this waits."""
+def complete_until(root: Path = x.ROOT) -> Optional[pd.Timestamp]:
+    """HL_EDGE 95 (FOUNDRY audit 2026-11-18): the first day not yet safe to score from the builder bars. refresh() records in refresh.json the
+    last day on which every market was read (`complete`), after that day's midnight, so days before it have all their bars. A file from before
+    the key: its `day` counts when every market of universe.json is in `done`. None: no complete refresh recorded, so nothing is scored yet."""
+    p = Path(root) / "refresh.json"
+    try:
+        st = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if st.get("complete"):
+        return pd.Timestamp(st["complete"])
+    try:
+        listed = json.loads((Path(root) / "universe.json").read_text(encoding="utf-8"))
+        if st.get("day") and set(to_refresh(listed)) <= set(st.get("done", [])):
+            return pd.Timestamp(st["day"])
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+STOP_DAYS = 5                    # HL_EDGE 95: a composite's component this many days behind the newest has stopped: it adds 0, flagged
+
+
+def held_back(r: pd.Series, *parts: Optional[pd.Series], until: Optional[pd.Timestamp] = None, names=None,
+              flags: Optional[dict] = None) -> pd.Series:
+    """HL_EDGE 95: a composite book's days only through the last day every started component has stored, and before `until`. Until then a
+    component that lagged was read as 0 for that day (fillna), and the day was frozen so; now the day waits for it. A component that has not
+    started (no file, or no day yet) adds nothing, as before. A component more than STOP_DAYS behind the newest has stopped: it no longer holds
+    the composite back (it adds 0 from its last day, as the caller's fillna gives) and is named in flags[name] = its last day."""
+    ends = [(i, p.index.max()) for i, p in enumerate(parts) if p is not None and len(p)]
+    if ends:
+        newest = max(e for _, e in ends)
+        live = []
+        for i, e in ends:
+            if newest - e > pd.Timedelta(days=STOP_DAYS):
+                if flags is not None:
+                    flags[names[i] if names else f"part {i}"] = str(e.date())
+            else:
+                live.append(e)
+        r = r[r.index <= min(live)]
+    if until is not None:
+        r = r[r.index < until]
+    return r
+
+
+FADE_OK = "weekend_fade_ok.json"   # when weekend_fade was last scored without a fault
+
+
+def fade_until(state: Path, root: Optional[Path], now: pd.Timestamp, fade_ok: bool, out: dict) -> Optional[pd.Timestamp]:
+    """The first day the fade composites may not store yet (HL_EDGE 95). With the fade scored this run: the first day whose builder bars are not
+    complete (complete_until). With the fade not scored this run, or no complete refresh: hold everything (Timestamp.min). But a fade more
+    than STOP_DAYS without a complete scoring has stopped: the composites no longer wait for it (it adds 0, as a weekend with no fade does)
+    and it is named in out["stopped_components"]. root None (a direct call): no cut."""
+    if root is None:
+        return None
+    p = Path(state) / FADE_OK
+    until = complete_until(root)
+    if fade_ok and until is not None:
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ran": now.isoformat(timespec="seconds"), "complete_until": str(until.date())}), encoding="utf-8")
+        tmp.replace(p)
+        if now.floor("D") - until <= pd.Timedelta(days=STOP_DAYS):
+            return until
+    else:
+        try:
+            last_ok = pd.Timestamp(json.loads(p.read_text(encoding="utf-8"))["ran"])
+        except (OSError, ValueError, KeyError):
+            last_ok = None
+        if last_ok is None or now - last_ok <= pd.Timedelta(days=STOP_DAYS):
+            return pd.Timestamp.min                        # a fault or a late refresh: wait for it (a first run with no record waits too)
+    out.setdefault("stopped_components", {})["fade composites"] = {"weekend_fade": str(until.date()) if until is not None else "no complete refresh"}
+    return None
+
+
+def score_stack_core(book: str, core_file: str, state: Path, now: pd.Timestamp, start: pd.Timestamp = START,
+                     until: Optional[pd.Timestamp] = None) -> Optional[dict]:
+    """Clusters 98 and 126. The core is written by the other scoring run, so until it has been, this waits. until (HL_EDGE 95): the first day
+    whose weekend fade may not be scored yet (complete_until); the core's days from it wait rather than be read as a weekend with no fade."""
     pm, fade = state / core_file, state / "weekend_fade_daily.parquet"
     if not (pm.exists() and fade.exists()):
         return None
-    core = pd.read_parquet(pm)["net"]
+    core = held_back(pd.read_parquet(pm)["net"], until=until)
     return verdict(book, append_days(state / f"{book}_daily.parquet", x.stack_return(core, pd.read_parquet(fade)["net"])), now, core, start)
 
 
@@ -209,7 +348,11 @@ def score_stack_u(state: Path, now: pd.Timestamp, start: pd.Timestamp = START, b
     if not (base.exists() and u.exists()):
         return None
     b = pd.read_parquet(base)["net"]
-    return verdict(book, append_days(state / f"{book}_daily.parquet", b + pd.read_parquet(u)["net"].reindex(b.index).fillna(0.0)), now, b, start)
+    un = pd.read_parquet(u)["net"]
+    flags: dict = {}
+    r = held_back(b + un.reindex(b.index).fillna(0.0), b, un, names=("full_stack_c", unlock_file), flags=flags)   # a lagging unlock book holds the day back (HL_EDGE 95)
+    out = verdict(book, append_days(state / f"{book}_daily.parquet", r), now, b, start)
+    return {**out, "stopped_components": flags} if flags else out
 
 
 def score_stack_max(state: Path, now: pd.Timestamp, start: pd.Timestamp = START) -> Optional[dict]:
@@ -218,11 +361,16 @@ def score_stack_max(state: Path, now: pd.Timestamp, start: pd.Timestamp = START)
     if not base.exists():
         return None
     b = pd.read_parquet(base)["net"]
-    r = b.copy()
+    r, parts, names = b.copy(), [b], ["full_stack_w"]
     for path, scale in ((state / "trend_daily.parquet", TREND_SCALE), (state / "xs_ml_net_daily.parquet", 1.0), (state.parent / "macro_shadow" / "daily.parquet", 1.0)):
         if path.exists():
-            r = r + scale * pd.read_parquet(path)["net"].reindex(r.index).fillna(0.0)
-    return verdict("full_stack_max", append_days(state / "full_stack_max_daily.parquet", r), now, b, start)
+            p = pd.read_parquet(path)["net"]
+            parts.append(p)
+            names.append(path.parent.name if path.name == "daily.parquet" else path.stem.replace("_daily", ""))
+            r = r + scale * p.reindex(r.index).fillna(0.0)        # before a book's first day it adds nothing; after a stopped one's last, nothing
+    flags: dict = {}
+    out = verdict("full_stack_max", append_days(state / "full_stack_max_daily.parquet", held_back(r, *parts, names=names, flags=flags)), now, b, start)
+    return {**out, "stopped_components": flags} if flags else out
 
 
 NEEDS_NEXT_DAY = ("xyz_carry", "xyz_crowd")          # their newest day has no next price yet, so the book reads as closed and is charged for it
@@ -238,18 +386,30 @@ def settled(name: str, r: pd.Series, now: pd.Timestamp) -> pd.Series:
     return r
 
 
-def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE) -> dict:
+def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, tape: Path = TAPE,
+          root: Optional[Path] = None) -> dict:
+    """root: the builder bars' folder, whose refresh.json says which days are complete (HL_EDGE 95); None for a direct call, which cuts nothing."""
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
-    books = {"weekend_fade": lambda: x.weekend_fade(d)[0], "night_fade": lambda: x.night_fade(d)[0], "overnight": lambda: x.overnight(d)[0], "xyz_carry": lambda: vol_target(x.carry(d)[0], TARGET_VOL, 365),
-             "xyz_crowd": lambda: vol_target(x.carry(d, flip=True)[0], TARGET_VOL, 365), "dex_gap": lambda: x.dex_gap(d)[0], "weekend_nh": lambda: x.weekend_fade(d, skip_holidays=True)[0],
+    # delist_exit (HL_EDGE 95): the forward records close a market whose data stops on the day it stops, at its last price plus slip_bp's max
+    books = {"weekend_fade": lambda: x.weekend_fade(d, delist_exit=True)[0], "night_fade": lambda: x.night_fade(d)[0], "overnight": lambda: x.overnight(d)[0],
+             "xyz_carry": lambda: vol_target(x.carry(d, delist_exit=True)[0], TARGET_VOL, 365),
+             "xyz_crowd": lambda: vol_target(x.carry(d, flip=True, delist_exit=True)[0], TARGET_VOL, 365), "dex_gap": lambda: x.dex_gap(d)[0],
+             "weekend_nh": lambda: x.weekend_fade(d, skip_holidays=True, delist_exit=True)[0],
              "twin_gap": lambda: x.twin_gap(d)[0], "lever_gap": lambda: x.lever_gap(d)[0], "premium_fade": lambda: x.premium_fade(d)[0]}
+    bars_until = bars_complete_until(d)                    # lane F, F-1: a day whose last 4-hour bar is not on disk for every leg waits
+    if d.get("unreadable"):                                # lane F review: a market file was unreadable and moved aside: nothing is stored
+        bars_until = None                                  # until the refresh has fetched it again
     plain = x.held(d)
+    plain = plain[plain.index < bars_until] if bars_until is not None else plain.iloc[:0]
     held = append_days(state / "overnight_held_daily.parquet", plain[plain.index >= start])
-    out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0}
+    out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0,
+                 "bars_complete_until": str(bars_until.date()) if bars_until is not None else None,
+                 **({"unreadable": d["unreadable"]} if d.get("unreadable") else {})}
     for name, fn in books.items():
         try:                                               # one book's fault must not cost the others a day of their record
             r = settled(name, fn(), now)
+            r = r[r.index < bars_until] if bars_until is not None else r.iloc[:0]
             kept = append_days(state / f"{name}_daily.parquet", r[r.index >= start])
             out[name] = verdict(name, kept, now, held if name == "overnight" else None, start)
         except Exception as e:
@@ -266,9 +426,10 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
                                     "return_assumed": round(float((1 + fade).prod() - 1), 5), "return_real": round(float((1 + after_real_costs(fade, rows)).prod() - 1), 5)}
     except Exception as e:                                 # a measurement must not stop the scores above from being saved
         out["fade_cost_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    until = fade_until(state, root, now, "weekend_fade" not in out.get("book_errors", {}), out)
     pm = state / "pm_core_10_daily.parquet"
     if pm.exists():                                        # written by the other scoring run. Until it has been, these wait
-        core = pd.read_parquet(pm)["net"]
+        core = held_back(pd.read_parquet(pm)["net"], until=until)
         for name, exposure in x.FADE_LEVELS:
             kept = append_days(state / f"{name}_daily.parquet", x.combine(core, pd.read_parquet(state / "weekend_fade_daily.parquet")["net"], exposure))
             out[name] = verdict(name, kept, now, core, start)
@@ -276,7 +437,7 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         out["full_stack"] = verdict("full_stack", append_days(state / "full_stack_daily.parquet", x.stack_return(core, fade_days)), now, core, start)
         out["stack_guard"] = verdict("stack_guard", append_days(state / "stack_guard_daily.parquet", x.stack_guard(core, fade_days)), now, core, start)
     for book, core_file in STACK_CORES:
-        done = score_stack_core(book, core_file, state, now, start)
+        done = score_stack_core(book, core_file, state, now, start, until)
         if done:
             out[book] = done
     for book, unlock_file in UNLOCK_STACKS:
@@ -286,6 +447,9 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
     most = score_stack_max(state, now, start)
     if most:
         out["full_stack_max"] = most
+    stopped = {b: v["stopped_components"] for b, v in out.items() if isinstance(v, dict) and v.get("stopped_components")}
+    if stopped:                                            # read by hl_status as a health line
+        out["stopped_components"] = {**out.get("stopped_components", {}), **stopped}
     tmp = state / "xyz_summary.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, indent=1))
@@ -301,4 +465,4 @@ def tick(now: Optional[pd.Timestamp] = None, root: Path = x.ROOT, state: Path = 
         return "not_due"
     if not refresh(now, root):
         return "refreshing"
-    return score(x.load(now, root), now, state)
+    return score(x.load(now, root), now, state, root=root)

@@ -122,7 +122,7 @@ def test_the_lock_keeps_the_fast_watch_out_while_the_hourly_pass_writes(tmp_path
             with se.state_lock(wait_s=0):
                 pass
     assert acts == [] and out["status"].startswith("skipped") and json.loads(hb.read_text(encoding="utf-8"))["status"].startswith("skipped")
-    assert fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a) or {}, runners=("stack",), mids_fn=lambda: dict(MIDS), heartbeat=hb)["status"] == "ok"
+    assert fw.run_pass(NOW, env={}, act=lambda *a: acts.append(a) or {}, runners=("stack",), mids_fn=lambda: dict(MIDS), heartbeat=hb, post=_offline_post)["status"] == "ok"
     assert len(acts) == 1
 
 
@@ -263,3 +263,61 @@ def test_a_unified_account_is_valued_by_its_spot_dollars_never_the_perp_part():
         return R({"balances": [{"coin": "USDC", "total": "500"}]}) if json["type"] == "spotClearinghouseState" else r
     with pytest.raises(RuntimeError, match="refusing to guess"):
         tn.account_value(short, "0xabc", mode="unifiedAccount")
+
+
+def _offline_post(*a, **k):
+    import requests
+    raise requests.ConnectionError("no network in tests")
+
+
+def test_the_testnet_copy_is_looked_at_without_its_paper_twins_record(tmp_path, monkeypatch):
+    """Lane G 10: run_pass looked at the testnet copy only beside a paper last_run.json; without it the heartbeat said ok, checking nothing."""
+    monkeypatch.setattr(se, "STATE_COMBO", tmp_path / "stack_combo")
+    t = book(tmp_path / "stack_combo" / "testnet")                     # the copy's own record; the paper twin has none
+    assert not (tmp_path / "stack_combo" / "last_run.json").exists()
+    seen = []
+    monkeypatch.setattr(fw, "mark_testnet", lambda d, *a, **k: seen.append(d) or fw.mark_paper(d, dict(MIDS)))
+    env = {"APEX_STACK_TESTNET": "stack_combo", "HL_TESTNET_ADDRESS": "0xabc", "HL_TESTNET_KEY": "k"}
+    beat = fw.run_pass(NOW, env=env, act=lambda *a: {}, runners=("stack_combo",), mids_fn=lambda: dict(MIDS), heartbeat=tmp_path / "hb.json",
+                       post=_offline_post)
+    assert seen == [t] and beat["runners"]["stack_combo/testnet"]["status"] == "ok" and "stack_combo" not in beat["runners"]
+
+
+def test_one_runner_raising_does_not_stop_the_others_or_the_heartbeat(tmp_path, monkeypatch):
+    """Lane G 11: any exception in one runner's look is that runner's error line; the rest are looked at and the heartbeat is written."""
+    monkeypatch.setattr(se, "STATE_C", tmp_path / "stack_c")
+    book(se.STATE)
+    book(tmp_path / "stack_c")
+    real = fw.check
+
+    def check(n, *a, **k):
+        if n == "stack":
+            raise KeyError("a damaged paper_venue.json")
+        return real(n, *a, **k)
+    monkeypatch.setattr(fw, "check", check)
+    hb = tmp_path / "hb.json"
+    beat = fw.run_pass(NOW, env={}, act=lambda *a: {}, runners=("stack", "stack_c"), mids_fn=lambda: dict(MIDS), heartbeat=hb, post=_offline_post)
+    assert beat["runners"]["stack"]["status"] == "error" and "KeyError" in beat["runners"]["stack"]["reason"]
+    assert beat["runners"]["stack_c"]["status"] == "ok" and json.loads(hb.read_text())["runners"]["stack"]["status"] == "error"
+    monkeypatch.setattr(fw, "mark_paper", lambda *a, **k: (_ for _ in ()).throw(ZeroDivisionError("bad mark")))
+    monkeypatch.setattr(fw, "check", real)
+    beat = fw.run_pass(NOW, env={}, act=lambda *a: {}, runners=("stack",), mids_fn=lambda: dict(MIDS), heartbeat=hb, post=_offline_post)
+    assert beat["runners"]["stack"]["status"] == "error" and "ZeroDivisionError" in beat["runners"]["stack"]["reason"]
+
+
+def test_a_holder_that_keeps_the_lock_is_alerted_not_taken_over(tmp_path):
+    """Review of lane A, round 4, 2: the OS lock is never taken over, so a hung holder must be seen. The fast watch keeps the time it
+    first found the lock held; hl_status alerts once that is past LOCK_HELD_MIN."""
+    book(se.STATE, peak=14_000.0)
+    hb = tmp_path / "fast_watch.json"
+    with se.state_lock():
+        first = fw.run_pass(NOW, env={}, act=lambda *a: {}, runners=("stack",), mids_fn=lambda: dict(MIDS), loop=True, heartbeat=hb)
+        later = fw.run_pass(NOW + pd.Timedelta(minutes=30), env={}, act=lambda *a: {}, runners=("stack",), mids_fn=lambda: dict(MIDS),
+                            loop=True, heartbeat=hb)
+    assert first["skipped_since"] == later["skipped_since"] == NOW.isoformat()
+    hb.rename(tmp_path / "x.json")
+    exec_dir = tmp_path / "exec"
+    exec_dir.mkdir()
+    (tmp_path / "x.json").rename(exec_dir / "fast_watch.json")
+    _, bad = hs.fast_watch_lines(exec_dir, NOW + pd.Timedelta(minutes=31))
+    assert any("lock has been held" in b for b in bad)

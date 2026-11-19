@@ -58,11 +58,16 @@ def text(desk: dict, notices: Optional[list] = None) -> str:
     full = desk.get("active") != "mainnet" and bool(F.get("ok"))             # the desk's default view is the full stack: so is this summary's
     dd = (f", drawdown {100 * risk['drawdown']:.1f}% of the {100 * risk['max_dd']:.0f}% stop" if risk.get("drawdown") is not None and risk.get("max_dd") else "")
     if full:
+        # the parts are counted the same way, so they sum: perp positions on the account (its dollar balances are not positions) and carried legs.
+        # The account's positions could not be read: its count, the total and the open P&L are "–", never 0.
         X = F.get("exposure") or {}
-        open_line = (f"Open: {len(F.get('open') or [])} positions ({X.get('account_positions', 0)} on the account, {F.get('legs', 0)} carried in simulation), "
+        na, nc = X.get("account_positions"), F.get("legs", 0) or 0
+        n = (na + nc) if isinstance(na, int) else None
+        open_line = (f"Open: {'–' if n is None else n} positions ({'–' if na is None else na} on the account, {nc} carried in simulation), "
                      f"P&L {_m(F.get('upnl'))}" + (f", leverage {X['leverage']:.2f}x full stack" if X.get("leverage") is not None else "") + dd)
     else:
-        open_line = (f"Open: {len(A.get('open') or [])} positions, P&L {_m(A.get('upnl'))}"
+        op = A.get("open")
+        open_line = (f"Open: {'–' if op is None else len(op)} positions, P&L {_m(A.get('upnl'))}"
                      + (f", leverage {risk['leverage']:.2f}x" if risk.get("leverage") is not None else "") + dd)
     lines += [f"{since}{' (under 24 h ago)' if d1.get('from_reset') else ''}: {part(tr)}, {wr(tr)} won, funding {_m(tr.get('funding'))}", open_line]
     if full and F.get("total") is not None:                                    # the desk's default headline: the account plus the carried legs

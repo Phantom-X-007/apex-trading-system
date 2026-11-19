@@ -236,7 +236,7 @@ def run_more(open_holdout: Optional[str] = None) -> None:
         return capped_book(hl_weights(pd.DataFrame(g.standard_normal(P.shape), index=P.index, columns=P.columns).where(P.notna()), D, top=TOP), D)[0]
 
     base = capped_book(hl_weights(sig, D, top=TOP), D)[0]
-    trend50 = capped_book(trend_weights(P, V), D)[0]
+    trend50 = capped_book(trend_weights(P, V, delist_exit=False), D)[0]      # research (HL_EDGE 95)
     out = [
         (Sleeve("hl_trend100", lambda d, c: capped_book(trend_target(P, V, delay=d), D, c), noise, HL_DEV, HL_HOLD, 365, False, 142), trend50, "trend on 50 coins"),
         (Sleeve("carry_agree", lambda d, c: capped_book(agree_weights(sig, D, d), D, c), noise, HL_DEV, HL_HOLD, 365, False, 143), base, "carry_cap"),

@@ -43,6 +43,20 @@ def is_testnet_url(url) -> bool:
 
 
 TAKER_BP, SLIP_BP = 4.5, 2.0
+# The research cost model's tiers (docs/HL_EDGE.md section 2, apex.hl_edge, apex.hl_xyz), per side: perp taker 4.5 bp plus 2 bp of slippage
+# on the largest coins and 6 bp on the rest; a builder market's standard taker 9 bp plus 1 bp. The backtests rank the 10 largest by
+# trailing volume; with no ranking at hand a venue counts only LARGE_COINS as large, which can only charge more. tiered_cost_bp is what
+# the testnet copy's paper shadow charges (lane H, 2026-11-18: the flat 6.5 bp understated its costs). The paper runners keep the flat
+# TAKER_BP + SLIP_BP: their forward record is the owner's yardstick, so changing it is the owner's decision.
+SLIP_SMALL_BP, BUILDER_TAKER_BP, BUILDER_SLIP_BP = 6.0, 9.0, 1.0
+LARGE_COINS = frozenset({"BTC", "ETH", "SOL", "XRP", "DOGE", "HYPE"})
+
+
+def tiered_cost_bp(coin: str) -> float:
+    """One fill's cost on a coin, in bp of its value, as the research cost model charges it."""
+    if str(coin).startswith("xyz:"):
+        return BUILDER_TAKER_BP + BUILDER_SLIP_BP
+    return TAKER_BP + (SLIP_BP if coin in LARGE_COINS else SLIP_SMALL_BP)
 # ccxt sends a Hyperliquid "market" order as an IOC limit 5 % from the price unless told otherwise. One sweep of a thin book there
 # could cost more than a year's edge. Measured costs run 5 to 8 bp, so 0.5 % is wide enough to fill and narrow enough to bound a bad one.
 # What does not fill is left to the next cycle, which works from actual positions.
@@ -148,10 +162,11 @@ class PaperVenue(Venue):
     name = "paper"
 
     def __init__(self, state_dir: Path, mids_fn: Callable[[], Dict[str, float]], equity: float = 100_000.0,
-                 cost_bp: float = TAKER_BP + SLIP_BP):
+                 cost_bp: float = TAKER_BP + SLIP_BP, cost_fn: Optional[Callable[[str], float]] = None):
+        """cost_fn: each fill's cost in bp by coin (tiered_cost_bp), in place of the flat cost_bp."""
         self.path = Path(state_dir) / "paper_venue.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._mids_fn, self.cost_bp = mids_fn, cost_bp
+        self._mids_fn, self.cost_bp, self.cost_fn = mids_fn, cost_bp, cost_fn
         self._m: Optional[Dict[str, float]] = None
         self.s = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {"equity": equity, "qty": {}, "px": {}}
 
@@ -166,10 +181,13 @@ class PaperVenue(Venue):
     def refresh(self):
         self._m = None
 
-    def _save(self):
+    def _save(self, s: Optional[dict] = None):
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.s, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(self.s if s is None else s, indent=2), encoding="utf-8")
         replace_retry(tmp, self.path)                         # the Control Center may be reading it (Windows refuses a replace then)
+
+    def fill_cost_bp(self, coin: str) -> float:
+        return float(self.cost_fn(coin)) if self.cost_fn is not None else float(self.cost_bp)
 
     def account(self):
         m = self.mids()
@@ -181,17 +199,26 @@ class PaperVenue(Venue):
         return self.s["equity"], {c: q for c, q in self.s["qty"].items() if q}
 
     def submit(self, o: Order) -> Fill:
+        """The move since the coin's last mark is booked on what was held before the price is replaced (it used to be dropped: $503 on a
+        $9k GRASS short closed before the pass's first look, lane H). The new state is saved before it is kept: a save that fails leaves
+        nothing here for a later save to write without its fill."""
         px = self.mids().get(o.coin)
         if not px:
             return Fill(o.coin, False, error="no price")
-        cur = self.s["qty"].get(o.coin, 0.0)
+        s = {**self.s, "qty": dict(self.s["qty"]), "px": dict(self.s["px"])}
+        cur = s["qty"].get(o.coin, 0.0)
+        old = s["px"].get(o.coin)
+        if cur and old:
+            s["equity"] += cur * (px - old)
         qty = min(o.qty, abs(cur)) if o.reduce_only else o.qty
-        self.s["qty"][o.coin] = cur + o.side * qty
-        if abs(self.s["qty"][o.coin]) < 1e-12:
-            del self.s["qty"][o.coin]
-        self.s["equity"] -= qty * px * self.cost_bp * 1e-4
-        self.s["px"][o.coin] = px
-        self._save()
+        s["qty"][o.coin] = cur + o.side * qty
+        if abs(s["qty"][o.coin]) < 1e-12:
+            del s["qty"][o.coin]
+        s["equity"] -= qty * px * self.fill_cost_bp(o.coin) * 1e-4
+        s["px"][o.coin] = px
+        self._save(s)
+        self.s.clear()                                        # in place: other objects keep a reference to it (the testnet venue's s)
+        self.s.update(s)
         return Fill(o.coin, True, qty, px)
 
 

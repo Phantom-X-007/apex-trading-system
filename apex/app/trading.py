@@ -20,11 +20,13 @@ import calendar
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from apex.fsutil import replace_retry
 from . import data as D
 
 EPS_USD = 1.0          # a position worth less than this is closed
@@ -92,8 +94,9 @@ def track_since(testnet: bool) -> Optional[str]:
 
 def track_marks(testnet: bool) -> Dict[str, tuple]:
     """The positions the account held when the owner reset the count, each with its mark then: {coin: (signed qty, mark)}. From the
-    reset on, a position held across it is counted as if opened at that mark, so P&L, win rate and P&L by market start fresh."""
-    if not testnet:
+    reset on, a position held across it is counted as if opened at that mark, so P&L, win rate and P&L by market start fresh. None
+    when the reset time itself cannot be read: the count then starts at the built-in date, and the prices of another moment are wrong."""
+    if not testnet or not track_reset(testnet)["explicit"]:
         return {}
     out = {}
     for c, v in (D.jload(D.APP / "desk.json").get("testnet_baseline_positions") or {}).items():
@@ -108,8 +111,10 @@ def track_marks(testnet: bool) -> Dict[str, tuple]:
 
 def track_base(testnet: bool) -> Optional[float]:
     """The account's equity at the tracking start, when the owner reset the count at a known balance (state/app/desk.json).
-    With it, P&L since the reset is simply equity now less that balance less anything paid in since: the number the exchange shows."""
-    if not testnet:
+    With it, P&L since the reset is simply equity now less that balance less anything paid in since: the number the exchange shows.
+    None when the reset time cannot be read (2026-11-18 review): the count then starts at the built-in date, and the balance of the
+    owner's reset less the money moved since the built-in date counted a deposit twice. No figure is better than a wrong one."""
+    if not testnet or not track_reset(testnet)["explicit"]:
         return None
     return D.fnum(D.jload(D.APP / "desk.json").get("testnet_baseline_equity"))
 
@@ -138,17 +143,34 @@ def _read_state(p: Path) -> tuple:
     return (d, None) if isinstance(d, dict) else (None, "could not be read (not an object)")
 
 
+def _tmp_beside(p: Path) -> Path:
+    """A temporary file's name beside p that no other writer shares: the process, the thread and a random part (two threads of the
+    app writing the same file used to share one name by process id alone)."""
+    return p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+
+
+def _replace_bytes(p: Path, body: bytes) -> None:
+    """Write body to a temporary file beside p, then rename it over p (retried while Windows holds p open); no temporary file is left."""
+    tmp = _tmp_beside(p)
+    try:
+        tmp.write_bytes(body)
+        replace_retry(tmp, p)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def _write_atomic(p: Path, text: str) -> None:
     """Write a whole file or nothing: a temporary file beside it, then a rename over it (atomic on Windows and Linux)."""
     p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, p)
+    _replace_bytes(p, text.encode("utf-8"))
 
 
 READ_SINCE_MAX = 64 * 1024 * 1024        # the most read from a log for one period; past it the reader says it was cut (truncated)
-_SINCE: Dict[tuple, dict] = {}           # (path, since_ms) -> {"end": byte offset read to, "rows": parsed, "size", "ino"}
+_SINCE: Dict[tuple, dict] = {}           # (path, since_ms, raw, fields) -> {"end": byte offset read to, "rows": parsed, "size", "ino"}
 
 
 def _line_ms(line: bytes, t_of) -> Optional[int]:
@@ -158,20 +180,21 @@ def _line_ms(line: bytes, t_of) -> Optional[int]:
         return None
 
 
-def _read_since(p: Path, since_ms: int, t_of, max_bytes: int = READ_SINCE_MAX, raw: bool = False) -> List:
+def _read_since(p: Path, since_ms: int, t_of, max_bytes: int = READ_SINCE_MAX, raw: bool = False, fields: Optional[tuple] = None) -> List:
     """Every JSON line of an append-only log written in time order whose time (t_of(record) in ms) is at or after since_ms, however far
     back that is: the start is found by bisecting the file's bytes on the line times, then the rest is read forward. A data.tail_lines
     read stops at 2 MB, which is two to three days of the shadow's fills, so fills since an older reset fell off the start (2026-11-18
     review). Kept between calls and extended by what was appended since. raw: t_of takes the line's bytes instead of its JSON. Lines
     that do not parse are skipped. When more than max_bytes lie after the start, only the last max_bytes are read and the answer's
-    `truncated` attribute is True."""
+    `truncated` attribute is True. fields: only these keys of each record are kept (and handed back), so a log of large records (a
+    runner's journal) does not stay in memory whole between calls."""
     p = Path(p)
     tf = t_of if raw else (lambda b: _line_ms(b, t_of))
     try:
         st = p.stat()
     except OSError:
         return _Rows()
-    key = (str(p), int(since_ms), raw)
+    key = (str(p), int(since_ms), raw, tuple(fields) if fields else None)
     kept = _SINCE.get(key)
     if kept and kept["size"] <= st.st_size and kept["ino"] == getattr(st, "st_ino", 0) and kept["mt"] <= st.st_mtime:
         start, rows, trunc = kept["end"], list(kept["rows"]), kept["truncated"]
@@ -217,7 +240,7 @@ def _read_since(p: Path, since_ms: int, t_of, max_bytes: int = READ_SINCE_MAX, r
                 except Exception:
                     continue
                 if t is not None and t >= since_ms:
-                    rows.append(rec)
+                    rows.append({k: rec[k] for k in fields if k in rec} if (fields and isinstance(rec, dict)) else rec)
             end = start
     except OSError:
         return _Rows()
@@ -235,11 +258,14 @@ class _Rows(list):
 
 # The account's equity, read from the exchange about once a minute while the app runs. The exchange's own history is too coarse for a
 # period that began an hour ago (about one point an hour, with gaps), so the desk's P&L curve is drawn from these readings as well.
-# Bounded: when the file passes EQ_LOG_MAX_BYTES it is rewritten with the lines from the reset on (or the last EQ_LOG_KEEP_MS, whichever
-# reaches further back), so it never grows without end and never loses a reading the desk draws.
+# Bounded: when the file passes EQ_LOG_MAX_BYTES it is rewritten with every reading of the last EQ_LOG_KEEP_MS (or since the reset, when
+# that is more recent) and one reading an hour per account from before then back to the reset, so it never grows without end however old
+# the reset is (2026-11-18 review: with a reset older than EQ_LOG_KEEP_MS everything since it was kept, and the rewrite ran on every line
+# once the file passed the cap) and never loses the shape of the curve the desk draws.
 EQ_LOG = "equity_log.jsonl"
 EQ_LOG_MAX_BYTES = 24 * 1024 * 1024
 EQ_LOG_KEEP_MS = 14 * 86_400_000
+EQ_LOG_THIN_MS = 3_600_000             # before the full-resolution stretch: one reading per account per hour
 _EQ: Dict[str, list] = {}
 
 
@@ -250,10 +276,33 @@ def _eq_from() -> int:
     return max(0, min(reset or now, now - EQ_LOG_KEEP_MS))
 
 
+def _eq_full_from() -> int:
+    """Readings from here on are kept at full resolution: the reset, or EQ_LOG_KEEP_MS ago when the reset is older than that."""
+    now = int(time.time() * 1000)
+    reset = int(track_reset(True)["ms"] or 0)
+    return max(0, reset, now - EQ_LOG_KEEP_MS)
+
+
+def _eq_keep(rows, t_of, k_of, keep_from: int, full_from: int) -> list:
+    """rows (in time order) that compaction keeps: none before keep_from, all from full_from on, the first of each hour per account between."""
+    out, seen = [], set()
+    for r in rows:
+        t = t_of(r)
+        if t is None or t < keep_from:
+            continue
+        if t < full_from:
+            b = (k_of(r), t // EQ_LOG_THIN_MS)
+            if b in seen:
+                continue
+            seen.add(b)
+        out.append(r)
+    return out
+
+
 def equity_log(key: str) -> List[list]:
     if key not in _EQ:
         rows = []
-        for j in _read_since(D.APP / EQ_LOG, _eq_from(), lambda j: int(j["t"])):
+        for j in _read_since(D.APP / EQ_LOG, _eq_from(), lambda j: int(j["t"]), fields=("k", "t", "eq")):
             try:
                 if j.get("k") == key:
                     rows.append([int(j["t"]), float(j["eq"])])
@@ -264,18 +313,23 @@ def equity_log(key: str) -> List[list]:
 
 
 def _eq_compact(p: Path) -> None:
-    """Rewrite the equity log with the lines from _eq_from() on, atomically."""
-    keep_from = _eq_from()
+    """Rewrite the equity log, atomically: every line from _eq_full_from() on, one an hour per account from _eq_from() to then."""
+    keep_from, full_from = _eq_from(), _eq_full_from()
+    tk = lambda b: _line_ms(b, lambda j: int(j["t"]))
+
+    def key_of(b):
+        try:
+            return json.loads(b).get("k")
+        except Exception:
+            return None
     try:
         with open(p, "rb") as f:
-            lines = [ln.strip() for ln in f if ln.strip() and (_line_ms(ln.strip(), lambda j: int(j["t"])) or 0) >= keep_from]
+            lines = _eq_keep((ln.strip() for ln in f if ln.strip()), tk, key_of, keep_from, full_from)
         # each line stripped and ended with one "\n", written in binary: on Windows a text-mode rewrite of "\r\n" lines doubled the "\r"
         # and the log then read as blank lines (found by the suite on the owner's PC, 2026-11-18)
-        body = b"".join(ln + b"\n" for ln in lines)
-        tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
-        tmp.write_bytes(body)
-        os.replace(tmp, p)
+        _replace_bytes(p, b"".join(ln + b"\n" for ln in lines))
         _SINCE.clear()
+        _EQ.clear()                                      # read again from the rewritten file: the readings in memory are thinned the same way
     except OSError:
         pass
 
@@ -288,6 +342,8 @@ def log_equity(key: str, t_ms: int, eq: Optional[float], every_ms: int = 60_000,
     if rows and t_ms - rows[-1][0] < every_ms:
         return
     rows.append([t_ms, float(eq)])
+    if len(rows) % 1440 == 0:                            # about once a day: the readings in memory are bounded as the file is
+        rows[:] = _eq_keep(rows, lambda r: r[0], lambda r: key, _eq_from(), _eq_full_from())
     p = D.APP / EQ_LOG
     try:
         with open(p, "a", encoding="utf-8", newline="\n") as f:      # one line ending on every platform
@@ -407,15 +463,25 @@ def _info(body: dict, testnet: bool = True, timeout: float = 12):
         return json.loads(r.read())
 
 
-_KEPT: Dict[tuple, dict] = {}          # (kind, address) -> {"rows": [...], "seen": set of keys}: what was already read
+_KEPT: Dict[tuple, dict] = {}          # (kind, network, address) -> {"rows": [...], "seen": set of keys}: what was already read
 _OVERLAP_MS = 3_600_000               # re-read the last hour each time, so a record that arrived late is still picked up
 
 
-def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False) -> List[dict]:
+def _net(testnet: Optional[bool]) -> str:
+    if testnet is None:
+        raise ValueError("say which network the records are from (testnet=True or False): one address has a history on each")
+    return "tn" if testnet else "mn"
+
+
+def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False, testnet: Optional[bool] = None) -> List[dict]:
     """Every record since the account began, a page at a time (fills come 2,000 to a page, funding 500).
     keep: remember what was read and fetch only from an hour before the newest record next time. The full history took over a
-    minute to page through on the testnet account (thousands of hourly funding payments), so every refresh made the desk wait."""
-    kept = (_KEPT.get((kind, addr)) or _kept_load(kind, addr, key)) if keep else None
+    minute to page through on the testnet account (thousands of hourly funding payments), so every refresh made the desk wait.
+    testnet: which network the records come from, required with keep. What is kept is the network's own (2026-11-18 lane F audit: kept
+    by kind and address only, the mainnet desk showed the testnet's fills, fees, funding and faucet deposits, since one address usually
+    has an account on both; the testnet faucet asks for a mainnet deposit from the same address)."""
+    ck = (kind, _net(testnet), addr) if keep else None
+    kept = (_KEPT.get(ck) or _kept_load(kind, addr, key, testnet)) if keep else None
     if kept and kept["rows"]:
         start = max(0, max(int(r.get("time") or 0) for r in kept["rows"]) - _OVERLAP_MS)
         out, seen = list(kept["rows"]), set(kept["seen"])
@@ -431,9 +497,9 @@ def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False) -> Li
             if nxt <= start:
                 break
             start = nxt
-        if len(out) != len(kept["rows"]) or (kind, addr) not in _KEPT:
-            _kept_save(kind, addr, out)
-        _KEPT[(kind, addr)] = {"rows": out, "seen": seen}
+        if len(out) != len(kept["rows"]) or ck not in _KEPT:
+            _kept_save(kind, addr, out, testnet)
+        _KEPT[ck] = {"rows": out, "seen": seen}
         return out
     out, seen, start = [], set(), 0
     for _ in range(40):
@@ -446,31 +512,54 @@ def _paged(info, kind: str, addr: str, page: int, key, keep: bool = False) -> Li
             break
         start = max(int(b.get("time") or 0) for b in batch)
     if keep:
-        _KEPT[(kind, addr)] = {"rows": out, "seen": seen}
-        _kept_save(kind, addr, out)
+        _KEPT[ck] = {"rows": out, "seen": seen}
+        _kept_save(kind, addr, out, testnet)
     return out
 
 
-def _kept_path(kind: str, addr: str) -> Path:
-    return D.APP / "cache" / f"{kind}_{addr[-8:].lower()}.json"
+def _kept_path(kind: str, addr: str, testnet: Optional[bool] = None) -> Path:
+    """state/app/cache/<kind>_<tn|mn>_<last 8 of the address>.json. See _kept_migrate for the files named before the network was."""
+    return D.APP / "cache" / f"{kind}_{_net(testnet)}_{addr[-8:].lower()}.json"
 
 
-def _kept_load(kind: str, addr: str, key) -> Optional[dict]:
-    """What was read before the app last stopped: the first desk after a restart took 15-20 s to page the whole history again."""
+def _kept_migrate(kind: str, addr: str) -> None:
+    """A file named without the network (<kind>_<last 8>.json, before 2026-11-18) gets its network's name: the mainnet's when the
+    address is the mainnet account's, otherwise the testnet's (the testnet desk wrote it). When the testnet and mainnet addresses share
+    those last 8 characters, both desks wrote the one file, its records cannot be told apart, and it is deleted instead: the cost is one
+    full read of the history, 15-20 s on the first desk after the update."""
+    old = D.APP / "cache" / f"{kind}_{addr[-8:].lower()}.json"
+    if not old.exists():
+        return
+    tail = lambda a: (a or "")[-8:].lower()
+    tn_a, mn_a = tail(D.testnet_address()), tail(mainnet_address())
     try:
-        rows = json.loads(_kept_path(kind, addr).read_text(encoding="utf-8"))
+        if tn_a and mn_a and tn_a == mn_a:
+            old.unlink()
+            return
+        new = _kept_path(kind, addr, testnet=not (mn_a and tail(addr) == mn_a))
+        if new.exists():
+            old.unlink()
+        else:
+            replace_retry(old, new)
+    except OSError:
+        pass
+
+
+def _kept_load(kind: str, addr: str, key, testnet: Optional[bool] = None) -> Optional[dict]:
+    """What was read before the app last stopped: the first desk after a restart took 15-20 s to page the whole history again."""
+    _kept_migrate(kind, addr)
+    try:
+        rows = json.loads(_kept_path(kind, addr, testnet).read_text(encoding="utf-8"))
         return {"rows": rows, "seen": {key(r) for r in rows}} if isinstance(rows, list) and rows else None
     except (OSError, ValueError, TypeError):
         return None
 
 
-def _kept_save(kind: str, addr: str, rows: List[dict]) -> None:
+def _kept_save(kind: str, addr: str, rows: List[dict], testnet: Optional[bool] = None) -> None:
     try:
-        p = _kept_path(kind, addr)
+        p = _kept_path(kind, addr, testnet)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(rows), encoding="utf-8")
-        tmp.replace(p)
+        _replace_bytes(p, json.dumps(rows).encode("utf-8"))
     except OSError:
         pass
 
@@ -720,7 +809,7 @@ def account_state(addr: str, testnet: bool, info) -> dict:
             if v < 1.0:                                     # dust and unpriced tokens
                 continue
             spot_val += v
-            if coin not in ("USDC",):
+            if coin not in DOLLARS:                         # dollar balances (USDC, USDT, USDH) are the account's money, never a position
                 entry_n = _f(b.get("entryNtl"), 0.0)
                 spot.append({"coin": f"{coin} spot", "side": "long", "qty": tot, "entry": (entry_n / tot) if tot and entry_n else None, "mark": px or None,
                              "value": v, "upnl": (v - entry_n) if entry_n else None, "funding": None})
@@ -735,6 +824,10 @@ def account_state(addr: str, testnet: bool, info) -> dict:
     # Unified: the spot dollars ARE the account and the perp accountValue is a view of part of them, whichever is larger at the moment
     # (stack_testnet.account_value). Adding them when the perp side read higher counted the collateral twice (2026-11-18 review).
     unified = mode == "unifiedAccount"
+    if unified and not failed and usd_total < perp - 1e-6:
+        # the trading loop's own check (stack_testnet.account_value): the spot dollars hold the perp side, so fewer of them than the perp
+        # value is a read that caught the two sides at different moments, not the account. The desk took it as equity and logged it.
+        failed = f"unified account: spot dollars {usd_total:,.2f} below the perp value {perp:,.2f}, so the equity is not known from this read"
     # Without the spot balances a unified account would read as its perp side alone, and without the mode a unified account would
     # read as perp plus spot (2026-11-18 audit: both were logged and charted as the account's equity). No figure is better than that.
     eq = None if failed else (spot_val if unified else perp + spot_val)
@@ -846,6 +939,8 @@ def liquidity() -> dict:
         A = live_account()
         if not A.get("ok"):
             return {"ok": False, "error": A.get("error")}
+        if A.get("open") is None:
+            return {"ok": False, "error": "the open positions could not be read just now"}
         pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]
         books = book_depth([p["coin"] for p in pos], True)
         gear = D.fnum(D.text(D.TESTNET / "gear.txt")) or 1.0
@@ -880,6 +975,8 @@ def testnet_markets() -> dict:
         A = live_account()
         if not A.get("ok"):
             return {"ok": False, "error": A.get("error")}
+        if A.get("open") is None:                           # which legs are on the account is unknown: every one would read as simulated
+            return {"ok": False, "error": "the open positions could not be read just now"}
         try:
             meta = _info({"type": "meta"}, True, timeout=10)
             tmid = {k: float(v) for k, v in _info({"type": "allMids"}, True, timeout=10).items()}
@@ -1139,6 +1236,27 @@ def engine() -> dict:
         return {"error": type(e).__name__}
 
 
+# Which dollars an equity counts (2026-11-18 lane H audit): this desk counts spot USDC, USDT and USDH on both accounts, as the testnet copy
+# does (stack_testnet.account_value); the mainnet pilot sizes on spot USDC alone (live.mainnet.account_read). The desk says so.
+EQUITY_COUNTS = {True: "spot USDC + USDT + USDH, as the testnet copy counts it",
+                 False: "USDC + USDT + USDH here; the mainnet pilot counts USDC only"}
+
+
+# The mainnet account's desk build reads about 100 weight from mainnet (fills, funding, ledger, history, the account), and the warm thread
+# asked for it every 20 s whether anyone looked or not (2026-11-18 lane F audit). It is rebuilt every 20 s only while the pilot is armed
+# (then the desk shows it), otherwise every MN_DESK_TTL_S.
+MN_DESK_TTL_S = 60.0
+
+
+def mainnet_watched() -> bool:
+    """The pilot is armed: the desk shows the mainnet account, so its figures are kept as fresh as the testnet's."""
+    try:
+        from apex.live import mainnet as mn
+        return bool(mn.armed())
+    except Exception:
+        return False
+
+
 def live_account(address: Optional[str] = None, testnet: bool = True, info=None, label: Optional[str] = None) -> dict:
     """One live account as the exchange reports it: every fill and funding payment since it began, positions open and closed,
     win rate. Works the same for the testnet account and the mainnet account. Cached 20 s."""
@@ -1160,20 +1278,24 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
 
     def build():
         try:
-            fills = _paged(info, "userFillsByTime", addr, 2000, lambda f: (f.get("tid"), f.get("hash"), f.get("oid"), f.get("time")), keep=keep)
+            fills = _paged(info, "userFillsByTime", addr, 2000, lambda f: (f.get("tid"), f.get("hash"), f.get("oid"), f.get("time")), keep=keep, testnet=testnet)
         except Exception:
             try:
                 fills = info({"type": "userFills", "user": addr}) or []
             except Exception as e:
                 return {"ok": False, "book": name, "venue": venue, "error": f"{type(e).__name__}: {str(e)[:160]}", "at": D.iso_now()}
         try:
-            funding = _paged(info, "userFunding", addr, 500, lambda f: (f.get("hash"), f.get("time"), (f.get("delta") or {}).get("coin")), keep=keep)
-        except Exception:
-            funding = []
+            funding = _paged(info, "userFunding", addr, 500, lambda f: (f.get("hash"), f.get("time"), (f.get("delta") or {}).get("coin")), keep=keep, testnet=testnet)
+            funding_error = None
+        except Exception as e:
+            # the payments could not be read: funding (and realized, which holds it) is unknown for this build, never a silent zero
+            funding, funding_error = [], f"the funding payments could not be read ({type(e).__name__})"
         try:
             st = account_state(addr, testnet, info)
         except Exception as e:
-            st = {"equity": None, "positions": [], "upnl": None, "error": f"{type(e).__name__}"}
+            # positions unknown (None), never an empty list: an empty list read as "no open positions", open P&L $0.00, exposure 0
+            st = {"equity": None, "positions": None, "upnl": None, "error": f"{type(e).__name__}"}
+        read_ms = int(time.time() * 1000)                       # when the account was read: the desk says how old a figure served from the cache is
         RAW[(addr, testnet)] = (fills, funding)                 # the export lists every record, spot included
         # On the testnet the system trades perps only (its spot hedge is simulated), so a spot fill there is the owner converting faucet
         # tokens to dollars, not a trade: counted apart. 2026-11-17: 207 spot fills sold $202,054 of tokens for the top-up, fee $141.44,
@@ -1213,7 +1335,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         flows_known, flows_stale = True, None
         try:
             ledger = _paged(info, "userNonFundingLedgerUpdates", addr, 500,
-                            lambda x: (x.get("hash"), x.get("time"), (x.get("delta") or {}).get("type"), str((x.get("delta") or {}).get("usdc"))), keep=keep)
+                            lambda x: (x.get("hash"), x.get("time"), (x.get("delta") or {}).get("type"), str((x.get("delta") or {}).get("usdc"))), keep=keep, testnet=testnet)
             for x in ledger:
                 dl = x.get("delta") or {}
                 kind = str(dl.get("type") or "")
@@ -1275,7 +1397,9 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
             fu = [x for x in tr_funding if int(x.get("time") or 0) >= since_ms]
             gross, fees, fund = sum(r["gross"] for r in rs), sum(r["fee"] for r in rs), sum(_f((x.get("delta") or {}).get("usdc")) for x in fu)
             w = stats(cl)
-            w.update(closed_pnl=gross, fees=fees, funding=fund, net_realized=gross - fees + fund, fills=len(rs), since=_iso(since_ms),
+            if funding_error:
+                fund = None
+            w.update(closed_pnl=gross, fees=fees, funding=fund, net_realized=(gross - fees + fund) if fund is not None else None, fills=len(rs), since=_iso(since_ms),
                      from_reset=since_ms == track_ms, notional=sum(_f(r["fill"].get("sz")) * _f(r["fill"].get("px")) for r in rs))
             return w
         starts = {"track": track_ms, "1d": max(track_ms, now_ms - 86_400_000), "2d": max(track_ms, now_ms - 2 * 86_400_000),
@@ -1284,8 +1408,10 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
 
         # Open positions. Reset with positions held: each is shown from its mark at the reset (the exchange's figure from the original
         # entry is kept beside it), so the tile, the table and P&L by market are one figure.
-        positions, upnl_now = list(st.get("positions") or []), st.get("upnl")
-        if fresh is not None:
+        # The positions could not be read (the clearinghouse read failed): every figure made from them is unknown, never zero.
+        pos_known = st.get("positions") is not None
+        positions, upnl_now = list(st.get("positions") or []), (st.get("upnl") if pos_known else None)
+        if fresh is not None and pos_known:
             shown = []
             for p in positions:
                 e = fresh["open_episodes"].get(p.get("coin"))
@@ -1294,7 +1420,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                     p = {**p, "upnl_entry": p.get("upnl"), "entry_exchange": p.get("entry"), "entry": e["avg"], "upnl": q * (_f(p.get("mark")) - e["avg"])}
                 shown.append(p)
             positions, upnl_now = shown, sum(_f(p.get("upnl")) for p in shown)
-        opens = [{**p, "book": name} for p in positions]
+        opens = [{**p, "book": name} for p in positions] if pos_known else None
 
         # Money paid in or out since the tracking start. P&L since a reset is equity now, less the balance at the reset, less what was
         # paid in since (plus what was taken out). A move between the account's own spot and perp sides is neither.
@@ -1334,7 +1460,7 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 cv["total"], cv["src"] = None, None                       # money moved since the reset is unknown: no figure, a reason
             w = windows[k]
             w["total_pnl"] = cv.get("total")                              # realized and open together, as the exchange counts it
-            w["open_change"] = (cv["total"] - w["net_realized"]) if cv.get("total") is not None else None
+            w["open_change"] = (cv["total"] - w["net_realized"]) if (cv.get("total") is not None and w["net_realized"] is not None) else None
             if since_ms == track_ms:
                 # from the tracking start the open part is the open P&L shown now; anything left over (a mark read a moment
                 # apart from the balance, a rounding) is named rather than folded into "open positions"
@@ -1355,6 +1481,8 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
         for p in positions:
             row(p["coin"])["open"] += p.get("upnl") or 0.0
         by_coin = sorted(({**r, "total": r["realized"] + r["open"]} for r in by.values()), key=lambda r: -r["total"])
+        if not pos_known:                                   # what each market holds open is unknown: its total is its realized part only, said so
+            by_coin = [{**r, "open": None, "realized_only": True} for r in by_coin]
 
         # fills and traded value per hour, the last 24 hours (never from before the tracking start)
         hour0 = (now_ms // 3_600_000 - 23) * 3_600_000
@@ -1391,33 +1519,39 @@ def live_account(address: Optional[str] = None, testnet: bool = True, info=None,
                 _start_mf_refresh(coins, track_ms - 3_600_000)
             mf = funding_at_mainnet(tr_funding)
         tm = None
-        if testnet and track_ms:                           # the same trades at mainnet's prices (see trades_at_mainnet)
+        if testnet and track_ms and not pos_known:         # what is held now is unknown: no comparison (an empty list read as a full sell)
+            tm = {"ok": False, "error": "the open positions could not be read"}
+        elif testnet and track_ms:                         # the same trades at mainnet's prices (see trades_at_mainnet)
             coins = sorted({str(f.get("coin")) for f in tr_fills} | set(marks0) | {str(p.get("coin")) for p in opens if "spot" not in str(p.get("coin"))})
             if coins and keep:
                 _start_m1_refresh(coins, track_ms)
             try:
                 held = [p for p in opens if "spot" not in str(p.get("coin"))]
                 mids = _trade_mids([str(p["coin"]) for p in held]) if held else {}
-                tm = trades_at_mainnet(tr_fills, marks0, held, track_ms, mids=mids)
+                # held at the start without a saved price: named, never priced as bought for nothing
+                held_start = held0 if (reset["explicit"] and track_ms) else positions_at(fills, track_ms)
+                tm = trades_at_mainnet(tr_fills, marks0, held, track_ms, mids=mids, unmarked=[c for c in held_start if c not in marks0])
             except Exception as e:
                 tm = {"ok": False, "error": f"mainnet prices could not be read ({type(e).__name__})"}
         return {"ok": True, "book": name, "at": D.iso_now(), "venue": venue, "address": addr[:6] + "…" + addr[-4:], "testnet": testnet,
                 "equity": eq, "equity_error": st.get("error"), "perp_value": st.get("perp_value"), "spot_value": st.get("spot_value"),
-                "upnl": upnl_now, "upnl_exchange": st.get("upnl"), "rebased": fresh is not None,
+                "equity_counts": EQUITY_COUNTS[bool(testnet)],
+                "upnl": upnl_now, "upnl_exchange": st.get("upnl"), "rebased": fresh is not None, "positions_known": pos_known,
+                "read_ms": read_ms,
                 "mode": st.get("mode"), "unified": bool(st.get("unified")), "margin_used": st.get("margin_used"), "available": st.get("available"),
                 "maintenance": st.get("maintenance"), "raw": st.get("raw"), "curves": curves, "by_coin": by_coin, "activity": act,
                 "conversions": conversions, "baseline_equity": base_eq, "reset": bool(reset["explicit"]), "reset_warning": warning,
                 "flows": {"net": net_ext if flows_known else None, "count": len(flows) + sum(1 for f in conv if int(f.get("time") or 0) >= track_ms),
                           "unknown": unknown, "error": transfers_error, "known": flows_known, "stale": flows_stale,
                           "events": events if flows_known else None},
-                "total_error": total_error, "unmarked": unmarked,
+                "total_error": total_error, "unmarked": unmarked, "funding_error": funding_error,
                 "open": opens, "closed": closed, "closed_all": closed_all, "feed": feed, "stats": s, "windows": windows, "execution": execution,
                 "track_since": since or (_iso(min(int(f.get("time") or 0) for f in fills)) if fills else None),
                 "history": history, "history_note": history_note, "transfers": transfers[-50:],
                 "fills": len(rows), "fills_all": len(fills), "funding_payments": len(tr_funding), "funding_payments_all": len(funding),
                 "funding_mainnet": mf, "trades_mainnet": tm,
                 "first": time.strftime("%Y-%m-%d", time.gmtime(first_ms / 1000)) if first_ms is not None else None}
-    return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20, build, watch=[D.APP / "desk.json"])
+    return D.CACHE.get(f"desk:live:{addr}:{testnet}", 20 if (testnet or mainnet_watched()) else MN_DESK_TTL_S, build, watch=[D.APP / "desk.json"])
 
 
 # ------------------------------------------------------------------------------------------------ the testnet's funding at mainnet's rates
@@ -1431,6 +1565,79 @@ MFUND_DIR = "mainnet_funding"
 MFUND_PAGE = 500
 _MF_RUNNING = {"on": False}
 _MF_LOCK = threading.Lock()
+# Paced (2026-11-18 lane F audit: the warm thread sent one fundingHistory per coin ever funded back to back, about 2,300 weight a burst
+# and 9,900 from a cold cache against Hyperliquid's 1,200 a minute per IP, which the fund tick and the live loops share, and under a 429
+# sent them all again 15 s later). Now: MF_PACE_S between requests, at most MF_ROUND_MAX requests a round (the coins asked longest ago
+# first), each coin's attempt recorded so a failed one waits MF_RETRY_MS, and the round stops at the first 429 with a backoff that
+# doubles from MF_BACKOFF_MIN_S to MF_BACKOFF_MAX_S, kept on disk so a restart honours it. The pacing is one for the whole module (the
+# funding and the minutes refreshes run in two threads and share it: review of c6cca81, a second thread doubled the rate), at a 20-weight
+# request every MF_PACE_S, about a third of the 1,200 a minute. When apex.ratelimit (the cross-process budget) is there, each request also
+# asks it at research priority without waiting, and a round that is refused stops and comes back later.
+MF_PACE_S = 3.0
+MF_ROUND_MAX = 40
+MF_RETRY_MS = 15 * 60_000
+MF_BACKOFF_MIN_S = 60.0
+MF_BACKOFF_MAX_S = 3600.0
+MF_BACKOFF = "_backoff.json"
+
+
+_MN_PACER = {"next": 0.0}               # the earliest moment (monotonic) this module's next mainnet history request may go
+_MN_PACER_LOCK = threading.Lock()
+
+
+def _mn_gate(body: dict, pace: float, sleep, budget: bool) -> bool:
+    """Before one mainnet history request: wait this module's turn (one request every `pace` s across all its threads), then, when
+    `budget` (the real exchange) and apex.ratelimit is importable, ask the shared budget without waiting. False: the budget yields, so
+    the request is not sent and the round stops."""
+    if pace:
+        with _MN_PACER_LOCK:
+            now = time.monotonic()
+            wait = max(0.0, _MN_PACER["next"] - now)
+            _MN_PACER["next"] = max(now, _MN_PACER["next"]) + pace
+        if wait:
+            sleep(wait)
+    if not budget:
+        return True
+    try:
+        from apex import ratelimit as RL
+    except ImportError:
+        return True
+    try:
+        return bool(RL.acquire(20, "research", bucket="mainnet", block=False))
+    except TypeError:                                   # an older signature
+        return bool(RL.acquire(20, "research", block=False))
+    except Exception:                                   # a broken budget never stops the page; the pacing above still holds
+        return True
+
+
+def _is_429(e: BaseException) -> bool:
+    return getattr(e, "code", None) == 429 or "429" in str(e) or "Too Many Requests" in str(e)
+
+
+def _mf_backoff_path() -> Path:
+    return D.APP / "cache" / MFUND_DIR / MF_BACKOFF
+
+
+def _mf_backoff(now_ms: int, hit: Optional[bool] = None) -> int:
+    """The time (ms) before which no mainnet history is asked for. hit True: a 429 just now, so the wait doubles (from MF_BACKOFF_MIN_S
+    up to MF_BACKOFF_MAX_S); hit False: a round got through, so it is cleared. Kept on disk."""
+    p = _mf_backoff_path()
+    rec = D.jload(p)
+    if hit is None:
+        return int(rec.get("until") or 0)
+    if hit:
+        delay = min(MF_BACKOFF_MAX_S, max(MF_BACKOFF_MIN_S, 2 * float(rec.get("delay") or 0.0)))
+        rec = {"until": now_ms + int(delay * 1000), "delay": delay, "at": now_ms}
+    elif not rec:
+        return 0
+    else:
+        rec = {}
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(p, json.dumps(rec))
+    except OSError:
+        pass
+    return int(rec.get("until") or 0)
 
 
 def _mf_path(coin: str) -> Path:
@@ -1443,15 +1650,24 @@ def mainnet_rates(coin: str) -> Dict[int, float]:
     return {int(t) // 3_600_000 * 3_600_000: float(r) for t, r in rec.get("rows") or []}
 
 
-def refresh_mainnet_rates(coins, start_ms: int, info=None, now_ms: Optional[int] = None) -> dict:
+def refresh_mainnet_rates(coins, start_ms: int, info=None, now_ms: Optional[int] = None, pace_s: Optional[float] = None,
+                          max_requests: int = MF_ROUND_MAX, sleep=None) -> dict:
     """Fetches each coin's mainnet funding history from its cached last hour (or start_ms) to now and appends it. A coin mainnet does not
-    list (an error or nothing at all from its start) is marked and asked again after 6 hours. Returns {coin: rows added or the reason}."""
+    list (an error or nothing at all from its start) is marked and asked again after 6 hours. Returns {coin: rows added or the reason}.
+    Paced (see MF_PACE_S): pace_s between requests (MF_PACE_S against the exchange; none for a stand-in info unless given), at most
+    max_requests a round, a coin tried in the last MF_RETRY_MS left for later, and nothing at all during a 429 backoff."""
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     ask = info or (lambda body: _info(body, False))
+    pace = (MF_PACE_S if info is None else 0.0) if pace_s is None else float(pace_s)
+    sleep = sleep or time.sleep
     out = {}
+    until = _mf_backoff(now_ms)
+    if now_ms < until:
+        return {"_backoff": f"rate limited: no mainnet funding read before {_iso(until)}"}
+    sent, limited, yielded = 0, False, False
+    due = []
     for coin in sorted(set(coins)):
-        p = _mf_path(coin)
-        rec = D.jload(p)
+        rec = D.jload(_mf_path(coin))
         rows = [list(x) for x in rec.get("rows") or []]
         if rec.get("missing") and now_ms - int(rec.get("checked") or 0) < 6 * 3_600_000:
             out[coin] = "not on mainnet"
@@ -1460,12 +1676,31 @@ def refresh_mainnet_rates(coins, start_ms: int, info=None, now_ms: Optional[int]
         if last is not None and now_ms - last < 3_600_000 + 300_000:     # the latest settled hour is already here
             out[coin] = 0
             continue
+        if now_ms - int(rec.get("tried") or 0) < MF_RETRY_MS:           # asked a moment ago and it did not come: not again yet
+            out[coin] = "asked recently"
+            continue
+        due.append((int(rec.get("tried") or 0), coin, rows, last))
+    for _, coin, rows, last in sorted(due):                              # the coins asked longest ago first, so the cap starves none
+        if limited or yielded or sent >= max_requests:
+            out[coin] = "rate limited" if limited else "budget" if yielded else "next round"
+            continue
+        p = _mf_path(coin)
         start, added, err = (last + 1) if last is not None else int(start_ms), 0, None
         for _ in range(20):
+            if sent >= max_requests:
+                break
+            body = {"type": "fundingHistory", "coin": coin, "startTime": start}
+            if not _mn_gate(body, pace, sleep, info is None):
+                yielded, err = True, "budget"
+                break
+            sent += 1
             try:
-                got = ask({"type": "fundingHistory", "coin": coin, "startTime": start}) or []
+                got = ask(body) or []
             except Exception as e:
                 err = type(e).__name__
+                if _is_429(e):
+                    limited = True
+                    err = "rate limited (429)"
                 break
             fresh = [[int(x["time"]), float(x["fundingRate"])] for x in got if D.fnum(x.get("fundingRate")) is not None and x.get("time") is not None]
             rows += fresh
@@ -1473,14 +1708,21 @@ def refresh_mainnet_rates(coins, start_ms: int, info=None, now_ms: Optional[int]
             if len(got) < MFUND_PAGE or not fresh:
                 break
             start = fresh[-1][0] + 1
+        if err == "budget" and not added:                 # not asked at all: nothing to record, it goes first next round
+            out[coin] = "budget"
+            continue
         missing = not rows and err is None
-        rec = {"coin": coin, "rows": sorted({t: r for t, r in rows}.items()), "checked": now_ms, "missing": missing}
+        rec = {"coin": coin, "rows": sorted({t: r for t, r in rows}.items()), "checked": now_ms, "missing": missing, "tried": now_ms}
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             _write_atomic(p, json.dumps(rec))
         except OSError:
             pass
         out[coin] = err or ("not on mainnet" if missing else added)
+    if limited:
+        out["_backoff"] = f"rate limited: no mainnet funding read before {_iso(_mf_backoff(now_ms, hit=True))}"
+    elif sent:
+        _mf_backoff(now_ms, hit=False)
     return out
 
 
@@ -1512,44 +1754,89 @@ def _m1_path(coin: str) -> Path:
     return D.APP / "cache" / M1_DIR / (re.sub(r"[^A-Za-z0-9_.-]", "_", coin) + ".json")
 
 
+class _Minutes(list):
+    """Minute closes with .checked: the time (ms) up to which the last successful refresh read them, or None when not known."""
+    checked: Optional[int] = None
+
+
 def mainnet_minutes(coin: str) -> List[list]:
-    """[[minute open ms, close], ...] sorted, from the cache."""
-    return sorted([int(t), float(c)] for t, c in D.jload(_m1_path(coin)).get("rows") or [])
+    """[[minute open ms, close], ...] sorted, from the cache, with .checked (see _Minutes)."""
+    return _m1_read(coin)
 
 
-def refresh_mainnet_minutes(coins, start_ms: int, info=None, now_ms: Optional[int] = None) -> dict:
-    """Mainnet 1-minute closes for each coin from its cached last minute (or start_ms) to now, a page of up to 5,000 minutes a read."""
+def _m1_read(coin: str) -> "_Minutes":
+    j = D.jload(_m1_path(coin))
+    out = _Minutes(sorted([int(t), float(c)] for t, c in j.get("rows") or []))
+    out.checked = int(j["checked"]) if D.fnum(j.get("checked")) else None
+    return out
+
+
+def refresh_mainnet_minutes(coins, start_ms: int, info=None, now_ms: Optional[int] = None, pace_s: Optional[float] = None,
+                            max_requests: int = MF_ROUND_MAX, sleep=None) -> dict:
+    """Mainnet 1-minute closes for each coin from its cached last minute (or start_ms) to now, a page of up to 5,000 minutes a read.
+    Paced like the funding refresh, and under its 429 backoff (one budget: the same IP): see MF_PACE_S."""
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     ask = info or (lambda body: _info(body, False))
+    pace = (MF_PACE_S if info is None else 0.0) if pace_s is None else float(pace_s)
+    sleep = sleep or time.sleep
     out = {}
-    for coin in sorted(set(coins)):
+    until = _mf_backoff(now_ms)
+    if now_ms < until:
+        return {"_backoff": f"rate limited: no mainnet read before {_iso(until)}"}
+    sent, limited, yielded = 0, False, False
+    for coin in sorted(set(coins), key=lambda c: int(D.jload(_m1_path(c)).get("checked") or 0)):   # the longest unread first
+        if limited or yielded or sent >= max_requests:
+            out[coin] = "rate limited" if limited else "budget" if yielded else "next round"
+            continue
         p = _m1_path(coin)
-        rows = {int(t): float(c) for t, c in D.jload(p).get("rows") or []}
+        was = D.jload(p)
+        rows = {int(t): float(c) for t, c in was.get("rows") or []}
         start = (max(rows) + 60_000) if rows else int(start_ms)
         added, err = 0, None
-        while start < now_ms - 60_000:
+        complete = False                                  # read up to now: only then does checked move
+        while True:
+            if start >= now_ms - 60_000:
+                complete = True
+                break
+            if sent >= max_requests:
+                break
+            body = {"type": "candleSnapshot", "req": {"coin": coin, "interval": "1m", "startTime": start, "endTime": now_ms}}
+            if not _mn_gate(body, pace, sleep, info is None):
+                yielded = True
+                break
+            sent += 1
             try:
-                got = ask({"type": "candleSnapshot", "req": {"coin": coin, "interval": "1m", "startTime": start, "endTime": now_ms}}) or []
+                got = ask(body) or []
             except Exception as e:
                 err = type(e).__name__
+                if _is_429(e):
+                    limited, err = True, "rate limited (429)"
                 break
             fresh = {int(x["t"]): float(x["c"]) for x in got if D.fnum(x.get("c"))}
             if not fresh:
+                complete = True
                 break
             rows.update(fresh)
             added += len(fresh)
             nxt = max(fresh) + 60_000
             if nxt <= start or len(got) < 4_000:
+                complete = True
                 break
             start = nxt
         keep_from = int(start_ms) - 3_600_000
         rows = {t: c for t, c in rows.items() if t >= keep_from}
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            _write_atomic(p, json.dumps({"coin": coin, "rows": sorted(rows.items()), "checked": now_ms}))
+            # checked: how far the minutes are known to reach (a read that failed part-way does not move it: the gap after it is unread,
+            # not minutes without a trade)
+            _write_atomic(p, json.dumps({"coin": coin, "rows": sorted(rows.items()), "checked": now_ms if (complete and not err) else was.get("checked")}))
         except OSError:
             pass
         out[coin] = err or added
+    if limited:
+        out["_backoff"] = f"rate limited: no mainnet read before {_iso(_mf_backoff(now_ms, hit=True))}"
+    elif sent:
+        _mf_backoff(now_ms, hit=False)
     return out
 
 
@@ -1573,12 +1860,27 @@ def _start_m1_refresh(coins, start_ms: int) -> None:
     threading.Thread(target=run, daemon=True, name="mainnet-minutes").start()
 
 
-def trades_at_mainnet(fills: List[dict], marks0: Dict[str, tuple], positions: List[dict], track_ms: int,
-                      minutes_of=None, mids: Optional[Dict[str, float]] = None) -> dict:
+# Is a kept 1-minute close mainnet's price at a moment? When the minute file says how far its last refresh reached (checked), yes for any
+# moment up to checked + M1_SLACK_MS: the last minute at or before it (Hyperliquid omits minutes without a trade on thin markets, so a gap
+# there is no trade, not a missing price); a later moment is not covered yet. Without a checked time, a close more than M1_STALE_MS
+# older than the moment is not used. Both exceed the refresh period (at most every 240 s), so a fill just after a refresh is still priced.
+M1_SLACK_MS = 60_000
+M1_STALE_MS = 420_000
+
+
+def trades_at_mainnet(fills: List[dict], marks0: Dict[str, tuple], positions: Optional[List[dict]], track_ms: int,
+                      minutes_of=None, mids: Optional[Dict[str, float]] = None, unmarked=()) -> dict:
     """Pure apart from minutes_of. Per coin, the trading P&L since the reset before fees, twice: at the testnet's prices (held at the reset at
     its saved mark, each fill at its price, held now at the mark now) and at mainnet's (the 1-minute close at or before each moment, held
-    now at mids[coin]). A coin with any mainnet price missing keeps its testnet figure and is named. Positions are signed sizes."""
+    now at mids[coin]). A coin with any mainnet price missing, or not known at a moment it prices (past the minutes' last refresh, see
+    M1_SLACK_MS), keeps its testnet figure and is named. Positions are signed sizes.
+    unmarked: coins held at the reset whose price then was not saved. What they made since the reset cannot be told from their fills (the
+    size held then would count as bought for nothing), so they are named in missing and carry no dollar figure in either total.
+    positions None (they could not be read): nothing is worked out, since an empty list would read as everything sold (review)."""
+    if positions is None:
+        return {"ok": False, "error": "the open positions could not be read"}
     minutes_of = minutes_of or mainnet_minutes
+    unmarked = {str(c) for c in unmarked or ()} - set(marks0 or {})
     q0 = {c: float(v[0]) for c, v in (marks0 or {}).items()}
     p0 = {c: float(v[1]) for c, v in (marks0 or {}).items()}
     now = {str(p["coin"]): (float(p["qty"]) * (1 if p.get("side") == "long" else -1), float(p["mark"]))
@@ -1590,16 +1892,25 @@ def trades_at_mainnet(fills: List[dict], marks0: Dict[str, tuple], positions: Li
         if sz and px and t >= track_ms and not c.startswith("@") and "/" not in c:
             by.setdefault(c, []).append((t, sz if f.get("side") == "B" else -sz, px))
     rows, missing = [], []
-    for c in sorted(set(q0) | set(by) | set(now)):
+    for c in sorted(set(q0) | set(by) | set(now) | unmarked):
+        if c in unmarked:
+            missing.append(c)
+            rows.append({"coin": c, "testnet": None, "mainnet": None, "fills": len(by.get(c, [])), "matched": False, "unmarked": True})
+            continue
         fl = by.get(c, [])
         qn, mk = now.get(c, (0.0, 0.0))
         tn = qn * mk - q0.get(c, 0.0) * p0.get(c, 0.0) - sum(q * px for _, q, px in fl)
         mins = minutes_of(c)
         keys = [m[0] for m in mins]
+        checked = getattr(mins, "checked", None)
 
         def at(t):
             i = bisect.bisect_right(keys, t - 60_000)        # the last minute that has closed by t
-            return mins[i - 1][1] if i else None
+            if not i:
+                return None
+            if checked:                                    # the refresh reached t: the last minute at or before it, however far back
+                return mins[i - 1][1] if t <= checked + M1_SLACK_MS else None
+            return mins[i - 1][1] if t - keys[i - 1] <= M1_STALE_MS else None
         need = [at(t) for t, _, _ in fl] + ([at(track_ms)] if q0.get(c) else [])
         mid = (mids or {}).get(c) if qn else 0.0
         if any(x is None for x in need) or (qn and not mid):
@@ -1608,8 +1919,10 @@ def trades_at_mainnet(fills: List[dict], marks0: Dict[str, tuple], positions: Li
             continue
         mn = qn * (mid or 0.0) - (q0.get(c, 0.0) * at(track_ms) if q0.get(c) else 0.0) - sum(q * at(t) for t, q, _ in fl)
         rows.append({"coin": c, "testnet": tn, "mainnet": mn, "fills": len(fl), "matched": True})
-    return {"ok": True, "rows": sorted(rows, key=lambda r: -abs(r["mainnet"] - r["testnet"])), "testnet": sum(r["testnet"] for r in rows),
-            "mainnet": sum(r["mainnet"] for r in rows), "matched": sum(1 for r in rows if r["matched"]), "coins": len(rows), "missing": missing}
+    priced = [r for r in rows if not r.get("unmarked")]
+    return {"ok": True, "rows": sorted(priced, key=lambda r: -abs(r["mainnet"] - r["testnet"])) + [r for r in rows if r.get("unmarked")],
+            "testnet": sum(r["testnet"] for r in priced), "mainnet": sum(r["mainnet"] for r in priced), "matched": sum(1 for r in rows if r["matched"]),
+            "coins": len(rows), "missing": missing, "unmarked": sorted(unmarked)}
 
 
 def funding_at_mainnet(payments: List[dict], rates_of=mainnet_rates) -> dict:
@@ -1648,7 +1961,7 @@ def funding_at_mainnet(payments: List[dict], rates_of=mainnet_rates) -> dict:
 # can: the HYPE hedge and the markets the testnet does not list or cannot fill are carried beside it on a paper book priced at mainnet
 # (stack_testnet's shadow). Full stack = the account (real testnet fills) + those carried legs, both counted from the reset. The carried
 # part is a simulation at mainnet prices and is never called money. Everything here reads; nothing a trading loop decides is touched.
-SHADOW_COST_BP = 6.5        # what the paper shadow charges a fill: desk.execution TAKER_BP + SLIP_BP (its fill lines carry no fee)
+SHADOW_COST_BP = 6.5        # what the paper shadow charged a fill whose line names no cost_bp: desk.execution TAKER_BP + SLIP_BP (lines carry no fee)
 SPOT_COST_BP = 9.0          # hl_core_exec.PaperSpot's cost on the HYPE spot leg
 HEDGE = "HYPE"
 PILOT_ISOLATED = ("xyz:EUR", "xyz:JPY", "xyz:COPPER", "xyz:EWJ", "xyz:NATGAS", "xyz:TLT")   # mainnet.py, 2026-11-17: isolated-only, left out
@@ -1680,8 +1993,9 @@ def _walk(q: float, avg: float, fills: List[tuple], cost_bp: float, closes: Opti
     account's closed positions include theirs. A remainder below a billionth of the position is float dust and counts as flat."""
     realized = cost = vol = 0.0
     ep = 0.0                                                  # the open position's P&L so far: realized on its partial closes less its fills' cost
-    for side, qty, px in fills:
-        c_fill = qty * px * cost_bp * 1e-4
+    for f in fills:                                           # (side, qty, px) or (side, qty, px, the fill's own cost in bp)
+        side, qty, px = f[:3]
+        c_fill = qty * px * (f[3] if len(f) > 3 and f[3] is not None else cost_bp) * 1e-4
         cost += c_fill
         vol += qty * px
         if abs(q) < 1e-12 or (q > 0) == (side > 0):
@@ -1732,7 +2046,7 @@ def shadow_since(fills: List[dict], qty: Dict[str, float], px: Dict[str, float],
         t, q, p = parse_ms(f.get("t")), D.fnum(f.get("filled")), D.fnum(f.get("avg_px"))
         if f.get("ok") is False or t is None or not q or not p or f.get("side") is None:
             continue
-        norm.append((t, str(f.get("coin")), 1 if float(f["side"]) > 0 else -1, abs(q), p))
+        norm.append((t, str(f.get("coin")), 1 if float(f["side"]) > 0 else -1, abs(q), p, D.fnum(f.get("cost_bp"))))
     norm.sort(key=lambda r: r[0])
     if base is not None and isinstance(base.get("positions"), dict):
         start = {}
@@ -1744,7 +2058,7 @@ def shadow_since(fills: List[dict], qty: Dict[str, float], px: Dict[str, float],
                 continue
     else:
         was = {}
-        for t, c, sd, q, p in norm:
+        for t, c, sd, q, p, _ in norm:
             if t < since_ms:
                 was[c] = (was.get(c, (0.0, 0.0))[0] + sd * q, p)
         start = {c: v for c, v in was.items() if abs(v[0] * v[1]) >= EPS_USD}
@@ -1757,7 +2071,7 @@ def shadow_since(fills: List[dict], qty: Dict[str, float], px: Dict[str, float],
     for c in sorted(set(start) | {r[1] for r in norm if r[0] >= since_ms} | set(held_now)):
         sq, sp = start.get(c, (0.0, 0.0))
         shut: List[float] = []
-        q, avg, realized, cost, vol, n = _walk(sq, sp, [(sd, fq, p) for t, cc, sd, fq, p in norm if cc == c and t >= since_ms], cost_bp, shut)
+        q, avg, realized, cost, vol, n = _walk(sq, sp, [(sd, fq, p, bp) for t, cc, sd, fq, p, bp in norm if cc == c and t >= since_ms], cost_bp, shut)
         held, m = held_now.get(c, 0.0), mark(c)
         if abs(held - q) * (m or avg or 0.0) >= EPS_USD:          # the fill lines do not explain what the shadow holds
             unreconciled.append(c)
@@ -1838,7 +2152,7 @@ def journal_spot_orders(path: Path, since_ms: int, n: Optional[int] = None) -> L
     cycle when there is one; a cycle without one leaves px None. Every cycle since since_ms is read (_read_since), not a tail: a
     4,000-line tail capped at 2 MB lost the start of a reset a few days old. n is accepted and ignored (older callers)."""
     out = []
-    for j in _read_since(path, since_ms, lambda j: parse_ms(j.get("ran"))):
+    for j in _read_since(path, since_ms, lambda j: parse_ms(j.get("ran")), fields=("ran", "spot_orders", "orders", "fills")):
         so = [o for o in j.get("spot_orders") or [] if isinstance(o, dict) and o.get("ok") and D.fnum(o.get("qty"))]
         t = parse_ms(j.get("ran"))
         if not so or t is None or t < since_ms:
@@ -1857,36 +2171,53 @@ def journal_spot_orders(path: Path, since_ms: int, n: Optional[int] = None) -> L
 # so the desk, the reset control and the testnet page share one read.
 MAINNET_HOST = "api.hyperliquid.xyz"
 MIDS_TTL_S = 5.0
-_MN_LOCK = threading.Lock()
+_MN_LOCK = threading.Lock()            # guards the kept connections and the single-flight table; never held across a network wait
 _MN_CONN: Dict[str, object] = {}
-_MIDS_CACHE: Dict[str, tuple] = {}
+_MIDS_CACHE: Dict[str, tuple] = {}     # dex -> (read at, mids or _MidsFailed: why the read failed)
+_MIDS_FLIGHT: Dict[str, threading.Event] = {}
+
+
+class _MidsFailed(str):
+    """A failed mids read as kept: its message. Each caller is raised its own OSError from it (one exception object raised in several
+    threads at once shares, and keeps growing, one traceback)."""
 
 
 def _mn_post(body: dict, timeout: float = 4.0):
-    """POST one info request to mainnet on the kept connection; a connection the server closed is opened again, once."""
+    """POST one info request to mainnet on the kept connection; a connection the server closed is opened again, once. The connection is
+    taken out of the pool for the request and put back after it, so a slow answer never holds another caller at the lock (2026-11-18
+    review): a second request at the same moment opens its own connection."""
     import http.client
     import ssl
     data = json.dumps(body).encode()
-    with _MN_LOCK:
-        for attempt in (0, 1):
-            c = _MN_CONN.get("c")
-            if c is None:
-                c = _MN_CONN["c"] = http.client.HTTPSConnection(MAINNET_HOST, timeout=timeout, context=ssl.create_default_context())
+    for attempt in (0, 1):
+        with _MN_LOCK:
+            c = _MN_CONN.pop("c", None)
+        if c is None:
+            c = http.client.HTTPSConnection(MAINNET_HOST, timeout=timeout, context=ssl.create_default_context())
+        try:
+            c.request("POST", "/info", data, {"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw = r.read()
+            if r.status != 200:
+                raise OSError(f"HTTP {r.status}")
+            out = json.loads(raw)
+        except Exception:
             try:
-                c.request("POST", "/info", data, {"Content-Type": "application/json"})
-                r = c.getresponse()
-                raw = r.read()
-                if r.status != 200:
-                    raise OSError(f"HTTP {r.status}")
-                return json.loads(raw)
+                c.close()
             except Exception:
+                pass
+            if attempt:
+                raise
+            continue
+        with _MN_LOCK:
+            if "c" in _MN_CONN:                            # another caller put one back meanwhile: keep one
                 try:
                     c.close()
                 except Exception:
                     pass
-                _MN_CONN.pop("c", None)
-                if attempt:
-                    raise
+            else:
+                _MN_CONN["c"] = c
+        return out
 
 
 class Mids(dict):
@@ -1900,15 +2231,39 @@ class Mids(dict):
 def mainnet_mids(coins) -> Mids:
     """Mainnet's mids for these markets: Hyperliquid's own and, when one is asked for, the xyz builder dex's. Public reads. Raises when
     the main read fails (no mainnet price at all); a failed builder-dex read is recorded in .errors, and those markets are left out."""
-    now = time.time()
 
     def dex(name: str) -> Dict[str, float]:
-        hit = _MIDS_CACHE.get(name)
-        if hit and now - hit[0] < MIDS_TTL_S:
-            return hit[1]
-        got = {k: float(v) for k, v in (_mn_post({"type": "allMids", **({"dex": name} if name else {})}) or {}).items() if D.fnum(v)}
-        _MIDS_CACHE[name] = (now, got)
-        return got
+        # Single flight: one caller reads, the others at the same moment wait for its answer. A failed read is kept for the same few
+        # seconds as an answer, so a mainnet that is down is asked once per MIDS_TTL_S, not by every desk build (2026-11-18 review).
+        while True:
+            with _MN_LOCK:
+                hit = _MIDS_CACHE.get(name)
+                if hit and time.time() - hit[0] < MIDS_TTL_S:
+                    if isinstance(hit[1], _MidsFailed):
+                        raise OSError(str(hit[1]))
+                    return hit[1]
+                ev = _MIDS_FLIGHT.get(name)
+                lead = ev is None
+                if lead:
+                    ev = _MIDS_FLIGHT[name] = threading.Event()
+            if not lead:
+                if not ev.wait(15):                            # the reader is stuck past its own timeouts: stop waiting on it
+                    with _MN_LOCK:
+                        if _MIDS_FLIGHT.get(name) is ev:
+                            _MIDS_FLIGHT.pop(name, None)
+                continue                                       # its answer (or failure) is in the cache now
+            try:
+                got = {k: float(v) for k, v in (_mn_post({"type": "allMids", **({"dex": name} if name else {})}) or {}).items() if D.fnum(v)}
+                rec = (time.time(), got)
+            except Exception as e:
+                rec = (time.time(), _MidsFailed(f"{type(e).__name__}: {str(e)[:160]}"))
+            with _MN_LOCK:
+                _MIDS_CACHE[name] = rec
+                _MIDS_FLIGHT.pop(name, None)
+            ev.set()
+            if isinstance(rec[1], _MidsFailed):
+                raise OSError(str(rec[1]))
+            return rec[1]
     out, allm = Mids(), dict(dex(""))
     if any(str(c).startswith("xyz:") for c in coins):
         try:
@@ -1924,6 +2279,8 @@ def account_at_mainnet(A: dict, mids_fn=None) -> dict:
     testnet data is showing the mainnet prices properly"). The testnet marks its positions at its own prices, and on thin testnet markets
     those drift from mainnet's. Per position: its open P&L since the reset plus its size times (mainnet mid - testnet mark), signed by
     side. A market mainnet does not list keeps its testnet figure and is named. Reads mainnet's public mids only (cached 20 s)."""
+    if A.get("ok") and A.get("open") is None:
+        return {"ok": False, "error": "the open positions could not be read"}
     rows = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin")) and D.fnum(p.get("mark")) and D.fnum(p.get("qty"))]
     if not A.get("ok") or not rows:
         return {"ok": False, "error": "no open positions to price"}
@@ -2247,7 +2604,7 @@ def shadow_view(mids_fn=None) -> dict:
         priced = ("mainnet prices read just now" if not stale else "the shadow's last marks" if len(stale) == len(held)
                   else f"mainnet prices read just now; {len(stale)} leg{'s' if len(stale) != 1 else ''} at the shadow's last marks")
         desk = D.jload(D.APP / "desk.json")
-        base, bnote = _shadow_baseline(desk, tn)
+        base, bnote = _shadow_baseline(desk, tn) if reset["explicit"] else (None, None)     # the reset's own record, only at the reset's own time
         fpaid = D.fnum(v.get("funding_paid"), 0.0) or 0.0
         fbase, fnote, funding_from = None, None, since_ms
         if base is None or D.fnum(base.get("funding_paid")) is None:
@@ -2301,6 +2658,7 @@ def shadow_view(mids_fn=None) -> dict:
                                 logged[0][0], logged[0][1], D.jload(D.EXEC / "margin_modes.json").get("markets") or {})
         S.update(ok=True, at=D.iso_now(), runner=tn, since=reset["since"], priced=priced, stale=stale, marked_at=marked_at if stale else None,
                  margin_use=D.fnum(lr.get("margin_use")), margin_at=lr.get("ran"), funding_from=funding_from,
+                 margin_trigger=D.fnum(lr.get("margin_trigger")) or D.MODEL_MARGIN_TRIGGER,
                  gear=g, funded_at=v.get("funded_at"), cumulative=D.fnum(v.get("equity")),
                  readings=[[t, x * g] for t, x in filled + logged], rebuilt_until=_iso(logged[0][0]) if filled else None)
         return S
@@ -2353,6 +2711,47 @@ def _exposure(rows: List[dict], equity: Optional[float]) -> dict:
             "leverage": (gross / equity) if equity else None}
 
 
+# The full stack and the paper yardstick are sized on the stacks' margin model (stack_exec.margin_use): portfolio margin, the spot HYPE
+# as collateral at 65% LTV, perps at 5x, the hedge at 10x. Mainnet refuses portfolio margin: on a standard or unified account the spot
+# HYPE is paid for out of the dollars, and every perp needs its own margin (2026-11-18 lane H audit: $200,687 of equity carried $200,900
+# of spot HYPE, $196k of account legs and $373k of carried perps; funded for real that needs about $258-315k). The desk shows both.
+MARGIN_MODEL = "model margin (portfolio-margin assumption)"
+STD_PERP_LEV = 5.0          # a perp's margin on a standard account when its maximum leverage is not known
+STD_HEDGE_LEV = 10.0        # the HYPE hedge's perp short
+
+
+def standard_capital(equity: Optional[float], positions: Optional[List[dict]], total: Optional[float] = None,
+                     max_lev: Optional[Dict[str, float]] = None) -> dict:
+    """Pure. The capital the book needs on a standard mainnet account (no portfolio margin): the spot HYPE paid for in full plus each
+    perp's margin at the coin's maximum leverage (max_lev; STD_PERP_LEV when not known, STD_HEDGE_LEV for the HYPE hedge), or the equity
+    when that is larger. Not equity plus them: the paper spot buys its HYPE on negative cash (hl_core_exec.PaperSpot), so the equity
+    already holds those dollars (review of d9d3e8d: counting them twice put the lane H book at about twice the $294,610 it needs). positions: the open positions, account and carried (value in dollars; "<coin> spot" for spot; dollar balances are not
+    positions). return: total over that capital, when total is given. Unknown (None) when the equity or the positions are."""
+    out = {"capital": None, "return": None, "equity": equity, "needed": None, "spot_hype": None, "perp_gross": None, "perp_margin": None,
+           "perp_lev": STD_PERP_LEV, "hedge_lev": STD_HEDGE_LEV, "assumed_lev": [],
+           "note": "a standard account takes no portfolio margin: the spot HYPE is paid for in full and every perp needs its own margin"}
+    if equity is None or positions is None:
+        return out
+    spot = gross = margin = 0.0
+    assumed = set()
+    for p in positions:
+        coin, v = str(p.get("coin") or ""), abs(D.fnum(p.get("value"), 0.0) or 0.0)
+        if "spot" in coin:
+            if coin.replace(" spot", "") not in DOLLARS:
+                spot += v
+            continue
+        lev = STD_HEDGE_LEV if coin == HEDGE else D.fnum((max_lev or {}).get(coin))
+        if not lev:
+            lev = STD_PERP_LEV
+            assumed.add(coin)
+        gross += v
+        margin += v / lev
+    cap = max(equity, spot + margin)
+    out.update(capital=cap, needed=spot + margin, spot_hype=spot, perp_gross=gross, perp_margin=margin, assumed_lev=sorted(assumed),
+               **{"return": (total / cap) if (total is not None and cap > 0) else None})
+    return out
+
+
 def full_stack(A: dict, S: dict) -> dict:
     """The account and the carried legs as one book since the reset. Pure. A: live_account's answer; S: shadow_view's.
     total = account + carried; carried = legs the mainnet pilot would hold + legs it would not + what cannot be split by market (the
@@ -2377,9 +2776,10 @@ def full_stack(A: dict, S: dict) -> dict:
                      "value": r["value"], "upnl": r["upnl"], "carried": True, "pilot": r["pilot"], "pilot_why": r["pilot_why"],
                      "why": r.get("why"), "priced": r.get("priced"),
                      "marked_at": S.get("marked_at") if r.get("priced") == "last mark" else None} for r in S["rows"] if r["qty"]]
+    known = A.get("open") is not None                       # the account's positions could be read: unknown is never counted as none
     opens = list(A.get("open") or []) + carried_open
     a_upnl = A.get("upnl")
-    upnl = (a_upnl or 0.0) + S["open"]
+    upnl = (a_upnl + S["open"]) if (known and a_upnl is not None) else None
     t0 = parse_ms(tr.get("since")) or 0
     readings = sorted(r for r in S.get("readings") or [] if r[0] >= t0)
     rkeys = [r[0] for r in readings]
@@ -2420,17 +2820,22 @@ def full_stack(A: dict, S: dict) -> dict:
     acct_pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]      # the account's dollar balances are not positions
     X = _exposure(acct_pos + carried_open, feq)
     X.update(account_gross=_exposure(acct_pos, eq)["gross"], account_positions=len(acct_pos), carried_positions=len(carried_open))
+    if not known:                                             # the whole book's size is unknown while the account's part is
+        X.update(longs=None, shorts=None, gross=None, net=None, positions=None, leverage=None, account_gross=None, account_positions=None)
     return {"ok": True, "at": A.get("at"), "since": tr.get("since"), "account": acct, "carried": carried, "total": total,
             "carried_held": S["held"], "carried_not_held": S["not_held"], "carried_unsplit": S["unsplit"], "carried_funding": S.get("funding"),
             "realized": (tr.get("net_realized") + S["realized"]) if tr.get("net_realized") is not None else None, "upnl": upnl,
-            "account_upnl": a_upnl, "carried_upnl": S["open"],
+            "account_upnl": a_upnl, "carried_upnl": S["open"], "account_positions_known": known,
             # the carried legs' realized part split the way the account's is (closed, costs, funding), so the cards can show each in full
             "carried_closed": sum(r.get("gross") or 0.0 for r in S["rows"]), "carried_cost": sum(r.get("cost") or 0.0 for r in S["rows"]),
             "carried_volume": sum(r.get("volume") or 0.0 for r in S["rows"]), "carried_other": S.get("other") or 0.0,
             # the whole book's closed positions, margin and leverage, so the desk's top line can be the full stack's (owner, 2026-11-18)
             "carried_closed_n": len(shut), "carried_wins": sum(1 for x in shut if x > 0), "carried_losses": sum(1 for x in shut if x < 0),
             "carried_won": sum(x for x in shut if x > 0), "carried_lost": -sum(x for x in shut if x < 0),
-            "margin_use": S.get("margin_use"), "margin_at": S.get("margin_at"), "rebuilt_until": S.get("rebuilt_until"), "equity": feq, "account_equity": eq,
+            "margin_use": S.get("margin_use"), "margin_at": S.get("margin_at"), "margin_model": MARGIN_MODEL,
+            "margin_target": D.MODEL_MARGIN_TARGET, "margin_trigger": S.get("margin_trigger") or D.MODEL_MARGIN_TRIGGER,
+            "standard": standard_capital(feq, (list(A.get("open") or []) + carried_open) if known else None, windows.get("track", {}).get("total")),
+            "rebuilt_until": S.get("rebuilt_until"), "equity": feq, "account_equity": eq,
             "by_coin": sorted(by, key=lambda r: -r["total"]), "open": opens, "windows": windows, "curves": curves, "exposure": X,
             "carried_gross": sum(abs(r["value"] or 0.0) for r in carried_open),
             "legs": len(carried_open), "priced": S.get("priced"), "stale": list(S.get("stale") or []), "marked_at": S.get("marked_at"),
@@ -2451,6 +2856,8 @@ def attribution(A: dict, S: dict, F: dict) -> dict:
     acct = F.get("account")
     if acct is None or fees is None or fund is None or nr is None:
         return {"ok": False, "error": "the account's figures since the reset are not available"}
+    if A.get("open") is None or A.get("upnl") is None:     # its open part is unknown, so is the split of its total
+        return {"ok": False, "error": "the account's open positions could not be read"}
     closed_a = nr + fees - fund
     groups = [{"key": "account", "name": "Real account (testnet fills)", "closed": closed_a, "costs": fees, "funding": fund,
                "open": A.get("upnl") or 0.0, "other": acct - (nr + (A.get("upnl") or 0.0)), "total": acct, "simulated": False}]
@@ -2500,7 +2907,7 @@ def paper_compare(runner: str = COMPARE_RUNNER) -> dict:
     except Exception:
         return {"ok": False, "runner": runner, "error": f"no paper runner {runner} on this PC"}
     pts = []
-    for j in _read_since(jp, since - 6 * 3_600_000, lambda j: parse_ms(j.get("ran"))):
+    for j in _read_since(jp, since - 6 * 3_600_000, lambda j: parse_ms(j.get("ran")), fields=("ran", "equity")):
         t, e = parse_ms(j.get("ran")), D.fnum(j.get("equity"))
         if t is not None and e:
             pts.append((t, e))
@@ -2515,7 +2922,8 @@ def paper_compare(runner: str = COMPARE_RUNNER) -> dict:
     curve = [[max(b[0], since), 0.0]] + [[t, e / b[1] - 1] for t, e in after if t > max(b[0], since)]   # from the reset, never before it
     return {"ok": True, "runner": runner, "since": reset["since"], "base_equity": b[1], "base_at": _iso(b[0]), "equity": n[1], "at": _iso(n[0]),
             "return": n[1] / b[1] - 1, "base_after_reset": not before, "label": "paper at mainnet prices", "curve": curve,
-            "margin_use": D.fnum(last.get("margin_use")), "margin_at": last.get("ran")}
+            "margin_use": D.fnum(last.get("margin_use")), "margin_at": last.get("ran"), "margin_model": MARGIN_MODEL,
+            "margin_target": D.MODEL_MARGIN_TARGET, "margin_trigger": D.fnum(last.get("margin_trigger")) or D.MODEL_MARGIN_TRIGGER}
 
 
 RESET_KEYS = ("testnet_since", "testnet_baseline_equity", "testnet_baseline_positions", "testnet_baseline_shadow", "testnet_baseline_shadow_note",
@@ -2581,6 +2989,7 @@ def risk_view(A: dict, tn: Optional[str], active: str) -> dict:
     if not A.get("ok"):
         return {}
     eq = A.get("equity") or None                            # None when the exchange's balance could not be read: no ratio is made up from it
+    known = A.get("open") is not None                       # None when the positions could not be read: not "flat", not "no liquidation"
     pos = [p for p in A.get("open") or [] if "spot" not in str(p.get("coin"))]
     longs = sum(p["value"] or 0 for p in pos if p["side"] == "long")
     shorts = sum(p["value"] or 0 for p in pos if p["side"] == "short")
@@ -2629,11 +3038,14 @@ def risk_view(A: dict, tn: Optional[str], active: str) -> dict:
     elif dayv and eq and dayv[0][1] and dayv[0][0] >= t0:
         day = eq / dayv[0][1] - 1
     top = sorted(pos, key=lambda p: -(p["value"] or 0))[:10]
-    return {"equity": eq, "gross": gross, "net": longs - shorts, "longs": longs, "shorts": shorts, "leverage": (gross / eq) if eq else None,
-            "margin_used": A.get("margin_used") if A.get("margin_used") is not None else sum(p.get("margin") or 0 for p in pos),
-            "available": A.get("available"), "maintenance": A.get("maintenance"), "positions": len(pos),
+    if not known:
+        longs = shorts = gross = None
+    return {"equity": eq, "gross": gross, "net": (longs - shorts) if known else None, "longs": longs, "shorts": shorts,
+            "leverage": (gross / eq) if (eq and known) else None, "positions_known": known,
+            "margin_used": A.get("margin_used") if A.get("margin_used") is not None else (sum(p.get("margin") or 0 for p in pos) if known else None),
+            "available": A.get("available"), "maintenance": A.get("maintenance"), "positions": len(pos) if known else None,
             "top": [{"coin": p["coin"], "side": p["side"], "value": p["value"], "share": (p["value"] / gross) if gross else None} for p in top],
-            "liquidation": liq[:8], "drawdown": dd, "max_dd": max_dd, "day": day, "max_day": max_day,
+            "liquidation": liq[:8] if known else None, "drawdown": dd, "max_dd": max_dd, "day": day, "max_day": max_day,
             "day_label": "last 24 h", "day_since": w1.get("since"), "day_from_reset": bool(w1.get("from_reset")), "peak": peak,
             "limits_note": "the real-money limits (Go live); the testnet copy is held to its own runner's limits",
             "gear": (D.fnum(D.text(D.TESTNET / "gear.txt")) if active == "testnet" else None)}
@@ -2678,7 +3090,7 @@ def testnet_slippage(since: Optional[str]) -> dict:
     vals = []
     since_ms = parse_ms(since) or 0
     for f in (D.EXEC).glob("*/testnet/journal.jsonl"):           # every pass since the tracking start, not a 2 MB tail
-        for j in _read_since(f, since_ms, lambda j: parse_ms(j.get("ran"))):
+        for j in _read_since(f, since_ms, lambda j: parse_ms(j.get("ran")), fields=("ran", "slippage_bp")):
             vals += [float(v) for v in (j.get("slippage_bp") or {}).values() if isinstance(v, (int, float))]
     vals.sort()
     return {"n": len(vals), "mean_bp": (sum(vals) / len(vals)) if vals else None, "median_bp": vals[len(vals) // 2] if vals else None,
@@ -2827,7 +3239,10 @@ def desk() -> dict:
     lap("slippage")
     sdays = strategy_days()
     lap("strategy_days")
+    read_ms = A.get("read_ms")                              # the account figures may come from the cache: when they were read, and how long ago
     return {
+        "account_read_at": _iso(read_ms) if read_ms else None,
+        "account_read_age_s": max(0.0, time.time() - read_ms / 1000) if read_ms else None,
         "at": D.iso_now(), "testnet_runner": tn, "live": live, "mainnet": main, "active": active, "mainnet_armed": armed, "mainnet_readiness": ready, "full": full, "compare": compare, "at_mainnet": at_mainnet,
         "risk": risk, "benchmark": bench, "slippage": slip, "timings": dict(TIMINGS), "engine": engine() if active == "testnet" else {},
         "paper": {"books": [{k: b[k] for k in ("book", "stats", "upnl", "exposure", "equity")} | {"open_n": len(b["open"])} for b in books],

@@ -8,6 +8,7 @@ Bybit and OKX public APIs did not answer from this machine (2026-10-31); add the
 """
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import time
@@ -19,21 +20,62 @@ from typing import Iterable
 
 import pandas as pd
 
-UA = {"User-Agent": "apex-research/1.0"}
+from .. import ratelimit
+
+UA ={"User-Agent": "apex-research/1.0"}
 
 
-def _get(url: str, data: bytes | None = None, timeout: int = 30, retries: int = 6) -> bytes:
+TRANSIENT_WAITS_S = (5.0, 15.0, 40.0)   # a 5xx, a timeout or a dropped connection: about a minute of reads, as hl_core_exec.mainnet_mids
+TRANSIENT = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)
+
+
+SHORT_WAIT_S = 10.0           # retry=False: the longest it waits for the shared budget before going ahead
+
+
+def _get(url: str, data: bytes | None = None, timeout: int = 30, retries: int = 6, priority: str = "research", retry: bool = True) -> bytes:
+    """GET, or POST when data is given. A 429 backs off 5, 10, 20 ... s over `retries` reads. A 5xx, a timeout or a reset connection is
+    read again after TRANSIENT_WAITS_S: one 502 used to raise at once and, in fund_tick, end the hour's tick. Other 4xx raise at once.
+    retry=False (bulk refreshes that keep stored data, such as the estate shadow's): one read, any failure raises at once, and the wait for
+    the shared budget is at most SHORT_WAIT_S. A Hyperliquid info request takes its weight from that budget (apex.ratelimit) before each read."""
     headers = dict(UA)
     if data is not None:
         headers["Content-Type"] = "application/json"
+    body = None
+    if data is not None and "hyperliquid" in url:
+        try:
+            body = json.loads(data)
+        except ValueError:
+            body = {}
+    bucket = ratelimit.bucket_for(url)
+    transient = 0
+    retries = retries if retry else 1
     for k in range(retries):
         try:
+            if body is not None:
+                ratelimit.acquire(ratelimit.info_weight(body), priority, bucket, max_wait=ratelimit.MAX_WAIT_S if retry else SHORT_WAIT_S)
             with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as r:
-                return r.read()
+                raw = r.read()
+            if body is not None and body.get("type") in ratelimit.PER_ITEMS:
+                try:
+                    ratelimit.charge_items(body, json.loads(raw), priority, bucket)
+                except ValueError:
+                    pass
+            return raw
         except urllib.error.HTTPError as e:
-            if e.code != 429 or k == retries - 1:
+            if k == retries - 1 or not (e.code == 429 or e.code >= 500):
                 raise
-            time.sleep(5 * 2 ** k)                     # rate-limited: back off 5, 10, 20 ... s
+            if e.code == 429:
+                time.sleep(5 * 2 ** k)                 # rate-limited: back off 5, 10, 20 ... s
+                continue
+            if transient >= len(TRANSIENT_WAITS_S):
+                raise
+            time.sleep(TRANSIENT_WAITS_S[transient])
+            transient += 1
+        except TRANSIENT:
+            if k == retries - 1 or transient >= len(TRANSIENT_WAITS_S):
+                raise
+            time.sleep(TRANSIENT_WAITS_S[transient])
+            transient += 1
 
 
 def binance_funding(symbol: str, months: Iterable[str], cache_dir: str = "data/funding") -> pd.Series:

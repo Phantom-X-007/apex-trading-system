@@ -17,6 +17,7 @@ import pandas as pd
 import requests
 
 from . import http_keepalive as keepalive
+from . import ratelimit
 
 INFO = "https://api.hyperliquid.xyz/info"
 STATS = "https://d2v1fiwobg9w6.cloudfront.net"
@@ -31,15 +32,19 @@ MIN_VAULT_PNL = 1000.0
 
 
 def post(body: dict, pause: float = 1.3, tries: int = 6):
-    """Stays well under the IP limit of 1200 weight a minute; backs off on 429."""
+    """Stays well under the IP limit of 1200 weight a minute, which every process shares (apex.ratelimit); backs off on 429.
+    The ledger, hl_shadow and the xyz refresh all read through here, as research: they wait while the budget is short."""
     for i in range(tries):
         time.sleep(pause)
+        ratelimit.acquire(ratelimit.info_weight(body), "research")
         r = keepalive.post(INFO, json=body, timeout=60)         # the same request as requests.post, on a kept-alive connection
         if r.status_code == 429 or r.status_code >= 500:
             time.sleep(30 * (i + 1))
             continue
         r.raise_for_status()
-        return r.json()
+        out = r.json()
+        ratelimit.charge_items(body, out)
+        return out
     raise RuntimeError(f"gave up on {body.get('type')}")
 
 

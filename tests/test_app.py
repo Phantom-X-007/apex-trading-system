@@ -459,10 +459,11 @@ def test_the_gear_glides_to_its_target_one_step_an_hour(root):
     t0 = dt.datetime.fromisoformat(D.jload(D.TESTNET / C.GEAR_GLIDE)["at"])
     at = lambda h, m: (t0 + dt.timedelta(hours=h)).replace(minute=m)
     (D.TESTNET / C.GEAR_GLIDE).write_text(json.dumps({"at": at(0, 5).isoformat()}), encoding="utf-8")
-    def ok_pass(when):                                                            # what the testnet loop leaves after a pass that ended ok
+    def ok_pass(when):                                                            # what the testnet loop leaves after a pass that ended ok and traded
         (D.TESTNET / "FORCE").unlink(missing_ok=True)
         (D.EXEC / "stack_max" / "testnet" / "testnet_status.json").write_text(json.dumps(
             {"ran": when.isoformat(), "status": "ok", "last_ok": when.isoformat(), "gear": float(D._first_line(D.TESTNET / "gear.txt"))}), encoding="utf-8")
+        (D.EXEC / "stack_max" / "testnet" / "gear_traded.json").write_text(json.dumps({"at": when.isoformat(), "gear": float(D._first_line(D.TESTNET / "gear.txt"))}), encoding="utf-8")
     ok_pass(at(0, 20))
     assert C.gear_glide_tick(at(0, 20)) is None                                   # too soon after the last step
     assert C.gear_glide_tick(at(1, 10)) is None                                   # an hour on, but outside :30 to :50

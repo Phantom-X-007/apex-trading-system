@@ -39,6 +39,8 @@ def test_rates_are_fetched_from_the_cached_hour_on_and_a_coin_mainnet_lacks_is_a
     assert out == {"BTC": 2, "GONE": "not on mainnet"} and T.mainnet_rates("BTC") == {T0: 0.0000125, T0 + H: 0.0000125}
     asked.clear()
     T.refresh_mainnet_rates(["BTC", "GONE"], T0, info=info, now_ms=T0 + 3 * H + 60_000)
+    assert asked == []                                       # asked a minute ago: not again until MF_RETRY_MS has passed (lane F audit)
+    T.refresh_mainnet_rates(["BTC", "GONE"], T0, info=info, now_ms=T0 + 3 * H + T.MF_RETRY_MS + 60_000)
     assert asked == [("BTC", T0 + H + 8)]                    # from the last cached hour on; GONE is not asked again yet
     asked.clear()
     T.refresh_mainnet_rates(["GONE"], T0, info=info, now_ms=T0 + 10 * H)

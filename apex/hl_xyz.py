@@ -96,19 +96,25 @@ def load(now: Optional[pd.Timestamp] = None, root: Path = ROOT) -> Dict[str, obj
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     listed = json.loads((Path(root) / "universe.json").read_text(encoding="utf-8"))
     close, usd, h4, hi, lo, fund, growth, prem = {}, {}, {}, {}, {}, {}, {}, {}
+    live = set()
+    from .fsutil import read_parquet_or_aside
+    unreadable: list = []                                   # lane F review: a torn market file is moved aside (refresh fetches it again)
     for dex in DEXES:
         for u in listed[dex]:
             c = u["name"]
             growth[c] = u.get("growthMode") == "enabled"
-            if _file(c, "d1", root).exists():
-                d = pd.read_parquet(_file(c, "d1", root))
+            if not u.get("isDelisted"):
+                live.add(c)
+            d = read_parquet_or_aside(_file(c, "d1", root), unreadable)
+            if d is not None:
                 d = d[d.index + pd.Timedelta(days=1) <= now]
                 close[c], usd[c], hi[c], lo[c] = d["c"], d["v"] * d["c"], d["h"], d["l"]
-            if _file(c, "h4", root).exists():
-                b = pd.read_parquet(_file(c, "h4", root))["c"]
+            b = read_parquet_or_aside(_file(c, "h4", root), unreadable)
+            if b is not None:
+                b = b["c"]
                 h4[c] = b[b.index + 4 * HOUR <= now]
-            if _file(c, "funding", root).exists():
-                raw = pd.read_parquet(_file(c, "funding", root))
+            raw = read_parquet_or_aside(_file(c, "funding", root), unreadable)
+            if raw is not None:
                 f = raw["rate"]
                 f.index = f.index.floor("h")
                 f = f[f.index <= now]
@@ -121,11 +127,16 @@ def load(now: Optional[pd.Timestamp] = None, root: Path = ROOT) -> Dict[str, obj
     P = pd.DataFrame(close).sort_index()
     H = pd.DataFrame(fund).sort_index()
     return {"P": P, "Q": pd.DataFrame(usd).reindex_like(P), "HI": pd.DataFrame(hi).reindex_like(P), "LO": pd.DataFrame(lo).reindex_like(P), "H4": pd.DataFrame(h4).sort_index(),
-            "H": H, "PREM": pd.DataFrame(prem).sort_index() if prem else pd.DataFrame(), "F": H.groupby(H.index.floor("D")).sum(min_count=1).reindex(index=P.index, columns=P.columns), "growth": pd.Series(growth)}
+            "H": H, "PREM": pd.DataFrame(prem).sort_index() if prem else pd.DataFrame(), "F": H.groupby(H.index.floor("D")).sum(min_count=1).reindex(index=P.index, columns=P.columns), "growth": pd.Series(growth),
+            "live": sorted(live), "unreadable": unreadable}
 
 
 def median_usd(Q: pd.DataFrame) -> pd.DataFrame:
     return Q.rolling(30, min_periods=10).median()
+
+
+XYZ_DELIST_PENALTY_BP = 8.0     # HL_EDGE 95: slip_bp's max, charged on top when a held market's data stops (forward records only)
+STOP_CONFIRM_H = 6              # HL_EDGE 95: a fade market with no exit bar has stopped once the newest bar is this many hours past the exit
 
 
 def slip_bp(med: pd.DataFrame) -> pd.DataFrame:
@@ -153,7 +164,8 @@ def _daily(rows: Dict[pd.Timestamp, float]) -> pd.Series:
     return r.reindex(pd.date_range(r.index[0], r.index[-1], freq="D"), fill_value=0.0)
 
 
-def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = False, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, skip_holidays: bool = False) -> Tuple[pd.Series, int]:
+def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = False, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, skip_holidays: bool = False,
+                 delist_exit: bool = False) -> Tuple[pd.Series, int]:
     """Cluster 62. Against the weekend's move, from before the first market reopens on Sunday until after the last has on Monday.
     A row in H4 is stamped with its bar's open, so its close is the price 4 hours later."""
     C = d["H4"][[c for c in d["H4"].columns if c.startswith("xyz:")]]
@@ -170,7 +182,18 @@ def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = Fa
         if skip_holidays and s + pd.Timedelta(days=1) in US_HOLIDAY_MONDAYS:                 # cluster 73: US stocks do not reopen inside the window
             continue
         move = np.log(C.loc[info] / C.loc[ref])
-        known = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & C.loc[entry].notna() & C.loc[exit_].notna()
+        known = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & C.loc[entry].notna()
+        no_exit = C.loc[exit_].isna() & ~C.loc[C.index >= exit_].notna().any()       # no price at the exit or after it
+        if delist_exit and (no_exit & known & move.abs().ge(FADE_MIN_MOVE)).any():
+            # HL_EDGE 95: a stop is confirmed when the newest bar of any market is STOP_CONFIRM_H past the exit, or the market is delisted
+            # (universe.json); otherwise the bar may just be late, and this weekend waits for the next run
+            live = d.get("live")
+            confirmed = no_exit & ((C.index.max() >= exit_ + STOP_CONFIRM_H * HOUR)
+                                   | (~C.columns.isin(list(live)) if live is not None else False))
+            if (no_exit & ~confirmed & known & move.abs().ge(FADE_MIN_MOVE)).any():
+                continue
+        stopped = no_exit
+        known &= C.loc[exit_].notna() | (stopped if delist_exit else False)       # research: entered only if the exit price exists (hindsight)
         go = known & move.abs().ge(FADE_MIN_MOVE)
         if not go.any():
             continue
@@ -180,7 +203,13 @@ def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = Fa
         w = w / w.sum()
         cost = (fee[names] * 2 + slip.loc[fri, names] * 3) * 1e-4 * cost_mult      # the Sunday side crosses a weekend book, so it pays twice the slippage
         fund = _held_funding(H, entry + 4 * HOUR, exit_ + 4 * HOUR).reindex(names).fillna(0.0)
-        ret = side * (C.loc[exit_, names] / C.loc[entry, names] - 1) - side * fund - cost
+        out_px = C.loc[exit_, names]
+        if delist_exit and out_px.isna().any():            # HL_EDGE 95: closed at the last price before the data stopped, plus slip_bp's max
+            gone = out_px.isna()
+            last = C.loc[(C.index > entry) & (C.index < exit_), names].ffill()
+            out_px = out_px.fillna(last.iloc[-1] if len(last) else C.loc[entry, names]).fillna(C.loc[entry, names])
+            cost = cost + gone.astype(float) * XYZ_DELIST_PENALTY_BP * 1e-4 * cost_mult
+        ret = side * (out_px / C.loc[entry, names] - 1) - side * fund - cost
         rows[s + pd.Timedelta(days=1)] = float((w * ret).sum())
         trades += 2 * len(names)
     return _daily(rows), trades
@@ -233,11 +262,19 @@ def fade_from_prices(d: Dict[str, object], s: pd.Timestamp, prices: pd.Series) -
     med, vol = median_usd(d["Q"]), np.log(d["P"]).diff().rolling(30, min_periods=10).std()
     fri, ref = s - pd.Timedelta(days=2), s - 28 * HOUR
     now_px = prices.reindex(C.columns).astype(float)
+    # Lane F, F-11: a mid that is not finite, not positive, or more than crypto_book.MAX_MID_JUMP from the market's last closed 4-hour bar
+    # before the entry is bad data, not a weekend move: that market is left out of the fade (attrs["bad_mids"] names each and why).
+    from .live.crypto_book import sanitize_mids
+    last = C[C.index < s + 16 * HOUR].ffill()
+    ok, bad = sanitize_mids({c: v for c, v in now_px.items() if not pd.isna(v)}, last.iloc[-1] if len(last) else None)
+    now_px = pd.Series(ok, dtype=float).reindex(C.columns)
     move = np.log(now_px / C.loc[ref])
     go = med.loc[fri].reindex(C.columns).ge(MIN_USD) & vol.loc[fri].reindex(C.columns).gt(0) & now_px.notna() & move.abs().ge(FADE_MIN_MOVE)
     names = go[go].index
     w = 1 / vol.loc[fri, names]
-    return pd.DataFrame({"side": -np.sign(move[names]), "w": w / w.sum(), "slip": slip_bp(med).loc[fri, names]})
+    out = pd.DataFrame({"side": -np.sign(move[names]), "w": w / w.sum(), "slip": slip_bp(med).loc[fri, names]})
+    out.attrs["bad_mids"] = bad
+    return out
 
 
 def _snapshot(book: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
@@ -458,7 +495,8 @@ def held(d: Dict[str, object], coins=INDICES) -> pd.Series:
     return r.mean(axis=1).dropna()
 
 
-def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.Generator] = None, flip: bool = False) -> pd.DataFrame:
+def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.Generator] = None, flip: bool = False,
+                  delist_exit: bool = False) -> pd.DataFrame:
     """Cluster 64. Monday's close: long the lowest 7-day funding, short the highest, among the 40 most traded xyz markets. flip is cluster 66, the opposite side."""
     P, Q, F = d["P"], d["Q"], d["F"]
     xyz = [c for c in P.columns if c.startswith("xyz:")]
@@ -473,7 +511,9 @@ def carry_weights(d: Dict[str, object], delay: int = 0, rng: Optional[np.random.
     w = w.div(w.abs().sum(axis=1).replace(0, np.nan), axis=0)
     monday = pd.Series(P.index.dayofweek == 0, index=P.index)
     w = w.where(monday, np.nan).ffill().fillna(0.0).shift(delay).fillna(0.0)
-    return w.where(P[xyz].shift(-1).notna(), 0.0)          # no position into a day with no price
+    if delist_exit:                                         # forward (HL_EDGE 95): only today's price is known; carry() charges the stop
+        return w.where(P[xyz].notna(), 0.0)
+    return w.where(P[xyz].shift(-1).notna(), 0.0)          # research: no position into a day with no price, read with hindsight
 
 
 def combine(core: pd.Series, fade: pd.Series, exposure: float) -> pd.Series:
@@ -499,12 +539,18 @@ def stack_guard(core: pd.Series, fade: pd.Series, reserve_rate: float = 0.05) ->
     return pd.Series(out, index=core.index)
 
 
-def carry(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, flip: bool = False) -> Tuple[pd.Series, int]:
-    w = carry_weights(d, delay, rng, flip)
+def carry(d: Dict[str, object], delay: int = 0, cost_mult: float = 1.0, standard_fee: bool = False, rng: Optional[np.random.Generator] = None, flip: bool = False,
+          delist_exit: bool = False) -> Tuple[pd.Series, int]:
+    """delist_exit (HL_EDGE 95, the forward record's setting): a held market whose data stops is closed on the first day without it, at its
+    last price, at that day's cost plus XYZ_DELIST_PENALTY_BP; research leaves it False, the backtest as it was."""
+    w = carry_weights(d, delay, rng, flip, delist_exit)
     P, F = d["P"][w.columns], d["F"][w.columns]
     was, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
     fee = fee_bp(d["growth"], w.columns, standard_fee)
     cost = (change * (slip_bp(median_usd(d["Q"]))[w.columns] + fee) * 1e-4 * cost_mult).sum(axis=1)
+    if delist_exit:
+        from .hl_edge import delist_penalty
+        cost = cost + delist_penalty(was, P, XYZ_DELIST_PENALTY_BP) * cost_mult
     net = (was * P.pct_change(fill_method=None).fillna(0.0)).sum(axis=1) - (was * F.fillna(0.0)).sum(axis=1) - cost
     live = was.abs().sum(axis=1) > 0
     return (net[live.idxmax():] if live.any() else net.iloc[:0]), int((change > 0).sum().sum())

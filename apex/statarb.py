@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from .trials import REGISTRY_TRIALS
 from . import hl_xyz as x
 
 MEGACAPS = ("xyz:NVDA", "xyz:AAPL", "xyz:MSFT", "xyz:AMZN", "xyz:GOOGL", "xyz:META", "xyz:TSLA")
@@ -49,7 +50,7 @@ MIN_USD = 1e5
 HURDLE, CARRY_BARS = 3.0, 42           # gated: reversion worth three round trips; funding over the last 7 days (42 bars)
 DEV_END, HOLD_START, HOLD_END = "2026-06-30", "2026-07-01", "2026-11-15"
 DEV_SHARPE, HOLD_SHARPE = 0.75, 0.5
-TRIALS = 247                           # FIRM_TRIALS 245 plus clusters 254 and 255
+TRIALS = REGISTRY_TRIALS               # HL_EDGE 95: the registry's count (apex/trials.py); was 247, FIRM_TRIALS 245 plus clusters 254 and 255
 CONTROLS = 30
 OPENED = Path("reports/statarb_holdouts_opened.txt")
 BOOKS = ("xa_pairs", "xa_pairs_gated")

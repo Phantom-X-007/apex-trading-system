@@ -6,6 +6,7 @@ import json
 import pytest
 
 from apex import hl_status
+from apex.desk import execution as E
 from apex.desk.execution import BOOK_SKIP, Order
 from apex.live import stack_exec as s
 from apex.live import stack_testnet as tn
@@ -57,9 +58,9 @@ def test_a_reduction_the_book_could_not_take_is_tried_again_the_next_hour_and_ne
     next hour (trigger 'exit retry') for as long as the account holds it and the book cannot take it, and then no more."""
     ex = short_eth_then_close_into(tmp_path, 0.026)
     last = json.loads((tmp_path / "stack_c" / "testnet" / "last_run.json").read_text(encoding="utf-8"))
-    assert last["exits_due"] == ["ETH"]
+    assert last["exits_due"] == {"ETH": 1}                                        # passes it has been due
     r = go(tmp_path, ex, X.SAT + 2 * X.HOUR, eth=0.0)
-    assert r["status"] == "traded" and r["trigger"] == "exit retry" and ex.pos["ETH"] < 0
+    assert r["status"] == "exited" and r["trigger"] == "exit retry" and ex.pos["ETH"] < 0
     ex.books = {}                                                                  # the book is back
     r = go(tmp_path, ex, X.SAT + 3 * X.HOUR, eth=0.0)
     assert r["trigger"] == "exit retry" and not ex.pos.get("ETH")
@@ -108,7 +109,7 @@ def test_with_the_switch_a_stuck_whole_close_is_retried_every_hour_and_its_band_
     ex = short_eth_then_close_into(tmp_path, 0.026)                               # hour 1: nothing inside 2 %
     tn.EXIT_SWITCH.write_text("", encoding="utf-8")
     r = go(tmp_path, ex, X.SAT + 2 * X.HOUR, eth=0.0)                             # hour 2: retried (exits_due), still at 2 %
-    assert r["status"] == "traded" and r["trigger"] == "exit retry" and ex.pos["ETH"] < 0
+    assert r["status"] == "exited" and r["trigger"] == "exit retry" and ex.pos["ETH"] < 0
     assert stuck_file(tmp_path)["ETH"]["n"] == 2
     r = go(tmp_path, ex, X.SAT + 3 * X.HOUR, eth=0.0)                             # hour 3: 3 %, which reaches the asks at 2.6 %
     assert not ex.pos.get("ETH") and ex.slips[-1] == ("ETH", "0.0265", True)
@@ -124,7 +125,7 @@ def test_the_band_steps_to_its_cap_and_the_close_is_tried_every_hour_while_it_is
     caps = []
     for h in range(2, 8):
         r = go(tmp_path, ex, X.SAT + h * X.HOUR, eth=0.0)
-        assert r["status"] == "traded" and ex.pos["ETH"] < 0
+        assert r["status"] == "exited" and ex.pos["ETH"] < 0
         v.__dict__.pop("_stuck_rec", None)
         caps.append(v.close_cap("ETH"))
     assert caps == [0.03, 0.04, 0.05, 0.05, 0.05, 0.05] and max(caps) == tn.STUCK_SLIP_MAX
@@ -206,3 +207,106 @@ def test_the_app_shows_an_incomplete_flatten_as_bad():
     from apex.app import data as D
     assert D._step_summary("testnet", {"status": "flatten_incomplete", "trigger": "operator flatten"})[1] == "bad"
     assert D._step_summary("testnet", {"status": "flattened", "trigger": "operator flatten"})[1] == "ok"
+
+
+class PartEx(Ex):
+    """Fills a reduce-only order only in part (share), as a thin book does; everything else in full."""
+    share = 0.5
+
+    def create_order(self, sym, kind, side, amount, price, params):
+        if params.get("reduceOnly"):
+            amount = float(amount) * self.share
+        return Ex.create_order(self, sym, kind, side, amount, price, params)
+
+
+def test_a_partly_filled_exit_is_due_again_the_next_hour_and_not_recorded_as_applied(tmp_path):
+    """Review of 2026-11-18: an exit that filled in part counted as done (the testnet recorded part fills for openings only; mainnet takes any
+    fill as success), so the rest waited for the schedule. stack_exec.run marks it due, for every venue with a minimum order (testnet, mainnet)."""
+    ex = PartEx()
+    PartEx.share = 1.0
+    go(tmp_path, ex, X.SAT)
+    PartEx.share = 0.5
+    r = go(tmp_path, ex, X.SAT + X.HOUR, eth=0.0, force=True)
+    assert r["failed"] == 0 and ex.pos["ETH"] < 0 and r["fills"][0]["ok"]           # the venue called it a success
+    last = json.loads((tmp_path / "stack_c" / "testnet" / "last_run.json").read_text(encoding="utf-8"))
+    assert "ETH" in last["exits_due"]
+    PartEx.share = 1.0
+    r = go(tmp_path, ex, X.SAT + 2 * X.HOUR, eth=0.0)
+    assert r["trigger"] == "exit retry" and not ex.pos.get("ETH")
+
+
+def test_a_fill_short_only_by_the_venues_rounding_is_not_a_part_fill():
+    rec = {"orders": [{"coin": "A", "reduce_only": True, "qty": 10.0}, {"coin": "B", "reduce_only": True, "qty": 10.0},
+                      {"coin": "C", "reduce_only": False, "qty": 10.0}],
+           "fills": [{"ok": True, "filled_qty": 9.95}, {"ok": True, "filled_qty": 6.0}, {"ok": True, "filled_qty": 1.0}]}
+    assert s.reduce_skips(rec) == {"B"}                                            # C opens: a part-filled opening is PARTIAL's business
+
+
+def go2(tmp_path, ex, now, btc, eth, force=False):
+    t = tmp_path / "targets.json"
+    t.write_text(json.dumps({**X.BASE, "binance_sleeve_perps": {"BTC": btc, "ETH": eth}}), encoding="utf-8")
+    kw = {"state": tmp_path / "stack_c", "targets_path": t, "extras": lambda n: ({"xyz:AAA": 0.1}, [])}
+    if force:
+        kw["force"] = True
+    return tn.run_testnet("stack_c", kw, s.run, now=now, env=X.KEYS, post=X.fake_info(ex), exchange=ex, mids_fn=lambda: X.MIDS,
+                          rates_fn=lambda: {c: 0.0 for c in X.MIDS})
+
+
+def test_a_retry_pass_sends_the_due_reductions_and_nothing_else(tmp_path):
+    """Review of 2026-11-18: exits_due re-ran the whole book every hour. A pass that runs only because a reduction is due now sends that
+    reduction alone: every other leg is held where it is, the hedge is not touched, and the schedule's clock does not move."""
+    ex = Ex()
+    go2(tmp_path, ex, X.SAT, 0.1, -0.1)
+    ex.books = {"ETH": [lv((M * 0.99, 50)), lv((M * 1.06, 5_000))]}
+    go2(tmp_path, ex, X.SAT + X.HOUR, 0.1, 0.0, force=True)                        # ETH's close finds nothing
+    t = tmp_path / "stack_c" / "testnet"
+    traded = json.loads((t / "last_run.json").read_text(encoding="utf-8"))["last_traded"]
+    btc = ex.pos["BTC"]
+    r = go2(tmp_path, ex, X.SAT + 2 * X.HOUR, 0.3, 0.0)                            # BTC's target moved too, but nothing else is due
+    assert r["trigger"] == "exit retry" and [(o["coin"], o["reduce_only"]) for o in r["orders"]] == [("ETH", True)]
+    assert ex.pos["BTC"] == btc and r["status"] == "exited"
+    last = json.loads((t / "last_run.json").read_text(encoding="utf-8"))
+    assert last["last_traded"] == traded and last["exits_due"] == {"ETH": 2}
+    ex.books = {}
+    r = go2(tmp_path, ex, X.SAT + 3 * X.HOUR, 0.3, 0.0)
+    assert [o["coin"] for o in r["orders"]] == ["ETH"] and not ex.pos.get("ETH") and ex.pos["BTC"] == btc
+    assert json.loads((t / "last_run.json").read_text(encoding="utf-8"))["exits_due"] == {}
+
+
+def test_a_reduction_due_two_hourly_passes_alerts_trims_included(tmp_path):
+    d = tmp_path / "stack_c"
+    t = d / "testnet"
+    t.mkdir(parents=True)
+    (t / tn.STATUS).write_text(json.dumps({"ran": X.SAT.isoformat(), "status": "ok"}), encoding="utf-8")
+    (t / "last_run.json").write_text(json.dumps({"status": "exited", "exits_due": {"ETH": 2, "BTC": 1}}), encoding="utf-8")
+    _, bad = hl_status.testnet_lines("stack_c", d, X.SAT)
+    assert [b for b in bad if "reduction" in b] == ["stack_c testnet copy: the reduction of ETH has not filled in full for 2 hourly passes "
+                                                    "(retried every hour, reductions only)"]
+
+
+class Refuses(s.FundedPaperVenue):
+    """A paper venue that will not close named coins, as a venue whose book or signer refuses."""
+    name = "hyperliquid-mainnet"
+    refuse: frozenset = frozenset()
+
+    def submit(self, o):
+        if o.coin in self.refuse:
+            return E.Fill(o.coin, False, error="venue refused: no liquidity")
+        return s.FundedPaperVenue.submit(self, o)
+
+
+def test_any_venues_flatten_that_leaves_a_position_is_incomplete_but_dust_under_the_minimum_is_not(tmp_path):
+    """Review of 2026-11-18: the honest status was testnet-only, so a mainnet flatten that left a position still read "flattened";
+    and a leftover under the $10 minimum (SPX dust) made a testnet flatten read incomplete although nothing could close it."""
+    from apex.live import hl_core_exec as hx
+    state = tmp_path / "m"
+    v = Refuses(state, lambda: {**X.MIDS, "SPX": 0.37}, lambda: {}, X.SAT)
+    v.s["qty"], v.s["px"] = {"BTC": 1.0, "ETH": -5.0}, dict(X.MIDS)
+    v.refuse = frozenset({"ETH"})
+    (state / "FLATTEN").write_text("", encoding="utf-8")
+    r = hx.cycle(v, hx.PaperSpot(state), {**X.BASE, "as_of": "2026-11-07"}, state, X.SAT)
+    assert r["status"] == "flatten_incomplete" and r["unclosed"] == 1 and r["flatten_left"] == ["ETH"]
+    v.refuse = frozenset({"SPX"})
+    v.s["qty"], v.s["px"] = {"SPX": 1.0}, {**X.MIDS, "SPX": 0.37}                  # $0.37 left: under the minimum, not a failed flatten
+    r = hx.cycle(v, hx.PaperSpot(state), {**X.BASE, "as_of": "2026-11-07"}, state, X.SAT + X.HOUR)
+    assert r["status"] == "flattened" and "unclosed" not in r

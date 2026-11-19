@@ -33,9 +33,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import secrets
 from datetime import date
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+
+from ..fsutil import replace_retry
 
 GATE_FILE = "order_gate.json"
 TICKETS = "tickets.log"
@@ -59,9 +63,15 @@ def _load(path: Path) -> dict:
 
 
 def _save(path: Path, d: dict) -> None:
-    tmp = path.with_suffix(".tmp")
+    """A temporary file of this write's own, then a replace retried while Windows refuses it (the Control Center reading the file):
+    one PermissionError here used to make the whole cycle reductions only."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        replace_retry(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _sides(q: float) -> str:

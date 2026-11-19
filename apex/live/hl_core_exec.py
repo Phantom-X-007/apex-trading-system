@@ -195,9 +195,17 @@ def confirmed_halt(venue: Venue, spot, px: float, st: dict, day: str, pause: Cal
             st.update(trial)
             return why
         why = check_halt(_equity(venue, spot, again), st, day, max_dd, max_day)
-        return why or _account_halt(venue, st, day, pause, max_dd, max_day)
+        return _mark_trip(venue, st, why or _account_halt(venue, st, day, pause, max_dd, max_day))
     st.update(trial)
-    return why or _account_halt(venue, st, day, pause, max_dd, max_day)
+    return _mark_trip(venue, st, why or _account_halt(venue, st, day, pause, max_dd, max_day))
+
+
+def _mark_trip(venue: Venue, st: dict, why: Optional[str]) -> Optional[str]:
+    """While a limit is tripped the account's own record (st["real"]) is marked, so that clearing the trip by hand (removing "tripped")
+    starts that record afresh too, as the book's peak is reset with it. Without this its old peak tripped again at once."""
+    if why and callable(getattr(venue, "limit_equity", None)):
+        st.setdefault("real", {})["after_trip"] = True
+    return why
 
 
 def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Optional[float], max_day: Optional[float]) -> Optional[str]:
@@ -219,6 +227,8 @@ def _account_halt(venue: Venue, st: dict, day: str, pause: Callable, max_dd: Opt
     if eq is None:
         return None
     sub = {k: v for k, v in (st.get("real") or {}).items() if k != "tripped"}
+    if sub.get("after_trip"):                               # the owner cleared a trip: the account's peak and day start begin again here
+        sub = {}
     trial = dict(sub)
     why = check_halt(eq, trial, day, max_dd, max_day)
     if why:
@@ -266,10 +276,17 @@ def slippage_bp(fills: list, orders: list) -> Dict[str, float]:
     return out
 
 
-def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False, tag: str = "", limits: Optional[RiskLimits] = None, max_dd: Optional[float] = None, max_day: Optional[float] = None, max_order_frac: float = 0.5, exits: Iterable[str] = ()) -> dict:
+def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, resize: bool = False, tag: str = "", limits: Optional[RiskLimits] = None, max_dd: Optional[float] = None, max_day: Optional[float] = None, max_order_frac: float = 0.5, exits: Iterable[str] = (), only_reduce: Optional[Iterable[str]] = None, fault: Optional[str] = None) -> dict:
     """resize: HYPE has moved far enough to matter for the short's margin. Stale targets must not block taking that risk down.
     exits: positions that must close this cycle whatever the targets' age, such as a weekend leg at its exit hour. Closing cuts risk.
-    tag keeps a limit pass's order ids apart from the scheduled pass later in the same hour, which the venue would refuse as repeats."""
+    tag keeps a limit pass's order ids apart from the scheduled pass later in the same hour, which the venue would refuse as repeats.
+    only_reduce: a pass run only to retry reductions that did not fill (stack_exec's exits_due): these coins may move towards their
+    targets if that reduces them, every other leg is held where it is, and the HYPE spot is not traded. A halt still flattens.
+    The hedge coin's short moves only when the caller lists it (stack_exec: a margin cut or a HYPE resize in a held pass).
+    fault: why the caller could not build its targets (stack_exec.run, with only_reduce): journalled first among the notes, and the cycle's
+    status is "error" unless it flattened, so the owner is told and the next hour tries again.
+    A venue with an on_execute hook is told as a full cycle (only_reduce None) reaches its orders (stack_testnet: the owner's FORCE is used)."""
+    only = None if only_reduce is None else set(only_reduce)
     limits = limits or LIMITS
     state.mkdir(parents=True, exist_ok=True)
     cycle_id = f"hlcore-{targets['as_of']}-{now.strftime('%Y%m%d%H')}{tag}"
@@ -290,6 +307,8 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     ex = Executioner(venue, band=BAND, min_notional=planner_min(venue), max_order_frac=max_order_frac,
                      slice_usd=SLICE_USD if venue.name != "paper" else None, gate=gate)          # paper fills at the mid, so slicing would only add time
     rec = {"cycle": cycle_id, "as_of": targets["as_of"], "ran": now.isoformat(), "venue": venue.name, "equity": round(equity, 2), "spot_orders": [], "notes": []}
+    if fault:
+        rec.update(fault=fault, notes=[fault])
 
     hedge_only = exited = False
     try:                                                    # orders may already be out: whatever happens next, the journal must say so
@@ -302,7 +321,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             missing = wanted_frac * equity / px - have
             age = data_age_hours(targets["as_of"], now)
             paused = (state / "HALT").exists()
-            if not paused and 0 <= age <= limits.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
+            if only is None and not paused and 0 <= age <= limits.max_data_age_h and missing * px > max(BAND * equity, MIN_NOTIONAL):
                 affordable = spot.free_cash() / (px * 1.01)         # room for the fee and a move while it fills
                 if affordable < missing:
                     rec["notes"].append(f"spot wallet short of cash: wanted {missing:.4f} HYPE, can afford {affordable:.4f}. Move USDC from the perp wallet")
@@ -314,6 +333,9 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
                         rec["notes"].append("spot buy failed: the short stays at the spot actually held")
             current = {c: q * mids.get(c, 0.0) / equity for c, q in pos.items()} if equity > 0 else {}
             tgt = perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0)
+            if only is not None:                            # reductions only: a due coin towards its target if that takes risk off, the rest held
+                tgt = {c: (float(tgt.get(c, 0.0)) if c in only and _reduces(float(tgt.get(c, 0.0)), current.get(c, 0.0))
+                           else current.get(c, 0.0)) for c in set(tgt) | set(current)}
             d = review(tgt, current, equity, age, cycle_id=cycle_id, limits=limits, paused=paused)
             if not d.approved and not paused and age > limits.max_data_age_h:      # stale targets hold the book, but never a cut of risk that is due
                 cut = {HEDGE_COIN: tgt[HEDGE_COIN]} if resize and abs(tgt[HEDGE_COIN]) < abs(current.get(HEDGE_COIN, 0.0)) else {}
@@ -334,6 +356,9 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
                 gate.spot_qty = spot.holding()              # the spot the hedge's short is set against, as the orders go
             except Exception:                               # unknown: the hedge's sells are then not counted as reductions
                 gate.spot_qty = None
+            entered = getattr(venue, "on_execute", None)
+            if only is None and callable(entered):
+                entered()
             res = ex.execute(d, equity, pos, mids)
             rec.update({"orders": res["orders"], "fills": res["fills"], "skipped": res["skipped"], "failed": res["failed"], "slippage_bp": slippage_bp(res["fills"], res["orders"])})
             g = res.get("gate") or {}
@@ -343,28 +368,36 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             sleeve_now = 0.0 if why else float(targets["binance_sleeve_perps"].get(HEDGE_COIN, 0.0)) * equity / px
             short_now = max(sleeve_now - venue.account()[1].get(HEDGE_COIN, 0.0), 0.0)     # the hedge's part of the short. The carry sleeve's own HYPE short backs no spot
             excess = spot.holding() - max(wanted_frac * equity / px, short_now)      # the sale can only follow the short
-            if excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
+            if (only is None or why) and excess * px > max(BAND * equity, MIN_NOTIONAL if not why else 0.0):
                 ok, err = spot.trade(-1, excess, px, _cloid(cycle_id, HEDGE_COIN, "spot-sell"))
                 rec["spot_orders"].append({"side": -1, "qty": excess, "ok": ok, "error": err})
         held_after = venue.account()[1]
         gap = hedge_gap(targets, spot.holding(), held_after.get(HEDGE_COIN, 0.0), px, equity)
         rec["hedge_gap"] = round(gap, 5)
-        left = sorted(c for c, q in held_after.items() if q) if why and d.approved else []
+        floor = planner_min(venue)                          # dust under the venue's minimum (SPX, $0.37) cannot be closed and is not a failed flatten
+        left = sorted(c for c, q in held_after.items() if q and (not mids.get(c) or abs(q) * float(mids[c]) >= floor)) if why and d.approved else []
         if left:                                            # a venue skip is not a failed order, so "flattened" alone would read as flat
             rec["flatten_left"] = left
             rec["notes"].append(f"FLATTEN INCOMPLETE: {','.join(left)} still held after the flatten (" +
                                 "; ".join(f"{c}: {str((rec.get('skipped') or {}).get(c) or 'no fill')[:80]}" for c in left[:6]) + ")")
         if abs(gap) >= HEDGE_GAP_ALERT and not why:
             rec["notes"].append(f"HEDGE GAP: {gap:+.2%} of equity unhedged")
-        rec["status"] = "flattened" if why else ("resized" if hedge_only else ("exited" if exited else ("traded" if d.approved else "held")))
-        if left and str(getattr(venue, "name", "")).endswith("testnet"):    # the testnet copy: a flatten that left positions is not "flattened"
+        rec["status"] = "flattened" if why else ("resized" if hedge_only else ("exited" if exited or (only is not None and d.approved) else ("traded" if d.approved else "held")))
+        if left:                                            # any venue: a flatten that left positions open is not "flattened"
             rec["status"], rec["unclosed"] = "flatten_incomplete", len(left)
+        if fault and not why:
+            rec["status"] = "error"
     except Exception as e:                                  # ccxt and requests raise many types
         rec["status"] = "error"
         rec["notes"].append(f"cycle stopped part way: {type(e).__name__}: {str(e)[:200]}. Retried next hour")
     with open(state / "journal.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, default=str) + "\n")
     return rec
+
+
+def _reduces(target: float, current: float) -> bool:
+    """A move from current to target that only takes exposure off: smaller, and never past zero to the other side."""
+    return abs(target) < abs(current) and target * current >= 0
 
 
 def build(testnet: bool, state: Path) -> Tuple[Venue, object]:
@@ -400,7 +433,9 @@ def due(state: Path, now: pd.Timestamp) -> bool:
 
 
 def did_its_job(rec: dict) -> bool:
-    return rec["status"] == "traded" and not rec.get("failed") and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
+    """A gate that failed (rec["gate"]["error"]: its record could not be written, say) let only reductions go: not the day's trade."""
+    return (rec["status"] == "traded" and not rec.get("failed") and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
+            and not (rec.get("gate") or {}).get("error"))
 
 
 def flat_targets(now: pd.Timestamp) -> dict:

@@ -57,8 +57,10 @@ def test_a_coin_too_young_for_the_lookback_is_not_held():
 def test_a_delisted_coin_goes_flat():
     P, V, _ = live_panel()
     P.iloc[-5:, 0] = np.nan
-    w = h.trend_weights(P, V)
-    assert (w.iloc[-6:, 0] == 0).all()
+    w = h.trend_weights(P, V)                                    # forward (HL_EDGE 95): flat from the first day without data, never before
+    assert (w.iloc[-5:, 0] == 0).all()
+    research = h.trend_weights(P, V, delist_exit=False)          # the backtest as it was: flat the day before, with hindsight
+    assert (research.iloc[-6:, 0] == 0).all()
 
 
 def test_scoring_trend_charges_no_false_close_on_the_newest_day():

@@ -18,6 +18,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
+from .trials import REGISTRY_TRIALS
 from .backtest.metrics import deflated_sharpe, sharpe
 from .core.types import SymbolSpec
 from .factors import BOOK_VAR_SR, RISK_UNIT, risk_prem, xs_mom
@@ -37,7 +38,7 @@ DEFAULT_FUNDING = 0.0548                 # the rate many xyz perps sit at: 0.5 x
 FX = {"FXE", "FXY"}
 TARGET_VOL = 0.06
 FAMILY_TRIALS = 7                        # the book's 6 clusters and this one
-FIRM_TRIALS = 33
+FIRM_TRIALS = REGISTRY_TRIALS            # HL_EDGE 95: the registry's count (apex/trials.py); was 33
 TREND = {"lb_fast": 21, "lb_mid": 63, "lb_slow": 252}
 CACHE = Path("data/xyz")
 

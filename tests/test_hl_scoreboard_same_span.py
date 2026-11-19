@@ -51,8 +51,10 @@ def test_runner_figures_are_unchanged_by_the_flag(tmp_path):
     ex = journals(tmp_path)
     r = sb.runner_row(ex / "stack_max" / "journal.jsonl", now=NOW)
     assert r["total"] == pytest.approx(10022.0 / 10000.0 - 1) and r["equity"] == 10022.0
-    t = sb.runner_row(ex / "stack_max" / "testnet" / "journal.jsonl", now=NOW)
+    t = sb.runner_row(ex / "stack_max" / "testnet" / "journal.jsonl", now=NOW, resets=[pd.Timestamp("2026-11-09 05:04")])   # the owner's reset
     assert t["total"] == pytest.approx(0.98 - 1) and t["transfers"] == 1
+    u = sb.runner_row(ex / "stack_max" / "testnet" / "journal.jsonl", now=NOW)      # no reset recorded: the +42.9 % is kept (HL_EDGE 95)
+    assert u["transfers"] == 0 and u["large_moves_kept"] == 1 and u["total"] == pytest.approx(980.0 / 700.0 - 1)
 
 
 def test_same_span_row_for_the_testnet_copy(tmp_path):

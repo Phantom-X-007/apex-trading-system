@@ -1042,10 +1042,12 @@ def test_a_simulated_leg_returns_to_the_account_when_its_testnet_book_can_take_i
     near = MIDS["ETH"] * 1.02                                                     # a working book, priced within 5 % of mainnet
     ex.books = {"ETH": [[{"px": str(near * 0.9999), "sz": "1000000", "n": 1}], [{"px": str(near * 1.0001), "sz": "1000000", "n": 1}]]}
     assert v.readmit(later) == ["ETH"]
-    assert v.real_coin("ETH") and not v.shadow.s["qty"].get("ETH") and "ETH" not in v.no_book(later)
+    assert v.real_coin("ETH") and "ETH" not in v.no_book(later)
+    assert v.shadow.s["qty"]["ETH"] == -5.0 and "ETH" not in v.account()[1]       # the paper leg stays until the account holds it (lane A 5)
     assert v.mids()["ETH"] == TN_MIDS["ETH"]                                      # priced on the testnet again
     ex.books = {}                                                                 # the stand-in's usual book, at its own mid
     assert v.submit(Order("ETH", -1, 5.0, False, TN_MIDS["ETH"], "0x2")).ok and ex.sent[-1] == "ETH/USDC:USDC"   # and opened for real
+    assert v.settle_returns() == (["ETH"], [], []) and not v.shadow.s["qty"].get("ETH") and v.real_coin("ETH")
     lines = [json.loads(x) for x in (v.state / tn.SHADOW_FILLS).read_text(encoding="utf-8").splitlines()]
     assert lines[-1]["coin"] == "ETH" and lines[-1]["reduce_only"] and "back to the account" in lines[-1]["note"]
     assert v.readmit(later) == []                                                 # nothing left in simulation that the testnet lists

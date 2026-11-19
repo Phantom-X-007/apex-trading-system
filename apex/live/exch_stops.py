@@ -36,11 +36,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import secrets
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import pandas as pd
+
+from ..fsutil import replace_retry
 
 STOP_PCT = 0.20                                  # FOUNDRY spec apex-prelaunch L2, 2026-11-17: 20 % from the mid, wide on purpose (docstring)
 PCT_MIN, PCT_MAX = 0.10, 0.50                    # a hand-edited config outside this is refused: nearer than 10 % breaks the hedge on a normal move
@@ -193,9 +197,13 @@ def status(state: Optional[Path]) -> dict:
 def _write(state: Optional[Path], d: dict) -> dict:
     if state is not None:
         Path(state).mkdir(parents=True, exist_ok=True)
-        tmp = Path(state) / (STATUS + ".tmp")
+        tmp = Path(state) / f"{STATUS}.{os.getpid()}.{secrets.token_hex(4)}.tmp"     # this write's own: the loop and the app may both write
         tmp.write_text(json.dumps(d, indent=1, default=str), encoding="utf-8")
-        tmp.replace(Path(state) / STATUS)
+        try:
+            replace_retry(tmp, Path(state) / STATUS)                # retried while Windows refuses it (a reader has the file open)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
     return d
 
 

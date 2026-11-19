@@ -162,13 +162,13 @@ def test_a_second_read_fetches_only_from_an_hour_before_the_newest_record(monkey
         return [r for r in rows if r["time"] >= body["startTime"]]
     key = lambda r: (r["hash"], r["time"])
     T._KEPT.clear()
-    assert len(T._paged(info, "userFunding", "0xa", 500, key, keep=True)) == 3 and asked == [0]
+    assert len(T._paged(info, "userFunding", "0xa", 500, key, keep=True, testnet=True)) == 3 and asked == [0]
     rows.append({"time": 10_500_000, "hash": "new"})
-    out = T._paged(info, "userFunding", "0xa", 500, key, keep=True)
+    out = T._paged(info, "userFunding", "0xa", 500, key, keep=True, testnet=True)
     assert len(out) == 4 and asked[-1] == 10_000_000 - T._OVERLAP_MS     # not from the start again, and no duplicates
     T._KEPT.clear()                                                      # a restart: the kept file answers, and only the tail is read
     asked.clear()
-    assert len(T._paged(info, "userFunding", "0xa", 500, key, keep=True)) == 4 and asked == [10_500_000 - T._OVERLAP_MS]
+    assert len(T._paged(info, "userFunding", "0xa", 500, key, keep=True, testnet=True)) == 4 and asked == [10_500_000 - T._OVERLAP_MS]
 
 
 def test_spot_sales_on_the_testnet_are_not_trades(monkeypatch, from_the_start):

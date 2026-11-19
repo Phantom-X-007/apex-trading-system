@@ -29,7 +29,8 @@ import requests
 
 from .. import http_keepalive as keepalive
 from ..hl_data import post
-from ..hl_edge import PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, TARGET_VOL, balanced, carry_positions, universe
+from ..hl_edge import (PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, TARGET_VOL, balanced, carry_positions, delist_mask, delist_penalty, delist_pending,
+                       universe)
 from ..hl_search2 import CORE, MAX_RISE, PAIRS, fixed_with_margin, load_pairs, rotation_book
 from ..portfolio import risk_parity
 
@@ -78,6 +79,54 @@ def binance_symbol(coin: str) -> str:
     return f"1000{coin[1:]}USDT" if coin.startswith("k") else f"{coin}USDT"
 
 
+IDENTITY_BAND = (0.8, 1.25)      # lane F (low): Binance's price for the mapped symbol must be within this ratio of Hyperliquid's
+
+
+def same_market(coin: str, hl_close: float, day: pd.Timestamp, get: Callable = requests.get) -> Optional[bool]:
+    """Whether binance_symbol(coin) is the same market as Hyperliquid's coin: its daily close on `day` within IDENTITY_BAND of Hyperliquid's
+    (a k-coin is 1000 units on Binance and on Hyperliquid alike). None when Binance's close cannot be read: unknown, not a mismatch."""
+    sym = binance_symbol(coin)
+    try:
+        r = get(f"{VISION}/daily/klines/{sym}/1d/{sym}-1d-{day.date()}.zip", timeout=30)
+        if r.status_code != 200:
+            return None
+        z = zipfile.ZipFile(io.BytesIO(r.content))
+        t = pd.read_csv(z.open(z.namelist()[0]), header=None)
+        bn = float(t.iloc[-1, 4])
+    except Exception:
+        return None
+    if not (hl_close > 0 and bn > 0):
+        return None
+    return IDENTITY_BAND[0] <= bn / hl_close <= IDENTITY_BAND[1]
+
+
+IDENTITY_DAYS = 7               # a coin's identity check is kept this long (lane F review: one Binance read per coin a week, not a run)
+
+
+def checked_market(coin: str, hl_close: float, day: pd.Timestamp, today: pd.Timestamp, root: Path, get: Callable = requests.get) -> Optional[bool]:
+    """same_market, cached per coin in <root>/premium/identity.json for IDENTITY_DAYS. An unknown answer (None) is not cached."""
+    p = Path(root) / "premium" / "identity.json"
+    try:
+        seen = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}
+    e = seen.get(coin)
+    if isinstance(e, dict) and today - pd.Timestamp(e.get("checked", "1970-01-01")) < pd.Timedelta(days=IDENTITY_DAYS):
+        return bool(e.get("ok"))
+    ok = same_market(coin, hl_close, day, get)
+    if ok is not None:
+        seen[coin] = {"checked": str(today.date()), "ok": ok}
+        try:
+            from ..fsutil import replace_retry
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(seen), encoding="utf-8")
+            replace_retry(tmp, p)
+        except OSError:
+            pass
+    return ok
+
+
 def premium_day(symbol: str, day: pd.Timestamp, get: Callable = requests.get) -> Optional[pd.Series]:
     d = str(day.date())
     r = get(f"{VISION}/daily/premiumIndexKlines/{symbol}/1h/{symbol}-1h-{d}.zip", timeout=30)
@@ -90,11 +139,14 @@ def premium_day(symbol: str, day: pd.Timestamp, get: Callable = requests.get) ->
 
 
 def _merge(path: Path, new: pd.DataFrame) -> pd.DataFrame:
-    if path.exists():
-        new = pd.concat([pd.read_parquet(path), new])
+    """Cached rows topped up with new ones. Lane F, F-3: written whole (temp file and replace), and a cache file that cannot be read is moved
+    aside and rebuilt from what is fetched now, instead of failing the run every hour."""
+    from ..fsutil import read_parquet_or_aside, write_parquet
+    old = read_parquet_or_aside(path)
+    if old is not None:
+        new = pd.concat([old, new])
     new = new[~new.index.duplicated(keep="last")].sort_index()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    new.to_parquet(path)
+    write_parquet(new, path)
     return new
 
 
@@ -197,29 +249,43 @@ def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> 
 
 
 # ------------------------------------------------------------------------------------------------ binance carry
-def carry_weights(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, days: Tuple[int, ...] = (0,), top: int = TOP, floor: float = 5e5) -> pd.DataFrame:
+def carry_weights(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, days: Tuple[int, ...] = (0,), top: int = TOP, floor: float = 5e5,
+                  delist_exit: bool = True) -> pd.DataFrame:
     """Top and bottom third of the 50 largest, volatility-normalised, rebalanced on the given weekdays: Mondays, or all seven at a seventh each (cluster 98). `signal` is already what was known at each close."""
     elig, _ = universe(V, top, floor)
     dvol = np.log(P).diff().rolling(30, min_periods=10).std()
     w = (balanced(signal.where(elig)) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
     w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0) * RISK_UNIT
     w = sum(w.where(pd.Series(w.index.dayofweek == day, index=w.index), np.nan).ffill().fillna(0.0) for day in days) / len(days)
-    still_trades = P.shift(-1).notna()                 # a coin with no next price has been delisted: flat at its last close
-    still_trades.iloc[-1] = P.iloc[-1].notna()         # the newest day has no next price for anyone yet, so use its own
-    return w.where(still_trades, 0.0)
+    # HL_EDGE 95 (FOUNDRY audit 2026-11-18): forward (delist_exit, the default here) holds only on what is known that day; a coin whose data
+    # stops is closed on the first day without it, at its last price, at that day's cost plus hl_edge.DELIST_PENALTY_BP (carry_score). Until
+    # then the weight the day before the data stopped was zeroed with hindsight, at normal cost, which rewrote a day already frozen and so
+    # the exit was never charged in the stored record. Research passes delist_exit=False for the backtests as they were.
+    return w.where(delist_mask(P, delist_exit), 0.0)
 
 
-def carry_score(w: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFrame, start: pd.Timestamp = START) -> pd.DataFrame:
+def carry_score(w: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFrame, start: pd.Timestamp = START, delist_exit: bool = True,
+                listed=None) -> pd.DataFrame:
+    """listed: the venue's current list (refresh_carry sets it, also as P.attrs["listed"]). A held coin's stop is confirmed when it is not on it
+    or has no price on hl_edge.DELIST_CONFIRM_ROWS trailing rows; a single missing newest price of a listed coin holds the day back (raises)."""
+    listed = listed if listed is not None else P.attrs.get("listed")
     held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(0.0)
     _, large = universe(V, TOP, 5e5)
     bp = pd.DataFrame(np.where(large.reindex_like(w).fillna(False), SLIP_LARGE_BP, SLIP_SMALL_BP), index=w.index, columns=w.columns) + PERP_TAKER_BP
     funding = F.reindex_like(held)
     missing = held.ne(0) & ~np.isfinite(funding)
+    if delist_exit:                                    # no price that day: closed at the last price (a gap, or data stopped: penalised)
+        pending = delist_pending(held, P, listed)
+        pending = pending.loc[pending.index >= start]
+        if pending.any().any():                        # one missing newest price of a listed coin: a fetch, not yet a stop. The day waits
+            raise ValueError("newest price missing for held " + ",".join(pending.columns[pending.any()]) + ": the day is held back")
+        missing &= P.reindex_like(held).notna()
     missing = missing.loc[missing.index >= start]
     if missing.any().any():
         raise ValueError("missing held-day funding for " + ",".join(missing.columns[missing.any()]))
     out = pd.DataFrame({"gross": (held * P.pct_change(fill_method=None).fillna(0.0)).sum(axis=1), "fund": (held * F.reindex_like(held).fillna(0.0)).sum(axis=1),
-                        "cost": (change * bp * 1e-4).sum(axis=1), "gross_exposure": held.abs().sum(axis=1)})
+                        "cost": (change * bp * 1e-4).sum(axis=1) + (delist_penalty(held, P, listed=listed) if delist_exit else 0.0),
+                        "gross_exposure": held.abs().sum(axis=1)})
     out["net"] = out["gross"] - out["fund"] - out["cost"]
     return out[out.index >= start]
 
@@ -296,10 +362,18 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
     membership, provenance = carry_universes(V, now, root)
     wanted = list(membership.columns[membership.iloc[-1]])
     today = now.floor("D")
+    from ..fsutil import read_parquet_or_aside
     sig = {}
+    mismatched = []
     for c in wanted:
         path = root / "premium" / f"{c}.parquet"
-        have = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=["p"], dtype=float)
+        seen = P[c].dropna() if c in P else pd.Series(dtype=float)
+        seen = seen[seen.index <= today - pd.Timedelta(days=2)]       # Binance's daily file appears about a day later
+        if len(seen) and checked_market(c, float(seen.iloc[-1]), seen.index[-1], today, root, get) is False:
+            mismatched.append(c)                                  # another market under the same ticker: its premium is not this coin's
+            continue
+        have = read_parquet_or_aside(path)                        # lane F review: a torn cache is moved aside and rebuilt
+        have = have if have is not None else pd.DataFrame(columns=["p"], dtype=float)
         got = []
         for k in range(1, 11):                                    # the file for a day appears about a day later
             day = today - pd.Timedelta(days=k)
@@ -313,22 +387,20 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
         if len(have):
             sig[c] = rebuild_funding(have["p"])
     # A coin leaving today's collection list keeps its previously recorded premium history.
-    for c in P.columns.difference(list(sig)):
+    for c in P.columns.difference(list(sig) + mismatched):
         path = root / "premium" / f"{c}.parquet"
-        if path.exists():
-            have = pd.read_parquet(path)
-            if len(have):
-                sig[c] = rebuild_funding(have["p"])
+        have = read_parquet_or_aside(path)
+        if have is not None and len(have):
+            sig[c] = rebuild_funding(have["p"])
     B = pd.concat(sig, axis=1).reindex(P.index) if sig else pd.DataFrame(index=P.index)
     known = B.rolling(7, min_periods=5).sum().shift(1)            # at a day's close, that day's premium file has not been published yet
     F = {}
     for c in P.columns:
         path = root / "funding" / f"{c}.parquet"
         since = int((min(now - pd.Timedelta(days=12), START - pd.Timedelta(days=1))).timestamp() * 1000)    # a new cache covers every scored day
-        if path.exists():                                         # a run missed for longer than 12 days resumes from its cache, not leaving a hole
-            cached = pd.read_parquet(path)
-            if len(cached):
-                since = min(since, int(cached.index.max().timestamp() * 1000) + 1)
+        cached = read_parquet_or_aside(path)                      # a run missed for longer than 12 days resumes from its cache, not leaving a hole
+        if cached is not None and len(cached):
+            since = min(since, int(cached.index.max().timestamp() * 1000) + 1)
         f = _merge(path, _funding(c, since, now_ms, fetch))["rate"]
         F[c] = funding_daily(f)
         last = P[c].last_valid_index()
@@ -336,8 +408,10 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
             day = f[f.index.floor("D") == last]                   # settlements stop at a delisting: its last priced day pays what the venue settled
             F[c] = pd.concat([F[c].drop(last, errors="ignore"), pd.Series([float(day.groupby(day.index.floor("h")).last().sum())], index=[last])]).sort_index()
     F = pd.concat(F, axis=1).reindex(index=P.index, columns=P.columns)
+    P.attrs["listed"] = sorted(listed)                            # HL_EDGE 95: a coin off the venue's list has stopped (carry_score)
+    provenance["binance_symbol_mismatch"] = mismatched           # lane F: premium not used, the coin has no signal from it
     provenance["funding_missing_latest"] = list(F.columns[F.iloc[-1].isna() & P.iloc[-1].notna()])
-    return {"P": P, "V": V * 1.0, "signal": (-known).reindex(columns=P.columns).where(membership), "F": F,
+    return {"P": P, "V": V * 1.0, "signal": (-known).reindex(columns=P.columns).where(membership), "F": F, "listed": sorted(listed),
             "carry_provenance": provenance}
 
 
@@ -403,16 +477,14 @@ def turbo_score(carry_net: pd.Series, hype_net: pd.Series, sleeve_vol: float, st
     return pd.Series(out, index=j.index, dtype=float)
 
 
-def trend_weights(P: pd.DataFrame, V: pd.DataFrame) -> pd.DataFrame:
+def trend_weights(P: pd.DataFrame, V: pd.DataFrame, delist_exit: bool = True) -> pd.DataFrame:
     """The crypto book's trend rule, daily, on the same universe as the carry sleeve. Goes through carry_score, so the newest day is not read as closing everything."""
     elig, _ = universe(V, TOP, 5e5)
     dvol = np.log(P).diff().rolling(30, min_periods=10).std()
     z = sum(((np.log(P) - np.log(P.shift(n))) / (dvol * np.sqrt(n))).clip(-3, 3) for n in (20, 60, 120)) / 3
     w = (np.sign(z) / dvol).where(elig & z.notna(), 0.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
     w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * RISK_UNIT
-    still_trades = P.shift(-1).notna()
-    still_trades.iloc[-1] = P.iloc[-1].notna()
-    return w.where(still_trades, 0.0)
+    return w.where(delist_mask(P, delist_exit), 0.0)     # as carry_weights (HL_EDGE 95)
 
 
 def multi_score(carry_net: pd.Series, trend_net: pd.Series, hype_net: pd.Series, active_vol: float, start: pd.Timestamp = MULTI_START) -> pd.Series:

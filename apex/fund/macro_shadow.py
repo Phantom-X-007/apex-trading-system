@@ -31,20 +31,58 @@ LIVE_ETF = Path("data/etf_live")
 RUN_EVERY_H = 20
 
 
-def refresh_etfs(out: Path = LIVE_ETF, base: Path = Path("data/etf"), etfs=None, download: Optional[Callable] = None) -> pd.Timestamp:
-    """A separate copy with recent closes appended. The research data in data/etf stays fixed."""
-    import yfinance as yf
-    dl = download or (lambda t: yf.download(t, period="60d", interval="1d", auto_adjust=True, progress=False))
+US_CLOSE_DONE = (16, 15)          # New York time after which the day's ETF session is taken as closed (16:00 close, 15 minutes for the print)
+ETF_LAG_BDAYS = 1                 # a ticker whose last close is this many business days behind the others' is lagging (noted)
+
+
+def session_closed(day: pd.Timestamp, now: pd.Timestamp) -> bool:
+    """Whether the US session dated `day` has closed by `now` (naive UTC)."""
+    ny = pd.Timestamp(now).tz_localize("UTC").tz_convert("America/New_York")
+    if pd.Timestamp(day).date() < ny.date():
+        return True
+    return pd.Timestamp(day).date() == ny.date() and (ny.hour, ny.minute) >= US_CLOSE_DONE
+
+
+def refresh_etfs(out: Path = LIVE_ETF, base: Path = Path("data/etf"), etfs=None, download: Optional[Callable] = None,
+                 now: Optional[pd.Timestamp] = None, info: Optional[dict] = None) -> pd.Timestamp:
+    """A separate copy with recent closes appended. The research data in data/etf stays fixed. Returns the last date every ticker has.
+    Lane F, F-8 (2026-11-18): the copy is topped up from itself (the research file only seeds it), so a failed or empty download keeps the
+    closes already stored instead of rewriting the copy as the research file alone; a ticker with no new rows, or whose last close lags the
+    others', is named in info["etf_lag"]. A row for a session still trading (dated today in New York before 16:15) is not stored: its price
+    so far is not a close. Files are written whole (fsutil.write_csv)."""
+    from ..fsutil import write_csv
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    if download is None:
+        import yfinance as yf
+        dl = lambda t: yf.download(t, period="60d", interval="1d", auto_adjust=True, progress=False)
+    else:
+        dl = download
     out.mkdir(parents=True, exist_ok=True)
-    last = None
+    ends, failed = {}, []
     for t in etfs or [e for e in PROXY if not e.endswith("USDT")]:
-        old = pd.read_csv(base / f"{t}_D1.csv", index_col=0, parse_dates=True)
-        d = dl(t)
-        d.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in d.columns]
-        d = d[["open", "high", "low", "close", "volume"]].dropna()
-        d.index = pd.to_datetime(d.index).tz_localize(None)
-        d.index.name = "time"
-        # yfinance adjusts history when a dividend lands, so splice on the first shared close instead of mixing levels
+        live = out / f"{t}_D1.csv"
+        old = None
+        if live.exists():
+            try:
+                old = pd.read_csv(live, index_col=0, parse_dates=True)
+            except Exception:                                  # a torn copy: start again from the research file
+                old = None
+        if old is None or not len(old):
+            old = pd.read_csv(base / f"{t}_D1.csv", index_col=0, parse_dates=True)
+        try:
+            d = dl(t)
+            d.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in d.columns]
+            d = d[["open", "high", "low", "close", "volume"]].dropna()
+            d.index = pd.to_datetime(d.index)
+            d.index = d.index.tz_localize(None) if d.index.tz is not None else d.index
+            d.index.name = "time"
+        except Exception as e:                                 # an empty or failed answer: keep what is stored, and say so
+            failed.append(f"{t}: {type(e).__name__}")
+            d = pd.DataFrame(columns=["open", "high", "low", "close", "volume"], index=pd.DatetimeIndex([], name="time"))
+        d = d[[session_closed(x, now) for x in d.index]] if len(d) else d
+        if not len(d):
+            failed.append(f"{t}: no rows")
+        # yfinance adjusts history when a dividend lands, so splice on the last shared close instead of mixing levels
         shared = old.index.intersection(d.index)
         if len(shared):
             k = float(old.loc[shared[-1], "close"]) / float(d.loc[shared[-1], "close"])
@@ -53,9 +91,15 @@ def refresh_etfs(out: Path = LIVE_ETF, base: Path = Path("data/etf"), etfs=None,
             merged = pd.concat([old, new])
         else:
             merged = old
-        merged.to_csv(out / f"{t}_D1.csv")
-        last = merged.index[-1] if last is None else min(last, merged.index[-1])
-    return last
+        write_csv(merged, live)
+        ends[t] = merged.index[-1]
+    newest = max(ends.values()) if ends else None
+    lag = {t: str(e.date()) for t, e in ends.items() if newest is not None and len(pd.bdate_range(e, newest)) - 1 >= ETF_LAG_BDAYS}
+    if info is not None:
+        info["etf_lag"] = lag
+        if failed:
+            info["etf_failed"] = failed
+    return min(ends.values()) if ends else None
 
 
 def refresh_crypto(out: Path = LIVE_ETF, base: Path = Path("data"), now_ms: Optional[int] = None, post: Callable = _post) -> None:
@@ -71,12 +115,17 @@ def refresh_crypto(out: Path = LIVE_ETF, base: Path = Path("data"), now_ms: Opti
         new = pd.DataFrame({"open": [float(r["o"]) for r in rows], "high": [float(r["h"]) for r in rows], "low": [float(r["l"]) for r in rows],
                             "close": [float(r["c"]) for r in rows], "volume": [float(r["v"]) for r in rows]}, index=pd.to_datetime([r["t"] for r in rows], unit="ms"))
         new.index.name = old.index.name
-        pd.concat([old, new[old.columns.intersection(new.columns)]]).to_csv(out / f"{sym}_H1.csv")
+        from ..fsutil import write_csv
+        write_csv(pd.concat([old, new[old.columns.intersection(new.columns)]]), out / f"{sym}_H1.csv")     # whole or not at all (F-3)
 
 
-def load_live_panel(etf_dir: Path = LIVE_ETF):
+def load_live_panel(etf_dir: Path = LIVE_ETF, through: Optional[pd.Timestamp] = None):
+    """through (lane F, F-8): the last date every ETF has (refresh_etfs). Later rows are cut, so factors.load_panel's forward fill cannot
+    serve a lagging ticker's old close as a current one."""
     from ..factors import load_panel
     P, cls = load_panel(etf_dir=str(etf_dir), crypto_dir=str(etf_dir))
+    if through is not None:
+        P = P[P.index <= pd.Timestamp(through)]
     keep = [c for c in PROXY if c in P.columns]
     return P[keep], cls[keep]
 
@@ -137,6 +186,79 @@ def verdict(daily: pd.Series) -> dict:
     return {"weeks": n, "t": round(t, 2), "total_return": round(float((1 + daily).prod() - 1), 5) if len(daily) else 0.0, "verdict": v}
 
 
+def live_snapshot(state: Path, now: pd.Timestamp, fund: Dict[str, pd.Series], post: Callable = _post) -> tuple:
+    """Lane F, F-12: the venue as it is, read once a UTC day and kept as state/fund/macro_shadow/venue/<day>.json, instead of the research
+    snapshot taken once in data (fees by growth mode, half spreads from the impact prices, volume, open interest; carry from the last 30
+    days' settled funding fetched for scoring). A day already read is reused. If the read fails, the latest stored day's snapshot is used,
+    else the research one, and the note says which. Each stored day carries the snapshot's `taken` (store, venue_taken)."""
+    folder = Path(state) / "venue"
+    path = folder / f"{now.date()}.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8")), f"live, read {now.date()}"
+    try:
+        research = market_snapshot()
+        books = {"xyz": post({"type": "metaAndAssetCtxs", "dex": "xyz"}), "": post({"type": "metaAndAssetCtxs"})}
+        snap = {"taken": now.isoformat(timespec="seconds"), "source": "live", "markets": {}}
+        for etf, coin in PROXY.items():
+            meta, ctx = books["xyz" if coin.startswith("xyz:") else ""]
+            i = next(k for k, m in enumerate(meta["universe"]) if m["name"] == coin)
+            m, c = meta["universe"][i], ctx[i]
+            lo, hi = [float(x) for x in c["impactPxs"]]
+            mid = float(c["midPx"])
+            f = fund.get(etf, pd.Series(dtype=float))
+            f = f[f.index >= now.floor("D") - pd.Timedelta(days=30)]
+            ann = float(f.mean() * 365) if len(f) else research["markets"][etf]["funding_ann"]
+            snap["markets"][etf] = {"coin": coin, "growth": m.get("growthMode") == "enabled", "half_spread_bp": (hi - lo) / mid * 1e4 / 2,
+                                    "funding_ann": ann, "funding_n": int(len(f)), "volume_usd": float(c["dayNtlVlm"]),
+                                    "oi_usd": float(c["openInterest"]) * float(c["markPx"])}
+        from ..fsutil import replace_retry
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(snap, indent=1), encoding="utf-8")
+        replace_retry(tmp, path)
+        return snap, f"live, read {now.date()}"
+    except Exception as e:
+        kept = sorted(folder.glob("*.json")) if folder.exists() else []
+        if kept:
+            return json.loads(kept[-1].read_text(encoding="utf-8")), f"live read failed ({type(e).__name__}): the {kept[-1].stem} snapshot"
+        return market_snapshot(), f"live read failed ({type(e).__name__}): the research snapshot"
+
+
+STOPPED_DAYS = 2                 # a market whose last price is more than this many days behind the newest market's has stopped (HL_EDGE 95)
+
+
+def store(state: Path, fresh: pd.DataFrame, snap: dict, side: Dict[str, float], px: Dict[str, pd.Series], now: pd.Timestamp,
+          info: Optional[dict] = None, through: Optional[pd.Timestamp] = None) -> pd.DataFrame:
+    """HL_EDGE 95 (FOUNDRY audit 2026-11-18). Until then every run rewrote the whole daily.parquet from scratch with that run's venue snapshot, so
+    a past day's cost could change after it was scored. Now only finished days are appended, through hl_shadow.save_daily: a day before today on
+    which every market with a price has closed; a day already stored is never rewritten. Each appended day carries the venue snapshot it was
+    scored with (column venue_taken), and the snapshot's costs are logged once to venue_used.jsonl. Days stored before 2026-11-18 stay as they
+    were; this applies from the next scored day. A market more than STOPPED_DAYS behind the newest market's last price has stopped: it no
+    longer holds the others' days back (score already books it 0 from its last price on), and it is named in info["stopped_markets"]."""
+    from .hl_shadow import save_daily
+    ends = {k: p.index.max() for k, p in px.items() if p is not None and len(p)}
+    newest = max(ends.values()) if ends else None
+    stopped = sorted(k for k, e in ends.items() if newest - e > pd.Timedelta(days=STOPPED_DAYS))
+    live = [e for k, e in ends.items() if k not in stopped]
+    last = min([now.floor("D") - pd.Timedelta(days=1)] + live)
+    if through is not None:                                    # review of lane F: no day the ETF closes do not reach yet. A close on day T
+        last = min(last, pd.Timestamp(through).normalize() + pd.offsets.BDay(1))   # sets what is held through the next business day
+    if info is not None:
+        info["stopped_markets"] = {k: str(ends[k].date()) for k in stopped}
+    taken = str(snap.get("taken"))
+    new = fresh[fresh.index <= last].assign(venue_taken=taken)
+    path = Path(state) / "daily.parquet"
+    before = pd.read_parquet(path).index.max() if path.exists() else None
+    kept = save_daily(path, new)
+    added = kept.index[kept.index > before] if before is not None and not pd.isna(before) else kept.index
+    if len(added):
+        with open(Path(state) / "venue_used.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"days": [str(added.min().date()), str(added.max().date())], "taken": taken,
+                                 "side_bp": {k: round(float(v), 4) for k, v in side.items()},
+                                 "funding_ann": {k: m.get("funding_ann") for k, m in snap.get("markets", {}).items()}}) + "\n")
+    return kept
+
+
 def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     p = state / "summary.json"
     if not p.exists():
@@ -147,26 +269,33 @@ def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
 
 def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable = _post, refresh: bool = True) -> dict:
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
+    etf_info: dict = {}
+    through = None
     if refresh:
-        refresh_etfs()
+        through = refresh_etfs(now=now, info=etf_info)
         refresh_crypto(now_ms=int(now.timestamp() * 1000), post=post)
-    P, cls = load_live_panel()
-    snap = market_snapshot()
-    v = venue_from(snap)
-    H = holdings(P, cls, v, etf_dir=str(LIVE_ETF), crypto_dir=str(LIVE_ETF))
+    P, cls = load_live_panel(through=through)
     now_ms = int(now.timestamp() * 1000)
     px, fund = {}, {}
     for etf, coin in PROXY.items():
         px[etf], fund[etf] = perp_days(coin, now_ms, post)
+    snap, venue_note = live_snapshot(state, now, fund, post)
+    v = venue_from(snap)
+    H = holdings(P, cls, v, etf_dir=str(LIVE_ETF), crypto_dir=str(LIVE_ETF))
     side = {e: _side_bp(e, snap["markets"][e], False) for e in PROXY}
     state.mkdir(parents=True, exist_ok=True)
     latest = H.iloc[-1]
     out = {"ran": now.isoformat(timespec="seconds"), "start": str(START.date()), "last_signal_day": str(H.index[-1].date()),
+           "etfs_through": str(pd.Timestamp(through).date()) if through is not None else None, "venue": venue_note,
+           **({"etf_lag": etf_info["etf_lag"]} if etf_info.get("etf_lag") else {}), **({"etf_failed": etf_info["etf_failed"]} if etf_info.get("etf_failed") else {}),
            "targets": {k: round(float(x), 4) for k, x in latest.items() if abs(x) > 1e-4}, "gross": round(float(latest.abs().sum()), 3)}
     if now >= START + pd.Timedelta(days=1):
-        d = score(H, px, fund, side)
-        d.to_parquet(state / "daily.parquet")
-        out.update(verdict(d["net"]), fees_and_funding=round(float((d["fund"] + d["cost"]).sum()), 5))
+        info: dict = {}
+        d = store(state, score(H, px, fund, side), snap, side, px, now, info, through=through)
+        if info.get("stopped_markets"):
+            out["stopped_markets"] = info["stopped_markets"]          # last price date of each: scored 0 from then, not holding the record back
+        out.update(verdict(d["net"]), fees_and_funding=round(float((d["fund"] + d["cost"]).sum()), 5), stored_days=int(len(d)),
+                   stored_through=str(d.index[-1].date()) if len(d) else None)
     else:
         out.update(weeks=0, t=0.0, total_return=0.0, verdict="COLLECTING", note=f"forward scoring starts {START.date()}")
     tmp = state / "summary.tmp"

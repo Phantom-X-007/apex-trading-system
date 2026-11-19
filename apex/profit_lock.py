@@ -55,7 +55,12 @@ FALL_BACK = 0.5                                # "falls back to half of the day'
 VARIANTS: Dict[str, Tuple[float, float]] = {"combo_lock_40": (0.0040, 0.0), "combo_lock_25": (0.0025, 0.0), "combo_ratchet_40": (0.0040, 0.5)}
 BOOKS = tuple(VARIANTS)
 WEEKS, MAX_DD, MIN_SHARPE = 12, 0.10, 0.5      # xyz_shadow's 12-week rule
-TRANSFER = 0.10                                # hl_scoreboard.TRANSFER: one mark's change past this is a reset of the paper book, not a return
+TRANSFER = 0.10                                # hl_scoreboard.TRANSFER, kept equal; since HL_EDGE 95 no move is dropped for its size alone
+RESET_EVENTS = ("reset", "transfer", "deposit", "withdrawal", "refund")      # hl_scoreboard.RESET_EVENTS, kept equal (a test holds them so)
+# HL_EDGE 95 (FOUNDRY audit 2026-11-18): a move between two marks is read as a reset of the paper book only when stack_combo's own journal
+# (BASE/journal.jsonl) has an explicit reset or transfer line between them (hl_scoreboard.RESET_EVENTS). Until then any move over 10 % was read
+# as a reset, so a real 10 %+ loss in one hour would have vanished from every variant and from the book they must beat. A large move with no such
+# line is a return, and is named in the events.
 
 
 def _load(path: Path) -> dict:
@@ -98,6 +103,24 @@ def read_mark(base: Path = BASE) -> Tuple[Optional[dict], str]:
     t = pd.Timestamp(watch["ran"])
     t = t.tz_convert("UTC").tz_localize(None) if t.tzinfo is not None else t        # the runners write naive UTC; an offset is taken off, not trusted
     return {"t": t, "equity": equity, "turn": turn, "gross": (perps + abs(held) * hype) / equity}, ""
+
+
+def reset_between(base: Path, t0: pd.Timestamp, t1: pd.Timestamp) -> bool:
+    """True when stack_combo's journal has an explicit reset or transfer line in (t0, t1]. Reads only."""
+    p = Path(base) / "journal.jsonl"
+    if not p.exists():
+        return False
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            j = json.loads(line)
+            if j.get("ran") and (str(j.get("event") or "").lower() in RESET_EVENTS or j.get("reset") or j.get("transfer")):
+                at = pd.Timestamp(j["ran"])
+                at = at.tz_convert("UTC").tz_localize(None) if at.tzinfo is not None else at
+                if t0 < at <= t1:
+                    return True
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return False
 
 
 def scored(day: str, st: dict) -> bool:
@@ -166,10 +189,12 @@ def step(base: Path = BASE, state: Path = STATE, shadow: Path = SHADOW, start: p
         return {"status": "no_new_mark", "mark": st["mark"]["t"]}
     r = eq / float(st["mark"]["equity"]) - 1
     events: List[str] = []
-    if abs(r) > TRANSFER:                                   # the paper book was reset or re-funded: not a return, and the day's gain carries on from it
-        events.append(f"paper equity moved {r:+.1%} in one mark: read as a reset, not a return")
+    if reset_between(base, pd.Timestamp(st["mark"]["t"]), t):   # the runner says the paper book was reset or re-funded: not a return
+        events.append(f"paper equity moved {r:+.1%} in one mark at a reset recorded in the journal: read as a reset, not a return")
         st["day_start"] = float(st["day_start"]) * (1 + r)
         r = 0.0
+    elif abs(r) > TRANSFER:
+        events.append(f"paper equity moved {r:+.1%} in one mark with no reset recorded in the journal: kept as a return")
     day, new_day = str(t.date()), str(t.date()) != st["day"]
     if new_day:
         ended, nets = st["day"], _close_day(st)

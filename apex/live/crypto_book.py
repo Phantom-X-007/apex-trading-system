@@ -28,6 +28,7 @@ import pandas as pd
 
 from ..data.funding import _get
 from ..edges import COINS, EDGES, fresh_coins, hourly_vol, run_edge
+from ..fsutil import write_parquet
 from .control import Control
 from .runner import Journal
 
@@ -64,10 +65,12 @@ class HyperliquidFeed:
     def __init__(self, coins=COINS, cache_dir: str = "data/live_hl", hours: int = 4800, pause: float = 0.3):
         self.coins, self.dir, self.hours, self.pause = list(coins), Path(cache_dir), hours, pause
         self.skipped: list = []                              # coins the last panel left out as stale, with why
+        self.notes: list = []                                # cache files moved aside, coins whose read failed this panel (F-3)
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def _since(self, path: Path, now_ms: int) -> Tuple[Optional[pd.DataFrame], int]:
-        old = pd.read_parquet(path) if path.exists() else None
+        from ..fsutil import read_parquet_or_aside
+        old = read_parquet_or_aside(path, self.notes)         # lane F, F-3: a torn cache file is moved aside and fetched again
         start = now_ms - self.hours * 3_600_000
         if old is not None and len(old):
             start = max(start, int(old.index[-1].timestamp() * 1000) + 1)
@@ -83,7 +86,7 @@ class HyperliquidFeed:
         df = pd.concat([x for x in (old, new) if x is not None and len(x)]) if rows or old is not None else new
         df = df[~df.index.duplicated(keep="last")].sort_index()
         closed = df.index + pd.Timedelta(hours=1) <= pd.Timestamp(now_ms, unit="ms")
-        df[closed].to_parquet(path)                          # the bar still forming is returned but never stored: a reader of the cache after a
+        write_parquet(df[closed], path)                      # whole or not at all (F-3). The bar still forming is returned but never stored: a reader of the cache after a
         return df                                            # missed hour would take its price so far as its close (HL_EDGE section 45)
 
     def funding(self, coin: str, now_ms: int) -> pd.Series:
@@ -104,7 +107,7 @@ class HyperliquidFeed:
                            index=pd.to_datetime([r["time"] for r in rows], unit="ms"))
         df = pd.concat([x for x in (old, new) if x is not None and len(x)]) if rows or old is not None else new
         df = df[~df.index.duplicated(keep="last")].sort_index()
-        df.to_parquet(path)
+        write_parquet(df, path)
         return df["rate"]
 
     def mids(self) -> Dict[str, float]:
@@ -117,14 +120,27 @@ class HyperliquidFeed:
         now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
         now_ms = int(now.timestamp() * 1000)
         close, vol, fund, bars = {}, {}, {}, {}
+        failed = []
+        self.read_failed: set = set()                        # coins not read this hour: held as they are, never closed for it (cycle)
         for c in self.coins:
-            d = self.candles(c, now_ms)
+            try:                                             # one coin's failed read or fetch leaves that coin out this hour (lane F, low)
+                d = self.candles(c, now_ms)
+            except Exception as e:
+                failed.append(f"{c}: {type(e).__name__}")
+                self.read_failed.add(c)
+                continue
             bars[c] = d[d.index + pd.Timedelta(hours=1) <= now]
         live, self.skipped = fresh_coins({c: (d.index[-1] if len(d) else None) for c, d in bars.items()})
-        for c in live:                                       # a delisted coin (TON) is left out rather than held at its last price
+        self.skipped = list(self.skipped) + [f"{x}, not read this hour" for x in failed]
+        for c in list(live):                                 # a delisted coin (TON) is left out rather than held at its last price
+            try:
+                f = self.funding(c, now_ms)
+            except Exception as e:
+                self.skipped.append(f"{c}: funding {type(e).__name__}, not read this hour")
+                self.read_failed.add(c)
+                continue
             d = bars[c]
             close[c], vol[c] = d["close"], d["volume"] * d["close"]
-            f = self.funding(c, now_ms)
             fund[c] = f.groupby((f.index - pd.Timedelta(hours=1)).floor("h")).sum()
         P = pd.concat(close, axis=1).sort_index()
         V = pd.concat(vol, axis=1).reindex(P.index)
@@ -222,11 +238,12 @@ class PaperBook:
         s.funding_paid += paid
         return paid
 
-    def rebalance(self, w: pd.Series, scale: float, mids: Dict[str, float]) -> Dict[str, float]:
+    def rebalance(self, w: pd.Series, scale: float, mids: Dict[str, float], hold=()) -> Dict[str, float]:
+        """hold: coins left exactly as held this cycle (not read this hour: a missing bar is not a signal to close)."""
         s, trades = self.state, {}
         for c in sorted(set(w.index) | set(s.qty)):
             px = mids.get(c)
-            if not px:
+            if not px or c in hold:
                 continue
             tgt = float(w.get(c, 0.0)) * scale * s.equity / px
             dq = tgt - s.qty.get(c, 0.0)
@@ -283,15 +300,23 @@ class CryptoBookRunner:
         warnings = [f"bad mid {c}: {why}" for c, why in rejected.items()] + [f"stale coin {x}" for x in getattr(self.feed, "skipped", [])]
         bar_age_h = (now_ts - (P.index[-1] + pd.Timedelta(hours=1))) / pd.Timedelta(hours=1) if len(P) else float("inf")
         coverage = len(mids) / len(self.feed.coins)
-        tradeable = bar_age_h <= MAX_BAR_AGE_H and coverage >= MIN_COVERAGE
+        failed = set(getattr(self.feed, "read_failed", set()))
+        # Review of lane F: the panel must cover the coins too. A coin whose read failed this hour counts against it (a delisted coin,
+        # skipped as stale, does not); below MIN_COVERAGE nothing trades, and a held coin not read is held as it is, never closed for it.
+        panel_cov = len(P.columns) / max(1, len(P.columns) + len(failed - set(P.columns)))
+        tradeable = bar_age_h <= MAX_BAR_AGE_H and coverage >= MIN_COVERAGE and panel_cov >= MIN_COVERAGE
         if not tradeable:
-            warnings.append(f"no trades: bar age {bar_age_h:.1f} h, coverage {coverage:.0%}")
+            warnings.append(f"no trades: bar age {bar_age_h:.1f} h, coverage {coverage:.0%}, panel {panel_cov:.0%}")
+        hold = {c for c in s.qty if c not in P.columns and c in failed}
+        if hold:
+            warnings.append(f"held as they are, not read this hour: {sorted(hold)}")
         unpriced = [c for c in s.qty if c not in mids]
         if unpriced:
             warnings.append(f"held but unpriced: {unpriced}")
         self.book.mark(mids)
-        raw = {c: pd.read_parquet(self.feed.dir / f"{c}_funding.parquet")["rate"] for c in self.feed.coins
-               if (self.feed.dir / f"{c}_funding.parquet").exists()}
+        from ..fsutil import read_parquet_safe
+        raw = {c: f["rate"] for c in self.feed.coins
+               if (f := read_parquet_safe(self.feed.dir / f"{c}_funding.parquet", warnings)) is not None and "rate" in f}
         paid = self.book.charge_funding(raw)
         day = str(now_ts.date())                         # the cycle's own clock, as everything else here, so a replay counts days the same way
         if day != s.day:
@@ -316,7 +341,7 @@ class CryptoBookRunner:
             self.flat_reason = None
             self.control.state.paused = True
         elif not cs.paused and tradeable:
-            trades = self.book.rebalance(w, scale, mids)
+            trades = self.book.rebalance(w, scale, mids, hold)
         s.last_bar = diag.get("last_bar", s.last_bar)
         self.book.save()
         rec = {"equity": round(s.equity, 2), "funding_paid_now": round(paid, 2), "scale": scale, "trades": trades,

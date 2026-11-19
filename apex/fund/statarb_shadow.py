@@ -54,6 +54,20 @@ def append_days(path: Path, new: pd.Series) -> pd.Series:
     return new
 
 
+def complete_until(root: Path = x.ROOT) -> Optional[pd.Timestamp]:
+    """HL_EDGE 95: xyz_shadow.complete_until. Until 2026-11-18 a day was scored once the clock passed midnight, whether or not its bars were in."""
+    from .xyz_shadow import complete_until as cu
+    return cu(root)
+
+
+def book_complete_until(bs: dict) -> Optional[pd.Timestamp]:
+    """A tape book books a trade on its close day, so a day is complete only when every decision before the next midnight has been taken: the
+    first day not complete is the day of last_t (the next decision not yet taken). A trade closing 23:50-24:00 is then kept on its own day
+    instead of being dropped by an append that ran before it closed (HL_EDGE 95)."""
+    lt = (bs or {}).get("last_t")
+    return pd.Timestamp(int(lt), unit="ms").floor("D") if lt is not None else None
+
+
 def holding(trace: list) -> list:
     """Spreads still open at the last bar, from the run's own entries and exits."""
     open_: Dict[str, dict] = {}
@@ -70,7 +84,8 @@ TAPE_BOOKS = ("twin_tape", "twin_maker", "twin_tight")       # section 75: the t
 TAPE_STATE = "tape_books.json"
 
 
-def tape_books(d: Dict[str, object], now: pd.Timestamp, state: Path, out: dict, start: pd.Timestamp = START) -> None:
+def tape_books(d: Dict[str, object], now: pd.Timestamp, state: Path, out: dict, start: pd.Timestamp = START,
+               until: Optional[pd.Timestamp] = None) -> None:
     """Carries each tape book's open positions and last decision in tape_books.json, so a tick reads only the hours since the last one."""
     from .. import twin_tape as tt
     p = Path(state) / TAPE_STATE
@@ -92,14 +107,17 @@ def tape_books(d: Dict[str, object], now: pd.Timestamp, state: Path, out: dict, 
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(st, default=float), encoding="utf-8")
         tmp.replace(p)
-    last_day = now.floor("D") - pd.Timedelta(days=1)
     for b in TAPE_BOOKS:
         bs = st.get(b) or {"trades": [], "open": {}}
+        done_to = book_complete_until(bs)
+        cut = min(now.floor("D"), until, done_to) if until is not None and done_to is not None else None    # no complete bars or no decisions: wait
+        last_day = cut - pd.Timedelta(days=1) if cut is not None else start - pd.Timedelta(days=1)
+        path = Path(state) / f"{b}_daily.parquet"
         if last_day >= start:
             r = tt.daily(bs["trades"], start, last_day)
-            kept = append_days(Path(state) / f"{b}_daily.parquet", r)
-        else:
-            kept = pd.Series(dtype=float)
+            kept = append_days(path, r)
+        else:                                              # nothing new may be scored: the verdict reads what is stored
+            kept = pd.read_parquet(path)["net"] if path.exists() else pd.Series(dtype=float)
         out["books"][b] = {**verdict(kept, now, start), "trades": len(bs["trades"])}
         out["holding"][b] = [{"spread": k.replace("xyz:", "").replace("|", "/"), "since": str(pd.Timestamp(v["t"], unit="ms")),
                               "side": "short a, long b" if v["sign"] > 0 else "long a, short b", "gap_at_entry": round(v["gap"] * 100, 2)}
@@ -119,17 +137,23 @@ def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
         return True
 
 
-def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START) -> dict:
+def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: pd.Timestamp = START, root: Path = x.ROOT) -> dict:
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
     prep = sa.prepare(d)
-    out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0, "rules": "docs/HL_EDGE.md section 72", "books": {}, "holding": {}}
+    until = complete_until(root)
+    from .xyz_shadow import bars_complete_until
+    bars = bars_complete_until(d)                          # lane F, F-1: and the day's last 4-hour bar is on disk for every leg
+    until = min(until, bars) if until is not None and bars is not None and not d.get("unreadable") else None
+    cut = min(now.floor("D"), until) if until is not None else None
+    out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(start.date()), "capital": 0, "rules": "docs/HL_EDGE.md section 72", "books": {}, "holding": {},
+                 "bars_complete_until": str(until.date()) if until is not None else None}
     books = {"xa_pairs": None, "xa_pairs_gated": None, "twin_gated": sa.twin_gated, "lever_gated": sa.lever_gated}     # sections 72 and 74
     for book, fn in books.items():
         try:                                               # one book's fault must not cost the others a day of their record
             tr: list = []
             r = sa.run(prep, gated=book == "xa_pairs_gated", trace=tr)[0] if fn is None else fn(d)[0]
-            r = r[(r.index >= start) & (r.index < now.floor("D"))]          # only finished days
+            r = r[(r.index >= start) & (r.index < cut)] if cut is not None else r.iloc[:0]   # only finished days whose bars are all in
             kept = append_days(state / f"{book}_daily.parquet", r)
             out["books"][book] = verdict(kept, now, start)
             if fn is None:
@@ -137,7 +161,7 @@ def score(d: Dict[str, object], now: pd.Timestamp, state: Path = STATE, start: p
         except Exception as e:
             out.setdefault("book_errors", {})[book] = f"{type(e).__name__}: {str(e)[:160]}"
     try:
-        tape_books(d, now, state, out, start)
+        tape_books(d, now, state, out, start, until)
     except Exception as e:
         out.setdefault("book_errors", {})["tape"] = f"{type(e).__name__}: {str(e)[:160]}"
     try:

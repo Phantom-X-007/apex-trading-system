@@ -23,11 +23,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+
+from ..fsutil import replace_retry
 
 STATE = Path("state/fund/dynamic")
 HL = Path("state/fund/hl_shadow")
@@ -45,7 +48,17 @@ RECORDS: Dict[str, Path] = {
     "trend": HL / "trend_daily.parquet", "ml": HL / "xs_ml_net_daily.parquet", "macro": Path("state/fund/macro_shadow/daily.parquet"),
     **{n: ESTATE / f"{n}_daily.parquet" for n in START if n not in ("trend", "ml", "macro")},
 }
-VERDICTS = (Path("state/fund/estate_shadow/summary.json"), HL / "summary.json")
+VERDICTS = (Path("state/fund/estate_shadow/summary.json"), HL / "summary.json", Path("state/fund/macro_shadow/summary.json"))
+# HL_EDGE 95 (FOUNDRY audit 2026-11-18): the scorers name three sleeves differently from the allocator, so their FAILED verdicts were never found
+# and the cut "verdict FAILED" could not fire for them. The ML sleeve's verdict is hl_shadow's "xs_ml_net"; the macro sleeve's is the top-level
+# verdict of macro_shadow/summary.json (a file with no "rules"); trend has no verdict written by any scorer today ("trend"/"ts_trend" are read
+# if one ever is), so only its drawdown cut applies to it.
+VERDICT_NAMES: Dict[str, Tuple[str, ...]] = {"ml": ("xs_ml_net",), "macro": ("macro_shadow",), "trend": ("trend", "ts_trend")}
+STALE_DAYS = 3                      # HL_EDGE 95: a sleeve whose scorer last ran longer ago than this glides back to its starting share, never up
+# Where each sleeve's scorer says when it last ran ("ran"); the record file's modification time if the summary cannot be read. Staleness is the
+# scorer's, not the record's: a trade rule holding a position for days stores no day and is not stale for that (review of HL_EDGE 95).
+SCORER_SUMMARY: Dict[str, Path] = {"trend": HL / "summary.json", "ml": HL / "summary.json", "macro": Path("state/fund/macro_shadow/summary.json"),
+                                   **{n: Path("state/fund/estate_shadow/summary.json") for n in START if n not in ("trend", "ml", "macro")}}
 CARRY_RECORD, TURBO_RECORD = HL / "hl_core_daily.parquet", HL / "core_turbo_30_daily.parquet"
 
 ADMIT_SHARE = 0.12
@@ -110,16 +123,27 @@ def mark(path: Path, now: pd.Timestamp) -> pd.Series:
 
 
 def verdicts(paths=VERDICTS) -> Dict[str, str]:
+    """Every verdict the scorers wrote, by the scorer's name, and by the allocator's sleeve name (VERDICT_NAMES). A summary that is itself one
+    book's verdict (macro_shadow's: a top-level "verdict", no rows) is filed under its folder's name."""
     out: Dict[str, str] = {}
     for p in paths:
         try:
             j = json.loads(Path(p).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        rows = j.get("rules", j) if isinstance(j, dict) else {}
+        if not isinstance(j, dict):
+            continue
+        if "rules" not in j and isinstance(j.get("verdict"), str):
+            out[Path(p).parent.name] = str(j["verdict"])
+        rows = j.get("rules", j)
         for k, v in rows.items():
             if isinstance(v, dict) and v.get("verdict"):
                 out[k] = str(v["verdict"])
+    for sleeve, names in VERDICT_NAMES.items():
+        if sleeve not in out:
+            got = [out[n] for n in names if n in out]
+            if got:
+                out[sleeve] = "FAILED" if "FAILED" in got else got[0]
     return out
 
 
@@ -132,13 +156,18 @@ def _load(p: Path) -> dict:
 
 
 def _save(p: Path, d: dict) -> None:
+    """A temporary file of this write's own (the app and the runners both write here), replaced with a retry while Windows refuses it."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(d, indent=1, default=float))
         f.flush()
         os.fsync(f.fileno())
-    tmp.replace(p)
+    try:
+        replace_retry(tmp, p)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 MODE = STATE / "mode.json"                # {"mode": "auto" | "confirm"}: who admits a sleeve that earned its place (section 81)
@@ -186,9 +215,47 @@ def _redecide(state: Optional[Path] = None) -> None:
         _save(p, {"day": None, "prev": cur.get("prev") if cur.get("prev") is not None else {k: v for k, v in cur.items() if k != "prev"}})
 
 
+SUMMARY_KEY = {"ml": ("xs_ml_net", "ml_error"), "trend": ("trend", "multi_error"), "macro": (None, None)}   # (its row, the scorer's error key)
+
+
+def _scorer_error(name: str, j: dict) -> bool:
+    """Whether the summary says this sleeve's own scoring failed on its last run (its row has an error, or the scorer's error key is set)."""
+    row, err = SUMMARY_KEY.get(name, (name, None))
+    rows = j.get("rules", j) if isinstance(j, dict) else {}
+    entry = rows.get(row) if row else None
+    return bool((isinstance(entry, dict) and entry.get("error")) or (err and j.get(err)) or name in (j.get("book_errors") or {})
+                or (row and row in (j.get("book_errors") or {})))
+
+
+def scorer_ran(name: str, record_path: Optional[Path] = None, summaries: Optional[Dict[str, Path]] = None) -> Optional[pd.Timestamp]:
+    """When the sleeve's scorer last ran and scored it: its summary's "ran" when the sleeve's own entry carries no error. When its scoring
+    failed, or there is no readable summary, the record's last stored day (a record file is rewritten every run, so its modification time
+    says nothing); NaT when that is not known here (decide then uses the record it is given). None: nothing known, not stale."""
+    p = (summaries or SCORER_SUMMARY).get(name)
+    t, failed = None, False
+    try:
+        j = json.loads(Path(p).read_text(encoding="utf-8")) if p is not None else None
+        if isinstance(j, dict):
+            failed = _scorer_error(name, j)
+            t = None if failed else pd.Timestamp(j["ran"])
+    except (OSError, ValueError, KeyError, TypeError):
+        t = None
+    if t is None:
+        if record_path is not None:
+            try:
+                idx = pd.read_parquet(record_path).index
+                return pd.Timestamp(idx.max()) if len(idx) else (pd.NaT if failed else None)
+            except Exception:
+                return pd.NaT if failed else None
+        return pd.NaT if failed else None
+    if t.tzinfo is not None:
+        t = t.tz_convert("UTC").tz_localize(None)
+    return t
+
+
 def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict[str, str], carry: pd.Series, turbo: pd.Series,
            ml_mult: Optional[Dict[str, float]] = None, over: Optional[Dict[str, str]] = None, confirm: bool = False,
-           marks: Optional[Dict[str, pd.Series]] = None) -> dict:
+           marks: Optional[Dict[str, pd.Series]] = None, ran: Optional[Dict[str, Optional[pd.Timestamp]]] = None) -> dict:
     """One day's decision from yesterday's. Pure: every input is passed in. over: the owner's switches; confirm: admission waits for the owner.
     marks: provisional marks by sleeve (see the module's note). Read in one place, the cut, and only for a sleeve whose record has no day."""
     over = over or {}
@@ -196,7 +263,12 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
     for name, start in START.items():
         p = (prev.get("sleeves") or {}).get(name, {})
         cur = float(p.get("share", start))
-        st = stats(recs.get(name, pd.Series(dtype=float)))
+        rec = recs.get(name, pd.Series(dtype=float))
+        st = stats(rec)
+        last = (ran or {}).get(name)                       # HL_EDGE 95: when its scorer last ran and scored it; unknown is not stale
+        if last is not None and pd.isna(last):            # its scoring failed and only the record can say how old it is
+            last = rec.index.max() if len(rec) else None
+        stale = last is not None and (day - pd.Timestamp(last)) > pd.Timedelta(days=STALE_DAYS)
         m = (marks or {}).get(name)
         mark_dd = stats(m)["dd"] if m is not None and len(m) and not st["days"] else None      # only where no day is stored; used below and nowhere else
         cut_until = p.get("cut_until")
@@ -211,7 +283,7 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
             share, why, cut_until = 0.0, "switched out by the owner", None
         elif start == 0.0 and cur == 0.0 and over.get(name) != "in":
             ok = (st["days"] >= MIN_DAYS and st.get("active", st["days"]) >= ADMIT_ACTIVE and st["sharpe"] >= ADMIT_SHARPE
-                  and st["total"] > 0 and st["dd"] < ADMIT_DD)
+                  and st["total"] > 0 and st["dd"] < ADMIT_DD and not stale)                  # a stale record admits nothing (HL_EDGE 95)
             if ok and confirm:
                 share, why = 0.0, "READY: earned admission, waiting for the owner (confirm mode)"
             else:
@@ -226,7 +298,11 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
             if cur == 0.0 and cut_until:                          # back from a cut: re-enters at its starting share
                 cur = base
             prior = PRIOR.get(name, 0.0) if start else ADMITTED_PRIOR
-            if ml_mult is not None and name in ml_mult:          # the ML allocator, once its own record earned it (section 79)
+            if stale:                                             # HL_EDGE 95: no fresh evidence, so back towards the start and never up
+                step = DAY_STEP * base
+                share = cur + float(np.clip(base - cur, -step, 0.0))
+                why = f"stale: last scored {pd.Timestamp(last):%Y-%m-%d %H:%M}, over {STALE_DAYS} days ago; back towards its start, never up"
+            elif ml_mult is not None and name in ml_mult:          # the ML allocator, once its own record earned it (section 79)
                 goal = base * float(ml_mult[name])
                 step = DAY_STEP * base
                 share = cur + float(np.clip(goal - cur, -step, step))
@@ -253,7 +329,10 @@ def decide(prev: dict, day: pd.Timestamp, recs: Dict[str, pd.Series], verd: Dict
     sc, stb = stats(carry), stats(turbo)
     cwhy = c_prev.get("why", "starting level")
     if week != this_week and week is not None:
-        if stb["days"] >= 7 and stb["sharpe"] >= sc["sharpe"] and stb["dd"] < TURBO_MAX_DD:
+        if min(sc["days"], stb["days"]) < CONF_DAYS and stb["days"] >= 7 and stb["sharpe"] >= sc["sharpe"] and stb["dd"] < TURBO_MAX_DD:
+            cwhy = (f"held: hl_core {sc['days']} and core_turbo_30 {stb['days']} scored days, both need {CONF_DAYS} before the lever steps up"
+                    " (HL_EDGE 95); a step down needs no wait")
+        elif stb["days"] >= 7 and stb["sharpe"] >= sc["sharpe"] and stb["dd"] < TURBO_MAX_DD:
             mult, cwhy = min(CARRY_MAX, mult + CARRY_STEP), f"core_turbo_30 Sharpe {stb['sharpe']:.2f} >= hl_core {sc['sharpe']:.2f}: up a step"
         else:
             mult, cwhy = max(CARRY_MIN, mult - CARRY_STEP), "core_turbo_30 not ahead of hl_core: down a step"
@@ -335,15 +414,50 @@ def _history(state: Path) -> List[dict]:
         return []
 
 
+def _last_days(recs: Dict[str, pd.Series]) -> Dict[str, Optional[str]]:
+    """Each input record's last scored day, the carry's and core_turbo_30's with them: what a decision was made on."""
+    out: Dict[str, Optional[str]] = {}
+    for n, r in list(recs.items()) + [("carry:hl_core", record(CARRY_RECORD)), ("carry:core_turbo_30", record(TURBO_RECORD))]:
+        try:
+            out[n] = str(pd.Timestamp(r.index[-1]).date()) if len(r) else None
+        except (ValueError, TypeError):
+            out[n] = str(r.index[-1])
+    return out
+
+
+def _advanced(old: Dict[str, Optional[str]], new: Dict[str, Optional[str]]) -> bool:
+    """A record has scored a later day than the decision saw. A record that reads empty or missing now is not a change."""
+    return any(d and (old.get(k) is None or d > old[k]) for k, d in new.items())
+
+
+def _sticky_cuts(out: dict, earlier: dict) -> None:
+    """A cut made earlier today (or still running from an earlier day) stands through a re-decision: cuts are kept for CUT_DAYS."""
+    day = pd.Timestamp(out["day"])
+    for k, v in (earlier.get("sleeves") or {}).items():
+        until = v.get("cut_until")
+        if until and pd.Timestamp(until) > day and k in out["sleeves"] and out["sleeves"][k].get("cut_until") != until:
+            out["sleeves"][k] = {**out["sleeves"][k], "share": 0.0, "cut_until": until, "why": v.get("why", "cut")}
+
+
 def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: Optional[Dict[str, Path]] = None) -> dict:
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     day = now.floor("D")
     p = Path(state) / "allocation.json"
     cur = _load(p)
-    if cur.get("day") == str(day.date()):
-        return cur
-    prev = cur.get("prev") if cur.get("day") is None and cur.get("prev") is not None else cur      # a re-decision starts from yesterday's
     recs = {n: record(path) for n, path in (records or RECORDS).items()}
+    seen = _last_days(recs)
+    earlier: dict = {}
+    if cur.get("day") == str(day.date()):
+        if cur.get("inputs") is None or not _advanced(cur["inputs"], seen):
+            return cur
+        # A record scored a new day after today's decision (the scorers run through the day): decided again from yesterday's, so a
+        # share still moves by one step or glide a day at most, and a cut made earlier today stands. It used to stand until midnight
+        # on whatever the first call saw.
+        prev = cur.get("prev") if cur.get("prev") is not None else {}
+        earlier = cur
+        seen = {k: max([d for d in (cur["inputs"].get(k), seen.get(k)) if d], default=None) for k in set(cur["inputs"]) | set(seen)}
+    else:
+        prev = cur.get("prev") if cur.get("day") is None and cur.get("prev") is not None else cur      # a re-decision starts from yesterday's
     try:
         sugg, ml_info = ml_suggest(recs)
         shadow = ml_shadow(_history(state), recs)
@@ -351,7 +465,7 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
     except Exception as e:                                   # the ML allocator's fault never stops the day's decision
         sugg, ml_info, shadow, on, why = None, {"status": f"error: {type(e).__name__}"}, pd.Series(dtype=float), False, "error"
     kw = dict(day=day, recs=recs, verd=verdicts(), carry=record(CARRY_RECORD), turbo=record(TURBO_RECORD), ml_mult=sugg if on else None,
-              over=overrides(), confirm=mode() == "confirm")
+              over=overrides(), confirm=mode() == "confirm", ran={n: scorer_ran(n, path) for n, path in (records or RECORDS).items()})
     # The day as the rule has always decided it. "unmarked" is that chain of days, kept apart while marks are in use, so removing the flag
     # returns to exactly where the rule would have stood had marks never been read. With no flag ever set this is prev itself, as before.
     out = decide(prev.get("unmarked") or prev, **kw)
@@ -362,6 +476,10 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
             if lo < float(v["share"]):
                 v["share"], v["why"] = lo, v["why"] + f"; held at {lo:.3f}, where the rule stands without marks"
         out["unmarked"] = {"sleeves": plain["sleeves"], "carry": plain["carry"]}
+    if earlier:
+        _sticky_cuts(out, earlier)
+        if out.get("unmarked") and earlier.get("unmarked"):
+            _sticky_cuts({**out["unmarked"], "day": out["day"]}, earlier["unmarked"])
     out["prev"] = {k: v for k, v in prev.items() if k != "prev"}
     out["mode"] = mode()
     out["changes"] = [{"sleeve": k, "from": float(((prev.get("sleeves") or {}).get(k) or {}).get("share", v["start"])), "to": v["share"], "why": v["why"]}
@@ -369,6 +487,7 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
     out["ml"] = {**ml_info, "suggested": sugg, "applied": bool(on and sugg), "switch": why,
                  "shadow_total": round(float(shadow.sum()), 6) if len(shadow) else 0.0, "shadow_days": int(len(shadow))}
     out["ran"] = now.isoformat(timespec="seconds")
+    out["inputs"] = seen
     _save(p, out)
     with open(Path(state) / "allocation_history.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"day": out["day"], "shares": {k: v["share"] for k, v in out["sleeves"].items()}, "carry": out["carry"]["mult"],
@@ -377,12 +496,13 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
 
 
 # ------------------------------------------------------------------------------------------------ legs
-def sleeve_legs(now: pd.Timestamp, names) -> Tuple[Dict[str, Dict[str, float]], List[str]]:
+def sleeve_legs(now: pd.Timestamp, names, faults_out: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Dict[str, float]], List[str]]:
     """Each named sleeve's legs at a share of 1.0, as its own module builds them."""
     from ..fund import estate_shadow as es
     from . import stack_exec as se
     legs: Dict[str, Dict[str, float]] = {}
     notes: List[str] = []
+    faults: Dict[str, str] = {}                      # sleeves whose legs could not be built this hour, and why (dyn_extras alerts on them)
     names = set(names)
     if names & {"trend", "ml", "macro"}:
         per: Dict[str, Dict[str, float]] = {}
@@ -403,22 +523,45 @@ def sleeve_legs(now: pd.Timestamp, names) -> Tuple[Dict[str, Dict[str, float]], 
                 notes += n
             except Exception as e:                        # one sleeve's fault costs only that sleeve this hour
                 notes.append(f"{k}: {type(e).__name__}, adds nothing")
+                faults[k] = type(e).__name__
     labs = [k for k in names if k.startswith("lab_")]
     if labs:
         try:
-            pos = es.lab_positions(now)
+            pos = es.lab_positions(now, notes=notes)
             per_coin = 1.0 / len(es.LAB_COINS)
             for k in labs:
                 legs[k] = {c: per_coin * s for c, s in pos.get(k[4:], {}).items() if s}
         except Exception as e:
             notes.append(f"lab: {type(e).__name__}, adds nothing")
+            faults.update({k: type(e).__name__ for k in labs})
+    if faults_out is not None:
+        faults_out.update(faults)
     return legs, notes
+
+
+EMPTY = STATE / "empty_sleeves.json"           # sleeves with a share whose legs could not be built at the last pass (hl_status reads it)
+
+
+def empty_sleeves(now: pd.Timestamp, faults: Dict[str, str], path: Optional[Path] = None) -> None:
+    """Lane F review, item 6: a sleeve with a share above 0 that has no legs because building them failed is written for the health page.
+    A sleeve that is simply flat is not listed. Written whole; a fault here never stops the pass."""
+    try:
+        from ..fsutil import replace_retry
+        p = Path(path) if path is not None else Path(STATE) / EMPTY.name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ran": now.isoformat(timespec="seconds"), "sleeves": faults}), encoding="utf-8")
+        replace_retry(tmp, p)
+    except Exception:
+        pass
 
 
 def dyn_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     alloc = allocate(now)
     shares = {k: float(v["share"]) for k, v in alloc["sleeves"].items() if float(v["share"]) > 0}
-    legs, notes = sleeve_legs(now, shares)
+    faults: Dict[str, str] = {}
+    legs, notes = sleeve_legs(now, shares, faults_out=faults)
+    empty_sleeves(now, {k: faults[k] for k in shares if not legs.get(k) and k in faults})
     out: Dict[str, float] = {}
     for k, share in shares.items():
         for c, w in legs.get(k, {}).items():
@@ -444,22 +587,34 @@ def _last_equity(path: Path) -> Optional[float]:
     return None
 
 
-def throttle(state: Path = RUNNER_STATE) -> float:
-    """Cluster 54: x max(0, 1 - drawdown / 25 %), the stack's drawdown from its peak through its last pass."""
+def throttle(state: Path = RUNNER_STATE, equity: Optional[float] = None) -> float:
+    """Cluster 54: x max(0, 1 - drawdown / 25 %), the stack's drawdown from its peak.
+    equity: the book's equity now, as the pass that asks has just read it (stack_exec.run). The peak in risk.json is updated by every
+    hourly watch, while the journal's last equity is written only when a cycle runs, so the two could be up to a day apart: a book at a
+    new high read as 5 % down. Without equity, the journal's last line, as before."""
     r = _load(Path(state) / "risk.json")
     try:
         peak = float(r["peak"])
-        eq = _last_equity(Path(state) / "journal.jsonl") or float(r.get("day_start") or peak)
+        if equity is not None and math.isfinite(float(equity)) and float(equity) > 0:
+            eq = float(equity)
+        else:
+            eq = _last_equity(Path(state) / "journal.jsonl") or float(r.get("day_start") or peak)
     except (KeyError, TypeError, ValueError):
         return 1.0
     dd = max(0.0, 1 - eq / peak) if peak > 0 else 0.0
     return max(0.0, 1 - dd / TURBO_DD)
 
 
-def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE) -> Tuple[float, str]:
+def _same_book(a: Path, b: Optional[Path]) -> bool:
+    return b is None or os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def carry_scale(now: pd.Timestamp, state: Path = RUNNER_STATE, equity: Optional[float] = None, book: Optional[Path] = None) -> Tuple[float, str]:
+    """equity, book: the asking pass's equity now and its folder (stack_exec.run). The equity is used against state's peak only when it
+    was read for that same book; the testnet copy follows its paper runner's throttle as before."""
     alloc = allocate(now)
     m = float(alloc["carry"]["mult"])
-    t = throttle(state)
+    t = throttle(state, equity if _same_book(Path(state), book) else None)
     return m * t, f"carry at {m:.2f}x" + (f", throttled to {m * t:.2f}x by the drawdown" if t < 1 else "")
 
 
@@ -489,9 +644,9 @@ def combo_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     return _extras_at(now, combo_shares(allocate(now))[0])
 
 
-def combo_carry(now: pd.Timestamp, state: Path = COMBO_STATE) -> Tuple[float, str]:
+def combo_carry(now: pd.Timestamp, state: Path = COMBO_STATE, equity: Optional[float] = None, book: Optional[Path] = None) -> Tuple[float, str]:
     m = combo_shares(allocate(now))[1]
-    t = throttle(state)
+    t = throttle(state, equity if _same_book(Path(state), book) else None)
     return m * t, f"carry at {m:.2f}x (half fixed 1x, half governed)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
 
 

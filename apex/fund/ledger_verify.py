@@ -15,8 +15,11 @@ Funding and borrow are modelled, not account cash flows: the venue's published r
 own hour's public candle (the oracle price it really uses has no public history), and the venue's USDC borrow rate on cash short of spot plus margin.
 
 A position earns from the line that sets it to the next one. An interval is proven only when both its lines are covered in time by a verified
-time-stamp; otherwise it could have been written after seeing part of what it earned. Stats and verdicts use proven intervals only, and any
-failed check rules out a CANDIDATE verdict.
+time-stamp; otherwise it could have been written after seeing part of what it earned. Return, Sharpe and the days counted use proven intervals
+only, and any failed check rules out a CANDIDATE verdict. Since 2026-11-18 (HL_EDGE 95) an unproven interval's LOSS still counts in the drawdown
+and the worst day (its gain does not), so leaving a bad stretch unstamped cannot hide it; and a book with more than 5 % of its intervals unproven
+gets the verdict UNPROVEN instead of a pass. The first line is pinned: genesis.json beside the ledger holds line 0's hash, written on the first
+verify that finds none, and a ledger whose line 0 differs from it fails, so the chain cannot be rebuilt from a new start.
 """
 from __future__ import annotations
 
@@ -39,6 +42,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 FIRST_PREV = "0" * 64
+GENESIS = "genesis.json"       # line 0's hash, pinned on the first verify (HL_EDGE 95)
+UNPROVEN_MAX = 0.05            # more than this share of a book's intervals unproven: verdict UNPROVEN (HL_EDGE 95)
 LATE_S = 15 * 60
 EARLY_S = 2 * 60               # stamped before its own time: the line claims a later time than it was written, which could leave a settlement out
 TOL = 1e-6                     # dollars on a 10,000 book: far under a cent, far over float noise
@@ -219,8 +224,31 @@ def same(stored, mine) -> bool:
     return stored == mine
 
 
-def replay(folder: Path) -> dict:
-    """The chain and every number. Returns the lines, the recomputed equity path of each book, and every problem found."""
+def pin_genesis(folder: Path, hashes: List[str], entries: List[dict], write: bool = True) -> List[str]:
+    """The ledger must start from the line 0 pinned in <folder>/genesis.json. With no pin yet, the first verify of a ledger whose line 0 is the
+    registration writes it (write=False only reads). Returns the problems."""
+    p = Path(folder) / GENESIS
+    if not hashes:
+        return []
+    if p.exists():
+        try:
+            pin = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError:
+            return [f"{GENESIS} is not readable, so the first line cannot be checked against its pin"]
+        if pin.get("hash") != hashes[0]:
+            return [f"line 0 is not the genesis pinned in {GENESIS} ({str(pin.get('hash'))[:16]}...): the chain was started again"]
+        return []
+    if write and entries and entries[0].get("kind") == "genesis":
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"hash": hashes[0], "t": entries[0].get("t"),
+                                   "pinned": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+    return []
+
+
+def replay(folder: Path, pin: bool = True) -> dict:
+    """The chain and every number. Returns the lines, the recomputed equity path of each book, and every problem found. pin: check line 0
+    against genesis.json (and write it when absent)."""
     lines, problems = read(folder)
     entries, hashes, prev_hash = [], [], FIRST_PREV
     for i, raw in enumerate(lines):
@@ -242,6 +270,11 @@ def replay(folder: Path) -> dict:
         return {"entries": [], "hashes": [], "paths": {}, "problems": problems + ["the ledger is empty"], "registry": {}}
     if entries[0].get("kind") != "genesis":
         problems.append("line 0 is not the registration")
+    if pin:
+        try:
+            problems += pin_genesis(folder, hashes, entries)
+        except OSError:                                       # a read-only copy with no pin: nothing to check against, and none can be written
+            pass
     reg = entries[0].get("registry", {})
     books = {b: start_book(reg) for b in reg.get("books", {})}
     paths = {b: [(entries[0]["t"], reg["equity"], None)] for b in books}
@@ -685,9 +718,21 @@ def proven(path: List[tuple], covered: List[Optional[float]]) -> List[Tuple[str,
 
 
 def stats(intervals: List[tuple]) -> dict:
-    """From proven intervals only, chained; days are the proven time, so unproven stretches neither help nor count toward the weeks."""
+    """Return, annual return, Sharpe and days from proven intervals only, chained; unproven stretches neither help them nor count toward the weeks.
+    Drawdown and worst day (HL_EDGE 95): an unproven interval given here counts with its loss and without its gain, in time order with the proven
+    ones, so a loss cannot drop out of the record by not being stamped. Given proven intervals only, every figure is as before."""
     eq, peak, dd, days, by_day = 1.0, 1.0, 0.0, 0.0, {}
-    for t, r, _, d, _ in intervals:
+    weq, wpeak, wdd, worst_by_day = 1.0, 1.0, 0.0, {}
+    n_bad = 0
+    for t, r, _, d, ok in intervals:
+        rw = r if ok else min(r, 0.0)
+        weq *= 1 + rw
+        wpeak = max(wpeak, weq)
+        wdd = max(wdd, 1 - weq / wpeak)
+        worst_by_day[t[:10]] = (1 + worst_by_day.get(t[:10], 0.0)) * (1 + rw) - 1
+        if not ok:
+            n_bad += 1
+            continue
         eq *= 1 + r
         peak = max(peak, eq)
         dd = max(dd, 1 - eq / peak)
@@ -696,13 +741,19 @@ def stats(intervals: List[tuple]) -> dict:
     r = list(by_day.values())
     total = eq - 1
     sd = (sum((x - sum(r) / len(r)) ** 2 for x in r) / (len(r) - 1)) ** 0.5 if len(r) > 1 else 0.0
-    return {"days": days, "total": total, "ann": (1 + total) ** (365 / days) - 1 if days >= 1 else float("nan"), "max_dd": dd,
-            "worst_day": min(r) if r else 0.0, "sharpe": (sum(r) / len(r)) / sd * math.sqrt(365) if sd > 0 else 0.0}
+    worst = list(worst_by_day.values()) if n_bad else r
+    return {"days": days, "total": total, "ann": (1 + total) ** (365 / days) - 1 if days >= 1 else float("nan"), "max_dd": max(dd, wdd),
+            "worst_day": min(worst) if worst else 0.0, "sharpe": (sum(r) / len(r)) / sd * math.sqrt(365) if sd > 0 else 0.0,
+            "unproven_share": n_bad / len(intervals) if intervals else 0.0, "proven_max_dd": dd, "proven_worst_day": min(r) if r else 0.0}
 
 
 def verdict(rule: dict, s: dict, verifies: bool = True) -> str:
+    """FAILED on the drawdown or worst day (unproven losses included); UNPROVEN while more than 5 % of the intervals are unproven (HL_EDGE 95);
+    then COLLECTING until the registered weeks of proven time; then the rule."""
     if s["max_dd"] >= rule["max_dd"] or ("worst_day" in rule and s["worst_day"] < rule["worst_day"]):
         return "FAILED"
+    if s.get("unproven_share", 0.0) > UNPROVEN_MAX:
+        return "UNPROVEN"
     if s["days"] < 7 * rule["weeks"]:
         return "COLLECTING"
     ok = s["total"] > 0 and s["ann"] >= rule.get("min_ann", -1.0) and s["sharpe"] > rule.get("min_sharpe", -1e9)
@@ -736,17 +787,19 @@ def board(r: dict, a: dict) -> List[str]:
             continue
         iv = proven(path, a["covered"])
         good, bad = [x for x in iv if x[4]], [x for x in iv if not x[4]]
-        s = stats(good)
+        s = stats(iv)
         lo, hi = band(spec["band"], s["days"])
         where = "below" if s["total"] < lo else ("above" if s["total"] > hi else "inside")
         al, ah = spec.get("audit_range", (None, None))
         at_mid = sum(x[2].get("funding_at_mid", 0) for x in path[1:] if x[2])
         lines += [f"{b}  registered {spec['registered']}, in this ledger since {path[0][0][:16]}Z, {sum(x[3] for x in iv):.1f} days, {s['days']:.1f} of them proven",
-                  f"  proven: {len(good)} intervals, {sum(x[2] for x in good):+,.2f}: {s['total']:+.2%}, max drawdown {s['max_dd']:.2%}, worst day {s['worst_day']:+.2%}, Sharpe {s['sharpe']:.2f}",
-                  f"  unproven: {len(bad)} intervals ({sum(x[3] for x in bad) * 24:.0f} hours) not covered in time by a verified time-stamp, {sum(x[2] for x in bad):+,.2f}, left out of every figure here",
+                  f"  proven: {len(good)} intervals, {sum(x[2] for x in good):+,.2f}: {s['total']:+.2%}, max drawdown {s['proven_max_dd']:.2%}, worst day {s['proven_worst_day']:+.2%}, Sharpe {s['sharpe']:.2f}",
+                  f"  with unproven losses (what the rule is judged on): max drawdown {s['max_dd']:.2%}, worst day {s['worst_day']:+.2%}",
+                  f"  unproven: {len(bad)} intervals ({s['unproven_share']:.1%}, {sum(x[3] for x in bad) * 24:.0f} hours) not covered in time by a verified time-stamp, "
+                  f"{sum(x[2] for x in bad):+,.2f}: their losses count in the drawdown and worst day below, their gains in nothing; more than {UNPROVEN_MAX:.0%} unproven gives UNPROVEN",
                   f"  equity over all intervals, proven or not: {path[-1][1]:,.2f} from {path[0][1]:,.0f}",
                   f"  its backtest ({spec['band']['annual']:.1%} a year at {spec['band']['vol']:.1%} vol) puts {s['days']:.0f} proven days at {lo:+.2%} to {hi:+.2%} (90 %): {where}",
-                  f"  rule: {spec['rule']['text']}. Verdict now, on proven intervals: {verdict(spec['rule'], s, not fails)}"]
+                  f"  rule: {spec['rule']['text']}. Verdict now (return and Sharpe on proven intervals, drawdown and worst day with unproven losses): {verdict(spec['rule'], s, not fails)}"]
         if al is not None:
             lines.append(f"  outside audit's planning range: {al:.0%} to {ah:.0%} a year")
         lines.append(MODELLED + (f"; {at_mid} settlements had no candle and were priced at the line's mid" if at_mid else ""))

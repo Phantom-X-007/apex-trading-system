@@ -1,5 +1,6 @@
 """The estate shadow: rules from the owner's other projects, run forward on their venue, scored only on closed trades after their start."""
 import json
+import urllib.error
 
 import numpy as np
 import pandas as pd
@@ -44,7 +45,7 @@ def test_only_closed_trades_after_the_start_count_and_the_verdict_waits(tmp_path
 def test_a_rule_fault_is_recorded_and_the_summary_is_written(tmp_path, monkeypatch):
     now = pd.Timestamp("2026-11-08 12:00")
     rows = candles(now - pd.Timedelta(days=5), 5 * 288)
-    monkeypatch.setitem(es.RULES, "broken", {**es.RULES["superatr_stop_1h"], "run": lambda b: (_ for _ in ()).throw(ValueError("bad"))})
+    monkeypatch.setitem(es.RULES, "broken", {**es.RULES["superatr_stop_1h"], "run": lambda b, rate=None: (_ for _ in ()).throw(ValueError("bad"))})
     out = es.run(tmp_path / "s", now, post=lambda body: rows, bars_path=tmp_path / "b.parquet", hours_root=tmp_path / "h")
     assert "error" in out["rules"]["broken"] and "closed" in out["rules"]["superatr_stop_1h"]
     assert json.loads((tmp_path / "s" / "summary.json").read_text(encoding="utf-8"))["rules"]["broken"]["error"].startswith("ValueError")
@@ -65,14 +66,14 @@ def test_the_breadth_basket_scores_every_coin_and_names_one_that_fails(tmp_path)
         r["t"] = int(t.timestamp() * 1000)
 
     def post(body):
-        if body["req"]["coin"] == "SUI":
-            raise ConnectionError("down")
+        if body["req"]["coin"] == "SUI":                     # the venue answers with an error for this coin; no answer at all stops the reads
+            raise urllib.error.HTTPError("https://api.hyperliquid.xyz/info", 500, "Internal Server Error", {}, None)
         if body["req"]["interval"] == "1h":
             return [r for r in hourly if r["t"] >= body["req"]["startTime"]]
         return candles(now - pd.Timedelta(days=3), 3 * 288)
     out = es.run(tmp_path / "s", now, post=post, bars_path=tmp_path / "b.parquet", hours_root=tmp_path / "h")
     b = out["rules"]["superatr_breadth"]
-    assert b["coins"] == len(es.BREADTH) - 1 and b["missing"] == ["SUI: ConnectionError"] and b["verdict"] == "COLLECTING"
+    assert b["coins"] == len(es.BREADTH) - 1 and b["missing"] == ["SUI: HTTPError"] and b["verdict"] == "COLLECTING"
 
 
 

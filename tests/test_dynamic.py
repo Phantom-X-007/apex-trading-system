@@ -87,7 +87,7 @@ def test_the_tilt_is_bounded_and_moves_a_quarter_of_the_start_a_day():
 
 
 def test_the_carry_steps_once_a_week_on_turbo_against_core():
-    good, weak = rec(14, 0.004, 0.001, seed=2), rec(14, 0.0001, 0.003, seed=3)
+    good, weak = rec(28, 0.004, 0.001, seed=2), rec(28, 0.0001, 0.003, seed=3)    # 28 scored days each: the lever may step (HL_EDGE 95)
     first = decide(carry=weak, turbo=good)
     assert first["carry"]["mult"] == D.CARRY_START                           # no step on the first week
     same_week = decide(prev=first, carry=weak, turbo=good, day=DAY + pd.Timedelta(days=1))
@@ -133,7 +133,7 @@ def test_mainnet_takes_cuts_at_once_and_increases_only_on_approval(tmp_path):
 def test_extras_scale_each_sleeves_legs_by_its_share(monkeypatch):
     alloc = decide()
     monkeypatch.setattr(D, "allocate", lambda now=None, **k: alloc)
-    monkeypatch.setattr(D, "sleeve_legs", lambda now, names: ({"trend": {"BTC": 0.5}, "bayes_band": {"BTC": 1.0, "ETH": -1.0}}, ["n"]))
+    monkeypatch.setattr(D, "sleeve_legs", lambda now, names, **k: ({"trend": {"BTC": 0.5}, "bayes_band": {"BTC": 1.0, "ETH": -1.0}}, ["n"]))
     out, notes = D.dyn_extras(DAY)
     assert out == pytest.approx({"BTC": 0.5 + 0.12, "ETH": -0.12}) and notes == ["n"]
 

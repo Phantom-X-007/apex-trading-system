@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import pandas as pd
 
@@ -210,6 +210,21 @@ def funding_stop_lines(d: Path, now: pd.Timestamp, held: Optional[dict] = None, 
     return [f"  funding stopped (held out): {'; '.join(parts)}"], bad
 
 
+TRIP_CLEAR = (' Once understood, remove "tripped" from risk.json by hand (and reset its "peak"); the account\'s own record, "real", '
+              'starts afresh with it')
+
+
+def exit_due_alerts(run: dict, skip: Sequence[str] = ()) -> List[str]:
+    """Reductions (whole closes, trims, part fills) stack_exec has found not filled in full for EXIT_DUE_ALERT or more hourly passes, from
+    a runner's last_run.json. A coin named in a line of skip (the testnet's stuck whole closes, which say more) is left to that line."""
+    from .live import stack_exec
+    out = []
+    for c, n in sorted(stack_exec.exits_due_counts(run).items()):
+        if n >= stack_exec.EXIT_DUE_ALERT and not any(f" {c} " in f" {x} " for x in skip):
+            out.append(f"the reduction of {c} has not filled in full for {n} hourly passes (retried every hour, reductions only)")
+    return out
+
+
 def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
     """A stack runner's testnet copy (apex/live/stack_testnet.py), if it has ever been switched on: its state, and its real fills' cost against paper's."""
     from .desk.execution import SLIP_BP, TAKER_BP
@@ -244,6 +259,9 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
     bad += fb
     if st.get("status") in ("refused", "fallback_paper", "unsnapshotted"):
         bad.append(f"{mode} testnet copy: {st.get('reason')}")
+    sp = st.get("shadow_pass") if st.get("status") == "fallback_paper" else None
+    if isinstance(sp, dict) and sp.get("status") in ("tripped", "expired", "error"):      # stack_testnet.shadow_only_pass
+        bad.append(f"{mode} testnet copy's shadow-only pass {sp['status']}: {str(sp.get('reason') or '')[:300]}")
     if age is not None and age > WATCH_STALE_H:
         bad.append(f"{mode} testnet copy has not run for {age:.0f} h, so its limits are not being checked")
     if age is None and st:
@@ -265,17 +283,22 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
         else:
             bad.append(msg)
     from .live import stack_testnet
-    bad += [f"{mode} {a}" for a in stack_testnet.stuck_alerts(t)]       # a book skip is not a failed order, so the line above never sees it
+    stuck = stack_testnet.stuck_alerts(t)
+    bad += [f"{mode} {a}" for a in stuck]                               # a book skip is not a failed order, so the line above never sees it
+    bad += [f"{mode} testnet copy: {a}" for a in exit_due_alerts(run, skip=stuck)]
     if run.get("status") == "flatten_incomplete":                       # hl_core_exec.cycle: closes the book could not take
         bad.append(f"{mode} testnet copy's flatten left {run.get('unclosed')} position(s) open: {','.join(run.get('flatten_left') or [])}")
     if run.get("status") == "error":
         bad.append(f"{mode} testnet copy's latest cycle stopped part way: read {t / 'journal.jsonl'}")
     if risk.get("tripped"):
-        bad.append(f"{mode} testnet copy is flat after a limit: {risk['tripped']}")
+        bad.append(f"{mode} testnet copy is flat after a limit: {risk['tripped']}." + TRIP_CLEAR)
     return lines, bad
 
 
 FAST_STALE_MIN = 20              # the fast watch runs every 5 minutes and skips :05-:09, so a 10-minute gap is normal
+
+
+LOCK_HELD_MIN = 25                  # the fast watch skipped this long behind one lock holder: it may be hung (the OS lock is never taken over)
 
 
 def fast_watch_lines(exec_dir: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
@@ -294,6 +317,12 @@ def fast_watch_lines(exec_dir: Path, now: pd.Timestamp) -> Tuple[List[str], List
     bad = []
     if hb.get("loop") and age > FAST_STALE_MIN:
         bad.append(f"the fast watch has not run for {age:.0f} min, so limits are looked at only hourly. Restart: python -m apex.live.fast_watch --loop")
+    if str(hb.get("status", "")).startswith("skipped") and hb.get("skipped_since"):
+        held = _age_h(hb["skipped_since"], now)
+        tok = hb.get("lock_token_age_min")
+        if (held is not None and held * 60 > LOCK_HELD_MIN) or (isinstance(tok, (int, float)) and tok > LOCK_HELD_MIN):
+            bad.append(f"the runners' lock has been held for {max((held or 0) * 60, tok or 0):.0f} min by one pass, so the five-minute limit checks "
+                       f"are skipped: that pass may be hung. Look at state/hl_core_exec/.lock (its holder's PID) and restart the loops if it is stuck")
     errs = [f"{k}: {v.get('reason')}" for k, v in (hb.get("runners") or {}).items() if v.get("status") == "error"]
     if hb.get("status") == "error" or errs:
         bad.append(f"the fast watch's last pass failed: {hb.get('reason') or '; '.join(errs)}")
@@ -442,12 +471,27 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
                 bad.append(f"weekend_fade's real slippage is {small['real_bp']:.0f} bp against {small['assumed_bp']:.0f} assumed, weekend of {small['sunday']}")
         for name, err in (xyz.get("book_errors") or {}).items():
             bad.append(f"{name} was not scored today, so its forward record has a gap: {err}")
+        for book, parts in (xyz.get("stopped_components") or {}).items():      # HL_EDGE 95: a component that stopped adds 0 to its composite
+            msg = f"{book}: {', '.join(f'{k} last {v}' for k, v in parts.items())} stopped, so it adds nothing to the composite until it resumes"
+            # an alert once per scoring (the builder books score about once a day), shown as a plain line in the hours between
+            (bad if xyz_age is not None and xyz_age <= 1.5 else lines).append(msg if xyz_age is not None and xyz_age <= 1.5 else "  " + msg)
         if xyz.get("growth_lost"):
             bad.append(f"markets out of growth mode pay ten times the fee: {','.join(xyz['growth_lost'][:12])}. The builder market books assume the lower fee")
         if xyz.get("fade_cost_error"):
             bad.append(f"weekend_fade's cost check failed: {xyz['fade_cost_error']}")
         if xyz_age is not None and xyz_age > BOOK_STALE_H:
             bad.append(f"builder market paper scoring is stale: {xyz_age:.0f} h old, so its forward record has a gap")
+    empty = _json(Path(shadow).parent / "dynamic" / "empty_sleeves.json")
+    for k, why in (empty.get("sleeves") or {}).items():    # lane F review: a sleeve the allocator gives a share whose legs could not be built
+        bad.append(f"stack_dyn: {k} has a share but no legs at the {str(empty.get('ran'))[:16]} pass ({why}): it trades nothing")
+    macro = _json(Path(shadow).parent / "macro_shadow" / "summary.json")
+    if macro:                                              # lane F review: the macro scorer's data faults are health lines, not only summary keys
+        if macro.get("etf_failed"):
+            bad.append(f"macro shadow: ETF download failed or empty for {', '.join(macro['etf_failed'][:8])}; stored closes kept, the record waits")
+        if macro.get("etf_lag"):
+            bad.append(f"macro shadow: ETF closes lagging: {', '.join(f'{k} last {v}' for k, v in macro['etf_lag'].items())}")
+        if macro.get("stopped_markets"):
+            bad.append(f"macro shadow: perps with no price since {', '.join(f'{k} {v}' for k, v in macro['stopped_markets'].items())}, scored 0")
     est = _json(Path(shadow).parent / "estate_shadow" / "summary.json")
     if est:
         ea = _file_age(est, "ran", Path(shadow).parent / "estate_shadow" / "summary.json", now, bad)
@@ -574,7 +618,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         if run.get("status") == "error":
             bad.append(f"{mode} runner's latest cycle stopped part way: read its journal")
         if risk.get("tripped"):
-            bad.append(f"{mode} runner is flat after a limit: {risk['tripped']}. Clear risk.json by hand once understood")
+            bad.append(f"{mode} runner is flat after a limit: {risk['tripped']}." + TRIP_CLEAR)
         if (d / "HALT").exists() or (d / "FLATTEN").exists():
             bad.append(f"{mode} runner has an operator HALT or FLATTEN file in place")
         held_flags = [f for f in ("HALT", "FLATTEN") if (d / "testnet" / f).exists()]
