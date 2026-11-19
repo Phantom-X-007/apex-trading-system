@@ -932,7 +932,8 @@ a.env-chip.dk-ready.need { color: var(--warn); border-color: color-mix(in srgb, 
 .dial.warn .dial-fg { stroke: var(--warn); filter: none; } .dial.bad .dial-fg { stroke: var(--loss); filter: none; }
 .dial b { font-family: var(--num); font-size: 19px; font-weight: 600; margin-top: -26px; font-variant-numeric: tabular-nums; color: #fff; }
 .dial span { font-size: 11.5px; color: var(--muted); margin-top: 8px; }
-.dial i { font-style: normal; font-size: 10.5px; color: var(--faint); min-height: 13px; white-space: nowrap; }
+.dial i { font-style: normal; font-size: 10.5px; color: var(--faint); min-height: 13px; white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.dial { min-width: 0; overflow: hidden; }   /* a long sub-line must never push a dial into its neighbour (2026-11-19) */
 .dk-chart-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-top: 20px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.07); }
 .dk-curve { margin-top: 6px; }
 .dk-curve .empty { padding: 44px 0; }

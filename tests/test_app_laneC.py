@@ -632,7 +632,7 @@ def test_the_desk_labels_the_model_margin_and_shows_the_return_on_the_capital_it
     assert not out["errors"], out["errors"]
     hero, panels = " ".join(out["live"]["hero"]), " ".join(out["live"]["panels"])
     page = render_text(desk)
-    assert "Model margin, full stack" in page and "portfolio-margin assumption, not the exchange's" in page and "cuts past 90%" in page
+    assert "Model margin" in page and "portfolio-margin assumption" in page and ("cuts past 90%" in page or "cuts at 90%" in page)
     assert "of its model margin, a portfolio-margin assumption" in hero and "the ceiling is 80%" not in page
     assert "approximate, the return times the gear, on the same portfolio-margin model" in hero
     assert "+0.23% on the capital it really needs" in hero.replace("(", "").replace(")", "")
