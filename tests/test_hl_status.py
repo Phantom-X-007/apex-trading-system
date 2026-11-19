@@ -339,3 +339,13 @@ def test_a_small_stuck_close_is_a_line_but_a_failed_open_or_a_large_close_alerts
     assert not hl_status.stuck_closes_only(write([{**spx, "qty": 640.0}], [{"coin": "SPX", "ok": False, "error": err}]), 980.0)
     assert not hl_status.stuck_closes_only(write([spx], [{"coin": "SPX", "ok": False, "error": "Insufficient margin"}]), 980.0)
     assert not hl_status.stuck_closes_only(tmp_path / "none.jsonl", 980.0)
+
+
+def test_an_internet_outage_is_one_line_not_one_per_step(tmp_path):
+    import json
+    from apex import hl_status as hs
+    steps = {f"stack_{i}_limits": {"at": f"2026-11-19T04:{10 + i}:00+00:00", "type": "ConnectionError", "count": 1} for i in range(8)}
+    steps["ledger"] = {"at": "2026-11-19T04:21:00+00:00", "type": "RuntimeError", "count": 1}
+    (tmp_path / "health.json").write_text(json.dumps({"failed_steps": steps}))
+    _, bad = hs.step_lines(tmp_path / "health.json")
+    assert len(bad) == 2 and bad[0].startswith("no internet: 8 hourly steps") and "ledger" in bad[1]

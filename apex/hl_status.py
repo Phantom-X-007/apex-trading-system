@@ -302,8 +302,15 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
             bad.append(msg)
     from .live import stack_testnet
     stuck = stack_testnet.stuck_alerts(t)
-    bad += [f"{mode} {a}" for a in stuck]                               # a book skip is not a failed order, so the line above never sees it
-    bad += [f"{mode} testnet copy: {a}" for a in exit_due_alerts(run, skip=stuck)]
+    dues = exit_due_alerts(run, skip=stuck)
+    if len(stuck) + len(dues) >= 3:                                     # thin testnet books: one line naming them, not one each (owner, 2026-11-19)
+        coins = sorted({m.group(1) for a in stuck + dues for m in re.finditer(r"(?:whole close of|reduction of) (\S+)", a)})
+        bad.append(f"{mode} testnet copy: {len(stuck) + len(dues)} exits the thin testnet books have not filled ({', '.join(coins)}); "
+                   f"retried every hour, reductions only, whole closes escalating up to 5%")
+        lines += ["  " + a for a in stuck] + [f"  testnet copy: {a}" for a in dues]
+    else:
+        bad += [f"{mode} {a}" for a in stuck]                           # a book skip is not a failed order, so the line above never sees it
+        bad += [f"{mode} testnet copy: {a}" for a in dues]
     if run.get("status") == "flatten_incomplete":                       # hl_core_exec.cycle: closes the book could not take
         bad.append(f"{mode} testnet copy's flatten left {run.get('unclosed')} position(s) open: {','.join(run.get('flatten_left') or [])}")
     if run.get("status") == "error":
@@ -359,6 +366,10 @@ def _tick_log_hint(health: Path) -> str:
     return "read logs/fund_tick.log"
 
 
+NET_ERRORS = {"ConnectionError", "URLError", "NameResolutionError", "Timeout", "ReadTimeout", "ConnectTimeout", "gaierror", "NetworkError",
+              "RequestTimeout", "ExchangeNotAvailable"}
+
+
 def step_lines(health: Path) -> Tuple[List[str], List[str]]:
     """Steps of the hourly tick that raised (scripts/fund_tick.py isolated() records them in its health file) and have not succeeded since.
     Until 2026-11-18 a failed step was a traceback in logs/fund_tick.log and nothing else."""
@@ -367,7 +378,15 @@ def step_lines(health: Path) -> Tuple[List[str], List[str]]:
         return [], []
     hint = _tick_log_hint(Path(health))
     bad = []
-    for name, f in sorted(failed.items()):
+    net = {n: f for n, f in failed.items() if isinstance(f, dict) and str(f.get("type")) in NET_ERRORS}
+    if len(net) >= 3:                                                # an internet outage: one line, not one per step (owner, 2026-11-19)
+        last = max(str(f.get("at") or "")[:16] for f in net.values())
+        bad.append(f"no internet: {len(net)} hourly steps could not reach the exchange (last at {last} UTC). They run again next hour; "
+                   f"check the PC's Wi-Fi if this stays")
+        failed_rest = {n: f for n, f in failed.items() if n not in net}
+    else:
+        failed_rest = failed
+    for name, f in sorted(failed_rest.items()):
         f = f if isinstance(f, dict) else {}
         n = int(f.get("count") or 1)
         bad.append(f"hourly step {name} failed at {str(f.get('at') or 'an unknown time')[:16]} UTC ({f.get('type') or 'unknown error'})"
