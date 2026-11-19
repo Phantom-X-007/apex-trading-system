@@ -83,3 +83,18 @@ def test_per_market_tuning_helps_only_where_markets_really_differ():
     noise = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.01, (len(idx), 24)), axis=0)), index=idx, columns=cols)
     s0 = PM.summarise(PM.walk(noise, pd.Series(0.5, index=cols), 252))
     assert not s0["passes"]
+
+
+def test_routing_puts_a_carry_leg_where_its_funding_is_better(tmp_path, monkeypatch):
+    rng = np.random.default_rng(3)
+    idx = pd.date_range("2022-01-01", periods=900, freq="D")
+    coins = [f"C{i}USDT" for i in range(30)]
+    P = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.03, (900, 30)), axis=0)), index=idx, columns=coins)
+    Fa = pd.DataFrame(rng.normal(0.0002, 0.0004, (900, 30)), index=idx, columns=coins)
+    monkeypatch.setattr(X, "UNIVERSE", tmp_path / "binance")
+    monkeypatch.setattr(X, "VENUES", tmp_path)
+    monkeypatch.setattr(X, "HL_CARRY", tmp_path / "nohl")
+    _venue(tmp_path, "binance", P, Fa)
+    _venue(tmp_path, "bybit", P, Fa + 0.0003 * np.sign(Fa.mean()).to_numpy())    # Bybit pays more to shorts of positive-funding coins
+    g = X.routing_gain()
+    assert g["funding_gain_a_year_of_gross"] > 0 and g["share_of_legs_moved"] > 0

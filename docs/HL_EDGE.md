@@ -3282,6 +3282,9 @@ survivorship that Binance's archive does not, so venues are compared on the coin
 - Gates for `funding_gap` and `cfd_trend`: Sharpe above 0.75, positive a day late and at double cost, above 20 random-sign controls' mean
   plus 2 sd, deflated Sharpe above 0.90 at the firm's count. Crypto development 2022-06 to 2024-12, holdout 2025-01 to 2026-10.
 - Also reported: the correlation of the new streams with Binance's three sleeves.
+- Also measured, no trial: `routing_gain`, the running carry's legs each held on the venue (Binance, Bybit, Hyperliquid) whose last
+  week's funding was best for its side, against Binance alone, before the cost of moving a leg. A cost saving to the running sleeve if it
+  holds after costs; acting on it is a change to how the stack trades and comes back to the owner.
 
 **Cluster 271: `per_market`** (`apex/per_market.py`). Does choosing trend's lookbacks per market help out of sample? Each year, per market
 the best of three lookback sets over its previous two years, against the best single set pooled over all markets and against the running

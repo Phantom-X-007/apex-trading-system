@@ -223,8 +223,47 @@ def judge(name: str, dates, seeds: int = CONTROL_SEEDS) -> dict:
             "passes": ok}
 
 
+def routing_gain(dates=CRYPTO_DEV) -> dict:
+    """A measurement for the running carry (no trial): the carry sleeve's legs held where their funding is best. Each Monday, for each leg
+    of cluster 57's xs_carry on Binance, the venue (Binance, Bybit, Hyperliquid) whose last-7-day funding was best for that leg's side
+    (highest for a short, lowest for a long) holds it the next week. Read: the funding the book would have earned that way less what it
+    earned on Binance alone, a year, as a fraction of gross, before the cost of moving a leg between venues (one round trip a move)."""
+    P, Q, F = panel("binance")
+    W = broad_sleeves(P, Q, F)["xs_carry"]
+    venues = {v: panel(v)[2] for v in ("bybit", "hl") if _have(v)}
+    if not venues:
+        return {"error": "no other venue's funding on this PC"}
+    Fs = {"binance": F, **{v: f.reindex(index=F.index, columns=F.columns) for v, f in venues.items()}}
+    last7 = {v: f.rolling(7, min_periods=5).sum() for v, f in Fs.items()}
+    held = W.shift(1).fillna(0.0)
+    side_set = np.sign(W)                                           # the side chosen at a Monday's close, held from the next day
+    side = np.sign(held)
+    mon = pd.Series(F.index.dayofweek == 0, index=F.index)
+    pick = pd.DataFrame("binance", index=F.index, columns=F.columns)
+    top = -side_set * last7["binance"]
+    for v in venues:
+        better = (-side_set * last7[v]) > top
+        pick = pick.mask(better, v)
+        top = top.where(~better, -side_set * last7[v])
+    pick = pick.where(mon, np.nan).ffill().fillna("binance").shift(1).fillna("binance")
+    routed = sum((held.abs() * -side * Fs[v].fillna(0.0)).where(pick == v, 0.0) for v in Fs)
+    base = held.abs() * -side * F.fillna(0.0)
+    gross = held.abs().sum(axis=1).replace(0, np.nan)
+    a, b = dates
+    gain = ((routed - base).sum(axis=1) / gross)[a:b]
+    moves = (pick != pick.shift(1)).where(held.abs() > 0, False).sum(axis=1)[a:b]
+    return {"funding_gain_a_year_of_gross": float(gain.mean() * 365), "days": int(gain.notna().sum()),
+            "share_of_legs_moved": float((pick[a:b] != "binance").where(held[a:b].abs() > 0).stack().mean()),
+            "venue_moves_a_week": float(moves.sum() / max(len(moves) / 7, 1)),
+            "note": "before the cost of moving legs; a move costs about one round trip of the leg"}
+
+
 def run(open_holdout: Optional[str] = None) -> dict:
     out = {"replication": replication()}
+    try:
+        out["routing"] = routing_gain()
+    except Exception as e:
+        out["routing"] = {"error": f"{type(e).__name__}: {e}"}
     out["funding_gap"] = judge("funding_gap", CRYPTO_DEV)
     out["cfd_trend"] = judge("cfd_trend", CFD_DEV)
     try:
