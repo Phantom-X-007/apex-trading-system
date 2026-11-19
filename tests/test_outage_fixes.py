@@ -289,8 +289,13 @@ def test_a_failed_hourly_step_is_reported_until_it_next_succeeds(sys_dir, monkey
     assert set(json.loads(health.read_text())["failed_steps"]) == {"stack_combo", "fwd_desk"}
     bad = hl_status.check(**kw, commit_gb=30.0)[1]
     at = h["failed_steps"]["stack_combo"]["at"][:16]
-    assert any(b.startswith(f"hourly step stack_combo failed at {at} UTC (ConnectionError), 2 hours in a row") for b in bad)
+    # 2026-11-19: a step the internet failed is part of the one internet line, a problem while the PC is offline or from the third
+    # failing pass in a row (hl_status.fold_internet); a step that failed for another reason keeps its own line
+    assert h["failed_steps"]["stack_combo"]["net"] is True and "net" not in h["failed_steps"]["fwd_desk"]
     assert any(b.startswith("hourly step fwd_desk failed at") and "(TimedOut)" in b for b in bad)
+    assert not any("hourly step stack_combo" in b for b in bad)
+    ft.isolated("stack_combo", broken)                            # a third pass in a row
+    assert any(b.startswith("no internet: ") and "3 hourly passes in a row" in b for b in hl_status.check(**kw, commit_gb=30.0)[1])
     ft.isolated("stack_combo", good)
     bad = hl_status.check(**kw, commit_gb=30.0)[1]
     assert not any("stack_combo" in b for b in bad) and any("fwd_desk" in b for b in bad)

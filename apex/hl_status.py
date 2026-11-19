@@ -378,6 +378,7 @@ NET_ERRORS = {"ConnectionError", "URLError", "NameResolutionError", "Timeout", "
 
 NET_RX = re.compile(r"URLError|NameResolutionError|ConnectionError|getaddrinfo|Max retries exceeded|ConnectTimeout|ReadTimeout|"
                     r"RemoteDisconnected|Failed to resolve|^no internet:", re.I)
+NET_KEEP = re.compile(r"has not completed an ok pass for")   # the testnet copy alive but failing for hours: its own 3-hour alert stands
 NET_ALERT_PASSES = 3               # a step that still cannot reach the exchange after this many hourly passes in a row is worth a look
 
 
@@ -386,10 +387,11 @@ def fold_internet(bad: List[str], health: Path, tape_min: Optional[float]) -> Tu
     line is a problem only while the drop lasts. The market recorder streams from the exchange all the time, so a recent write means the
     PC is back online and what missed a pass catches up at the next one (owner, 2026-11-19: "this should always be clean").
     Returns (status lines, problems)."""
-    net = [b for b in bad if NET_RX.search(b)]
+    folds = lambda b: NET_RX.search(b) and not NET_KEEP.search(b)      # a line that already says it has lasted hours keeps its alert
+    net = [b for b in bad if folds(b)]
     if not net:
         return [], bad
-    rest = [b for b in bad if not NET_RX.search(b)]
+    rest = [b for b in bad if not folds(b)]
     failed = _json(Path(health)).get("failed_steps")
     failed = failed if isinstance(failed, dict) else {}
     runs = max([int(f.get("count") or 1) for f in failed.values()

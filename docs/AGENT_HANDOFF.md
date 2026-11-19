@@ -716,3 +716,28 @@ Built in the cloud while the PC was offline; installed from one patch when it ca
 - PC suite 2,494 passed (12:43 run). keepalive restarted stack_testnet and fast_watch at 12:52 on the new code. The app process itself still runs the morning's code for apex/hl_status.py until the owner next restarts it.
 - Deck "APEX - The Stacked Strategy Engine" (claude.ai artifact) uses the real backtest with the pilot's stops applied (43.8 %/yr at 2.5x, worst drawdown 9.9 %) and labels the 150-strategy page as a model with its inputs.
 - Owner items open: new owner token; Tokyo server (image not built: Docker Hub refuses the cloud); twin arb waits for mainnet; whether a self-disarm keeps exchange stops.
+
+## 2026-11-19 Claude: status noise, stack_max back with the carry lever, testnet drawdown from the reset, the stack's parts on the Desk
+
+Owner's asks today: "so many errors and notifications", "errors with the visual performance data", "check what was running when we
+made the good profit", "twin executor should also be on paper", "this should always be clean", "the drawdown should calculate from the
+reset, not before", and a card per strategy after an agent-swarm video (ASTRA / Vortex Terminal: a UI demo on simulated data, labelled
+SIMULATION, profit rising while its own BTC fell; nothing to copy into the stack).
+- Testnet follows stack_max again (owner's pick), with stack_combo's carry lever kept (HL_EDGE 96 amendment). twin_exec runs on paper
+  (state/twin_exec/RUN). The twin was not added to stack_max (advised against; no registered test).
+- Status: an internet drop folds into one line (hl_status.fold_internet): a status line while the market recorder writes, a problem
+  only while the PC is offline or the same steps fail 3 hourly passes in a row. The testnet copy's own "no ok pass for N h" alert is
+  never folded. The ticks store "net": true beside a failed step the internet caused (apex/netcause.py; never the text). Thin-book
+  testnet exits are a status line until one waits 24 passes.
+- Testnet page: drawdown from the peak since the owner's reset; the runner's own 25% stop keeps its all-time peak (stricter), shown
+  beside it. Stop unchanged.
+- Desk, Live tab: the "Strategy engine" chips (they read "0 of 8 trading" and "bench" for every part of stack_max, which has no daily
+  shares) became one card per part: family, plain role, its own paper return and curve, test result, verdict date. The board says the
+  per-part split of the account's P&L is not measured. macro_perp_book's own record (macro_shadow) reaches the strategies list.
+- ccxt: the PC's 4.5.45 is the tested one. 4.5.93 signs an approveBuilderFee (0%) before the first order and attaches its builder to
+  every order (test_exch_stops fails on it). version_guard refuses untested ccxt for mainnet; do not upgrade without the mainnet tests.
+- The PC dropped off the network repeatedly (about 07:05 to 07:25 UTC, from about 07:50, and at 08:45). tests_all on f127272 had 3
+  failures, all in test_outage_fixes (LF line endings an edit gave fund_tick.py and hl_tick.py; the testnet copy's hours-long alert
+  folded); fixed in the next commit.
+
+Next: watch that the Overview stays clean through the next internet drop, and that the Desk cards fill as the parts' records grow.
