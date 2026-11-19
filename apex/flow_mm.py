@@ -282,7 +282,8 @@ def run(root: Path = ROOT, coins: Sequence[str] = COINS, days: Optional[Sequence
     rng = np.random.default_rng(SEED)
     hist: Dict[str, List[pd.DataFrame]] = {c: [] for c in coins}
     rows = []
-    for day in days:
+    for n_day, day in enumerate(days, 1):
+        print(f"{day}: day {n_day} of {len(days)}", flush=True)       # progress for a run of an hour or more
         tape = load_day(root, day, coins)
         for c in coins:
             pick = lambda d: d[d["coin"] == c] if len(d) else d
