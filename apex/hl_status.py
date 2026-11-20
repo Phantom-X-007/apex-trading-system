@@ -5,6 +5,7 @@ Says what is healthy and what is not, from what is on disk. Reads only. The exit
 from __future__ import annotations
 
 import json
+from . import runner_names as _runner_names  # one runner list (apex/runner_names.py)
 import math
 import os
 import re
@@ -830,7 +831,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         bad.append(f"xs_ml_net's paper score failed, so its forward record has a gap: {s['ml_error']}")
     if s.get("pm_error"):
         bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
-    for mode in ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_max_1k", "stack_lab", "stack_all", "stack_best", "stack_dyn", "stack_combo", "stack_core", "testnet"):
+    for mode in ("paper",) + _runner_names.STACK_RUNNERS + ("testnet",):
         d = Path(exec_dir) / mode
         run = _json(d / "last_run.json")
         if not run:

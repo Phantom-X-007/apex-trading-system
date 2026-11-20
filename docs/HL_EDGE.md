@@ -3595,3 +3595,15 @@ The owner, 2026-11-20, shown the forward scoreboard of every book at mainnet pri
 **What this is not.** Eleven to fifteen forward days, and the mix was picked after seeing them: the record flatters it. It is an operations choice among books that each have a registered record, scored forward as `stack_core` from 2026-11-20. Every other runner keeps running. Review at 4 and 12 weeks against `stack`, `stack_max` and `core_turbo_30` on the same days, as section 108; a drawdown past 10 % flattens the mainnet book by its own stop whatever the review says.
 
 **Amendment, 2026-11-20 06:00 UTC (owner: "yes 5x on test net max it out").** `stack_core` on paper and on the testnet runs the carry at 5x (`CORE_CARRY_MULT`), throttled by the same drawdown rule, and without the HYPE hedge (+0.18 % over 5-19 Nov as `hype_carry`). With the hedge in, the margin fit sizes the book against the HYPE it holds and had already cut the 3x lever to 2.5x; without it the book rests on the account's cash, as the mainnet pilot's does, and stack_max's limits (6x gross, 125 % a coin, flat at 25 % drawdown or an 8 % day) and the exchange stops bound it. No forward record exists at 5x: the registered levels are 2x and 3x (cluster 54). The mainnet pilot is unchanged: carry 3x (`mainnet.MAINNET_CORE_CARRY_MULT`), 2x gross cap, 10 % / 3 % stops.
+
+## 110. `whale_exit`: when the best wallets leave a coin, cut what moves with it (cluster 281, registered 2026-11-20 before any of it was computed)
+
+The owner, 2026-11-20: "a whale account closes, maybe we should close other trades that correlate with it". wallet_book (section 43) records the ranked cohort's positions hourly from 2026-11-11, and its 24-hour change (`ranked_chg`) is already scored per coin by fwd_desk. This asks a different question: does a sudden exit by the cohort warn about the coins that move with that coin, and does acting on it pay inside a stack?
+
+**Event.** At the close of hour h, for a crypto perp c with at least 5 ranked wallets holding it at h-1: `ranked_pos(h-1) > 0` and `ranked_pos(h) <= 0.5 x ranked_pos(h-1)` (the cohort cut half or more of its long in one hour); the mirror for shorts covering half or more. One event per coin per 24 hours.
+
+**Cluster.** The coins whose hourly returns over the 30 days before h correlate with c's at 0.8 or more, c included, computed on bars closed by h.
+
+**Measures (forward only; no backtest exists for these snapshots).** (a) The sign-adjusted return of c and of each cluster coin from h+1 to h+24 against the same coin's return over 24 hours starting at hours drawn at random from the same weeks (the control). (b) An overlay on `stack_core`'s paper book: its legs in the cluster on the cohort's side are halved at h+1 for 24 hours, paying 4.5 bp a side on the notional cut and restored; scored as the change in the book's net return.
+
+**Verdict at 12 weeks from 2026-11-20.** CANDIDATE if (b) adds to stack_core's net return with t of 2 or more over the events and (a) beats its control; otherwise FAILED. CANDIDATE changes nothing by itself: an overlay in any traded book is the owner's decision. Trial count goes to 278.
