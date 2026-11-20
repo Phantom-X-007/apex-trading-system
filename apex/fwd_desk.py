@@ -29,7 +29,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from . import declared_flow, fresh_flow, desk_books, gate_recorder, kronos_fwd, tape_learner, tape_lab as tl, tape_micro, tape_timing, twap_lifecycle, vault_book, wallet_book
+from . import declared_flow, fresh_flow, desk_books, gate_recorder, kronos_fwd, llm_desk, tape_learner, tape_lab as tl, tape_micro, tape_timing, twap_lifecycle, vault_book, wallet_book
 
 STATE = Path("state/fwd_desk")
 KRONOS_LOCK = "running.json"
@@ -92,6 +92,7 @@ def plan(index: pd.DatetimeIndex, p: Optional[Dict[str, pd.DataFrame]] = None) -
     if p is not None and index.max() >= vault_book.DEFINED_FROM:
         for name, f in vault_book.signals(p).items():                                                    # section 60
             out.append(("vault", name, f, ("crypto",), tl.HORIZONS, True))
+    out += llm_desk.plan_items(index)                                  # HL_EDGE 121: the LLM's daily calls and their random control; [] until one is recorded
     for name, f in tape_learner.signals(index).items():
         h = int(name.split("_")[1])
         out.append(("learner", name, f, tl.UNIVERSES, (h,), h == 1))
@@ -166,7 +167,7 @@ def tick(state: Path = STATE) -> dict:
 
 
 def status_lines(state: Path = STATE) -> List[str]:
-    lines = [x for x in (wallet_book.status_line(), vault_book.status_line(), fresh_flow.status_line(), declared_flow.status_line(), twap_lifecycle.status_line(), gate_recorder.status_line(), kronos_fwd.status_line(), tape_timing.status_line(), desk_books.status_line()) if x]
+    lines = [x for x in (wallet_book.status_line(), vault_book.status_line(), fresh_flow.status_line(), declared_flow.status_line(), twap_lifecycle.status_line(), gate_recorder.status_line(), kronos_fwd.status_line(), tape_timing.status_line(), desk_books.status_line(), llm_desk.status_line()) if x]
     p = Path(state) / "summary.json"
     if p.exists():
         s = json.loads(p.read_text(encoding="utf-8"))

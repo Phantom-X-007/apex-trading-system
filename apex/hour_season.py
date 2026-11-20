@@ -30,7 +30,8 @@ REGISTERED 2026-11-08, before any result was computed:
   trade     during a long (short) hour the book holds +1 (-1) of capital from that bar's open to the next bar's open, flat otherwise.
             Consecutive held hours of the same side are not re-traded. Cost 4.5 bp a side on every unit of turnover. A position held over a
             bar that ends at a settlement (00, 08, 16 UTC) pays (long) or receives (short) that settlement's rate; a missing rate is charged 0
-            and the share of held settlements with a known rate is reported.
+            and the share of held settlements with a known rate is reported. (Autopsy 2026-11-20, same rule fixed: a coin on 4-hour or 1-hour
+            funding also pays the settlements its record shows at the other hours; see settles_at.)
   score     daily sums of hourly P&L over every calendar day of the period, Sharpe = mean / std x sqrt(365).
   control   200 random hour sets per book, the same number of long and short hours, drawn without replacement from the 24 hours
             (seed 241), run through the same trade rule on the same period.
@@ -38,6 +39,7 @@ REGISTERED 2026-11-08, before any result was computed:
   trials    3 (basket, BTC, ETH). Nothing is re-picked after a result.
 
 python -m apex.hour_season    -> reports/hour_season_241.json and .md
+python -m apex.hour_season --dev-only    -> reports/hour_season_241_autopsy_dev.json and .md (build and test only; 2026 not re-read)
 """
 from __future__ import annotations
 
@@ -122,10 +124,22 @@ def learn(data: Dict[str, pd.DataFrame], book: str) -> dict:
 
 # ---------------------------------------------------------------- trading
 
-def bar_funding(coin: str, idx: pd.DatetimeIndex, rate: Optional[pd.Series]) -> pd.Series:
-    """Funding rate charged to whoever holds bar i, i.e. the settlement at bar i's end (open + 1h) if that is 00/08/16 UTC. NaN when unknown."""
+def settles_at(idx: pd.DatetimeIndex, rate: Optional[pd.Series]) -> np.ndarray:
+    """Whether bar i ends at a settlement: the 8-hour grid (00/08/16 UTC), where a missing rate is unknown, or any hour the coin's own record
+    shows a settlement. Autopsy 2026-11-20: Binance runs many perps on 4-hour or 1-hour funding (apex/venue_profiles.py), and before this
+    a long held over a bar ending at 04, 12 or 20 UTC on such a coin paid nothing, so the record mis-stated funding on every 4h/1h coin."""
     end = idx + HOUR
-    is_settle = np.isin(end.hour, SETTLE_HOURS)
+    grid = np.isin(end.hour, SETTLE_HOURS)
+    if rate is None or not len(rate):
+        return grid
+    return grid | end.isin(rate.index)
+
+
+def bar_funding(coin: str, idx: pd.DatetimeIndex, rate: Optional[pd.Series]) -> pd.Series:
+    """Funding rate charged to whoever holds bar i: the settlement at bar i's end (open + 1h), on whatever interval the coin settles
+    (settles_at). NaN when a settlement on the 8-hour grid has no rate."""
+    end = idx + HOUR
+    is_settle = settles_at(idx, rate)
     if rate is None or not len(rate):
         vals = np.full(len(idx), np.nan)
     else:
@@ -149,6 +163,7 @@ class Prepared:
         self.R = R.to_numpy(dtype=float)                                            # bars x coins, NaN where absent
         F = pd.concat({c: bar_funding(c, R.index, rates.get(c)) for c in R.columns}, axis=1)
         self.F = F.to_numpy(dtype=float)
+        self.S = np.column_stack([settles_at(R.index, rates.get(c)) for c in R.columns]) if len(R.columns) else np.zeros((len(R), 0), bool)
         self.hours = R.index.hour.to_numpy()
         self.present = ~np.isnan(self.R)
         self.days = R.index.floor("D")
@@ -166,7 +181,7 @@ class Prepared:
         n = self.present.sum(axis=1)
         bar = np.where(n > 0, pnl.sum(axis=1) / np.maximum(n, 1), 0.0)               # 1/N of the coins present at this bar
         daily = pd.Series(bar, index=self.idx).groupby(self.days).sum().reindex(self.all_days, fill_value=0.0)
-        settle_held = (held != 0) & np.isin((self.hours + 1) % 24, SETTLE_HOURS)[:, None]
+        settle_held = (held != 0) & self.S
         known = settle_held & ~np.isnan(self.F)
         info = {"turnover_per_day": float(turn.sum() / max(len(self.coins), 1) / max(len(self.all_days), 1)),
                 "funding_covered": float(known.sum() / settle_held.sum()) if settle_held.sum() else None,
@@ -203,10 +218,12 @@ def rates_for(coins: Iterable[str]) -> Dict[str, pd.Series]:
     return {c: funding(c) for c in coins}
 
 
-def run(draws: int = CONTROL_DRAWS) -> dict:
+def run(draws: int = CONTROL_DRAWS, dev_only: bool = False) -> dict:
+    """dev_only (autopsy 2026-11-20): learn on build and score test (2020-23) only. 2026 was read with the original result and is not
+    scored again, so a rerun after the funding fix reopens only the development verdict."""
     build = sl.load(BUILD)
     test, _ = sl.load_scored(TEST)
-    y26, y26_start = sl.load_scored(Y2026)
+    y26, y26_start = ({}, None) if dev_only else sl.load_scored(Y2026)
     rates = rates_for(set(build) | set(test) | set(y26))
     out: dict = {"cluster": CLUSTER, "registered": "2026-11-08, apex/hour_season.py docstring", "side_bp": SIDE_BP, "t_min": T_MIN,
                  "max_pick": MAX_PICK, "control_draws": draws, "trials": len(BOOKS), "books": {}}
@@ -215,7 +232,7 @@ def run(draws: int = CONTROL_DRAWS) -> dict:
         st = L["stats"]
         rec: dict = {"longs": L["longs"], "shorts": L["shorts"],
                      "build_hours": {int(h): {"mean_bp": round(float(st.loc[h, "mean"]) * 1e4, 2), "t": round(float(st.loc[h, "t"]), 2)} for h in range(24)}}
-        for name, dd, start in (("test", test, None), ("y2026", y26, y26_start)):
+        for name, dd, start in (("test", test, None), ("y2026", y26, y26_start))[:1 if dev_only else 2]:
             if book != "basket" and book not in dd:
                 rec[name] = {"missing": True}
                 continue
@@ -234,7 +251,7 @@ def run(draws: int = CONTROL_DRAWS) -> dict:
         db, ib = pb.run(sched)
         rec["build"] = {**stats(db), **ib}
         ok = True
-        for name, dd, start, bar in (("test", test, None, BAR_TEST), ("y2026", y26, y26_start, BAR_2026)):
+        for name, dd, start, bar in (("test", test, None, BAR_TEST), ("y2026", y26, y26_start, BAR_2026))[:1 if dev_only else 2]:
             if book != "basket" and book not in dd:
                 ok = False
                 continue
@@ -246,15 +263,16 @@ def run(draws: int = CONTROL_DRAWS) -> dict:
             rec[name] = {**stats(d), **info, "coins": len(p.coins), "control_p95": round(p95, 3), "control_median": round(float(np.median(c)), 3),
                          "control_rank": round(float((c < s).mean()), 3), "bar": bar, "clears_bar": s >= bar, "beats_control": s > p95}
             ok = ok and s >= bar and s > p95
-        rec["verdict"] = "PASS" if ok else "FAIL"
+        rec["verdict"] = ("PASSES DEVELOPMENT (2026 not re-read)" if ok else "FAIL") if dev_only else ("PASS" if ok else "FAIL")
         out["books"][book] = rec
-    out["passes"] = [b for b, r in out["books"].items() if r["verdict"] == "PASS"]
+    out["passes"] = [b for b, r in out["books"].items() if r["verdict"].startswith("PASS")]
+    out["dev_only"] = dev_only
     return out
 
 
 def write_md(out: dict, path: Path) -> None:
     L = [f"# Cluster {out['cluster']}: hour-of-day seasonality in crypto perps", "",
-         f"Registered in apex/hour_season.py before results. {out['side_bp']} bp a side, funding at 00/08/16 settlements, "
+         f"Registered in apex/hour_season.py before results. {out['side_bp']} bp a side, funding at each coin's own settlements (00/08/16 and, on 4h/1h coins, the rest), "
          f"{out['control_draws']} random hour sets per book. Trials used: {out['trials']}.", "",
          "| Book | Long hours | Short hours | Build Sharpe | Test Sharpe (ctl p95) | 2026 Sharpe (ctl p95) | Verdict |", "|---|---|---|---|---|---|---|"]
     for b, r in out["books"].items():
@@ -281,10 +299,12 @@ def write_md(out: dict, path: Path) -> None:
     path.write_text("\n".join(L) + "\n", encoding="utf-8")
 
 
-def main() -> None:
-    out = run()
+def main(argv=None) -> None:
+    import sys
+    dev_only = "--dev-only" in (sys.argv[1:] if argv is None else argv)
+    out = run(dev_only=dev_only)
     Path("reports").mkdir(exist_ok=True)
-    jp = Path(f"reports/hour_season_{CLUSTER}.json")
+    jp = Path(f"reports/hour_season_{CLUSTER}{'_autopsy_dev' if dev_only else ''}.json")
     jp.write_text(json.dumps(out, indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o)), encoding="utf-8")
     write_md(out, jp.with_suffix(".md"))
     print(jp.with_suffix(".md").read_text(encoding="utf-8"))

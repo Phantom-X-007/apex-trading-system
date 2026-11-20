@@ -688,3 +688,92 @@ def test_a_second_writer_waits_for_the_first_and_the_bare_command_does_not_write
     r = subprocess.run([sys.executable, "-m", "apex.fund.ledger"], capture_output=True, text=True,
                        cwd=Path(__file__).resolve().parents[1])
     assert r.returncode == 2 and "usage" in r.stderr
+
+
+# ------------------------------------------------------------------------------------------------ task 34: a registry line adds bayes_band
+def band_spec(shadow: Path, **over) -> dict:
+    spec = {**L.BAYES_BAND_BOOK, "targets": str(shadow / "band_targets.json"), "registered": "2026-11-09",
+            "band": {"annual": 0.30, "vol": 0.25, "source": "test"}, "audit_range": [0.05, 0.4]}
+    spec.update(over)
+    return spec
+
+
+def band_targets(shadow: Path, legs: dict):
+    L.write_band_targets(shadow / "band_targets.json", pd.Timestamp("2026-11-08 12:00"), legs=legs)
+
+
+def test_task34_an_old_chain_still_verifies_and_has_no_registry_line(world):
+    folder = three_hours(world)
+    r = lv.replay(folder)
+    assert [e["kind"] for e in r["entries"]] == ["genesis", "hour", "hour", "hour"]
+    assert r["problems"] == [] and lv.main([str(folder)]) == 0
+    assert sorted(r["paths"]) == ["full_stack_b", "hl_core"] and r["paths"]["hl_core"].seqs == [0, 1, 2, 3]
+    assert lv.hours_only(r["entries"]) == r["entries"]
+
+
+def test_task34_a_chain_with_a_registry_line_verifies_and_the_old_books_are_untouched(world, monkeypatch, capsys):
+    folder, shadow, venue, outside = world
+    codes = iter([{"f": "a"}] * 2 + [{"f": "b"}] * 50)
+    monkeypatch.setattr(L, "code_hash", lambda root=Path("."): next(codes))
+    assert tick(world, T0)["status"] == "registered"
+    assert tick(world, T0 + pd.Timedelta(hours=1))["status"] == "written"
+    outside.clock = T0 + pd.Timedelta(hours=1, minutes=40)
+    band_targets(shadow, {"BTC": 0.3, "ETH": -0.2})
+    got = L.registry_change(folder, {"bayes_band": band_spec(shadow)}, "task 34: bayes_band joins", now=T0 + pd.Timedelta(hours=1, minutes=35), send=outside)
+    assert got["status"] == "registered" and got["seq"] == 2 and got["anchors"]["digicert"] == "ok"
+    assert tick(world, T0 + pd.Timedelta(hours=2))["status"] == "written"
+    band_targets(shadow, {"BTC": 0.3, "ETH": -0.2, "SOL": 0.0})
+    assert tick(world, T0 + pd.Timedelta(hours=3))["status"] == "written"
+    r = lv.replay(folder)
+    a = lv.anchors(folder, r["hashes"])
+    assert r["problems"] == [] and a["problems"] == []
+    assert [e["kind"] for e in r["entries"]] == ["genesis", "hour", "registry", "hour", "hour"]
+    assert set(r["registry"]["books"]) == {"hl_core", "full_stack_b", "bayes_band"}
+    band = r["paths"]["bayes_band"]
+    assert band[0][0] == r["entries"][2]["t"] and band[0][1] == 10_000.0 and band.seqs == [2, 3, 4]
+    assert r["entries"][3]["books"]["bayes_band"]["fills"] and r["entries"][3]["books"]["bayes_band"]["hours"] == pytest.approx(0.4167, abs=1e-3)   # from the registry line, not the hour before
+    assert band[1][2]["units"]["BTC"] > 0 > band[1][2]["units"]["ETH"]     # it took its legs on the first hour line after the registry line
+    iv = lv.proven(band, a["covered"])
+    assert len(iv) == 2 and all(x[4] for x in iv)                      # each interval is proven by its own lines' stamps
+    assert len(r["paths"]["hl_core"]) == 4 and lv.proven(r["paths"]["hl_core"], a["covered"])[-1][4]
+    assert lv.check_funding(r["entries"], post=venue) == [] and lv.check_prices(r["entries"], r["registry"], post=venue) == []
+    assert lv.main([str(folder)]) == 0
+    out = capsys.readouterr().out
+    assert "changed at lines 2" in out and "bayes_band  registered 2026-11-09" in out and "PASS" in out
+    assert not [p for p in L.health(folder, T0 + pd.Timedelta(hours=3))]
+
+
+def test_task34_a_registry_line_cannot_change_a_registered_book_or_skip_its_band(world):
+    folder, shadow, venue, outside = world
+    tick(world, T0)
+    tick(world, T0 + pd.Timedelta(hours=1))
+    before = (folder / "ledger.jsonl").read_bytes()
+    now = T0 + pd.Timedelta(hours=1, minutes=40)
+    assert L.registry_change(folder, {"hl_core": band_spec(shadow)}, "x", now=now, send=outside)["status"] == "refused"
+    assert L.registry_change(folder, {"bayes_band": band_spec(shadow, band={"annual": None, "vol": None})}, "x", now=now, send=outside)["status"] == "refused"
+    assert L.registry_change(folder, {"bayes_band": L.BAYES_BAND_BOOK}, "x", now=now, send=outside)["status"] == "refused"     # the shipped spec is unfilled on purpose
+    assert L.registry_change(folder, {"bayes_band": band_spec(shadow)}, "x", now=T0, send=outside)["status"] == "refused"       # not after the newest line
+    assert (folder / "ledger.jsonl").read_bytes() == before
+
+
+def test_task34_a_forged_registry_line_fails_the_verifier(world):
+    folder = three_hours(world)
+    raw = (folder / "ledger.jsonl").read_bytes().split(b"\n")[:-1]
+    entries = [json.loads(x) for x in raw]
+    fee = json.loads(json.dumps(entries[0]["registry"]["books"]["hl_core"]))
+    forged = {"seq": 4, "t": "2026-11-08T14:06:30Z", "prev": lv.line_hash(raw[-1]), "kind": "registry", "reason": "x", "code": {"f": "a"},
+              "change": {"add_books": {"hl_core": fee}}}                       # re-registers an old book: the way to change its band
+    (folder / "ledger.jsonl").write_bytes(b"\n".join(raw + [lv.dumps(forged)]) + b"\n")
+    assert any("already registered" in p for p in lv.replay(folder)["problems"])
+    other = {**forged, "change": {"set_fees": {"perp": 0.0}}}
+    (folder / "ledger.jsonl").write_bytes(b"\n".join(raw + [lv.dumps(other)]) + b"\n")
+    assert any("may only add books" in p for p in lv.replay(folder)["problems"])
+    bare = {**forged, "change": {"add_books": {"b2": {"kind": "band"}}}, "code": {}}
+    (folder / "ledger.jsonl").write_bytes(b"\n".join(raw + [lv.dumps(bare)]) + b"\n")
+    probs = lv.replay(folder)["problems"]
+    assert any("code hashes" in p for p in probs) and any("not a complete registration" in p for p in probs)
+
+
+def test_task34_band_targets_are_legs_as_fractions():
+    assert lv.fractions("band", {"legs": {"BTC": 0.05, "ETH": 0.0, "SOL": -0.02}}) == {"BTC": 0.05, "SOL": -0.02}
+    assert lv.fractions("band", None) == {} and lv.fractions("band", {"legs": {}}) == {}

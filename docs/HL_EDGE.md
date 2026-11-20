@@ -3928,3 +3928,210 @@ Code: `apex/cap_study.py` (`python -m apex.cap_study run [--open-holdout]`), tes
 **Passing changes nothing traded.** A confirmed cap is a recommendation to the owner, who sets `mainnet.MAX_COIN`. If the cap goes above 5 %, `exch_stop_by_weight` keeps a leg's stop loss at 0.5 % only down to the 10 % floor (`PCT_MIN`). A larger leg is named in `over_leg_loss` and can lose cap x 10 %.
 
 **One cluster, one trial** (a parameter choice among six caps). Trial count goes to 290.
+
+## 120. `factor_loop`: a model proposes factor formulas, cluster 266's harness scores them, the scores go back (cluster 291 for its first round, registered 2026-11-20 before any of it was run)
+
+Code: `apex/factor_loop.py`, tests `tests/test_factor_loop.py`. Written in the cloud, which has no data and no network, so nothing has been run against real prices and no model has been called.
+
+**What was done before.** Cluster 266 (`factor_zoo`, section 98) scored the vendored libraries' fixed formulas on the Binance perp universe. The idea mill (`apex/idea_mill.py`) proposes strategy ideas in words and runs no test. Neither lets a model write a formula, see how it scored and write a better one. This is the loop Microsoft's RD-Agent runs, on APEX's own harness. It is not a second pass at 266: no vendored formula is re-scored, and 266 keeps its verdict.
+
+**What it tests.** Whether a model that sees only development scores can propose formulas that clear the same bar as the vendored libraries, after paying for every formula it tried.
+
+**The rule** (`apex/factor_loop.py`, every number a named constant there):
+- **Proposer.** The idea mill's client (abliteration.ai, key from `idea_mill._key()`, never printed or logged). Each round asks for N factors (default 8, at most 12) as `{name, expr}`. At most 4 rounds (`MAX_ROUNDS`; a larger request is cut to 4). The brief holds formulas and development Sharpe figures only: no position, wallet, key or holdout figure. Rounds after the first send the 8 best and 3 worst scored formulas and the last refusals, and ask the model to mutate the best.
+- **Language.** A formula is parsed with `ast.parse(mode="eval")`, checked against a node whitelist (BinOp + - * /, unary minus, Call, Name, numeric Constant), a column whitelist (open, high, low, close, volume, funding, and oi only if cached daily open interest exists) and an operator whitelist (`ts_mean`, `ts_std`, `ts_rank`, `delta`, `rank`, `zscore`, `corr`, `log`, `abs`, `sign`), then evaluated by a walker over those nodes. There is no eval, exec, compile or getattr. Windows are whole-number literals, 2 to 60 (`delta` from 1, so a formula cannot read the future); at most 240 characters, 60 nodes, depth 9. Operators are the vendored `apex/vendor/vibe_zoo/base.py` functions that the alpha101 files call; `log`, `abs`, `sign` are numpy's as those files use them (`zscore` is base's own and alpha101 does not call it).
+- **Harness.** Cluster 266's, unchanged: `factor_zoo.sized` (long the top third and short the bottom third of the 50 most traded perps, inverse volatility, costs and funding as cluster 57, the book at 10 % volatility), development 2022-03-01 to 2024-12-31. The panel is cut at that date before any formula sees it. Every factor rebalances every 5 days (the model does not choose a horizon).
+- **Pass, in development.** Sharpe above 0.75, still above zero one day late and at double cost, the random-signal control at or below zero, the firm's gates with the deflated Sharpe, and the Bonferroni test below.
+
+**Trials and the multiple-testing correction.**
+- A factor is a trial when it reaches the harness (scored, under 200 days of returns, or failed while evaluated). A formula refused as text, or a repeat of one already tried (compared after `ast.unparse`), never ran and is not counted.
+- Each round is **one cluster** with its own line in the report (`clusters`: factors scored that round, the running count, the best formula). Its deflated Sharpe uses `FIRM_TRIALS` plus **every factor scored so far in the run**, this round's and the earlier rounds', since a round mutates the last one's best and the rounds are not independent.
+- **Bonferroni** on the same count: a factor's one-sided p for a positive daily mean must be under 0.05 over the factors scored in the run.
+- The final verdict recomputes both at the final count, so a factor is judged at the count it earned after the last round. The run adds `rounds_run` clusters to the cluster count and `factors_scored` to the trial count used by the deflated Sharpe; the main agent should raise both by what `reports/factor_loop.json` records (`rounds_run`, `factors_scored`, `trials_counted`).
+
+**The control.** The same random-signal placebo as 266 (30 seeded draws on the same book and rebalance days). A pass needs the factor above a random signal's Sharpe, which 266 states as the control at or below zero.
+
+**The bar.** As above. Reported and never gated: the factor's maximum drawdown and PSR.
+
+**The holdout.** 2025-01-01 to 2026-09-30, locked. `--open-holdout` opens it **once, for the one passing factor with the highest development deflated Sharpe, and for nothing else**; it refuses when nothing passed, and it refuses a second opening under this registration. The opening is recorded in `reports/factor_loop_holdout_opened.txt` before the holdout is read. Survival is 266's: Sharpe above 0.5, above zero one day late and at double cost. A second run of the loop on fresh model replies needs its own registration (the first run's factors stay in the trial count) and its own holdout decision; this registration does not authorise it.
+
+**Known weaknesses.** A model with no memory of the holdout can still reproduce well-known factors it has seen published, so a pass is a reason to look, not an edge. Development reuse across rounds is what the count pays for, and a large count may leave nothing able to pass, which is a valid result. Open interest only enters if daily Binance metrics are cached under `data/metrics/`; otherwise the prompt does not offer it.
+
+**Passing changes nothing traded.** A holdout survivor earns a paper registration, and any order path is the owner's decision. One cluster per round.
+
+The firm count rises by the factors each round scores, recorded under this section after each run (none scored yet).
+
+## 121. `llm_desk`: a daily LLM call per top coin, scored forward against a random call (cluster 292, registered 2026-11-20 before any call exists)
+
+Code: `apex/llm_desk.py`, tests `tests/test_llm_desk.py`. Written in the cloud, which has no data and no network, so no call has been made and nothing here has been run against real prices.
+
+**What was done before.** Cluster 36 (the committee, `apex/fund/committee.py`) scores LLM roles on 1, 4 and 24 hour calls and is its own set of trials; it is not read or changed here. `apex/fwd_desk.py` scores forward sources (wallet, model, learner, declared, fresh, vault) on one grid. The plan's line for TradingAgents is: "daily calls join fwd_desk as a forward-scored source, never as the trader." This is that source. It is one model (the idea mill's abliteration model) giving one daily call per coin, not a role set, so it adds no committee roles.
+
+**What it tests.** Whether a model given a compact factual brief per coin, once a day, calls the direction over the next 1 to 7 days better than a random call that abstains as often as it does.
+
+**The rule** (`apex/llm_desk.py`, every number a named constant there):
+- **When.** Once a day, recorded between 01:00 and 04:00 UTC (`RECORD_FROM_H`, `RECORD_TO_H`). A day missed is skipped, never filled in later.
+- **Who.** The 10 most traded Binance USDT perps by mean quote volume over the 30 days to the last finished day, stablecoins out.
+- **Brief** (numbers and event types only, no free text, nothing after the last finished day): that coin's last 30 daily returns in percent, its daily funding in basis points, its open-interest change over 7 and 30 days if daily open interest is cached, and its events from `state/shocks` in the last 7 days (type, size, unit, hours ago). It holds no position, return of ours, key or holdout.
+- **Reply.** One JSON object: `call` (long, short or flat), `confidence` (0 to 1), `reason` (one line, at most 200 characters). Validated strictly: exactly those three keys, lower-case call, a real number for confidence, a single-line reason; one code fence round the object is tolerated and nothing else. A bad reply or a network error is recorded as `invalid` and **not retried**.
+- **Record.** Appended to `state/llm_desk/calls.jsonl` with `recorded_at`, the day of data it saw (`asof`) and the entry close, before any later bar exists. Append-only, each line carries the hash of the one before it (`chain_ok`), one line per coin and day.
+- **Control.** Drawn in the same line at record time: flat where the model is flat, otherwise long or short by the first byte of SHA-256 of the coin and day. It abstains exactly as often as the model.
+- **Score.** At 1, 3 and 7 days after `asof`, on the daily close: the signed return of each directional call and of its control; the paired figure is the model's less the control's, so cost cancels (the model's mean net of 13 bp is shown beside it). Flat calls earn nothing and are not in the paired figure. For 3 and 7 days only calls at least that many days apart count, so one move is not counted twice. The call is one hour older than its entry price (the 00:00 close), a move the model never saw; it is the same for the control.
+- **It never trades and nothing reads it as a signal.** No order, size, limit or weight exists in the module; its only readers are its own score and fwd_desk's.
+
+**The bar** (forward only; no backtest, because the model has read the past): per coin and horizon, after **60 directional non-overlapping calls**, the paired mean above 0 with **t of 2 or more**. At 1 day that is about 60 trading days of calls for a coin the model rarely passes on; at 3 and 7 days it is 6 and 14 months.
+
+**One cluster.** All coins and horizons are one cluster, the model and its prompt one trial. A re-worded prompt or a different model is a new trial. The per-coin, per-horizon table is 30 looks at t 2, which by chance alone will show about one clearing cell (30 times 0.023); the score file reports `cells_clearing` of `cells_total` so a single cell is read against that. The verdict that counts is the pooled one: the paired figure over all coins at 1 day, one test; the main agent should read cells as descriptive until that pooled figure clears 2.
+
+**The holdout.** There is none to lock: every call is forward. The record is the evidence and the chain is its audit.
+
+**Known weaknesses.** The model may remember prices; this scores only calls made before the outcome, which is the point. The brief carries funding and returns the model may overweight. A model that is flat on most days will have few directional calls and a long road to 60. Open interest and shocks are optional inputs and absent until their recorders exist on the PC. Daily bars are Binance's archive, which lags, so the 1-day outcome appears two to three days after the call.
+
+**Passing changes nothing traded.** A pass earns a paper registration and a read by the owner. One cluster.
+
+Trial count goes to 291.
+
+## 122. `maker_46_243`: maker versions of clusters 46 and 243 on the recorded tape (cluster 293, registered 2026-11-20 before any of it was run)
+
+Status: DRAFT. Nothing has been run: this worktree has no tape. `apex/maker_46_243.py` is a skeleton with tests on synthetic tapes.
+
+## Can the tape support it?
+
+Yes for the fill model, partly for the rules. The recorded tape (apex/hl_recorder.py: trades with the aggressor's side, best bid and offer at most once a second with sizes, 20
+levels of depth every 10 s, funding and open interest) is what `apex/maker_exec.py` (cluster 251) already uses to fill resting orders, with conservative rules (back of the queue,
+queue shrinks only by trades at the price, cancellations never credited, through-volume size-limited, drift while waiting charged, unfilled part crossed at a deadline).
+
+What is missing, and why it limits the verdict and not the build:
+1. **No cancellations or order-level queue** in the tape, so the queue ahead is pessimistic and fill rates are lower bounds. Conservative, but it understates passive fills.
+2. **No fill of ours to check the model against.** maker_exec checks taker slippage against real testnet fills only. Nothing proves the maker fills.
+3. **Cluster 46's other leg is Binance**, which is not on the tape and is not an execution venue here. Only the Hyperliquid leg can be a maker order; the Binance leg stays a taker order
+   at the 5 bp plus slippage the cluster charged. So the best case for 46 is the Hyperliquid share of its cost.
+4. **Events are few.** 243 trades only after a BTC hourly move above 2 or 3 sd (about 1 to 5 % of hours): eight weeks (1,344 hours) is roughly 13 to 60 trigger times at k=2 and fewer at 3.
+   46 enters at most a few pairs a week. The registered minimum is 30 decision times, and the verdict stays TOO LITTLE until the tape has them.
+5. **Coin coverage unknown from here.** The tape holds the top 30 perps plus what the book holds plus the top 80 builder markets; 243's 20 lab coins may not all be in it
+   (docs/pending/ledger2_wiring.md section 4 suggests the recorder change). `tape_ready` names the missing coins.
+6. **Tape length:** a verdict needs 8 weeks (56 days) of tape, i.e. from 2027-01 at the earliest, the same date as the Throne hft_wrapper test.
+
+## What it tests
+
+Whether replacing the taker orders of two rules that were positive before cost and negative after it with resting orders (as maker_exec's policies B, C, D cost them) saves enough per
+dollar traded to cover each rule's whole after-cost deficit, with the signal and the sizing unchanged.
+
+## The rule (nothing new in the signal)
+
+- **243:** the variant `reports/lead_lag_243.json` chose on build (read `chosen`; no new grid, no new k or H), orders from `apex.maker_46_243.events_243` (decision at the bar's close,
+  same sizing, hold and replacement as apex/lead_lag.py). Each change of an alt's weight is one order, sent at the decision time.
+- **46:** `tradfi_fund`'s own entries and exits (enter at an absolute 3-day mean gap of 30 %/yr, leave under 10 % or on a flip, at most 10 pairs, 10 % of capital per side) on the
+  Hyperliquid leg only, as `to_orders` legs (time, coin, side, usd, mid). The Binance leg is costed as the cluster did.
+- **Execution:** policies B (post-only at the touch, re-quote each minute, cross after 5 min), C (cross after 15 min) and D (one tick inside when the spread is over 2 ticks, cross after 5 min),
+  exactly as maker_exec registered them. The policy is chosen on the tape recorded BEFORE the registration date; the held figure is the chosen policy once on the tape recorded after it.
+
+## The control
+
+The same coins, sides and sizes at 200 random times drawn from the same hours of day, costed the same way. The signal's orders come right after a large BTC move or a funding event, when
+passive fills are most adverse; the control says how much of any saving is just the average maker saving on that coin. A saving that is no better than the control's is not the rule's.
+
+## The bar
+
+PASS needs all of: at least 56 days of tape after registration, at least 30 decision times (an order list sent together is one observation; the error is over decision times, `saving()`),
+and the chosen policy's saving against crossing, less two standard errors, times the rule's annual turnover as a multiple of equity, covering the rule's whole deficit:
+- 46: holdout deficit 9.6 - 7.7 = 1.9 %/yr of equity (HL_EDGE clusters 46 to 48), of which only the Hyperliquid leg's cost can move;
+- 243: the net-of-cost shortfall in `reports/lead_lag_243.json` at 4.5 bp a side.
+and also that the saving beats the control above. Short of that: FAIL, or TOO LITTLE while the tape is short. A pass says the rule is worth a forward paper book with resting orders
+and nothing more; it does not say it makes money.
+Expectation, stated now so it is not read into the result later: for 46 the Hyperliquid leg is about 4.5 bp plus slippage of a round trip of roughly 19 to 23 bp over both venues, so even
+a full saving leaves most of the deficit; this is likely to fail. The test is cheap because the tape is already recorded.
+
+## The holdout
+
+Forward only: the tape recorded after the registration date. The tape before it may be used to check plumbing and to choose the policy among B, C, D, and for nothing else. No rule
+parameter is changed.
+
+## One cluster
+
+One trial cluster covering both rules and the three policies (policy chosen on the pre-registration tape, so one held figure per rule).
+
+Trial count goes to 292.
+
+### Autopsy of the failed clusters, 2026-11-20 (amendments; same rules fixed, no new trial)
+
+For the main agent to merge, one amendment per affected cluster. Each is the registered rule with a bug removed, so **none adds to the trial
+count**. Nothing here moves a bar, a threshold, a date or a holdout. Written in the cloud, which has no data: no figure below was re-run.
+
+## Amendment to cluster 241, `hour_season` (ESTATE_LEDGER task 24; module apex/hour_season.py)
+
+**The bug.** Funding was counted at the wrong interval. `bar_funding` charged a held bar only when it ended at 00, 08 or 16 UTC. Binance runs
+many perps on 4-hour or 1-hour funding, as `apex/venue_profiles.py` now records (venue default 8 h, "some symbols 4h/1h"). On those coins a
+long held over a bar ending at 04, 12 or 20 UTC (or any hour, on a 1-hour coin) paid nothing, and a short received nothing, although the
+settlement is in the coin's own record (`bayes_v2.funding`, per settlement). The `funding_covered` share was measured on the same 8-hour grid.
+BTC and ETH settle every 8 hours, so the BTC and ETH books are unchanged. Only the basket book (31 build coins, 14 test coins, 20 in 2026)
+could change, and only on its 4-hour and 1-hour coins.
+
+**The fix.** `hour_season.settles_at`: a bar ends at a settlement when it ends on the 8-hour grid (a missing rate there stays unknown, as
+before) or at any time the coin's record shows a settlement. `bar_funding` and the coverage share both use it. The learned hours do not
+change: `learn` reads returns only. A `--dev-only` mode learns on build and scores test (2020-23) only, so 2026 is not read again.
+
+**The test.** `tests/test_hour_season.py`: `test_four_hour_coin_pays_the_04_settlement` and
+`test_one_hour_coin_pays_every_held_hour_and_short_receives` fail on the code before the fix (cost only, no funding) and pass after it;
+`test_eight_hour_coin_unchanged_by_the_fix` shows an 8-hour coin is charged exactly as before; `test_dev_only_rerun_never_reads_2026` shows
+the rerun reads build and test only.
+
+**The verdict.** Reopened for the development rerun only: `python -m apex.hour_season --dev-only` (research job `hour_season_autopsy`),
+reported in `reports/hour_season_241_autopsy_dev.json`. The 2026 period was read with the original result and stays as recorded. The
+registered pass needs test and 2026 both, so a development pass on the rerun cannot by itself change the cluster's FAIL: it would only say
+the basket's test-period figure was mis-stated. Expected sign: the basket's long hours pay more funding on 4-hour coins in a market that
+mostly pays longs, so the rerun most likely confirms the FAIL. No trial count change.
+
+## Amendment to clusters 99, 101, 104 and 142 (holdout figures only), and to the known weaknesses of 117 and 119
+
+**The bug.** A unit error at the seam of `hl_search3.extended_panel`, the loader of every "this venue's coins" book. After the bulk statistics
+end (2026-04-03, `hl_edge.BULK_END`), daily dollar volume came from candles as `v x (open + close)`, which is twice `v x price`. Every other
+reader in the repo takes candle dollars as `v x c` (`hl_xyz.load`, `hl_search3.venue_volume`, `hl_cross.tf_load`), and nothing showed that the
+bulk file counts both sides. So unless the bulk file double counts, every $1M floor (`hl_edge.universe`) was half as strict after the seam,
+the 10-largest slippage tier and the top-50 or top-100 lists mixed two scales inside the 30-day mean that straddles it, and `hl_amihud` and
+`hl_turnover` read a jump. `meme_perps` (117) and `cap_study` (119) wrote this down as a known weakness, "unverified; not changed, as the loader
+is shared".
+
+**The fix.** Candle dollars are `v x c`, then put on the bulk file's own scale by `seam_scale`: the median ratio of bulk to candle dollars
+over the last 90 days the two overlap (clipped to 0.25 to 4; 1.0 if they never overlap). If the bulk file does count both sides the measured
+ratio is about 2 and nothing jumps either way. The scale is measured, not assumed.
+
+**The test.** `tests/test_hl_search3_seam.py`: `test_volume_has_no_jump_at_the_seam[1.0]` fails on the code before the fix (the 30 days
+after the seam read about twice the 30 days before) and passes after it; `[2.0]` passes on both, which is the case the old formula
+happened to fit; `test_seam_scale_falls_back_to_one_without_overlap` covers the fallback.
+
+**The verdicts.** No development period of a failed cluster reaches the seam: every `HL_DEV` ends 2025-06-30 and `XC_DEV_END` is the same.
+So there is no development rerun to make; the dev figures in sections 15 to 29 are unchanged by construction. The holdouts of 99 (`hl_low_vol`),
+101 (`hl_resid_mom`), 104 (`hl_pool`), 142 (`hl_trend100`, 0.48 against its 0.5 bar), 89 and 90 (`x_carry`, `x_carry_all`) run past the seam,
+were each opened once, and are not reopened: by the registry's rule a second look after a fix is not new evidence. Written beside each: "its
+holdout's last six months used a looser volume floor; not re-read". For 117 and 119, which have not run, the weakness is withdrawn: they read
+the corrected loader from their first run. No trial count change.
+
+## Checked and not changed (no amendment; written so the next audit does not repeat them)
+
+1. **The long-side control (`hl_more.random_spells`) places each coin's spells apart**, so BTC and ETH, which the timing books hold
+   together, are not held together in the control, and spells may overlap. Simulated in the cloud on a correlated pair with no-skill
+   spells, 120 paths of 30 controls: the control's mean equals the rule's (0.415 against 0.407) and a no-skill rule clears mean + 2 sd 5 %
+   of the time. So the control is if anything lenient, and it did not wrongly fail `stable_flow` (95), `vrp_timing` (109), `etf_flow`
+   (202) or `absorb_low` (209).
+2. **`overnight` (63) uses fixed UTC hours, 20:00 to 12:00**, which match the US cash close only in summer: from November to March the first
+   hour is still a cash-session hour. The registration fixed those UTC hours, so this is the rule as registered, not a code fault. A
+   DST-aware window would be a new rule and a new trial; on a development Sharpe of -0.55 against 0.99 held it is not proposed.
+3. **Outside HL_EDGE's numbering.** `apex/edges.py funding_clock` (MASTER_PLAN, before cluster 37) reads "hot" funding as more than 1 bp a
+   settlement and trades the 00/08/16 hours only, so on 4-hour coins its threshold is twice as loose and half the settlements are missing.
+   Its verdict (49 times daily turnover) does not rest on that. `fund/hl_shadow.rebuild_funding` (the live `hl_core` signal's same-day
+   estimate) uses the 8-hour formula on every coin, as its docstring says (0.72 to 0.85 tracking on 4-hour coins); that is a running
+   book's documented approximation, not a failed verdict.
+4. **`vol_band` (249) failed on max drawdown, -20.3 % against -19.6 %.** Its scaler `median / variance` is not normalised, so its mean
+   is above 1 and the scaled book carries more average risk; the drawdown check compares books at different risk. That is how the bar was
+   registered, so it stands. New angle 9 is the matched version, as a new trial.
+5. **`leg_exits` (277, 279) random-exit control**: draws that land on a day already flat are skipped, so the control makes fewer exits
+   than the rule. That makes the control closer to the held book, not easier; every rule failed first on its own negative daily difference.
+6. **`hl_flow.window_book` (189)** counts a funding stamp at either end of the window; with 6-hour windows at most one can fall inside,
+   and BTC and ETH settle every 8 hours, so it is right for the two coins it trades.
+7. Shared engines read for sign, timing, units, annualisation and splits with nothing found: `hl_edge.xs_book`/`report`/`balanced`,
+   `hl_multi._net`/`weights`, `broad.eligible`/`run`, `portfolio.vol_target`/`risk_parity`, `backtest.metrics`, `hl_more.spike_weights`,
+   `hl_angles.hl_weights`/`hl_net`, `hl_pool.stagger_weights`/`trade_slowly`/`har_signal`, `hl_xyz` (fade, carry, gaps, premium,
+   overnight), `hl_cross` (`xc_book`, `tf_book`, `tff_book`), `hl_wallets.daily_book`, `hl_term.spread_return`. Funding is charged to
+   longs when positive everywhere; costs are in bp times 1e-4 once per unit traded; Sharpe uses 365 on daily crypto and 252 on ETF sessions.
+

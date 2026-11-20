@@ -47,6 +47,7 @@ UPGRADES_PER_RUN = 24
 INPUT_DIRS = (Path("data/unlocks"),)   # the schedules the unlock books read: kept as they were on each day, which nothing else does
 CODE = ("apex/fund/hl_shadow.py", "apex/fund/xyz_shadow.py", "apex/live/stack_exec.py", "apex/live/hl_core_exec.py", "apex/hl_xyz.py", "apex/hl_supply.py",
         "apex/hl_size.py", "apex/hl_pm.py", "apex/hl_edge.py", "apex/hl_search2.py", "apex/hl_onchain.py", "apex/portfolio.py", "apex/data/unlocks.py",
+        "apex/fund/estate_shadow.py", "apex/bayes_v2.py",       # added 2026-11-20 (task 34): the legs bayes_band's targets file is made from
         "apex/fund/ledger.py", "apex/fund/ledger_verify.py")
 
 # Fixed in the first line and stamped with it. Bands are each backtest's own return and volatility, on dates already seen
@@ -73,6 +74,31 @@ REGISTRY = {
                          "audit_range": [0.05, 0.25]},
     },
 }
+
+
+# The book a registry line adds (ESTATE_LEDGER task 34). NOT in REGISTRY: line 0 of the running chain is fixed, and a book joins it only by registry_change().
+# The band is bayes_band at unit weight, as estate_shadow scores it (BAYES_BAND_WEIGHT 1.0). annual and vol are None on purpose: they must be copied from the
+# registered backtest record (cluster 231, 20 coins, 2020-23 and 2026) by whoever appends the line, and registry_change refuses a spec that still has None.
+BAYES_BAND_TARGETS = SHADOW.parent / "estate" / "bayes_band_ledger_targets.json"
+BAYES_BAND_BOOK = {
+    "kind": "band", "targets": str(BAYES_BAND_TARGETS), "registered": "2026-11-09",
+    "band": {"annual": None, "vol": None, "source": "FILL IN from the cluster 231 record before appending; Sharpe 1.07 (2020-23) and 1.02 (2026) at a 40 % vol target per coin"},
+    "rule": {"weeks": 26, "min_sharpe": 0.5, "max_dd": 0.25, "text": "26 weeks, a gain with Sharpe above 0.5, drawdown under 25 %"},
+    "audit_range": [None, None],
+}
+
+
+def write_band_targets(path: Path = BAYES_BAND_TARGETS, now: Optional[pd.Timestamp] = None, legs: Optional[Dict[str, float]] = None) -> dict:
+    """bayes_band's legs at unit weight, as the file the ledger's band book reads: {"as_of", "weight", "legs", "notes"}. Whole or not at all. legs is for tests."""
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None) if now is None else now
+    notes: List[str] = []
+    if legs is None:
+        from .estate_shadow import BAYES_BAND_WEIGHT, bayes_band_extras
+        legs, notes = bayes_band_extras(now, weight=BAYES_BAND_WEIGHT)
+    body = {"as_of": str(now), "weight": 1.0, "legs": {c: float(w) for c, w in legs.items()}, "notes": notes}
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    write_whole(Path(path), json.dumps(body, indent=1).encode("utf-8"))
+    return body
 
 
 def post(body: dict, pause: float = PAUSE_S):
@@ -326,12 +352,26 @@ def gather(prev_entry: dict, reg: dict, targets: Dict[str, dict], now: pd.Timest
     return inp
 
 
+def last_hour_t(folder: Path) -> Optional[str]:
+    """Time of the newest registration or hour line. A registry line is not an hour: it must not push the next hour line back."""
+    p = Path(folder) / "ledger.jsonl"
+    if not p.exists():
+        return None
+    raw = p.read_bytes()
+    raw = raw[:raw.rfind(b"\n") + 1]
+    for x in reversed([x for x in raw.split(b"\n") if x]):
+        e = json.loads(x)
+        if e.get("kind") != "registry":
+            return e["t"]
+    return None
+
+
 def due(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> bool:
-    last = last_line(folder)
+    last = last_hour_t(folder)
     if last is None:
         return True
     now = now or pd.Timestamp.now(tz="UTC")
-    return (now - pd.Timestamp(json.loads(last)["t"])) >= pd.Timedelta(minutes=MIN_GAP_MIN)
+    return (now - pd.Timestamp(last)) >= pd.Timedelta(minutes=MIN_GAP_MIN)
 
 
 LOCK_WAIT_S = 900.0
@@ -341,6 +381,10 @@ def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable
     """One writer at a time. On 2026-11-13 a run by hand and the hourly tick both wrote seq 114, and the second's time-stamps
     replaced the first's (the hand-made line was removed, see state/ledger_removed). A second writer now waits, then finds
     the hour done."""
+    return _locked(folder, wait, lambda: _run(Path(folder), now, fetch, send))
+
+
+def _locked(folder: Path, wait: float, work: Callable) -> dict:
     from ..compact import _try_lock, _unlock
     import time as _time
     folder = Path(folder)
@@ -357,11 +401,44 @@ def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable
                     return {"status": "busy: another ledger writer holds the lock"}
                 _time.sleep(0.2)
         try:
-            return _run(folder, now, fetch, send)
+            return work()
         finally:
             _unlock(fd)
     finally:
         os.close(fd)
+
+
+def registry_change(folder: Path, add_books: Dict[str, dict], reason: str, now: Optional[pd.Timestamp] = None, send: Callable = _send,
+                    wait: float = LOCK_WAIT_S) -> dict:
+    """Adds books to the running ledger with one "registry" line, stamped like any other. Run by hand once per change (the hourly tick never calls it).
+    The line carries the code hashes of that moment: the code that makes the new book's targets, and the two ledger files, changed with it, and a later
+    reader compares them with the line before (ledger_verify prints every line where they differ). It refuses a book already registered, a spec with no
+    band numbers, and a ledger that does not verify. Nothing is rewritten: the new book starts at this line at the registered equity, with no positions,
+    and the next hour line sets its first targets."""
+    now = pd.Timestamp.now(tz="UTC") if now is None else (now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC"))
+    now = now.floor("s")
+
+    def work() -> dict:
+        last = last_line(folder, recover=True)
+        if last is None:
+            return {"status": "refused", "problems": ["no ledger to add a book to"]}
+        r = lv.replay(folder)
+        if r["problems"]:
+            return {"status": "refused", "problems": r["problems"][:5]}
+        prev = r["entries"][-1]
+        if lv.ts(prev["t"]) >= now.timestamp():
+            return {"status": "refused", "problems": ["its time is not after the newest line"]}
+        for name, spec in add_books.items():
+            if any(spec.get("band", {}).get(k) is None for k in ("annual", "vol")):
+                return {"status": "refused", "problems": [f"{name}: band annual and vol are not filled in"]}
+        entry = {"seq": prev["seq"] + 1, "t": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "prev": r["hashes"][-1], "kind": "registry",
+                 "change": {"add_books": add_books}, "reason": reason, "code": code_hash()}
+        bad = lv.registry_problems(entry, r["registry"])
+        if bad:
+            return {"status": "refused", "problems": bad}
+        raw = append(folder, entry)
+        return {"seq": entry["seq"], "status": "registered", "anchors": stamp(folder, entry["seq"], lv.line_hash(raw), send)}
+    return _locked(folder, wait, work)
 
 
 def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Callable) -> dict:
@@ -382,16 +459,18 @@ def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Calla
     if r["problems"]:                                          # never build on a record that does not check: someone must look
         return {"status": "refused", "problems": r["problems"][:5]}
     reg, prev = r["registry"], r["entries"][-1]
+    prev_hour = [e for e in r["entries"] if e.get("kind") != "registry"][-1]     # a registry line holds no prices: funding and borrow run from the hour line before it
     books = {b: (p[-1][2] if p[-1][2] is not None else lv.start_book(reg)) for b, p in r["paths"].items()}
     targets = {b: read_targets(spec, now.tz_localize(None)) for b, spec in reg["books"].items()}
-    inp = gather(prev, reg, targets, now, fetch, books)
+    inp = gather(prev_hour, reg, targets, now, fetch, books)
     inp["inputs"] = archive(INPUT_DIRS, folder)
-    apr0 = float(prev.get("inputs", {}).get("borrow_apr", 0.0))
+    apr0 = float(prev_hour.get("inputs", {}).get("borrow_apr", 0.0))
+    starts = {b: e["t"] for e in r["entries"] if e.get("kind") == "registry" and e["seq"] > prev_hour["seq"] for b in e["change"]["add_books"]}   # a book added since the last hour line steps from its registry line
     out_books = {}
     for b, spec in reg["books"].items():
         t = targets[b]
         fr = lv.fractions(spec["kind"], t.get("body"), t.get("fade")) if t.get("body") is not None else dict(books[b]["applied"])
-        s = lv.step(books[b], prev["t"], iso, inp, fr, reg, apr0)
+        s = lv.step(books[b], starts.get(b, prev_hour["t"]), iso, inp, fr, reg, apr0)
         out_books[b] = {**{k: v for k, v in s.items() if k != "marks"}, "fracs": fr}
     entry = {"seq": prev["seq"] + 1, "t": iso, "prev": r["hashes"][-1], "kind": "hour", "code": code_hash(), "inputs": inp, "books": out_books}
     if torn:

@@ -570,6 +570,10 @@ if __name__ == "__main__":
             from apex.app import daily
             return daily.send_if_due()                                 # once a day after 00:00 UTC, 08:00 in Bali, when phone alerts are on
         isolated("daily_summary", daily_summary)
+
+        def llm_desk():                                                # HL_EDGE 121: forward-scored LLM calls, no orders; off until `python -m apex.llm_desk enable`
+            return run_child("llm_desk", "import json; from apex import llm_desk; print(json.dumps(llm_desk.tick(), default=str))", 25 * 60)
+        isolated("llm_desk", llm_desk)
         isolated("fwd_desk", fwd_desk)                                 # last: on a Kronos hour it runs past the task's 45-minute limit, and the
                                                                        # scheduler then ends this process; the steps above must not wait behind it.
                                                                        # It gets what is left of DEADLINE_S, and its tree (not the forecast) is ended there

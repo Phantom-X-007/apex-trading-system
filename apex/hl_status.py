@@ -644,6 +644,13 @@ def record_clock(fetch=None, health: Optional[Path] = None, local=None) -> dict:
         return {"status": f"failed: {type(e).__name__}"}
 
 
+def _adl_lines() -> Tuple[List[str], List[str]]:
+    """ADL estimate for the mainnet account (apex/adl.py, alert only, formula unverified): the public address from the env or the mainnet config."""
+    from .adl import adl_lines
+    addr = os.environ.get("HL_MAINNET_ADDRESS", "").strip() or str(_json(MAINNET / "config.json").get("address") or "").strip()
+    return adl_lines(addr) if addr else ([], [])
+
+
 def mainnet_lines(now: pd.Timestamp, folder: Path = None) -> Tuple[List[str], List[str]]:
     """The mainnet pilot from its files: disarmed with positions open, a tripped (or unreadable) limit, notices the phone has not taken."""
     folder = Path(folder or MAINNET)
@@ -934,7 +941,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         bad += health(ledger, now.tz_localize("UTC") if now.tzinfo is None else now)
     for part in (lambda: step_lines(Path(shadow).parent / "health.json"), lambda: pending_flag_lines(TESTNET_FLAGS, now),
                  lambda: evidence_lines(EVIDENCE, now), heartbeat_lines, delivery_lines,
-                 lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now),
+                 lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now), lambda: _adl_lines(),
                  lambda: backup_lines(BACKUP_STATUS, now)):
         try:
             l, b = part()

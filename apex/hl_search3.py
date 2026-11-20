@@ -36,19 +36,38 @@ def _tail(r: pd.Series) -> str:
     return f"trailing 12m {(1 + r.iloc[-365:]).prod() - 1:.2%}, 6m {(1 + r.iloc[-182:]).prod() - 1:.2%}, worst day {r.min():.2%}, t {_t(r):.2f}, by year {_year(r)}"
 
 
+SEAM_DAYS = 90                          # days of overlap the candle-volume scale is measured on
+SEAM_CLIP = (0.25, 4.0)
+
+
+def seam_scale(bulk: pd.DataFrame, candle: pd.DataFrame, last: pd.Timestamp, days: int = SEAM_DAYS) -> float:
+    """What candle dollars (base volume x close) must be multiplied by to read as the bulk file's dollars: the median ratio over the last
+    `days` of their overlap, on coin-days where both are positive. 1.0 when there is no overlap.
+    Autopsy 2026-11-20: candle volume was v x (open + close), twice v x price, with nothing to show the bulk file counts that way, so the
+    $1M floors loosened at the seam (2026-04-03) and a 30-day mean straddling it mixed two scales. Measured, not assumed, either way."""
+    a = bulk.loc[last - pd.Timedelta(days=days - 1):last]
+    b = candle.reindex(index=a.index, columns=a.columns)
+    ratio = pd.Series((a.where(a > 0) / b.where(b > 0)).to_numpy().ravel()).dropna()
+    if not len(ratio):
+        return 1.0
+    return float(np.clip(ratio.median(), *SEAM_CLIP))
+
+
 def extended_panel(end: str = CORE_END) -> Dict[str, pd.DataFrame]:
-    """Bulk statistics to their last day, candles and the hourly funding record after it."""
+    """Bulk statistics to their last day, candles and the hourly funding record after it. Candle volume after the seam is put on the bulk
+    file's scale (seam_scale)."""
     d = load_native()
     Pb, Vb, Fb = d["P"], d["V"], d["F"]
     close, vol = {}, {}
     for p in Path("data/hl/d1").glob("*.parquet"):
         if "@" not in p.stem and "/" not in p.stem:
             k = pd.read_parquet(p)
-            close[p.stem], vol[p.stem] = k["c"], k["v"] * (k["o"] + k["c"])
+            close[p.stem], vol[p.stem] = k["c"], k["v"] * k["c"]      # base units x close, as hl_xyz.load and venue_volume
     idx = pd.date_range(Pb.index[0], end, freq="D")
     cols = sorted(set(Pb.columns) | set(close))
     P = pd.concat(close, axis=1).reindex(index=idx, columns=cols)
     V = pd.concat(vol, axis=1).reindex(index=idx, columns=cols)
+    V = V * seam_scale(Vb.reindex(columns=cols), V, Pb.index[-1])
     P.loc[:Pb.index[-1]] = Pb.reindex(columns=cols)
     V.loc[:Pb.index[-1]] = Vb.reindex(columns=cols)
     fr = {}

@@ -18,7 +18,9 @@ A position earns from the line that sets it to the next one. An interval is prov
 time-stamp; otherwise it could have been written after seeing part of what it earned. Return, Sharpe and the days counted use proven intervals
 only, and any failed check rules out a CANDIDATE verdict. Since 2026-11-18 (HL_EDGE 95) an unproven interval's LOSS still counts in the drawdown
 and the worst day (its gain does not), so leaving a bad stretch unstamped cannot hide it; and a book with more than 5 % of its intervals unproven
-gets the verdict UNPROVEN instead of a pass. The first line is pinned: genesis.json beside the ledger holds line 0's hash, written on the first
+gets the verdict UNPROVEN instead of a pass. A new book joins a running ledger by a "registry" line (HL_EDGE ESTATE_LEDGER task 34): it can only
+ADD a book that is not there yet, never change a registered one, it carries the code hashes of that moment, and the new book starts at that
+line with the registered equity and no positions, so nothing before it is counted for it. The first line is pinned: genesis.json beside the ledger holds line 0's hash, written on the first
 verify that finds none, and a ledger whose line 0 differs from it fails, so the chain cannot be rebuilt from a new start.
 """
 from __future__ import annotations
@@ -80,6 +82,8 @@ def fractions(kind: str, body: Optional[dict], fade: Optional[Dict[str, float]] 
     weekend legs on top, as apex/live/stack_exec.stack_targets does."""
     if not body:
         return {}
+    if kind == "band":                                     # a trend book's legs as fractions of equity: {"legs": {coin: fraction}} (task 34, bayes_band)
+        return {c: float(w) for c, w in (body.get("legs") or {}).items() if float(w) != 0.0}
     hedge = body.get("hype_sleeve") or {}
     k = 2.0 if kind == "stack" else 1.0
     out = {c: k * float(w) for c, w in (body.get("binance_sleeve_perps") or {}).items()}
@@ -246,6 +250,55 @@ def pin_genesis(folder: Path, hashes: List[str], entries: List[dict], write: boo
     return []
 
 
+KINDS = ("core", "stack", "band")
+BOOK_KEYS = ("kind", "targets", "registered", "band", "rule")
+
+
+class Path_(list):
+    """A book's equity path. seqs: the line number of each point, so proven() finds each point's own time-stamp even when a book joined later by a
+    registry line, or another registry line sits between two of its points. A plain list stands for line i at point i."""
+
+    def __init__(self, first: tuple, seq: int = 0):
+        super().__init__([first])
+        self.seqs = [seq]
+
+    def add(self, point: tuple, seq: int) -> None:
+        self.append(point)
+        self.seqs.append(seq)
+
+
+def hours_only(entries: List[dict]) -> List[dict]:
+    """The registration and the hour lines, without registry lines, which hold no prices: the funding and price checks pair each hour with the next hour."""
+    return [e for e in entries if e.get("kind") != "registry"]
+
+
+def registry_problems(e: dict, reg: dict) -> List[str]:
+    """What a registry line may do: add books that are not registered yet. Nothing else, so fees, bands, rules and old books cannot be changed by one."""
+    out = []
+    change = e.get("change")
+    if not isinstance(change, dict) or set(change) != {"add_books"} or not isinstance(change["add_books"], dict) or not change["add_books"]:
+        return [f"line {e['seq']}: a registry line may only add books"]
+    if not isinstance(e.get("code"), dict) or not e["code"]:
+        out.append(f"line {e['seq']}: a registry line must carry the code hashes of that moment")
+    if not e.get("reason"):
+        out.append(f"line {e['seq']}: a registry line must say why")
+    if "inputs" in e or "books" in e:
+        out.append(f"line {e['seq']}: a registry line holds no prices or positions")
+    for name, spec in change["add_books"].items():
+        if name in reg["books"]:
+            out.append(f"line {e['seq']}: book {name} is already registered and cannot be changed")
+        if not isinstance(spec, dict) or any(k not in spec for k in BOOK_KEYS) or spec.get("kind") not in KINDS:
+            out.append(f"line {e['seq']}: book {name} is not a complete registration")
+            continue
+        try:
+            ok = all(math.isfinite(float(spec["band"][k])) for k in ("annual", "vol")) and float(spec["band"]["vol"]) > 0 and float(spec["rule"]["max_dd"]) > 0
+        except (TypeError, ValueError, KeyError):
+            ok = False
+        if not ok:
+            out.append(f"line {e['seq']}: book {name} has no usable band or rule")
+    return out
+
+
 def replay(folder: Path, pin: bool = True) -> dict:
     """The chain and every number. Returns the lines, the recomputed equity path of each book, and every problem found. pin: check line 0
     against genesis.json (and write it when absent)."""
@@ -275,11 +328,22 @@ def replay(folder: Path, pin: bool = True) -> dict:
             problems += pin_genesis(folder, hashes, entries)
         except OSError:                                       # a read-only copy with no pin: nothing to check against, and none can be written
             pass
-    reg = entries[0].get("registry", {})
+    reg = json.loads(json.dumps(entries[0].get("registry", {})))
     books = {b: start_book(reg) for b in reg.get("books", {})}
-    paths = {b: [(entries[0]["t"], reg["equity"], None)] for b in books}
+    paths = {b: Path_((entries[0]["t"], reg["equity"], None)) for b in books}
+    starts: Dict[str, str] = {}                               # a book added by a registry line steps from that line, not from the hour before it
     apr0, t0 = 0.0, entries[0]["t"]
     for e in entries[1:]:
+        if e.get("kind") == "registry":
+            bad = registry_problems(e, reg)
+            problems += bad
+            if not bad:
+                for b, spec in e["change"]["add_books"].items():
+                    reg["books"][b] = spec
+                    books[b] = start_book(reg)
+                    paths[b] = Path_((e["t"], reg["equity"], None), e["seq"])
+                    starts[b] = e["t"]
+            continue
         inp = e.get("inputs", {})
         for b, spec in reg["books"].items():
             got = e.get("books", {}).get(b)
@@ -290,12 +354,12 @@ def replay(folder: Path, pin: bool = True) -> dict:
                 continue
             if not same(got.get("fracs"), fr):
                 problems.append(f"line {e['seq']} {b}: its targets are not what its targets file says")
-            mine = step(books[b], t0, e["t"], inp, fr, reg, apr0)
+            mine = step(books[b], starts.pop(b, t0), e["t"], inp, fr, reg, apr0)
             for k in ("hours", "price", "funding", "borrowed", "borrow", "cost", "equity", "units", "applied", "fills", "stale", "funding_at_mid"):
                 if not same(got.get(k), mine[k]):
                     problems.append(f"line {e['seq']} {b}: {k} does not recompute")
             books[b] = mine
-            paths[b].append((e["t"], mine["equity"], mine))
+            paths[b].add((e["t"], mine["equity"], mine), e["seq"])
         apr0, t0 = float(inp.get("borrow_apr", 0.0)), e["t"]
     return {"entries": entries, "hashes": hashes, "paths": paths, "problems": problems, "registry": reg}
 
@@ -497,6 +561,7 @@ def check_funding(entries: List[dict], post: Callable = info) -> List[str]:
     """Each rate and settlement price against Hyperliquid's public history, no settlement inside a held interval left out, and each book's
     funding payment recomputed from the public rates and prices on the units it held."""
     problems, want = [], {}
+    entries = hours_only(entries)
     for e in entries[1:]:
         for c, rows in e.get("inputs", {}).get("funding", {}).items():
             want.setdefault(c, {}).update({int(r[0]): r for r in rows})
@@ -555,6 +620,7 @@ def close_enough(a: float, b: float) -> bool:
 def check_prices(entries: List[dict], reg: dict, post: Callable = info, tol: float = 0.005) -> List[str]:
     """Each price a book traded or was valued at lies inside that hour's public candle, within tol."""
     problems, seen = [], {}
+    entries = hours_only(entries)
     for e in entries[1:]:
         for c in {c for bk in e.get("books", {}).values() for c in list(bk.get("units", {})) + [f["coin"] for f in bk.get("fills", [])]}:
             if c in e["inputs"]["mids"]:
@@ -709,9 +775,10 @@ def proven(path: List[tuple], covered: List[Optional[float]]) -> List[Tuple[str,
     """Each interval between two lines: (its end, its return, its dollars, its days, proven). Proven only when both its lines are covered in time
     by a verified time-stamp: the positions were fixed before it, and its closing prices and trades were not written later."""
     out = []
+    seqs = getattr(path, "seqs", None) or list(range(len(path)))
     for i in range(1, len(path)):
-        a = covered[i - 1] if i - 1 < len(covered) else None
-        b = covered[i] if i < len(covered) else None
+        a = covered[seqs[i - 1]] if seqs[i - 1] < len(covered) else None
+        b = covered[seqs[i]] if seqs[i] < len(covered) else None
         ok = in_time(a, path[i - 1][0]) and in_time(b, path[i][0])
         out.append((path[i][0], path[i][1] / path[i - 1][1] - 1, path[i][1] - path[i - 1][1], (ts(path[i][0]) - ts(path[i - 1][0])) / 86400, ok))
     return out

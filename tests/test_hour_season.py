@@ -77,3 +77,49 @@ def test_scoring_start_drops_warmup():
     d = _bars(24 * 10)
     p = hs.Prepared({"X": d}, "X", {}, start="2024-01-05")
     assert p.idx[0] == pd.Timestamp("2024-01-05")
+
+
+# Autopsy 2026-11-20: a coin on 4-hour or 1-hour funding pays its settlements at every hour its record shows, not only at 00/08/16.
+def test_four_hour_coin_pays_the_04_settlement():
+    d = _bars(48)
+    d["open"] = 100.0
+    rate = pd.Series(0.001, index=pd.date_range("2024-01-01 04:00", periods=12, freq="4h"))     # a 4h coin: 04, 08, 12, 16, 20, 00 ...
+    daily, info = hs.Prepared({"X": d}, "X", {"X": rate}).run(hs.schedule([3], []))           # bar 03:00-04:00 ends at the 04:00 settlement
+    assert np.isclose(daily.iloc[0], -0.001 - 2 * hs.SIDE_BP * 1e-4)                            # before the fix: cost only, no funding
+    assert info["funding_covered"] == 1.0
+
+
+def test_one_hour_coin_pays_every_held_hour_and_short_receives():
+    d = _bars(24)
+    d["open"] = 100.0
+    rate = pd.Series(0.0002, index=pd.date_range("2024-01-01 01:00", periods=24, freq="h"))
+    daily, _ = hs.Prepared({"X": d}, "X", {"X": rate}).run(hs.schedule([], [9, 10, 11]))      # short three bars: receives three settlements
+    assert np.isclose(daily.iloc[0], 3 * 0.0002 - 2 * hs.SIDE_BP * 1e-4)
+
+
+def test_eight_hour_coin_unchanged_by_the_fix():
+    idx = pd.date_range("2024-01-01", periods=24, freq="h")
+    rate = pd.Series(0.001, index=[pd.Timestamp("2024-01-01 08:00"), pd.Timestamp("2024-01-01 16:00")])
+    f = hs.bar_funding("X", idx, rate)
+    assert f[f.fillna(0) != 0].index.hour.tolist() == [7, 15]
+    assert np.isnan(f.iloc[23])                                                                  # the 00:00 settlement with no rate is unknown
+
+
+def test_dev_only_rerun_never_reads_2026(monkeypatch):
+    seen = []
+
+    def load_scored(path):
+        seen.append(str(path))
+        return {"BTC": _bars(24 * 60, seed=5, start="2021-01-01"), "ETH": _bars(24 * 60, seed=6, start="2021-01-01")}, None
+
+    build = _bars(24 * 400, seed=1)
+    o = build["open"].to_numpy().copy()
+    for i in range(1, len(o)):
+        o[i] = o[i - 1] * (o[i] / o[i - 1] if build.index[i - 1].hour != 13 else 1.003)
+    build["open"] = o
+    monkeypatch.setattr(hs.sl, "load", lambda path: {"BTC": build, "ETH": build.copy()})
+    monkeypatch.setattr(hs.sl, "load_scored", load_scored)
+    monkeypatch.setattr(hs, "rates_for", lambda coins: {})
+    out = hs.run(draws=5, dev_only=True)
+    assert seen == [str(hs.TEST)]
+    assert "y2026" not in out["books"]["BTC"] and "test" in out["books"]["BTC"]
