@@ -265,7 +265,7 @@ def _key() -> str:
     """ABLITERATION_API_KEY, or the key file the owner gave for runs started from the Control Center, whose process has no such variable."""
     k = os.environ.get("ABLITERATION_API_KEY", "").strip()
     if not k and KEY_FILE.exists():
-        k = KEY_FILE.read_text(encoding="utf-8").strip()
+        k = KEY_FILE.read_text(encoding="utf-8-sig").strip()   # a file saved by PowerShell starts with a BOM
     return k
 
 

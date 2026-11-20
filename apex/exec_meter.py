@@ -29,12 +29,13 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from apex import runner_names as _runner_names
 from apex.tape_io import hour_path, read_path
 
 EXEC = Path("state/hl_core_exec")
 TAPE = Path("data/hl/tape")
 STATE = Path("state/exec_meter")
-RUNNERS = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab")
+RUNNERS = _runner_names.PAPER_RUNNERS   # the one list (2026-11-20 review); a runner without a journal is skipped
 HORIZONS_S = (60, 300, 900, 3600)
 MAX_QUOTE_AGE_S = 120        # a quote older than this is not the price at that moment
 BUILD_TURNOVER = 0.5         # a cycle trading more than this share of equity is a build or a rebuild, not a rebalance

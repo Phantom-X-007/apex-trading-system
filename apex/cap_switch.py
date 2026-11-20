@@ -85,7 +85,12 @@ def download(symbols: List[str], get=None, out: Path = OUT, workers: int = 8) ->
         parts = []
         for m in _months():
             r = fetch(URL.format(s=s, m=m))
-            if r is None or getattr(r, "status_code", 404) != 200:
+            code = getattr(r, "status_code", 404) if r is not None else None
+            if code == 404:
+                continue                                             # not listed that month
+            if code != 200:
+                if r is not None:
+                    errors[URL.format(s=s, m=m)] = f"HTTP {code}"    # a 429 or 5xx is a failed month, named, not a month without the coin
                 continue
             with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 parts.append(parse_csv(z.read(z.namelist()[0])))
@@ -104,7 +109,9 @@ def events(f: pd.DataFrame) -> pd.DataFrame:
     f = f.sort_values("t").reset_index(drop=True)
     gap = f["t"].diff().dt.total_seconds().div(3600).round()
     prev = gap.shift(1)
-    hit = (gap < prev) & gap.notna() & prev.notna() & (gap >= 1)
+    # Only real interval steps count: from 8 h or 4 h to 4 h or 1 h. A missing month leaves one long gap followed by the normal one, which
+    # read as "shortened from 1208 h to 8 h" before 2026-11-20 (found in review before any result was read; the 08:05 run saw no data).
+    hit = (gap < prev) & prev.isin([4.0, 8.0]) & gap.isin([1.0, 4.0])
     out, last = [], None
     for i in np.flatnonzero(hit.to_numpy()):
         t = f["t"].iat[i]

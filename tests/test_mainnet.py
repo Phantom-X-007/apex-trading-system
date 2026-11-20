@@ -927,3 +927,11 @@ def test_the_stack_core_runner_on_mainnet_keeps_the_pilot_limits():
     assert kw["targets_path"] == hx.TARGETS and kw["extras"] is se._core_extras and kw["hedge"] is False
     assert kw["limits"].max_gross <= 2.0 and kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03
     assert M.MAINNET_CORE_CARRY_MULT == 3.0
+
+
+def test_an_unknown_mainnet_runner_is_refused_and_the_stack_runners_never_hedge_even_if_the_config_says_so():
+    """2026-11-20 review: any other runner name fell through to the combo path, and hedge: true would have opened a naked HYPE short."""
+    with pytest.raises(ValueError):
+        M.run_kwargs({**M.config(), "runner": "stack_max"})
+    for r in ("stack", "stack_core"):
+        assert M.run_kwargs({**M.config(), "runner": r, "hedge": True})["hedge"] is False

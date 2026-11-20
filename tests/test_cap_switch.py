@@ -84,3 +84,13 @@ def test_a_connection_reset_is_retried_and_a_month_that_keeps_failing_is_skipped
         return R()
     out = cs.download(["XUSDT"], get=get, out=tmp_path, workers=1)
     assert out["rows"] == 1 and out["failed_months"] == 1 and "2025-01" in list(out["first_failures"])[0]
+
+
+def test_a_missing_month_is_not_read_as_an_interval_cut():
+    t = list(pd.date_range("2025-01-01", periods=10, freq="8h")) + list(pd.date_range("2025-03-01", periods=10, freq="8h"))
+    f = pd.DataFrame({"t": t, "rate": [0.0003] * 20})
+    assert len(cs.events(f)) == 0
+    t2 = list(pd.date_range("2025-01-01", periods=10, freq="8h"))
+    t2 += list(pd.date_range(t2[-1] + pd.Timedelta(hours=4), periods=10, freq="4h"))
+    e = cs.events(pd.DataFrame({"t": t2, "rate": [0.0003] * 20}))
+    assert len(e) == 1 and e["from_h"].iat[0] == 8 and e["to_h"].iat[0] == 4

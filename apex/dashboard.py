@@ -16,12 +16,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from . import runner_names as _runner_names
 from . import hl_status
 from .hl_status import BOOKS, XYZ_BOOKS, _age_h, _json
 
 OUT = Path("reports/dashboard.html")
 DOCS_LEDGER = Path("docs/ESTATE_LEDGER.md")
-RUNNERS = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "testnet")   # hl_status.check's order
+RUNNERS = _runner_names.PAPER_RUNNERS + ("testnet",)   # hl_status.check's order, from the one list (2026-11-20 review: four runners were missing)
 CORE_WEEKS, CARRY_WEEKS = 12, 52       # hl_shadow: verdict_core/turbo/yield/floor judge at 12 weeks, verdict_carry (binance_carry) at 52
 ESTATE_WEEKS = 26                      # estate_shadow: every rule's weeks_needed is 26
 XYZ_DEFAULT_WEEKS = 26

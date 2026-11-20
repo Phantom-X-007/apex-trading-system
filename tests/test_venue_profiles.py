@@ -47,9 +47,18 @@ def test_cfd_commission_in_basis_points_matches_the_published_per_lot_charge():
 
 def test_every_profile_says_what_is_unverified_and_nothing_here_can_trade_off_hyperliquid():
     assert vp.unverified("binance") == ["taker_bp", "maker_bp"]
-    assert vp.unverified("icmarkets") == ["triple_swap_weekday", "swap_hour_utc"]
+    assert vp.unverified("icmarkets") == ["triple_swap_weekday", "swap_hour_utc", "swap_local"]
     assert {n for n, p in vp.PROFILES.items() if p.order_path == vp.ORDER_LIVE} == {"hyperliquid"}
     with pytest.raises(KeyError):
         vp.profile("ftx")
     src = open(vp.__file__, encoding="utf-8").read()
     assert "import requests" not in src and "ccxt" not in src          # a table of facts: it can send nothing
+
+
+def test_ic_markets_rollover_follows_new_york_summer_time():
+    """Server midnight is 17:00 New York: 21:00 UTC while the US is on summer time, 22:00 UTC otherwise (2026-11-20 review)."""
+    summer = vp.settlements("icmarkets", D(2026, 7, 13), D(2026, 7, 20))
+    assert [(t.weekday(), t.hour) for t in summer] == [(0, 21), (1, 21), (2, 21), (3, 21), (4, 21)]
+    winter = vp.settlements("icmarkets", D(2026, 11, 16), D(2026, 11, 23))
+    assert {t.hour for t in winter} == {22}
+    assert vp.swap_nights("icmarkets", D(2026, 7, 15, 21)) == 3

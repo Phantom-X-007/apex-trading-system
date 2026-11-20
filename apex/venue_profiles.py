@@ -33,7 +33,8 @@ class VenueProfile:
     hours: str = "24/7"                    # "24/7" or "market"
     order_path: str = ORDER_NONE           # what APEX can do there today
     triple_swap_weekday: Optional[int] = None    # SWAP: the weekday (Mon=0) charged three nights
-    swap_hour_utc: Optional[int] = None    # SWAP: the UTC hour of the daily rollover (broker server midnight)
+    swap_hour_utc: Optional[int] = None    # SWAP: the UTC hour of the daily rollover (broker server midnight), in northern winter
+    swap_local: Optional[Tuple[str, int]] = None   # SWAP: (time zone, hour) of the rollover when it follows a clock that changes for summer
     commission_per_lot_side: Optional[float] = None   # CFD: account-currency commission per standard lot per side
     lot_units: Optional[float] = None      # CFD: base-currency units in one standard lot
     verified: Mapping[str, str] = field(default_factory=dict)    # field -> URL it was checked against
@@ -59,7 +60,7 @@ PROFILES: Dict[str, VenueProfile] = {p.name: p for p in (
     VenueProfile("deribit", "Deribit", ("perp", "future", "option"), FUNDING, 8, taker_bp=5.0, maker_bp=0.0, order_path=ORDER_NONE,
                  notes="Options fee is a share of the underlying, capped at a share of the option price: confirm the schedule before any test."),
     VenueProfile("icmarkets", "IC Markets (MT5, Raw Spread)", ("cfd",), SWAP, None, hours="market", order_path=ORDER_NONE,
-                 triple_swap_weekday=2, swap_hour_utc=22, commission_per_lot_side=3.5, lot_units=100_000.0,
+                 triple_swap_weekday=2, swap_hour_utc=22, swap_local=("America/New_York", 17), commission_per_lot_side=3.5, lot_units=100_000.0,
                  verified={"commission_per_lot_side": ICM_FX, "carry": ICM_COSTS},
                  notes="FX and metals pay commission plus the raw spread; swaps are per lot, long and short differ, read from the terminal. "
                        "Triple-swap weekday and rollover hour are the usual FX convention; confirm per symbol in MT5 (indices and energies differ). "
@@ -97,6 +98,19 @@ def settlements(name: str, start: datetime, end: datetime, interval_h: Optional[
         while t < e:
             out.append(t)
             t += timedelta(hours=k)
+    elif p.carry == SWAP and p.swap_local:
+        # Server midnight is 17:00 in New York (GMT+2 in winter, GMT+3 in summer): 22:00 UTC in winter, 21:00 UTC from March to November.
+        import pandas as pd
+        tz, hour = p.swap_local
+        d = (pd.Timestamp(s).tz_convert(tz) - pd.Timedelta(days=1)).normalize()
+        while True:
+            local = pd.Timestamp(d.year, d.month, d.day, hour).tz_localize(tz)
+            t = local.tz_convert("UTC").to_pydatetime()
+            if t >= e:
+                break
+            if t >= s and local.weekday() < 5:
+                out.append(t)
+            d += pd.Timedelta(days=1)
     elif p.carry == SWAP:
         t = s.replace(hour=p.swap_hour_utc or 0, minute=0, second=0, microsecond=0)
         if t < s:
@@ -113,7 +127,11 @@ def swap_nights(name: str, at: datetime) -> int:
     p = profile(name)
     if p.carry != SWAP:
         raise ValueError(f"{name} charges no swap")
-    d = _utc(at).weekday()
+    if p.swap_local:
+        import pandas as pd
+        d = pd.Timestamp(_utc(at)).tz_convert(p.swap_local[0]).weekday()     # the rollover's own day, in the clock it follows
+    else:
+        d = _utc(at).weekday()
     return 0 if d >= 5 else 3 if d == p.triple_swap_weekday else 1
 
 
@@ -147,7 +165,7 @@ def unverified(name: str) -> List[str]:
     p = profile(name)
     keys = ["interval_h", "anchor_h", "taker_bp", "maker_bp"] if p.carry == FUNDING else ["taker_bp", "maker_bp"]
     if p.carry == SWAP:
-        keys = ["triple_swap_weekday", "swap_hour_utc", "commission_per_lot_side", "carry"]
+        keys = ["triple_swap_weekday", "swap_hour_utc", "swap_local", "commission_per_lot_side", "carry"]
     return [k for k in keys if k not in p.verified]
 
 

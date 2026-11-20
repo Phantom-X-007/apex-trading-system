@@ -2157,6 +2157,7 @@ def main(argv=None) -> int:
         lock = singleton.hold_or_exit("stack_testnet")              # one copy, whichever session started it  # noqa: F841
     runtime_release.record("testnet",[sys.modules[__name__], hx, stack_exec, execution, risk, order_gate, tc])
     retries = 0
+    last_kind: Optional[str] = None
     r: dict = {}
     while True:
         try:
@@ -2176,7 +2177,9 @@ def main(argv=None) -> int:
         now = pd.Timestamp.now(tz="UTC")
         at = now.floor("h") + pd.Timedelta(minutes=LOOP_MINUTE)
         nxt = at if at > now else at + pd.Timedelta(hours=1)
-        retries = retries + 1 if (network_fallback(r) or r.get("status") == "locked") else 0
+        kind = "locked" if r.get("status") == "locked" else ("net" if network_fallback(r) else None)
+        retries = retries + 1 if kind and kind == last_kind else (1 if kind else 0)   # counted per kind (2026-11-20 review): a lock streak
+        last_kind = kind                                                              # must not make one network failure look like an hour
         if retries:
             http_keepalive.reset()                                 # a socket or session left broken by the drop is not used again
         if retries > NET_RETRIES and r.get("status") != "locked":   # an hour and more of it: this process may be what is broken (2026-11-19:
