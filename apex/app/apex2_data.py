@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -38,7 +39,7 @@ TREASURY = Path("state/treasury")
 _cache: Dict[str, tuple] = {}
 
 CANDLE_TTL_S = 60.0
-CANDLE_READS_MIN = 30          # new reads of the exchange a minute, all coins together: a page (or a team link) asking for coin after coin waits
+CANDLE_READS_MIN = 8           # new reads of the exchange a minute, all coins together: a page (or a team link) asking for coin after coin waits
 # How far back each interval reads: about 150 to 400 bars, enough to see the trend around our fills without a heavy answer.
 CANDLE_SPAN = {"15m": timedelta(days=3), "1h": timedelta(days=10), "4h": timedelta(days=45), "1d": timedelta(days=365)}
 _COIN = re.compile(r"^[A-Za-z0-9]{1,20}(?::[A-Za-z0-9]{1,20})?$")       # BTC, kPEPE, xyz:GOLD (a builder market)
@@ -276,10 +277,11 @@ def candles(coin: str, interval: str = "1h", post: Optional[Callable[[dict], obj
     hit = _cache.get(k)
     if hit and time.time() - hit[0] < CANDLE_TTL_S:
         return hit[1]
-    reads = [t for t in _cache.get("candle_reads", (0, []))[1] if time.time() - t < 60]
-    if len(reads) >= CANDLE_READS_MIN:
-        return {"ok": False, "coin": coin, "interval": interval, "error": f"{CANDLE_READS_MIN} price reads in the last minute already: try again shortly"}
-    _cache["candle_reads"] = (time.time(), reads + [time.time()])
+    with _CANDLE_LOCK:                                        # 2026-11-20 security review: one budget for every caller and thread
+        reads = [t for t in _cache.get("candle_reads", (0, []))[1] if time.time() - t < 60]
+        if len(reads) >= CANDLE_READS_MIN:
+            return {"ok": False, "coin": coin, "interval": interval, "error": f"{CANDLE_READS_MIN} price reads in the last minute already: try again shortly"}
+        _cache["candle_reads"] = (time.time(), reads + [time.time()])
     end = int(now_ms if now_ms is not None else time.time() * 1000)
     start = end - int(CANDLE_SPAN[interval].total_seconds() * 1000)
     res: dict = {"coin": coin, "interval": interval, "source": "Hyperliquid mainnet public candles (candleSnapshot)",
@@ -325,7 +327,37 @@ def _triage(idea: dict) -> dict:
     return {"status": "not triaged", "why": None}
 
 
+_CANDLE_LOCK = threading.Lock()
+READ_TTL_S = 60.0                # ideas and shocks are read from disk at most once a minute for every caller (security review, 2026-11-20)
+MAX_FILE_BYTES = 20_000_000      # a file larger than this is skipped, never read whole into memory
+
+
+def _once_a_minute(key: str, fn):
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < READ_TTL_S:
+        return hit[1]
+    res = fn()
+    _cache[key] = (time.time(), res)
+    return res
+
+
 def ideas(folder: Path = None, limit: int = 300) -> dict:
+    if folder is None:
+        try:                                                   # a new run file changes the folder's time: read again at once
+            stamp = Path(IDEAS).stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        return _once_a_minute(f"ideas:{limit}:{IDEAS}:{stamp}", lambda: _ideas(IDEAS, limit))
+    return _ideas(folder, limit)
+
+
+def shocks(folder: Path = None, now: Optional[datetime] = None, hours: int = SHOCK_HOURS) -> list:
+    if folder is None and now is None:
+        return _once_a_minute(f"shocks:{hours}:{SHOCKS}", lambda: _shocks(SHOCKS, None, hours))
+    return _shocks(folder, now, hours)
+
+
+def _ideas(folder: Path = None, limit: int = 300) -> dict:
     """Every queued idea across the mill's runs, newest run first and each name once (a tandem run re-ranks an earlier queue, so its copy
     with the review wins), with the runs and the desk notes. Unregistered hypotheses: none is a trial."""
     folder = Path(folder or IDEAS)
@@ -333,7 +365,7 @@ def ideas(folder: Path = None, limit: int = 300) -> dict:
         return {"source": folder.as_posix(), "runs": [], "ideas": [], "notes": [], "missing": True}
     runs, out, seen = [], [], set()
     for f in sorted(folder.glob("*.json"), reverse=True):
-        d = _read(f)
+        d = _read(f) if f.stat().st_size <= MAX_FILE_BYTES else None
         if not d:
             runs.append({"file": f.name, "error": "unreadable"})
             continue
@@ -350,14 +382,14 @@ def ideas(folder: Path = None, limit: int = 300) -> dict:
     for f in sorted(folder.glob("notes_*.md"), reverse=True)[:20]:
         try:
             notes.append({"file": f.name, "mtime": datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
-                          "text": f.read_text(encoding="utf-8")[:6000]})
+                          "text": f.open(encoding="utf-8", errors="replace").read(6000)})
         except OSError:
             continue
     return {"source": folder.as_posix(), "runs": runs, "ideas": out[:limit], "total": len(out), "notes": notes}
 
 
 # ------------------------------------------------------------------------------------------------ the shock recorder
-def shocks(folder: Path = None, now: Optional[datetime] = None, hours: int = SHOCK_HOURS) -> list:
+def _shocks(folder: Path = None, now: Optional[datetime] = None, hours: int = SHOCK_HOURS) -> list:
     """The shock recorder's events of the last `hours`, newest first: {type, coin, size, source, detected_at, links} as apex/shocks.py
     writes them, plus the file each came from. No folder: []. An event with no readable detected_at cannot be placed in time and is left out."""
     folder = Path(folder or SHOCKS)
@@ -371,6 +403,8 @@ def shocks(folder: Path = None, now: Optional[datetime] = None, hours: int = SHO
         if f.stem < first:
             continue
         try:
+            if f.stat().st_size > MAX_FILE_BYTES:
+                continue
             text = f.read_text(encoding="utf-8")
         except OSError:
             continue

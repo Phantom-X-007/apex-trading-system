@@ -477,6 +477,9 @@ if __name__ == "__main__":
             if not addr:
                 return {"status": "skipped", "why": "HL_TESTNET_ADDRESS is not set in this process"}
             runner = (Path("state/testnet/runner.txt").read_text(encoding="utf-8").strip() if Path("state/testnet/runner.txt").exists() else "stack")
+            from apex import runner_names as rn
+            if runner not in rn.STACK_RUNNERS:                         # a name from a file never goes into a path unchecked (security review)
+                return {"status": "skipped", "why": f"runner.txt names no known runner ({runner[:40]!r})"}
             rep = lr.run(addr, Path(f"state/hl_core_exec/{runner}/testnet/journal.jsonl"), hours=24, testnet=True)
             return {"line": rep.get("line")}
         isolated("ledger_recon", ledger_recon)

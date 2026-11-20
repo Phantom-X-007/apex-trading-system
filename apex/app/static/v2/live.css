@@ -1,0 +1,75 @@
+/* APEX Control Center 2.0 — the live layer (live.js): ticker tape, LIVE dot and countdowns, sparklines, heatmap, movers, source tips.
+   Same palette as app.css. Motion is transform and opacity only (no layout per frame), and none at all under prefers-reduced-motion. */
+.lv-bar { position: sticky; top: 0; z-index: 15; margin: -8px -4px 0; padding: 6px 4px 6px; background: rgba(6,7,6,.94); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line2); display: flex; flex-direction: column; gap: 4px; }
+/* the positions card, once live.js adds its Live column, takes the whole row so no column hides behind a scroll on a desk screen */
+.row > .card.lv-wide-card { flex: 1 1 100%; }
+.lv-tape { overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--card); -webkit-mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); }
+.lv-track { display: flex; width: max-content; will-change: transform; }
+.lv-track.run { animation: lv-scroll var(--lv-dur, 40s) linear infinite; }
+.lv-tape:hover .lv-track.run, .lv-bar.paused .lv-track.run { animation-play-state: paused; }
+@keyframes lv-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+.lv-item { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 14px; color: var(--text2); white-space: nowrap; border-right: 1px solid var(--line2); border-radius: 6px; font-size: 13px; }
+.lv-item b { color: var(--text); font-weight: 650; letter-spacing: .02em; }
+.lv-item.held b { color: var(--acid); }
+.lv-item .lv-px { color: var(--text); padding: 1px 3px; border-radius: 4px; }
+.lv-item:hover { background: var(--hover); color: var(--text); }
+.lv-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--soft); min-height: 22px; padding: 0 4px; }
+.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; }
+.lv-cd { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--soft); }
+.lv-hint { color: var(--muted); margin-left: auto; }
+.lv-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; position: relative; }
+.lv-dot.ok { background: var(--acid); }
+.lv-dot.warn { background: var(--amber); }
+.lv-dot.bad { background: var(--danger); }
+.lv-dot.pause { background: var(--info); }
+.lv-dot.pulse::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--acid); animation: lv-pulse 1.6s ease-out infinite; }
+@keyframes lv-pulse { from { transform: scale(1); opacity: .7; } to { transform: scale(2.8); opacity: 0; } }
+
+/* positions: the live column */
+td.lv-live { white-space: nowrap; }
+.lv-live .lv-pct { display: inline-block; min-width: 62px; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.lv-spark { width: 64px; height: 18px; vertical-align: middle; margin-left: 6px; }
+.lv-spark path { fill: none; stroke-width: 1.4; vector-effect: non-scaling-stroke; stroke: var(--soft); }
+.lv-spark.up path { stroke: var(--up); }
+.lv-spark.down path { stroke: var(--down); }
+[data-live], td.lv-live, .lv-item { border-radius: 6px; }
+
+/* heatmap: size is exposure, colour is P&L */
+.lv-heat { position: relative; height: 320px; border-radius: 10px; overflow: hidden; background: var(--raise); }
+.lv-tile { position: absolute; box-sizing: border-box; border: 1px solid var(--bg); padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; overflow: hidden; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.6); transition: background-color .6s; }
+.lv-tile b { font-size: 13px; font-weight: 700; }
+.lv-tile .num { font-size: 12.5px; }
+.lv-tile .up, .lv-tile .down { color: #fff; }
+.lv-tile.short { box-shadow: inset 0 -3px 0 var(--info); }
+.lv-tile:hover { outline: 2px solid var(--acid); outline-offset: -2px; z-index: 1; color: #fff; }
+
+/* movers */
+.lv-mv { display: flex; flex-direction: column; gap: 8px; }
+.lv-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.lv-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 999px; background: var(--raise); color: var(--text2); font-size: 13px; white-space: nowrap; }
+.lv-chip b { color: var(--text); }
+.lv-chip:hover { border-color: var(--acid); color: var(--text); }
+
+/* where a number comes from */
+.lv-tip { position: fixed; z-index: 70; max-width: 300px; padding: 8px 10px; border-radius: 8px; background: var(--raise); border: 1px solid var(--edge); color: var(--text2); font-size: 12px; line-height: 1.4; pointer-events: none; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+.lv-tip[hidden] { display: none; }
+[data-lv-src] { cursor: help; }
+a[data-lv-src] { cursor: pointer; }
+
+@media (max-width: 699px) {
+  .main > header.top { order: -1; }                 /* the phone: logo, title and the money switch first, then the tape (sticky) */
+  .lv-bar { margin: 0 -6px; }
+  .lv-status { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; }
+  .lv-status::-webkit-scrollbar { display: none; }
+  .lv-item { min-height: 44px; padding: 0 12px; }
+  .lv-wide { display: none; }
+  .lv-heat { height: 240px; }
+  .lv-chip { min-height: 44px; }
+  .lv-spark { width: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lv-tape { overflow-x: auto; -webkit-mask-image: none; mask-image: none; }
+  .lv-track.run { animation: none; }
+  .lv-dot.pulse::after { animation: none; display: none; }
+  .lv-tile { transition: none; }
+}

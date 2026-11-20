@@ -277,7 +277,8 @@ def reconcile(address: str, journal: Path, t0_ms: int, t1_ms: int, post: Callabl
         parts.append(Part("equity_level", None, None, None, tolerance(scale), UNKNOWN, "only for a unified account"))
     flagged = [p.name for p in parts if p.status == FLAG]
     unknown = [p.name for p in parts if p.status == UNKNOWN]
-    return {"address": address, "testnet": testnet, "mode": mode, "from_ms": int(t0_ms), "to_ms": int(t1_ms), "checked_at_ms": now_ms,
+    # the address is shortened: this file goes to the evidence backup (security review, 2026-11-20)
+    return {"address": (address[:6] + "…" + address[-4:]) if len(address) > 12 else address, "testnet": testnet, "mode": mode, "from_ms": int(t0_ms), "to_ms": int(t1_ms), "checked_at_ms": now_ms,
             "ledger": led, "parts": [asdict(p) for p in parts], "flagged": flagged, "unknown": unknown, "errors": errors,
             "status": FLAG if flagged else (UNKNOWN if len(unknown) == len(parts) else OK),
             "tolerance": {"abs_usd": TOL_ABS_USD, "rel_of_equity": TOL_REL}}

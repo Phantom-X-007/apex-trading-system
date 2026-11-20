@@ -238,7 +238,15 @@ if ($utc.Hour -ge 2 -and -not $handedOver) {
 # The Control Center (2026-11-20): started here when it is not running, so a crash, a reboot or a restart for new code brings it back
 # within 15 minutes without anyone opening "APEX Control Center.bat". The owner's own "Stop app" writes state\app\APP_OFF and keeps it
 # off; the next double-click of the .bat clears it. It serves on 127.0.0.1 only, as when started by hand.
-if (-not (Test-Path (Join-Path $root "state\app\APP_OFF")) -and -not (Running "apex.app")) {
+# Seen by its port, not a lock: the app holds none, and only one process can listen on 127.0.0.1:8765 (singleton test, 2026-11-20).
+$appUp = $false
+try {
+    $tcp = New-Object Net.Sockets.TcpClient
+    $wait = $tcp.BeginConnect("127.0.0.1", 8765, $null, $null)
+    $appUp = $wait.AsyncWaitHandle.WaitOne(2000) -and $tcp.Connected
+    $tcp.Close()
+} catch { $appUp = $false }
+if (-not (Test-Path (Join-Path $root "state\app\APP_OFF")) -and -not $appUp) {
     Note "Control Center not running: starting it"
     Launch "apex.app" "logs\app.log"
 }

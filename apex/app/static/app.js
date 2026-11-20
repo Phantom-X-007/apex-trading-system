@@ -235,6 +235,7 @@ const PHRASE = {
   "dynamic.switch": (p) => (p.value === "in" || p.value === "out" ? `SWITCH ${p.target} ${p.value.toUpperCase()}` : null),
   "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : null),
   "mainnet.approve": (p) => `APPROVE ${p.target}`,
+  "testnet.reset": () => "RESET TESTNET",                 // the server has always asked for it; the page never did, so Reset was refused (2026-11-20)
 };
 function describe(action, p) {
   const t = p.target ? runnerLabel(p.target) : "";

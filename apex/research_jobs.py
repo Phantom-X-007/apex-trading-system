@@ -47,6 +47,7 @@ RESEARCH = {
     "funding_exits": (["-m", "apex.cross_venue", "exits"], ["--open-holdout"]),      # HL_EDGE 116, cluster 287 (opens only after 270 passes)
     "meme_perps": (["-m", "apex.meme_perps", "run"], ["--open-holdout"]),            # HL_EDGE 117, cluster 288
     "vol_premium": (["-m", "apex.vol_premium", "run"], ["--open-holdout"]),          # HL_EDGE 118, cluster 289: a PROXY (Black-Scholes at BVOL)
+    "cap_study": (["-m", "apex.cap_study", "run"], ["--open-holdout"]),              # HL_EDGE 119: the mainnet per-coin cap, 25 % to 3 %
     "idea_mill_breed": (["-m", "apex.idea_mill", "--from", "state/ideas/20261120T064239Z.json", "--breed", "20", "--notes", "state/ideas/notes_20261120b.md"], None),
     "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
 }

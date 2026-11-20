@@ -199,7 +199,7 @@ def test_run_writes_the_one_file(tmp_path):
     out = tmp_path / "state" / "fund" / "ledger_verify.json"
     rep = R.run(ADDR, good_journal(tmp_path), hours=2, post=fake(av_hist=[[0, 1000.0]]), out=out, now_ms=T0 + 2 * H)
     saved = json.loads(out.read_text(encoding="utf-8"))
-    assert saved["line"] == rep["line"] and saved["address"] == ADDR
+    assert saved["line"] == rep["line"] and saved["address"] == ADDR[:6] + "…" + ADDR[-4:]          # shortened: the file goes to the evidence backup
 
 
 def test_status_line_not_run():

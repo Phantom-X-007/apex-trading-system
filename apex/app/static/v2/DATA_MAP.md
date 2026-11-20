@@ -6,9 +6,9 @@ Every figure comes from a GET route in `apex/app/server.py` (all need the `X-APE
 the age of the read (account `read_ms`, runner `ran_age_s`, or the time the answer arrived). The page opens from the
 copy kept in `localStorage` (`apex2.c:<path>`; the desk is slimmed first) and marks it "saved copy, refreshing".
 
-Controls: only `runner.halt`, `runner.flatten`, `mainnet.halt`, `mainnet.flatten`, `job.run`, `health.refresh`
-(POST `/api/control`), with the classic page's own confirmation text and typed phrases. No order, arm, approve,
-gear, config or money-moving action exists in v2.
+Controls (2026-11-20): exactly the classic page's actions (`V2_ACTIONS`, POST `/api/control`), with its own confirmation text and typed
+phrases (`PHRASE` and `describe()` copied verbatim), and Stop app (POST `/api/shutdown`, on the PC and for the owner only). No action the
+classic page lacks. Where each classic page, panel, control and read now lives: `PARITY.md` beside this file.
 
 The money switch is kept by one rule (tests/test_app_v2.py checks it): only `acc()` reads an account of the desk
 (`desk.live` or `desk.mainnet`, picked by the switch), and only `stopsFor()` reads the exchange stops (`apex2.stops.testnet`

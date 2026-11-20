@@ -1,5 +1,6 @@
 """APEX Control Center 2.0 (apex/app/static/v2): served beside the classic page with the same token, reads only routes the server has,
-sends only controls the classic page already sends (with the classic page's own confirmation text), and loads nothing from outside."""
+sends exactly the controls the classic page sends (with the classic page's own confirmation text and typed phrases) and no other, has a
+place for every classic page, and loads nothing from outside. Owner, 2026-11-20: "make sure nothing is lost from the first panel"."""
 from __future__ import annotations
 
 import json
@@ -43,6 +44,7 @@ def test_v2_is_served_with_the_token_and_its_files_only(server):
         assert f'<meta name="apex-token" content="{TOKEN}">' in html and "{{TOKEN}}" not in html
         assert '<meta name="apex-role" content="owner">' in html
         assert re.search(r'src="/v2/app\.js\?v=\d+"', html) and re.search(r'href="/v2/app\.css\?v=\d+"', html)
+        assert re.search(r'src="/v2/live\.js\?v=\d+"', html) and re.search(r'href="/v2/live\.css\?v=\d+"', html)   # the live layer, versioned the same way
         assert 'href="/"' in html and "Classic view" in html                 # the way back
     code, body, h = _req(server, "/v2/app.js?v=1")
     assert code == 200 and h["Content-Type"].startswith("text/javascript") and b"V2_ACTIONS" in body and "immutable" in h["Cache-Control"]
@@ -74,38 +76,45 @@ def test_every_api_path_the_page_reads_is_a_server_route():
     paths = set(re.findall(r'"(/api/[a-zA-Z0-9_/]+)"', JS))
     assert paths, "no API paths found"
     routes = set(S.routes())
-    posts = {"/api/control"}
-    missing = sorted(p for p in paths if p not in routes and p not in posts)
+    posts = {"/api/control", "/api/shutdown"}
+    special = {"/api/phone"}                                                   # served before the routes table: owner only, it carries the links
+    missing = sorted(p for p in paths if p not in routes and p not in posts and p not in special)
     assert not missing, f"v2 reads paths the server does not serve: {missing}"
-    assert "/api/shutdown" not in paths and "/api/phone" not in paths
-    assert set(re.findall(r'post\(\s*"([^"]+)"', JS)) == {"/api/control"}
+    assert set(re.findall(r'post\(\s*"([^"]+)"', JS)) == posts == set(re.findall(r'post\(\s*"([^"]+)"', OLD_JS))
+    old = set(re.findall(r'"(/api/[a-zA-Z0-9_/]+)"', OLD_JS))                  # parity: every read of the classic page is read here too
+    assert old <= paths, f"the classic page reads what v2 does not: {sorted(old - paths)}"
 
 
 # ------------------------------------------------------------------------------------------------ no new control
-def test_v2_sends_only_controls_the_classic_page_already_has():
-    allowed = _v2_actions()
+def test_v2_sends_exactly_the_classic_pages_controls():
+    allowed, classic = _v2_actions(), _called_actions(OLD_JS) - {"action"}
     named = set(re.findall(r'"([a-z_]+(?:\.[a-z_]+)?)"', JS)) & set(C.ACTIONS)      # every control action the page names anywhere
     assert named <= allowed, f"named but not in V2_ACTIONS: {named - allowed}"
-    assert _called_actions(JS) - {"action"} <= allowed
-    assert allowed <= _called_actions(OLD_JS), f"not in the classic page: {allowed - _called_actions(OLD_JS)}"
+    assert allowed == classic, f"missing here: {classic - allowed}; not in the classic page: {allowed - classic}"
     assert allowed <= set(C.ACTIONS)
-    never = {"mainnet.arm", "mainnet.approve", "mainnet.config", "mainnet.disarm", "testnet.gear", "testnet.gear_glide", "testnet.force",
-             "testnet.reset", "testnet.runner", "testnet.clear_refused", "testnet.leverage_auto", "book.command", "dynamic.mode", "dynamic.switch",
-             "phone", "alerts", "portfolio"}
-    assert not (allowed & never) and not (named & never)
     assert "if (!V2_ACTIONS.includes(action))" in JS                           # the page itself refuses anything else
 
 
+def test_every_classic_control_action_is_sent_from_a_v2_panel():
+    sent = _called_actions(JS) - {"action"}
+    classic = _called_actions(OLD_JS) - {"action"}
+    assert classic <= sent, f"a classic control with no button here: {sorted(classic - sent)}"
+    assert sent <= classic, f"v2 sends an action the classic page does not: {sorted(sent - classic)}"
+
+
 def _case(js: str, action: str) -> str:
-    m = re.search(r'case "' + re.escape(action) + r'":\n(.*?)(?=\n    case "|\n    default:)', js, re.S)
+    m = re.search(r'case "' + re.escape(action) + r'":( \{)?\n(.*?)(?=\n    case "|\n    default:)', js, re.S)
     assert m, f"no describe case for {action}"
-    return m.group(1).strip()
+    return m.group(2).strip()
 
 
 def test_the_confirmation_text_and_phrases_are_the_classic_pages():
     for a in _v2_actions() - {"health.refresh"}:                              # the classic page has no own text for health.refresh either
         assert _case(JS, a) == _case(OLD_JS, a), a
-    for a in ("runner.flatten", "mainnet.flatten"):
+    old_phrases = re.findall(r'^  "([a-z_.]+)": \((?:p)?\) =>', OLD_JS, re.M)
+    assert old_phrases and set(old_phrases) == set(re.findall(r'^  "([a-z_.]+)": \((?:p)?\) =>', JS, re.M))
+    assert "testnet.reset" in old_phrases                                     # the phrase the server asks for (controls.py), 2026-11-20
+    for a in old_phrases:                                                     # every typed phrase, the classic page's own line
         line = re.search(r'^  "' + re.escape(a) + r'": .*$', JS, re.M).group(0)
         assert line in OLD_JS, a
     body = lambda js, name: re.search(r"function " + name + r"\(.*?\n}\n", js, re.S).group(0)
@@ -115,20 +124,29 @@ def test_the_confirmation_text_and_phrases_are_the_classic_pages():
 
 def test_no_order_or_money_moving_path():
     low = JS.lower()
-    for word in ("/exchange", "withdraw(", "placeorder", "\"order\"", "arm_phrase"):
+    for word in ("/exchange", "withdraw(", "placeorder", "\"order\""):
         assert word not in low, word
+    # arming is the classic page's flow: the phrase the server names, typed in the confirmation box (PHRASE["mainnet.arm"] is p._phrase)
+    assert 'act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }' in JS and 'act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }' in OLD_JS
+    # the mainnet settings carry the classic page's three fields and nothing else (no stop, limit or weight can be written)
+    calls = re.findall(r'control\("mainnet\.config", \{ value: \{ (.*?) \} \}\)', JS)
+    assert len(calls) == 1 and re.findall(r"(\w+):", calls[0]) == ["address", "agent_address", "cap_usd"]
 
 
 # ------------------------------------------------------------------------------------------------ nothing from outside this PC
-@pytest.mark.parametrize("name", ["index.html", "app.js", "app.css"])
+@pytest.mark.parametrize("name", ["index.html", "app.js", "app.css", "live.js", "live.css"])
 def test_nothing_is_loaded_from_another_host(name):
     text = (V2 / name).read_text(encoding="utf-8")
     for url in re.findall(r"(?:https?:)?//[A-Za-z0-9.\-]+(?::\d+)?", text):
         host = url.split("//", 1)[1].split(":")[0]
+        # the classic Phones page's own outgoing link (opened by the owner in a new tab) and a placeholder: nothing is fetched from either
+        if name == "app.js" and host in ("tailscale.com", "hc-ping.com"):
+            continue
         assert host in ("127.0.0.1", "localhost"), f"{name} names {url}"
+    assert "fetch(\"http" not in text and "url(http" not in text
     assert "@import" not in text and "fonts.googleapis" not in text
     if name == "index.html":
-        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == ["/v2/app.js"]
+        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == ["/v2/app.js", "/v2/live.js"]
         assert "<script>" not in text                                          # the server's policy allows no inline script
 
 
@@ -136,7 +154,7 @@ def test_the_page_parses():
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
-    r = subprocess.run([node, "--check", str(V2 / "app.js")], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([node, "--check", str(V2 / "app.js")], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
 
 
@@ -270,13 +288,13 @@ def _rendered(tmp_path) -> dict:
     import time
     (tmp_path / "h.js").write_text(HARNESS, encoding="utf-8")
     (tmp_path / "fx.json").write_text(json.dumps(_fixtures(int(time.time() * 1000))), encoding="utf-8")
-    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
 
 def _nav(html: str) -> tuple:
-    m = re.search(r'Net asset value</abbr></span><span class="big">(.*?)</span>.*?<span class="src[^"]*">(.*?) · ', html, re.S)
+    m = re.search(r'Net asset value</abbr></span><span class="big"[^>]*>(.*?)</span>.*?<span class="src[^"]*">(.*?) · ', html, re.S)
     assert m, html[:400]
     return m.group(1), m.group(2)
 
@@ -341,7 +359,7 @@ def test_the_connected_panels_draw_from_their_reads(tmp_path):
     fx["/api/portfolio"] = {"accounts": []}
     (tmp_path / "h.js").write_text(HARNESS_PAGES, encoding="utf-8")
     (tmp_path / "fx.json").write_text(json.dumps(fx), encoding="utf-8")
-    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
     t = out["testnet"]
@@ -368,7 +386,7 @@ def test_a_failed_price_read_says_why_and_draws_no_line(tmp_path):
     fx["/api/candles?coin=TNCOIN&interval=1h"] = {"ok": False, "error": "URLError: timed out"}
     (tmp_path / "h.js").write_text(HARNESS_PAGES, encoding="utf-8")
     (tmp_path / "fx.json").write_text(json.dumps(fx), encoding="utf-8")
-    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     coin = json.loads(r.stdout)["testnet"]["coin"]
     assert "Price history unavailable" in coin and "URLError: timed out" in coin and "<svg" not in coin.split("Fills on")[0]
@@ -391,7 +409,10 @@ def test_every_section_has_plain_english_help_with_all_three_parts():
             assert len(pair) == 2 and all(isinstance(x, str) for x in pair) and len(pair[0]) > 3 and len(pair[1]) > 30, (sid, pair)
     # the help names the panels the script really draws: a renamed panel must not leave its help describing nothing
     for name in ("Net asset value", "Drawdown", "Exposure", "What needs you", "Open positions", "Recent fills", "Shock feed", "Trial count",
-                 "Stop everything", "Exchange stop on every leg", "Stops sized by weight", "Capital rotation", "Your setup checklist", "Status check", "Always running"):
+                 "Stop everything", "Exchange stop on every leg", "Stops sized by weight", "Capital rotation", "Your setup checklist", "Status check", "Always running",
+                 "All accounts", "Performance", "Closed trades", "Testnet account", "Model books", "Stacks and shares", "Runners", "Forward tests", "Paper scoring",
+                 "Stat arb", "Fund and crypto book", "Research and registry", "Exposure", "Execution costs", "Liquidity", "Go live", "Portfolio", "Phones and alerts", "Guide",
+                 "Stop the Control Center"):
         assert name.lower() in JS.lower(), f"{name} is not on the page"
         assert any(name.lower() in p[0].lower() for h in g["sections"].values() for p in h["panels"]), f"{name} has no help"
 
@@ -522,12 +543,406 @@ def test_risk_shows_the_stop_sizing_read_only_and_never_a_control_for_it(tmp_pat
     fx["/api/apex2"]["stops"]["mainnet"].update({"by_weight": True, "leg_loss": 0.005})
     (tmp_path / "h.js").write_text(HARNESS, encoding="utf-8")
     (tmp_path / "fx.json").write_text(json.dumps(fx), encoding="utf-8")
-    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([node, str(tmp_path / "h.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
     text = re.sub(r"<[^>]+>", " ", out["live"]["risk"])
     assert "at most 0.5% of the account per position" in text
     assert "Stops sized by weight" in text and "by_weight" not in out["live"]["risk"]
     assert "Stops sized by weight" not in re.sub(r"<[^>]+>", " ", out["testnet"]["risk"])    # the testnet copy does not read these keys
-    assert "exch_stop_by_weight" not in JS and "exch_stop_leg_loss" not in JS and "mainnet.config" not in JS                              # nothing in the page can write them
+    assert "exch_stop_by_weight" not in JS and "exch_stop_leg_loss" not in JS                              # nothing in the page can write them
+    assert re.findall(r'control\("mainnet\.config", \{ value: \{ (.*?) \} \}\)', JS) == ['address: $("#mn-addr").value.trim(), agent_address: $("#mn-agent").value.trim(), cap_usd: Number($("#mn-cap").value)']
     assert not re.search(r'data-act="[^"]*(?:stop|weight|leg)', JS)
+
+
+# ------------------------------------------------------------------------------------------------ 2026-11-20: the live layer (live.js)
+LIVE_JS = (V2 / "live.js").read_text(encoding="utf-8")
+
+
+def test_live_js_reads_only_the_stream_and_sends_nothing():
+    assert set(re.findall(r'"(/api/[a-zA-Z0-9_/]+)', LIVE_JS)) == {"/api/stream"}
+    assert "/api/stream" in S.routes()
+    assert re.findall(r"\bfetch\(([^,]+),", LIVE_JS) == ["STREAM", 'STREAM + "?once=1"']
+    low = LIVE_JS.lower()
+    for word in ("method:", "post(", "/api/control", "data-act", "xmlhttprequest", "websocket", "eventsource(", "sendbeacon", "import(", "localstorage"):
+        assert word not in low, word
+    assert LIVE_JS.count('"X-APEX-Token": TOKEN') == 2                     # both reads carry the page's token, as app.js's do
+    assert "prefers-reduced-motion" in LIVE_JS and "prefers-reduced-motion" in (V2 / "live.css").read_text(encoding="utf-8")
+    assert "requestAnimationFrame" in LIVE_JS and "MutationObserver" in LIVE_JS
+
+
+def test_live_js_parses():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    r = subprocess.run([node, "--check", str(V2 / "live.js")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+
+
+# A small DOM: enough HTML parsing, selectors (tag, #id, .class, [attr], [attr="v"], descendant) and events for live.js, run on the
+# Trade and Home pages exactly as app.js draws them (rendered first by HARNESS above).
+LIVE_HARNESS = r"""
+const fs = require("fs"), vm = require("vm");
+const VOID = new Set(["br", "img", "input", "meta", "link", "hr", "wbr", "col", "source"]);
+const unesc = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+class N {
+  constructor(tag, text) { this.tagName = tag ? tag.toUpperCase() : "#text"; this.nodes = []; this.parentNode = null; this.attrs = {}; this.text = text || "";
+    this.style = { setProperty(k, v) { this[k] = v; } }; this.hidden = false; this.anims = 0; this.ls = {}; }
+  get children() { return this.nodes.filter((n) => n.tagName !== "#text"); }
+  get firstChild() { return this.nodes[0] || null; }
+  get id() { return this.attrs.id || ""; } set id(v) { this.attrs.id = String(v); }
+  get className() { return this.attrs.class || ""; } set className(v) { this.attrs.class = String(v); }
+  get content() { return this.attrs.content; }
+  get dataset() { const d = {}; for (const [k, v] of Object.entries(this.attrs)) if (k.startsWith("data-")) d[k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = v; return d; }
+  get classList() { const n = this; const l = () => n.className.split(/\s+/).filter(Boolean);
+    return { contains: (c) => l().includes(c), add: (c) => { if (!l().includes(c)) n.className = l().concat([c]).join(" "); }, remove: (c) => { n.className = l().filter((x) => x !== c).join(" "); } }; }
+  setAttribute(k, v) { this.attrs[k] = String(v); } getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  appendChild(c) { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.nodes.push(c); return c; }
+  insertBefore(c, ref) { if (!ref) return this.appendChild(c); if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.nodes.splice(this.nodes.indexOf(ref), 0, c); return c; }
+  removeChild(c) { const i = this.nodes.indexOf(c); if (i >= 0) this.nodes.splice(i, 1); c.parentNode = null; return c; }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  get textContent() { return this.tagName === "#text" ? unesc(this.text) : this.nodes.map((n) => n.textContent).join(""); }
+  set textContent(v) { this.nodes = []; if (String(v)) this.appendChild(new N(null, String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;"))); }
+  get innerHTML() { return this.nodes.map((n) => n.outer()).join(""); }
+  set innerHTML(h) { this.nodes.forEach((n) => (n.parentNode = null)); this.nodes = []; parse(String(h), this); if (this === VIEW) mutated(); }
+  outer() { if (this.tagName === "#text") return this.text; const t = this.tagName.toLowerCase(), a = Object.entries(this.attrs).map(([k, v]) => ` ${k}="${v}"`).join("");
+    return VOID.has(t) ? `<${t}${a}>` : `<${t}${a}>${this.innerHTML}</${t}>`; }
+  all() { const out = []; const walk = (n) => { for (const c of n.children) { out.push(c); walk(c); } }; walk(this); return out; }
+  querySelectorAll(sel) { return this.all().filter((e) => sel.split(",").some((s) => matches(e, s.trim(), this))); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  closest(sel) { for (let e = this; e && e.tagName; e = e.parentNode) if (e.tagName !== "#DOC" && matches(e, sel)) return e; return null; }
+  animate() { this.anims++; return {}; }
+  addEventListener(k, f) { (this.ls[k] = this.ls[k] || []).push(f); }
+  get clientWidth() { return 0; } get clientHeight() { return 0; }
+}
+function parse(h, root) {
+  const st = [root], re = /<!--[\s\S]*?-->|<\/([a-zA-Z][\w:-]*)\s*>|<([a-zA-Z][\w:-]*)((?:\s+[^\s=>\/]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = re.exec(h))) {
+    const top = st[st.length - 1];
+    if (m[1]) { const t = m[1].toUpperCase(); for (let i = st.length - 1; i > 0; i--) if (st[i].tagName === t) { st.length = i; break; } }
+    else if (m[2]) { const e = new N(m[2]); for (const a of (m[3] || "").matchAll(/([^\s=]+)(?:="([^"]*)")?/g)) e.attrs[a[1]] = a[2] === undefined ? "" : a[2];
+      top.appendChild(e); if (!m[4] && !VOID.has(m[2].toLowerCase())) st.push(e); }
+    else if (m[5]) top.appendChild(new N(null, m[5]));
+  }
+}
+function compound(e, s) {
+  const m = s.match(/^([a-zA-Z0-9*]*)((?:[#.][\w-]+|\[[^\]]+\])*)$/);
+  if (!m) throw new Error("selector not supported: " + s);
+  if (m[1] && m[1] !== "*" && e.tagName !== m[1].toUpperCase()) return false;
+  for (const p of m[2].match(/[#.][\w-]+|\[[^\]]+\]/g) || []) {
+    if (p[0] === "#" && e.id !== p.slice(1)) return false;
+    if (p[0] === "." && !e.classList.contains(p.slice(1))) return false;
+    if (p[0] === "[") { const a = p.slice(1, -1).match(/^([\w-]+)(?:="?([^"]*)"?)?$/); const v = e.getAttribute(a[1]); if (v === null || (a[2] !== undefined && v !== a[2])) return false; }
+  }
+  return true;
+}
+function matches(e, sel, scope) {
+  const parts = sel.trim().split(/\s+/);
+  if (!compound(e, parts[parts.length - 1])) return false;
+  let i = parts.length - 2, a = e.parentNode;
+  while (i >= 0 && a && a !== scope && a.tagName !== "#DOC") { if (compound(a, parts[i])) i--; a = a.parentNode; }
+  return i < 0;
+}
+const input = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const DOC = new N("#doc"); DOC.tagName = "#DOC";
+parse(`<html><head><meta name="apex-token" content="tok"></head><body><div class="shell"><div class="main"><header class="top">${input.hide ? '<button id="btn-hide" aria-pressed="true"></button>' : ""}<div class="money" id="money"><button data-money="live" aria-pressed="false">Live</button><button data-money="testnet" aria-pressed="true">Testnet</button></div></header><main id="view"></main></div></div><div id="toasts"></div></body></html>`, DOC);
+const VIEW = DOC.querySelector("#view");
+let observer = null;
+function mutated() { if (observer) Promise.resolve().then(observer); }
+const document = { querySelector: (s) => DOC.querySelector(s), querySelectorAll: (s) => DOC.querySelectorAll(s), getElementById: (i) => DOC.querySelector("#" + i),
+  createElement: (t) => new N(t), body: DOC.querySelector("body"), hidden: false, ls: {}, addEventListener(k, f) { (this.ls[k] = this.ls[k] || []).push(f); } };
+const location = { hash: input.hash };
+VIEW.innerHTML = input.view;
+// the stream: one reader fed by the test's script of events; a second fetch of the stream never answers
+const calls = [], chunks = [], waiting = [];
+const push = (s) => { const b = Buffer.from(s, "utf8"); if (waiting.length) waiting.shift()({ value: b, done: false }); else chunks.push(b); };
+const reader = { read: () => chunks.length ? Promise.resolve({ value: chunks.shift(), done: false }) : new Promise((r) => waiting.push(r)) };
+let failStream = input.failStream || 0;
+function fetch(url, o) {
+  calls.push({ url, token: ((o || {}).headers || {})["X-APEX-Token"] });
+  if (url === "/api/stream") {
+    if (failStream > 0) { failStream--; return Promise.reject(new Error("refused")); }
+    return calls.filter((c) => c.url === "/api/stream").length - (input.failStream || 0) === 1 ? Promise.resolve({ ok: true, status: 200, body: { getReader: () => reader } }) : new Promise(() => {});
+  }
+  if (url === "/api/stream?once=1") return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(input.events[0]) });
+  return Promise.reject(new Error("not served here: " + url));
+}
+const window = { location, innerWidth: 390, matchMedia: () => ({ matches: !!input.reduced, addEventListener() {} }), addEventListener() {},
+  requestAnimationFrame: (f) => setTimeout(() => f(Date.now()), 1) };
+class MO { constructor(f) { observer = f; } observe() {} disconnect() { observer = null; out.moDropped = true; } }
+const ctx = { document, window, location, fetch, TextDecoder, AbortController, setTimeout, clearTimeout, setInterval, console, Promise, Buffer, MutationObserver: MO,
+  Date, Math, JSON, Object, Array, String, Number, Map, Set, isFinite, encodeURIComponent, decodeURIComponent, Infinity };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const frame = (s) => `id: ${s.seq}\nevent: tick\ndata: ${JSON.stringify(s)}\n\n`;
+const out = { steps: [] };
+const snapDom = (name) => {
+  const row = VIEW.querySelectorAll("tr").find((tr) => tr.textContent.includes(input.coin) && tr.querySelector("td"));
+  out.steps.push({ name, tape: DOC.querySelector("#lv-tape").innerHTML, state: DOC.querySelector("#lv-state").textContent,
+    dot: DOC.querySelector(".lv-dot").className, fund: DOC.querySelector("#lv-fund").textContent, pass: DOC.querySelector("#lv-pass").textContent,
+    row: row ? row.innerHTML : null, heads: VIEW.querySelectorAll("th").map((t) => t.textContent),
+    kpis: VIEW.querySelectorAll("[data-live]").map((e) => [e.getAttribute("data-live"), e.textContent, e.getAttribute("data-lv-src")]),
+    heat: (DOC.querySelector("#lv-heat-box") || { innerHTML: null }).innerHTML, movers: (DOC.querySelector("#lv-movers-box") || { innerHTML: null }).innerHTML,
+    toasts: DOC.querySelector("#toasts").children.map((t) => t.textContent), flashes: DOC.all().reduce((n, e) => n + e.anims, 0),
+    tipSrc: DOC.querySelectorAll("[data-lv-src]").length });
+};
+(async () => {
+  if (input.failStream) { await sleep(2400); out.calls = calls; await sleep(300); snapDom("polled"); process.stdout.write(JSON.stringify(out)); process.exit(0); }
+  push("retry: 3000\n\n" + frame(input.events[0]));
+  await sleep(120); snapDom("first");
+  push(": keep-alive\n\n" + frame(input.events[1]).slice(0, 40)); await sleep(20); push(frame(input.events[1]).slice(40));   // a frame torn across reads
+  await sleep(800); snapDom("second");
+  for (const f of document.ls.keydown || []) f({ key: " ", code: "Space", target: document.body, preventDefault() { out.prevented = true; } });
+  push(frame(input.events[2])); await sleep(200); snapDom("paused");
+  for (const f of document.ls.keydown || []) f({ key: " ", code: "Space", target: document.body, preventDefault() {} });
+  await sleep(700); snapDom("resumed");
+  VIEW.innerHTML = input.view;                                             // app.js redraws the page and says so: the live parts come back at once
+  for (const f of document.ls["apex:render"] || []) f({ detail: { section: "trade", money: "testnet" } });
+  snapDom("redrawn");
+  out.calls = calls;
+  process.stdout.write(JSON.stringify(out));
+  process.exit(0);
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+"""
+
+
+def _snap(seq: int, mid: float, fills: list, alerts: list) -> dict:
+    now = int(__import__("time").time() * 1000)
+    pos = {"coin": "TNCOIN", "side": "long", "qty": 1.0, "entry": 1.0, "mark": 100.0, "mark_live": mid, "upnl": 1.0, "upnl_live": 1.0 + (mid - 100.0),
+           "value": 1000.0, "value_live": 10.0 * mid, "pct": mid - 1.0, "liq": 50.0, "liq_dist": (mid - 50) / mid}
+    acct = {"ok": True, "venue": "Hyperliquid testnet", "read_ms": now - 5000, "equity": 11111.0, "equity_live": 11111.0 + (mid - 100.0),
+            "pnl": 111.11, "pnl_live": 111.11 + (mid - 100.0), "day": 1.0, "day_live": 1.0 + (mid - 100.0), "upnl": 1.0, "upnl_live": 1.0 + (mid - 100.0), "positions": [pos], "fills": fills}
+    return {"v": 1, "ok": True, "seq": seq, "at": now, "poll_s": 3, "mids": {"testnet": {"TNCOIN": mid}, "mainnet": {"BTC": 100000.0 + seq * 100}},
+            "mids_at": {"testnet": now + seq, "mainnet": now + seq}, "ctx": {"testnet": {"TNCOIN": {"prev": 100.0}}, "mainnet": {"BTC": {"prev": 98000.0}}},
+            "ctx_at": {"testnet": now, "mainnet": now}, "top": ["BTC"], "movers24": {"up": [{"coin": "BTC", "ch": 0.05, "px": 103000.0, "vol": 9e9}], "down": [], "of": 1},
+            "accounts": {"testnet": acct, "mainnet": {"ok": False, "error": "not connected yet"}}, "alerts": alerts,
+            "loops": [{"name": "a", "label": "A", "running": True}], "heart": {"fund": {"age_s": 600}},
+            "clock": {"funding_next_ms": now + 1_500_000, "passes": [{"name": "fund", "next_ms": now + 2_000_000, "rule": "r"}]}, "errors": {}, "streams": 1}
+
+
+def _live_run(tmp_path, page: str, hash_: str, reduced: bool = False, fail_stream: int = 0, hide: bool = False) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    view = _rendered(tmp_path)["testnet"].get(page, '<div class="row"><section class="card"><h2>Shock feed</h2></section></div>')   # the page as app.js draws it
+    f1 = {"id": "f1", "t": "2026-11-20T08:00:00", "coin": "TNCOIN", "side": "buy", "qty": 1.0, "px": 100.0, "usd": 100.0}
+    f2 = {"id": "f2", "t": "2026-11-20T08:01:00", "coin": "TNCOIN", "side": "sell", "qty": 0.5, "px": 104.0, "usd": 52.0, "pnl": 2.0}
+    al = {"id": "limit:1", "kind": "limit", "level": "bad", "text": "FLATTEN is in force on stack_core"}
+    events = [_snap(1, 102.0, [f1], []), _snap(2, 104.0, [f2, f1], [al]), _snap(3, 99.0, [f2, f1], [al])]
+    (tmp_path / "lh.js").write_text(LIVE_HARNESS, encoding="utf-8")
+    (tmp_path / "lin.json").write_text(json.dumps({"view": view, "hash": hash_, "coin": "TNCOIN", "events": events, "reduced": reduced, "failStream": fail_stream, "hide": hide}), encoding="utf-8")
+    r = subprocess.run([node, str(tmp_path / "lh.js"), str(V2 / "live.js"), str(tmp_path / "lin.json")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+# ------------------------------------------------------------------------------------------------ parity with the classic page (2026-11-20)
+NAV_HARNESS = HARNESS.split("const T = ctx.__T")[0].replace("globalThis.__T = { DATA, UI, PAGES };", "globalThis.__T = { DATA, UI, PAGES, SECTIONS, OLD_PAGES, OLD_NAMES, oldHash, route, tabsOf, cmdItems };") + r"""
+const T = ctx.__T, out = { hashes: {}, places: {}, routes: {}, sections: T.SECTIONS.map((s) => [s.id, T.tabsOf(s).map((t) => t[0])]) };
+for (const h of JSON.parse(process.argv[3])) out.hashes[h] = T.oldHash(h);
+for (const [k, v] of Object.entries(T.OLD_PAGES)) { ctx.location.hash = v[0]; const R = T.route(); out.places[k] = [v[0], R.sec, R.tab]; }
+for (const h of ["#/strategies/runners/stack_core%2Ftestnet", "#/system/docs/docs%2FHL_EDGE.md", "#/system/phones"]) { ctx.location.hash = h; out.routes[h] = T.route(); }
+out.cmd = T.cmdItems().map((x) => [x.label, x.go || ""]);
+out.home = T.PAGES.home.render({ sec: "home", tab: "overview" });
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def _nav_run(tmp_path, hashes, role=""):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    h = NAV_HARNESS.replace('s.includes("token") ? "tok" : ""', f's.includes("token") ? "tok" : s.includes("role") ? "{role}" : ""')
+    (tmp_path / "n.js").write_text(h, encoding="utf-8")
+    r = subprocess.run([node, str(tmp_path / "n.js"), str(V2 / "app.js"), json.dumps(hashes)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def _plain(html: str) -> str:
+    return re.sub(r"<[^>]+>", " ", html or "")
+
+
+def test_the_live_layer_moves_the_trade_page_in_place(tmp_path):
+    out = _live_run(tmp_path, "trade", "#/trade")
+    st = {s["name"]: s for s in out["steps"]}
+    first, second, paused, resumed, redrawn = st["first"], st["second"], st["paused"], st["resumed"], st["redrawn"]
+    assert all(c["token"] == "tok" for c in out["calls"]) and {c["url"] for c in out["calls"]} == {"/api/stream"}
+    # the tape: the coin held first, then the top coins; each links to its coin page
+    assert 'href="#/coin/TNCOIN"' in first["tape"] and 'href="#/coin/BTC"' in first["tape"] and "102" in _plain(first["tape"])
+    assert "+2.00%" in _plain(first["tape"])                                     # 24 h against prevDayPx
+    assert first["state"].startswith("LIVE · updated") and "ok" in first["dot"]
+    assert re.match(r"Funding \d+:\d\d", first["fund"]) and first["pass"].startswith("Hourly pass ")
+    # the position row: mark, P&L and value at the live mid, % from entry and a sparkline in the added column
+    assert "Live" in first["heads"]
+    row1, row2 = _plain(first["row"]), _plain(second["row"])
+    assert " 102 " in row1 and "+$3" in row1 and "$1,020" in row1 and "+10100.00%" in row1
+    assert " 104 " in row2 and "+$5" in row2 and 'class="lv-spark up"' in second["row"]
+    # the KPIs count to the live figures (the trade page's long side here)
+    kp = dict((k, v) for k, v, _ in second["kpis"])
+    assert kp.get("long") == "$1,040" and kp.get("short") == "$0" and kp.get("net") == "$1,040"   # app.js's data-live keys
+    # a new fill and a tripped limit are toasted once, the fills already there on connect are not
+    assert not first["toasts"] and len(second["toasts"]) == 2
+    assert any("Sold 0.5 TNCOIN at 104" in t and "realised +$2.00" in t for t in second["toasts"])
+    assert any(t.startswith("Limit tripped") and "FLATTEN" in t for t in second["toasts"])
+    assert second["flashes"] > first["flashes"]                                   # prices that moved flashed
+    # the heatmap: one tile per position, linked to its coin
+    assert 'href="#/coin/TNCOIN"' in second["heat"] and "lv-tile long" in second["heat"]
+    # space pauses: the third event changes nothing until it is pressed again
+    assert out.get("prevented") and paused["state"].startswith("PAUSED")
+    assert " 104 " in _plain(paused["row"]) and " 99 " in _plain(resumed["row"]) and len(resumed["toasts"]) == 2
+    # app.js redraws the page from scratch: the live column and values are back before it is painted
+    assert "Live" in redrawn["heads"] and " 99 " in _plain(redrawn["row"]) and redrawn["heat"]   # synchronously, on apex:render
+    assert out.get("moDropped")                                                   # the event is sent: the observer is not needed
+    assert first["tipSrc"] > 10                                                   # numbers say where they come from
+
+
+def test_the_live_layer_on_home_and_markets(tmp_path):
+    out = _live_run(tmp_path, "home", "#/home", reduced=True)
+    s = {x["name"]: x for x in out["steps"]}["second"]
+    kp = {k: (v, src) for k, v, src in s["kpis"]}
+    assert kp["nav"][0] == "$11,115" and kp["pnl_reset"][0] == "+$115" and kp["pnl_24h"][0] == "+$5" and kp["gross"][0] == "$1,040"
+    assert "drawdown" not in kp                                                    # needs the peak: left as read
+    assert "restated at the live mid" in kp["nav"][1] and "equity as read $11,111" in kp["nav"][1]
+    assert s["flashes"] == 0 and "pulse" not in s["dot"]                         # reduced motion: no flash, no pulse
+    assert 'class="lv-track"' in s["tape"]                                         # and the tape does not scroll
+    h = {x["name"]: x for x in _live_run(tmp_path, "home", "#/home", hide=True)["steps"]}["second"]
+    hk = {k: v for k, v, _ in h["kpis"]}
+    assert hk["nav"] == "$••••" and "11,11" not in " ".join(x[2] or "" for x in h["kpis"])   # the hide-balance switch holds
+    m = {x["name"]: x for x in _live_run(tmp_path, "markets", "#/markets")["steps"]}["second"]
+    assert 'href="#/coin/BTC"' in m["movers"] and "+5.00%" in _plain(m["movers"]) and "Since you opened this page" in m["movers"]
+
+
+def test_the_live_layer_polls_when_the_stream_fails(tmp_path):
+    out = _live_run(tmp_path, "trade", "#/trade", fail_stream=2)
+    urls = [c["url"] for c in out["calls"]]
+    assert urls[:3] == ["/api/stream", "/api/stream", "/api/stream?once=1"], urls
+    s = out["steps"][0]
+    assert s["state"].startswith("POLLING · updated") and " 102 " in _plain(s["row"])
+def _classic_pages() -> set:
+    return set(re.findall(r"^pages\.(\w+) = ", OLD_JS, re.M))
+
+
+def test_every_classic_page_key_maps_to_a_v2_place(tmp_path):
+    classic = _classic_pages()
+    assert {"desk", "overview", "portfolio", "testnet", "golive", "runners", "runner", "forward", "papers", "statarb", "research", "strategies",
+            "books", "services", "phones", "logs", "audit", "docs", "guide"} <= classic
+    out = _nav_run(tmp_path, [])
+    places = out["places"]
+    assert set(places) == classic, f"no place for {classic - set(places)}; not a classic page: {set(places) - classic}"
+    tabs = dict(out["sections"])
+    for page, (hash_, sec, tab) in places.items():
+        want = hash_.split("/")
+        assert sec == want[1] and (len(want) < 3 or tab == want[2]), (page, hash_, sec, tab)     # the place exists: no fall-back to Home
+        assert tab is None or tab in tabs[sec], (page, tab)
+    assert (V2 / "PARITY.md").is_file()
+    doc = (V2 / "PARITY.md").read_text(encoding="utf-8")
+    for page in classic:
+        assert f"`{page}`" in doc, f"PARITY.md has no row for the classic page {page}"
+    for a in _called_actions(OLD_JS) - {"action"}:
+        assert f"`{a}`" in doc, f"PARITY.md has no row for the control {a}"
+
+
+def test_old_classic_hash_links_redirect_to_their_new_place(tmp_path):
+    want = {"#/desk": "#/trade/performance", "#/golive": "#/treasury/golive", "#/overview": "#/home", "#/testnet": "#/trade/testnet",
+            "#/runners": "#/strategies/runners", "#/runner/stack_core%2Ftestnet": "#/strategies/runners/stack_core%2Ftestnet",
+            "#/runner/stack_core/testnet": "#/strategies/runners/stack_core%2Ftestnet", "#/forward": "#/strategies/forward",
+            "#/papers": "#/strategies/papers", "#/statarb": "#/strategies/statarb", "#/research": "#/strategies/research",
+            "#/books/crypto_book": "#/strategies/fund/crypto_book", "#/books": "#/strategies/fund", "#/services": "#/system/status",
+            "#/phones": "#/system/phones", "#/logs/logs%2Ffund_tick.log": "#/system/logs/logs%2Ffund_tick.log", "#/audit": "#/system/control",
+            "#/docs/docs%2FHL_EDGE.md": "#/system/docs/docs%2FHL_EDGE.md", "#/guide": "#/system/guide", "#/portfolio": "#/treasury/portfolio",
+            # this page's own addresses (and #/strategies, which is both) are left alone
+            "#/home": None, "#/strategies": None, "#/trade/testnet": None, "#/coin/BTC": None, "": None, "#/nothing": None}
+    out = _nav_run(tmp_path, list(want))
+    assert out["hashes"] == want
+    assert out["routes"]["#/strategies/runners/stack_core%2Ftestnet"]["rest"] == ["stack_core/testnet"]
+    assert out["routes"]["#/system/docs/docs%2FHL_EDGE.md"]["rest"] == ["docs/HL_EDGE.md"]
+    assert "const nh = oldHash(location.hash);" in JS                         # render() sends an old address on before drawing
+
+
+def test_ctrl_k_says_where_every_classic_page_is_and_home_links_every_section(tmp_path):
+    out = _nav_run(tmp_path, [])
+    cmd = dict(out["cmd"])
+    for name in ("Go live", "Runners", "Forward tests", "Trading desk", "Testnet account", "Paper scoring", "Stat arb", "Control log", "Phones & alerts", "Legacy fund"):
+        assert f"Where is {name}?" in cmd, name
+    assert cmd["Where is Go live?"] == "#/treasury/golive" and cmd["Where is Runners?"] == "#/strategies/runners"
+    covered = {k for _, k in re.findall(r'\["([^"]+)", "(\w+)"\]', re.search(r"const OLD_NAMES = \[(.*?)\];", JS, re.S).group(1))}
+    assert covered == _classic_pages() - {"runner"}                              # one runner's page is reached from Runners
+    for sid, _ in out["sections"]:
+        assert f'href="#/{sid}"' in out["home"], sid                              # Home links to every section's main question
+    sec_q = re.findall(r'\{ id: "[a-z]+", label: "[^"]+", title: "[^"]+", q: "([^"]+)"', JS)
+    assert len(sec_q) == 7 and all(q + "?" in out["home"] for q in sec_q)
+
+
+def test_tabs_have_plain_names_and_a_view_only_link_has_no_phones_tab(tmp_path):
+    owner, viewer = _nav_run(tmp_path, []), _nav_run(tmp_path, [], role="viewer")
+    assert ["system", ["status", "jobs", "phones", "logs", "control", "docs", "guide"]] in owner["sections"]
+    assert ["system", ["status", "jobs", "logs", "control", "docs", "guide"]] in viewer["sections"]
+    assert "Where is Phones & alerts?" not in dict(viewer["cmd"])
+    for label in re.findall(r'\["[a-z]+", "([^"]+)"\]', re.search(r"const SECTIONS = \[(.*?)\];\n", JS, re.S).group(1)):
+        assert re.fullmatch(r"[A-Z][a-z]+( [a-z]+)*( [A-Za-z]+)*", label), label            # words, no codes or abbreviations
+
+
+VIEW_HARNESS = HARNESS.replace('s.includes("token") ? "tok" : ""', 's.includes("token") ? "tok" : s.includes("role") ? "viewer" : ""').replace('''const out = {};
+for (const m of ["live", "testnet", "paper"]) {
+  T.UI.money = m;
+  out[m] = { home: T.PAGES.home.render({ sec: "home" }), trade: T.PAGES.trade.render({ sec: "trade" }), risk: T.PAGES.risk.render({ sec: "risk" }) };
+}''', '''globalThis.SECS = null;
+const out = {};
+for (const m of ["live", "testnet", "paper"]) {
+  T.UI.money = m;
+  const secs = vm.runInContext("SECTIONS", ctx);
+  for (const s of secs) for (const [tab] of (s.tabs || [[null]])) out[m + " " + s.id + "/" + tab] = T.PAGES[s.id].render({ sec: s.id, tab, rest: [] });
+}''')
+
+
+def test_a_view_only_link_sees_the_pages_and_no_control(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    import time
+    fx = _fixtures(int(time.time() * 1000))
+    fx["/api/mainnet"] = {"config": {"address": "0xabcd…1234", "cap_usd": 5000, "max_dd": .1, "max_day": .03}, "hard_cap": 5000, "arm_phrase": "ARM MAINNET $5000",
+                          "readiness": {"items": [{"label": "x", "ok": True}]}, "allocation": {"sleeves": {"a": {"share": .2, "mainnet": .1}}, "proposals": ["a"]}, "book": {"journal": []}}
+    fx["/api/testnet"] = {"runner": "stack_core", "runners": ["stack_core", "stack_max"], "gear": 2, "flags": {}, "summary": {}, "status": {}, "gap": {}, "refused": "wrong account"}
+    fx["/api/book?name=fund"] = {"control": {}, "strategies": ["xs_carry"], "health": {}, "exposure": {}}
+    fx["/api/strategies"] = {"rows": {}, "stacks": [{"name": "s", "parts": ["a"], "shares": {"a": {"share": .1}}, "n": 1, "fully_tested": 0}], "dynamic": {"sleeves": ["a"], "mode": "auto"}}
+    (tmp_path / "v.js").write_text(VIEW_HARNESS, encoding="utf-8")
+    (tmp_path / "fx.json").write_text(json.dumps(fx), encoding="utf-8")
+    r = subprocess.run([node, str(tmp_path / "v.js"), str(V2 / "app.js"), str(tmp_path / "fx.json")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert len(out) > 60
+    for k, html in out.items():
+        assert "data-act=" not in html, k                                         # no control button anywhere
+        for i in ("gear-set", "tn-switch", "mn-save", "bk-size-set", "ph-add", "pa-save", "pf-save", "btn-stop", "/export/", "/track_record.html"):
+            assert i not in html, (k, i)
+    assert "wrong account" in out["testnet trade/testnet"] and "0xabcd…1234" in out["live treasury/golive"]      # it still sees what the classic page shows it
+    assert "Owner only" in out["live system/control"] and "view-only link" in out["live system/phones"]
+
+
+def test_the_reset_asks_for_the_phrase_the_server_requires(tmp_path):
+    """controls.py asks testnet.reset for "RESET TESTNET"; until 2026-11-20 neither page asked for it, so Reset was refused."""
+    assert C.ACTIONS["testnet.reset"]["confirm"]({}) == "RESET TESTNET"
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    h = HARNESS.split("const T = ctx.__T")[0].replace("globalThis.__T = { DATA, UI, PAGES };", "globalThis.__T = { control, els: null };") + r"""
+const posts = [];
+ctx.fetch = (u, o) => { if (o && o.method === "POST") posts.push(u); return new Promise(() => {}); };
+const T = ctx.__T, dlg = document.querySelector("#confirm");
+T.control("testnet.reset", {});
+setImmediate(() => {
+  const out = { phrase: document.querySelector("#cf-phrase").textContent, wrapHidden: document.querySelector("#cf-phrase-wrap").hidden,
+                title: document.querySelector("#cf-title").textContent };
+  dlg.returnValue = "cancel"; dlg.onclose();                       // cancelled: nothing is sent
+  setImmediate(() => { out.posts = posts; process.stdout.write(JSON.stringify(out)); });
+});
+"""
+    (tmp_path / "r.js").write_text(h, encoding="utf-8")
+    r = subprocess.run([node, str(tmp_path / "r.js"), str(V2 / "app.js")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["phrase"] == "RESET TESTNET" and out["wrapHidden"] is False and out["posts"] == []

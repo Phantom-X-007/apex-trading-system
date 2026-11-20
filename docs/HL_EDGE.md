@@ -3879,3 +3879,52 @@ The owner asked for a volatility-premium and tail-hedge study for APEX 2.0. **Th
 **Known weaknesses, stated before the run.** Skew makes a real 10 % put cost more than BVOL prices it, which flatters the hedge. The record is realised at expiry, so drawdown and Sharpe look better than the marked book would. BVOL is thinner than Deribit's and may sit at a different horizon. Two years of development is one or two volatility regimes: a short-volatility record is the kind that looks good until the tail arrives, so a high Sharpe here is weak evidence. Notional-equals-capital hides real margin.
 
 **One cluster.** Trial count goes to 289.
+
+## 119. `cap_study`: the mainnet pilot's per-coin cap, measured on history at 25, 10, 7.5, 5, 4 and 3 % (a parameter choice; registered 2026-11-20 before any result was computed)
+
+Code: `apex/cap_study.py` (`python -m apex.cap_study run [--open-holdout]`), tests `tests/test_cap_study.py`. Written in the cloud, which has no data, so nothing has been run on real data.
+
+**Why.** The owner set the pilot's coin cap to 5 % on 2026-11-20 (`mainnet.MAX_COIN`, was 25 %), so that a position stopped 10 % from the mid loses at most 0.5 % of the account (`exch_stops.LEG_LOSS`). He asked whether the cap performs well and which cap is best: "if it's not what I can lose then we could probably go up a little bit". A tighter cap bounds one coin's loss but clips the carry book's largest legs and can leave the book under its 2x gross.
+
+**What it tests.** Which per-coin cap the `stack_core` mainnet book should run, judged by the loss one coin can cause and the book's drawdown. It is a parameter choice on a book that already has a registered record (HL_EDGE 109), not a new signal.
+
+**The rule (the book, unchanged; only `max_coin` varies).** One decision a day at the daily close, as `mainnet.run_kwargs` builds the "stack_core" runner:
+- **Carry.** hl_core's carry targets: `fund/hl_shadow.carry_weights` (Binance funding over the last 7 days, known one day late; top and bottom third of the 50 largest; inverse volatility; Mondays). They are scaled by `hl_shadow.sleeve_scale` (10 % vol on the sleeve's own causal 90-day record), written as `core_targets` writes the file and doubled by `stack_exec.stack_targets`. The carry leg is then multiplied by `MAINNET_CORE_CARRY_MULT` 3.0 times the drawdown throttle (`dynamic.throttle`'s rule, x max(0, 1 - drawdown / 25 %), on the book's own simulated equity).
+- **Trend.** `bayes_band` at `CORE_BAND_WEIGHT` 0.25, sized as `estate_shadow.bayes_band_extras` does. Weights come from `estate_shadow.bayes_band_book` at each day's last complete 4h bar, and `stack_exec.net_caps` cuts them.
+- **No hedge. No weekend fade.** The fade is left out as the question defines the book. Its builder legs open on mainnet only with the builder switch on.
+- **Limits.** `desk/risk.review` itself, with `RiskLimits(max_gross=2.0, max_coin=<cap>, max_turnover=4.0)`. Each coin is clipped to the cap, then the book is scaled down to 2x gross. A cycle over 4x turnover is held.
+- **Accounting.** A weight decided at day t's close earns day t+1's close-to-close return less its Hyperliquid funding. Costs are 4.5 bp taker plus 2 bp (the 10 largest) or 6 bp (the rest) a side, on the change from the drifted weights. A coin whose price stops is closed at its last price plus 6 bp.
+- **Data.** `hl_search3.extended_panel` (Hyperliquid daily close, volume and funding), `hl_edge.binance_funding` (data/universe) for the signal, data/hl/d1 for daily open, high and low, and Binance 1h bars in data/lab/build and data/lab/y2026 for bayes_band.
+
+**Reported for each cap** (development, and the holdout once it is opened):
+- annual return (CAGR), Sharpe (365), max drawdown;
+- worst day and worst 7-day run;
+- the largest single-coin day loss as a share of the account;
+- exchange stops at 10 % from the previous close: fires, the loss at the fills, and the net against holding to the close less a round trip. Also stops by weight, `exch_stops.weighted_pcts`' rule;
+- average gross after and before clipping, turnover, and days throttled;
+- whether the pilot's 10 % drawdown and 3 % day stops would have fired;
+- the 10 %-stop loss per position implied by the cap (cap x 10 %).
+
+**The control.** The same book with no coin cap (only the 2x gross cap; stack_max's 125 % coin cap never binds). It is reported beside the caps and is not a candidate.
+
+**The bar.** On development, choose the largest cap whose worst single-coin day loss is under 1 % of the account and whose max drawdown is within the pilot's 10 % limit (`mainnet.DEFAULTS["max_dd"]`). If none passes, none is chosen, and the holdout stays locked.
+
+**The holdout.**
+- Development is 2024-02-01 to 2025-11-10, the first two-thirds of the common dates (649 of 973 days). It starts a month after data/lab/build's first bar, so bayes_band is warm, and ends at hl_search3.CORE_END, the last day of the Binance funding file. The holdout is 2025-11-11 to 2026-09-30 (324 days).
+- A development run truncates every input at 2025-11-10, so it reads nothing of the holdout.
+- `--open-holdout` opens it once, only for a chosen cap, and notes it in `reports/cap_study_holdouts_opened.txt`. The replay runs from 2024-02-01 so the throttle's path is continuous, and the holdout is scored on its own dates from a fresh peak.
+- The chosen cap is confirmed if it meets the same two conditions on the holdout. Every cap's holdout row is printed, but only the chosen cap's row decides. No cap is re-picked on the holdout.
+
+**Known weaknesses, stated before the run.**
+- One decision a day. Live passes run hourly, and bayes_band is replayed at its daily-close weight, not traded on every 4h bar.
+- The Executioner's 0.3 % no-trade band, the $10 minimum and the funding stop are not modelled, so turnover is an upper bound.
+- Stops are anchored at the previous close, whereas live sets them at the mid and moves them after 2.5 %. They fill at the trigger or a worse open, and slippage beyond that is not modelled.
+- Volume after the bulk stats end (2026-04-03) is candle volume x (open + close), as `meme_perps` notes. The carry universe's floor is therefore looser on the holdout.
+- The carry's coin list is not limited to the premium-collection list (`carry_universes`).
+- Missing funding is read as 0.
+- bayes_band's signal comes from Binance bars, while live it comes from Hyperliquid 1h bars (cluster 236 compared the two).
+- The pilot's account stops are reported, not applied, so a drawdown past 10 % is shown, not cut.
+
+**Passing changes nothing traded.** A confirmed cap is a recommendation to the owner, who sets `mainnet.MAX_COIN`. If the cap goes above 5 %, `exch_stop_by_weight` keeps a leg's stop loss at 0.5 % only down to the 10 % floor (`PCT_MIN`). A larger leg is named in `over_leg_loss` and can lose cap x 10 %.
+
+**One cluster, one trial** (a parameter choice among six caps). Trial count goes to 290.

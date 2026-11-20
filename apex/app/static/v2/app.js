@@ -4,8 +4,10 @@
    - one switch picks the money (Live / Testnet / Paper) and every page answers for that money only;
    - every figure says where and when it was read; nothing is shown that was not read, and a system with no data says "not connected yet";
    - it opens from the copy kept on this device, then refreshes;
-   - it adds no control: the only actions it can send are listed in V2_ACTIONS, each one the classic page already has, with the classic
-     page's own confirmation text and typed phrases. */
+   - it sends exactly the classic page's controls and no other: V2_ACTIONS lists them, each with the classic page's own confirmation text and
+     typed phrase (owner, 2026-11-20: "make sure nothing is lost from the first panel"). A view-only link sees what the classic page shows it
+     and no control;
+   - every classic page has a place here (OLD_PAGES), and an old classic address (#/desk, #/golive, ...) opened here goes to it. */
 "use strict";
 
 const meta = (n) => (document.querySelector(`meta[name="${n}"]`) || {}).content || "";
@@ -141,17 +143,26 @@ function failNote(path, params, what) {
   const m = M(path, params);
   if (m.body !== undefined) return "";
   if (m.err) return `<div class="err">${esc(what || path)} could not be read: ${esc(m.err)}${/view-only/.test(m.err) ? " (owner only)" : ""}</div>`;
-  return `<div class="muted small">Reading ${esc(what || path)}…</div>`;
+  return `<div class="skel" role="status" aria-label="Reading ${esc(what || path)}"><span></span><span></span><span></span><i class="sr">Reading ${esc(what || path)}…</i></div>`;
 }
 
 /* ------------------------------------------------------------------------------------------ controls: the classic page's, unchanged */
-// The only actions this page can send. Each is in the classic page already, with the same confirmation text and phrase.
-const V2_ACTIONS = ["runner.halt", "runner.flatten", "mainnet.halt", "mainnet.flatten", "job.run", "health.refresh"];
+// The only actions this page can send: every one the classic page sends, and no other (owner, 2026-11-20: "everything the classic app can
+// do, v2 must do"). Each keeps the classic page's own confirmation text and typed phrase: PHRASE and describe() below are its own, copied.
+const V2_ACTIONS = ["alert.ack_growth", "alerts", "book.command", "dynamic.mode", "dynamic.switch", "health.refresh", "job.run", "mainnet.approve", "mainnet.arm", "mainnet.config", "mainnet.disarm", "mainnet.flatten", "mainnet.halt", "phone", "portfolio", "runner.flatten", "runner.halt", "testnet.cancel_flag", "testnet.clear_refused", "testnet.force", "testnet.gear", "testnet.gear_glide", "testnet.leverage_auto", "testnet.reset", "testnet.restart", "testnet.runner"];
+const runnerLabel = (n) => n.endsWith("/testnet") ? `${n.split("/")[0]} · testnet` : n;
 const PHRASE = {
   "runner.flatten": (p) => (p.value === true ? `FLATTEN ${p.target}` : null),
+  "testnet.runner": (p) => `SWITCH ${p.value}`,
+  "testnet.clear_refused": (p) => `CLEAR ${p.target}`,
+  "book.command": (p) => (p.value && p.value.cmd === "flatten_all" ? `FLATTEN ${p.target}` : null),
+  "mainnet.arm": (p) => p._phrase,
+  "dynamic.mode": (p) => `MODE ${String(p.value).toUpperCase()}`,
+  "dynamic.switch": (p) => (p.value === "in" || p.value === "out" ? `SWITCH ${p.target} ${p.value.toUpperCase()}` : null),
   "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : null),
+  "testnet.reset": () => "RESET TESTNET",                 // the server has always asked for it; the page never did, so Reset was refused (2026-11-20)
+  "mainnet.approve": (p) => `APPROVE ${p.target}`,
 };
-const runnerLabel = (n) => n.endsWith("/testnet") ? `${n.split("/")[0]} · testnet` : n;
 function describe(action, p) {
   const t = p.target ? runnerLabel(p.target) : "";
   const dir = p.target ? `state/hl_core_exec/${p.target}/` : "";
@@ -164,14 +175,83 @@ function describe(action, p) {
       return p.value
         ? { title: `Flatten ${t}`, level: "danger", effect: `Creates <code>${dir}FLATTEN</code>. The 5-minute watch fires a cycle that closes every position (the hourly pass at the latest), and the runner stays flat while the file exists.${t.includes("testnet") ? " <b>This sends real testnet orders.</b>" : ""}`, ok: "Flatten" }
         : { title: `Lift flatten on ${t}`, level: "caution", effect: `Removes <code>${dir}FLATTEN</code>. The runner rebuilds its book toward its targets on its next scheduled pass.`, ok: "Lift flatten" };
+    case "testnet.gear":
+      return { title: `Set testnet gear to ${p.value}×`, level: "caution", effect: `Writes <code>state/testnet/gear.txt</code> = ${esc(p.value)}. Every real testnet leg becomes ${esc(p.value)}× the runner's size from the next pass that trades. No order adding exposure is sent past 80% margin. Add FORCE to trade to it now.`, ok: "Set gear" };
+    case "testnet.gear_glide":
+      return { title: `Glide testnet gear to ${p.value}×`, level: "caution", effect: `Moves <code>state/testnet/gear.txt</code> toward ${esc(p.value)} one step now and one step an hour after that, so each pass trades a small part of the book and pays less on thin markets. Set stops it where it is. <b>Sends testnet orders.</b>`, ok: "Start" };
+    case "testnet.leverage_auto":
+      return p.value
+        ? { title: "Let the copy lower leverage", level: "caution", effect: "Creates <code>state/testnet/LEVERAGE_AUTO</code>. The testnet copy may then send one more kind of instruction besides orders: a cut in one market's cross leverage, one notch at a time, and only when the exchange has refused an order for position size. Lower leverage lets the position grow and posts more margin for it; the 80% margin ceiling still applies. Testnet only: the mainnet loop cannot do this.", ok: "Turn on" }
+        : { title: "Stop lowering leverage", level: "safe", effect: "Removes <code>state/testnet/LEVERAGE_AUTO</code>. Leverage already lowered stays as it is on the exchange.", ok: "Turn off" };
+    case "testnet.force":
+      return { title: "Force one pass", level: "caution", effect: "Creates <code>state/testnet/FORCE</code>. The next loop pass trades the testnet account to its targets now, then deletes the flag. <b>Sends testnet orders.</b>", ok: "Force a pass" };
+    case "testnet.restart":
+      return { title: "Restart the testnet copy and watch", level: "caution", effect: "Creates <code>state/testnet/RESTART</code>. The scheduled keepalive task (every 15 minutes) stops the testnet copy and the fast watch and starts them on the current code, runner and gear. It waits if a pass holds the runners' lock, so no order is cut off.", ok: "Request restart" };
+    case "testnet.reset":
+      return { title: "Reset the testnet performance count", level: "danger", effect: "Starts the P&L, win rate, every period (24 h, 7 days, all time) and the full-stack view from <b>now</b>, at the balance and prices read now. Positions are kept and count from their prices now. Nothing is closed and no trading setting changes. The previous count is kept in the record.", ok: "Reset the count" };
+    case "testnet.cancel_flag":
+      return { title: `Cancel pending ${p.value}`, level: "safe", effect: `Removes <code>state/testnet/${esc(p.value)}</code> before the loop acts on it.`, ok: "Cancel it" };
+    case "testnet.runner":
+      return { title: `Switch the testnet copy to ${p.value}`, level: "danger", effect: `Writes <code>state/testnet/runner.txt</code> = ${esc(p.value)} (the old value is backed up). On the next restart, ${esc(p.value)} takes the account over through its handover and trades the book to its own targets. <b>Real testnet orders follow.</b> Request a restart afterwards.`, ok: "Switch runner" };
+    case "testnet.clear_refused":
+      return { title: `Clear the refusal on ${p.target}`, level: "danger", effect: `Moves <code>state/hl_core_exec/${esc(p.target)}/testnet/REFUSED</code> aside (kept as REFUSED.cleared_…). The copy was holding because the account or URL was not what it left. It resumes checking and trading on its next pass, so only clear it once you understand the reason.`, ok: "Clear refusal" };
+    case "book.command": {
+      const c = p.value || {}, b = p.target === "fund" ? "the fund" : "the crypto book";
+      const inbox = `<code>state/${esc(p.target)}/control/commands/</code>`;
+      const what = {
+        pause: [`Pause ${b}`, "caution", "No trades at all until resumed; open positions are held."],
+        resume: [`Resume ${b}`, "safe", "Trading resumes on the next cycle."],
+        size_multiplier: [`Size ${b} at ${c.value}×`, "caution", `Every target is scaled by ${esc(c.value)} on the next cycle (0 to 2).`],
+        disable_strategy: [`Take ${c.strategy} out of ${b}`, "caution", `The ${esc(c.strategy)} pod is dropped from the book on the next cycle.`],
+        enable_strategy: [`Put ${c.strategy} back into ${b}`, "safe", `The ${esc(c.strategy)} pod rejoins the book on the next cycle.`],
+        disable_symbol: [`Disable ${c.symbol} in ${b}`, "caution", `${esc(c.symbol)} goes to zero on the next cycle.`],
+        enable_symbol: [`Enable ${c.symbol} in ${b}`, "safe", `${esc(c.symbol)} may be held again.`],
+        circuit_level: [c.level == null ? `Clear the manual circuit level on ${b}` : `Set ${b}'s circuit breaker to level ${c.level}`, "caution", "L1 size ×0.75, L2 ×0.5, L3 ×0.25, L4 no new entries, L5 flatten and halt until reset."],
+        circuit_reset: [`Reset ${b}'s circuit breaker`, "safe", "Clears the automatic and manual levels."],
+        flatten_all: [`Flatten ${b}`, "danger", "Every position is closed on the next cycle and the pods are disabled."],
+      }[c.cmd] || [c.cmd, "caution", ""];
+      return { title: what[0], level: what[1], effect: `${what[2]} Drops one command into ${inbox}; the book runs it on its next hourly cycle and files the result in commands/done/.`, ok: "Send command" };
+    }
+    case "alert.ack_growth":
+      return { title: `Clear ${p.target} from the fee watch`, level: "safe", effect: `${esc(p.target)} lost Hyperliquid's growth-mode fee discount. No scored book trades it, so it changes no result. Clearing removes it from <code>state/fund/hl_shadow/growth_seen.json</code>; it comes back only if it regains the discount and loses it again.`, ok: "Clear it" };
     case "job.run":
       return { title: p._title || `Run ${p.target}`, level: p._level || "safe", effect: esc(p._desc || ""), ok: "Run" };
+    case "dynamic.mode":
+      return p.value === "confirm"
+        ? { title: "Confirm mode: you admit new strategies", level: "caution", effect: "A strategy that earns its place in the dynamic stack waits for your click instead of joining on its own. Cuts still happen on their own.", ok: "Switch to confirm" }
+        : { title: "Auto mode: the stack admits on evidence", level: "caution", effect: "A strategy that earns its place (28 days, Sharpe 1+, a gain, under 5 % drawdown) joins the dynamic stack at 0.12 on its own. Cuts happen on their own either way.", ok: "Switch to auto" };
+    case "dynamic.switch":
+      return p.value === "in" ? { title: `Switch ${p.target} in`, level: "caution", effect: `Holds ${esc(p.target)} in the dynamic stack (at its starting share, 0.12 if it starts at 0) until you clear the switch. A risk cut still takes it out. Today's shares are recomputed now; the books trade it at their next pass.`, ok: "Switch in" }
+        : p.value === "out" ? { title: `Switch ${p.target} out`, level: "caution", effect: `Holds ${esc(p.target)} at 0 in the dynamic stack until you clear the switch. The fixed half of stack_combo keeps its own share.`, ok: "Switch out" }
+        : { title: `Clear the switch on ${p.target}`, level: "safe", effect: "The dynamic rule decides its share again.", ok: "Clear" };
+    case "portfolio":
+      return p.value === "add_account" ? { title: "Watch another account", level: "safe", effect: "Adds the account to the Portfolio page. It is read from the exchange only: no orders, no keys.", ok: "Add" }
+        : p.value === "save_plan" ? { title: "Save this plan", level: "safe", effect: "Saves the mix as a draft. It trades nothing; running it on an account is a separate step you approve.", ok: "Save" }
+        : { title: p.value === "remove_plan" ? "Delete this plan" : "Stop watching this account", level: "safe", effect: "Removes it from the Portfolio page. Nothing on any account changes.", ok: "Remove" };
+    case "alerts":
+      return p.value === "setup" ? { title: "Set up phone alerts", level: "safe", effect: "Makes a private alert topic on ntfy.sh with a long random name (like a password). Alerts go to every phone subscribed to it: nobody else can guess it.", ok: "Set up" }
+        : p.value === "test" ? { title: "Send a test alert", level: "safe", effect: "Sends one test message to the phones subscribed to your APEX topic.", ok: "Send test" }
+        : p.value === "heartbeat" ? { title: "Save the offline watchdog", level: "safe", effect: "The PC pings this address every hour. If the pings stop (PC off, asleep or offline), the watchdog service alerts you.", ok: "Save" }
+        : { title: p.value === "daily_on" ? "Turn the daily summary on" : "Turn the daily summary off", level: "safe", effect: "A short message every morning at 08:00 Bali: the live account's day, its record, open risk and anything waiting for you.", ok: "Save" };
+    case "phone":
+      return p.value === "on" ? { title: "Turn on phone access", level: "caution", effect: "Runs <code>tailscale serve</code> on this PC: the app answers at this PC's Tailscale address, reachable only from devices in your private Tailscale network, never the open internet. Each phone still needs its own APEX link.", ok: "Turn on" }
+        : p.value === "off" ? { title: "Turn off phone access", level: "safe", effect: "Phones stop reaching the app at once. Links are kept and work again when you turn it back on.", ok: "Turn off" }
+        : p.value === "add" ? { title: `Make a view-only link for ${esc(p.target)}`, level: "caution", effect: "Anyone with this link, on a device inside your Tailscale network, can see every page. It cannot press any control. You can remove it at any time.", ok: "Make link" }
+        : { title: "Remove this team link", level: "safe", effect: "The link stops working at once. Its phone shows the locked page.", ok: "Remove" };
+    case "mainnet.config":
+      return { title: "Save the mainnet settings", level: "caution", effect: "Writes <code>state/mainnet/config.json</code>. A new cap disarms the copy; you arm it again at the new figure.", ok: "Save" };
+    case "mainnet.arm":
+      return { title: "Arm the real-money account", level: "danger", effect: `Writes <code>state/mainnet/ARMED</code>. Once your launcher runs, the copy trades <b>real money</b>: the dynamic stack at your approved shares, sized on at most $${num(p._cap, 0)}, flattening itself at a 10 % drawdown or a 3 % day. Every check must be green or this is refused.`, ok: "Arm" };
+    case "mainnet.disarm":
+      return { title: "Disarm the real-money account", level: "safe", effect: "Moves <code>state/mainnet/ARMED</code> aside. The copy sends nothing more; what it holds stays until you flatten or arm again.", ok: "Disarm" };
     case "mainnet.halt":
       return p.value ? { title: "Halt the real-money copy", level: "safe", effect: "Creates <code>state/mainnet/HALT</code>: nothing new is opened until lifted. The 10% / 3% limits are still checked every 5 minutes, and a limit trip or a Flatten still closes positions.", ok: "Halt" }
         : { title: "Lift the mainnet halt", level: "caution", effect: "Removes <code>state/mainnet/HALT</code>; the next pass trades to its targets.", ok: "Lift" };
     case "mainnet.flatten":
       return p.value ? { title: "Flatten the real-money account", level: "danger", effect: "Creates <code>state/mainnet/book/FLATTEN</code>: the next pass (within 5 minutes) <b>closes every position with real orders</b> and holds the book flat while the file exists.", ok: "Flatten" }
         : { title: "Lift the mainnet flatten", level: "caution", effect: "Removes the flatten; the book rebuilds toward its targets at the next full pass.", ok: "Lift" };
+    case "mainnet.approve":
+      return { title: `Approve ${p.target === "all" ? "every proposal" : p.target} for real money`, level: "danger", effect: `Raises the mainnet share${p.target === "all" ? "s" : ""} to what the testnet allocation holds now. Cuts never wait for you; this is the only way a share goes up with real money.`, ok: "Approve" };
     default:
       return { title: action, level: "caution", effect: "", ok: "Confirm" };
   }
@@ -227,10 +307,10 @@ function toast(title, msg, bad) {
 function tbl(cols, rows, o = {}) {
   if (!rows || !rows.length) return `<div class="muted small">${o.empty || "Nothing to show."}</div>`;
   const head = cols.map((c) => `<th class="${c.n ? "n" : ""}">${c.tip ? tip(esc(c.h), c.tip) : esc(c.h)}</th>`).join("");
-  const body = rows.map((r, i) => `<tr${o.click ? ` class="click" tabindex="0" ${o.click(r, i)}` : ""}>${cols.map((c) => `<td class="${c.n ? "n" : ""}">${c.f(r, i)}</td>`).join("")}</tr>`).join("");
+  const body = rows.map((r, i) => `<tr${o.click ? ` class="click" tabindex="0" ${o.click(r, i)}` : ""}${o.row ? " " + o.row(r, i) : ""}>${cols.map((c) => `<td class="${c.n ? "n" : ""}"${c.key ? ` data-live="${c.key}"` : ""}>${c.f(r, i)}</td>`).join("")}</tr>`).join("");
   return `<div class="tw"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
-function kpi(label, value, note, source) { return `<div class="card kpi"><span class="lbl">${label}</span><span class="big">${value}</span>${note ? `<span class="note">${note}</span>` : ""}${source || ""}</div>`; }
+function kpi(label, value, note, source, key) { return `<div class="card kpi"><span class="lbl">${label}</span><span class="big"${key ? ` data-live="${key}"` : ""}>${value}</span>${note ? `<span class="note">${note}</span>` : ""}${source || ""}</div>`; }
 function gauge(label, value, limit, fmt, o = {}) {
   const frac = isNum(value) && isNum(limit) && limit > 0 ? Math.max(0, value) / limit : null;
   const w = isNum(frac) ? Math.min(100, frac * 100) : 0;
@@ -269,17 +349,21 @@ function lineChart(pts, o = {}) {
 
 /* ------------------------------------------------------------------------------------------ the money switch and the account it picks */
 const MONEY = { live: "Live", testnet: "Testnet", paper: "Paper" };
+// Hide balance, as on the classic page: account equity shows as $•••• and nothing else changes. Remembered on this device.
+let HIDE = !!store.get("hide", false);
+const eqv = (v, d = 0) => (HIDE && isNum(v) ? "$••••" : usd(v, d));
+const EYE = (off) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>${off ? '<path d="M3 3l18 18"/>' : ""}</svg>`;
 const MONEY_TIP = { live: "Real money: the Hyperliquid mainnet pilot", testnet: "Hyperliquid's practice exchange: real orders, demo money", paper: "Simulated books at real market prices" };
 const UI = { money: MONEY[store.get("money")] ? store.get("money") : "testnet", paper: store.get("paper", null), stage: store.get("stage", "all"), drawer: null, healthOpen: false,
-  logName: null, logGrep: "", docName: null, interval: ["15m", "1h", "4h", "1d"].includes(store.get("interval")) ? store.get("interval") : "1h" };
+  logName: null, logGrep: "", logN: 400, logFollow: true, docName: null, showInactive: false, interval: ["15m", "1h", "4h", "1d"].includes(store.get("interval")) ? store.get("interval") : "1h" };
 const tnName = () => { const d = D("/api/desk"), o = D("/api/overview"); return (d && d.testnet_runner) || (o && o.testnet && o.testnet.runner) || null; };
 function runnerRows() { const r = D("/api/runners"); return r && Array.isArray(r.runners) ? r.runners : []; }
 const runnerRow = (name) => runnerRows().find((x) => x.name === name);
 const paperBooks = () => runnerRows().filter((x) => !x.testnet && !x.error).map((x) => x.name);
 function paperSel() { const b = paperBooks(), tn = tnName(); if (UI.paper && b.includes(UI.paper)) return UI.paper; return b.includes(tn) ? tn : b[0] || UI.paper || null; }
 
-function acc() {
-  const m = UI.money, dk = D("/api/desk"), dm = M("/api/desk");
+function acc(only) {                                    // only: the Testnet account tab asks for "testnet" whatever the switch says
+  const m = only || UI.money, dk = D("/api/desk"), dm = M("/api/desk");
   if (m === "paper") {
     const name = paperSel(), r = name ? runnerRow(name) : null, rm = M("/api/runners");
     if (!r) return { money: m, ok: false, name, loading: !rm.at && !rm.err, error: rm.err || (rm.at ? (name ? `${name} is not in the runner list` : "no paper books were found") : null), venue: "Paper" };
@@ -353,22 +437,57 @@ const ICON = {
   strategies: '<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/>', risk: '<path d="M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5Z"/>',
   treasury: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M16 15h2"/>', system: '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/>',
 };
+// Each section's tabs, most used first, in plain words. Every classic page lives in one of them (OLD_PAGES below).
 const SECTIONS = [
-  { id: "home", label: "Home", title: "Fund", q: "How is the fund" },
-  { id: "trade", label: "Trade", title: "Trade", q: "What do we hold" },
+  { id: "home", label: "Home", title: "Fund", q: "How is the fund", tabs: [["overview", "Overview"], ["accounts", "All accounts"]] },
+  { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", tabs: [["moving", "What is moving"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
-  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", tabs: [["pipeline", "Pipeline"], ["research", "Research lab"], ["copy", "Copy trading"]] },
+  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", tabs: [["pipeline", "Pipeline"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
+    ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
   { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us" },
-  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", tabs: [["balances", "Balances"], ["venues", "Venues and accounts"], ["desk", "Exchange desk"]] },
-  { id: "system", label: "System", title: "System", q: "Is everything running", tabs: [["status", "Status"], ["jobs", "Jobs"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"]] },
+  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Exchange desk"]] },
+  { id: "system", label: "System", title: "System", q: "Is everything running", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
 ];
+// The classic page lists no Phones page for a view-only link (it carries the links and the alert topic): neither does this one.
+const OWNER_TABS = { system: ["phones"] };
+const tabsOf = (s) => (s.tabs || []).filter(([k]) => !(VIEWER && (OWNER_TABS[s.id] || []).includes(k)));
+// Every page of the classic Control Center (its `pages` map) and where it lives here. tests/test_app_v2.py checks the keys against the classic
+// script. A classic address opened here (#/golive, #/runner/<name>, #/docs/<file>) is sent on to its place by oldHash().
+const OLD_PAGES = {
+  overview: ["#/home", "Home › Overview"], desk: ["#/trade/performance", "Trade › Performance"], testnet: ["#/trade/testnet", "Trade › Testnet account"],
+  portfolio: ["#/treasury/portfolio", "Treasury › Portfolio"], golive: ["#/treasury/golive", "Treasury › Go live"],
+  strategies: ["#/strategies/stacks", "Strategies › Stacks and shares"], runners: ["#/strategies/runners", "Strategies › Runners"],
+  runner: ["#/strategies/runners", "Strategies › Runners › one runner"], forward: ["#/strategies/forward", "Strategies › Forward tests"],
+  papers: ["#/strategies/papers", "Strategies › Paper scoring"], statarb: ["#/strategies/statarb", "Strategies › Stat arb"],
+  research: ["#/strategies/research", "Strategies › Research and registry"], books: ["#/strategies/fund", "Strategies › Fund and crypto book"],
+  services: ["#/system/status", "System › Status"], phones: ["#/system/phones", "System › Phones and alerts"], logs: ["#/system/logs", "System › Logs"],
+  audit: ["#/system/control", "System › Control log"], docs: ["#/system/docs", "System › Docs"], guide: ["#/system/guide", "System › Guide"],
+};
+// The names the classic menu gave its pages, for "Where is…?" in Ctrl+K (typing "Go live" or "Runners" finds it).
+const OLD_NAMES = [["Overview", "overview"], ["Trading desk", "desk"], ["Desk", "desk"], ["Testnet account", "testnet"], ["Portfolio", "portfolio"], ["Go live", "golive"],
+  ["All strategies", "strategies"], ["Runners", "runners"], ["Forward tests", "forward"], ["Paper scoring", "papers"], ["Stat arb", "statarb"], ["Registry", "research"],
+  ["Research and registry", "research"], ["Legacy fund", "books"], ["Fund", "books"], ["Crypto book", "books"], ["Services", "services"], ["Jobs", "services"],
+  ["Phones & alerts", "phones"], ["Alerts", "phones"], ["Logs", "logs"], ["Control log", "audit"], ["Docs", "docs"], ["Guide", "guide"]];
+// An old classic address, or null when the hash is already one of this page's. "#/strategies" is both the classic page and this section: it
+// stays here (the classic page's list of every strategy is this section's Stacks and shares tab, one tap away).
+function oldHash(hash) {
+  const raw = String(hash || "").replace(/^#\/?/, ""), cut = raw.indexOf("/");
+  const page = cut < 0 ? raw : raw.slice(0, cut), arg = cut < 0 ? "" : raw.slice(cut + 1);
+  if (!page || SECTIONS.some((s) => s.id === page) || page === "coin" || !OLD_PAGES[page]) return null;
+  let a = "";
+  try { a = arg ? arg.split("/").map(decodeURIComponent).join("/") : ""; } catch (e) { a = arg; }
+  const base = OLD_PAGES[page][0];
+  if (page === "runner") return a ? `${base}/${encodeURIComponent(a)}` : base;
+  if (page === "books" || page === "logs" || page === "docs") return a ? `${base}/${encodeURIComponent(a)}` : base;
+  return base;
+}
 const GO_KEYS = { h: "home", t: "trade", m: "markets", s: "strategies", r: "risk", y: "treasury", x: "system" };    // g then one of these
 const keyOfSection = (id) => Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === id);
 function route() {
   const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x));
   if (parts[0] === "coin" && parts[1]) return { sec: "coin", tab: null, coin: parts[1] };
-  const s = SECTIONS.find((x) => x.id === parts[0]) || SECTIONS[0];
-  const tab = s.tabs ? (s.tabs.find((t) => t[0] === parts[1]) || s.tabs[0])[0] : null;
+  const s = SECTIONS.find((x) => x.id === parts[0]) || SECTIONS[0], tabs = tabsOf(s);
+  const tab = tabs.length ? (tabs.find((t) => t[0] === parts[1]) || tabs[0])[0] : null;
   return { sec: s.id, tab, rest: parts.slice(2) };
 }
 const icon = (id) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICON[id] || ""}</svg>`;
@@ -376,7 +495,7 @@ function drawChrome(R) {
   $("#rail-links").innerHTML = SECTIONS.map((s) => `<a class="nav ${R.sec === s.id ? "on" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""} title="${esc(s.q)}">${icon(s.id)}${s.label}</a>`).join("");
   $("#tabbar").innerHTML = SECTIONS.map((s) => `<a class="${R.sec === s.id ? "on" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""}>${icon(s.id)}<span>${s.label}</span></a>`).join("");
   const s = SECTIONS.find((x) => x.id === R.sec);
-  $("#tabs").innerHTML = s && s.tabs ? s.tabs.map(([k, t]) => `<a href="#/${s.id}/${k}" class="${R.tab === k ? "on" : ""}" ${R.tab === k ? 'aria-current="page"' : ""}>${esc(t)}</a>`).join("") : "";
+  $("#tabs").innerHTML = s && s.tabs ? tabsOf(s).map(([k, t]) => `<a href="#/${s.id}/${k}" class="${R.tab === k ? "on" : ""}" ${R.tab === k ? 'aria-current="page"' : ""}>${esc(t)}</a>`).join("") : "";
   $("#money").innerHTML = Object.entries(MONEY).map(([k, t]) => `<button data-money="${k}" aria-pressed="${UI.money === k}" title="${esc(MONEY_TIP[k])}">${t}</button>`).join("");
   const pick = $("#book-pick"), sel = $("#book-select");
   pick.hidden = UI.money !== "paper";
@@ -386,6 +505,8 @@ function drawChrome(R) {
     if (sel.innerHTML !== html) sel.innerHTML = html;
   }
   $("#halt-slot").innerHTML = haltButton("top-halt");
+  const hb = $("#btn-hide");
+  if (hb && hb.setAttribute) { hb.setAttribute("aria-pressed", String(HIDE)); hb.title = HIDE ? "Show balance" : "Hide balance"; hb.innerHTML = EYE(HIDE); }
   $("#who").textContent = VIEWER ? `View-only link${WHO ? " · " + WHO : ""}` : "";
 }
 function haltTarget() {                                   // which HALT the switch at the top means: the runner (or mainnet copy) of the money chosen
@@ -404,36 +525,43 @@ function haltButton(cls) {
 
 /* ------------------------------------------------------------------------------------------ health in one line until something is wrong */
 function healthLine() {
+  const nb = UI.codeChanged ? `<div class="banner warn" style="flex-basis:100%">A newer version of the Control Center is on this PC but not running yet. Stop it (System › Status, Stop app), then start <b>APEX Control Center.bat</b> again.</div>` : "";
+  return nb + healthLine0();
+}
+function healthLine0() {
   const o = D("/api/overview"), om = M("/api/overview");
   if (!o) return om.err ? `<span class="dot bad"></span>Status could not be read: ${esc(om.err)}` : `<span class="dot"></span>Reading status…`;
   const bad = (o.health && o.health.bad) || [];
   const stopped = (o.loops || []).filter((l) => l.running === false);
   const items = bad.map((b) => esc(b)).concat(stopped.map((l) => `${esc(l.label)} has stopped (${esc(l.note)})`));
   const at = tms(o.health && o.health.at);
-  if (!items.length) return `<span class="dot ok"></span>All running · status check ${ago(at)}${om.cached ? " · saved copy" : ""}`;
+  const d = new Date(), clk = `<span class="clock num">${d.toISOString().slice(11, 16)} UTC · ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })} here</span>`;
+  if (!items.length) return `<span class="dot ok"></span>All running · status check ${ago(at)}${om.cached ? " · saved copy" : ""} ${clk}`;
   return `<span class="dot warn"></span><b>${items.length} thing${items.length === 1 ? "" : "s"} to look at</b> · status check ${ago(at)}
-    <button class="ghost" data-health-toggle aria-expanded="${UI.healthOpen}">${UI.healthOpen ? "Hide" : "Show"}</button><a href="#/system/status">System ›</a>
+    <button class="ghost" data-health-toggle aria-expanded="${UI.healthOpen}">${UI.healthOpen ? "Hide" : "Show"}</button><a href="#/system/status">System ›</a> ${clk}
     ${UI.healthOpen ? `<div class="health-detail">${items.map((x) => `<div>${x}</div>`).join("")}</div>` : ""}`;
 }
 
 /* ------------------------------------------------------------------------------------------ pages */
 const PAGES = {};
 const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.venue || "account")}…</div>`
-  : A.notConnected ? `<div class="card">${nc(A.venue + " account", "Turns on when the mainnet account address is entered on Go live (classic view). It is read publicly; no key is needed to watch it.")}</div>`
+  : A.notConnected ? `<div class="card">${nc(A.venue + " account", "Turns on when the mainnet account address is entered on Treasury › Go live. It is read publicly; no key is needed to watch it.")}<a href="#/treasury/golive">Open Treasury › Go live ›</a></div>`
   : `<div class="card"><div class="err">${esc(A.venue || "The account")} could not be read: ${esc(A.error || "no answer yet")}</div></div>`;
 const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", paper: "Paper (simulated)" }[UI.money]);
 
 // ---------------------------------------------------------------- Home: how is the fund
 PAGES.home = {
-  needs() {
+  needs(R) {
     const n = [["/api/overview"], ["/api/desk"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"]];
+    if (growthNeeded()) n.push(["/api/attention"]);
     if (!VIEWER) n.push(["/api/audit", { n: 40 }]);
     const tn = tnName();
     if (UI.money === "testnet" && tn) n.push(["/api/runner", { name: `${tn}/testnet` }]);
     if (UI.money === "paper" && paperSel()) n.push(["/api/runner", { name: paperSel() }]);
     return n;
   },
-  render() {
+  render(R) {
+    if (R && R.tab === "accounts") return accountsHtml();
     const A = acc();
     let top;
     if (!A.ok) top = accNote(A);
@@ -441,38 +569,39 @@ PAGES.home = {
       const R = riskOf(A), sinceTxt = A.since ? `Since ${day(A.since)}${A.money === "paper" ? " (first pass)" : " reset"}` : "Since the count began";
       const s = src(A.src, A.at, A.cached);
       top = `<section class="kpis" aria-label="Headline numbers">
-        ${kpi(tip("Net asset value", "What the account is worth now: cash plus open positions at today's prices."), A.equity === null || A.equity === undefined ? DASH : usd(A.equity), esc(A.equityErr || moneyWord()), s)}
-        ${kpi(esc(sinceTxt), isNum(A.pnl) ? susd(A.pnl) : DASH, A.pnlErr ? `<span class="warn-t">${esc(A.pnlErr)}</span>` : isNum(A.day) ? `Last 24 h ${susd(A.day)}` : "", s)}
-        ${kpi(tip("Drawdown · limit", "How far the account is below its highest point, against the drop at which it stops itself."), isNum(R.dd) ? `${upct(R.dd)} <span class="of">/ ${isNum(R.ddLimit) ? upct(R.ddLimit, 0) : "?"}</span>` : DASH,
+        ${kpi(tip("Net asset value", "What the account is worth now: cash plus open positions at today's prices."), A.equity === null || A.equity === undefined ? DASH : eqv(A.equity), esc(A.equityErr || moneyWord()), s, "nav")}
+        ${kpi(esc(sinceTxt), isNum(A.pnl) ? susd(A.pnl) : DASH, A.pnlErr ? `<span class="warn-t">${esc(A.pnlErr)}</span>` : isNum(A.day) ? `Last 24 h <span data-live="pnl_24h">${susd(A.day)}</span>` : "", s, "pnl_reset")}
+        ${kpi(tip("Drawdown · limit", "How far the account is below its highest point, against the drop at which it stops itself."), isNum(R.dd) ? `<span data-live="drawdown">${upct(R.dd)}</span> <span class="of">/ ${isNum(R.ddLimit) ? upct(R.ddLimit, 0) : "?"}</span>` : DASH,
           `${gauge("", R.dd, R.ddLimit, (v) => upct(v), { barOnly: true })}${R.ruleWhy ? `<span>limit ${rule(R.ruleWhy)}</span>` : ""}${UI.money === "live" && !R.armed ? "Not armed: nothing trades" : ""}`, s)}
         ${kpi(tip("Exposure", "Gross: everything held, long plus short, as a multiple of the account. Net: long minus short."), isNum(R.gx) ? `${num(R.gx, 2)}x` : DASH,
-          R.gross !== undefined ? `<span class="num">L ${kusd(R.long)} · S ${kusd(R.short)} · net ${kusd(R.net)}</span>` : "positions not read", src(A.openSrc || A.src, A.openAt || A.at, A.cached))}
+          R.gross !== undefined ? `<span class="num">L <span data-live="long">${kusd(R.long)}</span> · S <span data-live="short">${kusd(R.short)}</span> · net <span data-live="net">${kusd(R.net)}</span> · gross <span data-live="gross">${kusd(R.gross)}</span></span>` : "positions not read", src(A.openSrc || A.src, A.openAt || A.at, A.cached))}
       </section>
       <div class="card"><h2>${A.money === "paper" ? "Profit since the first pass" : "Profit and loss since the reset"}<span class="aside">${s}</span></h2>${lineChart(A.curve, { zero: true, sign: true, fmt: (v) => kusd(v), label: "P&L since the reset" })}</div>`;
     }
-    return top + `<div class="row">
+    return moneyBanner() + top + `<div class="row">
       <section class="card" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${needs().length ? pill(needs().length + " open", "warn") : pill("nothing", "ok")}</span></h2>${needsHtml()}</section>
       <section class="card wide" aria-labelledby="venues-h"><h2 id="venues-h">Venues</h2>${venuesHtml()}</section></div>
       <div class="row"><section class="card wide" aria-labelledby="books-h">${booksHtml()}</section>
-      <section class="card" aria-labelledby="ev-h"><h2 id="ev-h">What happened</h2>${eventsHtml()}</section></div>`;
+      <section class="card" aria-labelledby="ev-h"><h2 id="ev-h">What happened</h2>${eventsHtml()}</section></div>
+      <div class="row">${sectionsHtml()}</div>`;
   },
 };
 function needs() {
   const out = [], o = D("/api/overview"), dk = D("/api/desk"), mn = D("/api/mainnet");
   if (o) {
-    for (const b of (o.health && o.health.bad) || []) out.push({ text: b, go: "#/system/status", where: "System" });
+    for (const b of (o.health && o.health.bad) || []) out.push({ text: b, go: "#/system/status", where: "System", health: true });
     for (const f of o.flags || []) {
       const m = f.runner === "testnet" || String(f.runner).endsWith("/testnet") ? "testnet" : "paper";
       if (m === UI.money) out.push({ text: `${f.flag} is in force on ${runnerLabel(f.runner)}`, go: "#/risk", where: "Risk" });
     }
-    for (const n of o.notices || []) out.push({ text: n.text, go: "#/strategies/pipeline", where: "Strategies" });
-    if (UI.money === "testnet" && o.testnet && o.testnet.refused) out.push({ text: "The testnet copy is holding after a refusal: read the reason before clearing it (classic view)", go: "#/risk", where: "Risk" });
+    for (const n of o.notices || []) out.push({ text: n.text, go: "#/strategies/stacks", where: "Strategies › Stacks and shares" });
+    if (UI.money === "testnet" && o.testnet && o.testnet.refused) out.push({ text: "The testnet copy is holding after a refusal: read the reason before clearing it", go: "#/trade/testnet", where: "Trade › Testnet account" });
   }
   if (UI.money === "live") {
     const rd = dk && dk.mainnet_readiness;
-    if (rd && rd.need_you) out.push({ text: `Mainnet: ${rd.need_you} go-live step${rd.need_you === 1 ? "" : "s"} need you (${rd.green} of ${rd.total} green)`, go: "#/treasury/balances", where: "Treasury" });
+    if (rd && rd.need_you) out.push({ text: `Mainnet: ${rd.need_you} go-live step${rd.need_you === 1 ? "" : "s"} need you (${rd.green} of ${rd.total} green)`, go: "#/treasury/golive", where: "Treasury › Go live" });
     const props = mn && mn.allocation && mn.allocation.proposals;
-    if (props && Object.keys(props).length) out.push({ text: `${Object.keys(props).length} share increase(s) wait for your approval (classic view › Go live)`, go: "#/treasury/balances", where: "Treasury" });
+    if (props && Object.keys(props).length) out.push({ text: `${Object.keys(props).length} share increase(s) wait for your approval`, go: "#/treasury/golive", where: "Treasury › Go live" });
   }
   const A = acc();
   if (A.ok && A.a && A.a.reset_warning) out.push({ text: A.a.reset_warning, go: "#/trade", where: "Trade" });
@@ -481,7 +610,7 @@ function needs() {
 function needsHtml() {
   const n = needs(), om = M("/api/overview");
   if (!om.at && !om.cached) return failNote("/api/overview", null, "the status");
-  return n.length ? n.map((x) => `<a class="need" href="${x.go}"><span class="txt">${esc(x.text)}</span><span class="go">${x.where} ›</span></a>`).join("") + src("Status check, flags and notices", om.at, om.cached)
+  return n.length ? n.map((x) => (x.health ? attentionItem(x.text) : `<a class="need" href="${x.go}"><span class="txt">${esc(x.text)}</span><span class="go">${x.where} ›</span></a>`)).join("") + src("Status check, flags and notices", om.at, om.cached)
     : `<div class="muted">Nothing waits for you.</div>${src("Status check, flags and notices", om.at, om.cached)}`;
 }
 function venuesHtml() {
@@ -525,18 +654,29 @@ function eventsHtml() {
 
 // ---------------------------------------------------------------- Trade: what do we hold
 PAGES.trade = {
-  needs: () => [["/api/desk"], ["/api/runners"], ["/api/overview"], ["/api/apex2"]],
-  render() {
+  needs(R) {
+    const n = [["/api/desk"], ["/api/runners"], ["/api/overview"], ["/api/apex2"]], t = R && R.tab;
+    if (t === "performance") { n.push(["/api/strategies"], ["/api/papers"]); if (UI.money === "paper" && paperSel()) n.push(["/api/runner", { name: paperSel() }]); }
+    if (t === "closed" && UI.money === "testnet") n.push(["/api/testnet/markets"]);
+    if (t === "testnet") { n.push(["/api/testnet"], ["/api/testnet/markets"]); if (UI.tnLive) n.push(["/api/testnet/live"]); }
+    return n;
+  },
+  render(R) {
+    const t = R && R.tab;
+    if (t === "performance") return performanceHtml();
+    if (t === "closed") return closedHtml();
+    if (t === "testnet") return testnetHtml();
+    if (t === "models") return modelsHtml();
     const A = acc();
     if (!A.ok) return accNote(A);
     const dk = D("/api/desk") || {}, e = expo(A.open, A.equity), s = src(A.openSrc || A.src, A.openAt || A.at, A.cached);
     const eng = UI.money === "testnet" ? dk.engine || {} : null;
     const kp = `<section class="kpis">
       ${kpi("Positions", e ? e.n : DASH, esc(A.venue), s)}
-      ${kpi(tip("Long", "Value of everything held that gains when prices rise"), e ? kusd(e.long) : DASH, "", s)}
-      ${kpi(tip("Short", "Value of everything held that gains when prices fall"), e ? kusd(e.short) : DASH, e ? `net ${kusd(e.net)}` : "", s)}
+      ${kpi(tip("Long", "Value of everything held that gains when prices rise"), e ? kusd(e.long) : DASH, "", s, "long")}
+      ${kpi(tip("Short", "Value of everything held that gains when prices fall"), e ? kusd(e.short) : DASH, e ? `net <span data-live="net">${kusd(e.net)}</span>` : "", s, "short")}
       ${eng ? kpi("Last pass", esc(eng.status || "–"), `${isNum(eng.failed) ? eng.failed + " failed · " : ""}${eng.real_legs ?? "?"} legs on the account, ${eng.shadow_legs ?? "?"} carried on paper`, src("Testnet loop log", tms(eng.at)))
-        : kpi("Open P&L", isNum(A.a && A.a.upnl) ? susd(A.a.upnl) : e ? susd((A.open || []).reduce((x, p) => x + (p.upnl || 0), 0)) : DASH, "unrealised, at current prices", s)}
+        : kpi("Open P&L", isNum(A.a && A.a.upnl) ? susd(A.a.upnl) : e ? susd((A.open || []).reduce((x, p) => x + (p.upnl || 0), 0)) : DASH, "unrealised, at current prices", s, "upnl_total")}
     </section>`;
     const ST = stopsFor(UI.money), stopBy = {};
     for (const r of (ST && ST.resting) || []) stopBy[r.coin] = r;
@@ -555,14 +695,16 @@ PAGES.trade = {
     if (showStops) cols.push({ h: "Stop", n: 1, tip: "The reduce-only stop resting on the exchange for this position, and how far the price is from it. It works while the PC is off.",
       f: (p) => { const x = stopBy[p.coin]; if (!x) return String(p.coin).includes("spot") ? DASH : pill("none", "warn");
         return `${px(x.trigger)} <span class="small muted">${isNum(p.mark) && isNum(x.trigger) && p.mark ? upct(Math.abs(p.mark - x.trigger) / p.mark) : ""}</span>`; } });
-    const pos = `<section class="card wide"><h2>Open positions <span class="aside">${s}</span></h2>${A.open === null ? '<div class="err">The open positions could not be read just now.</div>' : tbl(cols, (A.open || []).slice().sort((a, b) => Math.abs(b.value || 0) - Math.abs(a.value || 0)), { empty: "No open positions." })}
+    cols[4].key = "mark"; cols[5].key = "value"; cols[6].key = "upnl"; cols[8].key = "liq";      // the cells live.js moves at the live mid
+    const pos = `<section class="card wide"><h2>Open positions <span class="aside">${s}</span></h2>${A.open === null ? '<div class="err">The open positions could not be read just now.</div>' : tbl(cols, (A.open || []).slice().sort((a, b) => Math.abs(b.value || 0) - Math.abs(a.value || 0)), { empty: "No open positions.", row: (p) => `data-coin="${esc(p.coin)}"` })}
       ${stopNote(ST, showStops)}</section>`;
     const at = UI.money === "testnet" ? attributionHtml(dk) : `<section class="card"><h2>Closed positions</h2>${tbl([
       { h: "Coin", f: (c) => `<b>${esc(c.coin)}</b>` }, { h: "Side", f: (c) => sidePill(c.side) }, { h: "Closed", f: (c) => when(c.closed) }, { h: "P&L", n: 1, f: (c) => susd(c.pnl) }], (A.closed || []).slice(-12).reverse(), { empty: "No closed positions yet." })}${s}</section>`;
     const fills = `<section class="card wide"><h2>Recent fills <span class="aside">${s}</span></h2>${tbl([
       { h: "Time", f: (f) => when(f.t) }, { h: "Coin", f: (f) => `<a href="#/coin/${encodeURIComponent(f.coin)}">${esc(f.coin)}</a>` }, { h: "Side", f: (f) => sidePill(f.side) },
       { h: "Size", n: 1, f: (f) => qty(f.qty) }, { h: "Price", n: 1, f: (f) => px(f.px) }, { h: "Value", n: 1, f: (f) => kusd(f.usd) },
-      { h: "Realised", n: 1, tip: "Profit or loss this fill closed", f: (f) => susd(f.pnl) }, { h: "Fee", n: 1, f: (f) => (isNum(f.fee) ? usd(f.fee, 2) : DASH) }], (A.fills || []).slice(0, 15), { empty: "No fills since the reset." })}</section>`;
+      { h: "Realised", n: 1, tip: "Profit or loss this fill closed", f: (f) => susd(f.pnl) }, { h: "Fee", n: 1, f: (f) => (isNum(f.fee) ? usd(f.fee, 2) : DASH) }], (A.fills || []).slice(0, 15 * (UI.desk.more.feed || 1)), { empty: "No fills since the reset." })}
+      ${moreBtn("feed", Math.min(15 * (UI.desk.more.feed || 1), (A.fills || []).length), (A.fills || []).length)}</section>`;
     const ex = A.a && A.a.execution;
     const exec = ex ? `<section class="card"><h2>How orders filled since the reset</h2>
       ${line("Fills", num(ex.fills, 0))}${line("Traded value", kusd(ex.notional))}${line(tip("Fees", "Exchange fee as basis points of traded value (1 bp = 0.01%)"), isNum(ex.fee_bp) ? num(ex.fee_bp, 2) + " bp" : DASH)}
@@ -618,7 +760,7 @@ PAGES.markets = {
       : UI.money === "testnet" ? `<section class="card wide"><h2>Testnet against mainnet prices</h2>${tm ? `<div class="muted small">${esc(tm.error || "")}</div>` : failNote("/api/testnet/markets", null, "the testnet markets")}</section>` : "";
     return `<div class="row">${btc}${mine}</div><div class="row">${movers}${gaps}</div>
       <div class="row"><section class="card full"><h2>${tip("Shock feed, last 48 hours", "When someone who knows more, or must act, moves in one place, the move travels through everything linked to it. Each shock is recorded once; every book reads it.")}</h2>${shocksHtml()}
-      <span class="small muted">Top movers across the whole market are not served by the API yet; this page shows only what APEX itself reads.</span></section></div>`;
+      <span class="small muted">Movers across the whole Hyperliquid mainnet market are at the top of this page, from the live stream (/api/stream).</span></section></div>`;
   },
 };
 const COIN_RE = /^[A-Za-z0-9]{1,20}(:[A-Za-z0-9]{1,20})?$/;
@@ -686,9 +828,24 @@ function pipeline() {
   return { rows, tnStack, armed, mnRunner };
 }
 PAGES.strategies = {
-  needs: (R) => [["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []),
+  needs(R) {
+    const n = [["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []);
+    if (R.tab === "runners") { const nm = (R.rest || [])[0]; n.push(["/api/runners"], ["/api/overview"]); if (nm) n.push(["/api/runner", { name: nm }]); }
+    if (R.tab === "forward") n.push(["/api/health"], ["/api/overview"]);
+    if (R.tab === "papers") n.push(["/api/estate"]);
+    if (R.tab === "statarb") n.push(["/api/statarb"]);
+    if (R.tab === "fund") { const pk = (R.rest || [])[0]; n.push(["/api/book", { name: pk === "fund" || pk === "crypto_book" ? pk : UI.bookTab }]); }
+    if (R.tab === "forward" && growthNeeded()) n.push(["/api/attention"]);
+    return n;
+  },
   render(R) {
     if (R.tab === "research") return researchHtml();
+    if (R.tab === "stacks") return stacksHtml();
+    if (R.tab === "runners") return runnersHtml(R);
+    if (R.tab === "forward") return forwardHtml();
+    if (R.tab === "papers") return papersHtml();
+    if (R.tab === "statarb") return statarbHtml();
+    if (R.tab === "fund") return fundHtml(R);
     if (R.tab === "copy") return `<div class="row"><section class="card wide"><h2>Copy trading sources</h2>${nc("wallet, vault and lead-trader following", "No copy source is read through the API yet. Hyperliquid wallets and vaults, exchange lead traders, PAMM/MT5 signals and Solana wallets turn on one at a time, each after its own registration.")}</section>
       <section class="card"><h2>Vetting before a dollar</h2><div class="small soft">No martingale or adding into losses; a record that includes a bad month; our size and delay still profit; beats random traders on paper; stops when the copy drifts. These are the rules a source must pass; none is being followed today.</div></section></div>`;
     const P = pipeline(), a2 = D("/api/apex2"), sm = M("/api/strategies");
@@ -718,6 +875,7 @@ PAGES.strategies = {
       { h: "Tested", tip: "How it did on history it had never seen, before any paper trading", f: (r) => pill(r.tested, { passed: "ok", promising: "info", weak: "warn", failed: "bad" }[r.tested] || "") },
       { h: "Forward return", n: 1, tip: "Its record since it started paper trading at real prices", f: (r) => pct((r.forward || {}).return) },
       { h: "Weeks", n: 1, f: (r) => num((r.forward || {}).weeks, 1) }, { h: "Verdict", f: (r) => verdictPill((r.forward || {}).verdict) },
+      { h: "Curve", tip: "Its own paper record since it started, where one is scored", f: (r) => spark(paperCurve(r.name)) },
     ], shown, { empty: "Nothing at this stage.", click: (r) => `data-strategy="${esc(r.name)}"` });
     const stacks = `<section class="card full"><h2>Combined books (stacks)</h2>${tbl([
       { h: "Stack", f: (s) => `<b>${esc(s.name)}</b> ${s.testnet ? pill("testnet copies it", "ok") : ""}` }, { h: "Started", f: (s) => (s.started ? day(s.started) : DASH) },
@@ -787,7 +945,7 @@ function ideaRunsHtml() {
 
 // ---------------------------------------------------------------- Risk: what can hurt us
 PAGES.risk = {
-  needs: () => [["/api/desk"], ["/api/overview"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"]],
+  needs: () => [["/api/desk"], ["/api/overview"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"]].concat(UI.money === "testnet" ? [["/api/liquidity"]] : []),
   render() {
     const A = acc(), a2 = D("/api/apex2"), a2m = M("/api/apex2");
     const R = A.ok || UI.money === "live" ? riskOf(A) : null;
@@ -847,7 +1005,7 @@ PAGES.risk = {
     const flags = (o.flags || []).length ? `<div class="small">In force now: ${o.flags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
     return `<div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
       <div class="row"><section class="card"><h2>Books that move together count once</h2>${clones}</section><section class="card"><h2>Protection when the machine is off</h2>${prot.join("")}</section></div>
-      <div class="row"><section class="card full"><h2>Stop everything</h2>${stopAll}${flags}</section></div>`;
+      <div class="row"><section class="card full"><h2>Stop everything</h2>${stopAll}${flags}</section></div>${deskRiskHtml()}`;
   },
 };
 
@@ -883,8 +1041,12 @@ function clockProt(a2, a2m) {
 
 // ---------------------------------------------------------------- Treasury: where is the money
 PAGES.treasury = {
-  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"]] : R.tab === "desk" ? [] : [["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
+  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"]] : R.tab === "desk" ? []
+    : R.tab === "golive" ? [["/api/mainnet"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/portfolio"]]
+    : [["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
+    if (R.tab === "golive") return goliveHtml();
+    if (R.tab === "portfolio") return portfolioHtml();
     if (R.tab === "desk") return `<div class="row"><section class="card full"><h2>Exchange desk</h2><p class="md">When Intafaced's exchange runs, this shows what its users hold against the house: net client exposure by market, the hedge APEX holds on each venue, the insurance fund and reserves, and fee income.</p>
       ${nc("exchange desk", "Needs the venue layer and a decision on which client flow the house carries. No figure exists yet, so none is shown.")}</section></div>`;
     if (R.tab === "venues") return venuesPage();
@@ -892,13 +1054,13 @@ PAGES.treasury = {
     let bal;
     if (UI.money === "paper") {
       const rr = runnerRows().filter((r) => !r.testnet && !r.error), rm = M("/api/runners");
-      bal = rr.length ? tbl([{ h: "Paper book", f: (r) => `<b>${esc(r.name)}</b>` }, { h: "Balance", n: 1, f: (r) => usd(r.equity) }, { h: "Return", n: 1, f: (r) => pct(r.return) }, { h: "Last pass", f: (r) => ago(isNum(r.ran_age_s) && rm.at ? rm.at - r.ran_age_s * 1000 : null) }], rr) + src("Paper runner files (simulated money)", rm.at, rm.cached) : failNote("/api/runners", null, "the paper books");
+      bal = rr.length ? tbl([{ h: "Paper book", f: (r) => `<b>${esc(r.name)}</b>` }, { h: "Balance", n: 1, f: (r) => eqv(r.equity) }, { h: "Return", n: 1, f: (r) => pct(r.return) }, { h: "Last pass", f: (r) => ago(isNum(r.ran_age_s) && rm.at ? rm.at - r.ran_age_s * 1000 : null) }], rr) + src("Paper runner files (simulated money)", rm.at, rm.cached) : failNote("/api/runners", null, "the paper books");
     } else {
       const venue = UI.money === "live" ? "mainnet" : "testnet";
       const rows = pf ? (pf.accounts || []).filter((a) => a.venue === venue) : null;
       bal = !rows ? failNote("/api/portfolio", null, "the accounts") : tbl([
         { h: "Account", f: (a) => `<b>${esc(a.name)}</b><div class="small muted">${esc(a.note || "")}</div>` },
-        { h: "Balance", n: 1, f: (a) => (a.ok ? usd(a.equity) : a.address_short ? `<span class="err">${esc(a.error || "not read")}</span>` : "not connected") },
+        { h: "Balance", n: 1, f: (a) => (a.ok ? eqv(a.equity) : a.address_short ? `<span class="err">${esc(a.error || "not read")}</span>` : "not connected") },
         { h: "State", f: (a) => statusPill(a.status) }, { h: "Runs", f: (a) => esc(a.stack || "–") }, { h: "Cap", n: 1, f: (a) => (isNum(a.cap_usd) ? usd(a.cap_usd) : DASH) }], rows, { empty: "No account for this money." }) + src(`Hyperliquid ${venue} accounts`, pm.at, pm.cached);
     }
     const accBy = Object.fromEntries((((a2 && a2.accounts) || {}).items || []).map((i) => [i.key, i.status]));
@@ -907,7 +1069,7 @@ PAGES.treasury = {
     const who = { owner: pill("you", "warn"), system: pill("automatic") };
     const golive = !mn ? failNote("/api/mainnet", null, "the mainnet readiness") : `${line("State", mn.armed ? pill("Armed: real money trades", "bad") : pill("Not armed", "warn"))}
       ${items.length ? items.map((i) => line(`${esc(i.label || i.key)}${!i.ok && i.todo ? `<div class="small muted">${esc(i.todo)}</div>` : i.detail ? `<div class="small muted">${esc(i.detail)}</div>` : ""}`, i.ok ? pill("green", "ok") : who[i.who] || pill("red", "bad"))).join("") : '<div class="muted small">No readiness check saved yet: run "Check mainnet readiness" from System › Jobs.</div>'}
-      ${rd && rd.ran ? src("Last readiness check", tms(rd.ran)) : ""}<span class="small muted">Only you arm a venue, from the classic view's Go live page. This page never arms it. APEX's keys trade but never withdraw.</span>`;
+      ${rd && rd.ran ? src("Last readiness check", tms(rd.ran)) : ""}<span class="small muted">Only you arm a venue, on Treasury › Go live, with the arming phrase. APEX's keys trade but never withdraw.</span><a href="#/treasury/golive">Open Go live: address, cap, arming, approvals ›</a>`;
     const al = mn && mn.allocation;
     const rot = !mn ? "" : al ? tbl([{ h: "Sleeve", f: (r) => `<b>${esc(r[0])}</b>` }, { h: "Testnet share", n: 1, tip: "The share the allocator gives it on the testnet now", f: (r) => num(r[1].share, 3) },
       { h: "Mainnet share", n: 1, tip: "The share real money is allowed, as you approved it", f: (r) => num(r[1].mainnet, 3) }, { h: "Why", f: (r) => `<span class="small soft">${esc(r[1].why || "")}</span>` }],
@@ -971,12 +1133,17 @@ function jobButton(j) {
 PAGES.system = {
   needs(R) {
     if (R.tab === "jobs") return [["/api/controls"]];
-    if (R.tab === "logs") return [["/api/logs"]].concat(UI.logName ? [["/api/log", { name: UI.logName, n: 400, grep: UI.logGrep }]] : []);
-    if (R.tab === "control") return [["/api/audit", { n: 300 }]];
-    if (R.tab === "docs") return [["/api/docs"]].concat(UI.docName ? [["/api/doc", { name: UI.docName }]] : []);
+    if (R.tab === "logs") { if ((R.rest || [])[0]) UI.logName = R.rest[0]; return VIEWER ? [["/api/logs"]] : [["/api/logs"]].concat(UI.logName ? [["/api/log", logQ()]] : []); }
+    if (R.tab === "control") return VIEWER ? [] : [["/api/audit", { n: 300 }]];
+    if (R.tab === "docs") { if ((R.rest || [])[0]) UI.docName = R.rest[0]; return [["/api/docs"]].concat(UI.docName ? [["/api/doc", { name: UI.docName }]] : []); }
+    if (R.tab === "phones") return VIEWER ? [] : [["/api/phone"]];
+    if (R.tab === "guide") return [["/api/guide"]];
     return [["/api/services"], ["/api/health"], ["/api/overview"], ["/api/controls"], ["/api/testnet"]];
   },
   render(R) {
+    if (R.tab === "phones") return phonesHtml();
+    if (R.tab === "docs") return docsHtml();
+    if (R.tab === "guide") return guideHtml();
     if (R.tab === "jobs") {
       const c = D("/api/controls"), cm = M("/api/controls");
       if (!c) return `<div class="card">${failNote("/api/controls", null, "the jobs")}</div>`;
@@ -988,20 +1155,18 @@ PAGES.system = {
     if (R.tab === "logs") {
       const l = D("/api/logs"), lm = M("/api/logs");
       const list = l ? `<div class="list">${(l.logs || []).slice(0, 60).map((x) => `<a href="#/system/logs" data-log="${esc(x.name)}" class="${UI.logName === x.name ? "on" : ""}"><span class="mono">${esc(x.name)}</span><span class="small muted">${isNum(x.age_s) ? agoText(lm.at - x.age_s * 1000) : ""}</span></a>`).join("")}</div>` : failNote("/api/logs", null, "the log list");
-      const lt = UI.logName ? D("/api/log", { name: UI.logName, n: 400, grep: UI.logGrep }) : null;
-      const body = !UI.logName ? '<div class="muted small">Pick a log.</div>' : lt ? `<pre class="block">${esc((lt.lines || []).slice().reverse().join("\n"))}</pre>${src(UI.logName + ", newest first, written", lm.at && isNum(lt.age_s) ? Date.now() - lt.age_s * 1000 : null)}` : failNote("/api/log", { name: UI.logName, n: 400, grep: UI.logGrep }, "this log");
-      return `<div class="row"><section class="card"><h2>Logs</h2>${list}</section><section class="card wide"><h2>${esc(UI.logName || "Log")}</h2><div class="toolbar"><input class="field" id="log-grep" placeholder="Only lines containing…" value="${esc(UI.logGrep)}" aria-label="Filter lines"><button class="ghost small" id="log-go">Filter</button></div>${body}</section></div>`;
+      const lt = UI.logName && !VIEWER ? D("/api/log", logQ()) : null;
+      const body = VIEWER ? OWNER_ONLY_NOTE : !UI.logName ? '<div class="muted small">Pick a log.</div>' : lt ? `<pre class="block">${hlLog((lt.lines || []).slice().reverse().join("\n"))}</pre>${src(UI.logName + ", newest first, written", lm.at && isNum(lt.age_s) ? Date.now() - lt.age_s * 1000 : null)}` : failNote("/api/log", logQ(), "this log");
+      return `<div class="row"><section class="card"><h2>Logs</h2><span class="small muted">Everything the loops, ticks and jobs write. Anything that looks like a key is redacted before it reaches this page.</span>${list}</section><section class="card wide"><h2>${esc(UI.logName || "Log")}</h2><div class="toolbar"><input class="field" id="log-grep" placeholder="Only lines containing…" value="${esc(UI.logGrep)}" aria-label="Filter lines"><button class="ghost small" id="log-go">Filter</button>
+        <select class="field" id="log-n" aria-label="Lines to show">${[200, 400, 1000, 3000].map((n) => `<option ${n === UI.logN ? "selected" : ""}>${n}</option>`).join("")}</select>${seg("logFollow", UI.logFollow ? "1" : "0", [["1", "Follow"], ["0", "Pause"]])}</div>${body}</section></div>`;
     }
     if (R.tab === "control") {
+      if (VIEWER) return `<div class="card"><h2>Control log</h2>${OWNER_ONLY_NOTE}</div>`;
       const a = D("/api/audit", { n: 300 }), am = M("/api/audit", { n: 300 });
-      return `<div class="row"><section class="card full"><h2>Control log <span class="aside">${a ? src("state/app/audit.jsonl", am.at, am.cached) : ""}</span></h2>${!a ? failNote("/api/audit", { n: 300 }, "the control log") : tbl([
-        { h: "Time", f: (x) => when(x.t) }, { h: "Action", f: (x) => `<b>${esc(x.action)}</b>` }, { h: "Target", f: (x) => esc((x.params && (x.params.target ?? (typeof x.params.value === "object" ? JSON.stringify(x.params.value) : x.params.value))) ?? "") },
+      return `<div class="row"><section class="card full"><h2>Control log <span class="aside">${a ? src("state/app/audit.jsonl", am.at, am.cached) : ""}</span></h2><span class="small muted">Every control used from this app or the classic page, including refused ones.</span>${!a ? failNote("/api/audit", { n: 300 }, "the control log") : tbl([
+        { h: "Time", f: (x) => when(x.t) }, { h: "Action", f: (x) => `<b>${esc(x.action)}</b>` }, { h: "Target", f: (x) => esc((x.params || {}).target ?? "") },
+        { h: "Value", f: (x) => `<span class="mono small">${esc(JSON.stringify((x.params || {}).value ?? ""))}</span>` }, { h: "Level", f: (x) => (x.level ? pill(x.level, x.level === "danger" ? "bad" : x.level === "caution" ? "warn" : "") : "") },
         { h: "Result", f: (x) => (x.ok ? pill("done", "ok") : pill("not done", "bad")) }, { h: "Detail", f: (x) => `<span class="small soft">${esc(x.error || (x.result && (x.result.note || x.result.file)) || "")}</span>` }, { h: "From", f: (x) => `<span class="small muted">${esc(x.client || "")}</span>` }], a.audit || [], { empty: "No controls used yet." })}</section></div>`;
-    }
-    if (R.tab === "docs") {
-      const l = D("/api/docs"), d = UI.docName ? D("/api/doc", { name: UI.docName }) : null;
-      const list = l ? `<div class="list">${(l.docs || []).map((x) => `<a href="#/system/docs" data-doc="${esc(x.name)}" class="${UI.docName === x.name ? "on" : ""}"><span class="mono">${esc(x.name)}</span></a>`).join("")}</div>` : failNote("/api/docs", null, "the documents");
-      return `<div class="row"><section class="card"><h2>How APEX works</h2>${list}</section><section class="card wide"><h2>${esc(UI.docName || "Document")}</h2>${!UI.docName ? '<div class="muted small">Pick a document.</div>' : d ? `${src(d.name + ", changed", tms(d.mtime))}<pre class="block md" style="max-height:none">${esc(d.text)}</pre>` : failNote("/api/doc", { name: UI.docName }, "this document")}</section></div>`;
     }
     const s = D("/api/services"), sm = M("/api/services"), h = D("/api/health"), o = D("/api/overview"), tn = D("/api/testnet");
     if (!s) return `<div class="card">${failNote("/api/services", null, "the services")}</div>`;
@@ -1021,7 +1186,7 @@ PAGES.system = {
       <div class="row"><section class="card wide"><h2>Last hourly run</h2>${tbl([{ h: "Step", f: (x) => esc(x.label) }, { h: "Result", f: (x) => `<span class="small">${esc(x.summary)}</span>` }, { h: "", f: (x) => pill(x.level, { ok: "ok", warn: "warn", bad: "bad", wait: "warn" }[x.level] || "") }], steps, { empty: "No hourly run on record." })}</section>
       <section class="card"><h2>Recorders and heartbeats</h2>${Object.entries(s.tape || {}).map(([k, v]) => line(`Market tape: ${esc(k)}`, isNum(v.age_s) ? agoText(sm.at - v.age_s * 1000) : pill("nothing today"))).join("")}
         ${(s.tasks || []).map((x) => line(esc(x.name), statusPill(x.status))).join("")}
-        ${tn && (tn.keepalive || []).length ? `<h2>Keepalive</h2><pre class="block">${esc(tn.keepalive.slice(-6).join("\n"))}</pre>` : ""}</section></div>`;
+        ${tn && (tn.keepalive || []).length ? `<h2>Keepalive</h2><pre class="block">${esc(tn.keepalive.slice(-6).join("\n"))}</pre>` : ""}</section></div>${servicesMore(s, sm)}`;
   },
 };
 
@@ -1085,13 +1250,1262 @@ function candleChart(rows, fills, o = {}) {
     <span class="xl l">${esc(tf(x0))}</span><span class="xl r">${esc(tf(x1))}</span></div>`;
 }
 
+/* ========================================================================================== the classic page's panels, ported (2026-11-20)
+   Owner: "make sure nothing is lost from the first panel and everything is on the new one". Each block below is the classic page's own
+   panel, drawn with this page's parts (cards, tbl, pills, src). apex/app/static/v2/PARITY.md lists every classic page, panel, control and
+   read with the place it has here. */
+const money = (v, d = 2) => usd(v, d);
+const signed$ = (v, d = 2) => susd(v, d);
+const PALETTE = ["#d6fb3e", "#3fe0d0", "#c08cff", "#ffb224", "#ff6fae", "#7fb2ff", "#efff7a", "#ff7a59", "#7dffb3", "#a3ab9c", "#ff9f43", "#2bb3a3"];
+const OWNER_ONLY_NOTE = '<div class="muted small">Owner only: a view-only link does not see this, as on the classic page.</div>';
+const hhmmUTC = (ms) => new Date(ms).toISOString().slice(11, 16);
+function niceTicks(lo, hi, n = 4) {
+  const span = hi - lo || Math.abs(hi) || 1;
+  const step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => span / s <= n) || step0;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+// Several lines on one chart with a legend (the classic page's growth-of-1, runner equity and portfolio charts). Same drawing as lineChart.
+function multiChart(series, o = {}) {
+  const live = (series || []).map((s, i) => ({ name: s.name, color: s.color || PALETTE[i % PALETTE.length], pts: (s.pts || []).filter((p) => p && isNum(p[0]) && isNum(p[1])) })).filter((s) => s.pts.length > 1);
+  if (!live.length) return `<div class="muted small">${esc(o.empty || "Not enough readings to draw a line yet.")}</div>`;
+  const W = 1000, H = o.h || 200;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const s of live) for (const p of s.pts) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+  if (isNum(o.base)) { y0 = Math.min(y0, o.base); y1 = Math.max(y1, o.base); }
+  if (x1 === x0) x1 = x0 + 1;
+  if (y1 - y0 < 1e-12) { y0 -= 1; y1 += 1; }
+  const pad = (y1 - y0) * 0.08; y0 -= pad; y1 += pad;
+  const X = (t) => ((t - x0) / (x1 - x0)) * W, Y = (v) => (1 - (v - y0) / (y1 - y0)) * H, fmt = o.fmt || ((v) => num(v, 2));
+  let grid = "", labels = "";
+  for (let i = 0; i <= 3; i++) {
+    const v = y0 + ((y1 - y0) * i) / 3, y = Y(v);
+    grid += `<line x1="0" x2="${W}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}"/>`;
+    labels += `<span class="yl" style="top:${((y / H) * 100).toFixed(2)}%">${esc(fmt(v))}</span>`;
+  }
+  const base = isNum(o.base) && y0 < o.base && y1 > o.base ? `<line class="zero" x1="0" x2="${W}" y1="${Y(o.base).toFixed(1)}" y2="${Y(o.base).toFixed(1)}"/>` : "";
+  const paths = live.map((s) => `<path class="ml" stroke="${s.color}" d="${s.pts.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("")}"/>`).join("");
+  const span = x1 - x0, tf = (t) => new Date(t).toLocaleString(undefined, span > 2 * 86400e3 ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const legend = live.length > 1 || o.legend ? `<div class="legend">${live.map((s) => `<span><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join("")}</div>` : "";
+  return `<div class="chartbox" style="height:${H}px" role="img" aria-label="${esc(o.label || "chart")}"><div class="plot"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><g class="grid">${grid}</g>${base}${paths}</svg>${labels}</div>
+    <span class="xl l">${esc(tf(x0))}</span><span class="xl r">${esc(tf(x1))}</span></div>${legend}`;
+}
+const growth = (pts) => (pts && pts.length ? pts.map((p) => [p[0], p[1] / pts[0][1]]) : []);
+function spark(points, color) {
+  if (!points || points.length < 2) return '<span class="faint small">–</span>';
+  const vs = points.map((p) => p[1]), lo = Math.min(...vs), hi = Math.max(...vs), t0 = points[0][0], t1 = points[points.length - 1][0];
+  const X = (t) => 2 + ((t - t0) / (t1 - t0 || 1)) * 116, Y = (v) => 28 - ((v - lo) / (hi - lo || 1)) * 26;
+  const c = color || (vs[vs.length - 1] >= vs[0] ? "var(--up)" : "var(--down)");
+  return `<svg class="spark" viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true"><polyline stroke="${c}" points="${points.map((p) => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ")}"/></svg>`;
+}
+function wbar(w, max) {
+  if (!isNum(w)) return DASH;
+  const p = Math.min(50, (Math.abs(w) / (max || 0.1)) * 50);
+  return `<div class="wbar"><div class="track"><i class="${w >= 0 ? "l" : "s"}" style="width:${p}%"></i></div><span class="num small">${pct(w, 2)}</span></div>`;
+}
+function marginBar(m) { if (!isNum(m)) return DASH; return `${gauge("", m, 1, (v) => upct(v), { barOnly: true })}<span class="small num">${(m * 100).toFixed(0)}%</span>`; }
+function hlLog(t) {
+  return esc(t).split("\n").map((l) => /error|traceback|failed|refused|exception|BLOCK/i.test(l) ? `<span class="hl-err">${l}</span>` : /warn|stale|skipped|held/i.test(l) ? `<span class="hl-warn">${l}</span>` : / PASS|\bok\b|traded/i.test(l) ? `<span class="hl-ok">${l}</span>` : l).join("\n");
+}
+const ageMs = (s, at) => (isNum(s) ? (at || Date.now()) - s * 1000 : null);
+const agoS = (s) => (isNum(s) ? agoText(Date.now() - s * 1000) : "–");
+const flagPills = (f) => (!f ? "" : [f.HALT ? pill("HALT", "warn") : "", f.FLATTEN ? pill("FLATTEN", "bad") : "", f.REFUSED ? pill("REFUSED", "bad") : ""].join(" "));
+const activeCopy = (r, tn) => !r.testnet || (tn && r.base === tn.runner);
+const seg = (name, cur, opts) => `<div class="chips" role="group">${opts.map(([k, t]) => `<button data-ui="${name}" data-v="${esc(k)}" class="${String(cur) === String(k) ? "on" : ""}" aria-pressed="${String(cur) === String(k)}">${t}</button>`).join("")}</div>`;
+const moreBtn = (key, shown, total) => (total > shown ? `<button class="ghost small" data-more="${key}">Show ${Math.min(total - shown, shown)} more of ${total - shown}</button>` : "");
+function figs(list) { return `<section class="kpis">${list.map((x) => kpi(x[0], x[1], x[2] || "")).join("")}</section>`; }
+
+/* ---- markdown, small and safe (the classic page's Docs reader); a link to another document opens it here */
+let currentDoc = "";
+function resolveDoc(u) {
+  const clean = u.split("#")[0];
+  if (!clean) return currentDoc;
+  const base = currentDoc.includes("/") ? currentDoc.slice(0, currentDoc.lastIndexOf("/") + 1) : "";
+  const parts = (clean.startsWith("/") ? clean.slice(1) : base + clean).split("/");
+  const st = [];
+  for (const p of parts) { if (p === "..") st.pop(); else if (p && p !== ".") st.push(p); }
+  return st.join("/");
+}
+function md(src) {
+  const lines = String(src || "").replace(/\r/g, "").split("\n");
+  let out = "", i = 0;
+  const inline = (s) => esc(s)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, t, u) => /^(https?:)?[/]{2}/.test(u) ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>` : `<a href="#/system/docs/${encodeURIComponent(resolveDoc(u))}">${t}</a>`);
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^```/.test(l)) { let b = ""; i++; while (i < lines.length && !/^```/.test(lines[i])) b += lines[i++] + "\n"; i++; out += `<pre><code>${esc(b)}</code></pre>`; continue; }
+    const h = l.match(/^(#{1,4})\s+(.*)/);
+    if (h) { out += `<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`; i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const cells = (s) => s.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      let t = `<div class="tw"><table><thead><tr>${cells(l).map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>`;
+      i += 2;
+      while (i < lines.length && /^\s*\|/.test(lines[i])) { t += `<tr>${cells(lines[i]).map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`; i++; }
+      out += t + "</tbody></table></div>"; continue;
+    }
+    if (/^\s*([-*]|\d+\.)\s+/.test(l)) {
+      const ordered = /^\s*\d+\./.test(l); let t = ordered ? "<ol>" : "<ul>";
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
+        let item = lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ""); i++;
+        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*]|\d+\.)\s+/.test(lines[i])) item += " " + lines[i++].trim();
+        t += `<li>${inline(item)}</li>`;
+      }
+      out += t + (ordered ? "</ol>" : "</ul>"); continue;
+    }
+    if (/^>\s?/.test(l)) { let b = ""; while (i < lines.length && /^>\s?/.test(lines[i])) b += lines[i++].replace(/^>\s?/, "") + " "; out += `<blockquote>${inline(b)}</blockquote>`; continue; }
+    if (/^\s*$/.test(l)) { i++; continue; }
+    if (/^-{3,}\s*$/.test(l)) { out += "<hr>"; i++; continue; }
+    let p = l; i++;
+    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|```|\s*([-*]|\d+\.)\s|\s*\||>)/.test(lines[i])) p += " " + lines[i++];
+    out += `<p>${inline(p)}</p>`;
+  }
+  return out;
+}
+
+/* ---- what each account is, in plain words (the classic page's own text) */
+const ACCOUNTS = {
+  fund: { short: "Fund", money: "paper", start: "$100,000 simulated",
+    what: "A simulated hedge fund. Three strategy teams (carry, momentum, trend) each propose positions in about 30 large crypto coins; a CIO gives each team a risk budget, one combined book is built, a risk officer checks it, and it trades every hour on a paper account at real Hyperliquid prices." },
+  crypto_book: { short: "Crypto book", money: "paper", start: "$100,000 simulated",
+    what: "The original paper book of the same three strategies (xs_carry, xs_mom, ts_trend) on the same coins, sized straight from the backtest with no committee in between. It is the registry's one 'funded' strategy: funded with paper money, on a 12-week forward trial. The Fund is checked against it." },
+  paper: { short: "paper (hl_core)", money: "paper", start: "$10,000 simulated", what: "Trades hl_core's daily targets: funding carry across coins plus a HYPE spot-and-short hedge. Flattens itself at a 10% drawdown or a −3% day." },
+  stack: { short: "stack", money: "paper", start: "$10,000 simulated", what: "full_stack: the three best books at full size at once: daily carry, the HYPE hedge and the weekend fade, going on and off at their hours." },
+  stack_c: { short: "stack_c", money: "paper", start: "$10,000 simulated", what: "stack with carry spread across 100 coins and no coin above 5% of capital." },
+  stack_n: { short: "stack_n", money: "paper", start: "$10,000 simulated", what: "stack with the carry and token-unlock books netted against each other first." },
+  stack_max: { short: "stack_max", money: "paper", start: "$10,000 simulated", what: "The largest book: stack_n plus trend, ML, macro and the bayes_band trend sleeve, eight parts in all, with a margin target and net-direction caps." },
+  stack_lab: { short: "stack_lab", money: "paper", start: "$10,000 simulated", what: "stack_c plus the Bayesian trend sleeve, the one estate rule that held in every period tested." },
+  stack_all: { short: "stack_all", money: "paper", start: "$10,000 simulated", what: "Everything that has held up, in one book: stack_max's eight parts (carry, unlocks, HYPE hedge, weekend fade, trend, ML, macro, bayes_band) plus the two chassis trend rules that passed their tests. Kept on paper as the tested-only comparison to stack_best." },
+  stack_combo: { short: "stack_combo", money: "paper", start: "$10,000 simulated", what: "The combined book: every sleeve half at stack_best's fixed weight and half at stack_dyn's governed share, the carry lever half 1x and half governed. The testnet account copies this stack, and the mainnet pilot would run it." },
+  stack_dyn: { short: "stack_dyn", money: "paper", start: "$10,000 simulated", what: "The dynamic stack: every sleeve at once, each sleeve's share set daily from its own forward record. Failing parts are cut automatically, new ones admitted on evidence, the carry leg levered between 1x and 3x on core_turbo_30's record. Paper, as the all-dynamic comparison." },
+  stack_best: { short: "stack_best", money: "paper", start: "$10,000 simulated", what: "stack_all plus the owner's three picks from the estate's first forward week (superatr_stop_1h, superatr_breadth, lab_bayesian_trend), each at 12 % of equity. The picks failed their own tests; they run here on the owner's instruction. Paper, as a fixed-weight comparison to stack_dyn." },
+  stack_max_1k: { short: "stack_max_1k", money: "paper", start: "$10,000 simulated", what: "stack_max with every sleeve concentrated as if the account were $1,000, to show a book a small real account could actually hold." },
+};
+function accountInfo(name) {
+  if (name.endsWith("/testnet")) {
+    const base = name.split("/")[0];
+    return { short: `${base} on testnet`, money: "testnet", start: "demo funds",
+      what: `The Hyperliquid testnet account copying ${base}: real orders and fills on Hyperliquid's practice exchange, with demo money that cannot be withdrawn. Every real leg is the runner's size times the gear. Markets the testnet cannot fill are carried on paper ("shadow legs").` };
+  }
+  const a = ACCOUNTS[name] || { short: name, money: "paper", start: "simulated", what: "A paper runner." };
+  return name.startsWith("stack") ? { ...a, what: a.what + " Flattens itself at a 25% drawdown or a −8% day." } : a;
+}
+const moneyPill = (kind) => (kind === "testnet" ? `<span class="pill info" title="Hyperliquid practice exchange: real orders, demo money">testnet demo</span>` : `<span class="pill" title="Simulated money at real market prices">paper</span>`);
+
+/* ---- what each warning means and where it is fixed (the classic page's attention list) */
+const ATTENTION = [
+  [/growth mode|ten times the fee/i, "A builder market lost Hyperliquid's growth-mode fee discount, so taking trades there now costs about ten times more. It only matters if a scored book trades that market.", "growth"],
+  [/testnet copy's latest cycle had \d+ failed orders?.*(no resting order|thin testnet book|no testnet (buyer|seller))/i, "The practice exchange had nobody on the other side of this order within the allowed price range. Nothing is wrong with APEX: the market is kept on paper for a day and tried again. This clears by itself after the next hourly pass.", "testnet"],
+  [/testnet copy's latest cycle had \d+ failed/i, "Some testnet orders were rejected. The copy tries again every hour. The Testnet account page lists each order and the exchange's reason.", "testnet"],
+  [/testnet copy has not run/i, "The loop that copies a runner to the testnet account has stopped, so its losses are not being checked. The keepalive task restarts it within 15 minutes; Services shows whether it is back.", "services"],
+  [/^no internet:/i, "The PC cannot reach the internet right now, so everything that reads the exchange is missing its pass. Nothing is lost: each one retries by itself every hour. If it stays, check the PC's Wi-Fi or router.", "logs"],
+  [/exits the thin testnet books have not filled/i, "The practice exchange has almost nobody trading these coins, so the copy cannot sell them yet. It tries every hour, closing only, and widens its price step by step up to 5%. Nothing for you to do; on mainnet these books are deep.", "testnet"],
+  [/testnet copy: /i, "The testnet copy refused to trade, for example because of a wrong account, a missing key or a failed safety check. The Testnet account page shows the reason and a button to clear it once fixed.", "testnet"],
+  [/runner's latest cycle had \d+ failed/i, "Some of a paper runner's simulated orders failed, usually because a market had no price that hour. It tries again next hour; the runner's page lists them.", "runners"],
+  [/flat after a limit/i, "A loss limit closed every position. The runner stays flat until someone clears its risk file, on purpose, once the cause is understood.", "runners"],
+  [/stopped part way/i, "A pass crashed in the middle, so some of its orders may not have been sent. The runner tries again next hour; read the journal or log if it repeats.", "logs"],
+  [/operator HALT or FLATTEN/i, "Someone halted or flattened this runner, possibly from this app. Lift it from the runner's page when you want it to trade again.", "runners"],
+  [/fast watch/i, "The 5-minute limit watch is not running, so losses are checked only once an hour. Services → Run keepalive now starts it again.", "services"],
+  [/hedge gap/i, "The HYPE spot and its short no longer match, so part of the book is unhedged. The runner fixes it on its next pass; if it persists, read the runner's notes.", "runners"],
+  [/margin/i, "A runner is using more margin than its cap, or its margin could not be measured. The 5-minute watch cuts it back; if it repeats, lower the testnet gear or check the runner.", "runners"],
+  [/delisted|holds markets with no price/i, "A runner holds or wants a market Hyperliquid has removed, so it cannot be priced or closed normally. The runner page shows which.", "runners"],
+  [/FAILED its forward rule/i, "A forward test broke its pre-registered rule. That is a result, not a fault: the strategy does not get capital.", "forward"],
+  [/funding is low/i, "Market conditions, not a fault: funding rates are low, so the carry and HYPE strategies earn far less than usual. Nothing to fix.", "papers"],
+  [/funding (feed|missing)|could not read funding/i, "A funding-rate download failed or lagged, so a forward test is not being charged funding correctly. It usually catches up next hour.", "forward"],
+  [/slippage/i, "Real fills cost more than the backtest assumed. The forward test's record already uses the real cost.", "forward"],
+  [/record has a gap|was not scored today|score failed|missing coins|bars have a gap/i, "One scoring run failed, so that forward test misses a day or an hour of its record. Usually a data download; check Logs if it repeats.", "forward"],
+  [/TWAP lifecycle failed/i, "One of the hourly public data reads for the TWAP study failed. It retries next hour; nothing to do unless it repeats for hours.", null],
+  [/disk is low|memory is nearly gone/i, "The PC is short of disk or memory, which can stop the tick or the recorder. Free space or close programs.", "services"],
+  [/recorder|tape covers|not taping/i, "The market recorder saves order books and trades that cannot be downloaded later, so a gap here is permanent. Services shows the recorder and the PC.", "services"],
+  [/outcome/i, "An outcome-market feed or scorer is behind. These markets keep no history, so missed hours cannot be filled. Services shows the loops behind it.", "services"],
+  [/\bstale\b|has not (run|traded)|not been checked|never run|last (wrote|write)/i, "Something has not updated on time, so its record has a hole. Services shows the tick, loop or feed behind it.", "services"],
+  [/ledger|anchor/i, "The tamper-evident record of results failed a check. Logs shows the online ledger log.", "logs"],
+  [/failed|error|refused/i, "Something did not complete. Logs has the step named here.", "logs"],
+];
+// The classic page each warning sent the owner to, and that page's place here.
+const FIX_AT = { testnet: "testnet", services: "services", runners: "runners", forward: "forward", papers: "papers", logs: "logs", statarb: "statarb" };
+function explain(msg) { for (const [rx, means, link] of ATTENTION) if (rx.test(msg)) return { means, link }; return { means: "The status check flagged this line. Forward tests shows the full check it comes from.", link: "forward" }; }
+function tidyHealth(b) {           // "… had 9 failed orders (CHIP: reason, 1 cycle in a row; FIL: reason, …)": each reason once, with its markets
+  const m = /^(.*?had \d+ failed orders?) \((.+)\)$/.exec(b);
+  if (!m) return esc(b);
+  const groups = {};
+  m[2].split("; ").forEach((part) => { const k = /^([^:]+): (.*?)(?:, (\d+) cycles? in a row)?$/.exec(part); if (!k) { (groups[part] = groups[part] || []); return; }
+    (groups[k[2]] = groups[k[2]] || []).push(k[1] + (k[3] && +k[3] > 1 ? ` (${k[3]} passes running)` : "")); });
+  return `${esc(m[1])}.<ul class="attn-why">${Object.entries(groups).map(([why, coins]) => `<li><b>${esc(coins.join(", ") || "")}</b>${coins.length ? ": " : ""}${esc(why)}</li>`).join("")}</ul>`;
+}
+const growthNeeded = () => (((D("/api/overview") || {}).health || {}).bad || []).some((b) => /growth mode/i.test(b));
+function attentionItem(b) {
+  const e = explain(b), place = e.link && FIX_AT[e.link] ? OLD_PAGES[FIX_AT[e.link]] : null;
+  let action = place ? `<a href="${place[0]}">Open ${esc(place[1])} ›</a>` : "";
+  const G = (D("/api/attention") || {}).growth_lost;
+  if (e.link === "growth") action = (G || []).map((g) => g.used_by_books ? pill(`${g.market} is traded: keep`, "warn") : act("alert.ack_growth", { target: g.market }, `Clear ${esc(g.market)}`, "ghost small", `title="${esc(g.why)}"`)).join(" ") || (G ? "" : failNote("/api/attention", null, "the fee watch"));
+  const extra = e.link === "growth" && G ? " " + G.map((g) => `${esc(g.market)}: ${esc(g.why)}.`).join(" ") : "";
+  return `<div class="need col"><span class="txt">${tidyHealth(b)}</span><span class="small soft">${esc(e.means)}${extra}</span>${action ? `<span class="toolbar">${action}</span>` : ""}</div>`;
+}
+
+/* ---- the mainnet checklist in the owner's words (the classic page's ready-helpers) */
+const READY_WHO = { owner: ["You", "warn", "Only you can do this"], system: ["Automatic", "", "Clears by itself at a later check"] };
+function readyWho(i) { const w = READY_WHO[(i || {}).who]; if (i && i.ok) return '<span class="small muted">done</span>'; return w ? `<span class="pill ${w[1]}" title="${w[2]}">${w[0]}</span>` : ""; }
+function readyDetail(i) { const d = `<span class="small">${esc((i || {}).detail || "")}</span>`; return i && !i.ok && i.todo ? `${d}<div class="small warn-t"><b>What to do:</b> ${esc(i.todo)}</div>` : d; }
+function readyCount(items) {
+  const all = (items || []).filter((i) => i && typeof i === "object"), red = all.filter((i) => !i.ok);
+  return { green: all.length - red.length, total: all.length, need: red.filter((i) => i.who === "owner").length, known: all.some((i) => i.who) };
+}
+function readySum(items) { const c = readyCount(items); return `${c.green} of ${c.total} checks green${c.known ? ` · ${c.need} need${c.need === 1 ? "s" : ""} you` : ""}`; }
+
+/* ---- Home › All accounts: the classic Overview's figures, its account board and the growth of 1 of every account */
+function moneyBanner() {
+  const mn = (D("/api/overview") || {}).mainnet;
+  if (mn && mn.armed) return `<div class="banner bad"><b>Real money is armed.</b> The mainnet pilot trades your Hyperliquid account, sized on at most ${usd(mn.cap)}, since ${when(mn.since)}: real exchange margin, at most 80% used, 2x gross, no HYPE hedge. Paper and testnet accounts are unchanged. <a href="#/treasury/golive">Go live: halt, flatten or disarm ›</a></div>`;
+  return `<div class="banner"><b>No real money is trading.</b> Paper accounts are simulations at real market prices. The testnet account trades on Hyperliquid's practice exchange with demo funds. The mainnet pilot is built and disarmed: it trades only after you arm it on Treasury › Go live. <a href="#/system/guide">How to read this app ›</a></div>`;
+}
+function sectionsHtml() {
+  return `<section class="card full"><h2>Every section, and the question it answers</h2><div class="sections">${SECTIONS.map((s) => `<a class="need" href="#/${s.id}"><span class="txt"><b>${esc(s.q)}?</b><span class="small muted"> ${esc(s.label)}${tabsOf(s).length > 1 ? ": " + tabsOf(s).map((t) => t[1]).join(", ") : ""}</span></span><span class="go">${esc(s.label)} ›</span></a>`).join("")}</div></section>`;
+}
+function boardTable(runners, books, tn) {
+  const rows = [];
+  (runners || []).forEach((r) => { if (!r.error && (activeCopy(r, tn) || UI.showInactive)) rows.push({ kind: "runner", ...r, inactive: !activeCopy(r, tn) }); });
+  Object.values(books || {}).forEach((b) => !b.error && rows.push({ kind: "book", name: b.name, equity: b.equity, day_pnl: b.day_pnl, day_return: b.day_return, return: b.return, drawdown: b.drawdown, curve: b.curve, control: b.control, ran_age_s: b.health_age_s, status: b.health && b.health.consecutive_errors ? "error" : "ok" }));
+  return tbl([
+    { h: "Account", f: (r) => { const a = accountInfo(r.name); return `<b title="${esc(a.what)}">${esc(r.kind === "book" ? a.short : runnerLabel(r.name))}</b> ${a.money === "testnet" ? moneyPill("testnet") : ""}<div class="small muted">${r.inactive ? "handed over, no longer trading" : "from " + esc(a.start)}</div>`; } },
+    { h: "Equity", n: 1, f: (r) => eqv(r.equity, 2) },
+    { h: "Today", n: 1, f: (r) => `${susd(r.day_pnl, 2)}<div class="small">${pct(r.day_return)}</div>` },
+    { h: "Since start", n: 1, f: (r) => pct(r.return) },
+    { h: "Drawdown", n: 1, f: (r) => `<span class="${r.drawdown > 0.05 ? "down" : ""}">${upct(r.drawdown, 2)}</span>` },
+    { h: "Model margin", tip: "Margin the runner models (a portfolio-margin assumption), not the exchange's", f: (r) => (r.kind === "book" ? DASH : marginBar(r.margin_use)) },
+    { h: "Last cycle", f: (r) => `${statusPill(r.status)} <span class="small muted">${agoS(r.ran_age_s)}</span>${r.trigger ? `<div class="small muted">${esc(String(r.trigger))}</div>` : ""}` },
+    { h: "Flags", f: (r) => (r.kind === "book" ? [(r.control || {}).paused ? pill("PAUSED", "warn") : "", (r.control || {}).level ? pill(`L${r.control.level}`, "warn") : ""].join(" ") || DASH : flagPills(r.flags) || DASH) },
+    { h: "Curve", f: (r) => spark(r.curve) },
+  ], rows, { click: (r) => `data-href="${r.kind === "book" ? "#/strategies/fund/" + encodeURIComponent(r.name) : "#/strategies/runners/" + encodeURIComponent(r.name)}"` });
+}
+function accountsHtml() {
+  const o = D("/api/overview"), om = M("/api/overview");
+  if (!o) return `<div class="card">${failNote("/api/overview", null, "the accounts")}</div>`;
+  const tn = o.testnet || {}, rn = (o.runners || []).filter((r) => !r.error && activeCopy(r, tn)), paperRunners = rn.filter((r) => !r.testnet);
+  const known = paperRunners.filter((r) => isNum(r.day_pnl)), today = known.length ? known.reduce((a, r) => a + r.day_pnl, 0) : null;
+  const fund = (o.books || {}).fund || {}, cb = (o.books || {}).crypto_book || {}, flags = o.flags || [];
+  const series = [];
+  rn.forEach((r) => r.curve && r.curve.length > 1 && series.push({ name: runnerLabel(r.name), pts: growth(r.curve) }));
+  [fund, cb].forEach((b) => b.curve && b.curve.length > 1 && series.push({ name: b.name === "fund" ? "fund" : "crypto book", pts: growth(b.curve) }));
+  const s = src("Status overview", om.at, om.cached);
+  return moneyBanner() + `<section class="kpis">
+      ${kpi(`Fund ${moneyPill("paper")}`, eqv(fund.equity, 2), `${susd(fund.day_pnl, 2)} today, from $100,000 simulated`, s)}
+      ${kpi(`Crypto book ${moneyPill("paper")}`, eqv(cb.equity, 2), `${susd(cb.day_pnl, 2)} today, from $100,000 simulated`, s)}
+      ${kpi(`Testnet account ${moneyPill("testnet")}`, eqv(tn.equity, 2), `${susd(tn.day_pnl, 2)} in 24 h, copying ${esc(tn.runner || "?")} at ${num(tn.gear, 1)}×${tn.equity_error ? ` · <span class="warn-t">${esc(tn.equity_error)}</span>` : ""}`, s)}
+      ${kpi("Paper runners today", susd(today, 2), `${paperRunners.length} runners, $10,000 simulated each`, s)}</section>
+    <div class="row"><section class="card wide"><h2>Accounts <span class="aside">${seg("showInactive", UI.showInactive ? "1" : "0", [["0", "Trading now"], ["1", "Show handed-over copies"]])}</span></h2>
+      ${boardTable(o.runners, o.books, tn)}<span class="small muted">Tap a row to open it. Hover a name for what it is.</span></section>
+      <section class="card"><h2>Operator flags <span class="aside">${flags.length ? pill(String(flags.length), "warn") : pill("none", "ok")}</span></h2>${flags.length ? flags.map((f) => line(esc(runnerLabel(f.runner)), pill(f.flag, "warn"))).join("") : '<div class="muted small">Nothing halted or flattened. Halt, flatten, pause and circuit-breaker switches you set show here.</div>'}</section></div>
+    <div class="row"><section class="card full"><h2>Growth of 1, every account</h2>${multiChart(series, { h: 260, base: 1, fmt: (v) => ((v - 1) * 100).toFixed(1) + "%", label: "growth of every account" })}${s}</section></div>`;
+}
+
+/* ---- the trading desk's own reading of the account (the classic Desk page), for Trade › Performance and Closed trades.
+   Live is the real-money account and Testnet the testnet account, picked by acc() as everywhere else. The full stack (the account plus the
+   legs carried beside it in simulation) exists for the testnet account only, as on the classic page. */
+UI.desk = { win: "track", view: store.get("deskview", "full") === "account" ? "account" : "full", cmode: "pnl", outcome: "all", sortClosed: "new", q: "", rankBy: "pnl", stratBy: "ret", book: "all", more: {} };
+const WIN_LABEL = { track: "Since start", "1d": "24 hours", "7d": "7 days", all: "All time" };
+const trackLabel = (iso) => { if (!iso) return "Since start"; const d = new Date(iso); return "Since " + d.toLocaleDateString("en-GB", { day: "numeric", month: "short" }); };
+const resetStamp = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }).replace(",", ""); };
+const fromStart = (A, k) => { const w = (A.windows || {})[k] || {}, t = (A.windows || {}).track || {}; return k === "track" || w.from_reset === true || (!!w.since && w.since === t.since); };
+function periodLabel(A, k, plain) {
+  if (fromStart(A, k)) return A.reset && A.track_since ? `since reset, ${resetStamp(A.track_since)}` : trackLabel(A.track_since).replace(/^S/, "s");
+  return plain || (k === "all" ? "all time" : k === "1d" ? "last 24 hours" : k === "2d" ? "last 2 days" : "last 7 days");
+}
+const pfx = (v) => (v === null || v === undefined ? DASH : !isFinite(v) ? "∞" : num(v, 2));
+const fpx = (v) => num(v, isNum(v) && Math.abs(v) < 1 ? 5 : 2);
+function deskCtx(only) {
+  const A0 = acc(only);
+  if (!A0.ok || A0.money === "paper" || !A0.a) return { A0 };
+  const dk = D("/api/desk") || {}, a = A0.a, real = A0.money === "live", S = UI.desk;
+  if (!WIN_LABEL[S.win]) S.win = "track";
+  const mine = dk.active === (real ? "mainnet" : "testnet");          // the desk's risk, engine and slippage are the active account's
+  const W = ((a.windows || {})[S.win]) || a.stats || {};
+  const FULL = !real && mine && dk.full ? dk.full : null, FS = FULL && FULL.ok && S.view !== "account" ? FULL : null;
+  const FW = FS ? (FS.windows || {})[S.win] || {} : {}, fsOk = !!(FS && isNum(FW.total));
+  const R0 = mine ? dk.risk || {} : {}, E = mine ? dk.engine || {} : {};
+  const opens = (a.open || []).filter((p) => !/spot/.test(p.coin)), posUnknown = !!a.ok && a.open === null;
+  return { A0, a, dk, real, S, mine, W, FULL, FS, FW, fsOk, R0, E, opens, posUnknown, nOpen: posUnknown ? DASH : num(opens.length, 0), PL: periodLabel(a, S.win), PT: periodLabel(a, "track") };
+}
+function paperOnlyNote(what) {
+  return `<div class="card"><div class="muted">${esc(what)} is read from an exchange account: pick <b>Live</b> or <b>Testnet</b> at the top. A paper book's own record is on its runner page:
+    ${paperSel() ? `<a href="#/strategies/runners/${encodeURIComponent(paperSel())}">${esc(paperSel())} ›</a>` : '<a href="#/strategies/runners">Strategies › Runners ›</a>'}</div></div>`;
+}
+// The treemap of the classic desk: rectangles whose areas are the position sizes, coloured by open P&L.
+function squarify(items, W, H) {
+  const total = items.reduce((a, i) => a + i.v, 0), out = [];
+  if (!total || W <= 0 || H <= 0) return out;
+  const k = (W * H) / total;
+  let x = 0, y = 0, w = W, h = H, row = [];
+  const rest = items.map((i) => ({ i, a: i.v * k }));
+  const worst = (r, side) => { const s = r.reduce((a, b) => a + b.a, 0), mx = Math.max(...r.map((b) => b.a)), mn = Math.min(...r.map((b) => b.a)); return Math.max((side * side * mx) / (s * s), (s * s) / (side * side * mn)); };
+  const lay = (r) => { const s = r.reduce((a, b) => a + b.a, 0);
+    if (w >= h) { const cw = s / h; let cy = y; r.forEach((b) => { const ch = b.a / cw; out.push({ x, y: cy, w: cw, h: ch, item: b.i }); cy += ch; }); x += cw; w -= cw; }
+    else { const ch = s / w; let cx = x; r.forEach((b) => { const cw = b.a / ch; out.push({ x: cx, y, w: cw, h: ch, item: b.i }); cx += cw; }); y += ch; h -= ch; } };
+  while (rest.length) { const side = Math.min(w, h), nxt = rest[0]; if (!row.length || worst([...row, nxt], side) <= worst(row, side)) { row.push(nxt); rest.shift(); } else { lay(row); row = []; } }
+  if (row.length) lay(row);
+  return out;
+}
+function positionMap(open) {
+  const items = (open || []).filter((p) => p.value > 0).map((p) => ({ v: p.value, p })).sort((a, b) => b.v - a.v);
+  if (!items.length) return '<div class="muted small">No open positions.</div>';
+  const W = 1000, H = 340;
+  return `<div class="pm">${squarify(items, W, H).map((c) => {
+    const p = c.item.p, r = p.value ? (p.upnl || 0) / p.value : 0, t = Math.min(1, Math.abs(r) / 0.02);
+    const bg = r >= 0 ? `rgba(214,251,62,${(0.07 + 0.6 * t).toFixed(2)})` : `rgba(255,79,94,${(0.1 + 0.6 * t).toFixed(2)})`;
+    const big = c.w > 90 && c.h > 60, mid = c.w > 50 && c.h > 26;
+    return `<a class="pm-cell ${t > 0.55 && r >= 0 ? "ink" : ""}" href="#/coin/${encodeURIComponent(String(p.coin).replace(/ spot$/, ""))}" style="left:${(c.x / W * 100).toFixed(2)}%;top:${(c.y / H * 100).toFixed(2)}%;width:${(c.w / W * 100).toFixed(2)}%;height:${(c.h / H * 100).toFixed(2)}%;background:${bg}"
+      title="${esc(p.coin)} ${esc(p.side)} · $${Math.round(p.value)} · open P&L ${(p.upnl >= 0 ? "+" : "-") + "$" + Math.abs(p.upnl || 0).toFixed(2)} (${(r * 100).toFixed(2)}%)">${mid ? `<b>${esc(p.coin)}</b>` : ""}${big ? `<span>${(p.upnl >= 0 ? "+" : "−") + "$" + Math.abs(p.upnl || 0).toFixed(Math.abs(p.upnl) >= 100 ? 0 : 2)}</span>` : ""}</a>`; }).join("")}</div>`;
+}
+// The running stack's parts as cards (the classic desk's "The stack's parts"): each card is that part's own forward paper record.
+const FAM = { Carry: ["CA", "#d6fb3e"], Event: ["EV", "#ffb224"], Trend: ["TR", "#7fb2ff"], ML: ["ML", "#c08cff"], Macro: ["MA", "#5fd4c4"], Other: ["··", "#8d9686"] };
+const FAM_LABEL = { Carry: "Carry", Event: "Events", Trend: "Trend", ML: "Machine learning", Macro: "Macro", Other: "Other" };
+function engineHtml(s, papers) {
+  if (!s) return failNote("/api/strategies", null, "the stack's parts");
+  const C = (s.stacks || []).find((x) => x.testnet) || (s.stacks || [])[0];
+  if (!C) return '<div class="muted small">No stack is running.</div>';
+  const R = s.rows || {}, sh = C.shares, fixed = !sh, lever = new Set(["core_turbo_30", "binance_carry", "unlock_hl"]), curves = {};
+  ((papers || {}).books || []).forEach((b) => { if ((b.curve || []).length > 1) curves[b.name] = b.curve; });
+  const share = (n) => (fixed ? 1 : ((sh[n] || {}).share || 0));
+  const parts = [...(C.parts || [])].sort((a, b) => share(b) - share(a) || (((R[b] || {}).forward || {}).return ?? -9) - (((R[a] || {}).forward || {}).return ?? -9));
+  const on = parts.filter((n) => share(n) > 0).length;
+  const first = (t) => { const m = String(t || "").match(/^.*?[.!?](\s|$)/); return (m ? m[0] : String(t || "")).trim(); };
+  const card = (n) => {
+    const r = R[n] || {}, f = r.forward || {}, fam = FAM[r.kind] ? r.kind : "Other", [code, col] = FAM[fam], x = share(n), live = x > 0;
+    const ret = isNum(f.return) ? f.return : null, wk = isNum(f.weeks) ? f.weeks : null;
+    const tested = r.tested === "passed" ? ["passed its test", "ok"] : r.tested === "weak" ? ["weak alone, kept for balance", "warn"] : [r.tested || "untested", ""];
+    return `<button type="button" class="pc ${live ? "" : "off"}" data-strategy="${esc(n)}" style="--pc:${col}"><span class="pc-top"><span class="pc-av">${code}</span><span class="pc-id"><b>${esc(n)}</b><i>${FAM_LABEL[fam]}</i></span>
+      <em class="pc-sh">${fixed ? "fixed" : live ? num(x, 2) + (lever.has(n) ? "x" : "") : "bench"}</em></span><span class="small soft">${esc(first(((r.guide || {}).plain) || r.what || ""))}</span>
+      <span>${ret !== null ? pct(ret) : `<span class="faint">${wk !== null ? "no result yet" : "no own record"}</span>`} <span class="small muted">${ret !== null ? `own paper record, ${wk} week${wk === 1 ? "" : "s"}` : wk !== null ? `on paper ${wk} weeks` : "scored only inside the stack and the paper Fund"}</span></span>
+      ${curves[n] ? spark(curves[n]) : ""}<span class="small">${pill(tested[0], tested[1])} ${esc(String(f.verdict || "").toLowerCase())}${isNum(f.dd) ? ` · worst dip ${upct(f.dd, 1)}` : ""}</span></button>`;
+  };
+  return `<div class="small soft"><b>${esc(C.name)}</b>: ${on} of ${parts.length} parts trading in one book${fixed ? ", each at its fixed size" : ", shares set daily from each one's record"}${isNum(C.return) ? ` · the whole book on paper ${pct(C.return)} since ${esc(C.started || "it started")}` : ""}</div>
+    <div class="pc-grid">${parts.map(card).join("")}</div><span class="small muted">Each card is that part's own paper record at mainnet prices, scored alone. How much of the account's profit each part made is not measured, so no card claims a share of it. Tap a card for how it works.</span>`;
+}
+function engineNote(E, F, view) {
+  const head = `${E.real_legs} markets trade on the account at ${num(E.gear || 1, 0)}x the stack's base size. ${E.shadow_legs} more are carried beside it in simulation (the HYPE hedge, and markets that are missing or too thin to fill here)`;
+  if (!F || !F.ok) return `${head}. Their figure is not available: ${esc((F && F.error) || "the simulated legs could not be read")}.`;
+  return `${head}: ${money(F.carried_gross, 0)} of positions at ${num(F.gear || 1, 0)}x, ${signed$(F.carried)} since the reset (${esc(resetStamp(F.since))}), perp and HYPE spot legs together, priced at ${esc(F.priced || "mainnet prices")}. ${view === "account" ? "They are not in the Account only figures above; the Full stack view adds them." : "They are in the Full stack figures above."}`;
+}
+function performanceHtml() {
+  if (UI.money === "paper") return runnerDetailHtml(paperSel(), true);
+  const X = deskCtx();
+  if (!X.a) return accNote(X.A0);
+  const { a: A, dk, real, S, W, FULL, FS, FW, fsOk, R0, E, opens, posUnknown, nOpen, PL, PT } = X;
+  const FX = fsOk && FW.from_reset && isNum(FW.realized) && isNum(FS.carried_cost) && isNum(W.fees) && isNum(W.funding) && isNum(W.notional) ? FS : null;
+  const fFees = FX ? W.fees + FS.carried_cost : null, fFund = FX ? W.funding + (FS.carried_funding || 0) : null;
+  const fClosed = FX ? FW.realized + fFees - fFund - (FS.carried_other || 0) : null;
+  const tot = fsOk ? FW.total : W.total_pnl, eqShown = FS ? FS.equity : A.equity, eq0 = isNum(tot) && isNum(eqShown) ? eqShown - tot : null;
+  const totPct = S.win === "track" && isNum(tot) && eq0 > 0 ? tot / eq0 : null;
+  const FX0 = FS && fsOk && FW.from_reset ? FS : null;
+  const mshare = FX0 && isNum(FS.margin_use) ? FS.margin_use : isNum(A.margin_used) && A.equity ? A.margin_used / A.equity : null;
+  const FE = FX0 && isNum((FS.exposure || {}).leverage) ? FS.exposure : null;
+  const lev = FE && isNum(FE.leverage) ? FE.leverage : R0.leverage, levMax = real ? 2 : Math.max(FE ? 5 : 3, (R0.gear || 1) * 1.2), LS = FE ? FE : R0;
+  const cN = FX0 ? (W.closed || 0) + (FS.carried_closed_n || 0) : W.closed || 0, cW = FX0 ? (W.wins || 0) + (FS.carried_wins || 0) : W.wins || 0, cL = FX0 ? (W.losses || 0) + (FS.carried_losses || 0) : W.losses || 0;
+  const wr = FX0 ? (cN ? cW / cN : null) : W.win_rate;
+  const paused = !real && E.status && E.on_account === false, stale = !real && isNum(E.age_s) && E.age_s > 2.2 * 3600;
+  const banners = (paused ? `<div class="banner bad"><b>Trading is paused on the account.</b> ${esc(String(E.reason || "").replace(/^TESTNET NOT STARTED, paper only: /, "").slice(0, 220))} Open positions are held and the 5-minute stop check keeps running.</div>`
+      : stale ? `<div class="banner warn"><b>The trading loop last ran ${agoS(E.age_s)}.</b> It should run every hour: check System › Status.</div>` : "")
+    + (A.reset_warning ? `<div class="banner warn"><b>The reset is incomplete.</b> ${esc(A.reset_warning)}</div>` : "")
+    + (A.equity_error ? `<div class="banner bad"><b>The account balance could not be read.</b> ${esc(A.equity_error)}. Equity and the figures that depend on it are left blank until the next read.</div>` : "")
+    + (A.funding_error ? `<div class="banner warn"><b>Funding is not known for this read.</b> ${esc(A.funding_error)}: funding and realized P&L are left blank until the next read.</div>` : "");
+  const fsLine = fsOk ? `account ${signed$(FW.account)} real fills ${FW.carried >= 0 ? "+" : "−"} ${money(Math.abs(FW.carried))} carried at mainnet prices`
+    : FS && FW.from_reset ? "the account's P&L since the reset is not known, so neither is the full stack's" : FS ? "the carried legs were not being recorded when this period began: this is the account alone" : "";
+  const totWhy = A.total_error && fromStart(A, S.win) ? `<span class="small ${isNum(W.total_pnl) ? "warn-t" : "err"}">${esc(A.total_error)}</span>` : "";
+  const MF0 = !real && A.funding_mainnet && fromStart(A, S.win) ? A.funding_mainnet : null, MF = MF0 && MF0.matched > 0 && isNum(MF0.at_mainnet) && isNum(W.funding) ? MF0 : null, mfGap = MF ? MF.at_mainnet - MF.testnet : 0;
+  const AM = !real && X.mine && dk.at_mainnet && dk.at_mainnet.ok && fromStart(A, S.win) ? dk.at_mainnet : null;
+  const TM = !real && A.trades_mainnet && A.trades_mainnet.ok && A.trades_mainnet.matched > 0 && fromStart(A, S.win) ? A.trades_mainnet : null;
+  const { mainnet: tmAtMain, testnet: tmAtTest } = TM || {}, pxGap = TM ? tmAtMain - tmAtTest : 0;      // the same trades priced at mainnet's and at the testnet's prices
+  const base0 = fsOk && FW.from_reset ? FW.total : W.total_pnl, mnTotal = isNum(base0) ? base0 + (MF ? mfGap : 0) + pxGap : null;
+  const bigGaps = AM ? (AM.rows || []).filter((r) => isNum(r.gap_bp) && Math.abs(r.gap_bp) >= 25).slice(0, 5) : [];
+  const mfNote = (MF && Math.abs(mfGap) >= 1) || (TM && Math.abs(pxGap) >= 1) || (AM && isNum(AM.median_gap_bp) && AM.median_gap_bp >= 10) ? `<section class="card full"><h2>What mainnet would show</h2><p class="small soft">${MF && Math.abs(mfGap) >= 1 ? `Funding: the account paid ${signed$(MF.testnet)} since the reset; at mainnet's rates for the same coins and hours, ${signed$(MF.at_mainnet)} (${num(MF.matched, 0)} of ${num(MF.payments, 0)} payments matched${(MF.unmatched_coins || []).length ? `; kept at the testnet's amount: ${esc(MF.unmatched_coins.slice(0, 6).join(", "))}` : ""}). ` : ""}${TM ? `Prices: the same trades at mainnet's prices made ${signed$(tmAtMain)} before fees and funding, against ${signed$(tmAtTest)} at the testnet's (${num(TM.matched, 0)} of ${num(TM.coins, 0)} markets priced${(TM.missing || []).length ? `; kept at the testnet's: ${esc(TM.missing.slice(0, 6).join(", "))}` : ""}${(TM.unmarked || []).length ? `; left out of both: ${esc(TM.unmarked.slice(0, 6).join(", "))}` : ""}). ` : ""}${AM && isNum(AM.median_gap_bp) ? `Testnet prices sit a median ${num(AM.median_gap_bp, 0)} bp from mainnet's now${bigGaps.length ? ` (furthest: ${bigGaps.map((r) => `${esc(r.coin)} ${r.gap_bp > 0 ? "+" : ""}${num(r.gap_bp, 0)} bp`).join(", ")})` : ""}. ` : ""}${isNum(mnTotal) ? `With both, ${fsOk && FW.from_reset ? "the full stack" : "the account"} would be <b>${signed$(mnTotal)}</b> instead of ${signed$(base0)}.` : ""}</p></section>` : "";
+  const CP = X.mine ? dk.compare || {} : {}, pc = (v) => (isNum(v) ? (v >= 0 ? "+" : "−") + Math.abs(v * 100).toFixed(2) + "%" : "–");
+  const Wt = (A.windows || {}).track || {}, acctPct = isNum(Wt.total_pnl) && isNum(A.equity) && A.equity - Wt.total_pnl > 0 ? Wt.total_pnl / (A.equity - Wt.total_pnl) : null;
+  const FWt = FULL && FULL.ok ? (FULL.windows || {}).track || {} : {}, fullPct = isNum(FWt.total) && isNum(FULL.equity) && FULL.equity - FWt.total > 0 ? FWt.total / (FULL.equity - FWt.total) : null;
+  const SC = FULL && FULL.ok && FULL.standard && isNum(FULL.standard.capital) ? FULL.standard : null, stdPct = SC && fromStart(A, S.win) ? SC.return : null;
+  const compare = !real && fromStart(A, S.win) && X.mine && dk.compare ? `<span class="small soft">account <b>${pc(acctPct)}</b> · full stack <b>${pc(fullPct)}</b>${isNum(stdPct) ? ` (<b>${pc(stdPct)}</b> on the capital it really needs)` : ""} · paper at mainnet prices <b>${CP.ok ? pc(CP.return) : "–"}</b>${CP.ok ? "" : ` <i>${esc(CP.error || "")}</i>`}</span>` : "";
+  const stdNote = isNum(stdPct) && !HIDE ? `<span class="small muted"><b>Return on the capital it really needs: ${pc(stdPct)}.</b> A standard mainnet account takes no portfolio margin: spot HYPE ${money(SC.spot_hype, 0)} + margin ${money(SC.perp_margin, 0)} on ${money(SC.perp_gross, 0)} of perps (at an assumed ${num(SC.perp_lev, 0)}x, the HYPE hedge ${num(SC.hedge_lev, 0)}x) = ${money(SC.needed, 0)}.</span>` : "";
+  const openPart = W.exact && isNum(W.open_pnl) ? W.open_pnl : W.open_change;
+  const other = W.exact && isNum(W.residual) && Math.abs(W.residual) >= 0.005 ? ` · other ${signed$(W.residual)}` : "";
+  const fsLeft = fsOk && isNum(FW.realized) && isNum(FW.open) ? FW.total - FW.realized - FW.open : null, fsOther = isNum(fsLeft) && Math.abs(fsLeft) >= 0.01 ? ` · other ${signed$(fsLeft)}` : "";
+  const s = src(A0src(X), X.A0.at, X.A0.cached);
+  const dialCard = (frac, big, label, sub, tone) => `<div class="card kpi"><span class="lbl">${label}</span><span class="big ${tone || ""}">${big}</span>${gauge("", isNum(frac) ? frac : null, 1, (v) => v, { barOnly: true })}<span class="note">${sub || ""}</span></div>`;
+  const viewSeg = FULL ? seg("deskview", S.view, [["full", "Full stack (real + simulated)"], ["account", "Account only"]]) : "";
+  // the chart: P&L, value, or against BTC, over the period chosen
+  const CV = (A.curves || {})[S.win] || {}, mode0 = S.cmode || "pnl", mode = mode0 === "bench" ? "value" : mode0;
+  let pts = (CV[mode] || []).slice();
+  const acctPts = pts, fsPts = fsOk ? (((FS.curves || {})[S.win] || {}).pnl || []) : [];
+  if (fsOk && mode0 !== "bench") pts = mode === "pnl" ? fsPts.slice() : fsPts.map((p) => [p[0], FS.equity - (FW.total - p[1])]);
+  let chart;
+  if (mode0 === "bench") {
+    const B = dk.benchmark || {}, t0 = pts.length ? pts[0][0] : 0, accR = pts.length > 1 ? pts.map((p) => [p[0], p[1] / pts[0][1] - 1]) : [];
+    let btc = (B.btc || []).filter((p) => p[0] >= t0); btc = btc.length > 1 ? btc.map((p) => [p[0], p[1] / btc[0][1] - 1]) : [];
+    chart = multiChart([{ name: "Account", pts: accR, color: "#d6fb3e" }, { name: "BTC", pts: btc, color: "#f7a531" }], { h: 240, base: 0, fmt: (v) => (v * 100).toFixed(2) + "%", empty: "No history for this period yet.", label: "account against BTC" });
+  } else {
+    const C = CP, g = (FS && FS.gear) || 1, base = A.baseline_equity;
+    const mline = !real && mode === "pnl" && fsOk && FW.from_reset && C.ok && (C.curve || []).length > 1 && isNum(base) ? [{ name: `Paper at mainnet prices, at the account's size${g !== 1 ? ` and ${num(g, 0)}x` : ""}`, pts: C.curve.map((x) => [x[0], x[1] * base * g]), color: "#5ab0ff" }] : [];
+    const fmt = (v) => (mode === "pnl" ? kusd(v) : HIDE ? "$••••" : kusd(v));
+    chart = fsOk ? multiChart([{ name: mode === "pnl" ? "Full stack P&L" : "Full-stack value", pts, color: "#d6fb3e" }, { name: mode === "pnl" ? "Account only" : "Account value", pts: acctPts, color: "#8a927f" }, ...mline], { h: 240, base: mode === "pnl" ? 0 : undefined, fmt, label: "P&L" })
+      : lineChart(pts, { zero: mode === "pnl", sign: mode === "pnl", fmt, label: mode === "pnl" ? "P&L" : "account value", empty: "The curve starts with the next reading, within a minute." });
+  }
+  const fsNotes = FS ? `<span class="small muted">The carried part is a simulation, not money in any account: ${num(FS.legs, 0)} legs the testnet cannot hold (perp and HYPE spot), counted from the same reset${isNum(FS.gear) && FS.gear !== 1 ? ` at the account's ${num(FS.gear, 0)}x` : ""}, priced at ${esc(FS.priced || "mainnet prices")}. Margin is the stack's own model for every leg, a portfolio-margin assumption. Account only shows the real fills alone.${(FS.stale || []).length ? ` <b>${num(FS.stale.length, 0)} leg(s) are at the shadow's last marks</b> (${esc(FS.stale.slice(0, 6).join(", "))}).` : ""}${(FS.notes || []).length ? ` <b>${FS.approximate ? "Approximate" : "Note"}:</b> ${esc(FS.notes.join("; "))}.` : ""}</span>`
+    : FULL && !FULL.ok && S.view !== "account" ? `<span class="small warn-t">Full stack (real + simulated) is not available: ${esc(FULL.error || "the carried legs could not be read")}. Showing the account alone.</span>` : "";
+  const AT = FS && fsOk && FW.from_reset ? FS.attribution : null;
+  const v$ = (v) => (isNum(v) && Math.abs(v) >= 0.005 ? signed$(v) : "–");
+  const attr = AT && AT.ok ? `<section class="card full"><h2>What earned, what cost <span class="aside small muted">since the reset · adds up to the full stack's ${signed$(AT.total)}</span></h2>${tbl([
+      { h: "Part of the book", f: (g) => `<b>${esc(g.name)}</b>${g.simulated ? " " + pill("simulated") : ""}${isNum(g.size) && g.size ? `<div class="small muted">${money(g.size, 0)} held now${g.legs ? ` · ${num(g.legs, 0)} leg${g.legs === 1 ? "" : "s"}` : ""}</div>` : ""}` },
+      { h: "Closed", n: 1, f: (g) => v$(g.closed) }, { h: "Costs", n: 1, f: (g) => v$(isNum(g.costs) ? -g.costs : null) }, { h: "Funding", n: 1, f: (g) => v$(g.funding) },
+      { h: "Open now", n: 1, f: (g) => v$(g.open) }, { h: "Other", n: 1, f: (g) => v$(g.other) }, { h: "Total", n: 1, f: (g) => `<b>${signed$(g.total)}</b>` }], AT.groups || [])}
+      <span class="small muted">Before costs the whole book made ${signed$(AT.before_costs)}; trading costs were ${money(AT.costs)}, funding ${signed$(AT.funding)}. Costs on the simulated legs are the paper venue's modelled ones.${(AT.hedge_payback || {}).days ? ` The hedge's costs are paid back by its funding in about ${num(AT.hedge_payback.days, 1)} days (an estimate).` : ""}</span></section>` : UI.money === "testnet" ? attributionHtml(dk) : "";
+  // P&L by market, exposure and activity (the classic desk's Live tab)
+  const bc = ((FS ? FS.by_coin : A.by_coin) || []).filter((r) => Math.abs(r.total) >= 0.005), best = bc.slice(0, 5), worst = bc.slice(-5).filter((r) => !best.includes(r)).reverse();
+  const bmax = Math.max(1e-9, ...bc.map((r) => Math.abs(r.total)));
+  const brow = (r) => `<div class="pl-row"><a href="#/coin/${encodeURIComponent(r.coin)}"><b>${esc(r.coin)}</b></a>${r.carried ? ' <span class="small muted">carried</span>' : ""}<span class="pl-bar"><span class="${r.total >= 0 ? "pos" : "neg"}" style="width:${(Math.abs(r.total) / bmax * 50).toFixed(1)}%"></span></span><span class="num">${signed$(r.total)}</span></div>`;
+  const actv = A.activity || [], amax = Math.max(1, ...actv.map((b) => b[2])), afills = actv.reduce((x, b) => x + b[1], 0), avol = actv.reduce((x, b) => x + b[2], 0);
+  const W1 = (A.windows || {})["1d"] || {}, P1 = periodLabel(A, "1d"), cost1 = isNum(W1.fees) && W1.notional ? W1.fees / W1.notional * 1e4 : null;
+  const XF = FS ? FS.exposure || {} : null, XL = XF ? XF.longs : R0.longs, XS = XF ? XF.shorts : R0.shorts, lsum = (XL || 0) + (XS || 0), liq = (R0.liquidation || [])[0];
+  const strats = D("/api/strategies"), papers = D("/api/papers");
+  return banners + `<div class="toolbar">${seg("win", S.win, Object.entries(WIN_LABEL).map(([k, l]) => [k, k === "track" ? trackLabel(A.track_since) : l]))}${viewSeg}</div>
+    <section class="kpis">
+      ${kpi(FS ? "Full-stack value" : "Account equity", eqv(eqShown, 2), `${FS ? `account ${eqv(A.equity, 2)} + carried legs' simulated P&L ${HIDE ? "$••••" : signed$(FS.carried)}<br>` : ""}${HIDE ? "balance hidden" : `${isNum(A.available) ? `${money(A.available, 0)} available · ` : ""}${isNum(A.margin_used) ? `${money(A.margin_used, 0)} margin in use` : ""}`}${A.equity_counts ? `<br>account equity counts ${esc(A.equity_counts)}` : ""}`, s)}
+      ${kpi(esc(fsOk ? `Full stack P&L ${PL}` : FS ? `Account P&L ${PL}` : `P&L ${PL}`), `${isNum(tot) ? susd(tot, 2) : DASH}${isNum(totPct) ? ` <span class="of">${(totPct >= 0 ? "+" : "−") + Math.abs(totPct * 100).toFixed(3)}%</span>` : ""}`,
+        `${fsLine ? fsLine + "<br>" : ""}${totWhy}${fsOk && isNum(FW.realized) ? `realized ${signed$(FW.realized)} · open positions ${signed$(FW.open)}${fsOther}` : `${FS ? "account: " : ""}realized ${signed$(W.net_realized)} · open positions ${signed$(openPart)}${other}`}${compare ? "<br>" + compare : ""}`, s)}
+      ${dialCard(mshare, isNum(mshare) ? (mshare * 100).toFixed(1) + "%" : DASH, FX0 && isNum(FS.margin_use) ? "Model margin" : "Margin in use", FX0 && isNum(FS.margin_use) ? `target ${Math.round((FS.margin_target || 0.8) * 100)}% · cuts at ${Math.round((FS.margin_trigger || 0.9) * 100)}% · real ${isNum(A.margin_used) && A.equity ? (A.margin_used / A.equity * 100).toFixed(0) + "%" : "–"}` : isNum(A.available) && !HIDE ? money(A.available, 0) + " free" : "", isNum(mshare) && mshare > 0.8 ? "down" : "")}
+      ${dialCard(isNum(lev) ? lev / levMax : null, isNum(lev) ? lev.toFixed(2) + "x" : DASH, FE ? "Leverage, full stack" : "Leverage", `long ${money(LS.longs, 0)} · short ${money(LS.shorts, 0)}`)}
+    </section>
+    <section class="kpis">
+      ${dialCard(wr, isNum(wr) ? Math.round(wr * 100) + "%" : DASH, FX0 ? "Win rate, full stack" : "Win rate", `${cW} of ${cN} closed · ${cL} lost${W.closed ? " · profit factor " + pfx(W.profit_factor) : ""}`)}
+      ${kpi(fsOk && isNum(FW.realized) ? "Realized, full stack" : "Realized", signed$(fsOk && isNum(FW.realized) ? FW.realized : W.net_realized), FX ? `closed ${signed$(fClosed)} − fees ${money(fFees)} + funding ${signed$(fFund)}` : `closed − fees + funding · ${esc(PL)}`)}
+      ${kpi(FS ? "Open P&L now, full stack" : "Open P&L now", signed$(FS ? FS.upnl : A.upnl), FS ? `${nOpen} on the account ${signed$(A.upnl)} + ${num(FS.legs, 0)} carried ${signed$(FS.carried_upnl)}` : `${nOpen} positions${A.rebased && isNum(A.upnl_exchange) ? ` · ${signed$(A.upnl_exchange)} from each position's original entry` : ""}`)}
+      ${FX ? kpi("Fees, funding and volume, full stack", `−${money(fFees)}`, `funding ${signed$(fFund)}${MF ? ` (account at mainnet's rates ${signed$(MF.at_mainnet)})` : ""} · volume ${money(W.notional + FS.carried_volume, 0)}`)
+        : kpi("Fees, funding and volume", isNum(W.fees) ? "−" + money(W.fees) : DASH, `${isNum(W.notional) && W.notional ? (W.fees / W.notional * 1e4).toFixed(1) + " bp of volume · " : ""}funding ${signed$(W.funding)}${MF ? ` (at mainnet's rates ${signed$(MF.at_mainnet)})` : ""} · volume ${isNum(W.notional) ? money(W.notional, 0) : DASH} in ${num(W.fills || 0, 0)} fills`)}
+    </section>
+    <div class="row"><section class="card full"><h2>${esc(mode === "pnl" ? (fsOk ? "Full stack P&L" : "P&L") : mode0 === "bench" ? "Against BTC" : "Value")}, ${esc(PL)} <span class="aside">${seg("cmode", mode0, [["pnl", "P&L"], ["value", "Value"], ["bench", "vs BTC"]])}</span></h2>${chart}
+      <span class="small muted">${fromStart(A, S.win) && A.baseline_equity ? `counted from ${esc(resetStamp(A.track_since))}${HIDE ? "" : ", at " + money(A.baseline_equity, 0)}` : "realized and open together, as Hyperliquid counts it"}</span>${fsNotes}${stdNote}${s}</section></div>
+    ${fsOk ? `<section class="kpis">${kpi("Account", signed$(FW.account), "real testnet fills")}${kpi("Carried, in the mainnet pilot", FW.from_reset ? signed$(FS.carried_held) : DASH, "simulated · legs the pilot would hold")}${kpi("Carried, not in the pilot", FW.from_reset ? signed$(FS.carried_not_held) : DASH, "simulated · HYPE hedge, isolated builder markets")}${kpi("Carried funding and other", FW.from_reset ? signed$(FS.carried_unsplit) : DASH, `simulated · carried, all ${signed$(FW.carried)} · full stack ${signed$(FW.total)}`)}</section>` : ""}
+    ${mfNote ? `<div class="row">${mfNote}</div>` : ""}${attr ? `<div class="row">${attr}</div>` : ""}
+    <div class="row"><section class="card wide"><h2>Position map <span class="aside small muted">area is position size · colour is open P&L, −2% to +2%</span></h2>${posUnknown ? '<div class="muted small">The open positions could not be read just now.</div>' : positionMap(opens)}</section>
+      <section class="card"><h2>P&L by market <span class="aside small muted">${esc(PT)}${FS ? " · carried legs are simulated" : ""}</span></h2>${bc.length ? `<div class="pl">${best.map(brow).join("")}${worst.length ? '<div class="pl-gap"></div>' + worst.map(brow).join("") : ""}</div>` : '<div class="muted small">No trades in this period yet.</div>'}</section></div>
+    <div class="row"><section class="card"><h2>Exposure <span class="aside small muted">${XF ? `full stack · ${num(XF.positions, 0)} positions: ${num(XF.account_positions, 0)} on the account, ${num(XF.carried_positions || 0, 0)} carried` : `${nOpen} markets`}</span></h2>
+        <div class="ls"><span class="l" style="width:${lsum ? (XL / lsum * 100).toFixed(1) : 50}%"><b>Long</b> ${money(XL, 0)}</span><span class="s"><b>Short</b> ${money(XS, 0)}</span></div>
+        ${line("Net", signed$(XF ? XF.net : R0.net, 0))}${line("Gross", `${money(XF ? XF.gross : R0.gross, 0)}${XF ? ` <span class="small muted">account ${money(XF.account_gross, 0)}</span>` : ""}`)}
+        ${line("Largest position", (R0.top || [])[0] ? `${esc(R0.top[0].coin)} ${money(R0.top[0].value, 0)} <span class="small muted">${A.equity ? (R0.top[0].value / A.equity * 100).toFixed(1) + "% of equity" : ""}</span>` : DASH)}
+        ${line("Maintenance margin", `${isNum(A.maintenance) ? money(A.maintenance, 0) : DASH} <span class="small muted">${isNum(A.maintenance) && A.equity ? "equity is " + (A.equity / Math.max(1, A.maintenance)).toFixed(1) + "x this" : ""}</span>`)}
+        ${line("Nearest liquidation", posUnknown || !Array.isArray(R0.liquidation) ? DASH : liq && liq.dist < 1 ? `${esc(liq.coin)} <span class="small muted">${(liq.dist * 100).toFixed(0)}% away</span>` : '<span class="small muted">none within 100%</span>')}</section>
+      <section class="card"><h2>Activity <span class="aside small muted">${esc(P1)}</span></h2><div class="actbars">${actv.map((b) => `<span title="${esc(hhmmUTC(b[0]))} UTC · ${b[1]} fills · $${Math.round(b[2]).toLocaleString("en-US")} traded" class="${b[1] ? "" : "z"}" style="height:${b[1] ? Math.max(6, b[2] / amax * 100).toFixed(1) : 2}%"></span>`).join("")}</div>
+        ${line("Fills", num(afills, 0))}${line("Traded", money(avol, 0))}${line(`Cost, ${esc(P1)}`, `${isNum(cost1) ? cost1.toFixed(1) + " bp fees" : DASH}${X.mine && isNum((dk.slippage || {}).mean_bp) ? ` <span class="small muted">slippage ${dk.slippage.mean_bp.toFixed(1)} bp ${esc(PT)}</span>` : ""}`)}</section></div>
+    <div class="row"><section class="card full"><h2>The stack's parts <a class="aside" href="#/strategies/stacks">how each one works ›</a></h2>${engineHtml(strats, papers)}${!real && E.shadow_legs ? `<span class="small muted">${engineNote(E, FULL, S.view)}</span>` : ""}</section></div>`;
+}
+const A0src = (X) => X.A0.src || "the account";
+
+/* ---- Trade › Closed trades: the classic desk's Positions tab, with its filters and the accounting downloads */
+function closedHtml() {
+  const A = acc(), dk = D("/api/desk") || {}, S = UI.desk;
+  if (!A.ok) return accNote(A);
+  const X = UI.money === "paper" ? { a: null } : deskCtx();
+  const W = X.a ? X.W : {}, iso = W.since || "";
+  const all = A.closed || [];
+  const cl = all.filter((c) => (c.closed || "") >= iso && (S.outcome === "all" || (S.outcome === "win" ? c.pnl > 0 : c.pnl < 0)) && (!S.q || String(c.coin).toLowerCase().includes(S.q.toLowerCase())));
+  const sorted = [...cl].sort(S.sortClosed === "best" ? (a, b) => b.pnl - a.pnl : S.sortClosed === "worst" ? (a, b) => a.pnl - b.pnl : (a, b) => String(b.closed || "").localeCompare(String(a.closed || "")));
+  const nC = 25 * (S.more.closed || 1);
+  const sum = cl.length ? `${pill(`${cl.length} positions`)} ${pill(`${Math.round((cl.filter((c) => c.pnl > 0).length / cl.length) * 100)}% won`)} ${signed$(cl.reduce((x, c) => x + (c.pnl || 0), 0))} net` : '<span class="muted small">Nothing matches.</span>';
+  const FS = X.a ? X.FS : null, op = [...((FS ? FS.open : A.open) || [])].sort((a, b) => (b.upnl || 0) - (a.upnl || 0)), nO = 15 * (S.more.open || 1);
+  const why = (p) => p.why || ((D("/api/testnet/markets") || {}).rows || []).filter((r) => r.where === "simulated" && r.coin === String(p.coin).replace(" spot", "")).map((r) => r.why)[0] || "";
+  const s = src(A.src, A.at, A.cached), real = UI.money === "live";
+  const openT = tbl([
+    { h: "Position", f: (p) => `<a href="#/coin/${encodeURIComponent(String(p.coin).replace(/ spot$/, ""))}"><b>${esc(p.coin)}</b></a> ${sidePill(p.side)}${p.carried ? `<div class="small muted">carried in simulation${why(p) ? ": " + esc(why(p)) : ""}${p.pilot === false ? " · not in the mainnet pilot" : ""}</div>` : ""}` },
+    { h: "Size", n: 1, f: (p) => money(p.value, 0) },
+    { h: "Entry", n: 1, f: (p) => fpx(p.entry) + (isNum(p.entry_exchange) ? `<div class="small muted">${fpx(p.entry_exchange)} original entry</div>` : "") },
+    { h: "Mark", n: 1, f: (p) => fpx(p.mark) + (p.marked_at ? `<div class="small warn-t">marked at ${esc(hhmmUTC(tms(p.marked_at)))} UTC</div>` : "") },
+    { h: "Open P&L", n: 1, f: (p) => signed$(p.upnl) + (isNum(p.upnl_entry) ? `<div class="small muted">${signed$(p.upnl_entry)} from original entry</div>` : "") }], op.slice(0, nO), { empty: X.a && X.posUnknown ? "Not known: the open positions could not be read just now." : "No open positions." });
+  const closedT = tbl([{ h: "Closed", f: (c) => when(c.closed) }, { h: "Position", f: (c) => `<b>${esc(c.coin)}</b> ${sidePill(c.side)}` },
+    { h: "Entry → exit", n: 1, f: (c) => `${isNum(c.entry) ? fpx(c.entry) + " → " : ""}${fpx(c.exit)}` }, { h: "P&L", n: 1, f: (c) => signed$(c.pnl) }, { h: "Return", n: 1, f: (c) => pct(c.ret) }], sorted.slice(0, nC), { empty: "No closed positions match." });
+  const acctName = real ? "Mainnet account" : UI.money === "testnet" ? "Testnet account" : `Paper book ${A.name}`;
+  const exp = UI.money === "paper" ? "" : `<section class="card full"><h2>Download for accounting <span class="aside small muted">${esc(acctName)} · every record since the account began, at original entries · CSV for Excel</span></h2>
+    ${VIEWER ? OWNER_ONLY_NOTE : `${X.a && X.a.conversions ? `<span class="small muted">Not counted as trading: ${num(X.a.conversions.fills, 0)} spot sales that turned ${money(X.a.conversions.notional, 0)} of tokens into dollars (last ${when(X.a.conversions.last)}), fee ${money(X.a.conversions.fees)}. They are in the "Every fill" file.</span>` : ""}
+      <div class="toolbar">${["closed", "fills", "funding"].map((k) => `<a class="button ghost" href="/export/${k}.csv?account=${real ? "mainnet" : "testnet"}" download>${{ closed: "Closed positions", fills: "Every fill", funding: "Funding payments" }[k]}</a>`).join("")}</div>`}</section>`;
+  return `<div class="row"><section class="card full"><h2>Open positions <span class="aside small muted">${FS ? `Full stack · ${X.nOpen} on the account, ${num(FS.legs, 0)} carried in simulation` : esc(acctName)} · best to worst open P&L</span></h2>${openT}${moreBtn("open", Math.min(nO, op.length), op.length)}${s}</section></div>
+    <div class="row"><section class="card full"><h2>Closed positions <span class="aside small muted">${X.a ? esc(X.PL) : "this book"} · net of fees</span></h2>
+      <div class="toolbar">${seg("outcome", S.outcome, [["all", "All"], ["win", "Wins"], ["loss", "Losses"]])}${seg("sortClosed", S.sortClosed, [["new", "Newest"], ["best", "Best"], ["worst", "Worst"]])}<input class="field" id="dk-q" placeholder="Coin" value="${esc(S.q)}" autocomplete="off" inputmode="search" aria-label="Filter by coin"></div>
+      <div class="toolbar">${sum}</div>${closedT}${moreBtn("closed", Math.min(nC, sorted.length), sorted.length)}</section></div>
+    ${exp ? `<div class="row">${exp}</div>` : ""}`;
+}
+
+/* ---- Trade › Model books: the classic desk's Models and Strategies tabs (every stack as a simulated book; every strategy's daily record) */
+function modelsHtml() {
+  const dk = D("/api/desk"), S = UI.desk;
+  if (!dk) return `<div class="card">${failNote("/api/desk", null, "the model books")}</div>`;
+  const P = dk.paper || {}, key = S.rankBy === "win" ? (b) => (b.stats || {}).win_rate ?? -1 : (b) => ((b.stats || {}).realized || 0) + (b.upnl || 0);
+  const ranked = [...(P.books || [])].sort((a, b) => key(b) - key(a)), maxAbs = Math.max(1, ...ranked.map((b) => Math.abs(((b.stats || {}).realized || 0) + (b.upnl || 0))));
+  const fl = (dk.closed || []).filter((c) => S.book === "all" || c.book === S.book), nB = 25 * (S.more.bclosed || 1), ps = P.stats || {};
+  const sall = (dk.strategies || []).filter((x) => isNum(x.win_rate) && x.days >= 3);
+  const sr = sall.sort(S.stratBy === "win" ? (a, b) => b.win_rate - a.win_rate || b.total - a.total : (a, b) => b.total - a.total), nS = 30 * (S.more.strat || 1);
+  const s = src("Desk: paper model books", M("/api/desk").at, M("/api/desk").cached);
+  return `<div class="row"><section class="card wide"><h2>Model books, best to worst <span class="aside">${seg("rankBy", S.rankBy, [["pnl", "By P&L"], ["win", "By win rate"]])}</span></h2>
+      <span class="small muted">Each stack as a simulated $10,000 book at real prices, no orders. P&L here is trade P&L: realized on closed positions plus open P&L now; funding and fees are in each book's equity. Tap a book for its closed positions.</span>
+      ${tbl([{ h: "#", n: 1, f: (b, i) => String(i + 1) }, { h: "Book", f: (b) => `<b>${esc(b.book)}</b>${S.book === b.book ? " " + pill("shown below", "ok") : ""}` },
+        { h: "Win rate", n: 1, f: (b) => upct((b.stats || {}).win_rate, 0) }, { h: "Closed", n: 1, f: (b) => `${num((b.stats || {}).closed || 0, 0)} · ${num((b.stats || {}).wins || 0, 0)} won` },
+        { h: "Profit factor", n: 1, f: (b) => ((b.stats || {}).closed ? pfx((b.stats || {}).profit_factor) : DASH) },
+        { h: "Trade P&L", n: 1, f: (b) => { const tot = ((b.stats || {}).realized || 0) + (b.upnl || 0); return `${signed$(tot, 0)}<div class="bar"><i style="width:${Math.min(100, (Math.abs(tot) / maxAbs) * 100).toFixed(1)}%;background:${tot >= 0 ? "var(--up)" : "var(--down)"}"></i></div>`; } }],
+        ranked, { empty: "No model books in this read.", click: (b) => `data-ui="book" data-v="${esc(S.book === b.book ? "all" : b.book)}"` })}${s}</section>
+    <section class="card"><h2>${S.book === "all" ? "All model books" : esc(S.book)}: closed positions <span class="aside">${S.book !== "all" ? `<button class="ghost small" data-ui="book" data-v="all">Show all books</button>` : `<span class="small muted">${num(ps.closed || 0, 0)} closed${isNum(ps.win_rate) ? " · " + Math.round(ps.win_rate * 100) + "% won" : ""}</span>`}</span></h2>
+      ${tbl([{ h: "Closed", f: (c) => when(c.closed) }, ...(S.book === "all" ? [{ h: "Book", f: (c) => `<span class="small muted">${esc(c.book)}</span>` }] : []), { h: "Position", f: (c) => `<b>${esc(c.coin)}</b> ${sidePill(c.side)}` }, { h: "P&L", n: 1, f: (c) => signed$(c.pnl) }, { h: "Return", n: 1, f: (c) => pct(c.ret) }], fl.slice(0, nB), { empty: "No closed positions match." })}${moreBtn("bclosed", Math.min(nB, fl.length), fl.length)}</section></div>
+    <div class="row"><section class="card full"><h2>Strategies, best to worst <span class="aside">${seg("stratBy", S.stratBy, [["ret", "By return"], ["win", "By winning days"]])}</span></h2>
+      <span class="small muted">Every strategy scored forward each day in simulation, no orders. Winning days is its share of days that made money.</span>
+      ${tbl([{ h: "#", n: 1, f: (x, i) => String(i + 1) }, { h: "Strategy", f: (x) => `<b>${esc(x.name)}</b><div class="small muted">${x.up} of ${x.up + x.down} days up · worst day ${pct(x.worst)}</div>` },
+        { h: "Winning days", n: 1, f: (x) => upct(x.win_rate, 0) }, { h: "Return", n: 1, f: (x) => pct(x.total) }, { h: "Max DD", n: 1, f: (x) => pct(x.max_dd, 2, false) }], sr.slice(0, nS), { empty: "No strategy has three scored days yet." })}
+      ${moreBtn("strat", Math.min(nS, sr.length), sr.length)}${s}</section></div>`;
+}
+
+/* ---- Trade › Testnet account: the classic Testnet page, every control with its own flow (gear, glide, force, restart, reset, leverage,
+   the runner followed, a refusal), its figures, its legs and its logs. Always the testnet account, whatever the switch shows. */
+function waterfall(parts) {
+  if (!parts) return '<div class="muted small">No gap measurement yet.</div>';
+  const rows = Object.entries(parts).filter(([, v]) => isNum(v)), mx = Math.max(0.001, ...rows.map(([, v]) => Math.abs(v)));
+  const label = { testnet_prices: "Testnet prices", tracking: "Tracking", funding_testnet: "Funding (testnet)", funding_tracking: "Funding tracking", fees: "Fees", slippage: "Slippage", paper_costs: "Paper costs", rest: "Unexplained" };
+  return `<div class="wf">${rows.map(([k, v]) => `<div class="wf-row"><span>${esc(label[k] || k)}</span><div class="track"><i style="${v >= 0 ? `left:50%;width:${(v / mx) * 50}%;background:var(--up)` : `right:50%;width:${(-v / mx) * 50}%;background:var(--down)`}"></i></div><span class="num">${pct(v, 2)}</span></div>`).join("")}</div>`;
+}
+UI.testnetTab = "fills";
+function testnetHtml() {
+  const t = D("/api/testnet"), tm = M("/api/testnet");
+  if (!t) return `<div class="card">${failNote("/api/testnet", null, "the testnet account")}</div>`;
+  const s = t.summary || {}, st = t.status || {}, gap = t.gap || {}, fl = t.flags || {}, sub = t.runner ? `state/hl_core_exec/${t.runner}/testnet` : "";
+  const gearPick = UI.gearPick ?? t.gear, tnPick = UI.tnPick || t.runner;
+  const A = acc("testnet"), L = A.ok ? A.a : null, Wt = L ? (L.windows || {}).track || {} : {}, v = L ? (((L.curves || {}).track || {}).value || []) : [];
+  const ctl = (title, text, btn) => `<div class="ctl"><div><b>${title}</b><div class="small soft">${text}</div></div><div class="toolbar">${btn}</div></div>`;
+  const ctrl = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : [
+    ctl("Gear", `Real legs at gear × the runner's size. Read every pass; 1 to 5.${isNum(t.gear_target) && t.gear_target !== t.gear ? ` <b class="warn-t">Moving to ${num(t.gear_target, 1)}×, one step an hour${t.gear_wait ? `; next step waits: ${esc(t.gear_wait)}` : ""}.</b> Set stops it here.` : " Set jumps at once; Glide moves one step an hour, which costs less on thin books."}`,
+      `<input type="range" id="gear" min="1" max="5" step="0.5" value="${gearPick}" aria-label="Gear"><span class="num" id="gear-v">${num(gearPick, 1)}×</span><button class="caution small" id="gear-set" ${gearPick === t.gear && !isNum(t.gear_target) ? "disabled" : ""}>Set</button><button class="ghost small" id="gear-glide" ${gearPick === t.gear ? "disabled" : ""}>Glide</button>`),
+    ctl("Force one pass", fl.FORCE ? "Pending: the next loop pass trades to targets, then removes the flag." : "Trade to targets on the next loop pass (after a gear or balance change).", fl.FORCE ? act("testnet.cancel_flag", { value: "FORCE" }, "Cancel", "ghost small") : act("testnet.force", {}, "Force", "caution")),
+    ctl("Restart copy and watch", fl.RESTART ? "Pending: the scheduled keepalive restarts them within 15 minutes." : "Restarts on the current code, runner and gear at keepalive's next scheduled run (every 15 minutes).", fl.RESTART ? act("testnet.cancel_flag", { value: "RESTART" }, "Cancel", "ghost small") : act("testnet.restart", {}, "Restart", "caution")),
+    ctl("Reset the performance count", "Counts P&amp;L, win rate and every period from now. Closes nothing.", act("testnet.reset", {}, "Reset", "danger")),
+    ctl("Lower leverage at a size limit", fl.LEVERAGE_AUTO ? "On: when the exchange refuses to grow a position past the size its leverage allows, that market's leverage is stepped down one notch and the order goes again next pass." : "Off: a position that reaches the size its leverage allows stays there (the order is skipped, not failed). Turn on to let the copy step that market's leverage down and keep building.",
+      fl.LEVERAGE_AUTO ? act("testnet.leverage_auto", { value: false }, "Turn off", "ghost small") : act("testnet.leverage_auto", { value: true }, "Turn on", "caution")),
+    ctl("Runner followed", "Switching hands the account to another stack runner at the next restart. Request a restart afterwards.",
+      `<select class="field" id="tn-runner" aria-label="Runner to follow">${(t.runners || []).map((r) => `<option ${r === tnPick ? "selected" : ""}>${esc(r)}</option>`).join("")}</select><button class="danger small" id="tn-switch" ${tnPick === t.runner ? "disabled" : ""}>Switch</button>`),
+    t.runner ? ctl("Halt / flatten this account", `Per-account flags in ${esc(sub)}.`, `<a href="#/strategies/runners/${encodeURIComponent(t.runner + "/testnet")}">Open the account ›</a>`) : "",
+  ].join("");
+  const refused = t.refused ? `<section class="card full bad"><h2 class="down">The testnet copy is holding after a refusal</h2><pre class="block">${esc(t.refused)}</pre><div class="toolbar">${act("testnet.clear_refused", { target: t.runner }, "Clear refusal", "danger")}</div></section>` : "";
+  const fs = t.fill_stats || {};
+  const tmk = D("/api/testnet/markets");
+  const live = UI.tnLive ? D("/api/testnet/live") : null;
+  const liveHtml = !UI.tnLive ? "" : !live ? failNote("/api/testnet/live", null, "the testnet account on the exchange") : !live.ok ? `<div class="err">${esc(live.error)}</div>`
+    : `${src("Public clearinghouse read, no key used", tms(live.at))}<section class="kpis">${kpi("Account value", eqv(live.account_value, 2))}${kpi("Unrealised P&L", susd(live.upnl, 2))}${kpi("Margin used", money(live.margin_used))}${kpi("Available", money(live.withdrawable))}</section>
+      ${line("Open notional", money(live.ntl, 0))}${line("Margin in use", isNum(live.margin_share) ? (live.margin_share * 100).toFixed(1) + "%" : DASH)}
+      ${tbl([{ h: "Market", f: (x) => `<b>${esc(x.coin)}</b>` }, { h: "Size", n: 1, f: (x) => `<span class="${x.qty > 0 ? "up" : "down"}">${qty(x.qty)}</span>` }, { h: "Entry", n: 1, f: (x) => px(x.entry) }, { h: "Value", n: 1, f: (x) => money(x.value, 0) },
+        { h: "Unrealised", n: 1, f: (x) => susd(x.upnl, 2) }, { h: "Leverage", n: 1, f: (x) => `${esc(x.lev ?? "")}× ${esc(x.lev_type || "")}` }, { h: "Liquidation", n: 1, f: (x) => px(x.liq) }, { h: "Funding", n: 1, f: (x) => susd(isNum(x.funding_since_open) ? -x.funding_since_open : null, 2) }], live.positions || [])}`;
+  const gapCell = (r) => (isNum(r.gap_bp) ? `<span class="${Math.abs(r.gap_bp) >= 100 ? "down" : Math.abs(r.gap_bp) >= 30 ? "warn-t" : "muted"}">${r.gap_bp >= 0 ? "+" : "−"}${(Math.abs(r.gap_bp) / 100).toFixed(2)}%</span>` : DASH);
+  const legsT = !tmk ? failNote("/api/testnet/markets", null, "the testnet markets") : !tmk.ok ? `<div class="muted small">${esc(tmk.error || "Not read.")}</div>` : (() => {
+    const why = Object.entries((tmk.simulated || {}).why || {}).sort((a, b) => b[1] - a[1]), bg = tmk.by_gear || {}, real = tmk.real || {}, sim = tmk.simulated || {};
+    return `${src(`Read from the exchange · book = what rests within ${((tmk.band || 0) * 100).toFixed(1)}% of the price`, tms(tmk.at))}
+      <section class="kpis">${kpi("On the account", `${num(real.legs, 0)} legs`, `${money(real.usd, 0)} in real orders, at ${num(tmk.gear, 1)}× the stack's size`)}${kpi("Simulated beside it", `${num(sim.legs, 0)} legs`, `${money(sim.usd_1x, 0)} at the stack's own size, mainnet prices`)}
+        ${kpi("Open P&L from testnet pricing", signed$(real.price_effect, 0), `of ${signed$(real.upnl, 0)} open. Not bankable: the gap between the testnet's prices and mainnet's`)}${kpi("Legs one order can fill", [1, 2, 3, 5].map((g) => (bg[g] || {}).legs ?? "–").join(" · "), "at 1×, 2×, 3× and 5×")}</section>
+      ${tmk.costs && tmk.costs.fills ? `<span class="small muted">Trading cost since the count was reset: ${money(tmk.costs.notional, 0)} traded in ${tmk.costs.fills} fills, <b>${money(tmk.costs.fees, 0)}</b> in fees and <b>${money(tmk.costs.slippage, 0)}</b> lost to the distance between each fill and the market price (${isNum(tmk.costs.slip_bp) ? tmk.costs.slip_bp.toFixed(0) : "–"} bp a trade).</span>` : ""}
+      ${why.length ? `<span class="small muted">Why legs are simulated: ${why.map(([k, x]) => `${esc(k)} <b>${money(x, 0)}</b>`).join(" · ")}.</span>` : ""}
+      ${tbl([{ h: "Market", f: (r) => `<a href="#/coin/${encodeURIComponent(r.coin)}"><b>${esc(r.coin)}</b></a> <span class="small muted">${esc(r.side)}</span>` },
+        { h: "Where", f: (r) => (r.where === "account" ? pill("account", "ok") : `${pill("simulated")}<div class="small muted">${esc(r.why || "")}</div>`) },
+        { h: "Leg at 1×", n: 1, f: (r) => money(r.usd_1x, 0) }, { h: "Book", n: 1, f: (r) => (isNum(r.depth_usd) ? money(r.depth_usd, 0) : DASH) },
+        { h: "Fits up to", n: 1, f: (r) => (isNum(r.fits_gear) ? `<b class="${r.fits_gear >= tmk.gear ? "up" : r.fits_gear >= 1 ? "" : "down"}">${r.fits_gear >= 5 ? "5×+" : r.fits_gear.toFixed(1) + "×"}</b>` : DASH) },
+        { h: "Testnet vs mainnet", n: 1, f: gapCell }, { h: "P&L from that", n: 1, f: (r) => (isNum(r.price_effect) ? signed$(r.price_effect, 0) : DASH) }], tmk.rows || [])}`;
+  })();
+  const TT = [["fills", "Fills"], ["skipped", "Skipped orders"], ["handover", "Copies and handovers"], ["keepalive", "Keepalive log"], ["loop", "Loop log"], ["profit", "Profitability report"]];
+  const tab = UI.testnetTab;
+  const body = tab === "fills" ? tbl([{ h: "Time", f: (x) => when(x.t) }, { h: "Market", f: (x) => esc(x.coin) }, { h: "Side", f: (x) => `${x.side > 0 ? pill("buy", "long") : pill("sell", "short")}${x.reduce_only ? " " + pill("reduce") : ""}` },
+      { h: "Filled", n: 1, f: (x) => qty(x.filled) }, { h: "Price", n: 1, f: (x) => px(x.avg_px) }, { h: "Slippage", n: 1, f: (x) => (isNum(x.slippage_bp) ? `${num(x.slippage_bp, 2)} bp` : DASH) }, { h: "Fee", n: 1, f: (x) => money(x.fee, 4) },
+      { h: "Result", f: (x) => (x.ok ? pill("filled", "ok") : `${pill("failed", "bad")} <span class="small">${esc(String(x.error || "").slice(0, 90))}</span>`) }], t.fills || [])
+    : tab === "skipped" ? tbl([{ h: "Time", f: (x) => when(x.t) }, { h: "Market", f: (x) => esc(x.coin) }, { h: "Side", f: (x) => (x.side > 0 ? "buy" : "sell") }, { h: "USD", n: 1, f: (x) => money(x.usd) }, { h: "Why", f: (x) => `<span class="small">${esc(x.why || "")}</span>` }], t.skipped || [])
+    : tab === "handover" ? tbl([{ h: "Runner", f: (x) => `<b>${esc(x.runner)}</b>` }, { h: "Status", f: (x) => statusPill(x.status) }, { h: "Last pass", f: (x) => when(x.ran) }, { h: "Handover", f: (x) => (x.handover ? `${esc(x.handover.from)} → ${esc(x.handover.to)} ${when(x.handover.t)}` : DASH) }, { h: "Refusal", f: (x) => (x.refused ? `<span class="down small">${esc(String(x.refused).slice(0, 120))}</span>` : DASH) }], t.copies || [])
+    : tab === "keepalive" ? `<pre class="block">${hlLog((t.keepalive || []).slice().reverse().join("\n"))}</pre>`
+    : tab === "loop" ? `<pre class="block">${hlLog((t.loop_log || []).slice().reverse().join("\n"))}</pre>`
+    : t.profitability ? `<span class="small muted">${esc(t.profitability.file)}</span><pre class="block">${esc(JSON.stringify(t.profitability.data, null, 1))}</pre>` : '<div class="muted small">No profitability report yet.</div>';
+  return `${UI.money !== "testnet" ? `<div class="banner">This tab is always the <b>testnet account</b> (demo money), whatever the switch at the top shows.</div>` : ""}${refused}
+    <section class="card full"><h2>Testnet account ${moneyPill("testnet")} ${flagPills(s.flags)} <span class="aside">${src("Testnet copy files", tm.at, tm.cached)}</span></h2>
+      <span class="soft">Real orders on Hyperliquid's practice exchange with demo money that cannot be withdrawn. It copies one paper runner, each real position sized at the runner's size times the gear. Markets the testnet cannot fill are carried on paper as shadow legs.</span>
+      <span>Following <b>${esc(t.runner || "nothing")}</b> at <b>${num(t.gear, 1)}×</b>. ${t.configured ? "Identity file present (never read here)." : '<span class="down">state/testnet/run.ps1 is missing: the copy cannot start.</span>'} ${t.address ? `Account <span class="mono">${esc(t.address.slice(0, 8))}…${esc(t.address.slice(-4))}</span>.` : ""}</span></section>
+    <section class="kpis">
+      ${kpi("Account equity", eqv(L && isNum(L.equity) ? L.equity : s.equity, 2), L && isNum(Wt.total_pnl) ? `${signed$(Wt.total_pnl)} ${esc(periodLabel(L, "track"))}` : "reading the exchange…")}
+      ${kpi("Drawdown", upct(s.drawdown, 2), s.baseline_from ? `from the peak since the reset, ${money(s.peak)}${isNum(s.stop_peak) && s.stop_peak > s.peak + 0.5 ? ` · the stop still counts from the all-time peak ${money(s.stop_peak)} (${upct(s.stop_drawdown, 2)})` : ""}` : `peak ${money(s.peak)}`)}
+      ${kpi(tip("Model margin", "Portfolio-margin assumption, every leg, simulated ones included: not the exchange's margin"), upct(s.margin_use, 1), isNum(s.margin_trigger) ? `target 80%, the hourly watch cuts past ${upct(s.margin_trigger, 0)}` : "")}
+      ${kpi("Return vs paper", pct(gap.testnet_return), `paper modelled ${pct(gap.paper_return_modelled)} · gap ${pct(gap.gap_to_paper)}`)}</section>
+    <section class="kpis">
+      ${kpi(fs.since ? "Fills since the reset" : "Fills (last 150)", `${fs.ok ?? "–"} <span class="of">ok</span>`, `${fs.failed ?? 0} failed · avg slip ${num(fs.avg_slip_bp, 2)} bp`)}
+      ${kpi("Copy status", statusPill(st.status), `${esc(st.cycle || "")} ${when(st.ran)}`)}
+      ${kpi("Real legs", num((st.real_legs || []).length, 0), "trade on the testnet")}${kpi("Shadow legs", num((st.shadow_legs || []).length, 0), "carried on paper")}</section>
+    <div class="row"><section class="card wide"><h2>Account equity <span class="aside small muted">${L ? `${esc(periodLabel(L, "track"))} · read from Hyperliquid each minute` : "the copy's journal"}</span></h2>
+        ${v.length > 1 ? lineChart(v, { fmt: (x) => (HIDE ? "$••••" : kusd(x)), label: "testnet account value" }) : lineChart(s.curve || [], { fmt: (x) => (HIDE ? "$••••" : kusd(x)), label: "testnet equity" })}
+        <div class="toolbar"><button class="ghost small" data-ui="tnLive" data-v="1">Read the account from the exchange</button></div>${liveHtml}</section>
+      <section class="card"><h2>Controls</h2>${ctrl}</section></div>
+    <div class="row"><section class="card"><h2>Why testnet differs from paper <span class="aside small muted">${esc(gap.from || "")} to ${esc(gap.to || "")}, ${num(gap.hours, 1)} h</span></h2>${waterfall(gap.parts)}<span class="small muted">${esc(gap.funding_source || "")}</span></section>
+      <section class="card"><h2>Legs</h2><span class="small muted">Real legs trade on the testnet. Shadow legs are markets the testnet cannot fill (no book, priced off the oracle, or not listed) and are carried on paper. A shadow leg returns to the account as soon as its book can take it.</span>
+        ${line(`Real (${(st.real_legs || []).length})`, `<span class="small">${esc((st.real_legs || []).join(", ")) || "–"}</span>`)}${line(`Shadow (${(st.shadow_legs || []).length})`, `<span class="small">${esc((st.shadow_legs || []).join(", ")) || "–"}</span>`)}
+        ${t.no_book && Object.keys(t.no_book).length ? `<h3 class="small">Sent to the shadow for a day</h3><pre class="block">${esc(JSON.stringify(t.no_book, null, 1))}</pre>` : ""}</section></div>
+    <div class="row"><section class="card full"><h2>Every leg, and where it trades</h2>${legsT}</section></div>
+    <div class="row"><section class="card full">${seg("testnetTab", tab, TT)}${body}</section></div>`;
+}
+
+/* ---- Strategies › Runners and one runner: the classic Runners and Runner pages, with each runner's HALT and FLATTEN */
+UI.runnerTab = "positions";
+function runnersHtml(R) {
+  const name = (R.rest || [])[0];
+  if (name) return runnerDetailHtml(name);
+  const r = D("/api/runners"), o = D("/api/overview"), rm = M("/api/runners");
+  if (!r) return `<div class="card">${failNote("/api/runners", null, "the runners")}</div>`;
+  const tn = (o && o.testnet) || {};
+  const series = (r.runners || []).filter((x) => !x.error && !x.testnet && x.curve && x.curve.length > 1).map((x, i) => ({ name: x.name, pts: x.curve, color: PALETTE[i % PALETTE.length] }));
+  return `<div class="row"><section class="card full"><h2>Runners <span class="aside">${seg("showInactive", UI.showInactive ? "1" : "0", [["0", "Trading now"], ["1", "Show handed-over copies"]])}</span></h2>
+      <span class="small soft">The stack runners trade paper books hourly from the same targets; one of them is copied to the Hyperliquid testnet account. The 5-minute watch checks their limits between passes. Tap a runner for its page, its HALT and its FLATTEN.</span>
+      ${boardTable(r.runners, {}, tn)}${src("Runner files", rm.at, rm.cached)}</section></div>
+    <div class="row"><section class="card full"><h2>Equity, paper runners</h2>${multiChart(series, { h: 280, fmt: (v) => kusd(v), label: "paper runner equity" })}</section></div>`;
+}
+function positionsBlock(pos, ex, testnet) {
+  if (!pos || !pos.length) return '<div class="muted small">Flat: no positions.</div>';
+  const mx = Math.max(0.01, ...pos.map((p) => Math.abs(p.weight || 0))), groups = {};
+  pos.forEach((p) => { const g = p.venue; groups[g] = groups[g] || { n: 0, net: 0 }; groups[g].n++; groups[g].net += p.notional || 0; });
+  const sum = ex ? `<section class="kpis">${[["Long", money(ex.long, 0)], ["Short", money(-ex.short, 0)], ["Net", susd(ex.net, 0)], ["Gross", `${money(ex.gross, 0)} <span class="of">${num(ex.gross_x, 2)}×</span>`]].map((x) => kpi(x[0], x[1])).join("")}</section>
+    <div class="small muted">${Object.entries(groups).map(([g, v]) => `${esc(g)} (${v.n}): ${susd(v.net, 0)} net`).join(" · ")}</div>` : "";
+  return sum + tbl([
+    { h: "Market", f: (p) => `<a href="#/coin/${encodeURIComponent(String(p.coin).replace(/ spot$/, ""))}"><b>${esc(p.coin)}</b></a>${testnet ? " " + pill(p.leg, p.leg === "real" ? "ok" : "") : ""}` },
+    { h: "Side", f: (p) => `<span class="${p.side === "long" ? "up" : "down"}">${esc(p.side)}</span>` }, { h: "Quantity", n: 1, f: (p) => qty(p.qty) }, { h: "Mark", n: 1, f: (p) => px(p.px) },
+    { h: "Notional", n: 1, f: (p) => susd(p.notional, 0) }, { h: "Weight of equity", f: (p) => wbar(p.weight, mx) }], pos);
+}
+function cyclesTable(cycles) {
+  return tbl([{ h: "Ran", f: (c) => when(c.ran) }, { h: "Cycle", f: (c) => `<span class="small mono">${esc(c.cycle || "")}</span>` }, { h: "Status", f: (c) => statusPill(c.status) }, { h: "Equity", n: 1, f: (c) => money(c.equity) },
+    { h: "Orders", n: 1, f: (c) => `${c.fills_ok}/${c.orders}${c.failed ? ` <span class="down">${c.failed} failed</span>` : ""}` },
+    { h: "Notes", f: (c) => `<span class="small">${esc([c.reason && c.reason !== "ok" ? c.reason : "", ...(c.notes || []), ...((c.blocked || []).length ? ["gate blocked " + c.blocked.join(", ")] : [])].filter(Boolean).join(" · ").slice(0, 300))}</span>` }], cycles || []);
+}
+function runnerDetailHtml(name, embedded) {
+  if (!name) return `<div class="card muted">No paper book picked.</div>`;
+  const r = D("/api/runner", { name }), rm = M("/api/runner", { name });
+  if (!r) return `<div class="card">${failNote("/api/runner", { name }, "the runner " + name)}</div>`;
+  const f = r.flags || {}, testnet = r.testnet, fast = r.fast || {}, ai = accountInfo(name), ex = r.exposure;
+  const ctl = (title, text, btn) => `<div class="ctl"><div><b>${title}</b><div class="small soft">${text}</div></div><div class="toolbar">${btn}</div></div>`;
+  const controls = (VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : ctl("Halt", f.HALT ? "Halted: no orders are sent. Its own limit flattens still fire." : "Stop every order from this runner until resumed.", f.HALT ? act("runner.halt", { target: name, value: false }, "Resume", "halt on") : act("runner.halt", { target: name, value: true }, "Halt", "halt"))
+    + ctl("Flatten", f.FLATTEN ? "Flatten in force: the runner closes everything and stays flat." : "Close every position within minutes and stay flat.", f.FLATTEN ? act("runner.flatten", { target: name, value: false }, "Lift flatten", "danger on") : act("runner.flatten", { target: name, value: true }, "Flatten", "danger")))
+    + (r.has_testnet ? ctl("Testnet copy", "This runner's testnet account folder.", `<a href="#/strategies/runners/${encodeURIComponent(name + "/testnet")}">Open ›</a>`) : "")
+    + (testnet ? ctl("Gear, force, restart", "Account-wide testnet settings.", '<a href="#/trade/testnet">Trade › Testnet account ›</a>') : "");
+  const notes = [...(r.notes || []), ...(fast.reasons || [])];
+  const t = Object.entries(r.extra_applied || {}).map(([coin, w]) => ({ coin, w })).sort((a, b) => Math.abs(b.w) - Math.abs(a.w)), mx = Math.max(0.01, ...t.map((x) => Math.abs(x.w)));
+  const T = UI.runnerTab, tabs = [["positions", `Positions (${(r.positions || []).length})`], ["cycles", "Cycles"], ["tickets", "Order tickets"], ["targets", "Targets"], ["raw", "Funding stops, fade legs, last run"]];
+  const body = T === "cycles" ? cyclesTable(r.cycles) : T === "tickets" ? `<pre class="block">${hlLog((r.tickets || []).slice().reverse().join("\n"))}</pre>`
+    : T === "targets" ? `<span class="small muted">The overlay weights applied on the last pass (share of equity).</span>${tbl([{ h: "Market", f: (x) => esc(x.coin) }, { h: "Weight", f: (x) => wbar(x.w, mx) }], t, { empty: "No overlay targets on the last pass." })}`
+    : T === "raw" ? `<div class="row"><div class="card"><h2>Last run</h2><pre class="block">${esc(JSON.stringify(r.last_run, null, 1))}</pre></div><div class="card"><h2>Funding stops</h2><pre class="block">${esc(JSON.stringify(r.funding_stop, null, 1))}</pre></div><div class="card"><h2>Fade legs</h2><pre class="block">${esc(JSON.stringify(r.fade_legs_detail, null, 1))}</pre><span class="small muted">Files: ${esc((r.files || []).join(", "))}</span></div></div>`
+    : positionsBlock(r.positions, ex, testnet);
+  return `<section class="card full"><h2>${embedded ? "Paper book " : ""}${esc(runnerLabel(name))} ${moneyPill(ai.money)} ${flagPills(f)} <span class="aside">${embedded ? "" : '<a href="#/strategies/runners">All runners ›</a>'}</span></h2>
+      <span class="soft">${esc(ai.what)} Started with ${esc(ai.start)}.</span>
+      <span class="small">${statusPill(r.status)} last cycle ${when(r.ran)} (${agoS(r.ran_age_s)})${r.trigger ? ", trigger: " + esc(r.trigger) : ""}. Last traded ${agoS(r.traded_age_s)}. 5-minute watch ${statusPill(fast.status)} ${agoS(fast.age_s)}.</span>${src("Runner journal", rm.at, rm.cached)}</section>
+    <section class="kpis">${kpi("Equity", eqv(r.equity, 2), `peak ${eqv(r.peak, 2)}`)}${kpi("Today", susd(r.day_pnl, 2), pct(r.day_return))}${kpi("Since start", pct(r.return), `from ${money(r.start_equity)}`)}${kpi("Drawdown", upct(r.drawdown, 2), `worst ${upct(r.max_dd, 2)}`)}</section>
+    <section class="kpis">${kpi(tip("Model margin", "Portfolio-margin assumption"), upct(r.margin_use, 1), `${isNum(r.margin_trigger) ? `target 80%, the hourly watch cuts past ${upct(r.margin_trigger, 0)}` : ""}${ex ? ` · gross ${num(ex.gross_x, 2)}× · net ${num(ex.net_x, 2)}×` : ""}`)}${kpi("Funding", susd(r.funding_paid, 2), testnet ? `shadow equity ${money(r.shadow_equity)}` : "paid (−) or received (+)")}</section>
+    <div class="row"><section class="card wide"><h2>Equity <span class="aside small muted">${num(r.cycles_n, 0)} journal cycles</span></h2>${lineChart(r.curve, { fmt: (v) => (HIDE ? "$••••" : kusd(v)), label: "runner equity" })}</section>
+      <section class="card"><h2>Controls</h2>${controls}${notes.length ? `<h2>Notes</h2><ul class="small">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}${(r.funding_stopped || []).length ? `<span class="small muted">Funding stop holds out: ${esc(r.funding_stopped.join(", "))}</span>` : ""}</section></div>
+    <div class="row"><section class="card full">${seg("runnerTab", T, tabs)}${body}</section></div>`;
+}
+
+/* ---- Strategies › Forward tests: every experiment, recorder and scorer as the status check reads them */
+UI.fwdGroup = "all";
+function forwardHtml() {
+  const h = D("/api/health"), hm = M("/api/health");
+  if (!h) return `<div class="card">${failNote("/api/health", null, "the status check")}</div>`;
+  const blocks = (h.blocks || []).filter((b) => b.group !== "runner"), g = UI.fwdGroup, show = blocks.filter((b) => g === "all" || b.group === g);
+  return `<section class="card full"><h2>Forward tests <span class="aside">${act("health.refresh", {}, "Check again", "ghost small")}</span></h2>
+      <span class="small soft">Every forward experiment, recorder and scorer as the status check reads them (${when(h.at)}). A figure is only judged at its registered look.</span>
+      ${seg("fwdGroup", g, [["all", "All"], ["forward", "Experiments"], ["books", "Books"], ["tape", "Data and recorders"]])}${src("hl_status check", tms(h.at), hm.cached)}</section>
+    ${(h.bad || []).length ? `<section class="card full"><h2 class="warn-t">Needs attention</h2>${h.bad.map(attentionItem).join("")}</section>` : ""}
+    <div class="hblocks">${show.map((b) => `<section class="card"><h2>${esc(b.title)}</h2>${b.text ? `<p class="small soft">${esc(b.text)}</p>` : ""}${(b.detail || []).length ? `<ul class="small">${b.detail.slice(0, 40).map((d) => `<li>${esc(d)}</li>`).join("")}</ul>` : ""}</section>`).join("") || '<div class="card muted">The status check has not finished yet.</div>'}</div>`;
+}
+
+/* ---- Strategies › Paper scoring: forward paper books scored daily, and the estate's shadow rules */
+UI.papersView = "table";
+function papersHtml() {
+  const p = D("/api/papers"), e = D("/api/estate"), pm = M("/api/papers");
+  if (!p) return `<div class="card">${failNote("/api/papers", null, "the paper books")}</div>`;
+  const books = p.books || [], group = (g) => books.filter((b) => b.group === g);
+  const prog = (r) => `${gauge("", r.weeks || 0, r.verdict_weeks || 12, (v) => v, { barOnly: true })}<span class="small num">${num(r.weeks, 1)}/${r.verdict_weeks} wk</span>`;
+  const cols = [{ h: "Book", f: (r) => `<b>${esc(r.name)}</b>` }, { h: "Verdict", f: (r) => verdictPill(r.verdict) }, { h: "Evidence", f: prog }, { h: "Return", n: 1, f: (r) => pct(r.total_return) },
+    { h: "Annualised", n: 1, tip: "Hidden under four weeks of evidence: annualising that says nothing", f: (r) => ((r.weeks || 0) < 4 ? `<span class="faint">${isNum(r.ann_return) ? "n/m" : "–"}</span>` : pct(r.ann_return, 1)) },
+    { h: "Max DD", n: 1, f: (r) => upct(r.max_dd, 2) }, { h: "Worst day", n: 1, f: (r) => pct(r.worst_day) }, { h: "Verdict due", f: (r) => esc(r.verdict_due || "") }, { h: "Curve", f: (r) => spark(r.curve) }];
+  const multiples = (rows) => `<div class="multiples">${rows.map((r) => `<div class="card"><h2>${esc(r.name)} <span class="aside">${pct(r.total_return)}</span></h2>${lineChart((r.curve || []).map((x) => [x[0], x[1] - 1]), { h: 90, zero: true, sign: true, fmt: (v) => (v * 100).toFixed(1) + "%", label: r.name })}<span class="small muted">${verdictPill(r.verdict)} max DD ${upct(r.max_dd, 2)}</span></div>`).join("")}</div>`;
+  const view = (rows) => (UI.papersView === "table" ? tbl(cols, rows, { click: (r) => `data-strategy="${esc(r.name)}"` }) : multiples(rows));
+  const rules = e ? tbl([{ h: "Rule", f: (r) => `<b>${esc(r.name)}</b>${r.design ? `<div class="small muted">${esc(r.design)}</div>` : ""}` }, { h: "Cluster", n: 1, f: (r) => esc(r.cluster) }, { h: "Verdict", f: (r) => verdictPill(r.verdict) },
+    { h: "Weeks", n: 1, f: (r) => num(r.weeks, 1) }, { h: "Closed", n: 1, f: (r) => esc(r.closed ?? "–") }, { h: "Open", n: 1, f: (r) => esc(r.open ?? "–") }, { h: "Net", n: 1, f: (r) => pct(r.total_net) },
+    { h: "Mean / trade", n: 1, f: (r) => (isNum(r.mean_net_bp) ? num(r.mean_net_bp, 1) + " bp" : DASH) }, { h: "Sharpe", n: 1, f: (r) => num(r.sharpe, 2) }, { h: "Due", f: (r) => esc(r.verdict_due || "") }], e.rules || []) : failNote("/api/estate", null, "the estate rules");
+  return `<section class="card full"><h2>Paper scoring <span class="aside">${seg("papersView", UI.papersView, [["table", "Table"], ["charts", "Charts"]])}</span></h2>
+      <span class="small soft">Forward paper books scored daily net of modelled costs. A verdict is only read at its registered window; nothing is promoted before. Core books last scored ${agoS(p.ran_age_s)}, builder-market books ${agoS(p.xyz_ran_age_s)}.</span>
+      ${(p.missing || []).length ? `<div class="warn-t small">Missing: ${esc(p.missing.join(", "))}</div>` : ""}${src("Paper scoring", pm.at, pm.cached)}</section>
+    <div class="row"><section class="card full"><h2>Core Hyperliquid books (${group("core").length}) <span class="aside small muted">started ${esc(p.start || "")}</span></h2>${view(group("core"))}</section></div>
+    <div class="row"><section class="card full"><h2>Builder-market books (${group("builder").length}) <span class="aside small muted">xyz cross-asset perps, weekend fades and gaps</span></h2>${view(group("builder"))}</section></div>
+    <div class="row"><section class="card full"><h2>Estate shadow rules (${e ? (e.rules || []).length : "…"}) <span class="aside small muted">${e ? `last run ${agoS(e.ran_age_s)}, last bar ${esc(e.last_bar || "")}; verdict at 26 weeks` : ""}</span></h2>${rules}</section></div>`;
+}
+
+/* ---- Strategies › Stat arb */
+function barClose(bar) { const t = new Date(String(bar).replace(" ", "T") + "Z"); if (isNaN(t)) return String(bar); t.setUTCHours(t.getUTCHours() + 4); return t.toISOString().slice(0, 16).replace("T", " "); }
+function statarbHtml() {
+  const s = D("/api/statarb"), sm = M("/api/statarb");
+  if (!s) return `<div class="card">${failNote("/api/statarb", null, "the stat-arb books")}</div>`;
+  const btRow = (b) => b.backtest ? `${pct(b.backtest.dev_total)} <span class="small muted">Sharpe ${num(b.backtest.dev_sharpe, 2)}, before costs ${num(b.backtest.before_cost_sharpe, 2)}${b.backtest.trades != null ? `, ${b.backtest.trades} trades` : ""}${b.backtest.window ? `, order book ${esc(b.backtest.window)}` : ""}</span>` : DASH;
+  const btPill = (v) => !v ? "" : /PASS|promising/i.test(v) ? pill(/promising/i.test(v) ? "promising" : "passed", "ok") : /too few/i.test(v) ? pill("too few trades yet") : pill("failed", "bad");
+  const zcell = (z) => (isNum(z) ? `<span class="zbar"><span class="mid"></span><i style="left:${50 + Math.max(-1, Math.min(1, z / 4)) * 50}%;background:${Math.abs(z) >= 2 ? "var(--acid)" : "var(--text)"}"></i></span> <span class="num small">${num(z, 2)}</span>` : DASH);
+  const holdAll = (s.books || []).flatMap((b) => (b.holding || []).map((h) => ({ book: b.name, ...h })));
+  return `<section class="card full"><h2>Statistical arbitrage <span class="aside">${act("job.run", { target: "statarb_now", _title: "Score the stat-arb books now", _desc: "Runs the forward scoring and refreshes today's spreads.", _level: "safe" }, "Score now", "ghost small")}</span></h2>
+      <span class="small soft">Spread trades across Hyperliquid's builder markets: commodities, indices, an index against its biggest stocks, currencies, sector peers, and assets listed twice. Every book here runs forward on paper from ${esc(s.start || "2026-11-16")}, with no capital and no orders, and none is in a trading stack. The first four failed their backtests; the three order-book twin books passed their first 11-day read and now have to hold up forward. None can trade on the testnet, which lists no builder markets. Last scored ${agoS(s.ran_age_s)}.</span>
+      ${s.missing ? '<div class="warn-t small">Not scored yet: the hourly tick scores these every 4 hours, or press Score now.</div>' : ""}${src("Stat-arb scoring", sm.at, sm.cached)}</section>
+    <section class="card full"><h2>What the tests found</h2><div class="md small">
+      <p>The 15 cross-asset spreads did not come back often enough: they lost even before costs (Sharpe −1.37), so these markets drifted further apart more than they reverted over five days. <b>Assets listed twice do converge</b>: before costs the gated twin trade made Sharpe <b class="up">1.80</b>, far above random. Taker fees and spread take all of it (−0.20 after costs). The next step is to trade those gaps with resting orders instead of paying the spread, measured on the recorded order book once it holds four weeks. Rules and full results: <a href="#/system/docs/docs%2FHL_EDGE.md">docs/HL_EDGE.md</a> sections 72 to 75.</p>
+      <p><b>Then the twins were rebuilt on the recorded order book</b>, at the real bid and ask every 5 minutes instead of a 4-hour cost estimate. Real costs are about 10 bp per leg, a fraction of what the backtest charged, and over 11 days every 1 % trade made money (8 of 8, +1.1 % on $10,000). The tighter version won 19 of 20 (+1.2 %), stayed positive 5 minutes late and at double cost, and beat random sides: <b class="up">promising</b>. Eleven days is too short for a verdict, so all three run forward on paper from the live recorder, verdict at 12 weeks. They trade builder markets, which the testnet does not list, so running them for real would mean mainnet: your decision once the forward record is in.</p>
+      <p class="muted">Crypto pairs on Hyperliquid were tested before these and failed too: cointegrated pairs picked from the data (<code>pairs_arb</code>, cluster 245), every coin's leftover move after the market's (<code>pca_statarb</code>, cluster 76: Sharpe 1.21 before costs, 0.30 after), the same traded slowly (<code>statarb_slow</code>, cluster 87: 0.75, just short of a pass with its holdout still unopened) and on Hyperliquid's own top 50 (<code>hl_statarb</code>: −0.80). The pattern repeats: the effect is real before costs and too small to pay a taker.</p></div></section>
+    <div class="multiples">${(s.books || []).map((b) => `<section class="card"><h2>${esc(b.name)} <span class="aside">${verdictPill(b.verdict || "COLLECTING")}</span></h2><span class="small soft">${esc(b.what)}</span>
+      <span class="small"><span class="muted">${b.backtest && b.backtest.window ? "First read:" : "Backtest:"}</span> ${btRow(b)} ${b.backtest ? btPill(b.backtest.verdict) : ""}</span>
+      <span class="small"><span class="muted">Forward on paper:</span> ${pct(b.total_return)} over ${b.days ?? 0} days, week ${b.weeks ?? 0} of ${b.verdict_weeks ?? 12}${(b.holding || []).length ? ` · holding ${b.holding.length}` : ""}</span>
+      ${lineChart((b.curve || []).map((x) => [x[0], x[1] - 1]), { h: 80, zero: true, sign: true, fmt: (v) => (v * 100).toFixed(1) + "%", empty: "Forward record starts with the first full day.", label: b.name })}</section>`).join("")}</div>
+    <section class="card full"><h2>The spreads right now <span class="aside small muted">z: standard deviations from the 30-day hedge line; beyond ±2 the plain book trades it</span></h2>
+      ${s.bar ? `<span class="small muted">Prices from the 4-hour bar that closed ${esc(barClose(s.bar))} UTC. Builder market prices are downloaded once a day, so this table can be up to a day behind the live market; the forward record is replayed bar by bar, so a late download delays it but does not change it.</span>` : ""}
+      ${tbl([{ h: "Spread", f: (r) => `<b>${esc(r.spread)}</b><div class="small muted">${esc((r.a || []).join(" + ").replace(/xyz:/g, ""))} vs ${esc((r.b || []).join(" + ").replace(/xyz:/g, ""))}</div>` }, { h: "Family", f: (r) => esc(r.family) }, { h: "z now", f: (r) => zcell(r.z) },
+        { h: "Hedge", n: 1, f: (r) => num(r.beta, 2) }, { h: "Gap vs cost", n: 1, f: (r) => (isNum(r.resid_bp) ? `${num(r.resid_bp, 0)} bp / ${num(r.round_trip_bp, 0)} bp` : DASH) },
+        { h: "7-day funding", n: 1, f: (r) => (isNum(r.carry_7d_bp) ? `<span class="${r.carry_7d_bp >= 0 ? "up" : "down"}">${num(r.carry_7d_bp, 1)} bp</span>` : DASH) },
+        { h: "Signal", f: (r) => (r.signal === "none" ? '<span class="faint">none</span>' : `${esc(r.signal)} ${r.gated_would_enter ? pill("gate passes", "ok") : pill("gate says no")}`) }, { h: "Liquid", f: (r) => (r.liquid ? '<span class="up">yes</span>' : '<span class="faint">no</span>') }], s.now || [], { empty: "No spreads scored yet." })}</section>
+    <section class="card full"><h2>What the paper books hold</h2>${tbl([{ h: "Book", f: (h) => esc(h.book) }, { h: "Spread", f: (h) => `<b>${esc(h.spread)}</b>` }, { h: "Position", f: (h) => esc(h.side) }, { h: "Since", f: (h) => when(h.since) },
+      { h: "At entry", n: 1, f: (h) => (h.gap_at_entry != null ? `gap ${num(h.gap_at_entry, 2)} %` : `z ${num(h.z_at_entry, 2)}`) }, { h: "Hedge", n: 1, f: (h) => (h.beta != null ? num(h.beta, 2) : "1 : 1") }], holdAll, { empty: "Flat: no spread is open." })}</section>`;
+}
+
+/* ---- Strategies › Fund and crypto book: the two legacy books with every book.command control of the classic page */
+UI.bookTab = "fund";
+function fundHtml(R) {
+  const pick = (R.rest || [])[0];
+  if (pick === "fund" || pick === "crypto_book") UI.bookTab = pick;
+  const which = UI.bookTab, b = D("/api/book", { name: which }), bm = M("/api/book", { name: which });
+  const chips = seg("bookTab", which, [["fund", "Fund"], ["crypto_book", "Crypto book"]]);
+  if (!b) return `<section class="card full">${chips}${failNote("/api/book", { name: which }, "the book")}</section>`;
+  const c = b.control || {}, nm = which === "fund" ? "fund" : "crypto book", h = b.health || {}, ex = b.exposure || {};
+  const ctl = (title, text, btn) => `<div class="ctl"><div><b>${title}</b><div class="small soft">${text}</div></div><div class="toolbar">${btn}</div></div>`;
+  const strat = (b.strategies || []).map((s) => { const off = (c.disabled_strategies || []).includes(s);
+    return ctl(esc(s), `${off ? "Out of the book" : "In the book"}${b.last_cycle && b.last_cycle.budgets && isNum(b.last_cycle.budgets[s]) ? ` · risk budget ${num(b.last_cycle.budgets[s], 2)}` : ""}`,
+      off ? act("book.command", { target: which, value: { cmd: "enable_strategy", strategy: s } }, "Put back", "ghost small") : act("book.command", { target: which, value: { cmd: "disable_strategy", strategy: s } }, "Take out", "caution small")); }).join("");
+  const ctrl = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : `<span class="small muted">Each control drops a command for the book's next hourly cycle.</span>
+    ${(b.commands_pending || []).length ? `<div class="small warn-t">${b.commands_pending.length} command${b.commands_pending.length > 1 ? "s" : ""} waiting for the next cycle: ${esc(b.commands_pending.map((x) => x.cmd).join(", "))}</div>` : ""}
+    ${ctl("Trading", c.paused ? "Paused: no trades until resumed." : "Trading each hourly cycle.", c.paused ? act("book.command", { target: which, value: { cmd: "resume" } }, "Resume", "halt on") : act("book.command", { target: which, value: { cmd: "pause" } }, "Pause", "halt"))}
+    ${ctl("Size multiplier", `Now ${num(c.size_multiplier ?? 1, 2)}× on every target.`, `<input class="field" id="bk-size" type="number" min="0" max="2" step="0.05" value="${esc(UI.bkSize ?? c.size_multiplier ?? 1)}" style="width:90px" aria-label="Size multiplier"><button class="caution small" id="bk-size-set">Set</button>`)}
+    ${ctl("Circuit breaker", `Level ${c.level ?? 0}${c.manual_level != null ? " (manual)" : c.auto_level ? " (automatic)" : ""}. Size L1 ×0.75, L2 ×0.5, L3 ×0.25, L4 no entries, L5 flat.`, `<select class="field" id="bk-lvl" aria-label="Circuit level">${[0, 1, 2, 3, 4, 5].map((l) => `<option ${l === (UI.bkLvl ?? c.level ?? 0) ? "selected" : ""}>${l}</option>`).join("")}</select><button class="caution small" id="bk-lvl-set">Set</button>${act("book.command", { target: which, value: { cmd: "circuit_reset" } }, "Reset", "ghost small")}`)}
+    ${strat}
+    ${ctl("Disable a market", (c.disabled_symbols || []).length ? "Disabled: " + c.disabled_symbols.map((x) => `${esc(x)} ${act("book.command", { target: which, value: { cmd: "enable_symbol", symbol: x } }, "enable", "ghost small")}`).join(" ") : "None disabled.", `<input class="field" id="bk-sym" placeholder="e.g. DOGE" style="width:110px" value="${esc(UI.bkSym || "")}" aria-label="Market to disable"><button class="caution small" id="bk-sym-set">Disable</button>`)}
+    ${ctl("Flatten", "Close every position on the next cycle.", act("book.command", { target: which, value: { cmd: "flatten_all" } }, "Flatten", "danger"))}`;
+  const recent = which === "fund" ? tbl([{ h: "Cycle", f: (x) => esc(x.cycle_id) }, { h: "Equity", n: 1, f: (x) => money(x.equity) }, { h: "Level", n: 1, f: (x) => esc(x.level) }, { h: "Gross", n: 1, f: (x) => num(x.gross, 3) }, { h: "Leverage", n: 1, f: (x) => num(x.leverage, 2) },
+      { h: "Budgets", f: (x) => `<span class="small">${x.budgets ? Object.entries(x.budgets).map(([k, v]) => `${esc(k)} ${num(v, 2)}`).join(" · ") : ""}</span>` }, { h: "Risk", f: (x) => (x.approved ? pill("approved", "ok") : pill(x.reason || "held", "warn")) }], b.recent || [])
+    : `<pre class="block">${esc(JSON.stringify((b.recent || []).slice(0, 12), null, 1))}</pre>`;
+  return `<section class="card full"><h2>${which === "fund" ? "Fund" : "Crypto book"} ${moneyPill("paper")} ${c.paused ? pill("PAUSED", "warn") : ""} ${c.level ? pill(`CIRCUIT L${c.level}`, "warn") : ""} <span class="aside">${chips}</span></h2>
+      <span class="soft">${esc(ACCOUNTS[which].what)} Started with ${ACCOUNTS[which].start}; nothing here is real money. ${which === "fund" ? "Compare it with the Crypto book: same strategies, built the plain way." : "Compare it with the Fund: the same strategies run through a CIO and a risk officer."}</span>${src("Book files", bm.at, bm.cached)}</section>
+    <section class="kpis">${kpi("Equity", eqv(b.equity, 2), `peak ${eqv(b.peak, 2)}`)}${kpi("Today", susd(b.day_pnl, 2), pct(b.day_return))}${kpi("Since start", pct(b.return), `from ${money(b.start_equity)}`)}${kpi("Drawdown", upct(b.drawdown, 2), `worst ${upct(b.max_dd, 2)}`)}</section>
+    <section class="kpis">${kpi("Gross", `${num(ex.gross_x, 2)}×`, `net ${num(ex.net_x, 2)}× · ${ex.n ?? "?"} markets`)}${kpi("Last cycle", statusPill(h.reason || (h.consecutive_errors ? "error" : "ok")), `${agoS(b.health_age_s)} · ${h.consecutive_errors || 0} errors in a row`)}</section>
+    <div class="row"><section class="card wide"><h2>Equity</h2>${lineChart(b.curve, { fmt: (v) => (HIDE ? "$••••" : kusd(v)), label: nm + " equity" })}</section><section class="card"><h2>Controls</h2>${ctrl}</section></div>
+    <div class="row"><section class="card wide"><h2>Positions</h2>${positionsBlock(b.positions, b.exposure, false)}</section>
+      <section class="card"><h2>Command results</h2>${(b.commands_done || []).length ? b.commands_done.map((x) => line(`<b>${esc((x.command || {}).cmd || x.file)}</b><div class="small muted">${esc(x.result || x.error || "")}</div>`, x.ok ? pill("done", "ok") : pill("refused", "bad"))).join("") : '<div class="muted small">No commands run yet.</div>'}
+        ${(h.warnings || []).length ? `<h2>Warnings</h2><ul class="small">${h.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}</section></div>
+    <div class="row"><section class="card full"><h2>Recent cycles</h2>${recent}</section></div>`;
+}
+
+/* ---- Strategies › Stacks and shares: the classic Strategies page (every strategy, stack by stack; dynamic control; the desk's signals) */
+const TESTED = {
+  passed: ["proven", "ok", "Passed every test before going in: made money on past data, held up on data it was never tuned on, still made money with trading costs doubled, and beat random versions of itself."],
+  promising: ["promising", "info", "Looked good in a short first read (11 days of real order book). Needs a longer live record before it counts."],
+  weak: ["small edge", "warn", "Real but small results. Kept at a small size inside a stack on purpose."],
+  none: ["variant", "", "A bigger, smaller or regrouped version of proven strategies, scored side by side to choose between them."],
+  failed: ["didn't pass", "bad", "Missed the bar in testing. Runs on paper, or at a small share where the owner chose it; the dynamic allocator cuts it if it loses."],
+};
+function testedPill(t) { const k = TESTED[t] || [t, ""]; return `<span class="pill ${k[1]}" title="${esc(k[2] || "")}">${esc(k[0])}</span>`; }
+function fwdCell(f) {
+  if (!f) return '<span class="muted small">no forward record yet</span>';
+  const bits = [];
+  if (isNum(f.return)) bits.push(pct(f.return));
+  if (f.weeks != null) bits.push(`<span class="small muted">week ${esc(f.weeks)}</span>`);
+  if (f.trades != null) bits.push(`<span class="small muted">${esc(f.trades)} trades</span>`);
+  return `${bits.join(" ")} ${f.verdict ? verdictPill(f.verdict) : ""}`;
+}
+const LEAD_WHY = { core_turbo_30: "in the stack as the carry lever (1x to 3x), today 2x", core_turbo_20: "the same carry at 20 % volatility; core_turbo_30 is the one wired in", hl_core: "in the stack as binance_carry plus hype_carry", full_stack_max: "every sleeve at full size: run as the stack_max paper book" };
+function guideBlock(g, open = false) {
+  if (!g) return "";
+  const steps = (g.how || []).map((x) => `<li>${esc(x)}</li>`).join("");
+  return `<details class="guide"${open ? " open" : ""}><summary class="small">How it works</summary>${steps ? `<h3 class="small">What it does, step by step</h3><ol class="small">${steps}</ol>` : ""}
+    ${g.edge || g.why ? `<h3 class="small">Why it should make money</h3><p class="small soft">${esc(g.edge || g.why)}</p>` : ""}${g.risk ? `<h3 class="small">When it loses</h3><p class="small soft">${esc(g.risk)}</p>` : ""}${g.where ? `<h3 class="small">Where it runs</h3><p class="small soft">${esc(g.where)}</p>` : ""}</details>`;
+}
+const paperCurve = (n) => { const b = ((D("/api/papers") || {}).books || []).find((x) => x.name === n); return b && b.curve; };
+function stacksHtml() {
+  const s = D("/api/strategies"), sm = M("/api/strategies");
+  if (!s) return `<div class="card">${failNote("/api/strategies", null, "the strategies")}</div>`;
+  const R = s.rows || {}, Dy = s.dynamic || {}, rev = Object.fromEntries(Object.entries(Dy.alias || {}).map(([k, v]) => [v, k]));
+  const switchCell = (n) => {
+    const k = rev[n] || n;
+    if (!(Dy.sleeves || []).includes(k)) return '<span class="small muted">core</span>';
+    const o = (Dy.overrides || {})[k];
+    return o ? `${pill(o, o === "in" ? "ok" : "warn")} ${act("dynamic.switch", { target: k, value: "none" }, "Clear", "ghost small")}` : `${act("dynamic.switch", { target: k, value: "in" }, "In", "ghost small")} ${act("dynamic.switch", { target: k, value: "out" }, "Out", "ghost small")}`;
+  };
+  const partRows = (names, shares) => tbl([
+    { h: "Strategy", f: (n) => `<b>${esc(n)}</b><div class="small muted">${esc((R[n] || {}).kind || "")}</div>` },
+    { h: "What it does", f: (n) => `<div class="small">${esc(((R[n] || {}).guide || {}).plain || (R[n] || {}).what || "")}</div>${(R[n] || {}).guide ? guideBlock(R[n].guide) : ""}` },
+    { h: "Test result", f: (n) => testedPill((R[n] || {}).tested) }, { h: "Forward so far", f: (n) => fwdCell((R[n] || {}).forward) }, { h: "Curve", f: (n) => spark(paperCurve(n)) },
+    ...(shares ? [{ h: "Share today", n: 1, f: (n) => (shares[n] ? `<b>${num(shares[n].share, 2)}</b><div class="small muted" title="${esc(shares[n].why || "")}">${esc((shares[n].why || "").slice(0, 60))}</div>` : DASH) }, { h: "Switch", f: (n) => switchCell(n) }] : []),
+  ], names || []);
+  const stacks = (s.stacks || []).map((st) => `<section class="card full"><h2>${esc(st.name)} ${st.testnet ? moneyPill("testnet") + " on the testnet account" : moneyPill("paper")} <span class="aside small muted">${st.fully_tested} of ${st.n} strategies proven${isNum(st.equity) ? ` · equity $${num(st.equity, 0)}` : ""}${isNum(st.return) ? ` · ${pct(st.return)} since ${esc(st.started || "start")}` : ""}${isNum(st.last_24h) ? ` · ${pct(st.last_24h)} last 24 h` : ""}</span></h2>
+      <span class="small soft">${esc((st.guide || {}).plain || st.what || "")}</span>${st.guide ? guideBlock(st.guide, st.testnet) : ""}${partRows(st.parts, st.shares)}</section>`).join("");
+  const top = Object.values(R).filter((r) => r.forward && isNum(r.forward.return) && r.where !== "retired").sort((a, b) => b.forward.return - a.forward.return).slice(0, 15);
+  const K = s.desk || {}, cells = (K.cells || []).filter((c) => isNum(c.t)).slice(0, 10);
+  const dyn = `<section class="card full"><h2>Dynamic control <span class="aside small muted">decision for ${esc(Dy.day || "today")}</span></h2>
+      <div class="ctl"><div><b>Admission: ${Dy.mode === "confirm" ? "you confirm each new strategy" : "automatic on evidence"}</b><div class="small soft">Cuts are always automatic. In confirm mode a strategy that earns its place pops up on this PC (and your phone, if the alert link is set), is listed below and on Home, and joins when you switch it in.</div></div>
+        <div class="toolbar">${Dy.mode === "confirm" ? act("dynamic.mode", { value: "auto" }, "Switch to auto", "ghost") : act("dynamic.mode", { value: "confirm" }, "Switch to confirm", "ghost")}</div></div>
+      ${line("<b>Waiting for you</b>", `<span class="small soft">${(s.notices || []).filter((x) => x.kind !== "change").map((x) => esc(x.text)).join("<br>") || "Nothing yet. A strategy reaches this list after 28 days of forward record at Sharpe 1+ with a gain (sleeves), or 4 weeks with a gain and a tested-or-promising label (paper books)."}</span>`)}
+      ${line("<b>Changed today</b>", `<span class="small soft">${(Dy.changes || []).map((c) => `${esc(c.sleeve)} ${num(c.from, 3)} → ${num(c.to, 3)}: ${esc(c.why)}`).join("<br>") || "No share changed today: every sleeve is still on its starting share until its record is long enough to count."}</span>`)}
+      ${line("<b>ML allocator</b>", `<span class="small soft">${esc((Dy.ml || {}).status || "not run yet")}${(Dy.ml || {}).switch ? ` · ${esc(Dy.ml.switch)}` : ""}. In shadow until its own record earns it.</span>`)}</section>`;
+  return `<section class="card full"><h2>Every strategy, stack by stack <span class="aside">${src("Strategy records", sm.at, sm.cached)}</span></h2><span class="small soft">Every strategy and arbitrage in APEX, stack by stack, then everything scored on paper outside the stacks. Within each list: fully tested first, then by forward return. The testnet account copies <b>${esc(s.testnet_runner || "none")}</b>. One to three weeks of forward data says very little: verdicts come at 12 or 26 weeks.</span></section>
+    <div class="row"><section class="card wide"><h2>How APEX works <span class="aside small muted">the words used on this page</span></h2>${(s.overview || []).map((r) => line(`<b>${esc(r[0])}</b>`, `<span class="small soft">${esc(r[1])}</span>`)).join("") || '<div class="muted small">No glossary in this read.</div>'}</section>
+      <section class="card"><h2>What the labels mean</h2>${Object.keys(TESTED).map((k) => line(testedPill(k), `<span class="small soft">${esc(TESTED[k][2])}</span>`)).join("")}</section></div>
+    <div class="row"><section class="card wide"><h2>Stacks side by side <span class="aside small muted">they started on different days: compare the last 24 h, not the totals</span></h2>${tbl([
+      { h: "Stack", f: (st) => `<b>${esc(st.name)}</b> ${st.testnet ? moneyPill("testnet") : ""}` }, { h: "Started", f: (st) => esc(st.started || "–") }, { h: "Since start", n: 1, f: (st) => pct(st.return) },
+      { h: "Last 24 h", n: 1, f: (st) => pct(st.last_24h) }, { h: "Proven strategies", n: 1, f: (st) => `${st.fully_tested} of ${st.n}` }, { h: "Curve", f: (st) => spark(paperCurve(st.name)) }], (s.stacks || []).filter((st) => !["fund", "crypto_book"].includes(st.name)))}</section>
+      <section class="card"><h2>Best forward records so far <span class="aside small muted">a ranking to watch, not a verdict</span></h2>${tbl([{ h: "Strategy", f: (r) => `<b>${esc(r.name)}</b><div class="small muted">${esc(r.kind)}</div>` }, { h: "Forward", f: (r) => fwdCell(r.forward) },
+        { h: "In the testnet stack", f: (r) => ((r.stacks || []).includes(s.testnet_runner) ? `${pill("yes", "ok")}${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ""}` : `<span class="small muted">${esc(LEAD_WHY[r.name] || (r.kind === "Combined" ? "a combined variant: its parts are in the stack at other sizes" : "paper only"))}</span>`) }], top, { click: (r) => `data-strategy="${esc(r.name)}"` })}</section></div>
+    <div class="row">${dyn}</div>${stacks}
+    <section class="card full"><h2>Research desk: the newest signals <span class="aside small muted">forward only, no orders · first formal look at 28 days</span></h2>
+      <span class="small soft">Tradable books built from the order-flow, wallet, TWAP, learner and Kronos signals, and the raw signals ranked by their t statistic against the bar of ${esc(String((cells[0] || {}).bar || 3.9))}. A signal must clear the bar at its look and its book must hold up before it can join a stack.</span>
+      ${tbl([{ h: "Desk book", f: (b) => `<b>${esc(b.name)}</b>` }, { h: "Scored days", n: 1, f: (b) => num(b.days, 0) }, { h: "Since", f: (b) => esc(b.first || "–") }, { h: "Return", n: 1, f: (b) => pct(b.return) }], K.books || [], { empty: "No desk books yet." })}
+      <h2>Strongest signals</h2>${tbl([{ h: "Signal", f: (c) => `<b>${esc(c.signal)}</b><div class="small muted">${esc(c.scorer)} · ${esc(c.source)} · ${esc(c.universe)}</div>` }, { h: "Hold", n: 1, f: (c) => (c.hold_h ? `${c.hold_h} h` : "timing") }, { h: "Days", n: 1, f: (c) => num(c.days, 0) },
+        { h: "Net bp a day", n: 1, f: (c) => (isNum(c.net_bp_day) ? num(c.net_bp_day, 0) : DASH) }, { h: "t", n: 1, f: (c) => `<b>${num(c.t, 2)}</b>${c.metric === "ic" ? '<div class="small muted">of the IC</div>' : ""}` },
+        { h: "Against the bar", f: (c) => (isNum(c.bar) ? (c.t >= c.bar ? pill("above, look at 28 days", "ok") : pill("below")) : pill("timing only")) }], cells, { empty: "No signals scored yet." })}
+      <span class="small muted">${K.orb ? `xyz opening range: ${K.orb.days} day scored, longs ${num(K.orb.long_bp, 0)} bp over ${K.orb.long_trades} trades, shorts ${num(K.orb.short_bp, 0)} bp over ${K.orb.short_trades}. ` : ""}${K.kronos ? `Kronos price model: on since ${esc(K.kronos.since)}, ${K.kronos.days} days of forecasts, scored in the forward desk as k4 and k24.` : ""}</span></section>
+    <section class="card full"><h2>Scored on paper, in no stack <span class="aside small muted">${(s.forward_only || []).length} books: no orders, scored daily so their record builds before any of them is given money</span></h2>${partRows(s.forward_only)}</section>
+    <section class="card full"><details><summary><b>Retired: tested and dropped (${(s.retired || []).length})</b></summary>${partRows(s.retired)}</details></section>`;
+}
+
+/* ---- Strategies › Research and registry: the classic Research page (registry, cluster verdicts, studies, ledgers) plus the idea mill */
+UI.regFilter = "all"; UI.regSearch = "";
+function researchHtml() {
+  const R = D("/api/research"), S = D("/api/strategies"), a2 = D("/api/apex2"), rm = M("/api/research");
+  if (!R) return `<div class="card">${failNote("/api/research", null, "the research records")}</div>`;
+  const c = R.counts || {}, desk = (S && S.desk) || {}, lo = R.ledger_online || {};
+  const job = (((D("/api/controls") || {}).jobs) || []).find((j) => j.id === "research_queue");
+  const f = UI.regFilter, q = UI.regSearch.toLowerCase();
+  const rows = (R.registry || []).filter((p) => (f === "all" || p.status === f) && (!q || (p.name + " " + p.evidence + " " + p.kind).toLowerCase().includes(q)));
+  const vp = (v) => pill(v, { passes: "ok", fails: "bad", running: "warn", void: "" }[v] || "");
+  return `<section class="kpis">
+    ${kpi("Registered", num((c.shadow || 0) + (c.funded || 0) + (c.no_venue || 0), 0), "in the registry, not retired", src("Registry", rm.at, rm.cached))}
+    ${kpi("Retired", num(c.retired || 0, 0), "tested and dropped", src("Registry", rm.at, rm.cached))}
+    ${kpi("Forward ledger", `${num(R.ledger && R.ledger.entries, 0)} <span class="of">entries</span>`, R.ledger ? `last ${when(R.ledger.last)} · ${esc(R.ledger.kind || "")}` : "not found")}
+    ${kpi("Trial count", a2 ? num(a2.trials, 0) : DASH, "every test ever run counts", a2 ? src("Registry trial count", M("/api/apex2").at) : "")}</section>
+    <section class="kpis">${kpi("Online verification", statusPill(lo.verdict), esc(lo.file || "never run"))}${Object.entries(c).map(([k, v]) => kpi(esc(k.replace("_", " ")), num(v, 0), "")).join("")}</section>
+    <div class="row"><section class="card full"><h2>Track record pack <span class="aside">${act("job.run", { target: "track_record", _title: "Build the track record pack", _desc: "One printable page for outside investors, every figure from the ledger's own verifier. Read-only, no network.", _level: "safe" }, "Build track record pack", "ghost small")}
+      ${VIEWER ? "" : ' <a class="button ghost small" href="/track_record.html" target="_blank" rel="noopener">Open track record pack</a>'}</span></h2><span class="small soft">Capital follows evidence: every part of the estate with its status and the evidence behind it, the cluster verdicts from the estate ledger, and the hash-chained forward ledger.</span></section></div>
+    <div class="row"><section class="card full"><h2>Registry (${rows.length} of ${(R.registry || []).length})</h2>
+      <div class="toolbar">${seg("regFilter", f, [["all", "all"], ...Object.keys(c).map((k) => [k, k.replace("_", " ")])])}<input class="field" id="reg-q" placeholder="Search" value="${esc(UI.regSearch)}" aria-label="Search the registry"></div>
+      ${tbl([{ h: "Part", f: (p) => `<b>${esc(p.name)}</b><div class="small muted mono">${esc(p.source)}</div>` }, { h: "Kind", f: (p) => esc(p.kind) },
+        { h: "Status", f: (p) => pill(p.status, { funded: "ok", shadow: "warn", retired: "", infrastructure: "", no_venue: "warn" }[p.status] || "") }, { h: "Evidence", f: (p) => `<div class="small">${esc(p.evidence)}</div>` }], rows)}</section></div>
+    <div class="row"><section class="card full"><h2>Studies from the research queue <span class="aside">${job ? jobButton(job) : ""}</span></h2>
+      <span class="small muted">reports/research · rules fixed before each ran (docs/HL_EDGE.md). A study that passes opens its locked period once; one that passes that gets a paper book, and the self-adjusting stack admits it only on its own forward record.</span>
+      ${(R.studies || []).length ? R.studies.map((x) => `<details${x.verdict === "passes" ? " open" : ""}><summary>${vp(x.verdict)} <b>${esc(x.study)}</b> <span class="small muted">${x.section ? "section " + esc(x.section) + " · " : ""}${when(x.ran)}${x.note ? " · " + esc(x.note) : ""}</span></summary><pre class="block">${esc((x.lines || []).join("\n"))}</pre></details>`).join("") : '<div class="muted small">No research runs on record.</div>'}</section></div>
+    <div class="row"><section class="card full"><h2>Cluster verdicts <a class="aside" href="#/system/docs/docs%2FESTATE_LEDGER.md">docs/ESTATE_LEDGER.md ›</a></h2>${tbl([{ h: "Cluster", n: 1, f: (x) => esc(x.clusters) }, { h: "Test", f: (x) => esc(x.title) },
+      { h: "", f: (x) => pill(x.tag, { pass: "ok", fail: "bad" }[x.tag] || "") }, { h: "Verdict", f: (x) => `<span class="small">${esc(x.verdict)}</span>` }], R.clusters || [], { empty: "No clusters recorded." })}
+      ${R.ledger ? src(`Tamper-evident ledger: ${R.ledger.entries ?? "?"} entries, last`, tms(R.ledger.last)) : ""}</section></div>
+    ${lo.tail ? `<div class="row"><section class="card full"><h2>Online ledger check, last lines</h2><pre class="block">${esc(lo.tail.join("\n"))}</pre></section></div>` : ""}
+    <div class="row"><section class="card full"><h2>Signals being scored against their bar</h2>${tbl([
+      { h: "Scorer", f: (x) => esc(x.scorer) }, { h: "Signal", f: (x) => `<b>${esc(x.signal)}</b>` }, { h: "Days", n: 1, f: (x) => num(x.days, 0) },
+      { h: "t", n: 1, tip: "How many standard errors the result is from zero; the bar is the level it must clear", f: (x) => num(x.t, 2) }, { h: "Bar", n: 1, f: (x) => num(x.bar, 2) }], (desk.cells || []).slice(0, 12), { empty: "No signal cells in this read." })}</section></div>
+    <div class="row">${ideaRunsHtml()}</div>`;
+}
+
+/* ---- Treasury › Go live: the classic Go live page, every control with its own flow. The address, the API wallet's address and the cap
+   are saved with mainnet.config; arming needs the phrase the server names (ARM MAINNET $<cap>) typed in the confirmation box; Disarm,
+   HALT and FLATTEN are one click away. The exchange stops' switch is not a control on the classic page either: it is shown, read-only. */
+UI.mn = {};
+function goliveHtml() {
+  const m = D("/api/mainnet"), mm = M("/api/mainnet");
+  if (!m) return `<div class="card">${failNote("/api/mainnet", null, "the mainnet pilot")}</div>`;
+  const c = m.config || {}, rd = m.readiness || {}, d = m.dry_run || {}, al = m.allocation || {}, items = rd.items || [], green = items.filter((i) => i.ok).length;
+  const state = m.armed ? pill("ARMED: real money", "bad") : pill("disarmed");
+  const props = al.proposals || [], sleeves = Object.entries(al.sleeves || {}), ST = stopsFor("live");
+  const val = (k, v) => esc(UI.mn[k] ?? v ?? "");
+  const ctl = (title, text, btn) => `<div class="ctl"><div><b>${title}</b><div class="small soft">${text}</div></div><div class="toolbar">${btn}</div></div>`;
+  const check = items.length ? `<p class="small"><b>${readySum(items)}</b></p>` + tbl([{ h: "", f: (i) => `<span class="dot ${i.ok ? "ok" : "bad"}"></span>` }, { h: "Check", f: (i) => `<b>${esc(i.label)}</b>` }, { h: "Who", f: readyWho }, { h: "Detail", f: readyDetail }], items)
+    : '<div class="muted small">Not checked yet: press Check readiness.</div>';
+  const armBtn = m.armed ? act("mainnet.disarm", {}, "Disarm", "ghost") : act("mainnet.arm", { _phrase: m.arm_phrase, _cap: c.cap_usd }, "Arm", "danger", rd.ready === false && items.some((i) => !i.ok && i.key !== "armed") ? "disabled" : "");
+  const S = D("/api/strategies"), C = S && (S.stacks || []).find((x) => x.name === "stack_combo");
+  let runs = "";
+  if (C) {
+    const Rw = S.rows || {}, sh = C.shares || {}, fam = { Carry: [], Event: [], Trend: [], ML: [], Macro: [], Other: [] };
+    (C.parts || []).forEach((n) => { const r = Rw[n] || {}, k = fam[r.kind] ? r.kind : "Other"; fam[k].push({ n, r, s: sh[n] }); });
+    const famName = { Carry: "Carry: paid funding to hold hedged positions", Event: "Events: token unlocks and weekend moves", Trend: "Trend: following price", ML: "Machine learning", Macro: "Macro: indices, bonds, gold, currencies", Other: "Other" };
+    runs = `<section class="card full"><h2>What real money will run <span class="aside">${pill("stack_combo", "warn")}</span></h2>
+      <span class="small soft">The same book the testnet account runs now: <b>${C.n} strategies, ${C.fully_tested} proven</b>, combined into one book and netted coin by coin. Half of each share is fixed, half is set daily from each strategy's live record, so losers are cut and winners grow slowly. Real money holds the <b>smaller</b> of your approved share and today's share, so the allocator can lower real exposure but never raise it. Shares below are today's.</span>
+      <div class="multiples">${Object.entries(fam).filter(([, v]) => v.length).map(([k, v]) => `<div class="card"><h2>${famName[k]}</h2>${v.sort((a, b) => ((b.s || {}).share || 0) - ((a.s || {}).share || 0)).map((x) => line(`<b>${esc(x.n)}</b> ${testedPill(x.r.tested)}<div class="small muted">${esc((x.r.guide || {}).plain || x.r.what || "")}</div>${x.r.guide ? guideBlock(x.r.guide) : ""}`,
+        x.s ? (x.s.share === 0 ? '<span class="muted">held at 0</span>' : ["core_turbo_30", "binance_carry", "unlock_hl"].includes(x.n) ? num(x.s.share, 2) + "x" : num(x.s.share, 2)) : DASH)).join("")}</div>`).join("")}</div>
+      <span class="small muted">Builder markets (stocks, indices, commodities) trade for real only on mainnet; on the testnet those legs run as paper.</span></section>`;
+  } else runs = `<section class="card full">${failNote("/api/strategies", null, "what real money will run")}</section>`;
+  const L = D("/api/mainnet/liquidity");
+  const liq = !L ? failNote("/api/mainnet/liquidity", null, "mainnet's order books") : !L.ok ? `<div class="muted small">${esc(L.error || "Not read yet.")}</div>` : `<section class="kpis">
+      ${kpi("Orders that fit the book", `${L.fillable} of ${L.read}`, `the first pass at the cap, ${money(L.total_usd, 0)} in all`)}${kpi("Typical cover", isNum(L.median_cover) ? Math.round(L.median_cover).toLocaleString("en-US") + "x" : DASH, "book within 0.5% ÷ order size, median")}
+      ${kpi("Typical spread", isNum(L.median_spread_bp) ? L.median_spread_bp.toFixed(1) + " bp" : DASH, `widest ${isNum(L.worst_spread_bp) ? L.worst_spread_bp.toFixed(0) + " bp" : "–"}`)}${kpi("Not readable", num((L.unread || []).length, 0), esc((L.unread || []).slice(0, 4).join(", ") || "every market read"))}</section>
+      ${L.tiers && !L.tiers.error && L.tiers.read ? `<span class="small muted">Position size limits: ${L.tiers.limited ? `the lowest the exchange sets at top leverage in these markets is <b>${money(L.tiers.lowest_usd, 0)}</b> (${esc(L.tiers.lowest_coin)})` : "none of these markets has one"}; the largest position here is ${money(L.tiers.largest_position_usd, 0)}. ${(L.tiers.over || []).length ? `<b class="down">Over the limit: ${esc(L.tiers.over.join(", "))}</b>` : "Nothing is near a limit."}</span>` : ""}
+      <h2>Thinnest markets for this book</h2>${tbl([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b> <span class="small muted">${esc(r.side)}</span>` }, { h: "Order size", n: 1, f: (r) => money(r.usd, 0) }, { h: "Book within 0.5%", n: 1, f: (r) => money(r.depth_usd, 0) },
+        { h: "Cover", n: 1, f: (r) => `<b class="${r.cover >= 5 ? "up" : r.cover >= 1 ? "" : "down"}">${r.cover >= 10 ? Math.round(r.cover).toLocaleString("en-US") : num(r.cover, 1)}x</b>` }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(1) + " bp" : DASH) }], L.thinnest || [])}`;
+  const shutoffs = [["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
+    ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true], ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
+    ["Leverage and size caps", "At most 2x gross leverage, 25% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
+    ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true], ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
+    ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
+    ["A fault mid-flight", "If Hyperliquid does not answer, or the testnet twin misses its hour, the real account holds: stops keep running, nothing new is traded, and your phone is told after 15 minutes. If something real changes (the API wallet is removed, the account mode changes) it disarms and alerts you at once.", true],
+    ["Money above the cap", "The stops watch the capped amount only, so arming is refused while the account holds more than the cap. Keep only what you want traded in this account.", true],
+    ["Offline protection", "If this PC is off or offline, the stops above cannot run. Stop orders resting on Hyperliquid itself would close positions anyway. Proposed: needs your approval before it is built.", false]];
+  const scaling = [["1 · First week", "$5,000 at half the testnet shares", "Day one. Each day, live fees and slippage are compared with the testnet's (Risk)."], ["2 · Full pilot", "$5,000 at full shares", "After 7 days: no stop hit, live costs no more than 1.5 times the testnet's, every order accounted for."],
+    ["3 · Double", "$10,000", "After 8 weeks at full shares: net positive after fees and funding, worst drawdown under 6%, no stop hit."], ["4 · Scale", "$25,000", "After the 12-week verdicts on the carry book and the main strategies: they pass, and step 3 held for 4 more weeks."],
+    ["Step back", "one step down", "Any stop hit, or two weeks below zero: shares drop a step until the record recovers."]];
+  return `<section class="card full"><h2>Go live: the real-money account ${state} <span class="aside">${act("job.run", { target: "mainnet_check", _title: "Check mainnet readiness", _desc: "Reads the mainnet account publicly, no key.", _level: "safe" }, "Check readiness", "ghost small")} ${act("job.run", { target: "mainnet_dry_run", _title: "Mainnet dry run", _desc: "What the first pass would send at the cap, on a paper copy. Nothing is signed.", _level: "safe" }, "Dry run", "ghost small")}</span></h2>
+      <span class="soft">The real-money account on Hyperliquid mainnet. It runs the combined stack (half fixed best stack, half dynamic) at the shares <b>you</b> approve, sized on at most <b>${usd(c.cap_usd)}</b>, and flattens itself at a <b>${isNum(c.max_dd) ? (c.max_dd * 100).toFixed(0) : "?"} % drawdown</b> or a <b>${isNum(c.max_day) ? (c.max_day * 100).toFixed(0) : "?"} % day</b>. Cuts happen on their own; increases wait for your approval. It signs with an API wallet, which can trade and can never withdraw.</span>${src("Mainnet config and readiness", mm.at, mm.cached)}</section>
+    <div class="row"><section class="card wide"><h2>Readiness <span class="aside small muted">${items.length ? `${green} of ${items.length} green · checked ${when(rd.ran)}` : ""}</span></h2>${check}
+        ${ctl(m.armed ? "Armed" : "Arm", m.armed ? `since ${when(m.armed.at)} at ${usd(m.armed.cap_usd)}` : `Type <code>${esc(m.arm_phrase)}</code> once every other check is green.`, armBtn)}
+        ${ctl("Emergency", "Halt stops all orders. Flatten closes everything with real orders and holds it flat.", `${act("mainnet.halt", { value: !m.halt }, m.halt ? "Lift halt" : "Halt", "ghost")} ${act("mainnet.flatten", { value: !m.flatten }, m.flatten ? "Lift flatten" : "Flatten", m.flatten ? "ghost" : "danger")}`)}</section>
+      <section class="card"><h2>Account</h2>
+        <label class="fld"><b>Mainnet account address</b><span class="small soft">Your Hyperliquid account (public).</span><input class="field" id="mn-addr" value="${val("address", c.address)}" placeholder="0x…" ${VIEWER ? "readonly" : ""} autocomplete="off"></label>
+        <label class="fld"><b>API wallet address</b><span class="small soft">Create it on app.hyperliquid.xyz → API, approve it, and put its key only in the launcher.</span><input class="field" id="mn-agent" value="${val("agent_address", c.agent_address)}" placeholder="0x…" ${VIEWER ? "readonly" : ""} autocomplete="off"></label>
+        <label class="fld"><b>Capital cap</b><span class="small soft">At most ${usd(m.hard_cap)}. Changing it disarms.</span><input class="field" id="mn-cap" type="number" min="100" max="${esc(m.hard_cap)}" step="100" value="${val("cap_usd", c.cap_usd)}" ${VIEWER ? "readonly" : ""}></label>
+        ${VIEWER ? "" : '<div class="toolbar"><button class="ghost" id="mn-save">Save</button></div>'}
+        <span class="small muted">Key launcher: ${m.launcher ? pill("in place", "ok") : pill("missing", "warn")} <code>state/mainnet/run.ps1</code>. Copy <code>run.ps1.template</code> beside it, paste the API wallet's key where it says, and start it with <b>APEX Mainnet.bat</b>. The key never goes into this app.</span>
+        <h2>Exchange stops</h2>${ST ? `${line("Stop on every leg", `${ST.on ? pill("on", "ok") : pill("off")} ${isNum(ST.pct) ? `<span class="small muted">${upct(ST.pct, 0)} from price</span>` : ""}`)}<span class="small muted">Read only, as on the classic page: the switch is ${esc(ST.switch || "exch_stops in state/mainnet/config.json")}, set outside this app. Risk shows every resting stop.</span>` : failNote("/api/apex2", null, "the exchange stop record")}</section></div>
+    <div class="row"><section class="card full"><h2>What would trade <span class="aside small muted">${d.ran ? `dry run ${when(d.ran)} · ${d.orders} orders · gross ${num(d.gross, 2)}× · ${d.preview ? "preview: nothing approved yet, so this is what approving every share would send" : d.ok ? "passed" : "did not pass"}` : "No dry run yet."}</span></h2>
+      ${(d.legs || []).length ? tbl([{ h: "Market", f: (r) => `<b>${esc(r.coin)}</b>` }, { h: "Side", f: (r) => (r.side > 0 ? pill("buy", "long") : pill("sell", "short")) }, { h: "USD", n: 1, f: (r) => money(Math.abs(r.usd), 2) }], d.legs.slice(0, 40)) : '<div class="muted small">Run the dry run to see the first pass.</div>'}
+      ${(d.builder_traded || []).length ? `<span class="small muted">Commodities and indices in the pilot: <b>${esc(d.builder_traded.map((x) => x.replace("xyz:", "")).join(", "))}</b>. These are builder markets: they trade only when the mainnet account is a <b>unified account</b> (one USDC balance for everything). On any other account mode the loop skips them and the rest trades as shown.</span>` : ""}
+      ${(d.builder_skipped || []).length ? `<span class="small muted">Left out for now: ${esc(d.builder_skipped.map((x) => x.replace("xyz:", "")).join(", "))}. These take isolated margin only, at up to 50× on the exchange's side, and how a unified account reports that margin has to be measured on the live account first.</span>` : ""}
+      ${(d.notes || []).length ? `<span class="small muted">${esc(d.notes.join(" · "))}</span>` : ""}</section></div>
+    <div class="row"><section class="card full"><h2>Shares: testnet now and what real money may hold <span class="aside small muted">Carry lever ${num((al.carry || {}).mult, 2)}× on the testnet, ${num(al.mainnet_carry, 2)}× approved for mainnet</span></h2>
+      <span class="small muted">Shares move by confidence: a sleeve's live Sharpe counts in proportion to its days against 90 days of its tested prior, so a week of luck barely moves it. ML allocator (shadow): ${esc((al.ml || {}).status || "not run yet")}${(al.ml || {}).switch ? ` · ${esc(al.ml.switch)}` : ""}${(al.ml || {}).applied ? ' · <b class="up">applied</b>' : " · not applied until its own record earns it"}.</span>
+      ${m.allocation_error ? `<div class="err">${esc(m.allocation_error)}</div>` : ""}
+      ${props.length ? ctl(`${props.length} increase${props.length > 1 ? "s" : ""} waiting for you`, "The testnet allocation holds more than real money is allowed. Approve one at a time below, or all at once.", act("mainnet.approve", { target: "all" }, "Approve all", "danger")) : ""}
+      ${tbl([{ h: "Sleeve", f: (r) => `<b>${esc(r[0])}</b><div class="small muted">${esc(r[1].why || "")}</div>` }, { h: "Testnet share", n: 1, f: (r) => num(r[1].share, 2) }, { h: "Mainnet share", n: 1, f: (r) => num(r[1].mainnet, 2) },
+        { h: "Share", f: (r) => `${gauge("", r[1].mainnet, Math.max(r[1].share || 0, r[1].mainnet || 0, 0.01), (v) => v, { barOnly: true })}` },
+        { h: "Forward", n: 1, f: (r) => (r[1].days ? `${r[1].days} d · Sharpe ${num(r[1].sharpe, 2)}` : DASH) }, { h: "", f: (r) => (r[1].share > r[1].mainnet + 1e-9 ? act("mainnet.approve", { target: r[0] }, "Approve", "ghost small") : "") }], sleeves)}</section></div>
+    <div class="row"><section class="card full"><h2>Live book</h2>${((m.book || {}).journal || []).length ? tbl([{ h: "Pass", f: (j) => when(j.ran) }, { h: "Status", f: (j) => statusPill(j.status) }, { h: "Orders", n: 1, f: (j) => num((j.orders || []).length, 0) }, { h: "Failed", n: 1, f: (j) => num(j.failed || 0, 0) }, { h: "Equity", n: 1, f: (j) => eqv(j.equity, 2) }], m.book.journal.slice().reverse()) : '<div class="muted small">No live pass yet.</div>'}</section></div>
+    <div class="row">${runs}</div>
+    <div class="row"><section class="card wide"><h2>Hard shut-offs <span class="aside small muted">built in, tested, not changeable from the app</span></h2>${shutoffs.map((r) => line(`<b>${r[0]}</b><div class="small soft">${r[1]}</div>`, pill(r[2] ? "in place" : "proposed", r[2] ? "ok" : "warn"))).join("")}</section>
+      <section class="card"><h2>Security checklist <span class="aside small muted">your accounts: do these once</span></h2><ul class="small soft">
+        <li>Two-factor sign-in on the wallet or email that owns the Hyperliquid account.</li><li>Two-factor sign-in on your Tailscale account (it controls who reaches this app).</li>
+        <li>Trade with an API wallet only: it cannot withdraw. Never put the main wallet's key on this PC.</li><li>A Windows password on this PC, and BitLocker on its drive: the launcher file holds the trading key.</li>
+        <li>Keep the ntfy topic and team links private; remove a link the moment someone leaves.</li><li>Set Windows to never sleep while plugged in, and keep the PC on a UPS if power is unreliable.</li></ul></section></div>
+    <div class="row"><section class="card full"><h2>Mainnet liquidity <span class="aside small muted">the dry run's orders against Hyperliquid mainnet's own order books · no key used</span></h2>${liq}</section></div>
+    <div class="row"><section class="card full"><h2>Scaling plan <span class="aside">${pill("draft for your decision", "warn")}</span></h2><span class="small muted">How real money would grow, step by step, only when the record earns it. Nothing here happens on its own: each step is your approval on this page.</span>
+      ${tbl([{ h: "Step", f: (r) => `<b>${r[0]}</b>` }, { h: "Capital", f: (r) => r[1] }, { h: "Move up when", f: (r) => `<span class="small">${r[2]}</span>` }], scaling)}</section></div>`;
+}
+
+/* ---- Treasury › Portfolio: the classic Portfolio page (accounts watched, and the builder: a what-if lab that trades nothing) */
+UI.pf = { picks: null, method: "erc", capital: 5000, cap: 0.4, showVariants: false };
+const pfMean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+const pfStd = (a) => { const m = pfMean(a); return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / Math.max(1, a.length - 1)); };
+function pfCorr(a, b) { const ma = pfMean(a), mb = pfMean(b); let n = 0, da = 0, db = 0; for (let i = 0; i < a.length; i++) { n += (a[i] - ma) * (b[i] - mb); da += (a[i] - ma) ** 2; db += (b[i] - mb) ** 2; } return da && db ? n / Math.sqrt(da * db) : 0; }
+function pfAlign(PF, names) {        // a day counts when at least 60 % of the picks have a record; a pick with no record that day counts as flat
+  const R = PF.returns, has = (n, i) => R.series[n] && R.series[n][i] !== null && R.series[n][i] !== undefined;
+  const need = Math.max(1, Math.ceil(names.length * 0.6)), idx = R.dates.map((_, i) => i).filter((i) => names.filter((n) => has(n, i)).length >= need);
+  const full = idx.filter((i) => names.every((n) => has(n, i))).length;
+  return { dates: idx.map((i) => R.dates[i]), full, cols: Object.fromEntries(names.map((n) => [n, idx.map((i) => (has(n, i) ? R.series[n][i] : 0))])) };
+}
+function pfStats(r) {
+  if (r.length < 2) return { days: r.length };
+  let eq = 1, pk = 1, dd = 0; for (const x of r) { eq *= 1 + x; pk = Math.max(pk, eq); dd = Math.max(dd, 1 - eq / pk); }
+  const m = pfMean(r), sd = pfStd(r);
+  return { days: r.length, total: eq - 1, ann: m * 365, vol: sd * Math.sqrt(365), sharpe: sd ? (m / sd) * Math.sqrt(365) : null, maxdd: dd, up: r.filter((x) => x > 0).length / r.length };
+}
+function pfModel(names, cols) {      // short records lie: correlations pulled towards their average and returns towards zero, harder the fewer days
+  const T = cols[names[0]].length, n = names.length, sd = names.map((k) => pfStd(cols[k]) || 1e-6);
+  const C = names.map((a) => names.map((b) => (a === b ? 1 : pfCorr(cols[a], cols[b]))));
+  let avg = 0, c = 0; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { avg += C[i][j]; c++; } avg = c ? avg / c : 0;
+  const delta = Math.min(0.9, Math.max(0.3, 1 - T / 60));
+  const S = names.map((_, i) => names.map((_, j) => (i === j ? sd[i] ** 2 : ((1 - delta) * C[i][j] + delta * avg) * sd[i] * sd[j])));
+  return { S, mu: names.map((k) => pfMean(cols[k]) * (T / (T + 90))), sd, delta, avgCorr: avg, T };
+}
+const mvx = (S, w) => S.map((row) => row.reduce((x, s, j) => x + s * w[j], 0));
+const dotx = (a, b) => a.reduce((x, v, i) => x + v * b[i], 0);
+function project(w, cap) {
+  let v = w.map((x) => Math.max(0, x)); if (v.every((x) => x === 0)) v = w.map(() => 1);
+  for (let k = 0; k < 50; k++) { const s = v.reduce((a, b) => a + b, 0); v = v.map((x) => x / s); const over = v.filter((x) => x > cap + 1e-12).length; if (!over) break;
+    const free = v.map((x) => x < cap - 1e-12), excess = v.reduce((a, x) => a + Math.max(0, x - cap), 0), fs = v.reduce((a, x, i) => a + (free[i] ? x : 0), 0);
+    v = v.map((x, i) => (x > cap ? cap : free[i] && fs > 0 ? x + (excess * x) / fs : x)); }
+  const s = v.reduce((a, b) => a + b, 0); return v.map((x) => x / s);
+}
+function pfWeights(names, cols, method, cap) {
+  const n = names.length, md = pfModel(names, cols), { S, mu, sd } = md;
+  cap = n * cap < 1 ? 1 / n : cap;
+  let w = names.map(() => 1 / n);
+  if (method === "eq") return { w: project(w, cap), md };
+  if (method === "iv") return { w: project(sd.map((s) => 1 / s), cap), md };
+  if (method === "erc") { w = project(sd.map((s) => 1 / s), cap); for (let k = 0; k < 300; k++) { const Sw = mvx(S, w), vp = dotx(w, Sw); w = project(w.map((x, i) => x * Math.sqrt((vp / n) / Math.max(1e-18, x * Sw[i]))), cap); } return { w, md }; }
+  if (method === "minvar") { const scale = 1 / Math.max(...S.map((r, i) => r[i])); for (let k = 0; k < 600; k++) { const g = mvx(S, w); w = project(w.map((x, i) => x - 0.5 * scale * g[i]), cap); } return { w, md }; }
+  if (method === "sharpe") {
+    if (mu.every((m) => m <= 0)) return { w: project(sd.map((s) => 1 / s), cap), md, note: "no pick has a positive shrunk return: risk-balanced instead" };
+    for (let k = 0; k < 800; k++) { const Sw = mvx(S, w), vp = dotx(w, Sw), sp = Math.sqrt(vp), r = dotx(w, mu);
+      const g = mu.map((m, i) => m / sp - (r * Sw[i]) / (vp * sp)); const step = 0.02 * sp / (Math.max(...g.map(Math.abs)) || 1); w = project(w.map((x, i) => x + step * g[i]), cap); }
+    return { w, md };
+  }
+  return { w: project(w, cap), md };
+}
+function pfSuggest(PF) {
+  const R = PF.returns, M0 = R.meta || {};
+  const base = Object.keys(R.series).filter((n) => !(M0[n] || {}).variant && R.series[n].filter((v) => v !== null).length >= 5);
+  const sh = (n) => { const r = R.series[n].filter((v) => v !== null); const s = pfStd(r); return s ? (pfMean(r) / s) * (r.length / (r.length + 30)) : -9; };
+  const picks = [];
+  for (const n of base.sort((a, b) => sh(b) - sh(a))) { if (picks.length >= 6) break; if (sh(n) <= 0) break; const al = pfAlign(PF, [...picks, n]); if (al.dates.length < 4) continue; if (picks.every((p) => Math.abs(pfCorr(al.cols[p], al.cols[n])) < 0.7)) picks.push(n); }
+  return picks;
+}
+function pfLivePreset(PF) { const L = PF.live_stack || {}, R = PF.returns.series, out = {}; Object.entries(L).forEach(([k, v]) => { if (R[k] && v > 0) out[k] = v; }); return out; }
+function rng(seed) { return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function pfMonteCarlo(r, days = 365, paths = 1000) {      // the record replayed in random order, many times: a range, not a forecast
+  const rand = rng(12345), finals = [], dds = [], band = Array.from({ length: Math.floor(days / 7) + 1 }, () => []);
+  for (let p = 0; p < paths; p++) { let eq = 1, pk = 1, dd = 0; band[0].push(0);
+    for (let d = 1; d <= days; d++) { eq *= 1 + r[Math.floor(rand() * r.length)]; pk = Math.max(pk, eq); dd = Math.max(dd, 1 - eq / pk); if (d % 7 === 0) band[d / 7].push(eq - 1); }
+    finals.push(eq - 1); dds.push(dd); }
+  const q = (a, x) => { const s = [...a].sort((u, v) => u - v); return s[Math.min(s.length - 1, Math.floor(x * s.length))]; };
+  return { p5: q(finals, 0.05), p50: q(finals, 0.5), p95: q(finals, 0.95), dd50: q(dds, 0.5), dd95: q(dds, 0.95), stop: dds.filter((x) => x >= 0.1).length / paths, loss: finals.filter((x) => x < 0).length / paths,
+    fan: band.map((b, i) => ({ t: i * 7, p5: q(b, 0.05), p50: q(b, 0.5), p95: q(b, 0.95) })) };
+}
+function heatmap(names, cols) {
+  const n = names.length, cell = Math.max(22, Math.min(44, Math.floor(420 / Math.max(1, n)))), lab = 128, W = lab + n * cell + 8, H = n * cell + 96;
+  const col = (c) => (c >= 0 ? `rgba(214,251,62,${(0.12 + 0.75 * c).toFixed(2)})` : `rgba(255,107,107,${(0.12 + 0.75 * -c).toFixed(2)})`);
+  let g = "";
+  names.forEach((a, i) => names.forEach((b, j) => { const c = i === j ? 1 : pfCorr(cols[a], cols[b]);
+    g += `<rect x="${lab + j * cell}" y="${i * cell}" width="${cell - 2}" height="${cell - 2}" rx="4" fill="${col(c)}"><title>${esc(a)} × ${esc(b)}: ${c.toFixed(2)}</title></rect>${cell >= 30 ? `<text x="${lab + j * cell + cell / 2 - 1}" y="${i * cell + cell / 2 + 3}" text-anchor="middle" class="hm-v">${c.toFixed(1)}</text>` : ""}`; }));
+  names.forEach((a, i) => { g += `<text x="${lab - 8}" y="${i * cell + cell / 2 + 4}" text-anchor="end" class="hm-l">${esc(a.length > 18 ? a.slice(0, 17) + "…" : a)}</text>`; });
+  names.forEach((a, j) => { g += `<text transform="translate(${lab + j * cell + cell / 2},${n * cell + 8}) rotate(50)" class="hm-l">${esc(a.length > 14 ? a.slice(0, 13) + "…" : a)}</text>`; });
+  return `<svg class="heatmap" viewBox="0 0 ${W} ${H}" role="img" aria-label="Correlation between the picked strategies">${g}</svg>`;
+}
+function scatter(points, mix) {           // risk against return: up and to the left is better
+  const all = [...points, mix].filter((p) => isNum(p.x) && isNum(p.y)); if (all.length < 2) return "";
+  const W = 640, H = 300, L = 54, B = 34, xs = all.map((p) => p.x), ys = all.map((p) => p.y);
+  const x0 = 0, x1 = Math.max(...xs) * 1.12 || 1, y0 = Math.min(0, ...ys) * 1.15, y1 = Math.max(0, ...ys) * 1.15 || 1;
+  const X = (v) => L + ((v - x0) / (x1 - x0)) * (W - L - 16), Y = (v) => 12 + (1 - (v - y0) / (y1 - y0)) * (H - B - 12);
+  let g = `<line x1="${L}" x2="${W - 16}" y1="${Y(0)}" y2="${Y(0)}" class="sc-zero"/>`;
+  for (const t of niceTicks(y0, y1, 4)) g += `<text x="${L - 6}" y="${Y(t) + 4}" text-anchor="end" class="sc-t">${(t * 100).toFixed(0)}%</text>`;
+  for (const t of niceTicks(x0, x1, 4)) g += `<text x="${X(t)}" y="${H - 12}" text-anchor="middle" class="sc-t">${(t * 100).toFixed(0)}%</text>`;
+  points.forEach((p) => { if (isNum(p.x) && isNum(p.y)) g += `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="${4 + 10 * (p.w || 0)}" class="sc-dot"><title>${esc(p.name)}: ${(p.y * 100).toFixed(1)}% a year at ${(p.x * 100).toFixed(1)}% volatility, ${Math.round((p.w || 0) * 100)}% of the mix</title></circle><text x="${X(p.x) + 8}" y="${Y(p.y) - 6}" class="sc-l">${esc(p.name.length > 16 ? p.name.slice(0, 15) + "…" : p.name)}</text>`; });
+  if (isNum(mix.x) && isNum(mix.y)) g += `<circle cx="${X(mix.x)}" cy="${Y(mix.y)}" r="9" class="sc-mix"><title>Your mix</title></circle><text x="${X(mix.x) + 12}" y="${Y(mix.y) + 4}" class="sc-ml">Your mix</text>`;
+  return `<svg class="scatter" viewBox="0 0 ${W} ${H}" role="img" aria-label="Risk against return for each pick and the mix">${g}<text x="${W - 16}" y="${H - 1}" text-anchor="end" class="sc-ax">volatility a year →</text><text x="4" y="10" class="sc-ax">return a year ↑</text></svg>`;
+}
+const PF_METHODS = [["erc", "Risk-balanced", "Each pick adds the same share of the mix's risk, allowing for how they move together."], ["minvar", "Lowest risk", "The calmest mix the picks allow."],
+  ["sharpe", "Best risk-adjusted", "Most return per unit of risk, on returns shrunk towards zero because the records are short."], ["eq", "Equal", "The same money in each."], ["iv", "Calmer gets more", "Money in inverse proportion to each pick's swings."]];
+let PF_LAST = null;                   // the last mix drawn: what Save plan saves
+function portfolioHtml() {
+  const PF = D("/api/portfolio"), pm = M("/api/portfolio");
+  if (!PF) return `<div class="card">${failNote("/api/portfolio", null, "the portfolio")}</div>`;
+  const S = UI.pf, R = PF.returns || { dates: [], series: {}, meta: {} }, M0 = R.meta || {};
+  if (!R.series) R.series = {};
+  if (!R.dates) R.dates = [];
+  if (!S.picks) { const lp = pfLivePreset({ ...PF, returns: R }); S.picks = Object.keys(lp).length >= 2 ? Object.keys(lp) : pfSuggest({ ...PF, returns: R }); S.preset = Object.keys(lp).length >= 2 ? "live" : "suggest"; }
+  S.picks = S.picks.filter((n) => R.series[n]);
+  const P2 = { ...PF, returns: R }, acc0 = PF.accounts || [], vsum = (v) => acc0.filter((a) => a.venue === v && isNum(a.equity)).reduce((x, a) => x + a.equity, 0);
+  const cards = acc0.map((a) => `<section class="card"><h2>${esc(a.name)} <span class="aside">${a.venue === "mainnet" ? pill("REAL MONEY", "bad") : pill("TESTNET", "info")} ${pill(a.status, a.status === "live" || a.status === "armed" ? "ok" : "")}</span></h2>
+      <span class="small muted">runs ${esc(a.stack || "no stack")}${a.cap_usd ? ` · cap ${money(a.cap_usd, 0)}` : ""}${a.address_short ? ` · ${esc(a.address_short)}` : ""}</span>
+      ${a.ok ? `<span class="big">${eqv(a.equity, 2)}</span>${line(`P&L ${esc(trackLabel(a.since).replace(/^S/, "s"))}`, signed$(a.net))}${line("Win rate", isNum(a.win_rate) ? Math.round(a.win_rate * 100) + "% of " + a.closed : DASH)}${line("Open", `${a.open === null ? DASH : num(a.open || 0, 0)} · ${signed$(a.upnl)}`)}${a.history && a.history.length > 1 ? spark(a.history.filter((p) => p[1] > 1)) : ""}`
+        : `<span class="small muted">${esc(a.error || (a.address_short ? "not readable yet" : "no address yet: enter it on Treasury › Go live"))}</span>`}
+      <span class="small muted">${esc(a.note || "")}</span>${!a.fixed ? act("portfolio", { value: "remove_account", target: a.id }, "Remove", "ghost small") : ""}</section>`).join("");
+  const addForm = VIEWER ? "" : `<section class="card full"><details><summary>Add an account to watch</summary><div class="toolbar">
+      <input class="field" id="pa-name" placeholder="Name, e.g. Carry account" maxlength="40"><select class="field" id="pa-venue"><option value="mainnet">Mainnet (real money)</option><option value="testnet">Testnet</option></select>
+      <input class="field" id="pa-addr" placeholder="0x… account address" autocomplete="off"><select class="field" id="pa-stack">${(PF.stacks || []).map((s) => `<option>${esc(s)}</option>`).join("")}</select>
+      <input class="field" id="pa-cap" type="number" min="0" step="100" placeholder="Capital cap, $"><button id="pa-save">Add</button></div>
+      <span class="small muted">Added accounts are watched: read from the exchange, no orders. Running a stack on another account is a separate step you approve, like the mainnet pilot.</span></details></section>`;
+  const names = S.picks, al = names.length ? pfAlign(P2, names) : { dates: [], cols: {} }, enough = al.dates.length >= 3 && names.length >= 1;
+  const res = enough ? pfWeights(names, al.cols, S.method, S.cap) : { w: [], md: {} }, w = res.w, md = res.md;
+  const port = enough ? al.dates.map((_, i) => names.reduce((x, n, k) => x + w[k] * al.cols[n][i], 0)) : [];
+  const ps = pfStats(port), singles = enough ? names.map((n) => pfStats(al.cols[n])) : [];
+  const divRatio = enough && ps.vol ? names.reduce((x, n, k) => x + w[k] * (singles[k].vol || 0), 0) / ps.vol : null;
+  const rc = enough && names.length > 1 ? (() => { const Sw = mvx(md.S, w), vp = dotx(w, Sw); return w.map((x, i) => (vp ? (x * Sw[i]) / vp : 0)); })() : names.map(() => 1);
+  const mc = enough && port.length >= 10 ? pfMonteCarlo(port) : null;
+  PF_LAST = enough ? { names, w, ps, mc } : null;
+  const all = Object.keys(R.series).sort((a, b) => ((M0[a] || {}).variant - (M0[b] || {}).variant) || a.localeCompare(b));
+  const chip = (n) => `<button class="${names.includes(n) ? "on" : ""}" data-pick="${esc(n)}" title="${esc((M0[n] || {}).what || "")}">${esc(n)}</button>`;
+  const mInfo = PF_METHODS.find((m) => m[0] === S.method) || PF_METHODS[0], short = ps.days < 30;
+  const picker = `<div class="card"><span class="small muted">Start from</span><div class="toolbar"><button class="ghost small ${S.preset === "live" ? "on" : ""}" data-preset="live">The live stack</button><button class="ghost small ${S.preset === "suggest" ? "on" : ""}" data-preset="suggest">Suggest a mix</button><button class="ghost small" data-preset="clear">Clear</button></div>
+      <span class="small muted">Strategies · tap to add or remove</span><div class="chips">${all.filter((n) => !(M0[n] || {}).variant).map(chip).join("")}</div>
+      <button class="ghost small" data-variants>${S.showVariants ? "Hide" : "Show"} sizing variants (${all.filter((n) => (M0[n] || {}).variant).length})</button>${S.showVariants ? `<div class="chips">${all.filter((n) => (M0[n] || {}).variant).map(chip).join("")}</div>` : ""}
+      <label class="fld"><span class="small muted">Most in any one strategy: <b id="pf-capv">${Math.round(S.cap * 100)}%</b></span><input id="pf-cap" type="range" min="10" max="100" step="5" value="${Math.round(S.cap * 100)}"></label>
+      <label class="fld"><span class="small muted">Capital</span><input class="field" id="pf-capital" type="number" min="100" step="100" value="${S.capital}"></label></div>`;
+  let results;
+  if (!names.length) results = '<div class="muted small">Pick strategies, or start from the live stack.</div>';
+  else if (!enough) results = `<div class="muted small">These picks share only ${al.dates.length} days of record: pick strategies with longer histories.</div>`;
+  else {
+    let eq = 1; const mix = al.dates.map((d, i) => [Date.parse(d + "T00:00:00Z"), (eq *= 1 + port[i]) - 1]);
+    const ser = [{ name: "Your mix", pts: mix, color: "#d6fb3e" }]; names.slice(0, 6).forEach((n, k) => { let e = 1; ser.push({ name: n, pts: al.dates.map((d, i) => [Date.parse(d + "T00:00:00Z"), (e *= 1 + al.cols[n][i]) - 1]), color: PALETTE[(k + 1) % PALETTE.length] }); });
+    const now = Date.now();
+    results = `${res.note ? `<div class="banner warn">${esc(res.note)}</div>` : ""}
+      <section class="kpis">${kpi("Return so far", pct(ps.total), al.full < ps.days ? `${ps.days} days, ${al.full} with every pick` : `${ps.days} shared days`)}${kpi("Volatility", pct(ps.vol, 1, false), "a year")}${kpi("Worst drawdown", pct(-ps.maxdd), "so far")}${kpi("Diversification", isNum(divRatio) ? divRatio.toFixed(2) + "x" : DASH, `average correlation ${(md.avgCorr ?? 0).toFixed(2)}`)}</section>
+      <section class="kpis">${kpi("Yearly pace", `<span class="${short ? "faint" : ""}">${pct(ps.ann, 1, !short)}</span>`, short ? "too few days to trust" : "if these days repeated")}${kpi("Sharpe", `<span class="${short ? "faint" : ""}">${isNum(ps.sharpe) ? ps.sharpe.toFixed(2) : DASH}</span>`, short ? `needs 30+ days; ${ps.days} so far` : "return per unit of risk")}</section>
+      <h2>Allocation of ${money(S.capital, 0)}</h2><span class="small muted">${esc(mInfo[2])} The thin bar is each pick's share of the mix's risk.</span>
+      ${names.map((n, k) => ({ n, w: w[k], rc: rc[k], s: singles[k] })).sort((a, b) => b.w - a.w).map((x) => line(`<b>${esc(x.n)}</b><div class="bar"><i style="width:${(x.w * 100).toFixed(1)}%"></i></div><div class="bar"><i style="width:${(Math.max(0, x.rc) * 100).toFixed(1)}%;background:var(--info)"></i></div><span class="small muted">${pct(x.s.total)} so far · vol ${pct(x.s.vol, 0, false)} · ${Math.round(Math.max(0, x.rc) * 100)}% of the risk</span>`, `${money(S.capital * x.w, 0)} <span class="small muted">${(x.w * 100).toFixed(1)}%</span>`)).join("")}
+      <h2>Risk against return</h2>${scatter(names.map((n, k) => ({ name: n, x: singles[k].vol, y: singles[k].ann, w: w[k] })), { x: ps.vol, y: ps.ann })}
+      <h2>Growth: the mix against its parts</h2>${multiChart(ser, { h: 220, fmt: (v) => (v * 100).toFixed(2) + "%", label: "mix growth" })}
+      <h2>A year of these days, replayed 1,000 times</h2>${!mc ? `<div class="muted small">Needs at least 10 days of record; these picks have ${ps.days}. With fewer days the replay can only repeat a handful of good or bad days and would mislead.</div>` : `<span class="small muted">The ${ps.days} days of record drawn in random order for a year, a thousand times. It shows the spread a mix like this produces, not a forecast.</span>
+        <section class="kpis">${kpi("Middle outcome", pct(mc.p50, 1), "half did better")}${kpi("Bad year (1 in 20)", pct(mc.p5, 1))}${kpi("Good year (1 in 20)", pct(mc.p95, 1))}${kpi("Typical worst drawdown", pct(-mc.dd50, 1), `1 in 20: ${pct(-mc.dd95, 1)}`)}</section>
+        <section class="kpis">${kpi("Hit the 10% stop", `<span class="${mc.stop > 0.2 ? "down" : ""}">${Math.round(mc.stop * 100)}%</span>`, "of the replays")}${kpi("Year ended down", Math.round(mc.loss * 100) + "%", "of the replays")}</section>
+        ${multiChart([{ name: "Good year (95th)", pts: mc.fan.map((x) => [now + x.t * 864e5, x.p95]), color: "#7aa7ff" }, { name: "Middle", pts: mc.fan.map((x) => [now + x.t * 864e5, x.p50]), color: "#d6fb3e" }, { name: "Bad year (5th)", pts: mc.fan.map((x) => [now + x.t * 864e5, x.p5]), color: "#ff6b6b" }], { h: 220, fmt: (v) => (v * 100).toFixed(1) + "%", label: "replay fan" })}`}
+      ${names.length > 1 ? `<h2>How the picks move together</h2><span class="small muted">Green moves together, red moves opposite. Low or opposite pairs make the mix steadier than any one of them.</span>${heatmap(names, al.cols)}` : ""}
+      ${VIEWER ? "" : `<div class="toolbar"><input class="field" id="pf-name" placeholder="Plan name" maxlength="50"><button id="pf-save">Save plan</button></div>`}`;
+  }
+  const plans = (PF.plans || []).slice().reverse().map((p) => line(`<b>${esc(p.name)}</b><div class="small muted">${money(p.capital, 0)} · ${Object.keys(p.weights || {}).length} strategies · ${esc((PF_METHODS.find((m) => m[0] === p.method) || [0, p.method])[1])} · ${esc(String(p.created).slice(0, 10))}</div><div class="small">${Object.entries(p.weights || {}).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([n, x]) => `${esc(n)} ${(x * 100).toFixed(0)}%`).join(" · ")}</div>`,
+    `<button class="ghost small" data-load="${esc(p.id)}">Load</button> ${act("portfolio", { value: "remove_plan", target: p.id }, "Delete", "ghost small")}`)).join("");
+  return `<section class="card full"><h2>Portfolio <span class="aside">${src("Portfolio accounts and daily records", pm.at, pm.cached)}</span></h2><span class="small soft">Your accounts, and a lab for combining strategies. Nothing on this page trades.
+      <b>Accounts</b>: every account APEX runs or watches, with its live results; the testnet account runs <b>${esc(PF.live_stack_name || "stack_combo")}</b> now, and the mainnet pilot will run the same stack once you connect and arm it (Treasury › Go live). <b>Builder</b>: a what-if lab from each strategy's own daily record. It changes nothing that is running.</span></section>
+    <section class="kpis">${kpi("Real money", eqv(vsum("mainnet"), 2), "kept apart: testnet is demo money")}${kpi("Testnet", eqv(vsum("testnet"), 2), "demo money")}</section>
+    <div class="multiples">${cards || '<div class="card muted">No account yet.</div>'}</div>${addForm}
+    <section class="card full"><h2>Portfolio builder <span class="aside">${seg("pfMethod", S.method, PF_METHODS.map((m) => [m[0], m[1]]))}</span></h2>
+      <span class="small muted">${R.dates.length} days of record so far (${esc(R.dates[0] || "")} to ${esc(R.dates[R.dates.length - 1] || "")}). Short records flatter some strategies and punish others, so the builder pulls correlations towards their average and returns towards zero, and the weight of a strategy's own numbers grows as its record does.</span>
+      <div class="row">${picker}<div class="card wide">${results}</div></div></section>
+    ${plans ? `<section class="card full"><h2>Saved plans <span class="aside small muted">drafts: a plan runs only after it is registered and you approve it</span></h2>${plans}</section>` : ""}`;
+}
+
+/* ---- Risk: the classic desk's Risk tab, beside the limits already here (exposure, the largest positions, liquidity, execution costs) */
+function deskRiskHtml() {
+  if (UI.money === "paper") return "";
+  const X = deskCtx();
+  if (!X.a) return "";
+  const { a: A, dk, real, R0, posUnknown, PT } = X, Xe = A.execution || {}, SL = X.mine ? dk.slippage || {} : {}, lev = R0.leverage;
+  const levTone = !isNum(lev) || !real ? "" : lev < 1.5 ? "up" : lev < 2 ? "" : "down";
+  const L = UI.money === "testnet" ? D("/api/liquidity") : null;
+  const liq = real ? '<div class="muted small">Not read for the mainnet account: this check reads the testnet\'s order books. Mainnet\'s books are on Treasury › Go live, under Mainnet liquidity.</div>'
+    : !L ? failNote("/api/liquidity", null, "the order books") : !L.ok ? `<div class="muted small">${esc(L.error || "Order books unreadable right now.")}</div>` : (() => {
+      const thin = (L.rows || []).filter((r) => isNum(r.exit_share) && r.exit_share < 1), n = UI.desk.more.liq ? (L.rows || []).length : 12;
+      return `<section class="kpis">${kpi("Closable in one order", isNum(L.covered) ? Math.round(L.covered * 100) + "%" : DASH, "of position value, at these books")}${kpi("Thin markets", num(thin.length, 0), "positions larger than their book")}
+        ${kpi("Typical spread", isNum(L.median_spread_bp) ? L.median_spread_bp.toFixed(0) + " bp" : DASH, "median across positions")}${kpi("Would fit at", [1, 2, 3, 4, 5].map((g) => `${g}x ${isNum((L.fits || {})[g]) ? Math.round(L.fits[g] * 100) + "%" : "–"}`).join(" · "), "share closable in one order, by size multiplier")}</section>
+        ${tbl([{ h: "Position", f: (r) => `<b>${esc(r.coin)}</b> ${sidePill(r.side)}` }, { h: "Size", n: 1, f: (r) => money(r.value, 0) }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(0) + " bp" : DASH) },
+          { h: "Book to close", n: 1, f: (r) => (isNum(r.exit_usd) ? money(r.exit_usd, 0) : `<span class="faint">${esc(r.error || "–")}</span>`) },
+          { h: "Closable now", n: 1, f: (r) => (isNum(r.exit_share) ? `<b class="${r.exit_share >= 1 ? "up" : r.exit_share >= 0.5 ? "" : "down"}">${Math.round(r.exit_share * 100)}%</b>` : DASH) }], (L.rows || []).slice(0, n))}
+        ${(L.rows || []).length > n ? `<button class="ghost small" data-more="liq">Show all ${L.rows.length}</button>` : ""}`; })();
+  const s = src(X.A0.src, X.A0.at, X.A0.cached);
+  return `<div class="row"><section class="card wide"><h2>Exposure <span class="aside small muted">${num(R0.positions, 0)} perp positions</span></h2>
+      <section class="kpis">${kpi("Leverage", `<span class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</span>`, `gross ÷ equity · ${!real && R0.gear ? `running at ${num(R0.gear, 0)}x the stack's base size (your setting); real money is capped at 2x` : "the cap is 2x"}`)}
+        ${kpi("Gross", money(R0.gross, 0))}${kpi("Net", signed$(R0.net, 0), `long ${money(R0.longs, 0)} · short ${money(R0.shorts, 0)}`)}${kpi("Margin used", money(R0.margin_used, 0), isNum(R0.margin_used) && R0.equity ? `${(R0.margin_used / R0.equity * 100).toFixed(1)}% of equity${isNum(R0.available) ? ` · ${money(R0.available, 0)} available` : ""}` : "")}</section>
+      <h2>Largest positions</h2>${(R0.top || []).map((p) => line(`<b>${esc(p.coin)}</b> ${sidePill(p.side)}<div class="bar"><i style="width:${((p.share || 0) * 100).toFixed(1)}%"></i></div>`, `${money(p.value, 0)} <span class="small muted">${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</span>`)).join("") || `<div class="muted small">${posUnknown ? "Not known: the open positions could not be read just now." : X.mine ? "No open positions." : "The desk is reading the other account just now."}</div>`}
+      <span class="small muted">The real-money cap is 25% of equity in one coin.</span>${s}</section>
+    <section class="card"><h2>Execution costs <span class="aside small muted">${esc(PT)}</span></h2>${line("Fees", isNum(Xe.fee_bp) ? Xe.fee_bp.toFixed(2) + " bp of traded value" : DASH)}${line("Slippage vs mid", isNum(SL.mean_bp) ? `${SL.mean_bp.toFixed(2)} bp <span class="small muted">average of ${SL.n} orders</span>` : real ? "measured on mainnet from its first week" : "not recorded yet")}
+      ${line("Took liquidity", isNum(Xe.taker_share) ? Math.round(Xe.taker_share * 100) + "% of fills paid the taker fee" : DASH)}${line("Traded", `${money(Xe.notional, 0)} <span class="small muted">${num(Xe.fills || 0, 0)} fills · avg ${money(Xe.avg_fill_usd, 0)}</span>`)}
+      <span class="small muted">When real money starts, its first week is compared with these numbers: if real costs run well above them, shares stay small until they come down.</span></section></div>
+    <div class="row"><section class="card full"><h2>Liquidity <span class="aside small muted">each position against its market's order book, within 0.9% of the price</span></h2>${liq}</section></div>`;
+}
+
+/* ---- System › Status, the classic Services page's panels that the status tab did not have yet */
+const TASK_CODES = { "0": ["ok", "ok"], "267009": ["running now", "warn"], "267011": ["not run yet", ""], "267014": ["stopped by user", "warn"],
+  "-2147020576": ["skipped: already running", ""], "-2147216609": ["skipped: an instance is running", ""], "2147946720": ["skipped: already running", ""], "1": ["exit 1", "warn"] };
+function taskResult(x) {
+  if (x.last_result == null) return DASH;
+  const k = TASK_CODES[String(x.last_result).trim()];
+  return k ? `<span class="pill ${k[1]}" title="code ${esc(x.last_result)}">${k[0]}</span>` : `<span class="pill warn" title="Windows task result code">code ${esc(x.last_result)}</span>`;
+}
+const REMOTE = typeof location === "undefined" || !["127.0.0.1", "localhost"].includes(location.hostname);
+function servicesMore(s, sm) {
+  const t = s.ticks || {}, fund = t.fund || {}, cb = t.crypto_book || {}, fw = t.fast_watch || {}, m = s.machine || {};
+  const cbErr = cb.last_error ? `<br>${cb.errors ? "last error" : "earlier error, since recovered"} ${when(cb.last_error_at)}: ${esc(/getaddrinfo|URLError|timed out|ConnectionError/i.test(cb.last_error) ? "the internet connection dropped for a moment (" + cb.last_error.slice(0, 60) + ")" : cb.last_error)}` : "";
+  const stop = VIEWER || REMOTE ? "" : `<div class="row"><section class="card full"><h2>Stop the Control Center</h2><span class="small soft">Stops this app's server. The runners, loops and scheduled tasks are not touched. Start it again with APEX Control Center.bat. Only on this PC: stopping it from a phone would cut the phone off.</span><div class="toolbar"><button class="ghost" id="btn-stop">Stop app</button></div></section></div>`;
+  return `<div class="row"><section class="card wide"><h2>Session loops, in detail</h2>${tbl([{ h: "Loop", f: (l) => `<b>${esc(l.label)}</b><div class="small muted mono">${esc(l.name)}</div>` },
+      { h: "State", f: (l) => (l.running === true ? pill("running", "ok") : l.running === false ? pill("stopped", "bad") : pill("unknown")) }, { h: "PID", n: 1, f: (l) => esc(l.pid ?? "–") },
+      { h: "Since", f: (l) => (l.proc ? when(new Date(l.proc.started * 1000).toISOString()) : DASH) }, { h: "Memory", n: 1, f: (l) => (l.proc ? l.proc.rss_mb + " MB" : DASH) }], s.loops || [])}
+      <span class="small muted">A loop holds state/locks/&lt;name&gt;.lock while it lives. A stopped loop is restarted by the scheduled keepalive within 15 minutes; the "Run keepalive now" job can start a missing loop sooner.</span></section>
+    <section class="card"><h2>Hourly ticks</h2>
+      ${line(`<b>Fund tick</b><div class="small muted">last ok ${when(fund.last_ok)} (${agoS(fund.age_s)}) · ${fund.errors || 0} errors in a row${fund.running ? " · running now" : ""}</div>`, statusPill(fund.reason))}
+      ${line(`<b>Crypto book tick</b><div class="small muted">last ok ${when(cb.last_ok)} (${agoS(cb.age_s)}) · ${cb.errors || 0} errors in a row${cbErr}</div>`, statusPill(cb.errors ? "error" : "ok"))}
+      ${line(`<b>5-minute watch</b><div class="small muted">${when(fw.ran)} · every ${esc(fw.every_min ?? "?")} min · ${Object.entries(fw.runners || {}).map(([k, v]) => `${esc(k)} ${esc(v.status)}`).join(", ")}</div>`, statusPill(fw.status))}
+      ${(cb.warnings || []).map((w) => `<div class="small muted">Crypto book note: ${esc(w)}</div>`).join("")}
+      <details><summary class="small">Raw tick log</summary><pre class="block">${hlLog((fund.log || []).slice(-25).reverse().join("\n"))}</pre></details></section></div>
+    <div class="row"><section class="card wide"><h2>Scheduled tasks</h2>${tbl([{ h: "Task", f: (x) => `<b>${esc(x.name)}</b>` }, { h: "Status", f: (x) => (x.status === "not installed" && /outcome/i.test(x.name) ? `<span class="pill" title="Keepalive runs this loop instead">via keepalive</span>` : statusPill(x.status)) },
+      { h: "Last run", f: (x) => esc(x.last_run || "–") }, { h: "Last result", f: taskResult }, { h: "Next run", f: (x) => esc(x.next_run || "–") }], s.tasks || [])}</section>
+    <section class="card"><h2>Market tape and machine</h2>${tbl([{ h: "Feed", f: (x) => esc(x[0]) }, { h: "Newest file", f: (x) => `<span class="mono small">${esc(x[1].file || "none today")}</span>` }, { h: "Last write", n: 1, f: (x) => `<span class="dot ${!isNum(x[1].age_s) ? "" : x[1].age_s <= 120 ? "ok" : x[1].age_s <= 600 ? "warn" : "bad"}"></span> ${agoS(x[1].age_s)}` }], Object.entries(s.tape || {}))}
+      ${[["Disk free", isNum(m.disk_free_gb) ? m.disk_free_gb + " GB" : null], ["Memory", isNum(m.mem_used_pct) ? m.mem_used_pct + "% used" : null], ["Commit free", isNum(m.commit_free_gb) ? m.commit_free_gb + " GB" : null], ["CPU", isNum(m.cpu_pct) ? m.cpu_pct + "%" : null], ["Python", m.python]].filter((x) => x[1]).map((x) => line(x[0], `<span class="num">${esc(x[1])}</span>`)).join("")}</section></div>
+    <div class="row"><section class="card full"><h2>Child errors</h2>${(s.child_errors || []).length ? tbl([{ h: "File", f: (x) => `<a href="#/system/logs/${encodeURIComponent("logs/child_errors/" + x.name)}">${esc(x.name)}</a>` }, { h: "When", n: 1, f: (x) => agoS(x.age_s) }, { h: "Size", n: 1, f: (x) => num(x.size / 1024, 1) + " KB" }], s.child_errors) : '<div class="muted small">No crashed tick steps on file.</div>'}
+      ${s.ops_audit ? `<h2>Latest ops audit · ${esc(s.ops_audit.file)}</h2>${tbl([{ h: "Service", f: (x) => esc(x[0]) }, { h: "Status", f: (x) => statusPill(x[1].status) }, { h: "Instances", n: 1, f: (x) => num((x[1].instances || []).length, 0) }], Object.entries((s.ops_audit.data || {}).services || {}))}` : ""}${src("Services", sm.at, sm.cached)}</section></div>${stop}`;
+}
+
+/* ---- System › Phones and alerts: the classic Phones page. Owner only: it carries the links and the alert topic. */
+async function copyText(text, what) {
+  try { await navigator.clipboard.writeText(text); toast(`${what} copied`, "Paste it into a message to that phone."); }
+  catch (e) { window.prompt(`Copy the ${what.toLowerCase()}:`, text); }
+}
+function phonesHtml() {
+  if (VIEWER) return `<div class="card"><h2>Phones</h2><div class="muted">You are on a view-only link: every page, no controls. Ask the owner for anything that needs changing.</div></div>`;
+  const P = D("/api/phone");
+  if (!P) return `<div class="card">${failNote("/api/phone", null, "the phone settings")}</div>`;
+  const T = P.tailscale || {}, AL = P.alerts || {};
+  const step = (n, title, ok, body) => `<section class="card full ${ok ? "done" : ""}"><h2><span class="step-n">${ok ? "✓" : n}</span> ${title}</h2>${body}</section>`;
+  const linkCard = (who, url, qr, extra = "") => url ? `<div class="link-card">${qr ? `<div class="qr" aria-label="QR code for ${esc(who)}'s link">${qr}</div>` : ""}<div><b>${esc(who)}</b><div class="small muted mono">${esc(url.replace(/\?t=.*/, "?t=…"))}</div>
+      <div class="toolbar"><button class="ghost small" data-copy="${esc(url)}" data-copy-what="${esc(who)}'s link">Copy link</button>${extra}</div>${qr ? '<div class="small muted">Scan with the phone camera, or copy and send it.</div>' : ""}</div></div>` : "";
+  const s1 = !T.installed ? `<p>Tailscale is not on this PC yet. It makes a private network between this PC and the phones you choose: nothing is opened to the internet.</p><ol class="small"><li>Download and install Tailscale for Windows from <a href="https://tailscale.com/download/windows" target="_blank" rel="noopener noreferrer">tailscale.com/download</a>.</li><li>Open it from the tray and sign in (Google, Microsoft or Apple account).</li><li>Come back here: this step turns green.</li></ol>`
+    : T.state !== "Running" ? `<p>Tailscale is installed but not signed in (${esc(T.state || "stopped")}). Open it from the tray and log in.</p>`
+    : `<p>Signed in as <b>${esc(T.user || "you")}</b>. This PC is <span class="mono">${esc(T.dns || "")}</span> on your private network.</p>`;
+  const s2 = P.on ? `<p>On. Phones in your Tailscale network reach the app at <span class="mono">https://${esc(P.host || T.dns || "")}/</span>.</p>${P.check ? `<p class="small">${P.check.ok ? pill("reachable", "ok") + " This PC reached the app through that address, the same way a phone will." : `${pill("not reachable yet", "warn")} ${esc(P.check.why)}. A new address can take a minute to get its certificate; reload this page.`}</p>` : ""}${act("phone", { value: "off" }, "Turn off phone access", "ghost")}`
+    : `<p>Off. Turning it on serves the app at this PC's private Tailscale address. It stays off the open internet.</p>${P.needs ? `<div class="banner warn"><b>Tailscale needs your OK once.</b> Open <a href="${esc(P.needs)}" target="_blank" rel="noopener noreferrer">this Tailscale page</a>, sign in if asked and click <b>Enable</b> (it allows Serve and HTTPS certificates for your private network). Then press Turn on phone access again.</div>` : ""}${T.state === "Running" ? act("phone", { value: "on" }, "Turn on phone access") : '<span class="small muted">Finish step 1 first.</span>'}`;
+  const s3 = P.owner ? `<p class="small">Full control, the same as this PC. Keep it on your own phone only.</p>${linkCard("Your phone", P.owner.url, P.owner.qr)}` : '<p class="small muted">Appears when phone access is on.</p>';
+  const team = (P.viewers || []).map((v) => linkCard(v.name, v.url, v.qr, act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")) || `<div class="link-card"><div><b>${esc(v.name)}</b><div class="small muted">Link ready; it shows here when phone access is on.</div>${act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")}</div></div>`).join("");
+  const s4 = `<p class="small">Each person gets their own link: every page, no controls. Remove one and it stops working at once.</p>
+    <div class="toolbar"><input class="field" id="ph-name" placeholder="Name, e.g. Dan" maxlength="40" autocomplete="off" aria-label="Team member's name"><button id="ph-add">Make view-only link</button></div>${team || '<p class="small muted">No team links yet.</p>'}`;
+  const alerts = `<section class="card full ${AL.url ? "done" : ""}"><h2><span class="step-n">${AL.url ? "✓" : "!"}</span> Phone alerts</h2>
+    ${AL.url ? `<p class="small">Alerts go to every phone subscribed to your private topic: risk stops, failed orders, strategies ready, admitted or cut, and the morning summary.</p>
+      <div class="link-card">${AL.qr ? `<div class="qr">${AL.qr}</div>` : ""}<div><b>Topic: <span class="mono">${esc(AL.topic || "")}</span></b>
+        <ol class="small"><li>Install the free <b>ntfy</b> app (App Store / Google Play).</li><li>Tap <b>+</b>, type the topic above exactly (or scan the code), Subscribe.</li><li>Press <b>Send test</b> below.</li></ol>
+        <div class="toolbar">${act("alerts", { value: "test" }, "Send test")} <button class="ghost small" data-copy="${esc(AL.topic || "")}" data-copy-what="Topic">Copy topic</button></div>
+        <div class="small muted">Keep the topic private: anyone with it can read the alerts. Give it to your team so they get them too.</div></div></div>
+      <div class="ctl"><div><b>Morning summary</b><div class="small soft">Every day at 08:00 Bali${AL.last_daily ? ` · last sent ${esc(AL.last_daily)}` : ""}.</div></div><div class="toolbar">${AL.daily ? act("alerts", { value: "daily_off" }, "Turn off", "ghost") : act("alerts", { value: "daily_on" }, "Turn on", "ghost")}</div></div>`
+      : `<p>Phone alerts are not set up, so warnings only reach this PC's screen. With real money you want them on your phone.</p>${act("alerts", { value: "setup" }, "Set up phone alerts")}`}
+    <div class="ctl"><div><b>Offline watchdog</b><div class="small soft">This PC cannot tell you it has switched off. A free check at <b>healthchecks.io</b> can: make a check (period 1 hour, grace 1 hour), point its alerts at your phone, paste its ping address here.${AL.heartbeat_url ? " " + pill("on", "ok") : ""}</div></div>
+      <div class="toolbar"><input class="field" id="hb-url" placeholder="https://hc-ping.com/…" value="${esc(AL.heartbeat_url || "")}" autocomplete="off" aria-label="Watchdog ping address"><button class="ghost" id="hb-save">Save</button></div></div></section>`;
+  return `<section class="card full"><h2>Phones and alerts</h2><span class="small soft">Open APEX on your phone and your team's phones, and get alerts there. Set up once. The app never goes on the open internet.</span></section>` + alerts
+    + step(1, "Tailscale on this PC", T.installed && T.state === "Running", s1) + step(2, "Phone access", P.on, s2) + step(3, "Your phone", !!P.owner, s3) + step(4, "Team phones, view only", (P.viewers || []).length > 0, s4)
+    + `<section class="card full"><h2>On each phone</h2><ol class="small"><li>Install the <b>Tailscale</b> app and sign in. Your own phone: your account. A team member: invite them from the Tailscale admin page (Users, Invite), or share this PC with them (Machines, this PC, Share).</li><li>Open the link you sent them. The first time, it signs that phone in to APEX.</li><li>Add it to the home screen. iPhone: Safari, Share, <b>Add to Home Screen</b>. Android: Chrome, menu, <b>Add to Home screen</b> or <b>Install app</b>.</li></ol><p class="small muted">${P.qr ? "" : "QR codes appear once the segno package is installed (System › Jobs, Install QR support). Links can be copied meanwhile."}</p></section>`;
+}
+
+/* ---- System › Docs: the classic reader, grouped, with the documents' own markdown and their links */
+function docsHtml() {
+  const l = D("/api/docs");
+  if (l && !UI.docName) UI.docName = ((l.docs || []).find((d) => d.name === "docs/SYSTEM.md") || (l.docs || [])[0] || {}).name || null;
+  const d = UI.docName ? D("/api/doc", { name: UI.docName }) : null;
+  currentDoc = UI.docName || "";
+  const groups = { other: [], docs: [], reports: [] };
+  ((l && l.docs) || []).forEach((x) => (x.name.startsWith("docs/") ? groups.docs : x.name.startsWith("reports/") ? groups.reports : groups.other).push(x));
+  const list = (title, rows) => (rows.length ? `<h2 class="small muted">${title}</h2>` + rows.map((x) => `<a href="#/system/docs/${encodeURIComponent(x.name)}" class="${UI.docName === x.name ? "on" : ""}"><span class="mono">${esc(x.name.replace(/^(docs|reports)\//, ""))}</span><span class="small muted">${num((x.size || 0) / 1024, 0)} KB</span></a>`).join("") : "");
+  return `<div class="row"><section class="card"><h2>How APEX works</h2>${l ? `<div class="list">${list("Project", groups.other)}${list("Docs", groups.docs)}${list("Reports", groups.reports)}</div>` : failNote("/api/docs", null, "the documents")}</section>
+    <section class="card wide"><h2>${esc(UI.docName || "Document")}</h2>${!UI.docName ? '<div class="muted small">Pick a document.</div>' : d ? `${src(d.name + ", changed", tms(d.mtime))}<div class="md">${md(d.text)}</div>` : failNote("/api/doc", { name: UI.docName }, "this document")}</section></div>`;
+}
+
+/* ---- System › Guide: how to read and use this app (the classic Guide page, in this page's words), and every section's help */
+function guideHtml() {
+  const g = D("/api/guide");
+  const rows = (list) => list.map(([a, b]) => line(`<b>${a}</b>`, `<span class="small soft">${b}</span>`)).join("");
+  const acct = Object.entries(ACCOUNTS).map(([, a]) => [`${esc(a.short)} ${moneyPill(a.money)}`, `${esc(a.what)} <span class="muted">Started with ${esc(a.start)}.</span>`]);
+  acct.splice(2, 0, [`Testnet account ${moneyPill("testnet")}`, esc(accountInfo("stack_max/testnet").what.replace("stack_max", "the runner named on Trade › Testnet account")) + ' <span class="muted">Demo funds.</span>']);
+  const where = OLD_NAMES.filter(([, k], i, a) => a.findIndex((x) => x[1] === k) === i).map(([n, k]) => [esc(n), `<a href="${OLD_PAGES[k][0]}">${esc(OLD_PAGES[k][1])} ›</a>`]);
+  const sec = g ? (g.order || []).map((id) => { const h = g.sections[id]; return `<details><summary><b>${esc(h.title)}</b> <span class="small muted">${esc(h.answers.slice(0, 90))}…</span></summary><p class="small soft">${esc(h.answers)}</p>${(h.panels || []).map((p) => line(`<b>${esc(p[0])}</b>`, `<span class="small soft">${esc(p[1])}</span>`)).join("")}<h3 class="small warn-t">When something is red</h3>${(h.red || []).map((p) => line(`<b>${esc(p[0])}</b>`, `<span class="small soft">${esc(p[1])}</span>`)).join("")}</details>`; }).join("") : failNote("/api/guide", null, "the help text");
+  return `<section class="card full"><h2>How to read this app</h2><span class="small soft">Everything on these pages comes from files the trading system writes. The controls write the same switch files the system already obeys. This page explains the money, the accounts, the numbers and every control; the "?" at the top explains the page you are on.</span></section>
+    <div class="row"><section class="card"><h2>Is any of this real money?</h2>${rows([[moneyPill("paper") + " Paper", "Simulated money. Orders are filled in software at real Hyperliquid prices, and real funding rates are charged, so the result shows what the strategy would have done. The Fund and the Crypto book each started with $100,000 of simulated money; each stack runner started with $10,000."],
+      [moneyPill("testnet") + " Testnet", "Hyperliquid's practice exchange. Orders are real and fill against other testnet traders, so slippage and fees are real, but the funds are demo money that cannot be withdrawn. This is the step before real money."],
+      [pill("Live", "bad") + " Real money", "None until you arm it. The mainnet pilot (Treasury › Go live) runs stack_combo on your own Hyperliquid account at the shares you approve, sized on at most $5,000, flattening at a 10 % drawdown or a 3 % day. It signs with an API wallet that cannot withdraw."]])}</section>
+      <section class="card"><h2>Where every classic page is now</h2>${rows(where)}<span class="small muted">Ctrl+K and type an old page's name to jump there. An old classic link (#/golive, #/desk…) opened here goes to its new place.</span></section></div>
+    <div class="row"><section class="card full"><h2>The accounts</h2>${rows(acct)}<span class="small muted">The Fund and the Crypto book run the same three strategies on the same coins. The Crypto book is the plain version; the Fund puts a CIO and a risk officer around it. The stack runners are a separate family: they trade the Hyperliquid books in docs/HL_EDGE.md, and one of them is copied to the testnet account.</span></section></div>
+    <div class="row"><section class="card"><h2>How a trade happens</h2><ol class="small soft"><li><b>Targets.</b> Each hour the scorers turn market data into target positions for every book.</li><li><b>Runner.</b> Each runner compares its targets with what it holds and decides what to change.</li><li><b>Risk review.</b> Limits on size, data age, drawdown and day loss can shrink or stop the orders.</li><li><b>Order gate.</b> A last check per order: count, size against equity, and reductions first.</li><li><b>Fill.</b> Paper accounts fill in software; the testnet account sends real orders to the practice exchange.</li><li><b>Watch.</b> Every five minutes the limit watch re-checks drawdown, day loss, margin and funding, and acts between the hourly passes.</li></ol></section>
+      <section class="card"><h2>Reading the numbers</h2>${rows([["Equity", "What the account is worth now: cash plus positions at current prices."], ["Today", "Change since 00:00 UTC (08:00 in Bali)."], ["Since start", "Change since the account's first recorded value."], ["Drawdown", "How far the account is below its highest value. Worst is the deepest it has been."], ["Margin use", "Share of the account tied up as exchange margin. Above 80% is amber, above 100% is red."], ["Funding", "Perpetual futures pay or charge funding every hour. Negative means the account paid."], ["Gross / Net", "Gross is all positions added up regardless of side; net is longs minus shorts."], ["Real / shadow legs", "On the testnet account, real legs trade on the exchange; shadow legs are markets the testnet cannot fill, carried on paper."], ["Verdict", "COLLECTING means still gathering forward evidence. A book is judged only at its registered date, as CANDIDATE or FAILED."], ["Hedge gap", "How far the HYPE spot and short are from matching. Near zero is right."]])}</section></div>
+    <div class="row"><section class="card full"><h2>The controls</h2>${rows([["Halt / Resume", "Halt stops every order from that runner, including its normal exits, until you resume it. Its own safety limits still close positions. On every runner's page (Strategies › Runners) and at the top of every page for the money chosen."],
+      ["Flatten / Lift flatten", "Closes every position within about five minutes and keeps the runner flat until you lift it. On a testnet row this sends real testnet orders. You type the name to confirm."],
+      ["Gear, Glide, Force, Restart, Reset, Lower leverage, Switch runner, Clear refusal", "The testnet account's own controls, on Trade › Testnet account. Switch runner and Clear refusal ask you to type a phrase."],
+      ["Pause, Size multiplier, Circuit breaker, Take out / Put back, Disable a market, Flatten", "The Fund's and the Crypto book's controls, on Strategies › Fund and crypto book. Each drops a command for the book's next hourly cycle."],
+      ["Switch to auto / confirm, In / Out", "The dynamic stack's admission and each sleeve's switch, on Strategies › Stacks and shares. Each asks you to type a phrase."],
+      ["Save, Arm, Disarm, Halt, Flatten, Approve", "The real-money account, on Treasury › Go live. Arming needs every check green and the arming phrase typed."],
+      ["Jobs", "Run the system's own tools from System › Jobs: status check, reports, the ledger check, the tests, keepalive."],
+      ["Every control", "Shows exactly what it will do before it does it, and is written to the Control log, refused attempts included."]])}</section></div>
+    <div class="row"><section class="card full"><h2>Colours and the line under the title</h2>${rows([['<span class="up">Green</span>', "Money made, or a service running and fresh."], ['<span class="down">Red</span>', "Money lost, or a service stopped."],
+      ['<span class="warn-t">Amber</span>', "Something to look at: the status check's attention list, high margin, a stale feed, a HALT you set."],
+      ["The line under the title", "The status check's verdict and the loops that stopped (tap Show), the time of the check, and the clock in UTC and on this device. The classic page's top bar showed the same."]])}</section></div>
+    <div class="row"><section class="card full"><h2>Every section's help</h2>${sec}</section></div>`;
+}
+
+const logQ = () => ({ name: UI.logName, n: UI.logN, grep: UI.logGrep });
+
 /* ------------------------------------------------------------------------------------------ the command bar (Ctrl+K) */
 function cmdItems() {
   const out = [];
   for (const s of SECTIONS) {
     out.push({ label: s.label, hint: `${s.q} · g ${keyOfSection(s.id)}`, go: `#/${s.id}` });
-    for (const [k, t] of s.tabs || []) if (k !== s.tabs[0][0]) out.push({ label: `${s.label} › ${t}`, hint: "page", go: `#/${s.id}/${k}` });
+    const tabs = tabsOf(s);
+    for (const [k, t] of tabs) if (k !== tabs[0][0]) out.push({ label: `${s.label} › ${t}`, hint: "page", go: `#/${s.id}/${k}` });
   }
+  // "Where is…?": every page of the classic Control Center by the name its menu gave it, and its place here
+  for (const [name, key] of OLD_NAMES) if (!(VIEWER && key === "phones")) out.push({ label: `Where is ${name}?`, hint: `classic page → ${OLD_PAGES[key][1]}`, go: OLD_PAGES[key][0] });
+  for (const r of runnerRows()) if (!r.error) out.push({ label: `Runner ${runnerLabel(r.name)}`, hint: "Strategies › Runners", go: `#/strategies/runners/${encodeURIComponent(r.name)}` });
   out.push({ label: "Help for this page", hint: "?", help: true });
   out.push({ label: "Keyboard shortcuts", hint: "g h t m s r y x · ? · Esc", keys: true });
   for (const [k, t] of Object.entries(MONEY)) out.push({ label: `Show ${t} money`, hint: "switch", money: k });
@@ -1163,17 +2577,24 @@ function renderDrawer() {
 }
 
 /* ------------------------------------------------------------------------------------------ render loop */
-let renderTimer = null;
+let renderTimer = null, LAST_HTML = null;
 function scheduleRender() { clearTimeout(renderTimer); renderTimer = setTimeout(render, 80); }
-function busy() { return $("#confirm").open || (document.activeElement && document.activeElement.id === "log-grep"); }
+function busy() {                                        // never redraw under a box being typed in or a dialog: as the classic page
+  const a = document.activeElement;
+  return $("#confirm").open || !!(a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName || "") && a.closest && a.closest("#view"));
+}
 function render() {
   if (busy()) { scheduleRender(); return; }
+  const nh = oldHash(location.hash);
+  if (nh) { if (location.replace) location.replace(nh); else location.hash = nh; return; }
   const R = route(), P = PAGES[R.sec];
   ensure("/api/overview"); ensure("/api/runners");
   if (UI.money === "live") ensure("/api/mainnet");
   if (UI.money !== "paper") ensure("/api/desk");
   for (const [p, q] of P.needs(R)) ensure(p, q);
   drawChrome(R);
+  // the classic page's backdrop per section: the crosshair for the money, the spiral for research, the wave for the machine
+  document.body.dataset.section = { home: "trading", trade: "trading", markets: "trading", coin: "trading", strategies: "research" }[R.sec] || "system";
   const s = SECTIONS.find((x) => x.id === R.sec);
   $("#page-title").textContent = R.sec === "coin" ? R.coin : s.title;
   $("#page-sub").textContent = R.sec === "coin" ? `${moneyWord()} · every venue` : `${s.q}? · ${moneyWord()}${UI.money === "paper" && paperSel() ? " · " + paperSel() : ""}`;
@@ -1181,13 +2602,111 @@ function render() {
   $("#health-line").innerHTML = healthLine();
   let html;
   try { html = P.render(R); } catch (e) { html = `<div class="card"><div class="err">This page could not be drawn: ${esc(e.message)}</div></div>`; console.error(e); }
-  if (view.innerHTML !== html) view.innerHTML = html;
+  // Compared with the last page drawn, not with view.innerHTML: live.js moves numbers in place, so the DOM differs from it between draws
+  // and comparing with the DOM would redraw the whole page on every refresh (2026-11-20).
+  if (LAST_HTML !== html || !view.firstChild) { view.innerHTML = html; LAST_HTML = html; view.classList[R.sec + R.tab !== UI.lastPage ? "add" : "remove"]("enter"); UI.lastPage = R.sec + R.tab; }
   if (UI.drawer) { if (UI.drawer.kind === "help") ensure("/api/guide"); renderDrawer(); }
+  try { if (typeof CustomEvent === "function" && document.dispatchEvent) document.dispatchEvent(new CustomEvent("apex:render", { detail: { section: R.sec, tab: R.tab, money: UI.money } })); } catch (e) { }
+}
+// The server's build, as the classic page checks it: a newer Control Center on disk that is not running yet is said plainly, and a page
+// left open after an update loads the new one, once for that build (sessionStorage, or window.name where storage is blocked).
+let APP_BUILD = null;
+function reloadedFor(b) {
+  const k = "apex.reloaded", v = String(b);
+  try { const d = sessionStorage.getItem(k); sessionStorage.setItem(k, v); return { done: d === v, kept: sessionStorage.getItem(k) === v }; } catch (e) { }
+  try {
+    const name = String(window.name || ""), m = /(?:^|;)apex\.reloaded=([^;]*)/.exec(name), d = m ? decodeURIComponent(m[1]) : null;
+    window.name = name.replace(/(?:^|;)apex\.reloaded=[^;]*/, "") + ";" + k + "=" + encodeURIComponent(v);
+    return { done: d === v, kept: String(window.name).indexOf(k + "=" + encodeURIComponent(v)) >= 0 };
+  } catch (e) { }
+  return { done: true, kept: false };
+}
+async function checkBuild() {
+  try {
+    const r = await fetch("/api/ping", { cache: "no-store" }), pj = await r.json();
+    UI.codeChanged = !!pj.code_changed_since_start;
+    const b = pj.app_build;
+    if (b === undefined || b === null || b === "") return;
+    if (APP_BUILD === null) { APP_BUILD = String(b); return; }
+    if (String(b) === APP_BUILD || busy()) return;
+    APP_BUILD = String(b);
+    const RR = reloadedFor(b);
+    if (!RR.done && RR.kept) location.reload();
+  } catch (e) { }
 }
 function refreshNow() { for (const k of Object.keys(DATA)) if (DATA[k]) DATA[k].at = 0; scheduleRender(); }
 function setMoney(m) { if (!MONEY[m]) return; UI.money = m; store.set("money", m); scheduleRender(); }
 
 /* ------------------------------------------------------------------------------------------ events */
+// Plain buttons whose flow is the classic page's own: they read their box, then ask through control() like every other control.
+const CLICKS = {
+  "gear-set": async () => { const r = await control("testnet.gear", { value: +$("#gear").value }); if (r && r.ok) UI.gearPick = null; },
+  "gear-glide": async () => { const r = await control("testnet.gear_glide", { value: +$("#gear").value }); if (r && r.ok) UI.gearPick = null; },
+  "tn-switch": async () => { const r = await control("testnet.runner", { value: $("#tn-runner").value }); if (r && r.ok) UI.tnPick = null; },
+  "mn-save": async () => { const r = await control("mainnet.config", { value: { address: $("#mn-addr").value.trim(), agent_address: $("#mn-agent").value.trim(), cap_usd: Number($("#mn-cap").value) } }); if (r && r.ok) UI.mn = {}; },
+  "bk-size-set": async () => { const r = await control("book.command", { target: UI.bookTab, value: { cmd: "size_multiplier", value: +$("#bk-size").value } }); if (r && r.ok) UI.bkSize = null; },
+  "bk-lvl-set": async () => { const r = await control("book.command", { target: UI.bookTab, value: { cmd: "circuit_level", level: +$("#bk-lvl").value } }); if (r && r.ok) UI.bkLvl = null; },
+  "bk-sym-set": async () => { const s = $("#bk-sym").value.trim(); if (!s) return; const r = await control("book.command", { target: UI.bookTab, value: { cmd: "disable_symbol", symbol: s } }); if (r && r.ok) UI.bkSym = null; },
+  "hb-save": () => control("alerts", { value: "heartbeat", target: $("#hb-url").value.trim() }),
+  "ph-add": () => { const n = $("#ph-name").value.trim(); if (!n) return toast("Name needed", "Type the team member's name first.", true); control("phone", { value: "add", target: n }); },
+  "pf-save": () => { const L = PF_LAST; if (!L) return; control("portfolio", { value: "save_plan", target: { name: $("#pf-name").value.trim() || "Plan", capital: UI.pf.capital, method: UI.pf.method,
+    weights: Object.fromEntries(L.names.map((n, k) => [n, +L.w[k].toFixed(4)])), stats: { total: L.ps.total, vol: L.ps.vol, sharpe: L.ps.sharpe, maxdd: L.ps.maxdd, days: L.ps.days, mc_p50: L.mc && L.mc.p50, mc_stop: L.mc && L.mc.stop } } }); },
+  "pa-save": () => control("portfolio", { value: "add_account", target: { name: $("#pa-name").value.trim(), venue: $("#pa-venue").value, address: $("#pa-addr").value.trim(), stack: $("#pa-stack").value, cap_usd: Number($("#pa-cap").value) || null } }),
+  "btn-stop": async () => {
+    if (VIEWER || REMOTE) return;
+    const ok = await confirmDialog({ title: "Stop the Control Center", level: "safe", effect: "Stops this app's server. The runners, loops and scheduled tasks are not touched. Start it again with APEX Control Center.bat.", ok: "Stop app" });
+    if (ok === null) return;
+    await post("/api/shutdown", {});
+    document.body.innerHTML = '<div class="stopped">The Control Center is stopped. Start it again with APEX Control Center.bat.</div>';
+  },
+};
+// A segmented choice (data-ui="<what>" data-v="<value>"): what it sets, kept on this page only unless noted.
+const UI_SET = {
+  win: (v) => { UI.desk.win = v; }, cmode: (v) => { UI.desk.cmode = v; }, deskview: (v) => { UI.desk.view = v; store.set("deskview", v); },
+  outcome: (v) => { UI.desk.outcome = v; UI.desk.more.closed = 1; }, sortClosed: (v) => { UI.desk.sortClosed = v; }, rankBy: (v) => { UI.desk.rankBy = v; }, stratBy: (v) => { UI.desk.stratBy = v; },
+  book: (v) => { UI.desk.book = v; UI.desk.more.bclosed = 1; }, showInactive: (v) => { UI.showInactive = v === "1"; }, testnetTab: (v) => { UI.testnetTab = v; }, tnLive: () => { UI.tnLive = true; },
+  runnerTab: (v) => { UI.runnerTab = v; }, fwdGroup: (v) => { UI.fwdGroup = v; }, papersView: (v) => { UI.papersView = v; }, bookTab: (v) => { UI.bookTab = v; UI.bkSize = UI.bkLvl = UI.bkSym = null; if (route().sec === "strategies") location.hash = `#/strategies/fund/${v}`; },
+  regFilter: (v) => { UI.regFilter = v; }, pfMethod: (v) => { UI.pf.method = v; }, logFollow: (v) => { UI.logFollow = v === "1"; },
+};
+document.addEventListener("click", (e) => {
+  const cl = e.target.closest("button[id]");
+  if (cl && CLICKS[cl.id] && !cl.disabled) { e.preventDefault(); CLICKS[cl.id](); return; }
+  const cp = e.target.closest("[data-copy]");
+  if (cp) { e.preventDefault(); copyText(cp.dataset.copy, cp.dataset.copyWhat || "Link"); return; }
+  if (e.target.closest("#btn-hide")) { HIDE = !HIDE; store.set("hide", HIDE); scheduleRender(); return; }
+  const u = e.target.closest("[data-ui]");
+  if (u && UI_SET[u.dataset.ui]) { e.preventDefault(); UI_SET[u.dataset.ui](u.dataset.v); scheduleRender(); return; }
+  const mo2 = e.target.closest("[data-more]");
+  if (mo2) { const k = mo2.dataset.more; UI.desk.more[k] = k === "liq" ? 1 : (UI.desk.more[k] || 1) + 1; scheduleRender(); return; }
+  const pk = e.target.closest("[data-pick]");
+  if (pk) { const n = pk.dataset.pick, S = UI.pf; S.picks = (S.picks || []).includes(n) ? S.picks.filter((x) => x !== n) : [...(S.picks || []), n]; S.preset = null; scheduleRender(); return; }
+  const pr = e.target.closest("[data-preset]");
+  if (pr) { const k = pr.dataset.preset, PF = D("/api/portfolio"), S = UI.pf; if (PF && PF.returns) { S.picks = k === "live" ? Object.keys(pfLivePreset(PF)) : k === "suggest" ? pfSuggest(PF) : []; S.preset = k === "clear" ? null : k; } scheduleRender(); return; }
+  if (e.target.closest("[data-variants]")) { UI.pf.showVariants = !UI.pf.showVariants; scheduleRender(); return; }
+  const ld = e.target.closest("[data-load]");
+  if (ld) { const p = ((D("/api/portfolio") || {}).plans || []).find((x) => x.id === ld.dataset.load); if (p) { const S = UI.pf; S.picks = Object.keys(p.weights || {}); S.method = p.method || S.method; S.capital = p.capital || S.capital; S.preset = null; scheduleRender(); } return; }
+  const hr = e.target.closest("tr[data-href]");
+  if (hr && !e.target.closest("button,a,input,select")) { location.hash = hr.dataset.href; return; }
+});
+// The boxes: what is typed is kept, so a redraw after the box is left shows it until it is sent.
+document.addEventListener("input", (e) => {
+  const t = e.target, id = t && t.id;
+  if (id === "gear") { UI.gearPick = +t.value; const gv = $("#gear-v"), gs = $("#gear-set"), gg = $("#gear-glide"), tn = D("/api/testnet") || {};
+    if (gv) gv.textContent = num(+t.value, 1) + "×"; if (gs) gs.disabled = +t.value === tn.gear && !isNum(tn.gear_target); if (gg) gg.disabled = +t.value === tn.gear; }
+  else if (id === "mn-addr" || id === "mn-agent" || id === "mn-cap") UI.mn[{ "mn-addr": "address", "mn-agent": "agent_address", "mn-cap": "cap_usd" }[id]] = t.value;
+  else if (id === "bk-size") UI.bkSize = t.value; else if (id === "bk-sym") UI.bkSym = t.value;
+  else if (id === "pf-cap") { const v = $("#pf-capv"); if (v) v.textContent = t.value + "%"; }
+  else if (id === "reg-q") { UI.regSearch = t.value; clearTimeout(UI.regT); UI.regT = setTimeout(() => { const at = t.selectionStart; t.blur(); scheduleRender(); setTimeout(() => { const n = $("#reg-q"); if (n) { n.focus(); try { n.setSelectionRange(at, at); } catch (x) { } } }, 120); }, 400); }
+  else if (id === "dk-q") { UI.desk.q = t.value.trim(); clearTimeout(UI.dkT); UI.dkT = setTimeout(() => { t.blur(); scheduleRender(); setTimeout(() => { const n = $("#dk-q"); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }, 120); }, 400); }
+});
+document.addEventListener("change", (e) => {
+  const t = e.target, id = t && t.id;
+  if (id === "tn-runner") { UI.tnPick = t.value; const sw = $("#tn-switch"); if (sw) sw.disabled = t.value === (D("/api/testnet") || {}).runner; }
+  else if (id === "bk-lvl") UI.bkLvl = +t.value;
+  else if (id === "pf-cap") { UI.pf.cap = Number(t.value) / 100; t.blur(); scheduleRender(); }
+  else if (id === "pf-capital") { UI.pf.capital = Math.max(100, Number(t.value) || 5000); t.blur(); scheduleRender(); }
+  else if (id === "log-n") { UI.logN = +t.value; t.blur(); scheduleRender(); }
+});
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
   if (b && !b.disabled) { e.preventDefault(); let params = {}; try { params = JSON.parse(b.dataset.params || "{}"); } catch (_) { } control(b.dataset.act, params); return; }
@@ -1236,6 +2755,9 @@ window.addEventListener("hashchange", () => { closeDrawer(); render(); view.focu
 document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleRender(); });
 setInterval(() => { $$("time[data-at]").forEach((t) => { t.textContent = agoText(+t.dataset.at); }); }, 5000);
 setInterval(() => { if (!document.hidden) scheduleRender(); }, 20000);
+setInterval(() => { const R = route(); if (!document.hidden && R.sec === "system" && R.tab === "logs" && UI.logFollow && UI.logName && !VIEWER && !busy()) load("/api/log", logQ()); }, 5000);   // follow, as the classic Logs
+checkBuild();
+setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);
 
 loadCache();
 render();

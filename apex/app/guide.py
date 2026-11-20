@@ -287,7 +287,7 @@ OVERVIEW: List[List[str]] = [
 # colour that means trouble what to do about it. Each panel named here is one that static/v2/app.js draws; tests/test_app_v2.py checks that
 # every section is present and that the panel names are in the script, so a renamed panel does not leave its help describing nothing.
 # The page says where a number was read and when; "red" below means a red or amber pill, bar or line, or a red sentence.
-# Nothing here changes what trades, and no step here asks for a control the new app does not have: where a fix lives in the classic view
+# Nothing here changes what trades, and no step here asks for a control the new app does not have: where a fix lives in another tab
 # it says so. Served as /api/guide.
 V2_GUIDE: Dict[str, dict] = {
     "home": {
@@ -304,11 +304,14 @@ V2_GUIDE: Dict[str, dict] = {
             ["Venues", "One tile per exchange: whether it is trading, when its last pass ran, and for mainnet whether it is armed and how many go-live checks are green."],
             ["Paper books", "Simulated strategies running at real prices. They are for comparison and are not your money."],
             ["What happened", "The latest passes and the controls anyone pressed, newest first. An amber time means the pass had failures."],
+            ["All accounts", "Every account at once, as the classic Overview showed it: the Fund, the Crypto book, the testnet account and the paper runners, each with its equity, today, drawdown, model margin and last pass, and their growth drawn together. Tap a row to open it."],
+            ["Every section", "One line per section with the question it answers. Tap one to go there."],
+            ["Banner", "Says whether any real money is trading. Red means the mainnet pilot is armed."],
         ],
         "red": [
             ["The line under the title says 'N things to look at'", "Tap Show to read them, then open System. Most are a loop that stopped or a check that is late. The keepalive restarts a stopped loop within 15 minutes, so look again after that."],
             ["Drawdown bar amber or red", "Amber is 70 percent of the way to the limit, red is at the limit. At the limit the system flattens itself. Open Risk to see what is held. If you are worried, HALT stops new orders and asks you first."],
-            ["'Not armed: nothing trades' on Live", "That is not a fault: real money is off until you arm it. Arming is only done in the classic view, on Go live."],
+            ["'Not armed: nothing trades' on Live", "That is not a fault: real money is off until you arm it. You arm it on Treasury › Go live, once every check is green, by typing the arming phrase."],
             ["A figure says it could not be read", "The exchange did not answer. The page keeps the last copy and says it is a saved copy. If it stays like that, open System."],
         ],
     },
@@ -324,12 +327,17 @@ V2_GUIDE: Dict[str, dict] = {
             ["Where the P&L came from or Closed positions", "On Testnet, profit split into what is real on the account and what is simulated beside it. Otherwise the last closed positions."],
             ["Recent fills", "Orders that were filled: time, coin, side, size, price and the fee. Realised is the profit or loss that fill locked in."],
             ["How orders filled", "Fees in basis points (100 bp is 1 percent), the share of orders that took the market price instead of waiting, and slippage: how far fills were from the price when the order was sent."],
+            ["Performance", "The trading desk's own reading of the account: equity, profit in the period you pick (since the reset, 24 hours, 7 days, all time), margin, leverage and win rate, the profit chart against Bitcoin, what earned and what cost, the position map (each box is a position, its size the box's size, its colour its profit), profit by coin, exposure, activity by hour, and one card per strategy in the running stack. On Testnet, Full stack adds the legs the account carries in simulation; Account only shows the real fills alone."],
+            ["Closed trades", "Every closed position with filters (wins, losses, newest, best, worst, a coin), and the accounting downloads (closed positions, every fill, funding payments) as files for Excel."],
+            ["Testnet account", "The practice account's own page with all its controls: Gear (how many times the runner's size, Set at once or Glide one step an hour), Force one pass, Restart, Reset the count, Lower leverage, which runner it follows (Switch asks you to type a phrase), and Clear refusal. It also shows why the testnet differs from paper, which legs are on the account and which are carried, and its logs."],
+            ["Model books", "Every stack as a simulated $10,000 book, best to worst, with its closed positions, and every strategy ranked by its daily record. Simulations only."],
         ],
         "red": [
             ["A 'none' pill in the Stop column", "That position has no protective stop on the exchange. Open Risk, Protection when the machine is off, to see whether stops are switched off or one failed to place. Turning stops on is the owner's switch outside this app."],
             ["Small Liq. distance", "The price is close to where the exchange would close the position. Open Risk, Liquidation distance. If it worries you, HALT stops new orders; FLATTEN closes everything and asks you to type a phrase."],
             ["Red P&L on a position", "Normal on a single position: the strategies hedge across positions, so judge the total on Home, not one row."],
             ["'could not be read'", "The exchange did not answer. Nothing was lost; check System."],
+            ["'This tab is always the testnet account'", "The Testnet account tab ignores the money switch: it is the practice account whatever the switch says. Nothing is wrong."],
         ],
     },
     "markets": {
@@ -363,6 +371,14 @@ V2_GUIDE: Dict[str, dict] = {
             ["Combined books (stacks)", "Several strategies traded as one account. Parts shows how many passed their tests."],
             ["Research lab", "Studies run, the registry, and signals being scored against the bar they must clear. 't' is how many standard errors from zero a result is; it has to beat the bar."],
             ["Copy trading", "Planned. Nothing is read yet; it lists the rules a source must pass first."],
+            ["Stacks and shares", "Every strategy, stack by stack, with its share today and the In / Out switch of the dynamic stack, the admission mode (auto or you confirm), what changed today, the best forward records, the newest signals and the retired ones. Switching asks you to type a phrase."],
+            ["Runners", "Every paper runner and the testnet copy, with equity, today, drawdown and margin. Tap one for its page: its positions, passes, order tickets, and its own HALT and FLATTEN."],
+            ["Forward tests", "Every forward experiment, recorder and scorer as the status check reads them. A result counts only at its registered date."],
+            ["Paper scoring", "Forward paper books scored daily, as a table or as small charts, and the estate's shadow rules."],
+            ["Stat arb", "Spread trades between related markets, on paper only: what the tests found, each book, today's spreads and what is held. Score now runs the scoring."],
+            ["Fund and crypto book", "The two original paper books with their controls: Pause, Size multiplier, Circuit breaker, take a strategy out or put it back, disable a market, Flatten. Each control is carried out at the book's next hourly cycle."],
+            ["Research and registry", "Every part of the estate with its status and evidence (filter and search), the cluster verdicts, the studies, the tamper-evident ledger and its online check, and the track record pack for investors."],
+            ["Curve", "A small line of a strategy's own paper record, where one is scored. Green ends higher than it started, red lower."],
         ],
         "red": [
             ["A FAILED verdict or a 'failed' tested pill", "That idea did not earn its place. It is dropped by the rules, not by you. If it is in a live stack, tell whoever runs the research."],
@@ -384,6 +400,9 @@ V2_GUIDE: Dict[str, dict] = {
             ["Stops sized by weight", "Live only. Off means every stop sits at the same distance. On means each stop sits closer for bigger positions, so that one position cannot lose more than the stated share of the account (never nearer than 10 percent from the price). It is shown for reading only: the owner changes it outside this app, and this app has no control for it."],
             ["PC clock against Hyperliquid's", "Orders carry a time that the exchange checks. A clock that is more than a few seconds out can make it refuse orders. Plus means this PC is ahead."],
             ["Stop everything", "HALT stops new orders and still allows reductions. FLATTEN closes every position and holds the book flat. Each asks you first, and FLATTEN asks you to type a phrase. Lift undoes it."],
+            ["Exposure", "Leverage (everything held against the account), gross, net, margin used and the largest positions as a share of the account. Real money is capped at 2x and 25 percent in one coin."],
+            ["Execution costs", "What trading really costs: the fee, how far fills land from the middle price (slippage), and how often orders took the price instead of waiting."],
+            ["Liquidity", "Testnet only. Each position against the order book: how much of it could be closed in one order now. Below 100 percent means the book is thinner than the position."],
         ],
         "red": [
             ["A gauge bar at red", "A limit has been reached. The system cuts back or flattens by its own rules. Read Home's 'What happened' to see what it did; use HALT if you want no new orders while you look."],
@@ -391,6 +410,7 @@ V2_GUIDE: Dict[str, dict] = {
             ["Clock pill amber or red", "The PC clock has drifted. Fix the clock (set the PC to sync its time) and check again after the next hourly run."],
             ["'In force now' shows HALT or FLATTEN", "A hold is on. That is deliberate. Press Lift when you are ready for trading to continue."],
             ["Near, in the liquidation table", "That coin is close to forced closing. Consider HALT, and read Trade for the size."],
+            ["Closable now under 100 percent", "That market's book is thinner than the position. On the testnet this is common and is why some legs are carried on paper. Nothing to do unless it is on mainnet."],
         ],
     },
     "treasury": {
@@ -400,17 +420,19 @@ V2_GUIDE: Dict[str, dict] = {
         "panels": [
             ["Balances", "What each account holds. 'not connected' means no address is entered yet."],
             ["Other venues and wallets", "Venues that are not Hyperliquid, with their setup state: connected, demo, or not set up."],
-            ["Hyperliquid mainnet: go live", "The checklist before real money trades. Green is done. 'you' means a step only you can do. 'automatic' means the system will do it. Red is not done. Arming happens only in the classic view, on Go live; keys trade but can never withdraw."],
+            ["Hyperliquid mainnet: go live", "The checklist before real money trades. Green is done. 'you' means a step only you can do. 'automatic' means the system will do it. Red is not done. Arming happens on the Go live tab; keys trade but can never withdraw."],
             ["Capital rotation", "How the allocator spreads money across strategies. Testnet share is what it gives each now. Mainnet share is what real money is allowed, as you approved it."],
             ["Transfers and profit sweeps", "A record of money moved in and out. A record only."],
             ["Venues and accounts", "Each venue's fees, how its carry is paid, whether it is open now, and the order path: live means APEX can send orders there, none means no account is connected. 'unverified' means a detail still has to be confirmed in the account."],
             ["Your setup checklist", "Each account the fund needs, in the order to set them up, with how. It only reports whether an address is set; it never shows one. Keys go into the launcher, never into this app."],
             ["Exchange desk", "Planned: what Intafaced's clients hold against the house. Not connected, so no figure is shown."],
+            ["Go live", "Everything for the real-money account: the readiness checklist, the account address, the API wallet's address and the capital cap (Save), Arm (type the arming phrase once every check is green), Disarm, Halt and Flatten, what the first pass would trade, the shares real money may hold with Approve, the live book, the hard shut-offs, mainnet's order books and the scaling plan. The exchange stops are shown here read only."],
+            ["Portfolio", "Every account APEX runs or watches, and a what-if lab: pick strategies and see how they would combine (the money split, how they move together, the swings and a year replayed a thousand ways). It trades nothing. A plan can be saved as a draft."],
         ],
         "red": [
-            ["A go-live item shows 'you' or red", "Read the small line under it: that is the step to do. Most steps are done in the classic view's Go live page."],
-            ["An account balance in red text", "The exchange could not be read for that address. Check the address in the classic view or try again later."],
-            ["'N share increases wait for your approval'", "Approve or leave them in the classic view's Go live page. Nothing is approved from here."],
+            ["A go-live item shows 'you' or red", "Read the small line under it: that is the step to do. Most steps are done on the Go live tab."],
+            ["An account balance in red text", "The exchange could not be read for that address. Check the address on the Go live tab or try again later."],
+            ["'N share increases wait for your approval'", "Approve or leave them on the Go live tab, under Shares. Each approval asks you to type a phrase. Cuts never wait for you."],
             ["A line of the ledger could not be read", "A record is damaged. It changes nothing in the account; tell whoever keeps the records."],
         ],
     },
@@ -428,6 +450,10 @@ V2_GUIDE: Dict[str, dict] = {
             ["Recorders and heartbeats", "Whether the market recorders wrote today and when each scheduled task last ran."],
             ["Jobs", "Tasks you can start by hand, such as a research run. Each asks you first. Run is the only button."],
             ["Logs, Control log, Docs", "Logs are the programs' own diaries, newest first. The Control log lists every control anyone pressed. Docs explain how APEX works."],
+            ["Phones and alerts", "Owner only. Set up phone alerts (and send a test), the morning summary, the offline watchdog, phone access through your private Tailscale network, your own phone's link and view-only links for your team."],
+            ["Guide", "How to read this app: what is real money, what each account is, how a trade happens, every control and where it is now, and every page's help in one place."],
+            ["Stop the Control Center", "Only on this PC, for the owner: stops this app's server. Trading, loops and scheduled tasks carry on. Start it again with APEX Control Center.bat."],
+            ["Session loops, in detail; Scheduled tasks; Hourly ticks; Child errors", "The classic Services page: each loop's process and memory, each Windows task's last result and next run, the hourly ticks and the 5-minute watch, and any tick step that crashed."],
         ],
         "red": [
             ["A loop 'stopped'", "Wait up to 15 minutes for the keepalive to restart it, then press Check again. If it is still stopped, open Logs and read the last lines of that loop's log to pass to whoever maintains the system."],
@@ -442,6 +468,7 @@ V2_ORDER = ("home", "trade", "markets", "strategies", "risk", "treasury", "syste
 V2_KEYS: List[List[str]] = [
     ["g then h", "Home"], ["g then t", "Trade"], ["g then m", "Markets"], ["g then s", "Strategies"], ["g then r", "Risk"],
     ["g then y", "Treasury"], ["g then x", "System"], ["?", "Open help for this page"], ["Esc", "Close help, a drawer or a dialog"], ["Ctrl+K", "Search and jump"],
+    ["Space", "Pause or resume the live prices (the LIVE dot turns blue while paused)"],
 ]
 
 

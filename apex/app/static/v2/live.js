@@ -1,0 +1,554 @@
+/* APEX Control Center 2.0 — the live layer (owner, 2026-11-20: the new page "feels too static").
+   One subscription to the Control Center's own /api/stream (Server-Sent Events, read with fetch so the page's X-APEX-Token header goes
+   with it, exactly as every other read); when the stream cannot be held, /api/stream?once=1 every 5 s instead. Nothing else is read and
+   nothing is sent: no control, no other host.
+   It moves what app.js draws, in place, without redrawing pages:
+   - a ticker tape (coins held by the money chosen, then the market's top coins), each price flashing on its tick; tap a coin for its page;
+   - a LIVE dot with the age of the last update (amber, then red, when it stops), countdowns to the next funding and the next hourly pass;
+   - the headline numbers count to their new value; open positions' mark, P&L and % from entry move, each with a sparkline of its ticks;
+   - the P&L chart on Home gains a point per tick; a heatmap of the positions on Trade; market movers on Markets;
+   - toasts for new fills, tripped limits and alerts; hover or tap any number for its source and time; space pauses.
+   Live figures are the account as last read, restated at the live mid (stream.py says how); each says so where it is shown.
+   app.js redraws its pages from scratch; a MutationObserver on #view puts the live parts back after every redraw, before it is painted.
+   Everything here is inside one function, so no name can clash with app.js. */
+(function () {
+  "use strict";
+  const W = typeof window !== "undefined" ? window : globalThis;
+  const doc = document;
+  const TOKEN = ((doc.querySelector('meta[name="apex-token"]') || {}).content) || "";
+  const STREAM = "/api/stream";
+  const POLL_MS = 5000, STALE_MS = 12000, DEAD_MS = 25000, TICKS = 40, CHART_EVERY_MS = 5000;
+  const mq = W.matchMedia ? W.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  let REDUCED = !!(mq && mq.matches);
+  if (mq && mq.addEventListener) mq.addEventListener("change", (e) => { REDUCED = e.matches; drawTapeTrack(true); });
+  const NARROW = W.matchMedia ? W.matchMedia("(max-width: 699px)") : null;
+  const raf = W.requestAnimationFrame ? (f) => W.requestAnimationFrame(f) : (f) => setTimeout(() => f(Date.now()), 16);
+  const nowMs = () => Date.now();
+
+  const L = {
+    snap: null, gotAt: 0, beatAt: 0, mode: "connecting", paused: false, pending: null, queued: false, fails: 0, ctl: null,
+    seenFills: null, seenAlerts: null, hist: {}, histAt: {}, session: {}, series: { testnet: [], mainnet: [] }, chartAt: 0,
+    tapeKey: "", tape: new Map(), anims: new Map(), rows: new Map(), lastMidsAt: {},
+  };
+
+  /* -------------------------------------------------------------------------------- formatting (the same as app.js's) */
+  const isNum = (v) => typeof v === "number" && isFinite(v);
+  const DASH = '<span class="faint">–</span>';
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const loc = (v, d) => Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const fusd = (v, d = 0) => (isNum(v) ? (v < 0 ? "−$" : "$") + loc(v, d) : DASH);
+  const sign = (v) => (v > 0 ? "up" : v < 0 ? "down" : "");
+  const fsusd = (v, d = 0) => (isNum(v) ? `<span class="${sign(v)}">${v > 0 ? "+" : v < 0 ? "−" : ""}$${loc(v, d)}</span>` : DASH);
+  function fk(v) { if (!isNum(v)) return DASH; const a = Math.abs(v), s = v < 0 ? "−$" : "$"; return a >= 1e6 ? s + (a / 1e6).toFixed(2) + "M" : a >= 1e4 ? s + (a / 1e3).toFixed(1) + "k" : s + a.toLocaleString("en-US", { maximumFractionDigits: 0 }); }
+  function fpx(v) { if (!isNum(v)) return DASH; const a = Math.abs(v); return v.toLocaleString("en-US", { maximumFractionDigits: a >= 100 ? 2 : a >= 1 ? 4 : 6 }); }
+  const fpct = (v, d = 2) => (isNum(v) ? `<span class="${sign(v)}">${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v * 100).toFixed(d)}%</span>` : DASH);
+  function agoS(ms) { if (!isNum(ms)) return "time unknown"; const s = Math.max(0, (nowMs() - ms) / 1000); return s < 60 ? Math.round(s) + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : (s / 3600).toFixed(1) + " h ago"; }
+  function clockOf(ms) { if (!isNum(ms)) return "–"; const s = Math.max(0, Math.round((ms - nowMs()) / 1000)); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0"); }
+  const utc = (ms) => (isNum(ms) ? new Date(ms).toISOString().slice(11, 19) + " UTC" : "");
+  const isSpot = (c) => String(c).includes("spot");
+  // The headline numbers app.js marks with data-live and live.js moves (drawdown needs the peak, so it is left as read).
+  const KPI = { nav: 1, pnl_reset: 1, pnl_24h: 1, upnl_total: 1, long: 1, short: 1, net: 1, gross: 1 };
+
+  /* -------------------------------------------------------------------------------- small DOM helpers (layout is never read in a tick) */
+  function mk(tag, cls, html) { const e = doc.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; }
+  const kids = (e) => (e && e.children ? Array.prototype.slice.call(e.children) : []);
+  const all = (e, sel) => (e && e.querySelectorAll ? Array.prototype.slice.call(e.querySelectorAll(sel)) : []);
+  const txt = (e) => (e ? String(e.textContent || "").trim() : "");
+  function after(ref, node) { const p = ref.parentNode, k = kids(p), i = k.indexOf(ref); p.insertBefore(node, k[i + 1] || null); }
+  function flash(el, dir) {
+    if (!el || REDUCED || !dir || typeof el.animate !== "function") return;
+    // a short tint, not a block: on a tick most prices move at once, and a strong flash on each made the tape strobe (screenshots, 2026-11-20)
+    el.animate([{ backgroundColor: dir > 0 ? "rgba(214,251,62,.16)" : "rgba(255,79,94,.18)" }, { backgroundColor: "rgba(0,0,0,0)" }], { duration: 650, easing: "ease-out" });
+  }
+  function setSrc(el, label, at) { if (!el || !el.setAttribute) return; el.setAttribute("data-lv-src", label); if (isNum(at)) el.setAttribute("data-lv-at", String(at)); }
+  function count(el, to, fmt) {                       // a number counts to its new value; the first value is written at once
+    if (!el) return;
+    const from = el.__lv;
+    el.__lv = to;
+    if (!isNum(to)) { el.innerHTML = fmt(to); L.anims.delete(el); return; }
+    if (!isNum(from) || from === to || REDUCED) { L.anims.delete(el); el.innerHTML = fmt(to); if (isNum(from) && from !== to) flash(el, to - from); return; }
+    L.anims.set(el, { from: L.anims.has(el) ? L.anims.get(el).cur : from, to, fmt, t0: nowMs(), cur: from });
+    flash(el, to - from);
+    if (L.anims.size === 1) raf(stepAnims);
+  }
+  function stepAnims() {
+    const t = nowMs();
+    for (const [el, a] of L.anims) {
+      const k = Math.min(1, (t - a.t0) / 450), e = 1 - Math.pow(1 - k, 3);
+      a.cur = a.from + (a.to - a.from) * e;
+      el.innerHTML = a.fmt(k >= 1 ? a.to : a.cur);
+      if (k >= 1) L.anims.delete(el);
+    }
+    if (L.anims.size) raf(stepAnims);
+  }
+  function spark(vals, up) {
+    const v = (vals || []).filter(isNum);
+    if (v.length < 2) return '<svg class="lv-spark" viewBox="0 0 64 18" aria-hidden="true"></svg>';
+    let lo = Math.min(...v), hi = Math.max(...v);
+    if (hi - lo < 1e-12) { lo -= 1; hi += 1; }
+    const d = v.map((x, i) => `${i ? "L" : "M"}${((i / (v.length - 1)) * 64).toFixed(1)},${(17 - ((x - lo) / (hi - lo)) * 16).toFixed(1)}`).join("");
+    return `<svg class="lv-spark ${up ? "up" : "down"}" viewBox="0 0 64 18" preserveAspectRatio="none" aria-hidden="true"><path d="${d}"/></svg>`;
+  }
+
+  /* -------------------------------------------------------------------------------- which money, which page */
+  function money() {
+    try { if (typeof UI === "object" && UI && UI.money) return UI.money; } catch (e) { /* app.js not loaded */ }
+    const m = doc.getElementById("money");
+    const on = kids(m).find((b) => b.getAttribute && b.getAttribute("aria-pressed") === "true");
+    return (on && on.dataset && on.dataset.money) || "testnet";
+  }
+  function hidden() {                                   // app.js's hide-balance switch: the account's value is never shown while it is on
+    try { if (typeof HIDE !== "undefined") return !!HIDE; } catch (e) { }
+    const b = doc.getElementById("btn-hide");
+    return !!(b && b.getAttribute && b.getAttribute("aria-pressed") === "true");
+  }
+  const netOf = (m) => (m === "live" ? "mainnet" : m === "testnet" ? "testnet" : null);
+  function page() {
+    const p = String((W.location && W.location.hash) || "#/home").replace(/^#\/?/, "").split("/");
+    return { sec: p[0] || "home", tab: p[1] || "", coin: p[0] === "coin" ? decodeURIComponent(p[1] || "") : null };
+  }
+  function paperHeld() {
+    try { if (typeof acc === "function") { const A = acc(); return A && A.ok && Array.isArray(A.open) ? A.open.map((p) => String(p.coin)).filter((c) => !isSpot(c)) : []; } } catch (e) { }
+    return [];
+  }
+
+  /* -------------------------------------------------------------------------------- the bar: tape and status */
+  let bar, track, stateEl, fundEl, passEl, loopsEl, hourEl, dotEl, tipEl;
+  function buildBar() {
+    if (doc.getElementById("lv-bar")) return;
+    bar = mk("div", "lv-bar");
+    bar.id = "lv-bar";
+    const tape = mk("div", "lv-tape");
+    tape.id = "lv-tape";
+    tape.setAttribute("aria-label", "Prices, live");
+    track = mk("div", "lv-track");
+    tape.appendChild(track);
+    const st = mk("div", "lv-status");
+    st.id = "lv-status";
+    st.setAttribute("aria-live", "off");
+    dotEl = mk("span", "lv-dot");
+    stateEl = mk("span", "lv-state", "Connecting…");
+    stateEl.id = "lv-state";
+    fundEl = mk("span", "lv-cd");
+    fundEl.id = "lv-fund";
+    passEl = mk("span", "lv-cd");
+    passEl.id = "lv-pass";
+    loopsEl = mk("span", "lv-cd lv-wide");
+    loopsEl.id = "lv-loops";
+    hourEl = mk("span", "lv-cd lv-wide");
+    hourEl.id = "lv-hour";
+    const hint = mk("span", "lv-hint lv-wide", "space pauses");
+    for (const e of [dotEl, stateEl, fundEl, passEl, loopsEl, hourEl, hint]) st.appendChild(e);
+    bar.appendChild(tape);
+    bar.appendChild(st);
+    const main = doc.querySelector(".main") || doc.body;
+    main.insertBefore(bar, main.firstChild || null);
+    tipEl = mk("div", "lv-tip");
+    tipEl.id = "lv-tip";
+    tipEl.setAttribute("role", "tooltip");
+    tipEl.hidden = true;
+    doc.body.appendChild(tipEl);
+  }
+  function tapeCoins(s, m) {
+    const net = netOf(m), held = net ? ((s.accounts[net] || {}).positions || []).map((p) => p.coin).filter((c) => !isSpot(c)) : paperHeld();
+    const out = [];
+    for (const c of held) if (!out.some((x) => x.coin === c)) out.push({ coin: c, net: net || "mainnet", held: true });
+    for (const c of s.top || []) if (!out.some((x) => x.coin === c)) out.push({ coin: c, net: "mainnet", held: false });
+    return out.filter((x) => isNum(((s.mids || {})[x.net] || {})[x.coin]));
+  }
+  function drawTapeTrack(force) {
+    if (!track || !L.snap) return;
+    const items = tapeCoins(L.snap, money()), key = items.map((x) => x.net + x.coin).join(",") + (REDUCED ? "r" : "");
+    if (!force && key === L.tapeKey) return false;
+    L.tapeKey = key;
+    L.tape = new Map();
+    track.innerHTML = "";
+    const copies = REDUCED ? 1 : 2;                    // the strip scrolls as one endless loop: two copies, moved by half its width
+    for (let k = 0; k < copies; k++) {
+      for (const x of items) {
+        const a = mk("a", "lv-item" + (x.held ? " held" : ""));
+        a.setAttribute("href", "#/coin/" + encodeURIComponent(x.coin));
+        a.setAttribute("data-coin", x.coin);
+        if (k) a.setAttribute("aria-hidden", "true"), a.setAttribute("tabindex", "-1");
+        const b = mk("b", "", esc(x.coin)), p = mk("span", "lv-px num"), c = mk("span", "lv-ch num");
+        a.appendChild(b); a.appendChild(p); a.appendChild(c);
+        track.appendChild(a);
+        const r = L.tape.get(x.coin) || { x, els: [] };
+        r.els.push({ a, p, c });
+        L.tape.set(x.coin, r);
+      }
+    }
+    track.style.setProperty && track.style.setProperty("--lv-dur", Math.max(20, items.length * 3.2) + "s");
+    track.className = "lv-track" + (REDUCED ? "" : " run");
+    return true;
+  }
+  function drawTape(s, fresh) {
+    const rebuilt = drawTapeTrack(false);
+    for (const [coin, r] of L.tape) {
+      const net = r.x.net, mid = ((s.mids || {})[net] || {})[coin], cx = ((s.ctx || {})[net] || {})[coin] || {};
+      const ch = isNum(mid) && cx.prev ? mid / cx.prev - 1 : null, last = r.last;
+      const at = (s.mids_at || {})[net];
+      for (const e of r.els) {
+        e.p.textContent = fpx(mid).replace(/<[^>]+>/g, "");
+        e.c.innerHTML = isNum(ch) ? fpct(ch) : '<span class="faint">24h –</span>';
+        setSrc(e.a, `${coin}: Hyperliquid ${net} mid, 24 h against prevDayPx${r.x.held ? " · held" : ""}`, at);
+        if (fresh && !rebuilt && isNum(last) && isNum(mid) && mid !== last) flash(e.p, mid - last);
+      }
+      r.last = mid;
+    }
+  }
+  function drawStatus() {
+    if (!stateEl) return;
+    const s = L.snap, t = nowMs(), age = L.gotAt ? t - L.gotAt : null, beat = Math.max(L.gotAt, L.beatAt);
+    const net = netOf(money()), midsAt = s && net ? (s.mids_at || {})[net] : s ? (s.mids_at || {}).mainnet : null;
+    let k = "ok", text;
+    if (L.paused) { k = "pause"; text = "PAUSED · space resumes"; }
+    else if (!s) { k = L.mode === "poll" ? "warn" : ""; text = L.mode === "poll" ? "Polling…" : "Connecting…"; }
+    else {
+      const dead = !beat || t - beat > DEAD_MS, stale = age > STALE_MS || (isNum(midsAt) && t - midsAt > STALE_MS * 2);
+      k = dead ? "bad" : stale ? "warn" : "ok";
+      text = `${dead ? "OFFLINE" : L.mode === "poll" ? "POLLING" : "LIVE"} · updated ${agoS(L.gotAt)}`;
+      if (isNum(midsAt) && t - midsAt > STALE_MS * 2) text += ` · prices ${agoS(midsAt)}`;
+    }
+    dotEl.className = "lv-dot " + k + (k === "ok" && !REDUCED ? " pulse" : "");
+    stateEl.textContent = text;
+    setSrc(stateEl, s ? `Live stream /api/stream: ${L.mode === "poll" ? "polled every 5 s" : "pushed every " + (s.poll_s || 3) + " s"} · ${s.streams || 0} stream(s) open on the PC`
+      + (Object.keys(s.errors || {}).length ? " · not read: " + Object.entries(s.errors).map(([n, e]) => `${n} (${e.error}, retry in ${e.retry_in_s} s)`).join("; ") : "") : "Live stream /api/stream", L.gotAt);
+    if (!s) return;
+    const c = s.clock || {}, pass = (c.passes || [])[0];
+    fundEl.textContent = "Funding " + clockOf(c.funding_next_ms);
+    setSrc(fundEl, `${c.funding_rule || "Hyperliquid funding"} · next at ${utc(c.funding_next_ms)}`);
+    passEl.textContent = pass ? "Hourly pass " + clockOf(pass.next_ms) : "";
+    if (pass) setSrc(passEl, pass.rule);
+    const lp = s.loops || [], up = lp.filter((l) => l.running === true).length, down = lp.filter((l) => l.running === false);
+    loopsEl.textContent = lp.length ? `Loops ${up}/${lp.length}` : "";
+    loopsEl.className = "lv-cd lv-wide" + (down.length ? " warn-t" : "");
+    setSrc(loopsEl, lp.map((l) => `${l.label || l.name}: ${l.running === true ? "running" : l.running === false ? "stopped" : "unknown"}${l.note ? " (" + l.note + ")" : ""}`).join(" · ") || "no loops read", (s.heart || {}).overview_at);
+    const f = (s.heart || {}).fund || {};
+    hourEl.textContent = isNum(f.age_s) ? `Hourly run ${f.age_s < 3600 ? Math.round(f.age_s / 60) + " min" : (f.age_s / 3600).toFixed(1) + " h"} ago` : "";
+    hourEl.className = "lv-cd lv-wide" + (isNum(f.age_s) && f.age_s > 2 * 3600 ? " warn-t" : "");
+    setSrc(hourEl, `The hourly fund tick's last good run (state/fund/health.json)${f.errors ? ", " + f.errors + " errors in a row" : ""}`, (s.heart || {}).overview_at);
+  }
+
+  /* -------------------------------------------------------------------------------- the page's own numbers, moved in place */
+  function decorate() {
+    const view = doc.getElementById("view");
+    if (!view) return;
+    const R = page(), m = money(), net = netOf(m);
+    L.rows = new Map();
+    for (const card of all(view, ".card")) {                                       // every number of a card carries the card's source
+      const s = card.querySelector(".src");
+      if (!s) continue;
+      const tm = s.querySelector("time"), at = tm ? Number(tm.getAttribute("data-at")) : null, label = "Source: " + txt(s).replace(/\s*·\s*(time unknown|[^·]*\bago)$/, "");
+      for (const el of all(card, ".big").concat(all(card, "td.n"))) if (!el.getAttribute("data-lv-src")) setSrc(el, label, at);
+    }
+    if (net) {
+      // app.js marks the numbers live.js may move: data-live="<key>" on the headline numbers, and on each position row
+      // (tr[data-coin]) its mark, value, P&L and liquidation-distance cells (2026-11-20 parity hooks).
+      for (const table of all(view, "table")) if (table.querySelector('tr[data-coin] td[data-live="mark"]')) tagPositions(table, net);
+      for (const card of all(view, ".card")) {
+        const h = txt(card.querySelector("h2"));
+        if (R.sec === "home" && /^Profit and loss since the reset/.test(h)) { const cb = card.querySelector(".chartbox"); if (cb && !cb.getAttribute("data-live")) { cb.setAttribute("data-live", "chart"); L.chartAt = 0; } }
+      }
+      if (R.sec === "trade" && (!R.tab || R.tab === "positions") && !doc.getElementById("lv-heat")) {
+        const kp = view.querySelector(".kpis");
+        const sec = mk("section", "card full lv-heat-card", `<h2>Positions heatmap <span class="aside lv-heat-src"></span></h2><div class="lv-heat" id="lv-heat-box" role="img" aria-label="Positions heatmap: size is exposure, colour is open P&L"></div>
+          <span class="small muted">Size: what each position is worth. Colour: its open P&L against that value, green up, red down (full colour at 5%). Tap a tile for the coin.</span>`);
+        sec.id = "lv-heat";
+        if (kp) after(kp, sec); else view.insertBefore(sec, view.firstChild || null);
+      }
+    }
+    if (R.sec === "markets" && (!R.tab || R.tab === "moving") && !doc.getElementById("lv-movers")) {
+      const sec = mk("section", "card full lv-movers-card", '<h2>Movers <span class="aside lv-mv-src"></span></h2><div id="lv-movers-box"></div>');
+      sec.id = "lv-movers";
+      view.insertBefore(sec, view.firstChild || null);
+    }
+    if (L.snap) apply(L.snap, false);
+  }
+  function tagPositions(table, net) {
+    const head = kids(table.querySelector("thead"))[0], body = table.querySelector("tbody");
+    if (!head || !body) return;
+    const tagged = table.getAttribute("data-lv");
+    if (tagged && tagged !== net) return;                // drawn for the other money: app.js redraws it in a moment
+    const rows = kids(body).filter((tr) => tr.getAttribute("data-coin"));
+    if (!tagged) {
+      table.setAttribute("data-lv", net);
+      const card = table.closest && table.closest(".card");
+      if (card) card.classList.add("lv-wide-card");
+      // On a phone the table scrolls sideways: the Live column goes right after the coin, where it is seen without scrolling.
+      const at = (tr, node) => (NARROW && NARROW.matches ? tr.insertBefore(node, kids(tr)[1] || null) : tr.appendChild(node));
+      at(head, mk("th", "n", '<abbr title="Move from the entry price at the live mid, and the last ticks">Live</abbr>'));
+      for (const tr of rows) at(tr, mk("td", "n lv-live", '<span class="lv-pct"></span><span class="lv-sp"></span>'));
+    }
+    for (const tr of rows) {
+      const coin = tr.getAttribute("data-coin"), live = tr.querySelector("td.lv-live");
+      const cell = (k) => tr.querySelector(`td[data-live="${k}"]`);
+      if (!coin || isSpot(coin) || !live || !/lv-live/.test(live.className || "")) continue;
+      L.rows.set(coin, { mark: cell("mark"), value: cell("value"), upnl: cell("upnl"), liq: cell("liq"), live, pct: live.querySelector(".lv-pct"), sp: live.querySelector(".lv-sp") });
+    }
+  }
+
+  /* -------------------------------------------------------------------------------- one snapshot onto the page */
+  function onSnap(s) {
+    if (!s || s.v !== 1 || !s.ok) return;
+    L.gotAt = nowMs();
+    if (L.paused) { L.pending = s; return; }
+    L.pending = s;
+    if (!L.queued) { L.queued = true; raf(() => { L.queued = false; const p = L.pending; L.pending = null; if (p) apply(p, true); }); }
+  }
+  function record(s) {
+    for (const net of ["testnet", "mainnet"]) {
+      const at = (s.mids_at || {})[net];
+      if (!isNum(at) || at === L.lastMidsAt[net]) continue;
+      L.lastMidsAt[net] = at;
+      const ses = L.session[net] = L.session[net] || {};
+      for (const [c, v] of Object.entries((s.mids || {})[net] || {})) {
+        if (!(c in ses)) ses[c] = v;
+        const h = L.hist[net + ":" + c] = L.hist[net + ":" + c] || [];
+        h.push(v);
+        if (h.length > TICKS) h.shift();
+      }
+      const a = (s.accounts || {})[net];
+      if (a && a.ok && isNum(a.pnl_live)) { const ser = L.series[net]; ser.push([at, a.pnl_live]); if (ser.length > 1200) ser.shift(); }
+    }
+  }
+  function apply(s, fresh) {
+    if (fresh) { record(s); L.snap = s; toasts(s); }
+    const m = money(), net = netOf(m), a = net ? (s.accounts || {})[net] : null, R = page();
+    drawTape(s, fresh);
+    drawStatus();
+    const view = doc.getElementById("view");
+    if (view && a && a.ok) {
+      const lbl = `${a.venue} account as read ${agoS(a.read_ms)}, open positions restated at the live mid (${agoS((s.mids_at || {})[net])})`;
+      const perps = (a.positions || []).filter((p) => !isSpot(p.coin));
+      const sum = (side) => perps.filter((p) => p.side === side).reduce((x, p) => x + Math.abs(p.value_live || 0), 0);
+      const long = sum("long"), short = sum("short"), hide = hidden();
+      const vals = { nav: [a.equity_live, (v) => (hide ? "$••••" : fusd(v))], pnl_reset: [a.pnl_live, (v) => fsusd(v)], pnl_24h: [a.day_live, (v) => fsusd(v)],
+        upnl_total: [a.upnl_live, (v) => fsusd(v)], long: [long, fk], short: [short, fk], net: [long - short, fk], gross: [long + short, fk] };
+      for (const el of all(view, "[data-live]")) {
+        const k = String(el.getAttribute("data-live") || ""), v = KPI[k] && vals[k];
+        if (!v || !isNum(v[0])) continue;
+        count(el, v[0], v[1]);
+        setSrc(el, lbl + (k === "nav" && !hide ? `; equity as read ${fusd(a.equity).replace(/<[^>]+>/g, "")}` : k === "pnl_reset" ? `; since the reset as read ${fusd(a.pnl).replace(/<[^>]+>/g, "")}` : ""), a.read_ms);
+      }
+      for (const p of a.positions || []) {
+        const r = L.rows.get(p.coin);
+        if (!r) continue;
+        const mid = p.mark_live, h = L.hist[net + ":" + p.coin] || [];
+        if (r.mark && isNum(mid)) { const prev = r.mark.__lv; r.mark.__lv = mid; r.mark.innerHTML = fpx(mid); if (fresh && isNum(prev) && prev !== mid) flash(r.mark, mid - prev); setSrc(r.mark, `Hyperliquid ${net} mid via the live stream; the account read ${fpx(p.mark).replace(/<[^>]+>/g, "")}`, (s.mids_at || {})[net]); }
+        if (r.upnl) { count(r.upnl, p.upnl_live, (v) => fsusd(v)); setSrc(r.upnl, `Open P&L at the live mid: the account's ${fsusd(p.upnl).replace(/<[^>]+>/g, "")} as read, plus size x the move of the mid since`, (s.mids_at || {})[net]); }
+        if (r.value && isNum(p.value_live)) r.value.innerHTML = fk(p.value_live);
+        if (r.liq && isNum(p.liq_dist)) r.liq.innerHTML = (p.liq_dist * 100).toFixed(1) + "%";
+        if (r.pct) r.pct.innerHTML = fpct(p.pct);
+        if (r.sp) r.sp.innerHTML = spark(h, p.side === "long" ? h[h.length - 1] >= h[0] : h[h.length - 1] <= h[0]);
+        setSrc(r.live, `% from the entry at the live mid, and the last ${h.length} ticks of the mid`, (s.mids_at || {})[net]);
+      }
+      if (R.sec === "home") drawChart(view, net, a);
+      if (R.sec === "trade") drawHeat(a, net, s);
+    } else if (view && R.sec === "trade" && doc.getElementById("lv-heat-box")) {
+      doc.getElementById("lv-heat-box").innerHTML = `<div class="muted small">${net ? esc((a && a.error) || "The account is not read yet.") : "Paper books are marked by their hourly pass: no live marks."}</div>`;
+    }
+    if (R.sec === "markets") drawMovers(s);
+  }
+  function drawChart(view, net, a) {
+    const cb = view.querySelector('[data-live="chart"]');
+    if (!cb || typeof lineChart !== "function" || typeof acc !== "function") return;   // app.js draws the chart; without it nothing is redrawn
+    if (nowMs() - L.chartAt < CHART_EVERY_MS) return;
+    L.chartAt = nowMs();
+    let base = [];
+    try { const A = acc(); if (A && A.ok && netOf(A.money) === net) base = A.curve || []; } catch (e) { return; }
+    const t0 = base.length ? base[base.length - 1][0] : 0, live = L.series[net].filter((p) => p[0] > t0);
+    if (!live.length) return;
+    const host = mk("div", "lv-chart");
+    host.innerHTML = lineChart(base.concat(live), { zero: true, sign: true, fmt: (v) => fk(v).replace(/<[^>]+>/g, ""), label: "P&L since the reset, with live points" });
+    const nb = host.querySelector(".chartbox") || host;
+    nb.setAttribute && nb.setAttribute("data-live", "chart");
+    setSrc(nb, `${a.venue}: the account's P&L curve, then one point per live tick (${live.length} so far, at the live mid)`, a.read_ms);
+    cb.parentNode.insertBefore(nb, cb);
+    cb.remove();
+  }
+
+  /* -------------------------------------------------------------------------------- heatmap: size is exposure, colour is P&L */
+  function worst(row, side) {
+    let sum = 0, mx = 0, mn = Infinity;
+    for (const r of row) { sum += r.a; mx = Math.max(mx, r.a); mn = Math.min(mn, r.a); }
+    return Math.max((side * side * mx) / (sum * sum), (sum * sum) / (side * side * mn));
+  }
+  function squarify(items, x, y, w, h) {                   // Bruls, Huizing and van Wijk's squarified treemap; items' a sum to w*h
+    const out = [];
+    let rest = items.slice();
+    while (rest.length) {
+      const side = Math.min(w, h);
+      let row = [rest[0]], i = 1, wv = worst(row, side);
+      while (i < rest.length) { const c = row.concat([rest[i]]), cw = worst(c, side); if (cw > wv) break; row = c; wv = cw; i++; }
+      const sum = row.reduce((t, r) => t + r.a, 0);
+      if (w >= h) { const cw = sum / h; let yy = y; for (const r of row) { const rh = r.a / cw; out.push({ ...r, x, y: yy, w: cw, h: rh }); yy += rh; } x += cw; w -= cw; }
+      else { const rh = sum / w; let xx = x; for (const r of row) { const rw = r.a / rh; out.push({ ...r, x: xx, y, w: rw, h: rh }); xx += rw; } y += rh; h -= rh; }
+      rest = rest.slice(row.length);
+    }
+    return out;
+  }
+  function drawHeat(a, net, s) {
+    const box = doc.getElementById("lv-heat-box");
+    if (!box) return;
+    const src = doc.querySelector(".lv-heat-src");
+    if (src) src.textContent = `${a.venue} · live mid ${agoS((s.mids_at || {})[net])}`;
+    const ps = (a.positions || []).filter((p) => isNum(p.value_live) && Math.abs(p.value_live) > 0);
+    if (!ps.length) { box.innerHTML = '<div class="muted small">No open positions.</div>'; return; }
+    const Wd = box.clientWidth || 1000, Hd = box.clientHeight || 320, tot = ps.reduce((t, p) => t + Math.abs(p.value_live), 0);
+    const items = ps.map((p) => ({ p, a: (Math.abs(p.value_live) / tot) * Wd * Hd })).sort((x, y) => y.a - x.a);
+    box.innerHTML = squarify(items, 0, 0, Wd, Hd).map((r) => {
+      const p = r.p, rel = isNum(p.upnl_live) && p.value_live ? p.upnl_live / Math.abs(p.value_live) : 0, k = Math.min(1, Math.abs(rel) / 0.05);
+      const bg = rel >= 0 ? `rgba(214,251,62,${(0.08 + 0.37 * k).toFixed(3)})` : `rgba(255,79,94,${(0.10 + 0.40 * k).toFixed(3)})`;
+      const big = r.w / Wd > 0.09 && r.h > 44, mid = r.w / Wd > 0.045 && r.h > 22;
+      const t = `${p.coin} ${p.side}: worth ${fk(p.value_live).replace(/<[^>]+>/g, "")}, open P&L ${fsusd(p.upnl_live).replace(/<[^>]+>/g, "")} (${(rel * 100).toFixed(2)}% of its value)`;
+      return `<a class="lv-tile ${p.side === "long" ? "long" : "short"}" href="#/coin/${encodeURIComponent(p.coin)}" style="left:${(r.x / Wd * 100).toFixed(3)}%;top:${(r.y / Hd * 100).toFixed(3)}%;width:${(r.w / Wd * 100).toFixed(3)}%;height:${(r.h / Hd * 100).toFixed(3)}%;background:${bg}" title="${esc(t)}" data-lv-src="${esc(t + " · at the live mid")}">`
+        + (mid ? `<b>${esc(p.coin)}</b>` : "") + (big ? `<span class="num">${fsusd(p.upnl_live)}</span><span class="num small">${fpct(p.pct)}${r.w / Wd > 0.14 ? " from entry" : ""}</span>` : "") + "</a>";
+    }).join("");
+  }
+
+  /* -------------------------------------------------------------------------------- market movers */
+  function chip(c, ch, pxv, title) { return `<a class="lv-chip" href="#/coin/${encodeURIComponent(c)}" data-lv-src="${esc(title)}"><b>${esc(c)}</b><span class="num">${fpx(pxv)}</span>${fpct(ch)}</a>`; }
+  function drawMovers(s) {
+    const box = doc.getElementById("lv-movers-box");
+    if (!box) return;
+    const mids = (s.mids || {}).mainnet || {}, ses = L.session.mainnet || {};
+    const sess = Object.keys(mids).filter((c) => ses[c]).map((c) => ({ c, ch: mids[c] / ses[c] - 1, px: mids[c] })).filter((x) => x.ch !== 0)
+      .sort((x, y) => Math.abs(y.ch) - Math.abs(x.ch)).slice(0, 8);
+    const mv = s.movers24 || {}, at = (s.ctx_at || {}).mainnet;
+    const src = doc.querySelector(".lv-mv-src");
+    if (src) src.textContent = `Hyperliquid mainnet · mids ${agoS((s.mids_at || {}).mainnet)} · 24 h ${agoS(at)}`;
+    box.innerHTML = `<div class="lv-mv"><span class="lbl">Since you opened this page</span><div class="lv-chips">${sess.length ? sess.map((x) => chip(x.c, x.ch, x.px, `${x.c}: mainnet mid now against the first one this page saw`)).join("") : '<span class="muted small">Collecting ticks: moves show from the second price read.</span>'}</div></div>
+      <div class="lv-mv"><span class="lbl">24 h, up · whole market${mv.of ? ` (${mv.of} coins over $1M a day)` : ""}</span><div class="lv-chips">${(mv.up || []).map((x) => chip(x.coin, x.ch, x.px, `${x.coin}: mark against prevDayPx (metaAndAssetCtxs), day volume ${fk(x.vol).replace(/<[^>]+>/g, "")}`)).join("") || '<span class="muted small">24 h context not read yet.</span>'}</div></div>
+      <div class="lv-mv"><span class="lbl">24 h, down</span><div class="lv-chips">${(mv.down || []).map((x) => chip(x.coin, x.ch, x.px, `${x.coin}: mark against prevDayPx (metaAndAssetCtxs), day volume ${fk(x.vol).replace(/<[^>]+>/g, "")}`)).join("")}</div></div>`;
+  }
+
+  /* -------------------------------------------------------------------------------- toasts: new fills, tripped limits, alerts */
+  function toast(title, msg, bad) {
+    const host = doc.getElementById("toasts");
+    if (!host) return;
+    const el = mk("div", "toast lv-toast" + (bad ? " bad" : ""), `<b>${esc(title)}</b><span>${esc(msg || "")}</span>`);
+    host.appendChild(el);
+    setTimeout(() => el.remove(), bad ? 9000 : 6000);
+  }
+  function toasts(s) {
+    const first = L.seenFills === null;
+    if (first) { L.seenFills = new Set(); L.seenAlerts = new Set(); }
+    if (L.seenFills.size > 5000) L.seenFills = new Set(Array.from(L.seenFills).slice(-1000));
+    const net = netOf(money()), fresh = [];
+    for (const n of ["testnet", "mainnet"]) for (const f of (((s.accounts || {})[n] || {}).fills) || []) {
+      if (L.seenFills.has(f.id)) continue;
+      L.seenFills.add(f.id);
+      if (!first && n === net) fresh.push(f);
+    }
+    fresh.slice(0, 3).forEach((f) => toast(`Fill · Hyperliquid ${net}`, `${f.side === "buy" ? "Bought" : "Sold"} ${isNum(f.qty) ? f.qty.toLocaleString("en-US", { maximumFractionDigits: 6 }) : "?"} ${f.coin} at ${fpx(f.px)}${isNum(f.usd) ? " (" + fk(f.usd) + ")" : ""}${isNum(f.pnl) ? ", realised " + fsusd(f.pnl, 2).replace(/<[^>]+>/g, "") : ""}`));
+    if (fresh.length > 3) toast("More fills", `and ${fresh.length - 3} more on Trade`);
+    let n = 0;
+    for (const al of s.alerts || []) {
+      if (L.seenAlerts.has(al.id)) continue;
+      L.seenAlerts.add(al.id);
+      if (first || n++ >= 3) continue;
+      toast({ limit: "Limit tripped", health: "Status check", loop: "Loop stopped", notice: "Notice" }[al.kind] || "Alert", al.text, al.level === "bad");
+    }
+  }
+
+  /* -------------------------------------------------------------------------------- transport: the stream, else a poll */
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function onBlock(block) {
+    let ev = "message", data = "";
+    for (const line of block.split("\n")) {
+      if (line.startsWith(":")) { L.beatAt = nowMs(); continue; }
+      const i = line.indexOf(":"), k = i < 0 ? line : line.slice(0, i), v = i < 0 ? "" : line.slice(i + 1).replace(/^ /, "");
+      if (k === "event") ev = v; else if (k === "data") data += (data ? "\n" : "") + v;
+    }
+    if (ev === "tick" && data) { try { onSnap(JSON.parse(data)); } catch (e) { /* a torn frame: the next one replaces it */ } }
+  }
+  async function streamOnce() {
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    L.ctl = ctl;
+    const r = await fetch(STREAM, { headers: { "X-APEX-Token": TOKEN, Accept: "text/event-stream" }, cache: "no-store", signal: ctl ? ctl.signal : undefined });
+    if (!r.ok || !r.body || typeof r.body.getReader !== "function") throw new Error("HTTP " + r.status);
+    L.mode = "stream"; L.fails = 0; L.beatAt = nowMs();
+    const rd = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) return;
+      buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) { onBlock(buf.slice(0, i)); buf = buf.slice(i + 2); }
+    }
+  }
+  async function pollOnce() {
+    const r = await fetch(STREAM + "?once=1", { headers: { "X-APEX-Token": TOKEN }, cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    L.beatAt = nowMs();
+    onSnap(await r.json());
+  }
+  async function run() {
+    let pollUntil = 0;
+    for (;;) {
+      if (doc.hidden) { await sleep(1500); continue; }
+      if (nowMs() < pollUntil) {                         // the stream failed twice: poll every 5 s, and try the stream again each minute
+        L.mode = "poll";
+        try { await pollOnce(); } catch (e) { /* the dot turns amber, then red */ }
+        drawStatus();
+        await sleep(POLL_MS);
+        continue;
+      }
+      try { await streamOnce(); } catch (e) { if (!(e && e.name === "AbortError")) L.fails++; }
+      if (L.fails >= 2) { pollUntil = nowMs() + 60000; L.fails = 0; }
+      else await sleep(L.fails ? 1500 : 250);           // a stream the server ended after its time: again at once
+    }
+  }
+
+  /* -------------------------------------------------------------------------------- interaction: source on hover or tap, space pauses */
+  function showTip(el, x, y) {
+    if (!tipEl) return;
+    const at = Number(el.getAttribute("data-lv-at"));
+    tipEl.textContent = el.getAttribute("data-lv-src") + (at ? ` · ${utc(at)}, ${agoS(at)}` : "");
+    tipEl.style.left = Math.max(8, Math.min((W.innerWidth || 1000) - 300, x + 12)) + "px";
+    tipEl.style.top = (y + 16) + "px";
+    tipEl.hidden = false;
+  }
+  const hideTip = () => { if (tipEl) tipEl.hidden = true; };
+  function bind() {
+    doc.addEventListener("mouseover", (e) => { const el = e.target && e.target.closest && e.target.closest("[data-lv-src]"); if (el) showTip(el, e.clientX, e.clientY); else hideTip(); });
+    doc.addEventListener("pointerup", (e) => {
+      if (e.pointerType !== "touch") return;
+      const el = e.target && e.target.closest && e.target.closest("[data-lv-src]");
+      if (!el) { hideTip(); return; }
+      showTip(el, e.clientX, e.clientY);
+      clearTimeout(L.tipT); L.tipT = setTimeout(hideTip, 3500);
+    });
+    doc.addEventListener("keydown", (e) => {
+      if (e.key !== " " && e.code !== "Space") return;
+      const t = e.target || {}, tag = String(t.tagName || "").toUpperCase();
+      if (e.ctrlKey || e.metaKey || e.altKey || t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A|SUMMARY)$/.test(tag) || (t.closest && t.closest("dialog[open]"))) return;
+      e.preventDefault();
+      setPaused(!L.paused);
+    });
+    doc.addEventListener("visibilitychange", () => { if (doc.hidden && L.ctl) { try { L.ctl.abort(); } catch (e) { } } });
+    doc.addEventListener("click", (e) => { const m = e.target && e.target.closest && e.target.closest("[data-money]"); if (m) setTimeout(() => { L.tapeKey = ""; decorate(); }, 0); });
+    W.addEventListener && W.addEventListener("hashchange", () => setTimeout(decorate, 0));
+    // app.js sends apex:render after every draw (synchronously, before it is painted): the live parts go back on then. A page whose
+    // app.js does not send it is watched with a MutationObserver instead, dropped once the event is seen.
+    const view = doc.getElementById("view");
+    let mo = null;
+    if (view && typeof MutationObserver === "function") { mo = new MutationObserver(() => decorate()); mo.observe(view, { childList: true }); }
+    doc.addEventListener("apex:render", () => { if (mo) { mo.disconnect(); mo = null; } decorate(); });
+    setInterval(drawStatus, 1000);
+  }
+  function setPaused(p) {
+    L.paused = p;
+    if (bar) bar.className = "lv-bar" + (p ? " paused" : "");
+    if (!p && L.pending) { const s = L.pending; L.pending = null; apply(s, true); }
+    drawStatus();
+  }
+
+  buildBar();
+  bind();
+  decorate();
+  run();
+  W.ApexLive = { decorate, pause: setPaused, state: L, onBlock, squarify };   // for app.js (a redraw hook) and the tests
+})();

@@ -35,6 +35,7 @@ from . import trading as T
 from . import portfolio as PF
 from . import apex2_data as A2
 from . import guide as GD
+from . import stream as ST
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
@@ -66,7 +67,7 @@ def for_viewer(path: str, obj):
     if path == "/api/shocks":                                  # a shock can name the wallet that moved: shortened, as everywhere else
         return mask_addresses(obj)
     if not isinstance(obj, dict):
-        return obj
+        return mask_addresses(obj)
     out = dict(obj)
     if path == "/api/desk":
         for k in ("live", "mainnet"):
@@ -79,6 +80,9 @@ def for_viewer(path: str, obj):
         out = mask_addresses(out)
     elif path in ("/api/mainnet", "/api/testnet", "/api/testnet/live"):
         out = mask_addresses(out)
+    elif path == "/api/apex2":                                 # 2026-11-20 security review: the treasury ledger is the owner's, and
+        out.pop("ledger", None)                                # exchange error text in the stops record can carry an address
+    out = mask_addresses(out)                                  # every viewer answer: no full address, whatever the route
     if isinstance(out.get("machine"), dict):                   # the PC's folder path (overview, services)
         out["machine"] = {k: v for k, v in out["machine"].items() if k != "root"}
     return out
@@ -203,6 +207,7 @@ def routes():
         "/api/ideas": lambda q: A2.ideas(),
         "/api/shocks": lambda q: A2.shocks(),
         "/api/guide": lambda q: GD.v2_guide(),               # the plain-English help of the new app (guide.V2_GUIDE): fixed text, nothing read from state
+        "/api/stream": lambda q: ST.POLLER.once(),           # ?once=1: one live snapshot (the page's fallback poll); without it, an event stream (ST.serve)
     }
 
 
@@ -400,6 +405,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, R.page(self.server.token))
             if url.path in OWNER_ONLY and hrole != "owner":
                 return self._json(403, {"error": "view-only link"})
+            if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
+                return ST.serve(self)
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})
@@ -465,8 +472,8 @@ class Handler(BaseHTTPRequestHandler):
             if not restart:
                 try:
                     (D.STATE / "app" / "APP_OFF").write_text("stopped from the Control Center; APEX Control Center.bat clears this", encoding="utf-8")
-                except OSError:
-                    pass
+                except OSError as e:                          # without the flag keepalive would start it again: refuse the stop instead
+                    return self._json(500, {"ok": False, "error": f"could not record the stop ({type(e).__name__}); the app keeps running"})
             self._json(200, {"ok": True, "restart": restart})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
@@ -477,7 +484,7 @@ class Handler(BaseHTTPRequestHandler):
         folder, prefix = (STATIC / "v2", "/v2/") if v2 else (STATIC, "/static/")
         html = ((folder / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
                 .replace("{{ROLE}}", role).replace("{{WHO}}", (name or "team").replace("<", "").replace('"', "")))
-        for asset in ("app.js", "app.css"):                       # a new version reaches every browser and phone at once
+        for asset in ("app.js", "app.css", "live.js", "live.css"):   # a new version reaches every browser and phone at once
             try:
                 html = html.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
             except OSError:
