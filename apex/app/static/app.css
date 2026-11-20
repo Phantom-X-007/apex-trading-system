@@ -1053,3 +1053,21 @@ a.env-chip.dk-ready.need { color: var(--warn); border-color: color-mix(in srgb, 
 .pc-note { margin: 12px 0 0; line-height: 1.5; max-width: 90ch; }
 @media (max-width: 860px) { .pc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } .pc { padding: 10px; } .pc-num { font-size: 19px; } .pc-what { -webkit-line-clamp: 2; min-height: 2.8em; } }
 @media (max-width: 420px) { .pc-grid { grid-template-columns: minmax(0, 1fr); } }
+/* Section tabs (APEX 2.0, 2026-11-20): each section's pages as one row of tabs above the page */
+#subtabs { padding: 14px 28px 0; max-width: 1680px; width: 100%; box-sizing: border-box; }
+#subtabs:empty { display: none; }
+#subtabs + #view { padding-top: 16px; }
+.subtabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--line); }
+.subtabs a { padding: 10px 14px; font-size: 13.5px; font-weight: 600; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; min-height: 44px; display: inline-flex; align-items: center; }
+.subtabs a:hover { color: var(--text); text-decoration: none; }
+.subtabs a.on { color: var(--text); border-bottom-color: var(--acid); }
+@media (max-width: 860px) { #subtabs { padding: 10px 14px 0; } .subtabs { flex-wrap: nowrap; overflow-x: auto; } .subtabs a { white-space: nowrap; } }
+
+/* Status strip folded at every width (2026-11-20): one line saying whether everything is healthy; the service list opens on click */
+.strip-state { cursor: pointer; border-radius: 10px; padding: 6px 10px; margin: 0 -4px; }
+.strip-state:hover { background: rgba(255,255,255,.05); }
+.strip-more { display: inline-flex; align-items: center; margin-left: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-family: var(--sans, system-ui); color: var(--muted); background: rgba(255,255,255,.06); }
+.strip { flex-wrap: wrap; }
+.strip-items { display: none; order: 9; flex: 1 0 100%; padding: 8px 2px 6px; }
+.strip.open .strip-items { display: flex; }
+.strip-clock { margin-left: auto; }

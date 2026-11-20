@@ -2096,15 +2096,39 @@ pages.portfolio = async (arg, local) => {
 /* ------------------------------------------------------------------------------------------ router and refresh */
 function route() {
   const parts = location.hash.replace(/^#\/?/, "").split("/");
-  const page = parts[0] || "desk";
+  const page = parts[0] || "overview";
   const arg = parts.slice(1).map(decodeURIComponent).join("/");
-  return { page: pages[page] ? page : "desk", arg };
+  return { page: pages[page] ? page : "overview", arg };
+}
+/* ------------------------------------------------------------------------------------------ sections (APEX 2.0, 2026-11-20)
+   The side menu shows five sections; each section's pages are tabs across the top of the page. Every old address still works. */
+function sections() {
+  return [
+    { key: "home", label: "Home", pages: [["overview", "Overview"]] },
+    { key: "trade", label: "Trade", pages: [["desk", "Desk"], ["testnet", "Testnet account"], ["portfolio", "Portfolio"]] },
+    { key: "strategies", label: "Strategies", pages: [["strategies", "All strategies"], ["runners", "Runners"], ["forward", "Forward tests"], ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["research", "Registry"], ["books", "Legacy fund"]] },
+    { key: "treasury", label: "Treasury", pages: [["golive", "Go live"]] },
+    { key: "system", label: "System", pages: [["services", "Jobs"], ["phones", "Alerts"], ["logs", "Logs"], ["audit", "Control log"], ["docs", "Docs"], ["guide", "Guide"]]
+      .filter(([k]) => !(typeof VIEWER !== "undefined" && VIEWER && k === "phones")) },
+  ];
+}
+function sectionOf(page) {
+  const p = page === "runner" ? "runners" : page;
+  return sections().find((s) => s.pages.some(([k]) => k === p)) || sections()[0];
+}
+function subtabs(page) {
+  const sec = sectionOf(page), p = page === "runner" ? "runners" : page;
+  if (sec.pages.length < 2) return "";
+  return `<nav class="subtabs" aria-label="${esc(sec.label)} pages">` + sec.pages.map(([k, l]) =>
+    `<a href="#/${k}"${k === p ? ' class="on" aria-current="page"' : ""}>${esc(l)}</a>`).join("") + "</nav>";
 }
 let rendering = false, lastKey = "";
 async function render() {
   const { page, arg } = route();
   const key = page + "|" + arg;
-  $$(".rail a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === page || (page === "runner" && a.dataset.nav === "runners")));
+  const sec = sectionOf(page).key;
+  $$(".rail a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === sec));
+  const st = document.getElementById("subtabs"); if (st) st.innerHTML = subtabs(page);   // outside #view, so a page that redraws itself keeps them
   document.body.dataset.section = { statarb: "research", papers: "research", forward: "research", research: "research", services: "system", phones: "system", logs: "system", docs: "system", audit: "system", guide: "system" }[page] || "trading";
   if (rendering) return;
   rendering = true;
@@ -2218,19 +2242,19 @@ if (VIEWER) {
 }
 const REMOTE = !["127.0.0.1", "localhost"].includes(location.hostname);
 if (REMOTE) { const stop = $("#btn-stop"); if (stop) stop.remove(); }       // stopping the server from a phone would cut the phone off
-$("#strip-state").addEventListener("click", () => { if (narrow.matches) { const s = $("#strip"); s.classList.toggle("open"); $("#strip-state").setAttribute("aria-expanded", String(s.classList.contains("open"))); } });
+$("#strip-state").addEventListener("click", () => { const s = $("#strip"); s.classList.toggle("open"); $("#strip-state").setAttribute("aria-expanded", String(s.classList.contains("open"))); });   // every width (2026-11-20): the service list stays folded until asked for
 $("#strip-state").setAttribute("role", "button"); $("#strip-state").tabIndex = 0;
 $("#strip-state").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#strip-state").click(); } });
 (() => {
-  const tabs = [["desk", "Desk"], ["overview", "Overview"], ["strategies", "Strategies"], ["golive", "Go live"]];
+  const tabs = [["overview", "Home", "home"], ["desk", "Trade", "trade"], ["strategies", "Strategies", "strategies"], ["golive", "Treasury", "treasury"]];
   const icon = (k) => ($(`.rail a[data-nav="${k}"] svg`) || {}).outerHTML || "";
   const bar = document.createElement("nav");
   bar.className = "tabbar"; bar.setAttribute("aria-label", "Main sections");
-  bar.innerHTML = tabs.map(([k, l]) => `<a href="#/${k}" data-tab="${k}">${icon(k)}<span>${l}</span></a>`).join("") +
+  bar.innerHTML = tabs.map(([k, l, sk]) => `<a href="#/${k}" data-tab="${sk}">${icon(sk)}<span>${l}</span></a>`).join("") +
     `<button type="button" data-tab="more" aria-controls="rail"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>More</span></button>`;
   document.body.appendChild(bar);
   bar.querySelector('[data-tab="more"]').onclick = () => navToggle(true);
-  const mark = () => { const { page } = route(); bar.querySelectorAll("[data-tab]").forEach((a) => a.classList.toggle("on", a.dataset.tab === page || (page === "runner" && a.dataset.tab === "runners") || (a.dataset.tab === "more" && !tabs.some(([k]) => k === page || (page === "runner" && k === "runners"))))); };
+  const mark = () => { const sk = sectionOf(route().page).key; bar.querySelectorAll("[data-tab]").forEach((a) => a.classList.toggle("on", a.dataset.tab === sk || (a.dataset.tab === "more" && !tabs.some(([, , k]) => k === sk)))); };
   window.addEventListener("hashchange", () => { mark(); $("#strip").classList.remove("open"); });
   mark();
 })();
