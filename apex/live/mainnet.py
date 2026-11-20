@@ -228,7 +228,7 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
     on the exchange can be set here. The limits are fixed by the owner's decision of 2026-11-16 and change only in code. A cap change
     disarms: the owner arms again at the new figure. The exchange stops can only take risk off, so changing them does not."""
     c = config(path)
-    allowed = {"address", "agent_address", "cap_usd", "exch_stops", "exch_stop_pct"}
+    allowed = {"address", "agent_address", "cap_usd", "exch_stops", "exch_stop_pct", "exch_stop_by_weight", "exch_stop_leg_loss"}
     bad = set(updates) - allowed
     if bad:
         raise ValueError(f"not settable here: {', '.join(sorted(bad))}")
@@ -244,6 +244,12 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
         c["exch_stops"] = updates["exch_stops"]
     if "exch_stop_pct" in updates:
         c["exch_stop_pct"] = xs.pct_of({"exch_stop_pct": updates["exch_stop_pct"]})       # 10 % to 50 %: see exch_stops.PCT_MIN
+    if "exch_stop_by_weight" in updates:                 # the owner's switch (2026-11-20 decision list): each leg's stop sized to lose at most leg_loss
+        if not isinstance(updates["exch_stop_by_weight"], bool):
+            raise ValueError("exch_stop_by_weight is true or false")
+        c["exch_stop_by_weight"] = updates["exch_stop_by_weight"]
+    if "exch_stop_leg_loss" in updates:
+        c["exch_stop_leg_loss"] = xs.leg_loss_of({"exch_stop_leg_loss": updates["exch_stop_leg_loss"]})
     if "cap_usd" in updates:
         cap = float(updates["cap_usd"])
         if not (MIN_EQUITY_USD <= cap <= HARD_CAP_USD):
@@ -388,6 +394,7 @@ def info(body: dict, post: Callable = requests.post):
     return r.json()
 
 
+CLOCK_HEALTH = Path("state/fund/health.json")      # where hl_status.record_clock keeps its measure ("clock": skew_s, at)
 LIQ_WARN = 0.20      # a held leg whose liquidation price is within this move of its mark is told to the owner (alert only, 2026-11-20)
 LIQ_FILE = STATE / "liq_watch.json"
 
@@ -499,6 +506,8 @@ READY_WHO: Dict[str, Dict[str, str]] = {
     "agent_expiry": {"who": "owner", "todo": "Before the date shown, renew the API wallet on app.hyperliquid.xyz (or make a new one and enter its address). Once it has expired this blocks arming and the armed loop holds."},
     "foreign_stops": {"who": "owner", "todo": "Flatten on that machine, or cancel them on app.hyperliquid.xyz (open orders): disarming there leaves its protective stops resting. Then check again."},
     "open_orders": {"who": "system", "todo": "Nothing to change: Hyperliquid did not answer the read of the account's open orders. Check again in a minute; if it stays red, check the address you entered."},
+    "liquidation": {"who": "system", "todo": "Nothing to do: this line is for information and never blocks arming. A leg near its liquidation price is also sent to your phone."},
+    "clock": {"who": "owner", "todo": "Turn on Windows time sync (Settings, Time and language, Date and time, Sync now). It blocks arming while the PC's clock is off; a running loop is not stopped by it."},
 }
 
 
@@ -562,6 +571,13 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
                        "API wallet (agent) address entered", cfg["agent_address"] or "create an API wallet on app.hyperliquid.xyz and enter its address"))
     key_ok, key_where = key_in_place(cfg)
     items.append(_item("launcher", key_ok, "Key launcher in place", key_where))
+    try:                                             # the PC clock against Hyperliquid's (hl_status.clock_lines, from the hourly tick's measure)
+        from .. import hl_status as _hs
+        c_lines, c_bad = _hs.clock_lines(CLOCK_HEALTH, now)
+        if c_lines or c_bad:
+            items.append(_item("clock", not c_bad, "PC clock agrees with Hyperliquid's", (c_bad or c_lines)[0], soft=True))
+    except Exception:                                # no measure yet is no line, never a red one
+        pass
     acct = None
     if cfg["address"]:
         try:
@@ -584,6 +600,11 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
         exp_line, exp_state = agent_expiry(cfg, acct, now)
         items.append({**_item("agent_expiry", exp_state != "expired", "API wallet not expired", exp_line, soft=True),
                       **({"warn": True} if exp_state == "soon" else {})})
+        near = liq_near(acct.get("liq") or {})        # 2026-11-20 audit: the distance to the exchange's liquidation price, for information
+        items.append({**_item("liquidation", True, "Distance to liquidation",
+                              ("near: " + ", ".join(near[:6])) if near else (f"every leg more than {LIQ_WARN:.0%} from its liquidation price"
+                                                                             if acct.get("liq") else "no leg has a liquidation price (no positions, or far away)")),
+                      **({"warn": True} if near else {})})
         others, why_not = other_hosts_stops(address=cfg["address"], post=post)
         if why_not is not None:                      # not read is not "another machine's stops": its own line and to-do (review of f896566)
             items.append(_item("open_orders", False, "Open orders could not be read: check again", why_not, soft=True))
@@ -847,8 +868,10 @@ def dry_run(now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None, equi
     try:                                               # the stops that would rest on the exchange for this book: listed, never sent from here
         pct = xs.pct_of(cfg)
         m = venue.mids()
-        stops = {"on": xs.switched_on(cfg), "pct": pct,
-                 "stops": [{"coin": w.coin, "side": w.side, "qty": w.qty, "trigger": w.trigger, "usd": round(w.qty * m[w.coin], 2)} for w in xs.plan(venue.account()[1], m, pct)]}
+        book_eq, held = venue.account()
+        pcts, over = xs.weighted_pcts(held, m, book_eq, pct, xs.leg_loss_of(cfg)) if xs.by_weight_on(cfg) else ({}, [])
+        stops = {"on": xs.switched_on(cfg), "pct": pct, "by_weight": xs.by_weight_on(cfg), "over_leg_loss": over,
+                 "stops": [{"coin": w.coin, "side": w.side, "qty": w.qty, "trigger": w.trigger, "usd": round(w.qty * m[w.coin], 2)} for w in xs.plan(held, m, pct, pcts)]}
     except ValueError as e:
         stops = {"on": xs.switched_on(cfg), "error": str(e), "stops": []}
     # Green only with orders to send and none held back at submit: under HALT, or with most openings over the margin ceiling, an
@@ -1329,7 +1352,7 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         return {"status": "off", "reason": f"state/mainnet/ARMED was made on {away!r} and this machine is {host_id(env)!r}, so this loop does not run: two armed "
                                            "loops on one account would each trade the whole book. Disarm in the app, check that no other loop runs, and arm again on this machine"}
     r = readiness(now, post, cfg)
-    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap", "host", "foreign_stops", "open_orders")]      # host: checked above
+    blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap", "host", "foreign_stops", "open_orders", "clock")]      # host: checked above
     hard = [i for i in blocking if not is_soft(i)]
     if hard:
         left = _stops_before_disarm(env, cfg, now, exchange)       # while still armed: once disarmed the signer sends nothing, a cancel included
@@ -1647,8 +1670,9 @@ def _exch_stops(venue, cfg: dict, now: pd.Timestamp, flatten: bool = False) -> d
         if flatten:                                  # falls through to the report below, so the owner hears of a stop left resting before the book is closed, not after (2026-11-18)
             out = xs.cancel_all(venue, guard=_stops_guard(venue.ex), state=STATE, now=now, why="flatten")
         else:
-            _, pos, _ = venue.real_account()         # after the pass's orders, not before
-            out = xs.sync(venue, pos, venue.mids(), cfg, guard=_stops_guard(venue.ex), state=STATE, now=now)
+            eq, pos, _ = venue.real_account()        # after the pass's orders, not before
+            book = min(eq, float(getattr(venue, "cap", eq) or eq))      # stops by weight (off unless set) size each leg's loss on the pilot's book
+            out = xs.sync(venue, pos, venue.mids(), cfg, guard=_stops_guard(venue.ex), state=STATE, now=now, equity=book)
     except Exception as e:                           # the account read and ccxt raise many types
         out = {"on": on, "error": f"{type(e).__name__}: {str(e)[:200]}", "failed": {}}
     told = "; ".join(filter(None, [str(out.get("error") or ""), ", ".join(sorted(out.get("failed") or {}))]))

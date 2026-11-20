@@ -79,8 +79,18 @@ def stack_max_limits():
     return stack_exec.hourly(limits_only=True, maxed=True)
 
 
+def _max1k_live() -> bool:
+    """stack_max_1k retired 2026-11-20: runs only while the testnet copy runs it (scripts/fund_tick.max1k_live)."""
+    try:
+        return Path("state/testnet/runner.txt").read_text(encoding="utf-8").strip() == "stack_max_1k"
+    except OSError:
+        return False
+
+
 def stack_max_1k_limits():
     from apex.live import stack_exec
+    if not _max1k_live():
+        return {"status": "retired"}
     return stack_exec.hourly(limits_only=True, max1k=True)
 
 
@@ -161,6 +171,8 @@ def stack_max():
 
 def stack_max_1k():
     from apex.live import stack_exec
+    if not _max1k_live():
+        return {"status": "retired"}
     return stack_exec.hourly(max1k=True)            # paper twin of the $1,000 testnet copy: stack_max concentrated at a fixed $1,000 (HL_EDGE section 69)
 
 

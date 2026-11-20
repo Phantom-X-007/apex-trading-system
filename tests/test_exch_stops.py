@@ -407,3 +407,36 @@ def test_cancel_all_cancels_every_stop_it_reads_and_nothing_else():
     assert out["cancelled"] == ["BTC", "xyz:CL"] and out["resting"] == {} and out["why"] == "flatten"
     assert [r["cloid"] for r in v.ex.open] == ["0x" + "1" * 32]
     assert [e for e in v.ex.sends() if e[0] == "cancel"][-1][1] == "xyz:CL"
+
+
+# ------------------------------------------------------------------------------------------------ stops sized by weight (off by default)
+def test_by_weight_sizes_each_legs_stop_to_lose_at_most_the_leg_loss_and_names_the_legs_too_big_for_it():
+    """The owner, 2026-11-20: one position may not lose anything like the 3 % day limit of the whole account; 0.5 % by default."""
+    assert xs.LEG_LOSS == 0.005
+    pcts, over = xs.weighted_pcts({"BTC": 0.001, "ETH": 0.5, "SOL": 100.0}, {"BTC": 60_000.0, "ETH": 2_000.0, "SOL": 70.0}, 10_000.0, 0.20)
+    assert pcts["BTC"] == pytest.approx(0.20)                      # 0.6 % of equity: 0.005 / 0.006 = 83 %, capped at the flat 20 %
+    assert pcts["ETH"] == pytest.approx(xs.PCT_MIN)                # 10 % of equity: 5 % would break the hedge, so 10 %, and named
+    assert pcts["SOL"] == pytest.approx(xs.PCT_MIN) and over == ["ETH 1.0%", "SOL 7.0%"]
+    small, none_over = xs.weighted_pcts({"ADA": 1_000.0}, {"ADA": 0.15}, 10_000.0, 0.20)     # 1.5 % of equity: 0.005 / 0.015 = 33 %, the flat 20 %
+    assert small["ADA"] == pytest.approx(0.20) and none_over == []
+    mid, _ = xs.weighted_pcts({"ADA": 2_000.0}, {"ADA": 0.15}, 10_000.0, 0.20)             # 3 %: 16.7 % from the mid loses 0.5 %
+    assert mid["ADA"] == pytest.approx(0.005 / 0.03)
+    assert xs.weighted_pcts({"ETH": 1.0}, {"ETH": 2_000.0}, 0.0, 0.20) == ({}, [])
+    with pytest.raises(ValueError):
+        xs.leg_loss_of({"exch_stop_leg_loss": 0.03})               # the whole day's limit on one position is refused
+
+
+def test_by_weight_is_off_unless_the_json_value_true_and_sync_places_the_weighted_trigger():
+    assert not xs.by_weight_on({"exch_stop_by_weight": "true"}) and not xs.by_weight_on({})
+    with pytest.raises(ValueError):
+        xs.leg_loss_of({"exch_stop_leg_loss": 0.02})
+    v = V()
+    flat = run(V(), {"ETH": 1.0}, {"ETH": 2_000.0}, equity=10_000.0)
+    assert "by_weight" not in flat and flat["placed"] == ["ETH"]
+    out = run(v, {"ETH": 0.2}, {"ETH": 2_000.0}, cfg={**ON, "exch_stop_by_weight": True}, equity=10_000.0)
+    placed = [e for e in v.ex.sends() if e[0] == "place"]                                        # 4 % of equity: 0.005 / 0.04 = 12.5 %
+    assert out["by_weight"]["pcts"] == {"ETH": 0.125} and placed[0][4] == pytest.approx(1_750.0)  # 12.5 % under the mid, not 20 %
+    again = run(v, {"ETH": 0.2}, {"ETH": 2_000.0}, cfg={**ON, "exch_stop_by_weight": True}, equity=10_000.0)
+    assert again["kept"] == ["ETH"]                                # the weighted stop is recognised as fresh next pass
+    no_eq = run(V(), {"ETH": 1.0}, {"ETH": 2_000.0}, cfg={**ON, "exch_stop_by_weight": True})
+    assert any("no equity" in n for n in no_eq["notes"])

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<style>html,body{background:#060706;color:#e4e9dc}</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apex-token" content="{{TOKEN}}">
+<meta name="apex-version" content="{{VERSION}}">
+<meta name="apex-role" content="{{ROLE}}">
+<meta name="apex-who" content="{{WHO}}">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="APEX">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#060706">
+<title>APEX Control Center 2.0</title>
+<link rel="icon" type="image/png" sizes="192x192" href="/static/icons/apex-four-vane-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apex-four-vane-180.png">
+<link rel="stylesheet" href="/v2/app.css">
+</head>
+<body>
+<a class="skip" href="#view">Skip to the page</a>
+<div class="shell">
+  <nav class="rail" id="rail" aria-label="Sections">
+    <a class="brand" href="#/home" aria-label="APEX home">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-text"><b>APEX</b><span>Intafaced treasury</span></span>
+    </a>
+    <div id="rail-links"></div>
+    <div class="rail-foot">
+      <a href="/" id="classic-link" title="The classic Control Center: every page and control as before">Classic view</a>
+      <span class="ver">2.0 · server v{{VERSION}}</span>
+      <span class="who" id="who"></span>
+    </div>
+  </nav>
+  <div class="main">
+    <header class="top">
+      <div class="titles">
+        <h1 id="page-title">APEX</h1>
+        <span id="page-sub" class="sub"></span>
+      </div>
+      <div class="top-actions">
+        <div class="money" role="group" aria-label="Which money" id="money"></div>
+        <label class="book-pick" id="book-pick" hidden><span class="sr">Paper book</span><select id="book-select" aria-label="Paper book"></select></label>
+        <button class="ghost search-btn" id="btn-cmdk" title="Jump to a page, coin, strategy or job (Ctrl+K)" aria-label="Search (Ctrl+K)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="kbd">Ctrl K</span></button>
+        <button class="ghost help-btn" id="btn-help" title="What this page means (?)" aria-label="Help for this page (?)">?</button>
+        <span id="halt-slot"></span>
+      </div>
+    </header>
+    <div id="health-line" class="health-line" aria-live="polite"></div>
+    <nav id="tabs" class="tabs" aria-label="Section pages"></nav>
+    <main id="view" tabindex="-1"><div class="card empty">Loading…</div></main>
+  </div>
+</div>
+<nav class="tabbar" id="tabbar" aria-label="Sections"></nav>
+<aside id="drawer" class="drawer" hidden aria-labelledby="drawer-title">
+  <div class="drawer-head"><h2 id="drawer-title"></h2><button class="ghost" id="drawer-close" aria-label="Close">Close</button></div>
+  <div id="drawer-body"></div>
+</aside>
+<div class="scrim" id="scrim" hidden></div>
+<dialog id="cmdk" class="cmdk" aria-label="Jump to">
+  <input id="cmdk-input" placeholder="Jump to a page, coin, strategy or job…" autocomplete="off" spellcheck="false" aria-label="Search">
+  <ul id="cmdk-list" role="listbox"></ul>
+  <div class="cmdk-foot">Enter opens · Esc closes · g then h t m s r y x jumps to a page · ? help</div>
+</dialog>
+<div id="toasts" aria-live="assertive"></div>
+<dialog id="confirm">
+  <form method="dialog" id="confirm-form">
+    <h3 id="cf-title"></h3>
+    <div id="cf-body"></div>
+    <label id="cf-phrase-wrap" hidden>Type <code id="cf-phrase"></code> to confirm
+      <input id="cf-input" autocomplete="off" spellcheck="false">
+    </label>
+    <menu>
+      <button value="cancel" class="ghost" id="cf-cancel">Cancel</button>
+      <button value="ok" id="cf-ok">Confirm</button>
+    </menu>
+  </form>
+</dialog>
+<script src="/v2/app.js"></script>
+</body>
+</html>

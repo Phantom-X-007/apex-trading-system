@@ -30,6 +30,8 @@ DEADLINE_S = 42 * 60        # the scheduler ends this process at 45 minutes but 
 LEDGER_LIMIT_S = 15 * 60    # the ledger's own allowance, not cut by the deadline: it runs early, and a cut can leave a half-written input
                             # copy or anchor file that the chain's checks then refuse (apex/fund/ledger.py archive and stamp)
 LATENCY_LIMIT_S = 150       # the probe's own socket timeouts add up to about five minutes if every call hangs: an hour's line is not worth that
+VENUES_LIMIT_S = 45         # the funding recorder's own process limit: its calls have 6 s timeouts and run side by side, so a dead network costs seconds; this is the backstop for a hung DNS lookup
+SHOCKS_LIMIT_S = 120        # the shock scan reads hours of tape and snapshots: its own process, so a slow disk cannot hold the tick
 ESTATE_BUDGET_S = 120       # the estate step's reads stop here: it runs before the stack passes, and stored bars stand in for the rest
 STARTED = time.monotonic()
 KRONOS_LOCK = ROOT / "state" / "kronos_fwd" / "running.json"
@@ -219,6 +221,14 @@ def note_step(label, error=None):
         print("step record not written:", type(e).__name__)
 
 
+def max1k_live(path: Path = Path("state/testnet/runner.txt")) -> bool:
+    """stack_max_1k is retired (2026-11-20): its paper twin runs only while the testnet copy runs it, so a switch back still works."""
+    try:
+        return path.read_text(encoding="utf-8").strip() == "stack_max_1k"
+    except OSError:
+        return False
+
+
 def isolated(label, fn):
     try:
         print(label, json.dumps(fn(), default=str)[:800])
@@ -280,6 +290,8 @@ if __name__ == "__main__":
 
         def stack_max_1k_limits():
             from apex.live import stack_exec
+            if not max1k_live():                                        # retired 2026-11-20 unless the testnet copy runs it
+                return {"status": "retired", "why": "stack_max_1k runs only while state/testnet/runner.txt names it"}
             return stack_exec.hourly(limits_only=True, max1k=True)
         isolated("stack_max_1k_limits", stack_max_1k_limits)
 
@@ -403,6 +415,8 @@ if __name__ == "__main__":
 
         def stack_max_1k():
             from apex.live import stack_exec
+            if not max1k_live():                                        # retired 2026-11-20 (APEX 2.0 build queue): its records are kept
+                return {"status": "retired", "why": "stack_max_1k runs only while state/testnet/runner.txt names it"}
             return stack_exec.hourly(max1k=True)                       # stack_max concentrated at a fixed $1,000: the testnet copy's paper twin
         isolated("stack_max_1k", stack_max_1k)
 
@@ -450,6 +464,30 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(core=True)                        # carry at 3x, the hedge, the fade and bayes_band at 0.25 (HL_EDGE 109)
         isolated("stack_core", stack_core)
+
+        def alloc_shadow():                                            # APEX 2.0, shadow only: clone guard and account net cap on paper shares (docs/HL_EDGE.md 112)
+            return run_child("alloc_shadow", "import json; from apex.fund import alloc_shadow; print(json.dumps(alloc_shadow.tick(), default=str))", 120)
+        isolated("alloc_shadow", alloc_shadow)
+
+        def ledger_recon():                                            # APEX 2.0: the testnet account's journal against Hyperliquid's own fills,
+            from apex.fund import ledger_recon as lr                   # funding and value, once a day at 00 UTC; alert line only
+            addr = os.environ.get("HL_TESTNET_ADDRESS", "").strip()
+            if time.gmtime().tm_hour != 0:
+                return {"status": "not due"}
+            if not addr:
+                return {"status": "skipped", "why": "HL_TESTNET_ADDRESS is not set in this process"}
+            runner = (Path("state/testnet/runner.txt").read_text(encoding="utf-8").strip() if Path("state/testnet/runner.txt").exists() else "stack")
+            rep = lr.run(addr, Path(f"state/hl_core_exec/{runner}/testnet/journal.jsonl"), hours=24, testnet=True)
+            return {"line": rep.get("line")}
+        isolated("ledger_recon", ledger_recon)
+
+        def whale_exit():                                              # HL_EDGE 110, cluster 281: shadow only, records stack_core's paper legs and scores events
+            return run_child("whale_exit", "import json; from apex import whale_exit as we; print(json.dumps(we.tick(), default=str))", 10 * 60)
+        isolated("whale_exit", whale_exit)
+
+        def copy_book():                                               # HL_EDGE 113: paper only, rebuilt from the snapshots and vets; no network
+            return run_child("copy_book", "import json; from apex import copy_book as cb; print(json.dumps(cb.run(), default=str))", 5 * 60)
+        isolated("copy_book", copy_book)
 
         def ledger():
             """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.
@@ -505,6 +543,14 @@ if __name__ == "__main__":
         isolated("committee", committee)
         isolated("memo", memo)
         isolated("latency", latency)                                   # after the hour's orders and scoring: it measures, and must not delay them
+
+        def venue_funding():
+            return run_child("venue_funding", "import json; from apex import venue_recorder; print(json.dumps(venue_recorder.record(), default=str))", VENUES_LIMIT_S)
+        isolated("venue_funding", venue_funding)                       # public reads of Binance, Bybit, OKX and Hyperliquid funding and intervals; each venue fails alone
+
+        def shocks():
+            return run_child("shocks", "import json; from apex import shocks; print(json.dumps(shocks.scan(), default=str))", SHOCKS_LIMIT_S)
+        isolated("shocks", shocks)                                     # reads the books, tape, notices and gates already recorded and writes state/shocks: no orders, no signals
 
         def hl_health():
             from apex.hl_status import alert, record_clock

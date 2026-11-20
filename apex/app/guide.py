@@ -280,3 +280,172 @@ OVERVIEW: List[List[str]] = [
     ["Forward record", "Results since the strategy started being scored live, after its backtest. One to three weeks says little; verdicts come at 12 or 26 weeks."],
     ["Paper", "Simulated with real prices and costs, no orders. Testnet is real orders with demo money. Mainnet is real money."],
 ]
+
+
+# ------------------------------------------------------------------------------------------------ the new app (/v2): help for each page
+# Written for the owner reading on a phone, not for a trader (2026-11-20): short sentences, the word a panel shows on screen, and for every
+# colour that means trouble what to do about it. Each panel named here is one that static/v2/app.js draws; tests/test_app_v2.py checks that
+# every section is present and that the panel names are in the script, so a renamed panel does not leave its help describing nothing.
+# The page says where a number was read and when; "red" below means a red or amber pill, bar or line, or a red sentence.
+# Nothing here changes what trades, and no step here asks for a control the new app does not have: where a fix lives in the classic view
+# it says so. Served as /api/guide.
+V2_GUIDE: Dict[str, dict] = {
+    "home": {
+        "title": "Home",
+        "answers": "Is the fund fine right now, and is anything waiting for me? Read the four big numbers first, then 'What needs you'. If that says nothing waits, you can close the app.",
+        "money": "The switch at the top picks which money every page is about: Live is real money, Testnet is the exchange's practice account with demo money, Paper is a simulation at real prices. Check it before reading a number.",
+        "panels": [
+            ["Net asset value", "What the account is worth now: cash plus everything it holds, at today's prices. On Testnet it is the exchange's own figure."],
+            ["Since the reset", "Profit or loss since the count began. A small line underneath gives the last 24 hours."],
+            ["Drawdown", "How far the account is below its highest point, next to the fall at which the system stops itself. The bar fills as it gets close. Where it says 'rule', the limit is the system's rule and not a number the page could read."],
+            ["Exposure", "How much is held, long plus short, as a multiple of the account. 1.00x means as much is held as the account is worth. L is long (gains when prices rise), S is short (gains when prices fall), net is the difference."],
+            ["Profit and loss chart", "The same profit or loss drawn over time. The line turns red while the total is below zero."],
+            ["What needs you", "The only list of things that are waiting for you. Each row opens the page where it is dealt with. Empty is good."],
+            ["Venues", "One tile per exchange: whether it is trading, when its last pass ran, and for mainnet whether it is armed and how many go-live checks are green."],
+            ["Paper books", "Simulated strategies running at real prices. They are for comparison and are not your money."],
+            ["What happened", "The latest passes and the controls anyone pressed, newest first. An amber time means the pass had failures."],
+        ],
+        "red": [
+            ["The line under the title says 'N things to look at'", "Tap Show to read them, then open System. Most are a loop that stopped or a check that is late. The keepalive restarts a stopped loop within 15 minutes, so look again after that."],
+            ["Drawdown bar amber or red", "Amber is 70 percent of the way to the limit, red is at the limit. At the limit the system flattens itself. Open Risk to see what is held. If you are worried, HALT stops new orders and asks you first."],
+            ["'Not armed: nothing trades' on Live", "That is not a fault: real money is off until you arm it. Arming is only done in the classic view, on Go live."],
+            ["A figure says it could not be read", "The exchange did not answer. The page keeps the last copy and says it is a saved copy. If it stays like that, open System."],
+        ],
+    },
+    "trade": {
+        "title": "Trade",
+        "answers": "What do we hold right now, how is each position doing, and what filled lately? This page only shows. APEX trades by its own rules, so there is no order button and this app never sends an order.",
+        "money": "Positions come from the money chosen at the top. Paper shows only the paper book picked beside the switch.",
+        "panels": [
+            ["Positions, Long, Short", "How many positions, and the value held on each side. Net is long minus short."],
+            ["Last pass or Open P&L", "On Testnet: how the last hourly pass went and how many legs are on the account against carried on paper. Otherwise: profit or loss on positions not yet closed."],
+            ["Open positions", "One row per position. Entry is the average price paid, Mark is the price now, P&L is gain or loss if closed at the mark. Funding paid is the hourly payment between longs and shorts: positive means we paid, negative means we received. Liq. distance is how far the price must move against us before the exchange would close the position by force."],
+            ["Stop", "The protective order resting on the exchange for that position and how far the price is from it. It works even when this PC is off. This column only appears when stops are on or some are resting."],
+            ["Where the P&L came from or Closed positions", "On Testnet, profit split into what is real on the account and what is simulated beside it. Otherwise the last closed positions."],
+            ["Recent fills", "Orders that were filled: time, coin, side, size, price and the fee. Realised is the profit or loss that fill locked in."],
+            ["How orders filled", "Fees in basis points (100 bp is 1 percent), the share of orders that took the market price instead of waiting, and slippage: how far fills were from the price when the order was sent."],
+        ],
+        "red": [
+            ["A 'none' pill in the Stop column", "That position has no protective stop on the exchange. Open Risk, Protection when the machine is off, to see whether stops are switched off or one failed to place. Turning stops on is the owner's switch outside this app."],
+            ["Small Liq. distance", "The price is close to where the exchange would close the position. Open Risk, Liquidation distance. If it worries you, HALT stops new orders; FLATTEN closes everything and asks you to type a phrase."],
+            ["Red P&L on a position", "Normal on a single position: the strategies hedge across positions, so judge the total on Home, not one row."],
+            ["'could not be read'", "The exchange did not answer. Nothing was lost; check System."],
+        ],
+    },
+    "markets": {
+        "title": "Markets",
+        "answers": "What is the market doing that matters to what we hold? It shows only what APEX itself reads. Top movers across the whole market are not available yet.",
+        "money": "The price charts are public prices and do not change with the money switch. Funding and the movers list follow it.",
+        "panels": [
+            ["Bitcoin", "Bitcoin's price since the count began, as a yardstick: is the fund moving with the market or on its own?"],
+            ["Funding on what we hold", "Funding is the hourly payment between longs and shorts. Positive means we paid, negative means we were paid."],
+            ["What moved our book", "The coins that made or lost the most since the reset: closed profit, still-open profit and the total."],
+            ["Testnet against mainnet prices", "Testnet only. How far the practice exchange's price is from the real one, and why some legs are carried on paper instead of on the account."],
+            ["Shock feed", "Sudden moves that the recorder noticed in the last 48 hours, and the coins linked to them. Tap a coin to open its price page."],
+            ["Memes, Options, Outcome markets", "Tabs for things that are planned or only partly running. A box that says 'Not connected yet' means nothing is read and nothing runs."],
+        ],
+        "red": [
+            ["A big gap between testnet and mainnet prices", "Testnet fills on that coin are not a fair test of real trading. It is why that leg is carried on paper. Nothing to do."],
+            ["Price history unavailable", "The public price service did not answer. Try again in a minute; it does not affect trading."],
+            ["A recent shock on a coin we hold", "Look at that coin on Trade and its liquidation distance on Risk. The strategies react by their own rules, so this is for your information."],
+            ["An outcome-market loop shown as stopped", "Open System and read the loop's note. It is restarted by the keepalive within 15 minutes."],
+        ],
+    },
+    "strategies": {
+        "title": "Strategies",
+        "answers": "What earns, and how far has each idea got? Ideas move along a line: idea, registered, paper, testnet, live. Nothing is trusted with real money until its record is long enough.",
+        "money": "This page does not change with the money switch: it describes the strategies themselves.",
+        "panels": [
+            ["On the testnet, On paper, Live", "How many strategies are at each stage. Live is the count in the stack real money would run, and says 'not armed' while the mainnet pilot is off."],
+            ["Trial count", "Every test ever run, counted. The more tests, the more likely one looks good by luck, so this number raises the bar a new result must clear."],
+            ["Pipeline", "One row per strategy. Tested is how it did on history it had not seen. Forward return is its record since it started paper trading at real prices. Weeks is how long that is: under three weeks says little. Verdict is the final call. Tap a row to read its record."],
+            ["Stage buttons", "Filter the list. Ideas are hypotheses that have not been tested yet; they are not strategies."],
+            ["Combined books (stacks)", "Several strategies traded as one account. Parts shows how many passed their tests."],
+            ["Research lab", "Studies run, the registry, and signals being scored against the bar they must clear. 't' is how many standard errors from zero a result is; it has to beat the bar."],
+            ["Copy trading", "Planned. Nothing is read yet; it lists the rules a source must pass first."],
+        ],
+        "red": [
+            ["A FAILED verdict or a 'failed' tested pill", "That idea did not earn its place. It is dropped by the rules, not by you. If it is in a live stack, tell whoever runs the research."],
+            ["COLLECTING", "Amber means it is still being watched. Wait: the verdict arrives at 12 or 26 weeks."],
+            ["'unverified' or 'not triaged'", "A detail not yet confirmed, or an idea no reviewer has scored yet. Nothing breaks."],
+            ["A strategy in a live stack losing money", "Look at Risk first. Strategies lose in some weeks by design; the system's own limits act before you need to."],
+        ],
+    },
+    "risk": {
+        "title": "Risk",
+        "answers": "What can hurt us, and what protects us if this PC goes off? This is the page to read when you feel uneasy. It also holds the two big buttons, HALT and FLATTEN.",
+        "money": "Everything here is for the money chosen at the top. Paper books rest nothing on an exchange, so they have no stops or liquidation price.",
+        "panels": [
+            ["Limits", "Gauges against each limit. Drawdown is the fall from the highest point. Day loss is the loss over the last 24 hours. Gross exposure is how much is held against the account. Largest coin is the biggest single position. Model margin is how much margin the runner works out it is using. A bar turns amber at 70 percent of its limit and red at the limit. 'rule' marks a limit that is the system's rule rather than a number the page could read."],
+            ["Liquidation distance", "For each position, how far the price must move before the exchange would close it by force. Smaller is closer."],
+            ["Books that move together count once", "If two paper books rise and fall together, they are really one bet, and the pair is capped at its larger one."],
+            ["5-minute limit watch", "Testnet only. A check between the hourly passes. It says when it last ran and why it cut anything back."],
+            ["Exchange stop on every leg", "A protective order for each position, resting on the exchange, so it works while this PC is off. 'on' is good. The percentage is how far from the price it sits; it is wide on purpose so a normal day does not close single positions."],
+            ["Stops sized by weight", "Live only. Off means every stop sits at the same distance. On means each stop sits closer for bigger positions, so that one position cannot lose more than the stated share of the account (never nearer than 10 percent from the price). It is shown for reading only: the owner changes it outside this app, and this app has no control for it."],
+            ["PC clock against Hyperliquid's", "Orders carry a time that the exchange checks. A clock that is more than a few seconds out can make it refuse orders. Plus means this PC is ahead."],
+            ["Stop everything", "HALT stops new orders and still allows reductions. FLATTEN closes every position and holds the book flat. Each asks you first, and FLATTEN asks you to type a phrase. Lift undoes it."],
+        ],
+        "red": [
+            ["A gauge bar at red", "A limit has been reached. The system cuts back or flattens by its own rules. Read Home's 'What happened' to see what it did; use HALT if you want no new orders while you look."],
+            ["Exchange stops 'off' or 'off, N still resting'", "While this PC is off nothing closes a position. Turning stops on is the owner's switch outside this app. 'Not placed or not cancelled' lists the coins where the exchange refused one; it retries after an hour."],
+            ["Clock pill amber or red", "The PC clock has drifted. Fix the clock (set the PC to sync its time) and check again after the next hourly run."],
+            ["'In force now' shows HALT or FLATTEN", "A hold is on. That is deliberate. Press Lift when you are ready for trading to continue."],
+            ["Near, in the liquidation table", "That coin is close to forced closing. Consider HALT, and read Trade for the size."],
+        ],
+    },
+    "treasury": {
+        "title": "Treasury",
+        "answers": "Where is the money, and what is left to set up before more of it can work? This page records and reports. It moves no money: only you move money, by hand, outside this app.",
+        "money": "Balances follow the money switch. The setup list and the venue profiles are the same for every money.",
+        "panels": [
+            ["Balances", "What each account holds. 'not connected' means no address is entered yet."],
+            ["Other venues and wallets", "Venues that are not Hyperliquid, with their setup state: connected, demo, or not set up."],
+            ["Hyperliquid mainnet: go live", "The checklist before real money trades. Green is done. 'you' means a step only you can do. 'automatic' means the system will do it. Red is not done. Arming happens only in the classic view, on Go live; keys trade but can never withdraw."],
+            ["Capital rotation", "How the allocator spreads money across strategies. Testnet share is what it gives each now. Mainnet share is what real money is allowed, as you approved it."],
+            ["Transfers and profit sweeps", "A record of money moved in and out. A record only."],
+            ["Venues and accounts", "Each venue's fees, how its carry is paid, whether it is open now, and the order path: live means APEX can send orders there, none means no account is connected. 'unverified' means a detail still has to be confirmed in the account."],
+            ["Your setup checklist", "Each account the fund needs, in the order to set them up, with how. It only reports whether an address is set; it never shows one. Keys go into the launcher, never into this app."],
+            ["Exchange desk", "Planned: what Intafaced's clients hold against the house. Not connected, so no figure is shown."],
+        ],
+        "red": [
+            ["A go-live item shows 'you' or red", "Read the small line under it: that is the step to do. Most steps are done in the classic view's Go live page."],
+            ["An account balance in red text", "The exchange could not be read for that address. Check the address in the classic view or try again later."],
+            ["'N share increases wait for your approval'", "Approve or leave them in the classic view's Go live page. Nothing is approved from here."],
+            ["A line of the ledger could not be read", "A record is damaged. It changes nothing in the account; tell whoever keeps the records."],
+        ],
+    },
+    "system": {
+        "title": "System",
+        "answers": "Is everything running? This is the page for 'is the machinery fine', not 'is the money fine'.",
+        "money": "This page is about the machine and does not change with the money switch.",
+        "panels": [
+            ["Loops", "How many of the always-running programs are up. Some are off by design (opt-in)."],
+            ["Hourly run", "The hourly routine that records, scores and checks. It shows how many steps and when it last ran; errors in a row is a count to watch."],
+            ["Status check", "The system's own health check. 'all clear' is good. Check again runs it now."],
+            ["Machine", "Free disk space and memory on this PC."],
+            ["Always running", "Each loop with its state. A stopped loop is restarted by the keepalive within 15 minutes."],
+            ["Last hourly run", "Each step of the hourly run and its result."],
+            ["Recorders and heartbeats", "Whether the market recorders wrote today and when each scheduled task last ran."],
+            ["Jobs", "Tasks you can start by hand, such as a research run. Each asks you first. Run is the only button."],
+            ["Logs, Control log, Docs", "Logs are the programs' own diaries, newest first. The Control log lists every control anyone pressed. Docs explain how APEX works."],
+        ],
+        "red": [
+            ["A loop 'stopped'", "Wait up to 15 minutes for the keepalive to restart it, then press Check again. If it is still stopped, open Logs and read the last lines of that loop's log to pass to whoever maintains the system."],
+            ["Status check 'N to look at'", "Read each line. Press Check again after fixing. Lines about a late tick usually clear themselves on the next hour."],
+            ["Hourly run with errors in a row", "Open Last hourly run to see which step fails, then Logs, fund_tick.log."],
+            ["Low disk space", "Free some space on the PC; recorders and logs stop writing when it is full."],
+            ["A job shows 'exit' and a number", "It did not finish cleanly. Tap its log link and read the end of it."],
+        ],
+    },
+}
+V2_ORDER = ("home", "trade", "markets", "strategies", "risk", "treasury", "system")
+V2_KEYS: List[List[str]] = [
+    ["g then h", "Home"], ["g then t", "Trade"], ["g then m", "Markets"], ["g then s", "Strategies"], ["g then r", "Risk"],
+    ["g then y", "Treasury"], ["g then x", "System"], ["?", "Open help for this page"], ["Esc", "Close help, a drawer or a dialog"], ["Ctrl+K", "Search and jump"],
+]
+
+
+def v2_guide() -> dict:
+    """What /api/guide serves: the seven sections in page order, the keyboard shortcuts, and the one-line reading rule."""
+    return {"order": list(V2_ORDER), "sections": V2_GUIDE, "keys": V2_KEYS,
+            "reading": "Every number says where it was read and how long ago. Grey is calm, amber is worth a look, red needs you. 'Not connected yet' means nothing is read and nothing runs."}

@@ -57,6 +57,14 @@ REANCHOR_SHARE = 0.25                            # the mid may move this share o
 # The limit price sent with the stop: 10 % past the trigger, the tolerance Hyperliquid's docs state for a market TP/SL. Its API page does
 # not say whether the price field is read for a market trigger, so the two are kept the same.
 TRIGGER_SLIPPAGE = "0.1"
+# Sized by weight (owner decision pending, 2026-11-20): with "exch_stop_by_weight": true each leg's stop is set so that, triggered, the leg
+# loses at most LEG_LOSS of the account: distance = LEG_LOSS / the leg's weight, never wider than exch_stop_pct and never nearer than
+# PCT_MIN (nearer breaks the hedge on a normal move). A leg too big for LEG_LOSS at PCT_MIN is named in "over_leg_loss". Off by default:
+# tighter stops close single legs on volatile days, which changes what the stack holds, so it is the owner's switch.
+# The owner, 2026-11-20: 3 % was the whole account's day limit for every strategy together, far too much for one position. 0.5 % is a sixth
+# of it; settable from 0.1 % to 1 %, never more.
+LEG_LOSS = 0.005
+LEG_LOSS_MIN, LEG_LOSS_MAX = 0.001, 0.01
 REJECT_RETRY_H = 1.0                             # a stop the exchange rejected is not sent again for an hour, unless the position changed
 def switched_on(cfg) -> bool:
     """The switch is on only as the JSON value true. It is set by hand in a config file, and a hand-typed "false" (a string) or 1
@@ -148,14 +156,48 @@ def pct_of(cfg: Mapping) -> float:
     return p
 
 
-def plan(positions: Mapping[str, float], mids: Mapping[str, float], pct: float) -> List[Stop]:
+def by_weight_on(cfg) -> bool:
+    """Only the JSON value true, as switched_on."""
+    return isinstance(cfg, dict) and cfg.get("exch_stop_by_weight") is True
+
+
+def leg_loss_of(cfg: Mapping) -> float:
+    raw = cfg.get("exch_stop_leg_loss", LEG_LOSS)
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"exch_stop_leg_loss {raw!r} is not a number") from None
+    if isinstance(raw, bool) or not (math.isfinite(v) and LEG_LOSS_MIN <= v <= LEG_LOSS_MAX):
+        raise ValueError(f"exch_stop_leg_loss {raw!r} is outside {LEG_LOSS_MIN:.1%} to {LEG_LOSS_MAX:.0%}")
+    return v
+
+
+def weighted_pcts(positions: Mapping[str, float], mids: Mapping[str, float], equity: float, pct: float,
+                  leg_loss: float = LEG_LOSS) -> Tuple[Dict[str, float], List[str]]:
+    """Each leg's stop distance so a triggered stop costs at most leg_loss of equity, inside [PCT_MIN, pct]; and the legs too big for it."""
+    out, over = {}, []
+    if not (equity and equity > 0):
+        return out, over
+    for coin, q in positions.items():
+        mid = mids.get(coin)
+        if not q or not mid or not math.isfinite(float(mid)) or float(mid) <= 0:
+            continue
+        w = abs(float(q)) * float(mid) / float(equity)
+        d = pct if w <= 0 else min(pct, max(PCT_MIN, leg_loss / w))
+        out[coin] = d
+        if w * d > leg_loss + 1e-12:
+            over.append(f"{coin} {w * d:.1%}")
+    return out, sorted(over)
+
+
+def plan(positions: Mapping[str, float], mids: Mapping[str, float], pct: float, pcts: Optional[Mapping[str, float]] = None) -> List[Stop]:
     """The stop each position would get, before the venue's rounding. Pure: the dry run lists these."""
     out = []
     for coin, q in sorted(positions.items()):
         mid = mids.get(coin)
         if q and mid and math.isfinite(float(mid)) and float(mid) > 0:
             side = SELL if q > 0 else BUY
-            out.append(Stop(coin, side, abs(float(q)), float(mid) * (1 + side * pct)))
+            out.append(Stop(coin, side, abs(float(q)), float(mid) * (1 + side * (pcts or {}).get(coin, pct))))
     return out
 
 
@@ -298,7 +340,7 @@ def _rounded(ex, coin: str, q: float, mid: float, pct: float) -> Optional[Stop]:
 
 
 def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: Mapping, *, guard: Optional[Callable] = None,
-         state: Optional[Path] = None, now: Optional[pd.Timestamp] = None) -> dict:
+         state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, equity: Optional[float] = None) -> dict:
     """Bring the stops resting on the exchange into line with the positions held. Call it after a pass, with the account's real positions.
 
     venue: anything with .ex, a ccxt hyperliquid object (create_order, cancel_orders, fetch_open_orders, the precision helpers).
@@ -325,6 +367,13 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
     try:
         pct = pct_of(cfg) if on else STOP_PCT
         out["pct"] = pct
+        pcts: Dict[str, float] = {}
+        if on and by_weight_on(cfg):
+            if equity and equity > 0:
+                pcts, out["over_leg_loss"] = weighted_pcts(positions, mids, float(equity), pct, leg_loss_of(cfg))
+                out["by_weight"] = {"leg_loss": leg_loss_of(cfg), "pcts": {c: round(v, 4) for c, v in sorted(pcts.items())}}
+            else:                                      # no equity read: the flat distance, said so
+                out["notes"].append("stops by weight are on but no equity was given: the flat distance is used this pass")
     except ValueError as e:                            # a config nobody should trade on: what rests stays, nothing new is placed
         out["error"] = f"{e}: no stop placed or changed"
         return done()
@@ -358,14 +407,15 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
     for coin in sorted(held):
         mid = mids.get(coin)
         try:
-            w = _rounded(ex, coin, float(positions[coin]), float(mid), pct) if mid and math.isfinite(float(mid)) and float(mid) > 0 else None
+            cp = pcts.get(coin, pct)
+            w = _rounded(ex, coin, float(positions[coin]), float(mid), cp) if mid and math.isfinite(float(mid)) and float(mid) > 0 else None
         except Exception as e:                         # a market ccxt does not list, a size it cannot round: this market only
             out["failed"][coin] = _err(e)
             continue
         if w is None:
             out["notes"].append(f"{coin}: no price or a size that rounds to zero; what rests is left as it is")
             continue
-        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), pct) and not is_legacy_stop(r["cloid"])]     # a legacy stop is replaced, then cancelled
+        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), cp) and not is_legacy_stop(r["cloid"])]     # a legacy stop is replaced, then cancelled
         if good:
             out["kept"].append(coin)
             rej.pop(coin, None)

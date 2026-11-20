@@ -33,6 +33,8 @@ from . import data as D
 from . import remote as R
 from . import trading as T
 from . import portfolio as PF
+from . import apex2_data as A2
+from . import guide as GD
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
@@ -61,6 +63,8 @@ def mask_addresses(o):
 
 def for_viewer(path: str, obj):
     """The answer a view-only link gets: the owner's, less what only the owner sees. Never changes obj (it can be a cached value)."""
+    if path == "/api/shocks":                                  # a shock can name the wallet that moved: shortened, as everywhere else
+        return mask_addresses(obj)
     if not isinstance(obj, dict):
         return obj
     out = dict(obj)
@@ -194,6 +198,11 @@ def routes():
         "/api/doc": lambda q: D.doc(q1(q, "name")),
         "/api/controls": lambda q: C.catalog(),
         "/api/audit": lambda q: {"audit": C.audit_tail(int(q1(q, "n", "300") or 300))},
+        "/api/apex2": lambda q: A2.page(),
+        "/api/candles": lambda q: A2.candles(q1(q, "coin"), q1(q, "interval", "1h") or "1h"),   # one public mainnet read, cached 60 s
+        "/api/ideas": lambda q: A2.ideas(),
+        "/api/shocks": lambda q: A2.shocks(),
+        "/api/guide": lambda q: GD.v2_guide(),               # the plain-English help of the new app (guide.V2_GUIDE): fixed text, nothing read from state
     }
 
 
@@ -321,6 +330,16 @@ class Handler(BaseHTTPRequestHandler):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             return self._page(tok, role)
+        if url.path in ("/v2", "/v2/", "/v2/index.html"):      # the new Control Center (static/v2): the same token and header as the page above
+            if not authed:
+                return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
+            return self._page(tok, role, v2=True)
+        if url.path.startswith("/v2/"):                      # its script and style, and nothing else in that folder
+            p = (STATIC / "v2" / url.path[len("/v2/"):]).resolve()
+            if (STATIC / "v2").resolve() not in p.parents or not p.is_file() or p.suffix not in (".js", ".css"):
+                return self._send(404, b"not found", "text/plain")
+            ctype = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}[p.suffix]
+            return self._send(200, p.read_bytes(), ctype, cache="public, max-age=31536000, immutable" if "v" in q else "no-cache")
         if url.path == "/manifest.webmanifest":              # makes the page installable; opened from the home screen it carries its own link
             start = f"/?t={tok}" if authed else "/"
             man = {"name": "APEX Control Center", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
@@ -447,13 +466,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         return self._json(404, {"ok": False, "error": "not found"})
 
-    def _page(self, tok: str, role: str, extra: dict = None):
+    def _page(self, tok: str, role: str, extra: dict = None, v2: bool = False):
         name = R.viewer_name(tok) if role == "viewer" else "owner"
-        html = ((STATIC / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
+        folder, prefix = (STATIC / "v2", "/v2/") if v2 else (STATIC, "/static/")
+        html = ((folder / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
                 .replace("{{ROLE}}", role).replace("{{WHO}}", (name or "team").replace("<", "").replace('"', "")))
         for asset in ("app.js", "app.css"):                       # a new version reaches every browser and phone at once
             try:
-                html = html.replace(f"/static/{asset}\"", f"/static/{asset}?v={int((STATIC / asset).stat().st_mtime)}\"")
+                html = html.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
             except OSError:
                 pass
         return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", extra)

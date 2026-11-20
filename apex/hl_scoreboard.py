@@ -45,6 +45,8 @@ BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("xyz_carry", "xyz_carry", "failed development"),
     ("xyz_crowd", "xyz_crowd", "failed its holdout"),
     ("dex_gap", "dex_gap", "failed"),
+    ("copy_book", "copy_book", "no backtest: vetted wallets and vaults mirrored an hour late, forward only, judged against copy_random (docs/pending/copy_book.md)"),
+    ("copy_random", "copy_random", "copy_book's control: random accounts from the same universe, same size, no stop"),
 )
 
 

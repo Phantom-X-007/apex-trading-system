@@ -762,3 +762,27 @@ Next: watch that the Overview stays clean through the next internet drop, and th
 - Research results recorded in HL_EDGE 102-107 (flow_mm, leg_exits, exit_suite, exit_learn, vwap_ema, factor_zoo: all FAIL in development). xyz_mm still running (12 h limit). oracle_lead needs 10 days of ctx data, dex_twins 2 weeks. venues_bybit/okx/mt5 and cross_venue need rerunning when DNS works and MT5 is open.
 - The owner must restart the Control Center to see the desk's HYPE spot lineage fix.
 - **Runner switch (HL_EDGE 108, owner's go 2026-11-20 04:50 UTC).** state/testnet/runner.txt stack_max -> stack (backup runner.txt.bak_*), handover at 04:52:38, first pass 04:53 sent 80 orders, 0 failed: the account went from 37 legs / $46k net long to 20 legs / $13k net long. state/mainnet/config.json "runner" stack_combo -> stack (backup config.json.bak_20261120; mainnet not armed). ETH (about $3k) and PUMP remainders were still open after that pass; check the 05:20 pass closed them. premium_fade and xyz_carry are standalone shadow books, in no stack runner. Review at 4 and 12 weeks as section 108 fixes.
+
+## 2026-11-20 (Claude, Opus 5.5, with sub-agents): APEX 2.0 phase 1 finished, new systems and the new Control Center at /v2
+
+Installed on the PC (commits e8a2351..afd43bd): 5-section menu (step A); clone_guard; hl_core_exec fails fast for 10 min after the network
+has been down through every retry (the tick held the runners' lock 40 min on 2026-11-20); cap_switch download retries and names failed
+months, and a missing month no longer reads as an interval cut; xyz_mm recorded as failed (HL_EDGE 102); review fixes (unknown mainnet
+runner refused, stack runners never hedge on mainnet, IC Markets rollover follows New York summer time, lock and network retries counted
+apart, dashboard/exec_meter read runner_names, idea_mill key read as utf-8-sig); mainnet liquidation watch (alert only, state/mainnet/
+liq_watch.json); venue_calendar (NYSE 2026-27, FX week, builder stock oracles); apex2_data (/api/apex2); idea-mill brief lists IC Markets,
+Bybit, options as venues being added; one trial-count source.
+
+Built in the cloud and packed for the PC (incoming_v69): exchange stops by weight (exch_stop_by_weight, OFF: owner's switch); readiness
+lines for the clock (blocks arming, not a running loop) and distance to liquidation (information); alloc_shadow (HL_EDGE 112, shadow
+only, fund_tick step); fund/review.py (the 18 Dec and 12-week reviews); venue_recorder (hourly funding and per-symbol interval from
+Binance, Bybit, OKX, Hyperliquid, gzipped under data/venues/funding; Bybit/OKX reachability from the PC unknown); shocks.py (eight
+detectors, state/shocks, fund_tick step); copy_book (HL_EDGE 113, paper, vetted accounts vs random; weekly vet is the research job
+copy_vet) and whale_exit (shadow, cluster 281 as registered, readings under 110); the new Control Center at /v2 beside the classic one
+(7 sections, one Live/Testnet/Paper switch, Ctrl+K, coin pages with candles, Risk with stops/clock/clones/liquidation, Strategies pipeline
+with the Ideas stage, Markets shock feed, Treasury setup checklist; no new control action; DATA_MAP.md lists every panel's source).
+
+Not built (needs data, keys or the owner): memes and options pages (no feed or account), Polymarket/Kalshi, balances on other venues,
+the exchange desk, NautilusTrader trial, real-money venues. stack_max_1k was not retired (its runs are woven through tests and the
+testnet handover; retire it with the owner's word). Trial count 281.
+

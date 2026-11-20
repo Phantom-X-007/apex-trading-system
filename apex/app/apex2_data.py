@@ -1,29 +1,83 @@
-"""The APEX 2.0 systems in one read for the new Control Center (/api/apex2). Read-only: files and tables, no exchange call.
+"""The APEX 2.0 systems in one read for the new Control Center (/api/apex2), and the reads behind the panels that were "not connected
+yet" until 2026-11-20 (/api/candles, /api/ideas, /api/shocks). Read-only: files and tables, and one public exchange read (candles).
 
 venues: every venue profile (apex/venue_profiles.py) with what is unverified, and whether its market is open now (apex/venue_calendar.py).
 liquidation: mainnet's last liquidation watch (state/mainnet/liq_watch.json, written at each account read; absent until mainnet runs).
 clone_groups: books whose daily returns move together (apex/clone_guard.py) over the shadow books' daily files, cached for an hour.
 runners, trials: the one runner list and the firm-wide trial count.
+stops: the exchange-side protective stops (apex/live/exch_stops.py) as each copy last recorded them: the testnet copy's in its runner's
+  testnet folder, mainnet's in state/mainnet. The record of the last sync, never the exchange's own list: the page says when it was made.
+clock: this PC's clock against Hyperliquid's, as hl_status.record_clock last measured it (health.json "clock").
+accounts: the owner's setup checklist of venues and accounts, each one's state worked out from what this checkout can see. Never an address.
+ledger: transfers and profit sweeps recorded in state/treasury/*.jsonl, when any exist. Nothing here moves money.
+
+candles(): Hyperliquid mainnet's public candleSnapshot, through an injectable post, cached 60 s in this process. A failed read says why;
+  no line is ever drawn from anything but the exchange's answer.
+ideas(): the idea mill's queues (state/ideas/*.json, apex/idea_mill.py) and the desk notes beside them. Hypotheses, not trials.
+shocks(): the shock recorder's events (state/shocks/<date>.jsonl, apex/shocks.py) of the last 48 hours, newest first.
 """
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict
+from typing import Callable, Dict, List, Optional
 
 LIQ = Path("state/mainnet/liq_watch.json")
 SHADOW = Path("state/fund/hl_shadow")
+MAINNET = Path("state/mainnet")
+TESTNET = Path("state/testnet")
+EXEC = Path("state/hl_core_exec")
+HEALTH = Path("state/fund/health.json")
+IDEAS = Path("state/ideas")
+SHOCKS = Path("state/shocks")
+TREASURY = Path("state/treasury")
 _cache: Dict[str, tuple] = {}
+
+CANDLE_TTL_S = 60.0
+CANDLE_READS_MIN = 30          # new reads of the exchange a minute, all coins together: a page (or a team link) asking for coin after coin waits
+# How far back each interval reads: about 150 to 400 bars, enough to see the trend around our fills without a heavy answer.
+CANDLE_SPAN = {"15m": timedelta(days=3), "1h": timedelta(days=10), "4h": timedelta(days=45), "1d": timedelta(days=365)}
+_COIN = re.compile(r"^[A-Za-z0-9]{1,20}(?::[A-Za-z0-9]{1,20})?$")       # BTC, kPEPE, xyz:GOLD (a builder market)
+_NAME = re.compile(r"^[a-z0-9_]{1,40}$")
+_ADDR = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+SHOCK_HOURS = 48
+MAX_SHOCKS = 500
 
 
 def _read(p: Path) -> dict:
     try:
-        return json.loads(Path(p).read_text(encoding="utf-8"))
+        d = json.loads(Path(p).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+
+
+def _mask(o):
+    """Every full 0x address as its first six and last four characters (the portfolio page's form), so no ledger row hands one out."""
+    if isinstance(o, str):
+        return _ADDR.sub(lambda m: m.group(0)[:6] + "…" + m.group(0)[-4:], o)
+    if isinstance(o, dict):
+        return {k: _mask(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_mask(v) for v in o]
+    return o
+
+
+def _when(v) -> Optional[datetime]:
+    """A stamp as an aware UTC time: ISO text (no zone means UTC, as the system writes them) or epoch seconds or milliseconds."""
+    try:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return datetime.fromtimestamp(v / 1000 if v > 1e11 else v, tz=timezone.utc)
+        if isinstance(v, str) and v:
+            d = datetime.fromisoformat(v.replace("Z", "+00:00").replace(" ", "T"))
+            return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None
 
 
 def venues(now: datetime = None) -> list:
@@ -57,10 +111,304 @@ def clone_groups(folder: Path = SHADOW, ttl_s: float = 3600.0) -> dict:
     return res
 
 
+# ------------------------------------------------------------------------------------------------ exchange stops and the clock
+def testnet_runner() -> Optional[str]:
+    """The runner the testnet copy follows (state/testnet/runner.txt), or None. A name that is not a plain folder name is ignored."""
+    try:
+        n = (TESTNET / "runner.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return n if _NAME.match(n) else None
+
+
+def _stop_record(folder: Path, on: bool, switch: str, pct: Optional[float]) -> dict:
+    from ..live import exch_stops as xs
+    p = Path(folder) / xs.STATUS
+    st = xs.status(Path(folder))
+    rows = []
+    for coin, r in sorted((st.get("resting") or {}).items()):
+        if not isinstance(r, dict):
+            continue
+        try:
+            side = int(r.get("side") or 0)
+        except (TypeError, ValueError):
+            side = 0
+        rows.append({"coin": str(r.get("coin") or coin), "protects": "long" if side < 0 else "short" if side > 0 else None,
+                     "qty": r.get("qty"), "trigger": r.get("trigger")})
+    failed = st.get("failed") if isinstance(st.get("failed"), dict) else {}
+    return {"source": p.as_posix(), "recorded": p.exists(), "on": on, "switch": switch, "pct": st.get("pct") if st.get("pct") is not None else pct,
+            "ran": st.get("ran"), "resting": rows, "failed": {str(k): str(v)[:200] for k, v in failed.items()},
+            "gone": list(st.get("gone") or []), "error": st.get("error"), "other_orders": st.get("other_orders"), "notes": list(st.get("notes") or [])[:10]}
+
+
+def stops() -> dict:
+    """Each copy's exchange stops as last recorded. On/off is the owner's switch: the file state/testnet/EXCH_STOPS for the testnet copy,
+    exch_stops true in state/mainnet/config.json for mainnet (exch_stops.switched_on, so a hand-typed "true" string is still off)."""
+    from ..live import exch_stops as xs
+    out: dict = {}
+    tn = testnet_runner()
+    sw = TESTNET / "EXCH_STOPS"
+    if tn:
+        out["testnet"] = {"runner": tn, **_stop_record(EXEC / tn / "testnet", sw.exists(), f"{sw.as_posix()} present", xs.STOP_PCT)}
+    else:
+        out["testnet"] = {"runner": None, "error": f"no testnet runner named in {(TESTNET / 'runner.txt').as_posix()}", "resting": [], "on": False}
+    cfg = _read(MAINNET / "config.json")
+    try:
+        pct = xs.pct_of(cfg)
+    except ValueError:
+        pct = None
+    out["mainnet"] = _stop_record(MAINNET, xs.switched_on(cfg), f"exch_stops true in {(MAINNET / 'config.json').as_posix()}", pct)
+    # The per-leg sizing (2026-11-20): shown read-only, as the config holds it. Only the JSON value true is "on" (xs.by_weight_on), and a
+    # leg-loss figure outside its range reads as None: the page says "not readable" instead of a made-up percentage. No writer here.
+    try:
+        leg = xs.leg_loss_of(cfg if isinstance(cfg, dict) else {})
+    except ValueError:
+        leg = None
+    out["mainnet"]["by_weight"] = xs.by_weight_on(cfg)
+    out["mainnet"]["leg_loss"] = leg
+    return out
+
+
+def clock(now: Optional[datetime] = None) -> dict:
+    """The PC clock against Hyperliquid's, with hl_status's own sentence and verdict (its thresholds, so the two pages never disagree)."""
+    import pandas as pd
+    from .. import hl_status as hs
+    c = _read(HEALTH).get("clock")
+    if not isinstance(c, dict) or c.get("skew_s") is None:
+        return {"source": HEALTH.as_posix(), "measured": False}
+    now = now or datetime.now(timezone.utc)
+    lines, bad = hs.clock_lines(HEALTH, pd.Timestamp(now).tz_convert("UTC").tz_localize(None))
+    return {"source": HEALTH.as_posix(), "measured": True, "skew_s": c.get("skew_s"), "prev_skew_s": c.get("prev_skew_s"), "at": c.get("at"),
+            "line": lines[0] if lines else None, "bad": bad, "warn_s": hs.CLOCK_SKEW_S, "hard_s": hs.CLOCK_SKEW_HARD_S, "stale_h": hs.CLOCK_STALE_H}
+
+
+# ------------------------------------------------------------------------------------------------ the owner's setup checklist
+CONNECTED, DEMO, NOT_SET_UP = "connected", "demo", "not set up"
+# What the fund needs, in the order the owner sets it up. "from" says what the state is worked out from; "how" what turns it on.
+CHECKLIST = (
+    {"key": "hl_main", "label": "Hyperliquid main account", "group": "Venues", "from": "config:address",
+     "how": "Enter the account address on Go live (classic view). It is read publicly; no key is needed to watch it."},
+    {"key": "hl_agent", "label": "Hyperliquid API wallet (agent)", "group": "Venues", "from": "config:agent_address",
+     "how": "Approve an API wallet on Hyperliquid with withdrawals impossible, and enter its address on Go live. Its key goes in the launcher, never this app."},
+    {"key": "binance", "label": "Binance", "group": "Venues", "from": "venue:binance",
+     "how": "A demo account first, through the venue layer trial; trading on, withdrawals off, IP allow-list."},
+    {"key": "okx", "label": "OKX", "group": "Venues", "from": "venue:okx", "how": "A demo account first, through the venue layer trial."},
+    {"key": "bybit", "label": "Bybit", "group": "Venues", "from": "venue:bybit", "how": "A demo account first, through the venue layer trial."},
+    {"key": "icmarkets", "label": "IC Markets MT5, read-only", "group": "Venues", "from": "venue:icmarkets",
+     "how": "An MT5 investor (read-only) login for the futures book and FX carry; demo first."},
+    {"key": "deribit", "label": "Deribit", "group": "Venues", "from": "venue:deribit", "how": "Needed for options; a test account first."},
+    {"key": "tokyo", "label": "Tokyo server", "group": "Machines", "from": "file:server_key",
+     "how": "The server runs the loops with this PC as a viewer. Its mainnet service records its key check in state/mainnet/server_key.json."},
+    {"key": "cold", "label": "Cold treasury", "group": "Wallets", "from": "none",
+     "how": "A hardware wallet or Safe that profits are swept to by hand. No address for it exists in this checkout; this app never moves money."},
+)
+_PATH_STATE = {"live": CONNECTED, "read-only": CONNECTED, "readonly": CONNECTED, "testnet": DEMO, "paper": DEMO, "demo": DEMO}
+
+
+def accounts() -> dict:
+    """Each checklist item with its state. For the mainnet addresses only whether each is set: the values never leave this function."""
+    from .. import venue_profiles as vp
+    cfg = _read(MAINNET / "config.json")
+    out = []
+    for it in CHECKLIST:
+        kind, _, arg = it["from"].partition(":")
+        if kind == "config":
+            set_ = bool(str(cfg.get(arg) or "").strip())
+            state, seen = (CONNECTED if set_ else NOT_SET_UP), f"{arg} in {(MAINNET / 'config.json').as_posix()}: {'set' if set_ else 'not set'}"
+        elif kind == "venue":
+            p = vp.PROFILES.get(arg)
+            path = p.order_path if p else None
+            state, seen = _PATH_STATE.get(str(path), NOT_SET_UP), f"venue profile order path: {path or 'no profile'}"
+        elif kind == "file":
+            f = MAINNET / "server_key.json"
+            state, seen = (CONNECTED if f.exists() else NOT_SET_UP), f"{f.as_posix()}: {'present' if f.exists() else 'absent on this machine'}"
+        else:
+            state, seen = NOT_SET_UP, "nothing in this checkout records it"
+        out.append({k: it[k] for k in ("key", "label", "group", "how")} | {"status": state, "seen": seen})
+    n = {s: sum(1 for x in out if x["status"] == s) for s in (CONNECTED, DEMO, NOT_SET_UP)}
+    return {"items": out, "counts": n, "total": len(out)}
+
+
+def ledger(folder: Path = None, limit: int = 200) -> dict:
+    """Transfers and profit sweeps as recorded in state/treasury/*.jsonl, newest first, addresses shortened. Absent: no rows."""
+    folder = Path(folder or TREASURY)
+    files = sorted(folder.glob("*.jsonl")) if folder.is_dir() else []
+    rows, bad = [], 0
+    for f in files:
+        try:
+            text = f.read_text(encoding="utf-8")
+        except OSError:
+            bad += 1
+            continue
+        for ln in text.splitlines():
+            if not ln.strip():
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                bad += 1                                  # a half-written last line: counted, not guessed at
+                continue
+            if isinstance(r, dict):
+                rows.append({**_mask(r), "file": f.name})
+    key = lambda r: (_when(r.get("t") or r.get("at") or r.get("time") or r.get("ts")) or datetime.min.replace(tzinfo=timezone.utc))
+    rows.sort(key=key, reverse=True)
+    return {"source": folder.as_posix(), "files": [f.name for f in files], "rows": rows[:limit], "unreadable": bad}
+
+
+# ------------------------------------------------------------------------------------------------ price history (one public read)
+def _default_post(body: dict):
+    from . import trading as T
+    return T._info(body, testnet=False, timeout=10)                # Hyperliquid mainnet's public info URL, as the desk's benchmark reads it
+
+
+def candles(coin: str, interval: str = "1h", post: Optional[Callable[[dict], object]] = None, now_ms: Optional[int] = None) -> dict:
+    """Hyperliquid mainnet candles for one coin: {"ok", "coin", "interval", "candles": [[t_ms, open, high, low, close, volume]], "at"}.
+    A bad coin or interval is refused before anything is sent; a failed or empty read is {"ok": False, "error"}, cached like a good one
+    so a page left open cannot hammer the exchange."""
+    coin = str(coin or "").strip()
+    if coin.endswith(" spot"):
+        coin = coin[:-5]
+    if not _COIN.match(coin):
+        return {"ok": False, "coin": coin, "interval": interval, "error": "not a coin name this page can ask for"}
+    if interval not in CANDLE_SPAN:
+        return {"ok": False, "coin": coin, "interval": interval, "error": f"interval must be one of {', '.join(CANDLE_SPAN)}"}
+    k = f"candles:{coin}:{interval}"
+    hit = _cache.get(k)
+    if hit and time.time() - hit[0] < CANDLE_TTL_S:
+        return hit[1]
+    reads = [t for t in _cache.get("candle_reads", (0, []))[1] if time.time() - t < 60]
+    if len(reads) >= CANDLE_READS_MIN:
+        return {"ok": False, "coin": coin, "interval": interval, "error": f"{CANDLE_READS_MIN} price reads in the last minute already: try again shortly"}
+    _cache["candle_reads"] = (time.time(), reads + [time.time()])
+    end = int(now_ms if now_ms is not None else time.time() * 1000)
+    start = end - int(CANDLE_SPAN[interval].total_seconds() * 1000)
+    res: dict = {"coin": coin, "interval": interval, "source": "Hyperliquid mainnet public candles (candleSnapshot)",
+                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    try:
+        raw = (post or _default_post)({"type": "candleSnapshot", "req": {"coin": coin, "interval": interval, "startTime": start, "endTime": end}})
+        if not isinstance(raw, list):
+            raise ValueError(f"the exchange answered {type(raw).__name__}, not a list of candles")
+        rows = []
+        for c in raw:
+            try:
+                rows.append([int(c["t"]), float(c["o"]), float(c["h"]), float(c["l"]), float(c["c"]), float(c.get("v") or 0.0)])
+            except (KeyError, TypeError, ValueError):
+                continue                                  # one malformed bar is dropped, never filled in
+        rows.sort(key=lambda r: r[0])
+        if not rows:
+            res.update(ok=False, error=f"Hyperliquid mainnet has no {interval} candles for {coin} (not listed there, or a testnet-only name)")
+        else:
+            res.update(ok=True, candles=rows)
+    except Exception as e:                                # urllib, JSON and the exchange raise many types
+        res.update(ok=False, error=f"{type(e).__name__}: {str(e)[:160]}")
+    for old in [x for x, v in list(_cache.items()) if x.startswith("candles:") and time.time() - v[0] >= CANDLE_TTL_S]:
+        _cache.pop(old, None)
+    _cache[k] = (time.time(), res)
+    return res
+
+
+# ------------------------------------------------------------------------------------------------ the idea mill
+IDEA_FIELDS = ("name", "lens", "mechanism", "signal", "counterparty", "horizon", "universe", "cost_estimate", "falsifier")
+
+
+def _triage(idea: dict) -> dict:
+    """The idea's triage as recorded: an explicit "triage" field when a human or job wrote one, else the hostile reviewer's score
+    (idea_mill.attack, which orders reading and passes or kills nothing), else none yet."""
+    t = idea.get("triage")
+    if isinstance(t, dict):
+        return {"status": str(t.get("status") or t.get("verdict") or "triaged"), "why": t.get("why") or t.get("note")}
+    if isinstance(t, str) and t.strip():
+        return {"status": t.strip(), "why": None}
+    rv = idea.get("review")
+    if isinstance(rv, dict) and rv.get("survival") is not None:
+        return {"status": f"reviewed {rv.get('survival')}/10", "why": rv.get("fatal_flaw"), "restates": rv.get("restates"), "survival": rv.get("survival")}
+    return {"status": "not triaged", "why": None}
+
+
+def ideas(folder: Path = None, limit: int = 300) -> dict:
+    """Every queued idea across the mill's runs, newest run first and each name once (a tandem run re-ranks an earlier queue, so its copy
+    with the review wins), with the runs and the desk notes. Unregistered hypotheses: none is a trial."""
+    folder = Path(folder or IDEAS)
+    if not folder.is_dir():
+        return {"source": folder.as_posix(), "runs": [], "ideas": [], "notes": [], "missing": True}
+    runs, out, seen = [], [], set()
+    for f in sorted(folder.glob("*.json"), reverse=True):
+        d = _read(f)
+        if not d:
+            runs.append({"file": f.name, "error": "unreadable"})
+            continue
+        q = [x for x in d.get("queue") or [] if isinstance(x, dict)]
+        runs.append({"file": f.name, "created": d.get("created"), "status": d.get("status"), "kind": "tandem" if f.stem.endswith("_tandem") else "mill",
+                     "queued": len(q), "rejected": len(d.get("rejected") or []), "errors": sorted((d.get("errors") or {}).keys())})
+        for x in q:
+            name = str(x.get("name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            out.append({**{k: x.get(k) for k in IDEA_FIELDS}, "premise": x.get("mechanism"), "triage": _triage(x), "file": f.name, "created": d.get("created")})
+    notes = []
+    for f in sorted(folder.glob("notes_*.md"), reverse=True)[:20]:
+        try:
+            notes.append({"file": f.name, "mtime": datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                          "text": f.read_text(encoding="utf-8")[:6000]})
+        except OSError:
+            continue
+    return {"source": folder.as_posix(), "runs": runs, "ideas": out[:limit], "total": len(out), "notes": notes}
+
+
+# ------------------------------------------------------------------------------------------------ the shock recorder
+def shocks(folder: Path = None, now: Optional[datetime] = None, hours: int = SHOCK_HOURS) -> list:
+    """The shock recorder's events of the last `hours`, newest first: {type, coin, size, source, detected_at, links} as apex/shocks.py
+    writes them, plus the file each came from. No folder: []. An event with no readable detected_at cannot be placed in time and is left out."""
+    folder = Path(folder or SHOCKS)
+    if not folder.is_dir():
+        return []
+    now = now or datetime.now(timezone.utc)
+    cut = now - timedelta(hours=hours)
+    first = (cut - timedelta(days=1)).date().isoformat()     # a file is named by its date; one day either side covers any writer's zone
+    out = []
+    for f in sorted(folder.glob("*.jsonl")):
+        if f.stem < first:
+            continue
+        try:
+            text = f.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for ln in text.splitlines():
+            try:
+                e = json.loads(ln) if ln.strip() else None
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            t = _when(e.get("detected_at"))
+            if t is None or t < cut or t > now + timedelta(minutes=10):
+                continue
+            out.append({"type": e.get("type"), "coin": e.get("coin"), "size": e.get("size"), "source": e.get("source"),
+                        "detected_at": e.get("detected_at"), "links": e.get("links"), "file": f.name, "_t": t.timestamp()})
+    out.sort(key=lambda e: e["_t"], reverse=True)
+    for e in out:
+        e.pop("_t", None)
+    return out[:MAX_SHOCKS]
+
+
+def shock_recorder(folder: Path = None) -> dict:
+    """Whether the recorder has written anything at all: the page's "not connected yet" until it has."""
+    folder = Path(folder or SHOCKS)
+    files = sorted(folder.glob("*.jsonl")) if folder.is_dir() else []
+    return {"source": folder.as_posix(), "files": len(files), "newest": files[-1].name if files else None}
+
+
 def page() -> dict:
     from .. import runner_names as rn
     from ..trials import REGISTRY_TRIALS
     liq = _read(LIQ)
-    return {"at": datetime.now(timezone.utc).isoformat(), "venues": venues(),
-            "liquidation": liq or None, "clone_groups": clone_groups(),
-            "runners": {"stack": list(rn.STACK_RUNNERS), "paper": list(rn.PAPER_RUNNERS)}, "trials": REGISTRY_TRIALS}
+    out = {"at": datetime.now(timezone.utc).isoformat(), "venues": venues(),
+           "liquidation": liq or None, "clone_groups": clone_groups(),
+           "runners": {"stack": list(rn.STACK_RUNNERS), "paper": list(rn.PAPER_RUNNERS)}, "trials": REGISTRY_TRIALS}
+    for k, fn in (("stops", stops), ("clock", clock), ("accounts", accounts), ("ledger", ledger), ("shock_recorder", shock_recorder)):
+        try:                                              # one unreadable part costs that panel, not the page
+            out[k] = fn()
+        except Exception as e:
+            out[k] = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+    return out

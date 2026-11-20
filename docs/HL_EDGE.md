@@ -3627,3 +3627,62 @@ From the owner's request to combine systems: since 2025-05-02 Binance moves a US
 - **Bar:** mean 3-day net above zero with t of 2 or more, and above the control's mean, in each period. A pass changes nothing traded by itself: a sleeve, or a signal for the propagation engine (Hyperliquid's same coin), is a further registration and the owner's decision.
 
 Data: monthly fundingRate files from data.binance.vision for every symbol in data/universe, 2023-01 on (public, no key). Trial count goes to 279.
+
+## 112. `alloc_shadow`: the allocator in shadow, clone guard and account net cap against fixed shares (cluster 283, registered 2026-11-20 before any score was read)
+
+For the main agent to merge into docs/HL_EDGE.md and raise the trial count. Code: `apex/fund/alloc_shadow.py`, tests `tests/test_alloc_shadow.py`.
+
+**What it tests.** Whether two account-level limits, applied across the live added sleeves (trend, ml, macro, bayes_band), lower drawdown without costing return, against the fixed shares stack_max uses now (1.0 each, bayes_band at STACK_BAND_WEIGHT 0.12).
+
+**The rule.** Each tick, from the books' approved shares:
+1. `clone_guard.guard`: books whose daily returns correlate 0.90 or more over 60 days (complete link, 10 shared days at least) count once: the group's gross share is cut to its largest member's.
+2. Account net cap: sum each coin's signed weight across all books. If net crypto passes NET_CRYPTO_CAP or net xyz passes NET_XYZ_CAP (stack_exec, 0.10 each), the books pushing the net that way are scaled by one common factor until it sits at the cap. Books pulling the other way are left alone. It only ever lowers a share.
+
+It writes `state/fund/alloc_shadow.json` and keeps each day's first tick in `state/fund/alloc_shadow_log.json`. Nothing trades differently: no live path reads either file.
+
+**The control.** The fixed shares, scored on the same days from the same daily files: `python -m apex.fund.alloc_shadow score` (return, max drawdown, Sharpe on 365 days, worst day, for both series). A day's weights are the first tick logged that day, applied to that day's return.
+
+**The bar.** After 8 weeks of logged days: PASS if the shadow's max drawdown is lower than fixed's, and its total return is no more than 10 % below fixed's (shadow >= fixed - 0.10 x |fixed|, a relative tolerance). Otherwise FAIL. Before 8 weeks the score reports NOT YET.
+
+**The holdout.** The forward days only. No backtest of this allocator was read before registering; `replay()` exists for tests and holds today's legs fixed, so it is not evidence.
+
+**One cluster.** One trial: shadow against fixed, 8 weeks. The guard and the cap are not scored apart; if the bar is missed no part is kept on a post-hoc look at which half helped.
+
+Not decided here: promoting it. A pass would be a proposal for the owner to confirm, as with any other book. Trial count goes to 280.
+
+## 113. `copy_book`: vetted wallets and vaults mirrored an hour late, against random wallets (cluster 284, registered 2026-11-20 before any vet or return was computed)
+
+The owner asked for a copy layer for APEX 2.0. What was already tested here and is not rebuilt: wallets ranked by past PnL skill (cluster 39, missed t; its beat over random wallets was noise), the top vaults by past return over volatility (cluster 40, dropped), mirroring one wallet's fills (section 43: a sample of one), and the ranked cohort's mean tilt as a daily rank book (`whale_follow`, `whale_edge`, section 46, running). Nothing here ranks accounts by return.
+
+**What it tests.** Whether following every account that passes risk rules which do not look at return, as a position mirror at each account's own leverage, an hour late, with a stop on each account, beats following the same number of accounts picked at random from the same universe, after costs.
+
+**The rule** (`apex/copy_book.py`, every number a named constant there):
+- Universe at a vet: every account read in the wallet book's newest snapshot (ranked and big) and the vault book's (user vaults; HLP left out) with account value of $10,000 or more.
+- Vet every 7 days, on what is known then: PnL history (portfolio, allTime) at least 60 days old with 10 points; worst drawdown of PnL over account value in the last 365 days at most 30 %; turnover seen between consecutive recorded hours at most 1.0 times account value a day over the last 168 hours, with 72 pairs; the median hour's largest coin at most 50 % of gross notional, and not flat in every hour; `apex/provider_audit.py` on its fills since 60 days before the vet not DANGEROUS, and fills that reach back. Every account that passes is followed at equal weight.
+- Each hour t, each followed account's sub-book trades to that account's position value over account value per coin from the snapshot of hour t-1 (each coin clipped at 3, gross scaled to 3), at the snapshot marks of hour t. 6.5 bp on every dollar traded (taker 4.5 plus 2 of slippage); changes under 0.1 % of the sub-book not traded. Funding not charged (both books alike).
+- Auto-stop: an account is dropped for good when its sub-book's return since it was followed trails its record's pace (geometric daily PnL return over the 60 days before the vet, compounded over the days followed) by more than 10 points; its equity is shared among the rest.
+- At each vet the equity is shared equally across the new set; leaving, joining and resizing pay the cost.
+
+**The control.** `copy_random`: 20 books of the same number of accounts drawn at random (seeded) from the same universe at each vet, run the same way without the stop; its daily record is their mean.
+
+**The bar.** After 8 weeks forward, the daily difference `copy_book` less `copy_random`, both after costs, has a mean above zero with t of 2 or more: CANDIDATE. Otherwise FAILED. CANDIDATE changes nothing by itself: any traded copy is a new registration and the owner's decision.
+
+**The holdout.** None: forward only. Scored from the first whole UTC day after the first vet and never before 2026-11-21. No backtest exists or is possible (positions are recorded from 2026-11-11 only).
+
+**Record.** `state/fund/hl_shadow/copy_book_daily.parquet` and `copy_random_daily.parquet` (one `net` per finished UTC day, never rewritten), verdict in `copy_book_summary.json` there, vets in `state/copy_book/vets/`. Paper only: no order path.
+
+One cluster. Trial count goes to 281.
+
+### Amendment to section 110 (2026-11-20, before any event was found; no rule change, no new trial)
+
+Cluster 281 was already registered in docs/HL_EDGE.md section 110, so `apex/whale_exit.py` follows it as written: 5 ranked holders at h-1, a cut of half or more in one hour (shorts mirrored), one event per coin per 24 hours, the cluster at correlation 0.8 over 30 days of hourly returns closed by h, measure (a) against random start hours in the same week, measure (b) halving stack_core's cluster legs on the cohort's side for 24 hours at 4.5 bp a side, verdict at 12 weeks from 2026-11-20. The request that produced this module also named 60 days, 0.7, "a skilled wallet by the copy book's vetting" and horizons of 1 and 4 hours; none of those is used, as the registration differs and was to be followed exactly.
+
+Readings the section left open, fixed now, to be appended to section 110:
+- Hours are 1-hour bars by opening time. The snapshot of hour h is known at the close of bar h; the cut is made then and held over bars h+1 to h+24; returns are close of bar h+24 over close of bar h.
+- ranked_pos at h-1 and h is taken over the ranked wallets read in both hours (account value $1,000 or more, clipped at 3, as wallet_book), so a wallet unread in one hour, or the weekly change of cohort, is not read as a cut. The 5 holders are counted at h-1 on the same wallets. A missing hour on either side is no pair.
+- Cluster candidates: coins with 5 ranked holders at h-1, plus stack_core's legs at the event. A pair needs 600 shared hourly returns of the 720.
+- Sign: the adjusted return is what cutting the cohort's side earned (minus the return after a long was cut, the return after a short was covered). (a) beats its control when the mean over events of (event less control) is above zero, each event the mean over its cluster's coins. The control is 20 start hours drawn (seeded) from the UTC Monday-to-Monday week of h; an event is scored once that week's last window has closed.
+- (b): stack_core's legs (perp notional over its paper equity, as profit_lock reads its book) are recorded by this module once per stack_core pass from 2026-11-20 (they cannot be recovered for earlier hours). The legs cut are those held at h+1 on the cohort's side; each hour they are halved at the size stack_core then holds; cut and restore pay 4.5 bp. The leg over bar b is the last record at or before b's opening, at most 3 hours old; an event without such records through the window is not in (b). t is over the events where the overlay cut something; events with nothing to cut are kept with (b) 0.
+- 1 and 4 hour horizons are not recorded.
+
+Shadow only: it writes `state/whale_exit/` (events, legs, scores, summary) and nothing any book reads. No trial count change: cluster 281 is already counted.

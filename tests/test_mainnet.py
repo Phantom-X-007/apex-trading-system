@@ -847,7 +847,7 @@ def test_every_readiness_item_says_who_acts_and_what_to_do():
     arm = items["armed"]
     assert arm["who"] == "owner" and M.arm_phrase() in arm["todo"] and "never arms itself" in arm["todo"]
     assert not M.ARMED.exists()                                          # wording only: nothing armed by building it
-    assert {k for k, v in M.READY_WHO.items() if v["who"] == "system"} == {"account", "testnet", "exch_stops", "open_orders"}
+    assert {k for k, v in M.READY_WHO.items() if v["who"] == "system"} == {"account", "testnet", "exch_stops", "open_orders", "liquidation"}
     M.set_config({"cap_usd": 2500})
     assert "$2,500" in M.ready_who("funds")["todo"] and "ARM MAINNET $2,500" in M.ready_who("armed")["todo"]
     assert M.ready_who("no_such_check") == {}
@@ -951,3 +951,17 @@ def test_liquidation_distance_is_read_from_the_exchange_and_a_near_leg_is_named(
     (tmp_path / "liq_watch.json").write_text(_j.dumps({"at": "2026-11-20T10:00:00+00:00", "near": ["ETH 15%"]}))
     _, bad = H.mainnet_lines(_pd.Timestamp("2026-11-20 10:30"), folder=tmp_path)
     assert any("near liquidation" in b and "ETH 15%" in b for b in bad)
+
+
+def test_readiness_shows_the_clock_and_the_distance_to_liquidation_and_neither_holds_a_running_loop(tmp_path, monkeypatch):
+    import json as _j
+    h = tmp_path / "health.json"
+    h.write_text(_j.dumps({"clock": {"skew_s": 45.0, "prev_skew_s": 40.0, "at": str(NOW)}}))
+    monkeypatch.setattr(M, "CLOCK_HEALTH", h)
+    ready_cfg()
+    items = {i["key"]: i for i in M.readiness(NOW, fake_post(), save=False)["items"]}
+    assert items["clock"]["ok"] is False and items["clock"]["soft"]
+    assert items["liquidation"]["ok"] is True
+    import inspect
+    src = inspect.getsource(M)
+    assert '"open_orders", "clock")]' in src                              # the armed loop's blocking list leaves the clock out

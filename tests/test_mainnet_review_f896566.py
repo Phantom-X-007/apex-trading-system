@@ -125,7 +125,7 @@ def test_7_an_unread_open_orders_list_has_its_own_line_and_does_not_hold_the_loo
     it = rows.get("open_orders")
     assert it and not it["ok"] and it["soft"] and it["label"] == "Open orders could not be read: check again" and "foreign_stops" not in rows
     assert "check again" in M.ready_who("open_orders")["todo"].lower()
-    assert '"foreign_stops", "open_orders")]' in inspect.getsource(M.one_pass)        # blocks arming, never the armed loop
+    assert '"foreign_stops", "open_orders", "clock")]' in inspect.getsource(M.one_pass)        # blocks arming, never the armed loop
 
 
 def test_6_8_9_the_owners_wording():
