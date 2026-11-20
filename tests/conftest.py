@@ -199,3 +199,16 @@ def no_owner_alerts(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(hl_status, "ALERT_LOG", tmp_path_factory.mktemp("alerts") / "hl_alerts.log")
     from apex import alert_config                                    # and never the owner's alert settings (his ntfy topic): a test saving
     monkeypatch.setattr(alert_config, "FILE", tmp_path_factory.mktemp("alertcfg") / "alerts.json")   # them wrote state/app/alerts.json
+
+
+@pytest.fixture(autouse=True)
+def _hl_core_net_window_reset():
+    """hl_core_exec remembers a dead network for NET_DOWN_S within one process; tests must not inherit it from each other."""
+    try:
+        from apex.live import hl_core_exec as _hx
+    except Exception:
+        yield
+        return
+    _hx._net_down_until = 0.0
+    yield
+    _hx._net_down_until = 0.0

@@ -600,3 +600,32 @@ def test_paper_venue_reads_prices_again_before_a_limit_trips(tmp_path):
     st = {"peak": 1_000.0, "day": "2026-11-05", "day_start": 1_000.0}
     assert hx.confirmed_halt(v, NoSpot(), bad, st, "2026-11-05", pause=lambda s: None) is None
     assert not st.get("tripped")
+
+
+def test_after_the_network_has_been_down_through_every_retry_later_reads_fail_at_once_until_it_has_had_time_to_come_back(monkeypatch):
+    """2026-11-20: with the PC offline each runner spent about two minutes in retries and the hourly tick held the shared lock for 40 minutes."""
+    import requests
+    monkeypatch.setattr(hx, "_net_down_until", 0.0)
+    now = [1000.0]
+    calls, waits = [], []
+
+    def down(url, json, timeout):
+        calls.append(1)
+        raise requests.ConnectionError("no route")
+    with pytest.raises(requests.ConnectionError):
+        hx.mainnet_mids(down, pause=waits.append, clock=lambda: now[0])
+    assert len(calls) == len(hx.MIDS_WAITS_S) + 1
+    calls.clear()
+    with pytest.raises(requests.ConnectionError):                      # the next runner's read: no waits, no request
+        hx.mainnet_mids(down, pause=waits.append, clock=lambda: now[0] + 60)
+    assert calls == []
+    now[0] += hx.NET_DOWN_S + 1                                         # later: tried again normally, and a good read works
+    assert hx.mainnet_mids(lambda url, json, timeout: _Resp(200, {"HYPE": "10"}), pause=waits.append, clock=lambda: now[0]) == {"HYPE": 10.0}
+
+
+def test_a_server_error_does_not_start_the_fast_fail_window(monkeypatch):
+    import requests
+    monkeypatch.setattr(hx, "_net_down_until", 0.0)
+    with pytest.raises(requests.HTTPError):
+        hx.mainnet_mids(lambda url, json, timeout: _Resp(502), pause=lambda s: None, clock=lambda: 0.0)
+    assert hx._net_down_until == 0.0

@@ -66,11 +66,26 @@ def download(symbols: List[str], get=None, out: Path = OUT, workers: int = 8) ->
     get = get or (lambda u: requests.get(u, timeout=60))
     out.mkdir(parents=True, exist_ok=True)
 
+    errors: Dict[str, str] = {}
+
+    def fetch(u: str):
+        """Three tries with a pause; a connection reset from the archive (2026-11-20, 08:05) must not end the whole download."""
+        import time
+        last = None
+        for k in range(3):
+            try:
+                return get(u)
+            except Exception as e:                                  # requests raises several types; the month is skipped, named
+                last = e
+                time.sleep(2 * (k + 1))
+        errors[u] = f"{type(last).__name__}: {str(last)[:120]}"
+        return None
+
     def one(s: str) -> int:
         parts = []
         for m in _months():
-            r = get(URL.format(s=s, m=m))
-            if getattr(r, "status_code", 404) != 200:
+            r = fetch(URL.format(s=s, m=m))
+            if r is None or getattr(r, "status_code", 404) != 200:
                 continue
             with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 parts.append(parse_csv(z.read(z.namelist()[0])))
@@ -80,7 +95,8 @@ def download(symbols: List[str], get=None, out: Path = OUT, workers: int = 8) ->
 
     with ThreadPoolExecutor(workers) as ex:
         rows = dict(zip(symbols, ex.map(one, symbols)))
-    return {"symbols": len(symbols), "with_data": sum(1 for v in rows.values() if v), "rows": sum(rows.values())}
+    return {"symbols": len(symbols), "with_data": sum(1 for v in rows.values() if v), "rows": sum(rows.values()),
+            **({"failed_months": len(errors), "first_failures": dict(list(errors.items())[:5])} if errors else {})}
 
 
 def events(f: pd.DataFrame) -> pd.DataFrame:

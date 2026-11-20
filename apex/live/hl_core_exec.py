@@ -129,9 +129,20 @@ class TestnetSpot:
         return True, ""
 
 
-def mainnet_mids(post: Callable = requests.post, pause: Callable = time.sleep) -> Dict[str, float]:
+# 2026-11-20 03:07-03:48: with the PC offline every runner's step spent about two minutes in these retries, one after another, and the
+# hourly tick held the runners' shared lock for 40 minutes, so the testnet pass that wanted it skipped its hour. Once a read has failed
+# through all its retries on a dropped connection, later reads in the same process fail at once for NET_DOWN_S, so the tick ends quickly.
+NET_DOWN_S = 600.0
+_net_down_until = 0.0
+
+
+def mainnet_mids(post: Callable = requests.post, pause: Callable = time.sleep, clock: Callable = time.monotonic) -> Dict[str, float]:
     """Read again through about a minute of 5xx, 429 or a dropped connection. The limits are looked at once an hour, so one failed read
-    skips them for an hour: on 2026-11-07 a 502 that lasted under a minute failed all four books' limit steps. A client error is not retried."""
+    skips them for an hour: on 2026-11-07 a 502 that lasted under a minute failed all four books' limit steps. A client error is not retried.
+    After a read that failed on the connection through every retry, reads fail at once for NET_DOWN_S (see above)."""
+    global _net_down_until
+    if clock() < _net_down_until:
+        raise requests.ConnectionError("Hyperliquid unreachable a moment ago; not retried until the network is back (hl_core_exec.NET_DOWN_S)")
     for wait in MIDS_WAITS_S + (None,):
         try:
             r = post(HL_MAINNET_INFO, json={"type": "allMids"}, timeout=15)
@@ -143,6 +154,7 @@ def mainnet_mids(post: Callable = requests.post, pause: Callable = time.sleep) -
                 raise
         except (requests.ConnectionError, requests.Timeout):
             if wait is None:
+                _net_down_until = clock() + NET_DOWN_S
                 raise
         pause(wait)
 

@@ -3334,6 +3334,14 @@ third) on every growth-mode xyz market the tape holds on 10 days or more, at 0.3
 stress of growth mode ending. Combination taken from section 101: when the full-rate recording has Binance's TradFi quotes, the same
 quotes pulled on Binance's move is `leadlag_mm`'s reading on these markets, read under that cluster. One cluster.
 
+**Result (2026-11-20 00:40, reports/research/xyz_mm_20261120T004053Z.log): fails; no paper book, nothing runs; holdout not opened.**
+74 growth-mode markets, 12 days (8 development), 584 market-days. At growth-mode fees every variant loses on the development days:
+gated -1.73 bp per dollar quoted (t -31.9, 402k fills), plain -1.79, random -1.80, skew -1.78. The gate beats random (paired t 7.3) but
+only by losing less; the 30-second markout is about -1.9 bp for all four, so fills are picked off by about twice the 0.3 bp the fee saves.
+At standard fees the loss is about -4.5 bp per dollar. Every one of the 74 markets loses. The model's mean IC is 0.023. Reading: the cheap fee
+was not the missing piece; quotes on these books are adversely selected. Section 103 (`oracle_lead`) is the test of whether the oracle can
+be the faster signal that pulls them, and runs once it has 10 recorded days.
+
 ## 103. Does a builder market lag its own oracle? `oracle_lead` (cluster 275, registered 2026-11-19 before its data exists)
 
 The faster market that cluster 273 needs from Binance, found on Hyperliquid itself. A builder market's deployer publishes an oracle that

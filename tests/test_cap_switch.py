@@ -61,3 +61,26 @@ def test_download_skips_missing_months_and_writes_one_file(tmp_path, monkeypatch
     get = lambda u: R(200, buf.getvalue()) if "2025-02" in u else R(404)      # noqa: E731
     out = cs.download(["XUSDT"], get=get, out=tmp_path, workers=1)
     assert out == {"symbols": 1, "with_data": 1, "rows": 1} and (tmp_path / "XUSDT.parquet").exists()
+
+
+def test_a_connection_reset_is_retried_and_a_month_that_keeps_failing_is_skipped_and_named(tmp_path, monkeypatch):
+    import time as _t
+    monkeypatch.setattr(_t, "sleep", lambda s: None)
+    monkeypatch.setattr(cs, "_months", lambda *a, **k: ["2025-01", "2025-02"])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("X-fundingRate-2025-02.csv", "1738368000000,8,0.0001\n")
+
+    class R:
+        status_code, content = 200, buf.getvalue()
+    calls = {"n": 0}
+
+    def get(u):
+        calls["n"] += 1
+        if "2025-01" in u:
+            raise ConnectionResetError("forcibly closed")
+        if calls["n"] == 4:                                  # the first try of 2025-02 fails once, then succeeds
+            raise ConnectionResetError("once")
+        return R()
+    out = cs.download(["XUSDT"], get=get, out=tmp_path, workers=1)
+    assert out["rows"] == 1 and out["failed_months"] == 1 and "2025-01" in list(out["first_failures"])[0]
