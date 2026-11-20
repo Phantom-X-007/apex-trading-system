@@ -4135,3 +4135,13 @@ the corrected loader from their first run. No trial count change.
    overnight), `hl_cross` (`xc_book`, `tf_book`, `tff_book`), `hl_wallets.daily_book`, `hl_term.spread_return`. Funding is charged to
    longs when positive everywhere; costs are in bp times 1e-4 once per unit traded; Sharpe uses 365 on daily crypto and 252 on ETF sessions.
 
+### Amendment to sections 85 and 109 (owner's decisions, 2026-11-20): the mainnet pilot's per-coin cap and its exchange stops
+
+The owner: "one position shouldn't stop at -3 % of the whole account" and, choosing the per-coin cap, "yes it's good". `apex/live/mainnet.py`
+MAX_COIN is 0.05 of the book (was 0.25): at the nearest exchange stop allowed (10 %, exch_stops.PCT_MIN) a coin at the cap loses at most
+0.5 % of the account. state/mainnet/config.json carries exch_stop_by_weight true and exch_stop_leg_loss 0.005: each leg's stop is placed
+so a triggered stop loses at most 0.5 % of the book, never wider than exch_stop_pct (20 %) and never nearer than 10 %; a leg too big for that
+is named (over_leg_loss). On the stack_core weights of 2026-11-20 scaled to the pilot's 2x gross, the 5 % cap clips 22 of 40 legs and leaves
+about 1.5x gross. The owner asked whether a larger cap would do as well with acceptable loss: section 119 (`cap_study`) measures 25, 10, 7.5, 5,
+4 and 3 % on history; any change from 5 % is the owner's, on its result. Mainnet is not armed. No trial count change.
+

@@ -492,6 +492,12 @@ if __name__ == "__main__":
             return run_child("copy_book", "import json; from apex import copy_book as cb; print(json.dumps(cb.run(), default=str))", 5 * 60)
         isolated("copy_book", copy_book)
 
+        def ledger_band_targets():                                     # ESTATE task 34: bayes_band's legs at unit weight, for the ledger's band book
+            from apex.fund import ledger
+            b = ledger.write_band_targets()
+            return {"legs": len(b["legs"]), "as_of": b["as_of"]}
+        isolated("ledger_band_targets", ledger_band_targets)
+
         def ledger():
             """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.
             Its own process with a time limit, since it calls outside time-stamp services and a hang must not stop later hours. The limit is

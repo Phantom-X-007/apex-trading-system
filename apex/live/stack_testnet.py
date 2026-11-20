@@ -49,6 +49,7 @@ from ..desk.execution import (tiered_cost_bp, BATCH_MAX, BOOK_SKIP, HL_TESTNET_A
                               HyperliquidTestnetVenue, Order, Venue, batch_on, price_band_breach, send_batch, sent_price)
 from . import exch_stops as xs
 from . import hl_core_exec as hx
+from . import inflight
 from . import testnet_check as tc
 
 ENV = "APEX_STACK_TESTNET"
@@ -837,6 +838,26 @@ class StackTestnetVenue(Venue):
         o["cloids"] = (o.get("cloids") or [])[-MAX_CLOIDS:] + [cloid.lower()]
         hx._save(p, o)
 
+    def intent(self, orders: Sequence[Tuple[str, str, int, float]]) -> None:
+        """The in-flight records (inflight.py: cloid, coin, side, size in the account's units, this pass) of orders about to go, after
+        own() and just before the send, in one fsync'd write. A record that cannot be written is noted in the pass and the order still
+        goes: owned.json, written just before, is what the start check needs, and the next reconcile reads the fills by time."""
+        try:
+            at = self.__dict__.get("pass_now")
+            inflight.record_open(Path(self.state) / inflight.INFLIGHT, [{"cloid": c, "coin": coin, "side": side, "qty": q} for c, coin, side, q in orders],
+                                 pass_id=None if at is None else pd.Timestamp(at).isoformat())
+        except Exception as e:                                     # OSError, and anything odd in a path: a record only
+            self.__dict__["inflight_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+
+    def settle(self, cloid: str, outcome: Optional[str], detail: str = "") -> None:
+        """Closes an in-flight record on an outcome the answer established; None leaves it open for the next start's reconcile."""
+        inflight.record_close(Path(self.state) / inflight.INFLIGHT, cloid, outcome, detail=detail)
+
+    def settle_error(self, cloid: str, e: BaseException) -> None:
+        """After an order that went and raised: closed as rejected only when the exchange said no; a timeout stays open."""
+        if inflight.refused(e):
+            self.settle(cloid, inflight.REJECT, f"{type(e).__name__}: {str(e)[:120]}")
+
     def user_fills(self, since_ms: int) -> list:
         return _info(self._post, {"type": "userFillsByTime", "user": self.address, "startTime": int(since_ms)}) or []
 
@@ -1098,8 +1119,14 @@ class StackTestnetVenue(Venue):
                 cid = RESTING_PREFIX + secrets.token_hex(12)
                 self.own(cid)
                 self.guard()
-                self.ex.create_order(sym, "limit", "buy" if side > 0 else "sell", qty, px,
-                                     {"reduceOnly": True, "postOnly": True, "clientOrderId": cid})
+                self.intent([(cid, c, side, qty)])
+                try:
+                    ans = self.ex.create_order(sym, "limit", "buy" if side > 0 else "sell", qty, px,
+                                               {"reduceOnly": True, "postOnly": True, "clientOrderId": cid})
+                except Exception as e:
+                    self.settle_error(cid, e)
+                    raise
+                self.settle(cid, inflight.outcome_of(ans))
                 rec[cid] = {"coin": c, "side": side, "qty": qty, "px": px, "mark": mark, "best_bid": bb, "best_ask": ba}
                 out[c] = {"ok": True, "px": px, "qty": qty, "from_mark_bp": round((px / mark - 1) * 1e4, 1) if mark else None}
             except Exception as e:                                 # this coin waits for the next pass's hourly close
@@ -1145,7 +1172,7 @@ class StackTestnetVenue(Venue):
             return Fill(o.coin, False, 0.0, None, self._skip(o, abs(o.qty) * o.mid, f"under the ${MIN_ORDER_USD:.0f} minimum"))     # not sent, not a failure
         self.guard()                                               # outside the try: a failed check stops the cycle, and nothing is sent
         sym, t0 = market_symbol(self.ex, o.coin), int(time.time() * 1000) - 5_000
-        oid, fee = None, None
+        oid, fee, went = None, None, False
         try:
             amount = float(self.ex.amount_to_precision(sym, o.qty))
             if o.reduce_only:
@@ -1170,8 +1197,11 @@ class StackTestnetVenue(Venue):
                 price = float(self.ex.price_to_precision(sym, o.mid))
                 self.own(o.cloid)
                 self.guard()
+                self.intent([(o.cloid, o.coin, o.side, amount)])
+                went = True
                 r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
                                          {"reduceOnly": o.reduce_only, "clientOrderId": o.cloid, "slippage": slip})
+                self.settle(o.cloid, inflight.outcome_of(r))
                 filled, avg = r.get("filled"), r.get("average")
                 try:
                     confirmed = all(math.isfinite(float(x)) and float(x) > 0 for x in (filled, avg))
@@ -1188,6 +1218,8 @@ class StackTestnetVenue(Venue):
                 if fee is None and oid:
                     fee = self._fee(oid, t0)
         except Exception as e:                                     # ccxt raises many types; none may stop the other orders
+            if went:
+                self.settle_error(o.cloid, e)
             f = Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
             if (NO_BOOK_ERROR in str(e).lower() or ORACLE_ERROR in str(e).lower()) and not o.reduce_only:
                 self._mark_no_book(o.coin)
@@ -1381,23 +1413,28 @@ class StackTestnetVenue(Venue):
         one whose outcome is not established is a failed order under its owned client id, and is never sent again here."""
         started, t0 = time.monotonic(), int(time.time() * 1000) - 5_000
         self.own_many([l.order.cloid for _, l in legs])            # before the action goes, as own is before each order
+        self.intent([(l.order.cloid, l.order.coin, l.order.side, l.amount) for _, l in legs])
         results = send_batch(self.ex, [l for _, l in legs], self.guard, lambda body: _info(self._post, body), self.address)
         fees = self._fees([r.oid for r in results if r.state == LEG_FILLED and r.fee is None and r.oid], t0)
         geared = self.gear != 1.0
         for (i, leg), r in zip(legs, results):
             o = leg.order
             if r.state == LEG_UNSENT:
+                self.settle(o.cloid, inflight.UNSENT, r.error)      # provably never reached the book; submit records its own send
                 out[i] = self._geared_submit(orders[i])
                 continue
             fee = None
             if r.state == LEG_FILLED:
                 confirmed = all(x is not None and math.isfinite(x) and x > 0 for x in (r.filled, r.avg))
+                if confirmed:
+                    self.settle(o.cloid, inflight.FILL, r.via)
                 if confirmed and not o.reduce_only and r.filled < PARTIAL_SHARE * leg.amount:      # the book held only part of it
                     self.__dict__.setdefault("partial", set()).add(o.coin)
                 f = (Fill(o.coin, True, float(r.filled), float(r.avg)) if confirmed else
                      Fill(o.coin, False, error="unconfirmed fill: reconcile owned order before retry"))
                 fee = r.fee if r.fee is not None else fees.get(str(r.oid))
             elif r.state == LEG_REFUSED:
+                self.settle(o.cloid, inflight.REJECT, r.error)
                 f = self._refused(o, leg.sym, f"venue refused: {r.error[:200]}", f"{r.error} {STATUS_ERRORS.get(r.status, '')}")
             else:
                 f = Fill(o.coin, False, error=f"unconfirmed fill: reconcile owned order before retry ({r.error[:160]})")
@@ -1422,7 +1459,7 @@ class RecordedSpot(hx.TestnetSpot):
     def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
         self.stack.guard()
         oid = fee = r = None
-        err = ""
+        err, went = "", False
         try:
             amount = float(self.ex.amount_to_precision(hx.SPOT_SYMBOL, qty))
             band = price_band_breach(px, sent_price(self.ex, hx.SPOT_SYMBOL, px, side)) if side > 0 else None   # a spot buy is new risk; a sale is not held
@@ -1433,10 +1470,15 @@ class RecordedSpot(hx.TestnetSpot):
             else:
                 self.stack.own(cloid)
                 self.stack.guard()
+                self.stack.intent([(cloid, hx.SPOT_SYMBOL, side, amount)])
+                went = True
                 r = self.ex.create_order(hx.SPOT_SYMBOL, "market", "buy" if side > 0 else "sell", amount, float(self.ex.price_to_precision(hx.SPOT_SYMBOL, px)),
                                          {"clientOrderId": cloid, "slippage": MAX_SLIPPAGE})
+                self.stack.settle(cloid, inflight.outcome_of(r))
                 oid, fee = r.get("id"), (r.get("fee") or {}).get("cost")
         except Exception as e:                                     # a failed spot order must not stop the cycle's checks
+            if went:
+                self.stack.settle_error(cloid, e)
             err = f"{type(e).__name__}: {str(e)[:200]}"
         ok = not err
         _append(self.stack.fills_path, _fill_line(self.stack.runner, "spot", hx.HEDGE_COIN, side, qty, px, cloid, False, ok,
@@ -1643,6 +1685,11 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     reuse_exchange: the loop's passes share one exchange object (shared_exchange) instead of building one each."""
     from . import stack_exec as se
     state = Path(state)
+    try:                                                           # REPORT ONLY (reconcile.py, 2026-11-20): the account against owned.json and the
+        from . import reconcile                                    # in-flight records, first thing in every pass, refused or not. reconcile.json
+        reconcile.testnet_pass(state, env.get("HL_TESTNET_ADDRESS", "").strip(), post, now, runner_name)    # is read by hl_status, by nothing here
+    except Exception:                                              # a report: it must never stop or change the pass
+        pass
     if (state / REFUSED).exists():
         raise Refused("held since an earlier refusal: " + (state / REFUSED).read_text(encoding="utf-8").strip()[:300])
     addr, key = env.get("HL_TESTNET_ADDRESS", "").strip(), env.get("HL_TESTNET_KEY", "").strip()
@@ -1987,6 +2034,8 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         st["batch"] = {"actions": len(log), "orders": sum(b["orders"] for b in log), "s": round(sum(b["s"] for b in log), 2),
                        "one_by_one": sum(b["one_by_one"] for b in log), "unconfirmed": sum(b["unconfirmed"] for b in log),
                        **({"notes": sorted({n for b in log for n in b.get("notes", [])})[:3]} if any(b.get("notes") for b in log) else {})}
+    if venue.__dict__.get("inflight_error"):                      # an in-flight record could not be written (inflight.py); the orders went
+        st["inflight_error"] = venue.__dict__["inflight_error"]
     if back:
         st["returned"] = back
     if kept_back:

@@ -323,6 +323,10 @@ def testnet_lines(mode: str, d: Path, now: pd.Timestamp) -> Tuple[List[str], Lis
         bad.append(f"{mode} testnet copy's latest cycle stopped part way: read {t / 'journal.jsonl'}")
     if risk.get("tripped"):
         bad.append(f"{mode} testnet copy is flat after a limit: {risk['tripped']}." + TRIP_CLEAR)
+    from .live import reconcile                                         # report only: the account against the copy's own record, each pass
+    rl, rb = reconcile.status_lines(t / reconcile.FILE, f"{mode} testnet copy", now)
+    lines += rl
+    bad += rb
     return lines, bad
 
 
@@ -686,6 +690,10 @@ def mainnet_lines(now: pd.Timestamp, folder: Path = None) -> Tuple[List[str], Li
             failed += 1
         if a is not None and a * 60 > OUTBOX_LATE_MIN:
             late.append(n)
+    from .live import reconcile                         # report only, at each readiness; an alert only while armed
+    rl, rb = reconcile.status_lines(folder / reconcile.FILE, "mainnet", now, alert=(folder / "ARMED").exists())
+    lines += rl
+    bad += rb
     if late:
         lines.append(f"Mainnet notices waiting for the phone: {len(late)}" + (f" ({failed} past their retries)" if failed else ""))
         bad.append(f"{len(late)} mainnet notice(s) have not reached the phone for over {OUTBOX_LATE_MIN} min: {' | '.join(str(n.get('text'))[:160] for n in late[:3])}")

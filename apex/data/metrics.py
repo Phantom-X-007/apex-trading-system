@@ -13,6 +13,7 @@ known at bar t's close. Edges still lag it one bar to be safe.
 from __future__ import annotations
 
 import io
+import urllib.error
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -29,9 +30,12 @@ COLS = {"sum_open_interest_value": "oi_usd", "count_toptrader_long_short_ratio":
 def _day(symbol: str, day: str):
     url = f"https://data.binance.vision/data/futures/um/daily/metrics/{symbol}/{symbol}-metrics-{day}.zip"
     try:
-        z = zipfile.ZipFile(io.BytesIO(_get(url)))
-    except Exception:
-        return None                                    # not listed that day / missing file
+        raw = _get(url)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None                                # not listed that day: the archive has no file
+        raise                                          # any other failure is not an absent day (2026-11-20: it was cached as one for good)
+    z = zipfile.ZipFile(io.BytesIO(raw))
     return pd.read_csv(z.open(z.namelist()[0]))
 
 

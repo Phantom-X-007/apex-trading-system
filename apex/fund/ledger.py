@@ -82,7 +82,8 @@ REGISTRY = {
 BAYES_BAND_TARGETS = SHADOW.parent / "estate" / "bayes_band_ledger_targets.json"
 BAYES_BAND_BOOK = {
     "kind": "band", "targets": str(BAYES_BAND_TARGETS), "registered": "2026-11-09",
-    "band": {"annual": None, "vol": None, "source": "FILL IN from the cluster 231 record before appending; Sharpe 1.07 (2020-23) and 1.02 (2026) at a 40 % vol target per coin"},
+    "band": {"annual": 0.289, "vol": 0.271, "source": "reports/bayes_band_231.json, the registered test period 2020-23: 28.9 % a year at Sharpe 1.067, so 27.1 % vol "
+             "(2026: 28.0 % at Sharpe 1.015); unit weight, 20 coins, 40 % vol target per coin"},
     "rule": {"weeks": 26, "min_sharpe": 0.5, "max_dd": 0.25, "text": "26 weeks, a gain with Sharpe above 0.5, drawdown under 25 %"},
     "audit_range": [None, None],
 }

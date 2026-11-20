@@ -38,6 +38,7 @@ import requests
 
 from . import http_keepalive as keepalive
 from . import ratelimit
+from .fsutil import write_parquet_atomic
 
 STATE = Path("state/wallet_book")
 INFO = "https://api.hyperliquid.xyz/info"
@@ -144,8 +145,7 @@ def snap(state: Path = STATE, now: Optional[pd.Timestamp] = None, read=_state, f
         return {"status": "too many wallets unread, nothing stored", "missed": missed}
     d = pd.DataFrame(rows, columns=SNAP_COLS)
     d["started"] = start
-    path.parent.mkdir(parents=True, exist_ok=True)
-    d.to_parquet(path, index=False)
+    write_parquet_atomic(d, path, index=False)                  # whole or absent: a half file would read as "already taken" for the hour
     return {"status": "ok", "hour": str(start.floor("h")), "wallets": int(d["wallet"].nunique()), "positions": int((d["coin"] != "").sum()), "missed": missed}
 
 

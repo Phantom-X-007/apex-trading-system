@@ -51,6 +51,7 @@ import numpy as np
 import pandas as pd
 
 from apex.tape_io import hour_path, hour_paths, read_path
+from apex.fsutil import write_parquet_atomic
 
 TAPE = Path("data/hl/tape")
 STATE = Path("state/tape_lab")
@@ -179,11 +180,9 @@ def update(tape: Path = TAPE, state: Path = STATE, now: Optional[pd.Timestamp] =
         if fp.exists():
             continue
         f, w = hour_features(h, tape)
-        fp.parent.mkdir(parents=True, exist_ok=True)
         wp = _hour_path(state, "wallets", h)
-        wp.parent.mkdir(parents=True, exist_ok=True)
-        w.to_parquet(wp)
-        f.to_parquet(fp)                                       # written last: an hour with a feature file is complete
+        write_parquet_atomic(w, wp)
+        write_parquet_atomic(f, fp)                            # written last, and whole or absent: an hour with a feature file is complete (a kill part way used to leave half a file that was never rebuilt)
         built += 1
         gaps += int(not len(f))
         if limit and built >= limit:

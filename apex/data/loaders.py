@@ -35,6 +35,19 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+INTERVAL = {"M1": "1min", "M5": "5min", "M15": "15min", "M30": "30min", "H1": "1h", "H4": "4h", "D1": "1D"}
+
+
+def drop_open_bar(df: pd.DataFrame, interval: str, now: Optional[pd.Timestamp] = None) -> pd.DataFrame:
+    """Bars are labelled by OPEN time, so a bar whose open plus its length is after `now` is still forming and its close is only the last trade
+    (data-layer review, 2026-11-20: load_binance_spot, load_ccxt and load_mt5 all returned it as the newest row). `now` is UTC, naive."""
+    if not len(df):
+        return df
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None) if now is None else pd.Timestamp(now)
+    step = pd.Timedelta(INTERVAL.get(interval, interval))
+    return df[df.index + step <= now]
+
+
 def integrity_report(df: pd.DataFrame) -> dict:
     step = df.index.to_series().diff().mode().iloc[0]
     gaps = df.index.to_series().diff()
@@ -66,7 +79,7 @@ def load_mt5(symbol: str, timeframe: str = "M5", bars: int = 200_000, server_gmt
         df.index.name = "time"
         df = df.rename(columns={"tick_volume": "volume"})
         df["spread_px"] = df["spread"] * info.point
-        return clean(df[["open", "high", "low", "close", "volume", "spread_px"]])
+        return drop_open_bar(clean(df[["open", "high", "low", "close", "volume", "spread_px"]]), timeframe)
     finally:
         mt5.shutdown()
 
@@ -102,11 +115,11 @@ def load_ccxt(exchange: str, symbol: str, timeframe: str = "5m", since: str = "2
     df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
     df.index = pd.to_datetime(df.pop("time"), unit="ms")
     df.index.name = "time"
-    return clean(df)
+    return drop_open_bar(clean(df), timeframe)
 
 
 def load_binance_spot(symbol: str, interval: str = "5m", since: str = "2024-06-01", until: Optional[str] = None,
-                      host: str = "https://data-api.binance.vision") -> pd.DataFrame:
+                      host: str = "https://data-api.binance.vision", now: Optional[pd.Timestamp] = None) -> pd.DataFrame:
     """Public Binance spot klines over plain HTTPS (no ccxt market loading, which also hits futures hosts)."""
     import json
     import urllib.request
@@ -134,7 +147,7 @@ def load_binance_spot(symbol: str, interval: str = "5m", since: str = "2024-06-0
     df = pd.DataFrame([r[:6] for r in rows], columns=["time", "open", "high", "low", "close", "volume"]).astype(float)
     df.index = pd.to_datetime(df.pop("time").astype("int64"), unit="ms")
     df.index.name = "time"
-    return clean(df)
+    return drop_open_bar(clean(df), interval, now)
 
 
 def resample(df: pd.DataFrame, rule: str) -> pd.DataFrame:
@@ -164,7 +177,9 @@ def load_binance_archive(symbol: str, interval: str, months: list, cache_dir: st
             url = f"{host}/data/{market}/monthly/klines/{symbol}/{interval}/{symbol}-{interval}-{m}.zip"
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "apex/1.0"}), timeout=60) as r:
-                    f.write_bytes(r.read())
+                    tmp = f.with_name(f.name + ".part")                # whole or absent: a half zip cached under its final name failed every later read
+                    tmp.write_bytes(r.read())
+                    tmp.replace(f)
             except urllib.error.HTTPError as e:
                 if e.code == 404 and market != "spot":
                     continue                       # not listed that month

@@ -60,6 +60,9 @@ def markouts(trades: pd.DataFrame, book: pd.DataFrame, horizons_ms: Iterable[int
 
     Positive = the aggressor was right = a passive counterparty lost that much (adverse selection).
     """
+    clocks = {str(c) for f in (book, trades) if "ts_clock" in f for c in f["ts_clock"].dropna().unique()}
+    if len(clocks) > 1:                                    # exchange stamps against this PC's: the lag between them would read as a markout
+        raise ValueError(f"book and trades are on different clocks ({sorted(clocks)}): use one clock domain (recorder ts_clock)")
     m = pd.Series(mid(book).to_numpy(), index=book["ts"].to_numpy())
     m = m[~m.index.duplicated(keep="last")].sort_index()
     t = trades["ts"].to_numpy()

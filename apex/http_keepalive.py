@@ -25,6 +25,10 @@ import requests
 # next request on it would hang until its timeout, and a timeout is not re-sent. So a connection idle for longer than this is closed
 # first. A run of reads is milliseconds to seconds apart and keeps its connection.
 IDLE_MAX_S = 30.0
+# Dead-peer timeout (audit of 2026-11-20). requests waits for ever on a read with no timeout given: a peer that went away without a FIN
+# (a PC asleep, a router that dropped the flow) would hang the loop that asked, with no error, until it was killed. Every caller in APEX
+# passes its own timeout today; a call that does not gets this one (seconds to connect, and between bytes of the answer).
+DEFAULT_TIMEOUT_S = 30.0
 
 _local = threading.local()
 
@@ -90,7 +94,13 @@ def server_clock(max_age_s: float = CLOCK_FRESH_S) -> Optional[float]:
     return c[0] + (time.time() - c[1])
 
 
+def _bounded(kw: dict) -> dict:
+    """kw with DEFAULT_TIMEOUT_S where the caller gave no timeout (None included: requests reads it as "wait for ever")."""
+    return kw if kw.get("timeout") is not None else {**kw, "timeout": DEFAULT_TIMEOUT_S}
+
+
 def post(url, **kw) -> requests.Response:
+    kw = _bounded(kw)
     t0 = time.time()
     try:
         return _note(url, session().post(url, **kw), t0)
@@ -103,6 +113,7 @@ def post(url, **kw) -> requests.Response:
 
 
 def get(url, **kw) -> requests.Response:
+    kw = _bounded(kw)
     t0 = time.time()
     try:
         return _note(url, session().get(url, **kw), t0)

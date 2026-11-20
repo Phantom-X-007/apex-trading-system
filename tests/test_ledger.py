@@ -751,7 +751,7 @@ def test_task34_a_registry_line_cannot_change_a_registered_book_or_skip_its_band
     now = T0 + pd.Timedelta(hours=1, minutes=40)
     assert L.registry_change(folder, {"hl_core": band_spec(shadow)}, "x", now=now, send=outside)["status"] == "refused"
     assert L.registry_change(folder, {"bayes_band": band_spec(shadow, band={"annual": None, "vol": None})}, "x", now=now, send=outside)["status"] == "refused"
-    assert L.registry_change(folder, {"bayes_band": L.BAYES_BAND_BOOK}, "x", now=now, send=outside)["status"] == "refused"     # the shipped spec is unfilled on purpose
+    assert L.BAYES_BAND_BOOK["band"]["annual"] == 0.289 and L.BAYES_BAND_BOOK["band"]["vol"] == 0.271    # filled from reports/bayes_band_231.json (2026-11-20)
     assert L.registry_change(folder, {"bayes_band": band_spec(shadow)}, "x", now=T0, send=outside)["status"] == "refused"       # not after the newest line
     assert (folder / "ledger.jsonl").read_bytes() == before
 

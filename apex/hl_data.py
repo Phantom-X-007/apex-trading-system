@@ -48,11 +48,21 @@ def post(body: dict, pause: float = 1.3, tries: int = 6):
     raise RuntimeError(f"gave up on {body.get('type')}")
 
 
+INTERVAL_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000,
+               "8h": 28_800_000, "12h": 43_200_000, "1d": 86_400_000, "3d": 259_200_000, "1w": 604_800_000}
+
+
 def _candles(coin: str, interval: str, start: int = 0) -> pd.DataFrame:
-    rows = post({"type": "candleSnapshot", "req": {"coin": coin, "interval": interval, "startTime": start, "endTime": int(time.time() * 1000)}})
+    """Candles labelled by their OPEN time (UTC, naive). The one still forming is left out (data-layer review, 2026-11-20): endTime is now, so
+    the newest candle came back part-way through its period, was cached with a close that was only the latest trade, and read as that bar's
+    close by every loader that does not cut at `now` (hl_xyz.load does; hl_search3.extended_panel, cap_study and hl_edge do not)."""
+    now_ms = int(time.time() * 1000)
+    rows = post({"type": "candleSnapshot", "req": {"coin": coin, "interval": interval, "startTime": start, "endTime": now_ms}})
     if not rows:
         return pd.DataFrame()
     d = pd.DataFrame(rows)
+    if interval in INTERVAL_MS:
+        d = d[d["t"].astype("int64") + INTERVAL_MS[interval] <= now_ms]
     d.index = pd.to_datetime(d["t"], unit="ms")
     for c in "ohlcv":
         d[c] = d[c].astype(float)

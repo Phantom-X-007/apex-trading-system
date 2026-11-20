@@ -47,6 +47,7 @@ from ..desk.execution import CCXT_QUIET, MARGIN_SKIP, MAX_SLIPPAGE, NOT_OPENABLE
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
 from . import exch_stops as xs
 from . import hl_core_exec as hx
+from . import inflight
 
 MAINNET_API = "https://api.hyperliquid.xyz"
 STATE = Path("state/mainnet")
@@ -648,6 +649,12 @@ def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post
     items.append(_item("exch_stops", True, "Stops resting on the exchange", stops_line(cfg)))      # for information: always green, never blocks arming or a pass
     for i in items:                                  # who acts when it is red, and what to do: wording for the owner, saved with the check
         i.update(ready_who(i["key"], cfg))
+    if save and acct is not None:
+        try:                                         # REPORT ONLY (reconcile.py, 2026-11-20): state/mainnet/reconcile.json. No item, and not
+            from . import reconcile                  # whether this is ready, depends on it; hl_status shows it and alerts once an episode
+            reconcile.mainnet_readiness(cfg["address"], post, acct["positions"])
+        except Exception:                            # a report: it must never stop the readiness check
+            pass
     out ={"ran": now.isoformat(timespec="seconds"), "ready": all(i["ok"] for i in items), "items": items, "account": acct, "cap_usd": cfg["cap_usd"]}
     if save:
         _save(READY, out)
@@ -1201,6 +1208,7 @@ class MainnetVenue(Venue):
             return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
         from .stack_testnet import market_symbol
         sym = market_symbol(self.ex, o.coin)
+        cid, recorded = None, False
         try:
             if not o.reduce_only:
                 if o.coin not in self.openable():
@@ -1220,8 +1228,9 @@ class MainnetVenue(Venue):
                 self._use += amount * o.mid / self.leverage(o.coin) / self._use_eq if self._use_eq > 0 else float("inf")
             cid = order_cloid(o.cloid)
             try:
-                if not self.dry:
-                    record_sent(cid)                 # before it goes: a fill under it is never taken for another loop's
+                if not self.dry:                     # before it goes: a fill under it is never taken for another loop's, and the line is its
+                    record_sent(cid, order={"coin": o.coin, "side": o.side, "qty": amount, "pass": getattr(self, "pass_id", None)})
+                    recorded = True                  # in-flight record (inflight.py), closed below once the answer establishes the outcome
             except OSError:                          # disk full, a file held open: an opening order is refused; a close still goes, as a
                 if not o.reduce_only:                # trip's or a FLATTEN's close matters more than a false HALT later
                     raise
@@ -1230,7 +1239,11 @@ class MainnetVenue(Venue):
         except Exception as e:                       # ccxt raises many types; none may stop the other orders
             if ":" in o.coin and not o.reduce_only and refused_by_exchange(e):
                 _builder_off(o.coin, e)
+            if recorded and refused_by_exchange(e):  # the exchange said no: closed. Anything else (a timeout) stays open for reconcile
+                inflight.record_close(SENT, cid, inflight.REJECT, detail=f"{type(e).__name__}: {str(e)[:120]}")
             return Fill(o.coin, False, error=f"{type(e).__name__}: {str(e)[:200]}")
+        if recorded:                                 # never raises; an answer that establishes nothing leaves the record open
+            inflight.record_close(SENT, cid, inflight.outcome_of(r))
         filled, avg = r.get("filled"), r.get("average")
         try:
             ok = all(math.isfinite(float(v)) and float(v) > 0 for v in (filled, avg))
@@ -1239,27 +1252,19 @@ class MainnetVenue(Venue):
         return Fill(o.coin, True, float(filled), float(avg)) if ok else Fill(o.coin, False, error="unconfirmed fill: reconcile before retry")
 
 
-TRANSIENT_WORDS = ("429", "too many requests", "rate limit", "timeout", "timed out", "temporarily", "unavailable", "connection",
-                   "network", "502", "503", "504", "bad gateway", "gateway")
+TRANSIENT_WORDS = inflight.TRANSIENT_WORDS
 
 
-def record_sent(cid: str, now_ms: Optional[int] = None) -> None:
+def record_sent(cid: str, now_ms: Optional[int] = None, order: Optional[Mapping] = None) -> None:
     """Appends one id this machine is about to send to SENT. Raises if it cannot be written: an order that could not be recorded is not
-    sent, as its fill would read as another loop's and HALT the book."""
+    sent, as its fill would read as another loop's and HALT the book.
+    order (coin, side, qty, pass): the same line is then the order's in-flight record (apex/live/inflight.py), closed after the send on
+    an established outcome and asked about at the next readiness (reconcile.py) when none came. One fsync'd write per order, as before."""
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     STATE.mkdir(parents=True, exist_ok=True)
-    new = not SENT.exists()
-    with open(SENT, "ab") as f:
-        if new or f.tell() == 0:                     # a record that came back empty begins again here (sent_record does the same)
-            f.write((json.dumps({"since": now_ms}) + "\n").encode("utf-8"))
-        else:                           # a power cut mid-append left a last line with no end: this id must not join it
-            with open(SENT, "rb") as r:
-                r.seek(-1, os.SEEK_END)
-                if r.read(1) != b"\n":
-                    f.write(b"\n")
-        f.write((json.dumps({"c": str(cid).lower(), "t": now_ms}) + "\n").encode("utf-8"))
-        f.flush()
-        os.fsync(f.fileno())                         # on disk before the order goes, or a power cut can lose it after the fill
+    line = ({"c": str(cid).lower(), "t": now_ms} if order is None else
+            inflight.open_line(cid, order.get("coin", ""), order.get("side", 0), order.get("qty"), order.get("pass"), now_ms))
+    inflight.append_lines(SENT, [line], header={"since": now_ms})      # on disk before the order goes, or a power cut can lose it after the fill
 
 
 def sent_record(now_ms: Optional[int] = None) -> Tuple[set, Optional[int]]:
@@ -1301,15 +1306,8 @@ def sent_record(now_ms: Optional[int] = None) -> Tuple[set, Optional[int]]:
 def refused_by_exchange(e: BaseException) -> bool:
     """The exchange looked at the order and said no (ccxt's ExchangeError family: invalid order, insufficient margin, ...). A rate limit,
     a timeout, a dropped connection or anything raised before the exchange answered is not: until 2026-11-18 any of those turned the
-    builder markets off for good."""
-    try:
-        from ccxt.base.errors import ExchangeError, NetworkError
-    except ImportError:                              # no ccxt: no way to tell, so not a refusal
-        return False
-    if isinstance(e, NetworkError) or not isinstance(e, ExchangeError):
-        return False
-    text = str(e).lower()
-    return not any(w in text for w in TRANSIENT_WORDS)
+    builder markets off for good. The rule lives in inflight.refused, which closes an order's in-flight record on the same test."""
+    return inflight.refused(e)
 
 
 def _builder_off(coin: str, e: Exception) -> None:
@@ -1385,6 +1383,10 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     del key
     _tell_once("key", "", "")
     venue = MainnetVenue(ex, addr, cfg["cap_usd"], post, builder_markets((r.get("account") or {}).get("mode"), cfg))
+    try:
+        venue.pass_id = now.isoformat(timespec="seconds")  # in each order's in-flight record (inflight.py); a record only
+    except AttributeError:
+        pass
     BOOK.mkdir(parents=True, exist_ok=True)
     foreign = _foreign_fills(venue, now)             # another machine's orders on this account: HALT before this pass sends anything
     tripped = risk_tripped()

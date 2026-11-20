@@ -23,6 +23,8 @@ from typing import Callable, Dict, Optional
 import pandas as pd
 import requests
 
+from .fsutil import write_parquet_atomic
+
 STATE = Path("state/gates")
 FIRST_COUNT = "2026-12-09"
 
@@ -87,8 +89,7 @@ def record(state: Path = STATE, now: Optional[pd.Timestamp] = None, sources: Opt
                 out[kind] = "empty"
                 continue
             d["at"] = now
-            p.parent.mkdir(parents=True, exist_ok=True)
-            d.to_parquet(p, index=False)
+            write_parquet_atomic(d, p, index=False)          # whole or absent: "the file exists" means "this hour is taken"
             out[kind] = int(len(d))
         except Exception as e:
             out[kind] = f"failed: {type(e).__name__}"

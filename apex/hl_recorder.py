@@ -5,6 +5,8 @@ python -m apex.hl_recorder run --minutes 15    records for a while
 python -m apex.hl_recorder costs               real cost per side against the slippage every backtest assumes
 
 Public market data only. It has no keys and cannot place orders. Files are gzip CSV by hour, in data/hl/tape/<kind>/<YYYY-MM-DD>/<HH>.csv.gz.
+Clocks: trades, bbo and book rows are stamped with the exchange's own time; ctx rows (the feed sends no time on them) with this PC's clock when read, in the
+same `time` column. Connect and disconnect events go to data/hl/tape_conn/<day>.jsonl. See docs/DATA_CONTRACTS.md.
 Thinned so a year stays on disk: best bid and offer at most once a second per coin, depth every 10 seconds, funding and open interest every minute. Trades are never thinned.
 """
 from __future__ import annotations
@@ -43,6 +45,13 @@ HYPE_SPOT = "@107"           # the HYPE/USDC spot market: the hedge's most expen
 MAX_BACKOFF_S = 60
 MAX_BAD_NOTES = 20           # enough to diagnose, and a feed that changes format cannot fill the disk
 REFRESH_S = 3600             # targets change daily, and a coin not on tape cannot be costed
+# Idle-feed timeouts (audit of 2026-11-20). IDLE_S: no message at all for this long and the socket is dropped and opened again, logged
+# ("no data for 30 seconds"); the top coins tick many times a second, so half a minute of silence is a dead or wedged feed, not a quiet
+# market. REFRESH_TIMEOUT_S: the hourly coin-list look runs in a thread (hl_data.post waits on the shared rate budget and retries for
+# minutes), and while it was awaited nothing read the socket, so one slow look could stop the tape with no error. It now gives up after
+# this long, logs it, and the look is tried again at the next refresh; the thread is left to finish on its own.
+IDLE_S = 30.0
+REFRESH_TIMEOUT_S = 60.0
 MAX_COINS = 200              # four subscriptions each, well inside the venue's limit per address
 BUILDER_TOP = 80             # stock, index and commodity perps: weekend_fade trades thin ones too, and those are where its cost is in doubt
 LOG = Path("logs/hl_recorder.log")
@@ -95,6 +104,20 @@ class Tape:
         skip_indexing(self.root)
         self.buf: Dict[Tuple[str, str], List[list]] = defaultdict(list)
         self.rows = 0
+
+    def log_conn(self, event: str, recv_ms: int, detail: str = "") -> None:
+        """One line for each connect and disconnect, in <tape>_conn/<UTC day>.jsonl (beside the tape, not inside it: apex.compact walks every
+        folder of the tape root). recv_ms is this PC's clock. The hole is from a disconnect to the next connect, plus the seconds before it that the
+        30 s silence check took to notice; apex.data_contracts reads these so research can drop the hole instead of carrying a price across it.
+        A failure here must not stop the recording."""
+        day = time.strftime("%Y-%m-%d", time.gmtime(recv_ms / 1000))
+        d = self.root.parent / f"{self.root.name}_conn"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            with open(d / f"{day}.jsonl", "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps({"event": event, "recv_ms": int(recv_ms), "detail": detail[:160]}) + "\n")
+        except OSError:
+            pass
 
     def add(self, kind: str, row: list) -> None:
         t = pd.Timestamp(row[0], unit="ms")
@@ -223,8 +246,11 @@ class CoinWatch:
 async def _refresh(ws, watch: CoinWatch, now: float) -> None:
     """Adds coins to the live connection, so a daily change in the book costs no gap. A failed look only waits for the next one."""
     watch.last = now
-    try:
-        fresh = await asyncio.to_thread(watch.fetch)           # a blocking call here would stall the feed
+    try:                                                       # a blocking call here would stall the feed, and so would an unbounded wait
+        fresh = await asyncio.wait_for(asyncio.to_thread(watch.fetch), timeout=REFRESH_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        note(f"could not refresh the coin list: no answer in {REFRESH_TIMEOUT_S:g} s; the tape goes on and the next refresh looks again")
+        return
     except Exception as e:                                     # requests and the venue's JSON raise many types
         note(f"could not refresh the coin list: {type(e).__name__}: {str(e)[:120]}")
         return
@@ -241,8 +267,11 @@ def disk_ok(root: Path = ROOT, min_gb: float = MIN_FREE_GB) -> bool:
     return shutil.disk_usage(root).free / 1e9 >= min_gb
 
 
-async def record(coins: List[str], minutes: Optional[float] = None, tape: Optional[Tape] = None, refresh=None, every_s: float = REFRESH_S) -> dict:
+async def record(coins: List[str], minutes: Optional[float] = None, tape: Optional[Tape] = None, refresh=None, every_s: float = REFRESH_S,
+                 idle_s: Optional[float] = None) -> dict:
+    """idle_s: IDLE_S unless a test passes its own."""
     import websockets
+    idle_s = IDLE_S if idle_s is None else float(idle_s)
     tape = tape or Tape()
     rec = Recorder(tape)
     watch = CoinWatch(coins, refresh, every_s)
@@ -256,11 +285,12 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
                     await ws.send(json.dumps(s))
                     await asyncio.sleep(0.02)
                 backoff, last = 1, time.time()
+                tape.log_conn("connect", int(last * 1000))
                 while stop_at is None or time.time() < stop_at:
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=30)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=idle_s)
                     except asyncio.TimeoutError:
-                        raise ConnectionError("no data for 30 seconds")
+                        raise ConnectionError(f"no data for {idle_s:g} seconds") from None
                     try:
                         rec.handle(json.loads(raw))
                     except (KeyError, ValueError, TypeError, IndexError, AttributeError) as e:      # one odd message from the feed must not end the tape
@@ -278,6 +308,7 @@ async def record(coins: List[str], minutes: Optional[float] = None, tape: Option
                             break
         except (OSError, ConnectionError, websockets.WebSocketException, asyncio.IncompleteReadError) as e:   # the tape gets a gap, never a crash
             note(f"reconnecting after {type(e).__name__}: {str(e)[:120]}")
+            tape.log_conn("disconnect", int(time.time() * 1000), type(e).__name__)
             tape.flush()
             reconnects += 1
             await asyncio.sleep(backoff)

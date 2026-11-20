@@ -56,8 +56,11 @@ def hourly_bars(symbol: str, first: str = FIRST, last: str = LAST, get: Callable
 
 
 def daily_features(h: pd.DataFrame) -> pd.DataFrame:
-    """A row per UTC day. An hour's return runs from the last close before it, so a day's first return starts at the previous day's last close."""
+    """A row per UTC day. An hour's return runs from the last close before it, so a day's first return starts at the previous day's last close.
+    A bar is labelled by its open. A return whose previous bar is not the hour before is NaN (2026-11-20): across a missing hour the diff gave the
+    whole move to the hour after the hole and counted it as one hour."""
     r = np.log(h["close"].where(h["close"] > 0)).diff()
+    r = r.where(h.index.to_series().diff() == pd.Timedelta(hours=1))
     day = h.index.floor("D")
     us = pd.Series(h.index.hour.isin(US_HOURS), index=h.index)
     x = pd.DataFrame({

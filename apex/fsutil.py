@@ -285,3 +285,21 @@ def read_parquet_safe(path: Union[str, Path], notes: Optional[list] = None):
         if notes is not None:
             notes.append(f"{path.name}: unreadable ({type(e).__name__}), left out this pass")
         return None
+
+
+def write_parquet_atomic(df, path: Union[str, Path], **kwargs) -> None:
+    """df.to_parquet(path) that cannot leave a half file at path: written beside it under a name of this write's own, then replace_retry.
+    Added 2026-11-20 (data-layer review): wallet_book.snap, gate_recorder.record and tape_lab.update wrote straight to the final name and
+    then treated "the file exists" as "this hour is done", so a kill mid-write left a truncated hour that was never retaken and that
+    failed every later read. A failed write leaves no file at path and removes its temporary."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        df.to_parquet(tmp, **kwargs)
+        replace_retry(tmp, p)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass

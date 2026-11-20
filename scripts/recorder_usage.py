@@ -115,11 +115,14 @@ def touches(reader_path: str, written: str) -> bool:
     return written.startswith(reader_path + "/") and parts(reader_path) >= 3
 
 
+AUDITORS = {"apex/data_contracts.py", "apex/pit_audit.py"}        # they open every recorder's files to check them; counting them as readers would hide the unread recorders
+
+
 def scan(root: Path) -> Tuple[List[Module], List[Module]]:
     mods: List[Module] = []
     for sub in ("apex", "scripts"):
         for p in sorted((Path(root) / sub).rglob("*.py")):
-            if "__pycache__" in p.parts:
+            if "__pycache__" in p.parts or p.relative_to(root).as_posix() in AUDITORS:
                 continue
             try:
                 mods.append(Module(p, p.relative_to(root).as_posix(), p.read_text(encoding="utf-8")))

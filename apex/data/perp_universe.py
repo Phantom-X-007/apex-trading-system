@@ -6,6 +6,7 @@ Cache: data/universe/{SYMBOL}.parquet with columns close, qvol (quote volume, US
 from __future__ import annotations
 
 import io
+import urllib.error
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,10 +19,16 @@ BASE = "https://data.binance.vision/data/futures/um/monthly"
 
 
 def _zip_csv(url: str):
+    """None for a file the archive does not have (404: before the listing or after the delisting). Any other failure raises (data-layer review,
+    2026-11-20): a timeout used to read as "not listed that month", and fetch_symbol then cached the short history under the symbol for good, a hole
+    nothing could tell from a real one."""
     try:
-        z = zipfile.ZipFile(io.BytesIO(_get(url, retries=4)))
-    except Exception:
-        return None
+        raw = _get(url, retries=4)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    z = zipfile.ZipFile(io.BytesIO(raw))
     return pd.read_csv(z.open(z.namelist()[0]), header=None)
 
 

@@ -42,3 +42,7 @@ For a small patch, the user's requested scope controls: do not expand it into re
 - Add new requirements to the current conversation. Use the client's supported compaction; do not rewrite stored messages or opaque reasoning state. Start a fresh conversation to evaluate changed system/tool configuration.
 - Before handing off, update `docs/AGENT_HANDOFF.md` with task scope, owned files, exact checks/results, unfinished work and approvals. Separate observed facts from assumptions. Never include secrets or full private logs.
 - Treat external prompting guides as proposals to evaluate, not evidence for this model's performance. See `docs/PROMPT_GUIDE_COVERAGE.md` for the ten-tip source mapping. Keep actual spending limits, compare matched acceptance checks, and record completion, diff, latency and measured usage before claiming an efficiency gain.
+
+## Quant engineering mandates
+
+Required reading: `docs/GROUND_TRUTH.md` (sections 0 and 6 hold the mandates; sections 1 to 5 hold the venue rules, timestamp conventions, data contracts, risk limits and research discipline). In short: causal integrity including data arrival latency; execution realism (no mid fills, spread, fees, funding, rounding, partial and rejected fills); high Sharpe is a bug until proven (DSR, PBO, purged walk-forward); OMS safety (idempotent lifecycles, reconciliation, kill switches); the lookahead shuffling test for every new signal; a math spec first; pure signal functions apart from I/O.
