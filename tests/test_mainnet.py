@@ -935,3 +935,19 @@ def test_an_unknown_mainnet_runner_is_refused_and_the_stack_runners_never_hedge_
         M.run_kwargs({**M.config(), "runner": "stack_max"})
     for r in ("stack", "stack_core"):
         assert M.run_kwargs({**M.config(), "runner": r, "hedge": True})["hedge"] is False
+
+
+def test_liquidation_distance_is_read_from_the_exchange_and_a_near_leg_is_named(tmp_path, monkeypatch):
+    """2026-11-20 audit: mainnet did not watch the distance to liquidation. Alert only: nothing trades on it."""
+    out = {}
+    M._liq_of({"coin": "ETH", "szi": "-2", "positionValue": "4000", "liquidationPx": "2300"}, out)     # mark 2000, liquidation 15 % up
+    M._liq_of({"coin": "BTC", "szi": "0.1", "positionValue": "6000", "liquidationPx": "30000"}, out)  # mark 60000, 50 % down
+    M._liq_of({"coin": "SOL", "szi": "1", "positionValue": "70", "liquidationPx": None}, out)         # cross margin far away: none
+    assert set(out) == {"ETH", "BTC"} and out["ETH"]["dist"] == pytest.approx(0.15)
+    assert M.liq_near(out) == ["ETH 15%"]
+    from apex import hl_status as H
+    import json as _j
+    import pandas as _pd
+    (tmp_path / "liq_watch.json").write_text(_j.dumps({"at": "2026-11-20T10:00:00+00:00", "near": ["ETH 15%"]}))
+    _, bad = H.mainnet_lines(_pd.Timestamp("2026-11-20 10:30"), folder=tmp_path)
+    assert any("near liquidation" in b and "ETH 15%" in b for b in bad)

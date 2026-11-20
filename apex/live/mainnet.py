@@ -388,6 +388,32 @@ def info(body: dict, post: Callable = requests.post):
     return r.json()
 
 
+LIQ_WARN = 0.20      # a held leg whose liquidation price is within this move of its mark is told to the owner (alert only, 2026-11-20)
+LIQ_FILE = STATE / "liq_watch.json"
+
+
+def _liq_of(position: dict, out: Dict[str, dict]) -> None:
+    """The exchange's own liquidation price for one position, its mark (position value / size) and the move between them. Skipped if missing."""
+    try:
+        q = float(position.get("szi") or 0.0)
+        lp = position.get("liquidationPx")
+        val = float(position.get("positionValue") or 0.0)
+        if not q or lp in (None, "") or val <= 0:
+            return
+        lp, mark = float(lp), val / abs(q)
+        if mark <= 0 or lp <= 0:
+            return
+        out[str(position.get("coin"))] = {"liq_px": lp, "mark": mark, "dist": abs(mark - lp) / mark}
+    except (TypeError, ValueError):
+        return
+
+
+def liq_near(liq: Dict[str, dict], warn: float = LIQ_WARN) -> List[str]:
+    """Coins whose liquidation is within warn of the mark, nearest first, as "COIN 12%"."""
+    near = sorted((v["dist"], c) for c, v in (liq or {}).items() if isinstance(v, dict) and v.get("dist") is not None and v["dist"] < warn)
+    return [f"{c} {d:.0%}" for d, c in near]
+
+
 def account_read(address: str, post: Callable = requests.post) -> dict:
     """The mainnet account as anyone can read it: perp equity, positions, margin, its mode, spot USDC and its approved agents."""
     st = info({"type": "clearinghouseState", "user": address}, post)
@@ -397,11 +423,12 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         raise RuntimeError("the account's answer carried no accountValue: not reading an equity from it")
     equity = float(ms["accountValue"])
     used = float(ms.get("totalMarginUsed") or 0.0)     # the whole account's margin, isolated included; crossMarginSummary leaves isolated out
-    pos = {}
+    pos, liq = {}, {}
     for p in st.get("assetPositions") or []:
         q = float((p.get("position") or {}).get("szi") or 0.0)
         if q:
             pos[p["position"]["coin"]] = q
+            _liq_of(p["position"], liq)
     mode = str(info({"type": "userAbstraction", "user": address}, post)).strip('"')
     spot = info({"type": "spotClearinghouseState", "user": address}, post)
     usdc = sum(float(b.get("total") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")
@@ -419,6 +446,7 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
         q = float((p.get("position") or {}).get("szi") or 0.0)
         if q:
             pos[p["position"]["coin"]] = q
+            _liq_of(p["position"], liq)
     used += float((bx.get("marginSummary") or {}).get("totalMarginUsed") or 0.0)
     if mode == UNIFIED:                              # the margin posted from the one USDC balance, as the exchange holds it (hold 37,954 of
         hold = sum(float(b.get("hold") or 0.0) for b in (spot or {}).get("balances") or [] if b.get("coin") == "USDC")     # 203,003 on the testnet)
@@ -433,7 +461,7 @@ def account_read(address: str, post: Callable = requests.post) -> dict:
                 until[str(a.get("address", "")).lower()] = int(a["validUntil"])
         except (TypeError, ValueError):
             pass
-    return {"equity": equity, "margin_used": used, "positions": pos, "mode": mode, "spot_usdc": usdc,
+    return {"equity": equity, "margin_used": used, "positions": pos, "liq": liq, "mode": mode, "spot_usdc": usdc,
             "agents": [str(a.get("address", "")).lower() for a in agents if isinstance(a, dict)], "agent_valid_until": until}
 
 
@@ -1060,6 +1088,10 @@ class MainnetVenue(Venue):
 
     def real_account(self) -> Tuple[float, Dict[str, float], float]:
         a = account_read(self.address, self._post)
+        try:                                         # the liquidation watch's picture, read by the owner notices and the app; never fails the read
+            _save(LIQ_FILE, {"at": pd.Timestamp.now(tz="UTC").isoformat(), "liq": a.get("liq") or {}, "near": liq_near(a.get("liq") or {})})
+        except Exception:
+            pass
         if set(a["positions"]) != set(self._held):
             self._m = None                           # a builder market newly held (or gone) changes which prices are read
         self._held = dict(a["positions"])
@@ -1561,10 +1593,14 @@ def _tell_owner(out: dict) -> None:
             # a pass that stopped part way (status "error") or held on a fault in building its targets (the engine's fault=)
             "error": str(out.get("fault") or ("; ".join(str(n) for n in (out.get("notes") or [])[-1:]) or out.get("reason") or "error"
                                               if out.get("status") == "error" else ""))[:200],
+            # the liquidation watch: legs within LIQ_WARN of the exchange's liquidation price, by name (alert only; nothing is traded on it)
+            "liq": ", ".join(c.split(" ")[0] for c in (_load(LIQ_FILE).get("near") or [])),
         }
         msgs = {
             "trip": lambda v: f"APEX MAINNET: a limit tripped ({v}). The loop is flattening the book and holds it flat until you reset state/mainnet/book/risk.json.",
             "failed": lambda v: f"APEX mainnet: {out.get('failed') or len(bad)} failed order(s) in the last pass ({v}). Open the account and check its positions.",
+            "liq": lambda v: (f"APEX mainnet: {', '.join(_load(LIQ_FILE).get('near') or [v])} from liquidation (the exchange's own price). Nothing is "
+                              f"cut on this alone: the loop's stops and limits run as before. Check the account's margin."),
             "flatten": lambda v: f"APEX MAINNET: the flatten left {v} still open. The loop tries again every pass; close it on app.hyperliquid.xyz if it stays.",
             "exits": lambda v: f"APEX mainnet: a reduction of {v} has not filled in full for {se.EXIT_DUE_ALERT}+ hourly passes; it is retried every hour, reductions only.",
             "margin": lambda v: (f"APEX mainnet: {sum(1 for f in out.get('fills') or [] if isinstance(f, dict) and str(f.get('error') or '').startswith(MARGIN_SKIP))} "

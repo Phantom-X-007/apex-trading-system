@@ -666,6 +666,10 @@ def mainnet_lines(now: pd.Timestamp, folder: Path = None) -> Tuple[List[str], Li
         if pos and was_armed and age is not None and age <= MAINNET_READ_STALE_H:
             bad.append(f"mainnet is DISARMED with {len(pos)} position(s) open ({', '.join(sorted(pos))[:120]}): nothing manages them and no limit "
                        "closes them. Open app.hyperliquid.xyz and close them, or arm again")
+    lw = _json(folder / "liq_watch.json")                  # mainnet.LIQ_FILE: the exchange's liquidation prices at the last account read
+    la = _age_h(lw.get("at"), now)
+    if lw.get("near") and la is not None and la <= MAINNET_READ_STALE_H:
+        bad.append(f"mainnet legs near liquidation (move to the exchange's liquidation price): {', '.join(lw['near'][:6])}. Check the account's margin")
     late, failed = [], 0
     for n in _jsonl(folder / "outbox.jsonl"):
         if n.get("sent"):
