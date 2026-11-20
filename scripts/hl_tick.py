@@ -303,6 +303,9 @@ def note_step(label: str, error: BaseException = None, health: Path = None) -> N
             from apex.netcause import net_caused
             if net_caused(error):                  # the status page folds these into one "internet" line
                 failed[label]["net"] = True
+                from apex.netcause import dns_caused
+                if dns_caused(error):              # named as the PC's DNS, not the internet
+                    failed[label]["dns"] = True
         h["failed_steps"] = failed
         _write_json(health, h)
     except Exception as e:                 # bookkeeping: it must never stop a step or the loop

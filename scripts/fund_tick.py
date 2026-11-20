@@ -206,6 +206,9 @@ def note_step(label, error=None):
             from apex.netcause import net_caused
             if net_caused(error):                                      # the status page folds these into one "internet" line
                 failed[label]["net"] = True
+                from apex.netcause import dns_caused
+                if dns_caused(error):                                  # named as the PC's DNS, not the internet
+                    failed[label]["dns"] = True
         if not isinstance(h, dict):
             h = {}
         h["failed_steps"] = failed

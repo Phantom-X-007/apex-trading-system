@@ -17,3 +17,17 @@ def net_caused(error) -> bool:
             return True
         e = e.__cause__ or e.__context__
     return False
+
+
+DNS_TEXT = re.compile(r"NameResolutionError|getaddrinfo failed|Failed to resolve|Temporary failure in name resolution", re.I)
+
+
+def dns_caused(error) -> bool:
+    """The failure was this PC not finding the host's address (DNS), not the host being down: the status page names it so (2026-11-20)."""
+    seen, e = set(), error
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if type(e).__name__ in ("gaierror", "NameResolutionError") or DNS_TEXT.search(str(e)[:2000]):
+            return True
+        e = e.__cause__ or e.__context__
+    return False

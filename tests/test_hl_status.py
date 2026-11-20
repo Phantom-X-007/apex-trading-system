@@ -424,6 +424,14 @@ def test_an_outage_is_judged_by_whether_the_five_minute_watch_reads_the_exchange
     log.write_text("\n".join(f"{at(m).isoformat()} {s} " for m, s in ((33, "ok"), (25, "ok"))))       # the watch read fine just before
     lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
     assert lines == [] and left[-1].startswith("exchange reads failing: 2 hourly steps") and "3 hourly passes" in left[-1]
+    for k in steps:                                                                                    # the same, failing on the PC's DNS
+        steps[k]["dns"] = True
+    health.write_text(json.dumps({"failed_steps": steps}))
+    lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
+    assert "could not look up the exchange's name (DNS)" in left[-1] and "1.1.1.1" in left[-1]
+    for k in steps:
+        steps[k].pop("dns")
+    health.write_text(json.dumps({"failed_steps": steps}))
     log.write_text(f"{at(50).isoformat()} ok \n{at(29).isoformat()} error ")                         # no answer since: still down
     lines, left = hs.fold_internet(bad, health, tape_min=None, watch_log=log)
     assert lines == [] and left[-1].startswith("no internet: 2 hourly steps") and "has not answered since" in left[-1]

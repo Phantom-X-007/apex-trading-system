@@ -60,3 +60,15 @@ def test_dns_over_https_reads_a_records_and_tries_the_next_server():
 
 def test_it_is_not_installed_under_tests():
     assert N.install() is False and N._orig is None
+
+
+def test_a_dns_failure_is_told_apart_from_a_down_host():
+    from apex.netcause import dns_caused, net_caused
+    try:
+        try:
+            raise socket.gaierror(11001, "getaddrinfo failed")
+        except socket.gaierror as e:
+            raise ConnectionError("HTTPSConnectionPool(host='api.hyperliquid.xyz'): Max retries exceeded") from e
+    except ConnectionError as e:
+        assert dns_caused(e) and net_caused(e)
+    assert not dns_caused(TimeoutError("read timed out")) and net_caused(ConnectionError("reset"))
