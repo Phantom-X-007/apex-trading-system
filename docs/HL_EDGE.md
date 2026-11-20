@@ -3502,3 +3502,28 @@ sleeve at t of 3.0 or more, beating the same number of random exits by two of th
 choices, how often they changed, each model's out-of-sample AUC and share of days closed, the logistic coefficients. A pass opens 2025-2026 once and changes no stack. Known before running:
 choosing among nine options per coin from two years of one coin's history has little data per choice, which is why the pooled control
 and the stricter bar are there.
+
+### Results recorded 2026-11-20 00:40 UTC (queue of 2026-11-19 13:03; development only, no holdout opened)
+
+- **Cluster 265 `flow_mm` (section 97), the re-run after the fill fix: fails.** 12 days, 8 of development, 79 coin-days. The gated quotes
+  made -3.14 bp per dollar quoted (105,157 fills, t -14.8), plain quoting -3.19, the random gate -3.19, skew -3.19; the gate beat random
+  with t 7.0 and moved the 30-second markout by 0.05 bp (bar 0.5); the model's mean IC 0.015. Resting orders on the crypto majors at the
+  base 1.5 bp maker fee lose to adverse selection, as every earlier maker reading here: no paper book.
+- **Cluster 277 `leg_exits` (section 105): all three fail, every sleeve.** Closing a leg on profit made each sleeve worse, and worse than
+  closing the same number at random: xs_carry (held, Sharpe 1.05) tp4 0.38, trail2 0.60, trail3 0.42, against random exits 0.92 to 1.02;
+  xs_mom (0.47) 0.08, -0.03, -0.05; ts_trend (0.13) -0.14, -0.13, -0.25. Daily differences -0.37 to -0.79 bp, t -0.45 to -2.34, worse at
+  double cost. Read: the legs that run into profit are the ones these sleeves earn on, so a take-profit cuts the winners; holding to the
+  signal, as the stacks do, is better on this record. The give-back the owner saw is real but taking it costs more than it saves.
+  Clusters 279 and 280 (sections 106 and 107) were written and committed (cloud 14:20 to 14:45 UTC) before this ran at 16:27 UTC and
+  before anyone saw it; they were appended here only now because the PC was out of reach. Their rules are as written then.
+- **Cluster 271 `per_market` (section 100): fails.** Trend lookbacks chosen per market each year from the two before: mean Sharpe 0.27
+  over 120 market-years, against 0.31 for one pooled choice and 0.39 for the fixed lookbacks (t -0.60 and -1.93). Choosing per market
+  fitted noise; the fixed lookbacks stand.
+- **Correlation map (measurement, no trial).** 14 streams; the running sleeves' diversification ratio at equal risk is 2.02. Groups that
+  move together: band, chassis_two and ts_trend (0.63 to 0.91); carry and xs_carry (0.51); crypto_book and fund (0.70). The weekend fade
+  and the HYPE hedge correlate with nothing above 0.1. reports/corr_map.md.
+- **Not run:** venues_bybit and venues_okx (the PC's DNS failed at 16:29 UTC, getaddrinfo), venues_mt5 (MetaTrader 5 not open), so
+  cluster 270 `cross_venue` had no venue data and stopped; `xyz_mm` (cluster 274) timed out at 3 hours after 9 of 15 days (it now has
+  12 hours). None of these counts as run.
+
+Trial count 260 to 265 (flow_mm 1, leg_exits 3, per_market 1).
