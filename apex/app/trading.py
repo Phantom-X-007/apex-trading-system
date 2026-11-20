@@ -2573,6 +2573,25 @@ def _lineage(tn: str, since_ms: int) -> List[str]:
     return out
 
 
+def lineage_spot_orders(lineage: List[str], since_ms: int, root: Optional[Path] = None) -> List[dict]:
+    """The HYPE spot leg's trades since the reset across a runner switch: each runner's own journal for the hours it held the account
+    (from the reset or its predecessor's handover, to its own handover to the next). Until 2026-11-20 only the current runner's journal was
+    read, so the spot trades stack_combo made before handing over to stack_max were missing and about -$5,400 of the spot's loss showed as
+    "carried, not split by market" while the HYPE spot line read -$1,400 (the hedge looked +$5,244 when it was about flat)."""
+    root = D.EXEC if root is None else Path(root)
+    bounds, out = {}, []
+    for newer, older in zip(lineage[:-1], lineage[1:]):         # lineage is newest first; newer took over from older at its handover time
+        t = parse_ms(D.jload(root / newer / D.TESTNET_SUB / "handover.json").get("t"))
+        if t:
+            bounds[older] = t
+    for i, r in enumerate(lineage):
+        start = since_ms if i == len(lineage) - 1 else bounds.get(lineage[i + 1], since_ms)
+        end = bounds.get(r)
+        out += [o for o in journal_spot_orders(root / r / D.TESTNET_SUB / "journal.jsonl", start)
+                if o["t"] >= start and (end is None or o["t"] < end)]
+    return sorted(out, key=lambda o: o["t"])
+
+
 def _shadow_baseline(desk: dict, tn: str, lineage: Optional[List[str]] = None) -> tuple:
     """(the saved baseline for the running copy or None, a note when one was saved for another runner). The spec's key is
     testnet_baseline_shadow; testnet_shadow_baseline (the name first used) is still read."""
@@ -2640,7 +2659,7 @@ def shadow_view(mids_fn=None) -> dict:
             if at_ms - since_ms > 120_000:
                 fnote = f"funding on the carried legs is counted from {_iso(at_ms)}, when it was first recorded: what they paid or earned between the reset and then is not in the figure"
         S = shadow_since(fills, vqty, vpx, since_ms, mids=mids, base=base, funding_paid=fpaid, funding_base=fbase,
-                         spot=spot, spot_orders=journal_spot_orders(base_dir / "journal.jsonl", since_ms),
+                         spot=spot, spot_orders=lineage_spot_orders(lineage, since_ms) if len(lineage) > 1 else journal_spot_orders(base_dir / "journal.jsonl", since_ms),
                          equity=D.fnum(v.get("equity")), modes=D.jload(D.EXEC / "margin_modes.json").get("markets") or {})
         for n, cond in ((bnote, bnote), (fnote, fnote), ("the shadow's fill file is longer than this reads at once: the oldest fills were left out",
                                                           getattr(fills, "truncated", False))):
