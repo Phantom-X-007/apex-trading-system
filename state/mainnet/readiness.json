@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-19T01:24:13",
+ "ran": "2026-11-20T01:22:21",
  "ready": false,
  "items": [
   {
@@ -36,9 +36,9 @@
   },
   {
    "key": "testnet",
-   "ok": true,
+   "ok": false,
    "label": "stack_combo healthy on the testnet",
-   "detail": "ran 0.1 h ago, no failed orders in 24 h",
+   "detail": "testnet copy handed_over 19.5 h ago",
    "who": "system",
    "todo": "Nothing to do: it turns green by itself after a clean hourly testnet pass with no failed orders in the last 24 hours."
   },
@@ -75,10 +75,18 @@
    "todo": "Lift HALT or FLATTEN on Go live, under Emergency, once you are sure trading should go on."
   },
   {
+   "key": "host",
+   "ok": true,
+   "label": "This machine has a name of its own",
+   "detail": "THE-PLUG-XE-69: its orders and stops carry this name",
+   "who": "owner",
+   "todo": "Set APEX_HOST_ID in deploy/.env to a name no other machine uses (not apex-server), then recreate the services."
+  },
+  {
    "key": "exch_stops",
    "ok": true,
    "label": "Stops resting on the exchange",
-   "detail": "off: while this PC is off nothing closes a position. Set exch_stops in state/mainnet/config.json to rest a stop on Hyperliquid for each one",
+   "detail": "on: a reduce-only stop 20% from the mid for every position, working while this PC is off; none placed yet",
    "who": "system",
    "todo": "Nothing to do: this line is for information and never blocks arming."
   }

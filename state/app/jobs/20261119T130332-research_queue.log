@@ -1,0 +1,18 @@
+running flow_mm: -m apex.flow_mm -> reports\research\flow_mm_20261119T130332Z.log
+  done in 1435 s, exit 0
+running xyz_mm: -m apex.xyz_mm -> reports\research\xyz_mm_20261119T132727Z.log
+  done in 10800 s, exit timeout
+running leg_exits: -m apex.leg_exits -> reports\research\leg_exits_20261119T162727Z.log
+  done in 113 s, exit 0
+running venues_bybit: -m apex.venues bybit -> reports\research\venues_bybit_20261119T162920Z.log
+  done in 71 s, exit 1
+running venues_okx: -m apex.venues okx -> reports\research\venues_okx_20261119T163031Z.log
+  done in 60 s, exit 1
+running venues_mt5: -m apex.venues mt5 -> reports\research\venues_mt5_20261119T163132Z.log
+  done in 73 s, exit 1
+running cross_venue: -m apex.cross_venue run -> reports\research\cross_venue_20261119T163244Z.log
+  done in 2 s, exit 1
+running per_market: -m apex.per_market run -> reports\research\per_market_20261119T163246Z.log
+  done in 5 s, exit 0
+running corr_map: -m apex.corr_map -> reports\research\corr_map_20261119T163250Z.log
+  done in 10 s, exit 0

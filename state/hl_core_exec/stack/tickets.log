@@ -107,3 +107,6 @@
   ORDER 32/32 PASS: BUY 48975.1 kPEPE at about 0.003809, $186.55 (1.8% of equity), market IOC, opens a long toward +0.0182
 2026-11-19T01:23:06.517908 state\hl_core_exec\stack hlcore-2026-11-18-2026111901 paper: 1 order(s), equity $10,275.82, day loss -0.01% (new risk stops at 4.00%), 0 sent today before this
   ORDER 1/1 PASS: SELL 5.48253 HYPE at about 66.793, $366.19 (3.6% of equity), market IOC, adds to a short toward -1.0275
+2026-11-20T01:21:39.411796 state\hl_core_exec\stack hlcore-2026-11-18-2026112001 paper: 2 order(s), equity $10,292.39, day loss -0.01% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/2 PASS: SELL 1.3601 HYPE at about 66.33, $90.22 (0.9% of equity), market IOC, adds to a short toward -1.0275
+  ORDER 2/2 PASS: SELL 0.0144479 PAXG at about 3582.2, $51.76 (0.5% of equity), market IOC, adds to a short toward -0.0803

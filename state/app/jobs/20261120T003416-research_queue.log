@@ -1,0 +1,7 @@
+running exit_suite: -m apex.leg_exits suite -> reports\research\exit_suite_20261120T003416Z.log
+  done in 189 s, exit 0
+running exit_learn: -m apex.exit_learn -> reports\research\exit_learn_20261120T003725Z.log
+  done in 193 s, exit 0
+running vwap_ema: -m apex.vwap_ema -> reports\research\vwap_ema_20261120T004038Z.log
+  done in 15 s, exit 0
+running xyz_mm: -m apex.xyz_mm -> reports\research\xyz_mm_20261120T004053Z.log

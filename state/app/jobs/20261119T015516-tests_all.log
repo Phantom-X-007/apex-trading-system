@@ -28,4 +28,543 @@ ss.....s................................................................ [  4%]
 ................................................................F....... [ 69%]
 ........................................................................ [ 71%]
 ........................................................................ [ 74%]
-...
+........................................................................ [ 76%]
+........................................................................ [ 79%]
+...........FFFFFF....................................................... [ 81%]
+........................................................................ [ 84%]
+........................................................................ [ 86%]
+........................................................................ [ 89%]
+........................................................................ [ 91%]
+........................................................................ [ 94%]
+........................................................................ [ 96%]
+........................................................................ [ 99%]
+...........................                                              [100%]
+================================== FAILURES ===================================
+________ test_the_lock_is_the_closure_of_the_project_as_installed_here ________
+
+    def test_the_lock_is_the_closure_of_the_project_as_installed_here():
+        """Fails when a dependency changed without `python scripts/make_lock.py --write` in the environment the suite passed in."""
+>       assert ml.read_lock() == {ml.canonicalize_name(n): v for n, v in ml.closure(ml.roots()).values()}
+E       AssertionError: assert {'aiodns': '4... '1.4.0', ...} == {'aiodns': '4... '1.4.0', ...}
+E         
+E         Omitting 13 identical items, use -vv to show
+E         Differing items:
+E         {'packaging': '26.3'} != {'packaging': '24.1'}
+E         {'requests': '2.34.2'} != {'requests': '2.32.5'}
+E         {'charset-normalizer': '3.4.7'} != {'charset-normalizer': '3.3.2'}
+E         {'setuptools': '84.2.1'} != {'setuptools': '80.9.0'}...
+E         
+E         ...Full output truncated (73 lines hidden), use '-vv' to show
+
+tests\test_make_lock.py:12: AssertionError
+__ test_popup_sends_first_and_a_log_that_cannot_be_written_does_not_stop_it ___
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000002013E1696A0>
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_popup_sends_first_and_a_l0')
+
+    def test_popup_sends_first_and_a_log_that_cannot_be_written_does_not_stop_it(monkeypatch, tmp_path):
+        alert_config.save({"server": "https://ntfy.example", "topic": "apex-abc"})
+        order = []
+        monkeypatch.setattr(requests, "post", lambda url, **k: order.append("post") or Resp())
+        (tmp_path / "logs").mkdir()
+        blocked = tmp_path / "logs" / "dir"
+        blocked.mkdir()
+        monkeypatch.setattr(H, "ALERT_LOG", blocked)                              # open() of a directory fails: as a full disk would
+>       assert H.popup("APEX test") == {"phone": "sent"} and order == ["post"]
+E       AssertionError: assert ({'phone': 'se...reen': 'sent'} == {'phone': 'sent'}
+E         
+E         Omitting 1 identical items, use -vv to show
+E         Left contains 1 more item:
+E         {'screen': 'sent'}
+E         Use -v to get more diff)
+
+C:\Users\User\apex-trading-system\tests\test_ops_laneE1.py:244: AssertionError
+_ test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[None] _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit0')
+identity = None
+
+    @pytest.mark.parametrize("identity", [
+        None,
+        '$env:APEX_STACK_TESTNET="stack"\n',
+        ('$env:APEX_STACK_TESTNET="unregistered"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY="fixture-key"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_ADDRESS="duplicate-address"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY=""\n'),
+    ])
+    def test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env(tmp_path, identity):
+>       launches = _keepalive_fixture(tmp_path, identity)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_runtime_controls.py:183: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit0')
+identity = None
+
+    def _keepalive_fixture(tmp_path, identity=None):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            pytest.skip("PowerShell unavailable")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        source = Path(__file__).resolve().parents[1] / "scripts/keepalive.ps1"
+        shutil.copyfile(source, scripts / "keepalive.ps1")
+        if identity is not None:
+            state = tmp_path / "state/testnet"
+            state.mkdir(parents=True)
+            (state / "run.ps1").write_text(identity, encoding="utf-8")
+        capture = tmp_path / "launches.jsonl"
+        harness = tmp_path / "harness.ps1"
+        harness.write_text(r"""
+    $ErrorActionPreference = 'Stop'
+    function global:Get-CimInstance { param($ClassName, $Filter) return @() }
+    function global:Start-Process {
+        param($FilePath, $WindowStyle, $WorkingDirectory, $ArgumentList)
+        [ordered]@{
+            command = ($ArgumentList -join ' ')
+            runner = $env:APEX_STACK_TESTNET
+            address = $env:HL_TESTNET_ADDRESS
+            key = $env:HL_TESTNET_KEY
+        } | ConvertTo-Json -Compress | Add-Content -LiteralPath CAPTURE -Encoding UTF8
+    }
+    & SCRIPT
+    """.replace("CAPTURE", _ps_quote(capture)).replace("SCRIPT", _ps_quote(scripts / "keepalive.ps1")), encoding="utf-8")
+        env = {**os.environ, "APEX_STACK_TESTNET": "stack_max", "HL_TESTNET_ADDRESS": "ambient-address",
+               "HL_TESTNET_KEY": "ambient-fixture-key"}
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                                env=env, capture_output=True, text=True, timeout=30)
+>       assert result.returncode == 0, result.stderr
+E       AssertionError: . : The term 
+E         'C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit0\scripts\python_path.ps1' 
+E         is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name, 
+E         or if a path was included, verify that the path is correct and try again.
+E         At 
+E         C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit0\scripts\keepalive.ps1:65 
+E         char:3
+E         + . (Join-Path $PSScriptRoot "python_path.ps1")      # the one interpre ...
+E         +   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+E             + CategoryInfo          : ObjectNotFound: (C:\Users\User\A...python_path.ps1:String) [], ParentContainsErrorRecord 
+E            Exception
+E             + FullyQualifiedErrorId : CommandNotFoundException
+E          
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-ExecutionPoli...ps1:String) [], ParentContainsErrorRecord \n   Exception\n    + FullyQualifiedErrorId : CommandNotFoundException\n \n').returncode
+
+tests\test_runtime_controls.py:165: AssertionError
+_ test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="stack"\n] _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit1')
+identity = '$env:APEX_STACK_TESTNET="stack"\n'
+
+    @pytest.mark.parametrize("identity", [
+        None,
+        '$env:APEX_STACK_TESTNET="stack"\n',
+        ('$env:APEX_STACK_TESTNET="unregistered"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY="fixture-key"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_ADDRESS="duplicate-address"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY=""\n'),
+    ])
+    def test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env(tmp_path, identity):
+>       launches = _keepalive_fixture(tmp_path, identity)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_runtime_controls.py:183: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit1')
+identity = '$env:APEX_STACK_TESTNET="stack"\n'
+
+    def _keepalive_fixture(tmp_path, identity=None):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            pytest.skip("PowerShell unavailable")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        source = Path(__file__).resolve().parents[1] / "scripts/keepalive.ps1"
+        shutil.copyfile(source, scripts / "keepalive.ps1")
+        if identity is not None:
+            state = tmp_path / "state/testnet"
+            state.mkdir(parents=True)
+            (state / "run.ps1").write_text(identity, encoding="utf-8")
+        capture = tmp_path / "launches.jsonl"
+        harness = tmp_path / "harness.ps1"
+        harness.write_text(r"""
+    $ErrorActionPreference = 'Stop'
+    function global:Get-CimInstance { param($ClassName, $Filter) return @() }
+    function global:Start-Process {
+        param($FilePath, $WindowStyle, $WorkingDirectory, $ArgumentList)
+        [ordered]@{
+            command = ($ArgumentList -join ' ')
+            runner = $env:APEX_STACK_TESTNET
+            address = $env:HL_TESTNET_ADDRESS
+            key = $env:HL_TESTNET_KEY
+        } | ConvertTo-Json -Compress | Add-Content -LiteralPath CAPTURE -Encoding UTF8
+    }
+    & SCRIPT
+    """.replace("CAPTURE", _ps_quote(capture)).replace("SCRIPT", _ps_quote(scripts / "keepalive.ps1")), encoding="utf-8")
+        env = {**os.environ, "APEX_STACK_TESTNET": "stack_max", "HL_TESTNET_ADDRESS": "ambient-address",
+               "HL_TESTNET_KEY": "ambient-fixture-key"}
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                                env=env, capture_output=True, text=True, timeout=30)
+>       assert result.returncode == 0, result.stderr
+E       AssertionError: . : The term 
+E         'C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit1\scripts\python_path.ps1' 
+E         is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name, 
+E         or if a path was included, verify that the path is correct and try again.
+E         At 
+E         C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit1\scripts\keepalive.ps1:65 
+E         char:3
+E         + . (Join-Path $PSScriptRoot "python_path.ps1")      # the one interpre ...
+E         +   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+E             + CategoryInfo          : ObjectNotFound: (C:\Users\User\A...python_path.ps1:String) [], ParentContainsErrorRecord 
+E            Exception
+E             + FullyQualifiedErrorId : CommandNotFoundException
+E          
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-ExecutionPoli...ps1:String) [], ParentContainsErrorRecord \n   Exception\n    + FullyQualifiedErrorId : CommandNotFoundException\n \n').returncode
+
+tests\test_runtime_controls.py:165: AssertionError
+_ test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="unregistered"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY="fixture-key"\n] _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit2')
+identity = '$env:APEX_STACK_TESTNET="unregistered"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY="fixture-key"\n'
+
+    @pytest.mark.parametrize("identity", [
+        None,
+        '$env:APEX_STACK_TESTNET="stack"\n',
+        ('$env:APEX_STACK_TESTNET="unregistered"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY="fixture-key"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_ADDRESS="duplicate-address"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY=""\n'),
+    ])
+    def test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env(tmp_path, identity):
+>       launches = _keepalive_fixture(tmp_path, identity)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_runtime_controls.py:183: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit2')
+identity = '$env:APEX_STACK_TESTNET="unregistered"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY="fixture-key"\n'
+
+    def _keepalive_fixture(tmp_path, identity=None):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            pytest.skip("PowerShell unavailable")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        source = Path(__file__).resolve().parents[1] / "scripts/keepalive.ps1"
+        shutil.copyfile(source, scripts / "keepalive.ps1")
+        if identity is not None:
+            state = tmp_path / "state/testnet"
+            state.mkdir(parents=True)
+            (state / "run.ps1").write_text(identity, encoding="utf-8")
+        capture = tmp_path / "launches.jsonl"
+        harness = tmp_path / "harness.ps1"
+        harness.write_text(r"""
+    $ErrorActionPreference = 'Stop'
+    function global:Get-CimInstance { param($ClassName, $Filter) return @() }
+    function global:Start-Process {
+        param($FilePath, $WindowStyle, $WorkingDirectory, $ArgumentList)
+        [ordered]@{
+            command = ($ArgumentList -join ' ')
+            runner = $env:APEX_STACK_TESTNET
+            address = $env:HL_TESTNET_ADDRESS
+            key = $env:HL_TESTNET_KEY
+        } | ConvertTo-Json -Compress | Add-Content -LiteralPath CAPTURE -Encoding UTF8
+    }
+    & SCRIPT
+    """.replace("CAPTURE", _ps_quote(capture)).replace("SCRIPT", _ps_quote(scripts / "keepalive.ps1")), encoding="utf-8")
+        env = {**os.environ, "APEX_STACK_TESTNET": "stack_max", "HL_TESTNET_ADDRESS": "ambient-address",
+               "HL_TESTNET_KEY": "ambient-fixture-key"}
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                                env=env, capture_output=True, text=True, timeout=30)
+>       assert result.returncode == 0, result.stderr
+E       AssertionError: . : The term 
+E         'C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit2\scripts\python_path.ps1' 
+E         is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name, 
+E         or if a path was included, verify that the path is correct and try again.
+E         At 
+E         C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit2\scripts\keepalive.ps1:65 
+E         char:3
+E         + . (Join-Path $PSScriptRoot "python_path.ps1")      # the one interpre ...
+E         +   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+E             + CategoryInfo          : ObjectNotFound: (C:\Users\User\A...python_path.ps1:String) [], ParentContainsErrorRecord 
+E            Exception
+E             + FullyQualifiedErrorId : CommandNotFoundException
+E          
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-ExecutionPoli...ps1:String) [], ParentContainsErrorRecord \n   Exception\n    + FullyQualifiedErrorId : CommandNotFoundException\n \n').returncode
+
+tests\test_runtime_controls.py:165: AssertionError
+_ test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_ADDRESS="duplicate-address"\n] _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit3')
+identity = '$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_ADDRESS="duplicate-address"\n'
+
+    @pytest.mark.parametrize("identity", [
+        None,
+        '$env:APEX_STACK_TESTNET="stack"\n',
+        ('$env:APEX_STACK_TESTNET="unregistered"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY="fixture-key"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_ADDRESS="duplicate-address"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY=""\n'),
+    ])
+    def test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env(tmp_path, identity):
+>       launches = _keepalive_fixture(tmp_path, identity)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_runtime_controls.py:183: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit3')
+identity = '$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_ADDRESS="duplicate-address"\n'
+
+    def _keepalive_fixture(tmp_path, identity=None):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            pytest.skip("PowerShell unavailable")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        source = Path(__file__).resolve().parents[1] / "scripts/keepalive.ps1"
+        shutil.copyfile(source, scripts / "keepalive.ps1")
+        if identity is not None:
+            state = tmp_path / "state/testnet"
+            state.mkdir(parents=True)
+            (state / "run.ps1").write_text(identity, encoding="utf-8")
+        capture = tmp_path / "launches.jsonl"
+        harness = tmp_path / "harness.ps1"
+        harness.write_text(r"""
+    $ErrorActionPreference = 'Stop'
+    function global:Get-CimInstance { param($ClassName, $Filter) return @() }
+    function global:Start-Process {
+        param($FilePath, $WindowStyle, $WorkingDirectory, $ArgumentList)
+        [ordered]@{
+            command = ($ArgumentList -join ' ')
+            runner = $env:APEX_STACK_TESTNET
+            address = $env:HL_TESTNET_ADDRESS
+            key = $env:HL_TESTNET_KEY
+        } | ConvertTo-Json -Compress | Add-Content -LiteralPath CAPTURE -Encoding UTF8
+    }
+    & SCRIPT
+    """.replace("CAPTURE", _ps_quote(capture)).replace("SCRIPT", _ps_quote(scripts / "keepalive.ps1")), encoding="utf-8")
+        env = {**os.environ, "APEX_STACK_TESTNET": "stack_max", "HL_TESTNET_ADDRESS": "ambient-address",
+               "HL_TESTNET_KEY": "ambient-fixture-key"}
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                                env=env, capture_output=True, text=True, timeout=30)
+>       assert result.returncode == 0, result.stderr
+E       AssertionError: . : The term 
+E         'C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit3\scripts\python_path.ps1' 
+E         is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name, 
+E         or if a path was included, verify that the path is correct and try again.
+E         At 
+E         C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit3\scripts\keepalive.ps1:65 
+E         char:3
+E         + . (Join-Path $PSScriptRoot "python_path.ps1")      # the one interpre ...
+E         +   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+E             + CategoryInfo          : ObjectNotFound: (C:\Users\User\A...python_path.ps1:String) [], ParentContainsErrorRecord 
+E            Exception
+E             + FullyQualifiedErrorId : CommandNotFoundException
+E          
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-ExecutionPoli...ps1:String) [], ParentContainsErrorRecord \n   Exception\n    + FullyQualifiedErrorId : CommandNotFoundException\n \n').returncode
+
+tests\test_runtime_controls.py:165: AssertionError
+_ test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY=""\n] _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit4')
+identity = '$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY=""\n'
+
+    @pytest.mark.parametrize("identity", [
+        None,
+        '$env:APEX_STACK_TESTNET="stack"\n',
+        ('$env:APEX_STACK_TESTNET="unregistered"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY="fixture-key"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_ADDRESS="duplicate-address"\n'),
+        ('$env:APEX_STACK_TESTNET="stack"\n'
+         '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+         '$env:HL_TESTNET_KEY=""\n'),
+    ])
+    def test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env(tmp_path, identity):
+>       launches = _keepalive_fixture(tmp_path, identity)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_runtime_controls.py:183: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_invalid_identit4')
+identity = '$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY=""\n'
+
+    def _keepalive_fixture(tmp_path, identity=None):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            pytest.skip("PowerShell unavailable")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        source = Path(__file__).resolve().parents[1] / "scripts/keepalive.ps1"
+        shutil.copyfile(source, scripts / "keepalive.ps1")
+        if identity is not None:
+            state = tmp_path / "state/testnet"
+            state.mkdir(parents=True)
+            (state / "run.ps1").write_text(identity, encoding="utf-8")
+        capture = tmp_path / "launches.jsonl"
+        harness = tmp_path / "harness.ps1"
+        harness.write_text(r"""
+    $ErrorActionPreference = 'Stop'
+    function global:Get-CimInstance { param($ClassName, $Filter) return @() }
+    function global:Start-Process {
+        param($FilePath, $WindowStyle, $WorkingDirectory, $ArgumentList)
+        [ordered]@{
+            command = ($ArgumentList -join ' ')
+            runner = $env:APEX_STACK_TESTNET
+            address = $env:HL_TESTNET_ADDRESS
+            key = $env:HL_TESTNET_KEY
+        } | ConvertTo-Json -Compress | Add-Content -LiteralPath CAPTURE -Encoding UTF8
+    }
+    & SCRIPT
+    """.replace("CAPTURE", _ps_quote(capture)).replace("SCRIPT", _ps_quote(scripts / "keepalive.ps1")), encoding="utf-8")
+        env = {**os.environ, "APEX_STACK_TESTNET": "stack_max", "HL_TESTNET_ADDRESS": "ambient-address",
+               "HL_TESTNET_KEY": "ambient-fixture-key"}
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                                env=env, capture_output=True, text=True, timeout=30)
+>       assert result.returncode == 0, result.stderr
+E       AssertionError: . : The term 
+E         'C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit4\scripts\python_path.ps1' 
+E         is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name, 
+E         or if a path was included, verify that the path is correct and try again.
+E         At 
+E         C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_invalid_identit4\scripts\keepalive.ps1:65 
+E         char:3
+E         + . (Join-Path $PSScriptRoot "python_path.ps1")      # the one interpre ...
+E         +   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+E             + CategoryInfo          : ObjectNotFound: (C:\Users\User\A...python_path.ps1:String) [], ParentContainsErrorRecord 
+E            Exception
+E             + FullyQualifiedErrorId : CommandNotFoundException
+E          
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-ExecutionPoli...ps1:String) [], ParentContainsErrorRecord \n   Exception\n    + FullyQualifiedErrorId : CommandNotFoundException\n \n').returncode
+
+tests\test_runtime_controls.py:165: AssertionError
+________ test_keepalive_scopes_configured_identity_to_private_services ________
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_scopes_configur0')
+
+    def test_keepalive_scopes_configured_identity_to_private_services(tmp_path):
+        identity = ('$env:APEX_STACK_TESTNET="stack"\n'
+                    '$env:HL_TESTNET_ADDRESS="fixture-address"\n'
+                    '$env:HL_TESTNET_KEY="fixture-key"\n')
+>       launches = _keepalive_fixture(tmp_path, identity)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_runtime_controls.py:192: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1372/test_keepalive_scopes_configur0')
+identity = '$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY="fixture-key"\n'
+
+    def _keepalive_fixture(tmp_path, identity=None):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            pytest.skip("PowerShell unavailable")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        source = Path(__file__).resolve().parents[1] / "scripts/keepalive.ps1"
+        shutil.copyfile(source, scripts / "keepalive.ps1")
+        if identity is not None:
+            state = tmp_path / "state/testnet"
+            state.mkdir(parents=True)
+            (state / "run.ps1").write_text(identity, encoding="utf-8")
+        capture = tmp_path / "launches.jsonl"
+        harness = tmp_path / "harness.ps1"
+        harness.write_text(r"""
+    $ErrorActionPreference = 'Stop'
+    function global:Get-CimInstance { param($ClassName, $Filter) return @() }
+    function global:Start-Process {
+        param($FilePath, $WindowStyle, $WorkingDirectory, $ArgumentList)
+        [ordered]@{
+            command = ($ArgumentList -join ' ')
+            runner = $env:APEX_STACK_TESTNET
+            address = $env:HL_TESTNET_ADDRESS
+            key = $env:HL_TESTNET_KEY
+        } | ConvertTo-Json -Compress | Add-Content -LiteralPath CAPTURE -Encoding UTF8
+    }
+    & SCRIPT
+    """.replace("CAPTURE", _ps_quote(capture)).replace("SCRIPT", _ps_quote(scripts / "keepalive.ps1")), encoding="utf-8")
+        env = {**os.environ, "APEX_STACK_TESTNET": "stack_max", "HL_TESTNET_ADDRESS": "ambient-address",
+               "HL_TESTNET_KEY": "ambient-fixture-key"}
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                                env=env, capture_output=True, text=True, timeout=30)
+>       assert result.returncode == 0, result.stderr
+E       AssertionError: . : The term 
+E         'C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_scopes_configur0\scripts\python_path.ps1' 
+E         is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name, 
+E         or if a path was included, verify that the path is correct and try again.
+E         At 
+E         C:\Users\User\AppData\Local\Temp\pytest-of-User\pytest-1372\test_keepalive_scopes_configur0\scripts\keepalive.ps1:65 
+E         char:3
+E         + . (Join-Path $PSScriptRoot "python_path.ps1")      # the one interpre ...
+E         +   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+E             + CategoryInfo          : ObjectNotFound: (C:\Users\User\A...python_path.ps1:String) [], ParentContainsErrorRecord 
+E            Exception
+E             + FullyQualifiedErrorId : CommandNotFoundException
+E          
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-ExecutionPoli...ps1:String) [], ParentContainsErrorRecord \n   Exception\n    + FullyQualifiedErrorId : CommandNotFoundException\n \n').returncode
+
+tests\test_runtime_controls.py:165: AssertionError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_make_lock.py::test_the_lock_is_the_closure_of_the_project_as_installed_here
+FAILED tests/test_ops_laneE1.py::test_popup_sends_first_and_a_log_that_cannot_be_written_does_not_stop_it
+FAILED tests/test_runtime_controls.py::test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[None]
+FAILED tests/test_runtime_controls.py::test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="stack"\n]
+FAILED tests/test_runtime_controls.py::test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="unregistered"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY="fixture-key"\n]
+FAILED tests/test_runtime_controls.py::test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_ADDRESS="duplicate-address"\n]
+FAILED tests/test_runtime_controls.py::test_keepalive_invalid_identity_cannot_enable_testnet_via_ambient_env[$env:APEX_STACK_TESTNET="stack"\n$env:HL_TESTNET_ADDRESS="fixture-address"\n$env:HL_TESTNET_KEY=""\n]
+FAILED tests/test_runtime_controls.py::test_keepalive_scopes_configured_identity_to_private_services
+8 failed, 2881 passed, 18 skipped, 112 warnings in 1087.12s (0:18:07)

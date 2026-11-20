@@ -1,0 +1,12 @@
+running flow_mm: -m apex.flow_mm -> reports\research\flow_mm_20261119T112221Z.log
+  done in 1286 s, exit 0
+running move_fade: -m apex.move_fade run -> reports\research\move_fade_20261119T114347Z.log
+  done in 8 s, exit 0
+running lvn_reject: -m apex.lvn_reject run -> reports\research\lvn_reject_20261119T114355Z.log
+  done in 10 s, exit 0
+running hl_inflow: -m apex.hl_inflow run -> reports\research\hl_inflow_20261119T114405Z.log
+  done in 5 s, exit 0
+running perp_ohlcv: -m apex.data.perp_ohlcv -> reports\research\perp_ohlcv_20261119T114410Z.log
+  done in 933 s, exit 0
+running factor_zoo: -m apex.factor_zoo -> reports\research\factor_zoo_20261119T115943Z.log
+  done in 3282 s, exit 0

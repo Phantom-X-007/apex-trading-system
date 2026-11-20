@@ -1,0 +1,82 @@
+{
+ "ran": "2026-11-20T01:22:01.595571",
+ "status": "traded",
+ "trigger": "sleeves",
+ "hedge_gap": 0.0,
+ "failed": 0,
+ "margin_use": 0.8,
+ "isolated_cash": 0.063,
+ "delisted_legs": [],
+ "idle_cash": -0.063,
+ "usdc_rates": {
+  "supply": 0.0279503536,
+  "borrow": 0.05
+ },
+ "fade_legs": 0,
+ "margin_fit": {
+  "fade": 1.0,
+  "extra": 0.911248,
+  "carry": 1.0
+ },
+ "net_cap": {
+  "crypto": 0.801,
+  "xyz": 0.476
+ },
+ "funding_stopped": [],
+ "funding_paid": -23.41,
+ "notes": [
+  "concentrated at $1,000: carry keeps 38 of 66 legs",
+  "cut to fit the margin: extra at 91%",
+  "net direction capped: crypto at 80%, xyz at 48%"
+ ],
+ "last_traded": "2026-11-20T01:22:01.595571",
+ "extra_applied": {
+  "BNB": 0.01154,
+  "BTC": -0.07954,
+  "DOGE": -0.02042,
+  "ETH": -0.03509,
+  "HYPE": -0.00501,
+  "PAXG": -0.04818,
+  "SOL": 0.01157,
+  "TRX": 0.01268,
+  "WLFI": 0.0113,
+  "ADA": 0.02609,
+  "AERO": -0.02491,
+  "ARB": 0.02069,
+  "BCH": 0.02859,
+  "DOT": 0.02474,
+  "ETHFI": -0.02137,
+  "GRAM": -0.03357,
+  "INJ": -0.02381,
+  "JUP": -0.0255,
+  "LINK": 0.02523,
+  "LTC": 0.02896,
+  "ONDO": 0.0205,
+  "SUI": 0.02393,
+  "TRUMP": -0.02063,
+  "VVV": -0.02047,
+  "XPL": -0.02154,
+  "XRP": 0.02965,
+  "kPEPE": -0.0202,
+  "xyz:SP500": 0.06164,
+  "xyz:XYZ100": 0.04951,
+  "xyz:EWJ": 0.07265,
+  "xyz:TLT": -0.05608,
+  "xyz:SILVER": 0.05224,
+  "xyz:COPPER": 0.06528,
+  "xyz:CL": 0.05891,
+  "xyz:NATGAS": -0.03264,
+  "xyz:EUR": -0.1355,
+  "xyz:JPY": 0.07397
+ },
+ "exits_due": {},
+ "margin_trigger": 0.9,
+ "margin_use_coinlev": 0.825,
+ "concentrated": {
+  "equity": 1000.0,
+  "carry_legs": [
+   38,
+   66
+  ]
+ }
+}

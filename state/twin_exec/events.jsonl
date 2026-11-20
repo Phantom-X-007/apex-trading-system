@@ -1,0 +1,858 @@
+{"now": 1795069356131, "utc": "2026-11-19 06:22:36", "event": "connected"}
+{"now": 1795071780515, "utc": "2026-11-19 07:03:00", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795071791654, "utc": "2026-11-19 07:03:11", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795071793729, "utc": "2026-11-19 07:03:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795071805773, "utc": "2026-11-19 07:03:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795071813799, "utc": "2026-11-19 07:03:33", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795071829816, "utc": "2026-11-19 07:03:49", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795071861839, "utc": "2026-11-19 07:04:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795071921846, "utc": "2026-11-19 07:05:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795071991524, "utc": "2026-11-19 07:06:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072052772, "utc": "2026-11-19 07:07:32", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072115019, "utc": "2026-11-19 07:08:35", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072175026, "utc": "2026-11-19 07:09:35", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072235035, "utc": "2026-11-19 07:10:35", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072295043, "utc": "2026-11-19 07:11:35", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072355061, "utc": "2026-11-19 07:12:35", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072419979, "utc": "2026-11-19 07:13:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072479997, "utc": "2026-11-19 07:14:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072540608, "utc": "2026-11-19 07:15:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072600617, "utc": "2026-11-19 07:16:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072660631, "utc": "2026-11-19 07:17:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072720644, "utc": "2026-11-19 07:18:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072780662, "utc": "2026-11-19 07:19:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072840675, "utc": "2026-11-19 07:20:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072900688, "utc": "2026-11-19 07:21:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795072973105, "utc": "2026-11-19 07:22:53", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795073033121, "utc": "2026-11-19 07:23:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795073093130, "utc": "2026-11-19 07:24:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795073153148, "utc": "2026-11-19 07:25:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795073214758, "utc": "2026-11-19 07:26:54", "event": "connected"}
+{"now": 1795074472400, "utc": "2026-11-19 07:47:52", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795074483445, "utc": "2026-11-19 07:48:03", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795074494494, "utc": "2026-11-19 07:48:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074498504, "utc": "2026-11-19 07:48:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074506514, "utc": "2026-11-19 07:48:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074522520, "utc": "2026-11-19 07:48:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074554531, "utc": "2026-11-19 07:49:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074614546, "utc": "2026-11-19 07:50:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074674563, "utc": "2026-11-19 07:51:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074734569, "utc": "2026-11-19 07:52:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074794801, "utc": "2026-11-19 07:53:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074854809, "utc": "2026-11-19 07:54:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074914830, "utc": "2026-11-19 07:55:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795074974847, "utc": "2026-11-19 07:56:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075034861, "utc": "2026-11-19 07:57:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075094874, "utc": "2026-11-19 07:58:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075154877, "utc": "2026-11-19 07:59:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075214886, "utc": "2026-11-19 08:00:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075274904, "utc": "2026-11-19 08:01:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075342176, "utc": "2026-11-19 08:02:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075408563, "utc": "2026-11-19 08:03:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075473279, "utc": "2026-11-19 08:04:33", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075533297, "utc": "2026-11-19 08:05:33", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075602934, "utc": "2026-11-19 08:06:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075671856, "utc": "2026-11-19 08:07:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075731868, "utc": "2026-11-19 08:08:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075793114, "utc": "2026-11-19 08:09:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075853119, "utc": "2026-11-19 08:10:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795075923148, "utc": "2026-11-19 08:12:03", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795075983154, "utc": "2026-11-19 08:13:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076043170, "utc": "2026-11-19 08:14:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076103183, "utc": "2026-11-19 08:15:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076163191, "utc": "2026-11-19 08:16:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076223202, "utc": "2026-11-19 08:17:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076283222, "utc": "2026-11-19 08:18:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076353244, "utc": "2026-11-19 08:19:13", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795076413267, "utc": "2026-11-19 08:20:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076473283, "utc": "2026-11-19 08:21:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076543306, "utc": "2026-11-19 08:22:23", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795076612017, "utc": "2026-11-19 08:23:32", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076680192, "utc": "2026-11-19 08:24:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076748997, "utc": "2026-11-19 08:25:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076816250, "utc": "2026-11-19 08:26:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076876263, "utc": "2026-11-19 08:27:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076936278, "utc": "2026-11-19 08:28:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795076996287, "utc": "2026-11-19 08:29:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795077056298, "utc": "2026-11-19 08:30:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795077116313, "utc": "2026-11-19 08:31:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795077176323, "utc": "2026-11-19 08:32:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795077236340, "utc": "2026-11-19 08:33:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795077296356, "utc": "2026-11-19 08:34:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795077363737, "utc": "2026-11-19 08:36:03", "event": "connected"}
+{"now": 1795078062483, "utc": "2026-11-19 08:47:42", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795078073653, "utc": "2026-11-19 08:47:53", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795078080449, "utc": "2026-11-19 08:48:00", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078092493, "utc": "2026-11-19 08:48:12", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078100502, "utc": "2026-11-19 08:48:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078116510, "utc": "2026-11-19 08:48:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078148529, "utc": "2026-11-19 08:49:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078218550, "utc": "2026-11-19 08:50:18", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795078278557, "utc": "2026-11-19 08:51:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078338564, "utc": "2026-11-19 08:52:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078408585, "utc": "2026-11-19 08:53:28", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795078468596, "utc": "2026-11-19 08:54:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078528601, "utc": "2026-11-19 08:55:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078588609, "utc": "2026-11-19 08:56:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078648627, "utc": "2026-11-19 08:57:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078708646, "utc": "2026-11-19 08:58:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078768868, "utc": "2026-11-19 08:59:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078828884, "utc": "2026-11-19 09:00:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795078898906, "utc": "2026-11-19 09:01:38", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795078958926, "utc": "2026-11-19 09:02:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079023450, "utc": "2026-11-19 09:03:43", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079093373, "utc": "2026-11-19 09:04:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079153381, "utc": "2026-11-19 09:05:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079213394, "utc": "2026-11-19 09:06:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079273413, "utc": "2026-11-19 09:07:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079339652, "utc": "2026-11-19 09:08:59", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079399665, "utc": "2026-11-19 09:09:59", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079459678, "utc": "2026-11-19 09:10:59", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079527214, "utc": "2026-11-19 09:12:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079587219, "utc": "2026-11-19 09:13:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079647224, "utc": "2026-11-19 09:14:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079707237, "utc": "2026-11-19 09:15:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079767243, "utc": "2026-11-19 09:16:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079827249, "utc": "2026-11-19 09:17:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079887255, "utc": "2026-11-19 09:18:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795079947273, "utc": "2026-11-19 09:19:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080016093, "utc": "2026-11-19 09:20:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080083287, "utc": "2026-11-19 09:21:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080143292, "utc": "2026-11-19 09:22:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080203310, "utc": "2026-11-19 09:23:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080265090, "utc": "2026-11-19 09:24:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080325099, "utc": "2026-11-19 09:25:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080385108, "utc": "2026-11-19 09:26:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080448055, "utc": "2026-11-19 09:27:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795080508409, "utc": "2026-11-19 09:28:28", "event": "connected"}
+{"now": 1795083646261, "utc": "2026-11-19 10:20:46", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795083657534, "utc": "2026-11-19 10:20:57", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795083668560, "utc": "2026-11-19 10:21:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083672604, "utc": "2026-11-19 10:21:12", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083680618, "utc": "2026-11-19 10:21:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083696629, "utc": "2026-11-19 10:21:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083728641, "utc": "2026-11-19 10:22:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083788658, "utc": "2026-11-19 10:23:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083848664, "utc": "2026-11-19 10:24:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083910419, "utc": "2026-11-19 10:25:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795083970423, "utc": "2026-11-19 10:26:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084030430, "utc": "2026-11-19 10:27:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084090443, "utc": "2026-11-19 10:28:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084154136, "utc": "2026-11-19 10:29:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084214153, "utc": "2026-11-19 10:30:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084274164, "utc": "2026-11-19 10:31:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084334176, "utc": "2026-11-19 10:32:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084394226, "utc": "2026-11-19 10:33:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084454236, "utc": "2026-11-19 10:34:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084514248, "utc": "2026-11-19 10:35:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084579990, "utc": "2026-11-19 10:36:19", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084640003, "utc": "2026-11-19 10:37:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084701327, "utc": "2026-11-19 10:38:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084761334, "utc": "2026-11-19 10:39:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084821352, "utc": "2026-11-19 10:40:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084881364, "utc": "2026-11-19 10:41:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795084941374, "utc": "2026-11-19 10:42:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795085001391, "utc": "2026-11-19 10:43:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795085061401, "utc": "2026-11-19 10:44:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795085125613, "utc": "2026-11-19 10:45:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795085185625, "utc": "2026-11-19 10:46:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795085245640, "utc": "2026-11-19 10:47:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795085315661, "utc": "2026-11-19 10:48:35", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795085385690, "utc": "2026-11-19 10:49:45", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795085445697, "utc": "2026-11-19 10:50:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795085506052, "utc": "2026-11-19 10:51:46", "event": "connected"}
+{"now": 1795094096760, "utc": "2026-11-19 13:14:56", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795094097929, "utc": "2026-11-19 13:14:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094099944, "utc": "2026-11-19 13:14:59", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094113979, "utc": "2026-11-19 13:15:13", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795094127999, "utc": "2026-11-19 13:15:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094144010, "utc": "2026-11-19 13:15:44", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094176023, "utc": "2026-11-19 13:16:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094236304, "utc": "2026-11-19 13:17:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094306316, "utc": "2026-11-19 13:18:26", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795094366338, "utc": "2026-11-19 13:19:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094426346, "utc": "2026-11-19 13:20:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094486353, "utc": "2026-11-19 13:21:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094546375, "utc": "2026-11-19 13:22:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094606380, "utc": "2026-11-19 13:23:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094674030, "utc": "2026-11-19 13:24:34", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094742229, "utc": "2026-11-19 13:25:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094802248, "utc": "2026-11-19 13:26:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094862254, "utc": "2026-11-19 13:27:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094926657, "utc": "2026-11-19 13:28:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795094986675, "utc": "2026-11-19 13:29:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095048339, "utc": "2026-11-19 13:30:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095108344, "utc": "2026-11-19 13:31:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095171312, "utc": "2026-11-19 13:32:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095231318, "utc": "2026-11-19 13:33:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095292993, "utc": "2026-11-19 13:34:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095352999, "utc": "2026-11-19 13:35:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095413009, "utc": "2026-11-19 13:36:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095473027, "utc": "2026-11-19 13:37:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095533046, "utc": "2026-11-19 13:38:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095593061, "utc": "2026-11-19 13:39:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095653085, "utc": "2026-11-19 13:40:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095721341, "utc": "2026-11-19 13:42:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095783194, "utc": "2026-11-19 13:43:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095843199, "utc": "2026-11-19 13:44:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095903216, "utc": "2026-11-19 13:45:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795095963233, "utc": "2026-11-19 13:46:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096023242, "utc": "2026-11-19 13:47:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096093256, "utc": "2026-11-19 13:48:13", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795096161527, "utc": "2026-11-19 13:49:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096221537, "utc": "2026-11-19 13:50:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096281543, "utc": "2026-11-19 13:51:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096341560, "utc": "2026-11-19 13:52:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096401580, "utc": "2026-11-19 13:53:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096471599, "utc": "2026-11-19 13:54:31", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795096531606, "utc": "2026-11-19 13:55:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096601627, "utc": "2026-11-19 13:56:41", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795096661634, "utc": "2026-11-19 13:57:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096721641, "utc": "2026-11-19 13:58:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096781659, "utc": "2026-11-19 13:59:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096841675, "utc": "2026-11-19 14:00:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795096911692, "utc": "2026-11-19 14:01:51", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795096971705, "utc": "2026-11-19 14:02:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097041724, "utc": "2026-11-19 14:04:01", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795097101734, "utc": "2026-11-19 14:05:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097161751, "utc": "2026-11-19 14:06:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097221762, "utc": "2026-11-19 14:07:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097281773, "utc": "2026-11-19 14:08:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097341789, "utc": "2026-11-19 14:09:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097401805, "utc": "2026-11-19 14:10:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097471831, "utc": "2026-11-19 14:11:11", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795097536352, "utc": "2026-11-19 14:12:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097596396, "utc": "2026-11-19 14:13:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097657510, "utc": "2026-11-19 14:14:17", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097717530, "utc": "2026-11-19 14:15:17", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097787561, "utc": "2026-11-19 14:16:27", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795097847582, "utc": "2026-11-19 14:17:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097907593, "utc": "2026-11-19 14:18:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795097967602, "utc": "2026-11-19 14:19:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098027612, "utc": "2026-11-19 14:20:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098087631, "utc": "2026-11-19 14:21:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098152059, "utc": "2026-11-19 14:22:32", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098222103, "utc": "2026-11-19 14:23:42", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795098282152, "utc": "2026-11-19 14:24:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098343974, "utc": "2026-11-19 14:25:43", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098403999, "utc": "2026-11-19 14:26:43", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098474016, "utc": "2026-11-19 14:27:54", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795098534022, "utc": "2026-11-19 14:28:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098604037, "utc": "2026-11-19 14:30:04", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795098674087, "utc": "2026-11-19 14:31:14", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795098734100, "utc": "2026-11-19 14:32:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098800444, "utc": "2026-11-19 14:33:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098861767, "utc": "2026-11-19 14:34:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098927785, "utc": "2026-11-19 14:35:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795098987803, "utc": "2026-11-19 14:36:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099057896, "utc": "2026-11-19 14:37:37", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795099117912, "utc": "2026-11-19 14:38:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099177922, "utc": "2026-11-19 14:39:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099237939, "utc": "2026-11-19 14:40:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099297951, "utc": "2026-11-19 14:41:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099357964, "utc": "2026-11-19 14:42:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099417969, "utc": "2026-11-19 14:43:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099478029, "utc": "2026-11-19 14:44:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099538049, "utc": "2026-11-19 14:45:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099599892, "utc": "2026-11-19 14:46:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099659916, "utc": "2026-11-19 14:47:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099719925, "utc": "2026-11-19 14:48:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099779931, "utc": "2026-11-19 14:49:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099849965, "utc": "2026-11-19 14:50:49", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795099909983, "utc": "2026-11-19 14:51:49", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795099970090, "utc": "2026-11-19 14:52:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100030109, "utc": "2026-11-19 14:53:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100090124, "utc": "2026-11-19 14:54:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100150613, "utc": "2026-11-19 14:55:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100210704, "utc": "2026-11-19 14:56:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100270718, "utc": "2026-11-19 14:57:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100330729, "utc": "2026-11-19 14:58:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100390740, "utc": "2026-11-19 14:59:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100450753, "utc": "2026-11-19 15:00:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100510768, "utc": "2026-11-19 15:01:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100579756, "utc": "2026-11-19 15:02:59", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100639785, "utc": "2026-11-19 15:03:59", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100699791, "utc": "2026-11-19 15:04:59", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100761721, "utc": "2026-11-19 15:06:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100821733, "utc": "2026-11-19 15:07:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100881738, "utc": "2026-11-19 15:08:01", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795100944179, "utc": "2026-11-19 15:09:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101014198, "utc": "2026-11-19 15:10:14", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795101074232, "utc": "2026-11-19 15:11:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101144251, "utc": "2026-11-19 15:12:24", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795101204268, "utc": "2026-11-19 15:13:24", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101264282, "utc": "2026-11-19 15:14:24", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101329962, "utc": "2026-11-19 15:15:29", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101389970, "utc": "2026-11-19 15:16:29", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101449974, "utc": "2026-11-19 15:17:29", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101520006, "utc": "2026-11-19 15:18:40", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795101580104, "utc": "2026-11-19 15:19:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101640119, "utc": "2026-11-19 15:20:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101700133, "utc": "2026-11-19 15:21:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101760140, "utc": "2026-11-19 15:22:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101823170, "utc": "2026-11-19 15:23:43", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101883177, "utc": "2026-11-19 15:24:43", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795101943196, "utc": "2026-11-19 15:25:43", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102013241, "utc": "2026-11-19 15:26:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102073248, "utc": "2026-11-19 15:27:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102133263, "utc": "2026-11-19 15:28:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102193284, "utc": "2026-11-19 15:29:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102256180, "utc": "2026-11-19 15:30:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102316203, "utc": "2026-11-19 15:31:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102376218, "utc": "2026-11-19 15:32:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102440885, "utc": "2026-11-19 15:34:00", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102500895, "utc": "2026-11-19 15:35:00", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102560907, "utc": "2026-11-19 15:36:00", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102620924, "utc": "2026-11-19 15:37:00", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102680934, "utc": "2026-11-19 15:38:00", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102740972, "utc": "2026-11-19 15:39:00", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102807112, "utc": "2026-11-19 15:40:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102870124, "utc": "2026-11-19 15:41:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102930129, "utc": "2026-11-19 15:42:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795102990143, "utc": "2026-11-19 15:43:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103050148, "utc": "2026-11-19 15:44:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103110164, "utc": "2026-11-19 15:45:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103170173, "utc": "2026-11-19 15:46:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103230204, "utc": "2026-11-19 15:47:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103297188, "utc": "2026-11-19 15:48:17", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103357211, "utc": "2026-11-19 15:49:17", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103417230, "utc": "2026-11-19 15:50:17", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103477250, "utc": "2026-11-19 15:51:17", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103540316, "utc": "2026-11-19 15:52:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103600334, "utc": "2026-11-19 15:53:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103660351, "utc": "2026-11-19 15:54:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103720369, "utc": "2026-11-19 15:55:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103780379, "utc": "2026-11-19 15:56:20", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795103850386, "utc": "2026-11-19 15:57:30", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795103920400, "utc": "2026-11-19 15:58:40", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795103982782, "utc": "2026-11-19 15:59:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104042799, "utc": "2026-11-19 16:00:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104102812, "utc": "2026-11-19 16:01:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104162830, "utc": "2026-11-19 16:02:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104222842, "utc": "2026-11-19 16:03:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104282856, "utc": "2026-11-19 16:04:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104342867, "utc": "2026-11-19 16:05:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104402887, "utc": "2026-11-19 16:06:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104462905, "utc": "2026-11-19 16:07:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104522917, "utc": "2026-11-19 16:08:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104592929, "utc": "2026-11-19 16:09:52", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795104652945, "utc": "2026-11-19 16:10:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104712962, "utc": "2026-11-19 16:11:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104778324, "utc": "2026-11-19 16:12:58", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104838344, "utc": "2026-11-19 16:13:58", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104898364, "utc": "2026-11-19 16:14:58", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795104963953, "utc": "2026-11-19 16:16:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105023966, "utc": "2026-11-19 16:17:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105083970, "utc": "2026-11-19 16:18:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105153993, "utc": "2026-11-19 16:19:13", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795105214053, "utc": "2026-11-19 16:20:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105281189, "utc": "2026-11-19 16:21:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105341196, "utc": "2026-11-19 16:22:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105401206, "utc": "2026-11-19 16:23:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105461218, "utc": "2026-11-19 16:24:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105521233, "utc": "2026-11-19 16:25:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105591249, "utc": "2026-11-19 16:26:31", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795105662310, "utc": "2026-11-19 16:27:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105722317, "utc": "2026-11-19 16:28:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105782332, "utc": "2026-11-19 16:29:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105842350, "utc": "2026-11-19 16:30:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105902360, "utc": "2026-11-19 16:31:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795105972372, "utc": "2026-11-19 16:32:52", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795106042397, "utc": "2026-11-19 16:34:02", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795106102407, "utc": "2026-11-19 16:35:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106168068, "utc": "2026-11-19 16:36:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106228075, "utc": "2026-11-19 16:37:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106290947, "utc": "2026-11-19 16:38:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106350956, "utc": "2026-11-19 16:39:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106410960, "utc": "2026-11-19 16:40:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106470970, "utc": "2026-11-19 16:41:10", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106540987, "utc": "2026-11-19 16:42:20", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795106601003, "utc": "2026-11-19 16:43:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106666252, "utc": "2026-11-19 16:44:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106726266, "utc": "2026-11-19 16:45:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106786283, "utc": "2026-11-19 16:46:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106846300, "utc": "2026-11-19 16:47:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106906305, "utc": "2026-11-19 16:48:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795106967664, "utc": "2026-11-19 16:49:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107027670, "utc": "2026-11-19 16:50:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107087683, "utc": "2026-11-19 16:51:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107147694, "utc": "2026-11-19 16:52:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107217726, "utc": "2026-11-19 16:53:37", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795107277735, "utc": "2026-11-19 16:54:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107337747, "utc": "2026-11-19 16:55:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107397763, "utc": "2026-11-19 16:56:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107467783, "utc": "2026-11-19 16:57:47", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795107527803, "utc": "2026-11-19 16:58:47", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107587810, "utc": "2026-11-19 16:59:47", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107657153, "utc": "2026-11-19 17:00:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107717158, "utc": "2026-11-19 17:01:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107777173, "utc": "2026-11-19 17:02:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107837186, "utc": "2026-11-19 17:03:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107897194, "utc": "2026-11-19 17:04:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795107957213, "utc": "2026-11-19 17:05:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108017220, "utc": "2026-11-19 17:06:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108077229, "utc": "2026-11-19 17:07:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108137249, "utc": "2026-11-19 17:08:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108197267, "utc": "2026-11-19 17:09:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108267307, "utc": "2026-11-19 17:11:07", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795108337327, "utc": "2026-11-19 17:12:17", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795108407354, "utc": "2026-11-19 17:13:27", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795108467372, "utc": "2026-11-19 17:14:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108527379, "utc": "2026-11-19 17:15:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108587394, "utc": "2026-11-19 17:16:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108647406, "utc": "2026-11-19 17:17:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108707417, "utc": "2026-11-19 17:18:27", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108777445, "utc": "2026-11-19 17:19:37", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795108837465, "utc": "2026-11-19 17:20:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108897473, "utc": "2026-11-19 17:21:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795108957486, "utc": "2026-11-19 17:22:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109017494, "utc": "2026-11-19 17:23:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109077509, "utc": "2026-11-19 17:24:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109137517, "utc": "2026-11-19 17:25:37", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109207546, "utc": "2026-11-19 17:26:47", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795109277257, "utc": "2026-11-19 17:27:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109346191, "utc": "2026-11-19 17:29:06", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109416213, "utc": "2026-11-19 17:30:16", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795109476228, "utc": "2026-11-19 17:31:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109546253, "utc": "2026-11-19 17:32:26", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795109614523, "utc": "2026-11-19 17:33:34", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109680351, "utc": "2026-11-19 17:34:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109742116, "utc": "2026-11-19 17:35:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109802131, "utc": "2026-11-19 17:36:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109862143, "utc": "2026-11-19 17:37:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109922152, "utc": "2026-11-19 17:38:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795109982168, "utc": "2026-11-19 17:39:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110042183, "utc": "2026-11-19 17:40:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110102198, "utc": "2026-11-19 17:41:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110172220, "utc": "2026-11-19 17:42:52", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795110235371, "utc": "2026-11-19 17:43:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110295383, "utc": "2026-11-19 17:44:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110355397, "utc": "2026-11-19 17:45:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110415416, "utc": "2026-11-19 17:46:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110475424, "utc": "2026-11-19 17:47:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110535442, "utc": "2026-11-19 17:48:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110595453, "utc": "2026-11-19 17:49:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110655462, "utc": "2026-11-19 17:50:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110725370, "utc": "2026-11-19 17:52:05", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110785388, "utc": "2026-11-19 17:53:05", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110849317, "utc": "2026-11-19 17:54:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795110919336, "utc": "2026-11-19 17:55:19", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795110979341, "utc": "2026-11-19 17:56:19", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111039349, "utc": "2026-11-19 17:57:19", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111102563, "utc": "2026-11-19 17:58:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111162571, "utc": "2026-11-19 17:59:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111231087, "utc": "2026-11-19 18:00:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111298282, "utc": "2026-11-19 18:01:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111365494, "utc": "2026-11-19 18:02:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111425500, "utc": "2026-11-19 18:03:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111485518, "utc": "2026-11-19 18:04:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111545528, "utc": "2026-11-19 18:05:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111615549, "utc": "2026-11-19 18:06:55", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795111685564, "utc": "2026-11-19 18:08:05", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795111745571, "utc": "2026-11-19 18:09:05", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111805584, "utc": "2026-11-19 18:10:05", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111865697, "utc": "2026-11-19 18:11:05", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111929305, "utc": "2026-11-19 18:12:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795111989319, "utc": "2026-11-19 18:13:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112049335, "utc": "2026-11-19 18:14:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112119363, "utc": "2026-11-19 18:15:19", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795112179382, "utc": "2026-11-19 18:16:19", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112239398, "utc": "2026-11-19 18:17:19", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112304858, "utc": "2026-11-19 18:18:24", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112374896, "utc": "2026-11-19 18:19:34", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795112434909, "utc": "2026-11-19 18:20:34", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112494913, "utc": "2026-11-19 18:21:34", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112554921, "utc": "2026-11-19 18:22:34", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112614925, "utc": "2026-11-19 18:23:34", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112678520, "utc": "2026-11-19 18:24:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112738595, "utc": "2026-11-19 18:25:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112798610, "utc": "2026-11-19 18:26:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112858624, "utc": "2026-11-19 18:27:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112920282, "utc": "2026-11-19 18:28:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795112980296, "utc": "2026-11-19 18:29:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113041587, "utc": "2026-11-19 18:30:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113101605, "utc": "2026-11-19 18:31:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113161625, "utc": "2026-11-19 18:32:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113221632, "utc": "2026-11-19 18:33:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113281636, "utc": "2026-11-19 18:34:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113341647, "utc": "2026-11-19 18:35:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113401654, "utc": "2026-11-19 18:36:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113471672, "utc": "2026-11-19 18:37:51", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795113531681, "utc": "2026-11-19 18:38:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113591695, "utc": "2026-11-19 18:39:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113651709, "utc": "2026-11-19 18:40:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113711722, "utc": "2026-11-19 18:41:51", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113777364, "utc": "2026-11-19 18:42:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113837379, "utc": "2026-11-19 18:43:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113897392, "utc": "2026-11-19 18:44:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795113957408, "utc": "2026-11-19 18:45:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114026503, "utc": "2026-11-19 18:47:06", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114086520, "utc": "2026-11-19 18:48:06", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114146529, "utc": "2026-11-19 18:49:06", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114206533, "utc": "2026-11-19 18:50:06", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114274168, "utc": "2026-11-19 18:51:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114334174, "utc": "2026-11-19 18:52:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114394181, "utc": "2026-11-19 18:53:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114454199, "utc": "2026-11-19 18:54:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114514216, "utc": "2026-11-19 18:55:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114574223, "utc": "2026-11-19 18:56:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114634232, "utc": "2026-11-19 18:57:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114694249, "utc": "2026-11-19 18:58:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114754259, "utc": "2026-11-19 18:59:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114824282, "utc": "2026-11-19 19:00:24", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795114890146, "utc": "2026-11-19 19:01:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795114950164, "utc": "2026-11-19 19:02:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115010167, "utc": "2026-11-19 19:03:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115070174, "utc": "2026-11-19 19:04:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115130192, "utc": "2026-11-19 19:05:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115200212, "utc": "2026-11-19 19:06:40", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795115260228, "utc": "2026-11-19 19:07:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115320246, "utc": "2026-11-19 19:08:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115385393, "utc": "2026-11-19 19:09:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115445404, "utc": "2026-11-19 19:10:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115505410, "utc": "2026-11-19 19:11:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115565426, "utc": "2026-11-19 19:12:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115625480, "utc": "2026-11-19 19:13:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115685488, "utc": "2026-11-19 19:14:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115745497, "utc": "2026-11-19 19:15:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115805512, "utc": "2026-11-19 19:16:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115865523, "utc": "2026-11-19 19:17:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115925533, "utc": "2026-11-19 19:18:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795115985539, "utc": "2026-11-19 19:19:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116045552, "utc": "2026-11-19 19:20:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116115567, "utc": "2026-11-19 19:21:55", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795116175574, "utc": "2026-11-19 19:22:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116235592, "utc": "2026-11-19 19:23:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116295611, "utc": "2026-11-19 19:24:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116355619, "utc": "2026-11-19 19:25:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116415629, "utc": "2026-11-19 19:26:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116475640, "utc": "2026-11-19 19:27:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116537397, "utc": "2026-11-19 19:28:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116602415, "utc": "2026-11-19 19:30:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116662425, "utc": "2026-11-19 19:31:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116722443, "utc": "2026-11-19 19:32:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116782453, "utc": "2026-11-19 19:33:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116851733, "utc": "2026-11-19 19:34:11", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116911744, "utc": "2026-11-19 19:35:11", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795116971749, "utc": "2026-11-19 19:36:11", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117041775, "utc": "2026-11-19 19:37:21", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795117104030, "utc": "2026-11-19 19:38:24", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117164041, "utc": "2026-11-19 19:39:24", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117224049, "utc": "2026-11-19 19:40:24", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117284060, "utc": "2026-11-19 19:41:24", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117345859, "utc": "2026-11-19 19:42:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117405865, "utc": "2026-11-19 19:43:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117465911, "utc": "2026-11-19 19:44:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117525932, "utc": "2026-11-19 19:45:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117585949, "utc": "2026-11-19 19:46:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117645971, "utc": "2026-11-19 19:47:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117705991, "utc": "2026-11-19 19:48:25", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117766004, "utc": "2026-11-19 19:49:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117831989, "utc": "2026-11-19 19:50:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795117902007, "utc": "2026-11-19 19:51:42", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795117962024, "utc": "2026-11-19 19:52:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118032044, "utc": "2026-11-19 19:53:52", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795118092087, "utc": "2026-11-19 19:54:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118152108, "utc": "2026-11-19 19:55:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118222138, "utc": "2026-11-19 19:57:02", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795118282182, "utc": "2026-11-19 19:58:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118342191, "utc": "2026-11-19 19:59:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118402208, "utc": "2026-11-19 20:00:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118462217, "utc": "2026-11-19 20:01:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118522228, "utc": "2026-11-19 20:02:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118582238, "utc": "2026-11-19 20:03:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118642244, "utc": "2026-11-19 20:04:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118702249, "utc": "2026-11-19 20:05:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118762265, "utc": "2026-11-19 20:06:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118822282, "utc": "2026-11-19 20:07:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118882300, "utc": "2026-11-19 20:08:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795118942312, "utc": "2026-11-19 20:09:02", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119006975, "utc": "2026-11-19 20:10:06", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119066996, "utc": "2026-11-19 20:11:06", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119134331, "utc": "2026-11-19 20:12:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119194336, "utc": "2026-11-19 20:13:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119254360, "utc": "2026-11-19 20:14:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119314378, "utc": "2026-11-19 20:15:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119374390, "utc": "2026-11-19 20:16:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119434396, "utc": "2026-11-19 20:17:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119494411, "utc": "2026-11-19 20:18:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119561861, "utc": "2026-11-19 20:19:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119629098, "utc": "2026-11-19 20:20:29", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119690292, "utc": "2026-11-19 20:21:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119750302, "utc": "2026-11-19 20:22:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119810310, "utc": "2026-11-19 20:23:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119878637, "utc": "2026-11-19 20:24:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795119938644, "utc": "2026-11-19 20:25:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120008656, "utc": "2026-11-19 20:26:48", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795120068670, "utc": "2026-11-19 20:27:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120128680, "utc": "2026-11-19 20:28:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120190536, "utc": "2026-11-19 20:29:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120254498, "utc": "2026-11-19 20:30:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120314508, "utc": "2026-11-19 20:31:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120374524, "utc": "2026-11-19 20:32:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120434538, "utc": "2026-11-19 20:33:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120494553, "utc": "2026-11-19 20:34:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120556988, "utc": "2026-11-19 20:35:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120617002, "utc": "2026-11-19 20:36:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120687025, "utc": "2026-11-19 20:38:07", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795120753449, "utc": "2026-11-19 20:39:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120823467, "utc": "2026-11-19 20:40:23", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795120883480, "utc": "2026-11-19 20:41:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795120943488, "utc": "2026-11-19 20:42:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121003503, "utc": "2026-11-19 20:43:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121063510, "utc": "2026-11-19 20:44:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121123518, "utc": "2026-11-19 20:45:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121183536, "utc": "2026-11-19 20:46:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121243540, "utc": "2026-11-19 20:47:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121303560, "utc": "2026-11-19 20:48:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121370969, "utc": "2026-11-19 20:49:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121430982, "utc": "2026-11-19 20:50:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121491003, "utc": "2026-11-19 20:51:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121551011, "utc": "2026-11-19 20:52:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121611025, "utc": "2026-11-19 20:53:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121671864, "utc": "2026-11-19 20:54:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121731875, "utc": "2026-11-19 20:55:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121791880, "utc": "2026-11-19 20:56:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121851884, "utc": "2026-11-19 20:57:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121911897, "utc": "2026-11-19 20:58:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795121971903, "utc": "2026-11-19 20:59:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122031921, "utc": "2026-11-19 21:00:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122091938, "utc": "2026-11-19 21:01:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122151944, "utc": "2026-11-19 21:02:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122221959, "utc": "2026-11-19 21:03:41", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795122281968, "utc": "2026-11-19 21:04:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122341989, "utc": "2026-11-19 21:05:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122402003, "utc": "2026-11-19 21:06:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122472017, "utc": "2026-11-19 21:07:52", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795122532029, "utc": "2026-11-19 21:08:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122592040, "utc": "2026-11-19 21:09:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122652058, "utc": "2026-11-19 21:10:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122712079, "utc": "2026-11-19 21:11:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122772097, "utc": "2026-11-19 21:12:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122832109, "utc": "2026-11-19 21:13:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122892121, "utc": "2026-11-19 21:14:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795122952131, "utc": "2026-11-19 21:15:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123012140, "utc": "2026-11-19 21:16:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123082153, "utc": "2026-11-19 21:18:02", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795123152171, "utc": "2026-11-19 21:19:12", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795123216087, "utc": "2026-11-19 21:20:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123276098, "utc": "2026-11-19 21:21:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123336105, "utc": "2026-11-19 21:22:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123406141, "utc": "2026-11-19 21:23:26", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795123476168, "utc": "2026-11-19 21:24:36", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795123536176, "utc": "2026-11-19 21:25:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123606189, "utc": "2026-11-19 21:26:46", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795123666197, "utc": "2026-11-19 21:27:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123726212, "utc": "2026-11-19 21:28:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123786219, "utc": "2026-11-19 21:29:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123848623, "utc": "2026-11-19 21:30:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123908640, "utc": "2026-11-19 21:31:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795123968656, "utc": "2026-11-19 21:32:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124034350, "utc": "2026-11-19 21:33:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124094371, "utc": "2026-11-19 21:34:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124154381, "utc": "2026-11-19 21:35:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124224172, "utc": "2026-11-19 21:37:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124284177, "utc": "2026-11-19 21:38:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124344197, "utc": "2026-11-19 21:39:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124409349, "utc": "2026-11-19 21:40:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124469366, "utc": "2026-11-19 21:41:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124529382, "utc": "2026-11-19 21:42:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124589399, "utc": "2026-11-19 21:43:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124654734, "utc": "2026-11-19 21:44:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124714740, "utc": "2026-11-19 21:45:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124776551, "utc": "2026-11-19 21:46:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124836561, "utc": "2026-11-19 21:47:16", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124898373, "utc": "2026-11-19 21:48:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795124958401, "utc": "2026-11-19 21:49:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125018410, "utc": "2026-11-19 21:50:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125088220, "utc": "2026-11-19 21:51:28", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125158242, "utc": "2026-11-19 21:52:38", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795125218258, "utc": "2026-11-19 21:53:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125278268, "utc": "2026-11-19 21:54:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125338282, "utc": "2026-11-19 21:55:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125398306, "utc": "2026-11-19 21:56:38", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125468322, "utc": "2026-11-19 21:57:48", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795125528333, "utc": "2026-11-19 21:58:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125598350, "utc": "2026-11-19 21:59:58", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795125658371, "utc": "2026-11-19 22:00:58", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125728384, "utc": "2026-11-19 22:02:08", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795125788407, "utc": "2026-11-19 22:03:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125858426, "utc": "2026-11-19 22:04:18", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795125918444, "utc": "2026-11-19 22:05:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795125982539, "utc": "2026-11-19 22:06:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126042554, "utc": "2026-11-19 22:07:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126102560, "utc": "2026-11-19 22:08:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126162569, "utc": "2026-11-19 22:09:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126230588, "utc": "2026-11-19 22:10:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126290598, "utc": "2026-11-19 22:11:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126350604, "utc": "2026-11-19 22:12:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126410608, "utc": "2026-11-19 22:13:30", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126480636, "utc": "2026-11-19 22:14:40", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795126540647, "utc": "2026-11-19 22:15:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126600653, "utc": "2026-11-19 22:16:40", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126664622, "utc": "2026-11-19 22:17:44", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126724640, "utc": "2026-11-19 22:18:44", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126794672, "utc": "2026-11-19 22:19:54", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795126864698, "utc": "2026-11-19 22:21:04", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795126924702, "utc": "2026-11-19 22:22:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795126984718, "utc": "2026-11-19 22:23:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127044736, "utc": "2026-11-19 22:24:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127104742, "utc": "2026-11-19 22:25:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127164753, "utc": "2026-11-19 22:26:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127228770, "utc": "2026-11-19 22:27:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127288783, "utc": "2026-11-19 22:28:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127358807, "utc": "2026-11-19 22:29:18", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795127418833, "utc": "2026-11-19 22:30:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127483731, "utc": "2026-11-19 22:31:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127543743, "utc": "2026-11-19 22:32:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127611609, "utc": "2026-11-19 22:33:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127671721, "utc": "2026-11-19 22:34:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127731739, "utc": "2026-11-19 22:35:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127791748, "utc": "2026-11-19 22:36:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127851756, "utc": "2026-11-19 22:37:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795127921769, "utc": "2026-11-19 22:38:41", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795127981778, "utc": "2026-11-19 22:39:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128049868, "utc": "2026-11-19 22:40:49", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128116736, "utc": "2026-11-19 22:41:56", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128183393, "utc": "2026-11-19 22:43:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128251552, "utc": "2026-11-19 22:44:11", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128313185, "utc": "2026-11-19 22:45:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128373195, "utc": "2026-11-19 22:46:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128433220, "utc": "2026-11-19 22:47:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128493232, "utc": "2026-11-19 22:48:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128553252, "utc": "2026-11-19 22:49:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128613265, "utc": "2026-11-19 22:50:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128673281, "utc": "2026-11-19 22:51:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128733308, "utc": "2026-11-19 22:52:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128793334, "utc": "2026-11-19 22:53:13", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128861455, "utc": "2026-11-19 22:54:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128931087, "utc": "2026-11-19 22:55:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795128991104, "utc": "2026-11-19 22:56:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129051108, "utc": "2026-11-19 22:57:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129111114, "utc": "2026-11-19 22:58:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129171125, "utc": "2026-11-19 22:59:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129236078, "utc": "2026-11-19 23:00:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129296086, "utc": "2026-11-19 23:01:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129356091, "utc": "2026-11-19 23:02:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129426108, "utc": "2026-11-19 23:03:46", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795129486128, "utc": "2026-11-19 23:04:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129546156, "utc": "2026-11-19 23:05:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129606164, "utc": "2026-11-19 23:06:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129666170, "utc": "2026-11-19 23:07:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129734949, "utc": "2026-11-19 23:08:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129794958, "utc": "2026-11-19 23:09:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129854977, "utc": "2026-11-19 23:10:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129914994, "utc": "2026-11-19 23:11:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795129975004, "utc": "2026-11-19 23:12:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130035013, "utc": "2026-11-19 23:13:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130095031, "utc": "2026-11-19 23:14:55", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130165046, "utc": "2026-11-19 23:16:05", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795130232429, "utc": "2026-11-19 23:17:12", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130292443, "utc": "2026-11-19 23:18:12", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130352452, "utc": "2026-11-19 23:19:12", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130422474, "utc": "2026-11-19 23:20:22", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795130482493, "utc": "2026-11-19 23:21:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130542505, "utc": "2026-11-19 23:22:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130602524, "utc": "2026-11-19 23:23:22", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130671782, "utc": "2026-11-19 23:24:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130731855, "utc": "2026-11-19 23:25:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130801882, "utc": "2026-11-19 23:26:41", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795130861895, "utc": "2026-11-19 23:27:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130925042, "utc": "2026-11-19 23:28:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795130985048, "utc": "2026-11-19 23:29:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131045057, "utc": "2026-11-19 23:30:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131106980, "utc": "2026-11-19 23:31:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131166992, "utc": "2026-11-19 23:32:46", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131227409, "utc": "2026-11-19 23:33:47", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131294324, "utc": "2026-11-19 23:34:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131354333, "utc": "2026-11-19 23:35:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131414340, "utc": "2026-11-19 23:36:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131474351, "utc": "2026-11-19 23:37:54", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131544358, "utc": "2026-11-19 23:39:04", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795131614386, "utc": "2026-11-19 23:40:14", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795131674401, "utc": "2026-11-19 23:41:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131734406, "utc": "2026-11-19 23:42:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131794422, "utc": "2026-11-19 23:43:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131854501, "utc": "2026-11-19 23:44:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131914516, "utc": "2026-11-19 23:45:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795131975031, "utc": "2026-11-19 23:46:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132035047, "utc": "2026-11-19 23:47:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132095052, "utc": "2026-11-19 23:48:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132155061, "utc": "2026-11-19 23:49:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132215067, "utc": "2026-11-19 23:50:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132275075, "utc": "2026-11-19 23:51:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132335089, "utc": "2026-11-19 23:52:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132405104, "utc": "2026-11-19 23:53:25", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795132475138, "utc": "2026-11-19 23:54:35", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795132535148, "utc": "2026-11-19 23:55:35", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132602167, "utc": "2026-11-19 23:56:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132662175, "utc": "2026-11-19 23:57:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132722194, "utc": "2026-11-19 23:58:42", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132792209, "utc": "2026-11-19 23:59:52", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795132852224, "utc": "2026-11-20 00:00:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132912235, "utc": "2026-11-20 00:01:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795132972251, "utc": "2026-11-20 00:02:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133032265, "utc": "2026-11-20 00:03:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133092273, "utc": "2026-11-20 00:04:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133152287, "utc": "2026-11-20 00:05:52", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133218401, "utc": "2026-11-20 00:06:58", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133288420, "utc": "2026-11-20 00:08:08", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795133348427, "utc": "2026-11-20 00:09:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133408434, "utc": "2026-11-20 00:10:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133468454, "utc": "2026-11-20 00:11:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133528466, "utc": "2026-11-20 00:12:08", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133598476, "utc": "2026-11-20 00:13:18", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795133658481, "utc": "2026-11-20 00:14:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133718499, "utc": "2026-11-20 00:15:18", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133788524, "utc": "2026-11-20 00:16:28", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795133856747, "utc": "2026-11-20 00:17:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133916756, "utc": "2026-11-20 00:18:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795133979014, "utc": "2026-11-20 00:19:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134039028, "utc": "2026-11-20 00:20:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134099086, "utc": "2026-11-20 00:21:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134159098, "utc": "2026-11-20 00:22:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134219114, "utc": "2026-11-20 00:23:39", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134288744, "utc": "2026-11-20 00:24:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134348764, "utc": "2026-11-20 00:25:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134418786, "utc": "2026-11-20 00:26:58", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795134478816, "utc": "2026-11-20 00:27:58", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134541516, "utc": "2026-11-20 00:29:01", "event": "connected"}
+{"now": 1795134560895, "utc": "2026-11-20 00:29:20", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795134561947, "utc": "2026-11-20 00:29:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134563955, "utc": "2026-11-20 00:29:23", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134576627, "utc": "2026-11-20 00:29:36", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134588671, "utc": "2026-11-20 00:29:48", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134604679, "utc": "2026-11-20 00:30:04", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134641743, "utc": "2026-11-20 00:30:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134702884, "utc": "2026-11-20 00:31:42", "event": "connected"}
+{"now": 1795134928774, "utc": "2026-11-20 00:35:28", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795134940026, "utc": "2026-11-20 00:35:40", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795134945819, "utc": "2026-11-20 00:35:45", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134957867, "utc": "2026-11-20 00:35:57", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134965887, "utc": "2026-11-20 00:36:05", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795134981897, "utc": "2026-11-20 00:36:21", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795135013913, "utc": "2026-11-20 00:36:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795135074738, "utc": "2026-11-20 00:37:54", "event": "connected"}
+{"now": 1795135241125, "utc": "2026-11-20 00:40:41", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795135252180, "utc": "2026-11-20 00:40:52", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795135263209, "utc": "2026-11-20 00:41:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795135267220, "utc": "2026-11-20 00:41:07", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795135275236, "utc": "2026-11-20 00:41:15", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795135291255, "utc": "2026-11-20 00:41:31", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795135323266, "utc": "2026-11-20 00:42:03", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795135384395, "utc": "2026-11-20 00:43:04", "event": "connected"}
+{"now": 1795137558255, "utc": "2026-11-20 01:19:18", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795137559792, "utc": "2026-11-20 01:19:19", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795137571873, "utc": "2026-11-20 01:19:31", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795137585884, "utc": "2026-11-20 01:19:45", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795137593893, "utc": "2026-11-20 01:19:53", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795137609911, "utc": "2026-11-20 01:20:09", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795137641927, "utc": "2026-11-20 01:20:41", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795137702278, "utc": "2026-11-20 01:21:42", "event": "connected"}
+{"now": 1795138378717, "utc": "2026-11-20 01:32:58", "event": "disconnected", "why": "ConnectionClosedError: no close frame received or sent"}
+{"now": 1795138389758, "utc": "2026-11-20 01:33:09", "event": "disconnected", "why": "TimeoutError: timed out during opening handshake"}
+{"now": 1795138394376, "utc": "2026-11-20 01:33:14", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795138406399, "utc": "2026-11-20 01:33:26", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795138414415, "utc": "2026-11-20 01:33:34", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795138430420, "utc": "2026-11-20 01:33:50", "event": "disconnected", "why": "gaierror: [Errno 11001] getaddrinfo failed"}
+{"now": 1795138462769, "utc": "2026-11-20 01:34:22", "event": "connected"}

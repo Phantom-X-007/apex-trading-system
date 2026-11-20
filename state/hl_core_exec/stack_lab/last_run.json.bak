@@ -1,0 +1,36 @@
+{
+ "ran": "2026-11-20T00:30:42.075002",
+ "status": "traded",
+ "trigger": "sleeves",
+ "hedge_gap": 0.0,
+ "failed": 0,
+ "margin_use": 0.474,
+ "isolated_cash": 0.0,
+ "delisted_legs": [],
+ "idle_cash": 0.0,
+ "usdc_rates": {
+  "supply": 0.0279503536,
+  "borrow": 0.05
+ },
+ "fade_legs": 0,
+ "margin_fit": {
+  "fade": 1.0,
+  "extra": 1.0,
+  "carry": 1.0
+ },
+ "net_cap": {
+  "crypto": 1.0,
+  "xyz": 1.0
+ },
+ "funding_stopped": [],
+ "funding_paid": -61.88,
+ "notes": [
+  "funding owed for 60 coin(s), charged next pass (SettledUnavailable)",
+  "bayes_band: 20 coins without fresh bars this hour"
+ ],
+ "last_traded": "2026-11-20T00:30:42.075002",
+ "extra_applied": {},
+ "exits_due": {},
+ "margin_trigger": 0.9,
+ "margin_use_coinlev": 0.495
+}

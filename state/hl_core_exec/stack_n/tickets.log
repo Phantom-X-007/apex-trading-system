@@ -300,3 +300,5 @@
   ORDER 31/33 PASS: SELL 0.0651619 ZEC at about 909.515, $59.27 (0.6% of equity), market IOC, opens a short toward -0.0059
   ORDER 32/33 PASS: SELL 41.0897 ZRO at about 1.3861, $56.95 (0.6% of equity), market IOC, adds to a short toward -0.0171
   ORDER 33/33 PASS: BUY 14972.8 kPEPE at about 0.00373, $55.85 (0.6% of equity), market IOC, adds to a long toward +0.0131
+2026-11-20T01:21:54.382432 state\hl_core_exec\stack_n hlcore-2026-11-18-2026112001 paper: 1 order(s), equity $10,046.70, day loss -0.08% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/1 PASS: SELL 0.467415 HYPE at about 66.3725, $31.02 (0.3% of equity), market IOC, adds to a short toward -1.0022

@@ -1,13 +1,13 @@
 {
-  "last_attempt": "2026-11-19T02:02:06+00:00",
-  "last_ok": "2026-11-19T02:02:06+00:00",
+  "last_attempt": "2026-11-20T02:02:07+00:00",
+  "last_ok": "2026-11-20T02:02:07+00:00",
   "consecutive_errors": 0,
-  "equity": 101664.33,
-  "last_bar": "2026-11-19 01:00:00",
+  "equity": 102206.95,
+  "last_bar": "2026-11-20 01:00:00",
   "warnings": [
-    "stale coin TON: last bar 2026-06-15 09:00:00, 3760 h behind the others, skipped (delisted?)"
+    "stale coin TON: last bar 2026-06-15 09:00:00, 3784 h behind the others, skipped (delisted?)"
   ],
-  "trades": 0,
+  "trades": 4,
   "last_error": "2026-11-19T00:01:32+00:00",
   "error": "URLError(gaierror(11001, 'getaddrinfo failed'))"
 }

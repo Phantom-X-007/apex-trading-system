@@ -266,3 +266,5 @@
   ORDER 23/25 PASS: BUY 60.4571 SUI at about 0.71492, $43.22 (0.4% of equity), market IOC, adds to a long toward +0.0282
   ORDER 24/25 PASS: SELL 0.0656511 ZEC at about 909.33, $59.70 (0.6% of equity), market IOC, opens a short toward -0.0059
   ORDER 25/25 PASS: BUY 15076.1 kPEPE at about 0.003729, $56.22 (0.6% of equity), market IOC, adds to a long toward +0.0131
+2026-11-20T01:21:51.425212 state\hl_core_exec\stack_c hlcore-2026-11-18-2026112001 paper: 1 order(s), equity $10,137.81, day loss -0.10% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/1 PASS: SELL 0.737572 HYPE at about 66.3725, $48.95 (0.5% of equity), market IOC, adds to a short toward -1.0294

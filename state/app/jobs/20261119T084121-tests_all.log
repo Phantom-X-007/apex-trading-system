@@ -1,0 +1,156 @@
+........................................................................ [  2%]
+ss.....s................................................................ [  4%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+........................s......................s........................ [ 12%]
+........................................................................ [ 14%]
+........................................................................ [ 17%]
+........................................................................ [ 19%]
+........................................................................ [ 22%]
+........................................................................ [ 24%]
+........................................................................ [ 27%]
+........................................................................ [ 29%]
+........................................................................ [ 32%]
+........................................................................ [ 34%]
+........................................................................ [ 37%]
+........................................................................ [ 39%]
+........................................................................ [ 41%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 49%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 56%]
+......................................sssssssssssss..................... [ 59%]
+........................................................................ [ 61%]
+........................................................................ [ 64%]
+.............................................................s.......... [ 66%]
+........................................................................ [ 69%]
+........................................................................ [ 71%]
+...............FFF...................................................... [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 79%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+........................................................................ [ 88%]
+........................................................................ [ 91%]
+........................................................................ [ 93%]
+........................................................................ [ 96%]
+........................................................................ [ 98%]
+...................................                                      [100%]
+================================== FAILURES ===================================
+_ test_a_copy_that_runs_every_hour_but_has_not_traded_for_hours_is_reported_with_how_long_and_why _
+
+sys_dir = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1373/test_a_copy_that_runs_every_ho0')
+
+    def test_a_copy_that_runs_every_hour_but_has_not_traded_for_hours_is_reported_with_how_long_and_why(sys_dir):
+        kw, now = _setup(sys_dir)
+        why = "TESTNET NOT STARTED, paper only: Refused: could not read the account's margin mode (ConnectionError)"
+        _testnet_copy(kw, now, {"ran": (now - pd.Timedelta(minutes=20)).isoformat(), "status": "fallback_paper", "reason": why,
+                                "last_ok": (now - pd.Timedelta(hours=12, minutes=20)).isoformat()})
+        lines, bad = hl_status.check(**kw, commit_gb=30.0)
+        assert not any("has not run for" in b for b in bad)            # `ran` is fresh: the old check stays silent, which was the gap
+        hit = [b for b in bad if "alive but has not completed an ok pass for 12 h" in b]
+>       assert len(hit) == 1 and "fallback_paper" in hit[0] and "margin mode (ConnectionError)" in hit[0]
+E       assert (0 == 1)
+E        +  where 0 = len([])
+
+C:\Users\User\apex-trading-system\tests\test_outage_fixes.py:252: AssertionError
+________ test_a_failed_hourly_step_is_reported_until_it_next_succeeds _________
+
+sys_dir = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1373/test_a_failed_hourly_step_is_r0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000015E66C33380>
+
+    def test_a_failed_hourly_step_is_reported_until_it_next_succeeds(sys_dir, monkeypatch):
+        kw, _ = _setup(sys_dir)
+        spec = importlib.util.spec_from_file_location("fund_tick_for_steps", REPO / "scripts" / "fund_tick.py")
+        ft = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ft)
+        monkeypatch.chdir(sys_dir)                                    # the script moves to the checkout when loaded
+        health = kw["shadow"].parent / "health.json"
+        monkeypatch.setattr(ft, "HEALTH", health)
+    
+        def good():
+            return {"ok": 1}
+    
+        def broken():
+            raise ConnectionError("https://example.invalid/secret could not be reached")
+    
+        def slow():
+            raise ft.TimedOut("killed after 60 s")
+        ft.isolated("stack", good)
+        assert not health.exists()                                     # nothing failing: the tick writes nothing new
+        health.write_text(json.dumps({"last_ok": "2026-11-18T01:06:40+00:00", "consecutive_errors": 0}))
+        ft.isolated("stack", good)
+        assert json.loads(health.read_text()) == {"last_ok": "2026-11-18T01:06:40+00:00", "consecutive_errors": 0}
+        ft.isolated("stack_combo", broken)
+        ft.isolated("fwd_desk", slow)
+        ft.isolated("stack_combo", broken)
+        h = json.loads(health.read_text())
+        assert h["last_ok"] == "2026-11-18T01:06:40+00:00"             # the tick's own health figures are kept
+        assert h["failed_steps"]["stack_combo"]["type"] == "ConnectionError" and h["failed_steps"]["stack_combo"]["count"] == 2
+        assert h["failed_steps"]["fwd_desk"]["type"] == "TimedOut" and "secret" not in health.read_text()
+        ft.write_health(True, {"reason": "ok"})                        # the tick's own write keeps them
+        assert set(json.loads(health.read_text())["failed_steps"]) == {"stack_combo", "fwd_desk"}
+        bad = hl_status.check(**kw, commit_gb=30.0)[1]
+        at = h["failed_steps"]["stack_combo"]["at"][:16]
+>       assert any(b.startswith(f"hourly step stack_combo failed at {at} UTC (ConnectionError), 2 hours in a row") for b in bad)
+E       assert False
+E        +  where False = any(<generator object test_a_failed_hourly_step_is_reported_until_it_next_succeeds.<locals>.<genexpr> at 0x0000015E7B0D6E30>)
+
+C:\Users\User\apex-trading-system\tests\test_outage_fixes.py:292: AssertionError
+---------------------------- Captured stdout call -----------------------------
+stack {"ok": 1}
+stack {"ok": 1}
+stack_combo failed
+fwd_desk timed out: killed after 60 s
+stack_combo failed
+---------------------------- Captured stderr call -----------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\apex-trading-system\scripts\fund_tick.py", line 221, in isolated
+    print(label, json.dumps(fn(), default=str)[:800])
+                            ~~^^
+  File "C:\Users\User\apex-trading-system\tests\test_outage_fixes.py", line 272, in broken
+    raise ConnectionError("https://example.invalid/secret could not be reached")
+ConnectionError: https://example.invalid/secret could not be reached
+Traceback (most recent call last):
+  File "C:\Users\User\apex-trading-system\scripts\fund_tick.py", line 221, in isolated
+    print(label, json.dumps(fn(), default=str)[:800])
+                            ~~^^
+  File "C:\Users\User\apex-trading-system\tests\test_outage_fixes.py", line 272, in broken
+    raise ConnectionError("https://example.invalid/secret could not be reached")
+ConnectionError: https://example.invalid/secret could not be reached
+_____________ test_the_tick_script_keeps_its_windows_line_endings _____________
+
+    def test_the_tick_script_keeps_its_windows_line_endings():
+        raw = (REPO / "scripts" / "fund_tick.py").read_bytes()
+>       assert raw.count(b"\r\n") == raw.count(b"\n") > 400
+E       assert 0 == 522
+E        +  where 0 = <built-in method count of bytes object at 0x0000015E79ECB020>(b'\r\n')
+E        +    where <built-in method count of bytes object at 0x0000015E79ECB020> = b'"""One hourly cycle of the fund, for Windows Task Scheduler (HH:06:30, after the paper book\'s HH:01:30).\n\nReplace...ception:\n            traceback.print_exc()\n        sys.exit(1)\n    finally:\n        LOCK.unlink(missing_ok=True)\n'.count
+E        +  and   522 = <built-in method count of bytes object at 0x0000015E79ECB020>(b'\n')
+E        +    where <built-in method count of bytes object at 0x0000015E79ECB020> = b'"""One hourly cycle of the fund, for Windows Task Scheduler (HH:06:30, after the paper book\'s HH:01:30).\n\nReplace...ception:\n            traceback.print_exc()\n        sys.exit(1)\n    finally:\n        LOCK.unlink(missing_ok=True)\n'.count
+
+tests\test_outage_fixes.py:303: AssertionError
+============================== warnings summary ===============================
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_outage_fixes.py::test_a_copy_that_runs_every_hour_but_has_not_traded_for_hours_is_reported_with_how_long_and_why
+FAILED tests/test_outage_fixes.py::test_a_failed_hourly_step_is_reported_until_it_next_succeeds
+FAILED tests/test_outage_fixes.py::test_the_tick_script_keeps_its_windows_line_endings
+3 failed, 2893 passed, 19 skipped, 112 warnings in 1173.83s (0:19:33)

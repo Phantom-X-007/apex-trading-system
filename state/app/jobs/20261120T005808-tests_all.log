@@ -1,0 +1,86 @@
+........................................................................ [  2%]
+ss.....s................................................................ [  4%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+...............................s......................s................. [ 12%]
+........................................................................ [ 14%]
+........................................................................ [ 16%]
+........................................................................ [ 19%]
+........................................................................ [ 21%]
+........................................................................ [ 24%]
+........................................................................ [ 26%]
+........................................................................ [ 29%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 38%]
+........................................................................ [ 41%]
+........................................................................ [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 53%]
+........................................................................ [ 55%]
+....................................................................ssss [ 58%]
+sssssssss............................................................... [ 60%]
+........................................................................ [ 62%]
+........................................................................ [ 65%]
+............................s........................................... [ 67%]
+........................................................................ [ 70%]
+........................................................................ [ 72%]
+........................................................................ [ 74%]
+........................................................................ [ 77%]
+........................................................................ [ 79%]
+........................................................................ [ 82%]
+........................................................................ [ 84%]
+...............................................................F........ [ 87%]
+........................................................................ [ 89%]
+........................................................................ [ 91%]
+........................................................................ [ 94%]
+........................................................................ [ 96%]
+........................................................................ [ 99%]
+..........................                                               [100%]
+================================== FAILURES ===================================
+_ test_with_no_switch_file_a_cycle_reads_and_sends_nothing_for_stops_and_its_records_are_what_they_were _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1379/test_with_no_switch_file_a_cyc0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000013FC2E2B9A0>
+
+    def test_with_no_switch_file_a_cycle_reads_and_sends_nothing_for_stops_and_its_records_are_what_they_were(tmp_path, monkeypatch):
+        """The default: no EXCH_STOPS file, nothing recorded as resting. The cycle must be the one it was before the stops were wired in."""
+        assert not tc.STOPS_SWITCH.exists() and not tn.stops_on()
+        plain = X.FakeEx()
+        before = X.tn_run(tmp_path / "plain", plain)                   # the stand-in with no stop methods at all: it could not serve one
+        for name in ("sync", "cancel_all", "resting", "foreign", "plan"):
+            monkeypatch.setattr(xs, name, lambda *a, **k: pytest.fail("the exchange-side stops ran with no EXCH_STOPS file"))
+        ex = StopEx()
+        r = X.tn_run(tmp_path, ex)
+        assert r["status"] == "traded" and r["failed"] == 0 and r["testnet"]["status"] == "ok"
+        assert "exch_stops" not in r["testnet"] and "stops_s" not in r["testnet"]["timing"] and "exch_stops" not in status(tmp_path)
+        assert not tmp_path.joinpath(*STATE, xs.STATUS).exists() and not ex.stops and not ex.log and ex.stop_reads == 0
+>       assert ex.own_reads == 2                                       # the start check and the snapshot after the cycle, as before
+        ^^^^^^^^^^^^^^^^^^^^^^^^
+E       assert 3 == 2
+E        +  where 3 = <tests.test_testnet_exch_stops.StopEx object at 0x0000013FC353C440>.own_reads
+
+tests\test_testnet_exch_stops.py:89: AssertionError
+============================== warnings summary ===============================
+tests/test_exit_learn.py: 9 warnings
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_testnet_exch_stops.py::test_with_no_switch_file_a_cycle_reads_and_sends_nothing_for_stops_and_its_records_are_what_they_were
+1 failed, 2958 passed, 19 skipped, 121 warnings in 1319.82s (0:21:59)

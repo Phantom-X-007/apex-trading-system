@@ -1,0 +1,40 @@
+{
+  "last_attempt": "2026-11-20T01:06:56+00:00",
+  "last_ok": "2026-11-20T01:06:56+00:00",
+  "consecutive_errors": 0,
+  "reason": "ok",
+  "failed_orders": 0,
+  "equity": 102958.54,
+  "last_error": "2026-11-20T00:20:12+00:00",
+  "error": "URLError(gaierror(11001, 'getaddrinfo failed'))",
+  "failed_steps": {
+    "hl_core_exec": {
+      "at": "2026-11-20T01:20:40+00:00",
+      "type": "RuntimeError",
+      "count": 12,
+      "net": true
+    },
+    "fwd_desk": {
+      "at": "2026-11-20T00:48:31+00:00",
+      "type": "TimedOut",
+      "count": 11
+    },
+    "hl_books": {
+      "at": "2026-11-20T01:19:19+00:00",
+      "type": "ConnectionError",
+      "count": 5,
+      "net": true
+    },
+    "hl_xyz": {
+      "at": "2026-11-20T01:32:59+00:00",
+      "type": "ConnectionError",
+      "count": 2,
+      "net": true
+    }
+  },
+  "clock": {
+    "skew_s": 0.09,
+    "at": "2026-11-20T01:41:46",
+    "prev_skew_s": 0.9
+  }
+}
