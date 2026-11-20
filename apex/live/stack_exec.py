@@ -1413,8 +1413,33 @@ def _max_carry(now, state: Path = STATE_MAX, equity=None, book=None):
     return dynamic.combo_carry(now, state=state, equity=equity, book=book)
 
 
+# stack_core (HL_EDGE section 109, owner 2026-11-20: "carry 3x + bayes_band"): hl_core's carry targets with the carry leg at 3x (cluster 54's
+# core_turbo_30 level, throttled by its rule, x max(0, 1 - drawdown / 25 %)), the HYPE hedge, the weekend fade, and one trend sleeve,
+# bayes_band at 0.25. The other trend books moved 0.98-1.00 with it over 9-19 Nov, so they are not added; macro, ML and unlocks are out.
+STATE_CORE = Path("state/hl_core_exec/stack_core")
+CORE_CARRY_MULT = 3.0
+CORE_BAND_WEIGHT = 0.25
+
+
+def _core_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    """stack_core's one added sleeve: bayes_band at CORE_BAND_WEIGHT."""
+    from ..fund.estate_shadow import bayes_band_extras
+    return bayes_band_extras(now, weight=CORE_BAND_WEIGHT)
+
+
+def _core_carry(now, state: Path = STATE_CORE, equity=None, book=None):
+    """stack_core's carry lever: CORE_CARRY_MULT, throttled by the book's own drawdown (cluster 54's rule, dynamic.throttle)."""
+    from . import dynamic
+    t = dynamic.throttle(state, equity if dynamic._same_book(Path(state), book) else None)
+    m = CORE_CARRY_MULT * t
+    return m, f"carry at {CORE_CARRY_MULT:.1f}x" + (f", throttled to {m:.2f}x by the drawdown" if t < 1 else "")
+
+
 def runner_args(name: str) -> dict:
     """run's arguments for each runner, by the name of its state folder."""
+    if name == "stack_core":
+        return dict(state=STATE_CORE, targets_path=hx.TARGETS, extras=_core_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
+                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, carry_scale=_core_carry)
     if name == "stack_lab":
         return dict(state=STATE_LAB, targets_path=TARGETS_C, extras=_lab_extras, limits=LIMITS_MAX, net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP))
     if name == "stack_max":
@@ -1453,10 +1478,10 @@ SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
 
 
 def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None,
-           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False, combo: bool = False) -> dict:
+           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False, combo: bool = False, core: bool = False) -> dict:
     """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
     from . import stack_testnet
-    name = "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
+    name = "stack_core" if core else "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
     kw = runner_args(name)
     if (maxed or max1k or everything or best or dyn or combo) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}

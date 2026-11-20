@@ -28,8 +28,8 @@ TESTNET_SUB = "testnet"
 # cuts it back when it passes the trigger (stack_exec.MARGIN_CAP), which a runner's last_run.json names as margin_trigger when it does.
 MODEL_MARGIN_TARGET = 0.80
 MODEL_MARGIN_TRIGGER = 0.90
-RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
-TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
+RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo", "stack_core")
+TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo", "stack_core")
 LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "quiet_alert", "fullrate", "twin_exec", "mainnet")
 LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit watch", "hl_outcomes_trades": "Outcome trade feed",
               "hl_outcomes_record": "Outcome book recorder", "quiet_alert": "Mainnet quiet watch", "fullrate": "Full-rate quote recorder",
@@ -1129,6 +1129,8 @@ STACKS = [
      MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend"]),
     ("stack_all", "Every running part that has held up: stack_max's eight plus the two chassis trend rules. Kept on paper as the tested-only comparison.",
      MAX8 + ["chassis_robot_breakout", "chassis_refined_gold"]),
+    ("stack_core", "The core with the carry at 3x and one trend sleeve: carry, the HYPE hedge, the weekend fade and bayes_band at 0.25 (HL_EDGE 109).",
+     CORE3 + ["bayes_band"]),
     ("stack_max", "The eight-part book: carry and unlocks netted, the HYPE hedge, the weekend fade, trend, ML, macro and bayes_band.", MAX8),
     ("stack_max_1k", "stack_max concentrated onto the legs a $1,000 account can hold.", MAX8),
     ("stack_lab", "The three core books with carry capped at 5 % a coin, plus bayes_band.", CORE3 + ["bayes_band"]),

@@ -139,6 +139,16 @@ def latency():
     return limited("import json; from apex.app import latency_log; print(json.dumps(latency_log.record(), default=str))", 150)
 
 
+def stack_core_limits():
+    from apex.live import stack_exec
+    return stack_exec.hourly(limits_only=True, core=True)
+
+
+def stack_core():
+    from apex.live import stack_exec
+    return stack_exec.hourly(core=True)              # carry at 3x, the hedge, the fade and bayes_band at 0.25 (HL_EDGE 109)
+
+
 def stack_lab():
     from apex.live import stack_exec
     return stack_exec.hourly(lab=True)               # paper (testnet copy only if APEX_STACK_TESTNET names it): full_stack_c plus the strategy lab's five rules
@@ -269,7 +279,7 @@ def daily_summary():
 
 # estate before the stack passes (as fund_tick since fix/laneF): their bayes_band, chassis and superatr sleeves read the bars it refreshes,
 # and after them they traded an hour late. mainnet_readiness and notices after profit_lock, daily_summary last, as on the PC.
-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "estate": estate, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "mainnet_readiness": mainnet_readiness, "notices": notices, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health, "daily_summary": daily_summary}
+STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "stack_core_limits": stack_core_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "estate": estate, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "mainnet_readiness": mainnet_readiness, "notices": notices, "stack_lab": stack_lab, "stack_core": stack_core, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health, "daily_summary": daily_summary}
 
 
 def _now_iso() -> str:

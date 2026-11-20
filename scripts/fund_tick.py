@@ -307,6 +307,11 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(limits_only=True, lab=True)
         isolated("stack_lab_limits", stack_lab_limits)
+
+        def stack_core_limits():
+            from apex.live import stack_exec
+            return stack_exec.hourly(limits_only=True, core=True)
+        isolated("stack_core_limits", stack_core_limits)
         isolated("mainnet_quiet", mainnet_quiet)                       # before the older fund cycle, which can raise and end the tick
 
         fund_rec: dict = {}
@@ -440,6 +445,11 @@ if __name__ == "__main__":
             from apex.live import stack_exec
             return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, as above
         isolated("stack_lab", stack_lab)
+
+        def stack_core():
+            from apex.live import stack_exec
+            return stack_exec.hourly(core=True)                        # carry at 3x, the hedge, the fade and bayes_band at 0.25 (HL_EDGE 109)
+        isolated("stack_core", stack_core)
 
         def ledger():
             """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.

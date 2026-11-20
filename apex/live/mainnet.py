@@ -693,6 +693,12 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
     from . import dynamic
     from . import stack_exec as se
     from . import hl_core_exec as hx
+    if cfg.get("runner") == "stack_core":
+        from ..desk.risk import RiskLimits
+        limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
+        carry = lambda now, state=BOOK, equity=None, book=None: se._core_carry(now, state=state, equity=equity, book=book)
+        return dict(targets_path=hx.TARGETS, extras=se._core_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
+                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
     if cfg.get("runner") == "stack":
         from ..desk.risk import RiskLimits
         limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)

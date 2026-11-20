@@ -918,3 +918,11 @@ def test_the_stack_runner_trades_the_core_alone_on_mainnet():
     assert kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03 and kw["limits"].max_gross <= 2.0
     assert M.run_kwargs(cfg, preview=True)["extras"](NOW) == ({}, [])
     assert M.run_kwargs({**cfg, "runner": "stack_combo"})["extras"] is M.mainnet_extras
+
+
+def test_the_stack_core_runner_on_mainnet_keeps_the_pilot_limits():
+    """HL_EDGE 109: carry at 3x throttled on the mainnet book's own drawdown, bayes_band at 0.25, the pilot's 2x / 25 % / 4x and stops."""
+    from apex.live import hl_core_exec as hx, stack_exec as se
+    kw = M.run_kwargs({**M.config(), "runner": "stack_core"})
+    assert kw["targets_path"] == hx.TARGETS and kw["extras"] is se._core_extras and kw["hedge"] is False
+    assert kw["limits"].max_gross <= 2.0 and kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03

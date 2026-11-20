@@ -1363,3 +1363,22 @@ def test_stack_max_carries_stack_combos_carry_lever(monkeypatch):
     assert se._max_carry(pd.Timestamp("2026-11-19 06:00"))[0] == 1.5 and seen["state"] == se.STATE_MAX
     kw = se._carry_kw(se._max_carry, lambda: 123.0, se.STATE_MAX)
     assert kw == {"equity": 123.0, "book": se.STATE_MAX}
+
+
+def test_stack_core_is_the_carry_at_3x_the_hedge_the_fade_and_bayes_band_at_a_quarter():
+    """HL_EDGE 109: hl_core's targets, the carry leg at CORE_CARRY_MULT throttled by the drawdown rule, bayes_band at 0.25, stack_max's caps."""
+    from apex.live import hl_core_exec as hx
+    kw = s.runner_args("stack_core")
+    assert kw["state"] == s.STATE_CORE and kw["targets_path"] == hx.TARGETS and kw["extras"] is s._core_extras
+    assert kw["carry_scale"] is s._core_carry and kw["limits"] == s.LIMITS_MAX and kw["cut_order"] == s.MAX_CUT_ORDER
+    assert s.CORE_CARRY_MULT == 3.0 and s.CORE_BAND_WEIGHT == 0.25
+    from apex.live import stack_testnet as tn
+    assert "stack_core" in tn.RUNNERS
+
+
+def test_stack_core_carry_is_cut_by_its_own_drawdown(tmp_path):
+    (tmp_path / "risk.json").write_text('{"peak": 100.0}')
+    k, note = s._core_carry(None, state=tmp_path, equity=100.0, book=tmp_path)
+    assert k == 3.0
+    k, note = s._core_carry(None, state=tmp_path, equity=95.0, book=tmp_path)    # 5 % down: x (1 - 0.05 / 0.25) = 0.8
+    assert abs(k - 2.4) < 1e-9 and "throttled" in note
