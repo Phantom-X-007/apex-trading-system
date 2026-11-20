@@ -681,6 +681,9 @@ def mainnet_carry(now: pd.Timestamp, state: Path = BOOK, equity: Optional[float]
     return m * t, f"mainnet carry at {m:.2f}x (owner-approved)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
 
 
+MAINNET_CORE_CARRY_MULT = 3.0     # the owner's pick for the $5k pilot (HL_EDGE 109); the paper and testnet stack_core run at stack_exec.CORE_CARRY_MULT
+
+
 def no_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     """The stack runner's added sleeves: none."""
     return {}, []
@@ -696,7 +699,7 @@ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
     if cfg.get("runner") == "stack_core":
         from ..desk.risk import RiskLimits
         limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
-        carry = lambda now, state=BOOK, equity=None, book=None: se._core_carry(now, state=state, equity=equity, book=book)
+        carry = lambda now, state=BOOK, equity=None, book=None: se._core_carry(now, state=state, equity=equity, book=book, mult=MAINNET_CORE_CARRY_MULT)
         return dict(targets_path=hx.TARGETS, extras=se._core_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
                     net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
     if cfg.get("runner") == "stack":

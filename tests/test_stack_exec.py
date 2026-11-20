@@ -1371,7 +1371,7 @@ def test_stack_core_is_the_carry_at_3x_the_hedge_the_fade_and_bayes_band_at_a_qu
     kw = s.runner_args("stack_core")
     assert kw["state"] == s.STATE_CORE and kw["targets_path"] == hx.TARGETS and kw["extras"] is s._core_extras
     assert kw["carry_scale"] is s._core_carry and kw["limits"] == s.LIMITS_MAX and kw["cut_order"] == s.MAX_CUT_ORDER
-    assert s.CORE_CARRY_MULT == 3.0 and s.CORE_BAND_WEIGHT == 0.25
+    assert s.CORE_CARRY_MULT == 5.0 and s.CORE_BAND_WEIGHT == 0.25 and kw["hedge"] is False
     from apex.live import stack_testnet as tn
     assert "stack_core" in tn.RUNNERS
 
@@ -1379,6 +1379,7 @@ def test_stack_core_is_the_carry_at_3x_the_hedge_the_fade_and_bayes_band_at_a_qu
 def test_stack_core_carry_is_cut_by_its_own_drawdown(tmp_path):
     (tmp_path / "risk.json").write_text('{"peak": 100.0}')
     k, note = s._core_carry(None, state=tmp_path, equity=100.0, book=tmp_path)
-    assert k == 3.0
+    assert k == 5.0
     k, note = s._core_carry(None, state=tmp_path, equity=95.0, book=tmp_path)    # 5 % down: x (1 - 0.05 / 0.25) = 0.8
-    assert abs(k - 2.4) < 1e-9 and "throttled" in note
+    assert abs(k - 4.0) < 1e-9 and "throttled" in note
+    assert s._core_carry(None, state=tmp_path, equity=100.0, book=tmp_path, mult=3.0)[0] == 3.0

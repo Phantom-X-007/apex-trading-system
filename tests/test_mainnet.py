@@ -926,3 +926,4 @@ def test_the_stack_core_runner_on_mainnet_keeps_the_pilot_limits():
     kw = M.run_kwargs({**M.config(), "runner": "stack_core"})
     assert kw["targets_path"] == hx.TARGETS and kw["extras"] is se._core_extras and kw["hedge"] is False
     assert kw["limits"].max_gross <= 2.0 and kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03
+    assert M.MAINNET_CORE_CARRY_MULT == 3.0

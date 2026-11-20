@@ -1416,8 +1416,11 @@ def _max_carry(now, state: Path = STATE_MAX, equity=None, book=None):
 # stack_core (HL_EDGE section 109, owner 2026-11-20: "carry 3x + bayes_band"): hl_core's carry targets with the carry leg at 3x (cluster 54's
 # core_turbo_30 level, throttled by its rule, x max(0, 1 - drawdown / 25 %)), the HYPE hedge, the weekend fade, and one trend sleeve,
 # bayes_band at 0.25. The other trend books moved 0.98-1.00 with it over 9-19 Nov, so they are not added; macro, ML and unlocks are out.
+# Amended 2026-11-20 06:00 (owner: "yes 5x on test net max it out"): the carry at 5x on paper and the testnet copy, and no HYPE hedge, so the
+# margin fit (which sizes the book against the HYPE the hedge holds) no longer cuts the lever: the book rests on the account's cash, as the
+# mainnet pilot's does. The mainnet pilot keeps 3x (mainnet.MAINNET_CORE_CARRY_MULT) and its own 2x gross cap.
 STATE_CORE = Path("state/hl_core_exec/stack_core")
-CORE_CARRY_MULT = 3.0
+CORE_CARRY_MULT = 5.0
 CORE_BAND_WEIGHT = 0.25
 
 
@@ -1427,19 +1430,20 @@ def _core_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
     return bayes_band_extras(now, weight=CORE_BAND_WEIGHT)
 
 
-def _core_carry(now, state: Path = STATE_CORE, equity=None, book=None):
-    """stack_core's carry lever: CORE_CARRY_MULT, throttled by the book's own drawdown (cluster 54's rule, dynamic.throttle)."""
+def _core_carry(now, state: Path = STATE_CORE, equity=None, book=None, mult: Optional[float] = None):
+    """stack_core's carry lever: CORE_CARRY_MULT (or mult), throttled by the book's own drawdown (cluster 54's rule, dynamic.throttle)."""
     from . import dynamic
+    k = CORE_CARRY_MULT if mult is None else float(mult)
     t = dynamic.throttle(state, equity if dynamic._same_book(Path(state), book) else None)
-    m = CORE_CARRY_MULT * t
-    return m, f"carry at {CORE_CARRY_MULT:.1f}x" + (f", throttled to {m:.2f}x by the drawdown" if t < 1 else "")
+    m = k * t
+    return m, f"carry at {k:.1f}x" + (f", throttled to {m:.2f}x by the drawdown" if t < 1 else "")
 
 
 def runner_args(name: str) -> dict:
     """run's arguments for each runner, by the name of its state folder."""
     if name == "stack_core":
         return dict(state=STATE_CORE, targets_path=hx.TARGETS, extras=_core_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
-                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, carry_scale=_core_carry)
+                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, carry_scale=_core_carry, hedge=False)
     if name == "stack_lab":
         return dict(state=STATE_LAB, targets_path=TARGETS_C, extras=_lab_extras, limits=LIMITS_MAX, net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP))
     if name == "stack_max":
