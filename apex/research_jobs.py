@@ -70,16 +70,24 @@ def command(entry: str) -> Optional[List[str]]:
     return None
 
 
+def _queued() -> list:
+    return [ln.strip() for ln in QUEUE.read_text(encoding="utf-8").splitlines() if ln.strip()] if QUEUE.exists() else []
+
+
 def main() -> int:
+    """Runs the queue from the top until it is empty. The file is read again before each study and after it, so entries added while a
+    study runs are run too and never lost (2026-11-20: five were queued during an 8-hour download and the old rewrite dropped them)."""
     LOGS.mkdir(parents=True, exist_ok=True)
-    entries = [ln.strip() for ln in QUEUE.read_text(encoding="utf-8").splitlines() if ln.strip()] if QUEUE.exists() else []
-    if not entries:
+    if not _queued():
         print("research queue is empty")
         return 0
-    left = list(entries)
-    for e in entries:
+    done = 0
+    while True:
+        now = _queued()
+        if not now or done >= 200:                                   # 200: a queue that refills itself cannot run forever
+            break
+        e = now[0]
         cmd = command(e)
-        left.remove(e)
         if cmd is None:
             print(f"refused: {e!r} is not a known study or form")
         else:
@@ -92,7 +100,11 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     rc = "timeout"
             print(f"  done in {time.time() - t0:.0f} s, exit {rc}", flush=True)
-        QUEUE.write_text("".join(x + "\n" for x in left), encoding="utf-8")
+        after = _queued()
+        if e in after:
+            after.remove(e)
+        QUEUE.write_text("".join(x + "\n" for x in after), encoding="utf-8")
+        done += 1
     return 0
 
 
