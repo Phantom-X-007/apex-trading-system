@@ -18,6 +18,16 @@ def no_owner_exch_stops(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_owner_close_switches(monkeypatch, tmp_path_factory):
+    """The owner's state/testnet/SWEEP_SPLIT and RESTING_CLOSES must not reach a test (2026-11-20: with both on the PC, a test of a
+    cycle with no stop switch saw the sweep and the resting closes act). Each test starts with both off unless it creates the file."""
+    from apex.live import stack_testnet as tn
+    d = tmp_path_factory.mktemp("close_switches")
+    monkeypatch.setattr(tn, "SWEEP_SWITCH", d / "SWEEP_SPLIT")
+    monkeypatch.setattr(tn, "RESTING_SWITCH", d / "RESTING_CLOSES")
+
+
+@pytest.fixture(autouse=True)
 def no_owner_alerts(monkeypatch, tmp_path_factory):
     """The owner's phone-alert topic (state/app/alerts.json) must not reach a test: once it was set up, a test of the alert path
     read it and sent a real "recorder stopped" push (2026-11-17). Each test starts with no alert config unless it writes its own."""
