@@ -2175,6 +2175,11 @@ def main(argv=None) -> int:
         at = now.floor("h") + pd.Timedelta(minutes=LOOP_MINUTE)
         nxt = at if at > now else at + pd.Timedelta(hours=1)
         retries = retries + 1 if network_fallback(r) else 0
+        if retries:
+            http_keepalive.reset()                                 # a socket or session left broken by the drop is not used again
+        if retries > NET_RETRIES:                                  # an hour and more of it: this process may be what is broken (2026-11-19:
+            print(pd.Timestamp.now(tz="UTC").isoformat(), "venue unreachable for an hour: exiting so the keepalive starts a fresh process", flush=True)
+            return 3                                               # 12 h of ConnectionError here while the app read the venue; a restart traded at once)
         if 0 < retries <= NET_RETRIES and (nxt - now).total_seconds() > NET_RETRY_S + 60:
             print(pd.Timestamp.now(tz="UTC").isoformat(), f"venue unreachable: trying again in {NET_RETRY_S // 60} min ({retries}/{NET_RETRIES})", flush=True)
             time.sleep(NET_RETRY_S)
