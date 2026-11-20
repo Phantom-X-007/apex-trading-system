@@ -257,6 +257,17 @@ def tandem(client, start: dict, n_breed: int = 15, notes: str = "", top: int = 1
             "queue": ranked, "rejected": rejected}
 
 
+KEY_FILE = ROOT / "state" / "app" / "abliteration.key"     # gitignored (state/); the owner's key for runs the app starts, 2026-11-20
+
+
+def _key() -> str:
+    """ABLITERATION_API_KEY, or the key file the owner gave for runs started from the Control Center, whose process has no such variable."""
+    k = os.environ.get("ABLITERATION_API_KEY", "").strip()
+    if not k and KEY_FILE.exists():
+        k = KEY_FILE.read_text(encoding="utf-8").strip()
+    return k
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--per-lens", type=int, default=5)
@@ -267,7 +278,7 @@ def main(argv=None) -> int:
     ap.add_argument("--breed", type=int, default=15, help="new ideas to breed with --from")
     a = ap.parse_args(argv)
     if a.start:
-        key = os.environ.get("ABLITERATION_API_KEY", "").strip()
+        key = _key()
         if not key:
             print("ABLITERATION_API_KEY is not set", file=sys.stderr)
             return 2
@@ -282,7 +293,7 @@ def main(argv=None) -> int:
     if a.print_brief:
         print(SYSTEM, "\n\n", build_brief(lenses[0], a.per_lens, tried_names(EDGE_LOG.read_text(encoding="utf-8"))))
         return 0
-    key = os.environ.get("ABLITERATION_API_KEY", "").strip()
+    key = _key()
     if not key:
         print("ABLITERATION_API_KEY is not set", file=sys.stderr)
         return 2

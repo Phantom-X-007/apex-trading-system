@@ -36,9 +36,10 @@ RESEARCH = {
     "exit_suite": (["-m", "apex.leg_exits", "suite"], None),                        # HL_EDGE 106, cluster 279
     "exit_learn": (["-m", "apex.exit_learn"], None),                                # HL_EDGE 107, cluster 280
     "vwap_ema": (["-m", "apex.vwap_ema"], ["--open-holdout"]),                         # HL_EDGE 106, cluster 278
+    "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
 }
 TIMEOUT_S = 3 * 3600
-LONG = {"xyz_mm": 12 * 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
+LONG = {"xyz_mm": 12 * 3600, "idea_mill": 4 * 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
 
 
 def command(entry: str) -> Optional[List[str]]:
