@@ -2167,6 +2167,8 @@ def main(argv=None) -> int:
             drop_exchange()                                        # whatever broke the pass, the next one starts from a new exchange object
             if not loop:
                 return 1
+            # 2026-11-20 03:30: fund_tick held the shared lock 40 min while the PC had no internet; this pass gave up and waited a whole hour.
+            r = {"status": "locked", "reason": f"{type(e).__name__}: {str(e)[:200]}"} if type(e).__name__ == "Locked" else {}
         if not loop:
             return 0 if r.get("status") not in ("off", "refused", "fallback_paper") else 1
         from ..alert_config import beat
@@ -2174,14 +2176,15 @@ def main(argv=None) -> int:
         now = pd.Timestamp.now(tz="UTC")
         at = now.floor("h") + pd.Timedelta(minutes=LOOP_MINUTE)
         nxt = at if at > now else at + pd.Timedelta(hours=1)
-        retries = retries + 1 if network_fallback(r) else 0
+        retries = retries + 1 if (network_fallback(r) or r.get("status") == "locked") else 0
         if retries:
             http_keepalive.reset()                                 # a socket or session left broken by the drop is not used again
-        if retries > NET_RETRIES:                                  # an hour and more of it: this process may be what is broken (2026-11-19:
+        if retries > NET_RETRIES and r.get("status") != "locked":   # an hour and more of it: this process may be what is broken (2026-11-19:
             print(pd.Timestamp.now(tz="UTC").isoformat(), "venue unreachable for an hour: exiting so the keepalive starts a fresh process", flush=True)
             return 3                                               # 12 h of ConnectionError here while the app read the venue; a restart traded at once)
         if 0 < retries <= NET_RETRIES and (nxt - now).total_seconds() > NET_RETRY_S + 60:
-            print(pd.Timestamp.now(tz="UTC").isoformat(), f"venue unreachable: trying again in {NET_RETRY_S // 60} min ({retries}/{NET_RETRIES})", flush=True)
+            why = "the runner lock is held" if r.get("status") == "locked" else "venue unreachable"
+            print(pd.Timestamp.now(tz="UTC").isoformat(), f"{why}: trying again in {NET_RETRY_S // 60} min ({retries}/{NET_RETRIES})", flush=True)
             time.sleep(NET_RETRY_S)
             continue
         time.sleep(max((nxt - now).total_seconds(), 1.0))

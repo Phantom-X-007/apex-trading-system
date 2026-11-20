@@ -142,3 +142,25 @@ def test_a_pass_that_could_not_reach_the_venue_is_retried_soon_and_a_refusal_is_
                                                                         "account mode 'portfolioMargin'"})
     assert not tn.network_fallback({"status": "refused", "reason": "ConnectionError"})
     assert tn.NET_RETRY_S * tn.NET_RETRIES < 3600
+
+
+def test_a_pass_that_found_the_runner_lock_held_is_tried_again_in_minutes(monkeypatch):
+    from apex.live import stack_exec as se
+    from apex import singleton
+    calls, sleeps = [], []
+
+    def one_pass(**k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise se.Locked("state/hl_core_exec/.lock is held by 46200")
+        if len(calls) == 3:
+            raise SystemExit(0)
+        return {"status": "traded"}
+    monkeypatch.setattr(tn, "one_pass", one_pass)
+    monkeypatch.setattr(tn.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(singleton, "hold_or_exit", lambda name: None)
+    monkeypatch.setattr("apex.alert_config.beat", lambda name: "off")
+    monkeypatch.setattr("apex.runtime_release.record", lambda *a, **k: None)
+    with pytest.raises(SystemExit):
+        tn.main(["--loop"])
+    assert sleeps[0] == tn.NET_RETRY_S and len(calls) == 3                  # retried after 5 min, not at the next hour
