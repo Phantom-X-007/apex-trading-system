@@ -681,10 +681,24 @@ def mainnet_carry(now: pd.Timestamp, state: Path = BOOK, equity: Optional[float]
     return m * t, f"mainnet carry at {m:.2f}x (owner-approved)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
 
 
+def no_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
+    """The stack runner's added sleeves: none."""
+    return {}, []
+
+
 def run_kwargs(cfg: dict, preview: bool = False) -> dict:
-    """preview: the testnet allocation in place of the owner-approved shares, for a dry run that shows what approving everything would send."""
+    """preview: the testnet allocation in place of the owner-approved shares, for a dry run that shows what approving everything would send.
+    runner "stack" (HL_EDGE 108, owner 2026-11-20): the core alone, as the stack runner and the testnet copy hold it: hl_core's carry targets
+    and the weekend fade, no added sleeve, whatever sleeves were approved. The carry keeps the owner-approved multiplier and the throttle."""
     from . import dynamic
     from . import stack_exec as se
+    from . import hl_core_exec as hx
+    if cfg.get("runner") == "stack":
+        from ..desk.risk import RiskLimits
+        limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
+        carry = (lambda now: (1.0, "preview: the stack runner's carry at 1x")) if preview else mainnet_carry
+        return dict(targets_path=hx.TARGETS, extras=no_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
+                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
     extras = (lambda now: dynamic.combo_extras(now)) if preview else mainnet_extras
     carry = (lambda now: (dynamic.combo_shares(dynamic.allocate(now))[1], "preview: the testnet book's carry lever")) if preview else mainnet_carry
     from ..desk.risk import RiskLimits

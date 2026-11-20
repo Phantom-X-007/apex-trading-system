@@ -906,3 +906,15 @@ def test_the_loop_tells_the_owner_of_a_trip_a_failed_order_an_unfinished_flatten
     M._save(M.BOOK / "last_run.json", {"exits_due": {"SOL": 2}})
     got = run({"status": "exited"})
     assert len(got) == 1 and "SOL" in got[0]
+
+
+def test_the_stack_runner_trades_the_core_alone_on_mainnet():
+    """HL_EDGE 108: runner "stack" gives hl_core's carry targets and no added sleeve, whatever sleeves were approved; the limits stay."""
+    from apex.live import hl_core_exec as hx
+    cfg = {**M.config(), "runner": "stack"}
+    kw = M.run_kwargs(cfg)
+    assert kw["targets_path"] == hx.TARGETS and kw["extras"](NOW) == ({}, [])
+    assert kw["carry_scale"] is M.mainnet_carry and kw["hedge"] is False
+    assert kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03 and kw["limits"].max_gross <= 2.0
+    assert M.run_kwargs(cfg, preview=True)["extras"](NOW) == ({}, [])
+    assert M.run_kwargs({**cfg, "runner": "stack_combo"})["extras"] is M.mainnet_extras
