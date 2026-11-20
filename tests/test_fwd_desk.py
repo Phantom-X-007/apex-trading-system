@@ -234,7 +234,8 @@ def test_one_source_failing_does_not_stop_the_other(monkeypatch):
                            "model": "off"}
 
 
-def test_the_price_model_starts_in_the_background_once_and_a_dead_run_is_retried(tmp_path):
+def test_the_price_model_starts_in_the_background_once_and_a_dead_run_is_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(fd.kronos_fwd, "SRC", tmp_path)                         # the model's source checkout exists on the PC, not on every machine
     st = tmp_path / "k"
     st.mkdir()
     (st / "enabled").write_text("on", encoding="utf-8")
@@ -278,7 +279,7 @@ def test_the_model_weights_load_from_the_cache_and_from_the_hub_only_when_it_lac
     Fake.calls.clear()
     Fake.cached = False
     assert isinstance(kf.from_pretrained(Fake, kf.TOKENIZER), Fake) and Fake.calls == [(kf.TOKENIZER, {"local_files_only": True}), (kf.TOKENIZER, {})]
-    from huggingface_hub.errors import LocalEntryNotFoundError
+    LocalEntryNotFoundError = pytest.importorskip("huggingface_hub.errors").LocalEntryNotFoundError
     assert issubclass(LocalEntryNotFoundError, (OSError, ValueError))
 
 

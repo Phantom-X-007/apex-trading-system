@@ -42,14 +42,23 @@ def markets(root: Path = F.ROOT, universe: Path = UNIVERSE) -> List[str]:
     return sorted(c for c, n in seen.items() if n >= MIN_DAYS)
 
 
+def development_by_market(res) -> dict:
+    """The gated book's P&L per market on the development days only (verdict's first two thirds): the locked third is not read here."""
+    if not len(res):
+        return {}
+    s = res[res["scored"] & (res["variant"] == "gate")]
+    days = sorted(s["day"].unique())
+    cut = set(days[: max(1, int(len(days) * 2 / 3))])
+    return s[s["day"].isin(cut)].groupby("coin")["pnl"].sum().round(2).to_dict()
+
+
 def run() -> dict:
     coins = markets()
     out = {"markets": coins}
     for label, fee in (("growth", GROWTH), ("standard", STANDARD)):
         res = F.run(coins=coins, fees={c: fee for c in coins})
         out[label] = F.verdict(res)
-        out[label]["by_market"] = (res[res["scored"] & (res["variant"] == "gate")].groupby("coin")["pnl"].sum().round(2).to_dict()
-                                   if len(res) else {})
+        out[label]["by_market"] = development_by_market(res)
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")
     print(json.dumps({k: v for k, v in out.items()}, indent=1, default=str))

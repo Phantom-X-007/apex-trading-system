@@ -278,8 +278,8 @@ def load_day(root: Path, day: str, coins: Sequence[str]) -> Dict[str, pd.DataFra
 
 
 def run(root: Path = ROOT, coins: Sequence[str] = COINS, days: Optional[Sequence[str]] = None, fees: Optional[Dict[str, tuple]] = None) -> pd.DataFrame:
-    """fees: {coin: (maker bp, taker bp)} where a coin's venue charges other than the base tier (the builder markets, cluster 274)."""
-    """One row per coin, day and variant. A coin's model for a day is fitted on its earlier days only."""
+    """One row per coin, day and variant. A coin's model for a day is fitted on its earlier days only.
+    fees: {coin: (maker bp, taker bp)} where a coin's venue charges other than the base tier (the builder markets, cluster 274)."""
     days = list(days or days_of(root))
     rng = np.random.default_rng(SEED)
     hist: Dict[str, List[pd.DataFrame]] = {c: [] for c in coins}

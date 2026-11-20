@@ -242,6 +242,18 @@ def stuck_alerts(state: Path) -> List[str]:
     return out
 
 
+# Owner's go 2026-11-19 ("try other ways to close the stuck positions"): a market the paper shadow carries can still hold a real position
+# on the account, left there when its close found no book (MON, PAXG, FARTCOIN: $11,900 on 2026-11-19, two of them with a book again).
+# real_coin() sends every order of such a market to the shadow, so nothing ever closed the account's part. With SWEEP_SWITCH each trading
+# pass sends one reduce-only close of that part to the account, at the whole-close band (and its stuck escalation); what it closes is
+# opened on the shadow at the next pass (HANDOFF "split"), so the strategy's position is unchanged and is carried by one book.
+SWEEP_SWITCH = Path("state/testnet/SWEEP_SPLIT")
+
+
+def sweep_on() -> bool:
+    return SWEEP_SWITCH.exists()
+
+
 def funding_on() -> bool:
     """The owner's switch for moving legs that pay testnet funding to the paper shadow (FUNDING_SWITCH). NEEDS OWNER GO."""
     return FUNDING_SWITCH.exists()
@@ -669,6 +681,8 @@ class StackTestnetVenue(Venue):
         """A leg the shadow already holds stays there until closed, so one market is never split between two books, except for dust
         under the minimum the account could not close (drop_no_book): the runner sees the two as one position (account()). A leg
         readmit() is bringing back is the account's for this pass."""
+        if c in (self.__dict__.get("sweeping") or ()):             # sweep_split: this one order is the account's
+            return True
         return c in self.listed and (not self.shadow.s["qty"].get(c) or c in (self.__dict__.get("returning") or {}))
 
     def _testnet_mids(self) -> Dict[str, float]:
@@ -993,6 +1007,31 @@ class StackTestnetVenue(Venue):
             return nxt, ""
         except Exception as e:                                     # a failed change leaves the order failed; nothing else depends on it
             return None, f"{type(e).__name__}: {str(e)[:160]}"
+
+    def sweep_split(self) -> Dict[str, dict]:
+        """SWEEP_SWITCH: one reduce-only close of the account's part of each market the shadow carries (not dust, not the HYPE hedge),
+        in account units at the testnet's mid, through _submit's checks and book band. {coin: what happened}."""
+        try:
+            _, held = self.real_account()
+            mids = self._testnet_mids()
+        except Exception as e:                                     # unread: nothing is sent, the next pass tries again
+            return {"error": {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}}
+        out: Dict[str, dict] = {}
+        for c, q in sorted(held.items()):
+            if not q or c == hx.HEDGE_COIN or c not in self.listed or self.real_coin(c) or self.dust(c, q):
+                continue
+            mid = float(mids.get(c) or 0.0)
+            if mid <= 0:
+                out[c] = {"ok": False, "error": "no testnet price"}
+                continue
+            o = Order(c, -1 if q > 0 else 1, abs(float(q)), True, mid, "0x" + secrets.token_hex(16))
+            self.__dict__["sweeping"] = {c}
+            try:
+                f = self._submit(o)
+            finally:
+                self.__dict__["sweeping"] = set()
+            out[c] = {"ok": bool(f.ok), "filled": f.filled_qty, "px": f.avg_px, "usd": round(abs(float(q)) * mid, 2), "error": f.error or ""}
+        return out
 
     def _submit(self, o: Order) -> Fill:
         if not self.real_coin(o.coin):
@@ -1845,6 +1884,14 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         hx._save(state / PARTIAL, left)
         if left:
             st["part_filled"] = left
+    if sweep_on() and not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists():
+        try:
+            swept = venue.sweep_split()
+        except Exception as e:                                     # a record only: both books stand as they are
+            swept = {"error": {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}}
+        if swept:
+            st["swept"] = swept
+            split += [c for c, r in swept.items() if c != "error" and r.get("ok")]     # opened on the shadow at the next pass
     t2 = time.monotonic()
     stops = exch_stops(venue, state, now)                          # None, and nothing read or sent, without the owner's EXCH_STOPS file
     if stops is not None:

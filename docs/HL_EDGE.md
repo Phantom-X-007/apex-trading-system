@@ -3422,3 +3422,83 @@ The random-signal control lost at every horizon (-3.73 at one day to -0.28 at tw
 formulas. With 438 tries, a best of 1.36 is what chance alone gives, which is what the deflation says. Betting against beta and the 52-week
 high are known published effects, but at this number of tries their figures here are not evidence of them, so nothing is admitted and
 nothing goes to paper. Log: reports/research/factor_zoo_20261119T115943Z.log. One cluster as registered: trial count 259 to 260.
+
+## Operations, 2026-11-19 afternoon (owner's go; no trial)
+
+The owner: "try other and different ways to close the stuck positions and make sure positions don't get stuck even after the PC is
+offline". Three changes, each behind a file the owner's go put in place, and two small fixes found in a review for determinism.
+
+- **SWEEP_SPLIT** (`state/testnet/SWEEP_SPLIT`, `stack_testnet.sweep_split`). A market the paper shadow carries could still hold a real
+  position on the account, left there when its close found no book (MON, PAXG, FARTCOIN, $11,900 on 2026-11-19). Every order of such a
+  market went to the shadow, so nothing ever closed the account's part. Each trading pass now sends one reduce-only close of that part to
+  the account, through the same checks, book band and stuck escalation as any whole close; what it closes is opened on the shadow at the
+  next pass (HANDOFF "split"), so the strategy's position is unchanged and is carried by one book. Dust and the HYPE hedge are never swept.
+  Tests: tests/test_testnet_handoff.py (off without the file; closes and hands over with it; never a real leg or dust).
+- **EXCH_STOPS on the testnet** (`state/testnet/EXCH_STOPS`): the rehearsal of the protective stops that rest on Hyperliquid itself, 20 %
+  from the mid, reduce-only, one per position (apex/live/exch_stops.py, built 2026-11-17). They work with the PC off. Mainnet's
+  `exch_stops` is set true in state/mainnet/config.json, which acts only once the owner arms it. These bound a disaster on one leg;
+  they are not a take-profit (section 105 tests that question).
+- **The stuck whole closes** (CC, GRASS, MORPHO, RUNE, WLFI) keep the owner's 3/4/5 % escalation of 2026-11-18. Their nearest offers sat
+  3.5 to 4.3 % from the testnet mid on 2026-11-19 13:00, so the 4 and 5 % steps reach most of them.
+- **Determinism.** Four places built a dict or a sum by iterating a set (hl_core_exec's reductions-only targets, risk.review's turnover,
+  stack_exec.sleeves_moved, dynamic's input ages), so their key order, and the order orders were built in, followed Python's hash seed.
+  Each now iterates sorted keys; no value changes. tests/test_determinism.py runs two passes of the testnet copy on the stand-in exchange in
+  two interpreters with different hash seeds and requires the same orders in the same sequence.
+- **xyz_mm's per-market table** read the locked third with the development days; it now reads development days only (section 102).
+
+## 106. Fixed or dynamic take-profit, everywhere, and the owner's EMA + VWAP video (clusters 278 and 279, registered 2026-11-19 before running)
+
+The owner: "check if a smart dynamic take-profit or a fixed one would have made the system more profitable and better as a whole; test
+everything to find the best; and go through the video and build and test this strategy too". Two clusters, each run only after this was
+written.
+
+**Cluster 279: `exit_suite`, five more exits on the stack's long-record stand-ins** (`apex/leg_exits.py suite`; section 105's three are
+unchanged). Same books (`apex.broad`'s xs_carry, xs_mom, ts_trend on the Binance universe), same costs, same handling of a closed leg,
+same random-exit control, same development dates (2022-06-01 to 2024-12-31). In units of the leg's 30-day daily volatility at entry:
+`tp2` and `tp3` fixed take-profits at +2 and +3; `chand3` a trailing stop from entry, 3 below the best (it also cuts a loser at -3);
+`half2` half the leg off at +2 and the rest trailing 2 under its best; `keep50` out once the gain, having reached +2, falls to half its
+best ("never give back more than half"). Eight exit rules are now searched across clusters 277 and 279, so a rule passes only with the
+daily difference against the held book at t of 2.7 or more (a stricter bar for the joint search), beating the random-exit mean by two of
+its sd, and still positive at double cost, in every sleeve. The best by development t is reported whether or not it passes; only a pass
+opens the 2025-2026 holdout, once. A pass changes no stack: it is a registration for the stack's own exits and the owner's decision.
+
+**Cluster 278: `vwap_ema`, the video** (Roboquant's "Daily Anchored VWAP Signal Strategy", shown at +381.9 %, 396 trades, 56.6 % won,
+Sharpe 1.66, 24.2 % drawdown, profit factor 1.92 from September 2023 to September 2026; instrument and EMA length not shown). What it
+teaches: an EMA and the day's anchored VWAP on a 3-minute chart; trade the side the EMA sits from the VWAP; enter when a candle wicks
+through the VWAP; exit when a candle breaks the EMA. Read here (`apex/vwap_ema.py`): the ten coins of data/m1 (Binance perps, as
+`move_fade`), 3-minute bars by the UTC clock, VWAP anchored at 00:00 UTC, EMA of 9 bars. Long when EMA is above VWAP and a bar's low is at
+or under VWAP with its close above; short the mirror; never the day's first bar; in at the next bar's open as a taker; one position per
+coin; out by the day's last bar. Three readings, the take-profit question asked of this rule too: `vwap_ema` as taught (out at the next
+open after a close through the EMA); `vwap_ema_fixed` (stop at the signal bar's wick, take-profit at 2R, stop first inside a bar);
+`vwap_ema_trail` (same stop, trailing 1R under the best close once 1R up). Costs 6.5 bp a side as taker (4.5 fee and 2 slippage), 1.5 bp
+for a take-profit resting order; a tenth of capital a trade. Gates per reading (as `move_fade`): Sharpe above 0.75, positive with entry a
+minute late and at double cost, 100 trades at least, above the mean plus 2 sd of 20 coin-flip controls on the same entries and exits.
+Development 2024-01-02 to 2025-12-31; a pass opens 2026-01-01 to 2026-09-30 once, and is a paper book at most. Known before running:
+every minute-level rule tried here so far lost to costs at 6.5 bp a side (sections 99, 101), and this one trades often.
+
+## 107. Exits chosen per market, and exits learned by models: `exit_learn` (cluster 280, four readings, registered 2026-11-19 before running)
+
+The owner: "check the smart and dynamic take-profit across all our strategies; each market will have different triggers, which could be
+machine learned to optimise". Clusters 277 and 279 ask whether one exit rule helps a whole sleeve. This asks whether choosing per market,
+or letting a model choose, does better, with nothing chosen on data it is then scored on. Same books (`apex.broad`'s xs_carry, xs_mom,
+ts_trend on the Binance universe, broad's costs and funding), the same eight rules plus holding as the sleeve does, the same handling of a
+closed leg (flat until the sleeve's next rebalance), development 2022-06-01 to 2024-12-31. `apex/exit_learn.py`:
+
+- `pick_coin`: every 1 January and 1 July, for each coin, the rule (or holding) whose daily P&L on that coin was best over the two years
+  before, used for the next six months. Each market gets its own trigger.
+- `pick_pooled`: the same choice made once per sleeve for all coins: the control for "per market".
+- `exit_meta`: on each day a held leg is 1 sigma or more in profit, logistic regression (scikit-learn, L2, C 1.0, standardised) on what is
+  known that day (gain, peak and give-back in sigma, days held and since the peak, volatility against entry, 20-day trend, 7-day funding
+  and its change, 14-day RSI, distance from the 20-day high or low, volume against its 30-day median, Bitcoin's trend, the coin's
+  cross-sectional rank; each signed by the leg's side) predicts "the leg loses over the next 5 days"; refitted each half-year on every
+  labelled day before the refit less a 5-day embargo; the leg is closed the first day the probability is 0.55 or more.
+- `exit_peak`: the owner's "learn the perfect exit point". Same days and features; the label is "at most 0.5 sigma more gain is reached in
+  this episode's next 30 days" (the top is about here). Gradient-boosted trees (scikit-learn HistGradientBoosting: 200 rounds, rate 0.05,
+  15 leaves, 100 rows a leaf at least, L2 1.0, random_state 0), the same refits with a 30-day embargo; closed at a probability of 0.6.
+
+Twelve ways out have now been searched (clusters 277, 279, 280), so a reading passes only with the daily difference against the held
+sleeve at t of 3.0 or more, beating the same number of random exits by two of their sd, and positive at double cost, in every sleeve;
+`pick_coin` must also beat `pick_pooled` with t of 2 or more, or per-market choice is not shown. Reported, never gates: each coin's
+choices, how often they changed, each model's out-of-sample AUC and share of days closed, the logistic coefficients. A pass opens 2025-2026 once and changes no stack. Known before running:
+choosing among nine options per coin from two years of one coin's history has little data per choice, which is why the pooled control
+and the stricter bar are there.

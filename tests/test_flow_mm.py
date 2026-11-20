@@ -129,3 +129,10 @@ def test_xyz_mm_takes_growth_mode_builder_markets_seen_on_enough_days(tmp_path, 
     monkeypatch.setattr(XM.F, "hour_paths", lambda root, kind, day: [day])
     monkeypatch.setattr(XM.F, "read_path", lambda p: pd.DataFrame({"coin": ["xyz:GOLD", "xyz:OLD"] + (["xyz:NVDA"] if p < "2026-11-05" else [])}))
     assert XM.markets(tmp_path, tmp_path / "u.json") == ["xyz:GOLD"]          # NVDA seen on 4 days, OLD not in growth mode
+
+
+def test_xyz_mm_reports_markets_on_development_days_only():
+    from apex import xyz_mm as XM
+    days = [f"2026-11-{d:02d}" for d in range(1, 10)]
+    res = pd.DataFrame([{"day": d, "coin": "xyz:A", "variant": "gate", "scored": True, "pnl": 1.0 if d < "2026-11-07" else 100.0} for d in days])
+    assert XM.development_by_market(res) == {"xyz:A": 6.0}

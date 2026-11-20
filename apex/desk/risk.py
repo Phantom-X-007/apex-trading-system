@@ -82,7 +82,7 @@ def review(targets: Dict[str, float], current: Dict[str, float], equity: float, 
             elif abs(w) > abs(cur):
                 out[c] = cur
         notes.append(f"circuit level {level}: reductions only")
-    turnover = sum(abs(out.get(c, 0.0) - current.get(c, 0.0)) for c in set(out) | set(current))
+    turnover = sum(abs(out.get(c, 0.0) - current.get(c, 0.0)) for c in sorted(set(out) | set(current)))
     if turnover > limits.max_turnover:
         return hold(f"turnover {turnover:.2f} exceeds {limits.max_turnover:.2f}")
     return RiskDecision(True, out, reason="ok", notes=notes, cycle_id=cycle_id)

@@ -31,10 +31,14 @@ RESEARCH = {
     "corr_map": (["-m", "apex.corr_map"], None),                                    # every stream's correlation (a measurement)
     "xyz_mm": (["-m", "apex.xyz_mm"], None),                                        # HL_EDGE 102, cluster 274
     "oracle_lead": (["-m", "apex.oracle_lead"], None),                              # HL_EDGE 103, cluster 275 (needs 10 days of ctx)
-    "dex_twins": (["-m", "apex.dex_twins"], None),
-    "leg_exits": (["-m", "apex.leg_exits"], None),                                  # HL_EDGE 105, cluster 277                                  # HL_EDGE 104, cluster 276 (full-rate io/para quotes)
+    "dex_twins": (["-m", "apex.dex_twins"], None),                                  # HL_EDGE 104, cluster 276 (full-rate io/para quotes)
+    "leg_exits": (["-m", "apex.leg_exits"], None),                                  # HL_EDGE 105, cluster 277
+    "exit_suite": (["-m", "apex.leg_exits", "suite"], None),                        # HL_EDGE 106, cluster 279
+    "exit_learn": (["-m", "apex.exit_learn"], None),                                # HL_EDGE 107, cluster 280
+    "vwap_ema": (["-m", "apex.vwap_ema"], ["--open-holdout"]),                         # HL_EDGE 106, cluster 278
 }
 TIMEOUT_S = 3 * 3600
+LONG = {"xyz_mm": 12 * 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
 
 
 def command(entry: str) -> Optional[List[str]]:
@@ -70,7 +74,7 @@ def main() -> int:
             t0 = time.time()
             with open(log, "w", encoding="utf-8") as f:
                 try:
-                    rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=TIMEOUT_S).returncode
+                    rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=LONG.get(e.split()[0], TIMEOUT_S)).returncode
                 except subprocess.TimeoutExpired:
                     rc = "timeout"
             print(f"  done in {time.time() - t0:.0f} s, exit {rc}", flush=True)

@@ -40,6 +40,13 @@ from . import broad as B
 REPORT = Path("reports/leg_exits.json")
 DEV, HOLD = ("2022-06-01", "2024-12-31"), ("2025-01-01", "2026-09-30")
 RULES = {"tp4": (None, 4.0, None), "trail2": (2.0, None, 2.0), "trail3": (3.0, None, 1.5)}    # (arm, take, trail) in sigma
+# Cluster 279 (section 106, registered 2026-11-19 before running), the owner: "check if a smart dynamic take-profit or a fixed one would have
+# made the system more profitable; test everything to find the best". Five more exits, (arm, take, trail, half_at, keep) in sigma:
+# arm -1 = trailing from entry; keep = out when the gain falls to that share of its peak; half_at = half the leg off there, the rest trails.
+SUITE = {"tp2": (None, 2.0, None, None, None), "tp3": (None, 3.0, None, None, None), "chand3": (-1.0, None, 3.0, None, None),
+         "half2": (2.0, None, 2.0, 2.0, None), "keep50": (2.0, None, None, None, 0.5)}
+SUITE_T = 2.7                                   # eight exit rules across clusters 277 and 279: a stricter t than 2 for the joint search
+SUITE_REPORT = Path("reports/exit_suite.json")
 SEEDS = 20
 
 
@@ -51,25 +58,27 @@ except ImportError:                                       # pragma: no cover - n
 
 
 @njit(cache=True)
-def _walk(Wv, Pv, Sv, mon, weekly, arm, take, trail, cut, use_cut):
+def _walk(Wv, Pv, Sv, mon, weekly, arm, take, trail, half_at, keep, cut, use_cut):
     T, N = Wv.shape
     out = Wv.copy()
     exits = 0
     for j in range(N):
-        side, entry, s0, peak, flat = 0.0, np.nan, np.nan, 0.0, False
+        side, entry, s0, peak, flat, scale = 0.0, np.nan, np.nan, 0.0, False, 1.0
         for t in range(T):
             w = Wv[t, j]
             sg = 0.0 if w == 0 else (1.0 if w > 0 else -1.0)
             if sg == 0.0 or not np.isfinite(Pv[t, j]):
-                side, flat = 0.0, False
+                side, flat, scale = 0.0, False, 1.0
                 continue
             if sg != side:                                # a new episode
-                side, entry, s0, peak, flat = sg, Pv[t, j], Sv[t, j], 0.0, False
+                side, entry, s0, peak, flat, scale = sg, Pv[t, j], Sv[t, j], 0.0, False, 1.0
             elif flat and weekly and mon[t]:              # the next rebalance that still holds it: back in at today's close
-                flat, entry, s0, peak = False, Pv[t, j], Sv[t, j], 0.0
+                flat, entry, s0, peak, scale = False, Pv[t, j], Sv[t, j], 0.0, 1.0
             if flat:
                 out[t, j] = 0.0
                 continue
+            if scale != 1.0:
+                out[t, j] = w * scale
             if not np.isfinite(s0) or s0 <= 0:
                 continue
             g = side * (Pv[t, j] / entry - 1.0) / s0
@@ -78,7 +87,12 @@ def _walk(Wv, Pv, Sv, mon, weekly, arm, take, trail, cut, use_cut):
             if use_cut:
                 hit = cut[t, j]
             else:
-                hit = (take > 0 and g >= take) or (arm > 0 and peak >= arm and g <= peak - trail)
+                armed = arm < 0 or (arm > 0 and peak >= arm)
+                hit = ((take > 0 and g >= take) or (armed and trail > 0 and g <= peak - trail)
+                       or (armed and keep > 0 and g <= keep * peak))
+                if not hit and half_at > 0 and scale == 1.0 and g >= half_at:
+                    scale = 0.5                           # half off on this close; the rest runs on under the trail
+                    out[t, j] = w * scale
             if hit:                                       # decided on this close: flat from the next day (held = W.shift(1))
                 out[t, j] = 0.0
                 flat = True
@@ -89,7 +103,7 @@ def _walk(Wv, Pv, Sv, mon, weekly, arm, take, trail, cut, use_cut):
 def overlay(W: pd.DataFrame, P: pd.DataFrame, sigma: pd.DataFrame, rule: Optional[Tuple], weekly: bool,
             rng: Optional[np.random.Generator] = None, n_random: Optional[int] = None) -> Tuple[pd.DataFrame, int]:
     """W with legs closed by the rule (or, with rng, about n_random exits at random held days). Returns (new W, exits)."""
-    arm, take, trail = rule if rule else (None, None, None)
+    arm, take, trail, half_at, keep = (tuple(rule) + (None, None))[:5] if rule else (None,) * 5
     Wv = W.to_numpy(float)
     Pv = P.reindex_like(W).to_numpy(float)
     Sv = sigma.reindex_like(W).to_numpy(float)
@@ -100,7 +114,8 @@ def overlay(W: pd.DataFrame, P: pd.DataFrame, sigma: pd.DataFrame, rule: Optiona
         if len(held) and n_random:
             pick = held[rng.choice(len(held), size=min(int(n_random), len(held)), replace=False)]
             cut[pick[:, 0], pick[:, 1]] = True
-    out, exits = _walk(Wv, Pv, Sv, mon, bool(weekly), float(arm or 0.0), float(take or 0.0), float(trail or 0.0), cut, rng is not None)
+    out, exits = _walk(Wv, Pv, Sv, mon, bool(weekly), float(arm or 0.0), float(take or 0.0), float(trail or 0.0), float(half_at or 0.0),
+                       float(keep or 0.0), cut, rng is not None)
     return pd.DataFrame(out, index=W.index, columns=W.columns), int(exits)
 
 
@@ -125,7 +140,8 @@ def _net(W, P, Q, F, cost_mult: float = 1.0) -> pd.Series:
     return (held * R).sum(axis=1) - (held * F.fillna(0.0)).sum(axis=1) - cost.shift(1).fillna(0.0)
 
 
-def evaluate(P, Q, F, dates, seed: int = 277) -> dict:
+def evaluate(P, Q, F, dates, seed: int = 277, rules=None, t_bar: float = 2.0) -> dict:
+    rules = RULES if rules is None else rules
     S = B.sleeves(P, Q, F)
     sigma = np.log(P).diff().rolling(30, min_periods=20).std().shift(1)
     a, b = dates
@@ -137,7 +153,7 @@ def evaluate(P, Q, F, dates, seed: int = 277) -> dict:
         base = _net(W, P, Q, F)[a:b]
         base2 = _net(W, P, Q, F, 2.0)[a:b]
         res = {"base_sharpe": round(sharpe(base), 2)}
-        for rule, spec in RULES.items():
+        for rule, spec in rules.items():
             Wo, n = overlay(W, P, sigma, spec, weekly)
             r, r2 = _net(Wo, P, Q, F)[a:b], _net(Wo, P, Q, F, 2.0)[a:b]
             ctrl = []
@@ -146,7 +162,7 @@ def evaluate(P, Q, F, dates, seed: int = 277) -> dict:
                 ctrl.append(sharpe(_net(Wr, P, Q, F)[a:b]))
             d, d2 = (r - base).dropna(), (r2 - base2).dropna()
             cm, cs = float(np.mean(ctrl)), float(np.std(ctrl, ddof=1)) if len(ctrl) > 1 else 0.0
-            ok = d.mean() > 0 and t_mean(d) >= 2 and sharpe(r) >= cm + 2 * cs and d2.mean() > 0
+            ok = d.mean() > 0 and t_mean(d) >= t_bar and sharpe(r) >= cm + 2 * cs and d2.mean() > 0
             res[rule] = {"exits": int(n), "sharpe": round(sharpe(r), 2), "diff_bp_day": round(float(d.mean() * 1e4), 3), "t": round(t_mean(d), 2),
                          "double_cost_diff_bp_day": round(float(d2.mean() * 1e4), 3), "random_exit_mean": round(cm, 2), "random_exit_sd": round(cs, 2),
                          "pass": bool(ok)}
@@ -159,13 +175,15 @@ def load():
     return panel("binance")
 
 
-def run(phase: str = "dev") -> dict:
+def run(phase: str = "dev", suite: bool = False) -> dict:
     P, Q, F = load()
-    res = evaluate(P, Q, F, DEV if phase == "dev" else HOLD)
+    rules = SUITE if suite else RULES
+    res = evaluate(P, Q, F, DEV if phase == "dev" else HOLD, seed=279 if suite else 277, rules=rules, t_bar=SUITE_T if suite else 2.0)
     res["phase"] = phase
-    res["verdict"] = {rule: all(res["sleeves"][s][rule]["pass"] for s in res["sleeves"]) for rule in RULES}
-    REPORT.parent.mkdir(parents=True, exist_ok=True)
-    REPORT.write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+    res["verdict"] = {rule: all(res["sleeves"][s][rule]["pass"] for s in res["sleeves"]) for rule in rules}
+    rep = SUITE_REPORT if suite else REPORT
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
     for s, r in res["sleeves"].items():
         print(s, json.dumps(r))
     print("verdict", res["verdict"])
@@ -173,4 +191,4 @@ def run(phase: str = "dev") -> dict:
 
 
 if __name__ == "__main__":
-    run("holdout" if "holdout" in sys.argv[1:] else "dev")
+    run("holdout" if "holdout" in sys.argv[1:] else "dev", suite="suite" in sys.argv[1:])

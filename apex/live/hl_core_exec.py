@@ -376,7 +376,7 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
             tgt = perp_targets(targets, spot.holding() * px / equity if equity > 0 else 0.0)
             if only is not None:                            # reductions only: a due coin towards its target if that takes risk off, the rest held
                 tgt = {c: (float(tgt.get(c, 0.0)) if c in only and _reduces(float(tgt.get(c, 0.0)), current.get(c, 0.0))
-                           else current.get(c, 0.0)) for c in set(tgt) | set(current)}
+                           else current.get(c, 0.0)) for c in sorted(set(tgt) | set(current))}
             d = review(tgt, current, equity, age, cycle_id=cycle_id, limits=limits, paused=paused)
             if not d.approved and not paused and age > limits.max_data_age_h:      # stale targets hold the book, but never a cut of risk that is due
                 cut = {HEDGE_COIN: tgt[HEDGE_COIN]} if resize and abs(tgt[HEDGE_COIN]) < abs(current.get(HEDGE_COIN, 0.0)) else {}

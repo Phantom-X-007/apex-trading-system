@@ -1379,7 +1379,7 @@ def sleeves_moved(applied: Dict[str, float], want: Dict[str, float], drift: floa
     a day late, unlike their backtests' next-bar fills.
     floor: a change smaller than this share of equity is ignored, as the venue could not trade it. The testnet copy passes its minimum order
     over its equity ($10 of about $1,000); paper passes 0, which changes nothing."""
-    for c in set(applied) | set(want):
+    for c in sorted(set(applied) | set(want)):
         a, w = applied.get(c, 0.0), want.get(c, 0.0)
         if abs(w - a) < floor:
             continue

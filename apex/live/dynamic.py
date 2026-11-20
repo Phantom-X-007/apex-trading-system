@@ -455,7 +455,7 @@ def allocate(now: Optional[pd.Timestamp] = None, state: Path = STATE, records: O
         # on whatever the first call saw.
         prev = cur.get("prev") if cur.get("prev") is not None else {}
         earlier = cur
-        seen = {k: max([d for d in (cur["inputs"].get(k), seen.get(k)) if d], default=None) for k in set(cur["inputs"]) | set(seen)}
+        seen = {k: max([d for d in (cur["inputs"].get(k), seen.get(k)) if d], default=None) for k in sorted(set(cur["inputs"]) | set(seen))}
     else:
         prev = cur.get("prev") if cur.get("day") is None and cur.get("prev") is not None else cur      # a re-decision starts from yesterday's
     try:

@@ -77,3 +77,58 @@ def test_a_market_left_as_dust_is_handed_to_the_shadow_at_the_next_pass_without_
     hx._save(t / tn.NO_BOOK, {"ETH": X.SAT.isoformat()})
     r = go(tmp_path, ex, X.SAT + X.HOUR)
     assert r["status"] == "traded" and r["testnet"]["handed_to_shadow"] == ["ETH"] and shadow_qty(tmp_path)["ETH"] < 0
+
+
+def _split(tmp_path, ex, q_account=-3.0):
+    """ETH carried by the shadow while the account still holds part of it, over the minimum (MON, PAXG, FARTCOIN on 2026-11-19)."""
+    go(tmp_path, ex, X.SAT)
+    t = tmp_path / "stack_c" / "testnet"
+    p = t / "shadow" / "paper_venue.json"
+    sh = json.loads(p.read_text(encoding="utf-8"))
+    total = ex.pos["ETH"]
+    sh["qty"]["ETH"] = total - q_account
+    sh.setdefault("px", {})["ETH"] = X.MIDS["ETH"]
+    p.write_text(json.dumps(sh), encoding="utf-8")
+    owned = hx._load(t / tn.OWNED)
+    ex.pos["ETH"] = owned["perp"]["ETH"] = q_account
+    hx._save(t / tn.OWNED, owned)
+    return t, total
+
+
+def test_without_the_switch_the_accounts_part_of_a_shadow_market_is_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(tn, "SWEEP_SWITCH", tmp_path / "SWEEP_SPLIT")
+    ex = X.FakeEx()
+    t, _ = _split(tmp_path, ex)
+    r = go(tmp_path, ex, X.SAT + X.HOUR, force=True)
+    assert ex.pos["ETH"] == -3.0 and "swept" not in r["testnet"]
+
+
+def test_with_the_switch_the_accounts_part_is_closed_and_the_shadow_carries_the_whole_leg_next_pass(tmp_path, monkeypatch):
+    sw = tmp_path / "SWEEP_SPLIT"
+    sw.write_text("owner go", encoding="utf-8")
+    monkeypatch.setattr(tn, "SWEEP_SWITCH", sw)
+    ex = X.FakeEx()
+    t, total = _split(tmp_path, ex)
+    r = go(tmp_path, ex, X.SAT + X.HOUR)
+    assert not ex.pos.get("ETH") and r["testnet"]["swept"]["ETH"]["ok"]
+    assert "ETH" in (hx._load(t / tn.HANDOFF).get("split") or [])
+    r = go(tmp_path, ex, X.SAT + 2 * X.HOUR)
+    assert r["status"] == "traded" and not ex.pos.get("ETH")
+    assert shadow_qty(tmp_path)["ETH"] == pytest.approx(-0.2 * r["equity"] / X.MIDS["ETH"], rel=0.03)
+    assert "swept" not in r["testnet"]                                             # nothing left to sweep
+
+
+def test_a_real_leg_and_dust_are_never_swept(tmp_path, monkeypatch):
+    sw = tmp_path / "SWEEP_SPLIT"
+    sw.write_text("owner go", encoding="utf-8")
+    monkeypatch.setattr(tn, "SWEEP_SWITCH", sw)
+    ex = X.FakeEx()
+    go(tmp_path, ex, X.SAT)
+    held = dict(ex.pos)
+    r = go(tmp_path, ex, X.SAT + X.HOUR, force=True)
+    assert "swept" not in r["testnet"] and ex.pos.get("BTC") == pytest.approx(held.get("BTC"), rel=0.05)
+    ex2 = X.FakeEx()
+    (tmp_path / "b").mkdir()
+    _split(tmp_path / "b", ex2, q_account=-0.5)                                     # $5 of ETH: dust, left as before
+    r2 = go(tmp_path / "b", ex2, X.SAT + X.HOUR)
+    assert ex2.pos["ETH"] == -0.5 and "swept" not in r2["testnet"]
