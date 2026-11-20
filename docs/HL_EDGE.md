@@ -3527,3 +3527,35 @@ and the stricter bar are there.
   12 hours). None of these counts as run.
 
 Trial count 260 to 265 (flow_mm 1, leg_exits 3, per_market 1).
+
+### Clusters 278 to 280 results (development, run 2026-11-20 00:34 to 00:41 UTC; no holdout opened)
+
+- **Cluster 279 `exit_suite`: all five fail.** Development Sharpe against the sleeve held as it is (xs_carry 1.05, xs_mom 0.47,
+  ts_trend 0.13): tp2 -0.13 / -0.43 / 0.08, tp3 -0.11 / -0.16 / -0.36, chand3 0.95 / 0.15 / -0.09, half2 0.09 / -0.10 / -0.06, keep50
+  0.79 / 0.21 / -0.05. Every daily difference is negative (t -0.21 to -2.21) and none beats closing at random.
+- **Cluster 280 `exit_learn`: all four fail.** `pick_coin` (each coin's best exit from its last two years) 0.27 / -0.08 / -0.41, worse than
+  `pick_pooled` (t -1.0 against it), which chose "hold" at every refit. `exit_meta` 0.99 / 0.46 / 0.19 (out-of-sample AUC 0.503: no skill
+  at "the leg loses next"). `exit_peak` 0.62 / 0.33 / 0.17: its gradient-boosted model does see tops (out-of-sample AUC 0.61 to 0.62), but
+  closing there and coming back at the next rebalance costs more than the give-back it avoids. Read: on these books the leg that runs is
+  the leg that earns; no fixed, trailing, per-market or learned exit of the twelve tried improves holding to the signal.
+- **Cluster 278 `vwap_ema`: all three fail, far.** 94,889 to 105,345 trades in two years (130 to 144 a day across ten coins), Sharpe -34
+  (as taught), -32 (fixed 2R), -32 (trailing), mean -11 to -13 bp a trade, win rate 15 to 31 %. Before cost -0.03, 1.05 and 2.66: the
+  exits with a stop have a sliver before cost that 13 bp of round trip removes many times over. The video's +382 % is not reproduced on
+  crypto perps at taker costs.
+
+Trial count 265 to 277 (exit_suite 5, exit_learn 4, vwap_ema 3).
+
+### Operations, 2026-11-20 00:30 to 01:00 UTC (owner's go)
+
+- Why the testnet account fell $5,300 and stopped closing: from 2026-11-19 12:20 to 2026-11-20 00:52 UTC every hourly pass refused to
+  start ("could not read the account's margin mode (ConnectionError)") and the copy ran paper only, so nothing on the account was traded.
+  Since 2026-11-17, 48 of about 80 passes ended the same way. The PC's DNS failed for hours (getaddrinfo on api.hyperliquid.xyz in the
+  ledger's child errors, 14:31 to 19:33 UTC), and the loop process stayed broken after the network came back while the app's own reads
+  worked: a restart at 00:52 traded at once. Fixed: a pass that cannot reach the venue is tried again every 5 minutes (8 times), its HTTP
+  session is reset, and after an hour of failures the loop exits so the keepalive starts a fresh process.
+- RESTING_CLOSES (state/testnet/RESTING_CLOSES): a whole close that finds nothing inside its band rests as a reduce-only post-only limit
+  one tick inside the far touch, within the close band of the mark, and stays on the exchange between passes and while the PC is away;
+  each trading pass cancels the runner's resting closes before it reads the account. First pass, 00:52: SWEEP_SPLIT closed FARTCOIN
+  ($3,060) and PAXG ($4,053); MON's close rested at 54 bp from the mark and was 89 % filled within minutes; GRASS and RUNE are closed;
+  CC, MORPHO and WLFI are partly closed. 43 protective stops rest on the testnet exchange (EXCH_STOPS). Mainnet's config now has
+  exch_stops true (it acts only when armed).

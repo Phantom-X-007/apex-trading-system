@@ -376,7 +376,7 @@ def test_the_trial_count_is_the_registrys_latest():
     from apex.trials import REGISTRY_TRIALS
     text = (ROOT / "docs" / "HL_EDGE.md").read_text(encoding="utf-8")
     latest = [int(m) for m in re.findall(r"[Tt]rial count (?:\d+ to |goes to |)(\d{3})", text)][-1]
-    assert REGISTRY_TRIALS == latest == 265
+    assert REGISTRY_TRIALS == latest == 277
     assert hl_edge.FIRM_TRIALS == statarb.TRIALS == twin_tape.TRIALS == perp_book.FIRM_TRIALS == REGISTRY_TRIALS
 
 
