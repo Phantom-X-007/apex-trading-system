@@ -254,6 +254,43 @@ def sweep_on() -> bool:
     return SWEEP_SWITCH.exists()
 
 
+# Owner's go 2026-11-20 ("figure out how to better close"): a whole close that found nothing to take inside its band this pass is left
+# resting on the book as a reduce-only, post-only limit for its whole size, at the near side of the far touch (one tick inside the best
+# offer for a buy) but never more than the close band from the account's mark (the oracle's price, not the thin book's mid). It stays on
+# the exchange between passes and while the PC is off or offline, so any seller (or buyer) who arrives closes it. Each pass cancels this
+# runner's resting closes first, before it reads the account, so a fill and a new order never overlap; their fills are this runner's own
+# (their ids are owned before they go). With the switch file absent nothing rests, as before.
+RESTING_SWITCH = Path("state/testnet/RESTING_CLOSES")
+RESTING = "resting_closes.json"
+RESTING_PREFIX = "0x" + hashlib.sha256(b"apex.live.stack_testnet.resting_close").hexdigest()[:8]
+
+
+def resting_on() -> bool:
+    return RESTING_SWITCH.exists()
+
+
+def is_resting_cloid(c) -> bool:
+    return isinstance(c, str) and c.lower().startswith(RESTING_PREFIX) and len(c) == 34
+
+
+def resting_price(side: int, mark: float, best_bid: Optional[float], best_ask: Optional[float], tick: float, cap: float) -> Optional[float]:
+    """Where a resting close goes: a buy one tick under the best offer, capped at mark x (1 + cap) and never at or through the offer
+    (post-only); a sell the mirror. With nothing on the far side, at the mark. None when no price can rest."""
+    if not mark or mark <= 0 or tick <= 0:
+        return None
+    if side > 0:
+        lim = mark * (1 + cap)
+        px = lim if best_ask is None else min(best_ask - tick, lim)
+        if best_ask is None and best_bid is not None:
+            px = max(min(px, mark), best_bid + tick)
+        return px if px > 0 and (best_ask is None or px < best_ask) else None
+    lim = mark * (1 - cap)
+    px = lim if best_bid is None else max(best_bid + tick, lim)
+    if best_bid is None and best_ask is not None:
+        px = min(max(px, mark), best_ask - tick)
+    return px if px > 0 and (best_bid is None or px > best_bid) else None
+
+
 def funding_on() -> bool:
     """The owner's switch for moving legs that pay testnet funding to the paper shadow (FUNDING_SWITCH). NEEDS OWNER GO."""
     return FUNDING_SWITCH.exists()
@@ -1008,6 +1045,68 @@ class StackTestnetVenue(Venue):
         except Exception as e:                                     # a failed change leaves the order failed; nothing else depends on it
             return None, f"{type(e).__name__}: {str(e)[:160]}"
 
+    def cancel_resting(self) -> List[str]:
+        """Cancels every resting close of this runner on the account (by id); returns the coins. Read failures raise: no start without it."""
+        mine: Dict[str, List[str]] = {}
+        for o in self.ex.fetch_open_orders() or []:
+            cid = str((o.get("clientOrderId") or (o.get("info") or {}).get("cloid") or "")).lower()
+            if is_resting_cloid(cid):
+                coin = str((o.get("info") or {}).get("coin") or str(o.get("symbol") or "").split("/")[0])
+                mine.setdefault(coin, []).append(cid)
+        for coin, cids in sorted(mine.items()):
+            self.guard()
+            self.ex.cancel_orders([], tc.symbol(coin), {"clientOrderId": cids})
+        hx._save(Path(self.state) / RESTING, {"cancelled": sorted(mine), "resting": {}})
+        return sorted(mine)
+
+    def rest_closes(self) -> Dict[str, dict]:
+        """RESTING_SWITCH: each whole close of this pass that found nothing inside its band (stuck_now), still held, rests as a reduce-only
+        post-only limit for the whole position. {coin: what happened}; the record is RESTING."""
+        out: Dict[str, dict] = {}
+        try:
+            _, held = self.real_account()
+        except Exception as e:                                     # unread: nothing rests this pass
+            return {"error": {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}}
+        rec = {}
+        for c in sorted(dict(getattr(self, "stuck_now", None) or {})):
+            q = float(held.get(c) or 0.0)
+            if not q or self.dust(c, q):
+                continue
+            side = -1 if q > 0 else 1
+            try:
+                bids, asks = _info(self._post, {"type": "l2Book", "coin": c})["levels"]
+                bb = float(bids[0]["px"]) if bids else None
+                ba = float(asks[0]["px"]) if asks else None
+                sym = tc.symbol(c)
+                m = self.ex.market(sym)
+                tick = float((m.get("precision") or {}).get("price") or 0.0)
+                mark = float(self._marks.get(c) or self._testnet_mids().get(c) or 0.0)     # the mark; the mid only where none was read
+                px = resting_price(side, mark, bb, ba, tick, self.close_cap(c))
+                if px is None:
+                    out[c] = {"ok": False, "error": "no price can rest"}
+                    continue
+                raw = px
+                px = float(self.ex.price_to_precision(sym, raw))
+                for _ in range(5):                                 # rounding to the venue's 5 significant figures must not reach the touch
+                    if (side > 0 and ba is not None and px >= ba) or (side < 0 and bb is not None and px <= bb):
+                        raw = raw * (1 - side * 1e-4)
+                        px = float(self.ex.price_to_precision(sym, raw))
+                if (side > 0 and ba is not None and px >= ba) or (side < 0 and bb is not None and px <= bb):
+                    out[c] = {"ok": False, "error": "no price inside the spread after rounding"}
+                    continue
+                qty = float(self.ex.amount_to_precision(sym, abs(q)))
+                cid = RESTING_PREFIX + secrets.token_hex(12)
+                self.own(cid)
+                self.guard()
+                self.ex.create_order(sym, "limit", "buy" if side > 0 else "sell", qty, px,
+                                     {"reduceOnly": True, "postOnly": True, "clientOrderId": cid})
+                rec[cid] = {"coin": c, "side": side, "qty": qty, "px": px, "mark": mark, "best_bid": bb, "best_ask": ba}
+                out[c] = {"ok": True, "px": px, "qty": qty, "from_mark_bp": round((px / mark - 1) * 1e4, 1) if mark else None}
+            except Exception as e:                                 # this coin waits for the next pass's hourly close
+                out[c] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+        hx._save(Path(self.state) / RESTING, {"resting": rec})
+        return out
+
     def sweep_split(self) -> Dict[str, dict]:
         """SWEEP_SWITCH: one reduce-only close of the account's part of each market the shadow carries (not dust, not the HYPE hedge),
         in account units at the testnet's mid, through _submit's checks and book band. {coin: what happened}."""
@@ -1360,8 +1459,25 @@ def _mismatch(held: Dict[str, float], exp: Dict[str, float], spot: float, exp_sp
     return out
 
 
-def check_owned(venue: StackTestnetVenue, spot, state: Path) -> dict:
-    """Refuses start unless every position, the spot HYPE and the open orders are this runner's own. See the module's notes."""
+def check_owned(venue: StackTestnetVenue, spot, state: Path, cancel: bool = True) -> dict:
+    """Refuses start unless every position, the spot HYPE and the open orders are this runner's own. See the module's notes.
+    cancel: a trading pass's start cancels this runner's resting closes first (RESTING_SWITCH), so none can fill while the account is
+    read. The end of a pass and a limits-only pass leave them resting; a fill landing between the account read and the fill read could
+    then look foreign, so with closes resting a mismatch is read once more before it refuses."""
+    resting = bool(hx._load(Path(state) / RESTING).get("resting"))
+    if cancel and (resting_on() or resting):
+        venue.cancel_resting()
+        resting = False
+    try:
+        return _check_owned(venue, spot, state, resting)
+    except Refused:
+        if not resting:
+            raise
+        time.sleep(2.0)
+        return _check_owned(venue, spot, state, resting)
+
+
+def _check_owned(venue: StackTestnetVenue, spot, state: Path, resting: bool) -> dict:
     o = hx._load(Path(state) / OWNED)
     _, held = venue.real_account()
     spot_held = spot.holding() if isinstance(spot, RecordedSpot) else 0.0
@@ -1408,6 +1524,8 @@ def check_owned(venue: StackTestnetVenue, spot, state: Path) -> dict:
     left = venue.ex.fetch_open_orders()
     if stops_on() or xs.status(state).get("resting"):               # the copy's own protective stops rest by design; anything else still refuses
         left = xs.foreign(left)
+    if resting:                                                    # this runner's own resting closes, left on the book by design
+        left = [x for x in left if not is_resting_cloid(str(x.get("clientOrderId") or (x.get("info") or {}).get("cloid") or "").lower())]
     if left:
         raise Refused(f"the testnet account has {len(left)} open order(s), and this runner sends only orders that fill or cancel at once")
     return {"perp": dict(held), "spot": spot_held, "at_ms": at_ms,
@@ -1442,7 +1560,7 @@ def save_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
     """What the account holds after this runner's cycle, all of it its own, as checked at the start."""
     p = Path(state) / OWNED
     o = hx._load(p)
-    observed = check_owned(venue, spot, state)
+    observed = check_owned(venue, spot, state, cancel=False)
     o.update(observed)  # Persist precisely the reconciled observation; never adopt a later account read.
     o["at"] = pd.Timestamp.now(tz="UTC").isoformat()
     o["dexes"] = venue.dexes()
@@ -1519,7 +1637,8 @@ def _unloaded(ex, listed: Set[str]) -> Set[str]:
 
 
 def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[str, str] = os.environ, post: Callable = requests.post,
-               exchange=None, mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None, reuse_exchange: bool = False):
+               exchange=None, mids_fn: Optional[Callable] = None, rates_fn: Optional[Callable] = None, reuse_exchange: bool = False,
+               cancel_resting: bool = True):
     """(venue, spot). Raises Refused on the URL or the account, which holds the copy; RuntimeError on anything else, which does not.
     reuse_exchange: the loop's passes share one exchange object (shared_exchange) instead of building one each."""
     from . import stack_exec as se
@@ -1567,7 +1686,7 @@ def open_venue(runner_name: str, state: Path, now: pd.Timestamp, env: Mapping[st
     venue.iso_only = testnet_isolated(post)                        # at every gear: the venue opens these at their top leverage
     venue.exchange_how = how
     spot = RecordedSpot(venue) if hx.SPOT_SYMBOL in ex.markets and hx.HEDGE_COIN not in PAPER_ON_TESTNET else hx.PaperSpot(state / "shadow")
-    check_owned(venue, spot, state)
+    check_owned(venue, spot, state, cancel=cancel_resting)        # a limits-only pass leaves resting closes on the book
     perp_eq, held = venue.real_account()
     if not isinstance(spot, RecordedSpot) and getattr(real, "mode", None) != UNIFIED:   # unified: the spot dollars are the account, counted above
         usdc = spot_usdc(post, addr)
@@ -1785,7 +1904,7 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         kw = {**kw, "concentrate_equity": se.ACCOUNT}
     t0 = time.monotonic()
     try:
-        venue, spot = open_venue(runner_name, state, now, env, post, exchange, mids_fn, rates_fn, reuse_exchange)
+        venue, spot = open_venue(runner_name, state, now, env, post, exchange, mids_fn, rates_fn, reuse_exchange, cancel_resting=not limits_only)
     except Refused as e:
         if reuse_exchange:
             drop_exchange()
@@ -1892,6 +2011,13 @@ def run_testnet(runner_name: str, kw: dict, run_fn: Callable, limits_only: bool 
         if swept:
             st["swept"] = swept
             split += [c for c, r in swept.items() if c != "error" and r.get("ok")]     # opened on the shadow at the next pass
+    if resting_on() and not limits_only and not (state / "FLATTEN").exists() and not (state / "HALT").exists():
+        try:
+            rested = venue.rest_closes()
+        except Exception as e:                                     # a record only
+            rested = {"error": {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}}
+        if rested:
+            st["resting_closes"] = rested
     t2 = time.monotonic()
     stops = exch_stops(venue, state, now)                          # None, and nothing read or sent, without the owner's EXCH_STOPS file
     if stops is not None:
@@ -2007,6 +2133,16 @@ FORCE_TRIES = 3              # forced passes that reach their orders but do not 
 LOOP_MINUTE = 20             # after fund_tick's paper pass has begun, so the hour's targets are fresh
 
 
+NET_RETRY_S = 300            # a pass that could not reach the venue is tried again this soon, not at the next hour (2026-11-19: 60 % of passes
+NET_RETRIES = 8              # since 11-17 fell back to paper on a dropped connection, so the account went unmanaged for whole hours)
+NET_WORDS = ("ConnectionError", "RequestTimeout", "NameResolution", "getaddrinfo", "Timeout", "NetworkError", "ExchangeNotAvailable")
+
+
+def network_fallback(r: dict) -> bool:
+    """A pass that fell back to paper because the venue could not be reached (not a refusal, not a limit)."""
+    return r.get("status") == "fallback_paper" and any(w in str(r.get("reason") or "") for w in NET_WORDS)
+
+
 def main(argv=None) -> int:
     """For a window the owner keeps open: the key lives only in that process, and the scheduled task never sees it."""
     import argparse
@@ -2020,6 +2156,8 @@ def main(argv=None) -> int:
     if loop:
         lock = singleton.hold_or_exit("stack_testnet")              # one copy, whichever session started it  # noqa: F841
     runtime_release.record("testnet",[sys.modules[__name__], hx, stack_exec, execution, risk, order_gate, tc])
+    retries = 0
+    r: dict = {}
     while True:
         try:
             r = one_pass(post=http_keepalive.post, reuse_exchange=loop)
@@ -2035,7 +2173,13 @@ def main(argv=None) -> int:
         print("beat", beat("testnet"), flush=True)                # the quiet_alert loop's sign of this loop, and the outside heartbeat (lane E1)
         now = pd.Timestamp.now(tz="UTC")
         at = now.floor("h") + pd.Timedelta(minutes=LOOP_MINUTE)
-        time.sleep(max(((at if at > now else at + pd.Timedelta(hours=1)) - now).total_seconds(), 1.0))
+        nxt = at if at > now else at + pd.Timedelta(hours=1)
+        retries = retries + 1 if network_fallback(r) else 0
+        if 0 < retries <= NET_RETRIES and (nxt - now).total_seconds() > NET_RETRY_S + 60:
+            print(pd.Timestamp.now(tz="UTC").isoformat(), f"venue unreachable: trying again in {NET_RETRY_S // 60} min ({retries}/{NET_RETRIES})", flush=True)
+            time.sleep(NET_RETRY_S)
+            continue
+        time.sleep(max((nxt - now).total_seconds(), 1.0))
 
 
 if __name__ == "__main__":

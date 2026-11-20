@@ -132,3 +132,13 @@ def test_a_real_leg_and_dust_are_never_swept(tmp_path, monkeypatch):
     _split(tmp_path / "b", ex2, q_account=-0.5)                                     # $5 of ETH: dust, left as before
     r2 = go(tmp_path / "b", ex2, X.SAT + X.HOUR)
     assert ex2.pos["ETH"] == -0.5 and "swept" not in r2["testnet"]
+
+
+def test_a_pass_that_could_not_reach_the_venue_is_retried_soon_and_a_refusal_is_not():
+    assert tn.network_fallback({"status": "fallback_paper", "reason": "TESTNET NOT STARTED, paper only: RuntimeError: refusing to start: "
+                                                                    "could not read the account's margin mode (ConnectionError)"})
+    assert tn.network_fallback({"status": "fallback_paper", "reason": "TESTNET NOT STARTED, paper only: RequestTimeout: hyperliquid POST"})
+    assert not tn.network_fallback({"status": "fallback_paper", "reason": "TESTNET NOT STARTED, paper only: RuntimeError: refusing to start: "
+                                                                        "account mode 'portfolioMargin'"})
+    assert not tn.network_fallback({"status": "refused", "reason": "ConnectionError"})
+    assert tn.NET_RETRY_S * tn.NET_RETRIES < 3600
