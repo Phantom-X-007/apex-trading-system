@@ -89,7 +89,8 @@ def test_every_runner_list_knows_stack_best():
     tick = (ROOT / "scripts" / "fund_tick.py").read_text(encoding="utf-8")
     assert "hourly(best=True)" in tick and "hourly(limits_only=True, best=True)" in tick
     status = (ROOT / "apex" / "hl_status.py").read_text(encoding="utf-8")
-    assert '"stack_best"' in status
+    from apex import runner_names
+    assert "_runner_names.STACK_RUNNERS" in status and "stack_best" in runner_names.STACK_RUNNERS     # one list (apex/runner_names.py)
 
 
 def test_a_geared_testnet_copy_plans_legs_down_to_its_own_minimum():

@@ -103,7 +103,8 @@ def test_the_twin_is_stack_max_concentrated_at_a_fixed_1000_and_wired_like_the_o
     assert "stack_max_1k" in tn.RUNNERS and "stack_max_1k" in tg.STACK_RUNNERS
     from apex import hl_scoreboard as sb
     assert ("stack_max_1k", "") in sb.RUNNERS and ("stack_max_1k/testnet", "") in sb.RUNNERS
-    assert '"stack_max_1k"' in Path("apex/hl_status.py").read_text(encoding="utf-8")
+    from apex import runner_names
+    assert "_runner_names.STACK_RUNNERS" in Path("apex/hl_status.py").read_text(encoding="utf-8") and "stack_max_1k" in runner_names.STACK_RUNNERS
 
 
 def test_the_twin_waits_for_the_trend_and_ml_targets_like_stack_max(tmp_path, monkeypatch):

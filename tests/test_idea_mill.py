@@ -171,6 +171,7 @@ def test_tandem_survives_a_failing_reviewer():
 
 def test_main_without_key_sends_nothing(monkeypatch, capsys):
     monkeypatch.delenv("ABLITERATION_API_KEY", raising=False)
+    monkeypatch.setattr(im, "KEY_FILE", im.ROOT / "state" / "app" / "no_such_key_file")      # the owner's real key file is not read here
     monkeypatch.setattr(im, "AbliterationClient", lambda *a, **k: pytest.fail("client built without a key"))
     assert im.main([]) == 2
 
