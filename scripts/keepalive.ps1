@@ -234,3 +234,11 @@ if ($utc.Hour -ge 2 -and -not $handedOver) {
     $line = "`"$python`" scripts\evidence_backup.py --push --if-due >> reports\evidence\" + $utc.ToString("yyyy-MM-dd") + ".txt 2>&1"
     Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
 }
+
+# The Control Center (2026-11-20): started here when it is not running, so a crash, a reboot or a restart for new code brings it back
+# within 15 minutes without anyone opening "APEX Control Center.bat". The owner's own "Stop app" writes state\app\APP_OFF and keeps it
+# off; the next double-click of the .bat clears it. It serves on 127.0.0.1 only, as when started by hand.
+if (-not (Test-Path (Join-Path $root "state\app\APP_OFF")) -and -not (Running "apex.app")) {
+    Note "Control Center not running: starting it"
+    Launch "apex.app" "logs\app.log"
+}

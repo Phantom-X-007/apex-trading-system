@@ -3686,3 +3686,196 @@ Readings the section left open, fixed now, to be appended to section 110:
 - 1 and 4 hour horizons are not recorded.
 
 Shadow only: it writes `state/whale_exit/` (events, legs, scores, summary) and nothing any book reads. No trial count change: cluster 281 is already counted.
+
+## 114. `outcome_basis`: an outcome market against its own perp, the gap hedged with that perp (cluster 285, registered 2026-11-20 before any of it was run)
+
+Code: `apex/outcome_basis.py`, tests `tests/test_outcome_basis.py`. Written in the cloud, which has no data, so nothing has been run and no value of it has been seen. The cluster number is the next free one after 284 if no other registration takes it first.
+
+**What was done before.** Cluster 127 (`outcome_fair`, section 17) uses the same signal, a lognormal chance of finishing above the strike against the outcome's price, and holds the cheap side to expiry **unhedged**. It is scored forward by `hl_outcomes` and has no result recorded in this file. Cluster 128 (question sums), 139 (who earns as maker) and section 70 (`outcome_taker`, net taker flow) ask other questions. No study hedged an outcome with its perp, so this is not a repeat. It is also not a second chance at 127: the signal and its 5-cent bar are 127's and are not changed, 127 keeps its own verdict, and this module never reads 127's scored file.
+
+**What it tests.** Whether the price an outcome market quotes differs enough from what its own perp's price and volatility imply to pay after a delta hedge in that perp. 127's result is mostly the perp's direction over the hold. Hedging leaves the gap, less what the hedge costs.
+
+**The rule** (`apex/outcome_basis.py`, every number a named constant there):
+- **Data.** Only what `hl_outcomes` has recorded since 2026-11-07: snapshots under `data/hl/outcomes/<date>.parquet` (books, perp price, strike, expiry). There are no venue reads and no candles.
+- **Signal.** `hl_outcomes.candidates` at each recorded snapshot (binary price contracts, 2 to 168 hours to expiry, spread 8 cents or under, $100 or more at the touch, the model 5 cents or more beyond the price), first qualification per outcome only. Volatility comes from the recorded perp price's hourly returns over the 45 days before, at least 72 of them, with shut and open sessions apart as `hl_outcomes.bucket_variance` does. Only hours closed by the snapshot are used.
+- **Outcome leg.** $100 of the cheap side: Yes at the ask, or No at one less the bid. The fee per share is `outcome_taker.FEE`, zero while the venue charges none. The payoff is 1 a share if the books read it settled for that side: the last mid was 0.9 or above, or 0.1 or below, and the outcome had been gone for an hour, as `outcome_taker` reads it. An unread result is not scored.
+- **Hedge.** The binary's delta under the same model, in perp dollars: minus shares x delta x price for Yes, plus for No, capped at 50 times the stake.
+  - Set at entry, then re-set at the first snapshot at or after each whole UTC hour (within 15 minutes), until an hour before expiry. A change under 10 % of the stake is not traded.
+  - Closed at the last recorded perp price at or before expiry within 20 minutes, else the first after it within 20 minutes. With neither, the position is not scored.
+  - Why 50: a 24-hour binary near its strike needs about 30 to 40 times its stake in perp at 2.5 % daily volatility. At 20x leverage that is about $250 of margin for each $100 stake.
+- **Costs.** Perp per side: Hyperliquid taker from `apex/venue_profiles.py` (4.5 bp) for crypto perps. Builder markets pay `hl_xyz`'s standard 9 bp, as growth mode's history is not recorded and its tenth is not assumed. Both add 2 bp of slippage. The hedge's funding is not in the snapshots, so |hedge| pays the floor, 0.00125 % an hour, as a cost on either side.
+- **Net** per position: (payoff x shares - stake + hedge P&L - perp costs - funding) / stake.
+
+**The control.** Random entry times. For each scored position there are 20 draws, seeded by SHA-256 of the outcome and the draw, of a snapshot of the same outcome that passes every filter but the 5-cent gap. Each draw takes the same side at that snapshot's price and is hedged and closed the same way. Draws never fall past the window being judged.
+
+**The bar, on the development two thirds.**
+- At least 60 settled positions over 15 (perp, expiry) groups.
+- The mean net is above 0 with t of 2 or more. t is over group means, since strikes on one perp and one expiry are one bet.
+- The mean of (net less its control) is above 0 with t of 2 or more, computed the same way.
+- The mean net stays above 0 at double cost: perp costs twice, and the outcome bought half a spread worse.
+
+Reported and never gated: the unhedged return of the same positions (127 is the judge of that form), the hedge's cost, and the result by perp and by hours to expiry.
+
+**The holdout.**
+- The split is the span recorded on the first run whose development has the 60 positions and 15 groups: two thirds development, the last third locked.
+- It is frozen in `reports/outcome_basis_split.json` and never moved. Snapshots after its end are not part of this study.
+- Runs before then print counts only and freeze nothing.
+- The locked third opens once, only after development passed and the record has gone 169 hours past its end, so every locked position has settled.
+- It is judged the same way except that it has no minimum count.
+
+**Known weaknesses.** Settlement is read from the books, a stand-in for the venue's record, as in 127, 139 and section 70. The hedge closes at a recorded mid, not the contract's settlement source, so a result near the strike can be scored wrongly either way. Hourly re-hedging of a high-gamma claim at taker cost may cost more than the gap, and that is part of what is tested. Recorded volatility starts 2026-11-07, so the first three days give no entries.
+
+**Passing changes nothing traded.** It earns a paper registration, and any order path is the owner's decision.
+
+**One cluster.** Trial count goes to 282.
+
+## 115. `delist_peers`: what a delisting notice does to the delisted coin's sector peers (cluster 286, registered 2026-11-20 before any of it was run)
+
+Code: `apex/rule_events.py`, tests `tests/test_rule_events.py`. Written in the cloud, which has no data, so nothing has been run, and no event count or return has been seen. The cluster number is the next free one after 285 if no other registration takes it first.
+
+**What was asked and what was already done (not built again).** The request had two parts: (a) Binance rule-change notices, covering margin tiers, funding interval, leverage and monitoring tags, and (b) delisting peer rotation. Part (a) is already tested:
+- Monitoring tags and spot delistings on the coin itself: cluster 204, `warned_short`, section 30. It failed on its control, and no other floor, hold or split is to be tried.
+- Cuts in maximum leverage and margin tiers: cluster 207, `leverage_cut`, section 32. It failed on its control, and raises are not to be tried as a long.
+- A shortened funding interval: cluster 282, `cap_switch`, section 111. It is registered and queued, read from the funding record, which carries each switch at its settlement.
+
+So (a) adds nothing new and is skipped. Part (b) is new. `apex/shocks.py` writes delisting notices forward with their sector links but tests nothing.
+
+**What it tests.** Whether the coins that share a sector with a coin Binance announces it will delist move, against the BTC hedge, more than the same coins do on ordinary days. The sign is an open question. Contagion says the peers fall, because the notice marks the sector as weak. Rotation says they rise, because holders move to the nearest survivor.
+
+**The rule** (`apex/rule_events.py`, every number a named constant there):
+- **Event.** A UTC day D on which a spot delisting notice was released (`data/notices/notices.parquet`, kind `delist`, "Binance Will Delist X on date") for a coin with a perp in `data/universe`.
+- **Peers.** For each coin delisted on D, up to 10 coins sharing a CoinGecko sector with it (`data/events/sectors.json`, today's lists). They are ordered by most shared sectors, then the larger 30-day median volume to the day before, then name, as `apex/shocks.py` orders its sector links. A peer must:
+  - be over cluster 204's floor on D ($2M a day 30-day median to the day before, 60 days of prices);
+  - not be BTC, which is the hedge;
+  - have had no notice of either kind within 14 days either side of D.
+
+  The day's basket is the union over its delisted coins. A day needs 2 peers or more.
+- **Entry** is at the close of bar D. `data/universe`'s daily bars close at 24:00 UTC, which is after any release that day, and the code asserts it. Entry one day late is the stress.
+- **Measure.** The basket's equal-weight return less BTC's, from the close of D to the close of D + h, for h of 1, 3, 7 and 14 days. 7 is judged. A peer whose prices stop keeps its last price.
+- **Trade.** side x (basket less BTC return) - side x (the basket's funding less BTC's over the hold) - 36 bp. The 36 bp covers both legs in and out: 5 bp taker plus 6 bp slippage a side on the peers, 5 plus 2 on BTC. Double cost is 72 bp.
+
+**The control.** The same basket's coins on random days. 20 days are drawn, seeded by the event day, from the same period. Each drawn day must be 14 days or more from any event day, have 2 or more of the coins over the floor, and have none of them with a notice within 14 days. The measure is the same.
+
+**The bar, on the development two thirds.**
+- 20 event days or more.
+- (event less control) at 7 days with |t| of 2 or more over event days. Its sign fixes the side, so this counts as two trials.
+- The trade's mean above 0 with t of 2 or more.
+- The trade's mean above 0 one day late and at double cost.
+
+**The holdout.**
+- Event days are taken in order: the first two thirds are development and the last third is locked.
+- The split, which is the first locked day, and the last day are frozen in `reports/rule_events_split.json` the first time the events are counted or run. That freeze uses counts only and is never moved. Notices added later are not part of this study.
+- The holdout is opened once and only after development passed.
+- It is judged on development's side: (event less control) x side above 0 with t of 2 or more, the trade above 0 with t of 2 or more, and late and double cost above 0.
+- `python -m apex.rule_events count` prints event days by period and reads no return.
+
+**Known weaknesses.**
+- The sector lists are today's and hold up to 100 coins each by today's value. A coin later delisted may have dropped out of them, so its event is lost, a look-back flaw as in cluster 165.
+- Notices batch coins, and 7-day windows of nearby event days overlap, so t is optimistic.
+- Release times are the catalog's and could have been edited later.
+- Days with few peers are noisy, and the median basket size is reported.
+
+**If it fails.** No other horizon, sector source, peer count or quiet window is tried.
+
+**Passing changes nothing traded.** A sleeve, or a signal for the shock propagation work, is a further registration and the owner's decision.
+
+**One cluster, two trials** (the sign is chosen on development). Trial count goes to 284.
+
+## 116. `funding_exits`: three exit rules for the hedged cross-venue funding gap (cluster 287, registered 2026-11-20 before any of it was run, and before cluster 270 itself has run)
+
+Code: the "exits for the funding gap" section of `apex/cross_venue.py` (`python -m apex.cross_venue exits`), tests `tests/test_funding_exits.py`. Written in the cloud, which has no data, so nothing has been run. Cluster 270 stopped on 2026-11-19 for want of Bybit data, so neither its result nor any of this has been seen. The cluster number is the next free one after 286 if no other registration takes it first.
+
+**Why a new cluster, not a variant of 270.** HL_EDGE registers exit rules on a running trade as clusters of their own: 277 `leg_exits`, 279 `exit_suite` and 280 `exit_learn` each tested exits on cluster 57's sleeves as a new cluster with one trial per rule. The one variant read under an earlier cluster's registration (274 with 275's gate) was written into that registration before it ran. Section 100 says nothing of the kind for 270, so this follows 277.
+
+**What was done before.** Twelve fixed, trailing, per-market and learned exits on the unhedged carry, momentum and trend sleeves all failed (clusters 277, 279, 280): the leg that runs is the leg that earns. Those were one-legged directional books. This trade is market-neutral by construction: it earns a funding gap and pays the basis. Its P&L is mostly carry, and a gap that closes or reverses stops paying, so whether to hold to the next Monday is a different question.
+
+**What it tests.** Whether any of three exits, added to cluster 270's `funding_gap` entries as registered, beats holding to 270's own Monday re-test.
+
+**The trade, unchanged from 270.** Per coin on two venues (Binance-Bybit, Binance-Hyperliquid, Bybit-Hyperliquid): on Mondays, short the venue whose last-7-day funding is higher and long the other, with equal dollars. The trade is taken only when the last week's gap is at least twice the four legs' round trip, and is re-tested each Monday. Weights are 1 over the number of coins 270 holds, and each pair is at 270's 10 % volatility target.
+
+**What this changes in the accounting, for base and rules alike: each venue's own funding clock.**
+- Settlement record where one exists: Binance's settlement-level files in `data/funding_raw` (`python -m apex.cap_switch download`), which carry the switch to 4-hourly and hourly, and Hyperliquid's hourly record in `data/hl/carry`.
+- Elsewhere, the day's recorded sum is spread over that day's settlements from `apex/venue_profiles.settlements`, using the symbol's interval from `apex/venue_recorder.interval_of` where recorded. That is today's interval applied to every date, and the profile's default otherwise.
+- A position held from one daily close to the next pays the settlements after the first close and up to the second, as `hl_xyz._held_funding` counts them.
+- Costs per side are each venue's taker fee from `apex/venue_profiles` (the same numbers as 270's `TAKER_BP`; a test keeps them in step) plus 2 bp of slippage.
+- 270's own reading uses daily sums. The base here is 270's rule on the venues' clocks, and every rule is compared with that base.
+
+**The rules** (constants in `apex/cross_venue.py`), each on its own and checked at each daily close:
+- `cover_rt`: out once the position's P&L since entry, funding included, reaches two round trips of the four legs. That pays its own way in and out plus X, where X is one more round trip.
+- `flip3`: out once the gap (A's latest settled rate less B's, each annualised on its own interval, `venue_profiles.annualised`) has been against the position at 3 settlements in a row. The settlements are counted on the slower leg's clock and must start after entry. At 8 hours that is one day.
+- `time14`: out 14 days after entry, whatever the gap says.
+
+After an exit the coin is flat until the first Monday close after it at which 270's rule holds it again, on either side. A closed leg's weight is not handed to the others.
+
+**The control.** As in cluster 277: for each rule, the same number of exits, at held days drawn at random inside the judged dates, 20 draws. The same re-entry applies.
+
+**The bar, on development** (270's crypto dates, 2022-06-01 to 2024-12-31). Each rule against the base at the same size (the base's own leverage applied to both):
+- the daily difference has a mean above 0 with t of 2 or more;
+- the rule's Sharpe is above the random-exit mean plus 2 sd;
+- the difference stays above 0 at double cost.
+
+**The holdout** is 270's, 2025-01-01 to 2026-10-31. A rule's holdout opens once, only for a rule that passed development, and only after 270's `funding_gap` has passed its own development and opened its own holdout. This module checks `reports/cross_venue.json` and `reports/cross_venue_holdouts_opened.txt`. An exit is not a second chance for a trade that failed, and opening these first would read 270's locked dates before 270 does. The dates differ from the two-thirds split asked for on purpose, so that 270's locked period stays locked.
+
+**Known weaknesses.**
+- Prices are daily closes, so exits happen only at a close. A day's intraday basis is not seen.
+- Where no settlement record exists, only the timing within the day is modelled. The amount is the venue's daily sum.
+- `interval_of` knows today's interval only.
+- Hyperliquid's record covers the five coins in `data/hl/carry`, as in 270.
+
+**Passing changes nothing traded.** The cross-venue trade has no runner, and any runner or exit is a further registration and the owner's decision.
+
+**One cluster, three trials** (one per rule). Trial count goes to 287.
+
+## 117. `meme_perps`: the carry, trend and weekend-fade families on meme coins only, under meme caps (cluster 288; registered 2026-11-20 before any result existed)
+
+The owner asked for a meme book on Hyperliquid perps for APEX 2.0. Research only: no order path, no sleeve, nothing a stack reads.
+
+**What was already tested here, and is not repeated.** Searched `docs/HL_EDGE.md` for "meme", "kPEPE", "FARTCOIN", "bvol" and "vol". "meme" and "kPEPE" appear nowhere; FARTCOIN, PENGU and PUMP appear only inside cluster 49's list of coins with a spot pair (a spot-perp carry), and FARTCOIN among stuck testnet legs. So no meme-only universe has been tested. What has been tested, always on the 50 largest coins by volume (memes a handful of names among them), with flat 2 or 6 bp slippage and no per-coin cap:
+- funding carry: `native_carry` 0.07 Sharpe on development (cluster 38), `binance_carry` 1.25 then 0.69 on its holdout (clusters 41 to 43), `carry_rotation` (49, 50);
+- trend: `native_trend` (cluster 42), whose 0.95 came from 2023 when 2 coins were eligible, and which is 0 after;
+- the crypto weekend fade: `alt_weekend` (cluster 83), -0.25, cost takes it; `bn_fade` (112) did not replicate the stock-perp fade on Binance; `hl_lottery` (99), which ranks lottery-like coins, failed development at 0.70.
+The core book's weekend fade (`hl_xyz.weekend_fade`, `stack_exec.fade_targets`) holds stock perps while the stocks' own market is shut, so it has no meaning on a coin that never closes. It is not reused; the weekend family here is cluster 83's rule restricted to memes. If the main agent judges the top-50 results enough to settle the question, skip this registration: the new content is the meme-only universe, the caps and the liquidity-scaled cost.
+
+**What it tests.** Whether the three families that have worked on the core book earn a net edge on meme perps, where retail lottery demand and crowded funding are concentrated, after meme-specific caps and a cost that rises as liquidity falls, against the same rules on random signs.
+
+**The rule** (`apex/meme_perps.py`; every number is a named constant there):
+- **Universe.** Hyperliquid perps in the sector map's meme categories (`data/events/sectors.json`, CoinGecko, key containing "meme"; `kPEPE` is read as PEPE), plus the hand-made list `HAND_MEMES` (made 2026-11-20: kPEPE, FARTCOIN, WIF, POPCAT, kBONK, kSHIB, MEW, BRETT, TRUMP, PENGU, USELESS, PUMP, DOGE, kFLOKI, kNEIRO, GOAT, MOODENG, PNUT, CHILLGUY, TURBO, BOME, PEOPLE, SPX, MELANIA, VINE). If the map is absent the hand list alone is used. A run prints which, and which hand-list names the venue does not list.
+- **Daily bars.** `hl_search3.extended_panel` (the repo's Hyperliquid perp loader): close, dollar volume and daily funding.
+- **Eligibility each day.** 7-day median of daily dollar volume to the previous close at least $5M, and more than 60 priced days.
+- **Carry** (reused: `hl_edge.balanced`, native_carry's signal): short the third paying longs the most 7-day funding, long the third paying shorts most; at least 6 eligible coins or flat; set on Mondays, held to the next Monday.
+- **Trend** (reused: `fund/hl_shadow.trend_weights`, direction only): sign of the 20, 60 and 120-day moves in the book's own form; daily.
+- **Weekend fade** (reused: `hl_more.weekend_signal`): at Sunday's close long the worst third of Saturday and Sunday's move, short the best, out at Monday's close; at least 6 eligible coins.
+- **Sizing.** Inverse 30-day volatility, summed |w| = 1 per family, each coin clipped at 5 %; a third of the book to each family; weights netted by coin; coin cap 5 % and gross cap 1x applied again to the sum. Clipped, not redistributed: with fewer than 20 tradable coins the book sits under 1x.
+- **Cost.** `venue_profiles` Hyperliquid taker fee (4.5 bp a side) plus slippage of 2 bp x ($100M / 7-day median volume), between 2 and 30 bp a side; delisting exit and penalty as HL_EDGE 95; funding charged as paid.
+- **Periods.** Development 2023-06-13 to 2025-06-30. Holdout 2025-07-01 to 2026-09-30.
+
+**The control.** The same coins, days, spells and sizes with a random sign per spell, for each family (timing, selection and turnover kept, direction not), 30 draws, seed 37. Reported with the one-day-late and double-cost books and each family alone (not gated).
+
+**The bar.** Development: net Sharpe above 0.75, above 0 with entry one day late and at double cost, and above the control's mean plus 2 sd. A pass opens the holdout once (`--open-holdout`, only after a development pass; the file `reports/meme_perps_holdouts_opened.txt` notes a repeat): Sharpe above 0.5, above 0 late and at double cost. A pass earns a forward paper record and a later registration for any traded sleeve; it changes nothing by itself.
+
+**Known weaknesses, stated before the run.** (1) The meme tag is today's: coins that grew into the list are in, coins delisted untagged are out. The control is sign-symmetric, so the remaining bias favours trend. (2) The meme list is short (about 10 to 20 tradable names), so the 5 % cap binds and the book is under-invested; its Sharpe is of a small book. (3) `extended_panel` values volume after the bulk stats end (2026-04-03) as candle volume x (open + close), about twice dollar volume (unverified; not changed, as the loader is shared); the $5M filter is about half as strict there. (4) The slippage curve is an assumption, not a measurement of meme depth: the recorded tape could replace it.
+
+**One cluster.** Trial count goes to 288.
+
+## 118. `vol_premium`: a short 7-day straddle with a 10 % out-of-the-money put, on Binance's BVOL index (a PROXY; cluster 289; registered 2026-11-20 before any result existed)
+
+The owner asked for a volatility-premium and tail-hedge study for APEX 2.0. **This is a proxy, not real option prices.** Every option is a Black-Scholes value (zero rate) at an implied volatility read from Binance's BVOL index (`apex/data/bvol.py`, last reading of each UTC day, BTC and ETH), settled on Binance's daily spot close. There is no skew, no term structure (the index's own horizon is not 7 days and has not been checked), no real bid-ask beyond fixed haircuts, no margin and no mark-to-market between sale and expiry. A pass justifies one thing: paying for Deribit option data and opening an account to run the real test. **It never justifies trading, sizing or wiring anything.** The module prints this on every run.
+
+**What was already tested here, and is not repeated.** Searched `docs/HL_EDGE.md` for "bvol", "vol", "straddle", "short vol". BVOL appears in cluster 109 `vrp_timing` (implied less 30-day realised above its median: hold BTC and ETH long; failed, mostly the long market, control mean 0.50 sd 0.50), cluster 117 `spy_vrp` (the VIX version, failed) and cluster 267 `move_fade` (BVOL over the square root of 365 as the expected daily move, for levels). The idea mill's "volatility" lens only generates hypotheses. Nobody has priced an option structure or sold volatility: the premium is tested here for the first time, and only as a proxy.
+
+**What it tests.** Whether implied volatility, as BVOL reports it, exceeds what BTC and ETH then deliver by more than a hedged seller's costs, in a form (sell the 7-day at-the-money straddle, hedge with a 10 % out-of-the-money put, settle on spot) whose bad days are known.
+
+**The rule** (`apex/vol_premium.py`; every number is a named constant there):
+- Each day a seventh of the notional enters (seven weekday tranches, as `hl_angles`), BTC and ETH half each, notional equal to capital, no leverage.
+- Sell a 7-day at-the-money straddle (strike = the day's spot close) priced by Black-Scholes at BVOL less 1 vol point (a half-spread). Buy a put struck 10 % below spot at BVOL plus 2 vol points (flat BVOL: no skew in the base case). T = 7/365, zero rate.
+- Settle seven days later on the spot close: the straddle pays |S - K|, the put max(0.9 K - S, 0). Result is realised on the settlement day. Opening fee per leg: the Deribit taker rate in `venue_profiles` (5 bp of spot, unverified there) capped at 12.5 % of the leg's price (the published rule as known, unverified).
+- The put hedges the downside only. A rise in spot leaves the short call unhedged; the loss is not capped, and the output prints the worst and best weeks and the weeks lost over 5 %.
+- Periods: development 2023-06-01 to 2025-06-30 (the BVOL archive starts mid 2023); holdout 2025-07-01 to 2026-09-30.
+
+**The control.** The same trades priced at the 30-day realised volatility to the entry close instead of BVOL (what the same sale earns with no implied-volatility information; it should sit near cost).
+
+**The bar.** Development, all of: net Sharpe above 1.0 on the daily record (annualised at 365); the book less the control has t of 2 or more on weekly sums (the tranches overlap, so daily t would be too large); Sharpe above 0 at double cost (haircuts and fees), with the put priced at BVOL x 1.25 (a stand-in for skew), and priced from the previous day's BVOL; the block-bootstrap 95th-percentile drawdown under 25 % (`hl_edge.report`). A pass opens the holdout once, only after a development pass: Sharpe above 0.5, above 0 at double cost and with the put skew, drawdown gate as before. A pass at either step is a proxy result only (see above).
+
+**Known weaknesses, stated before the run.** Skew makes a real 10 % put cost more than BVOL prices it, which flatters the hedge. The record is realised at expiry, so drawdown and Sharpe look better than the marked book would. BVOL is thinner than Deribit's and may sit at a different horizon. Two years of development is one or two volatility regimes: a short-volatility record is the kind that looks good until the tail arrives, so a high Sharpe here is weak evidence. Notional-equals-capital hides real margin.
+
+**One cluster.** Trial count goes to 289.

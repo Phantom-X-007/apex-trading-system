@@ -41,6 +41,12 @@ RESEARCH = {
     "cap_switch": (["-m", "apex.cap_switch", "run"], ["--open-holdout"]),           # HL_EDGE 111, cluster 282
     "copy_vet": (["-m", "apex.copy_book", "vet"], None),
     "pit_audit": (["-m", "apex.pit_audit"], None),                                   # APEX 2.0: point-in-time audit of research loaders (prints, writes nothing)                            # HL_EDGE 113: the copy book's weekly vet (network reads, ~20 min)
+    "outcome_basis": (["-m", "apex.outcome_basis", "run"], ["--open-holdout"]),      # HL_EDGE 114, cluster 285
+    "delist_peers": (["-m", "apex.rule_events", "run"], ["--open-holdout"]),         # HL_EDGE 115, cluster 286
+    "delist_peers_count": (["-m", "apex.rule_events", "count"], None),               # event days by period only, reads no return
+    "funding_exits": (["-m", "apex.cross_venue", "exits"], ["--open-holdout"]),      # HL_EDGE 116, cluster 287 (opens only after 270 passes)
+    "meme_perps": (["-m", "apex.meme_perps", "run"], ["--open-holdout"]),            # HL_EDGE 117, cluster 288
+    "vol_premium": (["-m", "apex.vol_premium", "run"], ["--open-holdout"]),          # HL_EDGE 118, cluster 289: a PROXY (Black-Scholes at BVOL)
     "idea_mill_breed": (["-m", "apex.idea_mill", "--from", "state/ideas/20261120T064239Z.json", "--breed", "20", "--notes", "state/ideas/notes_20261120b.md"], None),
     "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
 }

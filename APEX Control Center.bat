@@ -11,4 +11,5 @@ if not defined PYW (
   exit /b 1
 )
 if not exist "state\app" mkdir "state\app"
+if exist "state\app\APP_OFF" del "state\app\APP_OFF"
 start "" "%PYW%" -m apex.app --open

@@ -3,6 +3,8 @@
 
 python -m apex.cross_venue run                  development (crypto 2022-06-01 to 2024-12-31; CFDs 2015-01-01 to 2022-12-31)
 python -m apex.cross_venue run --open-holdout NAME   the locked period, once, for a reading that passed
+python -m apex.cross_venue exits                three exit rules on funding_gap's entries, development (docs/pending/funding_exits.md)
+python -m apex.cross_venue exits --open-holdout RULE   one rule's holdout, once, after it and 270's funding_gap have passed
 
 Readings:
   replication   cluster 57's three daily sleeves (`xs_carry`, `xs_mom`, `ts_trend`, apex/broad.py) on Binance, Bybit and OKX, on the coins all
@@ -258,6 +260,304 @@ def routing_gain(dates=CRYPTO_DEV) -> dict:
             "note": "before the cost of moving legs; a move costs about one round trip of the leg"}
 
 
+# ------------------------------------------------------------------------------------------------ exits for the funding gap
+# Registered in docs/pending/funding_exits.md (2026-11-20, before any of it ran, and before cluster 270 itself had run: the PC had no
+# Bybit data). Cluster 270's entries are kept exactly; three exit rules are added to them, each on its own. Every leg's funding is charged
+# at that venue's own settlements (apex/venue_profiles.settlements), not as a daily sum: Binance at 00:00, 08:00 and 16:00 UTC, or the
+# recorded settlement times where data/funding_raw has them; Hyperliquid every hour from its own record. A position held from one close to
+# the next pays the settlements after the first close and up to the second, as hl_xyz._held_funding counts them.
+EXIT_RULES = ("cover_rt", "flip3", "time14")
+COVER_X_RT = 1.0               # cover_rt: out once the position's P&L since entry, funding included, has paid its round trip and one more
+FLIP_N = 3                     # flip3: out after 3 settlements in a row, on the slower leg's clock, with the gap against the position
+TIME_DAYS = 14                 # time14: out 14 days after entry whatever the gap says
+EXIT_CONTROL_SEEDS = 20
+EXITS_REPORT = Path("reports/funding_exits.json")
+EXITS_OPENED = Path("reports/funding_exits_holdouts_opened.txt")
+FUNDING_RAW = Path("data/funding_raw")              # Binance's settlement-level files (python -m apex.cap_switch download)
+VENUE_NAME = {"binance": "binance", "bybit": "bybit", "okx": "okx", "hl": "hyperliquid"}
+
+
+def side_cost(a: str, b: str) -> float:
+    """One side of both legs, as a fraction of one leg's notional: each venue's taker fee from apex/venue_profiles plus SLIP_BP each."""
+    from .venue_profiles import profile
+    return (profile(VENUE_NAME[a]).taker_bp + profile(VENUE_NAME[b]).taker_bp + 2 * SLIP_BP) * 1e-4
+
+
+def daily_to_settlements(daily: pd.Series, venue: str, interval_h: Optional[int] = None) -> pd.Series:
+    """A daily funding sum spread evenly over that UTC day's settlements on the venue's clock. Only where no settlement record exists:
+    the day's total is kept, its timing is the venue's published one (interval from apex/venue_recorder where recorded; that is today's
+    interval, applied to every date)."""
+    from .venue_profiles import settlements
+    d = daily.dropna()
+    if d.empty:
+        return pd.Series(dtype=float)
+    start = d.index.min().normalize().to_pydatetime()
+    end = (d.index.max().normalize() + pd.Timedelta(days=1)).to_pydatetime()
+    t = pd.DatetimeIndex(settlements(VENUE_NAME[venue], start, end, interval_h=interval_h)).tz_convert("UTC").tz_localize(None)
+    if not len(t):
+        return pd.Series(dtype=float)
+    day = t.floor("D")
+    per = pd.Series(1, index=day).groupby(level=0).sum()
+    v = d.reindex(day).to_numpy() / per.reindex(day).to_numpy()
+    out = pd.Series(v, index=t)
+    return out[out.notna()]
+
+
+def settlement_series(venue: str, coin: str, daily: pd.Series, raw_root: Optional[Path] = None, hl_root: Optional[Path] = None,
+                      interval_h: Optional[int] = None, recorded=None) -> pd.Series:
+    """Funding per settlement, indexed by settlement time (naive UTC). The record where there is one, else the daily sum on the venue's clock."""
+    raw_root = FUNDING_RAW if raw_root is None else Path(raw_root)
+    hl_root = HL_CARRY if hl_root is None else Path(hl_root)
+    s = None
+    if venue == "binance" and (raw_root / f"{coin}.parquet").exists():
+        f = pd.read_parquet(raw_root / f"{coin}.parquet")
+        s = pd.Series(f["rate"].astype(float).to_numpy(), index=pd.to_datetime(f["t"]))
+    elif venue == "hl" and coin.endswith("USDT") and (hl_root / f"{coin[:-4]}_funding.parquet").exists():
+        f = pd.read_parquet(hl_root / f"{coin[:-4]}_funding.parquet")["rate"].astype(float)
+        f.index = pd.to_datetime(f.index)
+        s = f
+    if s is None:
+        if interval_h is None:
+            from .venue_recorder import interval_of
+            interval_h = (recorded or interval_of)(VENUE_NAME[venue], coin)
+        s = daily_to_settlements(daily, venue, interval_h)
+    s = s[~s.index.duplicated()].sort_index()
+    return s[s.notna()]
+
+
+def annualised_rates(s: pd.Series, default_h: float) -> pd.Series:
+    """Each settlement's rate as a yearly rate on its own interval (the time since the settlement before it; venue_profiles.annualised).
+    A spacing that does not divide 24 hours (a gap in the record) uses the venue's default."""
+    from .venue_profiles import annualised
+    if s.empty:
+        return s
+    iv = s.index.to_series().diff().dt.total_seconds().div(3600).round()
+    iv = iv.where(iv.isin([1.0, 2.0, 4.0, 8.0]), float(default_h))
+    return pd.Series([annualised(r, h) for r, h in zip(s.to_numpy(), iv.to_numpy())], index=s.index)
+
+
+def accrued(s: pd.Series, T: pd.DatetimeIndex) -> np.ndarray:
+    """Funding paid by one long unit over (T[i-1], T[i]] for each i; 0 for i = 0."""
+    if s.empty:
+        return np.zeros(len(T))
+    cs = np.concatenate([[0.0], s.cumsum().to_numpy()])
+    at = cs[s.index.searchsorted(T, side="right")]
+    return np.concatenate([[0.0], np.diff(at)])
+
+
+def flip_runs(sa: pd.Series, sb: pd.Series, ha: float, hb: float, T: pd.DatetimeIndex, n: int = FLIP_N) -> Tuple[np.ndarray, np.ndarray]:
+    """At each close T[i]: the sign of (A's yearly rate less B's) if it was the same at the last n settlements of the slower leg's clock,
+    else 0, and the time of the first of those n settlements. Each leg's rate is its latest settled one at the check time."""
+    if sa.empty or sb.empty:
+        return np.zeros(len(T)), np.full(len(T), np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
+    slow_a = np.median(np.diff(sa.index.asi8)) >= np.median(np.diff(sb.index.asi8)) if len(sa) > 1 and len(sb) > 1 else True
+    clock = sa.index if slow_a else sb.index
+    A = annualised_rates(sa, ha).reindex(clock, method="ffill")
+    B = annualised_rates(sb, hb).reindex(clock, method="ffill")
+    g = np.sign((A - B).to_numpy())
+    g = np.nan_to_num(g, nan=0.0)
+    roll = pd.Series(g).rolling(n, min_periods=n)
+    same = np.where((roll.max() == roll.min()).to_numpy(), g, 0.0)
+    first = np.full(len(clock), np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
+    if len(clock) >= n:
+        first[n - 1:] = clock.to_numpy()[: len(clock) - n + 1]
+    k = clock.searchsorted(T, side="right") - 1
+    sign = np.where(k >= 0, same[np.clip(k, 0, None)], 0.0)
+    start = np.where(k >= 0, first[np.clip(k, 0, None)], np.datetime64("NaT", "ns"))
+    return sign, start
+
+
+def exit_path(sig: np.ndarray, ok: np.ndarray, monday: np.ndarray, pnl_long: np.ndarray, T: np.ndarray, rule: Optional[str], cost: float,
+              flips: Optional[Tuple[np.ndarray, np.ndarray]] = None, forced: Optional[set] = None) -> Tuple[np.ndarray, int]:
+    """One coin's position at each close under cluster 270's entries and one exit rule (None: 270 as registered; "random": exit where
+    `forced` says). After an exit the coin is flat until the next Monday close after it at which 270's rule holds it."""
+    pos = np.zeros(len(sig))
+    cur, entry, cum, blocked, exits = 0.0, -1, 0.0, False, 0
+    target_cover = 2 * cost * (1 + COVER_X_RT)                 # entry cost + exit cost + COVER_X_RT round trips
+    for i in range(len(sig)):
+        if cur != 0:
+            cum += cur * pnl_long[i]
+        fire = False
+        if cur != 0 and ok[i] and rule is not None:
+            if rule == "cover_rt":
+                fire = cum >= target_cover
+            elif rule == "flip3":
+                fire = flips is not None and flips[0][i] == cur and flips[1][i] > T[entry]
+            elif rule == "time14":
+                fire = i - entry >= TIME_DAYS
+            elif rule == "random":
+                fire = forced is not None and i in forced
+        if not ok[i]:
+            new = 0.0
+        elif fire:
+            new, blocked = 0.0, True
+            exits += 1
+        elif blocked:
+            if monday[i] and sig[i] != 0:
+                new, blocked = sig[i], False
+            else:
+                new = 0.0
+        else:
+            new = sig[i]
+        if new != 0 and new != cur:
+            entry, cum = i, 0.0
+        cur = new
+        pos[i] = cur
+    return pos, exits
+
+
+class GapPair:
+    """One venue pair's coins on one daily calendar, with every leg's funding on its own clock, ready for any exit rule."""
+
+    def __init__(self, a: str, b: str, panels: Optional[dict] = None, raw_root: Optional[Path] = None, hl_root: Optional[Path] = None, recorded=None):
+        from .venue_profiles import profile
+        self.a, self.b = a, b
+        Pa, _, Fa = (panels or {}).get(a) or panel(a)
+        Pb, _, Fb = (panels or {}).get(b) or panel(b)
+        coins = sorted(set(Pa.columns) & set(Pb.columns) & set(Fa.columns) & set(Fb.columns))
+        idx = Pa.index.intersection(Pb.index)
+        Pa, Pb, Fa, Fb = (x.reindex(index=idx, columns=coins) for x in (Pa, Pb, Fa, Fb))
+        self.idx, self.coins = idx, coins
+        self.ok = (Pa.notna() & Pb.notna() & Fa.notna() & Fb.notna())
+        self.cost = side_cost(a, b)
+        cost_rt = 2 * (TAKER_BP[a] + TAKER_BP[b] + 2 * SLIP_BP) * 1e-4          # cluster 270's own entry threshold, unchanged
+        self.sig = np.sign(gap_weights(Fa.where(self.ok), Fb.where(self.ok), cost_rt)).where(self.ok, 0.0)
+        self.n = self.sig.abs().sum(axis=1).replace(0, np.nan)                  # 270's equal weight over the coins it holds
+        self.T = idx + pd.Timedelta(days=1)                                      # a daily bar closes at the next 00:00 UTC
+        ra = Pa.pct_change(fill_method=None).fillna(0.0)
+        rb = Pb.pct_change(fill_method=None).fillna(0.0)
+        ha, hb = profile(VENUE_NAME[a]).interval_h or 8, profile(VENUE_NAME[b]).interval_h or 8
+        self.pnl, self.flips = {}, {}
+        for c in coins:
+            sa = settlement_series(a, c, Fa[c], raw_root, hl_root, recorded=recorded)
+            sb = settlement_series(b, c, Fb[c], raw_root, hl_root, recorded=recorded)
+            fa, fb = accrued(sa, self.T), accrued(sb, self.T)
+            self.pnl[c] = (ra[c].to_numpy() - rb[c].to_numpy()) - (fa - fb)              # one unit long A and short B, over each bar
+            self.flips[c] = flip_runs(sa, sb, ha, hb, self.T)
+        self.monday = np.asarray(idx.dayofweek == 0)
+
+    def positions(self, rule: Optional[str], forced: Optional[Dict[str, set]] = None) -> Tuple[pd.DataFrame, int]:
+        out, exits = {}, 0
+        Tn = self.T.to_numpy()
+        for c in self.coins:
+            p, e = exit_path(self.sig[c].to_numpy(), self.ok[c].to_numpy(), self.monday, self.pnl[c], Tn, rule, self.cost,
+                             self.flips[c], (forced or {}).get(c))
+            out[c], exits = p, exits + e
+        return pd.DataFrame(out, index=self.idx), exits
+
+    def returns(self, pos: pd.DataFrame, cost_mult: float = 1.0) -> pd.Series:
+        """270's accounting: weights are positions over the number 270 holds (a closed leg's weight is not handed on), traded at the close,
+        costed in the next bar."""
+        W = pos.div(self.n, axis=0).fillna(0.0)
+        held = W.shift(1).fillna(0.0)
+        P = pd.DataFrame(self.pnl, index=self.idx)
+        r = (held * P).sum(axis=1) - (W.diff().abs().fillna(0.0) * self.cost * cost_mult).sum(axis=1).shift(1).fillna(0.0)
+        live = held.abs().sum(axis=1) > 0
+        return r[live.idxmax():] if live.any() else r.iloc[:0]
+
+
+def _scaled(r: pd.Series, base: pd.Series) -> pd.Series:
+    """At the base's own leverage (cluster 270's 10 % target on the base), so a rule is compared at the same size, not re-levered."""
+    rv = base.rolling(90, min_periods=30).std().shift(1) * math.sqrt(365)
+    lev = (TARGET_VOL / rv).clip(upper=MAX_LEV).fillna(1.0)
+    return r.reindex(base.index).fillna(0.0) * lev
+
+
+def random_exits(pos: pd.DataFrame, k: int, rng: np.random.Generator, dates) -> Dict[str, set]:
+    """k held (coin, day) cells of the base inside the judged dates, at random: the control's exits."""
+    held = pos.loc[dates[0]:dates[1]].ne(0)
+    cells = [(c, pos.index.get_loc(d)) for c in pos.columns for d in held.index[held[c].to_numpy()]]
+    if not cells or k <= 0:
+        return {}
+    pick = rng.choice(len(cells), size=min(k, len(cells)), replace=False)
+    out: Dict[str, set] = {}
+    for j in pick:
+        c, i = cells[int(j)]
+        out.setdefault(c, set()).add(i)
+    return out
+
+
+def exits_judge(pairs: Dict[str, GapPair], dates, seeds: int = EXIT_CONTROL_SEEDS) -> dict:
+    """Each rule against 270's entries held as registered, on the same clock, the same dates and the same size."""
+    base_pos = {k: p.positions(None)[0] for k, p in pairs.items()}
+    raw_base = {k: p.returns(base_pos[k]) for k, p in pairs.items()}
+
+    def book(rets: Dict[str, pd.Series]) -> pd.Series:
+        return pd.DataFrame({k: _scaled(r, raw_base[k]) for k, r in rets.items()}).mean(axis=1)[dates[0]:dates[1]]
+
+    base, base2 = book(raw_base), book({k: p.returns(base_pos[k], 2.0) for k, p in pairs.items()})
+    out = {"dates": list(dates), "pairs": list(pairs), "base_sharpe": sharpe(base), "base_days": int(base.notna().sum())}
+    for rule in EXIT_RULES:
+        pos, n_exits, rets, rets2 = {}, {}, {}, {}
+        for k, p in pairs.items():
+            pos[k] = p.positions(rule)[0]
+            closed = (pos[k].shift(1).fillna(0.0) != 0) & (pos[k] == 0) & (base_pos[k] != 0)     # out early where 270 still held
+            n_exits[k] = int(closed.loc[dates[0]:dates[1]].sum().sum())
+            rets[k], rets2[k] = p.returns(pos[k]), p.returns(pos[k], 2.0)
+        r, r2 = book(rets), book(rets2)
+        diff, diff2 = (r - base).dropna(), (r2 - base2).dropna()
+        t = float(diff.mean() / diff.std() * math.sqrt(len(diff))) if len(diff) > 2 and diff.std() > 0 else 0.0
+        ctrl = []
+        for s in range(seeds):
+            rng = np.random.default_rng(270_500 + s)
+            cr = {}
+            for k, p in pairs.items():
+                cr[k] = p.returns(p.positions("random", random_exits(base_pos[k], n_exits[k], rng, dates))[0])
+            ctrl.append(sharpe(book(cr)))
+        ctrl = np.array(ctrl) if ctrl else np.array([0.0])
+        sr = sharpe(r)
+        bar = float(ctrl.mean() + 2 * ctrl.std())
+        ok = bool(diff.mean() > 0 and t >= 2.0 and sr > bar and diff2.mean() > 0)
+        out[rule] = {"sharpe": sr, "a_year": float(r.mean() * 365), "diff_bp_a_day": float(diff.mean() * 1e4), "t_diff": round(t, 2),
+                     "double_cost_diff_bp_a_day": float(diff2.mean() * 1e4), "exits": int(sum(n_exits.values())),
+                     "control_mean": float(ctrl.mean()), "control_sd": float(ctrl.std()), "bar": bar, "passes": ok}
+    return out
+
+
+def _gap_passed() -> Tuple[bool, bool]:
+    """Cluster 270's funding_gap: (passed its development, its holdout was opened). The exits' holdout is 270's, so it waits for both."""
+    passed = False
+    if REPORT.exists():
+        try:
+            passed = bool(json.loads(REPORT.read_text(encoding="utf-8")).get("funding_gap", {}).get("passes"))
+        except ValueError:
+            passed = False
+    opened = OPENED.exists() and "funding_gap" in OPENED.read_text(encoding="utf-8").split()
+    return passed, opened
+
+
+def run_exits(open_holdout: Optional[str] = None, pairs: Optional[Dict[str, GapPair]] = None) -> dict:
+    """docs/pending/funding_exits.md. Development on cluster 270's crypto dates; a rule's holdout (270's) once, only after 270 passed and
+    opened its own, and only for a rule that passed development."""
+    if pairs is None:
+        pairs = {f"{a}-{b}": GapPair(a, b) for a, b in GAP_PAIRS if _have(a) and _have(b)}
+    pairs = {k: p for k, p in pairs.items() if p.coins}
+    if not pairs:
+        out = {"error": "no venue pair has data on this PC"}
+        print(json.dumps(out))
+        return out
+    out = {"development": exits_judge(pairs, CRYPTO_DEV)}
+    if open_holdout:
+        if open_holdout not in EXIT_RULES:
+            raise SystemExit(f"unknown exit rule {open_holdout!r}; known: {', '.join(EXIT_RULES)}")
+        if not out["development"][open_holdout]["passes"]:
+            raise SystemExit(f"{open_holdout} did not pass development, so its holdout stays locked")
+        passed, opened = _gap_passed()
+        if not (passed and opened):
+            raise SystemExit("cluster 270's funding_gap has not passed and opened its own holdout, so the exits' holdout (the same dates) stays locked")
+        EXITS_OPENED.parent.mkdir(parents=True, exist_ok=True)
+        if EXITS_OPENED.exists() and open_holdout in EXITS_OPENED.read_text(encoding="utf-8").split():
+            print(f"note: {open_holdout}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
+        with open(EXITS_OPENED, "a", encoding="utf-8") as fh:
+            fh.write(open_holdout + "\n")
+        h = exits_judge(pairs, CRYPTO_HOLD)
+        out["holdout"] = {"base_sharpe": h["base_sharpe"], open_holdout: h[open_holdout]}
+    EXITS_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    EXITS_REPORT.write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")
+    print(json.dumps(out, indent=1, default=str))
+    return out
+
+
 def run(open_holdout: Optional[str] = None) -> dict:
     out = {"replication": replication()}
     try:
@@ -289,7 +589,10 @@ def run(open_holdout: Optional[str] = None) -> dict:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("what", choices=["run"])
+    ap.add_argument("what", choices=["run", "exits"])
     ap.add_argument("--open-holdout")
     a = ap.parse_args()
-    run(a.open_holdout)
+    if a.what == "exits":
+        run_exits(a.open_holdout)
+    else:
+        run(a.open_holdout)

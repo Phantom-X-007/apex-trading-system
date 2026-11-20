@@ -460,8 +460,14 @@ class Handler(BaseHTTPRequestHandler):
             res = C.execute(str(body.get("action", "")), {} if params is None else params, client=self._who())
             return self._json(200 if res.get("ok") else 400, res)
         if url.path == "/api/shutdown":
-            C.audit({"action": "app.shutdown", "ok": True, "client": self._who()})
-            self._json(200, {"ok": True})
+            restart = body.get("restart") is True             # keepalive starts it again within 15 min; a plain stop stays stopped
+            C.audit({"action": "app.shutdown", "ok": True, "restart": restart, "client": self._who()})
+            if not restart:
+                try:
+                    (D.STATE / "app" / "APP_OFF").write_text("stopped from the Control Center; APEX Control Center.bat clears this", encoding="utf-8")
+                except OSError:
+                    pass
+            self._json(200, {"ok": True, "restart": restart})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
         return self._json(404, {"ok": False, "error": "not found"})
