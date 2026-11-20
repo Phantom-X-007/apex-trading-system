@@ -3559,3 +3559,27 @@ Trial count 265 to 277 (exit_suite 5, exit_learn 4, vwap_ema 3).
   ($3,060) and PAXG ($4,053); MON's close rested at 54 bp from the mark and was 89 % filled within minutes; GRASS and RUNE are closed;
   CC, MORPHO and WLFI are partly closed. 43 protective stops rest on the testnet exchange (EXCH_STOPS). Mainnet's config now has
   exch_stops true (it acts only when armed).
+
+## 108. The testnet copy and the mainnet pilot follow `stack`, the core without the added signal sleeves (owner's go 2026-11-20; operations, no new trial)
+
+The owner, 2026-11-20, after the testnet drawdown: "make sure we're not stacking extra irrelevant signals in bad positions"; "yes, do everything that's best".
+
+**The forward record that prompted it** (paper runners at mainnet prices, fees and funding charged, read 2026-11-20 04:30 UTC from each runner's start):
+
+| runner | from | return | worst drawdown | gross / equity |
+|---|---|---|---|---|
+| `paper` (hl_core: carry and the hedge, cluster 20) | 11-05 | +2.41 % | 0.25 % | 1.06 |
+| `stack` (hl_core targets, the HYPE hedge, the weekend fade) | 11-06 | +3.01 % | 1.03 % | 2.76 |
+| `stack_lab` | 11-08 | +2.50 % | 1.57 % | 3.00 |
+| `stack_c` | | +1.63 % | 1.02 % | |
+| `stack_max` (adds trend, ML, macro, bayes_band, the carry lever) | 11-08 | +1.51 % | 1.31 % | 3.97 |
+| `stack_n` | | +0.14 % | 1.82 % | |
+| `stack_combo` / `stack_all` / `stack_best` / `stack_dyn` | | -0.19 / -0.33 / -0.32 / -0.53 % | 1.34 to 1.51 % | |
+
+Shadow books, same days: `trend` +2.34 % (DD 1.14 %), `xs_ml_net` -0.19 %, `unlock_hl` -0.51 %; standalone books in no stack runner: `premium_fade` -9.27 %, `xyz_carry` -2.93 %.
+
+**What this is not.** Twelve to fifteen days, ten runners: picking the best of ten on two weeks is selection, not evidence, and the added sleeves were admitted on longer histories (clusters 138, 234). Nothing here changes a signal, a weight or a rule. It changes which already-registered runner the testnet copy (state/testnet/runner.txt) and the unarmed mainnet pilot (state/mainnet/config.json "runner") follow: from `stack_max` and `stack_combo` to `stack`, the runner with the fewest parts, every one of which has its own registered record. Every paper runner keeps running unchanged, so the comparison continues on the same footing.
+
+**Review, fixed now.** At 4 weeks from 2026-11-20 and again at 12 weeks, each paper runner's net return, worst drawdown and Sharpe over the same days. The copy goes back to `stack_max` (or to another runner) only if that runner beats `stack` on Sharpe over the same window and its drawdown is no deeper; the owner decides. Leverage on the core is already registered and scored forward: `pm_core_15` and `pm_core_20` (cluster 61, L 1.5 and 2) and `core_turbo_20` / `core_turbo_30` (cluster 54); none of them is traded until its own verdict.
+
+**Mechanics.** The switch uses the existing handover (stack_testnet.handover: stack_max's snapshot, shadow book, stops and funding state move to stack/testnet, the old folder keeps owned.handed_over.json). The first `stack` pass closes the legs only the added sleeves held. The desk's count from the reset (2026-11-18 02:11:30) is not reset; the runner line shows the switch.
