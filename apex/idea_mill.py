@@ -61,7 +61,9 @@ DATA = """Readable data, free:
 - Token unlock schedules. DefiLlama free endpoints (fees, chain flows). Spot Bitcoin ETF flows.
 - Binance's announcement catalogs with exact release times: delisting notices, new listings and news.
 Not readable from here, so do not use: OKX, Coinbase, Kraken, Bitfinex, Bybit, Bithumb, MEXC, Polymarket, Kalshi, paid DefiLlama data, any paid vendor, X or Telegram feeds.
-Venues that can trade: Hyperliquid, OKX, Binance. No MT5, no IBKR, no stocks broker."""
+Venues that can trade: Hyperliquid, OKX, Binance. Venues being added, each paper or demo first (the owner, 2026-11-20): IC Markets (FX, indices,
+metals and energy CFDs on MT5, read-only today; daily swap at 17:00 New York, three nights on Wednesday), Bybit, and options on Deribit
+and OKX. An idea for those venues must say what it needs that is not yet connected. No IBKR, no stocks broker."""
 
 CONSTRAINTS = """Facts to design around:
 - Taker costs near 13 bp round trip on majors. Minute-level and scalping signals have failed repeatedly; predictable moves there are smaller than cost.
