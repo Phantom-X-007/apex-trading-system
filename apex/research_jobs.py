@@ -37,11 +37,13 @@ RESEARCH = {
     "exit_learn": (["-m", "apex.exit_learn"], None),                                # HL_EDGE 107, cluster 280
     "vwap_ema": (["-m", "apex.vwap_ema"], ["--open-holdout"]),                         # HL_EDGE 106, cluster 278
     "idea_mill_propagation": (["-m", "apex.idea_mill", "--lens", "propagation", "--per-lens", "12", "--notes", "state/ideas/notes_20261120.md"], None),
+    "cap_switch_download": (["-m", "apex.cap_switch", "download"], None),          # data for HL_EDGE 111
+    "cap_switch": (["-m", "apex.cap_switch", "run"], ["--open-holdout"]),           # HL_EDGE 111, cluster 282
     "idea_mill_breed": (["-m", "apex.idea_mill", "--from", "state/ideas/20261120T064239Z.json", "--breed", "20", "--notes", "state/ideas/notes_20261120b.md"], None),
     "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
 }
 TIMEOUT_S = 3 * 3600
-LONG = {"xyz_mm": 12 * 3600, "idea_mill": 4 * 3600, "idea_mill_breed": 4 * 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
+LONG = {"xyz_mm": 12 * 3600, "idea_mill": 4 * 3600, "idea_mill_breed": 4 * 3600, "cap_switch_download": 8 * 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
 
 
 def command(entry: str) -> Optional[List[str]]:

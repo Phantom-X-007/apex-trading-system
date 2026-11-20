@@ -3607,3 +3607,15 @@ The owner, 2026-11-20: "a whale account closes, maybe we should close other trad
 **Measures (forward only; no backtest exists for these snapshots).** (a) The sign-adjusted return of c and of each cluster coin from h+1 to h+24 against the same coin's return over 24 hours starting at hours drawn at random from the same weeks (the control). (b) An overlay on `stack_core`'s paper book: its legs in the cluster on the cohort's side are halved at h+1 for 24 hours, paying 4.5 bp a side on the notional cut and restored; scored as the change in the book's net return.
 
 **Verdict at 12 weeks from 2026-11-20.** CANDIDATE if (b) adds to stack_core's net return with t of 2 or more over the events and (a) beats its control; otherwise FAILED. CANDIDATE changes nothing by itself: an overlay in any traded book is the owner's decision. Trial count goes to 278.
+
+## 111. `cap_switch`: Binance shortening a perp's funding interval as a crowding alarm (cluster 282, registered 2026-11-20 before any of its data was downloaded)
+
+From the owner's request to combine systems: since 2025-05-02 Binance moves a USD-M perp to hourly settlement when a settlement hits the funding cap or floor (apex/venue_profiles.py links the notice). The switch is in the public funding record, so it is known when it happens. The rule, fixed in apex/cap_switch.py before any file was downloaded:
+
+- **Event:** a settlement whose gap from the previous one is shorter than the gap before it, in whole hours (8 to 4, 8 to 1, 4 to 1); one per symbol per 7 days. The crowded side is the sign of the last funding rate at or before it.
+- **Trade:** short the crowded side from the first daily close after the event (data/universe), held 3 days (judged); 1 and 7 days reported only. Net = price move against the crowd + funding collected over the hold - 13 bp.
+- **Control:** the same symbol on days with the same funding sign and no event within 7 days, same hold and cost.
+- **Periods:** development, events before 2025-07-01; holdout from then, opened once.
+- **Bar:** mean 3-day net above zero with t of 2 or more, and above the control's mean, in each period. A pass changes nothing traded by itself: a sleeve, or a signal for the propagation engine (Hyperliquid's same coin), is a further registration and the owner's decision.
+
+Data: monthly fundingRate files from data.binance.vision for every symbol in data/universe, 2023-01 on (public, no key). Trial count goes to 279.
