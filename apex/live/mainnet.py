@@ -109,8 +109,8 @@ TESTNET_MAX_AGE_H = 2.0
 TESTNET_CLEAN_H = 24.0
 DRY_MAX_AGE_H = 24.0
 LOOP_MINUTE = 25                                 # after the testnet copy's :20 pass
-MAX_GROSS, MAX_COIN, MAX_TURNOVER = 2.0, 0.25, 4.0   # the pilot's own risk officer limits: with no hedge there is no margin model to fit, so
-                                                     # the book is scaled to 2x gross and 25 % a coin, and the venue still refuses past MARGIN_MAX
+MAX_GROSS, MAX_COIN, MAX_TURNOVER = 2.0, 0.05, 4.0   # the pilot's own risk officer limits: with no hedge there is no margin model to fit, so
+                                                     # the book is scaled to 2x gross and 5 % a coin (owner, 2026-11-20: was 25 %; at a 10 % exchange stop one coin then loses at most 0.5 %), and the venue still refuses past MARGIN_MAX
 WATCH_MIN = 5
 LOCK = STATE / ".lock"                           # the mainnet book's own writer lock: never the testnet runners' (stack_exec.LOCK)
 LOCK_WAIT_S = 120.0

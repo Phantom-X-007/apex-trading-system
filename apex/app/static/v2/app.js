@@ -319,7 +319,7 @@ function expo(open, equity) {
 const RULES = {
   stack: { dd: 0.25, day: 0.08, why: "The stack runners' own rule: each flattens itself at a 25% drawdown or a −8% day (as the classic view states it). The runner does not serve the number." },
   paper: { dd: 0.10, day: 0.03, why: "hl_core's paper runner rule: it flattens itself at a 10% drawdown or a −3% day (as the classic view states it). The runner does not serve the number." },
-  mainnet: { gross: 2, coin: 0.25, margin: 0.80, why: "Set in apex/live/mainnet.py: at most 80% of the margin used (MARGIN_MAX), the book scaled to 2x gross and 25% a coin. Not served as a number." },
+  mainnet: { gross: 2, coin: 0.05, margin: 0.80, why: "Set in apex/live/mainnet.py: at most 80% of the margin used (MARGIN_MAX), the book scaled to 2x gross and 5% a coin. Not served as a number." },
 };
 const ruleFor = (name) => (String(name || "").startsWith("stack") ? RULES.stack : name === "paper" ? RULES.paper : null);
 function riskOf(A) {

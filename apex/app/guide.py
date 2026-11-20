@@ -220,7 +220,7 @@ S: Dict[str, dict] = {
                             "The carry dial (1x to 3x) steps weekly on core_turbo_30's record and is cut every hour in proportion to the stack's drawdown.",
                             "Runs hourly. The book is checked every 5 minutes against its stops."],
                     "why": "Many income sources that don't move together, so the whole is steadier than any part, with the weakest parts cut by their own results instead of by opinion.",
-                    "risk": "A day when carry, trend and events all lose together. On real money: the $5,000 cap, 2x leverage, 25 % per coin, the 10 % drawdown and 3 % daily-loss stops."},
+                    "risk": "A day when carry, trend and events all lose together. On real money: the $5,000 cap, 2x leverage, 5 % per coin, the 10 % drawdown and 3 % daily-loss stops."},
     "stack_dyn": {"plain": "Every strategy with its share set each day purely by its own live record. stack_combo uses half of its shares.",
                   "how": ["Starting shares as in stack_combo; then cut, tilt and admission are applied every day from each strategy's forward record.", "The carry leg's leverage dial steps weekly on core_turbo_30 against hl_core."],
                   "why": "Lets the evidence decide the mix as it builds.", "risk": "Early on, records are short and noisy, so shares move on little evidence. Paper only."},
