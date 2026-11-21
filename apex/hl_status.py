@@ -878,15 +878,20 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         if mode.startswith("stack"):
             use = run.get("margin_use")
             venue = _json(d / "paper_venue.json")                 # the paper account's own running total; last_run.json only copies it
+            spot = _json(d / "paper_spot.json")
+            spot_qty = float(spot.get("qty") or 0)
+            idle = run.get("idle_cash")
+            cash_backed = use is None and spot_qty == 0 and idle is not None and float(idle) >= 0.99
             paid = venue.get("funding_paid", run.get("funding_paid", 0)) or 0
             held = any(float(q or 0) for q in (venue.get("qty") or {}).values()) or bool(run.get("fade_legs"))
-            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding {'received' if float(paid) < 0 else 'paid'} {abs(float(paid)):,.2f}, margin use {use if use is not None else 'n/a'}, "
+            use_label = "n/a (cash-backed, no HYPE hedge)" if cash_backed else (use if use is not None else "n/a")
+            lines.append(f"  full size book: {run.get('fade_legs', 0)} weekend legs held, funding {'received' if float(paid) < 0 else 'paid'} {abs(float(paid)):,.2f}, margin use {use_label}, "
                          f"isolated cash {run.get('isolated_cash', 0) or 0:.0%} of equity")
-            if (use is None or not math.isfinite(float(use))) and held:
+            if (use is None or not math.isfinite(float(use))) and held and not cash_backed:
                 bad.append(f"the {mode} book holds legs but its margin use could not be measured (none or unbounded), so a margin shortfall would go unseen")
             elif use is not None and use >= MARGIN_ALERT:
                 bad.append(f"the {mode} book would need {use:.0%} of the margin its HYPE could back")
-            idle, rates = run.get("idle_cash"), run.get("usdc_rates") or {}
+            rates = run.get("usdc_rates") or {}
             if idle is not None and rates:
                 rate = rates["supply"] if idle >= 0 else rates["borrow"]
                 lines.append(f"  cash: {idle:+.0%} of equity {'idle, lent' if idle >= 0 else 'borrowed'} at {rate:.2%}, {idle * rate:+.2%} a year that no score counts")
@@ -945,8 +950,15 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
         if missing:
             bad.append(f"the book wants markets the recorder is not taping: {','.join(missing)}. Their costs cannot be measured")
     if (Path(ledger) / "ledger.jsonl").exists():
-        from .fund.ledger import health
-        bad += health(ledger, now.tz_localize("UTC") if now.tzinfo is None else now)
+        # Audit Y03 follow-up: a standby server (APEX_HOST_ID set, APEX_TICK_MESSAGES != 1) intentionally does not append to the ledger
+        # until handover so it cannot fork the PC's hash chain; report standby instead of a false "ledger not written" alert.
+        host_id = os.environ.get("APEX_HOST_ID", "").strip()
+        is_primary = not host_id or os.environ.get("APEX_TICK_MESSAGES", "").strip().lower() in ("1", "true", "yes")
+        if is_primary:
+            from .fund.ledger import health
+            bad += health(ledger, now.tz_localize("UTC") if now.tzinfo is None else now)
+        else:
+            lines.append("Ledger: standby (not the primary machine; APEX_TICK_MESSAGES is not 1)")
     for part in (lambda: step_lines(Path(shadow).parent / "health.json"), lambda: pending_flag_lines(TESTNET_FLAGS, now),
                  lambda: evidence_lines(EVIDENCE, now), heartbeat_lines, delivery_lines,
                  lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now), lambda: _adl_lines(),

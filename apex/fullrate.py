@@ -332,6 +332,10 @@ def prune(root: Path, keep_days: int, today: str) -> List[str]:
     return gone
 
 
+LAG_WARN_MS = 1_000                  # E15: flag rows whose receipt-minus-exchange lag exceeds 1 s
+LAG_WINDOW = 256                     # bounded rolling sample window per feed for median lag reporting
+
+
 @dataclass
 class FeedStats:
     connected: bool = False
@@ -340,6 +344,36 @@ class FeedStats:
     reconnects: int = 0
     last_msg: float = 0.0            # wall seconds
     last_error: str = ""
+    lag_over_1s: int = 0
+    lag_ms_max: Optional[int] = None
+    _lag_recent: List[int] = field(default_factory=list)
+
+
+def record_lag(st: FeedStats, kind: str, row: list) -> None:
+    """Track receipt minus exchange timestamp per feed (audit E15) so backlog lag is visible in status.json."""
+    if kind == "conn" or len(row) < 3:
+        return
+    try:
+        recv_ms, exch_ms = int(row[0]), int(row[2])
+    except (TypeError, ValueError):
+        return
+    if exch_ms <= 0:
+        return
+    lag = recv_ms - exch_ms
+    if lag > LAG_WARN_MS:
+        st.lag_over_1s += 1
+    if st.lag_ms_max is None or lag > st.lag_ms_max:
+        st.lag_ms_max = lag
+    st._lag_recent.append(lag)
+    if len(st._lag_recent) > LAG_WINDOW:
+        del st._lag_recent[:len(st._lag_recent) - LAG_WINDOW]
+
+
+def _lag_p50(st: FeedStats) -> Optional[int]:
+    if not st._lag_recent:
+        return None
+    s = sorted(st._lag_recent)
+    return s[len(s) // 2]
 
 
 async def run_feed(feed: Feed, store: Store, st: FeedStats, wake: asyncio.Event, connect=None, sleep=asyncio.sleep, quiet_s: float = QUIET_S) -> None:
@@ -375,6 +409,7 @@ async def run_feed(feed: Feed, store: Store, st: FeedStats, wake: asyncio.Event,
                             note(f"{feed.key}: skipped a message it could not read: {type(e).__name__}: {str(e)[:80]} in {str(raw)[:160]}")
                         continue
                     for kind, row in rows:
+                        record_lag(st, kind, row)
                         if store.add(feed.venue, kind, row):
                             wake.set()
                     st.rows += len(rows)
@@ -437,7 +472,8 @@ class Session:
                 "today_bytes": self.bytes_today, "daily_cap_bytes": int(self.cfg.daily_cap_gb * 1e9), "free_gb": round(free_gb, 1),
                 "retention_days": self.cfg.retention_days, "markets": self.cfg.markets,
                 "feeds": {k: {"connected": s.connected, "rows": s.rows, "bad_messages": s.bad, "reconnects": s.reconnects,
-                              "seconds_since_message": round(t - s.last_msg, 1) if s.last_msg else None, "last_error": s.last_error} for k, s in self.stats.items()}}
+                              "seconds_since_message": round(t - s.last_msg, 1) if s.last_msg else None, "last_error": s.last_error,
+                              "lag_ms_p50": _lag_p50(s), "lag_ms_max": s.lag_ms_max, "lag_over_1s": s.lag_over_1s} for k, s in self.stats.items()}}
 
     def write_status(self, t: float, free_gb: float) -> None:
         """Whole file or nothing. A reader holding the old file open on Windows makes the swap fail; that is said once, and the recording goes on."""

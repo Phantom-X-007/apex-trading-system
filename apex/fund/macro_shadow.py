@@ -29,6 +29,8 @@ MIN_WEEKS = 52
 STATE = Path("state/fund/macro_shadow")
 LIVE_ETF = Path("data/etf_live")
 RUN_EVERY_H = 20
+RETRY_ON_FAIL_H = 1.0             # retry sooner after a transient ETF download failure instead of waiting 20 h
+ETF_TRIES = 3
 
 
 US_CLOSE_DONE = (16, 15)          # New York time after which the day's ETF session is taken as closed (16:00 close, 15 minutes for the print)
@@ -44,7 +46,8 @@ def session_closed(day: pd.Timestamp, now: pd.Timestamp) -> bool:
 
 
 def refresh_etfs(out: Path = LIVE_ETF, base: Path = Path("data/etf"), etfs=None, download: Optional[Callable] = None,
-                 now: Optional[pd.Timestamp] = None, info: Optional[dict] = None) -> pd.Timestamp:
+                 now: Optional[pd.Timestamp] = None, info: Optional[dict] = None,
+                 tries: int = ETF_TRIES, sleep: Callable[[float], None] = time.sleep) -> pd.Timestamp:
     """A separate copy with recent closes appended. The research data in data/etf stays fixed. Returns the last date every ticker has.
     Lane F, F-8 (2026-11-18): the copy is topped up from itself (the research file only seeds it), so a failed or empty download keeps the
     closes already stored instead of rewriting the copy as the research file alone; a ticker with no new rows, or whose last close lags the
@@ -59,6 +62,7 @@ def refresh_etfs(out: Path = LIVE_ETF, base: Path = Path("data/etf"), etfs=None,
         dl = download
     out.mkdir(parents=True, exist_ok=True)
     ends, failed = {}, []
+    n_tries = max(1, int(tries))
     for t in etfs or [e for e in PROXY if not e.endswith("USDT")]:
         live = out / f"{t}_D1.csv"
         old = None
@@ -69,19 +73,31 @@ def refresh_etfs(out: Path = LIVE_ETF, base: Path = Path("data/etf"), etfs=None,
                 old = None
         if old is None or not len(old):
             old = pd.read_csv(base / f"{t}_D1.csv", index_col=0, parse_dates=True)
-        try:
-            d = dl(t)
-            d.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in d.columns]
-            d = d[["open", "high", "low", "close", "volume"]].dropna()
-            d.index = pd.to_datetime(d.index)
-            d.index = d.index.tz_localize(None) if d.index.tz is not None else d.index
-            d.index.name = "time"
-        except Exception as e:                                 # an empty or failed answer: keep what is stored, and say so
-            failed.append(f"{t}: {type(e).__name__}")
-            d = pd.DataFrame(columns=["open", "high", "low", "close", "volume"], index=pd.DatetimeIndex([], name="time"))
-        d = d[[session_closed(x, now) for x in d.index]] if len(d) else d
+        d = pd.DataFrame(columns=["open", "high", "low", "close", "volume"], index=pd.DatetimeIndex([], name="time"))
+        last_err = ""
+        for attempt in range(n_tries):
+            if attempt:
+                sleep(2.0 * attempt)
+            try:
+                raw = dl(t)
+                if raw is None or not len(raw):
+                    last_err = f"{t}: no rows"
+                    continue
+                raw = raw.copy()
+                raw.columns = [c[0].lower() if isinstance(c, tuple) else c.lower() for c in raw.columns]
+                raw = raw[["open", "high", "low", "close", "volume"]].dropna()
+                raw.index = pd.to_datetime(raw.index)
+                raw.index = raw.index.tz_localize(None) if raw.index.tz is not None else raw.index
+                raw.index.name = "time"
+                raw = raw[[session_closed(x, now) for x in raw.index]] if len(raw) else raw
+                if len(raw):
+                    d, last_err = raw, ""
+                    break
+                last_err = f"{t}: no rows"
+            except Exception as e:                             # transient network/yfinance failure: retry up to n_tries
+                last_err = f"{t}: {type(e).__name__}"
         if not len(d):
-            failed.append(f"{t}: no rows")
+            failed.append(last_err or f"{t}: no rows")
         # yfinance adjusts history when a dividend lands, so splice on the last shared close instead of mixing levels
         shared = old.index.intersection(d.index)
         if len(shared):
@@ -264,7 +280,9 @@ def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     if not p.exists():
         return True
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
-    return (now - pd.Timestamp(json.loads(p.read_text(encoding="utf-8"))["ran"])) >= pd.Timedelta(hours=RUN_EVERY_H)
+    meta = json.loads(p.read_text(encoding="utf-8"))
+    wait_h = RETRY_ON_FAIL_H if meta.get("etf_failed") else RUN_EVERY_H
+    return (now - pd.Timestamp(meta["ran"])) >= pd.Timedelta(hours=wait_h)
 
 
 def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, post: Callable = _post, refresh: bool = True) -> dict:
