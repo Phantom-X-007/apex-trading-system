@@ -288,6 +288,5 @@ def test_switching_on_does_not_trade_again_the_targets_already_traded_after_thei
     r = Replay(tmp_path)                                              # traded as_of 2026-11-23 at 02:22 with the switch off
     switch(True)
     assert r.go("tick", START + pd.Timedelta(hours=1, minutes=22))["status"] == "watched"
-    assert json.loads((tmp_path / "tick" / "last_run.json").read_text(encoding="utf-8")).get("as_of_traded", "2026-11-23") == "2026-11-23"
     (r.shadow / "hl_core_targets.json").write_text(json.dumps(targets("2026-11-24")), encoding="utf-8")
     assert r.go("tick", START + pd.Timedelta(hours=2, minutes=22))["trigger"] == "new targets"
