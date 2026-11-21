@@ -412,7 +412,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path in OWNER_ONLY and hrole != "owner":
                 return self._json(403, {"error": "view-only link"})
             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
-                return ST.serve(self)
+                if hrole == "owner":
+                    return ST.serve(self)
+                tok = self.headers.get("X-APEX-Token", "")        # a team link: masked as ?once=1 is, and ended once the link is removed
+                return ST.serve(self, view=lambda snap: for_viewer("/api/stream", snap), still_ok=lambda: self._role(tok) == "viewer")
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})
