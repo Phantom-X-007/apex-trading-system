@@ -346,7 +346,7 @@ def test_record_runs_three_sockets_and_ends_cleanly_on_the_stop_flag(tmp_path):
         async def stop():
             await asyncio.sleep(0.5)
             (tmp_path / "state" / "STOP").write_text("")
-        return (await asyncio.gather(fr.record(fr.Config(flush_s=0.05), None, tmp_path / "data", tmp_path / "state", connect, FakeClock()), stop()))[0]
+        return (await asyncio.gather(fr.record(fr.Config(flush_s=0.05, min_free_gb=0.0), None, tmp_path / "data", tmp_path / "state", connect, FakeClock()), stop()))[0]
 
     out = asyncio.run(asyncio.wait_for(go(), 20))
     assert out["stopped"] == "STOP flag" and out["lost_rows"] == 0 and out["bad_messages"] == 0

@@ -133,9 +133,12 @@ def test_powershell_files_are_ascii_and_balanced(ps1):
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh is not installed here; the files were checked as text above")
 @pytest.mark.parametrize("ps1", PS1, ids=lambda p: p.name)
 def test_powershell_parses_every_script(ps1):
-    cmd = ("$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $args[0]), [ref]$null, [ref]$e); "
+    # The path goes inside the command as a quoted literal. Passed after -Command it was joined into the command, so $args[0] was null
+    # and pwsh RAN the script (2026-11-21, GitHub runner: install_all_tasks.ps1 and pc_handover.ps1 stopped only at "not elevated").
+    path = "'" + str(ps1.resolve()).replace("'", "''") + "'"
+    cmd = (f"$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile({path}, [ref]$null, [ref]$e); "
            "if ($e) { $e | ForEach-Object { $_.ToString() }; exit 1 }")
-    r = subprocess.run(["pwsh", "-NoProfile", "-Command", cmd, str(ps1)], capture_output=True, text=True, timeout=120)
+    r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
 
 
