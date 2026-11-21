@@ -198,6 +198,21 @@ def test_an_order_sent_before_its_id_is_on_disk_is_caught(sim_root, monkeypatch)
     assert [v.kind for v in w.violations] == ["write_ahead"] and "ETH" in w.violations[0].detail and w.violations[0].trace
 
 
+def test_a_fsync_is_remembered_where_there_is_no_proc_folder(sim_root, monkeypatch):
+    """Audit 2026-11-21 (the PC's seed 3): World.fsync named the file through /proc/self/fd, which only Linux has. On Windows no fsync was
+    remembered, so a power cut cut fsynced lines too and the sweep reported fills of this machine's own orders as another machine's."""
+    w = World(14, sim_root, hours=2)
+    f = sim_root / "pc" / "state" / "mainnet" / "sent_cloids.jsonl"
+    f.parent.mkdir(parents=True)
+    real = os.readlink
+    monkeypatch.setattr(os, "readlink", lambda p, *a, **k: (_ for _ in ()).throw(OSError("no /proc")) if str(p).startswith("/proc") else real(p, *a, **k))
+    with open(f, "ab") as h:
+        h.write(b'{"since": 1}\n{"c": "0xab", "t": 2}\n')
+        h.flush()
+        w.fsync(h.fileno())
+    assert w._durable.get(str(f)) == f.stat().st_size
+
+
 def test_one_seed_replays_exactly(sim_root, monkeypatch):
     a = World(14, sim_root / "a", hours=6).run(monkeypatch)
     monkeypatch.undo()

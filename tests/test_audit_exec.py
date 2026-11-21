@@ -227,3 +227,25 @@ def test_e05_with_the_trail_switch_a_stop_never_moves_away_and_still_follows_a_r
     assert [r["side"] for r in ex.open] == ["B"] and trig() == 110.0     # a short gets its own stop above the price
     xs.sync(venue, {"SOL": -5.0}, {"SOL": 104.0}, cfg, state=tmp_path, now=now)
     assert trig() == 110.0                                        # and a rise against it does not carry it up
+
+
+# ------------------------------------------------------------------------------------------------ E17 (from the PC's DST seed 3)
+@pytest.mark.xfail(strict=True, reason="E17: _foreign_fills reads only the last FILLS_LOOKBACK_H (6 h) back from now, not from its last "
+                   "successful read; a loop that could not read fills for longer (the PC's 9-11 h nightly outages, E11) never judges a "
+                   "second machine's fills from the gap. Fix: read from the last successful check (kept in foreign_check.json), paged")
+def test_e17_a_second_machines_fill_inside_a_long_outage_is_still_judged(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APEX_HOST_ID", "pc-host")
+    monkeypatch.setattr(M, "_alert", lambda msg, nid=None: True)
+    t0 = pd.Timestamp("2026-11-25 01:00")
+    ms = lambda t: int(t.tz_localize("UTC").timestamp() * 1000)          # noqa: E731
+    M._save(M.ARMED, {"at": (t0 - pd.Timedelta(days=1)).tz_localize("UTC").isoformat(), "host": "pc-host"})
+    M.STATE.mkdir(parents=True, exist_ok=True)
+    M.SENT.write_text(__import__("json").dumps({"since": ms(t0 - pd.Timedelta(days=1))}) + "\n")
+    other = M.order_cloid("x", host="machine-b")
+    fills = [{"cloid": other, "time": ms(t0 + pd.Timedelta(minutes=10)), "coin": "SOL"}]
+    venue = SimpleNamespace(recent_fills=lambda since: [f for f in fills if f["time"] >= since])
+    assert M._foreign_fills(SimpleNamespace(recent_fills=lambda since: []), t0) == []      # a clean read at 01:00, then the line goes
+    assert M._foreign_fills(venue, t0 + pd.Timedelta(hours=7)) == [other], "the fill at 01:10 was never judged"
+    assert M.HALT.exists()
