@@ -144,7 +144,7 @@ def run(open_holdout: bool = False, loader: Optional[Callable] = None, scores_fn
         print("the holdout is opened only after a development pass, so it stays locked", flush=True)
     elif open_holdout:
         _note_opened(path=opened)
-        h = judge(s, P, Q, F, HOLD_START, HOLD_END, 0)
+        h = judge(s, P, Q, F, HOLD_START, HOLD_END, controls)
         hok = passes_hold(h)
         out["holdout"] = {**h, "dates": [HOLD_START, HOLD_END], "passes": hok}
         _show(f"{NAME} HOLDOUT", h)

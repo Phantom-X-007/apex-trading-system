@@ -602,7 +602,9 @@ def clock_lines(health: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
     except (TypeError, ValueError):
         prev = None
     off = abs(skew) > CLOCK_SKEW_HARD_S or (abs(skew) > CLOCK_SKEW_S and prev is not None and abs(prev) > CLOCK_SKEW_S)
-    if off and (age is None or age <= CLOCK_STALE_H):
+    if age is not None and age > CLOCK_STALE_H:
+        return [line], [f"PC clock measurement is stale ({_ago(age)} > {CLOCK_STALE_H:.0f} h): check that record_clock runs in the hourly tick"]
+    if off:
         return [line], [f"this PC's clock is {abs(skew):.0f} s {'ahead of' if skew > 0 else 'behind'} Hyperliquid's: every age and limit "
                         "check here uses it. Turn on Windows time sync (Settings, Time and language, Sync now)"]
     return [line], []

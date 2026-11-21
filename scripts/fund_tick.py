@@ -155,6 +155,10 @@ def write_health(ok: bool, info: dict):
     if not isinstance(h, dict):
         h = {}
     h["last_attempt"] = now_iso()
+    if _STEP_TIMES:
+        steps = h.get("steps_s") if isinstance(h.get("steps_s"), dict) else {}
+        steps.update(_STEP_TIMES)
+        h["steps_s"] = steps
     if ok:
         h.update(last_ok=h["last_attempt"], consecutive_errors=0, **info)
     else:
@@ -230,19 +234,48 @@ def max1k_live(path: Path = Path("state/testnet/runner.txt")) -> bool:
         return False
 
 
+_STEP_TIMES: dict = {}
+
+
+def _record_step_time(label: str, secs: float) -> None:
+    """Audit Y02 (PC): record per-step wall-clock durations in memory; flushed once into health.json['steps_s']."""
+    _STEP_TIMES[label] = round(float(secs), 2)
+
+
+def flush_step_times() -> None:
+    """Persist accumulated _STEP_TIMES into health.json['steps_s'] durably."""
+    if not _STEP_TIMES:
+        return
+    try:
+        from apex.fsutil import read_json_safe, write_durable
+        h = read_json_safe(HEALTH, {}) if HEALTH.exists() else {}
+        if not isinstance(h, dict):
+            h = {}
+        steps = h.get("steps_s") if isinstance(h.get("steps_s"), dict) else {}
+        steps.update(_STEP_TIMES)
+        h["steps_s"] = steps
+        write_durable(HEALTH, json.dumps(h, indent=2))
+    except Exception:
+        pass
+
+
 def isolated(label, fn):
+    t0 = time.monotonic()
     try:
         print(label, json.dumps(fn(), default=str)[:800])
     except TimedOut as e:
         print(label, "timed out:", e)
         note_step(label, e)
+        _record_step_time(label, time.monotonic() - t0)
         return
     except Exception as e:
         print(label, "failed")
         traceback.print_exc()
         note_step(label, e)
+        _record_step_time(label, time.monotonic() - t0)
         return
     note_step(label)
+    _record_step_time(label, time.monotonic() - t0)
 
 
 if __name__ == "__main__":
@@ -531,6 +564,26 @@ if __name__ == "__main__":
             return orb.tick(funding_fetch=xyz_data._funding)
         isolated("xyz_orb", xyz_orb)                            # forward research after xyz refresh
 
+        def hl_health():
+            from apex.hl_status import alert, record_clock
+            record_clock()                                             # the PC clock against Hyperliquid's, for the check below; never raises
+            return alert()
+        isolated("hl_health", hl_health)                               # Audit Y05: health alerts & heartbeat run BEFORE long research steps (tape_lab/llm_desk/fwd_desk)
+
+        def heartbeat():
+            from scripts.hl_tick import heartbeat as hb
+            return hb()                                                # the outside check that knows when this PC has stopped (HL_EDGE 85)
+        isolated("heartbeat", heartbeat)
+
+        def daily_summary():
+            from apex.app import daily
+            return daily.send_if_due()                                 # once a day after 00:00 UTC, 08:00 in Bali, when phone alerts are on
+        isolated("daily_summary", daily_summary)
+
+        def venue_funding():
+            return run_child("venue_funding", "import json; from apex import venue_recorder; print(json.dumps(venue_recorder.record(), default=str))", VENUES_LIMIT_S)
+        isolated("venue_funding", venue_funding)                       # Audit Y05: public funding snapshot runs before long research steps
+
         def tape_lab():
             return run_child("tape_lab", "import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))", 20 * 60)
                                                                        # reads the tape and scores fixed signals: no orders, no keys
@@ -554,32 +607,12 @@ if __name__ == "__main__":
         isolated("memo", memo)
         isolated("latency", latency)                                   # after the hour's orders and scoring: it measures, and must not delay them
 
-        def venue_funding():
-            return run_child("venue_funding", "import json; from apex import venue_recorder; print(json.dumps(venue_recorder.record(), default=str))", VENUES_LIMIT_S)
-        isolated("venue_funding", venue_funding)                       # public reads of Binance, Bybit, OKX and Hyperliquid funding and intervals; each venue fails alone
-
         def shocks():
             return run_child("shocks", "import json; from apex import shocks; print(json.dumps(shocks.scan(), default=str))", SHOCKS_LIMIT_S)
         isolated("shocks", shocks)                                     # reads the books, tape, notices and gates already recorded and writes state/shocks: no orders, no signals
         def paper_ideas():                                             # audit 2026-11-21: forward paper records, each OFF until state/fund/paper_ideas/ENABLED_<name>
             return run_child("paper_ideas", "import json; from apex.fund import paper_ideas; print(json.dumps(paper_ideas.tick(), default=str))", PAPER_IDEAS_LIMIT_S)
         isolated("paper_ideas", paper_ideas)                           # paper only: no orders, no keys; pilot_twin is the pilot's book on a paper venue
-
-        def hl_health():
-            from apex.hl_status import alert, record_clock
-            record_clock()                                             # the PC clock against Hyperliquid's, for the check below; never raises
-            return alert()
-        isolated("hl_health", hl_health)
-
-        def heartbeat():
-            from scripts.hl_tick import heartbeat as hb
-            return hb()                                                # the outside check that knows when this PC has stopped (HL_EDGE 85)
-        isolated("heartbeat", heartbeat)
-
-        def daily_summary():
-            from apex.app import daily
-            return daily.send_if_due()                                 # once a day after 00:00 UTC, 08:00 in Bali, when phone alerts are on
-        isolated("daily_summary", daily_summary)
 
         def llm_desk():                                                # HL_EDGE 121: forward-scored LLM calls, no orders; off until `python -m apex.llm_desk enable`
             return run_child("llm_desk", "import json; from apex import llm_desk; print(json.dumps(llm_desk.tick(), default=str))", 25 * 60)
@@ -595,4 +628,5 @@ if __name__ == "__main__":
             traceback.print_exc()
         sys.exit(1)
     finally:
+        flush_step_times()
         LOCK.unlink(missing_ok=True)
