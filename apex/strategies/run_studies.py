@@ -76,9 +76,7 @@ def run_funding_persistence(data: dict, *, open_holdout: bool = False, reports_d
     """HL_EDGE 142 (Cluster 311): FIR Beta-Neutral Carry."""
     d_dev = _cut(data, DEV_CARRY_END)
     cfg = FP.FIRConfig()
-    w_dev = FP.build_weights(d_dev["P"], d_dev["V"], d_dev["BF"], cfg)
-    bt_dev = FP.backtest(d_dev["P"], d_dev["V"], d_dev["F"], cfg)
-    # Use BF as signal input and HL F as paid funding! Recompute exact funding-paid PnL:
+
     def _eval(d_sub: dict, c: FP.FIRConfig, start: pd.Timestamp, end: pd.Timestamp) -> Tuple[pd.DataFrame, pd.DataFrame]:
         w = FP.build_weights(d_sub["P"], d_sub["V"], d_sub["BF"], c)
         _, large = FP.eligible_universe(d_sub["V"].reindex_like(d_sub["P"]), top_n=c.top_n, floor_usd=c.vol_floor_usd)
