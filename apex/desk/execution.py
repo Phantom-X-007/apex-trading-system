@@ -328,9 +328,41 @@ def _num(x) -> Optional[float]:
         return None
 
 
-def batch_request(ex, legs: Sequence[BatchLeg]) -> dict:
+MAX_CLOCK_OFFSET_MS = 60_000         # cap clock-offset bump on batch expiresAfter (DST-6)
+_CLOCK_OFFSET_TTL_S = 900.0          # remember a measured slow-PC clock offset for 15 min per address
+_CLOCK_OFFSET_CACHE: Dict[str, Tuple[int, float]] = {}  # addr_lower -> (offset_ms, recorded_monotonic)
+
+
+def _clamp_clock_offset(offset_ms: Optional[int]) -> int:
+    try:
+        v = int(offset_ms or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(v, MAX_CLOCK_OFFSET_MS))
+
+
+def _cached_clock_offset(address: str) -> int:
+    if not address:
+        return 0
+    entry = _CLOCK_OFFSET_CACHE.get(address.lower())
+    if not entry:
+        return 0
+    offset_ms, at = entry
+    if time.monotonic() - at > _CLOCK_OFFSET_TTL_S:
+        _CLOCK_OFFSET_CACHE.pop(address.lower(), None)
+        return 0
+    return offset_ms
+
+
+def _remember_clock_offset(address: str, offset_ms: int) -> None:
+    if address and offset_ms > 0:
+        _CLOCK_OFFSET_CACHE[address.lower()] = (_clamp_clock_offset(offset_ms), time.monotonic())
+
+
+def batch_request(ex, legs: Sequence[BatchLeg], clock_offset_ms: int = 0) -> dict:
     """The one signed action for these legs: built by ccxt's create_orders_request, checked against the legs field by field, then signed
-    again with an expiry. Raises when the action is not exactly these orders. Nothing is sent here."""
+    again with an expiry. Raises when the action is not exactly these orders. Nothing is sent here.
+    clock_offset_ms: positive (exchange_ms - local_ms) added to expiresAfter so a slow local clock does not produce already-expired batches (DST-6)."""
     raw = [{"symbol": l.sym, "type": "market", "side": "buy" if l.order.side > 0 else "sell", "amount": l.amount, "price": l.price,
             "params": {"reduceOnly": l.order.reduce_only, "clientOrderId": l.order.cloid, "slippage": l.slippage}} for l in legs]
     req = ex.create_orders_request(raw)
@@ -358,7 +390,7 @@ def batch_request(ex, legs: Sequence[BatchLeg]) -> dict:
             bad.append(band)
         if bad:
             raise RuntimeError(f"the action built differs from the {o.coin} order: " + ", ".join(bad))
-    expires = int(req["nonce"]) + int(BATCH_EXPIRES_S * 1000)
+    expires = int(req["nonce"]) + int(BATCH_EXPIRES_S * 1000) + _clamp_clock_offset(clock_offset_ms)
     req["signature"] = ex.sign_l1_action(action, req["nonce"], None, expires)
     req["expiresAfter"] = expires
     return req
@@ -450,22 +482,27 @@ def _looked_up(lookup: Callable[[dict], object], address: str, legs: Sequence[Ba
     return out
 
 
+def _exchange_clock_ms(lookup: Callable[[dict], object], address: str) -> Optional[float]:
+    try:
+        return _num(lookup({"type": "clearinghouseState", "user": address}).get("time"))
+    except Exception:
+        return None
+
+
 def _exchange_past(lookup: Callable[[dict], object], address: str, when_ms: int, sleep: Callable[[float], None]) -> bool:
     """True once the exchange's own clock (the time on its clearinghouse answer) is past when_ms. Our clock alone is not proof."""
     for k in range(BATCH_CLOCK_TRIES):
         if k:
             sleep(BATCH_CLOCK_WAIT_S)
-        try:
-            t = _num(lookup({"type": "clearinghouseState", "user": address}).get("time"))
-        except Exception:                                    # unreadable: looked at again, and no proof without it
-            t = None
+        t = _exchange_clock_ms(lookup, address)
         if t is not None and t >= when_ms:
             return True
     return False
 
 
 def send_batch(ex, legs: Sequence[BatchLeg], guard: Callable[[], None], lookup: Optional[Callable[[dict], object]] = None, address: str = "",
-               sleep: Optional[Callable[[float], None]] = None, clock_ms: Optional[Callable[[], int]] = None) -> List[BatchResult]:
+               sleep: Optional[Callable[[float], None]] = None, clock_ms: Optional[Callable[[], int]] = None,
+               clock_offset_ms: Optional[int] = None) -> List[BatchResult]:
     """Sends the legs as one action and says what became of each, in order. It never sends an order twice and never sends one alone:
     a leg that provably did not go comes back LEG_UNSENT for the caller's one-by-one path.
     guard: the venue's testnet check, run just before the action goes; when it raises nothing is sent and the cycle stops, as in submit.
@@ -473,8 +510,9 @@ def send_batch(ex, legs: Sequence[BatchLeg], guard: Callable[[], None], lookup: 
     legs = list(legs)
     sleep = sleep or time.sleep
     clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+    offset = _cached_clock_offset(address) if clock_offset_ms is None else _clamp_clock_offset(clock_offset_ms)
     try:
-        req = batch_request(ex, legs)
+        req = batch_request(ex, legs, clock_offset_ms=offset)
     except Exception as e:                                   # nothing was signed or sent, so each order can still go on its own
         return [BatchResult(LEG_UNSENT, error=f"batch not built ({type(e).__name__}: {str(e)[:160]})", via="unbuilt") for _ in legs]
     guard()                                                  # outside the try: a failed check stops the cycle, and nothing is sent
@@ -494,8 +532,21 @@ def send_batch(ex, legs: Sequence[BatchLeg], guard: Callable[[], None], lookup: 
     unknown = [i for i, r in enumerate(found) if r is None]
     if unknown:
         dead_at = int(req["expiresAfter"]) + int(BATCH_SETTLE_S * 1000)
-        sleep(max(0.0, (dead_at - clock_ms()) / 1000.0))
-        proven = _exchange_past(lookup, address, dead_at, sleep)
+        # DST-6: when the venue explicitly rejected "Action expired", our local clock may already lag the exchange's clock.
+        # Check the exchange clock first to measure the offset (so subsequent batches succeed) and avoid a useless 18 s local sleep.
+        expired_err = "action expired" in fault.lower() or (isinstance(answer, dict) and "expired" in str(answer.get("response", "")).lower())
+        proven = False
+        if expired_err:
+            exch_t = _exchange_clock_ms(lookup, address)
+            if exch_t is not None:
+                measured = int(exch_t - clock_ms())
+                if measured > 0:
+                    _remember_clock_offset(address, measured)
+                if exch_t >= dead_at:
+                    proven = True
+        if not proven:
+            sleep(max(0.0, (dead_at - clock_ms()) / 1000.0))
+            proven = _exchange_past(lookup, address, dead_at, sleep)
         again = _looked_up(lookup, address, [legs[i] for i in unknown], since)      # after the expiry: what it knows now is final
         for i, r in zip(unknown, again):
             if r is not None:
@@ -662,6 +713,18 @@ class Plan:
 
 MAX_SLICES = 5
 SLICE_PAUSE_S = 12.0
+MID_MAX_AGE_S = 10.0                 # OMS M1: default stale-mid cutoff when enabled (via max_mid_age_s= or APEX_MID_MAX_AGE_S)
+
+
+def _env_mid_max_age() -> Optional[float]:
+    raw = os.environ.get("APEX_MID_MAX_AGE_S", "").strip()
+    if not raw:
+        return None
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) and v > 0 else None
+    except ValueError:
+        return None
 
 
 def slices(o: Order, slice_usd: Optional[float], max_slices: int = MAX_SLICES) -> List[Order]:
@@ -676,17 +739,20 @@ def slices(o: Order, slice_usd: Optional[float], max_slices: int = MAX_SLICES) -
 
 class Executioner:
     """slice_usd: orders larger than this go out as up to MAX_SLICES children, SLICE_PAUSE_S apart, each priced from a fresh mid. Off when None.
-    One sweep of the book is what bounds capacity today (apex/hl_capacity.py); slicing lets the book refill between children."""
+    One sweep of the book is what bounds capacity today (apex/hl_capacity.py); slicing lets the book refill between children.
+    max_mid_age_s (OMS M1): when set (or via APEX_MID_MAX_AGE_S), refresh mids before any order whose quote is older than this many seconds.
+    An opening order with no fresh quote is skipped as VENUE_SKIP; a reduce-only order still goes at the old mid."""
 
     def __init__(self, venue: Venue, band: float = 0.002, min_notional: float = 10.0, max_order_frac: float = 0.5,
-                 slice_usd: Optional[float] = None, pause: Optional[Callable[[float], None]] = None, gate=None):
+                 slice_usd: Optional[float] = None, pause: Optional[Callable[[float], None]] = None, gate=None,
+                 max_mid_age_s: Optional[float] = None, clock: Optional[Callable[[], float]] = None):
         """gate: an apex.live.order_gate.OrderGate, which may only remove planned orders. Should it fail, only reductions go."""
         self.venue, self.band, self.min_notional, self.max_order_frac = venue, band, min_notional, max_order_frac
         self.slice_usd, self.gate = slice_usd, gate
-        if pause is None:
-            import time
-            pause = time.sleep
-        self.pause = pause
+        self.pause = time.sleep if pause is None else pause
+        self.clock = time.monotonic if clock is None else clock
+        age = _env_mid_max_age() if max_mid_age_s is None else max_mid_age_s
+        self.max_mid_age_s = float(age) if (age is not None and math.isfinite(float(age)) and float(age) > 0) else None
 
     def plan(self, d: RiskDecision, equity: float, pos: Dict[str, float], mids: Dict[str, float], tradable: Set[str],
              openable: Optional[Set[str]] = None) -> Plan:
@@ -794,14 +860,53 @@ class Executioner:
         except Exception:                                       # unknown: one by one, as before
             batch = False
         waiting: List[Order] = []                               # whole orders held for one action; always empty unless the venue batches
+        mid_at = self.clock()
+        cur_mids: Dict[str, float] = dict(mids)
+        refreshed_once = False
+
+        def ensure_fresh(o: Order) -> Tuple[Optional[Order], Optional[Fill]]:
+            """OMS M1: refresh mids when older than max_mid_age_s. Reductions never block; openings without a fresh quote skip."""
+            nonlocal mid_at, cur_mids, refreshed_once
+            if self.max_mid_age_s is None:
+                return o, None
+            age = self.clock() - mid_at
+            if age > self.max_mid_age_s:
+                try:
+                    self.venue.refresh()
+                    got_mids = self.venue.mids()
+                    if isinstance(got_mids, Mapping) and got_mids:
+                        cur_mids = {str(k): float(v) for k, v in got_mids.items() if _num(v) is not None}
+                        mid_at = self.clock()
+                        refreshed_once = True
+                    else:
+                        cur_mids = {}
+                except Exception:
+                    cur_mids = {}
+            elif not refreshed_once:
+                return o, None
+            px = cur_mids.get(o.coin)
+            if px is not None and math.isfinite(px) and px > 0:
+                return Order(o.coin, o.side, o.qty, o.reduce_only, float(px), o.cloid), None
+            if o.reduce_only:
+                return o, None                                  # reductions never wait on a fresh mid
+            return None, Fill(o.coin, False, error=f"{VENUE_SKIP}: mid {age:.1f}s old with no fresh quote")
 
         def flush() -> None:
             if waiting:
-                got = list(self.venue.submit_many(list(waiting)))
-                if len(got) != len(waiting):
-                    raise RuntimeError(f"the venue answered {len(got)} fills for {len(waiting)} orders")
-                sent.extend(waiting)
-                fills.extend(got)
+                to_send: List[Order] = []
+                for w_ord in waiting:
+                    fresh_o, skip_f = ensure_fresh(w_ord)
+                    if skip_f is not None:
+                        sent.append(w_ord)
+                        fills.append(skip_f)
+                    elif fresh_o is not None:
+                        to_send.append(fresh_o)
+                if to_send:
+                    got = list(self.venue.submit_many(to_send))
+                    if len(got) != len(to_send):
+                        raise RuntimeError(f"the venue answered {len(got)} fills for {len(to_send)} orders")
+                    sent.extend(to_send)
+                    fills.extend(got)
                 waiting.clear()
         for parent in plan.orders:
             kids = slices(parent, self.slice_usd)
@@ -813,9 +918,21 @@ class Executioner:
                 if k:
                     self.pause(SLICE_PAUSE_S)
                     self.venue.refresh()
-                    fresh = self.venue.mids().get(o.coin)
+                    got_mids = self.venue.mids()
+                    if isinstance(got_mids, Mapping) and got_mids:
+                        cur_mids = {str(c): float(v) for c, v in got_mids.items() if _num(v) is not None}
+                        mid_at = self.clock()
+                        refreshed_once = True
+                    fresh = cur_mids.get(o.coin)
                     if fresh and math.isfinite(fresh) and fresh > 0:
                         o = Order(o.coin, o.side, o.qty, o.reduce_only, fresh, o.cloid)
+                else:
+                    fresh_o, skip_f = ensure_fresh(o)
+                    if skip_f is not None:
+                        sent.append(o)
+                        fills.append(skip_f)
+                        continue
+                    o = fresh_o
                 sent.append(o)
                 fills.append(self.venue.submit(o))
         flush()
