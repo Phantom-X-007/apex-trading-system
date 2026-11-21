@@ -354,3 +354,20 @@ def test_s17_causality_parity_doc_and_math_confirm_5pct_cap_increases_dollar_bal
     net_clipped = sum(d.targets.values())
     assert abs(net_unclipped) > 0.30
     assert abs(net_clipped) < 1e-9 < abs(net_unclipped)
+
+
+def test_perp_book_post_passes_numeric_weight_to_ratelimit(monkeypatch):
+    """Regression for live macro TypeError: apex/perp_book.py previously passed 'hl' (str) instead of info_weight(body)."""
+    from apex import perp_book as pb
+    from apex import ratelimit as rl
+    from apex.data import funding as fd
+
+    seen = []
+    monkeypatch.setattr(rl, "acquire", lambda w, prio="research", *a, **kw: seen.append((w, prio)) or True)
+    monkeypatch.setattr(rl, "charge", lambda w, *a, **kw: seen.append(("charge", w)))
+    monkeypatch.setattr(fd, "_get", lambda url, payload: json.dumps([{"fundingRate": "0.0001", "time": 1}]).encode("utf-8"))
+
+    body = {"type": "fundingHistory", "coin": "BTC", "startTime": 0, "endTime": 1000}
+    ans = pb._post(body)
+    assert isinstance(ans, list) and len(ans) == 1
+    assert seen and isinstance(seen[0][0], int) and seen[0][0] == rl.info_weight(body) and seen[0][1] == "research"
