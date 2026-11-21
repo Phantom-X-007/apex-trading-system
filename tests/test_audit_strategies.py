@@ -75,3 +75,29 @@ def test_every_study_with_the_old_line_uses_the_shared_verdict():
     from apex import crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched
     for m in (crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched):
         assert m.final_verdict is hl_more.final_verdict, m.__name__
+
+
+# ------------------------------------------------------------------------------------------------ S12
+def test_cap_switch_holdout_needs_a_development_pass_and_is_recorded_once(tmp_path, monkeypatch):
+    """HL_EDGE 111: 'Holdout opened once, judged the same way.' Before the fix, `run --open-holdout` read the holdout whatever development
+    said (development FAILED, t 1.13, on 2026-11-20), and wrote no record of the opening."""
+    from apex import cap_switch as cs
+    seen = []
+
+    def fake_measure(raw, bars, holdout=False):
+        seen.append(holdout)
+        return {"period": "holdout" if holdout else "development", "events": 5, "verdict": "FAIL" if not holdout else "PASS"}
+
+    monkeypatch.setattr(cs, "measure", fake_measure)
+    opened = tmp_path / "cap_switch_holdouts_opened.txt"
+    res = cs.run_study({}, {}, open_holdout=True, opened=opened)
+    assert seen == [False]                                           # development only: the holdout was never read
+    assert "refused" in res["holdout"] and not opened.exists()
+
+    seen.clear()
+    monkeypatch.setattr(cs, "measure", lambda raw, bars, holdout=False: (seen.append(holdout), {"period": "x", "events": 5, "verdict": "PASS"})[1])
+    res = cs.run_study({}, {}, open_holdout=True, opened=opened)
+    assert seen == [False, True] and opened.read_text(encoding="utf-8").split()[0] == "cap_switch"
+    seen.clear()
+    res = cs.run_study({}, {}, open_holdout=True, opened=opened)      # a second opening is refused and reads nothing
+    assert seen == [False] and "refused" in res["holdout"]
