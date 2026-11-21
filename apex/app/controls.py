@@ -617,6 +617,9 @@ def a_phone(p: dict) -> dict:
         if what == "remove":
             r = R.remove_viewer(str(p.get("target", "")))
             return {**r, "note": "link removed: it stops working at once"}
+        if what == "rotate_owner":
+            from . import server as S
+            return S.rotate_owner_token()
     except (RuntimeError, ValueError, KeyError, FileNotFoundError, subprocess.SubprocessError) as e:
         raise Refusal(str(e).strip("'\""))
     raise Refusal(f"unknown phone action {what!r}")
@@ -687,7 +690,9 @@ def _a8_lift_phrase(phrase: str, p: dict) -> Optional[str]:
 ACTIONS: Dict[str, dict] = {
     "alerts": {"fn": a_alerts, "level": lambda p: SAFE, "confirm": None},
     "portfolio": {"fn": a_portfolio, "level": lambda p: SAFE, "confirm": None},
-    "phone": {"fn": a_phone, "level": lambda p: CAUTION if p.get("value") in ("on", "add") else SAFE, "confirm": None},
+    "phone": {"fn": a_phone,
+              "level": lambda p: DANGER if p.get("value") == "rotate_owner" else (CAUTION if p.get("value") in ("on", "add") else SAFE),
+              "confirm": lambda p: "ROTATE OWNER LINK" if p.get("value") == "rotate_owner" else None},
     "runner.halt": {"fn": a_runner_halt, "level": _flag_level, "confirm": None},
     "runner.flatten": {"fn": a_runner_flatten, "level": _flatten_level, "confirm": lambda p: f"FLATTEN {p.get('target')}" if p.get("value") is True else None},
     "testnet.gear": {"fn": a_testnet_gear, "level": lambda p: CAUTION, "confirm": None},

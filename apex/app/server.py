@@ -147,6 +147,9 @@ def warm_once() -> bool:
     return ok
 
 
+_ACTIVE_SERVERS: list = []
+
+
 def token() -> str:
     D.APP.mkdir(parents=True, exist_ok=True)
     try:
@@ -158,6 +161,18 @@ def token() -> str:
     t = secrets.token_urlsafe(32)
     TOKEN_FILE.write_text(t, encoding="utf-8")
     return t
+
+
+def rotate_owner_token() -> dict:
+    """Audit A10: replace state/app/token atomically and update active servers in memory so old phone links stop at once."""
+    D.APP.mkdir(parents=True, exist_ok=True)
+    new_tok = secrets.token_urlsafe(32)
+    tmp = TOKEN_FILE.with_suffix(".tmp")
+    tmp.write_text(new_tok, encoding="utf-8")
+    os.replace(tmp, TOKEN_FILE)
+    for srv in list(_ACTIVE_SERVERS):
+        srv.token = new_tok
+    return {"rotated": True, "at": D.iso_now(), "note": "owner link replaced: all previous owner sessions and Home Screen links are revoked; reopen APEX Control Center.bat on this PC for the new QR"}
 
 
 def _json_default(o):
@@ -265,6 +280,14 @@ class App(ThreadingHTTPServer):
         self.token = tok
         self.routes = routes()
         self.port = self.server_address[1]
+        _ACTIVE_SERVERS.append(self)
+
+    def server_close(self):
+        try:
+            _ACTIVE_SERVERS.remove(self)
+        except ValueError:
+            pass
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -449,11 +472,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, R.page(self.server.token))
             if url.path in OWNER_ONLY and hrole != "owner":
                 return self._json(403, {"error": "view-only link"})
+            if url.path == "/api/candles":                   # Audit A15: owner keeps reserved candle quota separate from viewers
+                return self._json(200, A2.candles((q.get("coin") or [""])[0], (q.get("interval") or ["1h"])[0] or "1h", role=hrole))
             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
                 if hrole == "owner":
-                    return ST.serve(self)
+                    return ST.serve(self, role="owner")
                 tok = self.headers.get("X-APEX-Token", "")        # a team link: masked as ?once=1 is, and ended once the link is removed
-                return ST.serve(self, view=lambda snap: for_viewer("/api/stream", snap), still_ok=lambda: self._role(tok) == "viewer")
+                return ST.serve(self, view=lambda snap: for_viewer("/api/stream", snap), still_ok=lambda: self._role(tok) == "viewer", role="viewer")
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})

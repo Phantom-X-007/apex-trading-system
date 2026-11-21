@@ -88,9 +88,12 @@ def bs_put(S, K, sigma, T: float) -> np.ndarray:
     return bs_call(S, K, sigma, T) - S + K
 
 
+REGISTERED_FEE_BP = 5.0                        # Audit V09: pin HL_EDGE 118 registered fee assumption so Deribit profile fixes never drift past results
+
+
 def fee(price, S, cost_mult: float = 1.0) -> np.ndarray:
-    """One leg's opening fee: the venue's taker bp on the underlying, at most FEE_CAP of the option's price."""
-    return np.minimum(profile("deribit").taker_bp * 1e-4 * np.asarray(S, dtype=float), FEE_CAP * np.asarray(price, dtype=float)) * cost_mult
+    """One leg's opening fee: the registered taker bp on the underlying, at most FEE_CAP of the option's price."""
+    return np.minimum(REGISTERED_FEE_BP * 1e-4 * np.asarray(S, dtype=float), FEE_CAP * np.asarray(price, dtype=float)) * cost_mult
 
 
 # ------------------------------------------------------------------------------------------------ one tranche

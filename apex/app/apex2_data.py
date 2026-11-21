@@ -262,7 +262,10 @@ def _default_post(body: dict):
     return T._info(body, testnet=False, timeout=10)                # Hyperliquid mainnet's public info URL, as the desk's benchmark reads it
 
 
-def candles(coin: str, interval: str = "1h", post: Optional[Callable[[dict], object]] = None, now_ms: Optional[int] = None) -> dict:
+VIEWER_CANDLE_RESERVE = 3   # Audit A15: reserve 3 of 8/min candle reads exclusively for the owner (viewers cap at 5/min)
+
+
+def candles(coin: str, interval: str = "1h", post: Optional[Callable[[dict], object]] = None, now_ms: Optional[int] = None, role: str = "owner") -> dict:
     """Hyperliquid mainnet candles for one coin: {"ok", "coin", "interval", "candles": [[t_ms, open, high, low, close, volume]], "at"}.
     A bad coin or interval is refused before anything is sent; a failed or empty read is {"ok": False, "error"}, cached like a good one
     so a page left open cannot hammer the exchange."""
@@ -279,8 +282,9 @@ def candles(coin: str, interval: str = "1h", post: Optional[Callable[[dict], obj
         return hit[1]
     with _CANDLE_LOCK:                                        # 2026-11-20 security review: one budget for every caller and thread
         reads = [t for t in _cache.get("candle_reads", (0, []))[1] if time.time() - t < 60]
-        if len(reads) >= CANDLE_READS_MIN:
-            return {"ok": False, "coin": coin, "interval": interval, "error": f"{CANDLE_READS_MIN} price reads in the last minute already: try again shortly"}
+        cap = CANDLE_READS_MIN if role == "owner" else max(1, CANDLE_READS_MIN - VIEWER_CANDLE_RESERVE)
+        if len(reads) >= cap:
+            return {"ok": False, "coin": coin, "interval": interval, "error": f"{cap} price reads in the last minute already: try again shortly"}
         _cache["candle_reads"] = (time.time(), reads + [time.time()])
     end = int(now_ms if now_ms is not None else time.time() * 1000)
     start = end - int(CANDLE_SPAN[interval].total_seconds() * 1000)
