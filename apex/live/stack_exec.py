@@ -663,6 +663,13 @@ def funding_stop_update(state: Path, now: pd.Timestamp, pos: Dict[str, float], r
     stopped: Dict[str, dict] = dict(s.get("stopped") or {})
     if rates is None:
         return stopped, []
+    from . import oms_switches as sw
+    if rate is None and sw.FUNDING_STOP_BY_LEVERAGE:        # the fast watch: the threshold the last hourly pass set from its carry lever
+        try:
+            kept = float(s.get("rate"))
+            rate = kept if math.isfinite(kept) and 0 < kept <= FUNDING_STOP_RATE else None
+        except (TypeError, ValueError):
+            rate = None
     t = FUNDING_STOP_RATE if rate is None else rate
     release = FUNDING_STOP_RELEASE if rate is None else rate / 2
     hour = now.floor("h")
@@ -696,6 +703,19 @@ def funding_stop_update(state: Path, now: pd.Timestamp, pos: Dict[str, float], r
     p.parent.mkdir(parents=True, exist_ok=True)
     hx._save(p, {"ran": now.isoformat(), "rate": t, "release": release, "stopped": stopped, "prints": prints, "released": (s.get("released") or [])[-20:]})
     return stopped, new
+
+
+def funding_stop_rate(carry_mult: Optional[float]) -> Optional[float]:
+    """The funding stop's threshold for a book whose carry runs at carry_mult (oms_switches.FUNDING_STOP_BY_LEVERAGE): FUNDING_STOP_RATE over
+    the multiplier, never above it. None (the rule's own FUNDING_STOP_RATE) when the switch is off or the multiplier is unknown."""
+    from . import oms_switches as sw
+    if not sw.FUNDING_STOP_BY_LEVERAGE or carry_mult is None:
+        return None
+    try:
+        k = float(carry_mult)
+    except (TypeError, ValueError):
+        return None
+    return FUNDING_STOP_RATE / k if math.isfinite(k) and k > 1.0 else FUNDING_STOP_RATE
 
 
 def funding_stopped(state: Path) -> Dict[str, dict]:
@@ -1018,15 +1038,96 @@ def _rounded(x: float) -> Optional[float]:
     return round(x, 3) if math.isfinite(x) else None
 
 
+EXIT_BAND = "exit_band.json"
+
+
+def _book(venue) -> Optional[Tuple[Dict[str, float], Dict[str, float]]]:
+    """(each held coin's size, unsigned; its mid) on the venue, or None when it cannot be read."""
+    try:                                                    # the positions the watch just read where the venue keeps them: no extra
+        held = getattr(venue, "_held", None)                # account read before a flatten's first close (MainnetVenue)
+        m, pos = venue.mids(), (dict(held) if isinstance(held, dict) else venue.account()[1])
+        return {c: abs(float(q)) for c, q in pos.items() if q}, {c: float(m[c]) for c in pos if m.get(c)}
+    except Exception:                                       # requests and ccxt raise many types: no reading, no step
+        return None
+
+
+def exit_band(venue, state: Path, now: pd.Timestamp) -> Optional[str]:
+    """The kill switch's exit band (oms_switches.EXIT_BAND): the slippage this flatten pass's closes may pay, set on the venue, or None when
+    off or for a venue without the hook (only MainnetVenue has exit_slippage). From the flatten's first pass, each EXIT_BAND_WINDOW_S in which
+    less than EXIT_BAND_FILL of what was held at the window's start was closed moves one step along EXIT_BAND_STEPS; it never steps back
+    while the flatten lasts. What was closed is counted in size, valued at the window's starting prices, so a fall in price is never taken
+    for closing. The record is EXIT_BAND in the book's folder, removed by the first pass that is not a flatten. A record that is there but
+    cannot be used gives the widest step: never a narrower band than the flatten may already have reached."""
+    from . import oms_switches as sw
+    if not sw.EXIT_BAND or not hasattr(venue, "exit_slippage"):
+        return None
+    p = Path(state) / EXIT_BAND
+    steps = tuple(sw.EXIT_BAND_STEPS)
+    widest = len(steps) - 1
+    try:
+        rec = hx._load(p) if p.exists() else {}
+    except Exception:                                       # torn with no readable .bak
+        rec = None
+    def dated(r) -> bool:
+        try:
+            return isinstance(r, dict) and isinstance(r.get("since"), str) and pd.Timestamp(r["since"]) is not pd.NaT
+        except (TypeError, ValueError):
+            return False
+    if rec is None or (p.exists() and not dated(rec)):
+        rec, step = {"since": now.isoformat(), "damaged": True}, widest
+    elif not rec:                                           # the flatten's first pass: its clock starts now
+        rec, step = {"since": now.isoformat()}, 0
+    else:
+        try:
+            step = max(0, min(int(rec.get("step", 0)), widest))
+        except (TypeError, ValueError):
+            step = widest
+    book = _book(venue)
+    try:
+        at, qty0, px0 = pd.Timestamp(rec["window_at"]), dict(rec["window_qty"]), dict(rec["window_px"])
+        if at.tzinfo is not None:
+            at = at.tz_convert(None)
+        start = sum(float(q) * float(px0.get(c) or 0.0) for c, q in qty0.items())
+    except (KeyError, TypeError, ValueError, AttributeError):   # no window yet, or one that cannot be read: a window starts now
+        at, qty0, px0, start = now, None, None, None
+    steps_done = rec.get("steps") if isinstance(rec.get("steps"), list) else []
+    if qty0 is None and book is not None:
+        qty0, px0 = book
+    elif book is not None and (not start or now - at >= pd.Timedelta(seconds=sw.EXIT_BAND_WINDOW_S)):
+        left = sum(q * float(px0.get(c) or 0.0) for c, q in book[0].items())
+        if start and left > (1.0 - sw.EXIT_BAND_FILL) * start and step < widest:     # a window that started unpriced only restarts
+            step += 1
+            steps_done = steps_done + [{"at": now.isoformat(), "slippage": steps[step], "left": round(left, 2), "window_start": round(start, 2)}]
+        at, (qty0, px0) = now, book
+    hx._save(p, {**rec, "step": step, "steps": steps_done, "window_at": at.isoformat(), "window_qty": qty0, "window_px": px0, "ran": now.isoformat()})
+    venue.exit_slippage = steps[step]
+    return steps[step]
+
+
 def flatten_now(venue, spot, state: Path, now: pd.Timestamp, trigger: str, px: float, limits: RiskLimits, max_dd: float, max_day: float,
                 limits_only: bool = False) -> dict:
     """The watch found a tripped limit or an operator FLATTEN while the book holds positions: the flatten cycle, with nothing else built
     first. Getting out must not wait on a sleeve's file, the fade's prices or a funding read (review, 2026-11-18: an extras fault raised
     out of run() and the 25 % drawdown flatten never ran). The last run's other records stand; nothing here counts as a trade."""
-    rec = hx.cycle(venue, spot, hx.flat_targets(now), state, now, tag="-limit" if limits_only else "", limits=limits, max_dd=max_dd, max_day=max_day,
-                   max_order_frac=MAX_ORDER_FRAC)
+    band_fault = None
+    try:
+        band = exit_band(venue, state, now)
+    except Exception as e:                                  # the band's record must never stop a flatten: its widest step, named
+        from . import oms_switches as sw
+        band, band_fault = (sw.EXIT_BAND_STEPS[-1], f"{type(e).__name__}: {str(e)[:120]}") if hasattr(venue, "exit_slippage") else (None, None)
+        if band is not None:
+            venue.exit_slippage = band
+    try:
+        rec = hx.cycle(venue, spot, hx.flat_targets(now), state, now, tag="-limit" if limits_only else "", limits=limits, max_dd=max_dd, max_day=max_day,
+                       max_order_frac=MAX_ORDER_FRAC)
+    finally:
+        if band is not None:
+            venue.exit_slippage = None
     refresh_lock()
     rec["trigger"] = trigger
+    if band is not None:
+        rec.setdefault("notes", []).append(f"exit band: closes may pay up to {float(band):.1%} ({EXIT_BAND} in this book's folder)"
+                                           + (f"; its record failed ({band_fault}), so the widest" if band_fault else ""))
     st = hx._load(state / "risk.json")
     if px and not rec.get("failed") and rec["status"] == "flattened":
         st["hedge_ref"] = px
@@ -1089,6 +1190,10 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     refresh_lock()
     if trigger and not trigger.startswith(hx.MOVE_PREFIX):  # a tripped limit (drawdown, day loss, the account's own) or an operator FLATTEN: flat
         return flatten_now(venue, spot, state, now, trigger, px, limits, max_dd, max_day, limits_only)     # at once, building no targets
+    try:                                                    # no flatten this pass: the next one starts its exit band from 0.5 % again
+        (state / EXIT_BAND).unlink(missing_ok=True)
+    except OSError:                                         # a file held open: removed by a later pass; never a reason to stop this one
+        pass
     margin_hit = not trigger and MARGIN_CAP < held_use < float("inf")
     if margin_hit:                                          # checked every hour, not only when HYPE has moved 25 %
         trigger = f"{MARGIN_PREFIX} {held_use:.2f} over the cap {MARGIN_CAP:.2f}"
@@ -1100,13 +1205,14 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         note = f"{type(e).__name__}: {str(e)[:200]}"
     if base is not None and not hedge:                     # no spot HYPE and no HYPE short: the hedge is out of this book
         base = {**base, "hype_sleeve": {"spot_HYPE": 0.0, "perp_HYPE": 0.0}}
-    carry_note, carry_floor = "", None
+    carry_note, carry_floor, carry_k = "", None, None
     if base is not None and carry_scale is not None:
         try:
             k, carry_note = carry_scale(now, **_carry_kw(carry_scale, lambda: hx._equity(venue, spot, px) if px else None, state))
             k = float(k) if math.isfinite(float(k)) and float(k) >= 0 else 1.0
-        except Exception as e:                              # no allocation this hour: the carry leg stays at 1.0, named
-            k, carry_note = 1.0, f"carry scale unavailable ({type(e).__name__}), at 1.0"
+            carry_k = k
+        except Exception as e:                              # no allocation this hour: the carry leg stays at 1.0, named (and the funding
+            k, carry_note = 1.0, f"carry scale unavailable ({type(e).__name__}), at 1.0"     # stop keeps the threshold it last recorded)
         base = {**base, "binance_sleeve_perps": {c: float(w) * k for c, w in base["binance_sleeve_perps"].items()}}
         if k > 1.0:                                         # the lever above 1x is the first thing the margin fit gives up, and only down to 1x
             cut_order = ("carry",) + tuple(p for p in cut_order) + ("carry",)
@@ -1145,7 +1251,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         except (requests.RequestException, ValueError, KeyError) as e:      # the stop's record waits for the next read; nothing is released on no data
             extra_notes = extra_notes + [f"could not read funding for the funding stop: {type(e).__name__}"]
     try:
-        stopped, new_stops = funding_stop_update(state, now, pos_now, fr, skip=held)
+        stopped, new_stops = funding_stop_update(state, now, pos_now, fr, skip=held, rate=funding_stop_rate(carry_k))
     except Exception as e:                                  # no stop is cut or released on an unread record; nothing opens either (held)
         stopped, new_stops = {}, []
         fault.append(f"funding stop: {type(e).__name__}: {str(e)[:160]}")
