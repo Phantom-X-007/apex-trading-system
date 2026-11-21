@@ -61,6 +61,7 @@ GRACE_S = 120.0
 FILL_PAGE = 2000             # the most fills one userFillsByTime answer holds
 FILL_PAGES = 5               # pages read before the fill history counts as incomplete (10,000 fills)
 FILL_SLACK_MS = 5_000        # fills are read from this long before the oldest open record: the venue's clock and ours differ
+LATE_FILL_LOOKBACK_MS = 10 * 60 * 1000  # look back this far behind at_ms so fills listed late or out of order are counted once (DST-3)
 STALE_H = 3.0                # hl_status: a report older than this is shown as old and raises no alert
 RESOLVED_KEEP_D = 7.0        # mainnet: outcomes found by reconcile are kept this long in reconcile.json (SENT is the loop's file alone)
 SIDE = {1: "buy", -1: "sell"}
@@ -251,30 +252,41 @@ def expected_from_owned(owned: Mapping, fills: Optional[Sequence[Mapping]], ours
 def expected_from_fills(baseline: Mapping, fills: Optional[Sequence[Mapping]], ours_fill: Callable[[str], bool], address: str,
                         armed_at: str, armed_ms: int) -> Tuple[Optional[Dict[str, float]], Optional[dict], str]:
     """Mainnet's expected positions: flat when armed (readiness refuses to arm otherwise), moved by every fill of this machine's since.
-    The running total is kept in reconcile.json ("ledger"), so each reading needs only the fills after the last. Returns (positions,
-    the ledger to keep, why) with (None, None, why) when the fills could not be read in full."""
+    The running total is kept in reconcile.json ("ledger"), keyed by coin:tid over a rolling lookback window (LATE_FILL_LOOKBACK_MS) so
+    fills Hyperliquid lists late or out of order are still counted once (DST-3). Returns (positions, the ledger to keep, why) with
+    (None, None, why) when the fills could not be read in full."""
     led = dict(baseline or {})
     if led.get("armed_at") != armed_at:
-        led = {"armed_at": armed_at, "at_ms": int(armed_ms), "tids_at": [], "pos": {}}
+        led = {"armed_at": armed_at, "at_ms": int(armed_ms), "floor_ms": int(armed_ms), "tids_at": [], "seen": {}, "pos": {}}
     if fills is None:
         return None, None, "this machine's fills since it was armed could not be read in full"
     pos = {str(c): float(q) for c, q in (led.get("pos") or {}).items()}
     at_ms, at_tids = int(led.get("at_ms") or 0), set(led.get("tids_at") or [])
+    has_seen = isinstance(led.get("seen"), Mapping)
+    # Legacy ledgers written before `seen` existed already counted fills < at_ms without listing their ids; keep floor_ms = at_ms so
+    # upgrading cannot double-count them. New ledgers track every accounted coin:tid back to floor_ms.
+    floor_ms = int(led.get("floor_ms")) if (has_seen and led.get("floor_ms") is not None) else (int(armed_ms) if has_seen else at_ms)
+    seen: Dict[str, int] = {str(k): int(_num(v) or 0) for k, v in (led.get("seen") or {}).items()} if has_seen else {}
     for f in sorted((x for x in fills if isinstance(x, Mapping)), key=lambda x: int(_num(x.get("time")) or 0)):
         if _spot(f.get("coin")) or not _fill_mine(f, ours_fill, address, set(pos)):
             continue
         t, tid = int(_num(f.get("time")) or 0), str(f.get("tid"))
-        if t < at_ms or (t == at_ms and tid in at_tids):
+        ident = f"{f.get('coin')}:{tid}"
+        if t < floor_ms or ident in seen or (not has_seen and t == at_ms and tid in at_tids):
             continue
         q = _signed(f)
         if q is None:
-            return None, None, f"a fill of this machine ({f.get('coin')}:{tid}) has no readable size or side"
+            return None, None, f"a fill of this machine ({ident}) has no readable size or side"
         pos[str(f["coin"])] = pos.get(str(f["coin"]), 0.0) + q
+        seen[ident] = t
         if t > at_ms:
             at_ms, at_tids = t, set()
-        at_tids.add(tid)
+        if t == at_ms:
+            at_tids.add(tid)
+    new_floor = max(floor_ms, int(armed_ms), at_ms - LATE_FILL_LOOKBACK_MS)
+    seen = {k: v for k, v in seen.items() if v >= new_floor}
     pos = {c: q for c, q in pos.items() if abs(q) > 1e-12}
-    return pos, {"armed_at": armed_at, "at_ms": at_ms, "tids_at": sorted(at_tids), "pos": pos}, ""
+    return pos, {"armed_at": armed_at, "at_ms": at_ms, "floor_ms": new_floor, "tids_at": sorted(at_tids), "seen": seen, "pos": pos}, ""
 
 
 # ------------------------------------------------------------------------------------------------ thin readers (public info reads)
@@ -459,7 +471,11 @@ def testnet_pass(state: Path, address: str, post: Callable, now: Optional[pd.Tim
             orders: Optional[List[dict]] = open_orders(info, address, dexes)
         except Exception:
             orders = None
-        since = min([int(_num((owned or {}).get("at_ms")) or now_ms)] + [int(_num(r.get("t")) or now_ms) - FILL_SLACK_MS for r in pend])
+        owned_at = _num((owned or {}).get("at_ms"))
+        # DST-2: when owned.json already recorded sent cloids but has no at_ms snapshot yet (e.g. an unsnapshotted first pass),
+        # read fills from 0 (matching expected_from_owned's at_ms = 0 rule) instead of now_ms.
+        base_since = int(owned_at) if (owned_at is not None and owned_at > 0) else (0 if (owned is not None and ids) else now_ms)
+        since = min([base_since] + [max(0, int(_num(r.get("t")) or now_ms) - FILL_SLACK_MS) for r in pend])
         try:
             fills = fills_since(info, address, since)
         except Exception:
@@ -563,8 +579,14 @@ def mainnet_readiness(address: str, post: Callable, positions: Optional[Mapping[
             except (ValueError, TypeError):
                 armed_ms = now_ms
             led = prev.get("ledger") if isinstance(prev.get("ledger"), dict) else {}
-            start = int(led.get("at_ms") or armed_ms) if led.get("armed_at") == armed_at else armed_ms
-            start = min([start] + [int(_num(r.get("t")) or now_ms) - FILL_SLACK_MS for r in pend])
+            if led.get("armed_at") == armed_at:
+                led_at = int(led.get("at_ms") or armed_ms)
+                has_seen = isinstance(led.get("seen"), Mapping)
+                led_floor = int(led.get("floor_ms")) if (has_seen and led.get("floor_ms") is not None) else (armed_ms if has_seen else led_at)
+                start = max(armed_ms, led_floor, led_at - LATE_FILL_LOOKBACK_MS) if has_seen else max(armed_ms, led_at)
+            else:
+                start = armed_ms
+            start = min([start] + [max(0, int(_num(r.get("t")) or now_ms) - FILL_SLACK_MS) for r in pend])
             try:
                 fills = fills_since(info, address, start)
             except Exception:
