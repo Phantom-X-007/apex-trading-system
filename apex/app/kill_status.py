@@ -141,7 +141,16 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
     loop_alive = loop_age_s is not None and loop_age_s <= MAINNET_ALIVE_STALE_S
 
     last_pass = _latest_journal_pass(mn / "book" / "journal.jsonl")
-    halt = _eval_flag(_flag_mtime(mn / "HALT"), last_pass, now, kind="halt")
+    halt_at = _flag_mtime(mn / "HALT")
+    halt = _eval_flag(halt_at, last_pass, now, kind="halt")
+    # A pass under HALT with nothing to close journals nothing (stack_exec.run returns "watched" first), so the journal alone left every
+    # HALT "not picked up" after 10 minutes: a false ALARM while the loop was obeying it, after every restart under HALT (audit Y13). The
+    # sign of life says it: a pass that STARTED after HALT was written, read it ("halt": true) and completed.
+    started = _utc_ts(alive.get("started"))
+    if halt["active"] and not halt["acknowledged"] and halt_at is not None and started is not None and alive.get("halt") is True \
+            and started >= halt_at - pd.Timedelta(seconds=2):
+        halt.update(acknowledged=True, ack_pass_at=started.isoformat(timespec="seconds"), ack_status=str(alive.get("status") or ""),
+                    stale_unack_s=0.0, status="acknowledged")
     flatten = _eval_flag(_flag_mtime(mn / "book" / "FLATTEN"), last_pass, now, kind="flatten")
 
     reasons: List[str] = []

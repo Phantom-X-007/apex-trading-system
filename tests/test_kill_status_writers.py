@@ -61,3 +61,41 @@ def test_an_incomplete_flatten_as_the_cycle_journals_it_is_critical_and_names_th
     assert snap["severity"] == "critical" and "still open: BTC, SOL" in snap["summary"]
     lines, bad = KS.status_lines(tmp_path, now=now)
     assert bad == [snap["summary"]]
+
+
+def test_a_halt_the_loop_is_obeying_is_acknowledged_without_a_journal_record(tmp_path, monkeypatch):
+    """Under HALT a pass with nothing to close returns "watched" and journals nothing (stack_exec.run), so the journal alone left every
+    HALT as an ALARM after 10 minutes while the loop obeyed it: after every restart under HALT (audit Y13). The real one_pass's sign of
+    life says which flags its pass read."""
+    from apex.live import stack_exec as se
+    import os
+    M.set_config({"address": ADDR, "agent_address": AGENT})
+    M.LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
+    M.LAUNCHER.write_text("owner's", encoding="utf-8")
+    M._save(M.ARMED, {"at": "2026-11-21T08:00:00+00:00", "by": "owner", "cap_usd": 5000.0, "host": M.host_id()})
+    M.HALT.write_text("owner", encoding="utf-8")
+    t = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=15)).timestamp()
+    os.utime(M.HALT, (t, t))                         # HALT 15 minutes old, the last journal record (none) older
+    monkeypatch.setattr(M, "_alert", lambda m, nid=None: True)
+    monkeypatch.setattr(M, "MainnetVenue", lambda ex, addr, cap, post, builder=None: object())
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": []})
+    monkeypatch.setattr(se, "run", lambda **k: {"status": "watched"})
+    M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"}, exchange=object())
+    mn = KS.snapshot(tmp_path)["mainnet"]
+    assert mn["halt"]["status"] == "acknowledged" and mn["severity"] == "ok" and "not picked up" not in mn["summary"]
+    assert KS.status_lines(tmp_path)[1] == []
+
+
+def test_a_halt_no_pass_has_read_still_alarms_after_ten_minutes(tmp_path):
+    now = pd.Timestamp("2026-11-21 12:00:00")
+    import os
+    mn = tmp_path / "state" / "mainnet"
+    (mn / "book").mkdir(parents=True)
+    (mn / "ARMED").write_text(json.dumps({"at": "x", "host": "h"}), encoding="utf-8")
+    (mn / "alive.json").write_text(json.dumps({"ran": (now - pd.Timedelta(minutes=1)).isoformat(), "started": (now - pd.Timedelta(minutes=13)).isoformat(),
+                                               "halt": False}), encoding="utf-8")       # alive, but its pass began before HALT
+    (mn / "HALT").write_text("owner", encoding="utf-8")
+    t = (now - pd.Timedelta(minutes=12)).tz_localize("UTC").timestamp()
+    os.utime(mn / "HALT", (t, t))
+    snap = KS.snapshot(tmp_path, now=now)["mainnet"]
+    assert snap["halt"]["status"] == "unacknowledged_alarm" and snap["severity"] == "critical"

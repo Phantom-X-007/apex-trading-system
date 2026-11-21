@@ -12,7 +12,7 @@ What
                   runs the owner's own launcher state/mainnet/run.ps1 hidden (never read here or there) with RESTART_ENV set.
                   Due only with the switch on, ARMED on this machine under a usable name, the launcher in place, and the PC not handed
                   over to the server.
-  on_restart()    at the loop's start, before its first pass: when RESTART_ENV is set and the switch is on, HALT is written (if it is
+  on_restart()    at the loop's start, before its first pass: when RESTART_ENV is set and mainnet is armed, HALT is written (if it is
                   not there) and the owner told once per HALT. The loop then runs as it does under HALT today: the limits are checked
                   every 5 minutes, a trip or FLATTEN still closes, the exchange stops stay; nothing new opens until the owner lifts HALT.
                   The quiet-loop watch keeps counting under HALT (audit Y01), so a restarted loop that dies again is told.
@@ -70,9 +70,11 @@ def _mtime(p: Path) -> Optional[str]:
 
 def on_restart(env: Mapping[str, str] = os.environ, now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None,
                tell: Optional[Callable[[str, str, str], None]] = None) -> bool:
-    """At the loop's start. True when keepalive started it and the switch is on: HALT is then in place and the owner has been told
-    (once per HALT, so a loop restarted every 15 minutes does not repeat it). Otherwise nothing is written or sent."""
-    if not str(env.get(RESTART_ENV) or "").strip() or not switched_on(cfg):
+    """At the loop's start. True when keepalive started it (RESTART_ENV, which keepalive sets only after restart_due found the switch on)
+    and mainnet is still armed: HALT is then in place and the owner has been told (once per HALT, so a loop restarted every 15 minutes
+    does not repeat it). The switch is not read again here: turned off in the seconds between keepalive's check and this start, the loop
+    keepalive already started would otherwise trade unhalted (review, 2026-11-21). Disarmed meanwhile: nothing is written (the loop ends)."""
+    if not str(env.get(RESTART_ENV) or "").strip() or not mn.ARMED.exists():
         return False
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     if not mn.HALT.exists():
@@ -91,7 +93,11 @@ def main(argv=None) -> int:
     a = argparse.ArgumentParser(description="Whether keepalive should restart the armed mainnet loop (audit Y13). Reads files; sends nothing.")
     a.add_argument("what", choices=("due",))
     a.parse_args(argv)
-    due, why = restart_due()
+    try:
+        due, why = restart_due()
+    except Exception as e:                           # 2, not 1: keepalive logs it, so a broken check is not read as "not due" in silence
+        print(f"error: {type(e).__name__}: {str(e)[:200]}")
+        return 2
     print(("due: " if due else "not due: ") + why)
     return 0 if due else 1
 

@@ -186,7 +186,9 @@ if (-not $handedOver) {
     try {
         $before = $ErrorActionPreference
         $ErrorActionPreference = "Continue"             # PowerShell 5.1 turns any stderr line into a stop
+        $LASTEXITCODE = $null                           # a python that failed to start must not leave the last Running call's 0 here
         try { $why = & $python -m apex.live.mainnet_restart due 2>$null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
+        if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed (exit $code): $why" }
         if ($code -eq 0 -and -not (Running "apex.live.mainnet --loop" "mainnet")) {
             $line = "powershell -NoProfile -ExecutionPolicy Bypass -File state\mainnet\run.ps1 >> logs\mainnet_loop.log 2>&1"
             try {

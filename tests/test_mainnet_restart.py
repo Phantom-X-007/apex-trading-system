@@ -56,8 +56,7 @@ def test_restart_is_due_only_with_the_switch_on_armed_here_with_a_launcher_and_n
 def test_a_loop_keepalive_restarted_comes_back_under_halt_and_the_owner_hears_once(monkeypatch):
     said = []
     monkeypatch.setattr(M, "_alert", lambda m, nid=None: said.append(m) or True)
-    arm()
-    assert R.on_restart({R.RESTART_ENV: "keepalive"}) is False and not M.HALT.exists() and said == []     # switch off: as today
+    assert R.on_restart({R.RESTART_ENV: "keepalive"}) is False and not M.HALT.exists() and said == []     # disarmed meanwhile: nothing
     arm(restart_on_boot=True)
     assert R.on_restart({}) is False and not M.HALT.exists()                                               # the owner's own start
     assert R.on_restart({R.RESTART_ENV: "keepalive"}) is True and M.HALT.exists()
@@ -111,3 +110,16 @@ def test_the_command_line_answers_with_its_exit_code(capsys):
     assert R.main(["due"]) == 1 and "not due" in capsys.readouterr().out
     arm(restart_on_boot=True)
     assert R.main(["due"]) == 0 and capsys.readouterr().out.startswith("due: ")
+
+
+def test_a_loop_keepalive_started_stays_halted_even_if_the_switch_went_off_as_it_started(monkeypatch):
+    monkeypatch.setattr(M, "_alert", lambda m, nid=None: True)
+    arm()                                            # restart_on_boot off (or config.json unreadable) by the time the loop reads it
+    assert R.on_restart({R.RESTART_ENV: "keepalive"}) is True and M.HALT.exists()
+
+
+def test_a_broken_check_exits_2_so_keepalive_logs_it(monkeypatch, capsys):
+    monkeypatch.setattr(R, "restart_due", lambda: (_ for _ in ()).throw(OSError("disk")))
+    assert R.main(["due"]) == 2 and capsys.readouterr().out.startswith("error: OSError")
+    ps = (REPO / "scripts" / "keepalive.ps1").read_text(encoding="utf-8")
+    assert 'if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed' in ps and "$LASTEXITCODE = $null" in ps

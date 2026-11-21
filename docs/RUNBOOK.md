@@ -99,7 +99,8 @@ paper passes (at their next hour), the Control Center and the clock sync. You ne
 
 1. Open Hyperliquid on your phone and look at the positions. The quiet-loop alert will have told you it stopped.
 2. Sign in to the PC, open the app, Go live: it should still show armed. If it says disarmed, do not re-arm before reading why.
-3. Double-click **`APEX Mainnet.bat`** and keep its window open. Within 5 minutes the Go live page shows a fresh limit check.
+3. Double-click **`APEX Mainnet.bat`** and keep its window open. Within 5 minutes the Go live page shows a fresh limit check. (With
+   `restart_on_boot` on, below, the keepalive may already have started it hidden: your window then closes at once, as a second copy.)
 
 **Opt-in: the loop comes back by itself, under HALT (audit Y13).** With `"restart_on_boot": true` in `state\mainnet\config.json`, the
 keepalive (startup + 2 minutes, then every 15) starts your launcher `state\mainnet\run.ps1` hidden whenever mainnet is armed on this PC and
