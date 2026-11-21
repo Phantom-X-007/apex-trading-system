@@ -1,10 +1,16 @@
 """One hourly cycle of the fund, for Windows Task Scheduler (HH:06:30, after the paper book's HH:01:30).
 
 Replaces desk_tick. Runs the fund, then the shadow book, the macro shadow, the Hyperliquid shadow books and the committee. Each of those is isolated: none can stop the fund.
+Modes (Audit Y05 / E13):
+  --mode all       (default) full monolithic hourly cycle, 100% backwards-compatible
+  --mode trading   fast trading/limits/ledger/alerts/heartbeat/paper_ideas cycle (skips long research & fwd_desk)
+  --mode research  research steps & fwd_desk on its own lock (does not contend with :06 trading)
+  --mode fwd_desk  standalone fast task for fwd_desk (wallet/vault/gate/twap recorders) on its own lock
 Venue:      APEX_DESK_VENUE = paper (default) | hl_testnet (needs HL_TESTNET_ADDRESS, HL_TESTNET_KEY)
 Committee:  APEX_COMMITTEE_PROVIDER = claude | grok | groq. Unset: off, and nothing is spent, whatever keys exist.
 Never touches state/crypto_book except to read it. Log: logs/fund_tick.log. State: state/fund/.
 """
+import argparse
 import json
 import os
 import sys
@@ -37,6 +43,76 @@ ESTATE_BUDGET_S = 120       # the estate step's reads stop here: it runs before 
 STARTED = time.monotonic()
 KRONOS_LOCK = ROOT / "state" / "kronos_fwd" / "running.json"
 KRONOS_ARGS = ("apex.fwd_desk", "kronos")      # the forecast fwd_desk starts detached (section 58) keeps running when its parent is cut
+
+# Audit Y05 / E13: opt-in tick mode split (default --mode all preserves monolithic hourly order).
+MODES = ("all", "trading", "research", "fwd_desk")
+TRADING_STEPS = frozenset({
+    "beat",
+    "hl_limits", "stack_limits", "stack_c_limits", "stack_n_limits",
+    "stack_max_limits", "stack_max_1k_limits", "stack_all_limits",
+    "stack_best_limits", "stack_dyn_limits", "stack_combo_limits",
+    "stack_lab_limits", "stack_core_limits",
+    "mainnet_quiet", "fund", "shadow", "macro", "hl_books", "hl_core_exec",
+    "unlocks", "estate",
+    "stack", "stack_c", "stack_n", "stack_max", "stack_max_1k",
+    "stack_all", "stack_best", "stack_dyn", "stack_combo",
+    "profit_lock", "mainnet_readiness", "notices",
+    "stack_lab", "stack_core", "alloc_shadow", "ledger_recon",
+    "ledger_band_targets", "ledger",
+    "hl_health", "heartbeat", "daily_summary", "paper_ideas",
+})
+RESEARCH_STEPS = frozenset({
+    "whale_exit", "copy_book",
+    "hl_outcomes", "outcome_taker", "hl_xyz", "statarb", "xyz_orb",
+    "latency", "venue_funding",
+    "tape_lab", "execution_audit", "testnet_gap",
+    "committee", "memo", "shocks", "llm_desk",
+    "fwd_desk",
+})
+FWD_DESK_STEPS = frozenset({"fwd_desk"})
+ALL_STEPS = TRADING_STEPS | RESEARCH_STEPS
+_ACTIVE_MODE = "all"
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="APEX hourly fund tick (Audit Y05/E13 mode-aware).")
+    ap.add_argument(
+        "--mode",
+        choices=MODES,
+        default="all",
+        help="all (default): full cycle; trading: fast limits/trading/ledger/alerts/heartbeat/paper_ideas; "
+             "research: research steps & fwd_desk; fwd_desk: standalone wallet/vault/gate/twap recorders.",
+    )
+    return ap.parse_args(argv)
+
+
+def steps_for_mode(mode: str) -> frozenset:
+    if mode == "all":
+        return ALL_STEPS
+    if mode == "trading":
+        return TRADING_STEPS
+    if mode == "research":
+        return RESEARCH_STEPS
+    if mode == "fwd_desk":
+        return FWD_DESK_STEPS
+    raise ValueError(f"unknown fund_tick mode: {mode!r}; expected one of {MODES}")
+
+
+def step_enabled(label: str, mode=None) -> bool:
+    active = _ACTIVE_MODE if mode is None else mode
+    if active == "all":
+        return True
+    return label in steps_for_mode(active)
+
+
+def lock_for_mode(mode: str) -> Path:
+    if mode in ("all", "trading"):
+        return LOCK
+    if mode == "research":
+        return LOCK.parent / "tick_research.lock"
+    if mode == "fwd_desk":
+        return LOCK.parent / "tick_fwd_desk.lock"
+    raise ValueError(f"unknown fund_tick mode: {mode!r}; expected one of {MODES}")
 
 
 class TimedOut(RuntimeError):
@@ -134,16 +210,18 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def acquire_lock() -> bool:
+def acquire_lock(lock_path=None) -> bool:
+    lock = LOCK if lock_path is None else Path(lock_path)
+    lock.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(2):
         try:
-            fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.write(fd, f"{os.getpid()} {now_iso()}".encode())
             os.close(fd)
             return True
         except FileExistsError:
-            if time.time() - LOCK.stat().st_mtime > LOCK_STALE_S:
-                LOCK.unlink(missing_ok=True)
+            if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
+                lock.unlink(missing_ok=True)
                 continue
             return False
     return False
@@ -260,6 +338,8 @@ def flush_step_times() -> None:
 
 
 def isolated(label, fn):
+    if not step_enabled(label):
+        return
     t0 = time.monotonic()
     try:
         print(label, json.dumps(fn(), default=str)[:800])
@@ -278,19 +358,27 @@ def isolated(label, fn):
     _record_step_time(label, time.monotonic() - t0)
 
 
-if __name__ == "__main__":
-    try:                                                               # a full disk or a locked log must not stop the tick, or its alerts (lane E1)
-        if LOG.exists() and LOG.stat().st_size > 5_000_000:
-            LOG.replace(LOG.with_suffix(".log.1"))
-        log = open(LOG, "a", encoding="utf-8", buffering=1)
-    except OSError:
-        log = open(os.devnull, "w", encoding="utf-8")
-    sys.stdout = sys.stderr = log
+def main(argv=None, *, redirect_log: bool = True) -> int:
+    global _ACTIVE_MODE, STARTED
+    args = parse_args(argv)
+    mode = args.mode
+    if redirect_log:
+        try:                                                               # a full disk or a locked log must not stop the tick, or its alerts (lane E1)
+            if LOG.exists() and LOG.stat().st_size > 5_000_000:
+                LOG.replace(LOG.with_suffix(".log.1"))
+            log = open(LOG, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            log = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = sys.stderr = log
     STARTED = time.monotonic()
-    print(f"--- {now_iso()} fund tick")
-    if not acquire_lock():
-        print("another cycle is running; skipped")
-        sys.exit(0)
+    _STEP_TIMES.clear()
+    print(f"--- {now_iso()} fund tick" if mode == "all" else f"--- {now_iso()} fund tick (mode={mode})")
+    lock_path = lock_for_mode(mode)
+    if not acquire_lock(lock_path):
+        print("another cycle is running; skipped" if mode == "all" else f"another {mode} cycle is running; skipped")
+        return 0
+    prev_mode = _ACTIVE_MODE
+    _ACTIVE_MODE = mode
     try:
         def beat():
             from apex.alert_config import beat as b
@@ -626,7 +714,13 @@ if __name__ == "__main__":
             write_health(False, {"error": repr(e)[:400]})
         except Exception:
             traceback.print_exc()
-        sys.exit(1)
+        return 1
     finally:
+        _ACTIVE_MODE = prev_mode
         flush_step_times()
-        LOCK.unlink(missing_ok=True)
+        lock_path.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
