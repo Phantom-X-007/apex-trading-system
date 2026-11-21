@@ -149,7 +149,8 @@ def test_the_quiet_loop_watcher_runs_without_a_profile_and_without_a_key():
     assert c["command"] == "python -m apex.live.quiet_alert --loop" and not c.get("profiles")
     assert c["restart"] == "always" and c["depends_on"]["owner"]["condition"] == "service_completed_successfully"
     assert not any(str(k).startswith("HL_") for k in c["environment"]) and "env_file" not in c
-    assert c["volumes"] == SHARED
+    assert set(SHARED).issubset(c["volumes"])
+    assert "../state/mainnet:/app/state/mainnet:ro" in c["volumes"]
 
 
 def test_every_continuous_service_has_a_healthcheck_and_reports_are_mounted():

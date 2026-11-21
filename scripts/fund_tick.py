@@ -564,6 +564,7 @@ if __name__ == "__main__":
             return orb.tick(funding_fetch=xyz_data._funding)
         isolated("xyz_orb", xyz_orb)                            # forward research after xyz refresh
 
+        isolated("latency", latency)                                   # fast public latency probe before health check & long research steps
         def hl_health():
             from apex.hl_status import alert, record_clock
             record_clock()                                             # the PC clock against Hyperliquid's, for the check below; never raises
@@ -605,7 +606,6 @@ if __name__ == "__main__":
         isolated("testnet_gap", testnet_gap)
         isolated("committee", committee)
         isolated("memo", memo)
-        isolated("latency", latency)                                   # after the hour's orders and scoring: it measures, and must not delay them
 
         def shocks():
             return run_child("shocks", "import json; from apex import shocks; print(json.dumps(shocks.scan(), default=str))", SHOCKS_LIMIT_S)
