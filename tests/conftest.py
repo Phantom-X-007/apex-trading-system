@@ -77,6 +77,13 @@ def no_owner_funding_shadow(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_owner_targets_at_close(monkeypatch, tmp_path_factory):
+    """The owner's state/fund/TARGETS_AT_CLOSE must not reach a test: the targets' 20-hour clocks hold unless a test creates the file."""
+    from apex.fund import close_timing as ct
+    monkeypatch.setattr(ct, "SWITCH", tmp_path_factory.mktemp("targets_at_close") / "TARGETS_AT_CLOSE")
+
+
+@pytest.fixture(autouse=True)
 def no_owner_rate_budget(monkeypatch, tmp_path_factory):
     """The shared Hyperliquid request budget (apex.ratelimit, state/ratelimit) must not reach a test: each one starts with a full bucket of
     its own, so a test never waits on the owner's loops and never spends their budget."""
