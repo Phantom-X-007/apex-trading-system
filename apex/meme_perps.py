@@ -40,6 +40,7 @@ from .fund.hl_shadow import trend_weights
 from .hl_edge import balanced, delist_mask, delist_penalty, report
 from .hl_more import weekend_signal
 from .venue_profiles import profile
+from .validation.holdout import open_once
 
 SECTORS = Path("data/events/sectors.json")
 OPENED = Path("reports/meme_perps_holdouts_opened.txt")
@@ -224,11 +225,7 @@ def measure(panel: Dict[str, pd.DataFrame], coins: List[str], period: Tuple[str,
 
 
 def _note_opened(name: str = "meme_perps") -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def show(label: str, m: dict) -> None:

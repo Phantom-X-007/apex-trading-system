@@ -30,6 +30,7 @@ from .hl_flow import to_venue
 from .hl_notice import cut_sides, notice_sides
 from .hl_plus import TOP, _annual, capped_book
 from .hl_wide import listing_sides
+from .validation.holdout import open_once
 
 NAME = "event_blacklist"
 REPORTS = Path("reports")
@@ -179,13 +180,7 @@ def write_report(rep: dict, root: Path = REPORTS, now: Optional[pd.Timestamp] = 
 
 
 def _note_opened(opened: Path) -> bool:
-    opened.parent.mkdir(parents=True, exist_ok=True)
-    before = opened.exists() and NAME in opened.read_text(encoding="utf-8").split()
-    if before:
-        print(f"note: {NAME}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(opened, "a", encoding="utf-8") as f:
-        f.write(NAME + "\n")
-    return before
+    return open_once(NAME, opened, __file__)
 
 
 def run(open_holdout: bool = False, load: Callable = load_inputs, reports: Path = REPORTS, opened: Path = OPENED,

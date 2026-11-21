@@ -39,6 +39,7 @@ from .hl_more import final_verdict, passes_neutral, survives
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, TOP, _net
 from .hl_turnover import BAND_NARROW, band_path
 from .portfolio import vol_target
+from .validation.holdout import open_once
 
 NAME = "statarb_band"
 BAND = BAND_NARROW                          # 0.25 % of capital, cluster 190
@@ -115,12 +116,7 @@ def passes_hold(m: dict) -> bool:
 
 
 def _note_opened(name: str = NAME, path: Optional[Path] = None) -> None:
-    path = Path(path) if path is not None else OPENED
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and name in path.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence", flush=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, Path(path) if path is not None else OPENED, __file__)
 
 
 def _show(label: str, m: dict) -> None:

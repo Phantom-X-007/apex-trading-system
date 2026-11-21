@@ -104,8 +104,9 @@ def test_the_holdout_is_refused_unless_the_build_check_passed(tmp_path, monkeypa
     rep = xm.run(True, load=lambda: data, reports=tmp_path / "b", opened=opened)
     assert rep["development"]["pass"] and rep["holdout"]["period"] == list(xm.XYZ_HOLD)
     assert opened.read_text().split() == ["xyz_mom"]
-    rep = xm.run(True, load=lambda: data, reports=tmp_path / "c", opened=opened)
-    assert rep["holdout_opened_before"] is True                          # a second opening is marked as no new evidence
+    with pytest.raises(SystemExit, match="opened before"):                # a second opening is refused, not re-read (audit S06)
+        xm.run(True, load=lambda: data, reports=tmp_path / "c", opened=opened)
+    assert opened.read_text().split() == ["xyz_mom"]
 
 
 @pytest.mark.parametrize("argv,opened", [(["run"], False), (["run", "--open-holdout"], True), (["run", "--open-holdout", "xyz_mom"], True)])

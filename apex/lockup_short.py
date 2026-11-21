@@ -36,6 +36,7 @@ from . import hl_xyz as x
 from .broad import RISK_UNIT
 from .hl_events import session_of, stock_beta
 from .hl_more import final_verdict
+from .validation.holdout import open_once
 
 NAME = "lockup_short"
 EVENTS = Path("docs/lockup_short_events.csv")
@@ -262,12 +263,7 @@ def count(ev: pd.DataFrame, S: pd.DatetimeIndex, now: Optional[pd.Timestamp] = N
 
 
 def _note_opened(name: str = NAME, path: Optional[Path] = None) -> None:
-    path = Path(path) if path is not None else OPENED
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and name in path.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s forward reading was opened before, so this repeats the same numbers and is not new evidence", flush=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, Path(path) if path is not None else OPENED, __file__, "forward reading")
 
 
 def run(open_holdout: bool = False, data: Optional[Callable] = None, events: Optional[Path] = None, draws: int = CONTROL_DRAWS,

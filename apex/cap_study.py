@@ -56,6 +56,7 @@ from .fund import hl_shadow as hs
 from .hl_edge import DELIST_PENALTY_BP, PERP_TAKER_BP, SLIP_LARGE_BP, SLIP_SMALL_BP, universe
 from .live import dynamic, exch_stops as xs, mainnet as mn
 from .live import stack_exec as se
+from .validation.holdout import open_once
 
 CAPS = (0.25, 0.10, 0.075, 0.05, 0.04, 0.03)
 CONTROL = "no_cap"                         # the same book with only the 2x gross cap (stack_max's 125 % coin cap never binds here)
@@ -309,11 +310,14 @@ def label(cap: Optional[float]) -> str:
 
 
 def measure(prep: Dict[str, object], start: pd.Timestamp, end: pd.Timestamp, report_from: Optional[pd.Timestamp] = None,
-            caps: Sequence[float] = CAPS) -> Dict[str, dict]:
-    """Every cap and the control, replayed from start (so the throttle's path is continuous) and scored from report_from (default start)."""
+            caps: Sequence[float] = CAPS, fresh: bool = False) -> Dict[str, dict]:
+    """Every cap and the control, replayed from start (so the throttle's path is continuous) and scored from report_from (default start).
+    fresh=True replays from report_from instead: a new account at a fresh peak and the full multiplier, as the pilot would be armed, rather
+    than at whatever leverage the development drawdown left the throttle (audit S03). The weights and vol scale are causal, so starting
+    later reads nothing new."""
     out = {}
     for cap in list(caps) + [None]:
-        sim = simulate(prep, cap, start, end)
+        sim = simulate(prep, cap, report_from if fresh and report_from is not None else start, end)
         out[label(cap)] = metrics(sim[sim.index >= (report_from or start)], cap)
     return out
 
@@ -397,11 +401,7 @@ def table(title: str, rows: Dict[str, dict]) -> str:
 
 
 def _note_opened(name: str = "cap_study") -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def run(load: Callable[[], Dict[str, object]] = load_history, open_holdout: bool = False, now: Optional[pd.Timestamp] = None,
@@ -433,11 +433,15 @@ def run(load: Callable[[], Dict[str, object]] = load_history, open_holdout: bool
     elif open_holdout:
         _note_opened()
         res["provenance_full"] = provenance(data)
-        hold = measure(prepare(data), START, END, report_from=DEV_END + pd.Timedelta(days=1), caps=caps)
+        full, h0 = prepare(data), DEV_END + pd.Timedelta(days=1)
+        hold = measure(full, START, END, report_from=h0, caps=caps, fresh=True)          # the book that would be armed: this decides
+        cont = measure(full, START, END, report_from=h0, caps=caps)                       # continuous from development: shown, decides nothing
         res["holdout"] = hold
+        res["holdout_continuous_from_development"] = cont
         res["holdout_confirms"] = bool(passes(hold[label(pick)]))
-        print(table(f"cap_study HOLDOUT {(DEV_END + pd.Timedelta(days=1)).date()}..{END.date()} (only the chosen cap's row decides)", hold), flush=True)
-        print(f"{label(pick)} {'CONFIRMED' if res['holdout_confirms'] else 'NOT confirmed'} on the holdout", flush=True)
+        print(table(f"cap_study HOLDOUT {h0.date()}..{END.date()}, fresh start at the full multiplier (only the chosen cap's row decides)", hold), flush=True)
+        print(table(f"cap_study holdout {h0.date()}..{END.date()}, continuous from development (the throttle carries its drawdown; decides nothing)", cont), flush=True)
+        print(f"{label(pick)} {'CONFIRMED' if res['holdout_confirms'] else 'NOT confirmed'} on the holdout (fresh start)", flush=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     p = out_dir / f"cap_study_{now.strftime('%Y%m%dT%H%M%SZ')}.json"
     p.write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")

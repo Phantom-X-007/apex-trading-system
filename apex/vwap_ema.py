@@ -36,6 +36,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 from numba import njit
+from .validation.holdout import open_once
 
 NAME = "vwap_ema"
 READINGS = {"vwap_ema": 0, "vwap_ema_fixed": 1, "vwap_ema_trail": 2}
@@ -208,11 +209,7 @@ def run(open_holdout: Optional[str] = None, coins=COINS) -> dict:
     if open_holdout:
         if not out.get(open_holdout, {}).get("passes"):
             raise SystemExit(f"{open_holdout} did not pass development, so 2026 stays locked")
-        OPENED.parent.mkdir(parents=True, exist_ok=True)
-        if OPENED.exists() and open_holdout in OPENED.read_text(encoding="utf-8").split():
-            print("note: opened before, so this repeats the same numbers and is not new evidence")
-        with open(OPENED, "a", encoding="utf-8") as f:
-            f.write(open_holdout + "\n")
+        open_once(open_holdout, OPENED, __file__)
         out["holdout"] = judge(frames, open_holdout, HOLD)
         print(json.dumps(out["holdout"]))
     REPORT.parent.mkdir(parents=True, exist_ok=True)

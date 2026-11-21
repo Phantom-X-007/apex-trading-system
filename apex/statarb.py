@@ -22,6 +22,7 @@ import pandas as pd
 
 from .trials import REGISTRY_TRIALS
 from . import hl_xyz as x
+from .validation.holdout import open_once
 
 MEGACAPS = ("xyz:NVDA", "xyz:AAPL", "xyz:MSFT", "xyz:AMZN", "xyz:GOOGL", "xyz:META", "xyz:TSLA")
 SPREADS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], str], ...] = (
@@ -212,12 +213,15 @@ def evaluate(d: Dict[str, object], open_holdout: bool = True, controls: int = CO
             res["per_spread_dev"][s["name"]] = {"sharpe": round(_sharpe(rs), 2), "total": round(float((1 + rs).prod() - 1), 4), "days_active": int((rs != 0).sum())}
         res["dev_pass"] = bool(res["dev_sharpe"] >= DEV_SHARPE and res["late_sharpe"] > 0 and res["double_cost_sharpe"] > 0 and res["dev_sharpe"] > res["control_mean"])
         if res["dev_pass"] and open_holdout:
+            try:
+                open_once(book, OPENED, __file__)              # recorded before the holdout is scored, so a crash still counts (audit S06)
+            except SystemExit as e:                          # opened before: not read again; the other book goes on
+                res["verdict"] = f"holdout not read: {e}"
+                out[book] = res
+                continue
             hold = _part(r, HOLD_START, HOLD_END)
             res.update(holdout_sharpe=_sharpe(hold), holdout_total=float((1 + hold).prod() - 1), holdout_days=len(hold))
             res["verdict"] = "PASSES" if res["holdout_sharpe"] >= HOLD_SHARPE else "FAILS on the holdout"
-            OPENED.parent.mkdir(parents=True, exist_ok=True)
-            with open(OPENED, "a", encoding="utf-8") as f:
-                f.write(f"{pd.Timestamp.now(tz='UTC').isoformat()} {book} holdout opened: Sharpe {res['holdout_sharpe']:.2f}\n")
         else:
             res["verdict"] = "FAILS development; holdout stays locked" if not res["dev_pass"] else "development passes; holdout not opened"
         out[book] = res

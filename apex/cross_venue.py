@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 
 from .broad import eligible, sleeves as broad_sleeves
+from .validation.holdout import open_once
 
 NAME = "cross_venue"
 VENUES = Path("data/venues")
@@ -545,11 +546,7 @@ def run_exits(open_holdout: Optional[str] = None, pairs: Optional[Dict[str, GapP
         passed, opened = _gap_passed()
         if not (passed and opened):
             raise SystemExit("cluster 270's funding_gap has not passed and opened its own holdout, so the exits' holdout (the same dates) stays locked")
-        EXITS_OPENED.parent.mkdir(parents=True, exist_ok=True)
-        if EXITS_OPENED.exists() and open_holdout in EXITS_OPENED.read_text(encoding="utf-8").split():
-            print(f"note: {open_holdout}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-        with open(EXITS_OPENED, "a", encoding="utf-8") as fh:
-            fh.write(open_holdout + "\n")
+        open_once(open_holdout, EXITS_OPENED, __file__)
         h = exits_judge(pairs, CRYPTO_HOLD)
         out["holdout"] = {"base_sharpe": h["base_sharpe"], open_holdout: h[open_holdout]}
     EXITS_REPORT.parent.mkdir(parents=True, exist_ok=True)

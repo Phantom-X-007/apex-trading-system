@@ -27,6 +27,7 @@ import pandas as pd
 from . import broad as B
 from . import exit_learn as EL
 from . import leg_exits as LE
+from .validation.holdout import open_once
 
 NAME = "peak_skip"
 REPORTS = Path("reports")
@@ -143,13 +144,7 @@ def write_report(rep: dict, root: Path = REPORTS, now: Optional[pd.Timestamp] = 
 
 
 def _note_opened(opened: Path) -> bool:
-    opened.parent.mkdir(parents=True, exist_ok=True)
-    before = opened.exists() and NAME in opened.read_text(encoding="utf-8").split()
-    if before:
-        print(f"note: {NAME}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(opened, "a", encoding="utf-8") as f:
-        f.write(NAME + "\n")
-    return before
+    return open_once(NAME, opened, __file__)
 
 
 def run(open_holdout: bool = False, load: Callable = LE.load, reports: Path = REPORTS, opened: Path = OPENED,

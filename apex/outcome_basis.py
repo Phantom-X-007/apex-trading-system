@@ -51,6 +51,7 @@ import pandas as pd
 
 from . import hl_outcomes as ho
 from . import outcome_taker as ot
+from .validation.holdout import open_once
 
 NAME = "outcome_basis"
 ROOT = ho.ROOT
@@ -378,12 +379,7 @@ def run(open_holdout: bool = False, root: Path = ROOT, split_file: Path = SPLIT_
         due = z + pd.Timedelta(hours=ho.MAX_T_H) + SETTLED_FOR + pd.Timedelta(hours=1)
         if snaps["ts"].max() < due:
             raise SystemExit(f"the holdout's last positions settle by {due}; the record ends {snaps['ts'].max()}, so it stays locked for now")
-        opened = Path(opened)
-        if opened.exists() and NAME in opened.read_text(encoding="utf-8").split():
-            print(f"note: {NAME}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-        opened.parent.mkdir(parents=True, exist_ok=True)
-        with open(opened, "a", encoding="utf-8") as f:
-            f.write(NAME + "\n")
+        open_once(NAME, opened, __file__)
         out["holdout"] = judge(score(snaps, s, z + pd.Timedelta(microseconds=1), prices, vars_), min_positions=1, min_groups=2)
     Path(report).parent.mkdir(parents=True, exist_ok=True)
     Path(report).write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")
