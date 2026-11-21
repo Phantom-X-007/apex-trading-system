@@ -222,6 +222,8 @@ def evaluate(d: Dict[str, object], open_holdout: bool = True, controls: int = CO
             hold = _part(r, HOLD_START, HOLD_END)
             res.update(holdout_sharpe=_sharpe(hold), holdout_total=float((1 + hold).prod() - 1), holdout_days=len(hold))
             res["verdict"] = "PASSES" if res["holdout_sharpe"] >= HOLD_SHARPE else "FAILS on the holdout"
+            with open(OPENED, "a", encoding="utf-8") as f:     # the one reading is kept here, since a later run refuses and rewrites the report
+                f.write(f"{pd.Timestamp.now(tz='UTC').isoformat()} {book} holdout read: Sharpe {res['holdout_sharpe']:.2f}\n")
         else:
             res["verdict"] = "FAILS development; holdout stays locked" if not res["dev_pass"] else "development passes; holdout not opened"
         out[book] = res

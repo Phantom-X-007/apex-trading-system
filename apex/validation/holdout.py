@@ -5,7 +5,8 @@ open_once(name, path, source) is called before the holdout is read:
   `holdout_openings.jsonl` beside it: the UTC time, the git commit and a hash of the calling module's source;
 - a second opening raises SystemExit and records nothing, so nothing is read and no new number can appear under the old registration;
 - the one exception is a deliberate re-read the owner approves: `<name>_REOPEN_APPROVED` beside `path` holding this source's hash (for a bug
-  in the scorer, never for a new rule). It is recorded with both hashes, so a re-run on changed code stays visible.
+  in the scorer, never for a new rule). It stays valid for that exact code until the owner removes it; any code change needs a new hash.
+  Each re-read is recorded with both hashes, so a re-run on changed code stays visible.
 Research only: no order, no live file.
 """
 from __future__ import annotations
@@ -63,7 +64,7 @@ def open_once(name: str, path: Path, source: str, what: str = "holdout", now: Op
     reopen = opened_before(name, path)
     if reopen and not (approval.exists() and h in approval.read_text(encoding="utf-8").split()):
         raise SystemExit(f"REFUSED: {name}'s {what} was opened before ({path}); a second opening under the same registration is not new "
-                         f"evidence and is not read. For a bug in the scorer only, the owner can approve one re-read by writing this code hash "
+                         f"evidence and is not read. For a bug in the scorer only, the owner can approve re-reads of this exact code by writing its hash "
                          f"into {approval}: {h}")
     t = (now if now is not None else pd.Timestamp.now(tz="UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec = {"name": name, "what": what, "opened": t, "commit": _commit(source), "module": Path(source).name, "code_hash": h, "file": str(path)}

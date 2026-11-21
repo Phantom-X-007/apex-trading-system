@@ -109,3 +109,6 @@ def test_statarb_records_the_opening_before_it_scores_the_holdout(monkeypatch, t
     monkeypatch.setattr(sa, "_part", real_part)
     out = sa.evaluate({}, controls=2)
     assert "opened before" in out[sa.BOOKS[0]]["verdict"] and "holdout_sharpe" not in out[sa.BOOKS[0]]
+    assert "holdout_sharpe" in out[sa.BOOKS[1]]                             # the other book opened now, and its one reading is kept
+    lines = sa.OPENED.read_text().splitlines()
+    assert any(sa.BOOKS[1] in ln.split() and "Sharpe" in ln for ln in lines)
