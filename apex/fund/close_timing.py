@@ -53,6 +53,19 @@ def rebuild_due(ran: pd.Timestamp, now: pd.Timestamp) -> bool:
     return _naive(ran) < anchor(now)
 
 
+def traded_as_of(last: dict, as_of) -> Optional[str]:
+    """The as_of a runner last traded in full (last_run.json "as_of_traded"). Before the switch first wrote it: the file's as_of if the
+    last full trade came after that day's close, so turning the switch on does not trade the day's targets a second time."""
+    if "as_of_traded" in last:
+        return last["as_of_traded"]
+    try:
+        if as_of is not None and last.get("last_traded") and pd.Timestamp(last["last_traded"]) >= pd.Timestamp(as_of) + pd.Timedelta(days=1):
+            return str(as_of)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 @contextmanager
 def building(state: Path, now: pd.Timestamp):
     """hl_shadow.run's mark that a build is running, with the switch on only: the loops wait for it rather than trade the old file."""
@@ -84,19 +97,19 @@ def _rebuilding(state: Path, now: pd.Timestamp) -> bool:
 def targets_pending(now: pd.Timestamp, state: Optional[Path] = None) -> bool:
     """With the switch on: the day's rebuild has not finished, and a tick is building it now (its mark is fresh) or this is the close's hour
     (the tick may not have reached the step yet). Never at or after HH:WAIT_UNTIL_MIN. Off: always False."""
-    if not on():
-        return False
-    from . import hl_shadow
-    now = _naive(now)
-    state = Path(state or hl_shadow.STATE)
-    if now.minute >= WAIT_UNTIL_MIN:
-        return False
-    a = anchor(now)
-    if not (_rebuilding(state, now) or a <= now < a + pd.Timedelta(hours=1)):
-        return False
     try:
+        if not on():
+            return False
+        from . import hl_shadow
+        now = _naive(now)
+        state = Path(state or hl_shadow.STATE)
+        if now.minute >= WAIT_UNTIL_MIN:
+            return False
+        a = anchor(now)
+        if not (_rebuilding(state, now) or a <= now < a + pd.Timedelta(hours=1)):
+            return False
         return bool(hl_shadow.due(state, now))
-    except (OSError, ValueError, KeyError, TypeError):  # an unreadable summary: no reason to hold a pass
+    except Exception:                                  # called outside the loops' own guards: no reason here may hold or end a pass
         return False
 
 

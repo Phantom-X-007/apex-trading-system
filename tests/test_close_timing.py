@@ -282,3 +282,12 @@ def test_the_testnet_loop_waits_before_its_pass_and_a_single_pass_never_does(mon
     order.clear()
     monkeypatch.setattr(tn, "one_pass", lambda **kw: order.append("pass") or {"status": "watched"})
     assert tn.main([]) == 0 and order == ["pass"]                     # the owner's one-off run: never held
+
+
+def test_switching_on_does_not_trade_again_the_targets_already_traded_after_their_close(tmp_path):
+    r = Replay(tmp_path)                                              # traded as_of 2026-11-23 at 02:22 with the switch off
+    switch(True)
+    assert r.go("tick", START + pd.Timedelta(hours=1, minutes=22))["status"] == "watched"
+    assert json.loads((tmp_path / "tick" / "last_run.json").read_text(encoding="utf-8")).get("as_of_traded", "2026-11-23") == "2026-11-23"
+    (r.shadow / "hl_core_targets.json").write_text(json.dumps(targets("2026-11-24")), encoding="utf-8")
+    assert r.go("tick", START + pd.Timedelta(hours=2, minutes=22))["trigger"] == "new targets"
