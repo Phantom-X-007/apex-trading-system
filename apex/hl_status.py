@@ -962,7 +962,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
     for part in (lambda: step_lines(Path(shadow).parent / "health.json"), lambda: pending_flag_lines(TESTNET_FLAGS, now),
                  lambda: evidence_lines(EVIDENCE, now), heartbeat_lines, delivery_lines,
                  lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now), lambda: _adl_lines(),
-                 lambda: backup_lines(BACKUP_STATUS, now)):
+                 lambda: backup_lines(BACKUP_STATUS, now),
+                 lambda: __import__("apex.app.kill_status", fromlist=["status_lines"]).status_lines(Path("."), now)):
         try:
             l, b = part()
         except Exception as e:                                # a reporting line must never take the rest of the page with it
