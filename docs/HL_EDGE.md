@@ -4145,3 +4145,151 @@ is named (over_leg_loss). On the stack_core weights of 2026-11-20 scaled to the 
 about 1.5x gross. The owner asked whether a larger cap would do as well with acceptable loss: section 119 (`cap_study`) measures 25, 10, 7.5, 5,
 4 and 3 % on history; any change from 5 % is the owner's, on its result. Mainnet is not armed. No trial count change.
 
+## 123. `rebalance_clock`: cluster 241's hour-of-day drift used only to time orders the stack sends anyway (cluster 294; registered 2026-11-20 before any run)
+
+Draft: docs/pending/autopsy_new.md idea 6. Code: `apex/rebalance_clock.py`, tests `tests/test_rebalance_clock.py`. Nothing has been run: the cloud has no data.
+
+**What it tests.** Whether `hour_season`'s learned hourly drift (cluster 241: a late-US drift of 4 to 8 bp on BTC and ETH, under one round trip, so it failed as a trade) saves money when it only chooses the hour at which an order that would be sent anyway goes out. A timer adds no round trip: the order pays its side whether it goes now or later.
+
+**The rule.**
+- Learned once on build (`data/lab/build`, 2024-01 to 2025-12) by `hour_season.learn`: the mean next-open-to-next-open return of each UTC hour. BTC and ETH use their own books; every other coin uses the basket's, since cluster 241 learned and traded only those three books. Learning reads returns only, so the 2026-11-20 funding fix does not move the hours; it moves the funding charged while an order waits (below). Never refitted.
+- The decision is the stack's daily close, 00:00 UTC. The window is the six hourly opens from the decision hour, offsets 0 (send now) to 5 hours. The learned drift ahead of offset k is the sum of the learned means of hours 0 to k-1. A net buy goes at the offset with the lowest drift ahead, a net sell at the highest; ties go to the earliest hour, so with no drift the order goes now.
+- **The orders (tightened from the draft).** The draft says "stack_max's daily turnover by coin" on 2020-23, but stack_max has no record before 2023 and most of its sleeves trade coins that are not in `data/lab/test`. Its bayes_band sleeve (cluster 234, `estate_shadow.bayes_band_extras`) is the one stack_max sleeve whose rule runs on exactly these 1-hour files. So the orders are each coin's daily change of bayes_band's weight (`bayes_band_audit.weights`, base design, mean of the 30/60/120 lengths) read at the 4-hour close at 00:00 UTC. The size of each order is its dollars as a share of the coin's slot.
+- **Measured** on 1-hour Binance bars as implementation shortfall against sending at the decision hour, per order: side x (open at offset k / open at the decision - 1), less the funding the order's position would have paid while it waited (side x the sum of `hour_season.bar_funding` over the bars waited, which settles 4-hour and 1-hour coins at their own hours), plus 4.5 bp a side (`hour_season.SIDE_BP`), charged to the rule and to the send-now baseline alike. Saving = baseline shortfall less the rule's, in bp per dollar traded (dollar-weighted). An order whose six opens are not all present is dropped from the rule and the control alike, and the count is reported.
+
+**The control.** The same orders, sizes, costs and funding, each sent at a random offset drawn uniformly from the same six hours, 200 draws (seed 6241).
+
+**The bar on development**, test (`data/lab/test`, 14 coins, 2020-01 to 2023-12), all of:
+- a saving of at least 1 bp per dollar traded;
+- t of 3 or more, on the daily dollar-weighted saving over the days with orders;
+- above the random-hour control's 95th percentile. *Added here: the draft names the control but not its role in the bar; it is a further condition, so nothing is loosened.*
+
+**The holdout, locked.** 2026 (`data/lab/y2026`, 20 coins, scored from 2026-01-01 with build's last three months as warm-up, as `strat_lab.load_scored`). Opened once, and only after development passed (`python -m apex.rebalance_clock run --open-holdout`; the code refuses otherwise and records each opening in `reports/rebalance_clock_holdouts_opened.txt`). Bar there: saving above zero per dollar traded. **Not a clean holdout:** cluster 241 read each hour's 2026 mean when it was judged. The rule here was not chosen on 2026, but a pass there is weaker than a clean one.
+
+**What a pass earns.** A paper runner beside the live one that delays its orders by this clock, registered as its own entry. No live order waits on this result.
+
+**Known weaknesses, stated before the run.** The orders are one sleeve's, not the whole stack's, so the saving per dollar may differ on carry and the fade. Fills are at the hourly open with no impact from waiting. The drift was learned on 2024-25 and is the same every day of the week. Implementation shortfall here is measured over the window only: the different number of units bought at the later price is not carried forward.
+
+**One cluster.** One trial. The main agent merges this, assigns the cluster number and raises the trial count by one.
+
+Writes `reports/rebalance_clock_<time>.json`. Data on the PC: `data/lab/build`, `data/lab/test`, `data/lab/y2026` (1-hour Binance bars), `data/funding_early` and `data/funding` (Binance funding, as `bayes_v2.funding` reads them).
+
+Trial count goes to 293.
+
+## 124. `statarb_band`: cluster 87's slow statarb with cluster 190's no-trade band (cluster 295; registered 2026-11-20 before any run)
+
+Draft: docs/pending/autopsy_new.md idea 7. Code: `apex/statarb_band.py`, tests `tests/test_statarb_band.py`. Nothing has been run: the cloud has no data. **Chosen after seeing 87's near miss** (development Sharpe exactly 0.75 against a bar of "above 0.75"), and written as such.
+
+**What it tests.** Whether two cost cuts that each worked, combined on the one signal with a real return before cost, carry it past its bar. `pca_statarb` (76) made 1.21 before cost and 0.30 after, on 20,939 trades. `statarb_slow` (87) traded it a quarter of the way each day and reached 0.75 (1.23 before cost). The no-trade band (`net_band`, 190) passed on the netted book by skipping small trades.
+
+**The rule.** Nothing new in the signal, and every piece is the module that ran it:
+- Score: cluster 76's s-score (`hl_quant.s_scores`, 60 days, five components removed, 10-day time constant), read through `hl_pool`'s cache so it is the score 87 traded. Sides: `hl_quant.statarb_sides` (short above +1.25, long below -1.25, out inside 0.5 or when the score is lost). Target: `hl_quant.statarb_weights` (equal risk a side, flat with under 3 a side). Glide: `hl_pool.statarb_slow`, a quarter of the way each close, a coin with no price tomorrow closed in full. That is 87 exactly.
+- Band: `hl_turnover.band_path` at `BAND_NARROW`, 0.25 % of capital: a coin moves only when its target is more than 0.25 % of capital from what it holds, and then all the way to the target; a target of zero always trades.
+- **The joint (tightened from the draft).** 87 is sized by scaling its daily return to 10 % volatility (`portfolio.vol_target`), so its positions in capital are the glide weights times that day's scale. The band is in capital, so it applies there: each close's capital target is the glide weight times the scale `vol_target` sets for the next day, read from `vol_target`'s own output for 87's standard-cost record (it uses the record through that close, so it is known then). The banded book is not scaled again; it is charged for everything it trades, re-sizing included, which 87's return scaling never charged. A stress (late, double cost) changes the costs or the timing, never the size rule.
+- Costs and funding: `hl_multi._net`, 5 bp taker plus 2, 5 or 10 bp of slippage by liquidity rank, funding as paid, on Binance's long record (`broad.load_universe`, the 50 most liquid).
+
+**The control.** As 87's: random side at each entry (`statarb_sides` with a generator), 20 runs from one generator seeded 85, through the same glide, the same scale rule (each control sized from its own record) and the same band.
+
+**The bar on development, 2022-03-01 to 2024-12-31**, all of:
+- 87's neutral bar (`hl_more.passes_neutral`): Sharpe above 0.75, one day late positive, double cost positive, control mean at or below zero;
+- above 87's recorded 0.75 (the draft's "must beat 87's 0.75");
+- *added here, a further condition:* above 87 recomputed on these dates two ways, as scored (`hl_pool._sized_w`) and on this module's accounting (glide and scale, no band), so any gain is the band's and not the change of accounting.
+
+**The holdout, locked.** 2025-01-01 to 2026-09-30, never opened for 76 or 87. Opened once, only after development passed (`python -m apex.statarb_band run --open-holdout`; the code refuses otherwise and records each opening in `reports/statarb_band_holdouts_opened.txt`). Bar there: 87's holdout bar (`hl_more.survives`: Sharpe above 0.5, late and double cost positive) and, *added here*, above the glide without the band on the same dates. A survivor earns a forward paper book, nothing more.
+
+**Known weaknesses, stated before the run.** 76, 87 and 190 together have been read on these development dates, and this combination was chosen after 87 missed by nothing, so a development pass is weak; the holdout is the test. 190's own gain was mostly unexplained price return, not the cost saving it was meant to give (HL_EDGE section 28); the same may happen here. Reported beside the verdict: before-cost Sharpe, turnover a year against the glide's, the random-side mean, sd and best.
+
+**One cluster.** One trial. The main agent merges this, assigns the cluster number and raises the trial count by one.
+
+Writes `reports/statarb_band_<time>.json`. Data on the PC: `data/universe/*.parquet` (Binance perps, close, quote volume and funding, as `broad.load_universe` reads them) and the cache `data/hl/quant/s_scores.parquet` (made by `hl_pool`; made here if absent).
+
+Trial count goes to 294.
+
+## 125. `lockup_short`: the unlock effect moved to equities on `xyz` (cluster 296; registered 2026-11-20 before any run)
+
+Draft: docs/pending/autopsy_new.md idea 8. Code: `apex/lockup_short.py`, tests `tests/test_lockup_short.py`, event table `docs/lockup_short_events.csv`. Nothing has been run: the cloud has no data.
+
+**What it tests.** Whether a stock falls, against the index, around the day its IPO lockup expires and pre-IPO holders may first sell. Supply growth is what predicted in crypto (`unlock_short` 149, `unlock_30` 152, the curve 167 to 175). The lockup is the same event for a stock, with a date fixed months ahead.
+
+**The rule.**
+- Events: `docs/lockup_short_events.csv`, one row per `xyz` single stock's lockup expiry, from its prospectus: the stated expiry date, or the IPO date plus the stated lockup (180 days when blank). Each row records the UTC date it was added. **The table ships empty**: the cloud could not check which recent IPOs trade on `xyz` or read their prospectuses, so the main agent fills it before the first run.
+- Sessions: US cash sessions among the `xyz` daily bars (weekdays less `hl_xyz.US_HOLIDAY_MONDAYS`). The expiry session is the first session on or after the expiry date (`hl_events.session_of`).
+- Position: short the stock from the close of the session before "5 sessions before the expiry" to the close of "5 sessions after it", so the 11 sessions from expiry - 5 to expiry + 5 are held. Size: 1 % daily risk on the stock leg (`broad.RISK_UNIT` over the stock's 30-day daily standard deviation through the entry close). Hedge: long `xyz:SP500` at the stock's 60-day beta known at entry (`hl_events.stock_beta`: rolling 60 days, the day before, clipped 0 to 3), held for the event.
+- Costs: 10 bp a side on both legs, in and out. Funding: each leg's hourly `xyz` funding over the held hours (`hl_xyz._held_funding`; a short with positive funding receives).
+- Each event's net return is one observation. No capital cap is needed, as the bar is on event returns.
+
+**Rows fixed before prices (tightened from the draft).** "Event dates fixed in a file before any price is read" is enforced, not trusted: a forward event counts only if its row was added before its window's first session; the development rows are frozen at the first development reading that has any (their identities are hashed into `reports/lockup_short_dev_frozen.txt`) and a later run refuses them if they changed.
+
+**The control.** For every event, the same window dates on a random `xyz` single stock (not an index, commodity, currency or fund named in the repo, not an event stock) with no event of its own within 20 sessions of the window, through the same sizing, beta hedge, funding and costs. A draw is the mean over the events; 200 draws (seed 8180).
+
+**Development (added: the draft had none, and a forward reading must follow a development pass).** The events whose window closed on or before 2026-11-20. Bar: at least 3 events, mean net event return above zero, and above the control's mean.
+
+**The holdout, locked: the forward events**, those whose window opens after 2026-11-20. Read once (`python -m apex.lockup_short run --open-holdout`), and only after development passed and 10 forward events have closed; before that the code prints the count and reads no return (`python -m apex.lockup_short count` reads dates only). Bar there, the draft's unchanged: at least 10 events, mean net event return above zero with t of 2 or more, above the control's mean plus 2 sd.
+
+**Known weaknesses, stated before the run.** Few recent IPOs trade on `xyz`, so the forward count may take a year or more to reach 10, and the development step may never have its 3 events, in which case the forward reading never opens; that is the price of not reading a forward result without a development one. Lockups are often released early or in stages (earnings-linked releases), and the table holds one date a row. The daily bar's close is the UTC day's end, not the cash close. The single-stock list for the control excludes names by a fixed list, so an unlisted fund could be drawn.
+
+**One cluster.** One trial. The main agent merges this, assigns the cluster number and raises the trial count by one.
+
+Writes `reports/lockup_short_<time>.json`. Data on the PC: `data/hl/xyz` (daily bars and hourly funding of every `xyz` market, `universe.json`, as `hl_xyz.load` reads them; refreshed by the existing `hl_xyz` download), and the table `docs/lockup_short_events.csv`.
+
+Trial count goes to 295.
+
+## 126. `vol_band_matched`: cluster 249's volatility scaler at matched average risk, judged forward (cluster 297; registered 2026-11-20 before any run)
+
+Draft: docs/pending/autopsy_new.md idea 9. Code: `apex/vol_band_matched.py`, tests `tests/test_vol_band_matched.py`. Nothing has been run: the cloud has no data. **This draft exists because of a 0.7-point miss**, and all of 249's dates were read.
+
+**What it tests.** Whether scaling bayes_band by its own recent variance improves it when the scaled book carries the same average risk as the book it is compared with. 249 raised Sharpe in all three periods and halved the longest drawdown, and failed only on max drawdown (-20.3 % against -19.6 % on test), because its scaler's mean is above 1 (HL_EDGE autopsy, checked-and-not-changed note 4).
+
+**The rule.** 249's scale, unchanged (`vol_band.scale_series`: s_t = clip(median over 365 days of the 20-day variance / the 20-day variance, 0.5, 1.5), from returns through t-1), divided by the mean of s over the 365 days ending t-1 (at least 60 values, as 249's median needs; the divisor is 1 before that). Applied as 249 applied its scale (`vol_band.apply_scale`): R_t = s_t r_t - |s_t - s_{t-1}| g_t x 4.5 bp, where r is the book's daily net return and g its mean gross exposure, so re-sizing is charged.
+
+**The book.** For development, 249's own books (`vol_band.base_books`: bayes_band on `data/lab` test, fresh and y2026, Binance bars and funding, y2026's scaler history starting with build). For the verdict, bayes_band's paper book exactly as `estate_shadow.score_bayes_band` scores it: the 20 lab coins on Hyperliquid's own 1-hour candles (`data/live_estate`) and funding (`estate_shadow._hl_funding`), lengths 30/60/120, fixed slots (a missing coin is cash), 4.5 bp a side. It is rebuilt with `bayes_band_audit.components` because the stored paper record (`state/fund/estate/bayes_band_daily.parquet`) keeps the net only and the rule needs gross exposure; the rebuilt net is compared day by day with the stored record and the largest difference is reported. Days come in only once final by the paper record's own rule (`estate_shadow.final_from`).
+
+**The control.** 249's, unchanged: the same scale series rolled round by a random 30 to n-30 days (same values, wrong dates), 100 draws, through the same `apply_scale` and re-sizing cost. As in 249 it is reported and is not in the pass. The bar's comparison is the unscaled book on the same days.
+
+**Development (a precondition; added because a forward reading must follow a development step).** 249's six checks, unchanged, on 249's own dates with the matched scaler: Sharpe of R above r's on test, fresh and y2026; on test, max drawdown of R smaller in depth than r's, longest drawdown shorter, and the paired 30-day block bootstrap's p (share of 1,000 draws with Sharpe(R) - Sharpe(r) <= 0, seed 249) under 0.1. Those dates were all read, so **a pass there decides nothing; a fail there ends the study** and the forward reading never opens.
+
+**The holdout, locked: the forward record**, from 2026-11-21 (the first whole day after registration). The scaler's history is the paper book's whole record before then (from its first Hyperliquid bar, about 2026-04-22), which is never scored. Read once, at 26 weeks of final days (`python -m apex.vol_band_matched run --open-holdout`), and only after development passed; before 26 weeks the code reports the weeks from bar and funding dates and reads no return. **The bar there:** 249's checks that apply to one period, each on the forward record: Sharpe of R above r's; max drawdown of R smaller in depth; longest drawdown shorter; bootstrap p under 0.1. *Why four and not six:* the forward record is one period, so 249's three per-period Sharpe checks are one check on it; the development step has already required all six.
+
+**Known weaknesses, stated before the run.** 26 weeks of a trend book is few drawdowns, so the drawdown checks may be decided by one episode and the bootstrap has little power. The scaler's year of history is shorter than 365 days for the first months forward (the Hyperliquid record starts in April 2026), so early forward days use the mean of fewer days. The forward book is the Hyperliquid one, not the Binance one 249 measured.
+
+**One cluster.** One trial. The main agent merges this, assigns the cluster number and raises the trial count by one.
+
+Writes `reports/vol_band_matched_<time>.json`. Data on the PC: for development `data/lab/build`, `data/lab/test`, `data/lab/fresh2020`, `data/lab/y2026`, `data/funding_early`, `data/funding`; for the forward reading `data/live_estate/<coin>_1h.parquet` and `_funding.parquet`, `data/live_hl/<coin>_funding.parquet` (all kept fresh by `estate_shadow`'s hourly run), and the stored paper record `state/fund/estate/bayes_band_daily.parquet` for the check.
+
+Trial count goes to 296.
+
+## 127. `crowd_gate`: the shared positioning of large wallets as a gate on bayes_band's BTC and ETH legs (cluster 298; registered 2026-11-20 before any run)
+
+Draft: docs/pending/autopsy_new.md idea 10. Code: `apex/crowd_gate.py`, tests `tests/test_crowd_gate.py`. Nothing has been run: the cloud has no data and no fills.
+
+**What it tests.** Whether trend legs do better held only while large wallets as a group lean the same way. Cluster 39 found that the best, the worst and random large wallets were all right over seven months (2026-04-15 to 2026-11-04): the signal was their shared positioning, not skill. This uses that shared position as a gate on a trend book, not as a book to follow. Different from `copy_book` (284, mirrors vetted wallets) and `whale_exit` (281, exits when the best wallets leave a coin).
+
+**The rule.**
+- Wallets: cluster 39's eligible wallets (`hl_wallets.wallet_scores` on `data/hl/wallets.jsonl`: $25k of account value at T0 = 2026-04-15, 180 days of history and 20 PnL points before it; 373 in 39's run), frozen at the first download with each one's account value at T0.
+- Fills: `hl_data.fills` from T0 into `data/hl/crowd_fills` (this study's own folder, so 39's registered later look on its own folder is not disturbed). A wallet whose fills since T0 overflow the venue's 10,000 is dropped, as 39 dropped them. Later downloads fetch only new fills and append; a wallet whose new fills overflow is marked stale from its last kept fill and counts zero after it. Coverage (listed, kept, dropped, stale) is reported every run.
+- The crowd: per coin and hour, the mean over kept wallets of position value over account value at T0, each clipped at +/-3 (39's measure; positions rebuilt by `hl_wallets.positions`).
+- The legs: bayes_band's BTC and ETH legs exactly as the paper record trades them (`estate_shadow.bayes_band_book` on Hyperliquid's 1-hour candles in `data/live_estate`, band_vt on complete 4-hour bars, lengths 30/60/120), 4.5 bp a side and Hyperliquid funding (`bayes_band_audit.components` and `net`), each of the six (coin, length) slots a sixth.
+- The gate, **an hour late (tightened from the draft's "an hour late")**: a 4-hour bar stamped s decides at its close s + 4 h. It may use the crowd's position at the end of the hour stamped s + 2 h (that hour ends at s + 3 h, an hour before the close). The leg holds its weight only if that net position has the same sign; otherwise it is flat for the next bar. A crowd of exactly zero, or no reading, shares no side.
+
+**The control.** The same share of the legs' held time shut, at random: for each slot, the gate's shut bars counted among the bars the leg holds, and the same number in spells of the same lengths placed at random among those held bars (`hl_more.random_spells` on the held bars only), so the control removes as much time in the market as the gate; 100 draws (seed 39284). *Tightened from the draft's "the same share of days gated at random spells": counted in held 4-hour bars, the unit the gate acts on.*
+
+**The bar** (the draft's, unchanged), all of: daily Sharpe of the gated legs above the ungated legs' on the same days; maximum drawdown no larger; Sharpe above the control's 95th percentile.
+
+**Development (added: a forward reading must follow a development step).** 2026-05-15 to 2026-11-20: the fills start at T0 (2026-04-15) and the Hyperliquid candles about 2026-04-22, so the legs get three weeks of bars first. The bar above, read once a download covers 2026-11-20 (the run refuses until the fills and bars are final through that day). These dates were read by cluster 39 for the wallets and by the paper record for the legs, so a development pass is weak and decides nothing by itself.
+
+**The holdout, locked: the forward record**, from 2026-11-21, read once at 12 weeks of final days (`python -m apex.crowd_gate run --open-holdout`), only after development passed; before 12 weeks the code reports the weeks from bar, funding and fill dates and reads no return. A day is final once bars and funding are (`estate_shadow.final_from`, the paper record's rule) and the fills have been downloaded past it. The bar there is the same.
+
+**Known weaknesses, stated before the run.** The crowd is cluster 39's 2026 list, so wallets that stopped trading still count with their last position and new large wallets never join. Fills overflow over time, so the crowd thins; coverage is reported. Two coins and twelve weeks give a small sample: one market move can decide it. The list is who the leaderboard showed in 2026, with the survivor bias 39 named.
+
+**One cluster.** One trial. The main agent merges this, assigns the cluster number and raises the trial count by one.
+
+Writes `data/hl/crowd_fills/` (fills, the frozen list, meta.json) and `reports/crowd_gate_<time>.json`. Data on the PC: `data/hl/wallets.jsonl` (cluster 39's wallet list), network access to the venue's info endpoint for `download`, `data/live_estate/BTC_1h.parquet` and `ETH_1h.parquet` (and their `_funding.parquet`), `data/live_hl/BTC_funding.parquet` and `ETH_funding.parquet`.
+
+Trial count goes to 297.
+
+### Result for section 111 (`cap_switch`, cluster 282), development, 2026-11-20 13:55 UTC (reports/research/cap_switch_20261120T135544Z.log)
+
+FAILS. 76 interval cuts in development (65 from 8 h to 4 h, 9 from 4 h to 1 h, 2 from 8 h to 1 h). Shorting the crowded side for 3 days:
+mean +3.1 %, t 1.13 against the bar of 2; the control +0.26 %. The 4 h to 1 h cuts (9 events) averaged +10 % but are too few to stand alone,
+and splitting them out after the fact would be a new trial. Holdout not opened. No paper book.
+

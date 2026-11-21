@@ -1,0 +1,7 @@
+# lockup_short (docs/pending/lockup_short.md): one row per xyz single stock's IPO lockup expiry, from its prospectus, written BEFORE any of its
+# prices is read by apex/lockup_short.py. market = the xyz name (xyz:TICKER); ipo_date and expiry as YYYY-MM-DD; expiry is the stated date
+# (leave it blank to use ipo_date + lockup_days, 180 when blank); source = the prospectus or filing it comes from; added = the UTC date this
+# row was written. A forward row counts only if added is before its window's first session (5 sessions before the expiry). Rows whose
+# window closed before 2026-11-20 are development and are frozen at the first development reading. Shipped empty 2026-11-20: the cloud
+# could not verify which IPO stocks trade on xyz or read their prospectuses.
+market,ipo_date,expiry,lockup_days,source,added

@@ -51,6 +51,13 @@ RESEARCH = {
     "hour_season_autopsy": (["-m", "apex.hour_season", "--dev-only"], None),     # cluster 241 after the 4h/1h funding fix (autopsy 2026-11-20): development only
     "factor_loop": (["-m", "apex.factor_loop"], ["--open-holdout"]),                 # HL_EDGE 120: a model writes factor formulas, cluster 266's harness scores them
     "data_contracts": (["-m", "apex.data_contracts"], None),                         # every recorder's holes, clock domain and duplicates; writes reports/data_contracts_<date>.md
+    "rebalance_clock": (["-m", "apex.rebalance_clock", "run"], ["--open-holdout"]),      # autopsy_new idea 6: cluster 241's hours as an order timer; holdout 2026
+    "statarb_band": (["-m", "apex.statarb_band", "run"], ["--open-holdout"]),            # idea 7: cluster 87's glide with cluster 190's band; holdout 2025-01 to 2026-09
+    "lockup_short": (["-m", "apex.lockup_short", "run"], ["--open-holdout"]),            # idea 8: xyz IPO lockup expiries; forward reading at 10 closed events
+    "lockup_short_count": (["-m", "apex.lockup_short", "count"], None),                  # idea 8: events by period from dates only, reads no price
+    "vol_band_matched": (["-m", "apex.vol_band_matched", "run"], ["--open-holdout"]),    # idea 9: 249's scaler at matched risk; forward reading at 26 weeks (from 2027-05-22)
+    "crowd_gate_download": (["-m", "apex.crowd_gate", "download"], None),                # idea 10 data: cluster 39's wallets' fills (network, appends)
+    "crowd_gate": (["-m", "apex.crowd_gate", "run"], ["--open-holdout"]),                # idea 10: large wallets' net position gates bayes_band's BTC/ETH legs; forward at 12 weeks (from 2027-02-13)
     "idea_mill_breed": (["-m", "apex.idea_mill", "--from", "state/ideas/20261120T064239Z.json", "--breed", "20", "--notes", "state/ideas/notes_20261120b.md"], None),
     "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
 }
