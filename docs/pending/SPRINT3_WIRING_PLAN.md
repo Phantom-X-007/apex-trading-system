@@ -20,11 +20,17 @@ The items below touch files currently being modified by Nino's `t3/*` branches (
   - **B5 (`leverage_scaled_funding_stop`):** wire `apex.risk_guardrails.leverage_scaled_funding_stop(carry_mult)` into funding stop check (behind switch).
   - **B6 (`enforce_carry_net_caps`) & B8 (`stepped_reentry_weights`):** wire directly into carry target assembly and post-flatten cold-start re-entry (behind switch).
 
-## 2. Control Center Wiring (after PR #2 merges)
+## 2. Control Center & Phone PWA Wiring (after PR #2 merges)
 - **`apex/app/server.py`:**
+  - **Phone auth & PWA fixes:**
+    - Accept `?t=<token>` on `/v2` and `/v2/` as well as `/` (currently `url.path == "/"` only, causing `https://<host>/v2/?t=<token>` to return `401 LOCKED`).
+    - Set `SameSite=Lax` (instead of `SameSite=Strict`) on the `apex_cc` cookie so iOS Safari/Chrome keeps the session when opening a saved link from Telegram/Notes/QR while still blocking cross-site POSTs (all `/api/*` and POSTs also require `X-APEX-Token`).
+    - Honor `/manifest.webmanifest?start=v2` to emit `"start_url": "/v2/?t=<tok>"` so Add-to-Home-Screen from v2 installs v2 directly with token recovery (matching `v2/index.html` already updated in PR #4).
+    - Include `static/v2/*` and `static/sw.js` in `app_build()` so v2/SW updates flag `code_changed_since_start`.
   - Expose `GET /api/kill_status` returning `apex.app.kill_status.snapshot(D.ROOT)` (Audit **A9**).
   - Restrict `/static/` to an explicit asset suffix allow-list (`.js`, `.css`, `.html`, `.svg`, `.png`, `.ico`, `.woff2`, `.json` manifest only) so `DATA_MAP.md` / `PARITY.md` are never served unauthenticated (Audit **A11**).
 - **`apex/app/static/v2/app.js`:**
+  - Register `/sw.js` (`scope: "/"`) over HTTPS and listen for `apex-page-updated` reload messages (matching classic `app.js`, paired with `apex-shell-v7` `/v2/` caching already in PR #4).
   - Render `/api/kill_status` banner next to Stop Everything (showing executing loop heartbeat, HALT/FLATTEN acknowledgement status, red alarm past 10 min, and the 3-step API-wallet revocation runbook card).
   - Support typed-phrase confirmation when `APEX_A8_CONFIRM_LIFT=1` (`LIFT HALT MAINNET` / `LIFT FLATTEN MAINNET`).
 - **`apex/app/data.py`:**
