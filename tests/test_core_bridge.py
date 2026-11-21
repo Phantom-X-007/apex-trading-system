@@ -331,7 +331,7 @@ OK_ANSWERS = {"-vV": (0, "rustc 1.97.0 (x 2026-07-07)\nhost: x86_64-pc-windows-m
 
 def _build(answers, tmp_path, which=lambda n: r"C:\Users\o\.cargo\bin\cargo.exe", vswhere=True):
     run = FakeRun(answers)
-    rep = RB.build(run=run, which=which, platform="win32", env={"PATH": ""}, python="py", crate=tmp_path,
+    rep = RB.build(run=run, which=which, platform="win32", env={"PATH": ""}, python="py", crate=tmp_path, home=tmp_path,   # home: not the real ~/.cargo
                    exists=lambda p: vswhere and p.endswith("vswhere.exe"))
     return rep, run
 
