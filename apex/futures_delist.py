@@ -715,12 +715,41 @@ def prepare(data: dict) -> dict:
     if len(has) and no_bars > NO_BARS_MAX:
         refuse.append(f"{no_bars:.0%} of eligible events have no Binance 1-hour archive bar at entry or exit: the archive does not keep these "
                       "delisted symbols here (or `fetch` was not run)")
+    elig, dropped = drop_unfunded(elig, eng, data.get("funding_months"))
+    left["no_funding_anywhere"] = len(dropped)
     hl = data.get("hl_coins")
     hl_share = None
     if hl is not None and len(elig):
         hl_share = round(float(np.mean([(("k" + e.coin) if e.sym.startswith("1000") else e.coin) in hl for e in elig.itertuples()])), 4)
     return {"events": ev, "eligible": elig, "left_out": left, "parse": info, "premise": premise, "refuse": refuse, "engine": eng,
-            "hyperliquid_listed_share": hl_share, "funding_months": data.get("funding_months")}
+            "hyperliquid_listed_share": hl_share, "funding_months": data.get("funding_months"), "dropped_no_funding": dropped}
+
+
+def drop_unfunded(elig: pd.DataFrame, eng: "Engine", months_fn: Optional[Callable[[str], Dict[str, int]]]) -> Tuple[pd.DataFrame, List[dict]]:
+    """Amendment 2026-11-21 (the main agent's decision, before any return was read): an event one of whose legs has no funding record from
+    any source for its whole hold, with the fundingRate archive fetched for every month of the hold and having no file for any of them, is
+    dropped from the event book and so from both controls, which are drawn per event. It is listed by name. A leg with a partial gap, or a
+    month not yet fetched, is not dropped: it counts toward the 2 % refusal as before. Nothing is charged zero."""
+    if months_fn is None or not len(elig):
+        return elig, []
+    keep, dropped = [], []
+    for e in elig.itertuples():
+        gone = None
+        if e.bars:
+            labels = pd.date_range(e.entry, e.exit - H, freq="h")
+            months = sorted({str(t.to_period("M")) for t in labels})
+            for sym in (e.sym, BTC):
+                fetched = months_fn(sym)
+                if eng.funding(sym, labels).isna().all() and all(fetched.get(m) == 0 for m in months):
+                    raw = eng._f[sym][0]
+                    gone = {"sym": e.sym, "leg": sym, "released": str(e.released), "entry": str(e.entry), "exit": str(e.exit),
+                            "bars": int(len(labels)), "archive_months": {m: 0 for m in months},
+                            "settlement_record_starts": None if raw is None or not len(raw) else str(raw.index.min())}
+                    break
+        keep.append(gone is None)
+        if gone is not None:
+            dropped.append(gone)
+    return elig[keep].reset_index(drop=True), dropped
 
 
 def count_of(prep: dict, a: str, b: str) -> dict:
@@ -741,6 +770,8 @@ def write_count(reports: Path, prep: dict, counts: Dict[str, dict], now: pd.Time
              f"hyperliquid-listed share of eligible events (reported, not gated): {prep['hyperliquid_listed_share']}"]
     for k, c in counts.items():
         lines.append(f"{k}: " + json.dumps(c))
+    for d in prep.get("dropped_no_funding", []):
+        lines.append(f"dropped, no funding record anywhere for its whole hold (amendment 2026-11-21): {json.dumps(d)}")
     for per, (a, b) in (("development", (DEV_START, DEV_END)), ("holdout", (HOLD_START, HOLD_END))):
         legs, miss, which = funding_gaps(prep, a, b)
         lines.append(f"funding, {per}: {miss} of {legs} legs lack a record for some bar of their hold")
@@ -975,6 +1006,9 @@ def run(open_holdout: bool = False, load: Callable[[], dict] = load_data, report
     prep = prepare(data)
     cnt = count_of(prep, DEV_START, DEV_END)
     res["count"], res["premise"], res["left_out"], res["parse"] = {"development": cnt}, prep["premise"], prep["left_out"], prep["parse"]["tally"]
+    res["dropped_no_funding"] = prep["dropped_no_funding"]
+    for d in prep["dropped_no_funding"]:
+        print(f"{NAME}: dropped, no funding record anywhere for its whole hold: {d['sym']} (leg {d['leg']}, released {d['released']})", flush=True)
     write_count(reports, prep, {"development": cnt}, now)
     print(f"{NAME} count, development: {json.dumps(cnt)}", flush=True)
     if prep["refuse"]:
@@ -1008,6 +1042,7 @@ def run(open_holdout: bool = False, load: Callable[[], dict] = load_data, report
         else:
             hdata = cut(full, HOLD_END)
             hprep = prepare(hdata)
+            res["holdout_dropped_no_funding"] = [d for d in hprep["dropped_no_funding"] if pd.Timestamp(d["released"]) >= pd.Timestamp(HOLD_START)]
             gap = _gap_refusal(hprep, HOLD_START, HOLD_END)
             if hprep["refuse"] or gap:
                 res["holdout_status"] = "refused before opening, not recorded as opened: " + " | ".join(hprep["refuse"] + ([gap] if gap else []))

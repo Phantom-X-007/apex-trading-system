@@ -480,3 +480,45 @@ def test_the_proposed_zero_rule_is_off_and_when_on_charges_zero_only_inside_mont
     f = fd.Engine(d).funding("C05USDT", labels)
     assert (f[labels < pd.Timestamp("2023-06-01")] == 0).all()                      # May: the archive's file lists settlements, none here
     assert f[labels >= pd.Timestamp("2023-06-01")].isna().all()                      # June: no file, so still missing
+
+
+# ------------------------------------------------------------------------------------------------ amendment 2026-11-21: events with no funding anywhere
+def unfunded(market_data, syms, archive=0):
+    """Remove every funding source for `syms`: no day sums, no settlement record, and the archive fetched with no file (0) for each month."""
+    d = dict(market_data)
+    d["F"] = d["F"].drop(columns=list(syms))
+    d["raw"] = lambda s: None
+    d["funding_months"] = lambda s: (lambda m: m)({str(m): archive for m in pd.period_range("2021-06", "2026-10", freq="M")}) if s in syms else {}
+    return d
+
+
+def test_an_event_with_no_funding_anywhere_is_dropped_listed_and_left_out_of_the_book_and_controls(tmp_path):
+    d = unfunded(market(), ["C03USDT", "C07USDT"])
+    prep = fd.prepare(d)
+    assert [x["sym"] for x in prep["dropped_no_funding"]] == ["C03USDT", "C07USDT"] and prep["left_out"]["no_funding_anywhere"] == 2
+    assert "C03USDT" not in set(prep["eligible"]["sym"]) and fd._gap_refusal(prep, fd.DEV_START, fd.DEV_END) is None
+    r = fd.run(load=lambda: d, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert r["status"] == "development run" and r["development"]["priced"] == 22
+    assert [x["sym"] for x in r["dropped_no_funding"]] == ["C03USDT", "C07USDT"]
+    assert not {"C03USDT", "C07USDT"} & {x["sym"] for x in r["development"]["events_list"]}
+    assert r["development"]["control_same_coin_earlier"]["events"] <= 22                   # controls are drawn per kept event only
+    assert "dropped, no funding record anywhere" in (tmp_path / "futures_delist_count.txt").read_text()
+
+
+def test_a_partial_gap_or_an_unfetched_month_is_not_dropped_and_still_counts_toward_the_refusal(tmp_path):
+    base = market()
+    part = unfunded(base, ["C03USDT", "C07USDT"])
+    e = fd.prepare(base)["eligible"].set_index("sym")
+    mid = e.loc["C03USDT", "entry"] + 10 * HOUR
+    one = pd.Series([1e-4], index=[mid])                                                   # one settlement inside the hold: a partial record
+    part["raw"] = lambda s: one if s == "C03USDT" else None
+    prep = fd.prepare(part)
+    assert [x["sym"] for x in prep["dropped_no_funding"]] == ["C07USDT"]                   # C03 has a record for some bars, so it stays
+    legs, miss, which = fd.funding_gaps(prep, fd.DEV_START, fd.DEV_END)
+    assert [w["sym"] for w in which] == ["C03USDT"] and 0 < which[0]["bars_missing"] < which[0]["bars"]
+    assert fd._gap_refusal(prep, fd.DEV_START, fd.DEV_END) is not None                      # 1 of 46 legs is over 2 %: still refused
+    unknown = unfunded(base, ["C03USDT"], archive="not fetched")
+    unknown["funding_months"] = lambda s: {}                                                 # never fetched: not proof of no funding
+    prep = fd.prepare(unknown)
+    assert prep["dropped_no_funding"] == [] and fd._gap_refusal(prep, fd.DEV_START, fd.DEV_END) is not None
+    assert fd.ZERO_WHEN_ARCHIVE_LISTS_NONE is False

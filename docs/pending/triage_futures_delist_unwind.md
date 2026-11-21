@@ -250,3 +250,24 @@ did not settle in those hours, and those bars would be charged zero. A month wit
 would stand. The code carries it as `ZERO_WHEN_ARCHIVE_LISTS_NONE = False`. It is to be turned on only by the main agent, in a commit
 that moves this paragraph to "in force" with the date, before any return is read, and only if the printed legs show
 `closed_by_the_proposed_zero_rule: true`.
+
+## Amendment 2026-11-21: events with no funding record anywhere are dropped (the main agent's decision, before any return was read)
+
+**What happened.** After the fundingRate archive fetch, the PC's count named the 2 development legs without funding: **ICPUSDT** and
+**TLMUSDT**, both from the notice released 2022-06-02 ("Binance Futures Will Delist TLM and ICP USDT-Margined Contracts"; entry
+2022-06-02 11:00, exit 2022-06-05 11:00). Each lacked a record for 72 of 72 bars. The archive has no fundingRate file for 2022-06 for
+either symbol. Their settlement records begin only in 2022-11 (ICP) and 2023-03 (TLM), and data/universe has nothing for those days. So
+`closed_by_the_proposed_zero_rule` was false: the archive shows nothing for the month, not a month without settlements. No return was
+read.
+
+**The amendment (decided by the main agent, recorded here before any return).** An event is dropped from the event book, and so from both
+controls (which are drawn per event), if one of its legs has no funding record from any source for its whole hold. "No record from any
+source" means: data/funding_raw, the fetched fundingRate archive and data/universe give nothing for any bar of the hold, and the archive
+was fetched for every month of the hold and has no file for any of them. Dropped events are listed by name in the report, the run's
+output and the count file. Not dropped, and still counted toward the 2 % refusal: a leg with a partial gap, or one whose months were not
+fetched (missing data is not proof of no funding). Zero-charging stays off (`ZERO_WHEN_ARCHIVE_LISTS_NONE = False`). The first notice per
+coin is still its event: a dropped coin is not replaced by a later notice.
+
+**Effect.** Development goes from 33 to 31 events (still at least 20), and the 2022-06-02 release day leaves the pooled record.
+Development now has 13 release days. The holdout is judged by the same rule; any holdout event dropped this way is listed under
+`holdout_dropped_no_funding`.
