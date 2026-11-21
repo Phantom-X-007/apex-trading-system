@@ -493,14 +493,30 @@ def runner_summary(name: str) -> dict:
     venue = jload(d / "paper_venue.json") if not testnet else {}
     start_eq = curve[0][1] if curve else None
     baseline = None
+    e0_acct, sh_base, acct_eq = None, None, None
     if testnet:
         # The account was funded after its first passes; the gap measurement names the comparable start. Before it, deposits are not returns.
         gap = jload(d / "gap.json")
         t0, e0 = parse_ts(gap.get("from")), fnum(gap.get("testnet_equity_from"))
         desk = jload(STATE / "app" / "desk.json")                       # the owner's reset (Desk, Reset control) wins: since it is the count
         followed = (text(TESTNET / "runner.txt") or "").strip()
-        if followed == name.split("/")[0] and parse_ts(desk.get("testnet_since")) and fnum(desk.get("testnet_baseline_equity")):   # only the copy now running
-            t0, e0 = parse_ts(desk.get("testnet_since")), fnum(desk.get("testnet_baseline_equity"))
+        base_name = name.split("/")[0]
+        acct_eq = fnum((jload(d / "testnet_status.json").get("account") or {}).get("equity"))
+        if followed == base_name and parse_ts(desk.get("testnet_since")) and fnum(desk.get("testnet_baseline_equity")):   # only the copy now running
+            t0, e0_acct = parse_ts(desk.get("testnet_since")), fnum(desk.get("testnet_baseline_equity"))
+            e0 = e0_acct
+            # Audit A6: the testnet runner's equity (last_fast.json, journal.jsonl) is real_account + shadow_perp + shadow_spot
+            # (hl_core_exec.py:348, stack_testnet.py:788). Compare against (account + shadow) at the reset when desk.json saved
+            # a matching shadow baseline (for this runner or its handover lineage), so pre-reset shadow P&L is not counted as gain.
+            try:
+                from . import trading as T
+                lin = T._lineage(base_name, int(t0 * 1000))
+                sh_rec, _ = T._shadow_baseline(desk, base_name, lin)
+                if isinstance(sh_rec, dict) and fnum(sh_rec.get("equity")) is not None:
+                    sh_base = fnum(sh_rec.get("equity")) + (fnum(sh_rec.get("spot_net"), 0.0) or 0.0)
+                    e0 = e0_acct + sh_base
+            except Exception:
+                pass
             gap = {"from": desk.get("testnet_since")}
         if t0 and e0:
             curve = [p for p in curve if p[0] >= t0 * 1000] or curve
@@ -518,8 +534,12 @@ def runner_summary(name: str) -> dict:
     day_start = fnum(risk.get("day_start")) if risk.get("day") == time.strftime("%Y-%m-%d", time.gmtime()) else None
     out = {
         "name": name, "testnet": testnet, "base": name.split("/")[0], "baseline_from": baseline,
+        "equity_kind": "account_plus_shadow" if testnet else "paper",
         "equity": eq_now, "start_equity": start_eq, "peak": peak,
         "return": (eq_now / start_eq - 1) if (eq_now and start_eq) else None,
+        "account_equity": acct_eq, "account_start_equity": e0_acct,
+        "account_return": (acct_eq / e0_acct - 1) if (acct_eq and e0_acct) else None,
+        "shadow_start_equity": sh_base,
         "drawdown": drawdown, "stop_peak": stop_peak, "stop_drawdown": stop_dd,
         "day_pnl": (eq_now - day_start) if (eq_now and day_start) else None,
         "day_return": (eq_now / day_start - 1) if (eq_now and day_start) else None,

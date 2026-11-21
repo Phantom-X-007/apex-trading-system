@@ -52,6 +52,14 @@ Most of them repeat hourly until fixed. **The first group is the only urgent one
 | `APEX MAINNET IS NOT RUNNING HERE: it was armed on ...` | The arming belongs to another machine (for example the server). This PC will not trade it. | Expected after a move. Arm only on the machine that should trade. |
 | `APEX mainnet is holding (...)` | It cannot read the account or the market for a while; stops still run where they can, nothing new is traded. | Usually Hyperliquid or the internet. If it lasts over an hour, look at the account. |
 
+### Emergency kill when the app or PC is unreachable (audit A9)
+
+If real money is armed and your phone cannot reach the Control Center (or the PC/server is down), **do not close positions first**: if the loop is still running or comes back, its next pass would trade back toward targets unless its API wallet is revoked.
+
+1. **Revoke the APEX API wallet first.** Open `https://app.hyperliquid.xyz` on your phone or another computer, connect your main wallet, go to **More -> API**, and **remove/revoke** the APEX API wallet. Once revoked, APEX can sign zero orders from any machine.
+2. **Close open positions by hand.** On Hyperliquid, review every open perp position (and any spot hedge) and close or reduce it manually.
+3. **Inspect before restarting.** Do not approve a new API wallet or re-arm APEX until you know why the app or loop stopped and have verified the account is flat.
+
 ### Something stopped (fix the same day)
 
 | Alert says | What it means | What to do |
@@ -162,6 +170,12 @@ and `APEX Install Tasks.bat`.
 The owner token is the password inside your own link: whoever has the link can press every button, arming included. Change it if a
 phone was lost or the link was sent somewhere it should not be.
 
+**Fastest way (on this PC, while the app is running):**
+1. Open the app on the PC, go to **System -> Phones** (or **Phones** in classic view), and press **Replace my link** under Step 3 ("Your phone").
+2. Type `ROTATE OWNER LINK` and confirm. The server writes a new 256-bit token atomically, revokes every earlier owner link/cookie in memory at once, and refreshes your link/QR on the PC screen.
+3. **On each phone:** delete the old home-screen icon, open the new link once, and add it to the home screen again.
+
+**Manual fallback (if the app is stopped or on the server):**
 1. In the app, "Stop app" in the side bar.
 2. In File Explorer, open the APEX folder, then `state\app`, and delete the file `token`.
 3. Double-click `APEX Control Center.bat`. The app makes a new token and opens with it on this PC.

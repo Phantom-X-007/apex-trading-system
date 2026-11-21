@@ -403,7 +403,7 @@ JOBS: Dict[str, dict] = {
     "optional_engines": {"title": "Install NautilusTrader and QuantLib (trial packages)", "level": CAUTION,
                          "desc": "python -m pip install --only-binary :all: -c requirements.lock -r requirements-optional.txt: NautilusTrader 1.231.0 (about 113 MB) and QuantLib 1.44 from PyPI as ready-made Windows wheels, for the Nautilus trial (docs/NAUTILUS_TRIAL.md) and apex/options_ql.py. The lock keeps every package APEX already pins where it is; nothing that runs today imports these.",
                          "cmd": lambda: [_python(), "-m", "pip", "install", "--only-binary", ":all:", "-c", str(D.ROOT / "requirements.lock"), "-r", str(D.ROOT / "requirements-optional.txt")]},
-    "tests_all": {"title": "Full test suite", "level": SAFE, "desc": "python -m pytest -q (about 3 minutes, offline fixtures).",
+    "tests_all": {"title": "Full test suite", "level": SAFE, "desc": "python -m pytest -q (about 30 to 40 minutes, offline fixtures).",
                   "cmd": lambda: [_python(), "-m", "pytest", "-q", "-p", "no:cacheprovider"]},
     "keepalive": {"title": "Run keepalive now", "level": CAUTION, "windows": True,
                   "desc": "scripts\\keepalive.ps1: starts any session loop that is down. A pending RESTART is carried out by the scheduled keepalive task (every 15 minutes), since the loops run in that task's own Windows session.",
@@ -412,6 +412,19 @@ JOBS: Dict[str, dict] = {
                  "cmd": lambda: _ps("-Command", _shortcut_ps())},
 }
 _RUNNING: Dict[str, subprocess.Popen] = {}
+# Audit Y05 / system.md section 5: heavy research/test jobs contend with the hourly trading tick (HH:05-HH:30 UTC).
+HEAVY_JOBS = frozenset({"tests_all", "factor_zoo_read", "research_queue", "perp_ohlcv_fetch", "twin_tape_read", "flow_mm_read"})
+HEAVY_TICK_WINDOW_MIN = (5, 30)
+_REAPED_JOB_FILES: set = set()
+
+
+def _in_heavy_tick_window(now: Optional[dt.datetime] = None) -> bool:
+    """True during the hourly trading tick window (HH:05-HH:30 UTC) unless explicitly overridden."""
+    if os.environ.get("APEX_ALLOW_HEAVY_DURING_TICK", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    t = now or dt.datetime.now(dt.timezone.utc)
+    lo, hi = HEAVY_TICK_WINDOW_MIN
+    return lo <= t.minute < hi
 
 
 def _shortcut_ps() -> str:
@@ -438,11 +451,33 @@ def _alive(pid) -> bool:
         return False
 
 
+def _reap_stale_job_files(files: List[Path], active_pid: Optional[int]) -> None:
+    """Audit system.md section 5: older job metadata files used to stay 'running' forever once superseded or ended."""
+    for fp in files:
+        key = str(fp)
+        if key in _REAPED_JOB_FILES:
+            continue
+        rec = D.jload(fp)
+        if not isinstance(rec, dict) or rec.get("status") != "running":
+            _REAPED_JOB_FILES.add(key)
+            continue
+        pid = rec.get("pid")
+        if active_pid is not None and pid == active_pid:
+            continue
+        if not _alive(pid):
+            rec.update(status="done", code=None, ended="ended or superseded (process not running)")
+            _atomic_write(fp, json.dumps(rec))
+            _REAPED_JOB_FILES.add(key)
+
+
 def jobs_state() -> List[dict]:
     out = []
     for jid, spec in JOBS.items():
         p = _RUNNING.get(jid)
+        running_now = p is not None and p.poll() is None
         last = sorted(JOBS_DIR.glob(f"*-{jid}.json"))
+        if len(last) > 1:
+            _reap_stale_job_files(last[:-1], p.pid if running_now else None)
         meta = D.jload(last[-1]) if last else {}
         if meta.get("status") == "running":
             if p is not None and p.poll() is not None:
@@ -453,7 +488,8 @@ def jobs_state() -> List[dict]:
                 _atomic_write(last[-1], json.dumps(meta))
         out.append({"id": jid, "title": spec["title"], "level": spec["level"], "desc": spec["desc"],
                     "available": not spec.get("windows") or sys.platform == "win32",
-                    "running": p is not None and p.poll() is None, "last": meta or None})
+                    "heavy": jid in HEAVY_JOBS,
+                    "running": running_now, "last": meta or None})
     return out
 
 
@@ -464,6 +500,8 @@ def a_job_run(p: dict) -> dict:
         raise Refusal(f"unknown job {jid!r}")
     if spec.get("windows") and sys.platform != "win32":
         raise Refusal("this job runs on the Windows PC only")
+    if jid in HEAVY_JOBS and not p.get("force") and _in_heavy_tick_window():
+        raise Refusal("heavy jobs wait until :30 UTC so they do not contend with the hourly trading tick (HH:05-HH:30 UTC)")
     cur = _RUNNING.get(jid)
     if cur is not None and cur.poll() is None:
         raise Refusal("already running")
@@ -472,13 +510,16 @@ def a_job_run(p: dict) -> dict:
     log = JOBS_DIR / f"{stamp}-{jid}.log"
     cmd = spec["cmd"]()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if jid in HEAVY_JOBS and sys.platform == "win32":
+        flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
     fh = open(log, "wb")
     try:
         proc = subprocess.Popen(cmd, cwd=str(D.ROOT), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=_job_env(), creationflags=flags)
     finally:
         fh.close()
     _RUNNING[jid] = proc
-    meta = {"job": jid, "status": "running", "pid": proc.pid, "started": D.iso_now() + "Z", "log": str(log.relative_to(D.ROOT)).replace("\\", "/")}
+    rel_log = str(log.relative_to(D.ROOT) if log.is_relative_to(D.ROOT) else log).replace("\\", "/")
+    meta = {"job": jid, "status": "running", "pid": proc.pid, "started": D.iso_now() + "Z", "log": rel_log}
     _atomic_write(JOBS_DIR / f"{stamp}-{jid}.json", json.dumps(meta))
     return meta
 

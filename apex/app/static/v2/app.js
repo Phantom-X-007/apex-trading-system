@@ -181,7 +181,9 @@ const PHRASE = {
   "mainnet.arm": (p) => p._phrase,
   "dynamic.mode": (p) => `MODE ${String(p.value).toUpperCase()}`,
   "dynamic.switch": (p) => (p.value === "in" || p.value === "out" ? `SWITCH ${p.target} ${p.value.toUpperCase()}` : null),
-  "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : null),
+  "mainnet.halt": (p) => (p.value === false ? "LIFT HALT MAINNET" : null),
+  "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : "LIFT FLATTEN MAINNET"),
+  "phone": (p) => (p.value === "rotate_owner" ? "ROTATE OWNER LINK" : null),
   "testnet.reset": () => "RESET TESTNET",                 // the server has always asked for it; the page never did, so Reset was refused (2026-11-20)
   "mainnet.approve": (p) => `APPROVE ${p.target}`,
 };
@@ -259,6 +261,7 @@ function describe(action, p) {
       return p.value === "on" ? { title: "Turn on phone access", level: "caution", effect: "Runs <code>tailscale serve</code> on this PC: the app answers at this PC's Tailscale address, reachable only from devices in your private Tailscale network, never the open internet. Each phone still needs its own APEX link.", ok: "Turn on" }
         : p.value === "off" ? { title: "Turn off phone access", level: "safe", effect: "Phones stop reaching the app at once. Links are kept and work again when you turn it back on.", ok: "Turn off" }
         : p.value === "add" ? { title: `Make a view-only link for ${esc(p.target)}`, level: "caution", effect: "Anyone with this link, on a device inside your Tailscale network, can see every page. It cannot press any control. You can remove it at any time.", ok: "Make link" }
+        : p.value === "rotate_owner" ? { title: "Replace your owner link", level: "danger", effect: "Generates a new 256-bit owner token in <code>state/app/token</code> and revokes every previous owner link and cookie at once. Re-open your new link on each phone and replace the home-screen icon. Team view-only links keep working.", ok: "Replace link" }
         : { title: "Remove this team link", level: "safe", effect: "The link stops working at once. Its phone shows the locked page.", ok: "Remove" };
     case "mainnet.config":
       return { title: "Save the mainnet settings", level: "caution", effect: "Writes <code>state/mainnet/config.json</code>. A new cap disarms the copy; you arm it again at the new figure.", ok: "Save" };
@@ -545,18 +548,22 @@ function drawChrome(R) {
   $("#who").textContent = VIEWER ? `View-only link${WHO ? " · " + WHO : ""}` : "";
 }
 function haltTarget() {                                   // which HALT the switch at the top means: the runner (or mainnet copy) of the money chosen
-  if (UI.money === "live") { const mn = D("/api/mainnet"); return mn ? { action: "mainnet.halt", on: !!mn.halt, params: { value: !mn.halt }, fl: { action: "mainnet.flatten", on: !!mn.flatten, params: { value: !mn.flatten } } } : null; }
+  if (UI.money === "live") { const mn = D("/api/mainnet"), mm = M("/api/mainnet"); return mn ? { action: "mainnet.halt", on: !!mn.halt, cached: !!mm.cached, params: { value: !mn.halt }, fl: { action: "mainnet.flatten", on: !!mn.flatten, params: { value: !mn.flatten } } } : null; }
   const name = UI.money === "testnet" ? (tnName() ? `${tnName()}/testnet` : null) : paperSel();
-  const r = name && runnerRow(name);
+  const r = name && runnerRow(name), rm = M("/api/runners");
   if (!r) return null;
   const f = r.flags || {};
-  return { action: "runner.halt", on: !!f.HALT, params: { target: name, value: !f.HALT }, fl: { action: "runner.flatten", on: !!f.FLATTEN, params: { target: name, value: !f.FLATTEN } }, name };
+  return { action: "runner.halt", on: !!f.HALT, cached: !!rm.cached, params: { target: name, value: !f.HALT }, fl: { action: "runner.flatten", on: !!f.FLATTEN, params: { target: name, value: !f.FLATTEN } }, name };
 }
 function haltButton(cls) {
   const h = haltTarget();
   if (!h || VIEWER) return "";
   const what = h.action === "mainnet.halt" ? "no new orders, reductions still go" : "no orders at all from this runner, its own limit flattens still fire";   // audit A5: a runner's HALT holds every order
-  return act(h.action, h.params, h.on ? "HALTED · lift" : "HALT", `${cls} ${h.on ? "on" : ""}`, `title="${h.on ? `Halted: ${what}. Press to lift the halt.` : `HALT: ${what}, from the next pass. Asks you first.`}"`);
+  const stale = h.cached ? " (saved copy)" : "";
+  // Audit A8: top button is never a blind toggle that lifts HALT on a stray tap; lifting lives on Risk (with typed phrase on mainnet).
+  if (h.on) return `<a class="ghost ${cls} on" href="#/risk" title="Halted: ${what}. Open Risk to review or lift the halt.">HALTED${stale} · Risk ›</a>`;
+  const setParams = h.action === "mainnet.halt" ? { value: true } : { target: h.name, value: true };
+  return act(h.action, setParams, `HALT${stale}`, cls, `title="HALT: ${what}, from the next pass. Asks you first."`);
 }
 
 /* ------------------------------------------------------------------------------------------ health in one line until something is wrong */
@@ -685,7 +692,7 @@ function eventsHtml() {
   for (const a of (((!VIEWER && D("/api/audit", { n: 40 })) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
   ev.sort((a, b) => (b.t || 0) - (a.t || 0));
   if (!ev.length) return `<div class="muted small">No passes or controls on record yet for this money.</div>`;
-  return `<div class="events">${ev.slice(0, 8).map((e) => `<div class="ev"><span class="t ${e.warn ? "warn-t" : ""}">${isNum(e.t) ? new Date(e.t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–"}</span><span class="x">${esc(e.x)}</span></div>`).join("")}</div>
+  return `<div class="events">${ev.slice(0, 8).map((e) => `<div class="ev"><span class="t ${e.warn ? "warn-t" : ""}">${isNum(e.t) ? new Date(e.t).toLocaleString("en-GB", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "–"}</span><span class="x">${esc(e.x)}</span></div>`).join("")}</div>
     <span class="src">Runner journal${VIEWER ? "" : " and the control log"} · newest first</span>`;
 }
 
@@ -1998,8 +2005,8 @@ function runnerDetailHtml(name, embedded) {
     : positionsBlock(r.positions, ex, testnet);
   return `<section class="card full"><h2>${embedded ? "Paper book " : ""}${esc(runnerLabel(name))} ${moneyPill(ai.money)} ${flagPills(f)} <span class="aside">${embedded ? "" : '<a href="#/strategies/runners">All runners ›</a>'}</span></h2>
       <span class="soft">${esc(ai.what)} Started with ${esc(ai.start)}.</span>
-      <span class="small">${statusPill(r.status)} last cycle ${when(r.ran)} (${agoS(r.ran_age_s)})${r.trigger ? ", trigger: " + esc(r.trigger) : ""}. Last traded ${agoS(r.traded_age_s)}. 5-minute watch ${statusPill(fast.status)} ${agoS(fast.age_s)}.</span>${src("Runner journal", rm.at, rm.cached)}</section>
-    <section class="kpis">${kpi("Equity", eqv(r.equity, 2), `peak ${eqv(r.peak, 2)}`)}${kpi("Today", susd(r.day_pnl, 2), pct(r.day_return))}${kpi("Since start", pct(r.return), `from ${money(r.start_equity)}`)}${kpi("Drawdown", upct(r.drawdown, 2), `worst ${upct(r.max_dd, 2)}`)}</section>
+      <span class="small">${statusPill(r.status)} last cycle ${when(r.ran)} (${agoS(r.ran_age_s)})${r.trigger ? ", trigger: " + esc(r.trigger) : ""}. Last traded ${agoS(r.traded_age_s)}. 5-minute watch ${statusPill(fast.status)} ${agoS(fast.age_s)}.</span>${src("Runner journal", tms(r.ran) || (isNum(r.ran_age_s) ? Date.now() - r.ran_age_s * 1000 : rm.at), rm.cached)}</section>
+    <section class="kpis">${kpi(testnet ? "Equity (account + shadow)" : "Equity", eqv(r.equity, 2), `${testnet ? (isNum(r.account_equity) ? `account ${eqv(r.account_equity, 2)} · ` : "account + simulated legs · ") : ""}peak ${eqv(r.peak, 2)}`)}${kpi("Today", susd(r.day_pnl, 2), pct(r.day_return))}${kpi("Since start", pct(r.return), `from ${money(r.start_equity)}${testnet && isNum(r.account_return) ? ` · account ${pct(r.account_return)}` : ""}`)}${kpi("Drawdown", upct(r.drawdown, 2), `worst ${upct(r.max_dd, 2)}`)}</section>
     <section class="kpis">${kpi(tip("Model margin", "Portfolio-margin assumption"), upct(r.margin_use, 1), `${isNum(r.margin_trigger) ? `target 80%, the hourly watch cuts past ${upct(r.margin_trigger, 0)}` : ""}${ex ? ` · gross ${num(ex.gross_x, 2)}× · net ${num(ex.net_x, 2)}×` : ""}`)}${kpi("Funding", susd(r.funding_paid, 2), testnet ? `shadow equity ${money(r.shadow_equity)}` : "paid (−) or received (+)")}</section>
     <div class="row"><section class="card wide"><h2>Equity <span class="aside small muted">${num(r.cycles_n, 0)} journal cycles</span></h2>${lineChart(r.curve, { fmt: (v) => (HIDE ? "$••••" : kusd(v)), label: "runner equity" })}</section>
       <section class="card"><h2>Controls</h2>${controls}${notes.length ? `<h2>Notes</h2><ul class="small">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}${(r.funding_stopped || []).length ? `<span class="small muted">Funding stop holds out: ${esc(r.funding_stopped.join(", "))}</span>` : ""}</section></div>
@@ -2538,7 +2545,8 @@ function phonesHtml() {
     : `<p>Signed in as <b>${esc(T.user || "you")}</b>. This PC is <span class="mono">${esc(T.dns || "")}</span> on your private network.</p>`;
   const s2 = P.on ? `<p>On. Phones in your Tailscale network reach the app at <span class="mono">https://${esc(P.host || T.dns || "")}/</span>.</p>${P.check ? `<p class="small">${P.check.ok ? pill("reachable", "ok") + " This PC reached the app through that address, the same way a phone will." : `${pill("not reachable yet", "warn")} ${esc(P.check.why)}. A new address can take a minute to get its certificate; reload this page.`}</p>` : ""}${act("phone", { value: "off" }, "Turn off phone access", "ghost")}`
     : `<p>Off. Turning it on serves the app at this PC's private Tailscale address. It stays off the open internet.</p>${P.needs ? `<div class="banner warn"><b>Tailscale needs your OK once.</b> Open <a href="${esc(P.needs)}" target="_blank" rel="noopener noreferrer">this Tailscale page</a>, sign in if asked and click <b>Enable</b> (it allows Serve and HTTPS certificates for your private network). Then press Turn on phone access again.</div>` : ""}${T.state === "Running" ? act("phone", { value: "on" }, "Turn on phone access") : '<span class="small muted">Finish step 1 first.</span>'}`;
-  const s3 = P.owner ? `<p class="small">Full control, the same as this PC. Keep it on your own phone only.</p>${linkCard("Your phone", P.owner.url, P.owner.qr)}` : '<p class="small muted">Appears when phone access is on.</p>';
+  const rotBtn = !REMOTE ? act("phone", { value: "rotate_owner" }, "Replace my link", "danger small") : "";
+  const s3 = P.owner ? `<p class="small">Full control, the same as this PC. Keep it on your own phone only.</p>${linkCard("Your phone", P.owner.url, P.owner.qr, rotBtn)}` : `<p class="small muted">Appears when phone access is on.</p>${rotBtn ? `<div class="toolbar">${rotBtn}</div>` : ""}`;
   const team = (P.viewers || []).map((v) => linkCard(v.name, v.url, v.qr, act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")) || `<div class="link-card"><div><b>${esc(v.name)}</b><div class="small muted">Link ready; it shows here when phone access is on.</div>${act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")}</div></div>`).join("");
   const s4 = `<p class="small">Each person gets their own link: every page, no controls. Remove one and it stops working at once.</p>
     <div class="toolbar"><input class="field" id="ph-name" placeholder="Name, e.g. Dan" maxlength="40" autocomplete="off" aria-label="Team member's name"><button id="ph-add">Make view-only link</button></div>${team || '<p class="small muted">No team links yet.</p>'}`;
@@ -2876,6 +2884,21 @@ setInterval(() => { if (!document.hidden) scheduleRender(); }, 20000);
 setInterval(() => { const R = route(); if (!document.hidden && R.sec === "system" && R.tab === "logs" && UI.logFollow && UI.logName && !VIEWER && !busy()) load("/api/log", logQ()); }, 5000);   // follow, as the classic Logs
 checkBuild();
 setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);
+
+// Audit A18: strip ?t=<token> from the address bar once the HttpOnly cookie is set and the manifest carries the start URL
+// (so screenshots and screen shares do not leak the owner token).
+try {
+  if (typeof location !== "undefined" && typeof history !== "undefined" && history.replaceState && /[?&]t=/.test(location.search || "")) {
+    const standalone = (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || (typeof navigator !== "undefined" && navigator.standalone === true);
+    const hasManifest = typeof document !== "undefined" && document.querySelector && !!document.querySelector('link[rel="manifest"]');
+    if (standalone || hasManifest) {
+      const sp = new URLSearchParams(location.search);
+      sp.delete("t");
+      const q = sp.toString();
+      history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + (location.hash || ""));
+    }
+  }
+} catch (_) {}
 
 // Phone PWA app-shell service worker: register /sw.js over HTTPS and reload cleanly when the PC serves an updated page.
 if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
