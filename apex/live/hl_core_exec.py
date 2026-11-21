@@ -515,24 +515,38 @@ def run(testnet: bool = False, state: Optional[Path] = None, now: Optional[pd.Ti
     venue, spot = build(testnet, state)
     trigger, px = watch(venue, spot, state, now)
     _save(state / "last_watch.json", {"ran": now.isoformat()})
-    if not (force or trigger or (not limits_only and due(state, now))):
+    from ..fund import close_timing
+    at_close = close_timing.on()                            # audit S02, owner's switch: the day's trade is a new as_of, not 20 h since the last
+    if at_close:
+        last = _load(state / "last_run.json")
+        try:
+            fresh = read_targets()
+        except (OSError, ValueError):                       # no file: as before, only a trigger or force can act
+            fresh = None
+        scheduled = not limits_only and fresh is not None and str(fresh.get("as_of")) != str(last.get("as_of_traded"))
+    else:
+        scheduled = not limits_only and due(state, now)
+    if not (force or trigger or scheduled):
         return {"status": "watched"}
     moved = bool(trigger and trigger.startswith(MOVE_PREFIX))
+    flat = False
     try:
         targets = read_targets()
     except (OSError, ValueError) as e:                      # JSONDecodeError is a ValueError
         if moved or not trigger:
             return {"status": "no_targets", "reason": f"{type(e).__name__}: {str(e)[:200]}"}
-        targets = flat_targets(now)
+        targets, flat = flat_targets(now), True
     rec = cycle(venue, spot, targets, state, now, resize=moved, tag="-limit" if limits_only else "")
-    rec["trigger"] = trigger or ("forced" if force else "schedule")
+    rec["trigger"] = trigger or ("forced" if force else ("new targets" if at_close else "schedule"))
     st = _load(state / "risk.json")
     if px and not rec.get("failed") and (rec["status"] in ("traded", "resized", "flattened")):      # a resize that did not happen must keep firing
         st["hedge_ref"] = px
     _save(state / "risk.json", st)
     last = _load(state / "last_run.json")
     _save(state / "last_run.json", {"ran": now.isoformat(), "status": rec["status"], "trigger": rec["trigger"], "hedge_gap": rec.get("hedge_gap"), "failed": rec.get("failed", 0),
-                                    "last_traded": now.isoformat() if did_its_job(rec) and not limits_only else last.get("last_traded")})
+                                    "last_traded": now.isoformat() if did_its_job(rec) and not limits_only else last.get("last_traded"),
+                                    **({"as_of_traded": targets.get("as_of") if did_its_job(rec) and not limits_only and not flat else last.get("as_of_traded")}
+                                       if at_close else {})})
     return rec
 
 

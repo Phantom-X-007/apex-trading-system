@@ -1602,7 +1602,8 @@ def full_due(now: pd.Timestamp) -> bool:
     """The hour's full pass is due: at or after :LOOP_MINUTE (UTC) and none yet this hour. Until 2026-11-18 only the look at exactly :25
     ran it (or a first start), so a pass that ran late past :29 skipped the hour's trading."""
     now = now.tz_convert("UTC") if now.tzinfo else now
-    return now.minute >= LOOP_MINUTE and _load(FULL_PASS).get("hour") != now.strftime("%Y-%m-%dT%H")
+    from ..fund import close_timing                # audit Y06, owner's switch only: not while the day's rebuild runs (to HH:50 at most)
+    return now.minute >= LOOP_MINUTE and _load(FULL_PASS).get("hour") != now.strftime("%Y-%m-%dT%H") and not close_timing.targets_pending(now)
 
 
 def mark_full(now: pd.Timestamp) -> None:

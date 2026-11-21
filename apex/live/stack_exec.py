@@ -25,6 +25,7 @@ import requests
 from .. import hl_xyz as x
 from ..desk.execution import BOOK_SKIP, NOT_OPENABLE, TIER_SKIP, VENUE_SKIP, PaperVenue
 from ..desk.risk import RiskLimits
+from ..fund import close_timing
 from . import hl_core_exec as hx
 
 STATE = Path("state/hl_core_exec/stack")
@@ -1203,7 +1204,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     exit_due = sorted(c for c in due_n if pos_now.get(c)) if venue_min and not limits_only and base is not None else []
     if exit_due and extra_due:                              # a sleeve's own exit that is due is the retry's, not a reason to trade the book
         extra_due = sleeves_moved({**applied, **{c: want.get(c, 0.0) for c in exit_due}}, want, floor=floor)
-    scheduled = not limits_only and hx.due(state, now)
+    at_close = close_timing.on()                           # audit S02, owner's switch: the day's trade is a new as_of, not 20 h since the last
+    new_targets = at_close and not limits_only and base is not None and str(base.get("as_of")) != str(last.get("as_of_traded"))
+    scheduled = new_targets if at_close else (not limits_only and hx.due(state, now))
     exit_only = bool(exit_due) and not (force or trigger or fade_due or extra_due or scheduled)     # review of 2026-11-18: reductions only
     if not (force or trigger or fade_due or extra_due or exit_due or scheduled or fault):
         return {"status": "watched"} if limits_only else settle_after(venue, now, {"status": "watched"})     # nothing to trade: still charged
@@ -1253,7 +1256,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                    max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits, only_reduce=only if exit_only else None,
                    fault=(f"TARGETS NOT BUILT, held with reductions only ({','.join(only) or 'none due'}): " + "; ".join(fault))[:600] if fault else None)
     refresh_lock()
-    rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else ("exit retry" if exit_due else "schedule"))))
+    rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else ("exit retry" if exit_due else ("new targets" if at_close else "schedule")))))
     if not limits_only:                                    # settled funding: after the limit check and the cycle, never in a limit pass
         settle_after(venue, now, rec)
     left = reduce_skips(rec, getattr(venue, "sent_qty", None)) if venue_min else set()
@@ -1298,7 +1301,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                                        "margin_trigger": MARGIN_CAP,          # the hourly watch cuts past this (0.90); the fit aims at margin_target
                                        "margin_use_coinlev": _rounded(margin_use(targets, modes, coin_lev=True)),     # diagnostic: owner's go pending
                                        **({"unclosed": rec["unclosed"], "flatten_left": rec.get("flatten_left")} if rec.get("unclosed") else {}),
-                                       **({"concentrated": conc_info} if conc_eq is not None else {})})
+                                       **({"concentrated": conc_info} if conc_eq is not None else {}),
+                                       **({"as_of_traded": base.get("as_of") if done and base is not None else last.get("as_of_traded")} if at_close else {})})
     return rec
 
 
