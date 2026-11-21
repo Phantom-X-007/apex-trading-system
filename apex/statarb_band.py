@@ -35,7 +35,7 @@ from . import hl_quant as q
 from .backtest.metrics import sharpe
 from .broad import eligible, load_universe
 from .hl_edge import TARGET_VOL, report
-from .hl_more import passes_neutral, survives
+from .hl_more import final_verdict, passes_neutral, survives
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, TOP, _net
 from .hl_turnover import BAND_NARROW, band_path
 from .portfolio import vol_target
@@ -149,7 +149,7 @@ def run(open_holdout: bool = False, loader: Optional[Callable] = None, scores_fn
         out["holdout"] = {**h, "dates": [HOLD_START, HOLD_END], "passes": hok}
         _show(f"{NAME} HOLDOUT", h)
         print("SURVIVES the holdout: a forward paper book beside the others may be registered" if hok else "fails its holdout", flush=True)
-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
+    out["verdict"] = final_verdict(ok, out["holdout"])
     return out
 
 

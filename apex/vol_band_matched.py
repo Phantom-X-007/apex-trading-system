@@ -33,6 +33,7 @@ from . import bayes_band_audit as ba
 from . import strat_lab as sl
 from . import vol_band as vb
 from .fund import estate_shadow as es
+from .hl_more import final_verdict
 
 NAME = "vol_band_matched"
 MEAN_DAYS = 365                                 # the scaler's own trailing mean it is divided by
@@ -201,7 +202,7 @@ def run(open_holdout: bool = False, dev_fn: Optional[Callable[[], dict]] = None,
             out["holdout"] = {**f, "weeks": round(weeks, 1), "paper_check": paper_check(rec, paper)}
             print(f"{NAME} FORWARD ({weeks:.1f} weeks): " + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in f["checks"].items())
                   + f". {'PASSES' if f['passes'] else 'fails'}", flush=True)
-    out["verdict"] = "PASS" if dev["passes"] and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if dev["passes"] else "FAIL")
+    out["verdict"] = final_verdict(dev["passes"], out["holdout"])
     return out
 
 
