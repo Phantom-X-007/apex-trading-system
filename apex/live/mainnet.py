@@ -1041,6 +1041,10 @@ class MainnetVenue(Venue):
         require_mainnet(ex)
         self.ex.load_markets()
         self._m: Optional[Dict[str, float]] = None
+        self._m_at: Optional[float] = None            # when _m was read (clock), for oms_switches.FRESH_MID
+        self._mid_retry_at = 0.0                      # after a failed re-read, the old prices are not read again before this
+        self.clock: Callable[[], float] = time.monotonic
+        self.exit_slippage: Optional[str] = None      # a flatten's closes, set by stack_exec.flatten_now (oms_switches.EXIT_BAND)
         self._held: Dict[str, float] = {}
         self._use: Optional[float] = None            # margin in use over equity: the last reading plus what was sent since (MARGIN_TTL_S)
         self._use_at, self._use_eq = 0.0, 0.0
@@ -1130,8 +1134,40 @@ class MainnetVenue(Venue):
                     m.update({k: float(v) for k, v in info({"type": "allMids", "dex": BUILDER_DEX}, self._post).items() if k in want})
                 except (requests.RequestException, ValueError, TypeError, AttributeError):
                     pass
-            self._m = m
+            self._m, self._m_at = m, self.clock()
         return self._m
+
+    def fresh(self, o: Order) -> Tuple[Order, str]:
+        """OMS M1 (oms_switches.FRESH_MID): the order priced from a mid no older than MID_MAX_AGE_S, read again when it is older, and why it
+        must not go ("" when it may). Off, or with a young mid, the order is returned as it came. An opening with no new price is a
+        STALE_SKIP; a reduction then goes at the price it has, as a close must never wait on a read."""
+        from . import oms_switches as sw
+        from ..desk.execution import STALE_SKIP
+        if not sw.FRESH_MID or self._m_at is None:
+            return o, ""
+        now = self.clock()
+        age = now - self._m_at
+        if age <= sw.MID_MAX_AGE_S:
+            px = (self._m or {}).get(o.coin)
+            if px is None:                           # a young read without this coin: the order's own price, as before
+                return o, ""
+        else:
+            px, old = None, self._m
+            if now >= self._mid_retry_at:
+                self._m = None
+                try:
+                    px = self.mids().get(o.coin)
+                except Exception:                    # requests and ccxt raise many types: the prices kept stay, and are not read for a while
+                    self._m, self._mid_retry_at = old, now + sw.MID_MAX_AGE_S
+        try:
+            ok = px is not None and math.isfinite(float(px)) and float(px) > 0
+        except (TypeError, ValueError):
+            ok = False
+        if ok:
+            return Order(o.coin, o.side, o.qty, o.reduce_only, float(px), o.cloid), ""
+        if o.reduce_only:
+            return o, ""
+        return o, f"{STALE_SKIP}: {o.coin}'s mid is {age:.0f} s old and could not be read again; priced again next pass"
 
     def real_account(self) -> Tuple[float, Dict[str, float], float]:
         a = account_read(self.address, self._post)
@@ -1226,6 +1262,11 @@ class MainnetVenue(Venue):
         from .stack_testnet import market_symbol
         sym = market_symbol(self.ex, o.coin)
         cid, recorded = None, False
+        planned = o.mid                              # the decision's mid: the price band is measured from it (OMS M1)
+        o, stale = self.fresh(o)
+        if stale:
+            return Fill(o.coin, False, error=stale)
+        slippage = self.exit_slippage if o.reduce_only and self.exit_slippage else MAX_SLIPPAGE
         try:
             if not o.reduce_only:
                 if o.coin not in self.openable():
@@ -1238,7 +1279,7 @@ class MainnetVenue(Venue):
             if amount <= 0 or amount * o.mid < MIN_ORDER_USD and not o.reduce_only:
                 return Fill(o.coin, False, error="below venue minimum 10")
             price = float(self.ex.price_to_precision(sym, o.mid))
-            band = None if o.reduce_only else price_band_breach(o.mid, sent_price(self.ex, sym, o.mid, o.side))
+            band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))
             if band:
                 return Fill(o.coin, False, error=band)
             if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
@@ -1252,7 +1293,7 @@ class MainnetVenue(Venue):
                 if not o.reduce_only:                # trip's or a FLATTEN's close matters more than a false HALT later
                     raise
             r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
-                                     {"reduceOnly": o.reduce_only, "clientOrderId": cid, "slippage": MAX_SLIPPAGE})
+                                     {"reduceOnly": o.reduce_only, "clientOrderId": cid, "slippage": slippage})
         except Exception as e:                       # ccxt raises many types; none may stop the other orders
             if ":" in o.coin and not o.reduce_only and refused_by_exchange(e):
                 _builder_off(o.coin, e)

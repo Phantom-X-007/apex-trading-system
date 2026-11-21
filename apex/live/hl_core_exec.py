@@ -28,7 +28,7 @@ from typing import Callable, Dict, Iterable, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import (MARGIN_SKIP, MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach,
+from ..desk.execution import (MARGIN_SKIP, MAX_SLIPPAGE, STALE_SKIP, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach,
                               read_book, sent_price, write_book)
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
@@ -495,8 +495,8 @@ def due(state: Path, now: pd.Timestamp) -> bool:
 
 def did_its_job(rec: dict) -> bool:
     """Traded in full. A gate that failed (rec["gate"]["error"]: its record could not be written) let only reductions go, and an
-    opening held back at the margin ceiling (MARGIN_SKIP) leaves the book short: neither is the day's trade, so the next hour tries again."""
-    held_back = any(isinstance(f, dict) and str(f.get("error") or "").startswith(MARGIN_SKIP) for f in rec.get("fills") or [])
+    opening held back at the margin ceiling (MARGIN_SKIP) or for want of a fresh price (STALE_SKIP) leaves the book short: neither is the day's trade, so the next hour tries again."""
+    held_back = any(isinstance(f, dict) and str(f.get("error") or "").startswith((MARGIN_SKIP, STALE_SKIP)) for f in rec.get("fills") or [])
     return (rec["status"] == "traded" and not rec.get("failed") and not held_back and abs(rec.get("hedge_gap") or 0.0) < HEDGE_GAP_ALERT
             and not (rec.get("gate") or {}).get("error"))
 

@@ -63,7 +63,7 @@ entity is allowed. A Tokyo server changes where we connect from, not who may tra
 | 10 | V02 | high | Idempotency assumes the venue drops a repeated client id; Binance/OKX don't after a fill, OKX refuses the id format | blocks any second venue |
 | 11 | Y05 / E13 | high | The hourly job can't fit its steps: alerts run ~38 min in, recorders starved since 11-20 09:25, test suites and research compete on the same PC | drafted Y05 |
 | 12 | Y11 / Y10 | high (fund) | The ledger records two paper books only: the carry book, testnet and any mainnet fill have no tamper-evident record; no outside party holds its hashes | open |
-| 13 | M1, risk-committee exit band, funding stop (re-ranked in E) | high | Orders priced off a mid up to ~2 min old; exits fill only within 0.5 % of mid; the funding stop is loose for 5x | open (docs/pending/oms_fixes.md) |
+| 13 | M1, risk-committee exit band, funding stop (re-ranked in E) | high | Orders priced off a mid up to ~2 min old; exits fill only within 0.5 % of mid; the funding stop is loose for 5x | drafted, OFF: `apex/live/oms_switches.py` (docs/pending/oms_fixes.md) |
 | 14 | S07 / S09 / S06 | medium | Forward and admission bars a zero-edge book passes 34-44 % of the time; the app calls books "ready" after 4 weeks of any gain; 43 modules allow a second holdout read | drafted S06, S07, S09 |
 | 15 | Y07 / Y13 / Y03 | medium-high | Arming is an unsigned file any container can write; the mainnet loop never restarts after a reboot; the server move could fork the ledger | Y03 fixed; Y07 drafted; Y13 open |
 

@@ -125,11 +125,14 @@ NOT_OPENABLE = "skipped: not open to new positions on this venue"
 # An opening order the mainnet venue holds back because the account's real margin use would pass its ceiling (mainnet.MARGIN_MAX). Not
 # sent, so not a failure: until 2026-11-18 it read as a failed order, alerted and was re-traded every hour (lane G).
 MARGIN_SKIP = "skipped: real margin use at its ceiling"
+# An opening order the mainnet venue holds back because its mid was older than oms_switches.MID_MAX_AGE_S and no new one could be read (OMS
+# M1, behind oms_switches.FRESH_MID). Not sent, so not a failure; the next pass prices it again.
+STALE_SKIP = "skipped: no fresh price"
 
 
 def is_venue_skip(f) -> bool:
     err = f.get("error") if isinstance(f, dict) else getattr(f, "error", "")
-    return isinstance(err, str) and err.startswith((VENUE_SKIP, BOOK_SKIP, TIER_SKIP, NOT_OPENABLE, MARGIN_SKIP))
+    return isinstance(err, str) and err.startswith((VENUE_SKIP, BOOK_SKIP, TIER_SKIP, NOT_OPENABLE, MARGIN_SKIP, STALE_SKIP))
 
 
 class Venue(ABC):
