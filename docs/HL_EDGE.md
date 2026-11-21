@@ -5829,3 +5829,46 @@ both 2022-06-02; the archive has no 2022-06 file for either). Development 2022-0
 -0.047 % an event (t -1.09), a day late -0.059 %, double cost -0.059 %; other-coins control -0.026 % (sd 0.026 %), same-coin-earlier
 control -0.015 %. Shorting into Binance's compulsory close earns nothing net of cost. Holdout (21 events) stays unopened.
 
+---
+
+## 142. `funding_persistence` — Funding Information Ratio (FIR) Beta-Neutral Carry (Cluster 311, registered 2026-11-21 before any run)
+
+- **Engine:** `apex/strategies/funding_persistence.py` (`FIRConfig(max_coin=0.05, tranches=7, beta_neutral=True)`), run via `apex/strategies/run_studies.py`.
+- **Rule:** Same-day Binance funding `BF` (live parity via Hyperliquid `predictedFundings` `BinPerp`, verified live on 210 coins 2026-11-21) ranked by causal `FIR = (mean(BF_7d) / (std(BF_7d) + 5e-5)) * |mean(sign(BF_7d))|` on trailing 30d top-50 liquid coins (`>= $500k`), inverse 30d price-vol weighted, clipped at 5 % per coin, causally BTC-beta-neutralized (`max_btc_hedge=0.25`), net-capped (`|net| <= 0.25`, `|net_alts| <= 0.25`), 7-tranche weekday glide.
+- **Costs:** 4.5 bp taker + 2/6 bp tiered slippage + Hyperliquid daily funding `F` (long pays positive) + 100 bp causal delist penalty.
+- **Split:** Development `2024-02-01..2025-11-30` (exact `cap_study` dev period where Monday late carry failed); Holdout `2025-12-01..2026-09-30` locked behind `HoldoutGuard` (`reports/funding_persistence_holdout_opened.txt`), opened once ONLY if development passes all bars.
+- **Control:** 50 deterministic cross-sectional funding-permutation draws (same prices, volume, costs, and portfolio construction).
+- **Development bar:** net Sharpe >= 0.75, Newey-West lag-7 t >= 2.0, double-cost Sharpe > 0, 1-day-late Sharpe > 0, above control mean + 2 sd, max DD < 20 %. Holdout bar: Sharpe >= 0.50, double-cost > 0, 1-day-late > 0, max DD < 15 %, DSR reported at `REGISTRY_TRIALS`.
+- **One cluster, one trial.**
+
+## 143. `orthogonal_factors` — BTC/ETH-Orthogonal Residual Momentum + Idiosyncratic Low-Vol (Cluster 312, registered 2026-11-21 before any run)
+
+- **Engine:** `apex/strategies/orthogonal_factors.py` (`OrthogonalConfig(max_coin=0.05, tranches=7, no_trade_band=0.0025, use_absorption_gate=True)`), run via `apex/strategies/run_studies.py`.
+- **Rule:** Exact causal 2-factor rolling OLS residuals (`beta_window=60`, lagged beta) against BTC & ETH on `cap_study.load_history()` (with fixed `seam_scale` volume). 50/50 cross-sectional z-score of 28d Residual Momentum IR and 30d Idiosyncratic Low-Vol, inverse-vol weighted, 5 % coin cap, net-capped, 7-tranche glide, `absorption_ratio_gate`, `apply_no_trade_band(0.0025)`.
+- **Costs:** 4.5 bp taker + 2/6 bp tiered slippage + Hyperliquid daily funding `F` + 100 bp causal delist penalty.
+- **Split:** Development `2023-06-13..2025-06-30`; Holdout `2025-07-01..2026-09-30` locked behind `HoldoutGuard` (`reports/orthogonal_factors_holdout_opened.txt`), opened once ONLY if development passes all bars.
+- **Control:** 50 deterministic cross-sectional weight-permutation draws.
+- **Development bar:** net Sharpe >= 0.75, Newey-West lag-7 t >= 2.0, double-cost Sharpe > 0, 1-day-late Sharpe > 0, above control mean + 2 sd, max DD < 20 %. Holdout bar: Sharpe >= 0.50, double-cost > 0, 1-day-late > 0, max DD < 15 %.
+- **One cluster, one trial.**
+
+## 144. `core_netted_combo` — Risk-Parity Netted Blend of `funding_persistence` + `orthogonal_factors` (Cluster 313, registered 2026-11-21 before any run)
+
+- **Engine:** `apex/strategies/portfolio_blender.py` (`BlendConfig(max_coin=0.05, max_gross=2.0, max_turnover=4.0, no_trade_band=0.0025)`), combining clusters 311 and 312 causally (`shift(1)` sleeve vol/corr risk parity) and netting coin weights before execution.
+- **Split:** Development `2024-02-01..2025-11-30`; Holdout `2025-12-01..2026-09-30` locked behind `HoldoutGuard` (`reports/core_netted_combo_holdout_opened.txt`), opened once ONLY if development passes all bars.
+- **Development bar:** net Sharpe >= 0.75, Newey-West lag-7 t >= 2.0, double-cost Sharpe > 0, 1-day-late Sharpe > 0, positive turnover reduction from cross-sleeve netting (`turnover_reduction_pct > 0`), max DD < 15 %, and Sharpe above the equal-weight average of its two standalone components.
+- **One cluster, one trial.**
+
+## 145. `carry_maker24` — 24-Hour Post-Only ALO Execution Alpha on Real Hyperliquid Tape (Cluster 314, registered 2026-11-21 before any run)
+
+- **Engine:** `apex/strategies/carry_maker24.py` (`Maker24Config(horizon_s=86400, queue_frac=0.50, reprice_bp=15.0, max_reprices=24)`), evaluated on real recorded `data/hl/tape/{bbo,trades}` from `2026-11-05` onward across top carry rebalance coins (BTC, ETH, SOL, HYPE, XRP, DOGE, AAVE, AVAX, SUI, LINK) on both buy and sell sides ($10,000 parent order per coin-day window).
+- **Pass bar:** mean `savings_bp > 1.5` bp per side vs immediate IOC taker benchmark with t >= 2.0 across coin-day windows, `maker_ratio >= 0.50`, and positive mean savings on BOTH buys and sells.
+- **One cluster, one trial.**
+
+Trial count goes to 314.
+
+### Development results, 2026-11-21 08:45–08:46 UTC: `funding_persistence` (142), `orthogonal_factors` (143), `core_netted_combo` (144), `carry_maker24` (145) — all four FAIL registered dev bars; holdouts stay unopened
+
+- **`funding_persistence` (142, cluster 311) FAILS development** (`2024-02-01..2025-11-30`, 669 days): net Sharpe `0.0805` (ann return `+1.02 %`, max DD `18.17 %`, NW lag-7 t `0.099`, DSR@314 `0.0003`, double-cost Sharpe `-0.3227`, 1d-late Sharpe `0.0359`, control `-0.4396 ± 0.5122`, ann turnover `53.77x`). Better than `cap_study` Monday carry at 5 % cap (`-0.99`), but fails the 0.75 Sharpe / double-cost / t >= 2.0 bars. **Holdout (`2025-12-01..2026-09-30`) stays unopened.**
+- **`orthogonal_factors` (143, cluster 312) FAILS development** (`2023-06-13..2025-06-30`, 749 days): net Sharpe `0.3973` (ann return `+9.95 %`, max DD `31.77 %`, NW lag-7 t `0.591`, DSR@314 `0.0007`, double-cost Sharpe `0.2919`, 1d-late Sharpe `0.3692`, beats control `-0.5954 ± 0.3264` by `+3.04 sd`, ann turnover `26.77x`). Positive at double cost and 1d late, and beats its permutation control strongly, but misses the 0.75 Sharpe / 20 % DD / t >= 2.0 bars standalone. **Holdout (`2025-07-01..2026-09-30`) stays unopened.**
+- **`core_netted_combo` (144, cluster 313) FAILS development** (`2024-02-01..2025-11-30`, 669 days): net Sharpe `0.7908` (ann return `+10.23 %`, max DD `16.07 %`, NW lag-7 t `1.095`, DSR@314 `0.0059`, double-cost Sharpe `0.5325`, 1d-late Sharpe `0.5849`, turnover reduction from cross-sleeve netting `25.46 %`). Clears the 0.75 Sharpe, double-cost, 1d-late, netting-reduction, and beat-component-average (`0.3901`) bars, but misses `max_dd < 15 %` (by 1.07 pp) and `newey_west_t >= 2.0` over the 1.83-year dev window. **Holdout (`2025-12-01..2026-09-30`) stays unopened.** Important finding: cross-sleeve netting + orthogonal factors turned the exact `2024-02..2025-11` carry-loss regime from `-12.6 %/yr` (`cap_study` 5 % cap) to `+10.23 %/yr` net (double-cost Sharpe `+0.53`).
+- **`carry_maker24` (145, cluster 314) FAILS real-tape bar** (13 days, 258 coin-day windows across 10 coins × 2 sides on real `data/hl/tape/{bbo,trades}`): mean savings `-0.189 bp` (`t = -0.246`), **median savings `+5.149 bp`**, maker ratio `1.000`, mean passive IS `7.139 bp` vs taker IS `6.949 bp`, buy mean `-2.745 bp`, sell mean `+2.366 bp`. Fails `mean_savings_bp > 1.5`, `t >= 2.0`, and positive mean on both sides. **Microstructure lesson:** naive 15 bp reprice chasing on passive ALO orders saves `+5.15 bp` on the median window, but right-tail adverse selection / price runaways (especially on buys during fast rallies) wipe out the mean. Any future maker algorithm must cap chase distance or abort/cross early on adverse mid drift rather than blindly chasing 24 reprices.

@@ -65,9 +65,18 @@ def _get(url: str, params: Optional[dict] = None, timeout: float = TIMEOUT_S):
 
 def _post(url: str, body: dict, timeout: float = TIMEOUT_S):
     import requests
+    from . import ratelimit as rl
+    is_hl = "hyperliquid" in (url or "")
+    if is_hl:
+        rl.acquire(rl.info_weight(body), "research", rl.bucket_for(url))
     r = requests.post(url, json=body, timeout=timeout)
     r.raise_for_status()
-    return r.json()
+    ans = r.json()
+    if is_hl and isinstance(ans, list):
+        extra = rl.items_weight(body, len(ans))
+        if extra:
+            rl.charge(extra, rl.bucket_for(url))
+    return ans
 
 
 def _f(x) -> Optional[float]:

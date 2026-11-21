@@ -43,7 +43,9 @@ def test_a_normal_cycle_passes_and_every_order_gets_a_ticket_and_a_count(tmp_pat
     lines = (tmp_path / og.TICKETS).read_text(encoding="utf-8").splitlines()
     assert len(lines) == 4 and "3 order(s)" in lines[0] and all("PASS" in ln for ln in lines[1:])
     assert "SELL 1 ETH" in lines[1] and "reduce-only, cuts a long" in lines[1] and "opens a long toward +0.0200" in lines[2]
-    assert json.loads((tmp_path / og.GATE_FILE).read_text(encoding="utf-8")) == {"day": "2026-11-12", "orders": 3, "at": NOW.isoformat()}
+    saved = json.loads((tmp_path / og.GATE_FILE).read_text(encoding="utf-8"))
+    assert {k: saved[k] for k in ("day", "orders", "at")} == {"day": "2026-11-12", "orders": 3, "at": NOW.isoformat()}
+    assert len(saved["recent"]) == 1 and saved["recent"][0][1] == 3
 
 
 @pytest.mark.parametrize("bad", [o("BTC", 1, float("nan")), o("BTC", 0, 1.0), o("BTC", 1, 1.0, mid=0.0), o("", 1, 1.0),

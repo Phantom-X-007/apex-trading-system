@@ -45,10 +45,22 @@ GATE_FILE = "order_gate.json"
 TICKETS = "tickets.log"
 # Thresholds, set 2026-11-12 from every journal in state/hl_core_exec (docs/HL_EDGE.md has the replay). The largest seen, against each:
 MAX_ORDERS_CYCLE = 200        # 72 orders in one cycle (stack_max paper), 50 on the testnet copy
+MAX_ORDERS_MINUTE = 200       # OMS M4: rolling 60-second cap on opening submissions (stops runaway retry loops)
+MINUTE_WINDOW_S = 60.0
 MAX_ORDERS_DAY = 1200         # 392 orders in one UTC day (the stack_max testnet copy on 2026-11-11, its paper shadow legs counted)
 MAX_ORDER_EQUITY = 0.40       # 0.148 of equity in one order on any coin but the hedge (stack_max paper); hl_core's coin cap is 0.40
 DAY_LOSS_SOFT = 0.5           # of the runner's day-loss limit: 4 % for the stacks (limit 8 %), 1.5 % for hl_core (3 %). Worst day seen 0.9 %
 TOL = 1e-6
+
+
+def _now_epoch_s(now) -> float:
+    """UTC epoch seconds for `now` (naive timestamps are UTC per GROUND_TRUTH)."""
+    ts = now.timestamp() if getattr(now, "tzinfo", None) is not None else now.replace(tzinfo=None).timestamp()
+    # pandas Timestamp.timestamp() interprets naive as UTC; stdlib datetime.timestamp() uses local time.
+    if type(now).__module__.startswith("datetime") and getattr(now, "tzinfo", None) is None:
+        from datetime import timezone
+        return float(now.replace(tzinfo=timezone.utc).timestamp())
+    return float(ts)
 
 
 def _finite_pos(x) -> bool:
@@ -80,57 +92,100 @@ class OrderGate:
     def __init__(self, state: Path, now, max_coin: float, day_start: Optional[float], max_day: float, hedge_coin: str = "HYPE",
                  spot_qty: Optional[float] = 0.0, label: str = "", venue: str = "",
                  max_orders_cycle: Optional[int] = None, max_orders_day: Optional[int] = None,
-                 max_order_equity: Optional[float] = None, day_loss_soft: Optional[float] = None):
+                 max_order_equity: Optional[float] = None, day_loss_soft: Optional[float] = None,
+                 max_orders_minute: Optional[int] = None):
         self.state, self.now, self.max_coin, self.day_start, self.max_day = Path(state), now, float(max_coin), day_start, float(max_day)
         self.hedge_coin, self.spot_qty, self.label, self.venue = hedge_coin, spot_qty, label or str(state), venue
         self.max_orders_cycle = int(MAX_ORDERS_CYCLE if max_orders_cycle is None else max_orders_cycle)      # the module's figures, read now
+        self.max_orders_minute = int(MAX_ORDERS_MINUTE if max_orders_minute is None else max_orders_minute)
         self.max_orders_day = int(MAX_ORDERS_DAY if max_orders_day is None else max_orders_day)
         self.max_order_equity = float(MAX_ORDER_EQUITY if max_order_equity is None else max_order_equity)
         self.day_loss_soft = float(DAY_LOSS_SOFT if day_loss_soft is None else day_loss_soft)
         self.day = str(now.date())
+        self._now_s = _now_epoch_s(now)
         self._count: Optional[int] = None
+        self._recent: Optional[List[List[float]]] = None
         self._note = ""
         self.venue_skipped: Dict[str, str] = {}             # {coin: why}, orders the venue cannot take, set by the Executioner before check
         self._reserved = 0
 
-    # ------------------------------------------------------------------ the day's count
+    # ------------------------------------------------------------------ the day's and minute's counts
+    def _load_counts(self) -> None:
+        if self._count is not None:
+            return
+        try:
+            path = self.state / GATE_FILE
+            if not path.exists():
+                self._count = 0
+                self._recent = []
+            else:
+                d = _load(path)
+                stored_day, count = d["day"], d["orders"]
+                if (type(count) is not int or count < 0 or not isinstance(stored_day, str)
+                        or date.fromisoformat(stored_day).isoformat() != stored_day or stored_day > self.day):
+                    raise ValueError("invalid counter or UTC day")
+                self._count = count if stored_day == self.day else 0
+                raw_recent = d.get("recent", [])
+                if not isinstance(raw_recent, list):
+                    raise ValueError("invalid recent counter")
+                cutoff = self._now_s - MINUTE_WINDOW_S
+                kept: List[List[float]] = []
+                for item in raw_recent:
+                    if not (isinstance(item, list) and len(item) == 2):
+                        raise ValueError("invalid recent entry")
+                    ts, cnt = item
+                    if not (isinstance(ts, (int, float)) and math.isfinite(float(ts)) and type(cnt) is int and cnt >= 0):
+                        raise ValueError("invalid recent entry values")
+                    if float(ts) > cutoff and cnt > 0:
+                        kept.append([float(ts), cnt])
+                self._recent = kept
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as e:
+            self._count = self.max_orders_day
+            self._recent = [[self._now_s, self.max_orders_minute]]
+            self._note = f"day count unreadable ({type(e).__name__}), so the rest of {self.day} is reductions only"
+
     def sent_today(self) -> int:
         """Orders sent this UTC day before this cycle. An unreadable count is taken as the cap, so the rest of the day is reductions only."""
-        if self._count is None:
-            try:
-                path = self.state / GATE_FILE
-                if not path.exists():
-                    self._count = 0
-                else:
-                    d = _load(path)
-                    stored_day, count = d["day"], d["orders"]
-                    if (type(count) is not int or count < 0 or not isinstance(stored_day, str)
-                            or date.fromisoformat(stored_day).isoformat() != stored_day or stored_day > self.day):
-                        raise ValueError("invalid counter or UTC day")
-                    self._count = count if stored_day == self.day else 0
-            except (OSError, ValueError, TypeError, AttributeError, KeyError) as e:
-                self._count = self.max_orders_day
-                self._note = f"day count unreadable ({type(e).__name__}), so the rest of {self.day} is reductions only"
-        return self._count
+        self._load_counts()
+        return int(self._count or 0)
+
+    def sent_minute(self) -> int:
+        """Submissions reserved within the trailing MINUTE_WINDOW_S seconds (OMS M4)."""
+        self._load_counts()
+        return sum(int(cnt) for _, cnt in (self._recent or []))
 
     def record(self, sent: Iterable, submission_counts: Optional[Mapping[str, int]] = None) -> int:
-        """Adds orders to the day's count, before they go, so a crash part way overcounts rather than under. Returns the new count."""
-        n = self.sent_today() + sum(1 if submission_counts is None else submission_counts[o.cloid] for o in sent)
+        """Adds orders to the day's and minute's counts, before they go, so a crash part way overcounts rather than under. Returns the new day count."""
+        added = sum(1 if submission_counts is None else submission_counts[o.cloid] for o in sent)
+        n = self.sent_today() + added
+        recent = list(self._recent or [])
+        if added > 0:
+            recent.append([round(self._now_s, 3), int(added)])
         self.state.mkdir(parents=True, exist_ok=True)
-        _save(self.state / GATE_FILE, {"day": self.day, "orders": n, "at": self.now.isoformat()})
+        _save(self.state / GATE_FILE, {"day": self.day, "orders": n, "at": self.now.isoformat(), "recent": recent})
         self._count = n
+        self._recent = recent
         return n
 
     def release(self, n: int) -> int:
         """Takes back up to n of this cycle's reserved submissions that the venue skipped at submit (under its minimum), so they are not
-        counted as sent. Never more than this cycle reserved. Returns the new count."""
+        counted as sent. Never more than this cycle reserved. Returns the new day count."""
         k = min(max(int(n), 0), self._reserved)
         if not k:
             return self.sent_today()
         self._reserved -= k
         n2 = max(self.sent_today() - k, 0)
-        _save(self.state / GATE_FILE, {"day": self.day, "orders": n2, "at": self.now.isoformat()})
+        recent = [list(x) for x in (self._recent or [])]
+        rem = k
+        while rem > 0 and recent:
+            take = min(rem, int(recent[-1][1]))
+            recent[-1][1] = int(recent[-1][1]) - take
+            rem -= take
+            if recent[-1][1] <= 0:
+                recent.pop()
+        _save(self.state / GATE_FILE, {"day": self.day, "orders": n2, "at": self.now.isoformat(), "recent": recent})
         self._count = n2
+        self._recent = recent
         return n2
 
     # ------------------------------------------------------------------ the checks
@@ -160,6 +215,7 @@ class OrderGate:
         cycle_id = getattr(d, "cycle_id", "")
         eq_ok = _finite_pos(equity)
         before = self.sent_today()
+        before_min = self.sent_minute()
         loss = self.day_loss(equity)
         soft = self.day_loss_soft * self.max_day
         whole: List[str] = []                                  # reasons that hold every opening order in the cycle
@@ -193,6 +249,9 @@ class OrderGate:
                     if before + reserved + counts[o.cloid] > self.max_orders_day:
                         why.append(f"day count: {before} submissions reserved on {self.day}, {reserved} passed in this cycle and "
                                    f"{counts[o.cloid]} needed for this order, the cap is {self.max_orders_day}")
+                    if before_min + reserved + counts[o.cloid] > self.max_orders_minute:
+                        why.append(f"minute count: {before_min} submissions in the last {int(MINUTE_WINDOW_S)}s, {reserved} passed in this cycle and "
+                                   f"{counts[o.cloid]} needed for this order, the cap is {self.max_orders_minute}")
                     if o.coin in opened:
                         why.append(f"duplicate: a second opening order on {o.coin} in this cycle")
                     if o.coin != self.hedge_coin and eq_ok and usd > self.max_order_equity * equity * (1 + TOL):
@@ -232,6 +291,7 @@ class OrderGate:
         sent = self.record(passed, counts)    # reserve all children before submission; failed writes leave reductions only
         self._reserved = reserved
         summary = {"checked": len(orders), "passed": len(passed), "blocked": blocked, "sent_today_before": before, "sent_today": sent,
+                   "sent_minute_before": before_min, "sent_minute": self.sent_minute(),
                    "submissions_planned": planned_submissions, "submissions_reserved": reserved,
                    "day_loss": None if loss is None else round(loss, 5), "day_loss_soft": round(soft, 5)}
         return passed, blocked, summary

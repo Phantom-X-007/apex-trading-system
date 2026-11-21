@@ -63,7 +63,10 @@ def all_rates(post: Callable = requests.post) -> Dict[str, float]:
 
 def builder_rates(post: Callable = requests.post) -> Dict[str, float]:
     """The builder dex's funding rates an hour. A market with no rate in the answer is left out (unknown), not read as 0."""
-    r = post(hx.HL_MAINNET_INFO, json={"type": "metaAndAssetCtxs", "dex": "xyz"}, timeout=15)
+    from .. import ratelimit as rl
+    body = {"type": "metaAndAssetCtxs", "dex": "xyz"}
+    rl.acquire(rl.info_weight(body), "trade")
+    r = post(hx.HL_MAINNET_INFO, json=body, timeout=15)
     r.raise_for_status()
     meta, ctx = r.json()
     return {u["name"]: v for u, c in zip(meta["universe"], ctx) if (v := se._rate(c)) is not None}

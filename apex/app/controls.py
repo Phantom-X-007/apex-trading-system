@@ -668,6 +668,15 @@ def a_portfolio(p: dict) -> dict:
     raise Refusal(f"unknown portfolio action {what!r}")
 
 
+def _a8_lift_phrase(phrase: str, p: dict) -> Optional[str]:
+    """Audit A8 (opt-in via APEX_A8_CONFIRM_LIFT=1): require a typed phrase to lift mainnet HALT/FLATTEN while keeping setting instant."""
+    if p.get("value"):
+        return None
+    if os.environ.get("APEX_A8_CONFIRM_LIFT", "").strip().lower() in ("1", "true", "yes"):
+        return phrase
+    return None
+
+
 ACTIONS: Dict[str, dict] = {
     "alerts": {"fn": a_alerts, "level": lambda p: SAFE, "confirm": None},
     "portfolio": {"fn": a_portfolio, "level": lambda p: SAFE, "confirm": None},
@@ -694,9 +703,10 @@ ACTIONS: Dict[str, dict] = {
     "mainnet.config": {"fn": a_mainnet_config, "level": lambda p: CAUTION, "confirm": None},
     "mainnet.arm": {"fn": a_mainnet_arm, "level": lambda p: DANGER, "confirm": lambda p: _mn().arm_phrase()},
     "mainnet.disarm": {"fn": a_mainnet_disarm, "level": lambda p: SAFE, "confirm": None},
-    "mainnet.halt": {"fn": a_mainnet_halt, "level": lambda p: SAFE if p.get("value") else CAUTION, "confirm": None},
+    "mainnet.halt": {"fn": a_mainnet_halt, "level": lambda p: SAFE if p.get("value") else CAUTION,
+                     "confirm": lambda p: _a8_lift_phrase("LIFT HALT MAINNET", p)},
     "mainnet.flatten": {"fn": a_mainnet_flatten, "level": lambda p: DANGER if p.get("value") else CAUTION,
-                        "confirm": lambda p: "FLATTEN MAINNET" if p.get("value") else None},
+                        "confirm": lambda p: "FLATTEN MAINNET" if p.get("value") else _a8_lift_phrase("LIFT FLATTEN MAINNET", p)},
     "mainnet.approve": {"fn": a_mainnet_approve, "level": lambda p: DANGER, "confirm": lambda p: f"APPROVE {p.get('target')}"},
 }
 
