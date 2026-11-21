@@ -118,7 +118,8 @@ are made again below.
    branch **evidence** (Current branch, evidence).
 5. In File Explorer, copy the folder `state` from `apex-evidence` into the `apex` folder. Then, in the `apex` folder, run
    `python scripts/evidence_backup.py --unpack state`: a file over 50 MB (in time, the ledger) is kept in the copy compressed, as
-   `<name>.gz`, and this puts it back under its own name (it says how many; none is fine).
+   `<name>.evidence.gz`, and this puts it back under its own name. It says how many; none is fine only while no file in `state` ends in
+   `.evidence.gz`.
 6. In `apex\state\mainnet`, delete the file `ARMED` if there is one. An arming never travels to another machine.
 7. Double-click `APEX Install Tasks.bat`. Then open the app (`APEX Control Center.bat`): it makes a new owner token. On the **Phones** page
    send your link to your phone again and set up phone alerts again; remake team view-only links if you use them.

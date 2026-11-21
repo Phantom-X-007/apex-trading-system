@@ -81,3 +81,14 @@ def test_the_yield_bar_still_fails_a_book_under_cash():
     r = pd.Series(1e-4 + rng.normal(0, 1e-5, len(i)), index=i)            # about 3.7 % a year, positive every day
     assert hl_shadow.verdict_floor(r)["verdict"] == "CANDIDATE"
     assert hl_shadow.verdict_yield(r)["verdict"] == "FAILED"
+
+
+def test_the_review_report_says_pass_only_where_the_verdict_would():
+    """apex/fund/review.py judges on the same constants; a book the added bar holds at COLLECTING is NOT YET there, not PASS."""
+    from apex.fund import review
+    rule = review.registered_rule("hl_core") or review.registered_rule("multi_10")
+    rng = np.random.default_rng(5)
+    weak = _days(rng.normal(0.0008, 0.003, 84))                           # +1.8 % in 12 weeks: meets the 4 % bar, PSR 0.77
+    assert hl_shadow.verdict_core(weak)["verdict"] == "COLLECTING" and review.judge(weak, rule) == "NOT YET"
+    strong = _days(np.random.default_rng(6).normal(0.003, 0.003, 84))
+    assert review.judge(strong, rule) == "PASS"

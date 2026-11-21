@@ -12,8 +12,9 @@ state/testnet* folders is ever copied (the testnet launcher with its key, the ge
 records (state/hl_core_exec/<runner>/testnet/: journal, fills, owned positions, reconcile, in-flight orders, exchange stops) are copied
 since 2026-11-21 (audit Y08): they are the only record of real fills, which the mainnet decision rests on, and hold no key (the runner
 reads its key from the environment); the account's public address is in them, and the evidence repository is private.
-A file over 50 MB is copied gzip-compressed as <name>.gz when that fits under 50 MB (audit Y09: the ledger grows about 0.34 MiB a day and
-passes 50 MB around 2027-04); manifest.json lists those under "compressed", and `--unpack <folder>` restores them. Only a file that is
+A file over 50 MB is copied gzip-compressed as <name>.evidence.gz when that fits under 50 MB (audit Y09: the ledger grows about 0.34 MiB a day and
+passes 50 MB around 2027-04); manifest.json lists those under "compressed", and `--unpack <folder>` restores every *.evidence.gz in a
+state folder, wherever it was copied to. Only a file that is
 still over 50 MB compressed is left out.
 The remote is the trading checkout's origin, or APEX_EVIDENCE_REMOTE (a server, whose checkout came from a git bundle, sets it).
 
@@ -83,7 +84,7 @@ SKIP_INFIX = ("run.ps1", ".env")
 SKIP_FILES = ("app/token", "app/viewers.json", "app/remote.json", "app/alerts.json", "app/backup_status.json", "app/backup_force")
 # The handover's list is state/app/token*: the token and any copy of it (token.bak, token.old) by its start, in app/ only.
 SKIP_PREFIXES = ("app/token",)
-PACKED = ".gz"                        # a file over MAX_BYTES is stored as <name>.gz, listed in the manifest's "compressed"
+PACKED = ".evidence.gz"               # a file over MAX_BYTES is stored as <name>.evidence.gz: a name no recorder uses, so a restore finds it alone
 
 
 def state_dir() -> Path:
@@ -137,7 +138,7 @@ def plan(src: Optional[Path] = None):
 
 
 def pack(big, src: Optional[Path] = None, work: Optional[Path] = None):
-    """Compress each file over MAX_BYTES into work as <name>.gz (no name or time in the header, so the same file gives the same bytes and
+    """Compress each file over MAX_BYTES into work as <name>.evidence.gz (no name or time in the header, so the same file gives the same bytes and
     an unchanged file is an unchanged commit). Returns (packed as (relative .gz path, size, the .gz file), still too big)."""
     src = state_dir() if src is None else src
     work = Path(tempfile.mkdtemp(prefix="apex_pack_")) if work is None else work
@@ -161,27 +162,18 @@ def pack(big, src: Optional[Path] = None, work: Optional[Path] = None):
 
 
 def unpack(folder: Path) -> list:
-    """After a restore: each file the manifest (next to the restored state folder, or in it) lists as compressed is written back
-    under its own name and its .gz removed. Returns the files restored."""
+    """After a restore: every <name>.evidence.gz under the state folder is written back as <name> and removed. It needs no manifest, so
+    it works on a state folder copied out of the evidence checkout on its own. Returns the files restored (relative to folder)."""
     folder = Path(folder)
-    man = {}
-    for m in (folder.parent / MANIFEST, folder / MANIFEST):
-        try:
-            man = json.loads(m.read_text(encoding="utf-8"))
-            break
-        except (OSError, ValueError):
-            continue
     done = []
-    for rel in man.get("compressed") or []:
-        gz = folder / (rel + PACKED)
-        if Path(rel).is_absolute() or ".." in Path(rel).parts or not gz.exists():
-            continue
-        tmp = (folder / rel).with_name(Path(rel).name + ".unpack.tmp")
+    for gz in sorted(folder.rglob("*" + PACKED)):
+        out = gz.with_name(gz.name[:-len(PACKED)])
+        tmp = out.with_name(out.name + ".unpack.tmp")
         with gzip.open(gz, "rb") as fi, open(tmp, "wb") as fo:
             shutil.copyfileobj(fi, fo, 2**20)
-        os.replace(tmp, folder / rel)
+        os.replace(tmp, out)
         gz.unlink()
-        done.append(rel)
+        done.append(out.relative_to(folder).as_posix())
     return done
 
 
@@ -236,7 +228,8 @@ def ensure_repo():
             git("reset", "--hard", f"origin/{BRANCH}")      # brings the last pushed manifest, so a new PC is checked against it
         (DEST / "README.md").write_text(
             "# APEX forward evidence\n\nData only: a daily copy of the trading checkout's git-ignored `state/` folder, made by\n"
-            "`scripts/evidence_backup.py`. No code, no testnet launcher, no keys. Verify the ledger with\n"
+            "`scripts/evidence_backup.py`. No code, no testnet launcher, no keys. A file over 50 MB is stored as <name>.evidence.gz:\n"
+            "run `python scripts/evidence_backup.py --unpack <this folder>/state` first. Verify the ledger with\n"
             "`python -m apex.fund.ledger_verify <this folder>/state/ledger --online` from the code branch.\n", encoding="utf-8")
     elif git("remote", "get-url", "origin").stdout.strip() != origin_url():
         raise SystemExit(f"{DEST} has a different origin than the trading checkout; refusing")
@@ -295,7 +288,7 @@ def sync(keep, packed=()) -> int:
 
 def write_manifest(files: int, total: int, stamp: str, compressed=()) -> None:
     """Rewritten only when the count, size or compressed list changed, so an unchanged state/ stays an unchanged commit. compressed: the
-    state/-relative paths stored as <path>.gz (the key is left out when there are none, as before)."""
+    state/-relative paths stored as <path>.evidence.gz (the key is left out when there are none, as before)."""
     p = DEST / MANIFEST
     try:
         old = json.loads(p.read_text(encoding="utf-8"))

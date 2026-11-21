@@ -305,11 +305,11 @@ def test_a_ledger_over_50_mb_is_copied_compressed_and_the_run_is_ok(world):
     rec = eb.push(NOW)
     assert rec["ok"] is True and rec["skipped"] == [] and rec["error"] is None and rec["files"] == 4
     pushed = _pushed(world)
-    assert "state/ledger/ledger.jsonl.gz" in pushed and "state/ledger/ledger.jsonl" not in pushed
+    assert "state/ledger/ledger.jsonl.evidence.gz" in pushed and "state/ledger/ledger.jsonl" not in pushed
     man = json.loads((world["dest"] / "manifest.json").read_text())
     assert man["compressed"] == ["ledger/ledger.jsonl"] and man["files"] == 4
     import gzip
-    assert gzip.decompress((world["dest"] / "state" / "ledger" / "ledger.jsonl.gz").read_bytes()) == body
+    assert gzip.decompress((world["dest"] / "state" / "ledger" / "ledger.jsonl.evidence.gz").read_bytes()) == body
     # unchanged state: the same compressed bytes, so no new commit
     head = _git("--git-dir", str(world["origin"]), "rev-parse", "evidence", cwd=world["root"]).stdout
     assert eb.push(NOW + timedelta(hours=1))["ok"]
@@ -319,12 +319,16 @@ def test_a_ledger_over_50_mb_is_copied_compressed_and_the_run_is_ok(world):
 def test_a_restore_unpacks_the_compressed_ledger_to_its_own_name(world, tmp_path):
     body = _ledger(world, 51)
     assert eb.push(NOW)["ok"]
-    restored = tmp_path / "restore"
-    _git("clone", "-q", "-b", "evidence", str(world["origin"]), str(restored), cwd=tmp_path)
-    assert eb.main(["--unpack", str(restored / "state")]) == 0
-    assert (restored / "state" / "ledger" / "ledger.jsonl").read_bytes() == body
-    assert not (restored / "state" / "ledger" / "ledger.jsonl.gz").exists()
-    assert eb.unpack(restored / "state") == []                             # a second run finds nothing left to do
+    clone = tmp_path / "apex-evidence"
+    _git("clone", "-q", "-b", "evidence", str(world["origin"]), str(clone), cwd=tmp_path)
+    import shutil
+    restored = tmp_path / "new_pc" / "apex" / "state"                     # RUNBOOK step 5: state alone is copied out, the manifest stays behind
+    shutil.copytree(clone / "state", restored)
+    assert not (restored.parent / "manifest.json").exists() and not (restored / "manifest.json").exists()
+    assert eb.main(["--unpack", str(restored)]) == 0
+    assert (restored / "ledger" / "ledger.jsonl").read_bytes() == body
+    assert not (restored / "ledger" / "ledger.jsonl.evidence.gz").exists()
+    assert eb.unpack(restored) == []                                       # a second run finds nothing left to do
 
 
 def test_a_file_still_over_the_cap_compressed_or_next_to_a_real_gz_is_left_out_and_fails(world, monkeypatch):
@@ -333,7 +337,7 @@ def test_a_file_still_over_the_cap_compressed_or_next_to_a_real_gz_is_left_out_a
     (world["root"] / "state" / "fund").mkdir(parents=True)
     (world["root"] / "state" / "fund" / "noise.bin").write_bytes(np.random.default_rng(1).bytes(5000))    # does not compress
     (world["root"] / "state" / "fund" / "log.txt").write_bytes(b"a" * 5000)                               # would compress, but
-    (world["root"] / "state" / "fund" / "log.txt.gz").write_bytes(b"its own file")                        # its .gz name is taken
+    (world["root"] / "state" / "fund" / "log.txt.evidence.gz").write_bytes(b"its own file")               # its packed name is taken
     rec = eb.push(NOW)
     assert rec["ok"] is False and sorted(s["path"] for s in rec["skipped"]) == ["state/fund/log.txt", "state/fund/noise.bin"]
-    assert (world["dest"] / "state" / "fund" / "log.txt.gz").read_bytes() == b"its own file"
+    assert (world["dest"] / "state" / "fund" / "log.txt.evidence.gz").read_bytes() == b"its own file"

@@ -382,7 +382,7 @@ V2_GUIDE: Dict[str, dict] = {
         ],
         "red": [
             ["A FAILED verdict or a 'failed' tested pill", "That idea did not earn its place. It is dropped by the rules, not by you. If it is in a live stack, tell whoever runs the research."],
-            ["COLLECTING", "Amber means it is still being watched. Wait: the verdict arrives at 12 or 26 weeks."],
+            ["COLLECTING", "Amber means it is still being watched. Wait: the verdict arrives at 12 or 26 weeks; a book that meets its bar on a record too short to tell luck from edge waits for the next look (26 or 52 weeks)."],
             ["'unverified' or 'not triaged'", "A detail not yet confirmed, or an idea no reviewer has scored yet. Nothing breaks."],
             ["A strategy in a live stack losing money", "Look at Risk first. Strategies lose in some weeks by design; the system's own limits act before you need to."],
         ],
