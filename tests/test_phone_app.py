@@ -162,3 +162,103 @@ def test_phone_diag_redacts_secrets_and_summarizes_peers():
     assert peers[0]["os"] == "macOS" and peers[0]["online"] is True
     assert peers[1]["os"] == "iOS" and peers[1]["online"] is False
     assert peers[1]["last_seen"] == "2026-11-18T01:02:22Z"
+
+
+def test_v2_app_js_syntax_and_sw_registration():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    v2_js = STATIC / "v2" / "app.js"
+    r = subprocess.run([node, "--check", str(v2_js)], capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, r.stderr
+    txt = v2_js.read_text(encoding="utf-8")
+    assert 'navigator.serviceWorker.register("/sw.js"' in txt
+    assert '"/api/kill_status"' in txt
+    assert "Open legs without a recorded stop (A17)" in txt
+
+
+def test_server_phone_v2_token_samesite_lax_manifest_kill_status_and_a11_a12(monkeypatch, tmp_path):
+    import threading
+    import urllib.request
+    import urllib.error
+    from apex.app import server as S, remote as R, data as D
+
+    tok = "a" * 40
+    monkeypatch.setattr(R, "hosts", lambda: ["apex-pc.tailtest.ts.net"])
+    srv = S.App(("127.0.0.1", 0), tok)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    try:
+        # 1. Phone visit to /v2/?t=<tok> returns 200 v2 HTML + SameSite=Lax; Secure cookie
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v2/?t={tok}", headers={"Host": "apex-pc.tailtest.ts.net"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = r.read().decode("utf-8")
+            cookie = r.headers.get("Set-Cookie", "")
+            assert r.status == 200
+            assert "APEX Control Center 2.0" in body
+            assert "SameSite=Lax" in cookie and "Secure" in cookie
+
+        # 2. Local visit to /v2/?t=<tok> returns 303 redirect to /v2/
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        opener = urllib.request.build_opener(NoRedirect())
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            opener.open(f"http://127.0.0.1:{port}/v2/?t={tok}", timeout=5)
+        assert ei.value.code == 303
+        assert ei.value.headers.get("Location") == "/v2/"
+
+        # 3. /manifest.webmanifest?start=v2 sets start_url to /v2/?t=<tok>
+        req_m = urllib.request.Request(f"http://127.0.0.1:{port}/manifest.webmanifest?start=v2", headers={"Cookie": f"{S.COOKIE}={tok}"})
+        with urllib.request.urlopen(req_m, timeout=5) as r:
+            man = json.loads(r.read().decode("utf-8"))
+            assert man["start_url"] == f"/v2/?t={tok}"
+
+        # 4. Audit A11: /static/v2/DATA_MAP.md is refused (404)
+        with pytest.raises(urllib.error.HTTPError) as e_md:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/static/v2/DATA_MAP.md", timeout=5)
+        assert e_md.value.code == 404
+
+        # 5. Audit A9: /api/kill_status returns structured kill-path snapshot
+        req_ks = urllib.request.Request(f"http://127.0.0.1:{port}/api/kill_status", headers={"X-APEX-Token": tok})
+        with urllib.request.urlopen(req_ks, timeout=5) as r:
+            ks = json.loads(r.read().decode("utf-8"))
+            assert "mainnet" in ks and "testnet" in ks and "emergency_runbook" in ks
+            assert len(ks["emergency_runbook"]) >= 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 6. Audit A12: for_viewer scrubs D.ROOT paths
+    masked = S.for_viewer("/api/research", {"trace": f"File {D.ROOT}/apex/foo.py failed"})
+    assert str(D.ROOT) not in masked["trace"]
+    assert "<apex>" in masked["trace"]
+
+
+def test_controls_audits_a13_a14_a19(monkeypatch, tmp_path):
+    from apex.app import controls as C
+    audit_file = tmp_path / "audit.jsonl"
+    monkeypatch.setattr(C, "AUDIT", audit_file)
+
+    # A14: string "false" must be refused on mainnet.halt
+    r1 = C.execute("mainnet.halt", {"value": "false"})
+    assert r1["ok"] is False and "true or false" in r1["error"]
+
+    # A13: unexpected RuntimeError in a control action is caught and audited
+    monkeypatch.setitem(C.ACTIONS, "_test_boom", {"fn": lambda p: (_ for _ in ()).throw(RuntimeError("boom")), "level": lambda p: C.SAFE, "confirm": None})
+    r2 = C.execute("_test_boom", {})
+    assert r2["ok"] is False and r2["error"] == "RuntimeError"
+
+    # A19: heartbeat URL is scrubbed from audit.jsonl
+    from apex import alert_config as AC
+    monkeypatch.setattr(AC, "load", lambda: {})
+    monkeypatch.setattr(AC, "save", lambda cfg: None)
+    secret_hb = "https://hc-ping.com/super-secret-uuid-9999"
+    r3 = C.execute("alerts", {"value": "heartbeat", "target": secret_hb})
+    assert r3["ok"] is True
+    log_txt = audit_file.read_text(encoding="utf-8")
+    assert "super-secret-uuid-9999" not in log_txt
+    assert "(kept out of the audit)" in log_txt
+    assert "_test_boom" in log_txt
+

@@ -559,12 +559,19 @@ def _mn_path(rel: Path) -> Path:
     return rel if Path(rel).is_absolute() else D.ROOT / rel
 
 
+def _strict_bool(v: Any) -> bool:
+    """Audit A14: reject non-boolean values (e.g. 'false') instead of Python truthiness."""
+    if not isinstance(v, bool):
+        raise Refusal("value must be true or false")
+    return v
+
+
 def a_mainnet_halt(p: dict) -> dict:
-    return _flag(_mn_path(_mn().HALT), bool(p.get("value")), "mainnet HALT from the Control Center")
+    return _flag(_mn_path(_mn().HALT), _strict_bool(p.get("value")), "mainnet HALT from the Control Center")
 
 
 def a_mainnet_flatten(p: dict) -> dict:
-    return _flag(_mn_path(_mn().FLATTEN), bool(p.get("value")), "mainnet FLATTEN from the Control Center")
+    return _flag(_mn_path(_mn().FLATTEN), _strict_bool(p.get("value")), "mainnet FLATTEN from the Control Center")
 
 
 def a_dynamic_mode(p: dict) -> dict:
@@ -722,6 +729,9 @@ def execute(action: str, params: dict, client: str = "") -> dict:
         return res
     spec = ACTIONS.get(action)
     safe_params = {k: v for k, v in (params or {}).items() if k != "confirm"}
+    if action == "alerts" and safe_params.get("value") == "heartbeat" and safe_params.get("target"):
+        # Audit A19: keep the offline-watchdog capability URL out of audit.jsonl (same as ntfy topic)
+        safe_params = {**safe_params, "target": "(kept out of the audit)"}
     if spec is None:
         res = {"ok": False, "error": f"unknown action {action!r}"}
         audit({"action": action, "params": safe_params, "client": client, **res})
@@ -739,6 +749,8 @@ def execute(action: str, params: dict, client: str = "") -> dict:
         res = {"ok": False, "error": str(e), "level": level}
     except OSError as e:                                   # a failed request's text carries its URL, and an alert's URL is the private topic
         res = {"ok": False, "error": type(e).__name__ + (f" (HTTP {e.response.status_code})" if getattr(getattr(e, "response", None), "status_code", None) else ""), "level": level}
+    except Exception as e:                                 # Audit A13: unexpected control failures are still audited with their action & error type
+        res = {"ok": False, "error": type(e).__name__, "level": level}
     kept = dict(res)
     if isinstance(kept.get("result"), dict) and "topic" in kept["result"]:
         kept["result"] = {**kept["result"], "topic": "(kept out of the audit)"}        # the owner sees it; the audit file never holds it (review, 2026-11-18)
