@@ -25,6 +25,7 @@ from .backtest.metrics import sharpe
 from .hl_data import _candles, _funding, post
 from .hl_edge import TARGET_VOL, _show, balanced, report
 from .portfolio import vol_target
+from .validation.holdout import open_once
 
 ROOT = Path("data/hl/xyz")
 DEXES = ("xyz", "io", "para")          # the only builder dexes with volume on 2026-11-06
@@ -713,11 +714,7 @@ def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
     if open_holdout:
         if not out.get(open_holdout):
             raise SystemExit(f"{open_holdout} did not pass development, so its holdout stays locked")
-        OPENED.parent.mkdir(parents=True, exist_ok=True)
-        if OPENED.exists() and open_holdout in OPENED.read_text(encoding="utf-8").split():
-            print(f"note: {open_holdout}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-        with open(OPENED, "a", encoding="utf-8") as f:
-            f.write(open_holdout + "\n")
+        open_once(open_holdout, OPENED, __file__)
         _judge(open_holdout, t[open_holdout], True)
     return out
 
@@ -769,11 +766,7 @@ def run_more(open_holdout: Optional[str] = None) -> None:
     if open_holdout == "premium_fade":
         if not ok:
             raise SystemExit("premium_fade did not pass development, so its holdout stays locked")
-        OPENED.parent.mkdir(parents=True, exist_ok=True)
-        if OPENED.exists() and "premium_fade" in OPENED.read_text(encoding="utf-8").split():
-            print("note: its holdout was opened before, so this repeats the same numbers and is not new evidence")
-        with open(OPENED, "a", encoding="utf-8") as f:
-            f.write("premium_fade\n")
+        open_once("premium_fade", OPENED, __file__)
         _judge("premium_fade", t, True)
     a, b = weekend_fade(d)[0], weekend_fade(d, skip_holidays=True)[0]
     _show("weekend_fade", report(a[a.index <= HOLD_END], weekend_fade(d)[1]))

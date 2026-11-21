@@ -39,6 +39,7 @@ ENGINE_EVERY_S = 10.0
 BACKOFF_BASE_S = 3.0
 BACKOFF_MAX_S = 60.0
 MAX_STREAMS = 8
+OWNER_RESERVED_SLOTS = 2    # Audit A15: reserve 2 of 8 SSE slots so viewer tabs can never push the owner to polling
 KEEPALIVE_S = 15.0
 STREAM_MAX_S = 600.0
 IDLE_STOP_S = 60.0
@@ -166,10 +167,12 @@ class Poller:
         self.reads: Dict[str, int] = {}    # how many times each source was asked (tests, and /api/stream's own "reads")
 
     # -------------------------------------------------------------- who is watching
-    def acquire(self) -> bool:
-        """A stream opens: False when MAX_STREAMS are open already."""
+    def acquire(self, role: str = "owner") -> bool:
+        """A stream opens: False when MAX_STREAMS are open already, or when a viewer hits the owner-reserved floor (Audit A15)."""
         with self.cond:
             if self.subs >= self.max_streams:
+                return False
+            if role != "owner" and self.max_streams > OWNER_RESERVED_SLOTS and self.subs >= self.max_streams - OWNER_RESERVED_SLOTS:
                 return False
             self.subs += 1
             self.wanted = self.clock()
@@ -466,7 +469,7 @@ POLLER = Poller()
 
 
 def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], Any]] = None,
-          still_ok: Optional[Callable[[], bool]] = None) -> None:
+          still_ok: Optional[Callable[[], bool]] = None, role: str = "owner") -> None:
     """Answer one GET /api/stream on its own handler thread (ThreadingHTTPServer), until the client goes or STREAM_MAX_S passes.
     The caller has checked the host and the token.
 
@@ -482,7 +485,7 @@ def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], An
         with p.cond:
             snap = p.snap
         return sse("tick", view(snap), snap.get("seq", seq)) if isinstance(snap, dict) else KEEPALIVE
-    if not p.acquire():
+    if not p.acquire(role=role):
         body = json.dumps({"error": f"{p.max_streams} live streams are open already: the page reads /api/stream?once=1 instead"}).encode()
         h.send_response(503)
         h.send_header("Content-Type", "application/json; charset=utf-8")

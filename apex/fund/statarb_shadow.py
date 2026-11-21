@@ -15,6 +15,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
+from .. import forward_bars
 from .. import hl_xyz as x
 from .. import statarb as sa
 
@@ -38,8 +39,9 @@ def verdict(daily: pd.Series, now: pd.Timestamp, start: pd.Timestamp = START) ->
         v = "FAILED"
     elif weeks >= WEEKS:
         v = "CANDIDATE" if total > 0 and sr > MIN_SHARPE else "FAILED"
-    return {"weeks": weeks, "verdict_weeks": WEEKS, "total_return": round(total, 5), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5),
-            "sharpe": round(sr, 2), "days": int(len(daily)), "verdict": v}
+    out = {"weeks": weeks, "verdict_weeks": WEEKS, "total_return": round(total, 5), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5),
+           "sharpe": round(sr, 2), "days": int(len(daily)), "verdict": v}
+    return forward_bars.gate(out, daily, lambda w: daily[daily.index < start + pd.Timedelta(weeks=w)])   # audit S07: apex/forward_bars.py
 
 
 def append_days(path: Path, new: pd.Series) -> pd.Series:

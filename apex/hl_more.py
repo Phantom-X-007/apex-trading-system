@@ -17,6 +17,7 @@ from .broad import RISK_UNIT, eligible, load_universe
 from .hl_edge import _show, balanced, report
 from .hl_multi import DEV_END, DEV_SHARPE, DEV_START, HOLD_END, HOLD_SHARPE, HOLD_START, _net, _sized, by_year
 from .positioning import load_metrics
+from .validation.holdout import open_once
 
 BTC, ETH = "BTCUSDT", "ETHUSDT"
 OPENED = Path("reports/hl_more_holdouts_opened.txt")
@@ -277,11 +278,7 @@ def _sunday_mask(P: pd.DataFrame) -> pd.DataFrame:
 
 
 def _note_opened(name: str) -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:

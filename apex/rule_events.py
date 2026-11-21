@@ -50,6 +50,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
+from .validation.holdout import open_once
 
 NAME = "delist_peers"
 NOTICES = Path("data/notices/notices.parquet")
@@ -291,12 +292,7 @@ def run(what: str = "run", open_holdout: bool = False, P=None, Q=None, F=None, n
     if open_holdout:
         if not d["passes"]:
             raise SystemExit(f"{NAME} did not pass development, so its holdout stays locked")
-        opened = Path(opened)
-        if opened.exists() and NAME in opened.read_text(encoding="utf-8").split():
-            print(f"note: {NAME}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-        opened.parent.mkdir(parents=True, exist_ok=True)
-        with open(opened, "a", encoding="utf-8") as f:
-            f.write(NAME + "\n")
+        open_once(NAME, opened, __file__)
         out["holdout"] = judge(measure(hold, P, F, elig, noticed, hpool, ev["day"]), side=d["side"], min_events=1)
     Path(report).parent.mkdir(parents=True, exist_ok=True)
     Path(report).write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")

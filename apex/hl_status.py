@@ -586,6 +586,31 @@ def heartbeat_lines() -> Tuple[List[str], List[str]]:
     return out, bad
 
 
+API_WALLET_WARN_DAYS = 14
+
+
+def api_wallet_expiry_lines(now: pd.Timestamp, config_path: Path = Path("state/mainnet/config.json")) -> Tuple[List[str], List[str]]:
+    """Audit Y14: alert 14 days before a Hyperliquid mainnet API wallet's configured `agent_expires` date (and critically once expired)."""
+    cfg = _json(Path(config_path))
+    raw = cfg.get("agent_expires")
+    if not raw:
+        return [], []
+    try:
+        exp = pd.Timestamp(raw)
+        if exp.tzinfo is not None:
+            exp = exp.tz_convert("UTC").tz_localize(None)
+        now_naive = now.tz_convert("UTC").tz_localize(None) if now.tzinfo is not None else now
+        days_left = (exp - now_naive) / pd.Timedelta(days=1)
+    except Exception:
+        return [], [f"mainnet config has unreadable agent_expires value ({str(raw)[:40]!r})"]
+    line = f"Mainnet API wallet expiry: {exp.strftime('%Y-%m-%d')} ({days_left:+.1f} days)"
+    if days_left <= 0:
+        return [line], [f"mainnet API wallet expired on {exp.strftime('%Y-%m-%d')}: rotate on app.hyperliquid.xyz -> API before arming"]
+    if days_left <= API_WALLET_WARN_DAYS:
+        return [line], [f"mainnet API wallet expires in {days_left:.0f} days ({exp.strftime('%Y-%m-%d')}): schedule rotation before expiry"]
+    return [line], []
+
+
 def clock_lines(health: Path, now: pd.Timestamp) -> Tuple[List[str], List[str]]:
     """The PC's clock against Hyperliquid's, as record_clock last measured it (health.json "clock")."""
     c = _json(Path(health)).get("clock")
@@ -963,7 +988,8 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
             lines.append("Ledger: standby (not the primary machine; APEX_TICK_MESSAGES is not 1)")
     for part in (lambda: step_lines(Path(shadow).parent / "health.json"), lambda: pending_flag_lines(TESTNET_FLAGS, now),
                  lambda: evidence_lines(EVIDENCE, now), heartbeat_lines, delivery_lines,
-                 lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now), lambda: _adl_lines(),
+                 lambda: clock_lines(Path(shadow).parent / "health.json", now), lambda: mainnet_lines(now),
+                 lambda: api_wallet_expiry_lines(now), lambda: _adl_lines(),
                  lambda: backup_lines(BACKUP_STATUS, now),
                  lambda: __import__("apex.app.kill_status", fromlist=["status_lines"]).status_lines(Path("."), now)):
         try:

@@ -34,6 +34,7 @@ from . import strat_lab as sl
 from . import vol_band as vb
 from .fund import estate_shadow as es
 from .hl_more import final_verdict
+from .validation.holdout import open_once
 
 NAME = "vol_band_matched"
 MEAN_DAYS = 365                                 # the scaler's own trailing mean it is divided by
@@ -168,12 +169,7 @@ def forward(rec: pd.DataFrame, start: pd.Timestamp = FORWARD_START, draws: int =
 
 
 def _note_opened(name: str = NAME, path: Optional[Path] = None) -> None:
-    path = Path(path) if path is not None else OPENED
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and name in path.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s forward reading was opened before, so this repeats the same numbers and is not new evidence", flush=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, Path(path) if path is not None else OPENED, __file__, "forward reading")
 
 
 def run(open_holdout: bool = False, dev_fn: Optional[Callable[[], dict]] = None, live_fn: Optional[Callable] = None, now: Optional[pd.Timestamp] = None,

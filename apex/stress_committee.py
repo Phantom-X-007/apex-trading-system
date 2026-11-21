@@ -435,9 +435,12 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
             ratio = k / k_now
             for c in coins:
                 if n[c] and carry_share[c]:
-                    s = carry_share[c]
-                    close(c, s * (1 - ratio))
-                    carry_share[c] = s * ratio / max(1e-12, 1 - s * (1 - ratio))
+                    # The carry part as a signed notional. A share above 1 (another sleeve nets against carry on this coin) can flip the
+                    # leg's sign when the carry part is cut; the old max(1e-12, ...) clamp then made the share about 1e12 (audit V05).
+                    carry_n = carry_share[c] * n[c]
+                    cut = carry_n * (1 - ratio)
+                    close(c, cut / n[c])
+                    carry_share[c] = (carry_n - cut) / n[c] if n[c] else 0.0
             k_now = k
         for c, w0 in list(closed_by_adl.items()):              # the next pass trades the legs ADL took back to their targets
             n[c] = w0 * E
@@ -940,14 +943,21 @@ def replay_runner(prep: dict, spec: BookSpec, start: pd.Timestamp, end: pd.Times
     return cs.simulate(prep, None, start, end, mult=spec.mult, limits=spec.limits)
 
 
-def carry_record(delay: int = 0) -> pd.Series:
-    """binance_carry as recorded (hl_search3.binance_carry_record), with the weights shifted `delay` days (-1 reads a day ahead: a bug probe)."""
+def carry_record(delay: int = 0, live_form: bool = False) -> pd.Series:
+    """binance_carry as recorded (hl_search3.binance_carry_record), with the weights shifted `delay` days (-1 reads a day ahead: a bug probe).
+    The registered record reads the same day's funding, which the live book cannot see. live_form=True builds the signal as live does
+    (cap_study.carry_signal: known one day late, before the Monday is sampled), so the table can show the book that trades (audit S04)."""
     from .hl_edge import binance_funding, xs_book
     from .hl_search3 import CORE_END, extended_panel
     from .portfolio import vol_target
     D = extended_panel(CORE_END)
     cols = list(D["P"].columns)
-    sig = -binance_funding(cols, D["P"].index).rolling(7, min_periods=5).sum().reindex(columns=cols)
+    fund = binance_funding(cols, D["P"].index)
+    if live_form:
+        from .cap_study import carry_signal
+        sig = carry_signal(fund).reindex(columns=cols)
+    else:
+        sig = -fund.rolling(7, min_periods=5).sum().reindex(columns=cols)
     return vol_target(xs_book(sig, "weekly", D, delay=delay)[0], 0.10, 365)
 
 
@@ -959,14 +969,16 @@ def carry_long_record(panel: Dict[str, pd.DataFrame]) -> pd.Series:
     return vol_target(xs_book(sig, "weekly", {"P": panel["P"], "V": panel["V"], "F": panel["F"]})[0], 0.10, 365)
 
 
-def carry_variants() -> pd.DataFrame:
-    """The cross-sectional family binance_carry was chosen from on this venue (clusters 38, 41 and 51), each through the same book."""
+def carry_variants(live_form: bool = False) -> pd.DataFrame:
+    """The cross-sectional family binance_carry was chosen from on this venue (clusters 38, 41 and 51), each through the same book.
+    live_form=True reads every signal one day late, as a decision at the day's start can (audit S04)."""
     from .hl_edge import _book, binance_funding, followups, load_native, signals
     d = load_native()
-    out = {name: _book(s, freq, d)[0] for name, (s, freq) in signals(d).items()}
+    lag = (lambda s: s.shift(1)) if live_form else (lambda s: s)
+    out = {name: _book(lag(s), freq, d)[0] for name, (s, freq) in signals(d).items()}
     for name, (s, freq, top) in followups(d).items():
-        out[name] = _book(s, freq, d, top=top)[0]
-    out["binance_carry"] = _book(-binance_funding(list(d["P"].columns), d["P"].index).rolling(7, min_periods=5).sum().reindex(columns=d["P"].columns), "weekly", d)[0]
+        out[name] = _book(lag(s), freq, d, top=top)[0]
+    out["binance_carry"] = _book(lag(-binance_funding(list(d["P"].columns), d["P"].index).rolling(7, min_periods=5).sum().reindex(columns=d["P"].columns)), "weekly", d)[0]
     return pd.DataFrame(out)
 
 
@@ -1213,11 +1225,12 @@ def walk_forward_part(rec: Mapping[str, pd.Series]) -> dict:
     carry = rec.get("carry_hl")
     band = rec.get("band")
     fade = rec.get("fade")
-    if carry is not None and len(carry.dropna()) > 200:
-        base = pd.DataFrame({"carry": carry.dropna()})
-        for label, sp in (("carry_mult_testnet_stops", spec), ("carry_mult_mainnet_stops", books()["mainnet"])):
-            mk = lambda v, sp=sp: (lambda b: governed({"carry": b["carry"]}, {"carry": 1.0}, "carry", v, sp.max_dd, sp.max_day))
-            out[label] = walk_forward(base, mk, MULTS, sp.mult)
+    for suffix, cr in (("", carry), ("_live_form", rec.get("carry_hl_live_form"))):
+        if cr is not None and len(cr.dropna()) > 200:
+            base = pd.DataFrame({"carry": cr.dropna()})
+            for label, sp in (("carry_mult_testnet_stops", spec), ("carry_mult_mainnet_stops", books()["mainnet"])):
+                mk = lambda v, sp=sp: (lambda b: governed({"carry": b["carry"]}, {"carry": 1.0}, "carry", v, sp.max_dd, sp.max_day))
+                out[label + suffix] = walk_forward(base, mk, MULTS, sp.mult)
     long_ = rec.get("carry_binance_long")
     if long_ is not None and len(long_.dropna()) > 400:                # the same rule on Binance's list, which holds 2022
         base = pd.DataFrame({"carry": long_.dropna()})
@@ -1278,6 +1291,9 @@ def gather(quick: bool = False, workers: int = 8, root: Path = Path(".")) -> dic
     c = get("carry_hl", carry_record)
     if c is not None:
         rec["carry_hl"] = c
+    cv = get("carry_hl_live_form", carry_record, 0, True)
+    if cv is not None:
+        rec["carry_hl_live_form"] = cv
     if g.get("binance_panel") is not None:
         cl = get("carry_binance", carry_long_record, g["binance_panel"])
         if cl is not None:
@@ -1296,7 +1312,8 @@ def gather(quick: bool = False, workers: int = 8, root: Path = Path(".")) -> dic
         if isinstance(preps.get(k), pd.DataFrame):
             rec[f"stack_core_{k.split('_')[0]}"] = preps[k]["ret"]
     g["records"] = rec
-    g["variants"] = {"carry_family": get("carry_variants", carry_variants), "band_grid_230": bv,
+    g["variants"] = {"carry_family": get("carry_variants", carry_variants),
+                     "carry_family_live_form": get("carry_variants_live_form", carry_variants, True), "band_grid_230": bv,
                      "fade_grid": get("fade_variants", fade_variants, d) if d is not None else None}
     probes: Dict[str, float] = {}
     for dl in (-1, 1, 2):
@@ -1305,6 +1322,8 @@ def gather(quick: bool = False, workers: int = 8, root: Path = Path(".")) -> dic
             probes[f"carry_sharpe_delay_{dl:+d}d"] = round(sharpe(r.dropna(), 365), 3)
     if c is not None:
         probes["carry_sharpe_on_time"] = round(sharpe(c.dropna(), 365), 3)
+    if cv is not None:
+        probes["carry_sharpe_live_form"] = round(sharpe(cv.dropna(), 365), 3)
     if d is not None:
         for label, kw in (("fade_stale_signal", {"stale_info": True}), ("fade_double_cost", {"cost_mult": 2.0}), ("fade_standard_fee", {"standard_fee": True})):
             r = get(label, lambda kw=kw: x.weekend_fade(d, **kw)[0])
@@ -1429,6 +1448,9 @@ def markdown(res: dict) -> str:
                      f"{_cell(c['min_track_years_sr0'])} | {_cell(c['min_track_years_bar'])} | {_cell((c.get('lo') or {}).get('sharpe_lo'))} | {_cell(tl.get('skew'))} | "
                      f"{_cell(tl.get('excess_kurtosis'))} | {_pct(tl.get('es_97_5'), 2)} | {_cell(tl.get('es_ratio'))} | {_cell(cu.get('p'))} | "
                      f"{_cell(sf.get('stat'))} ({sf.get('date', '-')}, {sf.get('sharpe_before', '-')} then {sf.get('sharpe_after', '-')}) |")
+        if "carry_hl_live_form" in t["components"]:
+            L += ["", "carry_hl is the registered record (same-day signal); carry_hl_live_form is the live form (the signal one day late, as "
+                  "the live book trades it). The same holds for carry_family and carry_family_live_form, and for the *_live_form walk-forward rows."]
         L += ["", "By year: " + "; ".join(f"{k}: " + ", ".join(f"{y} {v['sharpe']}" for y, v in (c.get("by_year") or {}).items())
                                          for k, c in t["components"].items() if "by_year" in c), "",
               "Rolling Sharpe: " + "; ".join(f"{k}: min {c['rolling'].get('min')} ({c['rolling'].get('min_at')}), median {c['rolling'].get('median')}, "

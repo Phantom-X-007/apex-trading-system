@@ -32,6 +32,7 @@ from .backtest.metrics import sharpe
 from .data.bvol import OUT as BVOL_DIR
 from .hl_edge import report
 from .venue_profiles import profile
+from .validation.holdout import open_once
 
 OPENED = Path("reports/vol_premium_holdouts_opened.txt")
 COINS = ("BTC", "ETH")
@@ -87,9 +88,12 @@ def bs_put(S, K, sigma, T: float) -> np.ndarray:
     return bs_call(S, K, sigma, T) - S + K
 
 
+REGISTERED_FEE_BP = 5.0                        # Audit V09: pin HL_EDGE 118 registered fee assumption so Deribit profile fixes never drift past results
+
+
 def fee(price, S, cost_mult: float = 1.0) -> np.ndarray:
-    """One leg's opening fee: the venue's taker bp on the underlying, at most FEE_CAP of the option's price."""
-    return np.minimum(profile("deribit").taker_bp * 1e-4 * np.asarray(S, dtype=float), FEE_CAP * np.asarray(price, dtype=float)) * cost_mult
+    """One leg's opening fee: the registered taker bp on the underlying, at most FEE_CAP of the option's price."""
+    return np.minimum(REGISTERED_FEE_BP * 1e-4 * np.asarray(S, dtype=float), FEE_CAP * np.asarray(price, dtype=float)) * cost_mult
 
 
 # ------------------------------------------------------------------------------------------------ one tranche
@@ -183,11 +187,7 @@ def measure(data: Dict[str, Dict[str, pd.Series]], period: Tuple[str, str], hold
 
 
 def _note_opened(name: str = "vol_premium") -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def show(label: str, m: dict) -> None:

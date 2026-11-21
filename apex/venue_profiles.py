@@ -46,6 +46,9 @@ BINANCE_2025 = "https://www.binance.com/en/support/announcement/3243c81a35bd4f0c
 ICM_COSTS = "https://www.icmarkets.eu/en/trading-pricing/trading-costs"
 ICM_FX = "https://www.icmarkets.com/global/en/start-forex-trading"
 
+DERIBIT_FEES = "https://www.deribit.com/kb/fees"
+DERIBIT_FUNDING = "https://www.deribit.com/kb/perpetual"
+
 PROFILES: Dict[str, VenueProfile] = {p.name: p for p in (
     VenueProfile("hyperliquid", "Hyperliquid", ("perp", "spot"), FUNDING, 1, taker_bp=4.5, maker_bp=1.5, order_path=ORDER_LIVE,
                  notes="Funding every hour. Builder (HIP-3) markets carry their own fees and growth modes. Mainnet pilot armed by the owner only."),
@@ -57,8 +60,11 @@ PROFILES: Dict[str, VenueProfile] = {p.name: p for p in (
                  notes="Default 8 h; confirm per instrument. Never read from this PC yet (DNS failures, 2026-11-19)."),
     VenueProfile("bybit", "Bybit", ("perp", "spot", "option"), FUNDING, 8, taker_bp=5.5, maker_bp=2.0, order_path=ORDER_NONE,
                  notes="Default 8 h; some symbols shorter. Confirm per instrument."),
-    VenueProfile("deribit", "Deribit", ("perp", "future", "option"), FUNDING, 8, taker_bp=5.0, maker_bp=0.0, order_path=ORDER_NONE,
-                 notes="Options fee is a share of the underlying, capped at a share of the option price: confirm the schedule before any test."),
+    VenueProfile("deribit", "Deribit", ("perp", "future", "option"), FUNDING, 8, taker_bp=3.5, maker_bp=1.5, order_path=ORDER_NONE,
+                 verified={"taker_bp": DERIBIT_FEES, "maker_bp": DERIBIT_FEES, "carry": DERIBIT_FUNDING},
+                 notes="Audit V09: BTC/ETH perp base tier is 1.5 bp maker / 3.5 bp taker (0% maker / 5 bp taker is outdated). "
+                       "Perp funding accrues continuously every second (8 h reference rate, 08:00 UTC daily settlement; inverse coin-margined). "
+                       "Options fee is 3 bp of underlying capped at 12.5% of option premium."),
     VenueProfile("icmarkets", "IC Markets (MT5, Raw Spread)", ("cfd",), SWAP, None, hours="market", order_path=ORDER_NONE,
                  triple_swap_weekday=2, swap_hour_utc=22, swap_local=("America/New_York", 17), commission_per_lot_side=3.5, lot_units=100_000.0,
                  verified={"commission_per_lot_side": ICM_FX, "carry": ICM_COSTS},

@@ -26,6 +26,7 @@ from .hl_search3 import extended_panel
 from .hl_size import load_unlocks, unlock_signal
 from .hl_supply import LIST_TOP, MARKET_MEDIAN, MARKET_MIN, blend_signal, below_median, timing_weights
 from .portfolio import vol_target
+from .validation.holdout import open_once
 
 OPENED = Path("reports/hl_crowd_holdouts_opened.txt")
 PAST = 90
@@ -122,11 +123,7 @@ def cot_noise(z: pd.DataFrame, g: np.random.Generator) -> pd.DataFrame:
 
 
 def _note_opened(name: str) -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def _signals(P: pd.DataFrame, Q: pd.DataFrame) -> Dict[str, pd.DataFrame]:

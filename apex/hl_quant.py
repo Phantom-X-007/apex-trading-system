@@ -21,6 +21,7 @@ from .broad import _vol, eligible, load_universe, run as broad_run, sleeves as b
 from .hl_edge import TARGET_VOL, _show, report
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, TOP, _net, _sized, by_year, passes_dev, survives
 from .portfolio import vol_target
+from .validation.holdout import open_once
 
 BTC = "BTCUSDT"
 OPENED = Path("reports/hl_quant_holdouts_opened.txt")
@@ -275,11 +276,7 @@ def run_net(open_holdout: bool = False) -> bool:
 
 
 def _note_opened(name: str) -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence", flush=True)
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def s_scores(P: pd.DataFrame, mask: pd.DataFrame, k: int = PCA_FACTORS, window: int = PCA_WINDOW, max_tau: float = MAX_TAU_DAYS) -> pd.DataFrame:

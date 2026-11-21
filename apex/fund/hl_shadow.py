@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 import requests
 
+from .. import forward_bars
 from .. import http_keepalive as keepalive
 from ..hl_data import post
 from ..hl_edge import (PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, TARGET_VOL, balanced, carry_positions, delist_mask, delist_penalty, delist_pending,
@@ -417,7 +418,12 @@ def refresh_carry(now: pd.Timestamp, fetch: Callable, get: Callable = requests.g
 
 # ------------------------------------------------------------------------------------------------ verdicts
 def verdict_floor(daily: pd.Series) -> dict:
-    """12 weeks, positive net return, and no book day worse than -1 %: the point is to see whether the yield and the hedge hold."""
+    """12 weeks, positive net return, and no book day worse than -1 %: the point is to see whether the yield and the hedge hold.
+    A CANDIDATE also needs apex/forward_bars.py's added bar (audit S07)."""
+    return forward_bars.gate(_floor(daily), daily)
+
+
+def _floor(daily: pd.Series) -> dict:
     n = int(len(daily) // 7)
     total = float((1 + daily).prod() - 1) if len(daily) else 0.0
     worst = float(daily.min()) if len(daily) else 0.0
@@ -431,10 +437,10 @@ def verdict_floor(daily: pd.Series) -> dict:
 
 def verdict_yield(daily: pd.Series) -> dict:
     """12 weeks, annualised net return of at least the cash-like 4 %, and no book day worse than -1 %."""
-    out = verdict_floor(daily)
+    out = _floor(daily)
     if out["verdict"] == "CANDIDATE" and out["ann_return"] < CASH_HURDLE:
         out["verdict"] = "FAILED"
-    return out
+    return forward_bars.gate(out, daily)
 
 
 def verdict_carry(daily: pd.Series) -> dict:
@@ -723,7 +729,8 @@ def verdict_core(daily: pd.Series) -> dict:
         v = "FAILED"
     elif weeks >= 12:
         v = "CANDIDATE" if ann >= CASH_HURDLE else "FAILED"
-    return {"weeks": weeks, "total_return": round(total, 5), "ann_return": round(ann, 4), "max_dd": round(dd, 5), "worst_day": round(worst, 5), "verdict": v}
+    return forward_bars.gate({"weeks": weeks, "total_return": round(total, 5), "ann_return": round(ann, 4), "max_dd": round(dd, 5), "worst_day": round(worst, 5),
+                              "verdict": v}, daily)
 
 
 def verdict_turbo(daily: pd.Series) -> dict:
@@ -734,7 +741,8 @@ def verdict_turbo(daily: pd.Series) -> dict:
     dd, total = float((1 - eq / eq.cummax().clip(lower=1.0)).max()), float(eq.iloc[-1] - 1)
     weeks, ann = int(len(daily) // 7), (1 + total) ** (365 / len(daily)) - 1
     v = "FAILED" if dd >= TURBO_MAX_DD else ("COLLECTING" if weeks < 12 else ("CANDIDATE" if ann >= CASH_HURDLE else "FAILED"))
-    return {"weeks": weeks, "total_return": round(total, 5), "ann_return": round(ann, 4), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5), "verdict": v}
+    return forward_bars.gate({"weeks": weeks, "total_return": round(total, 5), "ann_return": round(ann, 4), "max_dd": round(dd, 5),
+                              "worst_day": round(float(daily.min()), 5), "verdict": v}, daily)
 
 
 def core_targets(w_last: pd.Series, scale: float, hype_on: bool, as_of: str) -> dict:

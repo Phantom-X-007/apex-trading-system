@@ -24,7 +24,7 @@ def test_the_exclusion_is_those_exact_files_and_evidence_with_a_similar_name_is_
     assert eb.wanted(Path(rel))
 
 
-@pytest.mark.parametrize("rel", ["testnet/run.ps1", "mainnet/run.ps1", "hl_core_exec/stack_combo/testnet/testnet_status.json", "locks/mainnet.lock",
+@pytest.mark.parametrize("rel", ["testnet/run.ps1", "mainnet/run.ps1", "testnet/gear.txt", "locks/mainnet.lock",
                                  "app/.env", "x/secret_notes.txt", "mainnet/agent.key"])
 def test_what_was_already_left_out_still_is(rel):
     assert not eb.wanted(Path(rel))
@@ -42,6 +42,8 @@ def test_a_plan_over_a_state_folder_leaves_the_credentials_and_takes_the_rest(tm
 # ------------------------------------------------------------------------------------------------ the push, its safeguards and its status
 import json
 import subprocess
+
+import numpy as np
 from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
@@ -243,3 +245,99 @@ def test_on_windows_the_whole_tree_is_killed(monkeypatch):
         pid = 77
     eb._kill_tree(P())
     assert ran == [["taskkill", "/T", "/F", "/PID", "77"]]
+
+
+# ------------------------------------------------------------------------------------------------ audit Y08 and Y09 (2026-11-21)
+RECORDS = ["hl_core_exec/stack_core/testnet/journal.jsonl", "hl_core_exec/stack_core/testnet/testnet_fills.jsonl", "hl_core_exec/stack_core/testnet/owned.json",
+           "hl_core_exec/stack_core/testnet/reconcile.json", "hl_core_exec/stack_core/testnet/inflight.jsonl", "hl_core_exec/stack_core/testnet/exch_stops.json",
+           "hl_core_exec/stack_core/testnet_fills.jsonl", "hl_core_exec/stack_combo/testnet/testnet_status.json"]
+# Every file the handover (docs/TEAMMATE_HANDOVER.md, section 1) says holds a key, copies of them, and key-like files dropped into the
+# testnet records' own folders, where the old blanket rule used to catch them.
+SECRETS = ["testnet/run.ps1", "mainnet/run.ps1", "app/token", "app/token.bak", "app/token_2026-11-17", "app/viewers.json", "app/remote.json",
+           "x/agent.key", "mainnet/agent.KEY", "hl_core_exec/stack_core/testnet/run.ps1", "hl_core_exec/stack_core/testnet/run.ps1.bak",
+           "hl_core_exec/stack_core/testnet/hl.key", "hl_core_exec/stack_core/testnet/.env", "hl_core_exec/stack_core/testnet/testnet.env.old",
+           "hl_core_exec/stack_core/testnet/wallet.pem", "testnet/gear.txt", "testnet/keepalive.log"]
+MARK = "KEY-MATERIAL-0xdeadbeef"
+
+
+@pytest.mark.parametrize("rel", RECORDS)
+def test_the_testnet_runners_records_are_copied(rel):
+    """Y08: until 2026-11-21 any "testnet" in the path was refused, so the only record of real fills never left the PC."""
+    assert eb.wanted(Path(rel))
+
+
+@pytest.mark.parametrize("rel", SECRETS)
+def test_no_key_file_the_handover_lists_is_ever_wanted(rel):
+    assert not eb.wanted(Path(rel))
+
+
+def test_a_push_over_a_tree_with_every_key_file_copies_the_records_and_no_key(world):
+    """The whole path, not only wanted(): every key-like file holds a marker, and the marker appears nowhere in what reached the remote."""
+    for rel in RECORDS:
+        p = world["root"] / "state" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('{"fill": 1}\n', encoding="utf-8")
+    for rel in SECRETS:
+        p = world["root"] / "state" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"$env:HL_TESTNET_KEY = '{MARK}'\n", encoding="utf-8")
+    rec = eb.push(NOW)
+    assert rec["ok"] is True and rec["files"] == len(RECORDS)
+    assert sorted(p for p in _pushed(world) if p.startswith("state/")) == sorted(f"state/{r}" for r in RECORDS)
+    every_blob = subprocess.run(["git", "--git-dir", str(world["origin"]), "log", "-p", "--all", "--format=%H"], capture_output=True, text=True, check=True).stdout
+    assert '{"fill": 1}' in every_blob and MARK not in every_blob
+
+
+def _ledger(world, mb: float) -> bytes:
+    p = world["root"] / "state" / "ledger" / "ledger.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = b'{"seq": %d, "book": "hl_core", "net": 0.000123, "prev": "ab12cd34ef56", "hash": "0f1e2d3c4b5a6978"}\n'
+    body = b"".join(line % i for i in range(int(mb * 2**20 / len(line)) + 1))
+    p.write_bytes(body)
+    return body
+
+
+def test_a_ledger_over_50_mb_is_copied_compressed_and_the_run_is_ok(world):
+    """Y09: the ledger grows about 0.34 MiB a day; from about 2027-04 it would have been left out of every copy, every day."""
+    _files(world["root"], 3)
+    body = _ledger(world, 51)
+    assert len(body) > eb.MAX_BYTES
+    rec = eb.push(NOW)
+    assert rec["ok"] is True and rec["skipped"] == [] and rec["error"] is None and rec["files"] == 4
+    pushed = _pushed(world)
+    assert "state/ledger/ledger.jsonl.evidence.gz" in pushed and "state/ledger/ledger.jsonl" not in pushed
+    man = json.loads((world["dest"] / "manifest.json").read_text())
+    assert man["compressed"] == ["ledger/ledger.jsonl"] and man["files"] == 4
+    import gzip
+    assert gzip.decompress((world["dest"] / "state" / "ledger" / "ledger.jsonl.evidence.gz").read_bytes()) == body
+    # unchanged state: the same compressed bytes, so no new commit
+    head = _git("--git-dir", str(world["origin"]), "rev-parse", "evidence", cwd=world["root"]).stdout
+    assert eb.push(NOW + timedelta(hours=1))["ok"]
+    assert _git("--git-dir", str(world["origin"]), "rev-parse", "evidence", cwd=world["root"]).stdout == head
+
+
+def test_a_restore_unpacks_the_compressed_ledger_to_its_own_name(world, tmp_path):
+    body = _ledger(world, 51)
+    assert eb.push(NOW)["ok"]
+    clone = tmp_path / "apex-evidence"
+    _git("clone", "-q", "-b", "evidence", str(world["origin"]), str(clone), cwd=tmp_path)
+    import shutil
+    restored = tmp_path / "new_pc" / "apex" / "state"                     # RUNBOOK step 5: state alone is copied out, the manifest stays behind
+    shutil.copytree(clone / "state", restored)
+    assert not (restored.parent / "manifest.json").exists() and not (restored / "manifest.json").exists()
+    assert eb.main(["--unpack", str(restored)]) == 0
+    assert (restored / "ledger" / "ledger.jsonl").read_bytes() == body
+    assert not (restored / "ledger" / "ledger.jsonl.evidence.gz").exists()
+    assert eb.unpack(restored) == []                                       # a second run finds nothing left to do
+
+
+def test_a_file_still_over_the_cap_compressed_or_next_to_a_real_gz_is_left_out_and_fails(world, monkeypatch):
+    monkeypatch.setattr(eb, "MAX_BYTES", 1000)
+    _files(world["root"], 2)
+    (world["root"] / "state" / "fund").mkdir(parents=True)
+    (world["root"] / "state" / "fund" / "noise.bin").write_bytes(np.random.default_rng(1).bytes(5000))    # does not compress
+    (world["root"] / "state" / "fund" / "log.txt").write_bytes(b"a" * 5000)                               # would compress, but
+    (world["root"] / "state" / "fund" / "log.txt.evidence.gz").write_bytes(b"its own file")               # its packed name is taken
+    rec = eb.push(NOW)
+    assert rec["ok"] is False and sorted(s["path"] for s in rec["skipped"]) == ["state/fund/log.txt", "state/fund/noise.bin"]
+    assert (world["dest"] / "state" / "fund" / "log.txt.evidence.gz").read_bytes() == b"its own file"

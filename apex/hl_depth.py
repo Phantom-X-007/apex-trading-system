@@ -20,6 +20,7 @@ from .hl_more import Sleeve
 from .hl_multi import HOLD_END, HOLD_START, _net
 from .hl_pool import stagger_weights
 from .portfolio import vol_target
+from .validation.holdout import open_once
 
 OPENED = Path("reports/hl_depth_holdouts_opened.txt")
 DEV_START, DEV_END = "2023-04-01", "2024-12-31"     # the files begin 2023-01-01 and the signal needs 15 samples, or 75 days
@@ -69,11 +70,7 @@ def skew_signal(skew5: pd.DataFrame) -> pd.DataFrame:
 
 
 def _note_opened(name: str) -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def run(open_holdout: Optional[str] = None) -> None:

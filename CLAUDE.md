@@ -1,3 +1,5 @@
+@AGENTS.md
+
 # Shared APEX workflow
 
 **Required reading before any work: `docs/GROUND_TRUTH.md`** (exchange rules, timestamp conventions, data contracts, risk limits, research discipline, engineering mandates). Never guess a venue rule or convention: if it is not there, check the venue or ask.

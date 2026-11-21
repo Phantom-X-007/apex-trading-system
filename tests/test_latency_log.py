@@ -52,4 +52,4 @@ def test_the_hourly_tick_runs_it_in_its_own_process_with_a_short_limit(monkeypat
     compile(seen["code"], "<latency>", "exec")
     assert "latency_log.record()" in seen["code"]
     src = Path("scripts/fund_tick.py").read_text(encoding="utf-8")
-    assert src.index('isolated("stack_combo", stack_combo)') < src.index('isolated("latency", latency)')     # after the hour's orders
+    assert src.index('isolated("stack_combo", stack_combo)') < src.index('isolated("latency", latency)') < src.index('isolated("hl_health", hl_health)')

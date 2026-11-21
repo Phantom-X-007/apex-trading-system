@@ -33,6 +33,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 from numba import njit
+from .validation.holdout import open_once
 
 NAME = "lvn_reject"
 COINS = ("BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "AVAX", "LINK", "SUI")
@@ -231,11 +232,7 @@ def run(open_holdout: bool = False, coins=COINS) -> dict:
     if open_holdout:
         if not out["dev"]["passes"]:
             raise SystemExit(f"{NAME} did not pass development, so the 2026 minutes stay locked")
-        OPENED.parent.mkdir(parents=True, exist_ok=True)
-        if OPENED.exists() and NAME in OPENED.read_text(encoding="utf-8").split():
-            print("note: opened before, so this repeats the same numbers and is not new evidence")
-        with open(OPENED, "a", encoding="utf-8") as f:
-            f.write(NAME + "\n")
+        open_once(NAME, OPENED, __file__)
         out["holdout"] = judge(frames, HOLD)
         show(out["holdout"])
     return out
