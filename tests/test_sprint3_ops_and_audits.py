@@ -100,11 +100,12 @@ def test_e08_perp_book_post_meters_ratelimit(monkeypatch):
     from apex import ratelimit
     from apex.data import funding as DF
 
-    monkeypatch.setattr(ratelimit, "acquire", lambda venue, bucket, *a, **kw: calls.append((venue, bucket)))
+    monkeypatch.setattr(ratelimit, "acquire", lambda weight, priority="research", *a, **kw: calls.append((weight, priority)))
     monkeypatch.setattr(DF, "_get", lambda url, data: b'{"ok": true}')
-    res = PB._post({"type": "metaAndAssetCtxs"})
+    body = {"type": "metaAndAssetCtxs"}
+    res = PB._post(body)
     assert res == {"ok": True}
-    assert calls == [("hl", "research")]
+    assert calls == [(ratelimit.info_weight(body), "research")]
 
 
 def test_s20_statarb_band_holdout_uses_controls():
