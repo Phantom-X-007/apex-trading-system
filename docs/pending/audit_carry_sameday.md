@@ -75,3 +75,47 @@ nothing traded changes.
 ## One cluster
 
 Phase A is a measurement and adds no trial. Phase B is one cluster: the trial count goes to the count at merge plus one.
+
+## Forward rules (registration, written 2026-11-21 before any data exists; code `apex/fund/paper_ideas.py`, tests `tests/test_paper_ideas.py`)
+
+- **Data.** From 2026-11-21, `apex/venue_recorder.read_hyperliquid` adds `bin_rate`, `bin_next_ms` and `bin_interval_h` to each
+  Hyperliquid row, plus the same fields for Bybit. They come from the same `predictedFundings` reply and are null where the reply has
+  no entry.
+  - This uses one file, not the separate `data/venues/hl_predicted/` file the draft named.
+  - **The reply's shape is unverified.** It was taken from the repo's test fixture, not from a live reply. An entry of an unknown shape
+    is counted in the run log (`xv.unknown`, with one sample) and is never written as a rate.
+  - First check on the PC: the `_runs/` line's `xv.bin` should be about the number of coins Binance lists.
+- **Switch.** OFF until `python -m apex.fund.paper_ideas enable carry_sameday` writes `state/fund/paper_ideas/ENABLED_carry_sameday`.
+  `carry_sameday_start.json` records the switch time. Nothing before it is counted.
+- **Signal.**
+  - For each coin and Binance settlement S, take the last prediction read before S, and only if it was read within 2 hours of S.
+  - Sum these per UTC day of S. The 00:00 settlement belongs to the day it opens, as in data/universe.
+  - A day counts only when every settlement of that day has a prediction: 24 / interval of them. The interval is the reply's, else the
+    coin's own spacing, else 8 hours.
+  - The signal at day t's close is minus `rolling(7, min_periods=5)` of those sums through day t, with no lag, on hl_shadow's frozen
+    lists (`carry_universes`).
+- **COLLECTING until 7 recorded days.** A recorded day is one where at least one coin's day is complete. The signal is blank before the
+  7th recorded day.
+  - The books enter at the first Monday close on or after max(7th recorded day + 1, switch day). The extra day lets the shifted
+    control be whole too.
+  - The first scored day is the day after that Monday. `read_on` and `decide_on` count from it, and the summary records them.
+- **Books.** All are 1x, built with `hl_shadow.carry_weights` (Mondays, top and bottom third of 50, inverse vol, the 5e5 floor) and
+  scored with `hl_shadow.carry_score`. Costs are 4.5 bp plus 2 or 6 bp, net of Hyperliquid funding, and the entry is charged on the
+  first scored day.
+  - `carry_sameday`: the signal above.
+  - `carry_sameday_monday`: the live form, read from hl_shadow's caches exactly as `refresh_carry` builds it (tested equal).
+  - `carry_sameday_shifted`: the control, the predicted signal one day late.
+- **Phase A** runs beside the record from the first recorded day. It compares against Binance's settled rates in `data/funding_raw`,
+  which only `python -m apex.cap_switch download` refreshes; the archive publishes a month after the month ends.
+  - It is decided on the first 28 days that have a comparison. PASS needs a rank correlation of at least 0.95 between the predicted and
+    settled 7-day sums, across that day's list of at least 15 coins, on every one of those days, and coverage of at least 90 %.
+  - **Change from the draft.** Phase B is recorded from the start instead of waiting for phase A, so no forward day is lost. If phase A
+    FAILS, the verdict is VOID: the record goes on and is never judged.
+- **Read** at 26 weeks; it decides nothing.
+- **Decide** on the first 364 scored days. CANDIDATE needs all of these:
+  - `verdict_carry` gives CANDIDATE (weekly t >= 2, mean above zero);
+  - its Sharpe is above both the Monday book's and the shifted control's;
+  - the paired daily difference (same-day less Monday) has a Newey-West t, lag 7, of at least 2.
+
+  Otherwise FAILED. Later days decide nothing.
+- **One cluster, one trial.** The count goes to the count at merge plus one.

@@ -47,6 +47,10 @@ BOOKS: Tuple[Tuple[str, str, str], ...] = (
     ("dex_gap", "dex_gap", "failed"),
     ("copy_book", "copy_book", "no backtest: vetted wallets and vaults mirrored an hour late, forward only, judged against copy_random (docs/pending/copy_book.md)"),
     ("copy_random", "copy_random", "copy_book's control: random accounts from the same universe, same size, no stop"),
+    # The 2026-11-21 audit's forward-only records (apex/fund/paper_ideas.py), kept in state/fund/paper_ideas: each OFF until switched on
+    ("pilot_twin", "../paper_ideas/pilot_twin", "no backtest of this shape: the mainnet pilot's own book (mainnet.run_kwargs) on paper, a record (docs/pending/audit_pilot_twin.md)"),
+    ("carry_sameday", "../paper_ideas/carry_sameday", "forward only: the live carry on same-day Binance funding from predictedFundings, judged at 52 weeks (docs/pending/audit_carry_sameday.md)"),
+    ("carry_glide_late", "../paper_ideas/carry_glide_late", "forward only: cluster 130's daily rebuild and 25 % glide on the live late signal, judged at 52 weeks (docs/pending/audit_carry_glide_late.md)"),
 )
 
 
@@ -72,7 +76,7 @@ def verdicts(shadow: Path) -> Dict[str, str]:
 
 RUNNERS: Tuple[Tuple[str, str], ...] = (("paper", "hl_core"), ("stack", "full_stack"), ("stack_c", "full_stack_c"), ("stack_n", "full_stack_n"),
                                         ("stack_max", "full_stack_max"), ("stack_max_1k", ""), ("stack_lab", ""), ("stack_max/testnet", ""),
-                                        ("stack_max_1k/testnet", ""), ("stack/testnet", ""))   # stack/testnet: the account from 2026-11-13 (section 71)     # stack_max_1k: the $1,000 copy's paper twin, not a scored book (section 69)
+                                        ("stack_max_1k/testnet", ""), ("stack/testnet", ""), ("pilot_twin", "../paper_ideas/pilot_twin"))   # stack/testnet: the account from 2026-11-13 (section 71)     # stack_max_1k: the $1,000 copy's paper twin, not a scored book (section 69)
 TRANSFER = 0.10              # a cycle's equity change past this, AT a recorded reset of the count, is read as the reset's re-funding (HL_EDGE 95)
 RESET_EVENTS = ("reset", "transfer", "deposit", "withdrawal", "refund")
 # HL_EDGE 95 (FOUNDRY audit 2026-11-18). Until then any cycle move over 10 % was dropped as a "transfer", so a real 10 %+ loss in one cycle vanished

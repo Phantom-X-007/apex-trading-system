@@ -195,13 +195,18 @@ def weekend_fade(d: Dict[str, object], sign: float = -1.0, stale_info: bool = Fa
 
 def fade_event(C: pd.DataFrame, H: pd.DataFrame, med: pd.DataFrame, vol: pd.DataFrame, slip: pd.DataFrame, fee: pd.Series, ref: pd.Timestamp,
                info: pd.Timestamp, entry: pd.Timestamp, exit_: pd.Timestamp, known_day: pd.Timestamp, sign: float = -1.0,
-               rng: Optional[np.random.Generator] = None, cost_mult: float = 1.0, delist_exit: bool = False, live=None) -> Optional[Tuple[float, int]]:
+               rng: Optional[np.random.Generator] = None, cost_mult: float = 1.0, delist_exit: bool = False, live=None,
+               move: Optional[pd.Series] = None, legs_out: Optional[dict] = None) -> Optional[Tuple[float, int]]:
     """weekend_fade's arithmetic for one closure, at one times capital: against the move from `ref` to `info` where it is FADE_MIN_MOVE or
     more, in at `entry` and out at `exit_` (4-hour stamps, each the bar's open), inverse volatility, the entry side at twice the slippage,
     funding charged; volume and volatility as known on `known_day`. Returns (return, trades), or None when nothing trades or, with
     delist_exit, when a stop is not yet confirmed and the closure must wait. Factored out of weekend_fade on 2026-11-20 so that cluster
-    `holiday_fade` runs this arithmetic itself rather than a copy; weekend_fade's numbers are unchanged."""
-    move = np.log(C.loc[info] / C.loc[ref])
+    `holiday_fade` runs this arithmetic itself rather than a copy; weekend_fade's numbers are unchanged.
+    move: the signal per market in place of log(C[info] / C[ref]) (2026-11-21, `fade_residual`: the move net of BTC's); None, the default, is
+    weekend_fade's own. legs_out: a dict that, when given, receives "legs", one row per traded market with its side, weight, the return of one
+    long unit net of the funding it pays (`u`) and its cost per unit of notional (`cost`), so that ret = sum(w * (side * u - cost)); the
+    studies `fade_cross_only` and `fade_index_hedged` resize these legs. Neither argument changes anything when left out (tested)."""
+    move = np.log(C.loc[info] / C.loc[ref]) if move is None else move.reindex(C.columns)
     known = med.loc[known_day].reindex(C.columns).ge(MIN_USD) & vol.loc[known_day].reindex(C.columns).gt(0) & C.loc[entry].notna()
     no_exit = C.loc[exit_].isna() & ~C.loc[C.index >= exit_].notna().any()       # no price at the exit or after it
     if delist_exit and (no_exit & known & move.abs().ge(FADE_MIN_MOVE)).any():
@@ -229,6 +234,8 @@ def fade_event(C: pd.DataFrame, H: pd.DataFrame, med: pd.DataFrame, vol: pd.Data
         out_px = out_px.fillna(last.iloc[-1] if len(last) else C.loc[entry, names]).fillna(C.loc[entry, names])
         cost = cost + gone.astype(float) * XYZ_DELIST_PENALTY_BP * 1e-4 * cost_mult
     ret = side * (out_px / C.loc[entry, names] - 1) - side * fund - cost
+    if legs_out is not None:
+        legs_out["legs"] = pd.DataFrame({"side": side.astype(float), "w": w, "u": out_px / C.loc[entry, names] - 1 - fund, "cost": cost})
     return float((w * ret).sum()), 2 * len(names)
 
 

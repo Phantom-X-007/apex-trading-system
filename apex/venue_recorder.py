@@ -13,7 +13,8 @@ Public endpoints, no keys, nothing is sent to any venue except a read. Nothing h
   binance      GET  fapi.binance.com/fapi/v1/premiumIndex   (rate, next settlement, time) plus GET /fapi/v1/fundingInfo (the interval)
   bybit        GET  api.bybit.com/v5/market/tickers?category=linear   (fundingRate, nextFundingTime, fundingIntervalHour)
   okx          GET  www.okx.com/api/v5/public/funding-rate?instId=ANY (rate, fundingTime, nextFundingTime; interval = their difference)
-  hyperliquid  POST api.hyperliquid.xyz/info {"type": "predictedFundings"}   (the HlPerp entry: rate, nextFundingTime, fundingIntervalHours)
+  hyperliquid  POST api.hyperliquid.xyz/info {"type": "predictedFundings"}   (the HlPerp entry: rate, nextFundingTime, fundingIntervalHours;
+               the BinPerp and BybitPerp entries ride on the same row, XV_FIELDS below)
 
 REACHABILITY, honestly: this PC's Windows side reaches Hyperliquid and Binance. Whether Bybit and OKX answer from it is UNKNOWN (OKX has failed on DNS
 here before, 2026-11-19). Each venue runs and fails on its own, so a dead one costs nothing but its own line in the run log. Field names below are from
@@ -25,7 +26,10 @@ If fundingInfo itself fails the interval is left None (interval_src None), not g
 Files: data/venues/funding/<venue>/<YYYY-MM-DD>.jsonl.gz, one line per symbol per read (UTC date of the read):
   read_at (ISO, this PC's clock), venue_ts (the venue's own stamp in ms, or null where it gives none: Hyperliquid), venue, symbol, rate (per
   interval, as a fraction), next_settle_ms, interval_h (number or null), interval_src (fundingInfo | default | reply | derived | null)
-Run log: data/venues/funding/_runs/<YYYY-MM-DD>.jsonl.gz, one line per venue per run: read_at, venue, ok, rows, error (type and short text), seconds.
+  Hyperliquid rows from 2026-11-21 also carry XV_FIELDS, the same reply's prediction for that coin on Binance and Bybit (null where it has none):
+  bin_rate, bin_next_ms, bin_interval_h, bybit_rate, bybit_next_ms, bybit_interval_h. Rows written before then lack them.
+Run log: data/venues/funding/_runs/<YYYY-MM-DD>.jsonl.gz, one line per venue per run: read_at, venue, ok, rows, error (type and short text), seconds;
+  Hyperliquid's line adds xv: {bin: coins with a Binance prediction, bybit: the same for Bybit, unknown: entries of an unexpected shape, sample: one of them}.
 Size: about 2,000 symbols an hour is roughly 10 MB a day; apex/compact is not wired to it.
 """
 from __future__ import annotations
@@ -146,20 +150,59 @@ def read_okx(get: Get, post: Post, read_at: str) -> List[dict]:
     return out
 
 
+# The same predictedFundings reply also carries each coin's predicted rate on Binance ("BinPerp") and Bybit ("BybitPerp"), keyed by
+# Hyperliquid's own coin name (kPEPE, not 1000PEPEUSDT). Until 2026-11-21 that part was thrown away. It is the only same-day Binance funding
+# this PC can read live (the audit of 2026-11-21, idea 1: the live carry sees Binance a day late; docs/pending/audit_carry_sameday.md).
+# It is added to each Hyperliquid row as the columns below, None where the reply has no entry for that venue; nothing the row held before
+# changes. The shape, [coin, [[venue, {fundingRate, nextFundingTime, fundingIntervalHours}], ...]], is the one tests/test_venue_recorder.py
+# fakes. It was written from the venue's documentation as remembered and is NOT checked against a live reply (the cloud has no network): an
+# entry of any other shape is counted and one example is kept in the run log (`xv`), never written as a rate.
+XV_VENUES = (("BinPerp", "bin"), ("BybitPerp", "bybit"))
+XV_FIELDS = tuple(f"{p}_{k}" for _, p in XV_VENUES for k in ("rate", "next_ms", "interval_h"))
+
+
+class Rows(list):
+    """A reader's rows, with notes for its line in the run log (record() adds them)."""
+    notes: dict
+
+
+def _cross_venue(venues, notes: dict) -> dict:
+    """The BinPerp and BybitPerp entries of one coin as XV_FIELDS. A venue absent, or listed with null (a coin that venue does not list), is
+    None; an entry that is neither null nor a dict with a numeric fundingRate is unknown: None, counted in notes, the first one kept."""
+    out = {f: None for f in XV_FIELDS}
+    for name, p in XV_VENUES:
+        entry = [v for v in venues if isinstance(v, (list, tuple)) and len(v) >= 2 and v[0] == name]
+        if not entry:
+            continue
+        e = entry[0][1]
+        if e is None:
+            continue
+        rate = _f(e.get("fundingRate")) if isinstance(e, dict) else None
+        if rate is None:
+            notes["unknown"] = notes.get("unknown", 0) + 1
+            notes.setdefault("sample", f"{name}: {json.dumps(e, default=str)[:160]}")
+            continue
+        notes[p] = notes.get(p, 0) + 1
+        out[f"{p}_rate"], out[f"{p}_next_ms"], out[f"{p}_interval_h"] = rate, _ms(e.get("nextFundingTime")), _hours(e.get("fundingIntervalHours"))
+    return out
+
+
 def read_hyperliquid(get: Get, post: Post, read_at: str) -> List[dict]:
     j = post(HYPERLIQUID, {"type": "predictedFundings"}, timeout=TIMEOUT_S)
     if not isinstance(j, list):
         raise ValueError("predictedFundings: not a list")
-    out = []
+    out = Rows()
+    out.notes = {}
     for item in j:
         try:
             coin, venues = item[0], item[1]
-            own = next(v[1] for v in venues if v[0] == "HlPerp")       # the same reply also predicts BinPerp and BybitPerp; only Hyperliquid's own is this venue's
+            own = next(v[1] for v in venues if v[0] == "HlPerp")       # Hyperliquid's own entry is this venue's row; the others go in XV_FIELDS
         except (IndexError, KeyError, TypeError, StopIteration):
             continue
         h = _hours(own.get("fundingIntervalHours")) or 1
         row = _row("hyperliquid", coin, own.get("fundingRate"), None, _ms(own.get("nextFundingTime")), h, "reply" if own.get("fundingIntervalHours") else "default", read_at)
         if row:
+            row.update(_cross_venue(venues, out.notes))
             out.append(row)
     return out
 
@@ -207,6 +250,9 @@ def record(root: Path = ROOT, now: Optional[datetime] = None, get: Get = _get, p
     for name in readers:
         r = dict(results.get(name) or {"ok": False, "rows": [], "error": f"timeout: no answer in {deadline_s:.0f} s", "seconds": deadline_s})
         rows = r.pop("rows")
+        notes = getattr(rows, "notes", None)
+        if r["ok"] and notes is not None:                              # Hyperliquid: how many coins carried a Binance and a Bybit prediction
+            r["xv"] = dict(notes)
         if r["ok"] and not rows:
             r["ok"], r["error"] = False, "empty: the reply held no usable symbol"
         if r["ok"]:

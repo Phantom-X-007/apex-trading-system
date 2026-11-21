@@ -31,6 +31,7 @@ LEDGER_LIMIT_S = 15 * 60    # the ledger's own allowance, not cut by the deadlin
                             # copy or anchor file that the chain's checks then refuse (apex/fund/ledger.py archive and stamp)
 LATENCY_LIMIT_S = 150       # the probe's own socket timeouts add up to about five minutes if every call hangs: an hour's line is not worth that
 VENUES_LIMIT_S = 45         # the funding recorder's own process limit: its calls have 6 s timeouts and run side by side, so a dead network costs seconds; this is the backstop for a hung DNS lookup
+PAPER_IDEAS_LIMIT_S = 10 * 60      # audit forward paper records (apex/fund/paper_ideas.py)
 SHOCKS_LIMIT_S = 120        # the shock scan reads hours of tape and snapshots: its own process, so a slow disk cannot hold the tick
 ESTATE_BUDGET_S = 120       # the estate step's reads stop here: it runs before the stack passes, and stored bars stand in for the rest
 STARTED = time.monotonic()
@@ -560,6 +561,9 @@ if __name__ == "__main__":
         def shocks():
             return run_child("shocks", "import json; from apex import shocks; print(json.dumps(shocks.scan(), default=str))", SHOCKS_LIMIT_S)
         isolated("shocks", shocks)                                     # reads the books, tape, notices and gates already recorded and writes state/shocks: no orders, no signals
+        def paper_ideas():                                             # audit 2026-11-21: forward paper records, each OFF until state/fund/paper_ideas/ENABLED_<name>
+            return run_child("paper_ideas", "import json; from apex.fund import paper_ideas; print(json.dumps(paper_ideas.tick(), default=str))", PAPER_IDEAS_LIMIT_S)
+        isolated("paper_ideas", paper_ideas)                           # paper only: no orders, no keys; pilot_twin is the pilot's book on a paper venue
 
         def hl_health():
             from apex.hl_status import alert, record_clock

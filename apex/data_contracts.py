@@ -162,7 +162,8 @@ CONTRACTS: List[Contract] = [
              key=("coin", "tid"), gap_s=600.0, series=_venue_dir, file_step="h", recv_col="recv_ms", exch_col="exch_ms"),
     Contract("venue_funding", "apex/venue_recorder.py", "data/venues/funding/*/????-??-??.jsonl.gz", "read_at", "iso", "pc", columns=("read_at", "venue", "symbol", "rate", "next_settle_ms"),
              key=("read_at", "symbol"), stale_s=14400.0, gap_s=5400.0, series=_parent, file_step="D", recv_col="read_at", exch_col="venue_ts", recv_unit="iso",
-             note="read_at is this PC's clock; venue_ts the venue's own (null for Hyperliquid); one read an hour, so a missed tick is a missing hour"),
+             note="read_at is this PC's clock; venue_ts the venue's own (null for Hyperliquid); one read an hour, so a missed tick is a missing hour; "
+                  "Hyperliquid rows from 2026-11-21 also carry venue_recorder.XV_FIELDS (Binance and Bybit predictions, null where absent), not required: older files lack them"),
     Contract("micro_book", "apex/micro/recorder.py", "data/micro/*/book_*.parquet", "ts", "ms", "exchange", columns=("ts", "recv", "bid_px_0", "ask_px_0"), gap_s=30.0,
              series=_micro, clock_col="ts_clock", recv_col="recv", exch_col="ts", conn="data/micro/_conn.jsonl",
              note="`ts_clock` says exch or recv per row (spot's book has no event time); files before 2026-11-20 have no ts_clock and no uid/puid"),

@@ -43,3 +43,36 @@ As the carry. The glide spreads the entry over about four days, so the book neve
 - It overlaps with carry_timing's forward record (HL_EDGE 132 part 2) if that is wired. Both run, and the reading compares them, so neither
   is chosen after looking.
 - 52 weeks.
+
+## Forward rules (registration, written 2026-11-21 before any run; code `apex/fund/paper_ideas.py`, tests `tests/test_paper_ideas.py`)
+
+- **Switch.** OFF until `python -m apex.fund.paper_ideas enable carry_glide_late` writes
+  `state/fund/paper_ideas/ENABLED_carry_glide_late`. `carry_glide_late_start.json` is written once and holds:
+  - when it was switched on;
+  - the first scored day, the UTC day after the switch;
+  - `read_on`, the first scored day plus 26 weeks;
+  - `decide_on`, the first scored day plus 52 weeks.
+
+  Every book enters at the close of the switch day, and that entry's cost is charged on the first scored day.
+- **Signal.** The live form, read from hl_shadow's caches, never refetched or rewritten: minus the 7-day sum of the premium rebuild,
+  known a day late, on the frozen lists. A test checks it equals `hl_shadow.refresh_carry`'s.
+- **Correction to the draft, made before any run.** `carry_weights(..., days=tuple(range(7)))` is not "the full target every day". It is
+  the seven-tranche book: each weekday's target held for a week, averaged.
+  - Cluster 130's daily rebuild is `carry_weights`' own construction without the weekday step (`paper_ideas.daily_target`).
+  - A test checks it equals `carry_weights` on every Monday.
+- **The glide.** `h_t = h_(t-1) + 0.25 (target_t - h_(t-1))`, run from the panel's first day, so the book is warm when it enters.
+  - A coin with no price that day is closed, the forward delisting rule.
+  - It does not use `hl_pool.trade_slowly` as it stands, because that looks at the next day's price and zeroes the newest day forward.
+- **Comparisons.** Both are entered on the same day and scored the same way:
+  - `carry_glide_late_monday`, the live Monday form;
+  - `carry_glide_late_seven`, the seven-tranche book.
+- **Scoring.** 1x, `hl_shadow.carry_score`. Costs are 4.5 bp plus 2 or 6 bp on every day's trade, net of funding. The 10 % vol copy
+  (`net_vol10`, `sleeve_scale`) is reported only.
+- **Read** at 26 weeks; it decides nothing.
+- **Decide** on the first 364 scored days. CANDIDATE needs all of these:
+  - `verdict_carry` gives CANDIDATE (weekly t >= 2, mean above zero);
+  - its Sharpe is above the Monday book's;
+  - the paired daily difference (glide less Monday) has a Newey-West t, lag 7, of at least 2.
+
+  The seven-tranche Sharpe is reported beside it and is not part of the bar. Otherwise FAILED. Later days decide nothing.
+- **One cluster, one trial.**

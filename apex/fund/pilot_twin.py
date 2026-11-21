@@ -1,0 +1,250 @@
+"""pilot_twin: a forward paper record of exactly the book the mainnet pilot would hold (docs/pending/audit_pilot_twin.md; audit S01).
+
+Why (audit of 2026-11-21, S01): at the pilot's 5 % coin cap, 27 of the 32 carry legs sit at the cap, so the pilot holds an equal-weight,
+dollar-neutral book at about 1.5x gross, while the testnet's stack_core holds the same targets at 5x, inverse-vol, 4.2x gross and 46 % net
+short. Nothing recorded the pilot's own book. This does, from the day it is switched on, before the pilot is ever armed.
+
+The book is built by the code the mainnet loop runs and nothing else:
+  - mainnet.run_kwargs(mainnet.config()): the runner in state/mainnet/config.json (stack_core today), its targets file, its added sleeve,
+    mainnet.MAX_GROSS / MAX_COIN / MAX_TURNOVER, the carry at mainnet.MAINNET_CORE_CARRY_MULT behind the drawdown throttle, no hedge, the
+    config's 10 % and 3 % stops. Only one thing is changed: the carry hook's book folder, so the throttle reads THIS book's drawdown and not
+    the real pilot's (state/mainnet/book). Every figure is read from mainnet.py when the pass runs: nothing is copied here.
+  - stack_exec.run, as mainnet.one_pass calls it (built=(venue, NoSpot)), every hour, in its own folder state/hl_core_exec/pilot_twin
+    (risk.json, journal, paper book), so the app lists it beside the other runners.
+  - TwinVenue: stack_exec.FundedPaperVenue (fills at the mid, Hyperliquid's settled funding charged) at the tiered cost
+    (execution.tiered_cost_bp: 4.5 bp plus 2 or 6 bp, builder 9 + 1) and refusing what MainnetVenue refuses: an opening order in an
+    isolated-only or delisted market, a builder market the account may not open (mainnet.builder_markets, read as for a unified account,
+    which builder markets need; BUILDER_OFF is honoured), and an opening order under mainnet.MIN_ORDER_USD. It sizes on min(equity, cap) and
+    states its own uncapped value to the limits (limit_equity), as MainnetVenue does. It starts at the config's cap_usd.
+What it does not model: the price band and the IOC's 0.5 % limit (fills are at the mid plus the tiered cost), the 80 % real-margin ceiling
+(the account's leverage per market is not known on paper), the exchange-side stops, the five-minute limit passes (this runs hourly), and
+HALT (as the dry run, it shows what the pilot would hold once armed).
+
+A trip of the 10 % or 3 % stop flattens it and holds it flat as live would; after TRIP_HOLD_H it is cleared here (the owner clears the real
+one by hand) and starts again from a fresh peak. Every trip is kept in state/fund/paper_ideas/pilot_twin_trips.jsonl.
+The record: each pass writes a mark (pilot_twin_marks.jsonl: equity, gross, net, legs at the cap, the testnet stack_core paper book marked at
+the same prices). A finished UTC day's close is the last mark before 00:00 UTC, if within MARK_MAX_LAG_H of it; its net is close over the
+previous close (span > 1 when a close is missing, so no move is lost and none is invented). pilot_twin_daily.parquet, never rewritten.
+
+PAPER ONLY: no exchange object exists here, nothing signs, no key is read, and the real pilot's files (state/mainnet) are read, never written.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import pandas as pd
+
+from ..desk.execution import NOT_OPENABLE, Fill, Order, tiered_cost_bp
+from ..live import hl_core_exec as hx
+from ..live import mainnet as mn
+from ..live import stack_exec as se
+from . import paper_ideas as pi
+
+NAME = "pilot_twin"
+STATE = Path("state/hl_core_exec/pilot_twin")
+TESTNET_BOOK = Path("state/hl_core_exec/stack_core")      # the testnet stack_core's paper runner, marked beside it (read only)
+TRIP_HOLD_H = 24.0               # the draft: flat 24 hours after a trip, then a fresh peak
+MARK_MAX_LAG_H = 3.0             # a day's close is its last mark before midnight only if it is at most this old
+READ_WEEKS = 8                   # the draft: the owner reads at least 8 weeks before arming
+MIN_COVER = 0.90                 # fewer scored days than this share of calendar days is a short record (copy_book's S05 rule)
+LOCK_WAIT_S = 60.0
+
+
+class TwinVenue(se.FundedPaperVenue):
+    """The paper venue that refuses what the pilot's venue refuses (module docstring). No exchange, no key."""
+    min_order_usd = mn.MIN_ORDER_USD                          # read by the planner (hx.planner_min) and stack_exec.run, as of MainnetVenue
+
+    def __init__(self, state_dir: Path, now: pd.Timestamp, cap_usd: float, builder: Optional[set] = None, modes: Optional[Dict[str, dict]] = None,
+                 mids_fn: Callable = se.all_mids, rates_fn: Callable = se.hourly_rates, history_fn: Optional[Callable] = None):
+        super().__init__(state_dir, mids_fn, rates_fn, now, equity=float(cap_usd), history_fn=history_fn, cost_fn=tiered_cost_bp)
+        self.cap = float(cap_usd)
+        self.builder = set(builder or ())
+        self.modes = modes or {}
+
+    def _shut(self, coin: str) -> bool:
+        m = self.modes.get(coin)
+        return isinstance(m, dict) and bool(m.get("delisted") or m.get("mode") in se.ISOLATED)
+
+    def openable(self) -> set:
+        """MainnetVenue._listed_open's rule on the venue's own lists: cross-margin, not delisted; builder markets only those allowed."""
+        m = self.mids()
+        return {c for c in m if ":" not in c and not self._shut(c)} | {c for c in self.builder if c in m and not self._shut(c)}
+
+    def tradable(self) -> set:
+        return self.openable() | {c for c, q in self.s["qty"].items() if q}
+
+    def submit(self, o: Order) -> Fill:
+        if not o.reduce_only:
+            if o.coin not in self.openable():
+                return Fill(o.coin, False, error=NOT_OPENABLE + " (isolated-only, delisted or inactive)")
+            if abs(o.qty) * o.mid < mn.MIN_ORDER_USD:
+                return Fill(o.coin, False, error=f"below venue minimum {mn.MIN_ORDER_USD:g}")
+        return super().submit(o)
+
+    def real_equity(self) -> float:
+        return float(se.FundedPaperVenue.account(self)[0])
+
+    def account(self):
+        eq, pos = super().account()
+        return min(eq, self.cap), pos
+
+    def limit_equity(self) -> float:
+        return self.real_equity()
+
+
+def twin_kwargs(cfg: dict, state: Path = STATE) -> dict:
+    """mainnet.run_kwargs(cfg) with the carry hook's book folder set to this one, so the drawdown throttle reads this book's peak."""
+    kw = mn.run_kwargs(cfg)
+    hook = kw["carry_scale"]
+    folder = Path(state)
+
+    def carry(now, state: Path = folder, equity=None, book=None):
+        return hook(now, state=state, equity=equity, book=book)
+    kw["carry_scale"] = carry
+    return kw
+
+
+def build(state: Path, now: pd.Timestamp, cfg: dict) -> TwinVenue:
+    modes = se.margin_modes()
+    return TwinVenue(state, now, float(cfg["cap_usd"]), builder=mn.builder_markets(mn.UNIFIED, cfg, modes), modes=modes)
+
+
+# ------------------------------------------------------------------------------------------------ records
+def _lines(p: Path) -> List[dict]:
+    if not Path(p).exists():
+        return []
+    out = []
+    for line in Path(p).read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _append(p: Path, rec: dict) -> None:
+    Path(p).parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, default=str) + "\n")
+
+
+def book_shape(qty: Dict[str, float], mids: Dict[str, float], equity: float, cap: float) -> dict:
+    """Gross, net, legs at the coin cap (mainnet.MAX_COIN, read now) and legs held, as shares of equity."""
+    w = {c: q * mids[c] / equity for c, q in qty.items() if q and mids.get(c) and equity > 0}
+    return {"gross": round(sum(abs(x) for x in w.values()), 4), "net": round(sum(w.values()), 4), "legs": len(w),
+            "legs_at_cap": sum(abs(x) >= mn.MAX_COIN * 0.98 for x in w.values())}
+
+
+def mark_other(folder: Path, mids: Dict[str, float]) -> Optional[dict]:
+    """Another paper runner's book (paper_venue.json: equity, qty, px), marked at these prices. Read only; None when it cannot be read."""
+    try:
+        s = json.loads((Path(folder) / "paper_venue.json").read_text(encoding="utf-8"))
+        eq = float(s["equity"]) + sum(float(q) * (mids[c] - float(s["px"][c])) for c, q in s["qty"].items() if q and mids.get(c) and c in s["px"])
+        return {"equity": round(eq, 2), **book_shape({c: float(q) for c, q in s["qty"].items()}, mids, eq, 0.0)}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def daily_closes(marks: List[dict], first_day: pd.Timestamp, base: float, now: pd.Timestamp) -> pd.DataFrame:
+    """One row per finished UTC day from first_day with a close (the last mark before its midnight, within MARK_MAX_LAG_H): net over the
+    previous close, which is `base` (the starting equity, flat) before the first; span is the days that move covers."""
+    m = sorted(((pd.Timestamp(x["at"]), float(x["equity"])) for x in marks if x.get("equity") is not None), key=lambda t: t[0])
+    rows, prev, prev_day = {}, float(base), first_day - pd.Timedelta(days=1)
+    day = first_day
+    while day + pd.Timedelta(days=1) <= now:
+        end = day + pd.Timedelta(days=1)
+        before = [e for t, e in m if end - pd.Timedelta(hours=MARK_MAX_LAG_H) <= t < end]
+        if before:
+            rows[day] = {"net": before[-1] / prev - 1, "equity": before[-1], "span": int((day - prev_day).days)}
+            prev, prev_day = before[-1], day
+        day = end
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["net", "equity", "span"]) if rows else pd.DataFrame(columns=["net", "equity", "span"])
+
+
+def release_trip(venue: TwinVenue, state: Path, ideas: Path, now: pd.Timestamp) -> Optional[dict]:
+    """A trip held TRIP_HOLD_H: cleared, with a fresh peak and day start at the book's value now. The trip's record says when."""
+    trips = _lines(Path(ideas) / f"{NAME}_trips.jsonl")
+    open_ = [t for t in trips if "at" in t and not any(r.get("cleared_trip") == t["at"] for r in trips)]
+    if not open_ or now - pd.Timestamp(open_[-1]["at"]) < pd.Timedelta(hours=TRIP_HOLD_H):
+        return None
+    st = hx._load(Path(state) / "risk.json")
+    if not st.get("tripped"):
+        return None
+    eq = venue.account()[0]
+    hx._save(Path(state) / "risk.json", {"peak": eq, "day": str(now.date()), "day_start": eq, "real": {}})
+    rec = {"cleared_trip": open_[-1]["at"], "cleared_at": now.isoformat(), "equity": round(eq, 2), "why": st["tripped"]}
+    _append(Path(ideas) / f"{NAME}_trips.jsonl", rec)
+    return rec
+
+
+def tick(now: Optional[pd.Timestamp] = None, ideas: Path = pi.STATE, state: Path = STATE, cfg: Optional[dict] = None,
+         make: Optional[Callable[[Path, pd.Timestamp, dict], TwinVenue]] = None, other: Path = TESTNET_BOOK) -> dict:
+    """One hourly pass, if switched on (state/fund/paper_ideas/ENABLED_pilot_twin). Nothing before the first scored day: the book enters
+    at that day's first pass, from flat, at the config's cap."""
+    now = now or pi._now()
+    if not pi.enabled(NAME, ideas):
+        return {"status": "off"}
+    start = pi.start_record(NAME, ideas, read_weeks=READ_WEEKS, decide_weeks=None)     # a record: read at 8 weeks, decides nothing
+    first = pd.Timestamp(start["first_day"])
+    if now < first:
+        return {"status": "waiting", "first_day": start["first_day"]}
+    cfg = cfg or mn.config()
+    state = Path(state)
+    state.mkdir(parents=True, exist_ok=True)
+    with se.state_lock(wait_s=LOCK_WAIT_S, path=state / ".lock"):      # its own lock: never the testnet runners' or the pilot's
+        venue = (make or build)(state, now, cfg)
+        released = release_trip(venue, state, ideas, now)
+        rec = se.run(state=state, now=now, built=(venue, mn.NoSpot(state)), **twin_kwargs(cfg, state))
+        eq, qty, mids = venue.real_equity(), dict(venue.s["qty"]), venue.mids()
+    shape = book_shape(qty, mids, min(eq, venue.cap), venue.cap)
+    fills = [f for f in rec.get("fills") or [] if isinstance(f, dict)]
+    traded = sum(abs(float(f.get("filled_qty") or 0.0)) * float(f.get("avg_px") or 0.0) for f in fills if f.get("ok"))
+    skipped = rec.get("skipped") or {}
+    st = hx._load(state / "risk.json")
+    mark = {"at": now.isoformat(), "equity": round(eq, 2), "status": rec.get("status"), "runner": cfg.get("runner"), **shape,
+            "turnover": round(traded / max(min(eq, venue.cap), 1e-9), 4),
+            "under_min": sum(1 for v in skipped.values() if "minimum" in str(v)), "not_openable": sum(1 for v in skipped.values() if str(v).startswith((NOT_OPENABLE, "not listed"))),
+            "carry_note": next((n for n in rec.get("notes") or [] if str(n).startswith("carry at")), None), "tripped": st.get("tripped"),
+            "stack_core_paper": mark_other(other, mids)}
+    _append(Path(ideas) / f"{NAME}_marks.jsonl", mark)
+    trips = _lines(Path(ideas) / f"{NAME}_trips.jsonl")
+    if st.get("tripped") and not any("at" in t and not any(r.get("cleared_trip") == t["at"] for r in trips) for t in trips):
+        _append(Path(ideas) / f"{NAME}_trips.jsonl", {"at": now.isoformat(), "why": st["tripped"], "equity": round(eq, 2)})
+        trips = _lines(Path(ideas) / f"{NAME}_trips.jsonl")
+    marks = _lines(Path(ideas) / f"{NAME}_marks.jsonl")
+    days = daily_closes(marks, first, float(cfg["cap_usd"]), now)
+    stored = pi._store(ideas, NAME, days)
+    return {**start, **summarise(stored, marks, trips, first, now), "status": rec.get("status"), "released": released,
+            "gross": shape["gross"], "net": shape["net"], "legs_at_cap": shape["legs_at_cap"], "legs": shape["legs"]}
+
+
+def summarise(daily: pd.Series, marks: List[dict], trips: List[dict], first: pd.Timestamp, now: pd.Timestamp) -> dict:
+    """A record, not a test: return, drawdown, trips, coverage, and the paired daily difference against the testnet stack_core paper book
+    marked at the same prices and scaled to the twin's gross (the draft). RECORDING, then READ DUE at 8 weeks, or SHORT RECORD under 90 %."""
+    r = daily.dropna()
+    eq = (1 + r).cumprod()
+    cal = max(int((now.floor("D") - first).days), 0)
+    cover = len(r) / cal if cal else 0.0
+    out = {"days": int(len(r)), "calendar_days": cal, "coverage": round(cover, 3), "total": round(float(eq.iloc[-1] - 1), 5) if len(r) else 0.0,
+           "max_dd": round(float((1 - eq / eq.cummax().clip(lower=1.0)).max()), 5) if len(r) else 0.0,
+           "trips": sum(1 for t in trips if "at" in t), "sharpe": round(pi.sharpe(r), 3)}
+    other = daily_closes([{"at": m["at"], "equity": (m.get("stack_core_paper") or {}).get("equity")} for m in marks if (m.get("stack_core_paper") or {}).get("equity")],
+                         first, float("nan"), now)
+    gross = daily_closes([{"at": m["at"], "equity": m.get("gross")} for m in marks if m.get("gross")], first, float("nan"), now)
+    ogross = daily_closes([{"at": m["at"], "equity": (m.get("stack_core_paper") or {}).get("gross")} for m in marks if (m.get("stack_core_paper") or {}).get("gross")],
+                          first, float("nan"), now)
+    if len(other) > 2 and len(r):
+        k = (gross["equity"] / ogross["equity"]).shift(1)    # yesterday's gross ratio scales today's return
+        o = other["net"].where(other["span"] == 1) * k
+        diff = (r - o).dropna()
+        out["paired_vs_stack_core_bp_day"] = round(float(diff.mean() * 1e4), 3) if len(diff) else None
+        out["paired_days"] = int(len(diff))
+    weeks = cal / 7
+    out["verdict"] = "RECORDING" if weeks < READ_WEEKS else ("READ DUE" if cover >= MIN_COVER else "SHORT RECORD")
+    return out
+
+
+if __name__ == "__main__":
+    print(json.dumps(tick(), indent=1, default=str))

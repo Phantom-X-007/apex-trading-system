@@ -51,6 +51,10 @@ RESEARCH = {
     "hour_season_autopsy": (["-m", "apex.hour_season", "--dev-only"], None),     # cluster 241 after the 4h/1h funding fix (autopsy 2026-11-20): development only
     "factor_loop": (["-m", "apex.factor_loop"], ["--open-holdout"]),                 # HL_EDGE 120: a model writes factor formulas, cluster 266's harness scores them
     "data_contracts": (["-m", "apex.data_contracts"], None),                         # every recorder's holes, clock domain and duplicates; writes reports/data_contracts_<date>.md
+    "fade_cross_only": (["-m", "apex.fade_cross_only", "run"], ["--open-holdout"]),      # HL_EDGE 133, cluster 304: weekend fade on the pilot's cross-margin builder markets, forward weekends from 2026-11-29
+    "fade_residual": (["-m", "apex.fade_residual", "run"], ["--open-holdout"]),          # HL_EDGE 134, cluster 305: weekend fade on the move net of BTC's beta, forward weekends from 2026-11-29
+    "fade_index_hedged": (["-m", "apex.fade_index_hedged", "run"], ["--open-holdout"]),  # HL_EDGE 135, cluster 306: stress-sized fade, US-stock net hedged in XYZ100 instead of the 0.10 cap, forward
+    "dispersion_rev": (["-m", "apex.dispersion_rev", "run"], ["--open-holdout"]),        # HL_EDGE 136, cluster 307: one-day reversal of the 30 largest Binance perps on high-dispersion days
     "hl_capacity": (["-m", "apex.hl_capacity"], None),                               # HL_EDGE capacity: cost of building the carry book at $10k-$10m from the recorded books; no trial
     "carry_timing": (["-m", "apex.carry_timing", "run"], ["--open-holdout"]),        # HL_EDGE 132, cluster 303: live carry as seven 1/7 weekday tranches vs Monday; "carry_timing holdout carry_timing" opens cap_study's holdout dates once
     "rust_build": (["-m", "apex.rust_build"], None),                              # builds rust/apex-core (cargo + maturin), installs apex_core, checks Rust == Python

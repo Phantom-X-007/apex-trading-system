@@ -4823,3 +4823,658 @@ carry leg has to rest on that split, not on either period alone.
 and import all passed, and the parity check against the Python kernels passed. `apex_core 0.1.0` is installed for C:\Python313. A
 cp1252 decode error in the job's output reader was cosmetic; the reader now decodes UTF-8 with replacement.
 
+## 133. `fade_cross_only`, the weekend fade on the builder markets the mainnet pilot can actually open, judged on forward weekends (one cluster, one trial; the main agent merges it and raises the count) (cluster 304, registered 2026-11-21 before any run)
+
+Written 2026-11-21, before any run of this rule. Drafted as audit idea 5 (docs/pending/audit_fade_cross_only.md). Code: `apex/fade_cross_only.py` on the shared
+engine `apex/fade_forward.py`; tests `tests/test_fade_cross_only.py`, `tests/test_fade_forward.py` (synthetic data only). `apex/hl_xyz.fade_event` gained two
+optional arguments, `move` and `legs_out`; left out, they change nothing (tested on every weekend of a synthetic record, and `tests/test_hl_xyz.py`,
+`tests/test_holiday_fade.py`, `tests/test_xyz_shadow.py` pass unchanged).
+
+## What it tests
+
+Whether `weekend_fade` (cluster 62) earns on the markets the pilot can trade. The pilot opens only cross-margin builder markets under a unified account
+(`mainnet.builder_markets`: margin mode "cross", not delisted; `MainnetVenue.openable` also refuses `onlyIsolated`). 98 of 120 `xyz` markets were
+isolated-only on 2026-11-08 (HL_EDGE 36), and HL_EDGE 86 names the cross set that day as CL, SILVER, SP500 and XYZ100. That subset has never been scored.
+
+## Mechanism and counterparty
+
+While the underlying market is shut, the builder perp's price is set by its own thin book. Weekend traders push it; at the reopen the oracle snaps to the
+outside price, and the fade is paid by whoever traded the weekend move. On index and commodity markets the pressure is probably smaller (deeper books, CME
+futures reopen Sunday 18:00 ET, before the fade's exit), which is why the subset needs its own number.
+
+## Why forward only (the dates)
+
+HL_EDGE section 11, after `night_fade` failed: "No further variants of a closed-session fade will be run on these dates, as more of them would only produce a
+lucky one." The audit draft's holdout (2026-07-01 to 2026-11-06) is `weekend_fade`'s own opened holdout, and every weekend since has been read by its forward
+record. So **no historical weekend is clean for this question**, and the verdict counts only weekends from Sunday **2026-11-29** (`fade_forward.FORWARD_FROM`,
+the first whose Saturday reference bar opens after this registration's week). If the main agent merges this after 2026-11-28, move `FORWARD_FROM` to the first
+Sunday after the merge before the first run, and write that date here.
+
+## The rule
+
+- **Markets:** the cross set read from `data/hl/xyz/universe.json` (the venue's `meta` per dex): dex `xyz`, not `isDelisted`, `marginMode` not "noCross" or
+  "strictIsolated", `onlyIsolated` not true. Frozen at the first run into `reports/fade_cross_only_universe.json` with its hash; a later run uses the frozen
+  list, reports today's beside it, and refuses an edited file. Queue the first run before 2026-11-29 so the list is fixed before the first counted weekend.
+- **Book (a), the bar's:** `weekend_fade` restricted to those markets, through `hl_xyz.fade_event` exactly as `weekend_fade` calls it: the move from Saturday
+  00:00 to Sunday 20:00 UTC, at least 1 %, against it from Sunday 20:00 to Monday 04:00, one times capital per weekend split by inverse 30-day volatility,
+  the $1M trailing median volume floor and volatility as known on Friday, fees as recorded (growth or standard), slippage by rank with twice on the way in,
+  funding charged, `delist_exit` as the forward records use it. A weekend counts once its four 4-hour stamps are finished bars and the newest bar is at least
+  `STOP_CONFIRM_H` (6 h) past the exit, so no stop is left unconfirmed.
+- **Book (b), reported:** the pilot's size, `stack_exec.fade_stress_scale` (a 15 % move against every leg costs at most 4 %) then `stack_exec.net_caps` at
+  `NET_XYZ_CAP` 0.10 (stack_core's added sleeves are crypto only, so the builder cap acts on the fade alone).
+- **One bar late:** the move read to Sunday 16:00 (`stale_info`), same entry. **Double cost:** costs x 2. Standard 9 bp fee everywhere: reported.
+
+## The control
+
+A random side per leg (`fade_event`'s `rng`), **200 draws**, seed 20261125, on the same weekends.
+
+## The bar, on the forward weekends (fixed now)
+
+Opened once by `python -m apex.fade_cross_only run --open-holdout`, refused before **26 counted weekends with at least 15 traded** (at 52 counted weekends it
+opens whatever the count, and fails as under-powered if fewer than 15 traded), refused unless the build check passed, refused a second time; the opening is
+written to `reports/fade_cross_only_holdout_opened.txt` before the record is read and the result kept in `reports/fade_cross_only_verdict.json`. All of, on book (a):
+1. Sharpe (365, each weekend on its exit Monday, other days zero, `weekend_fade`'s scoring) above **0.5** (`hl_xyz.HOLD_SHARPE`);
+2. one bar late above zero;
+3. double cost above zero;
+4. above the random-side control's **95th percentile**;
+5. maximum drawdown within **15 %** (`hl_xyz.GUARD_FADE_DD`, cluster 74's fade cut);
+6. at least 15 traded weekends.
+
+DSR is reported at `apex/trials.py`'s count read at run time with `hl_edge.FIRM_VAR_SR`. At 26 weekends and over 300 trials the firm's DSR gate (0.90) will
+not be met; that is why a pass earns only what is written below.
+
+## What runs before the verdict
+
+`python -m apex.fade_cross_only run`:
+- **Build check:** this module's weekend loop must give `weekend_fade`'s own returns on 2025-10-13 to 2026-11-06 with every market in (returns compared to
+  1e-12, never Sharpes). If not, the verdict refuses.
+- **Restatement on the seen dates, labelled NOT EVIDENCE:** books (a) and (b) on the cross set, 2025-10-13 to 2026-11-06, today's cross list applied to every
+  date (each market's past margin mode is not recorded: a look-ahead on the universe). It is printed because the owner's `builder` switch is a risk decision.
+  **It may only argue for less risk** (switching the pilot's builder fade off); it can never support keeping or enlarging it, and it is not part of the bar.
+  If the main agent judges that even this breaks section 11's commitment, call `run(restate=False)`; nothing else depends on it.
+- **Forward counts:** counted and traded weekends since 2026-11-29; no return.
+
+## What a pass would and would not justify
+
+A pass says the pilot's builder fade, as it can actually trade, has a clean forward record; it keeps the fade a candidate on paper and goes to the owner.
+A fail is a reason to switch the pilot's builder fade off (`builder: false` in state/mainnet/config.json), which is the owner's act. Nothing here changes a
+live file, signal, weight or limit.
+
+## Weak points known now
+
+- Four or so markets; many weekends may not move 1 % on an index, so 15 traded weekends may take more than 26.
+- The cross list is frozen; if the venue moves markets in or out of cross margin, the frozen book drifts from what the pilot can open (reported each run).
+- Growth-mode history per market is not public (HL_EDGE 11); today's status is applied.
+- Survivorship as every builder test: a market delisted before the download has no history (forward data does not have this fault).
+
+## One cluster
+
+One cluster, one trial. Trial count 302 at this writing; it goes up by one when merged.
+
+## Data on the PC
+
+`data/hl/xyz/universe.json`, `data/hl/xyz/{d1,h4,funding}/*.parquet` (what `hl_xyz.load` reads), kept current by the hourly builder-bar refresh.
+
+Trial count goes to 303.
+
+## 134. `fade_residual`, the weekend fade on each builder market's move net of what BTC did over the same hours, judged on forward weekends (one cluster, one trial; the main agent merges it and raises the count) (cluster 305, registered 2026-11-21 before any run)
+
+Written 2026-11-21, before any run of this rule. Drafted as audit idea 8 (docs/pending/audit_fade_residual.md). Code: `apex/fade_residual.py` on
+`apex/fade_forward.py`; tests `tests/test_fade_residual.py` (synthetic data only). Uses `hl_xyz.fade_event`'s new optional `move` argument (left out, nothing
+changes; see fade_cross_only.md).
+
+## What it tests
+
+Whether the part of a builder market's weekend move that crypto does not explain is the part the reopen reverses. `weekend_fade` sells each `xyz` market's
+whole move from Saturday 00:00 to Sunday 20:00 UTC. Part of it is common weekend risk appetite, visible in crypto, which trades all weekend; that part may be
+real news the reopen keeps. Not tested before: `bn_fade` (112) and cluster 113 compared the fade with Binance's weekend prices of the same underlyings; neither
+split the move into a crypto-explained part and a residual. The stale variant changes the time the move is read, not the signal.
+
+## Mechanism and counterparty
+
+Weekend traders in thin builder books are paid out at the reopen by the oracle snap. Removing the BTC-beta part keeps the bet on the book's own pressure,
+which the oracle reverses, rather than on the weekend's macro news, which the reopen may confirm.
+
+## Why forward only
+
+As for `fade_cross_only`: HL_EDGE section 11 rules out further closed-session variants on the dates `weekend_fade` read (2025-10-13 to 2026-11-06), and the
+weekends since were read by its forward record; the fade grid's PBO is already 0.6 (reports/stress_committee_20261121T011026Z.md). The verdict counts only
+weekends from Sunday **2026-11-29** (`fade_forward.FORWARD_FROM`; move it to the first Sunday after the merge if merged after 2026-11-28).
+
+## The rule
+
+- **BTC:** Hyperliquid's BTC perp from the crypto book's hourly cache `data/live_hl/BTC_1h.parquet` (closed bars only, about 200 days kept, topped up every
+  paper tick). BTC at a 4-hour stamp's close is the close of the hourly bar labelled stamp + 3 h.
+- **Beta:** for each market c and weekend, the OLS slope of c's 4-hour log returns on BTC's over the bars stamped in (ref - 60 days, ref], each known at its
+  bar's close, so the last is the bar closing at the reference price (Saturday 00:00). Only bars where both have a return, at least **120** of them (a third of
+  360), else beta 0 (the market's own move, as the plain fade; the share of such legs is reported). Clipped to **[-1, 2]**.
+- **Move:** `move_c = ln(C_c(info) / C_c(ref)) - beta_c x ln(BTC(info) / BTC(ref))` at `weekend_fade`'s own ref (Saturday 00:00) and info (Sunday 20:00).
+- **Then `hl_xyz.fade_event` unchanged** with `move_c` as its signal: the 1 % threshold on |move_c|, inverse volatility, fees, slippage (twice on the way in),
+  funding, `delist_exit`, one times capital. The legs are builder markets only; nothing in BTC is traded.
+- **Weekends:** as `fade_cross_only` (four finished stamps, the newest bar 6 h past the exit), and BTC at ref and info. A weekend without BTC is left out of
+  every book here, the plain fade included, so all books count the same weekends.
+- **One bar late:** the move (and BTC's) read to Sunday 16:00. **Double cost:** x 2. Standard fee: reported.
+
+## The control
+
+The plain `weekend_fade` on the same weekends, which must be beaten; and a random side per leg through this book, **200 draws**, seed 20261126.
+
+## The bar, on the forward weekends (fixed now)
+
+Opened once by `python -m apex.fade_residual run --open-holdout`, with the same guard as `fade_cross_only` (26 counted weekends with 15 traded, or 52; the
+build check passed; not opened before; recorded in `reports/fade_residual_holdout_opened.txt` first; kept in `reports/fade_residual_verdict.json`). All of:
+1. Sharpe (365, `weekend_fade`'s scoring) above **0.5**;
+2. above the **plain fade's Sharpe** on the same weekends;
+3. one bar late above zero; 4. double cost above zero;
+5. above the random-side control's **95th percentile**;
+6. maximum drawdown within **15 %**; 7. at least 15 traded weekends.
+DSR reported at the run-time trial count; not expected to clear 0.90.
+
+## What runs before the verdict
+
+`python -m apex.fade_residual run`: the build check, returns only, on the seen dates: (i) the loop equals `weekend_fade`; (ii) with every beta set to 0 the
+residual book equals the plain fade on the weekends that have BTC (to 1e-12), so the only difference the rule makes is the beta term. Then the forward counts.
+No Sharpe of this rule is computed on a seen date.
+
+## What a pass would and would not justify
+
+A paper book beside `weekend_fade`, scored forward; replacing the live fade's signal would be a written proposal to the owner, shipped OFF behind a flag.
+Nothing here changes a live file.
+
+## Weak points known now
+
+- About 26 weekends; a 60-day beta of a young market is noisy, and many markets will fall back to 0 in their first two months.
+- The beta is estimated on all 4-hour bars, weekend bars included, so a market's past weekend pressure is partly in its own beta.
+- BTC stands for crypto risk appetite; ETH or a basket might explain more. Only BTC is registered.
+- The BTC cache keeps about 200 days, so a run long after the record would need it intact.
+
+## One cluster
+
+One cluster, one trial. Trial count 302 at this writing; it goes up by one when merged.
+
+## Data on the PC
+
+`data/hl/xyz/*` (what `hl_xyz.load` reads) and `data/live_hl/BTC_1h.parquet` (the crypto paper book's feed).
+
+Trial count goes to 304.
+
+## 135. `fade_index_hedged`, the weekend fade held at its stress size with its US single-stock net hedged in `xyz:XYZ100` instead of cut, judged on forward weekends (one cluster, one trial; the main agent merges it and raises the count) (cluster 306, registered 2026-11-21 before any run)
+
+Written 2026-11-21, before any run of this rule. Drafted as audit idea 10 (docs/pending/audit_fade_index_hedged.md). Code: `apex/fade_index_hedged.py` on
+`apex/fade_forward.py`; tests `tests/test_fade_index_hedged.py` (synthetic data only). Uses `hl_xyz.fade_event`'s new optional `legs_out` argument.
+
+## What it tests
+
+Whether bounding the fade's market exposure with an index hedge, rather than by shrinking the whole fade, gives more return at no worse risk. In stack_core
+the fade is stress-sized (`stack_exec.fade_stress_scale`, x 0.267 at one times capital) and then cut by `stack_exec.net_caps`' 0.10 net builder cap, because
+its legs lean one way (69 % sold after a rise, HL_EDGE 15). On 2026-11-15 the testnet's fade legs summed to about 0.07 gross, about 7 % of the size scored.
+Not tested before: `stack_guard` (74) and the `multi_fade` levels change size; nothing hedges the net.
+
+It also answers a mechanism question: if the fade's edge is the whole market's weekend move snapping back, the hedge removes it; if it is each book's own
+pressure, the hedge keeps it.
+
+## Mechanism and counterparty
+
+The fade's counterparties are as before (weekend traders in thin builder books, paid out by the oracle snap). The hedge leg is a cross-margin index perp
+(`xyz:XYZ100`, openable on mainnet, HL_EDGE 86), held over the same window.
+
+## Why forward only
+
+As for `fade_cross_only` (HL_EDGE section 11's commitment; the weekends since 2026-11-06 were read by the plain fade's forward record). Counted weekends start
+Sunday **2026-11-29** (`fade_forward.FORWARD_FROM`).
+
+## The rule
+
+The legs are `weekend_fade`'s (one times capital, through `hl_xyz.fade_event`, `delist_exit` on), times `fade_stress_scale`. Then:
+- **capped (the comparator, as stack_core holds it):** `net_caps` on the stress-sized legs: the whole fade scaled so |net builder exposure| <= 0.10.
+- **hedged (the rule):** the US single-stock legs keep their stress size; minus their net is held in `xyz:XYZ100` from Sunday 20:00 to Monday 04:00 UTC at
+  XYZ100's fee, slippage by rank (twice on the way in, as every leg) and funding as paid. The other legs (indices, commodities, FX, ETFs, non-US shares) keep the
+  0.10 net cap on their own net, as no index perp hedges them. XYZ100's own fade leg, if it has one, is netted with the hedge and pays cost on the net position.
+  A weekend without an XYZ100 price at entry and exit is held as the capped book (counted, reported).
+- **stress (reported):** the stress-sized legs with no cap and no hedge.
+- **US single stocks:** `hl_angles.stock_columns`, less `venue_calendar.NOT_US_STOCK` and `hl_xyz.NIGHT_LOCAL`. Both lists are readings of the names, unverified.
+- **One bar late:** the move read to Sunday 16:00. **Double cost:** every leg's cost and the hedge's x 2. Standard fee: reported.
+
+## The control
+
+The capped book on the same weekends (the comparison the bar is about), and a random side per leg through the hedged construction, **200 draws**, seed 20261127.
+
+## The bar, on the forward weekends (fixed now)
+
+The draft's "Sharpe above the capped book's at a matched worst weekend" is degenerate (scaling moves no Sharpe and matches the worst weekend by construction),
+so it is replaced here, before any run, by conditions that each say something. Opened once by `python -m apex.fade_index_hedged run --open-holdout`, with
+the same guard as `fade_cross_only` (recorded in `reports/fade_index_hedged_holdout_opened.txt` first; kept in `reports/fade_index_hedged_verdict.json`). All of:
+1. hedged Sharpe above the **capped book's** on the same weekends;
+2. hedged mean weekend return above the capped book's (the point of the change is more return at bounded net);
+3. hedged Sharpe above **0.5**;
+4. hedged worst weekend no worse than **-4 %** of equity (`FADE_STRESS_LOSS`, the budget the stress sizing exists to keep);
+5. one bar late above zero; 6. double cost above zero;
+7. above the random-side control's **95th percentile**; 8. at least 15 traded weekends.
+DSR reported at the run-time trial count; not expected to clear 0.90.
+
+## What runs before the verdict
+
+`python -m apex.fade_index_hedged run`: the build check on the seen dates, returns and positions only: the loop equals `weekend_fade`; the stress book equals
+`weekend_fade` x 0.2667 on every traded weekend; on every hedged weekend the US single-stock legs plus the hedge net to zero and the remaining net is within
+0.10. Then the forward counts. No Sharpe of this rule is computed on a seen date.
+
+## What a pass would and would not justify
+
+A written proposal to replace the fade's net cap with the index hedge in `stack_exec`, shipped OFF behind a flag, with the owner's go. A pass alone changes nothing.
+
+## Weak points known now
+
+- The hedge costs a round trip every weekend, and XYZ100's oracle is shut at the same time as the stocks', so its own weekend move is part of what it pays.
+- XYZ100 is a Nasdaq-100 proxy; a stock outside it is hedged with the wrong index.
+- The US-stock list is a reading of names.
+- 26 weekends; the worst-weekend condition can be decided by one event.
+
+## One cluster
+
+One cluster, one trial. Trial count 302 at this writing; it goes up by one when merged.
+
+## Data on the PC
+
+`data/hl/xyz/*` (what `hl_xyz.load` reads), including `xyz:XYZ100`'s 4-hour bars and funding.
+
+Trial count goes to 305.
+
+## 136. `dispersion_rev`, a one-day cross-sectional reversal on Binance perps taken only on unusually dispersed days (one cluster, one trial; the main agent merges it and raises the count) (cluster 307, registered 2026-11-21 before any run)
+
+Written 2026-11-21, before any run of this rule. From the idea generator's queue (`return_spread_rev`, state/ideas/20261121T010414Z_tandem.json, lens
+market_structure_shape), tightened here. Code: `apex/dispersion_rev.py` (`python -m apex.dispersion_rev run [--open-holdout]`); tests
+`tests/test_dispersion_rev.py` (synthetic data only).
+
+## What it tests
+
+Whether the 30 most liquid Binance perps' worst performers of a day outperform its best performers the next day, on the days when that day's returns are
+unusually dispersed.
+
+## Mechanism and counterparty
+
+Short-term reversal is the return to supplying liquidity: whoever takes the other side of a day's extreme buying or selling is paid when the pressure
+relaxes, and the pay is largest when liquidity is scarce and dispersion high (Nagel 2012, "Evaporating Liquidity"). The counterparty is the trader who chased
+or dumped the day's extreme mover and pays the move back.
+
+## What was done before (why this is new, and why a fail is expected)
+
+`weekly_reversal` (53, 7-day, every Monday) failed at -0.95; `hl_reversal` (99) failed; 7-day reversal was one input of `alpha_pool` (85). All are
+unconditional and weekly. `alt_weekend` (83, Sunday-to-Monday reversal on the 50 largest) beat a random signal but lost to cost (-0.25). No study conditioned a
+one-day reversal on dispersion. The `alt_weekend` result says cost is the likely killer; the test is cheap and clean.
+
+## The rule (every number a constant in the module)
+
+- **Data:** `data/universe` (Binance USD-M daily close, quote volume, funding sum, delisted coins included) by `broad.load_universe`. A bar is labelled by its
+  open; day t's close is the price at 00:00 UTC of t+1.
+- **Universe:** `broad.eligible(P, Q, 30)`: the 30 most liquid by 30-day median quote volume known the day before, with 60 days of prices. (The idea's 7-day
+  volume is replaced by the repo's standard list.)
+- **Return:** r_t = ln(P_t / P_{t-1}). **Dispersion:** D_t = cross-sectional standard deviation of r_t, with at least 20 coins.
+- **Trigger:** D_t > **1.5** x the mean of D over t-30..t-1 (at least 20 defined; t itself excluded).
+- **Position:** at a trigger day's close, long the **3** lowest r_t and short the 3 highest (ties by column order), inverse 30-day volatility through t-1,
+  scaled so summed |w| x daily vol = `broad.RISK_UNIT`; held for day t+1 only; flat on other days. A coin with no price on t+1 is not entered
+  (`hl_multi.weights`' hindsight rule for delistings, as every book on this record).
+- **Accounting:** `hl_multi._net`'s (taker 5 bp plus 2, 5 or 10 bp of slippage by liquidity rank on every change of weight; funding as paid on t+1), with the
+  slippage table computed once (held equal to `_net` in the tests; the first entry's cost, which `_net`'s start leaves out, is kept here).
+- **One day late:** the same weights a day later. **Double cost:** costs x 2.
+
+## The controls
+
+1. **Random picks:** on the same trigger days, 3 long and 3 short drawn at random from the same candidates, same sizing; **30 draws**, seed 20261128. Mean
+   at or below zero (the repo's placebo).
+2. **Random days:** the rule itself on as many days drawn at random from the period's non-trigger days with a defined D; **100 draws**, seed 20261129. The
+   rule must beat its **95th percentile**, so the dispersion condition, which is the idea, has to matter.
+
+## The bar, on development (2022-03-01 to 2024-12-31, `hl_multi`'s dates; every input cut at 2024-12-31)
+
+All of: Sharpe (365, every day of the period, flat days zero) above **0.75**; one day late above zero; double cost above zero; random-picks mean at or below
+zero; above the random-days 95th percentile; the block-bootstrap 95th-percentile drawdown under **25 %** (`PORTFOLIO_GATES`) with the book put at 10 % annual
+volatility by **one constant** fixed on development (no vol targeting, as cluster 81 said of event books); at least **30** trigger days and **100** trades.
+DSR is reported at `apex/trials.py`'s count read at run time.
+
+## The holdout
+
+2025-01-01 to 2026-09-30, never read for this question (these dates were seen by other rules on this record, among them 7-day reversal inside `alpha_pool`).
+Opened **once** by `python -m apex.dispersion_rev run --open-holdout`: refused unless development passed, refused a second time, recorded in
+`reports/dispersion_rev_holdout_opened.txt` before it is read, kept in `reports/dispersion_rev_holdout.json`. The replay starts in 2021-12 so every
+feature is warm; it is scored on the holdout dates, with development's volatility constant. It survives on the same bar with Sharpe above **0.5**.
+
+## What a pass would and would not justify
+
+A forward paper book, nothing more. Binance futures are not an execution venue here, so trading it would also need a check on this venue's coins and the
+owner's go. Nothing here changes a live file, signal, weight or limit.
+
+## Weak points known now
+
+- Daily closes: the reversal is measured close to close at 00:00 UTC; a bounce in the last print is not removed (the late check partly shows it).
+- A one-day hold pays a full round trip per trigger day on 6 legs; the rule lives or dies on cost.
+- The delisting mask reads whether tomorrow has a price (hindsight, as the rest of this record).
+- Trigger days cluster in crashes; holdout and development may hold different numbers of them.
+
+## One cluster
+
+One cluster, one trial. Trial count 302 at this writing; it goes up by one when merged.
+
+## Data on the PC
+
+`data/universe/*.parquet` (close, qvol, funding per Binance perp; what `broad.load_universe` reads; ends 2026-09).
+
+Trial count goes to 306.
+
+## 137. `carry_sameday`, the live carry fed the same-day Binance funding through Hyperliquid's own `predictedFundings` reply (cluster 308, registered 2026-11-21 before any run)
+
+Status: **draft from the audit of 2026-11-21 (docs/audit/parts/strategies.md, idea 1). Not registered, not run, no trial counted.** The main
+agent merges it into HL_EDGE and raises the count if the owner wants it.
+
+## Why
+
+- cap_study (HL_EDGE 119) found the carry leg as it trades live has no development evidence. The live signal is Binance funding over 7 days
+  **known one day late** (`hl_shadow.refresh_carry`: `known = B.rolling(7, min_periods=5).sum().shift(1)`), because the PC cannot reach
+  Binance's live API. It rebuilds the rate from the premium files, which appear a day later.
+- The registered carry record (clusters 43-45, 51) used the **same-day** signal: the three settlements of day t, all settled by t+1 00:00.
+  That signal is the only one with development evidence, and nothing here could read it live.
+- Hyperliquid's own info API already answers it. `{"type": "predictedFundings"}` returns, per coin, `HlPerp`, `BinPerp` and `BybitPerp`
+  entries. `apex/venue_recorder.read_hyperliquid` (venue_recorder.py:150-163) already calls it every pass and throws the `BinPerp` entry away
+  ("only Hyperliquid's own is this venue's", line 157). The source is not DNS-filtered and not the Binance archive.
+- Not dead in HL_EDGE: no study has used an observable same-day Binance rate. `venue_blend` (125, the mean of Binance and HL funding) and
+  `carry_fill` (129, HL funding for coins Binance lacks) both failed, but both kept Binance's own same-day rate as the reference. This test
+  keeps it too and changes only how it is observed.
+
+## Mechanism and counterparty
+
+The same as the registered carry. Leveraged traders pay to hold crowded positions on Binance, and the crowded coins then mean-revert in
+price. The stress replay (reports/stress_committee_20261121T011026Z.md, "where the money comes from") puts most of the carry's return in the
+long leg's price (+23 % a year) rather than in funding (+5.5 %). A day of staleness matters because crowding unwinds within days.
+
+## Data
+
+- **Have:** the carry panel (data/hl/live), the Binance archive (data/universe, funding_raw) and the premium cache.
+- **Need:** a recorder change, shipped in SHADOW. `read_hyperliquid` also appends each `BinPerp` and `BybitPerp` entry (rate,
+  `nextFundingTime`, `fundingIntervalHours`, read time) to its own file, `data/venues/hl_predicted/<day>.jsonl`. Nothing reads it to trade.
+
+## The rule
+
+**Phase A, a measurement with no trial, 28 days.** For each coin and each Binance settlement S, take the last `BinPerp` prediction read
+before S and compare it with the settled rate (Binance archive, `funding_raw`, read when published).
+
+- Report the correlation, the mean absolute error and the coverage by coin and by funding interval (8h and 4h coins apart).
+- Also report the day-level 7-day sum that the carry ranks on, set against the settled sum and against the current premium rebuild.
+- **Gate to phase B:** a rank correlation of at least 0.95 between the predicted and settled 7-day sums across the top 65, on every day, and
+  coverage of at least 90 % of the carry's coins. If the gate fails, phase B is not run and the result is recorded.
+
+**Phase B, forward only, one cluster.** Two 1x sleeves on `hl_shadow.refresh_carry`'s live inputs, both scored by `hl_shadow.carry_score`:
+
+- `carry_sameday`: the signal at day t's close is minus the 7-day sum through day t of the predicted-at-settlement rates.
+- the live Monday form, unchanged, as the comparison.
+
+Both use the same Monday rebalance, universe (`carry_universes`), inverse-vol weights, `sleeve_scale`, costs and delisting rule. The first
+scored day is the first UTC day after the main agent switches it on, and it is written in the first record.
+
+## Control
+
+The same book with the predicted signal shifted one day: the live lag, on the same source. This isolates the value of the day from any
+difference in the source.
+
+## Bar
+
+- Read at 26 weeks; it decides nothing then.
+- **Decision at 52 weeks:** the same-day sleeve passes `hl_shadow.verdict_carry` (weekly t >= 2, mean above zero).
+- Its Sharpe is above both the live Monday form's and the shifted control's.
+- The paired daily difference (same-day less Monday) has a positive mean with a Newey-West t of at least 2 (lag 7, because the positions are
+  held a week).
+
+## What a pass would justify
+
+A written proposal to feed `hl_core_targets.json` from the same-day signal, shipped OFF behind a flag first, with the owner's go. Until then
+nothing traded changes.
+
+## Weak points
+
+- `predictedFundings` is a prediction. Late in Binance's window it should be close to the settled rate. Phase A measures this rather than
+  assuming it.
+- If the reply misses a coin, that coin has no signal. Phase A reports coverage.
+- 52 weeks is long, and the carry earned almost all of its whole-record Sharpe (0.69) in 2026, so the forward year carries a regime risk.
+
+## One cluster
+
+Phase A is a measurement and adds no trial. Phase B is one cluster: the trial count goes to the count at merge plus one.
+
+## Forward rules (registration, written 2026-11-21 before any data exists; code `apex/fund/paper_ideas.py`, tests `tests/test_paper_ideas.py`)
+
+- **Data.** From 2026-11-21, `apex/venue_recorder.read_hyperliquid` adds `bin_rate`, `bin_next_ms` and `bin_interval_h` to each
+  Hyperliquid row, plus the same fields for Bybit. They come from the same `predictedFundings` reply and are null where the reply has
+  no entry.
+  - This uses one file, not the separate `data/venues/hl_predicted/` file the draft named.
+  - **The reply's shape is unverified.** It was taken from the repo's test fixture, not from a live reply. An entry of an unknown shape
+    is counted in the run log (`xv.unknown`, with one sample) and is never written as a rate.
+  - First check on the PC: the `_runs/` line's `xv.bin` should be about the number of coins Binance lists.
+- **Switch.** OFF until `python -m apex.fund.paper_ideas enable carry_sameday` writes `state/fund/paper_ideas/ENABLED_carry_sameday`.
+  `carry_sameday_start.json` records the switch time. Nothing before it is counted.
+- **Signal.**
+  - For each coin and Binance settlement S, take the last prediction read before S, and only if it was read within 2 hours of S.
+  - Sum these per UTC day of S. The 00:00 settlement belongs to the day it opens, as in data/universe.
+  - A day counts only when every settlement of that day has a prediction: 24 / interval of them. The interval is the reply's, else the
+    coin's own spacing, else 8 hours.
+  - The signal at day t's close is minus `rolling(7, min_periods=5)` of those sums through day t, with no lag, on hl_shadow's frozen
+    lists (`carry_universes`).
+- **COLLECTING until 7 recorded days.** A recorded day is one where at least one coin's day is complete. The signal is blank before the
+  7th recorded day.
+  - The books enter at the first Monday close on or after max(7th recorded day + 1, switch day). The extra day lets the shifted
+    control be whole too.
+  - The first scored day is the day after that Monday. `read_on` and `decide_on` count from it, and the summary records them.
+- **Books.** All are 1x, built with `hl_shadow.carry_weights` (Mondays, top and bottom third of 50, inverse vol, the 5e5 floor) and
+  scored with `hl_shadow.carry_score`. Costs are 4.5 bp plus 2 or 6 bp, net of Hyperliquid funding, and the entry is charged on the
+  first scored day.
+  - `carry_sameday`: the signal above.
+  - `carry_sameday_monday`: the live form, read from hl_shadow's caches exactly as `refresh_carry` builds it (tested equal).
+  - `carry_sameday_shifted`: the control, the predicted signal one day late.
+- **Phase A** runs beside the record from the first recorded day. It compares against Binance's settled rates in `data/funding_raw`,
+  which only `python -m apex.cap_switch download` refreshes; the archive publishes a month after the month ends.
+  - It is decided on the first 28 days that have a comparison. PASS needs a rank correlation of at least 0.95 between the predicted and
+    settled 7-day sums, across that day's list of at least 15 coins, on every one of those days, and coverage of at least 90 %.
+  - **Change from the draft.** Phase B is recorded from the start instead of waiting for phase A, so no forward day is lost. If phase A
+    FAILS, the verdict is VOID: the record goes on and is never judged.
+- **Read** at 26 weeks; it decides nothing.
+- **Decide** on the first 364 scored days. CANDIDATE needs all of these:
+  - `verdict_carry` gives CANDIDATE (weekly t >= 2, mean above zero);
+  - its Sharpe is above both the Monday book's and the shifted control's;
+  - the paired daily difference (same-day less Monday) has a Newey-West t, lag 7, of at least 2.
+
+  Otherwise FAILED. Later days decide nothing.
+- **One cluster, one trial.** The count goes to the count at merge plus one.
+
+Trial count goes to 307.
+
+## 138. `carry_glide_late`, cluster 130's daily rebuild and 25 % glide on the live, one-day-late signal (forward only) (cluster 309, registered 2026-11-21 before any run)
+
+Status: **draft from the audit of 2026-11-21 (idea 7). Forward only, because every historical date has been seen for carry. One cluster.
+Not run.**
+
+## Why
+
+- `carry_daily` (cluster 130, HL_EDGE 18) rebuilt the carry target every close and traded 25 % of the way each day. Its premise: "a forecast
+  of funding decayed fast when late, so the signal may be worth acting on sooner".
+- It scored 1.49 in development against `carry_wide`'s 1.60 on the **same-day** signal, so it failed its must-beat.
+- The live signal is a day late (HL_EDGE 119). On that signal, cap_study's weekday table, which is not evidence, swung from Sharpe 0.01
+  (Monday) to 1.42 (Tuesday). That much sensitivity to the rebalance day points to noise around a slow signal, which a daily glide averages
+  away by construction.
+- carry_timing (132) tested the other smoothing, seven 1/7 weekday tranches. It failed its holdout on one condition only: maximum drawdown
+  10.11 % against 10 %.
+- After that failure no weekday rule may be tried on these dates, so this is **forward only**. It is not a single-weekday pick.
+- Not dead in its live form: cluster 130 was never run on the late signal.
+
+## Mechanism
+
+As the carry. The glide spreads the entry over about four days, so the book never holds a single day's stale ranking in full.
+
+## The rule (forward, from the first UTC day after the main agent wires it)
+
+- Signal: `hl_shadow.refresh_carry`'s, unchanged (one day late).
+- Target at each close: `hl_shadow.carry_weights(signal, P, V, days=tuple(range(7)))`, which gives the full target every day.
+- Held: `h_t = h_{t-1} + 0.25 * (target_t - h_{t-1})`, `hl_pool.trade_slowly`'s rule at 0.25.
+- Scored by `hl_shadow.carry_score` at 1x, and by `sleeve_scale` for a 10 % vol copy.
+
+## Comparisons (same days, same inputs)
+
+- The live Monday form.
+- The seven-tranche book (`pm_core_7`'s carry, or carry_timing's wiring).
+
+## Bar
+
+- Read at 26 weeks; it decides nothing then.
+- **At 52 weeks:** `verdict_carry` passes (weekly t >= 2, mean above zero), and the Sharpe is above the Monday form's.
+- The paired difference has a Newey-West t (lag 7) of at least 2.
+
+## Weak points
+
+- It overlaps with carry_timing's forward record (HL_EDGE 132 part 2) if that is wired. Both run, and the reading compares them, so neither
+  is chosen after looking.
+- 52 weeks.
+
+## Forward rules (registration, written 2026-11-21 before any run; code `apex/fund/paper_ideas.py`, tests `tests/test_paper_ideas.py`)
+
+- **Switch.** OFF until `python -m apex.fund.paper_ideas enable carry_glide_late` writes
+  `state/fund/paper_ideas/ENABLED_carry_glide_late`. `carry_glide_late_start.json` is written once and holds:
+  - when it was switched on;
+  - the first scored day, the UTC day after the switch;
+  - `read_on`, the first scored day plus 26 weeks;
+  - `decide_on`, the first scored day plus 52 weeks.
+
+  Every book enters at the close of the switch day, and that entry's cost is charged on the first scored day.
+- **Signal.** The live form, read from hl_shadow's caches, never refetched or rewritten: minus the 7-day sum of the premium rebuild,
+  known a day late, on the frozen lists. A test checks it equals `hl_shadow.refresh_carry`'s.
+- **Correction to the draft, made before any run.** `carry_weights(..., days=tuple(range(7)))` is not "the full target every day". It is
+  the seven-tranche book: each weekday's target held for a week, averaged.
+  - Cluster 130's daily rebuild is `carry_weights`' own construction without the weekday step (`paper_ideas.daily_target`).
+  - A test checks it equals `carry_weights` on every Monday.
+- **The glide.** `h_t = h_(t-1) + 0.25 (target_t - h_(t-1))`, run from the panel's first day, so the book is warm when it enters.
+  - A coin with no price that day is closed, the forward delisting rule.
+  - It does not use `hl_pool.trade_slowly` as it stands, because that looks at the next day's price and zeroes the newest day forward.
+- **Comparisons.** Both are entered on the same day and scored the same way:
+  - `carry_glide_late_monday`, the live Monday form;
+  - `carry_glide_late_seven`, the seven-tranche book.
+- **Scoring.** 1x, `hl_shadow.carry_score`. Costs are 4.5 bp plus 2 or 6 bp on every day's trade, net of funding. The 10 % vol copy
+  (`net_vol10`, `sleeve_scale`) is reported only.
+- **Read** at 26 weeks; it decides nothing.
+- **Decide** on the first 364 scored days. CANDIDATE needs all of these:
+  - `verdict_carry` gives CANDIDATE (weekly t >= 2, mean above zero);
+  - its Sharpe is above the Monday book's;
+  - the paired daily difference (glide less Monday) has a Newey-West t, lag 7, of at least 2.
+
+  The seven-tranche Sharpe is reported beside it and is not part of the bar. Otherwise FAILED. Later days decide nothing.
+- **One cluster, one trial.**
+
+Trial count goes to 308.
+
+## 139. `pilot_twin`, a forward paper record of exactly the book the mainnet pilot would hold (a forward record, no trial; registered 2026-11-21)
+
+Status: **draft from the audit of 2026-11-21 (idea 3; findings S01 and S03). Forward only, no trial (a record, not a search). Not run.**
+
+## Why
+
+The pilot's configuration (`state/mainnet/config.json`):
+
+- runner `stack_core`;
+- carry `MAINNET_CORE_CARRY_MULT` 3.0, behind the throttle;
+- `MAX_COIN` 5 %, 2x gross;
+- builder markets on;
+- exchange stops by weight;
+- no hedge.
+
+Today's file, put through `desk/risk.review` with these limits:
+
+- 27 of the 32 carry legs are clipped to the 5 % cap.
+- Gross is 1.53 (net -0.003). The 2x gross cap does not bind.
+- So the pilot's carry is in effect an **equal-weight, dollar-neutral** top-and-bottom-thirds book.
+
+The testnet's `stack_core` is a different book:
+
+- carry at 5x with inverse-vol weights;
+- gross 4.17, net -0.46 (from the same file);
+- 6x gross and 125 % a coin.
+
+So the testnet's forward record is not a record of the pilot's book. Nor is cap_study's development run (or carry_timing's holdout): there
+the throttle held the book at 0.6-0.9 gross on almost every day (630-647 of 649 development days and 324 of 324 holdout days), a path the
+pilot cannot be on, because it stops at a 10 % drawdown.
+
+The pilot therefore has **no record at its own size and shape**. The dry run (`state/mainnet/dry_run.json`, 2026-11-20 05:17) predates the
+switch to `stack_core`: it shows "mainnet carry at 1.50x".
+
+## The record (no new signal)
+
+- Each hourly tick, call `mainnet.run_kwargs(cfg)` with the pilot's own `config.json`, through `stack_exec.run`, on a paper venue.
+- The paper venue charges the tiered cost (4.5 bp + 2 or 6 bp, as `carry_score`), not the flat 6.5.
+- It refuses what the live venue refuses: isolated-only and delisted markets (`MainnetVenue.openable`'s rule) and orders under $10. Equity
+  starts at $5,000.
+- Its own folder: `state/hl_core_exec/pilot_twin`, with its own `risk.json`. The throttle and the 10 % and 3 % stops act on it as they would
+  live. A trip is recorded, the book stays flat for 24 hours, then restarts from a fresh peak, and every trip is counted.
+- Stored daily from the journal's equity at the last pass before 00:00 UTC, never rewritten. This is the `xyz_shadow.append_days` contract.
+
+## Reported
+
+- Daily net and drawdown.
+- Trips.
+- Gross, net and legs at the cap.
+- Turnover and skipped orders (under the minimum, not openable).
+- The carry's realised multiplier after clipping.
+- The paired daily difference against the testnet `stack_core` paper book, scaled to the same gross.
+
+## Bar
+
+A record, not a test, so there is no pass or fail. Its use: before the pilot is armed, the owner reads at least 8 weeks of it. Fewer than
+90 % scored days counts as a short record, as in the copy_book fix S05. The owner also reads its trips beside the testnet book's.
+
+## Weak points
+
+- Paper fills at the mid plus a flat tiered cost. The `twin_exec` rehearsal (HL_EDGE 91) is the model for real books if wanted.
+- Rounding at $5,000 is modelled only through the $10 minimum.
+
+## Forward rules (registration, written 2026-11-21 before any run; code `apex/fund/pilot_twin.py`, tests `tests/test_paper_ideas.py`)
+
+A record, not a trial: no pass or fail, and the trial count does not change.
+
+- **Switch.** OFF until `python -m apex.fund.paper_ideas enable pilot_twin`, which writes `state/fund/paper_ideas/ENABLED_pilot_twin`
+  holding the time it was switched on. The first pass afterwards writes `pilot_twin_start.json` once and never again. It holds:
+  - when it was switched on;
+  - the first scored day, the UTC day after the switch;
+  - the read date, 8 weeks after the first scored day.
+
+  Switching it off (deleting the file) and on again continues the same record.
+- **The book.** Each hourly tick from the first scored day calls `mainnet.run_kwargs(mainnet.config())` through `stack_exec.run`,
+  `built=(TwinVenue, mainnet.NoSpot)`, in `state/hl_core_exec/pilot_twin`, which has its own `risk.json`, journal and lock.
+  - The only change from the pilot is the carry hook's book folder, so the drawdown throttle reads this book's peak, not
+    `state/mainnet/book`.
+  - Every limit is read from `mainnet.py` when the pass runs. Today that is runner `stack_core`, `MAX_GROSS` 2.0, `MAX_COIN` 0.05,
+    `MAX_TURNOVER` 4.0, carry `MAINNET_CORE_CARRY_MULT` 3.0 times the throttle, no hedge, 10 % and 3 % stops. A test fails if any of
+    them is copied.
+  - A later change to config.json or mainnet.py is followed, because the record twins the pilot. Each mark names the runner.
+- **The venue.** `stack_exec.FundedPaperVenue` with the following:
+  - fills at the mid, at `execution.tiered_cost_bp`;
+  - Hyperliquid's settled funding;
+  - sized on min(equity, cap), with the uncapped value given to the limits (`limit_equity`);
+  - it starts at `cap_usd` ($5,000).
+
+  It refuses openings in isolated-only or delisted markets (`margin_modes`), in builder markets outside
+  `mainnet.builder_markets(UNIFIED, ...)` (BUILDER_OFF is honoured), and openings under `mainnet.MIN_ORDER_USD`. Reductions always go.
+- **Trips.** A 10 % or 3 % trip flattens the book and holds it flat. After 24 hours the trip is cleared and the book restarts from a
+  fresh peak. Every trip and every clearing goes in `pilot_twin_trips.jsonl`.
+- **The record.** Each pass appends a mark to `pilot_twin_marks.jsonl`:
+  - equity;
+  - gross, net, legs, and legs at the cap;
+  - turnover;
+  - orders not openable or under the minimum;
+  - the carry note;
+  - the testnet `stack_core` paper book, marked at the same prices.
+
+  A day's close is the last mark before 00:00 UTC, if it is within 3 hours of midnight. `pilot_twin_daily.parquet` holds `net` against
+  the previous close, which is $5,000 before the first day, so the entry is charged. `span` gives the days a move covers when a close is
+  missing. A stored day is never rewritten.
+- **Read.** At 8 weeks (`read_on`) the status is READ DUE if scored days are at least 90 % of calendar days, and SHORT RECORD if not.
+  Before that it is RECORDING. Reported with it:
+  - total, drawdown, Sharpe and trips;
+  - the paired daily difference against the `stack_core` paper book, scaled by the previous day's gross ratio.
+- **Changes from the draft, made now before any data.**
+  - The daily close comes from the twin's own hourly marks. The journal records equity only when the book trades.
+  - Builder markets are read as for a unified account.
+  - HALT is ignored, as in the dry run.
+- **Not modelled, stated now.** The 1 % price band and the IOC's 0.5 %, the 80 % real-margin ceiling, exchange stops, the 5-minute
+  limit passes, and fills worse than the mid plus the tiered cost.

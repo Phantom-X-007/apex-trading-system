@@ -28,6 +28,7 @@ it was used) and `scripts/recorder_usage.py` (who reads a recorder). This page d
 | `data/hl/tape_conn/<day>.jsonl` | hl_recorder (new) | one line a connect or disconnect | receipt `recv_ms` | the hole is disconnect to next connect | none |
 | `data/fullrate/<venue>/<day>/{bbo,trades,conn}-<HH>.csv.gz` | fullrate | every change | receipt `recv_ms` plus steady `mono_us`; `exch_ms` kept, never compared across venues | `conn` rows mark every stop of a feed; order by `mono_us` | `coin, tid` for trades |
 | `data/venues/funding/<venue>/<day>.jsonl.gz` | venue_recorder | hourly, per symbol | PC `read_at`; `venue_ts` is the venue's (null for Hyperliquid) | a missed hour is a missing read; `_runs/` says why | `read_at, symbol` |
+| `data/venues/funding/hyperliquid/<day>.jsonl.gz`, columns added 2026-11-21 | venue_recorder | hourly, per Hyperliquid coin, on the same row | PC `read_at`; `bin_next_ms` / `bybit_next_ms` are the other venue's settlement time (its own clock, ms) | null where the reply has no entry for that venue; rows before 2026-11-21 lack the columns; an entry of an unknown shape is null and counted in `_runs/` (`xv`) | `read_at, symbol` |
 | `data/micro/<sym>/{book,trades}_<YYYYmmdd_HH>.parquet` | micro.recorder | 100 ms book, every aggTrade | exchange `ts`; `ts_clock` says exch or recv per row; `recv` is the PC's | `_conn.jsonl`; `agg_id`/`uid`/`puid` show a missed message | `agg_id` |
 | `state/wallet_book/snaps/<day>/<HH>.parquet` | wallet_book | hourly, 300 wallets | PC `started`; stored under floor(started), known at the hour's close | an unread hour is absent and its signal NaN, never carried | `wallet, coin` |
 | `state/vault_book/snaps/<day>/<HH>.parquet` | vault_book | hourly | PC `started`, same | same; HLP missing or over half the user vaults unread stores nothing | `vault, coin` |
@@ -38,7 +39,7 @@ it was used) and `scripts/recorder_usage.py` (who reads a recorder). This page d
 | `state/tape_lab/{hours,wallets}/<day>/<HH>.parquet` | tape_lab | per finished hour | open-labelled hour; mixes exchange and PC hours (below) | a gap hour is written empty | none |
 
 Schemas are the writers' own and are in code: `hl_recorder.FIELDS`, `fullrate.FIELDS`, `wallet_book.SNAP_COLS` (+ `started`), `vault_book.SNAP_COLS`, `micro/recorder.py` docstring,
-`venue_recorder.py` docstring (read_at, venue_ts, venue, symbol, rate, next_settle_ms, interval_h, interval_src), `hl_outcomes.trade_row`, `shocks.py` docstring (event keys).
+`venue_recorder.py` docstring (read_at, venue_ts, venue, symbol, rate, next_settle_ms, interval_h, interval_src; Hyperliquid rows also `venue_recorder.XV_FIELDS`: bin_rate, bin_next_ms, bin_interval_h, bybit_rate, bybit_next_ms, bybit_interval_h, the same `predictedFundings` reply's Binance and Bybit prediction for that coin, shape unverified against a live reply), `hl_outcomes.trade_row`, `shocks.py` docstring (event keys).
 `tests/test_data_contracts.py` pins the registry to them.
 
 ## Loaders and downloads (all bars open-labelled)
