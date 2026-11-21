@@ -1,0 +1,63 @@
+"""apex/app/kill_status.py (A9, 1b57aa0) against the files as the loop really writes them. tests/test_kill_status_a9.py seeds
+alive.json with "at" and the journal with "unclosed" as a list; mainnet.one_pass writes "ran", and hl_core_exec.cycle journals
+"unclosed" as a count with the coins in "flatten_left". Both tests here fail on feat/agent-desk 978958b."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from apex.app import kill_status as KS
+from apex.live import mainnet as M
+
+ADDR = "0x" + "a" * 40
+AGENT = "0x" + "b" * 40
+REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def here(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def test_an_armed_loop_whose_pass_just_completed_reads_alive(tmp_path, monkeypatch):
+    """The sign of life written by the real one_pass, not a hand-made one."""
+    from apex.live import stack_exec as se
+    M.set_config({"address": ADDR, "agent_address": AGENT})
+    M.LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
+    M.LAUNCHER.write_text("owner's", encoding="utf-8")
+    M._save(M.ARMED, {"at": "2026-11-21T08:00:00+00:00", "by": "owner", "cap_usd": 5000.0, "host": M.host_id()})
+    monkeypatch.setattr(M, "_alert", lambda m, nid=None: True)
+    monkeypatch.setattr(M, "MainnetVenue", lambda ex, addr, cap, post, builder=None: object())
+    monkeypatch.setattr(M, "readiness", lambda now, post, cfg: {"items": []})
+    monkeypatch.setattr(se, "run", lambda **k: {"status": "watched"})
+    M.one_pass(env={"HL_MAINNET_ADDRESS": ADDR, "HL_MAINNET_AGENT_KEY": "k"}, exchange=object())
+    assert M.ALIVE.exists()
+    mn = KS.snapshot(tmp_path)["mainnet"]
+    assert mn["armed"] and mn["loop_alive"] is True and mn["loop_age_s"] < 60
+    assert "heartbeat is dead" not in mn["summary"] and mn["severity"] == "ok"
+
+
+def test_an_incomplete_flatten_as_the_cycle_journals_it_is_critical_and_names_the_coins(tmp_path):
+    src = (REPO / "apex" / "live" / "hl_core_exec.py").read_text(encoding="utf-8")
+    assert 'rec["flatten_left"] = left' in src and 'rec["status"], rec["unclosed"] = "flatten_incomplete", len(left)' in src   # the writer's shape
+    now = pd.Timestamp("2026-11-21 12:00:00")
+    mn = tmp_path / "state" / "mainnet"
+    (mn / "book").mkdir(parents=True)
+    (mn / "ARMED").write_text(json.dumps({"at": "x", "host": "h"}), encoding="utf-8")
+    (mn / "alive.json").write_text(json.dumps({"ran": (now - pd.Timedelta(minutes=1)).isoformat()}), encoding="utf-8")
+    flag = mn / "book" / "FLATTEN"
+    flag.write_text("owner", encoding="utf-8")
+    import os
+    t = (now - pd.Timedelta(minutes=8)).tz_localize("UTC").timestamp()
+    os.utime(flag, (t, t))
+    rec = {"cycle": "c", "ran": (now - pd.Timedelta(minutes=2)).isoformat(), "status": "flatten_incomplete", "unclosed": 2, "flatten_left": ["BTC", "SOL"]}
+    (mn / "book" / "journal.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    snap = KS.snapshot(tmp_path, now=now)["mainnet"]
+    assert snap["flatten"]["status"] == "incomplete" and snap["flatten"]["unclosed"] == ["BTC", "SOL"]
+    assert snap["severity"] == "critical" and "still open: BTC, SOL" in snap["summary"]
+    lines, bad = KS.status_lines(tmp_path, now=now)
+    assert bad == [snap["summary"]]

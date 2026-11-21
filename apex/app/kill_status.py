@@ -81,6 +81,20 @@ def _latest_journal_pass(path: Path) -> dict:
     return {}
 
 
+def _unclosed(rec: dict) -> List[str]:
+    """The coins a flatten left open. hl_core_exec.cycle journals them as "flatten_left" (a list) and "unclosed" as their COUNT (an int):
+    list(2) raised TypeError, so an incomplete FLATTEN, the case that matters most, broke the snapshot. A list under "unclosed" still reads."""
+    left = rec.get("flatten_left")
+    if isinstance(left, (list, tuple)) and left:
+        return [str(c) for c in left]
+    u = rec.get("unclosed")
+    if isinstance(u, (list, tuple)):
+        return [str(c) for c in u]
+    if isinstance(u, (int, float)) and not isinstance(u, bool) and u > 0:
+        return [f"{int(u)} position(s)"]
+    return []
+
+
 def _eval_flag(flag_at: Optional[pd.Timestamp], last_pass: dict, now: pd.Timestamp, *, kind: str) -> dict:
     if flag_at is None:
         return {
@@ -90,7 +104,7 @@ def _eval_flag(flag_at: Optional[pd.Timestamp], last_pass: dict, now: pd.Timesta
         }
     pass_at = _utc_ts(last_pass.get("ran"))
     pass_status = str(last_pass.get("status") or "")
-    unclosed = list(last_pass.get("unclosed") or [])
+    unclosed = _unclosed(last_pass)
     acked = pass_at is not None and pass_at >= flag_at - pd.Timedelta(seconds=2)
     wait_s = max(0.0, (now - flag_at) / pd.Timedelta(seconds=1))
     if acked:
@@ -122,7 +136,7 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
     armed_rec = _read_json(mn / "ARMED")
     armed = bool(armed_rec)
     alive = _read_json(mn / "alive.json")
-    alive_at = _utc_ts(alive.get("at"))
+    alive_at = _utc_ts(alive.get("ran") or alive.get("at"))     # mainnet.one_pass writes "ran" (mainnet.py ALIVE); "at" kept for older readers
     loop_age_s = round(max(0.0, (now - alive_at) / pd.Timedelta(seconds=1)), 1) if alive_at is not None else None
     loop_alive = loop_age_s is not None and loop_age_s <= MAINNET_ALIVE_STALE_S
 
@@ -176,7 +190,7 @@ def _mainnet_block(root: Path, now: pd.Timestamp) -> dict:
             "ran": last_pass.get("ran"),
             "status": last_pass.get("status"),
             "trigger": last_pass.get("trigger"),
-            "unclosed": list(last_pass.get("unclosed") or []),
+            "unclosed": _unclosed(last_pass),
         },
         "severity": severity,
         "summary": summary,

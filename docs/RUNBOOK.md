@@ -101,6 +101,13 @@ paper passes (at their next hour), the Control Center and the clock sync. You ne
 2. Sign in to the PC, open the app, Go live: it should still show armed. If it says disarmed, do not re-arm before reading why.
 3. Double-click **`APEX Mainnet.bat`** and keep its window open. Within 5 minutes the Go live page shows a fresh limit check.
 
+**Opt-in: the loop comes back by itself, under HALT (audit Y13).** With `"restart_on_boot": true` in `state\mainnet\config.json`, the
+keepalive (startup + 2 minutes, then every 15) starts your launcher `state\mainnet\run.ps1` hidden whenever mainnet is armed on this PC and
+its loop is not running: after a reboot, a crash or a closed window. A loop started that way writes HALT first and tells your phone
+("MAINNET LOOP RESTARTED ... under HALT"): the 10 % and 3 % limits, FLATTEN and the exchange stops run, nothing new opens until you lift
+HALT in the app. To stop the loop for good, disarm (closing its window is no longer enough). Its output goes to `logs\mainnet_loop.log`.
+Off (the default): as described above.
+
 **The BIOS setting (once per PC).** Windows cannot switch the PC on after a power cut; the PC's own firmware can. Restart the PC and
 press the setup key while it starts (usually `Del` or `F2`; or in Windows: Settings, System, Recovery, Advanced startup, Restart now,
 then Troubleshoot, Advanced options, UEFI Firmware Settings). Look under Power, Advanced or Chipset for a setting called
@@ -186,6 +193,7 @@ phone was lost or the link was sent somewhere it should not be.
 
 ## 8. What never happens by itself
 
-- The real-money loop is never started, re-armed or restarted by any task, installer or script. After every restart it is your act.
+- The real-money loop is never started, re-armed or restarted by any task, installer or script, unless you set `restart_on_boot`
+  (section 4): then the keepalive restarts an armed loop, and it always comes back under HALT. Arming is always your act.
 - No installer deletes data. Pruning old market data (`scripts\prune_data.py`) is a dry run unless told `--apply`.
 - The evidence copy never force-pushes and never mirrors a much smaller `state` folder over the backup without `BACKUP_FORCE`.

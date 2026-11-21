@@ -1,0 +1,100 @@
+"""The mainnet loop's return after a reboot, a crash or a closed window, under HALT (audit Y13, 2026-11-21). OFF unless the owner sets
+"restart_on_boot": true in state/mainnet/config.json.
+
+Why
+  An update restart, a blue screen or a power cut ends `python -m apex.live.mainnet --loop` on the PC, and nothing started it again (by
+  design until now: scripts/keepalive.ps1 never named the real-money loop). The positions stayed open with no 10 % / 3 % limit check,
+  no FLATTEN reader and no stop sync until the owner was back at the PC (docs/audit/parts/system.md Y13). The server already restarts its
+  loop (deploy/compose.yml restart: always, deploy/mainnet_start.py's pin); this is the PC's half.
+
+What
+  restart_due()   for keepalive.ps1, which asks every run (startup + 2 min, then every 15) and, when due and the loop's OS lock is free,
+                  runs the owner's own launcher state/mainnet/run.ps1 hidden (never read here or there) with RESTART_ENV set.
+                  Due only with the switch on, ARMED on this machine under a usable name, the launcher in place, and the PC not handed
+                  over to the server.
+  on_restart()    at the loop's start, before its first pass: when RESTART_ENV is set and the switch is on, HALT is written (if it is
+                  not there) and the owner told once per HALT. The loop then runs as it does under HALT today: the limits are checked
+                  every 5 minutes, a trip or FLATTEN still closes, the exchange stops stay; nothing new opens until the owner lifts HALT.
+                  The quiet-loop watch keeps counting under HALT (audit Y01), so a restarted loop that dies again is told.
+
+Why HALT and not disarmed: a disarmed loop ends at once and manages nothing, which is the dead loop this fixes. Arming stays the owner's
+act; nothing here arms. To keep the loop stopped with the switch on, disarm (closing its window is no longer enough).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import Callable, Mapping, Optional, Tuple
+
+import pandas as pd
+
+from . import mainnet as mn
+
+SWITCH = "restart_on_boot"
+RESTART_ENV = "APEX_MAINNET_RESTARTED"     # set by keepalive.ps1 for the launcher it starts, inherited by the loop
+HANDED_OVER = Path("state/HANDED_OVER.json")
+
+
+def switched_on(cfg: Optional[dict] = None) -> bool:
+    cfg = cfg if cfg is not None else mn.config()
+    return cfg.get(SWITCH) is True                   # only a real true: "yes" or 1 is off
+
+
+def restart_due(env: Mapping[str, str] = os.environ, cfg: Optional[dict] = None) -> Tuple[bool, str]:
+    """(due, why) for keepalive.ps1. It looks at the loop's OS lock itself, after this says due."""
+    if not switched_on(cfg):
+        return False, f"{SWITCH} is off in state/mainnet/config.json"
+    if HANDED_OVER.exists():
+        return False, "handed over to the server (state/HANDED_OVER.json)"
+    if not mn.ARMED.exists():
+        return False, "mainnet is not armed"
+    hp = mn.host_problem(env)
+    if hp:
+        return False, hp
+    away = mn.armed_elsewhere(env=env)
+    if away:
+        return False, f"armed on {away!r}, not this machine"
+    if not mn.LAUNCHER.exists():
+        return False, "no launcher at state/mainnet/run.ps1"
+    return True, "armed on this machine and its loop is not running"
+
+
+def _mtime(p: Path) -> Optional[str]:
+    try:
+        return str(Path(p).stat().st_mtime)
+    except OSError:
+        return None
+
+
+def on_restart(env: Mapping[str, str] = os.environ, now: Optional[pd.Timestamp] = None, cfg: Optional[dict] = None,
+               tell: Optional[Callable[[str, str, str], None]] = None) -> bool:
+    """At the loop's start. True when keepalive started it and the switch is on: HALT is then in place and the owner has been told
+    (once per HALT, so a loop restarted every 15 minutes does not repeat it). Otherwise nothing is written or sent."""
+    if not str(env.get(RESTART_ENV) or "").strip() or not switched_on(cfg):
+        return False
+    now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    if not mn.HALT.exists():
+        mn.HALT.parent.mkdir(parents=True, exist_ok=True)
+        mn.HALT.write_text(f"{now.isoformat(timespec='seconds')}Z the mainnet loop was restarted by keepalive (a reboot, a crash or a closed "
+                           "window): nothing new opens until the owner lifts HALT\n", encoding="utf-8")
+    (tell or mn._tell_once)(
+        "restarted", _mtime(mn.HALT) or now.isoformat(),
+        f"APEX MAINNET LOOP RESTARTED by keepalive at {now:%H:%M} UTC (after a reboot, a crash or a closed window). It came back under "
+        "HALT: the 10 % and 3 % limits, FLATTEN and the exchange stops run; nothing new opens. Lift HALT in the app to trade again, or "
+        "disarm to keep it stopped.")
+    return True
+
+
+def main(argv=None) -> int:
+    a = argparse.ArgumentParser(description="Whether keepalive should restart the armed mainnet loop (audit Y13). Reads files; sends nothing.")
+    a.add_argument("what", choices=("due",))
+    a.parse_args(argv)
+    due, why = restart_due()
+    print(("due: " if due else "not due: ") + why)
+    return 0 if due else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
