@@ -209,6 +209,7 @@ def _hl_core_net_window_reset():
     except Exception:
         yield
         return
-    _hx._net_down_until = 0.0
+    from apex.live import mainnet as _mn                             # the same window for mainnet.info (audit E02)
+    _hx._net_down_until = _mn._net_down_until = 0.0
     yield
-    _hx._net_down_until = 0.0
+    _hx._net_down_until = _mn._net_down_until = 0.0

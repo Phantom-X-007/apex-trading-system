@@ -426,6 +426,7 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
     # host: which machine armed. one_pass and the signer refuse an ARMED made on another one (armed_elsewhere).
     rec = {"at": (now or pd.Timestamp.now(tz="UTC")).isoformat(), "by": by, "cap_usd": cfg["cap_usd"], "runner": cfg["runner"], "host": host_id()}
     try:                                             # signed whatever arm_signed says, so switching it on later needs no new arming
+        (ARMED.parent / ARM_KEY).unlink(missing_ok=True)       # a new secret at every arming: no earlier record (a disarmed one) verifies
         key = _arm_key(ARMED.parent, create=True)
     except OSError:
         key = None
@@ -442,6 +443,10 @@ def disarm(why: str = "owner") -> bool:
         return False
     dst = ARMED.with_name(f"ARMED.disarmed_{pd.Timestamp.now(tz='UTC'):%Y%m%dT%H%M%S}")
     shutil.move(str(ARMED), str(dst))
+    try:                                             # audit Y07: the disarmed record, copied back, must not verify
+        (ARMED.parent / ARM_KEY).unlink(missing_ok=True)
+    except OSError:
+        pass
     with open(dst, "a", encoding="utf-8") as f:
         f.write(f"\n# disarmed: {why}\n")
     return True

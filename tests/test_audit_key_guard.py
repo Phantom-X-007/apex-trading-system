@@ -169,3 +169,16 @@ def test_y07_the_switch_is_set_only_as_true_or_false(tmp_path, monkeypatch):
     M._save(M.CONFIG, {**M.config(), "arm_signed": "true"})        # typed by hand as a string: off
     assert not M.switch_on("arm_signed")
 
+
+
+def test_y07_a_disarmed_record_copied_back_does_not_count(tmp_path, monkeypatch):
+    """Review: disarm() keeps the signed record as ARMED.disarmed_*; copied back to ARMED it must not arm the loop again."""
+    monkeypatch.chdir(tmp_path)
+    M.set_config({"arm_signed": True})
+    rec = _arm(monkeypatch)
+    assert M.armed() == rec and M.disarm("owner")
+    M.ARMED.write_text(json.dumps(rec))
+    assert M.armed() is None
+    again = _arm(monkeypatch)                                   # arming again makes a new secret: the old record still does not count
+    M.ARMED.write_text(json.dumps(rec))
+    assert again["mac"] != rec["mac"] and M.armed() is None
