@@ -24,13 +24,14 @@ line with the registered equity and no positions, so nothing before it is counte
 verify that finds none, and a ledger whose line 0 differs from it fails, so the chain cannot be rebuilt from a new start.
 
 Fills lines (audit Y11, 2026-11-21): with state/ledger/fills.json present, the writer also appends, after each hour line, one "fills" line that
-records what the books that trade did, in the same chain and under the same time-stamps. A file source (a runner's journal or fills file) is
-copied as the whole lines added since its last record, so the chain holds the file byte for byte from its first record on. A venue source (the
+records what the books that trade did, in the same chain and under the same time-stamps. A file source (a runner's journal or fills file) starts
+with a pin, the sha256 of its bytes so far, then each record copies the whole lines added since, so the chain holds the file byte for byte from
+its start on. A venue source (the
 testnet or mainnet account) holds the account's fills, funding and transfers as Hyperliquid lists them for (from_ms, to_ms], and the account's
 state when it was read. Each source's records must follow on from the last one with nothing left out (a file from the byte, an account from the
 millisecond, the last record ended at) and no fill may appear twice; --online fetches each account's history again and compares it row by row.
-A file the runner itself changed after it was recorded starts again from its first byte with "changed" saying so: reported, not a failure, as
-the ledger still holds what the file said before.
+A file the runner itself changed after it was recorded starts again with a new pin and "changed" saying so: reported, not a failure, as the
+ledger still holds what the file said before.
 
 --held FILE (audit Y10): a head kept by someone else, as "seq hash" lines, the "Newest line" this prints, or an older copy of ledger.jsonl. Every
 held line must be in this chain with the same hash, so a ledger cut back, started again or forked fails against what they kept.
@@ -390,10 +391,7 @@ def row_key(kind: str, r: dict) -> str:
     """What makes two reads of a history row the same row: the venue's own fields, so a field it adds later is not a change."""
     if kind == "fills":
         return json.dumps([r.get(k) for k in ("time", "coin", "px", "sz", "side", "dir", "oid", "tid", "fee", "closedPnl", "hash")])
-    d = r.get("delta") or {}
-    if kind == "funding":
-        return json.dumps([r.get("time"), d.get("coin"), d.get("usdc"), d.get("szi"), d.get("fundingRate")])
-    return json.dumps([r.get("time"), r.get("hash"), d.get("type"), d.get("usdc")])
+    return json.dumps([r.get("time"), r.get("hash"), r.get("delta")], sort_keys=True)     # the whole delta: transfer types differ in their fields
 
 
 def account_rows(fetch: Callable, venue: str, kind: str, address: str, t0: int, t1: int) -> List[dict]:
@@ -446,12 +444,17 @@ def fills_problems(e: dict, sources: Dict[str, dict]) -> List[str]:
             if old is not None and "file" not in old:
                 out.append(f"line {seq} {name}: was an account, now a file")
                 continue
-            if rec["from"] == 0 and (old is None or rec.get("changed")):
-                sources[name] = {"file": rec["file"], "text": bytearray(raw), "to": rec["to"], "records": (old or {}).get("records", 0) + 1, "lines": [seq],
+            if "pin" in rec:                                   # a start: the file's bytes so far, held by their hash; what follows is recorded whole
+                if raw or not isinstance(rec["pin"], str) or len(rec["pin"]) != 64:
+                    out.append(f"line {seq} {name}: a start pins the file by its hash and holds no text")
+                if old is not None and not rec.get("changed"):
+                    out.append(f"line {seq} {name}: starts again without saying the file changed")
+                sources[name] = {"file": rec["file"], "pin_to": rec["from"], "pin": rec["pin"], "text": bytearray(raw), "to": rec["to"],
+                                 "records": (old or {}).get("records", 0) + 1, "lines": [seq],
                                  "changed": (old or {}).get("changed", []) + ([seq] if old is not None else [])}
                 continue
             if old is None:
-                out.append(f"line {seq} {name}: a file's first record must start at its first byte")
+                out.append(f"line {seq} {name}: a file's first record must pin what came before it")
             elif rec["file"] != old["file"] or rec["from"] != old["to"]:
                 out.append(f"line {seq} {name}: does not follow on from byte {old['to']} of {old['file']}: part of the file is left out")
             else:
@@ -495,8 +498,9 @@ def fills_problems(e: dict, sources: Dict[str, dict]) -> List[str]:
 
 
 def file_matches(src: dict, raw: bytes) -> bool:
-    """A file as it is now still starts with every byte the ledger recorded of it."""
-    return raw.startswith(src["text"])
+    """A file as it is now still starts with what the ledger holds of it: the bytes pinned by their hash at its start, then every byte recorded."""
+    n = src["pin_to"]
+    return len(raw) >= src["to"] and hashlib.sha256(raw[:n]).hexdigest() == src["pin"] and raw[n:src["to"]] == src["text"]
 
 
 def check_files(sources: Dict[str, dict], root: Path) -> List[str]:
@@ -510,12 +514,15 @@ def check_files(sources: Dict[str, dict], root: Path) -> List[str]:
         if not p.exists():
             out.append(f"{name}: {src['file']} is not under {root}")
         elif not file_matches(src, p.read_bytes()):
-            out.append(f"{name}: {src['file']} no longer starts with the {src['to']:,} bytes the ledger recorded of it")
+            out.append(f"{name}: {src['file']} no longer starts with the {src['to']:,} bytes the ledger holds of it")
     return out
 
 
 def account_info(venue: str, body: dict, pause: float = 0.7, tries: int = 6, sleep: Callable[[float], None] = time.sleep) -> object:
-    """A read of a venue's public info endpoint for an account's history, a 429 or server error waited out as info() does. Reads only."""
+    """A read of a venue's public info endpoint for an account's history, a 429 or server error waited out as info() does. Reads only.
+    Mainnet goes through info() itself, which meters the rate limit shared with the hourly tasks; the testnet has its own."""
+    if venue == "mainnet":
+        return info(body, pause=pause, tries=tries, sleep=sleep)
     for i in range(tries):
         sleep(pause)
         try:
@@ -558,6 +565,7 @@ def held_heads(path: Path) -> List[Tuple[int, str]]:
     """The heads someone else kept: an older ledger.jsonl (each of its lines), or text with "seq hash" pairs, such as the "Newest line" line."""
     raw = Path(path).read_bytes()
     if raw.lstrip().startswith(b"{"):
+        raw = raw[:raw.rfind(b"\n") + 1]                       # a copy taken mid-write: its part-written last line is no head
         return [(i, line_hash(x)) for i, x in enumerate(y for y in raw.split(b"\n") if y)]
     return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"(\d+)\D{1,12}?([0-9a-f]{64})", raw.decode("utf-8", "replace"))]
 
@@ -1126,7 +1134,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     for name, src in sorted(r["sources"].items()):
         if "file" in src:
             n = src["text"].count(b"\n")
-            what = f"{src['file']}, {src['to']:,} bytes, {n:,} lines"
+            what = f"{src['file']}, its first {src['pin_to']:,} bytes pinned by hash, then {len(src['text']):,} bytes, {n:,} lines"
         else:
             what = f"{src['venue']} account {src['address'][:6]}...{src['address'][-4:]}, {len(src['rows']['fills'])} fills, {len(src['rows']['funding'])} funding, " \
                    f"{len(src['rows']['transfers'])} transfers to {dt.datetime.fromtimestamp(src['to_ms'] / 1000, dt.timezone.utc):%Y-%m-%d %H:%M}Z"

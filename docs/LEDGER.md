@@ -24,19 +24,27 @@ Each book starts at a paper 10,000 USDC when the ledger starts. Days before that
 
 The two books above are paper books recomputed from public prices. The books that trade (the carry book's paper runner `stack_core`, the
 testnet account and the mainnet pilot) get their own record in the same chain once `state/ledger/fills.json` exists
-(`python -m apex.fund.ledger fills-on` writes it; delete it to stop). Then, right after each hour line and under the same writer lock, the
+(`python -m apex.fund.ledger fills-on 0x<testnet account address>` writes it; delete it to stop). Then, right after each hour line and under the same writer lock, the
 ledger appends one `fills` line holding, for each source:
 
-- a runner's file (`stack_core/journal.jsonl`, the testnet runner's `testnet/journal.jsonl` and `testnet_fills.jsonl`, `state/mainnet/book/journal.jsonl`):
-  the whole lines it gained since its last record, byte for byte, so the chain holds the file from its first byte. A torn last line waits for its newline.
-  If the runner changes its own file afterwards, the next record starts again from byte 0 with `changed` saying so; what it said before stays in the chain.
+- a runner's file (`stack_core/journal.jsonl`, the testnet runner's `testnet/journal.jsonl` and `testnet_fills.jsonl`, `state/mainnet/book/journal.jsonl`;
+  the testnet runner is read from `state/testnet/runner.txt` each hour): first a pin, the sha256 of the file as it is at the switch, then each hour
+  the whole lines it gained, byte for byte. The newest line waits for the next one, because the testnet runner amends the line it just wrote
+  (`amend_journal`) and a torn line has no newline yet. If the runner changes its own file afterwards, the next record pins it again with
+  `changed` saying so; what it said before stays in the chain.
 - an account (testnet and mainnet, by public address; no key): its fills, funding payments and transfers as Hyperliquid lists them
   (`userFillsByTime`, `userFunding`, `userNonFundingLedgerUpdates`) for the window since its last record, ending a minute before the line, and its
-  positions and value as read then. The testnet address comes from `HL_TESTNET_ADDRESS`, the mainnet one from `state/mainnet/config.json`.
+  positions and value as read then. The testnet address is the one given to `fills-on` (the hourly tick has no `HL_TESTNET_ADDRESS`), the
+  mainnet one is read each hour from `state/mainnet/config.json`. `python -m apex.hl_status` reports an account not recorded for 3 hours.
 
 The line is time-stamped like every other. A source that cannot be read is named in the run's output and taken next hour, whose window then covers
-both; the hour line is always written first, so nothing here can cost a registered book an hour. Fills lines are not points of any book: the
-scoreboard is unchanged.
+both; the hour line is always written first, so nothing here can cost a registered book an hour. The writer checks each fills line with the
+verifier's own rules before appending it, and leaves out a source that would fail (for example a name moved from an account to a file), so a
+fills line can never stop the ledger. Fills lines are not points of any book: the scoreboard is unchanged.
+
+Switching it on sends more off the PC: wherever `state/ledger` goes (the daily `evidence` copy, anyone handed the folder to verify) the testnet
+runner's journal and fills and both accounts' public addresses go too. Today the evidence copy leaves out every testnet path on purpose
+(PR #3 proposes copying the testnet records, Y08). That trade is the owner's to make, by the switch.
 
 ## Checking it
 

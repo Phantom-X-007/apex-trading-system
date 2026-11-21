@@ -42,8 +42,8 @@ class Accounts:
         self.asked.append((venue, body["type"]))
         if venue in self.down:
             raise OSError("the testnet does not answer")
-        user = {"testnet": TESTNET, "mainnet": MAINNET}[venue]
-        assert body["user"] == user
+        if body["user"] != {"testnet": TESTNET, "mainnet": MAINNET}[venue]:
+            return {} if "Clearinghouse" in body["type"] or body["type"] == "clearinghouseState" else []     # an address with no history here
         if body["type"] == "clearinghouseState":
             return {"marginSummary": {"accountValue": "1000.0"}, "assetPositions": [{"position": {"coin": "BTC", "szi": "0.1"}}]}
         if body["type"] == "spotClearinghouseState":
@@ -101,6 +101,13 @@ def trade_three_hours(desk):
     return world[0]
 
 
+def holds_all_but_newest(src, path):
+    """The ledger holds the file: its first bytes by their pin, then every byte up to the newest line, which waits for the one after it."""
+    raw = path.read_bytes()
+    final = raw[:raw.rfind(b"\n", 0, len(raw) - 1) + 1]
+    return lv.file_matches(src, raw) and src["to"] == len(final) and bytes(src["text"]) == final[src["pin_to"]:]
+
+
 def fills_lines(folder):
     return [json.loads(x) for x in (folder / "ledger.jsonl").read_bytes().split(b"\n") if x and b'"kind":"fills"' in x]
 
@@ -124,8 +131,10 @@ def test_every_book_that_trades_is_in_the_chain_and_verifies(desk):
     _, files, acc = desk
     r = lv.replay(folder)
     assert r["problems"] == []
-    for name, p in files.items():                                  # each runner file, byte for byte, from its first byte to now
-        assert bytes(r["sources"][name]["text"]) == p.read_bytes()
+    for name, p in files.items():                                  # each runner file: pinned at the switch, then byte for byte up to its newest line
+        src = r["sources"][name]
+        assert holds_all_but_newest(src, p) and src["pin_to"] == len(p.read_bytes().split(b"\n")[0]) + 1
+        assert src["text"].count(b"\n") == 2                       # the lines of hours 1 and 2; hour 3's waits for hour 4
     for venue in ("testnet", "mainnet"):                           # each account: every fill the venue lists, once
         src = r["sources"][f"{venue}_account"]
         assert sorted(x["tid"] for x in src["rows"]["fills"].values()) == sorted(x["tid"] for x in acc.rows[(venue, "userFillsByTime")])
@@ -229,9 +238,9 @@ def test_a_runner_file_edited_afterwards_is_found_and_recorded_again(desk):
     assert out["fills"]["status"] == "written"
     r = lv.replay(folder)
     src = r["sources"]["mainnet_journal"]
-    assert r["problems"] == [] and src["changed"] and bytes(src["text"]) == p.read_bytes()
-    first = [e for e in r["entries"] if e["kind"] == "fills"][0]["sources"]["mainnet_journal"]["text"]
-    assert '"px": 102' in first                                    # what it said before is still in the chain
+    assert r["problems"] == [] and src["changed"] and holds_all_but_newest(src, p)
+    before = "".join(e["sources"].get("mainnet_journal", {}).get("text", "") for e in r["entries"] if e["kind"] == "fills")
+    assert '"px": 102' in before                                   # what it said before is still in the chain
     assert lv.main([str(folder)]) == 0
 
 
@@ -250,7 +259,7 @@ def test_a_fills_line_torn_by_a_crash_is_set_aside_and_its_window_taken_again(de
     r = lv.replay(folder)
     assert r["problems"] == [] and r["entries"][-2]["torn"] and list((folder / "torn").glob("*.bin"))
     for name, p in files.items():
-        assert bytes(r["sources"][name]["text"]) == p.read_bytes()
+        assert holds_all_but_newest(r["sources"][name], p)
     assert lv.check_accounts(r["sources"], acc) == [] and lv.main([str(folder)]) == 0
 
 
@@ -334,6 +343,9 @@ def test_fills_on_names_every_book_that_trades_and_no_address(tmp_path, monkeypa
     assert cfg["carry_paper"]["file"] == "state/hl_core_exec/stack_core/journal.jsonl"
     assert "address" not in json.dumps(cfg) and L.fills_config(tmp_path / "ledger") == cfg
     assert all(cfg[a]["since_ms"] > 0 for a in ("testnet_account", "mainnet_account"))     # an address set later still starts at the switch
+    assert "{testnet_runner}" in cfg["testnet_journal"]["file"]
+    cfg = L.fills_on(tmp_path / "ledger", testnet_address=TESTNET)["sources"]
+    assert cfg["testnet_account"]["address"] == TESTNET              # the tick has no HL_TESTNET_ADDRESS: the public address is written in
     monkeypatch.setenv("HL_TESTNET_ADDRESS", TESTNET)
     assert L.address_of(cfg["testnet_account"]) == TESTNET and L.address_of(cfg["mainnet_account"]) == ""
 
@@ -349,3 +361,104 @@ def test_an_hour_line_is_never_written_at_or_before_the_newest_line(desk):
         m.setattr(L, "due", lambda *a, **k: True)                  # even when the spacing check would let it through
         assert tick(world, acc, t)["status"] == "not_due"
     assert (world[0] / "ledger.jsonl").read_bytes() == lines
+
+
+# ------------------------------------------------------------------------------------------------ review round 1
+def test_a_line_the_runner_amends_in_place_is_not_a_change(desk):
+    """stack_testnet.amend_journal adds "marks" to the line it just wrote, in place, while the ledger may be reading: the newest line waits."""
+    from apex.live.stack_testnet import amend_journal
+    world, files, acc = desk
+    p = files["testnet_journal"]
+    tick(world, acc, T0)
+    journal_line(p, 2)
+    tick(world, acc, T0 + pd.Timedelta(hours=1))                   # read between the runner's write and its amendment
+    last = json.loads(p.read_bytes().splitlines()[-1])
+    assert amend_journal(p, {"cycle": None, "ran": last["ran"]}, "marks", {}) is False     # (amend needs its own cycle id: give the line one)
+    lines = p.read_bytes().splitlines(keepends=True)
+    rec = {**json.loads(lines[-1]), "cycle": "c2"}
+    p.write_bytes(b"".join(lines[:-1]) + (json.dumps(rec) + "\n").encode())
+    tick(world, acc, T0 + pd.Timedelta(hours=1, minutes=40))       # another read, still before the amendment
+    assert amend_journal(p, rec, "marks", {"BTC": 1.0}) is True
+    journal_line(p, 3)
+    tick(world, acc, T0 + pd.Timedelta(hours=3))
+    r = lv.replay(world[0])
+    src = r["sources"]["testnet_journal"]
+    assert r["problems"] == [] and not src["changed"] and holds_all_but_newest(src, p) and b'"marks"' in bytes(src["text"])
+    assert lv.check_files(r["sources"], world[0].anchor) == []
+
+
+def test_a_source_switched_to_another_kind_is_refused_not_written(desk):
+    """Pointing an account's name at a file (or the testnet's name at mainnet) must not append a line replay rejects: the ledger would stop."""
+    folder = trade_three_hours(desk)
+    world, files, acc = desk
+    cfg = json.loads((folder / "fills.json").read_text())
+    cfg["sources"]["testnet_account"] = {"file": str(files["carry_paper"])}
+    cfg["sources"]["mainnet_account"] = {"venue": "testnet", "address": MAINNET}
+    (folder / "fills.json").write_text(json.dumps(cfg))
+    acc.rows[("testnet", "userFillsByTime")].clear()
+    out = tick(world, acc, T0 + pd.Timedelta(hours=4))
+    assert out["fills"]["sources"]["testnet_account"].startswith("refused") and out["fills"]["sources"]["mainnet_account"].startswith("refused")
+    assert lv.replay(folder)["problems"] == []
+    assert tick(world, acc, T0 + pd.Timedelta(hours=5))["status"] == "written"          # the hour lines go on
+
+
+def test_the_testnet_runner_is_read_each_hour(desk, tmp_path, monkeypatch):
+    world, files, acc = desk
+    monkeypatch.setattr(L, "TESTNET_RUNNER", tmp_path / "state" / "testnet" / "runner.txt")
+    for runner in ("stack_core", "stack_max"):
+        d = tmp_path / "state" / "hl_core_exec" / runner / "testnet"
+        d.mkdir(parents=True)
+        journal_line(d / "journal.jsonl", 1, runner)
+        journal_line(d / "journal.jsonl", 2, runner)
+    (tmp_path / "state" / "testnet").mkdir(parents=True)
+    (tmp_path / "state" / "testnet" / "runner.txt").write_text("stack_core")
+    cfg = {"sources": {"testnet_journal": {"file": str(tmp_path / "state/hl_core_exec/{testnet_runner}/testnet/journal.jsonl")}}}
+    (world[0] / "fills.json").write_text(json.dumps(cfg))
+    tick(world, acc, T0)
+    tick(world, acc, T0 + pd.Timedelta(hours=1))
+    (tmp_path / "state" / "testnet" / "runner.txt").write_text("stack_max")
+    tick(world, acc, T0 + pd.Timedelta(hours=2))
+    r = lv.replay(world[0])
+    assert r["problems"] == [] and r["sources"]["testnet_journal"]["file"] == str(tmp_path / "state/hl_core_exec/stack_max/testnet/journal.jsonl")
+    assert r["sources"]["testnet_journal"]["changed"]
+    (tmp_path / "state" / "testnet" / "runner.txt").write_text("../../etc")
+    assert "failed" in tick(world, acc, T0 + pd.Timedelta(hours=3))["fills"]["sources"]["testnet_journal"]
+
+
+def test_two_transfers_in_one_millisecond_with_different_deltas_are_both_kept(desk):
+    world, files, acc = desk
+    tick(world, acc, T0)
+    t = ms(T0) + 20 * 60_000
+    for kind in ("send", "spotTransfer"):
+        acc.rows[("testnet", "userNonFundingLedgerUpdates")].append({"time": t, "hash": "0x" + "0" * 64, "delta": {"type": kind, "amount": "5", "token": "USDC"}})
+    tick(world, acc, T0 + pd.Timedelta(hours=1))
+    r = lv.replay(world[0])
+    assert len(r["sources"]["testnet_account"]["rows"]["transfers"]) == 2 and lv.check_accounts(r["sources"], acc) == []
+
+
+def test_a_held_copy_taken_mid_write_is_not_a_false_rewrite(desk, tmp_path):
+    folder = trade_three_hours(desk)
+    raw = (folder / "ledger.jsonl").read_bytes()
+    held = tmp_path / "held.jsonl"
+    held.write_bytes(raw + b'{"seq":7,"half')                        # copied while the next line was being written
+    assert lv.held_problems(lv.replay(folder)["hashes"], lv.held_heads(held)) == []
+
+
+def test_the_status_view_reports_an_account_the_ledger_stopped_recording(desk):
+    world, files, acc = desk
+    tick(world, acc, T0)
+    tick(world, acc, T0 + pd.Timedelta(hours=1))
+    assert not [x for x in L.health(world[0], T0 + pd.Timedelta(hours=1, minutes=5)) if "account" in x]
+    acc.down.update({"testnet", "mainnet"})
+    for h in (2, 3, 4, 5):
+        tick(world, acc, T0 + pd.Timedelta(hours=h))
+    assert any("testnet_account account" in x for x in L.health(world[0], T0 + pd.Timedelta(hours=5, minutes=5)))
+
+
+def test_a_line_replay_would_refuse_is_never_written(desk, monkeypatch):
+    """Whatever goes wrong in building it (here: no code hashes, as from a wrong working folder), the writer checks the whole line first."""
+    world, _, acc = desk
+    tick(world, acc, T0)
+    monkeypatch.setattr(L, "code_hash", lambda root=None: {})
+    out = tick(world, acc, T0 + pd.Timedelta(hours=1))
+    assert out["status"] == "written" and out["fills"]["status"].startswith("refused") and lv.replay(world[0])["problems"] == []
