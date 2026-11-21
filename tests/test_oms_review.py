@@ -282,9 +282,7 @@ def test_l3_a_foreign_fill_inside_the_measured_clock_skew_is_still_judged(mn, mo
     assert mn._foreign_fills(venue, NOW + pd.Timedelta(minutes=10)) == [other]
 
 
-# ------------------------------------------------------------------------------------------------ M4: no per-minute order rate
-@pytest.mark.xfail(strict=True, reason="OMS M4: the gate counts a day (1,200) and a cycle (200), not a minute; repeated passes in one "
-                                       "minute all pass (fix: MAX_ORDERS_MINUTE in order_gate, openings only, shadow first)")
+# ------------------------------------------------------------------------------------------------ M4: no per-minute order rate (fixed in cc991eb)
 def test_m4_repeated_cycles_inside_one_minute_cannot_send_more_than_a_cycle_cap(tmp_path):
     coins = [f"C{i}" for i in range(100)]
     d = SimpleNamespace(targets={c: 0.01 for c in coins}, cycle_id="x")
