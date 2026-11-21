@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
@@ -22,7 +23,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from ..fsutil import replace_retry
+from ..fsutil import BAK, CorruptFile, read_json_safe, replace_retry
 from .risk import RiskDecision
 
 HL_TESTNET_API = "https://api.hyperliquid-testnet.xyz"
@@ -162,6 +163,43 @@ class Venue(ABC):
         """Forget any prices kept for this cycle, so the next read is a new one. A venue that reads every time has nothing to forget."""
 
 
+# OMS review 2026-11-20 (H2): the paper books (paper_venue.json, paper_spot.json) were written as one fixed <name>.tmp with no flush to
+# disk and read with json.loads. After a power cut NTFS can keep the rename and lose the data (lane E, 2026-11-18, risk.json), and a
+# zeroed book then raised at the start of every pass of its runner. For the testnet copy that is its paper shadow: open_venue and the
+# shadow-only fallback both failed and the fast watch could not mark it, so nothing checked the testnet account's limits. Now each write
+# is flushed to disk under a name of its own, the new bytes kept as <name>.bak first (as fsutil.write_durable), and a damaged book is
+# read from its .bak. replace_retry is this module's name for it, so a test can still make one replace fail.
+def write_book(path: Path, text: str) -> None:
+    """A paper book's JSON text to path, durably: <name>.bak first, then path, each through its own temporary name, fsync'd, replaced."""
+    path = Path(path)
+    raw = text.encode("utf-8")
+    for p in (path.with_name(path.name + BAK), path):
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            replace_retry(tmp, p)                             # the Control Center may be reading it (Windows refuses a replace then)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def read_book(path: Path, default: dict) -> dict:
+    """The paper book in path, default when there is no file. A damaged file is read from its .bak (fsutil.read_json_safe, which tells the
+    owner once); with neither readable, or a document that is not an object, CorruptFile (a ValueError, as json's own error was)."""
+    path = Path(path)
+    if not path.exists():
+        return default
+    d = read_json_safe(path, None, strict=True)
+    if not isinstance(d, dict):
+        raise CorruptFile(f"{path} holds no JSON object")
+    return d
+
+
 class PaperVenue(Venue):
     """Simulated fills at the mid plus taker and slippage, in its own state file. Funding is not charged: the paper
     book in state/crypto_book remains the evidence; this venue exercises the desk's plumbing."""
@@ -174,7 +212,7 @@ class PaperVenue(Venue):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._mids_fn, self.cost_bp, self.cost_fn = mids_fn, cost_bp, cost_fn
         self._m: Optional[Dict[str, float]] = None
-        self.s = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {"equity": equity, "qty": {}, "px": {}}
+        self.s = read_book(self.path, {"equity": equity, "qty": {}, "px": {}})
 
     def mids(self):
         if self._m is None:
@@ -188,9 +226,7 @@ class PaperVenue(Venue):
         self._m = None
 
     def _save(self, s: Optional[dict] = None):
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.s if s is None else s, indent=2), encoding="utf-8")
-        replace_retry(tmp, self.path)                         # the Control Center may be reading it (Windows refuses a replace then)
+        write_book(self.path, json.dumps(self.s if s is None else s, indent=2))     # durable, with a .bak (H2 above)
 
     def fill_cost_bp(self, coin: str) -> float:
         return float(self.cost_fn(coin)) if self.cost_fn is not None else float(self.cost_bp)

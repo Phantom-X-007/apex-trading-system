@@ -94,7 +94,8 @@ def record(state: Path = STATE, now: Optional[pd.Timestamp] = None, feed: Callab
 
 def scheduled(d: pd.DataFrame, close_at: pd.Timestamp, ahead_h: float) -> pd.Series:
     """Signed coin units each coin's known orders still plan to trade in (close_at, close_at + ahead_h]."""
-    d = d[(d["seen"] <= close_at) & (d["end"] > close_at)]
+    known = d["seen"].where(d["seen"] >= d["start"], d["start"])     # sweep 2026-11-20: `seen` is the clock before the feed is read, so an order
+    d = d[(known <= close_at) & (d["end"] > close_at)]                # placed during the read looked known before it began
     if not len(d):
         return pd.Series(dtype=float)
     a, b = d["start"].clip(lower=close_at), d["end"].clip(upper=close_at + pd.Timedelta(hours=ahead_h))

@@ -4589,3 +4589,23 @@ unrun and uncounted. Reopening it is the owner's call, as a new registration tha
   22.3 %; 5 % cap -12.6 %), and the 10 % exchange stops fired 2,825 times. This contradicts the carry record and is under investigation as a
   possible replay error before it is read as evidence (2026-11-21). No cap is chosen; the holdout stays locked.
 
+### `cap_study` (119): the loss is real, not a replay error (2026-11-21)
+
+A separate read-only rerun on the PC through cap_study's own functions reproduced the log exactly (review/CAP_STUDY_INVESTIGATION.md in the
+cloud workspace). Funding sign, units, interval, day alignment, costs, universe floor and the stop logic all check out. Development
+2024-02-01..2025-11-10, by part: carry 1x with weights held between rebalances -0.3 % a year (Sharpe 0.02); carry 3x with the throttle
+-6.5 % (Sharpe -0.34, drawdown 21.5 %); bayes_band alone at 0.25 -0.5 %; the full book -6.1 %.
+
+**Restatement of the carry evidence for the live signal lag.** The registered carry record (sections 1.25 / 1.34) trades on the same day's
+Binance funding signal. Live, `hl_shadow.refresh_carry` sees that signal a day late and trades it on Monday. The "one day late" check
+(Sharpe 1.62) delayed the trade with Monday's full signal (`delay=1`); it never tested the live form, a Monday trade on a signal that
+ends on Sunday. The live form's development Sharpe is 0.01 in cap_study and 0.08 in the research module (the gap is the volume floor), and
+0.69 over 2024-01..2026-09, almost all of it from 2026. **Section 109's carry leg therefore has no development evidence in its live form.**
+At 3x with the 10 % drawdown stop the pilot would have been flattened by 2024-03-31.
+
+By rebalance weekday the live form's development Sharpe was Mon 0.01, Tue 1.42, Wed 1.24, Thu 1.14, Fri 0.84, Sat 0.26, Sun 0.14, and all
+seven days staggered 0.80. That comparison was chosen after looking and is not evidence; it is registered as its own test before any run.
+
+Consequences: no cap is chosen and the mainnet pilot is not armed. The testnet keeps running unchanged as a forward record (no real money),
+but its 5x carry is read as untested, not as a confirmed edge. cap_study's holdout stays locked.
+

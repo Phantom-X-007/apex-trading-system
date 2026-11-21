@@ -159,8 +159,9 @@ def snap_path(state: Path, hour: pd.Timestamp) -> Path:
     return Path(state) / "snaps" / f"{hour:%Y-%m-%d}" / f"{hour:%H}.parquet"
 
 
-def record(state: Path = STATE, now: Optional[pd.Timestamp] = None, read: Callable[[str], Optional[dict]] = _state, fetch=None) -> dict:
-    """One snapshot, stored under the hour it started in. A second call in the same hour does nothing; a failed hour stores nothing."""
+def record(state: Path = STATE, now: Optional[pd.Timestamp] = None, read: Callable[[str], Optional[dict]] = _state, fetch=None, clock=None) -> dict:
+    """One snapshot, stored under the hour it started in. A second call in the same hour does nothing; a failed hour stores nothing.
+    Sweep 2026-11-20: one that finishes in a later hour is not stored either (read after its hour closed), as wallet_book.snap."""
     start = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     hour = start.floor("h")
     path = snap_path(state, hour)
@@ -182,8 +183,11 @@ def record(state: Path = STATE, now: Optional[pd.Timestamp] = None, read: Callab
     n_user = int((c["group"] == "user").sum())
     if missed["hlp"] or missed["user"] > n_user // 2:
         return {"status": "vaults unread, nothing stored", "hour": str(hour), "missed": missed}
+    done = clock() if clock is not None else (start if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None))
+    if done.floor("h") != hour:
+        return {"status": "ran past the hour, nothing stored", "hour": str(hour), "finished": str(done)}
     d = pd.DataFrame(rows, columns=SNAP_COLS)
-    d["started"] = start
+    d["started"], d["finished"] = start, done
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     d.to_parquet(tmp, index=False)

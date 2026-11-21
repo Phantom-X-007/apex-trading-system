@@ -159,10 +159,12 @@ def weight_dist(w: float) -> float:
 
 
 def simulate(prep: Dict[str, object], cap: Optional[float], start: pd.Timestamp = START, end: pd.Timestamp = END,
-             mult: float = mn.MAINNET_CORE_CARRY_MULT, weights_out: Optional[dict] = None) -> pd.DataFrame:
+             mult: float = mn.MAINNET_CORE_CARRY_MULT, weights_out: Optional[dict] = None, limits: Optional[RiskLimits] = None) -> pd.DataFrame:
     """One row a day: the book's return and what it held. The return on day i is the weights decided at i-1's close times day i's moves,
     less the cost of the trades made at i's close. Equity, the throttle's peak and the drift of weights are the book's own.
-    weights_out: given a dict, its "weights" (what review approved at each close) and "asked" (the targets and drifted current it was given) are set."""
+    weights_out: given a dict, its "weights" (what review approved at each close) and "asked" (the targets and drifted current it was given) are set.
+    limits: the risk officer's limits instead of the pilot's with this cap (apex/stress_committee.py, 2026-11-20: the testnet copy's stack_core
+    runs stack_max's 6x gross and 125 % a coin, which limits_for cannot express). None: limits_for(cap), as before."""
     P = prep["P"]
     days = P.index[(P.index >= start) & (P.index <= end)]
     cols = list(P.columns)
@@ -174,7 +176,7 @@ def simulate(prep: Dict[str, object], cap: Optional[float], start: pd.Timestamp 
     w_carry = prep["w"].reindex(index=days, columns=cols).fillna(0.0)
     scale = prep["scale"].reindex(days).fillna(hs.SLEEVE_SCALE)
     band = prep["band"].reindex(index=days).fillna(0.0)
-    lim = limits_for(cap)
+    lim = limits_for(cap) if limits is None else limits
     W = np.zeros(len(cols))
     eq = peak = 1.0
     rows: List[dict] = []

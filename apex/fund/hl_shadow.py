@@ -772,7 +772,7 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(START.date()), "capital": 0}
     data = refresh_pairs(int(now.timestamp() * 1000), fetch)
     books = {"floor_carry": (fixed_with_margin(data, sorted(CORE))[0], verdict_floor), "hype_carry": (fixed_with_margin(data, ["HYPE"])[0], verdict_yield),
-             "rotation_calm": (rotation_book(data, margin=True, max_rise=MAX_RISE)[0], verdict_yield)}
+             "rotation_calm": (rotation_book(data, margin=True, max_rise=MAX_RISE, live=True)[0], verdict_yield)}
     for name, (r, verdict) in books.items():
         r = r[r.index >= START]
         r = save_daily(state / f"{name}_daily.parquet", r.to_frame("net"))["net"]

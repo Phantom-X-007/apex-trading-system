@@ -127,8 +127,10 @@ def snap_path(state: Path, hour: pd.Timestamp) -> Path:
     return Path(state) / "snaps" / f"{hour:%Y-%m-%d}" / f"{hour:%H}.parquet"
 
 
-def snap(state: Path = STATE, now: Optional[pd.Timestamp] = None, read=_state, fetch=None) -> dict:
-    """One snapshot, stored under the hour it started in. A second call in the same hour does nothing."""
+def snap(state: Path = STATE, now: Optional[pd.Timestamp] = None, read=_state, fetch=None, clock=None) -> dict:
+    """One snapshot, stored under the hour it started in. A second call in the same hour does nothing. Sweep 2026-11-20: a snapshot that
+    finishes in a later hour holds positions read after its hour closed, so it is not stored (as kronos_fwd.run); `finished` is kept.
+    clock: the time the reads finished (the wall clock by default; `now` when a test gives `now` and no clock)."""
     start = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     path = snap_path(state, start.floor("h"))
     if path.exists():
@@ -144,7 +146,10 @@ def snap(state: Path = STATE, now: Optional[pd.Timestamp] = None, read=_state, f
     if missed > len(c) // 2:
         return {"status": "too many wallets unread, nothing stored", "missed": missed}
     d = pd.DataFrame(rows, columns=SNAP_COLS)
-    d["started"] = start
+    done = clock() if clock is not None else (start if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None))
+    if done.floor("h") != start.floor("h"):
+        return {"status": "ran past the hour, nothing stored", "started": str(start), "finished": str(done)}
+    d["started"], d["finished"] = start, done
     write_parquet_atomic(d, path, index=False)                  # whole or absent: a half file would read as "already taken" for the hour
     return {"status": "ok", "hour": str(start.floor("h")), "wallets": int(d["wallet"].nunique()), "positions": int((d["coin"] != "").sum()), "missed": missed}
 

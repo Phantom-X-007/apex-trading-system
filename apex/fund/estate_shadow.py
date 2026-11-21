@@ -717,8 +717,17 @@ def score_bayes_band(hrs: Dict[str, pd.DataFrame], now: pd.Timestamp, start: pd.
     return r
 
 
+def closed_hours(raw: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
+    """The stored hourly bars as refresh_hours writes them (one row an hour, the last write kept, in time order), and only those closed by now.
+    Causality audit, 2026-11-20 (docs/CAUSALITY_PARITY_2026-11-20.md): bayes_band_extras read the file as it lay, so a bar that closed after the
+    pass's `now` (a refresh landing mid-pass, or any replay) changed the weight, and an unsorted file made its newest bar look stale (cash)."""
+    raw = raw[~raw.index.duplicated(keep="last")].sort_index()
+    return raw[raw.index + HOUR <= now]
+
+
 def bayes_band_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float = BAYES_BAND_WEIGHT, coins=LAB_COINS):
-    """Weights for stack_exec's extras hook: what the trend book holds now. A coin with stale bars is left out (cash) and named."""
+    """Weights for stack_exec's extras hook: what the trend book holds now. A coin with stale bars is left out (cash) and named.
+    Only bars closed by now are read (closed_hours), so the weight at now never depends on a later bar."""
     market_check("bayes_band", coins)                         # crypto perps only (cluster 233)
     out: Dict[str, float] = {}
     stale = []
@@ -727,6 +736,7 @@ def bayes_band_extras(now: pd.Timestamp, root: Path = HOURS_DIR, weight: float =
     for coin in coins:
         p = Path(root) / f"{coin}_1h.parquet"
         raw = read_parquet_safe(p)                            # an unreadable coin is cash and named, as a stale one (F-3)
+        raw = closed_hours(raw, now) if raw is not None else None
         if raw is None or not len(raw) or (now - (raw.index[-1] + HOUR)) > pd.Timedelta(hours=LAB_STALE_H):
             stale.append(coin)
             continue

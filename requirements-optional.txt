@@ -1,0 +1,12 @@
+# Optional engines, not needed by anything that runs today (docs/NAUTILUS_TRIAL.md). Install with
+#   python -m pip install --only-binary :all: -c requirements.lock -r requirements-optional.txt
+# -c requirements.lock keeps every package APEX already pins at its pinned version: pip fails rather than change one under a running loop.
+#
+# NautilusTrader: Rust core with a Python API, LGPL-3.0 (imported as a library, unmodified). Used by apex/nautilus_trial (stages A to C).
+# PyPI wheels for 1.231.0 (checked 2026-11-20): cp312, cp313 and cp314 for win_amd64, manylinux_2_35 x86_64 and aarch64, macOS 26 arm64.
+# The PC's wheel is nautilus_trader-1.231.0-cp313-cp313-win_amd64.whl (about 113 MB). It needs pyarrow>=25, pandas>=2.3.3,<4, numpy>=1.26.4,
+# and adds msgspec, fsspec==2026.2.0, portion, pytz, tzdata, tqdm, sortedcontainers, click (uvloop is not used on Windows).
+nautilus_trader==1.231.0
+# QuantLib-Python: the C++ pricing library, BSD-style licence. Used by apex/options_ql.py (and vol_premium --pricer ql).
+# PyPI wheels for 1.44: cp39-abi3 (any CPython 3.9+, so 3.13) for win_amd64 and win32, manylinux and musllinux, macOS; cp314t/cp315t too.
+QuantLib==1.44

@@ -105,13 +105,16 @@ def load(now: Optional[pd.Timestamp] = None, root: Path = ROOT) -> Dict[str, obj
             growth[c] = u.get("growthMode") == "enabled"
             if not u.get("isDelisted"):
                 live.add(c)
+            # A repeated bar time (a file not written by xyz_shadow._merge, which keeps the last) is read as that write would keep it: in the
+            # live weekend fade it raised "cannot reindex on an axis with duplicate labels" and held the whole stack pass (causality audit 2026-11-20)
             d = read_parquet_or_aside(_file(c, "d1", root), unreadable)
             if d is not None:
+                d = d[~d.index.duplicated(keep="last")]
                 d = d[d.index + pd.Timedelta(days=1) <= now]
                 close[c], usd[c], hi[c], lo[c] = d["c"], d["v"] * d["c"], d["h"], d["l"]
             b = read_parquet_or_aside(_file(c, "h4", root), unreadable)
             if b is not None:
-                b = b["c"]
+                b = b[~b.index.duplicated(keep="last")]["c"]
                 h4[c] = b[b.index + 4 * HOUR <= now]
             raw = read_parquet_or_aside(_file(c, "funding", root), unreadable)
             if raw is not None:

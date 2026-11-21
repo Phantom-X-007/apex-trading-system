@@ -255,7 +255,11 @@ def margin_charges(held: pd.Series, close: pd.Series, high: pd.Series, low: pd.S
     return out, resizes, liqs
 
 
-def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, margin: bool = False, liq_loss: float = LIQ_LOSS, one_day: bool = False, max_rise: float = None) -> Tuple[pd.Series, int, pd.DataFrame]:
+def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: float = 1.0, margin: bool = False, liq_loss: float = LIQ_LOSS, one_day: bool = False, max_rise: float = None,
+                 live: bool = False) -> Tuple[pd.Series, int, pd.DataFrame]:
+    """live: the forward record's setting (hl_shadow's rotation_calm). The research eligibility asks for tomorrow's price, which the newest day
+    never has, so every position read as closed on it and each stored forward day paid the whole book's exit (sweep 2026-11-20,
+    docs/pending/sweep_amendments.md). Live, the newest day uses its own prices, as hl_edge.delist_mask does; research is unchanged."""
     idx = pd.DatetimeIndex(sorted(set().union(*[d.index for d in data.values()])))
     def panel(col: str) -> pd.DataFrame:                    # by column, as frames carrying a Series in attrs cannot be concatenated
         return pd.DataFrame({c: d[col].reindex(idx).values for c, d in data.items()}, index=idx)
@@ -268,7 +272,10 @@ def rotation_book(data: Dict[str, pd.DataFrame], delay: int = 0, cost_mult: floa
         ann = (h.rolling(24 * 7, min_periods=24 * 7).mean() * 24 * 365).dropna()
         cut = idx + pd.Timedelta(hours=23)                  # the bar labelled d closes at d + 24h; the last settled hour before it
         score[c] = ann.reindex(cut, method="ffill").values
-    elig = (U.rolling(30, min_periods=30).mean() >= ROT_MIN_SPOT) & S.shift(-1).notna() & Q.shift(-1).notna()
+    nxt_s, nxt_q = S.shift(-1).notna(), Q.shift(-1).notna()
+    if live and len(idx):
+        nxt_s.iloc[-1], nxt_q.iloc[-1] = S.iloc[-1].notna(), Q.iloc[-1].notna()
+    elig = (U.rolling(30, min_periods=30).mean() >= ROT_MIN_SPOT) & nxt_s & nxt_q
     if max_rise is not None:                                # cluster 50
         elig = elig & ((panel("h") / Q.shift(1) - 1).rolling(90, min_periods=90).max() < max_rise)
     pos = rotation_positions(score, elig).shift(delay).fillna(0.0)

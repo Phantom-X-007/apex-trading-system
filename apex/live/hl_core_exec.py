@@ -28,7 +28,8 @@ from typing import Callable, Dict, Iterable, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import MARGIN_SKIP, MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach, sent_price
+from ..desk.execution import (MARGIN_SKIP, MAX_SLIPPAGE, Executioner, HyperliquidTestnetVenue, PaperVenue, Venue, _cloid, price_band_breach,
+                              read_book, sent_price, write_book)
 from ..desk.risk import RiskDecision, RiskLimits, flatten_decision, review
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
 from .order_gate import OrderGate
@@ -75,7 +76,7 @@ class PaperSpot:
         self.path = Path(state_dir) / "paper_spot.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.cost_bp = cost_bp
-        self.s = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {"qty": 0.0, "cash": 0.0}
+        self.s = read_book(self.path, {"qty": 0.0, "cash": 0.0})     # a damaged file is read from its .bak (OMS review H2, execution.read_book)
 
     def holding(self) -> float:
         return float(self.s["qty"])
@@ -89,9 +90,7 @@ class PaperSpot:
     def trade(self, side: int, qty: float, px: float, cloid: str) -> Tuple[bool, str]:
         self.s["qty"] += side * qty
         self.s["cash"] -= side * qty * px + qty * px * self.cost_bp * 1e-4
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.s), encoding="utf-8")
-        replace_retry(tmp, self.path)                         # the Control Center may be reading it (Windows refuses a replace then)
+        write_book(self.path, json.dumps(self.s))             # durable, with a .bak; retried while the Control Center reads it
         return True, ""
 
 
@@ -348,8 +347,17 @@ def cycle(venue: Venue, spot, targets: dict, state: Path, now: pd.Timestamp, res
     perp_equity, pos = venue.account()
     equity = perp_equity + spot.net_value(px)
     st = _load(state / "risk.json")
+    was_tripped = bool(st.get("tripped"))
     why = confirmed_halt(venue, spot, px, st, str(now.date()), max_dd=max_dd, max_day=max_day)
     _save(state / "risk.json", st)
+    if why and not was_tripped:
+        # OMS review 2026-11-20 (H1): a new trip is confirmed on a second read CONFIRM_S later, after venue.refresh(), but the flatten was
+        # priced from `mids`, the read before that pause. In a fast fall a reduce-only IOC sell at that mid less MAX_SLIPPAGE sits above
+        # the market and does not fill, so the flatten waited for the next limit pass (five minutes on mainnet). The confirming prices go.
+        try:
+            mids = {**mids, **venue.mids()}
+        except Exception:                                   # requests and ccxt raise many types: the flatten still goes, at the first read
+            pass
     if (state / "FLATTEN").exists():
         why = "operator flatten"
     if why or tag.startswith("-limit"):                     # retried every few minutes: one set of ids a minute, not one an hour

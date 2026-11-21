@@ -190,10 +190,9 @@ def neutral_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: 
     w = w.div(risk, axis=0).fillna(0.0) * 0.01
     monday = pd.Series(P.index.dayofweek == 0, index=P.index)
     w = w.where(monday, np.nan).ffill().fillna(0.0).shift(delay).fillna(0.0)
-    trades_on = P.shift(-1).notna()
-    if live:                                               # tomorrow's price is not missing, it just has not happened
-        trades_on.iloc[-1] = P.iloc[-1].notna()
-    return w.where(trades_on, 0.0)
+    if live:                                               # forward (xs_ml_net): only what is known that day. Sweep 2026-11-20: the hindsight
+        return w.where(P.notna(), 0.0)                     # mask below zeroed the day before a coin's data stopped, a day the record had frozen,
+    return w.where(P.shift(-1).notna(), 0.0)               # so its exit was never charged; hl_shadow.carry_score now books it (HL_EDGE 95)
 
 
 def train_final(P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, model=None):

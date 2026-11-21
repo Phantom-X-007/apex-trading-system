@@ -50,6 +50,11 @@ DEV_SHARPE, HOLD_SHARPE = 1.0, 0.5             # higher than the venue-native bo
 MAX_MC95_DD = 0.25
 T_BAR = 2.0
 PROXY_NOTE = ("PROXY ONLY: Black-Scholes at BVOL, not real option prices. A pass justifies obtaining Deribit data and an account, never trading.")
+# Which code prices the options. "proxy" (the default, and what the registration ran on) is the closed form below; "ql" calls QuantLib through
+# apex/options_ql.py (pip install -r requirements-optional.txt), set by --pricer ql. Same model either way (Black-Scholes, zero rate, spot
+# settled), so on complete data the two agree to 1e-10. They differ on a day with no BVOL: the proxy prices it at intrinsic, ql gives NaN.
+PRICER = "proxy"
+PRICERS = ("proxy", "ql")
 
 
 # ------------------------------------------------------------------------------------------------ Black-Scholes, r = 0
@@ -62,6 +67,9 @@ def _ncdf(x: np.ndarray) -> np.ndarray:
 
 def bs_call(S, K, sigma, T: float) -> np.ndarray:
     """Black-Scholes call, zero rate. sigma is a fraction a year, T in years. At sigma <= 0 it is the intrinsic value."""
+    if PRICER == "ql":
+        from .options_ql import bs_price_array
+        return bs_price_array(S, K, sigma, T, "C")
     S, K, sig = (np.asarray(v, dtype=float) for v in (S, K, sigma))
     ok = sig > 0
     s = np.where(ok, sig, 1.0) * math.sqrt(T)
@@ -71,7 +79,10 @@ def bs_call(S, K, sigma, T: float) -> np.ndarray:
 
 
 def bs_put(S, K, sigma, T: float) -> np.ndarray:
-    """By put-call parity at a zero rate: put = call - S + K."""
+    """By put-call parity at a zero rate: put = call - S + K. With PRICER "ql", QuantLib's put itself."""
+    if PRICER == "ql":
+        from .options_ql import bs_price_array
+        return bs_price_array(S, K, sigma, T, "P")
     S, K = np.asarray(S, dtype=float), np.asarray(K, dtype=float)
     return bs_call(S, K, sigma, T) - S + K
 
@@ -202,12 +213,15 @@ def load(bvol: Path = BVOL_DIR, spot: Optional[Callable[[], pd.DataFrame]] = Non
 
 
 def main(argv: Optional[List[str]] = None, data: Optional[Dict[str, Dict[str, pd.Series]]] = None) -> int:
+    global PRICER
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("cmd", choices=["run"])
     ap.add_argument("--open-holdout", nargs="?", const="open", default=None, choices=["open", "vol_premium"],
                     help="the research queue passes its reading name after it: 'vol_premium holdout vol_premium'")
+    ap.add_argument("--pricer", choices=PRICERS, default="proxy", help="proxy (default): the closed form here; ql: QuantLib via apex/options_ql.py")
     a = ap.parse_args(argv)
-    print(PROXY_NOTE, flush=True)
+    PRICER = a.pricer
+    print(PROXY_NOTE + ("" if PRICER == "proxy" else f" Priced by {PRICER}."), flush=True)
     d = data if data is not None else load()
     m = measure(d, DEV)
     show("vol_premium dev", m)
