@@ -119,10 +119,13 @@ def cohort(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optio
 
 # ------------------------------------------------------------------------------------------------ snapshot
 def _state(vault: str, tries: int = 4) -> Optional[dict]:
+    from . import ratelimit as rl
+    body = {"type": "clearinghouseState", "user": vault}
     for i in range(tries):
         time.sleep(PAUSE_S)
+        rl.acquire(rl.info_weight(body), "research")
         try:
-            r = requests.post(INFO, json={"type": "clearinghouseState", "user": vault}, timeout=30)
+            r = requests.post(INFO, json=body, timeout=30)
         except requests.RequestException:
             continue
         if r.status_code == 429 or r.status_code >= 500:

@@ -55,13 +55,21 @@ def _read(body: dict) -> object:
 
 
 def post(body: dict, tries: int = 4) -> object:
+    from . import ratelimit as rl
     for i in range(tries):
+        rl.acquire(rl.info_weight(body), "research")
         try:
-            return _read(body)
+            ans = _read(body)
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             if i == tries - 1:
                 raise
             time.sleep(2 * (i + 1))
+            continue
+        if isinstance(ans, list):
+            extra = rl.items_weight(body, len(ans))
+            if extra:
+                rl.charge(extra)
+        return ans
     raise RuntimeError("unreachable")
 
 

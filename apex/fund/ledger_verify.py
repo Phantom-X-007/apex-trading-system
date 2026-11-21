@@ -544,17 +544,29 @@ def _http(url: str, body: Optional[dict] = None, timeout: float = 30) -> bytes:
 
 
 def info(body: dict, pause: float = 0.7, tries: int = 6, sleep: Callable[[float], None] = time.sleep) -> object:
-    """A read of the public info endpoint. Its rate limit is shared with the hourly tasks on this machine, so a 429 or a server error is
+    """A read of the public info endpoint. Its rate limit is shared with the hourly tasks on this machine, so it meters through
+    apex.ratelimit when run inside APEX (remaining standalone when copied elsewhere; audit E08), and a 429 or a server error is
     waited out and retried (30 s, 60 s, ...) instead of ending the whole online check (it did on 2026-11-12, 12 minutes in). Reads only."""
+    try:
+        from .. import ratelimit as _rl
+    except ImportError:
+        _rl = None
     for i in range(tries):
         sleep(pause)
+        if _rl is not None:
+            _rl.acquire(_rl.info_weight(body), "research")
         try:
-            return json.loads(_http(INFO, body))
+            ans = json.loads(_http(INFO, body))
         except urllib.error.HTTPError as e:
             if (e.code == 429 or e.code >= 500) and i < tries - 1:
                 sleep(30 * (i + 1))
                 continue
             raise
+        if _rl is not None and isinstance(ans, list):
+            extra = _rl.items_weight(body, len(ans))
+            if extra:
+                _rl.charge(extra)
+        return ans
 
 
 def check_funding(entries: List[dict], post: Callable = info) -> List[str]:

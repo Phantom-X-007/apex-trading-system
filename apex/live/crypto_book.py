@@ -56,7 +56,14 @@ HL_INFO = "https://api.hyperliquid.xyz/info"
 
 
 def _post(body: dict):
-    return json.loads(_get(HL_INFO, json.dumps(body).encode()))
+    from .. import ratelimit as rl
+    rl.acquire(rl.info_weight(body), "research")
+    ans = json.loads(_get(HL_INFO, json.dumps(body).encode()))
+    if isinstance(ans, list):
+        extra = rl.items_weight(body, len(ans))
+        if extra:
+            rl.charge(extra)
+    return ans
 
 
 class HyperliquidFeed:
