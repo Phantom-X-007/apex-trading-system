@@ -20,6 +20,24 @@ Its hash is then time-stamped, within seconds, by DigiCert and by Sectigo (RFC 3
 
 Each book starts at a paper 10,000 USDC when the ledger starts. Days before that are in the scored records, not here.
 
+### The books that trade (fills lines, audit Y11; OFF until switched on)
+
+The two books above are paper books recomputed from public prices. The books that trade (the carry book's paper runner `stack_core`, the
+testnet account and the mainnet pilot) get their own record in the same chain once `state/ledger/fills.json` exists
+(`python -m apex.fund.ledger fills-on` writes it; delete it to stop). Then, right after each hour line and under the same writer lock, the
+ledger appends one `fills` line holding, for each source:
+
+- a runner's file (`stack_core/journal.jsonl`, the testnet runner's `testnet/journal.jsonl` and `testnet_fills.jsonl`, `state/mainnet/book/journal.jsonl`):
+  the whole lines it gained since its last record, byte for byte, so the chain holds the file from its first byte. A torn last line waits for its newline.
+  If the runner changes its own file afterwards, the next record starts again from byte 0 with `changed` saying so; what it said before stays in the chain.
+- an account (testnet and mainnet, by public address; no key): its fills, funding payments and transfers as Hyperliquid lists them
+  (`userFillsByTime`, `userFunding`, `userNonFundingLedgerUpdates`) for the window since its last record, ending a minute before the line, and its
+  positions and value as read then. The testnet address comes from `HL_TESTNET_ADDRESS`, the mainnet one from `state/mainnet/config.json`.
+
+The line is time-stamped like every other. A source that cannot be read is named in the run's output and taken next hour, whose window then covers
+both; the hour line is always written first, so nothing here can cost a registered book an hour. Fills lines are not points of any book: the
+scoreboard is unchanged.
+
 ## Checking it
 
 Anyone with a copy of `state/ledger` and the one file `apex/fund/ledger_verify.py` (standard Python 3.9 or later, nothing to install). `openssl` and a set of trusted roots are needed: without them no time-stamp counts as verified, and the check fails.
@@ -27,7 +45,13 @@ Anyone with a copy of `state/ledger` and the one file `apex/fund/ledger_verify.p
 ```
 python3 ledger_verify.py ledger            # the chain, every number recomputed, every archived input, the DigiCert and Sectigo signatures
 python3 ledger_verify.py ledger --online   # also the Bitcoin blocks, each funding rate, settlement price and payment, and each traded price, against Hyperliquid's public data
+python3 ledger_verify.py ledger --held heads.txt   # every head someone else kept ("seq hash" lines, the "Newest line" output, or an older ledger.jsonl) is in this chain
+python3 ledger_verify.py ledger --files .   # each recorded runner file, as it is now, still starts with what the ledger holds of it
 ```
+
+For fills lines the check is that each source follows on from its last record with nothing left out (a file from the byte, an account from the
+millisecond), that no row is outside its window or recorded twice, and, with `--online`, that each account's whole recorded span read again from
+Hyperliquid has exactly the rows the ledger has (Hyperliquid serves an account's most recent 10,000 fills; older ones are left out of that comparison).
 
 It prints `PASS` or `FAIL` and each problem, then the scoreboard: each book's result, the band its backtest implies for the days so far, the forward rule's verdict, and the outside audit's planning range. On the server, `python -m apex.fund.ledger board` prints the same with each book's own scored record beside it, and `python -m apex.hl_scoreboard` includes it.
 
@@ -36,7 +60,7 @@ A position earns from its line to the next. An interval is **proven** only when 
 ## What it proves, and what it does not
 
 - Proves: every line existed by its time-stamp, unchanged since, and the units in it were fixed before the hour they earned. Every number follows from the recorded inputs, every archived input is present and unaltered, and with `--online`, the rates, settlement prices, funding payments and traded prices match Hyperliquid's public record.
-- Does not prove that this is the only ledger. Someone could run several and show the best. The cure costs nothing: each week, Phantom sends the newest line's hash, which the check prints as `Newest line`, to whoever will judge the record. Any ledger shown later must contain that line.
+- Does not prove, alone, that this is the only ledger, or that no newest lines were cut off. Someone could run several and show the best. `--held` (audit Y10) closes it for whoever keeps a head: a ledger cut back, started again or forked fails against any head they kept. `python -m apex.fund.ledger head` prints the head as one line; a reader of the `evidence` branch who keeps their clone already holds every day's `state/ledger/ledger.jsonl` (`git show <commit>:state/ledger/ledger.jsonl > held.jsonl`). The cure costs nothing: each week, Phantom sends the newest line's hash, which the check prints as `Newest line`, to whoever will judge the record. Any ledger shown later must contain that line.
 - These are paper fills. The order book is read for the paper size, but nothing is sent, so queue position, latency and a book that moves while a real order fills are not in it. Lane C's testnet fills are the measurement for that.
 - Funding and borrow are modelled, not the account's cash flows: the hourly close stands in for the oracle price, and borrowing assumes each perp ties up a fifth of its value in margin. A settlement with no candle is priced at the line's mid and counted on the scoreboard.
 - The band is the backtest's own return and volatility taken as true; it says how surprising a forward result is, not what to expect. `full_stack_b`'s volatility is not published, so it uses the nearest published stack's Sharpe.
