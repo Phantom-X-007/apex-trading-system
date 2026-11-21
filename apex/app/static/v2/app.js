@@ -1051,7 +1051,7 @@ function killStatusHtml() {
   const ks = D("/api/kill_status"), ksm = M("/api/kill_status");
   if (!ks) return "";
   const isLive = UI.money === "live";
-  const blk = isLive ? (ks.mainnet || {}) : (ks.testnet || {});
+  const blk = (ks[isLive ? "mainnet" : "testnet"]) || {};
   const hl = blk.halt || {}, fl = blk.flatten || {};
   const parts = [];
   if (isLive && blk.severity === "critical" && blk.summary) parts.push(`<div class="err">${esc(blk.summary)}</div>`);
@@ -2790,6 +2790,7 @@ document.addEventListener("click", (e) => {
   if (cl && CLICKS[cl.id] && !cl.disabled) { e.preventDefault(); CLICKS[cl.id](); return; }
   const cp = e.target.closest("[data-copy]");
   if (cp) { e.preventDefault(); copyText(cp.dataset.copy, cp.dataset.copyWhat || "Link"); return; }
+  if (e.target.closest("#classic-link")) { e.preventDefault(); try { sessionStorage.setItem("apex.classic", "1"); } catch (_) {} location.href = "/?classic=1"; return; }
   if (e.target.closest("#btn-hide")) { HIDE = !HIDE; store.set("hide", HIDE); scheduleRender(); return; }
   const u = e.target.closest("[data-ui]");
   if (u && UI_SET[u.dataset.ui]) { e.preventDefault(); UI_SET[u.dataset.ui](u.dataset.v); scheduleRender(); return; }
@@ -2877,13 +2878,13 @@ checkBuild();
 setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);
 
 // Phone PWA app-shell service worker: register /sw.js over HTTPS and reload cleanly when the PC serves an updated page.
-if ("serviceWorker" in navigator) {
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", (e) => {
     if (!e.data || e.data.type !== "apex-page-updated" || busy()) return;
     const RR = reloadedFor("sw:" + e.data.id);
     if (!RR.done && RR.kept) location.reload();
   });
-  if (location.protocol === "https:") {
+  if (typeof location !== "undefined" && location.protocol === "https:") {
     window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {}));
   }
 }

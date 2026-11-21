@@ -19,7 +19,7 @@ def test_sw_caches_v2_assets_and_evicts_old_shell():
     info = PD.check_sw_v2_support(SW)
     assert info["ok"] is True
     assert info["caches_v2"] is True
-    assert info["shell"] == "apex-shell-v7"
+    assert info["shell"] == "apex-shell-v8"
 
 
 def test_v2_index_manifest_sets_start_v2():
@@ -175,6 +175,10 @@ def test_v2_app_js_syntax_and_sw_registration():
     assert 'navigator.serviceWorker.register("/sw.js"' in txt
     assert '"/api/kill_status"' in txt
     assert "Open legs without a recorded stop (A17)" in txt
+    classic_js = STATIC / "app.js"
+    r2 = subprocess.run([node, "--check", str(classic_js)], capture_output=True, text=True, timeout=15)
+    assert r2.returncode == 0, r2.stderr
+    assert 'location.replace("/v2/"' in classic_js.read_text(encoding="utf-8")
 
 
 def test_server_phone_v2_token_samesite_lax_manifest_kill_status_and_a11_a12(monkeypatch, tmp_path):
@@ -190,14 +194,27 @@ def test_server_phone_v2_token_samesite_lax_manifest_kill_status_and_a11_a12(mon
     th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     th.start()
     try:
-        # 1. Phone visit to /v2/?t=<tok> returns 200 v2 HTML + SameSite=Lax; Secure cookie
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/v2/?t={tok}", headers={"Host": "apex-pc.tailtest.ts.net"})
-        with urllib.request.urlopen(req, timeout=5) as r:
+        # 1. Phone visit to /?t=<tok> AND /v2/?t=<tok> BOTH render Control Center 2.0 + SameSite=Lax; Secure cookie
+        for path in (f"/?t={tok}", f"/v2/?t={tok}"):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"Host": "apex-pc.tailtest.ts.net"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read().decode("utf-8")
+                cookie = r.headers.get("Set-Cookie", "")
+                assert r.status == 200
+                assert "APEX Control Center 2.0" in body
+                assert "SameSite=Lax" in cookie and "Secure" in cookie
+
+        # 1b. Phone visit to /?classic=1 explicitly opens Classic view; remote links_url targets /v2/?t=
+        req_cl = urllib.request.Request(f"http://127.0.0.1:{port}/?classic=1", headers={"Host": "apex-pc.tailtest.ts.net", "Cookie": f"{S.COOKIE}={tok}"})
+        with urllib.request.urlopen(req_cl, timeout=5) as r:
             body = r.read().decode("utf-8")
-            cookie = r.headers.get("Set-Cookie", "")
-            assert r.status == 200
-            assert "APEX Control Center 2.0" in body
-            assert "SameSite=Lax" in cookie and "Secure" in cookie
+            assert r.status == 200 and "/static/app.js?v=" in body and "APEX Control Center 2.0" not in body
+        assert R.links_url(tok) == f"https://apex-pc.tailtest.ts.net/v2/?t={tok}"
+
+        # 1c. Remote /manifest.webmanifest defaults start_url to /v2/?t=<tok>
+        req_mr = urllib.request.Request(f"http://127.0.0.1:{port}/manifest.webmanifest", headers={"Host": "apex-pc.tailtest.ts.net", "Cookie": f"{S.COOKIE}={tok}"})
+        with urllib.request.urlopen(req_mr, timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["start_url"] == f"/v2/?t={tok}"
 
         # 2. Local visit to /v2/?t=<tok> returns 303 redirect to /v2/
         class NoRedirect(urllib.request.HTTPRedirectHandler):

@@ -357,7 +357,8 @@ class Handler(BaseHTTPRequestHandler):
             role = self._role(t)
             if not role:
                 return self._send(403, LOCKED.encode(), "text/html; charset=utf-8")
-            is_v2 = url.path in ("/v2", "/v2/")
+            want_classic = (q.get("classic") or [""])[0] == "1"
+            is_v2 = url.path in ("/v2", "/v2/") or (not self._local() and not want_classic)
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
             cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure"
             if self._local():                                # on the PC: drop it from the address bar
@@ -369,7 +370,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in ("/", "/index.html"):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
-            return self._page(tok, role)
+            want_classic = (q.get("classic") or [""])[0] == "1"
+            return self._page(tok, role, v2=(not self._local() and not want_classic))
         if url.path in ("/v2", "/v2/", "/v2/index.html"):      # the new Control Center (static/v2): the same token and header as the page above
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
@@ -383,7 +385,8 @@ class Handler(BaseHTTPRequestHandler):
             ctype = V2_TYPES[p.suffix]
             return self._send(200, p.read_bytes(), ctype, cache="public, max-age=31536000, immutable" if "v" in q else "no-cache")
         if url.path == "/manifest.webmanifest":              # makes the page installable; opened from the home screen it carries its own link
-            start_v2 = (q.get("start") or [""])[0] == "v2"
+            start_q = (q.get("start") or [""])[0]
+            start_v2 = (start_q == "v2") or (not self._local() and start_q != "classic")
             base = "/v2/" if start_v2 else "/"
             start = f"{base}?t={tok}" if authed else base
             man = {"name": "APEX Control Center", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
