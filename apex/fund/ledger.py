@@ -52,6 +52,7 @@ FUNDING_GRACE_H = 2                    # a settlement still absent this long aft
 UPGRADE_AFTER_H = 3                    # Bitcoin takes a few blocks; asking sooner only gets "pending"
 UPGRADES_PER_RUN = 24
 FILLS = "fills.json"                   # in the ledger folder: the fills switch and its sources (audit Y11). Absent: the ledger writes as before
+FILLS_BUDGET_S = 5 * 60                # reading stops after this, so a slow venue costs one hour's fills, never the ledger task's 15 minutes
 VENUE_LAG_S = 60                       # an account's window ends this far before the line: a fill being booked at the venue is taken next hour
 TESTNET_RUNNER = Path("state/testnet/runner.txt")         # the runner the testnet copy runs (fund_tick reads it the same way)
 MAINNET_CONFIG = Path("state/mainnet/config.json")        # the mainnet account's public address ("address"); never the launcher or a key
@@ -602,10 +603,18 @@ def venue_record(spec: dict, old: Optional[dict], t_ms: int, account: Callable) 
 def fills_line(folder: Path, recorded: Dict[str, dict], cfg: Dict[str, dict], seq: int, prev_hash: str, t: pd.Timestamp,
                account: Callable, send: Callable) -> dict:
     """One fills line after the hour line seq, every source on its own: one that cannot be read is named and taken next hour."""
+    import time as _time
     t_ms = int(t.timestamp() * 1000)
+    stop = _time.monotonic() + FILLS_BUDGET_S
     got, status = {}, {}
     for name, spec in sorted(cfg.items()):
+        if _time.monotonic() > stop:
+            status[name] = f"not read: the fills step's {FILLS_BUDGET_S} s were used up; next hour's window covers it"
+            continue
         try:
+            if "{testnet_runner}" in str(spec.get("file", "")):     # each runner's journal is its own source: a switch never cuts one short or joins two
+                runner = testnet_runner()
+                name, spec = f"{name}@{runner}", {**spec, "file": spec["file"].replace("{testnet_runner}", runner)}
             rec = file_record(spec, recorded.get(name)) if "file" in spec else venue_record(spec, recorded.get(name), t_ms, account)
         except Exception as e:                                 # requests, json and the venue raise many types: this source waits for next hour
             status[name] = f"failed: {type(e).__name__}: {str(e)[:120]}"
@@ -689,7 +698,10 @@ def health(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> List[str]
     bad = r["problems"]
     for name, spec in sorted((fills_config(folder) or {}).items()):     # fills on: an account is recorded every hour, so one that is not has stopped
         src = r.get("sources", {}).get(name)
-        if "venue" in spec and (src is None or now.timestamp() * 1000 - src["to_ms"] > 3 * H_MS):
+        if "venue" not in spec or (src is not None and "venue" not in src) or not address_of(spec):
+            continue                                           # a file, a name refused for changing kind, or no address yet (mainnet not set up)
+        since = src["to_ms"] if src is not None else int(spec.get("since_ms") or 0)
+        if now.timestamp() * 1000 - since > 3 * H_MS:
             out.append(f"the forward ledger has not recorded the {name} account for over 3 hours: the run's output names why (an address missing from {FILLS}?)")
     if bad:
         out.append(f"the forward ledger does not check, so it has stopped adding lines: {bad[0]}")

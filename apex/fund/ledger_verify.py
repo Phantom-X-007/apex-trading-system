@@ -338,7 +338,7 @@ def replay(folder: Path, pin: bool = True) -> dict:
         entries.append(e)
         hashes.append(prev_hash)
     if not entries:
-        return {"entries": [], "hashes": [], "paths": {}, "problems": problems + ["the ledger is empty"], "registry": {}}
+        return {"entries": [], "hashes": [], "paths": {}, "problems": problems + ["the ledger is empty"], "registry": {}, "sources": {}}
     if entries[0].get("kind") != "genesis":
         problems.append("line 0 is not the registration")
     if pin:
@@ -394,12 +394,12 @@ def row_key(kind: str, r: dict) -> str:
     return json.dumps([r.get("time"), r.get("hash"), r.get("delta")], sort_keys=True)     # the whole delta: transfer types differ in their fields
 
 
-def account_rows(fetch: Callable, venue: str, kind: str, address: str, t0: int, t1: int) -> List[dict]:
+def account_rows(fetch: Callable, venue: str, kind: str, address: str, t0: int, t1: int, pages: int = ACCOUNT_PAGES) -> List[dict]:
     """Every row of one kind of an account's history in (t0, t1], oldest first. fetch(venue, body) is one read of that venue's public info
     endpoint. Paged by time (the venue returns the oldest rows from startTime first); a page that brings nothing new ends it."""
     body = {"type": ACCOUNT_TYPES[kind], "user": address, "endTime": int(t1), **({"aggregateByTime": False} if kind == "fills" else {})}
     rows, seen, start = [], set(), int(t0) + 1
-    for _ in range(ACCOUNT_PAGES):
+    for _ in range(pages):
         page = fetch(venue, {**body, "startTime": start})
         if not isinstance(page, list):
             raise ValueError(f"the {kind} answer is not a list")
@@ -413,7 +413,7 @@ def account_rows(fetch: Callable, venue: str, kind: str, address: str, t0: int, 
         if not page or not new:
             return sorted(rows, key=lambda r: int(r["time"]))
         start = max(int(r["time"]) for r in page)          # inclusive: rows in that same millisecond come again and are dropped as repeats
-    raise ValueError(f"the {kind} history needed more than {ACCOUNT_PAGES} pages")
+    raise ValueError(f"the {kind} history needed more than {pages} pages")
 
 
 def _text(rec: dict) -> bytes:
@@ -438,7 +438,11 @@ def fills_problems(e: dict, sources: Dict[str, dict]) -> List[str]:
             if not all(isinstance(rec.get(k), int) for k in ("from", "to")) or not isinstance(rec.get("text"), str):
                 out.append(f"line {seq} {name}: a file record needs from, to and text")
                 continue
-            raw = _text(rec)
+            try:
+                raw = _text(rec)
+            except UnicodeEncodeError:
+                out.append(f"line {seq} {name}: its text is not bytes the writer could have read")
+                continue
             if rec["to"] - rec["from"] != len(raw) or (raw and not raw.endswith(b"\n")):
                 out.append(f"line {seq} {name}: its text is not the whole lines from byte {rec['from']} to {rec['to']}")
             if old is not None and "file" not in old:
@@ -534,10 +538,11 @@ def account_info(venue: str, body: dict, pause: float = 0.7, tries: int = 6, sle
             raise
 
 
-def check_accounts(sources: Dict[str, dict], fetch: Callable = None) -> List[str]:
+def check_accounts(sources: Dict[str, dict], fetch: Callable = None, unchecked: Optional[List[str]] = None) -> List[str]:
     """Each account's whole recorded span read again from the venue: a row the venue has that the ledger left out, or one the ledger has that
     the venue does not, fails. The venue serves only an account's most recent fills (10,000 at the time of writing): older ones cannot be
-    checked here and are left out of the comparison."""
+    checked here and are left out of the comparison. A history the venue does not answer for is not a failure of the ledger: it goes into
+    unchecked (when given) and is printed apart, so a testnet outage cannot rule out a registered book's verdict."""
     fetch = fetch or account_info
     out = []
     for name, src in sorted(sources.items()):
@@ -545,9 +550,10 @@ def check_accounts(sources: Dict[str, dict], fetch: Callable = None) -> List[str
             continue
         for kind in ACCOUNT_TYPES:
             try:
-                got = {row_key(kind, r): r for r in account_rows(fetch, src["venue"], kind, src["address"], src["from_ms"], src["to_ms"])}
+                got = {row_key(kind, r): r for r in account_rows(fetch, src["venue"], kind, src["address"], src["from_ms"], src["to_ms"], pages=100_000)}
             except (OSError, ValueError, KeyError, TypeError) as e:
-                out.append(f"{name}: its {kind} could not be read from the venue ({type(e).__name__})")
+                if unchecked is not None:
+                    unchecked.append(f"{name}: its {kind} could not be read from the venue ({type(e).__name__}), so it is not checked online")
                 continue
             mine = src["rows"][kind]
             oldest = min((int(r["time"]) for r in got.values()), default=None)
@@ -1117,8 +1123,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         bad += held_problems(r["hashes"], held_heads(Path(f)))
     if x.files:
         bad += check_files(r["sources"], Path(x.files))
+    unchecked: List[str] = []
     if x.online and r["entries"]:
-        bad += check_funding(r["entries"]) + check_prices(r["entries"], r["registry"]) + check_accounts(r["sources"])
+        bad += check_funding(r["entries"]) + check_prices(r["entries"], r["registry"]) + check_accounts(r["sources"], unchecked=unchecked)
     stamped = sum(c is not None for c in a["covered"])
     unverified = sum(c is None and p is not None for c, p in zip(a["covered"], a["parsed"]))
     late = sum(1 for c, e in zip(a["covered"], r["entries"]) if not in_time(c, e["t"]))
@@ -1141,6 +1148,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Recorded {name}: {what}, in {src['records']} lines" + (f"; the file was changed after being recorded, and recorded again whole, at lines {', '.join(map(str, src['changed']))}" if src.get("changed") else ""))
     for line in board({**r, "problems": bad}, a):           # any failed check, online ones too, rules out a CANDIDATE
         print(line)
+    for u in unchecked:
+        print("UNCHECKED", u)
     for b in bad[:50]:
         print("PROBLEM", b)
     if len(bad) > 50:

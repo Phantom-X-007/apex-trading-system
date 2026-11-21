@@ -28,7 +28,7 @@ testnet account and the mainnet pilot) get their own record in the same chain on
 ledger appends one `fills` line holding, for each source:
 
 - a runner's file (`stack_core/journal.jsonl`, the testnet runner's `testnet/journal.jsonl` and `testnet_fills.jsonl`, `state/mainnet/book/journal.jsonl`;
-  the testnet runner is read from `state/testnet/runner.txt` each hour): first a pin, the sha256 of the file as it is at the switch, then each hour
+  the testnet runner is read from `state/testnet/runner.txt` each hour, and each runner's files are their own source, `testnet_journal@<runner>`): first a pin, the sha256 of the file as it is at the switch, then each hour
   the whole lines it gained, byte for byte. The newest line waits for the next one, because the testnet runner amends the line it just wrote
   (`amend_journal`) and a torn line has no newline yet. If the runner changes its own file afterwards, the next record pins it again with
   `changed` saying so; what it said before stays in the chain.
@@ -59,7 +59,7 @@ python3 ledger_verify.py ledger --files .   # each recorded runner file, as it i
 
 For fills lines the check is that each source follows on from its last record with nothing left out (a file from the byte, an account from the
 millisecond), that no row is outside its window or recorded twice, and, with `--online`, that each account's whole recorded span read again from
-Hyperliquid has exactly the rows the ledger has (Hyperliquid serves an account's most recent 10,000 fills; older ones are left out of that comparison).
+Hyperliquid has exactly the rows the ledger has (Hyperliquid serves an account's most recent 10,000 fills; older ones are left out of that comparison). A history the venue does not answer for is printed as UNCHECKED, not a failure, so a testnet outage cannot rule out a registered book's verdict. Reading stops after 5 minutes an hour (`FILLS_BUDGET_S`); what was not read is in the next window.
 
 It prints `PASS` or `FAIL` and each problem, then the scoreboard: each book's result, the band its backtest implies for the days so far, the forward rule's verdict, and the outside audit's planning range. On the server, `python -m apex.fund.ledger board` prints the same with each book's own scored record beside it, and `python -m apex.hl_scoreboard` includes it.
 

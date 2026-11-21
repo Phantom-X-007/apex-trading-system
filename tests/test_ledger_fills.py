@@ -419,8 +419,8 @@ def test_the_testnet_runner_is_read_each_hour(desk, tmp_path, monkeypatch):
     (tmp_path / "state" / "testnet" / "runner.txt").write_text("stack_max")
     tick(world, acc, T0 + pd.Timedelta(hours=2))
     r = lv.replay(world[0])
-    assert r["problems"] == [] and r["sources"]["testnet_journal"]["file"] == str(tmp_path / "state/hl_core_exec/stack_max/testnet/journal.jsonl")
-    assert r["sources"]["testnet_journal"]["changed"]
+    assert r["problems"] == [] and r["sources"]["testnet_journal@stack_max"]["file"] == str(tmp_path / "state/hl_core_exec/stack_max/testnet/journal.jsonl")
+    assert "testnet_journal@stack_core" in r["sources"] and not r["sources"]["testnet_journal@stack_max"]["changed"]   # each runner its own source
     (tmp_path / "state" / "testnet" / "runner.txt").write_text("../../etc")
     assert "failed" in tick(world, acc, T0 + pd.Timedelta(hours=3))["fills"]["sources"]["testnet_journal"]
 
@@ -462,3 +462,50 @@ def test_a_line_replay_would_refuse_is_never_written(desk, monkeypatch):
     monkeypatch.setattr(L, "code_hash", lambda root=None: {})
     out = tick(world, acc, T0 + pd.Timedelta(hours=1))
     assert out["status"] == "written" and out["fills"]["status"].startswith("refused") and lv.replay(world[0])["problems"] == []
+
+
+# ------------------------------------------------------------------------------------------------ review round 2
+def test_a_venue_that_does_not_answer_online_is_unchecked_not_a_failure(desk):
+    folder = trade_three_hours(desk)
+    _, _, acc = desk
+    acc.down.add("testnet")
+    unchecked = []
+    assert lv.check_accounts(lv.replay(folder)["sources"], acc, unchecked) == [] and len(unchecked) == 3
+
+
+def test_the_status_view_survives_a_name_moved_from_a_file_to_an_account(desk):
+    folder = trade_three_hours(desk)
+    world, files, acc = desk
+    cfg = json.loads((folder / "fills.json").read_text())
+    cfg["sources"]["carry_paper"] = {"venue": "testnet", "address": TESTNET}
+    (folder / "fills.json").write_text(json.dumps(cfg))
+    tick(world, acc, T0 + pd.Timedelta(hours=4))
+    assert isinstance(L.health(folder, T0 + pd.Timedelta(hours=9)), list)
+
+
+def test_no_alarm_for_an_account_with_no_address_yet(desk):
+    world, _, acc = desk
+    cfg = json.loads((world[0] / "fills.json").read_text())
+    cfg["sources"]["mainnet_account"].pop("address")              # mainnet not set up: state/mainnet/config.json has no address
+    (world[0] / "fills.json").write_text(json.dumps(cfg))
+    for h in range(4):
+        tick(world, acc, T0 + pd.Timedelta(hours=h))
+    assert not [x for x in L.health(world[0], T0 + pd.Timedelta(hours=3, minutes=5)) if "mainnet_account" in x]
+
+
+def test_a_slow_venue_costs_only_the_sources_left_when_the_budget_runs_out(desk, monkeypatch):
+    world, _, acc = desk
+    tick(world, acc, T0)
+    monkeypatch.setattr(L, "FILLS_BUDGET_S", -1)
+    out = tick(world, acc, T0 + pd.Timedelta(hours=1))
+    assert out["status"] == "written" and all(v.startswith("not read") for v in out["fills"]["sources"].values())
+
+
+def test_an_empty_ledger_prints_fail_instead_of_raising(tmp_path):
+    (tmp_path / "ledger.jsonl").write_bytes(b"")
+    assert lv.main([str(tmp_path)]) == 1
+
+
+def test_a_forged_text_the_writer_could_not_have_read_is_a_problem_not_a_crash():
+    e = {"seq": 3, "t": "2026-11-08T12:00:00Z", "code": {"x": "y"}, "sources": {"j": {"file": "f", "from": 0, "to": 0, "text": "\ud800", "pin": "0" * 64}}}
+    assert any("not bytes" in x for x in lv.fills_problems(e, {}))
