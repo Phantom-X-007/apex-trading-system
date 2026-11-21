@@ -57,6 +57,7 @@ WATCH = MAINNET / "alive.json"                    # the loop's sign of life: wri
                                                   # (book/last_watch.json, which stack_exec writes before trading, looked alive after a crash)
 HELD = MAINNET / "held.json"                      # the loop's own note that it is holding (account unreadable, testnet twin unhealthy)
 STATE = MAINNET / "quiet_alert.json"
+FALLBACK_STATE = ROOT / "state" / "app" / "quiet_alert.json"  # used if state/mainnet is mounted read-only (Y07)
 
 
 def _err(e: BaseException) -> str:
@@ -116,6 +117,46 @@ def _save(p: Path, d: dict) -> None:
             if not left:
                 raise
             time.sleep(0.05)
+
+
+def _fallback_state_path() -> Optional[Path]:
+    env = os.environ.get("APEX_QUIET_ALERT_STATE", "").strip()
+    if env:
+        return Path(env)
+    return FALLBACK_STATE
+
+
+def _load_state() -> dict:
+    """Read quiet_alert state from STATE, or from FALLBACK_STATE when STATE is absent or older on a read-only mount."""
+    env = os.environ.get("APEX_QUIET_ALERT_STATE", "").strip()
+    if env:
+        return _load(Path(env)) or _load(STATE)
+    primary = _load(STATE)
+    fb_path = _fallback_state_path()
+    same_tree = fb_path is not None and (fb_path.parent == STATE.parent or fb_path.parent.parent == STATE.parent.parent)
+    if fb_path and fb_path != STATE and same_tree:
+        fb = _load(fb_path)
+        if fb:
+            tp, tf = _ts(primary.get("checked")), _ts(fb.get("checked"))
+            if not primary or (tf is not None and (tp is None or tf > tp)):
+                return fb
+    return primary
+
+
+def _save_state(d: dict) -> None:
+    """Persist quiet_alert state to STATE; fall back to FALLBACK_STATE if state/mainnet is mounted read-only (Y07).
+    Prevents a read-only mount from losing episode.alerted and spamming ntfy every minute."""
+    env = os.environ.get("APEX_QUIET_ALERT_STATE", "").strip()
+    if env:
+        _save(Path(env), d)
+        return
+    try:
+        _save(STATE, d)
+    except OSError:
+        fb = _fallback_state_path()
+        if fb is None or fb == STATE:
+            raise
+        _save(fb, d)
 
 
 def _ts(x) -> Optional[pd.Timestamp]:
@@ -197,7 +238,7 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
     positions are unwatched is harmless, a lost one is not."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     notify = notify or _popup
-    st = _load(STATE)
+    st = _load_state()
     ep = st.get("episode") if isinstance(st.get("episode"), dict) else None
     tried = _ts(st.get("tried"))
     may_send = tried is None or _mins(now, tried) >= RETRY_MIN
@@ -282,7 +323,7 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
         out["deadman"] = {**prev_dm, "status": f"left alone: mainnet was armed on {away!r}, not this machine"}     # state file can say one of ours is still waiting
     else:
         out["deadman"] = _deadman(prev_dm, now, is_armed, send, post, delete) if deadman else st.get("deadman") or {}
-    _save(STATE, out)
+    _save_state(out)
     return out
 
 
@@ -325,7 +366,7 @@ def _loops(prev: dict, now: pd.Timestamp, awake: pd.Timestamp, send: Callable[[s
 
 def _tick_deadman(dm: dict, now: pd.Timestamp, is_armed: bool, send: Callable[[str], bool], post: Optional[Callable], delete: Optional[Callable]) -> dict:
     """The hourly tick's own delayed message, refreshed each hour while the quiet_alert loop is not running. Never raises."""
-    url = alert_config.deadman_url(seq=alert_config.TICK_DEADMAN_ID)
+    url = alert_config.deadman_url(seq=alert_config.tick_deadman_id())
     if not url:
         return {"status": "off"}
     sent = _ts(dm.get("sent"))
@@ -337,7 +378,8 @@ def _tick_deadman(dm: dict, now: pd.Timestamp, is_armed: bool, send: Callable[[s
         text = (f"APEX has stopped reporting: this PC, or its internet, went quiet after {now:%H:%M} UTC (no hourly tick since). Alerts from "
                 "the PC cannot reach you meanwhile." + (" Mainnet is ARMED: check the account on app.hyperliquid.xyz." if is_armed else
                                                          " Check the PC is on and online."))
-        post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "warning", "X-Delay": f"{TICK_DEADMAN_AFTER_MIN:.0f}m"}, timeout=15).raise_for_status()
+        hdrs = {"Title": "APEX", "Tags": "warning", "X-Delay": f"{TICK_DEADMAN_AFTER_MIN:.0f}m", **alert_config.ntfy_headers()}
+        post(url, data=text.encode("utf-8"), headers=hdrs, timeout=15).raise_for_status()
         out = {"status": "scheduled", "sent": stamp}
         owed = dm.get("owed")
         if sent is not None and _mins(now, sent) > TICK_DEADMAN_AFTER_MIN:
@@ -354,7 +396,7 @@ def _cancel_tick_deadman(dm: dict, now: pd.Timestamp, delete: Optional[Callable]
     sent = _ts(dm.get("sent"))
     if sent is None or _mins(now, sent) > TICK_DEADMAN_AFTER_MIN:
         return {}
-    url = alert_config.deadman_url(even_if_off=True, seq=alert_config.TICK_DEADMAN_ID)
+    url = alert_config.deadman_url(even_if_off=True, seq=alert_config.tick_deadman_id())
     if not url:
         return {}
     tried = _ts(dm.get("tried"))
@@ -364,7 +406,8 @@ def _cancel_tick_deadman(dm: dict, now: pd.Timestamp, delete: Optional[Callable]
         if delete is None:
             import requests
             delete = requests.delete
-        delete(url, timeout=15).raise_for_status()
+        auth = alert_config.ntfy_headers()
+        (delete(url, headers=auth, timeout=15) if auth else delete(url, timeout=15)).raise_for_status()
         return {}
     except Exception as e:
         return {**dm, "tried": now.isoformat(timespec="seconds"), "error": _err(e)}
@@ -394,7 +437,8 @@ def _deadman(dm: dict, now: pd.Timestamp, is_armed: bool, send: Callable[[str], 
             text = (f"APEX has stopped reporting: this PC, or the watcher on it, went quiet after {now:%H:%M} UTC"
                     + (" with mainnet ARMED. Nothing on the PC may be managing the real account: check it on app.hyperliquid.xyz."
                        if is_armed else ". Its loops and alerts cannot reach you while it is off or offline: check the PC is on and online."))
-            post(url, data=text.encode("utf-8"), headers={"Title": "APEX", "Tags": "warning", "X-Delay": f"{DEADMAN_AFTER_MIN:.0f}m"}, timeout=15).raise_for_status()
+            hdrs = {"Title": "APEX", "Tags": "warning", "X-Delay": f"{DEADMAN_AFTER_MIN:.0f}m", **alert_config.ntfy_headers()}
+            post(url, data=text.encode("utf-8"), headers=hdrs, timeout=15).raise_for_status()
             if sent is not None and not waiting:     # the last one was delivered: the PC or this loop was off for longer than the delay
                 owed = (f"APEX: PC back online after {_span(_mins(now, sent))} of silence (reporting again after {_mins(now, sent):.0f} min)."
                         + (" Mainnet is still armed: check the account." if is_armed else ""))
@@ -410,7 +454,8 @@ def _deadman(dm: dict, now: pd.Timestamp, is_armed: bool, send: Callable[[str], 
         if delete is None:
             import requests
             delete = requests.delete
-        delete(cancel, timeout=15).raise_for_status()
+        auth = alert_config.ntfy_headers()
+        (delete(cancel, headers=auth, timeout=15) if auth else delete(cancel, timeout=15)).raise_for_status()
         return {"status": "cancelled", "at": stamp}
     except Exception as e:                           # no network call here may stop the watch; the next look after RETRY_MIN tries again
         return {**dm, "tried": stamp, "error": _err(e)}
