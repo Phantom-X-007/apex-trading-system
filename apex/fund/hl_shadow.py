@@ -29,6 +29,7 @@ import requests
 
 from .. import forward_bars
 from .. import http_keepalive as keepalive
+from . import close_timing
 from ..hl_data import post
 from ..hl_edge import (PERP_TAKER_BP, RISK_UNIT, SLIP_LARGE_BP, SLIP_SMALL_BP, TARGET_VOL, balanced, carry_positions, delist_mask, delist_penalty, delist_pending,
                        universe)
@@ -769,6 +770,8 @@ def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
     if not p.exists():
         return True
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
+    if close_timing.on():                                  # audit Y06, owner's switch: the first tick after the UTC close, then each tick until one finishes
+        return close_timing.rebuild_due(pd.Timestamp(json.loads(p.read_text(encoding="utf-8"))["ran"]), now)
     return (now - pd.Timestamp(json.loads(p.read_text(encoding="utf-8"))["ran"])) >= pd.Timedelta(hours=RUN_EVERY_H)
 
 
@@ -777,6 +780,11 @@ def run(state: Path = STATE, now: Optional[pd.Timestamp] = None, fetch: Optional
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None)
     fetch = fetch or (lambda body: post(body, pause=1.5))
     state.mkdir(parents=True, exist_ok=True)
+    with close_timing.building(state, now):                # switch on only: the loops wait for this build instead of trading the old file
+        return _run(state, now, fetch, get)
+
+
+def _run(state: Path, now: pd.Timestamp, fetch: Callable, get: Callable) -> dict:
     out: dict = {"ran": now.isoformat(timespec="seconds"), "start": str(START.date()), "capital": 0}
     data = refresh_pairs(int(now.timestamp() * 1000), fetch)
     books = {"floor_carry": (fixed_with_margin(data, sorted(CORE))[0], verdict_floor), "hype_carry": (fixed_with_margin(data, ["HYPE"])[0], verdict_yield),

@@ -70,6 +70,11 @@ def test_the_loops_take_their_lock_before_anything_else_runs():
         if name != "mainnet":                                     # the keepalive starts every loop but the real-money one: the owner's launcher only
             assert f'"{name}")' in ps
     assert "apex.live.mainnet" not in ps and '"mainnet"' not in ps
+    # Audit Y13 (2026-11-21): the owner's launcher is named only in the one block that runs it when apex.live.restart_on_boot says due
+    # (tests/test_restart_on_boot.py); the loop itself is still never named, above.
+    start = ps.index("# Opt-in (audit Y13, 2026-11-21)")
+    end = ps.index("\n}\n", start) + 3
+    assert ps[start:end].count("Start-Process") == 1 and "mainnet\\run.ps1" not in ps[:start] + ps[end:]
 
 
 def test_every_lock_name_a_loop_asks_for_is_one_the_module_knows(tmp_path, monkeypatch):

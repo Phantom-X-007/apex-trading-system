@@ -77,6 +77,13 @@ def no_owner_funding_shadow(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_owner_targets_at_close(monkeypatch, tmp_path_factory):
+    """The owner's state/fund/TARGETS_AT_CLOSE must not reach a test: the targets' 20-hour clocks hold unless a test creates the file."""
+    from apex.fund import close_timing as ct
+    monkeypatch.setattr(ct, "SWITCH", tmp_path_factory.mktemp("targets_at_close") / "TARGETS_AT_CLOSE")
+
+
+@pytest.fixture(autouse=True)
 def no_owner_rate_budget(monkeypatch, tmp_path_factory):
     """The shared Hyperliquid request budget (apex.ratelimit, state/ratelimit) must not reach a test: each one starts with a full bucket of
     its own, so a test never waits on the owner's loops and never spends their budget."""
@@ -132,6 +139,28 @@ def _under_real_state(p) -> bool:
     return not any(a == x or a.startswith(x.rstrip(_os.sep) + _os.sep) for x in (_norm(str(y)) for y in _sys.modules[__name__].STATE_WRITE_ALLOW))
 
 
+_readlink = _os.readlink                             # held here: a test may monkeypatch os.readlink (tests/sim/test_dst.py does)
+
+
+def _at_dir_fd(p, fd):
+    """A name relative to a directory descriptor (shutil.rmtree removes os.rmdir("state") inside the folder it holds open) is read
+    against that folder, not the working directory: else a temp folder's own state/ counts as the repository's. Unresolvable: unchanged."""
+    if not isinstance(fd, int) or fd < 0:
+        return p
+    try:
+        s = _os.fsdecode(p)
+        if _os.path.isabs(s):
+            return p
+        try:
+            base = _readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            import fcntl
+            base = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()      # macOS has no /proc
+        return _os.path.join(base, s)
+    except Exception:
+        return p
+
+
 def _audit(event, args):
     if not _GUARD["on"]:
         return
@@ -153,7 +182,12 @@ def _audit(event, args):
                 _NET["hits"].append(str(host))
                 blocked = host                       # raised below, outside this try: inside it the except swallowed it and nothing was blocked
         elif event in ("os.rename", "os.remove", "os.rmdir", "shutil.rmtree", "shutil.move"):
-            for p in [a for a in tuple(args)[:2] if not isinstance(a, int)]:
+            a = tuple(args) + (None, None, None, None)
+            two = event in ("os.rename", "shutil.move")                          # (src, dst[, src_dir_fd, dst_dir_fd]) or (path, dir_fd)
+            for p, fd in ([(a[0], a[2]), (a[1], a[3])] if two else [(a[0], a[1])]):
+                if p is None or isinstance(p, int):
+                    continue
+                p = _at_dir_fd(p, fd)
                 if _under_real_state(p):
                     _GUARD["hits"].append(f"{event} {p!s}")
     except Exception:
@@ -209,6 +243,7 @@ def _hl_core_net_window_reset():
     except Exception:
         yield
         return
-    _hx._net_down_until = 0.0
+    from apex.live import mainnet as _mn                             # the same window for mainnet.info (audit E02)
+    _hx._net_down_until = _mn._net_down_until = 0.0
     yield
-    _hx._net_down_until = 0.0
+    _hx._net_down_until = _mn._net_down_until = 0.0
