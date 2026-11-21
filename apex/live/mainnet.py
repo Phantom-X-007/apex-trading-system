@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -82,7 +83,13 @@ HOLD_ALERT_MIN = 15.0
 DEFAULTS = {"cap_usd": HARD_CAP_USD, "max_dd": 0.10, "max_day": 0.03, "runner": "stack_combo", "address": "", "agent_address": "", "hedge": False,
             "builder": True,
             # Protective stops resting on the exchange (exch_stops.py). Off: no trigger order is built, and the signer refuses one.
-            "exch_stops": False, "exch_stop_pct": xs.STOP_PCT}
+            "exch_stops": False, "exch_stop_pct": xs.STOP_PCT,
+            # The audit's kill-path fixes (2026-11-21, docs/audit/pending_fixes). Each OFF until the owner sets it to the JSON value true:
+            # info_retry (E02) asks a public read again when the venue did not answer; flatten_keeps_stops (E03, E04) leaves the reduce-only
+            # stops resting while a flatten closes the book and when the loop disarms itself with positions open; exch_stop_trail (E05)
+            # never moves a stop away from the price; arm_signed (Y07) counts only an ARMED that arm() wrote as armed.
+            "info_retry": False, "flatten_keeps_stops": False, "exch_stop_trail": False, "arm_signed": False}
+SWITCHES = ("info_retry", "flatten_keeps_stops", "exch_stop_trail", "arm_signed")
 # Builder markets (commodities, indices, FX on the xyz dex; owner, 2026-11-17: "should be in the pilot if it checks out"). Checked that day
 # against mainnet (trading.builder_check): all ten the stack holds are listed, quoted in USDC, with $63k to $6.8M resting within 0.5 % for
 # legs of $57 to $290, and the installed ccxt lists them. They are traded only
@@ -124,6 +131,9 @@ AGENT_EXPIRY_WARN_D = 14.0                       # a readiness line warns when t
 # is seen: two loops on one account (review, 2026-11-18). The rest of the id is fixed by the planner's own id, so a retry still dedupes.
 ORDER_PREFIX = "0x" + hashlib.sha256(b"apex.live.mainnet.order").hexdigest()[:8]
 FOREIGN = STATE / "foreign_fills.json"
+KEY_GUARD = STATE / "KEY_GUARD"                  # audit V03, the owner's switch (a file, OFF while absent): fills with no client id count as foreign
+MANUAL = STATE / "MANUAL"                        # the owner: "I am trading by hand now". Under KEY_GUARD it keeps hand fills unflagged for MANUAL_H
+MANUAL_H = 24.0
 FILLS_LOOKBACK_H = 6.0                           # fills read each pass: the last 6 hours, and never from before the ARMED file's own time
 # Every client order id this machine sends, appended BEFORE the order goes (so a crash cannot leave one of ours unrecorded), kept for
 # SENT_KEEP_D days. A fill under an id that is neither in it nor one of this machine's stops is another loop's (review, 2026-11-18: a
@@ -229,7 +239,7 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
     on the exchange can be set here. The limits are fixed by the owner's decision of 2026-11-16 and change only in code. A cap change
     disarms: the owner arms again at the new figure. The exchange stops can only take risk off, so changing them does not."""
     c = config(path)
-    allowed = {"address", "agent_address", "cap_usd", "exch_stops", "exch_stop_pct", "exch_stop_by_weight", "exch_stop_leg_loss"}
+    allowed = {"address", "agent_address", "cap_usd", "exch_stops", "exch_stop_pct", "exch_stop_by_weight", "exch_stop_leg_loss", *SWITCHES}
     bad = set(updates) - allowed
     if bad:
         raise ValueError(f"not settable here: {', '.join(sorted(bad))}")
@@ -243,6 +253,11 @@ def set_config(updates: dict, path: Path = CONFIG) -> dict:
         if not isinstance(updates["exch_stops"], bool):
             raise ValueError("exch_stops is true or false")
         c["exch_stops"] = updates["exch_stops"]
+    for k in SWITCHES:
+        if k in updates:
+            if not isinstance(updates[k], bool):
+                raise ValueError(f"{k} is true or false")
+            c[k] = updates[k]
     if "exch_stop_pct" in updates:
         c["exch_stop_pct"] = xs.pct_of({"exch_stop_pct": updates["exch_stop_pct"]})       # 10 % to 50 %: see exch_stops.PCT_MIN
     if "exch_stop_by_weight" in updates:                 # the owner's switch (2026-11-20 decision list): each leg's stop sized to lose at most leg_loss
@@ -266,8 +281,44 @@ def arm_phrase(cfg: Optional[dict] = None) -> str:
     return f"ARM MAINNET ${float((cfg or config())['cap_usd']):,.0f}"
 
 
+ARM_KEY = "arm.key"                              # next to ARMED: the secret arm() signs the record with (audit Y07). Never shown or sent
+
+
+def _arm_mac(rec: dict, key: bytes) -> str:
+    body = json.dumps({k: v for k, v in rec.items() if k != "mac"}, sort_keys=True, separators=(",", ":"), default=str)
+    return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
+
+
+def _arm_key(folder: Path, create: bool = False) -> Optional[bytes]:
+    """The signing secret, made on first use (owner-only file mode where the system has one). None when there is none and none is made."""
+    p = Path(folder) / ARM_KEY
+    if create and not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(secrets.token_hex(32))
+        except FileExistsError:
+            pass
+    try:
+        k = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return k.encode() if len(k) >= 32 else None
+
+
 def armed(path: Path = ARMED) -> Optional[dict]:
-    return _load(path) if Path(path).exists() else None
+    """The ARMED record, or None. With arm_signed on (audit Y07, in the config beside it) only a record arm() signed counts: one written by
+    hand, by a script or copied in from elsewhere is not armed, which can only take risk off."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    rec = _load(p)
+    if switch_on("arm_signed", config(p.parent / CONFIG.name)):
+        key = _arm_key(p.parent)
+        if key is None or not hmac.compare_digest(str(rec.get("mac") or ""), _arm_mac(rec, key)):
+            return None
+    return rec
 
 
 def host_id(env: Mapping[str, str] = os.environ) -> str:
@@ -374,6 +425,15 @@ def arm(phrase: str, now: Optional[pd.Timestamp] = None, by: str = "owner", post
         raise ValueError("not ready: " + "; ".join(i["label"] for i in blocking))
     # host: which machine armed. one_pass and the signer refuse an ARMED made on another one (armed_elsewhere).
     rec = {"at": (now or pd.Timestamp.now(tz="UTC")).isoformat(), "by": by, "cap_usd": cfg["cap_usd"], "runner": cfg["runner"], "host": host_id()}
+    try:                                             # signed whatever arm_signed says, so switching it on later needs no new arming
+        (ARMED.parent / ARM_KEY).unlink(missing_ok=True)       # a new secret at every arming: no earlier record (a disarmed one) verifies
+        key = _arm_key(ARMED.parent, create=True)
+    except OSError:
+        key = None
+    if key is not None:
+        rec["mac"] = _arm_mac(rec, key)
+    elif switch_on("arm_signed", cfg):
+        raise ValueError(f"could not make or read {ARMED.parent / ARM_KEY}: with arm_signed on an unsigned ARMED would not count")
     _save(ARMED, rec)
     return rec
 
@@ -383,16 +443,52 @@ def disarm(why: str = "owner") -> bool:
         return False
     dst = ARMED.with_name(f"ARMED.disarmed_{pd.Timestamp.now(tz='UTC'):%Y%m%dT%H%M%S}")
     shutil.move(str(ARMED), str(dst))
+    try:                                             # audit Y07: the disarmed record, copied back, must not verify
+        (ARMED.parent / ARM_KEY).unlink(missing_ok=True)
+    except OSError:
+        pass
     with open(dst, "a", encoding="utf-8") as f:
         f.write(f"\n# disarmed: {why}\n")
     return True
 
 
 # ------------------------------------------------------------------------------------------------ public reads (no key)
-def info(body: dict, post: Callable = requests.post):
-    r = post(MAINNET_API + "/info", json=body, timeout=15)
-    r.raise_for_status()
-    return r.json()
+INFO_RETRY_S = (1.0, 3.0)        # audit E02 / OMS M3, with info_retry on: a read the venue did not answer is asked again after these pauses
+NET_DOWN_S = 60.0                # once a read failed on the connection through every try, the next reads for this long are not retried
+_net_down_until = 0.0            # time.monotonic(); while the line is down a pass fails as fast as before instead of 49 s a read
+
+
+def switch_on(key: str, cfg: Optional[dict] = None) -> bool:
+    """One of SWITCHES, on only as the JSON value true (as exch_stops.switched_on). A config that cannot be read counts as off."""
+    try:
+        return (cfg if cfg is not None else config()).get(key) is True
+    except Exception:
+        return False
+
+
+def info(body: dict, post: Callable = requests.post, pause: Optional[Callable] = None):
+    """A public read of the info endpoint (never an order: those go through ccxt and the signer). With info_retry on (audit E02), a 429,
+    a 5xx, a timeout or a dropped connection is asked again after INFO_RETRY_S, so one lost answer no longer costs a limit or flatten
+    pass five minutes (a FLATTEN made about 50 reads in a row before its first close). Another 4xx is never retried. The config is read
+    only when a read fails: the answer that comes first time goes through exactly as before."""
+    global _net_down_until
+    for wait in INFO_RETRY_S + (None,):
+        try:
+            r = post(MAINNET_API + "/info", json=body, timeout=15)
+            r.raise_for_status()
+            return r.json()
+        except requests.HTTPError as e:
+            code = getattr(e.response, "status_code", None)
+            if code is not None and code != 429 and code < 500:
+                raise
+            err, net = e, False
+        except (requests.ConnectionError, requests.Timeout) as e:
+            err, net = e, True
+        if wait is None or not switch_on("info_retry") or (net and time.monotonic() < _net_down_until):
+            if net and wait is None:
+                _net_down_until = time.monotonic() + NET_DOWN_S
+            raise err
+        (pause or time.sleep)(wait)                  # looked up at the call, so a simulated clock applies
 
 
 CLOCK_HEALTH = Path("state/fund/health.json")      # where hl_status.record_clock keeps its measure ("clock": skew_s, at)
@@ -1348,13 +1444,17 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     HALT: no opening order is sent; the limits are still checked every pass and a trip's or a FLATTEN's closing orders still go (review,
     2026-11-18: under HALT nothing ran, so a 10 % fall went unflattened). FLATTEN goes before HALT. Under HALT alone the stops on the
     exchange are left as they rest; under HALT with a FLATTEN or a trip they are cancelled before the book is closed and synced after it
-    (reduce-only stops and cancels can only take risk off)."""
+    (reduce-only stops and cancels can only take risk off). With flatten_keeps_stops on (audit E03) they rest while the book is closed
+    and the sync after it cancels those of the positions closed."""
     from . import stack_exec as se
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     t_start = time.monotonic()
     flush_outbox()                                   # every pass, armed or not: a notice the phone has not taken yet is tried again
     cfg = config()
     if not armed():
+        _tell_once("unsigned_armed", "1" if switch_on("arm_signed", cfg) and ARMED.exists() else "", "APEX mainnet: state/mainnet/ARMED is there but arm() did not write it "
+                   "(it carries no valid signature), so it does not count and nothing trades. Something other than the app wrote it: find out what. "
+                   "Disarm and arm again in the app to arm for real.")
         _stops_left_unarmed()
         return {"status": "off", "reason": "mainnet is not armed"}
     hp = host_problem(env)
@@ -1370,7 +1470,18 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     blocking = [i for i in r["items"] if not i["ok"] and i["key"] not in ("halt", "flat_start", "dry_run", "within_cap", "host", "foreign_stops", "open_orders", "clock")]      # host: checked above
     hard = [i for i in blocking if not is_soft(i)]
     if hard:
-        left = _stops_before_disarm(env, cfg, now, exchange)       # while still armed: once disarmed the signer sends nothing, a cancel included
+        acct = r.get("account")
+        held = sorted(acct.get("positions") or {}) if isinstance(acct, dict) else None       # None: the account was not read
+        if switch_on("flatten_keeps_stops", cfg) and held != []:
+            # Audit E04 (2026-11-21): with positions open, or none known, the reduce-only stops are all that is left protecting them once
+            # the loop disarms, so they stay. Only an account read as flat has its stops cancelled first, as before.
+            left = _stops_left(xs.status(STATE))
+            if left:
+                left += (f" They are left in place because positions are open: {', '.join(held)[:120]}." if held
+                         else " They are left in place because the account could not be read.")
+                xs.remember(STATE, told="disarmed")  # this message says it: the next, unarmed pass does not say it again
+        else:
+            left = _stops_before_disarm(env, cfg, now, exchange)   # while still armed: once disarmed the signer sends nothing, a cancel included
         disarm("readiness failed: " + "; ".join(i["key"] for i in hard))
         why = "; ".join(i["label"] for i in hard)
         _alert(f"APEX MAINNET DISARMED: {why}. Nothing manages the real account now: open it and check its positions.{left}")
@@ -1381,6 +1492,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     _tell_once("foreign_stops", str(fs["detail"]) if fs else "", f"APEX mainnet: {fs['detail']}." if fs else "")    # they block arming, not the armed loop
     if any(i["key"] == "account" for i in soft):     # the exchange did not answer: nothing can be read or sent; try again next pass
         return {"status": "held", "reason": "the mainnet account could not be read; trying again in a few minutes"}
+    if key_guard_on():                               # audit V03: money above the cap is reachable by the API key; told once, nothing else changes
+        wc = next((i for i in r["items"] if i.get("key") == "within_cap"), None)
+        _tell_once("over_cap", "over" if wc is not None and not wc["ok"] else "",
+                   f"APEX mainnet: the account holds more than the cap ({wc['detail'] if wc else ''}). The API wallet's key can trade all of it, "
+                   "not just the cap: move the excess to a wallet the key cannot reach." if wc is not None else "")
     addr, key = env.get("HL_MAINNET_ADDRESS", "").strip(), env.get("HL_MAINNET_AGENT_KEY", "").strip()
     if not key or addr.lower() != cfg["address"].lower():
         return {"status": "off", "reason": "the launcher did not set HL_MAINNET_ADDRESS (matching the app) and HL_MAINNET_AGENT_KEY"}
@@ -1423,8 +1539,11 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     halted, flat = HALT.exists(), FLATTEN.exists()
     closing = flat or (bool(tripped) and tripped != RISK_UNREADABLE)
     t_open = time.monotonic()
-    if closing:                                      # everything is about to be closed: the stops come off first, under HALT too
+    if closing and not switch_on("flatten_keeps_stops", cfg):     # everything is about to be closed: the stops come off first, under HALT too
         _exch_stops(venue, cfg, now, flatten=True)
+    # With flatten_keeps_stops on (audit E03, 2026-11-21) they are not cancelled first. Reduce-only, they cannot add to what the closes
+    # take off, and the sync after the run (it runs whenever the book is being closed) cancels the stop of every position the pass closed
+    # and keeps the rest protected. Cancelled first, a pass cut off after the cancels (the network, a crash) left neither closes nor stops.
     lo = (limits_only or hold or halted) and not flat      # while the testnet twin is unhealthy, or under HALT: the limits and nothing else
     try:
         with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
@@ -1528,13 +1647,27 @@ def _armed_ms() -> Optional[int]:
         return None
 
 
+def key_guard_on() -> bool:
+    return KEY_GUARD.exists()
+
+
+def manual_fresh() -> bool:
+    """state/mainnet/MANUAL exists and was written in the last MANUAL_H hours (its file time)."""
+    try:
+        return (time.time() - MANUAL.stat().st_mtime) < MANUAL_H * 3600
+    except OSError:
+        return False
+
+
 def _foreign_fills(venue, now: pd.Timestamp) -> List[str]:
     """Fills on the account under a client id this machine did not send: another loop is trading this account. Read for the last
     FILLS_LOOKBACK_H hours, and only from the ARMED file's own time and the start of this machine's record of what it sent (SENT): what
     filled before this machine was armed (the old machine's last orders after a move, or this machine's own under an earlier name) is not
     judged. A fill is this machine's when its id is in SENT, or is one of this machine's stops (its tag), or a legacy stop this machine's
-    stop record holds. A fill with no id is the owner's by hand and is not flagged. Each new one writes HALT and tells the owner; one
-    already reported does not again, so lifting HALT is the owner's call. Returns the ids newly found. Never raises."""
+    stop record holds. A fill with no id is the owner's by hand and is not flagged, unless KEY_GUARD is in place (audit V03): then a fill
+    with no id while armed is foreign too (an order sent with a stolen API key need carry none), except while MANUAL is fresh and for a
+    liquidation, which no one placed. Each new one writes HALT and tells the owner; one already reported does not again, so lifting HALT
+    is the owner's call. Returns the ids newly found (a fill with no id as "no-id:" and its trade id). Never raises."""
     fn = getattr(venue, "recent_fills", None)
     if not callable(fn):
         return []
@@ -1552,30 +1685,41 @@ def _foreign_fills(venue, now: pd.Timestamp) -> List[str]:
         mine_legacy |= remembered
         seen = _load(FOREIGN)
         known = set(seen.get("cloids") or [])
+        guard = key_guard_on() and not manual_fresh()
+
+        def ident(f) -> str:
+            c = str(f.get("cloid") or "").lower()
+            return c or "no-id:" + str(f.get("tid") or f.get("hash") or f.get("oid") or f.get("time"))
 
         def theirs(f) -> bool:
             c = str(f.get("cloid") or "").lower() if isinstance(f, dict) else ""
-            if not c:
-                return False                         # no id: placed by hand
+            if not c and not (guard and isinstance(f, dict) and not f.get("liquidation")):
+                return False                         # no id: placed by hand (or a liquidation)
             try:
                 if int(f.get("time")) < cutoff:
                     return False
             except (TypeError, ValueError):
                 pass                                 # no time: judged, as the safe side
-            if c in ours or (xs.is_own_stop(c) and not xs.is_legacy_stop(c)) or (xs.is_legacy_stop(c) and c in mine_legacy):
+            if c and (c in ours or (xs.is_own_stop(c) and not xs.is_legacy_stop(c)) or (xs.is_legacy_stop(c) and c in mine_legacy)):
                 return False
             return True
-        new = sorted({str(f.get("cloid")).lower() for f in fills if theirs(f)} - known)
+        new = sorted({ident(f) for f in fills if theirs(f)} - known)
         _foreign_check_ok(True)
         if not new:
             return []
         STATE.mkdir(parents=True, exist_ok=True)
         if not HALT.exists():
-            HALT.write_text(f"{now.isoformat()}Z another loop's orders on this account ({len(new)} fills under ids this machine did not send)\n", encoding="utf-8")
+            HALT.write_text(f"{now.isoformat()}Z orders this machine did not send on this account ({len(new)} fills: another loop's ids, or none)\n", encoding="utf-8")
         _save(FOREIGN, {"cloids": sorted(known | set(new))[-500:], "last": now.isoformat(), "host": host_id()})
-        _alert(f"APEX MAINNET HALTED: {len(new)} fill(s) on the account carry client ids this machine ({host_id()!r}) did not send: ANOTHER machine "
-               "or an older copy of the loop may be trading this account. HALT is in place here (limits still run, nothing new opens). Stop the "
-               "other loop, check the account, then lift HALT.")
+        bare = sum(1 for c in new if c.startswith("no-id:"))
+        if bare:
+            _alert(f"APEX MAINNET HALTED: {bare} fill(s) on the account carry no client id while the loop is armed: an order placed by hand, or by "
+                   "someone holding the API wallet's key. HALT is in place here (limits still run, nothing new opens). If it was not you, revoke "
+                   "the API wallet on app.hyperliquid.xyz now. To trade by hand without this, create state/mainnet/MANUAL first (it counts for 24 h).")
+        if len(new) > bare:
+            _alert(f"APEX MAINNET HALTED: {len(new) - bare} fill(s) on the account carry client ids this machine ({host_id()!r}) did not send: ANOTHER machine "
+                   "or an older copy of the loop may be trading this account. HALT is in place here (limits still run, nothing new opens). Stop the "
+                   "other loop, check the account, then lift HALT.")
         return new
     except Exception as e:                           # a read that failed finds nothing this pass; the next pass reads again
         _foreign_check_ok(False, e)
