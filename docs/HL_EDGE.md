@@ -5821,3 +5821,11 @@ Trial count goes to 310.
   notices (25 event articles, 43 tickers; development 1 eligible event). The parser is being fitted to the real articles; the study counts
   as no result until it runs.
 
+### Result, 2026-11-21 07:22 UTC: `futures_delist` (140) FAILS development
+
+Amendments before any return was read (each dated in the draft's build notes): parsers fitted to the real notices; Binance's fundingRate
+archive fetched for every bar month; events with no funding record anywhere for their whole hold dropped and listed (ICPUSDT and TLMUSDT,
+both 2022-06-02; the archive has no 2022-06 file for either). Development 2022-03..2024-12: 31 events on 13 release days; mean net
+-0.047 % an event (t -1.09), a day late -0.059 %, double cost -0.059 %; other-coins control -0.026 % (sd 0.026 %), same-coin-earlier
+control -0.015 %. Shorting into Binance's compulsory close earns nothing net of cost. Holdout (21 events) stays unopened.
+
