@@ -14,9 +14,16 @@ line is stamped, nobody, its owner included, can change it, or any line before i
 
 Books: hl_core, registered 2026-11-05, and full_stack_b, the stack fixed before its holdout was opened (docs/HL_EDGE.md section 25). Paper only:
 no orders, no keys, no account. Reads the targets the scoring writes and changes nothing about how they are made.
+
+Fills (audit Y11): OFF unless <ledger folder>/fills.json exists (python -m apex.fund.ledger fills-on writes it). Then, after each hour line and
+under the same lock, one "fills" line records what the books that trade did since the last one: each runner journal or fills file named there
+(the whole lines added, byte for byte) and each account (its fills, funding and transfers as Hyperliquid lists them, by public address, no
+key). It is stamped like any line. A source that cannot be read is left for the next hour, which then covers both; nothing here can cost the
+hour line, which is written first. Delete fills.json to stop; what was recorded stays.
 """
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import json
@@ -44,6 +51,11 @@ H_MS = 3600_000
 FUNDING_GRACE_H = 2                    # a settlement still absent this long after its hour is the venue's record (a halt), not a short answer
 UPGRADE_AFTER_H = 3                    # Bitcoin takes a few blocks; asking sooner only gets "pending"
 UPGRADES_PER_RUN = 24
+FILLS = "fills.json"                   # in the ledger folder: the fills switch and its sources (audit Y11). Absent: the ledger writes as before
+FILLS_BUDGET_S = 5 * 60                # reading stops after this, so a slow venue costs one hour's fills, never the ledger task's 15 minutes
+VENUE_LAG_S = 60                       # an account's window ends this far before the line: a fill being booked at the venue is taken next hour
+TESTNET_RUNNER = Path("state/testnet/runner.txt")         # the runner the testnet copy runs (fund_tick reads it the same way)
+MAINNET_CONFIG = Path("state/mainnet/config.json")        # the mainnet account's public address ("address"); never the launcher or a key
 INPUT_DIRS = (Path("data/unlocks"),)   # the schedules the unlock books read: kept as they were on each day, which nothing else does
 CODE = ("apex/fund/hl_shadow.py", "apex/fund/xyz_shadow.py", "apex/live/stack_exec.py", "apex/live/hl_core_exec.py", "apex/hl_xyz.py", "apex/hl_supply.py",
         "apex/hl_size.py", "apex/hl_pm.py", "apex/hl_edge.py", "apex/hl_search2.py", "apex/hl_onchain.py", "apex/portfolio.py", "apex/data/unlocks.py",
@@ -354,7 +366,7 @@ def gather(prev_entry: dict, reg: dict, targets: Dict[str, dict], now: pd.Timest
 
 
 def last_hour_t(folder: Path) -> Optional[str]:
-    """Time of the newest registration or hour line. A registry line is not an hour: it must not push the next hour line back."""
+    """Time of the newest registration or hour line. A registry or fills line is not an hour: it must not push the next hour line back."""
     p = Path(folder) / "ledger.jsonl"
     if not p.exists():
         return None
@@ -362,7 +374,7 @@ def last_hour_t(folder: Path) -> Optional[str]:
     raw = raw[:raw.rfind(b"\n") + 1]
     for x in reversed([x for x in raw.split(b"\n") if x]):
         e = json.loads(x)
-        if e.get("kind") != "registry":
+        if e.get("kind") not in ("registry", "fills"):
             return e["t"]
     return None
 
@@ -378,11 +390,12 @@ def due(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> bool:
 LOCK_WAIT_S = 900.0
 
 
-def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable = post, send: Callable = _send, wait: float = LOCK_WAIT_S) -> dict:
+def run(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, fetch: Callable = post, send: Callable = _send, wait: float = LOCK_WAIT_S,
+        account: Optional[Callable] = None) -> dict:
     """One writer at a time. On 2026-11-13 a run by hand and the hourly tick both wrote seq 114, and the second's time-stamps
     replaced the first's (the hand-made line was removed, see state/ledger_removed). A second writer now waits, then finds
     the hour done."""
-    return _locked(folder, wait, lambda: _run(Path(folder), now, fetch, send))
+    return _locked(folder, wait, lambda: _run(Path(folder), now, fetch, send, account or account_post))
 
 
 def _locked(folder: Path, wait: float, work: Callable) -> dict:
@@ -442,7 +455,9 @@ def registry_change(folder: Path, add_books: Dict[str, dict], reason: str, now: 
     return _locked(folder, wait, work)
 
 
-def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Callable) -> dict:
+def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Callable, account: Callable = None) -> dict:
+    import time as _time
+    began = _time.monotonic()
     now = pd.Timestamp.now(tz="UTC") if now is None else (now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC"))
     now = now.floor("s")
     iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -460,7 +475,9 @@ def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Calla
     if r["problems"]:                                          # never build on a record that does not check: someone must look
         return {"status": "refused", "problems": r["problems"][:5]}
     reg, prev = r["registry"], r["entries"][-1]
-    prev_hour = [e for e in r["entries"] if e.get("kind") != "registry"][-1]     # a registry line holds no prices: funding and borrow run from the hour line before it
+    if lv.ts(prev["t"]) >= now.timestamp():                   # a fills or registry line already holds this second or later: a line here would break the order
+        return {"status": "not_due"}
+    prev_hour = lv.hours_only(r["entries"])[-1]            # a registry or fills line holds no prices: funding and borrow run from the hour line before it
     books = {b: (p[-1][2] if p[-1][2] is not None else lv.start_book(reg)) for b, p in r["paths"].items()}
     targets = {b: read_targets(spec, now.tz_localize(None)) for b, spec in reg["books"].items()}
     inp = gather(prev_hour, reg, targets, now, fetch, books)
@@ -485,7 +502,160 @@ def _run(folder: Path, now: Optional[pd.Timestamp], fetch: Callable, send: Calla
         upgraded = upgrade(folder, hashes, now.timestamp(), send)
     except (OSError, ValueError, IndexError) as e:             # a late proof is fetched next hour; it must not cost this line
         upgraded = f"failed: {type(e).__name__}"
-    return {"seq": seq, "status": "written", "equity": {b: round(x["equity"], 2) for b, x in out_books.items()}, "anchors": anchors, "upgraded": upgraded}
+    out = {"seq": seq, "status": "written", "equity": {b: round(x["equity"], 2) for b, x in out_books.items()}, "anchors": anchors, "upgraded": upgraded}
+    cfg = fills_config(folder)
+    if cfg is not None:                                        # the switch: without fills.json nothing below runs and the ledger is as before
+        t = now + pd.Timedelta(seconds=max(1, math.ceil(_time.monotonic() - began)))     # after the hour line, by the time it took
+        try:
+            out["fills"] = fills_line(folder, r["sources"], cfg, seq, lv.line_hash(raw), t, account, send)
+        except Exception as e:                                 # the hour line is written and stamped: a fills failure must not undo or block it
+            out["fills"] = {"status": f"failed: {type(e).__name__}: {str(e)[:160]}"}
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ fills (audit Y11)
+def fills_config(folder: Path) -> Optional[Dict[str, dict]]:
+    """The sources fills.json names, or None when the switch is off (no file). A file that does not parse is off too, and says so."""
+    p = Path(folder) / FILLS
+    if not p.exists():
+        return None
+    try:
+        src = json.loads(p.read_text(encoding="utf-8")).get("sources")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {str(k): v for k, v in src.items() if isinstance(v, dict) and "@" not in str(k)} if isinstance(src, dict) else {}   # "@" is the per-runner suffix
+
+
+def account_post(venue: str, body: dict):
+    """One read of a venue's public info endpoint. Mainnet through the shared rate-limited reader, the testnet on its own host."""
+    if venue == "mainnet":
+        return post(body)
+    import requests
+    r = requests.post(lv.VENUE_INFO[venue], json=body, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+
+def address_of(spec: dict) -> str:
+    """An account's public address: the one fills.json gives, else the testnet's from HL_TESTNET_ADDRESS (as ledger_recon reads it) or the mainnet's
+    from state/mainnet/config.json. Never anything derived from a key."""
+    a = str(spec.get("address") or "").strip()
+    if not a and spec.get("venue") == "testnet":
+        a = os.environ.get("HL_TESTNET_ADDRESS", "").strip()
+    if not a and spec.get("venue") == "mainnet" and MAINNET_CONFIG.exists():
+        a = str(json.loads(MAINNET_CONFIG.read_text(encoding="utf-8")).get("address") or "").strip()
+    return a
+
+
+def testnet_runner() -> str:
+    """The runner the testnet copy runs, from state/testnet/runner.txt as fund_tick reads it; checked against the known names before it names a path."""
+    from .. import runner_names as rn
+    rt = TESTNET_RUNNER
+    runner = rt.read_text(encoding="utf-8").strip() if rt.exists() else "stack_core"
+    if runner not in rn.STACK_RUNNERS:
+        raise ValueError(f"state/testnet/runner.txt names no known runner ({runner[:40]!r})")
+    return runner
+
+
+def file_record(spec: dict, old: Optional[dict]) -> Optional[dict]:
+    """The whole lines a file gained since its last record. First seen, changed by its writer since (it no longer starts with what the ledger
+    holds), or another file under the same name, it starts again: a pin, the sha256 of its bytes so far, and nothing copied; what follows is.
+    The newest line waits for the one after it: the testnet runner amends the line it just wrote in place (stack_testnet.amend_journal),
+    and a torn line has no newline yet. {testnet_runner} in the path is the runner state/testnet/runner.txt names now."""
+    path = spec["file"].replace("{testnet_runner}", testnet_runner()) if "{testnet_runner}" in spec["file"] else spec["file"]
+    p = Path(path)
+    if not p.exists():
+        return None
+    raw = p.read_bytes()
+    whole = raw[:raw.rfind(b"\n") + 1]
+    final = whole[:whole.rfind(b"\n", 0, len(whole) - 1) + 1] if whole else b""
+    if old is None or old.get("file") != path or not lv.file_matches(old, raw):
+        rec = {"file": path, "from": len(final), "to": len(final), "text": "", "pin": hashlib.sha256(final).hexdigest()}
+        if old is not None:
+            rec["changed"] = ("another file under this name" if old.get("file") != path else
+                              "the file no longer starts with what the ledger holds of it") + ", so it starts again with a new pin"
+        return rec
+    if len(final) <= old["to"]:
+        return None
+    return {"file": path, "from": old["to"], "to": len(final), "text": final[old["to"]:].decode("utf-8", "surrogateescape")}
+
+
+def venue_record(spec: dict, old: Optional[dict], t_ms: int, account: Callable) -> Optional[dict]:
+    """An account's fills, funding and transfers in (the last record's end, t_ms - VENUE_LAG_S], and its positions and value as read now."""
+    venue, address = spec.get("venue"), address_of(spec)
+    if venue not in lv.VENUE_INFO or not address:
+        raise ValueError(f"no {venue} address: set it in {FILLS}" + (" or HL_TESTNET_ADDRESS" if venue == "testnet" else ""))
+    if old is not None and old["address"].lower() != address.lower():
+        raise ValueError("the account changed since its last record: give the new one its own source name")
+    t1 = t_ms - VENUE_LAG_S * 1000
+    t0 = old["to_ms"] if old is not None else int(spec.get("since_ms") or t1 - H_MS)
+    if t1 <= t0:
+        return None
+    rows = {k: lv.account_rows(account, venue, k, address, t0, t1) for k in lv.ACCOUNT_TYPES}
+    st = account(venue, {"type": "clearinghouseState", "user": address}) or {}
+    spot = account(venue, {"type": "spotClearinghouseState", "user": address}) or {}
+    state = {"accountValue": (st.get("marginSummary") or {}).get("accountValue"),
+             "positions": {p["position"]["coin"]: p["position"]["szi"] for p in st.get("assetPositions") or [] if p.get("position")},
+             "spot": {b["coin"]: b["total"] for b in spot.get("balances") or [] if b.get("coin")}}
+    return {"venue": venue, "address": address, "from_ms": t0, "to_ms": t1, **rows, "state": state}
+
+
+def fills_line(folder: Path, recorded: Dict[str, dict], cfg: Dict[str, dict], seq: int, prev_hash: str, t: pd.Timestamp,
+               account: Callable, send: Callable) -> dict:
+    """One fills line after the hour line seq, every source on its own: one that cannot be read is named and taken next hour."""
+    import time as _time
+    t_ms = int(t.timestamp() * 1000)
+    stop = _time.monotonic() + FILLS_BUDGET_S
+    got, status = {}, {}
+    for name, spec in sorted(cfg.items()):
+        if _time.monotonic() > stop:
+            status[name] = f"not read: the fills step's {FILLS_BUDGET_S} s were used up; next hour's window covers it"
+            continue
+        try:
+            if "{testnet_runner}" in str(spec.get("file", "")):     # each runner's journal is its own source: a switch never cuts one short or joins two
+                runner = testnet_runner()
+                name, spec = f"{name}@{runner}", {**spec, "file": spec["file"].replace("{testnet_runner}", runner)}
+            rec = file_record(spec, recorded.get(name)) if "file" in spec else venue_record(spec, recorded.get(name), t_ms, account)
+        except Exception as e:                                 # requests, json and the venue raise many types: this source waits for next hour
+            status[name] = f"failed: {type(e).__name__}: {str(e)[:120]}"
+            continue
+        if rec is not None:                                    # never append what replay would refuse: the ledger would stop for every book
+            bad = lv.fills_problems({"seq": seq + 1, "t": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "code": {"check": "-"}, "sources": {name: rec}},
+                                    {name: copy.deepcopy(recorded[name])} if name in recorded else {})
+            if bad:
+                status[name] = "refused: " + bad[0][:160] + " (give it a new source name in fills.json)"
+                continue
+        status[name] = "recorded" if rec is not None else "nothing new"
+        if rec is not None:
+            got[name] = rec
+    if not got:
+        return {"status": "nothing to record" if cfg else f"{FILLS} names no sources or does not parse", "sources": status}
+    entry = {"seq": seq + 1, "t": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "prev": prev_hash, "kind": "fills", "code": code_hash(), "sources": got}
+    bad = lv.fills_problems(entry, {n: copy.deepcopy(recorded[n]) for n in got if n in recorded})
+    if bad:                                                    # the whole line, as replay will read it: one it would refuse is never written
+        return {"status": "refused: " + bad[0][:200], "sources": status}
+    raw = append(folder, entry)
+    return {"seq": seq + 1, "status": "written", "sources": status, "anchors": stamp(folder, seq + 1, lv.line_hash(raw), send)}
+
+
+def fills_on(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, testnet_address: str = "") -> dict:
+    """Switches fills on with the books that trade: the carry book's paper runner, the testnet runner (state/testnet/runner.txt) and the mainnet
+    pilot, each by its journal, the testnet's fills file, and both accounts. The testnet's public address is written in when given (or found in
+    HL_TESTNET_ADDRESS), as the hourly tick runs without it; the mainnet's is read each hour from state/mainnet/config.json.
+    Each account's record starts at this moment (since_ms), even if its address is only set later: nothing traded after the switch is left out."""
+    addr = (testnet_address or os.environ.get("HL_TESTNET_ADDRESS", "")).strip()
+    if addr and not (addr.startswith("0x") and len(addr) == 42 and all(c in "0123456789abcdefABCDEF" for c in addr[2:])):
+        raise SystemExit("the testnet address is not a 0x address")
+    since = int((pd.Timestamp.now(tz="UTC") if now is None else now).timestamp() * 1000)
+    cfg = {"sources": {"carry_paper": {"file": "state/hl_core_exec/stack_core/journal.jsonl"},
+                       "testnet_journal": {"file": "state/hl_core_exec/{testnet_runner}/testnet/journal.jsonl"},
+                       "testnet_fills": {"file": "state/hl_core_exec/{testnet_runner}/testnet_fills.jsonl"},
+                       "testnet_account": {"venue": "testnet", "since_ms": since, **({"address": addr} if addr else {})},
+                       "mainnet_journal": {"file": "state/mainnet/book/journal.jsonl"},
+                       "mainnet_account": {"venue": "mainnet", "since_ms": since}}}
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    write_whole(Path(folder) / FILLS, json.dumps(cfg, indent=1).encode("utf-8"))
+    return cfg
 
 
 # ------------------------------------------------------------------------------------------------ views
@@ -524,7 +694,15 @@ def health(folder: Path = ROOT, now: Optional[pd.Timestamp] = None) -> List[str]
     age = (now - pd.Timestamp(e["t"])) / pd.Timedelta(hours=1)
     if age > 2:
         out.append(f"the forward ledger has not written for {age:.0f} hours. Those hours cannot be recorded afterwards")
-    bad = lv.replay(Path(folder))["problems"]
+    r = lv.replay(Path(folder))
+    bad = r["problems"]
+    for name, spec in sorted((fills_config(folder) or {}).items()):     # fills on: an account is recorded every hour, so one that is not has stopped
+        src = r.get("sources", {}).get(name)
+        if "venue" not in spec or (src is not None and "venue" not in src) or not address_of(spec):
+            continue                                           # a file, a name refused for changing kind, or no address yet (mainnet not set up)
+        since = src["to_ms"] if src is not None else int(spec.get("since_ms") or 0)
+        if now.timestamp() * 1000 - since > 3 * H_MS:
+            out.append(f"the forward ledger has not recorded the {name} account for over 3 hours: the run's output names why (an address missing from {FILLS}?)")
     if bad:
         out.append(f"the forward ledger does not check, so it has stopped adding lines: {bad[0]}")
     if not list((Path(folder) / "anchors").glob(f"{e['seq']:06d}.*.tsr")):
@@ -539,6 +717,11 @@ if __name__ == "__main__":
         sys.exit(lv.main(sys.argv[2:] or [str(ROOT)]))
     elif sys.argv[1:] == ["write"]:                           # the hourly tick calls run(); by hand it must be asked for
         print(json.dumps(run(), indent=1, default=str))
+    elif sys.argv[1:] == ["head"]:                            # the newest line, for whoever keeps heads outside (audit Y10): ledger_verify --held checks them
+        r = lv.replay(ROOT, pin=False)
+        print(f"{len(r['hashes']) - 1} {r['hashes'][-1]} {r['entries'][-1]['t']}" if r["hashes"] else "no ledger")
+    elif sys.argv[1:2] == ["fills-on"] and len(sys.argv) <= 3:   # the owner's switch for fills lines (audit Y11); delete state/ledger/fills.json to stop
+        print(json.dumps(fills_on(testnet_address=(sys.argv[2:] or [""])[0]), indent=1))
     else:
-        print("usage: python -m apex.fund.ledger board | verify [folder] | write   (write appends this hour's line)", file=sys.stderr)
+        print("usage: python -m apex.fund.ledger board | verify [folder] | write | head | fills-on [testnet address]   (write appends this hour's line)", file=sys.stderr)
         sys.exit(2)

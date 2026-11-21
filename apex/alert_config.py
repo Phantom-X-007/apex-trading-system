@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Dict, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 FILE = ROOT / "state" / "app" / "alerts.json"
@@ -50,13 +51,41 @@ def heartbeat_url(path: Path = None) -> str:
     return os.environ.get("APEX_HEARTBEAT_URL", "").strip() or str(load(path).get("heartbeat_url") or "").strip()
 
 
+def ntfy_headers(path: Path = None) -> Dict[str, str]:
+    """Audit V08: optional ntfy Bearer access token from APEX_NTFY_TOKEN or state/app/alerts.json['token']."""
+    tok = os.environ.get("APEX_NTFY_TOKEN", "").strip() or str(load(path).get("token") or "").strip()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def deadman_id(path: Path = None) -> str:
+    """Audit V08: per-install dead-man sequence id when configured, else the default DEADMAN_ID."""
+    val = str(load(path).get("deadman_id") or "").strip()
+    return val or DEADMAN_ID
+
+
+def tick_deadman_id(path: Path = None) -> str:
+    """Audit V08: per-install hourly-tick dead-man sequence id when configured, else TICK_DEADMAN_ID."""
+    val = str(load(path).get("tick_deadman_id") or "").strip()
+    return val or TICK_DEADMAN_ID
+
+
+def ensure_deadman_ids(cfg: dict) -> dict:
+    """Populate unguessable per-install dead-man sequence ids on an alert config (Audit V08)."""
+    out = dict(cfg)
+    if not str(out.get("deadman_id") or "").strip():
+        out["deadman_id"] = "apex-dm-" + secrets.token_hex(8)
+    if not str(out.get("tick_deadman_id") or "").strip():
+        out["tick_deadman_id"] = "apex-dmt-" + secrets.token_hex(8)
+    return out
+
+
 def deadman_on(path: Path = None) -> bool:
     """The off-machine dead-man is on: a topic is saved and "deadman" is not switched off (false). ON by default since lane E1."""
     c = load(path)
     return bool(c.get("topic")) and c.get("deadman") is not False
 
 
-def deadman_url(path: Path = None, even_if_off: bool = False, seq: str = DEADMAN_ID) -> str:
+def deadman_url(path: Path = None, even_if_off: bool = False, seq: Optional[str] = None) -> str:
     """Where the off-machine dead-man message is scheduled, replaced and cancelled: <server>/<topic>/<seq> (ntfy's documented
     dead man's switch, docs.ntfy.sh/publish "Scheduled delivery", read 2026-11-17). Built only from the ntfy topic saved here, never from
     APEX_ALERT_URL, which may point at something that is not ntfy. Empty when there is no topic or "deadman" is false; even_if_off gives
@@ -64,7 +93,8 @@ def deadman_url(path: Path = None, even_if_off: bool = False, seq: str = DEADMAN
     c = load(path)
     if not c.get("topic") or not (even_if_off or c.get("deadman") is not False):
         return ""
-    return f"{(c.get('server') or 'https://ntfy.sh').rstrip('/')}/{c['topic']}/{seq}"
+    use_seq = seq if seq is not None else (str(c.get("deadman_id") or "").strip() or DEADMAN_ID)
+    return f"{(c.get('server') or 'https://ntfy.sh').rstrip('/')}/{c['topic']}/{use_seq}"
 
 
 def register_heartbeat(url: str, path: Path = None) -> dict:

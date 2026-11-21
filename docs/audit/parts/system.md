@@ -135,7 +135,8 @@ Severity is for the planned use (real money at $100k-$205k). "Blocks mainnet" me
   Verified: the PASS here proves integrity of what is present, not completeness.
 - Fix: send the genesis hash and each day's newest hash (ledger_verify prints it) to a party who keeps them (the Intafaced board, an
   auditor's mailbox) or publish them (a public repo with OTS stamps); protect the evidence branch (no force push, no deletion).
-  Effort S. Blocks mainnet: no (blocks presenting the record to outsiders). Status: open.
+  Effort S. Blocks mainnet: no (blocks presenting the record to outsiders). Status: built (2026-11-21): `ledger_verify --held` checks any kept head
+  or older ledger.jsonl against the chain; who keeps the heads is the owner's choice (docs/LEDGER.md).
 
 ### Y11 (high for a fund, not for trading): the books that would trade have no tamper-evident record
 - Area: ledger / app. `apex/fund/ledger.py:54-76` (books: hl_core, full_stack_b, paper); `apex/app/data.py:942-957` (the app shows the
@@ -146,7 +147,9 @@ Severity is for the planned use (real money at $100k-$205k). "Blocks mainnet" me
   +1.10 % to 11-19).
 - Fix: register stack_core (paper) in the ledger by a registry line, and add a fills ledger for the mainnet account: each hour, the
   account's fills, funding and equity from the venue's own history, hash-chained and stamped by the same code (ledger_recon already
-  reads them). Effort M. Blocks mainnet: no; blocks "fund" claims. Status: open.
+  reads them). Effort M. Blocks mainnet: no; blocks "fund" claims. Status: built, OFF (2026-11-21): fills lines in the same chain for stack_core's
+  paper journal, the testnet runner's journal and fills and account, and the mainnet journal and account; on with `python -m apex.fund.ledger fills-on`.
+  Registering stack_core as a recomputed book (a registry line with its band) is not done: that is a registration, the owner's.
 
 ### Y12 (medium): the server's hourly loop differs from the PC's in ways that matter
 - Area: deploy. `scripts/hl_tick.py:294, 367-379`; `apex/live/stack_exec.py:1495-1497` vs `apex/live/stack_testnet.py:2126-2160, 2234`.

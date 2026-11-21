@@ -4,8 +4,9 @@ The Executioner turns an approved RiskDecision into orders from the venue's ACTU
 fill is corrected by the next cycle rather than compounded. Reductions go first so they free margin. Client order
 ids are deterministic per cycle, so a retry cannot double-send on a venue that enforces them.
 
-Venues: PaperVenue, and HyperliquidTestnetVenue, which refuses to run on anything but the testnet. There is no
-mainnet venue in this codebase. Going live would be a new class, added only after a book passes the gates.
+Venues here: PaperVenue, and HyperliquidTestnetVenue (which refuses to run on anything but the testnet). The live
+Hyperliquid mainnet venue lives separately in `apex/live/mainnet.py` (`MainnetVenue`) and stays gated behind owner
+arming, readiness checks, and `HARD_CAP_USD` (Audit V13).
 """
 from __future__ import annotations
 
