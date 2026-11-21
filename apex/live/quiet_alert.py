@@ -10,8 +10,8 @@ What it watches
   alive.) With state/mainnet/ARMED in place and no check completed for more than QUIET_MIN (12) minutes the owner is
   told once, by the path every other alert takes (hl_status.popup: the ntfy topic and the screen). A reminder follows an hour later and
   then at doubling gaps up to every six hours, and one all-clear when a check completes again. Nothing is sent while mainnet is not armed.
-  Under HALT the loop does not check limits by design (mainnet.one_pass returns first), so the watch is paused and counts again from the
-  moment HALT is lifted.
+  Under HALT the watch goes on (audit Y01, 2026-11-21): since 2026-11-18 the loop checks its limits under HALT and writes alive.json every
+  pass, and HALT leaves the positions open. (Until then this watch paused under HALT, from when HALT meant no limit check at all.)
 
 Where it runs
   Its own loop, started by the keepalive task, looking every minute:    python -m apex.live.quiet_alert --loop
@@ -218,9 +218,11 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
 
     if not is_armed:
         pass                                         # an open episode ends without a word: the disarm told the owner, and nothing is sent unarmed
-    elif HALT.exists():
-        out.update(status="halted", episode=ep, armed_seen=st.get("armed_seen") or out["checked"], halt_seen=out["checked"])
     else:
+        # HALT does not pause the watch (audit Y01, 2026-11-21): since 2026-11-18 the loop checks its limits under HALT and writes alive.json
+        # every pass (mainnet.one_pass), and HALT leaves every position open. A HALT is written by the loop itself on a foreign fill or a
+        # damaged risk.json, the hours something is wrong: a loop that dies then must be reported like any other.
+        halted = HALT.exists()
         seen = _ts(st.get("armed_seen")) or now
         watch = _ts(_load(WATCH).get("ran"))
         beat = max(t for t in (_ts(_load(ARMED).get("at")) or seen, watch, _ts(st.get("halt_seen"))) if t is not None)
@@ -228,7 +230,7 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
         out.update(armed_seen=seen.isoformat(timespec="seconds"), halt_seen=st.get("halt_seen"), last_watch=watch.isoformat(timespec="seconds") if watch is not None else None,
                    quiet_min=round(age, 1))
         if age <= QUIET_MIN:
-            out["status"] = "ok"
+            out["status"] = "halted" if halted else "ok"
             if ep and ep.get("alerted"):
                 was = _mins(beat, _ts(ep.get("since")) or beat)
                 if watch is None or watch != beat:   # the count restarted (HALT lifted, armed again) and no check has completed yet: no all-clear
@@ -241,7 +243,8 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
             last = _ts(ep.get("last_sent"))
             if not ep.get("alerted"):
                 held = str(_load(HELD).get("why") or "")
-                text = (f"APEX MAINNET LOOP IS QUIET: armed, and no limit check has completed for {age:.0f} min "
+                text = (f"APEX MAINNET LOOP IS QUIET: armed{' and HALTED (positions stay open under HALT)' if halted else ''}, and no limit check "
+                        f"has completed for {age:.0f} min "
                         + (f"(last at {watch:%H:%M} UTC). " if watch is not None and watch == beat else f"(none since {beat:%H:%M} UTC). ")
                         + "The 10 % and 3 % stops are not being checked on this PC. "
                         + (f"The loop last said it was holding: {held[:160]}. " if held else "")

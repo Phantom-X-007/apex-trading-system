@@ -150,16 +150,17 @@ def test_the_loops_own_hold_reason_is_passed_on():
     assert "holding: Mainnet account readable: ConnectionError" in phone.got[0]
 
 
-def test_halt_pauses_the_watch_and_it_counts_again_from_when_halt_is_lifted():
+def test_halt_does_not_pause_the_watch():
+    # Audit Y01 (2026-11-21): this test used to assert that HALT paused the watch ("under HALT the loop does not check limits, by design").
+    # Since 2026-11-18 the loop checks limits under HALT and writes its sign of life every pass, and HALT leaves positions open, so a
+    # silent loop under HALT is reported like any other.
     phone = Phone()
     arm(at(-600))
     watched(at(0))
     qa.HALT.write_text("owner", encoding="utf-8")
-    r = run(phone, range(1, 200))
-    assert r["status"] == "halted" and phone.got == []                       # under HALT the loop does not check limits, by design
-    qa.HALT.unlink()
-    assert run(phone, range(200, 211))["status"] == "ok" and phone.got == []
-    assert qa.check(at(212), phone)["status"] == "quiet" and len(phone.got) == 1
+    assert run(phone, range(1, 12))["status"] == "halted" and phone.got == []
+    r = run(phone, range(12, 20))
+    assert r["status"] == "quiet" and len(phone.got) == 1 and "HALTED" in phone.got[0]
 
 
 def test_the_all_clear_waits_for_a_real_check_not_for_halt_being_lifted():
@@ -170,8 +171,8 @@ def test_the_all_clear_waits_for_a_real_check_not_for_halt_being_lifted():
     qa.HALT.write_text("owner", encoding="utf-8")
     run(phone, range(20, 40))
     qa.HALT.unlink()
-    r = run(phone, range(40, 45))                                            # counting again from 10:39, but no check has completed
-    assert r["status"] == "ok" and r["episode"]["alerted"] and len(phone.got) == 1
+    r = run(phone, range(40, 45))                                            # HALT no longer restarts the count (audit Y01): still quiet
+    assert r["status"] == "quiet" and r["episode"]["alerted"] and len(phone.got) == 1
     watched(at(45))
     r = qa.check(at(45.5), phone)
     assert r["episode"] is None and len(phone.got) == 2 and "completed at 10:45 UTC after 45 min" in phone.got[1]
