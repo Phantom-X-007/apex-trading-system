@@ -8,6 +8,7 @@ import pytest
 from apex import hl_recorder as hr
 
 T = int(pd.Timestamp("2026-11-05 10:00:00").timestamp() * 1000)
+REAL_DISK_OK = hr.disk_ok
 
 
 def trade(tid=1, coin="BTC"):
@@ -45,6 +46,9 @@ class Quiet:
 def _local(tmp_path, monkeypatch):
     monkeypatch.setattr(hr, "LOG", tmp_path / "rec.log")
     monkeypatch.setattr(hr, "MemoryWatch", Quiet)
+    # the 20 GB floor reads the disk under the working directory: on a small disk (a 15 GB /tmp, a CI runner) record() would open no socket
+    # and every feed test here would see nothing. The floor itself is tested below, with a faked disk.
+    monkeypatch.setattr(hr, "disk_ok", lambda *a, **k: True)
 
 
 def _connect(monkeypatch, *sockets):
@@ -109,6 +113,21 @@ def test_a_format_change_cannot_fill_the_disk_with_notes(tmp_path, monkeypatch):
     out = _run(tmp_path, seconds=0.5)
     assert out["bad_messages"] > hr.MAX_BAD_NOTES
     assert hr.LOG.read_text(encoding="utf-8").count("could not read") == hr.MAX_BAD_NOTES
+
+
+def test_the_tape_does_not_start_below_the_free_disk_floor(tmp_path, monkeypatch):
+    monkeypatch.setattr(hr, "disk_ok", REAL_DISK_OK)                      # the real check, over a faked disk
+    monkeypatch.chdir(tmp_path)
+    free = {"gb": hr.MIN_FREE_GB - 0.1}
+    monkeypatch.setattr(hr.shutil, "disk_usage", lambda p: type("U", (), {"free": free["gb"] * 1e9})())
+    assert not hr.disk_ok()
+    free["gb"] = hr.MIN_FREE_GB
+    assert hr.disk_ok()
+    free["gb"] = hr.MIN_FREE_GB - 0.1
+    ws = FakeWS([trade(1)])
+    _connect(monkeypatch, ws)
+    out = _run(tmp_path)
+    assert ws.sent == [] and out["rows"] == 0                             # below the floor no socket is opened and nothing is written
 
 
 def test_a_locked_file_keeps_its_rows_and_writes_the_rest_once(tmp_path):

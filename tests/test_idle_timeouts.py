@@ -62,6 +62,7 @@ def recorder(tmp_path, monkeypatch):
     monkeypatch.setattr(hr, "LOG", tmp_path / "rec.log")
     monkeypatch.setattr(hr, "MemoryWatch", Quiet)
     monkeypatch.setattr(hr, "MAX_BACKOFF_S", 0.01)
+    monkeypatch.setattr(hr, "disk_ok", lambda *a, **k: True)          # the 20 GB floor reads the host's disk (tests/test_hl_recorder_live.py tests it)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(hr.asyncio, "sleep", lambda s: real_sleep(min(s, 0.01)))
     socks = []
