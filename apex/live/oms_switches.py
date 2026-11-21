@@ -15,8 +15,11 @@ from __future__ import annotations
 # planned at (the band's own meaning), and skipped as a venue skip when no new price can be read; a reduction goes at the new price, or at
 # the old one when none can be read. 10 s is the OMS review's figure (docs/OMS_REVIEW_2026-11-20.md, M1): one allMids read is weight 2 of
 # 1,200 a minute and about 0.2 s from the PC; orders run 1.3-5.9 s apart (loop.log), so a pass re-reads every 2-8 orders.
+# The re-read waits at most FRESH_READ_TIMEOUT_S (info()'s own is 15 s), and after a failed one the kept prices are used for MID_MAX_AGE_S
+# without another try, so a hung feed costs one short wait, not one per close of a 50-leg flatten.
 FRESH_MID = False
 MID_MAX_AGE_S = 10.0
+FRESH_READ_TIMEOUT_S = 2.0
 
 # ---------------------------------------------------------------------------------------------------- exit band for the kill switch only
 # Mainnet's closes are IOC within 0.5 % of the mid (desk.execution.MAX_SLIPPAGE); a market maker who pulls quotes past 50 bp makes a

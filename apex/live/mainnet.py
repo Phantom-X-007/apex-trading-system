@@ -836,8 +836,9 @@ def _dry_venue_class():
             return []
 
         def submit(self, o: Order) -> Fill:
+            from ..desk.execution import STALE_SKIP
             f = super().submit(o)
-            if not f.ok and not o.reduce_only and str(f.error or "").startswith((MARGIN_SKIP, NOT_OPENABLE)):
+            if not f.ok and not o.reduce_only and str(f.error or "").startswith((MARGIN_SKIP, NOT_OPENABLE, STALE_SKIP)):
                 self.held_back.append(o.coin)
             if f.ok:
                 q = self.dry_pos.get(o.coin, 0.0) + o.side * float(f.filled_qty)
@@ -1137,6 +1138,22 @@ class MainnetVenue(Venue):
             self._m, self._m_at = m, self.clock()
         return self._m
 
+    def _quick_mids(self, timeout: float) -> Dict[str, float]:
+        """The prices mids() reads, each read given timeout seconds rather than info()'s 15: a close must not wait long on a re-read. A failed
+        builder read leaves the builder prices kept, as mids() leaves them unread."""
+        def read(body):
+            r = self._post(MAINNET_API + "/info", json=body, timeout=timeout)
+            r.raise_for_status()
+            return r.json()
+        m = {k: float(v) for k, v in read({"type": "allMids"}).items() if not k.startswith("@")}
+        want = self._builder()
+        if want:
+            try:
+                m.update({k: float(v) for k, v in read({"type": "allMids", "dex": BUILDER_DEX}).items() if k in want})
+            except (requests.RequestException, ValueError, TypeError, AttributeError):
+                m.update({k: v for k, v in (self._m or {}).items() if k in want and k not in m})
+        return m
+
     def fresh(self, o: Order) -> Tuple[Order, str]:
         """OMS M1 (oms_switches.FRESH_MID): the order priced from a mid no older than MID_MAX_AGE_S, read again when it is older, and why it
         must not go ("" when it may). Off, or with a young mid, the order is returned as it came. An opening with no new price is a
@@ -1152,13 +1169,14 @@ class MainnetVenue(Venue):
             if px is None:                           # a young read without this coin: the order's own price, as before
                 return o, ""
         else:
-            px, old = None, self._m
+            px = None
             if now >= self._mid_retry_at:
-                self._m = None
                 try:
-                    px = self.mids().get(o.coin)
-                except Exception:                    # requests and ccxt raise many types: the prices kept stay, and are not read for a while
-                    self._m, self._mid_retry_at = old, now + sw.MID_MAX_AGE_S
+                    m = self._quick_mids(sw.FRESH_READ_TIMEOUT_S)
+                    self._m, self._m_at = m, self.clock()
+                    px = m.get(o.coin)
+                except Exception:                    # requests and ccxt raise many types: the prices kept stay, and are not read for a
+                    self._mid_retry_at = self.clock() + sw.MID_MAX_AGE_S     # while, counted from the failure (a hung read is one wait)
         try:
             ok = px is not None and math.isfinite(float(px)) and float(px) > 0
         except (TypeError, ValueError):
@@ -1276,7 +1294,7 @@ class MainnetVenue(Venue):
                     return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {use:.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
                                                     "not sent, tried again at the next full pass")
             amount = float(self.ex.amount_to_precision(sym, o.qty))
-            if amount <= 0 or amount * o.mid < MIN_ORDER_USD and not o.reduce_only:
+            if amount <= 0 or amount * min(o.mid, planned) < MIN_ORDER_USD and not o.reduce_only:
                 return Fill(o.coin, False, error="below venue minimum 10")
             price = float(self.ex.price_to_precision(sym, o.mid))
             band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))

@@ -48,6 +48,7 @@ class Mids:
 
 
 def _venue(here, monkeypatch, *books):
+    here.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(here)                                   # mainnet's state/ is relative: this test's own
     M._save(M.ARMED, {"at": "now"})
     feed = Mids(*books)
@@ -72,6 +73,23 @@ def test_m1_on_a_close_after_two_minutes_is_priced_from_a_new_read_not_the_pass_
     clock[0] = 112.0
     assert v.submit(Order("BTC", -1, 0.01, True, 100000.0, "0x1")).ok
     assert _sent(ex) == (97000.0, MAX_SLIPPAGE) and feed.reads == 2
+
+
+def test_m1_the_executioners_own_cutoff_counts_from_execute_so_the_venue_check_is_what_catches_the_pass_start(tmp_path, monkeypatch):
+    """PR #4's cutoff (Executioner(max_mid_age_s=...), cc991eb) starts its clock when execute() starts, not when the mids were read: the
+    watch's read, the account reads and a trip's confirmation come first. With it on and FRESH_MID off, the close below still goes at the
+    pass's first price, 112 s old; with FRESH_MID on it goes at the new one."""
+    from apex.desk.execution import Executioner
+    from apex.desk.risk import RiskDecision
+    for on, want in ((False, 100000.0), (True, 97000.0)):
+        monkeypatch.setattr(sw, "FRESH_MID", on)
+        v, ex, feed, clock = _venue(tmp_path / str(on), monkeypatch, {"BTC": 100000.0}, {"BTC": 97000.0})
+        monkeypatch.setattr(v, "real_account", lambda: (1000.0, {"BTC": 0.01}, 0.1))
+        mids = v.mids()                                                 # the pass's first read, kept for the plan
+        clock[0] = 112.0                                                # execute() starts here
+        Executioner(v, band=0.0, min_notional=1.0, max_mid_age_s=sw.MID_MAX_AGE_S, clock=lambda: clock[0]).execute(
+            RiskDecision(True, {"BTC": 0.0}, cycle_id="c"), 1000.0, {"BTC": 0.01}, mids)
+        assert _sent(ex)[0] == want, on
 
 
 def test_m1_on_a_young_mid_is_not_read_again(tmp_path, monkeypatch):
@@ -106,6 +124,25 @@ def test_m1_on_a_stale_feed_skips_openings_and_never_holds_a_close(tmp_path, mon
     assert v.submit(Order("BTC", -1, 0.01, True, 100000.0, "0x2")).ok and _sent(ex)[0] == 100000.0
     assert feed.reads == 2 and v.mids() == {"BTC": 100000.0}          # the prices kept stay for the rest of the pass
     assert hx.did_its_job({"status": "traded", "fills": [{"ok": False, "error": f.error}], "hedge_gap": 0.0}) is False     # next hour tries again
+
+
+def test_m1_on_a_hung_feed_costs_one_short_wait_not_one_per_close(tmp_path, monkeypatch):
+    """Review round 1: the back-off was counted from before the read, so after info()'s 15 s timeout it had passed and every close of a
+    flatten waited again. The re-read now has FRESH_READ_TIMEOUT_S and the back-off runs from the failure."""
+    monkeypatch.setattr(sw, "FRESH_MID", True)
+    v, ex, feed, clock = _venue(tmp_path, monkeypatch, {"BTC": 100000.0})
+    waits = []
+
+    def hung(url, json=None, timeout=None):
+        waits.append(timeout)
+        clock[0] += timeout                                             # the read hangs for its whole timeout
+        raise requests.Timeout("hung")
+    v._post = hung
+    clock[0] = 30.0
+    for k in range(4):
+        assert v.submit(Order("BTC", -1, 0.01, True, 100000.0, f"0x{k}")).ok
+        clock[0] += 1.3
+    assert waits == [sw.FRESH_READ_TIMEOUT_S] and [a[4] for a in ex.sent] == [100000.0] * 4
 
 
 def test_m1_off_every_order_goes_at_its_planned_mid_as_before(tmp_path, monkeypatch):
@@ -190,6 +227,35 @@ def test_exit_band_on_steps_once_a_window_and_never_back(tmp_path):
         sw_on.undo()
 
 
+def test_exit_band_on_a_fall_in_price_is_not_taken_for_closing(tmp_path, monkeypatch):
+    """Review round 1: progress was the book's value at today's prices, so a 55 % fall with nothing filled read as more than half closed."""
+    monkeypatch.setattr(sw, "EXIT_BAND", True)
+
+    class Falling:
+        exit_slippage = None
+        px = 100.0
+
+        def mids(self):
+            return {"BTC": self.px}
+
+        def account(self):
+            return 1000.0, {"BTC": 10.0}
+    v = Falling()
+    assert se.exit_band(v, tmp_path, NOW) == "0.005"
+    v.px = 45.0
+    assert se.exit_band(v, tmp_path, NOW + pd.Timedelta(minutes=15)) == "0.02"
+
+
+@pytest.mark.parametrize("body", [b"\x00" * 40, b"[1, 2]", b'{"since": "x", "step": 1, "window_at": "2026-11-21T09:00:00+00:00", '
+                                  b'"window_qty": {"BTC": 30}, "window_px": {"BTC": 100}, "steps": {}}', b'{"step": 0}'])
+def test_exit_band_on_a_damaged_record_never_stops_the_flatten_and_gives_the_widest_band(tmp_path, monkeypatch, body):
+    """Review round 1: a torn file, a list, a dated window or a wrong shape raised out of flatten_now before any close went."""
+    monkeypatch.setattr(sw, "EXIT_BAND", True)
+    (tmp_path / se.EXIT_BAND).write_bytes(body)
+    v, out = _flatten_passes(tmp_path, [0])
+    assert out[0][1] == 0.0                                                 # closed at the widest band (5 %), into the 1.5 % book
+
+
 def test_exit_band_the_first_pass_that_is_not_a_flatten_clears_the_record(tmp_path):
     (tmp_path / se.EXIT_BAND).write_text(json.dumps({"since": NOW.isoformat(), "step": 2}))
     X.Setup(tmp_path).go(pd.Timestamp("2026-11-08 09:00"))
@@ -237,6 +303,20 @@ def test_funding_stop_on_the_fast_watch_uses_the_threshold_the_hourly_pass_recor
     assert new == ["ETH"]
     monkeypatch.setattr(sw, "FUNDING_STOP_BY_LEVERAGE", False)
     assert se.funding_stop_update(tmp_path / "off", T0, {"ETH": -1.0}, {"ETH": -0.0003})[1] == []
+
+
+def test_funding_stop_on_a_failed_carry_scale_keeps_the_threshold_last_recorded(tmp_path, monkeypatch):
+    """Review round 1: a carry hook that raised read as 1x, and the threshold sprang back to 0.1 %/h while the 5x legs were still held."""
+    monkeypatch.setattr(sw, "FUNDING_STOP_BY_LEVERAGE", True)
+    u = X.Setup(tmp_path)
+    u.go(T0)
+    u.rate = -0.0005
+
+    def broken(now):
+        raise RuntimeError("allocation unreadable")
+    u.go(T0 + HOUR, carry_scale=AT_5X)                                     # 5x recorded: 0.02 %/h
+    r, _ = u.go(T0 + 2 * HOUR, carry_scale=broken)
+    assert r["trigger"] == "funding stop: ETH at -0.05 %/h"
 
 
 def test_funding_stop_rate_is_the_rule_over_the_multiplier_and_never_looser():
