@@ -1,6 +1,6 @@
 """Pure, deterministic risk-committee and execution guardrails for APEX.
 
-Covers GO_LIVE_CHECKLIST.md B4/B5/B6/B8 and 2026-11-21 audit findings E09, E12, E17, V03, L3, and S10.
+Covers GO_LIVE_CHECKLIST.md B4/B5/B6/B8 and 2026-11-21 audit findings E09, E12, E17, V03, V07, L3, and S10.
 Every function here is pure (no disk I/O, no network, no global mutable state) so it can be property-tested
 exhaustively and wired cleanly into live runners behind owner switches without side effects.
 
@@ -360,3 +360,74 @@ def filter_canonical_spot_pairs(
             continue
         accepted[perp] = spot_tok
     return accepted, rejected
+
+
+# ------------------------------------------------------------------------------------------------ V07: Small-cap manipulation / freeze universe filter
+def filter_manipulation_risk_universe(
+    candidates: Mapping[str, Mapping[str, Any]],
+    *,
+    min_listing_days: float = 30,
+    max_hl_oi_share: float = 0.50,
+    exclude_hyperps: bool = True,
+    enabled: bool = False,
+) -> Tuple[List[str], Dict[str, str]]:
+    """Pure, causal universe screen for single-venue manipulation/freeze tail risk (Audit V07: JELLY/XPL 2025).
+
+    Spec:
+      - Ships OFF by default (`enabled=False`): returns all candidate coin keys unchanged and an empty drop map.
+      - Threshold validation: `min_listing_days` must be finite and >= 0; `max_hl_oi_share` must be finite in [0, 1].
+      - When `enabled=True`, each candidate `(coin, meta)` is evaluated causally using only point-in-time
+        fields supplied in `meta`:
+          1. `is_hyperp`: if `exclude_hyperps=True` and `bool(meta.get("is_hyperp"))` is True -> dropped.
+          2. `listing_days`: must be finite and >= `min_listing_days` (missing/non-finite/younger -> dropped, fail-closed).
+          3. `hl_oi_share`: Hyperliquid's share of global open interest, read directly from `meta["hl_oi_share"]`
+             or computed as `meta["hl_oi"] / meta["global_oi"]` when `global_oi > 0`; must be finite, in [0, 1],
+             and <= `max_hl_oi_share` (missing/invalid/higher -> dropped, fail-closed).
+      - Preserves input iteration order and never mutates `candidates`.
+
+    Returns `(kept, dropped_reasons)` where `kept` is a list of surviving coin symbols and `dropped_reasons`
+    maps each excluded coin symbol to a deterministic semicolon-separated reason string.
+    """
+    min_days = _finite(min_listing_days)
+    max_share = _finite(max_hl_oi_share)
+    if min_days is None or min_days < 0.0:
+        raise ValueError(f"min_listing_days must be finite and >= 0, got {min_listing_days!r}")
+    if max_share is None or not (0.0 <= max_share <= 1.0):
+        raise ValueError(f"max_hl_oi_share must be finite in [0, 1], got {max_hl_oi_share!r}")
+
+    if not enabled:
+        return [str(c) for c in candidates.keys()], {}
+
+    kept: List[str] = []
+    dropped: Dict[str, str] = {}
+    for raw_coin, meta in candidates.items():
+        coin = str(raw_coin)
+        if not isinstance(meta, Mapping):
+            dropped[coin] = "invalid candidate metadata"
+            continue
+        reasons: List[str] = []
+        if exclude_hyperps and bool(meta.get("is_hyperp")):
+            reasons.append("hyperp (pre-market / thin external oracle)")
+        days = _finite(meta.get("listing_days"))
+        if days is None or days < 0.0:
+            reasons.append("missing or invalid listing_days")
+        elif days < min_days:
+            reasons.append(f"listing age {days:.1f}d < {min_days:.1f}d")
+        share: Optional[float]
+        if "hl_oi_share" in meta:
+            share = _finite(meta.get("hl_oi_share"))
+        elif "hl_oi" in meta and "global_oi" in meta:
+            hl_oi = _finite(meta.get("hl_oi"))
+            gl_oi = _finite(meta.get("global_oi"))
+            share = (hl_oi / gl_oi) if (hl_oi is not None and gl_oi is not None and gl_oi > 0.0 and hl_oi >= 0.0) else None
+        else:
+            share = None
+        if share is None or share < 0.0 or share > 1.0 + 1e-12:
+            reasons.append("missing or invalid hl_oi_share")
+        elif share > max_share:
+            reasons.append(f"hl_oi_share {share:.2%} > {max_share:.2%}")
+        if reasons:
+            dropped[coin] = "; ".join(reasons)
+        else:
+            kept.append(coin)
+    return kept, dropped
