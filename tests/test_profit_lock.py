@@ -300,7 +300,7 @@ def test_the_module_has_no_venue_no_order_no_network_and_no_lock():
             mods |= {a.name for a in node.names}
         elif isinstance(node, ast.ImportFrom):
             mods.add("." * node.level + (node.module or ""))
-    assert mods == {"__future__", "json", "pathlib", "typing", "pandas", ".backtest.metrics"}
+    assert mods == {"__future__", "json", "pathlib", "typing", "pandas", ".backtest.metrics", ".forward_bars"}   # forward_bars: statistics only
     names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     assert not names & {"submit", "submit_many", "create_order", "create_orders", "trade", "Executioner", "Order", "requests", "post", "ccxt", "state_lock", "environ"}
     writes = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", "")) in ("_save", "append_days", "open")]

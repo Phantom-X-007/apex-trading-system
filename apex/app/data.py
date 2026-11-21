@@ -1148,12 +1148,11 @@ STACK_VARIANTS = ("full_stack", "full_stack_7", "full_stack_w", "full_stack_c", 
                   "pm_core_n", "pm_core_m", "pm_core_b", "pm_core_band", "pm_core_slow", "pm_core_90")
 
 
-READY_WEEKS = 4
-
-
 def notices(rows: List[dict], dyn: dict, desk: Optional[dict] = None) -> List[dict]:
     """What the owner should hear about: a sleeve that earned admission and waits for them, a paper book whose forward record reached its
-    candidate bar, and what the dynamic stack changed today."""
+    candidate bar, and what the dynamic stack changed today. "Ready for review" is said only on a book's own registered verdict
+    (CANDIDATE or PASSED; a desk book's CANDIDATE at its look): until 2026-11-21 four weeks and any gain, or a desk book's 28 days and
+    any gain, said it too, which a book with no edge does about half the time (audit S09)."""
     out = []
     for r in dyn.get("ready") or []:
         out.append({"kind": "ready", "name": r["sleeve"], "text": f"{r['sleeve']} earned a place in the dynamic stack and waits for you (confirm mode)."})
@@ -1161,13 +1160,13 @@ def notices(rows: List[dict], dyn: dict, desk: Optional[dict] = None) -> List[di
         f = r.get("forward") or {}
         if r["where"] == "retired" or not f:
             continue
-        if f.get("verdict") in ("CANDIDATE", "PASSED") or ((f.get("weeks") or 0) >= READY_WEEKS and (f.get("return") or 0) > 0 and f.get("verdict") != "FAILED"
-                                                          and r["where"] == "forward" and r["tested"] in ("passed", "promising")):
+        if f.get("verdict") in ("CANDIDATE", "PASSED"):
             out.append({"kind": "candidate", "name": r["name"], "text": f"{r['name']} has {f.get('weeks')} weeks forward at {100 * (f.get('return') or 0):+.2f}%"
                         f" ({f.get('verdict')}): ready for review to join a stack."})
     for b in (desk or {}).get("books") or []:
         if b.get("ready"):
-            out.append({"kind": "candidate", "name": b["name"], "text": f"Desk book {b['name']} has {b['days']} scored days at {100 * b['return']:+.2f}%: ready for review."})
+            out.append({"kind": "candidate", "name": b["name"], "text": f"Desk book {b['name']} has {b['days']} scored days at {100 * b['return']:+.2f}%"
+                        f" (CANDIDATE at its look): ready for review."})
     for c in (desk or {}).get("candidates") or []:
         out.append({"kind": "candidate", "name": str(c.get("signal") or c.get("name")), "text": f"{c['scorer']} signal {c.get('signal') or c.get('name')} cleared its t bar at its look: ready for review."})
     for c in dyn.get("changes") or []:
@@ -1188,11 +1187,16 @@ def research_desk() -> dict:
             except ValueError:
                 continue
             by.setdefault(j.get("book", "?"), []).append(j)
+        try:                                                  # each desk book's registered reading (HL_EDGE 46: t >= 3.9, both halves, at its looks)
+            from apex import desk_books
+            verdicts = {r["book"]: r["verdict"] for r in desk_books.summary(STATE / "desk_books")} if by else {}
+        except Exception:                                    # unreadable: no book is called ready
+            verdicts = {}
         for b, xs in by.items():
             sc = [x for x in xs if x.get("scored")]
             eq = fnum(xs[-1].get("equity")) or 1.0
             out["books"].append({"name": b, "days": len(sc), "first": (sc[0] if sc else xs[0]).get("day"), "last": xs[-1].get("day"), "return": eq - 1,
-                                 "ready": len(sc) >= 7 * READY_WEEKS and eq > 1})
+                                 "verdict": verdicts.get(b), "ready": verdicts.get(b) == "CANDIDATE"})
         out["books"].sort(key=lambda r: -(r["return"] or 0))
         for src, f in (("forward desk", "fwd_desk"), ("tape lab", "tape_lab"), ("timing", "tape_timing")):
             sm = jload(STATE / f / "summary.json")

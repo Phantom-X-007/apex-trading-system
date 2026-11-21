@@ -5,7 +5,9 @@ PASS / FAIL / NOT YET. The bars are not written here. They are read from the con
   ledger.REGISTRY            the forward ledger's registered rules (hl_core, full_stack_b)
   xyz_shadow WEEKS, DD_LIMIT, MAX_DD, MIN_SHARPE   the xyz and stack books: a gain, Sharpe above MIN_SHARPE, drawdown under the limit, at WEEKS weeks
   hl_shadow CORE_*, TURBO_*, CASH_HURDLE           the carry books: core, turbo, floor and yield, as verdict_core / verdict_turbo / verdict_floor / verdict_yield
-A book whose name matches none of these is listed as NOT YET with no bar, never judged on an invented one.
+A book whose name matches none of these is listed as NOT YET with no bar, never judged on an invented one. A book that meets its bar
+also needs the added bar of apex/forward_bars.py (audit S07) for PASS, as the shadow verdicts do (the forward ledger's own
+verdict, ledger_verify, is not gated); until then it is NOT YET.
 
 Like those verdicts, a loss limit (drawdown, worst day) fails a book at any time; the gain and Sharpe tests wait for the registered weeks.
 The registered reviews at 4 and 12 weeks therefore show most books as NOT YET (weeks run against weeks needed) with the limits already live.
@@ -25,6 +27,7 @@ from typing import Dict, List, Optional
 import pandas as pd
 
 from .. import clone_guard as cg
+from .. import forward_bars
 from ..backtest.metrics import sharpe
 
 BOOKS = Path("state/fund/hl_shadow")
@@ -90,6 +93,10 @@ def judge(daily: pd.Series, rule: Optional[dict]) -> str:
         wk = (1 + daily).resample("W-FRI").prod() - 1
         sd = wk.std(ddof=1)
         ok = ok and len(wk) > 1 and sd > 0 and wk.mean() > 0 and float(wk.mean() / sd * math.sqrt(len(wk))) >= rule["t_min"]
+    if ok and rule.get("t_min") is None:                   # the verdicts' added bar (apex/forward_bars.py, audit S07); verdict_carry has none
+        ok = forward_bars.gate({"verdict": "CANDIDATE", "weeks": f["days"] // 7}, daily)["verdict"] == "CANDIDATE"
+        if not ok:
+            return "NOT YET"
     return "PASS" if ok else "FAIL"
 
 

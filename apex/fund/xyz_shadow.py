@@ -16,6 +16,7 @@ import pandas as pd
 from apex.tape_io import hour_path, read_path
 
 from .. import hl_xyz as x
+from .. import forward_bars
 from ..backtest.metrics import sharpe
 from ..hl_data import post
 from ..hl_edge import TARGET_VOL
@@ -186,7 +187,8 @@ def verdict(name: str, daily: pd.Series, now: pd.Timestamp, held: Optional[pd.Se
         sr = sharpe(daily, 365)
         beat = held is None or sr > sharpe(held, 365)
         v = "CANDIDATE" if total > 0 and sr > MIN_SHARPE and beat else "FAILED"
-    return {"weeks": weeks, "total_return": round(total, 5), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5), "verdict": v}
+    out = {"weeks": weeks, "total_return": round(total, 5), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5), "verdict": v}
+    return forward_bars.gate(out, daily, lambda w: daily[daily.index < start + pd.Timedelta(weeks=w)])   # audit S07: apex/forward_bars.py
 
 
 def append_days(path: Path, new: pd.Series) -> pd.Series:
