@@ -21,7 +21,7 @@ Part 1, stress
       its distance EITHER way (exch_stops.fresh), so it only catches a fast move;
     isolated legs lost at a 1/(2 x 3) move (stack_exec.ISO_LEV, HL_EDGE 37), the account liquidated at maintenance margin (half of initial at
       each market's top leverage, margin_modes.json, else hl_hold.DEFAULT_LEV), auto-deleveraging of the winning side, an exchange outage
-      (nothing trades, the move arrives as one gap), and the PC offline (no limit, no throttle, no funding stop, no fade exit, stops not reset).
+      (nothing trades or triggers, the book is still marked and pays funding, the reopen is a gap), and the PC offline (no limit, no throttle, no funding stop, no fade exit, stops not reset).
   Slippage at exits: the recorded order books (data/hl/tape, the last hours) walked at the order's size times the scenario's depth cut,
   plus the widened spread; with no tape, the square-root rule of hl_hold (one day's vol x root of the share of a day's volume).
   Historical windows (March 2020, LUNA, FTX, August 2024, October 2025, where the PC's data covers them) two ways: today's weights through
@@ -322,7 +322,7 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
     anchor = {c: 1.0 for c in coins}
     dist = {c: stop_distance(spec, w[c]) for c in coins}
     live = {c: bool(exch) for c in coins}
-    pending = {c: 0.0 for c in coins}
+    reopen_gap = False                                      # the venue was down: its first step up is a gap for the stops
     run_against = {c: 0 for c in coins}
     prints = max(1, math.ceil(se.FUNDING_STOP_PRINTS / shock.step_hours))
     per_day = max(1, 24 // shock.step_hours)
@@ -345,18 +345,27 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
 
     for t in range(len(shock.ret)):
         rt, ft = shock.ret.iloc[t], shock.fund.iloc[t]
-        if not shock.up[t]:                                 # nothing trades; the move waits and arrives as one jump
+        if not shock.up[t]:                                 # nothing trades, triggers or is liquidated, but the book is still marked:
+            for c in coins:                                 # the move and the scenario's funding accrue (audit E01: they were dropped,
+                R = float(rt.get(c, 0.0) or 0.0)            # so an outage ending the horizon hid its loss), and the reopen is a gap
+                if n[c]:
+                    E += n[c] * R
+                    n[c] *= 1 + R
+                px[c] *= 1 + R
             for c in coins:
-                pending[c] += math.log1p(float(rt.get(c, 0.0) or 0.0))
+                if n[c]:
+                    E -= n[c] * float(ft.get(c, 0.0) or 0.0)
+            low = min(low, E)
+            reopen_gap = True
             continue
         pc = bool(shock.pc[t])
         day = str(t // per_day)
         if pc and halt.get("day") != day:                   # the loop's first look of a UTC day fixes the day's start, before the day moves
             halt["day"], halt["day_start"] = day, E
-        jump = bool(shock.gap[t]) or any(pending.values())
+        jump = bool(shock.gap[t]) or reopen_gap
+        reopen_gap = False
         for c in coins:
-            R = math.expm1(pending[c] + math.log1p(float(rt.get(c, 0.0) or 0.0)))
-            pending[c] = 0.0
+            R = float(rt.get(c, 0.0) or 0.0)
             p_new = px[c] * (1 + R)
             if n[c] and live[c]:
                 side = 1.0 if n[c] > 0 else -1.0
