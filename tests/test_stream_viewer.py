@@ -72,3 +72,21 @@ def test_a_removed_team_link_loses_its_open_stream(server, phones, addr_poller):
     R._cache.clear()
     th.join(10)
     assert "took" in got and got["took"] < 10, "a removed link kept streaming"
+
+
+# ------------------------------------------------------------------------------------------------ A3: a page from another link
+def test_a_page_whose_token_is_not_the_browsers_link_cannot_read_or_act(server, phones):
+    """Audit 2026-11-21, A3: a kept owner page (service worker, or a tab left open) in a browser that has since opened a team link."""
+    R, v, tok = phones
+    from tests.test_app import _req
+    from apex.app import server as S
+    stale_owner = {"X-APEX-Token": TOKEN, "Cookie": f"{S.COOKIE}={tok}"}
+    assert _req(server, "/api/testnet", headers=stale_owner)[0] == 401
+    body = {"action": "runner.halt", "params": {"target": "paper", "value": True}}
+    code, out, _ = _req(server, "/api/control", "POST", body, {**stale_owner, "Content-Type": "application/json"})
+    assert code == 401
+    assert not (S.D.EXEC / "paper" / "HALT").exists()
+    # the same link in header and cookie, or a header alone (scripts, tests), work as before
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": TOKEN, "Cookie": f"{S.COOKIE}={TOKEN}"})[0] == 200
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": tok, "Cookie": f"{S.COOKIE}={tok}"})[0] == 200
+    assert _req(server, "/api/testnet", headers={"X-APEX-Token": TOKEN})[0] == 200
