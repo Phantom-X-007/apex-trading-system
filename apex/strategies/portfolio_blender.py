@@ -195,10 +195,11 @@ def validate_strategy(
     *,
     n_trials: int = 310,
     nw_lags: int = 7,
+    ann_factor: float = 365.0,
 ) -> dict:
     """Comprehensive statistical skepticism report for one strategy's daily net returns."""
     r = daily_returns.dropna()
-    sr, psr, dsr = psr_and_dsr(r.to_numpy(dtype=float), n_trials=n_trials)
+    sr, psr, dsr = psr_and_dsr(r.to_numpy(dtype=float), n_trials=n_trials, ann_factor=ann_factor)
     nw_t = newey_west_tstat(r.to_numpy(dtype=float), lags=nw_lags)
     eq = (1.0 + r).cumprod()
     max_dd = float((1.0 - eq / eq.cummax()).max()) if len(eq) else 0.0
@@ -214,7 +215,7 @@ def validate_strategy(
         "dsr": dsr,
         "n_trials": int(n_trials),
         "newey_west_t": round(nw_t, 3),
-        "ann_return": round(float(r.mean()) * 365.0, 5) if len(r) else 0.0,
+        "ann_return": round(float(r.mean()) * float(ann_factor), 5) if len(r) else 0.0,
         "max_dd": round(max_dd, 5),
         "profit_factor": round(pf, 3) if math.isfinite(pf) else pf,
         "win_rate": round(wins / (wins + losses), 4) if (wins + losses) > 0 else 0.0,
