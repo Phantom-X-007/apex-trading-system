@@ -1,8 +1,9 @@
 # DRAFT registration: `futures_delist_unwind`, short a coin into Binance's compulsory close of its USD-M perpetual (one cluster, one trial; the main agent merges it and raises the count)
 
 Written 2026-11-21 from the idea triage (docs/IDEA_TRIAGE.md, family `futures_delist_unwind`; source ideas `perp_delist_unwind` and
-`delist_squeeze`). **Nothing is built and nothing has been run.** No count of these events and no return around them has been read.
-Code, when built: `apex/futures_delist.py`, tests `tests/test_futures_delist.py` (synthetic data only).
+`delist_squeeze`). **Built 2026-11-21 (`apex/futures_delist.py`, tests `tests/test_futures_delist.py`, synthetic data only); nothing has
+been run on data.** No count of these events and no return around them has been read. The build fixed no rule, date or bar; where the
+text below left a choice open, the build's reading is under "Build notes" at the end, each marked as a clarification or a tightening.
 
 ## What it tests
 
@@ -117,3 +118,51 @@ One cluster, one trial. Trial count 302 at this writing (`apex/trials.py`); it g
 - Binance 1-hour klines for event symbols and BTCUSDT: downloaded from the public archive (not on file for alts; BTC is in
   `data/hourly/hours`).
 - `data/hl/d1/` for the Hyperliquid-listed share (reported only).
+
+## Build notes (2026-11-21; clarifications and tightenings only, before any data was read)
+
+Commands: `python -m apex.futures_delist fetch` (network: catalog 161 and 49 titles to `data/notices/futures_delist_rows.json`, the
+bodies of the 161 notices of the registered form to `data/notices/bodies`, and the hourly archive months the events, the late check and
+both controls need, into `listing_long`'s cache `data/listing_long/h1/perp`), then `count`, then `run [--open-holdout]`.
+
+- **Catalog 49 (tightening, premise check).** The rule reads catalog 161 only. The fetch also reads catalog 49's titles, and the count
+  refuses if any notice of the registered form is in 49 and not in 161: the draft's source would then be incomplete and must be amended
+  before a return is read. It also refuses if 161 holds no such title at all.
+- **The title form (clarification).** A title must start "Binance Futures Will Delist", name USDⓈ-M (or USDS-M, USDT-M, -Margined) and
+  "Perpetual". COIN-margined, USDC-only, delivery or quarterly, pre-market and TradFi or stock titles (`notices._NOT_CRYPTO`) are out.
+  Tickers are the title's XYZUSDT names (a USDC ticker beside them is dropped). The older bare form ("USDT-Margined AMB, LEVER and TLM
+  Perpetual Contracts") is read as `notices.listing_coins` reads it for C246. A title naming no ticker ("Multiple ...") is left out,
+  counted and printed in the count file, as are excluded titles and other titles that look like futures delistings.
+- **The delisting time (clarification).** Sentences about the settlement or closing all positions first; if none gives a time, sentences
+  about the delisting. Per ticker, the time in the sentences that name it if they agree on one; else the article's single such time. More
+  than one, none, or a time at or before the release: no time (left out, counted).
+- **Parser and archive premises (tightening).** The count refuses, before any return, if more than half the notices give no parsable
+  time (the parser does not fit the articles), if more than half the eligible events lack a 1-hour archive bar at entry or exit (the
+  archive does not keep these symbols here), or if any notice body is not on disk (run `fetch`).
+- **Too few (clarification).** The 20-event minimum counts eligible events with archive bars at entry, exit and the late exit (presence
+  only, no return).
+- **Age (clarification).** The daily panel is read from 2021-01-01 so the 60 bars are counted from the coin's real history;
+  `broad.load_universe`'s default start of 2022-01-01 would fail every coin on age until March 2022.
+- **Sizing time (clarification).** Volatility, beta and the liquidity rank are read from the daily bar that closed last before the entry
+  (`spike_weights` reads the signal day's close; this entry is intraday). The late check keeps the base sizes.
+- **Hold under one hour (clarification).** An exit at or before the entry (a delisting under three hours after the release) is left out
+  and counted ("too little warning").
+- **The book's cap (clarification).** Each position is scaled once, at its entry, so open risk stays within `broad.RISK_UNIT`;
+  positions entering in the same hour share what is left equally. The per-event statistics (conditions 2 to 5) are at full risk; the cap
+  applies to the daily record (condition 6).
+- **Funding (clarification and tightening).** Charged on both legs: the short receives the coin's, the BTC hedge pays BTC's.
+  Per hour bar (`shock_cross.hourly_funding`): inside the span the settlement record covers, its settlements in (entry, exit]; outside
+  it, the day's sum in data/universe / 24. A leg with neither is charged nothing and counted; if more than 2 % of a period's legs have
+  neither, the run refuses before any return (development) or before the opening is recorded (holdout).
+- **Pooling (clarification).** "Released on the same day" is the UTC release day, pooled into the mean. The same pooled mean is the
+  statistic for conditions 2 to 5 and for both controls.
+- **Control 1 (clarification).** "No notice of any kind within 14 days" is a monitoring tag or spot delisting (`data/notices/notices.parquet`),
+  a leverage change (`leverage.parquet`, when on file) or any parsed futures delisting, released within 14 days either side of the
+  event. The pool is the floor's coins on the release day, sorted; the coin is drawn from (seed, draw, release second, crc32 of the symbol)
+  alone, sized and costed by its own data. A drawn coin without archive bars drops out of that draw.
+- **Control 2 (clarification).** 20 distinct start hours from the hours between 180 and 30 days before the release, drawn from (seed, 2,
+  the event) alone; each sized at its own start; the event's value is its placebos' mean.
+- **What each period reads (clarification).** Development: releases to 2024-12-31, daily bars to that day, hourly bars and funding to
+  that day + 1 day + 74 h (December's exits and late exits), notice dates to 15 days after (control 1's exclusion). The holdout the same
+  from its own end. Its premises and funding are checked before the opening is recorded.
+- **Trial count.** `REGISTRY_TRIALS` is 308 at the build; the run reads it when it runs.

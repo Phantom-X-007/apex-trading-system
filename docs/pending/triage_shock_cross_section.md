@@ -1,8 +1,9 @@
 # DRAFT registration: `shock_cross_section`, after a BTC shock hour, long the alts that held and short the ones that broke, for 12 hours (one cluster, one trial; the main agent merges it and raises the count)
 
 Written 2026-11-21 from the idea triage (docs/IDEA_TRIAGE.md, family `shock_cross_section`; source idea `shock_resilience`).
-**Nothing is built and nothing has been run.** No shock hour has been counted and no return after one has been read.
-Code, when built: `apex/shock_cross.py`, tests `tests/test_shock_cross.py` (synthetic data only).
+**Built 2026-11-21 (`apex/shock_cross.py`, tests `tests/test_shock_cross.py`, synthetic data only); nothing has been run on data.** No
+shock hour has been counted and no return after one has been read. The build fixed no rule, date or bar; where the text below left a
+choice open, the build's reading is under "Build notes" at the end, each marked as a clarification or a tightening.
 
 ## What it tests
 
@@ -104,3 +105,39 @@ One cluster, one trial. Trial count 302 at this writing (`apex/trials.py`); it g
 - `data/lab/test`, `data/lab/build`, `data/lab/y2026` (Binance 1-hour bars; `strat_lab.load`), with the build check above.
 - `data/hourly/hours/` BTCUSDT 1-hour closes (the shock).
 - `data/funding_raw/` (settlement-level funding) and `data/universe/` (volume ranks for the slippage tier).
+
+## Build notes (2026-11-21; clarifications and tightenings only, before any data was read)
+
+Commands: `python -m apex.shock_cross count`, then `python -m apex.shock_cross run [--open-holdout]`.
+
+- **The build check (clarification of "one coin and one month").** For each data/lab folder a period reads (development: `test`;
+  holdout: `build` and `y2026`), BTC (else the folder's first coin) in the first calendar month the file covers whole, against Binance's
+  archive 1-hour klines for BTCUSDT (fetched once on first run into `data/shock_cross/archive`, network). Pass: at least 90 % of the
+  month's hours in both, and every common close within 1e-9 relative. The comparison with the lab shifted an hour is reported too, so a
+  close-labelled file is named as such. A failure (or a failed download) refuses before anything is counted; on the holdout, before the
+  opening is recorded.
+- **Universe (tightening).** Bars at every hour h-1 to h+14: h-1 for the rank's return, h+14 so the one-bar-late check trades the same
+  coins. "30 days of bars before h" is a first bar at or before h - 30 days. The 30-day volatility is the std of the 720 hourly log
+  returns ending with bar h, with at least 480 of them; a coin without one is not in the universe.
+- **Cooldown (clarification).** A shock h' with h' - h <= 24 h after the last event h is not an event; a return across a missing hour is
+  no return.
+- **Slippage tier (clarification).** "The ten largest by trailing volume" is `hl_edge.universe` (30-day mean quote volume) over every
+  Binance perp in data/universe, on the last complete UTC day before the entry. A coin with no volume record pays the 6 bp tier.
+- **Funding (clarification and tightening).** Per hour bar held (bars h+2 to h+13): inside the span `data/funding_raw` covers for the
+  coin, its settlements in (entry, exit]; outside it, the day's sum in data/universe / 24. A leg with neither is charged nothing and
+  counted; more than 2 % such legs in a period and the run refuses before any return. The repo's `perp_universe.fetch_all` defaults to
+  2022-01, so data/universe may not cover 2020-21 on the PC; if so this refusal fires and the registration must name another source
+  (for example `bayes_v2.funding`, which other lab studies use for 2020-23) before any return is read.
+- **Control 1 (clarification).** Coins assigned by a permutation drawn from (seed, 1, draw, the event hour); leg sizes as the rule's
+  (n // 3 each); weights inverse volatility, 0.5 a leg, as the rule.
+- **Control 2 (tightening).** One hour per event per draw from the event's calendar month, drawn from (seed, 2, draw, the event hour):
+  |BTC return| < 1 %, not within 24 h after any shock hour (a calm hour just after a crash is not "no shock"), and with a full universe
+  (at least 8 coins). The control's figure is each draw's mean net per event.
+- **Daily record (clarification).** Each event's hourly marks are booked on the UTC day of the bar they were earned in, half its cost on
+  the first held bar's day and half on the exit bar's, funding on its bar's day. One constant scale to 10 % volatility, from development,
+  is used for the holdout too.
+- **Holdout data (clarification).** `data/lab/build` and `data/lab/y2026` joined per coin; the period ends at their last bar.
+- **Count (clarification).** `count` prints both periods (the holdout from its folders' presence and BTC's bars only); `run` counts
+  development only, before any return.
+- **Beta (clarification).** Reported as the slope of the events' gross return on BTC's log return over the same hold.
+- **Trial count.** `REGISTRY_TRIALS` is 308 at the build; the run reads it when it runs.

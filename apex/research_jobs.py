@@ -51,6 +51,11 @@ RESEARCH = {
     "hour_season_autopsy": (["-m", "apex.hour_season", "--dev-only"], None),     # cluster 241 after the 4h/1h funding fix (autopsy 2026-11-20): development only
     "factor_loop": (["-m", "apex.factor_loop"], ["--open-holdout"]),                 # HL_EDGE 120: a model writes factor formulas, cluster 266's harness scores them
     "data_contracts": (["-m", "apex.data_contracts"], None),                         # every recorder's holes, clock domain and duplicates; writes reports/data_contracts_<date>.md
+    "futures_delist": (["-m", "apex.futures_delist", "run"], ["--open-holdout"]),    # HL_EDGE 140, cluster 310: short into Binance's compulsory close of a USD-M perp; "futures_delist holdout futures_delist" opens 2025-01..2026-09 once
+    "shock_cross": (["-m", "apex.shock_cross", "run"], ["--open-holdout"]),          # HL_EDGE 141, cluster 311: after a -2.5 % BTC hour, long the alts that held, short those that broke, 12 h; "shock_cross holdout shock_cross" opens 2024..y2026 once
+    "futures_delist_fetch": (["-m", "apex.futures_delist", "fetch"], None),         # data for futures_delist: catalogs 161 and 49, the notice bodies, hourly archive months (network)
+    "futures_delist_count": (["-m", "apex.futures_delist", "count"], None),         # events by period and the premise checks, reads no return
+    "shock_cross_count": (["-m", "apex.shock_cross", "count"], None),               # shock hours by period and median universe, reads no return
     "fade_cross_only": (["-m", "apex.fade_cross_only", "run"], ["--open-holdout"]),      # HL_EDGE 133, cluster 304: weekend fade on the pilot's cross-margin builder markets, forward weekends from 2026-11-29
     "fade_residual": (["-m", "apex.fade_residual", "run"], ["--open-holdout"]),          # HL_EDGE 134, cluster 305: weekend fade on the move net of BTC's beta, forward weekends from 2026-11-29
     "fade_index_hedged": (["-m", "apex.fade_index_hedged", "run"], ["--open-holdout"]),  # HL_EDGE 135, cluster 306: stress-sized fade, US-stock net hedged in XYZ100 instead of the 0.10 cap, forward
@@ -77,7 +82,7 @@ RESEARCH = {
     "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
 }
 TIMEOUT_S = 3 * 3600
-LONG = {"xyz_mm": 12 * 3600, "rust_build": 2 * 3600, "stress_committee": 4 * 3600, "idea_mill": 4 * 3600, "idea_mill_breed": 4 * 3600, "cap_switch_download": 8 * 3600, "copy_vet": 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
+LONG = {"xyz_mm": 12 * 3600, "futures_delist_fetch": 8 * 3600, "rust_build": 2 * 3600, "stress_committee": 4 * 3600, "idea_mill": 4 * 3600, "idea_mill_breed": 4 * 3600, "cap_switch_download": 8 * 3600, "copy_vet": 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
 
 
 def command(entry: str) -> Optional[List[str]]:

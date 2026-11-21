@@ -1,0 +1,302 @@
+"""futures_delist on made-up notices and bars: the title parser and the delisting time read from the body, entry at the first full hour and
+exit two hours before the delisting or after 72, sizing and costs as C204's, funding on both legs, nothing after a trade's exit or a sizing
+day moving it, C204's control and the same-coin control drawn from (seed, draw, event) alone, the book's risk cap, the premise refusals, the
+count's stop, and the holdout opened once, only after development passed, recorded first."""
+import json
+import zlib
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from apex import futures_delist as fd
+
+HOUR = pd.Timedelta(hours=1)
+MS = lambda t: int(pd.Timestamp(t).value // 1_000_000)
+
+
+# ------------------------------------------------------------------------------------------------ the title parser
+@pytest.mark.parametrize("title,status,tickers", [
+    ("Binance Futures Will Delist USDⓈ-M SCUSDT Perpetual Contract", "event", ["SCUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M CVCUSDT and BTSUSDT Perpetual Contracts", "event", ["CVCUSDT", "BTSUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M 1000XECUSDT, OMGUSDT & REEFUSDT Perpetual Contracts", "event", ["1000XECUSDT", "OMGUSDT", "REEFUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M XYZUSDT Perpetual Contract and Update Leverage & Margin Tiers", "event", ["XYZUSDT"]),
+    ("Binance Futures Will Delist USDT-Margined AMB, LEVER and TLM Perpetual Contracts", "event", ["AMBUSDT", "LEVERUSDT", "TLMUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M XYZUSDT and XYZUSDC Perpetual Contracts", "event", ["XYZUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M ABCUSDC Perpetual Contract", "excluded", []),
+    ("Binance Futures Will Delist COIN-Margined XYZUSD Perpetual Contract", "excluded", []),
+    ("Binance Futures Will Delist USDⓈ-M BTCUSDT Quarterly 0329 Delivery Contract", "excluded", []),
+    ("Binance Futures Will Delist USDⓈ-M TSLAUSDT TradFi Perpetual Contract", "excluded", []),
+    ("Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts", "no_ticker", []),
+    ("Binance Will Delist XYZ on 2024-01-15", "other", []),
+])
+def test_the_parser_takes_the_registered_title_form_only(title, status, tickers):
+    assert fd.parse_title(title) == (status, tickers)
+
+
+def body_json(*sentences: str) -> str:
+    return json.dumps({"node": "root", "child": [{"node": "element", "child": [{"node": "text", "text": s}]} for s in sentences]})
+
+
+def test_the_delisting_time_is_the_settlement_sentences_and_ambiguity_is_no_time():
+    b = body_json("Binance Futures will close all positions and conduct an automatic settlement on the USDⓈ-M XYZUSDT Perpetual Contract at "
+                  "2023-02-15 09:00 (UTC). Users will not be able to open new positions from 2023-02-15 08:30 (UTC).",
+                  "The contract will be delisted after the settlement is complete.")
+    assert fd.delist_times(fd.body_sentences(b), ["XYZUSDT"]) == {"XYZUSDT": pd.Timestamp("2023-02-15 09:00")}
+    two = body_json("Binance Futures will conduct an automatic settlement on the USDⓈ-M AAAUSDT Perpetual Contract at 2023-03-01 09:00 (UTC).",
+                    "Binance Futures will conduct an automatic settlement on the USDⓈ-M 1000BBBUSDT Perpetual Contract at 2023-03-02 09:00 (UTC).")
+    assert fd.delist_times(fd.body_sentences(two), ["AAAUSDT", "1000BBBUSDT"]) == {"AAAUSDT": pd.Timestamp("2023-03-01 09:00"),
+                                                                                  "1000BBBUSDT": pd.Timestamp("2023-03-02 09:00")}
+    assert fd.delist_times(fd.body_sentences(two), ["CCCUSDT"]) == {"CCCUSDT": None}          # two times, neither naming it
+    html = "<p>Binance Futures will delist the USD&#9416;-M XYZUSDT Perpetual Contract at 2024-01-29 at 09:00 (UTC).</p>"
+    assert fd.delist_times(fd.body_sentences(html), ["XYZUSDT"]) == {"XYZUSDT": pd.Timestamp("2024-01-29 09:00")}
+    assert fd.delist_times(fd.body_sentences(body_json("Nothing dated here.")), ["XYZUSDT"]) == {"XYZUSDT": None}
+
+
+def test_entry_is_the_first_full_hour_and_exit_two_hours_before_the_delisting_or_72_hours_on():
+    e, x = fd.entry_exit(pd.Timestamp("2023-02-13 10:15"), pd.Timestamp("2023-02-15 09:00"))
+    assert e == pd.Timestamp("2023-02-13 11:00") and x == pd.Timestamp("2023-02-15 07:00")
+    e, x = fd.entry_exit(pd.Timestamp("2023-02-13 10:00"), pd.Timestamp("2023-02-20 08:30"))
+    assert e == pd.Timestamp("2023-02-13 11:00") and x == e + 72 * HOUR
+    e, x = fd.entry_exit(pd.Timestamp("2023-02-13 10:00"), pd.Timestamp("2023-02-13 13:00"))
+    assert x - e == 0 * HOUR                                                       # too little warning: left out by eligible_events
+
+
+# ------------------------------------------------------------------------------------------------ synthetic market
+COINS = [f"C{i:02d}USDT" for i in range(40)] + ["BTCUSDT"]
+HOURS = pd.date_range("2021-06-01", "2026-10-31 23:00", freq="h")
+_cache = {}
+
+
+def opens(sym: str) -> pd.Series:
+    if sym not in _cache:
+        rng = np.random.default_rng(zlib.crc32(sym.encode()))
+        _cache[sym] = pd.Series(10 * np.exp(np.cumsum(rng.normal(0, 0.004, len(HOURS)))), index=HOURS)
+    return _cache[sym]
+
+
+def daily():
+    days = pd.date_range("2021-06-01", "2026-10-31", freq="D")
+    P = pd.DataFrame({s: opens(s).groupby(HOURS.floor("D")).last().reindex(days).to_numpy() for s in COINS}, index=days)
+    Q = pd.DataFrame(5e6, index=days, columns=COINS)
+    Q["C39USDT"] = 1e5                                                             # under the floor
+    F = pd.DataFrame(3e-4, index=days, columns=COINS)
+    return P, Q, F
+
+
+def market(n_dev=24, n_hold=4, no_time=(), extra_rows=(), extra_bodies=None):
+    """n_dev notices released in development and n_hold in the holdout, each on its own coin, settlement 50 h after release."""
+    P, Q, F = daily()
+    rows, bodies = [], {}
+    rel = [pd.Timestamp("2022-04-04 10:15") + k * pd.Timedelta(days=30) for k in range(n_dev)]
+    rel += [pd.Timestamp("2025-02-03 06:40") + k * pd.Timedelta(days=60) for k in range(n_hold)]
+    for k, t in enumerate(rel):
+        sym = COINS[k]
+        code = f"a{k}"
+        rows.append({"title": f"Binance Futures Will Delist USDⓈ-M {sym} Perpetual Contract", "release_ms": MS(t), "code": code, "catalog": 161})
+        at = (t + pd.Timedelta(hours=50)).floor("h")
+        bodies[code] = body_json(f"Binance Futures will close all positions and conduct an automatic settlement on the USDⓈ-M {sym} Perpetual "
+                                 f"Contract at {at:%Y-%m-%d %H:%M} (UTC).") if k not in no_time else body_json("No time.")
+    rows += list(extra_rows)
+    bodies.update(extra_bodies or {})
+    notices = pd.DataFrame([{"date": pd.Timestamp("2022-04-01"), "released": pd.Timestamp("2022-04-01 03:00"), "kind": "tag", "coin": "C00USDT",
+                             "title": "tag"},
+                            {"date": pd.Timestamp("2022-04-01"), "released": pd.Timestamp("2022-04-01 03:00"), "kind": "tag", "coin": "C30USDT",
+                             "title": "tag"}])
+    return {"rows": rows, "body": lambda c: bodies.get(c, ""), "P": P, "Q": Q, "F": F, "notices": notices, "leverage": None,
+            "opens": opens, "raw": lambda s: None, "hl_coins": {"C00", "C01"}}
+
+
+# ------------------------------------------------------------------------------------------------ events and trades
+def test_eligibility_takes_the_first_notice_per_coin_over_the_floor_and_flags_a_recent_tag():
+    later = body_json("Binance Futures will conduct an automatic settlement on the USDⓈ-M C00USDT and C39USDT Perpetual Contracts at "
+                      "2022-09-03 09:00 (UTC).")
+    data = market(n_dev=3, n_hold=0, extra_bodies={"b0": later}, extra_rows=[
+        {"title": "Binance Futures Will Delist USDⓈ-M C00USDT and C39USDT Perpetual Contracts", "release_ms": MS("2022-09-01 10:00"),
+         "code": "b0", "catalog": 161}])
+    ev, info = fd.notice_events(data["rows"], data["body"], data["P"].columns)
+    elig, left = fd.eligible_events(ev, data["P"], data["Q"], data["notices"])
+    assert list(elig["sym"]) == ["C00USDT", "C01USDT", "C02USDT"] and left["repeat"] == 1 and left["under_floor"] == 1
+    assert list(elig["flagged"]) == [True, False, False]                           # C00's tag three days before is flagged, not excluded
+    assert (elig["exit"] - elig["entry"]).iloc[0] == 47 * HOUR                     # 10:15 + 50 h, floored, less 2 h, from 11:00
+
+
+def test_a_trade_is_the_hedged_short_with_c204s_costs_and_funding_on_both_legs():
+    data = market()
+    data["Q"] = data["Q"].copy()
+    data["Q"]["BTCUSDT"], data["Q"]["C05USDT"], data["Q"]["C06USDT"] = 1e9, 5e8, 1e4
+    eng = fd.Engine(data)
+    entry, exit_ = pd.Timestamp("2023-05-10 11:00"), pd.Timestamp("2023-05-12 07:00")
+    w, beta, sc_, sb = eng.sizing("C05USDT", entry)
+    day = pd.Timestamp("2023-05-09")
+    assert w == pytest.approx(fd.SPIKE_RISK / eng.dvol.at[day, "C05USDT"]) and 0.1 <= beta <= 3.0
+    assert (sc_, sb) == (2.0, 2.0) and eng.slip("C06USDT", entry) == 5.0           # ranks 1 and 2 pay 2 bp; rank 41 of 41 pays 5
+    r = eng.trade("C05USDT", entry, exit_)
+    o, b = opens("C05USDT"), opens("BTCUSDT")
+    gross = -w * ((o[exit_] / o[entry] - 1) - beta * (b[exit_] / b[entry] - 1))
+    hours = int((exit_ - entry) / HOUR)
+    fund = w * hours * 3e-4 / 24 - w * beta * hours * 3e-4 / 24                    # the short receives, the BTC long pays
+    cost = 2 * (2 * (fd.TAKER_BP + sc_) * w + (fd.TAKER_BP + sb) * w * beta) * 1e-4
+    assert r["gross"] == pytest.approx(gross) and r["funding"] == pytest.approx(fund) and r["cost"] == pytest.approx(cost)
+    assert r["net"] == pytest.approx(gross + fund - cost) and r["path"].sum() == pytest.approx(r["net"])
+    assert eng.trade("C05USDT", entry, exit_, cost_mult=2.0)["cost"] == pytest.approx(2 * cost)
+
+
+def test_the_settlement_at_the_entry_is_not_paid_and_the_one_at_the_exit_is():
+    data = market()
+    entry, exit_ = pd.Timestamp("2023-05-10 08:00"), pd.Timestamp("2023-05-10 16:00")
+    raw = pd.Series([1e-3, 2e-3, 4e-3], index=[pd.Timestamp("2023-05-10 08:00:00.004"), pd.Timestamp("2023-05-10 12:00"),
+                                                pd.Timestamp("2023-05-10 16:00:00.002")])
+    data["raw"] = lambda s: raw if s == "C05USDT" else pd.Series([0.0, 0.0], index=pd.to_datetime(["2023-01-01", "2026-01-01"]))
+    eng = fd.Engine(data)
+    w = eng.sizing("C05USDT", entry)[0]
+    assert eng.trade("C05USDT", entry, exit_)["funding"] == pytest.approx(w * (2e-3 + 4e-3))
+
+
+def test_nothing_after_the_exit_or_after_the_sizing_day_changes_a_trade():
+    data = market()
+    entry, exit_ = pd.Timestamp("2023-05-10 11:00"), pd.Timestamp("2023-05-12 07:00")
+    a = fd.Engine(data).trade("C05USDT", entry, exit_)
+    d2 = dict(data)
+    d2["opens"] = lambda s: opens(s).where(opens(s).index <= exit_, opens(s) * 5.0)
+    for k, start in (("P", "2023-05-10"), ("Q", "2023-05-10"), ("F", "2023-05-13")):   # prices and volume from the entry's own day on;
+        x = data[k].copy()                                                         # funding after the exit (inside the hold it is paid)
+        x.loc[x.index >= pd.Timestamp(start)] *= 3.0
+        d2[k] = x
+    b = fd.Engine(d2).trade("C05USDT", entry, exit_)
+    assert a["net"] == b["net"] and a["path"].equals(b["path"])
+    d3 = dict(data, opens=lambda s: opens(s).drop(exit_))
+    assert fd.Engine(d3).trade("C05USDT", entry, exit_) is None                    # no bar at the exit: no trade
+
+
+def test_c204s_control_avoids_noticed_coins_and_its_draw_is_fixed_by_seed_draw_and_event():
+    data = market()
+    prep = fd.prepare(data)
+    eng, elig = prep["engine"], prep["eligible"]
+    e = elig.iloc[0]
+    ex = fd.noticed_syms(e, data["notices"], None, prep["events"])
+    pool = fd.control_pool(eng, e, ex)
+    assert "C00USDT" not in pool and "C30USDT" not in pool and "BTCUSDT" not in pool and "C39USDT" not in pool
+    assert "C01USDT" in pool                                                       # its notice is 30 days later
+    picks = [fd.control_pick(pool, e, d) for d in range(30)]
+    assert picks == [fd.control_pick(list(pool), elig.iloc[0], d) for d in range(30)] and len(set(picks)) > 5
+    assert fd.control_pick(pool, elig.iloc[1], 0) == fd.control_pick(pool, elig.iloc[1], 0) and fd.control_pick([], e, 0) is None
+    s = fd.placebo_starts(e)
+    assert len(s) == fd.PLACEBOS and s == fd.placebo_starts(elig.iloc[0])
+    assert all(e.released - pd.Timedelta(days=180) <= t <= e.released - pd.Timedelta(days=30) for t in s)
+
+
+def test_the_book_caps_open_risk_at_risk_unit():
+    t0 = pd.Timestamp("2023-01-02 10:00")
+    path = pd.Series([0.001], index=[t0.floor("D")])
+    rs = [{"entry": t0, "exit": t0 + 5 * HOUR, "path": path} for _ in range(12)] + [{"entry": t0 + 6 * HOUR, "exit": t0 + 9 * HOUR, "path": path}]
+    rec, scales = fd.capped_book(rs, "2023-01-01", "2023-01-05")
+    assert scales[:12] == [pytest.approx(10 / 12)] * 12 and scales[12] == 1.0
+    assert rec[t0.floor("D")] == pytest.approx(0.001 * (10 + 1))
+
+
+def test_events_released_on_one_day_are_one_observation():
+    x = fd.pooled([1.0, 3.0, 5.0], [pd.Timestamp("2023-01-01")] * 2 + [pd.Timestamp("2023-01-04")])
+    assert list(x) == [2.0, 5.0]
+
+
+# ------------------------------------------------------------------------------------------------ premises and the count
+def test_the_premises_refuse_rather_than_guess():
+    d = market()
+    assert fd.prepare(d)["refuse"] == []
+    moved = market(extra_rows=[{"title": "Binance Futures Will Delist USDⓈ-M C35USDT Perpetual Contract", "release_ms": MS("2023-06-01"),
+                                "code": "z", "catalog": 49}])
+    assert any("catalog 49" in x for x in fd.prepare(moved)["refuse"])
+    assert any("no parsable delisting time" in x for x in fd.prepare(market(no_time=range(15)))["refuse"])
+    assert any("archive" in x for x in fd.prepare(dict(d, opens=lambda s: pd.Series(dtype=float)))["refuse"])
+    assert any("holds no title" in x for x in fd.prepare(dict(d, rows=[]))["refuse"])
+    assert any("run `python -m apex.futures_delist fetch`" in x for x in fd.prepare(dict(d, body=lambda c: None))["refuse"])
+
+
+def test_the_count_reads_no_return_and_too_few_stops_the_test(tmp_path):
+    d = market(n_dev=12)
+    touched = []
+    d["opens"] = lambda s: (touched.append(s), opens(s))[1]
+    r = fd.run(load=lambda: d, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert r["status"].startswith("too few") and "development" not in r
+    text = (tmp_path / "futures_delist_count.txt").read_text()
+    assert '"with_bars": 12' in text and "Binance Futures Will Delist USDⓈ-M C00USDT" in text
+    assert fd.count_of(fd.prepare(d), fd.DEV_START, fd.DEV_END)["flagged"] == 1
+
+
+def test_missing_funding_refuses_before_any_return(tmp_path):
+    d = market()
+    d["F"] = d["F"][["BTCUSDT"]]
+    r = fd.run(load=lambda: d, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert r["status"].startswith("refused") and "funding" in r["status"] and "development" not in r
+
+
+def test_the_measure_reports_the_bar_and_every_condition():
+    d = market()
+    prep = fd.prepare(fd.cut(d, fd.DEV_END))
+    m = fd.measure(prep["engine"], prep["eligible"], fd.DEV_START, fd.DEV_END, d["notices"], None, prep["events"], draws=3)
+    assert m["priced"] == 24 and m["control_other_coins"]["draws"] == 3 and m["control_same_coin_earlier"]["placebos"] > 0
+    v = fd.passes(m, development=True)
+    assert set(v["conditions"]) == {"at_least_20_events", "mean_net_above_0_t_at_least_2", "above_other_coins_mean_plus_2sd",
+                                    "above_same_coin_earlier_mean", "late_above_0", "double_cost_above_0", "mc95_dd_under_0.25",
+                                    "max_dd_under_0.15"}
+    assert v["pass"] == all(v["conditions"].values())
+
+
+def test_development_reads_nothing_of_the_holdout(tmp_path):
+    d = market()
+    a = fd.run(load=lambda: d, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    edge = pd.Timestamp(fd.DEV_END) + fd.SPILL
+    d2 = dict(d)
+    d2["opens"] = lambda s: opens(s).where(opens(s).index <= edge, opens(s) * 4.0)
+    for k in ("P", "Q", "F"):
+        x = d[k].copy()
+        x.loc[x.index > pd.Timestamp(fd.DEV_END)] *= 2.0
+        d2[k] = x
+    b = fd.run(load=lambda: d2, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert a["development"] == b["development"] and a["holdout_status"] == "locked"
+
+
+def test_the_holdout_is_refused_after_a_failed_development_and_opens_once_after_a_pass(tmp_path, monkeypatch):
+    d = market()
+    opened = tmp_path / "opened.txt"
+    fail = lambda m, development: {"conditions": {}, "pass": False, "dsr": 0.0, "dsr_trials": 1, "firm_dsr_gate_met": False}
+    monkeypatch.setattr(fd, "passes", fail)
+    r = fd.run(open_holdout=True, load=lambda: d, reports=tmp_path, opened=opened, draws=2)
+    assert r["holdout_status"].startswith("refused") and not opened.exists() and "holdout" not in r
+    seen = {}
+    real = fd.measure
+
+    def spy(*a, **k):
+        if a[2] == fd.HOLD_START:
+            seen["first"] = opened.exists()
+        return real(*a, **k)
+
+    monkeypatch.setattr(fd, "measure", spy)
+    monkeypatch.setattr(fd, "passes", lambda m, development: {**fail(m, development), "pass": True})
+    r = fd.run(open_holdout=True, load=lambda: d, reports=tmp_path, opened=opened, draws=2)
+    assert r["holdout_status"] == "opened" and seen["first"] and (tmp_path / "futures_delist_holdout.json").exists()
+    assert r["holdout"]["priced"] == 4 and r["holdout"]["book"]["scale_to_10pct_vol"] == r["development"]["book"]["scale_to_10pct_vol"]
+    again = fd.run(open_holdout=True, load=lambda: d, reports=tmp_path, opened=opened, draws=2)
+    assert "opened before" in again["holdout_status"] and "holdout" not in again
+    assert opened.read_text().split().count("futures_delist") == 1
+
+
+def test_fetch_asks_both_catalogs_and_only_the_registered_bodies(tmp_path, monkeypatch):
+    pages = {161: [{"title": "Binance Futures Will Delist USDⓈ-M C01USDT Perpetual Contract", "releaseDate": MS("2023-01-05"), "code": "x1"},
+                   {"title": "Binance Will Delist ABC on 2023-01-10", "releaseDate": MS("2023-01-04"), "code": "x2"}],
+             49: [{"title": "Some news", "releaseDate": MS("2023-01-03"), "code": "x3"}]}
+    monkeypatch.setattr(fd, "ROWS", tmp_path / "rows.json")
+    asked = []
+    monkeypatch.setattr(fd, "load_data", lambda: (_ for _ in ()).throw(RuntimeError("stop after the titles and bodies")))
+    with pytest.raises(RuntimeError):
+        fd.fetch(get_page=lambda c, p: {"articles": pages[c] if p == 1 else []}, detail=lambda code: asked.append(code) or "")
+    rows = json.loads((tmp_path / "rows.json").read_text())
+    assert sorted(r["catalog"] for r in rows) == [49, 161, 161] and asked == ["x1"]
+
+
+def test_the_cli_takes_the_queues_reading_name(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(fd, "run", lambda open_holdout=False: seen.setdefault("open", open_holdout))
+    fd.main(["run", "--open-holdout", "futures_delist"])
+    assert seen["open"] is True
