@@ -51,7 +51,9 @@ class Venue:
 
 
 def _post(body: dict):
+    from . import ratelimit
     from .data.funding import _get
+    ratelimit.acquire("hl", "research")
     return json.loads(_get(HL_INFO, json.dumps(body).encode()))
 
 
