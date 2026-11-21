@@ -58,7 +58,7 @@ def msvc_tools(run: Callable, env: Dict[str, str], exists: Callable = os.path.ex
     if not exists(vswhere):
         return False
     r = run([vswhere, "-latest", "-products", "*", "-requires", VC_COMPONENT, "-property", "installationPath"],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     return r.returncode == 0 and bool((r.stdout or "").strip())
 
 
@@ -85,7 +85,7 @@ def build(run: Callable = subprocess.run, which: Callable = shutil.which, platfo
     def step(name: str, cmd: List[str], cwd: Optional[Path] = None) -> Optional[subprocess.CompletedProcess]:
         t0 = time.time()
         try:
-            r = run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, timeout=STEP_TIMEOUT_S)
+            r = run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=STEP_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired) as e:
             steps.append({"step": name, "ok": False, "seconds": round(time.time() - t0, 1), "error": f"{type(e).__name__}: {e}"})
             return None

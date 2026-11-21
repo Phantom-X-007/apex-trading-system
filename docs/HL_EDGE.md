@@ -4805,3 +4805,21 @@ Monday live form Sharpe -1.02 (-11.6 % a year, drawdown 21.8 %); seven tranches 
 random-weekday control mean 0.34 (sd 0.60). The build check reproduced the investigation's Monday sleeve Sharpe (0.01), so the holdout is
 queued to open once as registered.
 
+### `carry_timing` (132): holdout opened once, 2026-11-21 02:39 UTC: FAILS
+
+2025-11-11..2026-09-30 (weak evidence: these dates were seen for carry). Seven tranches Sharpe 1.18 (+16.4 % a year, drawdown 10.1 %),
+0.89 at double cost; Monday live form 1.14 (+10.5 %, drawdown 6.0 %); random-weekday control mean 0.88 (sd 0.62); seven less Monday
+1.5 bp a day, t 0.76. Bar: four of five met; the drawdown limit of 10 % was missed (10.1 %). DSR 0.09 at 302 trials. Verdict as
+registered: fails; no forward book, no live change.
+
+Read together with cap_study (119): the weekday effect seen on development (t 3.63) did not carry into the holdout (t 0.76), so it was
+most likely noise. The carry leg's live (Monday, day-late) form lost on 2024-02..2025-11 (Sharpe about -1 at 3x with the throttle) and
+earned on 2025-11..2026-09 (Sharpe 1.14 at the replay's sizing): the edge is regime-dependent, not absent. Any go-live decision on the
+carry leg has to rest on that split, not on either period alone.
+
+### Rust core built on the PC, 2026-11-21
+
+`rust_build` (02:39 UTC): rustc and cargo were already installed on the PC; cargo build, maturin (installed by the job), wheel, pip install
+and import all passed, and the parity check against the Python kernels passed. `apex_core 0.1.0` is installed for C:\Python313. A
+cp1252 decode error in the job's output reader was cosmetic; the reader now decodes UTF-8 with replacement.
+
