@@ -51,7 +51,9 @@ const ago = (ms) => (isNum(ms) ? `<time data-at="${ms}" title="${esc(new Date(ms
 function when(stamp) {
   const ms = tms(stamp);
   if (!isNum(ms)) return DASH;
-  return `<span title="${esc(String(stamp))} UTC">${new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>`;
+  // the date and the time each keep one line, so a narrow table puts the time under the date instead of breaking it in four (2026-11-21)
+  const d = new Date(ms);
+  return `<span class="when" title="${esc(String(stamp))} UTC"><span>${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })},</span> <span>${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</span></span>`;
 }
 const day = (stamp) => { const ms = tms(stamp); return isNum(ms) ? new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : DASH; };
 const tip = (text, t) => `<abbr title="${esc(t)}">${text}</abbr>`;
@@ -295,13 +297,26 @@ async function control(action, params) {
   return res;
 }
 const act = (action, params, label, cls = "ghost", extra = "") => VIEWER || !V2_ACTIONS.includes(action) ? "" : `<button class="${cls}" data-act="${action}" data-params='${esc(JSON.stringify(params))}' ${extra}>${label}</button>`;
+// Toasts of one kind fold into one (2026-11-21: three "Status check" toasts stacked over Markets on the PC): the newest message and a
+// count, and its time to go starts again; a tap dismisses it. At most three kinds show at once. live.js sends its toasts through this one.
 function toast(title, msg, bad) {
-  const el = document.createElement("div");
-  el.className = "toast" + (bad ? " bad" : "");
-  el.innerHTML = `<b>${esc(title)}</b><span>${esc(msg || "")}</span>`;
-  $("#toasts").appendChild(el);
-  setTimeout(() => el.remove(), bad ? 9000 : 5000);
+  const host = $("#toasts");
+  if (!host) return;
+  let el = Array.from(host.children).find((t) => t.getAttribute("data-key") === title && !t.classList.contains("out"));
+  const n = el ? Number(el.getAttribute("data-n") || 1) + 1 : 1;
+  if (!el) { el = document.createElement("div"); el.className = "toast" + (bad ? " bad" : ""); el.setAttribute("data-key", title); el.setAttribute("role", "status"); host.appendChild(el); }
+  else if (bad) el.classList.add("bad");
+  el.setAttribute("data-n", String(n));
+  el.innerHTML = `<b>${esc(title)}${n > 1 ? ` <span class="t-n">×${n}</span>` : ""}</b><span class="t-msg">${esc(msg || "")}</span>`;
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const gone = () => { el.classList.add("out"); setTimeout(() => el.remove(), reduced ? 0 : 220); };
+  clearTimeout(el.__t);
+  el.__t = setTimeout(gone, bad ? 9000 : 5000);
+  el.onclick = () => { clearTimeout(el.__t); gone(); };
+  const shown = Array.from(host.children).filter((t) => !t.classList.contains("out"));
+  if (shown.length > 3) shown.slice(0, shown.length - 3).forEach((t) => t.remove());
 }
+window.apexToast = toast;
 
 /* ------------------------------------------------------------------------------------------ small parts */
 function tbl(cols, rows, o = {}) {
@@ -675,7 +690,7 @@ PAGES.trade = {
       ${kpi("Positions", e ? e.n : DASH, esc(A.venue), s)}
       ${kpi(tip("Long", "Value of everything held that gains when prices rise"), e ? kusd(e.long) : DASH, "", s, "long")}
       ${kpi(tip("Short", "Value of everything held that gains when prices fall"), e ? kusd(e.short) : DASH, e ? `net <span data-live="net">${kusd(e.net)}</span>` : "", s, "short")}
-      ${eng ? kpi("Last pass", esc(eng.status || "–"), `${isNum(eng.failed) ? eng.failed + " failed · " : ""}${eng.real_legs ?? "?"} legs on the account, ${eng.shadow_legs ?? "?"} carried on paper`, src("Testnet loop log", tms(eng.at)))
+      ${eng ? lastPassKpi(eng)
         : kpi("Open P&L", isNum(A.a && A.a.upnl) ? susd(A.a.upnl) : e ? susd((A.open || []).reduce((x, p) => x + (p.upnl || 0), 0)) : DASH, "unrealised, at current prices", s, "upnl_total")}
     </section>`;
     const ST = stopsFor(UI.money), stopBy = {};
@@ -756,7 +771,7 @@ PAGES.markets = {
     const gaps = tm && tm.ok ? `<section class="card wide"><h2>${tip("Testnet against mainnet prices", "How far the practice exchange's price is from the real one, and how much its order book can take: why some legs are carried on paper")}</h2>${tbl([
       { h: "Coin", f: (r) => `<a href="#/coin/${encodeURIComponent(r.coin)}"><b>${esc(r.coin)}</b></a>` }, { h: "Where", f: (r) => (r.where === "account" ? pill("on the account", "ok") : pill("on paper")) },
       { h: "Gap", n: 1, tip: "Testnet price against mainnet's, in basis points (100 bp = 1%)", f: (r) => (isNum(r.gap_bp) ? num(r.gap_bp, 0) + " bp" : DASH) }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? num(r.spread_bp, 1) + " bp" : DASH) },
-      { h: "Why", f: (r) => esc(r.why || "") }], (tm.rows || []).slice().sort((x, y) => Math.abs(y.gap_bp || 0) - Math.abs(x.gap_bp || 0)).slice(0, 12))}${src("Hyperliquid testnet and mainnet public books", tms(tm.at))}</section>`
+      { h: "Why", f: (r) => esc(r.why || "") }], (tm.rows || []).slice().sort((x, y) => Math.abs(y.gap_bp || 0) - Math.abs(x.gap_bp || 0)).slice(0, 12))}${tm.stale ? `<span class="small warn-t">${esc(tm.stale_error || "a saved read")}</span>` : ""}${src("Hyperliquid testnet and mainnet public books", tms(tm.at))}</section>`
       : UI.money === "testnet" ? `<section class="card wide"><h2>Testnet against mainnet prices</h2>${tm ? `<div class="muted small">${esc(tm.error || "")}</div>` : failNote("/api/testnet/markets", null, "the testnet markets")}</section>` : "";
     return `<div class="row">${btc}${mine}</div><div class="row">${movers}${gaps}</div>
       <div class="row"><section class="card full"><h2>${tip("Shock feed, last 48 hours", "When someone who knows more, or must act, moves in one place, the move travels through everything linked to it. Each shock is recorded once; every book reads it.")}</h2>${shocksHtml()}
@@ -1549,16 +1564,32 @@ function squarify(items, W, H) {
   if (row.length) lay(row);
   return out;
 }
+// One diverging scale for every heatmap (2026-11-21, the same as live.js's): charcoal at zero, through deep green to acid for a gain and
+// through deep red to coral for a loss, t from −1 to 1. The flat alpha tints before it came out olive and maroon on the dark cards.
+const HEAT = { up: [[0, [28, 33, 27]], [0.4, [32, 76, 38]], [0.75, [76, 140, 46]], [1, [196, 236, 64]]],
+  down: [[0, [28, 33, 27]], [0.4, [82, 28, 36]], [0.75, [150, 38, 52]], [1, [226, 62, 80]]] };
+function heatFill(t) {
+  t = isNum(t) ? Math.max(-1, Math.min(1, t)) : 0;
+  const a = Math.abs(t), st = t >= 0 ? HEAT.up : HEAT.down;
+  let i = 1;
+  while (i < st.length - 1 && a > st[i][0]) i++;
+  const [x0, c0] = st[i - 1], [x1, c1] = st[i], k = Math.min(1, (a - x0) / (x1 - x0));
+  const c = c0.map((v, j) => Math.round(v + (c1[j] - v) * k));
+  return { bg: `rgb(${c.join(",")})`, dark: (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255 > 0.5 };
+}
+const heatRamp = () => `linear-gradient(90deg, ${Array.from({ length: 13 }, (_, i) => heatFill(i / 6 - 1).bg).join(", ")})`;
+const heatLegend = (lo, hi, sides) => `<div class="ht-legend" aria-hidden="true"><span class="num">${lo}</span><i class="ht-ramp" style="background:${heatRamp()}"></i><span class="num">${hi}</span>${sides ? '<span class="ht-keys"><i class="ht-side long">L</i>long <i class="ht-side short">S</i>short</span>' : ""}</div>`;
 function positionMap(open) {
   const items = (open || []).filter((p) => p.value > 0).map((p) => ({ v: p.value, p })).sort((a, b) => b.v - a.v);
   if (!items.length) return '<div class="muted small">No open positions.</div>';
   const W = 1000, H = 340;
   return `<div class="pm">${squarify(items, W, H).map((c) => {
-    const p = c.item.p, r = p.value ? (p.upnl || 0) / p.value : 0, t = Math.min(1, Math.abs(r) / 0.02);
-    const bg = r >= 0 ? `rgba(214,251,62,${(0.07 + 0.6 * t).toFixed(2)})` : `rgba(255,79,94,${(0.1 + 0.6 * t).toFixed(2)})`;
-    const big = c.w > 90 && c.h > 60, mid = c.w > 50 && c.h > 26;
-    return `<a class="pm-cell ${t > 0.55 && r >= 0 ? "ink" : ""}" href="#/coin/${encodeURIComponent(String(p.coin).replace(/ spot$/, ""))}" style="left:${(c.x / W * 100).toFixed(2)}%;top:${(c.y / H * 100).toFixed(2)}%;width:${(c.w / W * 100).toFixed(2)}%;height:${(c.h / H * 100).toFixed(2)}%;background:${bg}"
-      title="${esc(p.coin)} ${esc(p.side)} · $${Math.round(p.value)} · open P&L ${(p.upnl >= 0 ? "+" : "-") + "$" + Math.abs(p.upnl || 0).toFixed(2)} (${(r * 100).toFixed(2)}%)">${mid ? `<b>${esc(p.coin)}</b>` : ""}${big ? `<span>${(p.upnl >= 0 ? "+" : "−") + "$" + Math.abs(p.upnl || 0).toFixed(Math.abs(p.upnl) >= 100 ? 0 : 2)}</span>` : ""}</a>`; }).join("")}</div>`;
+    const p = c.item.p, r = p.value ? (p.upnl || 0) / p.value : 0, f = heatFill(r / 0.02), side = p.side === "long" ? "long" : "short";
+    // the map is 1000 x 340 units drawn at the card's width: a desk card is about that wide, a phone's about 0.35 of it
+    const tier = c.w > 150 && c.h > 110 ? "l" : c.w > 90 && c.h > 70 ? "m" : c.w > 50 && c.h > 30 ? "s" : "xs";
+    const pnl = (p.upnl >= 0 ? "+" : "−") + "$" + Math.abs(p.upnl || 0).toFixed(Math.abs(p.upnl) >= 100 ? 0 : 2);
+    return `<a class="pm-cell ht t-${tier} ${f.dark ? "ink-dark" : "ink-light"}" href="#/coin/${encodeURIComponent(String(p.coin).replace(/ spot$/, ""))}" style="left:${(c.x / W * 100).toFixed(2)}%;top:${(c.y / H * 100).toFixed(2)}%;width:${(c.w / W * 100).toFixed(2)}%;height:${(c.h / H * 100).toFixed(2)}%;background-color:${f.bg}"
+      title="${esc(p.coin)} ${esc(p.side)} · $${Math.round(p.value)} · open P&L ${(p.upnl >= 0 ? "+" : "-") + "$" + Math.abs(p.upnl || 0).toFixed(2)} (${(r * 100).toFixed(2)}%)"><span class="ht-top">${tier === "xs" ? "" : `<b class="ht-coin">${esc(p.coin)}</b>`}${tier === "l" || tier === "m" ? `<i class="ht-side ${side}">${tier === "l" ? (side === "long" ? "Long" : "Short") : side === "long" ? "L" : "S"}</i>` : ""}</span>${tier === "l" || tier === "m" ? `<span class="ht-pnl num">${pnl}</span>` : ""}${tier === "l" ? `<span class="ht-pct num">${(r >= 0 ? "+" : "−") + Math.abs(r * 100).toFixed(2)}%</span>` : ""}</a>`; }).join("")}</div>${heatLegend("−2%", "+2%", true)}`;
 }
 // The running stack's parts as cards (the classic desk's "The stack's parts"): each card is that part's own forward paper record.
 const FAM = { Carry: ["CA", "#d6fb3e"], Event: ["EV", "#ffb224"], Trend: ["TR", "#7fb2ff"], ML: ["ML", "#c08cff"], Macro: ["MA", "#5fd4c4"], Other: ["··", "#8d9686"] };
@@ -1585,6 +1616,15 @@ function engineHtml(s, papers) {
   return `<div class="small soft"><b>${esc(C.name)}</b>: ${on} of ${parts.length} parts trading in one book${fixed ? ", each at its fixed size" : ", shares set daily from each one's record"}${isNum(C.return) ? ` · the whole book on paper ${pct(C.return)} since ${esc(C.started || "it started")}` : ""}</div>
     <div class="pc-grid">${parts.map(card).join("")}</div><span class="small muted">Each card is that part's own paper record at mainnet prices, scored alone. How much of the account's profit each part made is not measured, so no card claims a share of it. Tap a card for how it works.</span>`;
 }
+// The testnet loop's last pass (/api/desk engine). A failed or unreachable try after it is shown under it; an unread log says so instead
+// of "–, ? legs on the account" (2026-11-20 QA: the log's last line was "beat off" and the desk read nothing).
+function lastPassKpi(eng) {
+  if (!eng || (!eng.status && !eng.at)) return kpi("Last pass", DASH, `<span class="warn-t">${esc((eng && eng.error) || "the loop log has no pass yet")}</span>`, src("Testnet loop log", eng && eng.event_at ? tms(eng.event_at) : null));
+  const legs = `${isNum(eng.failed) ? eng.failed + " failed · " : ""}${num(eng.real_legs || 0, 0)} legs on the account, ${num(eng.shadow_legs || 0, 0)} carried on paper`;
+  const late = eng.event ? `<br><span class="warn-t small">Since then ${ago(tms(eng.event_at))}: ${esc(String(eng.event).slice(0, 120))}</span>` : "";
+  return kpi("Last pass", esc(eng.status || DASH), legs + late, src("Testnet loop log", tms(eng.at)));
+}
+
 function engineNote(E, F, view) {
   const head = `${E.real_legs} markets trade on the account at ${num(E.gear || 1, 0)}x the stack's base size. ${E.shadow_legs} more are carried beside it in simulation (the HYPE hedge, and markets that are missing or too thin to fill here)`;
   if (!F || !F.ok) return `${head}. Their figure is not available: ${esc((F && F.error) || "the simulated legs could not be read")}.`;
@@ -1769,6 +1809,20 @@ function waterfall(parts) {
   return `<div class="wf">${rows.map(([k, v]) => `<div class="wf-row"><span>${esc(label[k] || k)}</span><div class="track"><i style="${v >= 0 ? `left:50%;width:${(v / mx) * 50}%;background:var(--up)` : `right:50%;width:${(-v / mx) * 50}%;background:var(--down)`}"></i></div><span class="num">${pct(v, 2)}</span></div>`).join("")}</div>`;
 }
 UI.testnetTab = "fills";
+// A fill's result. The exchange's refusal arrives as its whole JSON answer ("ExchangeError: hyperliquid {"status":"ok","response":...") and
+// 90 characters of it never reached the reason; a skipped order (at the size limit) was shown as failed (2026-11-20 QA). The reason the
+// exchange gave is pulled out, the full text stays in the tooltip.
+function fillWhy(err) {
+  const e = String(err || "");
+  const m = e.match(/"error"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  return m ? m[1].replace(/\\"/g, '"') : e.replace(/^ExchangeError:\s*/, "");
+}
+function fillResult(x) {
+  if (x.ok) return pill("filled", "ok");
+  const e = String(x.error || ""), skip = /^skipped\b/i.test(e), why = skip ? e.replace(/^skipped:\s*/i, "") : fillWhy(e);
+  return `${pill(skip ? "skipped" : "failed", skip ? "warn" : "bad")} <span class="small" title="${esc(e)}">${esc(why.length > 110 ? why.slice(0, 108) + "…" : why)}</span>`;
+}
+
 function testnetHtml() {
   const t = D("/api/testnet"), tm = M("/api/testnet");
   if (!t) return `<div class="card">${failNote("/api/testnet", null, "the testnet account")}</div>`;
@@ -1815,7 +1869,7 @@ function testnetHtml() {
   const tab = UI.testnetTab;
   const body = tab === "fills" ? tbl([{ h: "Time", f: (x) => when(x.t) }, { h: "Market", f: (x) => esc(x.coin) }, { h: "Side", f: (x) => `${x.side > 0 ? pill("buy", "long") : pill("sell", "short")}${x.reduce_only ? " " + pill("reduce") : ""}` },
       { h: "Filled", n: 1, f: (x) => qty(x.filled) }, { h: "Price", n: 1, f: (x) => px(x.avg_px) }, { h: "Slippage", n: 1, f: (x) => (isNum(x.slippage_bp) ? `${num(x.slippage_bp, 2)} bp` : DASH) }, { h: "Fee", n: 1, f: (x) => money(x.fee, 4) },
-      { h: "Result", f: (x) => (x.ok ? pill("filled", "ok") : `${pill("failed", "bad")} <span class="small">${esc(String(x.error || "").slice(0, 90))}</span>`) }], t.fills || [])
+      { h: "Result", f: fillResult }], t.fills || [])
     : tab === "skipped" ? tbl([{ h: "Time", f: (x) => when(x.t) }, { h: "Market", f: (x) => esc(x.coin) }, { h: "Side", f: (x) => (x.side > 0 ? "buy" : "sell") }, { h: "USD", n: 1, f: (x) => money(x.usd) }, { h: "Why", f: (x) => `<span class="small">${esc(x.why || "")}</span>` }], t.skipped || [])
     : tab === "handover" ? tbl([{ h: "Runner", f: (x) => `<b>${esc(x.runner)}</b>` }, { h: "Status", f: (x) => statusPill(x.status) }, { h: "Last pass", f: (x) => when(x.ran) }, { h: "Handover", f: (x) => (x.handover ? `${esc(x.handover.from)} → ${esc(x.handover.to)} ${when(x.handover.t)}` : DASH) }, { h: "Refusal", f: (x) => (x.refused ? `<span class="down small">${esc(String(x.refused).slice(0, 120))}</span>` : DASH) }], t.copies || [])
     : tab === "keepalive" ? `<pre class="block">${hlLog((t.keepalive || []).slice().reverse().join("\n"))}</pre>`
@@ -2261,14 +2315,18 @@ function pfMonteCarlo(r, days = 365, paths = 1000) {      // the record replayed
     fan: band.map((b, i) => ({ t: i * 7, p5: q(b, 0.05), p50: q(b, 0.5), p95: q(b, 0.95) })) };
 }
 function heatmap(names, cols) {
-  const n = names.length, cell = Math.max(22, Math.min(44, Math.floor(420 / Math.max(1, n)))), lab = 128, W = lab + n * cell + 8, H = n * cell + 96;
-  const col = (c) => (c >= 0 ? `rgba(214,251,62,${(0.12 + 0.75 * c).toFixed(2)})` : `rgba(255,107,107,${(0.12 + 0.75 * -c).toFixed(2)})`);
+  // Drawn at its own pixel size (capped by the card), so the labels stay 12 px instead of growing with a small matrix; the same scale as the
+  // position maps, correlation −1 to +1 (2026-11-21).
+  const n = names.length, cell = Math.max(30, Math.min(56, Math.floor(440 / Math.max(1, n)))), cut = (a, k) => (a.length > k ? a.slice(0, k - 1) + "…" : a);
+  const lab = Math.min(150, 16 + 7 * Math.max(...names.map((a) => cut(a, 18).length))), ext = 6.6 * Math.max(...names.map((a) => cut(a, 16).length));   // a column label, rotated 40°
+  const W = Math.ceil(lab + n * cell + ext * 0.77 + 4), H = Math.ceil(n * cell + 18 + ext * 0.64);
   let g = "";
-  names.forEach((a, i) => names.forEach((b, j) => { const c = i === j ? 1 : pfCorr(cols[a], cols[b]);
-    g += `<rect x="${lab + j * cell}" y="${i * cell}" width="${cell - 2}" height="${cell - 2}" rx="4" fill="${col(c)}"><title>${esc(a)} × ${esc(b)}: ${c.toFixed(2)}</title></rect>${cell >= 30 ? `<text x="${lab + j * cell + cell / 2 - 1}" y="${i * cell + cell / 2 + 3}" text-anchor="middle" class="hm-v">${c.toFixed(1)}</text>` : ""}`; }));
-  names.forEach((a, i) => { g += `<text x="${lab - 8}" y="${i * cell + cell / 2 + 4}" text-anchor="end" class="hm-l">${esc(a.length > 18 ? a.slice(0, 17) + "…" : a)}</text>`; });
-  names.forEach((a, j) => { g += `<text transform="translate(${lab + j * cell + cell / 2},${n * cell + 8}) rotate(50)" class="hm-l">${esc(a.length > 14 ? a.slice(0, 13) + "…" : a)}</text>`; });
-  return `<svg class="heatmap" viewBox="0 0 ${W} ${H}" role="img" aria-label="Correlation between the picked strategies">${g}</svg>`;
+  names.forEach((a, i) => names.forEach((b, j) => { const c = i === j ? 1 : pfCorr(cols[a], cols[b]), f = heatFill(c);
+    g += `<rect x="${lab + j * cell + 1.5}" y="${i * cell + 1.5}" width="${cell - 3}" height="${cell - 3}" rx="6" fill="${f.bg}" class="hm-c${i === j ? " hm-d" : ""}"><title>${esc(a)} × ${esc(b)}: ${c.toFixed(2)}</title></rect>`
+      + `<text x="${lab + j * cell + cell / 2}" y="${i * cell + cell / 2 + 4}" text-anchor="middle" class="hm-v ${f.dark ? "dk" : "lt"}">${c < 0 ? "−" : ""}${Math.abs(c).toFixed(cell >= 40 ? 2 : 1)}</text>`; }));
+  names.forEach((a, i) => { g += `<text x="${lab - 10}" y="${i * cell + cell / 2 + 4}" text-anchor="end" class="hm-l">${esc(cut(a, 18))}</text>`; });
+  names.forEach((a, j) => { g += `<text transform="translate(${lab + j * cell + cell / 2 - 4},${n * cell + 12}) rotate(40)" class="hm-l">${esc(cut(a, 16))}</text>`; });
+  return `<svg class="heatmap" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Correlation between the picked strategies">${g}</svg>${heatLegend("−1", "+1")}`;
 }
 function scatter(points, mix) {           // risk against return: up and to the left is better
   const all = [...points, mix].filter((p) => isNum(p.x) && isNum(p.y)); if (all.length < 2) return "";
@@ -2604,10 +2662,20 @@ function render() {
   try { html = P.render(R); } catch (e) { html = `<div class="card"><div class="err">This page could not be drawn: ${esc(e.message)}</div></div>`; console.error(e); }
   // Compared with the last page drawn, not with view.innerHTML: live.js moves numbers in place, so the DOM differs from it between draws
   // and comparing with the DOM would redraw the whole page on every refresh (2026-11-20).
-  if (LAST_HTML !== html || !view.firstChild) { view.innerHTML = html; LAST_HTML = html; view.classList[R.sec + R.tab !== UI.lastPage ? "add" : "remove"]("enter"); UI.lastPage = R.sec + R.tab; }
+  // Another page or money is always redrawn, even to the same HTML: Live's Performance and Closed tabs draw the same "not connected" note
+  // as Positions, so the Positions heatmap live.js had added stayed under them (2026-11-20 QA).
+  const pageKey = R.sec + R.tab + UI.money;
+  if (LAST_HTML !== html || !view.firstChild || UI.lastKey !== pageKey) { view.innerHTML = html; LAST_HTML = html; view.classList[R.sec + R.tab !== UI.lastPage ? "add" : "remove"]("enter"); UI.lastPage = R.sec + R.tab; UI.lastKey = pageKey; }
   if (UI.drawer) { if (UI.drawer.kind === "help") ensure("/api/guide"); renderDrawer(); }
   try { if (typeof CustomEvent === "function" && document.dispatchEvent) document.dispatchEvent(new CustomEvent("apex:render", { detail: { section: R.sec, tab: R.tab, money: UI.money } })); } catch (e) { }
+  if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(markScrollers);
 }
+// A table wider than its card, or a row of tabs wider than the page, scrolls sideways: its right edge fades while there is more to see, so a cut-off column reads as "scroll",
+// not as missing (2026-11-21). Measured once per draw (after live.js has added its column) and as the table is scrolled.
+const moreRight = (t) => t.scrollWidth - t.clientWidth - t.scrollLeft > 4;
+function markScrollers() { for (const t of $$(".tw", view).concat($$("#tabs, #health-line"))) t.classList.toggle("more", moreRight(t)); }
+document.addEventListener("scroll", (e) => { const t = e.target; if (t && t.classList && (t.classList.contains("tw") || t.id === "tabs" || t.id === "health-line")) t.classList.toggle("more", moreRight(t)); }, true);
+window.addEventListener("resize", () => { clearTimeout(UI.moreT); UI.moreT = setTimeout(markScrollers, 150); });
 // The server's build, as the classic page checks it: a newer Control Center on disk that is not running yet is said plainly, and a page
 // left open after an update loads the new one, once for that build (sessionStorage, or window.name where storage is blocked).
 let APP_BUILD = null;

@@ -92,7 +92,7 @@ def test_a_silent_hl_feed_is_reconnected_and_the_reconnect_is_logged(tmp_path, r
 def test_a_slow_coin_list_look_cannot_stop_the_tape(tmp_path, recorder, monkeypatch):
     monkeypatch.setattr(hr, "REFRESH_TIMEOUT_S", 0.05)
     recorder += [Talking([trade(i) for i in range(1, 30)])]
-    out = asyncio.run(hr.record(["BTC"], 0.6 / 60, hr.Tape(tmp_path / "tape"), refresh=lambda: time.sleep(2.0) or ["ETH"], every_s=0.1, idle_s=0.3))
+    out = asyncio.run(hr.record(["BTC"], 3.0 / 60, hr.Tape(tmp_path / "tape"), refresh=lambda: time.sleep(2.0) or ["ETH"], every_s=0.1, idle_s=0.3))   # 3 s: 29 reads at Windows' 15.6 ms timer tick need ~0.5 s, more under load
     assert out["rows"] == 29                                           # every trade read while each look hung for two seconds
     assert "no answer in 0.05 s" in hr.LOG.read_text(encoding="utf-8")
 

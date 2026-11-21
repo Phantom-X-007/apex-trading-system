@@ -1,75 +1,88 @@
 /* APEX Control Center 2.0 — the live layer (live.js): ticker tape, LIVE dot and countdowns, sparklines, heatmap, movers, source tips.
    Same palette as app.css. Motion is transform and opacity only (no layout per frame), and none at all under prefers-reduced-motion. */
-.lv-bar { position: sticky; top: 0; z-index: 15; margin: -8px -4px 0; padding: 6px 4px 6px; background: rgba(6,7,6,.94); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line2); display: flex; flex-direction: column; gap: 4px; }
+/* Flush with the top and the whole width of the main column (it cancels .main's 24px / 32px padding): with -8px it stood 16px down, a dark
+   strip of backdrop above the tape that read as a black band, and content scrolled past it in the side gutters (2026-11-20 QA). Glass like
+   the rail, not a near-black slab. */
+.lv-bar { position: sticky; top: 0; z-index: 15; margin: -24px -32px 0; padding: 10px 32px 8px; background: linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,.01)), rgba(5,7,5,.8); -webkit-backdrop-filter: blur(24px) saturate(160%); backdrop-filter: blur(24px) saturate(160%); border-bottom: 1px solid rgba(255,255,255,.07); display: flex; flex-direction: column; gap: 4px; }
+/* on a laptop screen the keyboard hint, then "Hourly run", wrapped to lines of their own: one line that scrolls sideways, as on the phone */
+@media (max-width: 1279px) { .lv-hint { display: none; } .lv-status { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; } .lv-status::-webkit-scrollbar { display: none; } }
 /* the positions card, once live.js adds its Live column, takes the whole row so no column hides behind a scroll on a desk screen */
 .row > .card.lv-wide-card { flex: 1 1 100%; }
-.lv-tape { overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--card); -webkit-mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); }
+.lv-tape { overflow: hidden; border: 1px solid rgba(255,255,255,.06); border-radius: 10px; background: rgba(9,11,9,.72); box-shadow: inset 0 1px 0 rgba(255,255,255,.03); -webkit-mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(90deg, transparent, #000 24px, #000 calc(100% - 24px), transparent); }
 .lv-track { display: flex; width: max-content; will-change: transform; }
 .lv-track.run { animation: lv-scroll var(--lv-dur, 40s) linear infinite; }
 .lv-tape:hover .lv-track.run, .lv-bar.paused .lv-track.run { animation-play-state: paused; }
 @keyframes lv-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
-.lv-item { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 14px; color: var(--text2); white-space: nowrap; border-right: 1px solid var(--line2); border-radius: 6px; font-size: 13px; }
-.lv-item b { color: var(--text); font-weight: 650; letter-spacing: .02em; }
+.lv-item { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 16px; color: var(--text2); white-space: nowrap; border-right: 1px solid rgba(255,255,255,.05); border-radius: 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+.lv-item b { color: var(--text); font: 700 13px var(--num); font-stretch: 106%; letter-spacing: .02em; }
+.lv-item .lv-ch { font-size: 12px; font-weight: 550; }
 .lv-item.held b { color: var(--acid); }
-.lv-item .lv-px { color: var(--text); padding: 1px 3px; border-radius: 4px; }
+.lv-item .lv-px { color: var(--text); padding: 1px 3px; border-radius: 4px; display: inline-block; text-align: right; font-weight: 500; }
 .lv-item:hover { background: var(--hover); color: var(--text); }
 .lv-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--soft); min-height: 22px; padding: 0 4px; }
-.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; }
-.lv-cd { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--soft); }
+/* the state keeps one width as its age ticks ("0 s" to "12 s"), so the countdowns after it never shift (2026-11-21) */
+.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 17.5ch; letter-spacing: .01em; }
+.lv-state.ok { color: var(--text); } .lv-state.warn { color: var(--warn); } .lv-state.bad { color: var(--down); } .lv-state.pause { color: var(--info); }
+.lv-cd { font-variant-numeric: tabular-nums; color: var(--soft); }
 .lv-hint { color: var(--muted); margin-left: auto; }
-.lv-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; position: relative; }
-.lv-dot.ok { background: var(--acid); }
+.lv-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; position: relative; }
+.lv-dot.ok { background: var(--acid); box-shadow: 0 0 10px rgba(214,251,62,.6); }
 .lv-dot.warn { background: var(--amber); }
-.lv-dot.bad { background: var(--danger); }
+.lv-dot.bad { background: var(--danger); box-shadow: 0 0 10px rgba(255,79,94,.6); }
 .lv-dot.pause { background: var(--info); }
 .lv-dot.pulse::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--acid); animation: lv-pulse 1.6s ease-out infinite; }
 @keyframes lv-pulse { from { transform: scale(1); opacity: .7; } to { transform: scale(2.8); opacity: 0; } }
 
 /* positions: the live column */
 td.lv-live { white-space: nowrap; }
-.lv-live .lv-pct { display: inline-block; min-width: 62px; font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.lv-spark { width: 64px; height: 18px; vertical-align: middle; margin-left: 6px; }
+.lv-live .lv-pct { display: inline-block; min-width: 60px; font-variant-numeric: tabular-nums; }
+.lv-spark { width: 52px; height: 18px; vertical-align: middle; margin-left: 6px; }
 .lv-spark path { fill: none; stroke-width: 1.4; vector-effect: non-scaling-stroke; stroke: var(--soft); }
 .lv-spark.up path { stroke: var(--up); }
 .lv-spark.down path { stroke: var(--down); }
 [data-live], td.lv-live, .lv-item { border-radius: 6px; }
 
-/* heatmap: size is exposure, colour is P&L */
-.lv-heat { position: relative; height: 320px; border-radius: 10px; overflow: hidden; background: var(--raise); }
-.lv-tile { position: absolute; box-sizing: border-box; border: 1px solid var(--bg); padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; overflow: hidden; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.6); transition: background-color .6s; }
-.lv-tile b { font-size: 13px; font-weight: 700; }
-.lv-tile .num { font-size: 12.5px; }
-.lv-tile .up, .lv-tile .down { color: #fff; }
-.lv-tile.short { box-shadow: inset 0 -3px 0 var(--info); }
-.lv-tile:hover { outline: 2px solid var(--acid); outline-offset: -2px; z-index: 1; color: #fff; }
+/* heatmap: size is exposure, colour is P&L. The tiles are app.css's .ht (shared with the position map on Performance). */
+.lv-heat { position: relative; height: 340px; margin: -1.5px; }
+.lv-heat > .muted { padding: 12px 2px; }
 
 /* movers */
 .lv-mv { display: flex; flex-direction: column; gap: 8px; }
 .lv-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .lv-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 999px; background: var(--raise); color: var(--text2); font-size: 13px; white-space: nowrap; }
-.lv-chip b { color: var(--text); }
+.lv-chip b { color: var(--text); font: 700 13px var(--num); font-stretch: 106%; letter-spacing: .02em; }
+.lv-chip .num { font-variant-numeric: tabular-nums; }
+.lv-mv .lbl { margin-bottom: 2px; }
+.lv-mv + .lv-mv { margin-top: 12px; }
 .lv-chip:hover { border-color: var(--acid); color: var(--text); }
 
 /* where a number comes from */
-.lv-tip { position: fixed; z-index: 70; max-width: 300px; padding: 8px 10px; border-radius: 8px; background: var(--raise); border: 1px solid var(--edge); color: var(--text2); font-size: 12px; line-height: 1.4; pointer-events: none; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+.lv-tip { position: fixed; z-index: 70; max-width: 300px; padding: 8px 10px; border-radius: 8px; background: rgba(17,20,16,.97); border: 1px solid var(--edge); color: var(--text2); font-size: 12px; line-height: 1.4; pointer-events: none; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
 .lv-tip[hidden] { display: none; }
 [data-lv-src] { cursor: help; }
 a[data-lv-src] { cursor: pointer; }
 
 @media (max-width: 699px) {
   .main > header.top { order: -1; }                 /* the phone: logo, title and the money switch first, then the tape (sticky) */
-  .lv-bar { margin: 0 -6px; }
+  .lv-bar { margin: 0 -14px; padding: 6px 14px; }
   .lv-status { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; }
   .lv-status::-webkit-scrollbar { display: none; }
   .lv-item { min-height: 44px; padding: 0 12px; }
   .lv-wide { display: none; }
-  .lv-heat { height: 240px; }
+  .lv-heat { height: 300px; }
   .lv-chip { min-height: 44px; }
+  /* movers two to a row, each chip its coin, price and move (one to a row ran six screens long) */
+  .lv-chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .lv-chip { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 8px; padding: 5px 12px; border-radius: 12px; font-size: 13px; min-width: 0; }
+  .lv-chip b { grid-column: 1; grid-row: 1; }
+  .lv-chip .num { grid-column: 1; grid-row: 2; font-size: 11.5px; color: var(--soft); line-height: 1.25; }
+  .lv-chip > span:last-child { grid-column: 2; grid-row: 1 / 3; font-weight: 600; }
+  .lv-chips > .muted { grid-column: 1 / -1; }
   .lv-spark { width: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .lv-tape { overflow-x: auto; -webkit-mask-image: none; mask-image: none; }
   .lv-track.run { animation: none; }
   .lv-dot.pulse::after { animation: none; display: none; }
-  .lv-tile { transition: none; }
+  .ht { transition: none; }
 }

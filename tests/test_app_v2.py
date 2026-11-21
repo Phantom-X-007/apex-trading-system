@@ -55,6 +55,24 @@ def test_v2_is_served_with_the_token_and_its_files_only(server):
     assert code == 200 and b'href="/v2/"' in body and b"Try the new Control Center" in body and b"/static/app.js?v=" in body
 
 
+def test_the_bundled_fonts_are_served_as_woff2_and_their_licences_ship_with_them(server):
+    """2026-11-21: Inter and JetBrains Mono are not installed on Windows, so the page ships its faces (static/v2/fonts) and fetches none."""
+    css = (V2 / "app.css").read_text(encoding="utf-8")
+    urls = re.findall(r'url\("(/v2/fonts/[^"?]+)(\?v=[^"]+)?"\)', css)
+    assert len(urls) >= 4
+    for path, ver in urls:
+        f = V2 / path[len("/v2/"):]
+        assert f.is_file() and f.read_bytes()[:4] == b"wOF2", path
+        code, body, h = _req(server, path + ver)                                  # no cookie needed, as for app.js
+        assert code == 200 and h["Content-Type"] == "font/woff2" and body == f.read_bytes() and "immutable" in h["Cache-Control"]
+    assert css.count("@font-face") == len(urls) and css.count("font-display: swap") == len(urls)
+    for fam in ("Inter", "Archivo", "JetBrainsMono"):
+        assert "SIL Open Font License" in (V2 / "fonts" / f"LICENSE-{fam}.txt").read_text(encoding="utf-8")
+    assert _req(server, "/v2/fonts/LICENSE-Inter.txt")[0] == 404 and _req(server, "/v2/fonts/nope.woff2")[0] == 404
+    assert _req(server, "/v2/fonts/../../server.py")[0] == 404
+    assert "font-variant-numeric: tabular-nums" in css and "--num: \"Archivo\"" in css
+
+
 def test_the_header_the_page_sends_is_the_classic_one():
     assert "document.querySelector(`meta[name=\"${n}\"]`)" in JS and 'meta("apex-token")' in JS
     assert JS.count('"X-APEX-Token": TOKEN') == 2                            # GET and POST, as the classic page
@@ -722,7 +740,7 @@ def _snap(seq: int, mid: float, fills: list, alerts: list) -> dict:
             "clock": {"funding_next_ms": now + 1_500_000, "passes": [{"name": "fund", "next_ms": now + 2_000_000, "rule": "r"}]}, "errors": {}, "streams": 1}
 
 
-def _live_run(tmp_path, page: str, hash_: str, reduced: bool = False, fail_stream: int = 0, hide: bool = False) -> dict:
+def _live_run(tmp_path, page: str, hash_: str, reduced: bool = False, fail_stream: int = 0, hide: bool = False, more_alerts: list = None) -> dict:
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
@@ -730,7 +748,7 @@ def _live_run(tmp_path, page: str, hash_: str, reduced: bool = False, fail_strea
     f1 = {"id": "f1", "t": "2026-11-20T08:00:00", "coin": "TNCOIN", "side": "buy", "qty": 1.0, "px": 100.0, "usd": 100.0}
     f2 = {"id": "f2", "t": "2026-11-20T08:01:00", "coin": "TNCOIN", "side": "sell", "qty": 0.5, "px": 104.0, "usd": 52.0, "pnl": 2.0}
     al = {"id": "limit:1", "kind": "limit", "level": "bad", "text": "FLATTEN is in force on stack_core"}
-    events = [_snap(1, 102.0, [f1], []), _snap(2, 104.0, [f2, f1], [al]), _snap(3, 99.0, [f2, f1], [al])]
+    events = [_snap(1, 102.0, [f1], []), _snap(2, 104.0, [f2, f1], [al] + (more_alerts or [])), _snap(3, 99.0, [f2, f1], [al] + (more_alerts or []))]
     (tmp_path / "lh.js").write_text(LIVE_HARNESS, encoding="utf-8")
     (tmp_path / "lin.json").write_text(json.dumps({"view": view, "hash": hash_, "coin": "TNCOIN", "events": events, "reduced": reduced, "failStream": fail_stream, "hide": hide}), encoding="utf-8")
     r = subprocess.run([node, str(tmp_path / "lh.js"), str(V2 / "live.js"), str(tmp_path / "lin.json")], capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -813,6 +831,31 @@ def test_the_live_layer_on_home_and_markets(tmp_path):
     assert hk["nav"] == "$••••" and "11,11" not in " ".join(x[2] or "" for x in h["kpis"])   # the hide-balance switch holds
     m = {x["name"]: x for x in _live_run(tmp_path, "markets", "#/markets")["steps"]}["second"]
     assert 'href="#/coin/BTC"' in m["movers"] and "+5.00%" in _plain(m["movers"]) and "Since you opened this page" in m["movers"]
+
+
+def test_toasts_of_one_kind_fold_into_one_with_a_count(tmp_path):
+    """2026-11-21: three "Status check" toasts stacked over Markets on the owner's PC. Alerts of one kind now fold into one toast that
+    shows the newest message and how many there were."""
+    hs = [{"id": f"health:{i}", "kind": "health", "level": "warn", "text": f"line {i} needs a look"} for i in range(2)]   # live.js toasts 3 alerts a tick
+    second = {x["name"]: x for x in _live_run(tmp_path, "markets", "#/markets", more_alerts=hs)["steps"]}["second"]
+    checks = [t for t in second["toasts"] if t.startswith("Status check")]
+    assert len(checks) == 1 and "×2" in checks[0] and "line 1 needs a look" in checks[0], second["toasts"]
+    assert any(t.startswith("Limit tripped") for t in second["toasts"]) and len(second["toasts"]) == 3   # other kinds keep their own toast
+    live = (V2 / "live.js").read_text(encoding="utf-8")
+    assert "data-key" in JS and "shown.length > 3" in JS and "data-key" in live and "live.length > 3" in live   # at most three kinds at once
+    assert "W.apexToast" in live and "window.apexToast = toast;" in JS                                      # one toast stack for both
+
+
+def test_the_heatmaps_share_one_diverging_scale_with_a_legend(tmp_path):
+    live = (V2 / "live.js").read_text(encoding="utf-8")
+    scale = re.search(r"const HEAT = (\{.*?\});", live, re.S).group(1)
+    assert scale.split() == re.search(r"const HEAT = (\{.*?\});", JS, re.S).group(1).split()       # live.js and app.js: the same stops
+    assert "[0, [28, 33, 27]]" in scale                                                              # charcoal at zero, not a tint of the card
+    out = _live_run(tmp_path, "trade", "#/trade")
+    heat = {x["name"]: x for x in out["steps"]}["second"]["heat"]
+    assert 'class="lv-tile long ht t-' in heat and "background-color:rgb(" in heat and 'class="ht-coin"' in heat
+    assert "ht-ramp" in live and "full colour at 5%" in live                                           # the legend states the clamp
+    assert 'heatLegend("−1", "+1")' in JS and 'heatLegend("−2%", "+2%", true)' in JS
 
 
 def test_the_live_layer_polls_when_the_stream_fails(tmp_path):

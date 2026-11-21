@@ -231,6 +231,10 @@ def _overview() -> dict:
     return {**o, "testnet": {**o["testnet"], "equity_source": "runner", "equity_error": why}}
 
 
+# What /v2/ serves from static/v2, by suffix: the Windows registry can map these wrongly, so they are fixed here.
+V2_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
+
+
 class App(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = sys.platform != "win32"      # on Windows it would let a second server bind the same port
@@ -339,11 +343,13 @@ class Handler(BaseHTTPRequestHandler):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             return self._page(tok, role, v2=True)
-        if url.path.startswith("/v2/"):                      # its script and style, and nothing else in that folder
+        if url.path.startswith("/v2/"):                      # its script, style and bundled fonts, and nothing else in that folder
             p = (STATIC / "v2" / url.path[len("/v2/"):]).resolve()
-            if (STATIC / "v2").resolve() not in p.parents or not p.is_file() or p.suffix not in (".js", ".css"):
+            # .woff2 (2026-11-21): the type faces ship with the page (static/v2/fonts), since Inter and JetBrains Mono are not installed on
+            # Windows and the page may fetch nothing from another host. The licence files beside them are not served.
+            if (STATIC / "v2").resolve() not in p.parents or not p.is_file() or p.suffix not in V2_TYPES:
                 return self._send(404, b"not found", "text/plain")
-            ctype = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}[p.suffix]
+            ctype = V2_TYPES[p.suffix]
             return self._send(200, p.read_bytes(), ctype, cache="public, max-age=31536000, immutable" if "v" in q else "no-cache")
         if url.path == "/manifest.webmanifest":              # makes the page installable; opened from the home screen it carries its own link
             start = f"/?t={tok}" if authed else "/"

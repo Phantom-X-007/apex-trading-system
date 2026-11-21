@@ -1,0 +1,6 @@
+Type faces bundled with the APEX Control Center 2.0 (2026-11-21), so the page looks the same on every PC and phone and fetches nothing
+from another host. All three are under the SIL Open Font License 1.1 (the LICENSE-*.txt files beside them).
+
+inter-latin-wght.woff2, inter-latin-ext-wght.woff2   Inter (variable weight), npm @fontsource-variable/inter 5.3.0
+archivo-latin-wdth-wght.woff2                         Archivo (variable width and weight), npm @fontsource-variable/archivo 5.3.0
+jetbrains-mono-latin-wght.woff2                       JetBrains Mono (variable weight), npm @fontsource-variable/jetbrains-mono 5.3.0

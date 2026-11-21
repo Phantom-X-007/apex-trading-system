@@ -1,25 +1,39 @@
-/* APEX Control Center 2.0. Dark, dense, calm. No web fonts are fetched: Inter and JetBrains Mono are used when installed, else the system's. */
+/* APEX Control Center 2.0. Dark, dense, calm.
+   Type (2026-11-21): the faces ship with the page (fonts/, SIL OFL, see fonts/SOURCES.txt) because Inter and JetBrains Mono are not on
+   Windows, and on the owner's PC every figure fell back to Consolas. Nothing is fetched from another host.
+   - Archivo (variable width and weight): page titles, headline figures and coin names. Its width axis lets a figure sit semi-condensed in a
+     phone tile and a title stand wide on a desk, from one file.
+   - Inter: everything else, with tabular figures on every number so columns line up and live values do not jitter as they tick.
+   - JetBrains Mono: code, logs and file names only.
+   Scale (px): 11.5 meta, 12.5 small and labels, 14 body, 15 card titles, 20 drawer titles, 24 and 30 figures and page titles. */
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("/v2/fonts/inter-latin-wght.woff2?v=5.3.0") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("/v2/fonts/inter-latin-ext-wght.woff2?v=5.3.0") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: "Archivo"; font-style: normal; font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; src: url("/v2/fonts/archivo-latin-wdth-wght.woff2?v=5.3.0") format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 100 800; font-display: swap; src: url("/v2/fonts/jetbrains-mono-latin-wght.woff2?v=5.3.0") format("woff2"); }
 :root {
   --bg: #060706; --card: #0d0f0d; --raise: #111410; --hover: #151915; --line: #1f241d; --line2: #151915; --edge: #272d24;
   --text: #e4e9dc; --text2: #c9d1c0; --soft: #a3ad9b; --muted: #8d9686;
   --acid: #d6fb3e; --acid2: #ecffa0; --up: #d6fb3e; --down: #ff8a94; --warn: #ffcf70; --info: #9cc3ff; --danger: #ff4f5e; --amber: #ffb224;
   --ok-bg: #1d2a0c; --warn-bg: #2a2410; --bad-bg: #2a1013; --info-bg: #0f1a2a; --muted-bg: #1a1d19;
-  --sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --num: "Bahnschrift", "DIN Alternate", "Roboto Condensed", Inter, system-ui, sans-serif;   /* the classic page's figure face */
+  --num: "Archivo", "Bahnschrift", "DIN Alternate", "Inter", system-ui, sans-serif;   /* titles and headline figures */
   --halt: #c08cff; --glass: rgba(13,15,13,.74); --glass2: rgba(17,20,16,.82); --glow: 0 0 0 1px rgba(214,251,62,.28), 0 0 22px rgba(214,251,62,.10);
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 28px; --ease: cubic-bezier(.2,.8,.2,1);
   --r: 14px;
+  --t-meta: 11.5px; --t-small: 12.5px; --t-body: 14px; --t-h2: 15px; --t-h-drawer: 20px; --t-fig: 30px; --t-title: 30px;
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); -webkit-text-size-adjust: 100%; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); -webkit-text-size-adjust: 100%; font-feature-settings: "cv11" 1; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
 a { color: var(--acid); text-decoration: none; }
 a:hover { color: var(--acid2); }
 a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--acid); outline-offset: 2px; }
 h1, h2, h3 { margin: 0; }
 code, .mono { font-family: var(--mono); font-size: 12.5px; }
-.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.num { font-variant-numeric: tabular-nums; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .skip { position: absolute; left: -999px; top: 8px; background: var(--acid); color: var(--bg); padding: 8px 12px; border-radius: 8px; z-index: 50; }
 .skip:focus { left: 8px; }
@@ -100,9 +114,10 @@ button.top-halt.on { background: var(--bad-bg); }
 .card.empty { color: var(--muted); }
 .kpi { gap: 8px; }
 .lbl { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
-.big { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 30px; font-weight: 600; line-height: 1.15; overflow-wrap: anywhere; }
+.big { font-family: var(--num); font-variant-numeric: tabular-nums; font-size: var(--t-fig); font-weight: 600; font-stretch: 94%; letter-spacing: -.01em; line-height: 1.1; overflow-wrap: anywhere; }
 .big .of { font-size: 18px; color: var(--muted); }
 .kpi .note { font-size: 13px; color: var(--muted); }
+.kpi .big { align-self: flex-start; max-width: 100%; }      /* the live tint stays on the figure, not a bar across the card */
 .src { font-size: 12px; color: var(--muted); display: inline-flex; gap: 4px; flex-wrap: wrap; align-items: center; }
 .src::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #4b5446; display: inline-block; }
 .src.cached::after { content: "· saved copy, refreshing"; color: var(--warn); }
@@ -146,26 +161,26 @@ table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 td { padding: 11px 12px; border-bottom: 1px solid var(--line2); font-size: 14px; vertical-align: top; }
 th.n, td.n { text-align: right; }
-td.n { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.n { font-variant-numeric: tabular-nums; white-space: nowrap; }
 tr.click { cursor: pointer; }
 tr.click:hover td { background: #0f120f; }
 td b { font-weight: 600; }
 abbr[title], [data-tip] { text-decoration: underline dotted #5d6658; text-underline-offset: 3px; cursor: help; }
 
 .events .ev { display: flex; gap: 12px; font-size: 14px; padding: 4px 0; }
-.events .ev .t { font-family: var(--mono); color: var(--muted); width: 92px; flex: none; font-size: 12.5px; padding-top: 1px; }
+.events .ev .t { font-variant-numeric: tabular-nums; color: var(--muted); width: 104px; flex: none; font-size: 12.5px; padding-top: 1px; }
 .events .ev .x { min-width: 0; overflow-wrap: anywhere; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chips button { min-height: 40px; padding: 0 14px; border-radius: 999px; font-size: 13px; background: transparent; color: var(--soft); }
 .chips button.on { background: var(--acid); color: var(--bg); border-color: var(--acid); }
-.chips button .c { font-family: var(--mono); font-size: 12px; opacity: .8; margin-left: 4px; }
+.chips button .c { font-variant-numeric: tabular-nums; font-size: 12px; opacity: .75; margin-left: 6px; }
 
 .chartbox { position: relative; padding: 0 0 22px 66px; box-sizing: content-box; }
 .chartbox .plot { position: relative; height: 100%; }
 .chart { width: 100%; height: 100%; display: block; overflow: visible; }
-.chartbox .yl { position: absolute; left: -66px; width: 58px; text-align: right; transform: translateY(-50%); font: 11px var(--mono); color: var(--muted); white-space: nowrap; }
-.chartbox .xl { position: absolute; bottom: 0; font: 11px var(--mono); color: var(--muted); }
+.chartbox .yl { position: absolute; left: -66px; width: 58px; text-align: right; transform: translateY(-50%); font: 500 11px var(--sans); font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.chartbox .xl { position: absolute; bottom: 0; font: 500 11px var(--sans); font-variant-numeric: tabular-nums; color: var(--muted); }
 .chartbox .xl.l { left: 66px; } .chartbox .xl.r { right: 0; }
 .chart .grid line { stroke: var(--line); stroke-width: 1; }
 .chart .ln { fill: none; stroke: var(--acid); stroke-width: 2; vector-effect: non-scaling-stroke; }
@@ -179,6 +194,10 @@ input.field, select.field { min-height: 44px; background: var(--raise); color: v
 .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .list a { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line2); color: var(--text); min-height: 44px; align-items: center; }
 .list a.on { color: var(--acid); }
+/* a long log name (logs/child_errors/ledger_20261120T003546.txt) has no break point: it wraps anywhere and its age keeps one line, so the
+   age no longer ran off a phone's edge (2026-11-20 QA) */
+.list a > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.list a > .small:last-child { flex: none; white-space: nowrap; }
 .md { color: var(--text2); line-height: 1.6; overflow-wrap: anywhere; }
 .md h1, .md h2, .md h3 { margin: 18px 0 8px; color: var(--text); }
 .md pre { white-space: pre-wrap; background: #090b09; border-radius: 8px; padding: 10px; }
@@ -207,9 +226,17 @@ dialog#confirm label { display: flex; flex-direction: column; gap: 6px; margin-t
 dialog#confirm input { min-height: 44px; background: var(--raise); color: var(--text); border: 1px solid var(--edge); border-radius: 10px; padding: 0 12px; font: 15px var(--mono); }
 dialog#confirm menu { display: flex; justify-content: flex-end; gap: 10px; padding: 0; margin: 18px 0 0; }
 dialog#confirm.danger #cf-ok { background: var(--danger); color: var(--bg); border-color: var(--danger); }
-#toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 60; max-width: min(420px, 92vw); }
-.toast { background: var(--raise); border: 1px solid var(--edge); border-left: 3px solid var(--acid); border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+/* toasts (2026-11-21): one per kind with a count (app.js and live.js fold repeats), three at most, a tap dismisses one; the stack lets
+   clicks through to the page between toasts */
+#toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; align-items: stretch; gap: 8px; z-index: 60; width: min(380px, 92vw); pointer-events: none; }
+.toast { pointer-events: auto; cursor: pointer; background: #121510; border: 1px solid var(--edge); border-left: 3px solid var(--acid); border-radius: 12px; padding: 10px 14px;
+  display: flex; flex-direction: column; gap: 2px; font-size: 13px; box-shadow: 0 14px 36px rgba(0,0,0,.55); animation: toast-in .24s var(--ease); transition: opacity .2s var(--ease), transform .2s var(--ease); }
+.toast b { display: flex; align-items: center; gap: 8px; font-weight: 650; color: var(--text); }
+.toast .t-n { font: 650 11px/1 var(--sans); font-variant-numeric: tabular-nums; padding: 3px 7px; border-radius: 999px; background: var(--muted-bg); color: var(--soft); }
+.toast .t-msg { color: var(--text2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .toast.bad { border-left-color: var(--danger); }
+.toast.out { opacity: 0; transform: translateY(6px); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 .tabbar { display: none; }
 body.viewer .owner-only { display: none !important; }
 
@@ -223,9 +250,17 @@ body.viewer .owner-only { display: none !important; }
   .main { padding: 14px 14px calc(84px + env(safe-area-inset-bottom)); gap: 14px; }
   .titles h1 { font-size: 22px; }
   .top-actions { width: 100%; }
-  .money { flex: 1 1 auto; }
+  .money { flex: 1 1 100%; }               /* the switch on a row of its own, the four buttons under it: HALT no longer sat alone on a third row (2026-11-20 QA) */
+  .top-actions > .ghost, #halt-slot:not(:empty) { flex: 1 1 0; }
+  .top-actions > .ghost { justify-content: center; }
+  #halt-slot > * { width: 100%; }
+  .top-actions > .help-btn { border-radius: 10px; }
+  .book-pick:not([hidden]) { flex: 1 1 100%; display: flex; }       /* Paper: the book on its own row, so HALT stays beside the buttons */
+  .book-pick select { flex: 1 1 auto; max-width: none; }
+  #toasts { left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom)); max-width: none; }   /* above the tab bar, not over it */
   .money button { flex: 1 1 0; padding: 0 8px; min-height: 44px; }
   .search-btn .kbd { display: none; }
+  .pill { white-space: normal; max-width: 100%; border-radius: 12px; }   /* "skipped: the hourly pass holds the lock" pushed System 13px past the screen (2026-11-20 QA) */
   .kpis { gap: 10px; }
   .card { padding: 14px; border-radius: 12px; }
   .big { font-size: 22px; }
@@ -372,11 +407,40 @@ details > summary { cursor: pointer; padding: 6px 0; color: var(--text2); }
 .zbar { display: inline-block; position: relative; width: 90px; height: 8px; background: var(--line); border-radius: 4px; vertical-align: middle; }
 .zbar .mid { position: absolute; left: 50%; top: -2px; width: 1px; height: 12px; background: var(--muted); }
 .zbar i { position: absolute; top: -2px; width: 4px; height: 12px; border-radius: 2px; transform: translateX(-50%); }
-.pm { position: relative; height: 340px; border-radius: 10px; overflow: hidden; background: rgba(255,255,255,.02); }
-.pm-cell { position: absolute; box-sizing: border-box; border: 1px solid rgba(6,7,6,.9); padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; color: var(--text); font-size: 12px; overflow: hidden; }
-.pm-cell b { font-weight: 700; } .pm-cell.ink { color: var(--bg); }
-.pm-cell:hover { outline: 2px solid var(--acid); z-index: 2; color: var(--text); }
-.pm-cell.ink:hover { color: var(--bg); }
+/* heat tiles (2026-11-21): the positions heatmap on Trade (live.js) and the position map on Trade › Performance draw the same tile. The
+   gap between tiles is a transparent border the fill does not paint under, so each tile keeps its rounded corners and nothing between
+   them is coloured (the light-blue bars of the old short marker are gone). Type scales with the tile (container query units). */
+.pm { position: relative; height: 340px; margin: -1.5px; }
+.ht { position: absolute; box-sizing: border-box; border: 1.5px solid transparent; background-clip: padding-box; border-radius: 8px; padding: 7px 9px;
+  display: flex; flex-direction: column; gap: 1px; overflow: hidden; container-type: size; color: #f3f7ec; text-decoration: none; line-height: 1.15;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.07); transition: background-color .6s var(--ease), filter .15s var(--ease), opacity .15s var(--ease); }
+.ht::before { content: ""; position: absolute; inset: 0; border-radius: 6.5px; background: linear-gradient(180deg, rgba(255,255,255,.06), rgba(255,255,255,0) 45%, rgba(0,0,0,.12)); pointer-events: none; }
+.ht.ink-dark { color: var(--bg); box-shadow: inset 0 1px 0 rgba(255,255,255,.25); }
+.ht .up, .ht .down { color: inherit; }
+.ht-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ht-coin { font: 700 13px/1.05 var(--num); font-stretch: 108%; letter-spacing: .01em; font-size: clamp(11px, 16cqmin, 26px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ht-pnl { font: 600 13px/1.2 var(--num); font-variant-numeric: tabular-nums; font-size: clamp(10px, min(10.5cqmin, 19cqi), 20px); white-space: nowrap; margin-top: auto; }
+.ht-pct { font-size: clamp(10px, 19cqi, 11.5px); white-space: nowrap; font-variant-numeric: tabular-nums; opacity: .86; font-weight: 550; }
+.ht.t-m .ht-pct { margin-top: auto; }
+.ht-side { font: 700 9.5px/1 var(--sans); font-style: normal; letter-spacing: .02em; padding: 3px 5px 2px; border-radius: 4px; flex: none; margin-left: auto; background: rgba(0,0,0,.32); color: #f3f7ec; }
+.ht-side.short { background: rgba(156,195,255,.18); color: #d6e6ff; }
+.ht.ink-dark .ht-side { background: rgba(6,7,6,.78); color: var(--acid); }
+.ht.ink-dark .ht-side.short { color: var(--info); }
+.ht.t-xs, .ht.t-s { padding: 4px 6px; }
+.ht.t-s .ht-coin { font-size: 11px; }
+/* the tile's own size has the last word, so a map drawn narrower than it was laid out (a phone, a resized window) still never cuts a
+   coin name for a badge: the badge goes first, then the P&L, then the %, then the name (sizes are the tile less its padding) */
+@container (max-width: 60px) { .ht-side { display: none; } }
+@container (max-height: 46px) { .ht-pnl { display: none; } }
+@container (max-height: 26px) { .ht-pct { display: none; } }
+@container (max-width: 16px) { .ht-coin { display: none; } }
+@media (hover: hover) { .pm:hover .ht:not(:hover), .lv-heat:hover .ht:not(:hover) { opacity: .62; } .ht:hover { filter: brightness(1.14) saturate(1.05); z-index: 2; } }
+.ht:hover { color: #f3f7ec; } .ht.ink-dark:hover { color: var(--bg); }
+.ht:focus-visible { outline: 2px solid var(--acid); outline-offset: 1px; z-index: 3; }
+.ht-legend { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
+.ht-ramp { display: inline-block; width: 132px; height: 6px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); }
+.ht-keys { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.ht-keys .ht-side { margin-left: 4px; }
 .pl { display: flex; flex-direction: column; gap: 6px; }
 .pl-row { display: grid; grid-template-columns: 110px 1fr 90px; align-items: center; gap: 10px; font-size: 13px; }
 .pl-row .num { text-align: right; }
@@ -394,16 +458,20 @@ details > summary { cursor: pointer; padding: 6px 0; color: var(--text2); }
 .pc { display: flex; flex-direction: column; gap: 8px; text-align: left; height: auto; padding: 14px; border-radius: 12px; background: rgba(255,255,255,.03); border: 1px solid var(--line); border-top: 2px solid var(--pc, var(--acid)); color: var(--text); font-weight: 400; }
 .pc.off { opacity: .62; }
 .pc-top { display: flex; align-items: center; gap: 10px; }
-.pc-av { width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--pc); color: var(--bg); font: 700 12px var(--mono); flex: none; }
+.pc-av { width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--pc); color: var(--bg); font: 700 12px var(--num); font-stretch: 110%; flex: none; }
 .pc-id { display: flex; flex-direction: column; min-width: 0; } .pc-id i { font-style: normal; font-size: 12px; color: var(--muted); }
-.pc-sh { margin-left: auto; font: 600 13px var(--mono); font-style: normal; color: var(--acid); }
+.pc-sh { margin-left: auto; font: 600 14px var(--num); font-variant-numeric: tabular-nums; font-style: normal; color: var(--acid); }
 .multiples { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
 .hblocks { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
 .link-card { display: flex; gap: 14px; align-items: flex-start; padding: 12px; border-radius: 12px; background: rgba(255,255,255,.03); }
 .qr svg { width: 128px; height: 128px; background: #fff; border-radius: 8px; padding: 6px; }
 .hl-err { color: var(--down); } .hl-warn { color: var(--warn); } .hl-ok { color: var(--acid); }
-.heatmap, .scatter { width: 100%; max-width: 680px; height: auto; display: block; }
-.heatmap .hm-v { font: 10px var(--mono); fill: #060706; } .heatmap .hm-l, .scatter .sc-t, .scatter .sc-l, .scatter .sc-ax { font: 11px var(--sans); fill: var(--soft); }
+.scatter { width: 100%; max-width: 680px; height: auto; display: block; }
+.heatmap { max-width: 100%; height: auto; display: block; }
+.heatmap .hm-v { font: 600 12px var(--sans); font-variant-numeric: tabular-nums; pointer-events: none; } .heatmap .hm-v.dk { fill: var(--bg); } .heatmap .hm-v.lt { fill: #eef3e6; }
+.heatmap .hm-c { stroke: rgba(255,255,255,.06); stroke-width: 1; transition: filter .15s var(--ease); } .heatmap .hm-c:hover { filter: brightness(1.15); }
+.heatmap .hm-l { font: 500 12px var(--sans); fill: var(--soft); }
+.scatter .sc-t, .scatter .sc-l, .scatter .sc-ax { font: 11px var(--sans); fill: var(--soft); }
 .scatter .sc-zero { stroke: var(--line); } .scatter .sc-dot { fill: rgba(127,178,255,.55); stroke: var(--info); }
 .scatter .sc-mix { fill: var(--acid); } .scatter .sc-ml { font: 700 12px var(--sans); fill: var(--acid); }
 .md table { width: 100%; } .md td, .md th { border-bottom: 1px solid var(--line2); }
@@ -429,3 +497,121 @@ details > summary { cursor: pointer; padding: 6px 0; color: var(--text2); }
 .health-line .clock { margin-left: auto; color: var(--muted); font-size: 12.5px; }
 .line .r > .soft, .line .r > .small.soft, .line .r > .small.muted:only-child { display: block; text-align: left; }
 .line:has(.r > .soft) .r, .line:has(.r > .small.soft) .r { max-width: 68%; }
+
+/* ================================================================== 2026-11-21: type, hierarchy and depth
+   One type system across the page (the faces above), sentence-case labels instead of tracked capitals, one weight of card and one of
+   inset panel, quieter sources under each figure, and no hover glow on every card: the page holds still unless something changed. */
+.titles h1 { font-family: var(--num); font-size: var(--t-title); font-weight: 700; font-stretch: 112%; letter-spacing: -.012em; line-height: 1.05; }
+.titles .sub { font-size: 13.5px; color: var(--soft); }
+.card { gap: 12px; border-color: rgba(255,255,255,.075); box-shadow: inset 0 1px 0 rgba(255,255,255,.045), 0 1px 0 rgba(0,0,0,.4), 0 12px 32px -12px rgba(0,0,0,.6); }
+.card:hover { border-color: rgba(255,255,255,.075); }
+.card h2 { font-size: var(--t-h2); font-weight: 650; letter-spacing: -.004em; line-height: 1.3; }
+.card h2 .aside { font-size: 12px; font-weight: 500; color: var(--muted); }
+.card > h2 + .small.muted, .card > h2 + span.small { margin-top: -6px; }
+.lbl { font-size: var(--t-small); letter-spacing: 0; text-transform: none; font-weight: 550; color: var(--soft); }
+.list h2.small { text-transform: none; letter-spacing: 0; font-size: var(--t-small); color: var(--soft); }
+.kpi { gap: 6px; padding: 18px 18px 14px; container-type: inline-size; }
+/* a figure sizes to its tile, so a narrow tile (Risk's exposure row, a phone) shrinks it instead of breaking "$22,100" over two lines */
+.kpi .big { font-size: min(var(--t-fig), 16.5cqi); overflow-wrap: break-word; }
+.kpi .note { font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+.kpi .note .num { color: var(--soft); }
+.kpi > .src { margin-top: auto; padding-top: 8px; display: block; line-height: 1.4; }
+.kpi > .src::before { margin-right: 5px; vertical-align: middle; }
+.big .of { font-family: var(--num); font-stretch: 94%; font-size: .6em; font-weight: 500; color: var(--muted); }
+.src { font-size: var(--t-meta); color: var(--muted); }
+.src::before { width: 5px; height: 5px; background: #3d4638; }
+.when > span { white-space: nowrap; }
+.num, td.n, .big, .lv-px, .lv-ch, .chips button .c, .pill { font-variant-numeric: tabular-nums; }
+
+/* tables: quiet headers, figures right-aligned in tabular Inter, rows that highlight under the pointer */
+/* a header of two words may take two lines when its table is short of room, rather than push the last column out of the card */
+th { font-size: 11.5px; font-weight: 600; color: #9aa393; letter-spacing: .01em; padding: 9px 10px; border-bottom-color: rgba(255,255,255,.08); white-space: normal; vertical-align: bottom; line-height: 1.3; }
+td { font-size: 13.5px; padding: 10px 10px; border-bottom-color: rgba(255,255,255,.045); vertical-align: middle; }
+td .small { line-height: 1.4; }
+tbody tr:last-child td { border-bottom: 0; }
+tr:hover td { background: rgba(255,255,255,.022); }
+tr.click:hover td { background: rgba(214,251,62,.035); }
+td a b { font-weight: 650; letter-spacing: .01em; }
+
+/* pills and chips: one height, one radius */
+.pill { padding: 3px 9px; font-size: 11.5px; font-weight: 600; letter-spacing: .005em; line-height: 1.35; box-shadow: inset 0 0 0 1px rgba(255,255,255,.04); }
+.pill.ok, .pill.long, .pill.up { box-shadow: inset 0 0 0 1px rgba(214,251,62,.14); }
+.pill.bad, .pill.down { box-shadow: inset 0 0 0 1px rgba(255,79,94,.16); }
+.pill.warn { box-shadow: inset 0 0 0 1px rgba(255,207,112,.14); }
+.pill.info, .pill.short { box-shadow: inset 0 0 0 1px rgba(156,195,255,.14); }
+.chips button { font-weight: 600; border-color: var(--edge); }
+.chips button.on { box-shadow: 0 0 0 1px var(--acid), 0 6px 18px -6px rgba(214,251,62,.45); }
+
+/* tabs: an underline that reads as a place, not a glow */
+.tabs { gap: 2px; border-bottom-color: rgba(255,255,255,.07); }
+.tabs a { position: relative; padding: 12px 14px; font-size: 13.5px; font-weight: 600; border-bottom: 0; }
+.tabs a::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; border-radius: 2px; background: transparent; transition: background .15s var(--ease); }
+.tabs a.on { text-shadow: none; }
+.tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs a { white-space: nowrap; flex: none; }
+.tabs.more, .tw.more, .health-line.more { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 40px), rgba(0,0,0,.2)); mask-image: linear-gradient(90deg, #000 calc(100% - 40px), rgba(0,0,0,.2)); }
+.tabs a.on::after { background: var(--acid); }
+.tabs a:hover:not(.on)::after { background: rgba(255,255,255,.14); }
+
+/* the rail and the money switch */
+.rail a.nav { font-size: 14px; }
+.money { border-color: rgba(255,255,255,.08); background: rgba(13,15,13,.8); }
+.money button { font-size: 13.5px; }
+.money button[aria-pressed="true"] { box-shadow: 0 0 0 1px rgba(214,251,62,.6), 0 6px 20px -6px rgba(214,251,62,.55); }
+
+/* health line: a quiet strip, the clock in tabular figures */
+.health-line { font-size: 12.5px; gap: 8px 10px; }
+.health-line .clock { font-variant-numeric: tabular-nums; font-size: 12px; }
+.dot.ok { box-shadow: 0 0 0 3px rgba(214,251,62,.14); } .dot.warn { box-shadow: 0 0 0 3px rgba(255,207,112,.14); } .dot.bad { box-shadow: 0 0 0 3px rgba(255,79,94,.16); }
+
+/* inset panels inside cards: one surface */
+.need, .venue, .lane-i, .link-card, .health-detail div { background: rgba(255,255,255,.028); box-shadow: inset 0 0 0 1px rgba(255,255,255,.04); }
+.need:hover { background: rgba(255,255,255,.05); }
+.venue { gap: 8px; }
+.line { font-size: 13.5px; border-bottom-color: rgba(255,255,255,.05); }
+.events .ev { font-size: 13.5px; padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
+.events .ev:last-child { border-bottom: 0; }
+.events .ev .t { white-space: nowrap; }
+.bar, .bar i { height: 5px; border-radius: 3px; }
+.chart .ln { stroke-width: 1.8; }
+.chart .area { opacity: .08; }
+.drawer-head h2 { font-family: var(--num); font-stretch: 108%; font-size: var(--t-h-drawer); font-weight: 700; }
+.drawer { box-shadow: -24px 0 60px rgba(0,0,0,.55); }
+pre.block { font-size: 12px; }
+
+@media (max-width: 699px) {
+  :root { --t-title: 24px; --t-fig: 24px; }
+  /* phones: solid panels instead of a blur behind every card (cheaper to scroll), the backdrop dimmer */
+  .card { backdrop-filter: none; -webkit-backdrop-filter: none; background: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,0) 60%), rgba(11,13,11,.94); }
+  body::before { opacity: .5; }
+  .kpi { padding: 14px 14px 12px; }
+  .kpi .note { font-size: 12px; }
+  .titles h1 { font-stretch: 106%; }
+  td { font-size: 13px; }
+  .tabs a { padding: 12px 12px; }
+  .tabs a::after { left: 10px; right: 10px; }
+  #toasts { left: 12px; right: 12px; width: auto; bottom: calc(76px + env(safe-area-inset-bottom)); }
+  .toast { padding: 8px 12px; border-radius: 10px; }
+  .toast .t-msg { -webkit-line-clamp: 1; }
+  #toasts > .toast:nth-last-child(n+3) { display: none; }       /* two at most over a phone's page */
+  .heatmap .hm-l { font-size: 11px; }
+  .ht-keys { margin-left: 0; }
+  /* the phone's header in three short rows instead of five (2026-11-21): logo and the three icon buttons, the title, then the money switch
+     beside HALT. The page's own numbers now start in the first screen. */
+  .top { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 44px); grid-template-areas: "logo s h q" "title title title title" "money halt halt halt" "book book book book"; gap: 10px 8px; align-items: center; }
+  .top-actions { display: contents; }
+  .top-logo { grid-area: logo; } .titles { grid-area: title; } .money { grid-area: money; } .book-pick:not([hidden]) { grid-area: book; }
+  #btn-cmdk { grid-area: s; } #btn-hide { grid-area: h; } #btn-help { grid-area: q; } #halt-slot { grid-area: halt; }
+  .top:has(#halt-slot:empty) .money { grid-column: 1 / -1; }
+  #btn-cmdk, #btn-hide, #btn-help { width: 44px; min-width: 44px; padding: 0; border-radius: 12px; justify-content: center; }
+  .money { padding: 3px; }
+  /* the health line on one row that scrolls sideways, as the live status above it; it wraps again when its detail is open */
+  .health-line { flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+  .health-line::-webkit-scrollbar { display: none; }
+  .health-line:has(.health-detail), .health-line:has(.banner) { flex-wrap: wrap; white-space: normal; }
+  .health-line .clock { margin-left: 12px; }
+  .kpi > .src { font-size: 11px; line-height: 1.35; }
+  .kpi > .src::before { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .toast { animation: none; } .ht { transition: none; } }
