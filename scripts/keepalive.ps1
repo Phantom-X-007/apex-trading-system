@@ -190,12 +190,20 @@ if (-not $handedOver) {
         try { $why = & $python -m apex.live.mainnet_restart due 2>$null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
         if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed (exit $code): $why" }
         if ($code -eq 0 -and -not (Running "apex.live.mainnet --loop" "mainnet")) {
-            $line = "powershell -NoProfile -ExecutionPolicy Bypass -File state\mainnet\run.ps1 >> logs\mainnet_loop.log 2>&1"
-            try {
-                $env:APEX_MAINNET_RESTARTED = "keepalive"
-                Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
-            } finally { Remove-Item -LiteralPath "Env:APEX_MAINNET_RESTARTED" -ErrorAction SilentlyContinue }
-            Note "started the mainnet launcher (restart_on_boot): $why"
+            # A launcher still running without the loop's lock (it waits on something before python starts, or the owner's own window
+            # stayed open after the loop ended): never a second one, which would pile up a hidden launcher every 15 minutes.
+            $launchers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' or Name='pwsh.exe'" |
+                Where-Object { $_.CommandLine -and $_.CommandLine -match 'state\\mainnet\\run\.ps1' })
+            if ($launchers.Count -gt 0) {
+                Note "mainnet restart due, not started: a launcher is already running (PID $($launchers[0].ProcessId)) without the loop's lock"
+            } else {
+                $line = "powershell -NoProfile -ExecutionPolicy Bypass -File state\mainnet\run.ps1 >> logs\mainnet_loop.log 2>&1"
+                try {
+                    $env:APEX_MAINNET_RESTARTED = "keepalive"
+                    Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
+                } finally { Remove-Item -LiteralPath "Env:APEX_MAINNET_RESTARTED" -ErrorAction SilentlyContinue }
+                Note "started the mainnet launcher (restart_on_boot): $why"
+            }
         }
     } catch { Note "mainnet restart not tried: $($_.Exception.GetType().Name)" }
 }

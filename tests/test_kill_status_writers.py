@@ -99,3 +99,20 @@ def test_a_halt_no_pass_has_read_still_alarms_after_ten_minutes(tmp_path):
     os.utime(mn / "HALT", (t, t))
     snap = KS.snapshot(tmp_path, now=now)["mainnet"]
     assert snap["halt"]["status"] == "unacknowledged_alarm" and snap["severity"] == "critical"
+
+
+def test_a_pass_that_started_before_halt_does_not_acknowledge_it_even_if_an_older_halt_was_read(tmp_path):
+    """The start-time clause on its own: an alive.json from a pass under an earlier HALT says "halt": true, and its pass began before
+    the HALT now in force was written (lifted and set again): not acknowledged."""
+    now = pd.Timestamp("2026-11-21 12:00:00")
+    import os
+    mn = tmp_path / "state" / "mainnet"
+    (mn / "book").mkdir(parents=True)
+    (mn / "ARMED").write_text(json.dumps({"at": "x", "host": "h"}), encoding="utf-8")
+    (mn / "alive.json").write_text(json.dumps({"ran": (now - pd.Timedelta(minutes=1)).isoformat(), "started": (now - pd.Timedelta(minutes=17)).isoformat(),
+                                               "halt": True}), encoding="utf-8")
+    (mn / "HALT").write_text("owner", encoding="utf-8")
+    t = (now - pd.Timedelta(minutes=12)).tz_localize("UTC").timestamp()
+    os.utime(mn / "HALT", (t, t))
+    snap = KS.snapshot(tmp_path, now=now)["mainnet"]
+    assert snap["halt"]["status"] == "unacknowledged_alarm" and snap["severity"] == "critical"

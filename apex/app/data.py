@@ -35,7 +35,7 @@ LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit wat
               "hl_outcomes_record": "Outcome book recorder", "quiet_alert": "Mainnet quiet watch", "fullrate": "Full-rate quote recorder",
               "twin_exec": "Twin executor (paper)", "mainnet": "Mainnet loop"}
 # Loops nothing starts unasked. Where the file that asks for one is absent it is "not started: opt-in", not "stopped".
-LOOP_OPT_IN = {"fullrate": ("fullrate", "RUN"), "twin_exec": ("twin_exec", "RUN"), "mainnet": None}     # mainnet: the owner starts it by hand, never keepalive
+LOOP_OPT_IN = {"fullrate": ("fullrate", "RUN"), "twin_exec": ("twin_exec", "RUN"), "mainnet": None}     # mainnet: the owner starts it by hand; keepalive only with restart_on_boot (apex/live/mainnet_restart.py), under HALT
 LOOP_LOCK_ELSEWHERE = {"twin_exec": ("twin_exec", "loop.lock")}      # as apex.singleton.ELSEWHERE
 LOOP_HEARTBEAT = {"twin_exec": (("twin_exec", "status.json"), 300.0)}   # a loop that writes no PID file: its own status file, and how old it may be
 TASKS = ("APEX fund", "APEX crypto paper book", "APEX keepalive", "APEX recorder", "APEX outcomes", "APEX outcome trades",
@@ -1501,7 +1501,7 @@ def _loop_state(name: str) -> Tuple[Optional[bool], Optional[int], Optional[dict
     if pid is not None:                                             # it was started and its process is gone: stopped, not "opt-in" (a dead armed loop)
         return False, pid, None, "stopped: its last process is gone"
     if not asked:
-        return None, pid, None, "not started: opt-in" + ("" if opt else " (the owner starts it by hand; keepalive never does)")
+        return None, pid, None, "not started: opt-in" + ("" if opt else " (the owner starts it by hand; keepalive restarts it, under HALT, only with restart_on_boot on)")
     if name == "fullrate" and (STATE / "fullrate" / "STOP").exists():
         return False, pid, None, "stopped: state/fullrate/STOP is in place"
     if hb:

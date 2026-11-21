@@ -102,6 +102,7 @@ def test_keepalive_starts_the_owners_launcher_only_when_restart_due_says_so():
     assert re.search(r'\$env:APEX_MAINNET_RESTARTED = "keepalive"\s+Start-Process cmd\.exe -WindowStyle Hidden', block)
     assert "-File state\\mainnet\\run.ps1 >> logs\\mainnet_loop.log" in block and 'Remove-Item -LiteralPath "Env:APEX_MAINNET_RESTARTED"' in block
     assert "} catch { Note" in block                                                       # a fault here never ends the rest of the keepalive
+    assert block.index("state\\\\mainnet\\\\run\\.ps1") < block.index("Start-Process") and "a launcher is already running" in block   # never a second launcher
     assert "Get-Content" not in block                                                     # the launcher is run, never read
     assert R.RESTART_ENV == "APEX_MAINNET_RESTARTED"
 

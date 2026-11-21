@@ -8,10 +8,10 @@ Why
   loop (deploy/compose.yml restart: always, deploy/mainnet_start.py's pin); this is the PC's half.
 
 What
-  restart_due()   for keepalive.ps1, which asks every run (startup + 2 min, then every 15) and, when due and the loop's OS lock is free,
-                  runs the owner's own launcher state/mainnet/run.ps1 hidden (never read here or there) with RESTART_ENV set.
-                  Due only with the switch on, ARMED on this machine under a usable name, the launcher in place, and the PC not handed
-                  over to the server.
+  restart_due()   for keepalive.ps1, which asks every run (startup + 2 min, then every 15). Due only with the switch on, ARMED on this
+                  machine under a usable name, the launcher in place, and the PC not handed over to the server; whether the loop runs is
+                  keepalive's own check (the loop's OS lock, then no launcher process already up). Then it runs the owner's launcher
+                  state/mainnet/run.ps1 hidden (never read here or there) with RESTART_ENV set.
   on_restart()    at the loop's start, before its first pass: when RESTART_ENV is set and mainnet is armed, HALT is written (if it is
                   not there) and the owner told once per HALT. The loop then runs as it does under HALT today: the limits are checked
                   every 5 minutes, a trip or FLATTEN still closes, the exchange stops stay; nothing new opens until the owner lifts HALT.
