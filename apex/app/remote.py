@@ -186,7 +186,7 @@ def disable() -> dict:
 # ------------------------------------------------------------------------------------------------ the owner's page
 def links_url(tok: str) -> Optional[str]:
     hs = hosts()
-    return f"https://{hs[0]}/?t={tok}" if hs else None
+    return f"https://{hs[0]}/v2/?t={tok}" if hs else None
 
 
 def qr_svg(text: str) -> Optional[str]:

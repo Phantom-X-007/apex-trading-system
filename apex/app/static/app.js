@@ -1,6 +1,19 @@
 /* APEX Control Center — front end. No libraries: the page works offline and answers only to this machine. */
 "use strict";
 
+// Phones over Tailscale HTTPS open Control Center 2.0 (/v2/) by default unless Classic was explicitly requested.
+(function () {
+  if (typeof location === "undefined" || location.protocol !== "https:") return;
+  if (/[?&]classic=1(?:&|$)/.test(location.search || "")) {
+    try { sessionStorage.setItem("apex.classic", "1"); } catch (e) {}
+    return;
+  }
+  try { if (sessionStorage.getItem("apex.classic") === "1") return; } catch (e) {}
+  if (location.pathname === "/" || location.pathname === "/index.html") {
+    location.replace("/v2/" + (location.hash || ""));
+  }
+})();
+
 const TOKEN = document.querySelector('meta[name="apex-token"]').content;
 const ROLE = (document.querySelector('meta[name="apex-role"]') || {}).content || "owner";
 const VIEWER = ROLE === "viewer", WHO = (document.querySelector('meta[name="apex-who"]') || {}).content || "";
@@ -28,7 +41,10 @@ function setHide(v) {
   render();
 }
 document.addEventListener("DOMContentLoaded", () => { document.body.classList.toggle("bal-hidden", HIDE); document.querySelectorAll("[data-hide-bal]").forEach((b) => { b.outerHTML = hideBtn(b.classList.contains("in-strip") ? "in-strip" : ""); }); });
-document.addEventListener("click", (e) => { if (e.target.closest("[data-hide-bal]")) { e.preventDefault(); setHide(!HIDE); } });
+document.addEventListener("click", (e) => {
+  if (e.target.closest("#try-v2")) { try { sessionStorage.removeItem("apex.classic"); } catch (_) {} return; }
+  if (e.target.closest("[data-hide-bal]")) { e.preventDefault(); setHide(!HIDE); }
+});
 function money(v, d = 2) { return isNum(v) ? (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : DASH; }
 function smoney(v, d = 2) { if (!isNum(v)) return DASH; const s = (v > 0 ? "+" : v < 0 ? "−" : "") + "$" + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }); return `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>`; }
 function pct(v, d = 2, signed = true) { if (!isNum(v)) return DASH; const s = (signed && v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v * 100).toFixed(d) + "%"; return signed ? `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${s}</span>` : s; }
