@@ -243,9 +243,11 @@ def test_m7_an_opening_under_the_minimum_after_rounding_is_a_venue_skip_not_a_fa
     assert not f.ok and is_venue_skip(f), f.error
 
 
-@pytest.mark.xfail(strict=True, reason="OMS M3: mainnet.info raises on the first 429, so a limit or flatten pass fails and waits five "
-                                       "minutes (fix: retry 429/5xx twice for read-only info, and charge ratelimit as 'trade')")
 def test_m3_one_429_on_a_trade_path_read_is_retried(mn, monkeypatch):
+    """OMS M3 / audit E02: mainnet.info raised on the first 429, so a limit or flatten pass failed and waited five minutes. Retried with
+    info_retry on (the ratelimit charge the review also named is not part of this fix)."""
+    mn.set_config({"info_retry": True})
+    monkeypatch.setattr(mn, "_net_down_until", 0.0)
     answers = [Resp({}, 429), Resp({"BTC": "100000"})]
     monkeypatch.setattr(mn.time, "sleep", lambda s: None)
     assert mn.info({"type": "allMids"}, lambda url, json=None, timeout=None: answers.pop(0)) == {"BTC": "100000"}
