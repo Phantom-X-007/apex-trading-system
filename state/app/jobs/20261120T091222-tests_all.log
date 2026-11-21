@@ -1,0 +1,123 @@
+........................................................................ [  2%]
+ss.....s................................................................ [  4%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+........................................s......................s........ [ 11%]
+........................................................................ [ 14%]
+........................................................................ [ 16%]
+........................................................................ [ 19%]
+........................................................................ [ 21%]
+........................................................................ [ 23%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+........................................................................ [ 35%]
+........................................................................ [ 38%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 47%]
+........................................................................ [ 50%]
+........................................................................ [ 52%]
+........................................................................ [ 55%]
+........................................................................ [ 57%]
+........sssssssssssss................................................... [ 59%]
+........................................................................ [ 62%]
+........................................................................ [ 64%]
+........................................FFs............................. [ 66%]
+........................................................................ [ 69%]
+........................................................................ [ 71%]
+...............F........................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 78%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 86%]
+........................................................................ [ 88%]
+........................................................................ [ 90%]
+........................................................................ [ 93%]
+........................................................................ [ 95%]
+........................................................................ [ 98%]
+..........................................................               [100%]
+================================== FAILURES ===================================
+_ test_7_an_unread_open_orders_list_has_its_own_line_and_does_not_hold_the_loop _
+
+world = <tests.test_mainnet_e2e.World object at 0x000001EB545665F0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001EBC28351D0>
+
+    def test_7_an_unread_open_orders_list_has_its_own_line_and_does_not_hold_the_loop(world, monkeypatch):
+        import inspect
+        ready(world, monkeypatch)
+        rows = {i["key"]: i for i in M.readiness(post=lambda url, json=None, timeout=None: (_ for _ in ()).throw(OSError("x"))
+                                                        if json["type"] == "frontendOpenOrders" else world.post(url, json, timeout), save=False)["items"]}
+        it = rows.get("open_orders")
+        assert it and not it["ok"] and it["soft"] and it["label"] == "Open orders could not be read: check again" and "foreign_stops" not in rows
+        assert "check again" in M.ready_who("open_orders")["todo"].lower()
+>       assert '"foreign_stops", "open_orders")]' in inspect.getsource(M.one_pass)        # blocks arming, never the armed loop
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       assert '"foreign_stops", "open_orders")]' in '    if since is None:\n        # No start line (the file came back empty or torn after a power cut): the record start...angeError):\n        return False\n    text = str(e).lower()\n    return not any(w in text for w in TRANSIENT_WORDS)\n'
+E        +  where '    if since is None:\n        # No start line (the file came back empty or torn after a power cut): the record start...angeError):\n        return False\n    text = str(e).lower()\n    return not any(w in text for w in TRANSIENT_WORDS)\n' = <function getsource at 0x000001EB4DB136A0>(<function one_pass at 0x000001EB3AFE7BA0>)
+E        +    where <function getsource at 0x000001EB4DB136A0> = <module 'inspect' from 'C:\\Python313\\Lib\\inspect.py'>.getsource
+E        +    and   <function one_pass at 0x000001EB3AFE7BA0> = M.one_pass
+
+C:\Users\User\apex-trading-system\tests\test_mainnet_review_f896566.py:128: AssertionError
+________________________ test_6_8_9_the_owners_wording ________________________
+
+    def test_6_8_9_the_owners_wording():
+        import inspect
+        from pathlib import Path
+        assert "Flatten on that machine, or cancel them on app.hyperliquid.xyz" in M.READY_WHO["foreign_stops"]["todo"]
+        readme = Path(__file__).resolve().parents[1].joinpath("deploy", "README.md").read_text(encoding="utf-8")
+        assert "Flatten on that machine, or cancel them on app.hyperliquid.xyz" in readme and "step 3's disarm cancels them" not in readme
+        assert "take_over_lock" in inspect.getdoc(M._release_on_signal)
+        src = inspect.getsource(M._tell_owner)
+>       assert "it may have stopped after some orders went: check the account" in src and "Nothing new was opened" not in src
+E       AssertionError: assert ('it may have stopped after some orders went: check the account' in '        return new\n')
+
+tests\test_mainnet_review_f896566.py:139: AssertionError
+_ test_the_warm_round_records_its_failures_and_ping_says_what_this_process_is _
+
+srv = <apex.app.server.App object at 0x000001EBC22B2190>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001EBC5F94AD0>
+
+    def test_the_warm_round_records_its_failures_and_ping_says_what_this_process_is(srv, monkeypatch):
+        monkeypatch.setattr(S.T, "desk", lambda: (_ for _ in ()).throw(ConnectionError("https://api.invalid/secret unreachable")))
+        monkeypatch.setattr(S.PF, "page", lambda: {})
+        monkeypatch.setattr(D, "strategies", lambda: {})
+        monkeypatch.setattr(D, "overview", lambda: {})
+        ticks = []
+        monkeypatch.setattr(C, "gear_glide_tick", lambda: ticks.append(1))
+        assert S.warm_once() is False and ticks == [1]                 # one page failing does not stop the others or the glide
+        code, body = _get(srv, "/api/ping")                            # no token: it is the launcher's "is it running" probe
+        p = json.loads(body)
+        assert code == 200 and p["app"] == "apex-control-center" and p["started"] == "2026-11-18T00:00:00"
+        assert p["warm_last_ok"] is None and p["last_error"] == "ConnectionError" and "secret" not in body.decode()
+>       assert isinstance(p["app_build"], int) and p["app_build"] == S.APP_BUILD > 1_600_000_000 and p["code_changed_since_start"] is False
+E       assert (True and 1795165715 > 1600000000 and True is False)
+E        +  where True = isinstance(1795165715, int)
+E        +  and   1795165715 = S.APP_BUILD
+
+tests\test_outage_fixes.py:514: AssertionError
+============================== warnings summary ===============================
+tests/test_exit_learn.py: 9 warnings
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_mainnet_review_f896566.py::test_7_an_unread_open_orders_list_has_its_own_line_and_does_not_hold_the_loop
+FAILED tests/test_mainnet_review_f896566.py::test_6_8_9_the_owners_wording - ...
+FAILED tests/test_outage_fixes.py::test_the_warm_round_records_its_failures_and_ping_says_what_this_process_is
+3 failed, 2988 passed, 19 skipped, 121 warnings in 1450.61s (0:24:10)

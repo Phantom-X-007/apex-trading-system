@@ -1,0 +1,16 @@
+running rebalance_clock: -m apex.rebalance_clock run -> reports\research\rebalance_clock_20261121T010807Z.log
+  done in 5 s, exit 0
+running statarb_band: -m apex.statarb_band run -> reports\research\statarb_band_20261121T010812Z.log
+  done in 42 s, exit 0
+running lockup_short_count: -m apex.lockup_short count -> reports\research\lockup_short_count_20261121T010854Z.log
+  done in 2 s, exit 0
+running event_blacklist: -m apex.event_blacklist run -> reports\research\event_blacklist_20261121T010857Z.log
+  done in 11 s, exit 0
+running peak_skip: -m apex.peak_skip run -> reports\research\peak_skip_20261121T010907Z.log
+  done in 74 s, exit 0
+running xyz_mom: -m apex.xyz_mom run -> reports\research\xyz_mom_20261121T011021Z.log
+  done in 2 s, exit 0
+running holiday_fade: -m apex.holiday_fade run -> reports\research\holiday_fade_20261121T011023Z.log
+  done in 2 s, exit 0
+running stress_committee: -m apex.stress_committee run -> reports\research\stress_committee_20261121T011025Z.log
+  done in 67 s, exit 0

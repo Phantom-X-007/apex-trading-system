@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-20T01:22:21",
+ "ran": "2026-11-21T01:50:15",
  "ready": false,
  "items": [
   {
@@ -35,10 +35,18 @@
    "todo": "Copy run.ps1.template to state/mainnet/run.ps1 on this PC and paste the API wallet's private key where it says; the key never goes into the app."
   },
   {
+   "key": "clock",
+   "ok": true,
+   "label": "PC clock agrees with Hyperliquid's",
+   "detail": "PC clock: +0.1 s against Hyperliquid's (7.1 h ago)",
+   "who": "owner",
+   "todo": "Turn on Windows time sync (Settings, Time and language, Date and time, Sync now). It blocks arming while the PC's clock is off; a running loop is not stopped by it."
+  },
+  {
    "key": "testnet",
    "ok": false,
-   "label": "stack_combo healthy on the testnet",
-   "detail": "testnet copy handed_over 19.5 h ago",
+   "label": "stack_core healthy on the testnet",
+   "detail": "2 failed testnet orders in the last 24 h",
    "who": "system",
    "todo": "Nothing to do: it turns green by itself after a clean hourly testnet pass with no failed orders in the last 24 hours."
   },
@@ -54,7 +62,7 @@
    "key": "dry_run",
    "ok": false,
    "label": "Dry run passed in the last 24 h",
-   "detail": "70 orders, gross 1.86x",
+   "detail": "32 orders, gross 1.25x",
    "who": "owner",
    "todo": "Press Dry run at the top of Go live once shares are approved; it only simulates and sends nothing. Repeat it if the last one is over 24 hours old."
   },

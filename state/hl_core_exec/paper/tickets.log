@@ -47,3 +47,11 @@
   ORDER 1/1 PASS: SELL 1.06602 HYPE at about 68.6655, $73.20 (0.7% of equity), market IOC, adds to a short toward -0.3471
 2026-11-19T01:22:11.437597 state\hl_core_exec\paper hlcore-2026-11-18-2026111901 paper: 1 order(s), equity $10,233.56, day loss -0.01% (new risk stops at 1.50%), 0 sent today before this
   ORDER 1/1 PASS: SELL 1.43993 HYPE at about 66.8415, $96.25 (0.9% of equity), market IOC, adds to a short toward -0.3471
+2026-11-20T02:21:10.703785 state\hl_core_exec\paper hlcore-2026-11-19-2026112002 paper: 3 order(s), equity $10,240.75, day loss -0.04% (new risk stops at 1.50%), 0 sent today before this
+  ORDER 1/3 PASS: SELL 1.26346 HYPE at about 65.335, $82.55 (0.8% of equity), market IOC, adds to a short toward -0.3471
+  ORDER 2/3 PASS: SELL 0.0102341 PAXG at about 3533.05, $36.16 (0.4% of equity), market IOC, adds to a short toward -0.0401
+  ORDER 3/3 PASS: SELL 287.625 PONS at about 0.107145, $30.82 (0.3% of equity), market IOC, adds to a short toward -0.0059
+2026-11-20T23:47:49.961846 state\hl_core_exec\paper hlcore-2026-11-19-2026112023 paper: 3 order(s), equity $10,272.41, day loss -0.35% (new risk stops at 1.50%), 3 sent today before this
+  ORDER 1/3 PASS: SELL 4.08301 HYPE at about 60.9615, $248.91 (2.4% of equity), market IOC, adds to a short toward -0.3471
+  ORDER 2/3 PASS: SELL 10.761 NEAR at about 2.86575, $30.84 (0.3% of equity), market IOC, adds to a short toward -0.0099
+  ORDER 3/3 PASS: SELL 0.0454287 ZEC at about 764.355, $34.72 (0.3% of equity), market IOC, adds to a short toward -0.0105

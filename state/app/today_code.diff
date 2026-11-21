@@ -1,0 +1,1335 @@
+diff --git a/apex/app/data.py b/apex/app/data.py
+index d9bcfe4..3ca6ec6 100644
+--- a/apex/app/data.py
++++ b/apex/app/data.py
+@@ -28,8 +28,8 @@ TESTNET_SUB = "testnet"
+ # cuts it back when it passes the trigger (stack_exec.MARGIN_CAP), which a runner's last_run.json names as margin_trigger when it does.
+ MODEL_MARGIN_TARGET = 0.80
+ MODEL_MARGIN_TRIGGER = 0.90
+-RUNNER_ORDER = ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
+-TESTNET_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")
++from ..runner_names import PAPER_RUNNERS as RUNNER_ORDER  # noqa: E402  (one list, apex/runner_names.py)
++from ..runner_names import STACK_RUNNERS as TESTNET_RUNNERS  # noqa: E402
+ LOOPS = ("stack_testnet", "fast_watch", "hl_outcomes_trades", "hl_outcomes_record", "quiet_alert", "fullrate", "twin_exec", "mainnet")
+ LOOP_LABEL = {"stack_testnet": "Testnet copy", "fast_watch": "5-minute limit watch", "hl_outcomes_trades": "Outcome trade feed",
+               "hl_outcomes_record": "Outcome book recorder", "quiet_alert": "Mainnet quiet watch", "fullrate": "Full-rate quote recorder",
+@@ -1129,6 +1129,8 @@ STACKS = [
+      MAX8 + ["chassis_robot_breakout", "chassis_refined_gold", "superatr_stop_1h", "superatr_breadth", "lab_bayesian_trend"]),
+     ("stack_all", "Every running part that has held up: stack_max's eight plus the two chassis trend rules. Kept on paper as the tested-only comparison.",
+      MAX8 + ["chassis_robot_breakout", "chassis_refined_gold"]),
++    ("stack_core", "The core with the carry at 3x and one trend sleeve: carry, the HYPE hedge, the weekend fade and bayes_band at 0.25 (HL_EDGE 109).",
++     CORE3 + ["bayes_band"]),
+     ("stack_max", "The eight-part book: carry and unlocks netted, the HYPE hedge, the weekend fade, trend, ML, macro and bayes_band.", MAX8),
+     ("stack_max_1k", "stack_max concentrated onto the legs a $1,000 account can hold.", MAX8),
+     ("stack_lab", "The three core books with carry capped at 5 % a coin, plus bayes_band.", CORE3 + ["bayes_band"]),
+diff --git a/apex/app/guide.py b/apex/app/guide.py
+index 8fdd0e2..63b80b5 100644
+--- a/apex/app/guide.py
++++ b/apex/app/guide.py
+@@ -235,6 +235,9 @@ S: Dict[str, dict] = {
+                   "why": "The registered combined book that most of the rest is built from.", "risk": "Paper only now."},
+     "stack_max_1k": {"plain": "stack_max squeezed onto the positions a $1,000 account can actually hold (Hyperliquid's $10 minimum order).",
+                      "how": ["The same targets, keeping only legs large enough to trade at $1,000."], "why": "Shows what a small account loses by dropping tiny legs.", "risk": "Paper only."},
++    "stack_core": {"plain": "The core with the carry at 3x and one trend sleeve: carry, the HYPE hedge, the weekend fade and bayes_band at 0.25.",
++                   "how": ["Binance-ranked carry at 3x (cut by the drawdown rule and by the margin fit), the HYPE hedge, the weekend fade, bayes_band at 0.25."],
++                   "why": "The owner's mainnet book (HL_EDGE 109): the parts that earned forward, each trend bet counted once.", "risk": "Testnet copy and the mainnet pilot."},
+     "stack_lab": {"plain": "The three core books with carry capped at 5 % a coin, plus bayes_band.", "how": ["Carry, HYPE hedge and fade, plus bayes_band at 0.12."],
+                   "why": "Tested how much trend to add beside carry.", "risk": "Paper only."},
+     "stack_n": {"plain": "The three core books with carry and token unlocks netted against each other.", "how": ["Carry and unlocks added coin by coin, plus the HYPE hedge and the fade."],
+diff --git a/apex/app/static/app.css b/apex/app/static/app.css
+index 82da4c4..feceb91 100644
+--- a/apex/app/static/app.css
++++ b/apex/app/static/app.css
+@@ -1053,3 +1053,21 @@ a.env-chip.dk-ready.need { color: var(--warn); border-color: color-mix(in srgb,
+ .pc-note { margin: 12px 0 0; line-height: 1.5; max-width: 90ch; }
+ @media (max-width: 860px) { .pc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } .pc { padding: 10px; } .pc-num { font-size: 19px; } .pc-what { -webkit-line-clamp: 2; min-height: 2.8em; } }
+ @media (max-width: 420px) { .pc-grid { grid-template-columns: minmax(0, 1fr); } }
++/* Section tabs (APEX 2.0, 2026-11-20): each section's pages as one row of tabs above the page */
++#subtabs { padding: 14px 28px 0; max-width: 1680px; width: 100%; box-sizing: border-box; }
++#subtabs:empty { display: none; }
++#subtabs + #view { padding-top: 16px; }
++.subtabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--line); }
++.subtabs a { padding: 10px 14px; font-size: 13.5px; font-weight: 600; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; min-height: 44px; display: inline-flex; align-items: center; }
++.subtabs a:hover { color: var(--text); text-decoration: none; }
++.subtabs a.on { color: var(--text); border-bottom-color: var(--acid); }
++@media (max-width: 860px) { #subtabs { padding: 10px 14px 0; } .subtabs { flex-wrap: nowrap; overflow-x: auto; } .subtabs a { white-space: nowrap; } }
++
++/* Status strip folded at every width (2026-11-20): one line saying whether everything is healthy; the service list opens on click */
++.strip-state { cursor: pointer; border-radius: 10px; padding: 6px 10px; margin: 0 -4px; }
++.strip-state:hover { background: rgba(255,255,255,.05); }
++.strip-more { display: inline-flex; align-items: center; margin-left: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-family: var(--sans, system-ui); color: var(--muted); background: rgba(255,255,255,.06); }
++.strip { flex-wrap: wrap; }
++.strip-items { display: none; order: 9; flex: 1 0 100%; padding: 8px 2px 6px; }
++.strip.open .strip-items { display: flex; }
++.strip-clock { margin-left: auto; }
+diff --git a/apex/app/static/app.js b/apex/app/static/app.js
+index 69c5514..b81745a 100644
+--- a/apex/app/static/app.js
++++ b/apex/app/static/app.js
+@@ -2096,15 +2096,39 @@ pages.portfolio = async (arg, local) => {
+ /* ------------------------------------------------------------------------------------------ router and refresh */
+ function route() {
+   const parts = location.hash.replace(/^#\/?/, "").split("/");
+-  const page = parts[0] || "desk";
++  const page = parts[0] || "overview";
+   const arg = parts.slice(1).map(decodeURIComponent).join("/");
+-  return { page: pages[page] ? page : "desk", arg };
++  return { page: pages[page] ? page : "overview", arg };
++}
++/* ------------------------------------------------------------------------------------------ sections (APEX 2.0, 2026-11-20)
++   The side menu shows five sections; each section's pages are tabs across the top of the page. Every old address still works. */
++function sections() {
++  return [
++    { key: "home", label: "Home", pages: [["overview", "Overview"]] },
++    { key: "trade", label: "Trade", pages: [["desk", "Desk"], ["testnet", "Testnet account"], ["portfolio", "Portfolio"]] },
++    { key: "strategies", label: "Strategies", pages: [["strategies", "All strategies"], ["runners", "Runners"], ["forward", "Forward tests"], ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["research", "Registry"], ["books", "Legacy fund"]] },
++    { key: "treasury", label: "Treasury", pages: [["golive", "Go live"]] },
++    { key: "system", label: "System", pages: [["services", "Jobs"], ["phones", "Alerts"], ["logs", "Logs"], ["audit", "Control log"], ["docs", "Docs"], ["guide", "Guide"]]
++      .filter(([k]) => !(typeof VIEWER !== "undefined" && VIEWER && k === "phones")) },
++  ];
++}
++function sectionOf(page) {
++  const p = page === "runner" ? "runners" : page;
++  return sections().find((s) => s.pages.some(([k]) => k === p)) || sections()[0];
++}
++function subtabs(page) {
++  const sec = sectionOf(page), p = page === "runner" ? "runners" : page;
++  if (sec.pages.length < 2) return "";
++  return `<nav class="subtabs" aria-label="${esc(sec.label)} pages">` + sec.pages.map(([k, l]) =>
++    `<a href="#/${k}"${k === p ? ' class="on" aria-current="page"' : ""}>${esc(l)}</a>`).join("") + "</nav>";
+ }
+ let rendering = false, lastKey = "";
+ async function render() {
+   const { page, arg } = route();
+   const key = page + "|" + arg;
+-  $$(".rail a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === page || (page === "runner" && a.dataset.nav === "runners")));
++  const sec = sectionOf(page).key;
++  $$(".rail a[data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === sec));
++  const st = document.getElementById("subtabs"); if (st) st.innerHTML = subtabs(page);   // outside #view, so a page that redraws itself keeps them
+   document.body.dataset.section = { statarb: "research", papers: "research", forward: "research", research: "research", services: "system", phones: "system", logs: "system", docs: "system", audit: "system", guide: "system" }[page] || "trading";
+   if (rendering) return;
+   rendering = true;
+@@ -2218,19 +2242,19 @@ if (VIEWER) {
+ }
+ const REMOTE = !["127.0.0.1", "localhost"].includes(location.hostname);
+ if (REMOTE) { const stop = $("#btn-stop"); if (stop) stop.remove(); }       // stopping the server from a phone would cut the phone off
+-$("#strip-state").addEventListener("click", () => { if (narrow.matches) { const s = $("#strip"); s.classList.toggle("open"); $("#strip-state").setAttribute("aria-expanded", String(s.classList.contains("open"))); } });
++$("#strip-state").addEventListener("click", () => { const s = $("#strip"); s.classList.toggle("open"); $("#strip-state").setAttribute("aria-expanded", String(s.classList.contains("open"))); });   // every width (2026-11-20): the service list stays folded until asked for
+ $("#strip-state").setAttribute("role", "button"); $("#strip-state").tabIndex = 0;
+ $("#strip-state").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#strip-state").click(); } });
+ (() => {
+-  const tabs = [["desk", "Desk"], ["overview", "Overview"], ["strategies", "Strategies"], ["golive", "Go live"]];
++  const tabs = [["overview", "Home", "home"], ["desk", "Trade", "trade"], ["strategies", "Strategies", "strategies"], ["golive", "Treasury", "treasury"]];
+   const icon = (k) => ($(`.rail a[data-nav="${k}"] svg`) || {}).outerHTML || "";
+   const bar = document.createElement("nav");
+   bar.className = "tabbar"; bar.setAttribute("aria-label", "Main sections");
+-  bar.innerHTML = tabs.map(([k, l]) => `<a href="#/${k}" data-tab="${k}">${icon(k)}<span>${l}</span></a>`).join("") +
++  bar.innerHTML = tabs.map(([k, l, sk]) => `<a href="#/${k}" data-tab="${sk}">${icon(sk)}<span>${l}</span></a>`).join("") +
+     `<button type="button" data-tab="more" aria-controls="rail"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>More</span></button>`;
+   document.body.appendChild(bar);
+   bar.querySelector('[data-tab="more"]').onclick = () => navToggle(true);
+-  const mark = () => { const { page } = route(); bar.querySelectorAll("[data-tab]").forEach((a) => a.classList.toggle("on", a.dataset.tab === page || (page === "runner" && a.dataset.tab === "runners") || (a.dataset.tab === "more" && !tabs.some(([k]) => k === page || (page === "runner" && k === "runners"))))); };
++  const mark = () => { const sk = sectionOf(route().page).key; bar.querySelectorAll("[data-tab]").forEach((a) => a.classList.toggle("on", a.dataset.tab === sk || (a.dataset.tab === "more" && !tabs.some(([, , k]) => k === sk)))); };
+   window.addEventListener("hashchange", () => { mark(); $("#strip").classList.remove("open"); });
+   mark();
+ })();
+diff --git a/apex/app/static/index.html b/apex/app/static/index.html
+index fe8271b..3527c5f 100644
+--- a/apex/app/static/index.html
++++ b/apex/app/static/index.html
+@@ -23,28 +23,12 @@
+ <body>
+ <div class="shell">
+   <nav class="rail" id="rail" aria-label="Sections">
+-    <a class="mark" href="#/desk" aria-label="APEX overview"><span class="brand"><svg class="b-mark" viewBox="0 0 837 867" aria-hidden="true"><path d="M444.5 861.8C408.4 834.0 341.3 773.1 314.1 743.6C285.5 712.6 273.3 694.4 262.6 666.7C249.1 632.1 247.2 609.2 252.0 539.0C254.5 501.4 254.4 468.6 251.6 450.1C250.7 444.4 250.3 439.4 250.6 438.9C251.3 437.7 279.8 437.8 288.5 439.0C337.5 446.0 374.2 472.4 394.5 515.3C403.4 534.0 408.0 551.7 412.4 584.0C421.5 650.0 448.3 861.7 447.8 863.2C447.6 863.7 446.1 863.1 444.5 861.8ZM427.6 599.9C426.5 594.4 427.0 573.9 428.4 562.9C433.4 525.8 449.8 493.0 473.6 472.5C495.6 453.6 521.8 442.6 560.5 436.0C646.7 421.5 832.8 392.5 833.8 393.5C834.9 394.5 780.5 468.0 753.6 502.0C736.2 523.9 728.2 533.1 713.7 547.8C691.4 570.4 672.7 582.2 647.0 589.6C626.9 595.4 626.0 595.5 545.5 595.5C466.2 595.5 464.8 595.6 438.5 601.0C433.2 602.1 428.7 603.0 428.5 603.0C428.4 603.0 428.0 601.6 427.6 599.9ZM4.0 465.0C4.0 462.0 40.6 412.2 66.1 380.5C90.7 349.9 115.7 323.0 133.5 308.0C159.8 285.8 194.6 270.8 230.5 266.1C234.9 265.5 257.2 263.9 280.0 262.5C344.1 258.6 363.4 256.3 388.5 249.8C407.3 245.0 405.6 244.8 406.3 252.1C407.4 262.5 407.1 282.0 405.6 294.0C397.9 355.1 369.9 392.4 318.4 410.3C301.3 416.2 293.3 417.7 200.5 432.5C155.6 439.7 13.3 463.7 5.8 465.4C4.8 465.6 4.0 465.5 4.0 465.0ZM558.0 420.3C513.1 415.4 475.6 394.9 453.3 362.7C439.0 342.3 430.0 315.6 425.1 279.5C420.9 248.4 411.7 152.1 405.5 73.5C404.1 55.9 402.3 33.2 401.5 23.1C400.6 13.0 400.2 4.5 400.4 4.2C401.3 3.4 444.3 39.4 477.5 68.8C507.1 95.0 548.6 136.6 558.9 150.5C573.3 169.8 583.9 194.6 587.4 216.6C590.9 238.5 590.6 254.1 585.5 325.5C583.2 358.4 583.6 393.5 586.6 416.2L587.3 421.0L574.4 420.8C567.3 420.8 559.9 420.5 558.0 420.3Z"/></svg><svg class="b-word" viewBox="0 0 1403 269" aria-hidden="true"><path d="M4.0 265.2C4.0 264.7 6.4 260.7 9.2 256.2C22.3 235.7 45.6 199.8 57.6 181.5C83.5 142.0 143.2 49.7 154.6 31.6C167.9 10.3 180.1 3.4 202.7 4.1C212.9 4.5 214.1 4.8 221.2 8.2C232.8 14.0 236.7 18.6 257.0 50.7C267.0 66.5 277.0 82.4 279.3 86.0C313.8 140.5 330.2 166.4 388.1 257.1C390.8 261.3 393.0 265.0 393.0 265.3C393.0 265.7 375.6 266.0 354.2 266.0L315.5 265.9L298.6 238.2C289.3 223.0 276.4 201.9 269.9 191.5C263.5 181.1 246.7 153.6 232.5 130.5C218.4 107.4 205.5 87.3 203.9 85.7C200.3 82.4 196.9 82.2 193.6 85.2C192.3 86.5 184.1 99.0 175.4 113.0C147.8 157.6 141.1 168.5 110.5 217.8L80.5 266.0L42.3 266.0C21.2 266.0 4.0 265.6 4.0 265.2ZM405.0 136.0L405.0 5.9L533.8 6.3C675.1 6.6 665.9 6.2 681.9 12.6C701.2 20.2 715.2 35.6 720.0 54.5C721.8 61.4 722.0 65.6 722.0 91.2C722.0 124.1 721.1 130.9 715.3 142.5C707.3 158.6 694.4 168.6 674.2 174.3C666.6 176.4 665.4 176.5 567.0 177.0L467.5 177.5L467.2 221.8L467.0 266.0L436.0 266.0L405.0 266.0L405.0 136.0ZM751.0 136.0L751.0 6.0L891.8 6.2L1032.5 6.5L1032.8 29.0C1033.0 41.4 1032.8 53.0 1032.5 54.7L1031.9 58.0L921.4 58.0L811.0 58.0L811.2 80.2L811.5 102.5L919.2 102.8L1027.0 103.0L1027.0 128.5L1027.0 154.0L919.0 154.0L811.0 154.0L811.0 180.0L811.0 206.0L922.0 206.0L1033.0 206.0L1033.0 236.0L1033.0 266.0L892.0 266.0L751.0 266.0L751.0 136.0ZM1113.0 199.4L1179.5 132.9L1157.4 111.2C1145.3 99.3 1116.4 71.1 1093.2 48.5C1070.0 26.0 1051.0 7.2 1051.0 6.8C1051.0 6.4 1068.4 6.0 1089.8 6.0L1128.5 6.1L1176.0 51.5C1202.1 76.5 1223.7 96.9 1224.0 96.9C1224.3 97.0 1246.1 76.5 1272.5 51.5L1320.5 6.0L1360.0 6.0L1399.5 6.1L1334.1 70.9C1298.2 106.6 1268.9 136.2 1269.1 136.7C1269.3 137.2 1286.2 153.8 1306.5 173.7C1326.8 193.5 1356.3 222.4 1372.0 237.8L1400.5 265.9L1360.5 265.9L1320.5 266.0L1273.0 218.5C1246.9 192.4 1224.9 171.1 1224.3 171.3C1223.6 171.4 1201.7 192.8 1175.7 218.8L1128.3 266.0L1087.4 266.0L1046.5 266.0L1113.0 199.4ZM646.1 122.8C651.3 121.1 654.9 118.2 657.0 114.0C658.8 110.5 659.0 108.0 659.0 91.6C659.0 80.9 658.5 71.9 657.9 70.3C655.5 63.8 648.2 59.2 639.8 58.8C636.9 58.7 596.8 58.6 550.8 58.8L467.0 59.0L467.0 91.5L467.0 124.0L554.9 124.0C618.6 124.0 643.6 123.7 646.1 122.8Z"/></svg></span><span class="tagline">Control Center</span></a>
+-    <a href="#/desk" data-nav="desk"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18"/><path d="M6 16V11M10 16V6M14 16v-4M18 16V8"/></svg><span class="lbl">Trading desk</span></a>
+-    <a href="#/overview" data-nav="overview"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span class="lbl">Overview</span></a>
+-    <div class="rail-group">Money</div>
+-    <a href="#/portfolio" data-nav="portfolio"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9h-9Z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15Z"/></svg><span class="lbl">Portfolio</span></a>
+-    <a href="#/golive" data-nav="golive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg><span class="lbl">Go live</span></a>
+-    <a href="#/testnet" data-nav="testnet"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v6L4.5 18.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7 15h10"/></svg><span class="lbl">Testnet account</span></a>
+-    <a href="#/runners" data-nav="runners"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span class="lbl">Runners</span></a>
+-    <a href="#/books" data-nav="books"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h11a3 3 0 0 1 3 3v13H7a3 3 0 0 1-3-3V4Z"/><path d="M4 17a3 3 0 0 1 3-3h11"/></svg><span class="lbl">Fund &amp; crypto book</span></a>
+-    <div class="rail-group">Strategies</div>
++    <a class="mark" href="#/overview" aria-label="APEX home"><span class="brand"><svg class="b-mark" viewBox="0 0 837 867" aria-hidden="true"><path d="M444.5 861.8C408.4 834.0 341.3 773.1 314.1 743.6C285.5 712.6 273.3 694.4 262.6 666.7C249.1 632.1 247.2 609.2 252.0 539.0C254.5 501.4 254.4 468.6 251.6 450.1C250.7 444.4 250.3 439.4 250.6 438.9C251.3 437.7 279.8 437.8 288.5 439.0C337.5 446.0 374.2 472.4 394.5 515.3C403.4 534.0 408.0 551.7 412.4 584.0C421.5 650.0 448.3 861.7 447.8 863.2C447.6 863.7 446.1 863.1 444.5 861.8ZM427.6 599.9C426.5 594.4 427.0 573.9 428.4 562.9C433.4 525.8 449.8 493.0 473.6 472.5C495.6 453.6 521.8 442.6 560.5 436.0C646.7 421.5 832.8 392.5 833.8 393.5C834.9 394.5 780.5 468.0 753.6 502.0C736.2 523.9 728.2 533.1 713.7 547.8C691.4 570.4 672.7 582.2 647.0 589.6C626.9 595.4 626.0 595.5 545.5 595.5C466.2 595.5 464.8 595.6 438.5 601.0C433.2 602.1 428.7 603.0 428.5 603.0C428.4 603.0 428.0 601.6 427.6 599.9ZM4.0 465.0C4.0 462.0 40.6 412.2 66.1 380.5C90.7 349.9 115.7 323.0 133.5 308.0C159.8 285.8 194.6 270.8 230.5 266.1C234.9 265.5 257.2 263.9 280.0 262.5C344.1 258.6 363.4 256.3 388.5 249.8C407.3 245.0 405.6 244.8 406.3 252.1C407.4 262.5 407.1 282.0 405.6 294.0C397.9 355.1 369.9 392.4 318.4 410.3C301.3 416.2 293.3 417.7 200.5 432.5C155.6 439.7 13.3 463.7 5.8 465.4C4.8 465.6 4.0 465.5 4.0 465.0ZM558.0 420.3C513.1 415.4 475.6 394.9 453.3 362.7C439.0 342.3 430.0 315.6 425.1 279.5C420.9 248.4 411.7 152.1 405.5 73.5C404.1 55.9 402.3 33.2 401.5 23.1C400.6 13.0 400.2 4.5 400.4 4.2C401.3 3.4 444.3 39.4 477.5 68.8C507.1 95.0 548.6 136.6 558.9 150.5C573.3 169.8 583.9 194.6 587.4 216.6C590.9 238.5 590.6 254.1 585.5 325.5C583.2 358.4 583.6 393.5 586.6 416.2L587.3 421.0L574.4 420.8C567.3 420.8 559.9 420.5 558.0 420.3Z"/></svg><svg class="b-word" viewBox="0 0 1403 269" aria-hidden="true"><path d="M4.0 265.2C4.0 264.7 6.4 260.7 9.2 256.2C22.3 235.7 45.6 199.8 57.6 181.5C83.5 142.0 143.2 49.7 154.6 31.6C167.9 10.3 180.1 3.4 202.7 4.1C212.9 4.5 214.1 4.8 221.2 8.2C232.8 14.0 236.7 18.6 257.0 50.7C267.0 66.5 277.0 82.4 279.3 86.0C313.8 140.5 330.2 166.4 388.1 257.1C390.8 261.3 393.0 265.0 393.0 265.3C393.0 265.7 375.6 266.0 354.2 266.0L315.5 265.9L298.6 238.2C289.3 223.0 276.4 201.9 269.9 191.5C263.5 181.1 246.7 153.6 232.5 130.5C218.4 107.4 205.5 87.3 203.9 85.7C200.3 82.4 196.9 82.2 193.6 85.2C192.3 86.5 184.1 99.0 175.4 113.0C147.8 157.6 141.1 168.5 110.5 217.8L80.5 266.0L42.3 266.0C21.2 266.0 4.0 265.6 4.0 265.2ZM405.0 136.0L405.0 5.9L533.8 6.3C675.1 6.6 665.9 6.2 681.9 12.6C701.2 20.2 715.2 35.6 720.0 54.5C721.8 61.4 722.0 65.6 722.0 91.2C722.0 124.1 721.1 130.9 715.3 142.5C707.3 158.6 694.4 168.6 674.2 174.3C666.6 176.4 665.4 176.5 567.0 177.0L467.5 177.5L467.2 221.8L467.0 266.0L436.0 266.0L405.0 266.0L405.0 136.0ZM751.0 136.0L751.0 6.0L891.8 6.2L1032.5 6.5L1032.8 29.0C1033.0 41.4 1032.8 53.0 1032.5 54.7L1031.9 58.0L921.4 58.0L811.0 58.0L811.2 80.2L811.5 102.5L919.2 102.8L1027.0 103.0L1027.0 128.5L1027.0 154.0L919.0 154.0L811.0 154.0L811.0 180.0L811.0 206.0L922.0 206.0L1033.0 206.0L1033.0 236.0L1033.0 266.0L892.0 266.0L751.0 266.0L751.0 136.0ZM1113.0 199.4L1179.5 132.9L1157.4 111.2C1145.3 99.3 1116.4 71.1 1093.2 48.5C1070.0 26.0 1051.0 7.2 1051.0 6.8C1051.0 6.4 1068.4 6.0 1089.8 6.0L1128.5 6.1L1176.0 51.5C1202.1 76.5 1223.7 96.9 1224.0 96.9C1224.3 97.0 1246.1 76.5 1272.5 51.5L1320.5 6.0L1360.0 6.0L1399.5 6.1L1334.1 70.9C1298.2 106.6 1268.9 136.2 1269.1 136.7C1269.3 137.2 1286.2 153.8 1306.5 173.7C1326.8 193.5 1356.3 222.4 1372.0 237.8L1400.5 265.9L1360.5 265.9L1320.5 266.0L1273.0 218.5C1246.9 192.4 1224.9 171.1 1224.3 171.3C1223.6 171.4 1201.7 192.8 1175.7 218.8L1128.3 266.0L1087.4 266.0L1046.5 266.0L1113.0 199.4ZM646.1 122.8C651.3 121.1 654.9 118.2 657.0 114.0C658.8 110.5 659.0 108.0 659.0 91.6C659.0 80.9 658.5 71.9 657.9 70.3C655.5 63.8 648.2 59.2 639.8 58.8C636.9 58.7 596.8 58.6 550.8 58.8L467.0 59.0L467.0 91.5L467.0 124.0L554.9 124.0C618.6 124.0 643.6 123.7 646.1 122.8Z"/></svg></span><span class="tagline">Control Center</span></a>
++    <a href="#/overview" data-nav="home"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span class="lbl">Home</span></a>
++    <a href="#/desk" data-nav="trade"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18"/><path d="M6 16V11M10 16V6M14 16v-4M18 16V8"/></svg><span class="lbl">Trade</span></a>
+     <a href="#/strategies" data-nav="strategies"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg><span class="lbl">Strategies</span></a>
+-    <a href="#/forward" data-nav="forward"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 17 6-6 4 4 8-8"/><path d="M15 7h6v6"/></svg><span class="lbl">Forward tests</span></a>
+-    <a href="#/papers" data-nav="papers"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l4 4v16H6Z"/><path d="M14 2v4h4"/><path d="M9 13h6M9 17h6"/></svg><span class="lbl">Paper scoring</span></a>
+-    <a href="#/statarb" data-nav="statarb"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4 3 8l4 4"/><path d="M3 8h14"/><path d="m17 12 4 4-4 4"/><path d="M21 16H7"/></svg><span class="lbl">Stat arb</span></a>
+-    <a href="#/research" data-nav="research"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9"/><path d="M10 13h4"/></svg><span class="lbl">Registry &amp; verdicts</span></a>
+-    <div class="rail-group">System</div>
+-    <a href="#/services" data-nav="services"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></svg><span class="lbl">Services &amp; jobs</span></a>
+-    <a href="#/phones" data-nav="phones"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></svg><span class="lbl">Phones &amp; alerts</span></a>
+-    <a href="#/logs" data-nav="logs"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg><span class="lbl">Logs</span></a>
+-    <a href="#/docs" data-nav="docs"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H2Z"/><path d="M22 5h-7a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h8Z"/></svg><span class="lbl">Docs</span></a>
+-    <a href="#/audit" data-nav="audit"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5Z"/><path d="m9 12 2 2 4-4"/></svg><span class="lbl">Control log</span></a>
+-    <a href="#/guide" data-nav="guide" class="help"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6"/><path d="M12 17h.01"/></svg><span class="lbl">How to read this</span></a>
++    <a href="#/golive" data-nav="treasury"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg><span class="lbl">Treasury</span></a>
++    <a href="#/services" data-nav="system"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></svg><span class="lbl">System</span></a>
+     <div class="rail-foot">
+       <button class="ghost small" id="btn-stop" title="Stop the Control Center server"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span class="lbl">Stop app</span></button>
+       <span class="ver">v{{VERSION}}</span>
+@@ -53,11 +37,12 @@
+   <div class="main">
+     <header class="strip" id="strip">
+       <button class="nav-toggle" id="btn-nav" aria-controls="rail" aria-expanded="true" title="Show or hide the menu ( [ )"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span class="sr">Menu</span></button>
+-      <a class="strip-logo" href="#/desk" aria-label="APEX overview"><span class="brand"><svg class="b-mark" viewBox="0 0 837 867" aria-hidden="true"><path d="M444.5 861.8C408.4 834.0 341.3 773.1 314.1 743.6C285.5 712.6 273.3 694.4 262.6 666.7C249.1 632.1 247.2 609.2 252.0 539.0C254.5 501.4 254.4 468.6 251.6 450.1C250.7 444.4 250.3 439.4 250.6 438.9C251.3 437.7 279.8 437.8 288.5 439.0C337.5 446.0 374.2 472.4 394.5 515.3C403.4 534.0 408.0 551.7 412.4 584.0C421.5 650.0 448.3 861.7 447.8 863.2C447.6 863.7 446.1 863.1 444.5 861.8ZM427.6 599.9C426.5 594.4 427.0 573.9 428.4 562.9C433.4 525.8 449.8 493.0 473.6 472.5C495.6 453.6 521.8 442.6 560.5 436.0C646.7 421.5 832.8 392.5 833.8 393.5C834.9 394.5 780.5 468.0 753.6 502.0C736.2 523.9 728.2 533.1 713.7 547.8C691.4 570.4 672.7 582.2 647.0 589.6C626.9 595.4 626.0 595.5 545.5 595.5C466.2 595.5 464.8 595.6 438.5 601.0C433.2 602.1 428.7 603.0 428.5 603.0C428.4 603.0 428.0 601.6 427.6 599.9ZM4.0 465.0C4.0 462.0 40.6 412.2 66.1 380.5C90.7 349.9 115.7 323.0 133.5 308.0C159.8 285.8 194.6 270.8 230.5 266.1C234.9 265.5 257.2 263.9 280.0 262.5C344.1 258.6 363.4 256.3 388.5 249.8C407.3 245.0 405.6 244.8 406.3 252.1C407.4 262.5 407.1 282.0 405.6 294.0C397.9 355.1 369.9 392.4 318.4 410.3C301.3 416.2 293.3 417.7 200.5 432.5C155.6 439.7 13.3 463.7 5.8 465.4C4.8 465.6 4.0 465.5 4.0 465.0ZM558.0 420.3C513.1 415.4 475.6 394.9 453.3 362.7C439.0 342.3 430.0 315.6 425.1 279.5C420.9 248.4 411.7 152.1 405.5 73.5C404.1 55.9 402.3 33.2 401.5 23.1C400.6 13.0 400.2 4.5 400.4 4.2C401.3 3.4 444.3 39.4 477.5 68.8C507.1 95.0 548.6 136.6 558.9 150.5C573.3 169.8 583.9 194.6 587.4 216.6C590.9 238.5 590.6 254.1 585.5 325.5C583.2 358.4 583.6 393.5 586.6 416.2L587.3 421.0L574.4 420.8C567.3 420.8 559.9 420.5 558.0 420.3Z"/></svg><svg class="b-word" viewBox="0 0 1403 269" aria-hidden="true"><path d="M4.0 265.2C4.0 264.7 6.4 260.7 9.2 256.2C22.3 235.7 45.6 199.8 57.6 181.5C83.5 142.0 143.2 49.7 154.6 31.6C167.9 10.3 180.1 3.4 202.7 4.1C212.9 4.5 214.1 4.8 221.2 8.2C232.8 14.0 236.7 18.6 257.0 50.7C267.0 66.5 277.0 82.4 279.3 86.0C313.8 140.5 330.2 166.4 388.1 257.1C390.8 261.3 393.0 265.0 393.0 265.3C393.0 265.7 375.6 266.0 354.2 266.0L315.5 265.9L298.6 238.2C289.3 223.0 276.4 201.9 269.9 191.5C263.5 181.1 246.7 153.6 232.5 130.5C218.4 107.4 205.5 87.3 203.9 85.7C200.3 82.4 196.9 82.2 193.6 85.2C192.3 86.5 184.1 99.0 175.4 113.0C147.8 157.6 141.1 168.5 110.5 217.8L80.5 266.0L42.3 266.0C21.2 266.0 4.0 265.6 4.0 265.2ZM405.0 136.0L405.0 5.9L533.8 6.3C675.1 6.6 665.9 6.2 681.9 12.6C701.2 20.2 715.2 35.6 720.0 54.5C721.8 61.4 722.0 65.6 722.0 91.2C722.0 124.1 721.1 130.9 715.3 142.5C707.3 158.6 694.4 168.6 674.2 174.3C666.6 176.4 665.4 176.5 567.0 177.0L467.5 177.5L467.2 221.8L467.0 266.0L436.0 266.0L405.0 266.0L405.0 136.0ZM751.0 136.0L751.0 6.0L891.8 6.2L1032.5 6.5L1032.8 29.0C1033.0 41.4 1032.8 53.0 1032.5 54.7L1031.9 58.0L921.4 58.0L811.0 58.0L811.2 80.2L811.5 102.5L919.2 102.8L1027.0 103.0L1027.0 128.5L1027.0 154.0L919.0 154.0L811.0 154.0L811.0 180.0L811.0 206.0L922.0 206.0L1033.0 206.0L1033.0 236.0L1033.0 266.0L892.0 266.0L751.0 266.0L751.0 136.0ZM1113.0 199.4L1179.5 132.9L1157.4 111.2C1145.3 99.3 1116.4 71.1 1093.2 48.5C1070.0 26.0 1051.0 7.2 1051.0 6.8C1051.0 6.4 1068.4 6.0 1089.8 6.0L1128.5 6.1L1176.0 51.5C1202.1 76.5 1223.7 96.9 1224.0 96.9C1224.3 97.0 1246.1 76.5 1272.5 51.5L1320.5 6.0L1360.0 6.0L1399.5 6.1L1334.1 70.9C1298.2 106.6 1268.9 136.2 1269.1 136.7C1269.3 137.2 1286.2 153.8 1306.5 173.7C1326.8 193.5 1356.3 222.4 1372.0 237.8L1400.5 265.9L1360.5 265.9L1320.5 266.0L1273.0 218.5C1246.9 192.4 1224.9 171.1 1224.3 171.3C1223.6 171.4 1201.7 192.8 1175.7 218.8L1128.3 266.0L1087.4 266.0L1046.5 266.0L1113.0 199.4ZM646.1 122.8C651.3 121.1 654.9 118.2 657.0 114.0C658.8 110.5 659.0 108.0 659.0 91.6C659.0 80.9 658.5 71.9 657.9 70.3C655.5 63.8 648.2 59.2 639.8 58.8C636.9 58.7 596.8 58.6 550.8 58.8L467.0 59.0L467.0 91.5L467.0 124.0L554.9 124.0C618.6 124.0 643.6 123.7 646.1 122.8Z"/></svg></span></a>
++      <a class="strip-logo" href="#/overview" aria-label="APEX home"><span class="brand"><svg class="b-mark" viewBox="0 0 837 867" aria-hidden="true"><path d="M444.5 861.8C408.4 834.0 341.3 773.1 314.1 743.6C285.5 712.6 273.3 694.4 262.6 666.7C249.1 632.1 247.2 609.2 252.0 539.0C254.5 501.4 254.4 468.6 251.6 450.1C250.7 444.4 250.3 439.4 250.6 438.9C251.3 437.7 279.8 437.8 288.5 439.0C337.5 446.0 374.2 472.4 394.5 515.3C403.4 534.0 408.0 551.7 412.4 584.0C421.5 650.0 448.3 861.7 447.8 863.2C447.6 863.7 446.1 863.1 444.5 861.8ZM427.6 599.9C426.5 594.4 427.0 573.9 428.4 562.9C433.4 525.8 449.8 493.0 473.6 472.5C495.6 453.6 521.8 442.6 560.5 436.0C646.7 421.5 832.8 392.5 833.8 393.5C834.9 394.5 780.5 468.0 753.6 502.0C736.2 523.9 728.2 533.1 713.7 547.8C691.4 570.4 672.7 582.2 647.0 589.6C626.9 595.4 626.0 595.5 545.5 595.5C466.2 595.5 464.8 595.6 438.5 601.0C433.2 602.1 428.7 603.0 428.5 603.0C428.4 603.0 428.0 601.6 427.6 599.9ZM4.0 465.0C4.0 462.0 40.6 412.2 66.1 380.5C90.7 349.9 115.7 323.0 133.5 308.0C159.8 285.8 194.6 270.8 230.5 266.1C234.9 265.5 257.2 263.9 280.0 262.5C344.1 258.6 363.4 256.3 388.5 249.8C407.3 245.0 405.6 244.8 406.3 252.1C407.4 262.5 407.1 282.0 405.6 294.0C397.9 355.1 369.9 392.4 318.4 410.3C301.3 416.2 293.3 417.7 200.5 432.5C155.6 439.7 13.3 463.7 5.8 465.4C4.8 465.6 4.0 465.5 4.0 465.0ZM558.0 420.3C513.1 415.4 475.6 394.9 453.3 362.7C439.0 342.3 430.0 315.6 425.1 279.5C420.9 248.4 411.7 152.1 405.5 73.5C404.1 55.9 402.3 33.2 401.5 23.1C400.6 13.0 400.2 4.5 400.4 4.2C401.3 3.4 444.3 39.4 477.5 68.8C507.1 95.0 548.6 136.6 558.9 150.5C573.3 169.8 583.9 194.6 587.4 216.6C590.9 238.5 590.6 254.1 585.5 325.5C583.2 358.4 583.6 393.5 586.6 416.2L587.3 421.0L574.4 420.8C567.3 420.8 559.9 420.5 558.0 420.3Z"/></svg><svg class="b-word" viewBox="0 0 1403 269" aria-hidden="true"><path d="M4.0 265.2C4.0 264.7 6.4 260.7 9.2 256.2C22.3 235.7 45.6 199.8 57.6 181.5C83.5 142.0 143.2 49.7 154.6 31.6C167.9 10.3 180.1 3.4 202.7 4.1C212.9 4.5 214.1 4.8 221.2 8.2C232.8 14.0 236.7 18.6 257.0 50.7C267.0 66.5 277.0 82.4 279.3 86.0C313.8 140.5 330.2 166.4 388.1 257.1C390.8 261.3 393.0 265.0 393.0 265.3C393.0 265.7 375.6 266.0 354.2 266.0L315.5 265.9L298.6 238.2C289.3 223.0 276.4 201.9 269.9 191.5C263.5 181.1 246.7 153.6 232.5 130.5C218.4 107.4 205.5 87.3 203.9 85.7C200.3 82.4 196.9 82.2 193.6 85.2C192.3 86.5 184.1 99.0 175.4 113.0C147.8 157.6 141.1 168.5 110.5 217.8L80.5 266.0L42.3 266.0C21.2 266.0 4.0 265.6 4.0 265.2ZM405.0 136.0L405.0 5.9L533.8 6.3C675.1 6.6 665.9 6.2 681.9 12.6C701.2 20.2 715.2 35.6 720.0 54.5C721.8 61.4 722.0 65.6 722.0 91.2C722.0 124.1 721.1 130.9 715.3 142.5C707.3 158.6 694.4 168.6 674.2 174.3C666.6 176.4 665.4 176.5 567.0 177.0L467.5 177.5L467.2 221.8L467.0 266.0L436.0 266.0L405.0 266.0L405.0 136.0ZM751.0 136.0L751.0 6.0L891.8 6.2L1032.5 6.5L1032.8 29.0C1033.0 41.4 1032.8 53.0 1032.5 54.7L1031.9 58.0L921.4 58.0L811.0 58.0L811.2 80.2L811.5 102.5L919.2 102.8L1027.0 103.0L1027.0 128.5L1027.0 154.0L919.0 154.0L811.0 154.0L811.0 180.0L811.0 206.0L922.0 206.0L1033.0 206.0L1033.0 236.0L1033.0 266.0L892.0 266.0L751.0 266.0L751.0 136.0ZM1113.0 199.4L1179.5 132.9L1157.4 111.2C1145.3 99.3 1116.4 71.1 1093.2 48.5C1070.0 26.0 1051.0 7.2 1051.0 6.8C1051.0 6.4 1068.4 6.0 1089.8 6.0L1128.5 6.1L1176.0 51.5C1202.1 76.5 1223.7 96.9 1224.0 96.9C1224.3 97.0 1246.1 76.5 1272.5 51.5L1320.5 6.0L1360.0 6.0L1399.5 6.1L1334.1 70.9C1298.2 106.6 1268.9 136.2 1269.1 136.7C1269.3 137.2 1286.2 153.8 1306.5 173.7C1326.8 193.5 1356.3 222.4 1372.0 237.8L1400.5 265.9L1360.5 265.9L1320.5 266.0L1273.0 218.5C1246.9 192.4 1224.9 171.1 1224.3 171.3C1223.6 171.4 1201.7 192.8 1175.7 218.8L1128.3 266.0L1087.4 266.0L1046.5 266.0L1113.0 199.4ZM646.1 122.8C651.3 121.1 654.9 118.2 657.0 114.0C658.8 110.5 659.0 108.0 659.0 91.6C659.0 80.9 658.5 71.9 657.9 70.3C655.5 63.8 648.2 59.2 639.8 58.8C636.9 58.7 596.8 58.6 550.8 58.8L467.0 59.0L467.0 91.5L467.0 124.0L554.9 124.0C618.6 124.0 643.6 123.7 646.1 122.8Z"/></svg></span></a>
+       <div class="strip-state" id="strip-state" aria-live="polite"><span class="dot wait"></span>Loading</div>
+       <div class="strip-items" id="strip-items"></div>
+       <div class="strip-clock" id="strip-clock"></div>
+     </header>
++    <div id="subtabs"></div>
+     <main id="view" tabindex="-1"></main>
+   </div>
+ </div>
+diff --git a/apex/cap_switch.py b/apex/cap_switch.py
+new file mode 100644
+index 0000000..206a718
+--- /dev/null
++++ b/apex/cap_switch.py
+@@ -0,0 +1,188 @@
++"""Cluster 282, `cap_switch`: Binance shortening a perp's funding interval is a public alarm that one side is crowded past what funding can
++price. Fade the crowded side. (docs/HL_EDGE.md section 111, registered 2026-11-20 before any of its data was downloaded.)
++
++The owner, 2026-11-20: combine systems and look past single signals. Since 2025-05-02 Binance moves a USD-M perp from 8 h (or 4 h) settlement to
++hourly when a settlement hits the funding cap or floor (announcement linked in apex/venue_profiles.py). The switch is published in the funding
++record itself, so it is known at the settlement it happens. Earlier interval cuts were by announcement for the same reason.
++
++    python -m apex.cap_switch download     monthly fundingRate files from data.binance.vision for every symbol in data/universe (public, no key)
++    python -m apex.cap_switch run          development (events before 2025-07-01); writes reports/cap_switch.json
++    python -m apex.cap_switch run --open-holdout   the locked period, once
++
++RULE (fixed before any data):
++  event      symbol s, settlement t whose gap from the previous settlement is shorter than the gap before that one, both measured in whole hours
++             (8 -> 4, 8 -> 1, 4 -> 1). One event per symbol per 7 days. The crowded side = the sign of the last funding rate at or before t.
++  entry      the first daily close after t (data/universe, the daily bars every earlier cluster used): short the crowded side.
++  hold       3 days (the judged horizon); 1 and 7 days are reported, not judged.
++  net        -sign(rate) x return, plus the funding the position would have collected (sum of daily funding over the hold, signed), less 13 bp
++             round trip.
++  control    the same symbol on days with the same funding sign and no event within 7 days, same hold and costs: the mean over every such day.
++  verdict    development: mean net > 0, t >= 2 over events, and above the control's mean. Holdout opened once, judged the same way.
++Trial count +1.
++"""
++from __future__ import annotations
++
++import argparse
++import io
++import json
++import math
++import zipfile
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++from typing import Dict, List, Optional
++
++import numpy as np
++import pandas as pd
++
++UNIVERSE = Path("data/universe")
++OUT = Path("data/funding_raw")
++REPORT = Path("reports/cap_switch.json")
++URL = "https://data.binance.vision/data/futures/um/monthly/fundingRate/{s}/{s}-fundingRate-{m}.zip"
++FIRST_MONTH = "2023-01"
++SPLIT = pd.Timestamp("2025-07-01")
++HOLD, REPORTED = 3, (1, 3, 7)
++COST = 0.0013
++COOLDOWN = pd.Timedelta(days=7)
++
++
++def _months(first: str = FIRST_MONTH, last: Optional[str] = None) -> List[str]:
++    end = pd.Timestamp(last) if last else (pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.offsets.MonthBegin(1))
++    return [p.strftime("%Y-%m") for p in pd.period_range(first, end, freq="M")]
++
++
++def parse_csv(raw: bytes) -> pd.DataFrame:
++    """A fundingRate CSV (with or without a header) -> rows of settlement time and rate, sorted."""
++    df = pd.read_csv(io.BytesIO(raw), header=None)
++    if not str(df.iloc[0, 0]).strip().lstrip("-").isdigit():           # a header row
++        df = df.iloc[1:]
++    t = pd.to_datetime(pd.to_numeric(df.iloc[:, 0]), unit="ms")
++    rate = pd.to_numeric(df.iloc[:, -1])
++    return pd.DataFrame({"t": t, "rate": rate}).sort_values("t").reset_index(drop=True)
++
++
++def download(symbols: List[str], get=None, out: Path = OUT, workers: int = 8) -> dict:
++    """One parquet per symbol of every settlement since FIRST_MONTH. A month the archive does not have (before listing) is skipped."""
++    import requests
++    get = get or (lambda u: requests.get(u, timeout=60))
++    out.mkdir(parents=True, exist_ok=True)
++
++    def one(s: str) -> int:
++        parts = []
++        for m in _months():
++            r = get(URL.format(s=s, m=m))
++            if getattr(r, "status_code", 404) != 200:
++                continue
++            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
++                parts.append(parse_csv(z.read(z.namelist()[0])))
++        if parts:
++            pd.concat(parts).drop_duplicates("t").sort_values("t").to_parquet(out / f"{s}.parquet", index=False)
++        return sum(len(p) for p in parts)
++
++    with ThreadPoolExecutor(workers) as ex:
++        rows = dict(zip(symbols, ex.map(one, symbols)))
++    return {"symbols": len(symbols), "with_data": sum(1 for v in rows.values() if v), "rows": sum(rows.values())}
++
++
++def events(f: pd.DataFrame) -> pd.DataFrame:
++    """Settlements where the interval shortened, one per COOLDOWN, with the crowded side's sign."""
++    f = f.sort_values("t").reset_index(drop=True)
++    gap = f["t"].diff().dt.total_seconds().div(3600).round()
++    prev = gap.shift(1)
++    hit = (gap < prev) & gap.notna() & prev.notna() & (gap >= 1)
++    out, last = [], None
++    for i in np.flatnonzero(hit.to_numpy()):
++        t = f["t"].iat[i]
++        if last is not None and t - last < COOLDOWN:
++            continue
++        side = float(np.sign(f["rate"].iat[i - 1] if i > 0 else f["rate"].iat[i]))
++        if side == 0:
++            continue
++        out.append({"t": t, "side": side, "from_h": prev.iat[i], "to_h": gap.iat[i]})
++        last = t
++    return pd.DataFrame(out, columns=["t", "side", "from_h", "to_h"])
++
++
++def trade(daily: pd.DataFrame, entry_day: pd.Timestamp, side: float, hold: int) -> Optional[float]:
++    """Net return of shorting the crowded side from the close of entry_day for `hold` days, funding collected, cost paid."""
++    idx = daily.index
++    if entry_day not in idx:
++        return None
++    i = idx.get_loc(entry_day)
++    if i + hold >= len(idx):
++        return None
++    c0, c1 = daily["close"].iat[i], daily["close"].iat[i + hold]
++    if not (c0 > 0 and c1 > 0):
++        return None
++    fund = daily["funding"].iloc[i + 1:i + hold + 1].fillna(0.0).sum()
++    return float(-side * (c1 / c0 - 1) + side * fund - COST)
++
++
++def measure(raw: Dict[str, pd.DataFrame], bars: Dict[str, pd.DataFrame], holdout: bool = False) -> dict:
++    rows, ctrl = [], []
++    for s, f in raw.items():
++        d = bars.get(s)
++        if d is None or f.empty:
++            continue
++        ev = events(f)
++        ev = ev[(ev["t"] >= SPLIT) if holdout else (ev["t"] < SPLIT)]
++        ev_days = set()
++        for _, e in ev.iterrows():
++            day = d.index[d.index > e["t"]]
++            if not len(day):
++                continue
++            ev_days.add(day[0])
++            rows.append({"s": s, "t": str(e["t"]), "side": e["side"], "from_h": e["from_h"], "to_h": e["to_h"],
++                         **{f"net_{h}d": trade(d, day[0], e["side"], h) for h in REPORTED}})
++        period = d[(d.index >= SPLIT) if holdout else (d.index < SPLIT)]
++        near = set()
++        for x in ev_days:
++            near.update(pd.date_range(x - COOLDOWN, x + COOLDOWN, freq="D"))
++        for day, r in period.iterrows():
++            if day in near or not r["funding"] or math.isnan(r["funding"]):
++                continue
++            v = trade(d, day, float(np.sign(r["funding"])), HOLD)
++            if v is not None:
++                ctrl.append(v)
++    ev = pd.DataFrame(rows)
++    judged = ev[f"net_{HOLD}d"].dropna() if len(ev) else pd.Series(dtype=float)
++    n = len(judged)
++    t = float(judged.mean() / judged.std(ddof=1) * math.sqrt(n)) if n > 2 and judged.std(ddof=1) > 0 else 0.0
++    c = float(np.mean(ctrl)) if ctrl else float("nan")
++    out = {"period": "holdout" if holdout else "development", "events": n,
++           **{f"mean_{h}d": (float(ev[f"net_{h}d"].dropna().mean()) if len(ev) else None) for h in REPORTED},
++           "t_3d": round(t, 2), "control_mean_3d": c, "control_days": len(ctrl),
++           "by_switch": (ev.groupby(["from_h", "to_h"])[f"net_{HOLD}d"].agg(["count", "mean"]).reset_index().to_dict("records") if len(ev) else [])}
++    out["verdict"] = "PASS" if (n > 2 and out[f"mean_{HOLD}d"] > 0 and t >= 2 and out[f"mean_{HOLD}d"] > c) else "FAIL"
++    return out
++
++
++def _load_bars(s: str) -> Optional[pd.DataFrame]:
++    p = UNIVERSE / f"{s}.parquet"
++    if not p.exists():
++        return None
++    d = pd.read_parquet(p)
++    d.index = pd.to_datetime(d.index)
++    return d.sort_index()
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("cmd", choices=["download", "run"])
++    ap.add_argument("--open-holdout", action="store_true")
++    a = ap.parse_args(argv)
++    symbols = sorted(p.stem for p in UNIVERSE.glob("*.parquet"))
++    if a.cmd == "download":
++        print(json.dumps(download(symbols)))
++        return 0
++    raw = {p.stem: pd.read_parquet(p) for p in OUT.glob("*.parquet")}
++    bars = {s: b for s in raw if (b := _load_bars(s)) is not None}
++    res = measure(raw, bars, holdout=a.open_holdout)
++    REPORT.parent.mkdir(parents=True, exist_ok=True)
++    path = REPORT.with_name(f"cap_switch_{res['period']}.json")
++    path.write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
++    print(json.dumps(res, default=str)[:2000])
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/apex/clone_guard.py b/apex/clone_guard.py
+new file mode 100644
+index 0000000..d7ffff7
+--- /dev/null
++++ b/apex/clone_guard.py
+@@ -0,0 +1,96 @@
++"""Clone guard: books that move together count once (APEX 2.0 phase 2, audit finding 6).
++
++Over 9-19 Nov 2026 stack_max held trend, bayes_band, chassis_refined_gold and chassis_robot_breakout, whose daily returns correlated
++0.98-1.00: one bet held four times. This finds such groups from the books' own recent daily returns and scales each group so its combined
++weight is no larger than its largest member's. It only ever lowers a weight, never raises one, so it is a safety limit and not an allocator
++that chases returns (cluster 240 found those did not beat fixed weights on held-out data).
++
++    python -m apex.clone_guard state/fund/hl_shadow        groups among every *_daily.parquet there, at the default threshold
++
++Groups: books joined when their correlation over the last WINDOW days (at least MIN_OVERLAP shared days) is THRESHOLD or more, and every pair in a
++group must clear it (complete link), so a chain of near-pairs never merges into one group. Apply it to sleeves, not to books that
++already contain several sleeves: a composite correlates with each of its parts and would join them all. Books with too little shared history are left alone and named.
++"""
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++from typing import Dict, List, Mapping, Tuple
++
++import numpy as np
++import pandas as pd
++
++THRESHOLD = 0.90
++WINDOW = 60
++MIN_OVERLAP = 10
++
++
++def groups(returns: Mapping[str, pd.Series], threshold: float = THRESHOLD, window: int = WINDOW,
++           min_overlap: int = MIN_OVERLAP) -> Tuple[List[List[str]], List[str]]:
++    """Groups of two or more books that move together, and the books with too little history to judge."""
++    names = sorted(returns)
++    frame = pd.DataFrame({n: pd.Series(returns[n], dtype=float) for n in names}).sort_index()
++    frame = frame.iloc[-window:] if window else frame
++    short = [n for n in names if frame[n].count() < min_overlap or frame[n].std() == 0]
++    live = [n for n in names if n not in short]
++    corr = frame[live].corr(min_periods=min_overlap)
++    clusters: List[List[str]] = [[n] for n in live]
++
++    def link(a: List[str], b: List[str]) -> float:            # complete link: the weakest pair decides, so a chain of near-pairs never merges
++        vals = [corr.at[x, y] for x in a for y in b]
++        return float(min(vals)) if vals and all(pd.notna(v) for v in vals) else -1.0
++    while True:
++        best, pair = threshold, None
++        for i in range(len(clusters)):
++            for j in range(i + 1, len(clusters)):
++                v = link(clusters[i], clusters[j])
++                if v >= best:
++                    best, pair = v, (i, j)
++        if pair is None:
++            break
++        i, j = pair
++        clusters[i] = clusters[i] + clusters[j]
++        del clusters[j]
++    found = {c[0]: c for c in clusters}
++    return sorted((sorted(g) for g in found.values() if len(g) > 1), key=lambda g: (-len(g), g)), short
++
++
++def guard(weights: Mapping[str, float], returns: Mapping[str, pd.Series], **kw) -> Tuple[Dict[str, float], List[dict]]:
++    """Weights with every group of clones scaled so its gross weight equals its largest member's. Signs are kept."""
++    out = {k: float(v) for k, v in weights.items()}
++    notes: List[dict] = []
++    held = {k: returns[k] for k in weights if k in returns}
++    for g in groups(held, **kw)[0]:
++        gross = sum(abs(out[n]) for n in g)
++        cap = max(abs(out[n]) for n in g)
++        if gross <= cap or gross == 0:
++            continue
++        k = cap / gross
++        for n in g:
++            out[n] *= k
++        notes.append({"group": g, "gross_before": round(gross, 6), "gross_after": round(cap, 6), "scale": round(k, 4)})
++    return out, notes
++
++
++def _load(folder: Path) -> Dict[str, pd.Series]:
++    out = {}
++    for p in sorted(folder.glob("*_daily.parquet")):
++        d = pd.read_parquet(p)
++        r = d["net"] if "net" in d else (d["gross"] + d["fund"] - d["cost"]) if {"gross", "fund", "cost"} <= set(d) else None
++        if r is not None:
++            r.index = pd.to_datetime(r.index)
++            out[p.name.replace("_daily.parquet", "")] = r.astype(float)
++    return out
++
++
++def main(argv=None) -> int:
++    argv = sys.argv[1:] if argv is None else argv
++    folder = Path(argv[0] if argv else "state/fund/hl_shadow")
++    g, short = groups(_load(folder))
++    print(json.dumps({"threshold": THRESHOLD, "window_days": WINDOW, "groups": g, "too_little_history": short}, indent=1))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/apex/hl_status.py b/apex/hl_status.py
+index f9b9239..91a3fd7 100644
+--- a/apex/hl_status.py
++++ b/apex/hl_status.py
+@@ -5,6 +5,7 @@ Says what is healthy and what is not, from what is on disk. Reads only. The exit
+ from __future__ import annotations
+ 
+ import json
++from . import runner_names as _runner_names  # one runner list (apex/runner_names.py)
+ import math
+ import os
+ import re
+@@ -830,7 +831,7 @@ def check(now: Optional[pd.Timestamp] = None, shadow: Path = SHADOW, exec_dir: P
+         bad.append(f"xs_ml_net's paper score failed, so its forward record has a gap: {s['ml_error']}")
+     if s.get("pm_error"):
+         bad.append(f"pm_core's paper score failed, so its forward record has a gap: {s['pm_error']}")
+-    for mode in ("paper", "stack", "stack_c", "stack_n", "stack_max", "stack_max_1k", "stack_lab", "stack_all", "stack_best", "stack_dyn", "stack_combo", "testnet"):
++    for mode in ("paper",) + _runner_names.STACK_RUNNERS + ("testnet",):
+         d = Path(exec_dir) / mode
+         run = _json(d / "last_run.json")
+         if not run:
+diff --git a/apex/idea_mill.py b/apex/idea_mill.py
+index a5c95c5..25ced24 100644
+--- a/apex/idea_mill.py
++++ b/apex/idea_mill.py
+@@ -50,6 +50,7 @@ LENSES = {
+     "product_income": "Income from how a product pays and not from predicting price, hedged to flat: token airdrops to holders, launch pools, staking and lending yield against perp funding, liquid staking discounts, stablecoin yield spreads, rebates and maker programmes that are open to anyone. State eligibility, the lockup, and what happens if the hedge is lost.",
+     "other_fields": "Forget finance papers on crypto. Borrow from fields that model crowds, queues and contagion: epidemiology, ecology, queueing theory, seismology's aftershock laws, power grids, traffic flow, auction theory. Name the law, what maps to what, and a rule that follows from it. Do not use funding, token supply, listings or exchange notices.",
+     "market_structure_shape": "The shape of returns and not their level: how coins co-move and when that breaks, dispersion, lead and lag networks between coins, how shocks spread through a cluster, the order coins recover in, tail dependence, and how a coin's own distribution changes. Do not use funding, token supply, listings or exchange notices.",
++    "propagation": "One principle, every form of it: when an informed or forced actor moves in one place, the move travels through whatever is linked to that place, and the links are slower than the move. Links: correlated coins, shared holders and vaults, shared collateral, a shared oracle or index, a shared venue or chain, a shared narrative or sector, a shared funding source, the same asset on another venue or in another asset class. Shocks: a skilled wallet or vault leaving, a liquidation cluster, a depeg, a delisting, a funding spike, an oracle gap, an outage, an unlock, a large ETF or stablecoin flow. For each idea name the shock, the link, the delay you expect and why it exists, and say whether it is a risk cut for what we hold or a trade in the lagging neighbour.",
+     "strange_data": "Free data nobody here has used as a signal: dollars per trade across coins over weeks, contract metadata, order size limits, GitHub activity, Wikipedia edits as opposed to views, stablecoin supply by chain, and exchange maintenance notices.",
+ }
+ 
+@@ -257,6 +258,17 @@ def tandem(client, start: dict, n_breed: int = 15, notes: str = "", top: int = 1
+             "queue": ranked, "rejected": rejected}
+ 
+ 
++KEY_FILE = ROOT / "state" / "app" / "abliteration.key"     # gitignored (state/); the owner's key for runs the app starts, 2026-11-20
++
++
++def _key() -> str:
++    """ABLITERATION_API_KEY, or the key file the owner gave for runs started from the Control Center, whose process has no such variable."""
++    k = os.environ.get("ABLITERATION_API_KEY", "").strip()
++    if not k and KEY_FILE.exists():
++        k = KEY_FILE.read_text(encoding="utf-8").strip()
++    return k
++
++
+ def main(argv=None) -> int:
+     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+     ap.add_argument("--per-lens", type=int, default=5)
+@@ -267,7 +279,7 @@ def main(argv=None) -> int:
+     ap.add_argument("--breed", type=int, default=15, help="new ideas to breed with --from")
+     a = ap.parse_args(argv)
+     if a.start:
+-        key = os.environ.get("ABLITERATION_API_KEY", "").strip()
++        key = _key()
+         if not key:
+             print("ABLITERATION_API_KEY is not set", file=sys.stderr)
+             return 2
+@@ -282,7 +294,7 @@ def main(argv=None) -> int:
+     if a.print_brief:
+         print(SYSTEM, "\n\n", build_brief(lenses[0], a.per_lens, tried_names(EDGE_LOG.read_text(encoding="utf-8"))))
+         return 0
+-    key = os.environ.get("ABLITERATION_API_KEY", "").strip()
++    key = _key()
+     if not key:
+         print("ABLITERATION_API_KEY is not set", file=sys.stderr)
+         return 2
+diff --git a/apex/live/mainnet.py b/apex/live/mainnet.py
+index 0477fa2..ef3c715 100644
+--- a/apex/live/mainnet.py
++++ b/apex/live/mainnet.py
+@@ -681,10 +681,33 @@ def mainnet_carry(now: pd.Timestamp, state: Path = BOOK, equity: Optional[float]
+     return m * t, f"mainnet carry at {m:.2f}x (owner-approved)" + (f", throttled to {m * t:.2f}x" if t < 1 else "")
+ 
+ 
++MAINNET_CORE_CARRY_MULT = 3.0     # the owner's pick for the $5k pilot (HL_EDGE 109); the paper and testnet stack_core run at stack_exec.CORE_CARRY_MULT
++
++
++def no_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
++    """The stack runner's added sleeves: none."""
++    return {}, []
++
++
+ def run_kwargs(cfg: dict, preview: bool = False) -> dict:
+-    """preview: the testnet allocation in place of the owner-approved shares, for a dry run that shows what approving everything would send."""
++    """preview: the testnet allocation in place of the owner-approved shares, for a dry run that shows what approving everything would send.
++    runner "stack" (HL_EDGE 108, owner 2026-11-20): the core alone, as the stack runner and the testnet copy hold it: hl_core's carry targets
++    and the weekend fade, no added sleeve, whatever sleeves were approved. The carry keeps the owner-approved multiplier and the throttle."""
+     from . import dynamic
+     from . import stack_exec as se
++    from . import hl_core_exec as hx
++    if cfg.get("runner") == "stack_core":
++        from ..desk.risk import RiskLimits
++        limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
++        carry = lambda now, state=BOOK, equity=None, book=None: se._core_carry(now, state=state, equity=equity, book=book, mult=MAINNET_CORE_CARRY_MULT)
++        return dict(targets_path=hx.TARGETS, extras=se._core_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
++                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
++    if cfg.get("runner") == "stack":
++        from ..desk.risk import RiskLimits
++        limits = RiskLimits(max_gross=MAX_GROSS, max_coin=MAX_COIN, max_turnover=MAX_TURNOVER, max_data_age_h=se.LIMITS_MAX.max_data_age_h)
++        carry = (lambda now: (1.0, "preview: the stack runner's carry at 1x")) if preview else mainnet_carry
++        return dict(targets_path=hx.TARGETS, extras=no_extras, carry_scale=carry, limits=limits, margin_target=se.MARGIN_TARGET,
++                    net_cap=(se.NET_CRYPTO_CAP, se.NET_XYZ_CAP), cut_order=se.MAX_CUT_ORDER, hedge=bool(cfg.get("hedge")), max_dd=cfg["max_dd"], max_day=cfg["max_day"])
+     extras = (lambda now: dynamic.combo_extras(now)) if preview else mainnet_extras
+     carry = (lambda now: (dynamic.combo_shares(dynamic.allocate(now))[1], "preview: the testnet book's carry lever")) if preview else mainnet_carry
+     from ..desk.risk import RiskLimits
+diff --git a/apex/live/stack_exec.py b/apex/live/stack_exec.py
+index d25cd58..5476ba2 100644
+--- a/apex/live/stack_exec.py
++++ b/apex/live/stack_exec.py
+@@ -1413,8 +1413,37 @@ def _max_carry(now, state: Path = STATE_MAX, equity=None, book=None):
+     return dynamic.combo_carry(now, state=state, equity=equity, book=book)
+ 
+ 
++# stack_core (HL_EDGE section 109, owner 2026-11-20: "carry 3x + bayes_band"): hl_core's carry targets with the carry leg at 3x (cluster 54's
++# core_turbo_30 level, throttled by its rule, x max(0, 1 - drawdown / 25 %)), the HYPE hedge, the weekend fade, and one trend sleeve,
++# bayes_band at 0.25. The other trend books moved 0.98-1.00 with it over 9-19 Nov, so they are not added; macro, ML and unlocks are out.
++# Amended 2026-11-20 06:00 (owner: "yes 5x on test net max it out"): the carry at 5x on paper and the testnet copy, and no HYPE hedge, so the
++# margin fit (which sizes the book against the HYPE the hedge holds) no longer cuts the lever: the book rests on the account's cash, as the
++# mainnet pilot's does. The mainnet pilot keeps 3x (mainnet.MAINNET_CORE_CARRY_MULT) and its own 2x gross cap.
++STATE_CORE = Path("state/hl_core_exec/stack_core")
++CORE_CARRY_MULT = 5.0
++CORE_BAND_WEIGHT = 0.25
++
++
++def _core_extras(now: pd.Timestamp) -> Tuple[Dict[str, float], List[str]]:
++    """stack_core's one added sleeve: bayes_band at CORE_BAND_WEIGHT."""
++    from ..fund.estate_shadow import bayes_band_extras
++    return bayes_band_extras(now, weight=CORE_BAND_WEIGHT)
++
++
++def _core_carry(now, state: Path = STATE_CORE, equity=None, book=None, mult: Optional[float] = None):
++    """stack_core's carry lever: CORE_CARRY_MULT (or mult), throttled by the book's own drawdown (cluster 54's rule, dynamic.throttle)."""
++    from . import dynamic
++    k = CORE_CARRY_MULT if mult is None else float(mult)
++    t = dynamic.throttle(state, equity if dynamic._same_book(Path(state), book) else None)
++    m = k * t
++    return m, f"carry at {k:.1f}x" + (f", throttled to {m:.2f}x by the drawdown" if t < 1 else "")
++
++
+ def runner_args(name: str) -> dict:
+     """run's arguments for each runner, by the name of its state folder."""
++    if name == "stack_core":
++        return dict(state=STATE_CORE, targets_path=hx.TARGETS, extras=_core_extras, limits=LIMITS_MAX, margin_target=MARGIN_TARGET,
++                    net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP), cut_order=MAX_CUT_ORDER, carry_scale=_core_carry, hedge=False)
+     if name == "stack_lab":
+         return dict(state=STATE_LAB, targets_path=TARGETS_C, extras=_lab_extras, limits=LIMITS_MAX, net_cap=(NET_CRYPTO_CAP, NET_XYZ_CAP))
+     if name == "stack_max":
+@@ -1453,10 +1482,10 @@ SUMMARY = ("status", "trigger", "failed", "equity", "hedge_gap", "reason")
+ 
+ 
+ def hourly(limits_only: bool = False, capped: bool = False, netted: bool = False, maxed: bool = False, lab: bool = False, env=None,
+-           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False, combo: bool = False) -> dict:
++           max1k: bool = False, everything: bool = False, best: bool = False, dyn: bool = False, combo: bool = False, core: bool = False) -> dict:
+     """The paper runner, then, only if APEX_STACK_TESTNET names this runner, its testnet copy. A testnet fault never touches the paper book."""
+     from . import stack_testnet
+-    name = "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
++    name = "stack_core" if core else "stack_combo" if combo else "stack_dyn" if dyn else "stack_best" if best else "stack_all" if everything else "stack_max_1k" if max1k else "stack_lab" if lab else "stack_max" if maxed else "stack_n" if netted else "stack_c" if capped else "stack"
+     kw = runner_args(name)
+     if (maxed or max1k or everything or best or dyn or combo) and not (Path(kw["state"]) / "last_run.json").exists() and not all(p.exists() for _, p in SLEEVES_MAX):
+         return {"status": "waiting", "reason": "first start waits for the trend and ML targets, so it does not open part of the book"}
+diff --git a/apex/live/stack_testnet.py b/apex/live/stack_testnet.py
+index e7a9a31..33c76f9 100644
+--- a/apex/live/stack_testnet.py
++++ b/apex/live/stack_testnet.py
+@@ -52,7 +52,7 @@ from . import hl_core_exec as hx
+ from . import testnet_check as tc
+ 
+ ENV = "APEX_STACK_TESTNET"
+-RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")    # stack_max_1k: stack_max concentrated for a $1,000 account
++from ..runner_names import STACK_RUNNERS as RUNNERS  # noqa: E402  (one list, apex/runner_names.py)    # stack_max_1k: stack_max concentrated for a $1,000 account
+ SUB = "testnet"
+ FILLS = "testnet_fills.jsonl"
+ SHADOW_FILLS = "shadow_fills.jsonl"
+@@ -2167,6 +2167,8 @@ def main(argv=None) -> int:
+             drop_exchange()                                        # whatever broke the pass, the next one starts from a new exchange object
+             if not loop:
+                 return 1
++            # 2026-11-20 03:30: fund_tick held the shared lock 40 min while the PC had no internet; this pass gave up and waited a whole hour.
++            r = {"status": "locked", "reason": f"{type(e).__name__}: {str(e)[:200]}"} if type(e).__name__ == "Locked" else {}
+         if not loop:
+             return 0 if r.get("status") not in ("off", "refused", "fallback_paper") else 1
+         from ..alert_config import beat
+@@ -2174,14 +2176,15 @@ def main(argv=None) -> int:
+         now = pd.Timestamp.now(tz="UTC")
+         at = now.floor("h") + pd.Timedelta(minutes=LOOP_MINUTE)
+         nxt = at if at > now else at + pd.Timedelta(hours=1)
+-        retries = retries + 1 if network_fallback(r) else 0
++        retries = retries + 1 if (network_fallback(r) or r.get("status") == "locked") else 0
+         if retries:
+             http_keepalive.reset()                                 # a socket or session left broken by the drop is not used again
+-        if retries > NET_RETRIES:                                  # an hour and more of it: this process may be what is broken (2026-11-19:
++        if retries > NET_RETRIES and r.get("status") != "locked":   # an hour and more of it: this process may be what is broken (2026-11-19:
+             print(pd.Timestamp.now(tz="UTC").isoformat(), "venue unreachable for an hour: exiting so the keepalive starts a fresh process", flush=True)
+             return 3                                               # 12 h of ConnectionError here while the app read the venue; a restart traded at once)
+         if 0 < retries <= NET_RETRIES and (nxt - now).total_seconds() > NET_RETRY_S + 60:
+-            print(pd.Timestamp.now(tz="UTC").isoformat(), f"venue unreachable: trying again in {NET_RETRY_S // 60} min ({retries}/{NET_RETRIES})", flush=True)
++            why = "the runner lock is held" if r.get("status") == "locked" else "venue unreachable"
++            print(pd.Timestamp.now(tz="UTC").isoformat(), f"{why}: trying again in {NET_RETRY_S // 60} min ({retries}/{NET_RETRIES})", flush=True)
+             time.sleep(NET_RETRY_S)
+             continue
+         time.sleep(max((nxt - now).total_seconds(), 1.0))
+diff --git a/apex/live/testnet_gap.py b/apex/live/testnet_gap.py
+index b2091bd..452e83f 100644
+--- a/apex/live/testnet_gap.py
++++ b/apex/live/testnet_gap.py
+@@ -624,7 +624,7 @@ def execution_line(g: dict) -> str:
+             f"{e['minimum_skips']} skipped below minimum; {e['no_book_rejections']} no-book rejections")
+ 
+ 
+-STACK_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")    # as stack_testnet.RUNNERS
++from ..runner_names import STACK_RUNNERS  # noqa: E402  (one list, apex/runner_names.py)    # as stack_testnet.RUNNERS
+ 
+ 
+ def live_runner(exec_dir: Path = EXEC, default: str = "stack_max") -> str:
+diff --git a/apex/registry.py b/apex/registry.py
+index 9463ff3..e78d2ba 100644
+--- a/apex/registry.py
++++ b/apex/registry.py
+@@ -128,6 +128,7 @@ REGISTRY: List[Part] = [
+     Part("superatr_breadth", "strategy", "apex/tv_gold.py, apex/fund/estate_shadow.py", SHADOW, "The same rule on 10 perps (cluster 219: development 0.92, holdout 1.06). 21 fresh coins 0.38 (220). Forward from 2026-11-09, verdict at 26 weeks."),
+     Part("lab_five", "strategy", "apex/strat_lab.py, apex/fund/estate_shadow.py", SHADOW, "Cluster 225: bayesian_trend, scalp_slayer, super_volume, scalper_dd, robot_momentum rebuilt (4h, ATR exits, trend or calm filter). Passed on unseen 2020-23, then all five failed 2026 (cluster 227; blend -4.3 %). Forward records run to their verdict; no capital."),
+     Part("bayes_band", "strategy", "apex/bayes_v2.py, apex/fund/estate_shadow.py", SHADOW, "Cluster 231: the owner's Bayesian Trend rebuilt as a vol-targeted 4h trend book (lengths 30/60/120 blended). Net of costs and funding: 2020-23 1.07 (control 0.91, every year up), 2026 1.02, 2024-25 0.47; 20 fresh perps 2020-23 1.20 (control 0.30, cluster 232). Every period positive; DSR at 231 trials 0.01, so not proven by backtest. Crypto only: fails gold, stocks, indices and commodities (233). 30 more unseen Binance perps 2020-26 (238b): 0.63, control p95 0.15, 29 of 30 coins up, 2025 a losing year. Forward from 2026-11-09, verdict at 26 weeks."),
++    Part("stack_core", "book", "apex/live/stack_exec.py, apex/fund/estate_shadow.py", SHADOW, "hl_core's carry at 3x (cluster 54's rule), the HYPE hedge, the weekend fade and bayes_band at 0.25, as paper orders from 2026-11-20 (HL_EDGE 109, owner's pick); the testnet copy and the mainnet pilot follow it."),
+     Part("stack_lab", "book", "apex/live/stack_exec.py, apex/fund/estate_shadow.py", SHADOW, "full_stack_c plus the bayes_band trend book at 0.12 (cluster 234), as paper orders from 2026-11-08. The lab's five were dropped from its orders on 2026-11-08 after failing 2026 (227) and the regime gate (229); their forward records continue."),
+     Part("chassis_two", "strategy", "apex/chassis_lab.py, apex/fund/estate_shadow.py", SHADOW, "Cluster 235: robot_breakout and refined_gold on the trend chassis passed 2020-23 and 2026, each only just above its control. Forward records from 2026-11-09, in no stack."),
+     Part("bot_rules", "strategy", "apex/bot_rules.py", RETIRED, "Cluster 237: the crypto bot's breakout and context engines and ai-trading-robot's vote rules, both chassis. None passes 2020-23 and 2026."),
+diff --git a/apex/research_jobs.py b/apex/research_jobs.py
+index afd0bb1..8e93801 100644
+--- a/apex/research_jobs.py
++++ b/apex/research_jobs.py
+@@ -36,9 +36,14 @@ RESEARCH = {
+     "exit_suite": (["-m", "apex.leg_exits", "suite"], None),                        # HL_EDGE 106, cluster 279
+     "exit_learn": (["-m", "apex.exit_learn"], None),                                # HL_EDGE 107, cluster 280
+     "vwap_ema": (["-m", "apex.vwap_ema"], ["--open-holdout"]),                         # HL_EDGE 106, cluster 278
++    "idea_mill_propagation": (["-m", "apex.idea_mill", "--lens", "propagation", "--per-lens", "12", "--notes", "state/ideas/notes_20261120.md"], None),
++    "cap_switch_download": (["-m", "apex.cap_switch", "download"], None),          # data for HL_EDGE 111
++    "cap_switch": (["-m", "apex.cap_switch", "run"], ["--open-holdout"]),           # HL_EDGE 111, cluster 282
++    "idea_mill_breed": (["-m", "apex.idea_mill", "--from", "state/ideas/20261120T064239Z.json", "--breed", "20", "--notes", "state/ideas/notes_20261120b.md"], None),
++    "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
+ }
+ TIMEOUT_S = 3 * 3600
+-LONG = {"xyz_mm": 12 * 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
++LONG = {"xyz_mm": 12 * 3600, "idea_mill": 4 * 3600, "idea_mill_breed": 4 * 3600, "cap_switch_download": 8 * 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
+ 
+ 
+ def command(entry: str) -> Optional[List[str]]:
+diff --git a/apex/runner_names.py b/apex/runner_names.py
+new file mode 100644
+index 0000000..f3e416c
+--- /dev/null
++++ b/apex/runner_names.py
+@@ -0,0 +1,9 @@
++"""The one list of stack runners (APEX 2.0 phase 1, audit finding 2).
++
++It was copied in eight places, the keepalive script included, and on 2026-11-20 a runner added to seven of them did not start on the
++testnet, because the eighth (scripts/keepalive.ps1, which cannot import Python) did not have it. Python code imports these names;
++tests/test_runner_names.py fails if the keepalive script's list differs, so the PowerShell copy cannot drift silently again.
++"""
++STACK_RUNNERS = ("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn",
++                 "stack_combo", "stack_core")
++PAPER_RUNNERS = ("paper",) + STACK_RUNNERS          # the Control Center's order: hl_core's own paper book first
+diff --git a/apex/trials.py b/apex/trials.py
+index 8182aa4..d6d7519 100644
+--- a/apex/trials.py
++++ b/apex/trials.py
+@@ -5,4 +5,4 @@ there (section 93: "trial count 255 to 256"). hl_edge.FIRM_TRIALS, statarb.TRIAL
+ deflated Sharpe computed now is deflated by every trial run so far. Before this they were set by hand and had drifted (252, 247, 252, 33).
+ tests/test_evidence_laneD.py holds this equal to the registry's latest count.
+ """
+-REGISTRY_TRIALS = 277
++REGISTRY_TRIALS = 279
+diff --git a/apex/venue_profiles.py b/apex/venue_profiles.py
+new file mode 100644
+index 0000000..e377388
+--- /dev/null
++++ b/apex/venue_profiles.py
+@@ -0,0 +1,162 @@
++"""One profile per venue: how carry is charged, when, what trading costs, and what APEX can do there today (APEX 2.0 phase 1).
++
++Why (audit 2026-11-20, findings 9 and 10): APEX's Venue interface knew only Hyperliquid, and research treated funding as hourly everywhere.
++Binance settles at 00:00, 08:00 and 16:00 UTC by default, some symbols every 4 h, and every 1 h after a rate hits its cap; IC Markets
++charges an overnight swap per lot, three nights on one weekday. A cross-venue book costed on one clock is wrong, so every venue's own
++clock lives here, and every study and adapter reads it from here.
++
++Facts are marked: `verified` names the published page a field was checked against; anything else is the venue's public base tier as known
++on 2026-11-20 and must be confirmed in the account before money moves (`unverified()` lists them). Nothing here sends an order.
++
++    python -m apex.venue_profiles          the table, and what is unverified
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from datetime import datetime, timedelta, timezone
++from typing import Dict, List, Mapping, Optional, Tuple
++
++FUNDING, SWAP, NONE = "funding", "swap", "none"
++ORDER_LIVE, ORDER_TESTNET, ORDER_PAPER, ORDER_NONE = "live", "testnet", "paper", "none"
++
++
++@dataclass(frozen=True)
++class VenueProfile:
++    name: str
++    label: str
++    kinds: Tuple[str, ...]                 # perp, spot, future, option, cfd, dex
++    carry: str                             # FUNDING, SWAP or NONE
++    interval_h: Optional[int]              # default carry interval in hours (FUNDING); None for SWAP and NONE
++    anchor_h: int = 0                      # UTC hour the funding clock is anchored to (settlements at anchor + k * interval)
++    taker_bp: float = 0.0                  # base tier, per side
++    maker_bp: float = 0.0
++    hours: str = "24/7"                    # "24/7" or "market"
++    order_path: str = ORDER_NONE           # what APEX can do there today
++    triple_swap_weekday: Optional[int] = None    # SWAP: the weekday (Mon=0) charged three nights
++    swap_hour_utc: Optional[int] = None    # SWAP: the UTC hour of the daily rollover (broker server midnight)
++    commission_per_lot_side: Optional[float] = None   # CFD: account-currency commission per standard lot per side
++    lot_units: Optional[float] = None      # CFD: base-currency units in one standard lot
++    verified: Mapping[str, str] = field(default_factory=dict)    # field -> URL it was checked against
++    notes: str = ""
++
++
++BINANCE_FAQ = "https://www.binance.com/en/support/faq/introduction-to-binance-futures-funding-rates-360033525031"
++BINANCE_2025 = "https://www.binance.com/en/support/announcement/3243c81a35bd4f0c86a37315c3dc96cc"
++ICM_COSTS = "https://www.icmarkets.eu/en/trading-pricing/trading-costs"
++ICM_FX = "https://www.icmarkets.com/global/en/start-forex-trading"
++
++PROFILES: Dict[str, VenueProfile] = {p.name: p for p in (
++    VenueProfile("hyperliquid", "Hyperliquid", ("perp", "spot"), FUNDING, 1, taker_bp=4.5, maker_bp=1.5, order_path=ORDER_LIVE,
++                 notes="Funding every hour. Builder (HIP-3) markets carry their own fees and growth modes. Mainnet pilot armed by the owner only."),
++    VenueProfile("binance", "Binance USD-M", ("perp", "spot", "future", "option"), FUNDING, 8, taker_bp=5.0, maker_bp=2.0, order_path=ORDER_NONE,
++                 verified={"interval_h": BINANCE_FAQ, "anchor_h": BINANCE_FAQ},
++                 notes="Settles 00:00, 08:00, 16:00 UTC by default; some symbols every 4 h; every 1 h after a settlement at the cap or floor "
++                       f"({BINANCE_2025}). Read the symbol's interval from GET /fapi/v1/fundingInfo before trusting the default."),
++    VenueProfile("okx", "OKX", ("perp", "spot", "future", "option"), FUNDING, 8, taker_bp=5.0, maker_bp=2.0, order_path=ORDER_NONE,
++                 notes="Default 8 h; confirm per instrument. Never read from this PC yet (DNS failures, 2026-11-19)."),
++    VenueProfile("bybit", "Bybit", ("perp", "spot", "option"), FUNDING, 8, taker_bp=5.5, maker_bp=2.0, order_path=ORDER_NONE,
++                 notes="Default 8 h; some symbols shorter. Confirm per instrument."),
++    VenueProfile("deribit", "Deribit", ("perp", "future", "option"), FUNDING, 8, taker_bp=5.0, maker_bp=0.0, order_path=ORDER_NONE,
++                 notes="Options fee is a share of the underlying, capped at a share of the option price: confirm the schedule before any test."),
++    VenueProfile("icmarkets", "IC Markets (MT5, Raw Spread)", ("cfd",), SWAP, None, hours="market", order_path=ORDER_NONE,
++                 triple_swap_weekday=2, swap_hour_utc=22, commission_per_lot_side=3.5, lot_units=100_000.0,
++                 verified={"commission_per_lot_side": ICM_FX, "carry": ICM_COSTS},
++                 notes="FX and metals pay commission plus the raw spread; swaps are per lot, long and short differ, read from the terminal. "
++                       "Triple-swap weekday and rollover hour are the usual FX convention; confirm per symbol in MT5 (indices and energies differ). "
++                       "MT5 access is read-only today."),
++    VenueProfile("solana_dex", "Solana DEXs (Jupiter routing)", ("dex",), NONE, None, order_path=ORDER_NONE,
++                 notes="Pool fees vary by pool; priority fees and slippage dominate small trades. Paper only until the meme book is registered."),
++)}
++
++
++def profile(name: str) -> VenueProfile:
++    try:
++        return PROFILES[name]
++    except KeyError:
++        raise KeyError(f"unknown venue {name!r}; known: {', '.join(sorted(PROFILES))}") from None
++
++
++def _utc(t: datetime) -> datetime:
++    return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
++
++
++def settlements(name: str, start: datetime, end: datetime, interval_h: Optional[int] = None) -> List[datetime]:
++    """Every UTC time in [start, end) at which the venue charges carry on a held position.
++    interval_h: the symbol's own funding interval when it differs from the venue default (Binance: 4 h or 1 h symbols).
++    SWAP venues: one rollover a calendar day at swap_hour_utc, Saturday and Sunday rollovers skipped (the triple-swap weekday carries them)."""
++    p = profile(name)
++    s, e = _utc(start), _utc(end)
++    out: List[datetime] = []
++    if p.carry == FUNDING:
++        k = int(interval_h or p.interval_h or 0)
++        if k <= 0 or 24 % k:
++            raise ValueError(f"{name}: a funding interval must divide 24 hours, got {k}")
++        t = s.replace(minute=0, second=0, microsecond=0)
++        while (t.hour - p.anchor_h) % k or t < s:
++            t += timedelta(hours=1)
++        while t < e:
++            out.append(t)
++            t += timedelta(hours=k)
++    elif p.carry == SWAP:
++        t = s.replace(hour=p.swap_hour_utc or 0, minute=0, second=0, microsecond=0)
++        if t < s:
++            t += timedelta(days=1)
++        while t < e:
++            if t.weekday() < 5:
++                out.append(t)
++            t += timedelta(days=1)
++    return out
++
++
++def swap_nights(name: str, at: datetime) -> int:
++    """Nights charged at one SWAP rollover: 3 on the triple-swap weekday, else 1, 0 at a weekend rollover."""
++    p = profile(name)
++    if p.carry != SWAP:
++        raise ValueError(f"{name} charges no swap")
++    d = _utc(at).weekday()
++    return 0 if d >= 5 else 3 if d == p.triple_swap_weekday else 1
++
++
++def annualised(rate: float, interval_h: float) -> float:
++    """A rate paid every interval_h hours, as a simple yearly rate (365 days)."""
++    return float(rate) * (24.0 / float(interval_h)) * 365.0
++
++
++def funding_gap(rate_a: float, interval_a_h: float, rate_b: float, interval_b_h: float) -> float:
++    """Yearly carry of short A / long B, with each venue's rate on its own clock: what the hedged pair earns before costs.
++    Positive: shorting A and buying B is paid. Comparing raw rates across venues with different intervals is the mistake this prevents."""
++    return annualised(rate_a, interval_a_h) - annualised(rate_b, interval_b_h)
++
++
++def round_trip_bp(name: str, maker: bool = False) -> float:
++    p = profile(name)
++    return 2.0 * (p.maker_bp if maker else p.taker_bp)
++
++
++def cfd_commission_bp(name: str, price_usd_per_base: float) -> float:
++    """CFD commission per side in basis points of notional: commission per lot / (lot units x price) x 10,000.
++    EURUSD at 1.10 on IC Markets Raw Spread: 3.50 / 110,000 x 10,000 = 0.32 bp a side, before the spread."""
++    p = profile(name)
++    if p.commission_per_lot_side is None or not p.lot_units:
++        raise ValueError(f"{name} has no per-lot commission")
++    return p.commission_per_lot_side / (p.lot_units * float(price_usd_per_base)) * 1e4
++
++
++def unverified(name: str) -> List[str]:
++    """Fields of a profile not checked against a published page: confirm them in the account before money moves."""
++    p = profile(name)
++    keys = ["interval_h", "anchor_h", "taker_bp", "maker_bp"] if p.carry == FUNDING else ["taker_bp", "maker_bp"]
++    if p.carry == SWAP:
++        keys = ["triple_swap_weekday", "swap_hour_utc", "commission_per_lot_side", "carry"]
++    return [k for k in keys if k not in p.verified]
++
++
++def main() -> int:
++    for p in PROFILES.values():
++        clock = f"every {p.interval_h} h" if p.carry == FUNDING else "daily swap" if p.carry == SWAP else "none"
++        print(f"{p.label:32s} {p.carry:8s} {clock:12s} taker {p.taker_bp:4.1f} bp  orders: {p.order_path:8s} unverified: {', '.join(unverified(p.name)) or '-'}")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/scripts/fund_tick.py b/scripts/fund_tick.py
+index 896badf..4f899ac 100644
+--- a/scripts/fund_tick.py
++++ b/scripts/fund_tick.py
+@@ -307,6 +307,11 @@ if __name__ == "__main__":
+             from apex.live import stack_exec
+             return stack_exec.hourly(limits_only=True, lab=True)
+         isolated("stack_lab_limits", stack_lab_limits)
++
++        def stack_core_limits():
++            from apex.live import stack_exec
++            return stack_exec.hourly(limits_only=True, core=True)
++        isolated("stack_core_limits", stack_core_limits)
+         isolated("mainnet_quiet", mainnet_quiet)                       # before the older fund cycle, which can raise and end the tick
+ 
+         fund_rec: dict = {}
+@@ -441,6 +446,11 @@ if __name__ == "__main__":
+             return stack_exec.hourly(lab=True)                         # full_stack_c plus the lab's five rules, as above
+         isolated("stack_lab", stack_lab)
+ 
++        def stack_core():
++            from apex.live import stack_exec
++            return stack_exec.hourly(core=True)                        # carry at 3x, the hedge, the fade and bayes_band at 0.25 (HL_EDGE 109)
++        isolated("stack_core", stack_core)
++
+         def ledger():
+             """As in hl_tick: after the hour's targets and weekend legs are set, the forward ledger fixes what the books hold before it earns.
+             Its own process with a time limit, since it calls outside time-stamp services and a hang must not stop later hours. The limit is
+diff --git a/scripts/hl_tick.py b/scripts/hl_tick.py
+index 32d9c74..5789e9b 100644
+--- a/scripts/hl_tick.py
++++ b/scripts/hl_tick.py
+@@ -139,6 +139,16 @@ def latency():
+     return limited("import json; from apex.app import latency_log; print(json.dumps(latency_log.record(), default=str))", 150)
+ 
+ 
++def stack_core_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, core=True)
++
++
++def stack_core():
++    from apex.live import stack_exec
++    return stack_exec.hourly(core=True)              # carry at 3x, the hedge, the fade and bayes_band at 0.25 (HL_EDGE 109)
++
++
+ def stack_lab():
+     from apex.live import stack_exec
+     return stack_exec.hourly(lab=True)               # paper (testnet copy only if APEX_STACK_TESTNET names it): full_stack_c plus the strategy lab's five rules
+@@ -269,7 +279,7 @@ def daily_summary():
+ 
+ # estate before the stack passes (as fund_tick since fix/laneF): their bayes_band, chassis and superatr sleeves read the bars it refreshes,
+ # and after them they traded an hour late. mainnet_readiness and notices after profit_lock, daily_summary last, as on the PC.
+-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "estate": estate, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "mainnet_readiness": mainnet_readiness, "notices": notices, "stack_lab": stack_lab, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health, "daily_summary": daily_summary}
++STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "stack_core_limits": stack_core_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "estate": estate, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "mainnet_readiness": mainnet_readiness, "notices": notices, "stack_lab": stack_lab, "stack_core": stack_core, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health, "daily_summary": daily_summary}
+ 
+ 
+ def _now_iso() -> str:
+diff --git a/scripts/keepalive.ps1 b/scripts/keepalive.ps1
+index 701ab18..b84d351 100644
+--- a/scripts/keepalive.ps1
++++ b/scripts/keepalive.ps1
+@@ -91,7 +91,7 @@ if ($lines.Count -eq 3) {
+     }
+     if ($values.Count -eq 3 -and $values.ContainsKey("HL_TESTNET_ADDRESS") -and
+         $values.ContainsKey("HL_TESTNET_KEY") -and $values["HL_TESTNET_ADDRESS"] -and $values["HL_TESTNET_KEY"] -and
+-        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo")) {
++        $values["APEX_STACK_TESTNET"] -in @("stack", "stack_c", "stack_n", "stack_max", "stack_lab", "stack_max_1k", "stack_all", "stack_best", "stack_dyn", "stack_combo", "stack_core")) {
+         $haveTestnet = $true
+     }
+ }
+diff --git a/tests/test_cap_switch.py b/tests/test_cap_switch.py
+new file mode 100644
+index 0000000..df97547
+--- /dev/null
++++ b/tests/test_cap_switch.py
+@@ -0,0 +1,63 @@
++import io
++import zipfile
++
++import numpy as np
++import pandas as pd
++
++from apex import cap_switch as cs
++
++
++def raw(times, rates):
++    return pd.DataFrame({"t": pd.to_datetime(times), "rate": rates})
++
++
++def test_an_interval_cut_is_an_event_with_the_crowded_side_and_one_per_week():
++    t = ["2025-01-01 00:00", "2025-01-01 08:00", "2025-01-01 16:00", "2025-01-01 17:00", "2025-01-01 18:00",
++         "2025-01-03 00:00", "2025-01-03 08:00", "2025-01-03 09:00"]
++    ev = cs.events(raw(t, [0.0001, 0.0002, 0.0075, 0.003, 0.002, -0.001, -0.002, -0.004]))
++    assert len(ev) == 1                                      # the second cut on 01-03 is inside the 7-day cooldown
++    e = ev.iloc[0]
++    assert e["t"] == pd.Timestamp("2025-01-01 17:00") and e["side"] == 1.0 and (e["from_h"], e["to_h"]) == (8, 1)
++
++
++def test_the_trade_shorts_the_crowded_side_collects_its_funding_and_pays_cost():
++    idx = pd.date_range("2025-01-01", periods=6, freq="D")
++    d = pd.DataFrame({"close": [100, 100, 90, 90, 90, 90], "funding": [0.0, 0.001, 0.001, 0.001, 0.0, 0.0]}, index=idx)
++    v = cs.trade(d, idx[0], 1.0, 3)                          # longs crowded: short from 100 to 90, collect 0.3 %
++    assert abs(v - (0.10 + 0.003 - cs.COST)) < 1e-12
++    assert cs.trade(d, idx[4], 1.0, 3) is None               # past the data
++
++
++def test_measure_splits_development_and_holdout_and_compares_with_a_control():
++    idx = pd.date_range("2025-01-01", "2025-12-31", freq="D")
++    rng = np.random.default_rng(0)
++    close = 100 * np.cumprod(1 + rng.normal(0, 0.01, len(idx)))
++    bars = {"XUSDT": pd.DataFrame({"close": close, "funding": 0.0001}, index=idx)}
++    f = raw(["2025-03-01 00:00", "2025-03-01 08:00", "2025-03-01 09:00", "2025-09-01 00:00", "2025-09-01 08:00", "2025-09-01 09:00"],
++            [0.001, 0.003, 0.004, 0.001, 0.003, 0.004])
++    dev = cs.measure({"XUSDT": f}, bars)
++    hold = cs.measure({"XUSDT": f}, bars, holdout=True)
++    assert dev["events"] == 1 and hold["events"] == 1 and dev["control_days"] > 100
++    assert dev["verdict"] == "FAIL"                         # one event can never pass
++
++
++def test_both_csv_shapes_parse():
++    with_header = b"calc_time,funding_interval_hours,last_funding_rate\n1735689600000,8,0.0001\n1735718400000,8,0.0002\n"
++    without = b"1735689600000,8,0.0001\n1735718400000,8,0.0002\n"
++    for b in (with_header, without):
++        p = cs.parse_csv(b)
++        assert list(p["rate"]) == [0.0001, 0.0002] and p["t"].iat[0] == pd.Timestamp("2025-01-01")
++
++
++def test_download_skips_missing_months_and_writes_one_file(tmp_path, monkeypatch):
++    monkeypatch.setattr(cs, "_months", lambda *a, **k: ["2025-01", "2025-02"])
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w") as z:
++        z.writestr("X-fundingRate-2025-02.csv", "calc_time,funding_interval_hours,last_funding_rate\n1738368000000,8,0.0001\n")
++
++    class R:
++        def __init__(self, code, content=b""):
++            self.status_code, self.content = code, content
++    get = lambda u: R(200, buf.getvalue()) if "2025-02" in u else R(404)      # noqa: E731
++    out = cs.download(["XUSDT"], get=get, out=tmp_path, workers=1)
++    assert out == {"symbols": 1, "with_data": 1, "rows": 1} and (tmp_path / "XUSDT.parquet").exists()
+diff --git a/tests/test_clone_guard.py b/tests/test_clone_guard.py
+new file mode 100644
+index 0000000..9c1b4de
+--- /dev/null
++++ b/tests/test_clone_guard.py
+@@ -0,0 +1,37 @@
++import numpy as np
++import pandas as pd
++
++from apex import clone_guard as cg
++
++
++def series(seed, n=40, base=None, noise=0.0):
++    rng = np.random.default_rng(seed)
++    idx = pd.date_range("2026-10-01", periods=n, freq="D")
++    x = rng.normal(0, 0.01, n) if base is None else base.values + rng.normal(0, noise, n)
++    return pd.Series(x, index=idx)
++
++
++def test_four_copies_of_one_bet_are_one_group_and_an_unrelated_book_is_not():
++    trend = series(1)
++    r = {"trend": trend, "band": series(2, base=trend, noise=0.0005), "gold": series(3, base=trend, noise=0.0005),
++         "breakout": series(4, base=trend, noise=0.0005), "carry": series(5)}
++    g, short = cg.groups(r)
++    assert g == [["band", "breakout", "gold", "trend"]] and short == []
++
++
++def test_the_guard_only_lowers_a_group_to_its_largest_member_and_keeps_signs():
++    trend = series(1)
++    r = {"trend": trend, "band": series(2, base=trend, noise=0.0005), "carry": series(5)}
++    w, notes = cg.guard({"trend": 1.0, "band": -0.12, "carry": 2.0}, r)
++    assert w["carry"] == 2.0
++    assert abs(abs(w["trend"]) + abs(w["band"]) - 1.0) < 1e-12 and w["band"] < 0
++    assert notes and notes[0]["group"] == ["band", "trend"]
++    assert all(abs(w[k]) <= abs(v) for k, v in {"trend": 1.0, "band": -0.12, "carry": 2.0}.items())
++
++
++def test_a_book_with_too_little_history_is_named_and_left_alone():
++    r = {"a": series(1), "b": series(2, n=5)}
++    g, short = cg.groups(r)
++    assert g == [] and short == ["b"]
++    w, notes = cg.guard({"a": 1.0, "b": 1.0}, r)
++    assert w == {"a": 1.0, "b": 1.0} and notes == []
+diff --git a/tests/test_evidence_laneD.py b/tests/test_evidence_laneD.py
+index aae17c8..6e8f6ec 100644
+--- a/tests/test_evidence_laneD.py
++++ b/tests/test_evidence_laneD.py
+@@ -376,7 +376,7 @@ def test_the_trial_count_is_the_registrys_latest():
+     from apex.trials import REGISTRY_TRIALS
+     text = (ROOT / "docs" / "HL_EDGE.md").read_text(encoding="utf-8")
+     latest = [int(m) for m in re.findall(r"[Tt]rial count (?:\d+ to |goes to |)(\d{3})", text)][-1]
+-    assert REGISTRY_TRIALS == latest == 277
++    assert REGISTRY_TRIALS == latest == 279
+     assert hl_edge.FIRM_TRIALS == statarb.TRIALS == twin_tape.TRIALS == perp_book.FIRM_TRIALS == REGISTRY_TRIALS
+ 
+ 
+diff --git a/tests/test_idea_mill.py b/tests/test_idea_mill.py
+index cbc1854..c21b8fd 100644
+--- a/tests/test_idea_mill.py
++++ b/tests/test_idea_mill.py
+@@ -171,6 +171,7 @@ def test_tandem_survives_a_failing_reviewer():
+ 
+ def test_main_without_key_sends_nothing(monkeypatch, capsys):
+     monkeypatch.delenv("ABLITERATION_API_KEY", raising=False)
++    monkeypatch.setattr(im, "KEY_FILE", im.ROOT / "state" / "app" / "no_such_key_file")      # the owner's real key file is not read here
+     monkeypatch.setattr(im, "AbliterationClient", lambda *a, **k: pytest.fail("client built without a key"))
+     assert im.main([]) == 2
+ 
+diff --git a/tests/test_mainnet.py b/tests/test_mainnet.py
+index 6606cfc..106f2b9 100644
+--- a/tests/test_mainnet.py
++++ b/tests/test_mainnet.py
+@@ -906,3 +906,24 @@ def test_the_loop_tells_the_owner_of_a_trip_a_failed_order_an_unfinished_flatten
+     M._save(M.BOOK / "last_run.json", {"exits_due": {"SOL": 2}})
+     got = run({"status": "exited"})
+     assert len(got) == 1 and "SOL" in got[0]
++
++
++def test_the_stack_runner_trades_the_core_alone_on_mainnet():
++    """HL_EDGE 108: runner "stack" gives hl_core's carry targets and no added sleeve, whatever sleeves were approved; the limits stay."""
++    from apex.live import hl_core_exec as hx
++    cfg = {**M.config(), "runner": "stack"}
++    kw = M.run_kwargs(cfg)
++    assert kw["targets_path"] == hx.TARGETS and kw["extras"](NOW) == ({}, [])
++    assert kw["carry_scale"] is M.mainnet_carry and kw["hedge"] is False
++    assert kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03 and kw["limits"].max_gross <= 2.0
++    assert M.run_kwargs(cfg, preview=True)["extras"](NOW) == ({}, [])
++    assert M.run_kwargs({**cfg, "runner": "stack_combo"})["extras"] is M.mainnet_extras
++
++
++def test_the_stack_core_runner_on_mainnet_keeps_the_pilot_limits():
++    """HL_EDGE 109: carry at 3x throttled on the mainnet book's own drawdown, bayes_band at 0.25, the pilot's 2x / 25 % / 4x and stops."""
++    from apex.live import hl_core_exec as hx, stack_exec as se
++    kw = M.run_kwargs({**M.config(), "runner": "stack_core"})
++    assert kw["targets_path"] == hx.TARGETS and kw["extras"] is se._core_extras and kw["hedge"] is False
++    assert kw["limits"].max_gross <= 2.0 and kw["max_dd"] <= 0.10 and kw["max_day"] <= 0.03
++    assert M.MAINNET_CORE_CARRY_MULT == 3.0
+diff --git a/tests/test_runner_names.py b/tests/test_runner_names.py
+new file mode 100644
+index 0000000..0883d2a
+--- /dev/null
++++ b/tests/test_runner_names.py
+@@ -0,0 +1,20 @@
++import re
++from pathlib import Path
++
++from apex import runner_names as rn
++
++
++def test_every_runner_list_is_the_one_list():
++    from apex.app import data as D
++    from apex.live import stack_testnet as tn, testnet_gap as tg
++    assert tn.RUNNERS == tg.STACK_RUNNERS == D.TESTNET_RUNNERS == rn.STACK_RUNNERS
++    assert D.RUNNER_ORDER == rn.PAPER_RUNNERS and D.RUNNER_ORDER[0] == "paper"
++
++
++def test_the_keepalive_scripts_own_list_matches_the_python_list():
++    """2026-11-20 05:37: stack_core was in seven lists and not in this one, so the testnet copy did not start for 15 minutes."""
++    src = Path("scripts/keepalive.ps1").read_text(encoding="utf-8")
++    m = re.search(r'\$values\["APEX_STACK_TESTNET"\]\s*-in\s*@\(([^)]*)\)', src)
++    assert m, "the keepalive script's runner check moved; point this test at it"
++    ps = tuple(re.findall(r'"([a-z0-9_]+)"', m.group(1)))
++    assert ps == rn.STACK_RUNNERS
+diff --git a/tests/test_stack_best.py b/tests/test_stack_best.py
+index 0170527..7517086 100644
+--- a/tests/test_stack_best.py
++++ b/tests/test_stack_best.py
+@@ -89,7 +89,8 @@ def test_every_runner_list_knows_stack_best():
+     tick = (ROOT / "scripts" / "fund_tick.py").read_text(encoding="utf-8")
+     assert "hourly(best=True)" in tick and "hourly(limits_only=True, best=True)" in tick
+     status = (ROOT / "apex" / "hl_status.py").read_text(encoding="utf-8")
+-    assert '"stack_best"' in status
++    from apex import runner_names
++    assert "_runner_names.STACK_RUNNERS" in status and "stack_best" in runner_names.STACK_RUNNERS     # one list (apex/runner_names.py)
+ 
+ 
+ def test_a_geared_testnet_copy_plans_legs_down_to_its_own_minimum():
+diff --git a/tests/test_stack_exec.py b/tests/test_stack_exec.py
+index 163c054..59e3704 100644
+--- a/tests/test_stack_exec.py
++++ b/tests/test_stack_exec.py
+@@ -1363,3 +1363,23 @@ def test_stack_max_carries_stack_combos_carry_lever(monkeypatch):
+     assert se._max_carry(pd.Timestamp("2026-11-19 06:00"))[0] == 1.5 and seen["state"] == se.STATE_MAX
+     kw = se._carry_kw(se._max_carry, lambda: 123.0, se.STATE_MAX)
+     assert kw == {"equity": 123.0, "book": se.STATE_MAX}
++
++
++def test_stack_core_is_the_carry_at_3x_the_hedge_the_fade_and_bayes_band_at_a_quarter():
++    """HL_EDGE 109: hl_core's targets, the carry leg at CORE_CARRY_MULT throttled by the drawdown rule, bayes_band at 0.25, stack_max's caps."""
++    from apex.live import hl_core_exec as hx
++    kw = s.runner_args("stack_core")
++    assert kw["state"] == s.STATE_CORE and kw["targets_path"] == hx.TARGETS and kw["extras"] is s._core_extras
++    assert kw["carry_scale"] is s._core_carry and kw["limits"] == s.LIMITS_MAX and kw["cut_order"] == s.MAX_CUT_ORDER
++    assert s.CORE_CARRY_MULT == 5.0 and s.CORE_BAND_WEIGHT == 0.25 and kw["hedge"] is False
++    from apex.live import stack_testnet as tn
++    assert "stack_core" in tn.RUNNERS
++
++
++def test_stack_core_carry_is_cut_by_its_own_drawdown(tmp_path):
++    (tmp_path / "risk.json").write_text('{"peak": 100.0}')
++    k, note = s._core_carry(None, state=tmp_path, equity=100.0, book=tmp_path)
++    assert k == 5.0
++    k, note = s._core_carry(None, state=tmp_path, equity=95.0, book=tmp_path)    # 5 % down: x (1 - 0.05 / 0.25) = 0.8
++    assert abs(k - 4.0) < 1e-9 and "throttled" in note
++    assert s._core_carry(None, state=tmp_path, equity=100.0, book=tmp_path, mult=3.0)[0] == 3.0
+diff --git a/tests/test_stack_max_1k.py b/tests/test_stack_max_1k.py
+index a2caf4e..9a40e76 100644
+--- a/tests/test_stack_max_1k.py
++++ b/tests/test_stack_max_1k.py
+@@ -103,7 +103,8 @@ def test_the_twin_is_stack_max_concentrated_at_a_fixed_1000_and_wired_like_the_o
+     assert "stack_max_1k" in tn.RUNNERS and "stack_max_1k" in tg.STACK_RUNNERS
+     from apex import hl_scoreboard as sb
+     assert ("stack_max_1k", "") in sb.RUNNERS and ("stack_max_1k/testnet", "") in sb.RUNNERS
+-    assert '"stack_max_1k"' in Path("apex/hl_status.py").read_text(encoding="utf-8")
++    from apex import runner_names
++    assert "_runner_names.STACK_RUNNERS" in Path("apex/hl_status.py").read_text(encoding="utf-8") and "stack_max_1k" in runner_names.STACK_RUNNERS
+ 
+ 
+ def test_the_twin_waits_for_the_trend_and_ml_targets_like_stack_max(tmp_path, monkeypatch):
+diff --git a/tests/test_testnet_handoff.py b/tests/test_testnet_handoff.py
+index 904466f..84dbda0 100644
+--- a/tests/test_testnet_handoff.py
++++ b/tests/test_testnet_handoff.py
+@@ -142,3 +142,25 @@ def test_a_pass_that_could_not_reach_the_venue_is_retried_soon_and_a_refusal_is_
+                                                                         "account mode 'portfolioMargin'"})
+     assert not tn.network_fallback({"status": "refused", "reason": "ConnectionError"})
+     assert tn.NET_RETRY_S * tn.NET_RETRIES < 3600
++
++
++def test_a_pass_that_found_the_runner_lock_held_is_tried_again_in_minutes(monkeypatch):
++    from apex.live import stack_exec as se
++    from apex import singleton
++    calls, sleeps = [], []
++
++    def one_pass(**k):
++        calls.append(1)
++        if len(calls) == 1:
++            raise se.Locked("state/hl_core_exec/.lock is held by 46200")
++        if len(calls) == 3:
++            raise SystemExit(0)
++        return {"status": "traded"}
++    monkeypatch.setattr(tn, "one_pass", one_pass)
++    monkeypatch.setattr(tn.time, "sleep", lambda s: sleeps.append(s))
++    monkeypatch.setattr(singleton, "hold_or_exit", lambda name: None)
++    monkeypatch.setattr("apex.alert_config.beat", lambda name: "off")
++    monkeypatch.setattr("apex.runtime_release.record", lambda *a, **k: None)
++    with pytest.raises(SystemExit):
++        tn.main(["--loop"])
++    assert sleeps[0] == tn.NET_RETRY_S and len(calls) == 3                  # retried after 5 min, not at the next hour
+diff --git a/tests/test_venue_profiles.py b/tests/test_venue_profiles.py
+new file mode 100644
+index 0000000..1f4ac92
+--- /dev/null
++++ b/tests/test_venue_profiles.py
+@@ -0,0 +1,55 @@
++from datetime import datetime, timezone
++
++import pytest
++
++from apex import venue_profiles as vp
++
++D = lambda *a: datetime(*a, tzinfo=timezone.utc)     # noqa: E731
++
++
++def test_hyperliquid_charges_every_hour_and_binance_at_its_three_published_times():
++    hl = vp.settlements("hyperliquid", D(2026, 11, 20, 0, 30), D(2026, 11, 21, 0, 30))
++    assert len(hl) == 24 and hl[0] == D(2026, 11, 20, 1)
++    bn = vp.settlements("binance", D(2026, 11, 20), D(2026, 11, 21))
++    assert [t.hour for t in bn] == [0, 8, 16]
++
++
++def test_a_binance_symbol_on_a_shorter_interval_uses_its_own_clock():
++    four = vp.settlements("binance", D(2026, 11, 20, 1), D(2026, 11, 21), interval_h=4)
++    assert [t.hour for t in four] == [4, 8, 12, 16, 20]
++    assert len(vp.settlements("binance", D(2026, 11, 20), D(2026, 11, 21), interval_h=1)) == 24
++    with pytest.raises(ValueError):
++        vp.settlements("binance", D(2026, 11, 20), D(2026, 11, 21), interval_h=5)
++
++
++def test_the_same_rate_on_two_clocks_is_not_the_same_carry():
++    # 0.01 % an hour on Hyperliquid is 8x 0.01 % every 8 hours on Binance
++    assert vp.annualised(0.0001, 1) == pytest.approx(0.876)
++    assert vp.annualised(0.0001, 8) == pytest.approx(0.1095)
++    assert vp.funding_gap(0.0001, 1, 0.0001, 8) == pytest.approx(0.876 - 0.1095)
++    assert vp.funding_gap(0.0008, 8, 0.0001, 1) == pytest.approx(0.0)
++
++
++def test_ic_markets_rolls_over_on_weekdays_with_three_nights_on_wednesday():
++    week = vp.settlements("icmarkets", D(2026, 11, 16), D(2026, 11, 23))      # Monday to Monday
++    assert [t.weekday() for t in week] == [0, 1, 2, 3, 4]
++    assert sum(vp.swap_nights("icmarkets", t) for t in week) == 7
++    assert vp.swap_nights("icmarkets", D(2026, 11, 18, 22)) == 3
++    with pytest.raises(ValueError):
++        vp.swap_nights("binance", D(2026, 11, 18))
++
++
++def test_cfd_commission_in_basis_points_matches_the_published_per_lot_charge():
++    assert vp.cfd_commission_bp("icmarkets", 1.10) == pytest.approx(3.5 / 110_000 * 1e4)
++    with pytest.raises(ValueError):
++        vp.cfd_commission_bp("hyperliquid", 1.0)
++
++
++def test_every_profile_says_what_is_unverified_and_nothing_here_can_trade_off_hyperliquid():
++    assert vp.unverified("binance") == ["taker_bp", "maker_bp"]
++    assert vp.unverified("icmarkets") == ["triple_swap_weekday", "swap_hour_utc"]
++    assert {n for n, p in vp.PROFILES.items() if p.order_path == vp.ORDER_LIVE} == {"hyperliquid"}
++    with pytest.raises(KeyError):
++        vp.profile("ftx")
++    src = open(vp.__file__, encoding="utf-8").read()
++    assert "import requests" not in src and "ccxt" not in src          # a table of facts: it can send nothing

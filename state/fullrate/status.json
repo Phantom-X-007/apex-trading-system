@@ -1,13 +1,13 @@
 {
- "updated": "2026-11-20T02:07:39Z",
+ "updated": "2026-11-21T02:07:40Z",
  "started": "2026-11-20T01:37:38Z",
  "pid": 13568,
  "state": "recording",
- "rows": 630851,
+ "rows": 8038736,
  "lost_rows": 0,
- "today_bytes": 25480452,
+ "today_bytes": 7737728,
  "daily_cap_bytes": 3000000000,
- "free_gb": 116.0,
+ "free_gb": 111.7,
  "retention_days": 10,
  "markets": {
   "BTC": "btcusdt",
@@ -78,25 +78,25 @@
  "feeds": {
   "hl/ws": {
    "connected": true,
-   "rows": 630850,
+   "rows": 8037655,
    "bad_messages": 0,
-   "reconnects": 0,
-   "seconds_since_message": 0.1,
-   "last_error": ""
+   "reconnects": 911,
+   "seconds_since_message": 0.0,
+   "last_error": "TimeoutError: timed out during opening handshake"
   },
   "binance/public": {
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 35,
+   "reconnects": 1368,
    "seconds_since_message": null,
-   "last_error": "SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, certificate is not valid for 'fstream.bin"
+   "last_error": "ConnectionResetError: [WinError 64] The specified network name is no longer available"
   },
   "binance/market": {
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 35,
+   "reconnects": 1369,
    "seconds_since_message": null,
    "last_error": "SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, certificate is not valid for 'fstream.bin"
   }

@@ -1,0 +1,136 @@
+........................................................................ [  2%]
+ss.....s................................................................ [  4%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+...............................s......................s................. [ 12%]
+........................................................................ [ 14%]
+........................................................................ [ 16%]
+........................................................................ [ 19%]
+........................................................................ [ 21%]
+........................................................................ [ 24%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 38%]
+........................................................................ [ 40%]
+........................................................................ [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 52%]
+........................................................................ [ 55%]
+....................................F................................sss [ 57%]
+ssssssssss.............................................................. [ 60%]
+........................................................................ [ 62%]
+........................................................................ [ 64%]
+...............................s........................................ [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 72%]
+........................................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 79%]
+...................................F.................................... [ 81%]
+.............................................................F.......... [ 84%]
+........................................................................ [ 86%]
+........................................................................ [ 88%]
+........................................................................ [ 91%]
+........................................................................ [ 93%]
+........................................................................ [ 96%]
+........................................................................ [ 98%]
+...............................................                          [100%]
+================================== FAILURES ===================================
+_____________________ test_main_without_key_sends_nothing _____________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000002E0C3C1DE10>
+capsys = <_pytest.capture.CaptureFixture object at 0x000002E0C3BC2030>
+
+    def test_main_without_key_sends_nothing(monkeypatch, capsys):
+        monkeypatch.delenv("ABLITERATION_API_KEY", raising=False)
+        monkeypatch.setattr(im, "AbliterationClient", lambda *a, **k: pytest.fail("client built without a key"))
+>       assert im.main([]) == 2
+               ^^^^^^^^^^^
+
+tests\test_idea_mill.py:175: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+apex\idea_mill.py:301: in main
+    notes = a.notes.read_text(encoding="utf-8") if a.notes else ""
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+a = ('ak_ATj4g2JCWwApHTzhoeRO6bqhjNOB74fybKeXE_Kbl5Y',)
+k = {'max_tokens': 32000}
+
+>   monkeypatch.setattr(im, "AbliterationClient", lambda *a, **k: pytest.fail("client built without a key"))
+                                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: client built without a key
+
+tests\test_idea_mill.py:174: Failed
+___________________ test_every_runner_list_knows_stack_best ___________________
+
+    def test_every_runner_list_knows_stack_best():
+        assert "stack_best" in tn.RUNNERS and "stack_best" in tg.STACK_RUNNERS
+        assert "stack_best" in D.RUNNER_ORDER and "stack_best" in D.TESTNET_RUNNERS
+        ps1 = (ROOT / "scripts" / "keepalive.ps1").read_text(encoding="utf-8")
+        listed = re.search(r'-in @\(([^)]*)\)', ps1).group(1)
+        assert set(re.findall(r'"([a-z0-9_]+)"', listed)) == set(tn.RUNNERS)
+        tick = (ROOT / "scripts" / "fund_tick.py").read_text(encoding="utf-8")
+        assert "hourly(best=True)" in tick and "hourly(limits_only=True, best=True)" in tick
+        status = (ROOT / "apex" / "hl_status.py").read_text(encoding="utf-8")
+>       assert '"stack_best"' in status
+E       assert '"stack_best"' in '"""One view of the Hyperliquid system: python -m apex.hl_status\n\nSays what is healthy and what is not, from what is... x in bad:\n        print(" -", x)\n    return 1 if bad else 0\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n'
+
+tests\test_stack_best.py:92: AssertionError
+_ test_the_twin_is_stack_max_concentrated_at_a_fixed_1000_and_wired_like_the_others _
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1384/test_the_twin_is_stack_max_con0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000002E0C12CA970>
+
+    def test_the_twin_is_stack_max_concentrated_at_a_fixed_1000_and_wired_like_the_others(tmp_path, monkeypatch):
+        a, m = s.runner_args("stack_max_1k"), s.runner_args("stack_max")
+        assert a["state"] == s.STATE_MAX_1K and a["extras"] is s._max_1k_extras and a["concentrate_equity"] == 1_000.0
+        assert {k: v for k, v in a.items() if k not in ("state", "extras", "concentrate_equity")} == {k: v for k, v in m.items() if k not in ("state", "extras", "carry_scale")}   # stack_max alone has the carry lever (HL_EDGE 96)
+        assert "concentrate_equity" not in m                                                    # stack_max itself is not concentrated
+        (tmp_path / "last_run.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(s, "STATE_MAX_1K", tmp_path)
+        seen = []
+        monkeypatch.setattr(s, "run", lambda **k: seen.append(k) or {})
+        s.hourly(max1k=True)
+        s.hourly(max1k=True, limits_only=True)
+        assert seen[0]["state"] == tmp_path and seen[0]["concentrate_equity"] == 1_000.0 and seen[1]["limits_only"]
+        for f in ("scripts/hl_tick.py", "scripts/fund_tick.py"):
+            t = Path(f).read_text(encoding="utf-8")
+            assert t.index("limits_only=True, max1k=True") < t.index("stack_exec.hourly(max1k=True)")
+        assert "stack_max_1k" in tn.RUNNERS and "stack_max_1k" in tg.STACK_RUNNERS
+        from apex import hl_scoreboard as sb
+        assert ("stack_max_1k", "") in sb.RUNNERS and ("stack_max_1k/testnet", "") in sb.RUNNERS
+>       assert '"stack_max_1k"' in Path("apex/hl_status.py").read_text(encoding="utf-8")
+E       assert '"stack_max_1k"' in '"""One view of the Hyperliquid system: python -m apex.hl_status\n\nSays what is healthy and what is not, from what is... x in bad:\n        print(" -", x)\n    return 1 if bad else 0\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n'
+E        +  where '"""One view of the Hyperliquid system: python -m apex.hl_status\n\nSays what is healthy and what is not, from what is... x in bad:\n        print(" -", x)\n    return 1 if bad else 0\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n' = read_text(encoding='utf-8')
+E        +    where read_text = WindowsPath('apex/hl_status.py').read_text
+E        +      where WindowsPath('apex/hl_status.py') = Path('apex/hl_status.py')
+
+tests\test_stack_max_1k.py:106: AssertionError
+============================== warnings summary ===============================
+tests/test_exit_learn.py: 9 warnings
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_idea_mill.py::test_main_without_key_sends_nothing - Failed:...
+FAILED tests/test_stack_best.py::test_every_runner_list_knows_stack_best - as...
+FAILED tests/test_stack_max_1k.py::test_the_twin_is_stack_max_concentrated_at_a_fixed_1000_and_wired_like_the_others
+3 failed, 2977 passed, 19 skipped, 121 warnings in 1369.21s (0:22:49)

@@ -1,0 +1,4 @@
+running hl_capacity: -m apex.hl_capacity -> reports\research\hl_capacity_20261121T015058Z.log
+  done in 605 s, exit 0
+running carry_timing: -m apex.carry_timing run -> reports\research\carry_timing_20261121T020102Z.log
+  done in 18 s, exit 0

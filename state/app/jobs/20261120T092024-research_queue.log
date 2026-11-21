@@ -1,0 +1,4 @@
+running cap_switch_download: -m apex.cap_switch download -> reports\research\cap_switch_download_20261120T092024Z.log
+  done in 16520 s, exit 0
+running cap_switch: -m apex.cap_switch run -> reports\research\cap_switch_20261120T135544Z.log
+  done in 49 s, exit 0

@@ -1,0 +1,2 @@
+running idea_mill: -m apex.idea_mill --per-lens 5 --notes state/ideas/notes_20261120.md -> reports\research\idea_mill_20261120T063656Z.log
+  done in 343 s, exit 0

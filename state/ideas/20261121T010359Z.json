@@ -1,0 +1,10 @@
+{
+  "created": "2026-11-21T01:03:59+00:00",
+  "status": "unregistered, not trials",
+  "total_tokens": 0,
+  "errors": {
+    "propagation": "abliteration: HTTP 402: {\"error\":{\"code\":\"insufficient_credits\",\"message\":\"Billing account is not in good standing for this request. Add credits or resolve the billing issue before retrying.\",\"type\":\"billing_error\",\"param\":null,\"request_id\":\"1c2012c2-7596-4d70-b784-77f2f5e8478d\",\"doc_url\":null}}"
+  },
+  "queue": [],
+  "rejected": []
+}

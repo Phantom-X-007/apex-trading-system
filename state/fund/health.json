@@ -1,35 +1,43 @@
 {
-  "last_attempt": "2026-11-20T02:06:56+00:00",
-  "last_ok": "2026-11-20T02:06:56+00:00",
+  "last_attempt": "2026-11-21T02:07:23+00:00",
+  "last_ok": "2026-11-21T02:07:23+00:00",
   "consecutive_errors": 0,
   "reason": "ok",
   "failed_orders": 0,
-  "equity": 103148.26,
-  "last_error": "2026-11-20T00:20:12+00:00",
-  "error": "URLError(gaierror(11001, 'getaddrinfo failed'))",
+  "equity": 103528.01,
+  "last_error": "2026-11-20T10:23:49+00:00",
+  "error": "URLError(TimeoutError(10060, 'A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond', None, 10060, None))",
   "failed_steps": {
-    "hl_core_exec": {
-      "at": "2026-11-20T01:20:40+00:00",
-      "type": "RuntimeError",
-      "count": 12,
-      "net": true
+    "fwd_desk": {
+      "at": "2026-11-20T18:48:31+00:00",
+      "type": "TimedOut",
+      "count": 4
     },
     "hl_books": {
-      "at": "2026-11-20T01:19:19+00:00",
+      "at": "2026-11-21T01:46:07+00:00",
       "type": "ConnectionError",
-      "count": 5,
+      "count": 3,
       "net": true
     },
-    "hl_xyz": {
-      "at": "2026-11-20T01:32:59+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
+    "alloc_shadow": {
+      "at": "2026-11-21T01:50:29+00:00",
+      "type": "TimedOut",
+      "count": 1
+    },
+    "whale_exit": {
+      "at": "2026-11-21T01:50:29+00:00",
+      "type": "TimedOut",
+      "count": 1
+    },
+    "copy_book": {
+      "at": "2026-11-21T01:50:29+00:00",
+      "type": "TimedOut",
+      "count": 1
     }
   },
   "clock": {
-    "skew_s": 0.09,
-    "at": "2026-11-20T01:41:46",
-    "prev_skew_s": 0.9
+    "skew_s": 0.05,
+    "at": "2026-11-20T18:45:00",
+    "prev_skew_s": 4.51
   }
 }

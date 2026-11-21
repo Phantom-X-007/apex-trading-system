@@ -1,0 +1,31 @@
+running cap_study: -m apex.cap_study run -> reports\research\cap_study_20261121T005001Z.log
+  done in 13 s, exit 0
+running pit_audit: -m apex.pit_audit -> reports\research\pit_audit_20261121T005014Z.log
+  done in 0 s, exit 0
+running meme_perps: -m apex.meme_perps run -> reports\research\meme_perps_20261121T005014Z.log
+  done in 5 s, exit 0
+running vol_premium: -m apex.vol_premium run -> reports\research\vol_premium_20261121T005019Z.log
+  done in 1 s, exit 0
+running delist_peers_count: -m apex.rule_events count -> reports\research\delist_peers_count_20261121T005020Z.log
+  done in 6 s, exit 0
+running hour_season_autopsy: -m apex.hour_season --dev-only -> reports\research\hour_season_autopsy_20261121T005026Z.log
+  done in 5 s, exit 0
+running data_contracts: -m apex.data_contracts -> reports\research\data_contracts_20261121T005031Z.log
+  done in 636 s, exit 0
+running outcome_basis: -m apex.outcome_basis run -> reports\research\outcome_basis_20261121T010107Z.log
+  done in 11 s, exit 0
+running funding_exits: -m apex.cross_venue exits -> reports\research\funding_exits_20261121T010118Z.log
+  done in 2 s, exit 1
+refused: 'rebalance_clock' is not a known study or form
+refused: 'statarb_band' is not a known study or form
+refused: 'lockup_short_count' is not a known study or form
+running idea_mill: -m apex.idea_mill --per-lens 5 --notes state/ideas/notes_20261120.md -> reports\research\idea_mill_20261121T010120Z.log
+  done in 156 s, exit 0
+running idea_mill_propagation: -m apex.idea_mill --lens propagation --per-lens 12 --notes state/ideas/notes_20261120.md -> reports\research\idea_mill_propagation_20261121T010356Z.log
+  done in 3 s, exit 1
+running idea_mill_breed: -m apex.idea_mill --from state/ideas/20261120T064239Z.json --breed 20 --notes state/ideas/notes_20261120b.md -> reports\research\idea_mill_breed_20261121T010359Z.log
+  done in 14 s, exit 0
+refused: 'event_blacklist' is not a known study or form
+refused: 'peak_skip' is not a known study or form
+refused: 'xyz_mom' is not a known study or form
+refused: 'holiday_fade' is not a known study or form

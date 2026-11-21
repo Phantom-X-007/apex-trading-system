@@ -1,0 +1,129 @@
+........................................................................ [  2%]
+.........................ss.....s............................F.......... [  4%]
+........................................................................ [  6%]
+........................................................................ [  9%]
+........................................................................ [ 11%]
+...............................s......................s................. [ 13%]
+........................................................................ [ 15%]
+........................................................................ [ 18%]
+........................................................................ [ 20%]
+........................................................................ [ 22%]
+........................................................................ [ 24%]
+........................................................................ [ 27%]
+........................................................................ [ 29%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+........................................................................ [ 36%]
+........................................................................ [ 38%]
+........................................................................ [ 40%]
+........................................................................ [ 42%]
+........................................................................ [ 45%]
+........................................................................ [ 47%]
+........................................................................ [ 49%]
+........................................................................ [ 51%]
+........................................................................ [ 54%]
+........................................................................ [ 56%]
+.sssssssssssss.......................................................... [ 58%]
+........................................................................ [ 60%]
+........................................................................ [ 63%]
+........................................................s............... [ 65%]
+........................................................................ [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 72%]
+........................................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 78%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 85%]
+........................................................................ [ 88%]
+...................F.................................................... [ 90%]
+........................................................................ [ 92%]
+........................................................................ [ 94%]
+........................................................................ [ 97%]
+........................................................................ [ 99%]
+......................                                                   [100%]
+================================== FAILURES ===================================
+____________ test_homes_nav_is_the_equity_of_the_account_it_names _____________
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1388/test_homes_nav_is_the_equity_o0')
+
+    def test_homes_nav_is_the_equity_of_the_account_it_names(tmp_path):
+        out = _rendered(tmp_path)
+>       assert _nav(out["live"]["home"]) == ("$22,222", "Hyperliquid mainnet account")             # desk.mainnet.equity
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_app_v2.py:286: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+html = '<section class="kpis" aria-label="Headline numbers">\n        <div class="card kpi"><span class="lbl"><abbr title="Wh...">What happened</h2><div class="muted small">No passes or controls on record yet for this money.</div></section></div>'
+
+    def _nav(html: str) -> tuple:
+        m = re.search(r'Net asset value</abbr></span><span class="big">(.*?)</span>.*?<span class="src[^"]*">(.*?) · ', html, re.S)
+>       assert m, html[:400]
+E       AssertionError: <section class="kpis" aria-label="Headline numbers">
+E                 <div class="card kpi"><span class="lbl"><abbr title="What the account is worth now: cash plus open positions at today&#39;s prices.">Net asset value</abbr></span><span class="big">$22,222</span><span class="note">Real money</span><span class="src">Hyperliquid mainnet account Â· <time data-at="1795172095653" title="2026-11-20 10:54:55 UTC
+E       assert None
+
+tests\test_app_v2.py:280: AssertionError
+____ test_a_pass_that_found_the_runner_lock_held_is_tried_again_in_minutes ____
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001BD42D8B850>
+
+    def test_a_pass_that_found_the_runner_lock_held_is_tried_again_in_minutes(monkeypatch):
+        from apex.live import stack_exec as se
+        from apex import singleton
+        calls, sleeps = [], []
+    
+        def one_pass(**k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise se.Locked("state/hl_core_exec/.lock is held by 46200")
+            if len(calls) == 3:
+                raise SystemExit(0)
+            return {"status": "traded"}
+        monkeypatch.setattr(tn, "one_pass", one_pass)
+        monkeypatch.setattr(tn.time, "sleep", lambda s: sleeps.append(s))
+        monkeypatch.setattr(singleton, "hold_or_exit", lambda name: None)
+        monkeypatch.setattr("apex.alert_config.beat", lambda name: "off")
+        monkeypatch.setattr("apex.runtime_release.record", lambda *a, **k: None)
+        with pytest.raises(SystemExit):
+            tn.main(["--loop"])
+>       assert sleeps[0] == tn.NET_RETRY_S and len(calls) == 3                  # retried after 5 min, not at the next hour
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       assert (301.907962 == 300)
+E        +  where 300 = tn.NET_RETRY_S
+
+tests\test_testnet_handoff.py:166: AssertionError
+---------------------------- Captured stdout call -----------------------------
+2026-11-20T11:14:58.091864+00:00 pass failed: Locked: state/hl_core_exec/.lock is held by 46200
+beat off
+2026-11-20T11:14:58.092236+00:00 {"status": "traded", "trigger": null, "failed": null, "equity": null, "reason": null, "testnet": null}
+beat off
+============================== warnings summary ===============================
+tests/test_exit_learn.py: 9 warnings
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+  C:\Users\User\apex-trading-system\apex\per_market.py:58: FutureWarning: Downcasting object dtype arrays on .fillna, .ffill, .bfill is deprecated and will change in a future version. Call result.infer_objects(copy=False) instead. To opt-in to the future behavior, set `pd.set_option('future.no_silent_downcasting', True)`
+    R = {s: r.where(elig.shift(1).fillna(False).astype(bool)) for s, r in R.items()}
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_app_v2.py::test_homes_nav_is_the_equity_of_the_account_it_names
+FAILED tests/test_testnet_handoff.py::test_a_pass_that_found_the_runner_lock_held_is_tried_again_in_minutes
+2 failed, 3169 passed, 19 skipped, 124 warnings in 1493.86s (0:24:53)

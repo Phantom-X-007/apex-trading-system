@@ -3315,3 +3315,25 @@ APEX Control Center is already running on port 8765
 2026-11-19T13:18:11Z cache:k: KeyError: 'gone' (logged once per distinct error)
 APEX Control Center is already running on port 8765
 2026-11-20T01:43:06Z cache:k: KeyError: 'gone' (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+2026-11-20T08:03:48Z cache:k: KeyError: 'gone' (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+2026-11-20T09:27:26Z cache:k: KeyError: 'gone' (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+2026-11-20T09:52:17Z cache:k: KeyError: 'gone' (logged once per distinct error)
+APEX Control Center is already running on port 8765
+2026-11-20T11:53:02Z GET /api/overview: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center is already running on port 8765
+2026-11-20T12:06:41Z GET /api/desk: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+2026-11-20T13:14:59Z cache:k: KeyError: 'gone' (logged once per distinct error)
+2026-11-20T23:29:00Z GET /api/desk: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+2026-11-21T01:07:57Z GET /api/overview: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+2026-11-21T01:08:06Z GET /api/desk: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+2026-11-21T01:29:40Z cache:k: KeyError: 'gone' (logged once per distinct error)
+APEX Control Center is already running on port 8765

@@ -1,9 +1,29 @@
 {
- "ran": "2026-11-20T01:07:12",
+ "ran": "2026-11-20T21:12:12",
  "start": "2026-11-05",
  "last_signal_day": "2026-11-18",
  "etfs_through": "2026-11-18",
  "venue": "live, read 2026-11-20",
+ "etf_lag": {
+  "SPY": "2026-11-18",
+  "QQQ": "2026-11-18",
+  "EWJ": "2026-11-18",
+  "TLT": "2026-11-18",
+  "GLD": "2026-11-18",
+  "UNG": "2026-11-18",
+  "FXE": "2026-11-18",
+  "FXY": "2026-11-18"
+ },
+ "etf_failed": [
+  "SPY: no rows",
+  "QQQ: no rows",
+  "EWJ: no rows",
+  "TLT: no rows",
+  "GLD: no rows",
+  "UNG: no rows",
+  "FXE: no rows",
+  "FXY: no rows"
+ ],
  "targets": {
   "SPY": 0.061,
   "QQQ": 0.049,

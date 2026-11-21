@@ -483,3 +483,126 @@
   ORDER 1/3 PASS: SELL 1.42734 HYPE at about 66.2225, $94.52 (0.9% of equity), market IOC, adds to a short toward -1.0046
   ORDER 2/3 PASS: SELL 8.52621 xyz:NATGAS at about 3.6581, $31.19 (0.3% of equity), market IOC, adds to a short toward -0.0150
   ORDER 3/3 PASS: SELL 0.418072 xyz:TLT at about 80.456, $33.64 (0.3% of equity), market IOC, adds to a short toward -0.0257
+2026-11-20T02:22:26.245524 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112002 paper: 47 order(s), equity $9,985.86, day loss -0.16% (new risk stops at 4.00%), 34 sent today before this
+  ORDER 1/47 PASS: SELL 145.698 ARB at about 0.11815, $17.21 (0.2% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/47 PASS: BUY 77.5024 ASTER at about 0.50445, $39.10 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/47 PASS: SELL 0.36186 BCH at about 203.51, $73.64 (0.7% of equity), market IOC, reduce-only, cuts a long
+  ORDER 4/47 PASS: SELL 0.155597 BNB at about 570.505, $88.77 (0.9% of equity), market IOC, reduce-only, cuts a long
+  ORDER 5/47 PASS: BUY 0.00212725 BTC at about 61522.5, $130.87 (1.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 6/47 PASS: BUY 988.304 CASHCAT at about 0.040433, $39.96 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 7/47 PASS: SELL 90.2327 DOT at about 0.70006, $63.17 (0.6% of equity), market IOC, reduce-only, cuts a long
+  ORDER 8/47 PASS: SELL 68.0987 FIL at about 0.55525, $37.81 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 9/47 PASS: BUY 91.5753 GRAM at about 1.0125, $92.72 (0.9% of equity), market IOC, reduce-only, cuts a short
+  ORDER 10/47 PASS: BUY 89.1434 GRASS at about 0.40465, $36.07 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 11/47 PASS: SELL 845.118 HBAR at about 0.053166, $44.93 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 12/47 PASS: BUY 8.64578 INJ at about 6.7294, $58.18 (0.6% of equity), market IOC, reduce-only, cuts a short
+  ORDER 13/47 PASS: SELL 138.774 LDO at about 0.25363, $35.20 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 14/47 PASS: SELL 6.62875 LINK at about 8.82475, $58.50 (0.6% of equity), market IOC, reduce-only, cuts a long
+  ORDER 15/47 PASS: SELL 584.63 MEGA at about 0.057277, $33.49 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 16/47 PASS: SELL 837.855 NIL at about 0.048869, $40.95 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 17/47 PASS: BUY 7040.13 PENGU at about 0.004447, $31.31 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 18/47 PASS: BUY 17105.1 PUMP at about 0.002522, $43.14 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 19/47 PASS: SELL 98.6061 RUNE at about 0.49951, $49.25 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 20/47 PASS: BUY 1075.8 SEI at about 0.037325, $40.15 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 21/47 PASS: BUY 6384.51 SKR at about 0.009898, $63.19 (0.6% of equity), market IOC, reduce-only, cuts a short
+  ORDER 22/47 PASS: SELL 0.608842 SOL at about 71.8555, $43.75 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 23/47 PASS: SELL 105.287 SUI at about 0.69871, $73.56 (0.7% of equity), market IOC, reduce-only, cuts a long
+  ORDER 24/47 PASS: BUY 0.244807 TAO at about 187.425, $45.88 (0.5% of equity), market IOC, reduce-only, cuts a short
+  ORDER 25/47 PASS: SELL 111.777 TIA at about 0.33481, $37.42 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 26/47 PASS: BUY 58.6477 TRUMP at about 0.92428, $54.21 (0.5% of equity), market IOC, reduce-only, cuts a short
+  ORDER 27/47 PASS: SELL 333.325 TRX at about 0.30935, $103.11 (1.0% of equity), market IOC, reduce-only, cuts a long
+  ORDER 28/47 PASS: SELL 6.43095 UNI at about 4.8141, $30.96 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 29/47 PASS: SELL 373.891 XLM at about 0.131775, $49.27 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 30/47 PASS: BUY 1103.93 XPL at about 0.045634, $50.38 (0.5% of equity), market IOC, reduce-only, cuts a short
+  ORDER 31/47 PASS: BUY 7583.84 ZK at about 0.007301, $55.37 (0.6% of equity), market IOC, reduce-only, cuts a short
+  ORDER 32/47 PASS: BUY 122.655 AERO at about 0.41001, $50.29 (0.5% of equity), market IOC, adds to a long toward +0.0357
+  ORDER 33/47 PASS: BUY 229.74 APT at about 0.3982, $91.48 (0.9% of equity), market IOC, adds to a long toward +0.0390
+  ORDER 34/47 PASS: SELL 117.325 ARB at about 0.11815, $13.86 (0.1% of equity), market IOC, opens a short toward -0.0014
+  ORDER 35/47 PASS: SELL 379.997 CC at about 0.078869, $29.97 (0.3% of equity), market IOC, adds to a short toward -0.0315
+  ORDER 36/47 PASS: BUY 0.0222656 ETH at about 1732.35, $38.57 (0.4% of equity), market IOC, adds to a long toward +0.0322
+  ORDER 37/47 PASS: SELL 2.45529 HYPE at about 65.1545, $159.97 (1.6% of equity), market IOC, adds to a short toward -1.0026
+  ORDER 38/47 PASS: BUY 12.4923 INJ at about 6.7294, $84.07 (0.8% of equity), market IOC, opens a long toward +0.0084
+  ORDER 39/47 PASS: BUY 33.71 LIT at about 2.65825, $89.61 (0.9% of equity), market IOC, adds to a long toward +0.0159
+  ORDER 40/47 PASS: SELL 3704.73 MON at about 0.01349, $49.98 (0.5% of equity), market IOC, adds to a short toward -0.0388
+  ORDER 41/47 PASS: SELL 31.8978 MORPHO at about 1.6087, $51.31 (0.5% of equity), market IOC, adds to a short toward -0.0407
+  ORDER 42/47 PASS: SELL 0.0302385 PAXG at about 3531.55, $106.79 (1.1% of equity), market IOC, adds to a short toward -0.0666
+  ORDER 43/47 PASS: BUY 70.0215 PENDLE at about 1.34445, $94.14 (0.9% of equity), market IOC, adds to a long toward +0.0209
+  ORDER 44/47 PASS: SELL 2017.11 STRK at about 0.0311, $62.73 (0.6% of equity), market IOC, adds to a short toward -0.0419
+  ORDER 45/47 PASS: SELL 1858.91 WLFI at about 0.045818, $85.17 (0.9% of equity), market IOC, adds to a short toward -0.0412
+  ORDER 46/47 PASS: SELL 28.8513 ZRO at about 1.2669, $36.55 (0.4% of equity), market IOC, adds to a short toward -0.0265
+  ORDER 47/47 PASS: BUY 24992.1 kPEPE at about 0.003552, $88.77 (0.9% of equity), market IOC, adds to a long toward +0.0120
+2026-11-20T05:07:54.883920 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112005 paper: 3 order(s), equity $9,981.16, day loss -0.12% (new risk stops at 4.00%), 81 sent today before this
+  ORDER 1/3 PASS: BUY 4.39581 AVAX at about 6.8229, $29.99 (0.3% of equity), market IOC, adds to a long toward +0.0469
+  ORDER 2/3 PASS: SELL 1.3436 HYPE at about 64.5565, $86.74 (0.9% of equity), market IOC, adds to a short toward -1.0026
+  ORDER 3/3 PASS: BUY 133.993 JUP at about 0.228735, $30.65 (0.3% of equity), market IOC, adds to a long toward +0.0177
+2026-11-20T16:14:46.762062 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112016 paper: 2 order(s), equity $9,953.72, day loss +0.16% (new risk stops at 4.00%), 84 sent today before this
+  ORDER 1/2 PASS: BUY 0.305718 AAVE at about 98.3245, $30.06 (0.3% of equity), market IOC, adds to a long toward +0.0286
+  ORDER 2/2 PASS: SELL 4.96762 HYPE at about 62.3805, $309.88 (3.1% of equity), market IOC, adds to a short toward -1.0026
+2026-11-20T19:21:42.456133 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112019 paper: 6 order(s), equity $9,940.07, day loss +0.29% (new risk stops at 4.00%), 86 sent today before this
+  ORDER 1/6 PASS: BUY 0.238577 BCH at about 190.065, $45.35 (0.5% of equity), market IOC, adds to a long toward +0.0359
+  ORDER 2/6 PASS: SELL 0.00125758 BTC at about 58073.5, $73.03 (0.7% of equity), market IOC, adds to a short toward -0.0676
+  ORDER 3/6 PASS: BUY 57.1245 DOT at about 0.65656, $37.51 (0.4% of equity), market IOC, adds to a long toward +0.0319
+  ORDER 4/6 PASS: SELL 101.569 GRASS at about 0.36709, $37.29 (0.4% of equity), market IOC, adds to a short toward -0.0376
+  ORDER 5/6 PASS: SELL 6.08227 HYPE at about 60.0235, $365.08 (3.7% of equity), market IOC, adds to a short toward -1.0028
+  ORDER 6/6 PASS: BUY 162.466 TRX at about 0.30099, $48.90 (0.5% of equity), market IOC, adds to a long toward +0.0484
+2026-11-20T20:16:51.134566 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112020 paper: 20 order(s), equity $9,921.87, day loss +0.48% (new risk stops at 4.00%), 92 sent today before this
+  ORDER 1/20 PASS: BUY 117.325 ARB at about 0.11153, $13.09 (0.1% of equity), market IOC, reduce-only, cuts a short
+  ORDER 2/20 PASS: BUY 3.69624 HYPE at about 61.3165, $226.64 (2.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/20 PASS: SELL 164.502 JUP at about 0.224615, $36.95 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 4/20 PASS: BUY 254.398 ADA at about 0.139525, $35.49 (0.4% of equity), market IOC, adds to a long toward +0.0259
+  ORDER 5/20 PASS: BUY 83.7813 APT at about 0.3644, $30.53 (0.3% of equity), market IOC, adds to a long toward +0.0390
+  ORDER 6/20 PASS: BUY 162.152 ARB at about 0.11153, $18.08 (0.2% of equity), market IOC, opens a long toward +0.0018
+  ORDER 7/20 PASS: BUY 5.34551 AVAX at about 6.4838, $34.66 (0.3% of equity), market IOC, adds to a long toward +0.0483
+  ORDER 8/20 PASS: BUY 0.125911 BNB at about 535.92, $67.48 (0.7% of equity), market IOC, adds to a long toward +0.0117
+  ORDER 9/20 PASS: SELL 53.2996 GRAM at about 0.97497, $51.97 (0.5% of equity), market IOC, adds to a short toward -0.0143
+  ORDER 10/20 PASS: BUY 6.71296 LINK at about 8.38235, $56.27 (0.6% of equity), market IOC, adds to a long toward +0.0366
+  ORDER 11/20 PASS: SELL 0.0366828 PAXG at about 3511.65, $128.82 (1.3% of equity), market IOC, adds to a short toward -0.0796
+  ORDER 12/20 PASS: SELL 15578.6 PUMP at about 0.002415, $37.62 (0.4% of equity), market IOC, adds to a short toward -0.0266
+  ORDER 13/20 PASS: BUY 0.956887 SOL at about 68.2975, $65.35 (0.7% of equity), market IOC, adds to a long toward +0.0118
+  ORDER 14/20 PASS: BUY 110.193 SUI at about 0.64018, $70.54 (0.7% of equity), market IOC, adds to a long toward +0.0323
+  ORDER 15/20 PASS: BUY 105.583 TIA at about 0.31622, $33.39 (0.3% of equity), market IOC, adds to a long toward +0.0229
+  ORDER 16/20 PASS: SELL 42.5021 TRUMP at about 0.8358, $35.52 (0.4% of equity), market IOC, adds to a short toward -0.0089
+  ORDER 17/20 PASS: SELL 441.068 USELESS at about 0.075448, $33.28 (0.3% of equity), market IOC, adds to a short toward -0.0152
+  ORDER 18/20 PASS: SELL 1.71978 VVV at about 19.877, $34.18 (0.3% of equity), market IOC, adds to a short toward -0.0072
+  ORDER 19/20 PASS: SELL 983.779 XPL at about 0.044142, $43.43 (0.4% of equity), market IOC, adds to a short toward -0.0482
+  ORDER 20/20 PASS: SELL 40.2037 ZRO at about 1.1736, $47.18 (0.5% of equity), market IOC, adds to a short toward -0.0294
+2026-11-20T21:27:08.595771 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112021 paper: 17 order(s), equity $9,941.76, day loss +0.28% (new risk stops at 4.00%), 112 sent today before this
+  ORDER 1/17 PASS: SELL 316.099 ADA at about 0.139975, $44.25 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/17 PASS: SELL 162.152 ARB at about 0.11201, $18.16 (0.2% of equity), market IOC, reduce-only, cuts a long
+  ORDER 3/17 PASS: SELL 0.149879 BNB at about 535.47, $80.26 (0.8% of equity), market IOC, reduce-only, cuts a long
+  ORDER 4/17 PASS: BUY 0.000741352 BTC at about 58700.5, $43.52 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 5/17 PASS: BUY 55.0979 GRAM at about 0.972955, $53.61 (0.5% of equity), market IOC, reduce-only, cuts a short
+  ORDER 6/17 PASS: SELL 4.97983 LINK at about 8.36755, $41.67 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 7/17 PASS: BUY 0.0405899 PAXG at about 3519.05, $142.84 (1.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 8/17 PASS: SELL 0.922821 SOL at about 67.8935, $62.65 (0.6% of equity), market IOC, reduce-only, cuts a long
+  ORDER 9/17 PASS: SELL 67.8045 SUI at about 0.63754, $43.23 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 10/17 PASS: BUY 39.9246 TRUMP at about 0.8366, $33.40 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 11/17 PASS: SELL 133.259 TRX at about 0.301115, $40.13 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 12/17 PASS: BUY 778.119 XPL at about 0.044182, $34.38 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 13/17 PASS: SELL 130.53 ARB at about 0.11201, $14.62 (0.1% of equity), market IOC, opens a short toward -0.0015
+  ORDER 14/17 PASS: SELL 679.377 DOGE at about 0.053114, $36.08 (0.4% of equity), market IOC, adds to a short toward -0.0054
+  ORDER 15/17 PASS: SELL 2.10271 HYPE at about 60.6025, $127.43 (1.3% of equity), market IOC, adds to a short toward -1.0026
+  ORDER 16/17 PASS: BUY 191.877 JUP at about 0.2221, $42.62 (0.4% of equity), market IOC, adds to a long toward +0.0178
+  ORDER 17/17 PASS: SELL 57.3267 XRP at about 0.896995, $51.42 (0.5% of equity), market IOC, adds to a short toward -0.0172
+2026-11-21T00:23:35.841199 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112100 paper: 9 order(s), equity $9,965.54, day loss +0.01% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/9 PASS: BUY 692.711 DOGE at about 0.054228, $37.56 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 2/9 PASS: BUY 71.9143 XRP at about 0.910975, $65.51 (0.7% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/9 PASS: SELL 0.00139629 BTC at about 58970.5, $82.34 (0.8% of equity), market IOC, adds to a short toward -0.0724
+  ORDER 4/9 PASS: SELL 32.3492 GRAM at about 0.97238, $31.46 (0.3% of equity), market IOC, adds to a short toward -0.0120
+  ORDER 5/9 PASS: SELL 0.7 HYPE at about 60.5195, $42.36 (0.4% of equity), market IOC, adds to a short toward -1.0031
+  ORDER 6/9 PASS: SELL 0.0229154 PAXG at about 3533.95, $80.98 (0.8% of equity), market IOC, adds to a short toward -0.0735
+  ORDER 7/9 PASS: BUY 0.707682 SOL at about 68.9215, $48.77 (0.5% of equity), market IOC, adds to a long toward +0.0104
+  ORDER 8/9 PASS: BUY 48.1896 SUI at about 0.64805, $31.23 (0.3% of equity), market IOC, adds to a long toward +0.0313
+  ORDER 9/9 PASS: BUY 175.725 TRX at about 0.30184, $53.04 (0.5% of equity), market IOC, adds to a long toward +0.0497
+2026-11-21T01:49:36.589350 state\hl_core_exec\stack_best hlcore-2026-11-19-2026112101 paper: 11 order(s), equity $9,970.35, day loss -0.04% (new risk stops at 4.00%), 9 sent today before this
+  ORDER 1/11 PASS: SELL 0.170054 BCH at about 194.445, $33.07 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/11 PASS: BUY 0.00142387 BTC at about 59019.5, $84.04 (0.8% of equity), market IOC, reduce-only, cuts a short
+  ORDER 3/11 PASS: BUY 31.1281 GRAM at about 0.962805, $29.97 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 4/11 PASS: BUY 0.0231804 PAXG at about 3534.25, $81.93 (0.8% of equity), market IOC, reduce-only, cuts a short
+  ORDER 5/11 PASS: BUY 13595.7 PUMP at about 0.002435, $33.11 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 6/11 PASS: SELL 0.717055 SOL at about 68.8995, $49.40 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 7/11 PASS: SELL 53.6837 SUI at about 0.64758, $34.76 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 8/11 PASS: SELL 100.025 TIA at about 0.32746, $32.75 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 9/11 PASS: SELL 174.557 TRX at about 0.30174, $52.67 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 10/11 PASS: SELL 669.144 DOGE at about 0.054545, $36.50 (0.4% of equity), market IOC, adds to a short toward -0.0054
+  ORDER 11/11 PASS: SELL 69.9047 XRP at about 0.909145, $63.55 (0.6% of equity), market IOC, adds to a short toward -0.0172

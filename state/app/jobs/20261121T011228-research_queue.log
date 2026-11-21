@@ -1,0 +1,4 @@
+running statarb_band holdout statarb_band: -m apex.statarb_band run --open-holdout statarb_band -> reports\research\statarb_band_holdout_statarb_band_20261121T011228Z.log
+  done in 53 s, exit 0
+running xyz_mom holdout xyz_mom: -m apex.xyz_mom run --open-holdout xyz_mom -> reports\research\xyz_mom_holdout_xyz_mom_20261121T011321Z.log
+  done in 7 s, exit 0

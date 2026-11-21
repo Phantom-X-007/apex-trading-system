@@ -1,16 +1,16 @@
 {
   "runner": "stack_max",
-  "built_at": "2026-11-20 01:33:01.580836+00:00",
-  "cached_replays": 235,
+  "built_at": "2026-11-20 20:42:52.278928+00:00",
+  "cached_replays": 281,
   "measurement": "testnet fills versus mainnet tape; no savings verdict",
   "timestamp_limit": "fill timestamp is log completion after order and possible fee fetch, not exchange fill time",
   "summary": {
-    "fills": 257,
-    "notional": 132400.590504,
-    "order_mean_bp": 19.678693632206468,
-    "dollar_mean_bp": 86.84714015168727,
-    "known_fee_notional_share": 0.9998910140812435,
-    "known_fee_dollars": 59.574281
+    "fills": 281,
+    "notional": 160341.079373,
+    "order_mean_bp": 19.864464082236946,
+    "dollar_mean_bp": 77.68720019387914,
+    "known_fee_notional_share": 0.993016258413759,
+    "known_fee_dollars": 71.650233
   },
   "malformed_fills": 0,
   "malformed_journal": 0,
@@ -22,7 +22,7 @@
       "dollar_mean_bp": 13.679775761606795,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 1.034005,
-      "contribution_bp_all_dollars": 0.23741114851323247
+      "contribution_bp_all_dollars": 0.1960406926179014
     },
     "ADA": {
       "fills": 3,
@@ -31,7 +31,7 @@
       "dollar_mean_bp": 12.12118177256912,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.316279,
-      "contribution_bp_all_dollars": 0.06434550036944385
+      "contribution_bp_all_dollars": 0.0531328732381248
     },
     "AERO": {
       "fills": 12,
@@ -40,16 +40,25 @@
       "dollar_mean_bp": 73.77279118425476,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 10.648026,
-      "contribution_bp_all_dollars": 13.184492782156287
+      "contribution_bp_all_dollars": 10.88700809972948
+    },
+    "ALT": {
+      "fills": 1,
+      "notional": 618.7396550000001,
+      "order_mean_bp": 15.837104072398134,
+      "dollar_mean_bp": 15.837104072398134,
+      "known_fee_notional_share": 1.0,
+      "known_fee_dollars": 0.278454,
+      "contribution_bp_all_dollars": 0.061113747944525745
     },
     "APT": {
-      "fills": 3,
-      "notional": 2087.641107,
-      "order_mean_bp": 2.5873673377252437,
-      "dollar_mean_bp": 16.023735520769897,
+      "fills": 4,
+      "notional": 4175.520734,
+      "order_mean_bp": 6.3089728323001415,
+      "dollar_mean_bp": 16.748803834409077,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.939537,
-      "contribution_bp_all_dollars": 0.2526560405321204
+      "known_fee_dollars": 1.8791060000000002,
+      "contribution_bp_all_dollars": 0.43616381998766957
     },
     "ARB": {
       "fills": 5,
@@ -58,7 +67,7 @@
       "dollar_mean_bp": -0.22594694828827624,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.35867699999999997,
-      "contribution_bp_all_dollars": -0.0013602009293296714
+      "contribution_bp_all_dollars": -0.0011231769609607845
     },
     "ASTER": {
       "fills": 5,
@@ -67,25 +76,25 @@
       "dollar_mean_bp": 4.600776138183404,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.18133000000000002,
-      "contribution_bp_all_dollars": 0.014002500150206891
+      "contribution_bp_all_dollars": 0.011562472297613383
     },
     "AVAX": {
-      "fills": 6,
-      "notional": 1475.610419,
-      "order_mean_bp": 7.84167007600071,
-      "dollar_mean_bp": 12.228608292798878,
+      "fills": 8,
+      "notional": 1762.6971800000001,
+      "order_mean_bp": 6.913348982397621,
+      "dollar_mean_bp": 10.875573741305482,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.664022,
-      "contribution_bp_all_dollars": 0.13628837860944945
+      "known_fee_dollars": 0.79321,
+      "contribution_bp_all_dollars": 0.11955977370019713
     },
     "BNB": {
-      "fills": 9,
-      "notional": 4204.559964,
-      "order_mean_bp": 11.669849748632648,
-      "dollar_mean_bp": 11.953980136294046,
+      "fills": 10,
+      "notional": 4987.20857,
+      "order_mean_bp": 12.508623184659283,
+      "dollar_mean_bp": 13.225688400288977,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 1.892042,
-      "contribution_bp_all_dollars": 0.3796148196936837
+      "known_fee_dollars": 2.2442320000000002,
+      "contribution_bp_all_dollars": 0.4113684826870246
     },
     "BTC": {
       "fills": 4,
@@ -94,7 +103,7 @@
       "dollar_mean_bp": 3.2260179060303122,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.6266430000000001,
-      "contribution_bp_all_dollars": 0.03393034367581449
+      "contribution_bp_all_dollars": 0.02801775787121201
     },
     "CASHCAT": {
       "fills": 2,
@@ -103,7 +112,7 @@
       "dollar_mean_bp": 23.544180640386006,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.411257,
-      "contribution_bp_all_dollars": 0.16251424586708896
+      "contribution_bp_all_dollars": 0.13419506842697534
     },
     "CC": {
       "fills": 5,
@@ -112,7 +121,16 @@
       "dollar_mean_bp": 236.6144355239355,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 3.272047,
-      "contribution_bp_all_dollars": 12.994402912357678
+      "contribution_bp_all_dollars": 10.730042641416603
+    },
+    "CHIP": {
+      "fills": 2,
+      "notional": 585.948498,
+      "order_mean_bp": 26.215182960131475,
+      "dollar_mean_bp": 27.868730989780655,
+      "known_fee_notional_share": 1.0,
+      "known_fee_dollars": 0.26367799999999997,
+      "contribution_bp_all_dollars": 0.1018431529118033
     },
     "DOGE": {
       "fills": 1,
@@ -121,16 +139,16 @@
       "dollar_mean_bp": 4.729690993523494,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.005434,
-      "contribution_bp_all_dollars": 0.0004313953705831654
+      "contribution_bp_all_dollars": 0.000356221886675917
     },
     "ETH": {
-      "fills": 8,
-      "notional": 5676.53812,
-      "order_mean_bp": 7.28675606944118,
-      "dollar_mean_bp": 9.002218431637377,
+      "fills": 9,
+      "notional": 6566.109416,
+      "order_mean_bp": 7.729836652363708,
+      "dollar_mean_bp": 9.310062805010423,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 2.554425,
-      "contribution_bp_all_dollars": 0.3859607868607833
+      "known_fee_dollars": 2.954731,
+      "contribution_bp_all_dollars": 0.38125532949246327
     },
     "FARTCOIN": {
       "fills": 4,
@@ -139,7 +157,7 @@
       "dollar_mean_bp": 37.5071234956142,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 2.868759,
-      "contribution_bp_all_dollars": 1.8057962213190406
+      "contribution_bp_all_dollars": 1.4911243392365066
     },
     "FET": {
       "fills": 1,
@@ -148,25 +166,25 @@
       "dollar_mean_bp": 7.081651441114278,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.007122,
-      "contribution_bp_all_dollars": 0.0008465167267718953
+      "contribution_bp_all_dollars": 0.0006990056131241519
     },
     "FIL": {
-      "fills": 3,
-      "notional": 95.64382,
-      "order_mean_bp": 12.901490653654719,
-      "dollar_mean_bp": 19.33833287464981,
+      "fills": 4,
+      "notional": 1002.6163280000001,
+      "order_mean_bp": 16.679931679760006,
+      "dollar_mean_bp": 27.187526412151243,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.043038,
-      "contribution_bp_all_dollars": 0.013969666007699647
+      "known_fee_dollars": 0.45118,
+      "contribution_bp_all_dollars": 0.17000420606713348
     },
     "GRAM": {
-      "fills": 11,
-      "notional": 3930.5060099999996,
-      "order_mean_bp": 20.956551929967745,
-      "dollar_mean_bp": 42.99891976045173,
+      "fills": 12,
+      "notional": 4758.16317,
+      "order_mean_bp": 22.432610316926727,
+      "dollar_mean_bp": 42.24579719620013,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 1.768715,
-      "contribution_bp_all_dollars": 1.2764860934427427
+      "known_fee_dollars": 2.141159,
+      "contribution_bp_all_dollars": 1.2536550027746503
     },
     "GRASS": {
       "fills": 6,
@@ -175,16 +193,16 @@
       "dollar_mean_bp": 187.10814794440583,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 2.208192,
-      "contribution_bp_all_dollars": 6.934593504544594
+      "contribution_bp_all_dollars": 5.726194924577228
     },
     "HBAR": {
-      "fills": 3,
-      "notional": 1699.591082,
-      "order_mean_bp": 14.108711986753713,
-      "dollar_mean_bp": 13.070076499175569,
+      "fills": 4,
+      "notional": 2724.560123,
+      "order_mean_bp": 13.682513147726395,
+      "dollar_mean_bp": 12.819469718346221,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.7648159999999999,
-      "contribution_bp_all_dollars": 0.1677770875076684
+      "known_fee_dollars": 1.226052,
+      "contribution_bp_all_dollars": 0.21783198746816984
     },
     "ICP": {
       "fills": 5,
@@ -193,7 +211,7 @@
       "dollar_mean_bp": 24.18059569278878,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.6960810000000001,
-      "contribution_bp_all_dollars": 0.2824995903046797
+      "contribution_bp_all_dollars": 0.23327217653604007
     },
     "INIT": {
       "fills": 2,
@@ -202,16 +220,16 @@
       "dollar_mean_bp": -10.283158232801851,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.013051,
-      "contribution_bp_all_dollars": -0.0022526074117489286
+      "contribution_bp_all_dollars": -0.0018600757376432333
     },
     "INJ": {
-      "fills": 5,
-      "notional": 1201.345728,
-      "order_mean_bp": 8.966848455114862,
-      "dollar_mean_bp": 8.16828700046564,
+      "fills": 7,
+      "notional": 3379.576638,
+      "order_mean_bp": 10.582577217406344,
+      "dollar_mean_bp": 12.74818753602062,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.5406030000000001,
-      "contribution_bp_all_dollars": 0.07411550549535402
+      "known_fee_dollars": 1.520804,
+      "contribution_bp_all_dollars": 0.26869893193966454
     },
     "JTO": {
       "fills": 2,
@@ -220,7 +238,7 @@
       "dollar_mean_bp": 11.319775384171836,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.009855,
-      "contribution_bp_all_dollars": 0.0018725766058180452
+      "contribution_bp_all_dollars": 0.001546267802011781
     },
     "JUP": {
       "fills": 8,
@@ -229,16 +247,16 @@
       "dollar_mean_bp": 27.69516744103828,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 1.61178,
-      "contribution_bp_all_dollars": 0.7492189323282071
+      "contribution_bp_all_dollars": 0.6186626000332073
     },
     "LDO": {
-      "fills": 1,
-      "notional": 14.614403000000001,
-      "order_mean_bp": 8.136951146997529,
-      "dollar_mean_bp": 8.136951146997529,
+      "fills": 2,
+      "notional": 869.6370529999999,
+      "order_mean_bp": 12.346947604090497,
+      "dollar_mean_bp": 16.415444605427112,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.006576,
-      "contribution_bp_all_dollars": 0.0008981582544372528
+      "known_fee_dollars": 0.391339,
+      "contribution_bp_all_dollars": 0.08903194943037314
     },
     "LIT": {
       "fills": 4,
@@ -247,7 +265,7 @@
       "dollar_mean_bp": 139.16731581531332,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 1.617622,
-      "contribution_bp_all_dollars": 3.7784472218940213
+      "contribution_bp_all_dollars": 3.120027913764983
     },
     "MEGA": {
       "fills": 2,
@@ -256,7 +274,7 @@
       "dollar_mean_bp": 10.091092719802713,
       "known_fee_notional_share": 0.41657732588331736,
       "known_fee_dollars": 0.004636,
-      "contribution_bp_all_dollars": 0.0018850604546544899
+      "contribution_bp_all_dollars": 0.001556576257986827
     },
     "MON": {
       "fills": 7,
@@ -265,7 +283,7 @@
       "dollar_mean_bp": 37.26782871957645,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 2.281873,
-      "contribution_bp_all_dollars": 1.4273085184875212
+      "contribution_bp_all_dollars": 1.1785906108285757
     },
     "MORPHO": {
       "fills": 6,
@@ -274,7 +292,7 @@
       "dollar_mean_bp": 176.7255407133413,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 3.489125,
-      "contribution_bp_all_dollars": 10.349333405788276
+      "contribution_bp_all_dollars": 8.545893913196895
     },
     "NEAR": {
       "fills": 3,
@@ -283,16 +301,16 @@
       "dollar_mean_bp": 7.759649879578666,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.017354,
-      "contribution_bp_all_dollars": 0.0022602071394302544
+      "contribution_bp_all_dollars": 0.001866351162734619
     },
     "NIL": {
-      "fills": 2,
-      "notional": 71.536164,
-      "order_mean_bp": 19.211394724425457,
-      "dollar_mean_bp": 26.519035957639723,
+      "fills": 3,
+      "notional": 1017.499614,
+      "order_mean_bp": 17.573683729581827,
+      "dollar_mean_bp": 15.157453523968886,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.032191,
-      "contribution_bp_all_dollars": 0.014328260154778534
+      "known_fee_dollars": 0.45788,
+      "contribution_bp_all_dollars": 0.09618684849927689
     },
     "ONDO": {
       "fills": 6,
@@ -301,7 +319,7 @@
       "dollar_mean_bp": 18.34288011368002,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.645769,
-      "contribution_bp_all_dollars": 0.1988132337184214
+      "contribution_bp_all_dollars": 0.16416871862945256
     },
     "OP": {
       "fills": 2,
@@ -310,7 +328,7 @@
       "dollar_mean_bp": 4.02638544613653,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.009822000000000001,
-      "contribution_bp_all_dollars": 0.0006638439336820006
+      "contribution_bp_all_dollars": 0.0005481647570647173
     },
     "PAXG": {
       "fills": 7,
@@ -319,16 +337,16 @@
       "dollar_mean_bp": 45.00261814934448,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 1.938175,
-      "contribution_bp_all_dollars": 1.463961293220881
+      "contribution_bp_all_dollars": 1.2088563982193277
     },
     "PENDLE": {
-      "fills": 4,
-      "notional": 74.0861,
-      "order_mean_bp": 3.02899780801974,
-      "dollar_mean_bp": 1.9792497089128585,
+      "fills": 5,
+      "notional": 2093.588509,
+      "order_mean_bp": 8.385113572723979,
+      "dollar_mean_bp": 28.82474108503359,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.033336,
-      "contribution_bp_all_dollars": 0.001107509349477251
+      "known_fee_dollars": 0.942111,
+      "contribution_bp_all_dollars": 0.37636734732302446
     },
     "PENGU": {
       "fills": 3,
@@ -337,7 +355,7 @@
       "dollar_mean_bp": 0.7056383217825387,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.335676,
-      "contribution_bp_all_dollars": 0.0039752178261415645
+      "contribution_bp_all_dollars": 0.003282509944558837
     },
     "PONS": {
       "fills": 4,
@@ -346,7 +364,7 @@
       "dollar_mean_bp": 39.75429185865747,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 1.616413,
-      "contribution_bp_all_dollars": 1.0785287003185549
+      "contribution_bp_all_dollars": 0.8905879725650281
     },
     "PUMP": {
       "fills": 3,
@@ -355,16 +373,16 @@
       "dollar_mean_bp": 12.109146878026499,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.353229,
-      "contribution_bp_all_dollars": 0.07178292085330139
+      "contribution_bp_all_dollars": 0.05927427422993514
     },
     "PYTH": {
-      "fills": 3,
-      "notional": 44.847135,
-      "order_mean_bp": 2.617117309133832,
-      "dollar_mean_bp": 3.5670376582340633,
+      "fills": 4,
+      "notional": 5095.128087,
+      "order_mean_bp": 22.515724879266507,
+      "dollar_mean_bp": 81.51932142897141,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.02018,
-      "contribution_bp_all_dollars": 0.0012082379602685682
+      "known_fee_dollars": 2.292839,
+      "contribution_bp_all_dollars": 2.590424025272432
     },
     "RENDER": {
       "fills": 3,
@@ -373,16 +391,25 @@
       "dollar_mean_bp": 8.080363666532042,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.043371,
-      "contribution_bp_all_dollars": 0.005882179468023313
+      "contribution_bp_all_dollars": 0.004857170963687144
     },
     "RUNE": {
-      "fills": 6,
-      "notional": 10611.605629,
-      "order_mean_bp": 79.20167373934083,
-      "dollar_mean_bp": 130.9358122787651,
+      "fills": 7,
+      "notional": 11214.822589,
+      "order_mean_bp": 69.27601025155137,
+      "dollar_mean_bp": 124.41602927878262,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 4.775253999999999,
-      "contribution_bp_all_dollars": 10.494206992022852
+      "known_fee_dollars": 5.046705,
+      "contribution_bp_all_dollars": 8.70209743532719
+    },
+    "SKR": {
+      "fills": 1,
+      "notional": 1640.3537999999999,
+      "order_mean_bp": 35.37855049024374,
+      "dollar_mean_bp": 35.37855049024374,
+      "known_fee_notional_share": 1.0,
+      "known_fee_dollars": 0.738212,
+      "contribution_bp_all_dollars": 0.36193681595569627
     },
     "SKY": {
       "fills": 2,
@@ -391,7 +418,7 @@
       "dollar_mean_bp": -2.6641289682136478,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.008694,
-      "contribution_bp_all_dollars": -0.0003887874641823084
+      "contribution_bp_all_dollars": -0.0003210386885231261
     },
     "SOL": {
       "fills": 10,
@@ -400,7 +427,7 @@
       "dollar_mean_bp": 10.17288551739495,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 1.768939,
-      "contribution_bp_all_dollars": 0.30203650207313276
+      "contribution_bp_all_dollars": 0.24940465278531312
     },
     "SPX": {
       "fills": 1,
@@ -409,16 +436,16 @@
       "dollar_mean_bp": 39.857897929121975,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.009947,
-      "contribution_bp_all_dollars": 0.006654458614656718
+      "contribution_bp_all_dollars": 0.005494875383839663
     },
     "SUI": {
-      "fills": 2,
-      "notional": 24.347643,
-      "order_mean_bp": 2.894183071087131,
-      "dollar_mean_bp": 3.159903843257019,
+      "fills": 3,
+      "notional": 639.9683949999999,
+      "order_mean_bp": 6.662018252822459,
+      "dollar_mean_bp": 13.77775531136058,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.010956,
-      "contribution_bp_all_dollars": 0.0005810866129605783
+      "known_fee_dollars": 0.28798700000000005,
+      "contribution_bp_all_dollars": 0.054991072704471976
     },
     "SYRUP": {
       "fills": 1,
@@ -427,7 +454,16 @@
       "dollar_mean_bp": 0.36871796762705245,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.0072,
-      "contribution_bp_all_dollars": 4.456337786069381e-05
+      "contribution_bp_all_dollars": 3.679791583467589e-05
+    },
+    "TAO": {
+      "fills": 1,
+      "notional": 3101.122845,
+      "order_mean_bp": 49.9702879369035,
+      "dollar_mean_bp": 49.9702879369035,
+      "known_fee_notional_share": 1.0,
+      "known_fee_dollars": 1.3955060000000001,
+      "contribution_bp_all_dollars": 0.9664647518797601
     },
     "TIA": {
       "fills": 3,
@@ -436,7 +472,7 @@
       "dollar_mean_bp": 11.218969548180997,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.32769800000000004,
-      "contribution_bp_all_dollars": 0.061704912037264775
+      "contribution_bp_all_dollars": 0.05095242481015099
     },
     "TRUMP": {
       "fills": 4,
@@ -445,7 +481,7 @@
       "dollar_mean_bp": 14.366942576225043,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.35148500000000005,
-      "contribution_bp_all_dollars": 0.08475631980730376
+      "contribution_bp_all_dollars": 0.06998697299104335
     },
     "USELESS": {
       "fills": 3,
@@ -454,16 +490,16 @@
       "dollar_mean_bp": -23.128112748747945,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.044929,
-      "contribution_bp_all_dollars": -0.017441005672474773
+      "contribution_bp_all_dollars": -0.014401795591305732
     },
     "VVV": {
-      "fills": 4,
-      "notional": 40.77549,
-      "order_mean_bp": 8.690197296752633,
-      "dollar_mean_bp": 8.421602343963222,
+      "fills": 5,
+      "notional": 791.145033,
+      "order_mean_bp": 11.401578536457624,
+      "dollar_mean_bp": 21.53453935036636,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.018346,
-      "contribution_bp_all_dollars": 0.0025936059714920566
+      "known_fee_dollars": 0.356012,
+      "contribution_bp_all_dollars": 0.10625439164814716
     },
     "W": {
       "fills": 1,
@@ -472,7 +508,7 @@
       "dollar_mean_bp": 30.019628218450617,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.005747,
-      "contribution_bp_all_dollars": 0.0028956489072826776
+      "contribution_bp_all_dollars": 0.0023910630183835947
     },
     "WLD": {
       "fills": 1,
@@ -481,7 +517,7 @@
       "dollar_mean_bp": 1.1765628676752016,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.007239,
-      "contribution_bp_all_dollars": 0.0001429583712159387
+      "contribution_bp_all_dollars": 0.00011804693370217881
     },
     "WLFI": {
       "fills": 9,
@@ -490,16 +526,16 @@
       "dollar_mean_bp": 283.3128209936963,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 3.7589520000000003,
-      "contribution_bp_all_dollars": 17.87416962395962
+      "contribution_bp_all_dollars": 14.759477872015744
     },
     "XLM": {
-      "fills": 4,
-      "notional": 1578.080019,
-      "order_mean_bp": 6.363581560463738,
-      "dollar_mean_bp": 13.765949316010865,
+      "fills": 5,
+      "notional": 2642.060601,
+      "order_mean_bp": 7.81512774084514,
+      "dollar_mean_bp": 13.707702808093366,
       "known_fee_notional_share": 1.0,
-      "known_fee_dollars": 0.7101350000000001,
-      "contribution_bp_all_dollars": 0.16407607757238182
+      "known_fee_dollars": 1.188927,
+      "contribution_bp_all_dollars": 0.22587213246351076
     },
     "XMR": {
       "fills": 8,
@@ -508,7 +544,7 @@
       "dollar_mean_bp": 6.7284114006747835,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.982805,
-      "contribution_bp_all_dollars": 0.1109889812638711
+      "contribution_bp_all_dollars": 0.09164842045617684
     },
     "XPL": {
       "fills": 5,
@@ -517,7 +553,7 @@
       "dollar_mean_bp": 0.14295070167817434,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.106365,
-      "contribution_bp_all_dollars": 0.00025520683735596187
+      "contribution_bp_all_dollars": 0.00021073536550158395
     },
     "ZK": {
       "fills": 4,
@@ -526,7 +562,7 @@
       "dollar_mean_bp": 11.35080757690904,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.08441799999999999,
-      "contribution_bp_all_dollars": 0.016083233706984945
+      "contribution_bp_all_dollars": 0.013280624331241846
     },
     "ZRO": {
       "fills": 6,
@@ -535,35 +571,35 @@
       "dollar_mean_bp": -6.319720651030493,
       "known_fee_notional_share": 1.0,
       "known_fee_dollars": 0.119667,
-      "contribution_bp_all_dollars": -0.012693439780298967
+      "contribution_bp_all_dollars": -0.010481524316852942
     },
     "kPEPE": {
-      "fills": 4,
-      "notional": 1320.7843790000002,
-      "order_mean_bp": 9.940608379341853,
-      "dollar_mean_bp": 20.69791190860126,
-      "known_fee_notional_share": 1.0,
+      "fills": 5,
+      "notional": 2426.135243,
+      "order_mean_bp": 8.515391291145757,
+      "dollar_mean_bp": 12.55021300907098,
+      "known_fee_notional_share": 0.544398496666989,
       "known_fee_dollars": 0.594421,
-      "contribution_bp_all_dollars": 0.20647550454824234
+      "contribution_bp_all_dollars": 0.18989839788736912
     }
   },
   "mainnet_replay": {
-    "fills": 146,
-    "notional_share": 0.49705423606106797,
+    "fills": 154,
+    "notional_share": 0.4471824907714444,
     "reasons": {
-      "ok": 146,
-      "no fresh quote": 109,
+      "ok": 154,
+      "no fresh quote": 125,
       "no fresh book": 2
     },
-    "half_spread_bp": 1.8540905166012829,
-    "sweep_bp": 2.297734682461168,
-    "depth_bp": 1.276862934592665,
-    "book_spread_bp": 1.5061338021541788,
-    "snapshot_drift_bp": -0.4852620542855581
+    "half_spread_bp": 1.8375933284761208,
+    "sweep_bp": 2.30911577988247,
+    "depth_bp": 1.2313575693254735,
+    "book_spread_bp": 1.504369700773958,
+    "snapshot_drift_bp": -0.4266114902168624
   },
   "cycle_start_to_fill_log_seconds": {
-    "matched": 252,
-    "median": 34.500097,
+    "matched": 275,
+    "median": 34.703258,
     "maximum": 100.136077
   },
   "cycle_spans": [
@@ -716,6 +752,21 @@
       "cycle": "2026-11-20 01:26:39.369923+00:00",
       "fills": 2,
       "first_to_last_fill_log_seconds": 1.301296
+    },
+    {
+      "cycle": "2026-11-20 02:20:00.008951+00:00",
+      "fills": 2,
+      "first_to_last_fill_log_seconds": 1.120496
+    },
+    {
+      "cycle": "2026-11-20 04:20:00.007005+00:00",
+      "fills": 20,
+      "first_to_last_fill_log_seconds": 22.319902
+    },
+    {
+      "cycle": "2026-11-20 04:22:41.154000+00:00",
+      "fills": 1,
+      "first_to_last_fill_log_seconds": 0.0
     }
   ],
   "replay_rows": [
@@ -9043,16 +9094,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": null,
@@ -9077,16 +9128,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": 1766.15,
@@ -9111,16 +9162,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": null,
@@ -9145,16 +9196,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": 0.0463315,
@@ -9179,16 +9230,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": 0.418875,
@@ -9213,16 +9264,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": null,
@@ -9247,16 +9298,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": null,
@@ -9281,16 +9332,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": null,
@@ -9315,16 +9366,16 @@
           1345416
         ],
         [
-          1795138378920527900,
-          2162470
+          1795140005800019400,
+          4180119
         ],
         [
           1795136410110058700,
           4372010
         ],
         [
-          1795138379128279500,
-          5936045
+          1795140005843716300,
+          11780096
         ]
       ],
       "mid": 0.416925,
@@ -9335,6 +9386,822 @@
       "book_age_ms": 1374,
       "book_spread_bp": 3.7176950290823587,
       "snapshot_drift_bp": -0.0,
+      "reason": "ok"
+    },
+    {
+      "coin": "PYTH",
+      "t": "2026-11-20 02:20:13.227469+00:00",
+      "side": -1,
+      "filled": 96682.0,
+      "usd": 5050.280952,
+      "tape_signature": [
+        [
+          1795140005800019400,
+          4180119
+        ],
+        [
+          1795143602015012000,
+          4724456
+        ],
+        [
+          1795140005843716300,
+          11780096
+        ],
+        [
+          1795143602058524400,
+          13789477
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "SUI",
+      "t": "2026-11-20 02:20:14.347965+00:00",
+      "side": 1,
+      "filled": 872.8,
+      "usd": 615.6207519999999,
+      "tape_signature": [
+        [
+          1795140005800019400,
+          4180119
+        ],
+        [
+          1795143602015012000,
+          4724456
+        ],
+        [
+          1795140005843716300,
+          11780096
+        ],
+        [
+          1795143602058524400,
+          13789477
+        ]
+      ],
+      "mid": 0.70118,
+      "half_spread_bp": 0.7130836589741563,
+      "sweep_bp": -2.7097179041046804,
+      "depth_bp": 0.0,
+      "quote_age_ms": 974,
+      "book_age_ms": 4359,
+      "book_spread_bp": 0.2852334635902336,
+      "snapshot_drift_bp": -2.9949513676950783,
+      "reason": "ok"
+    },
+    {
+      "coin": "RUNE",
+      "t": "2026-11-20 02:20:16.915054+00:00",
+      "side": -1,
+      "filled": 1198.0,
+      "usd": 603.21696,
+      "tape_signature": [
+        [
+          1795140005800019400,
+          4180119
+        ],
+        [
+          1795143602015012000,
+          4724456
+        ],
+        [
+          1795140005843716300,
+          11780096
+        ],
+        [
+          1795143602058524400,
+          13789477
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "ALT",
+      "t": "2026-11-20 04:20:26.768137+00:00",
+      "side": 1,
+      "filled": 139765.0,
+      "usd": 618.7396550000001,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "BNB",
+      "t": "2026-11-20 04:20:28.002791+00:00",
+      "side": -1,
+      "filled": 1.381,
+      "usd": 782.648606,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": 570.22,
+      "half_spread_bp": 0.17537090947317147,
+      "sweep_bp": 0.3457892733493839,
+      "depth_bp": 0.17041836387620035,
+      "quote_age_ms": 192,
+      "book_age_ms": 11732,
+      "book_spread_bp": 0.35074181894675405,
+      "snapshot_drift_bp": -0.17537090947337702,
+      "reason": "ok"
+    },
+    {
+      "coin": "CHIP",
+      "t": "2026-11-20 04:20:29.076529+00:00",
+      "side": -1,
+      "filled": 7655.0,
+      "usd": 209.81589499999998,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "FIL",
+      "t": "2026-11-20 04:20:30.293776+00:00",
+      "side": -1,
+      "filled": 1643.9,
+      "usd": 906.9725080000001,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "GRAM",
+      "t": "2026-11-20 04:20:31.468596+00:00",
+      "side": 1,
+      "filled": 820.0,
+      "usd": 827.6571600000001,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "HBAR",
+      "t": "2026-11-20 04:20:32.687300+00:00",
+      "side": -1,
+      "filled": 19287.0,
+      "usd": 1024.969041,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "INJ",
+      "t": "2026-11-20 04:20:33.891901+00:00",
+      "side": 1,
+      "filled": 107.4,
+      "usd": 717.429852,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "LDO",
+      "t": "2026-11-20 04:20:35.140000+00:00",
+      "side": -1,
+      "filled": 3376.2,
+      "usd": 855.0226499999999,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "NIL",
+      "t": "2026-11-20 04:20:36.265409+00:00",
+      "side": -1,
+      "filled": 19350.0,
+      "usd": 945.96345,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "SKR",
+      "t": "2026-11-20 04:20:37.344790+00:00",
+      "side": 1,
+      "filled": 165225.0,
+      "usd": 1640.3537999999999,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "XLM",
+      "t": "2026-11-20 04:20:38.495401+00:00",
+      "side": -1,
+      "filled": 8018.0,
+      "usd": 1063.9805820000001,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "APT",
+      "t": "2026-11-20 04:20:39.759887+00:00",
+      "side": 1,
+      "filled": 5202.79,
+      "usd": 2087.879627,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "AVAX",
+      "t": "2026-11-20 04:20:40.911918+00:00",
+      "side": 1,
+      "filled": 40.42,
+      "usd": 279.28603200000003,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": 6.872249999999999,
+      "half_spread_bp": 0.8003201280515349,
+      "sweep_bp": 0.36378187638685944,
+      "depth_bp": 0.0,
+      "quote_age_ms": 258,
+      "book_age_ms": 12239,
+      "book_spread_bp": 0.5092946269417913,
+      "snapshot_drift_bp": -0.14551275055442825,
+      "reason": "ok"
+    },
+    {
+      "coin": "CHIP",
+      "t": "2026-11-20 04:20:42.067461+00:00",
+      "side": -1,
+      "filled": 13739.0,
+      "usd": 376.13260299999996,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "ETH",
+      "t": "2026-11-20 04:20:43.220918+00:00",
+      "side": 1,
+      "filled": 0.5164,
+      "usd": 889.571296,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": 1733.85,
+      "half_spread_bp": 0.28837558035732513,
+      "sweep_bp": 1.0509737456043666,
+      "depth_bp": 0.7625981652473394,
+      "quote_age_ms": 120,
+      "book_age_ms": 2118,
+      "book_spread_bp": 0.2883755803569046,
+      "snapshot_drift_bp": 0.0,
+      "reason": "ok"
+    },
+    {
+      "coin": "INJ",
+      "t": "2026-11-20 04:20:44.377591+00:00",
+      "side": 1,
+      "filled": 218.6,
+      "usd": 1460.801058,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": 6.65315,
+      "half_spread_bp": 3.3818567144883183,
+      "sweep_bp": 4.724285717105925,
+      "depth_bp": 1.3424290026170969,
+      "quote_age_ms": 564,
+      "book_age_ms": 3275,
+      "book_spread_bp": 1.6533521715279242,
+      "snapshot_drift_bp": 1.7285045429608297,
+      "reason": "ok"
+    },
+    {
+      "coin": "PENDLE",
+      "t": "2026-11-20 04:20:45.625068+00:00",
+      "side": 1,
+      "filled": 1489.0,
+      "usd": 2019.5024090000002,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "TAO",
+      "t": "2026-11-20 04:20:46.761397+00:00",
+      "side": -1,
+      "filled": 16.837,
+      "usd": 3101.122845,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": null,
+      "half_spread_bp": null,
+      "sweep_bp": null,
+      "depth_bp": null,
+      "quote_age_ms": null,
+      "book_age_ms": null,
+      "book_spread_bp": null,
+      "snapshot_drift_bp": null,
+      "reason": "no fresh quote"
+    },
+    {
+      "coin": "VVV",
+      "t": "2026-11-20 04:20:47.885367+00:00",
+      "side": -1,
+      "filled": 36.61,
+      "usd": 750.369543,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": 20.589,
+      "half_spread_bp": 2.914177473408719,
+      "sweep_bp": 0.038871619763014564,
+      "depth_bp": 1.9816566020358268,
+      "quote_age_ms": 1138,
+      "book_age_ms": 6783,
+      "book_spread_bp": 3.157025596191686,
+      "snapshot_drift_bp": -5.099810578464422,
+      "reason": "ok"
+    },
+    {
+      "coin": "kPEPE",
+      "t": "2026-11-20 04:20:49.088039+00:00",
+      "side": 1,
+      "filled": 311016.0,
+      "usd": 1105.350864,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": 0.0035505,
+      "half_spread_bp": 1.4082523588232476,
+      "sweep_bp": 7.041261794116238,
+      "depth_bp": 1.2214642134747269e-12,
+      "quote_age_ms": 1376,
+      "book_age_ms": 7986,
+      "book_spread_bp": 2.816504717645776,
+      "snapshot_drift_bp": 4.224757076468664,
+      "reason": "ok"
+    },
+    {
+      "coin": "AVAX",
+      "t": "2026-11-20 04:23:09.883251+00:00",
+      "side": 1,
+      "filled": 1.13,
+      "usd": 7.800728999999999,
+      "tape_signature": [
+        [
+          1795147214793310100,
+          1247231
+        ],
+        [
+          1795150809326561300,
+          3444069
+        ],
+        [
+          1795147199870230700,
+          3978472
+        ],
+        [
+          1795150809342192300,
+          11843122
+        ]
+      ],
+      "mid": 6.8660499999999995,
+      "half_spread_bp": 0.07282207382885986,
+      "sweep_bp": 0.07282207382885986,
+      "depth_bp": 0.0,
+      "quote_age_ms": 1674,
+      "book_age_ms": 271,
+      "book_spread_bp": 0.0728220738281423,
+      "snapshot_drift_bp": 0.0,
       "reason": "ok"
     }
   ]

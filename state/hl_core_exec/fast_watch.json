@@ -1,8 +1,8 @@
 {
- "ran": "2026-11-20T02:00:20.002775",
+ "ran": "2026-11-21T02:00:20.001795",
  "loop": true,
  "every_min": 5,
- "pid": 21096,
+ "pid": 44052,
  "runners": {
   "stack": {
    "status": "ok"
@@ -34,7 +34,10 @@
   "stack_combo": {
    "status": "ok"
   },
-  "stack_max/testnet": {
+  "stack_core": {
+   "status": "ok"
+  },
+  "stack_core/testnet": {
    "status": "ok"
   }
  },
