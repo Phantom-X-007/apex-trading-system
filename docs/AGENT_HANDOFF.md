@@ -805,3 +805,34 @@ Open, owner's call: mainnet go-live (blocked on carry evidence), the coin cap, r
 the risk committee's guardrails, the vol_premium NaN fix, the bayes_band ledger registry line, the Intafaced C1 fix, DNS/Tokyo server,
 the idea model's credit and key rotation. Known test notes: none failing after the two fixes of 2026-11-21.
 
+## 2026-11-21 (Lead Dev / Antigravity): PC diagnostics + 7 zero-conflict hardening commits on `lead/hardening-20261121`
+
+Worktree: `C:\Users\User\apex-work-lead`, branch `lead/hardening-20261121` off `2b771b9`. Main checkout `C:\Users\User\apex-trading-system` (`feat/agent-desk`) was left untouched so running PC loops and `fund_tick` were never disturbed. Zero overlap with all five of Nino's `t3/*` branches (`t3/audit-patches-review`, `t3/emergency-stop-fixes-v2`, `t3/fix-live-target-trading-delay`, `t3/research-correctness-fixes`, `t3/honest-bars-testnet-record`). No orders sent, no keys read, no processes restarted, no `state/` files mutated, no holdouts opened.
+
+### PC-only diagnostics (read-only against `data/`, `state/`, and public HL `/info`)
+- **Audit S10 (`rotation_calm` -12.25% on 2026-11-20) SOLVED:** `XMR1` (`@260`, "XMR - Wagyu.xyz", `isCanonical: False`) genuinely depegged from $507.00 to $0.702 (-99.86%) while `XMR` perp stayed at $456.98 (and `XMR2`/`XMRN` traded ~$448). The failure is real third-party wrapped-bridge counterparty risk, not a price-parser bug.
+- **`stack_core` live `margin_use: null` alert SOLVED:** `stack_exec.margin_use()` divides by `hedge * HYPE_LTV`; because `stack_core` has no HYPE spot hedge (`idle_cash = 1.0`, `spot_qty = 0`), it wrote `null`, causing `hl_status.py:885` to fire a permanent false alert.
+- **`predictedFundings` `BinPerp` LIVE:** verified 210 coins returned by public `predictedFundings` with `BinPerp` entries (`carry_sameday` input confirmed live).
+- **`E14` missing `tape_conn`:** `data/hl/tape_conn` does not exist yet because the running `hl_recorder` process predates `Tape.log_conn` (needs owner-approved restart to activate).
+- **Auto-pull check (Nino's question #2):** verified zero `git pull` / `git fetch` calls across `scripts/*.ps1` and `scripts/*.py`.
+
+### Commits on `lead/hardening-20261121` (25 files, 0 overlap with `t3/*`)
+1. `72dd069` — **Reconcile DST-2 & DST-3** (`apex/live/reconcile.py`, `tests/test_dst_reconcile_fixes.py`): scan fills from `0` when `owned.json` has cloids without `at_ms`; track mainnet reconcile fills by `coin:tid` over a 10-min rolling lookback (`LATE_FILL_LOOKBACK_MS`) with legacy-ledger upgrade safety. Verified on DST seeds 8 (0 false alerts) and 115 (auto-heals on next pass).
+2. `cc991eb` — **OMS M1, M4, DST-6** (`apex/desk/execution.py`, `apex/live/order_gate.py`, `tests/test_oms_hardening.py`, `tests/test_order_gate.py`): M1 stale-mid refresh cutoff (ships OFF behind `max_mid_age_s=` / `APEX_MID_MAX_AGE_S`, reductions never blocked); M4 rolling 60 s per-minute order-rate breaker (`MAX_ORDERS_MINUTE = 200`, openings only, released on venue skip); DST-6 clock-offset-aware `batch_request` / `send_batch` learning slow-PC skew on `"Action expired"`.
+3. `b96e8b7` — **Rate-limit metering E08** (`apex/fund/ledger_verify.py` [stays standalone if `apex.ratelimit` absent], `apex/venue_recorder.py`, `apex/vault_book.py`, `apex/live/crypto_book.py`, `apex/hl_outcomes.py`, `apex/live/fast_watch.py`, `tests/test_e08_ratelimit_metering.py`): routes unmetered HL REST readers through `apex.ratelimit` (`research` vs `trade`).
+4. `b612f98` — **Operational resilience** (`apex/hl_status.py`, `apex/fund/macro_shadow.py`, `apex/fullrate.py`, `tests/test_w4_resilience_fixes.py`): clears `stack_core` cash-backed false margin alert; fixes PR #2's `Y03` standby-server false ledger alert; adds bounded ETF download retries + 1 h retry cadence on `etf_failed` in `macro_shadow`; adds `E15` receipt-vs-exchange lag telemetry (`lag_ms_p50`, `lag_ms_max`, `lag_over_1s`) in `fullrate`.
+5. `1b57aa0` — **Operator safety A9 & opt-in A8** (`apex/app/kill_status.py`, `apex/app/controls.py`, `apex/hl_status.py`, `tests/test_kill_status_a9.py`): pure read-only kill-path verification (mainnet loop heartbeat, HALT/FLATTEN flag-to-effect acknowledgement & >10 min unacknowledged alarm, `flatten_incomplete` critical banner, off-machine API-wallet revocation runbook) + opt-in `APEX_A8_CONFIRM_LIFT=1` typed-phrase confirmation for lifting mainnet HALT/FLATTEN.
+6. `7238d6b` — **Pure risk-committee guardrails** (`apex/risk_guardrails.py`, `tests/test_risk_guardrails.py`): pure, zero-I/O, property-tested implementations for B4/E12 (staged kill-switch exit slippage, OFF by default), B5 (leverage-scaled funding stop), B6 (exact closed-form 1-pass net dollar + alt cap), B8 (stepped re-entry under turnover cap), E09 (transfer-adjusted risk baseline), E17/V03/L3 (watermark foreign-fill audit + fail-closed + missing-cloid + clock skew), and S10 (canonical-spot & basis depeg filter).
+7. `c7e3c39` — **Deploy Y18 & durable health Y20** (`deploy/compose.yml`, `scripts/fund_tick.py`, `tests/test_w7_deploy_and_health.py`): `owner` avoids unconditional `chown -R` on 400 GB `/app/data`; `fund_tick.write_health` and `record_step` use `write_durable` + `read_json_safe`.
+
+### Verification run (Windows, Python 3.13, offline fixtures + DST)
+- Consolidated new suite: **44 passed in 2.61 s** (`test_dst_reconcile_fixes`, `test_oms_hardening`, `test_e08_ratelimit_metering`, `test_w4_resilience_fixes`, `test_kill_status_a9`, `test_risk_guardrails`, `test_w7_deploy_and_health`).
+- Affected existing suites: reconcile (38 passed), gate/batch/min-order (134 passed), E08 readers/ledger/outcomes/fast_watch (136 passed), hl_status/fullrate (72 passed), mainnet_e2e/live_path/kill_status (94 passed), deploy/topology/hl_tick (66 passed), DST seeds 8 & 115 (2 passed).
+- Not yet run: full 3,800-test suite (~40 min on PC), pushing/opening a PR (awaits owner's go), or merging into `feat/agent-desk`.
+
+### Next queued tracks once owner gives go / Nino's PRs land
+1. Wire `apex/risk_guardrails.py` (B4/B5/B6/B8, E09, E17) and `OMS M2/M5/M6/M7/L1/L2/L7` + `DST-1/4/5` into `mainnet.py`, `stack_testnet.py`, `hl_core_exec.py`, `stack_exec.py` on top of Nino's `t3/emergency-stop-fixes-v2` and `t3/fix-live-target-trading-delay` once merged.
+2. Wire `kill_status.snapshot` into `/api/kill_status` and the v2 Control Center Stop-Everything panel (`A9` UI) + `/static/` suffix allow-list (`A11`) + `A6` testnet runner baseline alignment once PR #2 merges.
+3. Open a PR for `lead/hardening-20261121` or merge locally after full-suite verification.
+
+
