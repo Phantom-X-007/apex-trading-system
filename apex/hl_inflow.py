@@ -30,6 +30,7 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
+from .validation.holdout import open_once
 
 NAME = "hl_inflow"
 READINGS = ("inflow_majors", "inflow_carry")
@@ -128,11 +129,7 @@ def run(open_holdout: Optional[str] = None) -> dict:
     if open_holdout:
         if not out.get(open_holdout, {}).get("passes"):
             raise SystemExit(f"{open_holdout} did not pass development, so its holdout stays locked")
-        OPENED.parent.mkdir(parents=True, exist_ok=True)
-        if OPENED.exists() and open_holdout in OPENED.read_text(encoding="utf-8").split():
-            print("note: opened before, so this repeats the same numbers and is not new evidence")
-        with open(OPENED, "a", encoding="utf-8") as f:
-            f.write(open_holdout + "\n")
+        open_once(open_holdout, OPENED, __file__)
         out["holdout"] = judge(open_holdout, HOLD, tvl, rb, carry)
         show(out["holdout"])
     return out

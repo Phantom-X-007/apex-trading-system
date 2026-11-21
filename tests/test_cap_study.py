@@ -312,8 +312,9 @@ def test_holdout_opens_once_and_only_for_a_chosen_cap(data, short_periods, monke
     r = cs.run(lambda: data, open_holdout=True, now=pd.Timestamp("2026-11-20"), out_dir=short_periods, caps=(0.25, 0.05))
     assert r["chosen_cap"] == 0.25 and r["holdout"]["25%"]["from"] == "2024-05-16" and r["holdout"]["25%"]["to"] == "2024-07-18"
     assert "holdout_confirms" in r and cs.OPENED.read_text(encoding="utf-8").split() == ["cap_study"]
-    cs.run(lambda: data, open_holdout=True, now=pd.Timestamp("2026-11-20 01:00"), out_dir=short_periods, caps=(0.25, 0.05))
-    assert "opened before" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="opened before"):                 # a second opening is refused, not re-read (audit S06)
+        cs.run(lambda: data, open_holdout=True, now=pd.Timestamp("2026-11-20 01:00"), out_dir=short_periods, caps=(0.25, 0.05))
+    assert cs.OPENED.read_text(encoding="utf-8").split() == ["cap_study"]
     monkeypatch.setattr(cs, "COIN_DAY_BAR", -1.0)         # none passes: the holdout stays shut
     cs.OPENED.unlink()
     r = cs.run(lambda: data, open_holdout=True, now=pd.Timestamp("2026-11-20 02:00"), out_dir=short_periods, caps=(0.25, 0.05))
@@ -347,3 +348,39 @@ def test_load_history_joins_the_repo_loaders(tmp_path, monkeypatch):
     assert d["L"]["BTC"].eq(0.8).all() and d["H"]["ZZZ"].isna().all() and list(d["BF"].columns) == ["BTC", "ZZZ"]
     b = d["bars"]["BTC"]
     assert len(b) == 48 and b.index.is_unique and b.index.tz is None
+
+
+def drawdown_then_holdout(days: int = 40, h: int = 20) -> tuple:
+    """A long and a short; the long falls 30 % in development (the book about 13 %), then another 15 % across the holdout."""
+    idx = pd.date_range("2024-01-01", periods=days, freq="D")
+    p = _tiny(idx, {"A": 0.05, "B": -0.05})
+    p["P"].loc[idx[5]:, "A"] = 70.0
+    p["P"].loc[idx[h]:, "A"] = np.linspace(70, 60, days - h)
+    for k in ("O", "H", "L"):
+        p[k] = p["P"].copy()
+    return p, idx, idx[h]
+
+
+def test_holdout_is_also_read_from_a_fresh_start_at_the_full_multiplier():
+    """Audit S03: replayed from development, the throttle enters the holdout cut by the development drawdown, so the holdout measures a
+    less levered book than the pilot would arm, and its drawdown looks smaller. The fresh-start reading starts at a new peak and full size."""
+    p, idx, h0 = drawdown_then_holdout()
+    cont = cs.measure(p, idx[0], idx[-1], report_from=h0, caps=(0.25,))["25%"]
+    fresh = cs.measure(p, idx[0], idx[-1], report_from=h0, caps=(0.25,), fresh=True)["25%"]
+    assert cont["from"] == fresh["from"] == str(h0.date()) and cont["days"] == fresh["days"]
+    assert cont["days_throttled"] == cont["days"]                    # every holdout day ran below 3x
+    assert fresh["avg_gross"] > cont["avg_gross"] and fresh["max_dd"] > cont["max_dd"]
+    print(f"\ncap_study fixture holdout: continuous gross {cont['avg_gross']} max_dd {cont['max_dd']} throttled {cont['days_throttled']}/{cont['days']}; "
+          f"fresh start gross {fresh['avg_gross']} max_dd {fresh['max_dd']} throttled {fresh['days_throttled']}/{fresh['days']}")
+
+
+def test_run_decides_the_holdout_on_the_fresh_start(data, short_periods, monkeypatch):
+    monkeypatch.setattr(cs, "COIN_DAY_BAR", 1.0)
+    monkeypatch.setattr(cs, "MAX_DD_BAR", 1.0)
+    seen = []
+    real = cs.measure
+    monkeypatch.setattr(cs, "measure", lambda *a, **k: seen.append(k.get("fresh", False)) or real(*a, **k))
+    r = cs.run(lambda: data, open_holdout=True, now=pd.Timestamp("2026-11-20"), out_dir=short_periods, caps=(0.25, 0.05))
+    assert seen == [False, True, False]                                # development, then the holdout fresh and continuous
+    assert r["holdout"]["25%"]["from"] == r["holdout_continuous_from_development"]["25%"]["from"] == "2024-05-16"
+    assert r["holdout_confirms"] == cs.passes(r["holdout"]["25%"])

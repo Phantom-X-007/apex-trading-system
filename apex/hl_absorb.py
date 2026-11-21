@@ -16,6 +16,7 @@ from .broad import eligible, load_universe
 from .hl_more import Sleeve, random_spells
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, _net
 from .hl_supply import timing_weights
+from .validation.holdout import open_once
 
 NAME = "absorb_low"
 OPENED = Path("reports/hl_absorb_holdouts_opened.txt")
@@ -45,11 +46,7 @@ def absorb_on(share: pd.Series) -> pd.Series:
 
 
 def _note_opened(name: str) -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def run(open_holdout: Optional[str] = None) -> None:

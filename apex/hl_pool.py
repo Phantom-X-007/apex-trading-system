@@ -19,6 +19,7 @@ from .hl_edge import TARGET_VOL, _show, balanced, report
 from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, TOP, _net, _sized, anomaly_signals, by_year
 from .hl_more import passes_neutral, survives
 from .portfolio import vol_target
+from .validation.holdout import open_once
 
 LAMBDA = 0.25                   # the share of the way to the target traded each day. Half the distance in about 2.4 days
 ETA = 1.0                       # how hard the online mix leans on recent Sharpe
@@ -226,11 +227,7 @@ def books(P, Q, F) -> Dict[str, Tuple[Callable, Callable, Optional[Callable]]]:
 
 
 def _note_opened(name: str) -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def run(open_holdout: Optional[str] = None, only=()) -> Dict[str, bool]:

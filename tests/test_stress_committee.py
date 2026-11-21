@@ -360,3 +360,79 @@ def test_run_without_targets_still_writes_the_statistics(tmp_path):
     g = {"inputs": inputs(targets=None), "records": {}, "variants": {}, "forward": {}, "probes": {}, "errors": {}}
     res = sc.run(gathered=g, now=pd.Timestamp("2026-11-20"), out_dir=tmp_path)
     assert "error" in res["stress"] and "stats" in res
+
+
+def test_throttle_cut_stays_bounded_when_carry_part_exceeds_the_leg():
+    """Audit V05: when another sleeve nets against carry on a coin, the carry part is larger than the leg (share above 1). Each throttle
+    cut then raised the share, and once a cut closed more than the whole leg the old max(1e-12, ...) clamp made it about 1e12: the next
+    cut 'closed' trillions. The carry part is a signed notional; cutting it can flip the leg to the other sleeve's side, nothing more."""
+    spec = sc.books(False)["testnet"]
+    s = 1.2                                    # 1.02-1.06 in the 2026-11-21 snapshot runs away the same way, only later
+    book = {"weights": {"AAA": 1.0, "BBB": -1.0, "CCC": -1.0},
+            "parts": {"carry": {"AAA": 1.0 * s, "BBB": -1.0 * s}, "band": {"AAA": 1.0 - s, "BBB": -(1.0 - s), "CCC": -1.0}, "fade": {}}}
+    days = 20
+    ret = pd.DataFrame({"AAA": np.full(days, -0.008), "BBB": np.full(days, 0.008), "CCC": np.full(days, 0.008)})
+    fund = ret * 0
+    r = sc.simulate_shock(book, spec, sc.Shock("edge_reversal", "", ret, fund, step_hours=24), sc.Liquidity(), exch=False)
+    assert math.isfinite(r["loss"]) and r["loss"] <= 1.0, r
+    assert r["account_liquidated"] is None, r
+    assert r["slippage_pct"] < 0.05, r
+
+
+def carry_fixture(seed: int = 7, days: int = 700, n: int = 24):
+    """A panel where a coin's Binance funding on day D tells its return on D+1 and nothing after. Weights fixed at Monday's close on
+    Monday's funding (the registered, same-day record) earn that; the live form, which sees Monday's funding only on Tuesday, cannot."""
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2024-01-01", periods=days)
+    cols = [f"C{k}" for k in range(n)]
+    f = pd.DataFrame(rng.normal(0, 1e-3, (days, n)), index=idx, columns=cols)
+    r = -8.0 * f.shift(1).fillna(0.0) + rng.normal(0, 0.01, (days, n))
+    P = 100 * (1 + r).cumprod()
+    D = {"P": P, "V": pd.DataFrame(5e7, index=idx, columns=cols), "F": P * 0.0}
+    return D, f
+
+
+def test_committee_scores_the_live_carry_form_beside_the_registered_one(monkeypatch):
+    """Audit S04: the committee's carry row was the same-day record only, a signal the live book cannot see. It now also scores the
+    live form (cap_study.carry_signal, one day late), and a same-day edge does not survive into it."""
+    from apex import hl_edge, hl_search3
+    D, f = carry_fixture()
+    monkeypatch.setattr(hl_search3, "extended_panel", lambda *_a, **_k: D)
+    monkeypatch.setattr(hl_edge, "binance_funding", lambda coins, idx, *a, **k: f.reindex(idx)[coins])
+    same_day = sc.sharpe(sc.carry_record().dropna(), 365)
+    live = sc.sharpe(sc.carry_record(live_form=True).dropna(), 365)
+    assert same_day > 1.0 and live < 0.5 * same_day, (same_day, live)
+    print(f"\ncarry fixture: registered same-day Sharpe {same_day:.2f}, live form {live:.2f}")
+
+
+def test_gather_and_report_carry_both_forms(monkeypatch, tmp_path):
+    """The statistics table, the bug probes, the PBO families and the walk-forward each carry a live-form row next to the registered one."""
+    rng = np.random.default_rng(5)
+    idx = pd.date_range("2023-01-01", periods=600)
+    calls = []
+
+    def rec(delay=0, live_form=False):
+        calls.append(("record", delay, live_form))
+        return pd.Series(rng.normal(0.0005 if not live_form else 0.0, 0.006, 600), index=idx)
+
+    def var(live_form=False):
+        calls.append(("variants", live_form))
+        return pd.DataFrame(rng.normal(0, 0.01, (600, 6)), index=idx)
+    monkeypatch.setattr(sc, "carry_record", rec)
+    monkeypatch.setattr(sc, "carry_variants", var)
+    for name in ("book_inputs", "load_binance_panel", "band_record", "forward_records", "fade_real_costs", "tape_liquidity"):
+        monkeypatch.setattr(sc, name, lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("fixture")))
+    from apex import cap_study as cs, hl_xyz as x
+    monkeypatch.setattr(cs, "load_history", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("fixture")))
+    monkeypatch.setattr(x, "load", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("fixture")))
+    g = sc.gather(quick=True, root=tmp_path)
+    assert ("record", 0, True) in calls and ("variants", True) in calls
+    assert set(g["records"]) == {"carry_hl", "carry_hl_live_form"}
+    assert "carry_sharpe_live_form" in g["probes"] and "carry_sharpe_on_time" in g["probes"]
+    assert g["variants"]["carry_family_live_form"] is not None
+    res = sc.run(gathered={**g, "inputs": inputs(targets=None)}, now=pd.Timestamp("2026-11-21"), out_dir=tmp_path)
+    t = res["stats"]
+    assert "carry_hl_live_form" in t["components"] and "carry_family_live_form" in t["pbo"]
+    assert "carry_mult_testnet_stops_live_form" in t["walk_forward"] and "carry_mult_testnet_stops" in t["walk_forward"]
+    md = (tmp_path / "stress_committee_20261121T000000Z.md").read_text(encoding="utf-8")
+    assert "carry_hl_live_form is the live form" in md

@@ -28,6 +28,7 @@ from .hl_plus import COIN_CAP, TOP, capped, capped_book
 from .hl_pool import rank_signal, stagger_weights
 from .hl_search3 import extended_panel
 from .portfolio import vol_target
+from .validation.holdout import open_once
 
 OPENED = Path("reports/hl_size_holdouts_opened.txt")
 BLEND_DAYS = (3, 7, 14, 30)
@@ -105,11 +106,7 @@ def unlock_signal(U: pd.DataFrame, index: pd.DatetimeIndex, columns, days: int =
 
 
 def _note_opened(name: str) -> None:
-    OPENED.parent.mkdir(parents=True, exist_ok=True)
-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
-    with open(OPENED, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+    open_once(name, OPENED, __file__)
 
 
 def run(open_holdout: Optional[str] = None, only=()) -> None:
