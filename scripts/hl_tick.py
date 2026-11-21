@@ -204,7 +204,13 @@ def stack_n():
 
 
 def ledger():
-    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns."""
+    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns.
+    Only on the primary machine (audit Y03): until the PC is handed over its fund_tick writes the ledger, and a second writer here, on a
+    copy of the same chain, would fork the forward record into two time-stamped continuations. The primary switch is the one the
+    handover already sets for the owner's messages (APEX_TICK_MESSAGES=1, messages_here); copy state/ledger from the PC again just before
+    setting it (deploy/README.md)."""
+    if not messages_here():
+        return "off: not the primary machine (APEX_TICK_MESSAGES is not 1): the PC writes the ledger until it is handed over"
     return limited("import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))", 15 * 60)
 
 

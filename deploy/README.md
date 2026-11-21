@@ -137,10 +137,18 @@ Then, in `deploy/.env` on the server, never in the repo or in chat. Use a wallet
 APEX_HL_CORE_TESTNET=1
 HL_TESTNET_ADDRESS=...
 HL_TESTNET_KEY=...
-APEX_TICK_MESSAGES=1        # the server now sends the notices and the daily summary (scripts/hl_tick.py messages_here)
+APEX_TICK_MESSAGES=1        # the server is now the primary: it sends the notices and the daily summary and writes the forward ledger
 ```
 
 and `docker compose -f deploy/compose.yml up -d` to apply it.
+
+**The forward ledger has one writer** (audit Y03, 2026-11-21). Until `APEX_TICK_MESSAGES=1` the server's tick does not append to
+`state/ledger` (its `ledger` step reads "off: not the primary machine"; the status view says the ledger has not written, which is true).
+The PC's hourly task keeps writing it until `pc_handover.bat` disables that task, so the server's copy is behind by those hours. Just
+before setting the flag: after the handover, copy `state/ledger` from the PC again (`tar -czf ledger.tgz state/ledger` on the PC, unpack
+over the server's `state/ledger` with the services stopped), then run `python -m apex.fund.ledger_verify state/ledger` on the server and
+check that its "Newest line" hash is the PC's. Two machines appending to copies of one chain make two time-stamped continuations of the
+same record, and an outsider cannot tell which one is the record.
 
 ## After it is running
 
