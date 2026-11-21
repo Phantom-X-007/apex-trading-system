@@ -132,7 +132,7 @@ def _ps_quote(value):
 
 def _keepalive_fixture(tmp_path, identity=None):
     shell = shutil.which("powershell.exe") or shutil.which("pwsh")
-    if not shell or os.name != "nt":                     # keepalive.ps1 starts cmd.exe and reads Win32_Process: under pwsh on Linux it launches nothing
+    if not shell or os.name != "nt":                     # off Windows keepalive.ps1 finds no python.exe (python_path.ps1) and its paths are backslashed: it launches nothing
         pytest.skip("keepalive.ps1 needs Windows PowerShell; it runs on the PC")
     scripts = tmp_path / "scripts"
     scripts.mkdir()

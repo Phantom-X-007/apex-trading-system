@@ -121,6 +121,11 @@ services:
     depends_on:             # hourly tick's backstop would have noticed a dead mainnet service, up to an hour late (deploy/README.md)
       owner:
         condition: service_completed_successfully
+    volumes:                # read-write: it keeps state/mainnet/quiet_alert.json (apex/live/quiet_alert.py STATE); Y07's read-only
+      - ../data:/app/data   # mount would fail every check and resend the first alert each minute
+      - ../state:/app/state
+      - ../logs:/app/logs
+      - ../reports:/app/reports
     command: python -m apex.live.quiet_alert --loop
     healthcheck:              # the loop holds its lock while it lives (apex/singleton.py)
       <<: *health
