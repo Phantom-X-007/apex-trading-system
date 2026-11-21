@@ -1,0 +1,107 @@
+From ec41edcab4ca03e1d2d22ebdfc59798bb11059c1 Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:17:55 +0000
+Subject: [PATCH 09/17] Y03: the server writes the forward ledger only once it
+ is the primary machine
+
+Before the handover the PC's fund_tick and the server's hl_tick both appended to copies of
+one hash chain, giving two outside-time-stamped continuations of one record. hl_tick's ledger
+step now runs only with APEX_TICK_MESSAGES=1 (the handover switch); README says to re-copy
+state/ledger from the PC and compare the newest hash before setting it. Evidence only, no
+order path. Test fails on the old code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ deploy/README.md                             | 10 +++++-
+ scripts/hl_tick.py                           |  8 ++++-
+ tests/test_audit_y03_server_ledger_writer.py | 33 ++++++++++++++++++++
+ 3 files changed, 49 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_audit_y03_server_ledger_writer.py
+
+diff --git a/deploy/README.md b/deploy/README.md
+index d5bc760..ca9caee 100644
+--- a/deploy/README.md
++++ b/deploy/README.md
+@@ -137,11 +137,19 @@ Then, in `deploy/.env` on the server, never in the repo or in chat. Use a wallet
+ APEX_HL_CORE_TESTNET=1
+ HL_TESTNET_ADDRESS=...
+ HL_TESTNET_KEY=...
+-APEX_TICK_MESSAGES=1        # the server now sends the notices and the daily summary (scripts/hl_tick.py messages_here)
++APEX_TICK_MESSAGES=1        # the server is now the primary: it sends the notices and the daily summary and writes the forward ledger
+ ```
+ 
+ and `docker compose -f deploy/compose.yml up -d` to apply it.
+ 
++**The forward ledger has one writer** (audit Y03, 2026-11-21). Until `APEX_TICK_MESSAGES=1` the server's tick does not append to
++`state/ledger` (its `ledger` step reads "off: not the primary machine"; the status view says the ledger has not written, which is true).
++The PC's hourly task keeps writing it until `pc_handover.bat` disables that task, so the server's copy is behind by those hours. Just
++before setting the flag: after the handover, copy `state/ledger` from the PC again (`tar -czf ledger.tgz state/ledger` on the PC, unpack
++over the server's `state/ledger` with the services stopped), then run `python -m apex.fund.ledger_verify state/ledger` on the server and
++check that its "Newest line" hash is the PC's. Two machines appending to copies of one chain make two time-stamped continuations of the
++same record, and an outsider cannot tell which one is the record.
++
+ ## After it is running
+ 
+ One record only, and one machine per account. Once the server's status view reads healthy, on the PC double-click **`deploy\pc_handover.bat`** (it asks for administrator rights). It:
+diff --git a/scripts/hl_tick.py b/scripts/hl_tick.py
+index 7fc30b0..4c25a4a 100644
+--- a/scripts/hl_tick.py
++++ b/scripts/hl_tick.py
+@@ -204,7 +204,13 @@ def stack_n():
+ 
+ 
+ def ledger():
+-    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns."""
++    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns.
++    Only on the primary machine (audit Y03): until the PC is handed over its fund_tick writes the ledger, and a second writer here, on a
++    copy of the same chain, would fork the forward record into two time-stamped continuations. The primary switch is the one the
++    handover already sets for the owner's messages (APEX_TICK_MESSAGES=1, messages_here); copy state/ledger from the PC again just before
++    setting it (deploy/README.md)."""
++    if not messages_here():
++        return "off: not the primary machine (APEX_TICK_MESSAGES is not 1): the PC writes the ledger until it is handed over"
+     return limited("import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))", 15 * 60)
+ 
+ 
+diff --git a/tests/test_audit_y03_server_ledger_writer.py b/tests/test_audit_y03_server_ledger_writer.py
+new file mode 100644
+index 0000000..4641e2d
+--- /dev/null
++++ b/tests/test_audit_y03_server_ledger_writer.py
+@@ -0,0 +1,33 @@
++"""Audit Y03: one forward ledger, one writer. The server's hourly loop must not append to the hash-chained ledger before the PC hands over.
++
++deploy/README.md has the owner copy state/ (the ledger included) to the server, start every service, and only "once the server's status
++view reads healthy" run deploy/pc_handover.bat, which disables the PC's "APEX fund" task. In between, both scripts/fund_tick.py on the PC
++and scripts/hl_tick.py on the server ran ledger.run() every hour on their own copy: two chains with one prefix, each line time-stamped by
++DigiCert, Sectigo and OpenTimestamps, both verifying PASS. An outsider then holds two valid continuations of one forward record and cannot
++tell which is the record (a fork is also a free choice of the better one). The server now writes the ledger only where it is the primary
++machine: the same switch as the owner's messages, APEX_TICK_MESSAGES=1, set in the handover step (deploy/README.md, "Testnet")."""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "scripts"))
++
++import hl_tick as tick  # noqa: E402
++
++
++def test_the_server_does_not_write_the_ledger_before_the_handover(monkeypatch):
++    called = []
++    monkeypatch.setattr(tick, "limited", lambda code, limit_s=0: called.append(code) or "{}")
++    monkeypatch.delenv("APEX_TICK_MESSAGES", raising=False)
++    out = tick.ledger()
++    assert called == [] and "off" in str(out)
++
++
++def test_the_server_writes_the_ledger_once_it_is_the_primary(monkeypatch):
++    called = []
++    monkeypatch.setattr(tick, "limited", lambda code, limit_s=0: called.append(code) or "{}")
++    monkeypatch.setenv("APEX_TICK_MESSAGES", "1")
++    tick.ledger()
++    assert len(called) == 1 and "ledger.run()" in called[0]
+-- 
+2.43.0
+

@@ -1,0 +1,47 @@
+From fd9441d5dbcf673299f93cd216b5bedf5169c62b Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:23:21 +0000
+Subject: [PATCH 12/17] app A7: a missing testnet address no longer points the
+ owner to the mainnet setup
+
+On Testnet, an account the app could not find said it 'turns on when the mainnet account address is
+entered on Treasury > Go live'. It now says where the testnet address comes from and what to do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/app/static/v2/app.js | 1 +
+ tests/test_app_labels.py  | 8 ++++++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/apex/app/static/v2/app.js b/apex/app/static/v2/app.js
+index a02aa79..04e228c 100644
+--- a/apex/app/static/v2/app.js
++++ b/apex/app/static/v2/app.js
+@@ -581,6 +581,7 @@ function healthLine0() {
+ /* ------------------------------------------------------------------------------------------ pages */
+ const PAGES = {};
+ const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.venue || "account")}…</div>`
++  : A.notConnected && A.money === "testnet" ? `<div class="card">${nc(A.venue + " account", "The app finds the testnet account's address in the testnet copy's startup check (state/testnet_check/log.jsonl), and has none: the copy has not started on this PC, or its log is gone. Restart the testnet copy (System) and look again.")}</div>`   // audit A7: this used to send the owner to the mainnet setup
+   : A.notConnected ? `<div class="card">${nc(A.venue + " account", "Turns on when the mainnet account address is entered on Treasury › Go live. It is read publicly; no key is needed to watch it.")}<a href="#/treasury/golive">Open Treasury › Go live ›</a></div>`
+   : `<div class="card"><div class="err">${esc(A.venue || "The account")} could not be read: ${esc(A.error || "no answer yet")}</div></div>`;
+ const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", paper: "Paper (simulated)" }[UI.money]);
+diff --git a/tests/test_app_labels.py b/tests/test_app_labels.py
+index f9ff3c1..d0d3352 100644
+--- a/tests/test_app_labels.py
++++ b/tests/test_app_labels.py
+@@ -30,3 +30,11 @@ def test_a_runner_halt_is_not_called_reductions_only():
+     assert '"HALT: no orders"' in src and 'h.action === "mainnet.halt" ? "HALT: reductions only"' in src
+     guide = (APP / "guide.py").read_text(encoding="utf-8")
+     assert "on a testnet or paper runner HALT stops every order" in guide
++
++
++def test_a_missing_testnet_address_is_not_sent_to_the_mainnet_setup():
++    """Audit 2026-11-21, A7: with no testnet address found, Testnet pages said it turns on when the MAINNET address is entered."""
++    src = (APP / "static" / "v2" / "app.js").read_text(encoding="utf-8")
++    i = src.index("const accNote")
++    note = src[i:src.index("\n", src.index("A.notConnected ?", i))]
++    assert 'A.notConnected && A.money === "testnet"' in note and "state/testnet_check/log.jsonl" in note
+-- 
+2.43.0
+

@@ -1,0 +1,123 @@
+From e96f5efc3bfc66d283c597d72ac06ecfb2714485 Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:04:38 +0000
+Subject: [PATCH 01/17] E01: stress outage steps keep marking the book and its
+ funding
+
+An exchange outage skipped the whole step: funding during it was dropped
+and a horizon ending before the reopen showed no market loss, nor did the
+worst-point track the low inside the outage. The book is now marked and
+charged the scenario's funding while the venue is down; nothing trades,
+triggers or liquidates, and the reopen is treated as a gap for the stops.
+Research-only module; no runner reads it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/stress_committee.py   | 23 ++++++++++++++++-------
+ tests/test_audit_stress.py | 38 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+), 7 deletions(-)
+ create mode 100644 tests/test_audit_stress.py
+
+diff --git a/apex/stress_committee.py b/apex/stress_committee.py
+index eee6e4f..e7c052b 100644
+--- a/apex/stress_committee.py
++++ b/apex/stress_committee.py
+@@ -21,7 +21,7 @@ Part 1, stress
+       its distance EITHER way (exch_stops.fresh), so it only catches a fast move;
+     isolated legs lost at a 1/(2 x 3) move (stack_exec.ISO_LEV, HL_EDGE 37), the account liquidated at maintenance margin (half of initial at
+       each market's top leverage, margin_modes.json, else hl_hold.DEFAULT_LEV), auto-deleveraging of the winning side, an exchange outage
+-      (nothing trades, the move arrives as one gap), and the PC offline (no limit, no throttle, no funding stop, no fade exit, stops not reset).
++      (nothing trades or triggers, the book is still marked and pays funding, the reopen is a gap), and the PC offline (no limit, no throttle, no funding stop, no fade exit, stops not reset).
+   Slippage at exits: the recorded order books (data/hl/tape, the last hours) walked at the order's size times the scenario's depth cut,
+   plus the widened spread; with no tape, the square-root rule of hl_hold (one day's vol x root of the share of a day's volume).
+   Historical windows (March 2020, LUNA, FTX, August 2024, October 2025, where the PC's data covers them) two ways: today's weights through
+@@ -322,7 +322,7 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
+     anchor = {c: 1.0 for c in coins}
+     dist = {c: stop_distance(spec, w[c]) for c in coins}
+     live = {c: bool(exch) for c in coins}
+-    pending = {c: 0.0 for c in coins}
++    reopen_gap = False                                      # the venue was down: its first step up is a gap for the stops
+     run_against = {c: 0 for c in coins}
+     prints = max(1, math.ceil(se.FUNDING_STOP_PRINTS / shock.step_hours))
+     per_day = max(1, 24 // shock.step_hours)
+@@ -345,18 +345,27 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
+ 
+     for t in range(len(shock.ret)):
+         rt, ft = shock.ret.iloc[t], shock.fund.iloc[t]
+-        if not shock.up[t]:                                 # nothing trades; the move waits and arrives as one jump
++        if not shock.up[t]:                                 # nothing trades, triggers or is liquidated, but the book is still marked:
++            for c in coins:                                 # the move and the scenario's funding accrue (audit E01: they were dropped,
++                R = float(rt.get(c, 0.0) or 0.0)            # so an outage ending the horizon hid its loss), and the reopen is a gap
++                if n[c]:
++                    E += n[c] * R
++                    n[c] *= 1 + R
++                px[c] *= 1 + R
+             for c in coins:
+-                pending[c] += math.log1p(float(rt.get(c, 0.0) or 0.0))
++                if n[c]:
++                    E -= n[c] * float(ft.get(c, 0.0) or 0.0)
++            low = min(low, E)
++            reopen_gap = True
+             continue
+         pc = bool(shock.pc[t])
+         day = str(t // per_day)
+         if pc and halt.get("day") != day:                   # the loop's first look of a UTC day fixes the day's start, before the day moves
+             halt["day"], halt["day_start"] = day, E
+-        jump = bool(shock.gap[t]) or any(pending.values())
++        jump = bool(shock.gap[t]) or reopen_gap
++        reopen_gap = False
+         for c in coins:
+-            R = math.expm1(pending[c] + math.log1p(float(rt.get(c, 0.0) or 0.0)))
+-            pending[c] = 0.0
++            R = float(rt.get(c, 0.0) or 0.0)
+             p_new = px[c] * (1 + R)
+             if n[c] and live[c]:
+                 side = 1.0 if n[c] > 0 else -1.0
+diff --git a/tests/test_audit_stress.py b/tests/test_audit_stress.py
+new file mode 100644
+index 0000000..1fd45ce
+--- /dev/null
++++ b/tests/test_audit_stress.py
+@@ -0,0 +1,38 @@
++"""Outage accounting regressions; all inputs are synthetic, no files or venue."""
++import pandas as pd
++import pytest
++
++from apex import stress_committee as sc
++
++
++def run_path(returns, funding, up, weight=0.05):
++    book = {"weights": {"ALT": weight}, "parts": {"carry": {"ALT": weight}, "band": {}, "fade": {}}}
++    shock = sc.Shock("audit", "synthetic outage", pd.DataFrame({"ALT": returns}),
++                     pd.DataFrame({"ALT": funding}), up=up, pc=[False] * len(up))
++    return sc.simulate_shock(book, sc.books()["mainnet"], shock, sc.Liquidity(), exch=False)
++
++
++def test_terminal_outage_keeps_market_loss_and_no_execution():
++    result = run_path([-0.1, -0.1], [0, 0], [False, False])
++    assert result["loss"] == pytest.approx(0.0095)
++    assert result["worst"] == pytest.approx(0.0095)
++    assert result["slippage_pct"] == 0
++    assert result["pc_stop"] is None
++
++
++@pytest.mark.parametrize("weight,expected", [(0.05, 0.001), (-0.05, -0.001)])
++def test_outage_books_supplied_funding_with_position_sign(weight, expected):
++    result = run_path([0, 0], [0.01, 0.01], [False, False], weight)
++    assert result["loss"] == pytest.approx(expected)
++
++
++def test_reopening_does_not_double_book_outage_moves_or_drop_funding():
++    result = run_path([-0.1, -0.1, 0.1], [0.01, 0.01, 0], [False, False, True])
++    # Price loss .05 * (1 - .9*.9*1.1), funding .045*.01 + .0405*.01.
++    assert result["loss"] == pytest.approx(round(0.00545 + 0.000855, 4))
++
++
++def test_outage_recovery_retains_economic_low():
++    result = run_path([-0.2, 0.25, 0], [0, 0, 0], [False, False, True])
++    assert result["loss"] == 0
++    assert result["worst"] == pytest.approx(0.01)
+-- 
+2.43.0
+

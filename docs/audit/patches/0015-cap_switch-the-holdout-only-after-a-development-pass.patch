@@ -1,0 +1,116 @@
+From d19212987bc20b5f4f67ecb1df6ec3e69e0bdc0c Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:33:05 +0000
+Subject: [PATCH 15/17] cap_switch: the holdout only after a development pass,
+ once, recorded first (audit S12)
+
+HL_EDGE 111 registers 'holdout opened once'. run --open-holdout read the
+holdout whatever development said (it failed, t 1.13, on 2026-11-20) and
+recorded nothing. run_study now refuses without a development PASS, writes
+reports/cap_switch_holdouts_opened.txt before reading, and refuses a second
+opening. Development is unchanged. --open-holdout also takes the research
+queue's reading name, as the other studies do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/cap_switch.py             | 30 +++++++++++++++++++++++++++---
+ tests/test_audit_strategies.py | 26 ++++++++++++++++++++++++++
+ 2 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/apex/cap_switch.py b/apex/cap_switch.py
+index 7f3a300..db7fb4b 100644
+--- a/apex/cap_switch.py
++++ b/apex/cap_switch.py
+@@ -37,6 +37,7 @@ import pandas as pd
+ UNIVERSE = Path("data/universe")
+ OUT = Path("data/funding_raw")
+ REPORT = Path("reports/cap_switch.json")
++OPENED = Path("reports/cap_switch_holdouts_opened.txt")
+ URL = "https://data.binance.vision/data/futures/um/monthly/fundingRate/{s}/{s}-fundingRate-{m}.zip"
+ FIRST_MONTH = "2023-01"
+ SPLIT = pd.Timestamp("2025-07-01")
+@@ -188,10 +189,33 @@ def _load_bars(s: str) -> Optional[pd.DataFrame]:
+     return d.sort_index()
+ 
+ 
++def run_study(raw: Dict[str, pd.DataFrame], bars: Dict[str, pd.DataFrame], open_holdout: bool = False, opened: Path = OPENED) -> dict:
++    """Development always; the holdout only after a development PASS, once, with the opening written before it is read (HL_EDGE 111:
++    "Holdout opened once, judged the same way"). Audit 2026-11-21 (S12): `--open-holdout` used to read the holdout whatever development
++    said, and recorded nothing. Stricter only: development is unchanged."""
++    res = measure(raw, bars, holdout=False)
++    res["holdout"] = None
++    if not open_holdout:
++        return res
++    if res.get("verdict") != "PASS":
++        res["holdout"] = {"refused": "development did not pass, so the holdout stays locked"}
++        return res
++    opened = Path(opened)
++    if opened.exists() and "cap_switch" in opened.read_text(encoding="utf-8").split():
++        res["holdout"] = {"refused": f"opened before ({opened}); a second opening is not new evidence"}
++        return res
++    opened.parent.mkdir(parents=True, exist_ok=True)
++    with open(opened, "a", encoding="utf-8") as f:
++        f.write(f"cap_switch {pd.Timestamp.now(tz='UTC').isoformat(timespec='seconds')}\n")
++    res["holdout"] = measure(raw, bars, holdout=True)
++    return res
++
++
+ def main(argv=None) -> int:
+     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+     ap.add_argument("cmd", choices=["download", "run"])
+-    ap.add_argument("--open-holdout", action="store_true")
++    ap.add_argument("--open-holdout", nargs="?", const="cap_switch", default=None, choices=["cap_switch"],
++                    help="the research queue passes its reading name after it: 'cap_switch holdout cap_switch'")
+     a = ap.parse_args(argv)
+     symbols = sorted(p.stem for p in UNIVERSE.glob("*.parquet"))
+     if a.cmd == "download":
+@@ -199,9 +223,9 @@ def main(argv=None) -> int:
+         return 0
+     raw = {p.stem: pd.read_parquet(p) for p in OUT.glob("*.parquet")}
+     bars = {s: b for s in raw if (b := _load_bars(s)) is not None}
+-    res = measure(raw, bars, holdout=a.open_holdout)
++    res = run_study(raw, bars, open_holdout=bool(a.open_holdout))
+     REPORT.parent.mkdir(parents=True, exist_ok=True)
+-    path = REPORT.with_name(f"cap_switch_{res['period']}.json")
++    path = REPORT.with_name(f"cap_switch_{'holdout' if isinstance(res.get('holdout'), dict) and 'refused' not in res['holdout'] else res['period']}.json")
+     path.write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+     print(json.dumps(res, default=str)[:2000])
+     return 0
+diff --git a/tests/test_audit_strategies.py b/tests/test_audit_strategies.py
+index 3ba6b15..cd0fa74 100644
+--- a/tests/test_audit_strategies.py
++++ b/tests/test_audit_strategies.py
+@@ -75,3 +75,29 @@ def test_every_study_with_the_old_line_uses_the_shared_verdict():
+     from apex import crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched
+     for m in (crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched):
+         assert m.final_verdict is hl_more.final_verdict, m.__name__
++
++
++# ------------------------------------------------------------------------------------------------ S12
++def test_cap_switch_holdout_needs_a_development_pass_and_is_recorded_once(tmp_path, monkeypatch):
++    """HL_EDGE 111: 'Holdout opened once, judged the same way.' Before the fix, `run --open-holdout` read the holdout whatever development
++    said (development FAILED, t 1.13, on 2026-11-20), and wrote no record of the opening."""
++    from apex import cap_switch as cs
++    seen = []
++
++    def fake_measure(raw, bars, holdout=False):
++        seen.append(holdout)
++        return {"period": "holdout" if holdout else "development", "events": 5, "verdict": "FAIL" if not holdout else "PASS"}
++
++    monkeypatch.setattr(cs, "measure", fake_measure)
++    opened = tmp_path / "cap_switch_holdouts_opened.txt"
++    res = cs.run_study({}, {}, open_holdout=True, opened=opened)
++    assert seen == [False]                                           # development only: the holdout was never read
++    assert "refused" in res["holdout"] and not opened.exists()
++
++    seen.clear()
++    monkeypatch.setattr(cs, "measure", lambda raw, bars, holdout=False: (seen.append(holdout), {"period": "x", "events": 5, "verdict": "PASS"})[1])
++    res = cs.run_study({}, {}, open_holdout=True, opened=opened)
++    assert seen == [False, True] and opened.read_text(encoding="utf-8").split()[0] == "cap_switch"
++    seen.clear()
++    res = cs.run_study({}, {}, open_holdout=True, opened=opened)      # a second opening is refused and reads nothing
++    assert seen == [False] and "refused" in res["holdout"]
+-- 
+2.43.0
+

@@ -1,0 +1,236 @@
+From 9dd8a979a9582654a3db6bcd11b96ec5ec243f18 Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:11:38 +0000
+Subject: [PATCH 02/17] app A1: v2 page keeps no owner answers for view-only
+ links, never keeps links or the control log
+
+The v2 page kept every API answer in localStorage on one shelf. A view-only link opened later in the same
+browser loaded them all: the Phones answer (owner link with the owner token, team links, alert topic) and
+the control log, which Home's 'What happened' rendered to the viewer. Now only the owner keeps a copy, on
+its own shelf; /api/phone, /api/audit, /api/log, /api/account/raw and /api/latency are never kept; a
+view-only link keeps nothing and clears what it finds; a 401 clears the copy.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/app/static/v2/app.js     |  30 ++++++++--
+ tests/test_app_cache_roles.py | 100 ++++++++++++++++++++++++++++++++++
+ tests/test_audit_app_cache.py |  35 ++++++++++++
+ 3 files changed, 160 insertions(+), 5 deletions(-)
+ create mode 100644 tests/test_app_cache_roles.py
+ create mode 100644 tests/test_audit_app_cache.py
+
+diff --git a/apex/app/static/v2/app.js b/apex/app/static/v2/app.js
+index 02b8865..7bd5bc6 100644
+--- a/apex/app/static/v2/app.js
++++ b/apex/app/static/v2/app.js
+@@ -91,19 +91,38 @@ function slim(k, body) {                                  // what the pages read
+     curves: {}, full: body.full ? { ok: body.full.ok, error: body.full.error, attribution: body.full.attribution } : body.full,
+     benchmark: body.benchmark ? { since: body.benchmark.since, btc: body.benchmark.btc, btc_return: body.benchmark.btc_return } : body.benchmark };
+ }
++// Audit 2026-11-21 (A1): the copy used to be one shelf for every link opened in this browser, so a view-only link opened on a phone the
++// owner had used loaded the owner's answers (the Phones page with the owner link, the control log on Home, unmasked accounts), and the
++// owner link itself sat in localStorage. Now: only the owner's link keeps a copy, on its own shelf; answers that carry links, tokens,
++// raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
++// (401: a link that was replaced or removed) clears the copy too.
++const CACHE_NS = "apex2.c.owner:";
++const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency)(\?|$)/;
+ function saveCache(k, body) {
+-  if (VIEWER && /^\/api\/(audit|log)\b/.test(k)) return;
++  if (VIEWER || NEVER_KEPT.test(k)) return;
+   try {
+     const s = JSON.stringify({ at: Date.now(), body: slim(k, body) });
+-    if (s.length <= CACHE_MAX) localStorage.setItem("apex2.c:" + k, s);
++    if (s.length <= CACHE_MAX) localStorage.setItem(CACHE_NS + k, s);
++  } catch (e) { }
++}
++function purgeCache(keep) {                               // every kept answer (old shelf "apex2.c:" included) but the shelf named
++  try {
++    const drop = [];
++    for (let i = 0; i < localStorage.length; i++) {
++      const name = localStorage.key(i);
++      if (name && name.startsWith("apex2.c") && !(keep && name.startsWith(keep) && !NEVER_KEPT.test(name.slice(keep.length)))) drop.push(name);
++    }
++    for (const name of drop) localStorage.removeItem(name);
+   } catch (e) { }
+ }
+ function loadCache() {
++  purgeCache(VIEWER ? null : CACHE_NS);
++  if (VIEWER) return;
+   try {
+     for (let i = 0; i < localStorage.length; i++) {
+       const name = localStorage.key(i);
+-      if (!name || !name.startsWith("apex2.c:")) continue;
+-      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(8)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
++      if (!name || !name.startsWith(CACHE_NS) || NEVER_KEPT.test(name.slice(CACHE_NS.length))) continue;
++      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(CACHE_NS.length)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
+     }
+   } catch (e) { }
+ }
+@@ -115,6 +134,7 @@ async function api(path, params) {
+   const q = params ? "?" + new URLSearchParams(params).toString() : "";
+   const r = await fetch(path + q, { headers: { "X-APEX-Token": TOKEN }, cache: "no-store" });
+   const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
++  if (r.status === 401) purgeCache(null);                 // this page's link no longer opens the app: nothing it kept may be shown again
+   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+   return body;
+ }
+@@ -660,7 +680,7 @@ function eventsHtml() {
+   const rd = rn ? D("/api/runner", { name: rn }) : null;
+   for (const c of ((rd && rd.cycles) || []).slice(0, 8)) ev.push({ t: tms(c.ran), x: `${runnerLabel(rn)}: ${c.status || "pass"}${c.orders ? `, ${c.orders} orders` : ""}${c.failed ? `, ${c.failed} failed` : ""}${c.reason ? ` (${c.reason})` : ""}`, warn: !!c.failed });
+   if (UI.money === "live") for (const j of (((D("/api/mainnet") || {}).book || {}).journal || [])) ev.push({ t: tms(j.ran), x: `Mainnet pass: ${j.status || "?"}`, warn: /error|refused/.test(j.status || "") });
+-  for (const a of ((D("/api/audit", { n: 40 }) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
++  for (const a of (((!VIEWER && D("/api/audit", { n: 40 })) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
+   ev.sort((a, b) => (b.t || 0) - (a.t || 0));
+   if (!ev.length) return `<div class="muted small">No passes or controls on record yet for this money.</div>`;
+   return `<div class="events">${ev.slice(0, 8).map((e) => `<div class="ev"><span class="t ${e.warn ? "warn-t" : ""}">${isNum(e.t) ? new Date(e.t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–"}</span><span class="x">${esc(e.x)}</span></div>`).join("")}</div>
+diff --git a/tests/test_app_cache_roles.py b/tests/test_app_cache_roles.py
+new file mode 100644
+index 0000000..b31d633
+--- /dev/null
++++ b/tests/test_app_cache_roles.py
+@@ -0,0 +1,100 @@
++"""The v2 page's kept copy (localStorage) never carries the owner's answers into a view-only session, and never keeps links or tokens.
++
++Audit 2026-11-21, finding A1 (first reported by the earlier GPT pass, docs/audit/codex/test_audit_app_cache.py): every API answer the owner's
++page read, /api/phone with the owner link and the team links among them, was kept in localStorage under one shelf, and a view-only link
++opened later in the same browser loaded it all (Home's "What happened" listed the owner's control log). The page's own functions are run in
++Node against a fake localStorage; the app is never started. Skipped where Node is not installed.
++"""
++import json
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++APP_JS = Path(__file__).resolve().parents[1] / "apex/app/static/v2/app.js"
++NET = "/* ------------------------------------------------------------------------------------------ network:"
++
++
++def _node():
++    for c in (shutil.which("node"), "/usr/bin/node", "/opt/node22/bin/node"):
++        if c and Path(c).exists():
++            return c
++    pytest.skip("Node is required to run the page's storage functions")
++
++
++def _cache_src() -> str:
++    s = APP_JS.read_text(encoding="utf-8")
++    return s[s.index("function slim("):s.index(NET)]
++
++
++def _api_src() -> str:
++    s = APP_JS.read_text(encoding="utf-8")
++    return s[s.index("async function api("):s.index("async function post(")]
++
++
++PRELUDE = r'''
++const assert = require('node:assert/strict');
++function storage(entries) {
++  const items = new Map(entries);
++  return {items, get length() {return items.size}, key(i) {return [...items.keys()][i] ?? null},
++    getItem(k) {return items.has(k) ? items.get(k) : null}, setItem(k, v) {items.set(k, String(v))}, removeItem(k) {items.delete(k)}};
++}
++const SECRET = JSON.stringify({at: 1, body: {owner: {url: 'https://pc.ts.net/?t=OWNER-SECRET'}}});
++const AUDIT = JSON.stringify({at: 1, body: {audit: [{action: 'mainnet.halt', ok: true}]}});
++const OVER = JSON.stringify({at: 1, body: {health: {bad: []}}});
++function run(viewer, entries) {
++  const localStorage = storage(entries);
++  const DATA = {}, VIEWER = viewer, CACHE_MAX = 900000;
++  eval(CACHE);
++  return {localStorage, DATA, saveCache, loadCache, purgeCache: typeof purgeCache === 'function' ? purgeCache : null};
++}
++'''
++
++
++def _run(script: str, extra: str = "") -> None:
++    src = "const CACHE = " + json.dumps(_cache_src()) + ";\n" + extra + PRELUDE + script
++    r = subprocess.run([_node(), "-e", src], capture_output=True, text=True, timeout=60)
++    assert r.returncode == 0, r.stderr[-2000:]
++
++
++def test_a_view_only_link_loads_and_keeps_nothing_of_the_owners():
++    _run(r'''
++const legacy = [['apex2.c:/api/phone', SECRET], ['apex2.c:/api/audit?n=40', AUDIT], ['apex2.c.owner:/api/overview', OVER], ['apex2.money', '"live"']];
++const v = run(true, legacy);
++v.loadCache();
++assert.deepEqual(v.DATA, {}, 'a view-only link must not load what an owner session kept');
++assert.deepEqual([...v.localStorage.items.keys()], ['apex2.money'], 'every kept answer is cleared; preferences stay');
++for (const p of ['/api/overview', '/api/desk', '/api/phone']) v.saveCache(p, {x: 1});
++assert.deepEqual([...v.localStorage.items.keys()], ['apex2.money'], 'a view-only link keeps no answer on the device');
++''')
++
++
++def test_the_owner_keeps_ordinary_answers_but_never_links_tokens_or_the_control_log():
++    _run(r'''
++const o = run(false, [['apex2.c:/api/overview', OVER], ['apex2.c.owner:/api/phone', SECRET], ['apex2.c.owner:/api/overview', OVER]]);
++o.loadCache();
++assert.ok(o.DATA['/api/overview'] && o.DATA['/api/overview'].cached, 'the owner still opens from the kept copy');
++assert.equal(o.DATA['/api/phone'], undefined, 'a kept Phones answer is never loaded');
++assert.equal(o.localStorage.items.has('apex2.c:/api/overview'), false, 'the old shared shelf is cleared');
++for (const p of ['/api/phone', '/api/audit?n=40', '/api/audit?n=300', '/api/log?name=x', '/api/account/raw', '/api/latency']) o.saveCache(p, {token: 'OWNER-SECRET'});
++const kept = [...o.localStorage.items.entries()].map(([k, v]) => k + v).join('\n');
++assert.equal(kept.includes('OWNER-SECRET'), false, 'links, tokens and the control log stay in page memory only: ' + kept);
++o.saveCache('/api/desk', {live: {equity: 1}});
++assert.ok(o.localStorage.items.has('apex2.c.owner:/api/desk'));
++''')
++
++
++def test_a_refused_link_clears_the_kept_copy():
++    api = _api_src()
++    _run(r'''
++const o = run(false, [['apex2.c.owner:/api/desk', OVER], ['apex2.money', '"live"']]);
++globalThis.localStorage = o.localStorage;
++globalThis.purgeCache = o.purgeCache;
++const TOKEN = 'old';
++globalThis.fetch = async () => ({ok: false, status: 401, json: async () => ({error: 'unauthorized'})});
++eval(API);
++api('/api/desk').then(() => assert.fail('a 401 must throw'), () => {
++  assert.deepEqual([...o.localStorage.items.keys()], ['apex2.money'], 'a 401 clears every kept answer');
++}).catch((e) => { console.error(e); process.exit(1); });
++''', extra="const API = " + json.dumps(api) + ";\n")
+diff --git a/tests/test_audit_app_cache.py b/tests/test_audit_app_cache.py
+new file mode 100644
+index 0000000..5d02d5f
+--- /dev/null
++++ b/tests/test_audit_app_cache.py
+@@ -0,0 +1,35 @@
++"""Run the browser cache functions against synthetic storage; never start the app. From the earlier GPT audit pass (docs/audit/codex), finding A1."""
++import json
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++
++def test_api_responses_never_persist_or_cross_sessions():
++    node = shutil.which("node")
++    if not node:
++        pytest.skip("Node is required for the browser storage regression")
++    source = (Path(__file__).parents[1] / "apex/app/static/v2/app.js").read_text(encoding="utf-8")
++    cache = source[source.index("function saveCache("):source.index("/* ------------------------------------------------------------------------------------------ network:")]
++    script = r'''
++const assert = require('node:assert/strict');
++const items = new Map([
++  ['apex2.c:/api/phone', JSON.stringify({at: 1, body: {owner_url: 'synthetic-secret'}})],
++  ['apex2.c:/api/desk', JSON.stringify({at: 1, body: {raw: 'owner-only'}})],
++  ['apex2.money', '"paper"'],
++]);
++const localStorage = {get length() {return items.size}, key(i) {return [...items.keys()][i]},
++ getItem(k) {return items.get(k) ?? null}, setItem(k,v) {items.set(k,v)}, removeItem(k) {items.delete(k)}};
++const DATA = {}, VIEWER = true, CACHE_MAX = 900000, slim = (k,b) => b;
++eval(CACHE);
++loadCache();
++assert.deepEqual(DATA, {}, 'viewer must not load privileged data from a previous owner session');
++assert.equal([...items.keys()].some(k => k.startsWith('apex2.c:')), false, 'legacy answers must be purged');
++assert.equal(items.get('apex2.money'), '"paper"', 'preferences must survive');
++for (const path of ['/api/phone', '/api/desk', '/api/audit', '/api/overview']) saveCache(path, {token: 'synthetic-secret'});
++assert.equal(items.size, 1, 'API answers must remain in page memory only');
++'''
++    result = subprocess.run([node, "-e", "const CACHE = " + json.dumps(cache) + ";\n" + script], capture_output=True, text=True)
++    assert result.returncode == 0, result.stderr
+-- 
+2.43.0
+

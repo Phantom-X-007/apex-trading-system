@@ -1,0 +1,3131 @@
+diff --git a/apex/app/guide.py b/apex/app/guide.py
+index ed9d8a8..6c0c457 100644
+--- a/apex/app/guide.py
++++ b/apex/app/guide.py
+@@ -399,8 +399,8 @@ V2_GUIDE: Dict[str, dict] = {
+             ["Exchange stop on every leg", "A protective order for each position, resting on the exchange, so it works while this PC is off. 'on' is good. The percentage is how far from the price it sits; it is wide on purpose so a normal day does not close single positions."],
+             ["Stops sized by weight", "Live only. Off means every stop sits at the same distance. On means each stop sits closer for bigger positions, so that one position cannot lose more than the stated share of the account (never nearer than 10 percent from the price). It is shown for reading only: the owner changes it outside this app, and this app has no control for it."],
+             ["PC clock against Hyperliquid's", "Orders carry a time that the exchange checks. A clock that is more than a few seconds out can make it refuse orders. Plus means this PC is ahead."],
+-            ["Stop everything", "HALT stops new orders and still allows reductions. FLATTEN closes every position and holds the book flat. Each asks you first, and FLATTEN asks you to type a phrase. Lift undoes it."],
+-            ["Exposure", "Leverage (everything held against the account), gross, net, margin used and the largest positions as a share of the account. Real money is capped at 2x and 25 percent in one coin."],
++            ["Stop everything", "On the real-money account HALT stops new orders and still allows reductions; on a testnet or paper runner HALT stops every order, and the runner's own drawdown and day-loss flattens still fire. FLATTEN closes every position and holds the book flat. Each asks you first, and FLATTEN asks you to type a phrase. Lift undoes it."],
++            ["Exposure", "Leverage (everything held against the account), gross, net, margin used and the largest positions as a share of the account. Real money is capped at 2x and 5 percent in one coin."],
+             ["Execution costs", "What trading really costs: the fee, how far fills land from the middle price (slippage), and how often orders took the price instead of waiting."],
+             ["Liquidity", "Testnet only. Each position against the order book: how much of it could be closed in one order now. Below 100 percent means the book is thinner than the position."],
+         ],
+diff --git a/apex/app/server.py b/apex/app/server.py
+index 0213ed1..3de7e5e 100644
+--- a/apex/app/server.py
++++ b/apex/app/server.py
+@@ -301,6 +301,14 @@ class Handler(BaseHTTPRequestHandler):
+                 return v
+         return ""
+ 
++    def _same_session(self, header_tok: str) -> bool:
++        """The page's token (the X-APEX-Token header) is the link this browser last opened (the cookie), when it carries one.
++        Audit 2026-11-21, A3: the page embeds its token, and the phone's service worker serves a kept page when the PC is slow, so on a
++        phone where the owner once opened the app and a team link was opened since, a kept owner page could act with the owner's token in
++        a browser that now holds a team link. A page whose token is not the cookie's is answered 401: reopening the link fixes it."""
++        ck = self._cookie_token()
++        return not ck or hmac.compare_digest(ck.encode(), header_tok.encode())
++
+     def _ok(self, t: str) -> bool:
+         return bool(t) and hmac.compare_digest(t.encode(), self.server.token.encode())
+ 
+@@ -405,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
+             hrole = self._role(self.headers.get("X-APEX-Token", ""))
+             if not hrole:
+                 return self._json(401, {"error": "unauthorized"})
++            if not self._same_session(self.headers.get("X-APEX-Token", "")):
++                return self._json(401, {"error": "another APEX link was opened in this browser since this page loaded: reload the page or open your link again"})
+             if url.path == "/api/phone":                     # carries the links: owner only
+                 if hrole != "owner":
+                     return self._json(403, {"error": "view-only link"})
+@@ -412,7 +422,10 @@ class Handler(BaseHTTPRequestHandler):
+             if url.path in OWNER_ONLY and hrole != "owner":
+                 return self._json(403, {"error": "view-only link"})
+             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
+-                return ST.serve(self)
++                if hrole == "owner":
++                    return ST.serve(self)
++                tok = self.headers.get("X-APEX-Token", "")        # a team link: masked as ?once=1 is, and ended once the link is removed
++                return ST.serve(self, view=lambda snap: for_viewer("/api/stream", snap), still_ok=lambda: self._role(tok) == "viewer")
+             fn = self.server.routes.get(url.path)
+             if fn is None:
+                 return self._json(404, {"error": "not found"})
+@@ -456,6 +469,9 @@ class Handler(BaseHTTPRequestHandler):
+         prole = self._role(self.headers.get("X-APEX-Token", ""))
+         if not prole:
+             return self._json(401, {"ok": False, "error": "unauthorized"})
++        if not self._same_session(self.headers.get("X-APEX-Token", "")):
++            C.audit({"action": "stale_page.refused", "path": self.path[:200], "ok": False, "error": "page token is not the browser's link", "client": self._who()})
++            return self._json(401, {"ok": False, "error": "another APEX link was opened in this browser since this page loaded: reload the page or open your link again"})
+         if prole != "owner":                                 # team links look, they never act
+             C.audit({"action": "view_only.refused", "path": self.path, "ok": False, "error": "view-only link", "client": self._who()})
+             return self._json(403, {"ok": False, "error": "This is a view-only link: only the owner can change anything."})
+diff --git a/apex/app/static/app.js b/apex/app/static/app.js
+index e1b6b51..de27b24 100644
+--- a/apex/app/static/app.js
++++ b/apex/app/static/app.js
+@@ -1086,7 +1086,7 @@ pages.golive = async () => {
+         ["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
+         ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true],
+         ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
+-        ["Leverage and size caps", "At most 2x gross leverage, 25% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
++        ["Leverage and size caps", "At most 2x gross leverage, 5% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
+         ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true],
+         ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
+         ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
+@@ -1801,7 +1801,7 @@ pages.desk = async (arg, local) => {
+       <section class="hud panel"><div class="panel-head"><h2>Exposure</h2><span class="hint">${num(R.positions, 0)} perp positions</span></div>
+         <div class="hero-row risk-row"><div><span>Leverage</span><b class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</b><i>gross ÷ equity · ${!real && R.gear ? `running at ${num(R.gear, 0)}x the stack's base size (your setting); real money is capped at 2x` : "the cap is 2x"}</i></div><div><span>Gross</span><b>${money(R.gross, 0)}</b></div><div><span>Net</span><b>${signed$(R.net, 0)}</b><i>long ${money(R.longs, 0)} · short ${money(R.shorts, 0)}</i></div><div><span>Margin used</span><b>${money(R.margin_used, 0)}</b><i>${isNum(R.margin_used) && R.equity ? `${(R.margin_used / R.equity * 100).toFixed(1)}% of equity${isNum(R.available) ? ` · ${money(R.available, 0)} available` : ""}` : ""}</i></div></div>
+         <h3 style="margin:16px 0 8px">Largest positions</h3><div class="conc">${(R.top || []).map((p) => `<div class="conc-row"><b>${esc(p.coin)}</b> <span class="dir open ${p.side}">${p.side}</span><span class="conc-bar"><span class="${p.side}" style="width:${((p.share || 0) * 100).toFixed(1)}%"></span></span><span class="conc-v">${money(p.value, 0)} <i>${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</i></span></div>`).join("") || (posUnknown ? '<div class="empty">Not known: the open positions could not be read just now.</div>' : '<div class="empty">No open positions.</div>')}</div>
+-        <p class="small muted" style="margin:8px 0 0">The real-money cap is 25% of equity in one coin.</p></section>
++        <p class="small muted" style="margin:8px 0 0">The real-money cap is 5% of equity in one coin.</p></section>
+       <section class="hud panel"><div class="panel-head"><h2>Nearest liquidation</h2><span class="hint">how far the price must move against a position before the exchange closes it</span></div>
+         ${table([{ h: "Position", f: (r) => `<b>${esc(r.coin)}</b> <span class="dir open ${r.side}">${r.side}</span>` }, { h: "Mark", n: 1, f: (r) => fpx(r.mark) }, { h: "Liquidation", n: 1, f: (r) => fpx(r.liq) }, { h: "Distance", n: 1, f: (r) => `<b class="${r.dist < 0.15 ? "down" : r.dist < 0.3 ? "" : "up"}">${(r.dist * 100).toFixed(1)}%</b>` }], R.liquidation || [], { empty: posUnknown ? "Not known: the open positions could not be read just now." : "No liquidation prices: positions are well covered or the account is flat." })}</section>
+       <section class="hud panel"><div class="panel-head"><h2>Liquidity</h2><span class="hint">each position against its market's order book, within 0.9% of the price</span></div><div id="dk-liq">${real ? '<div class="empty" id="dk-liq-mainnet">Not read for the mainnet account: this check reads the testnet\'s order books. Mainnet\'s books are on Go live, under Mainnet liquidity.</div>' : '<div class="small muted">Reading the order books…</div>'}</div></section>
+diff --git a/apex/app/static/v2/DATA_MAP.md b/apex/app/static/v2/DATA_MAP.md
+index cbfbb9e..ca2560c 100644
+--- a/apex/app/static/v2/DATA_MAP.md
++++ b/apex/app/static/v2/DATA_MAP.md
+@@ -101,7 +101,7 @@ Stat arb and estate records arrive inside `/api/strategies` (`rows[].forward`),
+ | Stop everything | `/api/runners`, `/api/mainnet` | flags; actions `runner.halt/flatten` or `mainnet.halt/flatten` |
+ 
+ Limits not served as numbers are shown with a "rule" mark and their source: the stack runners' 25% / −8% day and
+-hl_core's 10% / −3% (as the classic page states them), and mainnet's 2x gross / 25% a coin / 80% margin (apex/live/mainnet.py).
++hl_core's 10% / −3% (as the classic page states them), and mainnet's 2x gross / 5% a coin / 80% margin (apex/live/mainnet.py).
+ 
+ ## Treasury
+ 
+diff --git a/apex/app/static/v2/app.js b/apex/app/static/v2/app.js
+index 02b8865..04e228c 100644
+--- a/apex/app/static/v2/app.js
++++ b/apex/app/static/v2/app.js
+@@ -91,19 +91,38 @@ function slim(k, body) {                                  // what the pages read
+     curves: {}, full: body.full ? { ok: body.full.ok, error: body.full.error, attribution: body.full.attribution } : body.full,
+     benchmark: body.benchmark ? { since: body.benchmark.since, btc: body.benchmark.btc, btc_return: body.benchmark.btc_return } : body.benchmark };
+ }
++// Audit 2026-11-21 (A1): the copy used to be one shelf for every link opened in this browser, so a view-only link opened on a phone the
++// owner had used loaded the owner's answers (the Phones page with the owner link, the control log on Home, unmasked accounts), and the
++// owner link itself sat in localStorage. Now: only the owner's link keeps a copy, on its own shelf; answers that carry links, tokens,
++// raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
++// (401: a link that was replaced or removed) clears the copy too.
++const CACHE_NS = "apex2.c.owner:";
++const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency)(\?|$)/;
+ function saveCache(k, body) {
+-  if (VIEWER && /^\/api\/(audit|log)\b/.test(k)) return;
++  if (VIEWER || NEVER_KEPT.test(k)) return;
+   try {
+     const s = JSON.stringify({ at: Date.now(), body: slim(k, body) });
+-    if (s.length <= CACHE_MAX) localStorage.setItem("apex2.c:" + k, s);
++    if (s.length <= CACHE_MAX) localStorage.setItem(CACHE_NS + k, s);
++  } catch (e) { }
++}
++function purgeCache(keep) {                               // every kept answer (old shelf "apex2.c:" included) but the shelf named
++  try {
++    const drop = [];
++    for (let i = 0; i < localStorage.length; i++) {
++      const name = localStorage.key(i);
++      if (name && name.startsWith("apex2.c") && !(keep && name.startsWith(keep) && !NEVER_KEPT.test(name.slice(keep.length)))) drop.push(name);
++    }
++    for (const name of drop) localStorage.removeItem(name);
+   } catch (e) { }
+ }
+ function loadCache() {
++  purgeCache(VIEWER ? null : CACHE_NS);
++  if (VIEWER) return;
+   try {
+     for (let i = 0; i < localStorage.length; i++) {
+       const name = localStorage.key(i);
+-      if (!name || !name.startsWith("apex2.c:")) continue;
+-      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(8)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
++      if (!name || !name.startsWith(CACHE_NS) || NEVER_KEPT.test(name.slice(CACHE_NS.length))) continue;
++      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(CACHE_NS.length)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
+     }
+   } catch (e) { }
+ }
+@@ -115,6 +134,7 @@ async function api(path, params) {
+   const q = params ? "?" + new URLSearchParams(params).toString() : "";
+   const r = await fetch(path + q, { headers: { "X-APEX-Token": TOKEN }, cache: "no-store" });
+   const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
++  if (r.status === 401) purgeCache(null);                 // this page's link no longer opens the app: nothing it kept may be shown again
+   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+   return body;
+ }
+@@ -535,7 +555,8 @@ function haltTarget() {                                   // which HALT the swit
+ function haltButton(cls) {
+   const h = haltTarget();
+   if (!h || VIEWER) return "";
+-  return act(h.action, h.params, h.on ? "HALTED · lift" : "HALT", `${cls} ${h.on ? "on" : ""}`, `title="${h.on ? "Halted: no new orders. Press to lift the halt." : "Reductions only: no new orders from the next pass. Asks you first."}"`);
++  const what = h.action === "mainnet.halt" ? "no new orders, reductions still go" : "no orders at all from this runner, its own limit flattens still fire";   // audit A5: a runner's HALT holds every order
++  return act(h.action, h.params, h.on ? "HALTED · lift" : "HALT", `${cls} ${h.on ? "on" : ""}`, `title="${h.on ? `Halted: ${what}. Press to lift the halt.` : `HALT: ${what}, from the next pass. Asks you first.`}"`);
+ }
+ 
+ /* ------------------------------------------------------------------------------------------ health in one line until something is wrong */
+@@ -560,6 +581,7 @@ function healthLine0() {
+ /* ------------------------------------------------------------------------------------------ pages */
+ const PAGES = {};
+ const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.venue || "account")}…</div>`
++  : A.notConnected && A.money === "testnet" ? `<div class="card">${nc(A.venue + " account", "The app finds the testnet account's address in the testnet copy's startup check (state/testnet_check/log.jsonl), and has none: the copy has not started on this PC, or its log is gone. Restart the testnet copy (System) and look again.")}</div>`   // audit A7: this used to send the owner to the mainnet setup
+   : A.notConnected ? `<div class="card">${nc(A.venue + " account", "Turns on when the mainnet account address is entered on Treasury › Go live. It is read publicly; no key is needed to watch it.")}<a href="#/treasury/golive">Open Treasury › Go live ›</a></div>`
+   : `<div class="card"><div class="err">${esc(A.venue || "The account")} could not be read: ${esc(A.error || "no answer yet")}</div></div>`;
+ const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", paper: "Paper (simulated)" }[UI.money]);
+@@ -660,7 +682,7 @@ function eventsHtml() {
+   const rd = rn ? D("/api/runner", { name: rn }) : null;
+   for (const c of ((rd && rd.cycles) || []).slice(0, 8)) ev.push({ t: tms(c.ran), x: `${runnerLabel(rn)}: ${c.status || "pass"}${c.orders ? `, ${c.orders} orders` : ""}${c.failed ? `, ${c.failed} failed` : ""}${c.reason ? ` (${c.reason})` : ""}`, warn: !!c.failed });
+   if (UI.money === "live") for (const j of (((D("/api/mainnet") || {}).book || {}).journal || [])) ev.push({ t: tms(j.ran), x: `Mainnet pass: ${j.status || "?"}`, warn: /error|refused/.test(j.status || "") });
+-  for (const a of ((D("/api/audit", { n: 40 }) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
++  for (const a of (((!VIEWER && D("/api/audit", { n: 40 })) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
+   ev.sort((a, b) => (b.t || 0) - (a.t || 0));
+   if (!ev.length) return `<div class="muted small">No passes or controls on record yet for this money.</div>`;
+   return `<div class="events">${ev.slice(0, 8).map((e) => `<div class="ev"><span class="t ${e.warn ? "warn-t" : ""}">${isNum(e.t) ? new Date(e.t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–"}</span><span class="x">${esc(e.x)}</span></div>`).join("")}</div>
+@@ -1014,7 +1036,7 @@ PAGES.risk = {
+     prot.push(clockProt(a2, a2m));
+     // stop everything
+     const h = haltTarget();
+-    const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : "HALT: reductions only", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
++    const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
+       <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
+       : `<div class="muted small">Reading which runner this money trades…</div>`;
+     const flags = (o.flags || []).length ? `<div class="small">In force now: ${o.flags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
+@@ -2200,7 +2222,7 @@ function goliveHtml() {
+         { h: "Cover", n: 1, f: (r) => `<b class="${r.cover >= 5 ? "up" : r.cover >= 1 ? "" : "down"}">${r.cover >= 10 ? Math.round(r.cover).toLocaleString("en-US") : num(r.cover, 1)}x</b>` }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(1) + " bp" : DASH) }], L.thinnest || [])}`;
+   const shutoffs = [["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
+     ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true], ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
+-    ["Leverage and size caps", "At most 2x gross leverage, 25% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
++    ["Leverage and size caps", "At most 2x gross leverage, 5% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
+     ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true], ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
+     ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
+     ["A fault mid-flight", "If Hyperliquid does not answer, or the testnet twin misses its hour, the real account holds: stops keep running, nothing new is traded, and your phone is told after 15 minutes. If something real changes (the API wallet is removed, the account mode changes) it disarms and alerts you at once.", true],
+@@ -2433,7 +2455,7 @@ function deskRiskHtml() {
+       <section class="kpis">${kpi("Leverage", `<span class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</span>`, `gross ÷ equity · ${!real && R0.gear ? `running at ${num(R0.gear, 0)}x the stack's base size (your setting); real money is capped at 2x` : "the cap is 2x"}`)}
+         ${kpi("Gross", money(R0.gross, 0))}${kpi("Net", signed$(R0.net, 0), `long ${money(R0.longs, 0)} · short ${money(R0.shorts, 0)}`)}${kpi("Margin used", money(R0.margin_used, 0), isNum(R0.margin_used) && R0.equity ? `${(R0.margin_used / R0.equity * 100).toFixed(1)}% of equity${isNum(R0.available) ? ` · ${money(R0.available, 0)} available` : ""}` : "")}</section>
+       <h2>Largest positions</h2>${(R0.top || []).map((p) => line(`<b>${esc(p.coin)}</b> ${sidePill(p.side)}<div class="bar"><i style="width:${((p.share || 0) * 100).toFixed(1)}%"></i></div>`, `${money(p.value, 0)} <span class="small muted">${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</span>`)).join("") || `<div class="muted small">${posUnknown ? "Not known: the open positions could not be read just now." : X.mine ? "No open positions." : "The desk is reading the other account just now."}</div>`}
+-      <span class="small muted">The real-money cap is 25% of equity in one coin.</span>${s}</section>
++      <span class="small muted">The real-money cap is 5% of equity in one coin.</span>${s}</section>
+     <section class="card"><h2>Execution costs <span class="aside small muted">${esc(PT)}</span></h2>${line("Fees", isNum(Xe.fee_bp) ? Xe.fee_bp.toFixed(2) + " bp of traded value" : DASH)}${line("Slippage vs mid", isNum(SL.mean_bp) ? `${SL.mean_bp.toFixed(2)} bp <span class="small muted">average of ${SL.n} orders</span>` : real ? "measured on mainnet from its first week" : "not recorded yet")}
+       ${line("Took liquidity", isNum(Xe.taker_share) ? Math.round(Xe.taker_share * 100) + "% of fills paid the taker fee" : DASH)}${line("Traded", `${money(Xe.notional, 0)} <span class="small muted">${num(Xe.fills || 0, 0)} fills · avg ${money(Xe.avg_fill_usd, 0)}</span>`)}
+       <span class="small muted">When real money starts, its first week is compared with these numbers: if real costs run well above them, shares stay small until they come down.</span></section></div>
+diff --git a/apex/app/static/v2/live.css b/apex/app/static/v2/live.css
+index a0c3619..271b263 100644
+--- a/apex/app/static/v2/live.css
++++ b/apex/app/static/v2/live.css
+@@ -21,7 +21,7 @@
+ .lv-item:hover { background: var(--hover); color: var(--text); }
+ .lv-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--soft); min-height: 22px; padding: 0 4px; }
+ /* the state keeps one width as its age ticks ("0 s" to "12 s"), so the countdowns after it never shift (2026-11-21) */
+-.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 17.5ch; letter-spacing: .01em; }
++.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 17.5ch; flex-shrink: 0; letter-spacing: .01em; }
+ .lv-state.ok { color: var(--text); } .lv-state.warn { color: var(--warn); } .lv-state.bad { color: var(--down); } .lv-state.pause { color: var(--info); }
+ .lv-cd { font-variant-numeric: tabular-nums; color: var(--soft); }
+ .lv-hint { color: var(--muted); margin-left: auto; }
+diff --git a/apex/app/static/v2/live.js b/apex/app/static/v2/live.js
+index c89aa49..8d0d3ef 100644
+--- a/apex/app/static/v2/live.js
++++ b/apex/app/static/v2/live.js
+@@ -200,19 +200,26 @@
+       r.last = mid;
+     }
+   }
++  // The pill's colour and words for a snapshot. Audit 2026-11-21 (A4): a poller that had never read a price (mids_at null: the exchange
++  // unreachable since the app started) showed a green, pulsing "LIVE · updated 1 s ago", since only an old price turned it amber.
++  function pillState(s, net, gotAt, beatAt, t, mode) {
++    const age = gotAt ? t - gotAt : null, beat = Math.max(gotAt, beatAt);
++    const midsAt = (s.mids_at || {})[net || "mainnet"];
++    const dead = !beat || t - beat > DEAD_MS, none = !isNum(midsAt), old = !none && t - midsAt > STALE_MS * 2;
++    const k = dead ? "bad" : age > STALE_MS || none || old ? "warn" : "ok";
++    let text = `${dead ? "OFFLINE" : none ? "NO PRICES" : mode === "poll" ? "POLLING" : "LIVE"} · updated ${agoS(gotAt)}`;
++    if (old) text += ` · prices ${agoS(midsAt)}`;            // "NO PRICES" says the rest; the pill's source line names what failed
++    return [k, text];
++  }
++  /* end pillState */
+   function drawStatus() {
+     if (!stateEl) return;
+-    const s = L.snap, t = nowMs(), age = L.gotAt ? t - L.gotAt : null, beat = Math.max(L.gotAt, L.beatAt);
+-    const net = netOf(money()), midsAt = s && net ? (s.mids_at || {})[net] : s ? (s.mids_at || {}).mainnet : null;
++    const s = L.snap, t = nowMs();
++    const net = netOf(money());
+     let k = "ok", text;
+     if (L.paused) { k = "pause"; text = "PAUSED · space resumes"; }
+     else if (!s) { k = L.mode === "poll" ? "warn" : ""; text = L.mode === "poll" ? "Polling…" : "Connecting…"; }
+-    else {
+-      const dead = !beat || t - beat > DEAD_MS, stale = age > STALE_MS || (isNum(midsAt) && t - midsAt > STALE_MS * 2);
+-      k = dead ? "bad" : stale ? "warn" : "ok";
+-      text = `${dead ? "OFFLINE" : L.mode === "poll" ? "POLLING" : "LIVE"} · updated ${agoS(L.gotAt)}`;
+-      if (isNum(midsAt) && t - midsAt > STALE_MS * 2) text += ` · prices ${agoS(midsAt)}`;
+-    }
++    else [k, text] = pillState(s, net, L.gotAt, L.beatAt, t, L.mode);
+     dotEl.className = "lv-dot " + k + (k === "ok" && !REDUCED ? " pulse" : "");
+     stateEl.className = "lv-state " + k;
+     stateEl.textContent = text;
+diff --git a/apex/app/stream.py b/apex/app/stream.py
+index 851a8d9..d2eaf48 100644
+--- a/apex/app/stream.py
++++ b/apex/app/stream.py
+@@ -465,10 +465,23 @@ KEEPALIVE = b": keep-alive\n\n"
+ POLLER = Poller()
+ 
+ 
+-def serve(h, poller: Optional[Poller] = None) -> None:
++def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], Any]] = None,
++          still_ok: Optional[Callable[[], bool]] = None) -> None:
+     """Answer one GET /api/stream on its own handler thread (ThreadingHTTPServer), until the client goes or STREAM_MAX_S passes.
+-    The caller has checked the host and the token."""
++    The caller has checked the host and the token.
++
++    view: what this client may see of a snapshot (the server passes its view-only masking for a team link; audit 2026-11-21, A2: the
++    stream sent team links the owner's snapshot unmasked, where ?once=1 masked it). With a view each frame is built from the snapshot
++    for this client; without one, the shared frame goes out as before. still_ok: asked before every frame; False ends the stream, so a
++    team link removed while its phone is streaming stops at the next frame instead of up to STREAM_MAX_S later."""
+     p = poller or POLLER
++
++    def frame_of(seq: int, frame: bytes) -> bytes:
++        if view is None:
++            return frame
++        with p.cond:
++            snap = p.snap
++        return sse("tick", view(snap), snap.get("seq", seq)) if isinstance(snap, dict) else KEEPALIVE
+     if not p.acquire():
+         body = json.dumps({"error": f"{p.max_streams} live streams are open already: the page reads /api/stream?once=1 instead"}).encode()
+         h.send_response(503)
+@@ -497,19 +510,21 @@ def serve(h, poller: Optional[Poller] = None) -> None:
+         w = h.wfile
+         w.write(b"retry: 3000\n\n")
+         seq = 0
+-        if p.snap is not None:                              # the latest at once, so a new tab paints without waiting a round
++        if p.snap is not None and (still_ok is None or still_ok()):   # the latest at once, so a new tab paints without waiting a round
+             with p.cond:
+                 seq, frame = p.seq, p.frame
+-            w.write(frame)
++            w.write(frame_of(seq, frame))
+         w.flush()
+         start = time.monotonic()
+         while time.monotonic() - start < p.stream_max_s:
+             got = p.wait(seq, min(p.keepalive_s, max(0.05, p.stream_max_s - (time.monotonic() - start))))
++            if still_ok is not None and not still_ok():
++                break
+             if got is None:
+                 w.write(KEEPALIVE)
+             else:
+                 seq, frame = got
+-                w.write(frame)
++                w.write(frame_of(seq, frame))
+             w.flush()
+     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+         pass                                                 # the tab closed or the phone went away: the slot is freed below
+diff --git a/apex/cap_switch.py b/apex/cap_switch.py
+index 7f3a300..db7fb4b 100644
+--- a/apex/cap_switch.py
++++ b/apex/cap_switch.py
+@@ -37,6 +37,7 @@ import pandas as pd
+ UNIVERSE = Path("data/universe")
+ OUT = Path("data/funding_raw")
+ REPORT = Path("reports/cap_switch.json")
++OPENED = Path("reports/cap_switch_holdouts_opened.txt")
+ URL = "https://data.binance.vision/data/futures/um/monthly/fundingRate/{s}/{s}-fundingRate-{m}.zip"
+ FIRST_MONTH = "2023-01"
+ SPLIT = pd.Timestamp("2025-07-01")
+@@ -188,10 +189,33 @@ def _load_bars(s: str) -> Optional[pd.DataFrame]:
+     return d.sort_index()
+ 
+ 
++def run_study(raw: Dict[str, pd.DataFrame], bars: Dict[str, pd.DataFrame], open_holdout: bool = False, opened: Path = OPENED) -> dict:
++    """Development always; the holdout only after a development PASS, once, with the opening written before it is read (HL_EDGE 111:
++    "Holdout opened once, judged the same way"). Audit 2026-11-21 (S12): `--open-holdout` used to read the holdout whatever development
++    said, and recorded nothing. Stricter only: development is unchanged."""
++    res = measure(raw, bars, holdout=False)
++    res["holdout"] = None
++    if not open_holdout:
++        return res
++    if res.get("verdict") != "PASS":
++        res["holdout"] = {"refused": "development did not pass, so the holdout stays locked"}
++        return res
++    opened = Path(opened)
++    if opened.exists() and "cap_switch" in opened.read_text(encoding="utf-8").split():
++        res["holdout"] = {"refused": f"opened before ({opened}); a second opening is not new evidence"}
++        return res
++    opened.parent.mkdir(parents=True, exist_ok=True)
++    with open(opened, "a", encoding="utf-8") as f:
++        f.write(f"cap_switch {pd.Timestamp.now(tz='UTC').isoformat(timespec='seconds')}\n")
++    res["holdout"] = measure(raw, bars, holdout=True)
++    return res
++
++
+ def main(argv=None) -> int:
+     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+     ap.add_argument("cmd", choices=["download", "run"])
+-    ap.add_argument("--open-holdout", action="store_true")
++    ap.add_argument("--open-holdout", nargs="?", const="cap_switch", default=None, choices=["cap_switch"],
++                    help="the research queue passes its reading name after it: 'cap_switch holdout cap_switch'")
+     a = ap.parse_args(argv)
+     symbols = sorted(p.stem for p in UNIVERSE.glob("*.parquet"))
+     if a.cmd == "download":
+@@ -199,9 +223,9 @@ def main(argv=None) -> int:
+         return 0
+     raw = {p.stem: pd.read_parquet(p) for p in OUT.glob("*.parquet")}
+     bars = {s: b for s in raw if (b := _load_bars(s)) is not None}
+-    res = measure(raw, bars, holdout=a.open_holdout)
++    res = run_study(raw, bars, open_holdout=bool(a.open_holdout))
+     REPORT.parent.mkdir(parents=True, exist_ok=True)
+-    path = REPORT.with_name(f"cap_switch_{res['period']}.json")
++    path = REPORT.with_name(f"cap_switch_{'holdout' if isinstance(res.get('holdout'), dict) and 'refused' not in res['holdout'] else res['period']}.json")
+     path.write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+     print(json.dumps(res, default=str)[:2000])
+     return 0
+diff --git a/apex/copy_book.py b/apex/copy_book.py
+index 4a49c38..a47107f 100644
+--- a/apex/copy_book.py
++++ b/apex/copy_book.py
+@@ -97,6 +97,10 @@ CONTROL_DRAWS = 20
+ SEED = 20_261_120
+ WEEKS = 8
+ T_BAR = 2.0
++# Audit 2026-11-21 (S05): the verdict waits until the record holds at least this share of the calendar days since `first`. WEEKS counts
++# calendar time, so a recorder that stopped (fwd_desk's wallet and vault recorders did on 2026-11-20) left a verdict on whatever days
++# were scored: two days gave a CANDIDATE. Stricter only: a full record is judged exactly as registered.
++MIN_SCORED_SHARE = 0.9
+ HOUR = pd.Timedelta(hours=1)
+ DAY = pd.Timedelta(days=1)
+ 
+@@ -506,8 +510,12 @@ def verdict(copy: pd.Series, control: pd.Series, first: pd.Timestamp, now: pd.Ti
+     out = {"weeks": weeks, "days": n, "mean_diff_bp": round(float(diff.mean()) * 1e4, 2) if n else 0.0, "t": round(t, 2),
+            "total_copy": round(float((1 + copy).prod() - 1), 4) if len(copy) else 0.0,
+            "total_control": round(float((1 + control).prod() - 1), 4) if len(control) else 0.0}
++    need = int(math.ceil(MIN_SCORED_SHARE * 7 * WEEKS))
+     if weeks < WEEKS:
+         out["verdict"] = "COLLECTING"
++    elif n < need:                                                  # a gap in the record is not evidence: wait, and say why
++        out["verdict"] = "COLLECTING"
++        out["note"] = f"{n} scored days of the {need} needed ({MIN_SCORED_SHARE:.0%} of {7 * WEEKS}): no verdict on a short record"
+     else:
+         out["verdict"] = "CANDIDATE" if n > 1 and diff.mean() > 0 and t >= T_BAR else "FAILED"
+     return out
+diff --git a/apex/crowd_gate.py b/apex/crowd_gate.py
+index d7a7838..8fbaae5 100644
+--- a/apex/crowd_gate.py
++++ b/apex/crowd_gate.py
+@@ -34,7 +34,7 @@ from . import hl_wallets as hw
+ from . import strat_lab as sl
+ from .fund import estate_shadow as es
+ from .hl_edge import T0
+-from .hl_more import random_spells
++from .hl_more import final_verdict, random_spells
+ 
+ NAME = "crowd_gate"
+ COINS = ("BTC", "ETH")
+@@ -240,7 +240,7 @@ def run(open_holdout: bool = False, live_fn: Optional[Callable] = None, fills: O
+               f"{'PASSES' if out['holdout']['passes'] else 'fails'}", flush=True)
+     if out["holdout"] and "refused" in out["holdout"]:
+         print(out["holdout"]["refused"], flush=True)
+-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
++    out["verdict"] = final_verdict(ok, out["holdout"])
+     return out
+ 
+ 
+diff --git a/apex/hl_more.py b/apex/hl_more.py
+index 52ff655..9144180 100644
+--- a/apex/hl_more.py
++++ b/apex/hl_more.py
+@@ -1,296 +1,307 @@
+-"""Trial clusters 79 to 84: more sleeves for the stack. Rules are in docs/HL_EDGE.md section 13, committed before any of this ran.
+-
+-python -m apex.hl_more run                     development only, every sleeve
+-python -m apex.hl_more run --open-holdout NAME opens the locked period, once, for a sleeve that passed development
+-"""
+-from __future__ import annotations
+-
+-import argparse
+-from pathlib import Path
+-from typing import Callable, Dict, Optional, Tuple
+-
+-import numpy as np
+-import pandas as pd
+-
+-from .backtest.metrics import sharpe
+-from .broad import RISK_UNIT, eligible, load_universe
+-from .hl_edge import _show, balanced, report
+-from .hl_multi import DEV_END, DEV_SHARPE, DEV_START, HOLD_END, HOLD_SHARPE, HOLD_START, _net, _sized, by_year
+-from .positioning import load_metrics
+-
+-BTC, ETH = "BTCUSDT", "ETHUSDT"
+-OPENED = Path("reports/hl_more_holdouts_opened.txt")
+-ETF_ROOT = "data/etf_live"
+-ETF_NAMES = ("SPY", "QQQ")
+-ETF_DEV = ("2007-01-03", "2018-12-31")
+-ETF_HOLD = ("2019-01-01", "2026-09-30")
+-ETF_SIDE_BP = 10.0                  # builder market standard taker 9 bp, slippage 1 bp. Growth mode would be far lower and is the deployer's to withdraw
+-ETF_FUNDING = 0.10                  # a year on notional held. Measured so far: -0.9 % SP500, +5.5 % XYZ100, and the ETF closes include dividends the perp does not pay
+-ETF_SLEEVE = 0.5                    # of capital per ETF, so 1x when both are held
+-DIP_RSI, DIP_TREND, DIP_EXIT, DIP_MAX_HOLD = 10.0, 200, 5, 10
+-SPIKE = 0.002                       # a day's summed funding, about 73 % a year
+-SPIKE_TOP, SPIKE_HOLD, SPIKE_RISK = 100, 3, 0.1 * RISK_UNIT
+-BETA_DAYS = 90
+-FLUSH_SIGMA, FLUSH_DAYS, FLUSH_HOLD = 2.5, 3, 5
+-FLUSH_MIN_EVENTS = 10
+-GAP_MEAN, GAP_Z = 7, 90
+-TOP = 50
+-CONTROL_RUNS = 30
+-
+-
+-# --------------------------------------------------------------------------------------- cluster 79 and 80: index sleeves
+-def load_etfs(root: str = ETF_ROOT, names=ETF_NAMES) -> pd.DataFrame:
+-    out = {}
+-    for n in names:
+-        d = pd.read_csv(Path(root) / f"{n}_D1.csv", parse_dates=["time"]).set_index("time")
+-        out[n] = d["close"]
+-    return pd.concat(out, axis=1).dropna().sort_index()
+-
+-
+-def tom_weights(C: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
+-    """Position at each close. It earns the last session of a month and the first three of the next, four sessions in all."""
+-    month = pd.Series(C.index.to_period("M"), index=C.index)
+-    first = month.groupby(month).cumcount() + 1
+-    last = month.groupby(month).cumcount(ascending=False) + 1
+-    earn = (first <= 3) | ((last == 1) & (month != month.iloc[-1]))     # the final month in the file has no known last session
+-    on = earn.shift(-1, fill_value=False)
+-    w = pd.DataFrame({c: on.astype(float) * ETF_SLEEVE for c in C.columns}, index=C.index)
+-    return w.shift(delay).fillna(0.0)
+-
+-
+-def rsi2(c: pd.Series) -> pd.Series:
+-    d = c.diff()
+-    up = d.clip(lower=0).ewm(alpha=0.5, adjust=False).mean()
+-    down = (-d.clip(upper=0)).ewm(alpha=0.5, adjust=False).mean()
+-    return 100 - 100 / (1 + up / down.replace(0, np.nan))
+-
+-
+-def dip_weights(C: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
+-    """Each ETF on its own: buy the close when RSI(2) < 10 above the 200-day average. Out when the close is over the 5-day average, or after 10 sessions."""
+-    w = pd.DataFrame(0.0, index=C.index, columns=C.columns)
+-    for col in C:
+-        c = C[col]
+-        rsi, trend, fast = rsi2(c).to_numpy(), c.rolling(DIP_TREND).mean().to_numpy(), c.rolling(DIP_EXIT).mean().to_numpy()
+-        v, held = c.to_numpy(), 0
+-        out = np.zeros(len(c))
+-        for i in range(len(c)):
+-            if held:
+-                if v[i] > fast[i] or held >= DIP_MAX_HOLD:
+-                    held = 0                                            # an exit and an entry never share a close
+-                else:
+-                    held += 1
+-            elif rsi[i] < DIP_RSI and v[i] > trend[i]:
+-                held = 1
+-            out[i] = ETF_SLEEVE if held else 0.0
+-        w[col] = out
+-    return w.shift(delay).fillna(0.0)
+-
+-
+-def etf_book(w: pd.DataFrame, C: pd.DataFrame, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
+-    held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(w.abs())
+-    days = pd.Series(C.index, index=C.index).diff().dt.days.fillna(1.0)
+-    funding = held.abs().sum(axis=1) * ETF_FUNDING * cost_mult * days / 365
+-    net = (held * C.pct_change(fill_method=None).fillna(0.0)).sum(axis=1) - funding - (change * ETF_SIDE_BP * 1e-4 * cost_mult).sum(axis=1)
+-    return net, int((change > 0).sum().sum())
+-
+-
+-def random_spells(w: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
+-    """The control for a long sleeve: the same spells, the same lengths, on random dates, so it earns the market's drift for the same time in the market."""
+-    out = pd.DataFrame(0.0, index=w.index, columns=w.columns)
+-    for col in w:
+-        on = (w[col] != 0).to_numpy()
+-        size = float(w[col].abs().max()) if on.any() else 0.0
+-        starts = np.flatnonzero(on & ~np.r_[False, on[:-1]])
+-        ends = np.flatnonzero(on & ~np.r_[on[1:], False])
+-        x = np.zeros(len(on))
+-        for length in ends - starts + 1:
+-            at = int(rng.integers(0, max(len(on) - length, 1)))
+-            x[at:at + length] = size
+-        out[col] = x
+-    return out
+-
+-
+-# --------------------------------------------------------------------------------------- cluster 81: funding_spike
+-def spike_sides(P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, btc: str = BTC) -> Tuple[pd.DataFrame, pd.DataFrame]:
+-    """-1 on a day's funding at or above SPIKE, +1 at or below -SPIKE, for coins among the most liquid. BTC is the hedge and never a signal."""
+-    elig = eligible(P, Q, SPIKE_TOP)[0].copy()
+-    if btc in elig:
+-        elig[btc] = False
+-    return (-1.0 * (F >= SPIKE) + 1.0 * (F <= -SPIKE)).where(elig, 0.0).fillna(0.0), elig
+-
+-
+-def random_sides(sides: pd.DataFrame, elig: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
+-    """The control: each day's same number of shorts and longs, on coins drawn at random from the eligible ones."""
+-    out = np.zeros(sides.shape)
+-    e, s = elig.to_numpy(), sides.to_numpy()
+-    for t in np.flatnonzero((s != 0).any(axis=1)):
+-        pool = np.flatnonzero(e[t])
+-        k = int((s[t] != 0).sum())
+-        if len(pool) < k:
+-            continue
+-        pick = rng.choice(pool, k, replace=False)
+-        out[t, pick] = s[t][s[t] != 0]
+-    return pd.DataFrame(out, index=sides.index, columns=sides.columns)
+-
+-
+-def spike_weights(sides: pd.DataFrame, P: pd.DataFrame, delay: int = 0, btc: str = BTC, hold: int = SPIKE_HOLD) -> pd.DataFrame:
+-    """Held for SPIKE_HOLD days from the signal's close. Each position has a fixed risk, the book caps at RISK_UNIT, BTC hedges the beta."""
+-    r = np.log(P).diff()
+-    dvol = r.rolling(30, min_periods=20).std()
+-    dvol = dvol.where(dvol > 0)
+-    pos = sides.where(sides != 0).ffill(limit=hold - 1).fillna(0.0)
+-    w = (pos * SPIKE_RISK / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+-    risk = (w.abs() * dvol).sum(axis=1)
+-    w = w.mul((RISK_UNIT / risk.replace(0, np.nan)).clip(upper=1.0).fillna(1.0), axis=0)
+-    beta = r.rolling(BETA_DAYS, min_periods=60).cov(r[btc]).div(r[btc].rolling(BETA_DAYS, min_periods=60).var(), axis=0).clip(0.1, 3.0).fillna(1.0)
+-    w = w.where(P.shift(-1).notna(), 0.0)                               # no position into a day with no price, and so no hedge for it
+-    w[btc] = -(w * beta).sum(axis=1)
+-    return w.shift(delay).fillna(0.0)
+-
+-
+-# --------------------------------------------------------------------------------------- cluster 82: capitulation
+-def flush_events(P: pd.DataFrame, Q: pd.DataFrame) -> pd.Series:
+-    """The most liquid 50 fell, in three days, by at least 2.5 of their own usual three-day moves, measured before the fall."""
+-    m = P.pct_change(fill_method=None).where(eligible(P, Q, TOP)[0]).mean(axis=1)
+-    sd = m.rolling(60, min_periods=40).std().shift(FLUSH_DAYS)
+-    return m.rolling(FLUSH_DAYS).sum() <= -FLUSH_SIGMA * sd * np.sqrt(FLUSH_DAYS)
+-
+-
+-def flush_weights(events: pd.Series, P: pd.DataFrame, delay: int = 0, coins=(BTC, ETH)) -> pd.DataFrame:
+-    on = events.astype(float).where(events).ffill(limit=FLUSH_HOLD - 1).fillna(0.0)
+-    w = pd.DataFrame(0.0, index=P.index, columns=P.columns)
+-    for c in coins:
+-        w[c] = on / len(coins)
+-    return w.shift(delay).fillna(0.0)
+-
+-
+-# --------------------------------------------------------------------------------------- cluster 83: alt_weekend
+-def weekend_signal(P: pd.DataFrame) -> pd.DataFrame:
+-    """Against Saturday and Sunday's move, on Sunday's row only. balanced() takes ranks, so removing the market's move would change nothing."""
+-    s = -(np.log(P) - np.log(P.shift(2)))
+-    return s.where(pd.Series(P.index.dayofweek == 6, index=P.index))
+-
+-
+-def weekend_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
+-    """On at Sunday's close, off at Monday's. One day a week, at full risk that day."""
+-    dvol = np.log(P).diff().rolling(30, min_periods=20).std()
+-    dvol = dvol.where(dvol > 0)
+-    w = (balanced(sig.where(eligible(P, Q, TOP)[0])) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+-    w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * RISK_UNIT
+-    w = w.where(P.shift(-1).notna(), 0.0)
+-    return w.shift(delay).fillna(0.0)
+-
+-
+-# --------------------------------------------------------------------------------------- cluster 84: smart_gap
+-def gap_signal(M: Dict[str, pd.DataFrame], index: pd.DatetimeIndex, columns) -> pd.DataFrame:
+-    """Top traders' long and short ratio over all accounts', each coin against its own past. load_metrics has already lagged it one hour."""
+-    gap = (np.log(M["ls_top_pos"]) - np.log(M["ls_all"])).resample("1D").last()
+-    mean = gap.rolling(GAP_MEAN, min_periods=5).mean()
+-    z = (mean - mean.rolling(GAP_Z, min_periods=60).mean()) / mean.rolling(GAP_Z, min_periods=60).std()
+-    z.columns = [f"{c}USDT" if not str(c).endswith("USDT") else c for c in z.columns]
+-    return z.reindex(index=index, columns=columns)
+-
+-
+-# --------------------------------------------------------------------------------------- the bar
+-def passes_neutral(base: float, late: float, double: float, control_mean: float) -> bool:
+-    return base > DEV_SHARPE and late > 0 and double > 0 and control_mean <= 0
+-
+-
+-def passes_long(base: float, late: float, double: float, control_mean: float, control_sd: float) -> bool:
+-    return base > DEV_SHARPE and late > 0 and double > 0 and base > control_mean + 2 * control_sd
+-
+-
+-def survives(base: float, late: float, double: float) -> bool:
+-    return base > HOLD_SHARPE and late > 0 and double > 0
+-
+-
+-def _controls(fn: Callable[[np.random.Generator], pd.Series], start: str, end: str, periods: int, seed: int, runs: int = CONTROL_RUNS) -> Tuple[float, float, float]:
+-    rng = np.random.default_rng(seed)
+-    x = [sharpe(fn(rng)[start:end], periods) for _ in range(runs)]
+-    return float(np.mean(x)), float(np.std(x)), float(np.max(x))
+-
+-
+-class Sleeve:
+-    """book(delay, cost_mult) gives the net daily record and trade count. control(rng) gives one control's record."""
+-
+-    def __init__(self, name: str, book: Callable, control: Callable, dev: Tuple[str, str], hold: Tuple[str, str], periods: int, long_side: bool, seed: int):
+-        self.name, self.book, self.control, self.dev, self.hold, self.periods, self.long_side, self.seed = name, book, control, dev, hold, periods, long_side, seed
+-
+-    def judge(self) -> bool:
+-        s, e = self.dev
+-        r, n = self.book(0, 1.0)
+-        base, late, double = sharpe(r[s:e], self.periods), sharpe(self.book(1, 1.0)[0][s:e], self.periods), sharpe(self.book(0, 2.0)[0][s:e], self.periods)
+-        mean, sd, best = _controls(self.control, s, e, self.periods, self.seed)
+-        ok = passes_long(base, late, double, mean, sd) if self.long_side else passes_neutral(base, late, double, mean)
+-        _show(f"{self.name} dev", report(r[s:e], n, self.periods))
+-        print(f"{'':26s} late SR {late:.2f}, double cost SR {double:.2f}, control mean {mean:.2f} sd {sd:.2f} best {best:.2f}, by year {by_year(r[s:e])}. {'PASSES development' if ok else 'fails development: holdout stays locked'}", flush=True)
+-        return ok
+-
+-    def open_holdout(self) -> bool:
+-        s, e = self.hold
+-        r, n = self.book(0, 1.0)
+-        base, late, double = sharpe(r[s:e], self.periods), sharpe(self.book(1, 1.0)[0][s:e], self.periods), sharpe(self.book(0, 2.0)[0][s:e], self.periods)
+-        ok = survives(base, late, double)
+-        _show(f"{self.name} HOLDOUT", report(r[s:e], n, self.periods))
+-        print(f"{'':26s} late SR {late:.2f}, double cost SR {double:.2f}, by year {by_year(r[s:e])}, total {(1 + r[s:e]).prod() - 1:+.2%}. {'SURVIVES' if ok else 'fails its holdout'}", flush=True)
+-        return ok
+-
+-
+-def sleeves() -> Dict[str, Sleeve]:
+-    C = load_etfs()
+-    P, Q, F = load_universe()
+-    sides, elig = spike_sides(P, Q, F)
+-    events = flush_events(P, Q)
+-    wsig = weekend_signal(P)
+-    hourly = pd.date_range(P.index[0], P.index[-1] + pd.Timedelta(hours=23), freq="h")
+-    gap = gap_signal(load_metrics(hourly), P.index, P.columns)
+-    etf_dev, etf_hold = ETF_DEV, ETF_HOLD
+-    dev, hold = (DEV_START, DEV_END), (HOLD_START, HOLD_END)
+-    tom, dip = tom_weights(C), dip_weights(C)
+-
+-    def noise(rng, mask):
+-        return pd.DataFrame(rng.standard_normal(P.shape), index=P.index, columns=P.columns).where(mask)
+-
+-    return {
+-        "tom": Sleeve("tom", lambda d, c: etf_book(tom_weights(C, d), C, c), lambda g: etf_book(random_spells(tom, g), C)[0], etf_dev, etf_hold, 252, True, 79),
+-        "index_dip": Sleeve("index_dip", lambda d, c: etf_book(dip_weights(C, d), C, c), lambda g: etf_book(random_spells(dip, g), C)[0], etf_dev, etf_hold, 252, True, 80),
+-        "funding_spike": Sleeve("funding_spike", lambda d, c: _net(spike_weights(sides, P, d), P, Q, F, c), lambda g: _net(spike_weights(random_sides(sides, elig, g), P), P, Q, F)[0], dev, hold, 365, False, 81),
+-        "capitulation": Sleeve("capitulation", lambda d, c: _net(flush_weights(events, P, d), P, Q, F, c), lambda g: _net(random_spells(flush_weights(events, P), g), P, Q, F)[0], dev, hold, 365, True, 82),
+-        "alt_weekend": Sleeve("alt_weekend", lambda d, c: _net(weekend_weights(wsig, P, Q, d), P, Q, F, c), lambda g: _net(weekend_weights(noise(g, _sunday_mask(P)), P, Q), P, Q, F)[0], dev, hold, 365, False, 83),
+-        "smart_gap": Sleeve("smart_gap", lambda d, c: _sized(gap, P, Q, F, delay=d, cost_mult=c), lambda g: _sized(noise(g, gap.notna()), P, Q, F)[0], dev, hold, 365, False, 84),
+-    }
+-
+-
+-def _sunday_mask(P: pd.DataFrame) -> pd.DataFrame:
+-    return pd.DataFrame(np.repeat((P.index.dayofweek == 6).reshape(-1, 1), P.shape[1], axis=1), index=P.index, columns=P.columns)
+-
+-
+-def _note_opened(name: str) -> None:
+-    OPENED.parent.mkdir(parents=True, exist_ok=True)
+-    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
+-        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
+-    with open(OPENED, "a", encoding="utf-8") as f:
+-        f.write(name + "\n")
+-
+-
+-def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
+-    all_ = sleeves()
+-    out = {}
+-    for name, s in all_.items():
+-        if open_holdout and name != open_holdout:
+-            continue
+-        out[name] = s.judge()
+-    if open_holdout:
+-        if not out.get(open_holdout):
+-            raise SystemExit(f"{open_holdout} did not pass development, so its holdout stays locked")
+-        _note_opened(open_holdout)
+-        all_[open_holdout].open_holdout()
+-    return out
+-
+-
+-if __name__ == "__main__":
+-    a = argparse.ArgumentParser(description=__doc__)
+-    a.add_argument("cmd", choices=["run"])
+-    a.add_argument("--open-holdout")
+-    x = a.parse_args()
+-    run(x.open_holdout)
++"""Trial clusters 79 to 84: more sleeves for the stack. Rules are in docs/HL_EDGE.md section 13, committed before any of this ran.
++
++python -m apex.hl_more run                     development only, every sleeve
++python -m apex.hl_more run --open-holdout NAME opens the locked period, once, for a sleeve that passed development
++"""
++from __future__ import annotations
++
++import argparse
++from pathlib import Path
++from typing import Callable, Dict, Optional, Tuple
++
++import numpy as np
++import pandas as pd
++
++from .backtest.metrics import sharpe
++from .broad import RISK_UNIT, eligible, load_universe
++from .hl_edge import _show, balanced, report
++from .hl_multi import DEV_END, DEV_SHARPE, DEV_START, HOLD_END, HOLD_SHARPE, HOLD_START, _net, _sized, by_year
++from .positioning import load_metrics
++
++BTC, ETH = "BTCUSDT", "ETHUSDT"
++OPENED = Path("reports/hl_more_holdouts_opened.txt")
++ETF_ROOT = "data/etf_live"
++ETF_NAMES = ("SPY", "QQQ")
++ETF_DEV = ("2007-01-03", "2018-12-31")
++ETF_HOLD = ("2019-01-01", "2026-09-30")
++ETF_SIDE_BP = 10.0                  # builder market standard taker 9 bp, slippage 1 bp. Growth mode would be far lower and is the deployer's to withdraw
++ETF_FUNDING = 0.10                  # a year on notional held. Measured so far: -0.9 % SP500, +5.5 % XYZ100, and the ETF closes include dividends the perp does not pay
++ETF_SLEEVE = 0.5                    # of capital per ETF, so 1x when both are held
++DIP_RSI, DIP_TREND, DIP_EXIT, DIP_MAX_HOLD = 10.0, 200, 5, 10
++SPIKE = 0.002                       # a day's summed funding, about 73 % a year
++SPIKE_TOP, SPIKE_HOLD, SPIKE_RISK = 100, 3, 0.1 * RISK_UNIT
++BETA_DAYS = 90
++FLUSH_SIGMA, FLUSH_DAYS, FLUSH_HOLD = 2.5, 3, 5
++FLUSH_MIN_EVENTS = 10
++GAP_MEAN, GAP_Z = 7, 90
++TOP = 50
++CONTROL_RUNS = 30
++
++
++# --------------------------------------------------------------------------------------- cluster 79 and 80: index sleeves
++def load_etfs(root: str = ETF_ROOT, names=ETF_NAMES) -> pd.DataFrame:
++    out = {}
++    for n in names:
++        d = pd.read_csv(Path(root) / f"{n}_D1.csv", parse_dates=["time"]).set_index("time")
++        out[n] = d["close"]
++    return pd.concat(out, axis=1).dropna().sort_index()
++
++
++def tom_weights(C: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
++    """Position at each close. It earns the last session of a month and the first three of the next, four sessions in all."""
++    month = pd.Series(C.index.to_period("M"), index=C.index)
++    first = month.groupby(month).cumcount() + 1
++    last = month.groupby(month).cumcount(ascending=False) + 1
++    earn = (first <= 3) | ((last == 1) & (month != month.iloc[-1]))     # the final month in the file has no known last session
++    on = earn.shift(-1, fill_value=False)
++    w = pd.DataFrame({c: on.astype(float) * ETF_SLEEVE for c in C.columns}, index=C.index)
++    return w.shift(delay).fillna(0.0)
++
++
++def rsi2(c: pd.Series) -> pd.Series:
++    d = c.diff()
++    up = d.clip(lower=0).ewm(alpha=0.5, adjust=False).mean()
++    down = (-d.clip(upper=0)).ewm(alpha=0.5, adjust=False).mean()
++    return 100 - 100 / (1 + up / down.replace(0, np.nan))
++
++
++def dip_weights(C: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
++    """Each ETF on its own: buy the close when RSI(2) < 10 above the 200-day average. Out when the close is over the 5-day average, or after 10 sessions."""
++    w = pd.DataFrame(0.0, index=C.index, columns=C.columns)
++    for col in C:
++        c = C[col]
++        rsi, trend, fast = rsi2(c).to_numpy(), c.rolling(DIP_TREND).mean().to_numpy(), c.rolling(DIP_EXIT).mean().to_numpy()
++        v, held = c.to_numpy(), 0
++        out = np.zeros(len(c))
++        for i in range(len(c)):
++            if held:
++                if v[i] > fast[i] or held >= DIP_MAX_HOLD:
++                    held = 0                                            # an exit and an entry never share a close
++                else:
++                    held += 1
++            elif rsi[i] < DIP_RSI and v[i] > trend[i]:
++                held = 1
++            out[i] = ETF_SLEEVE if held else 0.0
++        w[col] = out
++    return w.shift(delay).fillna(0.0)
++
++
++def etf_book(w: pd.DataFrame, C: pd.DataFrame, cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
++    held, change = w.shift(1).fillna(0.0), w.diff().abs().fillna(w.abs())
++    days = pd.Series(C.index, index=C.index).diff().dt.days.fillna(1.0)
++    funding = held.abs().sum(axis=1) * ETF_FUNDING * cost_mult * days / 365
++    net = (held * C.pct_change(fill_method=None).fillna(0.0)).sum(axis=1) - funding - (change * ETF_SIDE_BP * 1e-4 * cost_mult).sum(axis=1)
++    return net, int((change > 0).sum().sum())
++
++
++def random_spells(w: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
++    """The control for a long sleeve: the same spells, the same lengths, on random dates, so it earns the market's drift for the same time in the market."""
++    out = pd.DataFrame(0.0, index=w.index, columns=w.columns)
++    for col in w:
++        on = (w[col] != 0).to_numpy()
++        size = float(w[col].abs().max()) if on.any() else 0.0
++        starts = np.flatnonzero(on & ~np.r_[False, on[:-1]])
++        ends = np.flatnonzero(on & ~np.r_[on[1:], False])
++        x = np.zeros(len(on))
++        for length in ends - starts + 1:
++            at = int(rng.integers(0, max(len(on) - length, 1)))
++            x[at:at + length] = size
++        out[col] = x
++    return out
++
++
++# --------------------------------------------------------------------------------------- cluster 81: funding_spike
++def spike_sides(P: pd.DataFrame, Q: pd.DataFrame, F: pd.DataFrame, btc: str = BTC) -> Tuple[pd.DataFrame, pd.DataFrame]:
++    """-1 on a day's funding at or above SPIKE, +1 at or below -SPIKE, for coins among the most liquid. BTC is the hedge and never a signal."""
++    elig = eligible(P, Q, SPIKE_TOP)[0].copy()
++    if btc in elig:
++        elig[btc] = False
++    return (-1.0 * (F >= SPIKE) + 1.0 * (F <= -SPIKE)).where(elig, 0.0).fillna(0.0), elig
++
++
++def random_sides(sides: pd.DataFrame, elig: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
++    """The control: each day's same number of shorts and longs, on coins drawn at random from the eligible ones."""
++    out = np.zeros(sides.shape)
++    e, s = elig.to_numpy(), sides.to_numpy()
++    for t in np.flatnonzero((s != 0).any(axis=1)):
++        pool = np.flatnonzero(e[t])
++        k = int((s[t] != 0).sum())
++        if len(pool) < k:
++            continue
++        pick = rng.choice(pool, k, replace=False)
++        out[t, pick] = s[t][s[t] != 0]
++    return pd.DataFrame(out, index=sides.index, columns=sides.columns)
++
++
++def spike_weights(sides: pd.DataFrame, P: pd.DataFrame, delay: int = 0, btc: str = BTC, hold: int = SPIKE_HOLD) -> pd.DataFrame:
++    """Held for SPIKE_HOLD days from the signal's close. Each position has a fixed risk, the book caps at RISK_UNIT, BTC hedges the beta."""
++    r = np.log(P).diff()
++    dvol = r.rolling(30, min_periods=20).std()
++    dvol = dvol.where(dvol > 0)
++    pos = sides.where(sides != 0).ffill(limit=hold - 1).fillna(0.0)
++    w = (pos * SPIKE_RISK / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
++    risk = (w.abs() * dvol).sum(axis=1)
++    w = w.mul((RISK_UNIT / risk.replace(0, np.nan)).clip(upper=1.0).fillna(1.0), axis=0)
++    beta = r.rolling(BETA_DAYS, min_periods=60).cov(r[btc]).div(r[btc].rolling(BETA_DAYS, min_periods=60).var(), axis=0).clip(0.1, 3.0).fillna(1.0)
++    w = w.where(P.shift(-1).notna(), 0.0)                               # no position into a day with no price, and so no hedge for it
++    w[btc] = -(w * beta).sum(axis=1)
++    return w.shift(delay).fillna(0.0)
++
++
++# --------------------------------------------------------------------------------------- cluster 82: capitulation
++def flush_events(P: pd.DataFrame, Q: pd.DataFrame) -> pd.Series:
++    """The most liquid 50 fell, in three days, by at least 2.5 of their own usual three-day moves, measured before the fall."""
++    m = P.pct_change(fill_method=None).where(eligible(P, Q, TOP)[0]).mean(axis=1)
++    sd = m.rolling(60, min_periods=40).std().shift(FLUSH_DAYS)
++    return m.rolling(FLUSH_DAYS).sum() <= -FLUSH_SIGMA * sd * np.sqrt(FLUSH_DAYS)
++
++
++def flush_weights(events: pd.Series, P: pd.DataFrame, delay: int = 0, coins=(BTC, ETH)) -> pd.DataFrame:
++    on = events.astype(float).where(events).ffill(limit=FLUSH_HOLD - 1).fillna(0.0)
++    w = pd.DataFrame(0.0, index=P.index, columns=P.columns)
++    for c in coins:
++        w[c] = on / len(coins)
++    return w.shift(delay).fillna(0.0)
++
++
++# --------------------------------------------------------------------------------------- cluster 83: alt_weekend
++def weekend_signal(P: pd.DataFrame) -> pd.DataFrame:
++    """Against Saturday and Sunday's move, on Sunday's row only. balanced() takes ranks, so removing the market's move would change nothing."""
++    s = -(np.log(P) - np.log(P.shift(2)))
++    return s.where(pd.Series(P.index.dayofweek == 6, index=P.index))
++
++
++def weekend_weights(sig: pd.DataFrame, P: pd.DataFrame, Q: pd.DataFrame, delay: int = 0) -> pd.DataFrame:
++    """On at Sunday's close, off at Monday's. One day a week, at full risk that day."""
++    dvol = np.log(P).diff().rolling(30, min_periods=20).std()
++    dvol = dvol.where(dvol > 0)
++    w = (balanced(sig.where(eligible(P, Q, TOP)[0])) / dvol).replace([np.inf, -np.inf], 0.0).fillna(0.0)
++    w = w.div((w.abs() * dvol).sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * RISK_UNIT
++    w = w.where(P.shift(-1).notna(), 0.0)
++    return w.shift(delay).fillna(0.0)
++
++
++# --------------------------------------------------------------------------------------- cluster 84: smart_gap
++def gap_signal(M: Dict[str, pd.DataFrame], index: pd.DatetimeIndex, columns) -> pd.DataFrame:
++    """Top traders' long and short ratio over all accounts', each coin against its own past. load_metrics has already lagged it one hour."""
++    gap = (np.log(M["ls_top_pos"]) - np.log(M["ls_all"])).resample("1D").last()
++    mean = gap.rolling(GAP_MEAN, min_periods=5).mean()
++    z = (mean - mean.rolling(GAP_Z, min_periods=60).mean()) / mean.rolling(GAP_Z, min_periods=60).std()
++    z.columns = [f"{c}USDT" if not str(c).endswith("USDT") else c for c in z.columns]
++    return z.reindex(index=index, columns=columns)
++
++
++# --------------------------------------------------------------------------------------- the bar
++def passes_neutral(base: float, late: float, double: float, control_mean: float) -> bool:
++    return base > DEV_SHARPE and late > 0 and double > 0 and control_mean <= 0
++
++
++def passes_long(base: float, late: float, double: float, control_mean: float, control_sd: float) -> bool:
++    return base > DEV_SHARPE and late > 0 and double > 0 and base > control_mean + 2 * control_sd
++
++
++def survives(base: float, late: float, double: float) -> bool:
++    return base > HOLD_SHARPE and late > 0 and double > 0
++
++
++def final_verdict(dev_ok: bool, holdout) -> str:
++    """A study's one-word result after development and, if opened, its holdout or locked forward reading (a dict with "passes"; a dict with
++    only "refused" was not read). Audit 2026-11-21 (S08): the line each study had written its own way printed "PASSES DEVELOPMENT" after
++    a holdout that had been opened and failed (statarb_band, 2026-11-21), so a failed study read as a promising one."""
++    if not dev_ok:
++        return "FAIL"
++    if isinstance(holdout, dict) and "passes" in holdout:
++        return "PASS" if holdout["passes"] else "FAILS HOLDOUT"
++    return "PASSES DEVELOPMENT"
++
++
++def _controls(fn: Callable[[np.random.Generator], pd.Series], start: str, end: str, periods: int, seed: int, runs: int = CONTROL_RUNS) -> Tuple[float, float, float]:
++    rng = np.random.default_rng(seed)
++    x = [sharpe(fn(rng)[start:end], periods) for _ in range(runs)]
++    return float(np.mean(x)), float(np.std(x)), float(np.max(x))
++
++
++class Sleeve:
++    """book(delay, cost_mult) gives the net daily record and trade count. control(rng) gives one control's record."""
++
++    def __init__(self, name: str, book: Callable, control: Callable, dev: Tuple[str, str], hold: Tuple[str, str], periods: int, long_side: bool, seed: int):
++        self.name, self.book, self.control, self.dev, self.hold, self.periods, self.long_side, self.seed = name, book, control, dev, hold, periods, long_side, seed
++
++    def judge(self) -> bool:
++        s, e = self.dev
++        r, n = self.book(0, 1.0)
++        base, late, double = sharpe(r[s:e], self.periods), sharpe(self.book(1, 1.0)[0][s:e], self.periods), sharpe(self.book(0, 2.0)[0][s:e], self.periods)
++        mean, sd, best = _controls(self.control, s, e, self.periods, self.seed)
++        ok = passes_long(base, late, double, mean, sd) if self.long_side else passes_neutral(base, late, double, mean)
++        _show(f"{self.name} dev", report(r[s:e], n, self.periods))
++        print(f"{'':26s} late SR {late:.2f}, double cost SR {double:.2f}, control mean {mean:.2f} sd {sd:.2f} best {best:.2f}, by year {by_year(r[s:e])}. {'PASSES development' if ok else 'fails development: holdout stays locked'}", flush=True)
++        return ok
++
++    def open_holdout(self) -> bool:
++        s, e = self.hold
++        r, n = self.book(0, 1.0)
++        base, late, double = sharpe(r[s:e], self.periods), sharpe(self.book(1, 1.0)[0][s:e], self.periods), sharpe(self.book(0, 2.0)[0][s:e], self.periods)
++        ok = survives(base, late, double)
++        _show(f"{self.name} HOLDOUT", report(r[s:e], n, self.periods))
++        print(f"{'':26s} late SR {late:.2f}, double cost SR {double:.2f}, by year {by_year(r[s:e])}, total {(1 + r[s:e]).prod() - 1:+.2%}. {'SURVIVES' if ok else 'fails its holdout'}", flush=True)
++        return ok
++
++
++def sleeves() -> Dict[str, Sleeve]:
++    C = load_etfs()
++    P, Q, F = load_universe()
++    sides, elig = spike_sides(P, Q, F)
++    events = flush_events(P, Q)
++    wsig = weekend_signal(P)
++    hourly = pd.date_range(P.index[0], P.index[-1] + pd.Timedelta(hours=23), freq="h")
++    gap = gap_signal(load_metrics(hourly), P.index, P.columns)
++    etf_dev, etf_hold = ETF_DEV, ETF_HOLD
++    dev, hold = (DEV_START, DEV_END), (HOLD_START, HOLD_END)
++    tom, dip = tom_weights(C), dip_weights(C)
++
++    def noise(rng, mask):
++        return pd.DataFrame(rng.standard_normal(P.shape), index=P.index, columns=P.columns).where(mask)
++
++    return {
++        "tom": Sleeve("tom", lambda d, c: etf_book(tom_weights(C, d), C, c), lambda g: etf_book(random_spells(tom, g), C)[0], etf_dev, etf_hold, 252, True, 79),
++        "index_dip": Sleeve("index_dip", lambda d, c: etf_book(dip_weights(C, d), C, c), lambda g: etf_book(random_spells(dip, g), C)[0], etf_dev, etf_hold, 252, True, 80),
++        "funding_spike": Sleeve("funding_spike", lambda d, c: _net(spike_weights(sides, P, d), P, Q, F, c), lambda g: _net(spike_weights(random_sides(sides, elig, g), P), P, Q, F)[0], dev, hold, 365, False, 81),
++        "capitulation": Sleeve("capitulation", lambda d, c: _net(flush_weights(events, P, d), P, Q, F, c), lambda g: _net(random_spells(flush_weights(events, P), g), P, Q, F)[0], dev, hold, 365, True, 82),
++        "alt_weekend": Sleeve("alt_weekend", lambda d, c: _net(weekend_weights(wsig, P, Q, d), P, Q, F, c), lambda g: _net(weekend_weights(noise(g, _sunday_mask(P)), P, Q), P, Q, F)[0], dev, hold, 365, False, 83),
++        "smart_gap": Sleeve("smart_gap", lambda d, c: _sized(gap, P, Q, F, delay=d, cost_mult=c), lambda g: _sized(noise(g, gap.notna()), P, Q, F)[0], dev, hold, 365, False, 84),
++    }
++
++
++def _sunday_mask(P: pd.DataFrame) -> pd.DataFrame:
++    return pd.DataFrame(np.repeat((P.index.dayofweek == 6).reshape(-1, 1), P.shape[1], axis=1), index=P.index, columns=P.columns)
++
++
++def _note_opened(name: str) -> None:
++    OPENED.parent.mkdir(parents=True, exist_ok=True)
++    if OPENED.exists() and name in OPENED.read_text(encoding="utf-8").split():
++        print(f"note: {name}'s holdout was opened before, so this repeats the same numbers and is not new evidence")
++    with open(OPENED, "a", encoding="utf-8") as f:
++        f.write(name + "\n")
++
++
++def run(open_holdout: Optional[str] = None) -> Dict[str, bool]:
++    all_ = sleeves()
++    out = {}
++    for name, s in all_.items():
++        if open_holdout and name != open_holdout:
++            continue
++        out[name] = s.judge()
++    if open_holdout:
++        if not out.get(open_holdout):
++            raise SystemExit(f"{open_holdout} did not pass development, so its holdout stays locked")
++        _note_opened(open_holdout)
++        all_[open_holdout].open_holdout()
++    return out
++
++
++if __name__ == "__main__":
++    a = argparse.ArgumentParser(description=__doc__)
++    a.add_argument("cmd", choices=["run"])
++    a.add_argument("--open-holdout")
++    x = a.parse_args()
++    run(x.open_holdout)
+diff --git a/apex/live/mainnet.py b/apex/live/mainnet.py
+index b651dd2..8fe52b2 100644
+--- a/apex/live/mainnet.py
++++ b/apex/live/mainnet.py
+@@ -951,7 +951,7 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
+         kind = action.get("type")
+         if kind not in ALLOWED_ACTIONS:
+             raise RuntimeError(f"refusing to send a {kind!r} action on mainnet")
+-        why = trigger_refusal(action) if kind == "order" else None
++        why = (trigger_refusal(action) or own_order_refusal(action, request)) if kind == "order" else None
+         if why:
+             raise RuntimeError(f"refusing to send {why} on mainnet")
+         require_mainnet(ex)
+@@ -1003,6 +1003,23 @@ def trigger_refusal(action: dict) -> Optional[str]:
+     return None
+ 
+ 
++def own_order_refusal(action: dict, request: Optional[dict] = None) -> Optional[str]:
++    """Why an order action must not be signed for whose order it is, or None (OMS review L4, audit E07, 2026-11-21). Every mainnet send path
++    (MainnetVenue.submit through order_cloid, exch_stops through its stop ids) carries this machine's id, so this refuses nothing the loop
++    sends: a plain order whose client id is missing or is not ORDER_PREFIX + this machine's tag (another system's order, or a resend under
++    another machine's name), an action that adds a builder fee to every order (ccxt does so once its approvedBuilderFee option is set), and
++    an order placed for a vault or sub-account. Stricter only: trigger orders keep trigger_refusal's own rule."""
++    if "builder" in action:
++        return "an order action that carries a builder fee"
++    if isinstance(request, dict) and request.get("vaultAddress"):
++        return "an order for a vault or sub-account"
++    pre = (ORDER_PREFIX + xs.host_tag()).lower()
++    for o in action.get("orders") or []:
++        if xs.plain_order(o) and not str(o.get("c") or "").lower().startswith(pre):
++            return "a plain order that does not carry this machine's client id"
++    return None
++
++
+ def require_mainnet(ex) -> None:
+     urls = ex.urls.get("api", {})
+     vals = list(urls.values()) if isinstance(urls, dict) else [urls]
+diff --git a/apex/live/quiet_alert.py b/apex/live/quiet_alert.py
+index 540fb7f..d2562ce 100644
+--- a/apex/live/quiet_alert.py
++++ b/apex/live/quiet_alert.py
+@@ -10,8 +10,8 @@ What it watches
+   alive.) With state/mainnet/ARMED in place and no check completed for more than QUIET_MIN (12) minutes the owner is
+   told once, by the path every other alert takes (hl_status.popup: the ntfy topic and the screen). A reminder follows an hour later and
+   then at doubling gaps up to every six hours, and one all-clear when a check completes again. Nothing is sent while mainnet is not armed.
+-  Under HALT the loop does not check limits by design (mainnet.one_pass returns first), so the watch is paused and counts again from the
+-  moment HALT is lifted.
++  Under HALT the watch goes on (audit Y01, 2026-11-21): since 2026-11-18 the loop checks its limits under HALT and writes alive.json every
++  pass, and HALT leaves the positions open. (Until then this watch paused under HALT, from when HALT meant no limit check at all.)
+ 
+ Where it runs
+   Its own loop, started by the keepalive task, looking every minute:    python -m apex.live.quiet_alert --loop
+@@ -218,9 +218,11 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
+ 
+     if not is_armed:
+         pass                                         # an open episode ends without a word: the disarm told the owner, and nothing is sent unarmed
+-    elif HALT.exists():
+-        out.update(status="halted", episode=ep, armed_seen=st.get("armed_seen") or out["checked"], halt_seen=out["checked"])
+     else:
++        # HALT does not pause the watch (audit Y01, 2026-11-21): since 2026-11-18 the loop checks its limits under HALT and writes alive.json
++        # every pass (mainnet.one_pass), and HALT leaves every position open. A HALT is written by the loop itself on a foreign fill or a
++        # damaged risk.json, the hours something is wrong: a loop that dies then must be reported like any other.
++        halted = HALT.exists()
+         seen = _ts(st.get("armed_seen")) or now
+         watch = _ts(_load(WATCH).get("ran"))
+         beat = max(t for t in (_ts(_load(ARMED).get("at")) or seen, watch, _ts(st.get("halt_seen"))) if t is not None)
+@@ -228,7 +230,7 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
+         out.update(armed_seen=seen.isoformat(timespec="seconds"), halt_seen=st.get("halt_seen"), last_watch=watch.isoformat(timespec="seconds") if watch is not None else None,
+                    quiet_min=round(age, 1))
+         if age <= QUIET_MIN:
+-            out["status"] = "ok"
++            out["status"] = "halted" if halted else "ok"
+             if ep and ep.get("alerted"):
+                 was = _mins(beat, _ts(ep.get("since")) or beat)
+                 if watch is None or watch != beat:   # the count restarted (HALT lifted, armed again) and no check has completed yet: no all-clear
+@@ -241,7 +243,8 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
+             last = _ts(ep.get("last_sent"))
+             if not ep.get("alerted"):
+                 held = str(_load(HELD).get("why") or "")
+-                text = (f"APEX MAINNET LOOP IS QUIET: armed, and no limit check has completed for {age:.0f} min "
++                text = (f"APEX MAINNET LOOP IS QUIET: armed{' and HALTED (positions stay open under HALT)' if halted else ''}, and no limit check "
++                        f"has completed for {age:.0f} min "
+                         + (f"(last at {watch:%H:%M} UTC). " if watch is not None and watch == beat else f"(none since {beat:%H:%M} UTC). ")
+                         + "The 10 % and 3 % stops are not being checked on this PC. "
+                         + (f"The loop last said it was holding: {held[:160]}. " if held else "")
+diff --git a/apex/lockup_short.py b/apex/lockup_short.py
+index ce2a5c5..3522835 100644
+--- a/apex/lockup_short.py
++++ b/apex/lockup_short.py
+@@ -35,6 +35,7 @@ import pandas as pd
+ from . import hl_xyz as x
+ from .broad import RISK_UNIT
+ from .hl_events import session_of, stock_beta
++from .hl_more import final_verdict
+ 
+ NAME = "lockup_short"
+ EVENTS = Path("docs/lockup_short_events.csv")
+@@ -299,7 +300,7 @@ def run(open_holdout: bool = False, data: Optional[Callable] = None, events: Opt
+         out["holdout"] = {**h, "passes": passes_forward(h)}
+         print(f"{NAME} FORWARD: {h['events']} events, mean net {h['mean_net']:+.4f} (t {h['t']:.2f}), control mean {h['control_mean']:+.4f} sd {h['control_sd']:.4f}. "
+               f"{'PASSES: a forward paper book may be registered' if out['holdout']['passes'] else 'fails'}", flush=True)
+-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
++    out["verdict"] = final_verdict(ok, out["holdout"])
+     return out
+ 
+ 
+diff --git a/apex/rebalance_clock.py b/apex/rebalance_clock.py
+index 153a041..fb67d2c 100644
+--- a/apex/rebalance_clock.py
++++ b/apex/rebalance_clock.py
+@@ -35,6 +35,7 @@ import pandas as pd
+ from . import bayes_band_audit as ba
+ from . import hour_season as hs
+ from . import strat_lab as sl
++from .hl_more import final_verdict
+ 
+ NAME = "rebalance_clock"
+ DECISION_HOUR = 0                          # the stack's daily sleeves decide on the 00:00 UTC close
+@@ -246,7 +247,7 @@ def run(open_holdout: bool = False, loader: Optional[Callable] = None, weights_f
+         out["holdout"] = {**h, "passes": hok, "bar": "saving above 0 bp a dollar"}
+         print(f"{NAME} 2026 HOLDOUT: saving {h['saving_bp']:+.2f} bp a dollar, t {h['t']:.2f}, {h['orders']} orders. "
+               f"{'SURVIVES: a paper runner beside the live one may be registered' if hok else 'fails its holdout'}", flush=True)
+-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
++    out["verdict"] = final_verdict(ok, out["holdout"])
+     return out
+ 
+ 
+diff --git a/apex/sim/world.py b/apex/sim/world.py
+index 4d943ca..b34d05a 100644
+--- a/apex/sim/world.py
++++ b/apex/sim/world.py
+@@ -535,11 +535,32 @@ class World:
+                     pass
+ 
+     def fsync(self, fd: int) -> None:
++        """Remembers the fsynced size of the file behind fd, so a power cut cannot take it away. Linux names the file through /proc; Windows
++        and macOS have no /proc, and until the audit of 2026-11-21 nothing was remembered there: every power cut then cut fsynced records
++        back to their size at the last start (the PC's seed 3 'foreign_undetected': SENT lost the records of orders that had gone, so their
++        fills read as another machine's). There the file is found by its identity (st_dev, st_ino) under the world's folder."""
+         try:
+-            path = os.readlink(f"/proc/self/fd/{fd}")
+-            self._durable[path] = os.fstat(fd).st_size
++            st = os.fstat(fd)
+         except OSError:
+-            pass
++            return
++        try:
++            path: Optional[str] = os.readlink(f"/proc/self/fd/{fd}")
++        except OSError:
++            path = self._path_of(st)
++        if path:
++            self._durable[path] = st.st_size
++
++    def _path_of(self, st: os.stat_result) -> Optional[str]:
++        if not getattr(st, "st_ino", 0):
++            return None
++        for f in Path(self.root).rglob("*"):
++            try:
++                s2 = f.stat()
++            except OSError:
++                continue
++            if s2.st_ino == st.st_ino and s2.st_dev == st.st_dev and f.is_file():
++                return str(f)
++        return None
+ 
+     def _maybe_twin(self, p: Proc) -> None:
+         if not p.main or not self.twins or self.clock.t - self.t0 < self.twins[0][0]:
+diff --git a/apex/statarb_band.py b/apex/statarb_band.py
+index c0ae1f5..20a5205 100644
+--- a/apex/statarb_band.py
++++ b/apex/statarb_band.py
+@@ -35,7 +35,7 @@ from . import hl_quant as q
+ from .backtest.metrics import sharpe
+ from .broad import eligible, load_universe
+ from .hl_edge import TARGET_VOL, report
+-from .hl_more import passes_neutral, survives
++from .hl_more import final_verdict, passes_neutral, survives
+ from .hl_multi import DEV_END, DEV_START, HOLD_END, HOLD_START, TOP, _net
+ from .hl_turnover import BAND_NARROW, band_path
+ from .portfolio import vol_target
+@@ -149,7 +149,7 @@ def run(open_holdout: bool = False, loader: Optional[Callable] = None, scores_fn
+         out["holdout"] = {**h, "dates": [HOLD_START, HOLD_END], "passes": hok}
+         _show(f"{NAME} HOLDOUT", h)
+         print("SURVIVES the holdout: a forward paper book beside the others may be registered" if hok else "fails its holdout", flush=True)
+-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
++    out["verdict"] = final_verdict(ok, out["holdout"])
+     return out
+ 
+ 
+diff --git a/apex/stress_committee.py b/apex/stress_committee.py
+index eee6e4f..e7c052b 100644
+--- a/apex/stress_committee.py
++++ b/apex/stress_committee.py
+@@ -21,7 +21,7 @@ Part 1, stress
+       its distance EITHER way (exch_stops.fresh), so it only catches a fast move;
+     isolated legs lost at a 1/(2 x 3) move (stack_exec.ISO_LEV, HL_EDGE 37), the account liquidated at maintenance margin (half of initial at
+       each market's top leverage, margin_modes.json, else hl_hold.DEFAULT_LEV), auto-deleveraging of the winning side, an exchange outage
+-      (nothing trades, the move arrives as one gap), and the PC offline (no limit, no throttle, no funding stop, no fade exit, stops not reset).
++      (nothing trades or triggers, the book is still marked and pays funding, the reopen is a gap), and the PC offline (no limit, no throttle, no funding stop, no fade exit, stops not reset).
+   Slippage at exits: the recorded order books (data/hl/tape, the last hours) walked at the order's size times the scenario's depth cut,
+   plus the widened spread; with no tape, the square-root rule of hl_hold (one day's vol x root of the share of a day's volume).
+   Historical windows (March 2020, LUNA, FTX, August 2024, October 2025, where the PC's data covers them) two ways: today's weights through
+@@ -322,7 +322,7 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
+     anchor = {c: 1.0 for c in coins}
+     dist = {c: stop_distance(spec, w[c]) for c in coins}
+     live = {c: bool(exch) for c in coins}
+-    pending = {c: 0.0 for c in coins}
++    reopen_gap = False                                      # the venue was down: its first step up is a gap for the stops
+     run_against = {c: 0 for c in coins}
+     prints = max(1, math.ceil(se.FUNDING_STOP_PRINTS / shock.step_hours))
+     per_day = max(1, 24 // shock.step_hours)
+@@ -345,18 +345,27 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
+ 
+     for t in range(len(shock.ret)):
+         rt, ft = shock.ret.iloc[t], shock.fund.iloc[t]
+-        if not shock.up[t]:                                 # nothing trades; the move waits and arrives as one jump
++        if not shock.up[t]:                                 # nothing trades, triggers or is liquidated, but the book is still marked:
++            for c in coins:                                 # the move and the scenario's funding accrue (audit E01: they were dropped,
++                R = float(rt.get(c, 0.0) or 0.0)            # so an outage ending the horizon hid its loss), and the reopen is a gap
++                if n[c]:
++                    E += n[c] * R
++                    n[c] *= 1 + R
++                px[c] *= 1 + R
+             for c in coins:
+-                pending[c] += math.log1p(float(rt.get(c, 0.0) or 0.0))
++                if n[c]:
++                    E -= n[c] * float(ft.get(c, 0.0) or 0.0)
++            low = min(low, E)
++            reopen_gap = True
+             continue
+         pc = bool(shock.pc[t])
+         day = str(t // per_day)
+         if pc and halt.get("day") != day:                   # the loop's first look of a UTC day fixes the day's start, before the day moves
+             halt["day"], halt["day_start"] = day, E
+-        jump = bool(shock.gap[t]) or any(pending.values())
++        jump = bool(shock.gap[t]) or reopen_gap
++        reopen_gap = False
+         for c in coins:
+-            R = math.expm1(pending[c] + math.log1p(float(rt.get(c, 0.0) or 0.0)))
+-            pending[c] = 0.0
++            R = float(rt.get(c, 0.0) or 0.0)
+             p_new = px[c] * (1 + R)
+             if n[c] and live[c]:
+                 side = 1.0 if n[c] > 0 else -1.0
+diff --git a/apex/vol_band_matched.py b/apex/vol_band_matched.py
+index 2cb02fc..71f1c95 100644
+--- a/apex/vol_band_matched.py
++++ b/apex/vol_band_matched.py
+@@ -33,6 +33,7 @@ from . import bayes_band_audit as ba
+ from . import strat_lab as sl
+ from . import vol_band as vb
+ from .fund import estate_shadow as es
++from .hl_more import final_verdict
+ 
+ NAME = "vol_band_matched"
+ MEAN_DAYS = 365                                 # the scaler's own trailing mean it is divided by
+@@ -201,7 +202,7 @@ def run(open_holdout: bool = False, dev_fn: Optional[Callable[[], dict]] = None,
+             out["holdout"] = {**f, "weeks": round(weeks, 1), "paper_check": paper_check(rec, paper)}
+             print(f"{NAME} FORWARD ({weeks:.1f} weeks): " + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in f["checks"].items())
+                   + f". {'PASSES' if f['passes'] else 'fails'}", flush=True)
+-    out["verdict"] = "PASS" if dev["passes"] and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if dev["passes"] else "FAIL")
++    out["verdict"] = final_verdict(dev["passes"], out["holdout"])
+     return out
+ 
+ 
+diff --git a/deploy/README.md b/deploy/README.md
+index d5bc760..f4f8810 100644
+--- a/deploy/README.md
++++ b/deploy/README.md
+@@ -137,11 +137,19 @@ Then, in `deploy/.env` on the server, never in the repo or in chat. Use a wallet
+ APEX_HL_CORE_TESTNET=1
+ HL_TESTNET_ADDRESS=...
+ HL_TESTNET_KEY=...
+-APEX_TICK_MESSAGES=1        # the server now sends the notices and the daily summary (scripts/hl_tick.py messages_here)
++APEX_TICK_MESSAGES=1        # the server is now the primary: it sends the notices and the daily summary and writes the forward ledger
+ ```
+ 
+ and `docker compose -f deploy/compose.yml up -d` to apply it.
+ 
++**The forward ledger has one writer** (audit Y03, 2026-11-21). Until `APEX_TICK_MESSAGES=1` the server's tick does not append to
++`state/ledger` (its `ledger` step reads "off: not the primary machine"; the status view says the ledger has not written, which is true).
++The PC's hourly task keeps writing it until `pc_handover.bat` disables that task (a pass already running finishes its hour, so wait until
++`state\fund\tick.lock` is gone on the PC), so the server's copy is behind by those hours. Just before setting the flag: after the handover, copy `state/ledger` from the PC again (`tar -czf ledger.tgz state/ledger` on the PC, unpack
++over the server's `state/ledger` with the services stopped), then run `python -m apex.fund.ledger_verify state/ledger` on the server and
++check that its "Newest line" hash is the PC's. Two machines appending to copies of one chain make two time-stamped continuations of the
++same record, and an outsider cannot tell which one is the record.
++
+ ## After it is running
+ 
+ One record only, and one machine per account. Once the server's status view reads healthy, on the PC double-click **`deploy\pc_handover.bat`** (it asks for administrator rights). It:
+diff --git a/scripts/hl_tick.py b/scripts/hl_tick.py
+index 6bc2fc3..4c25a4a 100644
+--- a/scripts/hl_tick.py
++++ b/scripts/hl_tick.py
+@@ -1,379 +1,391 @@
+-"""The hourly Hyperliquid work on its own, for a server: paper scoring, the order runner and the health checks.
+-
+-python scripts/hl_tick.py          one pass
+-python scripts/hl_tick.py --loop   one pass now, then each hour at HH:06:30
+-
+-Paper unless APEX_HL_CORE_TESTNET=1, which adds the testnet. There is no mainnet path. One step failing never stops the others or the loop.
+-The one step that concerns the real-money loop, mainnet_quiet, reads state files and can only send the owner an alert. The readiness step
+-refreshes the Go live checklist as fund_tick does: it reads and signs nothing.
+-A failed step is recorded in state/fund/health.json (failed_steps), as fund_tick records it, so apex.hl_status alerts on it; each pass also
+-writes state/fund/hl_tick.json (when, and which steps failed), which the container's healthcheck reads (deploy/compose.yml).
+-"""
+-from __future__ import annotations
+-
+-import argparse
+-import inspect
+-import json
+-import os
+-import subprocess
+-import sys
+-import time
+-import traceback
+-from pathlib import Path
+-from typing import Callable, Dict
+-
+-import pandas as pd
+-
+-ROOT = Path(__file__).resolve().parents[1]
+-sys.path.insert(0, str(ROOT))
+-HEALTH = ROOT / "state" / "fund" / "health.json"      # fund_tick's health file: apex.hl_status reads failed_steps from it (step_lines)
+-LAST_PASS = ROOT / "state" / "fund" / "hl_tick.json"  # this loop's own last pass, for the healthcheck
+-ESTATE_BUDGET_S = 120       # the estate step's reads stop here (as fund_tick's): it runs before the stack passes
+-SCORING_LIMIT_S = 45 * 60    # a normal pass takes about 15 minutes. This leaves room for it and still reaches the next hour's limits on time
+-
+-
+-def seconds_to_next(now: pd.Timestamp, minute: int = 6, second: int = 30) -> float:
+-    at = now.floor("h") + pd.Timedelta(minutes=minute, seconds=second)
+-    if at <= now:
+-        at += pd.Timedelta(hours=1)
+-    return (at - now).total_seconds()
+-
+-
+-def hl_limits():
+-    from apex.live import hl_core_exec as hx
+-    return hx.hourly(limits_only=True)
+-
+-
+-def limited(code: str, limit_s: float = SCORING_LIMIT_S) -> str:
+-    """Runs code in its own process and kills it at the limit. A thread could not be killed, and a hung score would stop every later hour's limits."""
+-    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit_s)
+-    if r.returncode:
+-        raise RuntimeError(r.stderr[-800:])
+-    return r.stdout.strip()
+-
+-
+-def stack_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True)
+-
+-
+-def stack_c_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, capped=True)
+-
+-
+-def unlocks():
+-    from apex.data import unlocks as u
+-    if not u.stale():
+-        return "not_due"
+-    return limited("from apex.data import unlocks; unlocks.download()", 20 * 60)
+-
+-
+-def stack_n_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, netted=True)
+-
+-
+-def stack_max_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, maxed=True)
+-
+-
+-def _max1k_live() -> bool:
+-    """stack_max_1k retired 2026-11-20: runs only while the testnet copy runs it (scripts/fund_tick.max1k_live)."""
+-    try:
+-        return Path("state/testnet/runner.txt").read_text(encoding="utf-8").strip() == "stack_max_1k"
+-    except OSError:
+-        return False
+-
+-
+-def stack_max_1k_limits():
+-    from apex.live import stack_exec
+-    if not _max1k_live():
+-        return {"status": "retired"}
+-    return stack_exec.hourly(limits_only=True, max1k=True)
+-
+-
+-def stack_lab_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, lab=True)
+-
+-
+-# stack_best, stack_dyn and stack_combo ran in fund_tick only, so on a server they never ran and the pilot's testnet twin (stack_combo)
+-# went stale within two hours: arming refused, and an armed loop held to its stops (found 2026-11-17, deploy/README.md).
+-def stack_best_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, best=True)
+-
+-
+-def stack_dyn_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, dyn=True)
+-
+-
+-def stack_combo_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, combo=True)
+-
+-
+-def mainnet_quiet():
+-    """As in fund_tick: the backstop of the watcher of the armed real-money loop (apex/live/quiet_alert.py), which has its own loop. While
+-    that loop is not running the same check is made here once an hour. Reads state files only; nothing is sent unless the account is armed."""
+-    from apex.live import quiet_alert
+-    return quiet_alert.backstop()
+-
+-
+-def stack_best():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(best=True)             # stack_all plus the owner's three forward picks (HL_EDGE section 76)
+-
+-
+-def stack_dyn():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(dyn=True)              # every sleeve, governed shares (HL_EDGE section 77)
+-
+-
+-def stack_combo():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(combo=True)            # half stack_best fixed, half stack_dyn governed (HL_EDGE section 80); the pilot's twin
+-
+-
+-def profit_lock():
+-    """Paper only, after stack_combo's pass: reads that book's files, writes its own, trades nothing (apex/profit_lock.py)."""
+-    from apex import profit_lock as pl
+-    return pl.tick()
+-
+-
+-def latency():
+-    """One line an hour in state/app/latency.jsonl: how long this machine takes to reach Hyperliquid (apex/app/latency_log.py). Public reads only."""
+-    return limited("import json; from apex.app import latency_log; print(json.dumps(latency_log.record(), default=str))", 150)
+-
+-
+-def stack_core_limits():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(limits_only=True, core=True)
+-
+-
+-def stack_core():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(core=True)              # carry at 3x, the hedge, the fade and bayes_band at 0.25 (HL_EDGE 109)
+-
+-
+-def stack_lab():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(lab=True)               # paper (testnet copy only if APEX_STACK_TESTNET names it): full_stack_c plus the strategy lab's five rules
+-
+-
+-def stack_max():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(maxed=True)            # paper, as above. The macro sleeve is scored by fund_tick, so on a server without it that sleeve adds nothing
+-
+-
+-def stack_max_1k():
+-    from apex.live import stack_exec
+-    if not _max1k_live():
+-        return {"status": "retired"}
+-    return stack_exec.hourly(max1k=True)            # paper twin of the $1,000 testnet copy: stack_max concentrated at a fixed $1,000 (HL_EDGE section 69)
+-
+-
+-def hl_books():
+-    from apex.fund import hl_shadow
+-    if not hl_shadow.due():
+-        return "not_due"
+-    return limited("import json; from apex.fund import hl_shadow; print(json.dumps(hl_shadow.run(), default=str))")
+-
+-
+-def hl_core_exec():
+-    from apex.live import hl_core_exec as hx
+-    return hx.hourly()
+-
+-
+-def stack():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly()
+-
+-
+-def stack_c():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(capped=True)
+-
+-
+-def stack_n():
+-    from apex.live import stack_exec
+-    return stack_exec.hourly(netted=True)
+-
+-
+-def ledger():
+-    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns."""
+-    return limited("import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))", 15 * 60)
+-
+-
+-def hl_xyz():
+-    from apex.fund import xyz_shadow
+-    if not xyz_shadow.due():
+-        return "not_due"
+-    return limited("import json; from apex.fund import xyz_shadow; print(json.dumps(xyz_shadow.tick(), default=str))")
+-
+-
+-def xyz_orb():
+-    """Forward research only, after xyz refresh; never the diagnostic replay/backfill."""
+-    return limited("import json; from apex import xyz_orb as orb, hl_xyz; print(json.dumps(orb.tick(funding_fetch=hl_xyz._funding), default=str))", 10 * 60)
+-
+-
+-def estate():
+-    """Rules brought over from the owner's other projects, scored forward on their venue. docs/ESTATE_LEDGER.md. It runs before the stack
+-    passes, so its reads stop after ESTATE_BUDGET_S where estate_shadow.run takes a budget (fund_tick does the same, fix/laneF); stored
+-    bars stand in for the rest. Asked of the signature, so this works with and without that parameter."""
+-    from apex.fund import estate_shadow
+-    if not estate_shadow.due():
+-        return "not_due"
+-    budget = f"budget_s={ESTATE_BUDGET_S}" if "budget_s" in inspect.signature(estate_shadow.run).parameters else ""
+-    return limited(f"import json; from apex.fund import estate_shadow; print(json.dumps(estate_shadow.run({budget}), default=str)[-600:])", 10 * 60)
+-
+-
+-def hl_outcomes():
+-    return limited("import json; from apex import hl_outcomes; print(json.dumps(hl_outcomes.tick(), default=str))", 10 * 60)
+-
+-
+-def outcome_taker():
+-    """After the outcome snapshot: the taker-flow paper book (apex/outcome_taker.py, HL_EDGE section 70). Reads hl_outcomes' records only; counts out."""
+-    return limited("import json; from apex import outcome_taker as ot; print(json.dumps({'record': ot.record(), 'settle': ot.settle()}))", 10 * 60)
+-
+-
+-def tape_lab():
+-    """Fixed signals from the recorded tape, scored forward (apex/tape_lab.py). Reads only; on a server without the recorder it finds no hours."""
+-    return limited("import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))", 20 * 60)
+-
+-
+-def fwd_desk():
+-    """Wallet positions recorded each hour, the learner and the forward scores (apex/fwd_desk.py). Public reads only; no orders, no keys."""
+-    return limited("import json; from apex import fwd_desk; print(json.dumps(fwd_desk.tick(), default=str))", 45 * 60)
+-
+-
+-def execution_audit():
+-    """Derived execution attribution only; cached tape replay, no orders or keys."""
+-    return limited("from apex.live import execution_audit as ea; print(ea.status_line(ea.update()))", 10 * 60)
+-
+-
+-def hl_health():
+-    from apex.hl_status import alert, record_clock
+-    record_clock()                         # the PC clock against Hyperliquid's, for the check in alert(); never raises
+-    return alert()
+-
+-
+-# The three steps fund_tick runs on the PC and this loop lacked (found 2026-11-18): without them a server's Go live checklist went stale,
+-# its owner was never told about strategies waiting for review, and no daily summary reached the phone. The same functions as fund_tick.
+-def mainnet_readiness():
+-    from apex.live import mainnet as checklist
+-    return {"ready": checklist.readiness().get("ready")}       # the Go live checklist stays current; reads only, signs nothing
+-
+-
+-def messages_here(env=os.environ) -> bool:
+-    """Whether this machine sends the owner's notices and daily summary. The PC sends them from fund_tick until it is handed over
+-    (deploy/pc_handover.ps1 disables that task); a server started before the handover would send each a second time, from the same copied
+-    state. So the server sends them only once deploy/.env says APEX_TICK_MESSAGES=1, set in the same step as the handover (deploy/README.md)."""
+-    return str(env.get("APEX_TICK_MESSAGES") or "").strip() == "1"
+-
+-
+-def notices():
+-    if not messages_here():
+-        return "off: APEX_TICK_MESSAGES is not 1 (the PC sends them until it is handed over)"
+-    from apex.app import data
+-    return {"sent": data.announce()}                           # once each: strategies ready for review, admissions and cuts (HL_EDGE 82)
+-
+-
+-def daily_summary():
+-    if not messages_here():
+-        return "off: APEX_TICK_MESSAGES is not 1 (the PC sends it until it is handed over)"
+-    from apex.app import daily
+-    return daily.send_if_due()                                 # once a day after 00:00 UTC when phone alerts are on
+-
+-
+-# estate before the stack passes (as fund_tick since fix/laneF): their bayes_band, chassis and superatr sleeves read the bars it refreshes,
+-# and after them they traded an hour late. mainnet_readiness and notices after profit_lock, daily_summary last, as on the PC.
+-STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "stack_core_limits": stack_core_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "estate": estate, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "mainnet_readiness": mainnet_readiness, "notices": notices, "stack_lab": stack_lab, "stack_core": stack_core, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health, "daily_summary": daily_summary}
+-
+-
+-def _now_iso() -> str:
+-    return pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")
+-
+-
+-def _write_json(path: Path, rec: dict) -> None:
+-    path.parent.mkdir(parents=True, exist_ok=True)
+-    tmp = path.with_name(path.name + ".tmp")
+-    tmp.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+-    tmp.replace(path)
+-
+-
+-def note_step(label: str, error: BaseException = None, health: Path = None) -> None:
+-    """fund_tick.note_step's record, in the same file and shape: failed_steps {step: {at, type, count}} for every step whose last run
+-    raised, removed when it next succeeds (apex/hl_status.py step_lines reports them). Until 2026-11-18 a failed step here was a traceback
+-    in the container's log and nothing else. The exception's type only: its text can hold an address or a path."""
+-    health = HEALTH if health is None else Path(health)
+-    try:
+-        h = json.loads(health.read_text(encoding="utf-8")) if health.exists() else {}
+-        if not isinstance(h, dict):
+-            h = {}
+-        failed = h.get("failed_steps") if isinstance(h.get("failed_steps"), dict) else {}
+-        if error is None:
+-            if label not in failed:
+-                return
+-            failed.pop(label)
+-        else:
+-            before = failed.get(label) if isinstance(failed.get(label), dict) else {}
+-            failed[label] = {"at": _now_iso(), "type": type(error).__name__, "count": int(before.get("count") or 0) + 1}
+-            from apex.netcause import net_caused
+-            if net_caused(error):                  # the status page folds these into one "internet" line
+-                failed[label]["net"] = True
+-                from apex.netcause import dns_caused
+-                if dns_caused(error):              # named as the PC's DNS, not the internet
+-                    failed[label]["dns"] = True
+-        h["failed_steps"] = failed
+-        _write_json(health, h)
+-    except Exception as e:                 # bookkeeping: it must never stop a step or the loop
+-        print("step record not written:", type(e).__name__, flush=True)
+-
+-
+-def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Path = None) -> Dict[str, bool]:
+-    done = {}
+-    started = _now_iso()
+-    print(f"--- {started} hl tick", flush=True)
+-    for label, fn in steps.items():
+-        try:
+-            print(label, json.dumps(fn(), default=str)[:800], flush=True)
+-            done[label] = True
+-        except Exception as e:             # a venue or data fault in one step must not stop the limit checks in the next
+-            print(label, "failed", flush=True)
+-            traceback.print_exc()
+-            done[label] = False
+-            note_step(label, e, health)
+-            continue
+-        note_step(label, None, health)
+-    try:
+-        _write_json(LAST_PASS if last_pass is None else Path(last_pass),
+-                    {"started": started, "at": _now_iso(), "failed": sorted(k for k, ok in done.items() if not ok)})
+-    except Exception as e:
+-        print("last pass not written:", type(e).__name__, flush=True)
+-    return done
+-
+-
+-def heartbeat(url: str = "", get: Callable = None) -> str:
+-    """A dead-man signal to an outside check such as healthchecks.io, which tells the owner when the pings stop. The alerts in hl_health run on
+-    this server, so they cannot say that the server itself has stopped. Sent after every pass, whatever its steps did: step faults are hl_health's to report."""
+-    from apex.alert_config import beat
+-    return beat("tick", get=get, url=url)  # the beat file the quiet_alert loop watches, then the ping; a failed one never stops the loop
+-
+-
+-if __name__ == "__main__":
+-    os.chdir(ROOT)
+-    a = argparse.ArgumentParser(description=__doc__)
+-    a.add_argument("--loop", action="store_true")
+-    x = a.parse_args()
+-    if not x.loop:
+-        ok = all(once().values())
+-        print("heartbeat", heartbeat(), flush=True)
+-        sys.exit(0 if ok else 1)
+-    while True:
+-        once()
+-        print("heartbeat", heartbeat(), flush=True)
+-        time.sleep(seconds_to_next(pd.Timestamp.now(tz="UTC")))
++"""The hourly Hyperliquid work on its own, for a server: paper scoring, the order runner and the health checks.
++
++python scripts/hl_tick.py          one pass
++python scripts/hl_tick.py --loop   one pass now, then each hour at HH:06:30
++
++Paper unless APEX_HL_CORE_TESTNET=1, which adds the testnet. There is no mainnet path. One step failing never stops the others or the loop.
++The one step that concerns the real-money loop, mainnet_quiet, reads state files and can only send the owner an alert. The readiness step
++refreshes the Go live checklist as fund_tick does: it reads and signs nothing.
++A failed step is recorded in state/fund/health.json (failed_steps), as fund_tick records it, so apex.hl_status alerts on it; each pass also
++writes state/fund/hl_tick.json (when, and which steps failed), which the container's healthcheck reads (deploy/compose.yml).
++"""
++from __future__ import annotations
++
++import argparse
++import inspect
++import json
++import os
++import subprocess
++import sys
++import time
++import traceback
++from pathlib import Path
++from typing import Callable, Dict
++
++import pandas as pd
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++HEALTH = ROOT / "state" / "fund" / "health.json"      # fund_tick's health file: apex.hl_status reads failed_steps from it (step_lines)
++LAST_PASS = ROOT / "state" / "fund" / "hl_tick.json"  # this loop's own last pass, for the healthcheck
++ESTATE_BUDGET_S = 120       # the estate step's reads stop here (as fund_tick's): it runs before the stack passes
++SCORING_LIMIT_S = 45 * 60    # a normal pass takes about 15 minutes. This leaves room for it and still reaches the next hour's limits on time
++
++
++def seconds_to_next(now: pd.Timestamp, minute: int = 6, second: int = 30) -> float:
++    at = now.floor("h") + pd.Timedelta(minutes=minute, seconds=second)
++    if at <= now:
++        at += pd.Timedelta(hours=1)
++    return (at - now).total_seconds()
++
++
++def hl_limits():
++    from apex.live import hl_core_exec as hx
++    return hx.hourly(limits_only=True)
++
++
++def limited(code: str, limit_s: float = SCORING_LIMIT_S) -> str:
++    """Runs code in its own process and kills it at the limit. A thread could not be killed, and a hung score would stop every later hour's limits."""
++    r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=limit_s)
++    if r.returncode:
++        raise RuntimeError(r.stderr[-800:])
++    return r.stdout.strip()
++
++
++def stack_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True)
++
++
++def stack_c_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, capped=True)
++
++
++def unlocks():
++    from apex.data import unlocks as u
++    if not u.stale():
++        return "not_due"
++    return limited("from apex.data import unlocks; unlocks.download()", 20 * 60)
++
++
++def stack_n_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, netted=True)
++
++
++def stack_max_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, maxed=True)
++
++
++def _max1k_live() -> bool:
++    """stack_max_1k retired 2026-11-20: runs only while the testnet copy runs it (scripts/fund_tick.max1k_live)."""
++    try:
++        return Path("state/testnet/runner.txt").read_text(encoding="utf-8").strip() == "stack_max_1k"
++    except OSError:
++        return False
++
++
++def stack_max_1k_limits():
++    from apex.live import stack_exec
++    if not _max1k_live():
++        return {"status": "retired"}
++    return stack_exec.hourly(limits_only=True, max1k=True)
++
++
++def stack_lab_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, lab=True)
++
++
++# stack_best, stack_dyn and stack_combo ran in fund_tick only, so on a server they never ran and the pilot's testnet twin (stack_combo)
++# went stale within two hours: arming refused, and an armed loop held to its stops (found 2026-11-17, deploy/README.md).
++def stack_best_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, best=True)
++
++
++def stack_dyn_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, dyn=True)
++
++
++def stack_combo_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, combo=True)
++
++
++def mainnet_quiet():
++    """As in fund_tick: the backstop of the watcher of the armed real-money loop (apex/live/quiet_alert.py), which has its own loop. While
++    that loop is not running the same check is made here once an hour. Reads state files only; nothing is sent unless the account is armed."""
++    from apex.live import quiet_alert
++    return quiet_alert.backstop()
++
++
++def stack_best():
++    from apex.live import stack_exec
++    return stack_exec.hourly(best=True)             # stack_all plus the owner's three forward picks (HL_EDGE section 76)
++
++
++def stack_dyn():
++    from apex.live import stack_exec
++    return stack_exec.hourly(dyn=True)              # every sleeve, governed shares (HL_EDGE section 77)
++
++
++def stack_combo():
++    from apex.live import stack_exec
++    return stack_exec.hourly(combo=True)            # half stack_best fixed, half stack_dyn governed (HL_EDGE section 80); the pilot's twin
++
++
++def profit_lock():
++    """Paper only, after stack_combo's pass: reads that book's files, writes its own, trades nothing (apex/profit_lock.py)."""
++    from apex import profit_lock as pl
++    return pl.tick()
++
++
++def latency():
++    """One line an hour in state/app/latency.jsonl: how long this machine takes to reach Hyperliquid (apex/app/latency_log.py). Public reads only."""
++    return limited("import json; from apex.app import latency_log; print(json.dumps(latency_log.record(), default=str))", 150)
++
++
++def stack_core_limits():
++    from apex.live import stack_exec
++    return stack_exec.hourly(limits_only=True, core=True)
++
++
++def stack_core():
++    from apex.live import stack_exec
++    return stack_exec.hourly(core=True)              # carry at 3x, the hedge, the fade and bayes_band at 0.25 (HL_EDGE 109)
++
++
++def stack_lab():
++    from apex.live import stack_exec
++    return stack_exec.hourly(lab=True)               # paper (testnet copy only if APEX_STACK_TESTNET names it): full_stack_c plus the strategy lab's five rules
++
++
++def stack_max():
++    from apex.live import stack_exec
++    return stack_exec.hourly(maxed=True)            # paper, as above. The macro sleeve is scored by fund_tick, so on a server without it that sleeve adds nothing
++
++
++def stack_max_1k():
++    from apex.live import stack_exec
++    if not _max1k_live():
++        return {"status": "retired"}
++    return stack_exec.hourly(max1k=True)            # paper twin of the $1,000 testnet copy: stack_max concentrated at a fixed $1,000 (HL_EDGE section 69)
++
++
++def hl_books():
++    from apex.fund import hl_shadow
++    if not hl_shadow.due():
++        return "not_due"
++    return limited("import json; from apex.fund import hl_shadow; print(json.dumps(hl_shadow.run(), default=str))")
++
++
++def hl_core_exec():
++    from apex.live import hl_core_exec as hx
++    return hx.hourly()
++
++
++def stack():
++    from apex.live import stack_exec
++    return stack_exec.hourly()
++
++
++def stack_c():
++    from apex.live import stack_exec
++    return stack_exec.hourly(capped=True)
++
++
++def stack_n():
++    from apex.live import stack_exec
++    return stack_exec.hourly(netted=True)
++
++
++def ledger():
++    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns.
++    Only on the primary machine (audit Y03): until the PC is handed over its fund_tick writes the ledger, and a second writer here, on a
++    copy of the same chain, would fork the forward record into two time-stamped continuations. The primary switch is the one the
++    handover already sets for the owner's messages (APEX_TICK_MESSAGES=1, messages_here); copy state/ledger from the PC again just before
++    setting it (deploy/README.md)."""
++    if not messages_here():
++        return "off: not the primary machine (APEX_TICK_MESSAGES is not 1): the PC writes the ledger until it is handed over"
++    return limited("import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))", 15 * 60)
++
++
++def hl_xyz():
++    from apex.fund import xyz_shadow
++    if not xyz_shadow.due():
++        return "not_due"
++    return limited("import json; from apex.fund import xyz_shadow; print(json.dumps(xyz_shadow.tick(), default=str))")
++
++
++def xyz_orb():
++    """Forward research only, after xyz refresh; never the diagnostic replay/backfill."""
++    return limited("import json; from apex import xyz_orb as orb, hl_xyz; print(json.dumps(orb.tick(funding_fetch=hl_xyz._funding), default=str))", 10 * 60)
++
++
++def estate():
++    """Rules brought over from the owner's other projects, scored forward on their venue. docs/ESTATE_LEDGER.md. It runs before the stack
++    passes, so its reads stop after ESTATE_BUDGET_S where estate_shadow.run takes a budget (fund_tick does the same, fix/laneF); stored
++    bars stand in for the rest. Asked of the signature, so this works with and without that parameter."""
++    from apex.fund import estate_shadow
++    if not estate_shadow.due():
++        return "not_due"
++    budget = f"budget_s={ESTATE_BUDGET_S}" if "budget_s" in inspect.signature(estate_shadow.run).parameters else ""
++    return limited(f"import json; from apex.fund import estate_shadow; print(json.dumps(estate_shadow.run({budget}), default=str)[-600:])", 10 * 60)
++
++
++def hl_outcomes():
++    return limited("import json; from apex import hl_outcomes; print(json.dumps(hl_outcomes.tick(), default=str))", 10 * 60)
++
++
++def outcome_taker():
++    """After the outcome snapshot: the taker-flow paper book (apex/outcome_taker.py, HL_EDGE section 70). Reads hl_outcomes' records only; counts out."""
++    return limited("import json; from apex import outcome_taker as ot; print(json.dumps({'record': ot.record(), 'settle': ot.settle()}))", 10 * 60)
++
++
++def tape_lab():
++    """Fixed signals from the recorded tape, scored forward (apex/tape_lab.py). Reads only; on a server without the recorder it finds no hours."""
++    return limited("import json; from apex import tape_lab; print(json.dumps(tape_lab.tick(), default=str))", 20 * 60)
++
++
++def fwd_desk():
++    """Wallet positions recorded each hour, the learner and the forward scores (apex/fwd_desk.py). Public reads only; no orders, no keys."""
++    return limited("import json; from apex import fwd_desk; print(json.dumps(fwd_desk.tick(), default=str))", 45 * 60)
++
++
++def execution_audit():
++    """Derived execution attribution only; cached tape replay, no orders or keys."""
++    return limited("from apex.live import execution_audit as ea; print(ea.status_line(ea.update()))", 10 * 60)
++
++
++def hl_health():
++    from apex.hl_status import alert, record_clock
++    record_clock()                         # the PC clock against Hyperliquid's, for the check in alert(); never raises
++    return alert()
++
++
++# The three steps fund_tick runs on the PC and this loop lacked (found 2026-11-18): without them a server's Go live checklist went stale,
++# its owner was never told about strategies waiting for review, and no daily summary reached the phone. The same functions as fund_tick.
++def mainnet_readiness():
++    from apex.live import mainnet as checklist
++    return {"ready": checklist.readiness().get("ready")}       # the Go live checklist stays current; reads only, signs nothing
++
++
++def messages_here(env=os.environ) -> bool:
++    """Whether this machine sends the owner's notices and daily summary. The PC sends them from fund_tick until it is handed over
++    (deploy/pc_handover.ps1 disables that task); a server started before the handover would send each a second time, from the same copied
++    state. So the server sends them only once deploy/.env says APEX_TICK_MESSAGES=1, set in the same step as the handover (deploy/README.md)."""
++    return str(env.get("APEX_TICK_MESSAGES") or "").strip() == "1"
++
++
++def notices():
++    if not messages_here():
++        return "off: APEX_TICK_MESSAGES is not 1 (the PC sends them until it is handed over)"
++    from apex.app import data
++    return {"sent": data.announce()}                           # once each: strategies ready for review, admissions and cuts (HL_EDGE 82)
++
++
++def daily_summary():
++    if not messages_here():
++        return "off: APEX_TICK_MESSAGES is not 1 (the PC sends it until it is handed over)"
++    from apex.app import daily
++    return daily.send_if_due()                                 # once a day after 00:00 UTC when phone alerts are on
++
++
++# estate before the stack passes (as fund_tick since fix/laneF): their bayes_band, chassis and superatr sleeves read the bars it refreshes,
++# and after them they traded an hour late. mainnet_readiness and notices after profit_lock, daily_summary last, as on the PC.
++STEPS: Dict[str, Callable] = {"hl_limits": hl_limits, "stack_limits": stack_limits, "stack_c_limits": stack_c_limits, "stack_n_limits": stack_n_limits, "stack_max_limits": stack_max_limits, "stack_max_1k_limits": stack_max_1k_limits, "stack_best_limits": stack_best_limits, "stack_dyn_limits": stack_dyn_limits, "stack_combo_limits": stack_combo_limits, "stack_lab_limits": stack_lab_limits, "stack_core_limits": stack_core_limits, "mainnet_quiet": mainnet_quiet, "unlocks": unlocks, "hl_books": hl_books, "hl_core_exec": hl_core_exec, "estate": estate, "stack": stack, "stack_c": stack_c, "stack_n": stack_n, "stack_max": stack_max, "stack_max_1k": stack_max_1k, "stack_best": stack_best, "stack_dyn": stack_dyn, "stack_combo": stack_combo, "profit_lock": profit_lock, "mainnet_readiness": mainnet_readiness, "notices": notices, "stack_lab": stack_lab, "stack_core": stack_core, "ledger": ledger, "hl_xyz": hl_xyz, "xyz_orb": xyz_orb, "hl_outcomes": hl_outcomes, "outcome_taker": outcome_taker, "tape_lab": tape_lab, "fwd_desk": fwd_desk, "execution_audit": execution_audit, "latency": latency, "hl_health": hl_health, "daily_summary": daily_summary}
++
++
++def _now_iso() -> str:
++    return pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")
++
++
++def _write_json(path: Path, rec: dict) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_name(path.name + ".tmp")
++    tmp.write_text(json.dumps(rec, indent=2), encoding="utf-8")
++    tmp.replace(path)
++
++
++def note_step(label: str, error: BaseException = None, health: Path = None) -> None:
++    """fund_tick.note_step's record, in the same file and shape: failed_steps {step: {at, type, count}} for every step whose last run
++    raised, removed when it next succeeds (apex/hl_status.py step_lines reports them). Until 2026-11-18 a failed step here was a traceback
++    in the container's log and nothing else. The exception's type only: its text can hold an address or a path."""
++    health = HEALTH if health is None else Path(health)
++    try:
++        h = json.loads(health.read_text(encoding="utf-8")) if health.exists() else {}
++        if not isinstance(h, dict):
++            h = {}
++        failed = h.get("failed_steps") if isinstance(h.get("failed_steps"), dict) else {}
++        if error is None:
++            if label not in failed:
++                return
++            failed.pop(label)
++        else:
++            before = failed.get(label) if isinstance(failed.get(label), dict) else {}
++            failed[label] = {"at": _now_iso(), "type": type(error).__name__, "count": int(before.get("count") or 0) + 1}
++            from apex.netcause import net_caused
++            if net_caused(error):                  # the status page folds these into one "internet" line
++                failed[label]["net"] = True
++                from apex.netcause import dns_caused
++                if dns_caused(error):              # named as the PC's DNS, not the internet
++                    failed[label]["dns"] = True
++        h["failed_steps"] = failed
++        _write_json(health, h)
++    except Exception as e:                 # bookkeeping: it must never stop a step or the loop
++        print("step record not written:", type(e).__name__, flush=True)
++
++
++def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Path = None) -> Dict[str, bool]:
++    done = {}
++    took: Dict[str, float] = {}            # seconds each step took (audit Y02): the only record of where an hour went
++    started = _now_iso()
++    t_pass = time.monotonic()
++    print(f"--- {started} hl tick", flush=True)
++    for label, fn in steps.items():
++        t_step = time.monotonic()
++        try:
++            print(label, json.dumps(fn(), default=str)[:800], flush=True)
++            done[label] = True
++        except Exception as e:             # a venue or data fault in one step must not stop the limit checks in the next
++            print(label, "failed", flush=True)
++            traceback.print_exc()
++            done[label] = False
++            note_step(label, e, health)
++            continue
++        finally:
++            took[label] = round(time.monotonic() - t_step, 1)
++        note_step(label, None, health)
++    try:
++        _write_json(LAST_PASS if last_pass is None else Path(last_pass),
++                    {"started": started, "at": _now_iso(), "failed": sorted(k for k, ok in done.items() if not ok),
++                     "steps_s": took, "total_s": round(time.monotonic() - t_pass, 1)})
++    except Exception as e:
++        print("last pass not written:", type(e).__name__, flush=True)
++    return done
++
++
++def heartbeat(url: str = "", get: Callable = None) -> str:
++    """A dead-man signal to an outside check such as healthchecks.io, which tells the owner when the pings stop. The alerts in hl_health run on
++    this server, so they cannot say that the server itself has stopped. Sent after every pass, whatever its steps did: step faults are hl_health's to report."""
++    from apex.alert_config import beat
++    return beat("tick", get=get, url=url)  # the beat file the quiet_alert loop watches, then the ping; a failed one never stops the loop
++
++
++if __name__ == "__main__":
++    os.chdir(ROOT)
++    a = argparse.ArgumentParser(description=__doc__)
++    a.add_argument("--loop", action="store_true")
++    x = a.parse_args()
++    if not x.loop:
++        ok = all(once().values())
++        print("heartbeat", heartbeat(), flush=True)
++        sys.exit(0 if ok else 1)
++    while True:
++        once()
++        print("heartbeat", heartbeat(), flush=True)
++        time.sleep(seconds_to_next(pd.Timestamp.now(tz="UTC")))
+diff --git a/tests/sim/test_dst.py b/tests/sim/test_dst.py
+index e4c0775..f95e553 100644
+--- a/tests/sim/test_dst.py
++++ b/tests/sim/test_dst.py
+@@ -198,6 +198,21 @@ def test_an_order_sent_before_its_id_is_on_disk_is_caught(sim_root, monkeypatch)
+     assert [v.kind for v in w.violations] == ["write_ahead"] and "ETH" in w.violations[0].detail and w.violations[0].trace
+ 
+ 
++def test_a_fsync_is_remembered_where_there_is_no_proc_folder(sim_root, monkeypatch):
++    """Audit 2026-11-21 (the PC's seed 3): World.fsync named the file through /proc/self/fd, which only Linux has. On Windows no fsync was
++    remembered, so a power cut cut fsynced lines too and the sweep reported fills of this machine's own orders as another machine's."""
++    w = World(14, sim_root, hours=2)
++    f = sim_root / "pc" / "state" / "mainnet" / "sent_cloids.jsonl"
++    f.parent.mkdir(parents=True)
++    real = os.readlink
++    monkeypatch.setattr(os, "readlink", lambda p, *a, **k: (_ for _ in ()).throw(OSError("no /proc")) if str(p).startswith("/proc") else real(p, *a, **k))
++    with open(f, "ab") as h:
++        h.write(b'{"since": 1}\n{"c": "0xab", "t": 2}\n')
++        h.flush()
++        w.fsync(h.fileno())
++    assert w._durable.get(str(f)) == f.stat().st_size
++
++
+ def test_one_seed_replays_exactly(sim_root, monkeypatch):
+     a = World(14, sim_root / "a", hours=6).run(monkeypatch)
+     monkeypatch.undo()
+diff --git a/tests/test_app_cache_roles.py b/tests/test_app_cache_roles.py
+new file mode 100644
+index 0000000..b31d633
+--- /dev/null
++++ b/tests/test_app_cache_roles.py
+@@ -0,0 +1,100 @@
++"""The v2 page's kept copy (localStorage) never carries the owner's answers into a view-only session, and never keeps links or tokens.
++
++Audit 2026-11-21, finding A1 (first reported by the earlier GPT pass, docs/audit/codex/test_audit_app_cache.py): every API answer the owner's
++page read, /api/phone with the owner link and the team links among them, was kept in localStorage under one shelf, and a view-only link
++opened later in the same browser loaded it all (Home's "What happened" listed the owner's control log). The page's own functions are run in
++Node against a fake localStorage; the app is never started. Skipped where Node is not installed.
++"""
++import json
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++APP_JS = Path(__file__).resolve().parents[1] / "apex/app/static/v2/app.js"
++NET = "/* ------------------------------------------------------------------------------------------ network:"
++
++
++def _node():
++    for c in (shutil.which("node"), "/usr/bin/node", "/opt/node22/bin/node"):
++        if c and Path(c).exists():
++            return c
++    pytest.skip("Node is required to run the page's storage functions")
++
++
++def _cache_src() -> str:
++    s = APP_JS.read_text(encoding="utf-8")
++    return s[s.index("function slim("):s.index(NET)]
++
++
++def _api_src() -> str:
++    s = APP_JS.read_text(encoding="utf-8")
++    return s[s.index("async function api("):s.index("async function post(")]
++
++
++PRELUDE = r'''
++const assert = require('node:assert/strict');
++function storage(entries) {
++  const items = new Map(entries);
++  return {items, get length() {return items.size}, key(i) {return [...items.keys()][i] ?? null},
++    getItem(k) {return items.has(k) ? items.get(k) : null}, setItem(k, v) {items.set(k, String(v))}, removeItem(k) {items.delete(k)}};
++}
++const SECRET = JSON.stringify({at: 1, body: {owner: {url: 'https://pc.ts.net/?t=OWNER-SECRET'}}});
++const AUDIT = JSON.stringify({at: 1, body: {audit: [{action: 'mainnet.halt', ok: true}]}});
++const OVER = JSON.stringify({at: 1, body: {health: {bad: []}}});
++function run(viewer, entries) {
++  const localStorage = storage(entries);
++  const DATA = {}, VIEWER = viewer, CACHE_MAX = 900000;
++  eval(CACHE);
++  return {localStorage, DATA, saveCache, loadCache, purgeCache: typeof purgeCache === 'function' ? purgeCache : null};
++}
++'''
++
++
++def _run(script: str, extra: str = "") -> None:
++    src = "const CACHE = " + json.dumps(_cache_src()) + ";\n" + extra + PRELUDE + script
++    r = subprocess.run([_node(), "-e", src], capture_output=True, text=True, timeout=60)
++    assert r.returncode == 0, r.stderr[-2000:]
++
++
++def test_a_view_only_link_loads_and_keeps_nothing_of_the_owners():
++    _run(r'''
++const legacy = [['apex2.c:/api/phone', SECRET], ['apex2.c:/api/audit?n=40', AUDIT], ['apex2.c.owner:/api/overview', OVER], ['apex2.money', '"live"']];
++const v = run(true, legacy);
++v.loadCache();
++assert.deepEqual(v.DATA, {}, 'a view-only link must not load what an owner session kept');
++assert.deepEqual([...v.localStorage.items.keys()], ['apex2.money'], 'every kept answer is cleared; preferences stay');
++for (const p of ['/api/overview', '/api/desk', '/api/phone']) v.saveCache(p, {x: 1});
++assert.deepEqual([...v.localStorage.items.keys()], ['apex2.money'], 'a view-only link keeps no answer on the device');
++''')
++
++
++def test_the_owner_keeps_ordinary_answers_but_never_links_tokens_or_the_control_log():
++    _run(r'''
++const o = run(false, [['apex2.c:/api/overview', OVER], ['apex2.c.owner:/api/phone', SECRET], ['apex2.c.owner:/api/overview', OVER]]);
++o.loadCache();
++assert.ok(o.DATA['/api/overview'] && o.DATA['/api/overview'].cached, 'the owner still opens from the kept copy');
++assert.equal(o.DATA['/api/phone'], undefined, 'a kept Phones answer is never loaded');
++assert.equal(o.localStorage.items.has('apex2.c:/api/overview'), false, 'the old shared shelf is cleared');
++for (const p of ['/api/phone', '/api/audit?n=40', '/api/audit?n=300', '/api/log?name=x', '/api/account/raw', '/api/latency']) o.saveCache(p, {token: 'OWNER-SECRET'});
++const kept = [...o.localStorage.items.entries()].map(([k, v]) => k + v).join('\n');
++assert.equal(kept.includes('OWNER-SECRET'), false, 'links, tokens and the control log stay in page memory only: ' + kept);
++o.saveCache('/api/desk', {live: {equity: 1}});
++assert.ok(o.localStorage.items.has('apex2.c.owner:/api/desk'));
++''')
++
++
++def test_a_refused_link_clears_the_kept_copy():
++    api = _api_src()
++    _run(r'''
++const o = run(false, [['apex2.c.owner:/api/desk', OVER], ['apex2.money', '"live"']]);
++globalThis.localStorage = o.localStorage;
++globalThis.purgeCache = o.purgeCache;
++const TOKEN = 'old';
++globalThis.fetch = async () => ({ok: false, status: 401, json: async () => ({error: 'unauthorized'})});
++eval(API);
++api('/api/desk').then(() => assert.fail('a 401 must throw'), () => {
++  assert.deepEqual([...o.localStorage.items.keys()], ['apex2.money'], 'a 401 clears every kept answer');
++}).catch((e) => { console.error(e); process.exit(1); });
++''', extra="const API = " + json.dumps(api) + ";\n")
+diff --git a/tests/test_app_labels.py b/tests/test_app_labels.py
+new file mode 100644
+index 0000000..d0d3352
+--- /dev/null
++++ b/tests/test_app_labels.py
+@@ -0,0 +1,40 @@
++"""What the Control Center says about the real-money limits matches the code that enforces them.
++
++Audit 2026-11-21, finding A5: the classic and v2 pages and the help text said the mainnet pilot holds at most 25 % of equity in one coin;
++apex/live/mainnet.py has enforced 5 % since 2026-11-20 (GROUND_TRUTH section 4). And the top HALT button described every HALT as
++"reductions only", where a testnet or paper runner's HALT holds every order (hl_core_exec.review(paused=True)).
++"""
++import re
++from pathlib import Path
++
++from apex.live import mainnet
++
++APP = Path(__file__).resolve().parents[1] / "apex" / "app"
++FILES = [APP / "static" / "app.js", APP / "static" / "v2" / "app.js", APP / "guide.py", APP / "static" / "v2" / "DATA_MAP.md"]
++CLAIM = re.compile(r"(\d+(?:\.\d+)?) ?(?:%|percent) (?:of equity )?(?:in one coin|a coin)")
++
++
++def test_every_per_coin_claim_is_the_enforced_cap():
++    want = round(mainnet.MAX_COIN * 100, 6)
++    seen = []
++    for f in FILES:
++        for m in CLAIM.finditer(f.read_text(encoding="utf-8")):
++            seen.append((f.name, float(m.group(1))))
++    assert seen, "no per-coin claim found: the pattern needs updating"
++    wrong = [s for s in seen if s[1] != want]
++    assert not wrong, f"pages state a per-coin cap other than mainnet.MAX_COIN = {want} %: {wrong}"
++
++
++def test_a_runner_halt_is_not_called_reductions_only():
++    src = (APP / "static" / "v2" / "app.js").read_text(encoding="utf-8")
++    assert '"HALT: no orders"' in src and 'h.action === "mainnet.halt" ? "HALT: reductions only"' in src
++    guide = (APP / "guide.py").read_text(encoding="utf-8")
++    assert "on a testnet or paper runner HALT stops every order" in guide
++
++
++def test_a_missing_testnet_address_is_not_sent_to_the_mainnet_setup():
++    """Audit 2026-11-21, A7: with no testnet address found, Testnet pages said it turns on when the MAINNET address is entered."""
++    src = (APP / "static" / "v2" / "app.js").read_text(encoding="utf-8")
++    i = src.index("const accNote")
++    note = src[i:src.index("\n", src.index("A.notConnected ?", i))]
++    assert 'A.notConnected && A.money === "testnet"' in note and "state/testnet_check/log.jsonl" in note
+diff --git a/tests/test_audit_app_cache.py b/tests/test_audit_app_cache.py
+new file mode 100644
+index 0000000..5d02d5f
+--- /dev/null
++++ b/tests/test_audit_app_cache.py
+@@ -0,0 +1,35 @@
++"""Run the browser cache functions against synthetic storage; never start the app. From the earlier GPT audit pass (docs/audit/codex), finding A1."""
++import json
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++
++def test_api_responses_never_persist_or_cross_sessions():
++    node = shutil.which("node")
++    if not node:
++        pytest.skip("Node is required for the browser storage regression")
++    source = (Path(__file__).parents[1] / "apex/app/static/v2/app.js").read_text(encoding="utf-8")
++    cache = source[source.index("function saveCache("):source.index("/* ------------------------------------------------------------------------------------------ network:")]
++    script = r'''
++const assert = require('node:assert/strict');
++const items = new Map([
++  ['apex2.c:/api/phone', JSON.stringify({at: 1, body: {owner_url: 'synthetic-secret'}})],
++  ['apex2.c:/api/desk', JSON.stringify({at: 1, body: {raw: 'owner-only'}})],
++  ['apex2.money', '"paper"'],
++]);
++const localStorage = {get length() {return items.size}, key(i) {return [...items.keys()][i]},
++ getItem(k) {return items.get(k) ?? null}, setItem(k,v) {items.set(k,v)}, removeItem(k) {items.delete(k)}};
++const DATA = {}, VIEWER = true, CACHE_MAX = 900000, slim = (k,b) => b;
++eval(CACHE);
++loadCache();
++assert.deepEqual(DATA, {}, 'viewer must not load privileged data from a previous owner session');
++assert.equal([...items.keys()].some(k => k.startsWith('apex2.c:')), false, 'legacy answers must be purged');
++assert.equal(items.get('apex2.money'), '"paper"', 'preferences must survive');
++for (const path of ['/api/phone', '/api/desk', '/api/audit', '/api/overview']) saveCache(path, {token: 'synthetic-secret'});
++assert.equal(items.size, 1, 'API answers must remain in page memory only');
++'''
++    result = subprocess.run([node, "-e", "const CACHE = " + json.dumps(cache) + ";\n" + script], capture_output=True, text=True)
++    assert result.returncode == 0, result.stderr
+diff --git a/tests/test_audit_exec.py b/tests/test_audit_exec.py
+new file mode 100644
+index 0000000..23bb8e6
+--- /dev/null
++++ b/tests/test_audit_exec.py
+@@ -0,0 +1,251 @@
++"""Execution audit of 2026-11-21 (docs/audit/parts/execution.md): one test per new finding E02-E06, on the mainnet pilot's real path
++(the real one_pass, stack_exec.run, MainnetVenue and exch_stops.sync) with only the exchange's answers faked, as tests/test_mainnet_e2e.py.
++
++Every finding here is live-affecting and left for the owner's go (fixes drafted in docs/audit/pending_fixes/), so each test is
++xfail(strict=True): it fails today on its own assertion and turns into an error the day the fix lands, to be un-marked then."""
++from __future__ import annotations
++
++import pandas as pd
++import pytest
++import requests
++
++from apex.live import dynamic
++from apex.live import exch_stops as xs
++from apex.live import mainnet as M
++from tests.test_mainnet_e2e import ADDR, World, env_ok, ready, world  # noqa: F401  (world is a fixture)
++
++
++def _stops_world(w: World) -> list:
++    """Give the fake exchange resting trigger orders: create_order with stopLossPrice rests one, cancel_orders removes by client id."""
++    events = []
++    w.open = []
++
++    def fetch_open_orders(symbol=None, since=None, limit=None, params=None):
++        if getattr(w, "down", False):
++            raise requests.ConnectionError("network down")
++        return [] if (params or {}).get("dex") else [{"clientOrderId": r["cloid"], "info": dict(r)} for r in w.open]
++
++    def cancel_orders(ids, symbol, params):
++        if getattr(w, "down", False):
++            raise requests.ConnectionError("network down")
++        events.append("cancel")
++        w.open = [r for r in w.open if r["cloid"] not in params["clientOrderId"]]
++    real_create = w.create_order
++
++    def create_order(sym, typ, side, amt, px, params):
++        if getattr(w, "down", False):
++            raise requests.ConnectionError("network down")
++        if "stopLossPrice" in params:
++            events.append("stop")
++            w.open.append({"coin": sym.split("/")[0], "cloid": params["clientOrderId"], "side": "B" if side == "buy" else "A",
++                           "sz": str(amt), "triggerPx": str(px)})
++            return {"status": "waitingForTrigger"}
++        events.append("order")
++        return real_create(sym, typ, side, amt, px, params)
++    w.fetch_open_orders, w.cancel_orders, w.create_order = fetch_open_orders, cancel_orders, create_order
++    return events
++
++
++def _armed_with_book(world, monkeypatch, stops: bool = False) -> list:
++    ready(world, monkeypatch)
++    monkeypatch.setattr(M, "make_exchange", lambda a, k: world)
++    events = []
++    if stops:
++        M.set_config({"exch_stops": True})
++        events = _stops_world(world)
++    M.one_pass(env=env_ok(), post=world.post)
++    assert len(world.pos) == 3
++    if stops:
++        assert len(world.open) == 3                                         # one resting stop per position
++    return events
++
++
++# ------------------------------------------------------------------------------------------------ E02
++@pytest.mark.xfail(strict=True, reason="E02: a FLATTEN pass first needs every read of readiness (5 account reads, open orders) and of the "
++                   "watch to succeed, none retried (mainnet.info); one timed-out read returns 'held' and the flatten waits 5 minutes. "
++                   "Fix: docs/audit/pending_fixes/E02.md (retry idempotent info reads; let FLATTEN/trip skip the non-safety readiness reads)")
++def test_e02_one_timed_out_read_does_not_skip_a_flatten(world, monkeypatch):
++    _armed_with_book(world, monkeypatch)
++    M.FLATTEN.write_text("x")
++    calls = {"n": 0}
++
++    def flaky(url, json=None, timeout=None):
++        if json["type"] == "extraAgents" and not calls["n"]:      # one read of the five readiness makes of the account times out once
++            calls["n"] += 1
++            raise requests.Timeout("Read timed out. (read timeout=15)")
++        return world.post(url, json=json, timeout=timeout)
++    out = M.one_pass(env=env_ok(), post=flaky, limits_only=True)
++    assert out["status"] == "flattened" and world.pos == {}, out
++
++
++def test_e02_measured_reads_before_the_first_close_of_a_flatten(world, monkeypatch):
++    """Not a failure in itself: the count behind E02 (every one of these must succeed, in sequence, before the first close goes)."""
++    _armed_with_book(world, monkeypatch)
++    M.FLATTEN.write_text("x")
++    seen, first = [], {}
++
++    def count(url, json=None, timeout=None):
++        seen.append(json["type"])
++        return world.post(url, json=json, timeout=timeout)
++    real = world.create_order
++
++    def order(sym, typ, side, amt, px, params):
++        first.setdefault("at", len(seen))
++        return real(sym, typ, side, amt, px, params)
++    world.create_order = order
++    out = M.one_pass(env=env_ok(), post=count, limits_only=True)
++    assert out["status"] == "flattened"
++    print(f"\nE02: {first['at']} info reads before the first close: {seen[:first['at']]}")
++    assert first["at"] >= 10
++
++
++# ------------------------------------------------------------------------------------------------ E03
++@pytest.mark.xfail(strict=True, reason="E03: a FLATTEN (or a standing trip) cancels every exchange stop BEFORE the first close "
++                   "(mainnet.one_pass: _exch_stops(flatten=True)); if the network drops after the cancels the book is left with neither "
++                   "closes nor stops. Fix: docs/audit/pending_fixes/E03.md (no pre-cancel; the sync after the pass already cancels the "
++                   "stops of the positions it closed)")
++def test_e03_a_flatten_that_cannot_close_still_leaves_every_position_its_stop(world, monkeypatch):
++    events = _armed_with_book(world, monkeypatch, stops=True)
++    M.FLATTEN.write_text("x")
++    real = world.create_order
++
++    def drop_after_cancels(sym, typ, side, amt, px, params):
++        if "stopLossPrice" not in params:
++            world.down = True                                   # the connection is lost as the first close goes out
++        return real(sym, typ, side, amt, px, params)
++    world.create_order = drop_after_cancels
++    gone = {"down": False}
++    base_post = world.post
++
++    def post(url, json=None, timeout=None):
++        if getattr(world, "down", False):
++            gone["down"] = True
++            raise requests.ConnectionError("network down")
++        return base_post(url, json=json, timeout=timeout)
++    try:
++        M.one_pass(env=env_ok(), post=post, limits_only=True)
++    except Exception:                                           # the pass may fail: what matters is what the account is left with
++        pass
++    held = {c for c, q in world.pos.items() if q}
++    protected = {r["coin"] for r in world.open}
++    assert held <= protected, f"held {sorted(held)} with stops only on {sorted(protected)}; events {events}"
++
++
++# ------------------------------------------------------------------------------------------------ E04
++@pytest.mark.xfail(strict=True, reason="E04: a hard readiness failure while armed (here the owner set every share to 0) disarms the loop "
++                   "and cancels its reduce-only exchange stops, leaving the positions open with nothing on the PC or the exchange "
++                   "managing them. Fix: docs/audit/pending_fixes/E04.md (keep the stops on an automatic disarm; flatten if positions are open)")
++def test_e04_an_automatic_disarm_with_positions_open_keeps_their_stops(world, monkeypatch):
++    _armed_with_book(world, monkeypatch, stops=True)
++    monkeypatch.setattr(dynamic, "mainnet_shares", lambda *a, **k: {"sleeves": {}, "carry": 0.0, "proposals": []})
++    out = M.one_pass(env=env_ok(), post=world.post)
++    assert out["status"] == "disarmed"                          # this part holds today
++    held = {c for c, q in world.pos.items() if q}
++    assert held and held <= {r["coin"] for r in world.open}, f"positions {sorted(held)} left open, stops resting: {world.open}"
++
++
++# ------------------------------------------------------------------------------------------------ E05 (risk committee 1.1, verified)
++class _Ex:
++    """Just enough of ccxt for exch_stops.sync: precision, an open-order list, and create/cancel recorded."""
++
++    def __init__(self):
++        self.markets = {"SOL/USDC:USDC": {"base": "SOL", "swap": True, "quote": "USDC", "info": {"name": "SOL"}}}
++        self.open = []
++
++    def amount_to_precision(self, sym, q):
++        return round(q, 2)
++
++    def price_to_precision(self, sym, p):
++        return round(p, 3)
++
++    def fetch_open_orders(self, symbol=None, since=None, limit=None, params=None):
++        return [] if (params or {}).get("dex") else [{"clientOrderId": r["cloid"], "info": dict(r)} for r in self.open]
++
++    def create_order(self, sym, typ, side, amt, px, params):
++        self.open.append({"coin": "SOL", "cloid": params["clientOrderId"], "side": "B" if side == "buy" else "A", "sz": str(amt),
++                          "triggerPx": str(params["stopLossPrice"])})
++        return {"status": "waitingForTrigger"}
++
++    def cancel_orders(self, ids, symbol, params):
++        self.open = [r for r in self.open if r["cloid"] not in params["clientOrderId"]]
++
++
++@pytest.mark.xfail(strict=True, reason="E05 (risk committee 1.1): exch_stops.fresh re-anchors a stop when the mid moves a quarter of its "
++                   "distance EITHER way, so a slow fall walks the stop down with it and it never fires while the PC runs. "
++                   "Fix: docs/audit/pending_fixes/E05.md (only ever move a stop in the position's favour)")
++def test_e05_a_stop_is_never_moved_further_away_as_the_price_falls(tmp_path, monkeypatch):
++    from types import SimpleNamespace
++    monkeypatch.setattr(xs, "_symbol", lambda ex, coin: "SOL/USDC:USDC")
++    ex = _Ex()
++    venue = SimpleNamespace(ex=ex)
++    cfg = {"exch_stops": True, "exch_stop_pct": 0.10}
++    first = None
++    for mid in (100.0, 97.0, 94.0, 91.0, 88.0):                 # a 12 % grind in 3 % steps against a long; stop 10 % away
++        xs.sync(venue, {"SOL": 10.0}, {"SOL": mid}, cfg, state=tmp_path, now=pd.Timestamp("2026-11-21 04:00"))
++        trig = float(ex.open[0]["triggerPx"])
++        first = trig if first is None else first
++    assert trig >= first - 1e-9, f"the stop moved from {first} to {trig}: it chased the price down"
++
++
++# ------------------------------------------------------------------------------------------------ E06 (D3 / P3, verified on the snapshot)
++@pytest.mark.xfail(strict=True, reason="E06 (causality D3): at carry 5x a file weight over 0.04 makes one opening order over the gate's "
++                   "MAX_ORDER_EQUITY 0.40, which blocks the whole leg; the snapshot's PAXG (0.04014 -> 0.4014 of equity) is that leg. "
++                   "Fix: slice openings larger than the cap into several orders, or cap the multiplier (owner decision D3)")
++def test_e06_the_largest_carry_leg_at_5x_opens_from_flat(tmp_path):
++    from apex.desk.execution import Order
++    from apex.desk.risk import RiskDecision
++    from apex.live.order_gate import OrderGate
++    now = pd.Timestamp("2026-11-21 04:20")
++    gate = OrderGate(tmp_path, now, 1.25, 200_000.0, 0.08)
++    d = RiskDecision(True, {"PAXG": -2 * 5.0 * 0.04014}, cycle_id="c")
++    o = Order("PAXG", -1, 0.4014 * 200_000.0 / 4000.0, False, 4000.0, "0x" + "1" * 32)
++    passed, blocked, _ = gate.check([o], d, 200_000.0, {})
++    assert passed, blocked
++
++
++@pytest.mark.xfail(strict=True, reason="E05: the draft fix's own test; passes once docs/audit/pending_fixes/E05.md is applied")
++def test_e05_with_the_trail_switch_a_stop_never_moves_away_and_still_follows_a_rise(tmp_path, monkeypatch):
++    """The draft fix's own test (docs/audit/pending_fixes/E05.md): behind exch_stop_trail, a fall leaves the stop where it was, a rise
++    pulls it up, and a larger position keeps the nearer trigger."""
++    from types import SimpleNamespace
++    monkeypatch.setattr(xs, "_symbol", lambda ex, coin: "SOL/USDC:USDC")
++    ex = _Ex()
++    venue = SimpleNamespace(ex=ex)
++    cfg = {"exch_stops": True, "exch_stop_pct": 0.10, "exch_stop_trail": True}
++    now = pd.Timestamp("2026-11-21 04:00")
++    trig = lambda: float(ex.open[0]["triggerPx"])                 # noqa: E731
++    xs.sync(venue, {"SOL": 10.0}, {"SOL": 100.0}, cfg, state=tmp_path, now=now)
++    assert trig() == 90.0
++    for mid in (97.0, 94.0, 91.0):
++        xs.sync(venue, {"SOL": 10.0}, {"SOL": mid}, cfg, state=tmp_path, now=now)
++        assert trig() == 90.0 and len(ex.open) == 1              # the fall meets the stop
++    xs.sync(venue, {"SOL": 10.0}, {"SOL": 110.0}, cfg, state=tmp_path, now=now)
++    assert trig() == 99.0                                         # a rise of more than a quarter of the distance pulls it up
++    xs.sync(venue, {"SOL": 12.0}, {"SOL": 105.0}, cfg, state=tmp_path, now=now)
++    assert trig() == 99.0 and float(ex.open[0]["sz"]) == 12.0     # a new size at a lower price keeps the nearer trigger
++    xs.sync(venue, {"SOL": -5.0}, {"SOL": 100.0}, cfg, state=tmp_path, now=now)
++    assert [r["side"] for r in ex.open] == ["B"] and trig() == 110.0     # a short gets its own stop above the price
++    xs.sync(venue, {"SOL": -5.0}, {"SOL": 104.0}, cfg, state=tmp_path, now=now)
++    assert trig() == 110.0                                        # and a rise against it does not carry it up
++
++
++# ------------------------------------------------------------------------------------------------ E17 (from the PC's DST seed 3)
++@pytest.mark.xfail(strict=True, reason="E17: _foreign_fills reads only the last FILLS_LOOKBACK_H (6 h) back from now, not from its last "
++                   "successful read; a loop that could not read fills for longer (the PC's 9-11 h nightly outages, E11) never judges a "
++                   "second machine's fills from the gap. Fix: read from the last successful check (kept in foreign_check.json), paged")
++def test_e17_a_second_machines_fill_inside_a_long_outage_is_still_judged(tmp_path, monkeypatch):
++    from types import SimpleNamespace
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("APEX_HOST_ID", "pc-host")
++    monkeypatch.setattr(M, "_alert", lambda msg, nid=None: True)
++    t0 = pd.Timestamp("2026-11-25 01:00")
++    ms = lambda t: int(t.tz_localize("UTC").timestamp() * 1000)          # noqa: E731
++    M._save(M.ARMED, {"at": (t0 - pd.Timedelta(days=1)).tz_localize("UTC").isoformat(), "host": "pc-host"})
++    M.STATE.mkdir(parents=True, exist_ok=True)
++    M.SENT.write_text(__import__("json").dumps({"since": ms(t0 - pd.Timedelta(days=1))}) + "\n")
++    other = M.order_cloid("x", host="machine-b")
++    fills = [{"cloid": other, "time": ms(t0 + pd.Timedelta(minutes=10)), "coin": "SOL"}]
++    venue = SimpleNamespace(recent_fills=lambda since: [f for f in fills if f["time"] >= since])
++    assert M._foreign_fills(SimpleNamespace(recent_fills=lambda since: []), t0) == []      # a clean read at 01:00, then the line goes
++    assert M._foreign_fills(venue, t0 + pd.Timedelta(hours=7)) == [other], "the fill at 01:10 was never judged"
++    assert M.HALT.exists()
+diff --git a/tests/test_audit_strategies.py b/tests/test_audit_strategies.py
+new file mode 100644
+index 0000000..cd0fa74
+--- /dev/null
++++ b/tests/test_audit_strategies.py
+@@ -0,0 +1,103 @@
++"""Audit 2026-11-21, strategies workstream (docs/audit/parts/strategies.md). Each test failed on the code before its fix.
++
++S05  copy_book's verdict was decided on any number of scored days once eight CALENDAR weeks had passed: two scored days (a recorder that
++     stopped on day 3) could make it a CANDIDATE. Under no skill a t of 2 on two days has a one-sided chance of about 15 %, not 2.5 %.
++S08  five studies wrote "PASSES DEVELOPMENT" as their final verdict after their holdout (or locked forward reading) had been opened and
++     failed (statarb_band did exactly this on 2026-11-21: reports/statarb_band_20261121T011321Z.json).
++"""
++import numpy as np
++import pandas as pd
++
++from apex import copy_book as cb
++from apex import hl_more
++
++
++# ------------------------------------------------------------------------------------------------ S05
++def _two_good_days():
++    first = pd.Timestamp("2026-11-22")
++    days = pd.date_range(first, periods=2)
++    control = pd.Series([0.000, 0.001], index=days)
++    copy = control + pd.Series([0.010, 0.012], index=days)          # mean 11 bp, sd 1.4 bp: t about 11 on two days
++    return copy, control, first
++
++
++def test_copy_book_two_scored_days_after_eight_calendar_weeks_is_not_a_candidate():
++    copy, control, first = _two_good_days()
++    v = cb.verdict(copy, control, first, first + pd.Timedelta(weeks=cb.WEEKS, days=1))
++    assert v["days"] == 2
++    assert v["verdict"] != "CANDIDATE"                               # failed before the fix: CANDIDATE on two days
++    assert v["verdict"] == "COLLECTING"
++    assert "scored" in v.get("note", "")
++
++
++def test_copy_book_full_record_still_judged_as_registered():
++    rng = np.random.default_rng(3)
++    first = pd.Timestamp("2026-11-22")
++    days = pd.date_range(first, periods=7 * cb.WEEKS)
++    control = pd.Series(rng.normal(0, 0.01, len(days)), index=days)
++    now = first + pd.Timedelta(weeks=cb.WEEKS, days=1)
++    good = control + 0.004 + pd.Series(rng.normal(0, 0.002, len(days)), index=days)
++    assert cb.verdict(good, control, first, now)["verdict"] == "CANDIDATE"
++    assert cb.verdict(control - 0.004, control, first, now)["verdict"] == "FAILED"
++
++
++def test_copy_book_short_record_is_named_not_failed():
++    """A recorder outage is not evidence either way: the verdict waits and says why."""
++    copy, control, first = _two_good_days()
++    v = cb.verdict(copy - 0.05, control, first, first + pd.Timedelta(weeks=cb.WEEKS + 4))
++    assert v["verdict"] == "COLLECTING"
++
++
++# ------------------------------------------------------------------------------------------------ S08
++def test_final_verdict_names_a_failed_holdout():
++    assert hl_more.final_verdict(True, {"passes": False}) == "FAILS HOLDOUT"
++    assert hl_more.final_verdict(True, {"passes": True}) == "PASS"
++    assert hl_more.final_verdict(True, None) == "PASSES DEVELOPMENT"
++    assert hl_more.final_verdict(True, {"refused": "too few events"}) == "PASSES DEVELOPMENT"
++    assert hl_more.final_verdict(False, None) == "FAIL"
++    assert hl_more.final_verdict(False, {"refused": "development did not pass"}) == "FAIL"
++
++
++def test_statarb_band_failed_holdout_is_reported_as_failed(tmp_path, monkeypatch):
++    from apex import statarb_band as sb
++    good = {"sharpe": 0.9, "late": 0.6, "double_cost": 0.3, "before_cost": 1.2, "trades": 10, "control_mean": -0.4, "control_sd": 0.5,
++            "control_best": 0.6, "glide_no_band_sharpe": 0.7, "recorded_87_sharpe": 0.7, "traded_x_a_year": 50.0, "traded_glide_x_a_year": 55.0,
++            "max_dd": 0.1, "mc95_dd": 0.2}
++    bad = {**good, "sharpe": -2.3, "late": -2.3, "double_cost": -2.8}
++    calls = iter([good, bad])
++    monkeypatch.setattr(sb, "judge", lambda *a, **k: next(calls))
++    out = sb.run(open_holdout=True, loader=lambda: (None, None, None), scores_fn=lambda P, Q: None, opened=tmp_path / "opened.txt")
++    assert out["development"]["passes"] and not out["holdout"]["passes"]
++    assert out["verdict"] == "FAILS HOLDOUT"                         # was "PASSES DEVELOPMENT"
++
++
++def test_every_study_with_the_old_line_uses_the_shared_verdict():
++    from apex import crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched
++    for m in (crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched):
++        assert m.final_verdict is hl_more.final_verdict, m.__name__
++
++
++# ------------------------------------------------------------------------------------------------ S12
++def test_cap_switch_holdout_needs_a_development_pass_and_is_recorded_once(tmp_path, monkeypatch):
++    """HL_EDGE 111: 'Holdout opened once, judged the same way.' Before the fix, `run --open-holdout` read the holdout whatever development
++    said (development FAILED, t 1.13, on 2026-11-20), and wrote no record of the opening."""
++    from apex import cap_switch as cs
++    seen = []
++
++    def fake_measure(raw, bars, holdout=False):
++        seen.append(holdout)
++        return {"period": "holdout" if holdout else "development", "events": 5, "verdict": "FAIL" if not holdout else "PASS"}
++
++    monkeypatch.setattr(cs, "measure", fake_measure)
++    opened = tmp_path / "cap_switch_holdouts_opened.txt"
++    res = cs.run_study({}, {}, open_holdout=True, opened=opened)
++    assert seen == [False]                                           # development only: the holdout was never read
++    assert "refused" in res["holdout"] and not opened.exists()
++
++    seen.clear()
++    monkeypatch.setattr(cs, "measure", lambda raw, bars, holdout=False: (seen.append(holdout), {"period": "x", "events": 5, "verdict": "PASS"})[1])
++    res = cs.run_study({}, {}, open_holdout=True, opened=opened)
++    assert seen == [False, True] and opened.read_text(encoding="utf-8").split()[0] == "cap_switch"
++    seen.clear()
++    res = cs.run_study({}, {}, open_holdout=True, opened=opened)      # a second opening is refused and reads nothing
++    assert seen == [False] and "refused" in res["holdout"]
+diff --git a/tests/test_audit_stress.py b/tests/test_audit_stress.py
+new file mode 100644
+index 0000000..1fd45ce
+--- /dev/null
++++ b/tests/test_audit_stress.py
+@@ -0,0 +1,38 @@
++"""Outage accounting regressions; all inputs are synthetic, no files or venue."""
++import pandas as pd
++import pytest
++
++from apex import stress_committee as sc
++
++
++def run_path(returns, funding, up, weight=0.05):
++    book = {"weights": {"ALT": weight}, "parts": {"carry": {"ALT": weight}, "band": {}, "fade": {}}}
++    shock = sc.Shock("audit", "synthetic outage", pd.DataFrame({"ALT": returns}),
++                     pd.DataFrame({"ALT": funding}), up=up, pc=[False] * len(up))
++    return sc.simulate_shock(book, sc.books()["mainnet"], shock, sc.Liquidity(), exch=False)
++
++
++def test_terminal_outage_keeps_market_loss_and_no_execution():
++    result = run_path([-0.1, -0.1], [0, 0], [False, False])
++    assert result["loss"] == pytest.approx(0.0095)
++    assert result["worst"] == pytest.approx(0.0095)
++    assert result["slippage_pct"] == 0
++    assert result["pc_stop"] is None
++
++
++@pytest.mark.parametrize("weight,expected", [(0.05, 0.001), (-0.05, -0.001)])
++def test_outage_books_supplied_funding_with_position_sign(weight, expected):
++    result = run_path([0, 0], [0.01, 0.01], [False, False], weight)
++    assert result["loss"] == pytest.approx(expected)
++
++
++def test_reopening_does_not_double_book_outage_moves_or_drop_funding():
++    result = run_path([-0.1, -0.1, 0.1], [0.01, 0.01, 0], [False, False, True])
++    # Price loss .05 * (1 - .9*.9*1.1), funding .045*.01 + .0405*.01.
++    assert result["loss"] == pytest.approx(round(0.00545 + 0.000855, 4))
++
++
++def test_outage_recovery_retains_economic_low():
++    result = run_path([-0.2, 0.25, 0], [0, 0, 0], [False, False, True])
++    assert result["loss"] == 0
++    assert result["worst"] == pytest.approx(0.01)
+diff --git a/tests/test_audit_y01_quiet_halt.py b/tests/test_audit_y01_quiet_halt.py
+new file mode 100644
+index 0000000..934d601
+--- /dev/null
++++ b/tests/test_audit_y01_quiet_halt.py
+@@ -0,0 +1,78 @@
++"""Audit Y01: the quiet-loop watcher must keep watching the armed mainnet loop under HALT.
++
++Since the review of 2026-11-18 (apex/live/mainnet.py one_pass docstring: "HALT: no opening order is sent; the limits are still checked
++every pass") the loop keeps checking its 10 % / 3 % stops under HALT and writes state/mainnet/alive.json at the end of every pass. HALT
++leaves every position open. The watcher (apex/live/quiet_alert.py) still treated HALT as "the loop does not check limits, by design" and
++sent nothing, so a loop that died while HALTed (HALT is written automatically on a foreign fill or a damaged risk.json, exactly the hours
++something is wrong) left open real-money positions unwatched with no alert at all.
++
++No test here can reach the owner: every send is a fake (the shared sandbox fixture of tests/test_quiet_alert.py)."""
++from __future__ import annotations
++
++import json
++
++import pandas as pd
++import pytest
++import requests
++
++from apex.live import quiet_alert as qa
++
++T0 = pd.Timestamp("2026-11-18 10:00:00")
++
++
++def at(minutes: float) -> pd.Timestamp:
++    return T0 + pd.Timedelta(minutes=minutes)
++
++
++@pytest.fixture(autouse=True)
++def sandbox(tmp_path, monkeypatch):
++    m = tmp_path / "state" / "mainnet"
++    (m / "book").mkdir(parents=True)
++    for name, p in (("MAINNET", m), ("ARMED", m / "ARMED"), ("HALT", m / "HALT"), ("WATCH", m / "alive.json"), ("HELD", m / "held.json"),
++                    ("STATE", m / "quiet_alert.json"), ("LOCK", tmp_path / "state" / "locks" / "quiet_alert.lock")):
++        monkeypatch.setattr(qa, name, p)
++    monkeypatch.setattr(qa, "BEATS", tmp_path / "state" / "app")
++    monkeypatch.setattr(qa, "_popup", lambda text: pytest.fail(f"a real alert would have been sent: {text[:60]}"))
++    monkeypatch.setattr(requests, "post", lambda *a, **k: pytest.fail("a real HTTP POST would have been made"))
++    monkeypatch.setattr(requests, "delete", lambda *a, **k: pytest.fail("a real HTTP DELETE would have been made"))
++    return m
++
++
++class Phone:
++    def __init__(self):
++        self.got = []
++
++    def __call__(self, text):
++        self.got.append(text)
++
++
++def arm(when):
++    qa.ARMED.write_text(json.dumps({"at": when.tz_localize("UTC").isoformat(), "by": "owner", "cap_usd": 5000.0}), encoding="utf-8")
++
++
++def alive(when):
++    qa.WATCH.write_text(json.dumps({"ran": when.isoformat(), "status": "halted", "full": False}), encoding="utf-8")
++
++
++def test_a_dead_loop_under_halt_is_reported():
++    phone = Phone()
++    arm(at(-600))
++    alive(at(0))
++    qa.HALT.write_text("2026-11-18T10:00:00Z another loop's orders on this account\n", encoding="utf-8")
++    r = None
++    for m in range(1, 30):                       # the loop died at 10:00 with HALT in place; nothing completes a pass after it
++        r = qa.check(at(m), phone)
++    assert r["status"] == "quiet"
++    assert len(phone.got) == 1 and "HALT" in phone.got[0]
++
++
++def test_a_live_loop_under_halt_is_quiet_free_and_says_halted():
++    phone = Phone()
++    arm(at(-600))
++    qa.HALT.write_text("owner", encoding="utf-8")
++    r = None
++    for m in range(0, 60):                       # the loop keeps checking limits under HALT and writes alive.json every 5 minutes
++        if m % 5 == 0:
++            alive(at(m))
++        r = qa.check(at(m), phone)
++    assert r["status"] == "halted" and phone.got == []
+diff --git a/tests/test_audit_y02_tick_step_times.py b/tests/test_audit_y02_tick_step_times.py
+new file mode 100644
+index 0000000..b1790b4
+--- /dev/null
++++ b/tests/test_audit_y02_tick_step_times.py
+@@ -0,0 +1,33 @@
++"""Audit Y02: the server's hourly loop (scripts/hl_tick.py) records how long each step took.
++
++The PC's fund_tick overruns its 42-minute deadline (state/fund/health.json: fwd_desk TimedOut, count 5, on the 2026-11-21 snapshot), but
++neither tick records a step's duration: the only way to see where the hour went was the files' modification times. The server inherits
++the same steps without a deadline, so a pass can run past the next hour's limit checks with nothing saying which step held it."""
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "scripts"))
++
++import hl_tick as tick  # noqa: E402
++
++
++def test_each_step_s_duration_is_in_the_last_pass_record(tmp_path, monkeypatch):
++    now = [0.0]
++    monkeypatch.setattr(tick.time, "monotonic", lambda: now[0])
++
++    def taking(s, fail=False):
++        def step():
++            now[0] += s
++            if fail:
++                raise ValueError("boom")
++            return "ok"
++        return step
++    tick.once({"slow": taking(12.5), "bad": taking(0.0, fail=True), "fast": taking(100.0)}, health=tmp_path / "health.json",
++              last_pass=tmp_path / "last.json")
++    rec = json.loads((tmp_path / "last.json").read_text(encoding="utf-8"))
++    assert rec["steps_s"] == {"slow": 12.5, "bad": 0.0, "fast": 100.0}
++    assert rec["failed"] == ["bad"] and rec["total_s"] == 112.5
+diff --git a/tests/test_audit_y03_server_ledger_writer.py b/tests/test_audit_y03_server_ledger_writer.py
+new file mode 100644
+index 0000000..4641e2d
+--- /dev/null
++++ b/tests/test_audit_y03_server_ledger_writer.py
+@@ -0,0 +1,33 @@
++"""Audit Y03: one forward ledger, one writer. The server's hourly loop must not append to the hash-chained ledger before the PC hands over.
++
++deploy/README.md has the owner copy state/ (the ledger included) to the server, start every service, and only "once the server's status
++view reads healthy" run deploy/pc_handover.bat, which disables the PC's "APEX fund" task. In between, both scripts/fund_tick.py on the PC
++and scripts/hl_tick.py on the server ran ledger.run() every hour on their own copy: two chains with one prefix, each line time-stamped by
++DigiCert, Sectigo and OpenTimestamps, both verifying PASS. An outsider then holds two valid continuations of one forward record and cannot
++tell which is the record (a fork is also a free choice of the better one). The server now writes the ledger only where it is the primary
++machine: the same switch as the owner's messages, APEX_TICK_MESSAGES=1, set in the handover step (deploy/README.md, "Testnet")."""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "scripts"))
++
++import hl_tick as tick  # noqa: E402
++
++
++def test_the_server_does_not_write_the_ledger_before_the_handover(monkeypatch):
++    called = []
++    monkeypatch.setattr(tick, "limited", lambda code, limit_s=0: called.append(code) or "{}")
++    monkeypatch.delenv("APEX_TICK_MESSAGES", raising=False)
++    out = tick.ledger()
++    assert called == [] and "off" in str(out)
++
++
++def test_the_server_writes_the_ledger_once_it_is_the_primary(monkeypatch):
++    called = []
++    monkeypatch.setattr(tick, "limited", lambda code, limit_s=0: called.append(code) or "{}")
++    monkeypatch.setenv("APEX_TICK_MESSAGES", "1")
++    tick.ledger()
++    assert len(called) == 1 and "ledger.run()" in called[0]
+diff --git a/tests/test_live_pill.py b/tests/test_live_pill.py
+new file mode 100644
+index 0000000..db3ac75
+--- /dev/null
++++ b/tests/test_live_pill.py
+@@ -0,0 +1,45 @@
++"""The live pill on every v2 page (static/v2/live.js) is green only while prices are actually being read.
++
++Audit 2026-11-21, finding A4: with the exchange unreachable since the app started (the PC's DNS or Hyperliquid timeouts, both seen on the
++owner's PC), the stream kept arriving with mids_at null and the pill showed a green, pulsing "LIVE · updated 1 s ago" above figures that
++were never priced. pillState is run in Node on synthetic snapshots; skipped where Node is not installed.
++"""
++import json
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++LIVE_JS = Path(__file__).resolve().parents[1] / "apex/app/static/v2/live.js"
++
++
++def _node():
++    for c in (shutil.which("node"), "/usr/bin/node", "/opt/node22/bin/node"):
++        if c and Path(c).exists():
++            return c
++    pytest.skip("Node is required to run the live pill's function")
++
++
++def test_the_pill_is_never_green_without_a_price():
++    s = LIVE_JS.read_text(encoding="utf-8")
++    fn = s[s.index("function pillState("):s.index("/* end pillState */")]
++    script = r'''
++const assert = require('node:assert/strict');
++const isNum = (v) => typeof v === "number" && isFinite(v);
++const STALE_MS = 12000, DEAD_MS = 25000, T = 1_800_000_000_000;
++const nowMs = () => T;
++function agoS(ms) { return Math.round((T - ms) / 1000) + " s ago"; }
++eval(FN);
++let [k, text] = pillState({mids_at: {testnet: null, mainnet: null}}, "testnet", T - 1000, T - 1000, T, "stream");
++assert.equal(k, "warn", "no price read yet must not be green: " + text);
++assert.match(text, /no price/i);
++[k, text] = pillState({mids_at: {testnet: T - 2000}}, "testnet", T - 1000, T - 1000, T, "stream");
++assert.equal(k, "ok"); assert.match(text, /^LIVE/);
++[k, text] = pillState({mids_at: {mainnet: T - 60000}}, null, T - 1000, T - 1000, T, "stream");
++assert.equal(k, "warn"); assert.match(text, /prices 60 s ago/);
++[k] = pillState({mids_at: {testnet: T - 2000}}, "testnet", T - 60000, T - 60000, T, "stream");
++assert.equal(k, "bad");
++'''
++    r = subprocess.run([_node(), "-e", "const FN = " + json.dumps(fn) + ";\n" + script], capture_output=True, text=True, timeout=60)
++    assert r.returncode == 0, r.stderr[-1500:]
+diff --git a/tests/test_mainnet.py b/tests/test_mainnet.py
+index 28fbbe1..0285b5e 100644
+--- a/tests/test_mainnet.py
++++ b/tests/test_mainnet.py
+@@ -398,8 +398,8 @@ def test_the_signer_passes_a_trigger_order_only_as_this_loops_reduce_only_stop_a
+     fake = FakeEx()
+     ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+     M._save(M.ARMED, {"at": "now"})
+-    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
+-    ex.privatePostExchange({"action": plain})                         # the loop's own order: as before
++    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "1" * 32)}]}
++    ex.privatePostExchange({"action": plain})                         # the loop's own order (this machine's id, audit E07): as before
+     with pytest.raises(RuntimeError, match="refusing.*exch_stops is off"):
+         ex.privatePostExchange({"action": stop_action()})             # the default config: not even a well-formed stop is signed
+     assert len(fake.sent) == 1
+@@ -706,7 +706,7 @@ def test_an_armed_file_from_before_hosts_were_recorded_and_one_from_this_machine
+ def test_the_signer_sends_nothing_under_an_armed_file_from_another_machine():
+     fake = FakeEx()
+     ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+-    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
++    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "1" * 32)}]}
+     cancel = {"type": "cancelByCloid", "cancels": [{"asset": 3, "cloid": "0x" + "1" * 32}]}
+     M._save(M.ARMED, {"at": "now", "host": M.host_id()})
+     ex.privatePostExchange({"action": plain})
+diff --git a/tests/test_oms_review.py b/tests/test_oms_review.py
+index 2421284..f342ab4 100644
+--- a/tests/test_oms_review.py
++++ b/tests/test_oms_review.py
+@@ -251,13 +251,21 @@ def test_m3_one_429_on_a_trade_path_read_is_retried(mn, monkeypatch):
+     assert mn.info({"type": "allMids"}, lambda url, json=None, timeout=None: answers.pop(0)) == {"BTC": "100000"}
+ 
+ 
+-@pytest.mark.xfail(strict=True, reason="OMS L4: the mainnet signer passes a plain order that carries no client id, or another "
+-                                       "system's (fix: refuse any plain order whose c is not ORDER_PREFIX + this machine's tag)")
+ def test_l4_the_mainnet_signer_refuses_an_order_without_this_machines_client_id(mn):
++    """OMS L4, fixed by the audit of 2026-11-21 (E07): mainnet.own_order_refusal."""
+     ex = mn.make_exchange(ADDR, "key", factory=lambda cfg: FakeEx())
+     order = {"a": 0, "b": True, "p": "100000", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}}
+-    with pytest.raises(RuntimeError):
+-        ex.privatePostExchange({"action": {"type": "order", "orders": [order], "grouping": "na"}, "nonce": 1})
++    send = lambda o, **extra: ex.privatePostExchange({"action": {"type": "order", "orders": [o], "grouping": "na", **extra.pop("action", {})}, "nonce": 1, **extra})   # noqa: E731
++    for bad in (order, {**order, "c": "0x" + "f" * 32}, {**order, "c": mn.order_cloid("x", host="another-host")}):
++        with pytest.raises(RuntimeError, match="client id"):
++            send(bad)
++    own = {**order, "c": mn.order_cloid("x")}
++    with pytest.raises(RuntimeError, match="builder fee"):
++        send(own, action={"builder": {"b": "0x" + "6" * 40, "f": 10}})
++    with pytest.raises(RuntimeError, match="vault"):
++        send(own, vaultAddress="0x" + "7" * 40)
++    send(own)                                                              # this machine's own order still goes
++    send({**own, "c": own["c"].upper().replace("0X", "0x")})               # case is not part of the id
+ 
+ 
+ @pytest.mark.xfail(strict=True, reason="OMS L3: the foreign-fill cutoff is the PC's clock against the exchange's fill times; with the "
+diff --git a/tests/test_quiet_alert.py b/tests/test_quiet_alert.py
+index 2164741..225b10d 100644
+--- a/tests/test_quiet_alert.py
++++ b/tests/test_quiet_alert.py
+@@ -150,16 +150,17 @@ def test_the_loops_own_hold_reason_is_passed_on():
+     assert "holding: Mainnet account readable: ConnectionError" in phone.got[0]
+ 
+ 
+-def test_halt_pauses_the_watch_and_it_counts_again_from_when_halt_is_lifted():
++def test_halt_does_not_pause_the_watch():
++    # Audit Y01 (2026-11-21): this test used to assert that HALT paused the watch ("under HALT the loop does not check limits, by design").
++    # Since 2026-11-18 the loop checks limits under HALT and writes its sign of life every pass, and HALT leaves positions open, so a
++    # silent loop under HALT is reported like any other.
+     phone = Phone()
+     arm(at(-600))
+     watched(at(0))
+     qa.HALT.write_text("owner", encoding="utf-8")
+-    r = run(phone, range(1, 200))
+-    assert r["status"] == "halted" and phone.got == []                       # under HALT the loop does not check limits, by design
+-    qa.HALT.unlink()
+-    assert run(phone, range(200, 211))["status"] == "ok" and phone.got == []
+-    assert qa.check(at(212), phone)["status"] == "quiet" and len(phone.got) == 1
++    assert run(phone, range(1, 12))["status"] == "halted" and phone.got == []
++    r = run(phone, range(12, 20))
++    assert r["status"] == "quiet" and len(phone.got) == 1 and "HALTED" in phone.got[0]
+ 
+ 
+ def test_the_all_clear_waits_for_a_real_check_not_for_halt_being_lifted():
+@@ -170,8 +171,8 @@ def test_the_all_clear_waits_for_a_real_check_not_for_halt_being_lifted():
+     qa.HALT.write_text("owner", encoding="utf-8")
+     run(phone, range(20, 40))
+     qa.HALT.unlink()
+-    r = run(phone, range(40, 45))                                            # counting again from 10:39, but no check has completed
+-    assert r["status"] == "ok" and r["episode"]["alerted"] and len(phone.got) == 1
++    r = run(phone, range(40, 45))                                            # HALT no longer restarts the count (audit Y01): still quiet
++    assert r["status"] == "quiet" and r["episode"]["alerted"] and len(phone.got) == 1
+     watched(at(45))
+     r = qa.check(at(45.5), phone)
+     assert r["episode"] is None and len(phone.got) == 2 and "completed at 10:45 UTC after 45 min" in phone.got[1]
+diff --git a/tests/test_stream_viewer.py b/tests/test_stream_viewer.py
+new file mode 100644
+index 0000000..042aa0c
+--- /dev/null
++++ b/tests/test_stream_viewer.py
+@@ -0,0 +1,92 @@
++"""The live event stream for a view-only (team) link: masked exactly as /api/stream?once=1 is, and ended once the link is removed.
++
++Audit 2026-11-21, finding A2: server.py sent every stream the poller's shared frame, so a team link's event stream carried full addresses
++(a health line, a notice or an account error can name one) that ?once=1 and every other route shorten, and a removed link kept its open
++stream for up to STREAM_MAX_S (10 minutes). Every read is a fake: nothing touches the network.
++"""
++from __future__ import annotations
++
++import json
++import threading
++import time
++import urllib.request
++
++import pytest
++
++from apex.app import stream as ST
++from tests.test_app import TOKEN, phones, root, server  # noqa: F401  (fixtures)
++from tests.test_stream import Fake, _poller
++
++ADDR = "0x" + "ab12" * 10
++
++
++class AddrFake(Fake):
++    def overview(self):
++        o = super().overview()
++        o["health"]["bad"] = [f"wallet {ADDR} moved 2 % of open interest"]
++        return o
++
++
++@pytest.fixture()
++def addr_poller(monkeypatch):
++    p = _poller(AddrFake(), None, poll_s=0.05, mids_min_s=0.2, idle_stop_s=0.3, stream_max_s=0.6, keepalive_s=0.2)
++    monkeypatch.setattr(ST, "POLLER", p)
++    yield p
++
++
++def _stream(srv, tok: str, timeout: float = 8.0) -> str:
++    req = urllib.request.Request(f"http://127.0.0.1:{srv.port}/api/stream", headers={"Host": f"127.0.0.1:{srv.port}", "X-APEX-Token": tok})
++    with urllib.request.urlopen(req, timeout=timeout) as r:
++        assert r.status == 200
++        return r.read().decode()
++
++
++def test_a_team_links_stream_is_masked_like_once(server, phones, addr_poller):
++    R, v, tok = phones
++    owner = _stream(server, TOKEN)
++    assert ADDR in owner                                     # the owner sees the address (the fixture carries one)
++    team = _stream(server, tok)
++    frames = [f for f in team.split("\n\n") if "event: tick" in f]
++    assert frames, team[:300]
++    assert ADDR not in team, "the event stream handed a team link a full address"
++    snap = json.loads(frames[-1].split("data: ", 1)[1])
++    assert any(ADDR[:6] + "…" + ADDR[-4:] in a["text"] for a in snap["alerts"])     # shortened, as /api/stream?once=1 shows it
++
++
++def test_a_removed_team_link_loses_its_open_stream(server, phones, addr_poller):
++    R, v, tok = phones
++    addr_poller.stream_max_s = 30
++    got: dict = {}
++
++    def watch():
++        t0 = time.monotonic()
++        try:
++            got["body"] = _stream(server, tok, timeout=40)
++        finally:
++            got["took"] = time.monotonic() - t0
++
++    th = threading.Thread(target=watch, daemon=True)
++    th.start()
++    time.sleep(0.5)
++    R.remove_viewer(v["id"])
++    R._cache.clear()
++    th.join(10)
++    assert "took" in got and got["took"] < 10, "a removed link kept streaming"
++
++
++# ------------------------------------------------------------------------------------------------ A3: a page from another link
++def test_a_page_whose_token_is_not_the_browsers_link_cannot_read_or_act(server, phones):
++    """Audit 2026-11-21, A3: a kept owner page (service worker, or a tab left open) in a browser that has since opened a team link."""
++    R, v, tok = phones
++    from tests.test_app import _req
++    from apex.app import server as S
++    stale_owner = {"X-APEX-Token": TOKEN, "Cookie": f"{S.COOKIE}={tok}"}
++    assert _req(server, "/api/testnet", headers=stale_owner)[0] == 401
++    body = {"action": "runner.halt", "params": {"target": "paper", "value": True}}
++    code, out, _ = _req(server, "/api/control", "POST", body, {**stale_owner, "Content-Type": "application/json"})
++    assert code == 401
++    assert not (S.D.EXEC / "paper" / "HALT").exists()
++    # the same link in header and cookie, or a header alone (scripts, tests), work as before
++    assert _req(server, "/api/testnet", headers={"X-APEX-Token": TOKEN, "Cookie": f"{S.COOKIE}={TOKEN}"})[0] == 200
++    assert _req(server, "/api/testnet", headers={"X-APEX-Token": tok, "Cookie": f"{S.COOKIE}={tok}"})[0] == 200
++    assert _req(server, "/api/testnet", headers={"X-APEX-Token": TOKEN})[0] == 200

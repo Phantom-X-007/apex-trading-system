@@ -1,0 +1,134 @@
+From f2e95119d9770cf7f2a0dca0ec5fd2669c4471e1 Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:23:07 +0000
+Subject: [PATCH 10/17] copy_book: no verdict on a record short of 90 % of its
+ calendar days (audit S05)
+
+The verdict counted eight calendar weeks from the first day and then judged
+whatever days were scored; two scored days could make a CANDIDATE (under no
+skill a t of 2 on two days has a one-sided chance of about 15 %). It now waits,
+with a note, until 90 % of the days are scored. A full record is judged
+exactly as registered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/copy_book.py              |  8 ++++
+ tests/test_audit_strategies.py | 77 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 85 insertions(+)
+ create mode 100644 tests/test_audit_strategies.py
+
+diff --git a/apex/copy_book.py b/apex/copy_book.py
+index 4a49c38..a47107f 100644
+--- a/apex/copy_book.py
++++ b/apex/copy_book.py
+@@ -97,6 +97,10 @@ CONTROL_DRAWS = 20
+ SEED = 20_261_120
+ WEEKS = 8
+ T_BAR = 2.0
++# Audit 2026-11-21 (S05): the verdict waits until the record holds at least this share of the calendar days since `first`. WEEKS counts
++# calendar time, so a recorder that stopped (fwd_desk's wallet and vault recorders did on 2026-11-20) left a verdict on whatever days
++# were scored: two days gave a CANDIDATE. Stricter only: a full record is judged exactly as registered.
++MIN_SCORED_SHARE = 0.9
+ HOUR = pd.Timedelta(hours=1)
+ DAY = pd.Timedelta(days=1)
+ 
+@@ -506,8 +510,12 @@ def verdict(copy: pd.Series, control: pd.Series, first: pd.Timestamp, now: pd.Ti
+     out = {"weeks": weeks, "days": n, "mean_diff_bp": round(float(diff.mean()) * 1e4, 2) if n else 0.0, "t": round(t, 2),
+            "total_copy": round(float((1 + copy).prod() - 1), 4) if len(copy) else 0.0,
+            "total_control": round(float((1 + control).prod() - 1), 4) if len(control) else 0.0}
++    need = int(math.ceil(MIN_SCORED_SHARE * 7 * WEEKS))
+     if weeks < WEEKS:
+         out["verdict"] = "COLLECTING"
++    elif n < need:                                                  # a gap in the record is not evidence: wait, and say why
++        out["verdict"] = "COLLECTING"
++        out["note"] = f"{n} scored days of the {need} needed ({MIN_SCORED_SHARE:.0%} of {7 * WEEKS}): no verdict on a short record"
+     else:
+         out["verdict"] = "CANDIDATE" if n > 1 and diff.mean() > 0 and t >= T_BAR else "FAILED"
+     return out
+diff --git a/tests/test_audit_strategies.py b/tests/test_audit_strategies.py
+new file mode 100644
+index 0000000..3ba6b15
+--- /dev/null
++++ b/tests/test_audit_strategies.py
+@@ -0,0 +1,77 @@
++"""Audit 2026-11-21, strategies workstream (docs/audit/parts/strategies.md). Each test failed on the code before its fix.
++
++S05  copy_book's verdict was decided on any number of scored days once eight CALENDAR weeks had passed: two scored days (a recorder that
++     stopped on day 3) could make it a CANDIDATE. Under no skill a t of 2 on two days has a one-sided chance of about 15 %, not 2.5 %.
++S08  five studies wrote "PASSES DEVELOPMENT" as their final verdict after their holdout (or locked forward reading) had been opened and
++     failed (statarb_band did exactly this on 2026-11-21: reports/statarb_band_20261121T011321Z.json).
++"""
++import numpy as np
++import pandas as pd
++
++from apex import copy_book as cb
++from apex import hl_more
++
++
++# ------------------------------------------------------------------------------------------------ S05
++def _two_good_days():
++    first = pd.Timestamp("2026-11-22")
++    days = pd.date_range(first, periods=2)
++    control = pd.Series([0.000, 0.001], index=days)
++    copy = control + pd.Series([0.010, 0.012], index=days)          # mean 11 bp, sd 1.4 bp: t about 11 on two days
++    return copy, control, first
++
++
++def test_copy_book_two_scored_days_after_eight_calendar_weeks_is_not_a_candidate():
++    copy, control, first = _two_good_days()
++    v = cb.verdict(copy, control, first, first + pd.Timedelta(weeks=cb.WEEKS, days=1))
++    assert v["days"] == 2
++    assert v["verdict"] != "CANDIDATE"                               # failed before the fix: CANDIDATE on two days
++    assert v["verdict"] == "COLLECTING"
++    assert "scored" in v.get("note", "")
++
++
++def test_copy_book_full_record_still_judged_as_registered():
++    rng = np.random.default_rng(3)
++    first = pd.Timestamp("2026-11-22")
++    days = pd.date_range(first, periods=7 * cb.WEEKS)
++    control = pd.Series(rng.normal(0, 0.01, len(days)), index=days)
++    now = first + pd.Timedelta(weeks=cb.WEEKS, days=1)
++    good = control + 0.004 + pd.Series(rng.normal(0, 0.002, len(days)), index=days)
++    assert cb.verdict(good, control, first, now)["verdict"] == "CANDIDATE"
++    assert cb.verdict(control - 0.004, control, first, now)["verdict"] == "FAILED"
++
++
++def test_copy_book_short_record_is_named_not_failed():
++    """A recorder outage is not evidence either way: the verdict waits and says why."""
++    copy, control, first = _two_good_days()
++    v = cb.verdict(copy - 0.05, control, first, first + pd.Timedelta(weeks=cb.WEEKS + 4))
++    assert v["verdict"] == "COLLECTING"
++
++
++# ------------------------------------------------------------------------------------------------ S08
++def test_final_verdict_names_a_failed_holdout():
++    assert hl_more.final_verdict(True, {"passes": False}) == "FAILS HOLDOUT"
++    assert hl_more.final_verdict(True, {"passes": True}) == "PASS"
++    assert hl_more.final_verdict(True, None) == "PASSES DEVELOPMENT"
++    assert hl_more.final_verdict(True, {"refused": "too few events"}) == "PASSES DEVELOPMENT"
++    assert hl_more.final_verdict(False, None) == "FAIL"
++    assert hl_more.final_verdict(False, {"refused": "development did not pass"}) == "FAIL"
++
++
++def test_statarb_band_failed_holdout_is_reported_as_failed(tmp_path, monkeypatch):
++    from apex import statarb_band as sb
++    good = {"sharpe": 0.9, "late": 0.6, "double_cost": 0.3, "before_cost": 1.2, "trades": 10, "control_mean": -0.4, "control_sd": 0.5,
++            "control_best": 0.6, "glide_no_band_sharpe": 0.7, "recorded_87_sharpe": 0.7, "traded_x_a_year": 50.0, "traded_glide_x_a_year": 55.0,
++            "max_dd": 0.1, "mc95_dd": 0.2}
++    bad = {**good, "sharpe": -2.3, "late": -2.3, "double_cost": -2.8}
++    calls = iter([good, bad])
++    monkeypatch.setattr(sb, "judge", lambda *a, **k: next(calls))
++    out = sb.run(open_holdout=True, loader=lambda: (None, None, None), scores_fn=lambda P, Q: None, opened=tmp_path / "opened.txt")
++    assert out["development"]["passes"] and not out["holdout"]["passes"]
++    assert out["verdict"] == "FAILS HOLDOUT"                         # was "PASSES DEVELOPMENT"
++
++
++def test_every_study_with_the_old_line_uses_the_shared_verdict():
++    from apex import crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched
++    for m in (crowd_gate, lockup_short, rebalance_clock, statarb_band, vol_band_matched):
++        assert m.final_verdict is hl_more.final_verdict, m.__name__
+-- 
+2.43.0
+

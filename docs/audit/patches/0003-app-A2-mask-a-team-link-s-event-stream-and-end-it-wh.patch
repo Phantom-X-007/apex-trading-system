@@ -1,0 +1,174 @@
+From 34761759f91bb8245fd10b188143307bf8dcd3cd Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:12:35 +0000
+Subject: [PATCH 03/17] app A2: mask a team link's event stream and end it when
+ the link is removed
+
+GET /api/stream (the SSE path) wrote the poller's shared frame to every client, so a view-only link got
+full addresses that ?once=1 and every other route shorten, and a removed link kept its open stream for up
+to ten minutes. The server now passes its for_viewer masking and a role check to stream.serve for team
+links; the owner's stream is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/app/server.py          |  5 ++-
+ apex/app/stream.py          | 25 ++++++++++---
+ tests/test_stream_viewer.py | 74 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 98 insertions(+), 6 deletions(-)
+ create mode 100644 tests/test_stream_viewer.py
+
+diff --git a/apex/app/server.py b/apex/app/server.py
+index 0213ed1..f3f130b 100644
+--- a/apex/app/server.py
++++ b/apex/app/server.py
+@@ -412,7 +412,10 @@ class Handler(BaseHTTPRequestHandler):
+             if url.path in OWNER_ONLY and hrole != "owner":
+                 return self._json(403, {"error": "view-only link"})
+             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
+-                return ST.serve(self)
++                if hrole == "owner":
++                    return ST.serve(self)
++                tok = self.headers.get("X-APEX-Token", "")        # a team link: masked as ?once=1 is, and ended once the link is removed
++                return ST.serve(self, view=lambda snap: for_viewer("/api/stream", snap), still_ok=lambda: self._role(tok) == "viewer")
+             fn = self.server.routes.get(url.path)
+             if fn is None:
+                 return self._json(404, {"error": "not found"})
+diff --git a/apex/app/stream.py b/apex/app/stream.py
+index 851a8d9..d2eaf48 100644
+--- a/apex/app/stream.py
++++ b/apex/app/stream.py
+@@ -465,10 +465,23 @@ KEEPALIVE = b": keep-alive\n\n"
+ POLLER = Poller()
+ 
+ 
+-def serve(h, poller: Optional[Poller] = None) -> None:
++def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], Any]] = None,
++          still_ok: Optional[Callable[[], bool]] = None) -> None:
+     """Answer one GET /api/stream on its own handler thread (ThreadingHTTPServer), until the client goes or STREAM_MAX_S passes.
+-    The caller has checked the host and the token."""
++    The caller has checked the host and the token.
++
++    view: what this client may see of a snapshot (the server passes its view-only masking for a team link; audit 2026-11-21, A2: the
++    stream sent team links the owner's snapshot unmasked, where ?once=1 masked it). With a view each frame is built from the snapshot
++    for this client; without one, the shared frame goes out as before. still_ok: asked before every frame; False ends the stream, so a
++    team link removed while its phone is streaming stops at the next frame instead of up to STREAM_MAX_S later."""
+     p = poller or POLLER
++
++    def frame_of(seq: int, frame: bytes) -> bytes:
++        if view is None:
++            return frame
++        with p.cond:
++            snap = p.snap
++        return sse("tick", view(snap), snap.get("seq", seq)) if isinstance(snap, dict) else KEEPALIVE
+     if not p.acquire():
+         body = json.dumps({"error": f"{p.max_streams} live streams are open already: the page reads /api/stream?once=1 instead"}).encode()
+         h.send_response(503)
+@@ -497,19 +510,21 @@ def serve(h, poller: Optional[Poller] = None) -> None:
+         w = h.wfile
+         w.write(b"retry: 3000\n\n")
+         seq = 0
+-        if p.snap is not None:                              # the latest at once, so a new tab paints without waiting a round
++        if p.snap is not None and (still_ok is None or still_ok()):   # the latest at once, so a new tab paints without waiting a round
+             with p.cond:
+                 seq, frame = p.seq, p.frame
+-            w.write(frame)
++            w.write(frame_of(seq, frame))
+         w.flush()
+         start = time.monotonic()
+         while time.monotonic() - start < p.stream_max_s:
+             got = p.wait(seq, min(p.keepalive_s, max(0.05, p.stream_max_s - (time.monotonic() - start))))
++            if still_ok is not None and not still_ok():
++                break
+             if got is None:
+                 w.write(KEEPALIVE)
+             else:
+                 seq, frame = got
+-                w.write(frame)
++                w.write(frame_of(seq, frame))
+             w.flush()
+     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+         pass                                                 # the tab closed or the phone went away: the slot is freed below
+diff --git a/tests/test_stream_viewer.py b/tests/test_stream_viewer.py
+new file mode 100644
+index 0000000..9d33c3f
+--- /dev/null
++++ b/tests/test_stream_viewer.py
+@@ -0,0 +1,74 @@
++"""The live event stream for a view-only (team) link: masked exactly as /api/stream?once=1 is, and ended once the link is removed.
++
++Audit 2026-11-21, finding A2: server.py sent every stream the poller's shared frame, so a team link's event stream carried full addresses
++(a health line, a notice or an account error can name one) that ?once=1 and every other route shorten, and a removed link kept its open
++stream for up to STREAM_MAX_S (10 minutes). Every read is a fake: nothing touches the network.
++"""
++from __future__ import annotations
++
++import json
++import threading
++import time
++import urllib.request
++
++import pytest
++
++from apex.app import stream as ST
++from tests.test_app import TOKEN, phones, root, server  # noqa: F401  (fixtures)
++from tests.test_stream import Fake, _poller
++
++ADDR = "0x" + "ab12" * 10
++
++
++class AddrFake(Fake):
++    def overview(self):
++        o = super().overview()
++        o["health"]["bad"] = [f"wallet {ADDR} moved 2 % of open interest"]
++        return o
++
++
++@pytest.fixture()
++def addr_poller(monkeypatch):
++    p = _poller(AddrFake(), None, poll_s=0.05, mids_min_s=0.2, idle_stop_s=0.3, stream_max_s=0.6, keepalive_s=0.2)
++    monkeypatch.setattr(ST, "POLLER", p)
++    yield p
++
++
++def _stream(srv, tok: str, timeout: float = 8.0) -> str:
++    req = urllib.request.Request(f"http://127.0.0.1:{srv.port}/api/stream", headers={"Host": f"127.0.0.1:{srv.port}", "X-APEX-Token": tok})
++    with urllib.request.urlopen(req, timeout=timeout) as r:
++        assert r.status == 200
++        return r.read().decode()
++
++
++def test_a_team_links_stream_is_masked_like_once(server, phones, addr_poller):
++    R, v, tok = phones
++    owner = _stream(server, TOKEN)
++    assert ADDR in owner                                     # the owner sees the address (the fixture carries one)
++    team = _stream(server, tok)
++    frames = [f for f in team.split("\n\n") if "event: tick" in f]
++    assert frames, team[:300]
++    assert ADDR not in team, "the event stream handed a team link a full address"
++    snap = json.loads(frames[-1].split("data: ", 1)[1])
++    assert any(ADDR[:6] + "…" + ADDR[-4:] in a["text"] for a in snap["alerts"])     # shortened, as /api/stream?once=1 shows it
++
++
++def test_a_removed_team_link_loses_its_open_stream(server, phones, addr_poller):
++    R, v, tok = phones
++    addr_poller.stream_max_s = 30
++    got: dict = {}
++
++    def watch():
++        t0 = time.monotonic()
++        try:
++            got["body"] = _stream(server, tok, timeout=40)
++        finally:
++            got["took"] = time.monotonic() - t0
++
++    th = threading.Thread(target=watch, daemon=True)
++    th.start()
++    time.sleep(0.5)
++    R.remove_viewer(v["id"])
++    R._cache.clear()
++    th.join(10)
++    assert "took" in got and got["took"] < 10, "a removed link kept streaming"
+-- 
+2.43.0
+

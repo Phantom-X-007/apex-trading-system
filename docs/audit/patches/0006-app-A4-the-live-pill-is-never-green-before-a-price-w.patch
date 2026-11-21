@@ -1,0 +1,128 @@
+From ed8e0090799250a1dae2977ece5dc32a3aa00378 Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:15:15 +0000
+Subject: [PATCH 06/17] app A4: the live pill is never green before a price was
+ read
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+With the exchange unreachable since the app started, mids_at stays null and the pill showed a green,
+pulsing 'LIVE · updated 1 s ago' over figures never priced; only an old price turned it amber. It now
+reads 'NO PRICES' in amber. The pill no longer shrinks under the countdown beside it on a phone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/app/static/v2/live.css |  2 +-
+ apex/app/static/v2/live.js  | 23 ++++++++++++-------
+ tests/test_live_pill.py     | 45 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 61 insertions(+), 9 deletions(-)
+ create mode 100644 tests/test_live_pill.py
+
+diff --git a/apex/app/static/v2/live.css b/apex/app/static/v2/live.css
+index a0c3619..271b263 100644
+--- a/apex/app/static/v2/live.css
++++ b/apex/app/static/v2/live.css
+@@ -21,7 +21,7 @@
+ .lv-item:hover { background: var(--hover); color: var(--text); }
+ .lv-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--soft); min-height: 22px; padding: 0 4px; }
+ /* the state keeps one width as its age ticks ("0 s" to "12 s"), so the countdowns after it never shift (2026-11-21) */
+-.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 17.5ch; letter-spacing: .01em; }
++.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 17.5ch; flex-shrink: 0; letter-spacing: .01em; }
+ .lv-state.ok { color: var(--text); } .lv-state.warn { color: var(--warn); } .lv-state.bad { color: var(--down); } .lv-state.pause { color: var(--info); }
+ .lv-cd { font-variant-numeric: tabular-nums; color: var(--soft); }
+ .lv-hint { color: var(--muted); margin-left: auto; }
+diff --git a/apex/app/static/v2/live.js b/apex/app/static/v2/live.js
+index c89aa49..8d0d3ef 100644
+--- a/apex/app/static/v2/live.js
++++ b/apex/app/static/v2/live.js
+@@ -200,19 +200,26 @@
+       r.last = mid;
+     }
+   }
++  // The pill's colour and words for a snapshot. Audit 2026-11-21 (A4): a poller that had never read a price (mids_at null: the exchange
++  // unreachable since the app started) showed a green, pulsing "LIVE · updated 1 s ago", since only an old price turned it amber.
++  function pillState(s, net, gotAt, beatAt, t, mode) {
++    const age = gotAt ? t - gotAt : null, beat = Math.max(gotAt, beatAt);
++    const midsAt = (s.mids_at || {})[net || "mainnet"];
++    const dead = !beat || t - beat > DEAD_MS, none = !isNum(midsAt), old = !none && t - midsAt > STALE_MS * 2;
++    const k = dead ? "bad" : age > STALE_MS || none || old ? "warn" : "ok";
++    let text = `${dead ? "OFFLINE" : none ? "NO PRICES" : mode === "poll" ? "POLLING" : "LIVE"} · updated ${agoS(gotAt)}`;
++    if (old) text += ` · prices ${agoS(midsAt)}`;            // "NO PRICES" says the rest; the pill's source line names what failed
++    return [k, text];
++  }
++  /* end pillState */
+   function drawStatus() {
+     if (!stateEl) return;
+-    const s = L.snap, t = nowMs(), age = L.gotAt ? t - L.gotAt : null, beat = Math.max(L.gotAt, L.beatAt);
+-    const net = netOf(money()), midsAt = s && net ? (s.mids_at || {})[net] : s ? (s.mids_at || {}).mainnet : null;
++    const s = L.snap, t = nowMs();
++    const net = netOf(money());
+     let k = "ok", text;
+     if (L.paused) { k = "pause"; text = "PAUSED · space resumes"; }
+     else if (!s) { k = L.mode === "poll" ? "warn" : ""; text = L.mode === "poll" ? "Polling…" : "Connecting…"; }
+-    else {
+-      const dead = !beat || t - beat > DEAD_MS, stale = age > STALE_MS || (isNum(midsAt) && t - midsAt > STALE_MS * 2);
+-      k = dead ? "bad" : stale ? "warn" : "ok";
+-      text = `${dead ? "OFFLINE" : L.mode === "poll" ? "POLLING" : "LIVE"} · updated ${agoS(L.gotAt)}`;
+-      if (isNum(midsAt) && t - midsAt > STALE_MS * 2) text += ` · prices ${agoS(midsAt)}`;
+-    }
++    else [k, text] = pillState(s, net, L.gotAt, L.beatAt, t, L.mode);
+     dotEl.className = "lv-dot " + k + (k === "ok" && !REDUCED ? " pulse" : "");
+     stateEl.className = "lv-state " + k;
+     stateEl.textContent = text;
+diff --git a/tests/test_live_pill.py b/tests/test_live_pill.py
+new file mode 100644
+index 0000000..db3ac75
+--- /dev/null
++++ b/tests/test_live_pill.py
+@@ -0,0 +1,45 @@
++"""The live pill on every v2 page (static/v2/live.js) is green only while prices are actually being read.
++
++Audit 2026-11-21, finding A4: with the exchange unreachable since the app started (the PC's DNS or Hyperliquid timeouts, both seen on the
++owner's PC), the stream kept arriving with mids_at null and the pill showed a green, pulsing "LIVE · updated 1 s ago" above figures that
++were never priced. pillState is run in Node on synthetic snapshots; skipped where Node is not installed.
++"""
++import json
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++LIVE_JS = Path(__file__).resolve().parents[1] / "apex/app/static/v2/live.js"
++
++
++def _node():
++    for c in (shutil.which("node"), "/usr/bin/node", "/opt/node22/bin/node"):
++        if c and Path(c).exists():
++            return c
++    pytest.skip("Node is required to run the live pill's function")
++
++
++def test_the_pill_is_never_green_without_a_price():
++    s = LIVE_JS.read_text(encoding="utf-8")
++    fn = s[s.index("function pillState("):s.index("/* end pillState */")]
++    script = r'''
++const assert = require('node:assert/strict');
++const isNum = (v) => typeof v === "number" && isFinite(v);
++const STALE_MS = 12000, DEAD_MS = 25000, T = 1_800_000_000_000;
++const nowMs = () => T;
++function agoS(ms) { return Math.round((T - ms) / 1000) + " s ago"; }
++eval(FN);
++let [k, text] = pillState({mids_at: {testnet: null, mainnet: null}}, "testnet", T - 1000, T - 1000, T, "stream");
++assert.equal(k, "warn", "no price read yet must not be green: " + text);
++assert.match(text, /no price/i);
++[k, text] = pillState({mids_at: {testnet: T - 2000}}, "testnet", T - 1000, T - 1000, T, "stream");
++assert.equal(k, "ok"); assert.match(text, /^LIVE/);
++[k, text] = pillState({mids_at: {mainnet: T - 60000}}, null, T - 1000, T - 1000, T, "stream");
++assert.equal(k, "warn"); assert.match(text, /prices 60 s ago/);
++[k] = pillState({mids_at: {testnet: T - 2000}}, "testnet", T - 60000, T - 60000, T, "stream");
++assert.equal(k, "bad");
++'''
++    r = subprocess.run([_node(), "-e", "const FN = " + json.dumps(fn) + ";\n" + script], capture_output=True, text=True, timeout=60)
++    assert r.returncode == 0, r.stderr[-1500:]
+-- 
+2.43.0
+

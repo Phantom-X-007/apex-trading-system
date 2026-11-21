@@ -1,0 +1,196 @@
+From 01e708dfa10536c369368044471be605996a6248 Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:15:11 +0000
+Subject: [PATCH 05/17] Y01: quiet-loop watcher keeps watching the armed
+ mainnet loop under HALT
+
+Since 2026-11-18 mainnet.one_pass checks limits under HALT and writes alive.json every pass;
+HALT leaves positions open. The watcher still paused under HALT, so a loop that died while
+HALTed (HALT is auto-written on a foreign fill or a damaged risk.json) was never reported.
+Alert-only change: nothing is sent unless mainnet is armed; no order path touched.
+New test tests/test_audit_y01_quiet_halt.py fails on the old code; two tests in
+tests/test_quiet_alert.py that encoded the old pause are updated.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/live/quiet_alert.py           | 15 +++---
+ tests/test_audit_y01_quiet_halt.py | 78 ++++++++++++++++++++++++++++++
+ tests/test_quiet_alert.py          | 17 ++++---
+ 3 files changed, 96 insertions(+), 14 deletions(-)
+ create mode 100644 tests/test_audit_y01_quiet_halt.py
+
+diff --git a/apex/live/quiet_alert.py b/apex/live/quiet_alert.py
+index 540fb7f..d2562ce 100644
+--- a/apex/live/quiet_alert.py
++++ b/apex/live/quiet_alert.py
+@@ -10,8 +10,8 @@ What it watches
+   alive.) With state/mainnet/ARMED in place and no check completed for more than QUIET_MIN (12) minutes the owner is
+   told once, by the path every other alert takes (hl_status.popup: the ntfy topic and the screen). A reminder follows an hour later and
+   then at doubling gaps up to every six hours, and one all-clear when a check completes again. Nothing is sent while mainnet is not armed.
+-  Under HALT the loop does not check limits by design (mainnet.one_pass returns first), so the watch is paused and counts again from the
+-  moment HALT is lifted.
++  Under HALT the watch goes on (audit Y01, 2026-11-21): since 2026-11-18 the loop checks its limits under HALT and writes alive.json every
++  pass, and HALT leaves the positions open. (Until then this watch paused under HALT, from when HALT meant no limit check at all.)
+ 
+ Where it runs
+   Its own loop, started by the keepalive task, looking every minute:    python -m apex.live.quiet_alert --loop
+@@ -218,9 +218,11 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
+ 
+     if not is_armed:
+         pass                                         # an open episode ends without a word: the disarm told the owner, and nothing is sent unarmed
+-    elif HALT.exists():
+-        out.update(status="halted", episode=ep, armed_seen=st.get("armed_seen") or out["checked"], halt_seen=out["checked"])
+     else:
++        # HALT does not pause the watch (audit Y01, 2026-11-21): since 2026-11-18 the loop checks its limits under HALT and writes alive.json
++        # every pass (mainnet.one_pass), and HALT leaves every position open. A HALT is written by the loop itself on a foreign fill or a
++        # damaged risk.json, the hours something is wrong: a loop that dies then must be reported like any other.
++        halted = HALT.exists()
+         seen = _ts(st.get("armed_seen")) or now
+         watch = _ts(_load(WATCH).get("ran"))
+         beat = max(t for t in (_ts(_load(ARMED).get("at")) or seen, watch, _ts(st.get("halt_seen"))) if t is not None)
+@@ -228,7 +230,7 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
+         out.update(armed_seen=seen.isoformat(timespec="seconds"), halt_seen=st.get("halt_seen"), last_watch=watch.isoformat(timespec="seconds") if watch is not None else None,
+                    quiet_min=round(age, 1))
+         if age <= QUIET_MIN:
+-            out["status"] = "ok"
++            out["status"] = "halted" if halted else "ok"
+             if ep and ep.get("alerted"):
+                 was = _mins(beat, _ts(ep.get("since")) or beat)
+                 if watch is None or watch != beat:   # the count restarted (HALT lifted, armed again) and no check has completed yet: no all-clear
+@@ -241,7 +243,8 @@ def check(now: Optional[pd.Timestamp] = None, notify: Optional[Callable[[str], N
+             last = _ts(ep.get("last_sent"))
+             if not ep.get("alerted"):
+                 held = str(_load(HELD).get("why") or "")
+-                text = (f"APEX MAINNET LOOP IS QUIET: armed, and no limit check has completed for {age:.0f} min "
++                text = (f"APEX MAINNET LOOP IS QUIET: armed{' and HALTED (positions stay open under HALT)' if halted else ''}, and no limit check "
++                        f"has completed for {age:.0f} min "
+                         + (f"(last at {watch:%H:%M} UTC). " if watch is not None and watch == beat else f"(none since {beat:%H:%M} UTC). ")
+                         + "The 10 % and 3 % stops are not being checked on this PC. "
+                         + (f"The loop last said it was holding: {held[:160]}. " if held else "")
+diff --git a/tests/test_audit_y01_quiet_halt.py b/tests/test_audit_y01_quiet_halt.py
+new file mode 100644
+index 0000000..934d601
+--- /dev/null
++++ b/tests/test_audit_y01_quiet_halt.py
+@@ -0,0 +1,78 @@
++"""Audit Y01: the quiet-loop watcher must keep watching the armed mainnet loop under HALT.
++
++Since the review of 2026-11-18 (apex/live/mainnet.py one_pass docstring: "HALT: no opening order is sent; the limits are still checked
++every pass") the loop keeps checking its 10 % / 3 % stops under HALT and writes state/mainnet/alive.json at the end of every pass. HALT
++leaves every position open. The watcher (apex/live/quiet_alert.py) still treated HALT as "the loop does not check limits, by design" and
++sent nothing, so a loop that died while HALTed (HALT is written automatically on a foreign fill or a damaged risk.json, exactly the hours
++something is wrong) left open real-money positions unwatched with no alert at all.
++
++No test here can reach the owner: every send is a fake (the shared sandbox fixture of tests/test_quiet_alert.py)."""
++from __future__ import annotations
++
++import json
++
++import pandas as pd
++import pytest
++import requests
++
++from apex.live import quiet_alert as qa
++
++T0 = pd.Timestamp("2026-11-18 10:00:00")
++
++
++def at(minutes: float) -> pd.Timestamp:
++    return T0 + pd.Timedelta(minutes=minutes)
++
++
++@pytest.fixture(autouse=True)
++def sandbox(tmp_path, monkeypatch):
++    m = tmp_path / "state" / "mainnet"
++    (m / "book").mkdir(parents=True)
++    for name, p in (("MAINNET", m), ("ARMED", m / "ARMED"), ("HALT", m / "HALT"), ("WATCH", m / "alive.json"), ("HELD", m / "held.json"),
++                    ("STATE", m / "quiet_alert.json"), ("LOCK", tmp_path / "state" / "locks" / "quiet_alert.lock")):
++        monkeypatch.setattr(qa, name, p)
++    monkeypatch.setattr(qa, "BEATS", tmp_path / "state" / "app")
++    monkeypatch.setattr(qa, "_popup", lambda text: pytest.fail(f"a real alert would have been sent: {text[:60]}"))
++    monkeypatch.setattr(requests, "post", lambda *a, **k: pytest.fail("a real HTTP POST would have been made"))
++    monkeypatch.setattr(requests, "delete", lambda *a, **k: pytest.fail("a real HTTP DELETE would have been made"))
++    return m
++
++
++class Phone:
++    def __init__(self):
++        self.got = []
++
++    def __call__(self, text):
++        self.got.append(text)
++
++
++def arm(when):
++    qa.ARMED.write_text(json.dumps({"at": when.tz_localize("UTC").isoformat(), "by": "owner", "cap_usd": 5000.0}), encoding="utf-8")
++
++
++def alive(when):
++    qa.WATCH.write_text(json.dumps({"ran": when.isoformat(), "status": "halted", "full": False}), encoding="utf-8")
++
++
++def test_a_dead_loop_under_halt_is_reported():
++    phone = Phone()
++    arm(at(-600))
++    alive(at(0))
++    qa.HALT.write_text("2026-11-18T10:00:00Z another loop's orders on this account\n", encoding="utf-8")
++    r = None
++    for m in range(1, 30):                       # the loop died at 10:00 with HALT in place; nothing completes a pass after it
++        r = qa.check(at(m), phone)
++    assert r["status"] == "quiet"
++    assert len(phone.got) == 1 and "HALT" in phone.got[0]
++
++
++def test_a_live_loop_under_halt_is_quiet_free_and_says_halted():
++    phone = Phone()
++    arm(at(-600))
++    qa.HALT.write_text("owner", encoding="utf-8")
++    r = None
++    for m in range(0, 60):                       # the loop keeps checking limits under HALT and writes alive.json every 5 minutes
++        if m % 5 == 0:
++            alive(at(m))
++        r = qa.check(at(m), phone)
++    assert r["status"] == "halted" and phone.got == []
+diff --git a/tests/test_quiet_alert.py b/tests/test_quiet_alert.py
+index 2164741..225b10d 100644
+--- a/tests/test_quiet_alert.py
++++ b/tests/test_quiet_alert.py
+@@ -150,16 +150,17 @@ def test_the_loops_own_hold_reason_is_passed_on():
+     assert "holding: Mainnet account readable: ConnectionError" in phone.got[0]
+ 
+ 
+-def test_halt_pauses_the_watch_and_it_counts_again_from_when_halt_is_lifted():
++def test_halt_does_not_pause_the_watch():
++    # Audit Y01 (2026-11-21): this test used to assert that HALT paused the watch ("under HALT the loop does not check limits, by design").
++    # Since 2026-11-18 the loop checks limits under HALT and writes its sign of life every pass, and HALT leaves positions open, so a
++    # silent loop under HALT is reported like any other.
+     phone = Phone()
+     arm(at(-600))
+     watched(at(0))
+     qa.HALT.write_text("owner", encoding="utf-8")
+-    r = run(phone, range(1, 200))
+-    assert r["status"] == "halted" and phone.got == []                       # under HALT the loop does not check limits, by design
+-    qa.HALT.unlink()
+-    assert run(phone, range(200, 211))["status"] == "ok" and phone.got == []
+-    assert qa.check(at(212), phone)["status"] == "quiet" and len(phone.got) == 1
++    assert run(phone, range(1, 12))["status"] == "halted" and phone.got == []
++    r = run(phone, range(12, 20))
++    assert r["status"] == "quiet" and len(phone.got) == 1 and "HALTED" in phone.got[0]
+ 
+ 
+ def test_the_all_clear_waits_for_a_real_check_not_for_halt_being_lifted():
+@@ -170,8 +171,8 @@ def test_the_all_clear_waits_for_a_real_check_not_for_halt_being_lifted():
+     qa.HALT.write_text("owner", encoding="utf-8")
+     run(phone, range(20, 40))
+     qa.HALT.unlink()
+-    r = run(phone, range(40, 45))                                            # counting again from 10:39, but no check has completed
+-    assert r["status"] == "ok" and r["episode"]["alerted"] and len(phone.got) == 1
++    r = run(phone, range(40, 45))                                            # HALT no longer restarts the count (audit Y01): still quiet
++    assert r["status"] == "quiet" and r["episode"]["alerted"] and len(phone.got) == 1
+     watched(at(45))
+     r = qa.check(at(45.5), phone)
+     assert r["episode"] is None and len(phone.got) == 2 and "completed at 10:45 UTC after 45 min" in phone.got[1]
+-- 
+2.43.0
+

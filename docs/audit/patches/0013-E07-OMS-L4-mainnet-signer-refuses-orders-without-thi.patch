@@ -1,0 +1,115 @@
+From f1aa823751d84f2c2d079d4111188a336ef8e72b Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:24:55 +0000
+Subject: [PATCH 13/17] E07 (OMS L4): mainnet signer refuses orders without
+ this machine's id
+
+The signer let any plain order through: one with no client id, another
+system's id or another machine's tag, an action adding a builder fee, or
+an order for a vault. Every mainnet send path already carries this
+machine's ORDER_PREFIX tag (MainnetVenue.submit) or its stop id, so this
+refuses nothing the loop sends (DST mainnet seeds 1-15: orders sent and
+filled, none refused). Strictly stricter; OMS L4's xfail test un-marked.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/live/mainnet.py     | 19 ++++++++++++++++++-
+ tests/test_mainnet.py    |  6 +++---
+ tests/test_oms_review.py | 16 ++++++++++++----
+ 3 files changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/apex/live/mainnet.py b/apex/live/mainnet.py
+index b651dd2..8fe52b2 100644
+--- a/apex/live/mainnet.py
++++ b/apex/live/mainnet.py
+@@ -951,7 +951,7 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
+         kind = action.get("type")
+         if kind not in ALLOWED_ACTIONS:
+             raise RuntimeError(f"refusing to send a {kind!r} action on mainnet")
+-        why = trigger_refusal(action) if kind == "order" else None
++        why = (trigger_refusal(action) or own_order_refusal(action, request)) if kind == "order" else None
+         if why:
+             raise RuntimeError(f"refusing to send {why} on mainnet")
+         require_mainnet(ex)
+@@ -1003,6 +1003,23 @@ def trigger_refusal(action: dict) -> Optional[str]:
+     return None
+ 
+ 
++def own_order_refusal(action: dict, request: Optional[dict] = None) -> Optional[str]:
++    """Why an order action must not be signed for whose order it is, or None (OMS review L4, audit E07, 2026-11-21). Every mainnet send path
++    (MainnetVenue.submit through order_cloid, exch_stops through its stop ids) carries this machine's id, so this refuses nothing the loop
++    sends: a plain order whose client id is missing or is not ORDER_PREFIX + this machine's tag (another system's order, or a resend under
++    another machine's name), an action that adds a builder fee to every order (ccxt does so once its approvedBuilderFee option is set), and
++    an order placed for a vault or sub-account. Stricter only: trigger orders keep trigger_refusal's own rule."""
++    if "builder" in action:
++        return "an order action that carries a builder fee"
++    if isinstance(request, dict) and request.get("vaultAddress"):
++        return "an order for a vault or sub-account"
++    pre = (ORDER_PREFIX + xs.host_tag()).lower()
++    for o in action.get("orders") or []:
++        if xs.plain_order(o) and not str(o.get("c") or "").lower().startswith(pre):
++            return "a plain order that does not carry this machine's client id"
++    return None
++
++
+ def require_mainnet(ex) -> None:
+     urls = ex.urls.get("api", {})
+     vals = list(urls.values()) if isinstance(urls, dict) else [urls]
+diff --git a/tests/test_mainnet.py b/tests/test_mainnet.py
+index 28fbbe1..0285b5e 100644
+--- a/tests/test_mainnet.py
++++ b/tests/test_mainnet.py
+@@ -398,8 +398,8 @@ def test_the_signer_passes_a_trigger_order_only_as_this_loops_reduce_only_stop_a
+     fake = FakeEx()
+     ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+     M._save(M.ARMED, {"at": "now"})
+-    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
+-    ex.privatePostExchange({"action": plain})                         # the loop's own order: as before
++    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "1" * 32)}]}
++    ex.privatePostExchange({"action": plain})                         # the loop's own order (this machine's id, audit E07): as before
+     with pytest.raises(RuntimeError, match="refusing.*exch_stops is off"):
+         ex.privatePostExchange({"action": stop_action()})             # the default config: not even a well-formed stop is signed
+     assert len(fake.sent) == 1
+@@ -706,7 +706,7 @@ def test_an_armed_file_from_before_hosts_were_recorded_and_one_from_this_machine
+ def test_the_signer_sends_nothing_under_an_armed_file_from_another_machine():
+     fake = FakeEx()
+     ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
+-    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
++    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "1" * 32)}]}
+     cancel = {"type": "cancelByCloid", "cancels": [{"asset": 3, "cloid": "0x" + "1" * 32}]}
+     M._save(M.ARMED, {"at": "now", "host": M.host_id()})
+     ex.privatePostExchange({"action": plain})
+diff --git a/tests/test_oms_review.py b/tests/test_oms_review.py
+index 2421284..f342ab4 100644
+--- a/tests/test_oms_review.py
++++ b/tests/test_oms_review.py
+@@ -251,13 +251,21 @@ def test_m3_one_429_on_a_trade_path_read_is_retried(mn, monkeypatch):
+     assert mn.info({"type": "allMids"}, lambda url, json=None, timeout=None: answers.pop(0)) == {"BTC": "100000"}
+ 
+ 
+-@pytest.mark.xfail(strict=True, reason="OMS L4: the mainnet signer passes a plain order that carries no client id, or another "
+-                                       "system's (fix: refuse any plain order whose c is not ORDER_PREFIX + this machine's tag)")
+ def test_l4_the_mainnet_signer_refuses_an_order_without_this_machines_client_id(mn):
++    """OMS L4, fixed by the audit of 2026-11-21 (E07): mainnet.own_order_refusal."""
+     ex = mn.make_exchange(ADDR, "key", factory=lambda cfg: FakeEx())
+     order = {"a": 0, "b": True, "p": "100000", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}}
+-    with pytest.raises(RuntimeError):
+-        ex.privatePostExchange({"action": {"type": "order", "orders": [order], "grouping": "na"}, "nonce": 1})
++    send = lambda o, **extra: ex.privatePostExchange({"action": {"type": "order", "orders": [o], "grouping": "na", **extra.pop("action", {})}, "nonce": 1, **extra})   # noqa: E731
++    for bad in (order, {**order, "c": "0x" + "f" * 32}, {**order, "c": mn.order_cloid("x", host="another-host")}):
++        with pytest.raises(RuntimeError, match="client id"):
++            send(bad)
++    own = {**order, "c": mn.order_cloid("x")}
++    with pytest.raises(RuntimeError, match="builder fee"):
++        send(own, action={"builder": {"b": "0x" + "6" * 40, "f": 10}})
++    with pytest.raises(RuntimeError, match="vault"):
++        send(own, vaultAddress="0x" + "7" * 40)
++    send(own)                                                              # this machine's own order still goes
++    send({**own, "c": own["c"].upper().replace("0X", "0x")})               # case is not part of the id
+ 
+ 
+ @pytest.mark.xfail(strict=True, reason="OMS L3: the foreign-fill cutoff is the PC's clock against the exchange's fill times; with the "
+-- 
+2.43.0
+

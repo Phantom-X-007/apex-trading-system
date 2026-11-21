@@ -1,0 +1,153 @@
+From fd01037a07f0cd4e19ed91f2203ea6e0c65e99d4 Mon Sep 17 00:00:00 2001
+From: theplugXE <theplugxe@gmail.com>
+Date: Sat, 21 Nov 2026 03:16:23 +0000
+Subject: [PATCH 07/17] app A5: state the real-money per-coin cap the code
+ enforces, and what a runner HALT does
+
+The classic and v2 pages and the help said the mainnet pilot holds at most 25 % in one coin; mainnet.py
+enforces 5 %. The top HALT button and the Risk page called every HALT 'reductions only', where a testnet or
+paper runner's HALT holds every order. Text only; a test ties the per-coin figure to mainnet.MAX_COIN.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NPHR6jaGVNvPe1bzX8BL8F
+---
+ apex/app/guide.py              |  4 ++--
+ apex/app/static/app.js         |  4 ++--
+ apex/app/static/v2/DATA_MAP.md |  2 +-
+ apex/app/static/v2/app.js      |  9 +++++----
+ tests/test_app_labels.py       | 32 ++++++++++++++++++++++++++++++++
+ 5 files changed, 42 insertions(+), 9 deletions(-)
+ create mode 100644 tests/test_app_labels.py
+
+diff --git a/apex/app/guide.py b/apex/app/guide.py
+index ed9d8a8..6c0c457 100644
+--- a/apex/app/guide.py
++++ b/apex/app/guide.py
+@@ -399,8 +399,8 @@ V2_GUIDE: Dict[str, dict] = {
+             ["Exchange stop on every leg", "A protective order for each position, resting on the exchange, so it works while this PC is off. 'on' is good. The percentage is how far from the price it sits; it is wide on purpose so a normal day does not close single positions."],
+             ["Stops sized by weight", "Live only. Off means every stop sits at the same distance. On means each stop sits closer for bigger positions, so that one position cannot lose more than the stated share of the account (never nearer than 10 percent from the price). It is shown for reading only: the owner changes it outside this app, and this app has no control for it."],
+             ["PC clock against Hyperliquid's", "Orders carry a time that the exchange checks. A clock that is more than a few seconds out can make it refuse orders. Plus means this PC is ahead."],
+-            ["Stop everything", "HALT stops new orders and still allows reductions. FLATTEN closes every position and holds the book flat. Each asks you first, and FLATTEN asks you to type a phrase. Lift undoes it."],
+-            ["Exposure", "Leverage (everything held against the account), gross, net, margin used and the largest positions as a share of the account. Real money is capped at 2x and 25 percent in one coin."],
++            ["Stop everything", "On the real-money account HALT stops new orders and still allows reductions; on a testnet or paper runner HALT stops every order, and the runner's own drawdown and day-loss flattens still fire. FLATTEN closes every position and holds the book flat. Each asks you first, and FLATTEN asks you to type a phrase. Lift undoes it."],
++            ["Exposure", "Leverage (everything held against the account), gross, net, margin used and the largest positions as a share of the account. Real money is capped at 2x and 5 percent in one coin."],
+             ["Execution costs", "What trading really costs: the fee, how far fills land from the middle price (slippage), and how often orders took the price instead of waiting."],
+             ["Liquidity", "Testnet only. Each position against the order book: how much of it could be closed in one order now. Below 100 percent means the book is thinner than the position."],
+         ],
+diff --git a/apex/app/static/app.js b/apex/app/static/app.js
+index e1b6b51..de27b24 100644
+--- a/apex/app/static/app.js
++++ b/apex/app/static/app.js
+@@ -1086,7 +1086,7 @@ pages.golive = async () => {
+         ["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
+         ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true],
+         ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
+-        ["Leverage and size caps", "At most 2x gross leverage, 25% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
++        ["Leverage and size caps", "At most 2x gross leverage, 5% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
+         ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true],
+         ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
+         ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
+@@ -1801,7 +1801,7 @@ pages.desk = async (arg, local) => {
+       <section class="hud panel"><div class="panel-head"><h2>Exposure</h2><span class="hint">${num(R.positions, 0)} perp positions</span></div>
+         <div class="hero-row risk-row"><div><span>Leverage</span><b class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</b><i>gross ÷ equity · ${!real && R.gear ? `running at ${num(R.gear, 0)}x the stack's base size (your setting); real money is capped at 2x` : "the cap is 2x"}</i></div><div><span>Gross</span><b>${money(R.gross, 0)}</b></div><div><span>Net</span><b>${signed$(R.net, 0)}</b><i>long ${money(R.longs, 0)} · short ${money(R.shorts, 0)}</i></div><div><span>Margin used</span><b>${money(R.margin_used, 0)}</b><i>${isNum(R.margin_used) && R.equity ? `${(R.margin_used / R.equity * 100).toFixed(1)}% of equity${isNum(R.available) ? ` · ${money(R.available, 0)} available` : ""}` : ""}</i></div></div>
+         <h3 style="margin:16px 0 8px">Largest positions</h3><div class="conc">${(R.top || []).map((p) => `<div class="conc-row"><b>${esc(p.coin)}</b> <span class="dir open ${p.side}">${p.side}</span><span class="conc-bar"><span class="${p.side}" style="width:${((p.share || 0) * 100).toFixed(1)}%"></span></span><span class="conc-v">${money(p.value, 0)} <i>${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</i></span></div>`).join("") || (posUnknown ? '<div class="empty">Not known: the open positions could not be read just now.</div>' : '<div class="empty">No open positions.</div>')}</div>
+-        <p class="small muted" style="margin:8px 0 0">The real-money cap is 25% of equity in one coin.</p></section>
++        <p class="small muted" style="margin:8px 0 0">The real-money cap is 5% of equity in one coin.</p></section>
+       <section class="hud panel"><div class="panel-head"><h2>Nearest liquidation</h2><span class="hint">how far the price must move against a position before the exchange closes it</span></div>
+         ${table([{ h: "Position", f: (r) => `<b>${esc(r.coin)}</b> <span class="dir open ${r.side}">${r.side}</span>` }, { h: "Mark", n: 1, f: (r) => fpx(r.mark) }, { h: "Liquidation", n: 1, f: (r) => fpx(r.liq) }, { h: "Distance", n: 1, f: (r) => `<b class="${r.dist < 0.15 ? "down" : r.dist < 0.3 ? "" : "up"}">${(r.dist * 100).toFixed(1)}%</b>` }], R.liquidation || [], { empty: posUnknown ? "Not known: the open positions could not be read just now." : "No liquidation prices: positions are well covered or the account is flat." })}</section>
+       <section class="hud panel"><div class="panel-head"><h2>Liquidity</h2><span class="hint">each position against its market's order book, within 0.9% of the price</span></div><div id="dk-liq">${real ? '<div class="empty" id="dk-liq-mainnet">Not read for the mainnet account: this check reads the testnet\'s order books. Mainnet\'s books are on Go live, under Mainnet liquidity.</div>' : '<div class="small muted">Reading the order books…</div>'}</div></section>
+diff --git a/apex/app/static/v2/DATA_MAP.md b/apex/app/static/v2/DATA_MAP.md
+index cbfbb9e..ca2560c 100644
+--- a/apex/app/static/v2/DATA_MAP.md
++++ b/apex/app/static/v2/DATA_MAP.md
+@@ -101,7 +101,7 @@ Stat arb and estate records arrive inside `/api/strategies` (`rows[].forward`),
+ | Stop everything | `/api/runners`, `/api/mainnet` | flags; actions `runner.halt/flatten` or `mainnet.halt/flatten` |
+ 
+ Limits not served as numbers are shown with a "rule" mark and their source: the stack runners' 25% / −8% day and
+-hl_core's 10% / −3% (as the classic page states them), and mainnet's 2x gross / 25% a coin / 80% margin (apex/live/mainnet.py).
++hl_core's 10% / −3% (as the classic page states them), and mainnet's 2x gross / 5% a coin / 80% margin (apex/live/mainnet.py).
+ 
+ ## Treasury
+ 
+diff --git a/apex/app/static/v2/app.js b/apex/app/static/v2/app.js
+index 7bd5bc6..a02aa79 100644
+--- a/apex/app/static/v2/app.js
++++ b/apex/app/static/v2/app.js
+@@ -555,7 +555,8 @@ function haltTarget() {                                   // which HALT the swit
+ function haltButton(cls) {
+   const h = haltTarget();
+   if (!h || VIEWER) return "";
+-  return act(h.action, h.params, h.on ? "HALTED · lift" : "HALT", `${cls} ${h.on ? "on" : ""}`, `title="${h.on ? "Halted: no new orders. Press to lift the halt." : "Reductions only: no new orders from the next pass. Asks you first."}"`);
++  const what = h.action === "mainnet.halt" ? "no new orders, reductions still go" : "no orders at all from this runner, its own limit flattens still fire";   // audit A5: a runner's HALT holds every order
++  return act(h.action, h.params, h.on ? "HALTED · lift" : "HALT", `${cls} ${h.on ? "on" : ""}`, `title="${h.on ? `Halted: ${what}. Press to lift the halt.` : `HALT: ${what}, from the next pass. Asks you first.`}"`);
+ }
+ 
+ /* ------------------------------------------------------------------------------------------ health in one line until something is wrong */
+@@ -1034,7 +1035,7 @@ PAGES.risk = {
+     prot.push(clockProt(a2, a2m));
+     // stop everything
+     const h = haltTarget();
+-    const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : "HALT: reductions only", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
++    const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
+       <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
+       : `<div class="muted small">Reading which runner this money trades…</div>`;
+     const flags = (o.flags || []).length ? `<div class="small">In force now: ${o.flags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
+@@ -2220,7 +2221,7 @@ function goliveHtml() {
+         { h: "Cover", n: 1, f: (r) => `<b class="${r.cover >= 5 ? "up" : r.cover >= 1 ? "" : "down"}">${r.cover >= 10 ? Math.round(r.cover).toLocaleString("en-US") : num(r.cover, 1)}x</b>` }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(1) + " bp" : DASH) }], L.thinnest || [])}`;
+   const shutoffs = [["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
+     ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true], ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
+-    ["Leverage and size caps", "At most 2x gross leverage, 25% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
++    ["Leverage and size caps", "At most 2x gross leverage, 5% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
+     ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true], ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
+     ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
+     ["A fault mid-flight", "If Hyperliquid does not answer, or the testnet twin misses its hour, the real account holds: stops keep running, nothing new is traded, and your phone is told after 15 minutes. If something real changes (the API wallet is removed, the account mode changes) it disarms and alerts you at once.", true],
+@@ -2453,7 +2454,7 @@ function deskRiskHtml() {
+       <section class="kpis">${kpi("Leverage", `<span class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</span>`, `gross ÷ equity · ${!real && R0.gear ? `running at ${num(R0.gear, 0)}x the stack's base size (your setting); real money is capped at 2x` : "the cap is 2x"}`)}
+         ${kpi("Gross", money(R0.gross, 0))}${kpi("Net", signed$(R0.net, 0), `long ${money(R0.longs, 0)} · short ${money(R0.shorts, 0)}`)}${kpi("Margin used", money(R0.margin_used, 0), isNum(R0.margin_used) && R0.equity ? `${(R0.margin_used / R0.equity * 100).toFixed(1)}% of equity${isNum(R0.available) ? ` · ${money(R0.available, 0)} available` : ""}` : "")}</section>
+       <h2>Largest positions</h2>${(R0.top || []).map((p) => line(`<b>${esc(p.coin)}</b> ${sidePill(p.side)}<div class="bar"><i style="width:${((p.share || 0) * 100).toFixed(1)}%"></i></div>`, `${money(p.value, 0)} <span class="small muted">${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</span>`)).join("") || `<div class="muted small">${posUnknown ? "Not known: the open positions could not be read just now." : X.mine ? "No open positions." : "The desk is reading the other account just now."}</div>`}
+-      <span class="small muted">The real-money cap is 25% of equity in one coin.</span>${s}</section>
++      <span class="small muted">The real-money cap is 5% of equity in one coin.</span>${s}</section>
+     <section class="card"><h2>Execution costs <span class="aside small muted">${esc(PT)}</span></h2>${line("Fees", isNum(Xe.fee_bp) ? Xe.fee_bp.toFixed(2) + " bp of traded value" : DASH)}${line("Slippage vs mid", isNum(SL.mean_bp) ? `${SL.mean_bp.toFixed(2)} bp <span class="small muted">average of ${SL.n} orders</span>` : real ? "measured on mainnet from its first week" : "not recorded yet")}
+       ${line("Took liquidity", isNum(Xe.taker_share) ? Math.round(Xe.taker_share * 100) + "% of fills paid the taker fee" : DASH)}${line("Traded", `${money(Xe.notional, 0)} <span class="small muted">${num(Xe.fills || 0, 0)} fills · avg ${money(Xe.avg_fill_usd, 0)}</span>`)}
+       <span class="small muted">When real money starts, its first week is compared with these numbers: if real costs run well above them, shares stay small until they come down.</span></section></div>
+diff --git a/tests/test_app_labels.py b/tests/test_app_labels.py
+new file mode 100644
+index 0000000..f9ff3c1
+--- /dev/null
++++ b/tests/test_app_labels.py
+@@ -0,0 +1,32 @@
++"""What the Control Center says about the real-money limits matches the code that enforces them.
++
++Audit 2026-11-21, finding A5: the classic and v2 pages and the help text said the mainnet pilot holds at most 25 % of equity in one coin;
++apex/live/mainnet.py has enforced 5 % since 2026-11-20 (GROUND_TRUTH section 4). And the top HALT button described every HALT as
++"reductions only", where a testnet or paper runner's HALT holds every order (hl_core_exec.review(paused=True)).
++"""
++import re
++from pathlib import Path
++
++from apex.live import mainnet
++
++APP = Path(__file__).resolve().parents[1] / "apex" / "app"
++FILES = [APP / "static" / "app.js", APP / "static" / "v2" / "app.js", APP / "guide.py", APP / "static" / "v2" / "DATA_MAP.md"]
++CLAIM = re.compile(r"(\d+(?:\.\d+)?) ?(?:%|percent) (?:of equity )?(?:in one coin|a coin)")
++
++
++def test_every_per_coin_claim_is_the_enforced_cap():
++    want = round(mainnet.MAX_COIN * 100, 6)
++    seen = []
++    for f in FILES:
++        for m in CLAIM.finditer(f.read_text(encoding="utf-8")):
++            seen.append((f.name, float(m.group(1))))
++    assert seen, "no per-coin claim found: the pattern needs updating"
++    wrong = [s for s in seen if s[1] != want]
++    assert not wrong, f"pages state a per-coin cap other than mainnet.MAX_COIN = {want} %: {wrong}"
++
++
++def test_a_runner_halt_is_not_called_reductions_only():
++    src = (APP / "static" / "v2" / "app.js").read_text(encoding="utf-8")
++    assert '"HALT: no orders"' in src and 'h.action === "mainnet.halt" ? "HALT: reductions only"' in src
++    guide = (APP / "guide.py").read_text(encoding="utf-8")
++    assert "on a testnet or paper runner HALT stops every order" in guide
+-- 
+2.43.0
+
