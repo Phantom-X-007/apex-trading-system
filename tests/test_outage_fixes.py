@@ -493,7 +493,7 @@ def test_a_failure_in_the_background_is_logged_once_per_distinct_error_and_the_l
     c._d["k"] = (t - 30, v, sig)
     assert c.get("k", 10, fails_second_time) == 1 and gate.wait(2)                    # the stale value still answers
     for _ in range(50):
-        if D.PROCESS["last_error"]["where"] == "cache:k":
+        if D.PROCESS["last_error"]["where"] == "cache:k" and "k" not in c._busy:
             break
         time.sleep(0.02)
     assert D.PROCESS["last_error"] == {**D.PROCESS["last_error"], "type": "KeyError", "where": "cache:k"}    # and its refresh's failure is on record

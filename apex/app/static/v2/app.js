@@ -982,7 +982,7 @@ function ideaRunsHtml() {
 
 // ---------------------------------------------------------------- Risk: what can hurt us
 PAGES.risk = {
-  needs: () => [["/api/desk"], ["/api/overview"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"]].concat(UI.money === "testnet" ? [["/api/liquidity"]] : []),
+  needs: () => [["/api/desk"], ["/api/overview"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"], ["/api/kill_status"]].concat(UI.money === "testnet" ? [["/api/liquidity"]] : []),
   render() {
     const A = acc(), a2 = D("/api/apex2"), a2m = M("/api/apex2");
     const R = A.ok || UI.money === "live" ? riskOf(A) : null;
@@ -1040,24 +1040,51 @@ PAGES.risk = {
       <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
       : `<div class="muted small">Reading which runner this money trades…</div>`;
     const flags = (o.flags || []).length ? `<div class="small">In force now: ${o.flags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
+    const killPanel = killStatusHtml();
     return `<div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
       <div class="row"><section class="card"><h2>Books that move together count once</h2>${clones}</section><section class="card"><h2>Protection when the machine is off</h2>${prot.join("")}</section></div>
-      <div class="row"><section class="card full"><h2>Stop everything</h2>${stopAll}${flags}</section></div>${deskRiskHtml()}`;
+      <div class="row"><section class="card full"><h2>Stop everything</h2>${stopAll}${flags}${killPanel}</section></div>${deskRiskHtml()}`;
   },
 };
+
+function killStatusHtml() {
+  const ks = D("/api/kill_status"), ksm = M("/api/kill_status");
+  if (!ks) return "";
+  const isLive = UI.money === "live";
+  const blk = (ks[isLive ? "mainnet" : "testnet"]) || {};
+  const hl = blk.halt || {}, fl = blk.flatten || {};
+  const parts = [];
+  if (isLive && blk.severity === "critical" && blk.summary) parts.push(`<div class="err">${esc(blk.summary)}</div>`);
+  const lpPill = blk.loop_alive ? pill("alive", "ok") : (isLive && blk.armed ? pill("NOT RUNNING", "bad") : pill(isLive ? "idle (not armed)" : "stale / stopped", isLive ? "" : "warn"));
+  const ageTxt = isNum(blk.loop_age_s) ? `${Math.round(blk.loop_age_s)} s ago` : "no heartbeat";
+  parts.push(line(isLive ? "Mainnet loop heartbeat" : "Testnet loop heartbeat", `${lpPill} <span class="small muted">${esc(ageTxt)}</span>`));
+  if (hl.active) parts.push(line("HALT acknowledgement", `${hl.acknowledged ? pill("acknowledged", "ok") : hl.status === "unacknowledged_alarm" ? pill("UNACKNOWLEDGED >10m", "bad") : pill("pending", "warn")} <span class="small muted">${esc(hl.set_at || "")}</span>`));
+  if (fl.active) parts.push(line("FLATTEN acknowledgement", `${fl.status === "flattened" ? pill("flattened", "ok") : (fl.status === "unacknowledged_alarm" || fl.status === "incomplete") ? pill(fl.status === "incomplete" ? "INCOMPLETE" : "UNACKNOWLEDGED >10m", "bad") : pill("pending", "warn")} <span class="small muted">${esc((fl.unclosed && fl.unclosed.length) ? "still open: " + fl.unclosed.join(", ") : (fl.set_at || ""))}</span>`));
+  const steps = Array.isArray(ks.emergency_runbook) ? ks.emergency_runbook : [];
+  if (steps.length) {
+    parts.push(`<details class="small"><summary><b>Emergency off-machine kill path (if PC or app is down)</b></summary><ol class="small muted">${steps.map((st) => `<li>${esc(st)}</li>`).join("")}</ol></details>`);
+  }
+  return `<div style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">${parts.join("")}${src("Kill-path verification (A9)", ksm.at, ksm.cached)}</div>`;
+}
 
 function stopsProt(a2, a2m) {
   if (UI.money === "paper") return line("Exchange stops", '<span class="small muted">Paper books rest no order on an exchange</span>');
   if (!a2) return failNote("/api/apex2", null, "the exchange stop record");
   const ST = stopsFor(UI.money);
   if (!ST || (ST.error && !ST.source)) return `<div class="err">Exchange stops could not be read: ${esc((ST && ST.error) || "no record in this read")}</div>`;
-  const n = (ST.resting || []).length, bad = Object.keys(ST.failed || {}), out = [];
+  const resting = Array.isArray(ST.resting) ? ST.resting : [];
+  const n = resting.length, bad = Object.keys(ST.failed || {}), out = [];
+  const restingCoins = new Set(resting.map((x) => String(x && x.coin ? x.coin : x)));
+  const A = acc();
+  const openPerps = (A && A.ok && Array.isArray(A.open)) ? A.open.map((p) => String(p.coin)).filter((c) => !c.includes("spot")) : [];
+  const uncovered = openPerps.filter((c) => !restingCoins.has(c));
   out.push(line(tip(`Exchange stop on every leg${isNum(ST.pct) ? `, ${upct(ST.pct, 0)} from price` : ""}`, "A reduce-only stop resting on Hyperliquid for each position (apex/live/exch_stops.py). It works while this PC is off. Wide on purpose: a normal hedged day does not close single legs."),
-    ST.on ? pill("on", "ok") : n ? pill(`off · ${n} still resting`, "warn") : pill("off", "bad")));
+    ST.on ? (uncovered.length ? pill(`on · ${uncovered.length} uncovered`, "bad") : pill("on", "ok")) : n ? pill(`off · ${n} still resting`, "warn") : pill("off", "bad")));
   // Read-only (2026-11-20): how the per-leg sizing is set in the mainnet config. There is no control for it here or anywhere in this app.
   if (typeof ST.by_weight === "boolean") out.push(line(tip("Stops sized by weight", "Off: every stop sits the same distance from the price. On: each stop sits so that one position loses at most this share of the account if it triggers, never nearer than 10% from the price. Set outside this app."),
     `${ST.by_weight ? pill("on", "ok") : pill("off")} <span class="small muted">${isNum(ST.leg_loss) ? `at most ${upct(ST.leg_loss, 1)} of the account per position` : "the per-position share could not be read"}</span>`));
   if (ST.on || n) out.push(line("Resting now", `<span class="num">${n}</span> <span class="small muted">${ST.ran ? "recorded " + ago(tms(ST.ran)) : "none placed yet"}</span>`));
+  if (ST.on && uncovered.length) out.push(`<div class="small warn-t">Open legs without a recorded stop (A17): ${esc(uncovered.join(", "))}</div>`);
   if (bad.length) out.push(`<div class="small warn-t">Not placed or not cancelled: ${esc(bad.join(", "))}</div>`);
   if ((ST.gone || []).length) out.push(`<div class="small soft">Gone since the sync before (fired, or cancelled on the exchange): ${esc(ST.gone.join(", "))}</div>`);
   if (ST.error) out.push(`<div class="small warn-t">${esc(ST.error)}</div>`);
@@ -2763,6 +2790,7 @@ document.addEventListener("click", (e) => {
   if (cl && CLICKS[cl.id] && !cl.disabled) { e.preventDefault(); CLICKS[cl.id](); return; }
   const cp = e.target.closest("[data-copy]");
   if (cp) { e.preventDefault(); copyText(cp.dataset.copy, cp.dataset.copyWhat || "Link"); return; }
+  if (e.target.closest("#classic-link")) { e.preventDefault(); try { sessionStorage.setItem("apex.classic", "1"); } catch (_) {} location.href = "/?classic=1"; return; }
   if (e.target.closest("#btn-hide")) { HIDE = !HIDE; store.set("hide", HIDE); scheduleRender(); return; }
   const u = e.target.closest("[data-ui]");
   if (u && UI_SET[u.dataset.ui]) { e.preventDefault(); UI_SET[u.dataset.ui](u.dataset.v); scheduleRender(); return; }
@@ -2849,5 +2877,25 @@ setInterval(() => { const R = route(); if (!document.hidden && R.sec === "system
 checkBuild();
 setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);
 
+// Phone PWA app-shell service worker: register /sw.js over HTTPS and reload cleanly when the PC serves an updated page.
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (!e.data || e.data.type !== "apex-page-updated" || busy()) return;
+    const RR = reloadedFor("sw:" + e.data.id);
+    if (!RR.done && RR.kept) location.reload();
+  });
+  if (typeof location !== "undefined" && location.protocol === "https:") {
+    window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {}));
+  }
+}
+
 loadCache();
-render();
+try {
+  render();
+} catch (err) {
+  if (view) {
+    view.innerHTML = `<div class="card err"><b>APEX failed to draw this view</b><div class="small">${esc(err && err.message ? err.message : String(err))}</div><button class="ghost" id="btn-reset-cache" style="margin-top:8px">Clear device cache & reload</button></div>`;
+    const btn = $("#btn-reset-cache");
+    if (btn) btn.onclick = () => { try { localStorage.clear(); } catch (_) {} location.reload(); };
+  }
+}

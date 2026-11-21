@@ -20,6 +20,14 @@ from pathlib import Path, PurePosixPath
 
 DEFAULTS = ("apex", "configs", "docs", "scripts", "tests", "deploy", "pyproject.toml", "README.md", "AGENTS.md",
             "state/ledger", "state/hl_core_exec", "state/crypto_book", "state/desk", "state/fund")
+# Audit Y16: include state/mainnet operational records (book/risk.json, sent_cloids.jsonl) when present, while NEVER backing up arming flags or keys.
+OPTIONAL_DEFAULTS = ("state/mainnet",)
+MAINNET_EXCLUDED = frozenset({
+    "state/mainnet/ARMED",
+    "state/mainnet/ARMED.host",
+    "state/mainnet/server_key.json",
+    "state/mainnet/run.ps1",
+})
 DENIED = {".git", ".aws", ".codex", ".claude", "__pycache__"}
 
 
@@ -60,7 +68,8 @@ def _collect(root, includes):
                 continue
             if (any(x.casefold() in DENIED or x.casefold().startswith(".env") for x in rel.parts)
                     or p.suffix.lower() in (".key", ".pem", ".pyc", ".tmp", ".lock")
-                    or rel.as_posix().startswith("state/testnet/")):
+                    or rel.as_posix().startswith("state/testnet/")
+                    or rel.as_posix() in MAINNET_EXCLUDED):
                 excluded.append(rel.as_posix())
                 continue
             found[rel.as_posix()] = _signature(p)
@@ -71,7 +80,12 @@ def create(root, output, includes=DEFAULTS):
     root, output = Path(root).resolve(), Path(output).resolve()
     if output.exists():
         raise FileExistsError(output)
-    before, excluded = _collect(root, includes)
+    effective = list(includes)
+    if includes == DEFAULTS:
+        for opt in OPTIONAL_DEFAULTS:
+            if (root / opt).exists() and opt not in effective:
+                effective.append(opt)
+    before, excluded = _collect(root, effective)
     if not before:
         raise ValueError("empty recovery selection")
     if output.is_relative_to(root) and output.relative_to(root).as_posix() in before:
@@ -81,7 +95,7 @@ def create(root, output, includes=DEFAULTS):
     os.close(fd)
     tmp = Path(name)
     manifest = {"version": 1, "created": datetime.now(timezone.utc).isoformat(),
-                "includes": list(includes), "excluded": excluded, "files": {}}
+                "includes": list(effective), "excluded": excluded, "files": {}}
     try:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for rel in sorted(before):
@@ -93,7 +107,7 @@ def create(root, output, includes=DEFAULTS):
                         count += len(chunk)
                 manifest["files"][rel] = {"sha256": h.hexdigest(), "bytes": count}
             archive.writestr("MANIFEST.json", json.dumps(manifest, sort_keys=True))
-        after, _ = _collect(root, includes)
+        after, _ = _collect(root, effective)
         if after != before:
             raise RuntimeError("source changed during backup; retry in a quiet interval")
         # Windows ctime is creation time: metadata alone misses content edits with preserved mtime.
@@ -104,7 +118,7 @@ def create(root, output, includes=DEFAULTS):
                     h.update(chunk)
             if h.hexdigest() != expected["sha256"] or _signature(root / rel) != before[rel]:
                 raise RuntimeError("source changed during backup content verification")
-        if _collect(root, includes)[0] != before:
+        if _collect(root, effective)[0] != before:
             raise RuntimeError("source changed during final backup verification")
         verify(tmp)
         with tmp.open("r+b") as src:

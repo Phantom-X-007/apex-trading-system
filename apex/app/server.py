@@ -35,6 +35,7 @@ from . import trading as T
 from . import portfolio as PF
 from . import apex2_data as A2
 from . import guide as GD
+from . import kill_status as KS
 from . import stream as ST
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -62,12 +63,26 @@ def mask_addresses(o):
     return o
 
 
+def _mask_root_paths(o, roots):
+    if isinstance(o, str):
+        for r in roots:
+            if r and r in o:
+                o = o.replace(r, "<apex>")
+        return o
+    if isinstance(o, dict):
+        return {k: _mask_root_paths(v, roots) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_mask_root_paths(v, roots) for v in o]
+    return o
+
+
 def for_viewer(path: str, obj):
     """The answer a view-only link gets: the owner's, less what only the owner sees. Never changes obj (it can be a cached value)."""
+    roots = tuple(dict.fromkeys([str(D.ROOT), str(D.ROOT).replace("\\", "/"), str(D.ROOT).replace("/", "\\")]))
     if path == "/api/shocks":                                  # a shock can name the wallet that moved: shortened, as everywhere else
-        return mask_addresses(obj)
+        return _mask_root_paths(mask_addresses(obj), roots)
     if not isinstance(obj, dict):
-        return mask_addresses(obj)
+        return _mask_root_paths(mask_addresses(obj), roots)
     out = dict(obj)
     if path == "/api/desk":
         for k in ("live", "mainnet"):
@@ -85,16 +100,20 @@ def for_viewer(path: str, obj):
     out = mask_addresses(out)                                  # every viewer answer: no full address, whatever the route
     if isinstance(out.get("machine"), dict):                   # the PC's folder path (overview, services)
         out["machine"] = {k: v for k, v in out["machine"].items() if k != "root"}
-    return out
+    return _mask_root_paths(out, roots)
 
 
 
 def app_build() -> int:
-    """The newest modification time of the app's own code (apex/app/*.py and static/app.js). Taken once when the process starts
-    (APP_BUILD); a later, larger value means the files on disk are newer than the code this process is running."""
+    """The newest modification time of the app's own code (apex/app/*.py, static/app.js, sw.js, and static/v2/*). Taken once when the
+    process starts (APP_BUILD); a later, larger value means the files on disk are newer than the code this process is running."""
     here = Path(__file__).resolve().parent
     newest = 0.0
-    for f in list(here.glob("*.py")) + [here / "static" / "app.js"]:
+    v2_dir = here / "static" / "v2"
+    files = list(here.glob("*.py")) + [here / "static" / "app.js", here / "static" / "sw.js"]
+    if v2_dir.is_dir():
+        files.extend(p for p in v2_dir.iterdir() if p.suffix in (".js", ".css", ".html"))
+    for f in files:
         try:
             newest = max(newest, f.stat().st_mtime)
         except OSError:
@@ -207,6 +226,7 @@ def routes():
         "/api/ideas": lambda q: A2.ideas(),
         "/api/shocks": lambda q: A2.shocks(),
         "/api/guide": lambda q: GD.v2_guide(),               # the plain-English help of the new app (guide.V2_GUIDE): fixed text, nothing read from state
+        "/api/kill_status": lambda q: KS.snapshot(D.ROOT),   # Audit A9: mainnet loop heartbeat, HALT/FLATTEN flag-to-effect, off-machine runbook
         "/api/stream": lambda q: ST.POLLER.once(),           # ?once=1: one live snapshot (the page's fallback poll); without it, an event stream (ST.serve)
     }
 
@@ -231,8 +251,9 @@ def _overview() -> dict:
     return {**o, "testnet": {**o["testnet"], "equity_source": "runner", "equity_error": why}}
 
 
-# What /v2/ serves from static/v2, by suffix: the Windows registry can map these wrongly, so they are fixed here.
+# What /v2/ and /static/ serve, by suffix: the Windows registry can map these wrongly, and internal docs (*.md, LICENSE-*) are never served (Audit A11).
 V2_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
+STATIC_SUFFIXES = frozenset({".js", ".css", ".html", ".svg", ".png", ".ico", ".woff2", ".webmanifest"})
 
 
 class App(ThreadingHTTPServer):
@@ -243,7 +264,7 @@ class App(ThreadingHTTPServer):
         super().__init__(addr, Handler)
         self.token = tok
         self.routes = routes()
-        self.port = addr[1]
+        self.port = self.server_address[1]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -331,22 +352,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(421, b"wrong host", "text/plain")
         url = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(url.query)
-        if url.path == "/" and "t" in q:                     # first visit from a link: keep the token in a cookie
+        if url.path in ("/", "/v2", "/v2/") and "t" in q:    # first visit from a link (classic or v2): keep the token in a cookie
             t = q["t"][0]
             role = self._role(t)
             if not role:
                 return self._send(403, LOCKED.encode(), "text/html; charset=utf-8")
-            cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" + ("" if self._local() else "; Secure")
+            want_classic = (q.get("classic") or [""])[0] == "1"
+            is_v2 = url.path in ("/v2", "/v2/") or (not self._local() and not want_classic)
+            # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
+            cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure"
             if self._local():                                # on the PC: drop it from the address bar
-                return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
-            return self._page(t, role, {"Set-Cookie": cookie})   # on a phone: keep the link, so Add to Home Screen saves one that opens
+                return self._send(303, b"", "text/plain", {"Location": "/v2/" if is_v2 else "/", "Set-Cookie": cookie})
+            return self._page(t, role, {"Set-Cookie": cookie}, v2=is_v2)   # on a phone: keep the link, so Add to Home Screen saves one that opens
         tok = self._cookie_token() or self.headers.get("X-APEX-Token", "")
         role = self._role(tok)
         authed = role is not None
         if url.path in ("/", "/index.html"):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
-            return self._page(tok, role)
+            want_classic = (q.get("classic") or [""])[0] == "1"
+            return self._page(tok, role, v2=(not self._local() and not want_classic))
         if url.path in ("/v2", "/v2/", "/v2/index.html"):      # the new Control Center (static/v2): the same token and header as the page above
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
@@ -360,7 +385,10 @@ class Handler(BaseHTTPRequestHandler):
             ctype = V2_TYPES[p.suffix]
             return self._send(200, p.read_bytes(), ctype, cache="public, max-age=31536000, immutable" if "v" in q else "no-cache")
         if url.path == "/manifest.webmanifest":              # makes the page installable; opened from the home screen it carries its own link
-            start = f"/?t={tok}" if authed else "/"
+            start_q = (q.get("start") or [""])[0]
+            start_v2 = (start_q == "v2") or (not self._local() and start_q != "classic")
+            base = "/v2/" if start_v2 else "/"
+            start = f"{base}?t={tok}" if authed else base
             man = {"name": "APEX Control Center", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
                    "background_color": "#060706", "theme_color": "#060706",
                    "icons": [{"src": "/static/icons/apex-four-vane-192.png", "sizes": "192x192", "type": "image/png"},
@@ -371,7 +399,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/static/"):
             name = url.path[len("/static/"):]
             p = (STATIC / name).resolve()
-            if STATIC.resolve() not in p.parents or not p.is_file():
+            if STATIC.resolve() not in p.parents or not p.is_file() or p.suffix.lower() not in STATIC_SUFFIXES:
                 return self._send(404, b"not found", "text/plain")
             ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
             ctype = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8"}.get(p.suffix, ctype)   # the Windows registry can map these wrongly

@@ -24,6 +24,7 @@ x-apex: &apex
   volumes:
     - ../data:/app/data
     - ../state:/app/state
+    - ../state/mainnet:/app/state/mainnet:ro   # Audit Y07: non-mainnet containers cannot forge ARMED
     - ../logs:/app/logs
     - ../reports:/app/reports   # the daily report, the ledger's online check and the evidence logs, kept on the server's disk
   logging:
@@ -37,6 +38,11 @@ services:
     <<: *apex
     user: root
     restart: "no"
+    volumes:
+      - ../data:/app/data
+      - ../state:/app/state
+      - ../logs:/app/logs
+      - ../reports:/app/reports
     command: >
       sh -c 'chown -R 1000:1000 /app/state /app/logs /app/reports &&
       find /app/data -maxdepth 3 \( ! -user 1000 -o ! -group 1000 \) -exec chown 1000:1000 {} +'
@@ -56,6 +62,11 @@ services:
     depends_on:
       owner:
         condition: service_completed_successfully
+    volumes:
+      - ../data:/app/data
+      - ../state:/app/state
+      - ../logs:/app/logs
+      - ../reports:/app/reports
     command: python scripts/hl_tick.py --loop
     healthcheck:              # hl_tick writes state/fund/hl_tick.json after every pass; a pass can take 45 minutes and the next starts within the hour
       <<: *health
@@ -152,6 +163,11 @@ services:
     depends_on:
       owner:
         condition: service_completed_successfully
+    volumes:
+      - ../data:/app/data
+      - ../state:/app/state
+      - ../logs:/app/logs
+      - ../reports:/app/reports
     # The app listens on 127.0.0.1 and nowhere else (apex/app/server.py). On the host's network that is the server's own loopback, which
     # `tailscale serve` or an SSH tunnel forwards from inside the owner's tailnet. No port is published to the internet.
     network_mode: host
