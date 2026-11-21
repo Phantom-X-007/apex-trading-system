@@ -253,7 +253,57 @@ def test_exit_band_on_a_damaged_record_never_stops_the_flatten_and_gives_the_wid
     monkeypatch.setattr(sw, "EXIT_BAND", True)
     (tmp_path / se.EXIT_BAND).write_bytes(body)
     v, out = _flatten_passes(tmp_path, [0])
-    assert out[0][1] == 0.0                                                 # closed at the widest band (5 %), into the 1.5 % book
+    assert out[0][1] == 0.0                                                 # closed into the 1.5 % book
+    assert out[0][2]["step"] == len(sw.EXIT_BAND_STEPS) - 1                 # at the widest band
+
+
+def test_exit_band_on_a_window_that_started_unpriced_restarts_and_then_steps(tmp_path, monkeypatch):
+    """Review round 2: a first pass with no price for the held coin gave a window worth 0, which never stepped again."""
+    monkeypatch.setattr(sw, "EXIT_BAND", True)
+
+    class Unpriced:
+        exit_slippage = None
+        m = {}
+
+        def mids(self):
+            return self.m
+
+        def account(self):
+            return 1000.0, {"BTC": 10.0}
+    v = Unpriced()
+    assert se.exit_band(v, tmp_path, NOW) == "0.005"
+    v.m = {"BTC": 100.0}
+    assert se.exit_band(v, tmp_path, NOW + pd.Timedelta(minutes=5)) == "0.005"          # the window starts here, priced
+    assert se.exit_band(v, tmp_path, NOW + pd.Timedelta(minutes=20)) == "0.02"
+
+
+def test_m1_on_a_failed_builder_reread_never_passes_the_old_builder_price_off_as_fresh(tmp_path, monkeypatch):
+    """Review round 2: a failed builder-dex re-read kept the 112 s-old xyz price and stamped it fresh."""
+    monkeypatch.setattr(sw, "FRESH_MID", True)
+    monkeypatch.chdir(tmp_path)
+    M._save(M.ARMED, {"at": "now"})
+    calls = {"dex": 0}
+
+    def post(url, json=None, timeout=None):
+        if json["type"] == "allMids" and json.get("dex"):
+            calls["dex"] += 1
+            if calls["dex"] > 1:
+                raise requests.Timeout("builder dex down")
+            return Resp({"xyz:CL": "60"})
+        if json["type"] == "allMids":
+            return Resp({"BTC": "100000"})
+        return fake_post(equity=1000.0)(url, json=json, timeout=timeout)
+    v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, post)
+    monkeypatch.setattr(v, "_builder", lambda: {"xyz:CL"})
+    clock = [0.0]
+    v.clock = lambda: clock[0]
+    assert v.mids()["xyz:CL"] == 60.0
+    clock[0] = 112.0
+    assert v.fresh(Order("xyz:CL", 1, 1.0, False, 60.0, "0x1"))[1].startswith(STALE_SKIP)
+    close = Order("xyz:CL", -1, 1.0, True, 60.0, "0x2")
+    assert v.fresh(close) == (close, "")                                                  # a close still goes
+    assert v.fresh(Order("xyz:CL", 1, 1.0, False, 60.0, "0x3"))[1].startswith(STALE_SKIP)  # and the price stays stale
+    assert v.mids() == {"BTC": 100000.0, "xyz:CL": 60.0}                                  # kept for the pass's other readers
 
 
 def test_exit_band_the_first_pass_that_is_not_a_flatten_clears_the_record(tmp_path):

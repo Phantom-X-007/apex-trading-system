@@ -1044,6 +1044,7 @@ class MainnetVenue(Venue):
         self._m: Optional[Dict[str, float]] = None
         self._m_at: Optional[float] = None            # when _m was read (clock), for oms_switches.FRESH_MID
         self._mid_retry_at = 0.0                      # after a failed re-read, the old prices are not read again before this
+        self._carried: set = set()                    # coins a re-read did not answer for: their kept price is not fresh
         self.clock: Callable[[], float] = time.monotonic
         self.exit_slippage: Optional[str] = None      # a flatten's closes, set by stack_exec.flatten_now (oms_switches.EXIT_BAND)
         self._held: Dict[str, float] = {}
@@ -1135,12 +1136,12 @@ class MainnetVenue(Venue):
                     m.update({k: float(v) for k, v in info({"type": "allMids", "dex": BUILDER_DEX}, self._post).items() if k in want})
                 except (requests.RequestException, ValueError, TypeError, AttributeError):
                     pass
-            self._m, self._m_at = m, self.clock()
+            self._m, self._m_at, self._carried = m, self.clock(), set()
         return self._m
 
     def _quick_mids(self, timeout: float) -> Dict[str, float]:
         """The prices mids() reads, each read given timeout seconds rather than info()'s 15: a close must not wait long on a re-read. A failed
-        builder read leaves the builder prices kept, as mids() leaves them unread."""
+        builder read gives no builder prices, as in mids(); fresh() keeps the old ones for the pass but never as fresh."""
         def read(body):
             r = self._post(MAINNET_API + "/info", json=body, timeout=timeout)
             r.raise_for_status()
@@ -1151,7 +1152,7 @@ class MainnetVenue(Venue):
             try:
                 m.update({k: float(v) for k, v in read({"type": "allMids", "dex": BUILDER_DEX}).items() if k in want})
             except (requests.RequestException, ValueError, TypeError, AttributeError):
-                m.update({k: v for k, v in (self._m or {}).items() if k in want and k not in m})
+                pass
         return m
 
     def fresh(self, o: Order) -> Tuple[Order, str]:
@@ -1165,15 +1166,16 @@ class MainnetVenue(Venue):
         now = self.clock()
         age = now - self._m_at
         if age <= sw.MID_MAX_AGE_S:
-            px = (self._m or {}).get(o.coin)
-            if px is None:                           # a young read without this coin: the order's own price, as before
+            px = None if o.coin in self._carried else (self._m or {}).get(o.coin)
+            if px is None and o.coin not in self._carried:     # a young read without this coin: the order's own price, as before
                 return o, ""
         else:
             px = None
             if now >= self._mid_retry_at:
                 try:
-                    m = self._quick_mids(sw.FRESH_READ_TIMEOUT_S)
-                    self._m, self._m_at = m, self.clock()
+                    m, old = self._quick_mids(sw.FRESH_READ_TIMEOUT_S), dict(self._m or {})
+                    self._carried = set(old) - set(m)        # kept for the pass's other readers, never taken for fresh here
+                    self._m, self._m_at = {**old, **m}, self.clock()
                     px = m.get(o.coin)
                 except Exception:                    # requests and ccxt raise many types: the prices kept stay, and are not read for a
                     self._mid_retry_at = self.clock() + sw.MID_MAX_AGE_S     # while, counted from the failure (a hung read is one wait)

@@ -1043,8 +1043,9 @@ EXIT_BAND = "exit_band.json"
 
 def _book(venue) -> Optional[Tuple[Dict[str, float], Dict[str, float]]]:
     """(each held coin's size, unsigned; its mid) on the venue, or None when it cannot be read."""
-    try:
-        m, pos = venue.mids(), venue.account()[1]
+    try:                                                    # the positions the watch just read where the venue keeps them: no extra
+        held = getattr(venue, "_held", None)                # account read before a flatten's first close (MainnetVenue)
+        m, pos = venue.mids(), (dict(held) if isinstance(held, dict) else venue.account()[1])
         return {c: abs(float(q)) for c, q in pos.items() if q}, {c: float(m[c]) for c in pos if m.get(c)}
     except Exception:                                       # requests and ccxt raise many types: no reading, no step
         return None
@@ -1067,7 +1068,12 @@ def exit_band(venue, state: Path, now: pd.Timestamp) -> Optional[str]:
         rec = hx._load(p) if p.exists() else {}
     except Exception:                                       # torn with no readable .bak
         rec = None
-    if rec is None or (p.exists() and not (isinstance(rec, dict) and rec.get("since"))):
+    def dated(r) -> bool:
+        try:
+            return isinstance(r, dict) and isinstance(r.get("since"), str) and pd.Timestamp(r["since"]) is not pd.NaT
+        except (TypeError, ValueError):
+            return False
+    if rec is None or (p.exists() and not dated(rec)):
         rec, step = {"since": now.isoformat(), "damaged": True}, widest
     elif not rec:                                           # the flatten's first pass: its clock starts now
         rec, step = {"since": now.isoformat()}, 0
@@ -1087,9 +1093,9 @@ def exit_band(venue, state: Path, now: pd.Timestamp) -> Optional[str]:
     steps_done = rec.get("steps") if isinstance(rec.get("steps"), list) else []
     if qty0 is None and book is not None:
         qty0, px0 = book
-    elif book is not None and start and now - at >= pd.Timedelta(seconds=sw.EXIT_BAND_WINDOW_S):
+    elif book is not None and (not start or now - at >= pd.Timedelta(seconds=sw.EXIT_BAND_WINDOW_S)):
         left = sum(q * float(px0.get(c) or 0.0) for c, q in book[0].items())
-        if left > (1.0 - sw.EXIT_BAND_FILL) * start and step < widest:
+        if start and left > (1.0 - sw.EXIT_BAND_FILL) * start and step < widest:     # a window that started unpriced only restarts
             step += 1
             steps_done = steps_done + [{"at": now.isoformat(), "slippage": steps[step], "left": round(left, 2), "window_start": round(start, 2)}]
         at, (qty0, px0) = now, book
