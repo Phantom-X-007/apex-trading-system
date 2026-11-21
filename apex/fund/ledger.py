@@ -523,7 +523,7 @@ def fills_config(folder: Path) -> Optional[Dict[str, dict]]:
         src = json.loads(p.read_text(encoding="utf-8")).get("sources")
     except (OSError, ValueError, AttributeError):
         return {}
-    return {str(k): v for k, v in src.items() if isinstance(v, dict)} if isinstance(src, dict) else {}
+    return {str(k): v for k, v in src.items() if isinstance(v, dict) and "@" not in str(k)} if isinstance(src, dict) else {}   # "@" is the per-runner suffix
 
 
 def account_post(venue: str, body: dict):

@@ -31,7 +31,8 @@ ledger appends one `fills` line holding, for each source:
   the testnet runner is read from `state/testnet/runner.txt` each hour, and each runner's files are their own source, `testnet_journal@<runner>`): first a pin, the sha256 of the file as it is at the switch, then each hour
   the whole lines it gained, byte for byte. The newest line waits for the next one, because the testnet runner amends the line it just wrote
   (`amend_journal`) and a torn line has no newline yet. If the runner changes its own file afterwards, the next record pins it again with
-  `changed` saying so; what it said before stays in the chain.
+  `changed` saying so; what it said before stays in the chain. After a runner switch the new runner's files start with a pin too, so lines it
+  wrote before its first hour are held by hash, not text; its fills are in the account's record either way.
 - an account (testnet and mainnet, by public address; no key): its fills, funding payments and transfers as Hyperliquid lists them
   (`userFillsByTime`, `userFunding`, `userNonFundingLedgerUpdates`) for the window since its last record, ending a minute before the line, and its
   positions and value as read then. The testnet address is the one given to `fills-on` (the hourly tick has no `HL_TESTNET_ADDRESS`), the

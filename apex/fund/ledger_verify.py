@@ -416,6 +416,11 @@ def account_rows(fetch: Callable, venue: str, kind: str, address: str, t0: int, 
     raise ValueError(f"the {kind} history needed more than {pages} pages")
 
 
+def is_address(a) -> bool:
+    """An account address as the venue knows them: 0x and 40 hex digits. Anything else would be read as an empty history."""
+    return isinstance(a, str) and len(a) == 42 and a.startswith("0x") and all(c in "0123456789abcdefABCDEF" for c in a[2:])
+
+
 def _text(rec: dict) -> bytes:
     return str(rec.get("text", "")).encode("utf-8", "surrogateescape")
 
@@ -467,7 +472,7 @@ def fills_problems(e: dict, sources: Dict[str, dict]) -> List[str]:
                 old["records"] += 1
                 old["lines"].append(seq)
         elif "venue" in rec:
-            if rec.get("venue") not in VENUE_INFO or not isinstance(rec.get("address"), str) or not all(isinstance(rec.get(k), int) for k in ("from_ms", "to_ms")) \
+            if rec.get("venue") not in VENUE_INFO or not is_address(rec.get("address")) or not all(isinstance(rec.get(k), int) for k in ("from_ms", "to_ms")) \
                     or not all(isinstance(rec.get(k), list) for k in ACCOUNT_TYPES):
                 out.append(f"line {seq} {name}: an account record needs venue, address, from_ms, to_ms and its {', '.join(ACCOUNT_TYPES)}")
                 continue
@@ -551,6 +556,13 @@ def check_accounts(sources: Dict[str, dict], fetch: Callable = None, unchecked: 
         for kind in ACCOUNT_TYPES:
             try:
                 got = {row_key(kind, r): r for r in account_rows(fetch, src["venue"], kind, src["address"], src["from_ms"], src["to_ms"], pages=100_000)}
+            except urllib.error.HTTPError as e:                # the venue refused the question itself: not an outage, a problem
+                if e.code == 429 or e.code >= 500:
+                    if unchecked is not None:
+                        unchecked.append(f"{name}: its {kind} could not be read from the venue (HTTP {e.code}), so it is not checked online")
+                else:
+                    out.append(f"{name}: the venue refused to list its {kind} (HTTP {e.code})")
+                continue
             except (OSError, ValueError, KeyError, TypeError) as e:
                 if unchecked is not None:
                     unchecked.append(f"{name}: its {kind} could not be read from the venue ({type(e).__name__}), so it is not checked online")
@@ -1156,7 +1168,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"... and {len(bad) - 50} more")
     if r["hashes"]:
         print(f"Newest line: {len(r['hashes']) - 1}, hash {r['hashes'][-1]}. Whoever judges the record keeps this; any ledger shown later must contain it")
-    print("PASS" if not bad else "FAIL")
+    print(("PASS" + (f" ({len(unchecked)} account histories UNCHECKED)" if unchecked else "")) if not bad else "FAIL")
     return 0 if not bad else 1
 
 

@@ -509,3 +509,26 @@ def test_an_empty_ledger_prints_fail_instead_of_raising(tmp_path):
 def test_a_forged_text_the_writer_could_not_have_read_is_a_problem_not_a_crash():
     e = {"seq": 3, "t": "2026-11-08T12:00:00Z", "code": {"x": "y"}, "sources": {"j": {"file": "f", "from": 0, "to": 0, "text": "\ud800", "pin": "0" * 64}}}
     assert any("not bytes" in x for x in lv.fills_problems(e, {}))
+
+
+# ------------------------------------------------------------------------------------------------ review round 3
+def test_an_account_the_venue_cannot_know_is_refused_and_a_4xx_is_a_problem(desk):
+    import urllib.error
+    folder = trade_three_hours(desk)
+    _, _, acc = desk
+    e = {"seq": 9, "t": "2026-11-08T20:00:00Z", "code": {"x": "y"},
+         "sources": {"a": {"venue": "testnet", "address": "not-an-address", "from_ms": 1, "to_ms": 2, "fills": [], "funding": [], "transfers": []}}}
+    assert any("an account record needs" in x for x in lv.fills_problems(e, {}))
+
+    def refuses(venue, body):
+        raise urllib.error.HTTPError("u", 422, "bad user", None, None)
+    unchecked = []
+    assert lv.check_accounts(lv.replay(folder)["sources"], refuses, unchecked) and unchecked == []
+
+
+def test_a_configured_name_with_the_runner_suffix_is_ignored(desk):
+    world, _, _ = desk
+    cfg = json.loads((world[0] / "fills.json").read_text())
+    cfg["sources"]["testnet_journal@stack_core"] = {"file": "x"}
+    (world[0] / "fills.json").write_text(json.dumps(cfg))
+    assert "testnet_journal@stack_core" not in L.fills_config(world[0])
