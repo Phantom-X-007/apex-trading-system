@@ -6,17 +6,25 @@ this disk, on a PC with a CPU that logs corrected machine-check errors. The ledg
 hash existed, not what the lines said; lose the disk and the record is gone.
 
 It works in its own repository (default C:\\Users\\User\\apex-evidence, ~/apex-evidence off Windows, or APEX_EVIDENCE_DIR), never in the
-trading checkout, and commits only when something changed. The branch holds data only, no code. Nothing under state/testnet* is ever
-copied (the testnet key's file and the account's fills live there), nor any *.ps1, .env, .key or .pem file, nor a file with run.ps1 or .env anywhere in its name, nor a file over 50 MB.
+trading checkout, and commits only when something changed. The branch holds data only, no code. Nothing in the top-level
+state/testnet* folders is ever copied (the testnet launcher with its key, the gear and the keepalive's files), nor any *.ps1, .env, .key or
+.pem file, nor a file with run.ps1 or .env anywhere in its name, nor the app's token* files and team links. The testnet runners' own
+records (state/hl_core_exec/<runner>/testnet/: journal, fills, owned positions, reconcile, in-flight orders, exchange stops) are copied
+since 2026-11-21 (audit Y08): they are the only record of real fills, which the mainnet decision rests on, and hold no key (the runner
+reads its key from the environment); the account's public address is in them, and the evidence repository is private.
+A file over 50 MB is copied gzip-compressed as <name>.gz when that fits under 50 MB (audit Y09: the ledger grows about 0.34 MiB a day and
+passes 50 MB around 2027-04); manifest.json lists those under "compressed", and `--unpack <folder>` restores them. Only a file that is
+still over 50 MB compressed is left out.
 The remote is the trading checkout's origin, or APEX_EVIDENCE_REMOTE (a server, whose checkout came from a git bundle, sets it).
 
     python scripts/evidence_backup.py                 dry run: what would be copied, and how much
     python scripts/evidence_backup.py --push          copy, commit and push to the `evidence` branch
     python scripts/evidence_backup.py --push --if-due the keepalive's call, every 15 minutes: does nothing (and prints nothing) unless a
                                                       copy is due, so it retries hourly from 02:00 UTC until the day's copy succeeds
+    python scripts/evidence_backup.py --unpack state  after a restore from the copy: turns each compressed file back into the original
 
 Safeguards (2026-11-18):
-  - A file over 50 MB is not copied and the run counts as FAILED (it used to be one printed line in a log nobody reads).
+  - A file over 50 MB, even compressed, is not copied and the run counts as FAILED (it used to be one printed line in a log nobody reads).
   - The push is REFUSED when the copy would hold more than 20 % fewer files than the last pushed copy (its manifest.json): an empty or
     half-restored state/ on a new PC would otherwise mirror its deletions onto the only copy. To accept a real drop, create the file
     state/app/BACKUP_FORCE (empty is fine); it is used once and removed after the next successful push.
@@ -29,7 +37,7 @@ finds nothing due). Readers (apex/hl_status.py, the Control Center) may rely on 
     at          str         ISO-8601 UTC time of this attempt, e.g. "2026-11-18T02:00:41+00:00"
     day         str         the UTC day of this attempt, "YYYY-MM-DD"
     files       int         files in the planned copy
-    skipped     list        [{"path": "state/...", "mb": 61.2}] files over 50 MB left out; non-empty means ok is false
+    skipped     list        [{"path": "state/...", "mb": 61.2}] files over 50 MB even compressed, left out; non-empty means ok is false
     refused     str | null  why the push was refused (a drop in file count, a handed-over PC), else null
     error       str | null  what failed (skipped files, git, the push), else null; never holds the remote's address
     last_ok_at  str | null  "at" of the most recent attempt with ok true, carried over from attempt to attempt
@@ -41,12 +49,14 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import gzip
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +81,9 @@ SKIP_INFIX = ("run.ps1", ".env")
 # copy of 2026-11-17 committed the first three (security review). A copy is not a place for anything that opens a door.
 # This script's own status and force flag are left out too: the status changes on every try and would make every copy a commit.
 SKIP_FILES = ("app/token", "app/viewers.json", "app/remote.json", "app/alerts.json", "app/backup_status.json", "app/backup_force")
+# The handover's list is state/app/token*: the token and any copy of it (token.bak, token.old) by its start, in app/ only.
+SKIP_PREFIXES = ("app/token",)
+PACKED = ".gz"                        # a file over MAX_BYTES is stored as <name>.gz, listed in the manifest's "compressed"
 
 
 def state_dir() -> Path:
@@ -97,10 +110,11 @@ def wanted(rel: Path) -> bool:
     top = rel.parts[0]
     if top.startswith("testnet") or top in SKIP_DIRS or top.endswith("_before_compact"):
         return False
-    if any("testnet" in p for p in rel.parts):          # e.g. state/hl_core_exec/stack_max/testnet: the account's own files
-        return False
+    # Until 2026-11-21 any "testnet" in the path was refused too, which left the runners' testnet records (the only record of real fills)
+    # on this PC alone (audit Y08). Their folders hold no key; the launcher with the key is state/testnet/run.ps1, refused above and below.
     name = rel.name.lower()
-    if rel.as_posix().lower() in SKIP_FILES:            # these exact files and no pattern: a word match would also drop evidence such as the token-unlock books
+    low = rel.as_posix().lower()
+    if low in SKIP_FILES or low.startswith(SKIP_PREFIXES):   # exact files and app/token*: a word match would also drop evidence such as the token-unlock books
         return False
     if any(w in name for w in SKIP_INFIX) or name.endswith((".key", ".pem")):     # run.ps1.bak, mainnet.env.old, .env.local: anywhere in the name
         return False
@@ -120,6 +134,55 @@ def plan(src: Optional[Path] = None):
         size = p.stat().st_size
         (big if size > MAX_BYTES else keep).append((rel, size))
     return keep, big
+
+
+def pack(big, src: Optional[Path] = None, work: Optional[Path] = None):
+    """Compress each file over MAX_BYTES into work as <name>.gz (no name or time in the header, so the same file gives the same bytes and
+    an unchanged file is an unchanged commit). Returns (packed as (relative .gz path, size, the .gz file), still too big)."""
+    src = state_dir() if src is None else src
+    work = Path(tempfile.mkdtemp(prefix="apex_pack_")) if work is None else work
+    packed, left = [], []
+    for rel, size in big:
+        out_rel = rel.with_name(rel.name + PACKED)
+        if (src / out_rel).exists():                    # a real file of that name: storing ours there would overwrite it in the copy
+            left.append((rel, size))
+            continue
+        out = work / out_rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(src / rel, "rb") as fi, open(out, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as fo:
+            shutil.copyfileobj(fi, fo, 2**20)
+        gz = out.stat().st_size
+        if gz > MAX_BYTES:
+            out.unlink()
+            left.append((rel, size))
+        else:
+            packed.append((out_rel, gz, out))
+    return packed, left
+
+
+def unpack(folder: Path) -> list:
+    """After a restore: each file the manifest (next to the restored state folder, or in it) lists as compressed is written back
+    under its own name and its .gz removed. Returns the files restored."""
+    folder = Path(folder)
+    man = {}
+    for m in (folder.parent / MANIFEST, folder / MANIFEST):
+        try:
+            man = json.loads(m.read_text(encoding="utf-8"))
+            break
+        except (OSError, ValueError):
+            continue
+    done = []
+    for rel in man.get("compressed") or []:
+        gz = folder / (rel + PACKED)
+        if Path(rel).is_absolute() or ".." in Path(rel).parts or not gz.exists():
+            continue
+        tmp = (folder / rel).with_name(Path(rel).name + ".unpack.tmp")
+        with gzip.open(gz, "rb") as fi, open(tmp, "wb") as fo:
+            shutil.copyfileobj(fi, fo, 2**20)
+        os.replace(tmp, folder / rel)
+        gz.unlink()
+        done.append(rel)
+    return done
 
 
 GIT_TIMEOUT_S = 600
@@ -173,7 +236,7 @@ def ensure_repo():
             git("reset", "--hard", f"origin/{BRANCH}")      # brings the last pushed manifest, so a new PC is checked against it
         (DEST / "README.md").write_text(
             "# APEX forward evidence\n\nData only: a daily copy of the trading checkout's git-ignored `state/` folder, made by\n"
-            "`scripts/evidence_backup.py`. No code, no testnet account files, no keys. Verify the ledger with\n"
+            "`scripts/evidence_backup.py`. No code, no testnet launcher, no keys. Verify the ledger with\n"
             "`python -m apex.fund.ledger_verify <this folder>/state/ledger --online` from the code branch.\n", encoding="utf-8")
     elif git("remote", "get-url", "origin").stdout.strip() != origin_url():
         raise SystemExit(f"{DEST} has a different origin than the trading checkout; refusing")
@@ -207,13 +270,14 @@ def refusal(files: int, base: Optional[int], forced: bool, handed_over: bool = F
     return None
 
 
-def sync(keep) -> int:
-    """Mirror the planned files into DEST/state; returns how many changed. Files no longer planned are removed."""
+def sync(keep, packed=()) -> int:
+    """Mirror the planned files (and the compressed ones, from pack) into DEST/state; returns how many changed. Files no longer planned
+    are removed."""
     dst_root = DEST / "state"
     changed = 0
-    planned = {rel for rel, _ in keep}
-    for rel, _ in keep:
-        s, d = state_dir() / rel, dst_root / rel
+    planned = {rel for rel, _ in keep} | {rel for rel, _, _ in packed}
+    for rel, s in [(rel, state_dir() / rel) for rel, _ in keep] + [(rel, f) for rel, _, f in packed]:
+        d = dst_root / rel
         if d.exists() and filecmp.cmp(s, d, shallow=False):
             continue
         d.parent.mkdir(parents=True, exist_ok=True)
@@ -229,16 +293,19 @@ def sync(keep) -> int:
     return changed
 
 
-def write_manifest(files: int, total: int, stamp: str) -> None:
-    """Rewritten only when the count or size changed, so an unchanged state/ stays an unchanged commit."""
+def write_manifest(files: int, total: int, stamp: str, compressed=()) -> None:
+    """Rewritten only when the count, size or compressed list changed, so an unchanged state/ stays an unchanged commit. compressed: the
+    state/-relative paths stored as <path>.gz (the key is left out when there are none, as before)."""
     p = DEST / MANIFEST
     try:
         old = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         old = {}
-    if isinstance(old, dict) and old.get("files") == files and old.get("bytes") == total:
+    comp = sorted(compressed)
+    if isinstance(old, dict) and old.get("files") == files and old.get("bytes") == total and (old.get("compressed") or []) == comp:
         return
-    p.write_text(json.dumps({"files": files, "bytes": total, "at": stamp}, indent=1) + "\n", encoding="utf-8")
+    rec = {"files": files, "bytes": total, "at": stamp, **({"compressed": comp} if comp else {})}
+    p.write_text(json.dumps(rec, indent=1) + "\n", encoding="utf-8")
 
 
 # ------------------------------------------------------------------------------------------------ status and scheduling
@@ -320,27 +387,31 @@ def push(now: Optional[datetime] = None) -> dict:
     prev = read_status()
     rec = {"ok": False, "at": now.isoformat(timespec="seconds"), "day": now.strftime("%Y-%m-%d"), "files": 0, "skipped": [],
            "refused": None, "error": None, "last_ok_at": prev.get("last_ok_at"), "baseline": None}
+    work = Path(tempfile.mkdtemp(prefix="apex_pack_"))
     try:
         keep, big = plan()
-        total = sum(s for _, s in keep)
-        rec["files"] = len(keep)
+        packed, big = pack(big, work=work)
+        total = sum(s for _, s in keep) + sum(s for _, s, _ in packed)
+        rec["files"] = len(keep) + len(packed)
         rec["skipped"] = [{"path": f"state/{rel.as_posix()}", "mb": round(size / 2**20, 1)} for rel, size in big]
-        print(f"{len(keep)} files, {total / 2**20:.1f} MB to {DEST} (branch {BRANCH})")
+        print(f"{rec['files']} files, {total / 2**20:.1f} MB to {DEST} (branch {BRANCH})")
+        for rel, size, _ in packed:
+            print(f"  over 50 MB, copied compressed: state/{rel.as_posix()} ({size / 2**20:.1f} MB)")
         for rel, size in big:
-            print(f"  not copied, over 50 MB: state/{rel.as_posix()} ({size / 2**20:.0f} MB)")
+            print(f"  not copied, over 50 MB even compressed: state/{rel.as_posix()} ({size / 2**20:.0f} MB)")
         ensure_repo()
         rec["baseline"] = base = baseline()
         forced = force_path().exists()
-        why = refusal(len(keep), base, forced, handover_path().exists())
+        why = refusal(rec["files"], base, forced, handover_path().exists())
         if why:
             rec["refused"] = why
             print("REFUSED, nothing was copied or pushed:", why)
             return write_status(rec)
         if forced:
             print("BACKUP_FORCE is present: the file-count check is skipped for this copy")
-        changed = sync(keep)
+        changed = sync(keep, packed)
         stamp = now.strftime("%Y-%m-%dT%H:%MZ")
-        write_manifest(len(keep), total, stamp)
+        write_manifest(rec["files"], total, stamp, [rel.with_name(rel.name[:-len(PACKED)]).as_posix() for rel, _, _ in packed])
         git("add", "-A", ".")                              # this repository holds only the copy, never the trading checkout
         if git("diff", "--cached", "--quiet", check=False).returncode == 0:
             print("Nothing changed since the last copy.")
@@ -358,7 +429,7 @@ def push(now: Optional[datetime] = None) -> dict:
         if forced:
             force_path().unlink(missing_ok=True)
         if big:
-            rec["error"] = f"{len(big)} file(s) over 50 MB were not copied: " + ", ".join(s["path"] for s in rec["skipped"][:5])
+            rec["error"] = f"{len(big)} file(s) over 50 MB even compressed were not copied: " + ", ".join(s["path"] for s in rec["skipped"][:5])
             print("FAILED:", rec["error"])
             return write_status(rec)
         rec["ok"] = True
@@ -372,6 +443,8 @@ def push(now: Optional[datetime] = None) -> dict:
         rec["error"] = f"git {' '.join(_verb(e.cmd))} gave no answer in {GIT_TIMEOUT_S} s (a network or sign-in problem)"
     except Exception as e:                                  # anything else is still a failed attempt the status must show
         rec["error"] = f"{type(e).__name__}: {_clean(str(e))}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     print("FAILED:", rec["error"], file=sys.stderr)
     return write_status(rec)
 
@@ -380,13 +453,18 @@ def main(argv=None) -> int:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--push", action="store_true", help="copy, commit and push; without it, only report")
     a.add_argument("--if-due", action="store_true", help="with --push: only when today's copy has not yet succeeded, at most hourly")
+    a.add_argument("--unpack", metavar="STATE", help="after a restore: decompress the files the copy stored compressed, in this state folder")
     x = a.parse_args(argv)
+    if x.unpack:
+        done = unpack(Path(x.unpack))
+        print(f"{len(done)} compressed file(s) restored" + (": " + ", ".join(done) if done else ""))
+        return 0
     if not x.push:
         keep, big = plan()
         total = sum(s for _, s in keep)
         print(f"{len(keep)} files, {total / 2**20:.1f} MB to {DEST} (branch {BRANCH} of origin)")
         for rel, size in big:
-            print(f"  not copied, over 50 MB: state/{rel.as_posix()} ({size / 2**20:.0f} MB)")
+            print(f"  over 50 MB: state/{rel.as_posix()} ({size / 2**20:.0f} MB), copied gzip-compressed if that is under 50 MB")
         print("Dry run. Pass --push to copy, commit and push.")
         return 0
     now = datetime.now(timezone.utc)

@@ -72,7 +72,7 @@ that log say; the app's status shows the log's last line (`Evidence backup: ...`
 | You see | What it means | What to do |
 |---|---|---|
 | `PUSH FAILED` / `DID NOT RUN` | The record was not copied off the PC today. It retries every hour until it works. | Usually the internet or a GitHub sign-in. If it fails all day, open GitHub Desktop (or ask for help) and check you are signed in. |
-| `over 50 MB ... not copied` (status `skipped`) | One file is too large for the copy. Everything else was copied, but the run counts as failed. | Tell whoever looks after APEX which file; it needs a different place. |
+| `over 50 MB even compressed ... not copied` (status `skipped`) | One file is too large for the copy even compressed (a file over 50 MB is otherwise copied compressed, and the log says so). Everything else was copied, but the run counts as failed. | Tell whoever looks after APEX which file; it needs a different place. |
 | `REFUSED ... drop of ...%` (status `refused`) | The `state` folder now has far fewer files than the last copy. Copying it would delete the record from the backup too, so the copy stopped. | If you just restored or moved the PC: the restore is not finished (section 5). If files were removed on purpose: create an empty file named `BACKUP_FORCE` in `state\app`; the next hourly copy goes through once and removes it. |
 | `REFUSED ... handed over` | This PC handed over to the server; the server makes the copy now. | Nothing. |
 
@@ -116,7 +116,9 @@ are made again below.
 4. Clone **the same repository a second time** into `C:\Users\User\apex-evidence` (that exact folder; if your Windows account is not
    "User", use any folder and ask for help to set the `APEX_EVIDENCE_DIR` setting to it). In GitHub Desktop switch this second copy to the
    branch **evidence** (Current branch, evidence).
-5. In File Explorer, copy the folder `state` from `apex-evidence` into the `apex` folder.
+5. In File Explorer, copy the folder `state` from `apex-evidence` into the `apex` folder. Then, in the `apex` folder, run
+   `python scripts/evidence_backup.py --unpack state`: a file over 50 MB (in time, the ledger) is kept in the copy compressed, as
+   `<name>.gz`, and this puts it back under its own name (it says how many; none is fine).
 6. In `apex\state\mainnet`, delete the file `ARMED` if there is one. An arming never travels to another machine.
 7. Double-click `APEX Install Tasks.bat`. Then open the app (`APEX Control Center.bat`): it makes a new owner token. On the **Phones** page
    send your link to your phone again and set up phone alerts again; remake team view-only links if you use them.

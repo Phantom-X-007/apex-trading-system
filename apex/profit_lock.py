@@ -40,6 +40,7 @@ from typing import Dict, List, Optional, Tuple
 import pandas as pd
 
 from .backtest.metrics import sharpe
+from .forward_bars import gate as forward_gate
 
 START = pd.Timestamp("2026-11-18")             # no day before this one is stored. Registered in HL_EDGE on 2026-11-18, before the hourly hook was loaded; a book first marked later scores from the next whole UTC day
 BASE = Path("state/hl_core_exec/stack_combo")  # stack_exec.STATE_COMBO, read only (a test holds the two equal)
@@ -156,7 +157,8 @@ def verdict(daily: pd.Series, now: pd.Timestamp, held: Optional[pd.Series] = Non
         sr = sharpe(daily, 365)
         beat = held is None or sr > sharpe(held, 365)
         v = "CANDIDATE" if total > 0 and sr > MIN_SHARPE and beat else "FAILED"
-    return {"weeks": weeks, "total_return": round(total, 5), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5), "verdict": v}
+    out = {"weeks": weeks, "total_return": round(total, 5), "max_dd": round(dd, 5), "worst_day": round(float(daily.min()), 5), "verdict": v}
+    return forward_gate(out, daily, lambda w: daily[daily.index < start + pd.Timedelta(weeks=w)])   # audit S07: apex/forward_bars.py
 
 
 def _close_day(st: dict) -> Dict[str, float]:
