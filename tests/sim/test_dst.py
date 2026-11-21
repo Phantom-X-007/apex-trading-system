@@ -59,8 +59,9 @@ def _seeds(spec: str):
 def sim_root():
     base = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None      # every pass renames files: tmpfs is 30x faster
     root = tempfile.mkdtemp(prefix="apex_dst_", dir=base)
+    home = os.getcwd()
     yield Path(root)
-    os.chdir(base or tempfile.gettempdir())
+    os.chdir(home)      # back where the test started, never /dev/shm: later tests read deploy/... from the repo root
     shutil.rmtree(root, ignore_errors=True)
 
 
