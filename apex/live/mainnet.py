@@ -951,7 +951,7 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
         kind = action.get("type")
         if kind not in ALLOWED_ACTIONS:
             raise RuntimeError(f"refusing to send a {kind!r} action on mainnet")
-        why = trigger_refusal(action) if kind == "order" else None
+        why = (trigger_refusal(action) or own_order_refusal(action, request)) if kind == "order" else None
         if why:
             raise RuntimeError(f"refusing to send {why} on mainnet")
         require_mainnet(ex)
@@ -1000,6 +1000,23 @@ def trigger_refusal(action: dict) -> Optional[str]:
         return "a grouped trigger order"
     if not all(xs.is_stop_order(o) for o in odd):
         return "a trigger order that is not this loop's reduce-only stop"
+    return None
+
+
+def own_order_refusal(action: dict, request: Optional[dict] = None) -> Optional[str]:
+    """Why an order action must not be signed for whose order it is, or None (OMS review L4, audit E07, 2026-11-21). Every mainnet send path
+    (MainnetVenue.submit through order_cloid, exch_stops through its stop ids) carries this machine's id, so this refuses nothing the loop
+    sends: a plain order whose client id is missing or is not ORDER_PREFIX + this machine's tag (another system's order, or a resend under
+    another machine's name), an action that adds a builder fee to every order (ccxt does so once its approvedBuilderFee option is set), and
+    an order placed for a vault or sub-account. Stricter only: trigger orders keep trigger_refusal's own rule."""
+    if "builder" in action:
+        return "an order action that carries a builder fee"
+    if isinstance(request, dict) and request.get("vaultAddress"):
+        return "an order for a vault or sub-account"
+    pre = (ORDER_PREFIX + xs.host_tag()).lower()
+    for o in action.get("orders") or []:
+        if xs.plain_order(o) and not str(o.get("c") or "").lower().startswith(pre):
+            return "a plain order that does not carry this machine's client id"
     return None
 
 

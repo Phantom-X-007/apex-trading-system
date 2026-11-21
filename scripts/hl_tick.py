@@ -204,7 +204,13 @@ def stack_n():
 
 
 def ledger():
-    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns."""
+    """After the targets and the weekend legs are set for the hour: the forward ledger fixes what the books hold before it earns.
+    Only on the primary machine (audit Y03): until the PC is handed over its fund_tick writes the ledger, and a second writer here, on a
+    copy of the same chain, would fork the forward record into two time-stamped continuations. The primary switch is the one the
+    handover already sets for the owner's messages (APEX_TICK_MESSAGES=1, messages_here); copy state/ledger from the PC again just before
+    setting it (deploy/README.md)."""
+    if not messages_here():
+        return "off: not the primary machine (APEX_TICK_MESSAGES is not 1): the PC writes the ledger until it is handed over"
     return limited("import json; from apex.fund import ledger; print(json.dumps(ledger.run(), default=str))", 15 * 60)
 
 
@@ -336,9 +342,12 @@ def note_step(label: str, error: BaseException = None, health: Path = None) -> N
 
 def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Path = None) -> Dict[str, bool]:
     done = {}
+    took: Dict[str, float] = {}            # seconds each step took (audit Y02): the only record of where an hour went
     started = _now_iso()
+    t_pass = time.monotonic()
     print(f"--- {started} hl tick", flush=True)
     for label, fn in steps.items():
+        t_step = time.monotonic()
         try:
             print(label, json.dumps(fn(), default=str)[:800], flush=True)
             done[label] = True
@@ -348,10 +357,13 @@ def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Pat
             done[label] = False
             note_step(label, e, health)
             continue
+        finally:
+            took[label] = round(time.monotonic() - t_step, 1)
         note_step(label, None, health)
     try:
         _write_json(LAST_PASS if last_pass is None else Path(last_pass),
-                    {"started": started, "at": _now_iso(), "failed": sorted(k for k, ok in done.items() if not ok)})
+                    {"started": started, "at": _now_iso(), "failed": sorted(k for k, ok in done.items() if not ok),
+                     "steps_s": took, "total_s": round(time.monotonic() - t_pass, 1)})
     except Exception as e:
         print("last pass not written:", type(e).__name__, flush=True)
     return done

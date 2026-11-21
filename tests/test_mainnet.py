@@ -398,8 +398,8 @@ def test_the_signer_passes_a_trigger_order_only_as_this_loops_reduce_only_stop_a
     fake = FakeEx()
     ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
     M._save(M.ARMED, {"at": "now"})
-    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
-    ex.privatePostExchange({"action": plain})                         # the loop's own order: as before
+    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "1" * 32)}]}
+    ex.privatePostExchange({"action": plain})                         # the loop's own order (this machine's id, audit E07): as before
     with pytest.raises(RuntimeError, match="refusing.*exch_stops is off"):
         ex.privatePostExchange({"action": stop_action()})             # the default config: not even a well-formed stop is signed
     assert len(fake.sent) == 1
@@ -706,7 +706,7 @@ def test_an_armed_file_from_before_hosts_were_recorded_and_one_from_this_machine
 def test_the_signer_sends_nothing_under_an_armed_file_from_another_machine():
     fake = FakeEx()
     ex = M.make_exchange(ADDR, "key", factory=lambda cfg: fake)
-    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": "0x" + "1" * 32}]}
+    plain = {"type": "order", "grouping": "na", "orders": [{"a": 3, "b": True, "p": "100500", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}, "c": M.order_cloid("0x" + "1" * 32)}]}
     cancel = {"type": "cancelByCloid", "cancels": [{"asset": 3, "cloid": "0x" + "1" * 32}]}
     M._save(M.ARMED, {"at": "now", "host": M.host_id()})
     ex.privatePostExchange({"action": plain})

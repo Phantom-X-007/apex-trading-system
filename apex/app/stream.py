@@ -465,10 +465,23 @@ KEEPALIVE = b": keep-alive\n\n"
 POLLER = Poller()
 
 
-def serve(h, poller: Optional[Poller] = None) -> None:
+def serve(h, poller: Optional[Poller] = None, view: Optional[Callable[[dict], Any]] = None,
+          still_ok: Optional[Callable[[], bool]] = None) -> None:
     """Answer one GET /api/stream on its own handler thread (ThreadingHTTPServer), until the client goes or STREAM_MAX_S passes.
-    The caller has checked the host and the token."""
+    The caller has checked the host and the token.
+
+    view: what this client may see of a snapshot (the server passes its view-only masking for a team link; audit 2026-11-21, A2: the
+    stream sent team links the owner's snapshot unmasked, where ?once=1 masked it). With a view each frame is built from the snapshot
+    for this client; without one, the shared frame goes out as before. still_ok: asked before every frame; False ends the stream, so a
+    team link removed while its phone is streaming stops at the next frame instead of up to STREAM_MAX_S later."""
     p = poller or POLLER
+
+    def frame_of(seq: int, frame: bytes) -> bytes:
+        if view is None:
+            return frame
+        with p.cond:
+            snap = p.snap
+        return sse("tick", view(snap), snap.get("seq", seq)) if isinstance(snap, dict) else KEEPALIVE
     if not p.acquire():
         body = json.dumps({"error": f"{p.max_streams} live streams are open already: the page reads /api/stream?once=1 instead"}).encode()
         h.send_response(503)
@@ -497,19 +510,21 @@ def serve(h, poller: Optional[Poller] = None) -> None:
         w = h.wfile
         w.write(b"retry: 3000\n\n")
         seq = 0
-        if p.snap is not None:                              # the latest at once, so a new tab paints without waiting a round
+        if p.snap is not None and (still_ok is None or still_ok()):   # the latest at once, so a new tab paints without waiting a round
             with p.cond:
                 seq, frame = p.seq, p.frame
-            w.write(frame)
+            w.write(frame_of(seq, frame))
         w.flush()
         start = time.monotonic()
         while time.monotonic() - start < p.stream_max_s:
             got = p.wait(seq, min(p.keepalive_s, max(0.05, p.stream_max_s - (time.monotonic() - start))))
+            if still_ok is not None and not still_ok():
+                break
             if got is None:
                 w.write(KEEPALIVE)
             else:
                 seq, frame = got
-                w.write(frame)
+                w.write(frame_of(seq, frame))
             w.flush()
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
         pass                                                 # the tab closed or the phone went away: the slot is freed below

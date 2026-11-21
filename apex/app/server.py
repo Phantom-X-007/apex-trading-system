@@ -301,6 +301,14 @@ class Handler(BaseHTTPRequestHandler):
                 return v
         return ""
 
+    def _same_session(self, header_tok: str) -> bool:
+        """The page's token (the X-APEX-Token header) is the link this browser last opened (the cookie), when it carries one.
+        Audit 2026-11-21, A3: the page embeds its token, and the phone's service worker serves a kept page when the PC is slow, so on a
+        phone where the owner once opened the app and a team link was opened since, a kept owner page could act with the owner's token in
+        a browser that now holds a team link. A page whose token is not the cookie's is answered 401: reopening the link fixes it."""
+        ck = self._cookie_token()
+        return not ck or hmac.compare_digest(ck.encode(), header_tok.encode())
+
     def _ok(self, t: str) -> bool:
         return bool(t) and hmac.compare_digest(t.encode(), self.server.token.encode())
 
@@ -405,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
             hrole = self._role(self.headers.get("X-APEX-Token", ""))
             if not hrole:
                 return self._json(401, {"error": "unauthorized"})
+            if not self._same_session(self.headers.get("X-APEX-Token", "")):
+                return self._json(401, {"error": "another APEX link was opened in this browser since this page loaded: reload the page or open your link again"})
             if url.path == "/api/phone":                     # carries the links: owner only
                 if hrole != "owner":
                     return self._json(403, {"error": "view-only link"})
@@ -412,7 +422,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path in OWNER_ONLY and hrole != "owner":
                 return self._json(403, {"error": "view-only link"})
             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
-                return ST.serve(self)
+                if hrole == "owner":
+                    return ST.serve(self)
+                tok = self.headers.get("X-APEX-Token", "")        # a team link: masked as ?once=1 is, and ended once the link is removed
+                return ST.serve(self, view=lambda snap: for_viewer("/api/stream", snap), still_ok=lambda: self._role(tok) == "viewer")
             fn = self.server.routes.get(url.path)
             if fn is None:
                 return self._json(404, {"error": "not found"})
@@ -456,6 +469,9 @@ class Handler(BaseHTTPRequestHandler):
         prole = self._role(self.headers.get("X-APEX-Token", ""))
         if not prole:
             return self._json(401, {"ok": False, "error": "unauthorized"})
+        if not self._same_session(self.headers.get("X-APEX-Token", "")):
+            C.audit({"action": "stale_page.refused", "path": self.path[:200], "ok": False, "error": "page token is not the browser's link", "client": self._who()})
+            return self._json(401, {"ok": False, "error": "another APEX link was opened in this browser since this page loaded: reload the page or open your link again"})
         if prole != "owner":                                 # team links look, they never act
             C.audit({"action": "view_only.refused", "path": self.path, "ok": False, "error": "view-only link", "client": self._who()})
             return self._json(403, {"ok": False, "error": "This is a view-only link: only the owner can change anything."})

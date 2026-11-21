@@ -97,6 +97,10 @@ CONTROL_DRAWS = 20
 SEED = 20_261_120
 WEEKS = 8
 T_BAR = 2.0
+# Audit 2026-11-21 (S05): the verdict waits until the record holds at least this share of the calendar days since `first`. WEEKS counts
+# calendar time, so a recorder that stopped (fwd_desk's wallet and vault recorders did on 2026-11-20) left a verdict on whatever days
+# were scored: two days gave a CANDIDATE. Stricter only: a full record is judged exactly as registered.
+MIN_SCORED_SHARE = 0.9
 HOUR = pd.Timedelta(hours=1)
 DAY = pd.Timedelta(days=1)
 
@@ -506,8 +510,12 @@ def verdict(copy: pd.Series, control: pd.Series, first: pd.Timestamp, now: pd.Ti
     out = {"weeks": weeks, "days": n, "mean_diff_bp": round(float(diff.mean()) * 1e4, 2) if n else 0.0, "t": round(t, 2),
            "total_copy": round(float((1 + copy).prod() - 1), 4) if len(copy) else 0.0,
            "total_control": round(float((1 + control).prod() - 1), 4) if len(control) else 0.0}
+    need = int(math.ceil(MIN_SCORED_SHARE * 7 * WEEKS))
     if weeks < WEEKS:
         out["verdict"] = "COLLECTING"
+    elif n < need:                                                  # a gap in the record is not evidence: wait, and say why
+        out["verdict"] = "COLLECTING"
+        out["note"] = f"{n} scored days of the {need} needed ({MIN_SCORED_SHARE:.0%} of {7 * WEEKS}): no verdict on a short record"
     else:
         out["verdict"] = "CANDIDATE" if n > 1 and diff.mean() > 0 and t >= T_BAR else "FAILED"
     return out

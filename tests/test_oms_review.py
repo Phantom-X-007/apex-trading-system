@@ -251,13 +251,21 @@ def test_m3_one_429_on_a_trade_path_read_is_retried(mn, monkeypatch):
     assert mn.info({"type": "allMids"}, lambda url, json=None, timeout=None: answers.pop(0)) == {"BTC": "100000"}
 
 
-@pytest.mark.xfail(strict=True, reason="OMS L4: the mainnet signer passes a plain order that carries no client id, or another "
-                                       "system's (fix: refuse any plain order whose c is not ORDER_PREFIX + this machine's tag)")
 def test_l4_the_mainnet_signer_refuses_an_order_without_this_machines_client_id(mn):
+    """OMS L4, fixed by the audit of 2026-11-21 (E07): mainnet.own_order_refusal."""
     ex = mn.make_exchange(ADDR, "key", factory=lambda cfg: FakeEx())
     order = {"a": 0, "b": True, "p": "100000", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}}
-    with pytest.raises(RuntimeError):
-        ex.privatePostExchange({"action": {"type": "order", "orders": [order], "grouping": "na"}, "nonce": 1})
+    send = lambda o, **extra: ex.privatePostExchange({"action": {"type": "order", "orders": [o], "grouping": "na", **extra.pop("action", {})}, "nonce": 1, **extra})   # noqa: E731
+    for bad in (order, {**order, "c": "0x" + "f" * 32}, {**order, "c": mn.order_cloid("x", host="another-host")}):
+        with pytest.raises(RuntimeError, match="client id"):
+            send(bad)
+    own = {**order, "c": mn.order_cloid("x")}
+    with pytest.raises(RuntimeError, match="builder fee"):
+        send(own, action={"builder": {"b": "0x" + "6" * 40, "f": 10}})
+    with pytest.raises(RuntimeError, match="vault"):
+        send(own, vaultAddress="0x" + "7" * 40)
+    send(own)                                                              # this machine's own order still goes
+    send({**own, "c": own["c"].upper().replace("0X", "0x")})               # case is not part of the id
 
 
 @pytest.mark.xfail(strict=True, reason="OMS L3: the foreign-fill cutoff is the PC's clock against the exchange's fill times; with the "

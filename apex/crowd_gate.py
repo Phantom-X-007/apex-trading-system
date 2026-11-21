@@ -34,7 +34,7 @@ from . import hl_wallets as hw
 from . import strat_lab as sl
 from .fund import estate_shadow as es
 from .hl_edge import T0
-from .hl_more import random_spells
+from .hl_more import final_verdict, random_spells
 
 NAME = "crowd_gate"
 COINS = ("BTC", "ETH")
@@ -240,7 +240,7 @@ def run(open_holdout: bool = False, live_fn: Optional[Callable] = None, fills: O
               f"{'PASSES' if out['holdout']['passes'] else 'fails'}", flush=True)
     if out["holdout"] and "refused" in out["holdout"]:
         print(out["holdout"]["refused"], flush=True)
-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
+    out["verdict"] = final_verdict(ok, out["holdout"])
     return out
 
 

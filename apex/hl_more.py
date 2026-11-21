@@ -204,6 +204,17 @@ def survives(base: float, late: float, double: float) -> bool:
     return base > HOLD_SHARPE and late > 0 and double > 0
 
 
+def final_verdict(dev_ok: bool, holdout) -> str:
+    """A study's one-word result after development and, if opened, its holdout or locked forward reading (a dict with "passes"; a dict with
+    only "refused" was not read). Audit 2026-11-21 (S08): the line each study had written its own way printed "PASSES DEVELOPMENT" after
+    a holdout that had been opened and failed (statarb_band, 2026-11-21), so a failed study read as a promising one."""
+    if not dev_ok:
+        return "FAIL"
+    if isinstance(holdout, dict) and "passes" in holdout:
+        return "PASS" if holdout["passes"] else "FAILS HOLDOUT"
+    return "PASSES DEVELOPMENT"
+
+
 def _controls(fn: Callable[[np.random.Generator], pd.Series], start: str, end: str, periods: int, seed: int, runs: int = CONTROL_RUNS) -> Tuple[float, float, float]:
     rng = np.random.default_rng(seed)
     x = [sharpe(fn(rng)[start:end], periods) for _ in range(runs)]

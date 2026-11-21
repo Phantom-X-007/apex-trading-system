@@ -91,19 +91,38 @@ function slim(k, body) {                                  // what the pages read
     curves: {}, full: body.full ? { ok: body.full.ok, error: body.full.error, attribution: body.full.attribution } : body.full,
     benchmark: body.benchmark ? { since: body.benchmark.since, btc: body.benchmark.btc, btc_return: body.benchmark.btc_return } : body.benchmark };
 }
+// Audit 2026-11-21 (A1): the copy used to be one shelf for every link opened in this browser, so a view-only link opened on a phone the
+// owner had used loaded the owner's answers (the Phones page with the owner link, the control log on Home, unmasked accounts), and the
+// owner link itself sat in localStorage. Now: only the owner's link keeps a copy, on its own shelf; answers that carry links, tokens,
+// raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
+// (401: a link that was replaced or removed) clears the copy too.
+const CACHE_NS = "apex2.c.owner:";
+const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency)(\?|$)/;
 function saveCache(k, body) {
-  if (VIEWER && /^\/api\/(audit|log)\b/.test(k)) return;
+  if (VIEWER || NEVER_KEPT.test(k)) return;
   try {
     const s = JSON.stringify({ at: Date.now(), body: slim(k, body) });
-    if (s.length <= CACHE_MAX) localStorage.setItem("apex2.c:" + k, s);
+    if (s.length <= CACHE_MAX) localStorage.setItem(CACHE_NS + k, s);
+  } catch (e) { }
+}
+function purgeCache(keep) {                               // every kept answer (old shelf "apex2.c:" included) but the shelf named
+  try {
+    const drop = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const name = localStorage.key(i);
+      if (name && name.startsWith("apex2.c") && !(keep && name.startsWith(keep) && !NEVER_KEPT.test(name.slice(keep.length)))) drop.push(name);
+    }
+    for (const name of drop) localStorage.removeItem(name);
   } catch (e) { }
 }
 function loadCache() {
+  purgeCache(VIEWER ? null : CACHE_NS);
+  if (VIEWER) return;
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const name = localStorage.key(i);
-      if (!name || !name.startsWith("apex2.c:")) continue;
-      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(8)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
+      if (!name || !name.startsWith(CACHE_NS) || NEVER_KEPT.test(name.slice(CACHE_NS.length))) continue;
+      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(CACHE_NS.length)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
     }
   } catch (e) { }
 }
@@ -115,6 +134,7 @@ async function api(path, params) {
   const q = params ? "?" + new URLSearchParams(params).toString() : "";
   const r = await fetch(path + q, { headers: { "X-APEX-Token": TOKEN }, cache: "no-store" });
   const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+  if (r.status === 401) purgeCache(null);                 // this page's link no longer opens the app: nothing it kept may be shown again
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
   return body;
 }
@@ -535,7 +555,8 @@ function haltTarget() {                                   // which HALT the swit
 function haltButton(cls) {
   const h = haltTarget();
   if (!h || VIEWER) return "";
-  return act(h.action, h.params, h.on ? "HALTED · lift" : "HALT", `${cls} ${h.on ? "on" : ""}`, `title="${h.on ? "Halted: no new orders. Press to lift the halt." : "Reductions only: no new orders from the next pass. Asks you first."}"`);
+  const what = h.action === "mainnet.halt" ? "no new orders, reductions still go" : "no orders at all from this runner, its own limit flattens still fire";   // audit A5: a runner's HALT holds every order
+  return act(h.action, h.params, h.on ? "HALTED · lift" : "HALT", `${cls} ${h.on ? "on" : ""}`, `title="${h.on ? `Halted: ${what}. Press to lift the halt.` : `HALT: ${what}, from the next pass. Asks you first.`}"`);
 }
 
 /* ------------------------------------------------------------------------------------------ health in one line until something is wrong */
@@ -560,6 +581,7 @@ function healthLine0() {
 /* ------------------------------------------------------------------------------------------ pages */
 const PAGES = {};
 const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.venue || "account")}…</div>`
+  : A.notConnected && A.money === "testnet" ? `<div class="card">${nc(A.venue + " account", "The app finds the testnet account's address in the testnet copy's startup check (state/testnet_check/log.jsonl), and has none: the copy has not started on this PC, or its log is gone. Restart the testnet copy (System) and look again.")}</div>`   // audit A7: this used to send the owner to the mainnet setup
   : A.notConnected ? `<div class="card">${nc(A.venue + " account", "Turns on when the mainnet account address is entered on Treasury › Go live. It is read publicly; no key is needed to watch it.")}<a href="#/treasury/golive">Open Treasury › Go live ›</a></div>`
   : `<div class="card"><div class="err">${esc(A.venue || "The account")} could not be read: ${esc(A.error || "no answer yet")}</div></div>`;
 const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", paper: "Paper (simulated)" }[UI.money]);
@@ -660,7 +682,7 @@ function eventsHtml() {
   const rd = rn ? D("/api/runner", { name: rn }) : null;
   for (const c of ((rd && rd.cycles) || []).slice(0, 8)) ev.push({ t: tms(c.ran), x: `${runnerLabel(rn)}: ${c.status || "pass"}${c.orders ? `, ${c.orders} orders` : ""}${c.failed ? `, ${c.failed} failed` : ""}${c.reason ? ` (${c.reason})` : ""}`, warn: !!c.failed });
   if (UI.money === "live") for (const j of (((D("/api/mainnet") || {}).book || {}).journal || [])) ev.push({ t: tms(j.ran), x: `Mainnet pass: ${j.status || "?"}`, warn: /error|refused/.test(j.status || "") });
-  for (const a of ((D("/api/audit", { n: 40 }) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
+  for (const a of (((!VIEWER && D("/api/audit", { n: 40 })) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
   ev.sort((a, b) => (b.t || 0) - (a.t || 0));
   if (!ev.length) return `<div class="muted small">No passes or controls on record yet for this money.</div>`;
   return `<div class="events">${ev.slice(0, 8).map((e) => `<div class="ev"><span class="t ${e.warn ? "warn-t" : ""}">${isNum(e.t) ? new Date(e.t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–"}</span><span class="x">${esc(e.x)}</span></div>`).join("")}</div>
@@ -1014,7 +1036,7 @@ PAGES.risk = {
     prot.push(clockProt(a2, a2m));
     // stop everything
     const h = haltTarget();
-    const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : "HALT: reductions only", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
+    const stopAll = VIEWER ? '<div class="muted small">View-only link: no controls.</div>' : h ? `<div class="toolbar">${act(h.action, h.params, h.on ? "Lift HALT" : h.action === "mainnet.halt" ? "HALT: reductions only" : "HALT: no orders", `halt ${h.on ? "on" : ""}`)}${act(h.fl.action, h.fl.params, h.fl.on ? "Lift FLATTEN" : "FLATTEN: close everything", h.fl.on ? "danger on" : "danger solid")}</div>
       <span class="small muted">For ${esc(UI.money === "live" ? "the mainnet copy" : runnerLabel(h.name || ""))}. Each asks you first; Flatten asks you to type a phrase. ${h.on ? pill("HALT is on", "warn") : ""} ${h.fl.on ? pill("FLATTEN is on", "bad") : ""}</span>`
       : `<div class="muted small">Reading which runner this money trades…</div>`;
     const flags = (o.flags || []).length ? `<div class="small">In force now: ${o.flags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
@@ -2200,7 +2222,7 @@ function goliveHtml() {
         { h: "Cover", n: 1, f: (r) => `<b class="${r.cover >= 5 ? "up" : r.cover >= 1 ? "" : "down"}">${r.cover >= 10 ? Math.round(r.cover).toLocaleString("en-US") : num(r.cover, 1)}x</b>` }, { h: "Spread", n: 1, f: (r) => (isNum(r.spread_bp) ? r.spread_bp.toFixed(1) + " bp" : DASH) }], L.thinnest || [])}`;
   const shutoffs = [["$5,000 hard cap", "The book sizes on the lower of the account's equity and $5,000. Above that needs a code change.", true],
     ["10% drawdown stop", "Closes everything if the account falls 10% from its peak. Checked every 5 minutes.", true], ["3% daily-loss stop", "Closes everything on a 3% losing day. Checked every 5 minutes.", true],
-    ["Leverage and size caps", "At most 2x gross leverage, 25% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
+    ["Leverage and size caps", "At most 2x gross leverage, 5% of equity in one coin, 4x turnover a day; orders that would push margin use past 80% are refused. This 80% is the real margin Hyperliquid holds on the account, with no HYPE hedge: not the testnet desk's model margin (a portfolio-margin assumption), which has an 80% target of its own.", true],
     ["Price-band check", "An order whose price is too far from the mid is refused instead of sent.", true], ["Signer lock", "The trading key can only place or cancel orders, only on mainnet, only while armed. It can never withdraw.", true],
     ["Arming", "Nothing trades until every readiness check is green and you type the arming phrase. Disarm, HALT and FLATTEN are one click, also from your phone.", true],
     ["A fault mid-flight", "If Hyperliquid does not answer, or the testnet twin misses its hour, the real account holds: stops keep running, nothing new is traded, and your phone is told after 15 minutes. If something real changes (the API wallet is removed, the account mode changes) it disarms and alerts you at once.", true],
@@ -2433,7 +2455,7 @@ function deskRiskHtml() {
       <section class="kpis">${kpi("Leverage", `<span class="${levTone}">${isNum(lev) ? lev.toFixed(2) + "x" : DASH}</span>`, `gross ÷ equity · ${!real && R0.gear ? `running at ${num(R0.gear, 0)}x the stack's base size (your setting); real money is capped at 2x` : "the cap is 2x"}`)}
         ${kpi("Gross", money(R0.gross, 0))}${kpi("Net", signed$(R0.net, 0), `long ${money(R0.longs, 0)} · short ${money(R0.shorts, 0)}`)}${kpi("Margin used", money(R0.margin_used, 0), isNum(R0.margin_used) && R0.equity ? `${(R0.margin_used / R0.equity * 100).toFixed(1)}% of equity${isNum(R0.available) ? ` · ${money(R0.available, 0)} available` : ""}` : "")}</section>
       <h2>Largest positions</h2>${(R0.top || []).map((p) => line(`<b>${esc(p.coin)}</b> ${sidePill(p.side)}<div class="bar"><i style="width:${((p.share || 0) * 100).toFixed(1)}%"></i></div>`, `${money(p.value, 0)} <span class="small muted">${isNum(p.share) ? Math.round(p.share * 100) + "%" : ""}</span>`)).join("") || `<div class="muted small">${posUnknown ? "Not known: the open positions could not be read just now." : X.mine ? "No open positions." : "The desk is reading the other account just now."}</div>`}
-      <span class="small muted">The real-money cap is 25% of equity in one coin.</span>${s}</section>
+      <span class="small muted">The real-money cap is 5% of equity in one coin.</span>${s}</section>
     <section class="card"><h2>Execution costs <span class="aside small muted">${esc(PT)}</span></h2>${line("Fees", isNum(Xe.fee_bp) ? Xe.fee_bp.toFixed(2) + " bp of traded value" : DASH)}${line("Slippage vs mid", isNum(SL.mean_bp) ? `${SL.mean_bp.toFixed(2)} bp <span class="small muted">average of ${SL.n} orders</span>` : real ? "measured on mainnet from its first week" : "not recorded yet")}
       ${line("Took liquidity", isNum(Xe.taker_share) ? Math.round(Xe.taker_share * 100) + "% of fills paid the taker fee" : DASH)}${line("Traded", `${money(Xe.notional, 0)} <span class="small muted">${num(Xe.fills || 0, 0)} fills · avg ${money(Xe.avg_fill_usd, 0)}</span>`)}
       <span class="small muted">When real money starts, its first week is compared with these numbers: if real costs run well above them, shares stay small until they come down.</span></section></div>

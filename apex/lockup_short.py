@@ -35,6 +35,7 @@ import pandas as pd
 from . import hl_xyz as x
 from .broad import RISK_UNIT
 from .hl_events import session_of, stock_beta
+from .hl_more import final_verdict
 
 NAME = "lockup_short"
 EVENTS = Path("docs/lockup_short_events.csv")
@@ -299,7 +300,7 @@ def run(open_holdout: bool = False, data: Optional[Callable] = None, events: Opt
         out["holdout"] = {**h, "passes": passes_forward(h)}
         print(f"{NAME} FORWARD: {h['events']} events, mean net {h['mean_net']:+.4f} (t {h['t']:.2f}), control mean {h['control_mean']:+.4f} sd {h['control_sd']:.4f}. "
               f"{'PASSES: a forward paper book may be registered' if out['holdout']['passes'] else 'fails'}", flush=True)
-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
+    out["verdict"] = final_verdict(ok, out["holdout"])
     return out
 
 

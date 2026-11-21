@@ -21,7 +21,7 @@
 .lv-item:hover { background: var(--hover); color: var(--text); }
 .lv-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--soft); min-height: 22px; padding: 0 4px; }
 /* the state keeps one width as its age ticks ("0 s" to "12 s"), so the countdowns after it never shift (2026-11-21) */
-.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 17.5ch; letter-spacing: .01em; }
+.lv-state { font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 17.5ch; flex-shrink: 0; letter-spacing: .01em; }
 .lv-state.ok { color: var(--text); } .lv-state.warn { color: var(--warn); } .lv-state.bad { color: var(--down); } .lv-state.pause { color: var(--info); }
 .lv-cd { font-variant-numeric: tabular-nums; color: var(--soft); }
 .lv-hint { color: var(--muted); margin-left: auto; }

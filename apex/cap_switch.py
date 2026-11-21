@@ -37,6 +37,7 @@ import pandas as pd
 UNIVERSE = Path("data/universe")
 OUT = Path("data/funding_raw")
 REPORT = Path("reports/cap_switch.json")
+OPENED = Path("reports/cap_switch_holdouts_opened.txt")
 URL = "https://data.binance.vision/data/futures/um/monthly/fundingRate/{s}/{s}-fundingRate-{m}.zip"
 FIRST_MONTH = "2023-01"
 SPLIT = pd.Timestamp("2025-07-01")
@@ -188,10 +189,33 @@ def _load_bars(s: str) -> Optional[pd.DataFrame]:
     return d.sort_index()
 
 
+def run_study(raw: Dict[str, pd.DataFrame], bars: Dict[str, pd.DataFrame], open_holdout: bool = False, opened: Path = OPENED) -> dict:
+    """Development always; the holdout only after a development PASS, once, with the opening written before it is read (HL_EDGE 111:
+    "Holdout opened once, judged the same way"). Audit 2026-11-21 (S12): `--open-holdout` used to read the holdout whatever development
+    said, and recorded nothing. Stricter only: development is unchanged."""
+    res = measure(raw, bars, holdout=False)
+    res["holdout"] = None
+    if not open_holdout:
+        return res
+    if res.get("verdict") != "PASS":
+        res["holdout"] = {"refused": "development did not pass, so the holdout stays locked"}
+        return res
+    opened = Path(opened)
+    if opened.exists() and "cap_switch" in opened.read_text(encoding="utf-8").split():
+        res["holdout"] = {"refused": f"opened before ({opened}); a second opening is not new evidence"}
+        return res
+    opened.parent.mkdir(parents=True, exist_ok=True)
+    with open(opened, "a", encoding="utf-8") as f:
+        f.write(f"cap_switch {pd.Timestamp.now(tz='UTC').isoformat(timespec='seconds')}\n")
+    res["holdout"] = measure(raw, bars, holdout=True)
+    return res
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("cmd", choices=["download", "run"])
-    ap.add_argument("--open-holdout", action="store_true")
+    ap.add_argument("--open-holdout", nargs="?", const="cap_switch", default=None, choices=["cap_switch"],
+                    help="the research queue passes its reading name after it: 'cap_switch holdout cap_switch'")
     a = ap.parse_args(argv)
     symbols = sorted(p.stem for p in UNIVERSE.glob("*.parquet"))
     if a.cmd == "download":
@@ -199,9 +223,9 @@ def main(argv=None) -> int:
         return 0
     raw = {p.stem: pd.read_parquet(p) for p in OUT.glob("*.parquet")}
     bars = {s: b for s in raw if (b := _load_bars(s)) is not None}
-    res = measure(raw, bars, holdout=a.open_holdout)
+    res = run_study(raw, bars, open_holdout=bool(a.open_holdout))
     REPORT.parent.mkdir(parents=True, exist_ok=True)
-    path = REPORT.with_name(f"cap_switch_{res['period']}.json")
+    path = REPORT.with_name(f"cap_switch_{'holdout' if isinstance(res.get('holdout'), dict) and 'refused' not in res['holdout'] else res['period']}.json")
     path.write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
     print(json.dumps(res, default=str)[:2000])
     return 0

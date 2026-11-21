@@ -101,7 +101,7 @@ Stat arb and estate records arrive inside `/api/strategies` (`rows[].forward`), 
 | Stop everything | `/api/runners`, `/api/mainnet` | flags; actions `runner.halt/flatten` or `mainnet.halt/flatten` |
 
 Limits not served as numbers are shown with a "rule" mark and their source: the stack runners' 25% / −8% day and
-hl_core's 10% / −3% (as the classic page states them), and mainnet's 2x gross / 25% a coin / 80% margin (apex/live/mainnet.py).
+hl_core's 10% / −3% (as the classic page states them), and mainnet's 2x gross / 5% a coin / 80% margin (apex/live/mainnet.py).
 
 ## Treasury
 

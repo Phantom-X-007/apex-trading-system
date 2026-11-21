@@ -35,6 +35,7 @@ import pandas as pd
 from . import bayes_band_audit as ba
 from . import hour_season as hs
 from . import strat_lab as sl
+from .hl_more import final_verdict
 
 NAME = "rebalance_clock"
 DECISION_HOUR = 0                          # the stack's daily sleeves decide on the 00:00 UTC close
@@ -246,7 +247,7 @@ def run(open_holdout: bool = False, loader: Optional[Callable] = None, weights_f
         out["holdout"] = {**h, "passes": hok, "bar": "saving above 0 bp a dollar"}
         print(f"{NAME} 2026 HOLDOUT: saving {h['saving_bp']:+.2f} bp a dollar, t {h['t']:.2f}, {h['orders']} orders. "
               f"{'SURVIVES: a paper runner beside the live one may be registered' if hok else 'fails its holdout'}", flush=True)
-    out["verdict"] = "PASS" if ok and out["holdout"] and out["holdout"].get("passes") else ("PASSES DEVELOPMENT" if ok else "FAIL")
+    out["verdict"] = final_verdict(ok, out["holdout"])
     return out
 
 
