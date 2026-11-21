@@ -123,4 +123,24 @@ def test_a_broken_check_exits_2_so_keepalive_logs_it(monkeypatch, capsys):
     monkeypatch.setattr(R, "restart_due", lambda: (_ for _ in ()).throw(OSError("disk")))
     assert R.main(["due"]) == 2 and capsys.readouterr().out.startswith("error: OSError")
     ps = (REPO / "scripts" / "keepalive.ps1").read_text(encoding="utf-8")
-    assert 'if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed' in ps and "$LASTEXITCODE = $null" in ps
+    assert 'if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed' in ps
+
+
+def test_no_powershell_script_assigns_lastexitcode():
+    """Review round 3 (2026-11-21): `$LASTEXITCODE = ...` in a -File script makes a script-scope copy that shadows the automatic
+    variable; every later native call's code then reads $null, and keepalive's Running throws and ends the run, switch on or off."""
+    for f in sorted(list((REPO / "scripts").glob("*.ps1")) + list((REPO / "deploy").glob("*.ps1"))):
+        bad = [ln for ln in f.read_text(encoding="utf-8", errors="replace").splitlines()
+               if re.search(r"(?<![\w:])\$LASTEXITCODE\s*=(?!=)", ln) and not ln.lstrip().startswith("#")]
+        assert bad == [], (f.name, bad)
+
+
+def test_the_owners_own_window_does_not_block_a_restart_after_its_loop_crashed():
+    ps = (REPO / "scripts" / "keepalive.ps1").read_text(encoding="utf-8")
+    bat = (REPO / "APEX Mainnet.bat").read_text(encoding="utf-8")
+    assert "-NoExit -File \"state\\mainnet\\run.ps1\"" in bat                              # the owner's window keeps its powershell open
+    i = ps.index("# Opt-in (audit Y13, 2026-11-21)")
+    block = ps[i:ps.index("\n}\n", i)]
+    assert "-notmatch '-NoExit'" in block                                                 # so that one is not counted as a launcher still starting
+    hidden = re.search(r'\$line = "(powershell [^"]*run\.ps1[^"]*)"', block).group(1)
+    assert "-NoExit" not in hidden                                                        # keepalive's own launcher is counted

@@ -186,14 +186,16 @@ if (-not $handedOver) {
     try {
         $before = $ErrorActionPreference
         $ErrorActionPreference = "Continue"             # PowerShell 5.1 turns any stderr line into a stop
-        $LASTEXITCODE = $null                           # a python that failed to start must not leave the last Running call's 0 here
+        # Never assign $LASTEXITCODE here: in a -File script that makes a script-scope copy that shadows the automatic variable, and every
+        # later Running call would read $null and throw (review, 2026-11-21). A python that cannot start throws, and the catch below logs it.
         try { $why = & $python -m apex.live.mainnet_restart due 2>$null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
         if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed (exit $code): $why" }
         if ($code -eq 0 -and -not (Running "apex.live.mainnet --loop" "mainnet")) {
-            # A launcher still running without the loop's lock (it waits on something before python starts, or the owner's own window
-            # stayed open after the loop ended): never a second one, which would pile up a hidden launcher every 15 minutes.
+            # A hidden launcher this script started that is still running without the loop's lock (it waits on something before python
+            # starts): never a second one, which would pile up a launcher every 15 minutes. The owner's own window ("APEX Mainnet.bat",
+            # powershell -NoExit) is not counted: it stays open after its loop crashed, and its live loop would hold the lock anyway.
             $launchers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' or Name='pwsh.exe'" |
-                Where-Object { $_.CommandLine -and $_.CommandLine -match 'state\\mainnet\\run\.ps1' })
+                Where-Object { $_.CommandLine -and $_.CommandLine -match 'state\\mainnet\\run\.ps1' -and $_.CommandLine -notmatch '-NoExit' })
             if ($launchers.Count -gt 0) {
                 Note "mainnet restart due, not started: a launcher is already running (PID $($launchers[0].ProcessId)) without the loop's lock"
             } else {
