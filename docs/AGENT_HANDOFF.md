@@ -786,3 +786,22 @@ Not built (needs data, keys or the owner): memes and options pages (no feed or a
 the exchange desk, NautilusTrader trial, real-money venues. stack_max_1k was not retired (its runs are woven through tests and the
 testnet handover; retire it with the owner's word). Trial count 281.
 
+## 2026-11-21 (main agent): reviews merged, results, restyle, team handover
+
+Done and on the PC (commits up to 70b1ff1 plus this one):
+- Merged: OMS review (H1 flatten priced at the confirming read, H2 durable paper books), causality/parity audit (bayes_band future-bar
+  leak, xyz duplicate-bar crash), repo-wide sweep (four forward-record fixes), risk committee stress module (first real run
+  reports/stress_committee_20261121T011026Z.md), NautilusTrader/QuantLib trial (stage C off), Rust core (rust_build job), deterministic
+  simulation harness (apex/sim, tests/sim; six findings DST-1..6 open), Control Center 2.0 restyle (bundled fonts, one heat scale,
+  folded toasts, phone polish).
+- Registered: event_blacklist, peak_skip, xyz_mom, holiday_fade (128-131), carry_timing (132). Trials 302. absorb_gate held back by 209.
+- Results: see HL_EDGE tail. cap_study's loss is real (carry traded with the live one-day lag on Mondays had no edge in 2024-25);
+  statarb_band and xyz_mom failed their holdouts; capacity $250k on 16 days of tape.
+- New docs for a new team member: docs/TEAMMATE_HANDOVER.md and docs/FULL_AUDIT_PROMPT.md.
+
+Running at 02:40 UTC: tests_all (started 02:39), research queue (carry_timing holdout, then rust_build). Then git_push.
+
+Open, owner's call: mainnet go-live (blocked on carry evidence), the coin cap, reconcile holds, OMS fixes in docs/pending/oms_fixes.md,
+the risk committee's guardrails, the vol_premium NaN fix, the bayes_band ledger registry line, the Intafaced C1 fix, DNS/Tokyo server,
+the idea model's credit and key rotation. Known test notes: none failing after the two fixes of 2026-11-21.
+
