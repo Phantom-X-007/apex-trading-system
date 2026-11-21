@@ -131,7 +131,8 @@ def test_no_powershell_script_assigns_lastexitcode():
     variable; every later native call's code then reads $null, and keepalive's Running throws and ends the run, switch on or off."""
     for f in sorted(list((REPO / "scripts").glob("*.ps1")) + list((REPO / "deploy").glob("*.ps1"))):
         bad = [ln for ln in f.read_text(encoding="utf-8", errors="replace").splitlines()
-               if re.search(r"(?<![\w:])\$LASTEXITCODE\s*=(?!=)", ln) and not ln.lstrip().startswith("#")]
+               if re.search(r"(?i)(\$(script:|local:|private:)?\{?LASTEXITCODE\}?\s*[-+*/]?=(?!=)|Set-Variable\b.*\bLASTEXITCODE\b)", ln)
+               and not ln.lstrip().startswith("#")]
         assert bad == [], (f.name, bad)
 
 

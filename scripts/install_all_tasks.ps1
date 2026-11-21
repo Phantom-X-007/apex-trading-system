@@ -117,7 +117,7 @@ if (-not $handedOver) {
         -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$root\scripts\keepalive.ps1`""
     $kaSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Install-Task "APEX keepalive" "Every 15 minutes and at startup: restarts any APEX session loop that is down (scripts\keepalive.ps1). Testnet and paper only; never the mainnet loop." `
+    Install-Task "APEX keepalive" "Every 15 minutes and at startup: restarts any APEX session loop that is down (scripts\keepalive.ps1). Testnet and paper only; the mainnet loop only with restart_on_boot on, under HALT." `
         $ka @((Startup 2), (Every 15 $now.AddMinutes(2))) $kaSet
 
     $fund = New-ScheduledTaskAction -Execute $pyw -Argument "`"$root\scripts\fund_tick.py`"" -WorkingDirectory $root
