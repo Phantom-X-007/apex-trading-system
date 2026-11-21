@@ -249,7 +249,9 @@ const PHRASE = {
   "mainnet.arm": (p) => p._phrase,
   "dynamic.mode": (p) => `MODE ${String(p.value).toUpperCase()}`,
   "dynamic.switch": (p) => (p.value === "in" || p.value === "out" ? `SWITCH ${p.target} ${p.value.toUpperCase()}` : null),
-  "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : null),
+  "mainnet.halt": (p) => (p.value === false ? "LIFT HALT MAINNET" : null),
+  "mainnet.flatten": (p) => (p.value ? "FLATTEN MAINNET" : "LIFT FLATTEN MAINNET"),
+  "phone": (p) => (p.value === "rotate_owner" ? "ROTATE OWNER LINK" : null),
   "mainnet.approve": (p) => `APPROVE ${p.target}`,
   "testnet.reset": () => "RESET TESTNET",                 // the server has always asked for it; the page never did, so Reset was refused (2026-11-20)
 };
@@ -327,6 +329,7 @@ function describe(action, p) {
       return p.value === "on" ? { title: "Turn on phone access", level: "caution", effect: "Runs <code>tailscale serve</code> on this PC: the app answers at this PC's Tailscale address, reachable only from devices in your private Tailscale network, never the open internet. Each phone still needs its own APEX link.", ok: "Turn on" }
         : p.value === "off" ? { title: "Turn off phone access", level: "safe", effect: "Phones stop reaching the app at once. Links are kept and work again when you turn it back on.", ok: "Turn off" }
         : p.value === "add" ? { title: `Make a view-only link for ${esc(p.target)}`, level: "caution", effect: "Anyone with this link, on a device inside your Tailscale network, can see every page. It cannot press any control. You can remove it at any time.", ok: "Make link" }
+        : p.value === "rotate_owner" ? { title: "Replace your owner link", level: "danger", effect: "Generates a new 256-bit owner token in <code>state/app/token</code> and revokes every previous owner link and cookie at once. Re-open your new link on each phone and replace the home-screen icon. Team view-only links keep working.", ok: "Replace link" }
         : { title: "Remove this team link", level: "safe", effect: "The link stops working at once. Its phone shows the locked page.", ok: "Remove" };
     case "mainnet.config":
       return { title: "Save the mainnet settings", level: "caution", effect: "Writes <code>state/mainnet/config.json</code>. A new cap disarms the copy; you arm it again at the new figure.", ok: "Save" };
@@ -1428,7 +1431,8 @@ pages.phones = async () => {
   const s2 = P.on
     ? `<p>On. Phones in your Tailscale network reach the app at <span class="mono">https://${esc(P.host || T.dns || "")}/</span>.</p>${P.check ? `<p class="small">${P.check.ok ? '<span class="pill ok">reachable</span> This PC reached the app through that address, the same way a phone will.' : `<span class="pill warn">not reachable yet</span> ${esc(P.check.why)}. A new address can take a minute to get its certificate; reload this page.`}</p>` : ""}${act("phone", { value: "off" }, "Turn off phone access", "ghost")}`
     : `<p>Off. Turning it on serves the app at this PC's private Tailscale address. It stays off the open internet.</p>${P.needs ? `<div class="callout warn" style="margin:8px 0 12px"><b>Tailscale needs your OK once.</b> Open <a href="${esc(P.needs)}" target="_blank" rel="noopener noreferrer">this Tailscale page</a>, sign in if asked and click <b>Enable</b> (it allows Serve and HTTPS certificates for your private network). Then press Turn on phone access again.</div>` : ""}${T.state === "Running" ? act("phone", { value: "on" }, "Turn on phone access") : '<span class="small muted">Finish step 1 first.</span>'}`;
-  const s3 = P.owner ? `<p class="small">Full control, the same as this PC. Keep it on your own phone only.</p>${linkCard("Your phone", P.owner.url, P.owner.qr)}` : '<p class="small muted">Appears when phone access is on.</p>';
+  const rotBtn = !REMOTE ? act("phone", { value: "rotate_owner" }, "Replace my link", "danger small") : "";
+  const s3 = P.owner ? `<p class="small">Full control, the same as this PC. Keep it on your own phone only.</p>${linkCard("Your phone", P.owner.url, P.owner.qr, rotBtn)}` : `<p class="small muted">Appears when phone access is on.</p>${rotBtn ? `<div class="toolbar">${rotBtn}</div>` : ""}`;
   const team = (P.viewers || []).map((v) => linkCard(v.name, v.url, v.qr, act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")) || `<div class="link-card"><div class="link-body"><b>${esc(v.name)}</b><div class="small muted">Link ready; it shows here when phone access is on.</div>${act("phone", { value: "remove", target: v.id }, "Remove", "ghost small")}</div></div>`).join("");
   const s4 = `<p class="small">Each person gets their own link: every page, no controls. Remove one and it stops working at once.</p>
       <div class="actions" style="margin:6px 0 14px"><input id="ph-name" placeholder="Name, e.g. Dan" maxlength="40" autocomplete="off"><button id="ph-add">Make view-only link</button></div>${team || '<p class="small muted">No team links yet.</p>'}`;
@@ -2278,6 +2282,20 @@ $("#strip-state").addEventListener("keydown", (e) => { if (e.key === "Enter" || 
 navSync();
 clock();
 refreshStrip().then(render);
+
+// Audit A18: strip ?t=<token> from the address bar once the HttpOnly cookie is set and the manifest holds the start URL.
+try {
+  if (typeof location !== "undefined" && typeof history !== "undefined" && history.replaceState && /[?&]t=/.test(location.search || "")) {
+    const standalone = (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || (typeof navigator !== "undefined" && navigator.standalone === true);
+    const hasManifest = typeof document !== "undefined" && document.querySelector && !!document.querySelector('link[rel="manifest"]');
+    if (standalone || hasManifest) {
+      const sp = new URLSearchParams(location.search);
+      sp.delete("t");
+      const q = sp.toString();
+      history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + (location.hash || ""));
+    }
+  }
+} catch (_) {}
 
 // app-shell cache: the page opens at once from the copy kept on this device (static/sw.js). Not on the PC itself, which is local.
 // The app shell (sw.js) served this page from the phone's kept copy because the PC was slow, and the PC's page has since arrived and differs:

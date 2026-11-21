@@ -84,8 +84,8 @@ button.danger { border-color: var(--danger); color: var(--down); background: tra
 button.danger.solid { background: var(--danger); color: var(--bg); border-color: var(--danger); }
 button.danger.on { background: var(--bad-bg); }
 button.caution { border-color: var(--amber); color: var(--warn); background: transparent; }
-button.top-halt { border-color: var(--danger); color: var(--down); background: transparent; font-weight: 700; }
-button.top-halt.on { background: var(--bad-bg); }
+button.top-halt, a.top-halt { border-color: var(--danger); color: var(--down); background: transparent; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--danger); text-decoration: none; white-space: nowrap; }
+button.top-halt.on, a.top-halt.on { background: var(--bad-bg); }
 
 .health-line { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--soft); min-height: 20px; flex-wrap: wrap; }
 .health-line button { min-height: 32px; font-size: 12.5px; padding: 0 10px; }
@@ -272,7 +272,7 @@ body.viewer .owner-only { display: none !important; }
   .tabbar a { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 52px; color: var(--muted); font-size: 10.5px; font-weight: 600; min-width: 0; }
   .tabbar a.on { color: var(--acid); }
   .tabbar a .ico { width: 20px; height: 20px; }
-  .events .ev .t { width: 64px; }
+  .events .ev .t { width: auto; min-width: 92px; white-space: nowrap; }
   button.small, .health-line button { min-height: 44px; }
   .health-line a, .tabs a { min-height: 44px; display: inline-flex; align-items: center; }
   .chips button { min-height: 44px; }

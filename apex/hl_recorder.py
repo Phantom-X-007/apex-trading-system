@@ -214,16 +214,20 @@ def builder_coins(n: int = BUILDER_TOP, fetch=None) -> List[str]:
 
 
 def top_coins(n: int = 30, extra: Iterable[str] = ("HYPE", HYPE_SPOT), builders=builder_coins) -> List[str]:
-    """Most traded perps now, plus whatever the book currently holds."""
+    """Most traded perps now, plus whatever the book currently holds and active estate_shadow.LAB_COINS."""
     from .hl_data import post
+    from .fund.estate_shadow import LAB_COINS
     meta, ctx = post({"type": "metaAndAssetCtxs"})
-    vol = sorted(((float(x.get("dayNtlVlm") or 0), u["name"]) for u, x in zip(meta["universe"], ctx) if not u.get("isDelisted")), reverse=True)
+    listed_pairs = [(float(x.get("dayNtlVlm") or 0), u["name"]) for u, x in zip(meta["universe"], ctx) if not u.get("isDelisted")]
+    vol = sorted(listed_pairs, reverse=True)
     coins = [c for _, c in vol[:n]]
+    listed = {name for _, name in listed_pairs}
+    lab = [c for c in LAB_COINS if c in listed]
     held: List[str] = []
     p = Path("state/fund/hl_shadow/hl_core_targets.json")
     if p.exists():
         held = list(json.loads(p.read_text(encoding="utf-8"))["binance_sleeve_perps"])
-    return list(dict.fromkeys(list(extra) + held + coins + builders()))      # what the book holds comes first, so a cap can only ever cut the others
+    return list(dict.fromkeys(list(extra) + held + coins + lab + builders()))      # what the book holds comes first, so a cap can only ever cut the others
 
 
 class CoinWatch:
