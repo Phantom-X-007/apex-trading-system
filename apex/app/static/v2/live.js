@@ -200,19 +200,26 @@
       r.last = mid;
     }
   }
+  // The pill's colour and words for a snapshot. Audit 2026-11-21 (A4): a poller that had never read a price (mids_at null: the exchange
+  // unreachable since the app started) showed a green, pulsing "LIVE · updated 1 s ago", since only an old price turned it amber.
+  function pillState(s, net, gotAt, beatAt, t, mode) {
+    const age = gotAt ? t - gotAt : null, beat = Math.max(gotAt, beatAt);
+    const midsAt = (s.mids_at || {})[net || "mainnet"];
+    const dead = !beat || t - beat > DEAD_MS, none = !isNum(midsAt), old = !none && t - midsAt > STALE_MS * 2;
+    const k = dead ? "bad" : age > STALE_MS || none || old ? "warn" : "ok";
+    let text = `${dead ? "OFFLINE" : none ? "NO PRICES" : mode === "poll" ? "POLLING" : "LIVE"} · updated ${agoS(gotAt)}`;
+    if (old) text += ` · prices ${agoS(midsAt)}`;            // "NO PRICES" says the rest; the pill's source line names what failed
+    return [k, text];
+  }
+  /* end pillState */
   function drawStatus() {
     if (!stateEl) return;
-    const s = L.snap, t = nowMs(), age = L.gotAt ? t - L.gotAt : null, beat = Math.max(L.gotAt, L.beatAt);
-    const net = netOf(money()), midsAt = s && net ? (s.mids_at || {})[net] : s ? (s.mids_at || {}).mainnet : null;
+    const s = L.snap, t = nowMs();
+    const net = netOf(money());
     let k = "ok", text;
     if (L.paused) { k = "pause"; text = "PAUSED · space resumes"; }
     else if (!s) { k = L.mode === "poll" ? "warn" : ""; text = L.mode === "poll" ? "Polling…" : "Connecting…"; }
-    else {
-      const dead = !beat || t - beat > DEAD_MS, stale = age > STALE_MS || (isNum(midsAt) && t - midsAt > STALE_MS * 2);
-      k = dead ? "bad" : stale ? "warn" : "ok";
-      text = `${dead ? "OFFLINE" : L.mode === "poll" ? "POLLING" : "LIVE"} · updated ${agoS(L.gotAt)}`;
-      if (isNum(midsAt) && t - midsAt > STALE_MS * 2) text += ` · prices ${agoS(midsAt)}`;
-    }
+    else [k, text] = pillState(s, net, L.gotAt, L.beatAt, t, L.mode);
     dotEl.className = "lv-dot " + k + (k === "ok" && !REDUCED ? " pulse" : "");
     stateEl.className = "lv-state " + k;
     stateEl.textContent = text;
