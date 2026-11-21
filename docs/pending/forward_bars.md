@@ -39,5 +39,7 @@ tell a Sharpe-2 book from luck; this says so instead of guessing.
   stack holds, a live decision, so it is the owner's to change.
 - whale_exit: 0.07 on two events, 0.01 on 30 (the audit's 0.15 left out that leg a must also be positive). Near the intended rate.
 - `verdict_carry`, macro_shadow (t >= 2 on weekly returns over 52 weeks): not in the audit's table; not measured here.
+- The forward ledger's own verdict (`apex/fund/ledger_verify.py`, shown in the track record) for hl_core and full_stack_b: not gated, so
+  once those books meet their rule the book review can say NOT YET while the track record says CANDIDATE. Gating it is a ledger change.
 - The audit's other proposals (scored rows instead of calendar weeks, 20-event minimum, "P(pass | no edge)" on the dashboard): the PSR is
   computed on the scored rows themselves, which covers the first; the second is not needed by the numbers above.

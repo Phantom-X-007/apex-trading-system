@@ -6,7 +6,8 @@ PASS / FAIL / NOT YET. The bars are not written here. They are read from the con
   xyz_shadow WEEKS, DD_LIMIT, MAX_DD, MIN_SHARPE   the xyz and stack books: a gain, Sharpe above MIN_SHARPE, drawdown under the limit, at WEEKS weeks
   hl_shadow CORE_*, TURBO_*, CASH_HURDLE           the carry books: core, turbo, floor and yield, as verdict_core / verdict_turbo / verdict_floor / verdict_yield
 A book whose name matches none of these is listed as NOT YET with no bar, never judged on an invented one. A book that meets its bar
-also needs the added bar of apex/forward_bars.py (audit S07) for PASS, as its verdict does; until then it is NOT YET.
+also needs the added bar of apex/forward_bars.py (audit S07) for PASS, as the shadow verdicts do (the forward ledger's own
+verdict, ledger_verify, is not gated); until then it is NOT YET.
 
 Like those verdicts, a loss limit (drawdown, worst day) fails a book at any time; the gain and Sharpe tests wait for the registered weeks.
 The registered reviews at 4 and 12 weeks therefore show most books as NOT YET (weeks run against weeks needed) with the limits already live.
