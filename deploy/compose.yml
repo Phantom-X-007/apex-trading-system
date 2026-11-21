@@ -37,7 +37,9 @@ services:
     <<: *apex
     user: root
     restart: "no"
-    command: chown -R 1000:1000 /app/data /app/state /app/logs /app/reports
+    command: >
+      sh -c 'chown -R 1000:1000 /app/state /app/logs /app/reports &&
+      find /app/data -maxdepth 3 \( ! -user 1000 -o ! -group 1000 \) -exec chown 1000:1000 {} +'
 
   recorder:
     <<: *apex

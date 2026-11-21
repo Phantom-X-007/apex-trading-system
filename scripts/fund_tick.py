@@ -150,15 +150,16 @@ def acquire_lock() -> bool:
 
 
 def write_health(ok: bool, info: dict):
-    h = json.loads(HEALTH.read_text(encoding="utf-8")) if HEALTH.exists() else {}
+    from apex.fsutil import read_json_safe, write_durable
+    h = read_json_safe(HEALTH, {}) if HEALTH.exists() else {}
+    if not isinstance(h, dict):
+        h = {}
     h["last_attempt"] = now_iso()
     if ok:
         h.update(last_ok=h["last_attempt"], consecutive_errors=0, **info)
     else:
         h.update(last_error=h["last_attempt"], error=info.get("error"), consecutive_errors=int(h.get("consecutive_errors", 0)) + 1)
-    tmp = HEALTH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(h, indent=2), encoding="utf-8")
-    tmp.replace(HEALTH)
+    write_durable(HEALTH, json.dumps(h, indent=2))
 
 
 def build_fund():
@@ -215,9 +216,8 @@ def note_step(label, error=None):
         if not isinstance(h, dict):
             h = {}
         h["failed_steps"] = failed
-        tmp = HEALTH.with_suffix(".steps.tmp")
-        tmp.write_text(json.dumps(h, indent=2), encoding="utf-8")
-        tmp.replace(HEALTH)
+        from apex.fsutil import write_durable
+        write_durable(HEALTH, json.dumps(h, indent=2))
     except Exception as e:                                             # bookkeeping: it must never stop a step or the tick
         print("step record not written:", type(e).__name__)
 
