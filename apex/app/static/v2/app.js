@@ -581,6 +581,7 @@ function healthLine0() {
 /* ------------------------------------------------------------------------------------------ pages */
 const PAGES = {};
 const accNote = (A) => A.loading ? `<div class="card empty">Reading the ${esc(A.venue || "account")}…</div>`
+  : A.notConnected && A.money === "testnet" ? `<div class="card">${nc(A.venue + " account", "The app finds the testnet account's address in the testnet copy's startup check (state/testnet_check/log.jsonl), and has none: the copy has not started on this PC, or its log is gone. Restart the testnet copy (System) and look again.")}</div>`   // audit A7: this used to send the owner to the mainnet setup
   : A.notConnected ? `<div class="card">${nc(A.venue + " account", "Turns on when the mainnet account address is entered on Treasury › Go live. It is read publicly; no key is needed to watch it.")}<a href="#/treasury/golive">Open Treasury › Go live ›</a></div>`
   : `<div class="card"><div class="err">${esc(A.venue || "The account")} could not be read: ${esc(A.error || "no answer yet")}</div></div>`;
 const moneyWord = () => ({ live: "Real money", testnet: "Testnet (demo money)", paper: "Paper (simulated)" }[UI.money]);

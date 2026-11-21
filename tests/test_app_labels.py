@@ -30,3 +30,11 @@ def test_a_runner_halt_is_not_called_reductions_only():
     assert '"HALT: no orders"' in src and 'h.action === "mainnet.halt" ? "HALT: reductions only"' in src
     guide = (APP / "guide.py").read_text(encoding="utf-8")
     assert "on a testnet or paper runner HALT stops every order" in guide
+
+
+def test_a_missing_testnet_address_is_not_sent_to_the_mainnet_setup():
+    """Audit 2026-11-21, A7: with no testnet address found, Testnet pages said it turns on when the MAINNET address is entered."""
+    src = (APP / "static" / "v2" / "app.js").read_text(encoding="utf-8")
+    i = src.index("const accNote")
+    note = src[i:src.index("\n", src.index("A.notConnected ?", i))]
+    assert 'A.notConnected && A.money === "testnet"' in note and "state/testnet_check/log.jsonl" in note
