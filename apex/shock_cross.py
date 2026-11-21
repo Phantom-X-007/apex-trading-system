@@ -32,8 +32,10 @@ refuses to run unless data/lab's bars are that.
             a coin with no volume record pays the 6 bp. Double cost: twice that.
   funding   charged as paid, per bar held: the coin's Binance settlements from data/funding_raw inside the span that file covers (a long pays
             a positive rate, a short receives it; a settlement at the entry instant is not paid, one at the exit is); outside it, the day's sum
-            in data/universe pro-rated by hours held. A leg with neither is charged nothing and counted; more than 2 % such legs and the run
-            refuses (2026-11-21: data/universe may begin in 2022, and this period starts in 2020).
+            in data/universe pro-rated by hours held. Amendment 2026-11-21 (after the PC count's funding refusal, before any return): bars both
+            leave empty take bayes_v2.funding's settlements (data/funding_early, the archive cluster 231 fetched for 2020-23), whose units are
+            checked against the other two where they overlap; the run refuses if they disagree. A leg with none is charged nothing and
+            counted; more than 2 % such legs and the run refuses.
   event net sum over coins of w x (close exit / close entry - 1), less costs, plus funding.
 Controls: (1) random legs: the same events and leg sizes, coins assigned to the legs at random from the event's universe, weights as the rule;
 (2) no shock: the rule at hours where |BTC's hourly return| < 1 %, one hour per event drawn from the event's calendar month (not within 24 h
@@ -78,6 +80,13 @@ BOOK_MDD = 0.10
 MDD_GATE = PORTFOLIO_GATES["mc_mdd_p95"]     # 0.25
 TARGET_VOL = 0.10
 FUNDING_GAP_MAX = 0.02
+# Amendment 2026-11-21, after the PC count and the funding refusal, before any return was read: bayes_v2.funding (data/funding_early,
+# Binance's archive fetched for cluster 231's 2020-23 replay, and data/funding) fills bars the registered sources leave empty. Its units are
+# checked against data/universe's day sums and data/funding_raw where they overlap, with these limits fixed before the check was run.
+UNITS_TOL = 1e-6                             # a coin-day's sum may differ by at most this (0.0001 % of notional) ...
+UNITS_SHARE = 0.95                           # ... on at least this share of the overlapping coin-days
+UNITS_RATIO = (0.99, 1.01)                   # and the summed rates must agree within 1 % (a percent unit would be 100x, a flipped sign -1)
+UNITS_MIN_DAYS = 60                          # fewer overlapping coin-days than this and the units are not verified: refused
 LABEL_TOL = 1e-9
 LABEL_COVER = 0.9                            # the build check needs 90 % of the month's hours in both files
 DEV_START, DEV_END = "2020-01-01", "2023-12-31"
@@ -159,7 +168,7 @@ class Panel:
     """The arrays one period needs, built once: closes, hourly returns, 30-day volatility, first bars, funding per bar, the slippage tier."""
 
     def __init__(self, lab: Dict[str, pd.DataFrame], V: Optional[pd.DataFrame] = None, F: Optional[pd.DataFrame] = None,
-                 raw: Optional[Callable[[str], Optional[pd.Series]]] = None) -> None:
+                 raw: Optional[Callable[[str], Optional[pd.Series]]] = None, early: Optional[Callable[[str], Optional[pd.Series]]] = None) -> None:
         self.C = close_panel(lab)
         self.idx = self.C.index
         self.coins = list(self.C.columns)
@@ -171,11 +180,17 @@ class Panel:
         self.first = np.array([self.C[c].first_valid_index() for c in self.coins], dtype="datetime64[ns]")
         ucols = list(V.columns) if V is not None else (list(F.columns) if F is not None else [])
         self.sym = [binance_symbol(c, ucols) for c in self.coins]
-        fr = {}
+        fr, fb = {}, {}
         for c, s in zip(self.coins, self.sym):
             daily = F[s] if F is not None and s in F else None
-            fr[c] = hourly_funding(raw(s) if raw is not None else None, daily, self.idx)
-        self.fr = pd.DataFrame(fr, index=self.idx).reindex(columns=self.coins).to_numpy(float) if len(self.idx) else np.zeros((0, len(self.coins)))
+            reg = hourly_funding(raw(s) if raw is not None else None, daily, self.idx)          # the registered sources
+            e = early(c) if early is not None else None
+            back = hourly_funding(e, None, self.idx) if e is not None and len(e) else pd.Series(np.nan, index=self.idx)
+            fr[c] = reg.fillna(back)                                                            # the amendment: only where those are empty
+            fb[c] = reg.isna() & back.notna()
+        n = len(self.coins)
+        self.fr = pd.DataFrame(fr, index=self.idx).reindex(columns=self.coins).to_numpy(float) if len(self.idx) else np.zeros((0, n))
+        self.from_fallback = pd.DataFrame(fb, index=self.idx).reindex(columns=self.coins).to_numpy(bool) if len(self.idx) else np.zeros((0, n), bool)
         if V is not None and len(V):
             large = hl_universe(V)[1]
             self.large = large.reindex(columns=self.sym).fillna(False)
@@ -345,10 +360,12 @@ def count(p: Panel, rb: pd.Series, a: str, b: str) -> dict:
         by_year[str(e["h"].year)] = by_year.get(str(e["h"].year), 0) + 1
     sizes = [len(e["cols"]) for e in evs]
     legs_n = sum(sizes)
-    gaps = sum(int((~np.isfinite(p.fr[e["i"] + ENTRY_AFTER + 1:e["i"] + ENTRY_AFTER + HOLD_H + 1][:, e["cols"]])).any(axis=0).sum()) for e in evs)
+    held = lambda e, x: x[e["i"] + ENTRY_AFTER + 1:e["i"] + ENTRY_AFTER + HOLD_H + 1][:, e["cols"]]
+    gaps = sum(int((~np.isfinite(held(e, p.fr))).any(axis=0).sum()) for e in evs)
+    back = sum(int(held(e, p.from_fallback).any(axis=0).sum()) for e in evs)
     return {"period": [a, b], "events": len(evs), "skipped_too_few_coins": skipped, "by_year": by_year,
             "median_universe": float(np.median(sizes)) if sizes else None, "legs": legs_n, "legs_without_funding": gaps,
-            "funding_gap_share": round(gaps / legs_n, 4) if legs_n else 0.0}
+            "funding_gap_share": round(gaps / legs_n, 4) if legs_n else 0.0, "legs_using_bayes_v2_funding": back}
 
 
 def write_count(reports: Path, counts: Dict[str, dict], now: pd.Timestamp) -> Path:
@@ -357,10 +374,67 @@ def write_count(reports: Path, counts: Dict[str, dict], now: pd.Timestamp) -> Pa
     lines = [f"{NAME} count {now.isoformat(timespec='seconds')} (BTC bars and coin presence only; no return read)"]
     for k, c in counts.items():
         lines.append(f"{k} {c['period'][0]}..{c['period'][1]}: {c['events']} events, {c['skipped_too_few_coins']} shocks skipped for fewer than "
-                     f"{MIN_COINS} coins, median universe {c['median_universe']}, legs without funding {c['legs_without_funding']} of {c['legs']}")
+                     f"{MIN_COINS} coins, median universe {c['median_universe']}, legs without funding {c['legs_without_funding']} of {c['legs']}, "
+                     f"legs using the bayes_v2.funding fallback {c['legs_using_bayes_v2_funding']}")
         lines.append("  by year: " + json.dumps(c["by_year"]))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+# ------------------------------------------------------------------------------------------------ the fallback's units (no return is read)
+def day_sums(s: Optional[pd.Series]) -> pd.Series:
+    """Settlements summed by UTC day, the 00:00 settlement in the day it opens (data/universe's rule, GROUND_TRUTH s2)."""
+    if s is None or not len(s):
+        return pd.Series(dtype=float)
+    t = pd.DatetimeIndex(s.index).floor("min")
+    return pd.Series(np.asarray(s, float), index=t).groupby(t.floor("D")).sum()
+
+
+def units_check(pairs: Sequence[Tuple[str, Optional[pd.Series], Optional[pd.Series], Optional[pd.Series]]]) -> dict:
+    """bayes_v2.funding against each registered source, coin-day by coin-day where both have the day. pairs: (coin, fallback settlements,
+    funding_raw settlements, data/universe day sums). Passes when, against every source that overlaps, at least UNITS_SHARE of the
+    coin-days agree within UNITS_TOL and the summed rates agree within UNITS_RATIO, over at least UNITS_MIN_DAYS coin-days in all."""
+    out: dict = {"against": {}, "tolerance": {"per_day": UNITS_TOL, "share": UNITS_SHARE, "ratio": list(UNITS_RATIO), "min_days": UNITS_MIN_DAYS}}
+    for name, k in (("funding_raw", 2), ("universe", 3)):
+        e_all, o_all = [], []
+        for row in pairs:
+            e = day_sums(row[1])
+            if not len(e) or row[k] is None or not len(row[k]):
+                continue
+            if k == 2:
+                o = day_sums(row[2])
+                o = o[(o.index > o.index.min()) & (o.index < o.index.max())]               # whole days inside the record only
+            else:
+                o = pd.Series(np.asarray(row[3], float), index=pd.DatetimeIndex(row[3].index).normalize())
+            e = e[(e.index > e.index.min()) & (e.index < e.index.max())]
+            both = e.index.intersection(o.index[np.isfinite(o.to_numpy())])
+            e_all.append(e[both].to_numpy())
+            o_all.append(o[both].to_numpy())
+        ev = np.concatenate(e_all) if e_all else np.zeros(0)
+        ov = np.concatenate(o_all) if o_all else np.zeros(0)
+        res = {"coin_days": int(len(ev))}
+        if len(ev):
+            res["share_within_tol"] = round(float((np.abs(ev - ov) <= UNITS_TOL).mean()), 4)
+            res["ratio_of_sums"] = round(float(ev.sum() / ov.sum()), 4) if abs(ov.sum()) > 1e-9 else None
+            res["ok"] = bool(res["share_within_tol"] >= UNITS_SHARE and (res["ratio_of_sums"] is None or UNITS_RATIO[0] <= res["ratio_of_sums"] <= UNITS_RATIO[1]))
+        out["against"][name] = res
+    seen = [r for r in out["against"].values() if r["coin_days"]]
+    out["coin_days"] = int(sum(r["coin_days"] for r in seen))
+    out["ok"] = bool(out["coin_days"] >= UNITS_MIN_DAYS and all(r.get("ok") for r in seen))
+    return out
+
+
+def units_check_of(data: dict) -> dict:
+    """The check over every lab coin of the period (BTC included, as the fallback's own file is checked, not the panel)."""
+    early, raw, F = data.get("early"), data.get("raw"), data.get("F")
+    if early is None:
+        return {"ok": True, "coin_days": 0, "against": {}, "note": "no fallback source given"}
+    cols = list(F.columns) if F is not None else []
+    pairs = []
+    for c in sorted(data["lab"]):
+        sym = binance_symbol(c, cols)
+        pairs.append((c, early(c), raw(sym) if raw is not None else None, F[sym] if F is not None and sym in F else None))
+    return units_check(pairs)
 
 
 # ------------------------------------------------------------------------------------------------ measuring
@@ -519,8 +593,19 @@ def load_period(which: str, get: Optional[Callable] = None) -> dict:
     lab = {c: d[~d.index.duplicated(keep="last")].sort_index() for c, d in lab.items()}
     btc = pd.read_parquet(BTC_HOURS)["close"]
     _, Q, F = load_universe(start="2019-09-01")
-    return {"lab": lab, "lab_by_root": by_root, "btc": btc, "V": Q, "F": F, "raw": _raw_reader(),
+    return {"lab": lab, "lab_by_root": by_root, "btc": btc, "V": Q, "F": F, "raw": _raw_reader(), "early": _early_reader(),
             "archive": lambda s, m: archive_month(s, m, get)}
+
+
+def _early_reader() -> Callable[[str], Optional[pd.Series]]:
+    """bayes_v2.funding by lab coin name (data/funding_early/<COIN>.parquet, data/funding/binance_<COIN>USDT*.parquet): per settlement, a
+    long pays a positive rate, as data/funding_raw."""
+    from .bayes_v2 import funding
+
+    def read(coin: str) -> Optional[pd.Series]:
+        s = funding(coin)
+        return s if len(s) else None
+    return read
 
 
 def cut(data: dict, end: pd.Timestamp) -> dict:
@@ -531,8 +616,9 @@ def cut(data: dict, end: pd.Timestamp) -> dict:
     day = end.floor("D") - pd.Timedelta(days=1)
     d["V"] = data["V"][data["V"].index <= day] if data.get("V") is not None else None
     d["F"] = data["F"][data["F"].index <= day] if data.get("F") is not None else None
-    raw = data.get("raw")
-    d["raw"] = (lambda s: (lambda x: None if x is None else x[x.index <= end])(raw(s))) if raw is not None else None
+    for k in ("raw", "early"):
+        f = data.get(k)
+        d[k] = (lambda f: lambda s: (lambda x: None if x is None else x[x.index <= end])(f(s)))(f) if f is not None else None
     return d
 
 
@@ -542,7 +628,7 @@ def period_end(data: dict) -> pd.Timestamp:
 
 
 def panel_of(data: dict) -> Tuple[Panel, pd.Series]:
-    return Panel(data["lab"], data.get("V"), data.get("F"), data.get("raw")), btc_returns(data["btc"])
+    return Panel(data["lab"], data.get("V"), data.get("F"), data.get("raw"), data.get("early")), btc_returns(data["btc"])
 
 
 # ------------------------------------------------------------------------------------------------ the run
@@ -594,11 +680,21 @@ def run(open_holdout: bool = False, load: Callable[[str], dict] = load_period, r
         print(f"{NAME}: {res['status']} {json.dumps(chk, default=str)}", flush=True)
         _write(res, reports)
         return res
+    uc = units_check_of(data)
+    res["funding_units_check"] = {"development": uc}
+    print(f"{NAME} funding units check (bayes_v2.funding against funding_raw and data/universe): {json.dumps(uc['against'])} -> "
+          f"{'OK' if uc['ok'] else 'FAILS'}", flush=True)
     p, rb = panel_of(data)
     cnt = count(p, rb, DEV_START, DEV_END)
     res["count"] = {"development": cnt}
     write_count(reports, {"development": cnt}, now)
     print(f"{NAME} count, development: {cnt['events']} events, median universe {cnt['median_universe']}", flush=True)
+    if cnt["legs_using_bayes_v2_funding"] and not uc["ok"]:
+        res["status"] = (f"refused: {cnt['legs_using_bayes_v2_funding']} development legs would use bayes_v2.funding, whose units do not "
+                         "match data/funding_raw and data/universe where they overlap (or the overlap is too short to say); no return was read")
+        print(f"{NAME}: {res['status']}", flush=True)
+        _write(res, reports)
+        return res
     if cnt["events"] < MIN_EVENTS:
         res["status"] = f"too few: {cnt['events']} development events, under {MIN_EVENTS}; no trial result"
         print(f"{NAME}: {res['status']}", flush=True)
@@ -631,12 +727,17 @@ def run(open_holdout: bool = False, load: Callable[[str], dict] = load_period, r
             if hdata is not None:
                 hchk = build_check(hdata)
                 res["build_check"]["holdout"] = hchk
+                huc = units_check_of(hdata)
+                res["funding_units_check"]["holdout"] = huc
+                hp, hrb = panel_of(hdata)
+                hback = count(hp, hrb, HOLD_START, str(period_end(hdata).date()))["legs_using_bayes_v2_funding"]
                 if not hchk["ok"]:
                     res["holdout_status"] = "refused: the holdout folders fail the label check; not recorded as opened"
+                elif hback and not huc["ok"]:
+                    res["holdout_status"] = "refused: holdout legs would use bayes_v2.funding and its units check fails; not recorded as opened"
                 else:
                     _note_opened(opened, now)
                     end = period_end(hdata)
-                    hp, hrb = panel_of(hdata)
                     hold = measure(hp, hrb, HOLD_START, str(end.date()), scale=dev["scale_to_10pct_vol"], draws=draws)
                     hv = passes(hold, development=False)
                     res["holdout"], res["holdout_bar"], res["holdout_status"] = hold, hv, "opened"
@@ -652,7 +753,10 @@ def run_count(load: Callable[[str], dict] = load_period, reports: Path = REPORTS
     """Both periods' counts from BTC's bars and the coins' presence; no return. The holdout's folders are read for presence only."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     out = {}
-    p, rb = panel_of(cut(load("development"), dev_cut_hour()))
+    dev = cut(load("development"), dev_cut_hour())
+    uc = units_check_of(dev)
+    print(f"{NAME} funding units check: {json.dumps(uc['against'])} -> {'OK' if uc['ok'] else 'FAILS'}", flush=True)
+    p, rb = panel_of(dev)
     out["development"] = count(p, rb, DEV_START, DEV_END)
     try:
         h = load("holdout")

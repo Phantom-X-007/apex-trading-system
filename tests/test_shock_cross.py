@@ -256,3 +256,76 @@ def test_the_cli_takes_the_queues_reading_name(monkeypatch):
     monkeypatch.setattr(sc, "run", lambda open_holdout=False: seen.setdefault("open", open_holdout))
     sc.main(["run", "--open-holdout", "shock_cross"])
     assert seen["open"] is True
+
+
+# ------------------------------------------------------------------------------------------------ amendment 2026-11-21: the bayes_v2.funding fallback
+def settlements(start="2019-11-20", end="2020-08-31 16:00", rate=1e-4):
+    t = pd.date_range(start, end, freq="8h") + pd.Timedelta(milliseconds=4)          # stamped a few ms late, as the archive does
+    return pd.Series(rate, index=t)
+
+
+def with_fallback(rate=1e-4, keep=3):
+    data, shocks = synthetic()
+    data["F"] = data["F"].iloc[:, :keep] * (3e-4 / 2.4e-4)                           # the registered day sums cover three coins only, at the
+                                                                                     # fallback's own 3 x 1e-4 a day where they overlap
+    data["early"] = lambda coin: settlements(rate=rate) if coin != "BTC" else None
+    return data, shocks
+
+
+def test_the_fallback_fills_only_bars_the_registered_sources_leave_empty():
+    data, shocks = with_fallback()
+    data["F"] = data["F"] * 2.0                                                      # 6e-4 a day where registered, so the sources differ
+    p, _ = sc.panel_of(data)
+    j = p.coins.index("C00")
+    k = p.coins.index("C05")
+    i = p.row(pd.Timestamp("2020-02-01 07:00"))
+    assert p.fr[i, j] == pytest.approx(6e-4 / 24) and not p.from_fallback[i, j]      # registered: the day's sum / 24, unchanged
+    assert p.fr[i, k] == pytest.approx(1e-4) and p.from_fallback[i, k]              # the 08:00 settlement ends the 07:00 bar
+    assert p.fr[i + 1, k] == 0.0 and p.from_fallback[i + 1, k]                      # inside its record, a bar without a settlement pays nothing
+
+
+def test_the_fallback_has_the_registered_units_and_sign():
+    data, shocks = with_fallback()
+    p, _ = sc.panel_of(data)
+    ev = sc.event_book(p, shocks[3])
+    a = sc.event_result(p, ev)
+    same = dict(data, early=None, raw=lambda s: settlements() if s not in data["F"].columns else None)   # the same, as data/funding_raw
+    q, _ = sc.panel_of(same)
+    b = sc.event_result(q, sc.event_book(q, shocks[3]))
+    assert a["funding"] == pytest.approx(b["funding"]) and a["net"] == pytest.approx(b["net"])
+    # a long pays a positive rate: a book of only longs at +1e-4 per settlement loses it
+    held = p.fr[ev["i"] + 2:ev["i"] + 14][:, ev["cols"]]
+    assert a["funding"] == pytest.approx(-(held * ev["w"]).sum())
+
+
+def test_the_units_check_passes_matching_units_and_fails_percent_units_a_flipped_sign_or_too_little_overlap():
+    days = pd.date_range("2022-01-01", "2022-06-30", freq="D")
+    daily = pd.Series(3e-4, index=days)
+    early = settlements("2021-12-01", "2022-07-31")
+    ok = sc.units_check([("A", early, None, daily)])
+    assert ok["ok"] and ok["against"]["universe"]["share_within_tol"] == 1.0 and ok["against"]["universe"]["ratio_of_sums"] == 1.0
+    assert not sc.units_check([("A", early * 100, None, daily)])["ok"]
+    assert not sc.units_check([("A", -early, None, daily)])["ok"]
+    assert not sc.units_check([("A", early, None, daily.iloc[:20])])["ok"]           # 20 coin-days: under UNITS_MIN_DAYS
+    raw = settlements("2022-03-01", "2022-06-30")
+    both = sc.units_check([("A", early, raw, daily)])
+    assert both["ok"] and both["against"]["funding_raw"]["coin_days"] > 100
+    assert not sc.units_check([("A", early, raw * 1.5, daily)])["ok"]                 # one source disagreeing is enough to fail
+
+
+def test_the_run_uses_the_fallback_when_its_units_check_and_refuses_when_they_do_not(tmp_path):
+    data, _ = with_fallback()
+    r = sc.run(load=lambda which: data, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert r["funding_units_check"]["development"]["ok"] and r["count"]["development"]["legs_using_bayes_v2_funding"] > 0
+    assert r["count"]["development"]["legs_without_funding"] == 0 and "development" in r
+    assert "bayes_v2.funding fallback" in (tmp_path / "shock_cross_count.txt").read_text()
+    bad, _ = with_fallback(rate=1e-2)                                                # percent-like units: 100 times the day sums
+    r = sc.run(load=lambda which: bad, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert r["status"].startswith("refused") and "units" in r["status"] and "development" not in r
+
+
+def test_the_development_cut_bounds_the_fallback_too():
+    data, _ = with_fallback()
+    data["early"] = lambda coin: settlements("2019-11-20", "2024-06-30")
+    end = sc.dev_cut_hour()
+    assert sc.cut(data, end)["early"]("C05").index.max() <= end

@@ -34,7 +34,8 @@ cached, so a stopped fetch resumes).
    `futures_delist_count` (read `reports/futures_delist_count.txt`: the parsed sample, the left-out titles and the premise checks), then
    `futures_delist`.
 2. `shock_cross`: needs `data/lab/test`, `data/lab/build`, `data/lab/y2026`, `data/hourly/hours/BTCUSDT.parquet`, `data/universe`,
-   `data/funding_raw`. Its first run downloads one archive month per lab folder for the label check (network, cached in
+   `data/funding_raw`, and for 2020-23 funding `data/funding_early` / `data/funding` (what `bayes_v2.funding` reads; on the PC since
+   cluster 231). Its first run downloads one archive month per lab folder for the label check (network, cached in
    `data/shock_cross/archive`). Queue `shock_cross_count`, then `shock_cross`.
 
 ## What each run can refuse with, before any return is read
@@ -42,9 +43,9 @@ cached, so a stopped fetch resumes).
 - `futures_delist`: catalog 161 holds no registered title; registered titles found only in catalog 49; more than half the notices
   without a parsable delisting time; more than half the eligible events without archive bars; notice bodies not on disk; more than 2 %
   of legs without any funding record; fewer than 20 development events ("too few", no trial result).
-- `shock_cross`: data/lab's bars do not match the archive's open-labelled klines (or the archive could not be read); more than 2 % of
-  legs without any funding record (likely if data/universe starts in 2022, since development starts 2020-01); fewer than 30 development
-  events ("too few").
+- `shock_cross`: data/lab's bars do not match the archive's open-labelled klines (or the archive could not be read); legs that need the
+  `bayes_v2.funding` fallback (amendment 2026-11-21, `data/funding_early` and `data/funding`) while its units check against
+  data/funding_raw and data/universe fails; more than 2 % of legs without any funding record; fewer than 30 development events ("too few").
 
 A refusal writes `reports/<name>.json` with the reason in `status`; the holdout is never recorded as opened by a refusal.
 

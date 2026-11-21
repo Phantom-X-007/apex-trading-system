@@ -141,3 +141,32 @@ Commands: `python -m apex.shock_cross count`, then `python -m apex.shock_cross r
   development only, before any return.
 - **Beta (clarification).** Reported as the slope of the events' gross return on BTC's log return over the same hold.
 - **Trial count.** `REGISTRY_TRIALS` is 308 at the build; the run reads it when it runs.
+
+## Amendment 2026-11-21: a funding fallback for 2020-23 (made after the count and the refusal, before any return was read)
+
+**What happened.** On the PC, `python -m apex.shock_cross count` gave development 142 events (2020: 36, 2021: 51, 2022: 40, 2023: 15),
+median universe 13, and holdout 29 events, median universe 30, with 0 of 800 holdout legs lacking funding. `python -m apex.shock_cross run`
+then refused, as the build notes foresaw: 1,095 of 1,806 development legs had no funding record in data/funding_raw (from 2023-01) or
+data/universe (from 2022-01 on the PC). No return was read. This amendment was written after that count and that refusal and before any
+return after a shock hour was computed.
+
+**The amendment.** The registered sources stay first and unchanged: data/funding_raw inside the span it covers, else data/universe's day
+sum / 24. Only an hour bar that both leave empty takes `bayes_v2.funding(coin)`'s settlements, in (entry, exit] as the registered record is
+charged. That is the source the repo already uses for 2020-23 hourly work on these same 14 `data/lab/test` coins: `data/funding_early/<COIN>.parquet`
+(Binance's public fundingRate archive, fetched for cluster 231's 2020-23 bayes_band replay, ESTATE_LEDGER cluster 231; also read by
+clusters 241, 244 and the rebalance_clock and vol_band_matched registrations) and `data/funding/binance_<COIN>USDT*.parquet`. Its
+convention is the registered one: a rate per settlement as published, a long pays rate x notional when positive (bayes_v2.funding's
+docstring; data/funding.py). The count now reports how many legs use the fallback (`legs_using_bayes_v2_funding`). A leg with no source
+at all is still charged nothing and counted, and more than 2 % such legs still refuses.
+
+**The units check, fixed before it was run.** Where the fallback and a registered source both have a whole UTC day for a coin, the
+fallback's settlements summed by day (the 00:00 settlement in the day it opens) are compared with data/universe's day sum, and separately
+with data/funding_raw's settlements summed the same way, over every lab coin of the period. Pass, against each source that overlaps: at
+least 95 % of the coin-days agree within 1e-6 (0.0001 % of notional a day), the summed rates agree within 1 % (ratio 0.99 to 1.01), and
+there are at least 60 overlapping coin-days in all. A percent-scaled source (ratio 100), a flipped sign (ratio -1) or too short an overlap
+fails. The run prints the check before the count. If any leg of the period would use the fallback and the check fails, the run refuses
+before any return is read. On the holdout it refuses before the opening is recorded. The two sources overlap over 2022-23 for these coins
+on the PC (data/universe from 2022-01, data/funding_raw from 2023-01).
+
+**Unchanged.** The rule, the dates, the controls, the bar and the holdout. The holdout's funding is unaffected: none of its legs lacked a
+registered record.
