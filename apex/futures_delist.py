@@ -24,6 +24,11 @@ The rule (every number a constant below).
             A title naming no ticker is left out and counted. The delisting time is read from the article body (data.notices.cached_detail):
             the time in a sentence about the settlement or closing all positions, else one about the delisting; per ticker the sentence
             naming it, else the article's single such time. None, or more than one, and the ticker is left out and counted.
+            Amendment 2026-11-21 (after the PC count's refusal, before any return): both parsers fitted to the real catalog. Titles: the
+            older "AKRO and DODO USDT-Margined Contracts" and "RAYUSDT ... Perpetual Futures Contracts" forms, "Will Delist and Update the
+            Leverage & Margin Tiers of ...", bare names beside a ticker, and "Multiple" notices, whose tickers are read from the body's
+            settlement list. Bodies: text joined within each paragraph (the JSON splits one into several nodes), AM/PM times, the list
+            form, and a sentence giving two groups two times.
   eligible  hl_notice.floor_mask on the release day (60 daily bars and a 30-day median of $2M a day, both to the day before). One event per
             coin, its first eligible notice. A spot delisting or monitoring tag on the coin in the 14 days before is flagged, not excluded.
   trade     short the coin's perp at the open of the first full hour after the release (floor to the hour, plus one); out at the open of the
@@ -104,11 +109,18 @@ H = pd.Timedelta(hours=1)
 
 
 # ------------------------------------------------------------------------------------------------ the title parser
-_FUT_DELIST = re.compile(r"^\s*Binance Futures Will Delist\b", re.I)
+# Fitted 2026-11-21 to the 447 catalog-161 titles the PC fetched (docs/pending/triage_futures_delist_unwind.md, amendment of that date),
+# before any return was read. The first parser wanted "USDⓈ-M ... Perpetual" and missed the older and the batch forms.
+_FUT_DELIST = re.compile(r"^\s*Binance Futures Will Delist\b(?:\s+and Update the Leverage\s*&\s*Margin Tiers of\b)?", re.I)
 _USDSM = re.compile(r"USD(?:Ⓢ|S|T)\s*-?\s*M(?:argined)?\b", re.I)
 _COINM = re.compile(r"\bCOIN\s*-?\s*M(?:argined)?\b", re.I)
+_MULTIPLE = re.compile(r"\bMultiple\b", re.I)
+_TAIL = re.compile(r"\s*\((?:\d{4}-\d{2}-\d{2}(?:\s*&\s*\d{4}-\d{2}-\d{2})*)\)\s*$")
+_CONTRACTS = re.compile(r"\b(?:Perpetual\s+)?(?:Futures\s+)?Contracts?\b", re.I)
+_SEP = re.compile(r"\s*,\s*(?:and\s+)?|\s*&\s*|\s+and\s+", re.I)
+_TOKEN = re.compile(r"^[A-Z0-9]{2,20}$")
 _OTHER_QUOTE = re.compile(r"(?:USDC|BUSD|USD)$")
-_LOOKS_LIKE = re.compile(r"futures.*delist|delist.*(?:futures|perpetual)", re.I)
+_LOOKS_LIKE = re.compile(r"futures.*delist|delist.*(?:futures|perpetual|margined)", re.I)
 
 
 def _strip_prefix(base: str) -> str:
@@ -119,26 +131,50 @@ def _strip_prefix(base: str) -> str:
 
 
 def parse_title(title: str) -> Tuple[str, List[str]]:
-    """(status, tickers as written, e.g. "1000XECUSDT"). status: event, no_ticker, excluded (COIN-M, USDC-only, delivery, pre-market,
-    TradFi, not a perpetual), or other (not this title form; `looks_like` says whether a human should look at it)."""
-    if not _FUT_DELIST.search(title):
+    """(status, USDT tickers as written, e.g. "1000XECUSDT"). status:
+      event      a "Binance Futures Will Delist [and Update the Leverage & Margin Tiers of] ..." title naming USDⓈ-M contracts: tickers
+                 written XYZUSDT, or bare names beside a USDⓈ-M / USDT-Margined marker ("AKRO and DODO USDT-Margined Contracts"); a
+                 USDC, BUSD or COIN-M (XYZUSD) contract named beside them is dropped
+      multiple   "... Multiple [USDⓈ-M] Perpetual Contracts": the tickers are read from the body's settlement list
+      excluded   COIN-M only, BUSD or USDC only, delivery, quarterly, pre-market, TradFi or stock contracts
+      other      any other title (`looks_like` says whether a human should look at it)"""
+    m = _FUT_DELIST.search(title)
+    if not m:
         return "other", []
-    if _COINM.search(title) and not _USDSM.search(title):
+    if dn._NOT_CRYPTO.search(title):
         return "excluded", []
-    if not _USDSM.search(title) or dn._NOT_CRYPTO.search(title) or not re.search(r"perpetual", title, re.I):
-        return "excluded", []
-    tickers = [b + "USDT" for b in dn._USDT.findall(title)]
-    if not tickers:                                    # the older bare form: "USDⓈ-M AMB, LEVER and TLM Perpetual Contracts"
-        seg = dn._PERP_SEG.search(title)
-        names = dn._coins(seg.group(1)) if seg else []
-        tickers = [n + "USDT" for n in names if not _OTHER_QUOTE.search(n) and n.upper() != "MULTIPLE"]
+    if _MULTIPLE.search(title):
+        if _COINM.search(title) and not _USDSM.search(title) and not re.search(r"Multiple Perpetual", title, re.I):
+            return "excluded", []
+        return "multiple", []
+    rest = _TAIL.sub("", title[m.end():])
+    rest = _CONTRACTS.sub(" ", rest)
     out: List[str] = []
-    for t in tickers:
-        if t not in out:
-            out.append(t)
-    if not out:
-        return ("excluded" if re.search(r"USDC", title) else "no_ticker"), []
-    return "event", out
+    coin_m = False
+    for part in _SEP.split(rest):
+        words = part.split()
+        if any(_COINM.fullmatch(w) for w in words):
+            coin_m = True                                  # "COIN-M CHZUSD": this and the names after it are coin-margined
+        if coin_m and not any(_USDSM.fullmatch(w) for w in words):
+            continue
+        if any(_USDSM.fullmatch(w) for w in words):
+            coin_m = False
+        for w in words:
+            if _USDSM.fullmatch(w) or _COINM.fullmatch(w) or not _TOKEN.match(w):
+                continue
+            if w.endswith("USDT"):
+                t = w
+            elif _OTHER_QUOTE.search(w):
+                continue
+            else:
+                t = w + "USDT"
+            if t not in out:
+                out.append(t)
+    bare_ok = bool(_USDSM.search(title))                   # a bare name counts only beside a USDⓈ-M / USDT-Margined marker
+    out = [t for t in out if bare_ok or t in title]
+    if out:
+        return "event", out
+    return ("excluded" if (_COINM.search(title) or re.search(r"BUSD|USDC", title)) else "other"), []
 
 
 def looks_like(title: str) -> bool:
@@ -146,47 +182,130 @@ def looks_like(title: str) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------ the delisting time from the body
-_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:\s*\(?\s*at\s*|\s+|T)(\d{1,2}:\d{2})(?::\d{2})?\s*\(?\s*UTC\s*\)?", re.I)
-_SETTLE = re.compile(r"settle|close all (?:open )?positions|automatic settlement", re.I)
+_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:\s*\(?\s*at\s*|\s+|T)(\d{1,2}:\d{2})(?::\d{2})?\s*(AM|PM)?\s*\(?\s*UTC\s*\)?", re.I)
+_LEAD_TIME = re.compile(r"^\s*" + _TIME.pattern + r"\s*:", re.I)
+_SETTLE = re.compile(r"settle|close all (?:open )?positions", re.I)
+_BELOW = re.compile(r"as below|the following|as follows", re.I)
+_NOT_THE_CONTRACT = re.compile(r"\bbot\b|arbitrage|copy trading|grid|margin tier|leverage", re.I)
 _DELIST_WORD = re.compile(r"delist", re.I)
 _SENT = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
+_BLOCK_TAGS = {"p", "li", "h1", "h2", "h3", "h4", "h5", "td", "th", "div", "tr"}
+
+
+def _stamp(d: str, t: str, ampm: str) -> Optional[pd.Timestamp]:
+    try:
+        ts = pd.Timestamp(f"{d} {t}")
+    except ValueError:
+        return None
+    if ampm:
+        ts = ts.replace(hour=ts.hour % 12 + (12 if ampm.upper() == "PM" else 0))
+    return ts
+
+
+def times_in(text: str) -> List[pd.Timestamp]:
+    return [t for t in (_stamp(*g) for g in _TIME.findall(text)) if t is not None]
+
+
+def body_blocks(body: str) -> List[str]:
+    """The article's paragraphs and list items, each one string. The JSON tree splits a paragraph into several text nodes (2026-11-21:
+    "... delist this contract at " and "2022-05-13 04:00 AM (UTC)" were separate nodes, so the first parser never saw a time beside its
+    sentence); text is joined within the innermost block element. An older HTML body is split at its block tags."""
+    if not body:
+        return []
+    try:
+        tree = json.loads(body)
+    except (ValueError, TypeError):
+        parts = re.split(r"(?i)</?(?:p|li|h\d|div|td|th|tr|br)\b[^>]*>", body)
+        return [t for t in (re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", x))).strip() for x in parts) if t]
+
+    def text(n) -> str:
+        if isinstance(n, dict):
+            if n.get("node") == "text":
+                return str(n.get("text", ""))
+            return "".join(text(c) for c in n.get("child", []) or [])
+        if isinstance(n, list):
+            return "".join(text(c) for c in n)
+        return ""
+
+    def has_block(n) -> bool:
+        return isinstance(n, dict) and any(isinstance(c, dict) and (c.get("tag") in _BLOCK_TAGS or has_block(c)) for c in n.get("child", []) or [])
+
+    out: List[str] = []
+
+    def walk(n) -> None:
+        if isinstance(n, list):
+            for c in n:
+                walk(c)
+        elif isinstance(n, dict):
+            if (n.get("tag") in _BLOCK_TAGS and not has_block(n)) or n.get("node") == "text":   # a stray text node is its own block
+                t = re.sub(r"\s+", " ", html.unescape(text(n)).replace("\xa0", " ")).strip()
+                if t:
+                    out.append(t)
+            else:
+                walk(n.get("child", []) or [])
+
+    walk(tree)
+    return out
 
 
 def body_sentences(body: str) -> List[str]:
-    """The article's text as sentences. Bodies are a JSON tree (data.notices.body_cells); an older HTML body is stripped of tags."""
-    try:
-        cells = dn.body_cells(body)
-    except (ValueError, TypeError):
-        cells = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(body or "")))]
-    out: List[str] = []
-    for c in cells:
-        out += [s.strip() for s in _SENT.split(c) if s.strip()]
-    return out
+    """Back-compatible name: the blocks, split into sentences."""
+    return [x.strip() for b in body_blocks(body) for x in _SENT.split(b) if x.strip()]
 
 
-def times_in(sentence: str) -> List[pd.Timestamp]:
-    out = []
-    for d, t in _TIME.findall(sentence):
-        try:
-            out.append(pd.Timestamp(f"{d} {t}"))
-        except ValueError:
+def settlement_items(blocks: Sequence[str]) -> List[Tuple[str, pd.Timestamp]]:
+    """(the text naming the contracts, their settlement time). Two forms in the real articles:
+      prose  "... close all positions and conduct an automatic settlement on the USDⓈ-M A, B and C USDⓈ-M perpetual contracts at T1, and
+             D and E ... at T2": each time goes with the text between it and the time before it;
+      list   "... conduct an automatic settlement on the following perpetual contract(s) as below:" then lines "T: USDⓈ-M A and B
+             Perpetual Contracts", until a line that does not start with a time.
+    Sentences about trading bots, leverage and margin tiers, or new positions are not the contract's settlement."""
+    out: List[Tuple[str, pd.Timestamp]] = []
+    listing = False
+    for b in blocks:
+        lead = _LEAD_TIME.match(b)
+        if listing and lead:
+            t = _stamp(*lead.groups()[:3])
+            if t is not None:
+                out.append((b[lead.end():], t))
             continue
+        listing = False
+        for snt in _SENT.split(b):
+            if not _SETTLE.search(snt) or _NOT_THE_CONTRACT.search(snt):
+                continue
+            ms = list(_TIME.finditer(snt))
+            if not ms:
+                listing = listing or bool(_BELOW.search(snt))
+                continue
+            prev = 0
+            for m in ms:
+                t = _stamp(*m.groups()[:3])
+                if t is not None:
+                    out.append((snt[prev:m.start()], t))
+                prev = m.end()
     return out
 
 
-def delist_times(sentences: Sequence[str], tickers: Sequence[str]) -> Dict[str, Optional[pd.Timestamp]]:
-    """Each ticker's stated delisting time, or None. Settlement sentences first, then delisting sentences. Within a kind: the times in
-    sentences naming the ticker if they agree on one; else, if the article's sentences of that kind give a single time, that one."""
+def _names(tk: str) -> List[re.Pattern]:
+    base = tk[:-4]
+    return [re.compile(rf"\b{re.escape(x)}\b") for x in {tk, base, _strip_prefix(base)}]
+
+
+def delist_times(blocks: Sequence[str], tickers: Sequence[str]) -> Dict[str, Optional[pd.Timestamp]]:
+    """Each ticker's settlement time, or None. The settlement items naming the ticker (as XYZUSDT or its bare name) if they agree on one
+    time; else, if the article's settlement items give a single time, that one; failing both, the same two steps on sentences about the
+    delisting. More than one time, or none: None."""
     res: Dict[str, Optional[pd.Timestamp]] = {t: None for t in tickers}
-    for pattern in (_SETTLE, _DELIST_WORD):
-        cand = [(s, times_in(s)) for s in sentences if pattern.search(s)]
-        cand = [(s, ts) for s, ts in cand if ts]
-        every = {t for _, ts in cand for t in ts}
+    sentences = [x for b in blocks for x in _SENT.split(b)]
+    tiers = [settlement_items(blocks),
+             [(s, t) for s in sentences if _DELIST_WORD.search(s) and not _NOT_THE_CONTRACT.search(s) for t in times_in(s)]]
+    for items in tiers:
+        every = {t for _, t in items}
         for tk in tickers:
             if res[tk] is not None:
                 continue
-            names = {tk, _strip_prefix(tk[:-4]) + "USDT"}
-            mine = {t for s, ts in cand if any(n in s for n in names) for t in ts}
+            pats = _names(tk)
+            mine = {t for seg, t in items if any(p.search(seg) for p in pats)}
             if len(mine) == 1:
                 res[tk] = next(iter(mine))
             elif not mine and len(every) == 1:
@@ -194,6 +313,16 @@ def delist_times(sentences: Sequence[str], tickers: Sequence[str]) -> Dict[str, 
         if all(v is not None for v in res.values()):
             break
     return res
+
+
+def body_tickers(blocks: Sequence[str]) -> List[str]:
+    """A "Multiple" notice's USDT tickers: those its settlement items name (XYZUSDT; COIN-M XYZUSD and USDC contracts are not matched)."""
+    out: List[str] = []
+    for seg, _ in settlement_items(blocks):
+        for b in dn._USDT.findall(seg):
+            if b + "USDT" not in out:
+                out.append(b + "USDT")
+    return out
 
 
 def notice_events(rows: Iterable[dict], body: Callable[[str], Optional[str]], columns: Sequence[str]) -> Tuple[pd.DataFrame, dict]:
@@ -210,19 +339,26 @@ def notice_events(rows: Iterable[dict], body: Callable[[str], Optional[str]], co
             continue
         tally["articles"] += 1
         status, tickers = parse_title(r["title"])
-        if status != "event":
-            if status in ("no_ticker", "excluded"):
+        if status not in ("event", "multiple"):
+            if status == "excluded":
                 tally[status] += 1
                 review[status].append(r["title"])
             elif looks_like(r["title"]):
                 review["other_futures_delist_like"].append(r["title"])
             continue
-        tally["event_articles"] += 1
         text = body(r.get("code", ""))
         if text is None:                                   # not on disk: `fetch` has not read it, which is not the parser's failure
             tally["bodies_missing"] += 1
             text = ""
-        t = delist_times(body_sentences(text), tickers)
+        blocks = body_blocks(text)
+        if status == "multiple":
+            tickers = body_tickers(blocks)
+            if not tickers:
+                tally["no_ticker"] += 1
+                review["no_ticker"].append(r["title"])
+                continue
+        tally["event_articles"] += 1
+        t = delist_times(blocks, tickers)
         bad = [k for k, v in t.items() if v is None or v <= released]
         tally["tickers"] += len(tickers)
         tally["tickers_no_time"] += len(bad)
@@ -232,7 +368,8 @@ def notice_events(rows: Iterable[dict], body: Callable[[str], Optional[str]], co
         for tk in tickers:
             at = t[tk] if tk not in bad else pd.NaT
             out.append({"code": r.get("code", ""), "title": r["title"], "released": released, "ticker": tk,
-                        "coin": _strip_prefix(tk[:-4]), "sym": dn.to_perp(_strip_prefix(tk[:-4]), cols), "delist_at": at})
+                        "coin": _strip_prefix(tk[:-4]), "delist_at": at,
+                        "sym": tk if tk in cols else dn.to_perp(_strip_prefix(tk[:-4]), cols)})   # 1000XUSDT is not XUSDT
     frame = pd.DataFrame(out, columns=["code", "title", "released", "ticker", "coin", "sym", "delist_at"])
     return frame.sort_values(["released", "ticker"]).reset_index(drop=True), {"tally": tally, "review": review}
 
@@ -540,7 +677,7 @@ def prepare(data: dict) -> dict:
         refuse.append(f"catalog {CATALOG} holds no title of the form 'Binance Futures Will Delist USDⓈ-M ... Perpetual' since {FIRST.date()}: "
                       "the registered source is wrong or empty (was `fetch` run?)")
     main_keys = {(r["title"], r["release_ms"]) for r in main}
-    elsewhere = [r["title"] for r in other if parse_title(r["title"])[0] == "event" and (r["title"], r["release_ms"]) not in main_keys]
+    elsewhere = [r["title"] for r in other if parse_title(r["title"])[0] in ("event", "multiple") and (r["title"], r["release_ms"]) not in main_keys]
     premise["futures_delist_titles_only_in_catalog_49"] = len(elsewhere)
     if elsewhere:
         refuse.append(f"{len(elsewhere)} futures delisting notices are in catalog {NEWS} and not in {CATALOG} (first: {elsewhere[0]!r}): the "
@@ -663,7 +800,7 @@ def fetch(get_page: Callable[[int, int], dict] = dn._page, detail: Callable[[str
     ROWS.parent.mkdir(parents=True, exist_ok=True)
     ROWS.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
     for r in rows:
-        if r["catalog"] == CATALOG and parse_title(r["title"])[0] == "event" and pd.Timestamp(r["release_ms"], unit="ms") >= FIRST:
+        if r["catalog"] == CATALOG and parse_title(r["title"])[0] in ("event", "multiple") and pd.Timestamp(r["release_ms"], unit="ms") >= FIRST:
             detail(r["code"])
     data = load_data()
     prep = prepare({**data, "opens": lambda s: pd.Series(dtype=float)})

@@ -4,6 +4,7 @@ day moving it, C204's control and the same-coin control drawn from (seed, draw, 
 count's stop, and the holdout opened once, only after development passed, recorded first."""
 import json
 import zlib
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -27,15 +28,38 @@ MS = lambda t: int(pd.Timestamp(t).value // 1_000_000)
     ("Binance Futures Will Delist COIN-Margined XYZUSD Perpetual Contract", "excluded", []),
     ("Binance Futures Will Delist USDⓈ-M BTCUSDT Quarterly 0329 Delivery Contract", "excluded", []),
     ("Binance Futures Will Delist USDⓈ-M TSLAUSDT TradFi Perpetual Contract", "excluded", []),
-    ("Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts", "no_ticker", []),
+    ("Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts", "multiple", []),
     ("Binance Will Delist XYZ on 2024-01-15", "other", []),
+    # amendment 2026-11-21: the forms in the 447 real catalog-161 titles the PC fetched
+    ("Binance Futures Will Delist 1000BTTC and YFII USDT-Margined Contracts", "event", ["1000BTTCUSDT", "YFIIUSDT"]),
+    ("Binance Futures Will Delist LUNA USDT-Margined Contract", "event", ["LUNAUSDT"]),
+    ("Binance Futures Will Delist USDT-Margined ANC Perpetual Contract", "event", ["ANCUSDT"]),
+    ("Binance Futures Will Delist RAYUSDT and SRMUSDT Perpetual Futures Contracts", "event", ["RAYUSDT", "SRMUSDT"]),
+    ("Binance Futures Will Delist and Update the Leverage & Margin Tiers of CVCUSDT Perpetual Futures Contract", "event", ["CVCUSDT"]),
+    ("Binance Futures Will Delist and Update the Leverage & Margin Tiers of USDⓈ-M STPTUSDT, SNTUSDT, MBLUSDT, RADUSDT and CVXUSDT "
+     "Perpetual Contracts", "event", ["STPTUSDT", "SNTUSDT", "MBLUSDT", "RADUSDT", "CVXUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M XEMUSDT, ORBSUSDT and LOOMUSDT Perpetual Contracts (2024-12-09)", "event", ["XEMUSDT", "ORBSUSDT", "LOOMUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M DEFIUSDT and MEMEFI Perpetual Contracts (2025-08-11)", "event", ["DEFIUSDT", "MEMEFIUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-M SLERFUSDT and COIN-M CHZUSD Perpetual Contracts (2025-10-20 & 2025-10-21)", "event", ["SLERFUSDT"]),
+    ("Binance Futures Will Delist AIAUSDT USDⓈ-M Perpetual Contract (2025-12-11)", "event", ["AIAUSDT"]),
+    ("Binance Futures Will Delist USDⓈ-Margined IPUSDT and IPUSDC Perpetual Contracts (2026-06-28)", "event", ["IPUSDT"]),
+    ("Binance Futures Will Delist Multiple USDⓈ-M and COIN-M Perpetual Contracts (2026-03-17 & 2026-03-18)", "multiple", []),
+    ("Binance Futures Will Delist USDⓈ-M Multiple Perpetual Contracts (2026-04-28)", "multiple", []),
+    ("Binance Futures Will Delist Multiple Perpetual Contracts", "multiple", []),
+    ("Binance Futures Will Delist and Update the Leverage & Margin Tiers of USDⓈ-M CVXBUSD, GALBUSD and WAVESBUSD Perpetual Contracts",
+     "excluded", []),
+    ("Binance Futures Will Delist FTTBUSD USDT-Margined Contract", "excluded", []),
+    ("Binance Futures Will Delist CRV Coin-Margined Perpetual Contract", "excluded", []),
+    ("Binance Futures Will Delist COIN-M GALAUSD, ZILUSD and VETUSD Perpetual Contracts", "excluded", []),
+    ("Delisting of USDⓈ-M OMGUSDT Perpetual Contract Postponed", "other", []),
+    ("Binance Futures to Suspend Trading on USDT-Margined MINA Perpetual Contract", "other", []),
 ])
 def test_the_parser_takes_the_registered_title_form_only(title, status, tickers):
     assert fd.parse_title(title) == (status, tickers)
 
 
 def body_json(*sentences: str) -> str:
-    return json.dumps({"node": "root", "child": [{"node": "element", "child": [{"node": "text", "text": s}]} for s in sentences]})
+    return json.dumps({"node": "root", "child": [{"node": "element", "tag": "p", "child": [{"node": "text", "text": s}]} for s in sentences]})
 
 
 def test_the_delisting_time_is_the_settlement_sentences_and_ambiguity_is_no_time():
@@ -300,3 +324,50 @@ def test_the_cli_takes_the_queues_reading_name(monkeypatch):
     monkeypatch.setattr(fd, "run", lambda open_holdout=False: seen.setdefault("open", open_holdout))
     fd.main(["run", "--open-holdout", "futures_delist"])
     assert seen["open"] is True
+
+
+# ------------------------------------------------------------------------------------------------ amendment 2026-11-21: real article bodies
+FIXTURES = Path(__file__).parent / "fixtures" / "futures_delist"
+
+
+def fixture(name):
+    d = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+    return d["row"], d["body"]
+
+
+@pytest.mark.parametrize("name,want", [
+    ("anc_2022_am_split_nodes", {"ANCUSDT": "2022-05-13 04:00"}),                  # the time is its own text node, in AM form
+    ("stpt_2024_two_times_one_sentence", {"STPTUSDT": "2024-05-13 09:00", "SNTUSDT": "2024-05-13 09:00", "MBLUSDT": "2024-05-13 09:00",
+                                          "RADUSDT": "2024-05-14 09:00", "CVXUSDT": "2024-05-14 09:00"}),   # not the tier update, not 08:30
+    ("slerf_2025_list_with_coin_m", {"SLERFUSDT": "2025-10-20 09:00"}),             # the settlement list, not the COIN-M line or tier times
+    ("aergo_2026_list_and_order_stop_list", {"AERGOUSDT": "2026-07-24 06:30"}),     # not the 06:00 order-stop list below it
+])
+def test_real_bodies_give_their_settlement_times(name, want):
+    row, body = fixture(name)
+    status, tickers = fd.parse_title(row["title"])
+    assert status == "event" and tickers == list(want)
+    assert fd.delist_times(fd.body_blocks(body), tickers) == {k: pd.Timestamp(v) for k, v in want.items()}
+
+
+def test_a_paragraph_split_across_text_nodes_is_one_block_and_pm_is_afternoon():
+    row, body = fixture("anc_2022_am_split_nodes")
+    assert any("delist this contract at 2022-05-13 04:00 AM (UTC)" in b for b in fd.body_blocks(body))
+    assert fd.times_in("at 2023-01-05 04:30 PM (UTC)") == [pd.Timestamp("2023-01-05 16:30")]
+    assert fd.times_in("at 2023-01-05 12:00 AM (UTC)") == [pd.Timestamp("2023-01-05 00:00")]
+
+
+def test_a_multiple_notice_takes_its_usdt_tickers_from_the_settlement_list():
+    body = body_json("Binance Futures will close all positions and conduct an automatic settlement on the following perpetual contract(s) as below:",
+                     "2025-11-21 09:00 (UTC): USDⓈ-M C01USDT, 1000C02USDT and C03USDT Perpetual Contracts",
+                     "2025-11-21 10:00 (UTC): COIN-M C04USD Perpetual Contract",
+                     "The contract(s) will be delisted after the settlement is complete.",
+                     "Users are not allowed to open new positions for the aforementioned contract(s) as below:",
+                     "2025-11-21 08:30 (UTC): USDⓈ-M C01USDT, 1000C02USDT and C03USDT Perpetual Contracts")
+    blocks = fd.body_blocks(body)
+    assert fd.body_tickers(blocks) == ["C01USDT", "1000C02USDT", "C03USDT"]
+    rows = [{"title": "Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts (2025-11-21)", "release_ms": MS("2025-11-18 04:00"),
+             "code": "m", "catalog": 161}]
+    ev, info = fd.notice_events(rows, lambda c: body, ["C01USDT", "C02USDT", "1000C02USDT", "C03USDT"])
+    assert list(ev["sym"]) == ["1000C02USDT", "C01USDT", "C03USDT"] and (ev["delist_at"] == pd.Timestamp("2025-11-21 09:00")).all()
+    ev, info = fd.notice_events(rows, lambda c: body_json("Nothing here."), ["C01USDT"])
+    assert ev.empty and info["tally"]["no_ticker"] == 1

@@ -166,3 +166,61 @@ both controls need, into `listing_long`'s cache `data/listing_long/h1/perp`), th
   that day + 1 day + 74 h (December's exits and late exits), notice dates to 15 days after (control 1's exclusion). The holdout the same
   from its own end. Its premises and funding are checked before the opening is recorded.
 - **Trial count.** `REGISTRY_TRIALS` is 308 at the build; the run reads it when it runs.
+
+## Amendment 2026-11-21: the parsers fitted to the real catalog (made after the count's refusal, before any return was read)
+
+**What happened.** On the PC, `fetch` read 3,247 titles (447 in catalog 161, 2,800 in 49). `count` found 438 catalog-161 articles since
+2022-01-01, of which only 25 matched the first title parser. 24 of those 25 gave no parsable time (42 of 43 tickers), so development had
+1 eligible event and the run refused: "96 % of notices give no parsable delisting time". The premise check did its job. No price or
+return was read. The bodies and titles the PC fetched (218 bodies, the rows file) were then read as text to fit the parsers. This
+amendment was written after that count and that refusal and before any return around a delisting was computed. The rule, the dates, the
+controls and the bar are unchanged.
+
+**Why the body parser failed.** The article JSON splits one paragraph into several text nodes. "Binance Futures will conduct an automatic
+settlement on the USDT-Margined ANC Perpetual Contract and delist this contract at " and "2022-05-13 04:00 AM (UTC)" are separate nodes,
+so no sentence ever held its time. The newer articles also give times in a list under "... conduct an automatic settlement on the
+following perpetual contract(s) as below:" ("2026-07-24 06:30 (UTC): USDⓈ-M AERGOUSDT Perpetual Contract"), followed by a second list of
+order-stop times that is not the settlement. Some sentences give two groups two times ("STPTUSDT, SNTUSDT and MBLUSDT ... at 2024-05-13
+09:00 (UTC), and RADUSDT and CVXUSDT ... at 2024-05-14 09:00 (UTC)").
+
+**The body parser now (clarification).** Text is joined within each paragraph or list item. Times may carry AM/PM. Only settlement text
+counts: a sentence about closing all positions or the automatic settlement, where each time goes with the contracts named between it and
+the time before; or the lines of a list introduced by such a sentence ("as below", "the following"). Sentences about bots, leverage and
+margin tiers, and the order-stop lists are not the settlement. Per ticker (as XYZUSDT or its bare name), the time of the settlement text
+naming it; else the article's single settlement time; else, as before, the same two steps on delisting sentences; else no time. On the
+26 real bodies of registered-form notices on file (46 tickers), every ticker gets a time (0 failures). Each time was checked by hand against the
+article, including the four saved as test fixtures (`tests/fixtures/futures_delist/`, pruned to the relevant paragraphs).
+
+**The title parser now (clarification of "titles of the form ...", fitted to all 447 real titles).**
+- Taken: "Binance Futures Will Delist [and Update the Leverage & Margin Tiers of] ..." naming USDT contracts. That includes the 2022
+  forms "1000BTTC and YFII USDT-Margined Contracts", "USDT-Margined ANC Perpetual Contract" and "RAYUSDT and SRMUSDT Perpetual Futures
+  Contracts", and bare names beside a ticker ("DEFIUSDT and MEMEFI"). A USDC, BUSD or COIN-M contract named beside them is dropped.
+- "Multiple" titles: the tickers are the XYZUSDT contracts in the body's settlement text (C246's precedent for multi-contract notices).
+  `fetch` now reads those bodies too.
+- Still out:
+  - the 27 BUSD-only, COIN-M-only and USDC-only titles (the 2023 BUSD wind-down closed BUSD-margined contracts while each coin's USDT
+    perp kept trading, so no position in the coin's main perp was forced closed);
+  - notices of postponement;
+  - "Binance Futures to Suspend Trading on ...";
+  - "Binance Futures to Delist Coin-Margined LUNA ...";
+  - one notice of another form, "Binance Will Delist FTT Margin Pairs, USDⓈ-M Futures Contracts and Binance Flexible Products"
+    (2022-11-13). It is left out because it is not the registered title form. It is listed in the count file for the main agent; adding
+    it would be an amendment, not a clarification.
+- Catalog 49 holds no notice of these forms, so the catalog-161 premise stands.
+
+**A mapping fix (clarification).** A ticker written with its prefix maps to itself when that column exists (1000XUSDT is not XUSDT);
+`notices.to_perp` alone tried the bare name first.
+
+**Expected events, from titles and bodies only.** Every named ticker is taken as listed; the $2M floor, the 60-day age, the archive bars
+and the first-notice-per-coin rule against earlier notices are not applied, since they need the PC's data/universe and klines.
+- Development (released 2022-03-01 to 2024-12-31): 24 events with a parsed time, on 9 release days, every one held the full 72 hours.
+  Another 10 tickers (1000BTTC, YFII, LUNA, AKRO, DODO, ICP, TLM, RAY, SRM, CVC, on 7 days in 2022) have no body on file yet; the next
+  `fetch` reads them. So at most 34 events, on at most 16 release days. ANC (2022-05-13) is out: settlement 93 minutes after release.
+- Holdout (released 2025-01-01 to 2026-09-30): 17 events with a parsed time, on 13 release days. To those add the USDT tickers of 11
+  "Multiple" notices (2025-11-03 to 2026-04-24) whose bodies are not yet on file. PORT3 and AIA are out: settlement 32 and 31 minutes
+  after release.
+
+**Can development reach its registered minimum of 20?** Only if at least 20 of these at most 34 pass the $2M median-volume floor and the
+60-day age. These are contracts Binance chose to close, many of them thin, so that is not assured. The PC's `count` decides it. Below 20,
+the run records "too few" and gives no trial result, as registered. Even at 20 or more, the statistics pool same-day releases, so the
+t-statistic rests on at most 16 release days.

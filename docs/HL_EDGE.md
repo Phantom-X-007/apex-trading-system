@@ -5806,3 +5806,18 @@ Commands: `python -m apex.shock_cross count`, then `python -m apex.shock_cross r
 - **Trial count.** `REGISTRY_TRIALS` is 308 at the build; the run reads it when it runs.
 
 Trial count goes to 310.
+
+### Results, 2026-11-21 06:21 UTC: `shock_cross` (141) and `futures_delist` (140)
+
+- `shock_cross` amendment (before any return was read, after the count refused for missing 2020-21 funding): legs missing in
+  funding_raw/universe take `bayes_v2.funding`; the units check passed (5,093 coin-days against funding_raw and 10,197 against
+  universe, all within tolerance, ratio of sums 1.00).
+- `shock_cross` (141): **FAILS development** (2020-01..2023-12, 142 events): mean net -0.47 % an event, t -5.51; a day late -0.51 %,
+  double cost -0.67 %; random-legs control -0.20 %, no-shock control -0.18 %. The held-up-vs-broke spread ran the other way: after a
+  BTC shock, the coins that broke outperformed the ones that held over the next 12 hours. The registration said "the opposite (buy the
+  breakers) is not tried", so it is not run. The holdout (2024-01..2026-10, 29 events) stays unopened. Reopening the opposite is the
+  owner's call, as a new registration that says why this line no longer applies.
+- `futures_delist` (140): refused before any return was read: the notice-body parser could not read a delisting time in 96 % of the
+  notices (25 event articles, 43 tickers; development 1 eligible event). The parser is being fitted to the real articles; the study counts
+  as no result until it runs.
+
