@@ -91,19 +91,38 @@ function slim(k, body) {                                  // what the pages read
     curves: {}, full: body.full ? { ok: body.full.ok, error: body.full.error, attribution: body.full.attribution } : body.full,
     benchmark: body.benchmark ? { since: body.benchmark.since, btc: body.benchmark.btc, btc_return: body.benchmark.btc_return } : body.benchmark };
 }
+// Audit 2026-11-21 (A1): the copy used to be one shelf for every link opened in this browser, so a view-only link opened on a phone the
+// owner had used loaded the owner's answers (the Phones page with the owner link, the control log on Home, unmasked accounts), and the
+// owner link itself sat in localStorage. Now: only the owner's link keeps a copy, on its own shelf; answers that carry links, tokens,
+// raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
+// (401: a link that was replaced or removed) clears the copy too.
+const CACHE_NS = "apex2.c.owner:";
+const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency)(\?|$)/;
 function saveCache(k, body) {
-  if (VIEWER && /^\/api\/(audit|log)\b/.test(k)) return;
+  if (VIEWER || NEVER_KEPT.test(k)) return;
   try {
     const s = JSON.stringify({ at: Date.now(), body: slim(k, body) });
-    if (s.length <= CACHE_MAX) localStorage.setItem("apex2.c:" + k, s);
+    if (s.length <= CACHE_MAX) localStorage.setItem(CACHE_NS + k, s);
+  } catch (e) { }
+}
+function purgeCache(keep) {                               // every kept answer (old shelf "apex2.c:" included) but the shelf named
+  try {
+    const drop = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const name = localStorage.key(i);
+      if (name && name.startsWith("apex2.c") && !(keep && name.startsWith(keep) && !NEVER_KEPT.test(name.slice(keep.length)))) drop.push(name);
+    }
+    for (const name of drop) localStorage.removeItem(name);
   } catch (e) { }
 }
 function loadCache() {
+  purgeCache(VIEWER ? null : CACHE_NS);
+  if (VIEWER) return;
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const name = localStorage.key(i);
-      if (!name || !name.startsWith("apex2.c:")) continue;
-      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(8)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
+      if (!name || !name.startsWith(CACHE_NS) || NEVER_KEPT.test(name.slice(CACHE_NS.length))) continue;
+      try { const v = JSON.parse(localStorage.getItem(name)); DATA[name.slice(CACHE_NS.length)] = { body: v.body, at: v.at, cached: true }; } catch (e) { }
     }
   } catch (e) { }
 }
@@ -115,6 +134,7 @@ async function api(path, params) {
   const q = params ? "?" + new URLSearchParams(params).toString() : "";
   const r = await fetch(path + q, { headers: { "X-APEX-Token": TOKEN }, cache: "no-store" });
   const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+  if (r.status === 401) purgeCache(null);                 // this page's link no longer opens the app: nothing it kept may be shown again
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
   return body;
 }
@@ -660,7 +680,7 @@ function eventsHtml() {
   const rd = rn ? D("/api/runner", { name: rn }) : null;
   for (const c of ((rd && rd.cycles) || []).slice(0, 8)) ev.push({ t: tms(c.ran), x: `${runnerLabel(rn)}: ${c.status || "pass"}${c.orders ? `, ${c.orders} orders` : ""}${c.failed ? `, ${c.failed} failed` : ""}${c.reason ? ` (${c.reason})` : ""}`, warn: !!c.failed });
   if (UI.money === "live") for (const j of (((D("/api/mainnet") || {}).book || {}).journal || [])) ev.push({ t: tms(j.ran), x: `Mainnet pass: ${j.status || "?"}`, warn: /error|refused/.test(j.status || "") });
-  for (const a of ((D("/api/audit", { n: 40 }) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
+  for (const a of (((!VIEWER && D("/api/audit", { n: 40 })) || {}).audit || []).filter((x) => !String(x.action).startsWith("app.")).slice(0, 8)) ev.push({ t: tms(a.t), x: `Control: ${a.action}${a.params && a.params.target ? " " + a.params.target : ""} ${a.ok ? "done" : "not done"}`, warn: !a.ok });
   ev.sort((a, b) => (b.t || 0) - (a.t || 0));
   if (!ev.length) return `<div class="muted small">No passes or controls on record yet for this money.</div>`;
   return `<div class="events">${ev.slice(0, 8).map((e) => `<div class="ev"><span class="t ${e.warn ? "warn-t" : ""}">${isNum(e.t) ? new Date(e.t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–"}</span><span class="x">${esc(e.x)}</span></div>`).join("")}</div>
