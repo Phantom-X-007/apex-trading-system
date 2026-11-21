@@ -51,6 +51,10 @@ RESEARCH = {
     "hour_season_autopsy": (["-m", "apex.hour_season", "--dev-only"], None),     # cluster 241 after the 4h/1h funding fix (autopsy 2026-11-20): development only
     "factor_loop": (["-m", "apex.factor_loop"], ["--open-holdout"]),                 # HL_EDGE 120: a model writes factor formulas, cluster 266's harness scores them
     "data_contracts": (["-m", "apex.data_contracts"], None),                         # every recorder's holes, clock domain and duplicates; writes reports/data_contracts_<date>.md
+    "event_blacklist": (["-m", "apex.event_blacklist", "run"], ["--open-holdout"]),   # HL_EDGE <n>: carry_cap's longs suspended 14 days after tag/delist, leverage-cut or Upbit-listing events
+    "peak_skip": (["-m", "apex.peak_skip", "run"], ["--open-holdout"]),               # HL_EDGE <n>: exit_peak's model as an entry filter on broad's three sleeves
+    "xyz_mom": (["-m", "apex.xyz_mom", "run"], ["--open-holdout"]),                   # HL_EDGE <n>: 111 reversed; "run" is a build check only, the holdout is the test
+    "holiday_fade": (["-m", "apex.holiday_fade", "run"], ["--open-holdout"]),         # HL_EDGE <n>: forward only; the verdict refuses until 15 closures (about Q4 2028)
     "rebalance_clock": (["-m", "apex.rebalance_clock", "run"], ["--open-holdout"]),      # autopsy_new idea 6: cluster 241's hours as an order timer; holdout 2026
     "statarb_band": (["-m", "apex.statarb_band", "run"], ["--open-holdout"]),            # idea 7: cluster 87's glide with cluster 190's band; holdout 2025-01 to 2026-09
     "lockup_short": (["-m", "apex.lockup_short", "run"], ["--open-holdout"]),            # idea 8: xyz IPO lockup expiries; forward reading at 10 closed events

@@ -219,11 +219,15 @@ def seasoned(sig: pd.DataFrame, P: pd.DataFrame, days: int = SEASON_DAYS) -> pd.
     return sig.where(P.notna().cumsum() >= days)
 
 
-def capped_book(w: pd.DataFrame, D: Dict[str, pd.DataFrame], cost_mult: float = 1.0) -> Tuple[pd.Series, int]:
-    """Sized by the book's own trailing volatility, then no coin past the cap, as in cluster 141."""
+def capped_book(w: pd.DataFrame, D: Dict[str, pd.DataFrame], cost_mult: float = 1.0, keep: Optional[pd.DataFrame] = None) -> Tuple[pd.Series, int]:
+    """Sized by the book's own trailing volatility, then no coin past the cap, as in cluster 141. keep (True where a position stays)
+    zeroes positions after the scale and the cap, so what it removes is not given to other coins (cluster `event_blacklist`, 2026-11-20)."""
     from .hl_hold import vol_scale
     raw = hl_net(w, D)[0]
-    return hl_net(capped(w, vol_scale(raw)), D, cost_mult)
+    pos = capped(w, vol_scale(raw))
+    if keep is not None:
+        pos = pos.where(keep.reindex(index=pos.index, columns=pos.columns).fillna(True).astype(bool), 0.0)
+    return hl_net(pos, D, cost_mult)
 
 
 def run_more(open_holdout: Optional[str] = None) -> None:

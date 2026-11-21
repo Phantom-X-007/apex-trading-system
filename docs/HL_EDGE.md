@@ -4293,3 +4293,299 @@ FAILS. 76 interval cuts in development (65 from 8 h to 4 h, 9 from 4 h to 1 h, 2
 mean +3.1 %, t 1.13 against the bar of 2; the control +0.26 %. The 4 h to 1 h cuts (9 events) averaged +10 % but are too few to stand alone,
 and splitting them out after the fact would be a new trial. Holdout not opened. No paper book.
 
+## 128. `event_blacklist`, failed event shorts as a risk filter on `carry_cap` (cluster 299, registered 2026-11-20 before any run)
+
+Written 2026-11-20, before any run of this rule. Drafted as idea 1 of docs/pending/autopsy_new.md; the owner said build it. Code: `apex/event_blacklist.py`,
+tests `tests/test_event_blacklist.py` (synthetic data only). Nothing here has been run on real data.
+
+## What it tests
+
+Whether the days that three failed event shorts picked out are days on which a **long** in that coin loses, so that taking those longs out of the working carry
+book improves it. `warned_short` (204) and `leverage_cut` (207) failed only because a hedged short on any thin coin also earned on those days (controls 0.51 and
+0.63), and `upbit_listing` (197) survived on Binance's list (the median coin lagged BTC by 6 to 11 % over 14 days) but had too few events on this venue. None of
+them asked the narrower question. This trades no event: it removes positions.
+
+Not ruled out by earlier registrations: 204 and 207 ruled out "the opposite" (a long on the event) and 207 "raises as a long"; this is neither. It is not another
+floor, hold or cut size of the shorts either, as no short is taken.
+
+## The rule
+
+- **The book:** `carry_cap` exactly, as `apex.hl_plus.capped_book(hl_weights(sig, D, top=100), D)` builds it (cluster 141, and the base of 142 to 144): seven
+  weekdays, this venue's 100 largest, `-binance_funding` summed over 7 days, inverse volatility, sized by the book's own trailing volatility (`hl_hold.vol_scale`),
+  then no coin past 5 % of capital, this venue's taker, slippage and funding (`hl_angles.hl_net`). Panel: `hl_search3.extended_panel(HL_HOLD[1])`.
+- **The events**, each dated by the UTC day it became public and so known at that day's close, read onto this venue's names by `hl_flow.to_venue`
+  (Binance's 1000PEPE is kPEPE here):
+  1. a Binance monitoring tag or spot delisting notice on the coin (`hl_notice.notice_sides`, 204's titles, `data/notices/notices.parquet`);
+  2. a Binance notice lowering the perp's maximum leverage (`hl_notice.cut_sides`, 207's, `data/notices/leverage.parquet`); a raise is no event;
+  3. the coin's first day on Upbit's won market (`hl_wide.listing_sides`, 197's; a market there when Upbit's record starts is no event).
+  No liquidity floor and no minimum age are applied to the events (`age=0`, every coin eligible): those were the shorts' trading rules, and the carry book's own
+  list decides what is held.
+- **The filter:** after an event on day d, the coin's position at the closes d to d+13 (14 days, the shorts' hold) is set to zero **if it is long**. Shorts are
+  untouched. The zeroing is applied after the vol scale and the 5 % cap (`capped_book`'s `keep` mask, added 2026-11-20 with no change to its default), so the weight
+  removed is given to no other coin, and the vol scale is carry_cap's own.
+- **A day late:** signal and events both read one day later (`hl_weights(..., delay=1)`, suspension shifted a day). **Double cost:** `hl_net`'s costs times 2.
+
+## The control
+
+For each suspension that bites (a run of suspended days on one coin is one leg, however many events made it, so two notices a day apart count once; it bites if the
+coin is long at some close inside it), a coin drawn at random among the book's longs at that leg's first long close, not itself suspended by an event and not already
+drawn there, has its long legs set to zero from that close to the real leg's end. Same number of legs, same days, same book, same scale. **30 draws**, seed 20261120.
+
+## The bar, on development (`HL_DEV`, 2023-06-13 to 2025-06-30)
+
+All of:
+- Sharpe above carry_cap's, both as recorded (1.52) and as computed on the same panel in the same run, whichever is higher;
+- annual return (compounded) not lower than carry_cap's on the same dates;
+- Sharpe a day late above zero, and at double cost above zero;
+- Sharpe above the control's mean plus 2 sd;
+- at least 20 suspended long legs on development (tightened from the draft, as 204 and 207 each needed 20 events). Fewer and it fails as under-powered.
+
+## The holdout
+
+`HL_HOLD`, 2025-07-01 to 2026-09-30, opened **once** by `python -m apex.event_blacklist run --open-holdout`, which refuses unless development passed and records the
+opening in `reports/event_blacklist_holdout_opened.txt` before reading it. It survives on the same checks as development, with carry_cap's recorded holdout Sharpe
+1.96 (or the computed one, if higher), at least 20 legs, and the control on the holdout dates. **carry_cap has been seen on these dates** (and the volume seam fix of
+2026-11-20 can move carry_cap's own holdout figure a little), so a pass is weak: it earns a forward paper run beside carry_cap from the day it passes, and changes no
+running book.
+
+## Weak points known now
+
+- Monitoring tags begin in October 2023 and leverage cuts rose sharply in 2025, so development holds fewer events than the holdout.
+- The events are Binance's and Upbit's, read onto this venue by name: a coin listed here but never on Binance has no event, and a same-ticker different token would be
+  mis-mapped.
+- A filter that removes longs makes the book net short on those days; the control removes the same number of longs, so a pass must beat that, not just the drift.
+
+## One cluster
+
+One cluster, one trial. Trial count 292 at this writing; it goes to 293 (or the next free number) when merged.
+
+## Data on the PC
+
+`data/hl/d1/*.parquet`, `data/hl/funding_recent/*.parquet` and `data/hl/stats/{daily_usd_volume_by_coin,funding_rate,hlp_positions}.parquet` (what `extended_panel` reads),
+`data/universe/*.parquet` (Binance funding by `binance_funding`, and `load_universe` for Upbit's listing ages), `data/notices/notices.parquet`,
+`data/notices/leverage.parquet`, `data/wide/upbit/*.parquet` (`hl_wide.upbit_panel`, from `python -m apex.data.wide`).
+
+Trial count goes to 298.
+
+## 129. `peak_skip`, exit_learn's failed `exit_peak` model as an entry filter (cluster 300, registered 2026-11-20 before any run)
+
+Written 2026-11-20, before any run of this rule. Drafted as idea 2 of docs/pending/autopsy_new.md; the owner said build it. Code: `apex/peak_skip.py`, tests
+`tests/test_peak_skip.py` (synthetic data only). `apex/exit_learn.py` gained `walk_models`, `feature_matrix` and `candidates`, factored out of `meta_cut` so
+this reads the same fitted models; `meta_cut`'s cuts are bit-identical to before (checked on synthetic panels, all three sleeves, both model kinds).
+
+## What it tests
+
+Whether the top that `exit_peak` sees (cluster 280: out-of-sample AUC 0.61 to 0.62) is worth acting on where acting costs nothing. 280 failed because closing a leg
+at the top and coming back at the next rebalance cost more than the give-back avoided. Here nothing held is ever closed: at a rebalance, a leg the sleeve would newly
+open is not opened when the model says the top is about here.
+
+## The rule
+
+- **Books:** the same as 277 to 280: `apex.broad.sleeves`' `xs_carry` and `xs_mom` (weekly, Mondays) and `ts_trend` (daily) on the Binance perp universe
+  (`leg_exits.load`, which is `cross_venue.panel("binance")`), broad's costs (5 bp taker plus rank slippage) and funding, via `leg_exits._net`.
+- **The model:** `exit_learn`'s `exit_peak`, untouched: features `exit_learn.episode_features` (FEATURES, each known at that day's close), label "at most 0.5 sigma
+  more gain in this episode's next 30 days", HistGradientBoosting (200 rounds, rate 0.05, 15 leaves, 100 rows a leaf, L2 1.0, random_state 0), refitted every
+  1 January and 1 July that has two years of data behind it, on every labelled row before the refit less a 30-day embargo (`exit_learn.walk_models(..., "peak")`).
+- **An entry:** the first held day of an episode in the sleeve's own weights (`days == 1` in `episode_features`), with every feature known.
+- **The skip:** an entry inside a model's period is skipped when that model's probability on it is at or above the **90th percentile of the probabilities the same
+  model gives the entries of its own training window** (every entry dated before the refit less the 30-day embargo). Tightened from the draft's "top decile of its own
+  training window": the model is taught on legs already 1 sigma or more in profit, so its probability at a fresh entry is an extrapolation, and on synthetic data the
+  decile of the rows it was taught on was never reached by `xs_carry`'s entries (zero skips). Entries are therefore compared with entries. Written before any real run.
+- **A skipped leg** is flat until the sleeve's next rebalance that still holds it (the next Monday for the weekly sleeves, a change of sign for trend), and its
+  weight goes to no other leg: `exit_learn._apply_cut`, the handling 277 to 280 gave a closed leg. Nothing held is closed.
+
+## The control
+
+The same number of skips in the scored period, drawn at random among the entries a model judged in that period, through the same `_apply_cut`. **20 draws**, seed
+20261121.
+
+## The bar, on development (2022-06-01 to 2024-12-31)
+
+277's, in **every** sleeve: the daily difference against the sleeve held as it is has a mean above zero with t of **2.0** or more; the rule's Sharpe is at least the
+random-skip mean plus two of its sd; and at double cost the difference's mean is still above zero. The draft's bar is kept as stated. (Clusters 279 and 280 raised t to
+2.7 and 3.0 because they searched 8 and 12 exits jointly; this is one entry rule, one trial. The main agent may raise it; it is never lowered.)
+
+## The holdout
+
+2025-01-01 to 2026-09-30, never opened for 277 to 280. Opened **once** by `python -m apex.peak_skip run --open-holdout`, refused unless all three sleeves passed
+development; the opening is recorded in `reports/peak_skip_holdout_opened.txt`. It survives on the same bar in every sleeve on the holdout dates. A pass changes no
+stack: it becomes a registration for the stacks' own entries and the owner's decision.
+
+## Weak points known now
+
+- A model exists only from the first refit with two years of data behind it, so on development the filter acts only after that (the report lists each period's first
+  day, threshold, entries and skips).
+- A skip costs a weekly sleeve one week and a trend leg its whole sign episode, so the trend sleeve is affected far more per skip.
+- The model was found to see tops on these dates (280's development), so development is not new to the model, only to this use of it.
+
+## One cluster
+
+One cluster, one trial. Trial count 292 at this writing; it goes up by one when merged.
+
+## Data on the PC
+
+`data/universe/*.parquet` (close, qvol, funding per Binance perp; what `cross_venue.panel("binance")` reads). scikit-learn and numba, already used by
+`exit_learn` and `leg_exits`.
+
+Trial count goes to 299.
+
+## 130. `xyz_mom`, the inverse of `xyz_reversal` on its never-opened holdout (cluster 301, registered 2026-11-20 before any run)
+
+Written 2026-11-20, before any run of this rule. Drafted as idea 4 of docs/pending/autopsy_new.md; the owner said build it. Code: `apex/xyz_mom.py`, tests
+`tests/test_xyz_mom.py` (synthetic data only).
+
+## What it tests
+
+Whether five-day momentum, rather than reversal, holds among `xyz` single stocks. Cluster 111 (`xyz_reversal`) lost Sharpe -2.24 on development against a
+random-signal control of -1.28, about one control spread worse than chance, and its registration did not rule out the opposite.
+
+## The rule
+
+`hl_angles.rev_weights` with its signal's sign reversed through its own `sig` argument: long the best five-day log return and short the worst (top and bottom
+third, `hl_edge.balanced`), among the 30 largest `xyz` single stocks by trailing 30-day median volume (known the day before), inverse 30-day volatility, a seventh
+rebalanced each weekday. Costed and sized by `hl_angles.rev_book`: 10 bp a side, funding charged on what is held, vol-targeted to 10 %. Stocks are
+`hl_angles.stock_columns` of the `xyz` panel from `hl_xyz.load` (finished bars only). A day late: `rev_weights(..., delay=1)`. Double cost: 20 bp a side.
+
+## What development is here
+
+111's development dates (2025-10-13 to 2026-05-31) were read for the opposite sign, so **they decide nothing about this rule**. What runs on them is a build check
+and nothing else: gross of cost, this book's daily return must be the negative of 111's (to 1e-9 on at least 99 % of days; ties in rank can differ). It compares
+returns, never Sharpes, so no performance is read into the decision to open the holdout. `python -m apex.xyz_mom run` runs it.
+
+## The control
+
+111's: a random standard-normal signal through the same `rev_weights` and `rev_book`, **100 draws**, seed 20261123, scored on the holdout dates.
+
+## The bar, on the holdout (111's never-opened holdout, 2026-06-01 to 2026-09-30)
+
+All of: Sharpe above 0.75, a day late above zero, at double cost above zero, and above the control's mean plus 2 sd. Opened **once** by
+`python -m apex.xyz_mom run --open-holdout`, refused unless the build check passed, and recorded in `reports/xyz_mom_holdout_opened.txt` before it is read (a second
+opening is marked as no new evidence in its report). After that it is judged forward, on paper, from 2026-10-01; that forward scorer is not built here.
+
+## Caution, written now
+
+`xyz_crowd` (66), the opposite of 64, swapped sign between periods (2.68 on development, -2.65 on holdout). Four months are a short holdout, and a pass on them is
+weak: it earns a forward paper run, nothing more. The `xyz` record also misses its delisted markets (HL_EDGE section 11, "Survivorship"); on a momentum book those
+are likely losers that were bought, so the bias runs in the rule's favour.
+
+## One cluster
+
+One cluster, one trial. Trial count 292 at this writing; it goes up by one when merged.
+
+## Data on the PC
+
+`data/hl/xyz/universe.json` and `data/hl/xyz/d1/*.parquet`, `data/hl/xyz/h4/*.parquet`, `data/hl/xyz/funding/*.parquet` (what `hl_xyz.load` reads; the 4-hour
+bars are loaded but not used by this rule).
+
+Trial count goes to 300.
+
+## 131. `holiday_fade`, the weekend fade moved to Asian exchange holidays, judged forward (cluster 302, registered 2026-11-20 before any run)
+
+Written 2026-11-20, before any price of a counted closure exists (the first counted closure's last home session is 2027-02-05). Drafted as idea 5 of
+docs/pending/autopsy_new.md; the owner said build it. Code: `apex/holiday_fade.py`, tests `tests/test_holiday_fade.py` (synthetic data only).
+`hl_xyz.weekend_fade`'s per-weekend arithmetic was factored out into `hl_xyz.fade_event`, which `weekend_fade` now calls; its output is bit-identical to before
+(checked on synthetic worlds in every mode: stale signal, double cost, standard fee, sign, holidays skipped, delist exit, random side).
+
+## What it tests
+
+Whether `weekend_fade`'s mechanism (a thin book sets the oracle while the home market is shut, and the price snaps back when it reopens) shows in the longest
+closures there are. `night_fade` (68) failed its holdout, and the registry's reason was that weekends have longer closures and thinner books than weeknights. Asian
+exchange holidays (Lunar New Year, Chuseok, Golden Week, China's Labour Day and National Day) shut a home market for two to five sessions plus weekends. Section
+11 also said no further closed-session fade would run on dates already seen, so this one counts only closures after its registration.
+
+## The rule
+
+- **Markets:** the `NIGHT_LOCAL` single stocks on `xyz`, each with its home exchange as `night_fade` grouped them: KRX (SKHX, SMSN, HYUNDAI), HKEX (MINIMAX,
+  ZHIPU, SHEIN), mainland China (GIGADEV, CXMT, UNITREE, CAMBRICON, CATL, AMEC, INNOLIGHT, YMTC), JPX (KIOXIA, SOFTBANK, IBIDEN). India's RELIANCE and JIO are
+  left out, as the draft names only Korean, Japanese and Chinese holidays.
+- **Closures:** from the table fixed in code (`HOLIDAYS`, below), a run of shut weekdays, weekends inside it bridged, of **two or more sessions**. Its last home
+  session is the weekday before it, its reopen the weekday after. **A Monday reopen is left out**: that window is `weekend_fade`'s own for these markets, so no
+  position is counted twice (as `night_fade` left Sunday nights to it). Only closures whose last home session is after 2026-11-20 count.
+- **The arithmetic** is `weekend_fade`'s (`hl_xyz.fade_event`): against the move from the last home close to four hours before the reopen when it is 1 % or more,
+  in four hours before the reopen and out four hours after, one times capital per closure split by inverse 30-day volatility, the entry side at twice the slippage
+  (`slip_bp` by volume rank, growth-mode fees), funding charged, the $1M trailing median volume floor and volatility as known on the last home session.
+  On the 4-hour bars: the last home close is `night_fade`'s reference, the bar closing at 12:00 UTC on the last session (16:00 UTC for Japan, whose night session ends
+  at 15:00); every exchange here reopens between 23:20 and 01:30 UTC (`night_fade`'s table), so to the nearest bar the window is `weekend_fade`'s: **in at 20:00 UTC
+  the evening before the reopen day, out at 04:00 UTC on it**.
+- **Late:** the move read a bar earlier (to 16:00 UTC), entering at the same time, as `weekend_fade`'s stale version. **Double cost** and the **standard 9 bp fee**
+  are reported; double cost gates.
+- **Prices:** the venue's own finished 4-hour bars as `hl_xyz.load` reads them, forward from registration. The draft says "on the tape's real prices"; that is read
+  here as forward, recorded prices with nothing backfilled from before registration. The tape's book snapshots are not used for the return, and a real-cost reading
+  from them (as `hl_xyz.report_costs` does for weekends) is not built.
+
+## The holiday table (fixed 2026-11-20, before any price of these closures was read)
+
+Sources, read 2026-11-20: KRX, the 2027 calendar guidelines (Korea Aerospace Administration) plus KRX's year-end closing on 31 December; JPX, jpx.co.jp
+"Market Holidays" for 2026 and 2027 plus JPX's standing closure of 1 to 3 January; HKEX, circular SEHK CT 077 of 2026-06-01 (2027 holiday arrangements);
+mainland China, the State Council's 2027 schedule (Guo Ban Fa Ming Dian [2026] No. 10, 2026-11-05), the exchanges trading no weekend make-up day. KRX's closure
+on 2027-05-03 (Labor Day's substitute) is not confirmed for the exchange; it is a single Monday, so it changes no closure. Table hash (first 12 hex of
+`table_hash()`): `61a313bbd97e`.
+
+Counted closures in the table (exchange, last session, reopen, sessions):
+
+| Exchange | Last home session | Reopen | Sessions |
+|---|---|---|---|
+| HKEX | 2027-02-05 | 2027-02-10 (Wed) | 2 |
+| KRX | 2027-02-05 | 2027-02-10 (Wed) | 2 |
+| HKEX | 2027-03-25 | 2027-03-30 (Tue) | 2 |
+| China | 2027-04-30 | 2027-05-06 (Thu) | 3 |
+| JPX | 2027-04-30 | 2027-05-06 (Thu) | 3 |
+| KRX | 2027-09-13 | 2027-09-17 (Fri) | 3 |
+| China | 2027-09-30 | 2027-10-08 (Fri) | 5 |
+| JPX | 2027-12-30 | 2028-01-04 (Tue) | 2 |
+
+Left out by the Monday rule: China's Spring Festival (reopens 2027-02-15) and the New Year closures of KRX and JPX (reopen 2027-01-04). The table ends 2028-01-04.
+**It must be extended for 2028 from the published calendars before 2028 begins**, adding the new table's hash to `TABLE_VERSIONS` with its date in this
+registration; a closure added after its last home session has closed does not count. The verdict is refused while the table's hash is not a registered one.
+
+## The control
+
+A random side per leg through the same arithmetic (`fade_event`'s `rng`), **200 draws**, seed 20261124; its mean per reopen day over the draws.
+
+## The bar (112's, on the forward closures)
+
+Closures that share a reopen day (Lunar New Year in Seoul and Hong Kong, Golden Week in China and Japan) are one observation, their mean, so t is not overstated
+(tightened). All of: at least **15 counted closures that traded**; mean return per reopen day above zero with t of 1.5 or more; the late version's mean above zero;
+the double-cost mean above zero; the random side's mean at or below zero.
+
+## The holdout
+
+There is no development period: every closure is forward. `python -m apex.holiday_fade run` lists the counted closures that traded and their legs, and no return.
+`python -m apex.holiday_fade run --open-holdout` gives the verdict **once**, refused until 15 closures exist and the table is a registered one, and records the
+opening in `reports/holiday_fade_holdout_opened.txt`. At about eight closures a year on this table, that is around the fourth quarter of 2028.
+
+## Weak points known now
+
+- Few markets, often related, and many may fail the $1M floor; a closure with no leg does not count, so the wait may be longer.
+- Two closures a year share a reopen day, so independent observations are fewer than closures.
+- The venue's handling of Asian holidays (whether the oracle follows the book for the whole closure) is the deployer's and was not checked against these dates.
+
+## One cluster
+
+One cluster, one trial. Trial count 292 at this writing; it goes up by one when merged.
+
+## Data on the PC
+
+`data/hl/xyz/universe.json`, `data/hl/xyz/d1/*.parquet`, `data/hl/xyz/h4/*.parquet` and `data/hl/xyz/funding/*.parquet` for the `NIGHT_LOCAL` markets (what
+`hl_xyz.load` reads), kept current by the hourly tick's builder-bar refresh that `weekend_fade`'s forward record already uses.
+
+Trial count goes to 301.
+
+### `absorb_gate` (autopsy idea 3) is built but NOT registered (2026-11-21)
+
+Cluster 209's registration said that if `absorb_low` failed, the opposite would not be tried and the share would not be used to size another
+book. Gating trend's shorts on a high share is close to that second use, so the commitment stands: apex/absorb_gate.py stays in the tree,
+unrun and uncounted. Reopening it is the owner's call, as a new registration that says why 209's line no longer applies.
+
+### Results, 2026-11-21 00:50 UTC, development only (holdouts stay locked)
+
+- `meme_perps` (117): FAILS. Sharpe -0.35, -3.8 % a year, drawdown 10.3 %; random-sign control mean -0.17. By family: carry -1.55, trend 0.21, weekend -0.80.
+- `vol_premium` (118, a proxy): FAILS the bar despite Sharpe 1.13 and +14.6 % a year with the control (priced at realised vol) at -0.67, book
+  less control t 3.81: the drawdown is 22.3 % and the Monte Carlo 95th percentile drawdown 50 %; 12 of 110 weeks lost over 5 %. As registered,
+  a pass would only have justified Deribit data and an account.
+- `hour_season` (241) rerun after the 4 h / 1 h funding fix, development only: still no passing book; BTC 21-22 UTC and ETH 21-22 UTC drift
+  of 3 to 8 bp, under a round trip, as before.
+- `cap_study` (119): the stack_core mainnet book replayed 2024-02 to 2025-11 loses at every cap (no cap -6.1 % a year, Sharpe -0.29, drawdown
+  22.3 %; 5 % cap -12.6 %), and the 10 % exchange stops fired 2,825 times. This contradicts the carry record and is under investigation as a
+  possible replay error before it is read as evidence (2026-11-21). No cap is chosen; the holdout stays locked.
+

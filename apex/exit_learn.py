@@ -168,37 +168,68 @@ def episode_features(W: pd.DataFrame, P: pd.DataFrame, F: pd.DataFrame, sigma: p
             "peak_label": ((ahead - gain) <= PEAK_LEFT).astype(float), "peak_known": known_peak}
 
 
-def meta_cut(feats: Dict[str, np.ndarray], index: pd.DatetimeIndex, dates: List[pd.Timestamp], kind: str = "loss") -> Tuple[np.ndarray, dict]:
-    """The cells where a model closes a leg, walk-forward. kind "loss": logistic regression on `label` (loses over HORIZON days), embargo
-    HORIZON, close at THRESHOLD. kind "peak": gradient boosting on `peak_label` (little gain left in the episode), embargo PEAK_AHEAD, close at
-    PEAK_THRESHOLD. Returns (cut mask, report with the out-of-sample AUC and, for the logistic model, its last coefficients)."""
+def feature_matrix(feats: Dict[str, np.ndarray]) -> np.ndarray:
+    """FEATURES stacked as (day, coin, feature), the rows every model here reads."""
+    return np.stack([feats[k] for k in FEATURES], axis=-1)
+
+
+def _labels(feats: Dict[str, np.ndarray], kind: str) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    return ((feats["label"], feats["fwd_known"], HORIZON, THRESHOLD) if kind == "loss"
+            else (feats["peak_label"], feats["peak_known"], PEAK_AHEAD, PEAK_THRESHOLD))
+
+
+def candidates(feats: Dict[str, np.ndarray]) -> np.ndarray:
+    """The cells a model is taught on and asked about: a held leg 1 sigma or more in profit with every feature known."""
+    cand = np.isfinite(feats["gain"]) & (feats["gain"] >= CANDIDATE_SIGMA)
+    return cand & np.isfinite(feature_matrix(feats)).all(axis=-1)
+
+
+def walk_models(feats: Dict[str, np.ndarray], index: pd.DatetimeIndex, dates: List[pd.Timestamp], kind: str = "loss"):
+    """Each refit's model, walk-forward, exactly as meta_cut fits it. Yields (a, b, prob, train, coefs): the model is used on rows a to b-1,
+    prob maps feature rows to its probability, train is the mask it was fitted on (every row before a less the embargo), and coefs are the
+    logistic model's (None for the trees). A period with under 500 rows to learn from, or one label only, yields nothing.
+    Factored out of meta_cut on 2026-11-20 so cluster `peak_skip` reads the same model rather than a copy of it; meta_cut's cuts are unchanged."""
     from sklearn.ensemble import HistGradientBoostingClassifier
     from sklearn.linear_model import LogisticRegression
-    from sklearn.metrics import roc_auc_score
     from sklearn.preprocessing import StandardScaler
-    label, known, embargo, thr = ((feats["label"], feats["fwd_known"], HORIZON, THRESHOLD) if kind == "loss"
-                                  else (feats["peak_label"], feats["peak_known"], PEAK_AHEAD, PEAK_THRESHOLD))
-    cand = np.isfinite(feats["gain"]) & (feats["gain"] >= CANDIDATE_SIGMA)
-    T, N = cand.shape
-    X_all = np.stack([feats[k] for k in FEATURES], axis=-1)
-    ok = cand & np.isfinite(X_all).all(axis=-1)
+    label, known, embargo, _ = _labels(feats, kind)
+    X_all = feature_matrix(feats)
+    ok = candidates(feats)
+    T, N = ok.shape
     tix = np.broadcast_to(np.arange(T)[:, None], (T, N))
-    cut = np.zeros((T, N), np.bool_)
-    aucs, coefs = [], None
     bounds = [index.searchsorted(d) for d in dates] + [T]
     for a, b in zip(bounds[:-1], bounds[1:]):
         train = ok & known & (tix < a - embargo)
         if train.sum() < 500 or len(np.unique(label[train])) < 2:
             continue
+        coefs = None
         if kind == "loss":
             sc = StandardScaler().fit(X_all[train])
             m = LogisticRegression(C=1.0, max_iter=1000).fit(sc.transform(X_all[train]), label[train])
-            prob = lambda X: m.predict_proba(sc.transform(X))[:, 1]
+            prob = (lambda m, sc: lambda X: m.predict_proba(sc.transform(X))[:, 1])(m, sc)
             coefs = {k: round(float(c), 3) for k, c in zip(FEATURES, m.coef_[0])}
         else:
             m = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, max_leaf_nodes=15, l2_regularization=1.0,
                                                min_samples_leaf=100, random_state=0).fit(X_all[train], label[train])
-            prob = lambda X: m.predict_proba(X)[:, 1]
+            prob = (lambda m: lambda X: m.predict_proba(X)[:, 1])(m)
+        yield a, b, prob, train, coefs
+
+
+def meta_cut(feats: Dict[str, np.ndarray], index: pd.DatetimeIndex, dates: List[pd.Timestamp], kind: str = "loss") -> Tuple[np.ndarray, dict]:
+    """The cells where a model closes a leg, walk-forward. kind "loss": logistic regression on `label` (loses over HORIZON days), embargo
+    HORIZON, close at THRESHOLD. kind "peak": gradient boosting on `peak_label` (little gain left in the episode), embargo PEAK_AHEAD, close at
+    PEAK_THRESHOLD. Returns (cut mask, report with the out-of-sample AUC and, for the logistic model, its last coefficients)."""
+    from sklearn.metrics import roc_auc_score
+    label, known, _, thr = _labels(feats, kind)
+    X_all = feature_matrix(feats)
+    ok = candidates(feats)
+    T, N = ok.shape
+    tix = np.broadcast_to(np.arange(T)[:, None], (T, N))
+    cut = np.zeros((T, N), np.bool_)
+    aucs, coefs = [], None
+    for a, b, prob, train, c in walk_models(feats, index, dates, kind):
+        if c is not None:
+            coefs = c
         use = ok & (tix >= a) & (tix < b)
         if not use.any():
             continue
