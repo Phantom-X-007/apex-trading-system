@@ -51,6 +51,8 @@ RESEARCH = {
     "hour_season_autopsy": (["-m", "apex.hour_season", "--dev-only"], None),     # cluster 241 after the 4h/1h funding fix (autopsy 2026-11-20): development only
     "factor_loop": (["-m", "apex.factor_loop"], ["--open-holdout"]),                 # HL_EDGE 120: a model writes factor formulas, cluster 266's harness scores them
     "data_contracts": (["-m", "apex.data_contracts"], None),                         # every recorder's holes, clock domain and duplicates; writes reports/data_contracts_<date>.md
+    "carry_timing": (["-m", "apex.carry_timing", "run"], ["--open-holdout"]),        # HL_EDGE 132, cluster 303: live carry as seven 1/7 weekday tranches vs Monday; "carry_timing holdout carry_timing" opens cap_study's holdout dates once
+    "rust_build": (["-m", "apex.rust_build"], None),                              # builds rust/apex-core (cargo + maturin), installs apex_core, checks Rust == Python
     "stress_committee": (["-m", "apex.stress_committee", "run"], []),                 # risk committee replay of stack_core (docs/RISK_COMMITTEE_2026-11-20.md); no trial
     "stress_committee_quick": (["-m", "apex.stress_committee", "run", "--quick"], []),  # the same without the 2020-23 replays and cluster 230's 54 rebuilds
     "nautilus_stage_a": (["-m", "apex.nautilus_trial.stage_a", "run", "--minutes", "10"], None),   # Nautilus trial A: testnet market data, Nautilus vs hl_recorder (no keys)
@@ -70,7 +72,7 @@ RESEARCH = {
     "idea_mill": (["-m", "apex.idea_mill", "--per-lens", "5", "--notes", "state/ideas/notes_20261120.md"], None),   # hypotheses only: no trial until registered
 }
 TIMEOUT_S = 3 * 3600
-LONG = {"xyz_mm": 12 * 3600, "stress_committee": 4 * 3600, "idea_mill": 4 * 3600, "idea_mill_breed": 4 * 3600, "cap_switch_download": 8 * 3600, "copy_vet": 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
+LONG = {"xyz_mm": 12 * 3600, "rust_build": 2 * 3600, "stress_committee": 4 * 3600, "idea_mill": 4 * 3600, "idea_mill_breed": 4 * 3600, "cap_switch_download": 8 * 3600, "copy_vet": 3600}              # 73 markets x 15 days x two fee schedules: timed out at 3 h on 2026-11-19 (9 days of the first pass)
 
 
 def command(entry: str) -> Optional[List[str]]:

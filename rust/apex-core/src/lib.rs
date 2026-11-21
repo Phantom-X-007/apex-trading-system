@@ -1,0 +1,27 @@
+//! apex_core: the parts of APEX where a systems language is the right tool.
+//!
+//!   fixed      Price and Qty, i64 at 10^8, and an exact decimal for rounding to them
+//!   hl         Hyperliquid's tick, lot and minimum-notional rules (ccxt's arithmetic, exactly)
+//!   book       L2 book from snapshots and deltas, with gap and order marks, and a state hash
+//!   tape       replay of the recorded book tape (data/hl/tape/book)
+//!   pynum      Python and numpy float arithmetic, reproduced so the ported research kernels match the Python bit for bit
+//!   flow_mm    flow_mm.py's fill simulator and depth feature (also xyz_mm's)
+//!   maker_exec maker_exec.py's queue-position fill model
+//!   engine     the matching-engine prototype for Intafaced's exchange
+//!   py         the Python module (feature "python", built by maturin)
+//!
+//! Nothing here sends an order, holds a key or opens a connection.
+
+pub mod book;
+pub mod engine;
+pub mod fixed;
+pub mod flow_mm;
+pub mod hl;
+pub mod maker_exec;
+pub mod pynum;
+pub mod tape;
+
+#[cfg(feature = "python")]
+mod py;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

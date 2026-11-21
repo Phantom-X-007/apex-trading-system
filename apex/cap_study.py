@@ -44,7 +44,7 @@ import argparse
 import json
 import math
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -105,9 +105,12 @@ def sleeve_net(w: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFram
     return out
 
 
-def carry_book(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFrame) -> Dict[str, object]:
-    """hl_core's per-coin weights (before the 0.5 of core_targets) and the scale the file is written with for the decision at each close."""
-    w = hs.carry_weights(signal.reindex(index=P.index, columns=P.columns), P, V)
+def carry_book(signal: pd.DataFrame, P: pd.DataFrame, V: pd.DataFrame, F: pd.DataFrame, days: Tuple[int, ...] = (0,),
+               w: Optional[pd.DataFrame] = None) -> Dict[str, object]:
+    """hl_core's per-coin weights (before the 0.5 of core_targets) and the scale the file is written with for the decision at each close.
+    days: the rebalance weekdays given to hl_shadow.carry_weights (Mondays, as live). w: weights already built, used instead (apex/carry_timing.py's
+    random-weekday control, 2026-11-21). The scale is always the sleeve's own causal record, as live sizes it."""
+    w = hs.carry_weights(signal.reindex(index=P.index, columns=P.columns), P, V, days=days) if w is None else w.reindex(index=P.index, columns=P.columns).fillna(0.0)
     net = sleeve_net(w, P, V, F)
     nxt = net.index[-1] + pd.Timedelta(days=1)
     s = hs.sleeve_scale(pd.concat([net, pd.Series([0.0], index=[nxt])]), start=net.index[0])
@@ -131,10 +134,11 @@ def band_daily(bars: Dict[str, pd.DataFrame], weight: float = se.CORE_BAND_WEIGH
     return pd.concat(out, axis=1).sort_index().fillna(0.0) if out else pd.DataFrame()
 
 
-def prepare(data: Dict[str, object]) -> Dict[str, object]:
-    """Everything the daily replay reads, on the panel's daily index. data: P V F O H L (Hyperliquid daily), BF (Binance daily funding), bars."""
+def prepare(data: Dict[str, object], days: Tuple[int, ...] = (0,), w: Optional[pd.DataFrame] = None) -> Dict[str, object]:
+    """Everything the daily replay reads, on the panel's daily index. data: P V F O H L (Hyperliquid daily), BF (Binance daily funding), bars.
+    days and w are carry_book's (defaults: the live Monday book)."""
     P = data["P"]
-    cb = carry_book(carry_signal(data["BF"]), P, data["V"], data["F"])
+    cb = carry_book(carry_signal(data["BF"]), P, data["V"], data["F"], days=days, w=w)
     band = band_daily(data["bars"]).reindex(P.index).fillna(0.0)
     return {"P": P, "F": data["F"].reindex_like(P), "O": data["O"].reindex_like(P), "H": data["H"].reindex_like(P), "L": data["L"].reindex_like(P),
             "w": cb["w"], "scale": cb["scale"], "band": band, "bp": cost_bp(data["V"]).reindex_like(P).fillna(PERP_TAKER_BP + SLIP_SMALL_BP)}

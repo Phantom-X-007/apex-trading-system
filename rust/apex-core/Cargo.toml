@@ -1,0 +1,39 @@
+[package]
+name = "apex-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "APEX systems core: Hyperliquid fixed-point rounding, L2 book replay, maker fill kernels, matching-engine prototype"
+publish = false
+
+[lib]
+name = "apex_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "apex-core"
+path = "src/main.rs"
+
+[features]
+default = []
+# The Python module. maturin turns it on (pyproject.toml); `cargo test` and `cargo build` leave it off, so neither needs Python.
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.30", optional = true }
+flate2 = "1"
+csv = "1"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+# Property tests run thousands of engine steps: optimise the test build a little so `cargo test` stays in minutes.
+[profile.test]
+opt-level = 1
