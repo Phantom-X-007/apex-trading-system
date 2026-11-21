@@ -4782,3 +4782,26 @@ cap_study's, through `cap_study.load_history`:
 The bayes_band bars in `data/lab` are loaded by that function but not used here.
 
 Trial count goes to 302.
+
+### Capacity: second measurement, 2026-11-21 (16 days of tape)
+
+`python -m apex.hl_capacity` with `hl_core`'s targets as of 2026-11-19, 33 of 33 markets on tape (median 19,411 snapshots each). Slippage
+per side for building every position in one sweep, against the 3.36 bp the backtests assume:
+
+| Equity | Cost bp | 95th pct bp | Largest leg vs day volume | Result |
+|---|---|---|---|---|
+| $50k | 1.15 | 3.05 | 0.06 % (TRX) | ok |
+| $100k | 1.60 | 3.64 | 0.13 % | ok |
+| $250k | 2.34 | 4.55 | 0.32 % | ok |
+| $500k | 3.22 | 6.01 | 0.64 % | HYPE perp and @107 too thin for the recorded 20 levels |
+| $1m | 4.16 | 7.34 | 1.29 % | the same, and TRX over 1 % of day volume |
+
+Capacity on this tape: **$250k**. The owner's $100k-$205k deployment range sits inside it at 1.6-2.2 bp a side. The $500k limit is the
+HYPE hedge, which `stack_core` does not carry. As before this is a worst-case one-sweep build and says nothing about edge.
+
+### `carry_timing` (132): development build check, 2026-11-21 (NOT evidence)
+
+Monday live form Sharpe -1.02 (-11.6 % a year, drawdown 21.8 %); seven tranches 0.66 (+9.4 %, drawdown 20.7 %), 0.07 at double cost;
+random-weekday control mean 0.34 (sd 0.60). The build check reproduced the investigation's Monday sleeve Sharpe (0.01), so the holdout is
+queued to open once as registered.
+
