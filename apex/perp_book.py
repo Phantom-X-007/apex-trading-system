@@ -53,8 +53,13 @@ class Venue:
 def _post(body: dict):
     from . import ratelimit
     from .data.funding import _get
-    ratelimit.acquire("hl", "research")
-    return json.loads(_get(HL_INFO, json.dumps(body).encode()))
+    ratelimit.acquire(ratelimit.info_weight(body), "research")
+    ans = json.loads(_get(HL_INFO, json.dumps(body).encode()))
+    if isinstance(ans, list):
+        extra = ratelimit.items_weight(body, len(ans))
+        if extra:
+            ratelimit.charge(extra)
+    return ans
 
 
 def fetch_funding(coin: str, now_ms: int, pause: float = 0.25) -> pd.Series:

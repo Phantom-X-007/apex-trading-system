@@ -22,6 +22,19 @@ gets the verdict UNPROVEN instead of a pass. A new book joins a running ledger b
 ADD a book that is not there yet, never change a registered one, it carries the code hashes of that moment, and the new book starts at that
 line with the registered equity and no positions, so nothing before it is counted for it. The first line is pinned: genesis.json beside the ledger holds line 0's hash, written on the first
 verify that finds none, and a ledger whose line 0 differs from it fails, so the chain cannot be rebuilt from a new start.
+
+Fills lines (audit Y11, 2026-11-21): with state/ledger/fills.json present, the writer also appends, after each hour line, one "fills" line that
+records what the books that trade did, in the same chain and under the same time-stamps. A file source (a runner's journal or fills file) starts
+with a pin, the sha256 of its bytes so far, then each record copies the whole lines added since, so the chain holds the file byte for byte from
+its start on. A venue source (the
+testnet or mainnet account) holds the account's fills, funding and transfers as Hyperliquid lists them for (from_ms, to_ms], and the account's
+state when it was read. Each source's records must follow on from the last one with nothing left out (a file from the byte, an account from the
+millisecond, the last record ended at) and no fill may appear twice; --online fetches each account's history again and compares it row by row.
+A file the runner itself changed after it was recorded starts again with a new pin and "changed" saying so: reported, not a failure, as the
+ledger still holds what the file said before.
+
+--held FILE (audit Y10): a head kept by someone else, as "seq hash" lines, the "Newest line" this prints, or an older copy of ledger.jsonl. Every
+held line must be in this chain with the same hash, so a ledger cut back, started again or forked fails against what they kept.
 """
 from __future__ import annotations
 
@@ -33,6 +46,7 @@ import json
 import importlib.util
 import math
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -51,6 +65,10 @@ EARLY_S = 2 * 60               # stamped before its own time: the line claims a 
 TOL = 1e-6                     # dollars on a 10,000 book: far under a cent, far over float noise
 SPOT_PREFIX = "spot:"
 INFO = "https://api.hyperliquid.xyz/info"
+VENUE_INFO = {"mainnet": INFO, "testnet": "https://api.hyperliquid-testnet.xyz/info"}      # the accounts a fills line may record (audit Y11)
+ACCOUNT_TYPES = {"fills": "userFillsByTime", "funding": "userFunding", "transfers": "userNonFundingLedgerUpdates"}
+FILLS_SERVED = 10_000                                      # Hyperliquid serves an account's most recent fills only, this many
+ACCOUNT_PAGES = 60                                         # pages of one history read; far past any hour's fills
 OTS_MAGIC = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94"
 OTS_PENDING = bytes.fromhex("83dfe30d2ef90c8e")
 OTS_BITCOIN = bytes.fromhex("0588960d73d71901")
@@ -269,7 +287,7 @@ class Path_(list):
 
 def hours_only(entries: List[dict]) -> List[dict]:
     """The registration and the hour lines, without registry lines, which hold no prices: the funding and price checks pair each hour with the next hour."""
-    return [e for e in entries if e.get("kind") != "registry"]
+    return [e for e in entries if e.get("kind") not in ("registry", "fills")]
 
 
 def registry_problems(e: dict, reg: dict) -> List[str]:
@@ -320,7 +338,7 @@ def replay(folder: Path, pin: bool = True) -> dict:
         entries.append(e)
         hashes.append(prev_hash)
     if not entries:
-        return {"entries": [], "hashes": [], "paths": {}, "problems": problems + ["the ledger is empty"], "registry": {}}
+        return {"entries": [], "hashes": [], "paths": {}, "problems": problems + ["the ledger is empty"], "registry": {}, "sources": {}}
     if entries[0].get("kind") != "genesis":
         problems.append("line 0 is not the registration")
     if pin:
@@ -329,6 +347,7 @@ def replay(folder: Path, pin: bool = True) -> dict:
         except OSError:                                       # a read-only copy with no pin: nothing to check against, and none can be written
             pass
     reg = json.loads(json.dumps(entries[0].get("registry", {})))
+    sources: Dict[str, dict] = {}
     books = {b: start_book(reg) for b in reg.get("books", {})}
     paths = {b: Path_((entries[0]["t"], reg["equity"], None)) for b in books}
     starts: Dict[str, str] = {}                               # a book added by a registry line steps from that line, not from the hour before it
@@ -343,6 +362,9 @@ def replay(folder: Path, pin: bool = True) -> dict:
                     books[b] = start_book(reg)
                     paths[b] = Path_((e["t"], reg["equity"], None), e["seq"])
                     starts[b] = e["t"]
+            continue
+        if e.get("kind") == "fills":                           # what the trading books did: checked for continuity, not part of any book's numbers
+            problems += fills_problems(e, sources)
             continue
         inp = e.get("inputs", {})
         for b, spec in reg["books"].items():
@@ -361,7 +383,221 @@ def replay(folder: Path, pin: bool = True) -> dict:
             books[b] = mine
             paths[b].add((e["t"], mine["equity"], mine), e["seq"])
         apr0, t0 = float(inp.get("borrow_apr", 0.0)), e["t"]
-    return {"entries": entries, "hashes": hashes, "paths": paths, "problems": problems, "registry": reg}
+    return {"entries": entries, "hashes": hashes, "paths": paths, "problems": problems, "registry": reg, "sources": sources}
+
+
+# ------------------------------------------------------------------------------------------------ fills lines (audit Y11)
+def row_key(kind: str, r: dict) -> str:
+    """What makes two reads of a history row the same row: the venue's own fields, so a field it adds later is not a change."""
+    if kind == "fills":
+        return json.dumps([r.get(k) for k in ("time", "coin", "px", "sz", "side", "dir", "oid", "tid", "fee", "closedPnl", "hash")])
+    return json.dumps([r.get("time"), r.get("hash"), r.get("delta")], sort_keys=True)     # the whole delta: transfer types differ in their fields
+
+
+def account_rows(fetch: Callable, venue: str, kind: str, address: str, t0: int, t1: int, pages: int = ACCOUNT_PAGES) -> List[dict]:
+    """Every row of one kind of an account's history in (t0, t1], oldest first. fetch(venue, body) is one read of that venue's public info
+    endpoint. Paged by time (the venue returns the oldest rows from startTime first); a page that brings nothing new ends it."""
+    body = {"type": ACCOUNT_TYPES[kind], "user": address, "endTime": int(t1), **({"aggregateByTime": False} if kind == "fills" else {})}
+    rows, seen, start = [], set(), int(t0) + 1
+    for _ in range(pages):
+        page = fetch(venue, {**body, "startTime": start})
+        if not isinstance(page, list):
+            raise ValueError(f"the {kind} answer is not a list")
+        new = 0
+        for r in page:
+            k = row_key(kind, r)
+            if k not in seen and t0 < int(r["time"]) <= t1:
+                seen.add(k)
+                rows.append(r)
+                new += 1
+        if not page or not new:
+            return sorted(rows, key=lambda r: int(r["time"]))
+        start = max(int(r["time"]) for r in page)          # inclusive: rows in that same millisecond come again and are dropped as repeats
+    raise ValueError(f"the {kind} history needed more than {pages} pages")
+
+
+def is_address(a) -> bool:
+    """An account address as the venue knows them: 0x and 40 hex digits. Anything else would be read as an empty history."""
+    return isinstance(a, str) and len(a) == 42 and a.startswith("0x") and all(c in "0123456789abcdefABCDEF" for c in a[2:])
+
+
+def _text(rec: dict) -> bytes:
+    return str(rec.get("text", "")).encode("utf-8", "surrogateescape")
+
+
+def fills_problems(e: dict, sources: Dict[str, dict]) -> List[str]:
+    """One fills line against what the lines before it recorded. sources is updated in place: per file source the bytes recorded since its
+    first byte; per account the window it reached and every row seen."""
+    seq, out = e.get("seq"), []
+    if not isinstance(e.get("sources"), dict) or not e["sources"] or "books" in e or "inputs" in e:
+        return [f"line {seq}: a fills line holds sources and nothing else"]
+    if not isinstance(e.get("code"), dict) or not e["code"]:
+        out.append(f"line {seq}: a fills line must carry the code hashes of that moment")
+    line_ms = ts(e["t"]) * 1000
+    for name, rec in sorted(e["sources"].items()):
+        old = sources.get(name)
+        if not isinstance(rec, dict):
+            out.append(f"line {seq} {name}: not a record")
+            continue
+        if "file" in rec:
+            if not all(isinstance(rec.get(k), int) for k in ("from", "to")) or not isinstance(rec.get("text"), str):
+                out.append(f"line {seq} {name}: a file record needs from, to and text")
+                continue
+            try:
+                raw = _text(rec)
+            except UnicodeEncodeError:
+                out.append(f"line {seq} {name}: its text is not bytes the writer could have read")
+                continue
+            if rec["to"] - rec["from"] != len(raw) or (raw and not raw.endswith(b"\n")):
+                out.append(f"line {seq} {name}: its text is not the whole lines from byte {rec['from']} to {rec['to']}")
+            if old is not None and "file" not in old:
+                out.append(f"line {seq} {name}: was an account, now a file")
+                continue
+            if "pin" in rec:                                   # a start: the file's bytes so far, held by their hash; what follows is recorded whole
+                if raw or not isinstance(rec["pin"], str) or len(rec["pin"]) != 64:
+                    out.append(f"line {seq} {name}: a start pins the file by its hash and holds no text")
+                if old is not None and not rec.get("changed"):
+                    out.append(f"line {seq} {name}: starts again without saying the file changed")
+                sources[name] = {"file": rec["file"], "pin_to": rec["from"], "pin": rec["pin"], "text": bytearray(raw), "to": rec["to"],
+                                 "records": (old or {}).get("records", 0) + 1, "lines": [seq],
+                                 "changed": (old or {}).get("changed", []) + ([seq] if old is not None else [])}
+                continue
+            if old is None:
+                out.append(f"line {seq} {name}: a file's first record must pin what came before it")
+            elif rec["file"] != old["file"] or rec["from"] != old["to"]:
+                out.append(f"line {seq} {name}: does not follow on from byte {old['to']} of {old['file']}: part of the file is left out")
+            else:
+                old["text"] += raw
+                old["to"] = rec["to"]
+                old["records"] += 1
+                old["lines"].append(seq)
+        elif "venue" in rec:
+            if rec.get("venue") not in VENUE_INFO or not is_address(rec.get("address")) or not all(isinstance(rec.get(k), int) for k in ("from_ms", "to_ms")) \
+                    or not all(isinstance(rec.get(k), list) for k in ACCOUNT_TYPES):
+                out.append(f"line {seq} {name}: an account record needs venue, address, from_ms, to_ms and its {', '.join(ACCOUNT_TYPES)}")
+                continue
+            if not rec["from_ms"] < rec["to_ms"] <= line_ms:
+                out.append(f"line {seq} {name}: its window does not end by the line's own time")
+            if old is None:
+                old = sources[name] = {"venue": rec["venue"], "address": rec["address"], "from_ms": rec["from_ms"], "to_ms": rec["from_ms"],
+                                       "rows": {k: {} for k in ACCOUNT_TYPES}, "records": 0, "lines": []}
+            if "venue" not in old or (old["venue"], old["address"].lower()) != (rec["venue"], rec["address"].lower()):
+                out.append(f"line {seq} {name}: names another account than its earlier records")
+                continue
+            if rec["from_ms"] != old["to_ms"]:
+                out.append(f"line {seq} {name}: does not follow on from {old['to_ms']}: the account's history in between is left out")
+            for kind in ACCOUNT_TYPES:
+                for r in rec[kind]:
+                    try:
+                        t, k = int(r["time"]), row_key(kind, r)
+                    except (TypeError, ValueError, KeyError, AttributeError):
+                        out.append(f"line {seq} {name}: a {kind} row with no time")
+                        continue
+                    if not rec["from_ms"] < t <= rec["to_ms"]:
+                        out.append(f"line {seq} {name}: a {kind} row at {t} is outside its window")
+                    if k in old["rows"][kind]:
+                        out.append(f"line {seq} {name}: a {kind} row at {t} was recorded before")
+                    old["rows"][kind][k] = r
+            old["to_ms"] = max(old["to_ms"], rec["to_ms"])
+            old["records"] += 1
+            old["lines"].append(seq)
+        else:
+            out.append(f"line {seq} {name}: neither a file nor an account")
+    return out
+
+
+def file_matches(src: dict, raw: bytes) -> bool:
+    """A file as it is now still starts with what the ledger holds of it: the bytes pinned by their hash at its start, then every byte recorded."""
+    n = src["pin_to"]
+    return len(raw) >= src["to"] and hashlib.sha256(raw[:n]).hexdigest() == src["pin"] and raw[n:src["to"]] == src["text"]
+
+
+def check_files(sources: Dict[str, dict], root: Path) -> List[str]:
+    """Each recorded file, read under root as it is now, against what the ledger holds: whoever is shown a runner's journal can see it is the one
+    that was recorded, and where it was changed afterwards."""
+    out = []
+    for name, src in sorted(sources.items()):
+        if "file" not in src:
+            continue
+        p = Path(root) / src["file"]
+        if not p.exists():
+            out.append(f"{name}: {src['file']} is not under {root}")
+        elif not file_matches(src, p.read_bytes()):
+            out.append(f"{name}: {src['file']} no longer starts with the {src['to']:,} bytes the ledger holds of it")
+    return out
+
+
+def account_info(venue: str, body: dict, pause: float = 0.7, tries: int = 6, sleep: Callable[[float], None] = time.sleep) -> object:
+    """A read of a venue's public info endpoint for an account's history, a 429 or server error waited out as info() does. Reads only.
+    Mainnet goes through info() itself, which meters the rate limit shared with the hourly tasks; the testnet has its own."""
+    if venue == "mainnet":
+        return info(body, pause=pause, tries=tries, sleep=sleep)
+    for i in range(tries):
+        sleep(pause)
+        try:
+            return json.loads(_http(VENUE_INFO[venue], body))
+        except urllib.error.HTTPError as e:
+            if (e.code == 429 or e.code >= 500) and i < tries - 1:
+                sleep(30 * (i + 1))
+                continue
+            raise
+
+
+def check_accounts(sources: Dict[str, dict], fetch: Callable = None, unchecked: Optional[List[str]] = None) -> List[str]:
+    """Each account's whole recorded span read again from the venue: a row the venue has that the ledger left out, or one the ledger has that
+    the venue does not, fails. The venue serves only an account's most recent fills (10,000 at the time of writing): older ones cannot be
+    checked here and are left out of the comparison. A history the venue does not answer for is not a failure of the ledger: it goes into
+    unchecked (when given) and is printed apart, so a testnet outage cannot rule out a registered book's verdict."""
+    fetch = fetch or account_info
+    out = []
+    for name, src in sorted(sources.items()):
+        if "venue" not in src or src["to_ms"] <= src["from_ms"]:
+            continue
+        for kind in ACCOUNT_TYPES:
+            try:
+                got = {row_key(kind, r): r for r in account_rows(fetch, src["venue"], kind, src["address"], src["from_ms"], src["to_ms"], pages=100_000)}
+            except urllib.error.HTTPError as e:                # the venue refused the question itself: not an outage, a problem
+                if e.code == 429 or e.code >= 500:
+                    if unchecked is not None:
+                        unchecked.append(f"{name}: its {kind} could not be read from the venue (HTTP {e.code}), so it is not checked online")
+                else:
+                    out.append(f"{name}: the venue refused to list its {kind} (HTTP {e.code})")
+                continue
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                if unchecked is not None:
+                    unchecked.append(f"{name}: its {kind} could not be read from the venue ({type(e).__name__}), so it is not checked online")
+                continue
+            mine = src["rows"][kind]
+            oldest = min((int(r["time"]) for r in got.values()), default=None)
+            capped = kind == "fills" and len(got) >= FILLS_SERVED                # the venue stopped serving older fills: those cannot be checked
+            for k, r in mine.items():
+                if k not in got and not (capped and int(r["time"]) < oldest):
+                    out.append(f"{name}: a {kind} row at {r['time']} is in the ledger but not in the venue's history")
+            for k, r in got.items():
+                if k not in mine:
+                    out.append(f"{name}: the venue lists a {kind} row at {r['time']} that the ledger left out")
+    return out
+
+
+def held_heads(path: Path) -> List[Tuple[int, str]]:
+    """The heads someone else kept: an older ledger.jsonl (each of its lines), or text with "seq hash" pairs, such as the "Newest line" line."""
+    raw = Path(path).read_bytes()
+    if raw.lstrip().startswith(b"{"):
+        raw = raw[:raw.rfind(b"\n") + 1]                       # a copy taken mid-write: its part-written last line is no head
+        return [(i, line_hash(x)) for i, x in enumerate(y for y in raw.split(b"\n") if y)]
+    return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"(\d+)\D{1,12}?([0-9a-f]{64})", raw.decode("utf-8", "replace"))]
+
+
+def held_problems(hashes: List[str], held: List[Tuple[int, str]]) -> List[str]:
+    out = []
+    for seq, h in held:
+        if seq >= len(hashes):
+            out.append(f"held line {seq} ({h[:16]}...) is not in this ledger, which ends at line {len(hashes) - 1}: it was cut back")
+        elif hashes[seq] != h:
+            out.append(f"held line {seq} ({h[:16]}...) differs from this ledger's line {seq}: it was rewritten, started again, or this is another fork")
+    if not held:
+        out.append("the held file names no line")
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ RFC 3161 time-stamps
@@ -889,12 +1125,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folder", nargs="?", default="state/ledger")
     p.add_argument("--online", action="store_true", help="check Bitcoin blocks, and funding and prices against Hyperliquid's public data")
+    p.add_argument("--held", action="append", default=[], metavar="FILE", help="heads kept by someone else (seq hash lines, or an older ledger.jsonl): each must be in this chain")
+    p.add_argument("--files", metavar="ROOT", help="also check each recorded file, as it is now under ROOT, still starts with what the ledger holds")
     x = p.parse_args(argv)
     r = replay(Path(x.folder))
     a = anchors(Path(x.folder), r["hashes"], x.online)
     bad = r["problems"] + a["problems"] + coverage_problems(a) + check_inputs(Path(x.folder), r["entries"])
+    for f in x.held:
+        bad += held_problems(r["hashes"], held_heads(Path(f)))
+    if x.files:
+        bad += check_files(r["sources"], Path(x.files))
+    unchecked: List[str] = []
     if x.online and r["entries"]:
-        bad += check_funding(r["entries"]) + check_prices(r["entries"], r["registry"])
+        bad += check_funding(r["entries"]) + check_prices(r["entries"], r["registry"]) + check_accounts(r["sources"], unchecked=unchecked)
     stamped = sum(c is not None for c in a["covered"])
     unverified = sum(c is None and p is not None for c, p in zip(a["covered"], a["parsed"]))
     late = sum(1 for c, e in zip(a["covered"], r["entries"]) if not in_time(c, e["t"]))
@@ -907,15 +1150,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"The code that sets the targets changed at lines {', '.join(map(str, changed))}: compare each line's code hashes to see which files")
     if not x.online:
         print("Run with --online to check the Bitcoin blocks, and the funding and prices against Hyperliquid's public data.")
+    for name, src in sorted(r["sources"].items()):
+        if "file" in src:
+            n = src["text"].count(b"\n")
+            what = f"{src['file']}, its first {src['pin_to']:,} bytes pinned by hash, then {len(src['text']):,} bytes, {n:,} lines"
+        else:
+            what = f"{src['venue']} account {src['address'][:6]}...{src['address'][-4:]}, {len(src['rows']['fills'])} fills, {len(src['rows']['funding'])} funding, " \
+                   f"{len(src['rows']['transfers'])} transfers to {dt.datetime.fromtimestamp(src['to_ms'] / 1000, dt.timezone.utc):%Y-%m-%d %H:%M}Z"
+        print(f"Recorded {name}: {what}, in {src['records']} lines" + (f"; the file was changed after being recorded, and recorded again whole, at lines {', '.join(map(str, src['changed']))}" if src.get("changed") else ""))
     for line in board({**r, "problems": bad}, a):           # any failed check, online ones too, rules out a CANDIDATE
         print(line)
+    for u in unchecked:
+        print("UNCHECKED", u)
     for b in bad[:50]:
         print("PROBLEM", b)
     if len(bad) > 50:
         print(f"... and {len(bad) - 50} more")
     if r["hashes"]:
         print(f"Newest line: {len(r['hashes']) - 1}, hash {r['hashes'][-1]}. Whoever judges the record keeps this; any ledger shown later must contain it")
-    print("PASS" if not bad else "FAIL")
+    print(("PASS" + (f" ({len(unchecked)} account histories UNCHECKED)" if unchecked else "")) if not bad else "FAIL")
     return 0 if not bad else 1
 
 

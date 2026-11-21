@@ -1900,8 +1900,11 @@ def shadow_only_pass(runner_name: str, kw: dict, run_fn: Callable, state: Path, 
         out.update(status="tripped", reason=f"a limit tripped in a shadow-only pass: {risk_after['tripped']}; the shadow's legs were flattened")
     after = hx._load(state / "last_run.json")
     if after:                                                      # the account's part has not traded: its schedule and records stand
-        hx._save(state / "last_run.json", {**after, "last_traded": last.get("last_traded"), "extra_applied": last.get("extra_applied", {}),
-                                           "exits_due": last.get("exits_due", {}), "shadow_only": now.isoformat()})
+        kept = {**after, "last_traded": last.get("last_traded"), "extra_applied": last.get("extra_applied", {}),
+                "exits_due": last.get("exits_due", {}), "shadow_only": now.isoformat()}
+        if "as_of_traded" in after:                                # audit S02 (switch on): the account has not traded this as_of
+            kept["as_of_traded"] = last.get("as_of_traded")
+        hx._save(state / "last_run.json", kept)
     return out
 
 
@@ -2209,6 +2212,9 @@ def main(argv=None) -> int:
     last_kind: Optional[str] = None
     r: dict = {}
     while True:
+        if loop:                                                   # audit Y06, owner's switch only: the day's rebuild still running, wait for it
+            from ..fund import close_timing                        # (to HH:50 at most) rather than trade yesterday's file; still one pass
+            close_timing.wait_for_targets()
         try:
             r = one_pass(post=http_keepalive.post, reuse_exchange=loop)
             print(pd.Timestamp.now(tz="UTC").isoformat(), json.dumps({k: r.get(k) for k in ("status", "trigger", "failed", "equity", "reason", "testnet")}, default=str), flush=True)

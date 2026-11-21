@@ -33,3 +33,13 @@ return Fill(o.coin, False, error="halted: HALT refuses opening orders, reduction
 mainnet.py `make_exchange.check`, for `kind == "order"`: every entry whose `t` is a plain limit must have `c` starting with
 `ORDER_PREFIX + xs.host_tag()`; trigger entries already need an own stop id (trigger_refusal). Otherwise raise
 "refusing an order without this machine's client id".
+
+## Audit top-15 #13 (M1, the kill switch's exit band, the funding stop at 5x): in code, OFF
+
+Not drafted here before; the audit row pointed here. Each is now in code behind its switch in `apex/live/oms_switches.py` (values and evidence
+beside each), with tests in `tests/test_oms_fresh_exit_funding.py`. With the three switches False nothing changes. Turning one on is the owner's go.
+- `FRESH_MID` (M1): `MainnetVenue.fresh` re-reads allMids for an order whose mid is older than `MID_MAX_AGE_S` (10 s), counted from the read itself,
+  and prices it there; an opening keeps the 100 bp band against its planned mid; no new price: an opening is a `STALE_SKIP`, a close goes as before.
+- `EXIT_BAND` (guardrail 5, E12): `stack_exec.exit_band` for a flatten's closes on mainnet: 0.5 %, then 2 %, then 5 % for each 15 minutes that
+  closes under half of what was open; record `exit_band.json` in the book's folder.
+- `FUNDING_STOP_BY_LEVERAGE` (guardrail 3): the funding stop's threshold over the pass's carry multiplier (0.02 %/h at 5x, 0.033 %/h at 3x).

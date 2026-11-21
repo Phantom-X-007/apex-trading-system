@@ -210,10 +210,26 @@ def _same_qty(a: float, b: float) -> bool:
     return abs(a - b) <= 1e-9 * max(abs(a), abs(b), 1e-12)
 
 
-def fresh(rest: dict, want: Stop, mid: float, pct: float) -> bool:
-    """A resting stop that still serves: the right side, the position's size, and set at a mid within a quarter of the distance of today's."""
+def trail_on(cfg) -> bool:
+    """Audit E05 (2026-11-21; risk committee 1.1, guardrail 4): the owner's switch for stops that never move away from the price. Only the
+    JSON value true, as switched_on. Off: a stop is set again whenever the mid moves a quarter of its distance either way, as before."""
+    return isinstance(cfg, dict) and cfg.get("exch_stop_trail") is True
+
+
+def tighter(side: int, a: float, b: float) -> float:
+    """Of two triggers for a stop on this side, the one nearer the price: a sell stop (a long's) the higher, a buy stop (a short's) the lower."""
+    return max(a, b) if side == SELL else min(a, b)
+
+
+def fresh(rest: dict, want: Stop, mid: float, pct: float, trail: bool = False) -> bool:
+    """A resting stop that still serves: the right side, the position's size, and set at a mid within a quarter of the distance of today's.
+    trail: the price moving against the position never sets it again; it is set again only when today's stop would be nearer the price
+    by more than that quarter (a trailing stop), so a slow move against the leg meets the stop instead of carrying it along."""
     if rest["side"] != want.side or not _same_qty(rest["qty"], want.qty) or not rest["trigger"] > 0:
         return False
+    if trail:
+        gain = (-want.side) * (float(want.trigger) - float(rest["trigger"])) / float(mid)     # > 0: today's stop is nearer the price
+        return gain <= pct * REANCHOR_SHARE + 1e-12
     return moved(rest["trigger"], want.side, mid, pct) <= pct * REANCHOR_SHARE + 1e-12
 
 
@@ -415,7 +431,8 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
         if w is None:
             out["notes"].append(f"{coin}: no price or a size that rounds to zero; what rests is left as it is")
             continue
-        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), cp) and not is_legacy_stop(r["cloid"])]     # a legacy stop is replaced, then cancelled
+        trail = on and trail_on(cfg)
+        good = [r for r in rest.get(coin, []) if fresh(r, w, float(mid), cp, trail) and not is_legacy_stop(r["cloid"])]     # a legacy stop is replaced, then cancelled
         if good:
             out["kept"].append(coin)
             rej.pop(coin, None)
@@ -424,6 +441,13 @@ def sync(venue, positions: Mapping[str, float], mids: Mapping[str, float], cfg: 
             if extra:                                  # a second stop for one position: one is enough
                 cancel(coin, extra)
             continue
+        same = [float(r["trigger"]) for r in rest.get(coin, []) if trail and r["side"] == w.side and float(r["trigger"] or 0) > 0]
+        if same:                                       # a new size, or a stop nearer the price: never further away than what rests
+            t = w.trigger
+            for x in same:
+                t = tighter(w.side, t, x)
+            if t != w.trigger:
+                w = Stop(w.coin, w.side, w.qty, t, stop_cloid(w.coin, w.side, w.qty, t))
         back = _held_back(rej, w, now)
         if back:
             out["failed"][coin] = back

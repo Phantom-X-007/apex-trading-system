@@ -121,7 +121,7 @@ def build(folder: Path, online: bool = False) -> dict:
     inputs = lv.check_inputs(folder, r["entries"])
     venue: List[str] = []
     if online and r["entries"]:
-        venue = lv.check_funding(r["entries"]) + lv.check_prices(r["entries"], r["registry"])
+        venue = lv.check_funding(r["entries"]) + lv.check_prices(r["entries"], r["registry"]) + lv.check_accounts(r.get("sources") or {})
     stamp_bad = a["problems"] + lv.coverage_problems(a)
     bad = r["problems"] + stamp_bad + inputs + venue           # what ledger_verify.main counts: any one rules out a CANDIDATE
     verifies = not bad

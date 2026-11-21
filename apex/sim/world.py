@@ -535,11 +535,32 @@ class World:
                     pass
 
     def fsync(self, fd: int) -> None:
+        """Remembers the fsynced size of the file behind fd, so a power cut cannot take it away. Linux names the file through /proc; Windows
+        and macOS have no /proc, and until the audit of 2026-11-21 nothing was remembered there: every power cut then cut fsynced records
+        back to their size at the last start (the PC's seed 3 'foreign_undetected': SENT lost the records of orders that had gone, so their
+        fills read as another machine's). There the file is found by its identity (st_dev, st_ino) under the world's folder."""
         try:
-            path = os.readlink(f"/proc/self/fd/{fd}")
-            self._durable[path] = os.fstat(fd).st_size
+            st = os.fstat(fd)
         except OSError:
-            pass
+            return
+        try:
+            path: Optional[str] = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            path = self._path_of(st)
+        if path:
+            self._durable[path] = st.st_size
+
+    def _path_of(self, st: os.stat_result) -> Optional[str]:
+        if not getattr(st, "st_ino", 0):
+            return None
+        for f in Path(self.root).rglob("*"):
+            try:
+                s2 = f.stat()
+            except OSError:
+                continue
+            if s2.st_ino == st.st_ino and s2.st_dev == st.st_dev and f.is_file():
+                return str(f)
+        return None
 
     def _maybe_twin(self, p: Proc) -> None:
         if not p.main or not self.twins or self.clock.t - self.t0 < self.twins[0][0]:

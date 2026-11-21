@@ -3,7 +3,8 @@
 # mainnet loop goes quiet (it reads state files and sends alerts; no key). Two more only where the owner asked for them with a RUN
 # file: the full-rate quote recorder and the paper twin executor (both public data, no key).
 # They used to live in a window the owner kept open, so a restart of the PC ended them without a word (2026-11-11, 05:44).
-# Safe to run any number of times: a loop that is already running is left alone. Testnet only; there is no mainnet path in any of them.
+# Safe to run any number of times: a loop that is already running is left alone. Testnet only, except one opt-in: restart_on_boot (below)
+# restarts an armed mainnet loop through the owner's own launcher, under HALT.
 #
 # The testnet account and key are read from state\testnet\run.ps1 (git-ignored), the same lines the owner already keeps there.
 # They are set in this process only, inherited by the loop it starts, and stored nowhere else.
@@ -173,8 +174,42 @@ if (-not $handedOver -and -not (Running "apex.live.fast_watch --loop" "fast_watc
 }
 
 # Always on: it does nothing until mainnet is armed, and then it is the only thing on this PC that notices the mainnet loop has gone
-# quiet for 12 minutes (2026-11-17). It must not be the mainnet loop itself, and this script never starts that one.
+# quiet for 12 minutes (2026-11-17). It must not be the mainnet loop itself; that one is started below only with restart_on_boot on.
 if (-not (Running "apex.live.quiet_alert --loop" "quiet_alert")) { Launch "apex.live.quiet_alert --loop" "logs\quiet_alert.log" }
+
+# Opt-in (audit Y13, 2026-11-21): with "restart_on_boot": true in state\mainnet\config.json, an armed mainnet loop that is not running
+# (a reboot, a crash, a closed window) is started again through the owner's own launcher, state\mainnet\run.ps1, which this script runs
+# and never reads. apex.live.restart_on_boot decides (exit 0: due; it checks the switch, ARMED on this machine, the launcher, and that the
+# loop is not running: its lock, then its command line). This script still never names the real-money loop. The loop it starts sees
+# APEX_MAINNET_RESTARTED and comes back under HALT: limits and FLATTEN run, nothing new opens. Off: never started here.
+if (-not $handedOver) {
+    # The switch first: with it off this block looks at nothing more and can stop nothing else in this script.
+    try {
+        $before = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"             # PowerShell 5.1 turns any stderr line into a stop
+        # Never assign $LASTEXITCODE here: in a -File script that makes a script-scope copy that shadows the automatic variable, and every
+        # later Running call would read $null and throw (review, 2026-11-21). A python that cannot start throws, and the catch below logs it.
+        try { $why = & $python -m apex.live.restart_on_boot due 2>$null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
+        if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed (exit $code): $why" }
+        if ($code -eq 0) {
+            # A hidden launcher this script started that is still running without the loop's lock (it waits on something before python
+            # starts): never a second one, which would pile up a launcher every 15 minutes. The owner's own window ("APEX Mainnet.bat",
+            # powershell -NoExit) is not counted: it stays open after its loop crashed, and its live loop would hold the lock anyway.
+            $launchers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' or Name='pwsh.exe'" |
+                Where-Object { $_.CommandLine -and $_.CommandLine -match 'state\\mainnet\\run\.ps1' -and $_.CommandLine -notmatch '-NoExit' })
+            if ($launchers.Count -gt 0) {
+                Note "mainnet restart due, not started: a launcher is already running (PID $($launchers[0].ProcessId)) without the loop's lock"
+            } else {
+                $line = "powershell -NoProfile -ExecutionPolicy Bypass -File state\mainnet\run.ps1 >> logs\mainnet_loop.log 2>&1"
+                try {
+                    $env:APEX_MAINNET_RESTARTED = "keepalive"
+                    Start-Process cmd.exe -WindowStyle Hidden -WorkingDirectory $root -ArgumentList "/c", $line
+                } finally { Remove-Item -LiteralPath "Env:APEX_MAINNET_RESTARTED" -ErrorAction SilentlyContinue }
+                Note "started the mainnet launcher (restart_on_boot): $why"
+            }
+        }
+    } catch { Note "mainnet restart not tried: $($_.Exception.GetType().Name)" }
+}
 
 # Handed over: the server records the outcome feeds and full-rate quotes and makes the daily checks and the evidence copy. This PC stops
 # here; only the quiet-loop watcher above is left (it does nothing unless this PC is armed).
