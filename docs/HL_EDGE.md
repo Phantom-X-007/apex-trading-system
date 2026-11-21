@@ -5872,3 +5872,34 @@ Trial count goes to 314.
 - **`orthogonal_factors` (143, cluster 312) FAILS development** (`2023-06-13..2025-06-30`, 749 days): net Sharpe `0.3973` (ann return `+9.95 %`, max DD `31.77 %`, NW lag-7 t `0.591`, DSR@314 `0.0007`, double-cost Sharpe `0.2919`, 1d-late Sharpe `0.3692`, beats control `-0.5954 ± 0.3264` by `+3.04 sd`, ann turnover `26.77x`). Positive at double cost and 1d late, and beats its permutation control strongly, but misses the 0.75 Sharpe / 20 % DD / t >= 2.0 bars standalone. **Holdout (`2025-07-01..2026-09-30`) stays unopened.**
 - **`core_netted_combo` (144, cluster 313) FAILS development** (`2024-02-01..2025-11-30`, 669 days): net Sharpe `0.7908` (ann return `+10.23 %`, max DD `16.07 %`, NW lag-7 t `1.095`, DSR@314 `0.0059`, double-cost Sharpe `0.5325`, 1d-late Sharpe `0.5849`, turnover reduction from cross-sleeve netting `25.46 %`). Clears the 0.75 Sharpe, double-cost, 1d-late, netting-reduction, and beat-component-average (`0.3901`) bars, but misses `max_dd < 15 %` (by 1.07 pp) and `newey_west_t >= 2.0` over the 1.83-year dev window. **Holdout (`2025-12-01..2026-09-30`) stays unopened.** Important finding: cross-sleeve netting + orthogonal factors turned the exact `2024-02..2025-11` carry-loss regime from `-12.6 %/yr` (`cap_study` 5 % cap) to `+10.23 %/yr` net (double-cost Sharpe `+0.53`).
 - **`carry_maker24` (145, cluster 314) FAILS real-tape bar** (13 days, 258 coin-day windows across 10 coins × 2 sides on real `data/hl/tape/{bbo,trades}`): mean savings `-0.189 bp` (`t = -0.246`), **median savings `+5.149 bp`**, maker ratio `1.000`, mean passive IS `7.139 bp` vs taker IS `6.949 bp`, buy mean `-2.745 bp`, sell mean `+2.366 bp`. Fails `mean_savings_bp > 1.5`, `t >= 2.0`, and positive mean on both sides. **Microstructure lesson:** naive 15 bp reprice chasing on passive ALO orders saves `+5.15 bp` on the median window, but right-tail adverse selection / price runaways (especially on buys during fast rallies) wipe out the mean. Any future maker algorithm must cap chase distance or abort/cross early on adverse mid drift rather than blindly chasing 24 reprices.
+
+---
+
+## 146. `spot_perp_basis_resid` — Cross-Sectional Unclamped Perp-Spot Basis Residual (Cluster 315, registered 2026-11-21 before any run)
+
+- **Engine:** `apex/strategies/spot_perp_basis.py` (`BasisResidConfig(basis_window=7, top_n=100, vol_floor_usd=5e5, max_coin=0.05, tranches=7)`), run via `apex/strategies/run_alpha_wave2.py`.
+- **Mechanism:** Perp funding is clamped flat at `+0.01 %/8h` whenever basis sits inside `±5 bp`, erasing cross-sectional discrimination on 60–80 % of coin-days. Computing 7-day mean unclamped log basis `ln(P_perp / P_spot)` across overlapping `data/universe` ∩ `data/binance_spot` (474 coins, delisted included, causally scale-filtered `|median_30d| < 0.05`) and cross-sectionally residualizing against 7-day funding isolates pure spot-borrow-constraint and arbitrage-friction dislocation orthogonal to clamped carry.
+- **Costs:** 4.5 bp taker + 2/6 bp tiered slippage + perp funding paid + 100 bp causal delist penalty.
+- **Split:** Development `2022-03-01..2024-12-31`; locked holdout `2025-01-01..2026-09-30` (100 % unread for spot-perp basis), opened once via `HoldoutGuard` ONLY if development passes all bars.
+- **Development bar:** net Sharpe >= 0.75, NW lag-7 t >= 2.0, 2x-cost > 0, 1d-late > 0, beats 50-draw permutation control by >= +2 sd, max DD < 20 %, `|corr(carry)| < 0.40`. Holdout bar: Sharpe >= 0.50, 2x-cost > 0, 1d-late > 0, max DD < 20 %.
+- **One cluster, one trial.**
+
+## 147. `xyz_clientele_tug` — Intraday-vs-Overnight Clientele Spread on `xyz:` Single-Stock Perps (Cluster 316, registered 2026-11-21 before any run)
+
+- **Engine:** `apex/strategies/xyz_clientele_tug.py` (`ClienteleConfig(lookback=20, vol_floor_usd=5e7, max_coin=0.05, tranches=5, side_bp=10.0)`), run via `apex/strategies/run_alpha_wave2.py`.
+- **Mechanism:** Lou, Polk & Skouras (2019, JFE) clientele segmentation on 70 `xyz:` single stocks (`data/events/stocks/*.parquet`, 2007–2026; `open` and `raw` columns never previously read in HL_EDGE 1–145). Strictly dividend-hygienic decomposition `r_id = ln(raw / open)`, `r_on = ln(close_t / close_{t-1}) - r_id`; long top third / short bottom third by trailing 20-session `sum(r_id - r_on)`, inverse-vol weighted, dollar-neutral + causal 60d SPY-beta-neutral, 5 % cap, 5-day staggered tranches.
+- **Costs:** Primary bar uses full standard builder taker + slippage (`10.0 bp/side`) + symmetric `5.48 %/yr` funding; growth-mode (`3.0 bp/side`) and asymmetric conservative funding stress (`10 %/yr` long / `0 %` short) printed alongside.
+- **Split:** Development `2007-01-03..2018-12-31` (12 years); locked holdout `2019-01-01..2026-09-30` (7.75 years, 100 % unread), opened once via `HoldoutGuard` ONLY if development passes all bars.
+- **Development bar:** net Sharpe >= 0.75, NW lag-7 t >= 2.0, 2x-cost > 0, 1d-late > 0, beats 50-draw permutation control by >= +2 sd, max DD < 20 %. Holdout bar: Sharpe >= 0.50, 2x-cost > 0, 1d-late > 0, asymmetric 10 %/yr long-funding stress > 0, max DD < 20 %.
+- **One cluster, one trial.**
+
+## 148. `l1_qp_netted` — Transaction-Cost-Aware L1-Penalized Ledoit-Wolf QP (Cluster 317, registered 2026-11-21 before any run)
+
+- **Engine:** `apex/strategies/l1_qp_optimizer.py` (`QPConfig(cov_window=90, beta_window=60, gamma=12.0, lambda_tc=2.5, max_coin=0.05, max_gross=1.0, max_beta=0.10)`), run via `apex/strategies/run_alpha_wave2.py`.
+- **Mechanism:** Replaces naive diagonal `1/vol` + post-hoc clipping + scalar deadband with exact strictly-convex Garleanu-Pedersen / Boyd L1-cost-penalized Ledoit-Wolf QP over APEX's existing carry + trailing-dilution alpha on `data/universe` + `data/unlocks`, solved deterministically via FISTA against exact mainnet pilot constraints (`|w_i| <= 5 %`, dollar-neutral, BTC-beta band, per-coin cost tiers `6.5 / 10.5 bp`).
+- **Baseline:** Exact equal-risk netted `carry + dilution` top/bottom-third book at identical 5 % cap, 7-tranche glide, and `net_band(0.0025)` (C190) on identical universe, dates, and costs.
+- **Split:** Development `2022-03-01..2024-12-31`; holdout `2025-01-01..2026-09-30` (seen by carry/unlocks, so pass earns forward paper confirmation only), opened once via `HoldoutGuard` ONLY if development passes all bars.
+- **Development bar:** QP Sharpe >= 1.50, Sharpe delta >= +0.15 over baseline, NW lag-7 t >= 2.0 on daily return differential, strictly lower max DD (< 15 %), strictly lower annual turnover, 2x-cost > 0, 1d-late > 0.
+- **One cluster, one trial.**
+
+Trial count goes to 317.

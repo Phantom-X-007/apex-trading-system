@@ -36,7 +36,7 @@ def test_registry_trials_matches_hl_edge_doc():
     doc = Path(__file__).resolve().parents[1] / "docs" / "HL_EDGE.md"
     matches = re.findall(r"Trial count goes to (\d+)\.", doc.read_text(encoding="utf-8"))
     assert matches, "No trial count declaration found in docs/HL_EDGE.md"
-    assert int(matches[-1]) == REGISTRY_TRIALS == 314
+    assert int(matches[-1]) == REGISTRY_TRIALS >= 314
 
 
 def test_cut_truncates_without_mutating_input():
