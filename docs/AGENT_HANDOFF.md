@@ -886,3 +886,19 @@ Worktree: `C:\Users\User\apex-work-lead`, branch `lead/hardening-20261121` off `
   1. Switch GitHub default branch from `main` to `feat/agent-desk` (note: `main` is now synced to `feat/agent-desk`, no longer 2 weeks behind).
   2. Reply to Nino on Issue #1 (confirming zero auto-pull on PC, synced `main`, and owner's yes/no on Nino's paper twin + read-only `data/hl` snapshot).
   3. Complete manual UI clicks in `docs/MULTI_PROVIDER_SETUP.md` (privacy opt-outs, ChatGPT local project + Import sync, Claude Code `/plugin install codex@openai-codex`, MemoryPlugin MCP + Chrome extension, Google Drive for desktop install).
+
+## 2026-11-21 (Lead Dev / Antigravity): Default Branch -> `feat/agent-desk`, Issue #1 Reply, PR #9 Merged, and Sprint 4 Hardening (PR #11)
+
+- **GitHub & Team Coordination (Owner-Approved):**
+  - Switched GitHub repository default branch from `main` to `feat/agent-desk` (`main` stays synced identically to `feat/agent-desk`).
+  - Posted owner-approved reply to Nino on Issue #1 (`issuecomment-7060753192`): confirmed default branch switch, zero auto-pull on PC, paper twin keep-running + read-only `data/hl` coordination, PR #2 merged, PR #6's 4 CI regressions fixed in PRs #8 & #10, and PR #9 verification.
+  - Verified Nino's **PR #9** (`t3/research-correctness-fixes`: S03, S04, S06, V05) on Windows (`82 passed in 22.00s`), merged to `feat/agent-desk` (`a07f900`), fast-forwarded `main`, and pulled onto PC checkout.
+- **Sprint 4 Audits & Monitors (`lead/sprint4-audits-a10-a15-y12-y14-v09-v10`, PR #11):**
+  - **A10** (`apex/app/server.py`, `apex/app/controls.py`): added `rotate_owner_token()` and owner control `phone` `value="rotate_owner"` (requires typed phrase `"ROTATE OWNER LINK"`, atomically replaces `state/app/token`, updates live `App.token` in memory so lost phone sessions return `401` immediately, never leaks tokens into `audit.jsonl`).
+  - **A15** (`apex/app/stream.py`, `apex/app/apex2_data.py`, `apex/app/server.py`): reserved `OWNER_RESERVED_SLOTS = 2` of `8` SSE slots and `VIEWER_CANDLE_RESERVE = 3` of `8/min` candle reads exclusively for the owner so team tabs cannot starve owner charts or live stream.
+  - **Y12** (`scripts/hl_tick.py`): added single-instance `hl_tick.lock` (with stale recovery) and `PASS_DEADLINE_S = 50 min` guard recording `skipped_deadline` in `hl_tick.json`.
+  - **Y14** (`apex/hl_status.py`): added `api_wallet_expiry_lines` alerting 14 days before `state/mainnet/config.json`'s `agent_expires` date (and critically once expired).
+  - **V09** (`apex/venue_profiles.py`, `apex/vol_premium.py`): pinned `vol_premium.REGISTERED_FEE_BP = 5.0` so HL_EDGE 118 stays invariant, and updated Deribit profile to accurate `1.5 bp` maker / `3.5 bp` taker + continuous funding / inverse margin notes.
+  - **V10** (`apex/funding_monitor.py`): pure read-only weekly funding-capture vs model-expected decay & compression monitor with per-coin shortfall ranking.
+  - Verified: `test_sprint4_audits.py` (`6 passed`) + affected existing suites (`test_app`, `test_phone_app`, `test_stream`, `test_stream_viewer`, `test_hl_tick`, `test_hl_status`, `test_venue_profiles`, `test_vol_premium`, `test_adl` = `175 passed`): **`181 passed, 0 failed`**.
+- **Next queued once Nino opens/readies remaining PRs (`t3/emergency-stop-fixes-v2`, `t3/fix-live-target-trading-delay`, PR #3 `t3/honest-bars-testnet-record`, PR #6 `t3/github-pytest-workflow`):** verify on Windows, merge cleanly, then execute remaining live-path wiring in `docs/pending/SPRINT3_WIRING_PLAN.md` (`mainnet.py`, `stack_testnet.py`, `hl_core_exec.py`, `stack_exec.py`, `hl_shadow.py`, `app/data.py`).

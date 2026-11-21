@@ -28,8 +28,32 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 HEALTH = ROOT / "state" / "fund" / "health.json"      # fund_tick's health file: apex.hl_status reads failed_steps from it (step_lines)
 LAST_PASS = ROOT / "state" / "fund" / "hl_tick.json"  # this loop's own last pass, for the healthcheck
+LOCK = ROOT / "state" / "fund" / "hl_tick.lock"       # Audit Y12: single-instance lock so overlapping server ticks never collide
+LOCK_STALE_S = 55 * 60
+PASS_DEADLINE_S = 50 * 60                             # Audit Y12: overall pass deadline leaving room for next hour's limits
 ESTATE_BUDGET_S = 120       # the estate step's reads stop here (as fund_tick's): it runs before the stack passes
 SCORING_LIMIT_S = 45 * 60    # a normal pass takes about 15 minutes. This leaves room for it and still reaches the next hour's limits on time
+
+
+def acquire_lock(lock_path: Path = LOCK, stale_s: float = LOCK_STALE_S) -> bool:
+    """Audit Y12: non-blocking atomic lock file with stale-lock recovery (matching fund_tick.py)."""
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {_now_iso()}".encode("utf-8"))
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > stale_s:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            return False
+    return False
 
 
 def seconds_to_next(now: pd.Timestamp, minute: int = 6, second: int = 30) -> float:
@@ -340,13 +364,20 @@ def note_step(label: str, error: BaseException = None, health: Path = None) -> N
         print("step record not written:", type(e).__name__, flush=True)
 
 
-def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Path = None) -> Dict[str, bool]:
+def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Path = None, deadline_s: float = None) -> Dict[str, bool]:
     done = {}
     took: Dict[str, float] = {}            # seconds each step took (audit Y02): the only record of where an hour went
+    skipped_deadline = []
     started = _now_iso()
     t_pass = time.monotonic()
     print(f"--- {started} hl tick", flush=True)
     for label, fn in steps.items():
+        if deadline_s is not None and (time.monotonic() - t_pass) >= deadline_s:
+            print(f"{label} skipped: pass deadline {deadline_s:.0f}s exceeded", flush=True)
+            done[label] = False
+            skipped_deadline.append(label)
+            note_step(label, TimeoutError(f"hl_tick pass deadline ({deadline_s:.0f}s) exceeded"), health)
+            continue
         t_step = time.monotonic()
         try:
             print(label, json.dumps(fn(), default=str)[:800], flush=True)
@@ -363,7 +394,7 @@ def once(steps: Dict[str, Callable] = STEPS, health: Path = None, last_pass: Pat
     try:
         _write_json(LAST_PASS if last_pass is None else Path(last_pass),
                     {"started": started, "at": _now_iso(), "failed": sorted(k for k, ok in done.items() if not ok),
-                     "steps_s": took, "total_s": round(time.monotonic() - t_pass, 1)})
+                     "skipped_deadline": skipped_deadline, "steps_s": took, "total_s": round(time.monotonic() - t_pass, 1)})
     except Exception as e:
         print("last pass not written:", type(e).__name__, flush=True)
     return done
@@ -382,10 +413,22 @@ if __name__ == "__main__":
     a.add_argument("--loop", action="store_true")
     x = a.parse_args()
     if not x.loop:
-        ok = all(once().values())
-        print("heartbeat", heartbeat(), flush=True)
-        sys.exit(0 if ok else 1)
+        if not acquire_lock():
+            print("another hl_tick pass is already running; skipped", flush=True)
+            sys.exit(0)
+        try:
+            ok = all(once(deadline_s=PASS_DEADLINE_S).values())
+            print("heartbeat", heartbeat(), flush=True)
+            sys.exit(0 if ok else 1)
+        finally:
+            LOCK.unlink(missing_ok=True)
     while True:
-        once()
-        print("heartbeat", heartbeat(), flush=True)
+        if acquire_lock():
+            try:
+                once(deadline_s=PASS_DEADLINE_S)
+                print("heartbeat", heartbeat(), flush=True)
+            finally:
+                LOCK.unlink(missing_ok=True)
+        else:
+            print("another hl_tick pass is already running; skipped", flush=True)
         time.sleep(seconds_to_next(pd.Timestamp.now(tz="UTC")))
