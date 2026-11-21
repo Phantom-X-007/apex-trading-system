@@ -4,7 +4,8 @@ stated time of that delisting. Registration: docs/pending/triage_futures_delist_
 any return around one read.
 
 python -m apex.futures_delist fetch                 catalogs 161 and 49 (titles), the bodies of the futures delisting notices, and the
-                                                    hourly archive klines the events and controls need (network; cached, a rerun resumes)
+                                                    hourly archive klines and monthly fundingRate files the events and controls need
+                                                    (network; cached, a rerun resumes)
 python -m apex.futures_delist count                 eligible events by period, the share with no parsable time, the premise checks; reads
                                                     no return; writes reports/futures_delist_count.txt
 python -m apex.futures_delist run                   the count, then development (events released 2022-03-01..2024-12-31);
@@ -102,6 +103,14 @@ FUNDING_GAP_MAX = 0.02
 SPILL = pd.Timedelta(days=1) + HOLD_MAX + 2 * LATE     # the last hour a period's events can read after its last release day
 ROWS = dn.ROOT / "futures_delist_rows.json"
 FUNDING_RAW = Path("data/funding_raw")
+# 2026-11-21, after the PC run refused on 2 of 66 development legs without funding (no return read): `fetch` also reads Binance's monthly
+# fundingRate archive (cap_switch's URL and parser, the source data/funding_raw is built from) for every symbol-month the bars need, so the
+# settlement record covers the delisted symbols and months data/funding_raw lacks (it starts 2023-01 and holds only data/universe's names).
+FUNDING_ARCHIVE = Path("data/futures_delist/funding")
+# PROPOSED, NOT IN FORCE (docs/pending/triage_futures_delist_unwind.md, 2026-11-21): a bar with no record whose month the archive has a
+# file for, listing settlements but none in that bar, is charged zero because no settlement occurred. A month with no file stays missing.
+# Turned on only by the main agent, in a commit that records the amendment, before any return is read.
+ZERO_WHEN_ARCHIVE_LISTS_NONE = False
 HL_D1 = Path("data/hl/d1")
 REPORTS = Path("reports")
 OPENED = REPORTS / "futures_delist_holdout_opened.txt"
@@ -425,7 +434,7 @@ class Engine:
 
     def __init__(self, data: dict) -> None:
         self.P, self.Q, self.F = data["P"], data["Q"], data["F"]
-        self._opens_fn, self._raw_fn = data["opens"], data.get("raw")
+        self._opens_fn, self._raw_fn, self._months_fn = data["opens"], data.get("raw"), data.get("funding_months")
         r = np.log(self.P).diff()
         self.dvol = r.rolling(VOL_DAYS, min_periods=VOL_MIN).std()
         self.dvol = self.dvol.where(self.dvol > 0)
@@ -449,7 +458,15 @@ class Engine:
             raw = self._raw_fn(sym) if self._raw_fn is not None else None
             self._f[sym] = (raw, self.F[sym] if sym in self.F else None)
         raw, daily = self._f[sym]
-        return hourly_funding(raw, daily, labels)
+        f = hourly_funding(raw, daily, labels)
+        if ZERO_WHEN_ARCHIVE_LISTS_NONE and f.isna().any():
+            f = f.where(f.notna() | ~self.archive_lists(sym, labels), 0.0)
+        return f
+
+    def archive_lists(self, sym: str, labels: pd.DatetimeIndex) -> pd.Series:
+        """True for bars in a month the fundingRate archive has a file for, with at least one settlement (fetched by `fetch`)."""
+        have = self._months_fn(sym) if self._months_fn is not None else {}
+        return pd.Series([have.get(str(t.to_period("M")), 0) > 0 for t in labels], index=labels)
 
     def priced(self, sym: str, entry: pd.Timestamp, exit_: pd.Timestamp) -> bool:
         o, b = self.opens(sym), self.opens(BTC)
@@ -703,7 +720,7 @@ def prepare(data: dict) -> dict:
     if hl is not None and len(elig):
         hl_share = round(float(np.mean([(("k" + e.coin) if e.sym.startswith("1000") else e.coin) in hl for e in elig.itertuples()])), 4)
     return {"events": ev, "eligible": elig, "left_out": left, "parse": info, "premise": premise, "refuse": refuse, "engine": eng,
-            "hyperliquid_listed_share": hl_share}
+            "hyperliquid_listed_share": hl_share, "funding_months": data.get("funding_months")}
 
 
 def count_of(prep: dict, a: str, b: str) -> dict:
@@ -724,6 +741,10 @@ def write_count(reports: Path, prep: dict, counts: Dict[str, dict], now: pd.Time
              f"hyperliquid-listed share of eligible events (reported, not gated): {prep['hyperliquid_listed_share']}"]
     for k, c in counts.items():
         lines.append(f"{k}: " + json.dumps(c))
+    for per, (a, b) in (("development", (DEV_START, DEV_END)), ("holdout", (HOLD_START, HOLD_END))):
+        legs, miss, which = funding_gaps(prep, a, b)
+        lines.append(f"funding, {per}: {miss} of {legs} legs lack a record for some bar of their hold")
+        lines += [f"  {json.dumps(w)}" for w in which]
     if prep["refuse"]:
         lines += ["REFUSED:"] + [f"  {x}" for x in prep["refuse"]]
     lines.append("parsed sample (release, ticker, delisting time, symbol):")
@@ -738,13 +759,59 @@ def write_count(reports: Path, prep: dict, counts: Dict[str, dict], now: pd.Time
 
 
 # ------------------------------------------------------------------------------------------------ data
-def _raw_reader(root: Path = FUNDING_RAW) -> Callable[[str], Optional[pd.Series]]:
+def fetch_funding_month(sym: str, month: str, get: Optional[Callable[[str], bytes]] = None, root: Path = FUNDING_ARCHIVE) -> str:
+    """One month of Binance's fundingRate archive for one symbol, parsed by cap_switch.parse_csv (the parser data/funding_raw is built
+    with), stored as root/<SYM>/<YYYY-MM>.parquet with the same columns (t, rate). A 404 (the archive has no file for that month) is
+    stored as an empty month so a rerun does not ask again, and so the count can say "the archive has none" rather than "not fetched"."""
+    import io
+    import urllib.error
+    import zipfile
+    from . import cap_switch
+    from .data.cross import _get
+    path = root / sym / f"{month}.parquet"
+    if path.exists():
+        return "kept"
+    try:
+        raw = (get or _get)(cap_switch.URL.format(s=sym, m=month))
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            d = cap_switch.parse_csv(z.read(z.namelist()[0]))
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        d = pd.DataFrame({"t": pd.Series(dtype="datetime64[ns]"), "rate": pd.Series(dtype=float)})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    d.to_parquet(tmp, index=False)
+    tmp.replace(path)
+    return "done" if len(d) else "none"
+
+
+def archive_months(sym: str, root: Path = FUNDING_ARCHIVE) -> Dict[str, int]:
+    """Months fetched from the fundingRate archive for the symbol: settlements in each (0: the archive has no file for that month)."""
+    folder = root / sym
+    return {f.stem: len(pd.read_parquet(f)) for f in sorted(folder.glob("*.parquet"))} if folder.exists() else {}
+
+
+def _frame_series(d: pd.DataFrame) -> pd.Series:
+    return pd.Series(d["rate"].to_numpy(float), index=pd.to_datetime(d["t"]))
+
+
+def _raw_reader(root: Path = FUNDING_RAW, archive: Path = FUNDING_ARCHIVE) -> Callable[[str], Optional[pd.Series]]:
+    """The settlement record: data/funding_raw and the fetched archive months together, one row per settlement (both come from the same
+    archive files and parser, so a settlement in both is the same row; it is kept once)."""
     def read(sym: str) -> Optional[pd.Series]:
+        parts = []
         f = root / f"{sym}.parquet"
-        if not f.exists():
+        if f.exists():
+            parts.append(_frame_series(pd.read_parquet(f)))
+        folder = archive / sym
+        if folder.exists():
+            parts += [_frame_series(pd.read_parquet(m)) for m in sorted(folder.glob("*.parquet"))]
+        parts = [x for x in parts if len(x)]
+        if not parts:
             return None
-        d = pd.read_parquet(f)
-        return pd.Series(d["rate"].to_numpy(float), index=pd.to_datetime(d["t"]))
+        s = pd.concat(parts).sort_index()
+        return s[~s.index.floor("s").duplicated(keep="last")]
     return read
 
 
@@ -769,7 +836,7 @@ def load_data() -> dict:
     bars = ll.Bars()
     hl = {p.stem for p in HL_D1.glob("*.parquet")} if HL_D1.exists() else None
     return {"rows": rows, "body": body, "P": P, "Q": Q, "F": F, "notices": notices, "leverage": leverage,
-            "opens": lambda s: bars.opens("perp", s), "raw": _raw_reader(), "hl_coins": hl}
+            "opens": lambda s: bars.opens("perp", s), "raw": _raw_reader(), "funding_months": archive_months, "hl_coins": hl}
 
 
 def cut(data: dict, last_release: str) -> dict:
@@ -791,7 +858,7 @@ def cut(data: dict, last_release: str) -> dict:
 
 
 def fetch(get_page: Callable[[int, int], dict] = dn._page, detail: Callable[[str], str] = dn.cached_detail, kline_get: Optional[Callable] = None,
-          threads: int = 8) -> dict:
+          threads: int = 8, funding_get: Optional[Callable[[str], bytes]] = None) -> dict:
     """Network. Titles of catalogs 161 and 49; bodies of the 161 notices of the registered form; then every hourly archive month the
     events, their late versions and both controls need (listing_long's month cache). Reads no return."""
     from concurrent.futures import ThreadPoolExecutor
@@ -823,9 +890,11 @@ def fetch(get_page: Callable[[int, int], dict] = dn._page, detail: Callable[[str
     kw = {"get": kline_get} if kline_get is not None else {}
     with ThreadPoolExecutor(threads) as ex:
         done = list(ex.map(lambda k: ll.fetch_month("perp", k[0], k[1], **kw), sorted(need)))
+        fund = list(ex.map(lambda k: fetch_funding_month(k[0], k[1], funding_get), sorted(need)))
     tally = {x: done.count(x) for x in set(done)}
-    print(f"{NAME} fetch: {len(rows)} titles, {len(elig)} eligible events, {len(need)} symbol-months {tally}", flush=True)
-    return {"titles": len(rows), "eligible": int(len(elig)), "months": len(need), "tally": tally}
+    ftally = {x: fund.count(x) for x in set(fund)}
+    print(f"{NAME} fetch: {len(rows)} titles, {len(elig)} eligible events, {len(need)} symbol-months; bars {tally}; funding {ftally}", flush=True)
+    return {"titles": len(rows), "eligible": int(len(elig)), "months": len(need), "tally": tally, "funding": ftally}
 
 
 # ------------------------------------------------------------------------------------------------ the run
@@ -848,23 +917,42 @@ def _write(res: dict, reports: Path) -> None:
     print(f"written {p}", flush=True)
 
 
-def funding_gaps(prep: dict, a: str, b: str) -> Tuple[int, int]:
-    """(legs, legs without any funding record over their hold) for the period's events with bars: presence only, no return."""
+def funding_gaps(prep: dict, a: str, b: str) -> Tuple[int, int, List[dict]]:
+    """(legs, legs without a funding record for some bar of their hold, what each such leg lacks) for the period's events with bars:
+    presence only, no return. A missing leg says which bars lack a record, the settlement record's span, whether data/universe has the
+    days, and what the fundingRate archive gave for each month of the hold (settlements, 0 for no file, absent if not fetched)."""
     eng, e = prep["engine"], in_period(prep["eligible"], a, b)
-    legs = miss = 0
+    months_fn = prep.get("funding_months")
+    legs, out = 0, []
     for r in (e[e["bars"]] if len(e) else e).itertuples():
         labels = pd.date_range(r.entry, r.exit - H, freq="h")
         for sym in (r.sym, BTC):
             legs += 1
-            miss += int(eng.funding(sym, labels).isna().any())
-    return legs, miss
+            f = eng.funding(sym, labels)
+            if not f.isna().any():
+                continue
+            raw, daily = eng._f[sym]
+            gap = labels[f.isna().to_numpy()]
+            months = sorted({str(t.to_period("M")) for t in labels})
+            fetched = months_fn(sym) if months_fn is not None else {}
+            out.append({"sym": sym, "event": r.sym, "entry": str(r.entry), "exit": str(r.exit), "bars": int(len(labels)), "bars_missing": int(len(gap)),
+                        "first_missing": str(gap[0]), "last_missing": str(gap[-1]),
+                        "settlement_record": None if raw is None or not len(raw) else [str(raw.index.min()), str(raw.index.max())],
+                        "universe_days_missing": sorted({str(t.date()) for t in gap if daily is None or not np.isfinite(daily.get(t.normalize(), np.nan))}),
+                        "archive_months": {m: fetched.get(m, "not fetched") for m in months},
+                        "closed_by_the_proposed_zero_rule": bool(eng.archive_lists(sym, gap).all())})
+    return legs, len(out), out
 
 
 def _gap_refusal(prep: dict, a: str, b: str) -> Optional[str]:
-    legs, miss = funding_gaps(prep, a, b)
+    legs, miss, which = funding_gaps(prep, a, b)
+    for w in which:
+        print(f"{NAME}: leg without funding: {json.dumps(w)}", flush=True)
     if legs and miss / legs > FUNDING_GAP_MAX:
-        return (f"refused: {miss} of {legs} legs have no funding record in data/funding_raw or data/universe (over {FUNDING_GAP_MAX:.0%}); "
-                "the registered funding source does not cover these events, so the registration must be amended before any return is read")
+        names = ", ".join(f"{w['sym']} ({w['event']} {w['entry'][:10]}, {w['bars_missing']} of {w['bars']} bars, archive {w['archive_months']})" for w in which)
+        return (f"refused: {miss} of {legs} legs have no funding record in data/funding_raw, the fetched fundingRate archive or data/universe "
+                f"(over {FUNDING_GAP_MAX:.0%}): {names}. If the archive shows no file for those months, it has no funding for them; "
+                "run `fetch` if a month says 'not fetched'. No return was read")
     return None
 
 

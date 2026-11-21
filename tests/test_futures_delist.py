@@ -371,3 +371,112 @@ def test_a_multiple_notice_takes_its_usdt_tickers_from_the_settlement_list():
     assert list(ev["sym"]) == ["1000C02USDT", "C01USDT", "C03USDT"] and (ev["delist_at"] == pd.Timestamp("2025-11-21 09:00")).all()
     ev, info = fd.notice_events(rows, lambda c: body_json("Nothing here."), ["C01USDT"])
     assert ev.empty and info["tally"]["no_ticker"] == 1
+
+
+# ------------------------------------------------------------------------------------------------ 2026-11-21: the fundingRate archive for missing legs
+import io
+import urllib.error
+import zipfile
+
+from apex import cap_switch
+from apex.shock_cross import hourly_funding
+
+
+def funding_zip(rows, header=True):
+    text = ("calc_time,funding_interval_hours,last_funding_rate\n" if header else "") + "".join(f"{MS(t) + 4},8,{r}\n" for t, r in rows)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("X-fundingRate.csv", text)
+    return buf.getvalue()
+
+
+SETTLE = [("2022-05-10 00:00", 1e-4), ("2022-05-10 08:00", -2e-4), ("2022-05-10 16:00", 3e-4), ("2022-05-11 00:00", 5e-5)]
+
+
+def test_an_archive_month_is_parsed_as_funding_raw_is_built_and_a_404_says_the_archive_has_none(tmp_path):
+    asked = []
+
+    def get(url):
+        asked.append(url)
+        if "2022-06" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return funding_zip(SETTLE)
+
+    assert fd.fetch_funding_month("C05USDT", "2022-05", get, tmp_path) == "done"
+    assert fd.fetch_funding_month("C05USDT", "2022-06", get, tmp_path) == "none"
+    assert fd.fetch_funding_month("C05USDT", "2022-05", get, tmp_path) == "kept" and len(asked) == 2
+    assert asked[0] == cap_switch.URL.format(s="C05USDT", m="2022-05")
+    assert fd.archive_months("C05USDT", tmp_path) == {"2022-05": 4, "2022-06": 0}
+    want = cap_switch.parse_csv(zipfile.ZipFile(io.BytesIO(funding_zip(SETTLE))).read("X-fundingRate.csv"))
+    got = fd._raw_reader(tmp_path / "none", tmp_path)("C05USDT")
+    assert list(got.to_numpy()) == list(want["rate"]) and list(got.index) == list(want["t"])        # same parser, same units and sign
+    # the same settlements already in data/funding_raw (cap_switch's file) are kept once, and give the same hourly charge
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    want.iloc[:2].to_parquet(raw_dir / "C05USDT.parquet", index=False)
+    both = fd._raw_reader(raw_dir, tmp_path)("C05USDT")
+    assert len(both) == 4 and both.equals(got)
+    hours = pd.date_range("2022-05-09 20:00", "2022-05-10 23:00", freq="h")
+    pd.testing.assert_series_equal(hourly_funding(both, None, hours), hourly_funding(_series(want), None, hours))
+    assert hourly_funding(both, None, hours)[pd.Timestamp("2022-05-10 07:00")] == pytest.approx(-2e-4)   # the 08:00 print ends the 07:00 bar
+    assert fd._raw_reader(tmp_path / "none", tmp_path / "none")("C05USDT") is None
+
+
+def _series(d):
+    return pd.Series(d["rate"].to_numpy(float), index=pd.to_datetime(d["t"]))
+
+
+def test_a_short_receives_the_archive_rate_as_it_receives_funding_raws():
+    d = market()
+    entry, exit_ = pd.Timestamp("2022-05-10 01:00"), pd.Timestamp("2022-05-10 20:00")
+    rec = _series(cap_switch.parse_csv(zipfile.ZipFile(io.BytesIO(funding_zip(SETTLE))).read("X-fundingRate.csv")))
+    btc = pd.Series([0.0, 0.0], index=[pd.Timestamp("2022-05-09"), pd.Timestamp("2022-05-12")])
+    eng = fd.Engine(dict(d, raw=lambda s: rec if s == "C05USDT" else btc))
+    w = eng.sizing("C05USDT", entry)[0]
+    assert eng.trade("C05USDT", entry, exit_)["funding"] == pytest.approx(w * (-2e-4 + 3e-4))     # 08:00 and 16:00, received by the short
+
+
+def test_legs_without_funding_are_named_with_what_the_archive_gave_and_the_archive_closes_the_gap(tmp_path, capsys):
+    d = market()
+    d["F"] = d["F"].drop(columns=["C03USDT", "C07USDT"])                      # two coins with no day sums and no settlement record
+    months = {"C03USDT": {}, "C07USDT": {}}
+    d["funding_months"] = lambda s: months.get(s, {})
+    r = fd.run(load=lambda: d, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert r["status"].startswith("refused") and "C03USDT" in r["status"] and "C07USDT" in r["status"] and "development" not in r
+    assert "'not fetched'" in r["status"] or "not fetched" in r["status"]
+    assert "leg without funding" in capsys.readouterr().out
+    assert "lack a record for some bar" in (tmp_path / "futures_delist_count.txt").read_text()
+    full = pd.Series(1e-4, index=pd.date_range("2021-06-01", "2026-10-31", freq="8h"))   # the archive's settlements for both
+    d["raw"] = lambda s: full if s in ("C03USDT", "C07USDT") else None
+    r = fd.run(load=lambda: d, reports=tmp_path, opened=tmp_path / "o.txt", draws=2)
+    assert r["status"] == "development run" and r["development"]["funding"]["legs_without_funding"] == 0
+
+
+def test_fetch_asks_the_funding_archive_for_the_same_symbol_months_as_the_bars(tmp_path, monkeypatch):
+    from apex import listing_long as ll
+    d = market(n_dev=3, n_hold=0)
+    monkeypatch.setattr(fd, "ROWS", tmp_path / "rows.json")
+    monkeypatch.setattr(fd, "load_data", lambda: d)
+    bars, fund = [], []
+    monkeypatch.setattr(ll, "fetch_month", lambda kind, sym, m, **kw: bars.append((sym, m)) or "done")
+    monkeypatch.setattr(fd, "fetch_funding_month", lambda sym, m, get=None: fund.append((sym, m)) or "done")
+    out = fd.fetch(get_page=lambda c, p: {"articles": []}, detail=lambda code: "", threads=2)
+    assert sorted(bars) == sorted(fund) and ("BTCUSDT", "2022-04") in fund and ("C00USDT", "2022-04") in fund
+    assert out["funding"] == {"done": len(fund)}
+
+
+def test_the_proposed_zero_rule_is_off_and_when_on_charges_zero_only_inside_months_the_archive_lists(monkeypatch):
+    assert fd.ZERO_WHEN_ARCHIVE_LISTS_NONE is False
+    d = market()
+    d["F"] = d["F"].drop(columns=["C05USDT"])
+    rec = pd.Series([1e-4], index=[pd.Timestamp("2023-05-01 00:00")])               # the record ends before the hold
+    d["raw"] = lambda s: rec if s == "C05USDT" else None
+    d["funding_months"] = lambda s: {"2023-05": 93} if s == "C05USDT" else {}
+    labels = pd.date_range("2023-05-31 20:00", "2023-06-01 03:00", freq="h")
+    assert fd.Engine(d).funding("C05USDT", labels).isna().all()                      # off: missing, so the refusal still counts it
+    legs, miss, which = fd.funding_gaps(fd.prepare(d), fd.DEV_START, fd.DEV_END)
+    assert [w["sym"] for w in which] == ["C05USDT"] and which[0]["closed_by_the_proposed_zero_rule"] is False   # its hold is in 2022-09
+    monkeypatch.setattr(fd, "ZERO_WHEN_ARCHIVE_LISTS_NONE", True)
+    f = fd.Engine(d).funding("C05USDT", labels)
+    assert (f[labels < pd.Timestamp("2023-06-01")] == 0).all()                      # May: the archive's file lists settlements, none here
+    assert f[labels >= pd.Timestamp("2023-06-01")].isna().all()                      # June: no file, so still missing

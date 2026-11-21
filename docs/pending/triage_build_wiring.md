@@ -24,7 +24,8 @@ Add to `RESEARCH`, beside `dispersion_rev`. The cluster numbers are the main age
     "shock_cross_count": (["-m", "apex.shock_cross", "count"], None),               # shock hours by period and median universe, reads no return
 ```
 
-and in `LONG`: `"futures_delist_fetch": 8 * 3600` (control 1 draws 100 coins per event; every coin-month is a separate archive file,
+and in `LONG`: `"futures_delist_fetch": 8 * 3600` (since 2026-11-21 it also downloads one fundingRate file per symbol-month the bars need,
+into `data/futures_delist/funding`) (control 1 draws 100 coins per event; every coin-month is a separate archive file,
 cached, so a stopped fetch resumes).
 
 ## Order on the PC

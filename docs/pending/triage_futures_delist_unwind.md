@@ -224,3 +224,29 @@ and the first-notice-per-coin rule against earlier notices are not applied, sinc
 60-day age. These are contracts Binance chose to close, many of them thin, so that is not assured. The PC's `count` decides it. Below 20,
 the run records "too few" and gives no trial result, as registered. Even at 20 or more, the statistics pool same-day releases, so the
 t-statistic rests on at most 16 release days.
+
+## Build note 2026-11-21: funding for the legs data/funding_raw and data/universe miss (after the run's refusal, before any return was read)
+
+**What happened.** With the fitted parsers, the PC's `fetch` read 3,247 titles and 3,304 symbol-months of bars. `count` found 42 event
+articles, 92 tickers, 0 without a time, 27 excluded, 34 under the floor and 4 with too little warning. That left development with 33
+eligible events on 14 release days (2022: 12, 2024: 21) and the holdout with 21 on 16 days (3 flagged), 14.8 % listed on Hyperliquid.
+`run` then refused before any return: 2 of 66 development legs had no funding record in data/funding_raw or data/universe (over 2 %).
+
+**The data fix (no rule change).** `fetch` now also downloads Binance's monthly fundingRate archive (data.binance.vision
+`futures/um/monthly/fundingRate`, `cap_switch.URL`) for every symbol-month the bars need: events, late exits, both controls and BTC. The
+files go to `data/futures_delist/funding/<SYM>/<YYYY-MM>.parquet` and are parsed by `cap_switch.parse_csv`, the parser data/funding_raw
+is built with, into the same columns (t, rate). So the units and sign are identical by construction: a rate per settlement, and a long
+pays it when positive. Tests hold the parsed rows equal to cap_switch's and the hourly charge equal to data/funding_raw's for the same
+settlements. The run reads data/funding_raw and the fetched months together, each settlement once. A month the archive has no file for
+(a 404) is stored as an empty month, so the count can say "the archive has none" rather than "not fetched". Every leg still lacking a
+record is printed and written to the count file: its symbol and event, the bars it lacks, the settlement record's span, the data/universe
+days missing, what the archive gave for each month of its hold, and whether the proposed rule below would close it. The refusal names
+them too. The registered order is unchanged (the settlement record inside its span, else data/universe's day sum / 24), as is the 2 %
+refusal.
+
+**Proposed, NOT in force: the smallest amendment if the archive itself has nothing.** If, after this `fetch`, a leg still lacks a record
+for some bars, and the archive has a file for each month of those bars that lists settlements but none in those bars, then the contract
+did not settle in those hours, and those bars would be charged zero. A month with no archive file would stay missing, and the refusal
+would stand. The code carries it as `ZERO_WHEN_ARCHIVE_LISTS_NONE = False`. It is to be turned on only by the main agent, in a commit
+that moves this paragraph to "in force" with the date, before any return is read, and only if the printed legs show
+`closed_by_the_proposed_zero_rule: true`.
