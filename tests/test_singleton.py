@@ -69,15 +69,12 @@ def test_the_loops_take_their_lock_before_anything_else_runs():
     for name in singleton.NAMES:
         if name != "mainnet":                                     # the keepalive starts every loop but the real-money one: the owner's launcher only
             assert f'"{name}")' in ps
-    # The one exception (audit Y13, 2026-11-21): the block that restarts an armed loop through the owner's launcher, only when
-    # `python -m apex.live.mainnet_restart due` exits 0, which needs restart_on_boot true (tests/test_mainnet_restart.py guards both).
-    # Everywhere else the keepalive still never names the real-money loop.
+    assert "apex.live.mainnet" not in ps and '"mainnet"' not in ps
+    # Audit Y13 (2026-11-21): the owner's launcher is named only in the one block that runs it when apex.live.restart_on_boot says due
+    # (tests/test_restart_on_boot.py); the loop itself is still never named, above.
     start = ps.index("# Opt-in (audit Y13, 2026-11-21)")
     end = ps.index("\n}\n", start) + 3
-    gated = ps[start:end]
-    assert gated.count("Start-Process") == 1 and gated.index("mainnet_restart due") < gated.index("if ($code -eq 0 -and") < gated.index("Start-Process")
-    rest = ps[:start] + ps[end:]
-    assert "apex.live.mainnet" not in rest and '"mainnet"' not in rest and "mainnet\\run.ps1" not in rest
+    assert ps[start:end].count("Start-Process") == 1 and "mainnet\\run.ps1" not in ps[:start] + ps[end:]
 
 
 def test_every_lock_name_a_loop_asks_for_is_one_the_module_knows(tmp_path, monkeypatch):

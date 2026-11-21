@@ -1,4 +1,4 @@
-"""The mainnet loop's return after a reboot under HALT (audit Y13): apex/live/mainnet_restart.py, its hook in mainnet.main and the
+"""The mainnet loop's return after a reboot under HALT (audit Y13): apex/live/restart_on_boot.py, its hook in mainnet.main and the
 keepalive block. Every test here fails on feat/agent-desk 978958b (no module, no hook, no block). No network; nothing is started."""
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import pandas as pd
 import pytest
 
 from apex.live import mainnet as M
-from apex.live import mainnet_restart as R
+from apex import singleton
+from apex.live import restart_on_boot as R
 
 ADDR = "0x" + "a" * 40
 AGENT = "0x" + "b" * 40
@@ -20,6 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 @pytest.fixture(autouse=True)
 def here(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)                      # every mainnet state path is relative: each test gets its own state/
+    monkeypatch.setattr(singleton, "ROOT", tmp_path)  # and its own state/locks: never this checkout's real mainnet lock
     return tmp_path
 
 
@@ -97,8 +99,8 @@ def test_keepalive_starts_the_owners_launcher_only_when_restart_due_says_so():
     i = ps.index("# Opt-in (audit Y13, 2026-11-21)")
     block = ps[i:ps.index("\n}\n", i)]
     assert "if (-not $handedOver)" in block
-    assert block.index("-m apex.live.mainnet_restart due") < block.index(
-        'if ($code -eq 0 -and -not (Running "apex.live.mainnet --loop" "mainnet"))') < block.index("Start-Process")   # switch off: not even the lock is looked at
+    assert block.index("-m apex.live.restart_on_boot due") < block.index("if ($code -eq 0) {") < block.index("Start-Process")   # due (exit 0) or nothing
+    assert "(Running" not in block and "apex.live.mainnet" not in block          # the loop's lock is restart_on_boot's look, after the switch
     assert re.search(r'\$env:APEX_MAINNET_RESTARTED = "keepalive"\s+Start-Process cmd\.exe -WindowStyle Hidden', block)
     assert "-File state\\mainnet\\run.ps1 >> logs\\mainnet_loop.log" in block and 'Remove-Item -LiteralPath "Env:APEX_MAINNET_RESTARTED"' in block
     assert "} catch { Note" in block                                                       # a fault here never ends the rest of the keepalive
@@ -145,3 +147,28 @@ def test_the_owners_own_window_does_not_block_a_restart_after_its_loop_crashed()
     assert "-notmatch '-NoExit'" in block                                                 # so that one is not counted as a launcher still starting
     hidden = re.search(r'\$line = "(powershell [^"]*run\.ps1[^"]*)"', block).group(1)
     assert "-NoExit" not in hidden                                                        # keepalive's own launcher is counted
+
+
+def test_restart_is_not_due_while_the_loop_runs_and_the_switch_off_looks_at_nothing_more():
+    """The look at the loop moved from keepalive.ps1 into restart_due, so keepalive never names the real-money loop (the owner's
+    invariant, tests/test_service_topology.py). Its order is kept: the switch first, the loop's lock last."""
+    looked = []
+    def up():
+        looked.append(1)
+        return "its loop holds state/locks/mainnet.lock"
+    assert R.restart_due(running=up)[0] is False and looked == []                  # switch off: the loop is not even looked at
+    arm(restart_on_boot=True)
+    assert R.restart_due(running=up) == (False, "its loop holds state/locks/mainnet.lock") and looked == [1]
+    assert R.restart_due(running=lambda: None) == (True, "armed on this machine and its loop is not running")
+    lock = singleton.hold("mainnet")                                                 # the real look: the lock the loop takes first
+    try:
+        assert R.loop_running() == "its loop holds state/locks/mainnet.lock" and R.main(["due"]) == 1
+    finally:
+        lock.release()
+    assert R.loop_running() is None and R.main(["due"]) == 0
+
+
+def test_a_loop_look_that_fails_is_unknown_not_free(monkeypatch, capsys):
+    arm(restart_on_boot=True)
+    monkeypatch.setattr(singleton, "held", lambda *a, **k: (_ for _ in ()).throw(OSError("locks")))
+    assert R.main(["due"]) == 2 and capsys.readouterr().out.startswith("error: OSError")   # keepalive logs it and starts nothing

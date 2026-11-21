@@ -179,8 +179,9 @@ if (-not (Running "apex.live.quiet_alert --loop" "quiet_alert")) { Launch "apex.
 
 # Opt-in (audit Y13, 2026-11-21): with "restart_on_boot": true in state\mainnet\config.json, an armed mainnet loop that is not running
 # (a reboot, a crash, a closed window) is started again through the owner's own launcher, state\mainnet\run.ps1, which this script runs
-# and never reads. apex.live.mainnet_restart decides (exit 0: due; it checks the switch, ARMED on this machine, the launcher). The loop
-# it starts sees APEX_MAINNET_RESTARTED and comes back under HALT: limits and FLATTEN run, nothing new opens. Off: never started here.
+# and never reads. apex.live.restart_on_boot decides (exit 0: due; it checks the switch, ARMED on this machine, the launcher, and that the
+# loop is not running: its lock, then its command line). This script still never names the real-money loop. The loop it starts sees
+# APEX_MAINNET_RESTARTED and comes back under HALT: limits and FLATTEN run, nothing new opens. Off: never started here.
 if (-not $handedOver) {
     # The switch first: with it off this block looks at nothing more and can stop nothing else in this script.
     try {
@@ -188,9 +189,9 @@ if (-not $handedOver) {
         $ErrorActionPreference = "Continue"             # PowerShell 5.1 turns any stderr line into a stop
         # Never assign $LASTEXITCODE here: in a -File script that makes a script-scope copy that shadows the automatic variable, and every
         # later Running call would read $null and throw (review, 2026-11-21). A python that cannot start throws, and the catch below logs it.
-        try { $why = & $python -m apex.live.mainnet_restart due 2>$null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
+        try { $why = & $python -m apex.live.restart_on_boot due 2>$null; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $before }
         if ($code -ne 0 -and $code -ne 1) { Note "mainnet restart check failed (exit $code): $why" }
-        if ($code -eq 0 -and -not (Running "apex.live.mainnet --loop" "mainnet")) {
+        if ($code -eq 0) {
             # A hidden launcher this script started that is still running without the loop's lock (it waits on something before python
             # starts): never a second one, which would pile up a launcher every 15 minutes. The owner's own window ("APEX Mainnet.bat",
             # powershell -NoExit) is not counted: it stays open after its loop crashed, and its live loop would hold the lock anyway.

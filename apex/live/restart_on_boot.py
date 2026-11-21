@@ -9,9 +9,11 @@ Why
 
 What
   restart_due()   for keepalive.ps1, which asks every run (startup + 2 min, then every 15). Due only with the switch on, ARMED on this
-                  machine under a usable name, the launcher in place, and the PC not handed over to the server; whether the loop runs is
-                  keepalive's own check (the loop's OS lock, then no launcher process already up). Then it runs the owner's launcher
-                  state/mainnet/run.ps1 hidden (never read here or there) with RESTART_ENV set.
+                  machine under a usable name, the launcher in place, the PC not handed over to the server, and the loop not running
+                  (its OS lock, then its command line in this checkout, as keepalive's Running looks at every other loop). keepalive then
+                  checks no launcher process is already up and runs the owner's launcher state/mainnet/run.ps1 hidden (never read here
+                  or there) with RESTART_ENV set. The look at the loop is here so that keepalive.ps1 never names the real-money loop
+                  (tests/test_service_topology.py, the owner's invariant): it runs this module and the launcher, nothing else.
   on_restart()    at the loop's start, before its first pass: when RESTART_ENV is set and mainnet is armed, HALT is written (if it is
                   not there) and the owner told once per HALT. The loop then runs as it does under HALT today: the limits are checked
                   every 5 minutes, a trip or FLATTEN still closes, the exchange stops stay; nothing new opens until the owner lifts HALT.
@@ -30,6 +32,7 @@ from typing import Callable, Mapping, Optional, Tuple
 
 import pandas as pd
 
+from .. import singleton
 from . import mainnet as mn
 
 SWITCH = "restart_on_boot"
@@ -42,8 +45,30 @@ def switched_on(cfg: Optional[dict] = None) -> bool:
     return cfg.get(SWITCH) is True                   # only a real true: "yes" or 1 is off
 
 
-def restart_due(env: Mapping[str, str] = os.environ, cfg: Optional[dict] = None) -> Tuple[bool, str]:
-    """(due, why) for keepalive.ps1. It looks at the loop's OS lock itself, after this says due."""
+def loop_running(root: Optional[Path] = None) -> Optional[str]:
+    """Why the mainnet loop counts as running, or None. Its OS lock first (the loop takes it at its first line); then, for the seconds
+    before that, a python whose command line runs the loop from this checkout. A process whose folder cannot be read raises: unknown is
+    not "not running" (main exits 2 and keepalive starts nothing), as keepalive's Running refuses a duplicate launch."""
+    root = Path(root or singleton.ROOT).resolve()
+    if singleton.held("mainnet", root):
+        return "its loop holds state/locks/mainnet.lock"
+    import psutil
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        cmd = p.info.get("cmdline") or []
+        if "apex.live.mainnet" not in cmd or "--loop" not in cmd:
+            continue
+        try:
+            cwd = Path(p.cwd()).resolve()
+        except psutil.NoSuchProcess:
+            continue
+        if os.path.normcase(str(cwd)) == os.path.normcase(str(root)):
+            return f"its loop is starting (PID {p.info['pid']})"
+    return None
+
+
+def restart_due(env: Mapping[str, str] = os.environ, cfg: Optional[dict] = None,
+                running: Optional[Callable[[], Optional[str]]] = None) -> Tuple[bool, str]:
+    """(due, why) for keepalive.ps1. The switch first: with it off nothing else is looked at, the loop's lock included."""
     if not switched_on(cfg):
         return False, f"{SWITCH} is off in state/mainnet/config.json"
     if HANDED_OVER.exists():
@@ -58,6 +83,9 @@ def restart_due(env: Mapping[str, str] = os.environ, cfg: Optional[dict] = None)
         return False, f"armed on {away!r}, not this machine"
     if not mn.LAUNCHER.exists():
         return False, "no launcher at state/mainnet/run.ps1"
+    up = (running or loop_running)()
+    if up:
+        return False, up
     return True, "armed on this machine and its loop is not running"
 
 
@@ -90,7 +118,8 @@ def on_restart(env: Mapping[str, str] = os.environ, now: Optional[pd.Timestamp] 
 
 
 def main(argv=None) -> int:
-    a = argparse.ArgumentParser(description="Whether keepalive should restart the armed mainnet loop (audit Y13). Reads files; sends nothing.")
+    a = argparse.ArgumentParser(description="Whether keepalive should restart the armed mainnet loop (audit Y13). Reads files and the "
+                                            "process list; sends nothing.")
     a.add_argument("what", choices=("due",))
     a.parse_args(argv)
     try:

@@ -1992,8 +1992,8 @@ def main(argv=None) -> int:
     lock = singleton.hold_or_exit("mainnet")      # noqa: F841
     take_over_lock()
     _release_on_signal()
-    from . import mainnet_restart                    # audit Y13: started by keepalive with restart_on_boot on, the loop comes back under HALT
-    mainnet_restart.on_restart()
+    from . import restart_on_boot                    # audit Y13: started by keepalive with restart_on_boot on, the loop comes back under HALT
+    restart_on_boot.on_restart()
     while True:
         now = pd.Timestamp.now(tz="UTC")
         full = full_due(now)                         # the first look at or after :25 with no full pass yet this hour
