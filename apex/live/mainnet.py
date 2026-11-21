@@ -1165,10 +1165,8 @@ class MainnetVenue(Venue):
             return o, ""
         now = self.clock()
         age = now - self._m_at
-        if age <= sw.MID_MAX_AGE_S:
-            px = None if o.coin in self._carried else (self._m or {}).get(o.coin)
-            if px is None and o.coin not in self._carried:     # a young read without this coin: the order's own price, as before
-                return o, ""
+        if age <= sw.MID_MAX_AGE_S and self._m is not None:   # prices forgotten since (real_account, refresh) are read again
+            px = None if o.coin in self._carried else self._m.get(o.coin)     # a young read without this coin: not fresh for it
         else:
             px = None
             if now >= self._mid_retry_at:

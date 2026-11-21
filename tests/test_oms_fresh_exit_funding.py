@@ -145,6 +145,27 @@ def test_m1_on_a_hung_feed_costs_one_short_wait_not_one_per_close(tmp_path, monk
     assert waits == [sw.FRESH_READ_TIMEOUT_S] and [a[4] for a in ex.sent] == [100000.0] * 4
 
 
+def test_m1_on_prices_forgotten_by_an_account_read_are_read_again_not_taken_as_young(tmp_path, monkeypatch):
+    """Review round 3: real_account() forgets the prices when the held coins change but kept their read time, so for 10 s an opening went
+    at its pass-start price."""
+    monkeypatch.setattr(sw, "FRESH_MID", True)
+    v, ex, feed, clock = _venue(tmp_path, monkeypatch, {"BTC": 100000.0}, {"BTC": 103000.0}, {"BTC": 100400.0})
+    clock[0] = 112.0
+    assert v.submit(Order("BTC", -1, 0.01, True, 100000.0, "0x1")).ok and _sent(ex)[0] == 103000.0
+    v._m = None                                                             # what real_account does on a new holding
+    clock[0] = 115.0
+    assert v.submit(Order("BTC", 1, 0.001, False, 100000.0, "0x2")).ok and _sent(ex)[0] == 100400.0 and feed.reads == 3
+
+
+def test_m1_on_a_young_read_without_the_coin_holds_an_opening_and_lets_a_close_go(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "FRESH_MID", True)
+    v, ex, feed, clock = _venue(tmp_path, monkeypatch, {"BTC": 100000.0})
+    clock[0] = 3.0
+    assert v.fresh(Order("ETH", 1, 1.0, False, 3000.0, "0x1"))[1].startswith(STALE_SKIP)
+    close = Order("ETH", -1, 1.0, True, 3000.0, "0x2")
+    assert v.fresh(close) == (close, "")
+
+
 def test_m1_off_every_order_goes_at_its_planned_mid_as_before(tmp_path, monkeypatch):
     assert sw.FRESH_MID is False                               # ships off
     v, ex, feed, clock = _venue(tmp_path, monkeypatch, {"BTC": 100000.0}, {"BTC": 97000.0})
@@ -304,6 +325,23 @@ def test_m1_on_a_failed_builder_reread_never_passes_the_old_builder_price_off_as
     assert v.fresh(close) == (close, "")                                                  # a close still goes
     assert v.fresh(Order("xyz:CL", 1, 1.0, False, 60.0, "0x3"))[1].startswith(STALE_SKIP)  # and the price stays stale
     assert v.mids() == {"BTC": 100000.0, "xyz:CL": 60.0}                                  # kept for the pass's other readers
+
+
+def test_exit_band_on_mainnet_uses_the_positions_the_watch_read_with_no_second_account_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "EXIT_BAND", True)
+    monkeypatch.chdir(tmp_path)
+    reads = []
+    inner = fake_post(equity=1000.0, positions={"BTC": 0.02})
+
+    def post(url, json=None, timeout=None):
+        reads.append(json["type"])
+        return inner(url, json=json, timeout=timeout)
+    v = M.MainnetVenue(FakeEx(), ADDR, 5000.0, post)
+    v.account()                                                             # the watch's read
+    n = reads.count("clearinghouseState")
+    assert se.exit_band(v, tmp_path / "book", NOW) == "0.005" and reads.count("clearinghouseState") == n
+    rec = json.loads((tmp_path / "book" / se.EXIT_BAND).read_text())
+    assert rec["window_qty"] == {"BTC": 0.02} and rec["window_px"] == {"BTC": 100000.0}
 
 
 def test_exit_band_the_first_pass_that_is_not_a_flatten_clears_the_record(tmp_path):
