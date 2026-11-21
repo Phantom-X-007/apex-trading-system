@@ -1455,7 +1455,8 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     if isinstance(out, dict):
         _tell_owner(out)
         try:                                         # last: the pass and its limit check completed
-            _save(ALIVE, {"ran": pd.Timestamp.now(tz="UTC").tz_localize(None).isoformat(timespec="seconds"), "status": out.get("status"), "full": out.get("full")})
+            _save(ALIVE, {"ran": pd.Timestamp.now(tz="UTC").tz_localize(None).isoformat(timespec="seconds"), "status": out.get("status"), "full": out.get("full"),
+                          "started": now.isoformat(timespec="seconds"), "halt": halted})      # the HALT this pass read: app/kill_status.py's proof it acted
         except OSError as e:
             print(f"sign of life not written: {type(e).__name__}", flush=True)
     return out
@@ -1991,6 +1992,8 @@ def main(argv=None) -> int:
     lock = singleton.hold_or_exit("mainnet")      # noqa: F841
     take_over_lock()
     _release_on_signal()
+    from . import restart_on_boot                    # audit Y13: started by keepalive with restart_on_boot on, the loop comes back under HALT
+    restart_on_boot.on_restart()
     while True:
         now = pd.Timestamp.now(tz="UTC")
         full = full_due(now)                         # the first look at or after :25 with no full pass yet this hour
