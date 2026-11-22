@@ -29,12 +29,16 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
 
 2. Time Labels, Causal Availability & Sign Conventions
    - Time zone: naive UTC daily bars cut at `00:00 UTC`.
-   - Open-labelled bar availability: bar labelled `event_ts_ms` (00:00 UTC) closes
-     at `event_ts_ms + 86_400_000 ms` and arrives at `arrival_ts_ms >= event_ts_ms`.
-   - Strictly causal evaluation: decisions at step `t` use ONLY observations
-     with index `<= t` and `arrival_ts_ms <= decision_ts_ms` and data age
-     `<= 48h` (`172_800_000 ms`, `GROUND_TRUTH.md` §2). Positions decided at bar
-     `t`'s close earn bar `t + 1`'s return and funding.
+   - Open-labelled bar availability: bar labelled `bar_open_ts_ms` (`event_ts_ms`,
+     00:00 UTC) closes at `bar_close_ts_ms = bar_open_ts_ms + 86_400_000 ms` and
+     arrives strictly after close at `arrival_ts_ms >= bar_close_ts_ms`.
+   - Strictly causal evaluation: every bar requires explicit clock validation
+     (`bar_open_ts_ms > prior`, `bar_close_ts_ms >= bar_open_ts_ms`,
+     `arrival_ts_ms >= bar_close_ts_ms`, `arrival_ts_ms <= decision_ts_ms`, and
+     age `<= 48h` / `172_800_000 ms`, `GROUND_TRUTH.md` §2) AND raw per-bar
+     telemetry validation (rejecting `bool`, `None`, `NaN`, `±Inf`) BEFORE any
+     settlement or allocator update. Any violation fails closed (`FAIL_CLOSED_HALT`),
+     books zero P&L, and excludes the bar from allocator/bandit history.
    - Sign conventions:
        * Positive funding rate = longs pay shorts (`rate * notional`).
        * Cross-venue funding normalization:
@@ -84,8 +88,12 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
    Governance disclosure (`GROUND_TRUTH.md` §1.1 & §4): Hyperliquid live mainnet
    currently refuses exchange-level portfolio margin (`mainnet.py:73-75`), and
    independent venues cannot cross-net margin without prime-brokerage/tri-party
-   custody. Layer-2 cross-margin offsets therefore enforce strict per-venue
-   gross exposure caps (`<= 35%` per venue) and `effective_margin_util <= 80%`.
+   custody. Unverified cross-venue margin discounts and unverified Layer 1/2
+   financing discounts are therefore STRICTLY DISABLED: positions enforce
+   undiscounted aggregate standalone margin utilization (`<= max_margin_util`,
+   default `<= 80%`, constitutional ceiling `<= 90%`) and per-venue exposure caps
+   (`<= 35%` per venue) unless explicit verified same-venue matched offset proofs
+   are supplied.
 
 4. Pairwise 12x12 Correlation Model & Crisis Correlation Convergence
    Constructed from an exact multi-factor covariance structure:
@@ -131,18 +139,21 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §5,
      contagion, margin breach, or drawdown is NEVER blocked by deadbands.
 
 6. Execution Realism, Live-Deployment Haircut & Almgren-Chriss Capacity Scaling
-   - No-mid-fill execution: every rebalance pays `0.5 * roundtrip_bp * cost_mult`
-     where `roundtrip_bp = 2 * (half_spread_bp + fee_bp + slippage_bp)`.
+   - No-mid-fill execution on drifted positions: rebalance turnover is measured
+     against marked drifted weights `|w_target - w_drifted|` where
+     `w_drifted = w_prev * (1 + r_i) / (1 + r_p)`, paying explicit
+     `(half_spread_bp + fee_bp + slippage_bp) * cost_mult` per side.
    - Honest Live-Deployment Haircut: explicit pillar-specific real-world alpha
      haircut (`10%–32%`) reflecting implementation shortfall, venue latency,
      queue-position decay, and partial fills (`0.84–0.98` fill efficiency).
-   - Almgren-Chriss Square-Root Impact (`Y_temp = 0.50`, `Y_perm = 0.20`,
-     combined `Y = 0.70`):
-         impact_bp_i(A) = 10000 * Y * sigma_{d,i} * sqrt((A * w_i * T_i / 365) / ADV_i)
-         r_net(A)       = r_0 - C_impact * sqrt(A)
-         A_breakeven    = ((r_0 - 1.0 * sigma_ann) / C_impact)^2   (SR_net = 1.0)
-         A_zero_alpha   = (r_0 / C_impact)^2                       (r_net  = 0.0)
-         A_opt_profit   = (2 * r_0 / (3 * C_impact))^2 = (4/9) * A_zero_alpha
+   - Per-Period Almgren-Chriss Square-Root Impact (`Y_temp = 0.50`, `Y_perm = 0.20`,
+     combined `Y = 0.70`, zero unbooked baseline add-back):
+         q_{t,i}        = |w_{t,i}| * (T_i / 365) + |w_{t,i} - w_{t-1,i}|
+         C_impact       = 365 * sum_i Y * sigma_{d,i} * mean_t(q_{t,i}^1.5) / sqrt(ADV_i)
+         r_net(A)       = r_base - C_impact * sqrt(A)
+         A_breakeven    = ((r_base - 1.0 * sigma_ann) / C_impact)^2   (SR_net = 1.0)
+         A_zero_alpha   = (r_base / C_impact)^2                       (r_net  = 0.0)
+         A_opt_profit   = (2 * r_base / (3 * C_impact))^2 = (4/9) * A_zero_alpha
      solving the exact optimal AUM maximizing annual net dollar profit `A * r_net(A)`.
 
 7. Kelly Variance-Drag & Founder `1%/day` (`+3,678%/yr`) Gap Honesty
@@ -173,13 +184,17 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 # Constitutional Safety & Research Governance Constants
 # ---------------------------------------------------------------------------
 ENGINE_ID: str = "APEX_WAVE15_TOTAL_SYSTEM_ORCHESTRATOR"
-ENGINE_VERSION: str = "15.3.0"
+ENGINE_VERSION: str = "15.4.0"
 EXECUTION_MODE: str = "PAPER_SHADOW_ONLY"
 LIVE_ORDER_CAPABLE: bool = False
 CANDIDATE_STATUS: str = "UNREGISTERED_RESEARCH_CANDIDATE"
 FEE_SCHEDULE_VERIFIED: bool = False
 ADVISORY_ONLY: bool = True
 PROVENANCE_TIER: str = "OFFLINE_CERTIFICATION_PREVIEW"
+
+MAX_CONSTITUTIONAL_PILLAR_CAP: float = 0.20
+MAX_CONSTITUTIONAL_VENUE_CAP: float = 0.35
+MAX_CONSTITUTIONAL_MARGIN_UTIL: float = 0.90
 
 FIRM_REGISTRY_TRIALS: int = 320  # Read-only mirror of apex/trials.py REGISTRY_TRIALS
 FIRM_SR_SD: float = 0.91         # docs/GROUND_TRUTH.md §5
@@ -192,7 +207,11 @@ DEFAULT_STARTING_CAPITAL_USD: Decimal = Decimal("200000.00")
 _CENT: Decimal = Decimal("0.01")
 _DEC_ZERO: Decimal = Decimal("0.00")
 _DEC_ONE: Decimal = Decimal("1")
-_DEC_PUT_BUDGET_CAP: Decimal = Decimal("0.25")  # <= 25% of realized positive funding surplus
+_DEC_PUT_BUDGET_CAP: Decimal = Decimal("0.25")    # <= 25% of settled positive funding surplus
+_DEC_PUT_PREMIUM_RATE: Decimal = Decimal("0.05")  # 30-day ~10%-OTM put costs 5% of notional (20x notional/$1)
+_DEC_PUT_OTM_FRAC: Decimal = Decimal("0.10")      # 10%-OTM strike (K = 0.90 * S)
+PUT_TENOR_DAYS: int = 30
+PUT_EXERCISE_CRASH_THRESHOLD: float = -0.08       # Monetize held put contracts on <= -8% BTC crash bar
 
 FOUNDER_TARGET_DAILY_GEO: float = 0.01  # 1.00%/day benchmark
 FOUNDER_TARGET_ANNUAL_CAGR: float = (1.0 + FOUNDER_TARGET_DAILY_GEO) ** DAYS_PER_YEAR - 1.0
@@ -365,8 +384,54 @@ def _to_decimal_exact(value: Union[Decimal, int, float, str]) -> Decimal:
     return dec
 
 
+def _is_valid_ts_ms(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _validate_bar_clock(
+    *,
+    bar_open_ts_ms: Any,
+    bar_close_ts_ms: Any,
+    arrival_ts_ms: Any,
+    decision_ts_ms: Any,
+    prior_bar_open_ts_ms: Optional[int] = None,
+    max_data_age_ms: int = MAX_DATA_AGE_MS,
+) -> Tuple[bool, str]:
+    """Validate strictly causal bar timestamps before settlement or allocator ingestion."""
+    if not _is_valid_ts_ms(bar_open_ts_ms):
+        return False, f"missing_or_invalid_bar_open_ts_ms:{bar_open_ts_ms!r}"
+    if not _is_valid_ts_ms(bar_close_ts_ms):
+        return False, f"missing_or_invalid_bar_close_ts_ms:{bar_close_ts_ms!r}"
+    if not _is_valid_ts_ms(arrival_ts_ms):
+        return False, f"missing_or_invalid_arrival_ts_ms:{arrival_ts_ms!r}"
+    if not _is_valid_ts_ms(decision_ts_ms):
+        return False, f"missing_or_invalid_decision_ts_ms:{decision_ts_ms!r}"
+    if prior_bar_open_ts_ms is not None:
+        if not _is_valid_ts_ms(prior_bar_open_ts_ms):
+            return False, f"invalid_prior_bar_open_ts_ms:{prior_bar_open_ts_ms!r}"
+        if bar_open_ts_ms <= prior_bar_open_ts_ms:
+            return False, (
+                f"non_monotonic_or_duplicate_bar_open_ts_ms:"
+                f"{bar_open_ts_ms}<={prior_bar_open_ts_ms}"
+            )
+    if bar_close_ts_ms < bar_open_ts_ms:
+        return False, f"bar_close_before_bar_open:{bar_close_ts_ms}<{bar_open_ts_ms}"
+    if arrival_ts_ms < bar_close_ts_ms:
+        return False, f"arrival_before_bar_close:{arrival_ts_ms}<{bar_close_ts_ms}"
+    if arrival_ts_ms > decision_ts_ms:
+        return False, f"unarrived_bar_after_decision_ts:{arrival_ts_ms}>{decision_ts_ms}"
+    age_from_close = decision_ts_ms - bar_close_ts_ms
+    age_from_arrival = decision_ts_ms - arrival_ts_ms
+    if age_from_close > max_data_age_ms or age_from_arrival > max_data_age_ms:
+        return False, (
+            f"stale_bar_exceeds_max_age_ms:"
+            f"close_age={age_from_close},arrival_age={age_from_arrival},max={max_data_age_ms}"
+        )
+    return True, ""
+
+
 def to_json_safe(obj: Any) -> Any:
-    """Recursively sanitize to strict RFC-8259 JSON primitives (rejects NaN/Inf)."""
+    """Recursively sanitize to strict RFC-8259 JSON primitives (rejects NaN/Inf, preserves exact Decimal)."""
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
@@ -374,8 +439,16 @@ def to_json_safe(obj: Any) -> Any:
     if isinstance(obj, Decimal):
         if not obj.is_finite():
             raise ValueError(f"non-finite Decimal in JSON payload: {obj!r}")
-        f = float(obj)
-        return 0.0 if abs(f) < 1e-15 else f
+        if obj.is_zero():
+            exp = obj.as_tuple().exponent
+            if isinstance(exp, int) and -12 <= exp < 0:
+                return "0." + ("0" * (-exp))
+            return "0"
+        tup = obj.as_tuple()
+        exp = tup.exponent
+        if isinstance(exp, int) and -18 <= exp <= 18 and (len(tup.digits) + abs(exp)) <= 50:
+            return format(obj, "f")
+        return str(obj)
     if isinstance(obj, float):
         if not math.isfinite(obj):
             raise ValueError(f"non-finite float in JSON payload: {obj!r}")
@@ -419,12 +492,15 @@ class PillarSpec:
     ann_vol_ref: float             # Standalone 1x annualized volatility
     live_haircut_frac: float       # Honest implementation shortfall / latency haircut
     fill_efficiency: float         # Expected partial-fill completion fraction in (0, 1]
-    roundtrip_cost_bp: float       # 2 * (half_spread + fee + slippage), UNVERIFIED
+    half_spread_bp: float          # Explicit one-way half bid-ask spread (bp, NO mid fills)
+    fee_bp: float                  # Explicit one-way venue fee (bp, UNVERIFIED base tier)
+    slippage_bp: float             # Explicit one-way market/execution slippage (bp)
+    roundtrip_cost_bp: float       # Exact 2 * (half_spread_bp + fee_bp + slippage_bp), UNVERIFIED
     annual_turnover_ref: float     # Standalone 1x annual one-way turnover multiple
     effective_adv_usd: float       # Effective daily market liquidity for Almgren-Chriss
     asset_daily_vol: float         # Underlying daily price volatility for impact law
-    margin_req_rate: float         # Standalone margin rate per $1 gross notional
-    delta_neutral_offset: float    # Portfolio-margin cross-offset eligibility [0, 1]
+    margin_req_rate: float         # Standalone undiscounted venue-local margin rate per $1 gross notional
+    delta_neutral_offset: float    # Max eligible offset ONLY if verified venue-local proof supplied [0, 1]
     vpin_sensitivity: float        # Adverse-selection exposure to toxic order flow [0, 1]
     hawkes_sensitivity: float      # Exposure to bursty liquidation order arrival [0, 1]
     generates_funding_surplus: bool
@@ -438,6 +514,10 @@ class PillarSpec:
     adl_sensitivity: float
     liquidation_backstop_payoff: float
     fee_schedule_verified: bool = FEE_SCHEDULE_VERIFIED
+
+    @property
+    def oneway_cost_bp(self) -> float:
+        return self.half_spread_bp + self.fee_bp + self.slippage_bp
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_safe({
@@ -453,6 +533,10 @@ class PillarSpec:
             "ann_vol_ref": _clean_float(self.ann_vol_ref, 4),
             "live_haircut_frac": _clean_float(self.live_haircut_frac, 4),
             "fill_efficiency": _clean_float(self.fill_efficiency, 4),
+            "half_spread_bp": _clean_float(self.half_spread_bp, 2),
+            "fee_bp": _clean_float(self.fee_bp, 2),
+            "slippage_bp": _clean_float(self.slippage_bp, 2),
+            "oneway_cost_bp": _clean_float(self.oneway_cost_bp, 2),
             "roundtrip_cost_bp": _clean_float(self.roundtrip_cost_bp, 2),
             "annual_turnover_ref": _clean_float(self.annual_turnover_ref, 2),
             "effective_adv_usd": _clean_float(self.effective_adv_usd, 2),
@@ -477,7 +561,7 @@ class VolProfileSpec:
     use_bandit_tilt: bool
     use_three_layer_margin: bool
     use_svi_put_boost: bool
-    base_margin_offset_factor: float   # Multiplier on Layer-2 delta-neutral margin need
+    base_margin_offset_factor: float   # Unused without explicit verified venue-local offset proof
     financing_spread_ann: float        # Annual borrow/funding cost on excess gross > 1.0
     description: str
 
@@ -500,7 +584,15 @@ class VolProfileSpec:
 
 @dataclass(frozen=True)
 class TotalSystemContextBar:
-    """Strictly causal daily telemetry bar (open-labelled naive UTC 00:00)."""
+    """Strictly causal daily telemetry bar (open-labelled naive UTC 00:00).
+
+    Clock invariants enforced prior to settlement and allocator updates:
+      - `bar_open_ts_ms` (alias `event_ts_ms`) strictly monotonic unique (`>` prior)
+      - `bar_close_ts_ms >= bar_open_ts_ms` (for daily bars: `bar_open_ts_ms + 86_400_000`)
+      - `arrival_ts_ms >= bar_close_ts_ms`
+      - `arrival_ts_ms <= decision_ts_ms`
+      - `decision_ts_ms - bar_close_ts_ms <= 48h` (`MAX_DATA_AGE_MS`)
+    """
 
     event_ts_ms: int
     arrival_ts_ms: int
@@ -509,13 +601,16 @@ class TotalSystemContextBar:
     realized_vol_ann: float
     hawkes_score: float       # [0, 1] bursty liquidation intensity
     vpin_score: float         # [0, 1] order-flow toxicity
-    funding_surplus_rate: float  # Daily realized positive funding surplus rate (>= 0)
+    funding_surplus_rate: float  # Daily signed funding rate (positive = longs pay shorts)
     crisis_shock_intensity: float  # 0.0 normal, up to 1.0 severe crash bar
+    bar_open_ts_ms: Optional[int] = None
+    bar_close_ts_ms: Optional[int] = None
+    decision_ts_ms: Optional[int] = None
 
 
 @dataclass(frozen=True)
 class CrisisScenarioSpec:
-    """Canonical historical crypto crisis specification (7 mandatory scenarios)."""
+    """Canonical modeled crypto crisis stress specification (7 mandatory scenarios)."""
 
     scenario_id: str
     label: str
@@ -548,6 +643,9 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.018,
             live_haircut_frac=0.10,
             fill_efficiency=0.99,
+            half_spread_bp=0.50,
+            fee_bp=0.50,
+            slippage_bp=0.25,
             roundtrip_cost_bp=2.5,
             annual_turnover_ref=4.0,
             effective_adv_usd=2_500_000_000.0,
@@ -584,7 +682,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.138,
             live_haircut_frac=0.24,
             fill_efficiency=0.92,
-            roundtrip_cost_bp=4.0,  # Maker-dominant spread capture; UNVERIFIED
+            half_spread_bp=0.75,
+            fee_bp=0.50,
+            slippage_bp=0.75,
+            roundtrip_cost_bp=4.0,  # Maker-dominant spread capture + inventory hedge; UNVERIFIED
             annual_turnover_ref=58.0,
             effective_adv_usd=48_000_000.0,
             asset_daily_vol=0.036,
@@ -620,6 +721,9 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.148,
             live_haircut_frac=0.27,
             fill_efficiency=0.90,
+            half_spread_bp=0.75,
+            fee_bp=0.50,
+            slippage_bp=1.00,
             roundtrip_cost_bp=4.5,  # Post-only + partial taker hedge; UNVERIFIED
             annual_turnover_ref=64.0,
             effective_adv_usd=65_000_000.0,
@@ -656,7 +760,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.198,
             live_haircut_frac=0.22,
             fill_efficiency=0.95,
-            roundtrip_cost_bp=13.0,  # 2 * (4.5 bp taker + 2.0 bp top-10 slip); UNVERIFIED
+            half_spread_bp=1.50,  # Explicit half bid-ask spread (no mid fills)
+            fee_bp=4.50,          # Hyperliquid base perp taker fee; UNVERIFIED
+            slippage_bp=2.00,     # Top-10 liquidity slippage
+            roundtrip_cost_bp=16.0,  # 2 * (1.5 half-spread + 4.5 taker + 2.0 slip); UNVERIFIED
             annual_turnover_ref=26.0,
             effective_adv_usd=650_000_000.0,
             asset_daily_vol=0.042,
@@ -692,7 +799,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.128,
             live_haircut_frac=0.20,
             fill_efficiency=0.94,
-            roundtrip_cost_bp=14.0,  # Cross-venue taker + spread; UNVERIFIED
+            half_spread_bp=1.50,
+            fee_bp=4.50,
+            slippage_bp=2.00,
+            roundtrip_cost_bp=16.0,  # Cross-venue half-spread + taker + slip; UNVERIFIED
             annual_turnover_ref=22.0,
             effective_adv_usd=800_000_000.0,
             asset_daily_vol=0.035,
@@ -728,7 +838,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.158,
             live_haircut_frac=0.20,
             fill_efficiency=0.92,
-            roundtrip_cost_bp=12.0,  # Deribit 5/0 bp + options spread; UNVERIFIED
+            half_spread_bp=2.00,
+            fee_bp=5.00,
+            slippage_bp=1.00,
+            roundtrip_cost_bp=16.0,  # Deribit 5/0 bp + explicit options half-spread + slip; UNVERIFIED
             annual_turnover_ref=16.0,
             effective_adv_usd=220_000_000.0,
             asset_daily_vol=0.045,
@@ -764,7 +877,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.168,
             live_haircut_frac=0.25,
             fill_efficiency=0.89,
-            roundtrip_cost_bp=14.0,
+            half_spread_bp=1.50,
+            fee_bp=4.50,
+            slippage_bp=2.00,
+            roundtrip_cost_bp=16.0,
             annual_turnover_ref=34.0,
             effective_adv_usd=95_000_000.0,
             asset_daily_vol=0.048,
@@ -807,7 +923,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.178,
             live_haircut_frac=0.32,  # Gas/Jito tip competition & revert reality
             fill_efficiency=0.86,
-            roundtrip_cost_bp=9.5,   # Gas + tip + AMM pool fee; UNVERIFIED
+            half_spread_bp=1.00,
+            fee_bp=2.50,
+            slippage_bp=1.25,
+            roundtrip_cost_bp=9.5,   # Gas + tip + AMM pool fee + spread; UNVERIFIED
             annual_turnover_ref=48.0,
             effective_adv_usd=28_000_000.0,  # Saturates rapidly past $5M-$25M!
             asset_daily_vol=0.045,
@@ -843,7 +962,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.164,
             live_haircut_frac=0.24,
             fill_efficiency=0.91,
-            roundtrip_cost_bp=20.0,  # Standard HIP-3 builder 9 bp/side + 1 bp slip; UNVERIFIED
+            half_spread_bp=2.00,
+            fee_bp=9.00,
+            slippage_bp=1.50,
+            roundtrip_cost_bp=25.0,  # Explicit half-spread + HIP-3 builder 9 bp/side + slip; UNVERIFIED
             annual_turnover_ref=24.0,
             effective_adv_usd=42_000_000.0,
             asset_daily_vol=0.040,
@@ -879,6 +1001,9 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.118,
             live_haircut_frac=0.20,
             fill_efficiency=0.93,
+            half_spread_bp=1.50,
+            fee_bp=3.00,
+            slippage_bp=1.50,
             roundtrip_cost_bp=12.0,
             annual_turnover_ref=14.0,
             effective_adv_usd=130_000_000.0,
@@ -915,7 +1040,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.208,
             live_haircut_frac=0.27,
             fill_efficiency=0.90,
-            roundtrip_cost_bp=14.5,
+            half_spread_bp=1.50,
+            fee_bp=4.50,
+            slippage_bp=2.00,
+            roundtrip_cost_bp=16.0,
             annual_turnover_ref=44.0,
             effective_adv_usd=480_000_000.0,
             asset_daily_vol=0.044,
@@ -951,7 +1079,10 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
             ann_vol_ref=0.148,
             live_haircut_frac=0.22,
             fill_efficiency=0.93,
-            roundtrip_cost_bp=13.5,
+            half_spread_bp=1.50,
+            fee_bp=4.50,
+            slippage_bp=1.50,
+            roundtrip_cost_bp=15.0,
             annual_turnover_ref=28.0,
             effective_adv_usd=310_000_000.0,
             asset_daily_vol=0.039,
@@ -976,6 +1107,15 @@ def _build_12_pillar_catalog() -> Tuple[PillarSpec, ...]:
         ),
     )
     assert tuple(s.pillar_id for s in specs) == PILLAR_IDS
+    for s in specs:
+        assert s.half_spread_bp > 0.0, f"{s.pillar_id} must carry explicit half_spread_bp > 0"
+        assert s.fee_bp >= 0.0 and s.slippage_bp >= 0.0
+        assert math.isclose(
+            s.roundtrip_cost_bp,
+            2.0 * (s.half_spread_bp + s.fee_bp + s.slippage_bp),
+            rel_tol=0.0,
+            abs_tol=1e-9,
+        ), f"{s.pillar_id} roundtrip_cost_bp mismatch"
     return specs
 
 
@@ -1631,16 +1771,40 @@ def _project_unit_weights_polytope(
     single_pillar_cap: float,
     single_venue_cap: float,
     min_active_pillars: int = 6,
-) -> List[float]:
+) -> Tuple[Optional[List[float]], str]:
     """Deterministically project normalized weights onto pillar, venue, and active caps.
 
-    Guarantees on return:
-      - `sum(u) == 1.0` (within 1e-8)
-      - `0 <= u_i <= single_pillar_cap`
-      - `sum_{i in venue V} u_i <= single_venue_cap`
+    Returns `(weights, "")` ONLY when all feasibility and post-projection invariants
+    hold strictly:
+      - `abs(sum(u) - 1.0) <= 1e-9`
+      - `0.0 <= u_i <= single_pillar_cap + 1e-9`
+      - `sum_{i in venue V} u_i <= single_venue_cap + 1e-9`
       - `|{i : u_i >= 0.01}| >= min_active_pillars`
+    Otherwise returns `(None, reason)` so callers fail closed to zero risk.
     """
     n = len(PILLAR_IDS)
+    if single_pillar_cap <= 0.0 or single_venue_cap <= 0.0:
+        return None, "non_positive_polytope_cap"
+    if n * single_pillar_cap < 1.0 - 1e-9:
+        return None, (
+            f"infeasible_single_pillar_cap:max_sum={n * single_pillar_cap:.6f}<1.0"
+        )
+
+    venue_indices: Dict[str, List[int]] = {}
+    for i, sp in enumerate(PILLAR_CATALOG):
+        venue_indices.setdefault(sp.primary_venue, []).append(i)
+
+    max_feasible_total = math.fsum(
+        min(len(idxs) * single_pillar_cap, single_venue_cap)
+        for idxs in venue_indices.values()
+    )
+    if max_feasible_total < 1.0 - 1e-9:
+        return None, (
+            f"infeasible_venue_cap_capacity:max_sum={max_feasible_total:.6f}<1.0"
+        )
+    if min_active_pillars > n or (min_active_pillars > 0 and single_pillar_cap < 0.01 - 1e-12):
+        return None, "infeasible_min_active_pillars"
+
     w = [max(0.0, float(x)) for x in raw_weights]
     s0 = math.fsum(w)
     if s0 <= _EPS:
@@ -1648,18 +1812,25 @@ def _project_unit_weights_polytope(
     else:
         w = [x / s0 for x in w]
 
-    venue_indices: Dict[str, List[int]] = {}
-    for i, sp in enumerate(PILLAR_CATALOG):
-        venue_indices.setdefault(sp.primary_venue, []).append(i)
-
-    # Lower bound floor for top min_active_pillars
+    # Lower bound floor for top min_active_pillars without breaching any venue cap
     ranked = sorted(range(n), key=lambda i: (w[i], -i), reverse=True)
     lb = [0.0] * n
     floor_val = min(0.02, single_pillar_cap * 0.25)
-    for idx in ranked[: min(min_active_pillars, n)]:
-        lb[idx] = floor_val
+    floor_val = max(floor_val, min(0.01, single_pillar_cap))
+    venue_lb_used: Dict[str, float] = {v: 0.0 for v in venue_indices}
+    assigned_active = 0
+    for idx in ranked:
+        if assigned_active >= min_active_pillars:
+            break
+        v_name = PILLAR_CATALOG[idx].primary_venue
+        if venue_lb_used[v_name] + floor_val <= single_venue_cap + 1e-12:
+            lb[idx] = floor_val
+            venue_lb_used[v_name] += floor_val
+            assigned_active += 1
+    if assigned_active < min_active_pillars or math.fsum(lb) > 1.0 + 1e-9:
+        return None, "infeasible_min_active_pillars_under_caps"
 
-    for _ in range(80):
+    for _ in range(140):
         # 1. Per-pillar bounds
         for i in range(n):
             if w[i] < lb[i]:
@@ -1682,10 +1853,13 @@ def _project_unit_weights_polytope(
         # 3. Simplex sum == 1.0 respecting both pillar and venue slack
         total = math.fsum(w)
         diff = 1.0 - total
-        if abs(diff) <= 1e-10:
+        if abs(diff) <= 1e-11:
             max_p = max(max(0.0, w[i] - single_pillar_cap) for i in range(n))
-            max_v = max(max(0.0, math.fsum(w[i] for i in idxs) - single_venue_cap) for idxs in venue_indices.values())
-            if max_p <= 1e-9 and max_v <= 1e-9:
+            max_v = max(
+                max(0.0, math.fsum(w[i] for i in idxs) - single_venue_cap)
+                for idxs in venue_indices.values()
+            )
+            if max_p <= 1e-10 and max_v <= 1e-10:
                 break
 
         if diff > 0.0:
@@ -1716,7 +1890,54 @@ def _project_unit_weights_polytope(
             for i in range(n):
                 w[i] -= reds[i] * cut
 
-    return [_clean_float(x, 8) for x in w]
+    # Strict post-projection invariant verification (fail closed on any breach)
+    w = [0.0 if abs(x) < 1e-15 else x for x in w]
+    if any((not _is_finite_number(x)) or x < -1e-12 or x > single_pillar_cap + 1e-9 for x in w):
+        return None, "projection_breached_single_pillar_cap"
+    if any(math.fsum(w[i] for i in idxs) > single_venue_cap + 1e-9 for idxs in venue_indices.values()):
+        return None, "projection_breached_single_venue_cap"
+    if abs(math.fsum(w) - 1.0) > 1e-9:
+        return None, f"projection_unit_sum_infeasible:sum={math.fsum(w):.8f}"
+    if sum(1 for x in w if x >= 0.01 - 1e-9) < min_active_pillars:
+        return None, "projection_breached_min_active_pillars"
+
+    return w, ""
+
+
+def _compute_margin_rates(
+    unit_w: Sequence[float],
+    verified_venue_margin_offsets: Optional[Mapping[str, Any]] = None,
+) -> Tuple[float, float, bool]:
+    """Compute `(effective_margin_rate, standalone_margin_rate, verified_offset_applied)`.
+
+    Unverified cross-venue or portfolio-margin discounts are STRICTLY FORBIDDEN:
+    without explicit verified same-venue matched offset proofs, `effective_margin_rate`
+    equals the undiscounted standalone venue-local margin requirement.
+    """
+    n = len(PILLAR_IDS)
+    standalone_rate = math.fsum(unit_w[i] * PILLAR_CATALOG[i].margin_req_rate for i in range(n))
+    if not verified_venue_margin_offsets or not isinstance(verified_venue_margin_offsets, Mapping):
+        return standalone_rate, standalone_rate, False
+
+    eff_rate = 0.0
+    any_applied = False
+    for i, sp in enumerate(PILLAR_CATALOG):
+        proof = verified_venue_margin_offsets.get(sp.pillar_id)
+        if (
+            isinstance(proof, Mapping)
+            and proof.get("verified") is True
+            and proof.get("venue") == sp.primary_venue
+            and isinstance(proof.get("proof_id"), str)
+            and bool(proof["proof_id"].strip())
+            and _is_finite_number(proof.get("matched_offset_fraction"))
+            and 0.0 < float(proof["matched_offset_fraction"]) <= 0.50
+        ):
+            frac = float(proof["matched_offset_fraction"])
+            eff_rate += unit_w[i] * sp.margin_req_rate * (1.0 - frac * sp.delta_neutral_offset)
+            any_applied = True
+        else:
+            eff_rate += unit_w[i] * sp.margin_req_rate
+    return eff_rate, standalone_rate, any_applied
 
 
 def _smooth_dd_throttle(current_dd: float, soft_brake: float, hard_stop: float) -> float:
@@ -1745,6 +1966,13 @@ def allocate_total_system_causal(
     *,
     prev_weights: Optional[Mapping[str, float]] = None,
     as_of_index: Optional[int] = None,
+    bar_open_ts_ms: Optional[int] = None,
+    bar_close_ts_ms: Optional[int] = None,
+    arrival_ts_ms: Optional[int] = None,
+    decision_ts_ms: Optional[int] = None,
+    prior_bar_open_ts_ms: Optional[int] = None,
+    require_clock: bool = False,
+    verified_venue_margin_offsets: Optional[Mapping[str, Any]] = None,
     cov_lookback_bars: int = 45,
     cov_shrinkage: float = 0.20,
     single_pillar_cap: float = 0.20,
@@ -1753,16 +1981,18 @@ def allocate_total_system_causal(
     rebalance_deadband: float = 0.015,
     live: bool = False,
 ) -> Dict[str, Any]:
-    """Strictly causal 12-pillar master allocator with bandit tilt, regime-vol ratchet, and 3-layer margin caps.
+    """Strictly causal 12-pillar master allocator with bandit tilt, regime-vol ratchet, and standalone margin caps.
 
     Guarantees:
       - Raises `PermissionError` if `live` is not False (`PAPER_SHADOW_ONLY`).
+      - Rejects cap overrides exceeding constitutional ceilings (`single_pillar_cap <= 0.20`,
+        `single_venue_cap <= 0.35`, `max_margin_util <= 0.90`).
       - Uses ONLY history `<= as_of_index` (bit-for-bit prefix invariant).
-      - Fails closed (zero risk weights) on NaN/Inf, negative DD/vol, out-of-range
-        VPIN/Hawkes, or `FAIL_CLOSED_HALT` / unknown regime.
-      - Enforces `single_pillar_cap` (`<= 20%`), `single_venue_cap` (`<= 35%`),
-        `effective_margin_util <= max_margin_util` (`80%`), and unblockable risk
-        reductions under stress/DD.
+      - Fails closed (zero risk weights) on clock violations, NaN/Inf/bool-as-number,
+        infeasible polytope caps, negative DD/vol, out-of-range VPIN/Hawkes, or
+        `FAIL_CLOSED_HALT` / unknown regime.
+      - Enforces standalone undiscounted margin utilization (`<= max_margin_util`)
+        unless explicit verified same-venue matched offset proofs are supplied.
     """
     guard_paper_shadow_only(live=live)
 
@@ -1772,12 +2002,28 @@ def allocate_total_system_causal(
     if prof is None:
         raise ValueError(f"unknown vol profile {profile!r}; expected one of {VOL_PROFILE_IDS}")
 
-    if not (0.05 <= float(single_pillar_cap) <= 1.0):
-        raise ValueError(f"single_pillar_cap must be in [0.05, 1.0], got {single_pillar_cap!r}")
-    if not (0.20 <= float(single_venue_cap) <= 1.0):
-        raise ValueError(f"single_venue_cap must be in [0.20, 1.0], got {single_venue_cap!r}")
-    if not (0.10 <= float(max_margin_util) <= 0.95):
-        raise ValueError(f"max_margin_util must be in [0.10, 0.95], got {max_margin_util!r}")
+    if not _is_finite_number(single_pillar_cap) or not (
+        0.0 < float(single_pillar_cap) <= MAX_CONSTITUTIONAL_PILLAR_CAP + 1e-12
+    ):
+        raise ValueError(
+            f"single_pillar_cap must be in (0.0, {MAX_CONSTITUTIONAL_PILLAR_CAP}], got {single_pillar_cap!r}"
+        )
+    if not _is_finite_number(single_venue_cap) or not (
+        0.0 < float(single_venue_cap) <= MAX_CONSTITUTIONAL_VENUE_CAP + 1e-12
+    ):
+        raise ValueError(
+            f"single_venue_cap must be in (0.0, {MAX_CONSTITUTIONAL_VENUE_CAP}], got {single_venue_cap!r}"
+        )
+    if not _is_finite_number(max_margin_util) or not (
+        0.10 <= float(max_margin_util) <= MAX_CONSTITUTIONAL_MARGIN_UTIL + 1e-12
+    ):
+        raise ValueError(
+            f"max_margin_util must be in [0.10, {MAX_CONSTITUTIONAL_MARGIN_UTIL}], got {max_margin_util!r}"
+        )
+
+    eff_pillar_cap = min(float(single_pillar_cap), MAX_CONSTITUTIONAL_PILLAR_CAP)
+    eff_venue_cap = min(float(single_venue_cap), MAX_CONSTITUTIONAL_VENUE_CAP)
+    eff_max_margin = min(float(max_margin_util), MAX_CONSTITUTIONAL_MARGIN_UTIL)
 
     def _fail_closed_response(reason: str) -> Dict[str, Any]:
         zeros = {pid: 0.0 for pid in PILLAR_IDS}
@@ -1806,14 +2052,33 @@ def allocate_total_system_causal(
                 "layer2_delta_neutral": 0.0,
                 "layer3_tactical_convex": 0.0,
             },
+            "standalone_margin_util": 0.0,
             "portfolio_margin_util": 0.0,
             "naive_margin_util": 0.0,
             "margin_efficiency_gain": 0.0,
+            "margin_estimation_label": "aggregate_standalone_undiscounted_estimate",
+            "unverified_margin_discount_applied": False,
             "bandit_tilts": {pid: 1.0 for pid in PILLAR_IDS},
             "vpin_cancel_shield_active": True,
             "hawkes_throttle_factor": 0.0,
             "dd_throttle_factor": 0.0,
         })
+
+    # Clock validation when required or when any timestamp argument is supplied
+    any_clock_supplied = any(
+        ts is not None
+        for ts in (bar_open_ts_ms, bar_close_ts_ms, arrival_ts_ms, decision_ts_ms, prior_bar_open_ts_ms)
+    )
+    if require_clock or any_clock_supplied:
+        clock_ok, clock_reason = _validate_bar_clock(
+            bar_open_ts_ms=bar_open_ts_ms,
+            bar_close_ts_ms=bar_close_ts_ms,
+            arrival_ts_ms=arrival_ts_ms,
+            decision_ts_ms=decision_ts_ms,
+            prior_bar_open_ts_ms=prior_bar_open_ts_ms,
+        )
+        if not clock_ok:
+            return _fail_closed_response(clock_reason)
 
     # Fail-closed validation of all scalar telemetry inputs
     if not isinstance(regime_label, str) or regime_label not in VALID_ACTIVE_REGIMES:
@@ -1892,12 +2157,14 @@ def allocate_total_system_causal(
         raw_u[i] = (inv_vol / max(cluster_load, 1.0)) * regime_t * bandit_tilts[i] * shield_mult * convex_boost
 
     # Project normalized risk weights onto hard single-pillar (<=20%) and single-venue (<=35%) polytope
-    unit_w = _project_unit_weights_polytope(
+    unit_w, proj_err = _project_unit_weights_polytope(
         raw_u,
-        single_pillar_cap=single_pillar_cap,
-        single_venue_cap=single_venue_cap,
+        single_pillar_cap=eff_pillar_cap,
+        single_venue_cap=eff_venue_cap,
         min_active_pillars=6,
     )
+    if unit_w is None:
+        return _fail_closed_response(proj_err)
 
     # 4. Unit-gross ex-ante annualized volatility from causal covariance
     unit_var_daily = 0.0
@@ -1941,26 +2208,12 @@ def allocate_total_system_causal(
             eff_min_gross = prof.min_gross * dd_throttle
             gross = min(regime_gross_cap, max(eff_min_gross, raw_gross))
 
-    # 6. 3-Layer Unified Portfolio-Margin Recycling & <=80% Margin Utilization Ceiling
-    naive_margin_rate = math.fsum(unit_w[i] * PILLAR_CATALOG[i].margin_req_rate for i in range(n))
-    if prof.use_three_layer_margin:
-        # Layer 1 (LTV 0.90) + Layer 2 delta-neutral cross-offset + Layer 3 capped SVI offset
-        eff_margin_rate = 0.0
-        for i, sp in enumerate(PILLAR_CATALOG):
-            if sp.margin_layer == "layer1_collateral":
-                eff_margin_rate += unit_w[i] * sp.margin_req_rate
-            elif sp.margin_layer == "layer2_delta_neutral":
-                offset_mult = 1.0 - (1.0 - prof.base_margin_offset_factor) * sp.delta_neutral_offset
-                eff_margin_rate += unit_w[i] * sp.margin_req_rate * offset_mult
-            else:
-                # Layer 3 tactical + SVI puts (modest portfolio-margin offset)
-                l3_mult = 0.88 if sp.pillar_id == "svi_options_tail_hedge" else 0.95
-                eff_margin_rate += unit_w[i] * sp.margin_req_rate * l3_mult
-    else:
-        eff_margin_rate = naive_margin_rate * 0.92
-
+    # 6. Standalone Undiscounted Margin Ceiling (NO unverified cross-venue discounts!)
+    eff_margin_rate, standalone_margin_rate, verified_offsets_applied = _compute_margin_rates(
+        unit_w, verified_venue_margin_offsets=verified_venue_margin_offsets
+    )
     if gross > _EPS and eff_margin_rate > _EPS:
-        max_gross_by_margin = max_margin_util / eff_margin_rate
+        max_gross_by_margin = eff_max_margin / eff_margin_rate
         if gross > max_gross_by_margin:
             gross = max_gross_by_margin
 
@@ -1977,7 +2230,6 @@ def allocate_total_system_causal(
                 final_lev = [min(aim_lev[i], prev_vec[i]) if aim_lev[i] < prev_vec[i] else (
                     prev_vec[i] + 0.50 * (aim_lev[i] - prev_vec[i]) if not (gross <= _EPS) else 0.0
                 ) for i in range(n)]
-                # Re-cap gross so total never exceeds target gross
                 tot_lev = math.fsum(final_lev)
                 if tot_lev > gross + 1e-9 and tot_lev > _EPS:
                     sc = gross / tot_lev
@@ -2001,34 +2253,48 @@ def allocate_total_system_causal(
     else:
         final_lev = aim_lev
 
-    # Re-enforce exact polytope caps after smoothing
+    # Re-enforce exact polytope caps & standalone margin ceiling after smoothing
     final_gross = math.fsum(final_lev)
     if final_gross > _EPS:
-        final_unit = _project_unit_weights_polytope(
+        final_unit, final_proj_err = _project_unit_weights_polytope(
             [x / final_gross for x in final_lev],
-            single_pillar_cap=single_pillar_cap,
-            single_venue_cap=single_venue_cap,
+            single_pillar_cap=eff_pillar_cap,
+            single_venue_cap=eff_venue_cap,
             min_active_pillars=6,
         )
-        # Re-check margin ceiling after final projection
-        final_eff_mr = math.fsum(
-            final_unit[i] * PILLAR_CATALOG[i].margin_req_rate * (
-                1.0 if not prof.use_three_layer_margin else (
-                    1.0 if PILLAR_CATALOG[i].margin_layer == "layer1_collateral"
-                    else (1.0 - (1.0 - prof.base_margin_offset_factor) * PILLAR_CATALOG[i].delta_neutral_offset)
-                    if PILLAR_CATALOG[i].margin_layer == "layer2_delta_neutral"
-                    else (0.88 if PILLAR_CATALOG[i].pillar_id == "svi_options_tail_hedge" else 0.95)
-                )
-            )
-            for i in range(n)
+        if final_unit is None:
+            return _fail_closed_response(final_proj_err)
+
+        final_eff_mr, final_standalone_mr, verified_offsets_applied = _compute_margin_rates(
+            final_unit, verified_venue_margin_offsets=verified_venue_margin_offsets
         )
-        if final_eff_mr > _EPS and final_gross * final_eff_mr > max_margin_util:
-            final_gross = max_margin_util / final_eff_mr
+        if final_eff_mr > _EPS and final_gross * final_eff_mr > eff_max_margin:
+            final_gross = eff_max_margin / final_eff_mr
+        # Guard against 6-decimal rounding nudging standalone margin over ceiling
         final_lev = [final_unit[i] * final_gross for i in range(n)]
+        rounded_lev = [_clean_float(x, 6) for x in final_lev]
+        rounded_eff_util = math.fsum(
+            rounded_lev[i] * PILLAR_CATALOG[i].margin_req_rate
+            for i in range(n)
+        ) if not verified_offsets_applied else math.fsum(rounded_lev) * final_eff_mr
+        if rounded_eff_util > eff_max_margin and final_eff_mr > _EPS:
+            final_gross = max(0.0, (eff_max_margin - 1e-6) / final_eff_mr)
+            final_lev = [final_unit[i] * final_gross for i in range(n)]
+            rounded_lev = [_clean_float(x, 6) for x in final_lev]
+
+        # Strict gross reconciliation & cap verification before emitting active weights
+        reconciled_gross = math.fsum(rounded_lev)
+        if abs(math.fsum(final_unit) - 1.0) > 1e-9:
+            return _fail_closed_response("final_unit_sum_reconciliation_failed")
+        if abs(reconciled_gross - final_gross) > 1e-4 * max(1.0, final_gross):
+            return _fail_closed_response("final_gross_reconciliation_failed")
+        final_gross = reconciled_gross
+        final_lev = rounded_lev
     else:
         final_unit = [0.0] * n
         final_lev = [0.0] * n
         final_eff_mr = 0.0
+        final_standalone_mr = 0.0
 
     # Telemetry & attribution metrics
     venue_shares: Dict[str, float] = {}
@@ -2048,9 +2314,14 @@ def allocate_total_system_causal(
     ex_ante_vol = math.sqrt(max(ex_ante_var, 0.0) * DAYS_PER_YEAR)
     enb_val = compute_meucci_enb(final_unit, cov_t) if final_gross > _EPS else 0.0
 
-    naive_util = final_gross * naive_margin_rate
-    pm_util = final_gross * final_eff_mr
-    margin_gain = (naive_util - pm_util) / max(naive_util, _EPS) if naive_util > _EPS else 0.0
+    standalone_util = math.fsum(final_lev[i] * PILLAR_CATALOG[i].margin_req_rate for i in range(n))
+    pm_util = final_gross * final_eff_mr if verified_offsets_applied else standalone_util
+    margin_gain = (standalone_util - pm_util) / max(standalone_util, _EPS) if standalone_util > _EPS else 0.0
+    margin_label = (
+        "verified_venue_local_matched_offset_estimate"
+        if verified_offsets_applied
+        else "aggregate_standalone_undiscounted_estimate"
+    )
 
     return to_json_safe({
         "engine_id": ENGINE_ID,
@@ -2064,18 +2335,21 @@ def allocate_total_system_causal(
         "fail_closed_reason": "",
         "normalized_weights": {PILLAR_IDS[i]: _clean_float(final_unit[i], 6) for i in range(n)},
         "levered_weights": {PILLAR_IDS[i]: _clean_float(final_lev[i], 6) for i in range(n)},
-        "gross_leverage": _clean_float(final_gross, 4),
+        "gross_leverage": _clean_float(final_gross, 6),
         "target_vol_ann": _clean_float(target_vol, 4),
         "ex_ante_vol_ann": _clean_float(ex_ante_vol, 4),
         "enb": _clean_float(enb_val, 4),
-        "active_pillar_count": int(sum(1 for u in final_unit if u >= 0.01)),
+        "active_pillar_count": int(sum(1 for u in final_unit if u >= 0.01 - 1e-9)),
         "max_pillar_share": _clean_float(max(final_unit) if final_unit else 0.0, 6),
         "max_venue_share": _clean_float(max(venue_shares.values()) if venue_shares else 0.0, 6),
         "venue_shares": {k: _clean_float(v, 6) for k, v in sorted(venue_shares.items())},
         "layer_allocations": {k: _clean_float(v, 4) for k, v in layer_alloc.items()},
+        "standalone_margin_util": _clean_float(standalone_util, 4),
         "portfolio_margin_util": _clean_float(pm_util, 4),
-        "naive_margin_util": _clean_float(naive_util, 4),
+        "naive_margin_util": _clean_float(standalone_util, 4),
         "margin_efficiency_gain": _clean_float(max(0.0, margin_gain), 4),
+        "margin_estimation_label": margin_label,
+        "unverified_margin_discount_applied": False,
         "bandit_tilts": {PILLAR_IDS[i]: _clean_float(bandit_tilts[i], 4) for i in range(n)},
         "vpin_cancel_shield_active": bool(vpin_shield_active),
         "hawkes_throttle_factor": _clean_float(hawkes_throttle, 4),
@@ -2174,10 +2448,13 @@ def generate_total_system_panel(
             vol_mult = 0.92
 
         ev_ts = base_ts_ms + t * DAY_MS
+        close_ts = ev_ts + DAY_MS
+        arrival_ts = close_ts + 400       # Explicit arrival latency AFTER daily bar close
+        decision_ts = close_ts + 1_000    # Explicit decision clock >= arrival_ts
         context_bars.append(
             TotalSystemContextBar(
                 event_ts_ms=ev_ts,
-                arrival_ts_ms=ev_ts + 400,  # Explicit arrival latency > event_ts
+                arrival_ts_ms=arrival_ts,
                 regime_label=regime,
                 btc_ret=round(btc_ret, 6),
                 realized_vol_ann=round(rv_ann, 4),
@@ -2185,6 +2462,9 @@ def generate_total_system_panel(
                 vpin_score=round(vpin, 4),
                 funding_surplus_rate=round(funding_surplus, 7),
                 crisis_shock_intensity=round(shock_int, 4),
+                bar_open_ts_ms=ev_ts,
+                bar_close_ts_ms=close_ts,
+                decision_ts_ms=decision_ts,
             )
         )
 
@@ -2491,32 +2771,26 @@ def compute_cscv_pbo(
 # ---------------------------------------------------------------------------
 # Full 730-Day Strictly Causal Total-System Replay (`simulate_total_apex_system`)
 # ---------------------------------------------------------------------------
-def simulate_total_apex_system(
-    starting_capital_usd: Union[float, int, Decimal] = 200_000.0,
-    cost_mult: float = 1.0,
+def _run_total_system_replay(
     *,
-    n_days: int = 730,
-    profile: Union[str, VolProfileSpec] = "DYNAMIC_RATCHET_TOTAL",
-    seed: int = 20261122,
-    live_haircut_enabled: bool = True,
-    custom_panel: Optional[Mapping[str, Any]] = None,
+    starting_capital_usd: Union[float, int, Decimal],
+    cost_mult: float,
+    profile: Union[str, VolProfileSpec],
+    panel: Mapping[str, Any],
+    effective_live_haircut: Union[bool, str],
+    decision_timestamps_ms: Optional[Sequence[Optional[int]]] = None,
+    verified_venue_margin_offsets: Optional[Mapping[str, Any]] = None,
     single_pillar_cap: float = 0.20,
     single_venue_cap: float = 0.35,
     max_margin_util: float = 0.80,
-    live: bool = False,
+    initial_valid_ret_rows: Optional[Sequence[Sequence[float]]] = None,
+    initial_valid_vol_rows: Optional[Sequence[Sequence[float]]] = None,
+    initial_prev_lev: Optional[Mapping[str, float]] = None,
+    initial_prior_open_ts_ms: Optional[int] = None,
+    min_bars: int = 12,
+    return_internal_state: bool = False,
 ) -> Dict[str, Any]:
-    """Run strictly causal 730-day multi-pillar replay with exact `Decimal` NAV accounting.
-
-    Models:
-      - Exact `decimal.Decimal` (`ROUND_HALF_UP`) daily NAV & PnL conservation.
-      - No-mid-fill rebalancing + internal pillar churn costs scaled by `cost_mult`.
-      - Funding-financed SVI OTM put tail-hedge overlay strictly <= 25% of
-        realized positive perp funding surplus (`Decimal` `ROUND_DOWN`, $0 borrow).
-      - Honest live-deployment haircut and excess-leverage financing cost.
-      - Strictly causal step-by-step allocation (bar `t` uses only `<= t`).
-    """
-    guard_paper_shadow_only(live=live)
-
+    """Core strictly causal multi-pillar replay engine with exact Decimal accounting."""
     start_nav_dec = _to_decimal_cents(starting_capital_usd, rounding=ROUND_HALF_UP)
     if start_nav_dec <= _DEC_ZERO:
         raise ValueError(f"starting_capital_usd must be > 0, got {starting_capital_usd!r}")
@@ -2530,29 +2804,40 @@ def simulate_total_apex_system(
     if prof is None:
         raise ValueError(f"unknown vol profile {profile!r}; expected one of {VOL_PROFILE_IDS}")
 
-    panel = custom_panel if custom_panel is not None else generate_total_system_panel(
-        n_days=n_days,
-        seed=seed,
-        live_haircut_enabled=live_haircut_enabled,
-    )
-    ctx_bars: Sequence[TotalSystemContextBar] = panel["context_bars"]
+    if not _is_finite_number(single_pillar_cap) or not (
+        0.0 < float(single_pillar_cap) <= MAX_CONSTITUTIONAL_PILLAR_CAP + 1e-12
+    ):
+        raise ValueError(
+            f"single_pillar_cap must be in (0.0, {MAX_CONSTITUTIONAL_PILLAR_CAP}], got {single_pillar_cap!r}"
+        )
+    if not _is_finite_number(single_venue_cap) or not (
+        0.0 < float(single_venue_cap) <= MAX_CONSTITUTIONAL_VENUE_CAP + 1e-12
+    ):
+        raise ValueError(
+            f"single_venue_cap must be in (0.0, {MAX_CONSTITUTIONAL_VENUE_CAP}], got {single_venue_cap!r}"
+        )
+    if not _is_finite_number(max_margin_util) or not (
+        0.10 <= float(max_margin_util) <= MAX_CONSTITUTIONAL_MARGIN_UTIL + 1e-12
+    ):
+        raise ValueError(
+            f"max_margin_util must be in [0.10, {MAX_CONSTITUTIONAL_MARGIN_UTIL}], got {max_margin_util!r}"
+        )
+
+    ctx_bars: Sequence[Any] = panel["context_bars"]
     t_len = len(ctx_bars)
-    if t_len < 12:
-        raise ValueError(f"panel must contain at least 12 bars, got {t_len}")
+    if t_len < min_bars:
+        raise ValueError(f"panel must contain at least {min_bars} bars, got {t_len}")
 
-    p_returns: Mapping[str, Sequence[float]] = panel["pillar_returns"]
-    p_vols: Mapping[str, Sequence[float]] = panel["pillar_vols"]
+    p_returns: Mapping[str, Sequence[Any]] = panel["pillar_returns"]
+    p_vols: Mapping[str, Sequence[Any]] = panel["pillar_vols"]
+    if not isinstance(p_returns, Mapping) or any(pid not in p_returns for pid in PILLAR_IDS):
+        raise ValueError("panel['pillar_returns'] must contain all 12 PILLAR_IDS")
+    if not isinstance(p_vols, Mapping) or any(pid not in p_vols for pid in PILLAR_IDS):
+        raise ValueError("panel['pillar_vols'] must contain all 12 PILLAR_IDS")
+
+    panel_decision_ts = panel.get("decision_timestamps_ms")
     n = len(PILLAR_IDS)
-
-    # Pre-build row views for fast O(1) causal slicing [:t+1]
-    ret_rows: List[List[float]] = [
-        [float(p_returns[pid][t]) for pid in PILLAR_IDS]
-        for t in range(t_len)
-    ]
-    vol_rows: List[List[float]] = [
-        [float(p_vols[pid][t]) for pid in PILLAR_IDS]
-        for t in range(t_len)
-    ]
+    zero_w: Dict[str, float] = {pid: 0.0 for pid in PILLAR_IDS}
 
     nav_dec = start_nav_dec
     peak_nav_dec = start_nav_dec
@@ -2567,7 +2852,13 @@ def simulate_total_apex_system(
     gross_history: List[float] = []
     enb_history: List[float] = []
     margin_util_history: List[float] = []
+    standalone_margin_util_history: List[float] = []
     turnover_history: List[float] = []
+    naive_turnover_history: List[float] = []
+    bandit_tilts_history: List[Dict[str, float]] = []
+    held_put_nav_frac_history: List[float] = []
+    fail_closed_events: List[Dict[str, Any]] = []
+    excluded_bar_indices: List[int] = []
 
     total_gross_pnl_dec = _DEC_ZERO
     total_exec_cost_dec = _DEC_ZERO
@@ -2575,10 +2866,22 @@ def simulate_total_apex_system(
     total_put_spend_dec = _DEC_ZERO
     total_put_payoff_dec = _DEC_ZERO
     total_pos_funding_dec = _DEC_ZERO
+    total_purchased_put_notional_dec = _DEC_ZERO
+    total_liq_clip_dec = _DEC_ZERO
     principal_borrowed_for_puts_dec = _DEC_ZERO
 
     pillar_pnl_contrib_dec: Dict[str, Decimal] = {pid: _DEC_ZERO for pid in PILLAR_IDS}
-    prev_lev: Dict[str, float] = {pid: 0.0 for pid in PILLAR_IDS}
+    valid_ret_rows: List[List[float]] = [list(r) for r in initial_valid_ret_rows] if initial_valid_ret_rows else []
+    valid_vol_rows: List[List[float]] = [list(r) for r in initial_valid_vol_rows] if initial_valid_vol_rows else []
+    prior_accepted_open_ts_ms: Optional[int] = initial_prior_open_ts_ms
+    prev_lev: Dict[str, float] = (
+        {pid: float(initial_prev_lev.get(pid, 0.0)) for pid in PILLAR_IDS}
+        if initial_prev_lev is not None
+        else dict(zero_w)
+    )
+    has_prev_bar: bool = initial_prev_lev is not None
+    last_bandit_tilts: Dict[str, float] = {pid: 1.0 for pid in PILLAR_IDS}
+    active_put_tranches: List[Dict[str, Any]] = []
     liquidated = False
 
     yr1_nav_dec: Optional[Decimal] = None
@@ -2586,103 +2889,390 @@ def simulate_total_apex_system(
 
     for t in range(t_len):
         ctx = ctx_bars[t]
-        row_t = ret_rows[t]
+
+        # ------------------------------------------------------------------
+        # 0. Pre-settlement clock & raw telemetry validation (one bar at a time,
+        #    strictly BEFORE any coercion, NAV settlement, or allocator update)
+        # ------------------------------------------------------------------
+        fail_reason: Optional[str] = None
+        bar_open: Any = None
+        bar_close: Any = None
+        arrival: Any = None
+        decision: Any = None
+
+        if not isinstance(ctx, TotalSystemContextBar):
+            fail_reason = f"invalid_context_bar_type:{type(ctx).__name__}"
+        else:
+            raw_bar_open = ctx.bar_open_ts_ms
+            raw_event_ts = ctx.event_ts_ms
+            if raw_bar_open is not None and raw_event_ts is not None:
+                if not (_is_valid_ts_ms(raw_bar_open) and _is_valid_ts_ms(raw_event_ts)) or raw_bar_open != raw_event_ts:
+                    fail_reason = f"inconsistent_bar_open_and_event_ts_ms:{raw_bar_open!r}!={raw_event_ts!r}"
+                else:
+                    bar_open = raw_bar_open
+            else:
+                bar_open = raw_bar_open if raw_bar_open is not None else raw_event_ts
+
+            bar_close = ctx.bar_close_ts_ms
+            arrival = ctx.arrival_ts_ms
+            if decision_timestamps_ms is not None:
+                decision = decision_timestamps_ms[t] if t < len(decision_timestamps_ms) else None
+            elif ctx.decision_ts_ms is not None:
+                decision = ctx.decision_ts_ms
+            elif isinstance(panel_decision_ts, Sequence) and not isinstance(panel_decision_ts, (str, bytes)) and t < len(panel_decision_ts):
+                decision = panel_decision_ts[t]
+            else:
+                decision = None
+
+            if fail_reason is None:
+                clock_ok, clock_reason = _validate_bar_clock(
+                    bar_open_ts_ms=bar_open,
+                    bar_close_ts_ms=bar_close,
+                    arrival_ts_ms=arrival,
+                    decision_ts_ms=decision,
+                    prior_bar_open_ts_ms=prior_accepted_open_ts_ms,
+                )
+                if not clock_ok:
+                    fail_reason = clock_reason
+
+            if fail_reason is None:
+                if not isinstance(ctx.regime_label, str) or ctx.regime_label not in VALID_ACTIVE_REGIMES:
+                    fail_reason = f"halt_or_unknown_regime:{ctx.regime_label!r}"
+                elif not _is_finite_number(ctx.btc_ret) or float(ctx.btc_ret) < -1.0:
+                    fail_reason = f"invalid_btc_ret:{ctx.btc_ret!r}"
+                elif not _is_finite_number(ctx.realized_vol_ann) or float(ctx.realized_vol_ann) < 0.0:
+                    fail_reason = f"invalid_realized_vol_ann:{ctx.realized_vol_ann!r}"
+                elif not _is_finite_number(ctx.hawkes_score) or not (0.0 <= float(ctx.hawkes_score) <= 1.0):
+                    fail_reason = f"invalid_hawkes_score:{ctx.hawkes_score!r}"
+                elif not _is_finite_number(ctx.vpin_score) or not (0.0 <= float(ctx.vpin_score) <= 1.0):
+                    fail_reason = f"invalid_vpin_score:{ctx.vpin_score!r}"
+                elif not _is_finite_number(ctx.funding_surplus_rate):
+                    fail_reason = f"invalid_funding_surplus_rate:{ctx.funding_surplus_rate!r}"
+                elif not _is_finite_number(ctx.crisis_shock_intensity) or not (0.0 <= float(ctx.crisis_shock_intensity) <= 1.0):
+                    fail_reason = f"invalid_crisis_shock_intensity:{ctx.crisis_shock_intensity!r}"
+
+            if fail_reason is None:
+                for pid in PILLAR_IDS:
+                    r_seq = p_returns[pid]
+                    v_seq = p_vols[pid]
+                    if t >= len(r_seq):
+                        fail_reason = f"missing_pillar_return:{pid}"
+                        break
+                    if t >= len(v_seq):
+                        fail_reason = f"missing_pillar_vol:{pid}"
+                        break
+                    raw_r = r_seq[t]
+                    raw_v = v_seq[t]
+                    if not _is_finite_number(raw_r):
+                        fail_reason = f"invalid_pillar_return:{pid}:{raw_r!r}"
+                        break
+                    if not _is_finite_number(raw_v) or float(raw_v) < 0.0:
+                        fail_reason = f"invalid_pillar_vol:{pid}:{raw_v!r}"
+                        break
+
+        if fail_reason is not None:
+            # Exclude violated bar from NAV settlement AND allocator/bandit history:
+            # zero P&L booked, equity & bandit weights bit-for-bit unchanged, flat halt target.
+            gross_returns.append(0.0)
+            net_returns.append(0.0)
+            nav_history_usd.append(f"{nav_dec:.2f}")
+            daily_net_pnl_usd_list.append(_DEC_ZERO)
+            weight_history.append(dict(zero_w))
+            levered_weight_history.append(dict(zero_w))
+            regime_history.append(REGIME_FAIL_CLOSED_HALT)
+            gross_history.append(0.0)
+            enb_history.append(0.0)
+            margin_util_history.append(0.0)
+            standalone_margin_util_history.append(0.0)
+            turnover_history.append(0.0)
+            naive_turnover_history.append(0.0)
+            bandit_tilts_history.append(dict(last_bandit_tilts))
+            held_put_nav_frac_history.append(
+                float(sum((tr["notional_usd"] for tr in active_put_tranches), _DEC_ZERO) / nav_dec)
+                if nav_dec > _DEC_ZERO
+                else 0.0
+            )
+            fail_closed_events.append({"bar_index": t, "reason": fail_reason})
+            excluded_bar_indices.append(t)
+            if t == min(DAYS_PER_YEAR - 1, t_len - 1):
+                yr1_nav_dec = nav_dec
+            if t == min(2 * DAYS_PER_YEAR - 1, t_len - 1):
+                yr2_nav_dec = nav_dec
+            prev_lev = dict(zero_w)
+            has_prev_bar = True
+            continue
+
+        # Safe coercion ONLY after full pre-bar validation succeeded
+        row_t = [float(p_returns[pid][t]) for pid in PILLAR_IDS]
+        vol_t = [float(p_vols[pid][t]) for pid in PILLAR_IDS]
+        btc_ret_t = float(ctx.btc_ret)
+        hawkes_t = float(ctx.hawkes_score)
+        vpin_t = float(ctx.vpin_score)
+        funding_rate_t = float(ctx.funding_surplus_rate)
+
+        # Expire any previously purchased put contracts whose tenor elapsed
+        active_put_tranches = [
+            tr for tr in active_put_tranches
+            if bar_open <= tr["expiry_open_ts_ms"]
+        ]
+        held_put_notional_usd = sum((tr["notional_usd"] for tr in active_put_tranches), _DEC_ZERO)
+        held_put_nav_frac_history.append(
+            float(held_put_notional_usd / nav_dec) if nav_dec > _DEC_ZERO else 0.0
+        )
+
+        # ------------------------------------------------------------------
+        # 1. Realize bar t holding P&L on positions decided at bar t - 1 and
+        #    crash payoffs strictly from previously purchased, paid-for puts
+        # ------------------------------------------------------------------
         bar_gross_ret = 0.0
         bar_internal_cost_ret = 0.0
         bar_financing_ret = 0.0
-        bar_pos_funding_rate = 0.0
-        bar_put_spend_rate = 0.0
-        bar_put_payoff_rate = 0.0
+        gross_pnl_usd = _DEC_ZERO
+        internal_cost_usd = _DEC_ZERO
+        financing_usd = _DEC_ZERO
+        put_payoff_usd = _DEC_ZERO
+        bar_settled_pos_funding_usd = _DEC_ZERO
 
-        # 1. Realize bar t return strictly on weights decided at bar t - 1
-        if t > 0 and nav_dec > _DEC_ZERO:
+        if has_prev_bar and nav_dec > _DEC_ZERO:
             prev_gross = math.fsum(abs(prev_lev[pid]) for pid in PILLAR_IDS)
+            signed_funding_rate = 0.0
             for i, sp in enumerate(PILLAR_CATALOG):
                 w_prev = prev_lev[sp.pillar_id]
                 if abs(w_prev) <= _EPS:
                     continue
                 contrib_r = w_prev * row_t[i]
                 bar_gross_ret += contrib_r
-                # Standalone internal pillar turnover cost (scaled by cost_mult; NO mid fills)
+                # Standalone internal pillar turnover cost (explicit spread+fee+slip, NO mid fills)
                 daily_turn_i = sp.annual_turnover_ref / DAYS_PER_YEAR
-                oneway_bp_i = 0.5 * sp.roundtrip_cost_bp
-                # Internal churn reduced for non-alpha/maker pillars already netted in spread
+                oneway_bp_i = sp.oneway_cost_bp
                 churn_factor = 0.35 if sp.pillar_type == "non_alpha_infra" else 0.55
                 bar_internal_cost_ret += abs(w_prev) * daily_turn_i * churn_factor * (oneway_bp_i * 1e-4) * c_mult
 
-                if sp.generates_funding_surplus and ctx.funding_surplus_rate > 0.0:
-                    bar_pos_funding_rate += abs(w_prev) * ctx.funding_surplus_rate
+                if sp.generates_funding_surplus:
+                    signed_funding_rate += abs(w_prev) * funding_rate_t
 
                 c_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(contrib_r), rounding=ROUND_HALF_UP)
                 pillar_pnl_contrib_dec[sp.pillar_id] += c_usd
 
-            # Excess leverage financing spread above Layer 1 + Layer 2 offset
-            layer12_prev = math.fsum(
-                prev_lev[sp.pillar_id]
-                for sp in PILLAR_CATALOG
-                if sp.margin_layer in ("layer1_collateral", "layer2_delta_neutral")
-            )
-            excess_lev = max(0.0, prev_gross - (1.0 + 0.50 * layer12_prev if prof.use_three_layer_margin else 1.0))
+            # Undiscounted excess leverage financing above 1.0x NAV (NO unverified Layer 1/2 discount!)
+            verified_fin_offset = 0.0
+            if verified_venue_margin_offsets and isinstance(verified_venue_margin_offsets, Mapping):
+                for sp in PILLAR_CATALOG:
+                    proof = verified_venue_margin_offsets.get(sp.pillar_id)
+                    if (
+                        isinstance(proof, Mapping)
+                        and proof.get("verified") is True
+                        and proof.get("venue") == sp.primary_venue
+                        and isinstance(proof.get("proof_id"), str)
+                        and bool(proof["proof_id"].strip())
+                        and _is_finite_number(proof.get("verified_financing_offset_fraction"))
+                        and 0.0 < float(proof["verified_financing_offset_fraction"]) <= 0.50
+                    ):
+                        verified_fin_offset += abs(prev_lev[sp.pillar_id]) * float(proof["verified_financing_offset_fraction"])
+            excess_lev = max(0.0, prev_gross - 1.0 - verified_fin_offset)
             bar_financing_ret = excess_lev * (prof.financing_spread_ann / DAYS_PER_YEAR)
 
-            # Funding-financed SVI OTM Put tail hedge: strictly <= 25% of realized positive
-            # funding surplus via exact Decimal ROUND_DOWN; $0 principal borrowed!
-            if prof.use_svi_put_boost and bar_pos_funding_rate > 0.0:
-                pos_fund_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_pos_funding_rate), rounding=ROUND_DOWN)
-                put_budget_usd = (pos_fund_usd * _DEC_PUT_BUDGET_CAP).quantize(_CENT, rounding=ROUND_DOWN)
-                total_pos_funding_dec += pos_fund_usd
-                total_put_spend_dec += put_budget_usd
-                bar_put_spend_rate = float(put_budget_usd / nav_dec) if nav_dec > _DEC_ZERO else 0.0
+            # Settled signed positive funding surplus (exact Decimal ROUND_DOWN; negative/zero -> $0.00)
+            if signed_funding_rate > 0.0:
+                bar_settled_pos_funding_usd = _to_decimal_cents(
+                    nav_dec * _to_decimal_exact(signed_funding_rate),
+                    rounding=ROUND_DOWN,
+                )
+                total_pos_funding_dec += bar_settled_pos_funding_usd
 
-                # Convex OTM put crash payoff when severe negative BTC tail triggers
-                if ctx.btc_ret <= -0.04 or ctx.crisis_shock_intensity >= 0.70:
-                    crash_mag = max(abs(min(0.0, ctx.btc_ret)), 0.06 * ctx.crisis_shock_intensity)
-                    # Convex payoff proportional to put hedge notional financed from surplus
-                    bar_put_payoff_rate = min(0.055, (crash_mag ** 1.45) * 0.42 * max(prev_lev["svi_options_tail_hedge"], 0.15))
+            # Crash payoff strictly from previously purchased, paid-for put contracts!
+            if held_put_notional_usd > _DEC_ZERO and btc_ret_t <= PUT_EXERCISE_CRASH_THRESHOLD:
+                drop = abs(btc_ret_t)
+                intrinsic = max(0.0, drop - float(_DEC_PUT_OTM_FRAC))
+                convex_vega = 0.25 * max(0.0, min(drop, 0.20) - 0.05)
+                unit_payoff = min(0.90, intrinsic + convex_vega)
+                put_payoff_usd = _to_decimal_cents(
+                    held_put_notional_usd * _to_decimal_exact(unit_payoff),
+                    rounding=ROUND_HALF_UP,
+                )
+                # Exercised contracts are retired upon monetization (zero double-counting)
+                active_put_tranches.clear()
+            else:
+                put_payoff_usd = _DEC_ZERO
 
-        # 2. Causal drawdown BEFORE deciding bar t + 1 weights (strictly <= t state)
-        cur_dd_before = float((peak_nav_dec - nav_dec) / peak_nav_dec) if peak_nav_dec > _DEC_ZERO else 1.0
-        cur_dd_before = min(max(cur_dd_before, 0.0), 1.0)
+            gross_pnl_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_gross_ret), rounding=ROUND_HALF_UP)
+            internal_cost_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_internal_cost_ret), rounding=ROUND_HALF_UP)
+            financing_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_financing_ret), rounding=ROUND_HALF_UP)
 
-        # 3. Call strictly causal allocator using ONLY rows[:t+1] and vols[:t+1]
-        alloc_t = allocate_total_system_causal(
-            pillar_returns_hist=ret_rows,
-            pillar_vols_hist=vol_rows,
-            regime_label=ctx.regime_label,
-            hawkes_score=ctx.hawkes_score,
-            vpin_score=ctx.vpin_score,
-            current_dd=cur_dd_before,
-            profile=prof,
-            prev_weights=prev_lev if t > 0 else None,
-            as_of_index=t,
-            single_pillar_cap=single_pillar_cap,
-            single_venue_cap=single_venue_cap,
-            max_margin_util=max_margin_util,
-            live=False,
-        )
-        cur_lev = alloc_t["levered_weights"]
+        # ------------------------------------------------------------------
+        # 2. Mark NAV, update peak NAV, compute current drawdown & marked
+        #    drifted positions BEFORE sizing next-bar target book!
+        # ------------------------------------------------------------------
+        pre_rebal_pnl_usd = gross_pnl_usd - internal_cost_usd - financing_usd + put_payoff_usd
+        marked_nav_raw_dec = nav_dec + pre_rebal_pnl_usd
 
-        # 4. Rebalance execution cost on |w_t - w_{t-1}| (no mid fills, scaled by cost_mult)
-        bar_turn = 0.0
-        bar_rebal_cost_ret = 0.0
-        for sp in PILLAR_CATALOG:
-            dw = abs(cur_lev[sp.pillar_id] - prev_lev[sp.pillar_id])
-            bar_turn += dw
-            bar_rebal_cost_ret += dw * (0.5 * sp.roundtrip_cost_bp * 1e-4) * c_mult
-
-        total_cost_ret = bar_internal_cost_ret + bar_rebal_cost_ret
-        # Exact Decimal cent accounting so nav_end - nav_start == sum(daily_net_pnl_usd) identically
-        gross_pnl_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_gross_ret), rounding=ROUND_HALF_UP)
-        exec_cost_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(total_cost_ret), rounding=ROUND_HALF_UP)
-        financing_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_financing_ret), rounding=ROUND_HALF_UP)
-        put_spend_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_put_spend_rate), rounding=ROUND_DOWN)
-        put_payoff_usd = _to_decimal_cents(nav_dec * _to_decimal_exact(bar_put_payoff_rate), rounding=ROUND_HALF_UP)
-
-        net_pnl_usd = gross_pnl_usd - exec_cost_usd - financing_usd - put_spend_usd + put_payoff_usd
-        # Never allow NAV to drop below $0.00 (liquidation floor)
-        if nav_dec + net_pnl_usd <= _DEC_ZERO:
-            net_pnl_usd = -nav_dec
+        if marked_nav_raw_dec <= _DEC_ZERO:
             liquidated = True
+            marked_nav_dec = _DEC_ZERO
+            cur_dd_marked = 1.0
+            drifted_lev = dict(zero_w)
+        else:
+            marked_nav_dec = marked_nav_raw_dec
+            if marked_nav_dec > peak_nav_dec:
+                peak_nav_dec = marked_nav_dec
+            cur_dd_marked = float((peak_nav_dec - marked_nav_dec) / peak_nav_dec) if peak_nav_dec > _DEC_ZERO else 1.0
+            cur_dd_marked = min(max(cur_dd_marked, 0.0), 1.0)
+            if has_prev_bar and nav_dec > _DEC_ZERO:
+                eq_mult = max(float(marked_nav_dec / nav_dec), 1e-9)
+                drifted_lev = {
+                    PILLAR_IDS[i]: prev_lev[PILLAR_IDS[i]] * max(0.0, 1.0 + row_t[i]) / eq_mult
+                    for i in range(n)
+                }
+            else:
+                drifted_lev = dict(zero_w)
+
+        # Ingest validated bar t into causal allocator history AFTER pre-checks pass
+        prior_open_for_alloc = prior_accepted_open_ts_ms
+        valid_ret_rows.append(row_t)
+        valid_vol_rows.append(vol_t)
+        prior_accepted_open_ts_ms = bar_open
+
+        # ------------------------------------------------------------------
+        # 3. Size next-bar target book on this exact bar close using marked DD
+        # ------------------------------------------------------------------
+        if liquidated or marked_nav_dec <= _DEC_ZERO:
+            alloc_t = {
+                "regime_label": ctx.regime_label,
+                "fail_closed_triggered": False,
+                "normalized_weights": dict(zero_w),
+                "levered_weights": dict(zero_w),
+                "gross_leverage": 0.0,
+                "enb": 0.0,
+                "portfolio_margin_util": 0.0,
+                "standalone_margin_util": 0.0,
+                "bandit_tilts": dict(last_bandit_tilts),
+            }
+        else:
+            alloc_t = allocate_total_system_causal(
+                pillar_returns_hist=valid_ret_rows,
+                pillar_vols_hist=valid_vol_rows,
+                regime_label=ctx.regime_label,
+                hawkes_score=hawkes_t,
+                vpin_score=vpin_t,
+                current_dd=cur_dd_marked,
+                profile=prof,
+                prev_weights=drifted_lev if has_prev_bar else None,
+                as_of_index=len(valid_ret_rows) - 1,
+                bar_open_ts_ms=bar_open,
+                bar_close_ts_ms=bar_close,
+                arrival_ts_ms=arrival,
+                decision_ts_ms=decision,
+                prior_bar_open_ts_ms=prior_open_for_alloc,
+                require_clock=True,
+                verified_venue_margin_offsets=verified_venue_margin_offsets,
+                single_pillar_cap=single_pillar_cap,
+                single_venue_cap=single_venue_cap,
+                max_margin_util=max_margin_util,
+                live=False,
+            )
+            if not alloc_t["fail_closed_triggered"]:
+                last_bandit_tilts = dict(alloc_t["bandit_tilts"])
+
+        cur_lev = dict(alloc_t["levered_weights"])
+        cur_unit = dict(alloc_t["normalized_weights"])
+        cur_gross = float(alloc_t["gross_leverage"])
+        cur_enb = float(alloc_t["enb"])
+        cur_pm_util = float(alloc_t["portfolio_margin_util"])
+        cur_sa_util = float(alloc_t["standalone_margin_util"])
+        cur_regime = str(alloc_t["regime_label"])
+
+        # ------------------------------------------------------------------
+        # 4. Rebalance cost on marked drifted positions |w_target - w_drifted|,
+        #    prior-settled funding put purchase, and exact Decimal reconciliation
+        # ------------------------------------------------------------------
+        def _calc_rebal(target_lev: Mapping[str, float]) -> Tuple[float, float, Decimal]:
+            turn = 0.0
+            naive_t = 0.0
+            cost_ret = 0.0
+            for sp in PILLAR_CATALOG:
+                dw = abs(target_lev[sp.pillar_id] - drifted_lev[sp.pillar_id])
+                turn += dw
+                naive_t += abs(target_lev[sp.pillar_id] - prev_lev[sp.pillar_id])
+                cost_ret += dw * (sp.oneway_cost_bp * 1e-4) * c_mult
+            cost_usd = (
+                _to_decimal_cents(marked_nav_dec * _to_decimal_exact(cost_ret), rounding=ROUND_HALF_UP)
+                if marked_nav_dec > _DEC_ZERO
+                else _DEC_ZERO
+            )
+            return turn, naive_t, cost_usd
+
+        put_spend_usd = _DEC_ZERO
+        if liquidated or marked_nav_dec <= _DEC_ZERO:
+            bar_turn, bar_naive_turn, rebal_cost_usd = 0.0, 0.0, _DEC_ZERO
+            cur_lev = dict(zero_w)
+            cur_unit = dict(zero_w)
+            cur_gross = 0.0
+            cur_enb = 0.0
+            cur_pm_util = 0.0
+            cur_sa_util = 0.0
+        else:
+            bar_turn, bar_naive_turn, rebal_cost_usd = _calc_rebal(cur_lev)
+            # If rebalance cost itself pushes NAV across hard stop or <= $0, flatten immediately!
+            after_rebal_nav = marked_nav_dec - rebal_cost_usd
+            after_rebal_dd = (
+                1.0
+                if (after_rebal_nav <= _DEC_ZERO or peak_nav_dec <= _DEC_ZERO)
+                else float((peak_nav_dec - after_rebal_nav) / peak_nav_dec)
+            )
+            if cur_gross > _EPS and (after_rebal_nav <= _DEC_ZERO or after_rebal_dd >= prof.dd_hard_stop):
+                cur_lev = dict(zero_w)
+                cur_unit = dict(zero_w)
+                cur_gross = 0.0
+                cur_enb = 0.0
+                cur_pm_util = 0.0
+                cur_sa_util = 0.0
+                bar_turn, bar_naive_turn, rebal_cost_usd = _calc_rebal(cur_lev)
+
+            # Purchase new SVI OTM put contract for FUTURE bars (t+1..t+30) strictly from
+            # bar t's settled positive funding surplus (<= 25%, ROUND_DOWN, $0 principal borrowed)
+            if prof.use_svi_put_boost and cur_gross > _EPS and bar_settled_pos_funding_usd > _DEC_ZERO:
+                avail_nav = marked_nav_dec - rebal_cost_usd
+                if avail_nav > _DEC_ZERO:
+                    raw_budget = (bar_settled_pos_funding_usd * _DEC_PUT_BUDGET_CAP).quantize(
+                        _CENT, rounding=ROUND_DOWN
+                    )
+                    candidate_spend = min(raw_budget, avail_nav)
+                    post_spend_dd = (
+                        float((peak_nav_dec - (avail_nav - candidate_spend)) / peak_nav_dec)
+                        if peak_nav_dec > _DEC_ZERO
+                        else 1.0
+                    )
+                    if candidate_spend > _DEC_ZERO and post_spend_dd < prof.dd_hard_stop:
+                        purchased_notional = (candidate_spend / _DEC_PUT_PREMIUM_RATE).quantize(
+                            _CENT, rounding=ROUND_DOWN
+                        )
+                        if purchased_notional > _DEC_ZERO:
+                            put_spend_usd = candidate_spend
+                            active_put_tranches.append({
+                                "notional_usd": purchased_notional,
+                                "paid_premium_usd": put_spend_usd,
+                                "purchase_open_ts_ms": bar_open,
+                                "expiry_open_ts_ms": bar_open + PUT_TENOR_DAYS * DAY_MS,
+                            })
+                            total_purchased_put_notional_dec += purchased_notional
+
+        # Exact single-source Decimal reconciliation:
+        # gross - exec_cost - financing - put_spend + put_payoff + liq_clip == net_pnl
+        exec_cost_usd = internal_cost_usd + rebal_cost_usd
+        raw_net_pnl_usd = gross_pnl_usd - exec_cost_usd - financing_usd - put_spend_usd + put_payoff_usd
+        if nav_dec + raw_net_pnl_usd <= _DEC_ZERO:
+            net_pnl_usd = -nav_dec
+            liq_clip_usd = net_pnl_usd - raw_net_pnl_usd
+            liquidated = True
+            cur_lev = dict(zero_w)
+            cur_unit = dict(zero_w)
+            cur_gross = 0.0
+            cur_enb = 0.0
+            cur_pm_util = 0.0
+            cur_sa_util = 0.0
+        else:
+            net_pnl_usd = raw_net_pnl_usd
+            liq_clip_usd = _DEC_ZERO
 
         prev_nav_for_ret = nav_dec
         nav_dec = nav_dec + net_pnl_usd
@@ -2694,19 +3284,24 @@ def simulate_total_apex_system(
         total_gross_pnl_dec += gross_pnl_usd
         total_exec_cost_dec += exec_cost_usd
         total_financing_dec += financing_usd
+        total_put_spend_dec += put_spend_usd
         total_put_payoff_dec += put_payoff_usd
+        total_liq_clip_dec += liq_clip_usd
 
         gross_returns.append(_clean_float(bar_gross_ret, 8))
         net_returns.append(_clean_float(bar_net_ret, 8))
         nav_history_usd.append(f"{nav_dec:.2f}")
         daily_net_pnl_usd_list.append(net_pnl_usd)
-        weight_history.append(alloc_t["normalized_weights"])
+        weight_history.append(cur_unit)
         levered_weight_history.append(cur_lev)
-        regime_history.append(alloc_t["regime_label"])
-        gross_history.append(alloc_t["gross_leverage"])
-        enb_history.append(alloc_t["enb"])
-        margin_util_history.append(alloc_t["portfolio_margin_util"])
+        regime_history.append(cur_regime)
+        gross_history.append(cur_gross)
+        enb_history.append(cur_enb)
+        margin_util_history.append(cur_pm_util)
+        standalone_margin_util_history.append(cur_sa_util)
         turnover_history.append(_clean_float(bar_turn, 6))
+        naive_turnover_history.append(_clean_float(bar_naive_turn, 6))
+        bandit_tilts_history.append(dict(last_bandit_tilts))
 
         if t == min(DAYS_PER_YEAR - 1, t_len - 1):
             yr1_nav_dec = nav_dec
@@ -2714,6 +3309,7 @@ def simulate_total_apex_system(
             yr2_nav_dec = nav_dec
 
         prev_lev = cur_lev
+        has_prev_bar = True
 
     if yr1_nav_dec is None:
         yr1_nav_dec = nav_dec
@@ -2723,7 +3319,6 @@ def simulate_total_apex_system(
     net_metrics = compute_institutional_metrics(net_returns)
     gross_metrics = compute_institutional_metrics(gross_returns)
 
-    # Project Year 3 equity from realized CAGR using exact Decimal
     cagr_val = max(-0.99, float(net_metrics["cagr"]))
     yr3_nav_dec = _to_decimal_cents(
         yr2_nav_dec * _to_decimal_exact(1.0 + cagr_val),
@@ -2732,20 +3327,34 @@ def simulate_total_apex_system(
 
     sum_daily_net_pnl = sum(daily_net_pnl_usd_list, _DEC_ZERO)
     conservation_residual = (nav_dec - start_nav_dec) - sum_daily_net_pnl
+    reconstructed_net_pnl = (
+        total_gross_pnl_dec
+        - total_exec_cost_dec
+        - total_financing_dec
+        - total_put_spend_dec
+        + total_put_payoff_dec
+        + total_liq_clip_dec
+    )
+    attribution_residual = sum_daily_net_pnl - reconstructed_net_pnl
 
     avg_gross = math.fsum(gross_history) / max(len(gross_history), 1)
     active_enbs = [e for e in enb_history if e > 0.0]
     avg_enb = math.fsum(active_enbs) / max(len(active_enbs), 1)
     avg_margin_util = math.fsum(margin_util_history) / max(len(margin_util_history), 1)
+    avg_standalone_margin_util = math.fsum(standalone_margin_util_history) / max(len(standalone_margin_util_history), 1)
     avg_daily_turn = math.fsum(turnover_history) / max(len(turnover_history), 1)
+    avg_daily_naive_turn = math.fsum(naive_turnover_history) / max(len(naive_turnover_history), 1)
 
     put_budget_ratio = (
         float(total_put_spend_dec / total_pos_funding_dec)
         if total_pos_funding_dec > _DEC_ZERO
         else 0.0
     )
+    ending_active_put_notional_dec = sum((tr["notional_usd"] for tr in active_put_tranches), _DEC_ZERO)
+    ending_active_put_paid_dec = sum((tr["paid_premium_usd"] for tr in active_put_tranches), _DEC_ZERO)
+    avg_held_put_nav_frac = math.fsum(held_put_nav_frac_history) / max(len(held_put_nav_frac_history), 1)
 
-    return to_json_safe({
+    result = to_json_safe({
         "engine_id": ENGINE_ID,
         "execution_mode": EXECUTION_MODE,
         "live_order_capable": LIVE_ORDER_CAPABLE,
@@ -2756,8 +3365,10 @@ def simulate_total_apex_system(
         "profile_name": prof.display_name,
         "n_days": t_len,
         "cost_mult": _clean_float(c_mult, 4),
-        "live_haircut_enabled": bool(live_haircut_enabled),
+        "live_haircut_enabled": effective_live_haircut,
         "liquidated": bool(liquidated),
+        "excluded_bar_indices": excluded_bar_indices,
+        "fail_closed_events": fail_closed_events,
         "gross_metrics": gross_metrics,
         "net_metrics": net_metrics,
         "decimal_nav_accounting": {
@@ -2772,17 +3383,37 @@ def simulate_total_apex_system(
             "total_gross_pnl_usd": f"{total_gross_pnl_dec:.2f}",
             "total_exec_cost_usd": f"{total_exec_cost_dec:.2f}",
             "total_financing_cost_usd": f"{total_financing_dec:.2f}",
+            "total_put_spend_usd": f"{total_put_spend_dec:.2f}",
+            "total_put_payoff_usd": f"{total_put_payoff_dec:.2f}",
+            "liquidation_clip_adjustment_usd": f"{total_liq_clip_dec:.2f}",
             "conservation_residual_usd": f"{conservation_residual:.2f}",
             "exact_conservation_passed": bool(conservation_residual == _DEC_ZERO),
+            "attribution_residual_usd": f"{attribution_residual:.2f}",
+            "exact_attribution_reconciled": bool(attribution_residual == _DEC_ZERO),
         },
         "svi_put_hedge_budget": {
             "enabled": bool(prof.use_svi_put_boost),
+            "strictly_prior_funded_contract_backed": True,
+            "put_tenor_days": PUT_TENOR_DAYS,
+            "put_premium_rate_of_notional": _clean_float(float(_DEC_PUT_PREMIUM_RATE), 4),
+            "put_strike_otm_frac": _clean_float(float(_DEC_PUT_OTM_FRAC), 4),
             "total_positive_funding_surplus_usd": f"{total_pos_funding_dec:.2f}",
             "total_put_spend_usd": f"{total_put_spend_dec:.2f}",
+            "total_purchased_put_notional_usd": f"{total_purchased_put_notional_dec:.2f}",
+            "ending_active_put_notional_usd": f"{ending_active_put_notional_dec:.2f}",
+            "ending_active_put_paid_premium_usd": f"{ending_active_put_paid_dec:.2f}",
+            "avg_held_put_notional_nav_frac": _clean_float(avg_held_put_nav_frac, 6),
             "total_put_payoff_usd": f"{total_put_payoff_dec:.2f}",
             "surplus_utilization_ratio": _clean_float(put_budget_ratio, 6),
             "within_25pct_surplus_cap": bool(put_budget_ratio <= 0.25 + 1e-9),
             "principal_borrowed_usd": f"{principal_borrowed_for_puts_dec:.2f}",
+        },
+        "execution_cost_model": {
+            "no_mid_fills": True,
+            "cost_components": ["half_spread_bp", "fee_bp", "slippage_bp"],
+            "turnover_basis": "marked_drifted_weights_abs_diff",
+            "fee_schedule_verified": FEE_SCHEDULE_VERIFIED,
+            "label": "explicit_spread_fee_slippage_on_drifted_positions_unverified_tiers",
         },
         "portfolio_telemetry": {
             "avg_gross_leverage": _clean_float(avg_gross, 4),
@@ -2790,7 +3421,17 @@ def simulate_total_apex_system(
             "avg_enb": _clean_float(avg_enb, 4),
             "avg_margin_util": _clean_float(avg_margin_util, 4),
             "max_margin_util": _clean_float(max(margin_util_history) if margin_util_history else 0.0, 4),
+            "avg_standalone_margin_util": _clean_float(avg_standalone_margin_util, 4),
+            "max_standalone_margin_util": _clean_float(
+                max(standalone_margin_util_history) if standalone_margin_util_history else 0.0, 4
+            ),
+            "margin_estimation_label": (
+                "verified_venue_local_matched_offset_estimate"
+                if verified_venue_margin_offsets
+                else "aggregate_standalone_undiscounted_estimate"
+            ),
             "avg_daily_turnover": _clean_float(avg_daily_turn, 6),
+            "avg_daily_naive_target_diff_turnover": _clean_float(avg_daily_naive_turn, 6),
             "annualized_rebal_turnover": _clean_float(avg_daily_turn * DAYS_PER_YEAR, 4),
             "latest_weights": weight_history[-1],
             "latest_levered_weights": levered_weight_history[-1],
@@ -2802,7 +3443,83 @@ def simulate_total_apex_system(
         "weight_history": weight_history,
         "levered_weight_history": levered_weight_history,
         "regime_history": regime_history,
+        "gross_history": gross_history,
+        "turnover_history": turnover_history,
+        "naive_turnover_history": naive_turnover_history,
+        "bandit_tilts_history": bandit_tilts_history,
     })
+
+    if return_internal_state:
+        result["_internal_state"] = {
+            "valid_ret_rows": valid_ret_rows,
+            "valid_vol_rows": valid_vol_rows,
+            "prev_lev": prev_lev,
+            "prior_accepted_open_ts_ms": prior_accepted_open_ts_ms,
+        }
+    return result
+
+
+def simulate_total_apex_system(
+    starting_capital_usd: Union[float, int, Decimal] = 200_000.0,
+    cost_mult: float = 1.0,
+    *,
+    n_days: int = 730,
+    profile: Union[str, VolProfileSpec] = "DYNAMIC_RATCHET_TOTAL",
+    seed: int = 20261122,
+    live_haircut_enabled: bool = True,
+    custom_panel: Optional[Mapping[str, Any]] = None,
+    decision_timestamps_ms: Optional[Sequence[Optional[int]]] = None,
+    verified_venue_margin_offsets: Optional[Mapping[str, Any]] = None,
+    single_pillar_cap: float = 0.20,
+    single_venue_cap: float = 0.35,
+    max_margin_util: float = 0.80,
+    live: bool = False,
+) -> Dict[str, Any]:
+    """Run strictly causal 730-day multi-pillar replay with exact `Decimal` NAV accounting.
+
+    Models:
+      - Pre-settlement clock validation (`bar_open_ts_ms`, `bar_close_ts_ms`,
+        `arrival_ts_ms`, explicit `decision_ts_ms`, 48h freshness) and per-bar
+        raw telemetry validation (rejects bool/None/NaN/Inf without crashing).
+      - Exact `decimal.Decimal` (`ROUND_HALF_UP`) daily NAV & PnL attribution
+        reconciliation (`gross - cost - fin - premium + payoff + liq_clip == net`).
+      - Marked-drifted-position rebalance costs with explicit `half_spread_bp`,
+        `fee_bp`, and `slippage_bp` scaled by `cost_mult` (NO mid fills).
+      - Strictly prior-funded contract-backed SVI OTM put tail-hedge overlay
+        (`<= 25%` settled positive funding surplus, `Decimal` `ROUND_DOWN`, `$0` borrow).
+      - Same-bar mark-to-market drawdown tracking & immediate hard-stop / liquidation
+        flattening on the exact shock bar close.
+      - Standalone undiscounted margin & excess-leverage financing (zero unverified
+        cross-venue or Layer 1/2 discounts).
+    """
+    guard_paper_shadow_only(live=live)
+
+    if custom_panel is not None:
+        panel = custom_panel
+        raw_hc = custom_panel.get("live_haircut_enabled", None)
+        effective_live_haircut: Union[bool, str] = raw_hc if isinstance(raw_hc, bool) else "unknown"
+    else:
+        panel = generate_total_system_panel(
+            n_days=n_days,
+            seed=seed,
+            live_haircut_enabled=live_haircut_enabled,
+        )
+        effective_live_haircut = bool(live_haircut_enabled)
+
+    return _run_total_system_replay(
+        starting_capital_usd=starting_capital_usd,
+        cost_mult=cost_mult,
+        profile=profile,
+        panel=panel,
+        effective_live_haircut=effective_live_haircut,
+        decision_timestamps_ms=decision_timestamps_ms,
+        verified_venue_margin_offsets=verified_venue_margin_offsets,
+        single_pillar_cap=single_pillar_cap,
+        single_venue_cap=single_venue_cap,
+        max_margin_util=max_margin_util,
+        min_bars=12,
+        return_internal_state=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2813,51 +3530,81 @@ def compute_total_system_capacity_curve(
     aum_tiers_usd: Sequence[float] = DEFAULT_AUM_TIERS_USD,
     target_sharpe_breakeven: float = 1.0,
 ) -> Dict[str, Any]:
-    """Model Almgren-Chriss temporary + permanent impact across $100k -> $250M and solve optimal AUM.
+    """Model per-period Almgren-Chriss temporary + permanent impact across $100k -> $250M.
 
-    Exact square-root law across all 12 pillars:
-        impact_bp_i(A) = 10000 * (Y_temp + Y_perm) * sigma_{d,i} * sqrt((A * w_i * T_i / 365) / ADV_i)
-        r_net(A)       = r_zero_impact - C_impact * sqrt(A)
-        Pi(A)          = A * r_net(A) = r_zero_impact * A - C_impact * A^(3/2)
-        A_opt_profit   = (2 * r_zero_impact / (3 * C_impact))^2 = (4/9) * A_zero_alpha
+    Applies the nonlinear square-root impact law PERIOD-BY-PERIOD on realized
+    traded turnover `q_{t,i} = |w_{t,i}| * (T_i / 365) + |w_{t,i} - w_{t-1,i}|`
+    BEFORE averaging across periods (preserving Jensen convexity and realized
+    rebalance churn), and NEVER adds back unbooked baseline impact to replay
+    returns (`r_zero_impact == base_ann_ret`).
+
+        bar_drag_{t,i}(A) = Y_total * sigma_{d,i} * q_{t,i}^(3/2) / sqrt(ADV_i) * sqrt(A)
+        r_net(A)          = base_ann_ret - C_impact * sqrt(A)
+        Pi(A)             = A * r_net(A)
+        A_opt_profit      = (2 * r_0 / (3 * C_impact))^2 = (4/9) * A_zero_alpha  (if r_0 > 0)
     """
     net_m = sim_result["net_metrics"]
     ann_vol = max(float(net_m["annualized_vol"]), 1e-6)
     base_ann_ret = float(net_m["annualized_return"])
-    base_aum = float(Decimal(sim_result["decimal_nav_accounting"]["starting_nav_usd"]))
     latest_lev: Mapping[str, float] = sim_result["portfolio_telemetry"]["latest_levered_weights"]
-    avg_gross = max(float(sim_result["portfolio_telemetry"]["avg_gross_leverage"]), 0.50)
+    avg_gross = max(float(sim_result["portfolio_telemetry"]["avg_gross_leverage"]), 0.0)
 
-    # Use average levered weights across the simulation for stable capacity attribution
-    lev_hist = sim_result.get("levered_weight_history") or [latest_lev]
-    avg_w: Dict[str, float] = {
-        pid: math.fsum(float(row.get(pid, 0.0)) for row in lev_hist) / len(lev_hist)
-        for pid in PILLAR_IDS
-    }
-    if math.fsum(avg_w.values()) <= _EPS:
-        avg_w = {pid: avg_gross / len(PILLAR_IDS) for pid in PILLAR_IDS}
+    raw_lev_hist = sim_result.get("levered_weight_history")
+    lev_hist: Sequence[Mapping[str, float]] = raw_lev_hist if raw_lev_hist else [latest_lev]
+    t_count = len(lev_hist)
 
-    # Exact square-root impact coefficient C_impact (annual return drag per sqrt($1 AUM))
+    # Period-by-period realized traded turnover applied to nonlinear q^(3/2) BEFORE averaging
+    sum_q_15: Dict[str, float] = {pid: 0.0 for pid in PILLAR_IDS}
+    sum_q_linear: Dict[str, float] = {pid: 0.0 for pid in PILLAR_IDS}
+    peak_q_linear: Dict[str, float] = {pid: 0.0 for pid in PILLAR_IDS}
+    total_abs_weight = 0.0
+
+    for t in range(t_count):
+        row_cur = lev_hist[t]
+        row_prev = lev_hist[t - 1] if t > 0 else None
+        for sp in PILLAR_CATALOG:
+            pid = sp.pillar_id
+            w_cur = float(row_cur.get(pid, 0.0))
+            abs_w = abs(w_cur)
+            total_abs_weight += abs_w
+            rebal_turn = abs(w_cur - float(row_prev.get(pid, 0.0))) if row_prev is not None else 0.0
+            daily_q = abs_w * (sp.annual_turnover_ref / float(DAYS_PER_YEAR)) + rebal_turn
+            sum_q_15[pid] += daily_q ** 1.5
+            sum_q_linear[pid] += daily_q
+            if daily_q > peak_q_linear[pid]:
+                peak_q_linear[pid] = daily_q
+
+    if total_abs_weight <= _EPS and avg_gross > _EPS:
+        fallback_w = avg_gross / len(PILLAR_IDS)
+        for sp in PILLAR_CATALOG:
+            daily_q = fallback_w * (sp.annual_turnover_ref / float(DAYS_PER_YEAR))
+            sum_q_15[sp.pillar_id] = t_count * (daily_q ** 1.5)
+            sum_q_linear[sp.pillar_id] = t_count * daily_q
+            peak_q_linear[sp.pillar_id] = daily_q
+
     c_impact = 0.0
     pillar_impact_coeffs: Dict[str, float] = {}
-    weighted_adv_num = 0.0
-    weighted_turn_num = 0.0
+    mean_daily_q_by_pillar: Dict[str, float] = {}
+    ann_traded_turn_total = 0.0
     for sp in PILLAR_CATALOG:
-        w_i = max(0.0, avg_w[sp.pillar_id])
-        turn_i = sp.annual_turnover_ref
-        daily_turn_i = turn_i / float(DAYS_PER_YEAR)
-        # Impact drag contributed by pillar i: w_i * turn_i * Y_total * sigma_d * sqrt(w_i * daily_turn_i / ADV_i) * sqrt(A)
-        coeff_i = w_i * turn_i * IMPACT_Y_TOTAL * sp.asset_daily_vol * math.sqrt(
-            max(w_i * daily_turn_i, 0.0) / sp.effective_adv_usd
+        pid = sp.pillar_id
+        mean_q_15 = sum_q_15[pid] / max(t_count, 1)
+        mean_q = sum_q_linear[pid] / max(t_count, 1)
+        mean_daily_q_by_pillar[pid] = mean_q
+        ann_traded_turn_total += mean_q * float(DAYS_PER_YEAR)
+        coeff_i = (
+            float(DAYS_PER_YEAR)
+            * IMPACT_Y_TOTAL
+            * sp.asset_daily_vol
+            * mean_q_15
+            / math.sqrt(sp.effective_adv_usd)
         )
-        pillar_impact_coeffs[sp.pillar_id] = coeff_i
+        pillar_impact_coeffs[pid] = coeff_i
         c_impact += coeff_i
-        weighted_adv_num += w_i * sp.effective_adv_usd
-        weighted_turn_num += w_i * turn_i
 
-    # Reconstruct zero-impact annual return anchored cleanly at base_aum
-    base_impact_drag = c_impact * math.sqrt(max(base_aum, 1.0))
-    r_zero_impact = base_ann_ret + base_impact_drag
+    # Replay does NOT debit square-root market impact -> base_ann_ret IS zero-impact return!
+    # NEVER add back unbooked baseline impact.
+    r_zero_impact = base_ann_ret
     sr_zero_impact = r_zero_impact / ann_vol
 
     tiers = sorted(float(x) for x in aum_tiers_usd)
@@ -2867,22 +3614,22 @@ def compute_total_system_capacity_curve(
         impact_drag = c_impact * sqrt_a
         ann_net = r_zero_impact - impact_drag
         net_sr = ann_net / ann_vol
-        # Annualized dollar profit (using Decimal cents for institutional exactness)
         dollar_profit_dec = _to_decimal_cents(
             _to_decimal_exact(aum) * _to_decimal_exact(ann_net),
             rounding=ROUND_HALF_UP,
         )
-        # Weighted average one-way impact bps & max pillar POV
         max_pov = 0.0
+        peak_pov = 0.0
         bottleneck_pillar = PILLAR_IDS[0]
         for sp in PILLAR_CATALOG:
-            w_i = max(0.0, avg_w[sp.pillar_id])
-            q_i = aum * w_i * (sp.annual_turnover_ref / float(DAYS_PER_YEAR))
-            pov_i = q_i / sp.effective_adv_usd
+            pov_i = (aum * mean_daily_q_by_pillar[sp.pillar_id]) / sp.effective_adv_usd
+            peak_pov_i = (aum * peak_q_linear[sp.pillar_id]) / sp.effective_adv_usd
             if pov_i > max_pov:
                 max_pov = pov_i
                 bottleneck_pillar = sp.pillar_id
-        eff_impact_bp = (impact_drag / max(weighted_turn_num, 1e-6)) * 10_000.0
+            if peak_pov_i > peak_pov:
+                peak_pov = peak_pov_i
+        eff_impact_bp = (impact_drag / max(ann_traded_turn_total, 1e-6)) * 10_000.0
 
         points.append({
             "aum_usd": _clean_float(aum, 2),
@@ -2894,6 +3641,7 @@ def compute_total_system_capacity_curve(
             "annual_net_dollar_profit_usd": f"{dollar_profit_dec:.2f}",
             "annual_net_dollar_profit_num": _clean_float(float(dollar_profit_dec), 2),
             "max_pillar_pov": _clean_float(max_pov, 6),
+            "peak_period_pillar_pov": _clean_float(peak_pov, 6),
             "bottleneck_pillar": bottleneck_pillar,
             "above_target_sharpe": bool(net_sr >= target_sharpe_breakeven),
         })
@@ -2904,7 +3652,6 @@ def compute_total_system_capacity_curve(
             breakeven_aum = ((r_zero_impact - target_sharpe_breakeven * ann_vol) / c_impact) ** 2
         else:
             breakeven_aum = 0.0
-        # Exact calculus maximum of Pi(A) = A * (r_0 - c * sqrt(A))
         optimal_profit_aum = ((2.0 * r_zero_impact) / (3.0 * c_impact)) ** 2
         opt_net_ret = r_zero_impact / 3.0
         opt_net_sr = opt_net_ret / ann_vol
@@ -2920,20 +3667,21 @@ def compute_total_system_capacity_curve(
         opt_net_sr = 0.0
         max_annual_profit_dec = _DEC_ZERO
 
-    # Discrete best AUM among evaluated tiers
     best_tier = max(points, key=lambda pt: pt["annual_net_dollar_profit_num"])
 
-    # Rank pillars by impact share at $10M
     impact_share_10m = {
         pid: _clean_float((coeff / max(c_impact, _EPS)) * 100.0, 2)
         for pid, coeff in sorted(pillar_impact_coeffs.items(), key=lambda kv: kv[1], reverse=True)
     }
 
     return to_json_safe({
-        "model": "Almgren-Chriss Square-Root Temporary + Permanent Impact",
+        "model": "Per-Period Almgren-Chriss Square-Root Temporary + Permanent Impact (No Baseline Add-Back)",
         "impact_y_temp": IMPACT_Y_TEMP,
         "impact_y_perm": IMPACT_Y_PERM,
         "impact_y_total": IMPACT_Y_TOTAL,
+        "baseline_impact_added_back": False,
+        "per_period_nonlinear_aggregation": True,
+        "annualized_realized_traded_turnover": _clean_float(ann_traded_turn_total, 4),
         "zero_impact_annual_return": _clean_float(r_zero_impact, 6),
         "zero_impact_sharpe": _clean_float(sr_zero_impact, 4),
         "breakeven_aum_usd_sr1": _clean_float(breakeven_aum, 2),
@@ -2955,77 +3703,136 @@ def compute_total_system_capacity_curve(
 def run_seven_crisis_stress_suite(
     profile_weights: Mapping[str, Mapping[str, float]],
     *,
+    profile_funded_put_notional_frac: Optional[Mapping[str, float]] = None,
     liquidation_threshold: float = 0.50,
     institutional_dd_limit: float = 0.25,
 ) -> Dict[str, Any]:
-    """Replay all 7 mandatory crypto crises against each profile's 12-pillar book.
+    """Run 2-stage modeled crisis stress scenarios across all 7 mandatory crypto crises.
 
-    Incorporates crisis correlation convergence, basis dislocation, venue
-    counterparty haircuts (capped by <=35% single-venue rule), collateral depeg,
-    ADL haircuts, AND genuine positive convex offsets from `svi_options_tail_hedge`,
-    `oracle_mark_backstop_arb`, and `onchain_atomic_mev_keeper`.
+    Causal execution discipline (NO pre-shock de-risking, NO unfunded put bonus):
+      - Stage 1 (Day-1 Impact): applies the full primary crisis shock strictly to
+        the ACTUAL entering book (`throttle = 1.0`, zero pre-shock reduction or
+        boost) plus payoffs strictly from already-funded held put notional
+        (`profile_funded_put_notional_frac`, defaulting to `0.0`).
+      - Stage 2 (Post-Trigger Response + Follow-Through): ONLY AFTER the Day-1
+        shock trigger becomes observable does the ratchet de-risk, paying `3.0x`
+        crisis exit slippage on traded reductions `|w_day2 - w_day1|` before
+        taking a `20%` Stage-2 aftershock on the post-trigger book.
+      - Explicitly labeled `"modeled_crisis_stress_scenarios"` (not historical
+        tick-by-tick replay).
     """
+    selected_profiles = [pid for pid in VOL_PROFILE_IDS if pid in profile_weights]
+    if not selected_profiles:
+        raise ValueError(f"profile_weights must contain at least one profile from {VOL_PROFILE_IDS}")
+
+    def _eval_shock(
+        w_book: Mapping[str, float],
+        sc: CrisisScenarioSpec,
+        shock_scale: float,
+    ) -> Tuple[float, float]:
+        pnl_sum = 0.0
+        convex_sum = 0.0
+        for sp in PILLAR_CATALOG:
+            w_eff = float(w_book.get(sp.pillar_id, 0.0))
+            if abs(w_eff) <= _EPS:
+                continue
+            beta_pnl = w_eff * sp.crisis_beta * (sc.btc_shock * shock_scale) * (0.85 + 0.35 * sc.corr_to_one_jump)
+            basis_loss = (
+                abs(w_eff)
+                * sp.basis_sensitivity
+                * sc.corr_to_one_jump
+                * (sc.basis_dislocation_bp * shock_scale * 1e-4)
+                * 1.40
+            )
+            cp_mult = 1.0 if (not sc.affected_venues or sp.primary_venue in sc.affected_venues) else 0.20
+            cp_loss = abs(w_eff) * sp.venue_concentration * (sc.counterparty_haircut * shock_scale) * cp_mult * 0.70
+            depeg_loss = abs(w_eff) * sp.depeg_sensitivity * (sc.collateral_depeg * shock_scale) * 0.85
+            adl_mult = 1.0 if (not sc.affected_venues or sp.primary_venue in sc.affected_venues) else 0.25
+            adl_loss = abs(w_eff) * sp.adl_sensitivity * (sc.adl_haircut * shock_scale) * adl_mult * 0.45
+
+            convex_gain = abs(w_eff) * sp.vol_convexity_payoff * ((sc.vol_spike_mult - 1.0) * shock_scale) * 0.09
+            backstop_gain = abs(w_eff) * sp.liquidation_backstop_payoff * (sc.cascade_flush_magnitude * shock_scale) * 0.11
+
+            pnl_sum += beta_pnl - basis_loss - cp_loss - depeg_loss - adl_loss + convex_gain + backstop_gain
+            convex_sum += convex_gain + backstop_gain
+        return pnl_sum, convex_sum
+
     profile_reports: Dict[str, Any] = {}
-    for pid in VOL_PROFILE_IDS:
+    for pid in selected_profiles:
         prof = VOL_PROFILES[pid]
         w_map = profile_weights[pid]
+        held_put_frac = max(
+            0.0,
+            float((profile_funded_put_notional_frac or {}).get(pid, 0.0)),
+        )
         scenarios_out: List[Dict[str, Any]] = []
 
         for sc in SEVEN_CRISIS_SCENARIOS:
-            # Dynamic ratchet throttles gross exposure immediately on contagion/stress
-            if prof.use_dynamic_ratchet:
-                crisis_throttle = 0.34 if sc.regime_triggered == REGIME_CRISIS_CONTAGION else 0.54
+            # Stage 1: Day-1 primary shock on ACTUAL entering book (zero pre-shock de-risking!)
+            day1_book_pnl, day1_convex = _eval_shock(w_map, sc, shock_scale=1.0)
+
+            # Put payoff strictly from already-funded held put notional (0.0 when unfunded!)
+            if held_put_frac > _EPS and sc.btc_shock <= PUT_EXERCISE_CRASH_THRESHOLD:
+                drop = abs(sc.btc_shock)
+                intrinsic = max(0.0, drop - float(_DEC_PUT_OTM_FRAC))
+                convex_vega = 0.25 * max(0.0, min(drop, 0.20) - 0.05)
+                unit_payoff = min(0.90, intrinsic + convex_vega)
+                day1_put_payoff = held_put_frac * unit_payoff
             else:
-                # Static profiles enter the shock at near-full target gross
-                crisis_throttle = 0.88 if sc.regime_triggered == REGIME_CRISIS_CONTAGION else 0.94
+                day1_put_payoff = 0.0
 
-            total_pnl = 0.0
-            convex_offset_total = 0.0
-            for sp in PILLAR_CATALOG:
-                w_raw = float(w_map.get(sp.pillar_id, 0.0))
-                if abs(w_raw) <= _EPS:
-                    continue
-                # Convex pillars are kept/boosted by dynamic ratchet, never cut during crashes!
-                if prof.use_dynamic_ratchet and sp.pillar_id in CONVEX_CRISIS_OFFSET_IDS:
-                    w_eff = w_raw * 1.15
-                else:
-                    w_eff = w_raw * crisis_throttle
+            day1_pnl = day1_book_pnl + day1_put_payoff
+            day1_eq = max(0.0, 1.0 + day1_pnl)
 
-                # Directional crash beta shock (amplified by crisis correlation convergence)
-                beta_pnl = w_eff * sp.crisis_beta * sc.btc_shock * (0.85 + 0.35 * sc.corr_to_one_jump)
-                # Basis dislocation drag on hedged carry/basis/MM sleeves
-                basis_loss = abs(w_eff) * sp.basis_sensitivity * sc.corr_to_one_jump * (sc.basis_dislocation_bp * 1e-4) * 1.40
-                # Counterparty haircut applies strongly on affected venue (mitigated by <=35% venue cap)
-                cp_mult = 1.0 if (not sc.affected_venues or sp.primary_venue in sc.affected_venues) else 0.20
-                cp_loss = abs(w_eff) * sp.venue_concentration * sc.counterparty_haircut * cp_mult * 0.70
-                # Collateral depeg haircut (SVB/USDC directly hits collateralized margin)
-                depeg_loss = abs(w_eff) * sp.depeg_sensitivity * sc.collateral_depeg * 0.85
-                # ADL haircut on winning short/carry legs
-                adl_mult = 1.0 if (not sc.affected_venues or sp.primary_venue in sc.affected_venues) else 0.25
-                adl_loss = abs(w_eff) * sp.adl_sensitivity * sc.adl_haircut * adl_mult * 0.45
+            # Stage 2: Post-trigger de-risking ONLY AFTER Day-1 shock is observable,
+            # charging 3.0x crisis exit slippage before a 20% follow-through aftershock
+            if prof.use_dynamic_ratchet:
+                post_trigger_throttle = 0.34 if sc.regime_triggered == REGIME_CRISIS_CONTAGION else 0.54
+            else:
+                post_trigger_throttle = 0.88 if sc.regime_triggered == REGIME_CRISIS_CONTAGION else 0.94
 
-                # Genuine positive crisis convexity & forced-liquidation backstop alpha
-                # (offsets directional/vol crashes, does NOT magically eliminate FTX/SVB credit loss!)
-                convex_gain = abs(w_eff) * sp.vol_convexity_payoff * (sc.vol_spike_mult - 1.0) * 0.09
-                backstop_gain = abs(w_eff) * sp.liquidation_backstop_payoff * sc.cascade_flush_magnitude * 0.11
+            if day1_eq <= _EPS:
+                exit_slippage = 0.0
+                stage2_aftershock_pnl = 0.0
+                stage2_convex = 0.0
+            else:
+                w_day2: Dict[str, float] = {}
+                exit_slippage = 0.0
+                for sp in PILLAR_CATALOG:
+                    w_raw = float(w_map.get(sp.pillar_id, 0.0))
+                    if prof.use_dynamic_ratchet and sp.pillar_id in CONVEX_CRISIS_OFFSET_IDS:
+                        # Keep existing convex hedges without pre-shock boosting
+                        w_next = w_raw
+                    else:
+                        w_next = w_raw * post_trigger_throttle
+                    w_day2[sp.pillar_id] = w_next
+                    dw_exit = abs(w_next - w_raw)
+                    # Crisis liquidity exit slippage (3.0x normal spread+fee+slippage)
+                    exit_slippage += dw_exit * (sp.oneway_cost_bp * 1e-4) * 3.0
 
-                # Funding-financed OTM put tail-hedge bonus for DYNAMIC_RATCHET_TOTAL
-                put_bonus = 0.0
-                if prof.use_svi_put_boost and sp.pillar_id == "svi_options_tail_hedge":
-                    put_bonus = abs(sc.btc_shock) * 0.11 * abs(w_eff)
+                stage2_aftershock_pnl, stage2_convex = _eval_shock(w_day2, sc, shock_scale=0.20)
 
-                pillar_pnl = beta_pnl - basis_loss - cp_loss - depeg_loss - adl_loss + convex_gain + backstop_gain + put_bonus
-                total_pnl += pillar_pnl
-                convex_offset_total += convex_gain + backstop_gain + put_bonus
-
+            total_pnl = day1_pnl - exit_slippage + stage2_aftershock_pnl
+            convex_offset_total = day1_convex + day1_put_payoff + stage2_convex
             dd = min(1.0, max(0.0, -total_pnl))
+            day1_dd = min(1.0, max(0.0, -day1_pnl))
+
             scenarios_out.append({
                 "scenario_id": sc.scenario_id,
                 "label": sc.label,
                 "date": sc.date_label,
+                "scenario_methodology": "modeled_crisis_stress_scenarios",
+                "is_historical_tick_replay": False,
                 "btc_shock": _clean_float(sc.btc_shock, 4),
                 "regime_triggered": sc.regime_triggered,
-                "crisis_throttle": _clean_float(crisis_throttle, 4),
+                "day1_pre_shock_throttle": 1.0,
+                "post_trigger_throttle": _clean_float(post_trigger_throttle, 4),
+                "funded_put_notional_nav_frac": _clean_float(held_put_frac, 6),
+                "day1_shock_pnl_pct": _clean_float(day1_pnl, 6),
+                "day1_drawdown_pct": _clean_float(day1_dd, 6),
+                "day1_funded_put_payoff_pct": _clean_float(day1_put_payoff, 6),
+                "stage2_exit_slippage_pct": _clean_float(exit_slippage, 6),
+                "stage2_aftershock_pnl_pct": _clean_float(stage2_aftershock_pnl, 6),
                 "portfolio_pnl_pct": _clean_float(total_pnl, 6),
                 "convex_crisis_offset_pct": _clean_float(convex_offset_total, 6),
                 "stress_drawdown_pct": _clean_float(dd, 6),
@@ -3039,6 +3846,8 @@ def run_seven_crisis_stress_suite(
 
         profile_reports[pid] = {
             "profile": pid,
+            "scenario_methodology": "modeled_crisis_stress_scenarios",
+            "is_historical_tick_replay": False,
             "scenario_count": len(scenarios_out),
             "survived_count": int(survived_count),
             "all_crises_survived": bool(survived_count == len(scenarios_out)),
@@ -3098,7 +3907,15 @@ def run_purged_walk_forward_oos(
     embargo_bars: int = 5,
     min_train_bars: int = 180,
 ) -> Dict[str, Any]:
-    """Chronological Purged Walk-Forward OOS evaluator with explicit purge + embargo gaps."""
+    """Chronological Purged Walk-Forward OOS evaluator with strict purge & embargo state isolation.
+
+    For each fold:
+      - Training warm-up reads ONLY `[0 .. train_end]`.
+      - Declared purge bars `[train_end + 1 .. test_start - 1]` and embargo/post-test
+        bars `[test_end + 1 ..]` are NEVER read, NEVER settled, and NEVER advance
+        covariance, bandit, vol, or drawdown state before scoring the OOS window
+        `[test_start .. test_end]`.
+    """
     ctx_bars = panel["context_bars"]
     t_len = len(ctx_bars)
     if t_len < min_train_bars + n_splits * (purge_bars + 20):
@@ -3108,9 +3925,25 @@ def run_purged_walk_forward_oos(
     if stride <= purge_bars + 5:
         raise ValueError("panel too short for purged walk-forward splits")
 
+    raw_hc = panel.get("live_haircut_enabled", None)
+    eff_hc: Union[bool, str] = raw_hc if isinstance(raw_hc, bool) else "unknown"
+    panel_dec_ts = panel.get("decision_timestamps_ms")
+
     stitched_net: List[float] = []
     stitched_gross: List[float] = []
     folds: List[Dict[str, Any]] = []
+
+    def _slice_panel(lo: int, hi_inclusive: int) -> Dict[str, Any]:
+        sub: Dict[str, Any] = {
+            "n_days": hi_inclusive - lo + 1,
+            "live_haircut_enabled": eff_hc,
+            "pillar_returns": {pid: list(panel["pillar_returns"][pid][lo : hi_inclusive + 1]) for pid in PILLAR_IDS},
+            "pillar_vols": {pid: list(panel["pillar_vols"][pid][lo : hi_inclusive + 1]) for pid in PILLAR_IDS},
+            "context_bars": list(ctx_bars[lo : hi_inclusive + 1]),
+        }
+        if isinstance(panel_dec_ts, Sequence) and not isinstance(panel_dec_ts, (str, bytes)):
+            sub["decision_timestamps_ms"] = list(panel_dec_ts[lo : hi_inclusive + 1])
+        return sub
 
     for fold in range(n_splits):
         train_end = min_train_bars + fold * stride - 1
@@ -3119,32 +3952,46 @@ def run_purged_walk_forward_oos(
         if test_start >= t_len - 2:
             break
 
-        # Hard physical slice [:test_end+1] so future bars > test_end do not exist in memory
-        sub_panel = {
-            "n_days": test_end + 1,
-            "seed": panel["seed"],
-            "live_haircut_enabled": panel["live_haircut_enabled"],
-            "pillar_gross_returns": {pid: list(panel["pillar_gross_returns"][pid][: test_end + 1]) for pid in PILLAR_IDS},
-            "pillar_returns": {pid: list(panel["pillar_returns"][pid][: test_end + 1]) for pid in PILLAR_IDS},
-            "pillar_vols": {pid: list(panel["pillar_vols"][pid][: test_end + 1]) for pid in PILLAR_IDS},
-            "context_bars": list(ctx_bars[: test_end + 1]),
-        }
-        sim = simulate_total_apex_system(
+        # Phase 1: Warm up allocator/bandit/covariance strictly on pre-purge training [0..train_end]
+        train_panel = _slice_panel(0, train_end)
+        train_sim = _run_total_system_replay(
             starting_capital_usd=starting_capital_usd,
             cost_mult=1.0,
             profile=profile,
-            custom_panel=sub_panel,
-            live=False,
+            panel=train_panel,
+            effective_live_haircut=eff_hc,
+            min_bars=1,
+            return_internal_state=True,
         )
-        fold_net = sim["net_returns"][test_start : test_end + 1]
-        fold_gross = sim["gross_returns"][test_start : test_end + 1]
+        tr_state = train_sim["_internal_state"]
+
+        # Phase 2: Score OOS [test_start..test_end] cleanly WITHOUT EVER READING purge/embargo bars!
+        oos_panel = _slice_panel(test_start, test_end)
+        oos_sim = _run_total_system_replay(
+            starting_capital_usd=starting_capital_usd,
+            cost_mult=1.0,
+            profile=profile,
+            panel=oos_panel,
+            effective_live_haircut=eff_hc,
+            initial_valid_ret_rows=tr_state["valid_ret_rows"],
+            initial_valid_vol_rows=tr_state["valid_vol_rows"],
+            initial_prev_lev=tr_state["prev_lev"],
+            initial_prior_open_ts_ms=tr_state["prior_accepted_open_ts_ms"],
+            min_bars=1,
+            return_internal_state=False,
+        )
+
+        fold_net = list(oos_sim["net_returns"])
+        fold_gross = list(oos_sim["gross_returns"])
         stitched_net.extend(fold_net)
         stitched_gross.extend(fold_gross)
         f_m = compute_institutional_metrics(fold_net)
         folds.append({
             "fold": fold + 1,
             "train_range": [0, train_end],
+            "purge_range": [train_end + 1, test_start - 1] if purge_bars > 0 else [],
             "purge_bars": int(purge_bars),
+            "embargo_range": [test_end + 1, min(t_len - 1, test_end + embargo_bars)] if embargo_bars > 0 and test_end + 1 < t_len else [],
             "embargo_bars": int(embargo_bars),
             "test_range": [test_start, test_end],
             "test_bars": len(fold_net),
@@ -3155,6 +4002,7 @@ def run_purged_walk_forward_oos(
 
     return to_json_safe({
         "profile": profile,
+        "purge_state_isolated": True,
         "n_splits": len(folds),
         "purge_bars": int(purge_bars),
         "embargo_bars": int(embargo_bars),
@@ -3172,12 +4020,12 @@ def run_total_system_lookahead_proof(
     profile: str = "DYNAMIC_RATCHET_TOTAL",
     cutoff_idx: Optional[int] = None,
     seed: int = 20261122,
+    null_control_max_sharpe: float = 0.45,
 ) -> Dict[str, Any]:
     """Prove bit-for-bit prefix invariance (`prefix_sha256`) + shuffled-label null control.
 
-    Mutates, row-permutes, and distribution-perturbs ALL pillar returns, pillar
-    volatilities, and market context bars strictly after `cutoff_idx`, verifying
-    exact 0-mismatch bit-for-bit equality for every bar `<= cutoff_idx`.
+    Exposes `prefix_invariance_passed` and `null_control_passed` separately and
+    requires BOTH (`passed = prefix_invariance_passed and null_control_passed`).
     """
     base_panel = panel if panel is not None else generate_total_system_panel(n_days=240, seed=seed)
     t_len = len(base_panel["context_bars"])
@@ -3222,14 +4070,16 @@ def run_total_system_lookahead_proof(
                 vpin_score=round(rng.uniform(0.0, 1.0), 4),
                 funding_surplus_rate=round(rng.uniform(0.0, 0.002), 7),
                 crisis_shock_intensity=round(rng.uniform(0.0, 1.0), 4),
+                bar_open_ts_ms=orig_c.bar_open_ts_ms,
+                bar_close_ts_ms=orig_c.bar_close_ts_ms,
+                decision_ts_ms=orig_c.decision_ts_ms,
             )
         )
 
     mut_panel = {
         "n_days": t_len,
-        "seed": base_panel["seed"],
-        "live_haircut_enabled": base_panel["live_haircut_enabled"],
-        "pillar_gross_returns": base_panel["pillar_gross_returns"],
+        "seed": base_panel.get("seed", seed),
+        "live_haircut_enabled": base_panel.get("live_haircut_enabled", "unknown"),
         "pillar_returns": mut_returns,
         "pillar_vols": mut_vols,
         "context_bars": mut_ctx,
@@ -3288,14 +4138,16 @@ def run_total_system_lookahead_proof(
                 vpin_score=c.vpin_score,
                 funding_surplus_rate=0.0,
                 crisis_shock_intensity=0.0,
+                bar_open_ts_ms=c.bar_open_ts_ms,
+                bar_close_ts_ms=c.bar_close_ts_ms,
+                decision_ts_ms=c.decision_ts_ms,
             )
             for c in base_panel["context_bars"]
         ]
         null_panel = {
             "n_days": t_len,
-            "seed": base_panel["seed"],
-            "live_haircut_enabled": base_panel["live_haircut_enabled"],
-            "pillar_gross_returns": base_panel["pillar_gross_returns"],
+            "seed": base_panel.get("seed", seed),
+            "live_haircut_enabled": base_panel.get("live_haircut_enabled", "unknown"),
             "pillar_returns": null_returns,
             "pillar_vols": base_panel["pillar_vols"],
             "context_bars": null_ctx,
@@ -3311,8 +4163,12 @@ def run_total_system_lookahead_proof(
     mean_null_sharpe = math.fsum(null_sharpes) / len(null_sharpes)
 
     total_mis = w_mis + lw_mis + reg_mis + ret_mis + nav_mis
+    prefix_invariance_passed = bool(total_mis == 0 and base_sha == mut_sha)
+    null_control_passed = bool(mean_null_sharpe <= float(null_control_max_sharpe))
     return to_json_safe({
-        "passed": bool(total_mis == 0 and base_sha == mut_sha),
+        "passed": bool(prefix_invariance_passed and null_control_passed),
+        "prefix_invariance_passed": prefix_invariance_passed,
+        "null_control_passed": null_control_passed,
         "cutoff_idx": int(cut),
         "checked_prefix_bars": int(cut + 1),
         "weight_mismatches": int(w_mis),
@@ -3324,8 +4180,8 @@ def run_total_system_lookahead_proof(
         "prefix_sha256_16": base_sha[:16],
         "mutated_prefix_sha256": mut_sha,
         "null_control_sign_randomized_net_sharpe": _clean_float(mean_null_sharpe, 4),
+        "null_control_max_sharpe": _clean_float(float(null_control_max_sharpe), 4),
         "null_control_trials": len(null_sharpes),
-        "null_control_passed": bool(mean_null_sharpe <= 0.45),
     })
 
 
@@ -3464,6 +4320,128 @@ def compute_daily_compounding_gap_analysis(
     })
 
 
+def find_verified_cost_breakeven_mult(
+    panel: Mapping[str, Any],
+    *,
+    starting_capital_usd: Union[float, int, Decimal] = 200_000.0,
+    profile: str = "DYNAMIC_RATCHET_TOTAL",
+    precomputed_points: Optional[Mapping[float, float]] = None,
+    max_mult: float = _MAX_FINITE_RATIO,
+    tol_mult: float = 0.05,
+    max_bisect_iters: int = 8,
+) -> Dict[str, Any]:
+    """Bracket and refine exact cost breakeven multiplier via actual simulator evaluations.
+
+    Replaces linear extrapolation with true simulator-evaluated bracketing +
+    bisection so replaying below `bracket_low_mult` yields `annualized_return > 0`
+    and replaying above `bracket_high_mult` yields `annualized_return <= 0`.
+    """
+    cache: Dict[float, float] = {}
+    if precomputed_points:
+        for k, v in precomputed_points.items():
+            cache[round(float(k), 6)] = float(v)
+    eval_count = 0
+
+    def _eval(mult: float) -> float:
+        nonlocal eval_count
+        key = round(float(mult), 6)
+        if key in cache:
+            return cache[key]
+        sim = simulate_total_apex_system(
+            starting_capital_usd=starting_capital_usd,
+            cost_mult=key,
+            profile=profile,
+            custom_panel=panel,
+            live=False,
+        )
+        val = float(sim["net_metrics"]["annualized_return"])
+        cache[key] = val
+        eval_count += 1
+        return val
+
+    r1 = _eval(1.0)
+    lo: Optional[float] = None
+    r_lo: float = 0.0
+    hi: Optional[float] = None
+    r_hi: float = 0.0
+
+    if r1 <= 0.0:
+        hi, r_hi = 1.0, r1
+        for cand in (0.5, 0.25, 0.1, 0.05, 0.01):
+            rc = _eval(cand)
+            if rc > 0.0:
+                lo, r_lo = cand, rc
+                break
+            hi, r_hi = cand, rc
+        if lo is None:
+            return to_json_safe({
+                "cost_breakeven_mult": 0.0,
+                "method": "actual_simulator_bracket_bisection",
+                "bracket_verified": False,
+                "bracket_low_mult": 0.0,
+                "bracket_low_ann_return": _clean_float(r_hi, 6),
+                "bracket_high_mult": _clean_float(hi, 4),
+                "bracket_high_ann_return": _clean_float(r_hi, 6),
+                "evaluations": eval_count,
+            })
+    else:
+        # Use tightest already-evaluated positive/non-positive points
+        pos_pts = sorted((m, r) for m, r in cache.items() if r > 0.0)
+        neg_pts = sorted((m, r) for m, r in cache.items() if r <= 0.0)
+        lo, r_lo = pos_pts[-1]
+        above_neg = [(m, r) for m, r in neg_pts if m > lo]
+        if above_neg:
+            hi, r_hi = above_neg[0]
+        else:
+            step_mult = lo
+            while step_mult < max_mult:
+                cand = min(float(max_mult), step_mult * 2.0)
+                rc = _eval(cand)
+                if rc > 0.0:
+                    lo, r_lo = cand, rc
+                    step_mult = cand
+                else:
+                    hi, r_hi = cand, rc
+                    break
+
+    if hi is None:
+        return to_json_safe({
+            "cost_breakeven_mult": _clean_float(float(max_mult), 4),
+            "method": "actual_simulator_bracket_bisection",
+            "bracket_verified": False,
+            "at_max_mult_ceiling": True,
+            "bracket_low_mult": _clean_float(lo, 4),
+            "bracket_low_ann_return": _clean_float(r_lo, 6),
+            "bracket_high_mult": _clean_float(float(max_mult), 4),
+            "bracket_high_ann_return": _clean_float(r_lo, 6),
+            "evaluations": eval_count,
+        })
+
+    for _ in range(max_bisect_iters):
+        if (hi - lo) <= tol_mult:
+            break
+        mid = 0.5 * (lo + hi)
+        r_mid = _eval(mid)
+        if r_mid > 0.0:
+            lo, r_lo = mid, r_mid
+        else:
+            hi, r_hi = mid, r_mid
+        if abs(r_mid) <= 1e-4:
+            break
+
+    breakeven = 0.5 * (lo + hi)
+    return to_json_safe({
+        "cost_breakeven_mult": _clean_float(breakeven, 4),
+        "method": "actual_simulator_bracket_bisection",
+        "bracket_verified": bool(r_lo > 0.0 and r_hi <= 0.0),
+        "bracket_low_mult": _clean_float(lo, 4),
+        "bracket_low_ann_return": _clean_float(r_lo, 6),
+        "bracket_high_mult": _clean_float(hi, 4),
+        "bracket_high_ann_return": _clean_float(r_hi, 6),
+        "evaluations": eval_count,
+    })
+
+
 # ---------------------------------------------------------------------------
 # Master Orchestrator Summary Builder (`build_total_system_summary`)
 # ---------------------------------------------------------------------------
@@ -3480,11 +4458,11 @@ def build_total_system_summary(
       - Normal vs Crisis 12x12 SPD correlation verification
       - All 5 compounding vol profiles (`LP_10V` .. `DYNAMIC_RATCHET_TOTAL`) from `$200k`
       - Exact `daily_compounding_gap_analysis` vs `1%/day` (`+3,678%/yr`)
-      - Cost stress ladder (`1.0x / 1.5x / 2.0x / 3.0x`) + exact `cost_breakeven_mult`
-      - Almgren-Chriss AUM capacity scaling (`$100k -> $250M`) & optimal AUM dollar profit
-      - 7-crisis historical stress replay across all 5 profiles + SVI put shock audit
-      - Purged Walk-Forward OOS (4 splits, purge=5, embargo=5), DSR (N=320), CSCV PBO
-      - Embedded bit-for-bit Lookahead Shuffling Proof (`prefix_sha256`) + null control
+      - Cost stress ladder (`1.0x / 1.5x / 2.0x / 3.0x`) + simulator-verified `cost_breakeven_mult`
+      - Per-period Almgren-Chriss AUM capacity scaling (`$100k -> $250M`) & optimal AUM profit
+      - 7-crisis 2-stage modeled stress scenarios across all 5 profiles + SVI put shock audit
+      - State-isolated Purged Walk-Forward OOS (4 splits, purge=5, embargo=5), DSR (N=320), CSCV PBO
+      - Embedded bit-for-bit Lookahead Shuffling Proof (`prefix_sha256`) + null control composite gate
       - 64-hex tamper-evident SHA-256 audit seal over canonical RFC-8259 JSON
     """
     guard_paper_shadow_only(live=live)
@@ -3522,6 +4500,7 @@ def build_total_system_summary(
     # 3. Full 730-day causal simulation across ALL 5 compounding profiles from starting_capital_usd
     profile_sims: Dict[str, Dict[str, Any]] = {}
     profile_avg_lev_weights: Dict[str, Dict[str, float]] = {}
+    profile_funded_put_fracs: Dict[str, float] = {}
     cscv_candidates: Dict[str, List[float]] = {}
 
     for pid in VOL_PROFILE_IDS:
@@ -3539,10 +4518,14 @@ def build_total_system_summary(
             pl: math.fsum(float(row[pl]) for row in lev_hist) / max(len(lev_hist), 1)
             for pl in PILLAR_IDS
         }
+        profile_funded_put_fracs[pid] = float(
+            sim["svi_put_hedge_budget"]["avg_held_put_notional_nav_frac"]
+        )
 
     # 4. Execution cost stress ladder (1.0x / 1.5x / 2.0x / 3.0x) on DYNAMIC_RATCHET_TOTAL
     flagship_sim = profile_sims["DYNAMIC_RATCHET_TOTAL"]
     cost_ladder: List[Dict[str, Any]] = []
+    precomputed_cost_pts: Dict[float, float] = {}
     for mult in DEFAULT_COST_MULTIPLIERS:
         sim_m = flagship_sim if abs(mult - 1.0) <= 1e-12 else simulate_total_apex_system(
             starting_capital_usd=start_dec,
@@ -3555,6 +4538,7 @@ def build_total_system_summary(
             cscv_candidates["DYNAMIC_RATCHET_2X_COST"] = list(sim_m["net_returns"])
         nm = sim_m["net_metrics"]
         acc = sim_m["decimal_nav_accounting"]
+        precomputed_cost_pts[float(mult)] = float(nm["annualized_return"])
         cost_ladder.append({
             "cost_mult": _clean_float(mult, 2),
             "annualized_net_return": nm["annualized_return"],
@@ -3566,12 +4550,14 @@ def build_total_system_summary(
             "passes_positive_return": bool(float(nm["annualized_return"]) > 0.0),
         })
 
-    # Exact linear breakeven cost multiple anchored on 1.0x vs 2.0x marginal cost drag
-    r_1x = float(cost_ladder[0]["annualized_net_return"])
-    r_2x = float(next(row["annualized_net_return"] for row in cost_ladder if abs(row["cost_mult"] - 2.0) < 1e-9))
-    marginal_cost_1x = max(1e-6, r_1x - r_2x)
-    gross_ann_implied = r_1x + marginal_cost_1x
-    cost_breakeven_mult = min(_MAX_FINITE_RATIO, max(0.0, gross_ann_implied / marginal_cost_1x))
+    # Simulator-verified bracket + bisection cost breakeven (replaces linear extrapolation)
+    breakeven_audit = find_verified_cost_breakeven_mult(
+        panel=panel,
+        starting_capital_usd=start_dec,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        precomputed_points=precomputed_cost_pts,
+    )
+    cost_breakeven_mult = float(breakeven_audit["cost_breakeven_mult"])
 
     # 5. Almgren-Chriss AUM capacity scaling ($100k -> $250M) & optimal AUM dollar profit
     capacity_curve = compute_total_system_capacity_curve(
@@ -3580,8 +4566,11 @@ def build_total_system_summary(
         target_sharpe_breakeven=1.0,
     )
 
-    # 6. 7-Crisis historical stress suite across ALL 5 profiles + SVI crash put audit
-    seven_crisis_suite = run_seven_crisis_stress_suite(profile_avg_lev_weights)
+    # 6. 7-Crisis 2-stage modeled stress suite across ALL 5 profiles + SVI crash put audit
+    seven_crisis_suite = run_seven_crisis_stress_suite(
+        profile_avg_lev_weights,
+        profile_funded_put_notional_frac=profile_funded_put_fracs,
+    )
     svi_convexity_audit = audit_svi_tail_hedge_convexity(start_dec)
 
     # 7. Purged Walk-Forward OOS, DSR (N=320, FIRM_SR_SD=0.91), CSCV PBO, Lookahead Proof
@@ -3634,6 +4623,7 @@ def build_total_system_summary(
             "avg_gross_leverage": tel["avg_gross_leverage"],
             "avg_enb": tel["avg_enb"],
             "avg_margin_util": tel["avg_margin_util"],
+            "max_standalone_margin_util": tel["max_standalone_margin_util"],
             "avg_daily_geo_return": nm["avg_daily_geo_return"],
             "annualized_return": nm["annualized_return"],
             "cagr": nm["cagr"],
@@ -3649,13 +4639,14 @@ def build_total_system_summary(
             "yr2_nav_usd": acc["yr2_nav_usd"],
             "yr3_projected_nav_usd": acc["yr3_projected_nav_usd"],
             "exact_nav_conservation": acc["exact_conservation_passed"],
+            "exact_attribution_reconciled": acc["exact_attribution_reconciled"],
             "worst_crisis_drawdown": cr["worst_crisis_drawdown"],
             "all_7_crises_survived": cr["all_crises_survived"],
             "liquidated": sim["liquidated"],
         })
 
     payload_no_hash: Dict[str, Any] = to_json_safe({
-        "schema_version": "apex.wave15.total_system_orchestrator.v1",
+        "schema_version": "apex.wave15.total_system_orchestrator.v2",
         "engine_id": ENGINE_ID,
         "engine_version": ENGINE_VERSION,
         "execution_mode": EXECUTION_MODE,
@@ -3677,12 +4668,14 @@ def build_total_system_summary(
         "profile_benchmark_table": profile_benchmark_table,
         "flagship_decimal_accounting": flagship_sim["decimal_nav_accounting"],
         "flagship_svi_put_budget": flagship_sim["svi_put_hedge_budget"],
+        "flagship_execution_cost_model": flagship_sim["execution_cost_model"],
         "flagship_latest_weights": flagship_sim["portfolio_telemetry"]["latest_weights"],
         "flagship_latest_levered_weights": flagship_sim["portfolio_telemetry"]["latest_levered_weights"],
         "daily_compounding_gap_analysis": gap_analysis,
         "cost_stress_ladder": {
             "multipliers": list(DEFAULT_COST_MULTIPLIERS),
             "cost_breakeven_mult": _clean_float(cost_breakeven_mult, 4),
+            "cost_breakeven_verification": breakeven_audit,
             "results": cost_ladder,
         },
         "aum_capacity_scaling": capacity_curve,
@@ -3699,9 +4692,10 @@ def build_total_system_summary(
         "disclosures": [
             "PAPER_SHADOW_ONLY: zero live order authority (LIVE_ORDER_CAPABLE=False); live=True raises PermissionError.",
             "UNREGISTERED_RESEARCH_CANDIDATE: docs/HL_EDGE.md and apex/trials.py untouched; requires pre-registration & sealed holdout prior to paper promotion.",
-            "FEE_SCHEDULE_VERIFIED=False: base-tier venue fees per apex/venue_profiles.py & GROUND_TRUTH.md §1 require live venue verification.",
+            "FEE_SCHEDULE_VERIFIED=False: base-tier venue fees + explicit half-spread + slippage per apex/venue_profiles.py & GROUND_TRUTH.md §1 require live venue verification.",
             "OFFLINE_CERTIFICATION_PREVIEW: deterministic multi-pillar simulation (is_live_data=False, live_claims=False); never conflate with funded mainnet.",
-            "Portfolio-margin caveat (GROUND_TRUTH.md §1.1 & §4): Hyperliquid live mainnet refuses exchange-level portfolio margin and independent venues cannot cross-net margin without tri-party custody.",
+            "Standalone margin enforcement (GROUND_TRUTH.md §1.1 & §4): aggregate standalone undiscounted margin ceiling enforced without unverified cross-venue margin or Layer 1/2 financing discounts.",
+            "Seven-crisis scenarios are explicitly modeled_crisis_stress_scenarios (2-stage Day-1 unthrottled impact + post-trigger exit slippage & aftershock), not historical tick replay.",
         ],
     })
 
@@ -3736,11 +4730,16 @@ __all__ = [
     "IMPACT_Y_TEMP",
     "IMPACT_Y_TOTAL",
     "LIVE_ORDER_CAPABLE",
+    "MAX_CONSTITUTIONAL_MARGIN_UTIL",
+    "MAX_CONSTITUTIONAL_PILLAR_CAP",
+    "MAX_CONSTITUTIONAL_VENUE_CAP",
     "PILLAR_BY_ID",
     "PILLAR_CATALOG",
     "PILLAR_IDS",
     "PILLAR_INDEX",
     "PROVENANCE_TIER",
+    "PUT_EXERCISE_CRASH_THRESHOLD",
+    "PUT_TENOR_DAYS",
     "PillarSpec",
     "REGIME_CALM_CARRY",
     "REGIME_CRISIS_CONTAGION",
@@ -3764,6 +4763,7 @@ __all__ = [
     "compute_meucci_enb",
     "compute_total_system_capacity_curve",
     "dumps_strict_json",
+    "find_verified_cost_breakeven_mult",
     "generate_total_system_panel",
     "guard_paper_shadow_only",
     "jacobi_eigendecomposition",
