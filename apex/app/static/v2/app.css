@@ -110,7 +110,7 @@ button.top-halt.on, a.top-halt.on { background: var(--bad-bg); }
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .card h2 { font-size: 16px; font-weight: 650; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.card h2 .aside { font-size: 13px; font-weight: 500; }
+.card h2 .aside { font-size: 13px; font-weight: 500; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; max-width: 100%; min-width: 0; line-height: 1.35; }
 .card.empty { color: var(--muted); }
 .kpi { gap: 8px; }
 .lbl { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
@@ -139,12 +139,12 @@ button.top-halt.on, a.top-halt.on { background: var(--bad-bg); }
 .line { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line2); font-size: 14px; }
 .line:last-child { border-bottom: 0; }
 .line > span:first-child { min-width: 0; }
-.line .r { text-align: right; flex: none; max-width: 60%; }
+.line .r { text-align: right; flex: 0 1 auto; max-width: 64%; display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 8px; line-height: 1.4; min-width: 0; }
 a.line { color: var(--text); }
 .need { display: flex; justify-content: space-between; gap: 12px; padding: 12px; border-radius: 10px; background: var(--raise); color: var(--text); min-height: 44px; align-items: center; }
 .need:hover { background: var(--hover); color: var(--text); }
 .need .go { color: var(--muted); flex: none; font-size: 13px; }
-.need .txt { min-width: 0; overflow-wrap: anywhere; }
+.need .txt { min-width: 0; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: 3px; line-height: 1.35; }
 
 .venues { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .venue { padding: 14px; border-radius: 10px; background: var(--raise); display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
@@ -247,7 +247,17 @@ body.viewer .owner-only { display: none !important; }
 }
 @media (max-width: 699px) {
   .rail { display: none; }
-  .main { padding: 14px 14px calc(84px + env(safe-area-inset-bottom)); gap: 14px; }
+  .main {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 18px);
+    padding-right: calc(env(safe-area-inset-right, 0px) + 14px);
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 84px);
+    padding-left: calc(env(safe-area-inset-left, 0px) + 14px);
+    gap: 14px;
+  }
+  .line { flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; }
+  .line .r { max-width: 100%; justify-content: flex-start; text-align: left; }
+  .list a { flex-direction: column; align-items: flex-start; gap: 4px; padding: 11px 0; }
+  .list a > .small:last-child { white-space: normal; overflow-wrap: anywhere; }
   .titles h1 { font-size: 22px; }
   .top-actions { width: 100%; }
   .money { flex: 1 1 100%; }               /* the switch on a row of its own, the four buttons under it: HALT no longer sat alone on a third row (2026-11-20 QA) */
@@ -267,7 +277,7 @@ body.viewer .owner-only { display: none !important; }
   .venues { grid-template-columns: 1fr; }
   .row > .card, .row > .card.wide { flex-basis: 100%; }
   td, th { padding: 9px 8px; }
-  .drawer { width: 100%; top: 10vh; border-left: 0; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; }
+  .drawer { width: 100%; top: max(10vh, calc(env(safe-area-inset-top, 0px) + 12px)); border-left: 0; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; }
   .tabbar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: rgba(9,11,9,.97); border-top: 1px solid var(--line); padding: 4px 2px calc(4px + env(safe-area-inset-bottom)); }
   .tabbar a { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 52px; color: var(--muted); font-size: 10.5px; font-weight: 600; min-width: 0; }
   .tabbar a.on { color: var(--acid); }

@@ -1890,12 +1890,70 @@ a.wow-ticker-item:focus-visible {
   font-size: 12.5px;
 }
 
-/* Mobile PWA Responsive Excellence (iPhone 390px & Android) */
+/* Responsive tablet/mobile collapse for Owner Super-Admin Control Plane */
+@media (max-width: 960px) {
+  .acp-org-grid,
+  .acp-security-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
+/* Mobile PWA Responsive Excellence (iPhone Dynamic Island / Notch 390px & Android) */
 @media (max-width: 699px) {
+  .shell::before {
+    content: "";
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: env(safe-area-inset-top, 0px);
+    background: rgba(6, 7, 6, 0.94);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    z-index: 45;
+    pointer-events: none;
+  }
+
   .main {
-    padding: 10px 12px calc(82px + env(safe-area-inset-bottom));
+    padding-top: calc(env(safe-area-inset-top, 0px) + 18px);
+    padding-right: calc(env(safe-area-inset-right, 0px) + 12px);
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 84px);
+    padding-left: calc(env(safe-area-inset-left, 0px) + 12px);
     gap: 10px;
     overflow-x: hidden;
+  }
+
+  .card h2 .aside {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .pill {
+    white-space: normal !important;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+    line-height: 1.3;
+    text-align: left;
+  }
+
+  .tv-btn {
+    white-space: normal;
+    line-height: 1.25;
+    padding: 6px 10px;
+    max-width: 100%;
+  }
+
+  .v14-ws-inline,
+  .v14-ws-inline .pw-ws-bar {
+    max-width: 100%;
+    overflow: visible;
+  }
+
+  .v14-ws-inline .pw-ws-pills,
+  .pw-ws-bar .pw-ws-pills {
+    flex-wrap: wrap !important;
+    gap: 6px !important;
   }
 
   .lv-bar {
@@ -1991,5 +2049,12 @@ a.wow-ticker-item:focus-visible {
     height: 2px;
     border-radius: 2px;
     background: var(--wow-accent);
+  }
+}
+
+/* iOS Home-Screen Standalone PWA fail-safe top clearance below Dynamic Island / Notch clock & battery */
+@media (display-mode: standalone) and (max-width: 699px) {
+  .main {
+    padding-top: max(calc(env(safe-area-inset-top, 0px) + 20px), 34px);
   }
 }

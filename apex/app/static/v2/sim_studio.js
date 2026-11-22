@@ -1143,7 +1143,7 @@
     ".sim-table th.n,.sim-table td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}",
     ".sim-search{min-height:40px;padding:0 12px;border-radius:10px;border:1px solid var(--edge,#272d24);background:var(--raise,#111410);color:var(--text,#e4e9dc);font:13.5px var(--sans,sans-serif);min-width:220px;flex:1 1 220px;}",
     "@media(max-width:980px){.sim-kpis{grid-template-columns:repeat(2,minmax(0,1fr));}.sim-grid-2,.sim-grid-3{grid-template-columns:1fr;}}",
-    "@media(max-width:699px){.sim-tab,.sim-chip{min-height:44px;}.sim-bar-row{grid-template-columns:110px minmax(0,1fr) 96px;}}",
+    "@media(max-width:699px){.sim-tab,.sim-chip{min-height:44px;}.sim-bar-row{grid-template-columns:minmax(0,1fr);gap:4px;}.sim-verdict > div:first-child{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;line-height:1.4;}.sim-verdict > div:first-child > *{margin-left:0 !important;}}",
   ].join("\n");
 
   function injectStyles(container) {
