@@ -1,0 +1,829 @@
+"""Comprehensive offline unit & institutional benchmark tests for Wave 13 Engine #4:
+`apex.fund.live_paper_marathon_runner` — Live Real-Data $200k Multi-Vol Paper Marathon Runner.
+
+Covers:
+  1. Mandatory bit-for-bit Lookahead Shuffling Proof (mutating/shuffling future bars > t
+     leaves every weight, fill, NAV, regime, and SHA-256 entry_hash at <= t bit-identical).
+  2. Fail-closed safety guards: `live=True` PermissionError across every entrypoint + CLI,
+     and `state/mainnet` (including `state/paper/../mainnet`, uppercase, nested) PermissionError.
+  3. Multi-tier ordering (`prime_10v_lp < prime_35v_prop < prime_50v_maxprop`) for realized
+     vol and gross leverage, plus `prime_dynamic_ratchet` scaling up in calm trend/carry and
+     clamping immediately down to <= 0.10 vol during an injected crash shock / contagion / DD.
+  4. Durable persistence, reload continuity, idempotent duplicate-date skip, non-monotonic
+     timestamp refusal, I/O rollback safety, and tamper detection via `verify_marathon_journal`.
+  5. Real-schema temp Parquet `data/hl` reader (`d1/*.parquet`, `funding_recent/*.parquet`,
+     `premium_m/*.parquet`, optional `state/fund/hl_shadow/*targets*.json`, closed-bar `as_of_utc`
+     rule) AND empty/missing-directory fail-closed handling.
+  6. Execution realism (no mid fills, 2 bp large-cap vs 6 bp alt half-spread, Almgren-Chriss
+     impact, 4.5 bp taker fee, funding carry sign convention: long pays / short receives).
+  7. Exact `Decimal` (`ROUND_HALF_UP`) equity conservation identity (`residual == 0`) and
+     strict RFC-8259 JSON (`allow_nan=False`) compliance on every persisted artifact + CLI output.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
+import math
+from pathlib import Path
+import random
+from typing import Any, Dict, List
+
+import pandas as pd
+import pytest
+
+from apex.fund import live_paper_marathon_runner as lpmr
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Synthetic Market Fixture Builders
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_market(
+    n_days: int = 75,
+    start_date: str = "2026-01-01",
+    seed: int = 42,
+    inject_crash_day: int | None = None,
+    crash_drop_pct: float = -0.14,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Build a deterministic 16-coin multi-regime market with OHLCV, funding, and premium."""
+    rng = random.Random(seed)
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+    coin_specs = [
+        ("BTC", 85000.0, 2.5e9, 0.0014, 0.014, 0.00025),
+        ("ETH", 3200.0, 1.4e9, 0.0011, 0.017, 0.00022),
+        ("SOL", 180.0, 9.0e8, 0.0018, 0.022, 0.00038),
+        ("HYPE", 28.0, 4.5e8, 0.0022, 0.025, 0.00050),
+        ("XRP", 2.40, 6.0e8, 0.0006, 0.018, 0.00018),
+        ("BNB", 650.0, 5.5e8, 0.0009, 0.015, 0.00016),
+        ("DOGE", 0.30, 5.0e8, -0.0008, 0.024, -0.00028),
+        ("AVAX", 36.0, 3.8e8, 0.0012, 0.021, 0.00030),
+        ("SUI", 3.60, 3.5e8, 0.0016, 0.024, 0.00042),
+        ("LINK", 21.0, 3.2e8, 0.0008, 0.019, 0.00015),
+        # Mid/small-cap alts (outside top-10 ADV => 6 bp half-spread)
+        ("ARB", 0.95, 7.0e7, -0.0012, 0.026, -0.00035),
+        ("OP", 1.85, 6.0e7, -0.0010, 0.025, -0.00030),
+        ("TIA", 5.50, 5.0e7, 0.0015, 0.028, 0.00060),
+        ("INJ", 24.0, 4.5e7, 0.0010, 0.027, 0.00045),
+        ("WIF", 2.10, 4.0e7, -0.0016, 0.032, -0.00048),
+        ("PENDLE", 4.80, 3.5e7, 0.0017, 0.026, 0.00055),
+    ]
+
+    market: Dict[str, List[Dict[str, Any]]] = {}
+    # Shared market factor for realistic cross-coin correlation
+    mkt_shocks = [rng.gauss(0.0006, 0.008) for _ in range(n_days)]
+    if inject_crash_day is not None and 0 <= inject_crash_day < n_days:
+        mkt_shocks[inject_crash_day] = crash_drop_pct
+        if inject_crash_day + 1 < n_days:
+            mkt_shocks[inject_crash_day + 1] = crash_drop_pct * 0.55
+
+    for idx_c, (coin, px0, adv_usd, drift, idio_vol, base_daily_fund) in enumerate(coin_specs):
+        px = px0
+        rows: List[Dict[str, Any]] = []
+        for day_i in range(n_days):
+            d_str = (start_dt + timedelta(days=day_i)).strftime("%Y-%m-%d")
+            # Induce periodic vol compression around days 20..30 to activate sleeve 4
+            vol_scale = 0.45 if 20 <= day_i <= 28 else 1.0
+            if inject_crash_day is not None and day_i in (inject_crash_day, inject_crash_day + 1):
+                ret = mkt_shocks[day_i] * (0.9 + 0.04 * idx_c)
+            else:
+                ret = drift + 0.65 * mkt_shocks[day_i] + rng.gauss(0.0, idio_vol * vol_scale)
+            ret = max(-0.45, min(0.45, ret))
+            open_px = px
+            close_px = max(1e-4, px * (1.0 + ret))
+            hi_px = max(open_px, close_px) * (1.0 + abs(rng.gauss(0.0, 0.007 * vol_scale)) + 0.001)
+            lo_px = min(open_px, close_px) * max(0.5, 1.0 - abs(rng.gauss(0.0, 0.007 * vol_scale)) - 0.001)
+            base_vol = max(1.0, (adv_usd / close_px) * (0.85 + 0.30 * rng.random()))
+
+            # Cyclical funding + premium dislocation to excite sleeves 1 & 3
+            fund_daily = base_daily_fund + 0.00018 * math.sin((day_i + idx_c) / 6.0)
+            prem_val = 0.0008 * math.sin((day_i * 0.45) + idx_c * 0.7) + (
+                0.0035 if (day_i % 11 == idx_c % 11) else 0.0
+            )
+            if inject_crash_day is not None and day_i == inject_crash_day:
+                prem_val = -0.0065
+                fund_daily = -0.0012
+
+            rows.append(
+                {
+                    "date": d_str,
+                    "o": round(open_px, 6),
+                    "h": round(hi_px, 6),
+                    "l": round(lo_px, 6),
+                    "c": round(close_px, 6),
+                    "v": round(base_vol, 4),
+                    "funding_rate": round(fund_daily, 8),
+                    "premium": round(prem_val, 8),
+                }
+            )
+            px = close_px
+        market[coin] = rows
+    return market
+
+
+def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
+    def _reject(tok: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {tok}")
+
+    return [
+        json.loads(line, parse_constant=_reject)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 1. MANDATORY BIT-FOR-BIT LOOKAHEAD SHUFFLING PROOF
+# ---------------------------------------------------------------------------
+
+
+def test_lookahead_shuffling_bit_for_bit_prefix_invariance(tmp_path: Path) -> None:
+    """Mutating & shuffling all future bars > t_cut MUST leave weights, NAV, fills,
+    regime, and SHA-256 entry_hash at every bar <= t_cut bit-for-bit identical."""
+    n_days = 70
+    t_cut = 38
+    base_market = _make_synthetic_market(n_days=n_days, seed=101)
+
+    # Build mutated/shuffled copy identical on [0 .. t_cut] and wildly altered on [t_cut + 1 ..]
+    mutated_market: Dict[str, List[Dict[str, Any]]] = {}
+    rng = random.Random(9999)
+    coins_list = sorted(base_market.keys())
+    for coin in coins_list:
+        rows_copy = [dict(r) for r in base_market[coin]]
+        future_tail = rows_copy[t_cut + 1 :]
+        rng.shuffle(future_tail)
+        # Reassign future dates while wildly distorting OHLCV, funding, and premium
+        orig_future_dates = [r["date"] for r in base_market[coin][t_cut + 1 :]]
+        rebuilt_future: List[Dict[str, Any]] = []
+        for d_str, row in zip(orig_future_dates, future_tail):
+            mult = rng.uniform(0.35, 2.85)
+            o_m = max(1e-4, row["o"] * mult)
+            c_m = max(1e-4, row["c"] * mult * rng.uniform(0.75, 1.30))
+            h_m = max(o_m, c_m) * 1.08
+            l_m = min(o_m, c_m) * 0.92
+            rebuilt_future.append(
+                {
+                    "date": d_str,
+                    "o": round(o_m, 6),
+                    "h": round(h_m, 6),
+                    "l": round(l_m, 6),
+                    "c": round(c_m, 6),
+                    "v": round(row["v"] * rng.uniform(0.1, 8.0), 4),
+                    "funding_rate": round(-row["funding_rate"] * 3.5 + rng.uniform(-0.002, 0.002), 8),
+                    "premium": round(-row["premium"] * 4.0 + rng.uniform(-0.005, 0.005), 8),
+                }
+            )
+        mutated_market[coin] = rows_copy[: t_cut + 1] + rebuilt_future
+
+    # Also add a brand-new coin that appears ONLY strictly after t_cut in mutated_market!
+    mutated_market["FUTURE_ONLY_COIN"] = [
+        {
+            "date": base_market["BTC"][i]["date"],
+            "o": 10.0 + i,
+            "h": 11.0 + i,
+            "l": 9.0 + i,
+            "c": 10.5 + i,
+            "v": 5e6,
+            "funding_rate": 0.001,
+            "premium": 0.002,
+        }
+        for i in range(t_cut + 1, n_days)
+    ]
+
+    dir_a = tmp_path / "run_a"
+    dir_b = tmp_path / "run_b"
+
+    res_a = lpmr.run_marathon_backfill(
+        state_dir=dir_a,
+        backfill_days=n_days,
+        synthetic_bars=base_market,
+        live=False,
+    )
+    res_b = lpmr.run_marathon_backfill(
+        state_dir=dir_b,
+        backfill_days=n_days,
+        synthetic_bars=mutated_market,
+        live=False,
+    )
+
+    assert res_a["status"] == "OK" and res_b["status"] == "OK"
+    journal_a = _read_jsonl(dir_a / lpmr.JOURNAL_FILENAME)
+    journal_b = _read_jsonl(dir_b / lpmr.JOURNAL_FILENAME)
+    assert len(journal_a) == n_days
+    assert len(journal_b) == n_days
+
+    # Bit-for-bit equality for EVERY bar <= t_cut (indices 0 .. t_cut inclusive)
+    nonzero_weights_seen = False
+    for idx in range(t_cut + 1):
+        rec_a = journal_a[idx]
+        rec_b = journal_b[idx]
+        assert rec_a["bar_date"] == rec_b["bar_date"]
+        assert rec_a["entry_hash"] == rec_b["entry_hash"], f"SHA-256 hash drifted at bar {idx}"
+        assert rec_a["sleeve_weights"] == rec_b["sleeve_weights"]
+        assert rec_a["regime_signals"] == rec_b["regime_signals"]
+        for tier in lpmr.DEFAULT_MARATHON_TIERS:
+            ta = rec_a["tiers"][tier.tier_id]
+            tb = rec_b["tiers"][tier.tier_id]
+            assert ta["target_weights"] == tb["target_weights"]
+            assert ta["end_nav_usd_dec"] == tb["end_nav_usd_dec"]
+            assert ta["positions_qty"] == tb["positions_qty"]
+            assert ta["effective_target_vol_ann"] == tb["effective_target_vol_ann"]
+            if ta["target_weights"]:
+                nonzero_weights_seen = True
+
+    assert nonzero_weights_seen, "test must exercise non-trivial active weights before t_cut"
+
+    # Confirm post-t_cut runs DO diverge so prefix equality is not vacuous
+    assert journal_a[-1]["entry_hash"] != journal_b[-1]["entry_hash"]
+    assert (
+        journal_a[-1]["tiers"]["prime_35v_prop"]["end_nav_usd_dec"]
+        != journal_b[-1]["tiers"]["prime_35v_prop"]["end_nav_usd_dec"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. FAIL-CLOSED SAFETY: `live=True` & `state/mainnet` REFUSALS
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_live", [True, 1, "true", "yes", None])
+def test_refuses_live_everywhere(tmp_path: Path, bad_live: Any) -> None:
+    """Every config, runner, top-level API, and CLI flag must refuse live != False."""
+    with pytest.raises(PermissionError):
+        lpmr.MarathonExecutionConfig(live=bad_live)
+    with pytest.raises(PermissionError):
+        lpmr.LivePaperMarathonRunner(state_dir=tmp_path / "s1", live=bad_live)
+    with pytest.raises(PermissionError):
+        lpmr.run_marathon_backfill(state_dir=tmp_path / "s2", synthetic_bars={}, live=bad_live)
+    with pytest.raises(PermissionError):
+        lpmr.run_marathon_tick(state_dir=tmp_path / "s3", synthetic_bars={}, live=bad_live)
+
+    runner = lpmr.LivePaperMarathonRunner(state_dir=tmp_path / "s4", live=False)
+    snap = lpmr.load_real_hl_market_snapshot(synthetic_bars=_make_synthetic_market(n_days=10))
+    with pytest.raises(PermissionError):
+        runner.process_bar(snap, bar_idx=0, live=bad_live)
+
+
+def test_cli_refuses_live_flag(tmp_path: Path) -> None:
+    with pytest.raises(PermissionError):
+        lpmr.main(["--state-dir", str(tmp_path / "cli"), "--live"])
+
+
+@pytest.mark.parametrize(
+    "forbidden_dir",
+    [
+        "state/mainnet",
+        "state/mainnet/marathon",
+        "state/paper/../mainnet",
+        "state/paper/../mainnet/live_marathon",
+        "state\\paper\\..\\mainnet\\book",
+        "STATE/MAINNET/SUB",
+    ],
+)
+def test_refuses_state_mainnet_and_traversal(forbidden_dir: str) -> None:
+    """state/mainnet and any .. traversal or case variant must raise PermissionError."""
+    with pytest.raises(PermissionError):
+        lpmr.validate_marathon_state_dir(forbidden_dir)
+    with pytest.raises(PermissionError):
+        lpmr.LivePaperMarathonRunner(state_dir=forbidden_dir, live=False)
+    with pytest.raises(PermissionError):
+        lpmr.run_marathon_backfill(state_dir=forbidden_dir, synthetic_bars={}, live=False)
+    with pytest.raises(PermissionError):
+        lpmr.run_marathon_tick(state_dir=forbidden_dir, synthetic_bars={}, live=False)
+    with pytest.raises(PermissionError):
+        lpmr.load_marathon_summary(state_dir=forbidden_dir)
+    with pytest.raises(PermissionError):
+        lpmr.verify_marathon_journal(state_dir=forbidden_dir)
+
+
+def test_refuses_invalid_execution_mode_and_live_order_capable() -> None:
+    with pytest.raises(PermissionError):
+        lpmr.MarathonExecutionConfig(execution_mode="LIVE")
+    with pytest.raises(PermissionError):
+        lpmr.MarathonExecutionConfig(live_order_capable=True)
+
+
+# ---------------------------------------------------------------------------
+# 3. MULTI-TIER VOL/GROSS ORDERING & DYNAMIC RATCHET SHOCK CLAMP
+# ---------------------------------------------------------------------------
+
+
+def test_multi_tier_vol_and_gross_ordering_10v_35v_50v(tmp_path: Path) -> None:
+    """Realized volatility and average gross leverage must order cleanly: 10v < 35v < 50v."""
+    market = _make_synthetic_market(n_days=75, seed=202)
+    summary = lpmr.run_marathon_backfill(
+        state_dir=tmp_path / "ordering",
+        backfill_days=75,
+        synthetic_bars=market,
+        live=False,
+    )
+    assert summary["status"] == "OK"
+    assert summary["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert summary["live_order_capable"] is False
+    assert summary["live_orders_sent"] == 0
+
+    t10 = summary["tiers"]["prime_10v_lp"]
+    t35 = summary["tiers"]["prime_35v_prop"]
+    t50 = summary["tiers"]["prime_50v_maxprop"]
+    tdyn = summary["tiers"]["prime_dynamic_ratchet"]
+
+    # Every tier starts at $200,000.00 virtual NAV
+    for t in (t10, t35, t50, tdyn):
+        assert t["initial_nav_usd"] == 200000.0
+        assert t["equity_conservation_ok"] is True
+        assert abs(t["equity_conservation_residual_usd"]) <= 1e-8
+
+    # Strict ordering across static multi-vol tiers
+    assert 0.0 < t10["avg_gross_leverage"] < t35["avg_gross_leverage"] < t50["avg_gross_leverage"]
+    assert 0.0 < t10["realized_vol_ann_pct"] < t35["realized_vol_ann_pct"] < t50["realized_vol_ann_pct"]
+
+    # Hard gross caps never exceeded on any tick
+    journal = _read_jsonl(tmp_path / "ordering" / lpmr.JOURNAL_FILENAME)
+    for rec in journal:
+        assert rec["tiers"]["prime_10v_lp"]["gross_leverage"] <= 2.0 + 1e-4
+        assert rec["tiers"]["prime_35v_prop"]["gross_leverage"] <= 4.5 + 1e-4
+        assert rec["tiers"]["prime_50v_maxprop"]["gross_leverage"] <= 6.5 + 1e-4
+        assert rec["tiers"]["prime_dynamic_ratchet"]["gross_leverage"] <= 6.0 + 1e-4
+
+
+def test_dynamic_ratchet_clamps_down_on_crash_shock_and_halts_on_dd(tmp_path: Path) -> None:
+    """`prime_dynamic_ratchet` ramps up in calm trending/carry regimes, immediately clamps
+    down to <= 0.10 vol on an injected crash shock, and hard-brakes to flat at -20% DD."""
+    crash_day = 45
+    market = _make_synthetic_market(
+        n_days=60,
+        seed=303,
+        inject_crash_day=crash_day,
+        crash_drop_pct=-0.16,
+    )
+    summary = lpmr.run_marathon_backfill(
+        state_dir=tmp_path / "shock",
+        backfill_days=60,
+        synthetic_bars=market,
+        live=False,
+    )
+    assert summary["status"] == "OK"
+    journal = _read_jsonl(tmp_path / "shock" / lpmr.JOURNAL_FILENAME)
+
+    pre_shock_dyn = journal[crash_day - 2]["tiers"]["prime_dynamic_ratchet"]
+    on_shock_dyn = journal[crash_day]["tiers"]["prime_dynamic_ratchet"]
+
+    # Before the crash in calm markets, dynamic ratchet runs at >= base 0.35 vol
+    assert pre_shock_dyn["effective_target_vol_ann"] >= 0.35
+    # On the crash shock bar, dynamic ratchet IMMEDIATELY clamps down to <= 0.10 vol!
+    assert on_shock_dyn["effective_target_vol_ann"] <= 0.10 + 1e-9
+    assert on_shock_dyn["active_regime"] in {
+        "CONTAGION_CLAMP",
+        "VOL_SHOCK_CLAMP",
+        "DRAWDOWN_CLAMP",
+        "DD_HARD_HALT",
+    }
+    assert on_shock_dyn["gross_leverage"] <= 2.0 + 1e-4
+
+    # Tail crash overlay activates with non-empty defensive short weights on crash bar
+    tail_w = journal[crash_day]["sleeve_weights"]["tail_crash_overlay"]
+    assert len(tail_w) > 0
+    assert all(w < 0.0 for w in tail_w.values())
+
+    # Direct unit test of -12% DD clamp and -20% hard brake on prime_dynamic_ratchet
+    dyn_spec = lpmr.DEFAULT_MARATHON_TIERS_BY_ID["prime_dynamic_ratchet"]
+    unit_w = {"BTC": 0.4, "ETH": -0.3, "SOL": 0.3}
+    calm_sig = {
+        "vol_ratio": 0.90,
+        "mkt_vol_short_ann": 0.32,
+        "mkt_ret_1d": 0.01,
+        "mkt_ret_3d": 0.025,
+        "crash_breadth": 0.0,
+        "trend_clarity": 0.55,
+        "carry_clarity": 0.45,
+    }
+    res_calm = lpmr.compute_tier_target_weights(dyn_spec, unit_w, calm_sig, current_drawdown=-0.01, dd_halted=False)
+    assert res_calm["effective_target_vol_ann"] > 0.40
+    assert res_calm["regime_label"] == "CALM_TREND_CARRY_RATCHET"
+
+    res_dd13 = lpmr.compute_tier_target_weights(dyn_spec, unit_w, calm_sig, current_drawdown=-0.13, dd_halted=False)
+    assert res_dd13["effective_target_vol_ann"] <= 0.10 + 1e-9
+    assert res_dd13["regime_label"] == "DRAWDOWN_CLAMP"
+    assert res_dd13["dd_halted"] is False
+
+    res_dd21 = lpmr.compute_tier_target_weights(dyn_spec, unit_w, calm_sig, current_drawdown=-0.21, dd_halted=False)
+    assert res_dd21["dd_halted"] is True
+    assert res_dd21["effective_target_vol_ann"] == 0.0
+    assert res_dd21["target_weights"] == {}
+
+
+# ---------------------------------------------------------------------------
+# 4. HASH-CHAINED JOURNAL PERSISTENCE, RELOAD & TAMPER DETECTION
+# ---------------------------------------------------------------------------
+
+
+def test_journal_persistence_reload_idempotency_and_tamper_detection(tmp_path: Path) -> None:
+    """Persist, reload cleanly, advance incrementally, reject non-monotonic dates,
+    and detect single-byte journal tampering via `verify_marathon_journal`."""
+    market = _make_synthetic_market(n_days=30, seed=404)
+    snap_first = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars={c: rows[:20] for c, rows in market.items()}
+    )
+    snap_full = lpmr.load_real_hl_market_snapshot(synthetic_bars=market)
+
+    sdir = tmp_path / "persist"
+    out1 = lpmr.run_marathon_backfill(state_dir=sdir, backfill_days=20, snapshot=snap_first, live=False)
+    assert out1["tick_count"] == 20
+    assert out1["chain_integrity"]["valid"] is True
+    assert out1["chain_integrity"]["entries"] == 20
+    assert out1["chain_integrity"]["state_head_matches"] is True
+
+    # Reload via load_marathon_summary
+    loaded = lpmr.load_marathon_summary(sdir)
+    assert loaded["tick_count"] == 20
+    assert loaded["chain_integrity"]["valid"] is True
+    assert loaded["tiers"]["prime_35v_prop"]["current_nav_usd_dec"] == out1["tiers"]["prime_35v_prop"]["current_nav_usd_dec"]
+
+    # Idempotent re-tick on already-processed latest date must not add a duplicate entry
+    dup = lpmr.run_marathon_tick(state_dir=sdir, snapshot=snap_first, live=False)
+    assert dup["ticks_processed"] == 0
+    assert dup["tick_count"] == 20
+
+    # Reload runner and reject strictly older (non-monotonic) date
+    runner = lpmr.LivePaperMarathonRunner(state_dir=sdir, live=False)
+    with pytest.raises(ValueError, match="non-monotonic"):
+        runner.process_bar(snap_first, bar_idx=10, live=False)
+
+    # Continue backfill across days 21..30 cleanly chaining onto prior hash
+    out2 = lpmr.run_marathon_backfill(state_dir=sdir, backfill_days=30, snapshot=snap_full, live=False)
+    assert out2["tick_count"] == 30
+    assert out2["ticks_processed"] == 10
+    chain_ok = lpmr.verify_marathon_journal(sdir)
+    assert chain_ok["valid"] is True
+    assert chain_ok["entries"] == 30
+    assert chain_ok["state_head_matches"] is True
+
+    # Tamper with one byte inside line 10 of marathon_journal.jsonl
+    jpath = sdir / lpmr.JOURNAL_FILENAME
+    lines = jpath.read_text(encoding="utf-8").splitlines()
+    tampered_obj = json.loads(lines[9])
+    tampered_obj["tiers"]["prime_10v_lp"]["end_nav_usd"] += 1.0
+    lines[9] = json.dumps(tampered_obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    jpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    chain_bad = lpmr.verify_marathon_journal(sdir)
+    assert chain_bad["valid"] is False
+    assert any("tamper" in err.lower() for err in chain_bad["errors"])
+
+    # Reloading a tampered state_dir must fail closed!
+    with pytest.raises(RuntimeError, match="journal integrity failure"):
+        lpmr.LivePaperMarathonRunner(state_dir=sdir, live=False)
+
+
+def test_rollback_on_journal_append_io_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If journal append fails with OSError, checkpoint and in-memory state roll back cleanly."""
+    market = _make_synthetic_market(n_days=15, seed=505)
+    snap = lpmr.load_real_hl_market_snapshot(synthetic_bars=market)
+    sdir = tmp_path / "rollback"
+    runner = lpmr.LivePaperMarathonRunner(state_dir=sdir, live=False)
+    for i in range(10):
+        runner.process_bar(snap, bar_idx=i, live=False)
+
+    pre_ticks = runner.tick_count
+    pre_hash = runner.last_journal_hash
+    real_open = open
+
+    def _failing_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "ab" in mode and str(file).endswith(lpmr.JOURNAL_FILENAME):
+            raise OSError("simulated disk full on journal append")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", _failing_open)
+    with pytest.raises(OSError, match="simulated disk full"):
+        runner.process_bar(snap, bar_idx=10, live=False)
+
+    monkeypatch.undo()
+    assert runner.tick_count == pre_ticks
+    assert runner.last_journal_hash == pre_hash
+    chain = lpmr.verify_marathon_journal(sdir)
+    assert chain["valid"] is True
+    assert chain["entries"] == pre_ticks
+    assert chain["state_head_matches"] is True
+
+
+# ---------------------------------------------------------------------------
+# 5. TEMP PARQUET `data/hl` READER + EMPTY-DIR FAIL-CLOSED HANDLING
+# ---------------------------------------------------------------------------
+
+
+def test_temp_parquet_hl_loader_and_backfill(tmp_path: Path) -> None:
+    """Reads real PC `data/hl` parquet schemas (`d1`, `funding_recent`, `premium_m`) and
+    optional `state/fund/hl_shadow/*targets*.json`, respecting the closed-bar `as_of_utc` rule."""
+    fake_root = tmp_path / "pc_checkout"
+    d1_dir = fake_root / "data" / "hl" / "d1"
+    fund_dir = fake_root / "data" / "hl" / "funding_recent"
+    prem_dir = fake_root / "data" / "hl" / "premium_m"
+    shadow_dir = fake_root / "state" / "fund" / "hl_shadow"
+    for d in (d1_dir, fund_dir, prem_dir, shadow_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    n_days = 25
+    start = pd.Timestamp("2026-03-01")  # naive UTC DatetimeIndex (real PC schema)
+    day_idx = pd.date_range(start, periods=n_days, freq="D")
+
+    market = _make_synthetic_market(n_days=n_days, start_date="2026-03-01", seed=606)
+    selected_coins = ("BTC", "ETH", "SOL", "HYPE", "ARB", "WIF")
+
+    for coin in selected_coins:
+        rows = market[coin]
+        df_d1 = pd.DataFrame(
+            {
+                "o": [r["o"] for r in rows],
+                "h": [r["h"] for r in rows],
+                "l": [r["l"] for r in rows],
+                "c": [r["c"] for r in rows],
+                "v": [r["v"] for r in rows],
+            },
+            index=day_idx,
+        )
+        df_d1.to_parquet(d1_dir / f"{coin}.parquet")
+
+        # Hourly funding_recent parquet for a subset of coins (matching real PC 83/521 partial coverage)
+        if coin in ("BTC", "ETH", "SOL", "HYPE"):
+            hr_ts: List[pd.Timestamp] = []
+            hr_rates: List[float] = []
+            for d_ts, r in zip(day_idx, rows):
+                for h in range(24):
+                    hr_ts.append(d_ts + pd.Timedelta(hours=h))
+                    hr_rates.append(r["funding_rate"] / 24.0)
+            pd.DataFrame({"rate": hr_rates}, index=pd.DatetimeIndex(hr_ts)).to_parquet(
+                fund_dir / f"{coin}.parquet"
+            )
+
+        # Minute premium_m parquet for a subset of coins (sampled every 60m to stay fast in test)
+        if coin in ("BTC", "ETH", "HYPE", "ARB"):
+            m_ts: List[pd.Timestamp] = []
+            m_p: List[float] = []
+            for d_ts, r in zip(day_idx, rows):
+                for m in (0, 360, 720, 1080):
+                    m_ts.append(d_ts + pd.Timedelta(minutes=m))
+                    m_p.append(r["premium"])
+            pd.DataFrame({"p": m_p}, index=pd.DatetimeIndex(m_ts)).to_parquet(
+                prem_dir / f"{coin}.parquet"
+            )
+
+    # Optional read-only hl_shadow target file
+    (shadow_dir / "hl_core_targets.json").write_text(
+        json.dumps({"as_of": "2026-03-25", "binance_sleeve_perps": {"BTC": 0.1, "ETH": -0.1}}),
+        encoding="utf-8",
+    )
+
+    # Test closed-bar rule: as_of_utc = 2026-03-25 12:00 UTC => bar 2026-03-25 (closes 03-26 00:00) MUST be dropped!
+    snap_closed = lpmr.load_real_hl_market_snapshot(
+        root=fake_root,
+        as_of_utc="2026-03-25T12:00:00Z",
+    )
+    assert snap_closed.available is True
+    assert snap_closed.data_source == "real_hl_parquet"
+    assert snap_closed.n_coins == len(selected_coins)
+    assert snap_closed.n_bars == n_days - 1
+    assert snap_closed.dates[-1] == "2026-03-24"
+    assert snap_closed.hl_shadow_meta["present"] is True
+    assert "hl_core_targets.json" in snap_closed.hl_shadow_meta["files"]
+
+    # Verify hourly funding sum matches daily total
+    expected_btc_fund_day0 = market["BTC"][0]["funding_rate"]
+    assert snap_closed.funding_sum["BTC"]["2026-03-01"] == pytest.approx(expected_btc_fund_day0, abs=1e-9)
+
+    # Run full backfill + CLI against temp parquet directory
+    state_dir = tmp_path / "parquet_state"
+    summary = lpmr.run_marathon_backfill(
+        root=fake_root,
+        state_dir=state_dir,
+        backfill_days=20,
+        as_of_utc="2026-03-25T12:00:00Z",
+        live=False,
+    )
+    assert summary["status"] == "OK"
+    assert summary["tick_count"] == 20
+    assert summary["chain_integrity"]["valid"] is True
+    for tid in lpmr.DEFAULT_MARATHON_TIERS_BY_ID:
+        assert summary["tiers"][tid]["equity_conservation_ok"] is True
+
+
+def test_empty_data_hl_dir_fails_closed_gracefully(tmp_path: Path) -> None:
+    """Missing or empty `data/hl` fails closed without synthesizing prices or corrupting state."""
+    empty_root = tmp_path / "empty_repo"
+    empty_root.mkdir()
+    snap = lpmr.load_real_hl_market_snapshot(root=empty_root)
+    assert snap.available is False
+    assert snap.n_bars == 0
+    assert snap.n_coins == 0
+
+    state_dir = tmp_path / "empty_state"
+    res_bf = lpmr.run_marathon_backfill(root=empty_root, state_dir=state_dir, backfill_days=30, live=False)
+    assert res_bf["status"] == "NO_MARKET_DATA_FAIL_CLOSED"
+    assert res_bf["ticks_processed"] == 0
+    assert res_bf["live_orders_sent"] == 0
+
+    res_tk = lpmr.run_marathon_tick(root=empty_root, state_dir=state_dir, live=False)
+    assert res_tk["status"] == "NO_MARKET_DATA_FAIL_CLOSED"
+    assert res_tk["ticks_processed"] == 0
+    assert res_tk["live_orders_sent"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. EXECUTION REALISM (NO MID FILLS, SPREAD TIERS, FUNDING SIGN) & DECIMAL CONSERVATION
+# ---------------------------------------------------------------------------
+
+
+def test_no_mid_fills_spread_tiers_and_funding_sign_convention(tmp_path: Path) -> None:
+    """Verify: (a) never fills at mid, (b) 2 bp large-cap vs 6 bp alt half-spread,
+    (c) funding sign convention (long pays positive rate, short receives positive rate),
+    (d) exact Decimal (`ROUND_HALF_UP`) equity conservation and strict RFC-8259 JSON."""
+    market = _make_synthetic_market(n_days=25, seed=707)
+    state_dir = tmp_path / "exec_realism"
+    summary = lpmr.run_marathon_backfill(
+        state_dir=state_dir,
+        backfill_days=25,
+        synthetic_bars=market,
+        live=False,
+    )
+    assert summary["status"] == "OK"
+    journal = _read_jsonl(state_dir / lpmr.JOURNAL_FILENAME)
+
+    large_spreads_seen = False
+    alt_spreads_seen = False
+    total_fills_checked = 0
+    for rec in journal:
+        for tid, t_rec in rec["tiers"].items():
+            # Exact per-tick Decimal conservation identity
+            assert abs(t_rec["equity_conservation_residual_usd"]) <= 1e-8
+            for fill in t_rec["fills"]:
+                total_fills_checked += 1
+                mid_px = fill["mid_px"]
+                exec_px = fill["exec_px"]
+                if fill["side"] == "buy":
+                    assert exec_px > mid_px, f"buy fill must strictly exceed mid ({exec_px} <= {mid_px})"
+                else:
+                    assert exec_px < mid_px, f"sell fill must strictly sit below mid ({exec_px} >= {mid_px})"
+                assert fill["slippage_usd"] < 0.0
+                assert fill["fee_usd"] < 0.0
+                if fill["half_spread_bp"] == pytest.approx(2.0):
+                    large_spreads_seen = True
+                elif fill["half_spread_bp"] == pytest.approx(6.0):
+                    alt_spreads_seen = True
+
+    assert total_fills_checked > 20
+    assert large_spreads_seen is True
+    assert alt_spreads_seen is True
+
+    # Verify exact cumulative Decimal equity conservation from persisted state
+    state_doc = json.loads(
+        (state_dir / lpmr.STATE_FILENAME).read_text(encoding="utf-8"),
+        parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(f"bad const {tok}")),
+    )
+    for tid, bdoc in state_doc["books"].items():
+        init_eq = lpmr.DEFAULT_INITIAL_EQUITY_USD
+        nav_dec = Decimal(bdoc["nav_usd_dec"])
+        cash_dec = Decimal(bdoc["cash_usd_dec"])
+        reconstructed = (
+            init_eq
+            + Decimal(bdoc["cum_price_alpha_usd_dec"])
+            + Decimal(bdoc["cum_funding_carry_usd_dec"])
+            + Decimal(bdoc["cum_fees_usd_dec"])
+            + Decimal(bdoc["cum_slippage_usd_dec"])
+        )
+        assert nav_dec == cash_dec
+        assert nav_dec == reconstructed, f"{tid}: {nav_dec} != {reconstructed}"
+
+    # Direct funding sign verification: long pays positive rate, short receives positive rate
+    sdir_f = tmp_path / "funding_sign"
+    runner = lpmr.LivePaperMarathonRunner(state_dir=sdir_f, live=False)
+    book = runner._books["prime_35v_prop"]
+    book.positions_qty = {"BTC": Decimal("1.0"), "ETH": Decimal("-10.0")}
+    book.last_prices = {"BTC": Decimal("50000.0"), "ETH": Decimal("2000.0")}
+    snap_f = lpmr.load_real_hl_market_snapshot(
+        synthetic_bars={
+            "BTC": [
+                {"date": "2026-04-01", "o": 50000, "h": 50000, "l": 50000, "c": 50000, "v": 1e5, "funding_rate": 0.01}
+            ],
+            "ETH": [
+                {"date": "2026-04-01", "o": 2000, "h": 2000, "l": 2000, "c": 2000, "v": 1e5, "funding_rate": 0.01}
+            ],
+        }
+    )
+    # Zero target weights so only funding & close run; check exact funding_carry_usd:
+    # BTC long +1.0 @ $50,000 * +0.01 => pays -$500.00
+    # ETH short -10.0 @ $2,000 * +0.01 => receives +$200.00
+    # Net funding = -$300.00 exactly!
+    dummy_signals = {
+        "active_coins": ("BTC", "ETH"),
+        "large_cap_coins": ("BTC", "ETH"),
+        "coin_vols_daily": {"BTC": 0.02, "ETH": 0.02},
+        "coin_adv_usd": {"BTC": 1e9, "ETH": 1e9},
+        "unit_vol_weights": {},
+        "regime_signals": {"mkt_vol_short_ann": 0.35},
+        "pre_net_gross": 0.0,
+        "post_net_gross": 0.0,
+        "netting_efficiency_pct": 0.0,
+    }
+    res_step = runner._step_single_tier(book, snap_f, "2026-04-01", dummy_signals)
+    assert res_step["price_alpha_usd"] == 0.0
+    assert Decimal(str(res_step["funding_carry_usd"])) == Decimal("-300.0")
+
+
+def test_strict_rfc8259_json_and_cli_table_formatting(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Reject NaN/Inf in JSON serialization, survive bad synthetic bar values fail-closed,
+    and render crisp CLI summary table & strict JSON output."""
+    with pytest.raises(ValueError, match="non-finite"):
+        lpmr._canonical_json_bytes({"bad": float("nan")})
+    with pytest.raises(ValueError, match="non-finite"):
+        lpmr._canonical_json_bytes({"bad": float("inf")})
+
+    # Synthetic bars containing a corrupt NaN row should drop the corrupt row without crashing
+    market = _make_synthetic_market(n_days=20, seed=808)
+    market["BTC"].append(
+        {
+            "date": "2026-02-01",
+            "o": float("nan"),
+            "h": 90000.0,
+            "l": 80000.0,
+            "c": 85000.0,
+            "v": 1000.0,
+        }
+    )
+    snap = lpmr.load_real_hl_market_snapshot(synthetic_bars=market)
+    assert "2026-02-01" not in snap.ohlcv["BTC"]
+    assert len(snap.warnings) >= 1
+
+    sdir = tmp_path / "cli_run"
+    summary = lpmr.run_marathon_backfill(state_dir=sdir, backfill_days=20, snapshot=snap, live=False)
+
+    # Verify every persisted JSON file parses with strict RFC-8259 (no NaN/Infinity)
+    for fname in (lpmr.STATE_FILENAME, lpmr.SUMMARY_FILENAME):
+        raw = (sdir / fname).read_text(encoding="utf-8")
+        assert "NaN" not in raw and "Infinity" not in raw
+        json.loads(raw, parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(tok)))
+
+    # Verify CLI table + --verify + --json output
+    rc = lpmr.main(["--state-dir", str(sdir), "--verify"])
+    assert rc == 0
+    out_txt = capsys.readouterr().out
+    for tid in ("prime_10v_lp", "prime_35v_prop", "prime_50v_maxprop", "prime_dynamic_ratchet"):
+        assert tid in out_txt
+    assert "PAPER_SHADOW_ONLY" in out_txt
+    assert "VALID" in out_txt
+
+    rc_json = lpmr.main(["--state-dir", str(sdir), "--verify", "--json"])
+    assert rc_json == 0
+    parsed = json.loads(
+        capsys.readouterr().out,
+        parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(tok)),
+    )
+    assert parsed["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert parsed["live_orders_sent"] == 0
+    assert parsed["chain_integrity"]["valid"] is True
+    assert set(parsed["tiers"].keys()) == set(lpmr.DEFAULT_MARATHON_TIERS_BY_ID.keys())
+
+
+def test_parquet_inf_funding_and_backwards_snapshot_fail_closed(tmp_path: Path) -> None:
+    """Non-finite Inf values in parquet funding/premium are dropped rather than clipped into fake
+    signals, and a backwards backfill snapshot fails closed with ValueError."""
+    root = tmp_path / "inf_root"
+    d1_dir = root / "data" / "hl" / "d1"
+    fund_dir = root / "data" / "hl" / "funding_recent"
+    prem_dir = root / "data" / "hl" / "premium_m"
+    for d in (d1_dir, fund_dir, prem_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    days = pd.date_range("2026-05-01", periods=10, freq="D")
+    pd.DataFrame(
+        {
+            "o": [100.0 + i for i in range(10)],
+            "h": [102.0 + i for i in range(10)],
+            "l": [99.0 + i for i in range(10)],
+            "c": [101.0 + i for i in range(10)],
+            "v": [1e6] * 10,
+        },
+        index=days,
+    ).to_parquet(d1_dir / "BTC.parquet")
+    # Inject +Inf and -Inf into funding_recent and premium_m on day 0
+    pd.DataFrame(
+        {"rate": [float("inf"), float("-inf"), 0.0001]},
+        index=pd.DatetimeIndex(
+            [days[0], days[0] + pd.Timedelta(hours=1), days[0] + pd.Timedelta(hours=2)]
+        ),
+    ).to_parquet(fund_dir / "BTC.parquet")
+    pd.DataFrame(
+        {"p": [float("inf"), 0.0005]},
+        index=pd.DatetimeIndex([days[0], days[0] + pd.Timedelta(minutes=1)]),
+    ).to_parquet(prem_dir / "BTC.parquet")
+
+    snap = lpmr.load_real_hl_market_snapshot(root=root)
+    assert snap.funding_sum["BTC"]["2026-05-01"] == pytest.approx(0.0001, abs=1e-12)
+    assert snap.premium["BTC"]["2026-05-01"] == pytest.approx(0.0005, abs=1e-12)
+
+    sdir = tmp_path / "mono_state"
+    lpmr.run_marathon_backfill(state_dir=sdir, backfill_days=10, snapshot=snap, live=False)
+    # Passing an older snapshot ending before last_bar_date must fail closed
+    older_snap = lpmr.load_real_hl_market_snapshot(root=root, as_of_utc="2026-05-06T00:00:00Z")
+    with pytest.raises(ValueError, match="non-monotonic"):
+        lpmr.run_marathon_backfill(state_dir=sdir, backfill_days=5, snapshot=older_snap, live=False)
