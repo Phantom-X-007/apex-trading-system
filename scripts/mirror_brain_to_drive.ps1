@@ -5,7 +5,7 @@
     Dry-run by default. Pass -Apply to perform the copy.
     Hard safety guardrails:
       - Refuses any destination inside the APEX repository checkout.
-      - Mirrors ONLY AGENTS.md, CLAUDE.md, HANDOFF.md, and docs/ (never code, .git, state/, data/, reports/, logs/, *.key, or .env*).
+      - Mirrors ONLY AGENTS.md, CLAUDE.md, HANDOFF.md, and docs/ (never code, .git, state/, data/, reports/, logs/, *.key, *.pem, *.p12, *.pfx, .env*, mainnet.env, run.ps1, or token*).
 #>
 [CmdletBinding()]
 param(
@@ -19,8 +19,13 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Split-Path -Parent $PSScriptRoot)).Path
 $DestFull = [System.IO.Path]::GetFullPath($Dest)
 
-# Hard refusal: never mirror inside the git repository itself
-if ($DestFull.StartsWith($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+# Hard refusal: never mirror inside the git repository itself (Audit L-04: enforce trailing separator boundary)
+$Sep = [System.IO.Path]::DirectorySeparatorChar
+$RepoRootNorm = $RepoRoot.TrimEnd('\', '/')
+$DestNorm = $DestFull.TrimEnd('\', '/')
+$RepoRootPrefix = $RepoRootNorm + $Sep
+if ($DestNorm.Equals($RepoRootNorm, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $DestNorm.StartsWith($RepoRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refused: destination '$DestFull' is inside the APEX repository '$RepoRoot'."
 }
 
@@ -40,7 +45,7 @@ if (-not $Apply) {
             Write-Host "  [DRY-RUN] copy $f -> $DestFull\$f"
         }
     }
-    robocopy $DocsSrc $DocsDst /MIR /L /XF *.key *.pem .env* token* viewers.json remote.json /XD .git state data | Out-Host
+    robocopy $DocsSrc $DocsDst /MIR /SL /L /XF *.key *.pem *.p12 *.pfx .env* mainnet.env token* viewers.json remote.json run.ps1 /XD .git state data | Out-Host
     exit 0
 }
 
@@ -55,7 +60,7 @@ foreach ($f in $BrainFiles) {
 }
 
 # robocopy returns 0..7 for success (0=no change, 1=copied, 2=extra deleted, etc.); >=8 is an error
-robocopy $DocsSrc $DocsDst /MIR /R:2 /W:2 /XF *.key *.pem .env* token* viewers.json remote.json /XD .git state data | Out-Host
+robocopy $DocsSrc $DocsDst /MIR /SL /R:2 /W:2 /XF *.key *.pem *.p12 *.pfx .env* mainnet.env token* viewers.json remote.json run.ps1 /XD .git state data | Out-Host
 if ($LASTEXITCODE -ge 8) {
     throw "robocopy failed with exit code $LASTEXITCODE"
 }
