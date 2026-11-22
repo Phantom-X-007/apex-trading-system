@@ -429,10 +429,10 @@ def test_build_arsenal_payload_rfc8259_disk_counts_and_honest_provenance():
     for expected_stack in ("stack_combo", "stack_core", "stack_all", "paper"):
         assert expected_stack in stack_ids, f"Missing proven core stack: {expected_stack}"
 
-    # Frontier catalog accuracy: >=55 verified engines, pending_merge_count == 0, rich dossier metadata
+    # Frontier catalog accuracy: 95 verified engines (Waves 1-16), pending_merge_count == 0, rich dossier metadata
     catalog = reparsed["frontier_catalog"]
-    assert len(catalog) == len(AD.FRONTIER_ENGINE_SPECS) == 75
-    assert len(catalog) >= 55
+    assert len(catalog) == len(AD.FRONTIER_ENGINE_SPECS) == 95
+    assert len(catalog) >= 95
 
     seen_ids: set[str] = set()
     covered_modules: set[str] = set()
@@ -509,16 +509,16 @@ def test_build_arsenal_payload_rfc8259_disk_counts_and_honest_provenance():
 
     assert cats == {
         "CORE_SYNERGY": 8,
-        "ALPHA_ARB": 27,
-        "DEFI_MARKET_STRUCTURE": 9,
-        "PORTFOLIO_OPTIMIZATION": 11,
-        "RISK_SURVEILLANCE_INFRA": 20,
+        "ALPHA_ARB": 33,
+        "DEFI_MARKET_STRUCTURE": 11,
+        "PORTFOLIO_OPTIMIZATION": 16,
+        "RISK_SURVEILLANCE_INFRA": 27,
     }
-    assert actual_on_disk == 75
+    assert actual_on_disk == 95
 
     summary = reparsed["summary"]
-    assert summary["total_engines"] == 75
-    assert summary["verified_on_disk"] == 75
+    assert summary["total_engines"] == 95
+    assert summary["verified_on_disk"] == 95
     assert summary["pending_merge_count"] == 0
     assert summary["frontier_alpha_count"] + summary["infra_guardrails_count"] == summary["total_engines"]
     assert summary["proven_core_count"] == len(core["strategies"])
@@ -872,7 +872,7 @@ process.stdout.write(JSON.stringify({
         assert f'data-ar-kpi="{kpi}"' in html
     assert "APEX PRIME v3" in html
     assert "PAPER_SHADOW_ONLY" in html
-    assert "Wave 1-3 Closed" in html
+    assert "Wave 1-16 Audited" in html
 
     # Section A: 5-stack comparison matrix, 5 buckets, 12 sleeves
     assert 'data-ar-section="prime-stack"' in html

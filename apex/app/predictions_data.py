@@ -823,6 +823,88 @@ def _format_paper_runner_snap(snap: Mapping[str, Any], *, state_on_disk: bool) -
     }
 
 
+def _load_paper_marathon_snapshot(root: Path) -> Dict[str, Any]:
+    """Read-only parser for ``state/paper/live_marathon/marathon_summary.json`` (never fabricates absent data)."""
+    default_order = ["prime_10v_lp", "prime_35v_prop", "prime_50v_maxprop", "prime_dynamic_ratchet"]
+    empty: Dict[str, Any] = {
+        "present": False,
+        "status": "NOT YET WRITTEN",
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": PROVENANCE_LIVE,
+        "live_order_capable": False,
+        "live_orders_sent": 0,
+        "fee_schedule_verified": False,
+        "state_path": "state/paper/live_marathon/marathon_summary.json",
+        "last_bar_date": None,
+        "tick_count": 0,
+        "universe_coins_count": 0,
+        "data_source": "none",
+        "chain_valid": False,
+        "chain_entries": 0,
+        "chain_head_short": None,
+        "tier_order": default_order,
+        "tiers": [],
+    }
+    summary_p = root / "state" / "paper" / "live_marathon" / "marathon_summary.json"
+    doc = _safe_read_json(summary_p, root)
+    if doc is None:
+        return empty
+
+    if doc.get("execution_mode") != PROVENANCE_STACK_SHADOW or doc.get("live_order_capable") is not False:
+        return {
+            **empty,
+            "present": True,
+            "status": "SAFETY_CONTRACT_MISMATCH",
+        }
+
+    chain = doc.get("chain_integrity") if isinstance(doc.get("chain_integrity"), Mapping) else {}
+    tiers_raw = doc.get("tiers") if isinstance(doc.get("tiers"), Mapping) else {}
+    raw_order = doc.get("tier_order") if isinstance(doc.get("tier_order"), list) else default_order
+    tier_order = [str(t) for t in raw_order if isinstance(t, str)] or default_order
+
+    tier_rows: List[Dict[str, Any]] = []
+    for tid in tier_order:
+        t = tiers_raw.get(tid)
+        if not isinstance(t, Mapping):
+            continue
+        tier_rows.append({
+            "tier_id": scrub_text(tid, max_len=40),
+            "target_vol_pct": _round_clean(t.get("target_vol_ann_pct"), 1),
+            "current_nav_usd": _round_clean(t.get("current_nav_usd"), 2, 200_000.0),
+            "total_return_pct": _round_clean(t.get("total_return_pct"), 2, 0.0),
+            "cagr_pct": _round_clean(t.get("cagr_pct"), 2, 0.0),
+            "sharpe": _round_clean(t.get("sharpe"), 2, 0.0),
+            "max_drawdown_pct": _round_clean(t.get("max_drawdown_pct"), 2, 0.0),
+            "realized_vol_ann_pct": _round_clean(t.get("realized_vol_ann_pct"), 2, 0.0),
+            "current_gross_leverage": _round_clean(t.get("current_gross_leverage"), 2, 0.0),
+            "cum_fees_usd": _round_clean(t.get("cum_fees_usd"), 2, 0.0),
+            "cum_funding_carry_usd": _round_clean(t.get("cum_funding_carry_usd"), 2, 0.0),
+            "active_regime": scrub_text(t.get("active_regime") or "UNKNOWN", max_len=32),
+            "nav_provisional": bool(t.get("nav_provisional", False)),
+        })
+
+    head_raw = str(chain.get("head_hash") or "").strip()
+    return {
+        "present": True,
+        "status": scrub_text(doc.get("status") or "ACTIVE", max_len=36),
+        "execution_mode": PROVENANCE_STACK_SHADOW,
+        "provenance": PROVENANCE_LIVE,
+        "live_order_capable": False,
+        "live_orders_sent": 0,
+        "fee_schedule_verified": bool(doc.get("fee_schedule_verified", False)),
+        "state_path": _rel_posix(summary_p, root),
+        "last_bar_date": _norm_ts_str(doc.get("last_bar_date")),
+        "tick_count": int(_finite_float(doc.get("tick_count"), 0) or 0),
+        "universe_coins_count": int(_finite_float(doc.get("universe_coins_count"), 0) or 0),
+        "data_source": scrub_text(doc.get("data_source") or "real_hl_parquet", max_len=48),
+        "chain_valid": bool(chain.get("valid", False)),
+        "chain_entries": int(_finite_float(chain.get("entries"), 0) or 0),
+        "chain_head_short": head_raw[:14] if head_raw else None,
+        "tier_order": tier_order,
+        "tiers": tier_rows,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 2. Live On-Disk Forward & Prediction Engines Reader (9 Engines + Shocks)
 # ---------------------------------------------------------------------------
@@ -2240,6 +2322,7 @@ def build_predictions_and_performance_payload(
         prime_bundle = {"available": False, "stacks": [], "correlation_matrix": {"available": False}}
 
     paper_runner_snap = _load_paper_runner_snapshot(base_root)
+    paper_marathon_snap = _load_paper_marathon_snapshot(base_root)
 
     stacks = list(prime_bundle.get("stacks") or ())
     corr_matrix = dict(prime_bundle.get("correlation_matrix") or {"available": False})
@@ -2250,13 +2333,14 @@ def build_predictions_and_performance_payload(
         "stacks": stacks,
         "correlation_matrix": corr_matrix,
         "paper_runner_snapshot": paper_runner_snap,
+        "paper_marathon": paper_marathon_snap,
         "regime_summary": regime_summary,
         "provenance": PROVENANCE_STACK_SHADOW,
         "live_order_capable": False,
         "disclosures": [
             "PAPER_SHADOW_ONLY: all multi-stack curves and correlations are strictly offline shadow research (live_order_capable=False).",
             "DSR is deflated across firm-wide REGISTRY_TRIALS=320 and FIRM_SR_SD=0.91 (docs/GROUND_TRUTH.md §5).",
-            "On-disk forward engines reflect real local files under state/ only; absent feeds display NOT YET WRITTEN.",
+            "On-disk forward engines & the $200k Paper Marathon reflect real local files under state/ only; absent feeds display NOT YET WRITTEN.",
         ],
     }
 
@@ -2324,6 +2408,8 @@ def build_predictions_and_performance_payload(
         "honest_posture": HONEST_POSTURE,
         "live_order_capable": False,
         "provenance_breakdown": prov_counts,
+        "paper_marathon_present": bool(paper_marathon_snap.get("present", False)),
+        "paper_marathon_ticks": int(paper_marathon_snap.get("tick_count", 0) or 0),
     }
 
     payload: Dict[str, Any] = {
@@ -2333,6 +2419,7 @@ def build_predictions_and_performance_payload(
         "live_order_capable": False,
         "summary": summary,
         "stack_performance": stack_performance,
+        "paper_marathon": paper_marathon_snap,
         "live_forward_engines": live_forward_engines,
         "alpha_predictions": normalized_preds,
     }
