@@ -854,3 +854,105 @@ def test_finding15_unarrived_and_stale_pair_rows_do_not_contaminate_beta_tracker
     assert ws_a.pair_signals["JUP/SOL"][0].state == "FAIL_CLOSED_MISSING_BAR"
     assert ws_a.coin_betas_to_btc[0] == ws_b.coin_betas_to_btc[0]
     assert ws_a.coin_weights[0] == ws_b.coin_weights[0]
+
+
+def test_audit_h8_unarrived_quote_preserves_holdings_and_records_pending_reduction() -> None:
+    """Audit A Finding H8: NEVER execute fills on missing/unarrived quotes.
+
+    Delaying bar 31 by 1 ms beyond decision on the ETH/BTC funding fixture MUST book
+    zero fills on bar 31, preserve both ~5% holdings unchanged with pending reduction
+    intents recorded, incur zero phantom unwind return on bar 31, and execute reductions
+    only when arrived executable quotes & depth resume on bar 32.
+    """
+    n = 45
+    px_x = [100.0] * n
+    px_y = [100.0] * n
+    rng = random.Random(9)
+    for t in range(1, 30):
+        px_y[t] = 100.0 * math.exp(rng.gauss(0.0, 0.006))
+    for t in range(30, n):
+        px_y[t] = 97.6
+
+    bars = _make_single_pair_bars(
+        px_x,
+        px_y,
+        pair_id="ETH/BTC",
+        cluster="L1_ROTATION",
+        sym_y="ETH",
+        sym_x="BTC",
+        hs_y=2.0,
+        hs_x=1.5,
+        funding_y=0.002,
+        funding_x=0.005,
+    )
+    # Delay bar 31 by exactly 1 ms beyond decision_ts_ms -> unarrived at decision!
+    b31 = bars[31]
+    bars[31] = PairBar(
+        **{
+            **b31.__dict__,
+            "arrival_ts_ms": b31.event_ts_ms + 201,
+            "decision_ts_ms": b31.event_ts_ms + 200,
+        }
+    )
+
+    # Adversarial twin with wildly mutated unarrived bar 31 marks & funding -> bit-for-bit identical!
+    bars_mut = list(bars)
+    bars_mut[31] = PairBar(
+        **{
+            **bars[31].__dict__,
+            "px_y": 500.0,
+            "px_x": 20.0,
+            "funding_y": 0.40,
+            "funding_x": -0.40,
+        }
+    )
+
+    cfg = KalmanPairsConfig(
+        warmup_bars=24,
+        entry_z=2.0,
+        exit_z=0.4,
+        stop_z=5.0,
+        neutrality_mode="dollar_neutral",
+        r_obs_init=4e-5,
+        q_alpha=1e-7,
+        q_beta=1e-7,
+        taker_fee_bp=4.5,
+    )
+
+    sim_through_30 = simulate_kalman_pairs_portfolio(bars[:31], cfg, starting_capital_usd=200_000.0, live=False)
+    sim_through_31 = simulate_kalman_pairs_portfolio(bars[:32], cfg, starting_capital_usd=200_000.0, live=False)
+    sim_full = simulate_kalman_pairs_portfolio(bars, cfg, starting_capital_usd=200_000.0, live=False)
+    sim_mut = simulate_kalman_pairs_portfolio(bars_mut, cfg, starting_capital_usd=200_000.0, live=False)
+
+    # Bar 30 opened ~+5% ETH / ~-5% BTC
+    w30 = sim_full["executed_weights"][30]
+    assert w30["ETH"] > 0.04
+    assert w30["BTC"] < -0.04
+
+    # 1. Bar 31 (unarrived by 1 ms): ZERO fills booked, ZERO turnover added, ZERO phantom unwind return!
+    assert sim_through_31["total_trades"] == sim_through_30["total_trades"]
+    assert sim_through_31["total_turnover"] == sim_through_30["total_turnover"]
+    assert sim_full["gross_returns"][31] == 0.0
+    assert sim_full["net_returns"][31] == 0.0
+    assert sim_full["equity_curve_usd"][31] == sim_full["equity_curve_usd"][30]
+
+    # 2. Holdings preserved unchanged across unarrived bar 31 & pending reductions recorded for BOTH legs!
+    assert sim_full["held_weights"][31] == w30
+    assert sim_full["executed_weights"][31] == w30
+    assert sim_through_31["pending_reductions"] == {"BTC": 0.0, "ETH": 0.0}
+    assert sim_full["pending_reduction_count"] >= 2
+    ev31 = [ev for ev in sim_full["pending_reduction_events"] if ev["bar_index"] == 31]
+    assert {ev["coin"] for ev in ev31} == {"ETH", "BTC"}
+    assert all(ev["target_weight"] == 0.0 and ev["reason"] == "UNARRIVED_OR_MISSING_QUOTE" for ev in ev31)
+
+    # 3. Bar 32 (arrived quotes & depth resume): pending reductions execute cleanly with real costs!
+    assert sim_full["held_weights"][32] == w30
+    assert sim_full["executed_weights"][32]["ETH"] == 0.0
+    assert sim_full["executed_weights"][32]["BTC"] == 0.0
+    assert sim_full["pending_reductions"] == {}
+
+    # 4. Mutating unarrived bar 31 leaves entire simulation bit-for-bit identical & strict RFC-8259 JSON!
+    assert sim_full["net_returns"] == sim_mut["net_returns"]
+    assert sim_full["executed_weights"] == sim_mut["executed_weights"]
+    assert sim_full["equity_curve_usd"] == sim_mut["equity_curve_usd"]
+    json.dumps(sim_full, allow_nan=False)

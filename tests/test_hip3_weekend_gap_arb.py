@@ -696,3 +696,77 @@ def test_finding13_realized_post_fill_beta_and_residual_beta_gate() -> None:
         sim_unwind["max_abs_net_btc_beta_exposure"], abs=1e-12
     )
     assert sim_unwind["max_abs_net_btc_beta_exposure"] >= abs(held_btc_after) - 1e-5
+
+
+def test_audit_h6_zero_depth_blackout_retains_equity_and_btc_hedge_until_depth_resumes() -> None:
+    """Audit A Finding H6: NEVER manufacture a fill when available_depth_usd <= 0.
+
+    On the seed-42 MSTR parity fixture with an earnings blackout bar having
+    `available_depth_usd=0.0`, verify MSTR is NOT erased to zero, pending reduce-only
+    intent is recorded, BTC hedge tracks the confirmed residual MSTR position, and the
+    pending close executes cleanly once positive executable depth resumes.
+    """
+    data = make_synthetic_hip3_market_data(n_weeks=18, seed=42, tickers=("MSTR",))
+    cfg = Hip3WeekendArbConfig(enable_weekend_overreaction=False, enable_proxy_parity=True)
+    mstr_sigs = score_crypto_proxy_parity_causal(data["MSTR"], cfg)
+
+    open_idx = next(
+        i for i in range(1, len(mstr_sigs))
+        if abs(mstr_sigs[i - 1].equity_target_weight) < 1e-9 and abs(mstr_sigs[i].equity_target_weight) > 0.02
+    )
+
+    mstr_bars = list(data["MSTR"][: open_idx + 3])
+    # Bar open_idx + 1: earnings blackout + zero executable depth -> MUST NOT manufacture paper fill!
+    b_zero = mstr_bars[open_idx + 1]
+    mstr_bars[open_idx + 1] = Hip3MarketBar(
+        **{**b_zero.__dict__, "earnings_blackout": True, "available_depth_usd": 0.0}
+    )
+    # Bar open_idx + 2: positive executable depth resumes (still blackout or normal) -> pending close executes!
+    b_resume = mstr_bars[open_idx + 2]
+    assert b_resume.available_depth_usd > 0.0
+
+    # Prefix through open_idx (position just opened)
+    sim_open = simulate_hip3_weekend_arb({"MSTR": mstr_bars[: open_idx + 1]}, cfg=cfg)
+    w_mstr_open = sim_open["executed_weights_history"][open_idx]["MSTR"]
+    w_btc_open = sim_open["executed_weights_history"][open_idx]["BTC_HEDGE"]
+    assert abs(w_mstr_open) > 0.02
+    assert abs(w_btc_open) > 0.02
+    assert w_mstr_open * w_btc_open < 0.0
+
+    # Prefix through open_idx + 1 (zero-depth earnings blackout bar)
+    sim_zero = simulate_hip3_weekend_arb({"MSTR": mstr_bars[: open_idx + 2]}, cfg=cfg)
+    w_mstr_zero = sim_zero["executed_weights_history"][open_idx + 1]["MSTR"]
+    w_btc_zero = sim_zero["executed_weights_history"][open_idx + 1]["BTC_HEDGE"]
+
+    # 1. MSTR position MUST NOT be erased to 0.0 on a zero-depth bar!
+    assert w_mstr_zero == pytest.approx(w_mstr_open, abs=1e-9)
+    assert sim_zero["per_ticker_summary"]["MSTR"]["trades"] == sim_open["per_ticker_summary"]["MSTR"]["trades"]
+    assert sim_zero["per_ticker_summary"]["MSTR"]["turnover"] == sim_open["per_ticker_summary"]["MSTR"]["turnover"]
+
+    # 2. Pending reduce-only intent MUST be explicitly recorded!
+    assert sim_zero["rejections"]["zeroDepthReductionPending"] >= 1
+    assert sim_zero["pending_reduce_only_count"] >= 1
+    assert sim_zero["pending_reduce_only_intents"].get("MSTR") == 0.0
+    assert any(
+        ev["ticker"] == "MSTR"
+        and ev["bar_index"] == open_idx + 1
+        and ev["target_weight"] == 0.0
+        and ev["available_depth_usd"] == 0.0
+        for ev in sim_zero["pending_reduce_only_events"]
+    )
+
+    # 3. BTC hedge MUST track confirmed residual MSTR exposure (NOT unwound to 0.0!)
+    assert abs(w_btc_zero) > 0.02
+    assert w_btc_zero * w_mstr_zero < 0.0
+    assert abs(sim_zero["realized_net_btc_beta_series"][open_idx + 1]) < 1e-6
+
+    # 4. Full slice through open_idx + 2 (executable depth resumes -> real fill closes MSTR & unwinds BTC!)
+    sim_resume = simulate_hip3_weekend_arb({"MSTR": mstr_bars}, cfg=cfg)
+    assert sim_resume["executed_weights_history"][open_idx + 1]["MSTR"] == pytest.approx(w_mstr_open, abs=1e-9)
+    assert sim_resume["executed_weights_history"][open_idx + 2]["MSTR"] == 0.0
+    assert sim_resume["executed_weights_history"][open_idx + 2]["BTC_HEDGE"] == 0.0
+    assert sim_resume["pending_reduce_only_intents"] == {}
+    assert abs(sim_resume["realized_net_btc_beta_series"][open_idx + 2]) < 1e-9
+    # Strict RFC-8259 JSON check
+    encoded = dumps_strict_json(sim_resume)
+    assert "NaN" not in encoded and "Infinity" not in encoded

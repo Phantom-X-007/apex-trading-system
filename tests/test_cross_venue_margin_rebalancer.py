@@ -1078,3 +1078,71 @@ def test_finding19_crisis_replay_never_fills_reductions_on_halted_or_zero_depth_
     assert 3.85 < prot_p["final_positions_by_venue"]["hyperliquid"] < 3.95
     assert 3.85 < prot_p["final_positions_by_venue"]["okx"] < 3.95
     assert abs(prot_p["bar_trace"][4]["net_delta_usd"]) < 5.0
+
+
+@pytest.mark.parametrize(
+    "sentinel_symbol",
+    ["UNKNOWN", "", "N/A", "N/A-PERP", "NONE", "NULL", "UNRESOLVED", "unknown-perp"],
+)
+def test_audit_h10_unknown_and_placeholder_sentinels_never_pair_as_counter_legs(
+    sentinel_symbol: str,
+) -> None:
+    """Audit A Finding H10: unknown/placeholder instrument sentinels MUST NEVER pair as
+    verified counter-legs.
+
+    Reproduces the four-venue distress fixture with `symbol="UNKNOWN"` (and all other
+    non-matchable sentinels) -> zero counter-cuts paired, distressed leg still reduced
+    and flagged cleanly (`$70,437.50`), and unresolved exposure explicitly reported in
+    `unmatched_unresolved_exposure` & `unresolved_instrument_warnings`.
+    """
+    ts = 1_760_000_000_000
+    base_venues = _make_4venue_book(
+        hl_eq=Decimal("14000.00"),
+        bin_eq=Decimal("76000.00"),
+        okx_eq=Decimal("44000.00"),
+        byb_eq=Decimal("66000.00"),
+        vol=Decimal("0.006"),
+        ts_ms=ts,
+        bin_wd_paused=True,
+        byb_wd_paused=True,
+        okx_wd_paused=True,
+    )
+    unresolved_venues = [
+        VenueMarginSnapshot(**{**v.__dict__, "symbol": sentinel_symbol})
+        for v in base_venues
+    ]
+
+    plan = plan_margin_rebalance_causal(unresolved_venues, decision_ts_ms=ts + 500)
+    raw = json.dumps(plan, allow_nan=False)
+    assert "NaN" not in raw and "Infinity" not in raw
+
+    assert plan["action_mode"] == MODE_EMERGENCY_CROSS_VENUE_DELEVERAGE
+    distressed = [o for o in plan["deleverage_orders"] if o["role"] == "DISTRESSED_LEG"]
+    counters = [o for o in plan["deleverage_orders"] if o["role"] == "PAIRED_HEDGE_COUNTER_LEG"]
+
+    # 1. Distressed leg on Hyperliquid STILL reduces cleanly ($70,437.50) and is flagged!
+    assert len(distressed) == 1
+    assert distressed[0]["venue"] == "hyperliquid"
+    assert distressed[0]["instrument"] == "UNKNOWN"
+    assert distressed[0]["notional_reduction_usd_exact"] == "70437.50"
+    assert distressed[0]["reduce_only"] is True
+    assert distressed[0]["executable_now"] is True
+    assert cvmr.FLAG_UNRESOLVED_INSTRUMENT in plan["triggered_flags"]
+    assert cvmr.FLAG_UNRESOLVED_INSTRUMENT in plan["health_assessment"]["venues_by_id"]["hyperliquid"]["flags"]
+
+    # 2. ZERO synthetic counter-cuts paired on UNKNOWN / placeholder sentinel!
+    assert counters == []
+
+    # 3. Unresolved exposure & warnings explicitly reported; delta_preserved is False!
+    unresolved_list = plan["unmatched_unresolved_exposure"]
+    assert len(unresolved_list) >= 1
+    hl_entry = next(e for e in unresolved_list if e["venue"] == "hyperliquid")
+    assert hl_entry["role"] == "DISTRESSED_LEG"
+    assert hl_entry["instrument"] == "UNKNOWN"
+    assert hl_entry["distressed_cut_usd_exact"] == "70437.50"
+    assert hl_entry["signed_delta_change_usd_exact"] == "-70437.50"
+    assert hl_entry["reason"] == "UNRESOLVED_INSTRUMENT_CANNOT_PAIR_COUNTER_LEG"
+    assert plan["unresolved_instrument_warnings"]
+    assert plan["delta_neutrality"]["delta_preserved"] is False
+    assert plan["delta_neutrality"]["unmatched_unresolved_exposure"] == unresolved_list
+    assert plan["unmatched_residual_by_instrument_exact"]["UNKNOWN"] == "-70437.50"

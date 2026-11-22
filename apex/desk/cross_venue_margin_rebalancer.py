@@ -203,6 +203,7 @@ FLAG_WITHDRAWALS_PAUSED: str = "VENUE_WITHDRAWALS_PAUSED"
 FLAG_DEPOSITS_PAUSED: str = "VENUE_DEPOSITS_PAUSED"
 FLAG_TRADING_HALTED: str = "VENUE_TRADING_HALTED"
 FLAG_COLLATERAL_DEPEG: str = "VENUE_COLLATERAL_DEPEG_ACTIVE"
+FLAG_UNRESOLVED_INSTRUMENT: str = "VENUE_UNRESOLVED_INSTRUMENT"
 
 _CENT: Decimal = Decimal("0.01")
 _RATIO_QUANT: Decimal = Decimal("0.000001")
@@ -237,6 +238,15 @@ DEFAULT_LIQ_PENALTY_NOTIONAL_FRAC: Decimal = Decimal("0.025")
 VALID_FUNDING_INTERVALS_H: Tuple[int, ...] = (1, 4, 8)
 VERIFIED_IN_FLIGHT_STATUSES = frozenset({"CONFIRMED_IN_FLIGHT", "SETTLING"})
 _KNOWN_QUOTE_SUFFIXES: Tuple[str, ...] = ("USDT", "USDC", "BUSD", "USD", "PERP", "SWAP")
+UNRESOLVED_INSTRUMENT_SENTINELS = frozenset({
+    "",
+    "UNKNOWN",
+    "N/A",
+    "NA",
+    "NONE",
+    "NULL",
+    "UNRESOLVED",
+})
 
 # Base-tier unverified venue execution metadata (docs/GROUND_TRUTH.md §1.1-1.2, apex/venue_profiles.py)
 VENUE_EXECUTION_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -564,25 +574,54 @@ def _normalize_venue(venue: Any) -> str:
     return venue.strip().lower()
 
 
+def _is_canonical_matchable_instrument(instrument: Any) -> bool:
+    """Return True iff `instrument` is a recognized, non-sentinel canonical asset identifier.
+
+    Placeholders (`"", "UNKNOWN", "N/A", "NA", "NONE", "NULL", "UNRESOLVED"`) are
+    strictly non-matchable and MUST NEVER pair as counter-legs.
+    """
+    if not isinstance(instrument, str):
+        return False
+    norm = instrument.strip().upper()
+    if not norm or norm in UNRESOLVED_INSTRUMENT_SENTINELS:
+        return False
+    return any(ch.isalnum() for ch in norm)
+
+
 def _canonical_instrument(symbol: Any) -> str:
-    """Normalize venue-specific contract symbols (e.g. 'BTC-PERP', 'BTCUSDT', 'BTC/USDT:USDT') to base asset."""
-    if not isinstance(symbol, str) or not symbol.strip():
+    """Normalize venue-specific contract symbols (e.g. 'BTC-PERP', 'BTCUSDT', 'BTC/USDT:USDT') to base asset.
+
+    Returns `"UNKNOWN"` for empty, non-string, punctuation-only, or placeholder sentinel values
+    (`"", "UNKNOWN", "N/A", "NONE", "NULL", "UNRESOLVED"`). `"UNKNOWN"` is strictly non-matchable.
+    """
+    if not isinstance(symbol, str):
         return "UNKNOWN"
-    s = symbol.strip().upper()
+    raw = symbol.strip().upper()
+    if not raw or raw in UNRESOLVED_INSTRUMENT_SENTINELS:
+        return "UNKNOWN"
+    s = raw
     if ":" in s:
         left, right = s.split(":", 1)
         if "/" not in left and "-" not in left and "_" not in left and len(left) <= 5 and right:
             s = right
         else:
             s = left
+    if s.startswith("N/A") and (len(s) == 3 or not s[3].isalnum()):
+        return "UNKNOWN"
     for delim in ("/", "-", "_"):
         if delim in s:
             s = s.split(delim, 1)[0]
+    s = s.strip()
+    if not s or s in UNRESOLVED_INSTRUMENT_SENTINELS:
+        return "UNKNOWN"
     for suf in _KNOWN_QUOTE_SUFFIXES:
         if s.endswith(suf) and len(s) > len(suf):
             s = s[: -len(suf)]
             break
-    return s or "UNKNOWN"
+    s = s.strip()
+    if not s or s in UNRESOLVED_INSTRUMENT_SENTINELS or not any(ch.isalnum() for ch in s):
+        return "UNKNOWN"
+    return s
 
 
 def _venue_profile(venue: str) -> Dict[str, Any]:
@@ -1143,6 +1182,8 @@ def _coerce_venue_snapshot(raw: Union[VenueMarginSnapshot, Mapping[str, Any]]) -
     if isinstance(raw, Mapping):
         if "venue" not in raw:
             raise ValueError("Venue mapping missing required 'venue' key")
+        raw_sym = raw.get("symbol", "BTC-PERP")
+        sym_str = "" if raw_sym is None else str(raw_sym)
         return VenueMarginSnapshot(
             venue=raw["venue"],
             equity_usd=raw.get("equity_usd"),
@@ -1150,7 +1191,7 @@ def _coerce_venue_snapshot(raw: Union[VenueMarginSnapshot, Mapping[str, Any]]) -
             initial_margin_usd=raw.get("initial_margin_usd"),
             net_notional_usd=raw.get("net_notional_usd", Decimal("0.00")),
             gross_notional_usd=raw.get("gross_notional_usd"),
-            symbol=str(raw.get("symbol", "BTC-PERP")),
+            symbol=sym_str,
             intraday_vol_hourly=raw.get("intraday_vol_hourly", Decimal("0.015")),
             event_ts_ms=raw.get("event_ts_ms", 0),
             arrival_ts_ms=raw.get("arrival_ts_ms"),
@@ -1407,8 +1448,11 @@ def _assess_venues_internal(
             if (avail_depth_dec is not None and avail_depth_dec >= _ZERO)
             else None
         )
-        clean_sym = str(snap.symbol).strip() or "BTC-PERP"
-        clean_inst = _canonical_instrument(clean_sym)
+        raw_sym_str = "" if snap.symbol is None else str(snap.symbol).strip()
+        clean_sym = raw_sym_str if raw_sym_str else "UNKNOWN"
+        clean_inst = _canonical_instrument(raw_sym_str)
+        if not _is_canonical_matchable_instrument(clean_inst):
+            flags.append(FLAG_UNRESOLVED_INSTRUMENT)
 
         if not telemetry_valid:
             # Fail-closed zeroed healthy metrics + mandatory emergency reduce-only flag.
@@ -2330,16 +2374,20 @@ def plan_margin_rebalance_causal(
 
     # ------------------------------------------------------------------
     # Phase B: Emergency Cross-Venue Paired Reduce-Only Deleveraging
-    #          (Matched strictly by canonical instrument; never fills halted venues!)
+    #          (Matched strictly by recognized canonical instrument; NEVER pairs
+    #           UNKNOWN / placeholder sentinels or fills halted venues!)
     # ------------------------------------------------------------------
     deleverage_orders: List[DeleverageOrder] = []
     distressed_cut_by_venue: Dict[str, Decimal] = {}
     distressed_long_cut_by_inst: Dict[str, Decimal] = {}
     distressed_short_cut_by_inst: Dict[str, Decimal] = {}
+    unmatched_unresolved_exposure: List[Dict[str, Any]] = []
+    unresolved_venues_recorded: Set[str] = set()
 
     for venue_id in sorted(emergency_reasons.keys()):
         a = by_venue[venue_id]
         inst = a.instrument or _canonical_instrument(a.symbol)
+        inst_matchable = _is_canonical_matchable_instrument(inst)
         reasons_str = ",".join(dict.fromkeys(emergency_reasons[venue_id]))
 
         venue_halted = bool(a.trading_halted)
@@ -2374,6 +2422,25 @@ def plan_margin_rebalance_causal(
                     executable_now=(not exec_blocked),
                 )
             )
+            if not inst_matchable:
+                unresolved_venues_recorded.add(venue_id)
+                unmatched_unresolved_exposure.append({
+                    "venue": venue_id,
+                    "symbol": a.symbol,
+                    "instrument": inst,
+                    "role": "DISTRESSED_LEG",
+                    "net_notional_before_usd": 0.0,
+                    "net_notional_before_usd_exact": "0.00",
+                    "distressed_cut_usd": 0.0,
+                    "distressed_cut_usd_exact": "0.00",
+                    "signed_delta_change_usd": 0.0,
+                    "signed_delta_change_usd_exact": "0.00",
+                    "reason": "UNRESOLVED_INSTRUMENT_CANNOT_PAIR_COUNTER_LEG",
+                    "warning": (
+                        f"Venue '{venue_id}' has unresolved instrument '{inst}' (raw symbol '{a.symbol}'): "
+                        "distressed flatten emitted without synthetic counter-leg pairing."
+                    ),
+                })
             continue
 
         abs_not = abs(a.net_notional_usd)
@@ -2425,6 +2492,25 @@ def plan_margin_rebalance_causal(
                     executable_now=False,
                 )
             )
+            if not inst_matchable:
+                unresolved_venues_recorded.add(venue_id)
+                unmatched_unresolved_exposure.append({
+                    "venue": venue_id,
+                    "symbol": a.symbol,
+                    "instrument": inst,
+                    "role": "DISTRESSED_LEG",
+                    "net_notional_before_usd": _dec_to_float(a.net_notional_usd),
+                    "net_notional_before_usd_exact": _usd_str(a.net_notional_usd),
+                    "distressed_cut_usd": 0.0,
+                    "distressed_cut_usd_exact": "0.00",
+                    "signed_delta_change_usd": 0.0,
+                    "signed_delta_change_usd_exact": "0.00",
+                    "reason": "UNRESOLVED_INSTRUMENT_CANNOT_PAIR_COUNTER_LEG",
+                    "warning": (
+                        f"Venue '{venue_id}' has unresolved instrument '{inst}' (raw symbol '{a.symbol}'): "
+                        f"distressed order blocked ({blocked_status}) and excluded from counter-leg pairing."
+                    ),
+                })
             continue
 
         # Respect available executable depth if supplied
@@ -2442,15 +2528,39 @@ def plan_margin_rebalance_causal(
         if a.net_notional_usd > _ZERO:
             side = "SELL"
             delta_change = quantize_usd(-cut_usd)
-            distressed_long_cut_by_inst[inst] = quantize_usd(
-                distressed_long_cut_by_inst.get(inst, _ZERO) + cut_usd
-            )
+            if inst_matchable:
+                distressed_long_cut_by_inst[inst] = quantize_usd(
+                    distressed_long_cut_by_inst.get(inst, _ZERO) + cut_usd
+                )
         else:
             side = "BUY"
             delta_change = quantize_usd(cut_usd)
-            distressed_short_cut_by_inst[inst] = quantize_usd(
-                distressed_short_cut_by_inst.get(inst, _ZERO) + cut_usd
-            )
+            if inst_matchable:
+                distressed_short_cut_by_inst[inst] = quantize_usd(
+                    distressed_short_cut_by_inst.get(inst, _ZERO) + cut_usd
+                )
+
+        if not inst_matchable:
+            # H10 fail-closed: NEVER pair counter-legs on UNKNOWN / placeholder sentinels!
+            # Reduce the distressed venue cleanly, leave exposure strictly unmatched, and record warning.
+            unresolved_venues_recorded.add(venue_id)
+            unmatched_unresolved_exposure.append({
+                "venue": venue_id,
+                "symbol": a.symbol,
+                "instrument": inst,
+                "role": "DISTRESSED_LEG",
+                "net_notional_before_usd": _dec_to_float(a.net_notional_usd),
+                "net_notional_before_usd_exact": _usd_str(a.net_notional_usd),
+                "distressed_cut_usd": _dec_to_float(cut_usd),
+                "distressed_cut_usd_exact": _usd_str(cut_usd),
+                "signed_delta_change_usd": _dec_to_float(delta_change),
+                "signed_delta_change_usd_exact": _usd_str(delta_change),
+                "reason": "UNRESOLVED_INSTRUMENT_CANNOT_PAIR_COUNTER_LEG",
+                "warning": (
+                    f"Venue '{venue_id}' has unresolved instrument '{inst}' (raw symbol '{a.symbol}'): "
+                    f"reduced distressed leg by ${_usd_str(cut_usd)} with ZERO synthetic counter-leg pairing."
+                ),
+            })
 
         exec_cost = quantize_usd(cut_usd * a.one_way_exec_cost_bp / _BP_DIVISOR)
         distressed_cut_by_venue[venue_id] = cut_usd
@@ -2481,10 +2591,36 @@ def plan_margin_rebalance_causal(
             )
         )
 
-    # Paired Counter-Leg Reduction: strictly matched per canonical instrument!
-    # NEVER pairs unrelated assets (e.g. BTC long with ETH short) on opposing USD signs.
+    # Also explicitly report any other venues carrying non-zero exposure under an unresolved instrument
+    for a in sorted(assessments, key=lambda x: x.venue):
+        if a.venue in unresolved_venues_recorded:
+            continue
+        a_inst = a.instrument or _canonical_instrument(a.symbol)
+        if not _is_canonical_matchable_instrument(a_inst) and (not a.notional_known or abs(a.net_notional_usd) > _ZERO):
+            unmatched_unresolved_exposure.append({
+                "venue": a.venue,
+                "symbol": a.symbol,
+                "instrument": a_inst,
+                "role": "UNRESOLVED_NON_MATCHABLE_VENUE",
+                "net_notional_before_usd": _dec_to_float(a.net_notional_usd),
+                "net_notional_before_usd_exact": _usd_str(a.net_notional_usd),
+                "distressed_cut_usd": 0.0,
+                "distressed_cut_usd_exact": "0.00",
+                "signed_delta_change_usd": 0.0,
+                "signed_delta_change_usd_exact": "0.00",
+                "reason": "UNRESOLVED_INSTRUMENT_EXCLUDED_FROM_PAIRING",
+                "warning": (
+                    f"Venue '{a.venue}' has unresolved instrument '{a_inst}' (raw symbol '{a.symbol}'): "
+                    "excluded from counter-leg delta matching."
+                ),
+            })
+
+    # Paired Counter-Leg Reduction: strictly matched per recognized canonical instrument!
+    # NEVER pairs unrelated assets (e.g. BTC long with ETH short) OR unknown/placeholder sentinels.
     distressed_instruments = sorted(
-        set(distressed_long_cut_by_inst.keys()) | set(distressed_short_cut_by_inst.keys())
+        inst_k
+        for inst_k in (set(distressed_long_cut_by_inst.keys()) | set(distressed_short_cut_by_inst.keys()))
+        if _is_canonical_matchable_instrument(inst_k)
     )
     for inst in distressed_instruments:
         net_inst_imbalance = quantize_usd(
@@ -2496,13 +2632,13 @@ def plan_margin_rebalance_causal(
         need_short_cut = net_inst_imbalance > _ZERO
         target_counter_cut = abs(net_inst_imbalance)
 
-        # Eligible opposing venues: SAME canonical instrument, open (`not trading_halted`),
+        # Eligible opposing venues: SAME recognized canonical instrument, open (`not trading_halted`),
         # non-zero executable depth, known notional of opposite sign, with remaining un-cut notional > 0.
         opp_venues: List[Tuple[VenueHealthAssessment, Decimal]] = []
         total_opp_cap = _ZERO
         for a in sorted(assessments, key=lambda x: x.venue):
             a_inst = a.instrument or _canonical_instrument(a.symbol)
-            if a_inst != inst:
+            if not _is_canonical_matchable_instrument(a_inst) or a_inst != inst:
                 continue
             if a.trading_halted or not a.notional_known:
                 continue
@@ -2618,32 +2754,35 @@ def plan_margin_rebalance_causal(
     all_instruments_delta_preserved = True
 
     for inst in all_instruments:
+        is_resolved = _is_canonical_matchable_instrument(inst)
         before_i = quantize_usd(
             sum(
                 (a.net_notional_usd for a in assessments if a.notional_known and (a.instrument or _canonical_instrument(a.symbol)) == inst),
                 _ZERO,
             )
         )
-        chg_i = quantize_usd(
-            sum(
-                (o.signed_delta_change_usd for o in executable_delev_orders if (o.instrument or _canonical_instrument(o.symbol)) == inst),
-                _ZERO,
-            )
-        )
+        inst_exec_orders = [
+            o for o in executable_delev_orders
+            if (o.instrument or _canonical_instrument(o.symbol)) == inst
+        ]
+        chg_i = quantize_usd(sum((o.signed_delta_change_usd for o in inst_exec_orders), _ZERO))
         after_i = quantize_usd(before_i + chg_i)
         drift_i = quantize_usd(after_i - before_i)
-        if drift_i != _ZERO:
+        unresolved_cut_occurred = (not is_resolved) and bool(inst_exec_orders)
+        inst_preserved = (drift_i == _ZERO) and (not unresolved_cut_occurred)
+        if not inst_preserved:
             all_instruments_delta_preserved = False
             unmatched_residual_by_instrument[inst] = _dec_to_float(drift_i)
             unmatched_residual_by_instrument_exact[inst] = _usd_str(drift_i)
         delta_by_instrument[inst] = {
+            "resolved_instrument": is_resolved,
             "net_delta_before_usd": _dec_to_float(before_i),
             "net_delta_before_usd_exact": _usd_str(before_i),
             "net_delta_after_usd": _dec_to_float(after_i),
             "net_delta_after_usd_exact": _usd_str(after_i),
             "delta_drift_usd": _dec_to_float(drift_i),
             "delta_drift_usd_exact": _usd_str(drift_i),
-            "delta_preserved": (drift_i == _ZERO),
+            "delta_preserved": inst_preserved,
         }
 
     # Per-venue post-plan projection (strictly applying ONLY executable orders!).
@@ -2734,6 +2873,8 @@ def plan_margin_rebalance_causal(
         venues, decision_ts_ms=resolved_ts, config=cfg, live=False
     )
 
+    unresolved_instrument_warnings = [entry["warning"] for entry in unmatched_unresolved_exposure]
+
     plan_core: Dict[str, Any] = {
         "schema_version": ENGINE_SCHEMA_VERSION,
         "execution_mode": EXECUTION_MODE,
@@ -2758,6 +2899,8 @@ def plan_margin_rebalance_causal(
         "emergency_triggers_by_venue": {k: list(dict.fromkeys(v)) for k, v in sorted(emergency_reasons.items())},
         "unmatched_residual_by_instrument": unmatched_residual_by_instrument,
         "unmatched_residual_by_instrument_exact": unmatched_residual_by_instrument_exact,
+        "unmatched_unresolved_exposure": unmatched_unresolved_exposure,
+        "unresolved_instrument_warnings": unresolved_instrument_warnings,
         "conservation": {
             "total_outflows_usd": _dec_to_float(total_outflows),
             "total_outflows_usd_exact": _usd_str(total_outflows),
@@ -2787,6 +2930,7 @@ def plan_margin_rebalance_causal(
             "delta_preserved": (delta_drift == _ZERO and all_instruments_delta_preserved),
             "unmatched_residual_by_instrument": unmatched_residual_by_instrument,
             "unmatched_residual_by_instrument_exact": unmatched_residual_by_instrument_exact,
+            "unmatched_unresolved_exposure": unmatched_unresolved_exposure,
             "by_instrument": delta_by_instrument,
         },
         "post_plan_venue_projections": post_projections,
@@ -3507,13 +3651,17 @@ def _run_crisis_track(
                     })
 
             # Execute offsetting counter-leg reductions STRICTLY bounded by confirmed
-            # executed distressed-leg fills for the same canonical instrument!
+            # executed distressed-leg fills for the same recognized canonical instrument!
             counter_by_inst: Dict[str, List[Dict[str, Any]]] = {}
             for c_ord in counter_orders:
                 c_inst = _canonical_instrument(c_ord.get("symbol", "BTC-PERP"))
+                if not _is_canonical_matchable_instrument(c_inst):
+                    continue
                 counter_by_inst.setdefault(c_inst, []).append(c_ord)
 
             for inst, c_list in sorted(counter_by_inst.items()):
+                if not _is_canonical_matchable_instrument(inst):
+                    continue
                 confirmed_delta = confirmed_distressed_delta_by_inst.get(inst, _ZERO)
                 if confirmed_delta == _ZERO:
                     # Zero confirmed distressed fills -> DO NOT execute offsetting counter-legs!

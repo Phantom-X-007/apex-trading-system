@@ -2494,6 +2494,8 @@ def simulate_kalman_pairs_portfolio(
     total_turnover = 0.0
     partial_fills = 0
     rejected_orders = 0
+    pending_reductions: Dict[str, float] = {}
+    pending_reduction_events: List[Dict[str, Any]] = []
 
     for t in range(n_bars):
         # 1. Held position over (t-1, t] is strictly exec_w from bar t-1!
@@ -2557,11 +2559,24 @@ def simulate_kalman_pairs_portfolio(
                 circuit_tripped = True
                 circuit_trip_reason = "MAX_DAY_LOSS_HALT"
 
-        # 2. Determine desired target weights at bar t (respecting signal_lag & circuit breaker)
+        # 2. Determine desired target weights at bar t (respecting signal_lag, circuit breaker & pending reductions)
         if circuit_tripped or t < eff_lag:
             desired_w = {c: 0.0 for c in coins}
         else:
             desired_w = dict(weights_res.coin_weights[t - eff_lag])
+
+        for c in coins:
+            if c not in pending_reductions:
+                continue
+            pend_w = pending_reductions[c]
+            cur_hw = held_w[c]
+            if abs(cur_hw) <= abs(pend_w) + 1e-12 and (abs(pend_w) <= 1e-12 or cur_hw * pend_w >= 0.0):
+                pending_reductions.pop(c, None)
+                continue
+            if abs(pend_w) <= 1e-12:
+                desired_w[c] = 0.0
+            elif desired_w[c] * cur_hw < 0.0 or abs(desired_w[c]) > abs(pend_w) + 1e-12:
+                desired_w[c] = pend_w
 
         # 3. Execute rebalance from held_w -> desired_w at bar t close (no mid fills!)
         curr_snap = snapshots[t]
@@ -2600,6 +2615,7 @@ def simulate_kalman_pairs_portfolio(
             p_now = curr_snap[c]["px"]
             hs_bp = curr_snap[c]["half_spread_bp"]
             fee_bp = curr_snap[c]["taker_fee_bp"]
+            depth_usd = curr_snap[c]["depth_usd"]
             valid_quote = (
                 _is_finite_number(p_now)
                 and p_now > 0.0
@@ -2607,29 +2623,64 @@ def simulate_kalman_pairs_portfolio(
                 and hs_bp >= 0.0
                 and _is_finite_number(fee_bp)
                 and fee_bp >= 0.0
+                and _is_finite_number(depth_usd)
+                and depth_usd > 0.0
             )
             if not valid_quote:
                 if is_reduction or is_full_close:
-                    # Conservative emergency unwind penalty (50 bp) on bad quote reduction
-                    turn = abs(dw_raw)
-                    bar_slip_cost += turn * (50.0 / BP_DIVISOR) * eff_cost_mult
-                    next_exec_w[c] = desired_w[c]
-                    total_turnover += turn
-                    total_trades += 1
-                else:
-                    rejected_orders += 1
+                    # H8 fail-closed: NEVER manufacture fills on missing/unarrived/zero-depth quotes!
+                    # Preserve held_w[c] unchanged and emit a pending reduction intent until valid quotes resume.
+                    clean_target = 0.0 if is_full_close else desired_w[c]
+                    prev_p = pending_reductions.get(c)
+                    if prev_p is None or abs(clean_target) < abs(prev_p):
+                        pending_reductions[c] = clean_target
+                    reason_str = (
+                        "ZERO_DEPTH_QUOTE"
+                        if (_is_finite_number(p_now) and p_now > 0.0 and (not _is_finite_number(depth_usd) or depth_usd <= 0.0))
+                        else "UNARRIVED_OR_MISSING_QUOTE"
+                    )
+                    pending_reduction_events.append({
+                        "bar_index": int(t),
+                        "timestamp_ms": int(weights_res.timestamps_ms[t]),
+                        "decision_ts_ms": int(timeline_dec_ts[t]),
+                        "coin": c,
+                        "held_weight": _clean_float(held_w[c], 8),
+                        "target_weight": _clean_float(clean_target, 8),
+                        "reason": reason_str,
+                    })
+                rejected_orders += 1
                 continue
 
             eff_dw = dw_raw if (is_reduction or is_full_close) else (dw_raw * open_fill_ratio)
             req_usd = abs(eff_dw) * max(mtm_equity, 1.0)
+            is_depth_capped_red = False
+            if (is_reduction or is_full_close) and req_usd > depth_usd:
+                req_usd = depth_usd
+                is_depth_capped_red = True
+                partial_fills += 1
             rounded_usd = _round_to_lot(req_usd, cfg.lot_size_usd)
 
-            # $10 minimum notional check (never blocks full reduce-only closes!)
-            if rounded_usd < cfg.min_order_usd and not is_full_close:
+            # $10 minimum notional check (never blocks full reduce-only closes when arrived depth covers it!)
+            is_complete_close = is_full_close and (not is_depth_capped_red)
+            if rounded_usd < cfg.min_order_usd and not is_complete_close:
                 rejected_orders += 1
+                if is_reduction or is_full_close:
+                    clean_target = 0.0 if is_full_close else desired_w[c]
+                    prev_p = pending_reductions.get(c)
+                    if prev_p is None or abs(clean_target) < abs(prev_p):
+                        pending_reductions[c] = clean_target
+                    pending_reduction_events.append({
+                        "bar_index": int(t),
+                        "timestamp_ms": int(weights_res.timestamps_ms[t]),
+                        "decision_ts_ms": int(timeline_dec_ts[t]),
+                        "coin": c,
+                        "held_weight": _clean_float(held_w[c], 8),
+                        "target_weight": _clean_float(clean_target, 8),
+                        "reason": "MIN_NOTIONAL_REDUCTION_PENDING",
+                    })
                 continue
 
-            if is_full_close:
+            if is_complete_close:
                 actual_dw = dw_raw
             else:
                 signed_dw = math.copysign(rounded_usd / max(mtm_equity, 1.0), eff_dw)
@@ -2644,6 +2695,25 @@ def simulate_kalman_pairs_portfolio(
             next_exec_w[c] = 0.0 if abs(nw) < 1e-12 else nw
             total_turnover += turn
             total_trades += 1
+
+            if (is_reduction or is_full_close) and is_depth_capped_red:
+                clean_target = 0.0 if is_full_close else desired_w[c]
+                prev_p = pending_reductions.get(c)
+                if prev_p is None or abs(clean_target) < abs(prev_p):
+                    pending_reductions[c] = clean_target
+                pending_reduction_events.append({
+                    "bar_index": int(t),
+                    "timestamp_ms": int(weights_res.timestamps_ms[t]),
+                    "decision_ts_ms": int(timeline_dec_ts[t]),
+                    "coin": c,
+                    "held_weight": _clean_float(next_exec_w[c], 8),
+                    "target_weight": _clean_float(clean_target, 8),
+                    "reason": "PARTIAL_DEPTH_REDUCTION_PENDING",
+                })
+            elif c in pending_reductions:
+                pend_t = pending_reductions[c]
+                if abs(next_exec_w[c]) <= abs(pend_t) + 1e-12 and (abs(pend_t) <= 1e-12 or next_exec_w[c] * pend_t >= 0.0):
+                    pending_reductions.pop(c, None)
 
         exec_w = next_exec_w
         exec_weights_hist.append({c: _clean_float(exec_w[c], 8) for c in coins})
@@ -2701,6 +2771,9 @@ def simulate_kalman_pairs_portfolio(
         "annual_turnover": _clean_float(annual_turnover, 4),
         "partial_fills": int(partial_fills),
         "rejected_orders": int(rejected_orders),
+        "pending_reductions": {c: _clean_float(w, 8) for c, w in sorted(pending_reductions.items())},
+        "pending_reduction_events": pending_reduction_events,
+        "pending_reduction_count": int(len(pending_reduction_events)),
         "circuit_breaker_tripped": bool(circuit_tripped),
         "circuit_breaker_reason": circuit_trip_reason,
         "cost_breakdown": {k: _clean_float(v, 8) for k, v in cost_breakdown.items()},

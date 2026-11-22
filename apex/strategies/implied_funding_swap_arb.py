@@ -674,6 +674,9 @@ class ImpliedFundingBar:
     bar_hours: float = 1.0
     spot_return: float = 0.0                # Underlying spot move (for zero-beta verification)
     basis_shock_bp: float = 0.0             # Optional spot-perp basis tracking noise (bp)
+    venue: Optional[str] = None             # Optional explicit venue override (defaults to protocol)
+    symbol: Optional[str] = None            # Optional explicit underlying/contract symbol
+    maturity_ts_ms: Optional[int] = None    # Optional explicit contract maturity epoch ms
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_safe(asdict(self))
@@ -683,6 +686,9 @@ def _coerce_bar(item: Union[ImpliedFundingBar, Mapping[str, Any]]) -> ImpliedFun
     if isinstance(item, ImpliedFundingBar):
         return item
     if isinstance(item, Mapping):
+        raw_venue = item.get("venue")
+        raw_symbol = item.get("symbol")
+        raw_mat_ts = item.get("maturity_ts_ms")
         return ImpliedFundingBar(
             event_ts_ms=item["event_ts_ms"],
             arrival_ts_ms=item.get("arrival_ts_ms", item["event_ts_ms"]),
@@ -710,6 +716,9 @@ def _coerce_bar(item: Union[ImpliedFundingBar, Mapping[str, Any]]) -> ImpliedFun
             bar_hours=item.get("bar_hours", 1.0),
             spot_return=item.get("spot_return", 0.0),
             basis_shock_bp=item.get("basis_shock_bp", 0.0),
+            venue=None if raw_venue is None else str(raw_venue),
+            symbol=None if raw_symbol is None else str(raw_symbol),
+            maturity_ts_ms=raw_mat_ts,
         )
     raise TypeError(f"Expected ImpliedFundingBar or Mapping, got {type(item).__name__}")
 
@@ -938,8 +947,153 @@ def allocate_protocol_capped_weights(
 
 
 # ---------------------------------------------------------------------------
-# 5. Strictly Causal Signal Scoring Engine
+# 5. Canonical Contract Identity & Strictly Causal Signal Scoring Engine
 # ---------------------------------------------------------------------------
+_MATURITY_DERIVED_TOLERANCE_MS: int = 60_000
+
+
+def _market_series_base(market_id_norm: str) -> str:
+    """Strip an optional rolling cycle suffix (`-C<digits>`) to identify the market series family."""
+    if "-C" in market_id_norm:
+        head, tail = market_id_norm.rsplit("-C", 1)
+        if head and tail.isdigit():
+            return head
+    return market_id_norm
+
+
+@dataclass(frozen=True)
+class _ContractIdentity:
+    """Canonical identity binding an open funding swap / PT-YT contract to exact venue, market & maturity."""
+
+    venue: str
+    protocol: str
+    market_id: str
+    series_base: str
+    symbol: str
+    instrument: str
+    maturity_ts_ms: int
+    maturity_bucket_ms: int
+    maturity_explicit: bool
+
+    def series_family(self) -> Tuple[str, str, str, str, str]:
+        return (self.venue, self.protocol, self.series_base, self.symbol, self.instrument)
+
+    def settlement_key(self) -> Tuple[str, str, str, str, str, int]:
+        return (self.venue, self.protocol, self.market_id, self.symbol, self.instrument, self.maturity_bucket_ms)
+
+    def matches_contract(self, other: "_ContractIdentity") -> bool:
+        if (
+            self.venue != other.venue
+            or self.protocol != other.protocol
+            or self.market_id != other.market_id
+            or self.symbol != other.symbol
+            or self.instrument != other.instrument
+        ):
+            return False
+        if self.maturity_explicit or other.maturity_explicit:
+            return self.maturity_ts_ms == other.maturity_ts_ms
+        return abs(self.maturity_ts_ms - other.maturity_ts_ms) <= _MATURITY_DERIVED_TOLERANCE_MS
+
+
+def _extract_contract_identity(bar: ImpliedFundingBar) -> Optional[_ContractIdentity]:
+    """Build canonical contract identity from a validated bar; return None if identifiers are malformed."""
+    if not isinstance(bar.protocol, str) or not bar.protocol.strip():
+        return None
+    if not isinstance(bar.market_id, str) or not bar.market_id.strip():
+        return None
+    if not isinstance(bar.instrument, str) or not bar.instrument.strip():
+        return None
+    proto_norm = bar.protocol.strip().lower()
+    if bar.venue is not None:
+        if not isinstance(bar.venue, str) or not bar.venue.strip():
+            return None
+        venue_norm = bar.venue.strip().lower()
+    else:
+        venue_norm = proto_norm
+    if bar.symbol is not None:
+        if not isinstance(bar.symbol, str) or not bar.symbol.strip():
+            return None
+        symbol_norm = bar.symbol.strip().upper()
+    else:
+        symbol_norm = ""
+
+    market_id_norm = bar.market_id.strip().upper()
+    instrument_norm = bar.instrument.strip().upper()
+    series_base = _market_series_base(market_id_norm)
+
+    if bar.maturity_ts_ms is not None:
+        if isinstance(bar.maturity_ts_ms, bool) or not isinstance(bar.maturity_ts_ms, int) or bar.maturity_ts_ms <= 0:
+            return None
+        mat_ts_ms = int(bar.maturity_ts_ms)
+        mat_bucket_ms = mat_ts_ms
+        mat_explicit = True
+    else:
+        if (
+            isinstance(bar.event_ts_ms, bool)
+            or not isinstance(bar.event_ts_ms, int)
+            or bar.event_ts_ms <= 0
+            or not _is_finite_real(bar.days_to_maturity)
+            or float(bar.days_to_maturity) <= 0.0
+        ):
+            return None
+        mat_ts_ms = int(round(float(bar.event_ts_ms) + float(bar.days_to_maturity) * 86_400_000.0))
+        mat_bucket_ms = int(round(mat_ts_ms / 60_000.0)) * 60_000
+        mat_explicit = False
+
+    return _ContractIdentity(
+        venue=venue_norm,
+        protocol=proto_norm,
+        market_id=market_id_norm,
+        series_base=series_base,
+        symbol=symbol_norm,
+        instrument=instrument_norm,
+        maturity_ts_ms=mat_ts_ms,
+        maturity_bucket_ms=mat_bucket_ms,
+        maturity_explicit=mat_explicit,
+    )
+
+
+def _check_contract_alignment(
+    cid: _ContractIdentity,
+    bar: ImpliedFundingBar,
+    *,
+    active_series_family: Optional[Tuple[str, str, str, str, str]],
+    active_market_id: Optional[str],
+    open_contract_id: Optional[_ContractIdentity],
+    prev_dtm: Optional[float],
+) -> Tuple[Optional[str], bool]:
+    """Validate single-market series & open-contract identity alignment.
+
+    Returns ``(reject_reason_or_None, is_legitimate_post_expiry_roll)``.
+    Any bar from a different venue/protocol, market_id, symbol, instrument, or
+    premature/mismatched maturity is rejected fail-closed so an unrelated market
+    can NEVER mark an open contract or contaminate causal state.
+    """
+    if active_series_family is not None and cid.series_family() != active_series_family:
+        return ("REJECT_MARKET_MISMATCH", False)
+
+    is_forward_roll = (
+        prev_dtm is not None
+        and prev_dtm <= 1.0 + 1.0e-6
+        and float(bar.days_to_maturity) > prev_dtm + 1.0
+    )
+
+    if open_contract_id is not None:
+        if cid.matches_contract(open_contract_id):
+            return (None, False)
+        # Allow roll ONLY if the open contract genuinely expired in calendar time!
+        if is_forward_roll and int(bar.event_ts_ms) >= open_contract_id.maturity_ts_ms:
+            return (None, True)
+        return ("REJECT_CONTRACT_MISMATCH", False)
+
+    if active_market_id is not None and cid.market_id != active_market_id:
+        if is_forward_roll:
+            return (None, True)
+        return ("REJECT_CONTRACT_MISMATCH", False)
+
+    return (None, is_forward_roll)
+
+
 def _validate_bar_causal(
     bar: ImpliedFundingBar,
     decision_ts_ms: int,
@@ -957,6 +1111,13 @@ def _validate_bar_causal(
         or not isinstance(bar.arrival_ts_ms, int)
         or bar.event_ts_ms <= 0
         or bar.arrival_ts_ms < bar.event_ts_ms
+    ):
+        return "REJECT_INVALID_TIMESTAMP"
+
+    if bar.maturity_ts_ms is not None and (
+        isinstance(bar.maturity_ts_ms, bool)
+        or not isinstance(bar.maturity_ts_ms, int)
+        or bar.maturity_ts_ms <= 0
     ):
         return "REJECT_INVALID_TIMESTAMP"
 
@@ -1011,6 +1172,8 @@ def _validate_bar_causal(
         return "REJECT_INVALID_TELEMETRY"
     if bar.protocol_health_score is not None and not _is_finite_real(bar.protocol_health_score):
         return "REJECT_INVALID_TELEMETRY"
+    if _extract_contract_identity(bar) is None:
+        return "REJECT_INVALID"
     return None
 
 
@@ -1046,6 +1209,8 @@ def score_implied_funding_arb_causal(
 
     Enforces:
       - Zero lookahead: bar ``t`` depends exclusively on observations ``0..t``.
+      - Canonical contract identity binding ``(venue, protocol, market_id, symbol, instrument, maturity)``:
+        foreign/mismatched markets are strictly rejected without touching causal state or open contracts.
       - Hard single-protocol cap ``<= 20%``.
       - Maturity-roll buffer: unconditional flat inside final ``24h`` settlement cliff.
       - Fail-closed depeg, protocol pause, smart-contract alert, staleness, and NaN/Inf guards.
@@ -1063,8 +1228,11 @@ def score_implied_funding_arb_causal(
         slow_halflife_h=config.slow_halflife_h,
     )
     prev_event_ts: Optional[int] = None
-    prev_event_ts_by_market: Dict[Tuple[str, str], int] = {}
-    seen_settlements_by_market: Dict[Tuple[str, str], set] = {}
+    prev_event_ts_by_contract: Dict[Tuple[str, str, str, str, str, int], int] = {}
+    seen_settlements_by_contract: Dict[Tuple[str, str, str, str, str, int], set] = {}
+    active_series_family: Optional[Tuple[str, str, str, str, str]] = None
+    active_market_id: Optional[str] = None
+    open_contract_id: Optional[_ContractIdentity] = None
     prev_dtm: Optional[float] = None
     prev_direction: int = 0
     prev_weight: float = 0.0
@@ -1078,35 +1246,58 @@ def score_implied_funding_arb_causal(
             if decision_ts_series is not None
             else (int(bar.arrival_ts_ms) if isinstance(bar.arrival_ts_ms, int) and not isinstance(bar.arrival_ts_ms, bool) else 0)
         )
-        mkt_key = (str(bar.protocol).strip().lower(), str(bar.market_id))
-        seen_for_mkt = seen_settlements_by_market.get(mkt_key)
-        prev_mkt_ts = prev_event_ts_by_market.get(mkt_key)
+        cid_pre = _extract_contract_identity(bar)
+        s_key = cid_pre.settlement_key() if cid_pre is not None else None
+        seen_for_contract = seen_settlements_by_contract.get(s_key) if s_key is not None else None
+        prev_contract_ts = prev_event_ts_by_contract.get(s_key) if s_key is not None else None
 
         reject_reason = _validate_bar_causal(
             bar,
             dec_ts,
             prev_event_ts,
             config,
-            prev_market_event_ts_ms=prev_mkt_ts,
-            seen_market_settlement_ts=seen_for_mkt,
+            prev_market_event_ts_ms=prev_contract_ts,
+            seen_market_settlement_ts=seen_for_contract,
         )
-        if reject_reason is not None:
+        if reject_reason is not None or cid_pre is None:
             # Rejected/unarrived/duplicate bar MUST NOT touch forecaster or booked position state;
             # emit fail-closed 0.0 signal while preserving prior hysteresis state for next valid bar.
-            signals.append(_flat_signal(bar, dec_ts, reject_reason, guard_triggered=True))
+            signals.append(_flat_signal(bar, dec_ts, reject_reason or "REJECT_INVALID", guard_triggered=True))
             continue
 
-        # Reset lock-in state cleanly if a new maturity contract rolled in
-        if prev_dtm is not None and float(bar.days_to_maturity) > prev_dtm + 1.0:
+        cid = cid_pre
+        align_err, is_valid_roll = _check_contract_alignment(
+            cid,
+            bar,
+            active_series_family=active_series_family,
+            active_market_id=active_market_id,
+            open_contract_id=open_contract_id,
+            prev_dtm=prev_dtm,
+        )
+        if align_err is not None:
+            # H7 fail-closed: foreign market / mismatched contract identity MUST NOT update
+            # forecaster, clock, or open contract state!
+            signals.append(_flat_signal(bar, dec_ts, align_err, guard_triggered=True))
+            continue
+
+        if active_series_family is None:
+            active_series_family = cid.series_family()
+        if active_market_id is None or is_valid_roll:
+            active_market_id = cid.market_id
+
+        # Reset lock-in state cleanly ONLY on a legitimate post-expiry maturity roll
+        if is_valid_roll:
             prev_direction = 0
             prev_weight = 0.0
             prev_entry_implied_apr = None
+            open_contract_id = None
         prev_dtm = float(bar.days_to_maturity)
 
         # Valid closed-bar observation -> update causal clock, settlement dedupe & funding state strictly at <= t
+        c_skey = cid.settlement_key()
         prev_event_ts = bar.event_ts_ms
-        prev_event_ts_by_market[mkt_key] = bar.event_ts_ms
-        seen_settlements_by_market.setdefault(mkt_key, set()).add(bar.event_ts_ms)
+        prev_event_ts_by_contract[c_skey] = bar.event_ts_ms
+        seen_settlements_by_contract.setdefault(c_skey, set()).add(bar.event_ts_ms)
         r_real_ann = annualize_funding_rate(float(bar.realized_funding_1h), float(bar.funding_interval_hours))
         forecaster.update(r_real_ann)
 
@@ -1152,6 +1343,7 @@ def score_implied_funding_arb_causal(
             prev_direction = 0
             prev_weight = 0.0
             prev_entry_implied_apr = None
+            open_contract_id = None
             continue
 
         # 2. Mandatory maturity-roll buffer (strictly flat inside final 24h settlement cliff)
@@ -1173,6 +1365,7 @@ def score_implied_funding_arb_causal(
             prev_direction = 0
             prev_weight = 0.0
             prev_entry_implied_apr = None
+            open_contract_id = None
             continue
 
         # 3. Warmup gate
@@ -1318,6 +1511,11 @@ def score_implied_funding_arb_causal(
 
         prev_direction = direction
         prev_weight = target_weight
+        if direction != 0 and abs(target_weight) > 1.0e-12:
+            if open_contract_id is None:
+                open_contract_id = cid
+        else:
+            open_contract_id = None
         signals.append(
             ImpliedFundingSignal(
                 event_ts_ms=bar.event_ts_ms,
@@ -1679,9 +1877,14 @@ def simulate_implied_funding_arb(
     peak_equity = cap0
     drawdown_halted = False
 
-    # Booked signed swap contract principal (+ Receive-Fixed, - Pay-Fixed, 0 Flat).
-    # Updated strictly via `prev_notional + signed_fill_notional`; held_w is ALWAYS
+    # Booked signed swap contract state bound strictly to canonical contract identity
+    # `(venue, protocol, market_id, symbol, instrument, maturity)`.
+    # Principal is updated strictly via `prev_notional + signed_fill_notional`; held_w is ALWAYS
     # derived as `contract_notional / equity` (never silently resized to |w| * new_eq).
+    active_series_family: Optional[Tuple[str, str, str, str, str]] = None
+    active_market_id: Optional[str] = None
+    open_contract_id: Optional[_ContractIdentity] = None
+    seen_settlements_by_contract: Dict[Tuple[str, str, str, str, str, int], set] = {}
     contract_notional = 0.0
     held_w = 0.0
     held_notional = 0.0
@@ -1708,6 +1911,7 @@ def simulate_implied_funding_arb(
     partial_fills = 0
     rejected_orders = 0
     rejected_observations = 0
+    contract_mismatch_rejections = 0
     maturity_cliff_exits = 0
     guard_halts = 0
     stop_loss_triggers = 0
@@ -1726,12 +1930,38 @@ def simulate_implied_funding_arb(
         held_notional = abs(contract_notional)
         held_weights.append(_clean_float(held_w, 6))
 
-        # Gate MTM, carry accrual, spot return & execution on the EXACT same causal
-        # availability decision as score_implied_funding_arb_causal!
+        # Gate MTM, carry accrual, spot return & execution on BOTH the causal scorer decision
+        # AND canonical contract identity `(venue, protocol, market_id, symbol, instrument, maturity)`!
         # Any rejected observation (REJECT_UNARRIVED, REJECT_DUPLICATE_TS, REJECT_STALE,
-        # REJECT_NON_MONOTONIC_TS, REJECT_INVALID*) MUST NOT touch MTM, carry, or position.
-        if sig.action.startswith("REJECT_"):
+        # REJECT_NON_MONOTONIC_TS, REJECT_MARKET_MISMATCH, REJECT_CONTRACT_MISMATCH, REJECT_INVALID*)
+        # MUST NOT touch MTM, carry, PV, or booked contract principal.
+        cid = _extract_contract_identity(bar)
+        sim_reject_reason: Optional[str] = sig.action if sig.action.startswith("REJECT_") else None
+        is_valid_roll = False
+        if sim_reject_reason is None:
+            if cid is None:
+                sim_reject_reason = "REJECT_INVALID"
+            else:
+                prev_dtm_sim = float(last_valid_bar.days_to_maturity) if last_valid_bar is not None else None
+                align_err_sim, is_valid_roll = _check_contract_alignment(
+                    cid,
+                    bar,
+                    active_series_family=active_series_family,
+                    active_market_id=active_market_id,
+                    open_contract_id=open_contract_id if held_notional > 1.0e-9 else None,
+                    prev_dtm=prev_dtm_sim,
+                )
+                if align_err_sim is not None:
+                    sim_reject_reason = align_err_sim
+                else:
+                    s_key_sim = cid.settlement_key()
+                    if bar.event_ts_ms in seen_settlements_by_contract.get(s_key_sim, ()):
+                        sim_reject_reason = "REJECT_DUPLICATE_TS"
+
+        if sim_reject_reason is not None:
             rejected_observations += 1
+            if sim_reject_reason in ("REJECT_CONTRACT_MISMATCH", "REJECT_MARKET_MISMATCH"):
+                contract_mismatch_rejections += 1
             if sig.guard_triggered:
                 guard_halts += 1
             spot_returns_series.append(0.0)
@@ -1745,6 +1975,13 @@ def simulate_implied_funding_arb(
             equity_curve.append(_quantize_usd(equity))
             continue
 
+        assert cid is not None
+        if active_series_family is None:
+            active_series_family = cid.series_family()
+        if active_market_id is None or is_valid_roll:
+            active_market_id = cid.market_id
+        seen_settlements_by_contract.setdefault(cid.settlement_key(), set()).add(bar.event_ts_ms)
+
         spot_ret_t = float(bar.spot_return) if _is_finite_real(bar.spot_return) else 0.0
         spot_returns_series.append(_clean_float(spot_ret_t, 8))
 
@@ -1754,16 +1991,21 @@ def simulate_implied_funding_arb(
         stop_triggered_now = False
 
         # 1. Realize P&L over (t-1, t] strictly from previously held booked contract_notional
-        if last_valid_bar is not None and held_notional > 1.0e-9 and entry_fixed_apr is not None:
+        #    ONLY when the bar matches the open contract's canonical identity (or settles it at expiry).
+        if (
+            last_valid_bar is not None
+            and held_notional > 1.0e-9
+            and entry_fixed_apr is not None
+            and open_contract_id is not None
+        ):
             dt_years = float(bar.bar_hours) / HOURS_PER_YEAR
             r_real_ann = annualize_funding_rate(float(bar.realized_funding_1h), float(bar.funding_interval_hours))
             tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
 
-            # Detect maturity roll reset strictly against last accepted valid bar
-            prev_dtm = float(last_valid_bar.days_to_maturity)
-            is_roll_jump = float(bar.days_to_maturity) > prev_dtm + 1.0
-            if is_roll_jump:
-                # Previous contract settled cleanly; remaining PV converges to 0
+            # Detect legitimate post-expiry maturity roll strictly when open contract expired in calendar time
+            is_expired_roll = is_valid_roll and (int(bar.event_ts_ms) >= open_contract_id.maturity_ts_ms)
+            if is_expired_roll:
+                # Previous contract settled cleanly at maturity; remaining PV converges to 0
                 current_pv = 0.0
                 current_dv01 = 0.0
             else:
@@ -1795,8 +2037,17 @@ def simulate_implied_funding_arb(
             last_valid_dv01 = current_dv01
             active_trade_cum_pnl += bar_gross_usd
 
-            # Strict convex stop-loss guard on Pay-Fixed / Long YT positions
-            if contract_notional < 0.0 and active_trade_cum_pnl <= -(config.pay_fixed_convex_stop_loss_pct * held_notional):
+            if is_expired_roll:
+                # Expired contract settled to flat prior to any new cycle entry
+                contract_notional = 0.0
+                held_notional = 0.0
+                entry_fixed_apr = None
+                open_contract_id = None
+                prev_pv = 0.0
+                last_valid_dv01 = 0.0
+                active_trade_cum_pnl = 0.0
+            elif contract_notional < 0.0 and active_trade_cum_pnl <= -(config.pay_fixed_convex_stop_loss_pct * held_notional):
+                # Strict convex stop-loss guard on Pay-Fixed / Long YT positions
                 stop_triggered_now = True
                 stop_loss_triggers += 1
 
@@ -1940,6 +2191,7 @@ def simulate_implied_funding_arb(
                             contract_notional = 0.0
                             held_notional = 0.0
                             entry_fixed_apr = None
+                            open_contract_id = None
                             prev_pv = 0.0
                             active_trade_cum_pnl = 0.0
                             current_pv = 0.0
@@ -1953,6 +2205,7 @@ def simulate_implied_funding_arb(
                                 or entry_fixed_apr is None
                             ):
                                 entry_fixed_apr = float(bar.implied_apr)
+                                open_contract_id = cid
                                 prev_pv = 0.0
                                 active_trade_cum_pnl = 0.0
                             elif new_notional_abs > prev_notional_abs:
@@ -2041,6 +2294,7 @@ def simulate_implied_funding_arb(
             "partial_fills": int(partial_fills),
             "rejected_orders": int(rejected_orders),
             "rejected_observations": int(rejected_observations),
+            "contract_mismatch_rejections": int(contract_mismatch_rejections),
             "maturity_cliff_exits": int(maturity_cliff_exits),
             "guard_halts": int(guard_halts),
             "stop_loss_triggers": int(stop_loss_triggers),
@@ -2555,6 +2809,9 @@ def run_lookahead_shuffling_audit(
                 bar_hours=orig.bar_hours,
                 spot_return=round(rng.gauss(0.0, 0.02), 6),
                 basis_shock_bp=round(rng.gauss(0.0, 3.0), 4),
+                venue=orig.venue,
+                symbol=orig.symbol,
+                maturity_ts_ms=orig.maturity_ts_ms,
             )
         )
 

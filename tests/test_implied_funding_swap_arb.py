@@ -766,3 +766,81 @@ def test_finding24_contract_principal_updated_strictly_from_signed_fill() -> Non
     # Because execution cost reduced equity after the fill, n_after == 0.10 * provisional_eq
     # which is STRICTLY greater than 0.10 * post_cost_eq (proving no silent post-equity rewrite!)
     assert n_after > 0.10 * eq_series[32] + 1.0
+
+
+def test_audit_h7_unrelated_market_bar_cannot_mark_open_contract() -> None:
+    """Audit A Finding H7: bind open contract principal, entry APR, PV & settlement dedupe
+    strictly to canonical contract identity `(venue, protocol, market_id, symbol, instrument, maturity)`.
+
+    Changing bar 29 on the controlled swap fixture to an unrelated market at 80% implied APR
+    MUST reject bar 29 (`rejected_observations >= 1`) and leave open contract PV, principal,
+    and gross/net returns completely unaffected.
+    """
+    implied_path = [0.35, 0.34, 0.33, 0.32, 0.31, 0.30, 0.31, 0.32, 0.33, 0.34]
+    base_bars = _make_controlled_swap_bars(implied_path, fees_zero=False)
+    bad_idx = 29  # Holding ~$40,000 Receive-Fixed BOROS-ETH-30D contract opened at bar 25
+
+    mismatch_variants = [
+        # 1. Completely unrelated market / venue / instrument at 80% implied APR
+        {
+            "protocol": "pendle",
+            "venue": "pendle",
+            "market_id": "PENDLE-SOL-90D",
+            "instrument": "PENDLE_PT_YT",
+            "implied_apr": 0.80,
+        },
+        # 2. Same protocol/instrument but different market_id at 80% implied APR
+        {
+            "market_id": "BOROS-BTC-30D",
+            "implied_apr": 0.80,
+        },
+        # 3. Same market_id but different explicit symbol at 80% implied APR
+        {
+            "symbol": "SOL",
+            "implied_apr": 0.80,
+        },
+        # 4. Same protocol/market_id but different maturity / expiry at 80% implied APR
+        {
+            "days_to_maturity": 90.0,
+            "implied_apr": 0.80,
+        },
+        # 5. Same protocol/market_id but explicit mismatched maturity_ts_ms at 80% implied APR
+        {
+            "maturity_ts_ms": base_bars[bad_idx].event_ts_ms + 60 * 86_400_000,
+            "implied_apr": 0.80,
+        },
+    ]
+
+    for overrides in mismatch_variants:
+        mut_80 = list(base_bars)
+        mut_80[bad_idx] = ifsa.ImpliedFundingBar(**{**base_bars[bad_idx].to_dict(), **overrides})
+
+        # Adversarial twin with extreme 250% implied APR on the same foreign bar -> must be bit-for-bit identical!
+        mut_250 = list(base_bars)
+        mut_250[bad_idx] = ifsa.ImpliedFundingBar(
+            **{**base_bars[bad_idx].to_dict(), **overrides, "implied_apr": 2.50}
+        )
+
+        sigs = ifsa.score_implied_funding_arb_causal(mut_80)
+        assert sigs[bad_idx].action in ("REJECT_MARKET_MISMATCH", "REJECT_CONTRACT_MISMATCH")
+        assert sigs[bad_idx].guard_triggered is True
+        assert sigs[bad_idx].target_weight == 0.0
+
+        sim_80 = ifsa.simulate_implied_funding_arb(mut_80, starting_capital_usd=200_000.0)
+        sim_250 = ifsa.simulate_implied_funding_arb(mut_250, starting_capital_usd=200_000.0)
+
+        assert sim_80["rejected_observations"] >= 1
+        assert sim_80["contract_mismatch_rejections"] >= 1
+        # Bar 29 MUST NOT mark open contract PV or charge bogus -0.730972% gross return!
+        assert sim_80["gross_returns"][bad_idx] == 0.0
+        assert sim_80["net_returns"][bad_idx] == 0.0
+        assert sim_80["swap_pv_series"][bad_idx] == sim_80["swap_pv_series"][bad_idx - 1]
+        assert sim_80["contract_notional_series"][bad_idx] == sim_80["contract_notional_series"][bad_idx - 1]
+        assert sim_80["equity_curve"][bad_idx] == sim_80["equity_curve"][bad_idx - 1]
+        # Mutating the rejected foreign bar's implied APR MUST leave the entire simulation bit-for-bit invariant!
+        assert sim_80["gross_returns"] == sim_250["gross_returns"]
+        assert sim_80["net_returns"] == sim_250["net_returns"]
+        assert sim_80["swap_pv_series"] == sim_250["swap_pv_series"]
+        assert sim_80["contract_notional_series"] == sim_250["contract_notional_series"]
+        assert sim_80["final_equity_usd"] == sim_250["final_equity_usd"]
+        json.dumps(sim_80, allow_nan=False)

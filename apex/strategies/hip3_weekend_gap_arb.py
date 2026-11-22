@@ -2625,10 +2625,13 @@ def simulate_hip3_weekend_arb(
         "minNotionalRejected": 0,
         "invalidBarRejected": pre_timeline_invalid_bars,
         "unarrivedBarExcluded": 0,
+        "zeroDepthReductionPending": 0,
         "residualBetaGateRejected": 0,
         "residualBetaGateCapped": 0,
         "drawdownHaltFlattens": 0,
     }
+    pending_reduce_only: Dict[str, float] = {}
+    pending_reduce_only_events: List[Dict[str, Any]] = []
     partial_fills = 0
     total_trades = 0
     total_turnover = 0.0
@@ -2644,17 +2647,22 @@ def simulate_hip3_weekend_arb(
         cur_btc_w: float,
         btc_book_ok: bool,
         max_btc_depth_w: float,
+        full_btc_depth_w: float = float("inf"),
     ) -> float:
         if not btc_book_ok:
             return cur_btc_w
         clamped = _clamp(ideal_btc, -config.max_btc_hedge_weight, config.max_btc_hedge_weight)
         is_btc_reduction = (abs(clamped) <= abs(cur_btc_w) + 1e-12) and (clamped * cur_btc_w >= 0.0)
         if is_btc_reduction:
+            if abs(clamped - cur_btc_w) > full_btc_depth_w:
+                return math.copysign(max(0.0, abs(cur_btc_w) - full_btc_depth_w), cur_btc_w)
             return clamped
         if clamped * cur_btc_w >= 0.0:
             max_mag = abs(cur_btc_w) + max_btc_depth_w
             return math.copysign(min(abs(clamped), max_mag), clamped) if abs(clamped) > _EPS else 0.0
         # Flipping BTC sign: closing cur_btc_w -> 0 is a reduction, opening past 0 is depth-capped
+        if abs(cur_btc_w) > full_btc_depth_w:
+            return math.copysign(max(0.0, abs(cur_btc_w) - full_btc_depth_w), cur_btc_w)
         return math.copysign(min(abs(clamped), max_btc_depth_w), clamped) if abs(clamped) > _EPS else 0.0
 
     for t in range(n_bars):
@@ -2844,16 +2852,40 @@ def simulate_hip3_weekend_arb(
                         rejection_counts["spreadTooWideRejected"] += 1
                     elif guard.reason.startswith("REJECT_") or guard.reason.startswith("UNKNOWN_"):
                         rejection_counts["invalidBarRejected"] += 1
-                    desired_eq[sym] = 0.0
-                    desired_sleeve[sym] = "NONE"
+                    cand_eq = 0.0
+                    cand_btc = 0.0
+                    cand_sleeve = "NONE"
                 else:
-                    desired_eq[sym] = guard.effective_equity_weight
-                    desired_btc += guard.effective_btc_hedge_weight
-                    if abs(guard.effective_equity_weight) > _EPS:
-                        desired_sleeve[sym] = sleeve_tag
-                        used_gross += abs(guard.effective_equity_weight) + abs(guard.effective_btc_hedge_weight)
+                    cand_eq = guard.effective_equity_weight
+                    cand_btc = guard.effective_btc_hedge_weight
+                    cand_sleeve = sleeve_tag if abs(cand_eq) > _EPS else "NONE"
+
+                # Enforce any active pending reduce-only intent until executable depth completes it
+                if sym in pending_reduce_only:
+                    pend_w = pending_reduce_only[sym]
+                    held_cur = exec_eq_w[sym]
+                    if abs(held_cur) <= abs(pend_w) + 1e-9 and (abs(pend_w) < 1e-12 or held_cur * pend_w >= 0.0):
+                        pending_reduce_only.pop(sym, None)
                     else:
-                        desired_sleeve[sym] = "NONE"
+                        needs_clamp = (
+                            abs(pend_w) < 1e-12
+                            or (cand_eq * held_cur < 0.0)
+                            or (abs(cand_eq) > abs(pend_w) + 1e-12)
+                        )
+                        if needs_clamp:
+                            cand_eq = 0.0 if abs(pend_w) < 1e-12 else pend_w
+                            if abs(cand_eq) < 1e-12:
+                                cand_btc = 0.0
+                                cand_sleeve = "NONE"
+                            elif use_parity:
+                                cand_btc = -active_parity_beta[sym] * cand_eq
+                                cand_sleeve = "PARITY"
+
+                desired_eq[sym] = cand_eq
+                desired_btc += cand_btc
+                desired_sleeve[sym] = cand_sleeve
+                if abs(cand_eq) > _EPS:
+                    used_gross += abs(cand_eq) + abs(cand_btc)
 
         # Compute pre-fill desired net BTC beta (reported separately from realized post-fill beta!)
         desired_btc_clamped = _clamp(desired_btc, -config.max_btc_hedge_weight, config.max_btc_hedge_weight)
@@ -2896,11 +2928,38 @@ def simulate_hip3_weekend_arb(
             and b_hs_bp is not None
             and btc_depth_ok
         )
-        max_btc_depth_w = (
-            (config.max_depth_participation * float(cb_btc_ref.btc_depth_usd)) / max(mtm_equity, 1.0)
+        full_btc_depth_w = (
+            float(cb_btc_ref.btc_depth_usd) / max(mtm_equity, 1.0)
             if (btc_book_ok and cb_btc_ref is not None)
             else 0.0
         )
+        max_btc_depth_w = (
+            config.max_depth_participation * full_btc_depth_w
+            if btc_book_ok
+            else 0.0
+        )
+
+        def _record_pending_reduction(
+            sym_p: str,
+            held_p: float,
+            target_p: float,
+            reason_p: str,
+            avail_depth_p: float,
+        ) -> None:
+            clean_target = 0.0 if abs(target_p) < 1e-12 else target_p
+            prev_p = pending_reduce_only.get(sym_p)
+            if prev_p is None or abs(clean_target) < abs(prev_p):
+                pending_reduce_only[sym_p] = clean_target
+            rejection_counts["zeroDepthReductionPending"] += 1
+            pending_reduce_only_events.append({
+                "bar_index": int(t),
+                "bar_close_ms": int(close_ms),
+                "ticker": sym_p,
+                "held_weight": _clean_float(held_p, 6),
+                "target_weight": _clean_float(clean_target, 6),
+                "reason": reason_p,
+                "available_depth_usd": _clean_float(max(0.0, avail_depth_p), 2),
+            })
 
         def _execute_equity_leg(
             sym: str,
@@ -2922,43 +2981,44 @@ def simulate_hip3_weekend_arb(
             is_reduction = abs(target_w) < abs(held_w) and (target_w * held_w >= 0.0)
             is_full_close = abs(target_w) < 1e-12 and abs(held_w) > 0.0
 
-            if bid is None or ask is None or eff_hs_bp is None or not _is_finite_number(bar.available_depth_usd) or bar.available_depth_usd <= 0.0:
-                if is_reduction:
-                    pen = abs(dw) * 0.0040 * config.cost_mult
-                    bar_slip += pen
-                    exec_eq_w[sym] = 0.0 if abs(target_w) < 1e-12 else target_w
-                    if abs(exec_eq_w[sym]) < 1e-12:
-                        exec_sleeve_by_ticker[sym] = "NONE"
-                    total_turnover += abs(dw)
-                    total_trades += 1
-                    per_ticker_stats[sym]["trades"] += 1.0
-                    per_ticker_stats[sym]["turnover"] += abs(dw)
-                    per_ticker_stats[sym]["cost_frac"] += pen
-                    if exec_sleeve_by_ticker[sym] == "PARITY" or sym in parity_tickers:
-                        sleeve_par_cost += pen
-                    else:
-                        sleeve_over_cost += pen
+            depth_ok = _is_finite_number(bar.available_depth_usd) and float(bar.available_depth_usd) > 0.0
+            book_ok = bid is not None and ask is not None and eff_hs_bp is not None and depth_ok
+            if not book_ok:
+                if is_reduction or is_full_close:
+                    # H6 fail-closed: NEVER manufacture a paper fill when available_depth_usd <= 0
+                    # or book is invalid! Retain exec_eq_w[sym] and record pending reduce-only intent.
+                    avail_d_val = float(bar.available_depth_usd) if _is_finite_number(bar.available_depth_usd) else 0.0
+                    reason_str = "ZERO_DEPTH_REDUCTION_PENDING" if not depth_ok else "INVALID_BOOK_REDUCTION_PENDING"
+                    _record_pending_reduction(sym, held_w, target_w, reason_str, avail_d_val)
                 else:
                     rejection_counts["invalidBarRejected"] += 1
                 return
 
             req_usd = abs(dw) * max(mtm_equity, 1.0)
-            max_depth_usd = config.max_depth_participation * float(bar.available_depth_usd)
-            if req_usd > max_depth_usd and not is_reduction:
+            avail_depth_usd = float(bar.available_depth_usd)
+            max_depth_usd = (
+                avail_depth_usd
+                if (is_reduction or is_full_close)
+                else (config.max_depth_participation * avail_depth_usd)
+            )
+            if req_usd > max_depth_usd:
                 fill_usd = max_depth_usd
                 partial_fills += 1
             else:
                 fill_usd = req_usd
+            is_complete_fill = (fill_usd >= req_usd - 1e-9)
 
-            if fill_usd < fs.min_order_usd and not is_full_close:
+            if fill_usd < fs.min_order_usd and not (is_full_close and is_complete_fill):
                 rejection_counts["minNotionalRejected"] += 1
+                if is_reduction or is_full_close:
+                    _record_pending_reduction(sym, held_w, target_w, "MIN_NOTIONAL_REDUCTION_PENDING", avail_depth_usd)
                 return
 
             exec_px = round_to_hl_tick(ask if dw > 0.0 else bid, "buy" if dw > 0.0 else "sell")
             mid_px = 0.5 * (bid + ask)
             tick_hs_bp = max(eff_hs_bp, (abs(exec_px - mid_px) / max(mid_px, 1e-9)) * BP_PER_UNIT)
 
-            actual_dw = dw if is_full_close else (1.0 if dw > 0.0 else -1.0) * (fill_usd / max(mtm_equity, 1.0))
+            actual_dw = dw if (is_full_close and is_complete_fill) else (1.0 if dw > 0.0 else -1.0) * (fill_usd / max(mtm_equity, 1.0))
             if abs(actual_dw) > abs(dw):
                 actual_dw = dw
 
@@ -2997,6 +3057,13 @@ def simulate_hip3_weekend_arb(
                 exec_sleeve_by_ticker[sym] = active_tag
             exec_eq_w[sym] = new_w
 
+            if (is_reduction or is_full_close) and not is_complete_fill:
+                _record_pending_reduction(sym, new_w, target_w, "PARTIAL_DEPTH_REDUCTION_PENDING", avail_depth_usd)
+            elif sym in pending_reduce_only:
+                pend_t = pending_reduce_only[sym]
+                if abs(new_w) <= abs(pend_t) + 1e-9 and (abs(pend_t) < 1e-12 or new_w * pend_t >= 0.0):
+                    pending_reduce_only.pop(sym, None)
+
             total_turnover += turn
             total_trades += 1
             per_ticker_stats[sym]["trades"] += 1.0
@@ -3033,6 +3100,8 @@ def simulate_hip3_weekend_arb(
                 # then subject the new opening leg to the residual-beta hedge gate!
                 if held_w * des_w < 0.0 and abs(held_w) > _EPS:
                     _execute_equity_leg(sym, bar, held_w, 0.0, "NONE")
+                    if abs(exec_eq_w[sym]) > _EPS:
+                        continue
                 # Pre-screen equity leg book/depth/min-notional for proposed opening
                 cur_h = exec_eq_w[sym]
                 prop_dw = des_w - cur_h
@@ -3071,7 +3140,7 @@ def simulate_hip3_weekend_arb(
             prop_total_beta = base_eq_beta + open_eq_beta
             ideal_btc_for_prop = -prop_total_beta
             achievable_btc = _compute_btc_achievable(
-                ideal_btc_for_prop, exec_btc_w, btc_book_ok, max_btc_depth_w
+                ideal_btc_for_prop, exec_btc_w, btc_book_ok, max_btc_depth_w, full_btc_depth_w
             )
             residual_if_full = prop_total_beta + achievable_btc
 
@@ -3085,7 +3154,7 @@ def simulate_hip3_weekend_arb(
                     # Verify residual at open_scale against achievable BTC for that scaled proposal
                     scaled_total_beta = base_eq_beta + open_scale * open_eq_beta
                     ach_scaled_btc = _compute_btc_achievable(
-                        -scaled_total_beta, exec_btc_w, btc_book_ok, max_btc_depth_w
+                        -scaled_total_beta, exec_btc_w, btc_book_ok, max_btc_depth_w, full_btc_depth_w
                     )
                     if abs(scaled_total_beta + ach_scaled_btc) > config.max_residual_btc_beta + 1e-12:
                         open_scale = 0.0
@@ -3106,14 +3175,14 @@ def simulate_hip3_weekend_arb(
                         continue
                     _execute_equity_leg(sym, bar, exec_eq_w[sym], exec_eq_w[sym] + scaled_dw, sleeve_tag)
 
-        # Step C.3: Execute BTC hedge leg strictly from actual post-fill parity equity weights!
+        # Step C.3: Execute BTC hedge leg strictly from actual confirmed post-fill parity equity weights!
         target_btc_unclamped = -math.fsum(
             active_parity_beta[sym] * exec_eq_w[sym]
             for sym in parity_tickers
             if abs(exec_eq_w[sym]) > _EPS
         )
         achievable_btc_final = _compute_btc_achievable(
-            target_btc_unclamped, exec_btc_w, btc_book_ok, max_btc_depth_w
+            target_btc_unclamped, exec_btc_w, btc_book_ok, max_btc_depth_w, full_btc_depth_w
         )
         btc_dw = achievable_btc_final - exec_btc_w
         if btc_book_ok and cb_btc_ref is not None and b_hs_bp is not None and abs(btc_dw) > 1e-12:
@@ -3240,6 +3309,9 @@ def simulate_hip3_weekend_arb(
         "desired_net_btc_beta_series": desired_net_btc_beta_series,
         "realized_net_btc_beta_series": realized_net_btc_beta_series,
         "partial_fills": int(partial_fills),
+        "pending_reduce_only_intents": {sym: _clean_float(w, 6) for sym, w in sorted(pending_reduce_only.items())},
+        "pending_reduce_only_events": pending_reduce_only_events,
+        "pending_reduce_only_count": int(len(pending_reduce_only_events)),
         "rejections": dict(rejection_counts),
         "cost_breakdown": {
             **{k: _clean_float(v, 8) for k, v in cost_totals.items()},
