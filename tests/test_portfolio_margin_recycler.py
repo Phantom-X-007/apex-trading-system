@@ -325,13 +325,17 @@ def test_layer2_portfolio_margin_offset_and_fail_closed_limits():
         pmr.MarginLegSpec("okx", "okx", 1_000_000.0, False, "DIRECTIONAL"),
         pmr.MarginLegSpec("by", "bybit", 800_000.0, False, "DIRECTIONAL"),
     ]
-    scaled = pmr.compute_portfolio_margin_offset(190_800.0, huge_legs, auto_scale_to_limits=True)
+    scaled = pmr.compute_portfolio_margin_offset(
+        190_800.0, huge_legs, venue_collateral_usd=venue_coll, auto_scale_to_limits=True
+    )
     assert "MARGIN_BUFFER_BREACH" in scaled.alerts
     assert scaled.applied_scale_factor < 1.0
     assert scaled.margin_buffer_ratio >= 0.30 - 1e-6
     assert scaled.net_initial_margin_usd <= scaled.effective_margin_usd + Decimal("0.01")
 
-    unscaled = pmr.compute_portfolio_margin_offset(190_800.0, huge_legs, auto_scale_to_limits=False)
+    unscaled = pmr.compute_portfolio_margin_offset(
+        190_800.0, huge_legs, venue_collateral_usd=venue_coll, auto_scale_to_limits=False
+    )
     assert unscaled.compliant is False
     assert "MARGIN_BUFFER_BREACH" in unscaled.alerts
 
@@ -342,7 +346,9 @@ def test_layer2_portfolio_margin_offset_and_fail_closed_limits():
         pmr.MarginLegSpec("okx", "okx", 70_000.0, True, "LST_BASIS_HEDGE"),
         pmr.MarginLegSpec("by", "bybit", 50_000.0, True, "SPOT_PERP_CARRY"),
     ]
-    vrep = pmr.compute_portfolio_margin_offset(190_800.0, skewed_legs, auto_scale_to_limits=True)
+    vrep = pmr.compute_portfolio_margin_offset(
+        190_800.0, skewed_legs, venue_collateral_usd=venue_coll, auto_scale_to_limits=True
+    )
     assert "VENUE_CONCENTRATION_CAP_BREACH" in vrep.alerts
     assert vrep.max_venue_share <= 0.35 + 1e-6
 
@@ -351,7 +357,10 @@ def test_layer2_portfolio_margin_offset_and_fail_closed_limits():
         pmr.MarginLegSpec("hl", "hyperliquid", 100_000.0, True, "SPOT_PERP_CARRY"),
         pmr.MarginLegSpec("bn", "binance", 100_000.0, True, "CROSS_VENUE_FUNDING_ARB"),
     ]
-    two_rep = pmr.compute_portfolio_margin_offset(190_800.0, two_venue_legs, auto_scale_to_limits=True)
+    two_venue_coll = {"hyperliquid": Decimal("95400.00"), "binance": Decimal("95400.00")}
+    two_rep = pmr.compute_portfolio_margin_offset(
+        190_800.0, two_venue_legs, venue_collateral_usd=two_venue_coll, auto_scale_to_limits=True
+    )
     assert two_rep.compliant is False
     assert "INSUFFICIENT_VENUE_DIVERSIFICATION" in two_rep.alerts
     assert two_rep.approved_gross_notional_usd == Decimal("0.00")
@@ -702,9 +711,15 @@ def test_finding2_unbacked_cross_venue_margin_relief_and_venue_local_collateral(
         ),
     ]
 
+    three_venue_50k = {
+        "hyperliquid": Decimal("16666.67"),
+        "binance": Decimal("16666.67"),
+        "okx": Decimal("16666.66"),
+    }
+
     # 1. Without auto-scaling: full $60,000 IM (NOT $13,200!), $0 freed margin, non-compliant!
     unscaled = pmr.compute_portfolio_margin_offset(
-        50_000.0, cross_venue_legs, auto_scale_to_limits=False
+        50_000.0, cross_venue_legs, venue_collateral_usd=three_venue_50k, auto_scale_to_limits=False
     )
     assert unscaled.compliant is False
     assert unscaled.gross_initial_margin_usd == Decimal("60000.00")
@@ -718,7 +733,7 @@ def test_finding2_unbacked_cross_venue_margin_relief_and_venue_local_collateral(
 
     # 2. With auto-scaling: still ZERO unbacked margin relief, scaled down strictly to venue-local collateral!
     scaled = pmr.compute_portfolio_margin_offset(
-        50_000.0, cross_venue_legs, auto_scale_to_limits=True
+        50_000.0, cross_venue_legs, venue_collateral_usd=three_venue_50k, auto_scale_to_limits=True
     )
     assert scaled.freed_margin_usd == Decimal("0.00")
     assert scaled.verified_matched_notional_usd == Decimal("0.00")
@@ -737,7 +752,14 @@ def test_finding2_unbacked_cross_venue_margin_relief_and_venue_local_collateral(
         pmr.MarginLegSpec("s3", "okx", 50_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1),
         pmr.MarginLegSpec("s4", "okx", 50_000.0, True, "SPOT_PERP_CARRY", underlying="ETH", side=-1),
     ]
-    spoof_rep = pmr.compute_portfolio_margin_offset(200_000.0, cross_spoof, auto_scale_to_limits=False)
+    spoof_coll = {
+        "hyperliquid": Decimal("70000.00"),
+        "binance": Decimal("70000.00"),
+        "okx": Decimal("60000.00"),
+    }
+    spoof_rep = pmr.compute_portfolio_margin_offset(
+        200_000.0, cross_spoof, venue_collateral_usd=spoof_coll, auto_scale_to_limits=False
+    )
     assert spoof_rep.freed_margin_usd == Decimal("0.00")
     assert spoof_rep.verified_matched_notional_usd == Decimal("0.00")
     assert spoof_rep.net_initial_margin_usd == spoof_rep.gross_initial_margin_usd
@@ -777,8 +799,13 @@ def test_finding2_unbacked_cross_venue_margin_relief_and_venue_local_collateral(
         pmr.MarginLegSpec("ok_l", "okx", 70_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1, account="u3"),
         pmr.MarginLegSpec("ok_s", "okx", 70_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=-1, account="u3"),
     ]
+    part_coll = {
+        "hyperliquid": Decimal("60000.00"),
+        "binance": Decimal("60000.00"),
+        "okx": Decimal("60000.00"),
+    }
     part_rep = pmr.compute_portfolio_margin_offset(
-        180_000.0, partial_legs, default_net_margin_factor=0.22, auto_scale_to_limits=False
+        180_000.0, partial_legs, venue_collateral_usd=part_coll, default_net_margin_factor=0.22, auto_scale_to_limits=False
     )
     assert part_rep.verified_matched_notional_usd == Decimal("360000.00")  # 80k + 140k + 140k
     assert part_rep.unmatched_dn_claim_notional_usd == Decimal("60000.00")
@@ -861,3 +888,94 @@ def test_finding3_unarrived_bar_books_zero_return_and_bit_identical_equity():
     assert sim_s_neg["ending_equity_usd_exact"] == sim_s_pos["ending_equity_usd_exact"]
     assert sim_s_neg["equity_curve_usd"] == sim_s_pos["equity_curve_usd"]
     assert sim_s_neg["daily_pnl_usd_exact"][idx] == "0.00"
+
+
+# ---------------------------------------------------------------------------
+# 9. Audit A Clearance Regression Test — Finding H2
+# ---------------------------------------------------------------------------
+def test_audit_h2_omitted_venue_balances_fail_closed_and_duplicate_venue_keys_rejected():
+    """Finding H2 (HIGH):
+    (a) With $10,000 aggregate collateral and three $1,000 venue legs, omitting
+        venue_collateral_usd MUST NOT fabricate ~$3,333 per venue; it MUST fail
+        closed with $0.00 approved allocation (matching the all-at-Hyperliquid
+        real balance case) and place any equal-split preview strictly inside
+        `hypothetical_equal_allocation_scenario` with `approved=False`.
+    (b) Duplicate canonical venue keys (`"Hyperliquid"` & `"hyperliquid"`) MUST
+        be rejected fail-closed with `ValueError`."""
+    three_legs = [
+        pmr.MarginLegSpec("hl_1k", "hyperliquid", 1_000.0, False, "DIRECTIONAL", underlying="BTC", side=1),
+        pmr.MarginLegSpec("bn_1k", "binance", 1_000.0, False, "DIRECTIONAL", underlying="BTC", side=1),
+        pmr.MarginLegSpec("ok_1k", "okx", 1_000.0, False, "DIRECTIONAL", underlying="BTC", side=1),
+    ]
+
+    # (a) Omitted venue_collateral_usd -> $0.00 approved (both auto_scale True & False)
+    omitted_scaled = pmr.compute_portfolio_margin_offset(
+        10_000.0, three_legs, auto_scale_to_limits=True
+    )
+    _assert_strict_rfc8259_json(omitted_scaled.to_dict())
+    assert omitted_scaled.compliant is False
+    assert omitted_scaled.approved_gross_notional_usd == Decimal("0.00")
+    assert omitted_scaled.applied_scale_factor == 0.0
+    assert "MISSING_VENUE_COLLATERAL_BALANCES" in omitted_scaled.alerts
+    assert "UNFUNDED_VENUE_EXPOSURE" in omitted_scaled.alerts
+    assert all(v == 0.0 for v in omitted_scaled.venue_collateral_usd.values())
+    assert all(v == 0.0 for v in omitted_scaled.venue_exposures_usd.values())
+    assert omitted_scaled.hypothetical_equal_allocation_scenario is not None
+    assert omitted_scaled.hypothetical_equal_allocation_scenario["approved"] is False
+    assert omitted_scaled.hypothetical_equal_allocation_scenario["executable"] is False
+    assert omitted_scaled.hypothetical_equal_allocation_scenario["is_hypothetical"] is True
+
+    omitted_unscaled = pmr.compute_portfolio_margin_offset(
+        10_000.0, three_legs, auto_scale_to_limits=False
+    )
+    assert omitted_unscaled.compliant is False
+    assert omitted_unscaled.approved_gross_notional_usd == Decimal("0.00")
+    assert omitted_unscaled.applied_scale_factor == 0.0
+    assert "MISSING_VENUE_COLLATERAL_BALANCES" in omitted_unscaled.alerts
+    assert all(v == 0.0 for v in omitted_unscaled.venue_collateral_usd.values())
+
+    # Matches real-world case where all $10,000 sits on Hyperliquid -> $0.00 approved
+    all_hl = pmr.compute_portfolio_margin_offset(
+        10_000.0,
+        three_legs,
+        venue_collateral_usd={"hyperliquid": Decimal("10000.00")},
+        auto_scale_to_limits=True,
+    )
+    assert all_hl.compliant is False
+    assert all_hl.approved_gross_notional_usd == Decimal("0.00")
+    assert "UNFUNDED_VENUE_EXPOSURE" in all_hl.alerts
+    assert "INSUFFICIENT_VENUE_DIVERSIFICATION" in all_hl.alerts
+
+    # Explicit per-venue balances (even mixed-case distinct keys) cleanly approve $3,000.00
+    explicit_ok = pmr.compute_portfolio_margin_offset(
+        10_000.0,
+        three_legs,
+        venue_collateral_usd={
+            "Hyperliquid": Decimal("3333.34"),
+            "Binance": Decimal("3333.33"),
+            "OKX": Decimal("3333.33"),
+        },
+        auto_scale_to_limits=True,
+    )
+    assert explicit_ok.compliant is True
+    assert explicit_ok.approved_gross_notional_usd == Decimal("3000.00")
+    assert explicit_ok.hypothetical_equal_allocation_scenario is None
+
+    # (b) Duplicate canonical venue keys MUST be rejected fail-closed with ValueError
+    with pytest.raises(ValueError, match="Duplicate canonical venue key"):
+        pmr.compute_portfolio_margin_offset(
+            10_000.0,
+            three_legs,
+            venue_collateral_usd={"Hyperliquid": 5_000.0, "hyperliquid": 5_000.0},
+        )
+    with pytest.raises(ValueError, match="Duplicate canonical venue key"):
+        pmr.compute_portfolio_margin_offset(
+            10_000.0,
+            three_legs,
+            venue_collateral_usd={" Hyperliquid ": 3_000.0, "HYPERLIQUID": 3_000.0, "binance": 2_000.0},
+        )
+    with pytest.raises(ValueError, match="Duplicate canonical venue key"):
+        pmr.RecyclerSimConfig(
+            venue_weights={"Hyperliquid": 0.30, "hyperliquid": 0.25, "okx": 0.25, "bybit": 0.20}
+        )
+

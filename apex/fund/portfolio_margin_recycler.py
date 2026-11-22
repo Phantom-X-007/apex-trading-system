@@ -1089,6 +1089,7 @@ class PortfolioMarginReport:
     venue_net_maint_margin_usd: Dict[str, float] = field(default_factory=dict)
     venue_margin_buffers: Dict[str, float] = field(default_factory=dict)
     min_venue_margin_buffer: float = 0.0
+    hypothetical_equal_allocation_scenario: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_safe(
@@ -1125,6 +1126,11 @@ class PortfolioMarginReport:
                 "venue_cap_req": _clean_float(self.venue_cap_req, 4),
                 "compliant": bool(self.compliant),
                 "alerts": list(self.alerts),
+                "hypothetical_equal_allocation_scenario": (
+                    dict(self.hypothetical_equal_allocation_scenario)
+                    if self.hypothetical_equal_allocation_scenario is not None
+                    else None
+                ),
             }
         )
 
@@ -1135,14 +1141,25 @@ def _allocate_venue_collateral(
 ) -> Dict[str, Decimal]:
     """Partition total effective margin into exact cent-conserving venue-local collateral."""
     total_dec = _q_usd(max(_DEC_ZERO, effective_margin_usd))
-    sorted_venues = sorted(str(vn).strip().lower() for vn in venue_weights.keys())
+    canon_weights: Dict[str, float] = {}
+    for raw_vn, raw_w in venue_weights.items():
+        if not isinstance(raw_vn, str) or not raw_vn.strip():
+            raise ValueError(f"venue_weights key must be non-empty str, got {raw_vn!r}")
+        vn = raw_vn.strip().lower()
+        if vn in canon_weights:
+            raise ValueError(
+                f"Duplicate canonical venue key in venue_weights: {raw_vn!r} collides with {vn!r}"
+            )
+        canon_weights[vn] = float(raw_w)
+
+    sorted_venues = sorted(canon_weights.keys())
     if not sorted_venues or total_dec <= _DEC_ZERO:
         return {vn: _DEC_ZERO.quantize(_DEC_CENT) for vn in sorted_venues}
 
     alloc: Dict[str, Decimal] = {}
     assigned = _DEC_ZERO
     for vn in sorted_venues[:-1]:
-        w_dec = _to_decimal(venue_weights[vn], f"venue_weights[{vn!r}]")
+        w_dec = _to_decimal(canon_weights[vn], f"venue_weights[{vn!r}]")
         part = _q_usd(total_dec * w_dec)
         alloc[vn] = max(_DEC_ZERO.quantize(_DEC_CENT), part)
         assigned += alloc[vn]
@@ -1270,6 +1287,10 @@ def compute_portfolio_margin_offset(
             if not isinstance(k, str) or not k.strip():
                 raise ValueError(f"venue_collateral_usd key must be non-empty str, got {k!r}")
             vn = k.strip().lower()
+            if vn in explicit_venue_coll:
+                raise ValueError(
+                    f"Duplicate canonical venue key in venue_collateral_usd: {k!r} collides with {vn!r}"
+                )
             v_dec = _q_usd(_to_decimal(v, f"venue_collateral_usd[{k!r}]"))
             if v_dec < _DEC_ZERO:
                 raise ValueError(f"venue_collateral_usd[{k!r}] must be >= 0, got {v!r}")
@@ -1320,9 +1341,10 @@ def compute_portfolio_margin_offset(
             min_venue_margin_buffer=1.0 if eff_margin_dec > _DEC_ZERO else 0.0,
         )
 
-    # Resolve strict per-venue local collateral (never pool collateral across exchanges)
+    # Resolve strict per-venue local collateral (never invent or pool collateral across exchanges)
     active_venues = sorted({leg.venue for leg in leg_list if leg.notional_usd > _EPS})
     local_coll_dec: Dict[str, Decimal] = {}
+    hypothetical_scenario: Optional[Dict[str, Any]] = None
     if explicit_venue_coll is not None:
         local_coll_dec.update(explicit_venue_coll)
         for vn in active_venues:
@@ -1331,8 +1353,25 @@ def compute_portfolio_margin_offset(
                 if "UNFUNDED_VENUE_EXPOSURE" not in alerts:
                     alerts.append("UNFUNDED_VENUE_EXPOSURE")
     else:
-        equal_w = {vn: 1.0 / float(len(active_venues)) for vn in active_venues}
-        local_coll_dec = _allocate_venue_collateral(eff_margin_dec, equal_w)
+        # Fail closed: omitted venue balances NEVER fabricate equal pro-rata local collateral!
+        # Every venue gets $0.00 local collateral -> $0.00 approved allocation.
+        for vn in active_venues:
+            local_coll_dec[vn] = _DEC_ZERO.quantize(_DEC_CENT)
+        alerts.append("MISSING_VENUE_COLLATERAL_BALANCES")
+        alerts.append("UNFUNDED_VENUE_EXPOSURE")
+        if active_venues:
+            equal_w = {vn: 1.0 / float(len(active_venues)) for vn in active_venues}
+            hyp_coll = _allocate_venue_collateral(eff_margin_dec, equal_w)
+            hypothetical_scenario = {
+                "approved": False,
+                "executable": False,
+                "is_hypothetical": True,
+                "reason": (
+                    "venue_collateral_usd omitted; informational equal-split preview only "
+                    "(zero approved allocation)"
+                ),
+                "hypothetical_venue_collateral_usd": {vn: float(hyp_coll[vn]) for vn in active_venues},
+            }
 
     # Detect unbacked cross-venue netting claims upfront
     if any(
@@ -1600,10 +1639,10 @@ def compute_portfolio_margin_offset(
 
     # Exact Decimal monetary outputs
     req_gross_dec = _q_usd(_to_decimal(req_gross, "req_gross"))
-    app_gross_dec = _q_usd(_to_decimal(tot_g, "approved_gross"))
+    raw_gross_dec = _q_usd(_to_decimal(tot_g, "approved_gross"))
     dn_dec = _q_usd(_to_decimal(dn_n, "dn_notional"))
     unmatched_dn_dec = _q_usd(_to_decimal(unmatched_dn_n, "unmatched_dn_notional"))
-    dir_dec = _q_usd(max(_DEC_ZERO, app_gross_dec - dn_dec))
+    dir_dec = _q_usd(max(_DEC_ZERO, raw_gross_dec - dn_dec))
     im_g_dec = _q_usd(_to_decimal(im_g, "im_gross"))
     im_n_dec = _q_usd(_to_decimal(im_n, "im_net"))
     freed_dec = _q_usd(max(_DEC_ZERO, im_g_dec - im_n_dec))
@@ -1611,11 +1650,12 @@ def compute_portfolio_margin_offset(
     cushion_dec = _q_usd(eff_margin_dec - mm_n_dec)
 
     agg_buf_ratio = float(cushion_dec / eff_margin_dec) if eff_margin_dec > _DEC_ZERO else 0.0
-    min_venue_buf = (
-        min(venue_buffers[vn] for vn in active_post_venues)
-        if active_post_venues
-        else (1.0 if eff_margin_dec > _DEC_ZERO else 0.0)
-    )
+    if active_post_venues:
+        min_venue_buf = min(venue_buffers[vn] for vn in active_post_venues)
+    elif explicit_venue_coll is None or not any(v > _DEC_ZERO for v in local_coll_dec.values()):
+        min_venue_buf = 0.0
+    else:
+        min_venue_buf = 1.0 if eff_margin_dec > _DEC_ZERO else 0.0
     buf_ratio = min(agg_buf_ratio, min_venue_buf)
 
     cap_eff = (im_g / im_n) if im_n > _EPS else 1.0
@@ -1639,10 +1679,13 @@ def compute_portfolio_margin_offset(
     )
     dedup_alerts = tuple(dict.fromkeys(alerts))
     compliant = (
-        all_venues_locally_solvent
+        explicit_venue_coll is not None
+        and ("MISSING_VENUE_COLLATERAL_BALANCES" not in dedup_alerts)
+        and tot_g > _EPS
+        and all_venues_locally_solvent
         and buf_ratio >= min_buf - 1e-6
         and im_n_dec <= eff_margin_dec + _DEC_CENT
-        and (tot_g <= _EPS or post_max_venue_share <= venue_cap + 1e-6)
+        and post_max_venue_share <= venue_cap + 1e-6
         and (
             not venue_cap_breached
             or (
@@ -1654,6 +1697,9 @@ def compute_portfolio_margin_offset(
         and ("INSUFFICIENT_VENUE_DIVERSIFICATION" not in dedup_alerts)
         and (not margin_breached or auto_scale_to_limits)
     )
+    app_gross_dec = raw_gross_dec if compliant else _DEC_ZERO.quantize(_DEC_CENT)
+    if explicit_venue_coll is None:
+        applied_scale = 0.0
 
     return PortfolioMarginReport(
         execution_mode=EXECUTION_MODE,
@@ -1687,6 +1733,7 @@ def compute_portfolio_margin_offset(
         venue_net_maint_margin_usd=venue_mm_out,
         venue_margin_buffers=venue_buffers,
         min_venue_margin_buffer=min_venue_buf,
+        hypothetical_equal_allocation_scenario=hypothetical_scenario,
     )
 
 
@@ -2079,7 +2126,16 @@ class RecyclerSimConfig:
         if not self.venue_weights:
             raise ValueError("venue_weights must be non-empty")
         w_sum = 0.0
+        seen_venues: set[str] = set()
         for vn, vw in self.venue_weights.items():
+            if not isinstance(vn, str) or not vn.strip():
+                raise ValueError(f"venue_weights key must be non-empty str, got {vn!r}")
+            canon_vn = vn.strip().lower()
+            if canon_vn in seen_venues:
+                raise ValueError(
+                    f"Duplicate canonical venue key in venue_weights: {vn!r} collides with {canon_vn!r}"
+                )
+            seen_venues.add(canon_vn)
             f_vw = _ensure_positive_float(vw, f"venue_weights[{vn!r}]")
             if f_vw > vc + 1e-9:
                 raise ValueError(

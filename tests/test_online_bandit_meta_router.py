@@ -687,3 +687,114 @@ def test_finding16_missing_clocks_and_unarrived_returns_fail_closed_before_mutat
     assert sim_p["bandit_unlevered"]["net_returns"][20] == 0.0
     assert sim_p["bandit_unlevered"]["net_returns"] == sim_n["bandit_unlevered"]["net_returns"]
     assert sim_p["bandit_unlevered"]["net_metrics"]["ending_capital_usd"] == sim_n["bandit_unlevered"]["net_metrics"]["ending_capital_usd"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Audit A Clearance Regression Test — Finding H9
+# ---------------------------------------------------------------------------
+def test_audit_h9_reversed_decision_clock_halts_with_zero_return_and_zero_learning() -> None:
+    """Finding H9 (HIGH): Bar 1 decided at t+10,000 ms followed by a later-labelled
+    bar 2 decided at t+1,000 ms with +40% return MUST fail closed (halted=True,
+    all weights 0.0, zero return booked, zero equity/learning update)."""
+    t0 = 1_735_689_600_000
+    r_pos = obmr.OnlineBanditMetaRouter()
+    r_neg = obmr.OnlineBanditMetaRouter()
+    sleeves = r_pos.sleeve_names
+    bar1_ret = {s: (0.004 if i % 2 == 0 else -0.001) for i, s in enumerate(sleeves)}
+    plus_40 = {s: 0.40 for s in sleeves}
+    minus_40 = {s: -0.40 for s in sleeves}
+    vols = {s: 0.01 for s in sleeves}
+    dds = {s: -0.01 for s in sleeves}
+
+    # Bar 1 accepted at decision_ts = t0 + 10_000 ms
+    res1_pos = r_pos.step(
+        bar1_ret, vols, dds, obmr.REGIME_CALM_CARRY,
+        bar_ts_ms=t0, arrival_ts_ms=t0 + 100, decision_ts_ms=t0 + 10_000,
+    )
+    res1_neg = r_neg.step(
+        bar1_ret, vols, dds, obmr.REGIME_CALM_CARRY,
+        bar_ts_ms=t0, arrival_ts_ms=t0 + 100, decision_ts_ms=t0 + 10_000,
+    )
+    assert res1_pos.halted is False and res1_neg.halted is False
+    assert r_pos.last_accepted_decision_ts_ms == t0 + 10_000
+    assert r_neg.last_accepted_decision_ts_ms == t0 + 10_000
+
+    # Snapshot exact router & bandit learning state AFTER bar 1
+    eq_before = r_pos.router_equity
+    sleeve_eq_before = dict(r_pos.sleeve_equities)
+    skills_before = dict(r_pos.log_skills)
+    cum_ru_before = r_pos._cum_router_util
+    cum_su_before = dict(r_pos._cum_sleeve_util)
+    last_turn_before = dict(r_pos._last_sleeve_turn)
+    last_bar_before = r_pos.last_bar_ts_ms
+    last_dec_before = r_pos.last_accepted_decision_ts_ms
+    steps_before = r_pos.step_count
+
+    # Bar 2 has a strictly later bar_ts (t0 + 500 > t0), valid arrival (t0 + 600),
+    # BUT a REVERSED decision clock (t0 + 1_000 < t0 + 10_000) carrying +40% / -40%!
+    res2_pos = r_pos.step(
+        plus_40, vols, dds, obmr.REGIME_TRENDING_MOMENTUM,
+        bar_ts_ms=t0 + 500, arrival_ts_ms=t0 + 600, decision_ts_ms=t0 + 1_000,
+    )
+    res2_neg = r_neg.step(
+        minus_40, vols, dds, obmr.REGIME_TRENDING_MOMENTUM,
+        bar_ts_ms=t0 + 500, arrival_ts_ms=t0 + 600, decision_ts_ms=t0 + 1_000,
+    )
+
+    for res2, router_u in ((res2_pos, r_pos), (res2_neg, r_neg)):
+        assert res2.halted is True
+        assert res2.halt_reason == "NON_MONOTONIC_DECISION_TIMESTAMP"
+        assert res2.realized_router_return == 0.0
+        assert sum(res2.weights.values()) == 0.0
+        assert all(w == 0.0 for w in res2.weights.values())
+        assert res2.router_cum_return == eq_before - 1.0
+        # Zero equity mutation & zero bandit learning mutation!
+        assert router_u.router_equity == eq_before
+        assert router_u.sleeve_equities == sleeve_eq_before
+        assert router_u.log_skills == skills_before
+        assert router_u._cum_router_util == cum_ru_before
+        assert router_u._cum_sleeve_util == cum_su_before
+        assert router_u._last_sleeve_turn == last_turn_before
+        assert router_u.last_bar_ts_ms == last_bar_before
+        assert router_u.last_accepted_decision_ts_ms == last_dec_before
+        assert router_u.step_count == steps_before
+
+    # +40% and -40% on the reversed-clock bar produce bit-for-bit identical output
+    assert res2_pos.to_dict() == res2_neg.to_dict()
+
+    # Non-increasing (equal) decision timestamp (t0 + 10_000 == t0 + 10_000) MUST ALSO halt
+    res_eq = r_pos.step(
+        plus_40, vols, dds, obmr.REGIME_CALM_CARRY,
+        bar_ts_ms=t0 + 500, arrival_ts_ms=t0 + 600, decision_ts_ms=t0 + 10_000,
+    )
+    assert res_eq.halted is True
+    assert res_eq.halt_reason == "NON_MONOTONIC_DECISION_TIMESTAMP"
+    assert res_eq.realized_router_return == 0.0
+    assert r_pos.router_equity == eq_before
+    assert r_pos.log_skills == skills_before
+
+    # Full simulator with reversed decision_ts_ms on bar 20 books 0.0 and stays bit-invariant
+    panel = obmr.build_synthetic_regime_panel(n_days=50, seed=91)
+    ts_list = list(panel["bar_ts_ms"])
+    arr_list = [ts + 500 for ts in ts_list]
+    dec_list = [ts + 600 for ts in ts_list]
+    # Make bar 19 decided at bar 20 + 10_000ms (within 48h staleness), so bar 20's decision_ts is reversed!
+    dec_list[19] = ts_list[20] + 10_000
+    dec_list[20] = ts_list[20] + 1_000
+
+    rets_pos = {sid: list(seq) for sid, seq in panel["sleeve_returns"].items()}
+    rets_neg = {sid: list(seq) for sid, seq in panel["sleeve_returns"].items()}
+    for sid in rets_pos:
+        rets_pos[sid][20] = 0.40
+        rets_neg[sid][20] = -0.40
+
+    sim_p = obmr.simulate_bandit_vs_static_equal_weight(
+        rets_pos, panel["regime_labels"], bar_ts_ms=ts_list, arrival_ts_ms=arr_list, decision_ts_ms=dec_list, vol_targets=()
+    )
+    sim_n = obmr.simulate_bandit_vs_static_equal_weight(
+        rets_neg, panel["regime_labels"], bar_ts_ms=ts_list, arrival_ts_ms=arr_list, decision_ts_ms=dec_list, vol_targets=()
+    )
+    assert sim_p["bandit_unlevered"]["net_returns"][20] == 0.0
+    assert sim_p["bandit_unlevered"]["net_returns"] == sim_n["bandit_unlevered"]["net_returns"]
+    assert sim_p["bandit_unlevered"]["net_metrics"]["ending_capital_usd"] == sim_n["bandit_unlevered"]["net_metrics"]["ending_capital_usd"]
+

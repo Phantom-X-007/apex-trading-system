@@ -484,6 +484,13 @@ def _epoch_ms_to_utc_dt(ts_ms: Any) -> Optional[datetime]:
         return None
 
 
+def _utc_dt_to_epoch_ms(dt: datetime) -> int:
+    """Convert an aware or naive UTC datetime to exact integer UTC epoch milliseconds."""
+    utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    delta = utc_dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86_400 + delta.seconds) * 1_000 + (delta.microseconds // 1_000)
+
+
 def _assert_no_secrets(obj: Any, path: str = "$") -> None:
     """Recursively ensure no credential-like keys ever appear in emitted payloads."""
     if isinstance(obj, Mapping):
@@ -878,6 +885,7 @@ def evaluate_decay_sentinel_causal(
     event_ts_ms: Optional[int] = None,
     arrival_ts_ms: Optional[int] = None,
     decision_ts_ms: Optional[int] = None,
+    review_ts_ms: Optional[int] = None,
     require_clock_telemetry: bool = True,
     base_cap_usd: DecimalLike = _ZERO,
     live: bool = False,
@@ -995,9 +1003,14 @@ def evaluate_decay_sentinel_causal(
             fail_closed = True
             reasons.append(f"telemetry_invalid_{ts_name}")
 
+    if review_ts_ms is not None and (not _is_strict_int(review_ts_ms) or int(review_ts_ms) <= 0):
+        fail_closed = True
+        reasons.append("telemetry_invalid_review_ts_ms")
+
     valid_event_ts = _is_strict_int(event_ts_ms) and int(event_ts_ms) > 0  # type: ignore[arg-type]
     valid_arrival_ts = _is_strict_int(arrival_ts_ms) and int(arrival_ts_ms) > 0  # type: ignore[arg-type]
     valid_decision_ts = _is_strict_int(decision_ts_ms) and int(decision_ts_ms) > 0  # type: ignore[arg-type]
+    valid_review_ts = review_ts_ms is not None and _is_strict_int(review_ts_ms) and int(review_ts_ms) > 0  # type: ignore[arg-type]
     if valid_event_ts and valid_arrival_ts and int(arrival_ts_ms) < int(event_ts_ms):  # type: ignore[arg-type]
         fail_closed = True
         reasons.append("telemetry_arrival_before_event")
@@ -1013,6 +1026,43 @@ def evaluate_decay_sentinel_causal(
             if derived_age_h > max_age_f:
                 fail_closed = True
                 reasons.append("telemetry_stale_gt_48h")
+
+    # Strict causal review-clock ordering (event_ts <= arrival_ts <= decision_ts <= review_ts)
+    # and evidence freshness evaluated at effective review time (H1 fail-closed).
+    if valid_review_ts:
+        rev_ms = int(review_ts_ms)  # type: ignore[arg-type]
+        if valid_event_ts:
+            if rev_ms < int(event_ts_ms):  # type: ignore[arg-type]
+                fail_closed = True
+                reasons.append("telemetry_review_before_event")
+            else:
+                review_event_age_h = (rev_ms - int(event_ts_ms)) / 3_600_000.0  # type: ignore[arg-type]
+                if review_event_age_h > max_age_f:
+                    fail_closed = True
+                    reasons.append("telemetry_stale_gt_48h")
+                    reasons.append("telemetry_stale_at_review_gt_48h")
+        if valid_arrival_ts and rev_ms < int(arrival_ts_ms):  # type: ignore[arg-type]
+            fail_closed = True
+            reasons.append("telemetry_review_before_arrival")
+        if valid_decision_ts:
+            if rev_ms < int(decision_ts_ms):  # type: ignore[arg-type]
+                fail_closed = True
+                reasons.append("telemetry_review_before_decision")
+            else:
+                review_decision_age_h = (rev_ms - int(decision_ts_ms)) / 3_600_000.0  # type: ignore[arg-type]
+                if review_decision_age_h > max_age_f:
+                    fail_closed = True
+                    reasons.append("telemetry_stale_gt_48h")
+                    reasons.append("telemetry_decision_stale_at_review_gt_48h")
+                elif (
+                    data_age_hours is not None
+                    and _is_finite_real(data_age_hours)
+                    and float(data_age_hours) >= 0.0
+                    and (float(data_age_hours) + review_decision_age_h) > max_age_f
+                ):
+                    fail_closed = True
+                    reasons.append("telemetry_stale_gt_48h")
+                    reasons.append("telemetry_stale_at_review_gt_48h")
 
     scalar_quarantine = fail_closed or slippage_breached
 
@@ -1447,11 +1497,12 @@ def _validate_owner_approval(
     elif rec_venue != app_venue:
         human_blocks.append("owner_approval_venue_mismatch")
 
-    rec_acct = record.account.strip() if isinstance(record.account, str) else ""
-    app_acct = approval.account.strip() if isinstance(approval.account, str) else ""
-    if rec_acct or app_acct:
-        if rec_acct != app_acct:
-            human_blocks.append("owner_approval_account_mismatch")
+    rec_acct = record.account.strip().lower() if isinstance(record.account, str) else ""
+    app_acct = approval.account.strip().lower() if isinstance(approval.account, str) else ""
+    if not rec_acct or not app_acct:
+        human_blocks.append("owner_approval_account_required")
+    elif rec_acct != app_acct:
+        human_blocks.append("owner_approval_account_mismatch")
 
     rec_ev = record.evidence_version.strip() if isinstance(record.evidence_version, str) else ""
     app_ev = approval.evidence_version.strip() if isinstance(approval.evidence_version, str) else ""
@@ -1569,17 +1620,15 @@ def evaluate_strategy_graduation(
         None if total_capital_usd is None else _parse_usd_decimal(total_capital_usd, "total_capital_usd", allow_zero=True)
     )
     as_of_param_dt: Optional[datetime] = None
+    review_ts_ms: Optional[int] = None
     if as_of_utc is not None:
-        clean_as_of = _validate_utc_iso(as_of_utc, "as_of_utc")
-        as_of_param_dt = _parse_utc_iso_dt(clean_as_of)
+        _validate_utc_iso(as_of_utc, "as_of_utc")
+        as_of_param_dt = _parse_utc_iso_dt(as_of_utc)
+        if as_of_param_dt is not None:
+            review_ts_ms = _utc_dt_to_epoch_ms(as_of_param_dt)
 
     decision_dt = _epoch_ms_to_utc_dt(record.decision_ts_ms)
-    if as_of_param_dt is not None and decision_dt is not None:
-        effective_as_of_dt: Optional[datetime] = max(as_of_param_dt, decision_dt)
-    elif as_of_param_dt is not None:
-        effective_as_of_dt = as_of_param_dt
-    else:
-        effective_as_of_dt = decision_dt
+    effective_as_of_dt: Optional[datetime] = as_of_param_dt if as_of_param_dt is not None else decision_dt
 
     corrupt_reasons, record_cap_usd, record_cap_specified = _validate_record_telemetry(record)
     safe_dd_limit = (
@@ -1602,7 +1651,7 @@ def evaluate_strategy_graduation(
     )
     require_clocks = bool(active_stage or len(record.daily_returns) > 0 or any_clock_supplied)
 
-    # Always run the strictly causal decay sentinel
+    # Always run the strictly causal decay sentinel (enforcing clock order & freshness at review_ts_ms)
     sentinel = evaluate_decay_sentinel_causal(
         record.daily_returns,
         record.expected_sharpe,
@@ -1616,6 +1665,7 @@ def evaluate_strategy_graduation(
         event_ts_ms=record.event_ts_ms,
         arrival_ts_ms=record.arrival_ts_ms,
         decision_ts_ms=record.decision_ts_ms,
+        review_ts_ms=review_ts_ms,
         require_clock_telemetry=require_clocks,
         base_cap_usd=_ZERO,
         live=False,

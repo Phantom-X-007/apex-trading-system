@@ -1123,6 +1123,7 @@ class OnlineBanditMetaRouter:
         self._quarantined: Dict[str, bool] = {s: False for s in self.sleeve_names}
         self._step_count: int = 0
         self._last_bar_ts_ms: Optional[int] = None
+        self._last_accepted_decision_ts_ms: Optional[int] = None
 
         # Regret accounting (strictly causal realized performance)
         self._router_equity: float = 1.0
@@ -1157,6 +1158,10 @@ class OnlineBanditMetaRouter:
     @property
     def last_bar_ts_ms(self) -> Optional[int]:
         return self._last_bar_ts_ms
+
+    @property
+    def last_accepted_decision_ts_ms(self) -> Optional[int]:
+        return self._last_accepted_decision_ts_ms
 
     def _regime_likelihood_vector(self, regime_label: str) -> Dict[str, float]:
         table = self._regime_priors.get(regime_label)
@@ -1256,6 +1261,11 @@ class OnlineBanditMetaRouter:
         assert bar_ts_ms is not None and arrival_ts_ms is not None and decision_ts_ms is not None
         if self._last_bar_ts_ms is not None and bar_ts_ms <= self._last_bar_ts_ms:
             return "NON_MONOTONIC_TIMESTAMP"
+        if (
+            self._last_accepted_decision_ts_ms is not None
+            and decision_ts_ms <= self._last_accepted_decision_ts_ms
+        ):
+            return "NON_MONOTONIC_DECISION_TIMESTAMP"
         bar_avail_ts = bar_ts_ms + bar_duration_ms
         if arrival_ts_ms < bar_avail_ts:
             return "INVALID_ARRIVAL_TIMESTAMP"
@@ -1325,8 +1335,9 @@ class OnlineBanditMetaRouter:
                 preserve_learning_state=True,
             )
 
-        assert bar_ts_ms is not None
+        assert bar_ts_ms is not None and decision_ts_ms is not None
         self._last_bar_ts_ms = bar_ts_ms
+        self._last_accepted_decision_ts_ms = decision_ts_ms
         self._step_count += 1
         step_idx = self._step_count
 

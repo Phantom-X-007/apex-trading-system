@@ -1150,3 +1150,179 @@ def test_finding25_missing_clocks_and_missing_or_failing_dsr_fail_closed() -> No
     assert ev_uncert.decision == GraduationDecision.HOLD
     assert "certification_not_passed" in ev_uncert.blocking_gates
     assert "certification_version_missing" in ev_uncert.blocking_gates
+
+
+# ---------------------------------------------------------------------------
+# 9. Audit A Clearance Regression Tests — Findings H1 & M4
+# ---------------------------------------------------------------------------
+def test_audit_h1_stale_historical_evidence_reviewed_in_future_fails_closed() -> None:
+    """Finding H1 (HIGH): Staged record dated Nov 21, 2026 (age=0.25h at historical
+    decision) reviewed on Nov 29, 2027 with an unexpired 2027 approval MUST fail
+    closed with zero promotion and $0.00 allocation. Reversed review clocks
+    (review_ts < decision_ts) MUST ALSO fail closed."""
+    # Exact H1 repro: Nov 21, 2026 evidence reviewed on Nov 29, 2027
+    # 2026-11-21T23:45:00Z -> 1_795_304_700_000 ms; decision 15m later = 2026-11-22T00:00:00Z
+    nov_2026_event_ms = 1_795_304_700_000
+    nov_2026_arrival_ms = nov_2026_event_ms + 500
+    nov_2026_decision_ms = 1_795_305_600_000  # age = 0.25h at historical decision
+    review_2027_utc = "2027-11-29T00:00:00Z"
+
+    rec_old = StrategyGraduationRecord(
+        strategy_id="h1_stale_nov2026_candidate",
+        display_name="H1 Stale Evidence Repro",
+        pillar="core_carry_mean_rev",
+        venue="hyperliquid",
+        account="hl_pilot_main",
+        source_module="apex/fund/hl_shadow.py",
+        current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
+        lookahead_shuffling_passed=True,
+        cost_2x_net_sharpe=1.65,
+        pbo=0.12,
+        crises_survived=7,
+        security_audit_passed=True,
+        dsr=0.97,
+        certification_passed=True,
+        certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+        evidence_version="EV_NOV_2026_OLD",
+        expected_sharpe=1.50,
+        fee_model_explicit=True,
+        paper_runner_attached=True,
+        forward_days=42,
+        forward_trades=120,
+        live_vs_backtest_slippage_ratio=1.15,
+        forward_sharpe=1.45,
+        max_dd_pct=0.035,
+        dd_limit=0.10,
+        testnet_days=28,
+        reconciliation_breaks=0,
+        fee_schedule_verified=True,
+        owner_signed_approval=True,
+        owner_approved_cap_usd=Decimal("5000.00"),
+        owner_signoff_ref="SIGNOFF_UNEXPIRED_2027",
+        owner_approval=OwnerApproval(
+            strategy_id="h1_stale_nov2026_candidate",
+            venue="hyperliquid",
+            account="hl_pilot_main",
+            approved_cap_usd=Decimal("5000.00"),
+            evidence_version="EV_NOV_2026_OLD",
+            expires_at_utc="2027-12-31T00:00:00Z",  # unexpired at Nov 29, 2027!
+            signoff_ref="SIGNOFF_UNEXPIRED_2027",
+            verified=True,
+        ),
+        daily_returns=tuple(_make_healthy_returns(30, seed=17)),
+        realized_slippage_bps=2.1,
+        modeled_slippage_bps=2.0,
+        data_age_hours=0.25,
+        clock_skew_s=0.0,
+        event_ts_ms=nov_2026_event_ms,
+        arrival_ts_ms=nov_2026_arrival_ms,
+        decision_ts_ms=nov_2026_decision_ms,
+        target_weight=0.15,
+    )
+
+    ev_2027 = evaluate_strategy_graduation(rec_old, as_of_utc=review_2027_utc)
+    assert ev_2027.next_stage != GraduationStage.LIVE_ALLOCATED
+    assert ev_2027.next_stage == GraduationStage.DECAY_QUARANTINED
+    assert ev_2027.decision == GraduationDecision.DEMOTE_QUARANTINE
+    assert ev_2027.live_capital_usd == Decimal("0.00")
+    assert ev_2027.recommended_usd_cap == Decimal("0.00")
+    assert ev_2027.recommended_weight_cap == 0.0
+    assert ev_2027.decay_sentinel.fail_closed_triggered is True
+    assert "telemetry_stale_gt_48h" in ev_2027.blocking_gates
+    assert "telemetry_stale_at_review_gt_48h" in ev_2027.blocking_gates
+    assert "telemetry_decision_stale_at_review_gt_48h" in ev_2027.blocking_gates
+
+    # Board-level review in Nov 2027 MUST also allocate exact $0.00
+    board_2027 = run_graduation_board(
+        [rec_old], total_capital_usd=Decimal("200000.00"), as_of_utc=review_2027_utc
+    )
+    assert board_2027.allocations_usd["h1_stale_nov2026_candidate"] == Decimal("0.00")
+    assert board_2027.total_allocated_usd == Decimal("0.00")
+    assert board_2027.live_allocated_ids == ()
+    assert "h1_stale_nov2026_candidate" in board_2027.quarantined_ids
+
+    # Reversed review clock (review_ts < decision_ts) MUST fail closed
+    ev_rev_clock = evaluate_strategy_graduation(rec_old, as_of_utc="2026-11-21T23:59:59Z")
+    assert ev_rev_clock.next_stage == GraduationStage.DECAY_QUARANTINED
+    assert ev_rev_clock.live_capital_usd == Decimal("0.00")
+    assert "telemetry_review_before_decision" in ev_rev_clock.blocking_gates
+
+    # Review at exactly +48h01m past event_ts MUST fail closed, while review at decision time passes
+    ev_just_stale = evaluate_strategy_graduation(rec_old, as_of_utc="2026-11-23T23:46:00Z")
+    assert ev_just_stale.next_stage == GraduationStage.DECAY_QUARANTINED
+    assert ev_just_stale.live_capital_usd == Decimal("0.00")
+    assert "telemetry_stale_at_review_gt_48h" in ev_just_stale.blocking_gates
+
+    ev_fresh = evaluate_strategy_graduation(rec_old, as_of_utc="2026-11-22T00:00:00Z")
+    assert ev_fresh.next_stage == GraduationStage.LIVE_ALLOCATED
+    assert ev_fresh.decision == GraduationDecision.PROMOTE
+    assert ev_fresh.live_capital_usd == Decimal("5000.00")
+
+
+def test_audit_m4_empty_or_blank_account_binding_fails_closed() -> None:
+    """Finding M4 (MEDIUM): Empty, whitespace-only, or None account bindings on
+    BOTH the staged record and the owner approval MUST NEVER pass equality or
+    award LIVE_ALLOCATED ($5,000); non-empty canonical account binding is mandatory."""
+    for label, rec_acct, app_acct in (
+        ("both_empty_str", "", ""),
+        ("both_whitespace", "   ", "\t "),
+        ("both_none", None, None),
+        ("record_empty_approval_set", "", "hl_pilot_main"),
+        ("record_set_approval_empty", "hl_pilot_main", ""),
+        ("record_blank_approval_none", "   ", None),
+    ):
+        rec = _perfect_record(
+            strategy_id=f"m4_{label}",
+            current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
+            forward_days=42,
+            testnet_days=28,
+            account=rec_acct,  # type: ignore[arg-type]
+            owner_signed_approval=True,
+            owner_approved_cap_usd=Decimal("5000.00"),
+            owner_signoff_ref="SIGNOFF_M4_REPRO",
+            owner_approval=OwnerApproval(
+                strategy_id=f"m4_{label}",
+                venue="hyperliquid",
+                account=app_acct,  # type: ignore[arg-type]
+                approved_cap_usd=Decimal("5000.00"),
+                evidence_version="EV_TEST_2026_11_22",
+                expires_at_utc=DEFAULT_SIM_EXPIRES_AT_UTC,
+                signoff_ref="SIGNOFF_M4_REPRO",
+                verified=True,
+            ),
+        )
+        ev = evaluate_strategy_graduation(rec, as_of_utc=DEFAULT_AS_OF_UTC)
+        assert ev.next_stage != GraduationStage.LIVE_ALLOCATED, f"{label} bypassed LIVE_ALLOCATED"
+        assert ev.next_stage == GraduationStage.STAGED_MAINNET_CANDIDATE
+        assert ev.decision == GraduationDecision.AWAITING_OWNER_SIGNOFF
+        assert ev.live_capital_usd == Decimal("0.00")
+        assert ev.recommended_usd_cap == Decimal("0.00")
+        assert ev.recommended_weight_cap == 0.0
+        assert ev.owner_signed_approval is False
+        assert "owner_approval_account_required" in ev.blocking_gates
+
+    # Canonical non-empty matching account binding (case/whitespace normalized) succeeds
+    rec_canon = _perfect_record(
+        strategy_id="m4_canonical_ok",
+        current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
+        forward_days=42,
+        testnet_days=28,
+        account="  HL_Pilot_Main  ",
+        owner_signed_approval=True,
+        owner_approved_cap_usd=Decimal("5000.00"),
+        owner_signoff_ref="SIGNOFF_M4_OK",
+        owner_approval=OwnerApproval(
+            strategy_id="m4_canonical_ok",
+            venue="hyperliquid",
+            account="hl_pilot_main",
+            approved_cap_usd=Decimal("5000.00"),
+            evidence_version="EV_TEST_2026_11_22",
+            expires_at_utc=DEFAULT_SIM_EXPIRES_AT_UTC,
+            signoff_ref="SIGNOFF_M4_OK",
+            verified=True,
+        ),
+    )
+    ev_canon = evaluate_strategy_graduation(rec_canon, as_of_utc=DEFAULT_AS_OF_UTC)
+    assert ev_canon.next_stage == GraduationStage.LIVE_ALLOCATED
+    assert ev_canon.decision == GraduationDecision.PROMOTE
+    assert ev_canon.live_capital_usd == Decimal("5000.00")
