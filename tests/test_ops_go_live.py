@@ -73,8 +73,17 @@ def _seed_minimal_passing_repo(root: Path, *, with_ledger: bool = True, with_fre
         "apex/app/server.py": (
             "import hmac\n"
             'BIND = "127.0.0.1"\n'
+            'OWNER_ONLY = ("/api/log", "/api/audit")\n'
+            'HEADERS = ("Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy")\n'
+            'COOKIE_ATTR = "HttpOnly; SameSite=Strict"\n'
             "def for_viewer(path, obj): return obj\n"
+            "def view_response(path, obj): return for_viewer(path, obj)\n"
             "def ok(a, b): return hmac.compare_digest(a, b)\n"
+        ),
+        "apex/app/licensing.py": (
+            'def resolve_workspace(role="viewer"):\n'
+            '    can_control = False\n'
+            '    return {"role": role, "can_control": can_control}\n'
         ),
         "apex/app/static/v2/index.html": '<!doctype html><script src="/v2/chart.js"></script><script src="/v2/app.js"></script>\n',
         "apex/app/static/v2/chart.js": "window.ApexChart = {};\n",
