@@ -1,20 +1,21 @@
 {
  "on": true,
- "ran": "2026-11-22T01:21:00",
+ "ran": "2026-11-22T05:22:35",
  "placed": [
-  "ADA",
-  "TRUMP"
+  "CHIP",
+  "INJ",
+  "USELESS"
  ],
  "kept": [
+  "ADA",
   "ARB",
   "AVAX",
-  "INJ",
+  "TRUMP",
   "WLD",
   "kPEPE"
  ],
  "cancelled": [
-  "ADA",
-  "TRUMP"
+  "INJ"
  ],
  "failed": {},
  "notes": [],
@@ -40,12 +41,19 @@
    "qty": 1630.41,
    "trigger": 5.2693
   },
+  "CHIP": {
+   "coin": "CHIP",
+   "cloid": "0x566d67f02f8213428111ba0113a00a09",
+   "side": -1,
+   "qty": 219663.0,
+   "trigger": 0.020381
+  },
   "INJ": {
    "coin": "INJ",
-   "cloid": "0x566d67f02f821342775d9c939f6938fe",
+   "cloid": "0x566d67f02f82134261169958f0d9b5c6",
    "side": -1,
-   "qty": 2822.0,
-   "trigger": 4.9483
+   "qty": 2929.6,
+   "trigger": 4.7785
   },
   "TRUMP": {
    "coin": "TRUMP",
@@ -53,6 +61,13 @@
    "side": -1,
    "qty": 16777.5,
    "trigger": 0.71482
+  },
+  "USELESS": {
+   "coin": "USELESS",
+   "cloid": "0x566d67f02f821342a2515322d3f1504f",
+   "side": 1,
+   "qty": 84266.0,
+   "trigger": 0.095162
   },
   "WLD": {
    "coin": "WLD",

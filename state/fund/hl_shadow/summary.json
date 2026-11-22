@@ -1,49 +1,49 @@
 {
- "ran": "2026-11-21T02:07:40",
+ "ran": "2026-11-22T05:16:21",
  "start": "2026-11-05",
  "capital": 0,
  "floor_carry": {
   "weeks": 2,
-  "total_return": 0.00096,
-  "ann_return": 0.0222,
+  "total_return": 0.00129,
+  "ann_return": 0.0281,
   "worst_day": -0.0005,
   "verdict": "COLLECTING"
  },
  "hype_carry": {
   "weeks": 2,
-  "total_return": 0.0016,
-  "ann_return": 0.0372,
+  "total_return": 0.00212,
+  "ann_return": 0.0466,
   "worst_day": -0.00034,
   "verdict": "COLLECTING"
  },
  "rotation_calm": {
   "weeks": 2,
   "total_return": -0.12,
-  "ann_return": -0.9459,
+  "ann_return": -0.9357,
   "worst_day": -0.1225,
   "verdict": "FAILED"
  },
  "carry_provenance": {
-  "observed_days": 11,
+  "observed_days": 12,
   "reconstructed_days": 145,
-  "latest_day": "2026-11-20",
+  "latest_day": "2026-11-21",
   "binance_symbol_mismatch": [],
   "funding_missing_latest": []
  },
  "binance_carry": {
-  "weeks": 3,
-  "t": 9.57,
-  "total_return": 0.01948,
+  "weeks": 4,
+  "t": 2.04,
+  "total_return": 0.01756,
   "verdict": "COLLECTING",
-  "as_of": "2026-11-20",
+  "as_of": "2026-11-21",
   "longs": 16,
   "shorts": 16,
   "signal_coins": 63
  },
  "hl_core": {
   "weeks": 2,
-  "total_return": 0.03472,
-  "ann_return": 1.1784,
+  "total_return": 0.03162,
+  "ann_return": 0.9511,
   "max_dd": 0.00615,
   "worst_day": -0.00362,
   "verdict": "COLLECTING",
@@ -52,173 +52,173 @@
  },
  "core_turbo_20": {
   "weeks": 2,
-  "total_return": 0.06926,
-  "ann_return": 3.6071,
+  "total_return": 0.06257,
+  "ann_return": 2.6809,
   "max_dd": 0.01213,
   "worst_day": -0.00716,
   "verdict": "COLLECTING"
  },
  "core_turbo_30": {
   "weeks": 2,
-  "total_return": 0.10464,
-  "ann_return": 8.6821,
+  "total_return": 0.09414,
+  "ann_return": 5.9013,
   "max_dd": 0.01805,
   "worst_day": -0.0107,
   "verdict": "COLLECTING"
  },
  "multi_10": {
   "weeks": 2,
-  "total_return": 0.02497,
-  "ann_return": 0.9023,
+  "total_return": 0.02267,
+  "ann_return": 0.7254,
   "max_dd": 0.00603,
   "worst_day": -0.00443,
   "verdict": "COLLECTING"
  },
  "multi_20": {
   "weeks": 2,
-  "total_return": 0.04918,
-  "ann_return": 2.4966,
+  "total_return": 0.0442,
+  "ann_return": 1.8646,
   "max_dd": 0.01176,
   "worst_day": -0.00878,
   "verdict": "COLLECTING"
  },
  "multi_30": {
   "weeks": 2,
-  "total_return": 0.07366,
-  "ann_return": 5.3789,
+  "total_return": 0.06587,
+  "ann_return": 3.7219,
   "max_dd": 0.01746,
   "worst_day": -0.01314,
   "verdict": "COLLECTING"
  },
  "pm_core_10": {
   "weeks": 2,
-  "total_return": 0.02556,
-  "ann_return": 0.9308,
+  "total_return": 0.02262,
+  "ann_return": 0.7233,
   "max_dd": 0.00615,
   "worst_day": -0.00365,
   "verdict": "COLLECTING"
  },
  "pm_core_15": {
   "weeks": 2,
-  "total_return": 0.02562,
-  "ann_return": 0.9341,
+  "total_return": 0.02285,
+  "ann_return": 0.7328,
   "max_dd": 0.00621,
   "worst_day": -0.00374,
   "verdict": "COLLECTING"
  },
  "pm_core_20": {
   "weeks": 2,
-  "total_return": 0.02569,
-  "ann_return": 0.9374,
+  "total_return": 0.02308,
+  "ann_return": 0.7424,
   "max_dd": 0.00628,
   "worst_day": -0.00383,
   "verdict": "COLLECTING"
  },
  "pm_core_7": {
   "weeks": 2,
-  "total_return": 0.01819,
-  "ann_return": 0.5998,
+  "total_return": 0.01478,
+  "ann_return": 0.4292,
   "max_dd": 0.00354,
-  "worst_day": -0.00329,
+  "worst_day": -0.00334,
   "verdict": "COLLECTING"
  },
  "pm_core_w": {
   "weeks": 2,
-  "total_return": 0.01754,
-  "ann_return": 0.5736,
+  "total_return": 0.01311,
+  "ann_return": 0.373,
   "max_dd": 0.00578,
-  "worst_day": -0.00299,
+  "worst_day": -0.00435,
   "verdict": "COLLECTING"
  },
  "pm_core_c2": {
   "weeks": 2,
-  "total_return": 0.0101,
-  "ann_return": 0.2995,
-  "max_dd": 0.00921,
-  "worst_day": -0.00463,
+  "total_return": 0.00194,
+  "ann_return": 0.0482,
+  "max_dd": 0.01269,
+  "worst_day": -0.00808,
   "verdict": "COLLECTING"
  },
  "pm_core_c": {
   "weeks": 2,
-  "total_return": 0.01611,
-  "ann_return": 0.5168,
-  "max_dd": 0.00578,
-  "worst_day": -0.00299,
+  "total_return": 0.01175,
+  "ann_return": 0.3287,
+  "max_dd": 0.00581,
+  "worst_day": -0.00429,
   "verdict": "COLLECTING"
  },
  "pm_core_b": {
   "weeks": 2,
-  "total_return": 0.00387,
-  "ann_return": 0.1059,
-  "max_dd": 0.0067,
+  "total_return": 0.00113,
+  "ann_return": 0.0278,
+  "max_dd": 0.00758,
   "worst_day": -0.00299,
   "verdict": "COLLECTING"
  },
  "pm_core_band": {
   "weeks": 2,
-  "total_return": 0.00339,
-  "ann_return": 0.0921,
-  "max_dd": 0.00632,
-  "worst_day": -0.00285,
+  "total_return": 0.0005,
+  "ann_return": 0.0122,
+  "max_dd": 0.00786,
+  "worst_day": -0.00288,
   "verdict": "COLLECTING"
  },
  "pm_core_slow": {
   "weeks": 2,
-  "total_return": 0.00387,
-  "ann_return": 0.1059,
-  "max_dd": 0.0067,
+  "total_return": 0.00113,
+  "ann_return": 0.0278,
+  "max_dd": 0.00758,
   "worst_day": -0.00299,
   "verdict": "COLLECTING"
  },
  "pm_core_90": {
   "weeks": 2,
-  "total_return": 0.0021,
-  "ann_return": 0.0562,
+  "total_return": -0.00057,
+  "ann_return": -0.0138,
   "max_dd": 0.00821,
   "worst_day": -0.00339,
   "verdict": "COLLECTING"
  },
  "pm_core_n": {
   "weeks": 2,
-  "total_return": 0.00551,
-  "ann_return": 0.154,
-  "max_dd": 0.00513,
+  "total_return": 0.00313,
+  "ann_return": 0.0789,
+  "max_dd": 0.00676,
   "worst_day": -0.0028,
   "verdict": "COLLECTING"
  },
- "net_coins": 64,
+ "net_coins": 66,
  "pm_core_m": {
   "weeks": 2,
-  "total_return": 0.00551,
-  "ann_return": 0.154,
-  "max_dd": 0.00513,
+  "total_return": 0.00313,
+  "ann_return": 0.0789,
+  "max_dd": 0.00676,
   "worst_day": -0.0028,
   "verdict": "COLLECTING"
  },
  "unlock_hl": {
   "weeks": 2,
-  "total_return": -0.01821,
-  "ann_return": -0.3807,
+  "total_return": -0.01662,
+  "ann_return": -0.3349,
   "max_dd": 0.02132,
   "worst_day": -0.01322,
   "verdict": "COLLECTING",
-  "longs": 17,
+  "longs": 22,
   "shorts": 20
  },
  "unlock_30_hl": {
   "weeks": 2,
-  "total_return": -0.02605,
-  "ann_return": -0.4975,
+  "total_return": -0.02232,
+  "ann_return": -0.4226,
   "max_dd": 0.0324,
   "worst_day": -0.01334,
   "verdict": "COLLECTING",
-  "longs": 16,
+  "longs": 20,
   "shorts": 18
  },
  "xs_ml_net": {
   "weeks": 2,
-  "total_return": 0.00094,
-  "ann_return": 0.0247,
+  "total_return": 0.00126,
+  "ann_return": 0.0311,
   "max_dd": 0.01586,
   "worst_day": -0.00643,
   "verdict": "COLLECTING",
@@ -226,9 +226,9 @@
   "shorts": 16
  },
  "funding_watch": {
-  "carry_spread_30d": 0.6106,
-  "carry_spread_usual": 0.3776,
-  "hype_funding_30d": 0.1208,
+  "carry_spread_30d": 0.6179,
+  "carry_spread_usual": 0.5331,
+  "hype_funding_30d": 0.1216,
   "low": false
  }
 }

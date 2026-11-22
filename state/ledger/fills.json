@@ -1,0 +1,25 @@
+{
+ "sources": {
+  "carry_paper": {
+   "file": "state/hl_core_exec/stack_core/journal.jsonl"
+  },
+  "testnet_journal": {
+   "file": "state/hl_core_exec/{testnet_runner}/testnet/journal.jsonl"
+  },
+  "testnet_fills": {
+   "file": "state/hl_core_exec/{testnet_runner}/testnet_fills.jsonl"
+  },
+  "testnet_account": {
+   "venue": "testnet",
+   "since_ms": 1795326719171,
+   "address": "0x4638364eb43798ce22d9179580cbf83290f1f9c3"
+  },
+  "mainnet_journal": {
+   "file": "state/mainnet/book/journal.jsonl"
+  },
+  "mainnet_account": {
+   "venue": "mainnet",
+   "since_ms": 1795326719171
+  }
+ }
+}

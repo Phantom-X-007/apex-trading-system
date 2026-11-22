@@ -1,36 +1,144 @@
 {
  "book": "testnet:stack_core",
- "at": "2026-11-22T05:01:08+00:00",
+ "at": "2026-11-22T05:22:35+00:00",
  "report_only": true,
- "worst": "warn",
- "ok": false,
+ "worst": "ok",
+ "ok": true,
  "counts": {
-  "book_unknown": 1,
-  "venue_unreadable": 2
+  "matched": 14
  },
  "findings": [
   {
-   "kind": "book_unknown",
-   "severity": "warn",
-   "line": "the book's expected positions could not be built (the account's fills since the last snapshot could not be read in full), so positions were not compared",
-   "coin": "",
+   "kind": "matched",
+   "severity": "ok",
+   "line": "ADA: 73789 on the venue, as the book expects",
+   "coin": "ADA",
    "cloid": "",
+   "detail": {
+    "expected": 73789.0,
+    "venue": 73789.0
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "ADA: order 0x566d67f02f821342a6841c8144c20a51 rests on the venue, as recorded",
+   "coin": "ADA",
+   "cloid": "0x566d67f02f821342a6841c8144c20a51",
    "detail": {}
   },
   {
-   "kind": "venue_unreadable",
-   "severity": "warn",
-   "line": "the venue's positions could not be read, so positions were not compared",
-   "coin": "",
+   "kind": "matched",
+   "severity": "ok",
+   "line": "ARB: 93967.2 on the venue, as the book expects",
+   "coin": "ARB",
    "cloid": "",
+   "detail": {
+    "expected": 93967.2,
+    "venue": 93967.2
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "ARB: order 0x566d67f02f8213423611cedf99a819a3 rests on the venue, as recorded",
+   "coin": "ARB",
+   "cloid": "0x566d67f02f8213423611cedf99a819a3",
    "detail": {}
   },
   {
-   "kind": "venue_unreadable",
-   "severity": "warn",
-   "line": "the venue's open orders could not be read, so resting orders were not checked",
-   "coin": "",
+   "kind": "matched",
+   "severity": "ok",
+   "line": "AVAX: 1630.41 on the venue, as the book expects",
+   "coin": "AVAX",
    "cloid": "",
+   "detail": {
+    "expected": 1630.41,
+    "venue": 1630.41
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "AVAX: order 0x566d67f02f8213426515b44eb3abe6ab rests on the venue, as recorded",
+   "coin": "AVAX",
+   "cloid": "0x566d67f02f8213426515b44eb3abe6ab",
+   "detail": {}
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "INJ: 2822 on the venue, as the book expects",
+   "coin": "INJ",
+   "cloid": "",
+   "detail": {
+    "expected": 2822.0,
+    "venue": 2822.0
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "INJ: order 0x566d67f02f821342775d9c939f6938fe rests on the venue, as recorded",
+   "coin": "INJ",
+   "cloid": "0x566d67f02f821342775d9c939f6938fe",
+   "detail": {}
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "TRUMP: 16777.5 on the venue, as the book expects",
+   "coin": "TRUMP",
+   "cloid": "",
+   "detail": {
+    "expected": 16777.5,
+    "venue": 16777.5
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "TRUMP: order 0x566d67f02f8213421c97f6206f3b51f0 rests on the venue, as recorded",
+   "coin": "TRUMP",
+   "cloid": "0x566d67f02f8213421c97f6206f3b51f0",
+   "detail": {}
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "WLD: 66486 on the venue, as the book expects",
+   "coin": "WLD",
+   "cloid": "",
+   "detail": {
+    "expected": 66486.0,
+    "venue": 66486.0
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "WLD: order 0x566d67f02f8213424f4245e5482efbd8 rests on the venue, as recorded",
+   "coin": "WLD",
+   "cloid": "0x566d67f02f8213424f4245e5482efbd8",
+   "detail": {}
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "kPEPE: 4.33001e+06 on the venue, as the book expects",
+   "coin": "kPEPE",
+   "cloid": "",
+   "detail": {
+    "expected": 4330011.0,
+    "venue": 4330011.0
+   }
+  },
+  {
+   "kind": "matched",
+   "severity": "ok",
+   "line": "kPEPE: order 0x566d67f02f82134294857ad280c3bef4 rests on the venue, as recorded",
+   "coin": "kPEPE",
+   "cloid": "0x566d67f02f82134294857ad280c3bef4",
    "detail": {}
   }
  ],
@@ -38,11 +146,27 @@
   "dexes": [
    ""
   ],
-  "expected": null,
-  "venue": null,
-  "open_orders": null,
+  "expected": {
+   "AVAX": 1630.41,
+   "kPEPE": 4330011.0,
+   "ARB": 93967.2,
+   "WLD": 66486.0,
+   "INJ": 2822.0,
+   "ADA": 73789.0,
+   "TRUMP": 16777.5
+  },
+  "venue": {
+   "AVAX": 1630.41,
+   "kPEPE": 4330011.0,
+   "ARB": 93967.2,
+   "WLD": 66486.0,
+   "INJ": 2822.0,
+   "ADA": 73789.0,
+   "TRUMP": 16777.5
+  },
+  "open_orders": 7,
   "inflight_open": [],
   "closed_now": [],
-  "fills_read": null
+  "fills_read": 3
  }
 }

@@ -519,3 +519,17 @@
   ORDER 12/14 PASS: BUY 68347.4 ARB at about 0.11433, $7,814.16 (4.1% of equity), market IOC, adds to a long toward +0.0963
   ORDER 13/14 PASS: BUY 1559.37 AVAX at about 6.603, $10,296.51 (5.3% of equity), market IOC, adds to a long toward +0.1093
   ORDER 14/14 PASS: SELL 47.3282 XMR at about 493.82, $23,371.62 (12.1% of equity), market IOC, opens a short toward -0.1213
+2026-11-22T05:22:35.986599 state\hl_core_exec\stack_core\testnet hlcore-2026-11-20-2026112205 hyperliquid-testnet: 13 order(s), equity $194,795.23, day loss -1.06% (new risk stops at 4.00%), 11 sent today before this
+  ORDER 1/13 PASS: BUY 91278.8 ADA at about 0.142005, $12,962.05 (6.7% of equity), market IOC, adds to a long toward +0.1203
+  ORDER 2/13 PASS: BUY 72927.7 ARB at about 0.11238, $8,195.62 (4.2% of equity), market IOC, adds to a long toward +0.0963
+  ORDER 3/13 PASS: BUY 1625.29 AVAX at about 6.5384, $10,626.82 (5.5% of equity), market IOC, adds to a long toward +0.1093
+  ORDER 4/13 PASS: BUY 4.60486 BCH at about 194.85, $897.26 (0.5% of equity), market IOC, adds to a long toward +0.1314
+  ORDER 5/13 PASS: SELL 1.8789 BNB at about 538.29, $1,011.39 (0.5% of equity), market IOC, adds to a short toward -0.1669
+  ORDER 6/13 PASS: SELL 0.0199532 BTC at about 58973.5, $1,176.71 (0.6% of equity), market IOC, adds to a short toward -0.1987
+  ORDER 7/13 PASS: BUY 471156 CHIP at about 0.025329, $11,933.92 (6.1% of equity), market IOC, opens a long toward +0.0613
+  ORDER 8/13 PASS: SELL 14.714 HYPE at about 59.6805, $878.14 (0.5% of equity), market IOC, adds to a short toward -0.1159
+  ORDER 9/13 PASS: BUY 107.618 INJ at about 5.97565, $643.09 (0.3% of equity), market IOC, adds to a long toward +0.0899
+  ORDER 10/13 PASS: SELL 0.30889 PAXG at about 3530.85, $1,090.64 (0.6% of equity), market IOC, adds to a short toward -0.3387
+  ORDER 11/13 PASS: SELL 117554 USELESS at about 0.079425, $9,336.73 (4.8% of equity), market IOC, opens a short toward -0.0479
+  ORDER 12/13 PASS: SELL 1.66027 XMR at about 482.18, $800.55 (0.4% of equity), market IOC, adds to a short toward -0.1213
+  ORDER 13/13 PASS: SELL 757.239 XRP at about 0.915405, $693.18 (0.4% of equity), market IOC, adds to a short toward -0.1361

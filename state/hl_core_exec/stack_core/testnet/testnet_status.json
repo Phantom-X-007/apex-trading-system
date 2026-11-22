@@ -1,33 +1,66 @@
 {
- "ran": "2026-11-22T04:41:11.655129",
- "status": "fallback_paper",
- "reason": "TESTNET NOT STARTED, paper only: RuntimeError: refusing to start: could not read the account's margin mode (ConnectTimeout)",
- "shadow_pass": {
-  "status": "error",
-  "reason": "ConnectTimeout: HTTPSConnectionPool(host='api.hyperliquid.xyz', port=443): Max retries exceeded with url: /info (Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object at 0x000002EC8BD5A490>, 'Conne"
+ "ran": "2026-11-22T05:22:35.986599",
+ "status": "ok",
+ "cycle": "traded",
+ "spot": "paper shadow",
+ "gear": 1.0,
+ "timing": {
+  "open_s": 20.3,
+  "run_s": 13.9,
+  "orders": 13,
+  "first_order_s": 24.8,
+  "per_order_s": 0.55,
+  "exchange": "built",
+  "stops_s": 6.7
  },
- "last_ok": "2026-11-22T01:21:00.363343",
+ "readmit_kept": [
+  "CHIP",
+  "USELESS"
+ ],
+ "testnet_funding": {
+  "moved_now": [],
+  "held_out": [
+   "NEAR",
+   "XMR"
+  ]
+ },
+ "part_filled": {
+  "CHIP": 1,
+  "USELESS": 1
+ },
+ "exch_stops": {
+  "on": true,
+  "ran": "2026-11-22T05:22:35",
+  "resting": 9,
+  "placed": 3,
+  "kept": 6,
+  "cancelled": 1
+ },
  "account": {
-  "equity": 189997.043057,
-  "at": "2026-11-22T01:21:00.363343",
+  "equity": 188617.206836,
+  "at": "2026-11-22T05:22:35.986599",
   "gear": 1.0,
   "pos": {
    "AVAX": 1630.41,
    "kPEPE": 4330011.0,
    "ARB": 93967.2,
    "WLD": 66486.0,
-   "INJ": 2822.0,
+   "INJ": 2929.6,
    "ADA": 73789.0,
-   "TRUMP": 16777.5
+   "TRUMP": 16777.5,
+   "CHIP": 219663.0,
+   "USELESS": -84266.0
   },
   "marks": {
-   "AVAX": 6.5679,
-   "kPEPE": 0.003409,
-   "ARB": 0.11336,
-   "WLD": 0.22847,
-   "INJ": 5.9434,
-   "ADA": 0.144175,
-   "TRUMP": 0.88725
+   "AVAX": 6.4908,
+   "kPEPE": 0.003319,
+   "ARB": 0.11117,
+   "WLD": 0.22382,
+   "INJ": 5.90095,
+   "ADA": 0.14129,
+   "TRUMP": 0.8848,
+   "CHIP": 0.025346,
+   "USELESS": 0.079229
   }
  },
  "testnet_markets": [
@@ -189,5 +222,42 @@
   "kNEIRO",
   "kPEPE",
   "kSHIB"
- ]
+ ],
+ "real_legs": [
+  "ADA",
+  "ARB",
+  "AVAX",
+  "INJ",
+  "TRUMP",
+  "WLD",
+  "kPEPE"
+ ],
+ "shadow_legs": [
+  "AERO",
+  "ASTER",
+  "BCH",
+  "BNB",
+  "BTC",
+  "CHIP",
+  "DOT",
+  "FARTCOIN",
+  "GRAM",
+  "GRASS",
+  "HYPE",
+  "JUP",
+  "NEAR",
+  "PAXG",
+  "PONS",
+  "STRK",
+  "TIA",
+  "TRX",
+  "USELESS",
+  "WLFI",
+  "XMR",
+  "XPL",
+  "XRP",
+  "ZEC"
+ ],
+ "marks": "journal",
+ "last_ok": "2026-11-22T05:22:35.986599"
 }

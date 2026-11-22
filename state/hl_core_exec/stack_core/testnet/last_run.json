@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-22T01:21:00.363343",
+ "ran": "2026-11-22T05:22:35.986599",
  "status": "traded",
  "trigger": "forced",
  "hedge_gap": 0.0,
@@ -25,13 +25,13 @@
  "funding_stopped": [
   "INIT"
  ],
- "funding_paid": -312.79,
+ "funding_paid": -311.84,
  "notes": [
   "carry at 5.0x, throttled to 4.22x by the drawdown",
   "bayes_band: 20 coins without fresh bars this hour",
   "funding stop holds out INIT"
  ],
- "last_traded": "2026-11-22T01:21:00.363343",
+ "last_traded": "2026-11-22T05:22:35.986599",
  "extra_applied": {},
  "exits_due": {},
  "margin_trigger": 0.9,

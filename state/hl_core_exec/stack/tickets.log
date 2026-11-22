@@ -129,3 +129,6 @@
   ORDER 16/18 PASS: BUY 194.49 WLD at about 0.22692, $44.13 (0.4% of equity), market IOC, adds to a long toward +0.0184
   ORDER 17/18 PASS: SELL 0.0796597 XMR at about 450.665, $35.90 (0.3% of equity), market IOC, adds to a short toward -0.0287
   ORDER 18/18 PASS: SELL 0.0536204 ZEC at about 736.45, $39.49 (0.4% of equity), market IOC, adds to a short toward -0.0210
+2026-11-22T05:33:53.167561 state\hl_core_exec\stack hlcore-2026-11-21-2026112205 paper: 2 order(s), equity $10,318.10, day loss -0.22% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/2 PASS: SELL 68.0064 ASTER at about 0.48651, $33.09 (0.3% of equity), market IOC, adds to a short toward -0.0199
+  ORDER 2/2 PASS: SELL 2.22833 HYPE at about 59.691, $133.01 (1.3% of equity), market IOC, adds to a short toward -1.0275

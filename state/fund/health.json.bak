@@ -1,195 +1,48 @@
 {
-  "last_attempt": "2026-11-22T04:20:45+00:00",
-  "last_ok": "2026-11-22T02:06:54+00:00",
-  "consecutive_errors": 2,
+  "last_attempt": "2026-11-22T06:07:21+00:00",
+  "last_ok": "2026-11-22T06:07:21+00:00",
+  "consecutive_errors": 0,
   "reason": "ok",
   "failed_orders": 0,
-  "equity": 103348.1,
+  "equity": 103400.5,
   "last_error": "2026-11-22T04:20:45+00:00",
   "error": "URLError(TimeoutError(10060, 'A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond', None, 10060, None))",
   "failed_steps": {
-    "hl_core_exec": {
-      "at": "2026-11-22T04:28:16+00:00",
-      "type": "RuntimeError",
-      "count": 14,
-      "net": true
+    "latency": {
+      "at": "2026-11-22T05:50:30+00:00",
+      "type": "TimedOut",
+      "count": 1
     },
-    "hl_books": {
-      "at": "2026-11-22T04:22:21+00:00",
-      "type": "ConnectTimeout",
-      "count": 7,
-      "net": true
+    "venue_funding": {
+      "at": "2026-11-22T05:50:31+00:00",
+      "type": "TimedOut",
+      "count": 1
     },
-    "stack": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_c": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_n": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_max": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_all": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_best": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_dyn": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_combo": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_lab": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "stack_core": {
-      "at": "2026-11-22T04:33:05+00:00",
-      "type": "ConnectionError",
-      "count": 3,
-      "net": true
-    },
-    "ledger": {
-      "at": "2026-11-22T04:34:43+00:00",
-      "type": "RuntimeError",
-      "count": 3,
-      "net": true
-    },
-    "hl_outcomes": {
-      "at": "2026-11-22T04:41:12+00:00",
-      "type": "TimeoutError",
-      "count": 3,
-      "net": true
-    },
-    "hl_xyz": {
-      "at": "2026-11-22T04:42:56+00:00",
-      "type": "ConnectTimeout",
-      "count": 3,
-      "net": true
-    },
-    "hl_limits": {
-      "at": "2026-11-22T04:12:11+00:00",
-      "type": "RuntimeError",
-      "count": 2,
-      "net": true
-    },
-    "stack_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_c_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_n_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_max_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_all_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_best_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_dyn_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_combo_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_lab_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "stack_core_limits": {
-      "at": "2026-11-22T04:13:27+00:00",
-      "type": "ConnectionError",
-      "count": 2,
-      "net": true
-    },
-    "fund": {
-      "at": "2026-11-22T04:20:45+00:00",
-      "type": "URLError",
-      "count": 2,
-      "net": true
+    "tape_lab": {
+      "at": "2026-11-22T05:50:31+00:00",
+      "type": "TimedOut",
+      "count": 1
     }
   },
   "clock": {
-    "skew_s": 1.0,
-    "at": "2026-11-21T13:14:29",
-    "prev_skew_s": 0.75
+    "skew_s": 0.88,
+    "at": "2026-11-22T05:50:30",
+    "prev_skew_s": 1.0
   },
   "steps_s": {
     "beat": 0.03,
-    "hl_limits": 340.58,
-    "stack_limits": 75.92,
-    "stack_c_limits": 0.01,
-    "stack_n_limits": 0.02,
-    "stack_max_limits": 0.01,
-    "stack_max_1k_limits": 0.0,
-    "stack_all_limits": 0.01,
-    "stack_best_limits": 0.01,
-    "stack_dyn_limits": 0.01,
-    "stack_combo_limits": 0.01,
-    "stack_lab_limits": 0.01,
-    "stack_core_limits": 0.01,
+    "hl_limits": 0.82,
+    "stack_limits": 3.07,
+    "stack_c_limits": 1.91,
+    "stack_n_limits": 1.98,
+    "stack_max_limits": 4.94,
+    "stack_max_1k_limits": 0.01,
+    "stack_all_limits": 4.98,
+    "stack_best_limits": 7.23,
+    "stack_dyn_limits": 7.97,
+    "stack_combo_limits": 7.35,
+    "stack_lab_limits": 4.77,
+    "stack_core_limits": 4.18,
     "mainnet_quiet": 0.0,
     "fund": 1.48,
     "shadow": 0.0,

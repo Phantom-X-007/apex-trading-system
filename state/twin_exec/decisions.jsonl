@@ -1345,3 +1345,36 @@
 {"slot": 1795313100000, "now": 1795313108941, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.01792768867391281, "a": [55203.0, 55424.0, 0], "b": [84.502, 84.573, 1], "want": "hold", "action": "hold"}
 {"slot": 1795313100000, "now": 1795313108943, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.010195561539529496, "a": [717.97, 718.73, 0], "b": [126.41, 126.44, 3], "want": "hold", "action": "hold"}
 {"slot": 1795313100000, "now": 1795313108945, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.031048541032913324, "a": [767.77, 767.82, 0], "b": [107.86, 107.88, 0], "want": "hold", "action": "hold"}
+{"slot": 1795324500000, "now": 1795324581671, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "want": null, "action": "skip", "why": "xyz:SKHX: fresh; xyz:SKHY: no quote"}
+{"slot": 1795324500000, "now": 1795324581671, "pair": "xyz:KR200|xyz:EWY", "held": true, "want": null, "action": "skip", "why": "xyz:KR200: no quote; xyz:EWY: no quote"}
+{"slot": 1795324500000, "now": 1795324581671, "pair": "xyz:JP225|xyz:EWJ", "held": true, "want": null, "action": "skip", "why": "xyz:JP225: no quote; xyz:EWJ: no quote"}
+{"slot": 1795324800000, "now": 1795324800049, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.029088842089889155, "a": [758.27, 758.33, 0], "b": [106.74, 106.75, 137], "want": "hold", "action": "hold"}
+{"slot": 1795324800000, "now": 1795324806654, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.017623111372499167, "a": [55187.0, 55314.0, 0], "b": [84.385, 84.446, 0], "want": "hold", "action": "hold"}
+{"slot": 1795324800000, "now": 1795324806656, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.008680102694208935, "a": [713.26, 714.01, 0], "b": [125.39, 125.42, 2], "want": "hold", "action": "hold"}
+{"slot": 1795325100000, "now": 1795325100063, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.02917151003919849, "a": [758.8, 758.92, 1001], "b": [106.81, 106.82, 1844], "want": "hold", "action": "hold"}
+{"slot": 1795325100000, "now": 1795325103426, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.01786927337990374, "a": [55187.0, 55294.0, 0], "b": [84.396, 84.446, 0], "want": "hold", "action": "hold"}
+{"slot": 1795325100000, "now": 1795325103428, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.009387380490476716, "a": [713.26, 714.65, 0], "b": [125.54, 125.56, 2], "want": "hold", "action": "hold"}
+{"slot": 1795325400000, "now": 1795325400006, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.02900949818074805, "a": [758.56, 758.63, 0], "b": [106.79, 106.8, 191], "want": "hold", "action": "hold"}
+{"slot": 1795325400000, "now": 1795325401576, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.01785742791582745, "a": [55187.0, 55294.0, 0], "b": [84.394, 84.446, 0], "want": "hold", "action": "hold"}
+{"slot": 1795325400000, "now": 1795325401579, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.00922806871699966, "a": [713.26, 714.65, 0], "b": [125.52, 125.54, 3], "want": "hold", "action": "hold"}
+{"slot": 1795325700000, "now": 1795325700122, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.029498084718193374, "a": [759.21, 759.29, 0], "b": [106.83, 106.84, 1249], "want": "hold", "action": "hold"}
+{"slot": 1795325700000, "now": 1795325709211, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.018038470904979675, "a": [55187.0, 55274.0, 0], "b": [84.394, 84.446, 1], "want": "hold", "action": "hold"}
+{"slot": 1795325700000, "now": 1795325709214, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.009348402621692564, "a": [713.45, 714.8, 0], "b": [125.57, 125.58, 4], "want": "hold", "action": "hold"}
+{"slot": 1795326000000, "now": 1795326001338, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.029712193191936187, "a": [758.89, 758.94, 36], "b": [106.76, 106.77, 0], "want": "hold", "action": "hold"}
+{"slot": 1795326000000, "now": 1795326005331, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.018091774388374837, "a": [55187.0, 55274.0, 0], "b": [84.403, 84.446, 0], "want": "hold", "action": "hold"}
+{"slot": 1795326000000, "now": 1795326005334, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.008829678209359981, "a": [713.38, 714.53, 0], "b": [125.47, 125.49, 3], "want": "hold", "action": "hold"}
+{"slot": 1795326300000, "now": 1795326301279, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.01823731482012736, "a": [55187.0, 55254.0, 0], "b": [84.401, 84.442, 0], "want": "hold", "action": "hold"}
+{"slot": 1795326300000, "now": 1795326301282, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.009188236807651906, "a": [713.38, 714.53, 0], "b": [125.51, 125.54, 3], "want": "hold", "action": "hold"}
+{"slot": 1795326300000, "now": 1795326301285, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.029869885550864783, "a": [760.0, 760.06, 0], "b": [106.9, 106.91, 0], "want": "hold", "action": "hold"}
+{"slot": 1795326600000, "now": 1795326600166, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.029449318175643446, "a": [760.31, 760.39, 0], "b": [106.99, 107.0, 999], "want": "hold", "action": "hold"}
+{"slot": 1795326600000, "now": 1795326600166, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.0095098563501681, "a": [713.38, 714.81, 1955], "b": [125.58, 125.6, 1956], "want": "hold", "action": "hold"}
+{"slot": 1795326600000, "now": 1795326600166, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.019101649809645238, "a": [55187.0, 55254.0, 1955], "b": [84.474, 84.515, 1956], "want": "hold", "action": "hold"}
+{"slot": 1795326900000, "now": 1795326900032, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.029870291016895534, "a": [761.27, 761.35, 0], "b": [107.08, 107.09, 55], "want": "hold", "action": "hold"}
+{"slot": 1795326900000, "now": 1795326905426, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.019093022513566815, "a": [55187.0, 55236.0, 0], "b": [84.441, 84.519, 0], "want": "hold", "action": "hold"}
+{"slot": 1795326900000, "now": 1795326905429, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.009768276261710618, "a": [714.13, 715.51, 0], "b": [125.74, 125.76, 3], "want": "hold", "action": "hold"}
+{"slot": 1795327200000, "now": 1795327201626, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.019585531369720854, "a": [55185.0, 55198.0, 0], "b": [84.448, 84.534, 0], "want": "hold", "action": "hold"}
+{"slot": 1795327200000, "now": 1795327201630, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.009471935937374498, "a": [714.44, 715.51, 0], "b": [125.73, 125.75, 4], "want": "hold", "action": "hold"}
+{"slot": 1795327200000, "now": 1795327201634, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.029822046276643643, "a": [761.03, 761.09, 0], "b": [107.05, 107.06, 0], "want": "hold", "action": "hold"}
+{"slot": 1795327500000, "now": 1795327500417, "pair": "xyz:SKHX|xyz:SKHY", "held": true, "gap": 0.03039556318560921, "a": [761.68, 761.74, 0], "b": [107.08, 107.09, 1999], "want": "hold", "action": "hold"}
+{"slot": 1795327500000, "now": 1795327500417, "pair": "xyz:KR200|xyz:EWY", "held": true, "gap": -0.009682139005685375, "a": [714.31, 715.51, 1999], "b": [125.74, 125.77, 1999], "want": "hold", "action": "hold"}
+{"slot": 1795327500000, "now": 1795327500417, "pair": "xyz:JP225|xyz:EWJ", "held": true, "gap": -0.01937874895521574, "a": [55185.0, 55196.0, 1999], "b": [84.448, 84.496, 1999], "want": "hold", "action": "hold"}

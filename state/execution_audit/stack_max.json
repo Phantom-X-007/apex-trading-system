@@ -1,6 +1,6 @@
 {
   "runner": "stack_max",
-  "built_at": "2026-11-22 04:45:08.336210+00:00",
+  "built_at": "2026-11-22 05:50:32.241241+00:00",
   "cached_replays": 281,
   "measurement": "testnet fills versus mainnet tape; no savings verdict",
   "timestamp_limit": "fill timestamp is log completion after order and possible fee fetch, not exchange fill time",

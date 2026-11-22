@@ -507,3 +507,33 @@
   ORDER 25/27 PASS: SELL 2.42344 VVV at about 22.977, $55.68 (0.5% of equity), market IOC, opens a short toward -0.0054
   ORDER 26/27 PASS: SELL 47.6084 ZRO at about 1.14115, $54.33 (0.5% of equity), market IOC, adds to a short toward -0.0078
   ORDER 27/27 PASS: BUY 9982.89 kPEPE at about 0.00343, $34.24 (0.3% of equity), market IOC, adds to a long toward +0.0186
+2026-11-22T05:35:09.327949 state\hl_core_exec\stack_lab hlcore-2026-11-21-2026112205 paper: 29 order(s), equity $10,243.31, day loss -0.06% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/29 PASS: SELL 88.9985 AERO at about 0.400155, $35.61 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/29 PASS: SELL 555.783 ARB at about 0.11109, $61.74 (0.6% of equity), market IOC, reduce-only, cuts a long
+  ORDER 3/29 PASS: SELL 7.03402 AVAX at about 6.4911, $45.66 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 4/29 PASS: SELL 972.671 HBAR at about 0.050445, $49.07 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 5/29 PASS: SELL 1.01318 LTC at about 39.0925, $39.61 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 6/29 PASS: BUY 2452.97 MON at about 0.013007, $31.91 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 7/29 PASS: SELL 16.7462 NIL at about 0.045362, $0.76 (0.0% of equity), market IOC, reduce-only, cuts a long
+  ORDER 8/29 PASS: SELL 133.566 SUI at about 0.63562, $84.90 (0.8% of equity), market IOC, reduce-only, cuts a long
+  ORDER 9/29 PASS: BUY 0.21051 TAO at about 182.77, $38.47 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 10/29 PASS: SELL 219.345 TRX at about 0.304135, $66.71 (0.7% of equity), market IOC, reduce-only, cuts a long
+  ORDER 11/29 PASS: SELL 859.445 XLM at about 0.12652, $108.74 (1.1% of equity), market IOC, reduce-only, cuts a long
+  ORDER 12/29 PASS: BUY 58.0827 XRP at about 0.912965, $53.03 (0.5% of equity), market IOC, reduce-only, cuts a short
+  ORDER 13/29 PASS: SELL 0.0891645 BNB at about 537.905, $47.96 (0.5% of equity), market IOC, adds to a short toward -0.0443
+  ORDER 14/29 PASS: SELL 0.000996386 BTC at about 58886.5, $58.67 (0.6% of equity), market IOC, adds to a short toward -0.0527
+  ORDER 15/29 PASS: SELL 726.618 DOGE at about 0.053889, $39.16 (0.4% of equity), market IOC, opens a short toward -0.0038
+  ORDER 16/29 PASS: SELL 0.0264561 ETH at about 1651.05, $43.68 (0.4% of equity), market IOC, opens a short toward -0.0043
+  ORDER 17/29 PASS: SELL 1.05683 HYPE at about 59.6685, $63.06 (0.6% of equity), market IOC, adds to a short toward -1.0269
+  ORDER 18/29 PASS: BUY 6.77508 INJ at about 5.8763, $39.81 (0.4% of equity), market IOC, adds to a long toward +0.0154
+  ORDER 19/29 PASS: SELL 3.87671 LINK at about 8.51475, $33.01 (0.3% of equity), market IOC, opens a short toward -0.0032
+  ORDER 20/29 PASS: BUY 34.2085 LIT at about 2.26375, $77.44 (0.8% of equity), market IOC, opens a long toward +0.0076
+  ORDER 21/29 PASS: SELL 1060.87 MEGA at about 0.048024, $50.95 (0.5% of equity), market IOC, adds to a short toward -0.0224
+  ORDER 22/29 PASS: SELL 25.0816 MORPHO at about 1.5411, $38.65 (0.4% of equity), market IOC, adds to a short toward -0.0207
+  ORDER 23/29 PASS: SELL 1083.9 NIL at about 0.045362, $49.17 (0.5% of equity), market IOC, opens a short toward -0.0048
+  ORDER 24/29 PASS: SELL 26.736 PENDLE at about 1.2446, $33.28 (0.3% of equity), market IOC, adds to a short toward -0.0073
+  ORDER 25/29 PASS: BUY 14014 PENGU at about 0.004181, $58.59 (0.6% of equity), market IOC, adds to a long toward +0.0085
+  ORDER 26/29 PASS: BUY 6667.87 SKR at about 0.009914, $66.11 (0.6% of equity), market IOC, adds to a long toward +0.0093
+  ORDER 27/29 PASS: BUY 146.16 WLD at about 0.22414, $32.76 (0.3% of equity), market IOC, adds to a long toward +0.0197
+  ORDER 28/29 PASS: SELL 892.137 WLFI at about 0.043665, $38.96 (0.4% of equity), market IOC, adds to a short toward -0.0468
+  ORDER 29/29 PASS: SELL 43.9717 ZRO at about 1.1554, $50.80 (0.5% of equity), market IOC, adds to a short toward -0.0128

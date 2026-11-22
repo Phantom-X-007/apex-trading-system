@@ -1,18 +1,18 @@
 {
- "ran": "2026-11-22T05:07:10",
+ "ran": "2026-11-22T06:08:57",
  "rule": "twin_tight",
  "venue": "paper-twin",
  "paper": true,
- "connected": false,
+ "connected": true,
  "halt": false,
- "equity": 9956.42221487715,
+ "equity": 9954.637699641393,
  "baseline_at": {
   "xyz:SKHX|xyz:SKHY": "2026-11-21 00:00:00",
   "xyz:KR200|xyz:EWY": "2026-11-21 00:00:00",
   "xyz:JP225|xyz:EWJ": "2026-11-21 00:00:00"
  },
  "day": "2026-11-22",
- "day_pnl": 7.0819009038550575,
+ "day_pnl": 5.297385668098286,
  "loss_stop_usd": 300.0,
  "stopped": false,
  "limits": {
@@ -27,7 +27,7 @@
   "failed_pairs": 0,
   "legged_exits": 1,
   "loss_stops": 0,
-  "reconnects": 2325,
+  "reconnects": 2332,
   "bad_messages": 0
  },
  "failed_today": 0,
@@ -65,61 +65,98 @@
   }
  ],
  "closing": [],
- "quotes": {},
+ "quotes": {
+  "xyz:EWJ": {
+   "bid": 84.448,
+   "ask": 84.535,
+   "age_ms": 3034,
+   "lag_ms": 326
+  },
+  "xyz:EWY": {
+   "bid": 125.87,
+   "ask": 125.89,
+   "age_ms": 5101,
+   "lag_ms": 334
+  },
+  "xyz:JP225": {
+   "bid": 55185.0,
+   "ask": 55196.0,
+   "age_ms": 5101,
+   "lag_ms": 334
+  },
+  "xyz:KR200": {
+   "bid": 714.81,
+   "ask": 715.9,
+   "age_ms": 5101,
+   "lag_ms": 334
+  },
+  "xyz:SKHX": {
+   "bid": 763.17,
+   "ask": 763.19,
+   "age_ms": 1012,
+   "lag_ms": 271
+  },
+  "xyz:SKHY": {
+   "bid": 107.29,
+   "ask": 107.3,
+   "age_ms": 5101,
+   "lag_ms": 334
+  }
+ },
  "last_decision": {
   "xyz:KR200|xyz:EWY": {
-   "slot": 1795313100000,
-   "now": 1795313108943,
+   "slot": 1795327500000,
+   "now": 1795327500417,
    "pair": "xyz:KR200|xyz:EWY",
    "held": true,
-   "gap": -0.010195561539529496,
+   "gap": -0.009682139005685375,
    "a": [
-    717.97,
-    718.73,
-    0
+    714.31,
+    715.51,
+    1999
    ],
    "b": [
-    126.41,
-    126.44,
-    3
+    125.74,
+    125.77,
+    1999
    ],
    "want": "hold",
    "action": "hold"
   },
   "xyz:SKHX|xyz:SKHY": {
-   "slot": 1795313100000,
-   "now": 1795313108945,
+   "slot": 1795327500000,
+   "now": 1795327500417,
    "pair": "xyz:SKHX|xyz:SKHY",
    "held": true,
-   "gap": 0.031048541032913324,
+   "gap": 0.03039556318560921,
    "a": [
-    767.77,
-    767.82,
+    761.68,
+    761.74,
     0
    ],
    "b": [
-    107.86,
-    107.88,
-    0
+    107.08,
+    107.09,
+    1999
    ],
    "want": "hold",
    "action": "hold"
   },
   "xyz:JP225|xyz:EWJ": {
-   "slot": 1795313100000,
-   "now": 1795313108941,
+   "slot": 1795327500000,
+   "now": 1795327500417,
    "pair": "xyz:JP225|xyz:EWJ",
    "held": true,
-   "gap": -0.01792768867391281,
+   "gap": -0.01937874895521574,
    "a": [
-    55203.0,
-    55424.0,
-    0
+    55185.0,
+    55196.0,
+    1999
    ],
    "b": [
-    84.502,
-    84.573,
-    1
+    84.448,
+    84.496,
+    1999
    ],
    "want": "hold",
    "action": "hold"

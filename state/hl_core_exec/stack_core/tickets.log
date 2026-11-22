@@ -202,3 +202,23 @@
   ORDER 39/41 PASS: BUY 412.627 XRP at about 0.910385, $375.65 (3.8% of equity), market IOC, reduce-only, cuts a short
   ORDER 40/41 PASS: BUY 0.310651 ZEC at about 783.42, $243.37 (2.4% of equity), market IOC, reduce-only, cuts a short
   ORDER 41/41 PASS: SELL 43719.9 kPEPE at about 0.00343, $149.96 (1.5% of equity), market IOC, reduce-only, cuts a long
+2026-11-22T05:35:16.877306 state\hl_core_exec\stack_core hlcore-2026-11-21-2026112205 paper: 19 order(s), equity $10,007.61, day loss -0.91% (new risk stops at 4.00%), 0 sent today before this
+  ORDER 1/19 PASS: SELL 283.296 TRX at about 0.304145, $86.16 (0.9% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/19 PASS: SELL 0.396906 AAVE at about 95.3825, $37.86 (0.4% of equity), market IOC, opens a short toward -0.0038
+  ORDER 3/19 PASS: SELL 0.164173 BNB at about 537.55, $88.25 (0.9% of equity), market IOC, adds to a short toward -0.1754
+  ORDER 4/19 PASS: SELL 0.00197191 BTC at about 58882.5, $116.11 (1.2% of equity), market IOC, adds to a short toward -0.2081
+  ORDER 5/19 PASS: SELL 967.912 DOGE at about 0.053859, $52.13 (0.5% of equity), market IOC, opens a short toward -0.0052
+  ORDER 6/19 PASS: SELL 0.0352347 ETH at about 1650.45, $58.15 (0.6% of equity), market IOC, opens a short toward -0.0058
+  ORDER 7/19 PASS: BUY 38.5924 GRAM at about 0.937505, $36.18 (0.4% of equity), market IOC, adds to a long toward +0.1276
+  ORDER 8/19 PASS: SELL 5.16569 LINK at about 8.50735, $43.95 (0.4% of equity), market IOC, opens a short toward -0.0044
+  ORDER 9/19 PASS: SELL 1.39246 LTC at about 39.0755, $54.41 (0.5% of equity), market IOC, opens a short toward -0.0054
+  ORDER 10/19 PASS: SELL 11.322 NEAR at about 2.86005, $32.38 (0.3% of equity), market IOC, adds to a short toward -0.0873
+  ORDER 11/19 PASS: SELL 0.0099367 PAXG at about 3528.85, $35.07 (0.4% of equity), market IOC, adds to a short toward -0.3411
+  ORDER 12/19 PASS: SELL 0.900994 SOL at about 68.8925, $62.07 (0.6% of equity), market IOC, opens a short toward -0.0062
+  ORDER 13/19 PASS: SELL 59.7576 SUI at about 0.6352, $37.96 (0.4% of equity), market IOC, opens a short toward -0.0038
+  ORDER 14/19 PASS: SELL 7.13605 UNI at about 4.5792, $32.68 (0.3% of equity), market IOC, opens a short toward -0.0033
+  ORDER 15/19 PASS: SELL 764.217 WLFI at about 0.043628, $33.34 (0.3% of equity), market IOC, adds to a short toward -0.1881
+  ORDER 16/19 PASS: SELL 413.419 XLM at about 0.12648, $52.29 (0.5% of equity), market IOC, opens a short toward -0.0052
+  ORDER 17/19 PASS: SELL 863.796 XPL at about 0.044414, $38.36 (0.4% of equity), market IOC, adds to a short toward -0.0817
+  ORDER 18/19 PASS: SELL 76.226 XRP at about 0.912925, $69.59 (0.7% of equity), market IOC, adds to a short toward -0.1432
+  ORDER 19/19 PASS: BUY 9151.6 kPEPE at about 0.003323, $30.41 (0.3% of equity), market IOC, adds to a long toward +0.0773

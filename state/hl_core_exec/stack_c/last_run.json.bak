@@ -1,15 +1,15 @@
 {
- "ran": "2026-11-20T21:23:36.235058",
+ "ran": "2026-11-22T05:33:58.758744",
  "status": "traded",
  "trigger": "schedule",
- "hedge_gap": -0.0,
+ "hedge_gap": 0.0,
  "failed": 0,
- "margin_use": 0.465,
+ "margin_use": 0.459,
  "isolated_cash": 0.0,
  "delisted_legs": [],
  "idle_cash": 0.0,
  "usdc_rates": {
-  "supply": 0.0270163973,
+  "supply": 0.0253330078,
   "borrow": 0.05
  },
  "fade_legs": 0,
@@ -20,13 +20,13 @@
  },
  "net_cap": {},
  "funding_stopped": [],
- "funding_paid": -63.32,
+ "funding_paid": -68.68,
  "notes": [
-  "funding owed for 47 coin(s), charged next pass (time budget)"
+  "funding owed for 51 coin(s), charged next pass (request budget)"
  ],
- "last_traded": "2026-11-20T21:23:36.235058",
+ "last_traded": "2026-11-22T05:33:58.758744",
  "extra_applied": {},
  "exits_due": {},
  "margin_trigger": 0.9,
- "margin_use_coinlev": 0.485
+ "margin_use_coinlev": 0.482
 }
