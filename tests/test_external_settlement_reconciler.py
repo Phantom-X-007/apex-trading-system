@@ -11,12 +11,14 @@ import pytest
 
 from apex.desk.external_settlement_reconciler import (
     CERT_PROTOCOL_VERSION,
+    DEFAULT_NOTIONAL_TOL_USD,
     EXECUTION_MODE,
     GENESIS_HASH,
     LIVE_ORDER_CAPABLE,
     PAPER_SHADOW_ONLY,
     SCHEMA_VERSION,
     STATUS_CLEAN,
+    STATUS_INCOMPLETE_EVIDENCE_HALT,
     STATUS_RECON_BREAK_HALT,
     STATUS_WARN_FEE_DRIFT,
     InternalFill,
@@ -1132,3 +1134,471 @@ def test_sub_interval_double_charge_under_distinct_funding_ids_and_cert_safety_t
         bad_cert[field_name] = bad_val
         ok, _ = verify_reconciliation_certificate(bad_cert)
         assert ok is False
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 16 Adversarial Audit Regression Tests (Findings #5, #6, #19, #20)
+# ---------------------------------------------------------------------------
+
+def test_finding_5_empty_run_and_missing_expected_venue_fail_closed():
+    """Finding #5: Empty 8-input run and omitted expected venues/accounts must fail closed."""
+    # Probe A: All 8 inputs empty -> MUST NOT certify CLEAN; openings blocked, reductions allowed.
+    empty_cert = run_full_settlement_reconciliation(
+        [], [], [], [], [], [], [], [],
+        now_ms=T_NOW_MS,
+        run_id="audit-probe-empty-run",
+    )
+    assert empty_cert["status"] == STATUS_INCOMPLETE_EVIDENCE_HALT
+    assert empty_cert["status"] != STATUS_CLEAN
+    assert empty_cert["openings_allowed"] is False
+    assert empty_cert["reductions_allowed"] is True
+    assert empty_cert["evidence_coverage"]["complete"] is False
+    assert empty_cert["evidence_coverage"]["snapshot_evidence_present"] is False
+    assert "EMPTY_SETTLEMENT_EVIDENCE" in empty_cert["break_codes"]
+    assert empty_cert["break_counts"]["halt"] >= 1
+
+    # The honest fail-closed HALT certificate itself verifies cryptographically...
+    ok_halt, reason_halt = verify_reconciliation_certificate(empty_cert, expected_prev_hash=GENESIS_HASH)
+    assert ok_halt is True
+    assert reason_halt == "OK"
+
+    # ...and forging a CLEAN status onto an empty-evidence certificate is rejected by verifier.
+    forged_clean = copy.deepcopy(empty_cert)
+    forged_clean["status"] = STATUS_CLEAN
+    forged_clean["openings_allowed"] = True
+    ok_forged, _ = verify_reconciliation_certificate(forged_clean)
+    assert ok_forged is False
+
+    # Standalone transfer/outage engine with empty balance snapshots also fails closed.
+    empty_outage = reconcile_transfers_and_outage([], [], [], [], now_ms=T_NOW_MS)
+    assert empty_outage["status"] == STATUS_INCOMPLETE_EVIDENCE_HALT
+    assert empty_outage["openings_allowed"] is False
+    assert empty_outage["reductions_allowed"] is True
+    assert any(b["code"] == "EMPTY_SETTLEMENT_EVIDENCE" for b in empty_outage["breaks"])
+
+    # Probe B: Both internal and external snapshot feeds silently omit an expected venue ("okx").
+    hl_snap = VenueBalanceSnapshot(
+        venue="hyperliquid",
+        equity_usd=Decimal("500000.00"),
+        positions={"BTC": Decimal("1.00000000")},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+        account_mode="unifiedAccount",
+        spot_usdc=Decimal("500000.00"),
+        perp_account_value=Decimal("100000.00"),
+    )
+    bn_snap = VenueBalanceSnapshot(
+        venue="binance",
+        equity_usd=Decimal("400000.00"),
+        positions={"ETH": Decimal("-10.00000000")},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+    )
+    omitted_cert = run_full_settlement_reconciliation(
+        [], [], [], [], [], [],
+        [hl_snap, bn_snap],
+        [hl_snap, bn_snap],
+        now_ms=T_NOW_MS,
+        expected_venues=["hyperliquid", "binance", "okx"],
+        run_id="audit-probe-missing-expected-venue",
+    )
+    assert omitted_cert["status"] == STATUS_INCOMPLETE_EVIDENCE_HALT
+    assert omitted_cert["status"] != STATUS_CLEAN
+    assert omitted_cert["openings_allowed"] is False
+    assert omitted_cert["reductions_allowed"] is True
+    assert "MISSING_EXPECTED_VENUE_SNAPSHOT" in omitted_cert["break_codes"]
+    assert omitted_cert["evidence_coverage"]["complete"] is False
+    assert omitted_cert["evidence_coverage"]["missing_expected_internal"] == ["okx"]
+    assert omitted_cert["evidence_coverage"]["missing_expected_venue"] == ["okx"]
+
+    # Probe C: Expected account roster detects omitted subaccount on both sides, passes when complete.
+    acct_main = VenueBalanceSnapshot(
+        venue="binance",
+        account_id="main",
+        equity_usd=Decimal("300000.00"),
+        positions={},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+    )
+    acct_sub = VenueBalanceSnapshot(
+        venue="binance",
+        account_id="sub1",
+        equity_usd=Decimal("150000.00"),
+        positions={},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+    )
+    res_acct_miss = reconcile_transfers_and_outage(
+        [], [], [acct_main], [acct_main],
+        now_ms=T_NOW_MS,
+        expected_accounts=["binance:main", "binance:sub1"],
+    )
+    assert res_acct_miss["status"] == STATUS_INCOMPLETE_EVIDENCE_HALT
+    assert res_acct_miss["openings_allowed"] is False
+    assert any(b["code"] == "MISSING_EXPECTED_ACCOUNT_SNAPSHOT" for b in res_acct_miss["breaks"])
+
+    res_acct_ok = reconcile_transfers_and_outage(
+        [], [], [acct_main, acct_sub], [acct_main, acct_sub],
+        now_ms=T_NOW_MS,
+        expected_accounts=["binance:main", "binance:sub1"],
+    )
+    assert res_acct_ok["status"] == STATUS_CLEAN
+    assert res_acct_ok["openings_allowed"] is True
+    assert res_acct_ok["evidence_coverage"]["complete"] is True
+
+    # Probe D: Explicitly empty declared expected_venues roster fails closed even with snapshots.
+    res_empty_roster = reconcile_transfers_and_outage(
+        [], [], [bn_snap], [bn_snap],
+        now_ms=T_NOW_MS,
+        expected_venues=[],
+    )
+    assert res_empty_roster["status"] == STATUS_INCOMPLETE_EVIDENCE_HALT
+    assert res_empty_roster["openings_allowed"] is False
+    assert any(b["code"] == "EMPTY_EXPECTED_ROSTER" for b in res_empty_roster["breaks"])
+
+    # Probe E: Active fill venue omitted from both snapshot feeds fails closed even without explicit roster.
+    int_fills, ven_fills, _, _, _, _, _, _ = _clean_3venue_fixture()
+    res_active_omitted = run_full_settlement_reconciliation(
+        int_fills, ven_fills, [], [], [], [],
+        [hl_snap, bn_snap],
+        [hl_snap, bn_snap],
+        now_ms=T_NOW_MS,
+    )
+    assert res_active_omitted["status"] == STATUS_INCOMPLETE_EVIDENCE_HALT
+    assert res_active_omitted["openings_allowed"] is False
+    assert "MISSING_ACTIVE_VENUE_SNAPSHOT" in res_active_omitted["break_codes"]
+    assert res_active_omitted["evidence_coverage"]["missing_active_venues"] == ["okx"]
+
+
+def test_finding_6_funding_identity_conflict_different_instrument_hour_and_interval():
+    """Finding #6: Shared settlement_id across BTC@T vs ETH@T+1h (or interval/venue mismatch) halts."""
+    # Exact audit probe: internal BTC at T and external ETH at T+1h share settlement_id, qty, and -$1 cashflow.
+    int_btc_t = InternalFundingEvent(
+        venue="hyperliquid",
+        symbol="BTC",
+        settlement_id="fnd-shared-id-001",
+        settlement_ts_ms=T_ANCHOR_MS,
+        position_qty=Decimal("1.00000000"),
+        mark_price=Decimal("100000.00"),
+        funding_rate=Decimal("0.00001000"),
+        payment_usd=Decimal("-1.00"),
+        interval_h=1,
+    )
+    ven_eth_t1 = VenueFundingEvent(
+        venue="hyperliquid",
+        symbol="ETH",
+        settlement_id="fnd-shared-id-001",
+        settlement_ts_ms=T_ANCHOR_MS + 3_600_000,
+        position_qty=Decimal("1.00000000"),
+        mark_price=Decimal("2500.00"),
+        funding_rate=Decimal("0.00040000"),
+        payment_usd=Decimal("-1.00"),
+        interval_h=1,
+    )
+    res = reconcile_funding_statements([int_btc_t], [ven_eth_t1])
+    assert res["status"] == STATUS_RECON_BREAK_HALT
+    assert res["status"] != STATUS_CLEAN
+    assert res["openings_allowed"] is False
+    assert res["reductions_allowed"] is True
+    assert res["counts"]["funding_identity_conflicts"] == 1
+    assert res["counts"]["matched_settlements"] == 0
+    conflict_breaks = [b for b in res["breaks"] if b["code"] == "FUNDING_IDENTITY_CONFLICT"]
+    assert len(conflict_breaks) == 1
+    assert conflict_breaks[0]["severity"] == "HALT"
+    assert set(conflict_breaks[0]["details"]["mismatched_fields"]) == {"symbol", "settlement_ts_ms"}
+    assert Decimal(res["totals"]["abs_discrepancy_usd"]) == Decimal("2.00")
+
+    # Interval mismatch (same venue, symbol, aligned 08:00 UTC hour, same cashflow, 1h vs 8h interval).
+    int_1h = InternalFundingEvent(
+        venue="binance",
+        symbol="BTC",
+        settlement_id="bn-fnd-interval-1",
+        settlement_ts_ms=T_ANCHOR_MS,
+        position_qty=Decimal("1.00000000"),
+        mark_price=Decimal("100000.00"),
+        funding_rate=Decimal("0.00001000"),
+        payment_usd=Decimal("-1.00"),
+        interval_h=1,
+    )
+    ven_8h = VenueFundingEvent(
+        venue="binance",
+        symbol="BTC",
+        settlement_id="bn-fnd-interval-1",
+        settlement_ts_ms=T_ANCHOR_MS,
+        position_qty=Decimal("1.00000000"),
+        mark_price=Decimal("100000.00"),
+        funding_rate=Decimal("0.00001000"),
+        payment_usd=Decimal("-1.00"),
+        interval_h=8,
+    )
+    res_int = reconcile_funding_statements([int_1h], [ven_8h])
+    assert res_int["status"] == STATUS_RECON_BREAK_HALT
+    assert res_int["openings_allowed"] is False
+    assert any(
+        b["code"] == "FUNDING_IDENTITY_CONFLICT" and "interval_h" in b["details"]["mismatched_fields"]
+        for b in res_int["breaks"]
+    )
+
+    # Venue mismatch sharing the same settlement_id also flags FUNDING_IDENTITY_CONFLICT.
+    ven_other_venue = VenueFundingEvent(
+        venue="binance",
+        symbol="BTC",
+        settlement_id="fnd-shared-id-001",
+        settlement_ts_ms=T_ANCHOR_MS,
+        position_qty=Decimal("1.00000000"),
+        mark_price=Decimal("100000.00"),
+        funding_rate=Decimal("0.00001000"),
+        payment_usd=Decimal("-1.00"),
+        interval_h=8,
+    )
+    res_venue = reconcile_funding_statements([int_btc_t], [ven_other_venue])
+    assert res_venue["status"] == STATUS_RECON_BREAK_HALT
+    assert any(
+        b["code"] == "FUNDING_IDENTITY_CONFLICT" and "venue" in b["details"]["mismatched_fields"]
+        for b in res_venue["breaks"]
+    )
+
+
+def test_finding_19_fill_identity_conflicts_and_material_dollar_notional_drift():
+    """Finding #19: Contradictory fill IDs halt; $5,000 notional drift (<1bp) is reported & halts."""
+    # Probe A: Same trade_id with different cloid/client_id -> FILL_IDENTITY_CONFLICT (not CLEAN).
+    res_cloid_conflict = reconcile_fills_and_fees(
+        [
+            InternalFill(
+                venue="hyperliquid",
+                symbol="BTC",
+                side="buy",
+                qty=Decimal("1.00000000"),
+                price=Decimal("100000.00"),
+                ts_ms=T_ANCHOR_MS - 10_000,
+                trade_id="hl-tr-same-1",
+                cloid="cid-internal-aaa",
+                modeled_fee_bp=Decimal("1.50"),
+                liquidity="maker",
+            )
+        ],
+        [
+            VenueFill(
+                venue="hyperliquid",
+                symbol="BTC",
+                side="buy",
+                qty=Decimal("1.00000000"),
+                price=Decimal("100000.00"),
+                ts_ms=T_ANCHOR_MS - 10_000,
+                trade_id="hl-tr-same-1",
+                cloid="cid-external-bbb",
+                realized_fee_bp=Decimal("1.50"),
+                liquidity="maker",
+            )
+        ],
+    )
+    assert res_cloid_conflict["status"] == STATUS_RECON_BREAK_HALT
+    assert res_cloid_conflict["status"] != STATUS_CLEAN
+    assert res_cloid_conflict["openings_allowed"] is False
+    assert res_cloid_conflict["reductions_allowed"] is True
+    assert res_cloid_conflict["counts"]["fill_identity_conflicts"] == 1
+    assert any(
+        b["code"] == "FILL_IDENTITY_CONFLICT"
+        and b["details"]["conflict_type"] == "cloid_mismatch_on_trade_id"
+        for b in res_cloid_conflict["breaks"]
+    )
+
+    # Probe B: Same client_id/cloid with conflicting explicit trade_ids -> FILL_IDENTITY_CONFLICT (not CLEAN).
+    res_tid_conflict = reconcile_fills_and_fees(
+        [
+            {
+                "venue": "binance",
+                "symbol": "BTC",
+                "side": "buy",
+                "qty": "1.00000000",
+                "price": "100000.00",
+                "ts_ms": T_ANCHOR_MS - 10_000,
+                "trade_id": "bn-tr-internal-111",
+                "client_id": "cid-shared-999",
+                "modeled_fee_bp": "2.00",
+                "liquidity": "maker",
+            }
+        ],
+        [
+            {
+                "venue": "binance",
+                "symbol": "BTC",
+                "side": "buy",
+                "qty": "1.00000000",
+                "price": "100000.00",
+                "ts_ms": T_ANCHOR_MS - 10_000,
+                "trade_id": "bn-tr-external-222",
+                "client_id": "cid-shared-999",
+                "realized_fee_bp": "2.00",
+                "liquidity": "maker",
+            }
+        ],
+    )
+    assert res_tid_conflict["status"] == STATUS_RECON_BREAK_HALT
+    assert res_tid_conflict["status"] != STATUS_CLEAN
+    assert res_tid_conflict["openings_allowed"] is False
+    assert res_tid_conflict["reductions_allowed"] is True
+    assert res_tid_conflict["counts"]["matched_groups"] == 0
+    assert res_tid_conflict["counts"]["fill_identity_conflicts"] == 1
+    assert any(
+        b["code"] == "FILL_IDENTITY_CONFLICT"
+        and b["details"]["conflict_type"] == "trade_id_mismatch_on_cloid"
+        for b in res_tid_conflict["breaks"]
+    )
+
+    # Probe C: 1,000 units at $99,995 internally vs $100,000 externally -> 0.50 bp (< 1 bp),
+    # yet EXACT $5,000.00 notional drift MUST be reported and MUST halt!
+    res_drift = reconcile_fills_and_fees(
+        [
+            InternalFill(
+                venue="hyperliquid",
+                symbol="BTC",
+                side="buy",
+                qty=Decimal("1000.00000000"),
+                price=Decimal("99995.00"),
+                ts_ms=T_ANCHOR_MS - 10_000,
+                trade_id="hl-tr-notional-drift",
+                cloid="cid-notional-drift",
+                modeled_fee_bp=Decimal("1.50"),
+                liquidity="maker",
+            )
+        ],
+        [
+            VenueFill(
+                venue="hyperliquid",
+                symbol="BTC",
+                side="buy",
+                qty=Decimal("1000.00000000"),
+                price=Decimal("100000.00"),
+                ts_ms=T_ANCHOR_MS - 10_000,
+                trade_id="hl-tr-notional-drift",
+                cloid="cid-notional-drift",
+                realized_fee_bp=Decimal("1.50"),
+                liquidity="maker",
+            )
+        ],
+    )
+    assert DEFAULT_NOTIONAL_TOL_USD == Decimal("1.00")
+    assert res_drift["status"] == STATUS_RECON_BREAK_HALT
+    assert res_drift["status"] != STATUS_CLEAN
+    assert res_drift["openings_allowed"] is False
+    assert res_drift["reductions_allowed"] is True
+    assert res_drift["totals"]["fill_notional_discrepancy_usd"] == "5000.00"
+    assert res_drift["matched_fills"][0]["abs_notional_discrepancy_usd"] == "5000.00"
+    assert res_drift["matched_fills"][0]["notional_diff_usd"] == "-5000.00"
+    assert res_drift["matched_fills"][0]["price_rel_diff_bp"] == "0.5000"
+    notional_breaks = [b for b in res_drift["breaks"] if b["code"] == "FILL_NOTIONAL_MISMATCH"]
+    assert len(notional_breaks) == 1
+    assert notional_breaks[0]["severity"] == "HALT"
+    assert notional_breaks[0]["discrepancy_usd"] == "5000.00"
+
+    # Even if notional_tol_usd is raised above $5,000, exact $5,000.00 notional discrepancy is STILL reported (never $0.00).
+    res_drift_high_tol = reconcile_fills_and_fees(
+        [
+            InternalFill(
+                venue="hyperliquid",
+                symbol="BTC",
+                side="buy",
+                qty=Decimal("1000.00000000"),
+                price=Decimal("99995.00"),
+                ts_ms=T_ANCHOR_MS - 10_000,
+                trade_id="hl-tr-notional-drift",
+                cloid="cid-notional-drift",
+                modeled_fee_bp=Decimal("1.50"),
+                liquidity="maker",
+            )
+        ],
+        [
+            VenueFill(
+                venue="hyperliquid",
+                symbol="BTC",
+                side="buy",
+                qty=Decimal("1000.00000000"),
+                price=Decimal("100000.00"),
+                ts_ms=T_ANCHOR_MS - 10_000,
+                trade_id="hl-tr-notional-drift",
+                cloid="cid-notional-drift",
+                realized_fee_bp=Decimal("1.50"),
+                liquidity="maker",
+            )
+        ],
+        notional_tol_usd=Decimal("10000.00"),
+    )
+    assert res_drift_high_tol["totals"]["fill_notional_discrepancy_usd"] == "5000.00"
+
+
+def test_finding_20_missing_unified_account_evidence_fails_closed_and_checks_equity():
+    """Finding #20: Unified-account mode with missing perp_account_value/spot_usdc fails closed & flags equity mismatch."""
+    # Exact audit probe: matching snapshots with $10,500 equity, $10,000 spot_usdc, perp_account_value=None.
+    missing_perp_snap = VenueBalanceSnapshot(
+        venue="hyperliquid",
+        equity_usd=Decimal("10500.00"),
+        positions={"BTC": Decimal("0.10000000")},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+        account_mode="unifiedAccount",
+        spot_usdc=Decimal("10000.00"),
+        perp_account_value=None,
+    )
+    res = reconcile_transfers_and_outage(
+        [], [], [missing_perp_snap], [missing_perp_snap], now_ms=T_NOW_MS
+    )
+    assert res["status"] == STATUS_RECON_BREAK_HALT
+    assert res["status"] != STATUS_CLEAN
+    assert res["openings_allowed"] is False
+    assert res["reductions_allowed"] is True
+    codes = {b["code"] for b in res["breaks"]}
+    assert "MISSING_UNIFIED_ACCOUNT_EVIDENCE" in codes
+    assert "UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH" in codes
+    inv_breaks = [b for b in res["breaks"] if b["code"] == "UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH"]
+    assert all(b["discrepancy_usd"] == "500.00" for b in inv_breaks)
+    assert res["venues"][0]["status"] == STATUS_RECON_BREAK_HALT
+
+    # Also verify via full settlement reconciliation end-to-end certificate.
+    cert = run_full_settlement_reconciliation(
+        [], [], [], [], [], [],
+        [missing_perp_snap],
+        [missing_perp_snap],
+        now_ms=T_NOW_MS,
+        expected_venues=["hyperliquid"],
+    )
+    assert cert["status"] == STATUS_RECON_BREAK_HALT
+    assert cert["openings_allowed"] is False
+    assert cert["reductions_allowed"] is True
+    assert "MISSING_UNIFIED_ACCOUNT_EVIDENCE" in cert["break_codes"]
+    assert "UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH" in cert["break_codes"]
+
+    # Even when equity == spot_usdc ($10,000), missing perp_account_value STILL fails closed!
+    missing_perp_eq_match = VenueBalanceSnapshot(
+        venue="hyperliquid",
+        equity_usd=Decimal("10000.00"),
+        positions={},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+        account_mode="unifiedAccount",
+        spot_usdc=Decimal("10000.00"),
+        perp_account_value=None,
+    )
+    res_eq_match = reconcile_transfers_and_outage(
+        [], [], [missing_perp_eq_match], [missing_perp_eq_match], now_ms=T_NOW_MS
+    )
+    assert res_eq_match["status"] == STATUS_RECON_BREAK_HALT
+    assert res_eq_match["openings_allowed"] is False
+    assert any(
+        b["code"] == "MISSING_UNIFIED_ACCOUNT_EVIDENCE"
+        and b["details"]["missing_fields"] == ["perp_account_value"]
+        for b in res_eq_match["breaks"]
+    )
+
+    # Missing spot_usdc with perp_account_value > equity_usd flags BOTH missing evidence AND equity breach.
+    missing_spot_snap = VenueBalanceSnapshot(
+        venue="hyperliquid",
+        equity_usd=Decimal("10000.00"),
+        positions={},
+        snapshot_ts_ms=T_NOW_MS - 5_000,
+        account_mode="unifiedAccount",
+        spot_usdc=None,
+        perp_account_value=Decimal("12000.00"),
+    )
+    res_miss_spot = reconcile_transfers_and_outage(
+        [], [], [missing_spot_snap], [missing_spot_snap], now_ms=T_NOW_MS
+    )
+    assert res_miss_spot["status"] == STATUS_RECON_BREAK_HALT
+    miss_spot_codes = {b["code"] for b in res_miss_spot["breaks"]}
+    assert "MISSING_UNIFIED_ACCOUNT_EVIDENCE" in miss_spot_codes
+    assert "UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH" in miss_spot_codes
+

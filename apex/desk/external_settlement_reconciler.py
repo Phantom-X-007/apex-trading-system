@@ -60,11 +60,23 @@ Formal Mathematical Specification & Invariants (`docs/GROUND_TRUTH.md` §0, §1,
   - Canonical matching: exact `(venue, trade_id)` deduplication first
     (identical reconnect replays are idempotently deduplicated; conflicting
     payloads under the same `(venue, trade_id)` trigger `RECON_BREAK_HALT`),
-    followed by `(venue, trade_id)` match and `(venue, cloid)` aggregated
-    partial-fill match.
+    followed by `(venue, trade_id)` match requiring explicit `cloid`/`client_id`
+    agreement whenever both sides provide it (`FILL_IDENTITY_CONFLICT` on
+    disagreement), and `(venue, cloid)` aggregated partial-fill match ONLY when
+    internal `trade_id` is absent/blank (conflicting explicit `trade_id`s under
+    the same `cloid` trigger `FILL_IDENTITY_CONFLICT`).
+  - Exact dollar notional drift: ``|int_qty * int_price - ext_qty * ext_price|``
+    is ALWAYS computed and reported unconditionally in exact `Decimal` USD;
+    drift exceeding ``notional_tol_usd`` (default ``$1.00``) triggers
+    ``FILL_NOTIONAL_MISMATCH`` -> ``RECON_BREAK_HALT`` even if relative price
+    difference is below ``1.00 bp``.
 - **Funding Equations & Venue-Clock Normalization:**
   - Sign convention (`docs/GROUND_TRUTH.md` §1.1): **positive funding rate =
     long pays, short receives**.
+  - Strict funding identity check: matching by `settlement_id` (or slot) MUST
+    verify exact equality of `(venue, symbol, settlement_ts_ms, interval_h)`
+    BEFORE comparing position quantity or cashflow; any mismatch triggers
+    `FUNDING_IDENTITY_CONFLICT` -> `RECON_BREAK_HALT`.
   - For signed base position ``q_signed`` (`> 0` long, `< 0` short) at mark
     price ``P_mark > 0`` and per-interval rate ``r``:
     ``expected_payment_usd = -(q_signed * P_mark * r)``.
@@ -88,8 +100,17 @@ Formal Mathematical Specification & Invariants (`docs/GROUND_TRUTH.md` §0, §1,
     - Position: ``|internal_qty - venue_qty| <= 1e-6`` base units per
       `(venue, symbol)`.
     - Hyperliquid `unifiedAccount` invariant (`docs/GROUND_TRUTH.md` §1.1):
-      equity equals `spot_usdc` (NEVER `spot_usdc + perp_account_value`), and
-      `spot_usdc + $1.00 >= perp_account_value`.
+      BOTH `spot_usdc` AND `perp_account_value` are REQUIRED (missing either
+      triggers `MISSING_UNIFIED_ACCOUNT_EVIDENCE` fail-closed halt), equity
+      equals `spot_usdc` (NEVER `spot_usdc + perp_account_value`), and
+      `spot_usdc + $1.00 >= perp_account_value` (checked independently against
+      any supplied component so mismatches are never suppressed).
+    - Roster & non-empty snapshot completeness: empty reconciliation runs with
+      zero balance snapshots on either/both sides, or omission of any declared
+      `expected_venues` / `expected_accounts` (or active fill/funding/transfer
+      venue) from either snapshot feed, fail closed to
+      `INCOMPLETE_EVIDENCE_HALT` (`openings_allowed = False`,
+      `reductions_allowed = True`).
 - **Fail-Closed Clock, Freshness, Security & Execution Boundaries:**
   - Pure Python stdlib ONLY: zero network calls, zero disk I/O, zero ambient
     wall-clock reads (`now_ms` is always explicit), zero signing/secret reads.
@@ -132,6 +153,7 @@ __all__ = [
     "GENESIS_HASH",
     "STATUS_CLEAN",
     "STATUS_WARN_FEE_DRIFT",
+    "STATUS_INCOMPLETE_EVIDENCE_HALT",
     "STATUS_RECON_BREAK_HALT",
     "USD_QUANT",
     "QTY_QUANT",
@@ -143,6 +165,7 @@ __all__ = [
     "DEFAULT_EQUITY_TOL_USD",
     "DEFAULT_QTY_TOL",
     "DEFAULT_USD_TOL",
+    "DEFAULT_NOTIONAL_TOL_USD",
     "DEFAULT_PRICE_TOL_REL",
     "DEFAULT_MAX_SNAPSHOT_AGE_MS",
     "DEFAULT_MAX_CLOCK_SKEW_MS",
@@ -186,12 +209,19 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 STATUS_CLEAN: str = "CLEAN"
 STATUS_WARN_FEE_DRIFT: str = "WARN_FEE_DRIFT"
+STATUS_INCOMPLETE_EVIDENCE_HALT: str = "INCOMPLETE_EVIDENCE_HALT"
 STATUS_RECON_BREAK_HALT: str = "RECON_BREAK_HALT"
+
+_HALT_STATUSES = frozenset({
+    STATUS_INCOMPLETE_EVIDENCE_HALT,
+    STATUS_RECON_BREAK_HALT,
+})
 
 _STATUS_RANK: Dict[str, int] = {
     STATUS_CLEAN: 0,
     STATUS_WARN_FEE_DRIFT: 1,
-    STATUS_RECON_BREAK_HALT: 2,
+    STATUS_INCOMPLETE_EVIDENCE_HALT: 2,
+    STATUS_RECON_BREAK_HALT: 3,
 }
 
 # Fixed-point accounting grids (28-digit Decimal context, ROUND_HALF_UP).
@@ -215,6 +245,7 @@ DEFAULT_MAX_TRANSIT_SLA_MS: int = 1_800_000        # 30 minutes
 DEFAULT_EQUITY_TOL_USD = Decimal("1.00")           # $1.00 post-outage equity break tolerance
 DEFAULT_QTY_TOL = Decimal("0.000001")              # 1e-6 base-asset position break tolerance
 DEFAULT_USD_TOL = Decimal("0.01")                  # $0.01 cent-exact cashflow tolerance
+DEFAULT_NOTIONAL_TOL_USD = Decimal("1.00")         # $1.00 absolute dollar fill notional drift tolerance
 DEFAULT_PRICE_TOL_REL = Decimal("0.0001")          # 1.00 bp execution price tolerance
 DEFAULT_MAX_SNAPSHOT_AGE_MS: int = 300_000         # 5 minutes post-outage snapshot freshness
 DEFAULT_MAX_CLOCK_SKEW_MS: int = 5_000             # 5 seconds (GROUND_TRUTH.md §0.2 / AGENTS.md §4)
@@ -1115,6 +1146,7 @@ class VenueBalanceSnapshot:
     spot_usdc: Optional[Decimal] = None
     perp_account_value: Optional[Decimal] = None
     clock_skew_ms: Optional[int] = None
+    account_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         assert_no_secrets(self)
@@ -1152,6 +1184,13 @@ class VenueBalanceSnapshot:
                 f"VenueBalanceSnapshot({venue}).clock_skew_ms",
                 allow_negative=True,
             )
+        acct_id = (
+            self.account_id.strip()
+            if isinstance(self.account_id, str) and self.account_id.strip()
+            else None
+        )
+        if self.account_id is not None and acct_id is None:
+            raise ValueError(f"VenueBalanceSnapshot({venue}).account_id must be non-empty string or None")
 
         object.__setattr__(self, "venue", venue)
         object.__setattr__(self, "equity_usd", equity_usd)
@@ -1161,11 +1200,24 @@ class VenueBalanceSnapshot:
         object.__setattr__(self, "spot_usdc", spot_usdc)
         object.__setattr__(self, "perp_account_value", perp_val)
         object.__setattr__(self, "clock_skew_ms", skew)
+        object.__setattr__(self, "account_id", acct_id)
 
 
 # ---------------------------------------------------------------------------
 # Input Coercers (Accept Immutable Dataclasses OR Validated Dicts)
 # ---------------------------------------------------------------------------
+
+def _extract_cloid_from_mapping(item: Mapping[str, Any], label: str) -> Optional[str]:
+    raw_cloid = item.get("cloid")
+    raw_client_id = item.get("client_id")
+    if raw_cloid is not None and raw_client_id is not None:
+        c1 = _require_non_empty_str(raw_cloid, f"{label}.cloid")
+        c2 = _require_non_empty_str(raw_client_id, f"{label}.client_id")
+        if c1 != c2:
+            raise ValueError(f"{label}: conflicting cloid ({c1!r}) and client_id ({c2!r})")
+        return c1
+    return raw_cloid if raw_cloid is not None else raw_client_id
+
 
 def _coerce_internal_fill(item: Union[InternalFill, Mapping[str, Any]]) -> InternalFill:
     assert_no_secrets(item)
@@ -1180,7 +1232,7 @@ def _coerce_internal_fill(item: Union[InternalFill, Mapping[str, Any]]) -> Inter
         qty=item["qty"],
         price=item["price"],
         ts_ms=item["ts_ms"],
-        cloid=item.get("cloid"),
+        cloid=_extract_cloid_from_mapping(item, "InternalFill"),
         trade_id=item.get("trade_id"),
         modeled_fee_usd=item.get("modeled_fee_usd", item.get("fee_usd")),
         modeled_fee_bp=item.get("modeled_fee_bp", item.get("fee_bp")),
@@ -1203,7 +1255,7 @@ def _coerce_venue_fill(item: Union[VenueFill, Mapping[str, Any]]) -> VenueFill:
         price=item["price"],
         ts_ms=item["ts_ms"],
         trade_id=item["trade_id"],
-        cloid=item.get("cloid"),
+        cloid=_extract_cloid_from_mapping(item, "VenueFill"),
         realized_fee_usd=item.get("realized_fee_usd", item.get("fee_usd")),
         realized_fee_bp=item.get("realized_fee_bp", item.get("fee_bp")),
         liquidity=item.get("liquidity", "taker"),
@@ -1287,12 +1339,72 @@ def _coerce_venue_receipt(item: Union[VenueTransferReceipt, Mapping[str, Any]]) 
     )
 
 
+def _snap_label(venue: str, account_id: Optional[str]) -> str:
+    return f"{venue}:{account_id}" if account_id is not None else venue
+
+
+def _is_unified_account_mode(account_mode: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "", account_mode.strip().lower())
+    return norm == "unifiedaccount"
+
+
+def _parse_account_key(raw: Any, name: str) -> Tuple[str, Optional[str]]:
+    if isinstance(raw, str):
+        text = _require_non_empty_str(raw, name)
+        if ":" in text:
+            v_raw, a_raw = text.split(":", 1)
+            return _normalize_venue(v_raw, f"{name}.venue"), _require_non_empty_str(a_raw, f"{name}.account_id")
+        return _normalize_venue(text, name), None
+    if isinstance(raw, (tuple, list)) and len(raw) == 2:
+        v = _normalize_venue(raw[0], f"{name}[0]")
+        a = _require_non_empty_str(raw[1], f"{name}[1]") if raw[1] is not None else None
+        return v, a
+    if isinstance(raw, Mapping):
+        v = _normalize_venue(raw["venue"], f"{name}.venue")
+        raw_a = raw.get("account_id")
+        a = _require_non_empty_str(raw_a, f"{name}.account_id") if raw_a is not None else None
+        return v, a
+    raise TypeError(f"{name}: expected venue string, (venue, account_id), or mapping, got {type(raw).__name__}")
+
+
+def _normalize_expected_roster(
+    expected_venues: Optional[Iterable[str]],
+    expected_accounts: Optional[Iterable[Any]],
+) -> Tuple[Tuple[str, ...], Tuple[Tuple[str, Optional[str]], ...], bool]:
+    """Normalize declared expected venue/account rosters; returns (venues, accounts, empty_declared_roster)."""
+    assert_no_secrets(expected_venues, _path="$.expected_venues")
+    assert_no_secrets(expected_accounts, _path="$.expected_accounts")
+
+    venues_set: Set[str] = set()
+    accounts_set: Set[Tuple[str, Optional[str]]] = set()
+    roster_supplied = (expected_venues is not None) or (expected_accounts is not None)
+
+    if expected_venues is not None:
+        if isinstance(expected_venues, (str, bytes, bytearray)):
+            raise TypeError("expected_venues must be an iterable of venue strings, not a bare string")
+        for idx, raw_v in enumerate(expected_venues):
+            venues_set.add(_normalize_venue(raw_v, f"expected_venues[{idx}]"))
+
+    if expected_accounts is not None:
+        if isinstance(expected_accounts, (str, bytes, bytearray)):
+            raise TypeError("expected_accounts must be an iterable of account specs, not a bare string")
+        for idx, raw_a in enumerate(expected_accounts):
+            v, a = _parse_account_key(raw_a, f"expected_accounts[{idx}]")
+            if a is None:
+                venues_set.add(v)
+            else:
+                accounts_set.add((v, a))
+
+    empty_declared = roster_supplied and (len(venues_set) == 0 and len(accounts_set) == 0)
+    return tuple(sorted(venues_set)), tuple(sorted(accounts_set, key=lambda x: (x[0], x[1] or ""))), empty_declared
+
+
 def _coerce_balance_snapshots(
     raw: Union[Sequence[Union[VenueBalanceSnapshot, Mapping[str, Any]]], Mapping[str, Any]],
     side_label: str,
-) -> Dict[str, VenueBalanceSnapshot]:
+) -> Dict[Tuple[str, Optional[str]], VenueBalanceSnapshot]:
     assert_no_secrets(raw)
-    out: Dict[str, VenueBalanceSnapshot] = {}
+    out: Dict[Tuple[str, Optional[str]], VenueBalanceSnapshot] = {}
     items: List[Tuple[Optional[str], Any]] = []
     if isinstance(raw, Mapping):
         for k, v in raw.items():
@@ -1304,16 +1416,23 @@ def _coerce_balance_snapshots(
         raise TypeError(f"{side_label} must be a sequence or venue->snapshot mapping")
 
     for map_key, item in items:
+        key_venue: Optional[str] = None
+        key_acct: Optional[str] = None
+        if map_key is not None:
+            key_venue, key_acct = _parse_account_key(map_key, f"{side_label} key")
+
         if isinstance(item, VenueBalanceSnapshot):
             snap = item
-            if map_key is not None and _normalize_venue(map_key) != snap.venue:
+            if key_venue is not None and (key_venue != snap.venue or (key_acct is not None and key_acct != snap.account_id)):
                 raise ValueError(
-                    f"{side_label}: mapping key {map_key!r} does not match snapshot.venue {snap.venue!r}"
+                    f"{side_label}: mapping key {map_key!r} does not match snapshot "
+                    f"{_snap_label(snap.venue, snap.account_id)!r}"
                 )
         elif isinstance(item, Mapping):
-            venue_val = item.get("venue", map_key)
+            venue_val = item.get("venue", key_venue)
             if venue_val is None:
                 raise ValueError(f"{side_label}: snapshot missing 'venue'")
+            acct_val = item.get("account_id", key_acct)
             snap = VenueBalanceSnapshot(
                 venue=venue_val,
                 equity_usd=item["equity_usd"],
@@ -1323,13 +1442,22 @@ def _coerce_balance_snapshots(
                 spot_usdc=item.get("spot_usdc"),
                 perp_account_value=item.get("perp_account_value"),
                 clock_skew_ms=item.get("clock_skew_ms"),
+                account_id=acct_val,
             )
+            if key_venue is not None and (key_venue != snap.venue or (key_acct is not None and key_acct != snap.account_id)):
+                raise ValueError(
+                    f"{side_label}: mapping key {map_key!r} does not match snapshot "
+                    f"{_snap_label(snap.venue, snap.account_id)!r}"
+                )
         else:
             raise TypeError(f"{side_label}: expected VenueBalanceSnapshot or mapping, got {type(item).__name__}")
 
-        if snap.venue in out:
-            raise ValueError(f"{side_label}: duplicate snapshot for venue {snap.venue!r}")
-        out[snap.venue] = snap
+        snap_key = (snap.venue, snap.account_id)
+        if snap_key in out:
+            raise ValueError(
+                f"{side_label}: duplicate snapshot for {_snap_label(snap.venue, snap.account_id)!r}"
+            )
+        out[snap_key] = snap
     return out
 
 
@@ -1373,6 +1501,7 @@ def reconcile_fills_and_fees(
     fee_drift_halt_bp: DecimalLike = DEFAULT_FEE_DRIFT_HALT_BP,
     qty_tol: DecimalLike = DEFAULT_QTY_TOL,
     usd_tol: DecimalLike = DEFAULT_USD_TOL,
+    notional_tol_usd: DecimalLike = DEFAULT_NOTIONAL_TOL_USD,
     price_tol_rel: DecimalLike = DEFAULT_PRICE_TOL_REL,
     now_ms: Optional[int] = None,
     max_clock_skew_ms: int = DEFAULT_MAX_CLOCK_SKEW_MS,
@@ -1384,7 +1513,10 @@ def reconcile_fills_and_fees(
       - Missing external fills (exchange filled during disconnect -> unknown position)
       - Ghost internal fills (internal OMS booked fill unconfirmed by venue)
       - Duplicate venue trade IDs (idempotent dedup if identical; hard halt if conflicting)
-      - Qty, price/notional, side, and symbol mismatches
+      - Identity conflicts: conflicting `cloid`/`client_id` on matching `trade_id`, or
+        conflicting explicit `trade_id`s on shared `cloid`/`client_id`
+      - Qty, price, exact dollar notional drift (independent of relative-price bp gate),
+        side, and symbol mismatches
       - Realized-vs-modeled fee-tier and maker/VIP rebate drift in exact Decimal bps
       - Future timestamps past `now_ms + max_clock_skew_ms` when `now_ms` is provided
     """
@@ -1398,6 +1530,7 @@ def reconcile_fills_and_fees(
         raise ValueError(f"fee_drift_warn_bp ({warn_bp}) cannot exceed fee_drift_halt_bp ({halt_bp})")
     q_tol = _to_nonneg_decimal(qty_tol, "qty_tol")
     u_tol = _to_nonneg_decimal(usd_tol, "usd_tol")
+    n_tol = _to_nonneg_decimal(notional_tol_usd, "notional_tol_usd")
     p_tol_rel = _to_nonneg_decimal(price_tol_rel, "price_tol_rel")
     skew_limit = _require_int(max_clock_skew_ms, "max_clock_skew_ms")
     ref_now_ms: Optional[int] = _require_int(now_ms, "now_ms") if now_ms is not None else None
@@ -1508,10 +1641,11 @@ def reconcile_fills_and_fees(
             seen_internal_tids[k] = inf
         dedup_internal.append(inf)
 
-    # 3. Canonical matching: Pass 1 by (venue, trade_id); Pass 2 by (venue, cloid).
+    # 3. Canonical matching: Pass 1 by (venue, trade_id); Pass 2 by (venue, cloid) ONLY when internal trade_id is absent.
     matched_venue_tids: Set[Tuple[str, str]] = set()
     matched_internal_indices: Set[int] = set()
     match_groups: List[Tuple[str, str, List[InternalFill], List[VenueFill]]] = []
+    fill_identity_conflicts = 0
 
     for idx, inf in enumerate(dedup_internal):
         if inf.trade_id is not None:
@@ -1521,19 +1655,77 @@ def reconcile_fills_and_fees(
                 matched_venue_tids.add(k)
                 match_groups.append(("trade_id", f"{inf.venue}:{inf.trade_id}", [inf], [dedup_venue_by_tid[k]]))
 
+    # Detect explicit conflicting trade_ids sharing the same (venue, cloid) before Pass 2 aggregation.
+    all_venue_by_cloid: Dict[Tuple[str, str], List[VenueFill]] = {}
+    for k in sorted(dedup_venue_by_tid):
+        vf = dedup_venue_by_tid[k]
+        if vf.cloid is not None:
+            all_venue_by_cloid.setdefault((vf.venue, vf.cloid), []).append(vf)
+
+    unmatched_explicit_tid_by_cloid: Dict[Tuple[str, str], List[InternalFill]] = {}
+    for idx, inf in enumerate(dedup_internal):
+        if idx in matched_internal_indices:
+            continue
+        if inf.trade_id is not None and inf.cloid is not None:
+            unmatched_explicit_tid_by_cloid.setdefault((inf.venue, inf.cloid), []).append(inf)
+
+    conflicting_cloids: Set[Tuple[str, str]] = set()
+    for ck in sorted(unmatched_explicit_tid_by_cloid):
+        ven_with_cloid = all_venue_by_cloid.get(ck)
+        if not ven_with_cloid:
+            continue
+        int_list = unmatched_explicit_tid_by_cloid[ck]
+        int_tids = sorted({f.trade_id for f in int_list if f.trade_id is not None})
+        ven_tids = sorted({f.trade_id for f in ven_with_cloid})
+        conflicting_cloids.add(ck)
+        fill_identity_conflicts += 1
+        venue_name, cloid_val = ck
+        conflict_sym = sorted({f.symbol for f in ven_with_cloid})[0]
+        conflict_notional = _ZERO
+        for f in int_list:
+            conflict_notional = _dec_add(conflict_notional, f.notional_usd)
+        breaks.append(
+            ReconciliationBreak(
+                code="FILL_IDENTITY_CONFLICT",
+                severity="HALT",
+                category="fills",
+                venue=venue_name,
+                symbol=conflict_sym,
+                entity_id=f"{venue_name}:{cloid_val}",
+                message=(
+                    f"Fill identity conflict on {venue_name}:{cloid_val}: shared cloid/client_id has "
+                    f"conflicting explicit trade_id(s) (internal={int_tids} vs venue={ven_tids}); "
+                    f"cloid aggregation refused"
+                ),
+                discrepancy_usd=conflict_notional,
+                details={
+                    "conflict_type": "trade_id_mismatch_on_cloid",
+                    "cloid": cloid_val,
+                    "internal_trade_ids": int_tids,
+                    "venue_trade_ids": ven_tids,
+                },
+            )
+        )
+        status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+
+    # Pass 2: cloid/client_id aggregation strictly ONLY when internal trade_id is absent/blank.
     unmatched_internal_by_cloid: Dict[Tuple[str, str], List[int]] = {}
     for idx, inf in enumerate(dedup_internal):
         if idx in matched_internal_indices:
             continue
-        if inf.cloid is not None:
-            unmatched_internal_by_cloid.setdefault((inf.venue, inf.cloid), []).append(idx)
+        if inf.trade_id is None and inf.cloid is not None:
+            ck = (inf.venue, inf.cloid)
+            if ck not in conflicting_cloids:
+                unmatched_internal_by_cloid.setdefault(ck, []).append(idx)
 
     unmatched_venue_by_cloid: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
     for k, vf in dedup_venue_by_tid.items():
         if k in matched_venue_tids:
             continue
         if vf.cloid is not None:
-            unmatched_venue_by_cloid.setdefault((vf.venue, vf.cloid), []).append(k)
+            ck = (vf.venue, vf.cloid)
+            if ck not in conflicting_cloids:
+                unmatched_venue_by_cloid.setdefault(ck, []).append(k)
 
     for ck in sorted(set(unmatched_internal_by_cloid) & set(unmatched_venue_by_cloid)):
         int_idxs = unmatched_internal_by_cloid[ck]
@@ -1551,7 +1743,7 @@ def reconcile_fills_and_fees(
             )
         )
 
-    # 4. Evaluate matched groups for symbol/side/qty/price/fee-drift.
+    # 4. Evaluate matched groups for identity, symbol/side/qty/price/notional/fee-drift.
     matched_records: List[Dict[str, Any]] = []
     total_int_notional_usd = _ZERO
     total_notional_usd = _ZERO
@@ -1586,6 +1778,37 @@ def reconcile_fills_and_fees(
         int_sides = sorted({f.side for f in int_group})
         ven_sides = sorted({f.side for f in ven_group})
         primary_sym = ven_symbols[0]
+        group_identity_conflict = False
+
+        # Strict identity check: when matched by trade_id and both sides provide cloid/client_id, they MUST agree.
+        if match_by == "trade_id":
+            inf0 = int_group[0]
+            vf0 = ven_group[0]
+            if inf0.cloid is not None and vf0.cloid is not None and inf0.cloid != vf0.cloid:
+                group_identity_conflict = True
+                fill_identity_conflicts += 1
+                breaks.append(
+                    ReconciliationBreak(
+                        code="FILL_IDENTITY_CONFLICT",
+                        severity="HALT",
+                        category="fills",
+                        venue=venue,
+                        symbol=primary_sym,
+                        entity_id=match_key,
+                        message=(
+                            f"Fill identity conflict on {match_key}: matching trade_id {inf0.trade_id!r} "
+                            f"has conflicting cloid/client_id (internal={inf0.cloid!r} vs venue={vf0.cloid!r})"
+                        ),
+                        discrepancy_usd=abs(_dec_sub(inf0.notional_usd, vf0.notional_usd)),
+                        details={
+                            "conflict_type": "cloid_mismatch_on_trade_id",
+                            "trade_id": inf0.trade_id,
+                            "internal_cloid": inf0.cloid,
+                            "venue_cloid": vf0.cloid,
+                        },
+                    )
+                )
+                status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
         if int_symbols != ven_symbols:
             breaks.append(
@@ -1640,11 +1863,16 @@ def reconcile_fills_and_fees(
 
         qty_diff = _dec_sub(int_qty, ven_qty)
         notional_diff = _dec_sub(int_notional, ven_notional)
+        abs_notional_diff = abs(notional_diff)
         price_rel_diff = abs(_dec_div(_dec_sub(int_vwap, ven_vwap), ven_vwap))
+        price_rel_diff_bp = _dec_mul(price_rel_diff, _TEN_THOUSAND)
+
+        # ALWAYS compute and accumulate exact Decimal dollar notional discrepancy
+        # unconditionally and independently of the relative-price bp gate.
+        fill_notional_disc_usd = _dec_add(fill_notional_disc_usd, abs_notional_diff)
 
         if abs(qty_diff) > q_tol:
             fill_qty_abs_disc = _dec_add(fill_qty_abs_disc, abs(qty_diff))
-            fill_notional_disc_usd = _dec_add(fill_notional_disc_usd, abs(notional_diff))
             breaks.append(
                 ReconciliationBreak(
                     code="FILL_QTY_MISMATCH",
@@ -1658,29 +1886,67 @@ def reconcile_fills_and_fees(
                         f"internal={_fmt_qty(int_qty)} vs venue={_fmt_qty(ven_qty)}"
                     ),
                     discrepancy_qty=abs(qty_diff),
-                    discrepancy_usd=abs(notional_diff),
+                    discrepancy_usd=abs_notional_diff,
                 )
             )
             status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
-        elif price_rel_diff > p_tol_rel and abs(notional_diff) > u_tol:
-            fill_notional_disc_usd = _dec_add(fill_notional_disc_usd, abs(notional_diff))
-            breaks.append(
-                ReconciliationBreak(
-                    code="FILL_PRICE_MISMATCH",
-                    severity="HALT",
-                    category="fills",
-                    venue=venue,
-                    symbol=primary_sym,
-                    entity_id=match_key,
-                    message=(
-                        f"Fill execution price mismatch on {match_key}: "
-                        f"internal_vwap={int_vwap:.6f} vs venue_vwap={ven_vwap:.6f}"
-                    ),
-                    discrepancy_usd=abs(notional_diff),
-                    discrepancy_bp=_dec_mul(price_rel_diff, _TEN_THOUSAND),
+        else:
+            price_breach = price_rel_diff > p_tol_rel and abs_notional_diff > u_tol
+            notional_breach = abs_notional_diff > n_tol
+            if price_breach:
+                breaks.append(
+                    ReconciliationBreak(
+                        code="FILL_PRICE_MISMATCH",
+                        severity="HALT",
+                        category="fills",
+                        venue=venue,
+                        symbol=primary_sym,
+                        entity_id=match_key,
+                        message=(
+                            f"Fill execution price mismatch on {match_key}: "
+                            f"internal_vwap={int_vwap:.6f} vs venue_vwap={ven_vwap:.6f} "
+                            f"(abs_notional_diff={_fmt_usd(abs_notional_diff)} USD)"
+                        ),
+                        discrepancy_usd=abs_notional_diff,
+                        discrepancy_bp=price_rel_diff_bp,
+                        details={
+                            "internal_notional_usd": _fmt_usd(int_notional),
+                            "venue_notional_usd": _fmt_usd(ven_notional),
+                            "notional_diff_usd": _fmt_usd(notional_diff),
+                            "abs_notional_discrepancy_usd": _fmt_usd(abs_notional_diff),
+                            "price_rel_diff_bp": _fmt_bp(price_rel_diff_bp),
+                        },
+                    )
                 )
-            )
-            status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+                status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+            elif notional_breach:
+                breaks.append(
+                    ReconciliationBreak(
+                        code="FILL_NOTIONAL_MISMATCH",
+                        severity="HALT",
+                        category="fills",
+                        venue=venue,
+                        symbol=primary_sym,
+                        entity_id=match_key,
+                        message=(
+                            f"Fill absolute dollar notional drift on {match_key}: "
+                            f"internal={_fmt_usd(int_notional)} vs venue={_fmt_usd(ven_notional)} "
+                            f"(abs_diff={_fmt_usd(abs_notional_diff)} USD > tol={_fmt_usd(n_tol)} USD, "
+                            f"price_rel_diff={_fmt_bp(price_rel_diff_bp)}bp)"
+                        ),
+                        discrepancy_usd=abs_notional_diff,
+                        discrepancy_bp=price_rel_diff_bp,
+                        details={
+                            "internal_notional_usd": _fmt_usd(int_notional),
+                            "venue_notional_usd": _fmt_usd(ven_notional),
+                            "notional_diff_usd": _fmt_usd(notional_diff),
+                            "abs_notional_discrepancy_usd": _fmt_usd(abs_notional_diff),
+                            "notional_tol_usd": _fmt_usd(n_tol),
+                            "price_rel_diff_bp": _fmt_bp(price_rel_diff_bp),
+                        },
+                    )
+                )
+                status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
         # Exact Decimal fee drift in bps: modeled bps on internal notional vs realized bps on venue notional.
         modeled_bp = _dec_mul(_dec_div(int_fee_usd, int_notional), _TEN_THOUSAND)
@@ -1761,13 +2027,18 @@ def reconcile_fills_and_fees(
                 "venue": venue,
                 "symbol": primary_sym,
                 "side": ven_sides[0],
+                "identity_conflict": group_identity_conflict,
                 "internal_fill_count": len(int_group),
                 "venue_fill_count": len(ven_group),
                 "venue_trade_ids": sorted(f.trade_id for f in ven_group),
                 "internal_qty": _fmt_qty(int_qty),
                 "venue_qty": _fmt_qty(ven_qty),
                 "qty_diff": _fmt_qty(qty_diff),
+                "internal_notional_usd": _fmt_usd(int_notional),
                 "venue_notional_usd": _fmt_usd(ven_notional),
+                "notional_diff_usd": _fmt_usd(notional_diff),
+                "abs_notional_discrepancy_usd": _fmt_usd(abs_notional_diff),
+                "price_rel_diff_bp": _fmt_bp(price_rel_diff_bp),
                 "modeled_fee_usd": _fmt_usd(int_fee_usd),
                 "realized_fee_usd": _fmt_usd(ven_fee_usd),
                 "fee_drift_usd": _fmt_usd(drift_usd),
@@ -1913,7 +2184,7 @@ def reconcile_fills_and_fees(
         }
 
     breaks.sort(key=lambda b: b.sort_key())
-    openings_allowed = status != STATUS_RECON_BREAK_HALT
+    openings_allowed = status not in _HALT_STATUSES
 
     result: Dict[str, Any] = {
         "execution_mode": EXECUTION_MODE,
@@ -1928,6 +2199,7 @@ def reconcile_fills_and_fees(
             "duplicate_venue_trade_ids_deduped": len(duplicate_venue_trade_ids),
             "duplicate_internal_trade_ids_deduped": len(duplicate_internal_trade_ids),
             "matched_groups": len(matched_records),
+            "fill_identity_conflicts": fill_identity_conflicts,
             "missing_external_fills": len(missing_external_fills),
             "ghost_internal_fills": len(ghost_internal_fills),
             "breaks_total": len(breaks),
@@ -1939,6 +2211,7 @@ def reconcile_fills_and_fees(
             "fee_drift_halt_bp": _fmt_bp(halt_bp),
             "qty_tol": _fmt_qty(q_tol),
             "usd_tol": _fmt_usd(u_tol),
+            "notional_tol_usd": _fmt_usd(n_tol),
             "price_tol_rel_bp": _fmt_bp(_dec_mul(p_tol_rel, _TEN_THOUSAND)),
         },
         "totals": {
@@ -2294,14 +2567,85 @@ def reconcile_funding_statements(
                 status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
     # 5. Match internal vs venue funding (Pass 1: (venue, settlement_id); Pass 2: (venue, symbol, ts_ms)).
+    # Strictly verify (venue, symbol, settlement_ts_ms, interval_h) match BEFORE comparing quantity/cashflow.
     matched_int_keys: Set[Tuple[str, str]] = set()
     matched_ven_keys: Set[Tuple[str, str]] = set()
     matched_pairs: List[Tuple[str, InternalFundingEvent, VenueFundingEvent]] = []
+    funding_identity_conflicts = 0
+    total_internal_usd = _ZERO
+    total_venue_usd = _ZERO
+    abs_discrepancy_usd = _ZERO
+
+    def _funding_identity_mismatches(
+        inf: InternalFundingEvent,
+        vf: VenueFundingEvent,
+    ) -> Dict[str, Dict[str, Any]]:
+        mismatches: Dict[str, Dict[str, Any]] = {}
+        if inf.venue != vf.venue:
+            mismatches["venue"] = {"internal": inf.venue, "venue": vf.venue}
+        if inf.symbol != vf.symbol:
+            mismatches["symbol"] = {"internal": inf.symbol, "venue": vf.symbol}
+        if inf.settlement_ts_ms != vf.settlement_ts_ms:
+            mismatches["settlement_ts_ms"] = {
+                "internal": inf.settlement_ts_ms,
+                "venue": vf.settlement_ts_ms,
+                "internal_utc": _ms_to_iso_utc(inf.settlement_ts_ms),
+                "venue_utc": _ms_to_iso_utc(vf.settlement_ts_ms),
+            }
+        if inf.interval_h != vf.interval_h:
+            mismatches["interval_h"] = {"internal": inf.interval_h, "venue": vf.interval_h}
+        return mismatches
+
+    def _record_funding_identity_conflict(
+        inf: InternalFundingEvent,
+        vf: VenueFundingEvent,
+        mismatches: Dict[str, Dict[str, Any]],
+        match_by: str,
+    ) -> None:
+        nonlocal status, funding_identity_conflicts, total_internal_usd, total_venue_usd, abs_discrepancy_usd
+        funding_identity_conflicts += 1
+        total_internal_usd = _dec_add(total_internal_usd, inf.payment_usd)
+        total_venue_usd = _dec_add(total_venue_usd, vf.payment_usd)
+        conflict_disc = _dec_add(abs(inf.payment_usd), abs(vf.payment_usd))
+        abs_discrepancy_usd = _dec_add(abs_discrepancy_usd, conflict_disc)
+        breaks.append(
+            ReconciliationBreak(
+                code="FUNDING_IDENTITY_CONFLICT",
+                severity="HALT",
+                category="funding",
+                venue=vf.venue,
+                symbol=vf.symbol,
+                entity_id=vf.settlement_id,
+                message=(
+                    f"Funding identity conflict on settlement_id {vf.settlement_id!r} (match_by={match_by}): "
+                    f"mismatched field(s) {', '.join(sorted(mismatches))} "
+                    f"(internal={inf.venue}:{inf.symbol}@{_ms_to_iso_utc(inf.settlement_ts_ms)}/{inf.interval_h}h vs "
+                    f"venue={vf.venue}:{vf.symbol}@{_ms_to_iso_utc(vf.settlement_ts_ms)}/{vf.interval_h}h)"
+                ),
+                discrepancy_usd=conflict_disc,
+                details={
+                    "match_by": match_by,
+                    "settlement_id": vf.settlement_id,
+                    "internal_settlement_id": inf.settlement_id,
+                    "mismatched_fields": sorted(mismatches),
+                    "mismatches": mismatches,
+                    "internal_payment_usd": _fmt_usd(inf.payment_usd),
+                    "venue_payment_usd": _fmt_usd(vf.payment_usd),
+                },
+            )
+        )
+        status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
     for k in sorted(set(dedup_internal_by_id) & set(dedup_venue_by_id)):
+        inf = dedup_internal_by_id[k]
+        vf = dedup_venue_by_id[k]
         matched_int_keys.add(k)
         matched_ven_keys.add(k)
-        matched_pairs.append(("settlement_id", dedup_internal_by_id[k], dedup_venue_by_id[k]))
+        mismatches = _funding_identity_mismatches(inf, vf)
+        if mismatches:
+            _record_funding_identity_conflict(inf, vf, mismatches, "settlement_id")
+            continue
+        matched_pairs.append(("settlement_id", inf, vf))
 
     int_by_slot: Dict[Tuple[str, str, int], List[Tuple[str, str]]] = {}
     for k, inf in dedup_internal_by_id.items():
@@ -2318,18 +2662,49 @@ def reconcile_funding_statements(
         vk_list = sorted(ven_by_slot[slot])
         if len(ik_list) == 1 and len(vk_list) == 1:
             ik, vk = ik_list[0], vk_list[0]
+            inf = dedup_internal_by_id[ik]
+            vf = dedup_venue_by_id[vk]
             matched_int_keys.add(ik)
             matched_ven_keys.add(vk)
-            matched_pairs.append(("slot_ts", dedup_internal_by_id[ik], dedup_venue_by_id[vk]))
+            mismatches = _funding_identity_mismatches(inf, vf)
+            if mismatches:
+                _record_funding_identity_conflict(inf, vf, mismatches, "slot_ts")
+                continue
+            matched_pairs.append(("slot_ts", inf, vf))
+
+    # Cross-venue settlement_id collision check among remaining unmatched events.
+    unm_int_by_sid: Dict[str, List[Tuple[str, str]]] = {}
+    for k, inf in dedup_internal_by_id.items():
+        if k not in matched_int_keys:
+            unm_int_by_sid.setdefault(inf.settlement_id, []).append(k)
+    unm_ven_by_sid: Dict[str, List[Tuple[str, str]]] = {}
+    for k, vf in dedup_venue_by_id.items():
+        if k not in matched_ven_keys:
+            unm_ven_by_sid.setdefault(vf.settlement_id, []).append(k)
+    for sid in sorted(set(unm_int_by_sid) & set(unm_ven_by_sid)):
+        ik_list = sorted(unm_int_by_sid[sid])
+        vk_list = sorted(unm_ven_by_sid[sid])
+        if len(ik_list) == 1 and len(vk_list) == 1:
+            ik, vk = ik_list[0], vk_list[0]
+            inf = dedup_internal_by_id[ik]
+            vf = dedup_venue_by_id[vk]
+            mismatches = _funding_identity_mismatches(inf, vf)
+            if mismatches:
+                matched_int_keys.add(ik)
+                matched_ven_keys.add(vk)
+                _record_funding_identity_conflict(inf, vf, mismatches, "cross_venue_settlement_id")
 
     reconciled_rows: List[Dict[str, Any]] = []
-    total_internal_usd = _ZERO
-    total_venue_usd = _ZERO
-    abs_discrepancy_usd = _ZERO
 
     for match_by, inf, vf in sorted(
         matched_pairs, key=lambda p: (p[2].venue, p[2].symbol, p[2].settlement_ts_ms, p[2].settlement_id)
     ):
+        # Belt-and-suspenders guard: identity fields MUST match before comparing quantity/cashflow.
+        mismatches = _funding_identity_mismatches(inf, vf)
+        if mismatches:
+            _record_funding_identity_conflict(inf, vf, mismatches, match_by)
+            continue
+
         total_internal_usd = _dec_add(total_internal_usd, inf.payment_usd)
         total_venue_usd = _dec_add(total_venue_usd, vf.payment_usd)
         diff_usd = _dec_sub(inf.payment_usd, vf.payment_usd)
@@ -2507,7 +2882,7 @@ def reconcile_funding_statements(
 
     net_discrepancy_usd = _dec_sub(total_internal_usd, total_venue_usd)
     breaks.sort(key=lambda b: b.sort_key())
-    openings_allowed = status != STATUS_RECON_BREAK_HALT
+    openings_allowed = status not in _HALT_STATUSES
 
     result: Dict[str, Any] = {
         "execution_mode": EXECUTION_MODE,
@@ -2523,6 +2898,7 @@ def reconcile_funding_statements(
             "duplicate_venue_settlement_ids_rejected": len(dup_venue_ids_rejected),
             "duplicate_internal_settlement_ids_rejected": len(dup_internal_ids_rejected),
             "matched_settlements": len(reconciled_rows),
+            "funding_identity_conflicts": funding_identity_conflicts,
             "missing_external_funding": len(missing_external_funding),
             "ghost_internal_funding": len(ghost_internal_funding),
             "breaks_total": len(breaks),
@@ -2595,6 +2971,9 @@ def reconcile_transfers_and_outage(
     usd_tol: DecimalLike = DEFAULT_USD_TOL,
     max_snapshot_age_ms: int = DEFAULT_MAX_SNAPSHOT_AGE_MS,
     max_clock_skew_ms: int = DEFAULT_MAX_CLOCK_SKEW_MS,
+    expected_venues: Optional[Iterable[str]] = None,
+    expected_accounts: Optional[Iterable[Any]] = None,
+    _required_activity_venues: Optional[Iterable[str]] = None,
     live: bool = False,
 ) -> Dict[str, Any]:
     """Verify cross-venue transfer conservation, SLA deadlines & post-outage balance/position parity.
@@ -2604,7 +2983,12 @@ def reconcile_transfers_and_outage(
       - Overdue stranded transfer halt: ``now_ms - initiated_ts_ms > max_transit_sla_ms`` ->
         ``TRANSFER_OVERDUE_HALT`` -> ``RECON_BREAK_HALT``
       - Post-outage venue equity tolerance (`$1.00`) and signed position tolerance (`1e-6`)
-      - Hyperliquid `unifiedAccount` equity invariant (`equity == spot_usdc`, never double-counted)
+      - Hyperliquid `unifiedAccount` equity invariant (`spot_usdc` AND `perp_account_value` BOTH
+        required; `equity == spot_usdc`, never double-counted, checked independently against any
+        supplied component)
+      - Declared `expected_venues` / `expected_accounts` roster coverage and non-empty snapshot
+        evidence on BOTH internal and external sides (empty runs fail closed to
+        ``INCOMPLETE_EVIDENCE_HALT`` with ``openings_allowed = False``)
       - Fail-closed snapshot freshness & clock-skew checks (`max_snapshot_age_ms`, `max_clock_skew_ms`)
       - Unblockable risk reductions (`reductions_allowed == True` ALWAYS!)
     """
@@ -2621,6 +3005,16 @@ def reconcile_transfers_and_outage(
     eq_tol = _to_nonneg_decimal(equity_tol_usd, "equity_tol_usd")
     q_tol = _to_nonneg_decimal(qty_tol, "qty_tol")
     u_tol = _to_nonneg_decimal(usd_tol, "usd_tol")
+
+    declared_venues, declared_accounts, empty_declared_roster = _normalize_expected_roster(
+        expected_venues,
+        expected_accounts,
+    )
+    required_activity_venues: Set[str] = set()
+    if _required_activity_venues is not None:
+        assert_no_secrets(_required_activity_venues, _path="$._required_activity_venues")
+        for idx, raw_v in enumerate(_required_activity_venues):
+            required_activity_venues.add(_normalize_venue(raw_v, f"_required_activity_venues[{idx}]"))
 
     coerced_transfers = [_coerce_internal_transfer(x) for x in internal_transfers]
     coerced_receipts = [_coerce_venue_receipt(x) for x in venue_receipts]
@@ -2881,8 +3275,12 @@ def reconcile_transfers_and_outage(
         )
 
     # 3. Validate snapshot clock hygiene, freshness & Hyperliquid unifiedAccount invariants.
+    unhealthy_snap_keys: Set[Tuple[str, Optional[str]]] = set()
+
     def _audit_snapshot_health(snap: VenueBalanceSnapshot, side_label: str) -> None:
         nonlocal status
+        snap_key = (snap.venue, snap.account_id)
+        snap_label = _snap_label(snap.venue, snap.account_id)
         if snap.snapshot_ts_ms is None:
             breaks.append(
                 ReconciliationBreak(
@@ -2890,11 +3288,12 @@ def reconcile_transfers_and_outage(
                     severity="HALT",
                     category="clock",
                     venue=snap.venue,
-                    entity_id=f"{snap.venue}:{side_label}",
-                    message=f"{side_label} snapshot for {snap.venue} is missing snapshot_ts_ms (fail-closed)",
+                    entity_id=f"{snap_label}:{side_label}",
+                    message=f"{side_label} snapshot for {snap_label} is missing snapshot_ts_ms (fail-closed)",
                 )
             )
             status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+            unhealthy_snap_keys.add(snap_key)
         else:
             if snap.snapshot_ts_ms > ref_now_ms + skew_limit:
                 breaks.append(
@@ -2903,14 +3302,15 @@ def reconcile_transfers_and_outage(
                         severity="HALT",
                         category="clock",
                         venue=snap.venue,
-                        entity_id=f"{snap.venue}:{side_label}",
+                        entity_id=f"{snap_label}:{side_label}",
                         message=(
-                            f"{side_label} snapshot for {snap.venue} has future timestamp "
+                            f"{side_label} snapshot for {snap_label} has future timestamp "
                             f"{snap.snapshot_ts_ms} > now_ms ({ref_now_ms}) + skew ({skew_limit}ms)"
                         ),
                     )
                 )
                 status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+                unhealthy_snap_keys.add(snap_key)
             elif ref_now_ms - snap.snapshot_ts_ms > snap_age_limit:
                 age_ms = ref_now_ms - snap.snapshot_ts_ms
                 breaks.append(
@@ -2919,15 +3319,16 @@ def reconcile_transfers_and_outage(
                         severity="HALT",
                         category="clock",
                         venue=snap.venue,
-                        entity_id=f"{snap.venue}:{side_label}",
+                        entity_id=f"{snap_label}:{side_label}",
                         message=(
-                            f"{side_label} snapshot for {snap.venue} is stale: "
+                            f"{side_label} snapshot for {snap_label} is stale: "
                             f"age={age_ms}ms > max_snapshot_age_ms={snap_age_limit}ms"
                         ),
                         details={"age_ms": age_ms, "max_snapshot_age_ms": snap_age_limit},
                     )
                 )
                 status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+                unhealthy_snap_keys.add(snap_key)
 
         if snap.clock_skew_ms is not None and abs(snap.clock_skew_ms) > skew_limit:
             breaks.append(
@@ -2936,50 +3337,290 @@ def reconcile_transfers_and_outage(
                     severity="HALT",
                     category="clock",
                     venue=snap.venue,
-                    entity_id=f"{snap.venue}:{side_label}:clock_skew",
+                    entity_id=f"{snap_label}:{side_label}:clock_skew",
                     message=(
-                        f"{side_label} snapshot for {snap.venue} reports clock skew "
+                        f"{side_label} snapshot for {snap_label} reports clock skew "
                         f"{snap.clock_skew_ms}ms exceeding +/-{skew_limit}ms limit"
                     ),
                     details={"clock_skew_ms": snap.clock_skew_ms, "max_clock_skew_ms": skew_limit},
                 )
             )
             status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+            unhealthy_snap_keys.add(snap_key)
 
         # Hyperliquid unifiedAccount rule (docs/GROUND_TRUTH.md §1.1 / ledger_recon.py):
-        # equity == spot_usdc (NEVER spot + perp), and spot_usdc + $1.00 >= perp_account_value.
-        if (
-            snap.account_mode == "unifiedAccount"
-            and snap.spot_usdc is not None
-            and snap.perp_account_value is not None
-        ):
-            spot_below_perp = _dec_add(snap.spot_usdc, Decimal("1.00")) < snap.perp_account_value
-            equity_not_spot = abs(_dec_sub(snap.equity_usd, snap.spot_usdc)) > eq_tol
-            if spot_below_perp or equity_not_spot:
+        # BOTH spot_usdc AND perp_account_value are REQUIRED in unifiedAccount mode.
+        # Fail closed when either backing field is missing, AND independently check
+        # reported equity against any supplied component so mismatches are never suppressed.
+        if _is_unified_account_mode(snap.account_mode):
+            missing_unified_fields: List[str] = []
+            if snap.spot_usdc is None:
+                missing_unified_fields.append("spot_usdc")
+            if snap.perp_account_value is None:
+                missing_unified_fields.append("perp_account_value")
+            if missing_unified_fields:
+                missing_disc = (
+                    abs(_dec_sub(snap.equity_usd, snap.spot_usdc))
+                    if snap.spot_usdc is not None
+                    else abs(snap.equity_usd)
+                )
+                breaks.append(
+                    ReconciliationBreak(
+                        code="MISSING_UNIFIED_ACCOUNT_EVIDENCE",
+                        severity="HALT",
+                        category="outage",
+                        venue=snap.venue,
+                        entity_id=f"{snap_label}:{side_label}:unified_account_evidence",
+                        message=(
+                            f"{side_label} unifiedAccount snapshot on {snap_label} is missing required "
+                            f"backing field(s): {', '.join(missing_unified_fields)} (fail-closed)"
+                        ),
+                        discrepancy_usd=missing_disc,
+                        details={
+                            "side": side_label,
+                            "account_mode": snap.account_mode,
+                            "missing_fields": missing_unified_fields,
+                            "equity_usd": _fmt_usd(snap.equity_usd),
+                            "spot_usdc": _fmt_usd(snap.spot_usdc) if snap.spot_usdc is not None else None,
+                            "perp_account_value": (
+                                _fmt_usd(snap.perp_account_value)
+                                if snap.perp_account_value is not None
+                                else None
+                            ),
+                        },
+                    )
+                )
+                status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+                unhealthy_snap_keys.add(snap_key)
+
+            equity_not_spot = (
+                snap.spot_usdc is not None
+                and abs(_dec_sub(snap.equity_usd, snap.spot_usdc)) > eq_tol
+            )
+            spot_below_perp = (
+                snap.spot_usdc is not None
+                and snap.perp_account_value is not None
+                and _dec_add(snap.spot_usdc, Decimal("1.00")) < snap.perp_account_value
+            )
+            equity_below_perp = (
+                snap.spot_usdc is None
+                and snap.perp_account_value is not None
+                and _dec_add(snap.equity_usd, Decimal("1.00")) < snap.perp_account_value
+            )
+            if equity_not_spot or spot_below_perp or equity_below_perp:
+                if snap.spot_usdc is not None:
+                    inv_disc = abs(_dec_sub(snap.equity_usd, snap.spot_usdc))
+                    if spot_below_perp and snap.perp_account_value is not None:
+                        perp_excess = _dec_sub(snap.perp_account_value, snap.spot_usdc)
+                        if perp_excess > inv_disc:
+                            inv_disc = perp_excess
+                elif snap.perp_account_value is not None:
+                    inv_disc = abs(_dec_sub(snap.perp_account_value, snap.equity_usd))
+                else:
+                    inv_disc = _ZERO
                 breaks.append(
                     ReconciliationBreak(
                         code="UNIFIED_ACCOUNT_EQUITY_INVARIANT_BREACH",
                         severity="HALT",
                         category="outage",
                         venue=snap.venue,
-                        entity_id=f"{snap.venue}:{side_label}:unified_account",
+                        entity_id=f"{snap_label}:{side_label}:unified_account",
                         message=(
-                            f"{side_label} unifiedAccount equity invariant breach on {snap.venue}: "
-                            f"equity={_fmt_usd(snap.equity_usd)}, spot_usdc={_fmt_usd(snap.spot_usdc)}, "
-                            f"perp_account_value={_fmt_usd(snap.perp_account_value)}"
+                            f"{side_label} unifiedAccount equity invariant breach on {snap_label}: "
+                            f"equity={_fmt_usd(snap.equity_usd)}, "
+                            f"spot_usdc={_fmt_usd(snap.spot_usdc) if snap.spot_usdc is not None else 'MISSING'}, "
+                            f"perp_account_value="
+                            f"{_fmt_usd(snap.perp_account_value) if snap.perp_account_value is not None else 'MISSING'}"
                         ),
-                        discrepancy_usd=abs(_dec_sub(snap.equity_usd, snap.spot_usdc)),
+                        discrepancy_usd=inv_disc,
+                        details={
+                            "side": side_label,
+                            "equity_not_spot": equity_not_spot,
+                            "spot_below_perp": spot_below_perp,
+                            "equity_below_perp": equity_below_perp,
+                            "equity_usd": _fmt_usd(snap.equity_usd),
+                            "spot_usdc": _fmt_usd(snap.spot_usdc) if snap.spot_usdc is not None else None,
+                            "perp_account_value": (
+                                _fmt_usd(snap.perp_account_value)
+                                if snap.perp_account_value is not None
+                                else None
+                            ),
+                        },
                     )
                 )
                 status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
+                unhealthy_snap_keys.add(snap_key)
 
-    for v in sorted(int_snaps):
-        _audit_snapshot_health(int_snaps[v], "internal")
-    for v in sorted(ven_snaps):
-        _audit_snapshot_health(ven_snaps[v], "venue")
+    for k in sorted(int_snaps, key=lambda x: (x[0], x[1] or "")):
+        _audit_snapshot_health(int_snaps[k], "internal")
+    for k in sorted(ven_snaps, key=lambda x: (x[0], x[1] or "")):
+        _audit_snapshot_health(ven_snaps[k], "venue")
+
+    # 3b. Verify non-empty snapshot evidence & declared/active expected venue/account roster coverage.
+    active_venues_set: Set[str] = set(required_activity_venues)
+    for tr in transfers_by_id.values():
+        active_venues_set.add(tr.source_venue)
+        active_venues_set.add(tr.dest_venue)
+    for rc in receipts_by_id.values():
+        active_venues_set.add(rc.dest_venue)
+        if rc.source_venue is not None:
+            active_venues_set.add(rc.source_venue)
+
+    missing_expected_internal: Set[str] = set()
+    missing_expected_venue: Set[str] = set()
+    missing_active_venues: Set[str] = set()
+    missing_both_rows: List[Dict[str, Any]] = []
+
+    if empty_declared_roster:
+        breaks.append(
+            ReconciliationBreak(
+                code="EMPTY_EXPECTED_ROSTER",
+                severity="HALT",
+                category="outage",
+                venue="ALL",
+                entity_id="expected_roster",
+                message="Declared expected_venues / expected_accounts roster is empty (fail-closed)",
+            )
+        )
+        status = _escalate_status(status, STATUS_INCOMPLETE_EVIDENCE_HALT)
+
+    if len(int_snaps) == 0 and len(ven_snaps) == 0:
+        breaks.append(
+            ReconciliationBreak(
+                code="EMPTY_SETTLEMENT_EVIDENCE",
+                severity="HALT",
+                category="outage",
+                venue="ALL",
+                entity_id="balance_snapshots",
+                message=(
+                    "Zero internal and external venue balance snapshots supplied; "
+                    "cannot certify reconciliation CLEAN without snapshot evidence (fail-closed)"
+                ),
+            )
+        )
+        status = _escalate_status(status, STATUS_INCOMPLETE_EVIDENCE_HALT)
+
+    for exp_v in declared_venues:
+        int_has = any(k[0] == exp_v for k in int_snaps)
+        ven_has = any(k[0] == exp_v for k in ven_snaps)
+        if not int_has:
+            missing_expected_internal.add(exp_v)
+        if not ven_has:
+            missing_expected_venue.add(exp_v)
+        if not int_has or not ven_has:
+            missing_sides = ([] if int_has else ["internal"]) + ([] if ven_has else ["venue"])
+            breaks.append(
+                ReconciliationBreak(
+                    code="MISSING_EXPECTED_VENUE_SNAPSHOT",
+                    severity="HALT",
+                    category="outage",
+                    venue=exp_v,
+                    entity_id=f"{exp_v}:expected_snapshot",
+                    message=(
+                        f"Expected venue {exp_v!r} missing balance snapshot on side(s): "
+                        f"{', '.join(missing_sides)} (fail-closed)"
+                    ),
+                    details={"expected_venue": exp_v, "missing_sides": missing_sides},
+                )
+            )
+            status = _escalate_status(status, STATUS_INCOMPLETE_EVIDENCE_HALT)
+            if not int_has and not ven_has:
+                missing_both_rows.append(
+                    {
+                        "venue": exp_v,
+                        "account_id": None,
+                        "status": STATUS_INCOMPLETE_EVIDENCE_HALT,
+                        "internal_equity_usd": None,
+                        "venue_equity_usd": None,
+                        "equity_diff_usd": None,
+                        "missing_sides": ["internal", "venue"],
+                        "positions": [],
+                    }
+                )
+
+    for exp_v, exp_a in declared_accounts:
+        int_has = (exp_v, exp_a) in int_snaps
+        ven_has = (exp_v, exp_a) in ven_snaps
+        label = _snap_label(exp_v, exp_a)
+        if not int_has:
+            missing_expected_internal.add(label)
+        if not ven_has:
+            missing_expected_venue.add(label)
+        if not int_has or not ven_has:
+            missing_sides = ([] if int_has else ["internal"]) + ([] if ven_has else ["venue"])
+            breaks.append(
+                ReconciliationBreak(
+                    code="MISSING_EXPECTED_ACCOUNT_SNAPSHOT",
+                    severity="HALT",
+                    category="outage",
+                    venue=exp_v,
+                    entity_id=f"{label}:expected_snapshot",
+                    message=(
+                        f"Expected account {label!r} missing balance snapshot on side(s): "
+                        f"{', '.join(missing_sides)} (fail-closed)"
+                    ),
+                    details={
+                        "expected_venue": exp_v,
+                        "expected_account_id": exp_a,
+                        "missing_sides": missing_sides,
+                    },
+                )
+            )
+            status = _escalate_status(status, STATUS_INCOMPLETE_EVIDENCE_HALT)
+            if not int_has and not ven_has:
+                missing_both_rows.append(
+                    {
+                        "venue": exp_v,
+                        "account_id": exp_a,
+                        "status": STATUS_INCOMPLETE_EVIDENCE_HALT,
+                        "internal_equity_usd": None,
+                        "venue_equity_usd": None,
+                        "equity_diff_usd": None,
+                        "missing_sides": ["internal", "venue"],
+                        "positions": [],
+                    }
+                )
+
+    declared_venue_set = set(declared_venues)
+    for act_v in sorted(active_venues_set):
+        if act_v in declared_venue_set:
+            continue
+        int_has = any(k[0] == act_v for k in int_snaps)
+        ven_has = any(k[0] == act_v for k in ven_snaps)
+        if not int_has or not ven_has:
+            missing_active_venues.add(act_v)
+            missing_sides = ([] if int_has else ["internal"]) + ([] if ven_has else ["venue"])
+            breaks.append(
+                ReconciliationBreak(
+                    code="MISSING_ACTIVE_VENUE_SNAPSHOT",
+                    severity="HALT",
+                    category="outage",
+                    venue=act_v,
+                    entity_id=f"{act_v}:active_snapshot",
+                    message=(
+                        f"Active venue {act_v!r} referenced in settlement activity is missing "
+                        f"balance snapshot on side(s): {', '.join(missing_sides)} (fail-closed)"
+                    ),
+                    details={"active_venue": act_v, "missing_sides": missing_sides},
+                )
+            )
+            status = _escalate_status(status, STATUS_INCOMPLETE_EVIDENCE_HALT)
+            if not int_has and not ven_has:
+                missing_both_rows.append(
+                    {
+                        "venue": act_v,
+                        "account_id": None,
+                        "status": STATUS_INCOMPLETE_EVIDENCE_HALT,
+                        "internal_equity_usd": None,
+                        "venue_equity_usd": None,
+                        "equity_diff_usd": None,
+                        "missing_sides": ["internal", "venue"],
+                        "positions": [],
+                    }
+                )
 
     # 4. Venue-by-venue post-outage equity & position snapshot reconciliation.
-    all_venues = sorted(set(int_snaps) | set(ven_snaps))
+    all_snap_keys = sorted(set(int_snaps) | set(ven_snaps), key=lambda x: (x[0], x[1] or ""))
     venue_recons: List[Dict[str, Any]] = []
     total_internal_equity_usd = _ZERO
     total_venue_equity_usd = _ZERO
@@ -2987,10 +3628,13 @@ def reconcile_transfers_and_outage(
     pos_qty_abs_disc = _ZERO
     position_break_count = 0
     equity_break_count = 0
+    venues_matched_both_sides = 0
 
-    for venue in all_venues:
-        i_snap = int_snaps.get(venue)
-        v_snap = ven_snaps.get(venue)
+    for snap_key in all_snap_keys:
+        venue, acct_id = snap_key
+        snap_label = _snap_label(venue, acct_id)
+        i_snap = int_snaps.get(snap_key)
+        v_snap = ven_snaps.get(snap_key)
 
         if i_snap is not None and v_snap is None:
             total_internal_equity_usd = _dec_add(total_internal_equity_usd, i_snap.equity_usd)
@@ -3002,8 +3646,8 @@ def reconcile_transfers_and_outage(
                     severity="HALT",
                     category="outage",
                     venue=venue,
-                    entity_id=f"{venue}:snapshot",
-                    message=f"Post-outage venue snapshot missing for {venue} (internal equity={_fmt_usd(i_snap.equity_usd)})",
+                    entity_id=f"{snap_label}:snapshot",
+                    message=f"Post-outage venue snapshot missing for {snap_label} (internal equity={_fmt_usd(i_snap.equity_usd)})",
                     discrepancy_usd=abs(i_snap.equity_usd),
                 )
             )
@@ -3011,6 +3655,7 @@ def reconcile_transfers_and_outage(
             venue_recons.append(
                 {
                     "venue": venue,
+                    "account_id": acct_id,
                     "status": STATUS_RECON_BREAK_HALT,
                     "internal_equity_usd": _fmt_usd(i_snap.equity_usd),
                     "venue_equity_usd": None,
@@ -3030,8 +3675,8 @@ def reconcile_transfers_and_outage(
                     severity="HALT",
                     category="outage",
                     venue=venue,
-                    entity_id=f"{venue}:snapshot",
-                    message=f"Untracked venue snapshot reported for {venue} (venue equity={_fmt_usd(v_snap.equity_usd)})",
+                    entity_id=f"{snap_label}:snapshot",
+                    message=f"Untracked venue snapshot reported for {snap_label} (venue equity={_fmt_usd(v_snap.equity_usd)})",
                     discrepancy_usd=abs(v_snap.equity_usd),
                 )
             )
@@ -3039,6 +3684,7 @@ def reconcile_transfers_and_outage(
             venue_recons.append(
                 {
                     "venue": venue,
+                    "account_id": acct_id,
                     "status": STATUS_RECON_BREAK_HALT,
                     "internal_equity_usd": None,
                     "venue_equity_usd": _fmt_usd(v_snap.equity_usd),
@@ -3049,10 +3695,35 @@ def reconcile_transfers_and_outage(
             continue
 
         assert i_snap is not None and v_snap is not None
+        venues_matched_both_sides += 1
         total_internal_equity_usd = _dec_add(total_internal_equity_usd, i_snap.equity_usd)
         total_venue_equity_usd = _dec_add(total_venue_equity_usd, v_snap.equity_usd)
         eq_diff = _dec_sub(i_snap.equity_usd, v_snap.equity_usd)
-        venue_status = STATUS_CLEAN
+        venue_status = STATUS_RECON_BREAK_HALT if snap_key in unhealthy_snap_keys else STATUS_CLEAN
+
+        if (
+            _is_unified_account_mode(i_snap.account_mode) != _is_unified_account_mode(v_snap.account_mode)
+            or i_snap.account_mode != v_snap.account_mode
+        ):
+            venue_status = STATUS_RECON_BREAK_HALT
+            breaks.append(
+                ReconciliationBreak(
+                    code="ACCOUNT_MODE_MISMATCH",
+                    severity="HALT",
+                    category="outage",
+                    venue=venue,
+                    entity_id=f"{snap_label}:account_mode",
+                    message=(
+                        f"Account mode mismatch on {snap_label}: "
+                        f"internal={i_snap.account_mode!r} vs venue={v_snap.account_mode!r}"
+                    ),
+                    details={
+                        "internal_account_mode": i_snap.account_mode,
+                        "venue_account_mode": v_snap.account_mode,
+                    },
+                )
+            )
+            status = _escalate_status(status, STATUS_RECON_BREAK_HALT)
 
         if abs(eq_diff) > eq_tol:
             abs_equity_disc_usd = _dec_add(abs_equity_disc_usd, abs(eq_diff))
@@ -3064,9 +3735,9 @@ def reconcile_transfers_and_outage(
                     severity="HALT",
                     category="outage",
                     venue=venue,
-                    entity_id=f"{venue}:equity",
+                    entity_id=f"{snap_label}:equity",
                     message=(
-                        f"Post-outage equity divergence on {venue}: "
+                        f"Post-outage equity divergence on {snap_label}: "
                         f"internal={_fmt_usd(i_snap.equity_usd)} vs venue={_fmt_usd(v_snap.equity_usd)} "
                         f"(diff={_fmt_usd(eq_diff)}, tol={_fmt_usd(eq_tol)})"
                     ),
@@ -3093,9 +3764,9 @@ def reconcile_transfers_and_outage(
                         category="outage",
                         venue=venue,
                         symbol=sym,
-                        entity_id=f"{venue}:{sym}:position",
+                        entity_id=f"{snap_label}:{sym}:position",
                         message=(
-                            f"Post-outage position divergence on {venue}:{sym}: "
+                            f"Post-outage position divergence on {snap_label}:{sym}: "
                             f"internal={_fmt_qty(iq)} vs venue={_fmt_qty(vq)} "
                             f"(diff={_fmt_qty(q_diff)}, tol={_fmt_qty(q_tol)})"
                         ),
@@ -3116,6 +3787,7 @@ def reconcile_transfers_and_outage(
         venue_recons.append(
             {
                 "venue": venue,
+                "account_id": acct_id,
                 "status": venue_status,
                 "account_mode": v_snap.account_mode,
                 "internal_equity_usd": _fmt_usd(i_snap.equity_usd),
@@ -3131,9 +3803,22 @@ def reconcile_transfers_and_outage(
             }
         )
 
+    missing_both_rows.sort(key=lambda r: (str(r["venue"]), str(r.get("account_id") or "")))
+    venue_recons.extend(missing_both_rows)
+
+    evidence_complete = (
+        not empty_declared_roster
+        and len(int_snaps) > 0
+        and len(ven_snaps) > 0
+        and venues_matched_both_sides > 0
+        and not missing_expected_internal
+        and not missing_expected_venue
+        and not missing_active_venues
+    )
+
     net_equity_diff_usd = _dec_sub(total_internal_equity_usd, total_venue_equity_usd)
     breaks.sort(key=lambda b: b.sort_key())
-    openings_allowed = status != STATUS_RECON_BREAK_HALT
+    openings_allowed = status not in _HALT_STATUSES
 
     result: Dict[str, Any] = {
         "execution_mode": EXECUTION_MODE,
@@ -3143,6 +3828,17 @@ def reconcile_transfers_and_outage(
         "reductions_allowed": True,
         "now_ms": ref_now_ms,
         "now_utc": _ms_to_iso_utc(ref_now_ms),
+        "evidence_coverage": {
+            "complete": evidence_complete,
+            "snapshot_evidence_present": len(int_snaps) > 0 and len(ven_snaps) > 0,
+            "declared_expected_venues": list(declared_venues),
+            "declared_expected_accounts": [_snap_label(v, a) for v, a in declared_accounts],
+            "internal_snapshot_venues": sorted({k[0] for k in int_snaps}),
+            "venue_snapshot_venues": sorted({k[0] for k in ven_snaps}),
+            "missing_expected_internal": sorted(missing_expected_internal),
+            "missing_expected_venue": sorted(missing_expected_venue),
+            "missing_active_venues": sorted(missing_active_venues),
+        },
         "thresholds": {
             "max_transit_sla_ms": sla_ms,
             "equity_tol_usd": _fmt_usd(eq_tol),
@@ -3159,7 +3855,9 @@ def reconcile_transfers_and_outage(
             "in_transit_within_sla": in_transit_count,
             "overdue_transfers": overdue_count,
             "unmatched_receipts": len(unmatched_receipts),
-            "venues_reconciled": len(all_venues),
+            "venues_reconciled": len(all_snap_keys),
+            "venues_matched_both_sides": venues_matched_both_sides,
+            "missing_expected_venues": len(missing_expected_internal | missing_expected_venue),
             "equity_breaks": equity_break_count,
             "position_breaks": position_break_count,
             "breaks_total": len(breaks),
@@ -3221,12 +3919,15 @@ def run_full_settlement_reconciliation(
     equity_tol_usd: DecimalLike = DEFAULT_EQUITY_TOL_USD,
     qty_tol: DecimalLike = DEFAULT_QTY_TOL,
     usd_tol: DecimalLike = DEFAULT_USD_TOL,
+    notional_tol_usd: DecimalLike = DEFAULT_NOTIONAL_TOL_USD,
     price_tol_rel: DecimalLike = DEFAULT_PRICE_TOL_REL,
     max_snapshot_age_ms: int = DEFAULT_MAX_SNAPSHOT_AGE_MS,
     max_clock_skew_ms: int = DEFAULT_MAX_CLOCK_SKEW_MS,
     funding_window_start_ms: Optional[int] = None,
     funding_window_end_ms: Optional[int] = None,
     halt_on_duplicate_funding_id: bool = False,
+    expected_venues: Optional[Iterable[str]] = None,
+    expected_accounts: Optional[Iterable[Any]] = None,
     prev_cert_hash: str = GENESIS_HASH,
     run_id: Optional[str] = None,
     live: bool = False,
@@ -3234,9 +3935,10 @@ def run_full_settlement_reconciliation(
     """Run full end-to-end external settlement reconciliation & emit SHA-256 hash-chained certificate.
 
     Returns a strictly RFC-8259 JSON-safe attestation certificate containing:
-      - ``status`` in ``{"CLEAN", "WARN_FEE_DRIFT", "RECON_BREAK_HALT"}``
-      - ``openings_allowed`` (``False`` on ``RECON_BREAK_HALT``)
+      - ``status`` in ``{"CLEAN", "WARN_FEE_DRIFT", "INCOMPLETE_EVIDENCE_HALT", "RECON_BREAK_HALT"}``
+      - ``openings_allowed`` (``False`` on any halt status)
       - ``reductions_allowed`` (UNCONDITIONALLY ``True``)
+      - ``evidence_coverage`` proving non-empty snapshot coverage and expected roster parity
       - Exact ``Decimal`` cent/qty/bp discrepancy breakdown
       - Hash-chained ``prev_cert_hash``, ``cert_payload_sha256``, ``certificate_sha256``
     """
@@ -3256,6 +3958,7 @@ def run_full_settlement_reconciliation(
         fee_drift_halt_bp=fee_drift_halt_bp,
         qty_tol=qty_tol,
         usd_tol=usd_tol,
+        notional_tol_usd=notional_tol_usd,
         price_tol_rel=price_tol_rel,
         now_ms=ref_now_ms,
         max_clock_skew_ms=max_clock_skew_ms,
@@ -3273,6 +3976,26 @@ def run_full_settlement_reconciliation(
         halt_on_duplicate_id=halt_on_duplicate_funding_id,
         live=live,
     )
+
+    activity_venues: Set[str] = set()
+    for v_name in fills_report["per_venue"]:
+        activity_venues.add(str(v_name))
+    for row in fills_report["breaks"]:
+        if row.get("venue") and str(row["venue"]).upper() != "ALL":
+            activity_venues.add(str(row["venue"]))
+    for row in funding_report["reconciled_settlements"]:
+        if row.get("venue"):
+            activity_venues.add(str(row["venue"]))
+    for row in funding_report["missing_external_funding"]:
+        if row.get("venue"):
+            activity_venues.add(str(row["venue"]))
+    for row in funding_report["ghost_internal_funding"]:
+        if row.get("venue"):
+            activity_venues.add(str(row["venue"]))
+    for row in funding_report["breaks"]:
+        if row.get("venue") and str(row["venue"]).upper() != "ALL":
+            activity_venues.add(str(row["venue"]))
+
     outage_report = reconcile_transfers_and_outage(
         internal_transfers,
         venue_receipts,
@@ -3285,6 +4008,9 @@ def run_full_settlement_reconciliation(
         usd_tol=usd_tol,
         max_snapshot_age_ms=max_snapshot_age_ms,
         max_clock_skew_ms=max_clock_skew_ms,
+        expected_venues=expected_venues,
+        expected_accounts=expected_accounts,
+        _required_activity_venues=sorted(activity_venues),
         live=live,
     )
 
@@ -3293,7 +4019,7 @@ def run_full_settlement_reconciliation(
     overall_status = _escalate_status(overall_status, funding_report["status"])
     overall_status = _escalate_status(overall_status, outage_report["status"])
 
-    openings_allowed = overall_status != STATUS_RECON_BREAK_HALT
+    openings_allowed = overall_status not in _HALT_STATUSES
     reductions_allowed = True  # Hard institutional invariant: risk reductions are NEVER blocked.
 
     all_breaks: List[Dict[str, Any]] = (
@@ -3364,6 +4090,7 @@ def run_full_settlement_reconciliation(
         "status": overall_status,
         "openings_allowed": openings_allowed,
         "reductions_allowed": reductions_allowed,
+        "evidence_coverage": outage_report["evidence_coverage"],
         "break_codes": break_codes,
         "break_counts": {
             "total": len(all_breaks),
@@ -3443,9 +4170,25 @@ def verify_reconciliation_certificate(
     status = certificate.get("status")
     if status not in _STATUS_RANK:
         return False, "invalid_status"
-    expected_openings = status != STATUS_RECON_BREAK_HALT
+    expected_openings = status not in _HALT_STATUSES
     if certificate.get("openings_allowed") is not expected_openings:
         return False, "openings_allowed_status_mismatch"
+
+    if status not in _HALT_STATUSES:
+        break_counts = certificate.get("break_counts")
+        if not isinstance(break_counts, Mapping) or break_counts.get("halt", 0) != 0:
+            return False, "halt_breaks_present_on_non_halt_status"
+        ev_cov = certificate.get("evidence_coverage")
+        if not isinstance(ev_cov, Mapping) or ev_cov.get("complete") is not True or ev_cov.get("snapshot_evidence_present") is not True:
+            return False, "incomplete_evidence_cannot_certify_clean"
+        subsystems = certificate.get("subsystems")
+        outage_sub = subsystems.get("transfers_and_outage") if isinstance(subsystems, Mapping) else None
+        outage_counts = outage_sub.get("counts") if isinstance(outage_sub, Mapping) else None
+        if not isinstance(outage_counts, Mapping):
+            return False, "missing_outage_counts"
+        matched_both = outage_counts.get("venues_matched_both_sides", outage_counts.get("venues_reconciled", 0))
+        if not isinstance(matched_both, int) or isinstance(matched_both, bool) or matched_both <= 0:
+            return False, "empty_snapshot_evidence_cannot_certify_clean"
 
     body = {
         k: v
@@ -3717,6 +4460,7 @@ def build_settlement_reconciler_summary(*, live: bool = False) -> Dict[str, Any]
         clean_int_balances,
         clean_ven_balances,
         now_ms=t_clean_now_ms,
+        expected_venues=("hyperliquid", "binance", "okx"),
         prev_cert_hash=GENESIS_HASH,
         run_id="wave16a-clean-3venue-baseline",
         live=live,
@@ -3893,6 +4637,7 @@ def build_settlement_reconciler_summary(*, live: bool = False) -> Dict[str, Any]
         incident_int_balances,
         incident_ven_balances,
         now_ms=t_outage_now_ms,
+        expected_venues=("hyperliquid", "binance", "okx"),
         prev_cert_hash=cert_clean["certificate_sha256"],
         run_id="wave16a-multi-venue-outage-replay",
         live=live,
