@@ -44,7 +44,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "15.0.0"
+VERSION = "16.0.0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -340,6 +340,8 @@ def routes():
         "/api/admin/control-plane": lambda q: A2.admin_control_plane(D.ROOT, role="owner"),  # Sprint 14: Owner-only Super-Admin Control Plane (403 locked via OWNER_ONLY)
         "/api/arsenal": lambda q: A2.arsenal(D.ROOT),        # Sprint 15: Complete Old+New Strategy Arsenal, APEX Prime v3 Super-Stack & 10-Pillar Certifier
         "/api/options": lambda q: A2.options_surface(D.ROOT),  # Sprint 15: Arbitrage-Free Gatheral SVI Options Vol Surface & Funding-Financed Tail-Crash Insurance
+        "/api/venues/connectivity": lambda q: A2.venue_connectivity(D.ROOT),  # Sprint 16: 4-Layer Multi-Venue Connectivity & Adapter Verification Hub
+        "/api/predictions": lambda q: A2.predictions(D.ROOT),  # Sprint 16: Live Predictions, On-Disk Forward Desk & Multi-Stack Equity/Correlation Telemetry
     }
 
 
@@ -712,7 +714,7 @@ class Handler(BaseHTTPRequestHandler):
         for asset in (
             "app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css",
             "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
-            "admin_console.js", "arsenal_viz.js",
+            "admin_console.js", "arsenal_viz.js", "venue_hub.js", "predictions_viz.js",
         ):   # a new version reaches every browser and phone at once
             try:
                 page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
@@ -783,8 +785,13 @@ def main(argv=None) -> int:
                     D.note_error("warm", e)
                 _t.sleep(15)
         threading.Thread(target=warm, daemon=True, name="warm").start()
-        def warm_research():                             # pre-warm deterministic Wave 10-12 arsenal & SVI options snapshots once on boot
-            for name, fn in (("arsenal", lambda: A2.arsenal(D.ROOT)), ("options", lambda: A2.options_surface(D.ROOT))):
+        def warm_research():                             # pre-warm deterministic Wave 10-12 arsenal, options, predictions & venue hub once on boot
+            for name, fn in (
+                ("arsenal", lambda: A2.arsenal(D.ROOT)),
+                ("options", lambda: A2.options_surface(D.ROOT)),
+                ("predictions", lambda: A2.predictions(D.ROOT)),
+                ("venue_connectivity", lambda: A2.venue_connectivity(D.ROOT)),
+            ):
                 try:
                     fn()
                 except BaseException as e:

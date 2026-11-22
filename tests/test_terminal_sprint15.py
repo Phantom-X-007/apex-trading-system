@@ -55,14 +55,14 @@ def _viewer_token(monkeypatch, root_dir: Path, name: str = "LP Presenter") -> st
 
 
 def test_sprint15_version_assets_and_sw_v15(server):
-    assert S.VERSION == "15.0.0"
+    assert S.VERSION == "16.0.0"
     code, body, _ = _req(server, "/api/ping")
-    assert code == 200 and json.loads(body)["version"] == "15.0.0"
+    assert code == 200 and json.loads(body)["version"] == "16.0.0"
 
     code, html_bytes, h = _req(server, "/", headers=CK)
     assert code == 200 and h["Content-Type"].startswith("text/html")
     html = html_bytes.decode("utf-8")
-    assert "v15.0.0" in html
+    assert "v16.0.0" in html
     assert re.search(r'src="/v2/arsenal_viz\.js\?v=\d+"', html)
 
     sc, raw, hdrs = _req(server, "/v2/arsenal_viz.js?v=1")
@@ -70,7 +70,7 @@ def test_sprint15_version_assets_and_sw_v15(server):
     assert "immutable" in hdrs["Cache-Control"] and b"ApexArsenal" in raw
 
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v15";' in sw
+    assert 'const SHELL = "apex-shell-v16";' in sw
     assert "arsenal_viz" in sw
     assert "hasTokenParam" in sw and "hasAuthTokenMeta" in sw
 
@@ -102,7 +102,7 @@ def test_sprint15_api_routes_auth_live_wave_data_and_viewer_scrub(server, root, 
     if path == "/api/arsenal":
         assert owner_data["mode"] == "PAPER_SHADOW_ONLY"
         assert owner_data["live_order_capable"] is False
-        assert owner_data["summary"]["total_engines"] == 35
+        assert owner_data["summary"]["total_engines"] >= 75
         assert owner_data["prime_stack"]["available"] is True
         assert owner_data["prime_stack"]["live_order_capable"] is False
         assert owner_data["benchmark_cert"]["available"] is True
@@ -120,10 +120,10 @@ def test_sprint15_api_routes_auth_live_wave_data_and_viewer_scrub(server, root, 
 def test_sprint15_repo_root_verifies_all_35_engines_on_disk():
     A2._cache.clear()
     ar = A2.arsenal(REPO_ROOT, ttl_s=0.0)
-    assert ar["summary"]["total_engines"] == 35
-    assert ar["summary"]["verified_on_disk"] == 35
+    assert ar["summary"]["total_engines"] >= 75
+    assert ar["summary"]["verified_on_disk"] == ar["summary"]["total_engines"]
     assert ar["summary"]["pending_merge_count"] == 0
-    assert ar["summary"]["total_lines_verified"] > 50_000
+    assert ar["summary"]["total_lines_verified"] > 100_000
     assert ar["prime_stack"]["available"] is True
     assert ar["benchmark_cert"]["available"] is True
 

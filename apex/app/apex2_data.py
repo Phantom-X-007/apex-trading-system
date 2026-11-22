@@ -980,7 +980,18 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
 
     xm = cross_venue_matrix(venues_dir=base / "data" / "venues" / "funding", ttl_s=ttl_s)
     pa = port_analytics(root=base, ttl_s=max(ttl_s, 60.0))
+    vc = venue_connectivity(root=base, ttl_s=ttl_s)
     constellation = CD.build_venue_constellation(cross_venue_matrix=xm)
+    overlay = vc.get("constellation_overlay") or {}
+    if isinstance(overlay, dict) and isinstance(constellation.get("nodes"), list):
+        for nd in constellation["nodes"]:
+            if not isinstance(nd, dict) or nd.get("is_hub"):
+                continue
+            ov = overlay.get(nd.get("id"))
+            if isinstance(ov, dict):
+                for k in ("pipeline", "headline_status", "status_tone", "coins", "feed_fresh", "feed_age_s", "fee_verified", "taker_bp", "maker_bp", "carry_clock", "verified_loc_total", "deep_link"):
+                    if k in ov:
+                        nd[k] = ov[k]
     regime_dna = CD.build_regime_dna_payload(port_analytics=pa)
 
     prim = pa.get("primary")
@@ -1025,6 +1036,7 @@ def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.
         "read_only": True,
         "role": norm_role,
         "constellation": constellation,
+        "venue_connectivity": vc,
         "regime_dna": regime_dna,
         "brief": brief,
         "workspaces": ux["workspaces"],
@@ -1176,6 +1188,48 @@ def options_surface(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
         if hit and now_t - hit[0] < ttl_s:
             return hit[1]
     res = ARD.build_options_surface_payload(root=base)
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
+def venue_connectivity(root: Optional[Path] = None, ttl_s: float = 30.0) -> dict:
+    """Read-only 4-layer Multi-Venue Connectivity & Adapter Verification payload (11 venues + CCXT 108+ cluster)."""
+    from . import venue_connectivity as VC
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"venue_connectivity:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+    xm = cross_venue_matrix(venues_dir=base / "data" / "venues" / "funding", ttl_s=max(ttl_s, 30.0))
+    res = VC.build_venue_connectivity_payload(
+        root=base,
+        cross_venue_matrix=xm,
+        accounts_data=accounts(),
+        clock_data=clock(),
+        stops_data=stops(),
+        intafaced_mm=intafaced_mm(root=base),
+    )
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
+def predictions(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+    """Read-only Live Predictions, On-Disk Forward Desk & Multi-Stack Equity/Correlation Telemetry payload."""
+    from . import predictions_data as PD
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"predictions:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+    res = PD.build_predictions_and_performance_payload(root=base)
     if ttl_s > 0:
         _cache[key] = (now_t, res)
     return res

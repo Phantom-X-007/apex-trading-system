@@ -305,7 +305,7 @@ V2_GUIDE: Dict[str, dict] = {
             ["Paper books", "Simulated strategies running at real prices. They are for comparison and are not your money."],
             ["What happened", "The latest passes and the controls anyone pressed, newest first. An amber time means the pass had failures."],
             ["All accounts", "Every account at once, as the classic Overview showed it: the Fund, the Crypto book, the testnet account and the paper runners, each with its equity, today, drawdown, model margin and last pass, and their growth drawn together. Tap a row to open it."],
-            ["Cockpit", "Visual intelligence command center: the Venue Constellation map, 4-state Regime DNA ribbon, risk gauge dial, plain-English 5-second desk health brief, and role-based workspace preset switcher."],
+            ["Cockpit", "Visual intelligence command center: the 3-column Multi-Venue Constellation execution topology synchronized with the 4-layer Venue Connectivity Hub, 4-state Regime DNA ribbon, risk gauge dial, plain-English 5-second desk health brief, and workspace presets."],
             ["Every section", "One line per section with the question it answers. Tap one to go there."],
             ["Banner", "Says whether any real money is trading. Red means the mainnet pilot is armed."],
         ],
@@ -366,7 +366,8 @@ V2_GUIDE: Dict[str, dict] = {
         "answers": "What earns, and how far has each idea got? Ideas move along a line: idea, registered, paper, testnet, live. Nothing is trusted with real money until its record is long enough.",
         "money": "This page does not change with the money switch: it describes the strategies themselves.",
         "panels": [
-            ["Prime stack and arsenal", "Unified old-plus-new showcase combining the proven testnet/paper core with the 12-sleeve APEX Prime v3 All-Weather Super-Stack, 10-pillar institutional benchmark certification and Almgren-Chriss AUM capacity ladder, and a searchable 35-engine Wave 1 to Wave 12 inventory with live on-disk verification and honest paper-shadow labels."],
+            ["Prime stack and arsenal", "Unified old-plus-new showcase combining the proven testnet/paper core with the 12-sleeve APEX Prime v3 All-Weather Super-Stack, 10-pillar institutional benchmark certification (radar and Almgren-Chriss $100k to $250M capacity curves), and a searchable 75-engine inventory with click-to-inspect math dossiers and live on-disk verification."],
+            ["Predictions and performance", "Live on-disk forward desk and AI prediction engines (LLM Desk, Forward Desk, Whale Exit, XYZ ORB, Twin Exec, Outcome Taker, Kronos, Exec Meter and Tape Lab) paired with multi-stack SVG equity and drawdown curves, 12-sleeve correlation matrix, and filterable causal forecasts."],
             ["On the testnet, On paper, Live", "How many strategies are at each stage. Live is the count in the stack real money would run, and says 'not armed' while the mainnet pilot is off."],
             ["Trial count", "Every test ever run, counted. The more tests, the more likely one looks good by luck, so this number raises the bar a new result must clear."],
             ["Pipeline", "One row per strategy. Tested is how it did on history it had not seen. Forward return is its record since it started paper trading at real prices. Weeks is how long that is: under three weeks says little. Verdict is the final call. Tap a row to read its record."],
