@@ -398,8 +398,9 @@ JOBS: Dict[str, dict] = {
                  "cmd": lambda: ["git", "push", "origin", "HEAD"]},
     "tests_app": {"title": "Control Center tests", "level": SAFE, "desc": "python -m pytest -q tests/test_app.py (offline fixtures).",
                   "cmd": lambda: [_python(), "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_app.py"]},
-    "qr_support": {"title": "Install QR support", "level": CAUTION, "desc": "python -m pip install --user segno: a small pure-Python QR code library from PyPI, so the Phones page shows a code to scan for each link.",
-                   "cmd": lambda: [_python(), "-m", "pip", "install", "--user", "segno"]},
+    "qr_support": {"title": "Install QR support", "level": CAUTION,
+                   "desc": "python -m pip install --only-binary :all: -c requirements.lock segno: a small pure-Python QR code library from PyPI as a wheel, so the Phones page shows a code to scan for each link.",
+                   "cmd": lambda: [_python(), "-m", "pip", "install", "--only-binary", ":all:", "-c", str(D.ROOT / "requirements.lock"), "segno"]},
     "optional_engines": {"title": "Install NautilusTrader and QuantLib (trial packages)", "level": CAUTION,
                          "desc": "python -m pip install --only-binary :all: -c requirements.lock -r requirements-optional.txt: NautilusTrader 1.231.0 (about 113 MB) and QuantLib 1.44 from PyPI as ready-made Windows wheels, for the Nautilus trial (docs/NAUTILUS_TRIAL.md) and apex/options_ql.py. The lock keeps every package APEX already pins where it is; nothing that runs today imports these.",
                          "cmd": lambda: [_python(), "-m", "pip", "install", "--only-binary", ":all:", "-c", str(D.ROOT / "requirements.lock"), "-r", str(D.ROOT / "requirements-optional.txt")]},
@@ -436,8 +437,24 @@ def _shortcut_ps() -> str:
             "Write-Output ('Shortcut created: '+$s.FullName)")
 
 
+_JOB_ENV_STRIP_EXACT = frozenset({
+    "HL_TESTNET_KEY", "HL_TESTNET_ADDRESS", "APEX_STACK_TESTNET",
+    "HL_MAINNET_AGENT_KEY", "HL_MAINNET_ADDRESS",
+})
+_JOB_ENV_STRIP_SUBSTR = (
+    "KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH",
+    "ALERT_URL", "HEARTBEAT_URL",
+)
+
+
+def _is_sensitive_env(name: str) -> bool:
+    u = name.upper()
+    return u in _JOB_ENV_STRIP_EXACT or any(s in u for s in _JOB_ENV_STRIP_SUBSTR)
+
+
 def _job_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in ("HL_TESTNET_KEY", "HL_TESTNET_ADDRESS", "APEX_STACK_TESTNET")}
+    """Subprocess environment for Control Center jobs (Audit H-01): strip wallet/API/auth/alert secrets while preserving OS and Python vars."""
+    env = {k: v for k, v in os.environ.items() if not _is_sensitive_env(k)}
     env["PYTHONIOENCODING"] = "utf-8"
     return env
 
