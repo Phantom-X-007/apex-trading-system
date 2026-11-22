@@ -1147,6 +1147,40 @@ def admin_control_plane(root: Optional[Path] = None, role: str = "owner", ttl_s:
     return payload
 
 
+def arsenal(root: Optional[Path] = None, ttl_s: float = 600.0) -> dict:
+    """Read-only Complete Old + New Strategy Arsenal, APEX Prime v3 Super-Stack & 10-Pillar Certification payload."""
+    from . import arsenal_data as ARD
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"arsenal:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+    res = ARD.build_arsenal_payload(root=base)
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
+def options_surface(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+    """Read-only Live Gatheral SVI Options Volatility Surface & Funding-Financed Tail-Crash Insurance payload."""
+    from . import arsenal_data as ARD
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"options_surface:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+    res = ARD.build_options_surface_payload(root=base)
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
 def page() -> dict:
     from .. import runner_names as rn
     from ..trials import REGISTRY_TRIALS
