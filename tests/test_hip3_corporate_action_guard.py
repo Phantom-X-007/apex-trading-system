@@ -904,3 +904,240 @@ def test_mid_series_corrupt_nan_bar_fails_closed_without_poisoning_subsequent_ba
     # Serializes strictly with zero NaN leakage
     raw = dumps_strict_json(res.to_dict())
     assert "NaN" not in raw
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 16 Adversarial Audit Regression Probes (Findings #3 & #4)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_finding3_future_revision_vendor_id_prefix_invariance_and_dual_vendor_dedup() -> None:
+    """Finding #3 (HIGH):
+      1. Prepending a future, unannounced revision with the SAME vendor event_id MUST NOT
+         alter any earlier prefix (remains 2x / 0.0%, bit-for-bit identical prefix_sha256).
+      2. Providing the same known 2-for-1 split under TWO different vendor IDs (and even
+         equivalent 4:2 ratio or a late-arriving second vendor feed) MUST collapse to 2x / 0.0%,
+         NEVER double-adjusting to 4x / +100%.
+      3. Conflicting visible revisions (same vendor ID OR different vendor IDs) MUST fail closed
+         with CORP_ACTION_HALT and CONFLICTING_CORPORATE_ACTION_HALT without multiplying ambiguous ratios.
+    """
+    bars = [
+        _bar("xyz:NVDA", 0, 200.0),
+        _bar("xyz:NVDA", 1, 200.0),
+        _bar("xyz:NVDA", 2, 100.0),  # 2:1 split effective Day 2 00:00 -> raw -50%, adj 0.0%
+        _bar("xyz:NVDA", 3, 100.0),
+        _bar("xyz:NVDA", 4, 100.0),
+        _bar("xyz:NVDA", 5, 100.0),
+    ]
+    known_split = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("2"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        effective_ts_ms=BASE_TS_MS + 2 * DAY_MS,
+        event_id="vendor_split_shared_id",
+    )
+    future_revision_same_id = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("3"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 5 * DAY_MS,  # Unannounced during bars 0..3!
+        effective_ts_ms=BASE_TS_MS + 6 * DAY_MS,
+        event_id="vendor_split_shared_id",
+    )
+    # Also test arrival_ts_ms visibility: backdated announced_ts_ms but unarrived until Day 5
+    future_unarrived_same_id = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("4"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        arrival_ts_ms=BASE_TS_MS + 5 * DAY_MS,  # Not arrived until Day 5!
+        effective_ts_ms=BASE_TS_MS + 6 * DAY_MS,
+        event_id="vendor_split_shared_id",
+    )
+
+    # Probe A: Prepending future unannounced/unarrived revision with same vendor ID leaves prefix [0..3] identical!
+    res_base = adjust_hip3_series_causal(bars, [known_split])
+    res_prepended = adjust_hip3_series_causal(bars, [future_revision_same_id, known_split])
+    res_unarrived = adjust_hip3_series_causal(bars, [future_unarrived_same_id, known_split])
+
+    assert res_base.bars[2].adj_factor == Decimal("2")
+    assert res_base.bars[2].adj_return == 0.0
+    assert res_prepended.bars[2].adj_factor == Decimal("2")
+    assert res_prepended.bars[2].adj_return == 0.0
+    assert res_prepended.prefix_hash(3) == res_base.prefix_hash(3)
+    assert res_unarrived.prefix_hash(3) == res_base.prefix_hash(3)
+
+    # Once the conflicting revision becomes visible on Day 5 (bar 4 closes Day 5 + 500ms >= Day 5),
+    # guard MUST fail closed with CONFLICTING_CORPORATE_ACTION_HALT!
+    assert res_prepended.bars[4].status == "CORP_ACTION_HALT"
+    assert res_prepended.bars[4].opening_allowed is False
+    assert res_prepended.bars[4].reduction_allowed is True
+    assert "CONFLICTING_CORPORATE_ACTION_HALT" in res_prepended.bars[4].reason_codes
+    assert res_unarrived.bars[4].status == "CORP_ACTION_HALT"
+    assert "CONFLICTING_CORPORATE_ACTION_HALT" in res_unarrived.bars[4].reason_codes
+
+    # Probe B: Same known 2:1 split reported under two different vendor IDs (and equivalent 4:2 ratio)
+    # MUST collapse to 2x / 0.0% (NEVER 4x / +100%!) regardless of input order or late arrival.
+    ev_vendor_a = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("2"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        effective_ts_ms=BASE_TS_MS + 2 * DAY_MS,
+        event_id="bloomberg_ca_001",
+    )
+    ev_vendor_b = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("2"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        effective_ts_ms=BASE_TS_MS + 2 * DAY_MS,
+        event_id="reuters_ca_999",
+    )
+    ev_vendor_c_equiv = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("4"),
+        ratio_den=Decimal("2"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        arrival_ts_ms=BASE_TS_MS + 3 * DAY_MS,  # Arrives a day later from a 3rd vendor
+        effective_ts_ms=BASE_TS_MS + 2 * DAY_MS,
+        event_id="aaa_late_vendor_c",
+    )
+
+    res_dual_1 = adjust_hip3_series_causal(bars, [ev_vendor_a, ev_vendor_b, ev_vendor_c_equiv])
+    res_dual_2 = adjust_hip3_series_causal(bars, [ev_vendor_c_equiv, ev_vendor_b, ev_vendor_a])
+    assert res_dual_1.bars[2].adj_factor == Decimal("2")
+    assert res_dual_1.bars[2].adj_return == 0.0
+    assert res_dual_1.final_adj_factor == Decimal("2")
+    assert res_dual_1.bars[3].adj_factor == Decimal("2")
+    assert res_dual_1.bars[3].adj_return == 0.0
+    assert res_dual_1.prefix_sha256 == res_dual_2.prefix_sha256
+
+    # Single-bar stateless evaluation with dual vendor IDs also collapses to 2x / 0.0%
+    dec_single = evaluate_hip3_corporate_action_guard(
+        "xyz:NVDA", bars[2], bars[1], [ev_vendor_a, ev_vendor_b], bars[2].effective_arrival_ts_ms
+    )
+    assert dec_single.adj_factor == Decimal("2")
+    assert dec_single.adj_return == 0.0
+
+    # Probe C: Conflicting visible revisions (same vendor ID OR distinct vendor IDs) halt fail-closed
+    # without multiplying conflicting ratios into adj_factor.
+    ev_conflict_same_id_1 = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("2"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        effective_ts_ms=BASE_TS_MS + 2 * DAY_MS,
+        event_id="vendor_same",
+    )
+    ev_conflict_same_id_2 = CorporateActionEvent(
+        ticker="xyz:NVDA",
+        action_type="SPLIT",
+        ratio_num=Decimal("3"),
+        ratio_den=Decimal("1"),
+        announced_ts_ms=BASE_TS_MS + 1 * DAY_MS,
+        effective_ts_ms=BASE_TS_MS + 2 * DAY_MS,
+        event_id="vendor_same",
+    )
+    dec_conf_same = evaluate_hip3_corporate_action_guard(
+        "xyz:NVDA",
+        bars[2],
+        bars[1],
+        [ev_conflict_same_id_1, ev_conflict_same_id_2],
+        bars[2].effective_arrival_ts_ms,
+    )
+    assert dec_conf_same.status == "CORP_ACTION_HALT"
+    assert dec_conf_same.opening_allowed is False
+    assert dec_conf_same.reduction_allowed is True
+    assert dec_conf_same.adj_factor == Decimal("1")
+    assert "CONFLICTING_CORPORATE_ACTION_HALT" in dec_conf_same.reason_codes
+
+
+def test_regression_finding4_unarrived_prev_bar_causality_and_monotonic_availability_clock() -> None:
+    """Finding #4 (HIGH):
+      1. Single-bar guard MUST reject an unarrived prev_bar (`prev_bar.arrival_ts_ms > decision_ts_ms`)
+         BEFORE reading its OHLC prices — mutating an unarrived prev_bar's close from 100 to 50 (or NaN)
+         MUST produce bit-for-bit identical fail-closed decisions (NEVER peeking or emitting +100% jump).
+      2. Series replay MUST process bars strictly on a monotonic availability clock (`decision_ts_ms` and
+         `arrival_ts_ms` non-decreasing), NEVER reading an earlier bar whose arrival is still in the future,
+         and failing closed deterministically when a late out-of-order bar subsequently arrives.
+    """
+    # Part 1: Single-bar unarrived prev_bar causality probe
+    b_prev_unarrived_100 = _bar("xyz:NVDA", 0, 100.0, arrival_ts_ms=BASE_TS_MS + 5 * DAY_MS)
+    b_prev_unarrived_50 = _bar("xyz:NVDA", 0, 50.0, arrival_ts_ms=BASE_TS_MS + 5 * DAY_MS)
+    b_prev_unarrived_nan = _bar(
+        "xyz:NVDA", 0, float("nan"), open_px=50.0, high=51.0, low=49.0, arrival_ts_ms=BASE_TS_MS + 5 * DAY_MS
+    )
+    b_curr = _bar("xyz:NVDA", 1, 100.0, arrival_lag_ms=500)  # Arrives at Day 2 + 500ms (< Day 5!)
+
+    d_100 = evaluate_hip3_corporate_action_guard(
+        "xyz:NVDA", b_curr, b_prev_unarrived_100, [], b_curr.effective_arrival_ts_ms
+    )
+    d_50 = evaluate_hip3_corporate_action_guard(
+        "xyz:NVDA", b_curr, b_prev_unarrived_50, [], b_curr.effective_arrival_ts_ms
+    )
+    d_nan = evaluate_hip3_corporate_action_guard(
+        "xyz:NVDA", b_curr, b_prev_unarrived_nan, [], b_curr.effective_arrival_ts_ms
+    )
+    assert d_100.status == "FAIL_CLOSED_ARRIVAL_LATENCY"
+    assert "PREV_BAR_NOT_YET_ARRIVED" in d_100.reason_codes
+    assert d_100.opening_allowed is False
+    assert d_100.reduction_allowed is True
+    assert d_100.weight_cap == 0.0
+    assert d_100.to_dict() == d_50.to_dict() == d_nan.to_dict()
+
+    # Part 2: Series replay causality & monotonic availability-clock ordering probe
+    # Bar 0 arrives Day 1 + 500ms (close=100)
+    # Bar 1 is DELAYED: arrives Day 3 + 10h (AFTER Bar 2 arrives at Day 3 + 500ms!)
+    # Bar 2 arrives Day 3 + 500ms (close=100)
+    b0 = _bar("xyz:NVDA", 0, 100.0, arrival_lag_ms=500)
+    b1_late_100 = _bar("xyz:NVDA", 1, 100.0, arrival_ts_ms=BASE_TS_MS + 3 * DAY_MS + 10 * HOUR_MS)
+    b1_late_50 = _bar("xyz:NVDA", 1, 50.0, arrival_ts_ms=BASE_TS_MS + 3 * DAY_MS + 10 * HOUR_MS)
+    b2 = _bar("xyz:NVDA", 2, 100.0, arrival_lag_ms=500)
+
+    res_100 = adjust_hip3_series_causal([b0, b1_late_100, b2], [])
+    res_50 = adjust_hip3_series_causal([b0, b1_late_50, b2], [])
+
+    # Output decisions MUST be strictly non-decreasing in availability time (decision_ts_ms & arrival_ts_ms)
+    for res in (res_100, res_50):
+        dec_ts = [d.decision_ts_ms for d in res.bars]
+        arr_ts = [d.arrival_ts_ms for d in res.bars]
+        assert dec_ts == sorted(dec_ts)
+        assert arr_ts == sorted(arr_ts)
+
+    # At Day 3 + 500ms (index 1 = b2), b1_late has NOT arrived yet:
+    # b2 MUST compare against already-arrived b0 -> OK (0.0%), NEVER UNEXPLAINED_JUMP_HALT (+100%)!
+    assert res_100.bars[1].bar_open_ts_ms == b2.open_ts_ms
+    assert res_100.bars[1].status == "OK"
+    assert res_100.bars[1].adj_return == 0.0
+    assert res_50.bars[1].bar_open_ts_ms == b2.open_ts_ms
+    assert res_50.bars[1].status == "OK"
+    assert res_50.bars[1].adj_return == 0.0
+    # Prefix covering everything arrived by Day 3 + 500ms is bit-for-bit invariant to unarrived b1_late!
+    assert res_100.prefix_hash(1) == res_50.prefix_hash(1)
+
+    # When b1_late finally arrives at Day 3 + 10h (index 2), it fails closed deterministically
+    # as an out-of-order late bar without poisoning state or allowing openings.
+    assert res_50.bars[2].bar_open_ts_ms == b1_late_50.open_ts_ms
+    assert res_50.bars[2].status == "FAIL_CLOSED_CLOCK_INVERSION"
+    assert "NON_MONOTONIC_BAR_TIMESTAMPS" in res_50.bars[2].reason_codes
+    assert "LATE_OUT_OF_ORDER_BAR" in res_50.bars[2].reason_codes
+    assert res_50.bars[2].opening_allowed is False
+    assert res_50.bars[2].reduction_allowed is True
+    assert res_50.bars[2].weight_cap == 0.0
+
+    # Explicit decision_ts_ms cutoff at b2's arrival drops unarrived b1_late and matches prefix_hash(1)
+    res_cut = adjust_hip3_series_causal(
+        [b0, b1_late_50, b2], [], decision_ts_ms=b2.effective_arrival_ts_ms
+    )
+    assert res_cut.dropped_future_bars == 1
+    assert len(res_cut.bars) == 2
+    assert res_cut.prefix_sha256 == res_100.prefix_hash(1)

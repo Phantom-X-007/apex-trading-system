@@ -766,6 +766,7 @@ def compute_adl_queue_index(
         "size_vs_account_exact": str(size_ratio_q),
         "adl_index": _f_safe(index_q),
         "adl_index_exact": str(index_q),
+        "adl_index_unrounded_exact": str(index_d),
         "adl_band": band,
         "adl_watch_threshold": _f_safe(watch_d),
         "adl_high_threshold": _f_safe(high_d),
@@ -1188,17 +1189,22 @@ def evaluate_venue_local_liquidation_step(
                     adl_high=high_d,
                 )
                 adl_index_d = Decimal(adl_info["adl_index_exact"])
+                adl_index_raw_d = Decimal(adl_info["adl_index_unrounded_exact"])
                 adl_band = adl_info["adl_band"]
                 adl_gain_d = Decimal(adl_info["price_gain_factor_exact"])
                 adl_size_ratio_d = Decimal(adl_info["size_vs_account_exact"])
             else:
                 adl_index_d = Decimal("0.0000")
+                adl_index_raw_d = _ZERO
                 adl_band = "LOW"
                 adl_gain_d = Decimal("0.0000")
                 adl_size_ratio_d = Decimal("0.0000")
 
             adl_active_flag = st.adl_eligible if sh.adl_queue_active is None else sh.adl_queue_active
-            adl_triggered = bool(adl_active_flag and not liquidated and adl_index_d >= high_d)
+            # Decide forced ADL clipping strictly from exact unrounded score & band (never rounded telemetry)
+            adl_triggered = bool(
+                adl_active_flag and not liquidated and adl_band == "HIGH" and adl_index_raw_d >= high_d
+            )
             adl_clipped_notional_usd = (
                 _q_usd(notional_mark_usd * sh.adl_clip_fraction) if adl_triggered else Decimal("0.00")
             )
@@ -1218,6 +1224,7 @@ def evaluate_venue_local_liquidation_step(
                 "shock": sh,
                 "profile": prof,
                 "side": side,
+                "sign_d": sign_d,
                 "global_px": global_px,
                 "mark_px": mark_px,
                 "index_px": index_px,
@@ -1242,6 +1249,7 @@ def evaluate_venue_local_liquidation_step(
                 "equity_post_liq_usd": equity_post_liq_usd,
                 "adl_active_flag": adl_active_flag,
                 "adl_index": adl_index_d,
+                "adl_index_raw": adl_index_raw_d,
                 "adl_band": adl_band,
                 "adl_gain": adl_gain_d,
                 "adl_size_ratio": adl_size_ratio_d,
@@ -1276,6 +1284,7 @@ def evaluate_venue_local_liquidation_step(
         # Allocate stranded exposure to surviving opposite-sign venues (pro-rata by surviving notional)
         stranded_notional_by_venue: Dict[str, Decimal] = {v: Decimal("0.00") for v in pass1}
         adl_unhedged_loss_by_venue: Dict[str, Decimal] = {v: Decimal("0.00") for v in pass1}
+        post_adl_move_bp_by_venue: Dict[str, Decimal] = {v: _ZERO for v in pass1}
 
         for clipped_side, opp_side, clipped_total in (
             ("short", "long", clipped_short_notional),
@@ -1304,11 +1313,12 @@ def evaluate_venue_local_liquidation_step(
                     share = min(surv_abs, share)
                 allocated_so_far += share
                 stranded_notional_by_venue[v] = _q_usd(stranded_notional_by_venue[v] + share)
+                post_adl_move_bp_by_venue[v] = post_adl_move_bp
                 total_rehedge_bp = post_adl_move_bp + rec["rehedge_exit_bp"]
                 loss_v = _q_usd(share * (total_rehedge_bp / _BP_DIVISOR))
                 adl_unhedged_loss_by_venue[v] = _q_usd(adl_unhedged_loss_by_venue[v] + loss_v)
 
-        # Finalize per-venue accounting, secondary liquidation check, & exact Decimal conservation
+        # Finalize per-venue accounting, secondary liquidation settlement, & exact Decimal conservation
         venue_reports: Dict[str, Dict[str, Any]] = {}
         total_eq_before = Decimal("0.00")
         total_eq_after = Decimal("0.00")
@@ -1324,6 +1334,7 @@ def evaluate_venue_local_liquidation_step(
         naked_residual_signed_delta = Decimal("0.00")
         adl_induced_naked_notional = Decimal("0.00")
         max_adl_index = Decimal("0.0000")
+        max_adl_index_raw = _ZERO
         max_adl_band = "LOW"
         liquidated_venues: List[str] = []
         secondary_liq_venues: List[str] = []
@@ -1340,13 +1351,53 @@ def evaluate_venue_local_liquidation_step(
 
             adl_unhedged_loss = adl_unhedged_loss_by_venue[v]
             stranded_notional = stranded_notional_by_venue[v]
-            equity_after = rec["equity_post_liq_usd"] - adl_unhedged_loss
+            forced_liq_loss_v = rec["forced_liq_loss_usd"]
+            remaining_signed_v = rec["remaining_signed_usd"]
+            exit_px_v = rec["exit_px"]
+            secondary_liq = False
 
-            secondary_liq = bool(
-                (not rec["liquidated"])
-                and stranded_notional > _ZERO
-                and (equity_after <= margin_post.maintenance_margin_usd or equity_after <= _ZERO)
-            )
+            if (not rec["liquidated"]) and stranded_notional > _ZERO:
+                sign_d = rec["sign_d"]
+                post_adl_bp = post_adl_move_bp_by_venue[v]
+                adverse_factor = _ONE - sign_d * (post_adl_bp / _BP_DIVISOR)
+                if adverse_factor <= _ZERO:
+                    post_cont_mark_px = Decimal("0.01")
+                else:
+                    post_cont_mark_px = rec["mark_px"] * adverse_factor
+                    if post_cont_mark_px <= _ZERO:
+                        post_cont_mark_px = Decimal("0.01")
+
+                surv_abs = abs(rec["remaining_signed_usd"])
+                notional_post_cont = _q_usd(surv_abs * (post_cont_mark_px / rec["mark_px"]))
+                continuation_loss_usd = _q_usd(
+                    stranded_notional * (abs(rec["mark_px"] - post_cont_mark_px) / rec["mark_px"])
+                )
+                margin_post_cont = compute_tiered_margin_requirement_decimal(v, notional_post_cont)
+                eq_after_cont = rec["equity_post_liq_usd"] - continuation_loss_usd
+                eq_after_rehedge = rec["equity_post_liq_usd"] - adl_unhedged_loss
+
+                secondary_liq = bool(
+                    eq_after_cont <= margin_post_cont.maintenance_margin_usd
+                    or eq_after_cont <= _ZERO
+                    or eq_after_rehedge <= margin_post_cont.maintenance_margin_usd
+                    or eq_after_rehedge <= margin_post.maintenance_margin_usd
+                    or eq_after_rehedge <= _ZERO
+                )
+                if secondary_liq:
+                    # Settle secondary forced liquidation completely:
+                    # 1. Price close at post-continuation mark + full adverse exit cost (no mid fills).
+                    # 2. Record continuation mark loss in adl_unhedged_loss and full forced-liquidation
+                    #    close cost ONCE in forced_liq_loss_v (no double-charging of rehedge_exit_bp).
+                    # 3. Zero remaining exposure BEFORE aggregating portfolio equity & naked residual delta.
+                    sec_exit_px = post_cont_mark_px * (_ONE - sign_d * (rec["exit_cost_bp"] / _BP_DIVISOR))
+                    if sec_exit_px <= _ZERO:
+                        sec_exit_px = Decimal("0.01")
+                    exit_px_v = sec_exit_px
+                    adl_unhedged_loss = continuation_loss_usd
+                    forced_liq_loss_v = _q_usd(notional_post_cont * (rec["exit_cost_bp"] / _BP_DIVISOR))
+                    remaining_signed_v = Decimal("0.00")
+
+            equity_after = rec["equity_pre_liq_usd"] - forced_liq_loss_v - adl_unhedged_loss
 
             # Exact per-venue Decimal conservation check (must equal 0.00)
             total_pnl_v = equity_after - st.collateral_usd
@@ -1355,7 +1406,7 @@ def evaluate_venue_local_liquidation_step(
                 + rec["funding_pnl_usd"]
                 - rec["collateral_haircut_usd"]
                 - rec["insolvency_loss_usd"]
-                - rec["forced_liq_loss_usd"]
+                - forced_liq_loss_v
                 - adl_unhedged_loss
             )
             residual_v = total_pnl_v - expected_pnl_v
@@ -1369,12 +1420,12 @@ def evaluate_venue_local_liquidation_step(
             total_funding_pnl += rec["funding_pnl_usd"]
             total_collateral_haircut += rec["collateral_haircut_usd"]
             total_insolvency_loss += rec["insolvency_loss_usd"]
-            total_forced_liq_loss += rec["forced_liq_loss_usd"]
+            total_forced_liq_loss += forced_liq_loss_v
             total_adl_unhedged_loss += adl_unhedged_loss
             total_mm_post += margin_post.maintenance_margin_usd
             total_im_post += margin_post.initial_margin_usd
             total_mark_gross += rec["notional_mark_usd"]
-            naked_residual_signed_delta += rec["remaining_signed_usd"]
+            naked_residual_signed_delta += remaining_signed_v
             adl_induced_naked_notional += stranded_notional
 
             if rec["liquidated"]:
@@ -1385,7 +1436,8 @@ def evaluate_venue_local_liquidation_step(
                 adl_triggered_venues.append(v)
             if stranded_notional > _ZERO:
                 stranded_venues.append(v)
-            if rec["adl_index"] > max_adl_index:
+            if rec["adl_index_raw"] > max_adl_index_raw:
+                max_adl_index_raw = rec["adl_index_raw"]
                 max_adl_index = rec["adl_index"]
                 max_adl_band = rec["adl_band"]
 
@@ -1419,7 +1471,7 @@ def evaluate_venue_local_liquidation_step(
                 "global_price": _f_safe(_q_usd(rec["global_px"])),
                 "mark_price": _f_safe(_q_usd(rec["mark_px"])),
                 "index_price": _f_safe(_q_usd(rec["index_px"])),
-                "crisis_exit_price": _f_safe(_q_usd(rec["exit_px"])),
+                "crisis_exit_price": _f_safe(_q_usd(exit_px_v)),
                 "mark_basis_divergence_bp": _f_safe(_q_usd(sh.mark_basis_divergence_bp)),
                 "index_basis_divergence_bp": _f_safe(_q_usd(sh.index_basis_divergence_bp)),
                 "mark_to_index_basis_bp": _f_safe(_q_usd(sh.mark_basis_divergence_bp - sh.index_basis_divergence_bp)),
@@ -1431,8 +1483,8 @@ def evaluate_venue_local_liquidation_step(
                 "signed_notional_before_usd_exact": str(st.signed_notional_usd),
                 "mark_notional_usd": _f_safe(rec["notional_mark_usd"]),
                 "mark_notional_usd_exact": str(rec["notional_mark_usd"]),
-                "remaining_signed_notional_usd": _f_safe(rec["remaining_signed_usd"]),
-                "remaining_signed_notional_usd_exact": str(rec["remaining_signed_usd"]),
+                "remaining_signed_notional_usd": _f_safe(remaining_signed_v),
+                "remaining_signed_notional_usd_exact": str(remaining_signed_v),
                 "collateral_before_usd": _f_safe(st.collateral_usd),
                 "collateral_before_usd_exact": str(st.collateral_usd),
                 "mark_pnl_usd": _f_safe(rec["mark_pnl_usd"]),
@@ -1443,8 +1495,8 @@ def evaluate_venue_local_liquidation_step(
                 "collateral_haircut_usd_exact": str(rec["collateral_haircut_usd"]),
                 "insolvency_loss_usd": _f_safe(rec["insolvency_loss_usd"]),
                 "insolvency_loss_usd_exact": str(rec["insolvency_loss_usd"]),
-                "forced_liquidation_loss_usd": _f_safe(rec["forced_liq_loss_usd"]),
-                "forced_liquidation_loss_usd_exact": str(rec["forced_liq_loss_usd"]),
+                "forced_liquidation_loss_usd": _f_safe(forced_liq_loss_v),
+                "forced_liquidation_loss_usd_exact": str(forced_liq_loss_v),
                 "adl_unhedged_loss_usd": _f_safe(adl_unhedged_loss),
                 "adl_unhedged_loss_usd_exact": str(adl_unhedged_loss),
                 "equity_pre_liq_usd": _f_safe(rec["equity_pre_liq_usd"]),
@@ -1476,6 +1528,7 @@ def evaluate_venue_local_liquidation_step(
                 "adl_size_vs_account": _f_safe(rec["adl_size_ratio"]),
                 "adl_index": _f_safe(rec["adl_index"]),
                 "adl_index_exact": str(rec["adl_index"]),
+                "adl_index_unrounded_exact": str(rec["adl_index_raw"]),
                 "adl_band": rec["adl_band"],
                 "adl_triggered": rec["adl_triggered"],
                 "adl_clipped_notional_usd": _f_safe(rec["adl_clipped_notional_usd"]),

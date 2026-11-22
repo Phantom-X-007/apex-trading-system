@@ -51,8 +51,13 @@ Let hard reservation fractions satisfy:
     - $\\theta_3 \\le 0.60$ (`P3_RESEARCH_POLL` immediate utilization shed threshold $\\le 60\\%$)
 
 Define reserved floors $R_0 = \\rho_0 C_v$, $R_1 = \\rho_1 C_v$, $R_{01} = R_0 + R_1$,
-and active sliding-window usage by tier $U_0(t), U_1(t), U_2(t), U_3(t)$ with total
-active usage $U(t) = \\sum_{k=0}^{3} U_k(t)$ and utilization ratio $u(t) = U(t) / C_v$.
+emergency overdraft cap $\\text{OD}_v = \\delta_{\\text{od}} C_v$, total modeled venue
+envelope $E_v = C_v + \\text{OD}_v$, explicit reserved `P0+P1` emergency budget
+$B_{01} = R_0 + R_1 + \\text{OD}_v$ (strictly independent of lower-tier usage), and
+lower-tier shared ceiling $S_v = E_v - B_{01} = C_v - R_{01}$. Let active
+sliding-window usage by tier be $U_0(t), U_1(t), U_2(t), U_3(t)$ with lower-tier
+usage $U_{\\text{low}}(t) = U_2(t) + U_3(t)$, total active usage
+$U(t) = \\sum_{k=0}^{3} U_k(t)$, and utilization ratio $u(t) = U(t) / C_v$.
 Define unused `P0` reserved floor:
     $$P_0^{\\text{rem}}(t) = \\max\\bigl(0,\\; R_0 - U_0(t)\\bigr).$$
 
@@ -60,22 +65,30 @@ Admission rules for a request of weight $w > 0$ (and identically for `action_uni
 on the address/action lane $A_v$, applied atomically so partial lane debits never occur):
 
 1. `P0_KILL_REDUCE` (emergency `HALT`/`FLATTEN`, risk-reducing closes, exchange stop updates):
-   - NEVER starved by `P1`, `P2`, or `P3`; NEVER blocked by soft `429` backoff or `crash_mode`.
-   - Granted normally whenever $U(t) + w \\le C_v$.
-   - If $U(t) + w > C_v$ during an extreme burst, permitted within the bounded emergency
-     overdraft envelope $U(t) + w \\le C_v (1 + \\delta_{\\text{od}})$ (default $\\delta_{\\text{od}} = 1.0$,
-     mirroring `apex/ratelimit.py` `DEBT_FLOOR = -CAPACITY` and `order_gate.py:6`
-     "Reductions are never blocked"), accruing window debt that blocks lower tiers until
-     the window replenishes.
+   - NEVER starved by `P2` or `P3` (and never loses its $R_0 + \\text{OD}_v$ floor to `P1`);
+     NEVER blocked by soft `429` backoff or `crash_mode`.
+   - Holds an explicit non-preemptible emergency budget strictly independent of lower-tier
+     (`P2`/`P3`) usage, capped at the modeled venue envelope $E_v = C_v + \\text{OD}_v$:
+         $$U_0(t) + w \\le B_{01} - \\min\\bigl(U_1(t),\\; R_1\\bigr) \\quad \\text{and} \\quad U(t) + w \\le E_v.$$
+     Because lower tiers can draw at most $S_v = E_v - B_{01}$ and `P1` enforces
+     $U_{\\text{low}}(t) + U_1(t) \\le C_v - R_0$, the envelope bound $U(t) + w \\le E_v$
+     is mathematically invariant to `P2`/`P3` traffic: `P0` headroom is identical whether
+     `P2`/`P3` is idle or saturated at $S_v$.
+   - Granted normally (`GRANTED`) when $U(t) + w \\le C_v$, and granted as
+     `GRANTED_EMERGENCY_OVERDRAFT` when $C_v < U(t) + w \\le E_v$ within its emergency
+     budget (mirroring `apex/ratelimit.py` `DEBT_FLOOR = -CAPACITY`), accruing window
+     debt that blocks lower tiers (including `P1`) until the window replenishes.
    - Any `P1_CANCEL_RECON` or `P2_OPEN_REBALANCE` request tagged `is_risk_reducing=True`
      is automatically escalated to effective tier `P0_KILL_REDUCE`. A `P3_RESEARCH_POLL`
      request claiming `is_risk_reducing=True` is rejected fail-closed (`ValueError`) to
      prevent read-only poller privilege spoofing.
 
 2. `P1_CANCEL_RECON` (order cancels, open-order/fill reconciliation, margin health reads):
-   - Hard reserved floor $R_1 \\ge 25\\%$ of total venue budget.
-   - Remains ALIVE during `429` backoff storms and `crash_mode=True` (never paused by
-     `P2`/`P3` exponential backoff).
+   - Hard reserved floor $R_1 \\ge 25\\%$ of total venue budget (inside normal capacity $C_v$).
+   - Exempt from `429` backoff cooldown and `crash_mode=True`; actual liveness
+     (`p1_remains_alive`) is evaluated truthfully against whether a real `P1` cancel/recon
+     request can currently be admitted (returning `False` when `P0` overdraft debt or
+     exhausted headroom blocks `P1`).
    - Admitted whenever $C_v - (U(t) + w) \\ge P_0^{\\text{rem}}(t)$, guaranteeing `P1` can
      NEVER encroach on `P0`'s unused $35\\%$ floor while retaining guaranteed access to
      its own full $25\\%$ floor even if `P2+P3` exhausted the entire $40\\%$ shared slice
@@ -83,9 +96,8 @@ on the address/action lane $A_v$, applied atomically so partial lane debits neve
 
 3. `P2_OPEN_REBALANCE` (new risk-increasing openings & non-urgent rebalances):
    - Blocked immediately if `crash_mode=True` or `P2` is in `429` cooldown/degraded state.
-   - Permitted ONLY when remaining capacity strictly above the combined `P0+P1` hard
-     reserves covers the request cost:
-         $$C_v - (U(t) + w) \\ge R_0 + R_1 \\iff U(t) + w \\le C_v - R_{01}.$$
+   - Permitted ONLY within the lower-tier slice $S_v = E_v - B_{01} = C_v - R_{01}$:
+         $$U_{\\text{low}}(t) + w \\le E_v - B_{01} \\quad \\text{and} \\quad C_v - (U(t) + w) \\ge R_0 + R_1.$$
 
 4. `P3_RESEARCH_POLL` (candles, funding scans, UI warmers, telemetry polls):
    - Shed IMMEDIATELY whenever ANY of the following hold:
@@ -93,8 +105,8 @@ on the address/action lane $A_v$, applied atomically so partial lane debits neve
        (b) any `429` backoff is active (`now_ms < p3_backoff_until_ms` or `p2_backoff_active`),
        (c) current utilization $u(t) \\ge \\theta_3$ (`0.60`) or post-request utilization
            $(U(t) + w)/C_v \\ge \\theta_3$,
-       (d) remaining capacity after $w$ would encroach on `P0+P1` reserves
-           ($C_v - (U(t) + w) < R_0 + R_1$).
+       (d) lower-tier usage would exceed $S_v = E_v - B_{01}$ or remaining capacity after
+           $w$ would encroach on `P0+P1` reserves ($C_v - (U(t) + w) < R_0 + R_1$).
 
 4. Adaptive `HTTP 429` Backoff & State Transitions
 --------------------------------------------------
@@ -577,6 +589,18 @@ class VenueRateProfile:
         return self.capacity_weight * self.p0_emergency_overdraft_frac
 
     @property
+    def effective_weight_envelope(self) -> Decimal:
+        return self.capacity_weight + self.p0_emergency_overdraft_weight
+
+    @property
+    def p0_emergency_weight_budget(self) -> Decimal:
+        return self.p0_weight_floor + self.p0_emergency_overdraft_weight
+
+    @property
+    def reserved_p0_p1_weight_budget(self) -> Decimal:
+        return self.protected_weight_floor + self.p0_emergency_overdraft_weight
+
+    @property
     def p0_action_floor(self) -> Decimal:
         return self.address_action_budget * self.p0_reserve_frac
 
@@ -589,8 +613,24 @@ class VenueRateProfile:
         return self.p0_action_floor + self.p1_action_floor
 
     @property
+    def shared_headroom_actions(self) -> Decimal:
+        return self.address_action_budget - self.protected_action_floor
+
+    @property
     def p0_emergency_overdraft_actions(self) -> Decimal:
         return self.address_action_budget * self.p0_emergency_overdraft_frac
+
+    @property
+    def effective_action_envelope(self) -> Decimal:
+        return self.address_action_budget + self.p0_emergency_overdraft_actions
+
+    @property
+    def p0_emergency_action_budget(self) -> Decimal:
+        return self.p0_action_floor + self.p0_emergency_overdraft_actions
+
+    @property
+    def reserved_p0_p1_action_budget(self) -> Decimal:
+        return self.protected_action_floor + self.p0_emergency_overdraft_actions
 
     def to_dict(self) -> Dict[str, Any]:
         return _sanitize_json({
@@ -598,7 +638,9 @@ class VenueRateProfile:
             "label": self.label,
             "window_ms": self.window_ms,
             "capacity_weight": self.capacity_weight,
+            "effective_weight_envelope": self.effective_weight_envelope,
             "address_action_budget": self.address_action_budget,
+            "effective_action_envelope": self.effective_action_envelope,
             "p0_reserve_frac": self.p0_reserve_frac,
             "p1_reserve_frac": self.p1_reserve_frac,
             "protected_reserve_frac": self.p0_reserve_frac + self.p1_reserve_frac,
@@ -607,9 +649,15 @@ class VenueRateProfile:
             "p0_weight_floor": self.p0_weight_floor,
             "p1_weight_floor": self.p1_weight_floor,
             "protected_weight_floor": self.protected_weight_floor,
+            "p0_emergency_weight_budget": self.p0_emergency_weight_budget,
+            "reserved_p0_p1_weight_budget": self.reserved_p0_p1_weight_budget,
             "shared_headroom_weight": self.shared_headroom_weight,
             "p0_action_floor": self.p0_action_floor,
             "p1_action_floor": self.p1_action_floor,
+            "protected_action_floor": self.protected_action_floor,
+            "p0_emergency_action_budget": self.p0_emergency_action_budget,
+            "reserved_p0_p1_action_budget": self.reserved_p0_p1_action_budget,
+            "shared_headroom_actions": self.shared_headroom_actions,
             "base_backoff_ms": self.base_backoff_ms,
             "max_backoff_ms": self.max_backoff_ms,
             "ban_escalation_code": self.ban_escalation_code,
@@ -817,6 +865,10 @@ class PermitDecision:
     retry_after_ms: int
     event_seq: int
     chain_hash_sha256: str
+    p0_remaining_weight_headroom: float = 0.0
+    p0_remaining_action_headroom: float = 0.0
+    p1_remaining_weight_headroom: float = 0.0
+    p1_remaining_action_headroom: float = 0.0
     execution_mode: str = EXECUTION_MODE
     live_order_capable: bool = LIVE_ORDER_CAPABLE
 
@@ -839,6 +891,10 @@ class PermitDecision:
             "remaining_action_units": self.remaining_action_units,
             "p0_unused_weight_floor": self.p0_unused_weight_floor,
             "p1_unused_weight_floor": self.p1_unused_weight_floor,
+            "p0_remaining_weight_headroom": self.p0_remaining_weight_headroom,
+            "p0_remaining_action_headroom": self.p0_remaining_action_headroom,
+            "p1_remaining_weight_headroom": self.p1_remaining_weight_headroom,
+            "p1_remaining_action_headroom": self.p1_remaining_action_headroom,
             "crash_mode": self.crash_mode,
             "backoff_429_active": self.backoff_429_active,
             "retry_after_ms": self.retry_after_ms,
@@ -865,6 +921,10 @@ class BackoffState:
     p1_remains_alive: bool
     event_seq: int
     chain_hash_sha256: str
+    p0_remaining_weight_headroom: float = 0.0
+    p0_remaining_action_headroom: float = 0.0
+    p1_remaining_weight_headroom: float = 0.0
+    p1_remaining_action_headroom: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return _sanitize_json({
@@ -878,6 +938,10 @@ class BackoffState:
             "p3_cooldown_ms": self.p3_cooldown_ms,
             "p0_remains_alive": self.p0_remains_alive,
             "p1_remains_alive": self.p1_remains_alive,
+            "p0_remaining_weight_headroom": self.p0_remaining_weight_headroom,
+            "p0_remaining_action_headroom": self.p0_remaining_action_headroom,
+            "p1_remaining_weight_headroom": self.p1_remaining_weight_headroom,
+            "p1_remaining_action_headroom": self.p1_remaining_action_headroom,
             "event_seq": self.event_seq,
             "chain_hash_sha256": self.chain_hash_sha256,
         })
@@ -1079,6 +1143,172 @@ class PriorityRateLimitGovernor:
             "live_order_capable": LIVE_ORDER_CAPABLE,
         })
 
+    _P0_LIVENESS_PROBE_WEIGHT: Decimal = Decimal("1")
+    _P0_LIVENESS_PROBE_ACTIONS: Decimal = Decimal("1")
+    _P1_LIVENESS_PROBE_WEIGHT: Decimal = Decimal("2")
+    _P1_LIVENESS_PROBE_ACTIONS: Decimal = Decimal("1")
+
+    @staticmethod
+    def _lane_headrooms(
+        *,
+        capacity: Decimal,
+        active_total: Decimal,
+        active_p0: Decimal,
+        active_p1: Decimal,
+        active_lower: Decimal,
+        p0_floor: Decimal,
+        p1_floor: Decimal,
+        p0_overdraft_cap: Decimal,
+    ) -> Tuple[Decimal, Decimal, Decimal]:
+        """Compute exact admissible remaining headroom for (P0, P1, P2/P3) on one lane.
+
+        Explicit emergency P0/P1 budget (`reserved_p0_p1_budget = p0_floor + p1_floor + p0_overdraft_cap`)
+        is strictly independent of lower-tier (P2/P3) usage, while total window usage is strictly
+        capped at the modeled venue envelope (`effective_envelope = capacity + p0_overdraft_cap`).
+        Lower tiers can draw ONLY from `effective_envelope - reserved_p0_p1_budget = capacity - protected_floor`.
+        """
+        protected_floor = p0_floor + p1_floor
+        effective_envelope = capacity + p0_overdraft_cap
+        reserved_p0_p1_budget = protected_floor + p0_overdraft_cap
+        lower_tier_budget = effective_envelope - reserved_p0_p1_budget
+
+        p0_budget_cap = reserved_p0_p1_budget - min(active_p1, p1_floor)
+        p0_remaining = max(
+            _ZERO,
+            min(effective_envelope - active_total, p0_budget_cap - active_p0),
+        )
+        p0_unused_floor = max(_ZERO, p0_floor - active_p0)
+        p1_remaining = max(_ZERO, capacity - active_total - p0_unused_floor)
+        lower_remaining = max(
+            _ZERO,
+            min(lower_tier_budget - active_lower, capacity - active_total - protected_floor),
+        )
+        return p0_remaining, p1_remaining, lower_remaining
+
+    def _venue_headrooms_and_liveness(
+        self, st: _VenueState, now_ms: int
+    ) -> Tuple[Decimal, Decimal, Decimal, Decimal, Decimal, Decimal, bool, bool]:
+        """Pure read-only calculation of both-lane headrooms and truthful P0/P1 liveness."""
+        prof = st.profile
+        active_w = st.active_weight
+        active_a = st.active_actions
+        p0_w = st.weight_by_tier[PriorityTier.P0_KILL_REDUCE]
+        p1_w = st.weight_by_tier[PriorityTier.P1_CANCEL_RECON]
+        lower_w = (
+            st.weight_by_tier[PriorityTier.P2_OPEN_REBALANCE]
+            + st.weight_by_tier[PriorityTier.P3_RESEARCH_POLL]
+        )
+        p0_a = st.actions_by_tier[PriorityTier.P0_KILL_REDUCE]
+        p1_a = st.actions_by_tier[PriorityTier.P1_CANCEL_RECON]
+        lower_a = (
+            st.actions_by_tier[PriorityTier.P2_OPEN_REBALANCE]
+            + st.actions_by_tier[PriorityTier.P3_RESEARCH_POLL]
+        )
+
+        p0_rem_w, p1_rem_w, lower_rem_w = self._lane_headrooms(
+            capacity=prof.capacity_weight,
+            active_total=active_w,
+            active_p0=p0_w,
+            active_p1=p1_w,
+            active_lower=lower_w,
+            p0_floor=prof.p0_weight_floor,
+            p1_floor=prof.p1_weight_floor,
+            p0_overdraft_cap=prof.p0_emergency_overdraft_weight,
+        )
+        p0_rem_a, p1_rem_a, lower_rem_a = self._lane_headrooms(
+            capacity=prof.address_action_budget,
+            active_total=active_a,
+            active_p0=p0_a,
+            active_p1=p1_a,
+            active_lower=lower_a,
+            p0_floor=prof.p0_action_floor,
+            p1_floor=prof.p1_action_floor,
+            p0_overdraft_cap=prof.p0_emergency_overdraft_actions,
+        )
+
+        p2_bo = st.p2_backoff_active(now_ms)
+        p3_bo = st.p3_backoff_active(now_ms)
+
+        p0_w_ok, _, _ = self._evaluate_lane(
+            effective_tier=PriorityTier.P0_KILL_REDUCE,
+            cost=self._P0_LIVENESS_PROBE_WEIGHT,
+            capacity=prof.capacity_weight,
+            active_total=active_w,
+            active_p0=p0_w,
+            active_p1=p1_w,
+            active_lower=lower_w,
+            p0_floor=prof.p0_weight_floor,
+            p1_floor=prof.p1_weight_floor,
+            p0_overdraft_cap=prof.p0_emergency_overdraft_weight,
+            p3_shed_util=prof.p3_shed_utilization,
+            crash_mode=st.crash_mode,
+            p2_backoff=p2_bo,
+            p3_backoff=p3_bo,
+            lane_tag="WEIGHT",
+        )
+        p0_a_ok, _, _ = self._evaluate_lane(
+            effective_tier=PriorityTier.P0_KILL_REDUCE,
+            cost=self._P0_LIVENESS_PROBE_ACTIONS,
+            capacity=prof.address_action_budget,
+            active_total=active_a,
+            active_p0=p0_a,
+            active_p1=p1_a,
+            active_lower=lower_a,
+            p0_floor=prof.p0_action_floor,
+            p1_floor=prof.p1_action_floor,
+            p0_overdraft_cap=prof.p0_emergency_overdraft_actions,
+            p3_shed_util=prof.p3_shed_utilization,
+            crash_mode=st.crash_mode,
+            p2_backoff=p2_bo,
+            p3_backoff=p3_bo,
+            lane_tag="ACTION",
+        )
+        p1_w_ok, _, _ = self._evaluate_lane(
+            effective_tier=PriorityTier.P1_CANCEL_RECON,
+            cost=self._P1_LIVENESS_PROBE_WEIGHT,
+            capacity=prof.capacity_weight,
+            active_total=active_w,
+            active_p0=p0_w,
+            active_p1=p1_w,
+            active_lower=lower_w,
+            p0_floor=prof.p0_weight_floor,
+            p1_floor=prof.p1_weight_floor,
+            p0_overdraft_cap=prof.p0_emergency_overdraft_weight,
+            p3_shed_util=prof.p3_shed_utilization,
+            crash_mode=st.crash_mode,
+            p2_backoff=p2_bo,
+            p3_backoff=p3_bo,
+            lane_tag="WEIGHT",
+        )
+        p1_a_ok, _, _ = self._evaluate_lane(
+            effective_tier=PriorityTier.P1_CANCEL_RECON,
+            cost=self._P1_LIVENESS_PROBE_ACTIONS,
+            capacity=prof.address_action_budget,
+            active_total=active_a,
+            active_p0=p0_a,
+            active_p1=p1_a,
+            active_lower=lower_a,
+            p0_floor=prof.p0_action_floor,
+            p1_floor=prof.p1_action_floor,
+            p0_overdraft_cap=prof.p0_emergency_overdraft_actions,
+            p3_shed_util=prof.p3_shed_utilization,
+            crash_mode=st.crash_mode,
+            p2_backoff=p2_bo,
+            p3_backoff=p3_bo,
+            lane_tag="ACTION",
+        )
+
+        return (
+            p0_rem_w,
+            p0_rem_a,
+            p1_rem_w,
+            p1_rem_a,
+            lower_rem_w,
+            lower_rem_a,
+            (p0_w_ok and p0_a_ok),
+            (p1_w_ok and p1_a_ok),
+        )
+
     def record_429(
         self,
         venue: str,
@@ -1090,8 +1320,9 @@ class PriorityRateLimitGovernor:
         """Record an exchange HTTP 429 throttle event with adaptive exponential backoff.
 
         `P2_OPEN_REBALANCE` and `P3_RESEARCH_POLL` back off exponentially (`P3` takes a
-        2x recovery tail so `P2` clears before pollers resume), while `P0_KILL_REDUCE`
-        and `P1_CANCEL_RECON` remain strictly alive on their reserved floors.
+        2x recovery tail so `P2` clears before pollers resume), while `p0_remains_alive`
+        and `p1_remains_alive` are evaluated truthfully from actual admission probes
+        under the current sliding-window & debt state.
         """
         _enforce_paper_shadow_only(live, caller="PriorityRateLimitGovernor.record_429")
         st = self._get_state(venue)
@@ -1111,6 +1342,17 @@ class PriorityRateLimitGovernor:
         st.p2_backoff_until_ms = max(st.p2_backoff_until_ms, now_ms + p2_delay)
         st.p3_backoff_until_ms = max(st.p3_backoff_until_ms, now_ms + p3_delay)
 
+        (
+            p0_rem_w,
+            p0_rem_a,
+            p1_rem_w,
+            p1_rem_a,
+            _lower_rem_w,
+            _lower_rem_a,
+            p0_alive,
+            p1_alive,
+        ) = self._venue_headrooms_and_liveness(st, now_ms)
+
         seq, digest = self._append_chain(
             "RECORD_429",
             {
@@ -1120,6 +1362,8 @@ class PriorityRateLimitGovernor:
                 "consecutive_429s": st.consecutive_429s,
                 "p2_backoff_until_ms": st.p2_backoff_until_ms,
                 "p3_backoff_until_ms": st.p3_backoff_until_ms,
+                "p0_remains_alive": p0_alive,
+                "p1_remains_alive": p1_alive,
             },
         )
         return BackoffState(
@@ -1131,10 +1375,14 @@ class PriorityRateLimitGovernor:
             p3_backoff_until_ms=st.p3_backoff_until_ms,
             p2_cooldown_ms=st.p2_backoff_until_ms - now_ms,
             p3_cooldown_ms=st.p3_backoff_until_ms - now_ms,
-            p0_remains_alive=True,
-            p1_remains_alive=True,
+            p0_remains_alive=p0_alive,
+            p1_remains_alive=p1_alive,
             event_seq=seq,
             chain_hash_sha256=digest,
+            p0_remaining_weight_headroom=_dec_to_float(p0_rem_w),
+            p0_remaining_action_headroom=_dec_to_float(p0_rem_a),
+            p1_remaining_weight_headroom=_dec_to_float(p1_rem_w),
+            p1_remaining_action_headroom=_dec_to_float(p1_rem_a),
         )
 
     def _evaluate_lane(
@@ -1145,8 +1393,10 @@ class PriorityRateLimitGovernor:
         capacity: Decimal,
         active_total: Decimal,
         active_p0: Decimal,
+        active_p1: Decimal,
+        active_lower: Decimal,
         p0_floor: Decimal,
-        protected_floor: Decimal,
+        p1_floor: Decimal,
         p0_overdraft_cap: Decimal,
         p3_shed_util: Decimal,
         crash_mode: bool,
@@ -1161,12 +1411,21 @@ class PriorityRateLimitGovernor:
         post_total = active_total + cost
         cur_util = active_total / capacity
         post_util = post_total / capacity
-        p0_unused_floor = max(_ZERO, p0_floor - active_p0)
+        p0_remaining, p1_remaining, lower_remaining = self._lane_headrooms(
+            capacity=capacity,
+            active_total=active_total,
+            active_p0=active_p0,
+            active_p1=active_p1,
+            active_lower=active_lower,
+            p0_floor=p0_floor,
+            p1_floor=p1_floor,
+            p0_overdraft_cap=p0_overdraft_cap,
+        )
 
         if effective_tier == PriorityTier.P0_KILL_REDUCE:
-            if post_total <= capacity:
-                return True, PermitStatus.GRANTED, "P0_GRANTED"
-            if post_total <= capacity + p0_overdraft_cap:
+            if cost <= p0_remaining:
+                if post_total <= capacity:
+                    return True, PermitStatus.GRANTED, "P0_GRANTED"
                 return (
                     True,
                     PermitStatus.GRANTED_EMERGENCY_OVERDRAFT,
@@ -1175,10 +1434,9 @@ class PriorityRateLimitGovernor:
             return False, PermitStatus.DENIED, f"P0_OVERDRAFT_CAP_EXCEEDED_{lane_tag}"
 
         if effective_tier == PriorityTier.P1_CANCEL_RECON:
-            # P1 remains alive through 429 storms and crash_mode, while strictly
-            # protecting P0's unused hard reserved floor (>= 35%).
-            remaining_after = capacity - post_total
-            if remaining_after >= p0_unused_floor:
+            # P1 remains exempt from 429 cooldown and crash_mode, while strictly
+            # protecting P0's unused hard reserved floor (>= 35%) and respecting debt.
+            if cost <= p1_remaining:
                 return True, PermitStatus.GRANTED, "P1_GRANTED"
             if active_total > capacity:
                 return False, PermitStatus.DENIED, f"P1_BLOCKED_P0_OVERDRAFT_DEBT_{lane_tag}"
@@ -1189,8 +1447,7 @@ class PriorityRateLimitGovernor:
                 return False, PermitStatus.DENIED, "P2_BLOCKED_CRASH_MODE"
             if p2_backoff:
                 return False, PermitStatus.DENIED, "P2_BLOCKED_429_COOLDOWN"
-            remaining_after = capacity - post_total
-            if remaining_after >= protected_floor:
+            if cost <= lower_remaining:
                 return True, PermitStatus.GRANTED, "P2_GRANTED"
             return False, PermitStatus.DENIED, f"P2_BLOCKED_RESERVE_HEADROOM_{lane_tag}"
 
@@ -1201,8 +1458,7 @@ class PriorityRateLimitGovernor:
             return False, PermitStatus.DENIED, "P3_SHED_429_BACKOFF"
         if cur_util >= p3_shed_util or post_util >= p3_shed_util:
             return False, PermitStatus.DENIED, f"P3_SHED_UTILIZATION_GE_60PCT_{lane_tag}"
-        remaining_after = capacity - post_total
-        if remaining_after >= protected_floor:
+        if cost <= lower_remaining:
             return True, PermitStatus.GRANTED, "P3_GRANTED"
         return False, PermitStatus.DENIED, f"P3_SHED_RESERVE_PROTECTED_{lane_tag}"
 
@@ -1245,6 +1501,14 @@ class PriorityRateLimitGovernor:
         prof = st.profile
         p2_bo = st.p2_backoff_active(now_ms)
         p3_bo = st.p3_backoff_active(now_ms)
+        lower_w = (
+            st.weight_by_tier[PriorityTier.P2_OPEN_REBALANCE]
+            + st.weight_by_tier[PriorityTier.P3_RESEARCH_POLL]
+        )
+        lower_a = (
+            st.actions_by_tier[PriorityTier.P2_OPEN_REBALANCE]
+            + st.actions_by_tier[PriorityTier.P3_RESEARCH_POLL]
+        )
 
         w_ok, w_status, w_reason = self._evaluate_lane(
             effective_tier=eff_tier,
@@ -1252,8 +1516,10 @@ class PriorityRateLimitGovernor:
             capacity=prof.capacity_weight,
             active_total=st.active_weight,
             active_p0=st.weight_by_tier[PriorityTier.P0_KILL_REDUCE],
+            active_p1=st.weight_by_tier[PriorityTier.P1_CANCEL_RECON],
+            active_lower=lower_w,
             p0_floor=prof.p0_weight_floor,
-            protected_floor=prof.protected_weight_floor,
+            p1_floor=prof.p1_weight_floor,
             p0_overdraft_cap=prof.p0_emergency_overdraft_weight,
             p3_shed_util=prof.p3_shed_utilization,
             crash_mode=st.crash_mode,
@@ -1268,8 +1534,10 @@ class PriorityRateLimitGovernor:
             capacity=prof.address_action_budget,
             active_total=st.active_actions,
             active_p0=st.actions_by_tier[PriorityTier.P0_KILL_REDUCE],
+            active_p1=st.actions_by_tier[PriorityTier.P1_CANCEL_RECON],
+            active_lower=lower_a,
             p0_floor=prof.p0_action_floor,
-            protected_floor=prof.protected_action_floor,
+            p1_floor=prof.p1_action_floor,
             p0_overdraft_cap=prof.p0_emergency_overdraft_actions,
             p3_shed_util=prof.p3_shed_utilization,
             crash_mode=st.crash_mode,
@@ -1329,6 +1597,16 @@ class PriorityRateLimitGovernor:
         rem_a = prof.address_action_budget - active_a
         p0_unused = max(_ZERO, prof.p0_weight_floor - st.weight_by_tier[PriorityTier.P0_KILL_REDUCE])
         p1_unused = max(_ZERO, prof.p1_weight_floor - st.weight_by_tier[PriorityTier.P1_CANCEL_RECON])
+        (
+            p0_rem_w,
+            p0_rem_a,
+            p1_rem_w,
+            p1_rem_a,
+            _lower_rem_w,
+            _lower_rem_a,
+            _p0_alive,
+            _p1_alive,
+        ) = self._venue_headrooms_and_liveness(st, now_ms)
 
         retry_hint_ms = 0
         if not allowed:
@@ -1379,6 +1657,10 @@ class PriorityRateLimitGovernor:
             retry_after_ms=retry_hint_ms,
             event_seq=seq,
             chain_hash_sha256=digest,
+            p0_remaining_weight_headroom=_dec_to_float(p0_rem_w),
+            p0_remaining_action_headroom=_dec_to_float(p0_rem_a),
+            p1_remaining_weight_headroom=_dec_to_float(p1_rem_w),
+            p1_remaining_action_headroom=_dec_to_float(p1_rem_a),
         )
 
     def venue_snapshot(self, venue: str, now_ms: int) -> Dict[str, Any]:
@@ -1394,7 +1676,16 @@ class PriorityRateLimitGovernor:
         p1_unused = max(_ZERO, prof.p1_weight_floor - p1_used_w)
         p2_bo = st.p2_backoff_active(now_ms)
         p3_bo = st.p3_backoff_active(now_ms)
-        headroom_p2_p3 = max(_ZERO, prof.capacity_weight - active_w - prof.protected_weight_floor)
+        (
+            p0_rem_w,
+            p0_rem_a,
+            p1_rem_w,
+            p1_rem_a,
+            headroom_p2_p3_w,
+            headroom_p2_p3_a,
+            p0_alive,
+            p1_alive,
+        ) = self._venue_headrooms_and_liveness(st, now_ms)
 
         return _sanitize_json({
             "venue": prof.venue,
@@ -1402,18 +1693,31 @@ class PriorityRateLimitGovernor:
             "now_ms": now_ms,
             "window_ms": prof.window_ms,
             "capacity_weight": prof.capacity_weight,
+            "effective_weight_envelope": prof.effective_weight_envelope,
             "active_weight": active_w,
             "remaining_weight": prof.capacity_weight - active_w,
             "utilization_ratio": active_w / prof.capacity_weight,
             "peak_utilization_ratio": st.peak_utilization_ratio,
             "address_action_budget": prof.address_action_budget,
+            "effective_action_envelope": prof.effective_action_envelope,
             "active_action_units": active_a,
             "remaining_action_units": prof.address_action_budget - active_a,
             "p0_weight_floor": prof.p0_weight_floor,
             "p1_weight_floor": prof.p1_weight_floor,
+            "p0_emergency_weight_budget": prof.p0_emergency_weight_budget,
+            "reserved_p0_p1_weight_budget": prof.reserved_p0_p1_weight_budget,
+            "p0_emergency_action_budget": prof.p0_emergency_action_budget,
+            "reserved_p0_p1_action_budget": prof.reserved_p0_p1_action_budget,
             "p0_unused_weight_floor": p0_unused,
             "p1_unused_weight_floor": p1_unused,
-            "p2_p3_available_headroom_weight": headroom_p2_p3,
+            "p0_remaining_weight_headroom": p0_rem_w,
+            "p0_remaining_action_headroom": p0_rem_a,
+            "p1_remaining_weight_headroom": p1_rem_w,
+            "p1_remaining_action_headroom": p1_rem_a,
+            "p2_p3_available_headroom_weight": headroom_p2_p3_w,
+            "p2_p3_available_headroom_actions": headroom_p2_p3_a,
+            "p0_remains_alive": p0_alive,
+            "p1_remains_alive": p1_alive,
             "crash_mode": st.crash_mode,
             "crash_mode_transitions": st.crash_mode_transitions,
             "consecutive_429s": st.consecutive_429s,
@@ -2038,6 +2342,8 @@ def build_ratelimit_governor_summary(
             "P0_KILL_REDUCE": {
                 "rank": 0,
                 "min_reserved_floor_frac": float(MIN_P0_RESERVE_FRAC),
+                "independent_of_lower_tier_usage": True,
+                "capped_at_modeled_venue_envelope": True,
                 "backoff_exempt": True,
                 "crash_mode_exempt": True,
                 "purpose": "Emergency HALT/FLATTEN, risk-reducing closes, exchange stop updates",
@@ -2045,6 +2351,7 @@ def build_ratelimit_governor_summary(
             "P1_CANCEL_RECON": {
                 "rank": 1,
                 "min_reserved_floor_frac": float(MIN_P1_RESERVE_FRAC),
+                "liveness_reflects_actual_admission": True,
                 "backoff_exempt": True,
                 "crash_mode_exempt": True,
                 "purpose": "Order cancels, open-order/fill reconciliation, margin health reads",
@@ -2052,6 +2359,7 @@ def build_ratelimit_governor_summary(
             "P2_OPEN_REBALANCE": {
                 "rank": 2,
                 "min_reserved_floor_frac": 0.0,
+                "bounded_by_envelope_minus_p0_p1_budget": True,
                 "requires_headroom_above_p0_p1_reserves": True,
                 "blocked_in_429_cooldown": True,
                 "blocked_in_crash_mode": True,
@@ -2060,6 +2368,7 @@ def build_ratelimit_governor_summary(
             "P3_RESEARCH_POLL": {
                 "rank": 3,
                 "min_reserved_floor_frac": 0.0,
+                "bounded_by_envelope_minus_p0_p1_budget": True,
                 "shed_utilization_threshold": float(MAX_P3_SHED_UTILIZATION),
                 "shed_on_any_429_backoff": True,
                 "shed_on_crash_mode": True,

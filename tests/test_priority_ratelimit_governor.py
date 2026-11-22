@@ -664,3 +664,132 @@ def test_tamper_evident_telemetry_digest_and_deterministic_replay() -> None:
     assert s1["execution_mode"] == "PAPER_SHADOW_ONLY"
     assert s1["live_order_capable"] is False
     assert set(s1["venue_profiles"].keys()) == set(VENUE_RATE_PROFILES.keys())
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 16 Adversarial Audit Regression Probes (Finding #1)
+# ---------------------------------------------------------------------------
+
+def test_regression_finding1_p3_never_encroaches_on_p0_emergency_headroom() -> None:
+    """Finding #1 (HIGH): Exact Hyperliquid 480-weight P3 + 1,920-weight P0 + 1-weight P0 probe.
+
+    Lower tiers (P2/P3) can ONLY draw from `(effective_envelope - reserved_p0_p1_budget)`
+    (= 2,400 - 1,920 = 480 weight / 1,200 - 960 = 240 actions on Hyperliquid).
+    P0's explicit emergency budget (1,920 when P1 is idle; 1,620 when P1 uses its full 300 floor)
+    is strictly independent of P3 usage AND total window load stays capped at the 2,400 envelope.
+    """
+    t = 1_700_000_000_000
+
+    # Branch A: saturate lower-tier P3 slice with 480 weight, then run P0(1920) + P0(1)
+    gov_with_p3 = PriorityRateLimitGovernor()
+    snap_init = gov_with_p3.venue_snapshot("hyperliquid", t)
+    assert snap_init["effective_weight_envelope"] == 2400.0
+    assert snap_init["reserved_p0_p1_weight_budget"] == 1920.0
+    assert snap_init["p0_remaining_weight_headroom"] == 1920.0
+    assert snap_init["p0_remaining_action_headroom"] == 960.0
+    assert snap_init["p1_remaining_weight_headroom"] == 780.0
+    assert snap_init["p1_remaining_action_headroom"] == 390.0
+
+    d_p3 = gov_with_p3.request_permit("hyperliquid", PriorityTier.P3_RESEARCH_POLL, 480, t)
+    assert d_p3.allowed is True
+    # P3 consuming its full 480 lower-tier slice MUST leave P0's 1,920 headroom completely untouched
+    # and P1's full 300 reserved floor intact!
+    assert d_p3.p0_remaining_weight_headroom == 1920.0
+    assert d_p3.p1_remaining_weight_headroom == 300.0
+
+    d_p0_1920 = gov_with_p3.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1920, t + 1)
+    assert d_p0_1920.allowed is True
+    assert d_p0_1920.status == PermitStatus.GRANTED_EMERGENCY_OVERDRAFT
+    assert d_p0_1920.p0_remaining_weight_headroom == 0.0
+    assert d_p0_1920.p1_remaining_weight_headroom == 0.0
+
+    # Total active weight is strictly capped at the modeled venue envelope (2,400)
+    snap_full = gov_with_p3.venue_snapshot("hyperliquid", t + 2)
+    assert snap_full["active_weight"] == 2400.0
+    assert snap_full["active_weight"] <= snap_full["effective_weight_envelope"]
+
+    d_p0_extra = gov_with_p3.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1, t + 3)
+    assert d_p0_extra.allowed is False
+    assert "OVERDRAFT_CAP_EXCEEDED" in d_p0_extra.reason
+
+    # Branch B: ZERO P3 load -> exact same P0 sequence produces identical admission outcomes!
+    gov_no_p3 = PriorityRateLimitGovernor()
+    d_clean_1920 = gov_no_p3.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1920, t + 1)
+    assert d_clean_1920.allowed is True
+    assert d_clean_1920.p0_remaining_weight_headroom == 0.0
+
+    d_clean_extra = gov_no_p3.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1, t + 3)
+    assert d_clean_extra.allowed is False
+    assert d_clean_extra.allowed == d_p0_extra.allowed
+    assert d_clean_extra.reason == d_p0_extra.reason
+
+    # Action-lane invariance: saturating P2 action slice (240 actions) leaves P0's 960 action budget intact
+    gov_act = PriorityRateLimitGovernor()
+    assert gov_act.request_permit("hyperliquid", PriorityTier.P2_OPEN_REBALANCE, 10, t, action_units=240).allowed is True
+    snap_act = gov_act.venue_snapshot("hyperliquid", t + 1)
+    assert snap_act["p0_remaining_action_headroom"] == 960.0
+    assert snap_act["p1_remaining_action_headroom"] == 150.0
+    assert gov_act.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 10, t + 2, action_units=960).allowed is True
+    assert gov_act.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1, t + 3, action_units=1).allowed is False
+
+
+def test_regression_finding1_debt_state_p1_remains_alive_is_strictly_truthful() -> None:
+    """Finding #1 (HIGH): Debt-state `p1_remains_alive` vs 2-weight P1 probe.
+
+    `p1_remains_alive` and `p0_remains_alive` MUST be computed from whether actual P1/P0
+    requests can currently be admitted (including overdraft debt state and both lanes).
+    """
+    t = 1_700_000_100_000
+    gov = PriorityRateLimitGovernor()
+
+    # 1. Enter P0 overdraft debt state (1,200 + 100 = 1,300 > 1,200 capacity)
+    assert gov.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1200, t).allowed is True
+    od = gov.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 100, t + 1)
+    assert od.allowed is True
+    assert od.overdraft_used is True
+
+    # Record 429 in debt state: p1_remains_alive MUST be False while p0_remains_alive stays True
+    bo_debt = gov.record_429("hyperliquid", t + 2)
+    assert bo_debt.p0_remains_alive is True
+    assert bo_debt.p1_remains_alive is False
+    assert bo_debt.p0_remaining_weight_headroom == 620.0
+    assert bo_debt.p1_remaining_weight_headroom == 0.0
+
+    # Truthfulness check: an actual 2-weight P1 request MUST also be denied!
+    p1_probe = gov.request_permit("hyperliquid", PriorityTier.P1_CANCEL_RECON, 2, t + 3)
+    assert p1_probe.allowed is False
+    assert "OVERDRAFT_DEBT" in p1_probe.reason
+    assert bo_debt.p1_remains_alive == p1_probe.allowed
+
+    snap_debt = gov.venue_snapshot("hyperliquid", t + 4)
+    assert snap_debt["p0_remains_alive"] is True
+    assert snap_debt["p1_remains_alive"] is False
+    assert snap_debt["p1_remaining_weight_headroom"] == 0.0
+
+    # 2. Boundary check: only 1 weight of P1 headroom left (1,199/1,200) -> 2-weight P1 recon denied
+    gov_edge = PriorityRateLimitGovernor()
+    assert gov_edge.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1199, t).allowed is True
+    bo_edge = gov_edge.record_429("hyperliquid", t + 1)
+    assert bo_edge.p1_remaining_weight_headroom == 1.0
+    assert bo_edge.p1_remains_alive is False
+    assert gov_edge.request_permit("hyperliquid", PriorityTier.P1_CANCEL_RECON, 2, t + 2).allowed is False
+
+    # 3. Exhaust P0 emergency budget completely -> BOTH p0_remains_alive and p1_remains_alive are False
+    gov_exhaust = PriorityRateLimitGovernor()
+    assert gov_exhaust.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1920, t).allowed is True
+    bo_ex = gov_exhaust.record_429("hyperliquid", t + 1)
+    assert bo_ex.p0_remains_alive is False
+    assert bo_ex.p1_remains_alive is False
+    assert bo_ex.p0_remaining_weight_headroom == 0.0
+    assert gov_exhaust.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 1, t + 2).allowed is False
+
+    # 4. Healthy non-debt 429 state (even after full 480 P3 flood + 420 P0 floor):
+    #    p1_remains_alive is True AND actual 2-weight P1 request succeeds!
+    gov_ok = PriorityRateLimitGovernor()
+    assert gov_ok.request_permit("hyperliquid", PriorityTier.P3_RESEARCH_POLL, 480, t).allowed is True
+    assert gov_ok.request_permit("hyperliquid", PriorityTier.P0_KILL_REDUCE, 420, t + 1).allowed is True
+    bo_ok = gov_ok.record_429("hyperliquid", t + 2)
+    assert bo_ok.p0_remains_alive is True
+    assert bo_ok.p1_remains_alive is True
+    assert bo_ok.p1_remaining_weight_headroom == 300.0
+    assert gov_ok.request_permit("hyperliquid", PriorityTier.P1_CANCEL_RECON, 2, t + 3).allowed is True

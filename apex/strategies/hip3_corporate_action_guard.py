@@ -468,6 +468,7 @@ class CorporateActionEvent:
     new_ticker: Optional[str] = None
     event_id: str = ""
     notes: str = ""
+    arrival_ts_ms: Optional[int] = None
 
     def __post_init__(self) -> None:
         canon_ticker = canonicalize_hip3_ticker(self.ticker)
@@ -493,6 +494,16 @@ class CorporateActionEvent:
                 f"clock inversion: effective_ts_ms ({self.effective_ts_ms}) < "
                 f"announced_ts_ms ({self.announced_ts_ms})"
             )
+        if self.arrival_ts_ms is not None:
+            if not _is_valid_int_ts(self.arrival_ts_ms):
+                raise ValueError(
+                    f"arrival_ts_ms must be a positive int UTC ms or None, got {self.arrival_ts_ms!r}"
+                )
+            if self.arrival_ts_ms < self.announced_ts_ms:
+                raise ValueError(
+                    f"clock inversion: arrival_ts_ms ({self.arrival_ts_ms}) < "
+                    f"announced_ts_ms ({self.announced_ts_ms})"
+                )
 
         r_num = _to_exact_decimal(self.ratio_num, "ratio_num")
         r_den = _to_exact_decimal(self.ratio_den, "ratio_den")
@@ -565,6 +576,13 @@ class CorporateActionEvent:
         """Exact `Decimal` price-adjustment multiplier `ratio_num / ratio_den`."""
         return _dec_div(self.ratio_num, self.ratio_den)
 
+    @property
+    def effective_arrival_ts_ms(self) -> int:
+        """Point-in-time arrival timestamp in UTC ms (defaults to `announced_ts_ms`)."""
+        if self.arrival_ts_ms is not None:
+            return int(self.arrival_ts_ms)
+        return int(self.announced_ts_ms)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "event_id": self.event_id,
@@ -574,6 +592,7 @@ class CorporateActionEvent:
             "ratio_den": _format_decimal(self.ratio_den),
             "dividend_usd": _format_decimal(self.dividend_usd),
             "announced_ts_ms": int(self.announced_ts_ms),
+            "arrival_ts_ms": self.effective_arrival_ts_ms,
             "effective_ts_ms": int(self.effective_ts_ms),
             "new_ticker": self.new_ticker,
             "notes": self.notes,
@@ -894,65 +913,161 @@ def _validate_bar(bar: Hip3Bar) -> Tuple[Optional[str], Tuple[str, ...]]:
     return None, ()
 
 
-def _sort_and_dedupe_events(
+def _canonical_economic_signature(
+    ev: CorporateActionEvent,
+) -> Tuple[str, str, int, Decimal, Decimal, Decimal, Optional[str]]:
+    """Canonical economic identity independent of vendor ``event_id`` or announcement time."""
+    r_num, r_den = _reduce_rational_decimal(ev.ratio_num, ev.ratio_den)
+    div_norm = ev.dividend_usd.normalize() if ev.dividend_usd != _DEC_ZERO else _DEC_ZERO
+    return (
+        ev.ticker,
+        ev.action_type,
+        int(ev.effective_ts_ms),
+        r_num,
+        r_den,
+        div_norm,
+        ev.new_ticker,
+    )
+
+
+def _economic_slot_key(ev: CorporateActionEvent) -> Tuple[str, str, int]:
+    """Mutually exclusive corporate-action slot key for conflict detection & cross-vendor dedup."""
+    family = "SPLIT_FAMILY" if ev.action_type in ("SPLIT", "REVERSE_SPLIT") else ev.action_type
+    return (ev.ticker, family, int(ev.effective_ts_ms))
+
+
+def _dedupe_and_audit_visible_group(
+    raw_events: Sequence[CorporateActionEvent],
+) -> Tuple[List[CorporateActionEvent], bool, Dict[str, frozenset[str]], frozenset[str]]:
+    """Deterministically collapse economically identical visible actions across vendor IDs
+    and detect conflicting visible revisions (same vendor ID OR same economic slot).
+    """
+    key_fn = lambda e: (
+        e.effective_ts_ms,
+        _ACTION_PRIORITY.get(e.action_type, 99),
+        e.effective_arrival_ts_ms,
+        e.announced_ts_ms,
+        e.event_id,
+    )
+    ordered = sorted(raw_events, key=key_fn)
+
+    by_event_id: Dict[str, Tuple[CorporateActionEvent, Tuple[Any, ...]]] = {}
+    by_slot: Dict[Tuple[str, str, int], Tuple[CorporateActionEvent, Tuple[Any, ...]]] = {}
+    aliases: Dict[str, set[str]] = {}
+    conflicting_slots: set[Tuple[str, str, int]] = set()
+    conflicting_event_ids: set[str] = set()
+    has_conflict = False
+
+    for ev in ordered:
+        sig = _canonical_economic_signature(ev)
+        slot = _economic_slot_key(ev)
+
+        if ev.event_id in by_event_id:
+            prev_ev, prev_sig = by_event_id[ev.event_id]
+            if prev_sig != sig:
+                has_conflict = True
+                conflicting_event_ids.add(ev.event_id)
+                conflicting_slots.add(slot)
+                conflicting_slots.add(_economic_slot_key(prev_ev))
+        else:
+            by_event_id[ev.event_id] = (ev, sig)
+
+        if slot in by_slot:
+            canon_ev, canon_sig = by_slot[slot]
+            if canon_sig == sig:
+                aliases[canon_ev.event_id].add(ev.event_id)
+            else:
+                has_conflict = True
+                conflicting_slots.add(slot)
+                aliases[canon_ev.event_id].add(ev.event_id)
+        else:
+            by_slot[slot] = (ev, sig)
+            aliases[ev.event_id] = {ev.event_id}
+
+    deduped = [canon_ev for canon_ev, _sig in by_slot.values()]
+    conflicting_canonical_ids: set[str] = set()
+    for canon_ev in deduped:
+        slot = _economic_slot_key(canon_ev)
+        if slot in conflicting_slots or bool(aliases[canon_ev.event_id] & conflicting_event_ids):
+            conflicting_canonical_ids.add(canon_ev.event_id)
+
+    frozen_aliases = {k: frozenset(v) for k, v in aliases.items()}
+    return deduped, has_conflict, frozen_aliases, frozenset(conflicting_canonical_ids)
+
+
+def _filter_and_dedupe_visible_events(
     events: Sequence[CorporateActionEvent],
     canon_ticker: str,
-) -> Tuple[List[CorporateActionEvent], List[CorporateActionEvent], bool]:
-    """Filter, deduplicate, and check conflicts among events for ``canon_ticker``.
+    decision_ts_ms: Optional[int],
+) -> Tuple[
+    List[CorporateActionEvent],
+    List[CorporateActionEvent],
+    bool,
+    Dict[str, frozenset[str]],
+    frozenset[str],
+]:
+    """Filter strictly by point-in-time visibility BEFORE deduplication and conflict checks.
 
-    Returns ``(primary_events, incoming_migration_events, has_conflict)``.
+    Guarantees:
+      1. Unannounced (`announced_ts_ms > decision_ts_ms`) or unarrived
+         (`arrival_ts_ms > decision_ts_ms`) events are discarded FIRST so future
+         revisions sharing a vendor `event_id` can NEVER alter earlier prefixes.
+      2. Economically identical visible events across distinct vendor IDs collapse
+         to one canonical event (eliminating dual-vendor double adjustment).
+      3. Conflicting visible revisions (same vendor ID or same economic slot) flag
+         `has_conflict=True` and isolate conflicting slots so ambiguous ratios are
+         never multiplied into the adjustment factor.
     """
-    seen_ids: set[str] = set()
-    primary: List[CorporateActionEvent] = []
-    incoming_migrations: List[CorporateActionEvent] = []
+    visible_primary_raw: List[CorporateActionEvent] = []
+    visible_incoming_raw: List[CorporateActionEvent] = []
 
     for ev in events:
         if not isinstance(ev, CorporateActionEvent):
             raise ValueError(f"expected CorporateActionEvent, got {type(ev).__name__}")
-        # Defensive re-validation in case an event was mutated externally
+        # Strictly filter point-in-time visibility BEFORE any deduplication or inspection.
+        if decision_ts_ms is not None:
+            if ev.announced_ts_ms > decision_ts_ms or ev.effective_arrival_ts_ms > decision_ts_ms:
+                continue
+        # Defensive re-validation of visible events in case an event was mutated externally
         if ev.effective_ts_ms < ev.announced_ts_ms:
             raise ValueError(f"clock inversion in event {ev.event_id}")
+        if ev.effective_arrival_ts_ms < ev.announced_ts_ms:
+            raise ValueError(f"arrival clock inversion in event {ev.event_id}")
         if not (ev.ratio_num.is_finite() and ev.ratio_den.is_finite() and ev.dividend_usd.is_finite()):
             raise ValueError(f"non-finite ratio/dividend in event {ev.event_id}")
         if ev.ratio_num <= _DEC_ZERO or ev.ratio_den <= _DEC_ZERO:
             raise ValueError(f"non-positive ratio in event {ev.event_id}")
 
-        if ev.event_id in seen_ids:
-            continue
-        seen_ids.add(ev.event_id)
-
         if ev.ticker == canon_ticker:
-            primary.append(ev)
+            visible_primary_raw.append(ev)
         elif ev.action_type == "SYMBOL_MIGRATION" and ev.new_ticker == canon_ticker:
-            incoming_migrations.append(ev)
+            visible_incoming_raw.append(ev)
 
-    key_fn = lambda e: (
-        e.effective_ts_ms,
-        _ACTION_PRIORITY.get(e.action_type, 99),
-        e.announced_ts_ms,
-        e.event_id,
+    primary, primary_conflict, primary_aliases, primary_conflicting_ids = (
+        _dedupe_and_audit_visible_group(visible_primary_raw)
     )
-    primary.sort(key=key_fn)
-    incoming_migrations.sort(key=key_fn)
+    incoming, incoming_conflict, _incoming_aliases, _incoming_conflicting_ids = (
+        _dedupe_and_audit_visible_group(visible_incoming_raw)
+    )
+    return (
+        primary,
+        incoming,
+        (primary_conflict or incoming_conflict),
+        primary_aliases,
+        primary_conflicting_ids,
+    )
 
-    # Detect conflicting duplicate actions at the exact same (action_type, effective_ts_ms)
-    has_conflict = False
-    by_slot: Dict[Tuple[str, int], CorporateActionEvent] = {}
-    for ev in primary:
-        slot = (ev.action_type, ev.effective_ts_ms)
-        prev = by_slot.get(slot)
-        if prev is not None:
-            if (
-                prev.ratio_num != ev.ratio_num
-                or prev.ratio_den != ev.ratio_den
-                or prev.dividend_usd != ev.dividend_usd
-                or prev.new_ticker != ev.new_ticker
-            ):
-                has_conflict = True
-        else:
-            by_slot[slot] = ev
 
-    return primary, incoming_migrations, has_conflict
+def _sort_and_dedupe_events(
+    events: Sequence[CorporateActionEvent],
+    canon_ticker: str,
+    decision_ts_ms: Optional[int] = None,
+) -> Tuple[List[CorporateActionEvent], List[CorporateActionEvent], bool]:
+    """Filter (point-in-time when ``decision_ts_ms`` is given), deduplicate, and audit conflicts."""
+    primary, incoming, has_conflict, _aliases, _conflicting_ids = _filter_and_dedupe_visible_events(
+        events, canon_ticker, decision_ts_ms
+    )
+    return primary, incoming, has_conflict
 
 
 def _in_blackout_window(
@@ -1190,8 +1305,31 @@ def evaluate_hip3_corporate_action_guard(
             applied_event_ids=prior_ids_tuple,
         )
 
-    # 3. Validate prev_bar if supplied
+    # 3. Validate prev_bar if supplied (strictly require prev_bar already arrived BEFORE reading OHLC)
     if prev_bar is not None:
+        if not isinstance(prev_bar, Hip3Bar):
+            return _fail_closed_decision(
+                ticker=canon_ticker,
+                decision_ts_ms=decision_ts_ms,
+                bar=bar,
+                status="FAIL_CLOSED_DATA_ERROR",
+                reason_codes=("PREV_INVALID_BAR_OBJECT",),
+                adj_num=init_num,
+                adj_den=init_den,
+                applied_event_ids=prior_ids_tuple,
+            )
+        prev_arrival_ts = prev_bar.effective_arrival_ts_ms
+        if prev_arrival_ts > decision_ts_ms:
+            return _fail_closed_decision(
+                ticker=canon_ticker,
+                decision_ts_ms=decision_ts_ms,
+                bar=bar,
+                status="FAIL_CLOSED_ARRIVAL_LATENCY",
+                reason_codes=("PREV_BAR_NOT_YET_ARRIVED",),
+                adj_num=init_num,
+                adj_den=init_den,
+                applied_event_ids=prior_ids_tuple,
+            )
         prev_err, prev_reasons = _validate_bar(prev_bar)
         if prev_err is not None:
             return _fail_closed_decision(
@@ -1216,21 +1354,33 @@ def evaluate_hip3_corporate_action_guard(
                 applied_event_ids=prior_ids_tuple,
             )
         if bar.open_ts_ms <= prev_bar.open_ts_ms or bar_close_ts <= prev_bar.close_ts_ms:
+            mono_reasons: Tuple[str, ...] = (
+                ("NON_MONOTONIC_BAR_TIMESTAMPS", "LATE_OUT_OF_ORDER_BAR")
+                if (bar.open_ts_ms < prev_bar.open_ts_ms and bar_arrival_ts > prev_arrival_ts)
+                else ("NON_MONOTONIC_BAR_TIMESTAMPS",)
+            )
             return _fail_closed_decision(
                 ticker=canon_ticker,
                 decision_ts_ms=decision_ts_ms,
                 bar=bar,
                 status="FAIL_CLOSED_CLOCK_INVERSION",
-                reason_codes=("NON_MONOTONIC_BAR_TIMESTAMPS",),
+                reason_codes=mono_reasons,
                 adj_num=init_num,
                 adj_den=init_den,
                 applied_event_ids=prior_ids_tuple,
             )
 
-    # 4. Strictly filter events to point-in-time visible subset (announced <= decision_ts_ms)
+    # 4. Strictly filter events to point-in-time visible subset BEFORE deduplication
+    #    (announced_ts_ms <= decision_ts_ms AND arrival_ts_ms <= decision_ts_ms)
     try:
-        all_primary, all_incoming, _ = _sort_and_dedupe_events(events, canon_ticker)
-    except ValueError as exc:
+        (
+            visible_primary,
+            visible_incoming,
+            visible_conflict,
+            primary_aliases,
+            conflicting_canonical_ids,
+        ) = _filter_and_dedupe_visible_events(events, canon_ticker, decision_ts_ms)
+    except ValueError:
         return _fail_closed_decision(
             ticker=canon_ticker,
             decision_ts_ms=decision_ts_ms,
@@ -1241,26 +1391,6 @@ def evaluate_hip3_corporate_action_guard(
             adj_den=init_den,
             applied_event_ids=prior_ids_tuple,
         )
-
-    visible_primary = [e for e in all_primary if e.announced_ts_ms <= decision_ts_ms]
-    visible_incoming = [e for e in all_incoming if e.announced_ts_ms <= decision_ts_ms]
-
-    # Conflict check strictly on VISIBLE events (preserves prefix causality!)
-    visible_conflict = False
-    seen_slots: Dict[Tuple[str, int], CorporateActionEvent] = {}
-    for ev in visible_primary:
-        slot = (ev.action_type, ev.effective_ts_ms)
-        prev_ev = seen_slots.get(slot)
-        if prev_ev is not None:
-            if (
-                prev_ev.ratio_num != ev.ratio_num
-                or prev_ev.ratio_den != ev.ratio_den
-                or prev_ev.dividend_usd != ev.dividend_usd
-                or prev_ev.new_ticker != ev.new_ticker
-            ):
-                visible_conflict = True
-        else:
-            seen_slots[slot] = ev
 
     # 5. Determine previous and newly effective adjustment factors (exact Decimal rational)
     prev_num: Decimal
@@ -1281,6 +1411,8 @@ def evaluate_hip3_corporate_action_guard(
         if prev_bar is not None:
             prev_close_ts = prev_bar.close_ts_ms
             for ev in visible_primary:
+                if ev.event_id in conflicting_canonical_ids:
+                    continue
                 if ev.effective_ts_ms < prev_close_ts and ev.effective_ts_ms <= decision_ts_ms:
                     if ev.action_type in ("SPLIT", "REVERSE_SPLIT", "CONTRACT_REDENOMINATION"):
                         prev_num = _dec_mul(prev_num, ev.ratio_num)
@@ -1293,7 +1425,10 @@ def evaluate_hip3_corporate_action_guard(
     new_effective_events: List[CorporateActionEvent] = []
     straddle_bar = False
     for ev in visible_primary:
-        if ev.event_id in applied_set:
+        if ev.event_id in conflicting_canonical_ids:
+            continue
+        ev_aliases = primary_aliases.get(ev.event_id, frozenset((ev.event_id,)))
+        if any(aid in applied_set for aid in ev_aliases):
             continue
         if ev.effective_ts_ms < bar_close_ts and ev.effective_ts_ms <= decision_ts_ms:
             new_effective_events.append(ev)
@@ -1353,6 +1488,7 @@ def evaluate_hip3_corporate_action_guard(
 
     if visible_conflict:
         halted = True
+        reasons.append("CONFLICTING_CORPORATE_ACTION_HALT")
         reasons.append("CONFLICTING_CORPORATE_ACTION_EVENTS")
 
     if bar.trading_halted:
@@ -1565,11 +1701,27 @@ def adjust_hip3_series_causal(
     arrived_bars: List[Hip3Bar] = []
     dropped_future = 0
     for b in bars:
-        arr_ts = b.effective_arrival_ts_ms
+        arr_ts = b.effective_arrival_ts_ms if isinstance(b, Hip3Bar) else -1
         if decision_ts_ms is not None and arr_ts > 0 and arr_ts > decision_ts_ms:
             dropped_future += 1
             continue
         arrived_bars.append(b)
+
+    # Process series strictly on a monotonic availability clock (arrival_ts_ms non-decreasing)
+    # so unarrived earlier bars are NEVER peeked by bars that arrived sooner, and emitted
+    # decisions are strictly monotonic in availability time.
+    keyed_bars: List[Tuple[int, int, int, int, Hip3Bar]] = []
+    running_clock = 0
+    for orig_idx, b in enumerate(arrived_bars):
+        arr_ts = b.effective_arrival_ts_ms if isinstance(b, Hip3Bar) else -1
+        if arr_ts > 0:
+            running_clock = max(running_clock, arr_ts)
+            b_open = int(b.open_ts_ms) if _is_valid_int_ts(b.open_ts_ms) else -1
+            b_close = b.close_ts_ms
+            keyed_bars.append((arr_ts, b_open, b_close, orig_idx, b))
+        else:
+            keyed_bars.append((running_clock, -1, -1, orig_idx, b))
+    keyed_bars.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
     decisions: List[GuardDecision] = []
     curr_num = _DEC_ONE
@@ -1577,14 +1729,27 @@ def adjust_hip3_series_causal(
     applied_ids: Tuple[str, ...] = ()
     sticky_jump_halted = False
     last_valid_bar: Optional[Hip3Bar] = None
+    monotonic_clock_ms: Optional[int] = None
 
-    for b in arrived_bars:
-        bar_err, _ = _validate_bar(b)
+    for _sort_ts, _open_k, _close_k, _orig_idx, b in keyed_bars:
+        raw_arr_ts = b.effective_arrival_ts_ms if isinstance(b, Hip3Bar) else -1
         # Use bar's own causal arrival clock so historical bars never peek at
-        # announcements occurring after that bar arrived.
-        eval_ts = b.effective_arrival_ts_ms if bar_err is None else (decision_ts_ms or b.effective_arrival_ts_ms)
+        # announcements or bars arriving later; keep eval_ts strictly monotonic.
+        if raw_arr_ts > 0:
+            eval_ts = raw_arr_ts
+        elif monotonic_clock_ms is not None:
+            eval_ts = monotonic_clock_ms
+        elif decision_ts_ms is not None:
+            eval_ts = decision_ts_ms
+        else:
+            eval_ts = -1
+
         if decision_ts_ms is not None and eval_ts > decision_ts_ms:
             eval_ts = decision_ts_ms
+        if monotonic_clock_ms is not None and eval_ts > 0 and eval_ts < monotonic_clock_ms:
+            eval_ts = monotonic_clock_ms
+        if eval_ts > 0:
+            monotonic_clock_ms = eval_ts
 
         dec = evaluate_hip3_corporate_action_guard(
             ticker=canon_ticker,
