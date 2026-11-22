@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-22T02:08:54",
+ "ran": "2026-11-22T03:06:53",
  "rule": "twin_tight",
  "venue": "paper-twin",
  "paper": true,
@@ -27,7 +27,7 @@
   "failed_pairs": 0,
   "legged_exits": 1,
   "loss_stops": 0,
-  "reconnects": 2169,
+  "reconnects": 2222,
   "bad_messages": 0
  },
  "failed_today": 0,

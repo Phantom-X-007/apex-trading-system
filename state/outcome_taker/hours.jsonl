@@ -200,3 +200,16 @@
 {"hour": "2026-11-21T10:00:00", "active": 54, "signals": 16, "positions": 15, "no_book": 1, "closed": 0, "recorded_at": "2026-11-21T13:14:10.685700"}
 {"hour": "2026-11-21T11:00:00", "active": 100, "signals": 18, "positions": 9, "no_book": 9, "closed": 0, "recorded_at": "2026-11-21T13:14:10.685700"}
 {"hour": "2026-11-21T12:00:00", "active": 50, "signals": 3, "positions": 0, "no_book": 3, "closed": 0, "recorded_at": "2026-11-21T13:14:10.685700"}
+{"hour": "2026-11-21T13:00:00", "active": 48, "signals": 8, "positions": 8, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T14:00:00", "active": 97, "signals": 32, "positions": 0, "no_book": 32, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T15:00:00", "active": 32, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T16:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T17:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T18:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T19:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T20:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T21:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T22:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-21T23:00:00", "active": 0, "signals": 0, "positions": 0, "no_book": 0, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-22T00:00:00", "active": 8, "signals": 4, "positions": 0, "no_book": 4, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}
+{"hour": "2026-11-22T01:00:00", "active": 31, "signals": 2, "positions": 0, "no_book": 2, "closed": 0, "recorded_at": "2026-11-22T02:26:01.431738"}

@@ -9,15 +9,93 @@
   "error": "URLError(TimeoutError(10060, 'A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond', None, 10060, None))",
   "failed_steps": {
     "hl_core_exec": {
-      "at": "2026-11-22T00:45:15+00:00",
+      "at": "2026-11-22T02:16:34+00:00",
       "type": "RuntimeError",
-      "count": 11,
+      "count": 12,
       "net": true
     },
     "hl_books": {
-      "at": "2026-11-22T01:47:21+00:00",
+      "at": "2026-11-22T02:10:18+00:00",
       "type": "ConnectTimeout",
-      "count": 4,
+      "count": 5,
+      "net": true
+    },
+    "stack": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_c": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_n": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_max": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_all": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_best": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_dyn": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_combo": {
+      "at": "2026-11-22T02:17:34+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_lab": {
+      "at": "2026-11-22T02:17:35+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_core": {
+      "at": "2026-11-22T02:17:35+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "ledger": {
+      "at": "2026-11-22T02:19:13+00:00",
+      "type": "RuntimeError",
+      "count": 1,
+      "net": true
+    },
+    "hl_outcomes": {
+      "at": "2026-11-22T02:26:01+00:00",
+      "type": "TimeoutError",
+      "count": 1,
+      "net": true
+    },
+    "hl_xyz": {
+      "at": "2026-11-22T02:27:40+00:00",
+      "type": "ConnectTimeout",
+      "count": 1,
       "net": true
     }
   },

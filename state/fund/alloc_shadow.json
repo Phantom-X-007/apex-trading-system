@@ -18,11 +18,11 @@
    "bucket": "crypto",
    "cap": 0.1,
    "holds": true,
-   "net_after": -0.081429,
-   "net_before": -0.200237,
+   "net_after": -0.083006,
+   "net_before": -0.197837,
    "scale": {
-    "macro": 0.463822,
-    "trend": 0.660336
+    "macro": 0.481232,
+    "trend": 0.665751
    }
   },
   {
@@ -33,17 +33,17 @@
    "cap": 0.1,
    "holds": true,
    "net_after": 0.1,
-   "net_before": 0.142369,
+   "net_before": 0.138343,
    "scale": {
-    "macro": 0.463822
+    "macro": 0.481232
    }
   }
  ],
  "diff_vs_fixed": {
   "bayes_band": -0.012857,
-  "macro": -0.536178,
+  "macro": -0.518768,
   "ml": 0.0,
-  "trend": -0.410414
+  "trend": -0.40558
  },
  "groups": [
   [
@@ -75,11 +75,11 @@
  },
  "net_exposure": {
   "fixed": {
-   "crypto": -0.22431,
-   "xyz": 0.2156
+   "crypto": -0.22191,
+   "xyz": 0.2078
   },
   "shadow": {
-   "crypto": -0.081429,
+   "crypto": -0.083006,
    "xyz": 0.1
   }
  },
@@ -91,11 +91,11 @@
  ],
  "output_weights": {
   "bayes_band": 0.10714285714285714,
-  "macro": 0.46382189239332094,
+  "macro": 0.48123195380173245,
   "ml": 1.0,
-  "trend": 0.5895861067408931
+  "trend": 0.5944203128431635
  },
- "ran": "2026-11-21T13:07:53",
+ "ran": "2026-11-22T02:17:35",
  "too_little_history": [],
  "trades": false
 }
