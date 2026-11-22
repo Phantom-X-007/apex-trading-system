@@ -1,0 +1,1363 @@
+"""Comprehensive offline tests for APEX Wave 16B Engine #1:
+Read-Only WebSocket Private Order Lifecycle Mirror & Paper Post-Only Execution Router.
+"""
+from __future__ import annotations
+
+import ast
+from decimal import Decimal
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from apex.desk.ws_order_lifecycle_mirror import (
+    ADVISORY_ONLY,
+    EXECUTION_MODE,
+    FEE_SCHEDULE_VERIFIED,
+    GENESIS_CHAIN_HASH,
+    LIVE_ORDER_CAPABLE,
+    MAX_BBO_AGE_MS,
+    SCHEMA_VERSION,
+    VENUE_FEE_SCHEDULES,
+    BookQuote,
+    DuplicateCloidError,
+    FeedHaltError,
+    FeedHealthState,
+    MarketStep,
+    OrderLifecycleMirror,
+    OrderSide,
+    OrderState,
+    OverfillError,
+    PaperPostOnlyRouter,
+    PaperRouteRequest,
+    PreSendJournalRecord,
+    RestOrderSnapshot,
+    StaleQuoteError,
+    UnarrivedQuoteError,
+    WsEventType,
+    WsOrderEvent,
+    assert_no_secrets,
+    build_ws_lifecycle_mirror_summary,
+    encode_deterministic_cloid,
+    sanitize_for_strict_json,
+    to_decimal,
+    to_strict_json,
+    validate_book_quote,
+)
+
+
+MODULE_PATH = (
+    Path(__file__).resolve().parent.parent / "apex" / "desk" / "ws_order_lifecycle_mirror.py"
+)
+
+
+def _fresh_book(
+    *,
+    coin: str = "BTC",
+    bid: str = "64000.00",
+    ask: str = "64008.00",
+    book_ts_ms: int = 1_763_000_000_000,
+    arrival_ts_ms: int = 1_763_000_000_050,
+    tick_size: str = "0.50",
+    lot_size: str = "0.001",
+) -> BookQuote:
+    return BookQuote(
+        coin=coin,
+        bid=Decimal(bid),
+        ask=Decimal(ask),
+        bid_sz=Decimal("5.0"),
+        ask_sz=Decimal("5.0"),
+        book_ts_ms=book_ts_ms,
+        arrival_ts_ms=arrival_ts_ms,
+        tick_size=Decimal(tick_size),
+        lot_size=Decimal(lot_size),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Constitutional Safety, Venue Metadata & live=True PermissionError
+# ---------------------------------------------------------------------------
+def test_constitutional_constants_and_live_true_permission_error() -> None:
+    assert EXECUTION_MODE == "PAPER_SHADOW_ONLY"
+    assert LIVE_ORDER_CAPABLE is False
+    assert FEE_SCHEDULE_VERIFIED is False
+    assert ADVISORY_ONLY is True
+    assert MAX_BBO_AGE_MS == 30_000
+
+    for sched in VENUE_FEE_SCHEDULES.values():
+        assert sched.fee_schedule_verified is False
+
+    with pytest.raises(PermissionError):
+        OrderLifecycleMirror(live=True)
+    with pytest.raises(PermissionError):
+        PaperPostOnlyRouter(live=True)
+    with pytest.raises(PermissionError):
+        build_ws_lifecycle_mirror_summary(live=True)
+
+    bk = _fresh_book()
+    with pytest.raises(PermissionError):
+        PaperRouteRequest(
+            cycle_id="c1",
+            coin="BTC",
+            side=OrderSide.BUY,
+            target_qty=Decimal("0.1"),
+            decision_ts_ms=bk.arrival_ts_ms + 10,
+            arrival_book=bk,
+            live=True,
+        )
+
+    router = PaperPostOnlyRouter(live=False)
+    req = PaperRouteRequest(
+        cycle_id="c1",
+        coin="BTC",
+        side=OrderSide.BUY,
+        target_qty=Decimal("0.1"),
+        decision_ts_ms=bk.arrival_ts_ms + 10,
+        arrival_book=bk,
+    )
+    with pytest.raises(PermissionError):
+        router.route_order(req, live=True)
+
+    with pytest.raises(TypeError):
+        OrderLifecycleMirror(live="yes")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 2. Sequence-Gap Halt & Clean REST Snapshot Reconciliation Recovery
+# ---------------------------------------------------------------------------
+def test_sequence_gap_halt_and_rest_snapshot_reconcile_recovery() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    router = PaperPostOnlyRouter(venue="hyperliquid", mirror=mirror, live=False)
+
+    cid_1 = encode_deterministic_cloid("hyperliquid", "seq-test-1", "BTC", "a")
+    bk = _fresh_book(book_ts_ms=t0 - 100, arrival_ts_ms=t0 - 50)
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_1,
+            coin="BTC",
+            side=OrderSide.BUY,
+            qty=Decimal("0.500"),
+            limit_px=Decimal("64000.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+        ),
+        book=bk,
+        now_ms=t0,
+    )
+
+    # Contiguous seq 1 -> ACK succeeds
+    r1 = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 20,
+            arrival_ts_ms=t0 + 30,
+            cloid=cid_1,
+            venue_order_id="oid-1",
+        ),
+        now_ms=t0 + 30,
+    )
+    assert r1.accepted is True
+    assert r1.feed_health == FeedHealthState.HEALTHY
+    assert r1.openings_allowed is True
+    assert r1.reductions_allowed is True
+    assert mirror.last_seq == 1
+
+    # Gap: seq jumps from 1 -> 4 (missing 2, 3) -> immediate SEQUENCE_GAP_HALT
+    r_gap = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=4,
+            event_type=WsEventType.PARTIAL_FILL,
+            event_ts_ms=t0 + 100,
+            arrival_ts_ms=t0 + 120,
+            cloid=cid_1,
+            fill_id="fill-gapped",
+            fill_qty=Decimal("0.200"),
+            fill_px=Decimal("64000.00"),
+        ),
+        now_ms=t0 + 120,
+    )
+    assert r_gap.accepted is False
+    assert r_gap.status == "SEQUENCE_GAP_HALT"
+    assert r_gap.expected_seq == 2
+    assert r_gap.seq_num == 4
+    assert r_gap.feed_health == FeedHealthState.SEQUENCE_GAP_HALT
+    assert r_gap.openings_allowed is False
+    assert r_gap.reductions_allowed is True
+    assert r_gap.reconcile_required is True
+    assert mirror.openings_allowed is False
+    assert mirror.reductions_allowed is True
+    assert mirror.last_seq == 1  # Gapped delta was NOT silently applied!
+    assert mirror.get_order(cid_1).filled_qty == Decimal("0")  # type: ignore[union-attr]
+
+    # While halted: new openings are blocked on both mirror and router
+    cid_open = encode_deterministic_cloid("hyperliquid", "seq-test-2", "BTC", "open")
+    with pytest.raises(FeedHaltError):
+        mirror.register_intent(
+            PreSendJournalRecord(
+                venue="hyperliquid",
+                cloid=cid_open,
+                coin="BTC",
+                side=OrderSide.BUY,
+                qty=Decimal("0.100"),
+                limit_px=Decimal("64000.00"),
+                reduce_only=False,
+                sent_ts_ms=t0 + 200,
+            ),
+            now_ms=t0 + 200,
+        )
+
+    blocked_route = router.route_order(
+        PaperRouteRequest(
+            cycle_id="seq-test-2",
+            coin="BTC",
+            side=OrderSide.BUY,
+            target_qty=Decimal("0.100"),
+            decision_ts_ms=t0 + 200,
+            arrival_book=_fresh_book(book_ts_ms=t0 + 150, arrival_ts_ms=t0 + 180),
+            reduce_only=False,
+        )
+    )
+    assert blocked_route.status == "REJECTED"
+    assert blocked_route.reject_reason == "OPENINGS_BLOCKED_SEQUENCE_GAP_HALT"
+
+    # While halted: risk-reducing orders are NEVER blocked!
+    cid_reduce = encode_deterministic_cloid("hyperliquid", "seq-test-2", "BTC", "reduce")
+    red_order = mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_reduce,
+            coin="BTC",
+            side=OrderSide.SELL,
+            qty=Decimal("0.100"),
+            limit_px=Decimal("64008.00"),
+            reduce_only=True,
+            sent_ts_ms=t0 + 210,
+        ),
+        now_ms=t0 + 210,
+    )
+    assert red_order.state == OrderState.INTENT_RECORDED
+    reduce_route = router.route_order(
+        PaperRouteRequest(
+            cycle_id="seq-test-2",
+            coin="BTC",
+            side=OrderSide.SELL,
+            target_qty=Decimal("0.100"),
+            decision_ts_ms=t0 + 210,
+            arrival_book=_fresh_book(book_ts_ms=t0 + 180, arrival_ts_ms=t0 + 200),
+            reduce_only=True,
+            leg="reduce",
+        )
+    )
+    assert reduce_route.status != "REJECTED"
+    assert reduce_route.filled_total_qty == Decimal("0.100")
+
+    # Subsequent WS frame while still unreconciled is rejected
+    r_blocked_ws = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=5,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 250,
+            arrival_ts_ms=t0 + 260,
+            cloid=cid_reduce,
+        ),
+        now_ms=t0 + 260,
+    )
+    assert r_blocked_ws.accepted is False
+    assert r_blocked_ws.status == "FEED_HALTED_RECONCILE_REQUIRED"
+
+    # Stale REST snapshot rejected fail-closed
+    with pytest.raises(StaleQuoteError):
+        mirror.reconcile_rest_snapshot(
+            snapshot_seq_num=4,
+            order_snapshots=[],
+            now_ms=t0 + 50_000,
+            snapshot_ts_ms=t0 + 10_000,
+        )
+
+    # Rewound snapshot_seq_num rejected fail-closed
+    with pytest.raises(ValueError):
+        mirror.reconcile_rest_snapshot(snapshot_seq_num=0, order_snapshots=[], now_ms=t0 + 300)
+
+    # Clean authoritative REST snapshot reconciles partial fill and restores HEALTHY
+    rec = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=4,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid=cid_1,
+                coin="BTC",
+                status=OrderState.PARTIALLY_FILLED,
+                filled_qty=Decimal("0.200"),
+                avg_fill_px=Decimal("64000.00"),
+                venue_order_id="oid-1",
+                fill_ids=("fill-gapped",),
+            )
+        ],
+        now_ms=t0 + 400,
+        snapshot_ts_ms=t0 + 350,
+        arrival_ts_ms=t0 + 380,
+    )
+    assert rec.reconciled is True
+    assert rec.status == "RECONCILED_HEALTHY"
+    assert rec.feed_health == FeedHealthState.HEALTHY
+    assert rec.openings_allowed is True
+    assert rec.reductions_allowed is True
+    assert rec.reconcile_required is False
+    assert mirror.last_seq == 4
+    assert mirror.get_order(cid_1).filled_qty == Decimal("0.200")  # type: ignore[union-attr]
+    assert mirror.get_order(cid_1).open_qty == Decimal("0.300")  # type: ignore[union-attr]
+
+    # Contiguous seq 5 resumes cleanly after recovery!
+    r5 = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=5,
+            event_type=WsEventType.FILL,
+            event_ts_ms=t0 + 500,
+            arrival_ts_ms=t0 + 520,
+            cloid=cid_1,
+            fill_id="fill-final",
+            fill_qty=Decimal("0.300"),
+            fill_px=Decimal("64000.00"),
+        ),
+        now_ms=t0 + 520,
+    )
+    assert r5.accepted is True
+    assert r5.order_state == OrderState.FILLED
+    assert mirror.get_order(cid_1).filled_qty == Decimal("0.500")  # type: ignore[union-attr]
+    assert mirror.verify_event_chain() is True
+
+
+def test_out_of_order_seq_and_disconnect_halt_openings() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="binance", initial_seq=0, live=False)
+    cid = encode_deterministic_cloid("binance", "c-ooo", "ETH", "1")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="binance",
+            cloid=cid,
+            coin="ETH",
+            side=OrderSide.BUY,
+            qty=Decimal("1.0"),
+            limit_px=Decimal("3000.0"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="binance",
+            seq_num=1,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 10,
+            arrival_ts_ms=t0 + 20,
+            cloid=cid,
+        ),
+        now_ms=t0 + 20,
+    )
+    # Replayed seq_num=1 (out-of-order <= last_seq) halts openings
+    dup_seq = mirror.ingest_event(
+        WsOrderEvent(
+            venue="binance",
+            seq_num=1,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 25,
+            arrival_ts_ms=t0 + 30,
+            cloid=cid,
+        ),
+        now_ms=t0 + 30,
+    )
+    assert dup_seq.status == "SEQUENCE_GAP_HALT"
+    assert dup_seq.openings_allowed is False
+    assert dup_seq.reductions_allowed is True
+
+    # Reconcile then test DISCONNECT frame
+    mirror.reconcile_rest_snapshot(snapshot_seq_num=1, order_snapshots=[], now_ms=t0 + 40)
+    disc = mirror.ingest_event(
+        WsOrderEvent(
+            venue="binance",
+            seq_num=2,
+            event_type=WsEventType.DISCONNECT,
+            event_ts_ms=t0 + 50,
+            arrival_ts_ms=t0 + 55,
+            reason="socket_eof",
+        ),
+        now_ms=t0 + 55,
+    )
+    assert disc.status == "DISCONNECTED_HALT"
+    assert disc.openings_allowed is False
+    assert disc.reductions_allowed is True
+    assert mirror.disconnect_count == 1
+
+
+# ---------------------------------------------------------------------------
+# 3. Cancel-vs-Fill Race & Duplicate Fill / Overfill Guards
+# ---------------------------------------------------------------------------
+def test_cancel_vs_fill_race_preserves_exact_qty_and_ignores_stale_cancel_ack() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "race-1", "SOL", "leg")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="SOL",
+            side=OrderSide.SELL,
+            qty=Decimal("25.0"),
+            limit_px=Decimal("180.50"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+            pair_id="pair-race-guard",
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 10,
+            arrival_ts_ms=t0 + 15,
+            cloid=cid,
+        ),
+        now_ms=t0 + 15,
+    )
+
+    # Cancel sent -> enters CANCEL_PENDING_UNCERTAIN (never assumes cancelled!)
+    uncertain = mirror.record_cancel_sent(cid, now_ms=t0 + 1_000)
+    assert uncertain.state == OrderState.CANCEL_PENDING_UNCERTAIN
+    assert uncertain.exposure_uncertain is True
+    assert uncertain.remaining_qty == Decimal("25.0")
+    assert mirror.can_submit_order(reduce_only=False, pair_id="pair-race-guard").allowed is False
+
+    # Partial fill arrives while cancel is in flight -> stays CANCEL_PENDING_UNCERTAIN
+    pf = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=2,
+            event_type=WsEventType.PARTIAL_FILL,
+            event_ts_ms=t0 + 1_005,
+            arrival_ts_ms=t0 + 1_015,
+            cloid=cid,
+            fill_id="race-f1",
+            fill_qty=Decimal("10.0"),
+            fill_px=Decimal("180.50"),
+        ),
+        now_ms=t0 + 1_015,
+    )
+    assert pf.accepted is True
+    assert pf.order_state == OrderState.CANCEL_PENDING_UNCERTAIN
+    assert mirror.get_order(cid).filled_qty == Decimal("10.0")  # type: ignore[union-attr]
+    assert mirror.get_order(cid).remaining_qty == Decimal("15.0")  # type: ignore[union-attr]
+
+    # Duplicate replay of race-f1 -> ignored cleanly, zero double-count
+    dup = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=3,
+            event_type=WsEventType.PARTIAL_FILL,
+            event_ts_ms=t0 + 1_005,
+            arrival_ts_ms=t0 + 1_020,
+            cloid=cid,
+            fill_id="race-f1",
+            fill_qty=Decimal("10.0"),
+            fill_px=Decimal("180.50"),
+        ),
+        now_ms=t0 + 1_020,
+    )
+    assert dup.duplicate_fill_ignored is True
+    assert mirror.get_order(cid).filled_qty == Decimal("10.0")  # type: ignore[union-attr]
+
+    # Final fill arrives before CANCEL_ACK -> CANCEL_REJECTED_FILLED
+    fin = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=4,
+            event_type=WsEventType.FILL,
+            event_ts_ms=t0 + 1_012,
+            arrival_ts_ms=t0 + 1_025,
+            cloid=cid,
+            fill_id="race-f2",
+            fill_qty=Decimal("15.0"),
+            fill_px=Decimal("180.50"),
+        ),
+        now_ms=t0 + 1_025,
+    )
+    assert fin.status == "CANCEL_REJECTED_FILLED"
+    assert fin.order_state == OrderState.CANCEL_REJECTED_FILLED
+    order = mirror.get_order(cid)
+    assert order is not None
+    assert order.filled_qty == Decimal("25.0")
+    assert order.remaining_qty == Decimal("0")
+    assert order.open_qty == Decimal("0")
+    assert order.cancel_race_resolved is True
+    assert order.exposure_uncertain is False
+
+    # Late stale CANCEL_ACK arrives -> ignored without corrupting state or position qty!
+    stale_ack = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=5,
+            event_type=WsEventType.CANCEL_ACK,
+            event_ts_ms=t0 + 1_020,
+            arrival_ts_ms=t0 + 1_035,
+            cloid=cid,
+        ),
+        now_ms=t0 + 1_035,
+    )
+    assert stale_ack.stale_cancel_ack_ignored is True
+    assert stale_ack.order_state == OrderState.CANCEL_REJECTED_FILLED
+    assert order.filled_qty == Decimal("25.0")
+    assert mirror.position_qty_by_coin()["SOL"] == Decimal("-25.00000000")
+    assert mirror.cancel_race_resolved_count == 1
+    assert mirror.duplicate_fill_count == 1
+
+
+def test_partial_fill_during_cancel_then_cancel_ack_conserves_qty_and_overfill_fails_closed() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", initial_seq=0, live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "race-partial-cancel", "ETH", "1")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="ETH",
+            side=OrderSide.BUY,
+            qty=Decimal("10.0"),
+            limit_px=Decimal("3000.0"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.ACK,
+            event_ts_ms=t0 + 5,
+            arrival_ts_ms=t0 + 10,
+            cloid=cid,
+        ),
+        now_ms=t0 + 10,
+    )
+    mirror.record_cancel_sent(cid, now_ms=t0 + 100)
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=2,
+            event_type=WsEventType.PARTIAL_FILL,
+            event_ts_ms=t0 + 102,
+            arrival_ts_ms=t0 + 110,
+            cloid=cid,
+            fill_id="pf-1",
+            fill_qty=Decimal("3.5"),
+            fill_px=Decimal("3000.0"),
+        ),
+        now_ms=t0 + 110,
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=3,
+            event_type=WsEventType.CANCEL_ACK,
+            event_ts_ms=t0 + 115,
+            arrival_ts_ms=t0 + 125,
+            cloid=cid,
+        ),
+        now_ms=t0 + 125,
+    )
+    order = mirror.get_order(cid)
+    assert order is not None
+    assert order.state == OrderState.CANCELLED
+    assert order.filled_qty == Decimal("3.5")
+    assert order.cancelled_qty == Decimal("6.5")
+    assert order.open_qty == Decimal("0")
+    assert order.filled_qty + order.cancelled_qty + order.open_qty == order.sent_qty
+
+    # Overfill protection fails closed and halts openings
+    cid2 = encode_deterministic_cloid("hyperliquid", "overfill", "ETH", "2")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid2,
+            coin="ETH",
+            side=OrderSide.BUY,
+            qty=Decimal("1.0"),
+            limit_px=Decimal("3000.0"),
+            reduce_only=False,
+            sent_ts_ms=t0 + 200,
+        )
+    )
+    with pytest.raises(OverfillError):
+        mirror.ingest_event(
+            WsOrderEvent(
+                venue="hyperliquid",
+                seq_num=4,
+                event_type=WsEventType.PARTIAL_FILL,
+                event_ts_ms=t0 + 210,
+                arrival_ts_ms=t0 + 215,
+                cloid=cid2,
+                fill_id="over-1",
+                fill_qty=Decimal("1.5"),
+                fill_px=Decimal("3000.0"),
+            ),
+            now_ms=t0 + 215,
+        )
+    assert mirror.openings_allowed is False
+    assert mirror.reductions_allowed is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Stale-Book (> 30s) & Unarrived Quote Rejection Tests
+# ---------------------------------------------------------------------------
+def test_stale_book_and_unarrived_quote_rejections() -> None:
+    t0 = 1_763_000_000_000
+    router = PaperPostOnlyRouter(venue="hyperliquid", max_bbo_age_ms=MAX_BBO_AGE_MS, live=False)
+
+    # Exact 30_000 ms age boundary passes
+    boundary_book = _fresh_book(book_ts_ms=t0 - 30_000, arrival_ts_ms=t0 - 29_900)
+    validate_book_quote(boundary_book, decision_ts_ms=t0)
+
+    # 30_001 ms age (> 30s) rejected fail-closed
+    stale_book = _fresh_book(book_ts_ms=t0 - 30_001, arrival_ts_ms=t0 - 29_900)
+    with pytest.raises(StaleQuoteError):
+        validate_book_quote(stale_book, decision_ts_ms=t0)
+
+    stale_rep = router.route_order(
+        PaperRouteRequest(
+            cycle_id="stale-1",
+            coin="BTC",
+            side=OrderSide.BUY,
+            target_qty=Decimal("0.100"),
+            decision_ts_ms=t0,
+            arrival_book=stale_book,
+        )
+    )
+    assert stale_rep.status == "REJECTED"
+    assert stale_rep.reject_reason == "STALE_BOOK_REJECTED"
+    assert stale_rep.filled_total_qty == Decimal("0")
+
+    # Unarrived quote (arrival_ts_ms > decision_ts_ms) rejected fail-closed even for reduce_only
+    future_book = _fresh_book(book_ts_ms=t0 - 10, arrival_ts_ms=t0 + 1)
+    with pytest.raises(UnarrivedQuoteError):
+        validate_book_quote(future_book, decision_ts_ms=t0)
+
+    unarrived_rep = router.route_order(
+        PaperRouteRequest(
+            cycle_id="unarrived-1",
+            coin="BTC",
+            side=OrderSide.SELL,
+            target_qty=Decimal("0.100"),
+            decision_ts_ms=t0,
+            arrival_book=future_book,
+            reduce_only=True,
+        )
+    )
+    assert unarrived_rep.status == "REJECTED"
+    assert unarrived_rep.reject_reason == "UNARRIVED_QUOTE_REJECTED"
+
+    # Mirror ingest_event also rejects unarrived WS frame (frame.arrival_ts_ms > now_ms)
+    mirror = OrderLifecycleMirror(venue="hyperliquid", live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "c-arr", "BTC", "1")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="BTC",
+            side=OrderSide.BUY,
+            qty=Decimal("0.1"),
+            limit_px=Decimal("64000.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+        )
+    )
+    with pytest.raises(UnarrivedQuoteError):
+        mirror.ingest_event(
+            WsOrderEvent(
+                venue="hyperliquid",
+                seq_num=1,
+                event_type=WsEventType.ACK,
+                event_ts_ms=t0 + 10,
+                arrival_ts_ms=t0 + 100,
+                cloid=cid,
+            ),
+            now_ms=t0 + 50,
+        )
+
+    # Stale fallback book at TTL expiry refuses fabricated fallback fill
+    fresh_start = _fresh_book(book_ts_ms=t0 - 10_000, arrival_ts_ms=t0 - 9_950)
+    stale_fb_rep = router.route_order(
+        PaperRouteRequest(
+            cycle_id="stale-fb",
+            coin="BTC",
+            side=OrderSide.BUY,
+            target_qty=Decimal("0.100"),
+            decision_ts_ms=t0,
+            arrival_book=fresh_start,
+            ttl_ms=25_000,  # At deadline t0+25s, book age is 35s > 30s!
+        ),
+        market_steps=[],
+    )
+    assert stale_fb_rep.status == "UNFILLED_STALE_FALLBACK"
+    assert stale_fb_rep.unfilled_qty == Decimal("0.100")
+    assert stale_fb_rep.savings_vs_ioc_bp is None
+
+
+# ---------------------------------------------------------------------------
+# 5. One-Leg Orphan Exposure Detection + Mandatory Taker Fallback Cost
+# ---------------------------------------------------------------------------
+def test_one_leg_orphan_exposure_triggers_mandatory_taker_fallback_cross() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(
+        venue="hyperliquid",
+        initial_seq=0,
+        default_max_orphan_usd=Decimal("250.00"),
+        live=False,
+    )
+    pair_id = "pair-eth-basis-42"
+    mirror.register_pair(pair_id, max_orphan_usd=Decimal("250.00"))
+
+    eth_book = _fresh_book(
+        coin="ETH",
+        bid="3000.00",
+        ask="3003.00",
+        book_ts_ms=t0 - 100,
+        arrival_ts_ms=t0 - 50,
+        tick_size="0.10",
+        lot_size="0.01",
+    )
+    cid_a = encode_deterministic_cloid("hyperliquid", "pair-42", "ETH", "legA")
+    cid_b = encode_deterministic_cloid("hyperliquid", "pair-42", "ETH", "legB")
+
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_a,
+            coin="ETH",
+            side=OrderSide.BUY,
+            qty=Decimal("4.00"),
+            limit_px=Decimal("3000.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+            pair_id=pair_id,
+            leg_role="LEG_A",
+        ),
+        book=eth_book,
+        now_ms=t0,
+    )
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_b,
+            coin="ETH",
+            side=OrderSide.SELL,
+            qty=Decimal("4.00"),
+            limit_px=Decimal("3003.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+            pair_id=pair_id,
+            leg_role="LEG_B",
+        ),
+        book=eth_book,
+        now_ms=t0,
+    )
+
+    # Leg A fills (+4 ETH = +$12,006 at mid $3,001.50); Leg B still pending -> no orphan trigger yet
+    r_a = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.FILL,
+            event_ts_ms=t0 + 20,
+            arrival_ts_ms=t0 + 30,
+            cloid=cid_a,
+            fill_id="orphan-f-a",
+            fill_qty=Decimal("4.00"),
+            fill_px=Decimal("3000.00"),
+            book=eth_book,
+        ),
+        now_ms=t0 + 30,
+    )
+    assert r_a.orphan_actions == ()
+
+    # Leg B fails with POST_ONLY_REJECT -> IMMEDIATE mandatory ORPHAN_FALLBACK_CROSS!
+    r_b = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=2,
+            event_type=WsEventType.POST_ONLY_REJECT,
+            event_ts_ms=t0 + 40,
+            arrival_ts_ms=t0 + 50,
+            cloid=cid_b,
+            reason="post_only_would_cross",
+            book=eth_book,
+        ),
+        now_ms=t0 + 50,
+    )
+    assert len(r_b.orphan_actions) == 1
+    act = r_b.orphan_actions[0]
+    assert act.action_type == "ORPHAN_FALLBACK_CROSS"
+    assert act.reduce_only is True
+    assert act.side == OrderSide.SELL  # Opposite of long orphan Leg A!
+    assert act.orphan_qty == Decimal("4.00000000")
+    assert act.net_orphan_usd == Decimal("12006.000000")
+    assert act.reference_mid_px == Decimal("3001.50000000")
+    # Strict no-mid-fill verification: SELL crosses bid * (1 - 2bp) = 3000 * 0.9998 = 2999.40
+    assert act.fallback_cross_px == Decimal("2999.40000000")
+    assert act.half_spread_cost_usd == Decimal("6.000000")  # 4 * (3001.50 - 3000.00)
+    assert act.impact_cost_usd == Decimal("2.400000")  # 4 * (3000.00 - 2999.40)
+    expected_fee = (Decimal("4") * Decimal("2999.40") * Decimal("0.00045")).quantize(
+        Decimal("0.000001")
+    )
+    assert act.taker_fee_usd == expected_fee
+    assert act.total_orphan_cost_usd == act.half_spread_cost_usd + act.impact_cost_usd + act.taker_fee_usd
+    assert act.total_orphan_cost_bp > Decimal("0")
+    assert act.book_derived is True
+    assert act.execution_mode == "PAPER_SHADOW_ONLY"
+    assert act.live_order_capable is False
+    assert act.fee_schedule_verified is False
+
+    # Re-evaluating same mitigated pair does not double-emit fallback action
+    assert mirror.evaluate_orphan_exposure(pair_id, t0 + 60, book_by_coin={"ETH": eth_book}) is None
+
+
+def test_short_orphan_buy_fallback_and_conservative_no_book_fallback() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(
+        venue="hyperliquid",
+        initial_seq=0,
+        default_max_orphan_usd=Decimal("100.00"),
+        live=False,
+    )
+    pair_id = "pair-short-orphan-1"
+    cid_a = encode_deterministic_cloid("hyperliquid", "short-orp", "SOL", "A")
+    cid_b = encode_deterministic_cloid("hyperliquid", "short-orp", "SOL", "B")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_a,
+            coin="SOL",
+            side=OrderSide.SELL,
+            qty=Decimal("10.0"),
+            limit_px=Decimal("200.00"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+            pair_id=pair_id,
+            max_orphan_usd=Decimal("100.00"),
+        )
+    )
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid_b,
+            coin="SOL",
+            side=OrderSide.BUY,
+            qty=Decimal("10.0"),
+            limit_px=Decimal("199.90"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+            pair_id=pair_id,
+            max_orphan_usd=Decimal("100.00"),
+        )
+    )
+    mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.FILL,
+            event_ts_ms=t0 + 10,
+            arrival_ts_ms=t0 + 15,
+            cloid=cid_a,
+            fill_id="short-orp-a",
+            fill_qty=Decimal("10.0"),
+            fill_px=Decimal("200.00"),
+        ),
+        now_ms=t0 + 15,
+    )
+    # Leg B expires unfilled with NO book attached -> conservative half-spread + impact BUY cross!
+    res = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=2,
+            event_type=WsEventType.EXPIRED,
+            event_ts_ms=t0 + 50,
+            arrival_ts_ms=t0 + 60,
+            cloid=cid_b,
+            reason="ioc_unfilled",
+        ),
+        now_ms=t0 + 60,
+    )
+    assert len(res.orphan_actions) == 1
+    act = res.orphan_actions[0]
+    assert act.side == OrderSide.BUY  # Opposite of short orphan!
+    assert act.reduce_only is True
+    assert act.book_derived is False
+    assert act.fallback_cross_px > act.reference_mid_px  # Never mid!
+    assert act.total_orphan_cost_usd == act.half_spread_cost_usd + act.impact_cost_usd + act.taker_fee_usd
+    assert act.total_orphan_cost_usd > Decimal("0")
+
+
+def test_foreign_order_halt_and_adverse_drift_abort_router() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", live=False)
+    foreign = mirror.ingest_event(
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=1,
+            event_type=WsEventType.FILL,
+            event_ts_ms=t0 + 10,
+            arrival_ts_ms=t0 + 20,
+            cloid="0x" + "f" * 32,
+            fill_id="foreign-fill-1",
+            fill_qty=Decimal("1.0"),
+            fill_px=Decimal("100.0"),
+        ),
+        now_ms=t0 + 20,
+    )
+    assert foreign.accepted is False
+    assert foreign.status == "FOREIGN_ORDER_HALT"
+    assert foreign.feed_health == FeedHealthState.FOREIGN_ORDER_HALT
+    assert foreign.openings_allowed is False
+    assert foreign.reductions_allowed is True
+
+    # Unacknowledged foreign order in REST reconcile keeps halt active
+    bad_rec = mirror.reconcile_rest_snapshot(
+        snapshot_seq_num=1,
+        order_snapshots=[
+            RestOrderSnapshot(
+                cloid="0x" + "f" * 32,
+                coin="BTC",
+                status=OrderState.FILLED,
+                filled_qty=Decimal("1.0"),
+                avg_fill_px=Decimal("100.0"),
+            )
+        ],
+        now_ms=t0 + 50,
+        acknowledge_foreign=False,
+    )
+    assert bad_rec.reconciled is False
+    assert bad_rec.openings_allowed is False
+
+    # C318 hard adverse-drift abort stops chasing when mid moves >= abort_drift_bp
+    router = PaperPostOnlyRouter(
+        venue="hyperliquid",
+        default_ttl_ms=10_000,
+        abort_drift_bp=Decimal("15.0"),
+        live=False,
+    )
+    bk = _fresh_book(coin="ETH", bid="3000.00", ask="3001.00", book_ts_ms=t0 - 50, arrival_ts_ms=t0 - 20)
+    aborted = router.route_order(
+        PaperRouteRequest(
+            cycle_id="c318-abort",
+            coin="ETH",
+            side=OrderSide.BUY,
+            target_qty=Decimal("1.0"),
+            decision_ts_ms=t0,
+            arrival_book=bk,
+        ),
+        market_steps=[
+            MarketStep(
+                event_ts_ms=t0 + 1_000,
+                arrival_ts_ms=t0 + 1_020,
+                bid=Decimal("3005.50"),
+                ask=Decimal("3006.50"),
+            ),
+            MarketStep(
+                event_ts_ms=t0 + 5_000,
+                arrival_ts_ms=t0 + 5_020,
+                bid=Decimal("3030.00"),
+                ask=Decimal("3031.00"),
+            ),
+        ],
+    )
+    assert aborted.status == "ADVERSE_DRIFT_ABORT_FALLBACK_IOC"
+    assert aborted.aborted_adverse_drift is True
+    assert aborted.completed_ts_ms == t0 + 1_020  # Stopped early before 3030 blow-out!
+    assert aborted.savings_vs_ioc_bp is not None and aborted.savings_vs_ioc_bp < Decimal("0")
+
+
+# ---------------------------------------------------------------------------
+# 6. Implementation Shortfall vs Immediate IOC (Exact Decimal & C318 Honesty)
+# ---------------------------------------------------------------------------
+def test_implementation_shortfall_exact_decimal_conservation_and_c318_honesty() -> None:
+    t0 = 1_763_000_000_000
+    router = PaperPostOnlyRouter(venue="hyperliquid", default_ttl_ms=10_000, live=False)
+
+    # Order 1 (BUY): full passive maker fill -> beats immediate IOC (positive savings)
+    bk_buy = _fresh_book(
+        coin="ETH",
+        bid="3000.00",
+        ask="3001.00",
+        book_ts_ms=t0 - 100,
+        arrival_ts_ms=t0 - 50,
+        tick_size="0.10",
+        lot_size="0.01",
+    )
+    rep_good = router.route_order(
+        PaperRouteRequest(
+            cycle_id="is-1",
+            coin="ETH",
+            side=OrderSide.BUY,
+            target_qty=Decimal("2.00"),
+            decision_ts_ms=t0,
+            arrival_book=bk_buy,
+            queue_ahead_qty=Decimal("0.50"),
+        ),
+        market_steps=[
+            # Same-side BUY aggressor at touch must NOT fill our resting BUY bid
+            MarketStep(
+                event_ts_ms=t0 + 500,
+                arrival_ts_ms=t0 + 520,
+                bid=Decimal("3000.00"),
+                ask=Decimal("3001.00"),
+                trade_px=Decimal("3000.00"),
+                trade_sz=Decimal("10.00"),
+                aggressor_side=OrderSide.BUY,
+            ),
+            # Opposing SELL aggressor at 3000.00 drains 0.50 queue + fills 2.00
+            MarketStep(
+                event_ts_ms=t0 + 1_000,
+                arrival_ts_ms=t0 + 1_020,
+                bid=Decimal("3000.00"),
+                ask=Decimal("3001.00"),
+                trade_px=Decimal("3000.00"),
+                trade_sz=Decimal("2.50"),
+                aggressor_side=OrderSide.SELL,
+            ),
+        ],
+    )
+    assert rep_good.status == "MAKER_FILLED"
+    assert rep_good.filled_maker_qty == Decimal("2.00000000")
+    assert rep_good.filled_taker_qty == Decimal("0")
+    assert rep_good.unfilled_qty == Decimal("0")
+    assert rep_good.immediate_ioc_px > rep_good.arrival_mid_px  # Never mid!
+    assert rep_good.savings_vs_ioc_bp is not None and rep_good.savings_vs_ioc_bp > Decimal("0")
+
+    # Order 2 (BUY): adverse upward drift -> partial maker + expensive fallback IOC -> NEGATIVE savings!
+    rep_adverse = router.route_order(
+        PaperRouteRequest(
+            cycle_id="is-2",
+            coin="ETH",
+            side=OrderSide.BUY,
+            target_qty=Decimal("2.00"),
+            decision_ts_ms=t0 + 20_000,
+            arrival_book=_fresh_book(
+                coin="ETH",
+                bid="3000.00",
+                ask="3001.00",
+                book_ts_ms=t0 + 19_900,
+                arrival_ts_ms=t0 + 19_950,
+                tick_size="0.10",
+                lot_size="0.01",
+            ),
+        ),
+        market_steps=[
+            MarketStep(
+                event_ts_ms=t0 + 21_000,
+                arrival_ts_ms=t0 + 21_020,
+                bid=Decimal("3000.00"),
+                ask=Decimal("3001.00"),
+                trade_px=Decimal("3000.00"),
+                trade_sz=Decimal("0.50"),
+                aggressor_side=OrderSide.SELL,
+            ),
+            MarketStep(
+                event_ts_ms=t0 + 29_000,
+                arrival_ts_ms=t0 + 29_030,
+                bid=Decimal("3009.00"),
+                ask=Decimal("3010.00"),
+            ),
+        ],
+    )
+    assert rep_adverse.status == "PARTIAL_MAKER_FALLBACK_IOC"
+    assert rep_adverse.filled_maker_qty == Decimal("0.50000000")
+    assert rep_adverse.filled_taker_qty == Decimal("1.50000000")
+    assert rep_adverse.savings_vs_ioc_bp is not None and rep_adverse.savings_vs_ioc_bp < Decimal("0")
+    assert rep_adverse.savings_vs_ioc_usd is not None and rep_adverse.savings_vs_ioc_usd < Decimal("0")
+
+    # Order 3 (SELL): passive maker fill on SELL side -> positive savings on SELL side
+    rep_sell = router.route_order(
+        PaperRouteRequest(
+            cycle_id="is-3",
+            coin="ETH",
+            side=OrderSide.SELL,
+            target_qty=Decimal("2.00"),
+            decision_ts_ms=t0 + 40_000,
+            arrival_book=_fresh_book(
+                coin="ETH",
+                bid="3000.00",
+                ask="3001.00",
+                book_ts_ms=t0 + 39_900,
+                arrival_ts_ms=t0 + 39_950,
+                tick_size="0.10",
+                lot_size="0.01",
+            ),
+        ),
+        market_steps=[
+            MarketStep(
+                event_ts_ms=t0 + 41_000,
+                arrival_ts_ms=t0 + 41_020,
+                bid=Decimal("3000.00"),
+                ask=Decimal("3001.00"),
+                trade_px=Decimal("3001.50"),
+                trade_sz=Decimal("3.00"),
+                aggressor_side=OrderSide.BUY,
+            )
+        ],
+    )
+    assert rep_sell.status == "MAKER_FILLED"
+    assert rep_sell.savings_vs_ioc_bp is not None and rep_sell.savings_vs_ioc_bp > Decimal("0")
+
+    # Exact Decimal conservation on EVERY executed report
+    for rep in (rep_good, rep_adverse, rep_sell):
+        assert rep.filled_maker_qty + rep.filled_taker_qty + rep.unfilled_qty == rep.target_qty
+        assert rep.total_price_cost_usd == rep.maker_price_cost_usd + rep.taker_price_cost_usd
+        assert rep.total_fee_usd == rep.maker_fee_usd + rep.taker_fee_usd
+        assert rep.total_is_usd == rep.total_price_cost_usd + rep.total_fee_usd + rep.orphan_cost_usd
+        assert rep.immediate_ioc_is_usd == rep.immediate_ioc_price_cost_usd + rep.immediate_ioc_fee_usd
+        assert rep.savings_vs_ioc_usd == rep.immediate_ioc_is_usd - rep.total_is_usd
+        assert rep.total_is_bp is not None
+        assert rep.savings_vs_ioc_bp == rep.immediate_ioc_is_bp - rep.total_is_bp
+
+    # Aggregate summary reports side-specific C318 honesty cleanly (BUY negative, SELL positive!)
+    stats = router.summarize()
+    assert stats.overall.executed_count == 3
+    assert stats.overall.p95_is_bp is not None
+    assert stats.overall.p95_is_bp >= stats.overall.mean_is_bp  # type: ignore[operator]
+    assert stats.by_side["BUY"].mean_savings_vs_ioc_bp is not None
+    assert stats.by_side["BUY"].mean_savings_vs_ioc_bp < Decimal("0")
+    assert stats.by_side["BUY"].negative_savings_detected is True
+    assert stats.by_side["SELL"].mean_savings_vs_ioc_bp is not None
+    assert stats.by_side["SELL"].mean_savings_vs_ioc_bp > Decimal("0")
+    assert "C318 HONESTY" in stats.c318_honesty_note
+
+
+def test_sent_journal_dict_bridge_and_duplicate_cloid_rejection() -> None:
+    t0 = 1_763_000_000_000
+    cid = encode_deterministic_cloid("hyperliquid", "hlcore-2026-11-22-00", "BTC", "buy")
+    assert cid.startswith("0x") and len(cid) == 34
+
+    journal_row = {
+        "t_ms": t0,
+        "venue": "hyperliquid",
+        "client_id": cid,
+        "coin": "BTC",
+        "side": "buy",
+        "qty": 0.25,
+        "reduce_only": False,
+        "status": "intent",
+    }
+    mirror = OrderLifecycleMirror(venue="hyperliquid", live=False)
+    st = mirror.register_sent_journal_dict(journal_row, limit_px=Decimal("64000.00"))
+    assert st.cloid == cid
+    assert st.sent_qty == Decimal("0.25")
+
+    with pytest.raises(DuplicateCloidError):
+        mirror.register_sent_journal_dict(journal_row, limit_px=Decimal("64000.00"))
+
+
+# ---------------------------------------------------------------------------
+# 7. NaN / Inf / Bool Fail-Closed & Recursive Secret Guard Tests
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "bad_val",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        True,
+        False,
+        None,
+        "",
+        "not-a-number",
+    ],
+)
+def test_nan_inf_bool_fail_closed_in_decimal_validator(bad_val: object) -> None:
+    with pytest.raises(ValueError):
+        to_decimal("price", bad_val)
+
+
+def test_bool_timestamps_and_secret_fields_rejected() -> None:
+    with pytest.raises(ValueError):
+        BookQuote(
+            coin="BTC",
+            bid=Decimal("100"),
+            ask=Decimal("101"),
+            bid_sz=Decimal("1"),
+            ask_sz=Decimal("1"),
+            book_ts_ms=True,  # type: ignore[arg-type]
+            arrival_ts_ms=1000,
+        )
+
+    with pytest.raises(ValueError):
+        WsOrderEvent(
+            venue="hyperliquid",
+            seq_num=True,  # type: ignore[arg-type]
+            event_type=WsEventType.ACK,
+            event_ts_ms=100,
+            arrival_ts_ms=100,
+            cloid="0x" + "a" * 32,
+        )
+
+    secret_val = "super-sensitive-material-never-echo"
+    with pytest.raises(ValueError) as exc_info:
+        assert_no_secrets({"nested": {"privateKey": secret_val}})
+    assert secret_val not in str(exc_info.value)
+    assert "$.nested.privateKey" in str(exc_info.value)
+
+    with pytest.raises(ValueError):
+        sanitize_for_strict_json({"bad": float("nan")})
+    with pytest.raises(ValueError):
+        sanitize_for_strict_json({"bad": float("inf")})
+    assert sanitize_for_strict_json({"neg_zero": -0.0})["neg_zero"] == 0.0
+    assert to_strict_json({"neg_zero": -0.0}) == '{"neg_zero": 0.0}'
+
+
+# ---------------------------------------------------------------------------
+# 8. AST Pure Python Stdlib Purity Check
+# ---------------------------------------------------------------------------
+def test_ast_pure_stdlib_purity_zero_io_network_or_wall_clock() -> None:
+    src = MODULE_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(MODULE_PATH))
+
+    forbidden_modules = {
+        "os",
+        "sys",
+        "pathlib",
+        "io",
+        "time",
+        "datetime",
+        "socket",
+        "urllib",
+        "http",
+        "ssl",
+        "subprocess",
+        "shutil",
+        "tempfile",
+        "sqlite3",
+        "pickle",
+        "marshal",
+        "ctypes",
+        "importlib",
+        "asyncio",
+        "threading",
+        "multiprocessing",
+        "numpy",
+        "pandas",
+        "scipy",
+        "ccxt",
+        "requests",
+        "websockets",
+        "aiohttp",
+        "eth_account",
+        "web3",
+        "hyperliquid",
+    }
+    forbidden_calls = {"open", "eval", "exec", "__import__", "compile"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                assert top in sys.stdlib_module_names, f"Non-stdlib import: {alias.name}"
+                assert top not in forbidden_modules, f"Forbidden module import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "Relative imports forbidden in pure stdlib module"
+            assert node.module is not None
+            top = node.module.split(".")[0]
+            assert top in sys.stdlib_module_names, f"Non-stdlib import: {node.module}"
+            assert top not in forbidden_modules, f"Forbidden module import: {node.module}"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_calls, f"Forbidden call: {node.func.id}"
+
+
+# ---------------------------------------------------------------------------
+# 9. Deterministic Replay Summary, Strict RFC-8259 JSON & Chain Integrity
+# ---------------------------------------------------------------------------
+def test_build_ws_lifecycle_mirror_summary_deterministic_and_strict_json() -> None:
+    s1 = build_ws_lifecycle_mirror_summary(live=False)
+    s2 = build_ws_lifecycle_mirror_summary(live=False)
+
+    raw1 = json.dumps(s1, allow_nan=False, sort_keys=True)
+    raw2 = json.dumps(s2, allow_nan=False, sort_keys=True)
+    assert raw1 == raw2
+    assert s1["summary_sha256"] == s2["summary_sha256"]
+    assert len(s1["summary_sha256"]) == 64
+
+    assert s1["schema_version"] == SCHEMA_VERSION
+    assert s1["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert s1["live_order_capable"] is False
+    assert s1["fee_schedule_verified"] is False
+    assert s1["is_live_data"] is False
+
+    # Verify all 5 mandatory replay scenarios executed as expected
+    sc = s1["scenarios"]
+    assert sc["normal_maker_fill"]["route"]["status"] == "MAKER_FILLED"
+    assert sc["normal_maker_fill"]["route"]["savings_vs_ioc_bp"] > 0.0
+
+    assert sc["partial_fill_and_fallback_ioc"]["duplicate_replay_ingest"]["duplicate_fill_ignored"] is True
+    assert sc["partial_fill_and_fallback_ioc"]["route"]["status"] == "PARTIAL_MAKER_FALLBACK_IOC"
+    assert sc["partial_fill_and_fallback_ioc"]["route"]["savings_vs_ioc_bp"] < 0.0
+
+    assert sc["cancel_vs_fill_race"]["state_after_cancel_sent"] == "CANCEL_PENDING_UNCERTAIN"
+    assert sc["cancel_vs_fill_race"]["late_fill_ingest"]["status"] == "CANCEL_REJECTED_FILLED"
+    assert sc["cancel_vs_fill_race"]["stale_cancel_ack_ingest"]["stale_cancel_ack_ignored"] is True
+
+    assert sc["sequence_gap_and_rest_recovery"]["gap_ingest"]["status"] == "SEQUENCE_GAP_HALT"
+    assert sc["sequence_gap_and_rest_recovery"]["openings_gate_during_halt"]["allowed"] is False
+    assert sc["sequence_gap_and_rest_recovery"]["reductions_gate_during_halt"]["allowed"] is True
+    assert sc["sequence_gap_and_rest_recovery"]["rest_reconcile"]["status"] == "RECONCILED_HEALTHY"
+
+    assert sc["one_leg_orphan_fallback_cross"]["orphan_fallback_action"]["action_type"] == "ORPHAN_FALLBACK_CROSS"
+    assert sc["one_leg_orphan_fallback_cross"]["orphan_fallback_action"]["reduce_only"] is True
+    assert sc["one_leg_orphan_fallback_cross"]["orphan_fallback_action"]["total_orphan_cost_usd"] > 0.0
+
+    assert sc["quote_guards"]["stale_book_rejection"]["reject_reason"] == "STALE_BOOK_REJECTED"
+    assert sc["quote_guards"]["unarrived_quote_rejection"]["reject_reason"] == "UNARRIVED_QUOTE_REJECTED"
+
+    ms = s1["mirror_snapshot"]
+    assert ms["chain_valid"] is True
+    assert len(ms["chain_digest"]) == 64
+    assert ms["chain_digest"] != GENESIS_CHAIN_HASH
+    assert ms["sequence_gap_count"] == 1
+    assert ms["cancel_race_resolved_count"] == 1
+    assert ms["orphan_fallback_count"] == 1
+
+    # Multi-asset maker_fill_rate must be USD-notional-weighted (~65.3%), never raw coin-unit sum
+    rs = s1["router_summary"]["overall"]
+    assert 0.60 < rs["maker_fill_rate"] < 0.70
+    assert abs((rs["maker_fill_rate"] + rs["taker_fallback_notional_share"]) - 1.0) < 1e-6
+    assert rs["negative_savings_detected"] is True
+    assert rs["mean_savings_vs_ioc_bp"] < 0.0
+
+
+def test_event_chain_detects_tampering() -> None:
+    t0 = 1_763_000_000_000
+    mirror = OrderLifecycleMirror(venue="hyperliquid", live=False)
+    cid = encode_deterministic_cloid("hyperliquid", "tamper-1", "BTC", "1")
+    mirror.register_intent(
+        PreSendJournalRecord(
+            venue="hyperliquid",
+            cloid=cid,
+            coin="BTC",
+            side=OrderSide.BUY,
+            qty=Decimal("0.1"),
+            limit_px=Decimal("64000.0"),
+            reduce_only=False,
+            sent_ts_ms=t0,
+        )
+    )
+    assert mirror.verify_event_chain() is True
+    # Tamper with an entry in the chain -> verification MUST fail!
+    mirror._chain_entries[0][2]["payload"]["qty"] = "999.0"
+    assert mirror.verify_event_chain() is False
