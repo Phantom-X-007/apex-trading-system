@@ -87,6 +87,7 @@ import numpy as np
 BP_DIVISOR = 10_000.0
 HOURS_PER_YEAR = 8_760.0
 SECONDS_PER_YEAR = 365.0 * 86_400.0
+DEFAULT_MAX_QUOTE_AGE_MS = 5_000
 
 
 @dataclass(frozen=True)
@@ -272,7 +273,7 @@ class ExecutionEnvironment:
     revert_prob: float = 0.0
     revert_gas_usd: Optional[float] = None
     min_profit_usd: float = 0.0
-    max_quote_age_ms: Optional[int] = None
+    max_quote_age_ms: Optional[int] = DEFAULT_MAX_QUOTE_AGE_MS
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.gas_cost_usd) or self.gas_cost_usd < 0.0:
@@ -906,6 +907,7 @@ def scan_opportunities(
                     continue
 
                 best_eval: Optional[ArbEvaluation] = None
+                best_prov_fee_bp: float = math.inf
                 for prov in compat_providers:
                     ev = evaluate_two_pool_arb(
                         p_buy,
@@ -922,10 +924,11 @@ def scan_opportunities(
                         ev.provider_name,
                     ) > (
                         best_eval.expected_net_profit_usd,
-                        -get_provider(best_eval.provider_name).fee_bp,
+                        -best_prov_fee_bp,
                         best_eval.provider_name,
                     ):
                         best_eval = ev
+                        best_prov_fee_bp = prov.fee_bp
                 if best_eval is not None:
                     winners.append(best_eval)
 
@@ -933,6 +936,22 @@ def scan_opportunities(
         key=lambda e: (-e.expected_net_profit_usd, e.buy_pool_id, e.sell_pool_id, e.provider_name)
     )
     return winners
+
+
+def _pool_reserve_signature(
+    pool: AmmPool,
+) -> Tuple[str, str, str, str, float, float, float, float]:
+    """Canonical reserve-state signature for stream deduplication (independent of wall/frame ticks)."""
+    return (
+        pool.pool_id,
+        pool.chain,
+        pool.base_token,
+        pool.quote_token,
+        pool.reserve_quote,
+        pool.reserve_base,
+        pool.fee_bp,
+        pool.max_borrow_usd,
+    )
 
 
 def scan_opportunity_stream(
@@ -948,21 +967,45 @@ def scan_opportunity_stream(
     env: ExecutionEnvironment = ExecutionEnvironment(),
     env_by_chain: Optional[Mapping[str, ExecutionEnvironment]] = None,
     max_borrow_usd: Optional[float] = None,
+    deduplicate_unchanged: bool = True,
 ) -> List[Tuple[int, List[ArbEvaluation]]]:
     """Strictly causal block-by-block scanner over a chronological stream of pool snapshots.
 
     At each `(as_of_ms, visible_pools)` step, evaluates ONLY pools with `timestamp_ms <= as_of_ms`
-    (never peeking ahead to later elements of `snapshots`). Returns a list of `(as_of_ms, ops)`.
+    (never peeking ahead to later elements of `snapshots`). When `deduplicate_unchanged=True`
+    (default), tracks the reserve-state signature of every executed `(buy_pool_id, sell_pool_id)`
+    pair so repeating an unchanged snapshot or feeding an empty update frame adds $0 duplicate
+    profit instead of re-monetizing the same reserves on every tick. Returns `(as_of_ms, ops)`.
     """
     latest_by_pool: Dict[str, AmmPool] = {}
+    executed_pair_sigs: Dict[
+        Tuple[str, str],
+        Tuple[
+            Tuple[str, str, str, str, float, float, float, float],
+            Tuple[str, str, str, str, float, float, float, float],
+        ],
+    ] = {}
     out: List[Tuple[int, List[ArbEvaluation]]] = []
 
     for as_of_ms, step_pools in snapshots:
+        changed_pool_ids: set[str] = set()
         for pool in step_pools:
             if pool.timestamp_ms <= as_of_ms:
                 prev = latest_by_pool.get(pool.pool_id)
                 if prev is None or pool.timestamp_ms >= prev.timestamp_ms:
+                    if prev is not None and _pool_reserve_signature(pool) != _pool_reserve_signature(prev):
+                        changed_pool_ids.add(pool.pool_id)
                     latest_by_pool[pool.pool_id] = pool
+
+        if changed_pool_ids and executed_pair_sigs:
+            stale_keys = [
+                pair_key
+                for pair_key in executed_pair_sigs
+                if pair_key[0] in changed_pool_ids or pair_key[1] in changed_pool_ids
+            ]
+            for pair_key in stale_keys:
+                del executed_pair_sigs[pair_key]
+
         ops = scan_opportunities(
             list(latest_by_pool.values()),
             providers=providers,
@@ -971,6 +1014,19 @@ def scan_opportunity_stream(
             as_of_ms=as_of_ms,
             max_borrow_usd=max_borrow_usd,
         )
+        if deduplicate_unchanged:
+            fresh_ops: List[ArbEvaluation] = []
+            for op in ops:
+                pair_key = (op.buy_pool_id, op.sell_pool_id)
+                pair_sig = (
+                    _pool_reserve_signature(latest_by_pool[op.buy_pool_id]),
+                    _pool_reserve_signature(latest_by_pool[op.sell_pool_id]),
+                )
+                if executed_pair_sigs.get(pair_key) == pair_sig:
+                    continue
+                executed_pair_sigs[pair_key] = pair_sig
+                fresh_ops.append(op)
+            ops = fresh_ops
         out.append((as_of_ms, ops))
     return out
 

@@ -47,10 +47,26 @@ def _load(p: Path) -> dict:
 
 
 def _save(p: Path, v: dict) -> None:
+    """Atomic write enforcing 0o600 on POSIX before replace (Audit M-07; safe fallback on Windows)."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(v, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    tmp = p.with_name(f"{p.name}.{secrets.token_hex(4)}.tmp")
+    body = json.dumps(v, indent=1)
+    try:
+        if os.name == "posix":
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(body)
+        else:
+            tmp.write_text(body, encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+        _cache.pop(p, None)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 # ------------------------------------------------------------------------------------------------ who is asking

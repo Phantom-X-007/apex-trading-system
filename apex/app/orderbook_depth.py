@@ -81,6 +81,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 BPS_SCALE = 10_000.0
 KYLE_NOTIONAL_UNIT_USD = 100_000.0
 DEFAULT_SIZES_USD: Tuple[float, ...] = (1000.0, 10000.0, 50000.0, 250000.0)
+DEFAULT_MAX_QUOTE_SKEW_MS = 2_000.0
+DEFAULT_MAX_QUOTE_AGE_MS = 10_000.0
 
 
 def _finite_float(val: Any) -> Optional[float]:
@@ -273,17 +275,61 @@ def _walk_side(
 
 
 def _ols_slope(points: Sequence[Tuple[float, float]]) -> Optional[float]:
-    """Compute OLS slope dy/dx for ``(x, y)`` pairs, or None if x has zero variance."""
+    """Compute OLS slope dy/dx for ``(x, y)`` pairs without overflow, or None if x has zero variance."""
     if len(points) < 2:
         return None
-    n = float(len(points))
-    mean_x = sum(x for x, _ in points) / n
-    mean_y = sum(y for _, y in points) / n
-    sxx = sum((x - mean_x) ** 2 for x, _ in points)
-    if sxx <= 1e-18 or not math.isfinite(sxx):
+    xs: List[float] = []
+    ys: List[float] = []
+    for x_raw, y_raw in points:
+        xf = float(x_raw)
+        yf = float(y_raw)
+        if not (math.isfinite(xf) and math.isfinite(yf)):
+            return None
+        xs.append(xf)
+        ys.append(yf)
+
+    if all(x == xs[0] for x in xs):
         return None
-    sxy = sum((x - mean_x) * (y - mean_y) for x, y in points)
-    slope = sxy / sxx
+
+    n = float(len(xs))
+    x_scale = max(abs(x) for x in xs)
+    if x_scale <= 0.0 or not math.isfinite(x_scale):
+        return None
+    us = [x / x_scale for x in xs]
+    mean_u = sum(us) / n
+    dus = [u - mean_u for u in us]
+    du_scale = max(abs(du) for du in dus)
+    if du_scale <= 1e-15 or not math.isfinite(du_scale):
+        return None
+
+    dx_norm = [du / du_scale for du in dus]
+    s_norm_xx = sum(d * d for d in dx_norm)
+    if s_norm_xx <= 1e-18 or not math.isfinite(s_norm_xx):
+        return None
+
+    y_scale = max(abs(y) for y in ys)
+    if y_scale == 0.0:
+        return 0.0
+    if not math.isfinite(y_scale):
+        return None
+    vs = [y / y_scale for y in ys]
+    mean_v = sum(vs) / n
+    dvs = [v - mean_v for v in vs]
+    dv_scale = max(abs(dv) for dv in dvs)
+    if dv_scale == 0.0:
+        return 0.0
+    if not math.isfinite(dv_scale):
+        return None
+
+    dy_norm = [dv / dv_scale for dv in dvs]
+    s_norm_xy = sum(dx * dy for dx, dy in zip(dx_norm, dy_norm))
+    if not math.isfinite(s_norm_xy):
+        return None
+
+    try:
+        slope = ((s_norm_xy / s_norm_xx) * (dv_scale / du_scale)) * (y_scale / x_scale)
+    except OverflowError:
+        return None
     return slope if math.isfinite(slope) else None
 
 
@@ -297,14 +343,20 @@ def _level_walk_points(
     cum_usd = 0.0
     cum_qty = 0.0
     for px, sz in levels:
-        cum_usd += px * sz
-        cum_qty += sz
-        if cum_qty <= 0.0:
+        tier_usd = px * sz
+        if not math.isfinite(tier_usd) or tier_usd <= 0.0:
             continue
+        next_usd = cum_usd + tier_usd
+        next_qty = cum_qty + sz
+        if not (math.isfinite(next_usd) and math.isfinite(next_qty)) or next_qty <= 0.0:
+            break
+        cum_usd = next_usd
+        cum_qty = next_qty
         vwap = cum_usd / cum_qty
         slip = ((vwap - mid) / mid) * BPS_SCALE if side == "buy" else ((mid - vwap) / mid) * BPS_SCALE
-        if math.isfinite(slip):
-            pts.append((cum_usd / KYLE_NOTIONAL_UNIT_USD, slip))
+        x_val = cum_usd / KYLE_NOTIONAL_UNIT_USD
+        if math.isfinite(x_val) and math.isfinite(slip):
+            pts.append((x_val, slip))
     return pts
 
 
@@ -550,25 +602,53 @@ def _executable_cross_venue_arb(
 def consolidate_books(
     venue_books: Mapping[str, Mapping[str, Any]],
     sizes_usd: Sequence[float] = DEFAULT_SIZES_USD,
+    *,
+    max_quote_skew_ms: float = DEFAULT_MAX_QUOTE_SKEW_MS,
+    now_ms: Optional[float] = None,
+    max_age_ms: float = DEFAULT_MAX_QUOTE_AGE_MS,
 ) -> Dict[str, Any]:
     """Merge L2 orderbooks across multiple venues into a consolidated NBBO & arb report.
 
     Parameters
     ----------
     venue_books:
-        Mapping ``{venue_name: {"bids": [...], "asks": [...], "fee_bp": float}}``.
+        Mapping ``{venue_name: {"bids": [...], "asks": [...], "taker_fee_bp"|"fee_bp": float, "ts_ms"|"timestamp_ms": float}}``.
+        Taker fees are NEVER silently defaulted to ``0.0``: missing, ``None``, non-finite, or
+        negative fees mark ``fees_known=False`` / ``fee_unknown_venues`` and block positive
+        arbitrage reporting on those venues. Optional ``ts_ms`` / ``timestamp_ms`` fields are
+        checked for cross-venue quote skew and staleness (``stale_venues`` / ``max_skew_ms``)
+        so stale crossed quotes are never falsely flagged as live executable arbitrage.
     sizes_usd:
         Benchmark USD order notionals passed to consolidated ``book_analytics``.
+    max_quote_skew_ms:
+        Maximum permitted timestamp skew in milliseconds between cross-venue quotes when
+        timestamps are provided (default ``2000.0`` ms).
+    now_ms:
+        Optional reference wall-clock timestamp in milliseconds for absolute staleness checks.
+    max_age_ms:
+        Maximum permitted quote age in milliseconds relative to ``now_ms`` (default ``10000.0`` ms).
 
     Returns
     -------
     dict
         JSON-safe dict containing consolidated NBBO, fee-adjusted best bid/ask,
         raw and fee-adjusted cross-venue spread bps, ``arb_detected`` flag and
-        detailed executable ``arb_opportunity``, per-venue ``venue_shares``,
+        detailed executable ``arb_opportunity``, fee/freshness diagnostics
+        (``fees_known``, ``fee_unknown_venues``, ``stale_venues``, ``max_skew_ms``,
+        ``quotes_synchronized``, ``arb_suppressed_reason``), per-venue ``venue_shares``,
         merged ``consolidated_bids`` / ``consolidated_asks``, and full consolidated
         ``analytics``.
     """
+    skew_limit = _finite_float(max_quote_skew_ms)
+    if skew_limit is None or skew_limit < 0.0:
+        skew_limit = DEFAULT_MAX_QUOTE_SKEW_MS
+    age_limit = _finite_float(max_age_ms)
+    if age_limit is None or age_limit < 0.0:
+        age_limit = DEFAULT_MAX_QUOTE_AGE_MS
+    ref_now_ms = _finite_float(now_ms)
+    if ref_now_ms is not None and ref_now_ms < 0.0:
+        ref_now_ms = None
+
     if not isinstance(venue_books, Mapping) or not venue_books:
         empty_analytics = book_analytics([], [], sizes_usd=sizes_usd)
         return {
@@ -589,6 +669,12 @@ def consolidate_books(
             "net_arb_edge_bp": None,
             "arb_detected": False,
             "arb_opportunity": None,
+            "fees_known": False,
+            "fee_unknown_venues": [],
+            "stale_venues": [],
+            "max_skew_ms": None,
+            "quotes_synchronized": True,
+            "arb_suppressed_reason": None,
             "venue_shares": {},
             "consolidated_bids": [],
             "consolidated_asks": [],
@@ -598,6 +684,7 @@ def consolidate_books(
     parsed_venues: Dict[str, Dict[str, Any]] = {}
     merged_bids_map: Dict[float, float] = {}
     merged_asks_map: Dict[float, float] = {}
+    any_ts_provided = False
 
     for raw_name in sorted(venue_books.keys(), key=str):
         vname = str(raw_name).strip()
@@ -608,9 +695,25 @@ def consolidate_books(
             payload = {}
         bids = _sanitize_side(payload.get("bids"), descending=True)
         asks = _sanitize_side(payload.get("asks"), descending=False)
-        fee_bp = _finite_float(payload.get("fee_bp"))
-        if fee_bp is None:
-            fee_bp = 0.0
+
+        if "taker_fee_bp" in payload:
+            raw_fee = payload.get("taker_fee_bp")
+        elif "fee_bp" in payload:
+            raw_fee = payload.get("fee_bp")
+        else:
+            raw_fee = None
+        fee_bp = _finite_float(raw_fee)
+        if fee_bp is not None and fee_bp < 0.0:
+            fee_bp = None
+        fee_known = fee_bp is not None
+
+        has_ts_key = ("ts_ms" in payload) or ("timestamp_ms" in payload)
+        if has_ts_key:
+            any_ts_provided = True
+        raw_ts = payload.get("ts_ms") if "ts_ms" in payload else payload.get("timestamp_ms")
+        ts_ms = _finite_float(raw_ts)
+        if ts_ms is not None and ts_ms < 0.0:
+            ts_ms = None
 
         for px, sz in bids:
             merged_bids_map[px] = merged_bids_map.get(px, 0.0) + sz
@@ -624,12 +727,12 @@ def consolidate_books(
 
         v_net_bid = (
             v_best_bid * (1.0 - fee_bp / BPS_SCALE)
-            if v_best_bid is not None
+            if (v_best_bid is not None and fee_bp is not None)
             else None
         )
         v_net_ask = (
             v_best_ask * (1.0 + fee_bp / BPS_SCALE)
-            if v_best_ask is not None
+            if (v_best_ask is not None and fee_bp is not None)
             else None
         )
 
@@ -640,6 +743,10 @@ def consolidate_books(
             "bids": bids,
             "asks": asks,
             "fee_bp": fee_bp,
+            "fee_known": fee_known,
+            "ts_ms": ts_ms,
+            "has_ts_key": has_ts_key,
+            "stale": False,
             "best_bid": v_best_bid,
             "best_bid_sz": v_best_bid_sz,
             "best_ask": v_best_ask,
@@ -650,6 +757,42 @@ def consolidate_books(
             "ask_depth_usd": ask_usd,
             "total_depth_usd": bid_usd + ask_usd,
         }
+
+    # Evaluate fee completeness and timestamp freshness / cross-venue skew.
+    fee_unknown_venues = sorted(v for v, info in parsed_venues.items() if not info["fee_known"])
+    fees_known = bool(parsed_venues) and not fee_unknown_venues
+
+    valid_timestamps = [
+        info["ts_ms"] for info in parsed_venues.values() if info["ts_ms"] is not None
+    ]
+    observed_max_skew_ms: Optional[float] = None
+    stale_set: set[str] = set()
+
+    if any_ts_provided or ref_now_ms is not None:
+        if len(valid_timestamps) >= 2:
+            observed_max_skew_ms = max(valid_timestamps) - min(valid_timestamps)
+        elif len(valid_timestamps) == 1:
+            observed_max_skew_ms = 0.0
+
+        latest_ts_ms = max(valid_timestamps) if valid_timestamps else None
+        for vname, info in parsed_venues.items():
+            v_ts = info["ts_ms"]
+            is_stale = False
+            if v_ts is None:
+                # Timestamp checking is active, so missing/invalid timestamp fails closed.
+                is_stale = True
+            else:
+                if ref_now_ms is not None:
+                    if (ref_now_ms - v_ts) > age_limit or (v_ts - ref_now_ms) > skew_limit:
+                        is_stale = True
+                if latest_ts_ms is not None and (latest_ts_ms - v_ts) > skew_limit:
+                    is_stale = True
+            info["stale"] = is_stale
+            if is_stale:
+                stale_set.add(vname)
+
+    stale_venues = sorted(stale_set)
+    quotes_synchronized = len(stale_venues) == 0
 
     consolidated_bids = sorted(merged_bids_map.items(), key=lambda x: x[0], reverse=True)
     consolidated_asks = sorted(merged_asks_map.items(), key=lambda x: x[0])
@@ -720,18 +863,40 @@ def consolidate_books(
             if best_bid > best_ask:
                 crossed_spread_bp = ((best_bid - best_ask) / mid) * BPS_SCALE
 
-    # Cross-venue arbitrage detector: find the best distinct (buy_venue, sell_venue) pair.
+    # Cross-venue arbitrage detector: only consider distinct venues with KNOWN taker fees
+    # and synchronized non-stale timestamps.
     best_pair: Optional[Tuple[float, str, str]] = None
+    suppressed_unknown_fee = False
+    suppressed_stale_quote = False
     venue_names = list(parsed_venues.keys())
     for buy_v in venue_names:
-        net_ask = parsed_venues[buy_v]["fee_adjusted_best_ask"]
-        if net_ask is None or net_ask <= 0.0:
+        buy_info = parsed_venues[buy_v]
+        if buy_info["best_ask"] is None or buy_info["best_ask"] <= 0.0:
             continue
         for sell_v in venue_names:
             if sell_v == buy_v:
                 continue
-            net_bid = parsed_venues[sell_v]["fee_adjusted_best_bid"]
-            if net_bid is None or net_bid <= 0.0:
+            sell_info = parsed_venues[sell_v]
+            if sell_info["best_bid"] is None or sell_info["best_bid"] <= 0.0:
+                continue
+
+            pair_fee_ok = buy_info["fee_known"] and sell_info["fee_known"]
+            pair_fresh_ok = (not buy_info["stale"]) and (not sell_info["stale"])
+            if pair_fresh_ok and buy_info["ts_ms"] is not None and sell_info["ts_ms"] is not None:
+                if abs(buy_info["ts_ms"] - sell_info["ts_ms"]) > skew_limit:
+                    pair_fresh_ok = False
+
+            if not pair_fee_ok or not pair_fresh_ok:
+                if sell_info["best_bid"] > buy_info["best_ask"]:
+                    if not pair_fee_ok:
+                        suppressed_unknown_fee = True
+                    if not pair_fresh_ok:
+                        suppressed_stale_quote = True
+                continue
+
+            net_ask = buy_info["fee_adjusted_best_ask"]
+            net_bid = sell_info["fee_adjusted_best_bid"]
+            if net_ask is None or net_ask <= 0.0 or net_bid is None or net_bid <= 0.0:
                 continue
             ref_mid = mid if (mid is not None and mid > 0.0) else 0.5 * (net_bid + net_ask)
             edge_bp = ((net_bid - net_ask) / ref_mid) * BPS_SCALE
@@ -779,12 +944,23 @@ def consolidate_books(
                 "est_profit_usd": exec_stats["est_profit_usd"],
             }
     elif (
-        fee_adj_best_bid is not None
+        len(parsed_venues) == 1
+        and fees_known
+        and quotes_synchronized
+        and fee_adj_best_bid is not None
         and fee_adj_best_ask is not None
         and mid is not None
         and mid > 0.0
     ):
         net_arb_edge_bp = ((fee_adj_best_bid - fee_adj_best_ask) / mid) * BPS_SCALE
+
+    suppressed_reasons: List[str] = []
+    if not arb_detected:
+        if suppressed_unknown_fee:
+            suppressed_reasons.append("unknown_taker_fees")
+        if suppressed_stale_quote:
+            suppressed_reasons.append("stale_or_skewed_quotes")
+    arb_suppressed_reason = ",".join(suppressed_reasons) if suppressed_reasons else None
 
     # Per-venue liquidity share breakdown.
     total_bid_usd = sum(v["bid_depth_usd"] for v in parsed_venues.values())
@@ -795,6 +971,9 @@ def consolidate_books(
     for vname, info in parsed_venues.items():
         venue_shares[vname] = {
             "fee_bp": info["fee_bp"],
+            "fee_known": info["fee_known"],
+            "ts_ms": info["ts_ms"],
+            "stale": info["stale"],
             "best_bid": info["best_bid"],
             "best_ask": info["best_ask"],
             "fee_adjusted_best_bid": info["fee_adjusted_best_bid"],
@@ -827,6 +1006,12 @@ def consolidate_books(
         "net_arb_edge_bp": net_arb_edge_bp,
         "arb_detected": arb_detected,
         "arb_opportunity": arb_opportunity,
+        "fees_known": fees_known,
+        "fee_unknown_venues": fee_unknown_venues,
+        "stale_venues": stale_venues,
+        "max_skew_ms": observed_max_skew_ms,
+        "quotes_synchronized": quotes_synchronized,
+        "arb_suppressed_reason": arb_suppressed_reason,
         "venue_shares": venue_shares,
         "consolidated_bids": [[px, sz] for px, sz in consolidated_bids],
         "consolidated_asks": [[px, sz] for px, sz in consolidated_asks],
