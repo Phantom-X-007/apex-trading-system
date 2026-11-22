@@ -1166,7 +1166,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         extras: Optional[Callable] = None, limits: RiskLimits = LIMITS, margin_target: float = MARGIN_CAP, net_cap: Optional[Tuple[float, float]] = None,
         cut_order: Tuple[str, ...] = ("fade", "extra", "carry"), rates: Optional[Dict[str, float]] = None,
         concentrate_equity: Union[None, float, str] = None, carry_scale: Optional[Callable] = None, hedge: bool = True,
-        max_dd: Optional[float] = None, max_day: Optional[float] = None) -> dict:
+        max_dd: Optional[float] = None, max_day: Optional[float] = None, only_reduce_target: bool = False) -> dict:
     """hedge: False drops the HYPE spot-and-short hedge (the mainnet pilot, whose plain account cannot use spot HYPE as perp margin; section 78).
     max_dd, max_day: this book's own limits instead of the stack runners' MAX_DD and MAX_DAY_LOSS (the mainnet pilot's 10 % and 3 %).
     carry_scale: stack_dyn only. A function of the hour giving (multiplier, note) for the netted carry-and-unlock leg (HL_EDGE section 77).
@@ -1176,7 +1176,9 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     rates: funding rates an hour, which the fast watch passes to a limit pass. A held weekend leg paying at EMERGENCY_RATE is then closed, as the hourly pass would.
     extras: a function of the hour giving added sleeves' weights and notes, for full_stack_max. Builder markets they hold are not weekend legs.
     margin_target: what fit_margin fits a traded book to; the hourly watch cuts the book back to it whenever the held book passes MARGIN_CAP.
-    net_cap: (crypto, xyz) limits on the added sleeves' and the fade's net exposure, as a share of equity."""
+    net_cap: (crypto, xyz) limits on the added sleeves' and the fade's net exposure, as a share of equity.
+    only_reduce_target: audit E10 reductions-only pass towards targets (e.g. after a foreign-fill HALT doubled the book): every held perp coin
+    may only move closer to target (never open, increase, or flip side)."""
     state = Path(state or STATE)
     state.mkdir(parents=True, exist_ok=True)
     now = now if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
@@ -1313,8 +1315,8 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     at_close = close_timing.on()                           # audit S02, owner's switch: the day's trade is a new as_of, not 20 h since the last
     new_targets = at_close and not limits_only and base is not None and str(base.get("as_of")) != str(close_timing.traded_as_of(last, base.get("as_of")))
     scheduled = new_targets if at_close else (not limits_only and hx.due(state, now))
-    exit_only = bool(exit_due) and not (force or trigger or fade_due or extra_due or scheduled)     # review of 2026-11-18: reductions only
-    if not (force or trigger or fade_due or extra_due or exit_due or scheduled or fault):
+    exit_only = bool(only_reduce_target) or (bool(exit_due) and not (force or trigger or fade_due or extra_due or scheduled))     # review of 2026-11-18: reductions only
+    if not (force or trigger or fade_due or extra_due or exit_due or scheduled or fault or only_reduce_target):
         return {"status": "watched"} if limits_only else settle_after(venue, now, {"status": "watched"})     # nothing to trade: still charged
     if limits_only:                                        # a resize or limit pass must not close a weekend position it was not asked about
         try:
@@ -1325,7 +1327,19 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
         fade.update({c: 0.0 for c in hot})
     fit = {"fade": 1.0, "extra": 1.0, "carry": 1.0}
     extra, net_k = dict(want), {}
+    reentry_alpha = 1.0
+    from . import oms_switches as sw
     try:
+        if base is not None and not limits_only and sw.CARRY_NET_CAPS:
+            # Guardrail B6: cap carry book net dollar and net alt exposure before fit_margin (stack_targets doubles base perps).
+            from ..risk_guardrails import enforce_carry_net_caps
+            carry_book = {c: 2.0 * float(w) for c, w in base["binance_sleeve_perps"].items()}
+            capped_carry, carry_cap_notes = enforce_carry_net_caps(
+                carry_book, max_net_dollar=sw.CARRY_MAX_NET_DOLLAR, max_net_alts=sw.CARRY_MAX_NET_ALTS
+            )
+            base = {**base, "binance_sleeve_perps": {c: w / 2.0 for c, w in capped_carry.items()}}
+            if carry_cap_notes:
+                extra_notes = extra_notes + [f"carry net cap: {n}" for n in carry_cap_notes]
         if base is not None and net_cap:
             extra, fade, net_k = net_caps(want, fade, fade_fixed, net_cap)
         if base is None:
@@ -1340,18 +1354,41 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                 targets, fit = fit_margin(base, fade, extra, modes, min(margin_target, MARGIN_CAP - MARGIN_REFIT_ROOM), start=fit, fixed=("fade",), hedge_held=h, order=cut_order, floors=carry_floor)
         else:
             targets, fit = fit_margin(base, fade, extra, modes, margin_target, fixed=("fade",) if fade_fixed else (), order=cut_order, floors=carry_floor)
-            if fade and not fade_fixed and not fault:      # the entry size, held to the exit
+            if fade and not fade_fixed and not fault and not only_reduce_target:      # the entry size, held to the exit
                 fix_fade(state, now, {c: w * fit["fade"] for c, w in fade.items()})
         balance = getattr(venue, "balance_real", None)      # the geared testnet copy: its real legs long and short in equal size
         if balance is not None and base is not None:
             targets = balance(targets, modes)
+        if sw.STEPPED_REENTRY and base is not None and not limits_only and not exit_only:
+            # Guardrail B8: scale cold-start / post-flatten moves inside limits.max_turnover * safety_margin so review never holds flat.
+            from ..risk_guardrails import stepped_reentry_weights
+            eq_now = hx._equity(venue, spot, px) if px else venue.account()[0]
+            if math.isfinite(eq_now) and eq_now > 0 and math.isfinite(limits.max_turnover) and limits.max_turnover > 0:
+                mids_now = venue.mids()
+                cur_w = {c: q * mids_now.get(c, 0.0) / eq_now for c, q in pos_now.items() if mids_now.get(c)}
+                spot_frac = spot.holding() * px / eq_now if px else 0.0
+                hedge_short = min(abs(float(targets["hype_sleeve"]["perp_HYPE"])), max(spot_frac, 0.0))
+                tgt_w = hx.perp_targets(targets, spot_frac)
+                proj = {c: (math.copysign(limits.max_coin, w) if abs(w) > limits.max_coin else w) for c, w in tgt_w.items() if math.isfinite(w)}
+                for c in cur_w:
+                    proj.setdefault(c, 0.0)
+                gross = sum(abs(w) for w in proj.values())
+                if gross > limits.max_gross > 0:
+                    proj = {c: w * (limits.max_gross / gross) for c, w in proj.items()}
+                stepped, reentry_alpha = stepped_reentry_weights(cur_w, proj, limits.max_turnover, safety_margin=sw.STEPPED_REENTRY_MARGIN)
+                if reentry_alpha < 1.0:
+                    new_perps = dict(stepped)
+                    if hedge_short > 0:
+                        new_perps[hx.HEDGE_COIN] = new_perps.get(hx.HEDGE_COIN, 0.0) + hedge_short
+                    targets = {**targets, "binance_sleeve_perps": new_perps}
+                    extra_notes = extra_notes + [f"stepped re-entry: move scaled to {reentry_alpha:.1%} to fit {limits.max_turnover:.2f} turnover cap"]
         built_ok = True
     except Exception as e:                                  # no targets at all: only legs whose target is 0 whatever they say can be cut
         targets, built_ok = hx.flat_targets(now), False
         fault.append(f"targets: {type(e).__name__}: {str(e)[:160]}")
     exits = sorted(held - set(fade)) if not limits_only else hot        # weekend legs due out: closed even if the carry targets are stale
     exits = sorted(set(exits) | set(still))                 # a funding-stopped leg too
-    only = [c for c in exit_due if c != hx.HEDGE_COIN]
+    only = sorted(c for c, q in pos_now.items() if q and c != hx.HEDGE_COIN) if only_reduce_target else [c for c in exit_due if c != hx.HEDGE_COIN]
     if fault:                                               # held: the reductions due that do not rest on a failed step, and nothing else
         exit_only = True
         no_fade = any(f.startswith("weekend fade") for f in fault)
@@ -1362,7 +1399,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
                    max_dd=max_dd, max_day=max_day, max_order_frac=MAX_ORDER_FRAC, exits=exits, only_reduce=only if exit_only else None,
                    fault=(f"TARGETS NOT BUILT, held with reductions only ({','.join(only) or 'none due'}): " + "; ".join(fault))[:600] if fault else None)
     refresh_lock()
-    rec["trigger"] = trigger or ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else ("exit retry" if exit_due else ("new targets" if new_targets else "schedule")))))
+    rec["trigger"] = trigger or ("foreign-halt reduce" if only_reduce_target else ("forced" if force else ("fade" if fade_due else ("sleeves" if extra_due else ("exit retry" if exit_due else ("new targets" if new_targets else "schedule"))))))
     if not limits_only:                                    # settled funding: after the limit check and the cycle, never in a limit pass
         settle_after(venue, now, rec)
     left = reduce_skips(rec, getattr(venue, "sent_qty", None)) if venue_min else set()
@@ -1380,7 +1417,7 @@ def run(state: Optional[Path] = None, now: Optional[pd.Timestamp] = None, force:
     if px and not rec.get("failed") and rec["status"] in ("traded", "resized", "flattened"):
         st["hedge_ref"] = px
     hx._save(state / "risk.json", st)
-    done = hx.did_its_job(rec) and not limits_only and not exit_only
+    done = hx.did_its_job(rec) and not limits_only and not exit_only and reentry_alpha >= 1.0 - 1e-9
     if fault:                                               # the last scheduled pass's margin cuts stand: the next limit pass starts from them
         fit = {p: float(v) for p, v in (last.get("margin_fit") or fit).items()}
     if exit_only:                                           # the rest of the book did not trade: its records stand; a due exit now done is applied
