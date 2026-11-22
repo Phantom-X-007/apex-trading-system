@@ -1,23 +1,25 @@
 """Auto-deleveraging (ADL) risk estimate for the held positions. Read only, alert only: it places nothing, closes nothing, changes no limit.
 
 Why: Hyperliquid auto-deleverages PROFITABLE positions when a liquidation cannot be covered by the insurance fund and the HLP vault. A winning
-leg of ours can then be closed at the mark price against our will, which takes the hedge off a book that was built to hold it (a carry leg's pair,
-the weekend fade). The margin check looks at liquidation prices only, so a position that is safe from liquidation but first in the ADL queue is
-invisible to it. This module scores that, per held position, from the account's own state.
+leg of ours can then be closed at the previous mark price against our will, which takes the hedge off a book that was built to hold it (a carry
+leg's pair, the weekend fade). The margin check looks at liquidation prices only, so a position that is safe from liquidation but first in the
+ADL queue is invisible to it. This module scores that, per held position, from the account's own state.
 
-Formula (UNVERIFIED: written from memory of Hyperliquid's docs, not checked against the page; docs link: <ADL DOCS URL: paste the page here, and
-re-check the formula and the sign convention before anyone relies on a score>):
+Formula (verified 2026-11-22 against Hyperliquid's official docs:
+https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging):
 
-    priority = (unrealised PnL / margin used) x (notional / account value)          only while unrealised PnL is positive, else 0
+    sorting_index = price_gain_factor * (notional_position / account_value)          only while unrealised PnL > 0, else 0
 
-The first factor is the position's return on its margin, the second is its size against the whole account (the account's effective leverage
-carried by that position). The venue ranks every account's profitable positions in a market on its own version of this, and deleverages from the
-top of that queue. We only see our own account, so the score is ABSOLUTE here, not a rank among all traders: the band below says how high it is,
-not where we stand. What is not known and is not modelled: the venue's exact leverage term (margin or notional, cross or isolated), how many
-traders sit above us, and whether ADL is happening at all. A real ADL event is rare, so a flag is a warning to look, never a forecast.
+where Hyperliquid's docs state `(mark_price / entry_price) * (notional_position / account_value)` for profitable positions (closed at the
+previous mark price). For profitable longs (`mark > entry`), `price_gain_factor = mark_price / entry_price > 1.0`. For profitable shorts
+(`entry > mark`), we use the symmetric gain ratio `entry_price / mark_price > 1.0` so short winners rank symmetrically by profit rather than
+inverting below 1.0. If `entryPx` is absent from a position payload, `price_gain_factor` falls back to `1 + upnl / (notional - upnl)` when
+`notional > upnl`, else `1.0`.
 
-Bands (UNVERIFIED, placeholders chosen so a 3x carry leg up 30 % of its margin flags): HIGH at or above ADL_HIGH, WATCH at or above ADL_WATCH.
-Only HIGH raises an alert. Change them here once the docs are read and a real queue position has been seen.
+Note on queue rank vs absolute index: we only see our own account, not other traders' books, so the score is an ABSOLUTE sorting index rather
+than a percentile rank in Hyperliquid's live queue. With legs capped at 5 % of equity (`notional / account_value ~= 0.05`), the pilot carries
+a very low sorting index (~0.05-0.10) compared to high-leverage accounts. Bands below (`ADL_WATCH`, `ADL_HIGH`) flag concentrated profitable
+leverage on our own book; only HIGH raises an alert.
 
 Use: python -m apex.adl [address]      (address defaults to HL_MAINNET_ADDRESS, the public account address; no key is read)
 """
@@ -27,9 +29,10 @@ import os
 import sys
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-ADL_DOCS_URL = "<ADL DOCS URL>"          # placeholder: the Hyperliquid docs page on auto-deleveraging, to verify the formula against
-ADL_HIGH = 1.0                           # UNVERIFIED placeholder: (upnl / margin) x (notional / account value) at or above this is the top-risk band
-ADL_WATCH = 0.4                          # UNVERIFIED placeholder
+ADL_DOCS_URL = "https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging"
+ADL_FORMULA_VERIFIED = "2026-11-22"
+ADL_HIGH = 3.0                           # absolute sorting index: e.g., 2.5x notional/equity up +20 % or 3x in profit
+ADL_WATCH = 1.5                          # absolute sorting index: watch band before HIGH
 BUILDER_DEX = "xyz"                      # positions on the builder dex are read whatever the account mode, as live.mainnet.account_read does
 
 
@@ -41,11 +44,29 @@ def _f(x, default: float = 0.0) -> float:
     return v if v == v and abs(v) != float("inf") else default
 
 
-def adl_priority(upnl: float, margin: float, notional: float, account_value: float) -> float:
-    """The estimate above. 0.0 for a position that is not in profit, and for any input that makes the ratio meaningless (no margin, no account value)."""
-    if upnl <= 0.0 or margin <= 0.0 or account_value <= 0.0 or notional <= 0.0:
+def price_gain_factor(mark_price: float, entry_price: float, side: str = "long", upnl: float = 0.0, notional: float = 0.0) -> float:
+    """Profit price factor >= 1.0 for winning positions: `mark / entry` for longs, `entry / mark` for shorts (symmetric gain ratio)."""
+    if upnl <= 0.0:
         return 0.0
-    return (upnl / margin) * (notional / account_value)
+    if mark_price > 0.0 and entry_price > 0.0:
+        if side == "short":
+            return entry_price / mark_price if entry_price > mark_price else 1.0
+        return mark_price / entry_price if mark_price > entry_price else 1.0
+    basis = notional - upnl
+    if basis > 0.0:
+        return 1.0 + upnl / basis
+    return 1.0
+
+
+def adl_priority(mark_price: float, entry_price: float, notional: float, account_value: float, upnl: float = 1.0,
+                 side: str = "long") -> float:
+    """Hyperliquid ADL sorting index: price_gain_factor * (notional_position / account_value), 0.0 if not in profit or invalid inputs."""
+    if upnl <= 0.0 or account_value <= 0.0 or notional <= 0.0:
+        return 0.0
+    gain = price_gain_factor(mark_price, entry_price, side=side, upnl=upnl, notional=notional)
+    if gain <= 0.0:
+        return 0.0
+    return gain * (notional / account_value)
 
 
 def band_of(score: float, high: float = ADL_HIGH, watch: float = ADL_WATCH) -> str:
@@ -65,10 +86,18 @@ def estimate(states: Sequence[dict], account_value: Optional[float] = None, high
             q = _f(p.get("szi"))
             if not q:
                 continue
-            upnl, margin, notional = _f(p.get("unrealizedPnl")), _f(p.get("marginUsed")), abs(_f(p.get("positionValue")))
-            score = adl_priority(upnl, margin, notional, account_value)
-            rows.append({"coin": p.get("coin"), "side": "long" if q > 0 else "short", "upnl": upnl, "margin": margin, "notional": notional,
-                         "pnl_on_margin": upnl / margin if margin > 0 else 0.0, "size_vs_account": notional / account_value if account_value > 0 else 0.0,
+            side = "long" if q > 0 else "short"
+            upnl = _f(p.get("unrealizedPnl"))
+            margin = _f(p.get("marginUsed"))
+            notional = abs(_f(p.get("positionValue")))
+            entry_px = _f(p.get("entryPx"))
+            mark_px = (notional / abs(q)) if notional > 0.0 else 0.0
+            gain = price_gain_factor(mark_px, entry_px, side=side, upnl=upnl, notional=notional)
+            score = adl_priority(mark_px, entry_px, notional, account_value, upnl=upnl, side=side)
+            rows.append({"coin": p.get("coin"), "side": side, "upnl": upnl, "margin": margin, "notional": notional,
+                         "entry_px": entry_px, "mark_px": mark_px, "price_gain": gain,
+                         "pnl_on_margin": upnl / margin if margin > 0 else 0.0,
+                         "size_vs_account": notional / account_value if account_value > 0 else 0.0,
                          "score": score, "band": band_of(score, high, watch)})
     return sorted(rows, key=lambda r: -r["score"])
 
@@ -89,12 +118,13 @@ def status_line(rows: Sequence[dict]) -> str:
         return "ADL estimate: no open positions"
     prof = [r for r in rows if r["score"] > 0]
     if not prof:
-        return f"ADL estimate (unverified formula): none of {len(rows)} positions is in profit, so none is a candidate"
+        return f"ADL estimate (HL formula {ADL_FORMULA_VERIFIED}): none of {len(rows)} positions is in profit, so none is a candidate"
     top = rows[0]
     high = [r["coin"] for r in rows if r["band"] == "HIGH"]
     tail = f"; TOP-RISK band: {', '.join(high[:6])}" if high else "; none in the top-risk band"
-    return (f"ADL estimate (unverified formula): {len(prof)} of {len(rows)} positions in profit, highest {top['coin']} {top['score']:.2f} "
-            f"({top['pnl_on_margin']:+.0%} on margin, {top['size_vs_account']:.1f}x the account){tail}")
+    return (f"ADL estimate (HL formula {ADL_FORMULA_VERIFIED}, absolute index): {len(prof)} of {len(rows)} positions in profit, "
+            f"highest {top['coin']} {top['score']:.2f} "
+            f"({top['price_gain']:.2f}x price factor, {top['size_vs_account']:.2f}x account){tail}")
 
 
 def adl_lines(address: Optional[str] = None, post: Optional[Callable] = None, account_value: Optional[float] = None) -> Tuple[List[str], List[str]]:
@@ -107,9 +137,11 @@ def adl_lines(address: Optional[str] = None, post: Optional[Callable] = None, ac
         rows = estimate(read_states(address, post), account_value)
     except (OSError, RuntimeError, ValueError, KeyError) as e:
         return [f"ADL estimate: the account could not be read ({type(e).__name__})"], []
-    bad = [f"{r['coin']} {r['side']} is in the top ADL-risk band (score {r['score']:.2f}: {r['pnl_on_margin']:+.0%} on its margin, {r['size_vs_account']:.1f}x the account). "
-           f"Hyperliquid deleverages winning positions first when its insurance cannot cover a liquidation, which would close this leg and leave its pair open. "
-           f"Estimate from an unverified formula: check app.hyperliquid.xyz" for r in rows if r["band"] == "HIGH"]
+    bad = [f"{r['coin']} {r['side']} is in the top ADL-risk band (index {r['score']:.2f}: {r['price_gain']:.2f}x price factor, "
+           f"{r['size_vs_account']:.2f}x account, {r['pnl_on_margin']:+.0%} on margin). "
+           f"Hyperliquid deleverages winning positions first at the previous mark price when its insurance cannot cover a liquidation, "
+           f"which would close this leg and leave its pair open. Absolute index (check queue indicator on app.hyperliquid.xyz)"
+           for r in rows if r["band"] == "HIGH"]
     return [status_line(rows)], bad
 
 
@@ -122,8 +154,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     rows = estimate(read_states(address))
     print(status_line(rows))
     for r in rows:
-        print(f"  {r['coin']:<10} {r['side']:<5} score {r['score']:6.2f}  {r['band']:<5} upnl {r['upnl']:+10.2f}  margin {r['margin']:9.2f}  notional {r['notional']:10.2f}")
-    print(f"Formula unverified; docs: {ADL_DOCS_URL}")
+        print(f"  {r['coin']:<10} {r['side']:<5} index {r['score']:6.2f}  {r['band']:<5} gain {r['price_gain']:5.2f}x  "
+              f"upnl {r['upnl']:+10.2f}  notional {r['notional']:10.2f}")
+    print(f"Formula verified {ADL_FORMULA_VERIFIED}; docs: {ADL_DOCS_URL}")
     return 0
 
 
