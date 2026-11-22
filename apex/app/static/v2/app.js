@@ -189,7 +189,7 @@ const PHRASE = {
 };
 function describe(action, p) {
   const t = p.target ? runnerLabel(p.target) : "";
-  const dir = p.target ? `state/hl_core_exec/${p.target}/` : "";
+  const dir = p.target ? `state/hl_core_exec/${esc(p.target)}/` : "";
   switch (action) {
     case "runner.halt":
       return p.value
@@ -1766,7 +1766,7 @@ function md(src) {
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>")
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, t, u) => /^(https?:)?[/]{2}/.test(u) ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>` : `<a href="#/system/docs/${encodeURIComponent(resolveDoc(u))}">${t}</a>`);
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, t, u) => /^https:[/]{2}/i.test(u) ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>` : `<a href="#/system/docs/${encodeURIComponent(resolveDoc(u))}">${t}</a>`);
   while (i < lines.length) {
     const l = lines[i];
     if (/^```/.test(l)) { let b = ""; i++; while (i < lines.length && !/^```/.test(lines[i])) b += lines[i++] + "\n"; i++; out += `<pre><code>${esc(b)}</code></pre>`; continue; }

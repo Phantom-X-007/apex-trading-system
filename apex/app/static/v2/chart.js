@@ -7,6 +7,7 @@
   "use strict";
   const W = typeof window !== "undefined" ? window : globalThis;
   const isNum = (v) => typeof v === "number" && isFinite(v);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   function fmtPx(v) {
     if (!isNum(v)) return "–";
@@ -110,7 +111,7 @@
 
     host.innerHTML = `<div class="tv-wrap" style="height:${height}px">
       <div class="tv-hud" aria-live="off"></div>
-      <canvas class="tv-canvas" role="img" aria-label="${coin} ${interval} interactive chart"></canvas>
+      <canvas class="tv-canvas" role="img" aria-label="${esc(coin)} ${esc(interval)} interactive chart"></canvas>
     </div>`;
     const wrap = host.querySelector(".tv-wrap");
     const hud = host.querySelector(".tv-hud");
@@ -134,7 +135,7 @@
       if (overlays.ema20 && isNum(ema20[i])) ovParts.push(`<span class="tv-tag ema20">EMA20 ${fmtPx(ema20[i])}</span>`);
       if (overlays.ema50 && isNum(ema50[i])) ovParts.push(`<span class="tv-tag ema50">EMA50 ${fmtPx(ema50[i])}</span>`);
       if (overlays.vwap && isNum(vwap[i])) ovParts.push(`<span class="tv-tag vwap">VWAP ${fmtPx(vwap[i])}</span>`);
-      hud.innerHTML = `<span class="tv-sym">${coin} · ${interval}</span>
+      hud.innerHTML = `<span class="tv-sym">${esc(coin)} · ${esc(interval)}</span>
         <span class="num">O <b>${fmtPx(r[1])}</b></span>
         <span class="num">H <b>${fmtPx(r[2])}</b></span>
         <span class="num">L <b>${fmtPx(r[3])}</b></span>

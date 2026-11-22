@@ -406,7 +406,7 @@ def test_a_team_link_sees_addresses_masked_and_no_pc_path(srv):
     assert code == 200 and m["config"]["address"] == "0xabab…abab" and m["config"]["agent_address"] == "0xcdcd…cdcd"
     assert FULL_ADDR not in json.dumps(m) and m["book"]["journal"][0]["hash"] == "0x" + "ef" * 32   # a hash is not an address
     assert get(srv, "/api/testnet", VIEW)[1]["address"] == "0xabab…abab"
-    assert "root" not in get(srv, "/api/services", VIEW)[1]["machine"]
+    assert get(srv, "/api/services", VIEW)[0] == 403                                                 # H-02: raw logs/machine status are owner-only
     assert get(srv, "/api/mainnet", OWNER)[1]["config"]["address"] == FULL_ADDR
     assert get(srv, "/api/testnet", OWNER)[1]["address"] == FULL_ADDR
     assert get(srv, "/api/services", OWNER)[1]["machine"]["root"].endswith("apex")
@@ -449,13 +449,13 @@ def test_the_phone_never_keeps_a_report_opens_the_home_screen_link_offline_and_f
         await open("http://pc/reports/dashboard.html"); await open("http://pc/?t=secret");
         const keptReport = store.has("http://pc/reports/dashboard.html"), keptHome = store.has("http://pc/?t=secret");
         net = offlineNet;
-        const homeOffline = (await open("http://pc/?t=secret")).body;           // the home-screen app's start_url opens with no PC
+        const homeOffline = /can't reach the PC/.test((await open("http://pc/?t=secret")).body);  // M-02: never cache ?t= token URLs in SW
         const reportOffline = /can't reach the PC/.test((await open("http://pc/reports/dashboard.html")).body);
         net = async () => page("locked", 401); const refused = (await open("http://pc/?t=secret")).status; const afterRefusal = store.has("http://pc/?t=secret");
         console.log(JSON.stringify({ keptReport, keptHome, homeOffline, reportOffline, refused, afterRefusal }));
       })();
     """ % json.dumps(str(STATIC / "sw.js")))
-    assert out == {"keptReport": False, "keptHome": True, "homeOffline": "new page", "reportOffline": True, "refused": 401, "afterRefusal": False}
+    assert out == {"keptReport": False, "keptHome": False, "homeOffline": True, "reportOffline": True, "refused": 401, "afterRefusal": False}
     assert 'const SHELL = "apex-shell-v3"' not in (STATIC / "sw.js").read_text(encoding="utf-8")     # a new version: the old kept copies go
 
 
