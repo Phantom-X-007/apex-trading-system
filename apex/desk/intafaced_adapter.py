@@ -382,6 +382,7 @@ class FakeIntafacedExchange:
             self._positions.pop(symbol, None)
         else:
             self._positions[symbol] = d
+        self._cancel_invalid_reducers(symbol)
 
     def inject_sequence_gap(self, skip: int = 5) -> int:
         if skip <= 0:
@@ -391,7 +392,7 @@ class FakeIntafacedExchange:
 
     def inject_foreign_fill(self, symbol: str, side: str, qty: float, px: float, cloid: str = "ext-foreign-001") -> Dict[str, Any]:
         """Inject a fill originating outside APEX's cloid namespace (tests second-loop/foreign-fill detection)."""
-        mkt = self._require_market(symbol)
+        self._require_market(symbol)
         d_qty = _dec(qty)
         d_px = _dec(px)
         self.seq += 1
@@ -412,6 +413,7 @@ class FakeIntafacedExchange:
             "event_ms": self.now_ms,
         }
         self._fills.append(fill)
+        self._cancel_invalid_reducers(symbol)
         return dict(fill)
 
     def apply_taker_flow(
@@ -422,7 +424,7 @@ class FakeIntafacedExchange:
         limit_px: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """Match an incoming client taker order against resting house maker orders (partial or full fills)."""
-        mkt = self._require_market(symbol)
+        self._require_market(symbol)
         t_side = taker_side.lower()
         if t_side not in ("buy", "sell"):
             raise ValueError(f"taker_side must be 'buy' or 'sell', got {taker_side!r}")
@@ -448,7 +450,7 @@ class FakeIntafacedExchange:
                     break
                 if t_side == "sell" and order.limit_px < lim:
                     break
-            take = min(rem, order.remaining_qty)
+            take = self._match_qty(order, rem)
             if take <= 0:
                 continue
             rem -= take
@@ -474,6 +476,32 @@ class FakeIntafacedExchange:
             else:
                 ba = o.limit_px if ba is None else min(ba, o.limit_px)
         return bb, ba
+
+    def _reduce_only_capacity(self, symbol: str, side: str) -> Decimal:
+        pos = self._positions.get(symbol, Decimal("0"))
+        if pos == 0 or (pos > 0) == (side == "buy"):
+            return Decimal("0")
+        lot = _dec(self._require_market(symbol).spec.lot_size)
+        return (abs(pos) // lot) * lot
+
+    def _match_qty(self, order: _SimOrder, available: Decimal) -> Decimal:
+        if order.status != "open":
+            return Decimal("0")
+        qty = min(available, order.remaining_qty)
+        if order.reduce_only:
+            qty = min(qty, self._reduce_only_capacity(order.symbol, order.side))
+        return qty
+
+    def _cancel_invalid_reducers(self, symbol: str) -> None:
+        for order in self._orders_by_cloid.values():
+            if order.symbol != symbol or not order.reduce_only or order.status != "open":
+                continue
+            if self._reduce_only_capacity(symbol, order.side) == 0:
+                self.seq += 1
+                order.seq = self.seq
+                order.updated_ms = self.now_ms
+                order.status = "cancelled"
+                order.detail = "reduce_only_no_remaining_position"
 
     def _record_fill(self, order: _SimOrder, fill_qty: Decimal, fill_px: Decimal, *, is_maker: bool) -> Dict[str, Any]:
         prev_filled = order.filled_qty
@@ -514,6 +542,7 @@ class FakeIntafacedExchange:
             "event_ms": self.now_ms,
         }
         self._fills.append(rec)
+        self._cancel_invalid_reducers(order.symbol)
         return dict(rec)
 
     def _receipt_of(self, order: _SimOrder, *, idempotent_replay: bool = False) -> OrderReceipt:
@@ -634,7 +663,7 @@ class FakeIntafacedExchange:
         if reduce_only:
             if cur_pos == 0 or (cur_pos > 0 and s == "buy") or (cur_pos < 0 and s == "sell"):
                 return _reject("reduce_only_would_increase")
-            max_close = _snap_dec(float(abs(cur_pos)), spec.lot_size)
+            max_close = self._reduce_only_capacity(symbol, s)
             d_qty = min(d_qty, max_close)
             if d_qty <= 0:
                 return _reject("reduce_only_dust")
@@ -672,14 +701,12 @@ class FakeIntafacedExchange:
 
         if not is_alo:
             book_side = mkt.asks if s == "buy" else mkt.bids
-            rem = d_qty
             new_levels: List[Tuple[Decimal, Decimal]] = []
             for lv_px, lv_qty in book_side:
                 crosses = (s == "buy" and lv_px <= d_px) or (s == "sell" and lv_px >= d_px)
-                if crosses and rem > 0 and lv_qty > 0:
-                    take = min(rem, lv_qty)
+                take = self._match_qty(ord_obj, lv_qty) if crosses else Decimal("0")
+                if take > 0:
                     self._record_fill(ord_obj, take, lv_px, is_maker=False)
-                    rem -= take
                     left = lv_qty - take
                     if left > 0:
                         new_levels.append((lv_px, left))
@@ -819,6 +846,7 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
     """
 
     venue_name = INTAFACED_VENUE_NAME
+    default_routed_tif = "IOC"
 
     def __init__(
         self,
@@ -828,6 +856,7 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
         order_path: str = "paper",
         allow_live: bool = False,
         max_book_age_ms: int = 5_000,
+        max_skew_ms: int = 0,
         clock_fn: Optional[Callable[[], int]] = None,
     ):
         if order_path not in ("paper", "live"):
@@ -844,6 +873,7 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
         self.order_path = order_path
         self.allow_live = bool(allow_live)
         self.max_book_age_ms = max(1, int(max_book_age_ms))
+        self.max_skew_ms = max(0, int(max_skew_ms))
         self._clock_fn = clock_fn or (
             (lambda: int(getattr(transport, "now_ms")))
             if hasattr(transport, "now_ms")
@@ -906,15 +936,19 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
 
     def cancel(self, client_id: str) -> bool:
         """Cancels are ALWAYS permitted regardless of VenueHealth state."""
+        cancelled, _ = self._cancel_with_detail(client_id)
+        return cancelled
+
+    def _cancel_with_detail(self, client_id: str) -> Tuple[bool, str]:
         try:
             rec = self.transport.cancel_order(client_id)
         except RateLimitError as e:
             self._degrade(f"rate_limited_cancel:{e}")
             self._rate_limit_until_ms = self._now_ms() + e.retry_after_ms
-            return False
+            return False, f"{type(e).__name__}:{e}"
         except Exception as e:
             self._degrade(f"cancel_error:{type(e).__name__}")
-            return False
+            return False, f"{type(e).__name__}:{e}"
 
         self._observe_seq(rec.seq, check_gap=False)
         if rec.cancelled:
@@ -937,7 +971,7 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
                 now_ms=self._now_ms(),
             )
             self._boot_pending_cloids.discard(client_id)
-        return bool(rec.cancelled)
+        return bool(rec.cancelled), rec.detail or rec.status
 
     def health(self) -> vs.VenueHealth:
         return self._health
@@ -1100,26 +1134,36 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
         self._health_reason = str(reason)
         cancelled: List[str] = []
         failed_cancels: List[str] = []
-        for o in self.open_orders():
-            cid = str(o["client_id"])
-            if self.cancel(cid):
+        cancel_errors: List[str] = []
+        orders = self._open_orders_for_emergency(cancel_errors, "enumerate_open_orders")
+        for o in orders or []:
+            cid = str(o.get("client_id") or "")
+            if not cid:
+                cancel_errors.append("cancel:missing_client_id")
+                continue
+            ok, detail = self._cancel_with_detail(cid)
+            if ok:
                 cancelled.append(cid)
             else:
                 failed_cancels.append(cid)
+                cancel_errors.append(f"{cid}:{detail}")
         return {
             "venue": self.venue_name,
             "halted": True,
             "reason": str(reason),
             "cancelled": cancelled,
             "failed_cancels": failed_cancels,
+            "cancel_errors": cancel_errors,
+            "cancel_error_count": len(cancel_errors),
         }
 
     def flatten(self, reason: str) -> Dict[str, Any]:
         """Halt openings, cancel resting orders, and close all open positions via reduce_only IOC orders."""
         halt_res = self.halt(reason)
+        self.reconcile_unknown()
         positions = self.transport.get_positions()
         close_results: Dict[str, Dict[str, Any]] = {}
-        cycle_tag = f"flatten-{self._now_ms()}"
+        cycle_tag = self.journal.close_cycle_id(self.venue_name) if positions else ""
         for idx, (sym, pos) in enumerate(sorted(positions.items())):
             if abs(pos) <= 0.0:
                 continue
@@ -1153,19 +1197,28 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
                 "filled_qty": lk.filled_qty if lk else 0.0,
             }
 
-        remaining = self.transport.get_positions()
-        unclosed = {
-            sym: pos for sym, pos in remaining.items()
-            if round_qty_to_lot(abs(pos), self.instrument(sym).lot_size) > 0.0
+        cancel_errors = list(halt_res["cancel_errors"])
+        open_orders = self._open_orders_for_emergency(cancel_errors, "verify_open_orders")
+        unclosed = {sym: pos for sym, pos in self.transport.get_positions().items() if pos != 0.0}
+        dust_positions = {
+            sym: pos for sym, pos in unclosed.items()
+            if round_qty_to_lot(abs(pos), self.instrument(sym).lot_size) == 0.0
         }
-        status = "flatten_incomplete" if unclosed else "flattened"
+        pending = self.journal.pending_unknown(self.venue_name)
+        fully_flat = open_orders == [] and not cancel_errors and not unclosed and not pending
         return {
             "venue": self.venue_name,
-            "status": status,
+            "status": "flattened" if fully_flat else "flatten_incomplete",
+            "flattened": fully_flat,
             "reason": str(reason),
             "halt": halt_res,
+            "cancel_errors": cancel_errors,
+            "cancel_error_count": len(cancel_errors),
+            "open_order_count": len(open_orders) if open_orders is not None else None,
+            "pending_intent_count": len(pending),
             "closes": close_results,
             "unclosed": unclosed,
+            "dust_positions": dust_positions,
         }
 
     # ---- reconciliation, book freshness & sequence gating
@@ -1201,10 +1254,9 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
             self._degrade(f"book_error:{type(e).__name__}")
             raise
 
-        recv_ms = self._now_ms()
-        age_ms = recv_ms - book.event_ms
-        if age_ms > self.max_book_age_ms:
-            self._degrade(f"stale_book_age_{age_ms}ms")
+        time_error = self._book_time_error(book)
+        if time_error:
+            self._degrade(time_error)
         elif book.best_bid <= 0.0 or book.best_ask <= 0.0 or book.best_bid >= book.best_ask:
             self._degrade("invalid_or_crossed_book")
         else:
@@ -1230,11 +1282,11 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
             ping_res = self.transport.ping()
             self._last_seq = int(ping_res["seq"])
             self._reconciled_positions = self.transport.get_positions()
-            recv_ms = self._now_ms()
             for sym in symbols:
                 book = self.transport.get_book(sym)
-                if (recv_ms - book.event_ms) > self.max_book_age_ms:
-                    self._degrade(f"stale_book_on_resync_{sym}")
+                time_error = self._book_time_error(book)
+                if time_error:
+                    self._degrade(f"{time_error}_on_resync_{sym}")
                     return False
                 if book.best_bid <= 0.0 or book.best_ask <= 0.0 or book.best_bid >= book.best_ask:
                     self._degrade(f"invalid_book_on_resync_{sym}")
@@ -1252,6 +1304,14 @@ class IntafacedVenueAdapter(vs.MultiVenueAdapter):
     # ---- internals
     def _now_ms(self) -> int:
         return int(self._clock_fn())
+
+    def _book_time_error(self, book: OrderBookSnapshot) -> Optional[str]:
+        age_ms = self._now_ms() - book.event_ms
+        if age_ms < -self.max_skew_ms:
+            return f"future_book_skew_{-age_ms}ms"
+        if age_ms > self.max_book_age_ms:
+            return f"stale_book_age_{age_ms}ms"
+        return None
 
     def _degrade(self, reason: str) -> None:
         if self._health != vs.VenueHealth.HALTED:
@@ -1328,7 +1388,7 @@ class HedgeOrder:
     venue: str
     symbol: str
     side: str  # "buy" or "sell"
-    qty: float
+    qty: Optional[float]  # None for USD-only allocations that lack a base conversion mark
     notional_usd: float
     reduce_only: bool
     reason: str
@@ -1383,10 +1443,25 @@ def check_insurance_guardrail(
     hard_exposure_cap_usd: Optional[float] = None,
 ) -> InsuranceGuardrailState:
     """Pure causal insurance-fund guardrail evaluator (see INTAFACED_ADAPTER_SPEC.md §6)."""
+    inputs = {
+        "insurance_fund_usd": insurance_fund_usd,
+        "net_exposure_usd": net_exposure_usd,
+        "hedge_gap_usd": hedge_gap_usd,
+        "daily_drawdown_frac": daily_drawdown_frac,
+        "stress_shock_frac": stress_shock_frac,
+    }
+    if hard_exposure_cap_usd is not None:
+        inputs["hard_exposure_cap_usd"] = hard_exposure_cap_usd
+    invalid = tuple(f"non_finite_{name}" for name, value in inputs.items() if not math.isfinite(value))
+    if invalid:
+        return InsuranceGuardrailState("halt_openings", 0.0, 0.0, invalid)
+
     abs_exp = abs(float(net_exposure_usd))
     abs_gap = abs(float(hedge_gap_usd))
     fund = float(insurance_fund_usd)
     stressed = abs_exp * max(0.0, float(stress_shock_frac))
+    if not math.isfinite(stressed):
+        return InsuranceGuardrailState("halt_openings", 0.0, stressed, ("non_finite_stressed_loss_usd",))
     cov = math.inf if stressed <= 0.0 else (fund / stressed if fund > 0.0 else 0.0)
 
     halt_reasons: List[str] = []
@@ -1618,9 +1693,8 @@ def _normalize_external_venues(
 class IntafacedHouseMM:
     """Pure causal house market-making, external hedging, and read-only desk telemetry engine.
 
-    `compute_quotes` and `external_hedge_plan` depend strictly on their inputs and immutable configuration
-    (zero I/O, zero lookahead, zero wall-clock reads). Latest decisions and realized fill metrics are cached
-    purely for read-only `desk_snapshot()` telemetry (`Treasury › Intafaced desk`).
+    Quote and hedge calculations use caller inputs and confirmed hedge fills available at decision time.
+    Latest decisions and realized fill metrics are cached for read-only `desk_snapshot()` telemetry.
     """
 
     def __init__(
@@ -1646,12 +1720,12 @@ class IntafacedHouseMM:
         self.min_half_spread_bp = float(min_half_spread_bp)
         self.insurance_fund_usd = float(insurance_fund_usd)
 
-        # Telemetry state (read-only consumers via desk_snapshot(); never consulted by compute_quotes/external_hedge_plan)
         self._health_state: vs.VenueHealth = vs.VenueHealth.UP
         self._last_quote: Optional[QuoteDecision] = None
         self._last_hedge_plan: Optional[HedgePlan] = None
         self._net_client_inventory: Dict[str, float] = {}
-        self._external_hedges: Dict[str, Dict[str, float]] = {}  # venue -> {symbol: signed_notional_or_qty}
+        self._hedge_marks: Optional[Dict[str, float]] = None
+        self._external_hedges: Dict[str, Dict[str, float]] = {}  # venue -> {symbol: confirmed signed position}
         self._fills_count: int = 0
         self._captured_bp_notional_sum: float = 0.0
         self._captured_notional_sum: float = 0.0
@@ -1709,15 +1783,17 @@ class IntafacedHouseMM:
         *,
         mark_prices: Optional[Mapping[str, float]] = None,
         default_symbol: Optional[str] = None,
+        pending_external_hedges: Optional[Mapping[str, float]] = None,
     ) -> HedgePlan:
         """Compute net risk-reducing external hedge orders when client exposure breaches `hedge_band`.
 
         Sign convention:
         - `net_client_inventory > 0`: clients are net long against the house (house is net short) -> BUY externally.
         - `net_client_inventory < 0`: clients are net short against the house (house is net long) -> SELL externally.
-        When `mark_prices` is None, `net_client_inventory` and `hedge_band` are denominated in USD notional
-        (matching `max_hedge_notional`). When `mark_prices` is provided, they are denominated in base units and
-        converted via `mark_prices[symbol]`.
+        Inventory, the hedge band, confirmed hedges, and the caller's outstanding hedge quantities use
+        base units with `mark_prices` and USD otherwise. USD-only plans return notional allocations with no
+        base quantity. The caller supplies signed remaining quantities for submitted, unconfirmed hedges.
+        A new hedge must reduce both the confirmed exposure and the exposure projected after pending fills.
         """
         band = float(hedge_band)
         max_cap = float(max_hedge_notional)
@@ -1725,6 +1801,15 @@ class IntafacedHouseMM:
             raise ValueError(f"hedge_band must be finite and >= 0, got {hedge_band!r}")
         if not (math.isfinite(max_cap) and max_cap >= 0.0):
             raise ValueError(f"max_hedge_notional must be finite and >= 0, got {max_hedge_notional!r}")
+
+        marks = None if mark_prices is None else {str(k): float(v) for k, v in mark_prices.items()}
+        for sym, mark in (marks or {}).items():
+            if not (math.isfinite(mark) and mark > 0.0):
+                raise ValueError(f"invalid mark price for {sym}: {mark!r}")
+        confirmed_symbols = {sym for positions in self._external_hedges.values() for sym, qty in positions.items() if qty}
+        if confirmed_symbols and self._last_hedge_plan is not None and (marks is None) != (self._hedge_marks is None):
+            raise ValueError("cannot change hedge units while confirmed external positions remain")
+        pending = {str(k): float(v) for k, v in (pending_external_hedges or {}).items()}
 
         sym_default = default_symbol or self.symbol
         if isinstance(net_client_inventory, Mapping):
@@ -1752,23 +1837,31 @@ class IntafacedHouseMM:
         total_planned_usd = 0.0
         remaining_global_cap = max_cap
 
-        for sym in sorted(inv_map):
-            raw_inv = inv_map[sym]
+        for sym in sorted(inv_map.keys() | confirmed_symbols | pending.keys()):
+            raw_inv = inv_map.get(sym, 0.0)
             if not math.isfinite(raw_inv):
                 raise ValueError(f"non-finite net_client_inventory for {sym}: {raw_inv!r}")
-            px = float(mark_prices[sym]) if (mark_prices is not None and sym in mark_prices) else 1.0
-            if not (math.isfinite(px) and px > 0.0):
-                raise ValueError(f"invalid mark price for {sym}: {px!r}")
+            pending_qty = pending.get(sym, 0.0)
+            if not math.isfinite(pending_qty):
+                raise ValueError(f"non-finite pending external hedge for {sym}: {pending_qty!r}")
+            if marks is not None and sym not in marks:
+                raise ValueError(f"missing mark price for {sym}")
+            px = 1.0 if marks is None else marks[sym]
 
-            abs_inv = abs(raw_inv)
-            if abs_inv <= band:
+            confirmed_residual = raw_inv - self._confirmed_external_position(sym)
+            projected_residual = confirmed_residual - pending_qty
+            if (confirmed_residual > 0.0) != (projected_residual > 0.0):
+                continue
+            excess_units = min(abs(confirmed_residual), abs(projected_residual)) - band
+            if excess_units <= 1e-12:
                 continue
 
-            excess_units = abs_inv - band
             excess_usd = excess_units * px
+            if not math.isfinite(excess_usd):
+                raise ValueError(f"non-finite USD hedge exposure for {sym}")
             total_excess_usd += excess_usd
             # Clients net long (>0) -> house net short -> BUY externally; clients net short (<0) -> SELL externally
-            side = "buy" if raw_inv > 0.0 else "sell"
+            side = "buy" if confirmed_residual > 0.0 else "sell"
 
             need_usd = min(excess_usd, remaining_global_cap)
             for v in healthy_venues:
@@ -1778,13 +1871,12 @@ class IntafacedHouseMM:
                 if avail <= 1e-12:
                     continue
                 alloc_usd = min(need_usd, avail)
-                alloc_qty = alloc_usd / px
                 orders.append(
                     HedgeOrder(
                         venue=v.venue,
                         symbol=sym,
                         side=side,
-                        qty=alloc_qty,
+                        qty=alloc_usd / px if marks is not None else None,
                         notional_usd=alloc_usd,
                         reduce_only=False,
                         reason=f"house_band_breach_{side}",
@@ -1807,6 +1899,7 @@ class IntafacedHouseMM:
 
         # Update read-only telemetry cache
         self._net_client_inventory = dict(inv_map)
+        self._hedge_marks = marks
         self._last_hedge_plan = plan
         return plan
 
@@ -1815,9 +1908,15 @@ class IntafacedHouseMM:
         self._health_state = health
 
     def record_external_hedge(self, venue: str, symbol: str, signed_position: float) -> None:
-        """Record confirmed external hedge position (signed, same units as net_client_inventory) for telemetry."""
+        """Apply a confirmed fill delta in the same units as client inventory."""
         bucket = self._external_hedges.setdefault(str(venue), {})
-        bucket[str(symbol)] = bucket.get(str(symbol), 0.0) + float(signed_position)
+        position = bucket.get(str(symbol), 0.0) + float(signed_position)
+        if not math.isfinite(position):
+            raise ValueError(f"non-finite external hedge position for {symbol}: {position!r}")
+        bucket[str(symbol)] = position
+
+    def _confirmed_external_position(self, symbol: str) -> float:
+        return sum(positions.get(symbol, 0.0) for positions in self._external_hedges.values())
 
     def record_fill(
         self,
@@ -1854,10 +1953,14 @@ class IntafacedHouseMM:
             markets.update(vmap.keys())
 
         net_by_market: Dict[str, float] = {}
+        gross_exposure_usd = 0.0
         for sym in sorted(markets):
             house_inv = -self._net_client_inventory.get(sym, 0.0)
-            ext_h = sum(vmap.get(sym, 0.0) for vmap in self._external_hedges.values())
-            net_by_market[sym] = round(house_inv + ext_h, 8)
+            residual = house_inv + self._confirmed_external_position(sym)
+            net_by_market[sym] = round(residual, 8)
+            if residual != 0.0:
+                px = 1.0 if self._hedge_marks is None else self._hedge_marks.get(sym, math.nan)
+                gross_exposure_usd += abs(residual) * px
 
         net_exposure = round(sum(net_by_market.values()), 8)
         hedge_gap = round(self._last_hedge_plan.hedge_gap_usd, 8) if self._last_hedge_plan is not None else 0.0
@@ -1892,7 +1995,7 @@ class IntafacedHouseMM:
 
         guard = check_insurance_guardrail(
             insurance_fund_usd=self.insurance_fund_usd,
-            net_exposure_usd=sum(abs(v) for v in net_by_market.values()),
+            net_exposure_usd=gross_exposure_usd,
             hedge_gap_usd=hedge_gap,
         )
 
