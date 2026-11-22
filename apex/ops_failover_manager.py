@@ -549,6 +549,10 @@ class LeaderLeaseStore:
     def clock_skew_guard_ms(self) -> int:
         return self._clock_skew_guard_ms
 
+    @property
+    def default_ttl_ms(self) -> int:
+        return self._default_ttl_ms
+
     def current_lease(self) -> LeaseState:
         """Return the latest immutable `LeaseState` snapshot."""
         with self._lock:
@@ -652,7 +656,7 @@ class LeaderLeaseStore:
         self,
         host_id: str,
         now_ms: int,
-        ttl_ms: int = DEFAULT_LEASE_TTL_MS,
+        ttl_ms: Optional[int] = None,
     ) -> Tuple[bool, LeaseState, str]:
         """Attempt to acquire or renew the exclusive leader lease for `host_id`.
 

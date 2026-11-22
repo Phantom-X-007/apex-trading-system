@@ -67,6 +67,8 @@ _CENT = Decimal("0.01")
 
 _FAIL_CLOSED_CRITICAL_CAP = 15.0
 _FAIL_CLOSED_STRESS_CAP = 35.0
+_FAIL_CLOSED_INCOMPLETE_CAP = 55.0
+_MISSING = object()
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +325,8 @@ class CreditAssessment:
     signal_breakdown: Dict[str, Any]
     telemetry_corrupt: bool = False
     corrupt_fields: Tuple[str, ...] = ()
+    telemetry_incomplete: bool = False
+    missing_fields: Tuple[str, ...] = ()
     advisory_only: bool = True
     auto_withdraw_executed: bool = False
     execution_mode: str = EXECUTION_MODE_DRY_RUN
@@ -371,6 +375,8 @@ class CreditAssessment:
             "signal_breakdown": _deep_json_sanitize(self.signal_breakdown),
             "telemetry_corrupt": bool(self.telemetry_corrupt),
             "corrupt_fields": list(self.corrupt_fields),
+            "telemetry_incomplete": bool(self.telemetry_incomplete),
+            "missing_fields": list(self.missing_fields),
             "advisory_only": True,
             "auto_withdraw_executed": False,
             "execution_mode": EXECUTION_MODE_DRY_RUN,
@@ -561,6 +567,19 @@ def _extract_field(source: Union[VenueTelemetry, StablecoinTelemetry, Mapping[st
             return source[name]
         return default
     return getattr(source, name, default)
+
+
+def _extract_field_present(
+    source: Union[VenueTelemetry, StablecoinTelemetry, Mapping[str, Any]],
+    name: str,
+    default: Any,
+) -> Tuple[Any, bool]:
+    """Return `(value, is_present)` without fabricating synthetic defaults for absent mapping keys."""
+    if isinstance(source, Mapping):
+        if name in source:
+            return source[name], True
+        return _MISSING, False
+    return getattr(source, name, default), True
 
 
 def _append_unique(items: List[str], flag: str) -> None:
@@ -1177,7 +1196,9 @@ def score_stablecoin_health(telemetry: Union[StablecoinTelemetry, Mapping[str, A
 
     flags: List[str] = []
     corrupt_fields: List[str] = []
+    missing_fields: List[str] = []
     core_corrupt = False
+    missing_solvency_critical = 0
     breakdown: Dict[str, Any] = {}
     penalties: List[float] = []
     caps: List[float] = [100.0]
@@ -1192,196 +1213,284 @@ def score_stablecoin_health(telemetry: Union[StablecoinTelemetry, Mapping[str, A
         drivers.append("invalid stablecoin symbol")
 
     # --- Metric 1: peg_deviation_bp (signed or absolute; abs magnitude evaluated) ---
-    peg_raw = _extract_field(telemetry, "peg_deviation_bp", 0.0)
-    peg_signed, peg_ok, peg_reason = _validate_numeric_field(peg_raw, min_val=-10000.0, max_val=10000.0)
-    if not peg_ok:
+    peg_raw, peg_present = _extract_field_present(telemetry, "peg_deviation_bp", 0.0)
+    if not peg_present:
+        missing_fields.append("peg_deviation_bp")
         corrupt_fields.append("peg_deviation_bp")
-        core_corrupt = True
-        _append_unique(flags, "CORRUPT_TELEMETRY:peg_deviation_bp")
-        q1 = 55.0
+        missing_solvency_critical += 1
+        _append_unique(flags, "MISSING_TELEMETRY:peg_deviation_bp")
+        _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+        q1 = 35.0
         penalties.append(q1)
-        caps.append(_FAIL_CLOSED_CRITICAL_CAP)
-        breakdown["peg_deviation_bp"] = {"value": None, "penalty": q1, "status": "corrupt", "reason": peg_reason}
-        drivers.append(f"corrupt peg deviation telemetry ({peg_reason})")
-    else:
-        assert peg_signed is not None
-        peg_abs = abs(peg_signed)
-        if peg_abs <= 10.0:
-            q1 = 0.0
-        elif peg_abs <= 25.0:
-            q1 = _lerp(peg_abs, 10.0, 25.0, 0.0, 5.0)
-        elif peg_abs <= 100.0:
-            q1 = _lerp(peg_abs, 25.0, 100.0, 5.0, 18.0)
-        elif peg_abs <= 300.0:
-            q1 = _lerp(peg_abs, 100.0, 300.0, 18.0, 38.0)
-        else:
-            q1 = _lerp(peg_abs, 300.0, 1000.0, 38.0, 55.0)
-        st1 = "ok"
-        if peg_abs > 300.0:
-            st1 = "critical"
-            _append_unique(flags, "STABLECOIN_DEPEG_CRITICAL")
-            caps.append(15.0)
-            core_stress_triggers += 1
-            drivers.append(f"severe peg break {peg_abs:.0f} bp (>300 bp critical)")
-        elif peg_abs > 100.0:
-            st1 = "stress"
-            _append_unique(flags, "STABLECOIN_DEPEG_STRESS")
-            caps.append(42.0)
-            core_stress_triggers += 1
-            drivers.append(f"peg deviation {peg_abs:.0f} bp (>100 bp stress)")
-        elif peg_abs > 50.0:
-            st1 = "watch"
-            _append_unique(flags, "STABLECOIN_PEG_WARN")
-            caps.append(65.0)
-            drivers.append(f"peg deviation {peg_abs:.0f} bp (>50 bp watch)")
-        elif peg_abs > 25.0:
-            st1 = "warn"
-            _append_unique(flags, "STABLECOIN_PEG_WARN")
-            drivers.append(f"peg deviation {peg_abs:.0f} bp (>25 bp warn)")
-        penalties.append(q1)
+        caps.append(_FAIL_CLOSED_STRESS_CAP)
         breakdown["peg_deviation_bp"] = {
-            "value": _round_metric(peg_abs, 2),
-            "signed_value": _round_metric(peg_signed, 2),
-            "penalty": _round_metric(q1, 2),
-            "status": st1,
+            "value": None,
+            "signed_value": None,
+            "penalty": q1,
+            "status": "missing",
+            "reason": "missing_field",
         }
+        drivers.append("missing critical peg deviation telemetry")
+    else:
+        peg_signed, peg_ok, peg_reason = _validate_numeric_field(peg_raw, min_val=-10000.0, max_val=10000.0)
+        if not peg_ok:
+            corrupt_fields.append("peg_deviation_bp")
+            core_corrupt = True
+            _append_unique(flags, "CORRUPT_TELEMETRY:peg_deviation_bp")
+            if peg_reason == "missing_none":
+                missing_fields.append("peg_deviation_bp")
+                missing_solvency_critical += 1
+                _append_unique(flags, "MISSING_TELEMETRY:peg_deviation_bp")
+                _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+            q1 = 55.0
+            penalties.append(q1)
+            caps.append(_FAIL_CLOSED_CRITICAL_CAP)
+            breakdown["peg_deviation_bp"] = {"value": None, "penalty": q1, "status": "corrupt", "reason": peg_reason}
+            drivers.append(f"corrupt peg deviation telemetry ({peg_reason})")
+        else:
+            assert peg_signed is not None
+            peg_abs = abs(peg_signed)
+            if peg_abs <= 10.0:
+                q1 = 0.0
+            elif peg_abs <= 25.0:
+                q1 = _lerp(peg_abs, 10.0, 25.0, 0.0, 5.0)
+            elif peg_abs <= 100.0:
+                q1 = _lerp(peg_abs, 25.0, 100.0, 5.0, 18.0)
+            elif peg_abs <= 300.0:
+                q1 = _lerp(peg_abs, 100.0, 300.0, 18.0, 38.0)
+            else:
+                q1 = _lerp(peg_abs, 300.0, 1000.0, 38.0, 55.0)
+            st1 = "ok"
+            if peg_abs > 300.0:
+                st1 = "critical"
+                _append_unique(flags, "STABLECOIN_DEPEG_CRITICAL")
+                caps.append(15.0)
+                core_stress_triggers += 1
+                drivers.append(f"severe peg break {peg_abs:.0f} bp (>300 bp critical)")
+            elif peg_abs > 100.0:
+                st1 = "stress"
+                _append_unique(flags, "STABLECOIN_DEPEG_STRESS")
+                caps.append(42.0)
+                core_stress_triggers += 1
+                drivers.append(f"peg deviation {peg_abs:.0f} bp (>100 bp stress)")
+            elif peg_abs > 50.0:
+                st1 = "watch"
+                _append_unique(flags, "STABLECOIN_PEG_WARN")
+                caps.append(65.0)
+                drivers.append(f"peg deviation {peg_abs:.0f} bp (>50 bp watch)")
+            elif peg_abs > 25.0:
+                st1 = "warn"
+                _append_unique(flags, "STABLECOIN_PEG_WARN")
+                drivers.append(f"peg deviation {peg_abs:.0f} bp (>25 bp warn)")
+            penalties.append(q1)
+            breakdown["peg_deviation_bp"] = {
+                "value": _round_metric(peg_abs, 2),
+                "signed_value": _round_metric(peg_signed, 2),
+                "penalty": _round_metric(q1, 2),
+                "status": st1,
+            }
 
     # --- Metric 2: reserve_backing_ratio ---
-    back_raw = _extract_field(telemetry, "reserve_backing_ratio", 1.0)
-    backing, back_ok, back_reason = _validate_numeric_field(back_raw, min_val=0.0, max_val=10.0)
-    if not back_ok:
+    back_raw, back_present = _extract_field_present(telemetry, "reserve_backing_ratio", 1.0)
+    if not back_present:
+        missing_fields.append("reserve_backing_ratio")
         corrupt_fields.append("reserve_backing_ratio")
-        core_corrupt = True
-        _append_unique(flags, "CORRUPT_TELEMETRY:reserve_backing_ratio")
-        q2 = 55.0
+        missing_solvency_critical += 1
+        _append_unique(flags, "MISSING_TELEMETRY:reserve_backing_ratio")
+        _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+        q2 = 35.0
         penalties.append(q2)
-        caps.append(_FAIL_CLOSED_CRITICAL_CAP)
-        breakdown["reserve_backing_ratio"] = {"value": None, "penalty": q2, "status": "corrupt", "reason": back_reason}
-        drivers.append(f"corrupt reserve backing telemetry ({back_reason})")
-    else:
-        assert backing is not None
-        if backing >= 1.00:
-            q2 = 0.0
-        elif backing >= 0.98:
-            q2 = _lerp(1.00 - backing, 0.0, 0.02, 0.0, 12.0)
-        elif backing >= 0.95:
-            q2 = _lerp(0.98 - backing, 0.0, 0.03, 12.0, 30.0)
-        else:
-            q2 = _lerp(0.95 - backing, 0.0, 0.25, 30.0, 55.0)
-        st2 = "ok"
-        if backing < 0.95:
-            st2 = "critical"
-            _append_unique(flags, "STABLECOIN_INSOLVENT_RESERVES_CRITICAL")
-            caps.append(18.0)
-            core_stress_triggers += 1
-            drivers.append(f"insolvent reserve backing {backing:.3f}x (<0.95x critical)")
-        elif backing < 0.98:
-            st2 = "stress"
-            _append_unique(flags, "STABLECOIN_RESERVE_DEFICIT_STRESS")
-            caps.append(45.0)
-            core_stress_triggers += 1
-            drivers.append(f"reserve deficit {backing:.3f}x (<0.98x stress)")
-        elif backing < 1.00:
-            st2 = "watch"
-            _append_unique(flags, "STABLECOIN_UNDERCOLLATERALIZED_WARN")
-            caps.append(68.0)
-            drivers.append(f"fractional reserve backing {backing:.4f}x (<1.00x)")
-        penalties.append(q2)
+        caps.append(_FAIL_CLOSED_STRESS_CAP)
         breakdown["reserve_backing_ratio"] = {
-            "value": _round_metric(backing, 4), "penalty": _round_metric(q2, 2), "status": st2,
+            "value": None,
+            "penalty": q2,
+            "status": "missing",
+            "reason": "missing_field",
         }
+        drivers.append("missing critical reserve backing telemetry")
+    else:
+        backing, back_ok, back_reason = _validate_numeric_field(back_raw, min_val=0.0, max_val=10.0)
+        if not back_ok:
+            corrupt_fields.append("reserve_backing_ratio")
+            core_corrupt = True
+            _append_unique(flags, "CORRUPT_TELEMETRY:reserve_backing_ratio")
+            if back_reason == "missing_none":
+                missing_fields.append("reserve_backing_ratio")
+                missing_solvency_critical += 1
+                _append_unique(flags, "MISSING_TELEMETRY:reserve_backing_ratio")
+                _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+            q2 = 55.0
+            penalties.append(q2)
+            caps.append(_FAIL_CLOSED_CRITICAL_CAP)
+            breakdown["reserve_backing_ratio"] = {
+                "value": None,
+                "penalty": q2,
+                "status": "corrupt",
+                "reason": back_reason,
+            }
+            drivers.append(f"corrupt reserve backing telemetry ({back_reason})")
+        else:
+            assert backing is not None
+            if backing >= 1.00:
+                q2 = 0.0
+            elif backing >= 0.98:
+                q2 = _lerp(1.00 - backing, 0.0, 0.02, 0.0, 12.0)
+            elif backing >= 0.95:
+                q2 = _lerp(0.98 - backing, 0.0, 0.03, 12.0, 30.0)
+            else:
+                q2 = _lerp(0.95 - backing, 0.0, 0.25, 30.0, 55.0)
+            st2 = "ok"
+            if backing < 0.95:
+                st2 = "critical"
+                _append_unique(flags, "STABLECOIN_INSOLVENT_RESERVES_CRITICAL")
+                caps.append(18.0)
+                core_stress_triggers += 1
+                drivers.append(f"insolvent reserve backing {backing:.3f}x (<0.95x critical)")
+            elif backing < 0.98:
+                st2 = "stress"
+                _append_unique(flags, "STABLECOIN_RESERVE_DEFICIT_STRESS")
+                caps.append(45.0)
+                core_stress_triggers += 1
+                drivers.append(f"reserve deficit {backing:.3f}x (<0.98x stress)")
+            elif backing < 1.00:
+                st2 = "watch"
+                _append_unique(flags, "STABLECOIN_UNDERCOLLATERALIZED_WARN")
+                caps.append(68.0)
+                drivers.append(f"fractional reserve backing {backing:.4f}x (<1.00x)")
+            penalties.append(q2)
+            breakdown["reserve_backing_ratio"] = {
+                "value": _round_metric(backing, 4), "penalty": _round_metric(q2, 2), "status": st2,
+            }
 
     # --- Metric 3: redemption_queue_days ---
-    rq_raw = _extract_field(telemetry, "redemption_queue_days", 0.0)
-    rq_days, rq_ok, rq_reason = _validate_numeric_field(rq_raw, min_val=0.0)
-    if not rq_ok:
-        corrupt_fields.append("redemption_queue_days")
-        core_corrupt = True
-        _append_unique(flags, "CORRUPT_TELEMETRY:redemption_queue_days")
-        q3 = 45.0
+    rq_raw, rq_present = _extract_field_present(telemetry, "redemption_queue_days", 0.0)
+    if not rq_present:
+        missing_fields.append("redemption_queue_days")
+        _append_unique(flags, "MISSING_TELEMETRY:redemption_queue_days")
+        _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+        q3 = 15.0
         penalties.append(q3)
-        caps.append(_FAIL_CLOSED_CRITICAL_CAP)
-        breakdown["redemption_queue_days"] = {"value": None, "penalty": q3, "status": "corrupt", "reason": rq_reason}
-        drivers.append(f"corrupt redemption queue telemetry ({rq_reason})")
-    else:
-        assert rq_days is not None
-        if rq_days <= 1.0:
-            q3 = 0.0
-        elif rq_days <= 3.0:
-            q3 = _lerp(rq_days, 1.0, 3.0, 0.0, 8.0)
-        elif rq_days <= 7.0:
-            q3 = _lerp(rq_days, 3.0, 7.0, 8.0, 20.0)
-        elif rq_days <= 14.0:
-            q3 = _lerp(rq_days, 7.0, 14.0, 20.0, 34.0)
-        else:
-            q3 = _lerp(rq_days, 14.0, 30.0, 34.0, 45.0)
-        st3 = "ok"
-        if rq_days > 14.0:
-            st3 = "critical"
-            _append_unique(flags, "STABLECOIN_REDEMPTION_GATE_CRITICAL")
-            caps.append(20.0)
-            core_stress_triggers += 1
-            drivers.append(f"redemption gate jammed at {rq_days:.1f}d (>14d critical)")
-        elif rq_days > 7.0:
-            st3 = "stress"
-            _append_unique(flags, "STABLECOIN_REDEMPTION_CONGESTION_STRESS")
-            caps.append(45.0)
-            core_stress_triggers += 1
-            drivers.append(f"redemption queue {rq_days:.1f}d (>7d stress)")
-        elif rq_days > 3.0:
-            st3 = "warn"
-            _append_unique(flags, "STABLECOIN_REDEMPTION_QUEUE_WARN")
-            drivers.append(f"redemption queue {rq_days:.1f}d (>3d warn)")
-        penalties.append(q3)
+        caps.append(_FAIL_CLOSED_INCOMPLETE_CAP)
         breakdown["redemption_queue_days"] = {
-            "value": _round_metric(rq_days, 2), "penalty": _round_metric(q3, 2), "status": st3,
+            "value": None,
+            "penalty": q3,
+            "status": "missing",
+            "reason": "missing_field",
         }
+        drivers.append("missing redemption queue telemetry")
+    else:
+        rq_days, rq_ok, rq_reason = _validate_numeric_field(rq_raw, min_val=0.0)
+        if not rq_ok:
+            corrupt_fields.append("redemption_queue_days")
+            core_corrupt = True
+            _append_unique(flags, "CORRUPT_TELEMETRY:redemption_queue_days")
+            if rq_reason == "missing_none":
+                missing_fields.append("redemption_queue_days")
+                _append_unique(flags, "MISSING_TELEMETRY:redemption_queue_days")
+                _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+            q3 = 45.0
+            penalties.append(q3)
+            caps.append(_FAIL_CLOSED_CRITICAL_CAP)
+            breakdown["redemption_queue_days"] = {"value": None, "penalty": q3, "status": "corrupt", "reason": rq_reason}
+            drivers.append(f"corrupt redemption queue telemetry ({rq_reason})")
+        else:
+            assert rq_days is not None
+            if rq_days <= 1.0:
+                q3 = 0.0
+            elif rq_days <= 3.0:
+                q3 = _lerp(rq_days, 1.0, 3.0, 0.0, 8.0)
+            elif rq_days <= 7.0:
+                q3 = _lerp(rq_days, 3.0, 7.0, 8.0, 20.0)
+            elif rq_days <= 14.0:
+                q3 = _lerp(rq_days, 7.0, 14.0, 20.0, 34.0)
+            else:
+                q3 = _lerp(rq_days, 14.0, 30.0, 34.0, 45.0)
+            st3 = "ok"
+            if rq_days > 14.0:
+                st3 = "critical"
+                _append_unique(flags, "STABLECOIN_REDEMPTION_GATE_CRITICAL")
+                caps.append(20.0)
+                core_stress_triggers += 1
+                drivers.append(f"redemption gate jammed at {rq_days:.1f}d (>14d critical)")
+            elif rq_days > 7.0:
+                st3 = "stress"
+                _append_unique(flags, "STABLECOIN_REDEMPTION_CONGESTION_STRESS")
+                caps.append(45.0)
+                core_stress_triggers += 1
+                drivers.append(f"redemption queue {rq_days:.1f}d (>7d stress)")
+            elif rq_days > 3.0:
+                st3 = "warn"
+                _append_unique(flags, "STABLECOIN_REDEMPTION_QUEUE_WARN")
+                drivers.append(f"redemption queue {rq_days:.1f}d (>3d warn)")
+            penalties.append(q3)
+            breakdown["redemption_queue_days"] = {
+                "value": _round_metric(rq_days, 2), "penalty": _round_metric(q3, 2), "status": st3,
+            }
 
     # --- Metric 4: depeg_velocity_bp_per_h ---
-    vel_raw = _extract_field(telemetry, "depeg_velocity_bp_per_h", 0.0)
-    vel, vel_ok, vel_reason = _validate_numeric_field(vel_raw, min_val=0.0)
-    if not vel_ok:
-        corrupt_fields.append("depeg_velocity_bp_per_h")
-        core_corrupt = True
-        _append_unique(flags, "CORRUPT_TELEMETRY:depeg_velocity_bp_per_h")
-        q4 = 45.0
+    vel_raw, vel_present = _extract_field_present(telemetry, "depeg_velocity_bp_per_h", 0.0)
+    if not vel_present:
+        missing_fields.append("depeg_velocity_bp_per_h")
+        _append_unique(flags, "MISSING_TELEMETRY:depeg_velocity_bp_per_h")
+        _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+        q4 = 15.0
         penalties.append(q4)
-        caps.append(_FAIL_CLOSED_CRITICAL_CAP)
-        breakdown["depeg_velocity_bp_per_h"] = {"value": None, "penalty": q4, "status": "corrupt", "reason": vel_reason}
-        drivers.append(f"corrupt depeg velocity telemetry ({vel_reason})")
-    else:
-        assert vel is not None
-        if vel <= 5.0:
-            q4 = 0.0
-        elif vel <= 15.0:
-            q4 = _lerp(vel, 5.0, 15.0, 0.0, 5.0)
-        elif vel <= 50.0:
-            q4 = _lerp(vel, 15.0, 50.0, 5.0, 16.0)
-        elif vel <= 150.0:
-            q4 = _lerp(vel, 50.0, 150.0, 16.0, 32.0)
-        else:
-            q4 = _lerp(vel, 150.0, 300.0, 32.0, 45.0)
-        st4 = "ok"
-        if vel > 150.0:
-            st4 = "critical"
-            _append_unique(flags, "STABLECOIN_DEATH_SPIRAL_VELOCITY_CRITICAL")
-            caps.append(15.0)
-            core_stress_triggers += 1
-            drivers.append(f"death-spiral depeg velocity {vel:.0f} bp/h (>150 bp/h)")
-        elif vel > 50.0:
-            st4 = "stress"
-            _append_unique(flags, "STABLECOIN_DEPEG_VELOCITY_STRESS")
-            caps.append(42.0)
-            core_stress_triggers += 1
-            drivers.append(f"rapid depeg velocity {vel:.0f} bp/h (>50 bp/h)")
-        elif vel > 15.0:
-            st4 = "warn"
-            _append_unique(flags, "STABLECOIN_DEPEG_VELOCITY_WARN")
-            drivers.append(f"elevated depeg velocity {vel:.0f} bp/h (>15 bp/h)")
-        penalties.append(q4)
+        caps.append(_FAIL_CLOSED_INCOMPLETE_CAP)
         breakdown["depeg_velocity_bp_per_h"] = {
-            "value": _round_metric(vel, 2), "penalty": _round_metric(q4, 2), "status": st4,
+            "value": None,
+            "penalty": q4,
+            "status": "missing",
+            "reason": "missing_field",
         }
+        drivers.append("missing depeg velocity telemetry")
+    else:
+        vel, vel_ok, vel_reason = _validate_numeric_field(vel_raw, min_val=0.0)
+        if not vel_ok:
+            corrupt_fields.append("depeg_velocity_bp_per_h")
+            core_corrupt = True
+            _append_unique(flags, "CORRUPT_TELEMETRY:depeg_velocity_bp_per_h")
+            if vel_reason == "missing_none":
+                missing_fields.append("depeg_velocity_bp_per_h")
+                _append_unique(flags, "MISSING_TELEMETRY:depeg_velocity_bp_per_h")
+                _append_unique(flags, "MISSING_CRITICAL_RESERVE_TELEMETRY")
+            q4 = 45.0
+            penalties.append(q4)
+            caps.append(_FAIL_CLOSED_CRITICAL_CAP)
+            breakdown["depeg_velocity_bp_per_h"] = {"value": None, "penalty": q4, "status": "corrupt", "reason": vel_reason}
+            drivers.append(f"corrupt depeg velocity telemetry ({vel_reason})")
+        else:
+            assert vel is not None
+            if vel <= 5.0:
+                q4 = 0.0
+            elif vel <= 15.0:
+                q4 = _lerp(vel, 5.0, 15.0, 0.0, 5.0)
+            elif vel <= 50.0:
+                q4 = _lerp(vel, 15.0, 50.0, 5.0, 16.0)
+            elif vel <= 150.0:
+                q4 = _lerp(vel, 50.0, 150.0, 16.0, 32.0)
+            else:
+                q4 = _lerp(vel, 150.0, 300.0, 32.0, 45.0)
+            st4 = "ok"
+            if vel > 150.0:
+                st4 = "critical"
+                _append_unique(flags, "STABLECOIN_DEATH_SPIRAL_VELOCITY_CRITICAL")
+                caps.append(15.0)
+                core_stress_triggers += 1
+                drivers.append(f"death-spiral depeg velocity {vel:.0f} bp/h (>150 bp/h)")
+            elif vel > 50.0:
+                st4 = "stress"
+                _append_unique(flags, "STABLECOIN_DEPEG_VELOCITY_STRESS")
+                caps.append(42.0)
+                core_stress_triggers += 1
+                drivers.append(f"rapid depeg velocity {vel:.0f} bp/h (>50 bp/h)")
+            elif vel > 15.0:
+                st4 = "warn"
+                _append_unique(flags, "STABLECOIN_DEPEG_VELOCITY_WARN")
+                drivers.append(f"elevated depeg velocity {vel:.0f} bp/h (>15 bp/h)")
+            penalties.append(q4)
+            breakdown["depeg_velocity_bp_per_h"] = {
+                "value": _round_metric(vel, 2), "penalty": _round_metric(q4, 2), "status": st4,
+            }
 
     # --- Secondary Metric 5: attestation_age_days ---
     att_raw = _extract_field(telemetry, "attestation_age_days", 0.0)
@@ -1485,6 +1594,9 @@ def score_stablecoin_health(telemetry: Union[StablecoinTelemetry, Mapping[str, A
         "status": "critical" if core_stress_triggers >= 2 else "ok",
     }
 
+    telemetry_incomplete = len(missing_fields) > 0
+    if missing_solvency_critical >= 2:
+        core_corrupt = True
     telemetry_corrupt = len(corrupt_fields) > 0
     if telemetry_corrupt:
         _append_unique(flags, "FAIL_CLOSED_TELEMETRY_INTEGRITY")
@@ -1492,6 +1604,8 @@ def score_stablecoin_health(telemetry: Union[StablecoinTelemetry, Mapping[str, A
             caps.append(_FAIL_CLOSED_CRITICAL_CAP)
         else:
             caps.append(_FAIL_CLOSED_STRESS_CAP)
+    elif telemetry_incomplete:
+        caps.append(_FAIL_CLOSED_INCOMPLETE_CAP)
 
     raw_score = max(0.0, 100.0 - sum(penalties))
     final_score = _round_score(min(raw_score, min(caps)))
@@ -1509,7 +1623,11 @@ def score_stablecoin_health(telemetry: Union[StablecoinTelemetry, Mapping[str, A
             "human-approved collateral evacuation."
         ),
     }[tier]
-    corrupt_note = " Fail-closed telemetry integrity ceiling enforced." if telemetry_corrupt else ""
+    corrupt_note = (
+        " Fail-closed telemetry integrity ceiling enforced."
+        if telemetry_corrupt
+        else (" Fail-closed incomplete-telemetry ceiling enforced." if telemetry_incomplete else "")
+    )
     diagnosis = (
         f"{display_sym} ({profile['reserve_model']}) rated {tier} "
         f"(score {final_score:.1f}/100, cap multiplier {cap_mult:.2f}x): {driver_text}. "
@@ -1527,6 +1645,8 @@ def score_stablecoin_health(telemetry: Union[StablecoinTelemetry, Mapping[str, A
         signal_breakdown=breakdown,
         telemetry_corrupt=telemetry_corrupt,
         corrupt_fields=tuple(corrupt_fields),
+        telemetry_incomplete=telemetry_incomplete,
+        missing_fields=tuple(missing_fields),
         advisory_only=True,
         auto_withdraw_executed=False,
         execution_mode=EXECUTION_MODE_DRY_RUN,

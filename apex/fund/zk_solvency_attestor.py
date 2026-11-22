@@ -1171,6 +1171,15 @@ def verify_account_inclusion_proofs(
 
 
 # --------------------------------------------------------------------------- Reserve Commitments & Solvency Certificates
+def _canonical_reserve_source_key(res: AssetReserveAttestation) -> Tuple[str, str, str]:
+    """Canonical `(venue, wallet_or_account_ref, asset)` identity preventing reserve double-counting."""
+    return (
+        res.venue.strip().lower(),
+        res.wallet_or_account_ref.strip().lower(),
+        res.asset.strip().upper(),
+    )
+
+
 def compute_reserves_root_hash(asset_reserves: Sequence[AssetReserveAttestation]) -> str:
     """Compute SHA-256 commitment over the ordered sequence of read-only asset reserve attestations."""
     item_hashes: List[str] = []
@@ -1366,6 +1375,7 @@ def issue_solvency_certificate(
     if isinstance(asset_reserves, (str, bytes)) or not isinstance(asset_reserves, Sequence):
         raise TypeError("asset_reserves must be a sequence of AssetReserveAttestation")
 
+    seen_reserve_sources: set[Tuple[str, str, str]] = set()
     validated_reserves: List[AssetReserveAttestation] = []
     for idx, res in enumerate(asset_reserves):
         if not isinstance(res, AssetReserveAttestation):
@@ -1377,6 +1387,13 @@ def issue_solvency_certificate(
         bal = _to_decimal(res.balance, f"asset_reserves[{idx}].balance")
         if bal < _ZERO:
             raise ValueError(f"negative asset reserve balance rejected at index {idx}: {bal}")
+        source_key = _canonical_reserve_source_key(res)
+        if source_key in seen_reserve_sources:
+            raise ValueError(
+                f"duplicate asset reserve source rejected at index {idx}: "
+                f"venue={res.venue!r}, wallet_or_account_ref={res.wallet_or_account_ref!r}, asset={res.asset!r}"
+            )
+        seen_reserve_sources.add(source_key)
         validated_reserves.append(res)
 
     clean_entity = _normalize_text(entity_name, "entity_name")
@@ -1600,6 +1617,7 @@ def verify_solvency_certificate(
     if not isinstance(cert.asset_reserves, (tuple, list)):
         return _tampered_result("invalid asset_reserves container", cert=cert)
 
+    seen_reserve_sources: set[Tuple[str, str, str]] = set()
     reserve_balances: List[Decimal] = []
     for idx, res in enumerate(cert.asset_reserves):
         if not isinstance(res, AssetReserveAttestation):
@@ -1612,6 +1630,21 @@ def verify_solvency_certificate(
         r_bal = _try_to_decimal(res.balance)
         if r_bal is None or r_bal < _ZERO:
             return _tampered_result(f"negative or non-finite reserve balance at index {idx}", cert=cert)
+        if (
+            not isinstance(res.venue, str)
+            or not res.venue.strip()
+            or not isinstance(res.wallet_or_account_ref, str)
+            or not res.wallet_or_account_ref.strip()
+        ):
+            return _tampered_result(f"invalid reserve venue or wallet_or_account_ref at index {idx}", cert=cert)
+        source_key = _canonical_reserve_source_key(res)
+        if source_key in seen_reserve_sources:
+            return _tampered_result(
+                f"duplicate asset reserve source detected at index {idx}: "
+                f"venue={res.venue!r}, wallet_or_account_ref={res.wallet_or_account_ref!r} (double-counting attack)",
+                cert=cert,
+            )
+        seen_reserve_sources.add(source_key)
         reserve_balances.append(r_bal)
 
     recomputed_total_assets = _exact_sum(reserve_balances)

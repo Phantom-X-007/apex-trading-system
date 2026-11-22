@@ -405,8 +405,9 @@ class PaperTickResult:
     cycle_id: str
     execution_mode: str = EXECUTION_MODE
     live_orders_sent: int = 0
-    freshness_ok: bool = True
-    feed_age_s: float = 0.0
+    freshness_ok: bool = False
+    freshness_status: str = "UNKNOWN_TIMESTAMP"
+    feed_age_s: Optional[float] = None
     market_regime: str = "CALM_CARRY"
     stack_regime: str = "CALM_CARRY"
     regime_probabilities: Dict[str, float] = field(default_factory=dict)
@@ -472,6 +473,7 @@ class PaperTickResult:
                 "fills": list(self.fills),
                 "flatten_active": bool(self.flatten_active),
                 "freshness_ok": bool(self.freshness_ok),
+                "freshness_status": self.freshness_status,
                 "funding_carry_usd": self.funding_carry_usd,
                 "halt_active": bool(self.halt_active),
                 "house_mm": self.house_mm,
@@ -814,26 +816,152 @@ class MultiSleevePaperRunner:
             }
         )
 
+    def _snapshot_in_memory_state(self) -> Dict[str, Any]:
+        return {
+            "_tick_count": self._tick_count,
+            "_last_tick_ts_utc": self._last_tick_ts_utc,
+            "_last_tick_ts_epoch": self._last_tick_ts_epoch,
+            "_last_journal_hash": self._last_journal_hash,
+            "_initial_equity_usd": self._initial_equity_usd,
+            "_equity_usd": self._equity_usd,
+            "_peak_equity_usd": self._peak_equity_usd,
+            "_day_utc": self._day_utc,
+            "_day_start_equity_usd": self._day_start_equity_usd,
+            "_positions_qty": dict(self._positions_qty),
+            "_last_mids": dict(self._last_mids),
+            "_btc_return_buffer": list(self._btc_return_buffer),
+            "_cum_price_alpha_usd": self._cum_price_alpha_usd,
+            "_cum_funding_carry_usd": self._cum_funding_carry_usd,
+            "_cum_taker_fees_usd": self._cum_taker_fees_usd,
+            "_cum_slippage_impact_usd": self._cum_slippage_impact_usd,
+            "_cum_net_pnl_usd": self._cum_net_pnl_usd,
+            "_cum_internalized_usd": self._cum_internalized_usd,
+            "_cum_fee_savings_usd": self._cum_fee_savings_usd,
+            "_cum_lifecycle_savings_usd": self._cum_lifecycle_savings_usd,
+            "_cum_traded_notional_usd": self._cum_traded_notional_usd,
+            "_cum_fills_count": self._cum_fills_count,
+            "_cum_rejected_tickets_count": self._cum_rejected_tickets_count,
+            "_last_market_regime": self._last_market_regime,
+            "_last_stack_regime": self._last_stack_regime,
+            "_last_regime_probabilities": dict(self._last_regime_probabilities),
+            "_last_meta_regime_gross_scale": self._last_meta_regime_gross_scale,
+            "_last_sentinel": dict(self._last_sentinel),
+            "_last_tick_summary": None if self._last_tick_summary is None else dict(self._last_tick_summary),
+            "orch_cycle_count": self.orchestrator._cycle_count,
+            "orch_last_cycle": self.orchestrator._last_cycle,
+            "mm_symbol": self.house_mm.symbol,
+            "mm_last_quote": self.house_mm._last_quote,
+        }
+
+    def _restore_in_memory_state(self, snap: Mapping[str, Any]) -> None:
+        self._tick_count = snap["_tick_count"]
+        self._last_tick_ts_utc = snap["_last_tick_ts_utc"]
+        self._last_tick_ts_epoch = snap["_last_tick_ts_epoch"]
+        self._last_journal_hash = snap["_last_journal_hash"]
+        self._initial_equity_usd = snap["_initial_equity_usd"]
+        self._equity_usd = snap["_equity_usd"]
+        self._peak_equity_usd = snap["_peak_equity_usd"]
+        self._day_utc = snap["_day_utc"]
+        self._day_start_equity_usd = snap["_day_start_equity_usd"]
+        self._positions_qty = dict(snap["_positions_qty"])
+        self._last_mids = dict(snap["_last_mids"])
+        self._btc_return_buffer = list(snap["_btc_return_buffer"])
+        self._cum_price_alpha_usd = snap["_cum_price_alpha_usd"]
+        self._cum_funding_carry_usd = snap["_cum_funding_carry_usd"]
+        self._cum_taker_fees_usd = snap["_cum_taker_fees_usd"]
+        self._cum_slippage_impact_usd = snap["_cum_slippage_impact_usd"]
+        self._cum_net_pnl_usd = snap["_cum_net_pnl_usd"]
+        self._cum_internalized_usd = snap["_cum_internalized_usd"]
+        self._cum_fee_savings_usd = snap["_cum_fee_savings_usd"]
+        self._cum_lifecycle_savings_usd = snap["_cum_lifecycle_savings_usd"]
+        self._cum_traded_notional_usd = snap["_cum_traded_notional_usd"]
+        self._cum_fills_count = snap["_cum_fills_count"]
+        self._cum_rejected_tickets_count = snap["_cum_rejected_tickets_count"]
+        self._last_market_regime = snap["_last_market_regime"]
+        self._last_stack_regime = snap["_last_stack_regime"]
+        self._last_regime_probabilities = dict(snap["_last_regime_probabilities"])
+        self._last_meta_regime_gross_scale = snap["_last_meta_regime_gross_scale"]
+        self._last_sentinel = dict(snap["_last_sentinel"])
+        self._last_tick_summary = None if snap["_last_tick_summary"] is None else dict(snap["_last_tick_summary"])
+        self.orchestrator._cycle_count = snap["orch_cycle_count"]
+        self.orchestrator._last_cycle = snap["orch_last_cycle"]
+        self.house_mm.symbol = snap["mm_symbol"]
+        self.house_mm._last_quote = snap["mm_last_quote"]
+
+    def _assert_journal_aligned_for_append(self) -> None:
+        """Fail closed before appending if journal head and persisted checkpoint disagree."""
+        if not self.journal_path.exists():
+            if self._tick_count != 0 or self._last_journal_hash != GENESIS_HASH:
+                raise RuntimeError(
+                    f"fail-closed: journal file missing at {self.journal_path} while checkpoint "
+                    f"reports tick_count={self._tick_count}; refusing to fork journal chain"
+                )
+            return
+        chain = self.verify_journal_chain()
+        if (
+            not chain["valid"]
+            or chain["entries"] != self._tick_count
+            or chain["head_hash"] != self._last_journal_hash
+        ):
+            raise RuntimeError(
+                f"fail-closed: journal/state head mismatch before append "
+                f"(checkpoint ticks={self._tick_count}, hash={self._last_journal_hash}; "
+                f"journal entries={chain['entries']}, head={chain['head_hash']}, "
+                f"errors={chain['errors']})"
+            )
+
     def _append_journal_and_save_state(self, journal_record: Mapping[str, Any]) -> None:
         # Re-verify path boundary defensively before any filesystem write.
         validate_paper_state_dir(self.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Append-only fsync'd journal line
-        line_bytes = _canonical_json_bytes(journal_record) + b"\n"
-        with open(self.journal_path, "ab") as fh:
-            fh.write(line_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-
-        # 2. Atomic durable state write (+ .bak via fsutil.write_durable)
+        # Pre-serialize both payloads before mutating anything on disk.
         state_bytes = json.dumps(
             self._serialize_state_dict(),
             sort_keys=True,
             indent=2,
             allow_nan=False,
         ).encode("utf-8")
+        line_bytes = _canonical_json_bytes(journal_record) + b"\n"
+
+        bak_path = self.state_path.with_name(self.state_path.name + fsutil.BAK)
+        prior_state_bytes: Optional[bytes] = None
+        prior_bak_bytes: Optional[bytes] = None
+        if self.state_path.exists():
+            try:
+                prior_state_bytes = self.state_path.read_bytes()
+            except OSError:
+                prior_state_bytes = None
+        if bak_path.exists():
+            try:
+                prior_bak_bytes = bak_path.read_bytes()
+            except OSError:
+                prior_bak_bytes = None
+
+        # 1. Commit atomic durable checkpoint FIRST so a failed write_durable NEVER leaves
+        #    the append-only journal ahead of paper_stack_state.json (W3-04).
         fsutil.write_durable(self.state_path, state_bytes, backup=True)
+
+        # 2. Append-only fsync'd journal line; roll back checkpoint on OSError.
+        try:
+            with open(self.journal_path, "ab") as fh:
+                fh.write(line_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            try:
+                if prior_state_bytes is not None:
+                    fsutil.write_durable(self.state_path, prior_state_bytes, backup=False)
+                    if prior_bak_bytes is not None:
+                        fsutil.write_durable(bak_path, prior_bak_bytes, backup=False)
+                else:
+                    if self.state_path.exists():
+                        self.state_path.unlink()
+                    if bak_path.exists():
+                        bak_path.unlink()
+            except OSError:
+                pass
+            raise
 
     # ---- properties
 
@@ -1275,6 +1403,7 @@ class MultiSleevePaperRunner:
         books: Optional[Mapping[str, Mapping[str, Any]]] = None,
         market_data_ts_utc: Optional[Union[str, datetime, int, float]] = None,
         snapshot_age_s: Optional[float] = None,
+        market_data_age_s: Optional[float] = None,
         venue_routing: Optional[Mapping[str, str]] = None,
         sleeve_budgets_override: Optional[Mapping[str, float]] = None,
         telemetry_overrides: Optional[Mapping[str, Any]] = None,
@@ -1282,6 +1411,7 @@ class MultiSleevePaperRunner:
     ) -> PaperTickResult:
         """Execute one deterministic, fail-closed paper-shadow tick and persist state + hash-chained journal."""
         _refuse_live(live, context="MultiSleevePaperRunner.run_tick")
+        self._assert_journal_aligned_for_append()
 
         # ------------------------------------------------------------------ Stage 1: Ingest & Freshness
         ts_iso, ts_epoch, utc_day = _parse_utc_timestamp(ts_utc, "ts_utc")
@@ -1322,15 +1452,48 @@ class MultiSleevePaperRunner:
             spread_dec[sym] = sp_d
             spread_float[sym] = _dec_float(sp_d)
 
-        if snapshot_age_s is not None:
-            feed_age_s = _clean_float(snapshot_age_s)
+        if snapshot_age_s is not None and market_data_age_s is not None:
+            age_a = _clean_float(snapshot_age_s)
+            age_b = _clean_float(market_data_age_s)
+            if not math.isclose(age_a, age_b, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError(
+                    f"conflicting snapshot_age_s ({snapshot_age_s!r}) and market_data_age_s ({market_data_age_s!r})"
+                )
+            explicit_age_raw: Optional[Any] = age_a
+        elif snapshot_age_s is not None:
+            explicit_age_raw = snapshot_age_s
+        else:
+            explicit_age_raw = market_data_age_s
+
+        feed_age_s: Optional[float]
+        if explicit_age_raw is not None:
+            feed_age_s = _clean_float(explicit_age_raw)
+            if feed_age_s < -5.0:
+                freshness_ok = False
+                freshness_status = "FUTURE_TIMESTAMP"
+            elif feed_age_s <= self.config.max_snapshot_age_s:
+                freshness_ok = True
+                freshness_status = "FRESH"
+            else:
+                freshness_ok = False
+                freshness_status = "STALE"
         elif market_data_ts_utc is not None:
             _, md_epoch, _ = _parse_utc_timestamp(market_data_ts_utc, "market_data_ts_utc")
             feed_age_s = _clean_float(ts_epoch - md_epoch)
+            if feed_age_s < -5.0:
+                freshness_ok = False
+                freshness_status = "FUTURE_TIMESTAMP"
+            elif feed_age_s <= self.config.max_snapshot_age_s:
+                freshness_ok = True
+                freshness_status = "FRESH"
+            else:
+                freshness_ok = False
+                freshness_status = "STALE"
         else:
-            feed_age_s = 0.0
-
-        freshness_ok = (-5.0 <= feed_age_s <= self.config.max_snapshot_age_s)
+            # W3-05 fail-closed: missing quote timestamp is unverified and NEVER earns freshness_ok=True.
+            feed_age_s = None
+            freshness_ok = False
+            freshness_status = "UNKNOWN_TIMESTAMP"
 
         # Elapsed hours for funding settlement
         if self._last_tick_ts_epoch is None:
@@ -1419,329 +1582,342 @@ class MultiSleevePaperRunner:
             min_order_usd=self.config.min_order_usd,
         )
 
-        cycle_out = self.orchestrator.run_cycle(
-            sleeve_signals=sleeve_signals,
-            current_positions=current_weights,
-            regime=stack_regime,
-            limits=limits,
-            venue_routing=venue_routing,
-            cycle_at=ts_iso,
-            include_sim_sleeves=self.config.include_sim_sleeves,
-            sleeve_budgets_override=sleeve_budgets_override,
-            roundtrip_cost_bp=2.0 * self.config.taker_fee_bp,
-        )
-
-        extra_clips: List[Dict[str, Any]] = []
-        if not freshness_ok:
-            extra_clips.append(
-                {
-                    "feed_age_s": feed_age_s,
-                    "max_snapshot_age_s": self.config.max_snapshot_age_s,
-                    "rule": "stale_snapshot_fail_closed_halt",
-                }
+        pre_tick_snapshot = self._snapshot_in_memory_state()
+        try:
+            cycle_out = self.orchestrator.run_cycle(
+                sleeve_signals=sleeve_signals,
+                current_positions=current_weights,
+                regime=stack_regime,
+                limits=limits,
+                venue_routing=venue_routing,
+                cycle_at=ts_iso,
+                include_sim_sleeves=self.config.include_sim_sleeves,
+                sleeve_budgets_override=sleeve_budgets_override,
+                roundtrip_cost_bp=2.0 * self.config.taker_fee_bp,
             )
-        if day_loss_tripped:
-            extra_clips.append(
-                {
-                    "day_return_pct": _dec_float(day_ret_pre, 6),
-                    "max_day_loss": self.config.max_day_loss,
-                    "rule": "day_loss_hard_stop_flatten",
-                }
+
+            extra_clips: List[Dict[str, Any]] = []
+            if not freshness_ok:
+                extra_clips.append(
+                    {
+                        "feed_age_s": feed_age_s,
+                        "freshness_status": freshness_status,
+                        "max_snapshot_age_s": self.config.max_snapshot_age_s,
+                        "rule": (
+                            "unknown_snapshot_timestamp_fail_closed_halt"
+                            if freshness_status == "UNKNOWN_TIMESTAMP"
+                            else "stale_snapshot_fail_closed_halt"
+                        ),
+                    }
+                )
+            if day_loss_tripped:
+                extra_clips.append(
+                    {
+                        "day_return_pct": _dec_float(day_ret_pre, 6),
+                        "max_day_loss": self.config.max_day_loss,
+                        "rule": "day_loss_hard_stop_flatten",
+                    }
+                )
+            if funding_emergency_coins:
+                extra_clips.append(
+                    {
+                        "coins": funding_emergency_coins,
+                        "rule": "emergency_funding_rate_alert",
+                    }
+                )
+            all_risk_clips = tuple(extra_clips + list(cycle_out.get("risk_clips") or ()))
+
+            # ------------------------------------------------------------------ Stage 4: Realistic Non-Mid Fills
+            working_positions = dict(self._positions_qty)
+            fills_list, rejected_list, taker_fees, slippage_impact, traded_notional = self._simulate_ticket_fills(
+                tickets=cycle_out.get("tickets") or (),
+                positions_qty=working_positions,
+                mids_dec=mids_dec,
+                spread_bp_map=spread_dec,
+                books=books,
+                effective_halt=effective_halt,
+                effective_flatten=effective_flatten,
             )
-        if funding_emergency_coins:
-            extra_clips.append(
-                {
-                    "coins": funding_emergency_coins,
-                    "rule": "emergency_funding_rate_alert",
-                }
+
+            # Exact zero-residual equity update
+            net_pnl = _q_usd(price_alpha + funding_carry - taker_fees - slippage_impact)
+            end_equity = _q_usd(start_equity + net_pnl)
+            peak_post = max(peak_pre, end_equity)
+            dd_post = _ZERO if peak_post <= _ZERO else max(_ZERO, _ONE - (end_equity / peak_post))
+            day_ret_post = _ZERO if day_start_eq <= _ZERO else (end_equity - day_start_eq) / day_start_eq
+
+            # Post-trade positions & actual realized exposures
+            eq_denom = end_equity if end_equity > _ZERO else _ONE
+            pos_qty_out: Dict[str, float] = {}
+            pos_usd_out: Dict[str, float] = {}
+            pos_weight_out: Dict[str, float] = {}
+            post_gross_dec = _ZERO
+            post_net_dec = _ZERO
+            max_coin_dec = _ZERO
+            for sym, qty in sorted(working_positions.items()):
+                if qty == _ZERO:
+                    continue
+                usd_val = _q_usd(qty * mids_dec[sym])
+                w_val = usd_val / eq_denom
+                pos_qty_out[sym] = _dec_float(qty, 10)
+                pos_usd_out[sym] = _dec_float(usd_val, 6)
+                pos_weight_out[sym] = _dec_float(w_val, 8)
+                post_gross_dec += abs(w_val)
+                post_net_dec += w_val
+                if abs(w_val) > max_coin_dec:
+                    max_coin_dec = abs(w_val)
+
+            # Update IntafacedHouseMM telemetry against post-trade inventory
+            house_mm_snap = self._update_house_mm_telemetry(
+                mids_dec=mids_dec,
+                positions_qty=working_positions,
+                equity_usd=end_equity,
+                realized_vol=regime_features["realized_vol"],
+                stress_prob=regime_probs.get("STRESS_LIQUIDATION", 0.0),
+                spread_bp_by_coin=spread_float,
+                books=books,
             )
-        all_risk_clips = tuple(extra_clips + list(cycle_out.get("risk_clips") or ()))
 
-        # ------------------------------------------------------------------ Stage 4: Realistic Non-Mid Fills
-        working_positions = dict(self._positions_qty)
-        fills_list, rejected_list, taker_fees, slippage_impact, traded_notional = self._simulate_ticket_fills(
-            tickets=cycle_out.get("tickets") or (),
-            positions_qty=working_positions,
-            mids_dec=mids_dec,
-            spread_bp_map=spread_dec,
-            books=books,
-            effective_halt=effective_halt,
-            effective_flatten=effective_flatten,
-        )
+            # ------------------------------------------------------------------ Stage 5: Reconcile + Sentinel
+            pnl_report = recon_mod.attribute_pnl_waterfall(
+                start_equity_usd=start_equity,
+                end_equity_usd=end_equity,
+                components={
+                    "price_alpha_usd": price_alpha,
+                    "funding_carry_usd": funding_carry,
+                    "spread_capture_usd": _ZERO,
+                    "maker_rebates_usd": _ZERO,
+                    "taker_fees_usd": taker_fees,
+                    "slippage_impact_usd": slippage_impact,
+                    "borrow_financing_usd": _ZERO,
+                    "collateral_haircut_fx_usd": _ZERO,
+                },
+                external_flows_usd=_ZERO,
+                residual_tol_usd=self.config.pnl_residual_tol_usd,
+            )
+            pnl_waterfall_dict = pnl_report.to_dict()
+            pnl_residual_usd = _clean_float(pnl_report.metrics["residual_usd"])
+            pnl_identity_holds = bool(pnl_report.metrics["identity_holds"])
 
-        # Exact zero-residual equity update
-        net_pnl = _q_usd(price_alpha + funding_carry - taker_fees - slippage_impact)
-        end_equity = _q_usd(start_equity + net_pnl)
-        peak_post = max(peak_pre, end_equity)
-        dd_post = _ZERO if peak_post <= _ZERO else max(_ZERO, _ONE - (end_equity / peak_post))
-        day_ret_post = _ZERO if day_start_eq <= _ZERO else (end_equity - day_start_eq) / day_start_eq
+            # Weighted average realized slippage across executed fills (bp)
+            if fills_list and traded_notional > _ZERO:
+                w_slip_num = sum(float(f["notional_usd"]) * float(f["slippage_bp"]) for f in fills_list)
+                w_slip_den = sum(float(f["notional_usd"]) for f in fills_list)
+                avg_slip_bp = w_slip_num / w_slip_den if w_slip_den > 0.0 else 0.0
+            else:
+                avg_slip_bp = 0.0
 
-        # Post-trade positions & actual realized exposures
-        eq_denom = end_equity if end_equity > _ZERO else _ONE
-        pos_qty_out: Dict[str, float] = {}
-        pos_usd_out: Dict[str, float] = {}
-        pos_weight_out: Dict[str, float] = {}
-        post_gross_dec = _ZERO
-        post_net_dec = _ZERO
-        max_coin_dec = _ZERO
-        for sym, qty in sorted(working_positions.items()):
-            if qty == _ZERO:
-                continue
-            usd_val = _q_usd(qty * mids_dec[sym])
-            w_val = usd_val / eq_denom
-            pos_qty_out[sym] = _dec_float(qty, 10)
-            pos_usd_out[sym] = _dec_float(usd_val, 6)
-            pos_weight_out[sym] = _dec_float(w_val, 8)
-            post_gross_dec += abs(w_val)
-            post_net_dec += w_val
-            if abs(w_val) > max_coin_dec:
-                max_coin_dec = abs(w_val)
+            margin_util = (
+                _dec_float(post_gross_dec) / self.config.perp_leverage
+                if self.config.perp_leverage > 0.0
+                else 0.0
+            )
+            flatten_incomplete = bool(effective_flatten and len(working_positions) > 0)
 
-        # Update IntafacedHouseMM telemetry against post-trade inventory
-        house_mm_snap = self._update_house_mm_telemetry(
-            mids_dec=mids_dec,
-            positions_qty=working_positions,
-            equity_usd=end_equity,
-            realized_vol=regime_features["realized_vol"],
-            stress_prob=regime_probs.get("STRESS_LIQUIDATION", 0.0),
-            spread_bp_by_coin=spread_float,
-            books=books,
-        )
+            sentinel_tel: Dict[str, Any] = {
+                "clock_skew_ms": 0.0,
+                "feed_age_s": feed_age_s if feed_age_s is not None else "UNKNOWN_TIMESTAMP",
+                "flatten_incomplete": flatten_incomplete,
+                "live_slippage_bps": avg_slip_bp,
+                "margin_utilization": margin_util,
+                "rate_limit_utilization": 0.0,
+                "reconciliation_drift_usd": abs(pnl_residual_usd),
+                "runner": "multi_sleeve_paper_runner",
+                "runner_heartbeat_age_s": 0.0,
+                "scope": "paper_multi_sleeve_stack",
+                "security_posture_ok": True,
+                "ws_disconnects_5m": 0,
+            }
+            if telemetry_overrides:
+                for k, v in telemetry_overrides.items():
+                    sentinel_tel[str(k)] = v
 
-        # ------------------------------------------------------------------ Stage 5: Reconcile + Sentinel
-        pnl_report = recon_mod.attribute_pnl_waterfall(
-            start_equity_usd=start_equity,
-            end_equity_usd=end_equity,
-            components={
-                "price_alpha_usd": price_alpha,
-                "funding_carry_usd": funding_carry,
-                "spread_capture_usd": _ZERO,
-                "maker_rebates_usd": _ZERO,
-                "taker_fees_usd": taker_fees,
-                "slippage_impact_usd": slippage_impact,
-                "borrow_financing_usd": _ZERO,
-                "collateral_haircut_fx_usd": _ZERO,
-            },
-            external_flows_usd=_ZERO,
-            residual_tol_usd=self.config.pnl_residual_tol_usd,
-        )
-        pnl_waterfall_dict = pnl_report.to_dict()
-        pnl_residual_usd = _clean_float(pnl_report.metrics["residual_usd"])
-        pnl_identity_holds = bool(pnl_report.metrics["identity_holds"])
+            sentinel_decision = sentinel_mod.evaluate_desk_health(sentinel_tel, now_ts=ts_epoch)
+            sentinel_dict = _sanitize_json(sentinel_decision.to_dict())
 
-        # Weighted average realized slippage across executed fills (bp)
-        if fills_list and traded_notional > _ZERO:
-            w_slip_num = sum(float(f["notional_usd"]) * float(f["slippage_bp"]) for f in fills_list)
-            w_slip_den = sum(float(f["notional_usd"]) for f in fills_list)
-            avg_slip_bp = w_slip_num / w_slip_den if w_slip_den > 0.0 else 0.0
-        else:
-            avg_slip_bp = 0.0
+            # ------------------------------------------------------------------ Stage 6: Hash Chain & Atomic Persist
+            next_seq = self._tick_count + 1
+            prev_hash = self._last_journal_hash
 
-        margin_util = (
-            _dec_float(post_gross_dec) / self.config.perp_leverage
-            if self.config.perp_leverage > 0.0
-            else 0.0
-        )
-        flatten_incomplete = bool(effective_flatten and len(working_positions) > 0)
+            # Build result payload prior to hashing
+            prelim_result = PaperTickResult(
+                seq=next_seq,
+                ts_utc=ts_iso,
+                cycle_id=str(cycle_out["cycle_id"]),
+                execution_mode=EXECUTION_MODE,
+                live_orders_sent=0,
+                freshness_ok=freshness_ok,
+                freshness_status=freshness_status,
+                feed_age_s=feed_age_s,
+                market_regime=market_regime,
+                stack_regime=stack_regime,
+                regime_probabilities=regime_probs,
+                regime_features=regime_features,
+                meta_regime_gross_scale=meta_gross_scale,
+                halt_active=effective_halt,
+                flatten_active=effective_flatten,
+                start_equity_usd=_dec_float(start_equity, 8),
+                end_equity_usd=_dec_float(end_equity, 8),
+                peak_equity_usd=_dec_float(peak_post, 8),
+                drawdown_pct=_dec_float(dd_post, 8),
+                day_return_pct=_dec_float(day_ret_post, 8),
+                price_alpha_usd=_dec_float(price_alpha, 8),
+                funding_carry_usd=_dec_float(funding_carry, 8),
+                taker_fees_usd=_dec_float(taker_fees, 8),
+                slippage_impact_usd=_dec_float(slippage_impact, 8),
+                net_pnl_usd=_dec_float(net_pnl, 8),
+                pnl_residual_usd=pnl_residual_usd,
+                pnl_identity_holds=pnl_identity_holds,
+                pre_net_gross=_clean_float(cycle_out["pre_net_gross"], 6),
+                post_net_gross=_dec_float(post_gross_dec, 6),
+                net_exposure=_dec_float(post_net_dec, 6),
+                max_coin_exposure=_dec_float(max_coin_dec, 6),
+                internalized_usd=_clean_float(cycle_out["internalized_usd"], 4),
+                netting_efficiency_pct=_clean_float(cycle_out["netting_efficiency_pct"], 4),
+                estimated_fee_savings_usd=_clean_float(cycle_out["estimated_fee_savings_usd"], 6),
+                roundtrip_lifecycle_savings_usd=_clean_float(cycle_out["roundtrip_lifecycle_savings_usd"], 6),
+                active_sleeves=tuple(cycle_out.get("active_sleeves") or ()),
+                positions_qty=pos_qty_out,
+                positions_usd=pos_usd_out,
+                positions_weight=pos_weight_out,
+                fills=tuple(fills_list),
+                rejected_tickets=tuple(rejected_list),
+                risk_clips=all_risk_clips,
+                pnl_waterfall=pnl_waterfall_dict,
+                sentinel=sentinel_dict,
+                house_mm=house_mm_snap,
+                prev_hash=prev_hash,
+                entry_hash="",
+            )
 
-        sentinel_tel: Dict[str, Any] = {
-            "clock_skew_ms": 0.0,
-            "feed_age_s": feed_age_s,
-            "flatten_incomplete": flatten_incomplete,
-            "live_slippage_bps": avg_slip_bp,
-            "margin_utilization": margin_util,
-            "rate_limit_utilization": 0.0,
-            "reconciliation_drift_usd": abs(pnl_residual_usd),
-            "runner": "multi_sleeve_paper_runner",
-            "runner_heartbeat_age_s": 0.0,
-            "scope": "paper_multi_sleeve_stack",
-            "security_posture_ok": True,
-            "ws_disconnects_5m": 0,
-        }
-        if telemetry_overrides:
-            for k, v in telemetry_overrides.items():
-                sentinel_tel[str(k)] = v
-
-        sentinel_decision = sentinel_mod.evaluate_desk_health(sentinel_tel, now_ts=ts_epoch)
-        sentinel_dict = _sanitize_json(sentinel_decision.to_dict())
-
-        # ------------------------------------------------------------------ Stage 6: Hash Chain & Atomic Persist
-        next_seq = self._tick_count + 1
-        prev_hash = self._last_journal_hash
-
-        # Build result payload prior to hashing
-        prelim_result = PaperTickResult(
-            seq=next_seq,
-            ts_utc=ts_iso,
-            cycle_id=str(cycle_out["cycle_id"]),
-            execution_mode=EXECUTION_MODE,
-            live_orders_sent=0,
-            freshness_ok=freshness_ok,
-            feed_age_s=feed_age_s,
-            market_regime=market_regime,
-            stack_regime=stack_regime,
-            regime_probabilities=regime_probs,
-            regime_features=regime_features,
-            meta_regime_gross_scale=meta_gross_scale,
-            halt_active=effective_halt,
-            flatten_active=effective_flatten,
-            start_equity_usd=_dec_float(start_equity, 8),
-            end_equity_usd=_dec_float(end_equity, 8),
-            peak_equity_usd=_dec_float(peak_post, 8),
-            drawdown_pct=_dec_float(dd_post, 8),
-            day_return_pct=_dec_float(day_ret_post, 8),
-            price_alpha_usd=_dec_float(price_alpha, 8),
-            funding_carry_usd=_dec_float(funding_carry, 8),
-            taker_fees_usd=_dec_float(taker_fees, 8),
-            slippage_impact_usd=_dec_float(slippage_impact, 8),
-            net_pnl_usd=_dec_float(net_pnl, 8),
-            pnl_residual_usd=pnl_residual_usd,
-            pnl_identity_holds=pnl_identity_holds,
-            pre_net_gross=_clean_float(cycle_out["pre_net_gross"], 6),
-            post_net_gross=_dec_float(post_gross_dec, 6),
-            net_exposure=_dec_float(post_net_dec, 6),
-            max_coin_exposure=_dec_float(max_coin_dec, 6),
-            internalized_usd=_clean_float(cycle_out["internalized_usd"], 4),
-            netting_efficiency_pct=_clean_float(cycle_out["netting_efficiency_pct"], 4),
-            estimated_fee_savings_usd=_clean_float(cycle_out["estimated_fee_savings_usd"], 6),
-            roundtrip_lifecycle_savings_usd=_clean_float(cycle_out["roundtrip_lifecycle_savings_usd"], 6),
-            active_sleeves=tuple(cycle_out.get("active_sleeves") or ()),
-            positions_qty=pos_qty_out,
-            positions_usd=pos_usd_out,
-            positions_weight=pos_weight_out,
-            fills=tuple(fills_list),
-            rejected_tickets=tuple(rejected_list),
-            risk_clips=all_risk_clips,
-            pnl_waterfall=pnl_waterfall_dict,
-            sentinel=sentinel_dict,
-            house_mm=house_mm_snap,
-            prev_hash=prev_hash,
-            entry_hash="",
-        )
-
-        unsigned_journal_record: Dict[str, Any] = {
-            "execution_mode": EXECUTION_MODE,
-            "live_orders_sent": 0,
-            "payload": prelim_result.to_payload_dict(),
-            "prev_hash": prev_hash,
-            "schema_version": SCHEMA_VERSION,
-            "seq": next_seq,
-            "ts_utc": ts_iso,
-        }
-        entry_hash = hashlib.sha256(_canonical_json_bytes(unsigned_journal_record)).hexdigest()
-        signed_journal_record = dict(unsigned_journal_record)
-        signed_journal_record["entry_hash"] = entry_hash
-
-        final_result = PaperTickResult(
-            seq=prelim_result.seq,
-            ts_utc=prelim_result.ts_utc,
-            cycle_id=prelim_result.cycle_id,
-            execution_mode=EXECUTION_MODE,
-            live_orders_sent=0,
-            freshness_ok=prelim_result.freshness_ok,
-            feed_age_s=prelim_result.feed_age_s,
-            market_regime=prelim_result.market_regime,
-            stack_regime=prelim_result.stack_regime,
-            regime_probabilities=prelim_result.regime_probabilities,
-            regime_features=prelim_result.regime_features,
-            meta_regime_gross_scale=prelim_result.meta_regime_gross_scale,
-            halt_active=prelim_result.halt_active,
-            flatten_active=prelim_result.flatten_active,
-            start_equity_usd=prelim_result.start_equity_usd,
-            end_equity_usd=prelim_result.end_equity_usd,
-            peak_equity_usd=prelim_result.peak_equity_usd,
-            drawdown_pct=prelim_result.drawdown_pct,
-            day_return_pct=prelim_result.day_return_pct,
-            price_alpha_usd=prelim_result.price_alpha_usd,
-            funding_carry_usd=prelim_result.funding_carry_usd,
-            taker_fees_usd=prelim_result.taker_fees_usd,
-            slippage_impact_usd=prelim_result.slippage_impact_usd,
-            net_pnl_usd=prelim_result.net_pnl_usd,
-            pnl_residual_usd=prelim_result.pnl_residual_usd,
-            pnl_identity_holds=prelim_result.pnl_identity_holds,
-            pre_net_gross=prelim_result.pre_net_gross,
-            post_net_gross=prelim_result.post_net_gross,
-            net_exposure=prelim_result.net_exposure,
-            max_coin_exposure=prelim_result.max_coin_exposure,
-            internalized_usd=prelim_result.internalized_usd,
-            netting_efficiency_pct=prelim_result.netting_efficiency_pct,
-            estimated_fee_savings_usd=prelim_result.estimated_fee_savings_usd,
-            roundtrip_lifecycle_savings_usd=prelim_result.roundtrip_lifecycle_savings_usd,
-            active_sleeves=prelim_result.active_sleeves,
-            positions_qty=prelim_result.positions_qty,
-            positions_usd=prelim_result.positions_usd,
-            positions_weight=prelim_result.positions_weight,
-            fills=prelim_result.fills,
-            rejected_tickets=prelim_result.rejected_tickets,
-            risk_clips=prelim_result.risk_clips,
-            pnl_waterfall=prelim_result.pnl_waterfall,
-            sentinel=prelim_result.sentinel,
-            house_mm=prelim_result.house_mm,
-            prev_hash=prev_hash,
-            entry_hash=entry_hash,
-        )
-
-        # Commit in-memory state & persist durably to disk
-        self._tick_count = next_seq
-        self._last_tick_ts_utc = ts_iso
-        self._last_tick_ts_epoch = ts_epoch
-        self._last_journal_hash = entry_hash
-        self._equity_usd = end_equity
-        self._peak_equity_usd = peak_post
-        self._day_utc = utc_day
-        self._day_start_equity_usd = day_start_eq
-        self._positions_qty = working_positions
-        self._last_mids = dict(mids_dec)
-        self._btc_return_buffer = updated_btc_buffer
-
-        self._cum_price_alpha_usd = _q_usd(self._cum_price_alpha_usd + price_alpha)
-        self._cum_funding_carry_usd = _q_usd(self._cum_funding_carry_usd + funding_carry)
-        self._cum_taker_fees_usd = _q_usd(self._cum_taker_fees_usd + taker_fees)
-        self._cum_slippage_impact_usd = _q_usd(self._cum_slippage_impact_usd + slippage_impact)
-        self._cum_net_pnl_usd = _q_usd(self._cum_net_pnl_usd + net_pnl)
-        self._cum_internalized_usd = _q_usd(
-            self._cum_internalized_usd + _to_decimal(cycle_out["internalized_usd"], "internalized_usd")
-        )
-        self._cum_fee_savings_usd = _q_usd(
-            self._cum_fee_savings_usd + _to_decimal(cycle_out["estimated_fee_savings_usd"], "fee_savings")
-        )
-        self._cum_lifecycle_savings_usd = _q_usd(
-            self._cum_lifecycle_savings_usd
-            + _to_decimal(cycle_out["roundtrip_lifecycle_savings_usd"], "lifecycle_savings")
-        )
-        self._cum_traded_notional_usd = _q_usd(self._cum_traded_notional_usd + traded_notional)
-        self._cum_fills_count += len(fills_list)
-        self._cum_rejected_tickets_count += len(rejected_list)
-
-        self._last_market_regime = market_regime
-        self._last_stack_regime = stack_regime
-        self._last_regime_probabilities = dict(regime_probs)
-        self._last_meta_regime_gross_scale = meta_gross_scale
-        self._last_sentinel = sentinel_dict
-        self._last_tick_summary = _sanitize_json(
-            {
-                "cycle_id": final_result.cycle_id,
-                "entry_hash": entry_hash,
-                "fills_count": len(fills_list),
-                "flatten_active": effective_flatten,
-                "freshness_ok": freshness_ok,
-                "halt_active": effective_halt,
-                "internalized_usd": final_result.internalized_usd,
-                "market_regime": market_regime,
-                "net_exposure": final_result.net_exposure,
-                "net_pnl_usd": final_result.net_pnl_usd,
-                "pnl_identity_holds": pnl_identity_holds,
-                "post_net_gross": final_result.post_net_gross,
-                "rejected_tickets_count": len(rejected_list),
-                "sentinel_level": sentinel_dict["level"],
+            unsigned_journal_record: Dict[str, Any] = {
+                "execution_mode": EXECUTION_MODE,
+                "live_orders_sent": 0,
+                "payload": prelim_result.to_payload_dict(),
+                "prev_hash": prev_hash,
+                "schema_version": SCHEMA_VERSION,
                 "seq": next_seq,
-                "stack_regime": stack_regime,
                 "ts_utc": ts_iso,
             }
-        )
+            entry_hash = hashlib.sha256(_canonical_json_bytes(unsigned_journal_record)).hexdigest()
+            signed_journal_record = dict(unsigned_journal_record)
+            signed_journal_record["entry_hash"] = entry_hash
 
-        self._append_journal_and_save_state(signed_journal_record)
-        return final_result
+            final_result = PaperTickResult(
+                seq=prelim_result.seq,
+                ts_utc=prelim_result.ts_utc,
+                cycle_id=prelim_result.cycle_id,
+                execution_mode=EXECUTION_MODE,
+                live_orders_sent=0,
+                freshness_ok=prelim_result.freshness_ok,
+                freshness_status=prelim_result.freshness_status,
+                feed_age_s=prelim_result.feed_age_s,
+                market_regime=prelim_result.market_regime,
+                stack_regime=prelim_result.stack_regime,
+                regime_probabilities=prelim_result.regime_probabilities,
+                regime_features=prelim_result.regime_features,
+                meta_regime_gross_scale=prelim_result.meta_regime_gross_scale,
+                halt_active=prelim_result.halt_active,
+                flatten_active=prelim_result.flatten_active,
+                start_equity_usd=prelim_result.start_equity_usd,
+                end_equity_usd=prelim_result.end_equity_usd,
+                peak_equity_usd=prelim_result.peak_equity_usd,
+                drawdown_pct=prelim_result.drawdown_pct,
+                day_return_pct=prelim_result.day_return_pct,
+                price_alpha_usd=prelim_result.price_alpha_usd,
+                funding_carry_usd=prelim_result.funding_carry_usd,
+                taker_fees_usd=prelim_result.taker_fees_usd,
+                slippage_impact_usd=prelim_result.slippage_impact_usd,
+                net_pnl_usd=prelim_result.net_pnl_usd,
+                pnl_residual_usd=prelim_result.pnl_residual_usd,
+                pnl_identity_holds=prelim_result.pnl_identity_holds,
+                pre_net_gross=prelim_result.pre_net_gross,
+                post_net_gross=prelim_result.post_net_gross,
+                net_exposure=prelim_result.net_exposure,
+                max_coin_exposure=prelim_result.max_coin_exposure,
+                internalized_usd=prelim_result.internalized_usd,
+                netting_efficiency_pct=prelim_result.netting_efficiency_pct,
+                estimated_fee_savings_usd=prelim_result.estimated_fee_savings_usd,
+                roundtrip_lifecycle_savings_usd=prelim_result.roundtrip_lifecycle_savings_usd,
+                active_sleeves=prelim_result.active_sleeves,
+                positions_qty=prelim_result.positions_qty,
+                positions_usd=prelim_result.positions_usd,
+                positions_weight=prelim_result.positions_weight,
+                fills=prelim_result.fills,
+                rejected_tickets=prelim_result.rejected_tickets,
+                risk_clips=prelim_result.risk_clips,
+                pnl_waterfall=prelim_result.pnl_waterfall,
+                sentinel=prelim_result.sentinel,
+                house_mm=prelim_result.house_mm,
+                prev_hash=prev_hash,
+                entry_hash=entry_hash,
+            )
+
+            # Stage in-memory state, persist checkpoint + journal durably, roll back on any failure.
+            self._tick_count = next_seq
+            self._last_tick_ts_utc = ts_iso
+            self._last_tick_ts_epoch = ts_epoch
+            self._last_journal_hash = entry_hash
+            self._equity_usd = end_equity
+            self._peak_equity_usd = peak_post
+            self._day_utc = utc_day
+            self._day_start_equity_usd = day_start_eq
+            self._positions_qty = working_positions
+            self._last_mids = dict(mids_dec)
+            self._btc_return_buffer = updated_btc_buffer
+
+            self._cum_price_alpha_usd = _q_usd(self._cum_price_alpha_usd + price_alpha)
+            self._cum_funding_carry_usd = _q_usd(self._cum_funding_carry_usd + funding_carry)
+            self._cum_taker_fees_usd = _q_usd(self._cum_taker_fees_usd + taker_fees)
+            self._cum_slippage_impact_usd = _q_usd(self._cum_slippage_impact_usd + slippage_impact)
+            self._cum_net_pnl_usd = _q_usd(self._cum_net_pnl_usd + net_pnl)
+            self._cum_internalized_usd = _q_usd(
+                self._cum_internalized_usd + _to_decimal(cycle_out["internalized_usd"], "internalized_usd")
+            )
+            self._cum_fee_savings_usd = _q_usd(
+                self._cum_fee_savings_usd + _to_decimal(cycle_out["estimated_fee_savings_usd"], "fee_savings")
+            )
+            self._cum_lifecycle_savings_usd = _q_usd(
+                self._cum_lifecycle_savings_usd
+                + _to_decimal(cycle_out["roundtrip_lifecycle_savings_usd"], "lifecycle_savings")
+            )
+            self._cum_traded_notional_usd = _q_usd(self._cum_traded_notional_usd + traded_notional)
+            self._cum_fills_count += len(fills_list)
+            self._cum_rejected_tickets_count += len(rejected_list)
+
+            self._last_market_regime = market_regime
+            self._last_stack_regime = stack_regime
+            self._last_regime_probabilities = dict(regime_probs)
+            self._last_meta_regime_gross_scale = meta_gross_scale
+            self._last_sentinel = sentinel_dict
+            self._last_tick_summary = _sanitize_json(
+                {
+                    "cycle_id": final_result.cycle_id,
+                    "entry_hash": entry_hash,
+                    "fills_count": len(fills_list),
+                    "flatten_active": effective_flatten,
+                    "freshness_ok": freshness_ok,
+                    "freshness_status": freshness_status,
+                    "halt_active": effective_halt,
+                    "internalized_usd": final_result.internalized_usd,
+                    "market_regime": market_regime,
+                    "net_exposure": final_result.net_exposure,
+                    "net_pnl_usd": final_result.net_pnl_usd,
+                    "pnl_identity_holds": pnl_identity_holds,
+                    "post_net_gross": final_result.post_net_gross,
+                    "rejected_tickets_count": len(rejected_list),
+                    "sentinel_level": sentinel_dict["level"],
+                    "seq": next_seq,
+                    "stack_regime": stack_regime,
+                    "ts_utc": ts_iso,
+                }
+            )
+
+            self._append_journal_and_save_state(signed_journal_record)
+            return final_result
+        except BaseException:
+            self._restore_in_memory_state(pre_tick_snapshot)
+            raise
 
     # ---- hash-chain verifier
 
