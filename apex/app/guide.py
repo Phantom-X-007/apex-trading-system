@@ -351,7 +351,8 @@ V2_GUIDE: Dict[str, dict] = {
             ["What moved our book", "The coins that made or lost the most since the reset: closed profit, still-open profit and the total."],
             ["Testnet against mainnet prices", "Testnet only. How far the practice exchange's price is from the real one, and why some legs are carried on paper instead of on the account."],
             ["Shock feed", "Sudden moves that the recorder noticed in the last 48 hours, and the coins linked to them. Tap a coin to open its price page."],
-            ["Memes, Options, Outcome markets", "Tabs for things that are planned or only partly running. A box that says 'Not connected yet' means nothing is read and nothing runs."],
+            ["Options", "Arbitrage-free Gatheral SVI BTC 30D and 90D implied volatility surface with BSM Greeks, causal 25-delta skew arbitrage telemetry, and funding-financed OTM put crash insurance (-10% to -50% shocks, $0 principal borrowed). Paper shadow model only; Deribit and OKX fee schedules are unverified."],
+            ["Memes, Outcome markets", "Tabs for things that are planned or only partly running. A box that says 'Not connected yet' means nothing is read and nothing runs."],
         ],
         "red": [
             ["A big gap between testnet and mainnet prices", "Testnet fills on that coin are not a fair test of real trading. It is why that leg is carried on paper. Nothing to do."],
@@ -365,6 +366,7 @@ V2_GUIDE: Dict[str, dict] = {
         "answers": "What earns, and how far has each idea got? Ideas move along a line: idea, registered, paper, testnet, live. Nothing is trusted with real money until its record is long enough.",
         "money": "This page does not change with the money switch: it describes the strategies themselves.",
         "panels": [
+            ["Prime stack and arsenal", "Unified old-plus-new showcase combining the proven testnet/paper core with the 12-sleeve APEX Prime v3 All-Weather Super-Stack, 10-pillar institutional benchmark certification and Almgren-Chriss AUM capacity ladder, and a searchable 35-engine Wave 1 to Wave 12 inventory with live on-disk verification and honest paper-shadow labels."],
             ["On the testnet, On paper, Live", "How many strategies are at each stage. Live is the count in the stack real money would run, and says 'not armed' while the mainnet pilot is off."],
             ["Trial count", "Every test ever run, counted. The more tests, the more likely one looks good by luck, so this number raises the bar a new result must clear."],
             ["Pipeline", "One row per strategy. Tested is how it did on history it had not seen. Forward return is its record since it started paper trading at real prices. Weeks is how long that is: under three weeks says little. Verdict is the final call. Tap a row to read its record."],

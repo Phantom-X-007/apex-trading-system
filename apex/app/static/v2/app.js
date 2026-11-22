@@ -152,7 +152,7 @@ function load(path, params) {
   INFLIGHT[k] = p;
   return p;
 }
-const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000 };
+const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000, "/api/arsenal": 60000, "/api/options": 60000 };
 function ensure(path, params) {                           // ask the PC again when the answer is older than its age limit
   const k = keyOf(path, params), d = DATA[k];
   if (INFLIGHT[k] || document.hidden) return;
@@ -487,7 +487,7 @@ const SECTIONS = [
   { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal", group: "COMMAND" },
   { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", group: "EXECUTION", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
-  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
+  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["arsenal", "Prime stack and arsenal"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
   { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits"], ["warroom", "War room"]] },
   { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", group: "PLATFORM", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
@@ -819,12 +819,12 @@ function attributionHtml(dk) {
 
 // ---------------------------------------------------------------- Markets: what is moving
 PAGES.markets = {
-  needs() { const n = [["/api/desk"], ["/api/overview"], ["/api/strategies"], ["/api/shocks"], ["/api/apex2"]]; if (UI.money === "testnet") n.push(["/api/testnet/markets"]); return n; },
+  needs(R) { const n = [["/api/desk"], ["/api/overview"], ["/api/strategies"], ["/api/shocks"], ["/api/apex2"]]; if (UI.money === "testnet") n.push(["/api/testnet/markets"]); if (R && R.tab === "options") n.push(["/api/options"]); return n; },
   render(R) {
     if (R.tab === "arb") return arbMatrixHtml();
     if (R.tab === "memes") return `<div class="card"><h2>Meme book</h2>${nc("meme scanner and burner wallet", "Turns on when a Solana wallet and a token data feed are set up and the meme book is registered. Until then nothing is scanned, bought or shown here.")}
       <h2>Safety filters every buy will need</h2><div class="muted small">Mint and freeze authority revoked, pool liquidity locked, holder concentration under your limit, a test sell, a liquidity floor, no bundled launch wallets. These are the plan; no filter runs yet.</div></div>`;
-    if (R.tab === "options") return `<div class="card"><h2>Options and volatility</h2>${nc("options venue", "Needs a Deribit or OKX account and the venue layer. Implied against realised volatility and crash insurance paid from funding are planned, not running.")}</div>`;
+    if (R.tab === "options") return optionsSurfaceHtml();
     if (R.tab === "outcomes") return outcomesHtml();
     const dk = D("/api/desk"), A = acc(), b = dk && dk.benchmark;
     const btc = b && b.btc ? `<section class="card wide"><h2>Bitcoin since ${b.since ? day(b.since) : "the count began"} <span class="aside">${isNum(b.btc_return) ? pct(b.btc_return) : ""}</span></h2>${lineChart(b.btc, { fmt: (v) => kusd(v), label: "BTC price" })}${src("Hyperliquid mainnet public candles", M("/api/desk").at, M("/api/desk").cached)}</section>`
@@ -917,6 +917,7 @@ function pipeline() {
 PAGES.strategies = {
   needs(R) {
     const n = [["/api/strategies"], ["/api/apex2"], ["/api/mainnet"], ["/api/papers"]].concat(R.tab === "research" || R.tab === "pipeline" ? [["/api/research"], ["/api/ideas"]] : []).concat(R.tab === "research" ? [["/api/controls"]] : []);
+    if (!R.tab || R.tab === "arsenal") n.push(["/api/arsenal"]);
     if (R.tab === "studio") n.push(["/api/sim-studio"]);
     if (R.tab === "runners") { const nm = (R.rest || [])[0]; n.push(["/api/runners"], ["/api/overview"]); if (nm) n.push(["/api/runner", { name: nm }]); }
     if (R.tab === "forward") n.push(["/api/health"], ["/api/overview"]);
@@ -927,6 +928,7 @@ PAGES.strategies = {
     return n;
   },
   render(R) {
+    if (!R.tab || R.tab === "arsenal") return arsenalHtml();
     if (R.tab === "studio") return simStudioHtml();
     if (R.tab === "research") return researchHtml();
     if (R.tab === "stacks") return stacksHtml();
@@ -1677,7 +1679,7 @@ function mountCharts() {
   }
 }
 
-const WOW_CTRLS = { ticker: null, constellation: null, riskDial: null, regimeRibbon: null, waterfall: null, liqMagnet: null };
+const WOW_CTRLS = { ticker: null, constellation: null, riskDial: null, regimeRibbon: null, waterfall: null, liqMagnet: null, admin: null, arsenal: null, options: null };
 
 function workspaceBarHtml() {
   if (typeof window === "undefined" || !window.ApexWidgets || typeof window.ApexWidgets.renderWorkspaceBar !== "function") return "";
@@ -1727,6 +1729,18 @@ function simStudioHtml() {
   const ss = D("/api/sim-studio");
   if (!ss) return `<div class="card">${failNote("/api/sim-studio", null, "the interactive simulation studio")}</div>`;
   return `<section class="card full sim-studio-shell"><div id="sim-studio-host" class="sim-studio-host"></div></section>`;
+}
+
+function arsenalHtml() {
+  const ar = D("/api/arsenal");
+  if (!ar) return `<div class="card">${failNote("/api/arsenal", null, "the complete strategy arsenal")}</div>`;
+  return `<section class="card full arsenal-shell-card"><div id="arsenal-host" class="arsenal-host"></div></section>`;
+}
+
+function optionsSurfaceHtml() {
+  const op = D("/api/options");
+  if (!op) return `<div class="card">${failNote("/api/options", null, "the live SVI options surface")}</div>`;
+  return `<section class="card full arsenal-shell-card"><div id="options-surface-host" class="arsenal-host"></div></section>`;
 }
 
 function warRoomHtml() {
@@ -1841,6 +1855,30 @@ function mountWowWidgets(R) {
         if (WOW_CTRLS.admin && WOW_CTRLS.admin.destroy) WOW_CTRLS.admin.destroy();
         WOW_CTRLS.admin = window.ApexAdminConsole.mountAdminConsole(host, cp, { theme: UI.themeId });
         if (WOW_CTRLS.admin) WOW_CTRLS.admin._el = host;
+      }
+    }
+  }
+  // 6. Complete Old + New Strategy Arsenal, APEX Prime v3 & 10-Pillar Certifier (Strategies > Prime stack and arsenal)
+  if (R && R.sec === "strategies" && (!R.tab || R.tab === "arsenal") && window.ApexArsenal && typeof window.ApexArsenal.mountArsenalView === "function") {
+    const ar = D("/api/arsenal"), host = $("#arsenal-host", view);
+    if (ar && host) {
+      if (WOW_CTRLS.arsenal && WOW_CTRLS.arsenal._el === host) WOW_CTRLS.arsenal.update(ar);
+      else {
+        if (WOW_CTRLS.arsenal && WOW_CTRLS.arsenal.destroy) WOW_CTRLS.arsenal.destroy();
+        WOW_CTRLS.arsenal = window.ApexArsenal.mountArsenalView(host, ar, { theme: UI.themeId });
+        if (WOW_CTRLS.arsenal) WOW_CTRLS.arsenal._el = host;
+      }
+    }
+  }
+  // 7. Live Gatheral SVI Options Volatility Surface & Funding-Financed Tail-Crash Insurance (Markets > Options)
+  if (R && R.sec === "markets" && R.tab === "options" && window.ApexArsenal && typeof window.ApexArsenal.mountOptionsView === "function") {
+    const op = D("/api/options"), host = $("#options-surface-host", view);
+    if (op && host) {
+      if (WOW_CTRLS.options && WOW_CTRLS.options._el === host) WOW_CTRLS.options.update(op);
+      else {
+        if (WOW_CTRLS.options && WOW_CTRLS.options.destroy) WOW_CTRLS.options.destroy();
+        WOW_CTRLS.options = window.ApexArsenal.mountOptionsView(host, op, { theme: UI.themeId });
+        if (WOW_CTRLS.options) WOW_CTRLS.options._el = host;
       }
     }
   }
@@ -3232,6 +3270,8 @@ function cmdItems() {
   }
   // Bloomberg-style quick institutional commands
   if (!VIEWER) out.push({ label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
+  out.push({ label: "APEX PRIME v3 SUPER-STACK & 35-ENGINE ARSENAL", hint: "PRIME · 10-pillar · 35 engines", go: "#/strategies/arsenal" });
+  out.push({ label: "SVI OPTIONS VOL SURFACE & TAIL-CRASH INSURANCE", hint: "OPT · 30D/90D SVI · $0 principal", go: "#/markets/options" });
   out.push({ label: "PRO TERMINAL (Chart + Watchlist + Arb)", hint: "TERM · g p", go: "#/terminal" });
   out.push({ label: "VISUAL INTELLIGENCE COCKPIT (Constellation + Regime DNA)", hint: "COCKPIT · 5s brief", go: "#/home/cockpit" });
   out.push({ label: "SIMULATION & STRATEGY STUDIO (7-Crisis Stress Lab + SOR)", hint: "SIM · offline sandbox", go: "#/strategies/studio" });

@@ -44,7 +44,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "14.0.0"
+VERSION = "15.0.0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -338,6 +338,8 @@ def routes():
         "/api/war-room": lambda q: A2.war_room(D.ROOT),      # Sprint 13: Executive War-Room (PnL Waterfall, Liquidation Magnet, AI Council, Go-Live 10-Gate)
         "/api/ddq": lambda q: A2.ddq(D.ROOT),                # Sprint 13: AIMA Institutional Investor DDQ JSON payload (zero secrets, address-scrubbed)
         "/api/admin/control-plane": lambda q: A2.admin_control_plane(D.ROOT, role="owner"),  # Sprint 14: Owner-only Super-Admin Control Plane (403 locked via OWNER_ONLY)
+        "/api/arsenal": lambda q: A2.arsenal(D.ROOT),        # Sprint 15: Complete Old+New Strategy Arsenal, APEX Prime v3 Super-Stack & 10-Pillar Certifier
+        "/api/options": lambda q: A2.options_surface(D.ROOT),  # Sprint 15: Arbitrage-Free Gatheral SVI Options Vol Surface & Funding-Financed Tail-Crash Insurance
     }
 
 
@@ -710,7 +712,7 @@ class Handler(BaseHTTPRequestHandler):
         for asset in (
             "app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css",
             "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
-            "admin_console.js",
+            "admin_console.js", "arsenal_viz.js",
         ):   # a new version reaches every browser and phone at once
             try:
                 page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
@@ -781,6 +783,13 @@ def main(argv=None) -> int:
                     D.note_error("warm", e)
                 _t.sleep(15)
         threading.Thread(target=warm, daemon=True, name="warm").start()
+        def warm_research():                             # pre-warm deterministic Wave 10-12 arsenal & SVI options snapshots once on boot
+            for name, fn in (("arsenal", lambda: A2.arsenal(D.ROOT)), ("options", lambda: A2.options_surface(D.ROOT))):
+                try:
+                    fn()
+                except BaseException as e:
+                    D.note_error(f"warm:{name}", e)
+        threading.Thread(target=warm_research, daemon=True, name="warm-research").start()
     C.audit({"action": "app.start", "ok": True, "port": a.port, "pid": os.getpid()})
     print(f"APEX Control Center on http://127.0.0.1:{a.port}  (Ctrl+C to stop)", flush=True)
     if a.open:

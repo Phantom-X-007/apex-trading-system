@@ -20,11 +20,13 @@ Architecture & Contracts (AGENTS.md / docs/GROUND_TRUTH.md):
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib
 import json
 import math
 import re
+import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -851,12 +853,21 @@ def _build_frontier_catalog(root_path: Path) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Section 3 & 4: Optional Live Wave 10 & Wave 11 Dashboard Bridges
 # ---------------------------------------------------------------------------
+_BRIDGE_LOCK = threading.Lock()
+_BRIDGE_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+
+
 def _load_prime_stack_payload() -> Dict[str, Any]:
     try:
         mod = importlib.import_module("apex.fund.apex_prime_superstack")
         builder = getattr(mod, "build_prime_stack_dashboard_payload", None)
         if not callable(builder):
             raise AttributeError("build_prime_stack_dashboard_payload missing")
+        ckey = ("prime_stack", id(mod), id(builder))
+        with _BRIDGE_LOCK:
+            cached = _BRIDGE_CACHE.get(ckey)
+        if cached is not None:
+            return copy.deepcopy(cached)
         raw = builder()
         if not isinstance(raw, Mapping):
             raise TypeError("build_prime_stack_dashboard_payload did not return a dict")
@@ -865,6 +876,8 @@ def _load_prime_stack_payload() -> Dict[str, Any]:
         out["source"] = "apex.fund.apex_prime_superstack"
         out.setdefault("mode", EXECUTION_MODE)
         out["live_order_capable"] = False
+        with _BRIDGE_LOCK:
+            _BRIDGE_CACHE[ckey] = copy.deepcopy(out)
         return out
     except Exception as exc:
         return {
@@ -883,6 +896,11 @@ def _load_benchmark_cert_payload() -> Dict[str, Any]:
         builder = getattr(mod, "build_benchmark_dashboard_payload", None)
         if not callable(builder):
             raise AttributeError("build_benchmark_dashboard_payload missing")
+        ckey = ("benchmark_cert", id(mod), id(builder))
+        with _BRIDGE_LOCK:
+            cached = _BRIDGE_CACHE.get(ckey)
+        if cached is not None:
+            return copy.deepcopy(cached)
         raw = builder()
         if not isinstance(raw, Mapping):
             raise TypeError("build_benchmark_dashboard_payload did not return a dict")
@@ -892,6 +910,8 @@ def _load_benchmark_cert_payload() -> Dict[str, Any]:
         out.setdefault("mode", "OFFLINE_CERTIFICATION_PREVIEW")
         out.setdefault("execution_guard", EXECUTION_MODE)
         out["live_claims"] = False
+        with _BRIDGE_LOCK:
+            _BRIDGE_CACHE[ckey] = copy.deepcopy(out)
         return out
     except Exception as exc:
         return {

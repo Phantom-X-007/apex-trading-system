@@ -1858,6 +1858,29 @@ a.wow-ticker-item:focus-visible {
   overflow-x: auto;
 }
 
+.arsenal-shell-card {
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+  min-width: 0;
+}
+
+.arsenal-host {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.arsenal-host .ar-tw {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .v14-tab-banner {
   padding: 9px 14px;
   border-radius: 10px;
