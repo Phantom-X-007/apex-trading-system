@@ -1,0 +1,766 @@
+"""Comprehensive offline tests for APEX Wave 16B Engine #3:
+Registered Execution Revival Challenger (`apex/strategies/execution_revival_challenger.py`).
+
+Covers:
+  1. Bit-for-bit prefix_sha256 lookahead shuffling proof on BOTH Arm A (C256/C258-260)
+     and Arm B (C293: C243 primary + C46 secondary) under truncation, future permutation,
+     and extreme future distribution perturbation.
+  2. Arm A orphan-leg adverse-selection loss (Leg 1 passive fills, Leg 2 misses, market
+     moves adversely -> mandatory fallback cross books exact negative orphan loss; plus
+     emergency unwind when Leg 2 stays dead).
+  3. Arm A zero bar-close cancel lookahead & exact fill-to-close MTM on newly filled
+     inventory, exact Decimal reconciliation, and no-mid-fill pricing.
+  4. Arm B C293 sample sufficiency gate (< 56 tape days OR < 30 decision cycles ->
+     strictly fail-closed INSUFFICIENT_SAMPLE), PASS_DEFICIT_COVERED vs
+     FAIL_DEFICIT_UNCOVERED verdicts, and deterministic block-bootstrap lower bound.
+  5. Arm B C46 single-leg-only cost constraint (ONLY Hyperliquid leg cost moves;
+     Binance fixed taker leg has identically zero saving across all 3 policies).
+  6. Constitutional & security invariants: live=True PermissionError,
+     FEE_SCHEDULE_VERIFIED == False, EXECUTION_MODE == "PAPER_SHADOW_ONLY",
+     LIVE_ORDER_CAPABLE == False, CANDIDATE_STATUS == "UNREGISTERED_RESEARCH_CANDIDATE",
+     NaN/Inf/bool/stale/unarrived/clock-skew/non-monotonic fail-closed handling,
+     pure Python stdlib AST check (zero third-party/network/disk/wall-clock imports),
+     and strict RFC-8259 allow_nan=False JSON validation.
+"""
+from __future__ import annotations
+
+import ast
+from decimal import Decimal
+import json
+from pathlib import Path
+import re
+import sys
+
+import pytest
+
+from apex.strategies import execution_revival_challenger as erc
+from apex.strategies.execution_revival_challenger import (
+    ARM_C46,
+    ARM_C243,
+    CANDIDATE_STATUS,
+    EXECUTION_MODE,
+    FEE_SCHEDULE_VERIFIED,
+    LIVE_ORDER_CAPABLE,
+    MAX_BBO_AGE_MS,
+    MAX_CLOCK_SKEW_MS,
+    MIN_DECISION_CYCLES,
+    MIN_TAPE_DAYS,
+    MS_PER_DAY,
+    MS_PER_HOUR,
+    MS_PER_MINUTE,
+    POLICY_IMMEDIATE_IOC,
+    POLICY_IMMEDIATE_TOUCH_CROSS,
+    POLICY_PASSIVE_BOUNDED_FALLBACK,
+    POLICY_QUEUE_SELECTIVE_MAKER,
+    POLICY_SELECTIVE_PASSIVE_CHALLENGER,
+    VERDICT_FAIL_DEFICIT_UNCOVERED,
+    VERDICT_INSUFFICIENT_SAMPLE,
+    VERDICT_PASS_DEFICIT_COVERED,
+    C46SignalBar,
+    C243SignalBar,
+    C293Config,
+    C293Order,
+    TapeQuoteEvent,
+    TwinExecutionConfig,
+    TwinQuoteBar,
+    annualize_funding_rate,
+    build_c293_frozen_order_list,
+    build_execution_revival_summary,
+    compare_twin_execution_policies,
+    dumps_strict_json,
+    evaluate_c293_execution_policies,
+    evaluate_twin_execution_challenger,
+    hl_tick_decimal,
+    run_lookahead_shuffling_proof,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Constitutional Constants, Fail-Closed live=True & AST Pure-Stdlib Check
+# ---------------------------------------------------------------------------
+def test_constitutional_constants_and_live_permission_error() -> None:
+    assert EXECUTION_MODE == "PAPER_SHADOW_ONLY"
+    assert LIVE_ORDER_CAPABLE is False
+    assert FEE_SCHEDULE_VERIFIED is False
+    assert CANDIDATE_STATUS == "UNREGISTERED_RESEARCH_CANDIDATE"
+    assert MIN_TAPE_DAYS == 56
+    assert MIN_DECISION_CYCLES == 30
+
+    twin_bars, twin_cfg = erc._build_default_twin_fixture(n_bars=25)
+    c243_bars, c243_tape, c243_cfg = erc._build_default_c243_fixture(n_days=5, lookback_bars=8)
+    orders = build_c293_frozen_order_list(c243_bars, arm=ARM_C243, config=c243_cfg)
+
+    with pytest.raises(PermissionError):
+        evaluate_twin_execution_challenger(twin_bars, policy=POLICY_IMMEDIATE_TOUCH_CROSS, config=twin_cfg, live=True)
+
+    with pytest.raises(PermissionError):
+        compare_twin_execution_policies(twin_bars, config=twin_cfg, live=True)
+
+    with pytest.raises(PermissionError):
+        evaluate_c293_execution_policies(orders, c243_tape, arm=ARM_C243, config=c243_cfg, live=True)
+
+    with pytest.raises(PermissionError):
+        run_lookahead_shuffling_proof(twin_bars, c243_bars, c243_tape, twin_config=twin_cfg, c293_config=c243_cfg, live=True)
+
+    with pytest.raises(PermissionError):
+        build_execution_revival_summary(live=True)
+
+
+def test_ast_pure_stdlib_zero_io_zero_network_zero_wallclock() -> None:
+    src_path = Path(erc.__file__).resolve()
+    src = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(src_path))
+
+    stdlib_names = set(sys.stdlib_module_names)
+    forbidden_stdlib = {
+        "os",
+        "pathlib",
+        "io",
+        "socket",
+        "http",
+        "urllib",
+        "ssl",
+        "subprocess",
+        "datetime",
+        "time",
+        "shutil",
+        "tempfile",
+        "pickle",
+        "marshal",
+        "sqlite3",
+        "ftplib",
+        "smtplib",
+        "xmlrpc",
+    }
+
+    imported_top: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                imported_top.add(top)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "unexpected relative import in pure stdlib engine"
+            assert node.module is not None
+            top = node.module.split(".")[0]
+            imported_top.add(top)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"open", "eval", "exec", "__import__"}:
+                pytest.fail(f"forbidden builtin call {node.func.id}() at line {node.lineno}")
+
+    assert imported_top <= stdlib_names, f"non-stdlib imports found: {imported_top - stdlib_names}"
+    assert not (imported_top & forbidden_stdlib), f"forbidden I/O/network/clock imports: {imported_top & forbidden_stdlib}"
+    assert "decimal" in imported_top
+
+
+# ---------------------------------------------------------------------------
+# 2. Bit-for-Bit Prefix Invariance Lookahead Shuffling Proof (Arm A & Arm B)
+# ---------------------------------------------------------------------------
+def test_lookahead_shuffling_proof_arm_a_and_arm_b_c243_and_c46() -> None:
+    twin_bars, twin_cfg = erc._build_default_twin_fixture(n_bars=80, include_orphan_event=True)
+    c243_bars, c243_tape, c243_cfg = erc._build_default_c243_fixture(n_days=25, lookback_bars=12)
+    c46_bars, c46_tape, c46_cfg = erc._build_default_c46_fixture(n_days=30)
+
+    # Verify non-empty prefix orders so the Arm B pricing digest is substantive
+    ol_243 = build_c293_frozen_order_list(c243_bars, arm=ARM_C243, config=c243_cfg)
+    ol_46 = build_c293_frozen_order_list(c46_bars, arm=ARM_C46, config=c46_cfg)
+    assert len(ol_243) >= 10
+    assert len(ol_46) >= 6
+
+    proof_243 = run_lookahead_shuffling_proof(
+        twin_bars,
+        c243_bars,
+        c243_tape,
+        arm=ARM_C243,
+        cut_fraction=0.60,
+        twin_config=twin_cfg,
+        c293_config=c243_cfg,
+        live=False,
+    )
+    assert proof_243.passed is True
+    assert proof_243.arm_a_passed is True
+    assert proof_243.arm_b_passed is True
+    for pol in (POLICY_IMMEDIATE_TOUCH_CROSS, POLICY_SELECTIVE_PASSIVE_CHALLENGER):
+        digs = proof_243.arm_a_digests[pol]
+        assert len(digs["baseline"]) == 64
+        assert digs["baseline"] == digs["truncated"] == digs["permuted_future"] == digs["perturbed_future"]
+    assert len(set(proof_243.arm_b_order_digests.values())) == 1
+    assert len(set(proof_243.arm_b_pricing_digests.values())) == 1
+
+    proof_46 = run_lookahead_shuffling_proof(
+        twin_bars,
+        c46_bars,
+        c46_tape,
+        arm=ARM_C46,
+        cut_fraction=0.60,
+        twin_config=twin_cfg,
+        c293_config=c46_cfg,
+        live=False,
+    )
+    assert proof_46.passed is True
+    assert proof_46.arm_a_passed is True
+    assert proof_46.arm_b_passed is True
+    assert len(set(proof_46.arm_b_order_digests.values())) == 1
+    assert len(set(proof_46.arm_b_pricing_digests.values())) == 1
+
+
+# ---------------------------------------------------------------------------
+# 3. Arm A: Orphan-Leg Adverse Selection, Exact Fill-to-Close MTM & Decimal Recon
+# ---------------------------------------------------------------------------
+def test_arm_a_orphan_leg_adverse_selection_loss_and_exact_reconciliation() -> None:
+    cfg = TwinExecutionConfig(
+        baseline_window=10,
+        baseline_min_bars=5,
+        enter_gap=Decimal("0.01"),
+        leave_gap=Decimal("0.0025"),
+        passive_timeout_bars=2,
+        passive_timeout_ms=10 * MS_PER_MINUTE,
+        queue_frac=Decimal("1.0"),
+        taker_slip_bp=Decimal("1.0"),
+        passive_leg_mode="LEG_A",
+    )
+    base_ts = 1_760_100_000_000
+    dur = 5 * MS_PER_MINUTE
+
+    def _bar(
+        i: int,
+        mid_a: Decimal,
+        mid_b: Decimal,
+        *,
+        buy_at_a: Decimal = Decimal("0"),
+        buy_th_a: Decimal = Decimal("0"),
+        sell_at_a: Decimal = Decimal("0"),
+        sell_th_a: Decimal = Decimal("0"),
+        leg_b_rej: bool = False,
+        close_mid_a: Decimal | None = None,
+        close_mid_b: Decimal | None = None,
+    ) -> TwinQuoteBar:
+        ev = base_ts + (i + 1) * dur
+        return TwinQuoteBar(
+            pair_id="SKHX|SKHY",
+            open_ts_ms=base_ts + i * dur,
+            bar_duration_ms=dur,
+            arrival_ts_ms=ev + 100,
+            decision_ts_ms=ev + 100,
+            bid_a=mid_a - Decimal("0.05"),
+            ask_a=mid_a + Decimal("0.05"),
+            bid_b=mid_b - Decimal("0.02"),
+            ask_b=mid_b + Decimal("0.02"),
+            bid_sz_a=Decimal("10"),
+            ask_sz_a=Decimal("10"),
+            bid_sz_b=Decimal("200"),
+            ask_sz_b=Decimal("200"),
+            close_mid_a=close_mid_a if close_mid_a is not None else mid_a,
+            close_mid_b=close_mid_b if close_mid_b is not None else mid_b,
+            buy_vol_at_ask_a=buy_at_a,
+            buy_vol_through_ask_a=buy_th_a,
+            sell_vol_at_bid_a=sell_at_a,
+            sell_vol_through_bid_a=sell_th_a,
+            growth_mode_a=True,
+            growth_mode_b=True,
+            leg_b_ioc_rejected=leg_b_rej,
+        )
+
+    bars = [_bar(i, Decimal("100.00"), Decimal("100.00")) for i in range(6)]
+    # Bar 6: A is +2% rich -> Short A passively at ask=102.05, Long B
+    bars.append(_bar(6, Decimal("102.00"), Decimal("100.00")))
+    # Bar 7: Passive short A fills at 102.05 (bar close_mid_a = 102.25 -> immediate negative fill-to-close MTM!),
+    #        AND Leg B misses IOC (`leg_b_rej=True`) while B mid is 100.00 -> ORPHAN LEG!
+    bars.append(
+        _bar(
+            7,
+            Decimal("102.00"),
+            Decimal("100.00"),
+            buy_at_a=Decimal("50"),
+            buy_th_a=Decimal("20"),
+            leg_b_rej=True,
+            close_mid_a=Decimal("102.25"),
+        )
+    )
+    # Bar 8: Market rallies adversely on B to 102.00 -> mandatory Leg B fallback buy crosses at 102.02 + 1bp slip!
+    bars.append(_bar(8, Decimal("102.20"), Decimal("102.00")))
+    # Bar 9: Gap converged (0.19% <= 0.25%) -> passive exit posted
+    bars.append(_bar(9, Decimal("102.10"), Decimal("102.00")))
+    # Bar 10: Exit fills
+    bars.append(_bar(10, Decimal("102.05"), Decimal("102.00"), sell_at_a=Decimal("50"), sell_th_a=Decimal("20")))
+
+    res_pas = evaluate_twin_execution_challenger(
+        bars, policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER, config=cfg, live=False
+    )
+    res_imm = evaluate_twin_execution_challenger(
+        bars, policy=POLICY_IMMEDIATE_TOUCH_CROSS, config=cfg, live=False
+    )
+
+    assert res_pas.orphan_events_count == 1
+    assert res_pas.bar_snapshots[7].action == "ORPHAN_LEG1_FILLED_LEG2_MISSED"
+    assert res_pas.bar_snapshots[7].orphan_active is True
+    # Exact fill-to-close MTM on newly filled short Leg A at bar 7:
+    # filled at 102.05, closed at 102.25 -> short lost 0.20 * qty_a < 0!
+    assert res_pas.bar_snapshots[7].fill_to_close_mtm_usd < Decimal("0")
+
+    assert res_pas.bar_snapshots[8].action == "ORPHAN_LEG2_FALLBACK_FILLED"
+    assert res_pas.bar_snapshots[8].orphan_active is False
+
+    # Closed trade books real negative orphan-leg adverse selection loss (~ -$26.67 on $1,333.33 leg)
+    assert res_pas.closed_trades == 1
+    tr = res_pas.trades[0]
+    assert tr.orphan_event is True
+    assert tr.orphan_adverse_selection_pnl_usd < Decimal("-20.00")
+    assert res_pas.total_orphan_adverse_selection_pnl_usd == tr.orphan_adverse_selection_pnl_usd
+    # Because B rallied $2 while orphaned, passive challenger lost materially vs immediate cross!
+    assert res_pas.total_net_pnl_usd < res_imm.total_net_pnl_usd
+
+    # Exact Decimal reconciliation (zero residual!)
+    assert res_pas.reconciliation_diff_usd == Decimal("0")
+    assert res_imm.reconciliation_diff_usd == Decimal("0")
+    assert res_pas.ending_equity_usd == res_pas.initial_equity_usd + res_pas.total_net_pnl_usd
+    assert res_imm.ending_equity_usd == res_imm.initial_equity_usd + res_imm.total_net_pnl_usd
+
+
+def test_arm_a_orphan_emergency_unwind_when_leg2_stays_unavailable() -> None:
+    cfg = TwinExecutionConfig(
+        baseline_window=10,
+        baseline_min_bars=5,
+        enter_gap=Decimal("0.01"),
+        leave_gap=Decimal("0.0025"),
+        max_orphan_bars=2,
+        passive_leg_mode="LEG_A",
+    )
+    base_ts = 1_760_200_000_000
+    dur = 5 * MS_PER_MINUTE
+    bars = []
+    for i in range(11):
+        ev = base_ts + (i + 1) * dur
+        mid_a = Decimal("100.00")
+        mid_b = Decimal("100.00")
+        buy_a = Decimal("0")
+        rej_b = False
+        if i == 6:
+            mid_a = Decimal("102.00")
+        elif i == 7:
+            mid_a = Decimal("102.00")
+            buy_a = Decimal("60")
+            rej_b = True
+        elif i in (8, 9):
+            mid_a = Decimal("103.50")  # moves strongly against short Leg A while Leg B stays dead
+            rej_b = True
+        bars.append(
+            TwinQuoteBar(
+                pair_id="KR200|EWY",
+                open_ts_ms=base_ts + i * dur,
+                bar_duration_ms=dur,
+                arrival_ts_ms=ev + 100,
+                decision_ts_ms=ev + 100,
+                bid_a=mid_a - Decimal("0.05"),
+                ask_a=mid_a + Decimal("0.05"),
+                bid_b=mid_b - Decimal("0.02"),
+                ask_b=mid_b + Decimal("0.02"),
+                bid_sz_a=Decimal("10"),
+                ask_sz_a=Decimal("10"),
+                bid_sz_b=Decimal("200"),
+                ask_sz_b=Decimal("200"),
+                buy_vol_at_ask_a=buy_a,
+                leg_b_ioc_rejected=rej_b,
+            )
+        )
+
+    res = evaluate_twin_execution_challenger(
+        bars, policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER, config=cfg, live=False
+    )
+    assert res.orphan_events_count == 1
+    assert res.orphan_emergency_unwinds == 1
+    assert res.open_positions_at_end == 0
+    assert res.trades[0].emergency_orphan_unwind is True
+    assert res.trades[0].orphan_adverse_selection_pnl_usd < Decimal("0")
+    assert res.trades[0].net_pnl_usd < Decimal("0")
+    assert res.reconciliation_diff_usd == Decimal("0")
+
+
+def test_arm_a_no_mid_fills_and_passive_saves_spread_when_no_orphan() -> None:
+    bars, cfg = erc._build_default_twin_fixture(n_bars=80, include_orphan_event=False)
+    res_imm = evaluate_twin_execution_challenger(bars, policy=POLICY_IMMEDIATE_TOUCH_CROSS, config=cfg, live=False)
+    res_pas = evaluate_twin_execution_challenger(bars, policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER, config=cfg, live=False)
+
+    assert res_imm.closed_trades >= 2
+    assert res_pas.closed_trades >= 2
+    assert res_pas.orphan_events_count == 0
+    assert res_pas.passive_fill_share > Decimal("0")
+    assert res_imm.passive_fill_share == Decimal("0")
+    # Immediate cross must NEVER fill at mid (entry_px strictly worse than signal mid)
+    for t in res_imm.trades:
+        assert t.paired_exec_cost_usd > Decimal("0")
+        assert t.fee_usd > Decimal("0")
+    # Passive challenger saves fees vs full taker crossing when fills succeed cleanly
+    assert res_pas.total_fee_usd < res_imm.total_fee_usd
+    assert res_pas.reconciliation_diff_usd == Decimal("0")
+    assert res_imm.reconciliation_diff_usd == Decimal("0")
+
+
+# ---------------------------------------------------------------------------
+# 4. Arm B (C293): Sample Gate (<56d or <30 cycles), Verdicts & C46 Constraint
+# ---------------------------------------------------------------------------
+def test_c293_sample_gate_fails_closed_below_56_days_or_30_cycles() -> None:
+    # Case 1: Only 40 tape days (< 56) even with > 30 decision cycles -> INSUFFICIENT_SAMPLE
+    bars_short, tape_short, cfg_short = erc._build_default_c243_fixture(n_days=40, lookback_bars=12)
+    orders_short = build_c293_frozen_order_list(bars_short, arm=ARM_C243, config=cfg_short)
+    res_short_days = evaluate_c293_execution_policies(orders_short, tape_short, arm=ARM_C243, config=cfg_short, live=False)
+    assert res_short_days.distinct_tape_days < MIN_TAPE_DAYS
+    assert res_short_days.decision_cycles >= MIN_DECISION_CYCLES
+    assert res_short_days.sample_gate_passed is False
+    assert res_short_days.verdict == VERDICT_INSUFFICIENT_SAMPLE
+
+    # Case 2: >= 56 tape days BUT < 30 decision cycles -> INSUFFICIENT_SAMPLE
+    bars_full, tape_full, cfg_full = erc._build_default_c243_fixture(n_days=60, lookback_bars=24)
+    orders_full = build_c293_frozen_order_list(bars_full, arm=ARM_C243, config=cfg_full)
+    # Keep only orders from the first 20 unique cycles while supplying full 60+ day tape
+    seen_cycles: list[str] = []
+    trimmed_orders: list[C293Order] = []
+    for o in orders_full.orders:
+        if o.cycle_id not in seen_cycles:
+            if len(seen_cycles) >= 20:
+                continue
+            seen_cycles.append(o.cycle_id)
+        trimmed_orders.append(o)
+
+    res_few_cycles = evaluate_c293_execution_policies(
+        trimmed_orders, tape_full, arm=ARM_C243, config=cfg_full, live=False
+    )
+    assert res_few_cycles.distinct_tape_days >= MIN_TAPE_DAYS
+    assert res_few_cycles.decision_cycles == 20
+    assert res_few_cycles.sample_gate_passed is False
+    assert res_few_cycles.verdict == VERDICT_INSUFFICIENT_SAMPLE
+
+
+def test_c293_pass_vs_fail_deficit_verdicts_and_bootstrap_conservatism() -> None:
+    bars, tape, cfg_pass = erc._build_default_c243_fixture(n_days=60, lookback_bars=24)
+    orders = build_c293_frozen_order_list(bars, arm=ARM_C243, config=cfg_pass)
+
+    res_pass = evaluate_c293_execution_policies(orders, tape, arm=ARM_C243, config=cfg_pass, live=False)
+    assert res_pass.distinct_tape_days >= MIN_TAPE_DAYS
+    assert res_pass.decision_cycles >= MIN_DECISION_CYCLES
+    assert res_pass.sample_gate_passed is True
+    assert res_pass.verdict == VERDICT_PASS_DEFICIT_COVERED
+
+    judged = res_pass.policies[res_pass.judged_policy]
+    assert judged.conservative_lower_bound_bp == min(
+        judged.analytic_lower_bound_bp, judged.block_bootstrap_lower_bound_bp
+    )
+    assert judged.conservative_lower_bound_bp >= judged.required_deficit_bp
+    assert judged.annual_saving_lower_bound_pct >= judged.historical_deficit_pct
+
+    # Raise historical deficit above what passive savings can cover -> honest FAIL_DEFICIT_UNCOVERED
+    cfg_fail = C293Config(
+        c243_lookback_bars=24,
+        c243_historical_deficit_pct=Decimal("25.00"),  # huge deficit uncovered by execution savings
+        c243_annual_hl_turnover_x=Decimal("60.0"),
+        bootstrap_resamples=200,
+        bootstrap_seed=293001,
+    )
+    res_fail = evaluate_c293_execution_policies(orders, tape, arm=ARM_C243, config=cfg_fail, live=False)
+    assert res_fail.sample_gate_passed is True
+    assert res_fail.verdict == VERDICT_FAIL_DEFICIT_UNCOVERED
+
+    # Control bar check: if random-time control already saves more than our rule -> FAIL_DEFICIT_UNCOVERED
+    res_beat_ctrl_fail = evaluate_c293_execution_policies(
+        orders,
+        tape,
+        arm=ARM_C243,
+        config=cfg_pass,
+        control_saved_bp=Decimal("50.0"),
+        live=False,
+    )
+    assert res_beat_ctrl_fail.verdict == VERDICT_FAIL_DEFICIT_UNCOVERED
+
+
+def test_c46_single_leg_only_cost_constraint_binance_never_moves() -> None:
+    # Build 100 days so C46 has >= 56 tape days AND >= 30 decision cycles
+    bars_46, tape_46, cfg_46 = erc._build_default_c46_fixture(n_days=100)
+    orders_46 = build_c293_frozen_order_list(bars_46, arm=ARM_C46, config=cfg_46)
+
+    assert orders_46.arm == ARM_C46
+    assert orders_46.hl_only_cost_mutable is True
+    assert orders_46.fixed_external_leg_venue == "binance_usdm"
+    assert len(orders_46) >= 30
+    for o in orders_46.orders:
+        assert o.hl_only_cost_mutable is True
+        assert o.paired_fixed_taker_venue == "binance_usdm"
+        assert o.paired_fixed_taker_cost_bp == cfg_46.c46_binance_fixed_taker_cost_bp
+
+    res_46 = evaluate_c293_execution_policies(orders_46, tape_46, arm=ARM_C46, config=cfg_46, live=False)
+    assert res_46.arm == ARM_C46
+    assert res_46.hl_only_cost_mutable is True
+    assert res_46.fixed_external_leg_venue == "binance_usdm"
+    assert res_46.distinct_tape_days >= MIN_TAPE_DAYS
+    assert res_46.decision_cycles >= MIN_DECISION_CYCLES
+    assert res_46.sample_gate_passed is True
+
+    # Across ALL 3 policies: Binance fixed external leg cost is strictly identical & saving == 0!
+    ext_costs = {res_46.policies[p].mean_fixed_external_cost_bp for p in (
+        POLICY_IMMEDIATE_IOC, POLICY_PASSIVE_BOUNDED_FALLBACK, POLICY_QUEUE_SELECTIVE_MAKER
+    )}
+    assert len(ext_costs) == 1
+    assert next(iter(ext_costs)) == cfg_46.c46_binance_fixed_taker_cost_bp
+
+    for pol in (POLICY_IMMEDIATE_IOC, POLICY_PASSIVE_BOUNDED_FALLBACK, POLICY_QUEUE_SELECTIVE_MAKER):
+        pm = res_46.policies[pol]
+        assert pm.binance_leg_saving_bp == Decimal("0")
+        assert pm.mean_combined_cost_bp == pm.mean_hl_cost_bp + pm.mean_fixed_external_cost_bp
+
+    # Verify individual priced orders also lock Binance cost identically across policies
+    by_oid: dict[str, dict[str, Decimal]] = {}
+    for po in res_46.priced_orders:
+        by_oid.setdefault(po.order_id, {})[po.policy] = po.fixed_external_leg_cost_bp
+    for oid, pol_map in by_oid.items():
+        assert len(set(pol_map.values())) == 1, f"Binance leg cost moved for order {oid}"
+
+    # Verify honest historical deficit check: C46 deficit 1.90%/yr at 20x HL turnover requires 9.50 bp/side HL saving;
+    # realistic HL spread+fee saving (~7-9 bp) should accurately fail when below 9.50 bp!
+    assert res_46.policies[POLICY_PASSIVE_BOUNDED_FALLBACK].required_deficit_bp == Decimal("9.5000")
+    assert res_46.verdict in (VERDICT_FAIL_DEFICIT_UNCOVERED, VERDICT_PASS_DEFICIT_COVERED)
+
+
+# ---------------------------------------------------------------------------
+# 5. Fail-Closed Hygiene: NaN/Inf/Bool/Stale/Unarrived/Skew/Non-Monotonic & Math
+# ---------------------------------------------------------------------------
+def test_fail_closed_nan_inf_bool_stale_unarrived_skew_and_non_monotonic() -> None:
+    base_ts = 1_760_300_000_000
+    dur = 5 * MS_PER_MINUTE
+    ev = base_ts + dur
+
+    bad_bars = [
+        # NaN bid
+        TwinQuoteBar("SKHX|SKHY", base_ts, dur, ev + 100, float("nan"), Decimal("100.1"), Decimal("100.0"), Decimal("100.1"), decision_ts_ms=ev + 100),
+        # +Inf ask
+        TwinQuoteBar("SKHX|SKHY", base_ts + dur, dur, ev + dur + 100, Decimal("100.0"), float("inf"), Decimal("100.0"), Decimal("100.1"), decision_ts_ms=ev + dur + 100),
+        # Bool-as-number
+        TwinQuoteBar("SKHX|SKHY", base_ts + 2 * dur, dur, ev + 2 * dur + 100, True, Decimal("100.1"), Decimal("100.0"), Decimal("100.1"), decision_ts_ms=ev + 2 * dur + 100),
+        # Unarrived (arrival_ts_ms > decision_ts_ms)
+        TwinQuoteBar("SKHX|SKHY", base_ts + 3 * dur, dur, ev + 3 * dur + 500, Decimal("100.0"), Decimal("100.1"), Decimal("100.0"), Decimal("100.1"), decision_ts_ms=ev + 3 * dur + 100),
+        # Stale quote (decision_ts_ms - event_ts_ms > MAX_BBO_AGE_MS)
+        TwinQuoteBar("SKHX|SKHY", base_ts + 4 * dur, dur, ev + 4 * dur + 100, Decimal("100.0"), Decimal("100.1"), Decimal("100.0"), Decimal("100.1"), decision_ts_ms=ev + 4 * dur + MAX_BBO_AGE_MS + 1),
+        # Clock skew exceeded (> 5s)
+        TwinQuoteBar("SKHX|SKHY", base_ts + 5 * dur, dur, ev + 5 * dur + 100, Decimal("100.0"), Decimal("100.1"), Decimal("100.0"), Decimal("100.1"), decision_ts_ms=ev + 5 * dur + 100, clock_skew_ms=MAX_CLOCK_SKEW_MS + 1),
+    ]
+    res = evaluate_twin_execution_challenger(bad_bars, policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER, live=False)
+    assert res.bars_valid == 0
+    assert res.bars_rejected == len(bad_bars)
+    assert res.closed_trades == 0
+    assert res.total_net_pnl_usd == Decimal("0")
+    assert res.rejection_counts.get("NAN_OR_INF", 0) == 2
+    assert res.rejection_counts.get("BOOL_AS_NUMBER", 0) == 1
+    assert res.rejection_counts.get("UNARRIVED_DATA", 0) == 1
+    assert res.rejection_counts.get("STALE_QUOTE", 0) == 1
+    assert res.rejection_counts.get("CLOCK_SKEW_EXCEEDED", 0) == 1
+    # Strict RFC-8259 JSON must still serialize with zero NaN/Inf
+    raw_json = dumps_strict_json(res)
+    assert "NaN" not in raw_json and "Infinity" not in raw_json
+
+    # Non-monotonic timestamps MUST raise ValueError
+    non_mono = [
+        TwinQuoteBar("SKHX|SKHY", base_ts + 2 * dur, dur, ev + 2 * dur + 100, Decimal("100.0"), Decimal("100.1"), Decimal("100.0"), Decimal("100.1")),
+        TwinQuoteBar("SKHX|SKHY", base_ts + dur, dur, ev + dur + 100, Decimal("100.0"), Decimal("100.1"), Decimal("100.0"), Decimal("100.1")),
+    ]
+    with pytest.raises(ValueError, match="non-monotonic"):
+        evaluate_twin_execution_challenger(non_mono, policy=POLICY_IMMEDIATE_TOUCH_CROSS, live=False)
+
+    # C293 quote tape: unarrived & stale quotes fail closed
+    order = C293Order(
+        order_id="ord_test_01",
+        arm=ARM_C243,
+        cycle_id="H00000001",
+        decision_ts_ms=ev + 1_000,
+        coin="ETH",
+        side=1,
+        notional_usd=Decimal("500.00"),
+        reference_mid=Decimal("3000.00"),
+        qty=Decimal("0.16666667"),
+    )
+    # Only an unarrived event exists (arrival_ts_ms > order.decision_ts_ms)
+    unarrived_tape = [
+        TapeQuoteEvent("ETH", ev, ev + 5_000, Decimal("2999.0"), Decimal("3001.0"))
+    ]
+    res_unarr = evaluate_c293_execution_policies([order], unarrived_tape, arm=ARM_C243, live=False)
+    assert res_unarr.common_orders_priced == 0
+    assert res_unarr.verdict == VERDICT_INSUFFICIENT_SAMPLE
+    assert res_unarr.rejection_counts.get("ORDER_UNARRIVED_OR_MISSING_QUOTE", 0) == 3
+
+    # Stale event (> 30s old)
+    stale_tape = [
+        TapeQuoteEvent("ETH", ev - MAX_BBO_AGE_MS - 500, ev - MAX_BBO_AGE_MS, Decimal("2999.0"), Decimal("3001.0"))
+    ]
+    res_stale = evaluate_c293_execution_policies([order], stale_tape, arm=ARM_C243, live=False)
+    assert res_stale.common_orders_priced == 0
+    assert res_stale.rejection_counts.get("ORDER_STALE_QUOTE", 0) == 3
+
+    # Funding clock normalization & 5-sig-fig causal tick checks
+    assert hl_tick_decimal(Decimal("100.00")) == Decimal("0.01")
+    assert hl_tick_decimal(Decimal("50000.0")) == Decimal("1")
+    assert hl_tick_decimal(Decimal("0.12345")) == Decimal("0.00001")
+    assert annualize_funding_rate(Decimal("0.0001"), 8) == Decimal("0.1095")
+    assert annualize_funding_rate(Decimal("0.0000125"), 1) == Decimal("0.1095000")
+    with pytest.raises(ValueError):
+        annualize_funding_rate(Decimal("0.0001"), 3)
+
+
+# ---------------------------------------------------------------------------
+# 6. Summary Builder & Strict RFC-8259 JSON Validation
+# ---------------------------------------------------------------------------
+def test_build_execution_revival_summary_strict_rfc8259_json() -> None:
+    summary = build_execution_revival_summary(live=False)
+
+    assert summary["execution_mode"] == "PAPER_SHADOW_ONLY"
+    assert summary["live_order_capable"] is False
+    assert summary["fee_schedule_verified"] is False
+    assert summary["candidate_status"] == "UNREGISTERED_RESEARCH_CANDIDATE"
+    assert summary["is_live_data"] is False
+    assert summary["live_claims"] is False
+    assert summary["provenance_tier"] == "OFFLINE_CERTIFICATION_PREVIEW"
+    assert summary["scope_attestation"]["frozen_signals_refitted"] is False
+    assert summary["scope_attestation"]["sealed_holdouts_opened"] is False
+    assert summary["lookahead_shuffling_proof"]["all_passed"] is True
+    assert len(summary["summary_sha256"]) == 64
+
+    # Arm A exact Decimal reconciliation in summary
+    arm_a = summary["arm_a_hip3_twins"]
+    assert arm_a["control_reconciliation_diff_usd"] == "0"
+    assert arm_a["challenger_reconciliation_diff_usd"] == "0"
+    assert arm_a["challenger_orphan_events"] == 1
+    assert Decimal(arm_a["challenger_orphan_adverse_selection_pnl_usd"]) < Decimal("0")
+
+    # Arm B C243 and C46 honesty
+    arm_b_243 = summary["arm_b_c293_c243"]
+    assert arm_b_243["verdict"] == VERDICT_PASS_DEFICIT_COVERED
+    assert arm_b_243["sample_gate_passed"] is True
+
+    arm_b_46 = summary["arm_b_c293_c46"]
+    assert arm_b_46["hl_only_cost_mutable"] is True
+    assert arm_b_46["fixed_external_leg_venue"] == "binance_usdm"
+    for pol_data in arm_b_46["policies"].values():
+        assert Decimal(pol_data["binance_leg_saving_bp"]) == Decimal("0")
+
+    # Strict RFC-8259 JSON round-trip with allow_nan=False and zero negative-zero tokens
+    serialized = json.dumps(summary, allow_nan=False, sort_keys=True)
+    assert "NaN" not in serialized
+    assert "Infinity" not in serialized
+    assert not re.search(r'"-0(?:\.0+)?"', serialized)
+    assert not re.search(r'(?<!\d)-0\.0\b', serialized)
+    reloaded = json.loads(serialized)
+    assert reloaded["summary_sha256"] == summary["summary_sha256"]
+    assert dumps_strict_json(summary) == dumps_strict_json(reloaded)
+
+
+# ---------------------------------------------------------------------------
+# 7. Causal Timeout (No Bar-Close Cancel Lookahead), Adverse-Drift Abort & Queue Selectivity
+# ---------------------------------------------------------------------------
+def test_arm_a_zero_bar_close_cancel_lookahead_and_exact_fill_to_close_mtm() -> None:
+    cfg = TwinExecutionConfig(
+        baseline_window=10,
+        baseline_min_bars=5,
+        enter_gap=Decimal("0.01"),
+        leave_gap=Decimal("0.0025"),
+        passive_timeout_bars=1,
+        passive_timeout_ms=5 * MS_PER_MINUTE,
+        queue_frac=Decimal("1.0"),
+        taker_slip_bp=Decimal("1.0"),
+        passive_leg_mode="LEG_A",
+    )
+    base_ts = 1_760_400_000_000
+    dur = 5 * MS_PER_MINUTE
+    bars = []
+    for i in range(9):
+        ev = base_ts + (i + 1) * dur
+        mid_a = Decimal("100.00")
+        mid_b = Decimal("100.00")
+        if i == 5:
+            # Dislocation triggers passive short A at ask=102.05
+            mid_a = Decimal("102.00")
+        elif i == 6:
+            # Zero opposing buy prints -> must cancel causally at timeout bar 6 (not bar 5!)
+            mid_a = Decimal("101.20")
+        bars.append(
+            TwinQuoteBar(
+                pair_id="JP225|EWJ",
+                open_ts_ms=base_ts + i * dur,
+                bar_duration_ms=dur,
+                arrival_ts_ms=ev + 100,
+                decision_ts_ms=ev + 100,
+                bid_a=mid_a - Decimal("0.05"),
+                ask_a=mid_a + Decimal("0.05"),
+                bid_b=mid_b - Decimal("0.02"),
+                ask_b=mid_b + Decimal("0.02"),
+                bid_sz_a=Decimal("15"),
+                ask_sz_a=Decimal("15"),
+                bid_sz_b=Decimal("200"),
+                ask_sz_b=Decimal("200"),
+            )
+        )
+    res = evaluate_twin_execution_challenger(
+        bars, policy=POLICY_SELECTIVE_PASSIVE_CHALLENGER, config=cfg, live=False
+    )
+    assert res.bar_snapshots[5].action == "PASSIVE_ENTRY_POSTED_A"
+    assert res.bar_snapshots[6].action == "PASSIVE_ENTRY_TIMEOUT_CANCELLED"
+    assert res.closed_trades == 0
+    assert res.open_positions_at_end == 0
+    assert res.total_net_pnl_usd == Decimal("0")
+
+
+def test_c293_adverse_drift_abort_and_queue_selective_branches() -> None:
+    base_ts = 1_760_500_000_000
+    cfg = C293Config(
+        abort_drift_bp=Decimal("15.0"),
+        selective_max_queue_multiple=Decimal("5.0"),
+        passive_timeout_ms=5 * MS_PER_MINUTE,
+        bootstrap_resamples=50,
+    )
+
+    # Order 1: Market runs away +25 bp against a BUY -> hard adverse-drift abort triggers!
+    ord_abort = C293Order(
+        order_id="ord_abort_01",
+        arm=ARM_C243,
+        cycle_id="H00000100",
+        decision_ts_ms=base_ts,
+        coin="ETH",
+        side=1,
+        notional_usd=Decimal("3000.00"),
+        reference_mid=Decimal("3000.00"),
+        qty=Decimal("1.00000000"),
+    )
+    # Order 2: Tight spread (1 tick = 0.1 on 3000) & deep queue (ask/bid_sz=500 > 5*qty=5) -> QUEUE_SELECTIVE crosses immediately!
+    ord_deep_q = C293Order(
+        order_id="ord_deepq_02",
+        arm=ARM_C243,
+        cycle_id="H00000101",
+        decision_ts_ms=base_ts + MS_PER_HOUR,
+        coin="ETH",
+        side=1,
+        notional_usd=Decimal("3000.00"),
+        reference_mid=Decimal("3000.00"),
+        qty=Decimal("1.00000000"),
+    )
+
+    tape = [
+        # Arrival for Order 1 (mid=3000.0, wide spread 2.0 > 2 ticks=0.2)
+        TapeQuoteEvent("ETH", base_ts - 1000, base_ts, Decimal("2999.0"), Decimal("3001.0"), Decimal("10"), Decimal("10")),
+        # +25 bp rally away from arrival mid (3000 -> 3007.5) with no fills -> must trigger hard abort!
+        TapeQuoteEvent("ETH", base_ts + 30_000, base_ts + 30_000, Decimal("3006.5"), Decimal("3008.5"), Decimal("10"), Decimal("10")),
+        # Arrival for Order 2 (tight spread 0.1 == 1 tick, deep bid_sz=500 > 5*1.0)
+        TapeQuoteEvent("ETH", base_ts + MS_PER_HOUR - 1000, base_ts + MS_PER_HOUR, Decimal("2999.9"), Decimal("3000.0"), Decimal("500"), Decimal("500")),
+        TapeQuoteEvent("ETH", base_ts + MS_PER_HOUR + 290_000, base_ts + MS_PER_HOUR + 290_000, Decimal("2999.9"), Decimal("3000.0"), Decimal("500"), Decimal("500")),
+    ]
+
+    res = evaluate_c293_execution_policies([ord_abort, ord_deep_q], tape, arm=ARM_C243, config=cfg, live=False)
+    by_key = {(p.order_id, p.policy): p for p in res.priced_orders}
+
+    # Order 1: both passive challengers abort on adverse drift (+25 bp >= 15 bp)
+    assert by_key[("ord_abort_01", POLICY_PASSIVE_BOUNDED_FALLBACK)].aborted_adverse_drift is True
+    assert by_key[("ord_abort_01", POLICY_QUEUE_SELECTIVE_MAKER)].aborted_adverse_drift is True
+    assert by_key[("ord_abort_01", POLICY_PASSIVE_BOUNDED_FALLBACK)].wait_ms == 30_000
+
+    # Order 2: QUEUE_SELECTIVE_MAKER detects deep queue on tight spread and crosses immediately (wait_ms == 0)
+    qs_deep = by_key[("ord_deepq_02", POLICY_QUEUE_SELECTIVE_MAKER)]
+    fb_deep = by_key[("ord_deepq_02", POLICY_PASSIVE_BOUNDED_FALLBACK)]
+    ioc_deep = by_key[("ord_deepq_02", POLICY_IMMEDIATE_IOC)]
+    assert qs_deep.wait_ms == 0
+    assert qs_deep.passive_share == Decimal("0")
+    assert qs_deep.hl_total_cost_bp == ioc_deep.hl_total_cost_bp
+    assert fb_deep.timed_out is True
