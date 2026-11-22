@@ -176,6 +176,13 @@ DAYS_PER_YEAR: float = 365.0
 REQUIRED_CRISES_SURVIVED: int = 7
 MIN_RESEARCH_COST_2X_SHARPE: float = 0.50
 MAX_RESEARCH_PBO: float = 0.50
+MIN_RESEARCH_DSR: float = 0.90
+DEFAULT_OFFLINE_CERT_VERSION: str = "APEX_WAVE11_BENCHMARK_CERT_V1"
+DEFAULT_AS_OF_UTC: str = "2026-11-22T00:00:00Z"
+DEFAULT_SIM_DECISION_TS_MS: int = 1_795_305_600_000  # 2026-11-22T00:00:00Z
+DEFAULT_SIM_EVENT_TS_MS: int = 1_795_305_000_000     # 10m before decision_ts_ms
+DEFAULT_SIM_ARRIVAL_TS_MS: int = 1_795_305_000_500   # +500ms causal arrival latency
+DEFAULT_SIM_EXPIRES_AT_UTC: str = "2026-12-22T00:00:00Z"
 
 MIN_PAPER_FORWARD_DAYS: int = 14
 MIN_PAPER_FORWARD_TRADES: int = 20
@@ -453,6 +460,30 @@ def _validate_utc_iso(ts: str, name: str = "as_of_utc") -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _parse_utc_iso_dt(ts: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 UTC timestamp string into an aware UTC datetime, or None if invalid."""
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    text = ts.strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _epoch_ms_to_utc_dt(ts_ms: Any) -> Optional[datetime]:
+    """Convert a strict positive UTC epoch millisecond int to aware UTC datetime, or None."""
+    if not _is_strict_int(ts_ms) or int(ts_ms) <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _assert_no_secrets(obj: Any, path: str = "$") -> None:
     """Recursively ensure no credential-like keys ever appear in emitted payloads."""
     if isinstance(obj, Mapping):
@@ -598,6 +629,39 @@ class DecaySentinelResult:
 
 
 @dataclass(frozen=True)
+class OwnerApproval:
+    """Structured, scope-bound, unexpired owner sign-off artifact.
+
+    A bare boolean (`owner_signed_approval=True`) can NEVER authorize
+    `LIVE_ALLOCATED` or non-zero `live_capital_usd`. Approval must bind
+    explicitly to `(strategy_id, venue/account, approved_cap_usd,
+    evidence_version, expires_at_utc, signoff_ref)` with `verified=True`.
+    """
+
+    strategy_id: str
+    venue: str
+    approved_cap_usd: DecimalLike
+    evidence_version: str
+    expires_at_utc: str
+    signoff_ref: str
+    account: str = ""
+    verified: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        cap_dec, cap_ok = _try_parse_telemetry_usd(self.approved_cap_usd)
+        return {
+            "strategy_id": str(self.strategy_id),
+            "venue": str(self.venue),
+            "account": str(self.account),
+            "approved_cap_usd": _fmt_usd(cap_dec) if (cap_ok and cap_dec is not None) else "0.00",
+            "evidence_version": str(self.evidence_version),
+            "expires_at_utc": str(self.expires_at_utc),
+            "signoff_ref": str(self.signoff_ref),
+            "verified": bool(self.verified is True),
+        }
+
+
+@dataclass(frozen=True)
 class StrategyGraduationRecord:
     """Immutable telemetry snapshot for a single APEX strategy under graduation review."""
 
@@ -605,6 +669,7 @@ class StrategyGraduationRecord:
     display_name: str = ""
     pillar: str = "core_carry_mean_rev"
     venue: str = "hyperliquid"
+    account: str = ""
     source_module: str = ""
     current_stage: GraduationStage = GraduationStage.RESEARCH
 
@@ -615,6 +680,9 @@ class StrategyGraduationRecord:
     crises_survived: int = 0
     security_audit_passed: bool = False
     dsr: Optional[float] = None
+    certification_passed: bool = False
+    certification_version: str = ""
+    evidence_version: str = ""
     expected_sharpe: float = 1.0
 
     # Stage 2 -> 3: OFFLINE_CERTIFIED -> PAPER_MARATHON
@@ -636,15 +704,16 @@ class StrategyGraduationRecord:
 
     # Stage 5 -> 6: STAGED_MAINNET_CANDIDATE -> LIVE_ALLOCATED (HUMAN-GATED HARD WALL)
     owner_signed_approval: bool = False
-    owner_approved_cap_usd: DecimalLike = _ZERO
+    owner_approved_cap_usd: Optional[DecimalLike] = None
     owner_signoff_ref: str = ""
+    owner_approval: Optional[OwnerApproval] = None
 
-    # Real-Time Live-Decay Sentinel Telemetry
+    # Real-Time Live-Decay Sentinel Telemetry (fail-closed None defaults — never fabricate healthy 0.0 age!)
     daily_returns: Tuple[Any, ...] = ()
     realized_slippage_bps: float = 2.0
     modeled_slippage_bps: float = 2.0
-    data_age_hours: float = 0.0
-    clock_skew_s: float = 0.0
+    data_age_hours: Optional[float] = None
+    clock_skew_s: Optional[float] = None
     event_ts_ms: Optional[int] = None
     arrival_ts_ms: Optional[int] = None
     decision_ts_ms: Optional[int] = None
@@ -802,13 +871,14 @@ def evaluate_decay_sentinel_causal(
     prior_daily_vol: float = DEFAULT_PRIOR_DAILY_VOL,
     prior_obs: int = DEFAULT_PRIOR_OBS,
     rolling_window: int = DEFAULT_ROLLING_WINDOW,
-    data_age_hours: float = 0.0,
+    data_age_hours: Optional[float] = None,
     max_data_age_hours: float = MAX_DATA_AGE_HOURS,
-    clock_skew_s: float = 0.0,
+    clock_skew_s: Optional[float] = None,
     max_clock_skew_s: float = MAX_CLOCK_SKEW_S,
     event_ts_ms: Optional[int] = None,
     arrival_ts_ms: Optional[int] = None,
     decision_ts_ms: Optional[int] = None,
+    require_clock_telemetry: bool = True,
     base_cap_usd: DecimalLike = _ZERO,
     live: bool = False,
 ) -> DecaySentinelResult:
@@ -885,42 +955,64 @@ def evaluate_decay_sentinel_causal(
                 slippage_breached = True
                 reasons.append("slippage_drift_gt_2_5x")
 
-    if not _is_finite_real(data_age_hours) or float(data_age_hours) < 0.0:
+    if data_age_hours is None:
+        if require_clock_telemetry:
+            fail_closed = True
+            reasons.append("telemetry_missing_data_age")
+    elif not _is_finite_real(data_age_hours) or float(data_age_hours) < 0.0:
         fail_closed = True
         reasons.append("telemetry_invalid_data_age")
     elif float(data_age_hours) > max_age_f:
         fail_closed = True
         reasons.append("telemetry_stale_gt_48h")
 
-    if not _is_finite_real(clock_skew_s):
+    if clock_skew_s is None:
+        if require_clock_telemetry:
+            fail_closed = True
+            reasons.append("telemetry_missing_clock_skew")
+    elif not _is_finite_real(clock_skew_s):
         fail_closed = True
         reasons.append("telemetry_invalid_clock_skew")
     elif abs(float(clock_skew_s)) > max_skew_f:
         fail_closed = True
         reasons.append("telemetry_clock_skew_gt_5s")
 
+    any_ts_supplied = (
+        event_ts_ms is not None
+        or arrival_ts_ms is not None
+        or decision_ts_ms is not None
+    )
     for ts_name, ts_val in (
         ("event_ts_ms", event_ts_ms),
         ("arrival_ts_ms", arrival_ts_ms),
         ("decision_ts_ms", decision_ts_ms),
     ):
-        if ts_val is not None and not _is_strict_int(ts_val):
+        if ts_val is None:
+            if require_clock_telemetry or any_ts_supplied:
+                fail_closed = True
+                reasons.append(f"telemetry_missing_{ts_name}")
+        elif not _is_strict_int(ts_val) or int(ts_val) <= 0:
             fail_closed = True
             reasons.append(f"telemetry_invalid_{ts_name}")
-    if (
-        _is_strict_int(event_ts_ms)
-        and _is_strict_int(arrival_ts_ms)
-        and int(arrival_ts_ms) < int(event_ts_ms)  # type: ignore[arg-type]
-    ):
+
+    valid_event_ts = _is_strict_int(event_ts_ms) and int(event_ts_ms) > 0  # type: ignore[arg-type]
+    valid_arrival_ts = _is_strict_int(arrival_ts_ms) and int(arrival_ts_ms) > 0  # type: ignore[arg-type]
+    valid_decision_ts = _is_strict_int(decision_ts_ms) and int(decision_ts_ms) > 0  # type: ignore[arg-type]
+    if valid_event_ts and valid_arrival_ts and int(arrival_ts_ms) < int(event_ts_ms):  # type: ignore[arg-type]
         fail_closed = True
         reasons.append("telemetry_arrival_before_event")
-    if (
-        _is_strict_int(arrival_ts_ms)
-        and _is_strict_int(decision_ts_ms)
-        and int(arrival_ts_ms) > int(decision_ts_ms)  # type: ignore[arg-type]
-    ):
+    if valid_arrival_ts and valid_decision_ts and int(arrival_ts_ms) > int(decision_ts_ms):  # type: ignore[arg-type]
         fail_closed = True
         reasons.append("telemetry_future_arrival_gt_decision")
+    if valid_event_ts and valid_decision_ts:
+        if int(decision_ts_ms) < int(event_ts_ms):  # type: ignore[arg-type]
+            fail_closed = True
+            reasons.append("telemetry_decision_before_event")
+        else:
+            derived_age_h = (int(decision_ts_ms) - int(event_ts_ms)) / 3_600_000.0  # type: ignore[operator]
+            if derived_age_h > max_age_f:
+                fail_closed = True
+                reasons.append("telemetry_stale_gt_48h")
 
     scalar_quarantine = fail_closed or slippage_breached
 
@@ -1122,6 +1214,13 @@ def verify_decay_sentinel_no_lookahead(
         if not resolved_cutoffs or any(c < 0 or c >= n - 1 for c in resolved_cutoffs):
             raise ValueError(f"cutoffs must lie in [0, {n - 2}], got {resolved_cutoffs}")
 
+    clock_kwargs: Dict[str, Any] = {
+        "data_age_hours": 0.25,
+        "clock_skew_s": 0.0,
+        "event_ts_ms": DEFAULT_SIM_EVENT_TS_MS,
+        "arrival_ts_ms": DEFAULT_SIM_ARRIVAL_TS_MS,
+        "decision_ts_ms": DEFAULT_SIM_DECISION_TS_MS,
+    }
     baseline = evaluate_decay_sentinel_causal(
         base_returns,
         expected_sharpe,
@@ -1130,6 +1229,7 @@ def verify_decay_sentinel_no_lookahead(
         dd_limit=dd_limit,
         cusum_slack=cusum_slack,
         cusum_threshold=cusum_threshold,
+        **clock_kwargs,
     )
 
     rng = random.Random(int(seed))
@@ -1155,6 +1255,7 @@ def verify_decay_sentinel_no_lookahead(
             dd_limit=dd_limit,
             cusum_slack=cusum_slack,
             cusum_threshold=cusum_threshold,
+            **clock_kwargs,
         )
         trunc_match = trunc_res.prefix_sha256 == base_hash
 
@@ -1170,6 +1271,7 @@ def verify_decay_sentinel_no_lookahead(
             dd_limit=dd_limit,
             cusum_slack=cusum_slack,
             cusum_threshold=cusum_threshold,
+            **clock_kwargs,
         )
         mut_hash, mut_hash16 = _compute_causal_series_hash(
             mut_res.cusum_series[:k],
@@ -1190,6 +1292,7 @@ def verify_decay_sentinel_no_lookahead(
             dd_limit=dd_limit,
             cusum_slack=cusum_slack,
             cusum_threshold=cusum_threshold,
+            **clock_kwargs,
         )
         nan_hash, _ = _compute_causal_series_hash(
             nan_res.cusum_series[:k],
@@ -1228,8 +1331,11 @@ def verify_decay_sentinel_no_lookahead(
 # ---------------------------------------------------------------------------
 # 2. Single-Strategy Gate-by-Gate Graduation Evaluator
 # ---------------------------------------------------------------------------
-def _validate_record_telemetry(record: StrategyGraduationRecord) -> Tuple[List[str], Decimal]:
-    """Check all numeric record fields for NaN/Inf/bool-as-number corruption (fail-closed)."""
+def _validate_record_telemetry(record: StrategyGraduationRecord) -> Tuple[List[str], Decimal, bool]:
+    """Check all numeric record fields for NaN/Inf/bool-as-number corruption (fail-closed).
+
+    Returns `(corrupt_reasons, parsed_record_cap_usd, record_cap_specified)`.
+    """
     corrupt_reasons: List[str] = []
 
     float_fields = (
@@ -1242,14 +1348,16 @@ def _validate_record_telemetry(record: StrategyGraduationRecord) -> Tuple[List[s
         ("dd_limit", record.dd_limit),
         ("realized_slippage_bps", record.realized_slippage_bps),
         ("modeled_slippage_bps", record.modeled_slippage_bps),
-        ("data_age_hours", record.data_age_hours),
-        ("clock_skew_s", record.clock_skew_s),
         ("target_weight", record.target_weight),
     )
     for fname, fval in float_fields:
         if not _is_finite_real(fval):
             corrupt_reasons.append(f"telemetry_nan_or_inf_{fname}")
 
+    if record.data_age_hours is not None and not _is_finite_real(record.data_age_hours):
+        corrupt_reasons.append("telemetry_nan_or_inf_data_age_hours")
+    if record.clock_skew_s is not None and not _is_finite_real(record.clock_skew_s):
+        corrupt_reasons.append("telemetry_nan_or_inf_clock_skew_s")
     if record.dsr is not None and not _is_finite_real(record.dsr):
         corrupt_reasons.append("telemetry_nan_or_inf_dsr")
 
@@ -1272,12 +1380,153 @@ def _validate_record_telemetry(record: StrategyGraduationRecord) -> Tuple[List[s
         if not _is_strict_int(ival) or int(ival) < 0:
             corrupt_reasons.append(f"telemetry_invalid_{iname}")
 
-    owner_cap, cap_ok = _try_parse_telemetry_usd(record.owner_approved_cap_usd)
-    if not cap_ok or owner_cap is None:
-        corrupt_reasons.append("telemetry_invalid_owner_approved_cap_usd")
+    record_cap_specified = record.owner_approved_cap_usd is not None
+    if record_cap_specified:
+        owner_cap, cap_ok = _try_parse_telemetry_usd(record.owner_approved_cap_usd)
+        if not cap_ok or owner_cap is None:
+            corrupt_reasons.append("telemetry_invalid_owner_approved_cap_usd")
+            owner_cap = _ZERO
+    else:
         owner_cap = _ZERO
 
-    return corrupt_reasons, owner_cap
+    if record.owner_approval is not None and isinstance(record.owner_approval, OwnerApproval):
+        app_cap, app_cap_ok = _try_parse_telemetry_usd(record.owner_approval.approved_cap_usd)
+        if not app_cap_ok or app_cap is None:
+            corrupt_reasons.append("telemetry_invalid_owner_approval_cap_usd")
+
+    return corrupt_reasons, owner_cap, record_cap_specified
+
+
+def _validate_owner_approval(
+    record: StrategyGraduationRecord,
+    *,
+    record_cap_usd: Decimal,
+    record_cap_specified: bool,
+    as_of_dt: Optional[datetime],
+) -> Tuple[bool, Decimal, List[str], List[str], str]:
+    """Strictly verify structured, bound, unexpired owner approval.
+
+    NEVER accepts a bare boolean `owner_signed_approval=True` or empty/unverified
+    `signoff_ref`. Returns `(approved_valid, effective_cap_usd, human_blocks,
+    passed_gates, verified_signoff_ref)`.
+    """
+    human_blocks: List[str] = []
+    passed: List[str] = []
+
+    flag_true = record.owner_signed_approval is True
+    if not flag_true:
+        human_blocks.append("owner_signed_approval_required")
+
+    approval = record.owner_approval
+    if approval is None or not isinstance(approval, OwnerApproval):
+        human_blocks.append("owner_approval_artifact_required")
+        if not (isinstance(record.owner_signoff_ref, str) and record.owner_signoff_ref.strip()):
+            human_blocks.append("owner_signoff_ref_required")
+        if (not record_cap_specified) or record_cap_usd <= _ZERO:
+            human_blocks.append("owner_approved_cap_usd_must_be_positive")
+        return False, (record_cap_usd if record_cap_specified else _ZERO), list(dict.fromkeys(human_blocks)), passed, ""
+
+    if approval.verified is not True:
+        human_blocks.append("owner_approval_not_verified")
+
+    signoff_ref = approval.signoff_ref.strip() if isinstance(approval.signoff_ref, str) else ""
+    if not signoff_ref:
+        human_blocks.append("owner_signoff_ref_required")
+    elif isinstance(record.owner_signoff_ref, str) and record.owner_signoff_ref.strip():
+        if record.owner_signoff_ref.strip() != signoff_ref:
+            human_blocks.append("owner_signoff_ref_mismatch")
+
+    app_sid = approval.strategy_id.strip() if isinstance(approval.strategy_id, str) else ""
+    if not app_sid or app_sid != record.strategy_id:
+        human_blocks.append("owner_approval_strategy_id_mismatch")
+
+    rec_venue = record.venue.strip().lower() if isinstance(record.venue, str) else ""
+    app_venue = approval.venue.strip().lower() if isinstance(approval.venue, str) else ""
+    if not rec_venue or not app_venue:
+        human_blocks.append("owner_approval_venue_required")
+    elif rec_venue != app_venue:
+        human_blocks.append("owner_approval_venue_mismatch")
+
+    rec_acct = record.account.strip() if isinstance(record.account, str) else ""
+    app_acct = approval.account.strip() if isinstance(approval.account, str) else ""
+    if rec_acct or app_acct:
+        if rec_acct != app_acct:
+            human_blocks.append("owner_approval_account_mismatch")
+
+    rec_ev = record.evidence_version.strip() if isinstance(record.evidence_version, str) else ""
+    app_ev = approval.evidence_version.strip() if isinstance(approval.evidence_version, str) else ""
+    if not rec_ev or not app_ev:
+        human_blocks.append("owner_approval_evidence_version_required")
+    elif rec_ev != app_ev:
+        human_blocks.append("owner_approval_evidence_version_mismatch")
+
+    app_cap, app_cap_ok = _try_parse_telemetry_usd(approval.approved_cap_usd)
+    if not app_cap_ok or app_cap is None:
+        human_blocks.append("owner_approval_invalid_cap_usd")
+        effective_cap = _ZERO
+    elif app_cap <= _ZERO:
+        human_blocks.append("owner_approved_cap_usd_must_be_positive")
+        effective_cap = _ZERO
+    else:
+        effective_cap = app_cap
+
+    if record_cap_specified:
+        if record_cap_usd <= _ZERO:
+            human_blocks.append("owner_approved_cap_usd_must_be_positive")
+        elif app_cap_ok and app_cap is not None and record_cap_usd != app_cap:
+            human_blocks.append("owner_approval_cap_mismatch")
+
+    exp_dt = _parse_utc_iso_dt(approval.expires_at_utc)
+    if exp_dt is None:
+        human_blocks.append("owner_approval_expires_at_invalid")
+    elif as_of_dt is None:
+        human_blocks.append("owner_approval_as_of_utc_required")
+    elif exp_dt <= as_of_dt:
+        human_blocks.append("owner_approval_expired")
+
+    dedup_blocks = list(dict.fromkeys(human_blocks))
+    if not dedup_blocks:
+        passed.extend(
+            [
+                "owner_signed_approval",
+                "owner_approval_verified",
+                "owner_approved_cap_usd_positive",
+            ]
+        )
+        return True, effective_cap, [], passed, signoff_ref
+    return False, effective_cap, dedup_blocks, passed, ""
+
+
+def _evaluate_certification_gates(record: StrategyGraduationRecord) -> Tuple[List[str], List[str]]:
+    """Evaluate mandatory offline DSR & versioned certification gates (fail-closed)."""
+    passed: List[str] = []
+    blocks: List[str] = []
+
+    if record.dsr is None:
+        blocks.append("dsr_missing")
+    elif not _is_finite_real(record.dsr):
+        blocks.append("telemetry_nan_or_inf_dsr")
+    else:
+        dsr_f = float(record.dsr)
+        if dsr_f < 0.0 or dsr_f > 1.0:
+            blocks.append("dsr_out_of_range")
+        elif dsr_f < MIN_RESEARCH_DSR:
+            blocks.append("dsr_lt_0_90")
+        else:
+            passed.append("dsr_ge_0_90")
+
+    if record.certification_passed is True:
+        passed.append("certification_passed")
+    else:
+        blocks.append("certification_not_passed")
+
+    cert_ver = record.certification_version.strip() if isinstance(record.certification_version, str) else ""
+    if cert_ver:
+        passed.append("certification_version_present")
+    else:
+        blocks.append("certification_version_missing")
+
+    return passed, blocks
 
 
 def evaluate_strategy_graduation(
@@ -1285,6 +1534,7 @@ def evaluate_strategy_graduation(
     *,
     total_capital_usd: Optional[DecimalLike] = None,
     max_single_sleeve_weight: DecimalLike = DEFAULT_MAX_SINGLE_SLEEVE_WEIGHT,
+    as_of_utc: Optional[str] = None,
     cusum_slack: float = DEFAULT_CUSUM_SLACK,
     cusum_threshold: float = DEFAULT_CUSUM_THRESHOLD,
     live: bool = False,
@@ -1293,16 +1543,22 @@ def evaluate_strategy_graduation(
 
     Hard invariants:
       - `live=True` raises `PermissionError` immediately.
-      - Any NaN/Inf/stale/clock-skew/arrival-latency violation fails closed into
-        `DECAY_QUARANTINED` (`recommended_weight_cap=0.0`, `recommended_usd_cap=$0.00`,
+      - Any NaN/Inf/stale/clock-skew/arrival-latency violation or missing clock
+        telemetry on forward stages fails closed into `DECAY_QUARANTINED`
+        (`recommended_weight_cap=0.0`, `recommended_usd_cap=$0.00`,
         `live_capital_usd=$0.00`).
       - Active forward/live strategies triggering CUSUM decay, drawdown breach,
         or slippage drift (`> 2.5x modeled`) are IMMEDIATELY demoted to
         `DECAY_QUARANTINED` (`$0.00` cap, `0.0` weight).
+      - `RESEARCH -> OFFLINE_CERTIFIED` strictly requires finite passing
+        `dsr >= 0.90`, `certification_passed=True`, and non-empty
+        `certification_version`.
       - No strategy can EVER enter or remain in `LIVE_ALLOCATED` (or receive
-        `live_capital_usd > Decimal("0.00")`) without explicit
-        `owner_signed_approval is True` AND `owner_approved_cap_usd > Decimal("0.00")`
-        AND `fee_schedule_verified is True` AND `reconciliation_breaks == 0`.
+        `live_capital_usd > Decimal("0.00")`) without a structured, verified,
+        unexpired `OwnerApproval` bound to `(strategy_id, venue/account,
+        approved_cap_usd, evidence_version, expires_at_utc, signoff_ref)` AND
+        `owner_signed_approval is True` AND `fee_schedule_verified is True` AND
+        `reconciliation_breaks == 0`.
     """
     assert_paper_shadow_only(live=live)
     if not isinstance(record, StrategyGraduationRecord):
@@ -1312,8 +1568,20 @@ def evaluate_strategy_graduation(
     total_cap_opt: Optional[Decimal] = (
         None if total_capital_usd is None else _parse_usd_decimal(total_capital_usd, "total_capital_usd", allow_zero=True)
     )
+    as_of_param_dt: Optional[datetime] = None
+    if as_of_utc is not None:
+        clean_as_of = _validate_utc_iso(as_of_utc, "as_of_utc")
+        as_of_param_dt = _parse_utc_iso_dt(clean_as_of)
 
-    corrupt_reasons, owner_cap_usd = _validate_record_telemetry(record)
+    decision_dt = _epoch_ms_to_utc_dt(record.decision_ts_ms)
+    if as_of_param_dt is not None and decision_dt is not None:
+        effective_as_of_dt: Optional[datetime] = max(as_of_param_dt, decision_dt)
+    elif as_of_param_dt is not None:
+        effective_as_of_dt = as_of_param_dt
+    else:
+        effective_as_of_dt = decision_dt
+
+    corrupt_reasons, record_cap_usd, record_cap_specified = _validate_record_telemetry(record)
     safe_dd_limit = (
         float(record.dd_limit)
         if _is_finite_real(record.dd_limit) and float(record.dd_limit) > 0.0
@@ -1322,6 +1590,17 @@ def evaluate_strategy_graduation(
     safe_forward_days = int(record.forward_days) if _is_strict_int(record.forward_days) and record.forward_days >= 0 else 0
     forward_weeks = float(safe_forward_days) / 7.0
     staged_ramp_cap = compute_staged_ramp_cap_usd(safe_forward_days)
+
+    stage = record.current_stage
+    active_stage = stage in ACTIVE_FORWARD_STAGES
+    any_clock_supplied = (
+        record.data_age_hours is not None
+        or record.clock_skew_s is not None
+        or record.event_ts_ms is not None
+        or record.arrival_ts_ms is not None
+        or record.decision_ts_ms is not None
+    )
+    require_clocks = bool(active_stage or len(record.daily_returns) > 0 or any_clock_supplied)
 
     # Always run the strictly causal decay sentinel
     sentinel = evaluate_decay_sentinel_causal(
@@ -1337,12 +1616,17 @@ def evaluate_strategy_graduation(
         event_ts_ms=record.event_ts_ms,
         arrival_ts_ms=record.arrival_ts_ms,
         decision_ts_ms=record.decision_ts_ms,
+        require_clock_telemetry=require_clocks,
         base_cap_usd=_ZERO,
         live=False,
     )
 
-    stage = record.current_stage
-    owner_approved = record.owner_signed_approval is True
+    owner_approved, owner_cap_usd, owner_human_blocks, owner_passed_gates, _ = _validate_owner_approval(
+        record,
+        record_cap_usd=record_cap_usd,
+        record_cap_specified=record_cap_specified,
+        as_of_dt=effective_as_of_dt,
+    )
     fee_verified = record.fee_schedule_verified is True
 
     # Aggregate fail-closed and active live-decay triggers
@@ -1350,7 +1634,6 @@ def evaluate_strategy_graduation(
     if sentinel.fail_closed_triggered:
         quarantine_reasons.extend(sentinel.trigger_reasons)
 
-    active_stage = stage in ACTIVE_FORWARD_STAGES
     if active_stage or len(record.daily_returns) > 0:
         if sentinel.quarantine_triggered:
             quarantine_reasons.extend(sentinel.trigger_reasons)
@@ -1428,6 +1711,10 @@ def evaluate_strategy_graduation(
             passed.append("security_audit_passed")
         else:
             blocking.append("security_audit_not_passed")
+
+        cert_passed, cert_blocks = _evaluate_certification_gates(record)
+        passed.extend(cert_passed)
+        blocking.extend(cert_blocks)
 
         if not blocking:
             next_stage = GraduationStage.OFFLINE_CERTIFIED
@@ -1514,13 +1801,10 @@ def evaluate_strategy_graduation(
         if not blocking:
             next_stage = GraduationStage.STAGED_MAINNET_CANDIDATE
             # Reaching STAGED_MAINNET_CANDIDATE hits the HUMAN-GATED HARD WALL:
-            # live capital remains strictly $0.00 until owner sign-off at staged review.
+            # live capital remains strictly $0.00 until verified owner sign-off at staged review.
             if not owner_approved or owner_cap_usd <= _ZERO:
                 decision = GraduationDecision.AWAITING_OWNER_SIGNOFF
-                if not owner_approved:
-                    blocking.append("owner_signed_approval_required")
-                if owner_cap_usd <= _ZERO:
-                    blocking.append("owner_approved_cap_usd_must_be_positive")
+                blocking.extend(owner_human_blocks)
             else:
                 decision = GraduationDecision.PROMOTE
         else:
@@ -1539,6 +1823,10 @@ def evaluate_strategy_graduation(
             passed.append("security_audit_passed")
         else:
             prereq_blocks.append("security_audit_not_passed")
+
+        cert_passed, cert_blocks = _evaluate_certification_gates(record)
+        passed.extend(cert_passed)
+        prereq_blocks.extend(cert_blocks)
 
         if record.testnet_days >= MIN_TESTNET_DAYS:
             passed.append("testnet_days_ge_14")
@@ -1560,23 +1848,16 @@ def evaluate_strategy_graduation(
         else:
             prereq_blocks.append("forward_days_lt_28")
 
-        human_blocks: List[str] = []
-        if owner_approved:
-            passed.append("owner_signed_approval")
-        else:
-            human_blocks.append("owner_signed_approval_required")
-
-        if owner_cap_usd > _ZERO:
-            passed.append("owner_approved_cap_usd_positive")
-        else:
-            human_blocks.append("owner_approved_cap_usd_must_be_positive")
+        human_blocks = list(owner_human_blocks)
+        if owner_approved and owner_cap_usd > _ZERO:
+            passed.extend(owner_passed_gates)
 
         if prereq_blocks:
             next_stage = GraduationStage.STAGED_MAINNET_CANDIDATE
             decision = GraduationDecision.HOLD
             blocking.extend(prereq_blocks)
             blocking.extend(human_blocks)
-        elif human_blocks:
+        elif human_blocks or not owner_approved or owner_cap_usd <= _ZERO:
             next_stage = GraduationStage.STAGED_MAINNET_CANDIDATE
             decision = GraduationDecision.AWAITING_OWNER_SIGNOFF
             blocking.extend(human_blocks)
@@ -1610,6 +1891,10 @@ def evaluate_strategy_graduation(
         else:
             prereq_blocks.append("security_audit_not_passed")
 
+        cert_passed, cert_blocks = _evaluate_certification_gates(record)
+        passed.extend(cert_passed)
+        prereq_blocks.extend(cert_blocks)
+
         if fee_verified:
             passed.append("fee_schedule_verified")
         else:
@@ -1625,23 +1910,16 @@ def evaluate_strategy_graduation(
         else:
             prereq_blocks.append("forward_days_lt_28")
 
-        human_blocks = []
-        if owner_approved:
-            passed.append("owner_signed_approval")
-        else:
-            human_blocks.append("owner_signed_approval_required")
-
-        if owner_cap_usd > _ZERO:
-            passed.append("owner_approved_cap_usd_positive")
-        else:
-            human_blocks.append("owner_approved_cap_usd_must_be_positive")
+        human_blocks = list(owner_human_blocks)
+        if owner_approved and owner_cap_usd > _ZERO:
+            passed.extend(owner_passed_gates)
 
         if prereq_blocks:
             next_stage = GraduationStage.STAGED_MAINNET_CANDIDATE
             decision = GraduationDecision.HOLD
             blocking.extend(prereq_blocks)
             blocking.extend(human_blocks)
-        elif human_blocks:
+        elif human_blocks or not owner_approved or owner_cap_usd <= _ZERO:
             next_stage = GraduationStage.STAGED_MAINNET_CANDIDATE
             decision = GraduationDecision.AWAITING_OWNER_SIGNOFF
             blocking.extend(human_blocks)
@@ -1819,6 +2097,7 @@ def run_graduation_board(
             rec,
             total_capital_usd=None,
             max_single_sleeve_weight=max_sleeve_w,
+            as_of_utc=clean_ts,
             cusum_slack=cusum_slack,
             cusum_threshold=cusum_threshold,
             live=False,
@@ -1967,6 +2246,13 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
     Strictly offline preview records (`OFFLINE_CERTIFICATION_PREVIEW`); contains zero
     live exchange state and zero real-money execution authorization.
     """
+    fwd_clock: Dict[str, Any] = {
+        "data_age_hours": 0.1667,
+        "clock_skew_s": 0.0,
+        "event_ts_ms": DEFAULT_SIM_EVENT_TS_MS,
+        "arrival_ts_ms": DEFAULT_SIM_ARRIVAL_TS_MS,
+        "decision_ts_ms": DEFAULT_SIM_DECISION_TS_MS,
+    }
     return (
         # 1. LIVE_ALLOCATED (healthy, owner-signed $25k cap, 14 forward weeks -> $25k ramp tier)
         StrategyGraduationRecord(
@@ -1974,6 +2260,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             display_name="HL Core Funding Carry v2",
             pillar="core_carry_mean_rev",
             venue="hyperliquid",
+            account="hl_pilot_main",
             source_module="apex/fund/hl_shadow.py",
             current_stage=GraduationStage.LIVE_ALLOCATED,
             lookahead_shuffling_passed=True,
@@ -1982,6 +2269,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.96,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_HL_CORE_CARRY_V2_2026_11_22",
             expected_sharpe=1.60,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -1997,10 +2287,21 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             owner_signed_approval=True,
             owner_approved_cap_usd=Decimal("25000.00"),
             owner_signoff_ref="SIM_OFFLINE_SIGNOFF_PILOT_01",
+            owner_approval=OwnerApproval(
+                strategy_id="hl_core_carry_v2",
+                venue="hyperliquid",
+                account="hl_pilot_main",
+                approved_cap_usd=Decimal("25000.00"),
+                evidence_version="EV_HL_CORE_CARRY_V2_2026_11_22",
+                expires_at_utc=DEFAULT_SIM_EXPIRES_AT_UTC,
+                signoff_ref="SIM_OFFLINE_SIGNOFF_PILOT_01",
+                verified=True,
+            ),
             daily_returns=_deterministic_daily_returns("hl_core_carry_v2", 60, daily_mean=0.0009, daily_vol=0.0045),
             realized_slippage_bps=2.3,
             modeled_slippage_bps=2.0,
             target_weight=0.15,
+            **fwd_clock,
         ),
         # 2. STAGED_MAINNET_CANDIDATE -> PROMOTE to LIVE_ALLOCATED ($5k pilot ramp tier)
         StrategyGraduationRecord(
@@ -2008,6 +2309,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             display_name="Stack Core Carry 3x Pilot",
             pillar="core_carry_mean_rev",
             venue="hyperliquid",
+            account="hl_pilot_main",
             source_module="apex/fund/strategy_stack_orchestrator.py",
             current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
             lookahead_shuffling_passed=True,
@@ -2016,6 +2318,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.94,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_STACK_CORE_CARRY_3X_2026_11_22",
             expected_sharpe=1.45,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2031,10 +2336,21 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             owner_signed_approval=True,
             owner_approved_cap_usd=Decimal("5000.00"),
             owner_signoff_ref="SIM_OFFLINE_SIGNOFF_PILOT_02",
+            owner_approval=OwnerApproval(
+                strategy_id="stack_core_carry_3x",
+                venue="hyperliquid",
+                account="hl_pilot_main",
+                approved_cap_usd=Decimal("5000.00"),
+                evidence_version="EV_STACK_CORE_CARRY_3X_2026_11_22",
+                expires_at_utc=DEFAULT_SIM_EXPIRES_AT_UTC,
+                signoff_ref="SIM_OFFLINE_SIGNOFF_PILOT_02",
+                verified=True,
+            ),
             daily_returns=_deterministic_daily_returns("stack_core_carry_3x", 42, daily_mean=0.0008, daily_vol=0.0048),
             realized_slippage_bps=2.4,
             modeled_slippage_bps=2.0,
             target_weight=0.10,
+            **fwd_clock,
         ),
         # 3. STAGED_MAINNET_CANDIDATE -> AWAITING_OWNER_SIGNOFF (human hard wall blocks $0.00 live)
         StrategyGraduationRecord(
@@ -2050,6 +2366,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.97,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_BASIS_TERM_2026_11_22",
             expected_sharpe=1.70,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2068,6 +2387,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             realized_slippage_bps=2.2,
             modeled_slippage_bps=2.0,
             target_weight=0.15,
+            **fwd_clock,
         ),
         # 4. TESTNET_VERIFIED -> STAGED_MAINNET_CANDIDATE (AWAITING_OWNER_SIGNOFF, $0.00 live)
         StrategyGraduationRecord(
@@ -2083,6 +2403,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.92,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_WEEKEND_FADE_V2_2026_11_22",
             expected_sharpe=1.25,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2101,6 +2424,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             realized_slippage_bps=2.5,
             modeled_slippage_bps=2.0,
             target_weight=0.10,
+            **fwd_clock,
         ),
         # 5. TESTNET_VERIFIED -> HOLD (blocked by unverified Deribit options fee schedule)
         StrategyGraduationRecord(
@@ -2116,6 +2440,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.95,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_VOL_SURFACE_2026_11_22",
             expected_sharpe=1.35,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2134,6 +2461,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             realized_slippage_bps=2.8,
             modeled_slippage_bps=2.0,
             target_weight=0.10,
+            **fwd_clock,
         ),
         # 6. PAPER_MARATHON -> PROMOTE to TESTNET_VERIFIED
         StrategyGraduationRecord(
@@ -2149,6 +2477,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.93,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_LIQ_CASCADE_2026_11_22",
             expected_sharpe=1.40,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2165,6 +2496,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             realized_slippage_bps=2.7,
             modeled_slippage_bps=2.0,
             target_weight=0.10,
+            **fwd_clock,
         ),
         # 7. PAPER_MARATHON -> HOLD (forward_days=10 < 14, forward_trades=14 < 20)
         StrategyGraduationRecord(
@@ -2180,6 +2512,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.91,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_LST_PEG_2026_11_22",
             expected_sharpe=1.15,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2193,6 +2528,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             realized_slippage_bps=2.2,
             modeled_slippage_bps=2.0,
             target_weight=0.10,
+            **fwd_clock,
         ),
         # 8. OFFLINE_CERTIFIED -> PROMOTE to PAPER_MARATHON
         StrategyGraduationRecord(
@@ -2208,6 +2544,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.93,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_CROSS_VENUE_2026_11_22",
             expected_sharpe=1.30,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2227,6 +2566,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.91,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_ROUGH_VOL_2026_11_22",
             expected_sharpe=1.05,
             fee_model_explicit=True,
             paper_runner_attached=False,
@@ -2246,10 +2588,13 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.92,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_STAT_ARB_PCA_V2_2026_11_22",
             expected_sharpe=1.25,
             target_weight=0.10,
         ),
-        # 11. RESEARCH -> HOLD (fails 2x cost Sharpe, PBO, and 7-crisis survival)
+        # 11. RESEARCH -> HOLD (fails 2x cost Sharpe, PBO, DSR, certification, and 7-crisis survival)
         StrategyGraduationRecord(
             strategy_id="flashloan_atomic_mev",
             display_name="HyperEVM Atomic Flashloan Candidate",
@@ -2263,6 +2608,8 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=5,
             security_audit_passed=True,
             dsr=0.41,
+            certification_passed=False,
+            certification_version="",
             expected_sharpe=0.80,
             target_weight=0.05,
         ),
@@ -2272,6 +2619,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             display_name="Legacy OFI Maker (Regime Decay Detected)",
             pillar="microstructure_mechanical_flow",
             venue="hyperliquid",
+            account="hl_pilot_main",
             source_module="apex/strategies/microstructure_alpha.py",
             current_stage=GraduationStage.LIVE_ALLOCATED,
             lookahead_shuffling_passed=True,
@@ -2280,6 +2628,9 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             crises_survived=7,
             security_audit_passed=True,
             dsr=0.91,
+            certification_passed=True,
+            certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+            evidence_version="EV_OFI_LEGACY_2026_11_22",
             expected_sharpe=1.50,
             fee_model_explicit=True,
             paper_runner_attached=True,
@@ -2295,6 +2646,16 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             owner_signed_approval=True,
             owner_approved_cap_usd=Decimal("25000.00"),
             owner_signoff_ref="SIM_OFFLINE_SIGNOFF_LEGACY_03",
+            owner_approval=OwnerApproval(
+                strategy_id="high_freq_ofi_maker_legacy",
+                venue="hyperliquid",
+                account="hl_pilot_main",
+                approved_cap_usd=Decimal("25000.00"),
+                evidence_version="EV_OFI_LEGACY_2026_11_22",
+                expires_at_utc=DEFAULT_SIM_EXPIRES_AT_UTC,
+                signoff_ref="SIM_OFFLINE_SIGNOFF_LEGACY_03",
+                verified=True,
+            ),
             daily_returns=_deterministic_daily_returns(
                 "high_freq_ofi_maker_legacy",
                 50,
@@ -2306,6 +2667,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             realized_slippage_bps=6.2,
             modeled_slippage_bps=2.0,
             target_weight=0.10,
+            **fwd_clock,
         ),
         # 13. DECAY_QUARANTINED -> Sticky HOLD at $0.00 / 0.0 weight
         StrategyGraduationRecord(
@@ -2330,6 +2692,7 @@ def build_representative_fleet() -> Tuple[StrategyGraduationRecord, ...]:
             realized_slippage_bps=5.4,
             modeled_slippage_bps=2.0,
             target_weight=0.0,
+            **fwd_clock,
         ),
     )
 
@@ -2442,8 +2805,15 @@ __all__ = [
     "MIN_PAPER_FORWARD_SHARPE",
     "MIN_PAPER_FORWARD_TRADES",
     "MIN_RESEARCH_COST_2X_SHARPE",
+    "MIN_RESEARCH_DSR",
     "MIN_STAGED_FORWARD_DAYS",
     "MIN_TESTNET_DAYS",
+    "DEFAULT_AS_OF_UTC",
+    "DEFAULT_OFFLINE_CERT_VERSION",
+    "DEFAULT_SIM_ARRIVAL_TS_MS",
+    "DEFAULT_SIM_DECISION_TS_MS",
+    "DEFAULT_SIM_EVENT_TS_MS",
+    "DEFAULT_SIM_EXPIRES_AT_UTC",
     "PAPER_SHADOW_ONLY",
     "PROVENANCE_LIVE_FORWARD_ON_DISK",
     "PROVENANCE_OFFLINE_PREVIEW",
@@ -2459,6 +2829,7 @@ __all__ = [
     "GraduationDecision",
     "GraduationEvaluation",
     "GraduationStage",
+    "OwnerApproval",
     "StrategyGraduationRecord",
     "assert_paper_shadow_only",
     "build_graduation_pipeline_summary",

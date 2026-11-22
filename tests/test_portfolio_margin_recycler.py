@@ -269,18 +269,29 @@ def test_layer1_caps_negative_carry_nan_inf_stale_fail_closed():
 # 4. Layer 2 — Portfolio-Margin Netting, Hard Floor, 30% Buffer & 35% Venue Cap
 # ---------------------------------------------------------------------------
 def test_layer2_portfolio_margin_offset_and_fail_closed_limits():
-    # Healthy 4-venue diversified portfolio with 65% delta-neutral pairs
+    # Healthy 4-venue diversified portfolio with verified same-venue opposing delta-neutral pairs
+    # (65% matched DN + 35% directional) and explicit per-venue local collateral.
     legs = [
-        pmr.MarginLegSpec("hl_dn", "hyperliquid", 136_500.0, True, "SPOT_PERP_CARRY"),
-        pmr.MarginLegSpec("hl_dir", "hyperliquid", 73_500.0, False, "DIRECTIONAL"),
-        pmr.MarginLegSpec("bn_dn", "binance", 113_750.0, True, "CROSS_VENUE_FUNDING_ARB"),
-        pmr.MarginLegSpec("bn_dir", "binance", 61_250.0, False, "DIRECTIONAL"),
-        pmr.MarginLegSpec("okx_dn", "okx", 113_750.0, True, "LST_BASIS_HEDGE"),
-        pmr.MarginLegSpec("okx_dir", "okx", 61_250.0, False, "DIRECTIONAL"),
-        pmr.MarginLegSpec("by_dn", "bybit", 91_000.0, True, "SPOT_PERP_CARRY"),
-        pmr.MarginLegSpec("by_dir", "bybit", 49_000.0, False, "DIRECTIONAL"),
+        pmr.MarginLegSpec("hl_dn_l", "hyperliquid", 68_250.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1, account="hl_u"),
+        pmr.MarginLegSpec("hl_dn_s", "hyperliquid", 68_250.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=-1, account="hl_u"),
+        pmr.MarginLegSpec("hl_dir", "hyperliquid", 73_500.0, False, "DIRECTIONAL", underlying="BTC", side=1, account="hl_u"),
+        pmr.MarginLegSpec("bn_dn_l", "binance", 56_875.0, True, "LST_BASIS_HEDGE", underlying="ETH", side=1, account="bn_u"),
+        pmr.MarginLegSpec("bn_dn_s", "binance", 56_875.0, True, "LST_BASIS_HEDGE", underlying="ETH", side=-1, account="bn_u"),
+        pmr.MarginLegSpec("bn_dir", "binance", 61_250.0, False, "DIRECTIONAL", underlying="ETH", side=1, account="bn_u"),
+        pmr.MarginLegSpec("okx_dn_l", "okx", 56_875.0, True, "LST_BASIS_HEDGE", underlying="ETH", side=1, account="okx_u"),
+        pmr.MarginLegSpec("okx_dn_s", "okx", 56_875.0, True, "LST_BASIS_HEDGE", underlying="ETH", side=-1, account="okx_u"),
+        pmr.MarginLegSpec("okx_dir", "okx", 61_250.0, False, "DIRECTIONAL", underlying="ETH", side=1, account="okx_u"),
+        pmr.MarginLegSpec("by_dn_l", "bybit", 45_500.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1, account="by_u"),
+        pmr.MarginLegSpec("by_dn_s", "bybit", 45_500.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=-1, account="by_u"),
+        pmr.MarginLegSpec("by_dir", "bybit", 49_000.0, False, "DIRECTIONAL", underlying="BTC", side=1, account="by_u"),
     ]
-    rep = pmr.compute_portfolio_margin_offset(190_800.0, legs)
+    venue_coll = {
+        "hyperliquid": Decimal("57240.00"),
+        "binance": Decimal("47700.00"),
+        "okx": Decimal("47700.00"),
+        "bybit": Decimal("38160.00"),
+    }
+    rep = pmr.compute_portfolio_margin_offset(190_800.0, legs, venue_collateral_usd=venue_coll)
     _assert_strict_rfc8259_json(rep.to_dict())
 
     assert rep.compliant is True
@@ -288,6 +299,7 @@ def test_layer2_portfolio_margin_offset_and_fail_closed_limits():
     assert rep.net_initial_margin_usd < rep.gross_initial_margin_usd
     assert 1.5 < rep.capital_efficiency_multiplier <= (1.0 / 0.15)
     assert rep.margin_buffer_ratio >= 0.30
+    assert rep.min_venue_margin_buffer >= 0.30
     assert rep.max_venue_share <= 0.35 + 1e-6
 
     # Hard fail-closed floor >= 0.15 (never allows infinite leverage!)
@@ -655,6 +667,197 @@ def test_usdc_depeg_wsteth_depeg_and_simulator_stale_timestamp_halt():
     stale_decisions[20] = bars[20].bar_ts_ms + bars[20].bar_duration_ms + pmr.DEFAULT_MAX_STALENESS_MS + 60_000
     sim = pmr.simulate_recycled_portfolio(bars, profile="DYNAMIC_RATCHET", decision_ts_series=stale_decisions)
     assert sim["timestamp_halt_days"] >= 1
+    assert sim["stale"] is True
+    assert sim["stale_series"][20] is True
     assert sim["target_vol_series"][20] == 0.0
     assert sim["leverage_series"][20] == 0.0
     assert sim["ratchet_state_series"][20] == "UNKNOWN_TIMESTAMP_HALT"
+    assert sim["daily_pnl_usd_exact"][20] == "0.00"
+    assert sim["equity_curve_usd"][20] == sim["equity_curve_usd"][19]
+
+
+# ---------------------------------------------------------------------------
+# 8. Audit Finding #2 & Finding #3 Standalone Regression Tests
+# ---------------------------------------------------------------------------
+def test_finding2_unbacked_cross_venue_margin_relief_and_venue_local_collateral():
+    """Finding #2: Three $100k CROSS_VENUE_FUNDING_ARB legs against $50k collateral
+    MUST NOT get unbacked portfolio-margin relief ($60k IM -> $13.2k); IM/MM must be
+    enforced venue-locally with 1.0x un-offset margin unless opposing exposures are
+    verified within the same eligible unified margin venue/account."""
+    cross_venue_legs = [
+        pmr.MarginLegSpec(
+            "cv_hl", "hyperliquid", 100_000.0, True, "CROSS_VENUE_FUNDING_ARB",
+            base_initial_margin_rate=0.20, base_maint_margin_rate=0.10,
+            underlying="BTC", side=1, account="hl_main",
+        ),
+        pmr.MarginLegSpec(
+            "cv_bn", "binance", 100_000.0, True, "CROSS_VENUE_FUNDING_ARB",
+            base_initial_margin_rate=0.20, base_maint_margin_rate=0.10,
+            underlying="BTC", side=-1, account="bn_main",
+        ),
+        pmr.MarginLegSpec(
+            "cv_okx", "okx", 100_000.0, True, "CROSS_VENUE_FUNDING_ARB",
+            base_initial_margin_rate=0.20, base_maint_margin_rate=0.10,
+            underlying="BTC", side=1, account="okx_main",
+        ),
+    ]
+
+    # 1. Without auto-scaling: full $60,000 IM (NOT $13,200!), $0 freed margin, non-compliant!
+    unscaled = pmr.compute_portfolio_margin_offset(
+        50_000.0, cross_venue_legs, auto_scale_to_limits=False
+    )
+    assert unscaled.compliant is False
+    assert unscaled.gross_initial_margin_usd == Decimal("60000.00")
+    assert unscaled.net_initial_margin_usd == Decimal("60000.00")
+    assert unscaled.freed_margin_usd == Decimal("0.00")
+    assert unscaled.verified_matched_notional_usd == Decimal("0.00")
+    assert unscaled.effective_net_margin_factor == pytest.approx(1.0, abs=1e-9)
+    assert unscaled.capital_efficiency_multiplier == pytest.approx(1.0, abs=1e-9)
+    assert "CROSS_VENUE_MARGIN_NETTING_DENIED" in unscaled.alerts
+    assert "VENUE_LOCAL_MARGIN_BREACH" in unscaled.alerts
+
+    # 2. With auto-scaling: still ZERO unbacked margin relief, scaled down strictly to venue-local collateral!
+    scaled = pmr.compute_portfolio_margin_offset(
+        50_000.0, cross_venue_legs, auto_scale_to_limits=True
+    )
+    assert scaled.freed_margin_usd == Decimal("0.00")
+    assert scaled.verified_matched_notional_usd == Decimal("0.00")
+    assert scaled.effective_net_margin_factor == pytest.approx(1.0, abs=1e-9)
+    assert scaled.capital_efficiency_multiplier == pytest.approx(1.0, abs=1e-9)
+    assert scaled.applied_scale_factor < 1.0
+    assert scaled.approved_gross_notional_usd <= Decimal("250000.00")
+    assert scaled.net_initial_margin_usd <= Decimal("50000.00")
+    for vn, v_im in scaled.venue_net_initial_margin_usd.items():
+        assert v_im <= scaled.venue_collateral_usd[vn] + 0.01
+
+    # 3. Spoofing SPOT_PERP_CARRY across separate venues or mismatched underlyings gets ZERO relief
+    cross_spoof = [
+        pmr.MarginLegSpec("s1", "hyperliquid", 100_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1),
+        pmr.MarginLegSpec("s2", "binance", 100_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=-1),
+        pmr.MarginLegSpec("s3", "okx", 50_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1),
+        pmr.MarginLegSpec("s4", "okx", 50_000.0, True, "SPOT_PERP_CARRY", underlying="ETH", side=-1),
+    ]
+    spoof_rep = pmr.compute_portfolio_margin_offset(200_000.0, cross_spoof, auto_scale_to_limits=False)
+    assert spoof_rep.freed_margin_usd == Decimal("0.00")
+    assert spoof_rep.verified_matched_notional_usd == Decimal("0.00")
+    assert spoof_rep.net_initial_margin_usd == spoof_rep.gross_initial_margin_usd
+
+    # 4. Venue-local collateral insufficiency: plenty of pooled collateral ($100k),
+    #    but Hyperliquid only holds $5k local collateral for a $50k leg ($10k IM) -> NO cross-venue pooling!
+    local_legs = [
+        pmr.MarginLegSpec("hl1", "hyperliquid", 50_000.0, False, "DIRECTIONAL", underlying="BTC", side=1),
+        pmr.MarginLegSpec("bn1", "binance", 50_000.0, False, "DIRECTIONAL", underlying="BTC", side=1),
+        pmr.MarginLegSpec("ok1", "okx", 50_000.0, False, "DIRECTIONAL", underlying="BTC", side=1),
+    ]
+    skewed_coll = {
+        "hyperliquid": Decimal("5000.00"),
+        "binance": Decimal("47500.00"),
+        "okx": Decimal("47500.00"),
+    }
+    local_unscaled = pmr.compute_portfolio_margin_offset(
+        100_000.0, local_legs, venue_collateral_usd=skewed_coll, auto_scale_to_limits=False
+    )
+    assert local_unscaled.compliant is False
+    assert "VENUE_LOCAL_MARGIN_BREACH" in local_unscaled.alerts
+    assert local_unscaled.venue_net_initial_margin_usd["hyperliquid"] == pytest.approx(10_000.0)
+
+    local_scaled = pmr.compute_portfolio_margin_offset(
+        100_000.0, local_legs, venue_collateral_usd=skewed_coll, auto_scale_to_limits=True
+    )
+    assert local_scaled.venue_net_initial_margin_usd["hyperliquid"] <= 5_000.01
+    assert local_scaled.venue_exposures_usd["hyperliquid"] <= 25_000.01
+    assert local_scaled.max_venue_share <= 0.35 + 1e-6
+
+    # 5. Partially matched same-venue pair (+100k / -40k BTC): ONLY $80k (2*$40k) gets offset; $60k is 1.0x!
+    partial_legs = [
+        pmr.MarginLegSpec("hl_l", "hyperliquid", 100_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1, account="u1"),
+        pmr.MarginLegSpec("hl_s", "hyperliquid", 40_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=-1, account="u1"),
+        pmr.MarginLegSpec("bn_l", "binance", 70_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1, account="u2"),
+        pmr.MarginLegSpec("bn_s", "binance", 70_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=-1, account="u2"),
+        pmr.MarginLegSpec("ok_l", "okx", 70_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=1, account="u3"),
+        pmr.MarginLegSpec("ok_s", "okx", 70_000.0, True, "SPOT_PERP_CARRY", underlying="BTC", side=-1, account="u3"),
+    ]
+    part_rep = pmr.compute_portfolio_margin_offset(
+        180_000.0, partial_legs, default_net_margin_factor=0.22, auto_scale_to_limits=False
+    )
+    assert part_rep.verified_matched_notional_usd == Decimal("360000.00")  # 80k + 140k + 140k
+    assert part_rep.unmatched_dn_claim_notional_usd == Decimal("60000.00")
+    # HL IM = 80k * 0.20 * 0.22 + 60k * 0.20 = 3,520 + 12,000 = $15,520 exact!
+    assert part_rep.venue_net_initial_margin_usd["hyperliquid"] == pytest.approx(15_520.0, abs=1e-6)
+
+
+def test_finding3_unarrived_bar_books_zero_return_and_bit_identical_equity():
+    """Finding #3: Moving arrival_ts_ms 1ms past decision_ts_ms MUST halt BEFORE
+    any mark-to-market, accrual, or PnL booking. Mutating that unarrived bar's
+    alpha from -20% to +20% MUST leave ending equity and entire equity curve
+    bit-for-bit identical."""
+    base_bars = pmr.generate_synthetic_market_panel(n_days=40, seed=77)
+    idx = 20
+    orig = base_bars[idx]
+
+    # Build two panels identical everywhere except bar 20 (which is unarrived by 1ms):
+    # Panel A has -20% alpha + severe depeg; Panel B has +20% alpha + calm pegs.
+    def _replace_bar(alpha_ret: float, susde_peg: float, vol_ann: float) -> list[pmr.CausalMarketBar]:
+        out = list(base_bars)
+        out[idx] = pmr.CausalMarketBar(
+            bar_ts_ms=orig.bar_ts_ms,
+            bar_duration_ms=orig.bar_duration_ms,
+            arrival_ts_ms=orig.arrival_ts_ms,
+            base_alpha_return=alpha_ret,
+            base_alpha_turnover=0.25,
+            realized_vol_ann=vol_ann,
+            hawkes_contagion_score=0.90 if alpha_ret < 0 else 0.05,
+            vpin_toxicity=0.90 if alpha_ret < 0 else 0.05,
+            regime_label=pmr.REGIME_VOL_SHOCK_CASCADE if alpha_ret < 0 else pmr.REGIME_CALM_CARRY,
+            susde_peg=susde_peg,
+            wsteth_peg=0.94 if alpha_ret < 0 else 1.00,
+            tbill_peg=1.00,
+            usdc_peg=0.90 if alpha_ret < 0 else 1.00,
+            susde_apy=0.01 if alpha_ret < 0 else 0.25,
+            tbill_apy=orig.tbill_apy,
+            wsteth_staking_apy=orig.wsteth_staking_apy,
+            wsteth_hedge_funding_apy=orig.wsteth_hedge_funding_apy,
+            borrow_spread_apy=orig.borrow_spread_apy,
+        )
+        return out
+
+    bars_neg20 = _replace_bar(-0.20, 0.94, 0.85)
+    bars_pos20 = _replace_bar(+0.20, 1.00, 0.08)
+
+    # Set decision_ts_ms on bar 20 to 1ms BEFORE arrival_ts_ms (unarrived by 1ms!)
+    decisions = [b.arrival_ts_ms for b in base_bars]
+    decisions[idx] = orig.arrival_ts_ms - 1
+
+    sim_neg = pmr.simulate_recycled_portfolio(bars_neg20, profile="DYNAMIC_RATCHET", decision_ts_series=decisions)
+    sim_pos = pmr.simulate_recycled_portfolio(bars_pos20, profile="DYNAMIC_RATCHET", decision_ts_series=decisions)
+
+    # Both MUST emit UNKNOWN_TIMESTAMP_HALT & stale=True and book EXACT $0.00 on bar 20
+    for sim in (sim_neg, sim_pos):
+        assert sim["stale"] is True
+        assert sim["stale_series"][idx] is True
+        assert sim["timestamp_halt_days"] >= 1
+        assert sim["ratchet_state_series"][idx] == "UNKNOWN_TIMESTAMP_HALT"
+        assert sim["daily_pnl_usd_exact"][idx] == "0.00"
+        assert sim["net_returns"][idx] == 0.0
+        assert sim["gross_returns"][idx] == 0.0
+        assert sim["leverage_series"][idx] == 0.0
+        assert sim["equity_curve_usd"][idx] == sim["equity_curve_usd"][idx - 1]
+        assert sim["equity_conservation_error_usd_exact"] == "0.00"
+
+    # Bit-for-bit invariance across the ENTIRE run despite -20% vs +20% unarrived bar!
+    assert sim_neg["ending_equity_usd_exact"] == sim_pos["ending_equity_usd_exact"]
+    assert sim_neg["ending_equity_usd"] == sim_pos["ending_equity_usd"]
+    assert sim_neg["equity_curve_usd"] == sim_pos["equity_curve_usd"]
+    assert sim_neg["daily_pnl_usd_exact"] == sim_pos["daily_pnl_usd_exact"]
+    assert sim_neg["net_returns"] == sim_pos["net_returns"]
+    assert sim_neg["leverage_series"] == sim_pos["leverage_series"]
+    assert sim_neg["ratchet_state_series"] == sim_pos["ratchet_state_series"]
+
+    # Same bit-for-bit proof for stale bar (> 48h old)
+    stale_decisions = [b.arrival_ts_ms for b in base_bars]
+    stale_decisions[idx] = orig.bar_ts_ms + orig.bar_duration_ms + pmr.DEFAULT_MAX_STALENESS_MS + 1
+    sim_s_neg = pmr.simulate_recycled_portfolio(bars_neg20, profile="DYNAMIC_RATCHET", decision_ts_series=stale_decisions)
+    sim_s_pos = pmr.simulate_recycled_portfolio(bars_pos20, profile="DYNAMIC_RATCHET", decision_ts_series=stale_decisions)
+    assert sim_s_neg["ending_equity_usd_exact"] == sim_s_pos["ending_equity_usd_exact"]
+    assert sim_s_neg["equity_curve_usd"] == sim_s_pos["equity_curve_usd"]
+    assert sim_s_neg["daily_pnl_usd_exact"][idx] == "0.00"

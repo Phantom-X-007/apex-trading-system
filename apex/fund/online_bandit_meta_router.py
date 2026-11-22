@@ -1142,6 +1142,22 @@ class OnlineBanditMetaRouter:
     def quarantined_sleeves(self) -> Tuple[str, ...]:
         return tuple(s for s in self.sleeve_names if self._quarantined[s])
 
+    @property
+    def router_equity(self) -> float:
+        return float(self._router_equity)
+
+    @property
+    def sleeve_equities(self) -> Dict[str, float]:
+        return dict(self._sleeve_equity)
+
+    @property
+    def log_skills(self) -> Dict[str, float]:
+        return dict(self._log_skill)
+
+    @property
+    def last_bar_ts_ms(self) -> Optional[int]:
+        return self._last_bar_ts_ms
+
     def _regime_likelihood_vector(self, regime_label: str) -> Dict[str, float]:
         table = self._regime_priors.get(regime_label)
         if table is None:
@@ -1178,10 +1194,12 @@ class OnlineBanditMetaRouter:
         utilities: Dict[str, float],
         reg_like: Dict[str, float],
         realized_ret: float,
+        preserve_learning_state: bool = False,
     ) -> BanditStepResult:
         zero_w = {s: 0.0 for s in self.sleeve_names}
         turn_l1 = math.fsum(abs(zero_w[s] - prev_w[s]) for s in self.sleeve_names)
-        self._last_sleeve_turn = {s: abs(zero_w[s] - prev_w[s]) for s in self.sleeve_names}
+        if not preserve_learning_state:
+            self._last_sleeve_turn = {s: abs(zero_w[s] - prev_w[s]) for s in self.sleeve_names}
         self._weights = zero_w
         for s in self.sleeve_names:
             self._quarantined[s] = True
@@ -1221,6 +1239,32 @@ class OnlineBanditMetaRouter:
             theoretical_avg_regret_bound=avg_b,
         )
 
+    def _validate_step_clock(
+        self,
+        *,
+        bar_ts_ms: Optional[int],
+        arrival_ts_ms: Optional[int],
+        decision_ts_ms: Optional[int],
+        bar_duration_ms: int,
+    ) -> Optional[str]:
+        """Strictly require valid, monotonic, arrived, fresh clock fields (fail-closed)."""
+        if isinstance(bar_duration_ms, bool) or not isinstance(bar_duration_ms, int) or bar_duration_ms < 0:
+            return "UNKNOWN_TIMESTAMP"
+        for ts_val in (bar_ts_ms, arrival_ts_ms, decision_ts_ms):
+            if ts_val is None or isinstance(ts_val, bool) or not isinstance(ts_val, int) or ts_val <= 0:
+                return "UNKNOWN_TIMESTAMP"
+        assert bar_ts_ms is not None and arrival_ts_ms is not None and decision_ts_ms is not None
+        if self._last_bar_ts_ms is not None and bar_ts_ms <= self._last_bar_ts_ms:
+            return "NON_MONOTONIC_TIMESTAMP"
+        bar_avail_ts = bar_ts_ms + bar_duration_ms
+        if arrival_ts_ms < bar_avail_ts:
+            return "INVALID_ARRIVAL_TIMESTAMP"
+        if max(bar_avail_ts, arrival_ts_ms) > decision_ts_ms:
+            return "UNARRIVED_FUTURE_TIMESTAMP"
+        if (decision_ts_ms - bar_avail_ts) > self.config.max_staleness_ms:
+            return "STALE_TIMESTAMP"
+        return None
+
     def step(
         self,
         sleeve_returns: Mapping[str, float],
@@ -1232,16 +1276,21 @@ class OnlineBanditMetaRouter:
         bar_ts_ms: Optional[int] = None,
         arrival_ts_ms: Optional[int] = None,
         decision_ts_ms: Optional[int] = None,
+        bar_duration_ms: int = 0,
         live: bool = False,
     ) -> BanditStepResult:
-        """Execute one strictly causal online routing step and return next-bar weights."""
+        """Execute one strictly causal online routing step and return next-bar weights.
+
+        Requires explicit valid clock telemetry (`bar_ts_ms`, `arrival_ts_ms`,
+        `decision_ts_ms`). Missing, invalid, non-monotonic, unarrived
+        (`arrival_ts_ms > decision_ts_ms`), or stale clocks fail closed BEFORE
+        any return booking, equity update, or bandit learning mutation.
+        """
         enforce_paper_shadow_only(live=live)
         cfg = self.config
         prev_w = dict(self._weights)
-        self._step_count += 1
-        step_idx = self._step_count
 
-        # 1. Global timestamp & regime fail-closed validation
+        # 1. Global regime & mandatory clock fail-closed validation BEFORE ANY state/equity mutation!
         halt_reason: Optional[str] = None
         if regime_label is None or not isinstance(regime_label, str) or not regime_label.strip():
             halt_reason = "INVALID_OR_MISSING_REGIME"
@@ -1251,37 +1300,37 @@ class OnlineBanditMetaRouter:
             if reg_str == REGIME_FAIL_CLOSED_HALT:
                 halt_reason = "REGIME_FAIL_CLOSED_HALT"
 
-        if halt_reason is None and (bar_ts_ms is not None or arrival_ts_ms is not None or decision_ts_ms is not None):
-            if (
-                bar_ts_ms is None
-                or isinstance(bar_ts_ms, bool)
-                or not isinstance(bar_ts_ms, int)
-                or bar_ts_ms <= 0
-            ):
-                halt_reason = "UNKNOWN_TIMESTAMP"
-            elif self._last_bar_ts_ms is not None and bar_ts_ms <= self._last_bar_ts_ms:
-                halt_reason = "NON_MONOTONIC_TIMESTAMP"
-            else:
-                arr_ts = bar_ts_ms if arrival_ts_ms is None else arrival_ts_ms
-                dec_ts = arr_ts if decision_ts_ms is None else decision_ts_ms
-                if (
-                    isinstance(arr_ts, bool)
-                    or isinstance(dec_ts, bool)
-                    or not isinstance(arr_ts, int)
-                    or not isinstance(dec_ts, int)
-                    or arr_ts < bar_ts_ms
-                ):
-                    halt_reason = "INVALID_ARRIVAL_TIMESTAMP"
-                elif arr_ts > dec_ts:
-                    halt_reason = "UNARRIVED_FUTURE_TIMESTAMP"
-                elif (dec_ts - bar_ts_ms) > cfg.max_staleness_ms:
-                    halt_reason = "STALE_TIMESTAMP"
-                else:
-                    self._last_bar_ts_ms = bar_ts_ms
+        if halt_reason is None:
+            halt_reason = self._validate_step_clock(
+                bar_ts_ms=bar_ts_ms,
+                arrival_ts_ms=arrival_ts_ms,
+                decision_ts_ms=decision_ts_ms,
+                bar_duration_ms=bar_duration_ms,
+            )
 
         reg_like = self._regime_likelihood_vector(reg_str)
 
-        # Compute realized bar return on held prev_w for sleeves with finite returns
+        if halt_reason is not None:
+            q_reasons = {s: halt_reason for s in self.sleeve_names}
+            zeros_u = {s: 0.0 for s in self.sleeve_names}
+            return self._make_halt_result(
+                step_idx=self._step_count,
+                regime_label=reg_str,
+                prev_w=prev_w,
+                reason=halt_reason,
+                quarantine_reasons=q_reasons,
+                utilities=zeros_u,
+                reg_like=reg_like,
+                realized_ret=0.0,
+                preserve_learning_state=True,
+            )
+
+        assert bar_ts_ms is not None
+        self._last_bar_ts_ms = bar_ts_ms
+        self._step_count += 1
+        step_idx = self._step_count
+
+        # Compute realized bar return on held prev_w strictly AFTER causal clock verification
         realized_ret = 0.0
         for s in self.sleeve_names:
             r_raw = sleeve_returns.get(s) if isinstance(sleeve_returns, Mapping) else None
@@ -1290,20 +1339,6 @@ class OnlineBanditMetaRouter:
                 realized_ret += prev_w[s] * rf
                 self._sleeve_equity[s] *= max(1e-9, 1.0 + rf)
         self._router_equity *= max(1e-9, 1.0 + realized_ret)
-
-        if halt_reason is not None:
-            q_reasons = {s: halt_reason for s in self.sleeve_names}
-            zeros_u = {s: 0.0 for s in self.sleeve_names}
-            return self._make_halt_result(
-                step_idx=step_idx,
-                regime_label=reg_str,
-                prev_w=prev_w,
-                reason=halt_reason,
-                quarantine_reasons=q_reasons,
-                utilities=zeros_u,
-                reg_like=reg_like,
-                realized_ret=realized_ret,
-            )
 
         # 2. Per-sleeve fail-closed validation & Cold-Sleeve Quarantine
         healthy: List[str] = []
@@ -1977,6 +2012,9 @@ def simulate_bandit_vs_static_equal_weight(
     sleeve_vols: Optional[Mapping[str, Sequence[float]]] = None,
     sleeve_drawdowns: Optional[Mapping[str, Sequence[float]]] = None,
     sleeve_health: Optional[Sequence[Mapping[str, Any]]] = None,
+    bar_ts_ms: Optional[Sequence[Optional[int]]] = None,
+    arrival_ts_ms: Optional[Sequence[Optional[int]]] = None,
+    decision_ts_ms: Optional[Sequence[Optional[int]]] = None,
     sleeves: Sequence[BanditSleeveSpec] = DEFAULT_BANDIT_SLEEVES,
     config: Optional[BanditRouterConfig] = None,
     starting_capital_usd: float = DEFAULT_STARTING_CAPITAL_USD,
@@ -2040,6 +2078,31 @@ def simulate_bandit_vs_static_equal_weight(
         if len(sleeve_returns[sid]) != t_len:
             raise ValueError(f"sleeve {sid!r} length {len(sleeve_returns[sid])} != {t_len}")
 
+    base_sim_ts = 1_735_689_600_000
+    day_ms = 86_400_000
+    if bar_ts_ms is not None and len(bar_ts_ms) != t_len:
+        raise ValueError(f"bar_ts_ms length {len(bar_ts_ms)} != {t_len}")
+    if arrival_ts_ms is not None and len(arrival_ts_ms) != t_len:
+        raise ValueError(f"arrival_ts_ms length {len(arrival_ts_ms)} != {t_len}")
+    if decision_ts_ms is not None and len(decision_ts_ms) != t_len:
+        raise ValueError(f"decision_ts_ms length {len(decision_ts_ms)} != {t_len}")
+
+    bar_ts_seq: List[Optional[int]] = (
+        list(bar_ts_ms)
+        if bar_ts_ms is not None
+        else [base_sim_ts + t * day_ms for t in range(t_len)]
+    )
+    arr_ts_seq: List[Optional[int]] = (
+        list(arrival_ts_ms)
+        if arrival_ts_ms is not None
+        else [(ts + 500 if isinstance(ts, int) and not isinstance(ts, bool) else None) for ts in bar_ts_seq]
+    )
+    dec_ts_seq: List[Optional[int]] = (
+        list(decision_ts_ms)
+        if decision_ts_ms is not None
+        else list(arr_ts_seq)
+    )
+
     oneway_cost_frac = {sp.sleeve_id: (sp.oneway_cost_bp * 1e-4) * c_mult for sp in active_specs}
     regime_priors = build_default_regime_priors(active_specs)
     router = OnlineBanditMetaRouter(
@@ -2077,6 +2140,47 @@ def simulate_bandit_vs_static_equal_weight(
 
     for t in range(t_len):
         ret_t = {sid: sleeve_returns[sid][t] for sid in sleeve_ids}
+        b_ts_t = bar_ts_seq[t]
+        a_ts_t = arr_ts_seq[t]
+        d_ts_t = dec_ts_seq[t]
+
+        # 0. Validate causal bar clock BEFORE booking bar returns or mutating vol/DD state!
+        clock_err = router._validate_step_clock(
+            bar_ts_ms=b_ts_t,
+            arrival_ts_ms=a_ts_t,
+            decision_ts_ms=d_ts_t,
+            bar_duration_ms=0,
+        )
+        if clock_err is not None:
+            health_t = sleeve_health[t] if sleeve_health is not None else None
+            vols_placeholder = {sid: math.sqrt(max(ewma_var[sid], cfg.vol_floor * cfg.vol_floor)) for sid in sleeve_ids}
+            dds_placeholder = {sid: 0.0 for sid in sleeve_ids}
+            step_res = router.step(
+                sleeve_returns=ret_t,
+                sleeve_vols=vols_placeholder,
+                sleeve_drawdowns=dds_placeholder,
+                regime_label=regime_labels[t],
+                sleeve_health=health_t,
+                bar_ts_ms=b_ts_t,
+                arrival_ts_ms=a_ts_t,
+                decision_ts_ms=d_ts_t,
+            )
+            last_step = step_res
+            next_bandit_w = step_res.weights
+            bandit_gross.append(0.0)
+            bandit_net.append(0.0)
+            bandit_turns.append(0.0)
+            bandit_costs.append(0.0)
+            bandit_weights_hist.append({sid: 0.0 for sid in sleeve_ids})
+            bandit_enbs.append(0.0)
+            bandit_quarantine_counts.append(len(step_res.quarantined_sleeves))
+            bandit_healthy_counts.append(0)
+            static_gross.append(0.0)
+            static_net.append(0.0)
+            static_turns.append(0.0)
+            static_costs.append(0.0)
+            prev_bandit_w = next_bandit_w
+            continue
 
         # 1. Realize bar t gross return on weights held from t-1 (bar 0 = initial entry, gross = 0)
         if t == 0:
@@ -2142,6 +2246,9 @@ def simulate_bandit_vs_static_equal_weight(
             sleeve_drawdowns=dds_t,
             regime_label=regime_labels[t],
             sleeve_health=health_t,
+            bar_ts_ms=b_ts_t,
+            arrival_ts_ms=a_ts_t,
+            decision_ts_ms=d_ts_t,
         )
         last_step = step_res
         next_bandit_w = step_res.weights

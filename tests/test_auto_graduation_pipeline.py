@@ -13,11 +13,18 @@ import pytest
 
 from apex.fund import auto_graduation_pipeline as agp
 from apex.fund.auto_graduation_pipeline import (
+    DEFAULT_AS_OF_UTC,
+    DEFAULT_OFFLINE_CERT_VERSION,
+    DEFAULT_SIM_ARRIVAL_TS_MS,
+    DEFAULT_SIM_DECISION_TS_MS,
+    DEFAULT_SIM_EVENT_TS_MS,
+    DEFAULT_SIM_EXPIRES_AT_UTC,
     EXECUTION_MODE,
     LIVE_ORDER_CAPABLE,
     PAPER_SHADOW_ONLY,
     GraduationDecision,
     GraduationStage,
+    OwnerApproval,
     StrategyGraduationRecord,
     assert_paper_shadow_only,
     build_graduation_pipeline_summary,
@@ -30,6 +37,42 @@ from apex.fund.auto_graduation_pipeline import (
 )
 
 
+_UNSET = object()
+
+
+def _valid_clock_kwargs() -> dict:
+    return {
+        "data_age_hours": 0.25,
+        "clock_skew_s": 0.0,
+        "event_ts_ms": DEFAULT_SIM_EVENT_TS_MS,
+        "arrival_ts_ms": DEFAULT_SIM_ARRIVAL_TS_MS,
+        "decision_ts_ms": DEFAULT_SIM_DECISION_TS_MS,
+    }
+
+
+def _valid_owner_approval(
+    strategy_id: str,
+    approved_cap_usd: Decimal = Decimal("25000.00"),
+    *,
+    venue: str = "hyperliquid",
+    account: str = "hl_pilot_main",
+    evidence_version: str = "EV_TEST_2026_11_22",
+    expires_at_utc: str = DEFAULT_SIM_EXPIRES_AT_UTC,
+    signoff_ref: str = "SIGNOFF_VERIFIED_01",
+    verified: bool = True,
+) -> OwnerApproval:
+    return OwnerApproval(
+        strategy_id=strategy_id,
+        venue=venue,
+        account=account,
+        approved_cap_usd=approved_cap_usd,
+        evidence_version=evidence_version,
+        expires_at_utc=expires_at_utc,
+        signoff_ref=signoff_ref,
+        verified=verified,
+    )
+
+
 def _make_healthy_returns(n: int = 80, seed: int = 7, mean: float = 0.0009, vol: float = 0.0045) -> List[float]:
     rng = random.Random(seed)
     return [round(mean + (rng.random() + rng.random() - 1.0) * math.sqrt(6.0) * vol, 6) for _ in range(n)]
@@ -39,19 +82,48 @@ def _perfect_record(
     *,
     strategy_id: str = "perfect_engine",
     current_stage: GraduationStage = GraduationStage.TESTNET_VERIFIED,
+    venue: str = "hyperliquid",
+    account: str = "hl_pilot_main",
     owner_signed_approval: bool = False,
     owner_approved_cap_usd: Decimal = Decimal("0.00"),
+    owner_signoff_ref: str = "",
+    owner_approval: object = _UNSET,
     fee_schedule_verified: bool = True,
     forward_days: int = 60,
     testnet_days: int = 21,
     reconciliation_breaks: int = 0,
     daily_returns: tuple = (),
+    dsr: object = 0.97,
+    certification_passed: bool = True,
+    certification_version: str = DEFAULT_OFFLINE_CERT_VERSION,
+    evidence_version: str = "EV_TEST_2026_11_22",
+    include_clocks: bool = True,
 ) -> StrategyGraduationRecord:
+    resolved_approval: OwnerApproval | None
+    resolved_ref = owner_signoff_ref
+    if owner_approval is _UNSET:
+        if owner_signed_approval is True:
+            resolved_ref = owner_signoff_ref or f"SIGNOFF_{strategy_id}"
+            resolved_approval = _valid_owner_approval(
+                strategy_id,
+                approved_cap_usd=owner_approved_cap_usd,
+                venue=venue,
+                account=account,
+                evidence_version=evidence_version,
+                signoff_ref=resolved_ref,
+            )
+        else:
+            resolved_approval = None
+    else:
+        resolved_approval = owner_approval  # type: ignore[assignment]
+
+    clocks = _valid_clock_kwargs() if include_clocks else {}
     return StrategyGraduationRecord(
         strategy_id=strategy_id,
         display_name=f"Perfect {strategy_id}",
         pillar="core_carry_mean_rev",
-        venue="hyperliquid",
+        venue=venue,
+        account=account,
         source_module="apex/fund/hl_shadow.py",
         current_stage=current_stage,
         lookahead_shuffling_passed=True,
@@ -59,7 +131,10 @@ def _perfect_record(
         pbo=0.12,
         crises_survived=7,
         security_audit_passed=True,
-        dsr=0.97,
+        dsr=dsr,  # type: ignore[arg-type]
+        certification_passed=certification_passed,
+        certification_version=certification_version,
+        evidence_version=evidence_version,
         expected_sharpe=1.50,
         fee_model_explicit=True,
         paper_runner_attached=True,
@@ -74,10 +149,13 @@ def _perfect_record(
         fee_schedule_verified=fee_schedule_verified,
         owner_signed_approval=owner_signed_approval,
         owner_approved_cap_usd=owner_approved_cap_usd,
+        owner_signoff_ref=resolved_ref,
+        owner_approval=resolved_approval,
         daily_returns=daily_returns,
         realized_slippage_bps=2.2,
         modeled_slippage_bps=2.0,
         target_weight=0.20,
+        **clocks,
     )
 
 
@@ -137,9 +215,9 @@ def test_decay_sentinel_bit_for_bit_lookahead_prefix_invariance() -> None:
 
     # Direct bit-for-bit equality check on every causal output series up to cutoff t
     cutoff = 40
-    base_res = evaluate_decay_sentinel_causal(returns, 1.4, 2.1, 2.0)
+    base_res = evaluate_decay_sentinel_causal(returns, 1.4, 2.1, 2.0, **_valid_clock_kwargs())
     wild_future = returns[: cutoff + 1] + [(-0.09 if i % 2 == 0 else 0.14) for i in range(len(returns) - cutoff - 1)]
-    mut_res = evaluate_decay_sentinel_causal(wild_future, 1.4, 2.1, 2.0)
+    mut_res = evaluate_decay_sentinel_causal(wild_future, 1.4, 2.1, 2.0, **_valid_clock_kwargs())
 
     assert base_res.cusum_series[: cutoff + 1] == mut_res.cusum_series[: cutoff + 1]
     assert base_res.z_score_series[: cutoff + 1] == mut_res.z_score_series[: cutoff + 1]
@@ -287,6 +365,9 @@ def test_all_stage_promotion_gates_and_staged_ramp_clamping() -> None:
         "pbo_ge_0_50_or_invalid",
         "crises_survived_ne_7",
         "security_audit_not_passed",
+        "dsr_missing",
+        "certification_not_passed",
+        "certification_version_missing",
     }
 
     good_research = StrategyGraduationRecord(
@@ -297,6 +378,9 @@ def test_all_stage_promotion_gates_and_staged_ramp_clamping() -> None:
         pbo=0.49,
         crises_survived=7,
         security_audit_passed=True,
+        dsr=0.92,
+        certification_passed=True,
+        certification_version=DEFAULT_OFFLINE_CERT_VERSION,
     )
     ev_res = evaluate_strategy_graduation(good_research)
     assert ev_res.next_stage == GraduationStage.OFFLINE_CERTIFIED
@@ -338,6 +422,7 @@ def test_all_stage_promotion_gates_and_staged_ramp_clamping() -> None:
             forward_sharpe=0.49,
             max_dd_pct=0.05,
             dd_limit=0.10,
+            **_valid_clock_kwargs(),
         )
     )
     assert ev_pap_hold.next_stage == GraduationStage.PAPER_MARATHON
@@ -359,6 +444,7 @@ def test_all_stage_promotion_gates_and_staged_ramp_clamping() -> None:
             forward_sharpe=0.50,
             max_dd_pct=0.10,
             dd_limit=0.10,
+            **_valid_clock_kwargs(),
         )
     )
     assert ev_pap_pass.next_stage == GraduationStage.TESTNET_VERIFIED
@@ -422,6 +508,7 @@ def test_cusum_regime_breakdown_immediately_triggers_decay_quarantine() -> None:
         realized_slippage_bps=2.1,
         modeled_slippage_bps=2.0,
         dd_limit=0.10,
+        **_valid_clock_kwargs(),
     )
     assert res.quarantine_triggered is True
     assert res.cusum_breached is True
@@ -458,6 +545,7 @@ def test_slippage_drift_and_drawdown_breach_trigger_quarantine() -> None:
         expected_sharpe=1.2,
         realized_slippage_bps=5.2,
         modeled_slippage_bps=2.0,
+        **_valid_clock_kwargs(),
     )
     assert res_slip.quarantine_triggered is True
     assert res_slip.slippage_breached is True
@@ -472,6 +560,7 @@ def test_slippage_drift_and_drawdown_breach_trigger_quarantine() -> None:
         realized_slippage_bps=2.0,
         modeled_slippage_bps=2.0,
         dd_limit=0.10,
+        **_valid_clock_kwargs(),
     )
     assert res_dd.quarantine_triggered is True
     assert res_dd.drawdown_breached is True
@@ -490,6 +579,7 @@ def test_nan_inf_telemetry_fails_closed_with_strict_rfc8259_json(bad_val: float)
         expected_sharpe=1.3,
         realized_slippage_bps=2.0,
         modeled_slippage_bps=2.0,
+        **_valid_clock_kwargs(),
     )
     assert res.quarantine_triggered is True
     assert res.fail_closed_triggered is True
@@ -514,6 +604,7 @@ def test_nan_inf_telemetry_fails_closed_with_strict_rfc8259_json(bad_val: float)
         reconciliation_breaks=0,
         owner_signed_approval=True,
         owner_approved_cap_usd=Decimal("25000.00"),
+        **_valid_clock_kwargs(),
     )
     ev = evaluate_strategy_graduation(bad_rec)
     assert ev.next_stage == GraduationStage.DECAY_QUARANTINED
@@ -530,15 +621,17 @@ def test_nan_inf_telemetry_fails_closed_with_strict_rfc8259_json(bad_val: float)
 
 
 def test_stale_data_clock_skew_and_arrival_latency_fail_closed() -> None:
+    stale_clk = {**_valid_clock_kwargs(), "data_age_hours": 48.1}
     res_stale = evaluate_decay_sentinel_causal(
-        [0.001, 0.001], 1.2, 2.0, 2.0, data_age_hours=48.1
+        [0.001, 0.001], 1.2, 2.0, 2.0, **stale_clk
     )
     assert res_stale.quarantine_triggered is True
     assert res_stale.fail_closed_triggered is True
     assert "telemetry_stale_gt_48h" in res_stale.trigger_reasons
 
+    skew_clk = {**_valid_clock_kwargs(), "clock_skew_s": 5.5}
     res_skew = evaluate_decay_sentinel_causal(
-        [0.001, 0.001], 1.2, 2.0, 2.0, clock_skew_s=5.5
+        [0.001, 0.001], 1.2, 2.0, 2.0, **skew_clk
     )
     assert res_skew.quarantine_triggered is True
     assert "telemetry_clock_skew_gt_5s" in res_skew.trigger_reasons
@@ -548,6 +641,8 @@ def test_stale_data_clock_skew_and_arrival_latency_fail_closed() -> None:
         1.2,
         2.0,
         2.0,
+        data_age_hours=0.1,
+        clock_skew_s=0.0,
         event_ts_ms=1_000,
         arrival_ts_ms=2_500,
         decision_ts_ms=2_000,
@@ -691,6 +786,7 @@ def test_adversarial_edge_cases_and_sleeve_cap_enforcement() -> None:
         realized_slippage_bps=2.2,
         modeled_slippage_bps=2.0,
         dd_limit=0.10,
+        **_valid_clock_kwargs(),
     )
     assert healthy_res.quarantine_triggered is False
     assert healthy_res.status == "HEALTHY"
@@ -702,6 +798,7 @@ def test_adversarial_edge_cases_and_sleeve_cap_enforcement() -> None:
         expected_sharpe=1.0,
         realized_slippage_bps=2.0,
         modeled_slippage_bps=2.0,
+        **_valid_clock_kwargs(),
     )
     assert wipeout_res.quarantine_triggered is True
     assert wipeout_res.drawdown_breached is True
@@ -720,6 +817,7 @@ def test_adversarial_edge_cases_and_sleeve_cap_enforcement() -> None:
         fee_schedule_verified=True,
         owner_signed_approval=True,
         owner_approved_cap_usd=Decimal("25000.00"),
+        **_valid_clock_kwargs(),
     )
     ev_bypass = evaluate_strategy_graduation(bad_audit)
     assert ev_bypass.next_stage == GraduationStage.STAGED_MAINNET_CANDIDATE
@@ -781,3 +879,274 @@ def test_adversarial_edge_cases_and_sleeve_cap_enforcement() -> None:
     assert board.weights["big_live"] == 0.2
     assert board.unallocated_reserve_usd == Decimal("160000.00")
     assert board.budget_conserved is True
+
+
+# ---------------------------------------------------------------------------
+# 8. Audit Finding #1 & Finding #25 Standalone Regression Tests
+# ---------------------------------------------------------------------------
+def test_finding1_boolean_owner_approval_and_unverified_signoff_fail_closed() -> None:
+    """Finding #1: owner_signed_approval=True + empty/unverified/mismatched/expired
+    signoff MUST NEVER return LIVE_ALLOCATED or non-zero live_capital_usd."""
+    # Exact audit repro: staged record with owner_signed_approval=True, $5,000 cap, empty signoff_ref
+    bare_bool_rec = _perfect_record(
+        strategy_id="repro_bare_bool",
+        current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
+        forward_days=42,
+        testnet_days=28,
+        owner_signed_approval=True,
+        owner_approved_cap_usd=Decimal("5000.00"),
+        owner_signoff_ref="",
+        owner_approval=None,
+    )
+    ev_bare = evaluate_strategy_graduation(bare_bool_rec, as_of_utc=DEFAULT_AS_OF_UTC)
+    assert ev_bare.next_stage != GraduationStage.LIVE_ALLOCATED
+    assert ev_bare.next_stage == GraduationStage.STAGED_MAINNET_CANDIDATE
+    assert ev_bare.decision == GraduationDecision.AWAITING_OWNER_SIGNOFF
+    assert ev_bare.recommended_usd_cap == Decimal("0.00")
+    assert ev_bare.live_capital_usd == Decimal("0.00")
+    assert ev_bare.recommended_weight_cap == 0.0
+    assert ev_bare.owner_signed_approval is False
+    assert "owner_approval_artifact_required" in ev_bare.blocking_gates
+    assert "owner_signoff_ref_required" in ev_bare.blocking_gates
+
+    # Structured approval variants that MUST ALL fail closed to AWAITING_OWNER_SIGNOFF / $0.00
+    bad_approvals = [
+        (
+            "empty_signoff_ref",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), signoff_ref="   "),
+            "owner_signoff_ref_required",
+        ),
+        (
+            "unverified_flag",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), verified=False),
+            "owner_approval_not_verified",
+        ),
+        (
+            "strategy_id_mismatch",
+            _valid_owner_approval("other_strategy", Decimal("5000.00")),
+            "owner_approval_strategy_id_mismatch",
+        ),
+        (
+            "venue_mismatch",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), venue="binance"),
+            "owner_approval_venue_mismatch",
+        ),
+        (
+            "empty_venue",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), venue=""),
+            "owner_approval_venue_required",
+        ),
+        (
+            "account_mismatch",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), account="wrong_acct"),
+            "owner_approval_account_mismatch",
+        ),
+        (
+            "evidence_version_mismatch",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), evidence_version="EV_STALE_OLD"),
+            "owner_approval_evidence_version_mismatch",
+        ),
+        (
+            "empty_evidence_version",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), evidence_version=""),
+            "owner_approval_evidence_version_required",
+        ),
+        (
+            "cap_mismatch",
+            _valid_owner_approval("repro_case", Decimal("2500.00")),
+            "owner_approval_cap_mismatch",
+        ),
+        (
+            "expired_strictly_past",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), expires_at_utc="2026-11-21T23:59:59Z"),
+            "owner_approval_expired",
+        ),
+        (
+            "expired_at_boundary_eq_as_of",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), expires_at_utc=DEFAULT_AS_OF_UTC),
+            "owner_approval_expired",
+        ),
+        (
+            "invalid_expires_at",
+            _valid_owner_approval("repro_case", Decimal("5000.00"), expires_at_utc="not-a-timestamp"),
+            "owner_approval_expires_at_invalid",
+        ),
+    ]
+    for label, approval_obj, expected_gate in bad_approvals:
+        rec = _perfect_record(
+            strategy_id="repro_case",
+            current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
+            forward_days=42,
+            testnet_days=28,
+            owner_signed_approval=True,
+            owner_approved_cap_usd=Decimal("5000.00"),
+            owner_signoff_ref="",
+            owner_approval=approval_obj,
+        )
+        ev = evaluate_strategy_graduation(rec, as_of_utc=DEFAULT_AS_OF_UTC)
+        assert ev.next_stage != GraduationStage.LIVE_ALLOCATED, f"{label} bypassed LIVE_ALLOCATED"
+        assert ev.decision == GraduationDecision.AWAITING_OWNER_SIGNOFF, f"{label} wrong decision"
+        assert ev.recommended_usd_cap == Decimal("0.00"), f"{label} non-zero recommended cap"
+        assert ev.live_capital_usd == Decimal("0.00"), f"{label} non-zero live capital"
+        assert expected_gate in ev.blocking_gates, f"{label} missing gate {expected_gate}: {ev.blocking_gates}"
+
+    # An existing LIVE_ALLOCATED strategy with an expired approval MUST be demoted to $0.00
+    expired_live = _perfect_record(
+        strategy_id="expired_live_strat",
+        current_stage=GraduationStage.LIVE_ALLOCATED,
+        forward_days=90,
+        owner_signed_approval=True,
+        owner_approved_cap_usd=Decimal("25000.00"),
+        owner_approval=_valid_owner_approval(
+            "expired_live_strat",
+            Decimal("25000.00"),
+            expires_at_utc="2026-11-20T00:00:00Z",
+        ),
+    )
+    ev_exp_live = evaluate_strategy_graduation(expired_live, as_of_utc=DEFAULT_AS_OF_UTC)
+    assert ev_exp_live.next_stage == GraduationStage.STAGED_MAINNET_CANDIDATE
+    assert ev_exp_live.decision == GraduationDecision.AWAITING_OWNER_SIGNOFF
+    assert ev_exp_live.live_capital_usd == Decimal("0.00")
+    assert "owner_approval_expired" in ev_exp_live.blocking_gates
+
+    # Valid, verified, scope-bound, unexpired approval cleanly promotes with exact cap
+    valid_rec = _perfect_record(
+        strategy_id="valid_approved_strat",
+        current_stage=GraduationStage.STAGED_MAINNET_CANDIDATE,
+        forward_days=42,
+        testnet_days=28,
+        owner_signed_approval=True,
+        owner_approved_cap_usd=Decimal("5000.00"),
+        owner_signoff_ref="SIGNOFF_OK_2026_11",
+        owner_approval=_valid_owner_approval(
+            "valid_approved_strat",
+            Decimal("5000.00"),
+            expires_at_utc=DEFAULT_SIM_EXPIRES_AT_UTC,
+            signoff_ref="SIGNOFF_OK_2026_11",
+            verified=True,
+        ),
+    )
+    ev_ok = evaluate_strategy_graduation(valid_rec, as_of_utc=DEFAULT_AS_OF_UTC)
+    assert ev_ok.next_stage == GraduationStage.LIVE_ALLOCATED
+    assert ev_ok.decision == GraduationDecision.PROMOTE
+    assert ev_ok.recommended_usd_cap == Decimal("5000.00")
+    assert ev_ok.live_capital_usd == Decimal("5000.00")
+    assert ev_ok.owner_signed_approval is True
+
+
+def test_finding25_missing_clocks_and_missing_or_failing_dsr_fail_closed() -> None:
+    """Finding #25: default data_age_hours is None; missing clocks fail closed in sentinel
+    and on all forward stages; missing or failing DSR NEVER passes OFFLINE_CERTIFIED."""
+    # 1. Default StrategyGraduationRecord MUST NOT fabricate data_age_hours=0.0 or clock_skew_s=0.0
+    bare_rec = StrategyGraduationRecord(strategy_id="default_check")
+    assert bare_rec.data_age_hours is None
+    assert bare_rec.clock_skew_s is None
+    assert bare_rec.event_ts_ms is None
+    assert bare_rec.arrival_ts_ms is None
+    assert bare_rec.decision_ts_ms is None
+
+    # 2. Decay sentinel called without explicit clock telemetry MUST fail closed
+    missing_clk_res = evaluate_decay_sentinel_causal(
+        _make_healthy_returns(20, seed=19),
+        expected_sharpe=1.4,
+        realized_slippage_bps=2.0,
+        modeled_slippage_bps=2.0,
+    )
+    assert missing_clk_res.quarantine_triggered is True
+    assert missing_clk_res.fail_closed_triggered is True
+    assert missing_clk_res.recommended_weight == 0.0
+    assert missing_clk_res.recommended_cap_usd == Decimal("0.00")
+    assert "telemetry_missing_data_age" in missing_clk_res.trigger_reasons
+    assert "telemetry_missing_event_ts_ms" in missing_clk_res.trigger_reasons
+    assert "telemetry_missing_arrival_ts_ms" in missing_clk_res.trigger_reasons
+    assert "telemetry_missing_decision_ts_ms" in missing_clk_res.trigger_reasons
+
+    # Partial clock telemetry (e.g. data_age_hours present, timestamps omitted) MUST fail closed
+    partial_clk_res = evaluate_decay_sentinel_causal(
+        _make_healthy_returns(10, seed=21),
+        expected_sharpe=1.4,
+        realized_slippage_bps=2.0,
+        modeled_slippage_bps=2.0,
+        data_age_hours=0.1,
+        clock_skew_s=0.0,
+    )
+    assert partial_clk_res.quarantine_triggered is True
+    assert partial_clk_res.fail_closed_triggered is True
+    assert "telemetry_missing_event_ts_ms" in partial_clk_res.trigger_reasons
+
+    # 3. Missing clock/freshness on ALL four forward stages -> fail-closed DECAY_QUARANTINED ($0.00)
+    for fwd_stage in (
+        GraduationStage.PAPER_MARATHON,
+        GraduationStage.TESTNET_VERIFIED,
+        GraduationStage.STAGED_MAINNET_CANDIDATE,
+        GraduationStage.LIVE_ALLOCATED,
+    ):
+        no_clk_rec = _perfect_record(
+            strategy_id=f"no_clock_{fwd_stage.value.lower()}",
+            current_stage=fwd_stage,
+            owner_signed_approval=True,
+            owner_approved_cap_usd=Decimal("25000.00"),
+            include_clocks=False,
+        )
+        ev_nc = evaluate_strategy_graduation(no_clk_rec, as_of_utc=DEFAULT_AS_OF_UTC)
+        assert ev_nc.next_stage == GraduationStage.DECAY_QUARANTINED, f"{fwd_stage} did not quarantine on missing clock"
+        assert ev_nc.decision == GraduationDecision.DEMOTE_QUARANTINE
+        assert ev_nc.live_capital_usd == Decimal("0.00")
+        assert ev_nc.recommended_usd_cap == Decimal("0.00")
+        assert ev_nc.recommended_weight_cap == 0.0
+        assert "telemetry_missing_data_age" in ev_nc.blocking_gates
+
+    # 4. RESEARCH -> OFFLINE_CERTIFIED MUST reject missing DSR (dsr=None)
+    missing_dsr_rec = StrategyGraduationRecord(
+        strategy_id="res_missing_dsr",
+        current_stage=GraduationStage.RESEARCH,
+        lookahead_shuffling_passed=True,
+        cost_2x_net_sharpe=1.50,
+        pbo=0.15,
+        crises_survived=7,
+        security_audit_passed=True,
+        dsr=None,
+        certification_passed=True,
+        certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+    )
+    ev_no_dsr = evaluate_strategy_graduation(missing_dsr_rec)
+    assert ev_no_dsr.next_stage == GraduationStage.RESEARCH
+    assert ev_no_dsr.decision == GraduationDecision.HOLD
+    assert "dsr_missing" in ev_no_dsr.blocking_gates
+
+    # 5. RESEARCH -> OFFLINE_CERTIFIED MUST reject failing DSR (e.g. dsr=0.45 < 0.90)
+    failing_dsr_rec = StrategyGraduationRecord(
+        strategy_id="res_failing_dsr",
+        current_stage=GraduationStage.RESEARCH,
+        lookahead_shuffling_passed=True,
+        cost_2x_net_sharpe=1.50,
+        pbo=0.15,
+        crises_survived=7,
+        security_audit_passed=True,
+        dsr=0.45,
+        certification_passed=True,
+        certification_version=DEFAULT_OFFLINE_CERT_VERSION,
+    )
+    ev_fail_dsr = evaluate_strategy_graduation(failing_dsr_rec)
+    assert ev_fail_dsr.next_stage == GraduationStage.RESEARCH
+    assert ev_fail_dsr.decision == GraduationDecision.HOLD
+    assert "dsr_lt_0_90" in ev_fail_dsr.blocking_gates
+
+    # 6. RESEARCH -> OFFLINE_CERTIFIED MUST reject missing certification badge/version even with high DSR
+    uncert_rec = StrategyGraduationRecord(
+        strategy_id="res_uncertified",
+        current_stage=GraduationStage.RESEARCH,
+        lookahead_shuffling_passed=True,
+        cost_2x_net_sharpe=1.50,
+        pbo=0.15,
+        crises_survived=7,
+        security_audit_passed=True,
+        dsr=0.96,
+        certification_passed=False,
+        certification_version="",
+    )
+    ev_uncert = evaluate_strategy_graduation(uncert_rec)
+    assert ev_uncert.next_stage == GraduationStage.RESEARCH
+    assert ev_uncert.decision == GraduationDecision.HOLD
+    assert "certification_not_passed" in ev_uncert.blocking_gates
+    assert "certification_version_missing" in ev_uncert.blocking_gates

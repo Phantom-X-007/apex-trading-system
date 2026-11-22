@@ -233,6 +233,14 @@ DELTA_NEUTRAL_PAIR_TYPES: frozenset[str] = frozenset(
         "LST_BASIS_HEDGE",
     }
 )
+# Only same-venue unified-margin opposing pairs can legally receive portfolio-margin relief.
+# CROSS_VENUE_FUNDING_ARB spans separate exchanges -> zero cross-venue margin netting (1.0x IM/MM).
+ELIGIBLE_SAME_VENUE_NETTING_PAIR_TYPES: frozenset[str] = frozenset(
+    {
+        "SPOT_PERP_CARRY",
+        "LST_BASIS_HEDGE",
+    }
+)
 
 # ---------------------------------------------------------------------------
 # Layer 3: Dynamic Regime-Vol Kelly Ratchet Constants
@@ -969,7 +977,15 @@ def evaluate_collateral_pool(
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class MarginLegSpec:
-    """Single portfolio sleeve / position leg evaluated for portfolio-margin netting."""
+    """Single portfolio sleeve / position leg evaluated for venue-local portfolio-margin netting.
+
+    Portfolio-margin offset (`net_margin_factor < 1.0`) is granted ONLY to verified
+    matched opposing exposures (`side=+1` vs `side=-1`, identical `underlying`,
+    identical `(venue, account)` unified margin pool, `unified_margin_eligible=True`,
+    and `pair_type in ELIGIBLE_SAME_VENUE_NETTING_PAIR_TYPES`). Cross-venue legs
+    (`CROSS_VENUE_FUNDING_ARB`), unspecified sides (`side=0`), missing `underlying`,
+    or unmatched excess notional ALWAYS carry full un-offset `1.0x` venue-local IM & MM.
+    """
 
     leg_id: str
     venue: str
@@ -979,12 +995,24 @@ class MarginLegSpec:
     base_initial_margin_rate: float = 0.20
     base_maint_margin_rate: float = 0.10
     net_margin_factor: Optional[float] = None
+    underlying: str = ""
+    side: int = 0
+    account: str = "default"
+    unified_margin_eligible: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.leg_id, str) or not self.leg_id.strip():
             raise ValueError("MarginLegSpec.leg_id must be a non-empty string")
         if not isinstance(self.venue, str) or not self.venue.strip():
             raise ValueError(f"MarginLegSpec({self.leg_id!r}).venue must be a non-empty string")
+        if not isinstance(self.underlying, str):
+            raise ValueError(f"{self.leg_id}.underlying must be str")
+        if not isinstance(self.account, str) or not self.account.strip():
+            raise ValueError(f"{self.leg_id}.account must be a non-empty string")
+        if isinstance(self.side, bool) or not isinstance(self.side, int) or self.side not in (-1, 0, 1):
+            raise ValueError(f"{self.leg_id}.side must be -1, 0, or +1, got {self.side!r}")
+        if not isinstance(self.unified_margin_eligible, bool):
+            raise ValueError(f"{self.leg_id}.unified_margin_eligible must be bool")
         notional = _ensure_non_negative_float(self.notional_usd, f"{self.leg_id}.notional_usd")
         if not isinstance(self.is_delta_neutral_pair, bool):
             raise ValueError(f"{self.leg_id}.is_delta_neutral_pair must be bool")
@@ -1019,6 +1047,8 @@ class MarginLegSpec:
 
         object.__setattr__(self, "leg_id", self.leg_id.strip())
         object.__setattr__(self, "venue", self.venue.strip().lower())
+        object.__setattr__(self, "underlying", self.underlying.strip().upper())
+        object.__setattr__(self, "account", self.account.strip().lower())
         object.__setattr__(self, "notional_usd", notional)
         object.__setattr__(self, "base_initial_margin_rate", im_r)
         object.__setattr__(self, "base_maint_margin_rate", mm_r)
@@ -1026,7 +1056,7 @@ class MarginLegSpec:
 
 @dataclass(frozen=True)
 class PortfolioMarginReport:
-    """Layer 2 portfolio-margin netting, liquidation cushion & venue concentration report."""
+    """Layer 2 venue-local portfolio-margin netting, liquidation cushion & venue concentration report."""
 
     execution_mode: str
     live_order_capable: bool
@@ -1052,6 +1082,13 @@ class PortfolioMarginReport:
     venue_cap_req: float
     compliant: bool
     alerts: Tuple[str, ...]
+    verified_matched_notional_usd: Decimal = Decimal("0.00")
+    unmatched_dn_claim_notional_usd: Decimal = Decimal("0.00")
+    venue_collateral_usd: Dict[str, float] = field(default_factory=dict)
+    venue_net_initial_margin_usd: Dict[str, float] = field(default_factory=dict)
+    venue_net_maint_margin_usd: Dict[str, float] = field(default_factory=dict)
+    venue_margin_buffers: Dict[str, float] = field(default_factory=dict)
+    min_venue_margin_buffer: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_safe(
@@ -1063,6 +1100,8 @@ class PortfolioMarginReport:
                 "requested_gross_notional_usd": float(self.requested_gross_notional_usd),
                 "approved_gross_notional_usd": float(self.approved_gross_notional_usd),
                 "delta_neutral_notional_usd": float(self.delta_neutral_notional_usd),
+                "verified_matched_notional_usd": float(self.verified_matched_notional_usd),
+                "unmatched_dn_claim_notional_usd": float(self.unmatched_dn_claim_notional_usd),
                 "directional_notional_usd": float(self.directional_notional_usd),
                 "gross_initial_margin_usd": float(self.gross_initial_margin_usd),
                 "net_initial_margin_usd": float(self.net_initial_margin_usd),
@@ -1070,6 +1109,7 @@ class PortfolioMarginReport:
                 "net_maint_margin_usd": float(self.net_maint_margin_usd),
                 "liquidation_cushion_usd": float(self.liquidation_cushion_usd),
                 "margin_buffer_ratio": _clean_float(self.margin_buffer_ratio, 6),
+                "min_venue_margin_buffer": _clean_float(self.min_venue_margin_buffer, 6),
                 "min_maint_margin_buffer_req": _clean_float(self.min_maint_margin_buffer_req, 4),
                 "capital_efficiency_multiplier": _clean_float(self.capital_efficiency_multiplier, 4),
                 "effective_net_margin_factor": _clean_float(self.effective_net_margin_factor, 4),
@@ -1077,6 +1117,10 @@ class PortfolioMarginReport:
                 "max_recycled_gross_leverage": _clean_float(self.max_recycled_gross_leverage, 4),
                 "venue_exposures_usd": {k: _clean_float(v, 2) for k, v in sorted(self.venue_exposures_usd.items())},
                 "venue_shares": {k: _clean_float(v, 6) for k, v in sorted(self.venue_shares.items())},
+                "venue_collateral_usd": {k: _clean_float(v, 2) for k, v in sorted(self.venue_collateral_usd.items())},
+                "venue_net_initial_margin_usd": {k: _clean_float(v, 2) for k, v in sorted(self.venue_net_initial_margin_usd.items())},
+                "venue_net_maint_margin_usd": {k: _clean_float(v, 2) for k, v in sorted(self.venue_net_maint_margin_usd.items())},
+                "venue_margin_buffers": {k: _clean_float(v, 6) for k, v in sorted(self.venue_margin_buffers.items())},
                 "max_venue_share": _clean_float(self.max_venue_share, 6),
                 "venue_cap_req": _clean_float(self.venue_cap_req, 4),
                 "compliant": bool(self.compliant),
@@ -1085,17 +1129,110 @@ class PortfolioMarginReport:
         )
 
 
+def _allocate_venue_collateral(
+    effective_margin_usd: Decimal,
+    venue_weights: Mapping[str, float],
+) -> Dict[str, Decimal]:
+    """Partition total effective margin into exact cent-conserving venue-local collateral."""
+    total_dec = _q_usd(max(_DEC_ZERO, effective_margin_usd))
+    sorted_venues = sorted(str(vn).strip().lower() for vn in venue_weights.keys())
+    if not sorted_venues or total_dec <= _DEC_ZERO:
+        return {vn: _DEC_ZERO.quantize(_DEC_CENT) for vn in sorted_venues}
+
+    alloc: Dict[str, Decimal] = {}
+    assigned = _DEC_ZERO
+    for vn in sorted_venues[:-1]:
+        w_dec = _to_decimal(venue_weights[vn], f"venue_weights[{vn!r}]")
+        part = _q_usd(total_dec * w_dec)
+        alloc[vn] = max(_DEC_ZERO.quantize(_DEC_CENT), part)
+        assigned += alloc[vn]
+    last_vn = sorted_venues[-1]
+    alloc[last_vn] = _q_usd(max(_DEC_ZERO, total_dec - assigned))
+
+    # Defensive overshoot shave guaranteeing sum(alloc.values()) <= total_dec
+    overshoot = sum(alloc.values(), _DEC_ZERO) - total_dec
+    if overshoot > _DEC_ZERO:
+        for vn in reversed(sorted_venues):
+            if overshoot <= _DEC_ZERO:
+                break
+            shave = min(alloc[vn], overshoot)
+            alloc[vn] = _q_usd(alloc[vn] - shave)
+            overshoot -= shave
+    return alloc
+
+
+def _project_venue_concentration(
+    leg_list: Sequence[MarginLegSpec],
+    notionals: Sequence[float],
+    venue_cap: float,
+) -> Tuple[List[float], bool, bool]:
+    """Shrink over-concentrated venues strictly downward to satisfy `venue_share <= venue_cap`.
+
+    Returns `(adjusted_notionals, breached, insufficient_diversification)`.
+    """
+    out = [float(x) for x in notionals]
+    tot_g = sum(out)
+    if tot_g <= _EPS:
+        return out, False, False
+
+    venue_exp: Dict[str, float] = {}
+    for leg, n_usd in zip(leg_list, out):
+        if n_usd > _EPS:
+            venue_exp[leg.venue] = venue_exp.get(leg.venue, 0.0) + n_usd
+    if not venue_exp:
+        return out, False, False
+
+    max_share = max(val / tot_g for val in venue_exp.values())
+    if max_share <= venue_cap + 1e-9:
+        return out, False, False
+
+    if len(venue_exp) * venue_cap < 1.0 - 1e-9:
+        return [0.0 for _ in out], True, True
+
+    cur_v = dict(venue_exp)
+    for _ in range(32):
+        tot_v = sum(cur_v.values())
+        if tot_v <= _EPS:
+            break
+        over = [vn for vn, val in cur_v.items() if val > venue_cap * tot_v + 1e-9]
+        if not over:
+            break
+        non_over_sum = sum(val for vn, val in cur_v.items() if vn not in over)
+        denom = 1.0 - len(over) * venue_cap
+        if denom <= 1e-9:
+            break
+        target_tot = non_over_sum / denom
+        cap_amt = venue_cap * target_tot
+        for vn in over:
+            cur_v[vn] = min(cur_v[vn], cap_amt)
+
+    for idx, leg in enumerate(leg_list):
+        raw_v = venue_exp.get(leg.venue, 0.0)
+        if raw_v > _EPS:
+            out[idx] = out[idx] * (cur_v[leg.venue] / raw_v)
+    return out, True, False
+
+
 def compute_portfolio_margin_offset(
     effective_margin_usd: Union[float, int, Decimal, str],
     legs: Sequence[MarginLegSpec],
     *,
+    venue_collateral_usd: Optional[Mapping[str, Union[float, int, Decimal, str]]] = None,
     default_net_margin_factor: float = DEFAULT_NET_MARGIN_FACTOR,
     min_maint_margin_buffer: float = MIN_MAINT_MARGIN_BUFFER,
     max_single_venue_share: float = MAX_SINGLE_VENUE_CONCENTRATION,
     auto_scale_to_limits: bool = True,
     live: bool = False,
 ) -> PortfolioMarginReport:
-    """Compute Layer 2 portfolio-margin offset, freed margin, liquidation cushion, and venue caps."""
+    """Compute Layer 2 venue-local portfolio-margin offset, liquidation cushion, and venue caps.
+
+    Enforces zero cross-venue margin netting:
+      - IM and MM are computed strictly per venue against that venue's local collateral.
+      - Portfolio-margin relief (`net_margin_factor < 1.0`) is granted ONLY to verified
+        matched opposing exposures (`side=+1` vs `side=-1`, same `underlying`, same
+        `(venue, account)` unified margin pool, `pair_type in ELIGIBLE_SAME_VENUE_NETTING_PAIR_TYPES`).
+      - `CROSS_VENUE_FUNDING_ARB`, single-sided, or unmatched legs ALWAYS carry full `1.0x` IM & MM.
+    """
     _assert_paper_shadow_only(live)
 
     eff_margin_dec = _q_usd(_to_decimal(effective_margin_usd, "effective_margin_usd"))
@@ -1126,11 +1263,29 @@ def compute_portfolio_margin_offset(
         if not isinstance(leg, MarginLegSpec):
             raise ValueError(f"Expected MarginLegSpec, got {type(leg).__name__}")
 
+    explicit_venue_coll: Optional[Dict[str, Decimal]] = None
+    if venue_collateral_usd is not None:
+        explicit_venue_coll = {}
+        for k, v in venue_collateral_usd.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"venue_collateral_usd key must be non-empty str, got {k!r}")
+            vn = k.strip().lower()
+            v_dec = _q_usd(_to_decimal(v, f"venue_collateral_usd[{k!r}]"))
+            if v_dec < _DEC_ZERO:
+                raise ValueError(f"venue_collateral_usd[{k!r}] must be >= 0, got {v!r}")
+            explicit_venue_coll[vn] = v_dec
+        if sum(explicit_venue_coll.values(), _DEC_ZERO) > eff_margin_dec + _DEC_CENT:
+            raise ValueError(
+                "Sum of venue_collateral_usd exceeds total effective_margin_usd "
+                f"({sum(explicit_venue_coll.values(), _DEC_ZERO)} > {eff_margin_dec})"
+            )
+
     alerts: List[str] = []
     req_gross = sum(leg.notional_usd for leg in leg_list)
 
     if req_gross <= _EPS:
         zero_c = _DEC_ZERO.quantize(_DEC_CENT)
+        v_coll_map = {k: float(v) for k, v in sorted(explicit_venue_coll.items())} if explicit_venue_coll else {}
         return PortfolioMarginReport(
             execution_mode=EXECUTION_MODE,
             live_order_capable=LIVE_ORDER_CAPABLE,
@@ -1156,14 +1311,44 @@ def compute_portfolio_margin_offset(
             venue_cap_req=venue_cap,
             compliant=eff_margin_dec > _DEC_ZERO,
             alerts=tuple(alerts),
+            verified_matched_notional_usd=zero_c,
+            unmatched_dn_claim_notional_usd=zero_c,
+            venue_collateral_usd=v_coll_map,
+            venue_net_initial_margin_usd={},
+            venue_net_maint_margin_usd={},
+            venue_margin_buffers={},
+            min_venue_margin_buffer=1.0 if eff_margin_dec > _DEC_ZERO else 0.0,
         )
 
-    # Raw venue exposure shares
+    # Resolve strict per-venue local collateral (never pool collateral across exchanges)
+    active_venues = sorted({leg.venue for leg in leg_list if leg.notional_usd > _EPS})
+    local_coll_dec: Dict[str, Decimal] = {}
+    if explicit_venue_coll is not None:
+        local_coll_dec.update(explicit_venue_coll)
+        for vn in active_venues:
+            if vn not in local_coll_dec:
+                local_coll_dec[vn] = _DEC_ZERO.quantize(_DEC_CENT)
+                if "UNFUNDED_VENUE_EXPOSURE" not in alerts:
+                    alerts.append("UNFUNDED_VENUE_EXPOSURE")
+    else:
+        equal_w = {vn: 1.0 / float(len(active_venues)) for vn in active_venues}
+        local_coll_dec = _allocate_venue_collateral(eff_margin_dec, equal_w)
+
+    # Detect unbacked cross-venue netting claims upfront
+    if any(
+        leg.is_delta_neutral_pair
+        and leg.pair_type == "CROSS_VENUE_FUNDING_ARB"
+        and leg.notional_usd > _EPS
+        for leg in leg_list
+    ):
+        alerts.append("CROSS_VENUE_MARGIN_NETTING_DENIED")
+
+    # Step 1: Single-venue concentration check & fail-closed trim
+    leg_notionals = [leg.notional_usd for leg in leg_list]
     venue_raw: Dict[str, float] = {}
     for leg in leg_list:
         venue_raw[leg.venue] = venue_raw.get(leg.venue, 0.0) + leg.notional_usd
 
-    leg_notionals = [leg.notional_usd for leg in leg_list]
     venue_cap_breached = False
     max_raw_share = max(v / req_gross for v in venue_raw.values())
     if max_raw_share > venue_cap + 1e-9:
@@ -1172,83 +1357,220 @@ def compute_portfolio_margin_offset(
         if len(venue_raw) * venue_cap < 1.0 - 1e-9:
             alerts.append("INSUFFICIENT_VENUE_DIVERSIFICATION")
         if auto_scale_to_limits:
-            # Fail-closed trim of over-concentrated venues. If >= ceil(1/venue_cap)
-            # venues exist, iteratively project onto {v_i <= venue_cap * sum(v)}.
-            if len(venue_raw) * venue_cap >= 1.0 - 1e-9:
-                cur_v = dict(venue_raw)
-                for _ in range(32):
-                    tot_v = sum(cur_v.values())
-                    if tot_v <= _EPS:
-                        break
-                    over = [vn for vn, val in cur_v.items() if val > venue_cap * tot_v + 1e-9]
-                    if not over:
-                        break
-                    non_over_sum = sum(val for vn, val in cur_v.items() if vn not in over)
-                    # Solve: k * cap * T = T - non_over_sum => T = non_over_sum / (1 - k*cap)
-                    denom = 1.0 - len(over) * venue_cap
-                    if denom <= 1e-9:
-                        break
-                    target_tot = non_over_sum / denom
-                    cap_amt = venue_cap * target_tot
-                    for vn in over:
-                        cur_v[vn] = min(cur_v[vn], cap_amt)
-                # Scale each leg in trimmed venues proportionally
-                for idx, leg in enumerate(leg_list):
-                    raw_v = venue_raw[leg.venue]
-                    if raw_v > _EPS:
-                        leg_notionals[idx] = leg.notional_usd * (cur_v[leg.venue] / raw_v)
-            else:
-                # Structurally impossible to satisfy single-venue cap with so few venues:
-                # fail closed by scaling exposure to 0.
-                leg_notionals = [0.0 for _ in leg_list]
+            leg_notionals, _, _ = _project_venue_concentration(leg_list, leg_notionals, venue_cap)
 
-    # Compute margin on venue-adjusted legs
+    # Step 2: Verified same-venue matched opposing exposure & venue-local IM/MM calculation
     eff_margin_f = float(eff_margin_dec)
 
-    def _calc_margin_totals(notionals: Sequence[float]) -> Tuple[float, float, float, float, float, float]:
+    def _calc_margin_breakdown(
+        notionals: Sequence[float],
+    ) -> Tuple[
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        float,
+        Dict[str, float],
+        Dict[str, float],
+        Dict[str, float],
+    ]:
+        # Group ONLY eligible same-venue unified-margin pairs by (venue, account, underlying)
+        group_long: Dict[Tuple[str, str, str], float] = {}
+        group_short: Dict[Tuple[str, str, str], float] = {}
+        eligible_flags: List[bool] = []
+        for leg, n_usd in zip(leg_list, notionals):
+            elig = bool(
+                n_usd > _EPS
+                and leg.is_delta_neutral_pair
+                and leg.pair_type in ELIGIBLE_SAME_VENUE_NETTING_PAIR_TYPES
+                and leg.unified_margin_eligible
+                and bool(leg.underlying)
+                and leg.side in (-1, 1)
+            )
+            eligible_flags.append(elig)
+            if elig:
+                gkey = (leg.venue, leg.account, leg.underlying)
+                if leg.side == 1:
+                    group_long[gkey] = group_long.get(gkey, 0.0) + n_usd
+                else:
+                    group_short[gkey] = group_short.get(gkey, 0.0) + n_usd
+
         tot_g = 0.0
-        dn_n = 0.0
+        verified_dn_n = 0.0
+        unmatched_dn_n = 0.0
         dir_n = 0.0
         im_g = 0.0
         im_n = 0.0
         mm_n = 0.0
-        for leg, n_usd in zip(leg_list, notionals):
+        v_gross: Dict[str, float] = {}
+        v_im_n: Dict[str, float] = {}
+        v_mm_n: Dict[str, float] = {}
+
+        for leg, n_usd, elig in zip(leg_list, notionals, eligible_flags):
             tot_g += n_usd
-            factor = max(MIN_NET_MARGIN_FACTOR, def_nmf if leg.net_margin_factor is None else leg.net_margin_factor) if leg.is_delta_neutral_pair else 1.0
-            if leg.is_delta_neutral_pair:
-                dn_n += n_usd
+            v_gross[leg.venue] = v_gross.get(leg.venue, 0.0) + n_usd
+            if elig:
+                gkey = (leg.venue, leg.account, leg.underlying)
+                l_sum = group_long.get(gkey, 0.0)
+                s_sum = group_short.get(gkey, 0.0)
+                matched_side = min(l_sum, s_sum)
+                side_sum = l_sum if leg.side == 1 else s_sum
+                if matched_side > _EPS and side_sum > _EPS:
+                    matched_n = n_usd * (matched_side / side_sum)
+                    unmatched_n = max(0.0, n_usd - matched_n)
+                    factor = max(
+                        MIN_NET_MARGIN_FACTOR,
+                        def_nmf if leg.net_margin_factor is None else leg.net_margin_factor,
+                    )
+                else:
+                    matched_n = 0.0
+                    unmatched_n = n_usd
+                    factor = 1.0
             else:
-                dir_n += n_usd
-            im_g += n_usd * leg.base_initial_margin_rate
-            im_n += n_usd * leg.base_initial_margin_rate * factor
-            mm_n += n_usd * leg.base_maint_margin_rate * factor
-        return tot_g, dn_n, dir_n, im_g, im_n, mm_n
+                matched_n = 0.0
+                unmatched_n = n_usd
+                factor = 1.0
 
-    tot_g, dn_n, dir_n, im_g, im_n, mm_n = _calc_margin_totals(leg_notionals)
+            verified_dn_n += matched_n
+            dir_n += unmatched_n
+            if leg.is_delta_neutral_pair and unmatched_n > _EPS:
+                unmatched_dn_n += unmatched_n
 
-    # Check maintenance margin buffer (>= 30%) and initial margin solvency (IM_net <= M_eff)
+            leg_im_g = n_usd * leg.base_initial_margin_rate
+            leg_im_n = (
+                matched_n * leg.base_initial_margin_rate * factor
+                + unmatched_n * leg.base_initial_margin_rate
+            )
+            leg_mm_n = (
+                matched_n * leg.base_maint_margin_rate * factor
+                + unmatched_n * leg.base_maint_margin_rate
+            )
+
+            im_g += leg_im_g
+            im_n += leg_im_n
+            mm_n += leg_mm_n
+            v_im_n[leg.venue] = v_im_n.get(leg.venue, 0.0) + leg_im_n
+            v_mm_n[leg.venue] = v_mm_n.get(leg.venue, 0.0) + leg_mm_n
+
+        return tot_g, verified_dn_n, unmatched_dn_n, dir_n, im_g, im_n, mm_n, v_gross, v_im_n, v_mm_n
+
+    (
+        tot_g,
+        dn_n,
+        unmatched_dn_n,
+        dir_n,
+        im_g,
+        im_n,
+        mm_n,
+        v_gross,
+        v_im_n,
+        v_mm_n,
+    ) = _calc_margin_breakdown(leg_notionals)
+
+    if unmatched_dn_n > 1e-6:
+        alerts.append("UNMATCHED_DELTA_NEUTRAL_EXPOSURE")
+
+    # Step 3: Per-venue local IM/MM solvency + maintenance buffer (>= 30%) enforcement
     max_allowed_mm = (1.0 - min_buf) * eff_margin_f
-    margin_scale = 1.0
     margin_breached = False
+    venue_margin_breached = False
+    venue_scales: Dict[str, float] = {}
+
+    for vn, vg in v_gross.items():
+        if vg <= _EPS:
+            venue_scales[vn] = 1.0
+            continue
+        v_coll = float(local_coll_dec.get(vn, _DEC_ZERO))
+        v_max_mm = (1.0 - min_buf) * v_coll
+        v_im = v_im_n.get(vn, 0.0)
+        v_mm = v_mm_n.get(vn, 0.0)
+        v_scale = 1.0
+        if v_coll <= _EPS:
+            venue_margin_breached = True
+            margin_breached = True
+            v_scale = 0.0
+        else:
+            if v_mm > v_max_mm + 1e-9:
+                venue_margin_breached = True
+                margin_breached = True
+                v_scale = min(v_scale, v_max_mm / v_mm)
+            if v_im > v_coll + 1e-9:
+                venue_margin_breached = True
+                margin_breached = True
+                v_scale = min(v_scale, v_coll / v_im)
+        venue_scales[vn] = max(0.0, min(1.0, v_scale))
+
+    global_scale = 1.0
     if eff_margin_f <= _EPS and tot_g > _EPS:
         margin_breached = True
-        margin_scale = 0.0
+        global_scale = 0.0
     else:
         if mm_n > max_allowed_mm + 1e-9:
             margin_breached = True
-            margin_scale = min(margin_scale, max_allowed_mm / mm_n)
+            global_scale = min(global_scale, max_allowed_mm / mm_n)
         if im_n > eff_margin_f + 1e-9:
             margin_breached = True
-            margin_scale = min(margin_scale, eff_margin_f / im_n)
+            global_scale = min(global_scale, eff_margin_f / im_n)
 
+    if venue_margin_breached:
+        alerts.append("VENUE_LOCAL_MARGIN_BREACH")
     if margin_breached:
         alerts.append("MARGIN_BUFFER_BREACH")
         if auto_scale_to_limits:
-            margin_scale = max(0.0, min(1.0, margin_scale))
-            leg_notionals = [x * margin_scale for x in leg_notionals]
-            tot_g, dn_n, dir_n, im_g, im_n, mm_n = _calc_margin_totals(leg_notionals)
+            leg_notionals = [
+                n_usd * venue_scales.get(leg.venue, 1.0)
+                for leg, n_usd in zip(leg_list, leg_notionals)
+            ]
+            # Re-project single-venue concentration cap strictly downward if local scaling skewed shares
+            leg_notionals, post_v_breach, post_insuff = _project_venue_concentration(
+                leg_list, leg_notionals, venue_cap
+            )
+            if post_v_breach and "VENUE_CONCENTRATION_CAP_BREACH" not in alerts:
+                alerts.append("VENUE_CONCENTRATION_CAP_BREACH")
+            if post_insuff and "INSUFFICIENT_VENUE_DIVERSIFICATION" not in alerts:
+                alerts.append("INSUFFICIENT_VENUE_DIVERSIFICATION")
 
-    # Post-scaling venue exposures & shares
+            (
+                tot_g,
+                dn_n,
+                unmatched_dn_n,
+                dir_n,
+                im_g,
+                im_n,
+                mm_n,
+                v_gross,
+                v_im_n,
+                v_mm_n,
+            ) = _calc_margin_breakdown(leg_notionals)
+
+            # Final defensive aggregate clamp (never exceeds total effective margin)
+            agg_scale = 1.0
+            if eff_margin_f <= _EPS and tot_g > _EPS:
+                agg_scale = 0.0
+            else:
+                if mm_n > max_allowed_mm + 1e-9:
+                    agg_scale = min(agg_scale, max_allowed_mm / mm_n)
+                if im_n > eff_margin_f + 1e-9:
+                    agg_scale = min(agg_scale, eff_margin_f / im_n)
+            if agg_scale < 1.0 - 1e-12:
+                agg_scale = max(0.0, min(1.0, agg_scale))
+                leg_notionals = [x * agg_scale for x in leg_notionals]
+                (
+                    tot_g,
+                    dn_n,
+                    unmatched_dn_n,
+                    dir_n,
+                    im_g,
+                    im_n,
+                    mm_n,
+                    v_gross,
+                    v_im_n,
+                    v_mm_n,
+                ) = _calc_margin_breakdown(leg_notionals)
+
+    # Post-scaling venue exposures, shares, local margin & buffers
     post_venue_exp: Dict[str, float] = {}
     for leg, n_usd in zip(leg_list, leg_notionals):
         post_venue_exp[leg.venue] = post_venue_exp.get(leg.venue, 0.0) + n_usd
@@ -1257,10 +1579,30 @@ def compute_portfolio_margin_offset(
     }
     post_max_venue_share = max(post_venue_shares.values(), default=0.0)
 
+    venue_coll_out: Dict[str, float] = {
+        vn: float(local_coll_dec.get(vn, _DEC_ZERO)) for vn in sorted(set(local_coll_dec.keys()) | set(post_venue_exp.keys()))
+    }
+    venue_im_out: Dict[str, float] = {vn: v_im_n.get(vn, 0.0) for vn in sorted(post_venue_exp.keys())}
+    venue_mm_out: Dict[str, float] = {vn: v_mm_n.get(vn, 0.0) for vn in sorted(post_venue_exp.keys())}
+    venue_buffers: Dict[str, float] = {}
+    active_post_venues: List[str] = []
+    for vn, exp_val in sorted(post_venue_exp.items()):
+        v_coll = venue_coll_out.get(vn, 0.0)
+        v_mm = venue_mm_out.get(vn, 0.0)
+        if exp_val > _EPS:
+            active_post_venues.append(vn)
+            if v_coll > _EPS:
+                venue_buffers[vn] = (v_coll - v_mm) / v_coll
+            else:
+                venue_buffers[vn] = -1.0 if v_mm > _EPS else 0.0
+        else:
+            venue_buffers[vn] = 1.0 if v_coll > _EPS else 0.0
+
     # Exact Decimal monetary outputs
     req_gross_dec = _q_usd(_to_decimal(req_gross, "req_gross"))
     app_gross_dec = _q_usd(_to_decimal(tot_g, "approved_gross"))
     dn_dec = _q_usd(_to_decimal(dn_n, "dn_notional"))
+    unmatched_dn_dec = _q_usd(_to_decimal(unmatched_dn_n, "unmatched_dn_notional"))
     dir_dec = _q_usd(max(_DEC_ZERO, app_gross_dec - dn_dec))
     im_g_dec = _q_usd(_to_decimal(im_g, "im_gross"))
     im_n_dec = _q_usd(_to_decimal(im_n, "im_net"))
@@ -1268,14 +1610,19 @@ def compute_portfolio_margin_offset(
     mm_n_dec = _q_usd(_to_decimal(mm_n, "mm_net"))
     cushion_dec = _q_usd(eff_margin_dec - mm_n_dec)
 
-    buf_ratio = float(cushion_dec / eff_margin_dec) if eff_margin_dec > _DEC_ZERO else 0.0
+    agg_buf_ratio = float(cushion_dec / eff_margin_dec) if eff_margin_dec > _DEC_ZERO else 0.0
+    min_venue_buf = (
+        min(venue_buffers[vn] for vn in active_post_venues)
+        if active_post_venues
+        else (1.0 if eff_margin_dec > _DEC_ZERO else 0.0)
+    )
+    buf_ratio = min(agg_buf_ratio, min_venue_buf)
+
     cap_eff = (im_g / im_n) if im_n > _EPS else 1.0
-    # Bound capital efficiency cleanly against hard 1 / MIN_NET_MARGIN_FACTOR ceiling
     cap_eff = min(cap_eff, 1.0 / MIN_NET_MARGIN_FACTOR)
     eff_nmf = (im_n / im_g) if im_g > _EPS else 1.0
     applied_scale = (tot_g / req_gross) if req_gross > _EPS else 0.0
 
-    # Maximum sustainable recycled gross leverage on this leg mix keeping buffer >= min_buf & IM <= M_eff
     if tot_g > _EPS and eff_margin_f > _EPS:
         mm_per_gross = mm_n / tot_g
         im_per_gross = im_n / tot_g
@@ -1285,11 +1632,26 @@ def compute_portfolio_margin_offset(
     else:
         max_recycled_lev = 0.0
 
+    all_venues_locally_solvent = all(
+        venue_im_out[vn] <= venue_coll_out[vn] + 0.01
+        and venue_buffers[vn] >= min_buf - 1e-6
+        for vn in active_post_venues
+    )
+    dedup_alerts = tuple(dict.fromkeys(alerts))
     compliant = (
-        buf_ratio >= min_buf - 1e-6
+        all_venues_locally_solvent
+        and buf_ratio >= min_buf - 1e-6
         and im_n_dec <= eff_margin_dec + _DEC_CENT
         and (tot_g <= _EPS or post_max_venue_share <= venue_cap + 1e-6)
-        and (not venue_cap_breached or (auto_scale_to_limits and post_max_venue_share <= venue_cap + 1e-6 and "INSUFFICIENT_VENUE_DIVERSIFICATION" not in alerts))
+        and (
+            not venue_cap_breached
+            or (
+                auto_scale_to_limits
+                and post_max_venue_share <= venue_cap + 1e-6
+                and "INSUFFICIENT_VENUE_DIVERSIFICATION" not in dedup_alerts
+            )
+        )
+        and ("INSUFFICIENT_VENUE_DIVERSIFICATION" not in dedup_alerts)
         and (not margin_breached or auto_scale_to_limits)
     )
 
@@ -1317,7 +1679,14 @@ def compute_portfolio_margin_offset(
         max_venue_share=post_max_venue_share,
         venue_cap_req=venue_cap,
         compliant=compliant,
-        alerts=tuple(alerts),
+        alerts=dedup_alerts,
+        verified_matched_notional_usd=dn_dec,
+        unmatched_dn_claim_notional_usd=unmatched_dn_dec,
+        venue_collateral_usd=venue_coll_out,
+        venue_net_initial_margin_usd=venue_im_out,
+        venue_net_maint_margin_usd=venue_mm_out,
+        venue_margin_buffers=venue_buffers,
+        min_venue_margin_buffer=min_venue_buf,
     )
 
 
@@ -2083,24 +2452,52 @@ def _build_multi_venue_legs(
     gross_notional_usd: float,
     cfg: RecyclerSimConfig,
 ) -> List[MarginLegSpec]:
-    """Split proposed gross notional across venues (each <= 35%) into DN + directional legs."""
+    """Split proposed gross notional across venues (each <= 35%) into verified matched
+    same-venue opposing delta-neutral pairs plus directional legs.
+    """
     legs: List[MarginLegSpec] = []
     dn_frac = cfg.delta_neutral_share
     dir_frac = 1.0 - dn_frac
-    dn_types = ("SPOT_PERP_CARRY", "CROSS_VENUE_FUNDING_ARB", "LST_BASIS_HEDGE")
+    same_venue_dn_specs = (
+        ("SPOT_PERP_CARRY", "BTC"),
+        ("LST_BASIS_HEDGE", "ETH"),
+    )
     for idx, (venue, v_weight) in enumerate(sorted(cfg.venue_weights.items())):
         v_notional = gross_notional_usd * float(v_weight)
+        acct = f"{venue}_unified"
         if dn_frac > 0.0 and v_notional > 0.0:
+            pair_type, underlying = same_venue_dn_specs[idx % len(same_venue_dn_specs)]
+            half_dn = 0.5 * v_notional * dn_frac
             legs.append(
                 MarginLegSpec(
-                    leg_id=f"{venue}_dn",
+                    leg_id=f"{venue}_dn_long",
                     venue=venue,
-                    notional_usd=v_notional * dn_frac,
+                    notional_usd=half_dn,
                     is_delta_neutral_pair=True,
-                    pair_type=dn_types[idx % len(dn_types)],
+                    pair_type=pair_type,
                     base_initial_margin_rate=cfg.base_initial_margin_rate,
                     base_maint_margin_rate=cfg.base_maint_margin_rate,
                     net_margin_factor=cfg.net_margin_factor,
+                    underlying=underlying,
+                    side=1,
+                    account=acct,
+                    unified_margin_eligible=True,
+                )
+            )
+            legs.append(
+                MarginLegSpec(
+                    leg_id=f"{venue}_dn_short",
+                    venue=venue,
+                    notional_usd=half_dn,
+                    is_delta_neutral_pair=True,
+                    pair_type=pair_type,
+                    base_initial_margin_rate=cfg.base_initial_margin_rate,
+                    base_maint_margin_rate=cfg.base_maint_margin_rate,
+                    net_margin_factor=cfg.net_margin_factor,
+                    underlying=underlying,
+                    side=-1,
+                    account=acct,
+                    unified_margin_eligible=True,
                 )
             )
         if dir_frac > 0.0 and v_notional > 0.0:
@@ -2113,9 +2510,80 @@ def _build_multi_venue_legs(
                     pair_type="DIRECTIONAL",
                     base_initial_margin_rate=cfg.base_initial_margin_rate,
                     base_maint_margin_rate=cfg.base_maint_margin_rate,
+                    underlying="BTC",
+                    side=1,
+                    account=acct,
+                    unified_margin_eligible=True,
                 )
             )
     return legs
+
+
+def _validate_market_bar_causal(
+    bar: CausalMarketBar,
+    *,
+    decision_ts_ms: int,
+    prev_bar_ts_ms: Optional[int],
+    max_staleness_ms: int,
+) -> Tuple[bool, Tuple[str, ...]]:
+    """Fail-closed clock, arrival-latency, monotonicity, and finite-price gate BEFORE any PnL booking."""
+    issues: List[str] = []
+    if (
+        isinstance(bar.bar_ts_ms, bool)
+        or not isinstance(bar.bar_ts_ms, int)
+        or bar.bar_ts_ms <= 0
+        or isinstance(bar.bar_duration_ms, bool)
+        or not isinstance(bar.bar_duration_ms, int)
+        or bar.bar_duration_ms <= 0
+        or isinstance(bar.arrival_ts_ms, bool)
+        or not isinstance(bar.arrival_ts_ms, int)
+        or bar.arrival_ts_ms <= 0
+        or isinstance(decision_ts_ms, bool)
+        or not isinstance(decision_ts_ms, int)
+        or decision_ts_ms <= 0
+    ):
+        issues.append("UNKNOWN_TIMESTAMP")
+        return False, tuple(issues)
+
+    bar_avail_ts = bar.bar_ts_ms + bar.bar_duration_ms
+    if bar.arrival_ts_ms < bar_avail_ts:
+        issues.extend(["UNKNOWN_TIMESTAMP", "ARRIVAL_BEFORE_BAR_CLOSE"])
+    if prev_bar_ts_ms is not None and bar.bar_ts_ms <= prev_bar_ts_ms:
+        issues.extend(["UNKNOWN_TIMESTAMP", "NON_MONOTONIC_TIMESTAMP"])
+    eff_arr_ts = max(bar_avail_ts, bar.arrival_ts_ms)
+    if eff_arr_ts > decision_ts_ms:
+        issues.extend(["UNKNOWN_TIMESTAMP", "UNARRIVED_FUTURE_BAR"])
+    elif (decision_ts_ms - bar_avail_ts) > max_staleness_ms:
+        issues.extend(["UNKNOWN_TIMESTAMP", "STALE_BAR_DATA"])
+
+    # Verify finite prices/rates in case dataclass immutability was bypassed
+    for val, positive_only in (
+        (bar.base_alpha_return, False),
+        (bar.base_alpha_turnover, False),
+        (bar.realized_vol_ann, True),
+        (bar.usdc_peg, True),
+        (bar.tbill_peg, True),
+        (bar.susde_peg, True),
+        (bar.wsteth_peg, True),
+        (bar.susde_apy, False),
+        (bar.tbill_apy, False),
+        (bar.wsteth_staking_apy, False),
+        (bar.wsteth_hedge_funding_apy, False),
+        (bar.borrow_spread_apy, False),
+    ):
+        if isinstance(val, bool) or val is None or not isinstance(val, (int, float, Decimal)):
+            issues.append("INVALID_BAR_DATA")
+            break
+        fv = float(val)
+        if not math.isfinite(fv) or (positive_only and fv <= 0.0):
+            issues.append("INVALID_BAR_DATA")
+            break
+    if not issues and (float(bar.base_alpha_turnover) < 0.0 or float(bar.borrow_spread_apy) < 0.0):
+        issues.append("INVALID_BAR_DATA")
+
+    if issues:
+        return False, tuple(dict.fromkeys(issues))
+    return True, ()
 
 
 def simulate_recycled_portfolio(
@@ -2131,6 +2599,10 @@ def simulate_recycled_portfolio(
 
     Exact Decimal (`ROUND_HALF_UP`) equity accounting guarantees cent-level
     conservation: `starting_capital + sum(daily_pnl_usd) == ending_equity_usd`.
+    All bar clock, arrival-latency (`arrival_ts_ms <= decision_ts_ms`),
+    monotonicity, staleness, and finite-price checks run BEFORE any mark-to-market,
+    accrual, or PnL booking so unarrived/stale bars book EXACT $0.00 return and
+    carry forward the last verified equity bit-for-bit unchanged.
     """
     _assert_paper_shadow_only(live)
 
@@ -2165,6 +2637,7 @@ def simulate_recycled_portfolio(
     collateral_apy_series: List[float] = []
     ratchet_state_series: List[str] = []
     daily_turnover_series: List[float] = []
+    stale_series: List[bool] = []
 
     depeg_guard_days = 0
     risk_halt_days = 0
@@ -2176,8 +2649,36 @@ def simulate_recycled_portfolio(
     for t, bar in enumerate(bars):
         if not isinstance(bar, CausalMarketBar):
             raise ValueError(f"bars[{t}] must be a CausalMarketBar")
-        dec_ts = int(decision_ts_series[t]) if decision_ts_series is not None else int(bar.arrival_ts_ms)
+        dec_ts = _ensure_int(decision_ts_series[t], f"decision_ts_series[{t}]") if decision_ts_series is not None else int(bar.arrival_ts_ms)
         prev_eq_dec = equity_dec
+
+        # 0. STRICT CAUSAL CLOCK & DATA GATE BEFORE ANY MARK-TO-MARKET, ACCRUAL, OR PNL BOOKING!
+        bar_valid, _bar_issues = _validate_market_bar_causal(
+            bar,
+            decision_ts_ms=dec_ts,
+            prev_bar_ts_ms=prev_bar_ts,
+            max_staleness_ms=config.max_staleness_ms,
+        )
+        if not bar_valid:
+            # Fail closed: book ZERO return/accrual/cost from unarrived/stale/invalid bar,
+            # carry forward exact last verified equity & valuation unchanged!
+            risk_halt_days += 1
+            timestamp_halt_days += 1
+            zero_pnl = _DEC_ZERO.quantize(_DEC_CENT)
+            equity_curve_usd.append(float(prev_eq_dec))
+            daily_pnl_usd_exact.append(str(zero_pnl))
+            gross_returns.append(0.0)
+            net_returns.append(0.0)
+            target_vol_series.append(0.0)
+            leverage_series.append(0.0)
+            margin_buffer_series.append(1.0 if prev_eq_dec > _DEC_ZERO else 0.0)
+            collateral_apy_series.append(0.0)
+            ratchet_state_series.append("UNKNOWN_TIMESTAMP_HALT")
+            daily_turnover_series.append(0.0)
+            stale_series.append(True)
+            held_leverage = 0.0
+            prev_ratchet_state = "UNKNOWN_TIMESTAMP_HALT"
+            continue
 
         # 1. Realize bar t collateral yield + depeg shock + alpha return on positions held from t-1
         if t > 0 and prev_eq_dec > _DEC_ZERO:
@@ -2289,7 +2790,7 @@ def simulate_recycled_portfolio(
         if "UNKNOWN_TIMESTAMP" in ratchet.alerts:
             timestamp_halt_days += 1
 
-        # 3. Layer 1 + Layer 2 margin sizing for bar t+1 (strict >= 30% buffer & <= 35% venue cap)
+        # 3. Layer 1 + Layer 2 venue-local margin sizing for bar t+1 (strict >= 30% buffer & <= 35% venue cap)
         if pre_rebal_eq_dec > _DEC_ZERO:
             next_coll = evaluate_collateral_pool(
                 pre_rebal_eq_dec,
@@ -2313,9 +2814,11 @@ def simulate_recycled_portfolio(
             )
             proposed_gross = float(pre_rebal_eq_dec) * ratchet.leverage_scalar
             legs = _build_multi_venue_legs(proposed_gross, config)
+            venue_coll_t = _allocate_venue_collateral(next_coll.effective_margin_usd, config.venue_weights)
             pm_rep = compute_portfolio_margin_offset(
                 next_coll.effective_margin_usd,
                 legs,
+                venue_collateral_usd=venue_coll_t,
                 default_net_margin_factor=config.net_margin_factor,
                 min_maint_margin_buffer=config.min_maint_margin_buffer,
                 max_single_venue_share=config.max_single_venue_share,
@@ -2367,6 +2870,7 @@ def simulate_recycled_portfolio(
         collateral_apy_series.append(_clean_float(coll_apy_t, 6))
         ratchet_state_series.append(ratchet.ratchet_state)
         daily_turnover_series.append(_clean_float(ongoing_turn + rebal_turn, 6))
+        stale_series.append(False)
 
         held_leverage = next_leverage
         prev_ratchet_state = ratchet.ratchet_state
@@ -2418,6 +2922,9 @@ def simulate_recycled_portfolio(
             "depeg_guard_days": int(depeg_guard_days),
             "risk_halt_days": int(risk_halt_days),
             "timestamp_halt_days": int(timestamp_halt_days),
+            "stale": bool(timestamp_halt_days > 0),
+            "stale_bar_count": int(timestamp_halt_days),
+            "stale_series": stale_series,
             "equity_curve_usd": equity_curve_usd,
             "daily_pnl_usd_exact": daily_pnl_usd_exact,
             "gross_returns": gross_returns,
@@ -2915,9 +3422,12 @@ def run_seven_crisis_stress(
 
         # Stressed maintenance margin under crisis margin expansion (stressed_mm_mult)
         legs = _build_multi_venue_legs(gross_notional, config)
+        post_eff_dec = _q_usd(_to_decimal(max(post_eff_margin, 0.0), "post_eff_margin"))
+        venue_coll_sc = _allocate_venue_collateral(post_eff_dec, config.venue_weights)
         pm = compute_portfolio_margin_offset(
-            max(post_eff_margin, 0.0),
+            post_eff_dec,
             legs,
+            venue_collateral_usd=venue_coll_sc,
             default_net_margin_factor=config.net_margin_factor,
             min_maint_margin_buffer=config.min_maint_margin_buffer,
             max_single_venue_share=config.max_single_venue_share,
@@ -3079,9 +3589,11 @@ def build_recycler_summary(
 
     # Layer 2 snapshot at 3.5x gross recycled notional across 4 venues (each <= 35%)
     sample_legs = _build_multi_venue_legs(start_cap * 3.5, base_cfg)
+    sample_venue_coll = _allocate_venue_collateral(coll_snapshot.effective_margin_usd, base_cfg.venue_weights)
     pm_snapshot = compute_portfolio_margin_offset(
         coll_snapshot.effective_margin_usd,
         sample_legs,
+        venue_collateral_usd=sample_venue_coll,
         default_net_margin_factor=base_cfg.net_margin_factor,
         min_maint_margin_buffer=base_cfg.min_maint_margin_buffer,
         max_single_venue_share=base_cfg.max_single_venue_share,
