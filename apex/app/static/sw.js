@@ -20,7 +20,7 @@ const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated:
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
 let updatedAt = 0;                       // when this worker took over or saw the PC serve a changed page
 
-const bodyOf = async (r) => { try { return r && typeof r.clone === "function" ? await r.clone().text() : null; } catch (e) { return null; } };
+const bodyOf = async (r) => { try { if (!r) return null; const c = typeof r.clone === "function" ? r.clone() : r; return typeof c.text === "function" ? await c.text() : (typeof c.body === "string" ? c.body : null); } catch (e) { return null; } };
 const hasAuthTokenMeta = (html) => typeof html === "string" && /<meta\b[^>]*\bname\s*=\s*["']?apex-token["']?/i.test(html);
 const offline = () => new Response("<!doctype html><meta name=color-scheme content=dark><body style='background:#060706;color:#e8ecdf;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0'>APEX can't reach the PC right now. Check the PC is on and try again.", { headers: { "Content-Type": "text/html; charset=utf-8" } });
 
