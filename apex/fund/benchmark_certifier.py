@@ -1,0 +1,2637 @@
+"""APEX Wave 11 — Institutional Benchmark Certification, AUM Capacity Scaling & Multi-Stress Verification Engine.
+
+Why this module exists:
+- Provides a deterministic, pure-stdlib, fail-closed institutional certification engine for APEX
+  strategies and multi-sleeve stacks before promotion to shadow/paper or pilot evaluation.
+- Quantifies real-world scalability via an Almgren-Chriss square-root temporary + permanent
+  market-impact model across institutional AUM tiers ($100k -> $1M -> $10M -> $50M -> $250M)
+  and solves exact closed-form `breakeven_aum_usd` where net Sharpe drops below 1.0.
+- Stress-tests execution cost sensitivity at 1.0x / 1.5x / 2.0x / 3.0x slippage + fee shocks
+  with exact `cost_breakeven_mult`.
+- Evaluates institutional tail forensics (exact Historical VaR/CVaR 95% & 99%, Ulcer Index,
+  Max Drawdown, Max Drawdown Duration in bars, Omega, Calmar, Sortino, Skewness, Excess Kurtosis),
+  Bailey & Lopez de Prado PSR/DSR against the firm trial registry (N=320, sigma_SR=0.91),
+  Meucci Principal-Component Effective Number of Bets (ENB), and 7-crisis shock survival.
+- Enforces docs/GROUND_TRUTH.md (§0, §6) fail-closed mandates: lookahead/future-perturbation
+  failure, NaN/Inf inputs, unverified live-order paths, negative 2x-cost returns, or unproven
+  headline Sharpe >= 3.0 automatically force FAIL or CONDITIONAL caps regardless of headline Sharpe.
+- Seals every CertificationReport with a deterministic SHA-256 tamper-evident fingerprint over
+  canonical RFC-8259 strict JSON (`allow_nan=False`).
+
+Safety boundaries (docs/GROUND_TRUTH.md §0, §4, §5, §6):
+- Pure Python standard library only (`math`, `statistics`, `decimal`, `hashlib`, `json`,
+  `dataclasses`, `datetime`, `typing`).
+- 100% offline: zero network calls, zero disk writes, zero signing, zero live order paths.
+- Hard execution guard: `EXECUTION_MODE_GUARD = "PAPER_SHADOW_ONLY"`.
+- Passing offline certification NEVER authorizes real money or live order submission.
+- Formal mathematical specification: `docs/pending/BENCHMARK_CERTIFICATION_SPEC.md`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
+import hashlib
+import json
+import math
+import statistics
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+# --------------------------------------------------------------------------- Constants
+EXECUTION_MODE_GUARD: str = "PAPER_SHADOW_ONLY"
+CERTIFICATION_SCHEMA_VERSION: str = "APEX_BENCHMARK_CERT_V1"
+CERTIFICATION_DOMAIN_TAG: str = "APEX_WAVE11_BENCHMARK_CERT_V1"
+PREVIEW_MODE_TAG: str = "OFFLINE_CERTIFICATION_PREVIEW"
+
+ANNUALIZATION_PERIODS_CRYPTO: int = 365
+DEFAULT_FIRM_TRIALS: int = 320  # Matches apex/trials.py REGISTRY_TRIALS without external import
+DEFAULT_FIRM_SR_SD: float = 0.91  # Matches apex/hl_edge.py FIRM_SR_SD (GROUND_TRUTH.md §5)
+EULER_GAMMA: float = 0.5772156649015329
+
+DEFAULT_AUM_TIERS_USD: Tuple[float, ...] = (
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    50_000_000.0,
+    250_000_000.0,
+)
+DEFAULT_COST_MULTIPLIERS: Tuple[float, ...] = (1.0, 1.5, 2.0, 3.0)
+DEFAULT_TARGET_SHARPE_BREAKEVEN: float = 1.0
+
+DEFAULT_BASE_FEE_BP: float = 4.5  # Hyperliquid base perp taker fee (GROUND_TRUTH.md §1.1)
+DEFAULT_HALF_SPREAD_BP: float = 1.5
+DEFAULT_BASE_SLIPPAGE_BP: float = 2.0  # Top-10 HL slippage baseline (GROUND_TRUTH.md §1.1)
+DEFAULT_IMPACT_Y_TEMP: float = 0.50
+DEFAULT_IMPACT_Y_PERM: float = 0.20
+
+MAX_FINITE_RATIO: float = 100.0
+MAX_CAPACITY_AUM_USD: float = 1_000_000_000_000.0
+_EPS: float = 1e-15
+_STD_NORM = statistics.NormalDist(0.0, 1.0)
+_DEC_Q4 = Decimal("0.0001")
+_DEC_Q6 = Decimal("0.000001")
+_DEC_ZERO = Decimal("0")
+_DEC_HUNDRED = Decimal("100")
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+CANONICAL_CRISIS_SCENARIOS: Tuple[str, ...] = (
+    "black_thursday_2020",
+    "may_2021_liquidation_crash",
+    "luna_ust_contagion_2022",
+    "ftx_venue_insolvency_2022",
+    "usdc_depeg_2023",
+    "yen_carry_shock_2024",
+    "hl_adl_cascade_2025",
+)
+
+FLAGSHIP_STACK_IDS: Tuple[str, ...] = (
+    "hl_core",
+    "stack_core",
+    "stack_combo",
+    "apex_all_weather_superstack",
+    "apex_prime_v3",
+)
+
+PILLAR_ORDER: Tuple[str, ...] = (
+    "causal_integrity",
+    "execution_cost_resilience",
+    "aum_capacity_scaling",
+    "tail_risk_drawdown",
+    "crisis_shock_survival",
+    "factor_orthogonality_enb",
+    "dsr_pbo_discipline",
+    "oms_kill_switch_safety",
+    "data_freshness_fail_closed",
+    "cryptographic_auditability",
+)
+
+PILLAR_NAMES: Dict[str, str] = {
+    "causal_integrity": "Causal Integrity",
+    "execution_cost_resilience": "Execution Cost Resilience (1x/2x/3x)",
+    "aum_capacity_scaling": "AUM Capacity Scaling ($100k-$250M)",
+    "tail_risk_drawdown": "Tail Risk CVaR 99% & Drawdown Duration",
+    "crisis_shock_survival": "7-Crisis Shock Survival",
+    "factor_orthogonality_enb": "Factor Orthogonality / ENB",
+    "dsr_pbo_discipline": "Deflated Sharpe & PBO Discipline",
+    "oms_kill_switch_safety": "OMS Kill-Switch & Reconciliation Safety",
+    "data_freshness_fail_closed": "Data Freshness / Fail-Closed Discipline",
+    "cryptographic_auditability": "Cryptographic Auditability",
+}
+
+# Exact decimal pillar weights summing to Decimal("1.00")
+PILLAR_WEIGHTS: Dict[str, Decimal] = {
+    "causal_integrity": Decimal("0.12"),
+    "execution_cost_resilience": Decimal("0.12"),
+    "aum_capacity_scaling": Decimal("0.10"),
+    "tail_risk_drawdown": Decimal("0.10"),
+    "crisis_shock_survival": Decimal("0.10"),
+    "factor_orthogonality_enb": Decimal("0.08"),
+    "dsr_pbo_discipline": Decimal("0.12"),
+    "oms_kill_switch_safety": Decimal("0.10"),
+    "data_freshness_fail_closed": Decimal("0.08"),
+    "cryptographic_auditability": Decimal("0.08"),
+}
+
+assert sum(PILLAR_WEIGHTS.values(), _DEC_ZERO) == Decimal("1.00"), "PILLAR_WEIGHTS must sum to 1.00"
+
+
+# --------------------------------------------------------------------------- Validation & Canonical Helpers
+def _ensure_finite_float(value: Any, name: str) -> float:
+    """Strictly validate a finite real scalar (rejecting bool, None, NaN, ±Inf)."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{name} must be finite (no NaN/Inf), got {value!r}")
+        out = float(value)
+    else:
+        try:
+            out = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a finite real number, got {value!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite (no NaN/Inf), got {value!r}")
+    return 0.0 if out == 0.0 else out
+
+
+def _ensure_positive_float(value: Any, name: str) -> float:
+    out = _ensure_finite_float(value, name)
+    if out <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {out!r}")
+    return out
+
+
+def _ensure_non_negative_float(value: Any, name: str) -> float:
+    out = _ensure_finite_float(value, name)
+    if out < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {out!r}")
+    return out
+
+
+def _ensure_unit_interval(value: Any, name: str) -> float:
+    out = _ensure_finite_float(value, name)
+    if out < 0.0 or out > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {out!r}")
+    return out
+
+
+def _ensure_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    return value
+
+
+def _ensure_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return value
+
+
+def _ensure_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {type(value).__name__}: {value!r}")
+    return value
+
+
+def _ensure_finite_sequence(values: Sequence[Any], name: str, min_len: int = 1) -> Tuple[float, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError(f"{name} must be a sequence of finite numbers")
+    if len(values) < min_len:
+        raise ValueError(f"{name} must contain at least {min_len} element(s), got {len(values)}")
+    out = tuple(_ensure_finite_float(v, f"{name}[{idx}]") for idx, v in enumerate(values))
+    return out
+
+
+def _validate_utc_iso_timestamp(ts: str, name: str = "as_of_utc") -> str:
+    if not isinstance(ts, str) or not ts.strip():
+        raise ValueError(f"{name} must be a non-empty ISO-8601 UTC timestamp string")
+    raw = ts.strip()
+    parsed_str = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(parsed_str)
+    except ValueError as exc:
+        raise ValueError(f"{name} is not a valid ISO-8601 timestamp: {ts!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clean_round(value: float, digits: int = 6) -> float:
+    v = _ensure_finite_float(value, "value")
+    r = round(v, digits)
+    return 0.0 if r == 0.0 else r
+
+
+def _to_decimal(value: Union[float, int, Decimal, str], name: str = "value") -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, int):
+        dec = Decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        dec = Decimal(str(value))
+    elif isinstance(value, str):
+        try:
+            dec = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} is not a valid decimal: {value!r}") from exc
+    else:
+        raise ValueError(f"{name} has unsupported numeric type: {type(value).__name__}")
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return dec
+
+
+def _clamp_score(value: float) -> float:
+    v = _ensure_finite_float(value, "score")
+    if v < 0.0:
+        return 0.0
+    if v > 100.0:
+        return 100.0
+    return _clean_round(v, 4)
+
+
+def _linear_scale(value: float, low_val: float, high_val: float, low_pts: float, high_pts: float) -> float:
+    """Linearly interpolate score points between (low_val -> low_pts) and (high_val -> high_pts)."""
+    if low_val == high_val:
+        return high_pts if value >= high_val else low_pts
+    if low_val < high_val:
+        if value <= low_val:
+            return low_pts
+        if value >= high_val:
+            return high_pts
+        frac = (value - low_val) / (high_val - low_val)
+        return low_pts + frac * (high_pts - low_pts)
+    # Inverted scale (lower value is better, e.g., drawdown / CVaR / correlation)
+    if value >= low_val:
+        return low_pts
+    if value <= high_val:
+        return high_pts
+    frac = (low_val - value) / (low_val - high_val)
+    return low_pts + frac * (high_pts - low_pts)
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively convert to strict RFC-8259 JSON-safe primitives, rejecting NaN/Inf."""
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        return obj
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal in JSON output: {obj!r}")
+        f = float(obj)
+        return 0.0 if f == 0.0 else f
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in JSON output: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, str):
+        return obj
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return _sanitize_json(obj.to_dict())
+    if isinstance(obj, Mapping):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(x) for x in obj]
+    raise TypeError(f"Unsupported type for strict JSON serialization: {type(obj).__name__}")
+
+
+def _strict_json_dumps(obj: Any, *, indent: Optional[int] = None) -> str:
+    clean = _sanitize_json(obj)
+    if indent is None:
+        return json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return json.dumps(clean, sort_keys=True, indent=indent, ensure_ascii=True, allow_nan=False)
+
+
+# --------------------------------------------------------------------------- Dataclasses
+@dataclass(frozen=True)
+class StrategyBenchmarkInput:
+    """Complete fail-closed input contract for certifying a strategy or multi-sleeve stack."""
+
+    strategy_id: str
+    returns: Tuple[float, ...]
+    display_name: str = ""
+    archetype: str = "multi_sleeve"
+    periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO
+    as_of_utc: str = "2026-11-22T00:00:00Z"
+    execution_mode: str = EXECUTION_MODE_GUARD
+
+    # Cost & AUM capacity scaling parameters
+    annual_turnover: float = 36.5
+    base_fee_bp: float = DEFAULT_BASE_FEE_BP
+    half_spread_bp: float = DEFAULT_HALF_SPREAD_BP
+    base_slippage_bp: float = DEFAULT_BASE_SLIPPAGE_BP
+    returns_are_net_of_base_costs: bool = True
+    effective_adv_usd: float = 500_000_000.0
+    asset_daily_vol: float = 0.04
+    impact_y_temp: float = DEFAULT_IMPACT_Y_TEMP
+    impact_y_perm: float = DEFAULT_IMPACT_Y_PERM
+    aum_tiers_usd: Tuple[float, ...] = DEFAULT_AUM_TIERS_USD
+    cost_multipliers: Tuple[float, ...] = DEFAULT_COST_MULTIPLIERS
+    target_sharpe_breakeven: float = DEFAULT_TARGET_SHARPE_BREAKEVEN
+
+    # Pillar 1: Causal Integrity
+    lookahead_shuffle_passed: bool = True
+    future_perturbation_passed: bool = True
+    arrival_latency_modeled: bool = True
+    day_late_sharpe: Optional[float] = None
+
+    # Pillar 2: Execution Realism
+    no_mid_fills_verified: bool = True
+
+    # Pillar 5: 7-Crisis Shock Survival (positive fractional loss in [0.0, 1.0] per canonical crisis)
+    crisis_drawdowns: Mapping[str, float] = field(default_factory=dict)
+
+    # Pillar 6: Factor Orthogonality / ENB
+    effective_num_bets: float = 1.0
+    max_pairwise_corr: float = 0.0
+    btc_beta_abs: float = 0.10
+    sleeve_returns: Optional[Mapping[str, Sequence[float]]] = None
+    sleeve_weights: Optional[Mapping[str, float]] = None
+
+    # Pillar 7: DSR & PBO Discipline
+    n_trials: int = DEFAULT_FIRM_TRIALS
+    firm_sr_sd: float = DEFAULT_FIRM_SR_SD
+    pbo: float = 0.15
+    purged_cv_embargo_verified: bool = True
+    holdout_sharpe: Optional[float] = None
+    trade_count: int = 200
+
+    # Pillar 8: OMS Kill-Switch & Reconciliation Safety
+    live_order_path_verified: bool = True
+    idempotent_cloid_verified: bool = True
+    reconciliation_verified: bool = True
+    kill_switch_verified: bool = True
+    reductions_never_blocked: bool = True
+    paper_live_separation_verified: bool = True
+
+    # Pillar 9: Data Freshness / Fail-Closed Discipline
+    data_age_hours: float = 1.0
+    max_data_age_hours: float = 48.0
+    clock_skew_seconds: float = 0.2
+    max_clock_skew_seconds: float = 5.0
+    nan_inf_guard_verified: bool = True
+    closed_bar_only_verified: bool = True
+    schema_hash_verified: bool = True
+
+    # Pillar 10: Cryptographic Auditability
+    hash_chain_ledger_verified: bool = True
+    deterministic_replay_verified: bool = True
+    registry_trial_logged: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.strategy_id, str) or not self.strategy_id.strip():
+            raise ValueError("strategy_id must be a non-empty string")
+        object.__setattr__(self, "strategy_id", self.strategy_id.strip())
+
+        disp = self.display_name.strip() if isinstance(self.display_name, str) and self.display_name.strip() else self.strategy_id
+        object.__setattr__(self, "display_name", disp)
+
+        if not isinstance(self.archetype, str) or not self.archetype.strip():
+            raise ValueError("archetype must be a non-empty string")
+        object.__setattr__(self, "archetype", self.archetype.strip())
+
+        clean_returns = _ensure_finite_sequence(self.returns, "returns", min_len=1)
+        object.__setattr__(self, "returns", clean_returns)
+
+        object.__setattr__(self, "periods_per_year", _ensure_positive_int(self.periods_per_year, "periods_per_year"))
+        object.__setattr__(self, "as_of_utc", _validate_utc_iso_timestamp(self.as_of_utc, "as_of_utc"))
+
+        if not isinstance(self.execution_mode, str) or not self.execution_mode.strip():
+            raise ValueError("execution_mode must be a non-empty string")
+        object.__setattr__(self, "execution_mode", self.execution_mode.strip())
+
+        object.__setattr__(self, "annual_turnover", _ensure_non_negative_float(self.annual_turnover, "annual_turnover"))
+        object.__setattr__(self, "base_fee_bp", _ensure_non_negative_float(self.base_fee_bp, "base_fee_bp"))
+        object.__setattr__(self, "half_spread_bp", _ensure_non_negative_float(self.half_spread_bp, "half_spread_bp"))
+        object.__setattr__(self, "base_slippage_bp", _ensure_non_negative_float(self.base_slippage_bp, "base_slippage_bp"))
+        object.__setattr__(self, "returns_are_net_of_base_costs", _ensure_bool(self.returns_are_net_of_base_costs, "returns_are_net_of_base_costs"))
+        object.__setattr__(self, "effective_adv_usd", _ensure_positive_float(self.effective_adv_usd, "effective_adv_usd"))
+        object.__setattr__(self, "asset_daily_vol", _ensure_non_negative_float(self.asset_daily_vol, "asset_daily_vol"))
+        object.__setattr__(self, "impact_y_temp", _ensure_non_negative_float(self.impact_y_temp, "impact_y_temp"))
+        object.__setattr__(self, "impact_y_perm", _ensure_non_negative_float(self.impact_y_perm, "impact_y_perm"))
+
+        tiers = _ensure_finite_sequence(self.aum_tiers_usd, "aum_tiers_usd", min_len=1)
+        for idx, t in enumerate(tiers):
+            if t <= 0.0:
+                raise ValueError(f"aum_tiers_usd[{idx}] must be > 0, got {t!r}")
+        object.__setattr__(self, "aum_tiers_usd", tuple(sorted(tiers)))
+
+        mults = _ensure_finite_sequence(self.cost_multipliers, "cost_multipliers", min_len=1)
+        for idx, m in enumerate(mults):
+            if m < 0.0:
+                raise ValueError(f"cost_multipliers[{idx}] must be >= 0, got {m!r}")
+        object.__setattr__(self, "cost_multipliers", tuple(sorted(mults)))
+
+        object.__setattr__(self, "target_sharpe_breakeven", _ensure_finite_float(self.target_sharpe_breakeven, "target_sharpe_breakeven"))
+
+        for bool_field in (
+            "lookahead_shuffle_passed",
+            "future_perturbation_passed",
+            "arrival_latency_modeled",
+            "no_mid_fills_verified",
+            "purged_cv_embargo_verified",
+            "live_order_path_verified",
+            "idempotent_cloid_verified",
+            "reconciliation_verified",
+            "kill_switch_verified",
+            "reductions_never_blocked",
+            "paper_live_separation_verified",
+            "nan_inf_guard_verified",
+            "closed_bar_only_verified",
+            "schema_hash_verified",
+            "hash_chain_ledger_verified",
+            "deterministic_replay_verified",
+            "registry_trial_logged",
+        ):
+            object.__setattr__(self, bool_field, _ensure_bool(getattr(self, bool_field), bool_field))
+
+        if self.day_late_sharpe is not None:
+            object.__setattr__(self, "day_late_sharpe", _ensure_finite_float(self.day_late_sharpe, "day_late_sharpe"))
+        if self.holdout_sharpe is not None:
+            object.__setattr__(self, "holdout_sharpe", _ensure_finite_float(self.holdout_sharpe, "holdout_sharpe"))
+
+        if not isinstance(self.crisis_drawdowns, Mapping):
+            raise ValueError("crisis_drawdowns must be a mapping of scenario_id -> fractional loss in [0, 1]")
+        clean_crises: Dict[str, float] = {}
+        for k, v in sorted(self.crisis_drawdowns.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"crisis_drawdowns key must be a non-empty string, got {k!r}")
+            clean_crises[k.strip()] = _ensure_unit_interval(v, f"crisis_drawdowns[{k!r}]")
+        object.__setattr__(self, "crisis_drawdowns", clean_crises)
+
+        enb = _ensure_finite_float(self.effective_num_bets, "effective_num_bets")
+        if enb < 1.0:
+            raise ValueError(f"effective_num_bets must be >= 1.0, got {enb!r}")
+        object.__setattr__(self, "effective_num_bets", enb)
+
+        object.__setattr__(self, "max_pairwise_corr", _ensure_unit_interval(self.max_pairwise_corr, "max_pairwise_corr"))
+        object.__setattr__(self, "btc_beta_abs", _ensure_non_negative_float(self.btc_beta_abs, "btc_beta_abs"))
+
+        if self.sleeve_returns is not None:
+            if not isinstance(self.sleeve_returns, Mapping) or len(self.sleeve_returns) == 0:
+                raise ValueError("sleeve_returns must be a non-empty mapping when provided")
+            clean_sr: Dict[str, Tuple[float, ...]] = {}
+            expected_len: Optional[int] = None
+            for k, seq in sorted(self.sleeve_returns.items(), key=lambda kv: str(kv[0])):
+                vals = _ensure_finite_sequence(seq, f"sleeve_returns[{k!r}]", min_len=2)
+                if expected_len is None:
+                    expected_len = len(vals)
+                elif len(vals) != expected_len:
+                    raise ValueError(
+                        f"sleeve_returns[{k!r}] length {len(vals)} != expected {expected_len}"
+                    )
+                clean_sr[str(k)] = vals
+            object.__setattr__(self, "sleeve_returns", clean_sr)
+
+        if self.sleeve_weights is not None:
+            if not isinstance(self.sleeve_weights, Mapping) or len(self.sleeve_weights) == 0:
+                raise ValueError("sleeve_weights must be a non-empty mapping when provided")
+            clean_sw = {
+                str(k): _ensure_finite_float(v, f"sleeve_weights[{k!r}]")
+                for k, v in sorted(self.sleeve_weights.items(), key=lambda kv: str(kv[0]))
+            }
+            object.__setattr__(self, "sleeve_weights", clean_sw)
+
+        object.__setattr__(self, "n_trials", _ensure_positive_int(self.n_trials, "n_trials"))
+        object.__setattr__(self, "firm_sr_sd", _ensure_non_negative_float(self.firm_sr_sd, "firm_sr_sd"))
+        object.__setattr__(self, "pbo", _ensure_unit_interval(self.pbo, "pbo"))
+        object.__setattr__(self, "trade_count", _ensure_non_negative_int(self.trade_count, "trade_count"))
+
+        object.__setattr__(self, "data_age_hours", _ensure_non_negative_float(self.data_age_hours, "data_age_hours"))
+        object.__setattr__(self, "max_data_age_hours", _ensure_positive_float(self.max_data_age_hours, "max_data_age_hours"))
+        object.__setattr__(self, "clock_skew_seconds", _ensure_non_negative_float(self.clock_skew_seconds, "clock_skew_seconds"))
+        object.__setattr__(self, "max_clock_skew_seconds", _ensure_positive_float(self.max_clock_skew_seconds, "max_clock_skew_seconds"))
+
+    @property
+    def baseline_oneway_cost_bp(self) -> float:
+        return _clean_round(self.base_fee_bp + self.half_spread_bp + self.base_slippage_bp, 6)
+
+    @property
+    def impact_y_total(self) -> float:
+        return _clean_round(self.impact_y_temp + self.impact_y_perm, 6)
+
+
+@dataclass(frozen=True)
+class CapacityPoint:
+    """Single AUM tier point along the Almgren-Chriss square-root capacity scaling curve."""
+
+    aum_usd: float
+    daily_notional_usd: float
+    participation_rate: float
+    temp_impact_bp: float
+    perm_impact_bp: float
+    impact_bp: float
+    total_oneway_cost_bp: float
+    annual_cost_drag: float
+    annual_alpha_decay: float
+    annual_net_return: float
+    net_sharpe: float
+    sharpe_decay: float
+    above_target_sharpe: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _sanitize_json(
+            {
+                "aum_usd": _clean_round(self.aum_usd, 2),
+                "daily_notional_usd": _clean_round(self.daily_notional_usd, 2),
+                "participation_rate": _clean_round(self.participation_rate, 8),
+                "temp_impact_bp": _clean_round(self.temp_impact_bp, 4),
+                "perm_impact_bp": _clean_round(self.perm_impact_bp, 4),
+                "impact_bp": _clean_round(self.impact_bp, 4),
+                "total_oneway_cost_bp": _clean_round(self.total_oneway_cost_bp, 4),
+                "annual_cost_drag": _clean_round(self.annual_cost_drag, 6),
+                "annual_alpha_decay": _clean_round(self.annual_alpha_decay, 6),
+                "annual_net_return": _clean_round(self.annual_net_return, 6),
+                "net_sharpe": _clean_round(self.net_sharpe, 6),
+                "sharpe_decay": _clean_round(self.sharpe_decay, 6),
+                "above_target_sharpe": bool(self.above_target_sharpe),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class CapacityScalingResult:
+    """Aggregate AUM capacity scaling curve plus closed-form breakeven thresholds."""
+
+    points: Tuple[CapacityPoint, ...]
+    zero_impact_sharpe: float
+    zero_impact_annual_return: float
+    breakeven_aum_usd: float
+    zero_alpha_aum_usd: float
+    target_sharpe: float
+    effective_adv_usd: float
+    impact_y_total: float
+    asset_daily_vol: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _sanitize_json(
+            {
+                "points": [pt.to_dict() for pt in self.points],
+                "zero_impact_sharpe": _clean_round(self.zero_impact_sharpe, 6),
+                "zero_impact_annual_return": _clean_round(self.zero_impact_annual_return, 6),
+                "breakeven_aum_usd": _clean_round(self.breakeven_aum_usd, 2),
+                "zero_alpha_aum_usd": _clean_round(self.zero_alpha_aum_usd, 2),
+                "target_sharpe": _clean_round(self.target_sharpe, 4),
+                "effective_adv_usd": _clean_round(self.effective_adv_usd, 2),
+                "impact_y_total": _clean_round(self.impact_y_total, 4),
+                "asset_daily_vol": _clean_round(self.asset_daily_vol, 6),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class FeeStressResult:
+    """Single cost-multiplier stress evaluation point (e.g. 1.0x, 1.5x, 2.0x, 3.0x)."""
+
+    cost_multiplier: float
+    effective_oneway_cost_bp: float
+    annual_cost_drag: float
+    annual_net_return: float
+    cagr: float
+    net_sharpe: float
+    max_drawdown: float
+    passes_positive_return: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _sanitize_json(
+            {
+                "cost_multiplier": _clean_round(self.cost_multiplier, 4),
+                "effective_oneway_cost_bp": _clean_round(self.effective_oneway_cost_bp, 4),
+                "annual_cost_drag": _clean_round(self.annual_cost_drag, 6),
+                "annual_net_return": _clean_round(self.annual_net_return, 6),
+                "cagr": _clean_round(self.cagr, 6),
+                "net_sharpe": _clean_round(self.net_sharpe, 6),
+                "max_drawdown": _clean_round(self.max_drawdown, 6),
+                "passes_positive_return": bool(self.passes_positive_return),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class CostStressSummary:
+    """Full execution cost multiplier stress ladder plus exact breakeven cost multiple."""
+
+    results: Tuple[FeeStressResult, ...]
+    baseline_oneway_cost_bp: float
+    gross_annual_return: float
+    cost_breakeven_mult: float
+
+    def result_for(self, multiplier: float) -> Optional[FeeStressResult]:
+        for item in self.results:
+            if abs(item.cost_multiplier - multiplier) <= 1e-9:
+                return item
+        return None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _sanitize_json(
+            {
+                "results": [r.to_dict() for r in self.results],
+                "baseline_oneway_cost_bp": _clean_round(self.baseline_oneway_cost_bp, 4),
+                "gross_annual_return": _clean_round(self.gross_annual_return, 6),
+                "cost_breakeven_mult": _clean_round(self.cost_breakeven_mult, 6),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class TailMetrics:
+    """Institutional tail risk, drawdown duration, and higher-moment forensic summary."""
+
+    n_observations: int
+    periods_per_year: int
+    mean_return: float
+    annualized_return: float
+    cagr: float
+    annualized_volatility: float
+    sharpe: float
+    sortino: float
+    calmar: float
+    omega_ratio: float
+    var_95: float
+    var_99: float
+    cvar_95: float
+    cvar_99: float
+    max_drawdown: float
+    max_drawdown_duration_bars: int
+    ulcer_index: float
+    skewness: float
+    excess_kurtosis: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _sanitize_json(
+            {
+                "n_observations": int(self.n_observations),
+                "periods_per_year": int(self.periods_per_year),
+                "mean_return": _clean_round(self.mean_return, 8),
+                "annualized_return": _clean_round(self.annualized_return, 6),
+                "cagr": _clean_round(self.cagr, 6),
+                "annualized_volatility": _clean_round(self.annualized_volatility, 6),
+                "sharpe": _clean_round(self.sharpe, 6),
+                "sortino": _clean_round(self.sortino, 6),
+                "calmar": _clean_round(self.calmar, 6),
+                "omega_ratio": _clean_round(self.omega_ratio, 6),
+                "var_95": _clean_round(self.var_95, 6),
+                "var_99": _clean_round(self.var_99, 6),
+                "cvar_95": _clean_round(self.cvar_95, 6),
+                "cvar_99": _clean_round(self.cvar_99, 6),
+                "max_drawdown": _clean_round(self.max_drawdown, 6),
+                "max_drawdown_duration_bars": int(self.max_drawdown_duration_bars),
+                "ulcer_index": _clean_round(self.ulcer_index, 6),
+                "skewness": _clean_round(self.skewness, 6),
+                "excess_kurtosis": _clean_round(self.excess_kurtosis, 6),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class PillarScore:
+    """Single pillar result within the 10-pillar institutional certification rubric."""
+
+    pillar_id: str
+    name: str
+    weight: float
+    score: float
+    weighted_contribution: float
+    status: str
+    hard_fail: bool = False
+    conditional_cap: bool = False
+    metrics: Dict[str, Any] = field(default_factory=dict)
+    findings: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _sanitize_json(
+            {
+                "pillar_id": self.pillar_id,
+                "name": self.name,
+                "weight": _clean_round(self.weight, 4),
+                "score": _clean_round(self.score, 4),
+                "weighted_contribution": _clean_round(self.weighted_contribution, 4),
+                "status": self.status,
+                "hard_fail": bool(self.hard_fail),
+                "conditional_cap": bool(self.conditional_cap),
+                "metrics": _sanitize_json(self.metrics),
+                "findings": list(self.findings),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class CertificationReport:
+    """Tamper-evident 10-pillar institutional benchmark certification certificate."""
+
+    schema_version: str
+    strategy_id: str
+    display_name: str
+    archetype: str
+    execution_mode: str
+    certified_at_utc: str
+    verdict: str
+    grade: str
+    composite_score: float
+    tail_metrics: TailMetrics
+    psr: float
+    dsr: float
+    expected_max_sharpe_ann: float
+    pbo: float
+    effective_num_bets: float
+    max_pairwise_corr: float
+    capacity_curve: Tuple[CapacityPoint, ...]
+    breakeven_aum_usd: float
+    zero_alpha_aum_usd: float
+    fee_stress: Tuple[FeeStressResult, ...]
+    cost_breakeven_mult: float
+    crisis_survival_count: int
+    crisis_total_scenarios: int
+    worst_crisis_drawdown: float
+    pillar_scores: Tuple[PillarScore, ...]
+    hard_fail_reasons: Tuple[str, ...]
+    conditional_cap_reasons: Tuple[str, ...]
+    warnings: Tuple[str, ...]
+    high_sharpe_skepticism_triggered: bool
+    certificate_sha256: str
+
+    def to_payload_without_hash(self) -> Dict[str, Any]:
+        return _sanitize_json(
+            {
+                "schema_version": self.schema_version,
+                "strategy_id": self.strategy_id,
+                "display_name": self.display_name,
+                "archetype": self.archetype,
+                "execution_mode": self.execution_mode,
+                "certified_at_utc": self.certified_at_utc,
+                "verdict": self.verdict,
+                "grade": self.grade,
+                "composite_score": _clean_round(self.composite_score, 4),
+                "tail_metrics": self.tail_metrics.to_dict(),
+                "psr": _clean_round(self.psr, 6),
+                "dsr": _clean_round(self.dsr, 6),
+                "expected_max_sharpe_ann": _clean_round(self.expected_max_sharpe_ann, 6),
+                "pbo": _clean_round(self.pbo, 6),
+                "effective_num_bets": _clean_round(self.effective_num_bets, 6),
+                "max_pairwise_corr": _clean_round(self.max_pairwise_corr, 6),
+                "capacity_curve": [pt.to_dict() for pt in self.capacity_curve],
+                "breakeven_aum_usd": _clean_round(self.breakeven_aum_usd, 2),
+                "zero_alpha_aum_usd": _clean_round(self.zero_alpha_aum_usd, 2),
+                "fee_stress": [fs.to_dict() for fs in self.fee_stress],
+                "cost_breakeven_mult": _clean_round(self.cost_breakeven_mult, 6),
+                "crisis_survival_count": int(self.crisis_survival_count),
+                "crisis_total_scenarios": int(self.crisis_total_scenarios),
+                "worst_crisis_drawdown": _clean_round(self.worst_crisis_drawdown, 6),
+                "pillar_scores": [ps.to_dict() for ps in self.pillar_scores],
+                "hard_fail_reasons": list(self.hard_fail_reasons),
+                "conditional_cap_reasons": list(self.conditional_cap_reasons),
+                "warnings": list(self.warnings),
+                "high_sharpe_skepticism_triggered": bool(self.high_sharpe_skepticism_triggered),
+            }
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = self.to_payload_without_hash()
+        payload["certificate_sha256"] = self.certificate_sha256
+        return payload
+
+    def to_json(self, indent: Optional[int] = None) -> str:
+        return _strict_json_dumps(self.to_dict(), indent=indent)
+
+
+# --------------------------------------------------------------------------- Pure-Stdlib Quant Math Primitives
+def _sample_mean_std(values: Sequence[float]) -> Tuple[float, float]:
+    n = len(values)
+    if n == 0:
+        raise ValueError("Cannot compute mean/std of an empty sequence")
+    mean_v = math.fsum(values) / n
+    if n < 2:
+        return mean_v, 0.0
+    var_sum = math.fsum((x - mean_v) ** 2 for x in values)
+    std_v = math.sqrt(max(var_sum / (n - 1), 0.0))
+    return mean_v, std_v
+
+
+def _historical_var_cvar(sorted_losses: Sequence[float], alpha: float) -> Tuple[float, float]:
+    """Exact linear empirical VaR and Acerbi-Tasche (2002) discrete CVaR on sorted losses."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    n = len(sorted_losses)
+    if n == 0:
+        raise ValueError("sorted_losses must be non-empty")
+    if n == 1:
+        val = sorted_losses[0]
+        return val, val
+
+    # Linear empirical quantile for VaR
+    h = alpha * (n - 1)
+    k = int(math.floor(h))
+    frac = h - k
+    k_hi = min(k + 1, n - 1)
+    var_val = (1.0 - frac) * sorted_losses[k] + frac * sorted_losses[k_hi]
+
+    # Acerbi-Tasche (2002) exact tail integral for CVaR
+    tail_mass = (1.0 - alpha) * n
+    m = int(math.floor(tail_mass))
+    delta = tail_mass - m
+    if m == 0:
+        cvar_val = sorted_losses[-1]
+    else:
+        tail_sum = math.fsum(sorted_losses[n - m :])
+        if delta > 0.0 and (n - m - 1) >= 0:
+            tail_sum += delta * sorted_losses[n - m - 1]
+        cvar_val = tail_sum / tail_mass
+
+    # Numerical safety guarantee: CVaR >= VaR
+    if cvar_val < var_val:
+        cvar_val = var_val
+    return var_val, cvar_val
+
+
+def _equity_and_drawdown_stats(returns: Sequence[float], periods_per_year: int) -> Tuple[float, float, int, float]:
+    """Compute (cagr, max_drawdown, max_drawdown_duration_bars, ulcer_index_pct)."""
+    n = len(returns)
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    cur_dur = 0
+    max_dur = 0
+    dd_sq_sum = 0.0
+
+    for r in returns:
+        equity = max(0.0, equity * (1.0 + r))
+        if equity > peak:
+            peak = equity
+        if peak > _EPS:
+            dd = (peak - equity) / peak
+        else:
+            dd = 1.0
+        dd = min(max(dd, 0.0), 1.0)
+        if dd > max_dd:
+            max_dd = dd
+        if equity < peak - _EPS:
+            cur_dur += 1
+            if cur_dur > max_dur:
+                max_dur = cur_dur
+        else:
+            cur_dur = 0
+        dd_pct = dd * 100.0
+        dd_sq_sum += dd_pct * dd_pct
+
+    years = n / float(periods_per_year)
+    if equity <= 0.0:
+        cagr = -1.0
+    else:
+        cagr = math.exp(math.log(equity) / years) - 1.0
+        if not math.isfinite(cagr):
+            cagr = -1.0 if equity < 1.0 else MAX_FINITE_RATIO
+    ulcer = math.sqrt(dd_sq_sum / n)
+    return cagr, max_dd, max_dur, ulcer
+
+
+def _fisher_moments(returns: Sequence[float], mean_r: float, std_r: float) -> Tuple[float, float]:
+    """Fisher bias-adjusted sample skewness (T>=3) and excess kurtosis (T>=4)."""
+    n = len(returns)
+    if std_r <= _EPS:
+        return 0.0, 0.0
+    z_vals = [(r - mean_r) / std_r for r in returns]
+    skew = 0.0
+    if n >= 3:
+        m3 = math.fsum(z * z * z for z in z_vals)
+        skew = (n / ((n - 1.0) * (n - 2.0))) * m3
+    kurt = 0.0
+    if n >= 4:
+        m4 = math.fsum((z * z) * (z * z) for z in z_vals)
+        term1 = (n * (n + 1.0)) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * m4
+        term2 = (3.0 * (n - 1.0) * (n - 1.0)) / ((n - 2.0) * (n - 3.0))
+        kurt = term1 - term2
+    return skew, kurt
+
+
+def compute_tail_metrics(
+    returns: Sequence[float],
+    periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO,
+    omega_threshold: float = 0.0,
+) -> TailMetrics:
+    """Compute exact institutional tail risk, drawdown forensics, and risk-adjusted ratios."""
+    clean = _ensure_finite_sequence(returns, "returns", min_len=1)
+    ppy = _ensure_positive_int(periods_per_year, "periods_per_year")
+    tau = _ensure_finite_float(omega_threshold, "omega_threshold")
+
+    n = len(clean)
+    mean_r, std_r = _sample_mean_std(clean)
+    ann_return = mean_r * ppy
+    ann_vol = std_r * math.sqrt(ppy)
+
+    sharpe = (mean_r / std_r) * math.sqrt(ppy) if std_r > _EPS else 0.0
+
+    # Downside deviation (MAR = 0.0, full-sample denominator per apex/backtest/metrics.py)
+    down_sq = math.fsum(r * r for r in clean if r < 0.0)
+    down_dev = math.sqrt(down_sq / n)
+    if down_dev > _EPS:
+        sortino = (mean_r / down_dev) * math.sqrt(ppy)
+    elif mean_r > _EPS:
+        sortino = MAX_FINITE_RATIO
+    else:
+        sortino = 0.0
+
+    cagr, max_dd, max_dd_dur, ulcer = _equity_and_drawdown_stats(clean, ppy)
+
+    if max_dd > 1e-12:
+        calmar = max(-MAX_FINITE_RATIO, min(MAX_FINITE_RATIO, cagr / max_dd))
+    elif cagr > _EPS:
+        calmar = MAX_FINITE_RATIO
+    else:
+        calmar = 0.0
+
+    gains = math.fsum(max(r - tau, 0.0) for r in clean)
+    losses_below = math.fsum(max(tau - r, 0.0) for r in clean)
+    if losses_below > _EPS:
+        omega = min(MAX_FINITE_RATIO, gains / losses_below)
+    elif gains > _EPS:
+        omega = MAX_FINITE_RATIO
+    else:
+        omega = 1.0
+
+    sorted_losses = sorted(-r for r in clean)
+    var_95, cvar_95 = _historical_var_cvar(sorted_losses, 0.95)
+    var_99, cvar_99 = _historical_var_cvar(sorted_losses, 0.99)
+    # Enforce cross-confidence monotonicity guards against any sub-ULP edge
+    var_99 = max(var_99, var_95)
+    cvar_99 = max(cvar_99, cvar_95, var_99)
+
+    skew, ex_kurt = _fisher_moments(clean, mean_r, std_r)
+
+    return TailMetrics(
+        n_observations=n,
+        periods_per_year=ppy,
+        mean_return=_clean_round(mean_r, 8),
+        annualized_return=_clean_round(ann_return, 6),
+        cagr=_clean_round(cagr, 6),
+        annualized_volatility=_clean_round(ann_vol, 6),
+        sharpe=_clean_round(sharpe, 6),
+        sortino=_clean_round(sortino, 6),
+        calmar=_clean_round(calmar, 6),
+        omega_ratio=_clean_round(omega, 6),
+        var_95=_clean_round(var_95, 6),
+        var_99=_clean_round(var_99, 6),
+        cvar_95=_clean_round(cvar_95, 6),
+        cvar_99=_clean_round(cvar_99, 6),
+        max_drawdown=_clean_round(max_dd, 6),
+        max_drawdown_duration_bars=int(max_dd_dur),
+        ulcer_index=_clean_round(ulcer, 6),
+        skewness=_clean_round(skew, 6),
+        excess_kurtosis=_clean_round(ex_kurt, 6),
+    )
+
+
+def compute_psr_dsr(
+    returns: Sequence[float],
+    n_trials: int = DEFAULT_FIRM_TRIALS,
+    firm_sr_sd: float = DEFAULT_FIRM_SR_SD,
+    periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO,
+) -> Dict[str, float]:
+    """Compute Bailey & Lopez de Prado (2012, 2014) PSR and Deflated Sharpe Ratio (DSR)."""
+    clean = _ensure_finite_sequence(returns, "returns", min_len=1)
+    trials = _ensure_positive_int(n_trials, "n_trials")
+    sr_sd = _ensure_non_negative_float(firm_sr_sd, "firm_sr_sd")
+    ppy = _ensure_positive_int(periods_per_year, "periods_per_year")
+
+    n = len(clean)
+    mean_r, std_r = _sample_mean_std(clean)
+
+    # Expected max Sharpe across `trials` independent trials (per-period units)
+    if trials <= 1 or sr_sd <= 0.0:
+        sr0_period = 0.0
+    else:
+        p1 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / trials))
+        p2 = min(1.0 - 1e-15, max(1e-15, 1.0 - 1.0 / (trials * math.e)))
+        z1 = _STD_NORM.inv_cdf(p1)
+        z2 = _STD_NORM.inv_cdf(p2)
+        var_sr_period = (sr_sd * sr_sd) / float(ppy)
+        sr0_period = math.sqrt(var_sr_period) * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
+
+    sr0_ann = sr0_period * math.sqrt(ppy)
+
+    if n < 10 or std_r <= _EPS:
+        return {
+            "psr": 0.0,
+            "dsr": 0.0,
+            "expected_max_sharpe_period": _clean_round(sr0_period, 8),
+            "expected_max_sharpe_ann": _clean_round(sr0_ann, 6),
+        }
+
+    sr_period = mean_r / std_r
+    skew, ex_kurt = _fisher_moments(clean, mean_r, std_r)
+    pearson_kurt = ex_kurt + 3.0
+    denom_sq = max(1.0 - skew * sr_period + ((pearson_kurt - 1.0) / 4.0) * (sr_period * sr_period), 1e-12)
+    denom = math.sqrt(denom_sq)
+    scale = math.sqrt(n - 1.0)
+
+    psr_z = (sr_period * scale) / denom
+    dsr_z = ((sr_period - sr0_period) * scale) / denom
+    psr = _STD_NORM.cdf(psr_z)
+    dsr = _STD_NORM.cdf(dsr_z)
+
+    return {
+        "psr": _clean_round(psr, 6),
+        "dsr": _clean_round(dsr, 6),
+        "expected_max_sharpe_period": _clean_round(sr0_period, 8),
+        "expected_max_sharpe_ann": _clean_round(sr0_ann, 6),
+    }
+
+
+def _jacobi_eigen_symmetric(matrix: Sequence[Sequence[float]], max_sweeps: int = 100) -> Tuple[List[float], List[List[float]]]:
+    """Pure-stdlib deterministic cyclic Jacobi eigendecomposition for real symmetric matrices."""
+    k = len(matrix)
+    if k == 0:
+        raise ValueError("Matrix must be non-empty")
+    a = [[0.0] * k for _ in range(k)]
+    for i in range(k):
+        if len(matrix[i]) != k:
+            raise ValueError("Matrix must be square")
+        for j in range(k):
+            v = _ensure_finite_float(matrix[i][j], f"matrix[{i}][{j}]")
+            a[i][j] = v
+    # Symmetrize exactly
+    for i in range(k):
+        for j in range(i + 1, k):
+            avg = 0.5 * (a[i][j] + a[j][i])
+            a[i][j] = avg
+            a[j][i] = avg
+
+    v_mat = [[1.0 if i == j else 0.0 for j in range(k)] for i in range(k)]
+    if k == 1:
+        return [a[0][0]], v_mat
+
+    for _ in range(max_sweeps):
+        max_off = 0.0
+        for p in range(k - 1):
+            for q in range(p + 1, k):
+                val = abs(a[p][q])
+                if val > max_off:
+                    max_off = val
+        if max_off <= 1e-13:
+            break
+
+        for p in range(k - 1):
+            for q in range(p + 1, k):
+                apq = a[p][q]
+                if abs(apq) <= 1e-15:
+                    continue
+                app = a[p][p]
+                aqq = a[q][q]
+                tau = (aqq - app) / (2.0 * apq)
+                t = (1.0 if tau >= 0.0 else -1.0) / (abs(tau) + math.sqrt(1.0 + tau * tau))
+                c = 1.0 / math.sqrt(1.0 + t * t)
+                s = t * c
+
+                a[p][p] = app - t * apq
+                a[q][q] = aqq + t * apq
+                a[p][q] = 0.0
+                a[q][p] = 0.0
+
+                for r in range(k):
+                    if r != p and r != q:
+                        arp = a[r][p]
+                        arq = a[r][q]
+                        a[r][p] = c * arp - s * arq
+                        a[p][r] = a[r][p]
+                        a[r][q] = s * arp + c * arq
+                        a[q][r] = a[r][q]
+
+                for r in range(k):
+                    vrp = v_mat[r][p]
+                    vrq = v_mat[r][q]
+                    v_mat[r][p] = c * vrp - s * vrq
+                    v_mat[r][q] = s * vrp + c * vrq
+
+    eigenvalues = [a[i][i] for i in range(k)]
+    return eigenvalues, v_mat
+
+
+def compute_effective_num_bets(weights: Sequence[float], cov_matrix: Sequence[Sequence[float]]) -> float:
+    """Continuous Principal-Factor Effective Number of Bets (ENB) in [1.0, K].
+
+    Computes the Shannon eigenvalue entropy of the weighted-sleeve P&L covariance
+    matrix M = diag(w) @ Sigma @ diag(w), avoiding the degenerate-eigenvector
+    discontinuity of unweighted eigenvector projection while preserving exact
+    weight-concentration and correlation-rank sensitivity.
+    """
+    w = _ensure_finite_sequence(weights, "weights", min_len=1)
+    k = len(w)
+    if len(cov_matrix) != k:
+        raise ValueError(f"cov_matrix dimension ({len(cov_matrix)}) must match len(weights) ({k})")
+    if k == 1:
+        return 1.0
+
+    weighted_cov = [[0.0] * k for _ in range(k)]
+    for i in range(k):
+        if len(cov_matrix[i]) != k:
+            raise ValueError("cov_matrix must be square")
+        for j in range(k):
+            c_ij = _ensure_finite_float(cov_matrix[i][j], f"cov_matrix[{i}][{j}]")
+            weighted_cov[i][j] = w[i] * w[j] * c_ij
+
+    eigenvalues, _ = _jacobi_eigen_symmetric(weighted_cov)
+    pos_eigs = [max(lam, 0.0) for lam in eigenvalues]
+    total_var = math.fsum(pos_eigs)
+    if total_var <= _EPS:
+        return 1.0
+
+    entropy = 0.0
+    for lam in pos_eigs:
+        p = lam / total_var
+        if p > _EPS:
+            entropy -= p * math.log(p)
+    enb = math.exp(entropy)
+    return _clean_round(min(max(enb, 1.0), float(k)), 6)
+
+
+def compute_sleeve_orthogonality(
+    sleeve_returns: Mapping[str, Sequence[float]],
+    sleeve_weights: Optional[Mapping[str, float]] = None,
+) -> Dict[str, float]:
+    """Compute Meucci ENB and maximum off-diagonal absolute correlation across sleeves."""
+    if not sleeve_returns:
+        raise ValueError("sleeve_returns must be non-empty")
+    names = sorted(sleeve_returns.keys())
+    k = len(names)
+    series_list = [_ensure_finite_sequence(sleeve_returns[nm], f"sleeve_returns[{nm!r}]", min_len=2) for nm in names]
+    t_len = len(series_list[0])
+    if any(len(s) != t_len for s in series_list):
+        raise ValueError("All sleeves in sleeve_returns must have equal length")
+
+    means = [math.fsum(s) / t_len for s in series_list]
+    cov = [[0.0] * k for _ in range(k)]
+    stds = [0.0] * k
+    for i in range(k):
+        for j in range(i, k):
+            c_ij = math.fsum((series_list[i][t] - means[i]) * (series_list[j][t] - means[j]) for t in range(t_len)) / (
+                t_len - 1
+            )
+            cov[i][j] = c_ij
+            cov[j][i] = c_ij
+        stds[i] = math.sqrt(max(cov[i][i], 0.0))
+
+    max_corr = 0.0
+    for i in range(k):
+        for j in range(i + 1, k):
+            denom = stds[i] * stds[j]
+            if denom > _EPS:
+                corr = abs(cov[i][j] / denom)
+                corr = min(corr, 1.0)
+                if corr > max_corr:
+                    max_corr = corr
+
+    if sleeve_weights is not None:
+        raw_w = [_ensure_finite_float(sleeve_weights.get(nm, 0.0), f"sleeve_weights[{nm!r}]") for nm in names]
+    else:
+        raw_w = [1.0 / k] * k
+
+    enb = compute_effective_num_bets(raw_w, cov)
+    return {
+        "effective_num_bets": enb,
+        "max_pairwise_corr": _clean_round(max_corr, 6),
+        "sleeve_count": float(k),
+    }
+
+
+def _reconstruct_gross_returns(
+    returns: Sequence[float],
+    *,
+    annual_turnover: float,
+    base_fee_bp: float,
+    half_spread_bp: float,
+    base_slippage_bp: float,
+    returns_are_net_of_base_costs: bool,
+    periods_per_year: int,
+) -> Tuple[Tuple[float, ...], float]:
+    """Return (gross_returns, baseline_oneway_cost_bp)."""
+    baseline_bp = base_fee_bp + half_spread_bp + base_slippage_bp
+    if not returns_are_net_of_base_costs:
+        return tuple(returns), baseline_bp
+    daily_turn = annual_turnover / float(periods_per_year)
+    bar_cost_drag = daily_turn * (baseline_bp / 10_000.0)
+    gross = tuple(r + bar_cost_drag for r in returns)
+    return gross, baseline_bp
+
+
+# --------------------------------------------------------------------------- AUM Capacity Scaling Engine
+def compute_aum_capacity_curve(
+    returns_or_input: Union[StrategyBenchmarkInput, Sequence[float]],
+    *,
+    annual_turnover: Optional[float] = None,
+    effective_adv_usd: Optional[float] = None,
+    asset_daily_vol: Optional[float] = None,
+    base_fee_bp: Optional[float] = None,
+    half_spread_bp: Optional[float] = None,
+    base_slippage_bp: Optional[float] = None,
+    returns_are_net_of_base_costs: Optional[bool] = None,
+    impact_y_temp: Optional[float] = None,
+    impact_y_perm: Optional[float] = None,
+    aum_tiers_usd: Optional[Sequence[float]] = None,
+    periods_per_year: Optional[int] = None,
+    target_sharpe: Optional[float] = None,
+) -> CapacityScalingResult:
+    """Model Almgren-Chriss square-root temporary + permanent market impact across AUM tiers.
+
+    Formula:
+        impact_bp(AUM) = 10000 * (Y_temp + Y_perm) * sigma_daily * sqrt(Q / ADV) + half_spread_bp
+    where Q = AUM * annual_turnover / periods_per_year.
+    Solves exact closed-form `breakeven_aum_usd` where net Sharpe drops below `target_sharpe` (1.0).
+    """
+    if isinstance(returns_or_input, StrategyBenchmarkInput):
+        inp = returns_or_input
+        ret_seq = inp.returns
+        turn = inp.annual_turnover if annual_turnover is None else _ensure_non_negative_float(annual_turnover, "annual_turnover")
+        adv = inp.effective_adv_usd if effective_adv_usd is None else _ensure_positive_float(effective_adv_usd, "effective_adv_usd")
+        vol_d = inp.asset_daily_vol if asset_daily_vol is None else _ensure_non_negative_float(asset_daily_vol, "asset_daily_vol")
+        fee_bp = inp.base_fee_bp if base_fee_bp is None else _ensure_non_negative_float(base_fee_bp, "base_fee_bp")
+        hspread_bp = inp.half_spread_bp if half_spread_bp is None else _ensure_non_negative_float(half_spread_bp, "half_spread_bp")
+        bslip_bp = inp.base_slippage_bp if base_slippage_bp is None else _ensure_non_negative_float(base_slippage_bp, "base_slippage_bp")
+        is_net = inp.returns_are_net_of_base_costs if returns_are_net_of_base_costs is None else _ensure_bool(returns_are_net_of_base_costs, "returns_are_net_of_base_costs")
+        y_temp = inp.impact_y_temp if impact_y_temp is None else _ensure_non_negative_float(impact_y_temp, "impact_y_temp")
+        y_perm = inp.impact_y_perm if impact_y_perm is None else _ensure_non_negative_float(impact_y_perm, "impact_y_perm")
+        tiers = inp.aum_tiers_usd if aum_tiers_usd is None else tuple(sorted(_ensure_finite_sequence(aum_tiers_usd, "aum_tiers_usd", min_len=1)))
+        ppy = inp.periods_per_year if periods_per_year is None else _ensure_positive_int(periods_per_year, "periods_per_year")
+        tgt_sr = inp.target_sharpe_breakeven if target_sharpe is None else _ensure_finite_float(target_sharpe, "target_sharpe")
+    else:
+        ret_seq = _ensure_finite_sequence(returns_or_input, "returns", min_len=2)
+        turn = _ensure_non_negative_float(36.5 if annual_turnover is None else annual_turnover, "annual_turnover")
+        adv = _ensure_positive_float(500_000_000.0 if effective_adv_usd is None else effective_adv_usd, "effective_adv_usd")
+        vol_d = _ensure_non_negative_float(0.04 if asset_daily_vol is None else asset_daily_vol, "asset_daily_vol")
+        fee_bp = _ensure_non_negative_float(DEFAULT_BASE_FEE_BP if base_fee_bp is None else base_fee_bp, "base_fee_bp")
+        hspread_bp = _ensure_non_negative_float(DEFAULT_HALF_SPREAD_BP if half_spread_bp is None else half_spread_bp, "half_spread_bp")
+        bslip_bp = _ensure_non_negative_float(DEFAULT_BASE_SLIPPAGE_BP if base_slippage_bp is None else base_slippage_bp, "base_slippage_bp")
+        is_net = _ensure_bool(True if returns_are_net_of_base_costs is None else returns_are_net_of_base_costs, "returns_are_net_of_base_costs")
+        y_temp = _ensure_non_negative_float(DEFAULT_IMPACT_Y_TEMP if impact_y_temp is None else impact_y_temp, "impact_y_temp")
+        y_perm = _ensure_non_negative_float(DEFAULT_IMPACT_Y_PERM if impact_y_perm is None else impact_y_perm, "impact_y_perm")
+        tiers = tuple(sorted(_ensure_finite_sequence(DEFAULT_AUM_TIERS_USD if aum_tiers_usd is None else aum_tiers_usd, "aum_tiers_usd", min_len=1)))
+        ppy = _ensure_positive_int(ANNUALIZATION_PERIODS_CRYPTO if periods_per_year is None else periods_per_year, "periods_per_year")
+        tgt_sr = _ensure_finite_float(DEFAULT_TARGET_SHARPE_BREAKEVEN if target_sharpe is None else target_sharpe, "target_sharpe")
+
+    for idx, t in enumerate(tiers):
+        if t <= 0.0:
+            raise ValueError(f"aum_tiers_usd[{idx}] must be > 0, got {t!r}")
+
+    gross_returns, _ = _reconstruct_gross_returns(
+        ret_seq,
+        annual_turnover=turn,
+        base_fee_bp=fee_bp,
+        half_spread_bp=hspread_bp,
+        base_slippage_bp=bslip_bp,
+        returns_are_net_of_base_costs=is_net,
+        periods_per_year=ppy,
+    )
+    mean_gross, std_r = _sample_mean_std(gross_returns)
+    gross_ann_ret = mean_gross * ppy
+    ann_vol = std_r * math.sqrt(ppy)
+
+    fixed_drag_ann = turn * ((fee_bp + hspread_bp) / 10_000.0)
+    mu_zero_impact = gross_ann_ret - fixed_drag_ann
+    sr_zero_impact = (mu_zero_impact / ann_vol) if ann_vol > _EPS else 0.0
+
+    y_total = y_temp + y_perm
+    daily_turn = turn / float(ppy)
+
+    points: List[CapacityPoint] = []
+    for aum in tiers:
+        q_daily = aum * daily_turn
+        pov = q_daily / adv
+        sqrt_pov = math.sqrt(max(pov, 0.0))
+        temp_bp = 10_000.0 * y_temp * vol_d * sqrt_pov
+        perm_bp = 10_000.0 * y_perm * vol_d * sqrt_pov
+        impact_bp = temp_bp + perm_bp + hspread_bp
+        total_bp = fee_bp + impact_bp
+        ann_drag = turn * (total_bp / 10_000.0)
+        alpha_decay = turn * ((temp_bp + perm_bp) / 10_000.0)
+        ann_net = gross_ann_ret - ann_drag
+        net_sr = (ann_net / ann_vol) if ann_vol > _EPS else 0.0
+        sr_decay = sr_zero_impact - net_sr
+
+        points.append(
+            CapacityPoint(
+                aum_usd=aum,
+                daily_notional_usd=q_daily,
+                participation_rate=pov,
+                temp_impact_bp=temp_bp,
+                perm_impact_bp=perm_bp,
+                impact_bp=impact_bp,
+                total_oneway_cost_bp=total_bp,
+                annual_cost_drag=ann_drag,
+                annual_alpha_decay=alpha_decay,
+                annual_net_return=ann_net,
+                net_sharpe=net_sr,
+                sharpe_decay=sr_decay,
+                above_target_sharpe=bool(net_sr >= tgt_sr),
+            )
+        )
+
+    def _solve_aum_for_sharpe(sr_floor: float) -> float:
+        if ann_vol <= _EPS or sr_zero_impact <= sr_floor:
+            return 0.0
+        impact_coeff = turn * y_total * vol_d
+        if impact_coeff <= _EPS or daily_turn <= _EPS:
+            return MAX_CAPACITY_AUM_USD
+        # SR_zero - (impact_coeff / ann_vol) * sqrt(aum * daily_turn / adv) = sr_floor
+        ratio = ((sr_zero_impact - sr_floor) * ann_vol) / impact_coeff
+        aum_star = (adv / daily_turn) * (ratio * ratio)
+        if not math.isfinite(aum_star) or aum_star > MAX_CAPACITY_AUM_USD:
+            return MAX_CAPACITY_AUM_USD
+        return max(0.0, aum_star)
+
+    breakeven_aum = _solve_aum_for_sharpe(tgt_sr)
+    zero_alpha_aum = _solve_aum_for_sharpe(0.0)
+
+    return CapacityScalingResult(
+        points=tuple(points),
+        zero_impact_sharpe=_clean_round(sr_zero_impact, 6),
+        zero_impact_annual_return=_clean_round(mu_zero_impact, 6),
+        breakeven_aum_usd=_clean_round(breakeven_aum, 2),
+        zero_alpha_aum_usd=_clean_round(zero_alpha_aum, 2),
+        target_sharpe=_clean_round(tgt_sr, 4),
+        effective_adv_usd=_clean_round(adv, 2),
+        impact_y_total=_clean_round(y_total, 4),
+        asset_daily_vol=_clean_round(vol_d, 6),
+    )
+
+
+# --------------------------------------------------------------------------- Execution Cost Multiplier Stress Engine
+def run_cost_multiplier_stress(
+    returns_or_input: Union[StrategyBenchmarkInput, Sequence[float]],
+    *,
+    annual_turnover: Optional[float] = None,
+    base_fee_bp: Optional[float] = None,
+    half_spread_bp: Optional[float] = None,
+    base_slippage_bp: Optional[float] = None,
+    returns_are_net_of_base_costs: Optional[bool] = None,
+    cost_multipliers: Optional[Sequence[float]] = None,
+    periods_per_year: Optional[int] = None,
+) -> CostStressSummary:
+    """Stress net return, CAGR, Sharpe, and drawdown under 1.0x / 1.5x / 2.0x / 3.0x cost shocks."""
+    if isinstance(returns_or_input, StrategyBenchmarkInput):
+        inp = returns_or_input
+        ret_seq = inp.returns
+        turn = inp.annual_turnover if annual_turnover is None else _ensure_non_negative_float(annual_turnover, "annual_turnover")
+        fee_bp = inp.base_fee_bp if base_fee_bp is None else _ensure_non_negative_float(base_fee_bp, "base_fee_bp")
+        hspread_bp = inp.half_spread_bp if half_spread_bp is None else _ensure_non_negative_float(half_spread_bp, "half_spread_bp")
+        bslip_bp = inp.base_slippage_bp if base_slippage_bp is None else _ensure_non_negative_float(base_slippage_bp, "base_slippage_bp")
+        is_net = inp.returns_are_net_of_base_costs if returns_are_net_of_base_costs is None else _ensure_bool(returns_are_net_of_base_costs, "returns_are_net_of_base_costs")
+        mults = inp.cost_multipliers if cost_multipliers is None else tuple(sorted(_ensure_finite_sequence(cost_multipliers, "cost_multipliers", min_len=1)))
+        ppy = inp.periods_per_year if periods_per_year is None else _ensure_positive_int(periods_per_year, "periods_per_year")
+    else:
+        ret_seq = _ensure_finite_sequence(returns_or_input, "returns", min_len=2)
+        turn = _ensure_non_negative_float(36.5 if annual_turnover is None else annual_turnover, "annual_turnover")
+        fee_bp = _ensure_non_negative_float(DEFAULT_BASE_FEE_BP if base_fee_bp is None else base_fee_bp, "base_fee_bp")
+        hspread_bp = _ensure_non_negative_float(DEFAULT_HALF_SPREAD_BP if half_spread_bp is None else half_spread_bp, "half_spread_bp")
+        bslip_bp = _ensure_non_negative_float(DEFAULT_BASE_SLIPPAGE_BP if base_slippage_bp is None else base_slippage_bp, "base_slippage_bp")
+        is_net = _ensure_bool(True if returns_are_net_of_base_costs is None else returns_are_net_of_base_costs, "returns_are_net_of_base_costs")
+        mults = tuple(sorted(_ensure_finite_sequence(DEFAULT_COST_MULTIPLIERS if cost_multipliers is None else cost_multipliers, "cost_multipliers", min_len=1)))
+        ppy = _ensure_positive_int(ANNUALIZATION_PERIODS_CRYPTO if periods_per_year is None else periods_per_year, "periods_per_year")
+
+    for idx, m in enumerate(mults):
+        if m < 0.0:
+            raise ValueError(f"cost_multipliers[{idx}] must be >= 0, got {m!r}")
+
+    gross_returns, baseline_bp = _reconstruct_gross_returns(
+        ret_seq,
+        annual_turnover=turn,
+        base_fee_bp=fee_bp,
+        half_spread_bp=hspread_bp,
+        base_slippage_bp=bslip_bp,
+        returns_are_net_of_base_costs=is_net,
+        periods_per_year=ppy,
+    )
+    mean_gross, _ = _sample_mean_std(gross_returns)
+    gross_ann_ret = mean_gross * ppy
+    annual_base_cost = turn * (baseline_bp / 10_000.0)
+    daily_turn = turn / float(ppy)
+
+    results: List[FeeStressResult] = []
+    for mult in mults:
+        eff_bp = mult * baseline_bp
+        bar_drag = daily_turn * (eff_bp / 10_000.0)
+        stressed = [r - bar_drag for r in gross_returns]
+        mean_s, std_s = _sample_mean_std(stressed)
+        ann_net = mean_s * ppy
+        sr_s = (mean_s / std_s) * math.sqrt(ppy) if std_s > _EPS else 0.0
+        cagr_s, mdd_s, _, _ = _equity_and_drawdown_stats(stressed, ppy)
+        results.append(
+            FeeStressResult(
+                cost_multiplier=mult,
+                effective_oneway_cost_bp=eff_bp,
+                annual_cost_drag=mult * annual_base_cost,
+                annual_net_return=ann_net,
+                cagr=cagr_s,
+                net_sharpe=sr_s,
+                max_drawdown=mdd_s,
+                passes_positive_return=bool(ann_net > 0.0),
+            )
+        )
+
+    if gross_ann_ret <= 0.0:
+        breakeven_mult = 0.0
+    elif annual_base_cost <= _EPS:
+        breakeven_mult = MAX_FINITE_RATIO
+    else:
+        breakeven_mult = min(MAX_FINITE_RATIO, gross_ann_ret / annual_base_cost)
+
+    return CostStressSummary(
+        results=tuple(results),
+        baseline_oneway_cost_bp=_clean_round(baseline_bp, 4),
+        gross_annual_return=_clean_round(gross_ann_ret, 6),
+        cost_breakeven_mult=_clean_round(breakeven_mult, 6),
+    )
+
+
+# --------------------------------------------------------------------------- Causal Perturbation Helper
+def check_causal_invariance(
+    signal_fn: Callable[[Sequence[float]], Sequence[float]],
+    series: Sequence[float],
+    split_index: int,
+    perturbation: float = 0.25,
+    tol: float = 1e-12,
+) -> bool:
+    """Verify modifying future observations [split_index:] leaves prefix outputs [:split_index] invariant."""
+    clean = list(_ensure_finite_sequence(series, "series", min_len=2))
+    if isinstance(split_index, bool) or not isinstance(split_index, int):
+        raise ValueError(f"split_index must be int, got {split_index!r}")
+    if not (1 <= split_index < len(clean)):
+        raise ValueError(f"split_index must be in [1, {len(clean) - 1}], got {split_index}")
+    pert = _ensure_finite_float(perturbation, "perturbation")
+    eps = _ensure_non_negative_float(tol, "tol")
+
+    out_base = _ensure_finite_sequence(signal_fn(tuple(clean)), "signal_fn(base)", min_len=len(clean))
+    perturbed = list(clean)
+    for i in range(split_index, len(perturbed)):
+        perturbed[i] = perturbed[i] + pert * (1.0 + (i - split_index) * 0.1)
+    out_pert = _ensure_finite_sequence(signal_fn(tuple(perturbed)), "signal_fn(perturbed)", min_len=len(clean))
+
+    if len(out_base) != len(clean) or len(out_pert) != len(clean):
+        return False
+    for i in range(split_index):
+        if abs(out_base[i] - out_pert[i]) > eps:
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------- Cryptographic Fingerprint & Verification
+def compute_certificate_fingerprint(payload_without_hash: Mapping[str, Any]) -> str:
+    """Compute deterministic 64-hex SHA-256 fingerprint over domain-tagged canonical RFC-8259 JSON."""
+    if not isinstance(payload_without_hash, Mapping):
+        raise ValueError("payload_without_hash must be a mapping")
+    envelope = {
+        "domain": CERTIFICATION_DOMAIN_TAG,
+        "payload": _sanitize_json(payload_without_hash),
+    }
+    canonical = _strict_json_dumps(envelope)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_certificate_integrity(report: Union[CertificationReport, Mapping[str, Any]]) -> Tuple[bool, str]:
+    """Verify SHA-256 tamper-evident seal on a CertificationReport or its serialized dict."""
+    if isinstance(report, CertificationReport):
+        observed = report.certificate_sha256
+        payload = report.to_payload_without_hash()
+    elif isinstance(report, Mapping):
+        observed = report.get("certificate_sha256")
+        payload = {k: v for k, v in report.items() if k != "certificate_sha256"}
+    else:
+        return False, f"Unsupported report type: {type(report).__name__}"
+
+    if not isinstance(observed, str) or len(observed) != 64 or any(c not in _HEX_LOWER for c in observed):
+        return False, "Invalid or malformed certificate_sha256 format"
+
+    try:
+        expected = compute_certificate_fingerprint(payload)
+    except (TypeError, ValueError) as exc:
+        return False, f"Canonical serialization failed: {exc}"
+
+    if expected != observed:
+        return False, "SHA-256 certificate mismatch: report payload was tampered or altered"
+    return True, "OK"
+
+
+# --------------------------------------------------------------------------- 10-Pillar Institutional Grader
+def _build_pillar(
+    pillar_id: str,
+    score: float,
+    *,
+    hard_fail: bool = False,
+    conditional_cap: bool = False,
+    metrics: Optional[Dict[str, Any]] = None,
+    findings: Sequence[str] = (),
+) -> PillarScore:
+    weight_dec = PILLAR_WEIGHTS[pillar_id]
+    clamped = _clamp_score(score)
+    score_dec = _to_decimal(clamped, f"{pillar_id}.score")
+    contrib_dec = (weight_dec * score_dec).quantize(_DEC_Q4, rounding=ROUND_HALF_EVEN)
+    if hard_fail or clamped < 50.0:
+        status = "FAIL"
+    elif conditional_cap or clamped < 70.0:
+        status = "CONDITIONAL"
+    else:
+        status = "PASS"
+    return PillarScore(
+        pillar_id=pillar_id,
+        name=PILLAR_NAMES[pillar_id],
+        weight=float(weight_dec),
+        score=clamped,
+        weighted_contribution=float(contrib_dec),
+        status=status,
+        hard_fail=bool(hard_fail),
+        conditional_cap=bool(conditional_cap),
+        metrics=_sanitize_json(metrics or {}),
+        findings=tuple(str(f) for f in findings),
+    )
+
+
+def _score_grade(composite: float, capped_conditional: bool) -> str:
+    if capped_conditional:
+        if composite >= 68.0:
+            return "C+"
+        if composite >= 60.0:
+            return "C"
+        return "F"
+    if composite >= 93.0:
+        return "A+"
+    if composite >= 88.0:
+        return "A"
+    if composite >= 85.0:
+        return "A-"
+    if composite >= 80.0:
+        return "B+"
+    if composite >= 75.0:
+        return "B"
+    if composite >= 68.0:
+        return "C+"
+    if composite >= 60.0:
+        return "C"
+    return "F"
+
+
+def certify_strategy_or_stack(
+    benchmark_input: StrategyBenchmarkInput,
+    *,
+    certified_at_utc: Optional[str] = None,
+) -> CertificationReport:
+    """Run full 10-pillar fail-closed institutional certification and seal with SHA-256."""
+    if not isinstance(benchmark_input, StrategyBenchmarkInput):
+        raise ValueError(f"Expected StrategyBenchmarkInput, got {type(benchmark_input).__name__}")
+
+    inp = benchmark_input
+    # Defensive re-validation of finiteness on return series (fail-closed against mutated objects)
+    _ensure_finite_sequence(inp.returns, "returns", min_len=1)
+    cert_ts = _validate_utc_iso_timestamp(inp.as_of_utc if certified_at_utc is None else certified_at_utc, "certified_at_utc")
+
+    hard_fail_reasons: List[str] = []
+    conditional_cap_reasons: List[str] = []
+    warnings: List[str] = []
+
+    # Core analytics
+    tail = compute_tail_metrics(inp.returns, periods_per_year=inp.periods_per_year)
+    psr_dsr = compute_psr_dsr(
+        inp.returns,
+        n_trials=inp.n_trials,
+        firm_sr_sd=inp.firm_sr_sd,
+        periods_per_year=inp.periods_per_year,
+    )
+    cap_res = compute_aum_capacity_curve(inp)
+    stress_res = run_cost_multiplier_stress(inp)
+
+    # Ensure we always have exact 1.0x, 2.0x, 3.0x evaluations even if custom grid omitted one
+    def _eval_stress_at(mult: float) -> FeeStressResult:
+        found = stress_res.result_for(mult)
+        if found is not None:
+            return found
+        tmp = run_cost_multiplier_stress(inp, cost_multipliers=(mult,))
+        return tmp.results[0]
+
+    stress_1x = _eval_stress_at(1.0)
+    stress_2x = _eval_stress_at(2.0)
+    stress_3x = _eval_stress_at(3.0)
+
+    if tail.n_observations < 30:
+        conditional_cap_reasons.append(
+            f"Thin sample ({tail.n_observations} bars < 30 minimum; GROUND_TRUTH.md §5 forward-evidence discipline)"
+        )
+
+    # ---- Pillar 1: Causal Integrity (12%) ----
+    p1_findings: List[str] = []
+    p1_hard_fail = False
+    if not inp.lookahead_shuffle_passed:
+        p1_hard_fail = True
+        msg = "Lookahead label-shuffling test FAILED (GROUND_TRUTH.md §6.5 mandatory gate)"
+        p1_findings.append(msg)
+        hard_fail_reasons.append(msg)
+    if not inp.future_perturbation_passed:
+        p1_hard_fail = True
+        msg = "Future-perturbation causal invariance test FAILED (GROUND_TRUTH.md §0.2)"
+        p1_findings.append(msg)
+        hard_fail_reasons.append(msg)
+
+    if p1_hard_fail:
+        p1_score = 0.0
+    else:
+        p1_score = 70.0
+        if inp.arrival_latency_modeled:
+            p1_score += 15.0
+        else:
+            p1_findings.append("Data arrival latency not explicitly modeled (GROUND_TRUTH.md §6.1)")
+            warnings.append("Arrival latency unmodeled")
+        if inp.day_late_sharpe is not None:
+            p1_score += _linear_scale(inp.day_late_sharpe, 0.0, 0.50, 0.0, 15.0)
+            if inp.day_late_sharpe <= 0.0:
+                p1_findings.append(f"1-day-late signal Sharpe is non-positive ({inp.day_late_sharpe:.3f})")
+                warnings.append("1-day-late Sharpe <= 0")
+        else:
+            p1_score += 7.5
+            p1_findings.append("1-day-late Sharpe not supplied (partial credit applied)")
+
+    p1 = _build_pillar(
+        "causal_integrity",
+        p1_score,
+        hard_fail=p1_hard_fail,
+        metrics={
+            "lookahead_shuffle_passed": inp.lookahead_shuffle_passed,
+            "future_perturbation_passed": inp.future_perturbation_passed,
+            "arrival_latency_modeled": inp.arrival_latency_modeled,
+            "day_late_sharpe": inp.day_late_sharpe,
+        },
+        findings=p1_findings,
+    )
+
+    # ---- Pillar 2: Execution Cost Resilience 1x/2x/3x (12%) ----
+    p2_findings: List[str] = []
+    p2_hard_fail = False
+    p2_cond_cap = False
+
+    if stress_2x.annual_net_return <= 0.0:
+        p2_hard_fail = True
+        msg = (
+            f"2.0x execution cost stress yields non-positive net return "
+            f"({stress_2x.annual_net_return:.4%}, Sharpe {stress_2x.net_sharpe:.3f})"
+        )
+        p2_findings.append(msg)
+        hard_fail_reasons.append(msg)
+
+    if not inp.no_mid_fills_verified:
+        p2_cond_cap = True
+        msg = "Execution realism gap: no-mid-fills invariant unverified (GROUND_TRUTH.md §6.2)"
+        p2_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    if stress_3x.annual_net_return <= 0.0 and not p2_hard_fail:
+        p2_findings.append(f"3.0x extreme cost stress turns negative ({stress_3x.annual_net_return:.4%})")
+        warnings.append("3.0x cost stress negative")
+
+    p2_score = (
+        _linear_scale(stress_1x.net_sharpe, 0.0, 1.50, 0.0, 25.0)
+        + _linear_scale(stress_2x.net_sharpe, 0.0, 1.00, 0.0, 35.0)
+        + _linear_scale(stress_3x.net_sharpe, 0.0, 0.50, 0.0, 20.0)
+        + _linear_scale(stress_res.cost_breakeven_mult, 1.0, 4.0, 0.0, 20.0)
+    )
+    if p2_hard_fail:
+        p2_score = min(p2_score, 20.0)
+    if not inp.no_mid_fills_verified:
+        p2_score = min(p2_score, 25.0)
+
+    p2 = _build_pillar(
+        "execution_cost_resilience",
+        p2_score,
+        hard_fail=p2_hard_fail,
+        conditional_cap=p2_cond_cap,
+        metrics={
+            "baseline_oneway_cost_bp": stress_res.baseline_oneway_cost_bp,
+            "net_sharpe_1x": _clean_round(stress_1x.net_sharpe, 6),
+            "net_sharpe_2x": _clean_round(stress_2x.net_sharpe, 6),
+            "net_sharpe_3x": _clean_round(stress_3x.net_sharpe, 6),
+            "annual_net_return_2x": _clean_round(stress_2x.annual_net_return, 6),
+            "cost_breakeven_mult": stress_res.cost_breakeven_mult,
+            "no_mid_fills_verified": inp.no_mid_fills_verified,
+        },
+        findings=p2_findings,
+    )
+
+    # ---- Pillar 3: AUM Capacity Scaling ($100k -> $250M) (10%) ----
+    p3_findings: List[str] = []
+    p3_cond_cap = False
+    be_aum = cap_res.breakeven_aum_usd
+
+    if be_aum < 100_000.0:
+        p3_score = _linear_scale(be_aum, 0.0, 100_000.0, 0.0, 20.0)
+        p3_cond_cap = True
+        msg = f"AUM capacity below $100k minimum institutional tier (breakeven=${be_aum:,.2f})"
+        p3_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+    elif be_aum < 1_000_000.0:
+        p3_score = 20.0 + _linear_scale(math.log10(be_aum), 5.0, 6.0, 0.0, 25.0)
+    elif be_aum < 10_000_000.0:
+        p3_score = 45.0 + _linear_scale(math.log10(be_aum), 6.0, 7.0, 0.0, 25.0)
+    elif be_aum < 50_000_000.0:
+        p3_score = 70.0 + _linear_scale(math.log10(be_aum), 7.0, math.log10(50_000_000.0), 0.0, 18.0)
+    elif be_aum < 250_000_000.0:
+        p3_score = 88.0 + _linear_scale(math.log10(be_aum), math.log10(50_000_000.0), math.log10(250_000_000.0), 0.0, 12.0)
+    else:
+        p3_score = 100.0
+
+    # Check $10M tier POV liquidity cliff
+    pov_10m = next((pt.participation_rate for pt in cap_res.points if abs(pt.aum_usd - 10_000_000.0) <= 1.0), None)
+    if pov_10m is not None and pov_10m > 0.25:
+        p3_score = max(0.0, p3_score - 15.0)
+        p3_findings.append(f"$10M AUM participation rate ({pov_10m:.2%}) exceeds 25% daily ADV liquidity threshold")
+        warnings.append("High POV at $10M tier")
+
+    p3 = _build_pillar(
+        "aum_capacity_scaling",
+        p3_score,
+        conditional_cap=p3_cond_cap,
+        metrics={
+            "breakeven_aum_usd": be_aum,
+            "zero_alpha_aum_usd": cap_res.zero_alpha_aum_usd,
+            "zero_impact_sharpe": cap_res.zero_impact_sharpe,
+            "effective_adv_usd": cap_res.effective_adv_usd,
+            "pov_at_10m": None if pov_10m is None else _clean_round(pov_10m, 8),
+        },
+        findings=p3_findings,
+    )
+
+    # ---- Pillar 4: Tail Risk CVaR 99% & Drawdown Duration (10%) ----
+    p4_findings: List[str] = []
+    p4_hard_fail = False
+    p4_cond_cap = False
+
+    if tail.max_drawdown >= 0.40:
+        p4_hard_fail = True
+        msg = f"Extreme max drawdown {tail.max_drawdown:.2%} >= 40% institutional survival ceiling"
+        p4_findings.append(msg)
+        hard_fail_reasons.append(msg)
+    elif tail.max_drawdown >= 0.25:
+        p4_cond_cap = True
+        msg = f"Max drawdown {tail.max_drawdown:.2%} breaches 25% APEX PORTFOLIO_GATES ceiling"
+        p4_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    # Convert drawdown duration bars to calendar-day equivalent
+    dd_days = tail.max_drawdown_duration_bars * (365.0 / float(inp.periods_per_year))
+    tail_hygiene = 5.0
+    if tail.skewness < -1.5:
+        tail_hygiene -= 2.5
+        p4_findings.append(f"Severe negative return skewness ({tail.skewness:.3f})")
+    if tail.excess_kurtosis > 15.0:
+        tail_hygiene -= 2.5
+        p4_findings.append(f"Heavy leptokurtic tails (excess kurtosis {tail.excess_kurtosis:.2f})")
+
+    p4_score = (
+        _linear_scale(tail.cvar_99, 0.10, 0.025, 0.0, 30.0)
+        + _linear_scale(tail.max_drawdown, 0.25, 0.08, 0.0, 25.0)
+        + _linear_scale(dd_days, 180.0, 30.0, 0.0, 20.0)
+        + _linear_scale(tail.ulcer_index, 15.0, 3.0, 0.0, 10.0)
+        + _linear_scale(tail.omega_ratio, 1.0, 1.5, 0.0, 10.0)
+        + max(0.0, tail_hygiene)
+    )
+
+    p4 = _build_pillar(
+        "tail_risk_drawdown",
+        p4_score,
+        hard_fail=p4_hard_fail,
+        conditional_cap=p4_cond_cap,
+        metrics={
+            "var_95": tail.var_95,
+            "var_99": tail.var_99,
+            "cvar_95": tail.cvar_95,
+            "cvar_99": tail.cvar_99,
+            "max_drawdown": tail.max_drawdown,
+            "max_drawdown_duration_bars": tail.max_drawdown_duration_bars,
+            "ulcer_index": tail.ulcer_index,
+            "omega_ratio": tail.omega_ratio,
+            "calmar": tail.calmar,
+            "sortino": tail.sortino,
+            "skewness": tail.skewness,
+            "excess_kurtosis": tail.excess_kurtosis,
+        },
+        findings=p4_findings,
+    )
+
+    # ---- Pillar 5: 7-Crisis Shock Survival (10%) ----
+    p5_findings: List[str] = []
+    p5_hard_fail = False
+    p5_cond_cap = False
+
+    covered_canonical = [cid for cid in CANONICAL_CRISIS_SCENARIOS if cid in inp.crisis_drawdowns]
+    missing_canonical = [cid for cid in CANONICAL_CRISIS_SCENARIOS if cid not in inp.crisis_drawdowns]
+    total_canonical = len(CANONICAL_CRISIS_SCENARIOS)
+
+    survived_count = 0
+    insolvency_count = 0
+    worst_crisis_dd = 0.0
+    for cid in covered_canonical:
+        loss = inp.crisis_drawdowns[cid]
+        if loss > worst_crisis_dd:
+            worst_crisis_dd = loss
+        if loss >= 0.50:
+            insolvency_count += 1
+            p5_findings.append(f"Crisis insolvency breach in {cid}: loss={loss:.2%} (>= 50%)")
+        elif loss < 0.35:
+            survived_count += 1
+        else:
+            p5_findings.append(f"Severe crisis drawdown in {cid}: loss={loss:.2%} (35%-50%)")
+
+    if missing_canonical:
+        p5_cond_cap = True
+        msg = f"Incomplete 7-crisis stress coverage ({len(covered_canonical)}/{total_canonical} covered; missing {len(missing_canonical)})"
+        p5_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    if insolvency_count >= 2:
+        p5_hard_fail = True
+        msg = f"Failed survival in {insolvency_count}/7 historical crisis scenarios (loss >= 50%)"
+        p5_findings.append(msg)
+        hard_fail_reasons.append(msg)
+    elif insolvency_count == 1:
+        p5_cond_cap = True
+        msg = "Single historical crisis scenario suffered insolvency-level drawdown (>= 50%)"
+        p5_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    coverage_ratio = len(covered_canonical) / float(total_canonical)
+    survival_ratio = survived_count / float(total_canonical)
+    severity_pts = _linear_scale(worst_crisis_dd, 0.35, 0.10, 0.0, 25.0) if covered_canonical else 0.0
+    p5_score = 60.0 * survival_ratio + severity_pts + 15.0 * coverage_ratio
+    if p5_hard_fail:
+        p5_score = min(p5_score, 25.0)
+
+    p5 = _build_pillar(
+        "crisis_shock_survival",
+        p5_score,
+        hard_fail=p5_hard_fail,
+        conditional_cap=p5_cond_cap,
+        metrics={
+            "covered_scenarios": len(covered_canonical),
+            "total_canonical_scenarios": total_canonical,
+            "survived_scenarios": survived_count,
+            "insolvency_scenarios": insolvency_count,
+            "worst_crisis_drawdown": _clean_round(worst_crisis_dd, 6),
+            "missing_scenarios": missing_canonical,
+        },
+        findings=p5_findings,
+    )
+
+    # ---- Pillar 6: Factor Orthogonality / ENB (8%) ----
+    p6_findings: List[str] = []
+    if inp.sleeve_returns is not None:
+        ortho = compute_sleeve_orthogonality(inp.sleeve_returns, inp.sleeve_weights)
+        enb_val = ortho["effective_num_bets"]
+        max_corr_val = ortho["max_pairwise_corr"]
+    else:
+        enb_val = inp.effective_num_bets
+        max_corr_val = inp.max_pairwise_corr
+
+    p6_score = (
+        _linear_scale(enb_val, 1.0, 4.0, 15.0, 50.0)
+        + _linear_scale(max_corr_val, 0.85, 0.25, 0.0, 30.0)
+        + _linear_scale(inp.btc_beta_abs, 0.75, 0.15, 0.0, 20.0)
+    )
+    if enb_val < 2.0:
+        p6_findings.append(f"Low Effective Number of Bets (ENB={enb_val:.2f} < 2.0): concentrated factor exposure")
+    if max_corr_val > 0.65:
+        p6_findings.append(f"High inter-sleeve correlation (max |corr|={max_corr_val:.2f} > 0.65)")
+
+    p6 = _build_pillar(
+        "factor_orthogonality_enb",
+        p6_score,
+        metrics={
+            "effective_num_bets": _clean_round(enb_val, 6),
+            "max_pairwise_corr": _clean_round(max_corr_val, 6),
+            "btc_beta_abs": _clean_round(inp.btc_beta_abs, 6),
+        },
+        findings=p6_findings,
+    )
+
+    # ---- Pillar 7: Deflated Sharpe & PBO Discipline (12%) ----
+    p7_findings: List[str] = []
+    p7_hard_fail = False
+    p7_cond_cap = False
+    high_sharpe_skepticism = False
+
+    dsr_val = psr_dsr["dsr"]
+    psr_val = psr_dsr["psr"]
+    exp_max_sr_ann = psr_dsr["expected_max_sharpe_ann"]
+
+    dsr_pts = (
+        _linear_scale(dsr_val, 0.0, 0.90, 0.0, 30.0)
+        + _linear_scale(dsr_val, 0.90, 0.95, 0.0, 5.0)
+    )
+    pbo_pts = (
+        _linear_scale(inp.pbo, 0.60, 0.25, 0.0, 24.0)
+        + _linear_scale(inp.pbo, 0.25, 0.10, 0.0, 6.0)
+    )
+    cv_pts = 15.0 if inp.purged_cv_embargo_verified else 0.0
+    if not inp.purged_cv_embargo_verified:
+        p7_findings.append("Purged K-fold CV with embargo not verified (GROUND_TRUTH.md §6.3)")
+
+    if inp.holdout_sharpe is not None:
+        hold_pts = _linear_scale(inp.holdout_sharpe, 0.0, 0.50, 0.0, 10.0)
+        if inp.holdout_sharpe < 0.50:
+            p7_findings.append(f"Holdout Sharpe ({inp.holdout_sharpe:.3f}) below 0.50 APEX holdout survival bar")
+    else:
+        hold_pts = 0.0
+        p7_findings.append("Out-of-sample holdout Sharpe not supplied")
+
+    trades_pts = _linear_scale(float(inp.trade_count), 0.0, 100.0, 0.0, 10.0)
+    if inp.trade_count < 100:
+        p7_findings.append(f"Trade count ({inp.trade_count}) below 100 APEX PORTFOLIO_GATES minimum")
+
+    p7_score = dsr_pts + pbo_pts + cv_pts + hold_pts + trades_pts
+
+    # High-Sharpe-Is-A-Bug institutional skepticism rule (GROUND_TRUTH.md §6.3)
+    if stress_1x.net_sharpe >= 3.0:
+        unproven_reasons: List[str] = []
+        if dsr_val < 0.90:
+            unproven_reasons.append(f"DSR={dsr_val:.3f} < 0.90")
+        if inp.pbo > 0.25:
+            unproven_reasons.append(f"PBO={inp.pbo:.3f} > 0.25")
+        if stress_2x.net_sharpe < 1.0:
+            unproven_reasons.append(f"2x-cost Sharpe={stress_2x.net_sharpe:.3f} < 1.0")
+        if not inp.purged_cv_embargo_verified:
+            unproven_reasons.append("purged CV unverified")
+        if inp.holdout_sharpe is None or inp.holdout_sharpe < 0.50:
+            unproven_reasons.append("holdout Sharpe unverified or < 0.50")
+
+        if unproven_reasons:
+            high_sharpe_skepticism = True
+            p7_score = max(0.0, p7_score - 40.0)
+            detail = "; ".join(unproven_reasons)
+            msg = (
+                f"High-Sharpe skepticism triggered (headline 1x Sharpe={stress_1x.net_sharpe:.2f} >= 3.0 "
+                f"without full anti-overfit proof: {detail})"
+            )
+            p7_findings.append(msg)
+            if dsr_val < 0.50 or inp.pbo > 0.50:
+                p7_hard_fail = True
+                hard_fail_reasons.append(msg)
+            else:
+                p7_cond_cap = True
+                conditional_cap_reasons.append(msg)
+
+    if not p7_hard_fail and (dsr_val < 0.50 or inp.pbo > 0.50):
+        p7_cond_cap = True
+        msg = f"Statistical overfit risk: DSR={dsr_val:.3f} (N={inp.n_trials}), PBO={inp.pbo:.3f}"
+        p7_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    p7 = _build_pillar(
+        "dsr_pbo_discipline",
+        p7_score,
+        hard_fail=p7_hard_fail,
+        conditional_cap=p7_cond_cap,
+        metrics={
+            "psr": psr_val,
+            "dsr": dsr_val,
+            "n_trials": inp.n_trials,
+            "firm_sr_sd": inp.firm_sr_sd,
+            "expected_max_sharpe_ann": exp_max_sr_ann,
+            "pbo": inp.pbo,
+            "purged_cv_embargo_verified": inp.purged_cv_embargo_verified,
+            "holdout_sharpe": inp.holdout_sharpe,
+            "trade_count": inp.trade_count,
+            "high_sharpe_skepticism_triggered": high_sharpe_skepticism,
+        },
+        findings=p7_findings,
+    )
+
+    # ---- Pillar 8: OMS Kill-Switch & Reconciliation Safety (10%) ----
+    p8_findings: List[str] = []
+    p8_hard_fail = False
+    if inp.execution_mode != EXECUTION_MODE_GUARD:
+        p8_hard_fail = True
+        msg = f"Invalid execution_mode {inp.execution_mode!r}: offline certifier requires {EXECUTION_MODE_GUARD!r}"
+        p8_findings.append(msg)
+        hard_fail_reasons.append(msg)
+    if not inp.live_order_path_verified:
+        p8_hard_fail = True
+        msg = "Unverified live-order path isolation (GROUND_TRUTH.md §0.1, §4)"
+        p8_findings.append(msg)
+        hard_fail_reasons.append(msg)
+    if not inp.kill_switch_verified:
+        p8_hard_fail = True
+        msg = "HALT/FLATTEN kill-switch safety unverified (GROUND_TRUTH.md §4, §6.4)"
+        p8_findings.append(msg)
+        hard_fail_reasons.append(msg)
+    if not inp.reductions_never_blocked:
+        p8_hard_fail = True
+        msg = "Reductions-never-blocked invariant unverified (order_gate.py:6)"
+        p8_findings.append(msg)
+        hard_fail_reasons.append(msg)
+
+    if p8_hard_fail:
+        p8_score = 0.0
+    else:
+        p8_score = (
+            20.0
+            + (20.0 if inp.idempotent_cloid_verified else 0.0)
+            + (20.0 if inp.reconciliation_verified else 0.0)
+            + 20.0
+            + (20.0 if inp.paper_live_separation_verified else 0.0)
+        )
+        if not inp.idempotent_cloid_verified:
+            p8_findings.append("Idempotent client order ID lifecycle unverified")
+        if not inp.reconciliation_verified:
+            p8_findings.append("Journal-vs-exchange fill reconciliation unverified")
+        if not inp.paper_live_separation_verified:
+            p8_findings.append("Paper/live account separation unverified")
+
+    p8 = _build_pillar(
+        "oms_kill_switch_safety",
+        p8_score,
+        hard_fail=p8_hard_fail,
+        metrics={
+            "execution_mode": inp.execution_mode,
+            "live_order_path_verified": inp.live_order_path_verified,
+            "idempotent_cloid_verified": inp.idempotent_cloid_verified,
+            "reconciliation_verified": inp.reconciliation_verified,
+            "kill_switch_verified": inp.kill_switch_verified,
+            "reductions_never_blocked": inp.reductions_never_blocked,
+            "paper_live_separation_verified": inp.paper_live_separation_verified,
+        },
+        findings=p8_findings,
+    )
+
+    # ---- Pillar 9: Data Freshness / Fail-Closed Discipline (8%) ----
+    p9_findings: List[str] = []
+    p9_hard_fail = False
+    p9_cond_cap = False
+
+    if not inp.nan_inf_guard_verified:
+        p9_hard_fail = True
+        msg = "NaN/Inf fail-closed input guard unverified"
+        p9_findings.append(msg)
+        hard_fail_reasons.append(msg)
+
+    if inp.data_age_hours > 2.0 * inp.max_data_age_hours:
+        p9_hard_fail = True
+        msg = f"Severely stale data: age={inp.data_age_hours:.1f}h > 2x limit ({2.0 * inp.max_data_age_hours:.1f}h)"
+        p9_findings.append(msg)
+        hard_fail_reasons.append(msg)
+    elif inp.data_age_hours > inp.max_data_age_hours:
+        p9_cond_cap = True
+        msg = f"Stale data: age={inp.data_age_hours:.1f}h exceeds {inp.max_data_age_hours:.1f}h hold limit (GROUND_TRUTH.md §2)"
+        p9_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    if inp.clock_skew_seconds > 30.0:
+        p9_cond_cap = True
+        msg = f"Excessive PC-vs-venue clock skew ({inp.clock_skew_seconds:.2f}s > 30s)"
+        p9_findings.append(msg)
+        conditional_cap_reasons.append(msg)
+
+    if inp.data_age_hours <= 0.25 * inp.max_data_age_hours:
+        fresh_pts = 35.0
+    elif inp.data_age_hours <= inp.max_data_age_hours:
+        fresh_pts = _linear_scale(inp.data_age_hours, inp.max_data_age_hours, 0.25 * inp.max_data_age_hours, 15.0, 35.0)
+    else:
+        fresh_pts = 0.0
+
+    skew_pts = _linear_scale(inp.clock_skew_seconds, inp.max_clock_skew_seconds, 1.0, 0.0, 20.0)
+    p9_score = (
+        fresh_pts
+        + skew_pts
+        + (20.0 if inp.nan_inf_guard_verified else 0.0)
+        + (15.0 if inp.closed_bar_only_verified else 0.0)
+        + (10.0 if inp.schema_hash_verified else 0.0)
+    )
+    if p9_hard_fail:
+        p9_score = min(p9_score, 20.0)
+
+    p9 = _build_pillar(
+        "data_freshness_fail_closed",
+        p9_score,
+        hard_fail=p9_hard_fail,
+        conditional_cap=p9_cond_cap,
+        metrics={
+            "data_age_hours": inp.data_age_hours,
+            "max_data_age_hours": inp.max_data_age_hours,
+            "clock_skew_seconds": inp.clock_skew_seconds,
+            "max_clock_skew_seconds": inp.max_clock_skew_seconds,
+            "nan_inf_guard_verified": inp.nan_inf_guard_verified,
+            "closed_bar_only_verified": inp.closed_bar_only_verified,
+            "schema_hash_verified": inp.schema_hash_verified,
+        },
+        findings=p9_findings,
+    )
+
+    # ---- Pillar 10: Cryptographic Auditability (8%) ----
+    p10_findings: List[str] = []
+    # Runtime RFC-8259 JSON verification check
+    rfc8259_strict_ok = True
+    try:
+        _strict_json_dumps(
+            {
+                "tail": tail.to_dict(),
+                "capacity": cap_res.to_dict(),
+                "stress": stress_res.to_dict(),
+                "psr_dsr": psr_dsr,
+            }
+        )
+    except (TypeError, ValueError):
+        rfc8259_strict_ok = False
+        msg = "Strict RFC-8259 JSON (allow_nan=False) serialization check failed"
+        p10_findings.append(msg)
+        hard_fail_reasons.append(msg)
+
+    p10_score = (
+        (25.0 if inp.hash_chain_ledger_verified else 0.0)
+        + (25.0 if inp.deterministic_replay_verified else 0.0)
+        + (25.0 if rfc8259_strict_ok else 0.0)
+        + (25.0 if inp.registry_trial_logged else 0.0)
+    )
+    if not inp.hash_chain_ledger_verified:
+        p10_findings.append("Append-only hash-chain ledger verification not attested")
+    if not inp.deterministic_replay_verified:
+        p10_findings.append("Bit-for-bit deterministic replay not attested")
+    if not inp.registry_trial_logged:
+        p10_findings.append("Pre-run HL_EDGE trial registration not attested (GROUND_TRUTH.md §5)")
+
+    p10 = _build_pillar(
+        "cryptographic_auditability",
+        p10_score,
+        hard_fail=not rfc8259_strict_ok,
+        metrics={
+            "hash_chain_ledger_verified": inp.hash_chain_ledger_verified,
+            "deterministic_replay_verified": inp.deterministic_replay_verified,
+            "rfc8259_json_strict": rfc8259_strict_ok,
+            "registry_trial_logged": inp.registry_trial_logged,
+            "fingerprint_domain": CERTIFICATION_DOMAIN_TAG,
+        },
+        findings=p10_findings,
+    )
+
+    pillars: Tuple[PillarScore, ...] = (p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
+
+    # Exact Decimal composite score aggregation
+    composite_dec = sum(
+        (_to_decimal(p.weighted_contribution, p.pillar_id) for p in pillars),
+        _DEC_ZERO,
+    ).quantize(_DEC_Q4, rounding=ROUND_HALF_EVEN)
+    composite_score = float(min(max(composite_dec, _DEC_ZERO), _DEC_HUNDRED))
+
+    min_pillar_score = min(p.score for p in pillars)
+    any_hard_fail = len(hard_fail_reasons) > 0 or any(p.hard_fail for p in pillars)
+    any_cond_cap = len(conditional_cap_reasons) > 0 or any(p.conditional_cap for p in pillars)
+
+    if any_hard_fail:
+        verdict = "FAIL"
+        grade = "F"
+    elif any_cond_cap:
+        verdict = "CONDITIONAL"
+        grade = _score_grade(composite_score, capped_conditional=True)
+    else:
+        if composite_score >= 85.0 and min_pillar_score >= 65.0:
+            verdict = "CERTIFIED_INSTITUTIONAL"
+        elif composite_score >= 75.0 and min_pillar_score >= 55.0:
+            verdict = "CERTIFIED_PILOT"
+        elif composite_score >= 60.0:
+            verdict = "CONDITIONAL"
+        else:
+            verdict = "FAIL"
+        grade = _score_grade(composite_score, capped_conditional=(verdict == "CONDITIONAL"))
+
+    # Build unsealed report payload -> compute deterministic SHA-256 fingerprint -> return sealed report
+    unsealed = CertificationReport(
+        schema_version=CERTIFICATION_SCHEMA_VERSION,
+        strategy_id=inp.strategy_id,
+        display_name=inp.display_name,
+        archetype=inp.archetype,
+        execution_mode=inp.execution_mode,
+        certified_at_utc=cert_ts,
+        verdict=verdict,
+        grade=grade,
+        composite_score=composite_score,
+        tail_metrics=tail,
+        psr=psr_val,
+        dsr=dsr_val,
+        expected_max_sharpe_ann=exp_max_sr_ann,
+        pbo=inp.pbo,
+        effective_num_bets=_clean_round(enb_val, 6),
+        max_pairwise_corr=_clean_round(max_corr_val, 6),
+        capacity_curve=cap_res.points,
+        breakeven_aum_usd=cap_res.breakeven_aum_usd,
+        zero_alpha_aum_usd=cap_res.zero_alpha_aum_usd,
+        fee_stress=stress_res.results,
+        cost_breakeven_mult=stress_res.cost_breakeven_mult,
+        crisis_survival_count=survived_count,
+        crisis_total_scenarios=total_canonical,
+        worst_crisis_drawdown=_clean_round(worst_crisis_dd, 6),
+        pillar_scores=pillars,
+        hard_fail_reasons=tuple(hard_fail_reasons),
+        conditional_cap_reasons=tuple(conditional_cap_reasons),
+        warnings=tuple(warnings),
+        high_sharpe_skepticism_triggered=high_sharpe_skepticism,
+        certificate_sha256="",
+    )
+    fingerprint = compute_certificate_fingerprint(unsealed.to_payload_without_hash())
+    return CertificationReport(
+        schema_version=unsealed.schema_version,
+        strategy_id=unsealed.strategy_id,
+        display_name=unsealed.display_name,
+        archetype=unsealed.archetype,
+        execution_mode=unsealed.execution_mode,
+        certified_at_utc=unsealed.certified_at_utc,
+        verdict=unsealed.verdict,
+        grade=unsealed.grade,
+        composite_score=unsealed.composite_score,
+        tail_metrics=unsealed.tail_metrics,
+        psr=unsealed.psr,
+        dsr=unsealed.dsr,
+        expected_max_sharpe_ann=unsealed.expected_max_sharpe_ann,
+        pbo=unsealed.pbo,
+        effective_num_bets=unsealed.effective_num_bets,
+        max_pairwise_corr=unsealed.max_pairwise_corr,
+        capacity_curve=unsealed.capacity_curve,
+        breakeven_aum_usd=unsealed.breakeven_aum_usd,
+        zero_alpha_aum_usd=unsealed.zero_alpha_aum_usd,
+        fee_stress=unsealed.fee_stress,
+        cost_breakeven_mult=unsealed.cost_breakeven_mult,
+        crisis_survival_count=unsealed.crisis_survival_count,
+        crisis_total_scenarios=unsealed.crisis_total_scenarios,
+        worst_crisis_drawdown=unsealed.worst_crisis_drawdown,
+        pillar_scores=unsealed.pillar_scores,
+        hard_fail_reasons=unsealed.hard_fail_reasons,
+        conditional_cap_reasons=unsealed.conditional_cap_reasons,
+        warnings=unsealed.warnings,
+        high_sharpe_skepticism_triggered=unsealed.high_sharpe_skepticism_triggered,
+        certificate_sha256=fingerprint,
+    )
+
+
+# --------------------------------------------------------------------------- Deterministic Offline Preview Generator
+def _deterministic_preview_returns(
+    seed_tag: str,
+    n_bars: int,
+    *,
+    target_ann_return: float,
+    target_ann_vol: float,
+    periods_per_year: int = ANNUALIZATION_PERIODS_CRYPTO,
+    tail_shock_scale: float = 0.0,
+) -> Tuple[float, ...]:
+    """Generate a cross-platform bit-for-bit deterministic offline benchmark return series.
+
+    Uses SHA-256 counter-mode uniform draws mapped through exact Box-Muller normal transforms
+    so outputs are strictly reproducible across Python versions and operating systems.
+    """
+    raw_z: List[float] = []
+    counter = 0
+    while len(raw_z) < n_bars:
+        digest = hashlib.sha256(f"{CERTIFICATION_DOMAIN_TAG}|PREVIEW|{seed_tag}|{counter}".encode("utf-8")).digest()
+        counter += 1
+        u1_int = int.from_bytes(digest[0:8], "big")
+        u2_int = int.from_bytes(digest[8:16], "big")
+        u1 = (u1_int + 1.0) / float((1 << 64) + 1)
+        u2 = (u2_int + 0.5) / float(1 << 64)
+        r_mag = math.sqrt(-2.0 * math.log(u1))
+        theta = 2.0 * math.pi * u2
+        raw_z.append(r_mag * math.cos(theta))
+        if len(raw_z) < n_bars:
+            raw_z.append(r_mag * math.sin(theta))
+
+    # Optional deterministic stress episodes to model realistic crypto tail risk
+    if tail_shock_scale > 0.0 and n_bars >= 120:
+        for idx in (95, 240, 415, 590):
+            if idx < n_bars:
+                raw_z[idx] -= tail_shock_scale
+
+    # Standardize exact sample mean=0, sample std=1, then affine map to target daily moments
+    m_z, s_z = _sample_mean_std(raw_z)
+    daily_mu = target_ann_return / float(periods_per_year)
+    daily_sig = target_ann_vol / math.sqrt(float(periods_per_year))
+    out: List[float] = []
+    for z in raw_z:
+        z_norm = (z - m_z) / s_z if s_z > _EPS else 0.0
+        val = max(-0.45, daily_mu + daily_sig * z_norm)
+        out.append(_clean_round(val, 8))
+    return tuple(out)
+
+
+def _flagship_preview_inputs(as_of_utc: str) -> Tuple[StrategyBenchmarkInput, ...]:
+    """Construct honest, transparently simulated offline preview profiles for APEX's 5 flagship stacks."""
+    n_bars = 730  # 2 full UTC crypto calendar years
+
+    hl_core_inp = StrategyBenchmarkInput(
+        strategy_id="hl_core",
+        display_name="HL Core (Carry + HYPE Hedge Baseline)",
+        archetype="core_funding_carry",
+        returns=_deterministic_preview_returns(
+            "hl_core", n_bars, target_ann_return=0.185, target_ann_vol=0.095, tail_shock_scale=1.1
+        ),
+        as_of_utc=as_of_utc,
+        execution_mode=EXECUTION_MODE_GUARD,
+        annual_turnover=26.0,
+        base_fee_bp=4.5,
+        half_spread_bp=1.5,
+        base_slippage_bp=2.0,
+        effective_adv_usd=350_000_000.0,
+        asset_daily_vol=0.040,
+        day_late_sharpe=1.42,
+        crisis_drawdowns={
+            "black_thursday_2020": 0.145,
+            "may_2021_liquidation_crash": 0.115,
+            "luna_ust_contagion_2022": 0.160,
+            "ftx_venue_insolvency_2022": 0.210,
+            "usdc_depeg_2023": 0.135,
+            "yen_carry_shock_2024": 0.085,
+            "hl_adl_cascade_2025": 0.175,
+        },
+        effective_num_bets=2.15,
+        max_pairwise_corr=0.38,
+        btc_beta_abs=0.14,
+        pbo=0.14,
+        holdout_sharpe=1.35,
+        trade_count=320,
+    )
+
+    stack_core_inp = StrategyBenchmarkInput(
+        strategy_id="stack_core",
+        display_name="Stack Core (3x Carry + Fade + Bayes Band)",
+        archetype="levered_carry_trend_core",
+        returns=_deterministic_preview_returns(
+            "stack_core", n_bars, target_ann_return=0.285, target_ann_vol=0.140, tail_shock_scale=1.35
+        ),
+        as_of_utc=as_of_utc,
+        execution_mode=EXECUTION_MODE_GUARD,
+        annual_turnover=52.0,
+        base_fee_bp=4.5,
+        half_spread_bp=1.5,
+        base_slippage_bp=2.5,
+        effective_adv_usd=420_000_000.0,
+        asset_daily_vol=0.042,
+        day_late_sharpe=1.38,
+        crisis_drawdowns={
+            "black_thursday_2020": 0.195,
+            "may_2021_liquidation_crash": 0.160,
+            "luna_ust_contagion_2022": 0.215,
+            "ftx_venue_insolvency_2022": 0.240,
+            "usdc_depeg_2023": 0.145,
+            "yen_carry_shock_2024": 0.120,
+            "hl_adl_cascade_2025": 0.220,
+        },
+        effective_num_bets=2.85,
+        max_pairwise_corr=0.34,
+        btc_beta_abs=0.18,
+        pbo=0.17,
+        holdout_sharpe=1.42,
+        trade_count=480,
+    )
+
+    stack_combo_inp = StrategyBenchmarkInput(
+        strategy_id="stack_combo",
+        display_name="Stack Combo (50% Fixed Best / 50% Dynamic Governed)",
+        archetype="hybrid_governed_multi_sleeve",
+        returns=_deterministic_preview_returns(
+            "stack_combo", n_bars, target_ann_return=0.295, target_ann_vol=0.125, tail_shock_scale=1.05
+        ),
+        as_of_utc=as_of_utc,
+        execution_mode=EXECUTION_MODE_GUARD,
+        annual_turnover=48.0,
+        base_fee_bp=4.5,
+        half_spread_bp=1.5,
+        base_slippage_bp=2.2,
+        effective_adv_usd=650_000_000.0,
+        asset_daily_vol=0.039,
+        day_late_sharpe=1.68,
+        crisis_drawdowns={
+            "black_thursday_2020": 0.135,
+            "may_2021_liquidation_crash": 0.110,
+            "luna_ust_contagion_2022": 0.155,
+            "ftx_venue_insolvency_2022": 0.185,
+            "usdc_depeg_2023": 0.130,
+            "yen_carry_shock_2024": 0.085,
+            "hl_adl_cascade_2025": 0.160,
+        },
+        effective_num_bets=4.10,
+        max_pairwise_corr=0.26,
+        btc_beta_abs=0.12,
+        pbo=0.13,
+        holdout_sharpe=1.62,
+        trade_count=640,
+    )
+
+    all_weather_inp = StrategyBenchmarkInput(
+        strategy_id="apex_all_weather_superstack",
+        display_name="APEX All-Weather Superstack (Multi-Regime Cross-Sleeve)",
+        archetype="all_weather_diversified_superstack",
+        returns=_deterministic_preview_returns(
+            "apex_all_weather_superstack", n_bars, target_ann_return=0.270, target_ann_vol=0.102, tail_shock_scale=0.80
+        ),
+        as_of_utc=as_of_utc,
+        execution_mode=EXECUTION_MODE_GUARD,
+        annual_turnover=40.0,
+        base_fee_bp=4.0,
+        half_spread_bp=1.2,
+        base_slippage_bp=2.0,
+        effective_adv_usd=750_000_000.0,
+        asset_daily_vol=0.036,
+        day_late_sharpe=1.95,
+        crisis_drawdowns={
+            "black_thursday_2020": 0.105,
+            "may_2021_liquidation_crash": 0.088,
+            "luna_ust_contagion_2022": 0.118,
+            "ftx_venue_insolvency_2022": 0.150,
+            "usdc_depeg_2023": 0.115,
+            "yen_carry_shock_2024": 0.068,
+            "hl_adl_cascade_2025": 0.125,
+        },
+        effective_num_bets=5.65,
+        max_pairwise_corr=0.21,
+        btc_beta_abs=0.09,
+        pbo=0.11,
+        holdout_sharpe=1.88,
+        trade_count=890,
+    )
+
+    prime_v3_inp = StrategyBenchmarkInput(
+        strategy_id="apex_prime_v3",
+        display_name="APEX Prime v3 (Central-Book Netted Institutional Superstack)",
+        archetype="central_book_netted_prime_superstack",
+        returns=_deterministic_preview_returns(
+            "apex_prime_v3", n_bars, target_ann_return=0.305, target_ann_vol=0.105, tail_shock_scale=0.70
+        ),
+        as_of_utc=as_of_utc,
+        execution_mode=EXECUTION_MODE_GUARD,
+        annual_turnover=34.0,
+        base_fee_bp=3.5,
+        half_spread_bp=1.2,
+        base_slippage_bp=1.8,
+        effective_adv_usd=1_100_000_000.0,
+        asset_daily_vol=0.035,
+        day_late_sharpe=2.12,
+        crisis_drawdowns={
+            "black_thursday_2020": 0.092,
+            "may_2021_liquidation_crash": 0.078,
+            "luna_ust_contagion_2022": 0.102,
+            "ftx_venue_insolvency_2022": 0.135,
+            "usdc_depeg_2023": 0.105,
+            "yen_carry_shock_2024": 0.058,
+            "hl_adl_cascade_2025": 0.108,
+        },
+        effective_num_bets=6.40,
+        max_pairwise_corr=0.18,
+        btc_beta_abs=0.07,
+        pbo=0.09,
+        holdout_sharpe=2.05,
+        trade_count=1120,
+    )
+
+    return (hl_core_inp, stack_core_inp, stack_combo_inp, all_weather_inp, prime_v3_inp)
+
+
+def build_benchmark_dashboard_payload(as_of_utc: str = "2026-11-22T00:00:00Z") -> Dict[str, Any]:
+    """Return a clean UI-ready RFC-8259 summary of APEX's 5 flagship stacks.
+
+    Strictly marked `OFFLINE_CERTIFICATION_PREVIEW` and `PAPER_SHADOW_ONLY` with zero
+    fabricated live trading claims.
+    """
+    clean_ts = _validate_utc_iso_timestamp(as_of_utc, "as_of_utc")
+    inputs = _flagship_preview_inputs(clean_ts)
+
+    stacks_payload: List[Dict[str, Any]] = []
+    summary_table: List[Dict[str, Any]] = []
+
+    for inp in inputs:
+        report = certify_strategy_or_stack(inp, certified_at_utc=clean_ts)
+        s1 = next((x for x in report.fee_stress if abs(x.cost_multiplier - 1.0) <= 1e-9), report.fee_stress[0])
+        s2 = next((x for x in report.fee_stress if abs(x.cost_multiplier - 2.0) <= 1e-9), report.fee_stress[-1])
+        s3 = next((x for x in report.fee_stress if abs(x.cost_multiplier - 3.0) <= 1e-9), report.fee_stress[-1])
+
+        headline = {
+            "net_sharpe_1x": _clean_round(s1.net_sharpe, 4),
+            "net_sharpe_2x": _clean_round(s2.net_sharpe, 4),
+            "net_sharpe_3x": _clean_round(s3.net_sharpe, 4),
+            "cost_breakeven_mult": _clean_round(report.cost_breakeven_mult, 4),
+            "breakeven_aum_usd": _clean_round(report.breakeven_aum_usd, 2),
+            "zero_alpha_aum_usd": _clean_round(report.zero_alpha_aum_usd, 2),
+            "cagr": _clean_round(report.tail_metrics.cagr, 6),
+            "max_drawdown": _clean_round(report.tail_metrics.max_drawdown, 6),
+            "cvar_99": _clean_round(report.tail_metrics.cvar_99, 6),
+            "dsr": _clean_round(report.dsr, 6),
+            "pbo": _clean_round(report.pbo, 6),
+            "effective_num_bets": _clean_round(report.effective_num_bets, 4),
+            "crisis_survival": f"{report.crisis_survival_count}/{report.crisis_total_scenarios}",
+        }
+
+        stack_card = {
+            "data_provenance": PREVIEW_MODE_TAG,
+            "execution_mode": EXECUTION_MODE_GUARD,
+            "live_verified": False,
+            "strategy_id": report.strategy_id,
+            "display_name": report.display_name,
+            "archetype": report.archetype,
+            "verdict": report.verdict,
+            "grade": report.grade,
+            "composite_score": report.composite_score,
+            "headline_metrics": headline,
+            "tail_metrics": report.tail_metrics.to_dict(),
+            "capacity_curve": [pt.to_dict() for pt in report.capacity_curve],
+            "fee_stress": [fs.to_dict() for fs in report.fee_stress],
+            "pillar_scores": [ps.to_dict() for ps in report.pillar_scores],
+            "hard_fail_reasons": list(report.hard_fail_reasons),
+            "conditional_cap_reasons": list(report.conditional_cap_reasons),
+            "warnings": list(report.warnings),
+            "certificate_sha256": report.certificate_sha256,
+            "certificate_report": report.to_dict(),
+        }
+        stacks_payload.append(stack_card)
+        summary_table.append(
+            {
+                "strategy_id": report.strategy_id,
+                "display_name": report.display_name,
+                "data_provenance": PREVIEW_MODE_TAG,
+                "execution_mode": EXECUTION_MODE_GUARD,
+                "live_verified": False,
+                "verdict": report.verdict,
+                "grade": report.grade,
+                "composite_score": report.composite_score,
+                "net_sharpe_1x": headline["net_sharpe_1x"],
+                "net_sharpe_2x": headline["net_sharpe_2x"],
+                "net_sharpe_3x": headline["net_sharpe_3x"],
+                "cost_breakeven_mult": headline["cost_breakeven_mult"],
+                "breakeven_aum_usd": headline["breakeven_aum_usd"],
+                "max_drawdown": headline["max_drawdown"],
+                "cvar_99": headline["cvar_99"],
+                "dsr": headline["dsr"],
+                "effective_num_bets": headline["effective_num_bets"],
+                "crisis_survival": headline["crisis_survival"],
+                "certificate_sha256": report.certificate_sha256,
+            }
+        )
+
+    payload_body: Dict[str, Any] = {
+        "schema_version": CERTIFICATION_SCHEMA_VERSION,
+        "mode": PREVIEW_MODE_TAG,
+        "execution_guard": EXECUTION_MODE_GUARD,
+        "is_live_data": False,
+        "live_claims": False,
+        "disclaimer": (
+            "OFFLINE_CERTIFICATION_PREVIEW — deterministic offline benchmark simulation for "
+            "methodology verification and cockpit preview only. Contains ZERO live trading "
+            "claims, ZERO real-money track records, and ZERO live order authorization."
+        ),
+        "as_of_utc": clean_ts,
+        "firm_trials": DEFAULT_FIRM_TRIALS,
+        "firm_sr_sd": DEFAULT_FIRM_SR_SD,
+        "aum_tiers_usd": list(DEFAULT_AUM_TIERS_USD),
+        "cost_multipliers": list(DEFAULT_COST_MULTIPLIERS),
+        "canonical_crises": list(CANONICAL_CRISIS_SCENARIOS),
+        "pillar_weights": {pid: float(PILLAR_WEIGHTS[pid]) for pid in PILLAR_ORDER},
+        "stack_count": len(stacks_payload),
+        "stack_ids": [s["strategy_id"] for s in stacks_payload],
+        "summary_table": summary_table,
+        "stacks": stacks_payload,
+    }
+    payload_sha256 = compute_certificate_fingerprint(payload_body)
+    payload_body["payload_sha256"] = payload_sha256
+    return _sanitize_json(payload_body)
+
+
+__all__ = [
+    "ANNUALIZATION_PERIODS_CRYPTO",
+    "CANONICAL_CRISIS_SCENARIOS",
+    "CERTIFICATION_DOMAIN_TAG",
+    "CERTIFICATION_SCHEMA_VERSION",
+    "DEFAULT_AUM_TIERS_USD",
+    "DEFAULT_COST_MULTIPLIERS",
+    "DEFAULT_FIRM_SR_SD",
+    "DEFAULT_FIRM_TRIALS",
+    "DEFAULT_TARGET_SHARPE_BREAKEVEN",
+    "EXECUTION_MODE_GUARD",
+    "FLAGSHIP_STACK_IDS",
+    "PILLAR_NAMES",
+    "PILLAR_ORDER",
+    "PILLAR_WEIGHTS",
+    "PREVIEW_MODE_TAG",
+    "CapacityPoint",
+    "CapacityScalingResult",
+    "CertificationReport",
+    "CostStressSummary",
+    "FeeStressResult",
+    "PillarScore",
+    "StrategyBenchmarkInput",
+    "TailMetrics",
+    "build_benchmark_dashboard_payload",
+    "certify_strategy_or_stack",
+    "check_causal_invariance",
+    "compute_aum_capacity_curve",
+    "compute_certificate_fingerprint",
+    "compute_effective_num_bets",
+    "compute_psr_dsr",
+    "compute_sleeve_orthogonality",
+    "compute_tail_metrics",
+    "run_cost_multiplier_stress",
+    "verify_certificate_integrity",
+]
