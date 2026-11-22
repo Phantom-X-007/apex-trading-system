@@ -96,7 +96,7 @@ def test_the_apex2_route_answers_with_the_token(server, tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------------------------------------ reads only what the server has
 def test_every_api_path_the_page_reads_is_a_server_route():
-    paths = set(re.findall(r'"(/api/[a-zA-Z0-9_/]+)"', JS))
+    paths = set(re.findall(r'"(/api/[a-zA-Z0-9_/-]+)"', JS))
     assert paths, "no API paths found"
     routes = set(S.routes())
     posts = {"/api/control", "/api/shutdown"}
@@ -157,7 +157,10 @@ def test_no_order_or_money_moving_path():
 
 
 # ------------------------------------------------------------------------------------------------ nothing from outside this PC
-@pytest.mark.parametrize("name", ["index.html", "chart.js", "depth.js", "app.js", "app.css", "live.js", "live.css", "terminal.css"])
+@pytest.mark.parametrize("name", [
+    "index.html", "chart.js", "depth.js", "app.js", "app.css", "live.js", "live.css", "terminal.css",
+    "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
+])
 def test_nothing_is_loaded_from_another_host(name):
     text = (V2 / name).read_text(encoding="utf-8")
     for url in re.findall(r"(?:https?:)?//[A-Za-z0-9.\-]+(?::\d+)?", text):
@@ -169,7 +172,10 @@ def test_nothing_is_loaded_from_another_host(name):
     assert "fetch(\"http" not in text and "url(http" not in text
     assert "@import" not in text and "fonts.googleapis" not in text
     if name == "index.html":
-        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == ["/v2/chart.js", "/v2/depth.js", "/v2/app.js", "/v2/live.js"]
+        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == [
+            "/v2/chart.js", "/v2/depth.js", "/v2/ticker_tape.js", "/v2/pro_widgets.js",
+            "/v2/cockpit_viz.js", "/v2/sim_studio.js", "/v2/war_room_viz.js", "/v2/app.js", "/v2/live.js",
+        ]
         assert "<script>" not in text                                          # the server's policy allows no inline script
 
 

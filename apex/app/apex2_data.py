@@ -538,21 +538,39 @@ def brand(path: Optional[Path] = None) -> dict:
     return BR.config(path=path)
 
 
-def cross_venue_matrix(venues_dir: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+def cross_venue_matrix(
+    venues_dir: Optional[Path] = None,
+    ttl_s: float = 60.0,
+    max_age_s: float = 7200.0,
+    now: Optional[datetime] = None,
+) -> dict:
     """Read-only cross-venue annualised funding & spread matrix across recorded venue feeds.
 
     GROUND_TRUTH §1.2: Never compare raw funding rates across venues with different intervals.
     Every venue rate is annualised on its own interval clock: `rate * (24 / interval_h) * 365`.
+
+    Wave 1 Audit Finding #12: reads actual recorded row timestamps (read_at / venue_ts / t / at / time),
+    surfaces explicit ``last_ts``, ``age_s``, ``stale``, ``fresh``, ``has_data``, and freshness-gated
+    ``connected`` flags per venue and per spread leg, and annualises Hyperliquid ``bin_rate`` on
+    ``bin_interval_h`` (default 8.0) instead of hardcoding 8.0.
     """
     from .. import venue_profiles as vp
     base = Path(venues_dir) if venues_dir is not None else Path("data/venues/funding")
-    key = f"cross_venue_matrix:{base.resolve()}"
+    max_age = float(max_age_s) if max_age_s is not None else 7200.0
+    key = f"cross_venue_matrix:{base.resolve()}:{max_age:.1f}"
     now_t = time.time()
-    hit = _cache.get(key)
-    if hit and now_t - hit[0] < ttl_s:
-        return hit[1]
+    if now is None and ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
 
     import gzip
+
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(timezone.utc)
 
     venue_latest: Dict[str, Dict[str, dict]] = {}
     venue_meta: Dict[str, dict] = {}
@@ -569,6 +587,11 @@ def cross_venue_matrix(venues_dir: Optional[Path] = None, ttl_s: float = 60.0) -
             "files": 0,
             "newest_file": None,
             "coins": 0,
+            "has_data": False,
+            "last_ts": None,
+            "age_s": None,
+            "stale": True,
+            "fresh": False,
             "connected": False,
         }
         if vdir.is_dir():
@@ -603,22 +626,36 @@ def cross_venue_matrix(venues_dir: Optional[Path] = None, ttl_s: float = 60.0) -
                         if ih <= 0:
                             ih = default_ih
                         ann = rate_f * (24.0 / ih) * 365.0
+                        raw_ts = row.get("read_at") or row.get("venue_ts") or row.get("t") or row.get("at") or row.get("time")
+                        parsed_dt = _when(raw_ts)
+                        age_s = round(max(0.0, (now_dt - parsed_dt).total_seconds()), 1) if parsed_dt is not None else None
+                        is_stale = (age_s is None) or (age_s > max_age)
+                        last_ts_iso = parsed_dt.isoformat(timespec="seconds") if parsed_dt is not None else (str(raw_ts) if raw_ts is not None else None)
                         latest_by_coin[coin] = {
                             "rate": rate_f,
                             "interval_h": ih,
                             "ann": ann,
-                            "t": row.get("t") or row.get("at") or row.get("time"),
+                            "t": last_ts_iso,
+                            "dt": parsed_dt,
+                            "age_s": age_s,
+                            "stale": is_stale,
                             "bin_rate": row.get("bin_rate"),
                         }
-                        # Hyperliquid predictedFundings rows can carry bin_rate (Binance 8h predicted funding)
+                        # Hyperliquid predictedFundings rows can carry bin_rate (Binance predicted funding)
                         if vname == "hyperliquid" and row.get("bin_rate") is not None:
                             try:
                                 br = float(row["bin_rate"])
+                                bin_ih = float(row.get("bin_interval_h") or 8.0)
+                                if bin_ih <= 0:
+                                    bin_ih = 8.0
                                 venue_latest.setdefault("binance_pred", {})[coin] = {
                                     "rate": br,
-                                    "interval_h": 8.0,
-                                    "ann": br * 3.0 * 365.0,
-                                    "t": row.get("t") or row.get("at"),
+                                    "interval_h": bin_ih,
+                                    "ann": br * (24.0 / bin_ih) * 365.0,
+                                    "t": last_ts_iso,
+                                    "dt": parsed_dt,
+                                    "age_s": age_s,
+                                    "stale": is_stale,
                                 }
                             except (TypeError, ValueError):
                                 pass
@@ -627,7 +664,22 @@ def cross_venue_matrix(venues_dir: Optional[Path] = None, ttl_s: float = 60.0) -
                 if latest_by_coin:
                     venue_latest[vname] = latest_by_coin
                     vmeta["coins"] = len(latest_by_coin)
-                    vmeta["connected"] = True
+                    vmeta["has_data"] = True
+                    newest_dt = max((r["dt"] for r in latest_by_coin.values() if r.get("dt") is not None), default=None)
+                    if newest_dt is not None:
+                        v_age_s = round(max(0.0, (now_dt - newest_dt).total_seconds()), 1)
+                        v_stale = v_age_s > max_age
+                        vmeta["last_ts"] = newest_dt.isoformat(timespec="seconds")
+                        vmeta["age_s"] = v_age_s
+                        vmeta["stale"] = v_stale
+                        vmeta["fresh"] = not v_stale
+                        vmeta["connected"] = not v_stale
+                    else:
+                        vmeta["last_ts"] = next((r.get("t") for r in latest_by_coin.values() if r.get("t") is not None), None)
+                        vmeta["age_s"] = None
+                        vmeta["stale"] = True
+                        vmeta["fresh"] = False
+                        vmeta["connected"] = False
         venue_meta[vname] = vmeta
 
     # Compute cross-venue annualised funding spreads across all coins observed on >=2 feeds
@@ -651,12 +703,21 @@ def cross_venue_matrix(venues_dir: Optional[Path] = None, ttl_s: float = 60.0) -
         rt_cost_bp = 2.0 * ((lo_prof.taker_bp if lo_prof else 5.0) + (hi_prof.taker_bp if hi_prof else 5.0))
         daily_edge_bp = (ann_spread / 365.0) * 10_000.0
         breakeven_d = (rt_cost_bp / daily_edge_bp) if daily_edge_bp > 1e-6 else None
+        lo_stale = bool(lo.get("stale", True))
+        hi_stale = bool(hi.get("stale", True))
         spreads.append({
             "coin": coin,
             "long_venue": lo_v,
             "long_ann": round(lo["ann"], 4),
+            "long_ts": lo.get("t"),
+            "long_age_s": lo.get("age_s"),
+            "long_stale": lo_stale,
             "short_venue": hi_v,
             "short_ann": round(hi["ann"], 4),
+            "short_ts": hi.get("t"),
+            "short_age_s": hi.get("age_s"),
+            "short_stale": hi_stale,
+            "stale": lo_stale or hi_stale,
             "ann_spread": round(ann_spread, 4),
             "rt_cost_bp": round(rt_cost_bp, 1),
             "breakeven_days": round(breakeven_d, 1) if breakeven_d is not None else None,
@@ -666,18 +727,32 @@ def cross_venue_matrix(venues_dir: Optional[Path] = None, ttl_s: float = 60.0) -
     # Also list top Hyperliquid standalone annualised carry rates if only 1 venue is connected
     hl_top = []
     for coin, r in sorted((venue_latest.get("hyperliquid") or {}).items(), key=lambda kv: abs(kv[1]["ann"]), reverse=True)[:20]:
-        hl_top.append({"coin": coin, "ann": round(r["ann"], 4), "interval_h": r["interval_h"], "rate": r["rate"]})
+        hl_top.append({
+            "coin": coin,
+            "ann": round(r["ann"], 4),
+            "interval_h": r["interval_h"],
+            "rate": r["rate"],
+            "last_ts": r.get("t"),
+            "age_s": r.get("age_s"),
+            "stale": bool(r.get("stale", True)),
+        })
 
+    fresh_venues = sorted(k for k, cmap in venue_latest.items() if any(not r.get("stale", True) for r in cmap.values()))
+    stale_venues = sorted(k for k, cmap in venue_latest.items() if cmap and all(r.get("stale", True) for r in cmap.values()))
     res = {
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "at": now_dt.isoformat(timespec="seconds"),
+        "max_age_s": max_age,
         "source": base.as_posix(),
         "venues": list(venue_meta.values()),
         "connected_venues": sorted(k for k, v in venue_latest.items() if v),
+        "fresh_venues": fresh_venues,
+        "stale_venues": stale_venues,
         "spreads": spreads[:30],
         "hl_funding_leaders": hl_top,
         "clock_rule": "Every rate annualised on its own venue interval: rate * (24 / interval_h) * 365",
     }
-    _cache[key] = (now_t, res)
+    if now is None and ttl_s > 0:
+        _cache[key] = (now_t, res)
     return res
 
 
@@ -886,6 +961,139 @@ def tearsheet_html(root: Optional[Path] = None) -> str:
         ledger_summary=ts,
         governance_summary=gov,
     )
+
+
+# ------------------------------------------------------------------------------------------------ Sprint 13: Flagship WOW Terminal read-only payloads
+def cockpit(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 30.0) -> dict:
+    """Read-only Visual Intelligence Cockpit payload (Venue Constellation, Regime DNA, 5-Second Brief, Workspaces, Glossary)."""
+    from . import cockpit_data as CD
+    from . import terminal_layouts as TL
+
+    base = Path(root) if root is not None else Path(".")
+    norm_role = "viewer" if str(role or "").lower() in ("viewer", "lp", "read_only", "readonly") else "owner"
+    key = f"cockpit:{base.resolve()}:{norm_role}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+
+    xm = cross_venue_matrix(venues_dir=base / "data" / "venues" / "funding", ttl_s=ttl_s)
+    pa = port_analytics(root=base, ttl_s=max(ttl_s, 60.0))
+    constellation = CD.build_venue_constellation(cross_venue_matrix=xm)
+    regime_dna = CD.build_regime_dna_payload(port_analytics=pa)
+
+    prim = pa.get("primary")
+    pbook = (pa.get("books") or {}).get(prim) if prim else {}
+    pm = (pbook or {}).get("metrics") or {}
+    spreads = xm.get("spreads") or []
+    hl_leaders = xm.get("hl_funding_leaders") or []
+    carry_ann_pct = 0.0
+    if spreads and spreads[0].get("ann_spread") is not None:
+        try:
+            carry_ann_pct = float(spreads[0]["ann_spread"]) * 100.0
+        except (TypeError, ValueError):
+            carry_ann_pct = 0.0
+    elif hl_leaders and hl_leaders[0].get("ann") is not None:
+        try:
+            carry_ann_pct = float(hl_leaders[0]["ann"]) * 100.0
+        except (TypeError, ValueError):
+            carry_ann_pct = 0.0
+
+    halt_state = "OK"
+    if (base / "state" / "mainnet" / "FLATTEN").exists():
+        halt_state = "FLATTEN"
+    elif (base / "state" / "mainnet" / "HALT").exists():
+        halt_state = "HALT"
+
+    snap = {
+        "gross": 0.0,
+        "net": 0.0,
+        "margin_util_pct": 0.0,
+        "carry_ann_pct": carry_ann_pct,
+        "max_dd_pct": abs(float(pm.get("max_dd") or 0.0)) * 100.0,
+        "sharpe": pm.get("sharpe"),
+        "halt_state": halt_state,
+        "crash_exit_pct": 0.0,
+    }
+    brief = CD.explain_portfolio_plain_english(snap)
+    ux = TL.build_terminal_ux_payload(role=norm_role)
+
+    res = {
+        "schema_version": 1,
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "read_only": True,
+        "role": norm_role,
+        "constellation": constellation,
+        "regime_dna": regime_dna,
+        "brief": brief,
+        "workspaces": ux["workspaces"],
+        "default_workspace": ux["default_workspace"],
+        "glossary": ux["glossary"],
+        "alert_types": ux["alert_types"],
+    }
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
+def sim_studio(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+    """Read-only Interactive Simulation & Strategy Studio payload (offline, zero live orders)."""
+    from . import sim_studio_data as SSD
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"sim_studio:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+    res = SSD.build_sim_studio_defaults(root=base)
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
+def war_room(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+    """Read-only Executive War-Room payload (PnL Waterfall, Liquidation Clusters, AI Council, Go-Live 10-Gate Board)."""
+    from . import war_room_data as WRD
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"war_room:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+    res = WRD.build_war_room_snapshot(root=base)
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
+def ddq(root: Optional[Path] = None, ttl_s: float = 120.0) -> dict:
+    """Read-only AIMA Institutional Investor DDQ JSON payload (zero secrets, strictly address-scrubbed)."""
+    from . import ddq_packager as DDQ
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"ddq:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+    br = brand(path=base / "state" / "app" / "brand.json")
+    res = DDQ.build_ddq_payload(root=base, brand_cfg=br)
+    if ttl_s > 0:
+        _cache[key] = (now_t, res)
+    return res
+
+
+def ddq_html(root: Optional[Path] = None, ttl_s: float = 120.0) -> str:
+    """Render self-contained, zero-CDN, print/PDF-ready AIMA Institutional Investor DDQ HTML export."""
+    from . import ddq_packager as DDQ
+
+    return DDQ.render_ddq_html(ddq(root=root, ttl_s=ttl_s))
 
 
 def page() -> dict:
