@@ -89,17 +89,38 @@ def make_exchange(address: str, key: str, factory: Optional[Callable] = None):
     require_testnet(ex)
     raw = ex.privatePostExchange
 
-    def only_ours(request, *a, **k):                                 # nothing but an order or a cancel by client id leaves this script
-        kind = (request.get("action") or {}).get("type") if isinstance(request, dict) else None
-        if kind not in ALLOWED_ACTIONS and not leverage_cut_allowed(request.get("action")):
+    def check(request) -> None:
+        action = (request.get("action") or {}) if isinstance(request, dict) else {}
+        kind = action.get("type") if isinstance(action, dict) else None
+        if kind not in ALLOWED_ACTIONS and not leverage_cut_allowed(action):
             raise RuntimeError(f"refusing to send a {kind!r} action")
-        why = trigger_refusal(request.get("action")) if kind == "order" else None
+        why = trigger_refusal(action) if kind == "order" else None
         if why:
             raise RuntimeError(f"refusing to send {why}")
         require_testnet(ex)
+
+    def only_orders(request, *a, **k):                                # nothing but an order, cancel by client id, or owner-switched leverage cut leaves this script
+        check(request)
         return raw(request, *a, **k)
-    ex.privatePostExchange = only_ours
+    ex.privatePostExchange = only_orders
+    if callable(getattr(ex, "private_post_exchange", None)):
+        ex.private_post_exchange = only_orders                        # Audit M-04: parity with mainnet.py (snake-case alias guarded too)
+    _guard_exchange_path(ex, check)
     return ex
+
+
+def _guard_exchange_path(ex, check: Callable[[dict], None]) -> None:
+    """ccxt's request() and fetch2() reach the exchange endpoint too (Audit M-04): a call for path 'exchange' is checked as privatePostExchange is."""
+    for name in ("request", "fetch2"):
+        raw = getattr(ex, name, None)
+        if not callable(raw):
+            continue
+
+        def guarded(path, api="public", method="GET", params=None, *a, _raw=raw, **k):
+            if str(path).split("?", 1)[0].strip("/").lower().endswith("exchange"):
+                check(params if isinstance(params, dict) else {})
+            return _raw(path, api, method, params if params is not None else {}, *a, **k)
+        setattr(ex, name, guarded)
 
 
 def require_testnet(ex) -> None:

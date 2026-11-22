@@ -573,17 +573,89 @@ def _heat_cls(val: Any) -> str:
     return "hm-flat"
 
 
-def _render_kv_rows(summary: Any, empty_label: str) -> str:
-    """Render an arbitrary summary mapping safely as scrubbed, escaped key-value table rows."""
+# Strictly allowlisted LP-safe export fields for external tear-sheet summaries.
+# Any field outside these explicit allowlists (e.g., operator_email, hostname,
+# private_ip, internal_notes, debug_dump, credentials, etc.) is dropped outright.
+LP_SAFE_LEDGER_FIELDS: Tuple[str, ...] = (
+    "verified",
+    "chain_valid",
+    "status",
+    "lines",
+    "entries",
+    "ledger_present",
+    "ledger_lines",
+    "ledger_books",
+    "registered_books",
+    "books",
+    "ledger_first_t",
+    "ledger_last_t",
+    "first_entry",
+    "last_entry",
+    "as_of",
+    "at",
+    "head_hash",
+    "head_prefix",
+    "ledger_head_prefix",
+    "fills_chaining_on",
+    "anchors",
+    "timestamp_anchors",
+    "custody",
+    "audit_status",
+    "verification_mode",
+    "merkle_root",
+)
+_LP_SAFE_LEDGER_SET = frozenset(LP_SAFE_LEDGER_FIELDS)
+
+LP_SAFE_GOVERNANCE_FIELDS: Tuple[str, ...] = (
+    "max_dd_stop",
+    "max_day_loss",
+    "max_dd",
+    "max_day",
+    "drawdown_limit",
+    "daily_loss_limit",
+    "hard_cap_usd",
+    "cap_usd",
+    "max_gross_leverage",
+    "max_gross",
+    "max_net_exposure",
+    "max_coin_exposure",
+    "max_coin",
+    "margin_max",
+    "audit_switches_on",
+    "safety_switches",
+    "kill_switch_status",
+    "kill_switch_armed",
+    "risk_mode",
+    "governance_mode",
+    "custody_model",
+    "custody",
+    "withdrawal_lock",
+    "withdrawals_disabled",
+    "reconciliation_status",
+    "execution_mode",
+    "venues",
+    "reporting_frequency",
+)
+_LP_SAFE_GOVERNANCE_SET = frozenset(LP_SAFE_GOVERNANCE_FIELDS)
+
+
+def _render_kv_rows(
+    summary: Any,
+    empty_label: str,
+    *,
+    allowed_keys: frozenset[str],
+) -> str:
+    """Render strictly allowlisted LP-safe summary fields as scrubbed, escaped table rows."""
     if not isinstance(summary, Mapping) or not summary:
         return f'<tr><td colspan="2" class="muted">{_esc(empty_label)}</td></tr>'
     rows: List[str] = []
+    dropped_count = 0
     for raw_k, raw_v in summary.items():
         k_str = str(raw_k).strip()
         if not k_str:
             continue
-        # Skip URL-shaped metadata keys (logo_url, link, etc.) outright.
-        if any(tok in k_str.lower() for tok in ("url", "href", "src", "secret", "token", "private_key")):
+        if k_str.lower() not in allowed_keys:
+            dropped_count += 1
             continue
         label = k_str.replace("_", " ").strip().title()
         if isinstance(raw_v, bool):
@@ -592,13 +664,17 @@ def _render_kv_rows(summary: Any, empty_label: str) -> str:
             f = _finite(raw_v)
             val_html = "&mdash;" if f is None else _esc(f"{raw_v:,}" if isinstance(raw_v, int) else f"{f:.4g}")
         elif isinstance(raw_v, (list, tuple)):
-            joined = ", ".join(scrub_sensitive_text(item) for item in raw_v[:12])
+            joined = ", ".join(
+                scrub_sensitive_text(item)
+                for item in raw_v[:12]
+                if not isinstance(item, Mapping)
+            )
             val_html = _esc(joined) if joined else "&mdash;"
         elif isinstance(raw_v, Mapping):
             parts = [
                 f"{scrub_sensitive_text(sk)}: {scrub_sensitive_text(sv)}"
                 for sk, sv in list(raw_v.items())[:8]
-                if not any(tok in str(sk).lower() for tok in ("url", "secret", "token", "key"))
+                if str(sk).strip().lower() in allowed_keys and not isinstance(sv, Mapping)
             ]
             val_html = _esc("; ".join(parts)) if parts else "&mdash;"
         else:
@@ -606,6 +682,8 @@ def _render_kv_rows(summary: Any, empty_label: str) -> str:
             val_html = _esc(s) if s else "&mdash;"
         rows.append(f"<tr><th>{_esc(label)}</th><td class=\"num\">{val_html}</td></tr>")
     if not rows:
+        if dropped_count > 0:
+            return '<tr><td colspan="2" class="muted">Internal / non-LP fields omitted ([REDACTED]).</td></tr>'
         return f'<tr><td colspan="2" class="muted">{_esc(empty_label)}</td></tr>'
     return "\n".join(rows)
 
@@ -716,8 +794,16 @@ def render_tearsheet_html(
     if not hm_rows_html:
         hm_rows_html.append('<tr><td colspan="14" class="muted center">No monthly return history available.</td></tr>')
 
-    ledger_rows_html = _render_kv_rows(ledger_summary, "No cryptographic ledger summary provided.")
-    gov_rows_html = _render_kv_rows(governance_summary, "No risk governance summary provided.")
+    ledger_rows_html = _render_kv_rows(
+        ledger_summary,
+        "No cryptographic ledger summary provided.",
+        allowed_keys=_LP_SAFE_LEDGER_SET,
+    )
+    gov_rows_html = _render_kv_rows(
+        governance_summary,
+        "No risk governance summary provided.",
+        allowed_keys=_LP_SAFE_GOVERNANCE_SET,
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
