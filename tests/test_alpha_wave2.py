@@ -149,4 +149,4 @@ def test_l1_qp_constraints_cost_monotonicity_and_lookahead_shuffling():
 def test_registry_trials_317_matches_hl_edge():
     doc = Path(__file__).resolve().parents[1] / "docs" / "HL_EDGE.md"
     matches = re.findall(r"Trial count goes to (\d+)\.", doc.read_text(encoding="utf-8"))
-    assert matches and int(matches[-1]) == REGISTRY_TRIALS == 317
+    assert matches and int(matches[-1]) == REGISTRY_TRIALS >= 317

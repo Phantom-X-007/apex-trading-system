@@ -301,6 +301,7 @@ class Shock:
     fade_exit: Optional[int] = None      # the step the weekend legs are closed by the hourly pass (Monday 04:00 UTC)
     with_fade: bool = False
     proxied: List[str] = field(default_factory=list)
+    frozen_settle: Optional[Dict[str, Tuple[int, float]]] = None     # Audit V07: {coin: (settle_step, settle_px_mult)} validator freeze & force-settle
 
     def __post_init__(self):
         n = len(self.ret)
@@ -329,14 +330,18 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
     looks = LOOKS_PER_HOUR * shock.step_hours
     E, low, slip, k_now = 1.0, 1.0, 0.0, 1.0
     halt: dict = {"peak": 1.0, "day": "0", "day_start": 1.0}
+    frozen_settle = dict(shock.frozen_settle or {})
+    frozen_now: set = set()
     ev = {"pc_stop": None, "exch_stops": [], "stops_unfilled": [], "funding_stops": [], "iso_liquidated": [], "adl_closed": [], "adl_reopened": [],
-          "account_liquidated": None, "flatten_left": None}
+          "frozen_settled": [], "account_liquidated": None, "flatten_left": None}
     flat = False
     closed_by_adl: Dict[str, float] = {}
 
     def close(c: str, share: float = 1.0) -> None:
         """Trades share of the leg out at the scenario's depth; the trade sells a long into the bids and buys a short back from the asks."""
         nonlocal E, slip
+        if c in frozen_now:                                 # single-market freeze: venue refuses all orders on this coin until settlement
+            return
         q = n[c] * share
         cost = abs(q) * liq.cost_bp(c, -q * spec.equity, shock.stress) * 1e-4
         E -= cost
@@ -345,6 +350,8 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
 
     for t in range(len(shock.ret)):
         rt, ft = shock.ret.iloc[t], shock.fund.iloc[t]
+        frozen_now.clear()
+        frozen_now.update(c for c, (st_step, _) in frozen_settle.items() if t < st_step)
         if not shock.up[t]:                                 # nothing trades, triggers or is liquidated, but the book is still marked:
             for c in coins:                                 # the move and the scenario's funding accrue (audit E01: they were dropped,
                 R = float(rt.get(c, 0.0) or 0.0)            # so an outage ending the horizon hid its loss), and the reopen is a gap
@@ -365,6 +372,19 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
         jump = bool(shock.gap[t]) or reopen_gap
         reopen_gap = False
         for c in coins:
+            if c in frozen_now:                             # frozen market: no trading, no stop execution, mark frozen until settlement
+                continue
+            if c in frozen_settle and t == frozen_settle[c][0]:
+                settle_px = max(0.0, float(frozen_settle[c][1]))
+                if n[c]:
+                    if live[c]:                             # resting stop cannot fill on a validator-frozen / delisted market
+                        live[c] = False
+                        ev["stops_unfilled"].append(c)
+                    E += n[c] * (settle_px / px[c] - 1.0)
+                    n[c] = 0.0
+                    ev["frozen_settled"].append(c)
+                px[c] = settle_px
+                continue
             R = float(rt.get(c, 0.0) or 0.0)
             p_new = px[c] * (1 + R)
             if n[c] and live[c]:
@@ -400,7 +420,7 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
                     closed_by_adl[c] = w[c]
                     n[c] = 0.0
                     ev["adl_closed"].append(c)
-        if any(n.values()) and E <= maintenance(n, modes):
+        if (any(n.values()) and E <= maintenance(n, modes)) or E <= 0.0:
             for c in coins:
                 if n[c]:
                     close(c)
@@ -457,7 +477,7 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
                     close(c)
         if exch:                                               # each pass sets a stop again once the mid has moved a quarter of its distance
             for c in coins:                                    # either way (exch_stops.fresh): a slow move against the leg is followed
-                if not n[c]:
+                if not n[c] or c in frozen_now:
                     continue
                 if not live[c] or abs(px[c] / anchor[c] - 1) > xs.REANCHOR_SHARE * dist[c]:
                     anchor[c], live[c] = px[c], True
@@ -466,8 +486,9 @@ def simulate_shock(book: dict, spec: BookSpec, shock: Shock, liq: Liquidity, exc
     return {"loss": round(1 - E, 4), "worst": round(1 - low, 4), "gross": round(gross0, 3), "pc_stop": ev["pc_stop"],
             "exch_stops": len(ev["exch_stops"]), "stops_unfilled": len(ev["stops_unfilled"]), "funding_stops": len(ev["funding_stops"]),
             "iso_liquidated": len(ev["iso_liquidated"]), "adl_closed": len(ev["adl_closed"]), "adl_reopened": len(ev["adl_reopened"]),
-            "account_liquidated": ev["account_liquidated"], "flatten_left": ev["flatten_left"], "throttle_end": round(k_now, 3),
-            "slippage_pct": round(slip, 5), "slippage_usd": round(slip * spec.equity, 2), "proxied": list(shock.proxied)}
+            "frozen_settled": len(ev["frozen_settled"]), "account_liquidated": ev["account_liquidated"], "flatten_left": ev["flatten_left"],
+            "throttle_end": round(k_now, 3), "slippage_pct": round(slip, 5), "slippage_usd": round(slip * spec.equity, 2),
+            "proxied": list(shock.proxied)}
 
 
 # ------------------------------------------------------------------------------------------------ the shocks
@@ -524,6 +545,18 @@ def synthetic_shocks(book: dict) -> List[Shock]:
         r = _frame(coins, steps, lambda c: np.array([0.0, -side[c] * 0.25, 1 / (1 - side[c] * 0.25) - 1]) if c == big else np.zeros(steps))
         g = np.array([False, True, True])
         out.append(Shock("oracle_deviation", f"the largest crypto leg ({big}) marks 25 % against for one hour, then back", r, _frame(coins, steps, zero), gap=g))
+        # Audit V07 (JELLY/XPL 2025): single-market manipulation where a small-cap short is frozen by validators and force-settled at 2.5x
+        short_alts = [c for c in crypto if kind(c) == "alt" and w[c] < 0]
+        alts = [c for c in crypto if kind(c) == "alt"]
+        pool = short_alts or alts or crypto
+        victim = max(pool, key=lambda c: (abs(w[c]), c))
+        settle_px = 2.5 if w[victim] < 0 else 0.4
+        desc = "short squeezed & force-settled at 2.5x" if w[victim] < 0 else "long crashed & force-settled at 0.4x"
+        out.append(Shock("frozen_and_settled",
+                         f"single-market manipulation (V07, JELLY/XPL): {victim} validator-frozen then {desc} with stops unfilled",
+                         _frame(coins, steps, zero), _frame(coins, steps, zero),
+                         gap=np.array([False, True, False]), stress=STRESS["reopen"],
+                         frozen_settle={victim: (1, settle_px)}))
     steps = 12
     pc = np.zeros(steps, bool)
     r = _frame(coins, steps, lambda c: _ramp(-0.08 if kind(c) == "major" else -0.18, steps, 0, 12) if kind(c) != "builder" else np.zeros(steps))
