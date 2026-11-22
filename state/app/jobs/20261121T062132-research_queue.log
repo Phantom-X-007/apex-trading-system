@@ -1,0 +1,4 @@
+running shock_cross_count: -m apex.shock_cross count -> reports\research\shock_cross_count_20261121T062132Z.log
+  done in 6 s, exit 0
+running shock_cross: -m apex.shock_cross run -> reports\research\shock_cross_20261121T062138Z.log
+  done in 128 s, exit 0

@@ -1,0 +1,14 @@
+{
+ "t": "2026-11-16T05:37:40.478026",
+ "from": "stack_all",
+ "to": "stack_best",
+ "files": [
+  "risk.json",
+  "no_book.json",
+  "funding_stop.json",
+  "fade_legs.json",
+  "order_gate.json",
+  "shadow/",
+  "owned.json"
+ ]
+}

@@ -1,0 +1,81 @@
+{
+ "runner": "stack_best",
+ "status": "ok",
+ "from": "2026-11-16 05:37:40.478026",
+ "to": "2026-11-16 07:00:20.001217",
+ "hours": 1.4,
+ "opening_cycles_skipped": 0,
+ "testnet_return": 0.006331954417733376,
+ "transfers_left_out": 0,
+ "testnet_equity_from": 1024.96,
+ "paper_return_journal": -0.0023770000000000735,
+ "paper_journal_from": "2026-11-16 05:31:12.006155",
+ "paper_journal_to": "2026-11-16 06:00:20.000701",
+ "paper_equity_from": 10000.0,
+ "paper_price_gain_modelled": 0.0009752397110305818,
+ "paper_return_modelled": 0.0009850910387390263,
+ "paper_parts": {
+  "price": 0.0009752397110305818,
+  "costs": -1.2153857632882548e-05,
+  "funding": 2.20051853413271e-05
+ },
+ "gap_to_paper": 0.00534686337899435,
+ "gap_to_paper_prices": 0.005356714706702795,
+ "parts": {
+  "testnet_prices": 0.00018433841320636144,
+  "tracking": 0.0013201778384684783,
+  "funding_testnet": null,
+  "funding_tracking": -2.199307051871417e-05,
+  "fees": -0.00040750858570090537,
+  "slippage": -0.0008274615594755137,
+  "paper_costs": -3.49387463479044e-05,
+  "rest": 0.005134249089362548
+ },
+ "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 7 of 75 rows match the positions in the fill logs, so it is not this copy's account",
+ "funding_testnet_at_mainnet_rates": -0.0001910254140400083,
+ "prices": {
+  "cycles_with_marks": 3,
+  "edge_prices_filled": 0,
+  "fills_without_entry_price": 0,
+  "testnet_edges": "recorded marks"
+ },
+ "unrated": [],
+ "execution": {
+  "filled_orders": 26,
+  "minimum_rejections": 0,
+  "no_book_rejections": 0,
+  "minimum_skips": 2
+ },
+ "real_legs": 27,
+ "shadow_legs": 11,
+ "fill_notional": 987.159075,
+ "unpriced": [],
+ "testnet_price_worst": {
+  "APT": -0.00011,
+  "HBAR": -0.0001,
+  "ADA": -9e-05,
+  "ICP": -8e-05,
+  "ONDO": -4e-05,
+  "PENDLE": -3e-05
+ },
+ "testnet_price_best": {
+  "INJ": 8e-05,
+  "XPL": 0.00011,
+  "MON": 0.00012,
+  "SKR": 0.00016
+ },
+ "tracking_worst": {
+  "spot:HYPE": -0.00052,
+  "XPL": -0.00043,
+  "WLFI": -0.00042,
+  "MORPHO": -0.00026,
+  "GRASS": -0.00022,
+  "INJ": -0.00019
+ },
+ "tracking_best": {
+  "ICP": 0.00037,
+  "APT": 0.00047,
+  "HYPE": 0.00052,
+  "SKR": 0.00142
+ }
+}

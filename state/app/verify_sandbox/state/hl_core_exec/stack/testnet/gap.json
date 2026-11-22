@@ -1,0 +1,81 @@
+{
+ "runner": "stack",
+ "status": "ok",
+ "from": "2026-11-13 06:29:28.297648",
+ "to": "2026-11-14 20:20:00.002218",
+ "hours": 37.8,
+ "opening_cycles_skipped": 0,
+ "testnet_return": 0.01608931042904893,
+ "transfers_left_out": 0,
+ "testnet_equity_from": 982.64,
+ "paper_return_journal": -0.0018722525134549084,
+ "paper_journal_from": "2026-11-12 14:07:06.908139",
+ "paper_journal_to": "2026-11-14 08:07:08.523147",
+ "paper_equity_from": 10222.98,
+ "paper_price_gain_modelled": 0.01726613448092706,
+ "paper_return_modelled": 0.017597134124083737,
+ "paper_parts": {
+  "price": 0.01726613448092706,
+  "costs": -0.00016462944527169583,
+  "funding": 0.0004956290884283728
+ },
+ "gap_to_paper": -0.001507823695034806,
+ "gap_to_paper_prices": -0.0011768240518781302,
+ "parts": {
+  "testnet_prices": 0.0002374307986648266,
+  "tracking": -0.02221881655289486,
+  "funding_testnet": null,
+  "funding_tracking": -0.00044817546313204995,
+  "fees": -0.0004977947162745259,
+  "slippage": -0.001070274973540666,
+  "paper_costs": -0.0006188899137131738,
+  "rest": 0.023108697125855643
+ },
+ "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 490 of 830 rows match the positions in the fill logs, so it is not this copy's account",
+ "funding_testnet_at_mainnet_rates": 0.00010366832376943694,
+ "prices": {
+  "cycles_with_marks": 38,
+  "edge_prices_filled": 0,
+  "fills_without_entry_price": 0,
+  "testnet_edges": "recorded marks"
+ },
+ "unrated": [],
+ "execution": {
+  "filled_orders": 46,
+  "minimum_rejections": 0,
+  "no_book_rejections": 38,
+  "minimum_skips": 0
+ },
+ "real_legs": 45,
+ "shadow_legs": 25,
+ "fill_notional": 1087.0579220000002,
+ "unpriced": [],
+ "testnet_price_worst": {
+  "BTC": -0.0016,
+  "MEGA": -0.00154,
+  "PENDLE": -0.00065,
+  "LDO": -0.00046,
+  "ETH": -0.00023,
+  "FET": -0.00013
+ },
+ "testnet_price_best": {
+  "ZRO": 0.00037,
+  "RENDER": 0.00039,
+  "CC": 0.00047,
+  "SOL": 0.0021
+ },
+ "tracking_worst": {
+  "HYPE": -0.09561,
+  "ASTER": -0.01545,
+  "ENA": -0.00615,
+  "FARTCOIN": -0.0047,
+  "XPL": -0.00457,
+  "ARB": -0.0042
+ },
+ "tracking_best": {
+  "LINK": 0.00446,
+  "CRV": 0.00461,
+  "DOT": 0.00533,
+  "spot:HYPE": 0.09566
+ }
+}

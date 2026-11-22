@@ -1,0 +1,323 @@
+{
+ "on": true,
+ "ran": "2026-11-20T04:22:41",
+ "placed": [
+  "AVAX"
+ ],
+ "kept": [
+  "AAVE",
+  "ADA",
+  "ALT",
+  "APT",
+  "ARB",
+  "BNB",
+  "BTC",
+  "CASHCAT",
+  "CHIP",
+  "DOGE",
+  "ETH",
+  "FIL",
+  "GRAM",
+  "HBAR",
+  "ICP",
+  "INJ",
+  "JUP",
+  "LDO",
+  "MEGA",
+  "NIL",
+  "ONDO",
+  "PENDLE",
+  "PENGU",
+  "PUMP",
+  "SKR",
+  "SOL",
+  "SPX",
+  "SUI",
+  "TAO",
+  "TIA",
+  "TRUMP",
+  "USELESS",
+  "VVV",
+  "WLD",
+  "XLM",
+  "XMR",
+  "kPEPE"
+ ],
+ "cancelled": [
+  "AVAX"
+ ],
+ "failed": {},
+ "notes": [],
+ "resting": {
+  "AAVE": {
+   "coin": "AAVE",
+   "cloid": "0x566d67f02f82134265a2550edeedb1c1",
+   "side": -1,
+   "qty": 59.79,
+   "trigger": 83.364
+  },
+  "ADA": {
+   "coin": "ADA",
+   "cloid": "0x566d67f02f821342039960b61fd27b43",
+   "side": -1,
+   "qty": 33044.0,
+   "trigger": 0.12175
+  },
+  "ALT": {
+   "coin": "ALT",
+   "cloid": "0x566d67f02f8213428650cf849e86466f",
+   "side": 1,
+   "qty": 233095.0,
+   "trigger": 0.005305
+  },
+  "APT": {
+   "coin": "APT",
+   "cloid": "0x566d67f02f8213426703fa837df0cf1f",
+   "side": -1,
+   "qty": 21877.55,
+   "trigger": 0.3206
+  },
+  "ARB": {
+   "coin": "ARB",
+   "cloid": "0x566d67f02f82134249b1117b33a6b6e1",
+   "side": -1,
+   "qty": 2678.7,
+   "trigger": 0.09714
+  },
+  "AVAX": {
+   "coin": "AVAX",
+   "cloid": "0x566d67f02f8213426113627fe2f5cb96",
+   "side": -1,
+   "qty": 1449.52,
+   "trigger": 5.5202
+  },
+  "BNB": {
+   "coin": "BNB",
+   "cloid": "0x566d67f02f821342b86e91c97fa24b5e",
+   "side": -1,
+   "qty": 3.642,
+   "trigger": 453.98
+  },
+  "BTC": {
+   "coin": "BTC",
+   "cloid": "0x566d67f02f82134240dbdf2de847a48e",
+   "side": 1,
+   "qty": 0.25511,
+   "trigger": 74672.0
+  },
+  "CASHCAT": {
+   "coin": "CASHCAT",
+   "cloid": "0x566d67f02f8213421b43a41fe0225720",
+   "side": 1,
+   "qty": 31143.0,
+   "trigger": 0.049405
+  },
+  "CHIP": {
+   "coin": "CHIP",
+   "cloid": "0x566d67f02f821342ab6bb3c9297ea83e",
+   "side": 1,
+   "qty": 13739.0,
+   "trigger": 0.032934
+  },
+  "DOGE": {
+   "coin": "DOGE",
+   "cloid": "0x566d67f02f821342a7745c49f0ae9b8a",
+   "side": 1,
+   "qty": 10454.0,
+   "trigger": 0.069352
+  },
+  "ETH": {
+   "coin": "ETH",
+   "cloid": "0x566d67f02f821342ac446b9e9a36dc2a",
+   "side": -1,
+   "qty": 3.9838,
+   "trigger": 1377.2
+  },
+  "FIL": {
+   "coin": "FIL",
+   "cloid": "0x566d67f02f82134200bbd1cf124fbbeb",
+   "side": -1,
+   "qty": 1585.7,
+   "trigger": 0.44222
+  },
+  "GRAM": {
+   "coin": "GRAM",
+   "cloid": "0x566d67f02f821342f9035fd805107a85",
+   "side": 1,
+   "qty": 2916.0,
+   "trigger": 1.211
+  },
+  "HBAR": {
+   "coin": "HBAR",
+   "cloid": "0x566d67f02f8213424d98ad965f8f1633",
+   "side": -1,
+   "qty": 83117.0,
+   "trigger": 0.042559
+  },
+  "ICP": {
+   "coin": "ICP",
+   "cloid": "0x566d67f02f821342c3bee106c97b2ff1",
+   "side": -1,
+   "qty": 2774.83,
+   "trigger": 1.7345
+  },
+  "INJ": {
+   "coin": "INJ",
+   "cloid": "0x566d67f02f8213421c1e98906a4d6d09",
+   "side": -1,
+   "qty": 218.6,
+   "trigger": 5.3402
+  },
+  "JUP": {
+   "coin": "JUP",
+   "cloid": "0x566d67f02f8213429529d024469ea1af",
+   "side": -1,
+   "qty": 14370.0,
+   "trigger": 0.18967
+  },
+  "LDO": {
+   "coin": "LDO",
+   "cloid": "0x566d67f02f821342eaf3de2a7a0ce3fc",
+   "side": -1,
+   "qty": 3706.8,
+   "trigger": 0.2027
+  },
+  "MEGA": {
+   "coin": "MEGA",
+   "cloid": "0x566d67f02f821342cfdb67d9c68b27d3",
+   "side": -1,
+   "qty": 54570.0,
+   "trigger": 0.041377
+  },
+  "NIL": {
+   "coin": "NIL",
+   "cloid": "0x566d67f02f821342d52fc9f71f8004e1",
+   "side": -1,
+   "qty": 368.0,
+   "trigger": 0.039108
+  },
+  "ONDO": {
+   "coin": "ONDO",
+   "cloid": "0x566d67f02f8213420f7dd3e7bd682b01",
+   "side": -1,
+   "qty": 21691.0,
+   "trigger": 0.23749
+  },
+  "PENDLE": {
+   "coin": "PENDLE",
+   "cloid": "0x566d67f02f8213423ce88a849ea136c0",
+   "side": -1,
+   "qty": 3473.0,
+   "trigger": 1.0858
+  },
+  "PENGU": {
+   "coin": "PENGU",
+   "cloid": "0x566d67f02f8213422f6b896ab9379d9a",
+   "side": 1,
+   "qty": 717693.0,
+   "trigger": 0.005484
+  },
+  "PUMP": {
+   "coin": "PUMP",
+   "cloid": "0x566d67f02f8213429c3fbd0ae6e9326e",
+   "side": 1,
+   "qty": 2315561.0,
+   "trigger": 0.003157
+  },
+  "SKR": {
+   "coin": "SKR",
+   "cloid": "0x566d67f02f821342e548a46790290d1b",
+   "side": 1,
+   "qty": 80494.0,
+   "trigger": 0.011939
+  },
+  "SOL": {
+   "coin": "SOL",
+   "cloid": "0x566d67f02f821342fcdf6fd5194d1c9d",
+   "side": -1,
+   "qty": 27.29,
+   "trigger": 57.871
+  },
+  "SPX": {
+   "coin": "SPX",
+   "cloid": "0x566d67f02f8213425f4f81ca1dc06451",
+   "side": 1,
+   "qty": 1.0,
+   "trigger": 0.42811
+  },
+  "SUI": {
+   "coin": "SUI",
+   "cloid": "0x566d67f02f821342415f7ef37fe03d0c",
+   "side": -1,
+   "qty": 10476.4,
+   "trigger": 0.56354
+  },
+  "TAO": {
+   "coin": "TAO",
+   "cloid": "0x566d67f02f821342ac464dd9a0fa633f",
+   "side": 1,
+   "qty": 16.837,
+   "trigger": 216.78
+  },
+  "TIA": {
+   "coin": "TIA",
+   "cloid": "0x566d67f02f82134241f3003275812177",
+   "side": -1,
+   "qty": 15110.6,
+   "trigger": 0.27721
+  },
+  "TRUMP": {
+   "coin": "TRUMP",
+   "cloid": "0x566d67f02f821342937f7058a7f94a86",
+   "side": 1,
+   "qty": 1831.9,
+   "trigger": 1.1355
+  },
+  "USELESS": {
+   "coin": "USELESS",
+   "cloid": "0x566d67f02f82134208d5c3165226aad4",
+   "side": 1,
+   "qty": 32740.0,
+   "trigger": 0.112
+  },
+  "VVV": {
+   "coin": "VVV",
+   "cloid": "0x566d67f02f82134270671fdc219453ee",
+   "side": 1,
+   "qty": 73.03,
+   "trigger": 24.608
+  },
+  "WLD": {
+   "coin": "WLD",
+   "cloid": "0x566d67f02f821342dd534ed698be1e25",
+   "side": 1,
+   "qty": 2399.2,
+   "trigger": 0.30108
+  },
+  "XLM": {
+   "coin": "XLM",
+   "cloid": "0x566d67f02f821342dd6ffba52151804d",
+   "side": -1,
+   "qty": 32232.0,
+   "trigger": 0.10624
+  },
+  "XMR": {
+   "coin": "XMR",
+   "cloid": "0x566d67f02f821342819e56cb5a0670ed",
+   "side": 1,
+   "qty": 15.01,
+   "trigger": 601.33
+  },
+  "kPEPE": {
+   "coin": "kPEPE",
+   "cloid": "0x566d67f02f821342dee3c1bea48f9ff3",
+   "side": -1,
+   "qty": 616417.0,
+   "trigger": 0.002842
+  }
+ },
+ "pct": 0.2,
+ "other_orders": 0,
+ "rejected": {},
+ "told": null
+}

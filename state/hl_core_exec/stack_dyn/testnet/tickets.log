@@ -1,0 +1,49 @@
+2026-11-16T08:52:39.759197 state\hl_core_exec\stack_dyn\testnet hlcore-2026-11-15-2026111608 hyperliquid-testnet: 44 order(s), equity $1,025.29, day loss -0.88% (new risk stops at 4.00%), 58 sent today before this, 1 skipped by the venue
+  ORDER 1/44 PASS: BUY 0.076529 AAVE at about 108.655, $8.32 (0.8% of equity), market IOC, adds to a long toward +0.0363
+  ORDER 2/44 PASS: BUY 23.6823 AERO at about 0.412585, $9.77 (1.0% of equity), market IOC, adds to a long toward +0.0400
+  ORDER 3/44 PASS: SELL 683.139 ALT at about 0.004596, $3.14 (0.3% of equity), market IOC, adds to a short toward -0.0119
+  ORDER 4/44 PASS: BUY 7.02752 APT at about 0.4591, $3.23 (0.3% of equity), market IOC, adds to a long toward +0.0163
+  ORDER 5/44 PASS: BUY 1.79007 AVAX at about 7.1479, $12.80 (1.2% of equity), market IOC, adds to a long toward +0.0485
+  ORDER 6/44 PASS: BUY 0.0447593 BCH at about 206.605, $9.25 (0.9% of equity), market IOC, adds to a long toward +0.0440
+  ORDER 7/44 PASS: SELL 0.000188093 BTC at about 64495.5, $12.13 (1.2% of equity), market IOC, adds to a short toward -0.0679
+  ORDER 8/44 PASS: SELL 110.278 CC at about 0.08374, $9.23 (0.9% of equity), market IOC, adds to a short toward -0.0357
+  ORDER 9/44 PASS: BUY 45.1115 CRV at about 0.20195, $9.11 (0.9% of equity), market IOC, adds to a long toward +0.0433
+  ORDER 10/44 PASS: BUY 10.912 DOT at about 0.72345, $7.89 (0.8% of equity), market IOC, adds to a long toward +0.0431
+  ORDER 11/44 PASS: SELL 66.3951 ENA at about 0.117415, $7.80 (0.8% of equity), market IOC, adds to a short toward -0.0410
+  ORDER 12/44 PASS: BUY 0.00590494 ETH at about 1798.65, $10.62 (1.0% of equity), market IOC, adds to a long toward +0.0424
+  ORDER 13/44 PASS: SELL 78.1029 FARTCOIN at about 0.09251, $7.23 (0.7% of equity), market IOC, adds to a short toward -0.0247
+  ORDER 14/44 PASS: BUY 8.09903 FIL at about 0.59605, $4.83 (0.5% of equity), market IOC, adds to a long toward +0.0226
+  ORDER 15/44 PASS: BUY 5.55379 GRAM at about 1.05065, $5.84 (0.6% of equity), market IOC, opens a long toward +0.0057
+  ORDER 16/44 PASS: SELL 24.5329 GRASS at about 0.39863, $9.78 (1.0% of equity), market IOC, adds to a short toward -0.0404
+  ORDER 17/44 PASS: BUY 118.927 HBAR at about 0.058291, $6.93 (0.7% of equity), market IOC, adds to a long toward +0.0329
+  ORDER 18/44 PASS: BUY 2.44612 ICP at about 2.2276, $5.45 (0.5% of equity), market IOC, adds to a long toward +0.0274
+  ORDER 19/44 PASS: BUY 13.5372 JUP at about 0.261765, $3.54 (0.3% of equity), market IOC, adds to a long toward +0.0229
+  ORDER 20/44 PASS: BUY 0.740705 LINK at about 9.10745, $6.75 (0.7% of equity), market IOC, adds to a long toward +0.0393
+  ORDER 21/44 PASS: BUY 120.629 MEGA at about 0.049652, $5.99 (0.6% of equity), market IOC, adds to a long toward +0.0304
+  ORDER 22/44 PASS: SELL 402.941 MON at about 0.015255, $6.15 (0.6% of equity), market IOC, adds to a short toward -0.0238
+  ORDER 23/44 PASS: SELL 5.32481 MORPHO at about 1.7258, $9.19 (0.9% of equity), market IOC, adds to a short toward -0.0347
+  ORDER 24/44 PASS: BUY 98.2909 NIL at about 0.05049, $4.96 (0.5% of equity), market IOC, adds to a long toward +0.0165
+  ORDER 25/44 PASS: BUY 14.8584 ONDO at about 0.3056, $4.54 (0.4% of equity), market IOC, adds to a long toward +0.0215
+  ORDER 26/44 PASS: SELL 0.0025624 PAXG at about 3862.7, $9.90 (1.0% of equity), market IOC, adds to a short toward -0.0285
+  ORDER 27/44 PASS: SELL 1161.94 PENGU at about 0.004864, $5.65 (0.6% of equity), market IOC, adds to a short toward -0.0205
+  ORDER 28/44 PASS: SELL 39.5688 PONS at about 0.12236, $4.84 (0.5% of equity), market IOC, adds to a short toward -0.0165
+  ORDER 29/44 PASS: SELL 1437.16 PUMP at about 0.002935, $4.22 (0.4% of equity), market IOC, adds to a short toward -0.0172
+  ORDER 30/44 PASS: BUY 67.369 PYTH at about 0.054118, $3.65 (0.4% of equity), market IOC, adds to a long toward +0.0171
+  ORDER 31/44 PASS: BUY 22.7341 RUNE at about 0.52179, $11.86 (1.2% of equity), market IOC, adds to a long toward +0.0547
+  ORDER 32/44 PASS: BUY 0.0712637 SOL at about 70.5065, $5.02 (0.5% of equity), market IOC, adds to a long toward +0.0265
+  ORDER 33/44 PASS: SELL 162.538 STRK at about 0.0341, $5.54 (0.5% of equity), market IOC, adds to a short toward -0.0288
+  ORDER 34/44 PASS: BUY 8.27971 SUI at about 0.72008, $5.96 (0.6% of equity), market IOC, adds to a long toward +0.0210
+  ORDER 35/44 PASS: SELL 0.0439497 TAO at about 189.405, $8.32 (0.8% of equity), market IOC, adds to a short toward -0.0404
+  ORDER 36/44 PASS: BUY 18.4957 TIA at about 0.35247, $6.52 (0.6% of equity), market IOC, adds to a long toward +0.0197
+  ORDER 37/44 PASS: BUY 46.8977 TRX at about 0.30301, $14.21 (1.4% of equity), market IOC, adds to a long toward +0.0465
+  ORDER 38/44 PASS: SELL 51.3421 USELESS at about 0.098523, $5.06 (0.5% of equity), market IOC, adds to a short toward -0.0172
+  ORDER 39/44 PASS: BUY 0.227181 VVV at about 20.143, $4.58 (0.4% of equity), market IOC, adds to a long toward +0.0050
+  ORDER 40/44 PASS: SELL 273.46 WLFI at about 0.045606, $12.47 (1.2% of equity), market IOC, adds to a short toward -0.0547
+  ORDER 41/44 PASS: BUY 74.1955 XLM at about 0.137675, $10.21 (1.0% of equity), market IOC, adds to a long toward +0.0429
+  ORDER 42/44 PASS: SELL 0.0220587 XMR at about 490.5, $10.82 (1.1% of equity), market IOC, adds to a short toward -0.0440
+  ORDER 43/44 PASS: SELL 258.558 XPL at about 0.042237, $10.92 (1.1% of equity), market IOC, adds to a short toward -0.0418
+  ORDER 44/44 PASS: SELL 10.7461 XRP at about 0.953685, $10.25 (1.0% of equity), market IOC, adds to a short toward -0.0484
+  SKIP SPX: skipped: under venue minimum $10 (reduce-only $0.36, dust in a market with no testnet book), not sent and not counted
+2026-11-16T09:20:00.006214 state\hl_core_exec\stack_dyn\testnet hlcore-2026-11-15-2026111609 hyperliquid-testnet: 1 order(s), equity $1,014.32, day loss +0.19% (new risk stops at 4.00%), 102 sent today before this, 1 skipped by the venue
+  ORDER 1/1 PASS: BUY 0.139956 HYPE at about 66.326, $9.28 (0.9% of equity), market IOC, reduce-only, cuts a short
+  SKIP SPX: skipped: under venue minimum $10 (reduce-only $0.36, dust in a market with no testnet book), not sent and not counted

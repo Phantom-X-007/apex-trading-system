@@ -1,0 +1,48 @@
+{
+ "book": "testnet:stack_core",
+ "at": "2026-11-22T01:21:00+00:00",
+ "report_only": true,
+ "worst": "warn",
+ "ok": false,
+ "counts": {
+  "book_unknown": 1,
+  "venue_unreadable": 2
+ },
+ "findings": [
+  {
+   "kind": "book_unknown",
+   "severity": "warn",
+   "line": "the book's expected positions could not be built (the account's fills since the last snapshot could not be read in full), so positions were not compared",
+   "coin": "",
+   "cloid": "",
+   "detail": {}
+  },
+  {
+   "kind": "venue_unreadable",
+   "severity": "warn",
+   "line": "the venue's positions could not be read, so positions were not compared",
+   "coin": "",
+   "cloid": "",
+   "detail": {}
+  },
+  {
+   "kind": "venue_unreadable",
+   "severity": "warn",
+   "line": "the venue's open orders could not be read, so resting orders were not checked",
+   "coin": "",
+   "cloid": "",
+   "detail": {}
+  }
+ ],
+ "inputs": {
+  "dexes": [
+   ""
+  ],
+  "expected": null,
+  "venue": null,
+  "open_orders": null,
+  "inflight_open": [],
+  "closed_now": [],
+  "fills_read": null
+ }
+}

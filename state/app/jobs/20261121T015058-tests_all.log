@@ -29,4 +29,106 @@
 ..................F.................................................ssss [ 55%]
 sssssssss............................................................... [ 57%]
 ........................................................................ [ 59%]
-..............
+........................................................................ [ 61%]
+........................................................................ [ 62%]
+........................................................................ [ 64%]
+............s........................................................... [ 66%]
+...........................................xxxxxxxxxxx.................. [ 68%]
+........................................................................ [ 70%]
+........................................................................ [ 72%]
+........................................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 78%]
+........................................................................ [ 80%]
+........................................................................ [ 82%]
+........................................................................ [ 83%]
+........................................................................ [ 85%]
+........................................................................ [ 87%]
+........................................................................ [ 89%]
+........................................................................ [ 91%]
+........................................................................ [ 93%]
+........................................................................ [ 95%]
+........................................................................ [ 97%]
+........................................................................ [ 99%]
+..............................                                           [100%]
+================================== FAILURES ===================================
+________________ test_build_job_reports_missing_msvc_and_rust _________________
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1392/test_build_job_reports_missing0')
+
+    def test_build_job_reports_missing_msvc_and_rust(tmp_path):
+        rep, run = _build(OK_ANSWERS, tmp_path, vswhere=False)
+        assert not rep["ok"] and "Desktop development with C++" in rep["message"]
+        assert not any("build" in c for c in run.calls[1:])                # stopped before cargo build
+        rep, _ = _build({**OK_ANSWERS, "vswhere": (0, "")}, tmp_path)
+        assert not rep["ok"] and "build tools are missing" in rep["message"]
+        rep, _ = _build({**OK_ANSWERS, "-vV": (0, "rustc 1.97.0\nhost: x86_64-pc-windows-gnu\n")}, tmp_path, vswhere=False)
+        assert rep["ok"]                                                  # the GNU toolchain needs no MSVC
+        rep, _ = _build(OK_ANSWERS, tmp_path, which=lambda n: None)
+>       assert not rep["ok"] and "rustup" in rep["message"]
+E       assert (not True)
+
+tests\test_core_bridge.py:359: AssertionError
+_______________ test_a_slow_coin_list_look_cannot_stop_the_tape _______________
+
+tmp_path = WindowsPath('C:/Users/User/AppData/Local/Temp/pytest-of-User/pytest-1392/test_a_slow_coin_list_look_can0')
+recorder = [<tests.test_idle_timeouts.Talking object at 0x0000026BEE979310>]
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000026C4332A0B0>
+
+    def test_a_slow_coin_list_look_cannot_stop_the_tape(tmp_path, recorder, monkeypatch):
+        monkeypatch.setattr(hr, "REFRESH_TIMEOUT_S", 0.05)
+        recorder += [Talking([trade(i) for i in range(1, 30)])]
+        out = asyncio.run(hr.record(["BTC"], 0.6 / 60, hr.Tape(tmp_path / "tape"), refresh=lambda: time.sleep(2.0) or ["ETH"], every_s=0.1, idle_s=0.3))
+>       assert out["rows"] == 29                                           # every trade read while each look hung for two seconds
+        ^^^^^^^^^^^^^^^^^^^^^^^^
+E       assert 15 == 29
+
+tests\test_idle_timeouts.py:96: AssertionError
+---------------------------- Captured stdout call -----------------------------
+2026-11-21 02:04:45.570426+00:00 could not refresh the coin list: no answer in 0.05 s; the tape goes on and the next refresh looks again
+2026-11-21 02:04:45.676813+00:00 could not refresh the coin list: no answer in 0.05 s; the tape goes on and the next refresh looks again
+2026-11-21 02:04:45.784842+00:00 could not refresh the coin list: no answer in 0.05 s; the tape goes on and the next refresh looks again
+2026-11-21 02:04:45.893415+00:00 could not refresh the coin list: no answer in 0.05 s; the tape goes on and the next refresh looks again
+2026-11-21 02:04:46.002553+00:00 could not refresh the coin list: no answer in 0.05 s; the tape goes on and the next refresh looks again
+============================== warnings summary ===============================
+tests/test_event_blacklist.py::test_no_decision_reads_a_price_or_an_event_after_its_day
+tests/test_event_blacklist.py::test_no_decision_reads_a_price_or_an_event_after_its_day
+tests/test_event_blacklist.py::test_costs_are_charged_and_double_cost_is_twice
+tests/test_event_blacklist.py::test_the_holdout_is_refused_unless_development_passed
+tests/test_event_blacklist.py::test_the_holdout_is_refused_unless_development_passed
+tests/test_event_blacklist.py::test_development_alone_never_reads_the_holdout_period
+  C:\Users\User\apex-trading-system\apex\event_blacklist.py:107: FutureWarning: Downcasting object dtype arrays on .fillna, .ffill, .bfill is deprecated and will change in a future version. Call result.infer_objects(copy=False) instead. To opt-in to the future behavior, set `pd.set_option('future.no_silent_downcasting', True)`
+    S1 = S.shift(1).fillna(False).astype(bool)
+
+tests/test_exit_learn.py: 9 warnings
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_maker_46_243.py::test_passive_orders_that_fill_beat_crossing_and_a_dry_tape_does_not_flatter
+tests/test_maker_46_243.py::test_passive_orders_that_fill_beat_crossing_and_a_dry_tape_does_not_flatter
+tests/test_maker_46_243.py::test_saving_counts_orders_sent_together_once
+  C:\Users\User\apex-trading-system\apex\maker_46_243.py:142: FutureWarning: DataFrameGroupBy.apply operated on the grouping columns. This behavior is deprecated, and in a future version of pandas the grouping columns will be excluded from the operation. Either pass `include_groups=False` to exclude the groupings or explicitly select the grouping columns after groupby to silence this warning.
+    per = p.groupby("cycle").apply(lambda x: pd.Series({"bp": float((x["saved"] * x["usd"]).sum() / x["usd"].sum()), "fp": float(x["full_passive"].mean())}))
+
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+  C:\Users\User\apex-trading-system\apex\per_market.py:58: FutureWarning: Downcasting object dtype arrays on .fillna, .ffill, .bfill is deprecated and will change in a future version. Call result.infer_objects(copy=False) instead. To opt-in to the future behavior, set `pd.set_option('future.no_silent_downcasting', True)`
+    R = {s: r.where(elig.shift(1).fillna(False).astype(bool)) for s, r in R.items()}
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_core_bridge.py::test_build_job_reports_missing_msvc_and_rust
+FAILED tests/test_idle_timeouts.py::test_a_slow_coin_list_look_cannot_stop_the_tape
+2 failed, 3727 passed, 36 skipped, 11 xfailed, 133 warnings in 2410.70s (0:40:10)

@@ -1,0 +1,2 @@
+{"t": "2026-11-16T08:53:09.840304+00:00", "coin": "SPX", "side": 1, "qty": 1.0, "usd": 0.36, "reduce_only": true, "why": "dust in a market with no testnet book"}
+{"t": "2026-11-16T09:20:28.868348+00:00", "coin": "SPX", "side": 1, "qty": 1.0, "usd": 0.36, "reduce_only": true, "why": "dust in a market with no testnet book"}

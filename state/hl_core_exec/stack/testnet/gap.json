@@ -1,0 +1,81 @@
+{
+ "runner": "stack",
+ "status": "ok",
+ "from": "2026-11-13 06:29:28.297648",
+ "to": "2026-11-20 04:53:06.849169",
+ "hours": 166.4,
+ "opening_cycles_skipped": 0,
+ "testnet_return": 0.01608931042904893,
+ "transfers_left_out": 1,
+ "testnet_equity_from": 982.64,
+ "paper_return_journal": 0.006789605379253549,
+ "paper_journal_from": "2026-11-12 14:07:06.908139",
+ "paper_journal_to": "2026-11-20 01:21:39.411796",
+ "paper_equity_from": 10222.98,
+ "paper_price_gain_modelled": 0.01350567664805826,
+ "paper_return_modelled": 0.014817656382213305,
+ "paper_parts": {
+  "price": 0.01350567664805826,
+  "costs": -0.0011391929589396263,
+  "funding": 0.0024511726930946712
+ },
+ "gap_to_paper": 0.0012716540468356262,
+ "gap_to_paper_prices": 0.0025836337809906715,
+ "parts": {
+  "testnet_prices": 0.0012987859236342875,
+  "tracking": 18.330599100281933,
+  "funding_testnet": null,
+  "funding_tracking": 0.15316647826381896,
+  "fees": -0.0005128337946755679,
+  "slippage": -0.001193693519498494,
+  "paper_costs": -1.1826667626093768,
+  "rest": -17.299419420499
+ },
+ "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 601 of 5702 rows match the positions in the fill logs, so it is not this copy's account",
+ "funding_testnet_at_mainnet_rates": 0.0001978591339910263,
+ "prices": {
+  "cycles_with_marks": 39,
+  "edge_prices_filled": 114,
+  "fills_without_entry_price": 28,
+  "testnet_edges": "recorded marks"
+ },
+ "unrated": [],
+ "execution": {
+  "filled_orders": 48,
+  "minimum_rejections": 0,
+  "no_book_rejections": 38,
+  "minimum_skips": 0
+ },
+ "real_legs": 54,
+ "shadow_legs": 56,
+ "fill_notional": 1119.9006780000002,
+ "unpriced": [],
+ "testnet_price_worst": {
+  "FET": -0.00081,
+  "ETH": -0.00049,
+  "PENDLE": -0.00044,
+  "XLM": -0.00035,
+  "RUNE": -0.00034,
+  "GRAM": -0.00027
+ },
+ "testnet_price_best": {
+  "W": 0.0005,
+  "SPX": 0.00061,
+  "RENDER": 0.00074,
+  "SOL": 0.00115
+ },
+ "tracking_worst": {
+  "CRV": -0.63339,
+  "xyz:SILVER": -0.56567,
+  "DOT": -0.52822,
+  "xyz:COPPER": -0.4351,
+  "LINK": -0.42954,
+  "AERO": -0.35765
+ },
+ "tracking_best": {
+  "ENA": 0.82173,
+  "PAXG": 0.96653,
+  "ASTER": 1.35136,
+  "HYPE": 14.98552
+ }
+}

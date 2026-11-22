@@ -3337,3 +3337,14 @@ APEX Control Center is already running on port 8765
 2026-11-21T01:08:06Z GET /api/desk: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
 2026-11-21T01:29:40Z cache:k: KeyError: 'gone' (logged once per distinct error)
 APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+2026-11-21T03:15:33Z GET /api/desk: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+2026-11-21T03:32:50Z cache:k: KeyError: 'gone' (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+APEX Control Center is already running on port 8765
+2026-11-21T09:38:14Z GET /api/overview: ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine (logged once per distinct error)
+APEX Control Center is already running on port 8765
+APEX Control Center on http://127.0.0.1:8765  (Ctrl+C to stop)

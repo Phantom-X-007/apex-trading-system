@@ -557,3 +557,43 @@
   ORDER 5/5 PASS: SELL 37.9494 ZRO at about 1.1352, $43.08 (0.4% of equity), market IOC, adds to a short toward -0.0340
 2026-11-21T01:49:15.172909 state\hl_core_exec\stack_max hlcore-2026-11-19-2026112101 paper: 1 order(s), equity $10,148.87, day loss -0.11% (new risk stops at 4.00%), 5 sent today before this
   ORDER 1/1 PASS: SELL 0.447819 SOL at about 68.8285, $30.82 (0.3% of equity), market IOC, reduce-only, cuts a long
+2026-11-21T13:07:20.398324 state\hl_core_exec\stack_max hlcore-2026-11-20-2026112113 paper: 39 order(s), equity $10,076.13, day loss +0.61% (new risk stops at 4.00%), 6 sent today before this
+  ORDER 1/39 PASS: SELL 0.368509 AAVE at about 100.15, $36.91 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 2/39 PASS: SELL 82.0844 AERO at about 0.390695, $32.07 (0.3% of equity), market IOC, reduce-only, cuts a long
+  ORDER 3/39 PASS: BUY 9573.11 ALT at about 0.004196, $40.17 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 4/39 PASS: BUY 142.557 ASTER at about 0.485315, $69.19 (0.7% of equity), market IOC, reduce-only, cuts a short
+  ORDER 5/39 PASS: BUY 521.869 CC at about 0.074867, $39.07 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 6/39 PASS: SELL 129.24 CHIP at about 0.026102, $3.37 (0.0% of equity), market IOC, reduce-only, cuts a long
+  ORDER 7/39 PASS: SELL 82.2561 FIL at about 0.51027, $41.97 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 8/39 PASS: SELL 1092.81 HBAR at about 0.050936, $55.66 (0.6% of equity), market IOC, reduce-only, cuts a long
+  ORDER 9/39 PASS: SELL 309.56 LDO at about 0.23028, $71.29 (0.7% of equity), market IOC, reduce-only, cuts a long
+  ORDER 10/39 PASS: SELL 761.083 MEGA at about 0.047098, $35.85 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 11/39 PASS: BUY 10734.7 PENGU at about 0.004272, $45.86 (0.5% of equity), market IOC, reduce-only, cuts a short
+  ORDER 12/39 PASS: SELL 98.759 RUNE at about 0.48215, $47.62 (0.5% of equity), market IOC, reduce-only, cuts a long
+  ORDER 13/39 PASS: BUY 1368.56 SEI at about 0.03423, $46.85 (0.5% of equity), market IOC, reduce-only, cuts a short
+  ORDER 14/39 PASS: BUY 4191.16 SKR at about 0.010117, $42.40 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 15/39 PASS: SELL 61.9942 SUI at about 0.63891, $39.61 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 16/39 PASS: BUY 0.439228 TAO at about 184.325, $80.96 (0.8% of equity), market IOC, reduce-only, cuts a short
+  ORDER 17/39 PASS: SELL 15.8607 UNI at about 4.5072, $71.49 (0.7% of equity), market IOC, reduce-only, cuts a long
+  ORDER 18/39 PASS: SELL 344.934 XLM at about 0.12698, $43.80 (0.4% of equity), market IOC, reduce-only, cuts a long
+  ORDER 19/39 PASS: BUY 0.0720146 XMR at about 472.585, $34.03 (0.3% of equity), market IOC, reduce-only, cuts a short
+  ORDER 20/39 PASS: BUY 108.375 XRP at about 0.909055, $98.52 (1.0% of equity), market IOC, reduce-only, cuts a short
+  ORDER 21/39 PASS: BUY 5839.97 ZK at about 0.006729, $39.30 (0.4% of equity), market IOC, reduce-only, cuts a short
+  ORDER 22/39 PASS: BUY 605.725 ADA at about 0.14117, $85.51 (0.8% of equity), market IOC, adds to a long toward +0.0353
+  ORDER 23/39 PASS: BUY 200.544 APT at about 0.3679, $73.78 (0.7% of equity), market IOC, adds to a long toward +0.0527
+  ORDER 24/39 PASS: BUY 0.103706 BNB at about 536.585, $55.65 (0.6% of equity), market IOC, adds to a long toward +0.0156
+  ORDER 25/39 PASS: SELL 2033.87 CHIP at about 0.026102, $53.09 (0.5% of equity), market IOC, opens a short toward -0.0053
+  ORDER 26/39 PASS: BUY 407.295 CRV at about 0.17193, $70.03 (0.7% of equity), market IOC, adds to a long toward +0.0333
+  ORDER 27/39 PASS: SELL 45.8852 GRAM at about 0.955215, $43.83 (0.4% of equity), market IOC, adds to a short toward -0.0187
+  ORDER 28/39 PASS: BUY 4.15107 LINK at about 8.52625, $35.39 (0.4% of equity), market IOC, adds to a long toward +0.0428
+  ORDER 29/39 PASS: BUY 13.5519 LIT at about 2.33275, $31.61 (0.3% of equity), market IOC, adds to a long toward +0.0172
+  ORDER 30/39 PASS: BUY 131.127 ONDO at about 0.272405, $35.72 (0.4% of equity), market IOC, adds to a long toward +0.0348
+  ORDER 31/39 PASS: BUY 54.6335 PENDLE at about 1.2716, $69.47 (0.7% of equity), market IOC, adds to a long toward +0.0299
+  ORDER 32/39 PASS: BUY 3360.7 SKR at about 0.010117, $34.00 (0.3% of equity), market IOC, opens a long toward +0.0034
+  ORDER 33/39 PASS: BUY 0.493039 SOL at about 69.5035, $34.27 (0.3% of equity), market IOC, adds to a long toward +0.0147
+  ORDER 34/39 PASS: SELL 35714.5 SOPH at about 0.000952, $34.00 (0.3% of equity), market IOC, opens a short toward -0.0034
+  ORDER 35/39 PASS: SELL 1806.53 STRK at about 0.02942, $53.15 (0.5% of equity), market IOC, adds to a short toward -0.0520
+  ORDER 36/39 PASS: BUY 145.041 TIA at about 0.31431, $45.59 (0.5% of equity), market IOC, adds to a long toward +0.0307
+  ORDER 37/39 PASS: SELL 3.44827 UNI at about 4.5072, $15.54 (0.2% of equity), market IOC, opens a short toward -0.0015
+  ORDER 38/39 PASS: SELL 2.93324 VVV at about 22.9005, $67.17 (0.7% of equity), market IOC, adds to a short toward -0.0152
+  ORDER 39/39 PASS: SELL 28.9131 ZRO at about 1.1391, $32.93 (0.3% of equity), market IOC, adds to a short toward -0.0376

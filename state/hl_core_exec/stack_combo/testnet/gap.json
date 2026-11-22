@@ -1,0 +1,81 @@
+{
+ "runner": "stack_combo",
+ "status": "ok",
+ "from": "2026-11-16 09:22:40.795712",
+ "to": "2026-11-19 02:22:40.135863",
+ "hours": 65.0,
+ "opening_cycles_skipped": 0,
+ "testnet_return": -0.02460945553555971,
+ "transfers_left_out": 1,
+ "testnet_equity_from": 1014.4,
+ "paper_return_journal": 0.006157999999999442,
+ "paper_journal_from": "2026-11-16 09:05:16.944781",
+ "paper_journal_to": "2026-11-19 01:24:01.891111",
+ "paper_equity_from": 10000.0,
+ "paper_price_gain_modelled": 0.007660131188479778,
+ "paper_return_modelled": 0.007961961033341214,
+ "paper_parts": {
+  "price": 0.007660131188479778,
+  "costs": -0.0009786193109852616,
+  "funding": 0.0012804491558466966
+ },
+ "gap_to_paper": -0.032571416568900925,
+ "gap_to_paper_prices": -0.03226958672403949,
+ "parts": {
+  "testnet_prices": 4.472025305599363,
+  "tracking": 0.07127605530902309,
+  "funding_testnet": null,
+  "funding_tracking": 0.11431634768323778,
+  "fees": -0.5044049595820189,
+  "slippage": -4.614408629731862,
+  "paper_costs": -1.569873684759488,
+  "rest": 1.9984981489128446
+ },
+ "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 340 of 2551 rows match the positions in the fill logs, so it is not this copy's account",
+ "funding_testnet_at_mainnet_rates": 0.00490949010191803,
+ "prices": {
+  "cycles_with_marks": 34,
+  "edge_prices_filled": 1,
+  "fills_without_entry_price": 0,
+  "testnet_edges": "recorded marks"
+ },
+ "unrated": [],
+ "execution": {
+  "filled_orders": 460,
+  "minimum_rejections": 0,
+  "no_book_rejections": 25,
+  "minimum_skips": 124
+ },
+ "real_legs": 56,
+ "shadow_legs": 54,
+ "fill_notional": 1163538.4177090009,
+ "unpriced": [],
+ "testnet_price_worst": {
+  "ZRO": -0.00205,
+  "BNB": -0.00164,
+  "ZK": -0.00152,
+  "TRUMP": -0.00111,
+  "WLD": -0.00031,
+  "kPEPE": -0.00018
+ },
+ "testnet_price_best": {
+  "BTC": 0.28946,
+  "GRASS": 0.31092,
+  "MORPHO": 0.39451,
+  "CC": 0.40525
+ },
+ "tracking_worst": {
+  "spot:HYPE": -8.61743,
+  "ICP": -0.57052,
+  "XMR": -0.45328,
+  "APT": -0.43625,
+  "LIT": -0.40485,
+  "ETH": -0.37127
+ },
+ "tracking_best": {
+  "PENGU": 0.48905,
+  "BTC": 0.52253,
+  "ASTER": 0.9088,
+  "HYPE": 8.78071
+ }
+}

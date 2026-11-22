@@ -1,0 +1,81 @@
+{
+ "runner": "stack_max",
+ "status": "ok",
+ "from": "2026-11-09 05:05:45.639644",
+ "to": "2026-11-15 21:19:59.997340",
+ "hours": 160.2,
+ "opening_cycles_skipped": 1,
+ "testnet_return": 0.018118229464168634,
+ "transfers_left_out": 0,
+ "testnet_equity_from": 997.89,
+ "paper_return_journal": -0.0007097126996127301,
+ "paper_journal_from": "2026-11-09 02:06:59.691819",
+ "paper_journal_to": "2026-11-15 21:07:02.262025",
+ "paper_equity_from": 10130.86,
+ "paper_price_gain_modelled": 0.008615931774584834,
+ "paper_return_modelled": 0.010015809875717804,
+ "paper_parts": {
+  "price": 0.008615931774584834,
+  "costs": -0.0016731486516567199,
+  "funding": 0.003073026752789691
+ },
+ "gap_to_paper": 0.00810241958845083,
+ "gap_to_paper_prices": 0.0095022976895838,
+ "parts": {
+  "testnet_prices": 0.01963078194991419,
+  "tracking": -0.004467449716129991,
+  "funding_testnet": null,
+  "funding_tracking": -0.0010069042788831335,
+  "fees": -0.002405120804898336,
+  "slippage": -0.0030021966348995933,
+  "paper_costs": 0.0002894029501664692,
+  "rest": -0.0009360938768187745
+ },
+ "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 4406 of 5942 rows match the positions in the fill logs, so it is not this copy's account",
+ "funding_testnet_at_mainnet_rates": 0.0012641618560119631,
+ "prices": {
+  "cycles_with_marks": 11,
+  "edge_prices_filled": 160,
+  "fills_without_entry_price": 100,
+  "testnet_edges": "1-minute trade candles (equity uses marks)"
+ },
+ "unrated": [],
+ "execution": {
+  "filled_orders": 148,
+  "minimum_rejections": 162,
+  "no_book_rejections": 72,
+  "minimum_skips": 647
+ },
+ "real_legs": 59,
+ "shadow_legs": 35,
+ "fill_notional": 5333.615832999999,
+ "unpriced": [],
+ "testnet_price_worst": {
+  "SPX": -0.00175,
+  "INIT": -0.00096,
+  "MEGA": -0.00072,
+  "CASHCAT": -0.00068,
+  "ZK": -0.00061,
+  "AAVE": -0.00053
+ },
+ "testnet_price_best": {
+  "GRAM": 0.00047,
+  "BTC": 0.0016,
+  "ETH": 0.00192,
+  "SOL": 0.02286
+ },
+ "tracking_worst": {
+  "CC": -0.0085,
+  "ARB": -0.00568,
+  "WLFI": -0.00462,
+  "USELESS": -0.00419,
+  "XMR": -0.00391,
+  "FARTCOIN": -0.00361
+ },
+ "tracking_best": {
+  "HYPE": 0.00491,
+  "AVAX": 0.00515,
+  "SOL": 0.00681,
+  "AAVE": 0.00929
+ }
+}

@@ -1,11 +1,11 @@
 {
- "ran": "2026-11-21T01:50:15",
+ "ran": "2026-11-21T13:07:44",
  "start": "2026-11-19",
  "capital": 0,
  "rules": "docs/HL_EDGE.md, the profit lock on stack_combo",
- "mark": "2026-11-21T01:50:03.134075",
+ "mark": "2026-11-21T13:07:40.486941",
  "day": "2026-11-21",
- "day_peak": 0.00085,
+ "day_peak": 0.00095,
  "held": {
   "book": "stack_combo paper",
   "days": 2,

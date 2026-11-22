@@ -1,0 +1,719 @@
+..............F......................................................... [  1%]
+........................................................................ [  3%]
+......................ss.....s.......................................... [  5%]
+........................................................................ [  7%]
+........................................................................ [  9%]
+........................................................................ [ 11%]
+........................................................................ [ 13%]
+.......ssss.sssssss.s.sss............................................... [ 15%]
+............................s......................s.................... [ 16%]
+........................................................................ [ 18%]
+........................................................................ [ 20%]
+........................................................................ [ 22%]
+........................................................................ [ 24%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 30%]
+........................................................................ [ 31%]
+........................................................................ [ 33%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 39%]
+........................................................................ [ 41%]
+........................................................................ [ 43%]
+........................................................................ [ 45%]
+........................................................................ [ 47%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 52%]
+........................................................................ [ 54%]
+..................................................sssssssssssss......... [ 56%]
+........................................................................ [ 58%]
+........................................................................ [ 60%]
+........................................................................ [ 62%]
+........................................................................ [ 63%]
+..................................................................s..... [ 65%]
+........................................................................ [ 67%]
+.........................xxxxxxxxxxx.................................... [ 69%]
+........................................................................ [ 71%]
+........................................................................ [ 73%]
+........................................................................ [ 75%]
+........................................................................ [ 77%]
+........................................................................ [ 78%]
+........................................................................ [ 80%]
+........................................................................ [ 82%]
+........................................................................ [ 84%]
+........................................................................ [ 86%]
+........................................................................ [ 88%]
+........................................................................ [ 90%]
+........................................................................ [ 92%]
+........................................................................ [ 94%]
+........................................................................ [ 95%]
+........................................................................ [ 97%]
+........................................................................ [ 99%]
+............                                                             [100%]
+================================== FAILURES ===================================
+________________________________ test_sweep[3] ________________________________
+seed 3 (mainnet, heavy faults): 1 violation(s). Replay: APEX_DST_SEEDS=3 python -m pytest -q -p no:cacheprovider tests/sim/test_dst.py -k sweep -s
+
+seed 3 [foreign_undetected] at 2026-11-25 09:19:23.660514116 in pc: 5 fill(s) under ids this machine never sent (first SOL 0xa8c96f0522b1) and no HALT after a full read of the fills
+  steps before it:
+    11-25 09:14:12.423 pc #17788 mainnet info meta
+    11-25 09:14:12.720 pc #17789 mainnet info meta
+    11-25 09:14:13.140 pc #17791 mainnet info spotMeta
+    11-25 09:14:13.576 pc #17793 mainnet info userFillsByTime
+    11-25 09:14:14.395 pc #17799 mainnet info extraAgents
+    11-25 09:14:15.291 pc #17804 mainnet info extraAgents
+    11-25 09:14:16.425 pc #17809 mainnet info extraAgents
+    11-25 09:14:17.277 pc #17814 mainnet info extraAgents
+    11-25 09:14:18.501 pc #17820 mainnet info extraAgents
+    11-25 09:14:18.644 pc #17821 mainnet/info clearinghouseState: reset
+    11-25 09:14:18.644 pc pass ends: raised ConnectionError (ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer')))
+    11-25 09:19:10.877 pc pass begins: equity 1,422.45, positions AVAX +2.37, BTC +0.00083, DOGE +449, ETH -0.0229, HYPE +2.09
+    11-25 09:19:11.482 pc #17826 mainnet info extraAgents
+    11-25 09:19:11.752 pc #17827 mainnet info frontendOpenOrders
+    11-25 09:19:11.845 pc #17828 mainnet info frontendOpenOrders
+    11-25 09:19:11.929 pc #17829 mainnet info frontendOpenOrders
+    11-25 09:19:12.191 pc #17830 mainnet info frontendOpenOrders
+    11-25 09:19:12.394 pc #17831 mainnet info userFillsByTime
+    11-25 09:19:12.691 pc #17832 mainnet info meta
+    11-25 09:19:12.839 pc #17833 mainnet info meta
+    11-25 09:19:13.199 pc #17835 mainnet info spotMeta
+    11-25 09:19:13.556 pc #17837 mainnet info userFillsByTime
+    11-25 09:19:14.745 pc #17843 mainnet info extraAgents
+    11-25 09:19:16.030 pc #17848 mainnet info extraAgents
+    11-25 09:19:17.095 pc #17853 mainnet info extraAgents
+    11-25 09:19:18.033 pc #17858 mainnet info extraAgents
+    11-25 09:19:19.169 pc #17864 mainnet info extraAgents
+    11-25 09:19:19.847 pc #17869 mainnet info extraAgents
+    11-25 09:19:20.896 pc #17874 mainnet info extraAgents
+    11-25 09:19:22.316 pc #17881 mainnet info extraAgents
+    11-25 09:19:22.499 pc #17882 mainnet info frontendOpenOrders
+    11-25 09:19:22.613 pc #17883 mainnet info frontendOpenOrders
+    11-25 09:19:22.775 pc #17884 mainnet order trig S BTC 0.00083@58864 ro c=0x566d67f022 -> waitingForTrigger
+    11-25 09:19:23.051 pc #17885 mainnet/exchange order: reset
+    11-25 09:19:23.242 pc #17886 mainnet info frontendOpenOrders
+    11-25 09:19:23.399 pc #17887 mainnet info frontendOpenOrders
+    11-25 09:19:23.639 pc #17888 mainnet cancel 1 -> ['success']
+    11-25 09:19:23.660 pc ALERT APEX mainnet: a protective stop on the exchange could not be placed or cancelled (DOGE). The loop's own limits run as before; see state/main
+    11-25 09:19:23.660 pc pass ends: watched
+    11-25 09:19:23.660 pc VIOLATION foreign_undetected: 5 fill(s) under ids this machine never sent (first SOL 0xa8c96f0522b1) and no HALT after a full read of the fills
+---------------------------- Captured stdout call -----------------------------
+2026-11-24T00:05:49.122957945+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T00:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 5.1, "orders": 0, "stops_s": 0.8}, "halt": null}
+2026-11-24T00:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.4, "run_s": 5.1, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T00:20:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T00:25:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T00:30:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 1, "equity": 1436.78, "reason": "ok", "timing": {"ready_s": 3.1, "run_s": 14.0, "orders": 6, "stops_s": 0.7}, "halt": null}
+2026-11-24T00:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.2, "orders": 0, "stops_s": 2.9}, "halt": null}
+2026-11-24T00:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.2, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T00:45:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T00:50:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T00:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.0, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T01:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.5, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T01:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.4, "run_s": 6.8, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T01:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.2, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T01:15:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T01:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.6, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T01:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.19, "reason": "ok", "timing": {"ready_s": 3.1, "run_s": 12.2, "orders": 0, "stops_s": 1.6}, "halt": null}
+2026-11-24T01:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T01:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.0, "orders": 0, "stops_s": 0.3}, "halt": null}
+2026-11-24T01:40:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T01:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T01:50:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T01:55:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T02:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 7.5, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T02:05:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T02:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T02:15:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T02:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.9, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T02:25:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T02:30:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T02:35:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T02:40:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.34, "reason": "ok", "timing": {"ready_s": 2.9, "run_s": 13.6, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T02:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 8.1, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T02:50:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T02:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.0, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T03:00:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T03:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.0, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T03:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.8, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T03:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.9, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T03:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.3, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T03:25:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T03:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T03:35:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T03:40:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T03:45:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-24T03:50:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.11, "reason": "ok", "timing": {"ready_s": 3.0, "run_s": 12.4, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T03:55:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T04:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.0, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T04:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.7, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T04:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 6.8, "orders": 0, "stops_s": 0.3}, "halt": null}
+2026-11-24T04:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.5, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T04:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T04:25:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T04:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T04:35:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T04:40:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T04:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T04:50:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T04:55:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1435.68, "reason": "ok", "timing": {"ready_s": 3.6, "run_s": 12.3, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T05:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.8, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T05:05:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T05:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.3, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T05:15:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T05:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.2, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T05:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.82, "reason": "ok", "timing": {"ready_s": 2.7, "run_s": 13.9, "orders": 0, "stops_s": 0.9}, "halt": null}
+2026-11-24T05:30:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T05:35:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-24T05:40:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T05:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.7, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T05:50:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T05:55:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T06:00:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T06:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.5, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T06:10:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T06:15:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T06:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.6, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T06:25:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T06:30:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.8, "reason": "ok", "timing": {"ready_s": 2.8, "run_s": 12.8, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T06:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 7.6, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T06:40:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T06:45:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T06:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 5.6, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T06:55:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-24T07:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.7, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T07:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 7.6, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T07:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.4, "run_s": 6.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T07:15:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-24T07:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T07:25:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T07:30:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.59, "reason": "ok", "timing": {"ready_s": 3.6, "run_s": 11.9, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T07:35:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T07:40:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T07:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T07:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.0, "orders": 0, "stops_s": 1.6}, "halt": null}
+2026-11-24T07:55:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T08:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.7, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T08:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.3, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T08:10:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T08:15:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T08:20:00+00:00 pass failed: RequestTimeout: hyperliquid POST https://api.hyperliquid.xyz/info request timeout (sim)
+2026-11-24T08:25:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T08:30:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.15, "reason": "ok", "timing": {"ready_s": 2.6, "run_s": 13.2, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T08:35:00+00:00 pass failed: RequestTimeout: hyperliquid POST https://api.hyperliquid.xyz/info request timeout (sim)
+2026-11-24T08:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 7.2, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T08:45:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T08:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.7, "orders": 0, "stops_s": 2.2}, "halt": null}
+2026-11-24T08:55:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T09:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 8.2, "orders": 0, "stops_s": 0.2}, "halt": null}
+2026-11-24T09:05:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T09:10:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T09:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.7, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T09:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 8.0, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T09:25:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T09:30:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T09:35:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.24, "reason": "ok", "timing": {"ready_s": 3.4, "run_s": 12.1, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T09:40:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T09:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T09:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.6, "run_s": 7.2, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T09:55:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T10:00:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-24T10:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.5, "run_s": 7.8, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-24T10:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.6, "run_s": 7.3, "orders": 0, "stops_s": 0.2}, "halt": null}
+2026-11-24T10:15:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T10:20:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T10:25:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1436.31, "reason": "ok", "timing": {"ready_s": 2.5, "run_s": 11.1, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T10:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 6.7, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T10:35:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T10:40:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T10:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.9, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T10:50:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T10:55:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T11:00:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T11:05:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T11:10:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T11:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T11:20:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T11:25:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T11:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T11:35:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T11:40:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1440.19, "reason": "ok", "timing": {"ready_s": 3.1, "run_s": 12.2, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T11:45:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T11:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.9, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-24T11:55:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T12:00:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T12:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.3, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-24T12:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.0, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T12:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.5, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T12:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T12:25:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1439.47, "reason": "ok", "timing": {"ready_s": 3.0, "run_s": 12.0, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T12:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.3, "orders": 0, "stops_s": 2.3}, "halt": null}
+2026-11-24T12:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.8, "orders": 0, "stops_s": 0.2}, "halt": null}
+2026-11-24T12:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.6, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T12:45:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-24T12:50:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T12:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.8, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T13:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.8, "orders": 0, "stops_s": 1.6}, "halt": null}
+2026-11-24T13:05:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T13:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.8, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-24T13:15:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T13:20:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T13:25:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1439.49, "reason": "ok", "timing": {"ready_s": 2.9, "run_s": 11.2, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T13:30:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-24T13:35:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T13:40:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T13:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.1, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T13:50:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T13:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.0, "orders": 0, "stops_s": 0.0}, "halt": null}
+2026-11-24T14:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T14:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.2, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T14:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.2, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T14:15:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T14:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T14:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1438.87, "reason": "ok", "timing": {"ready_s": 2.8, "run_s": 12.7, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T14:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.8, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T14:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 7.6, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T14:40:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T14:45:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T14:50:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T14:55:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T15:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 5.4, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-24T15:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 8.0, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T15:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 7.7, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T15:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.6, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T15:20:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T15:25:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T15:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T15:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T15:40:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1437.81, "reason": "ok", "timing": {"ready_s": 3.0, "run_s": 11.5, "orders": 0, "stops_s": 2.1}, "halt": null}
+2026-11-24T15:45:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T15:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.2, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T15:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 6.7, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T16:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.5, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-24T16:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T16:10:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T16:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.6, "orders": 0, "stops_s": 0.4}, "halt": null}
+2026-11-24T16:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 6.6, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T16:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1437.49, "reason": "ok", "timing": {"ready_s": 3.7, "run_s": 13.1, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-24T16:30:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T16:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T16:40:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T16:45:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T16:50:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T16:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.1, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T17:00:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T17:05:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T17:10:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T17:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.2, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T17:20:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T17:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.8, "reason": "ok", "timing": {"ready_s": 2.6, "run_s": 13.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T17:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T17:35:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T17:40:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T17:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.7, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T17:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.4, "run_s": 6.9, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T17:55:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T18:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.7, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T18:05:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-24T18:10:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T18:15:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T18:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 7.3, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T18:25:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1437.22, "reason": "ok", "timing": {"ready_s": 2.8, "run_s": 11.4, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-24T18:30:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T18:35:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-24T18:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.0, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T18:45:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T18:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T18:55:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T19:00:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T19:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.1, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T19:10:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T19:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.2, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T19:20:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T19:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1436.12, "reason": "ok", "timing": {"ready_s": 2.9, "run_s": 13.1, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T19:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.6, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T19:35:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T19:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 6.5, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T19:45:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T19:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.6, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T19:55:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T20:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.8, "orders": 0, "stops_s": 2.3}, "halt": null}
+2026-11-24T20:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 7.3, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T20:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 7.1, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T20:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.5, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T20:20:00.133777141+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T20:25:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T20:30:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1433.81, "reason": "ok", "timing": {"ready_s": 2.7, "run_s": 12.5, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T20:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 7.4, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T20:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.7, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T20:45:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T20:50:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T20:55:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T21:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.0, "orders": 0, "stops_s": 2.6}, "halt": null}
+2026-11-24T21:05:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T21:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.7, "orders": 0, "stops_s": 0.1}, "halt": null}
+2026-11-24T21:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 7.6, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T21:20:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-24T21:25:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T21:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T21:35:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1432.1, "reason": "ok", "timing": {"ready_s": 3.2, "run_s": 11.2, "orders": 0, "stops_s": 0.2}, "halt": null}
+2026-11-24T21:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.7, "orders": 0, "stops_s": 2.8}, "halt": null}
+2026-11-24T21:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T21:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.1, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-24T21:55:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T22:00:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T22:05:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T22:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.6, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-24T22:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.4, "run_s": 7.5, "orders": 0, "stops_s": 0.9}, "halt": null}
+2026-11-24T22:20:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-24T22:25:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1434.28, "reason": "ok", "timing": {"ready_s": 2.8, "run_s": 11.6, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T22:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T22:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 6.9, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T22:40:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T22:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.9, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-24T22:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 6.1, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T22:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.0, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-24T23:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.5, "run_s": 8.5, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-24T23:05:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-24T23:10:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-24T23:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.5, "orders": 0, "stops_s": 0.9}, "halt": null}
+2026-11-24T23:20:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-24T23:25:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T23:30:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-24T23:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-24T23:40:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1434.17, "reason": "ok", "timing": {"ready_s": 2.7, "run_s": 10.4, "orders": 0, "stops_s": 0.1}, "halt": null}
+2026-11-24T23:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-24T23:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.5, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-24T23:55:00+00:00 pass failed: RequestTimeout: hyperliquid POST https://api.hyperliquid.xyz/info request timeout (sim)
+2026-11-25T00:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.1, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T00:05:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T00:10:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T00:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.9, "orders": 0, "stops_s": 2.0}, "halt": null}
+2026-11-25T00:20:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T00:25:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T00:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T00:35:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T00:40:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T00:45:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-25T00:50:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T00:55:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T01:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.4, "run_s": 7.1, "orders": 0, "stops_s": 1.6}, "halt": null}
+2026-11-25T01:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 6.4, "orders": 0, "stops_s": 0.9}, "halt": null}
+2026-11-25T01:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 7.2, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-25T01:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.4, "orders": 0, "stops_s": 2.3}, "halt": null}
+2026-11-25T01:20:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T01:25:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T01:30:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1433.06, "reason": "ok", "timing": {"ready_s": 2.7, "run_s": 14.4, "orders": 6, "stops_s": 0.2}, "halt": null}
+2026-11-25T01:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T01:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.6, "orders": 0, "stops_s": 3.3}, "halt": null}
+2026-11-25T01:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.8, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T01:50:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T01:55:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T02:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.2, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T02:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.0, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T02:10:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T02:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.3, "orders": 0, "stops_s": 0.6}, "halt": null}
+2026-11-25T02:20:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T02:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1431.93, "reason": "ok", "timing": {"ready_s": 3.0, "run_s": 14.3, "orders": 1, "stops_s": 1.8}, "halt": null}
+2026-11-25T02:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.4, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T02:35:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T02:40:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T02:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T02:50:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T02:55:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T03:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.7, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T03:05:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T03:10:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T03:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 7.0, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-25T03:20:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T03:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1430.17, "reason": "ok", "timing": {"ready_s": 2.7, "run_s": 12.9, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T03:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.9, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T03:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.6, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T03:40:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T03:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T03:50:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T03:55:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T04:00:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-25T04:05:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T04:10:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T04:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T04:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T04:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1431.67, "reason": "ok", "timing": {"ready_s": 2.7, "run_s": 13.1, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T04:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.7, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T04:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T04:40:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T04:45:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-25T04:50:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T04:55:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T05:00:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T05:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.7, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T05:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 7.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T05:15:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-25T05:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T05:25:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T05:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T05:35:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T05:40:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1431.01, "reason": "ok", "timing": {"ready_s": 3.6, "run_s": 12.8, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T05:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T05:50:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T05:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.9, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T06:00:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T06:05:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T06:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 6.9, "orders": 0, "stops_s": 0.6}, "halt": null}
+2026-11-25T06:15:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T06:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 8.0, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T06:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1427.73, "reason": "ok", "timing": {"ready_s": 3.3, "run_s": 13.3, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-25T06:30:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-25T06:35:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T06:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.9, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T06:45:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T06:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 6.9, "orders": 0, "stops_s": 2.0}, "halt": null}
+2026-11-25T06:55:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T07:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.4, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T07:05:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T07:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.7, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T07:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.3, "orders": 0, "stops_s": 0.9}, "halt": null}
+2026-11-25T07:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T07:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1423.05, "reason": "ok", "timing": {"ready_s": 3.1, "run_s": 12.0, "orders": 0, "stops_s": 0.6}, "halt": null}
+2026-11-25T07:30:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T07:35:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T07:40:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-25T07:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.9, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T07:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.1, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T07:55:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T08:00:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-25T08:05:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T08:10:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T08:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 8.2, "orders": 0, "stops_s": 0.6}, "halt": null}
+2026-11-25T08:20:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T08:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1424.38, "reason": "ok", "timing": {"ready_s": 2.5, "run_s": 13.2, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T08:30:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T08:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T08:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.4, "orders": 0, "stops_s": 0.1}, "halt": null}
+2026-11-25T08:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.4, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T08:50:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T08:55:00.124216318+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T09:00:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T09:05:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T09:10:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T09:15:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T09:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 7.7, "orders": 0, "stops_s": 2.4}, "halt": null}
+2026-11-25T09:25:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T09:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T09:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T09:40:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1422.55, "reason": "ok", "timing": {"ready_s": 3.5, "run_s": 13.1, "orders": 0, "stops_s": 1.9}, "halt": null}
+2026-11-25T09:45:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T09:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.0, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T09:55:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-25T10:00:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T10:05:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T10:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.7, "orders": 0, "stops_s": 0.7}, "halt": null}
+2026-11-25T10:15:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T10:20:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T10:25:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T10:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T10:35:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T10:40:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1424.16, "reason": "ok", "timing": {"ready_s": 2.9, "run_s": 12.8, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T10:45:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T10:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.1, "orders": 0, "stops_s": 2.1}, "halt": null}
+2026-11-25T10:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T11:00:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T11:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.7, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-25T11:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.7, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T11:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.4, "orders": 0, "stops_s": 0.1}, "halt": null}
+2026-11-25T11:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.6, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T11:25:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T11:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T11:35:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T11:40:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T11:45:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-25T11:50:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T11:55:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T12:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T12:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.4, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T12:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.0, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T12:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 7.6, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T12:20:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-25T12:25:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T12:30:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T12:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T12:40:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T12:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T12:50:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T12:55:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T13:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 6.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T13:05:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T13:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.3, "orders": 0, "stops_s": 0.9}, "halt": null}
+2026-11-25T13:15:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T13:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.3, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T13:25:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1425.8, "reason": "ok", "timing": {"ready_s": 2.8, "run_s": 12.2, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T13:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T13:35:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T13:40:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T13:45:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T13:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.4, "run_s": 6.6, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T13:55:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T14:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.3, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T14:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.3, "orders": 0, "stops_s": 0.2}, "halt": null}
+2026-11-25T14:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.0, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T14:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 7.0, "orders": 0, "stops_s": 0.6}, "halt": null}
+2026-11-25T14:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 8.1, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T14:25:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T14:30:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T14:35:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1397.99, "reason": "ok", "timing": {"ready_s": 3.4, "run_s": 12.9, "orders": 0, "stops_s": 4.0}, "halt": null}
+2026-11-25T14:40:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T14:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.1, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-25T14:50:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T14:55:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T15:00:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T15:05:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T15:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 8.1, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-25T15:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.5, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T15:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 7.5, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T15:25:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T15:30:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1396.84, "reason": "ok", "timing": {"ready_s": 2.8, "run_s": 13.3, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T15:35:00+00:00 pass failed: RequestTimeout: hyperliquid POST https://api.hyperliquid.xyz/info request timeout (sim)
+2026-11-25T15:40:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T15:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.1, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T15:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 7.1, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T15:55:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T16:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.1, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T16:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.8, "orders": 0, "stops_s": 0.9}, "halt": null}
+2026-11-25T16:10:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T16:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.2, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T16:20:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T16:25:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T16:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T16:35:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T16:40:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1397.93, "reason": "ok", "timing": {"ready_s": 2.9, "run_s": 12.4, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T16:45:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T16:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.2, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T16:55:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T17:00:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T17:05:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T17:10:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T17:15:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T17:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 8.4, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T17:25:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T17:30:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1397.16, "reason": "ok", "timing": {"ready_s": 3.5, "run_s": 12.9, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T17:35:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T17:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 8.0, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T17:45:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T17:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.3, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T17:55:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T18:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 6.8, "orders": 0, "stops_s": 0.1}, "halt": null}
+2026-11-25T18:05:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T18:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.7, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-25T18:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.7, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T18:20:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T18:25:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T18:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T18:35:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1394.25, "reason": "ok", "timing": {"ready_s": 2.6, "run_s": 10.1, "orders": 0, "stops_s": 0.2}, "halt": null}
+2026-11-25T18:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T18:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.4, "orders": 0, "stops_s": 0.6}, "halt": null}
+2026-11-25T18:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T18:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.5, "run_s": 8.1, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T19:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 7.8, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-25T19:05:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T19:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.1, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T19:15:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T19:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 7.5, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T19:25:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T19:30:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T19:35:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T19:40:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T19:45:00+00:00 {"status": "traded", "trigger": "schedule", "failed": 0, "equity": 1393.81, "reason": "ok", "timing": {"ready_s": 2.9, "run_s": 12.3, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T19:50:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T19:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.6, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T20:00:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T20:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.7, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T20:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 7.1, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T20:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.5, "run_s": 6.9, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T20:20:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T20:25:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1391.42, "reason": "ok", "timing": {"ready_s": 3.0, "run_s": 11.9, "orders": 0, "stops_s": 0.2}, "halt": null}
+2026-11-25T20:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.9, "run_s": 6.9, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T20:35:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T20:40:00+00:00 {"status": "flattened", "trigger": "day loss 3.0%", "failed": 0, "equity": 1389.83, "reason": "day loss 3.0%", "timing": {"ready_s": 2.9, "run_s": 28.2, "orders": 5, "stops_s": 2.2}, "halt": null}
+2026-11-25T20:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.5, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T20:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.6, "orders": 0, "stops_s": 1.7}, "halt": null}
+2026-11-25T20:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 7.5, "orders": 0, "stops_s": 0.5}, "halt": null}
+2026-11-25T21:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.6, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T21:05:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T21:10:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T21:15:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T21:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.8, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T21:25:00+00:00 {"status": "flattened", "trigger": "schedule", "failed": 0, "equity": 1389.68, "reason": "day loss 3.0%", "timing": {"ready_s": 2.8, "run_s": 11.1, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T21:30:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 7.0, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T21:35:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.7, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T21:40:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 5.8, "orders": 0, "stops_s": 1.1}, "halt": null}
+2026-11-25T21:45:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.0, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T21:50:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T21:55:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T22:00:00+00:00 {"status": "held", "trigger": null, "failed": null, "equity": null, "reason": "the mainnet account could not be read; trying again in a few minutes", "timing": null, "halt": null}
+2026-11-25T22:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.9, "run_s": 6.9, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T22:10:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.6, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T22:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 6.2, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T22:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 5.5, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T22:25:00+00:00 pass failed: HTTPError: 502 Bad Gateway for url: https://api.hyperliquid.xyz/info
+2026-11-25T22:30:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T22:35:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T22:40:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-25T22:45:00+00:00 pass failed: ConnectionError: sim: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))
+2026-11-25T22:50:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1389.68, "reason": "day loss 3.0%", "timing": {"ready_s": 3.2, "run_s": 11.3, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T22:55:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.7, "run_s": 6.4, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T23:00:00+00:00 pass failed: RateLimitExceeded: hyperliquid POST https://api.hyperliquid.xyz/info 429 Too Many Requests (sim)
+2026-11-25T23:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.2, "run_s": 6.7, "orders": 0, "stops_s": 1.0}, "halt": null}
+2026-11-25T23:10:00+00:00 pass failed: Timeout: sim: read timed out (https://api.hyperliquid.xyz/info)
+2026-11-25T23:15:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.0, "run_s": 6.5, "orders": 0, "stops_s": 1.2}, "halt": null}
+2026-11-25T23:20:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.8, "run_s": 6.8, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-25T23:25:00+00:00 {"status": "error", "trigger": "schedule", "failed": 0, "equity": 1389.68, "reason": "day loss 3.0%", "timing": {"ready_s": 2.8, "run_s": 9.1, "orders": 0, "stops_s": 1.5}, "halt": null}
+2026-11-25T23:30:00+00:00 pass failed: ExchangeNotAvailable: hyperliquid POST https://api.hyperliquid.xyz/info 502 Bad Gateway (sim)
+2026-11-25T23:35:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T23:40:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T23:45:00+00:00 pass failed: HTTPError: 429 Too Many Requests for url: https://api.hyperliquid.xyz/info
+2026-11-25T23:50:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 2.6, "run_s": 5.8, "orders": 0, "stops_s": 1.3}, "halt": null}
+2026-11-25T23:55:00+00:00 pass failed: NetworkError: hyperliquid POST https://api.hyperliquid.xyz/info ConnectionResetError(104, 'Connection reset by peer') (sim)
+2026-11-26T00:00:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.1, "run_s": 6.2, "orders": 0, "stops_s": 1.4}, "halt": null}
+2026-11-26T00:05:00+00:00 {"status": "watched", "trigger": null, "failed": null, "equity": null, "reason": null, "timing": {"ready_s": 3.3, "run_s": 6.5, "orders": 0, "stops_s": 1.5}, "halt": null}
+============================== warnings summary ===============================
+tests/test_event_blacklist.py::test_no_decision_reads_a_price_or_an_event_after_its_day
+tests/test_event_blacklist.py::test_no_decision_reads_a_price_or_an_event_after_its_day
+tests/test_event_blacklist.py::test_costs_are_charged_and_double_cost_is_twice
+tests/test_event_blacklist.py::test_the_holdout_is_refused_unless_development_passed
+tests/test_event_blacklist.py::test_the_holdout_is_refused_unless_development_passed
+tests/test_event_blacklist.py::test_development_alone_never_reads_the_holdout_period
+  C:\Users\User\apex-trading-system\apex\event_blacklist.py:107: FutureWarning: Downcasting object dtype arrays on .fillna, .ffill, .bfill is deprecated and will change in a future version. Call result.infer_objects(copy=False) instead. To opt-in to the future behavior, set `pd.set_option('future.no_silent_downcasting', True)`
+    S1 = S.shift(1).fillna(False).astype(bool)
+
+tests/test_exit_learn.py: 9 warnings
+tests/test_hl_quant.py: 108 warnings
+  C:\Users\User\AppData\Roaming\Python\Python313\site-packages\sklearn\linear_model\_logistic.py:456: DeprecationWarning: scipy.optimize: The `disp` and `iprint` options of the L-BFGS-B solver are deprecated and will be removed in SciPy 1.18.0.
+    opt_res = optimize.minimize(
+
+tests/test_maker_46_243.py::test_passive_orders_that_fill_beat_crossing_and_a_dry_tape_does_not_flatter
+tests/test_maker_46_243.py::test_passive_orders_that_fill_beat_crossing_and_a_dry_tape_does_not_flatter
+tests/test_maker_46_243.py::test_saving_counts_orders_sent_together_once
+  C:\Users\User\apex-trading-system\apex\maker_46_243.py:142: FutureWarning: DataFrameGroupBy.apply operated on the grouping columns. This behavior is deprecated, and in a future version of pandas the grouping columns will be excluded from the operation. Either pass `include_groups=False` to exclude the groupings or explicitly select the grouping columns after groupby to silence this warning.
+    per = p.groupby("cycle").apply(lambda x: pd.Series({"bp": float((x["saved"] * x["usd"]).sum() / x["usd"].sum()), "fp": float(x["full_passive"].mean())}))
+
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+tests/test_per_market.py::test_walk_eligibility_mask_removes_market_years
+  C:\Users\User\apex-trading-system\apex\per_market.py:58: FutureWarning: Downcasting object dtype arrays on .fillna, .ffill, .bfill is deprecated and will change in a future version. Call result.infer_objects(copy=False) instead. To opt-in to the future behavior, set `pd.set_option('future.no_silent_downcasting', True)`
+    R = {s: r.where(elig.shift(1).fillna(False).astype(bool)) for s, r in R.items()}
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\tests\test_tape_io.py:57: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    expected = pd.read_csv(tmp_path / "original.gz", **options)
+
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+tests/test_tape_io.py::test_pandas_chunked_mixed_type_inference
+  C:\Users\User\apex-trading-system\apex\tape_io.py:113: DtypeWarning: Columns (1,5) have mixed types. Specify dtype option on import or set low_memory=False.
+    return pd.read_csv(io.BytesIO(csv_bytes(path)), **kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/sim/test_dst.py::test_sweep[3] - Failed: seed 3 (mainnet, heavy ...
+1 failed, 3782 passed, 36 skipped, 11 xfailed, 133 warnings in 4253.62s (1:10:53)

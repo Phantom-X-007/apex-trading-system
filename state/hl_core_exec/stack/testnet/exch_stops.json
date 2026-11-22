@@ -1,0 +1,170 @@
+{
+ "on": true,
+ "ran": "2026-11-20T05:20:00",
+ "placed": [
+  "ARB",
+  "BNB",
+  "XPL"
+ ],
+ "kept": [
+  "ADA",
+  "AVAX",
+  "BTC",
+  "CHIP",
+  "GRASS",
+  "INJ",
+  "JUP",
+  "NEAR",
+  "SPX",
+  "TIA",
+  "TRUMP",
+  "USELESS",
+  "WLD",
+  "XMR",
+  "kPEPE"
+ ],
+ "cancelled": [
+  "ARB",
+  "BNB"
+ ],
+ "failed": {},
+ "notes": [],
+ "resting": {
+  "ADA": {
+   "coin": "ADA",
+   "cloid": "0x566d67f02f8213420180d6d2cb3c0950",
+   "side": -1,
+   "qty": 37632.0,
+   "trigger": 0.11834
+  },
+  "ARB": {
+   "coin": "ARB",
+   "cloid": "0x566d67f02f821342304403ccc74b3028",
+   "side": -1,
+   "qty": 37940.4,
+   "trigger": 0.09364
+  },
+  "AVAX": {
+   "coin": "AVAX",
+   "cloid": "0x566d67f02f821342d890f81f17b54803",
+   "side": -1,
+   "qty": 787.95,
+   "trigger": 5.486
+  },
+  "BNB": {
+   "coin": "BNB",
+   "cloid": "0x566d67f02f8213420b43144ba6fbf4fd",
+   "side": 1,
+   "qty": 10.431,
+   "trigger": 675.28
+  },
+  "BTC": {
+   "coin": "BTC",
+   "cloid": "0x566d67f02f821342503dc908efe41386",
+   "side": 1,
+   "qty": 0.14815,
+   "trigger": 74392.0
+  },
+  "CHIP": {
+   "coin": "CHIP",
+   "cloid": "0x566d67f02f821342a578088810d0a28e",
+   "side": -1,
+   "qty": 103588.0,
+   "trigger": 0.021923
+  },
+  "GRASS": {
+   "coin": "GRASS",
+   "cloid": "0x566d67f02f82134208d407d2af9ff9fa",
+   "side": 1,
+   "qty": 7763.3,
+   "trigger": 0.46949
+  },
+  "INJ": {
+   "coin": "INJ",
+   "cloid": "0x566d67f02f8213423ebd990042e96fcf",
+   "side": -1,
+   "qty": 629.8,
+   "trigger": 5.278
+  },
+  "JUP": {
+   "coin": "JUP",
+   "cloid": "0x566d67f02f821342fbff64307f1a87d4",
+   "side": -1,
+   "qty": 18104.0,
+   "trigger": 0.1857
+  },
+  "NEAR": {
+   "coin": "NEAR",
+   "cloid": "0x566d67f02f8213421d56041ec874c6cd",
+   "side": 1,
+   "qty": 1293.2,
+   "trigger": 3.5931
+  },
+  "SPX": {
+   "coin": "SPX",
+   "cloid": "0x566d67f02f8213425f4f81ca1dc06451",
+   "side": 1,
+   "qty": 1.0,
+   "trigger": 0.42811
+  },
+  "TIA": {
+   "coin": "TIA",
+   "cloid": "0x566d67f02f8213422940a73778d831ed",
+   "side": -1,
+   "qty": 12111.7,
+   "trigger": 0.27105
+  },
+  "TRUMP": {
+   "coin": "TRUMP",
+   "cloid": "0x566d67f02f821342cf7875287655cc73",
+   "side": -1,
+   "qty": 3665.7,
+   "trigger": 0.7321
+  },
+  "USELESS": {
+   "coin": "USELESS",
+   "cloid": "0x566d67f02f821342fdef55e6330db8e5",
+   "side": 1,
+   "qty": 23672.0,
+   "trigger": 0.11242
+  },
+  "WLD": {
+   "coin": "WLD",
+   "cloid": "0x566d67f02f821342e1d5f649d890a8e5",
+   "side": -1,
+   "qty": 13265.0,
+   "trigger": 0.19529
+  },
+  "XMR": {
+   "coin": "XMR",
+   "cloid": "0x566d67f02f821342271ba287bea9cd5f",
+   "side": 1,
+   "qty": 11.88,
+   "trigger": 563.74
+  },
+  "XPL": {
+   "coin": "XPL",
+   "cloid": "0x566d67f02f8213422c8909689bd69c2e",
+   "side": 1,
+   "qty": 78283.0,
+   "trigger": 0.053057
+  },
+  "kPEPE": {
+   "coin": "kPEPE",
+   "cloid": "0x566d67f02f821342959edc32beb8fed6",
+   "side": -1,
+   "qty": 999443.0,
+   "trigger": 0.002842
+  }
+ },
+ "pct": 0.2,
+ "other_orders": 0,
+ "gone": [
+  "ETH",
+  "PONS",
+  "PUMP",
+  "TAO"
+ ],
+ "rejected": {},
+ "told": null
+}

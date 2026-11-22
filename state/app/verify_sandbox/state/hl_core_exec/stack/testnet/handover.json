@@ -1,0 +1,13 @@
+{
+ "t": "2026-11-13T06:29:28.297648",
+ "from": "stack_max_1k",
+ "to": "stack",
+ "files": [
+  "risk.json",
+  "no_book.json",
+  "funding_stop.json",
+  "order_gate.json",
+  "shadow/",
+  "owned.json"
+ ]
+}

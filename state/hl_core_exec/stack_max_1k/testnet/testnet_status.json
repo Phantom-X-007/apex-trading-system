@@ -1,0 +1,6 @@
+{
+ "ran": "2026-11-13T06:29:28.297648",
+ "status": "handed_over",
+ "to": "stack",
+ "reason": "the testnet copy now runs stack; this folder's snapshot is owned.handed_over.json"
+}

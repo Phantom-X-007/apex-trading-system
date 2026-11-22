@@ -1,0 +1,6 @@
+running futures_delist_fetch: -m apex.futures_delist fetch -> reports\research\futures_delist_fetch_20261121T070014Z.log
+  done in 607 s, exit 0
+running futures_delist_count: -m apex.futures_delist count -> reports\research\futures_delist_count_20261121T071022Z.log
+  done in 9 s, exit 0
+running futures_delist: -m apex.futures_delist run -> reports\research\futures_delist_20261121T071031Z.log
+  done in 4 s, exit 0

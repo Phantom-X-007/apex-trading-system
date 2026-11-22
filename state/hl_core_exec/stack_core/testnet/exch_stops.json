@@ -1,0 +1,76 @@
+{
+ "on": true,
+ "ran": "2026-11-22T01:21:00",
+ "placed": [
+  "ADA",
+  "TRUMP"
+ ],
+ "kept": [
+  "ARB",
+  "AVAX",
+  "INJ",
+  "WLD",
+  "kPEPE"
+ ],
+ "cancelled": [
+  "ADA",
+  "TRUMP"
+ ],
+ "failed": {},
+ "notes": [],
+ "resting": {
+  "ADA": {
+   "coin": "ADA",
+   "cloid": "0x566d67f02f821342a6841c8144c20a51",
+   "side": -1,
+   "qty": 73789.0,
+   "trigger": 0.11578
+  },
+  "ARB": {
+   "coin": "ARB",
+   "cloid": "0x566d67f02f8213423611cedf99a819a3",
+   "side": -1,
+   "qty": 93967.2,
+   "trigger": 0.08962
+  },
+  "AVAX": {
+   "coin": "AVAX",
+   "cloid": "0x566d67f02f8213426515b44eb3abe6ab",
+   "side": -1,
+   "qty": 1630.41,
+   "trigger": 5.2693
+  },
+  "INJ": {
+   "coin": "INJ",
+   "cloid": "0x566d67f02f821342775d9c939f6938fe",
+   "side": -1,
+   "qty": 2822.0,
+   "trigger": 4.9483
+  },
+  "TRUMP": {
+   "coin": "TRUMP",
+   "cloid": "0x566d67f02f8213421c97f6206f3b51f0",
+   "side": -1,
+   "qty": 16777.5,
+   "trigger": 0.71482
+  },
+  "WLD": {
+   "coin": "WLD",
+   "cloid": "0x566d67f02f8213424f4245e5482efbd8",
+   "side": -1,
+   "qty": 66486.0,
+   "trigger": 0.18188
+  },
+  "kPEPE": {
+   "coin": "kPEPE",
+   "cloid": "0x566d67f02f82134294857ad280c3bef4",
+   "side": -1,
+   "qty": 4330011.0,
+   "trigger": 0.002757
+  }
+ },
+ "pct": 0.2,
+ "other_orders": 0,
+ "rejected": {},
+ "told": null
+}

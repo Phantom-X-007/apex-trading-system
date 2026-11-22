@@ -1,0 +1,10 @@
+{
+ "scored": "2026-11-21 13:18:10.285918",
+ "records": 10,
+ "invalid": 10,
+ "chain_ok": true,
+ "bar": "paired mean above 0 and t >= 2.0 after 60 directional calls per coin and horizon",
+ "cells": [],
+ "cells_clearing": 0,
+ "cells_total": 0
+}

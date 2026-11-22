@@ -1,0 +1,12 @@
+{
+ "ran": "2026-11-15T02:00:20.000178",
+ "runner": "stack",
+ "testnet": true,
+ "status": "ok",
+ "reasons": [],
+ "moves": [],
+ "equity": 1002.0,
+ "drawdown": 0.0009,
+ "day_loss": -0.0001,
+ "margin_use": 0.378
+}

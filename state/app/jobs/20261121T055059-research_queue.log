@@ -1,0 +1,8 @@
+running fade_cross_only: -m apex.fade_cross_only run -> reports\research\fade_cross_only_20261121T055059Z.log
+  done in 4 s, exit 0
+running fade_residual: -m apex.fade_residual run -> reports\research\fade_residual_20261121T055104Z.log
+  done in 3 s, exit 0
+running fade_index_hedged: -m apex.fade_index_hedged run -> reports\research\fade_index_hedged_20261121T055106Z.log
+  done in 3 s, exit 0
+running dispersion_rev: -m apex.dispersion_rev run -> reports\research\dispersion_rev_20261121T055110Z.log
+  done in 30 s, exit 0

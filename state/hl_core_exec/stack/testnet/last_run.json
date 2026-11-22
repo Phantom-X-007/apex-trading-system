@@ -1,0 +1,37 @@
+{
+ "ran": "2026-11-20T05:20:00.003194",
+ "status": "traded",
+ "trigger": "forced",
+ "hedge_gap": 0.0,
+ "failed": 0,
+ "margin_use": 0.408,
+ "isolated_cash": 0.0,
+ "delisted_legs": [],
+ "idle_cash": 0.0,
+ "usdc_rates": {
+  "supply": 0.0279503536,
+  "borrow": 0.05
+ },
+ "fade_legs": 0,
+ "margin_fit": {
+  "fade": 1.0,
+  "extra": 1.0,
+  "carry": 1.0
+ },
+ "net_cap": {},
+ "funding_stopped": [
+  "INIT"
+ ],
+ "funding_paid": -165.89,
+ "notes": [
+  "reductions the book could not take in full, tried again next hour: SPX",
+  "funding stop holds out INIT"
+ ],
+ "last_traded": "2026-11-20T05:20:00.003194",
+ "extra_applied": {},
+ "exits_due": {
+  "SPX": 1
+ },
+ "margin_trigger": 0.9,
+ "margin_use_coinlev": 0.424
+}

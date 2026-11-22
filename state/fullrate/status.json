@@ -1,13 +1,13 @@
 {
- "updated": "2026-11-21T02:07:40Z",
+ "updated": "2026-11-22T02:07:41Z",
  "started": "2026-11-20T01:37:38Z",
  "pid": 13568,
  "state": "recording",
- "rows": 8038736,
+ "rows": 14924694,
  "lost_rows": 0,
- "today_bytes": 7737728,
+ "today_bytes": 3630674,
  "daily_cap_bytes": 3000000000,
- "free_gb": 111.7,
+ "free_gb": 100.2,
  "retention_days": 10,
  "markets": {
   "BTC": "btcusdt",
@@ -78,27 +78,27 @@
  "feeds": {
   "hl/ws": {
    "connected": true,
-   "rows": 8037655,
+   "rows": 14923553,
    "bad_messages": 0,
-   "reconnects": 911,
-   "seconds_since_message": 0.0,
+   "reconnects": 1720,
+   "seconds_since_message": 0.1,
    "last_error": "TimeoutError: timed out during opening handshake"
   },
   "binance/public": {
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 1368,
+   "reconnects": 2675,
    "seconds_since_message": null,
-   "last_error": "ConnectionResetError: [WinError 64] The specified network name is no longer available"
+   "last_error": "TimeoutError: timed out during opening handshake"
   },
   "binance/market": {
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 1369,
+   "reconnects": 2676,
    "seconds_since_message": null,
-   "last_error": "SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, certificate is not valid for 'fstream.bin"
+   "last_error": "TimeoutError: timed out during opening handshake"
   }
  }
 }

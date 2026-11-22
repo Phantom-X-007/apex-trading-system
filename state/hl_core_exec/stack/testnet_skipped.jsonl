@@ -1,0 +1,3 @@
+{"t": "2026-11-20T04:54:03.987703+00:00", "coin": "TAO", "side": 1, "qty": 16.837, "usd": 3011.8, "reduce_only": true, "why": "skipped: nothing to trade against within 0.9% of the price on this book (2% for a whole close)"}
+{"t": "2026-11-20T04:54:17.063291+00:00", "coin": "GRAM", "side": 1, "qty": 5849.008953207713, "usd": 5854.54, "reduce_only": false, "why": "skipped: nothing to trade against within 0.9% of the price on this book"}
+{"t": "2026-11-20T05:20:11.766464+00:00", "coin": "SPX", "side": 1, "qty": 1.0, "usd": 0.35, "reduce_only": true, "why": "skipped: nothing to trade against within 0.9% of the price on this book (2% for a whole close)"}

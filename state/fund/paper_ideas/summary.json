@@ -1,0 +1,17 @@
+{
+ "ran": "2026-11-21T13:18:04",
+ "books": {
+  "pilot_twin": {
+   "status": "waiting",
+   "first_day": "2026-11-22"
+  },
+  "carry_sameday": {
+   "status": "waiting",
+   "first_day": "2026-11-22"
+  },
+  "carry_glide_late": {
+   "status": "waiting",
+   "first_day": "2026-11-22"
+  }
+ }
+}

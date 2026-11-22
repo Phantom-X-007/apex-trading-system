@@ -1,0 +1,10 @@
+running shock_cross_count: -m apex.shock_cross count -> reports\research\shock_cross_count_20261121T061345Z.log
+  done in 5 s, exit 0
+running shock_cross: -m apex.shock_cross run -> reports\research\shock_cross_20261121T061350Z.log
+  done in 3 s, exit 0
+running futures_delist_fetch: -m apex.futures_delist fetch -> reports\research\futures_delist_fetch_20261121T061353Z.log
+  done in 170 s, exit 0
+running futures_delist_count: -m apex.futures_delist count -> reports\research\futures_delist_count_20261121T061643Z.log
+  done in 4 s, exit 0
+running futures_delist: -m apex.futures_delist run -> reports\research\futures_delist_20261121T061647Z.log
+  done in 3 s, exit 0

@@ -1,0 +1,4 @@
+running carry_timing holdout carry_timing: -m apex.carry_timing run --open-holdout carry_timing -> reports\research\carry_timing_holdout_carry_timing_20261121T023906Z.log
+  done in 43 s, exit 0
+running rust_build: -m apex.rust_build -> reports\research\rust_build_20261121T023949Z.log
+  done in 92 s, exit 0

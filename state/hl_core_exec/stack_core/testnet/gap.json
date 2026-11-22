@@ -1,0 +1,81 @@
+{
+ "runner": "stack_core",
+ "status": "ok",
+ "from": "2026-11-20 05:52:40.221583",
+ "to": "2026-11-21 10:20:00.016304",
+ "hours": 28.5,
+ "opening_cycles_skipped": 0,
+ "testnet_return": 0.017913575304748575,
+ "transfers_left_out": 0,
+ "testnet_equity_from": 194296.78,
+ "paper_return_journal": 0.032271999999999856,
+ "paper_journal_from": "2026-11-20 06:34:18.710792",
+ "paper_journal_to": "2026-11-21 01:50:23.132230",
+ "paper_equity_from": 10000.0,
+ "paper_price_gain_modelled": 0.014871103588165718,
+ "paper_return_modelled": 0.013501971588112137,
+ "paper_parts": {
+  "price": 0.014871103588165718,
+  "costs": -0.003230118224473963,
+  "funding": 0.0018609862244203831
+ },
+ "gap_to_paper": 0.004411603716636438,
+ "gap_to_paper_prices": 0.003042471716582857,
+ "parts": {
+  "testnet_prices": 0.007488218981292446,
+  "tracking": 0.13996303682720196,
+  "funding_testnet": null,
+  "funding_tracking": -0.0011744956368313672,
+  "fees": -0.0009325915437198699,
+  "slippage": -0.010393131286066606,
+  "paper_costs": -0.0007934744247952556,
+  "rest": -0.12974595920044488
+ },
+ "funding_source": "the account's public userFunding, address from state/testnet_check/log.jsonl: only 139 of 483 rows match the positions in the fill logs, so it is not this copy's account",
+ "funding_testnet_at_mainnet_rates": 0.00027681073375889696,
+ "prices": {
+  "cycles_with_marks": 25,
+  "edge_prices_filled": 0,
+  "fills_without_entry_price": 0,
+  "testnet_edges": "recorded marks"
+ },
+ "unrated": [],
+ "execution": {
+  "filled_orders": 171,
+  "minimum_rejections": 0,
+  "no_book_rejections": 1,
+  "minimum_skips": 44
+ },
+ "real_legs": 25,
+ "shadow_legs": 61,
+ "fill_notional": 415247.5236169998,
+ "unpriced": [],
+ "testnet_price_worst": {
+  "USELESS": -0.00039,
+  "CHIP": -0.00034,
+  "XLM": -0.0,
+  "AAVE": -0.0,
+  "SPX": -0.0,
+  "DOT": 0.0
+ },
+ "testnet_price_best": {
+  "BNB": 0.00056,
+  "TRUMP": 0.0006,
+  "NEAR": 0.00072,
+  "BTC": 0.00283
+ },
+ "tracking_worst": {
+  "BTC": -0.01647,
+  "BNB": -0.00792,
+  "GRASS": -0.00217,
+  "USELESS": -0.00197,
+  "XPL": -0.00057,
+  "PONS": -0.00057
+ },
+ "tracking_best": {
+  "AVAX": 0.00804,
+  "ARB": 0.00814,
+  "ADA": 0.00826,
+  "spot:HYPE": 0.1143
+ }
+}

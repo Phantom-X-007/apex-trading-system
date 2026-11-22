@@ -1,77 +1,77 @@
 {
- "day": "2026-11-21",
+ "day": "2026-11-22",
  "sleeves": {
   "trend": {
    "share": 1.0,
    "start": 1.0,
-   "why": "starting share: 13 of 28 days",
+   "why": "starting share: 14 of 28 days",
    "cut_until": null,
    "override": null,
-   "days": 13,
-   "total": 0.02341,
-   "sharpe": 5.90823,
+   "days": 14,
+   "total": 0.03773,
+   "sharpe": 7.88457,
    "dd": 0.01143,
-   "active": 13
+   "active": 14
   },
   "ml": {
    "share": 1.0,
    "start": 1.0,
-   "why": "starting share: 13 of 28 days",
+   "why": "starting share: 14 of 28 days",
    "cut_until": null,
    "override": null,
-   "days": 13,
-   "total": -0.00187,
-   "sharpe": -0.60756,
+   "days": 14,
+   "total": 0.00094,
+   "sharpe": 0.34315,
    "dd": 0.01586,
-   "active": 13
+   "active": 14
   },
   "macro": {
    "share": 1.0,
    "start": 1.0,
-   "why": "starting share: 15 of 28 days",
+   "why": "starting share: 17 of 28 days",
    "cut_until": null,
    "override": null,
-   "days": 15,
-   "total": -0.01367,
-   "sharpe": -3.90894,
-   "dd": 0.02149,
-   "active": 15
+   "days": 17,
+   "total": -0.01844,
+   "sharpe": -4.90272,
+   "dd": 0.02622,
+   "active": 17
   },
   "bayes_band": {
    "share": 0.12,
    "start": 0.12,
-   "why": "starting share: 11 of 28 days",
+   "why": "starting share: 12 of 28 days",
    "cut_until": null,
    "override": null,
-   "days": 11,
-   "total": 0.08459,
-   "sharpe": 7.2282,
+   "days": 12,
+   "total": 0.12219,
+   "sharpe": 9.1042,
    "dd": 0.02843,
-   "active": 11
+   "active": 12
   },
   "chassis_robot_breakout": {
    "share": 0.12,
    "start": 0.12,
-   "why": "starting share: 11 of 28 days",
+   "why": "starting share: 12 of 28 days",
    "cut_until": null,
    "override": null,
-   "days": 11,
-   "total": 0.07626,
-   "sharpe": 6.47757,
+   "days": 12,
+   "total": 0.11658,
+   "sharpe": 8.46902,
    "dd": 0.02894,
-   "active": 11
+   "active": 12
   },
   "chassis_refined_gold": {
    "share": 0.12,
    "start": 0.12,
-   "why": "starting share: 11 of 28 days",
+   "why": "starting share: 12 of 28 days",
    "cut_until": null,
    "override": null,
-   "days": 11,
-   "total": 0.07732,
-   "sharpe": 6.61494,
+   "days": 12,
+   "total": 0.11269,
+   "sharpe": 8.46437,
    "dd": 0.02697,
-   "active": 11
+   "active": 12
   },
   "superatr_stop_1h": {
    "share": 0.12,
@@ -163,46 +163,46 @@
   "week": "2026-11-16",
   "why": "starting level",
   "hl_core": {
-   "days": 15,
-   "total": 0.03107646344919579,
-   "sharpe": 12.53443779298698,
+   "days": 16,
+   "total": 0.03471817555362433,
+   "sharpe": 13.460989508751364,
    "dd": 0.006145934914234319,
-   "active": 15
+   "active": 16
   },
   "core_turbo_30": {
-   "days": 15,
-   "total": 0.09317396766385344,
-   "sharpe": 12.329567341583346,
+   "days": 16,
+   "total": 0.10463948789322708,
+   "sharpe": 13.25646497413037,
    "dd": 0.018052191764986847,
-   "active": 15
+   "active": 16
   }
  },
  "prev": {
-  "day": "2026-11-20",
+  "day": "2026-11-21",
   "sleeves": {
    "trend": {
     "share": 1.0,
     "start": 1.0,
-    "why": "starting share: 13 of 28 days (gliding back from 1.009)",
+    "why": "starting share: 14 of 28 days",
     "cut_until": null,
     "override": null,
-    "days": 13,
-    "total": 0.02341,
-    "sharpe": 5.90823,
+    "days": 14,
+    "total": 0.03773,
+    "sharpe": 7.88457,
     "dd": 0.01143,
-    "active": 13
+    "active": 14
    },
    "ml": {
     "share": 1.0,
     "start": 1.0,
-    "why": "starting share: 13 of 28 days",
+    "why": "starting share: 14 of 28 days",
     "cut_until": null,
     "override": null,
-    "days": 13,
-    "total": -0.00187,
-    "sharpe": -0.60756,
+    "days": 14,
+    "total": 0.00094,
+    "sharpe": 0.34315,
     "dd": 0.01586,
-    "active": 13
+    "active": 14
    },
    "macro": {
     "share": 1.0,
@@ -219,38 +219,38 @@
    "bayes_band": {
     "share": 0.12,
     "start": 0.12,
-    "why": "starting share: 11 of 28 days (gliding back from 0.150)",
+    "why": "starting share: 12 of 28 days",
     "cut_until": null,
     "override": null,
-    "days": 11,
-    "total": 0.08459,
-    "sharpe": 7.2282,
+    "days": 12,
+    "total": 0.12219,
+    "sharpe": 9.1042,
     "dd": 0.02843,
-    "active": 11
+    "active": 12
    },
    "chassis_robot_breakout": {
     "share": 0.12,
     "start": 0.12,
-    "why": "starting share: 11 of 28 days (gliding back from 0.149)",
+    "why": "starting share: 12 of 28 days",
     "cut_until": null,
     "override": null,
-    "days": 11,
-    "total": 0.07626,
-    "sharpe": 6.47757,
+    "days": 12,
+    "total": 0.11658,
+    "sharpe": 8.46902,
     "dd": 0.02894,
-    "active": 11
+    "active": 12
    },
    "chassis_refined_gold": {
     "share": 0.12,
     "start": 0.12,
-    "why": "starting share: 11 of 28 days (gliding back from 0.149)",
+    "why": "starting share: 12 of 28 days",
     "cut_until": null,
     "override": null,
-    "days": 11,
-    "total": 0.07732,
-    "sharpe": 6.61494,
+    "days": 12,
+    "total": 0.11269,
+    "sharpe": 8.46437,
     "dd": 0.02697,
-    "active": 11
+    "active": 12
    },
    "superatr_stop_1h": {
     "share": 0.12,
@@ -279,46 +279,46 @@
    "lab_bayesian_trend": {
     "share": 0.12,
     "start": 0.12,
-    "why": "starting share: 11 of 28 days",
+    "why": "starting share: 12 of 28 days",
     "cut_until": null,
     "override": null,
-    "days": 11,
+    "days": 12,
     "total": 0.01343,
-    "sharpe": 6.39029,
+    "sharpe": 6.11242,
     "dd": 0.00534,
     "active": 4
    },
    "lab_scalp_slayer": {
     "share": 0.0,
     "start": 0.0,
-    "why": "waiting: 11 days (1 with a position, 10 needed), Sharpe 5.76",
+    "why": "waiting: 12 days (1 with a position, 10 needed), Sharpe 5.52",
     "cut_until": null,
     "override": null,
-    "days": 11,
+    "days": 12,
     "total": 0.00694,
-    "sharpe": 5.76037,
+    "sharpe": 5.51513,
     "dd": 0.0,
     "active": 1
    },
    "lab_super_volume": {
     "share": 0.0,
     "start": 0.0,
-    "why": "waiting: 11 days (1 with a position, 10 needed), Sharpe 5.76",
+    "why": "waiting: 12 days (1 with a position, 10 needed), Sharpe 5.52",
     "cut_until": null,
     "override": null,
-    "days": 11,
+    "days": 12,
     "total": 0.00172,
-    "sharpe": 5.76037,
+    "sharpe": 5.51513,
     "dd": 0.0,
     "active": 1
    },
    "lab_scalper_dd": {
     "share": 0.0,
     "start": 0.0,
-    "why": "waiting: 11 days (0 with a position, 10 needed), Sharpe 0.00",
+    "why": "waiting: 12 days (0 with a position, 10 needed), Sharpe 0.00",
     "cut_until": null,
     "override": null,
-    "days": 11,
+    "days": 12,
     "total": 0.0,
     "sharpe": 0.0,
     "dd": 0.0,
@@ -342,126 +342,101 @@
    "week": "2026-11-16",
    "why": "starting level",
    "hl_core": {
-    "days": 15,
-    "total": 0.03107646344919579,
-    "sharpe": 12.53443779298698,
+    "days": 16,
+    "total": 0.03471817555362433,
+    "sharpe": 13.460989508751364,
     "dd": 0.006145934914234319,
-    "active": 15
+    "active": 16
    },
    "core_turbo_30": {
-    "days": 15,
-    "total": 0.09317396766385344,
-    "sharpe": 12.329567341583346,
+    "days": 16,
+    "total": 0.10463948789322708,
+    "sharpe": 13.25646497413037,
     "dd": 0.018052191764986847,
-    "active": 15
+    "active": 16
    }
   },
   "mode": "auto",
-  "changes": [
-   {
-    "sleeve": "trend",
-    "from": 1.008844,
-    "to": 1.0,
-    "why": "starting share: 13 of 28 days (gliding back from 1.009)"
-   },
-   {
-    "sleeve": "bayes_band",
-    "from": 0.15,
-    "to": 0.12,
-    "why": "starting share: 11 of 28 days (gliding back from 0.150)"
-   },
-   {
-    "sleeve": "chassis_robot_breakout",
-    "from": 0.14911,
-    "to": 0.12,
-    "why": "starting share: 11 of 28 days (gliding back from 0.149)"
-   },
-   {
-    "sleeve": "chassis_refined_gold",
-    "from": 0.148836,
-    "to": 0.12,
-    "why": "starting share: 11 of 28 days (gliding back from 0.149)"
-   }
-  ],
+  "changes": [],
   "ml": {
-   "rows": 72,
+   "rows": 81,
    "status": "fitted",
    "suggested": {
-    "trend": 1.1813,
-    "ml": 1.1679,
-    "macro": 1.3572,
-    "bayes_band": 1.2028,
-    "chassis_robot_breakout": 1.1987,
-    "chassis_refined_gold": 1.1983,
-    "superatr_stop_1h": 0.9315,
-    "lab_bayesian_trend": 0.6963,
-    "lab_scalp_slayer": 1.3842,
+    "trend": 0.9808,
+    "ml": 1.2124,
+    "macro": 1.3963,
+    "bayes_band": 1.1026,
+    "chassis_robot_breakout": 1.0848,
+    "chassis_refined_gold": 1.0982,
+    "superatr_stop_1h": 0.9892,
+    "lab_bayesian_trend": 0.5365,
+    "lab_scalp_slayer": 1.4556,
     "lab_super_volume": 1.5,
     "lab_scalper_dd": 1.0
    },
    "applied": false,
-   "switch": "shadow record 0 of 56 days",
-   "shadow_total": 0.0,
-   "shadow_days": 0
+   "switch": "shadow record 1 of 56 days",
+   "shadow_total": -0.000495,
+   "shadow_days": 1
   },
-  "ran": "2026-11-20T05:07:37",
+  "ran": "2026-11-21T04:07:56",
   "inputs": {
-   "bayes_band": "2026-11-19",
-   "carry:core_turbo_30": "2026-11-19",
-   "carry:hl_core": "2026-11-19",
-   "chassis_refined_gold": "2026-11-19",
-   "chassis_robot_breakout": "2026-11-19",
-   "lab_bayesian_trend": "2026-11-19",
+   "bayes_band": "2026-11-20",
+   "carry:core_turbo_30": "2026-11-20",
+   "carry:hl_core": "2026-11-20",
+   "chassis_refined_gold": "2026-11-20",
+   "chassis_robot_breakout": "2026-11-20",
+   "lab_bayesian_trend": "2026-11-20",
    "lab_robot_momentum": null,
-   "lab_scalp_slayer": "2026-11-19",
-   "lab_scalper_dd": "2026-11-19",
-   "lab_super_volume": "2026-11-19",
+   "lab_scalp_slayer": "2026-11-20",
+   "lab_scalper_dd": "2026-11-20",
+   "lab_super_volume": "2026-11-20",
    "macro": "2026-11-19",
-   "ml": "2026-11-19",
+   "ml": "2026-11-20",
    "superatr_breadth": null,
    "superatr_stop_1h": "2026-11-17",
-   "trend": "2026-11-19"
+   "trend": "2026-11-20"
   }
  },
  "mode": "auto",
  "changes": [],
  "ml": {
-  "rows": 76,
+  "rows": 83,
   "status": "fitted",
   "suggested": {
-   "trend": 1.1795,
-   "ml": 1.1677,
-   "macro": 1.3632,
-   "bayes_band": 1.2047,
-   "chassis_robot_breakout": 1.2002,
-   "chassis_refined_gold": 1.1997,
-   "superatr_stop_1h": 0.9401,
-   "lab_bayesian_trend": 0.612,
-   "lab_scalp_slayer": 1.3781,
+   "trend": 0.9943,
+   "ml": 1.1467,
+   "macro": 1.2233,
+   "bayes_band": 1.115,
+   "chassis_robot_breakout": 1.0981,
+   "chassis_refined_gold": 1.1111,
+   "superatr_stop_1h": 0.9757,
+   "lab_bayesian_trend": 0.503,
+   "lab_scalp_slayer": 1.4487,
    "lab_super_volume": 1.5,
    "lab_scalper_dd": 1.0
   },
   "applied": false,
-  "switch": "shadow record 1 of 56 days",
-  "shadow_total": 0.0,
-  "shadow_days": 1
+  "switch": "shadow record 2 of 56 days",
+  "shadow_total": -0.002076,
+  "shadow_days": 2
  },
- "ran": "2026-11-21T01:49:15",
+ "ran": "2026-11-22T01:35:20",
  "inputs": {
-  "bayes_band": "2026-11-19",
-  "carry:core_turbo_30": "2026-11-19",
-  "carry:hl_core": "2026-11-19",
-  "chassis_refined_gold": "2026-11-19",
-  "chassis_robot_breakout": "2026-11-19",
+  "bayes_band": "2026-11-20",
+  "carry:core_turbo_30": "2026-11-20",
+  "carry:hl_core": "2026-11-20",
+  "chassis_refined_gold": "2026-11-20",
+  "chassis_robot_breakout": "2026-11-20",
   "lab_bayesian_trend": "2026-11-20",
   "lab_robot_momentum": null,
   "lab_scalp_slayer": "2026-11-20",
   "lab_scalper_dd": "2026-11-20",
   "lab_super_volume": "2026-11-20",
-  "macro": "2026-11-19",
-  "ml": "2026-11-19",
+  "macro": "2026-11-21",
+  "ml": "2026-11-20",
   "superatr_breadth": null,
   "superatr_stop_1h": "2026-11-17",
-  "trend": "2026-11-19"
+  "trend": "2026-11-20"
  }
 }
