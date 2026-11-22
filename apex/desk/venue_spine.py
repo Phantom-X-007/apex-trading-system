@@ -22,8 +22,10 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
+from inspect import signature
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from uuid import uuid4
 
 from .. import venue_profiles as vp
 
@@ -159,6 +161,11 @@ class SentJournal:
                 rows.append(rec)
         return rows
 
+    def close_cycle_id(self, venue: str) -> str:
+        """Use the append-only journal's high-water mark and distinguish overlapping close runs."""
+        high_water = sum(record_venue == venue for record_venue, _ in self.latest_by_id())
+        return f"emergency-close-{high_water}-{uuid4().hex}"
+
     def can_submit(self, venue: str, client_id: str) -> Tuple[bool, str]:
         """V02 guard: refuse resending any ID whose outcome is unknown, filled, or already used on an open-only venue."""
         rec = self.latest_by_id().get((venue, client_id))
@@ -179,6 +186,7 @@ class MultiVenueAdapter(ABC):
     """Per-venue adapter interface required by the multi-venue OMS spine (venues_blindspots.md section 3.3)."""
 
     venue_name: str
+    default_routed_tif: Optional[str] = None
 
     @abstractmethod
     def instrument(self, symbol: str) -> InstrumentSpec: ...
@@ -210,9 +218,20 @@ class MultiVenueAdapter(ABC):
     def client_id(self, cycle_id: str, coin: str, leg: str = "") -> str:
         return encode_client_id(self.venue_name, cycle_id, coin, leg)
 
+    def _open_orders_for_emergency(self, errors: List[str], phase: str) -> Optional[List[Dict[str, Any]]]:
+        try:
+            orders = self.open_orders()
+            if not isinstance(orders, list):
+                raise ValueError("expected an open-order list")
+            return orders
+        except Exception as e:
+            errors.append(f"{phase}:{type(e).__name__}:{e}")
+            return None
+
 
 def submit_idempotent(adapter: MultiVenueAdapter, journal: SentJournal, cycle_id: str, coin: str,
-                      side: str, qty: float, limit_px: float, reduce_only: bool, leg: str = "") -> Tuple[bool, str, Optional[OrderLookup]]:
+                      side: str, qty: float, limit_px: float, reduce_only: bool, leg: str = "",
+                      *, tif: Optional[str] = None) -> Tuple[bool, str, Optional[OrderLookup]]:
     """Safe V02 submit wrapper: health gate -> encode ID -> check journal -> persist intent -> submit -> record outcome.
     If submit raises (timeout/disconnect), outcome stays 'unknown' until reconcile_unknown() calls adapter.lookup()."""
     ok_h, why_h = may_send_in_health(adapter.health(), reduce_only)
@@ -222,9 +241,16 @@ def submit_idempotent(adapter: MultiVenueAdapter, journal: SentJournal, cycle_id
     ok_j, why_j = journal.can_submit(adapter.venue_name, cid)
     if not ok_j:
         return False, why_j, None
+    order_args = (cid, coin, side, qty, limit_px, reduce_only)
+    order_options = {} if tif is None else {"tif": tif}
+    if order_options:
+        try:
+            signature(adapter.submit).bind(*order_args, **order_options)
+        except (TypeError, ValueError):
+            return False, "venue_does_not_support_explicit_tif", None
     journal.record_intent(adapter.venue_name, cid, coin, side, qty, reduce_only)
     try:
-        res = adapter.submit(cid, coin, side, qty, limit_px, reduce_only)
+        res = adapter.submit(*order_args, **order_options)
     except Exception as e:
         journal.record_outcome(adapter.venue_name, cid, "unknown", detail=f"{type(e).__name__}: {e}")
         return False, f"submit_uncertain_{type(e).__name__}", None

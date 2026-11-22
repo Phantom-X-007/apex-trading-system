@@ -62,7 +62,7 @@ class RateLimitError(CexAdapterError):
 # ------------------------------------------------------------------------------------------------ Exact boundary quantization
 
 
-def quantize_step(value: float, step: float, mode: str = ROUND_DOWN) -> float:
+def quantize_step(value: Union[float, Decimal], step: float, mode: str = ROUND_DOWN) -> float:
     """Round value onto an exact venue tick/lot grid using Decimal (GROUND_TRUTH §0.2)."""
     if step <= 0:
         raise ValueError(f"step must be positive, got {step}")
@@ -266,7 +266,7 @@ class FakeMarket:
     symbol: str
     mid_px: float
     spread_bp: float = 2.0
-    depth_qty: float = 1e9
+    depth_qty: float = 1e9  # executable base quantity at the touch
     leverage: float = 10.0
     partial_fill_ratio: float = 1.0
     spec: Optional[vs.InstrumentSpec] = None
@@ -632,29 +632,23 @@ class FakeCexTransport:
         reduce_only: bool,
         now: int,
     ) -> vs.OrderLookup:
-        ct_val = float(spec.contract_value)
+        ct_val = Decimal(str(spec.contract_value))
         cur_qty = self._pos.get(mk.symbol, {}).get("qty", 0.0)
-        closing_full = False
 
         if reduce_only:
             if abs(cur_qty) < 1e-12 or (cur_qty > 0) == is_buy:
                 ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, qty, 0.0, 0.0, q_limit_px, None, True, "rejected", now, now, detail="reduce_only_would_increase")
                 self._record_order(ord_obj)
                 return vs.OrderLookup(client_id=client_id, status="rejected", venue_order_id=oid, detail="reduce_only_would_increase")
-            if qty >= abs(cur_qty) - 1e-12:
-                qty = abs(cur_qty)
-                closing_full = True
+            qty = min(qty, abs(cur_qty))
 
-        contracts = quantize_step(qty / ct_val, spec.lot_size, ROUND_DOWN)
-        req_coin_qty = float(Decimal(str(contracts)) * Decimal(str(ct_val)))
+        contracts = quantize_step(Decimal(str(qty)) / ct_val, spec.lot_size, ROUND_DOWN)
+        req_coin = Decimal(str(contracts)) * ct_val
+        req_coin_qty = float(req_coin)
         if req_coin_qty <= 0:
-            if reduce_only and closing_full and abs(cur_qty) > 0:
-                req_coin_qty = abs(cur_qty)
-                contracts = req_coin_qty / ct_val
-            else:
-                ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, qty, 0.0, 0.0, q_limit_px, None, reduce_only, "rejected", now, now, detail="qty_below_lot_size")
-                self._record_order(ord_obj)
-                return vs.OrderLookup(client_id=client_id, status="rejected", venue_order_id=oid, detail="qty_below_lot_size")
+            ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, qty, 0.0, 0.0, q_limit_px, None, reduce_only, "rejected", now, now, detail="qty_below_lot_size")
+            self._record_order(ord_obj)
+            return vs.OrderLookup(client_id=client_id, status="rejected", venue_order_id=oid, detail="qty_below_lot_size")
 
         est_notional = req_coin_qty * (touch_px if crosses else q_limit_px)
         if not reduce_only and est_notional < spec.min_notional:
@@ -672,12 +666,10 @@ class FakeCexTransport:
             return vs.OrderLookup(client_id=client_id, status="open", filled_qty=0.0, avg_px=None, venue_order_id=oid, detail="resting_gtc")
 
         # Determine fill quantity with finite depth & partial_fill_ratio
-        avail_qty = min(req_coin_qty, float(mk.depth_qty), req_coin_qty * float(mk.partial_fill_ratio))
+        avail_qty = min(req_coin, Decimal(str(mk.depth_qty)), req_coin * Decimal(str(mk.partial_fill_ratio)))
         exec_contracts = quantize_step(avail_qty / ct_val, spec.lot_size, ROUND_DOWN)
-        exec_qty = float(Decimal(str(exec_contracts)) * Decimal(str(ct_val)))
-        if exec_qty <= 0 and reduce_only and closing_full and mk.depth_qty > 0 and mk.partial_fill_ratio > 0:
-            exec_qty = req_coin_qty
-            exec_contracts = exec_qty / ct_val
+        exec_coin = Decimal(str(exec_contracts)) * ct_val
+        exec_qty = float(exec_coin)
         if exec_qty <= 0:
             ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, req_coin_qty, 0.0, 0.0, q_limit_px, None, reduce_only, "cancelled", now, now, detail="ioc_zero_fill_depth")
             self._record_order(ord_obj)
@@ -693,7 +685,6 @@ class FakeCexTransport:
                 return vs.OrderLookup(client_id=client_id, status="rejected", venue_order_id=oid, detail="insufficient_margin")
 
         # Position & PnL update
-        d = 1.0 if is_buy else -1.0
         p = self._pos.setdefault(mk.symbol, {"qty": 0.0, "entry_px": touch_px})
         q0 = p["qty"]
         closed = 0.0
@@ -702,7 +693,7 @@ class FakeCexTransport:
             closed = min(abs(q0), exec_qty)
             realized = closed * (touch_px - p["entry_px"]) * (1.0 if q0 > 0.0 else -1.0)
             self.cash_quote += realized
-        new_q = q0 + d * exec_qty
+        new_q = float(Decimal(str(q0)) + (exec_coin if is_buy else -exec_coin))
         if abs(new_q) < 1e-12:
             self._pos.pop(mk.symbol, None)
         else:
@@ -741,7 +732,7 @@ class FakeCexTransport:
                 "side": side_norm,
                 "qty": exec_qty,
                 "contracts": exec_contracts,
-                "contract_value": ct_val,
+                "contract_value": float(ct_val),
                 "px": touch_px,
                 "notional_usd": notional,
                 "fee": fee,
@@ -798,9 +789,8 @@ class FakeCexTransport:
         reduce_only: bool,
         now: int,
     ) -> vs.OrderLookup:
-        ct_usd = float(spec.contract_value)
+        ct_usd = Decimal(str(spec.contract_value))
         cur_usd = self._pos.get(mk.symbol, {}).get("usd_notional", 0.0)
-        closing_full = False
 
         if reduce_only:
             if abs(cur_usd) < 1e-9 or (cur_usd > 0) == is_buy:
@@ -808,21 +798,19 @@ class FakeCexTransport:
                 self._record_order(ord_obj)
                 return vs.OrderLookup(client_id=client_id, status="rejected", venue_order_id=oid, detail="reduce_only_would_increase")
 
-        target_usd = qty * float(mk.mid_px)
-        if reduce_only and target_usd >= abs(cur_usd) * (1.0 - 1e-9):
-            target_usd = abs(cur_usd)
-            closing_full = True
+        mid_px = Decimal(str(mk.mid_px))
+        target_usd = Decimal(str(qty)) * mid_px
+        position_usd = Decimal(str(abs(cur_usd)))
+        if reduce_only and target_usd >= position_usd * Decimal("0.999999999"):
+            target_usd = position_usd
 
         contracts = quantize_step(target_usd / ct_usd, spec.lot_size, ROUND_DOWN)
-        req_usd = float(Decimal(str(contracts)) * Decimal(str(ct_usd)))
+        req_notional = Decimal(str(contracts)) * ct_usd
+        req_usd = float(req_notional)
         if req_usd <= 0:
-            if reduce_only and closing_full and abs(cur_usd) > 0:
-                req_usd = abs(cur_usd)
-                contracts = req_usd / ct_usd
-            else:
-                ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, qty, 0.0, 0.0, q_limit_px, None, reduce_only, "rejected", now, now, fee_currency=spec.margin_currency, detail="qty_below_lot_size")
-                self._record_order(ord_obj)
-                return vs.OrderLookup(client_id=client_id, status="rejected", venue_order_id=oid, detail="qty_below_lot_size")
+            ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, qty, 0.0, 0.0, q_limit_px, None, reduce_only, "rejected", now, now, fee_currency=spec.margin_currency, detail="qty_below_lot_size")
+            self._record_order(ord_obj)
+            return vs.OrderLookup(client_id=client_id, status="rejected", venue_order_id=oid, detail="qty_below_lot_size")
 
         if not reduce_only and req_usd < spec.min_notional:
             ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, req_usd / mk.mid_px, 0.0, 0.0, q_limit_px, None, reduce_only, "rejected", now, now, fee_currency=spec.margin_currency, detail=f"below_min_notional:{req_usd:.2f}<{spec.min_notional}")
@@ -839,12 +827,10 @@ class FakeCexTransport:
             self._record_order(ord_obj)
             return vs.OrderLookup(client_id=client_id, status="open", filled_qty=0.0, avg_px=None, venue_order_id=oid, detail="resting_gtc")
 
-        avail_usd = min(req_usd, float(mk.depth_qty) * float(mk.mid_px), req_usd * float(mk.partial_fill_ratio))
+        depth_notional = Decimal(str(mk.depth_qty)) * Decimal(str(touch_px))
+        avail_usd = min(req_notional, depth_notional, req_notional * Decimal(str(mk.partial_fill_ratio)))
         exec_contracts = quantize_step(avail_usd / ct_usd, spec.lot_size, ROUND_DOWN)
-        exec_usd = float(Decimal(str(exec_contracts)) * Decimal(str(ct_usd)))
-        if exec_usd <= 0 and reduce_only and closing_full and mk.depth_qty > 0 and mk.partial_fill_ratio > 0:
-            exec_usd = req_usd
-            exec_contracts = exec_usd / ct_usd
+        exec_usd = float(Decimal(str(exec_contracts)) * ct_usd)
         if exec_usd <= 0:
             ord_obj = SimOrder(oid, client_id, mk.symbol, side_norm, tif_norm, req_usd / mk.mid_px, 0.0, 0.0, q_limit_px, None, reduce_only, "cancelled", now, now, fee_currency=spec.margin_currency, detail="ioc_zero_fill_depth")
             self._record_order(ord_obj)
@@ -912,7 +898,7 @@ class FakeCexTransport:
                 "side": side_norm,
                 "qty": exec_coin_qty,
                 "contracts": exec_contracts,
-                "contract_value": ct_usd,
+                "contract_value": float(ct_usd),
                 "px": touch_px,
                 "notional_usd": exec_usd,
                 "fee": fee_coin,
@@ -1186,6 +1172,8 @@ class ProfiledCexAdapter(vs.MultiVenueAdapter):
     VenueHealth gating, rate-limit handling, and paper_only=True safety lock.
     """
 
+    default_routed_tif = "IOC"
+
     def __init__(
         self,
         venue_name: str,
@@ -1221,7 +1209,6 @@ class ProfiledCexAdapter(vs.MultiVenueAdapter):
         self.allow_live: bool = bool(allow_live)
         self._health: vs.VenueHealth = health_state
         self._halt_reason: Optional[str] = None
-        self._flatten_seq: int = 0
         self.rate_limiter: VenueRateLimiter = rate_limiter or VenueRateLimiter(
             self.venue_name,
             DEFAULT_RATE_LIMITS.get(
@@ -1402,13 +1389,17 @@ class ProfiledCexAdapter(vs.MultiVenueAdapter):
     def _cancel_all_open(self) -> Tuple[List[str], List[str]]:
         cancelled: List[str] = []
         errors: List[str] = []
-        for o in self.open_orders():
+        orders = self._open_orders_for_emergency(errors, "enumerate_open_orders")
+        for o in orders or []:
             cid = str(o.get("client_id") or "")
             if not cid:
+                errors.append("cancel:missing_client_id")
                 continue
             try:
                 if self.cancel(cid):
                     cancelled.append(cid)
+                else:
+                    errors.append(f"{cid}:cancel_not_confirmed")
             except Exception as e:
                 errors.append(f"{cid}:{type(e).__name__}:{e}")
         return cancelled, errors
@@ -1425,6 +1416,7 @@ class ProfiledCexAdapter(vs.MultiVenueAdapter):
             "health": self._health.value,
             "cancelled_orders": cancelled,
             "cancel_errors": errors,
+            "cancel_error_count": len(errors),
         }
 
     def flatten(self, reason: str) -> Dict[str, Any]:
@@ -1442,23 +1434,23 @@ class ProfiledCexAdapter(vs.MultiVenueAdapter):
         positions = self.transport.positions()
         closed_orders: List[Dict[str, Any]] = []
         close_errors: List[str] = []
+        cycle_id = self.journal.close_cycle_id(self.venue_name) if positions else ""
 
         for coin, signed_qty in sorted(positions.items()):
             if abs(float(signed_qty)) < 1e-12:
                 continue
-            self._flatten_seq += 1
             side = "sell" if signed_qty > 0 else "buy"
             try:
                 mid = float(self.transport.mid_px(coin))
                 limit_px = mid * (0.95 if side == "sell" else 1.05)
                 ok, st, lk = self.submit_order(
-                    cycle_id=f"flatten-{self._flatten_seq}",
+                    cycle_id=cycle_id,
                     coin=coin,
                     side=side,
                     qty=abs(float(signed_qty)),
                     limit_px=limit_px,
                     reduce_only=True,
-                    leg=f"f{self._flatten_seq}",
+                    leg="close",
                     tif="IOC",
                 )
                 closed_orders.append(
@@ -1474,10 +1466,12 @@ class ProfiledCexAdapter(vs.MultiVenueAdapter):
             except Exception as e:
                 close_errors.append(f"{coin}:{type(e).__name__}:{e}")
 
+        open_orders = self._open_orders_for_emergency(cancel_errors, "verify_open_orders")
         remaining = self.transport.positions()
-        unclosed = sorted(c for c, q in remaining.items() if abs(float(q)) > 1e-12)
+        unclosed = sorted(c for c, q in remaining.items() if float(q) != 0.0)
         flatten_left = {c: remaining[c] for c in unclosed}
-        fully_flat = len(unclosed) == 0 and len(close_errors) == 0
+        pending = self.journal.pending_unknown(self.venue_name)
+        fully_flat = open_orders == [] and not cancel_errors and not unclosed and not close_errors and not pending
 
         return {
             "venue": self.venue_name,
@@ -1487,6 +1481,9 @@ class ProfiledCexAdapter(vs.MultiVenueAdapter):
             "health": self._health.value,
             "cancelled_orders": cancelled,
             "cancel_errors": cancel_errors,
+            "cancel_error_count": len(cancel_errors),
+            "open_order_count": len(open_orders) if open_orders is not None else None,
+            "pending_intent_count": len(pending),
             "closed_orders": closed_orders,
             "close_errors": close_errors,
             "unclosed": unclosed,
@@ -1665,13 +1662,15 @@ class MultiVenueDeskRouter:
         limit_px: float,
         reduce_only: bool = False,
         leg: str = "",
-        tif: str = "IOC",
+        tif: Optional[str] = None,
         journal: Optional[vs.SentJournal] = None,
     ) -> Tuple[bool, str, Optional[vs.OrderLookup]]:
         """Route a single order through router halt gate, venue health gate, and durable SentJournal."""
         if self.halted and not reduce_only:
             return False, "openings_blocked_router_halted", None
         adapter = self.get(venue_name)
+        if tif is None:
+            tif = adapter.default_routed_tif
         if isinstance(adapter, ProfiledCexAdapter) and journal is None:
             return adapter.submit_order(
                 cycle_id=cycle_id,
@@ -1681,7 +1680,7 @@ class MultiVenueDeskRouter:
                 limit_px=limit_px,
                 reduce_only=reduce_only,
                 leg=leg,
-                tif=tif,
+                tif=tif if tif is not None else "IOC",
             )
         target_journal = self._journal_for(adapter, journal)
         return vs.submit_idempotent(
@@ -1694,6 +1693,7 @@ class MultiVenueDeskRouter:
             limit_px=limit_px,
             reduce_only=reduce_only,
             leg=leg,
+            tif=tif,
         )
 
     def reconcile_all(self, journal: Optional[vs.SentJournal] = None) -> Dict[str, Dict[str, Any]]:
