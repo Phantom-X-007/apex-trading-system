@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -32,6 +33,9 @@ from apex import venue_profiles as vp
 DEFAULT_SLIPPAGE_BP = 2.0
 DEFAULT_ADL_WATCH_PENALTY_APR = 0.05
 DEFAULT_MARGIN_FRACTION = 0.5
+DEFAULT_MIN_NOTIONAL_USD = 10.0
+DEFAULT_MAX_BOOK_AGE_MS = 5_000.0
+DEFAULT_MAX_BOOK_SKEW_MS = 2_000.0
 _EPS = 1e-12
 
 
@@ -122,6 +126,18 @@ class BasisArbResult:
     max_profitable_buy_usd: float
     executable: bool
     reject_reason: Optional[str]
+    reject_reasons: Tuple[str, ...] = ()
+    common_lot_size: Optional[float] = None
+    book_age_ms: Optional[float] = None
+    book_skew_ms: Optional[float] = None
+    hedged_qty: float = 0.0
+    unhedged_qty: float = 0.0
+    unhedged_notional_usd: float = 0.0
+    is_hedged: bool = True
+    dropped_leg_unwind_cost_usd: float = 0.0
+    expected_dropped_leg_risk_usd: float = 0.0
+    leg_imbalance_qty: float = 0.0
+    non_atomic_risk_flag: bool = False
 
 
 @dataclass(frozen=True)
@@ -412,18 +428,138 @@ def evaluate_funding_arb(
 # ---------------------------------------------------------------------------
 
 
+_BASIS_STRUCTURAL_REJECTIONS = frozenset(
+    {
+        "missing_timestamp",
+        "future_book_timestamp",
+        "stale_book",
+        "book_timestamp_skew",
+        "no_liquidity",
+        "below_lot_size",
+        "below_min_notional",
+        "dropped_hedge_leg",
+        "partial_hedge",
+        "partial_fill",
+        "unhedged_unwind_unresolved",
+    }
+)
+
+
+def _validate_optional_timestamp_ms(ts: Any, context: str) -> Optional[int]:
+    if ts is None:
+        return None
+    if isinstance(ts, bool):
+        raise ValueError(f"{context}: timestamp_ms must be numeric, got {ts!r}")
+    try:
+        val = float(ts)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{context}: timestamp_ms must be numeric, got {ts!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{context}: timestamp_ms must be finite, got {ts!r}")
+    return int(round(val))
+
+
+def _resolve_common_lot_size(
+    lot_size: Optional[float],
+    buy_lot_size: Optional[float],
+    sell_lot_size: Optional[float],
+) -> Optional[Fraction]:
+    """Compute exact common base-quantity step (rational LCM) across venue lot sizes."""
+    steps: List[Fraction] = []
+    for name, raw in (
+        ("lot_size", lot_size),
+        ("buy_lot_size", buy_lot_size),
+        ("sell_lot_size", sell_lot_size),
+    ):
+        if raw is None:
+            continue
+        if isinstance(raw, bool):
+            raise ValueError(f"{name} must be finite and > 0, got {raw!r}")
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"{name} must be finite and > 0, got {raw!r}")
+        frac = Fraction(str(val))
+        if frac <= 0:
+            raise ValueError(f"{name} must be > 0, got {raw!r}")
+        steps.append(frac)
+
+    if not steps:
+        return None
+
+    common = steps[0]
+    for step in steps[1:]:
+        num_lcm = (common.numerator * step.numerator) // math.gcd(common.numerator, step.numerator)
+        den_gcd = math.gcd(common.denominator, step.denominator)
+        common = Fraction(num_lcm, den_gcd)
+    return common
+
+
+def _walk_levels_exact_qty(
+    levels: Tuple[Tuple[float, float], ...],
+    qty: float,
+) -> Tuple[float, float, bool]:
+    """Walk sorted L2 levels for exact base quantity `qty`. Returns (filled_qty, notional_usd, full_fill)."""
+    if qty <= 0.0 or not levels:
+        return 0.0, 0.0, qty <= 0.0
+    rem = float(qty)
+    filled = 0.0
+    notional = 0.0
+    tol = 1e-12 * max(1.0, qty)
+    for px, sz in levels:
+        if rem <= tol:
+            break
+        take = min(rem, sz)
+        filled += take
+        notional += px * take
+        rem -= take
+    return filled, notional, rem <= tol
+
+
+def _max_qty_for_notional(levels: Tuple[Tuple[float, float], ...], budget_usd: float) -> float:
+    """Maximum base quantity fillable against `levels` within `budget_usd` notional."""
+    rem_usd = float(budget_usd)
+    qty = 0.0
+    for px, sz in levels:
+        if rem_usd <= _EPS:
+            break
+        take = min(sz, rem_usd / px)
+        qty += take
+        rem_usd = max(0.0, rem_usd - px * take)
+    return qty
+
+
+def _unwind_long_on_bids(
+    bids: Tuple[Tuple[float, float], ...],
+    qty_to_unwind: float,
+    pro_rata_entry_cost_with_fee: float,
+    reference_px: float,
+    fee_rate: float,
+    adverse_bp: float,
+) -> float:
+    """Exact L2 cost to flatten an unhedged long position back into `bids` (inf if depth exhausted)."""
+    if qty_to_unwind <= _EPS:
+        return 0.0
+    filled, proceeds, full = _walk_levels_exact_qty(bids, qty_to_unwind)
+    if not full or filled <= 0.0:
+        return math.inf
+    exit_fee = proceeds * fee_rate
+    net_proceeds = proceeds - exit_fee
+    adverse_usd = (qty_to_unwind * reference_px) * (adverse_bp * 1e-4)
+    return float(max(0.0, pro_rata_entry_cost_with_fee - net_proceeds) + adverse_usd)
+
+
 def normalize_l2_book(book: BookLike, venue: str = "") -> L2Book:
     """Validate and canonically sort an L2 orderbook (bids descending, asks ascending)."""
     if isinstance(book, L2Book):
         raw_bids = book.bids
         raw_asks = book.asks
         v_name = book.venue or venue
-        ts = book.timestamp_ms
+        ts = _validate_optional_timestamp_ms(book.timestamp_ms, v_name or "book")
     elif isinstance(book, Mapping):
         raw_bids = book.get("bids", ())
         raw_asks = book.get("asks", ())
         v_name = str(book.get("venue", venue))
-        ts = book.get("timestamp_ms")
+        ts = _validate_optional_timestamp_ms(book.get("timestamp_ms"), v_name or "book")
     else:
         raise TypeError(f"expected L2Book or mapping with 'bids'/'asks', got {type(book).__name__}")
 
@@ -466,13 +602,31 @@ def evaluate_basis_arb(
     sell_fee_bp: float,
     size_usd: float,
     transfer_penalty_bp: float = 0.0,
+    *,
+    as_of_ms: Optional[int] = None,
+    max_age_ms: Optional[float] = DEFAULT_MAX_BOOK_AGE_MS,
+    max_skew_ms: Optional[float] = DEFAULT_MAX_BOOK_SKEW_MS,
+    max_future_skew_ms: float = 0.0,
+    require_timestamps: bool = False,
+    lot_size: Optional[float] = None,
+    buy_lot_size: Optional[float] = None,
+    sell_lot_size: Optional[float] = None,
+    min_notional_usd: float = DEFAULT_MIN_NOTIONAL_USD,
+    buy_min_notional_usd: Optional[float] = None,
+    sell_min_notional_usd: Optional[float] = None,
+    require_full_fill: bool = False,
+    hedge_fill_ratio: float = 1.0,
+    leg_fail_prob: float = 0.0,
+    leg_adverse_bp: float = 0.0,
 ) -> BasisArbResult:
     """Evaluate a delta-neutral cross-venue / spot-perp basis arbitrage by walking real L2 levels.
 
     Buys base quantity against `buy_book.asks` and simultaneously sells the EXACT same base
     quantity against `sell_book.bids` up to `size_usd` of buy notional (NO mid fills).
-    Reports exact VWAPs, net executable basis in bps after fees and settlement/transfer penalty,
-    unfilled remainder on thin books, and maximum profitable depth across both books.
+    Enforces book freshness (`as_of_ms`, `max_age_ms`), cross-venue timestamp skew
+    (`max_skew_ms`), common lot-size quantization (`lot_size` / `buy_lot_size` / `sell_lot_size`),
+    minimum notional on BOTH legs (`min_notional_usd`), and explicit non-atomic dropped-leg /
+    partial-hedge risk reporting (`hedge_fill_ratio`, `leg_fail_prob`, `require_full_fill`).
     """
     sz = float(size_usd)
     bf = float(buy_fee_bp)
@@ -487,8 +641,83 @@ def evaluate_basis_arb(
     if not math.isfinite(tp) or tp < 0.0:
         raise ValueError(f"transfer_penalty_bp must be finite and >= 0, got {transfer_penalty_bp!r}")
 
+    as_of = _validate_optional_timestamp_ms(as_of_ms, "as_of_ms")
+    if max_age_ms is not None:
+        max_age = float(max_age_ms)
+        if not math.isfinite(max_age) or max_age < 0.0:
+            raise ValueError(f"max_age_ms must be finite and >= 0, got {max_age_ms!r}")
+    else:
+        max_age = None
+    if max_skew_ms is not None:
+        max_skew = float(max_skew_ms)
+        if not math.isfinite(max_skew) or max_skew < 0.0:
+            raise ValueError(f"max_skew_ms must be finite and >= 0, got {max_skew_ms!r}")
+    else:
+        max_skew = None
+    max_fut = float(max_future_skew_ms)
+    if not math.isfinite(max_fut) or max_fut < 0.0:
+        raise ValueError(f"max_future_skew_ms must be finite and >= 0, got {max_future_skew_ms!r}")
+
+    eff_buy_min = float(min_notional_usd if buy_min_notional_usd is None else buy_min_notional_usd)
+    eff_sell_min = float(min_notional_usd if sell_min_notional_usd is None else sell_min_notional_usd)
+    if not math.isfinite(eff_buy_min) or eff_buy_min < 0.0:
+        raise ValueError(f"buy_min_notional_usd must be finite and >= 0, got {eff_buy_min!r}")
+    if not math.isfinite(eff_sell_min) or eff_sell_min < 0.0:
+        raise ValueError(f"sell_min_notional_usd must be finite and >= 0, got {eff_sell_min!r}")
+
+    h_ratio = float(hedge_fill_ratio)
+    if not math.isfinite(h_ratio) or not (0.0 <= h_ratio <= 1.0):
+        raise ValueError(f"hedge_fill_ratio must be in [0, 1], got {hedge_fill_ratio!r}")
+    l_fail = float(leg_fail_prob)
+    if not math.isfinite(l_fail) or not (0.0 <= l_fail <= 1.0):
+        raise ValueError(f"leg_fail_prob must be in [0, 1], got {leg_fail_prob!r}")
+    l_adv_bp = float(leg_adverse_bp)
+    if not math.isfinite(l_adv_bp) or l_adv_bp < 0.0:
+        raise ValueError(f"leg_adverse_bp must be finite and >= 0, got {leg_adverse_bp!r}")
+
+    common_lot_frac = _resolve_common_lot_size(lot_size, buy_lot_size, sell_lot_size)
+    common_lot_f: Optional[float] = float(common_lot_frac) if common_lot_frac is not None else None
+
     b_book = normalize_l2_book(buy_book, venue="buy_book")
     s_book = normalize_l2_book(sell_book, venue="sell_book")
+
+    reasons: List[str] = []
+    b_ts = b_book.timestamp_ms
+    s_ts = s_book.timestamp_ms
+    book_age_ms: Optional[float] = None
+    book_skew_ms: Optional[float] = None
+
+    missing_ts = (b_ts is None or s_ts is None) and (
+        as_of is not None or require_timestamps or (b_ts is not None) != (s_ts is not None)
+    )
+    if missing_ts:
+        reasons.append("missing_timestamp")
+
+    if b_ts is not None and s_ts is not None:
+        book_skew_ms = float(abs(b_ts - s_ts))
+        if max_skew is not None and book_skew_ms > max_skew:
+            reasons.append("book_timestamp_skew")
+
+    if as_of is not None:
+        ages: List[float] = []
+        if b_ts is not None:
+            ages.append(float(as_of - b_ts))
+        if s_ts is not None:
+            ages.append(float(as_of - s_ts))
+        if ages:
+            min_age = min(ages)
+            max_obs_age = max(ages)
+            if min_age < -max_fut:
+                book_age_ms = min_age
+                reasons.append("future_book_timestamp")
+            else:
+                book_age_ms = max_obs_age
+                if max_age is not None and max_obs_age > max_age:
+                    reasons.append("stale_book")
+        else:
+            book_age_ms = math.nan
+
+    timestamp_invalid = len(reasons) > 0
 
     buy_mid = _book_mid(b_book)
     sell_mid = _book_mid(s_book)
@@ -536,36 +765,79 @@ def evaluate_basis_arb(
             j += 1
             rem_bid = bids[j][1] if j < len(bids) else 0.0
 
+    raw_matched_qty = filled_qty
+    if common_lot_frac is not None and filled_qty > 0.0:
+        assert common_lot_f is not None
+        n_lots = math.floor((filled_qty / common_lot_f) + 1e-12)
+        if n_lots <= 0:
+            filled_qty = 0.0
+            filled_buy_usd = 0.0
+            filled_sell_usd = 0.0
+            reasons.append("below_lot_size")
+        else:
+            q_lot = float(n_lots * common_lot_frac)
+            q_b, buy_usd_q, _ = _walk_levels_exact_qty(asks, q_lot)
+            q_s, sell_usd_q, _ = _walk_levels_exact_qty(bids, q_lot)
+            filled_qty = min(q_b, q_s)
+            filled_buy_usd = buy_usd_q
+            filled_sell_usd = sell_usd_q
+
     # Independent walk to measure maximum profitable matched depth across both full books
-    pi, pj = 0, 0
-    p_rem_ask = asks[0][1] if asks else 0.0
-    p_rem_bid = bids[0][1] if bids else 0.0
     max_prof_buy_usd = 0.0
-    while pi < len(asks) and pj < len(bids):
-        ask_px = asks[pi][0]
-        bid_px = bids[pj][0]
-        marginal_net = bid_px * (1.0 - f_sell) - ask_px * (1.0 + f_buy + p_xfer)
-        if marginal_net <= 0.0:
-            break
-        dq = min(p_rem_ask, p_rem_bid)
-        max_prof_buy_usd += ask_px * dq
-        p_rem_ask -= dq
-        p_rem_bid -= dq
-        if p_rem_ask <= _EPS:
-            pi += 1
-            p_rem_ask = asks[pi][1] if pi < len(asks) else 0.0
-        if p_rem_bid <= _EPS:
-            pj += 1
-            p_rem_bid = bids[pj][1] if pj < len(bids) else 0.0
+    if not timestamp_invalid:
+        pi, pj = 0, 0
+        p_rem_ask = asks[0][1] if asks else 0.0
+        p_rem_bid = bids[0][1] if bids else 0.0
+        prof_qty = 0.0
+        prof_buy_usd = 0.0
+        prof_sell_usd = 0.0
+        while pi < len(asks) and pj < len(bids):
+            ask_px = asks[pi][0]
+            bid_px = bids[pj][0]
+            marginal_net = bid_px * (1.0 - f_sell) - ask_px * (1.0 + f_buy + p_xfer)
+            if marginal_net <= 0.0:
+                break
+            dq = min(p_rem_ask, p_rem_bid)
+            prof_qty += dq
+            prof_buy_usd += ask_px * dq
+            prof_sell_usd += bid_px * dq
+            p_rem_ask -= dq
+            p_rem_bid -= dq
+            if p_rem_ask <= _EPS:
+                pi += 1
+                p_rem_ask = asks[pi][1] if pi < len(asks) else 0.0
+            if p_rem_bid <= _EPS:
+                pj += 1
+                p_rem_bid = bids[pj][1] if pj < len(bids) else 0.0
+        if common_lot_frac is not None and prof_qty > 0.0:
+            assert common_lot_f is not None
+            prof_lots = math.floor((prof_qty / common_lot_f) + 1e-12)
+            if prof_lots <= 0:
+                prof_buy_usd = 0.0
+                prof_sell_usd = 0.0
+            else:
+                q_p = float(prof_lots * common_lot_frac)
+                _, prof_buy_usd, _ = _walk_levels_exact_qty(asks, q_p)
+                _, prof_sell_usd, _ = _walk_levels_exact_qty(bids, q_p)
+        if prof_buy_usd >= eff_buy_min - 1e-12 and prof_sell_usd >= eff_sell_min - 1e-12:
+            max_prof_buy_usd = prof_buy_usd
+
+    buy_cap_qty = _max_qty_for_notional(asks, sz)
+    sell_cap_qty = _max_qty_for_notional(bids, sz)
+    leg_imbalance_qty = max(0.0, buy_cap_qty - filled_qty, sell_cap_qty - filled_qty)
+    if leg_imbalance_qty <= 1e-9:
+        leg_imbalance_qty = 0.0
 
     unfilled_usd = max(0.0, sz - filled_buy_usd)
     if unfilled_usd <= 1e-9:
         unfilled_usd = 0.0
     fill_ratio = min(1.0, filled_buy_usd / sz) if filled_buy_usd > 0.0 else 0.0
     is_partial = unfilled_usd > 0.0
-    fully_filled = filled_qty > 0.0 and not is_partial
 
     if filled_qty <= 0.0:
+        if raw_matched_qty <= 0.0:
+            reasons.append("no_liquidity")
+        deduped = tuple(dict.fromkeys(reasons))
         return BasisArbResult(
             coin=str(coin),
             size_usd=sz,
@@ -591,9 +863,21 @@ def evaluate_basis_arb(
             total_cost_bps=bf + sf + tp,
             net_pnl_usd=0.0,
             net_bps=0.0,
-            max_profitable_buy_usd=0.0,
+            max_profitable_buy_usd=max_prof_buy_usd,
             executable=False,
-            reject_reason="no_liquidity",
+            reject_reason=deduped[0],
+            reject_reasons=deduped,
+            common_lot_size=common_lot_f,
+            book_age_ms=book_age_ms,
+            book_skew_ms=book_skew_ms,
+            hedged_qty=0.0,
+            unhedged_qty=0.0,
+            unhedged_notional_usd=0.0,
+            is_hedged=False,
+            dropped_leg_unwind_cost_usd=0.0,
+            expected_dropped_leg_risk_usd=0.0,
+            leg_imbalance_qty=leg_imbalance_qty,
+            non_atomic_risk_flag=True,
         )
 
     buy_vwap = filled_buy_usd / filled_qty
@@ -605,8 +889,83 @@ def evaluate_basis_arb(
     net_pnl_usd = filled_sell_usd - filled_buy_usd - buy_fee_usd - sell_fee_usd - xfer_usd
     net_bps = (net_pnl_usd / filled_buy_usd) * 1e4
     total_cost_bps = bf + sf * (sell_vwap / buy_vwap) + tp
-    executable = net_bps > 0.0
-    reject_reason = None if executable else "non_positive_net_edge"
+
+    # Minimum notional enforced on BOTH buy and sell legs
+    if filled_buy_usd < eff_buy_min - 1e-12 or filled_sell_usd < eff_sell_min - 1e-12:
+        reasons.append("below_min_notional")
+
+    # Explicit non-atomic dropped-leg / partial-hedge risk reporting
+    hedged_qty = filled_qty * h_ratio
+    unhedged_qty = max(0.0, filled_qty - hedged_qty)
+    if unhedged_qty <= _EPS:
+        unhedged_qty = 0.0
+        hedged_qty = filled_qty
+    is_hedged = unhedged_qty == 0.0
+    unhedged_notional_usd = unhedged_qty * buy_vwap
+
+    if not is_hedged:
+        reasons.append("dropped_hedge_leg" if h_ratio == 0.0 else "partial_hedge")
+        pro_rata_entry_cost = (unhedged_qty / filled_qty) * (filled_buy_usd + buy_fee_usd)
+        dropped_leg_unwind_cost_usd = _unwind_long_on_bids(
+            b_book.bids,
+            unhedged_qty,
+            pro_rata_entry_cost,
+            buy_vwap,
+            f_buy,
+            l_adv_bp,
+        )
+        expected_dropped_leg_risk_usd = dropped_leg_unwind_cost_usd
+        if math.isfinite(dropped_leg_unwind_cost_usd):
+            _, hedged_sell_usd, _ = _walk_levels_exact_qty(bids, hedged_qty)
+            hedged_buy_usd = (hedged_qty / filled_qty) * filled_buy_usd
+            hedged_buy_fee = hedged_buy_usd * f_buy
+            hedged_sell_fee = hedged_sell_usd * f_sell
+            hedged_xfer = hedged_buy_usd * p_xfer
+            hedged_pnl = hedged_sell_usd - hedged_buy_usd - hedged_buy_fee - hedged_sell_fee - hedged_xfer
+            net_pnl_usd = hedged_pnl - dropped_leg_unwind_cost_usd
+            net_bps = (net_pnl_usd / filled_buy_usd) * 1e4
+        else:
+            reasons.append("unhedged_unwind_unresolved")
+            net_pnl_usd = math.nan
+            net_bps = math.nan
+    else:
+        full_entry_cost = filled_buy_usd + buy_fee_usd
+        dropped_leg_unwind_cost_usd = _unwind_long_on_bids(
+            b_book.bids,
+            filled_qty,
+            full_entry_cost,
+            buy_vwap,
+            f_buy,
+            l_adv_bp,
+        )
+        if l_fail == 0.0:
+            expected_dropped_leg_risk_usd = 0.0
+        elif not math.isfinite(dropped_leg_unwind_cost_usd):
+            expected_dropped_leg_risk_usd = math.inf
+            reasons.append("unhedged_unwind_unresolved")
+            net_pnl_usd = math.nan
+            net_bps = math.nan
+        else:
+            success_pnl = net_pnl_usd
+            failure_pnl = -dropped_leg_unwind_cost_usd
+            net_pnl_usd = (1.0 - l_fail) * success_pnl + l_fail * failure_pnl
+            expected_dropped_leg_risk_usd = success_pnl - net_pnl_usd
+            net_bps = (net_pnl_usd / filled_buy_usd) * 1e4
+            if net_pnl_usd <= 0.0 and success_pnl > 0.0:
+                reasons.append("dropped_leg_risk_exceeds_edge")
+
+    if require_full_fill and is_partial:
+        reasons.append("partial_fill")
+
+    if math.isfinite(net_bps) and net_bps <= 0.0 and "dropped_leg_risk_exceeds_edge" not in reasons:
+        reasons.append("non_positive_net_edge")
+
+    deduped_reasons = tuple(dict.fromkeys(reasons))
+    executable = len(deduped_reasons) == 0
+    reject_reason = None if executable else deduped_reasons[0]
+    structural_reject = any(r in _BASIS_STRUCTURAL_REJECTIONS for r in deduped_reasons)
+    fully_filled = bool(filled_qty > 0.0 and not is_partial and is_hedged and not structural_reject)
+    non_atomic_risk_flag = bool(is_partial or not is_hedged or leg_imbalance_qty > _EPS or l_fail > 0.0)
 
     return BasisArbResult(
         coin=str(coin),
@@ -636,6 +995,18 @@ def evaluate_basis_arb(
         max_profitable_buy_usd=max_prof_buy_usd,
         executable=executable,
         reject_reason=reject_reason,
+        reject_reasons=deduped_reasons,
+        common_lot_size=common_lot_f,
+        book_age_ms=book_age_ms,
+        book_skew_ms=book_skew_ms,
+        hedged_qty=hedged_qty,
+        unhedged_qty=unhedged_qty,
+        unhedged_notional_usd=unhedged_notional_usd,
+        is_hedged=is_hedged,
+        dropped_leg_unwind_cost_usd=dropped_leg_unwind_cost_usd,
+        expected_dropped_leg_risk_usd=expected_dropped_leg_risk_usd,
+        leg_imbalance_qty=leg_imbalance_qty,
+        non_atomic_risk_flag=non_atomic_risk_flag,
     )
 
 
