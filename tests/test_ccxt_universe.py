@@ -233,9 +233,10 @@ def test_cloid_sanitization_across_profiled_and_arbitrary_venues():
 def test_precision_delegation_via_price_and_amount_to_precision(tmp_path):
     """GROUND_TRUTH §0.2: adapter must ALWAYS delegate rounding to exchange precision methods."""
     for venue_id, raw_px, raw_qty, expected_px, expected_qty in (
-        ("binance", 65_123.487654, 0.1234567, 65_123.5, 0.123),
-        ("kraken", 3_250.9876, 1.56789, 3_250.99, 1.56),
-        ("hyperliquid", 65_432.987, 0.25678, 65_433.0, 0.256),
+        # W2-04: buy limits round down when venue precision would exceed the caller's bound.
+        ("binance", 65_123.487654, 0.1234567, 65_123.4, 0.123),
+        ("kraken", 3_250.9876, 1.56789, 3_250.98, 1.56),
+        ("hyperliquid", 65_432.987, 0.25678, 65_432.0, 0.256),
         ("gate", 162.123456, 4.98765, 162.123, 4.9),
     ):
         ex = cu.FakeCcxtExchange(venue_id)
@@ -330,18 +331,22 @@ def test_timeout_before_accept_and_lookup_fallback_without_fetch_order(tmp_path)
     journal = cu.UniversalSentJournal(tmp_path / "gate_fallback.jsonl")
     ad = cu.UniversalCcxtAdapter(ex, journal)
 
-    # 1. Timeout BEFORE accept -> resolves to not_found, requires new leg suffix
+    # W2-01: only the fixture knows the timeout was before accept. The listing miss proves nothing.
     ex.inject_timeout_before_accept()
     ok, why, _ = ad.submit_order("cyc-g1", "ETH", "buy", 1.0, 3_250.0, reduce_only=False, leg="a")
     assert ok is False and "submit_uncertain" in why
     resolved = ad.reconcile_unknown()
-    assert len(resolved) == 1 and resolved[0].status == "not_found"
+    assert len(resolved) == 1 and resolved[0].status == "unknown"
 
-    # Reusing leg 'a' is refused; advancing to leg 'b' succeeds
+    # Both reusing the ID and advancing to a new leg are blocked while the outcome is uncertain.
     ok_reuse, why_reuse, _ = ad.submit_order("cyc-g1", "ETH", "buy", 1.0, 3_250.0, reduce_only=False, leg="a")
-    assert ok_reuse is False and "use_new_leg_suffix" in why_reuse
+    assert ok_reuse is False and why_reuse == "unknown_outcome_lookup_required"
+    assert ad.submit_order("cyc-g1", "ETH", "buy", 1.0, 3_250.0, leg="b")[:2] == (
+        False, "unknown_outcome_lookup_required",
+    )
 
-    # 2. Timeout AFTER accept without fetchOrder -> resolved via fetchClosedOrders/fetchMyTrades fallback
+    # A separate journal exercises a timeout after accept and the closed-orders fallback.
+    ad = cu.UniversalCcxtAdapter(ex, cu.UniversalSentJournal(tmp_path / "gate_accepted.jsonl"))
     ex.inject_timeout_after_accept()
     ok_b, why_b, _ = ad.submit_order("cyc-g1", "ETH", "buy", 1.0, 3_250.0, reduce_only=False, leg="b")
     assert ok_b is False and "submit_uncertain" in why_b
@@ -590,10 +595,10 @@ def test_multi_venue_wallet_aggregator_consolidates_six_exchanges_and_scrubs_sec
     assert report["risk_summary"]["ok"] is True
 
     # Cross-venue net vs gross exposure:
-    # BTC: +13,000 (binance) - 13,000 (hl) - 6,500 (deribit) = -6,500 net; 32,500 gross
-    assert report["net_exposure_by_asset_usd"]["BTC"] == pytest.approx(-6_500.0)
-    assert report["gross_exposure_by_asset_usd"]["BTC"] == pytest.approx(32_500.0)
-    assert report["net_exposure_by_asset_usd"]["ETH"] == pytest.approx(-6_400.0)
+    # W2-07: Deribit BTC collateral adds $13,000 and Kraken ETH spot adds $3,200.
+    assert report["net_exposure_by_asset_usd"]["BTC"] == pytest.approx(6_500.0)
+    assert report["gross_exposure_by_asset_usd"]["BTC"] == pytest.approx(45_500.0)
+    assert report["net_exposure_by_asset_usd"]["ETH"] == pytest.approx(-3_200.0)
     assert report["net_exposure_by_asset_usd"]["SOL"] == pytest.approx(8_000.0)
 
     # Strict sensitive-field scrubbing across entire serialized payload
@@ -845,5 +850,5 @@ def test_all_five_verticals_wallet_and_exposure_consolidation(tmp_path):
     assert ev["future"]["net_usd"] == pytest.approx(-6_610.0)
     assert ev["option"]["net_usd"] == pytest.approx(6_500.0)
     assert ev["dex"]["net_usd"] == pytest.approx(-9_750.0)
-    # Cross-venue net BTC derivative exposure = +13,000 - 6,610 + 6,500 - 9,750 = +3,140
-    assert rep["net_exposure_by_asset_usd"]["BTC"] == pytest.approx(3_140.0)
+    # W2-07: $3,140 of net BTC derivative exposure plus $22,750 of BTC spot inventory.
+    assert rep["net_exposure_by_asset_usd"]["BTC"] == pytest.approx(25_890.0)

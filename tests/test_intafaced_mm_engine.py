@@ -246,7 +246,7 @@ def test_cross_asset_beta_skew_propagation_and_hedge_signal():
 
     # Now hold long ETH (+20 ETH = $60k) with 0 BTC: should trigger SELL BTC cross-asset beta hedge!
     # ret_beta(ETH -> BTC) = 0.80 * (9/3000) / (200/100000) = 0.80 * 0.003 / 0.002 = 1.20
-    # beta_delta = 1.20 * 60_000 = 72_000 > band (20_000) -> sell $52_000 worth of BTC (0.520 BTC)
+    # W2-08: first reduce ETH by $34,980 (lot rounding). Residual beta rounds to a 0.100 BTC hedge.
     h_sig = quoter.compute_beta_hedge_signal(mids, sigmas, {"BTC": 0.0, "ETH": 20.0, "INV": 0.0})
     assert h_sig.breached is True
     assert h_sig.portfolio_beta_delta_usd == pytest.approx(72_000.0, rel=1e-9)
@@ -254,7 +254,7 @@ def test_cross_asset_beta_skew_propagation_and_hedge_signal():
     assert len(beta_orders) == 1
     assert beta_orders[0].symbol == "BTC"
     assert beta_orders[0].side == "sell"
-    assert beta_orders[0].qty == pytest.approx(0.52, abs=1e-9)
+    assert beta_orders[0].qty == pytest.approx(0.1, abs=1e-9)
 
 
 # ------------------------------------------------------------------------------------------------ 4. Post-only non-crossing

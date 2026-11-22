@@ -50,11 +50,12 @@ class InstrumentSpec:
 @dataclass(frozen=True)
 class OrderLookup:
     client_id: str
-    status: str                            # "filled", "open", "cancelled", "rejected", "not_found", "unknown"
+    status: str                            # Includes "partially_filled_unknown" when the residual is unverified
     filled_qty: float = 0.0
     avg_px: Optional[float] = None
     venue_order_id: Optional[str] = None
     detail: str = ""
+    trade_fills: Optional[Dict[str, List[str]]] = field(default=None, repr=False, compare=False)
 
 
 def encode_client_id(venue: str, cycle_id: str, coin: str, leg: str = "") -> str:
@@ -90,7 +91,7 @@ class SentJournal:
 
     TERMINAL_FILLED = frozenset({"filled", "open"})
     TERMINAL_CLOSED = frozenset({"rejected", "cancelled", "not_found"})
-    PENDING = frozenset({"intent", "unknown"})
+    PENDING = frozenset({"intent", "unknown", "partially_filled_unknown"})
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -119,11 +120,18 @@ class SentJournal:
                 except (UnicodeDecodeError, ValueError):
                     continue
                 if isinstance(rec, dict) and rec.get("venue") and rec.get("client_id"):
-                    out[(str(rec["venue"]), str(rec["client_id"]))] = rec
+                    key = (str(rec["venue"]), str(rec["client_id"]))
+                    # Carry forward identity and submitted quantity through outcome-only rows.
+                    previous = out.get(key, {})
+                    for field_name in ("coin", "symbol", "venue_order_id", "sent_qty"):
+                        if field_name not in rec and field_name in previous:
+                            rec[field_name] = previous[field_name]
+                    out[key] = rec
         return out
 
     def record_intent(self, venue: str, client_id: str, coin: str, side: str, qty: float,
-                      reduce_only: bool, now_ms: Optional[int] = None) -> Dict[str, Any]:
+                      reduce_only: bool, now_ms: Optional[int] = None,
+                      *, symbol: Optional[str] = None, wire_qty: Optional[str] = None) -> Dict[str, Any]:
         """MUST be persisted BEFORE sending an order over the network."""
         rec = {
             "t_ms": int(time.time() * 1000) if now_ms is None else int(now_ms),
@@ -135,11 +143,17 @@ class SentJournal:
             "reduce_only": bool(reduce_only),
             "status": "intent",
         }
+        if symbol is not None:
+            rec["symbol"] = symbol
+        if wire_qty is not None:
+            rec["sent_qty"] = wire_qty
         self._append(rec)
         return rec
 
     def record_outcome(self, venue: str, client_id: str, status: str, filled_qty: float = 0.0,
-                       avg_px: Optional[float] = None, detail: str = "", now_ms: Optional[int] = None) -> Dict[str, Any]:
+                       avg_px: Optional[float] = None, detail: str = "", now_ms: Optional[int] = None,
+                       *, venue_order_id: Optional[str] = None,
+                       trade_fills: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
         rec = {
             "t_ms": int(time.time() * 1000) if now_ms is None else int(now_ms),
             "venue": venue,
@@ -149,6 +163,10 @@ class SentJournal:
             "avg_px": avg_px,
             "detail": str(detail)[:240],
         }
+        if venue_order_id is not None:
+            rec["venue_order_id"] = venue_order_id
+        if trade_fills:
+            rec["trade_fills"] = trade_fills
         self._append(rec)
         return rec
 
@@ -264,8 +282,18 @@ def reconcile_unknown(adapter: MultiVenueAdapter, journal: SentJournal) -> List[
     for rec in journal.pending_unknown(adapter.venue_name):
         cid = str(rec["client_id"])
         lk = adapter.lookup(cid)
-        if lk.status != "unknown":
-            journal.record_outcome(adapter.venue_name, cid, lk.status, filled_qty=lk.filled_qty, avg_px=lk.avg_px, detail=lk.detail)
+        if (
+            lk.status not in journal.PENDING
+            or lk.status == "partially_filled_unknown" and lk.status != rec.get("status")
+            or lk.filled_qty > rec.get("filled_qty", 0.0)
+            or lk.avg_px is not None and lk.avg_px != rec.get("avg_px")
+            or lk.venue_order_id and lk.venue_order_id != rec.get("venue_order_id")
+            or lk.trade_fills and lk.trade_fills != rec.get("trade_fills")
+        ):
+            journal.record_outcome(
+                adapter.venue_name, cid, lk.status, filled_qty=lk.filled_qty, avg_px=lk.avg_px,
+                detail=lk.detail, venue_order_id=lk.venue_order_id, trade_fills=lk.trade_fills,
+            )
         resolved.append(lk)
     return resolved
 
