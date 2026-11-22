@@ -6,7 +6,8 @@ Covers:
      zero signing/key primitives) and constitutional PAPER_SHADOW_ONLY guards
      (`live=True` raises `PermissionError` everywhere).
   2. Venue maker/taker fee & VIP rebate profile honesty (`fee_schedule_verified`
-     True ONLY for HL verified base tier; False for HL VIP & all non-HL CEX/Intafaced).
+     False across ALL venues including Hyperliquid base tier per GROUND_TRUTH.md §1.1
+     and `apex/venue_profiles.py`, as well as HL VIP & all non-HL CEX/Intafaced).
   3. Stoikov L1/L2 depth-weighted microprice & imbalance exact boundary identities
      and fail-closed rejections (empty, crossed, locked, NaN/Inf, unordered).
   4. Avellaneda-Stoikov post-only quoting: exact Decimal tick/lot rounding, strict
@@ -182,7 +183,7 @@ def test_venue_maker_profiles_honesty_and_funding_normalization():
     assert hl_base.taker_fee_bp == pytest.approx(4.5)
     assert hl_base.maker_rebate_bp == pytest.approx(-1.5)
     assert hl_base.roundtrip_taker_fee_drag_bp == pytest.approx(9.0)
-    assert hl_base.fee_schedule_verified is True
+    assert hl_base.fee_schedule_verified is False
     assert hl_base.vip_fee_schedule_verified is False
     assert hl_base.funding_interval_h == 1.0
 
@@ -693,7 +694,8 @@ def test_full_maker_rebate_summary_benchmark_and_strict_json():
     assert gov["no_mid_fills"] is True
     assert gov["no_fantasy_100pct_passive_fills"] is True
     assert gov["vip_fee_schedules_explicitly_unverified"] is True
-    assert gov["hl_base_tier_verified"] is True
+    assert gov["all_fee_schedules_explicitly_unverified"] is True
+    assert gov["hl_base_tier_verified"] is False
 
     # Baseline beats taker counterfactual & stays realistic (no unproven Sharpe >= 3.0)
     base = summary["baseline_backtest"]
@@ -705,9 +707,9 @@ def test_full_maker_rebate_summary_benchmark_and_strict_json():
     assert base["microstructure_telemetry"]["fill_rate"] < 0.90
     assert base["sharpe_skepticism_flag"] is False
 
-    # Verified HL base (+1.5 bp maker fee) strictly underperforms unverified VIP rebate tiers
+    # Unverified HL base (+1.5 bp maker fee) strictly underperforms unverified VIP rebate tiers
     vc = summary["venue_comparison"]
-    assert vc["hyperliquid"]["fee_schedule_verified"] is True
+    assert vc["hyperliquid"]["fee_schedule_verified"] is False
     assert vc["hyperliquid_vip"]["fee_schedule_verified"] is False
     assert vc["hyperliquid_vip"]["net_pnl_usd"] > vc["hyperliquid"]["net_pnl_usd"]
     assert vc["binance"]["net_edge_bp"] > vc["hyperliquid"]["net_edge_bp"]
@@ -770,3 +772,274 @@ def test_full_maker_rebate_summary_benchmark_and_strict_json():
         dumps_strict_json({"bad": float("nan")})
     with pytest.raises(ValueError):
         dumps_strict_json({"bad": float("inf")})
+
+
+# ---------------------------------------------------------------------------
+# 9. Standalone Audit Regression Tests (Findings #4, #5, #20)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_finding20_hl_base_fee_schedule_unverified_matches_canonical_profiles():
+    from apex import venue_profiles as canonical_vp
+
+    # Canonical apex/venue_profiles.py has no verified fee entry for hyperliquid
+    hl_unverified_fields = canonical_vp.unverified("hyperliquid")
+    assert "maker_bp" in hl_unverified_fields
+    assert "taker_bp" in hl_unverified_fields
+
+    # Maker engine profile MUST agree: fee_schedule_verified is False for HL base and all tiers
+    hl_prof = VENUE_MAKER_PROFILES["hyperliquid"]
+    assert hl_prof.fee_schedule_verified is False
+    assert hl_prof.vip_fee_schedule_verified is False
+    for name, prof in VENUE_MAKER_PROFILES.items():
+        assert prof.fee_schedule_verified is False, f"{name} must have fee_schedule_verified=False"
+
+
+def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fills():
+    bids, asks = _sample_book(mid=3_000.0, half_spread=1.2, tick=0.01)
+    cfg = MakerQuoteConfig(cancel_before_sweep_enabled=True)
+
+    # Test BOTH calm (vpin=0.20) AND elevated-caution (vpin=0.60, hawkes=0.58) bars —
+    # previously elevated-caution inspected `close_mid` to shrink fills on adverse drops!
+    for vpin_val, hawkes_val in ((0.20, 0.15), (0.60, 0.58)):
+        quote = compute_post_only_quotes_causal(
+            bids,
+            asks,
+            inventory_usd=0.0,
+            max_inventory_usd=60_000.0,
+            quote_size_usd=20_000.0,
+            vpin=vpin_val,
+            hawkes_intensity=hawkes_val,
+            venue="hyperliquid_vip",
+            cfg=cfg,
+            tick_size=0.01,
+        )
+        assert quote.bid_active and quote.ask_active
+
+        # Evaluate across flat, mild drop, -15% crash, and +15% rally close_mid values
+        # (both in full-excess FIFO regime AND in partial queue-churn regime!)
+        for agg_sell, agg_buy in ((220_000.0, 220_000.0), (50_000.0, 50_000.0)):
+            ref = simulate_queue_fill_step(
+                quote,
+                agg_buy_vol_usd=agg_buy,
+                agg_sell_vol_usd=agg_sell,
+                bid_queue_ahead_usd=60_000.0,
+                ask_queue_ahead_usd=60_000.0,
+                post_fill_mid_px=3_000.0,
+                venue="hyperliquid_vip",
+                cfg=cfg,
+            )
+            for alt_close in (2_970.0, 2_550.0, 3_450.0):
+                alt = simulate_queue_fill_step(
+                    quote,
+                    agg_buy_vol_usd=agg_buy,
+                    agg_sell_vol_usd=agg_sell,
+                    bid_queue_ahead_usd=60_000.0,
+                    ask_queue_ahead_usd=60_000.0,
+                    post_fill_mid_px=alt_close,
+                    intrabar_low_px=min(2_990.0, alt_close),
+                    intrabar_high_px=max(3_010.0, alt_close),
+                    venue="hyperliquid_vip",
+                    cfg=cfg,
+                )
+                assert alt.bid_fill_qty == ref.bid_fill_qty
+                assert alt.ask_fill_qty == ref.ask_fill_qty
+                assert alt.bid_fill_usd == ref.bid_fill_usd
+                assert alt.ask_fill_usd == ref.ask_fill_usd
+                assert alt.bid_fill_prob == ref.bid_fill_prob
+                assert alt.ask_fill_prob == ref.ask_fill_prob
+
+    # Explicit timestamped cancel-ack race on elevated toxicity:
+    # trade arriving BEFORE cancel ack MUST stand; cancel ack BEFORE trade cancels cleanly.
+    q_elev = compute_post_only_quotes_causal(
+        bids,
+        asks,
+        inventory_usd=0.0,
+        max_inventory_usd=60_000.0,
+        quote_size_usd=20_000.0,
+        vpin=0.60,
+        hawkes_intensity=0.58,
+        venue="hyperliquid_vip",
+        cfg=cfg,
+        tick_size=0.01,
+    )
+    uncancelled_cfg = MakerQuoteConfig(cancel_before_sweep_enabled=False)
+    full_fill = simulate_queue_fill_step(
+        q_elev,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=220_000.0,
+        bid_queue_ahead_usd=60_000.0,
+        ask_queue_ahead_usd=60_000.0,
+        post_fill_mid_px=2_550.0,
+        cfg=uncancelled_cfg,
+        latency_ms=35.0,
+    )
+    fill_before_ack = simulate_queue_fill_step(
+        q_elev,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=220_000.0,
+        bid_queue_ahead_usd=60_000.0,
+        ask_queue_ahead_usd=60_000.0,
+        post_fill_mid_px=2_550.0,
+        cfg=cfg,
+        latency_ms=35.0,
+        cancel_send_ms=1_000,
+        trade_arrival_ms=1_020,  # 1020 <= cancel_ack (1035) -> fill MUST stand!
+    )
+    cancel_before_trade = simulate_queue_fill_step(
+        q_elev,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=220_000.0,
+        bid_queue_ahead_usd=60_000.0,
+        ask_queue_ahead_usd=60_000.0,
+        post_fill_mid_px=2_550.0,
+        cfg=cfg,
+        latency_ms=35.0,
+        cancel_send_ms=1_000,
+        trade_arrival_ms=1_050,  # cancel_ack (1035) < 1050 -> cancelled before trade arrival!
+    )
+    assert fill_before_ack.bid_fill_qty == full_fill.bid_fill_qty
+    assert fill_before_ack.bid_fill_qty > 0.0
+    assert cancel_before_trade.bid_fill_qty == 0.0
+    assert cancel_before_trade.bid_filled is False
+
+    # Backtest-level check: mutating bar k's close_mid drop does NOT reduce bar k's filled quantity
+    bars = make_synthetic_maker_bars(n_bars=30, seed=42)
+    target_idx = 14  # elevated caution bar in cycle (14 % 64 == 14)
+    bt_base = run_maker_rebate_backtest(bars, venue="hyperliquid_vip", cfg=cfg)
+    b_t = bars[target_idx]
+    bars_crash = list(bars)
+    bars_crash[target_idx] = MakerBar(
+        **{**b_t.__dict__, "close_mid_px": round(b_t.close_mid_px * 0.85, 4), "low_px": round(b_t.close_mid_px * 0.84, 4)}
+    )
+    bt_crash = run_maker_rebate_backtest(bars_crash, venue="hyperliquid_vip", cfg=cfg)
+    assert bt_crash["records"][target_idx]["bid_fill_usd"] == bt_base["records"][target_idx]["bid_fill_usd"]
+    assert bt_crash["records"][target_idx]["ask_fill_usd"] == bt_base["records"][target_idx]["ask_fill_usd"]
+
+
+def test_regression_finding5_bid_fill_followed_by_15pct_drop_books_full_mtm_loss_and_reconciles():
+    # Single-step test: bid fills near $100, then close_mid crashes -15% to $85!
+    bids = ((99.95, 500.0), (99.90, 500.0))
+    asks = ((100.25, 500.0), (100.30, 500.0))
+    cfg_zero_fric = MakerQuoteConfig(
+        as_base_bp=0.0,
+        as_vpin_bp=0.0,
+        as_hawkes_bp=0.0,
+        base_infra_friction_bp=0.0,
+    )
+    quote = compute_post_only_quotes_causal(
+        bids,
+        asks,
+        inventory_usd=0.0,
+        max_inventory_usd=50_000.0,
+        quote_size_usd=10_000.0,
+        vpin=0.20,
+        hawkes_intensity=0.15,
+        venue="hyperliquid_vip",
+        cfg=cfg_zero_fric,
+        tick_size=0.01,
+        lot_size=0.01,
+    )
+    assert quote.bid_active and quote.quote_bid_px is not None
+    crash_close = round(quote.quote_bid_px * 0.85, 4)
+
+    step = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=250_000.0,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        post_fill_mid_px=crash_close,
+        intrabar_low_px=crash_close,
+        venue="hyperliquid_vip",
+        cfg=cfg_zero_fric,
+    )
+    assert step.bid_filled is True and step.ask_filled is False
+    expected_mtm = step.bid_fill_qty * (crash_close - step.bid_fill_px)
+    assert expected_mtm < -1_400.0  # Full ~-$1,500 loss on ~$10,000 fill!
+    assert step.bid_fill_mtm_usd == pytest.approx(expected_mtm, abs=1e-6)
+    assert step.new_fill_mtm_usd == pytest.approx(expected_mtm, abs=1e-6)
+    # Zero double-counting with pre-fill spread: net_edge == fill_mtm + rebate (when frictions=0)
+    assert step.net_fill_edge_usd == pytest.approx(expected_mtm + step.maker_rebate_usd, abs=1e-6)
+    assert step.spread_capture_usd - step.adverse_selection_usd == pytest.approx(expected_mtm, abs=1e-6)
+
+    # Full backtest reconciliation across a -15% crash bar + subsequent close-out bar
+    base_ts = 1_760_000_000_000
+    hour_ms = 3_600_000
+    crash_bars = [
+        MakerBar(
+            bar_open_ms=base_ts,
+            bar_duration_ms=hour_ms,
+            arrival_ms=base_ts + 20,
+            bids=bids,
+            asks=asks,
+            vpin=0.20,
+            hawkes_intensity=0.15,
+            bid_queue_ahead_usd=20_000.0,
+            ask_queue_ahead_usd=20_000.0,
+            agg_buy_vol_usd=0.0,
+            agg_sell_vol_usd=250_000.0,
+            close_mid_px=85.00,
+            high_px=100.30,
+            low_px=84.90,
+            funding_rate_interval=0.0001,
+            tick_size=0.01,
+            lot_size=0.01,
+        ),
+        MakerBar(
+            bar_open_ms=base_ts + hour_ms,
+            bar_duration_ms=hour_ms,
+            arrival_ms=base_ts + hour_ms + 20,
+            bids=((84.95, 500.0), (84.90, 500.0)),
+            asks=((85.15, 500.0), (85.20, 500.0)),
+            vpin=0.20,
+            hawkes_intensity=0.15,
+            bid_queue_ahead_usd=20_000.0,
+            ask_queue_ahead_usd=20_000.0,
+            agg_buy_vol_usd=250_000.0,
+            agg_sell_vol_usd=0.0,
+            close_mid_px=90.00,
+            high_px=90.20,
+            low_px=84.90,
+            funding_rate_interval=0.0001,
+            tick_size=0.01,
+            lot_size=0.01,
+        ),
+    ]
+    for test_cfg in (cfg_zero_fric, MakerQuoteConfig()):
+        bt = run_maker_rebate_backtest(
+            crash_bars,
+            venue="hyperliquid_vip",
+            cfg=test_cfg,
+            starting_capital_usd=100_000.0,
+        )
+        r0 = bt["records"][0]
+        assert r0["bid_fill_usd"] > 9_000.0
+        # Full -15% drop MTM MUST be booked right on bar 0!
+        expected_bar0_mtm = r0["inventory_base"] * (85.00 - r0["quote_bid_px"])
+        assert r0["new_fill_mtm_usd"] == pytest.approx(expected_bar0_mtm, abs=1e-2)
+        assert r0["net_pnl_usd"] < -0.14 * r0["bid_fill_usd"]
+
+        # Exact equity reconciliation: end_equity == start_equity + realized_and_mtm_pnl + rebates_minus_fees + funding
+        cap = bt["capital"]
+        reconciled = (
+            cap["starting_capital_usd"]
+            + cap["realized_and_mtm_pnl_usd"]
+            + cap["rebates_minus_fees_usd"]
+            + cap["funding_usd"]
+        )
+        assert cap["final_equity_usd"] == pytest.approx(reconciled, abs=0.02)
+        assert abs(cap["reconciliation_diff_usd"]) < 1e-4
+
+    # Also verify exact equity reconciliation over a full 240-bar multi-regime backtest
+    synth_bars = make_synthetic_maker_bars(n_bars=240, seed=20261122)
+    bt_full = run_maker_rebate_backtest(synth_bars, venue="hyperliquid_vip", starting_capital_usd=200_000.0)
+    cap_f = bt_full["capital"]
+    assert cap_f["final_equity_usd"] == pytest.approx(
+        cap_f["starting_capital_usd"]
+        + cap_f["realized_and_mtm_pnl_usd"]
+        + cap_f["rebates_minus_fees_usd"]
+        + cap_f["funding_usd"],
+        abs=0.02,
+    )
+    assert abs(cap_f["reconciliation_diff_usd"]) < 1e-4

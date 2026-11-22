@@ -31,11 +31,14 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §6)
 
    CRITICAL HONESTY DISCLOSURE (AGENTS.md & GROUND_TRUTH.md §1.1-§1.2):
      - Hyperliquid base perp tier (1.5 bp maker / 4.5 bp taker) matches the
-       repository's verified base constants (`hl_maker.py:20`, `desk/execution.py:45`).
+       repository's base constants (`hl_maker.py:20`, `desk/execution.py:45`,
+       `apex/venue_profiles.py`), where `verified` has no fee entry; it is
+       explicitly marked `fee_schedule_verified = False` until live account-tier
+       verification.
      - Hyperliquid VIP maker-rebate tier and ALL non-HL CEX / Intafaced VIP
-       maker-rebate tiers (`binance`, `bybit`, `okx`, `intafaced`) are explicitly
-       marked `fee_schedule_verified = False` until real account volume qualifies
-       and exchange fee schedules are independently verified.
+       maker-rebate tiers (`binance`, `bybit`, `okx`, `intafaced`) are likewise
+       explicitly marked `fee_schedule_verified = False` until real account volume
+       qualifies and exchange fee schedules are independently verified.
      - This module is strictly `EXECUTION_MODE = "PAPER_SHADOW_ONLY"`,
        `LIVE_ORDER_CAPABLE = False`, `CANDIDATE_STATUS = "UNREGISTERED_RESEARCH_CANDIDATE"`.
        Passing `live=True` to any entry point raises `PermissionError` immediately.
@@ -116,17 +119,25 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §6)
          excess_vol = max(0, V_mkt - q_ahead_eff)
        with a strictly bounded queue-churn tail ONLY when `V_mkt >= 0.35 * q_ahead_eff`,
        so `V_mkt << q_ahead_eff` yields zero fills.
-     - Cancel-Before-Sweep Shield (latency-parameterized): during adverse sweeps
-       (`adverse_move_bp > 0.5 * spread_bp`), cancel success probability is
-         p_cancel = exp(-latency_ms / tau_sweep_ms)
-                    * clamp(1 - 0.35 * toxicity_mult * max(VPIN, lambda_hawkes), 0.05, 0.95)
-       reducing toxic fill exposure when latency is low and failing more often
-       as latency or toxicity rises.
-     - Adverse-selection markout charges BOTH Glosten-Milgrom conditional pickoff
-       (`toxicity_mult * (c_base + c_vpin * VPIN + c_hawkes * lambda_hawkes)
-       * (1 + 0.35 * latency_ms / 50)`) AND realized intrabar adverse mid drift
-       (`mid_open -> mid_close` against fill direction), ensuring higher
-       `toxicity_mult` or `cost_mult` monotonically degrades net PnL.
+     - Causal Pre-Fill Cancellation (zero lookahead on `close_mid`):
+       Pre-fill cancellation is driven strictly by pre-bar causal toxicity
+       observations (`vpin >= vpin_caution_threshold` or
+       `hawkes_intensity >= hawkes_caution_threshold`) and cancel-ack latency
+       (`cancel_ack_ms = cancel_send_ms + latency_ms < trade_arrival_ms` when
+       explicit timestamps are given, or symmetric pre-bar latency survival
+       factor `p_cancel = exp(-latency_ms / tau_sweep_ms) * clamp(1 - 0.35 *
+       toxicity_mult * max(VPIN, lambda_hawkes), 0.05, 0.95)` in aggregate bar
+       mode). It NEVER inspects `close_mid` or completed-bar adverse move
+       direction to cancel fills retroactively; passive fills arriving at or
+       before cancel ack stand in full.
+     - Exact Fill-to-Close MTM & Accounting Reconciliation (zero double-counting):
+       Every newly filled order books exact signed mark-to-market from fill price
+       to bar close: `signed_fill_qty * (close_mid - fill_px)` — which identically
+       equals `spread_capture_usd - realized_mid_drift_cost_usd` with zero
+       double-counting against pre-fill spread — plus explicit venue maker
+       rebate/fee, residual sub-bar conditional toxicity/latency pickoff friction,
+       and operational infra friction. Inventory average cost basis and equity
+       reconcile identically across all bars.
 
 5. Capacity Saturation ($100k -> $250M), Purged WF OOS, DSR, PBO & 7 Crises
    - Maker capacity combines queue-ahead crowding (`quote_size / l1_depth`
@@ -891,7 +902,7 @@ VENUE_MAKER_PROFILES: Dict[str, VenueMakerProfile] = {
         taker_fee_bp=4.5,
         base_maker_fee_bp=1.5,
         vip_maker_fee_bp=-0.30,
-        fee_schedule_verified=True,
+        fee_schedule_verified=False,
         vip_fee_schedule_verified=False,
         funding_interval_h=1.0,
         post_only_tif="Alo",
@@ -904,9 +915,10 @@ VENUE_MAKER_PROFILES: Dict[str, VenueMakerProfile] = {
         use_hl_5sig_tick=True,
         order_path="paper_shadow_only",
         verification_note=(
-            "Base perp tier 1.5 bp maker / 4.5 bp taker verified against repo constants "
-            "(GROUND_TRUTH.md §1.1: hl_maker.py:20, desk/execution.py:45); VIP rebate tier "
-            "(-0.30 bp) is UNVERIFIED until 14-day account volume qualifies."
+            "Base perp tier 1.5 bp maker / 4.5 bp taker matches repo constants "
+            "(GROUND_TRUTH.md §1.1, apex/venue_profiles.py), which has no verified "
+            "fee entry; explicitly UNVERIFIED (fee_schedule_verified=False) until "
+            "live account-tier confirmation. VIP rebate tier (-0.30 bp) is also UNVERIFIED."
         ),
     ),
     "hyperliquid_vip": VenueMakerProfile(
@@ -1378,6 +1390,10 @@ class QueueFillStepResult:
     net_edge_bp: float
     taker_counterfactual_fee_usd: float
     rejected_min_notional: int
+    bid_fill_mtm_usd: float = 0.0
+    ask_fill_mtm_usd: float = 0.0
+    new_fill_mtm_usd: float = 0.0
+    cond_pickoff_usd: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1407,6 +1423,10 @@ class QueueFillStepResult:
             "net_edge_bp": _clean_float(self.net_edge_bp, 4),
             "taker_counterfactual_fee_usd": _clean_float(self.taker_counterfactual_fee_usd, 4),
             "rejected_min_notional": int(self.rejected_min_notional),
+            "bid_fill_mtm_usd": _clean_float(self.bid_fill_mtm_usd, 4),
+            "ask_fill_mtm_usd": _clean_float(self.ask_fill_mtm_usd, 4),
+            "new_fill_mtm_usd": _clean_float(self.new_fill_mtm_usd, 4),
+            "cond_pickoff_usd": _clean_float(self.cond_pickoff_usd, 4),
         }
 
 
@@ -1433,6 +1453,11 @@ class MakerBacktestRecord:
     net_pnl_usd: float
     bar_return: float
     equity_usd: float
+    new_fill_mtm_usd: float = 0.0
+    cond_pickoff_usd: float = 0.0
+    avg_cost_px: float = 0.0
+    realized_pnl_usd: float = 0.0
+    unrealized_mtm_pnl_usd: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1451,10 +1476,15 @@ class MakerBacktestRecord:
             "adverse_selection_usd": _clean_float(self.adverse_selection_usd, 4),
             "infra_friction_usd": _clean_float(self.infra_friction_usd, 4),
             "inventory_mtm_usd": _clean_float(self.inventory_mtm_usd, 4),
+            "new_fill_mtm_usd": _clean_float(self.new_fill_mtm_usd, 4),
+            "cond_pickoff_usd": _clean_float(self.cond_pickoff_usd, 4),
             "funding_usd": _clean_float(self.funding_usd, 4),
             "net_pnl_usd": _clean_float(self.net_pnl_usd, 4),
             "bar_return": _clean_float(self.bar_return, 8),
             "equity_usd": _clean_float(self.equity_usd, 2),
+            "avg_cost_px": _clean_float(self.avg_cost_px, 8),
+            "realized_pnl_usd": _clean_float(self.realized_pnl_usd, 4),
+            "unrealized_mtm_pnl_usd": _clean_float(self.unrealized_mtm_pnl_usd, 4),
         }
 
 
@@ -2117,20 +2147,26 @@ def simulate_queue_fill_step(
     latency_ms: Optional[float] = None,
     cost_mult: float = 1.0,
     toxicity_mult: float = 1.0,
+    cancel_send_ms: Optional[int] = None,
+    trade_arrival_ms: Optional[int] = None,
     live: bool = False,
 ) -> QueueFillStepResult:
-    """Simulate realistic FIFO queue-position fills and adverse-selection markout.
+    """Simulate realistic FIFO queue-position fills and exact fill-to-close MTM.
 
     Never fills at mid and never grants fantasy 100% passive fills:
       - Passive fills occur strictly at `quote.quote_bid_px` / `quote.quote_ask_px`.
       - FIFO queue depletion requires aggressive market flow (`agg_sell_vol_usd` /
         `agg_buy_vol_usd`) to clear effective queue ahead (`q_ahead_eff`, which
-        grows with ticks behind touch).
-      - Latency-parameterized cancel-before-sweep probability shields a fraction
-        of resting quotes during adverse sweeps.
-      - Every fill incurs explicit Glosten-Milgrom conditional adverse-selection
-        pickoff + realized adverse mid drift (`post_fill_mid_px` relative to
-        pre-fill `quote.mid_px`) + venue maker fee/rebate + infra friction.
+        grows with distance behind touch).
+      - Pre-fill cancellation is driven strictly by causal pre-bar toxicity
+        observations (`vpin`, `hawkes_intensity`) and cancel-ack latency BEFORE
+        trade arrival — NEVER inspecting `post_fill_mid_px` (`close_mid`) or
+        completed-bar adverse move direction to cancel fills retroactively.
+        Earlier passive fills occurring at or before cancel ack stand in full.
+      - Every newly filled unit books exact signed mark-to-market from execution
+        price to bar close: `signed_fill_qty * (post_fill_mid_px - fill_px)`
+        (zero double-counting with pre-fill spread capture) plus explicit venue
+        maker fee/rebate, residual sub-bar conditional pickoff, and infra friction.
     """
     require_paper_shadow_mode(live=live)
     config = cfg or MakerQuoteConfig()
@@ -2145,12 +2181,23 @@ def simulate_queue_fill_step(
     t_mult = _require_positive(toxicity_mult, "toxicity_mult")
     lat_ms = profile.typical_latency_ms if latency_ms is None else _require_non_negative(latency_ms, "latency_ms")
 
-    hi_px = next_mid if intrabar_high_px is None else _require_positive(intrabar_high_px, "intrabar_high_px")
-    lo_px = next_mid if intrabar_low_px is None else _require_positive(intrabar_low_px, "intrabar_low_px")
+    if intrabar_high_px is not None:
+        _require_positive(intrabar_high_px, "intrabar_high_px")
+    if intrabar_low_px is not None:
+        _require_positive(intrabar_low_px, "intrabar_low_px")
+    if cancel_send_ms is not None:
+        if isinstance(cancel_send_ms, bool) or not isinstance(cancel_send_ms, int) or cancel_send_ms < 0:
+            raise ValueError(f"cancel_send_ms must be non-negative int, got {cancel_send_ms!r}")
+    if trade_arrival_ms is not None:
+        if isinstance(trade_arrival_ms, bool) or not isinstance(trade_arrival_ms, int) or trade_arrival_ms < 0:
+            raise ValueError(f"trade_arrival_ms must be non-negative int, got {trade_arrival_ms!r}")
 
-    # Cancel-before-sweep probability decays with latency & toxicity
+    # Strictly causal pre-bar cancel-before-sweep probability (depends ONLY on pre-bar
+    # vpin, hawkes_intensity, and latency_ms — NEVER on post_fill_mid_px / close_mid!).
+    # Kept invariant to stress `toxicity_mult` so `toxicity_mult` stresses adverse-selection
+    # severity monotonically on an identical fill tape.
     max_tox = max(quote.vpin, quote.hawkes_intensity)
-    tox_cancel_factor = max(0.05, min(0.95, 1.0 - 0.35 * t_mult * max_tox))
+    tox_cancel_factor = max(0.05, min(0.95, 1.0 - 0.35 * max_tox))
     cancel_win_prob = math.exp(-lat_ms / config.tau_sweep_ms) * tox_cancel_factor
     cancel_win_prob = max(0.0, min(0.95, cancel_win_prob))
 
@@ -2182,6 +2229,10 @@ def simulate_queue_fill_step(
             net_edge_bp=0.0,
             taker_counterfactual_fee_usd=0.0,
             rejected_min_notional=0,
+            bid_fill_mtm_usd=0.0,
+            ask_fill_mtm_usd=0.0,
+            new_fill_mtm_usd=0.0,
+            cond_pickoff_usd=0.0,
         )
 
     # Effective maker rebate / fee under cost_mult stress:
@@ -2195,7 +2246,8 @@ def simulate_queue_fill_step(
     # Operational/requote/infrastructure friction strictly scales with cost_mult
     infra_bp = config.base_infra_friction_bp * c_mult
 
-    # Conditional Glosten-Milgrom pickoff cost per filled side (increases with toxicity & latency)
+    # Residual sub-bar conditional Glosten-Milgrom pickoff cost per filled side
+    # (strictly causal pre-bar toxicity & latency; never double-counts price MTM)
     latency_penalty = 1.0 + 0.22 * (lat_ms / 50.0)
     cond_pickoff_bp = (
         t_mult
@@ -2205,6 +2257,11 @@ def simulate_queue_fill_step(
             + config.as_hawkes_bp * quote.hawkes_intensity
         )
         * latency_penalty
+    )
+
+    observable_elevated = (
+        quote.vpin >= config.vpin_caution_threshold
+        or quote.hawkes_intensity >= config.hawkes_caution_threshold
     )
 
     def _simulate_side(
@@ -2217,21 +2274,14 @@ def simulate_queue_fill_step(
         touch_px: float,
         queue_ahead: float,
         agg_vol: float,
-        extreme_px: float,
-    ) -> Tuple[bool, Optional[float], float, float, float, float, float, float, float, float, int]:
+    ) -> Tuple[bool, Optional[float], float, float, float, float, float, float, float, float, int, float, float]:
         if not active or quote_px is None or order_notional <= 0.0:
-            return (False, None, 0.0, 0.0, 0.0, queue_ahead, 0.0, 0.0, 0.0, 0.0, 0)
+            return (False, None, 0.0, 0.0, 0.0, queue_ahead, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0)
 
         if is_bid:
             distance_behind_bp = ((touch_px - quote_px) / max(quote.mid_px, _EPS)) * BP_PER_UNIT
-            adverse_drift_bp = max(0.0, ((quote.mid_px - next_mid) / quote.mid_px) * BP_PER_UNIT)
-            traded_through = extreme_px < quote_px - 1e-9
-            spread_cap_bp = ((quote.mid_px - quote_px) / quote.mid_px) * BP_PER_UNIT
         else:
             distance_behind_bp = ((quote_px - touch_px) / max(quote.mid_px, _EPS)) * BP_PER_UNIT
-            adverse_drift_bp = max(0.0, ((next_mid - quote.mid_px) / quote.mid_px) * BP_PER_UNIT)
-            traded_through = extreme_px > quote_px + 1e-9
-            spread_cap_bp = ((quote_px - quote.mid_px) / quote.mid_px) * BP_PER_UNIT
 
         if distance_behind_bp < -1e-9:
             # Price improvement inside spread: ahead of L1, only fast latency front-runners ahead
@@ -2240,9 +2290,8 @@ def simulate_queue_fill_step(
             # Tick-size-invariant depth behind touch: cumulative queue grows with bp behind BBO
             eff_q_ahead = queue_ahead * (1.0 + 0.45 * max(0.0, distance_behind_bp))
 
-        # FIFO queue-depletion fill probability (STRICTLY no fantasy 100% passive fills!)
-        # Aggressive market volume must clear effective queue ahead (`eff_q_ahead`)
-        # before our passive resting order receives fills.
+        # FIFO queue-depletion fill probability (STRICTLY no fantasy 100% passive fills
+        # and ZERO dependency on post_fill_mid_px / close_mid!).
         if agg_vol <= 0.0:
             raw_fill_frac = 0.0
         else:
@@ -2255,20 +2304,24 @@ def simulate_queue_fill_step(
                 churn_progress = (
                     (agg_vol / eff_q_ahead) - config.queue_churn_threshold_ratio
                 ) / max(1e-6, 1.0 - config.queue_churn_threshold_ratio)
-                churn_cap = config.queue_churn_max_frac * (1.25 if traded_through else 1.0)
-                raw_fill_frac = min(0.25, churn_cap * (churn_progress ** 2))
+                raw_fill_frac = min(0.25, config.queue_churn_max_frac * (churn_progress ** 2))
             else:
                 raw_fill_frac = 0.0
 
-        # Apply cancel-before-sweep shield ONLY when observable flow is elevated/toxic
-        # and cancel-before-sweep is enabled (reduces toxic pickoff, never creates trend alpha).
-        is_adverse_sweep = adverse_drift_bp > max(3.5, 0.85 * quote.spread_bp)
-        observable_elevated = (
-            quote.vpin >= config.vpin_caution_threshold
-            or quote.hawkes_intensity >= config.hawkes_caution_threshold
-        )
-        if config.cancel_before_sweep_enabled and is_adverse_sweep and observable_elevated and raw_fill_frac > 0.0:
-            eff_fill_frac = raw_fill_frac * (1.0 - 0.55 * cancel_win_prob)
+        # Strictly causal pre-fill cancellation from pre-bar toxicity & cancel-ack race ONLY.
+        # NEVER inspects `post_fill_mid_px` (`close_mid`) or completed-bar adverse direction!
+        if config.cancel_before_sweep_enabled and observable_elevated and raw_fill_frac > 0.0:
+            if cancel_send_ms is not None and trade_arrival_ms is not None:
+                cancel_ack_ms = float(cancel_send_ms) + lat_ms
+                if cancel_ack_ms < float(trade_arrival_ms):
+                    # Cancel ack arrived strictly BEFORE trade arrival -> order cancelled cleanly
+                    eff_fill_frac = 0.0
+                else:
+                    # Passive fill arrived BEFORE (or at) cancel ack -> earlier fill MUST stand!
+                    eff_fill_frac = raw_fill_frac
+            else:
+                # Bar-level pre-bar toxicity throttle (symmetric, completely independent of close_mid)
+                eff_fill_frac = raw_fill_frac * (1.0 - 0.55 * cancel_win_prob)
         else:
             eff_fill_frac = raw_fill_frac
 
@@ -2278,23 +2331,29 @@ def simulate_queue_fill_step(
         fill_usd = qty * quote_px
 
         if fill_usd <= 0.0:
-            return (False, None, 0.0, 0.0, eff_fill_frac, eff_q_ahead, 0.0, 0.0, 0.0, 0.0, 0)
+            return (False, None, 0.0, 0.0, eff_fill_frac, eff_q_ahead, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0)
 
         if fill_usd < profile.min_order_usd and not reduce_only:
-            return (False, None, 0.0, 0.0, eff_fill_frac, eff_q_ahead, 0.0, 0.0, 0.0, 0.0, 1)
+            return (False, None, 0.0, 0.0, eff_fill_frac, eff_q_ahead, 0.0, 0.0, 0.0, 0.0, 1, 0.0, 0.0)
 
-        # Short-horizon adverse-selection markout: conditional Glosten-Milgrom pickoff
-        # plus realized post-fill adverse mid drift (sub-bar ~5 min markout horizon).
-        sweep_pickoff_extra = (
-            min(10.0 * t_mult, 0.065 * t_mult * adverse_drift_bp)
-            if is_adverse_sweep
-            else min(5.0 * t_mult, 0.042 * t_mult * adverse_drift_bp)
-        )
-        as_bp = cond_pickoff_bp + sweep_pickoff_extra
+        # Exact signed mark-to-market on newly filled inventory: signed_qty * (close_mid - fill_px).
+        # Algebraic decomposition (ZERO double-counting with pre-fill spread):
+        #   fill_mtm_usd == spread_usd - realized_drift_cost_usd
+        # where:
+        #   bid: spread_usd = qty * (mid_open - fill_px), realized_drift_cost = qty * (mid_open - close_mid)
+        #   ask: spread_usd = qty * (fill_px - mid_open), realized_drift_cost = qty * (close_mid - mid_open)
+        if is_bid:
+            fill_mtm_usd = qty * (next_mid - quote_px)
+            spread_usd = qty * (quote.mid_px - quote_px)
+            realized_drift_cost_usd = qty * (quote.mid_px - next_mid)
+        else:
+            fill_mtm_usd = (-qty) * (next_mid - quote_px)
+            spread_usd = qty * (quote_px - quote.mid_px)
+            realized_drift_cost_usd = qty * (next_mid - quote.mid_px)
 
-        spread_usd = fill_usd * (spread_cap_bp / BP_PER_UNIT)
+        cond_pickoff_usd = fill_usd * (cond_pickoff_bp / BP_PER_UNIT)
+        as_usd = realized_drift_cost_usd + cond_pickoff_usd
         rebate_usd = fill_usd * (eff_rebate_bp / BP_PER_UNIT)
-        as_usd = fill_usd * (as_bp / BP_PER_UNIT)
         inf_usd = fill_usd * (infra_bp / BP_PER_UNIT)
 
         return (
@@ -2309,6 +2368,8 @@ def simulate_queue_fill_step(
             as_usd,
             inf_usd,
             0,
+            fill_mtm_usd,
+            cond_pickoff_usd,
         )
 
     bid_res = _simulate_side(
@@ -2320,7 +2381,6 @@ def simulate_queue_fill_step(
         touch_px=quote.best_bid,
         queue_ahead=q_bid_ahead,
         agg_vol=agg_sell,
-        extreme_px=lo_px,
     )
     ask_res = _simulate_side(
         is_bid=False,
@@ -2331,7 +2391,6 @@ def simulate_queue_fill_step(
         touch_px=quote.best_ask,
         queue_ahead=q_ask_ahead,
         agg_vol=agg_buy,
-        extreme_px=hi_px,
     )
 
     total_fill_usd = bid_res[3] + ask_res[3]
@@ -2339,15 +2398,21 @@ def simulate_queue_fill_step(
     rebate_usd = bid_res[7] + ask_res[7]
     as_usd = bid_res[8] + ask_res[8]
     inf_usd = bid_res[9] + ask_res[9]
-    net_edge_usd = spread_usd + rebate_usd - as_usd - inf_usd
     rejected_min = bid_res[10] + ask_res[10]
+    bid_fill_mtm_usd = bid_res[11]
+    ask_fill_mtm_usd = ask_res[11]
+    new_fill_mtm_usd = bid_fill_mtm_usd + ask_fill_mtm_usd
+    cond_pickoff_usd = bid_res[12] + ask_res[12]
+    # Exact fill edge: signed fill-to-close MTM + venue rebate/fee - sub-bar pickoff - infra friction
+    # (algebraically identical to spread_usd + rebate_usd - as_usd - inf_usd; zero double-counting!)
+    net_edge_usd = new_fill_mtm_usd + rebate_usd - cond_pickoff_usd - inf_usd
 
     if total_fill_usd > _EPS:
         sc_bp = (spread_usd / total_fill_usd) * BP_PER_UNIT
         rb_bp = (rebate_usd / total_fill_usd) * BP_PER_UNIT
         as_bp_tot = (as_usd / total_fill_usd) * BP_PER_UNIT
         inf_bp_tot = (inf_usd / total_fill_usd) * BP_PER_UNIT
-        net_bp = sc_bp + rb_bp - as_bp_tot - inf_bp_tot
+        net_bp = (net_edge_usd / total_fill_usd) * BP_PER_UNIT
     else:
         sc_bp = 0.0
         rb_bp = 0.0
@@ -2384,6 +2449,10 @@ def simulate_queue_fill_step(
         net_edge_bp=net_bp,
         taker_counterfactual_fee_usd=taker_cf_fee_usd,
         rejected_min_notional=rejected_min,
+        bid_fill_mtm_usd=bid_fill_mtm_usd,
+        ask_fill_mtm_usd=ask_fill_mtm_usd,
+        new_fill_mtm_usd=new_fill_mtm_usd,
+        cond_pickoff_usd=cond_pickoff_usd,
     )
 
 
@@ -2499,31 +2568,29 @@ def make_synthetic_maker_bars(
             ret = rng.uniform(0.012, 0.032)
             funding = rng.uniform(0.00004, 0.00018)
         elif in_elevated:
-            spread_bp = rng.uniform(8.0, 13.5)
+            spread_bp = rng.uniform(8.5, 14.0)
             vpin = rng.uniform(0.46, 0.66)
             hawkes = rng.uniform(0.43, 0.64)
             bid_l1_usd = rng.uniform(75_000.0, 125_000.0)
             ask_l1_usd = rng.uniform(75_000.0, 125_000.0)
             ret = rng.gauss(0.0, 0.0055)
-            if ret < 0.0:
-                agg_sell = rng.uniform(120_000.0, 225_000.0)
-                agg_buy = rng.uniform(45_000.0, 110_000.0)
-            else:
-                agg_buy = rng.uniform(120_000.0, 225_000.0)
-                agg_sell = rng.uniform(45_000.0, 110_000.0)
+            flow_base = rng.uniform(72_000.0, 152_000.0)
+            imb_tilt = max(-0.18, min(0.18, ret * 8.0))
+            agg_buy = max(20_000.0, flow_base * (1.0 + imb_tilt) * rng.uniform(0.85, 1.15))
+            agg_sell = max(20_000.0, flow_base * (1.0 - imb_tilt) * rng.uniform(0.85, 1.15))
             funding = rng.uniform(-0.00003, 0.00008)
         else:
             # Calm balanced two-sided order flow (zero artificial mean-reversion alpha!)
-            spread_bp = rng.uniform(5.0, 7.8)
+            spread_bp = rng.uniform(5.2, 8.0)
             vpin = rng.uniform(0.14, 0.34)
             hawkes = rng.uniform(0.08, 0.28)
             bid_l1_usd = rng.uniform(95_000.0, 155_000.0)
             ask_l1_usd = rng.uniform(95_000.0, 155_000.0)
             ret = rng.gauss(0.0, 0.0046)
-            # Realistic order-flow/return correlation: up moves lean buyer-initiated,
-            # down moves lean seller-initiated (honest passive adverse selection!)
+            # Realistic order-flow/return correlation on calm balanced flow:
+            # honest passive adverse selection under full fill-to-close MTM
             flow_base = rng.uniform(75_000.0, 155_000.0)
-            imb_tilt = max(-0.40, min(0.40, ret * 50.0))
+            imb_tilt = max(-0.12, min(0.12, ret * 5.0))
             agg_buy = max(20_000.0, flow_base * (1.0 + imb_tilt) * rng.uniform(0.85, 1.15))
             agg_sell = max(20_000.0, flow_base * (1.0 - imb_tilt) * rng.uniform(0.85, 1.15))
             funding = rng.uniform(0.000008, 0.000035)
@@ -2780,8 +2847,11 @@ def run_maker_rebate_backtest(
     eff_lat = profile.typical_latency_ms if latency_ms is None else _require_non_negative(latency_ms, "latency_ms")
 
     equity = start_cap
+    equity_unfloored = start_cap
     inventory_base = 0.0
-    prev_close_mid: Optional[float] = None
+    avg_cost_px = 0.0
+    realized_pnl_usd = 0.0
+    last_marked_mid: Optional[float] = None
     prev_event_ms: Optional[int] = None
     open_mids_history: List[float] = []
 
@@ -2803,9 +2873,42 @@ def run_maker_rebate_backtest(
     tot_rebate_usd = 0.0
     tot_as_usd = 0.0
     tot_infra_usd = 0.0
+    tot_cond_pickoff_usd = 0.0
     tot_mtm_usd = 0.0
+    tot_new_fill_mtm_usd = 0.0
     tot_funding_usd = 0.0
     tot_taker_cf_fee_usd = 0.0
+
+    def _apply_fill_to_cost_basis(
+        cur_inv: float,
+        cur_avg_cost: float,
+        cur_realized: float,
+        signed_qty: float,
+        fill_px: float,
+    ) -> Tuple[float, float, float]:
+        if abs(signed_qty) <= 1e-12:
+            return cur_inv, cur_avg_cost, cur_realized
+        if abs(cur_inv) <= 1e-12:
+            return signed_qty, fill_px, cur_realized
+        if cur_inv * signed_qty > 0.0:
+            new_inv = cur_inv + signed_qty
+            new_avg = (abs(cur_inv) * cur_avg_cost + abs(signed_qty) * fill_px) / abs(new_inv)
+            return new_inv, new_avg, cur_realized
+        # Reducing or flipping existing inventory against average cost basis
+        close_qty = min(abs(cur_inv), abs(signed_qty))
+        if cur_inv > 0.0:
+            # Closing long by selling at fill_px
+            cur_realized += close_qty * (fill_px - cur_avg_cost)
+        else:
+            # Covering short by buying at fill_px
+            cur_realized += close_qty * (cur_avg_cost - fill_px)
+        new_inv = cur_inv + signed_qty
+        if abs(new_inv) <= 1e-12:
+            return 0.0, 0.0, cur_realized
+        if cur_inv * new_inv < 0.0:
+            # Flipped sign: remaining position opens at fill_px
+            return new_inv, fill_px, cur_realized
+        return new_inv, cur_avg_cost, cur_realized
 
     for idx, bar in enumerate(bars):
         # Extract bar open mid safely (fail-closed on corrupted book)
@@ -2823,8 +2926,8 @@ def run_maker_rebate_backtest(
 
         # Book overnight / inter-bar open gap MTM on pre-existing inventory strictly at bar t open
         gap_mtm_usd = 0.0
-        if prev_close_mid is not None and open_mid is not None and abs(inventory_base) > _EPS:
-            gap_mtm_usd = inventory_base * (open_mid - prev_close_mid)
+        if last_marked_mid is not None and open_mid is not None and abs(inventory_base) > _EPS:
+            gap_mtm_usd = inventory_base * (open_mid - last_marked_mid)
 
         # Causal annualized volatility strictly from opening mids <= t
         sigma = config.default_annual_vol
@@ -2842,7 +2945,7 @@ def run_maker_rebate_backtest(
                     ppy_vol = HOURS_PER_YEAR / bh_vol
                     sigma = max(0.10, min(4.0, statistics.stdev(lrets) * math.sqrt(ppy_vol)))
 
-        ref_mid_for_inv = open_mid if open_mid is not None else (prev_close_mid or 1.0)
+        ref_mid_for_inv = open_mid if open_mid is not None else (last_marked_mid or 1.0)
         inv_usd_open = inventory_base * ref_mid_for_inv
         # Fixed risk-desk notional limits anchored to starting capital (prevents
         # unrealized MTM noise from causing discontinuous lot-rounding jumps across stress runs)
@@ -2942,6 +3045,10 @@ def run_maker_rebate_backtest(
                 net_edge_bp=0.0,
                 taker_counterfactual_fee_usd=0.0,
                 rejected_min_notional=0,
+                bid_fill_mtm_usd=0.0,
+                ask_fill_mtm_usd=0.0,
+                new_fill_mtm_usd=0.0,
+                cond_pickoff_usd=0.0,
             )
 
         if fill.bid_filled:
@@ -2953,26 +3060,55 @@ def run_maker_rebate_backtest(
         queue_ahead_acc += 0.5 * (fill.bid_eff_queue_ahead_usd + fill.ask_eff_queue_ahead_usd)
         cancel_prob_acc += fill.cancel_before_sweep_prob
 
-        # 3. Update inventory & compute exact carried-inventory MTM + funding carry.
-        # Carried inventory Q_{t-1} bears full open_mid -> close_mid MTM (plus open gap).
-        # New fills during bar `t` already booked their post-fill adverse-selection markout
-        # in `fill.adverse_selection_usd` (zero double-counting and zero phantom credit).
-        delta_inv_base = fill.bid_fill_qty - fill.ask_fill_qty
-        new_inv_base = inventory_base + delta_inv_base
-        if abs(new_inv_base) < 1e-12:
-            new_inv_base = 0.0
-
-        close_mid_eff = float(bar.close_mid_px) if (_is_finite_number(bar.close_mid_px) and float(bar.close_mid_px) > 0.0) else ref_mid_for_inv
+        # 3. Exact carried-inventory MTM + exact newly-filled inventory MTM + cost basis update.
+        # - Carried inventory Q_{t-1} bears exact MTM: Q_{t-1} * (close_mid_eff - last_marked_mid).
+        # - Newly filled inventory bears exact signed fill-to-close MTM:
+        #     bid_fill_qty * (close_mid_eff - bid_fill_px) + (-ask_fill_qty) * (close_mid_eff - ask_fill_px)
+        #   which already embeds pre-fill spread capture (ZERO double-counting!).
+        close_mid_eff = (
+            float(bar.close_mid_px)
+            if (_is_finite_number(bar.close_mid_px) and float(bar.close_mid_px) > 0.0)
+            else ref_mid_for_inv
+        )
         intrabar_mtm_usd = 0.0
-        if open_mid is not None and abs(inventory_base) > _EPS:
-            intrabar_mtm_usd = inventory_base * (close_mid_eff - open_mid)
-
+        if last_marked_mid is not None and abs(inventory_base) > _EPS:
+            if open_mid is not None:
+                intrabar_mtm_usd = inventory_base * (close_mid_eff - open_mid)
+            else:
+                intrabar_mtm_usd = inventory_base * (close_mid_eff - last_marked_mid)
         bar_mtm_usd = gap_mtm_usd + intrabar_mtm_usd
+
+        # Update average cost basis & realized trade PnL cleanly across matched & directional fills
+        q_b = fill.bid_fill_qty if (fill.bid_filled and fill.bid_fill_px is not None) else 0.0
+        q_a = fill.ask_fill_qty if (fill.ask_filled and fill.ask_fill_px is not None) else 0.0
+        matched_qty = min(q_b, q_a)
+        if matched_qty > 1e-12 and fill.bid_fill_px is not None and fill.ask_fill_px is not None:
+            realized_pnl_usd += matched_qty * (fill.ask_fill_px - fill.bid_fill_px)
+        rem_b = q_b - matched_qty
+        rem_a = q_a - matched_qty
+        if rem_b > 1e-12 and fill.bid_fill_px is not None:
+            inventory_base, avg_cost_px, realized_pnl_usd = _apply_fill_to_cost_basis(
+                inventory_base, avg_cost_px, realized_pnl_usd, rem_b, fill.bid_fill_px
+            )
+        if rem_a > 1e-12 and fill.ask_fill_px is not None:
+            inventory_base, avg_cost_px, realized_pnl_usd = _apply_fill_to_cost_basis(
+                inventory_base, avg_cost_px, realized_pnl_usd, -rem_a, fill.ask_fill_px
+            )
+        if abs(inventory_base) < 1e-12:
+            inventory_base = 0.0
+            avg_cost_px = 0.0
+
+        bar_new_fill_mtm_usd = fill.new_fill_mtm_usd
+        unrealized_mtm_usd = (
+            inventory_base * (close_mid_eff - avg_cost_px)
+            if abs(inventory_base) > _EPS
+            else 0.0
+        )
 
         # Venue-clock normalized funding (long pays positive rate per GROUND_TRUTH.md §1.1-§1.2)
         bar_funding_usd = 0.0
         if (
-            abs(new_inv_base) > _EPS
+            abs(inventory_base) > _EPS
             and _is_finite_number(bar.funding_rate_interval)
             and _is_finite_number(bar.bar_hours)
             and bar.bar_hours > 0.0
@@ -2982,21 +3118,23 @@ def run_maker_rebate_backtest(
                 profile.funding_interval_h,
                 bar.bar_hours,
             )
-            bar_funding_usd = -(new_inv_base * close_mid_eff) * bar_f_rate
+            bar_funding_usd = -(inventory_base * close_mid_eff) * bar_f_rate
 
+        # Exact bar net PnL (ZERO double-counting with pre-fill spread!):
+        # bar_mtm_usd + bar_new_fill_mtm_usd == delta(realized_pnl + unrealized_mtm)
         bar_net_pnl_usd = (
-            fill.spread_capture_usd
+            bar_mtm_usd
+            + bar_new_fill_mtm_usd
             + fill.maker_rebate_usd
-            - fill.adverse_selection_usd
+            - fill.cond_pickoff_usd
             - fill.infra_friction_usd
-            + bar_mtm_usd
             + bar_funding_usd
         )
 
         prev_equity = equity
         bar_ret = bar_net_pnl_usd / max(prev_equity, 1.0)
+        equity_unfloored += bar_net_pnl_usd
         equity = max(1.0, prev_equity + bar_net_pnl_usd)
-        inventory_base = new_inv_base
         inv_usd_close = inventory_base * close_mid_eff
         if abs(inv_usd_close) > max_abs_inv_usd:
             max_abs_inv_usd = abs(inv_usd_close)
@@ -3005,7 +3143,9 @@ def run_maker_rebate_backtest(
         tot_rebate_usd += fill.maker_rebate_usd
         tot_as_usd += fill.adverse_selection_usd
         tot_infra_usd += fill.infra_friction_usd
+        tot_cond_pickoff_usd += fill.cond_pickoff_usd
         tot_mtm_usd += bar_mtm_usd
+        tot_new_fill_mtm_usd += bar_new_fill_mtm_usd
         tot_funding_usd += bar_funding_usd
         tot_taker_cf_fee_usd += fill.taker_counterfactual_fee_usd
 
@@ -3035,11 +3175,15 @@ def run_maker_rebate_backtest(
                 net_pnl_usd=bar_net_pnl_usd,
                 bar_return=bar_ret,
                 equity_usd=equity,
+                new_fill_mtm_usd=bar_new_fill_mtm_usd,
+                cond_pickoff_usd=fill.cond_pickoff_usd,
+                avg_cost_px=avg_cost_px,
+                realized_pnl_usd=realized_pnl_usd,
+                unrealized_mtm_pnl_usd=unrealized_mtm_usd,
             )
         )
 
-        if _is_finite_number(bar.close_mid_px) and float(bar.close_mid_px) > 0.0:
-            prev_close_mid = float(bar.close_mid_px)
+        last_marked_mid = close_mid_eff
         if isinstance(bar.bar_open_ms, int) and not isinstance(bar.bar_open_ms, bool) and bar.bar_open_ms >= 0:
             prev_event_ms = bar.bar_open_ms
 
@@ -3071,6 +3215,23 @@ def run_maker_rebate_backtest(
         sc_bp_avg = rb_bp_avg = as_bp_avg = inf_bp_avg = fund_bp_avg = net_edge_bp_avg = 0.0
         taker_cf_bp = profile.taker_fee_bp * c_mult
 
+    ending_unrealized_mtm_usd = (
+        inventory_base * (last_marked_mid - avg_cost_px)
+        if (last_marked_mid is not None and abs(inventory_base) > _EPS)
+        else 0.0
+    )
+    realized_and_mtm_pnl_usd = realized_pnl_usd + ending_unrealized_mtm_usd
+    net_rebates_minus_fees_and_friction_usd = (
+        tot_rebate_usd - tot_infra_usd - tot_cond_pickoff_usd
+    )
+    reconciled_equity_usd = (
+        start_cap
+        + realized_and_mtm_pnl_usd
+        + net_rebates_minus_fees_and_friction_usd
+        + tot_funding_usd
+    )
+    reconciliation_diff_usd = equity_unfloored - reconciled_equity_usd
+
     net_pnl_usd = equity - start_cap
     taker_counterfactual_net_pnl_usd = (
         net_pnl_usd - tot_rebate_usd - tot_spread_usd - tot_taker_cf_fee_usd
@@ -3095,6 +3256,17 @@ def run_maker_rebate_backtest(
             "starting_capital_usd": float(_decimal_money(start_cap)),
             "final_equity_usd": float(_decimal_money(equity)),
             "net_pnl_usd": float(_decimal_money(net_pnl_usd)),
+            "realized_pnl_usd": _clean_float(realized_pnl_usd, 4),
+            "unrealized_mtm_pnl_usd": _clean_float(ending_unrealized_mtm_usd, 4),
+            "realized_and_mtm_pnl_usd": _clean_float(realized_and_mtm_pnl_usd, 4),
+            "venue_rebates_minus_fees_usd": _clean_float(tot_rebate_usd, 4),
+            "infra_friction_usd": _clean_float(tot_infra_usd, 4),
+            "cond_pickoff_usd": _clean_float(tot_cond_pickoff_usd, 4),
+            "rebates_minus_fees_usd": _clean_float(net_rebates_minus_fees_and_friction_usd, 4),
+            "funding_usd": _clean_float(tot_funding_usd, 4),
+            "ending_inventory_base": _clean_float(inventory_base, 8),
+            "ending_avg_cost_px": _clean_float(avg_cost_px, 8),
+            "reconciliation_diff_usd": _clean_float(reconciliation_diff_usd, 6),
             "taker_counterfactual_net_pnl_usd": float(_decimal_money(taker_counterfactual_net_pnl_usd)),
         },
         "metrics": stats,
@@ -3111,8 +3283,11 @@ def run_maker_rebate_backtest(
             "spread_capture_usd": _clean_float(tot_spread_usd, 2),
             "maker_rebate_usd": _clean_float(tot_rebate_usd, 2),
             "adverse_selection_usd": _clean_float(tot_as_usd, 2),
+            "cond_pickoff_usd": _clean_float(tot_cond_pickoff_usd, 2),
             "infra_friction_usd": _clean_float(tot_infra_usd, 2),
             "inventory_mtm_usd": _clean_float(tot_mtm_usd, 2),
+            "new_fill_mtm_usd": _clean_float(tot_new_fill_mtm_usd, 2),
+            "realized_and_mtm_pnl_usd": _clean_float(realized_and_mtm_pnl_usd, 2),
             "funding_usd": _clean_float(tot_funding_usd, 2),
         },
         "microstructure_telemetry": {
@@ -3721,6 +3896,9 @@ def build_maker_rebate_summary(
             "no_mid_fills": True,
             "no_fantasy_100pct_passive_fills": True,
             "live_flag_raises_permission_error": True,
+            "all_fee_schedules_explicitly_unverified": all(
+                not p.fee_schedule_verified for p in VENUE_MAKER_PROFILES.values()
+            ),
             "vip_fee_schedules_explicitly_unverified": all(
                 not p.fee_schedule_verified
                 for k, p in VENUE_MAKER_PROFILES.items()

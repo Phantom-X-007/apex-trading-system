@@ -571,3 +571,169 @@ def test_build_intraday_breadth_summary_full_contract_and_strict_rfc8259_json() 
     assert decoded["purged_walk_forward_oos"]["n_splits"] >= 3
     assert 0.0 <= decoded["cscv_pbo"]["pbo"] <= 1.0
     assert 0.0 <= decoded["net_metrics"]["dsr"] <= 1.0
+
+
+# ---------------------------------------------------------------------------
+# 8. Standalone Audit Regression Tests (Finding #6)
+# ---------------------------------------------------------------------------
+def _make_timely_impulse_bars(n_warmup: int = 24, tail_bars: int = 5) -> List[IntradayBar]:
+    """Build bars with arrival_delay_ms=0 (so bar k arrives AT bar k+1 open) and a strong
+    lead-lag impulse on bar `n_warmup` that triggers a clear opening buy on bar `n_warmup + 1`."""
+    bars: List[IntradayBar] = []
+    px = 3_000.0
+    for i in range(n_warmup):
+        step = 1.0 + (0.0003 if i % 2 == 0 else -0.0003)
+        c_px = px * step
+        bars.append(
+            _make_bar(
+                idx=i,
+                px=c_px,
+                open_px=px,
+                spread_bp=3.0,
+                bid_depth_usd=300_000.0,
+                ask_depth_usd=300_000.0,
+                ref_px=c_px,
+                ref_latency_ms=100,
+                arrival_delay_ms=0,
+            )
+        )
+        px = c_px
+    # Signal bar at idx = n_warmup: strong +1.2% Binance lead impulse -> LONG target!
+    bars.append(
+        _make_bar(
+            idx=n_warmup,
+            px=px,
+            open_px=px,
+            spread_bp=3.0,
+            bid_depth_usd=300_000.0,
+            ask_depth_usd=300_000.0,
+            ref_px=px * 1.012,
+            ref_latency_ms=100,
+            arrival_delay_ms=0,
+        )
+    )
+    # Bar n_warmup + 1..tail_bars: follower catches up gently while ref stays anchored at new level
+    ref_after = px * 1.012
+    for j in range(1, tail_bars + 1):
+        bars.append(
+            _make_bar(
+                idx=n_warmup + j,
+                px=px * (1.0 + 0.002 * j),
+                open_px=px * (1.0 + 0.002 * (j - 1)),
+                spread_bp=3.0,
+                bid_depth_usd=300_000.0,
+                ask_depth_usd=300_000.0,
+                ref_px=ref_after,
+                ref_latency_ms=100,
+                arrival_delay_ms=0,
+            )
+        )
+    return bars
+
+
+def test_regression_finding6_open_fill_invariant_to_current_bar_close_bbo_depth_and_validity() -> None:
+    cfg = IntradayBreadthConfig(edge_to_cost_ratio=1.1, min_rebalance_delta=0.05)
+    base_bars = _make_timely_impulse_bars(n_warmup=24, tail_bars=4)
+    exec_idx = 25  # Bar `t` whose open executes signal from bar 24
+
+    base_sim = simulate_intraday_breadth_engine(base_bars, cfg=cfg, starting_capital_usd=200_000.0)
+    base_px = base_sim["open_exec_prices"][exec_idx]
+    base_delta = base_sim["open_exec_deltas"][exec_idx]
+    base_w = base_sim["executed_weights"][exec_idx]
+    assert base_px is not None and base_px > 0.0
+    assert base_delta > 0.0
+    assert base_w > 0.0
+    assert base_sim["open_exec_signal_indices"][exec_idx] == 24
+
+    b_t = base_bars[exec_idx]
+    mutations = [
+        # (1) Huge close rally + blown-out closing spread (600 bp) + collapsed closing depth ($10)
+        IntradayBar(
+            **{
+                **b_t.__dict__,
+                "close_px": b_t.open_px * 1.12,
+                "high_px": b_t.open_px * 1.15,
+                "bid_px": b_t.open_px * 1.12 * 0.97,
+                "ask_px": b_t.open_px * 1.12 * 1.03,
+                "bid_depth_usd": 10.0,
+                "ask_depth_usd": 10.0,
+                "volume_usd": 0.0,
+            }
+        ),
+        # (2) Huge close crash + zero closing depth
+        IntradayBar(
+            **{
+                **b_t.__dict__,
+                "close_px": b_t.open_px * 0.88,
+                "low_px": b_t.open_px * 0.85,
+                "bid_px": b_t.open_px * 0.88 * 0.98,
+                "ask_px": b_t.open_px * 0.88 * 1.02,
+                "bid_depth_usd": 0.0,
+                "ask_depth_usd": 0.0,
+            }
+        ),
+        # (3) Corrupt closing price (NaN) -> bar t close is invalid, yet bar t OPEN fill MUST NOT change!
+        IntradayBar(**{**b_t.__dict__, "close_px": float("nan")}),
+        # (4) Crossed closing book -> bar t close is invalid, yet bar t OPEN fill MUST NOT change!
+        IntradayBar(**{**b_t.__dict__, "bid_px": b_t.ask_px + 5.0}),
+    ]
+
+    for m_idx, mut_bar in enumerate(mutations):
+        mut_bars = list(base_bars)
+        mut_bars[exec_idx] = mut_bar
+        mut_sim = simulate_intraday_breadth_engine(mut_bars, cfg=cfg, starting_capital_usd=200_000.0)
+        assert mut_sim["open_exec_prices"][exec_idx] == base_px, f"mutation {m_idx} altered opening fill price!"
+        assert mut_sim["open_exec_deltas"][exec_idx] == base_delta, f"mutation {m_idx} altered opening filled qty!"
+        assert mut_sim["executed_weights"][exec_idx] == base_w, f"mutation {m_idx} altered post-open weight!"
+
+
+def test_regression_finding6_signal_arriving_after_bar_open_does_not_fill_at_that_open() -> None:
+    cfg = IntradayBreadthConfig(edge_to_cost_ratio=1.1, min_rebalance_delta=0.05)
+    timely_bars = _make_timely_impulse_bars(n_warmup=24, tail_bars=5)
+    sig_idx = 24
+    next_idx = 25
+
+    # 1. Timely arrival: bars[24].arrival_ts_ms == bars[25].bar_open_ts_ms -> fills at bar 25 open
+    sim_timely = simulate_intraday_breadth_engine(timely_bars, cfg=cfg, starting_capital_usd=200_000.0)
+    assert sim_timely["open_exec_deltas"][next_idx] > 0.0
+    assert sim_timely["open_exec_signal_indices"][next_idx] == sig_idx
+
+    # 2. Late arrival (500 ms AFTER bar 25 open): MUST NOT fill at bar 25 open;
+    #    defers cleanly to bar 26 open (first bar with open_ts >= sig_arrival_ts_ms)!
+    #    Also delay bar 25's arrival by 500 ms so bar 24's deferred signal is the exact
+    #    most-recent arrived signal at bar 26 open (not superseded by bar 25).
+    late_1 = list(timely_bars)
+    b24 = late_1[sig_idx]
+    b25 = late_1[next_idx]
+    late_1[sig_idx] = IntradayBar(**{**b24.__dict__, "arrival_ts_ms": late_1[next_idx].bar_open_ts_ms + 500})
+    late_1[next_idx] = IntradayBar(**{**b25.__dict__, "arrival_ts_ms": late_1[next_idx + 1].bar_open_ts_ms + 500})
+    sim_late_1 = simulate_intraday_breadth_engine(late_1, cfg=cfg, starting_capital_usd=200_000.0)
+    assert sim_late_1["open_exec_deltas"][next_idx] == 0.0
+    assert sim_late_1["executed_weights"][next_idx] == 0.0
+    assert sim_late_1["open_exec_prices"][next_idx] is None
+    assert sim_late_1["deferred_late_signals"] >= 1
+    # Verify signal from bar 24 did not execute early and executes cleanly at bar 26 open
+    assert sim_late_1["open_exec_deltas"][next_idx + 1] > 0.0
+    assert sim_late_1["open_exec_signal_indices"][next_idx + 1] == sig_idx
+
+    # 3. Very late arrival (arrives AFTER bar 26 open too, within staleness window using explicit decision_ts):
+    #    Pass precomputed signals directly with signal_arrival_ts_ms after bar 26 open -> defers to bar 27!
+    sigs_base = combine_intraday_signals_causal(timely_bars, cfg)
+    sigs_very_late = list(sigs_base)
+    s24 = sigs_very_late[sig_idx]
+    sigs_very_late[sig_idx] = ibe.CombinedIntradaySignal(
+        **{**s24.__dict__, "signal_arrival_ts_ms": timely_bars[next_idx + 1].bar_open_ts_ms + 1_000}
+    )
+    # Keep bars 25 & 26 flat so bar 24's signal isn't superseded before bar 27
+    for k in (25, 26):
+        sk = sigs_very_late[k]
+        sigs_very_late[k] = ibe.CombinedIntradaySignal(
+            **{**sk.__dict__, "signal_arrival_ts_ms": timely_bars[next_idx + 2].bar_open_ts_ms + 5_000}
+        )
+    sim_very_late = simulate_intraday_breadth_engine(
+        timely_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=sigs_very_late
+    )
+    assert sim_very_late["open_exec_deltas"][25] == 0.0
+    assert sim_very_late["open_exec_deltas"][26] == 0.0
+    assert sim_very_late["open_exec_deltas"][27] > 0.0
+    assert sim_very_late["open_exec_signal_indices"][27] == sig_idx

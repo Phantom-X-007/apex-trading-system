@@ -733,3 +733,160 @@ def test_multi_venue_profiles_dict_bar_coercion_and_min_notional_rejection() -> 
     assert tiny_sim["execution_stats"]["rejections_by_reason"]["minNotionalRejected"] > 0
     assert tiny_sim["execution_stats"]["rejected_orders"] > 0
     assert math.isfinite(tiny_sim["final_equity_usd"])
+
+
+# ---------------------------------------------------------------------------
+# 7. Standalone Audit Regression Tests (Finding #11)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_finding11_closing_oracle_change_never_alters_posted_backstop_fill_price() -> None:
+    cfg = OracleMarkArbConfig(
+        enable_backstop_ladder=True,
+        enable_dislocation_sleeve=False,
+        static_quote_vol_pad_mult=0.0,
+        backstop_tiers_bp=(30.0, 60.0, 120.0),
+        backstop_tier_shares=(0.25, 0.35, 0.40),
+        max_inventory_weight=0.25,
+        backstop_max_weight=0.20,
+    )
+    # Warmup bars 0..9 at constant oracle_px=3000.0 -> bar 9 posts exact tick-rounded bid tiers
+    # at -30bp (~2991.00), -60bp (~2982.00), -120bp (~2964.00) strictly from bar 9's oracle!
+    prefix = [_make_clean_bar(i, oracle_px=3_000.0, basis_bp=0.0, wick_dn_bp=5.0, wick_up_bp=5.0) for i in range(10)]
+
+    expected_ladder = score_backstop_liquidation_bid_causal(
+        oracle_px=prefix[-1].oracle_px,
+        perp_bid_px=prefix[-1].perp_bid_px,
+        perp_ask_px=prefix[-1].perp_ask_px,
+        spot_venues_px=prefix[-1].spot_venues_px,
+        oracle_age_s=prefix[-1].oracle_age_s,
+        mark_px=prefix[-1].mark_px,
+        ema_basis_bp=0.0,
+        current_inventory_weight=0.0,
+        inventory_age_bars=0,
+        available_depth_usd=prefix[-1].available_depth_usd,
+        equity_usd=200_000.0,
+        cfg=cfg,
+    )
+    expected_posted_bids = [t.limit_px for t in expected_ladder.bid_tiers]
+    assert len(expected_posted_bids) == 3
+
+    def _run_with_bar10_oracle(closing_oracle_px: float) -> List[Dict[str, Any]]:
+        b10_open_ts = prefix[-1].bar_open_ts_ms + 3_600_000
+        # Keep bar 10's traded low fixed at 2975.0 (hits tier 0 ~2991 & tier 1 ~2982, misses tier 2 ~2964),
+        # while drastically shifting bar 10's CLOSING oracle_px!
+        b10 = OracleMarkBar(
+            bar_open_ts_ms=b10_open_ts,
+            arrival_ts_ms=b10_open_ts + 3_600_200,
+            symbol="ETH",
+            venue="hyperliquid",
+            perp_open_px=3_000.0,
+            perp_high_px=3_002.0,
+            perp_low_px=2_975.0,
+            perp_close_px=2_998.0,
+            perp_bid_px=2_997.5,
+            perp_ask_px=2_998.5,
+            mark_px=0.5 * (2_998.0 + closing_oracle_px),
+            oracle_px=closing_oracle_px,
+            spot_venues_px={
+                "binance": closing_oracle_px * 0.9999,
+                "coinbase": closing_oracle_px * 1.0001,
+                "okx": closing_oracle_px,
+                "bybit": closing_oracle_px * 1.00005,
+            },
+            oracle_age_s=1.0,
+            funding_rate=0.000015,
+            funding_interval_h=1,
+            liquidation_vol_usd=1_000_000.0,
+            total_vol_usd=2_500_000.0,
+            available_depth_usd=500_000.0,
+            bar_hours=1.0,
+        )
+        sim = simulate_oracle_mark_arb(prefix + [b10], cfg, starting_capital_usd=200_000.0)
+        return [ev for ev in sim["backstop_fill_events"] if ev["bar_index"] == 10]
+
+    ev_flat = _run_with_bar10_oracle(3_000.0)
+    ev_low_oracle = _run_with_bar10_oracle(2_850.0)
+    ev_high_oracle = _run_with_bar10_oracle(3_150.0)
+
+    # Exactly tiers 0 and 1 fill at the exact tick-rounded limit prices posted on bar 9!
+    assert len(ev_flat) == 2
+    assert [e["tier_index"] for e in ev_flat] == [0, 1]
+    assert [e["fill_px"] for e in ev_flat] == expected_posted_bids[:2]
+    assert [e["posted_limit_px"] for e in ev_flat] == expected_posted_bids[:2]
+
+    # Mutating bar 10's closing oracle by +/-5% MUST leave fill_px, tier_index, qty, and fill_usd IDENTICAL!
+    for alt_ev in (ev_low_oracle, ev_high_oracle):
+        assert len(alt_ev) == len(ev_flat)
+        for a, b in zip(alt_ev, ev_flat):
+            assert a["tier_index"] == b["tier_index"]
+            assert a["posted_limit_px"] == b["posted_limit_px"]
+            assert a["fill_px"] == b["fill_px"]
+            assert a["qty"] == b["qty"]
+            assert a["fill_usd"] == b["fill_usd"]
+
+
+def test_regression_finding11_all_three_backstop_tiers_share_single_bar_depth_budget() -> None:
+    cfg = OracleMarkArbConfig(
+        enable_backstop_ladder=True,
+        enable_dislocation_sleeve=False,
+        static_quote_vol_pad_mult=0.0,
+        backstop_tiers_bp=(30.0, 60.0, 120.0),
+        backstop_tier_shares=(0.25, 0.35, 0.40),
+        max_inventory_weight=0.25,
+        backstop_max_weight=0.20,
+        max_depth_participation=0.25,
+    )
+    # Bar 0..9 healthy at 3000 with ample depth so all 3 tiers post full desired sizes (~$10k, $14k, $16k = $40k total)
+    prefix = [
+        _make_clean_bar(i, oracle_px=3_000.0, basis_bp=0.0, available_depth_usd=1_000_000.0, wick_dn_bp=5.0, wick_up_bp=5.0)
+        for i in range(10)
+    ]
+
+    # Bar 10 crashes through ALL 3 bid tiers (30bp, 60bp, 120bp -> low=2900) AND rallies through ALL 3 ask tiers
+    # (high=3100), while bar 10 has tight available_depth_usd = $48,000 -> ONE shared depth budget = $12,000!
+    b10_open_ts = prefix[-1].bar_open_ts_ms + 3_600_000
+    tight_depth_usd = 48_000.0
+    shared_budget_usd = cfg.max_depth_participation * tight_depth_usd  # $12,000.0
+    b10 = OracleMarkBar(
+        bar_open_ts_ms=b10_open_ts,
+        arrival_ts_ms=b10_open_ts + 3_600_200,
+        symbol="ETH",
+        venue="hyperliquid",
+        perp_open_px=3_000.0,
+        perp_high_px=3_100.0,
+        perp_low_px=2_900.0,
+        perp_close_px=2_999.0,
+        perp_bid_px=2_998.5,
+        perp_ask_px=2_999.5,
+        mark_px=2_999.5,
+        oracle_px=3_000.0,
+        spot_venues_px={"binance": 2_999.8, "coinbase": 3_000.2, "okx": 3_000.0, "bybit": 3_000.1},
+        oracle_age_s=1.0,
+        funding_rate=0.000015,
+        funding_interval_h=1,
+        liquidation_vol_usd=2_000_000.0,
+        total_vol_usd=2_500_000.0,
+        available_depth_usd=tight_depth_usd,
+        bar_hours=1.0,
+    )
+
+    sim = simulate_oracle_mark_arb(prefix + [b10], cfg, starting_capital_usd=200_000.0)
+    bar10_events = [ev for ev in sim["backstop_fill_events"] if ev["bar_index"] == 10]
+    assert len(bar10_events) >= 2  # Tier 0 fills first (~$10k), Tier 1 consumes remaining (~$2k), Tier 2+ capped out!
+    assert bar10_events[0]["tier_index"] == 0
+    assert bar10_events[1]["tier_index"] == 1
+
+    total_filled_usd = sum(ev["fill_usd"] for ev in bar10_events)
+    assert total_filled_usd > 0.0
+    assert total_filled_usd <= shared_budget_usd + 1e-6, (
+        f"Combined tier fills ${total_filled_usd:.2f} exceeded single shared bar depth budget ${shared_budget_usd:.2f}!"
+    )
+    # Remaining depth strictly decreases across sequential tier fills and never goes negative
+    for i in range(len(bar10_events)):
+        assert bar10_events[i]["remaining_depth_after_usd"] >= -1e-9
+        if i > 0:
+            assert bar10_events[i]["remaining_depth_after_usd"] <= bar10_events[i - 1]["remaining_depth_after_usd"] + 1e-9
+    # Verify remaining tiers were partially filled / rejected rather than double-counting depth
+    assert sim["execution_stats"]["partial_fills"] >= 1
+    assert sim["execution_stats"]["rejected_orders"] >= 1

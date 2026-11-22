@@ -494,6 +494,8 @@ class IntradayBar:
     contagion_slope: float = 0.0       # causal d(hawkes_score)/dt (> 0 = accelerating -> VETO!)
     open_bid_px: Optional[float] = None
     open_ask_px: Optional[float] = None
+    open_bid_depth_usd: Optional[float] = None
+    open_ask_depth_usd: Optional[float] = None
     decision_ts_ms: Optional[int] = None
 
     @property
@@ -641,12 +643,14 @@ class CombinedIntradaySignal:
     sub_weights: Mapping[str, float]
     sub_scores: Mapping[str, float]
     sub_edges_bp: Mapping[str, float]
+    signal_arrival_ts_ms: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bar_index": int(self.bar_index),
             "bar_open_ts_ms": int(self.bar_open_ts_ms),
             "bar_close_ts_ms": int(self.bar_close_ts_ms),
+            "signal_arrival_ts_ms": None if self.signal_arrival_ts_ms is None else int(self.signal_arrival_ts_ms),
             "raw_combined_score": _clean_float(self.raw_combined_score, 6),
             "expected_edge_bp": _clean_float(self.expected_edge_bp, 4),
             "round_trip_cost_bp": _clean_float(self.round_trip_cost_bp, 4),
@@ -1519,6 +1523,12 @@ def combine_intraday_signals_causal(
         cur_scores = {name: float(s_map[name][idx].score) for name in SUBSIGNAL_NAMES}
         cur_edges = {name: float(s_map[name][idx].expected_edge_bp) for name in SUBSIGNAL_NAMES}
 
+        sig_arr_ts: Optional[int] = None
+        if _is_valid_ts_ms(bar.arrival_ts_ms):
+            sig_arr_ts = max(close_ts, int(bar.arrival_ts_ms))
+            if bar.decision_ts_ms is not None and _is_valid_ts_ms(bar.decision_ts_ms):
+                sig_arr_ts = max(sig_arr_ts, int(bar.decision_ts_ms))
+
         if halted_sticky or not ok:
             status = "UNKNOWN_TIMESTAMP_HALT" if halted_sticky else reason
             target_w = 0.0
@@ -1542,6 +1552,7 @@ def combine_intraday_signals_causal(
                     sub_weights=sub_weights,
                     sub_scores=cur_scores,
                     sub_edges_bp=cur_edges,
+                    signal_arrival_ts_ms=sig_arr_ts,
                 )
             )
             continue
@@ -1647,6 +1658,7 @@ def combine_intraday_signals_causal(
                 sub_weights=sub_weights,
                 sub_scores=cur_scores,
                 sub_edges_bp=cur_edges,
+                signal_arrival_ts_ms=sig_arr_ts,
             )
         )
 
@@ -1731,20 +1743,36 @@ def simulate_intraday_breadth_engine(
     equity = float(starting_capital_usd)
     peak_equity = equity
     dd_halted = False
+    open_halted_sticky = False
     exec_w = 0.0
     prev_valid_close: Optional[float] = None
-    prev_open_ts: Optional[int] = None
+    prev_seen_open_ts: Optional[int] = None
+    prev_close_valid_open_ts: Optional[int] = None
+
+    # Strictly causal prior arrived state: only signals & closing BBO/depth whose
+    # arrival timestamp <= bar_t.bar_open_ts_ms are visible at bar t open!
+    # Tuple: (bar_idx, sig_arrival_ts_ms, signal, close_hs_frac, close_bid_depth, close_ask_depth)
+    pending_arrivals: List[Tuple[int, int, CombinedIntradaySignal, Optional[float], Optional[float], Optional[float]]] = []
+    latest_arrived_sig_idx: Optional[int] = None
+    latest_arrived_sig: Optional[CombinedIntradaySignal] = None
+    prior_hs_frac: Optional[float] = None
+    prior_bid_depth: Optional[float] = None
+    prior_ask_depth: Optional[float] = None
 
     gross_returns: List[float] = []
     net_returns: List[float] = []
     held_weights: List[float] = []
     executed_weights: List[float] = []
     equity_curve: List[float] = []
+    open_exec_prices: List[Optional[float]] = []
+    open_exec_deltas: List[float] = []
+    open_exec_signal_indices: List[Optional[int]] = []
 
     total_trades = 0
     total_turnover = 0.0
     partial_fills = 0
     rejected_orders = 0
+    deferred_late_signals = 0
     cost_breakdown = {
         "spread_cost": 0.0,
         "fee_cost": 0.0,
@@ -1759,17 +1787,8 @@ def simulate_intraday_breadth_engine(
     sub_activity_totals: Dict[str, float] = {name: 0.0 for name in SUBSIGNAL_NAMES}
 
     for t, (bar, sig_t) in enumerate(zip(bars, signals)):
-        ok, reason, open_ts, close_ts = _validate_bar_causal(bar, prev_open_ts, config)
         prev_w = exec_w
         held_weights.append(_clean_float(prev_w, 6))
-
-        # Signal executed at bar `t` open comes strictly from bar `t - 1` (>= 1 bar lag!)
-        if t == 0:
-            desired_w = 0.0
-        elif dd_halted or sig_t.halted or reason == "UNKNOWN_TIMESTAMP_HALT":
-            desired_w = 0.0
-        else:
-            desired_w = float(signals[t - 1].target_weight)
 
         bar_gap_pnl = 0.0
         bar_intrabar_pnl = 0.0
@@ -1777,22 +1796,67 @@ def simulate_intraday_breadth_engine(
         bar_spread = 0.0
         bar_fee = 0.0
         bar_slip = 0.0
+        bar_open_exec_px: Optional[float] = None
+        bar_open_exec_delta: float = 0.0
+        bar_open_sig_idx: Optional[int] = None
 
-        if ok:
-            prev_open_ts = open_ts
+        # -------------------------------------------------------------------
+        # Phase 1: BAR `t` OPEN — strictly causal prior state ONLY!
+        # NEVER consults `sig_t`, bar `t`'s closing validation, closing BBO,
+        # closing depth, volume, or close price!
+        # -------------------------------------------------------------------
+        open_ts_valid = _is_valid_ts_ms(bar.bar_open_ts_ms) and (
+            prev_seen_open_ts is None or int(bar.bar_open_ts_ms) > prev_seen_open_ts
+        )
+        if not open_ts_valid:
+            open_halted_sticky = True
+            open_ts_cur = int(bar.bar_open_ts_ms) if _is_valid_ts_ms(bar.bar_open_ts_ms) else 0
+        else:
+            open_ts_cur = int(bar.bar_open_ts_ms)
+            prev_seen_open_ts = open_ts_cur
+
+        # Promote ONLY prior signals & closing BBO/depth that actually arrived
+        # AT OR BEFORE bar `t`'s open (`sig_arrival_ts_ms <= bar_t.bar_open_ts_ms`).
+        if open_ts_valid and pending_arrivals:
+            still_pending: List[
+                Tuple[int, int, CombinedIntradaySignal, Optional[float], Optional[float], Optional[float]]
+            ] = []
+            for ev in pending_arrivals:
+                ev_idx, ev_arr_ts, ev_sig, ev_hs, ev_bd, ev_ad = ev
+                if ev_arr_ts <= open_ts_cur:
+                    latest_arrived_sig_idx = ev_idx
+                    latest_arrived_sig = ev_sig
+                    if ev_hs is not None:
+                        prior_hs_frac = ev_hs
+                    if ev_bd is not None:
+                        prior_bid_depth = ev_bd
+                    if ev_ad is not None:
+                        prior_ask_depth = ev_ad
+                else:
+                    still_pending.append(ev)
+                    deferred_late_signals += 1
+            pending_arrivals = still_pending
+
+        open_px_valid = _is_finite_number(bar.open_px) and float(bar.open_px) > 0.0
+
+        # Decide opening desired weight strictly from prior arrived causal state
+        if open_halted_sticky or dd_halted:
+            desired_w = 0.0
+        elif latest_arrived_sig is None:
+            desired_w = prev_w
+        elif latest_arrived_sig.halted:
+            desired_w = 0.0
+        else:
+            desired_w = float(latest_arrived_sig.target_weight)
+
+        if open_ts_valid and open_px_valid:
             o_px = float(bar.open_px)
-            c_px = float(bar.close_px)
-            if prev_valid_close is not None and prev_valid_close > 0.0:
-                if abs(prev_w) > 1e-12:
-                    bar_gap_pnl = prev_w * ((o_px - prev_valid_close) / prev_valid_close)
-                if t > 0:
-                    lagged_scores_for_ic.append(float(signals[t - 1].raw_combined_score))
-                    next_bar_rets_for_ic.append((c_px - o_px) / o_px)
+            if prev_valid_close is not None and prev_valid_close > 0.0 and abs(prev_w) > 1e-12:
+                bar_gap_pnl = prev_w * ((o_px - prev_valid_close) / prev_valid_close)
 
-            # 1. Execute rebalance at bar `t` OPEN from `prev_w` -> `desired_w` (NO MID FILLS!)
+            # Execute rebalance at bar `t` OPEN from `prev_w` -> `desired_w` (NO MID FILLS!)
             delta_w = desired_w - prev_w
             is_full_close_req = abs(desired_w) < 1e-12 and abs(prev_w) > 0.0
-            # Do not repeatedly re-submit sub-deadband lot/partial-fill dust when already holding
             skip_dust_topup = (
                 not is_full_close_req
                 and abs(prev_w) > 1e-9
@@ -1802,7 +1866,8 @@ def simulate_intraday_breadth_engine(
                 is_reduction = abs(desired_w) < abs(prev_w) and (desired_w * prev_w >= 0.0)
                 side = "buy" if delta_w > 0.0 else "sell"
 
-                # Construct open-of-bar executable bid/ask (never mid!)
+                # Construct open-of-bar executable bid/ask strictly from opening quotes
+                # OR prior-bar already-arrived half-spread (NEVER bar `t`'s closing BBO!)
                 if (
                     bar.open_bid_px is not None
                     and bar.open_ask_px is not None
@@ -1813,12 +1878,37 @@ def simulate_intraday_breadth_engine(
                     o_bid = float(bar.open_bid_px)
                     o_ask = float(bar.open_ask_px)
                 else:
-                    hs_frac = (float(bar.ask_px) - float(bar.bid_px)) / (float(bar.ask_px) + float(bar.bid_px))
-                    o_bid = o_px * (1.0 - hs_frac)
-                    o_ask = o_px * (1.0 + hs_frac)
+                    eff_hs_frac = prior_hs_frac if (prior_hs_frac is not None and prior_hs_frac > 0.0) else 1.5e-4
+                    o_bid = o_px * (1.0 - eff_hs_frac)
+                    o_ask = o_px * (1.0 + eff_hs_frac)
 
                 exec_px = round_to_tick(o_ask if side == "buy" else o_bid, config.tick_size, side)
-                avail_depth = float(bar.ask_depth_usd if side == "buy" else bar.bid_depth_usd)
+
+                # Opening liquidity depth strictly from opening depth OR prior-bar
+                # already-arrived depth (NEVER bar `t`'s closing depth!)
+                if side == "buy":
+                    if (
+                        bar.open_ask_depth_usd is not None
+                        and _is_finite_number(bar.open_ask_depth_usd)
+                        and float(bar.open_ask_depth_usd) >= 0.0
+                    ):
+                        avail_depth = float(bar.open_ask_depth_usd)
+                    elif prior_ask_depth is not None and prior_ask_depth >= 0.0:
+                        avail_depth = prior_ask_depth
+                    else:
+                        avail_depth = 0.0
+                else:
+                    if (
+                        bar.open_bid_depth_usd is not None
+                        and _is_finite_number(bar.open_bid_depth_usd)
+                        and float(bar.open_bid_depth_usd) >= 0.0
+                    ):
+                        avail_depth = float(bar.open_bid_depth_usd)
+                    elif prior_bid_depth is not None and prior_bid_depth >= 0.0:
+                        avail_depth = prior_bid_depth
+                    else:
+                        avail_depth = 0.0
+
                 req_usd = abs(delta_w) * max(equity, 1.0)
                 max_fill_usd = config.max_depth_participation * max(avail_depth, 0.0)
 
@@ -1849,11 +1939,18 @@ def simulate_intraday_breadth_engine(
 
                 if abs(actual_delta) > 1e-12:
                     hs_bp = ((o_ask - o_bid) / (o_ask + o_bid)) * 1e4
-                    prev_arr_lat_ms = (
-                        max(0, int(bars[t - 1].arrival_ts_ms) - (int(bars[t - 1].bar_open_ts_ms) + int(bars[t - 1].bar_duration_ms)))
-                        if t > 0 and _is_valid_ts_ms(bars[t - 1].arrival_ts_ms) and _is_valid_ts_ms(bars[t - 1].bar_open_ts_ms)
-                        else 0
-                    )
+                    if (
+                        latest_arrived_sig_idx is not None
+                        and _is_valid_ts_ms(bars[latest_arrived_sig_idx].arrival_ts_ms)
+                        and _is_valid_ts_ms(bars[latest_arrived_sig_idx].bar_open_ts_ms)
+                    ):
+                        src_bar = bars[latest_arrived_sig_idx]
+                        prev_arr_lat_ms = max(
+                            0,
+                            int(src_bar.arrival_ts_ms) - (int(src_bar.bar_open_ts_ms) + int(src_bar.bar_duration_ms)),
+                        )
+                    else:
+                        prev_arr_lat_ms = 0
                     slip_bp = config.base_slippage_bp + config.latency_slip_bp_per_sec * (prev_arr_lat_ms / 1000.0)
 
                     turn = abs(actual_delta)
@@ -1866,25 +1963,75 @@ def simulate_intraday_breadth_engine(
                         exec_w = 0.0
                     total_turnover += turn
                     total_trades += 1
-
-            # 2. Realize intrabar return on post-rebalance weight `exec_w`
-            if abs(exec_w) > 1e-12:
-                bar_intrabar_pnl = exec_w * ((c_px - o_px) / o_px)
-
-                # 3. Exact hourly (or venue interval) funding settlement at bar close boundary
-                interval_ms = int(bar.funding_interval_h) * MS_PER_HOUR
-                if interval_ms > 0 and (close_ts % interval_ms == 0):
-                    # Long pays positive funding rate, short receives (GROUND_TRUTH.md §1.1)
-                    bar_funding = -exec_w * float(bar.funding_rate_1h)
-
-            prev_valid_close = c_px
+                    bar_open_exec_px = exec_px
+                    bar_open_exec_delta = actual_delta
+                    bar_open_sig_idx = latest_arrived_sig_idx
         else:
-            # Corrupt / unclosed / stale / non-monotonic bar: fail-closed flatten if needed
-            if reason == "UNKNOWN_TIMESTAMP_HALT" and abs(prev_w) > 1e-12:
+            # Invalid/non-monotonic opening timestamp or corrupt open_px: fail-closed flatten
+            if open_halted_sticky and abs(prev_w) > 1e-12:
                 bar_slip = abs(prev_w) * 0.0025 * eff_cost_mult
                 total_turnover += abs(prev_w)
                 total_trades += 1
                 exec_w = 0.0
+                bar_open_exec_delta = -prev_w
+
+        # -------------------------------------------------------------------
+        # Phase 2: BAR `t` CLOSE — mark-to-market, funding & enqueue bar `t`
+        # signal + closing BBO/depth strictly gated on arrival timestamp!
+        # -------------------------------------------------------------------
+        close_ok, close_reason, close_open_ts, close_ts = _validate_bar_causal(
+            bar, prev_close_valid_open_ts, config
+        )
+        close_hs_for_next: Optional[float] = None
+        close_bd_for_next: Optional[float] = None
+        close_ad_for_next: Optional[float] = None
+
+        if close_ok:
+            prev_close_valid_open_ts = close_open_ts
+            c_px = float(bar.close_px)
+            if open_ts_valid and open_px_valid:
+                o_px = float(bar.open_px)
+                if latest_arrived_sig is not None:
+                    lagged_scores_for_ic.append(float(latest_arrived_sig.raw_combined_score))
+                    next_bar_rets_for_ic.append((c_px - o_px) / o_px)
+
+                # Realize intrabar return on post-rebalance weight `exec_w`
+                if abs(exec_w) > 1e-12:
+                    bar_intrabar_pnl = exec_w * ((c_px - o_px) / o_px)
+
+                    # Exact hourly (or venue interval) funding settlement at bar close boundary
+                    interval_ms = int(bar.funding_interval_h) * MS_PER_HOUR
+                    if interval_ms > 0 and (close_ts % interval_ms == 0):
+                        # Long pays positive funding rate, short receives (GROUND_TRUTH.md §1.1)
+                        bar_funding = -exec_w * float(bar.funding_rate_1h)
+
+            prev_valid_close = c_px
+            close_hs_for_next = (float(bar.ask_px) - float(bar.bid_px)) / (float(bar.ask_px) + float(bar.bid_px))
+            close_bd_for_next = float(bar.bid_depth_usd)
+            close_ad_for_next = float(bar.ask_depth_usd)
+
+        # Compute bar `t`'s exact signal arrival timestamp and enqueue for future bars `> t`
+        sig_arr_ts_t: Optional[int] = sig_t.signal_arrival_ts_ms
+        if sig_arr_ts_t is None:
+            if (
+                _is_valid_ts_ms(bar.bar_open_ts_ms)
+                and _is_valid_ts_ms(bar.bar_duration_ms)
+                and bar.bar_duration_ms > 0
+                and _is_valid_ts_ms(bar.arrival_ts_ms)
+            ):
+                sig_arr_ts_t = max(
+                    int(bar.bar_open_ts_ms) + int(bar.bar_duration_ms),
+                    int(bar.arrival_ts_ms),
+                )
+                if bar.decision_ts_ms is not None and _is_valid_ts_ms(bar.decision_ts_ms):
+                    sig_arr_ts_t = max(sig_arr_ts_t, int(bar.decision_ts_ms))
+            elif sig_t.halted and open_ts_valid:
+                sig_arr_ts_t = open_ts_cur
+
+        if sig_arr_ts_t is not None:
+            pending_arrivals.append(
+                (t, int(sig_arr_ts_t), sig_t, close_hs_for_next, close_bd_for_next, close_ad_for_next)
+            )
 
         # Track sub-signal conviction contributions for ENB diagnostic
         for name in SUBSIGNAL_NAMES:
@@ -1905,6 +2052,9 @@ def simulate_intraday_breadth_engine(
         gross_returns.append(_clean_float(bar_gross, 8))
         net_returns.append(_clean_float(bar_net, 8))
         equity_curve.append(_clean_float(equity, 2))
+        open_exec_prices.append(None if bar_open_exec_px is None else _clean_float(bar_open_exec_px, 8))
+        open_exec_deltas.append(_clean_float(bar_open_exec_delta, 6))
+        open_exec_signal_indices.append(bar_open_sig_idx)
 
         cost_breakdown["spread_cost"] += bar_spread
         cost_breakdown["fee_cost"] += bar_fee
@@ -1968,6 +2118,10 @@ def simulate_intraday_breadth_engine(
         "held_weights": held_weights,
         "executed_weights": executed_weights,
         "equity_curve": equity_curve,
+        "open_exec_prices": open_exec_prices,
+        "open_exec_deltas": open_exec_deltas,
+        "open_exec_signal_indices": open_exec_signal_indices,
+        "deferred_late_signals": int(deferred_late_signals),
         "total_trades": int(total_trades),
         "total_turnover": _clean_float(total_turnover, 6),
         "annualized_turnover": _clean_float(total_turnover / years_elapsed, 4),

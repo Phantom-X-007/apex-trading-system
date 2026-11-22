@@ -130,7 +130,7 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §6)
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import itertools
@@ -562,6 +562,7 @@ class OracleMarkArbConfig:
     stop_loss_bp: float = 240.0
     take_profit_reversion_bp: float = 12.0
     inventory_skew_bp: float = 20.0
+    static_quote_vol_pad_mult: float = 2.5
 
     # Execution realism (no mid fills; Hyperliquid defaults per GROUND_TRUTH §1.1)
     taker_fee_bp: float = 4.5
@@ -636,6 +637,7 @@ class OracleMarkArbConfig:
         _require_positive(self.tick_size, "tick_size")
         _require_positive(self.lot_size, "lot_size")
         _require_positive(self.effective_adv_usd, "effective_adv_usd")
+        _require_non_negative(self.static_quote_vol_pad_mult, "static_quote_vol_pad_mult")
 
 
 @dataclass(frozen=True)
@@ -1416,25 +1418,26 @@ def score_backstop_liquidation_bid_causal(
         bid_net_edge = (config.capture_fraction * bid_offset_bp) - roundtrip_backstop_cost_bp
         if long_headroom > 1e-9 and bid_net_edge >= config.min_net_edge_bp:
             raw_bid_px = anchor_px * (1.0 - bid_offset_bp / BP_PER_UNIT)
-            # Post-only strictly below perp_bid_px (never crosses touch!)
-            lim_bid_px = round_passive_limit_tick(raw_bid_px, config.tick_size, "buy", float(perp_bid_px))
-            tier_w = min(long_headroom * share, max_depth_w * share)
-            if tier_w * float(equity_usd) >= config.min_order_usd:
-                # Realistic monotonic fill probability decaying exponentially with offset/vol
-                z_reach = bid_offset_bp / max(vol_bp * (1.0 + 0.65 * liq_boost), 1.0)
-                fill_p = min(0.85, max(0.02, math.exp(-0.85 * z_reach) * (0.45 + 0.25 * liq_boost)))
-                bid_tiers.append(
-                    BackstopTierOrder(
-                        side="buy",
-                        tier_index=tier_idx,
-                        offset_bp=bid_offset_bp,
-                        limit_px=lim_bid_px,
-                        target_weight=tier_w,
-                        fill_prob_est=fill_p,
-                        expected_net_edge_bp=bid_net_edge,
-                        post_only=True,
+            if raw_bid_px > config.tick_size:
+                # Post-only strictly below perp_bid_px (never crosses touch!)
+                lim_bid_px = round_passive_limit_tick(raw_bid_px, config.tick_size, "buy", float(perp_bid_px))
+                tier_w = min(long_headroom * share, max_depth_w * share)
+                if tier_w * float(equity_usd) >= config.min_order_usd:
+                    # Realistic monotonic fill probability decaying exponentially with offset/vol
+                    z_reach = bid_offset_bp / max(vol_bp * (1.0 + 0.65 * liq_boost), 1.0)
+                    fill_p = min(0.85, max(0.02, math.exp(-0.85 * z_reach) * (0.45 + 0.25 * liq_boost)))
+                    bid_tiers.append(
+                        BackstopTierOrder(
+                            side="buy",
+                            tier_index=tier_idx,
+                            offset_bp=bid_offset_bp,
+                            limit_px=lim_bid_px,
+                            target_weight=tier_w,
+                            fill_prob_est=fill_p,
+                            expected_net_edge_bp=bid_net_edge,
+                            post_only=True,
+                        )
                     )
-                )
 
         # Ask tier (short backstop above oracle; widened when already short)
         ask_offset_bp = max(base_offset_bp, base_offset_bp + max(0.0, -skew_bp))
@@ -1833,6 +1836,8 @@ def simulate_oracle_mark_arb(
     prev_b_mark_bp: float = 0.0
     high_vol_cooldown: int = 0
     vol_window_bp: List[float] = []
+    spot_ret_window_bp: List[float] = []
+    backstop_fill_events: List[Dict[str, Any]] = []
 
     gross_returns: List[float] = []
     net_returns: List[float] = []
@@ -2006,8 +2011,16 @@ def simulate_oracle_mark_arb(
                     bar_base_cost_rate += bar_borrow
 
         # -------------------------------------------------------------------
-        # Phase B: Fill Prior Bar's Oracle-Pegged Passive Backstop Ladder During Bar `t`
-        # (Tier offsets & weights decided strictly at bar `t-1` close -> zero lookahead!)
+        # Phase B: Fill Prior Bar's Posted Passive Backstop Ladder During Bar `t`
+        # - Persisted tick-rounded limit prices `posted_bid_px`/`posted_ask_px`
+        #   were computed strictly at bar `t-1` close (NEVER recomputed from bar
+        #   `t`'s closing oracle or closing mark basis!).
+        # - Intrabar trigger tests strictly bar `t`'s traded range:
+        #     `perp_low_px <= posted_bid_px`, `perp_high_px >= posted_ask_px`
+        #   filling strictly at the posted limit price.
+        # - ONE shared bar liquidity depth budget (`max_depth_participation *
+        #   available_depth_usd`) is consumed sequentially across all tiers
+        #   (`30bp -> 60bp -> 120bp`).
         # -------------------------------------------------------------------
         if (
             config.enable_backstop_ladder
@@ -2021,36 +2034,46 @@ def simulate_oracle_mark_arb(
             v_prof = get_venue_profile(bar.venue)
             maker_bp = config.maker_fee_bp if bar.venue.strip().lower() == config.venue.strip().lower() else float(v_prof["maker_bp"])
             liq_frac = min(1.0, bar.liquidation_vol_usd / max(bar.total_vol_usd, 1.0))
-            depth_cap_w = (config.max_depth_participation * bar.available_depth_usd) / max(equity, 1.0)
+            bar_depth_budget_usd = config.max_depth_participation * max(bar.available_depth_usd, 0.0)
+            remaining_depth_usd = bar_depth_budget_usd
+            o_lo = min(prev_oracle_px, bar.oracle_px) if valid_mtm else bar.oracle_px
+            o_hi = max(prev_oracle_px, bar.oracle_px) if valid_mtm else bar.oracle_px
 
-            # Check passive oracle-pegged bid tiers (triggered ONLY when perp-vs-oracle basis <= -offset_bp)
-            for tier in pending_ladder.bid_tiers:
-                target_basis_bp = -tier.offset_bp
-                if intrabar_min_basis_bp <= target_basis_bp and held_w < config.max_inventory_weight - 1e-9:
-                    penetration_bp = target_basis_bp - intrabar_min_basis_bp
+            # Check passive posted bid tiers sequentially (`30bp -> 60bp -> 120bp`)
+            for tier in sorted(pending_ladder.bid_tiers, key=lambda tr: tr.offset_bp):
+                posted_bid_px = float(tier.limit_px)
+                if bar.perp_low_px <= posted_bid_px and held_w < config.max_inventory_weight - 1e-9:
+                    if remaining_depth_usd < config.min_order_usd:
+                        rejected_orders += 1
+                        rejection_counts["minNotionalRejected"] += 1
+                        continue
+                    penetration_bp = ((posted_bid_px - bar.perp_low_px) / max(posted_bid_px, 1e-9)) * BP_PER_UNIT
                     fill_ratio = min(1.0, max(0.25, 0.35 + 0.015 * penetration_bp + 0.50 * liq_frac))
                     headroom = max(0.0, config.max_inventory_weight - held_w)
                     req_w = min(tier.target_weight * fill_ratio, headroom)
-                    if req_w > depth_cap_w * 0.50:
-                        req_w = depth_cap_w * 0.50
+                    req_usd = req_w * max(equity, 1.0)
+                    if req_usd > remaining_depth_usd:
+                        req_usd = remaining_depth_usd
                         partial_fills += 1
                     elif fill_ratio < 0.999:
                         partial_fills += 1
 
-                    pegged_px = max(config.tick_size, bar.oracle_px * (1.0 + target_basis_bp / BP_PER_UNIT))
-                    qty = round_to_lot((req_w * equity) / max(pegged_px, 1e-9), config.lot_size)
-                    fill_usd = qty * pegged_px
+                    qty = round_to_lot(req_usd / max(posted_bid_px, 1e-9), config.lot_size)
+                    fill_usd = qty * posted_bid_px
                     if fill_usd < config.min_order_usd:
                         rejected_orders += 1
                         rejection_counts["minNotionalRejected"] += 1
                         continue
 
+                    remaining_depth_usd = max(0.0, remaining_depth_usd - fill_usd)
                     fill_w = min(headroom, fill_usd / max(equity, 1.0))
-                    # Honest intrabar mark-to-market: basis move from entry (-offset_bp) to close (b_mark_bp)
-                    # plus realistic unhedged residual adverse selection on half-bar spot move
-                    basis_mtm_ret = (sig.b_mark_bp - target_basis_bp) / BP_PER_UNIT
-                    unhedged_adverse = (1.0 - hedge_h) * (0.5 * spot_ret)
-                    pnl_b = fill_w * (basis_mtm_ret + unhedged_adverse)
+
+                    # Exact fill-to-close perp MTM from persisted `posted_bid_px` to `perp_close_px`
+                    # minus delta-hedge spot return from contemporaneous spot entry to `oracle_px`
+                    perp_fill_ret = (bar.perp_close_px - posted_bid_px) / posted_bid_px
+                    spot_entry_px = min(max(posted_bid_px, o_lo), o_hi)
+                    spot_post_ret = (bar.oracle_px - spot_entry_px) / max(spot_entry_px, 1e-9)
+                    pnl_b = fill_w * (perp_fill_ret - hedge_h * spot_post_ret)
                     bar_gross += pnl_b
                     bar_backstop_pnl += pnl_b
 
@@ -2078,33 +2101,56 @@ def simulate_oracle_mark_arb(
                     total_maker_turnover += fill_w
                     total_trades += 1
                     backstop_fills += 1
+                    backstop_fill_events.append(
+                        {
+                            "bar_index": int(t),
+                            "side": "buy",
+                            "tier_index": int(tier.tier_index),
+                            "offset_bp": _clean_float(tier.offset_bp, 4),
+                            "posted_limit_px": _clean_float(posted_bid_px, 6),
+                            "fill_px": _clean_float(posted_bid_px, 6),
+                            "qty": _clean_float(qty, 8),
+                            "fill_usd": _clean_float(fill_usd, 4),
+                            "fill_w": _clean_float(fill_w, 6),
+                            "bar_depth_budget_usd": _clean_float(bar_depth_budget_usd, 4),
+                            "remaining_depth_after_usd": _clean_float(remaining_depth_usd, 4),
+                        }
+                    )
 
-            # Check passive oracle-pegged ask tiers (triggered ONLY when perp-vs-oracle basis >= +offset_bp)
-            for tier in pending_ladder.ask_tiers:
-                target_basis_bp = tier.offset_bp
-                if intrabar_max_basis_bp >= target_basis_bp and held_w > -config.max_inventory_weight + 1e-9:
-                    penetration_bp = intrabar_max_basis_bp - target_basis_bp
+            # Check passive posted ask tiers sequentially (`30bp -> 60bp -> 120bp`),
+            # consuming from the SAME single shared bar liquidity depth budget!
+            for tier in sorted(pending_ladder.ask_tiers, key=lambda tr: tr.offset_bp):
+                posted_ask_px = float(tier.limit_px)
+                if bar.perp_high_px >= posted_ask_px and held_w > -config.max_inventory_weight + 1e-9:
+                    if remaining_depth_usd < config.min_order_usd:
+                        rejected_orders += 1
+                        rejection_counts["minNotionalRejected"] += 1
+                        continue
+                    penetration_bp = ((bar.perp_high_px - posted_ask_px) / max(posted_ask_px, 1e-9)) * BP_PER_UNIT
                     fill_ratio = min(1.0, max(0.25, 0.35 + 0.015 * penetration_bp + 0.50 * liq_frac))
                     headroom = max(0.0, config.max_inventory_weight + held_w)
                     req_w = min(tier.target_weight * fill_ratio, headroom)
-                    if req_w > depth_cap_w * 0.50:
-                        req_w = depth_cap_w * 0.50
+                    req_usd = req_w * max(equity, 1.0)
+                    if req_usd > remaining_depth_usd:
+                        req_usd = remaining_depth_usd
                         partial_fills += 1
                     elif fill_ratio < 0.999:
                         partial_fills += 1
 
-                    pegged_px = max(config.tick_size, bar.oracle_px * (1.0 + target_basis_bp / BP_PER_UNIT))
-                    qty = round_to_lot((req_w * equity) / max(pegged_px, 1e-9), config.lot_size)
-                    fill_usd = qty * pegged_px
+                    qty = round_to_lot(req_usd / max(posted_ask_px, 1e-9), config.lot_size)
+                    fill_usd = qty * posted_ask_px
                     if fill_usd < config.min_order_usd:
                         rejected_orders += 1
                         rejection_counts["minNotionalRejected"] += 1
                         continue
 
+                    remaining_depth_usd = max(0.0, remaining_depth_usd - fill_usd)
                     fill_w = min(headroom, fill_usd / max(equity, 1.0))
-                    basis_mtm_ret = (target_basis_bp - sig.b_mark_bp) / BP_PER_UNIT
-                    unhedged_adverse = -(1.0 - hedge_h) * (0.5 * spot_ret)
-                    pnl_b = fill_w * (basis_mtm_ret + unhedged_adverse)
+
+                    perp_fill_ret = (posted_ask_px - bar.perp_close_px) / posted_ask_px
+                    spot_entry_px = min(max(posted_ask_px, o_lo), o_hi)
+                    spot_post_ret = (bar.oracle_px - spot_entry_px) / max(spot_entry_px, 1e-9)
+                    pnl_b = fill_w * (perp_fill_ret + hedge_h * spot_post_ret)
                     bar_gross += pnl_b
                     bar_backstop_pnl += pnl_b
 
@@ -2131,6 +2177,21 @@ def simulate_oracle_mark_arb(
                     total_maker_turnover += fill_w
                     total_trades += 1
                     backstop_fills += 1
+                    backstop_fill_events.append(
+                        {
+                            "bar_index": int(t),
+                            "side": "sell",
+                            "tier_index": int(tier.tier_index),
+                            "offset_bp": _clean_float(tier.offset_bp, 4),
+                            "posted_limit_px": _clean_float(posted_ask_px, 6),
+                            "fill_px": _clean_float(posted_ask_px, 6),
+                            "qty": _clean_float(qty, 8),
+                            "fill_usd": _clean_float(fill_usd, 4),
+                            "fill_w": _clean_float(fill_w, 6),
+                            "bar_depth_budget_usd": _clean_float(bar_depth_budget_usd, 4),
+                            "remaining_depth_after_usd": _clean_float(remaining_depth_usd, 4),
+                        }
+                    )
 
         # -------------------------------------------------------------------
         # Phase C: Causal End-of-Bar Target Rebalance (Dislocation Sleeve + Exits)
@@ -2296,12 +2357,33 @@ def simulate_oracle_mark_arb(
                     total_trades += 1
                     dislocation_trades += 1
 
+        # Update causal volatility windows strictly from bars `<= t` before posting for `t+1`
+        if valid_mtm and sig.oracle_healthy:
+            spot_ret_window_bp.append(abs(spot_ret) * BP_PER_UNIT)
+            if len(spot_ret_window_bp) > config.vol_lookback:
+                spot_ret_window_bp.pop(0)
+        if sig.oracle_healthy and intrabar_range_bp > 0.0:
+            vol_window_bp.append(intrabar_range_bp)
+            if len(vol_window_bp) > config.vol_lookback:
+                vol_window_bp.pop(0)
+
         # -------------------------------------------------------------------
         # Phase D: Post Resting Passive Backstop Quotes for Bar `t+1` (Strictly Causal!)
         # -------------------------------------------------------------------
         if config.enable_backstop_ladder and sig.oracle_healthy:
             recent_vol = (sum(vol_window_bp) / len(vol_window_bp)) if vol_window_bp else 45.0
             liq_int = min(2.0, bar.liquidation_vol_usd / max(bar.total_vol_usd * 0.15, 1.0))
+            spot_sigma_bp = (
+                math.sqrt(sum(x * x for x in spot_ret_window_bp) / len(spot_ret_window_bp))
+                if len(spot_ret_window_bp) >= 2
+                else 0.0
+            )
+            vol_pad_bp = min(350.0, config.static_quote_vol_pad_mult * spot_sigma_bp)
+            eff_ladder_cfg = (
+                replace(config, backstop_tiers_bp=tuple(b + vol_pad_bp for b in config.backstop_tiers_bp))
+                if vol_pad_bp > 0.0
+                else config
+            )
             pending_ladder = score_backstop_liquidation_bid_causal(
                 oracle_px=bar.oracle_px,
                 perp_bid_px=bar.perp_bid_px,
@@ -2316,17 +2398,11 @@ def simulate_oracle_mark_arb(
                 liquidation_intensity=liq_int,
                 available_depth_usd=bar.available_depth_usd,
                 equity_usd=equity,
-                cfg=config,
+                cfg=eff_ladder_cfg,
                 live=False,
             )
         else:
             pending_ladder = None
-
-        # Update causal volatility window AFTER posting decisions for bar `t`
-        if sig.oracle_healthy and intrabar_range_bp > 0.0:
-            vol_window_bp.append(intrabar_range_bp)
-            if len(vol_window_bp) > config.vol_lookback:
-                vol_window_bp.pop(0)
 
         # Finalize bar accounting
         total_bar_cost = bar_fee + bar_spread + bar_slip + bar_hedge_cost + (bar_borrow * config.cost_mult)
@@ -2422,6 +2498,7 @@ def simulate_oracle_mark_arb(
         "held_weights": held_weights,
         "executed_weights": executed_weights,
         "equity_curve": equity_curve,
+        "backstop_fill_events": backstop_fill_events,
     }
 
 
