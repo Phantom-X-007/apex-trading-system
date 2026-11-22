@@ -44,7 +44,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 import pandas as pd
 import requests
 
-from ..desk.execution import CCXT_QUIET, MARGIN_SKIP, MAX_SLIPPAGE, NOT_OPENABLE, Fill, Order, Venue, price_band_breach, sent_price
+from ..desk.execution import CCXT_QUIET, MARGIN_SKIP, MAX_SLIPPAGE, NOT_OPENABLE, VENUE_SKIP, Fill, Order, Venue, price_band_breach, sent_price
 from ..fsutil import is_corrupt, read_json_safe, replace_retry, write_durable
 from . import exch_stops as xs
 from . import hl_core_exec as hx
@@ -146,6 +146,7 @@ SENT_KEEP_D = 7.0
 LEGACY_SEEN = STATE / "legacy_stops.json"
 FOREIGN_CHECK = STATE / "foreign_check.json"     # consecutive passes whose foreign-fill check could not run: told at FOREIGN_FAIL_TELL
 FOREIGN_FAIL_TELL = 2
+TRANSFER_WATERMARK = STATE / "transfer_watermark.json"     # E09 (oms_switches.TRANSFER_ADJUST): last processed non-funding transfer ms
 DOCKERENV = Path("/.dockerenv")                  # inside a container the hostname changes at every rebuild: APEX_HOST_ID is required there
 # Every notice to the owner goes through a durable outbox (lane E1, 2026-11-18): until then a notice whose sending failed was lost, and
 # told.json recorded it as told anyway, so a DISARMED sent while the internet was down never reached the phone. A notice stays in
@@ -213,6 +214,7 @@ RISK_UNREADABLE = "state/mainnet/book/risk.json could not be read (damaged), so 
 def risk_tripped(path: Optional[Path] = None) -> str:
     """Why the mainnet book's limit tripped, "" when it has not. FAILS CLOSED: a risk.json that exists and does not read (zeros after
     a power cut, half a document) is RISK_UNREADABLE, never "not tripped" (lane E1 audit, 2026-11-18: it read as {} and so as clear)."""
+    from . import oms_switches as sw
     p = Path(path or RISK)
     if is_corrupt(p):
         return RISK_UNREADABLE
@@ -220,7 +222,17 @@ def risk_tripped(path: Optional[Path] = None) -> str:
         d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
     except (OSError, ValueError):
         return RISK_UNREADABLE
-    return str((d or {}).get("tripped") or "") if isinstance(d, dict) else RISK_UNREADABLE
+    if not isinstance(d, dict):
+        return RISK_UNREADABLE
+    tripped = str(d.get("tripped") or "")
+    if not tripped and sw.BAK_TRIP_STICKY and p.exists():
+        try:
+            bak = json.loads(p.with_name(p.name + ".bak").read_text(encoding="utf-8"))
+            if isinstance(bak, dict) and bak.get("tripped"):
+                tripped = str(bak["tripped"])
+        except (OSError, ValueError):
+            pass
+    return tripped
 
 
 def config(path: Path = CONFIG) -> dict:
@@ -635,11 +647,19 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
         return False, f"testnet copy {st.get('status')} {age:.1f} h ago"
     if (t / "REFUSED").exists():
         return False, "testnet copy is refused"
-    failed = 0
+    failed, torn, parsed = 0, 0, 0
     try:
-        for ln in (t / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-200:]:
+        raw_lines = [ln for ln in (t / "journal.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()[-200:] if ln.strip()]
+    except OSError:
+        return False, "testnet journal unreadable"
+    for ln in raw_lines:
+        try:
             j = json.loads(ln)
+            if not isinstance(j, dict) or "ran" not in j:
+                torn += 1
+                continue
             jr = pd.Timestamp(j["ran"])
+            parsed += 1
             if (now - (jr.tz_convert(None) if jr.tzinfo else jr)) / pd.Timedelta(hours=1) <= TESTNET_CLEAN_H:
                 n = int(j.get("failed") or 0)
                 # An order that found nobody on a thin testnet book, or met the testnet's position-size tier, says nothing about the system or about mainnet (owner,
@@ -647,11 +667,14 @@ def testnet_health(now: pd.Timestamp, runner: str, root: Path = Path("state/hl_c
                 thin = sum(1 for f in j.get("fills") or [] if isinstance(f, dict) and not f.get("ok")
                            and any(x in str(f.get("error") or "").lower() for x in TESTNET_LIMITS))
                 failed += max(0, n - thin)
-    except (OSError, ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
+            torn += 1
+    if raw_lines and parsed == 0:
         return False, "testnet journal unreadable"
+    torn_note = f" ({torn} torn line(s) skipped)" if torn else ""
     if failed:
-        return False, f"{failed} failed testnet orders in the last {TESTNET_CLEAN_H:.0f} h"
-    return True, f"ran {age:.1f} h ago, no failed orders in {TESTNET_CLEAN_H:.0f} h"
+        return False, f"{failed} failed testnet orders in the last {TESTNET_CLEAN_H:.0f} h{torn_note}"
+    return True, f"ran {age:.1f} h ago, no failed orders in {TESTNET_CLEAN_H:.0f} h{torn_note}"
 
 
 def readiness(now: Optional[pd.Timestamp] = None, post: Callable = requests.post, cfg: Optional[dict] = None, save: bool = True) -> dict:
@@ -1311,6 +1334,13 @@ class MainnetVenue(Venue):
             raise ValueError("the fills answer is not a list")
         return out
 
+    def non_funding_ledger(self, since_ms: int) -> list:
+        """The account's non-funding ledger updates (deposits, withdrawals, transfers) since since_ms (audit E09). Raises on bad shape."""
+        out = info({"type": "userNonFundingLedgerUpdates", "user": self.address, "startTime": int(since_ms)}, self._post)
+        if not isinstance(out, list):
+            raise ValueError("the non-funding ledger answer is not a list")
+        return out
+
     def margin_use(self) -> float:
         """Margin in use over equity for the check before an opening order: read from the exchange when the last reading is older than
         MARGIN_TTL_S, otherwise that reading plus every opening order sent since."""
@@ -1381,23 +1411,35 @@ class MainnetVenue(Venue):
         if stale:
             return Fill(o.coin, False, error=stale)
         slippage = self.exit_slippage if o.reduce_only and self.exit_slippage else MAX_SLIPPAGE
+        from . import oms_switches as sw
         try:
             if not o.reduce_only:
                 if o.coin not in self.openable():
                     return Fill(o.coin, False, error=NOT_OPENABLE + " (isolated-only, delisted or inactive)")
-                use = self.margin_use()
-                if not math.isfinite(use) or use < 0 or use > MARGIN_MAX:
-                    return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {use:.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
-                                                    "not sent, tried again at the next full pass")
+                if not sw.MARGIN_INCLUDE_ORDER:
+                    use = self.margin_use()
+                    if not math.isfinite(use) or use < 0 or use > MARGIN_MAX:
+                        return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {use:.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
+                                                        "not sent, tried again at the next full pass")
             amount = float(self.ex.amount_to_precision(sym, o.qty))
             if amount <= 0 or amount * min(o.mid, planned) < MIN_ORDER_USD and not o.reduce_only:
+                if sw.SUBMIN_VENUE_SKIP and not o.reduce_only and amount > 0:
+                    return Fill(o.coin, False, error=f"{VENUE_SKIP}: ${amount * min(o.mid, planned):.2f} after the venue's rounding")
                 return Fill(o.coin, False, error="below venue minimum 10")
             price = float(self.ex.price_to_precision(sym, o.mid))
             band = None if o.reduce_only else price_band_breach(planned, sent_price(self.ex, sym, o.mid, o.side))
             if band:
                 return Fill(o.coin, False, error=band)
+            add_margin: Optional[float] = None
+            if not o.reduce_only and sw.MARGIN_INCLUDE_ORDER:
+                lev = self.leverage(o.coin)
+                use = self.margin_use()
+                add_margin = amount * o.mid / lev / self._use_eq if self._use_eq > 0 else float("inf")
+                if not math.isfinite(use) or use < 0 or not math.isfinite(add_margin) or use + add_margin > MARGIN_MAX:
+                    return Fill(o.coin, False, error=f"{MARGIN_SKIP}: real margin use {use:.0%} + order {add_margin:.0%} of equity, over the {MARGIN_MAX:.0%} ceiling; "
+                                                    "not sent, tried again at the next full pass")
             if not o.reduce_only and self._use is not None:      # counted before it goes, filled or not: the figure may only run high
-                self._use += amount * o.mid / self.leverage(o.coin) / self._use_eq if self._use_eq > 0 else float("inf")
+                self._use += (add_margin if add_margin is not None else (amount * o.mid / self.leverage(o.coin) / self._use_eq if self._use_eq > 0 else float("inf")))
             cid = order_cloid(o.cloid)
             try:
                 if not self.dry:                     # before it goes: a fill under it is never taken for another loop's, and the line is its
@@ -1579,8 +1621,9 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         venue.pass_id = now.isoformat(timespec="seconds")  # in each order's in-flight record (inflight.py); a record only
     except AttributeError:
         pass
+    from . import oms_switches as sw
     BOOK.mkdir(parents=True, exist_ok=True)
-    foreign = _foreign_fills(venue, now)             # another machine's orders on this account: HALT before this pass sends anything
+    foreign, foreign_ok = _foreign_fills_checked(venue, now)     # another machine's orders on this account: HALT before this pass sends anything
     tripped = risk_tripped()
     if tripped == RISK_UNREADABLE:
         held = _risk_unreadable(venue, cfg, now)     # the first pass holds and looks again; the second HALTs and restores the limits
@@ -1603,11 +1646,20 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
     # With flatten_keeps_stops on (audit E03, 2026-11-21) they are not cancelled first. Reduce-only, they cannot add to what the closes
     # take off, and the sync after the run (it runs whenever the book is being closed) cancels the stop of every position the pass closed
     # and keeps the rest protected. Cancelled first, a pass cut off after the cancels (the network, a crash) left neither closes nor stops.
-    lo = (limits_only or hold or halted) and not flat      # while the testnet twin is unhealthy, or under HALT: the limits and nothing else
+    foreign_fail_hold = sw.FOREIGN_WATERMARK and not foreign_ok
+    foreign_reduce = (sw.FOREIGN_HALT_REDUCE and halted and not flat and not closing and not hold
+                      and not foreign_fail_hold and _is_foreign_halt(foreign))
+    lo = (limits_only or hold or halted or foreign_fail_hold) and not flat      # while the testnet twin is unhealthy, under HALT, or blind on fills: limits only
+    transfer_delta = 0.0
     try:
         with se.state_lock(wait_s=LOCK_WAIT_S, path=LOCK):     # the mainnet book's own lock: a testnet pass never holds this pass up
             _tell_once("locked", "", "")
-            out = se.run(state=BOOK, now=now, limits_only=lo, built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+            transfer_delta = _adjust_risk_for_transfers(venue, cfg, now)
+            if foreign_reduce:
+                out = se.run(state=BOOK, now=now, limits_only=False, force=True, only_reduce_target=True,
+                             built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
+            else:
+                out = se.run(state=BOOK, now=now, limits_only=lo, built=(venue, NoSpot(BOOK)), **run_kwargs(cfg))
     except se.Locked as e:                           # main() takes the lock over at start-up, so this is another process in this folder
         _tell_once("locked", "held", f"APEX MAINNET: the pass could not take state/mainnet/.lock ({str(e)[:120]}): no limit check runs while it "
                    "is held. Check that no second mainnet process runs, then restart the loop (it takes the lock over at start-up).")
@@ -1626,6 +1678,12 @@ def one_pass(env: Mapping[str, str] = os.environ, limits_only: bool = False, pos
         out["exch_stops"] = stops
         if stops.get("on") or stops.get("ran"):
             out["timing"]["stops_s"] = round(time.monotonic() - t_run, 1)
+        if foreign_reduce:
+            out["only_reduce"] = True
+        if foreign_fail_hold:
+            out["foreign_check_failed"] = True
+        if transfer_delta != 0.0:
+            out["transfer_adjust_usd"] = round(transfer_delta, 2)
         if halted:
             out["halt"] = "HALT in place: limits checked, reductions only" + (f"; another machine's orders on the account: {', '.join(foreign)[:120]}" if foreign else "")
     if hold and isinstance(out, dict):
@@ -1718,23 +1776,203 @@ def manual_fresh() -> bool:
         return False
 
 
+def _day_start_ms(day_str, fallback_now: pd.Timestamp) -> int:
+    try:
+        if day_str:
+            t = pd.Timestamp(str(day_str))
+            t = t.tz_convert("UTC") if t.tzinfo else t.tz_localize("UTC")
+            return int(t.normalize().timestamp() * 1000)
+    except (ValueError, TypeError):
+        pass
+    t = fallback_now.tz_convert("UTC") if fallback_now.tzinfo else fallback_now.tz_localize("UTC")
+    return int(t.normalize().timestamp() * 1000)
+
+
+def _adjust_risk_for_transfers(venue, cfg: dict, now: pd.Timestamp) -> float:
+    """Audit E09 (oms_switches.TRANSFER_ADJUST): adjust peak and day_start in risk.json (both capped and real sub-record)
+    for external deposits/withdrawals via apex.risk_guardrails.adjust_risk_for_transfers so withdrawals never cause false
+    drawdown flattens and deposits never mask real trading losses. Sticky tripped is never cleared. Never raises."""
+    from . import oms_switches as sw
+    if not sw.TRANSFER_ADJUST:
+        return 0.0
+    now_ms = int(now.tz_localize("UTC").timestamp() * 1000) if now.tzinfo is None else int(now.timestamp() * 1000)
+    if not RISK.exists():
+        # First pass is about to seed risk.json from current equity: start transfer watermark at now_ms so prior transfers aren't double-counted.
+        try:
+            if not TRANSFER_WATERMARK.exists():
+                _save(TRANSFER_WATERMARK, {"last_ms": now_ms, "at": now.isoformat(timespec="seconds")})
+        except Exception:
+            pass
+        return 0.0
+    if risk_tripped() == RISK_UNREADABLE:
+        return 0.0
+    fn = getattr(venue, "non_funding_ledger", None)
+    if not callable(fn):
+        return 0.0
+    try:
+        from ..risk_guardrails import adjust_risk_for_transfers
+        wm = _load(TRANSFER_WATERMARK)
+        last_ms = int(wm.get("last_ms") or 0)
+        if last_ms <= 0:
+            arm_t = _armed_ms()
+            last_ms = min(arm_t, now_ms) if arm_t else now_ms
+        transfers = fn(last_ms)
+        st = _load(RISK)
+        if not isinstance(st, dict) or not st or st.get("tripped") == RISK_UNREADABLE:
+            return 0.0
+        new_st, delta_cap, newest_ms = adjust_risk_for_transfers(
+            st, transfers, last_transfer_ms=last_ms, day_start_ms=_day_start_ms(st.get("day"), now)
+        )
+        cap = float(cfg.get("cap_usd") or 0.0)
+        if cap > 0 and delta_cap != 0.0:
+            if new_st.get("peak") is not None:
+                new_st["peak"] = min(float(new_st["peak"]), cap)
+            if new_st.get("day_start") is not None:
+                new_st["day_start"] = min(float(new_st["day_start"]), cap)
+        delta_real = 0.0
+        if isinstance(st.get("real"), dict):
+            new_real, delta_real, newest_real_ms = adjust_risk_for_transfers(
+                st["real"], transfers, last_transfer_ms=last_ms, day_start_ms=_day_start_ms(st["real"].get("day"), now)
+            )
+            new_st["real"] = new_real
+            newest_ms = max(newest_ms, newest_real_ms)
+        if delta_cap != 0.0 or delta_real != 0.0:
+            _save(RISK, new_st)
+        _save(TRANSFER_WATERMARK, {"last_ms": int(newest_ms), "at": now.isoformat(timespec="seconds")})
+        return float(delta_real if isinstance(st.get("real"), dict) else delta_cap)
+    except Exception:
+        return 0.0
+
+
+def _clock_skew_s() -> float:
+    """OMS L3: measured PC vs Hyperliquid clock skew in seconds from state/fund/health.json (0.0 when missing/unreadable)."""
+    try:
+        v = float((_load(CLOCK_HEALTH).get("clock") or {}).get("skew_s") or 0.0)
+        return v if math.isfinite(v) else 0.0
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def _fetch_fills_paged(fn: Callable[[int], list], since_ms: int, max_pages: int = 5, page_size: int = 2000) -> Optional[List[dict]]:
+    """Read fills from since_ms, paging past Hyperliquid's 2,000-row page cap. Returns None if unreadable or incomplete."""
+    out: List[dict] = []
+    start = int(since_ms)
+    for _ in range(max_pages):
+        rows = fn(start)
+        if not isinstance(rows, list):
+            return None
+        out.extend(r for r in rows if isinstance(r, Mapping))
+        if len(rows) < page_size:
+            seen_k, uniq = set(), []
+            for r in out:
+                k = (r.get("coin"), r.get("tid"), r.get("time"), r.get("cloid"))
+                if k not in seen_k:
+                    seen_k.add(k)
+                    uniq.append(r)
+            return uniq
+        times = []
+        for r in rows:
+            try:
+                times.append(int(r.get("time")))
+            except (TypeError, ValueError):
+                pass
+        if not times or max(times) < start:
+            return None
+        start = max(times)
+    return None
+
+
+def _is_foreign_halt(foreign: List[str]) -> bool:
+    """True when HALT was triggered by foreign fills (this pass or an earlier pass)."""
+    if foreign:
+        return True
+    if not HALT.exists():
+        return False
+    try:
+        return "did not send" in HALT.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+
+
 def _foreign_fills(venue, now: pd.Timestamp) -> List[str]:
     """Fills on the account under a client id this machine did not send: another loop is trading this account. Read for the last
-    FILLS_LOOKBACK_H hours, and only from the ARMED file's own time and the start of this machine's record of what it sent (SENT): what
-    filled before this machine was armed (the old machine's last orders after a move, or this machine's own under an earlier name) is not
-    judged. A fill is this machine's when its id is in SENT, or is one of this machine's stops (its tag), or a legacy stop this machine's
-    stop record holds. A fill with no id is the owner's by hand and is not flagged, unless KEY_GUARD is in place (audit V03): then a fill
-    with no id while armed is foreign too (an order sent with a stolen API key need carry none), except while MANUAL is fresh and for a
-    liquidation, which no one placed. Each new one writes HALT and tells the owner; one already reported does not again, so lifting HALT
-    is the owner's call. Returns the ids newly found (a fill with no id as "no-id:" and its trade id). Never raises."""
+    FILLS_LOOKBACK_H hours (or from durable last_ok_ms when oms_switches.FOREIGN_WATERMARK is on, audit E17 + L3), and only from the
+    ARMED file's own time and the start of this machine's record of what it sent (SENT). Composes with KEY_GUARD / MANUAL (audit V03)."""
+    return _foreign_fills_checked(venue, now)[0]
+
+
+def _foreign_fills_checked(venue, now: pd.Timestamp) -> Tuple[List[str], bool]:
+    """(new foreign fill ids, read_ok). With oms_switches.FOREIGN_WATERMARK on (audit E17 + L3), delegates fill auditing to
+    apex.risk_guardrails.foreign_fills_watermark, persists last_ok_ms in FOREIGN_CHECK across >6 h outages, applies PC clock skew,
+    pages past 2,000 fills, and returns read_ok=False so one_pass fails closed (limits-only, no new openings) when fills are unreadable."""
+    from . import oms_switches as sw
     fn = getattr(venue, "recent_fills", None)
     if not callable(fn):
-        return []
+        return [], True
+    if not sw.FOREIGN_WATERMARK:
+        try:
+            now_ms = int(now.tz_localize("UTC").timestamp() * 1000) if now.tzinfo is None else int(now.timestamp() * 1000)
+            ours, began = sent_record(now_ms)
+            cutoff = max(x for x in (now_ms - int(FILLS_LOOKBACK_H * 3600 * 1000), _armed_ms(), began) if x is not None)
+            fills = fn(cutoff)
+            mine_legacy = {str((r or {}).get("cloid") or "").lower() for r in (xs.status(STATE).get("resting") or {}).values() if isinstance(r, dict)}
+            mine_legacy.discard("")
+            remembered = set(_load(LEGACY_SEEN).get("cloids") or [])
+            if not mine_legacy <= remembered:
+                remembered |= mine_legacy
+                _save(LEGACY_SEEN, {"cloids": sorted(remembered)[-500:]})
+            mine_legacy |= remembered
+            seen = _load(FOREIGN)
+            known = set(seen.get("cloids") or [])
+            guard = key_guard_on() and not manual_fresh()
+
+            def ident(f) -> str:
+                c = str(f.get("cloid") or "").lower()
+                return c or "no-id:" + str(f.get("tid") or f.get("hash") or f.get("oid") or f.get("time"))
+
+            def theirs(f) -> bool:
+                c = str(f.get("cloid") or "").lower() if isinstance(f, dict) else ""
+                if not c and not (guard and isinstance(f, dict) and not f.get("liquidation")):
+                    return False                         # no id: placed by hand (or a liquidation)
+                try:
+                    if int(f.get("time")) < cutoff:
+                        return False
+                except (TypeError, ValueError):
+                    pass                                 # no time: judged, as the safe side
+                if c and (c in ours or (xs.is_own_stop(c) and not xs.is_legacy_stop(c)) or (xs.is_legacy_stop(c) and c in mine_legacy)):
+                    return False
+                return True
+            new = sorted({ident(f) for f in fills if theirs(f)} - known)
+            _foreign_check_ok(True)
+            if not new:
+                return [], True
+            _record_foreign_halt(new, known, now)
+            return new, True
+        except Exception as e:                           # a read that failed finds nothing this pass; the next pass reads again
+            _foreign_check_ok(False, e)
+            return [], False
+
+    # E17 + L3 + V03 watermark path (behind oms_switches.FOREIGN_WATERMARK)
     try:
+        from ..risk_guardrails import foreign_fills_watermark
         now_ms = int(now.tz_localize("UTC").timestamp() * 1000) if now.tzinfo is None else int(now.timestamp() * 1000)
         ours, began = sent_record(now_ms)
-        cutoff = max(x for x in (now_ms - int(FILLS_LOOKBACK_H * 3600 * 1000), _armed_ms(), began) if x is not None)
-        fills = fn(cutoff)
+        armed_ms = _armed_ms() or 0
+        sent_start_ms = int(began or 0)
+        skew_s = _clock_skew_s()
+        skew_ms = max(0, int(max(0.0, skew_s) * 1000.0))
+        last_ok_ms = int(_load(FOREIGN_CHECK).get("last_ok_ms") or 0)
+        lookback_ms = max(0, now_ms - int(FILLS_LOOKBACK_H * 3600 * 1000))
+        eff_last_ms = min(lookback_ms, max(1, last_ok_ms - int(sw.FOREIGN_WATERMARK_SLACK_MS))) if last_ok_ms > 0 else lookback_ms
+        anchor_ms = max(armed_ms, sent_start_ms)
+        fetch_since = max(max(0, eff_last_ms - skew_ms), max(0, anchor_ms - skew_ms))
+
+        read_err: Optional[BaseException] = None
+        try:
+            fills_raw = _fetch_fills_paged(fn, fetch_since)
+        except Exception as e:
+            fills_raw, read_err = None, e
+
         mine_legacy = {str((r or {}).get("cloid") or "").lower() for r in (xs.status(STATE).get("resting") or {}).values() if isinstance(r, dict)}
         mine_legacy.discard("")
         remembered = set(_load(LEGACY_SEEN).get("cloids") or [])
@@ -1746,54 +1984,88 @@ def _foreign_fills(venue, now: pd.Timestamp) -> List[str]:
         known = set(seen.get("cloids") or [])
         guard = key_guard_on() and not manual_fresh()
 
-        def ident(f) -> str:
-            c = str(f.get("cloid") or "").lower()
-            return c or "no-id:" + str(f.get("tid") or f.get("hash") or f.get("oid") or f.get("time"))
+        def is_own(cid: str) -> bool:
+            c = cid.lower()
+            return c in ours or (xs.is_own_stop(c) and not xs.is_legacy_stop(c)) or (xs.is_legacy_stop(c) and c in mine_legacy)
 
-        def theirs(f) -> bool:
-            c = str(f.get("cloid") or "").lower() if isinstance(f, dict) else ""
-            if not c and not (guard and isinstance(f, dict) and not f.get("liquidation")):
-                return False                         # no id: placed by hand (or a liquidation)
-            try:
-                if int(f.get("time")) < cutoff:
-                    return False
-            except (TypeError, ValueError):
-                pass                                 # no time: judged, as the safe side
-            if c and (c in ours or (xs.is_own_stop(c) and not xs.is_legacy_stop(c)) or (xs.is_legacy_stop(c) and c in mine_legacy)):
-                return False
-            return True
-        new = sorted({ident(f) for f in fills if theirs(f)} - known)
-        _foreign_check_ok(True)
+        # V03: liquidations carry no cloid and are not foreign; exclude them before passing to watermark guard.
+        check_fills = (None if fills_raw is None else
+                       [f for f in fills_raw if not (not str(f.get("cloid") or "").strip() and f.get("liquidation"))])
+        found, new_clean_ms, status = foreign_fills_watermark(
+            check_fills,
+            last_clean_ms=eff_last_ms,
+            armed_ms=anchor_ms,
+            sent_start_ms=sent_start_ms,
+            clock_skew_s=skew_s,
+            is_own=is_own,
+            flag_missing_cloid=guard,
+        )
+        if found is None:
+            _foreign_check_ok(False, read_err or RuntimeError(status), preserve_watermark=True)
+            return [], False
+
+        bare_ids: Dict[Tuple[str, int], List[str]] = {}
+        for f in check_fills or []:
+            if not str(f.get("cloid") or "").strip():
+                try:
+                    t_f = int(float(f.get("time") or 0))
+                except (TypeError, ValueError):
+                    t_f = 0
+                bare_ids.setdefault((str(f.get("coin") or ""), t_f), []).append(
+                    "no-id:" + str(f.get("tid") or f.get("hash") or f.get("oid") or f.get("time"))
+                )
+        idents: List[str] = []
+        for entry in found:
+            cid = str(entry.get("cloid") or "").lower()
+            if cid:
+                idents.append(cid)
+            else:
+                q = bare_ids.get((str(entry.get("coin") or ""), int(entry.get("time") or 0)))
+                idents.append(q.pop(0) if q else "no-id:" + str(entry.get("time")))
+        new = sorted(set(idents) - known)
         if not new:
-            return []
-        STATE.mkdir(parents=True, exist_ok=True)
-        if not HALT.exists():
-            HALT.write_text(f"{now.isoformat()}Z orders this machine did not send on this account ({len(new)} fills: another loop's ids, or none)\n", encoding="utf-8")
-        _save(FOREIGN, {"cloids": sorted(known | set(new))[-500:], "last": now.isoformat(), "host": host_id()})
-        bare = sum(1 for c in new if c.startswith("no-id:"))
-        if bare:
-            _alert(f"APEX MAINNET HALTED: {bare} fill(s) on the account carry no client id while the loop is armed: an order placed by hand, or by "
-                   "someone holding the API wallet's key. HALT is in place here (limits still run, nothing new opens). If it was not you, revoke "
-                   "the API wallet on app.hyperliquid.xyz now. To trade by hand without this, create state/mainnet/MANUAL first (it counts for 24 h).")
-        if len(new) > bare:
-            _alert(f"APEX MAINNET HALTED: {len(new) - bare} fill(s) on the account carry client ids this machine ({host_id()!r}) did not send: ANOTHER machine "
-                   "or an older copy of the loop may be trading this account. HALT is in place here (limits still run, nothing new opens). Stop the "
-                   "other loop, check the account, then lift HALT.")
-        return new
-    except Exception as e:                           # a read that failed finds nothing this pass; the next pass reads again
-        _foreign_check_ok(False, e)
-        return []
+            next_ok_ms = max(last_ok_ms, int(new_clean_ms), now_ms)
+            _foreign_check_ok(True, last_ok_ms=next_ok_ms)
+            return [], True
+        _foreign_check_ok(True, preserve_watermark=True)
+        _record_foreign_halt(new, known, now)
+        return new, True
+    except Exception as e:
+        _foreign_check_ok(False, e, preserve_watermark=True)
+        return [], False
 
 
-def _foreign_check_ok(ok: bool, e: Optional[BaseException] = None) -> None:
+def _record_foreign_halt(new: List[str], known: set, now: pd.Timestamp) -> None:
+    """Persist HALT + FOREIGN and alert owner for newly detected foreign fills."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not HALT.exists():
+        HALT.write_text(f"{now.isoformat()}Z orders this machine did not send on this account ({len(new)} fills: another loop's ids, or none)\n", encoding="utf-8")
+    _save(FOREIGN, {"cloids": sorted(known | set(new))[-500:], "last": now.isoformat(), "host": host_id()})
+    bare = sum(1 for c in new if c.startswith("no-id:"))
+    if bare:
+        _alert(f"APEX MAINNET HALTED: {bare} fill(s) on the account carry no client id while the loop is armed: an order placed by hand, or by "
+               "someone holding the API wallet's key. HALT is in place here (limits still run, nothing new opens). If it was not you, revoke "
+               "the API wallet on app.hyperliquid.xyz now. To trade by hand without this, create state/mainnet/MANUAL first (it counts for 24 h).")
+    if len(new) > bare:
+        _alert(f"APEX MAINNET HALTED: {len(new) - bare} fill(s) on the account carry client ids this machine ({host_id()!r}) did not send: ANOTHER machine "
+               "or an older copy of the loop may be trading this account. HALT is in place here (limits still run, nothing new opens). Stop the "
+               "other loop, check the account, then lift HALT.")
+
+
+def _foreign_check_ok(ok: bool, e: Optional[BaseException] = None, last_ok_ms: Optional[int] = None, preserve_watermark: bool = False) -> None:
     """Counts the passes in a row whose foreign-fill check could not run; from FOREIGN_FAIL_TELL on, the owner is told once (it was
-    silent: detection was off and nobody knew). Cleared when it runs again. Never raises."""
+    silent: detection was off and nobody knew). Cleared when it runs again. Preserves or advances last_ok_ms when E17 watermark is on. Never raises."""
     try:
-        n = 0 if ok else int(_load(FOREIGN_CHECK).get("fails") or 0) + 1
-        if ok and not FOREIGN_CHECK.exists():
+        prev = _load(FOREIGN_CHECK)
+        n = 0 if ok else int(prev.get("fails") or 0) + 1
+        kept_ms = last_ok_ms if last_ok_ms is not None else (prev.get("last_ok_ms") if preserve_watermark else None)
+        if ok and not FOREIGN_CHECK.exists() and kept_ms is None:
             _tell_once("foreign_check", "", "")
             return
-        _save(FOREIGN_CHECK, {"fails": n, **({"error": type(e).__name__} if e is not None else {})})
+        payload = {"fails": n, **({"error": type(e).__name__} if e is not None else {})}
+        if kept_ms is not None:
+            payload["last_ok_ms"] = int(kept_ms)
+        _save(FOREIGN_CHECK, payload)
         _tell_once("foreign_check", "failing" if n >= FOREIGN_FAIL_TELL else "",
                    f"APEX mainnet: for {n} passes in a row the check for another machine's orders on the account could not run "
                    f"({type(e).__name__ if e is not None else 'error'}), so a second loop trading this account would not be seen. The limits run as before; "
@@ -1802,12 +2074,22 @@ def _foreign_check_ok(ok: bool, e: Optional[BaseException] = None) -> None:
         pass
 
 
+def full_pass_minute(host: Optional[str] = None) -> int:
+    """Audit E10 (oms_switches.STAGGER_FULL_PASS): the UTC minute this host's hourly full pass becomes due. Off: LOOP_MINUTE (25).
+    On: deterministic per-host offset in [LOOP_MINUTE, LOOP_MINUTE + STAGGER_WINDOW_MIN) capped below close_timing.WAIT_UNTIL_MIN."""
+    from . import oms_switches as sw
+    if not sw.STAGGER_FULL_PASS:
+        return LOOP_MINUTE
+    span = max(1, int(sw.STAGGER_WINDOW_MIN))
+    return min(49, LOOP_MINUTE + (int(xs.host_tag(host), 16) % span))
+
+
 def full_due(now: pd.Timestamp) -> bool:
-    """The hour's full pass is due: at or after :LOOP_MINUTE (UTC) and none yet this hour. Until 2026-11-18 only the look at exactly :25
+    """The hour's full pass is due: at or after full_pass_minute() (UTC) and none yet this hour. Until 2026-11-18 only the look at exactly :25
     ran it (or a first start), so a pass that ran late past :29 skipped the hour's trading."""
     now = now.tz_convert("UTC") if now.tzinfo else now
     from ..fund import close_timing                # audit Y06, owner's switch only: not while the day's rebuild runs (to HH:50 at most)
-    return now.minute >= LOOP_MINUTE and _load(FULL_PASS).get("hour") != now.strftime("%Y-%m-%dT%H") and not close_timing.targets_pending(now)
+    return now.minute >= full_pass_minute() and _load(FULL_PASS).get("hour") != now.strftime("%Y-%m-%dT%H") and not close_timing.targets_pending(now)
 
 
 def mark_full(now: pd.Timestamp) -> None:

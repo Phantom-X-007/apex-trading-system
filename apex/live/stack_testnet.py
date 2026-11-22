@@ -398,9 +398,7 @@ def testnet_markets(post: Callable = requests.post) -> Set[str]:
 
 
 def _append(path: Path, rec: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, default=str) + "\n")
+    inflight.append_lines(path, [rec], sync=False)
 
 
 def _fill_line(runner_name: str, kind: str, coin: str, side: int, qty: float, mid: float, cloid: str, reduce_only: bool, ok: bool,
@@ -967,16 +965,41 @@ class StackTestnetVenue(Venue):
             _heartbeat()
 
     def _geared_submit(self, o: Order) -> Fill:
+        from . import oms_switches as sw
+        if sw.TESTNET_HALT_PER_ORDER and (self.state / "HALT").exists() and not o.reduce_only:
+            return Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
         if self.gear == 1.0 or not self.real_coin(o.coin):
             return self._submit(o)
         if not o.reduce_only:
-            share = self.real_margin_share()
-            if share is None or not math.isfinite(share) or share < 0 or share > REAL_MARGIN_MAX:
-                why = f"{GEAR_SKIP} {REAL_MARGIN_MAX:.0%} of equity" + ("" if share is None else f" ({share:.0%})")
-                _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side,
-                                                       "qty": o.qty * self.gear, "usd": round(abs(o.qty) * o.mid * self.gear, 2),
-                                                       "reduce_only": False, "why": why})
-                return Fill(o.coin, False, 0.0, None, why)
+            if sw.MARGIN_INCLUDE_ORDER:
+                reading = self._margin_reading()
+                g = _geared(o, self.gear)
+                sym = market_symbol(self.ex, o.coin)
+                try:
+                    est_amt = float(self.ex.amount_to_precision(sym, g.qty))
+                except Exception:
+                    est_amt = abs(g.qty)
+                if reading is None:
+                    share: Optional[float] = None
+                    add_share = float("inf")
+                else:
+                    lev = reading[2].get(o.coin, 1.0)
+                    share = reading[0] / reading[1] if reading[1] > 0 else float("inf")
+                    add_share = (est_amt * g.mid / lev) / reading[1] if reading[1] > 0 else float("inf")
+                if share is None or not math.isfinite(share) or share < 0 or not math.isfinite(add_share) or share + add_share > REAL_MARGIN_MAX:
+                    why = f"{GEAR_SKIP} {REAL_MARGIN_MAX:.0%} of equity" + ("" if share is None else f" ({share:.0%} + {add_share:.0%})")
+                    _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side,
+                                                           "qty": o.qty * self.gear, "usd": round(abs(o.qty) * o.mid * self.gear, 2),
+                                                           "reduce_only": False, "why": why})
+                    return Fill(o.coin, False, 0.0, None, why)
+            else:
+                share = self.real_margin_share()
+                if share is None or not math.isfinite(share) or share < 0 or share > REAL_MARGIN_MAX:
+                    why = f"{GEAR_SKIP} {REAL_MARGIN_MAX:.0%} of equity" + ("" if share is None else f" ({share:.0%})")
+                    _append(self.state.parent / SKIPPED, {"t": pd.Timestamp.now(tz="UTC").isoformat(), "coin": o.coin, "side": o.side,
+                                                           "qty": o.qty * self.gear, "usd": round(abs(o.qty) * o.mid * self.gear, 2),
+                                                           "reduce_only": False, "why": why})
+                    return Fill(o.coin, False, 0.0, None, why)
         f = self._submit(_geared(o, self.gear))
         return Fill(f.coin, f.ok, None if f.filled_qty is None else float(f.filled_qty) / self.gear, f.avg_px, f.error)
 
@@ -1118,6 +1141,7 @@ class StackTestnetVenue(Venue):
                 qty = float(self.ex.amount_to_precision(sym, abs(q)))
                 cid = RESTING_PREFIX + secrets.token_hex(12)
                 self.own(cid)
+                self.__dict__.setdefault("pass_owned_coins", set()).add(c)
                 self.guard()
                 self.intent([(cid, c, side, qty)])
                 try:
@@ -1196,6 +1220,7 @@ class StackTestnetVenue(Venue):
             else:
                 price = float(self.ex.price_to_precision(sym, o.mid))
                 self.own(o.cloid)
+                self.__dict__.setdefault("pass_owned_coins", set()).add(o.coin)
                 self.guard()
                 self.intent([(o.cloid, o.coin, o.side, amount)])
                 went = True
@@ -1286,7 +1311,11 @@ class StackTestnetVenue(Venue):
                 self._send_legs(orders, legs, out)
             legs.clear()
             read, added = False, 0.0
+        from . import oms_switches as sw
         for i, o in enumerate(orders):
+            if sw.TESTNET_HALT_PER_ORDER and (self.state / "HALT").exists() and not o.reduce_only:
+                out[i] = Fill(o.coin, False, error="halted: HALT refuses opening orders, reductions only")
+                continue
             if not self.real_coin(o.coin):                         # a paper shadow leg: filled now, as submit does
                 out[i] = self._submit(o)
                 continue
@@ -1296,10 +1325,20 @@ class StackTestnetVenue(Venue):
                 send()                                             # from the book its close has left
             if geared and not o.reduce_only:
                 share: Optional[float] = None
+                est_amt = abs(g.qty)
+                if sw.MARGIN_INCLUDE_ORDER:
+                    try:
+                        est_amt = float(self.ex.amount_to_precision(market_symbol(self.ex, o.coin), g.qty))
+                    except Exception:
+                        est_amt = abs(g.qty)
                 for _ in range(2):
                     if not read or reading is None:                # an unreadable account is read again for the next order, as in submit
                         reading, read = self._margin_reading(), True
-                    share = None if reading is None else ((reading[0] + added) / reading[1] if reading[1] > 0 else float("inf"))
+                    if reading is None:
+                        share = None
+                    else:
+                        order_margin = (est_amt * g.mid / reading[2].get(o.coin, 1.0)) if sw.MARGIN_INCLUDE_ORDER else 0.0
+                        share = (reading[0] + added + order_margin) / reading[1] if reading[1] > 0 else float("inf")
                     over = share is None or not math.isfinite(share) or share < 0 or share > REAL_MARGIN_MAX
                     if not over or not legs:
                         break
@@ -1413,6 +1452,7 @@ class StackTestnetVenue(Venue):
         one whose outcome is not established is a failed order under its owned client id, and is never sent again here."""
         started, t0 = time.monotonic(), int(time.time() * 1000) - 5_000
         self.own_many([l.order.cloid for _, l in legs])            # before the action goes, as own is before each order
+        self.__dict__.setdefault("pass_owned_coins", set()).update(l.order.coin for _, l in legs)
         self.intent([(l.order.cloid, l.order.coin, l.order.side, l.amount) for _, l in legs])
         results = send_batch(self.ex, [l for _, l in legs], self.guard, lambda body: _info(self._post, body), self.address)
         fees = self._fees([r.oid for r in results if r.state == LEG_FILLED and r.fee is None and r.oid], t0)
@@ -1469,6 +1509,7 @@ class RecordedSpot(hx.TestnetSpot):
                 err = band
             else:
                 self.stack.own(cloid)
+                self.stack.__dict__.setdefault("pass_owned_coins", set()).add(hx.HEDGE_COIN)
                 self.stack.guard()
                 self.stack.intent([(cloid, hx.SPOT_SYMBOL, side, amount)])
                 went = True
@@ -1519,7 +1560,20 @@ def check_owned(venue: StackTestnetVenue, spot, state: Path, cancel: bool = True
         return _check_owned(venue, spot, state, resting)
 
 
+def _bad_coins(held: Dict[str, float], exp: Dict[str, float], spot: float, exp_spot: float) -> Set[str]:
+    """Exact set of coins whose held and expected sizes disagree (for DST-1 late-fill retry)."""
+    coins: Set[str] = set()
+    for c in set(held) | set(exp):
+        h, e = float(held.get(c, 0.0)), float(exp.get(c, 0.0))
+        if abs(h - e) > 1e-9 + 1e-6 * max(abs(h), abs(e)):
+            coins.add(c)
+    if abs(spot - exp_spot) > 1e-6 + 1e-4 * max(abs(spot), abs(exp_spot)):
+        coins.add(hx.HEDGE_COIN)
+    return coins
+
+
 def _check_owned(venue: StackTestnetVenue, spot, state: Path, resting: bool) -> dict:
+    from . import oms_switches as sw
     o = hx._load(Path(state) / OWNED)
     _, held = venue.real_account()
     spot_held = spot.holding() if isinstance(spot, RecordedSpot) else 0.0
@@ -1529,6 +1583,12 @@ def _check_owned(venue: StackTestnetVenue, spot, state: Path, resting: bool) -> 
         raise Refused("account or ownership snapshot contains nonfinite positions")
     bad = _mismatch(held, exp, spot_held, exp_spot)
     seen = set(o.get("accounted_fill_ids") or [])
+    seen_times: Dict[str, int] = {}
+    for k, v in (o.get("accounted_fill_times") or {}).items():
+        try:
+            seen_times[str(k)] = int(v)
+        except (TypeError, ValueError):
+            pass
     at_ms = int(o.get("at_ms") or 0)
     if o.get("cloids"):
         ours = {str(c).lower() for c in o["cloids"]}
@@ -1546,7 +1606,9 @@ def _check_owned(venue: StackTestnetVenue, spot, state: Path, resting: bool) -> 
             if f.get("tid") is None or f.get("time") is None:
                 raise Refused("owned fill lacks stable identity/time; reconcile before resuming")
             identity = f"{f['coin']}:{f['tid']}"
-            at_ms = max(at_ms, int(f["time"]))
+            t_fill = int(f["time"])
+            at_ms = max(at_ms, t_fill)
+            seen_times[identity] = t_fill
             if identity in seen:
                 continue
             seen.add(identity)
@@ -1562,7 +1624,9 @@ def _check_owned(venue: StackTestnetVenue, spot, state: Path, resting: bool) -> 
                 exp[f["coin"]] = exp.get(f["coin"], 0.0) + sz
         bad = _mismatch(held, exp, spot_held, exp_spot)
     if bad:
-        raise Refused("the testnet account holds what this runner did not open: " + "; ".join(bad))
+        err = Refused("the testnet account holds what this runner did not open: " + "; ".join(bad))
+        err.mismatch_coins = _bad_coins(held, exp, spot_held, exp_spot)
+        raise err
     left = venue.ex.fetch_open_orders()
     if stops_on() or xs.status(state).get("resting"):               # the copy's own protective stops rest by design; anything else still refuses
         left = xs.foreign(left)
@@ -1570,6 +1634,12 @@ def _check_owned(venue: StackTestnetVenue, spot, state: Path, resting: bool) -> 
         left = [x for x in left if not is_resting_cloid(str(x.get("clientOrderId") or (x.get("info") or {}).get("cloid") or "").lower())]
     if left:
         raise Refused(f"the testnet account has {len(left)} open order(s), and this runner sends only orders that fill or cancel at once")
+    if sw.PRUNE_ACCOUNTED_FILLS and o.get("cloids") and at_ms > 0:
+        # OMS M6: drop fill ids strictly older than at_ms; keep >= at_ms because userFillsByTime startTime is inclusive.
+        kept = sorted(k for k in seen if seen_times.get(k, -1) >= at_ms)
+        return {"perp": dict(held), "spot": spot_held, "at_ms": at_ms,
+                "accounted_fill_ids": kept,
+                "accounted_fill_times": {k: seen_times[k] for k in kept if k in seen_times}}
     return {"perp": dict(held), "spot": spot_held, "at_ms": at_ms,
             "accounted_fill_ids": sorted(seen)}
 
@@ -1598,11 +1668,26 @@ def exch_stops(venue: StackTestnetVenue, state: Path, now: pd.Timestamp) -> Opti
     return out
 
 
-def save_owned(venue: StackTestnetVenue, spot, state: Path) -> None:
-    """What the account holds after this runner's cycle, all of it its own, as checked at the start."""
+def save_owned(venue: StackTestnetVenue, spot, state: Path, pause: Callable[[float], None] = time.sleep) -> None:
+    """What the account holds after this runner's cycle, all of it its own, as checked at the start.
+    DST-1 (oms_switches.OWNED_RETRY): when enabled, retry check_owned up to OWNED_RETRY_TRIES times (OWNED_RETRY_WAIT_S apart)
+    strictly when every mismatched coin had an owned cloid sent this pass (handles Hyperliquid fill-listing lag without ever
+    retrying on foreign coins or open orders)."""
+    from . import oms_switches as sw
     p = Path(state) / OWNED
     o = hx._load(p)
-    observed = check_owned(venue, spot, state, cancel=False)
+    sent_coins = set(getattr(venue, "pass_owned_coins", None) or ())
+    tries = (max(0, int(sw.OWNED_RETRY_TRIES)) + 1) if (sw.OWNED_RETRY and sent_coins) else 1
+    observed = None
+    for attempt in range(tries):
+        try:
+            observed = check_owned(venue, spot, state, cancel=False)
+            break
+        except Refused as e:
+            coins = getattr(e, "mismatch_coins", None)
+            if attempt + 1 >= tries or not coins or not coins.issubset(sent_coins):
+                raise
+            pause(float(sw.OWNED_RETRY_WAIT_S))
     o.update(observed)  # Persist precisely the reconciled observation; never adopt a later account read.
     o["at"] = pd.Timestamp.now(tz="UTC").isoformat()
     o["dexes"] = venue.dexes()

@@ -218,25 +218,96 @@ def save_daily(path: Path, new: pd.DataFrame) -> pd.DataFrame:
 
 
 # ------------------------------------------------------------------------------------------------ hedged carry
-def spot_markets(fetch: Callable) -> Dict[str, str]:
-    """Most traded USDC market of each spot token."""
-    spot, sctx = fetch({"type": "spotMetaAndAssetCtxs"})
+def _spot_markets_from(spot: dict, sctx: list) -> Tuple[Dict[str, str], Dict[str, float]]:
+    """(most traded USDC market of each spot token, {spot_token: mid/mark px from sctx})."""
     tok = {t["index"]: t["name"] for t in spot["tokens"]}
     vol = {x["coin"]: float(x.get("dayNtlVlm", 0)) for x in sctx}
+    px_by_mkt: Dict[str, float] = {}
+    for x in sctx:
+        raw_px = x.get("midPx") if x.get("midPx") is not None else x.get("markPx")
+        try:
+            v = float(raw_px)
+            if math.isfinite(v) and v > 0:
+                px_by_mkt[x["coin"]] = v
+        except (TypeError, ValueError):
+            pass
     best: Dict[str, str] = {}
     for u in spot["universe"]:
         if tok[u["tokens"][1]] == "USDC" and vol.get(u["name"], 0) > vol.get(best.get(tok[u["tokens"][0]], ""), -1):
             best[tok[u["tokens"][0]]] = u["name"]
-    return best
+    spot_mids = {t: px_by_mkt[m] for t, m in best.items() if m in px_by_mkt}
+    return best, spot_mids
+
+
+def spot_markets(fetch: Callable) -> Dict[str, str]:
+    """Most traded USDC market of each spot token."""
+    spot, sctx = fetch({"type": "spotMetaAndAssetCtxs"})
+    return _spot_markets_from(spot, sctx)[0]
+
+
+def canonical_spot_filter(
+    pairs: Dict[str, str],
+    fetch: Callable,
+    base_frames: Optional[Dict[str, pd.DataFrame]] = None,
+    *,
+    max_basis_abs: Optional[float] = None,
+    require_canonical: bool = True,
+) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, str]]:
+    """Audit S10: filter spot-perp pairs through apex.risk_guardrails.filter_canonical_spot_pairs to reject non-canonical
+    wrapped tokens (e.g. XMR1 Wagyu.xyz) and basis depegs. Returns (accepted_pairs, rejected_reasons, spot_market_map)."""
+    from ..live import oms_switches as sw
+    from ..risk_guardrails import filter_canonical_spot_pairs
+    spot, sctx = fetch({"type": "spotMetaAndAssetCtxs"})
+    market, spot_mids = _spot_markets_from(spot, sctx)
+    try:
+        all_mids = fetch({"type": "allMids"}) or {}
+    except Exception:
+        all_mids = {}
+    perp_mids: Dict[str, float] = {}
+    for perp, tok in pairs.items():
+        raw_p = all_mids.get(perp) if isinstance(all_mids, dict) else None
+        try:
+            pm = float(raw_p) if raw_p is not None else None
+        except (TypeError, ValueError):
+            pm = None
+        if (pm is None or not math.isfinite(pm) or pm <= 0) and base_frames and perp in base_frames and len(base_frames[perp]):
+            pm = float(base_frames[perp]["perp"].iloc[-1])
+        if pm is not None and math.isfinite(pm) and pm > 0:
+            perp_mids[perp] = pm
+        if tok not in spot_mids:
+            mkt = market.get(tok)
+            raw_s = all_mids.get(mkt) if (mkt and isinstance(all_mids, dict)) else None
+            try:
+                sm = float(raw_s) if raw_s is not None else None
+            except (TypeError, ValueError):
+                sm = None
+            if (sm is None or not math.isfinite(sm) or sm <= 0) and base_frames and perp in base_frames and len(base_frames[perp]):
+                sm = float(base_frames[perp]["spot"].iloc[-1])
+            if sm is not None and math.isfinite(sm) and sm > 0:
+                spot_mids[tok] = sm
+    cap = sw.SPOT_MAX_BASIS_ABS if max_basis_abs is None else float(max_basis_abs)
+    accepted, rejected = filter_canonical_spot_pairs(
+        pairs, spot, perp_mids, spot_mids, max_basis_abs=cap, require_canonical=require_canonical
+    )
+    return accepted, rejected, market
 
 
 def refresh_pairs(now_ms: int, fetch: Callable, root: Path = LIVE / "pairs") -> Dict[str, pd.DataFrame]:
     """The research files extended with recent days, so positions on the first forward day are what the rules would really hold."""
-    market = spot_markets(fetch)
+    from ..live import oms_switches as sw
     base = load_pairs(quiet=True)
+    if sw.CANONICAL_SPOT_ONLY:
+        pair_map = {perp: PAIRS[perp] for perp in base if perp in PAIRS}
+        accepted, _, market = canonical_spot_filter(pair_map, fetch, base)
+        allowed = set(accepted)
+    else:
+        market = spot_markets(fetch)
+        allowed = set(base)
     start = int((pd.Timestamp(now_ms, unit="ms") - pd.Timedelta(days=30)).timestamp() * 1000)
     out = {}
     for perp, old in base.items():
+        if perp not in allowed:
+            continue
         tok = PAIRS[perp]
         sp = _merge(root / f"{tok}_spot.parquet", _candles(market[tok], start, now_ms, fetch))
         pp = _merge(root / f"{perp}_perp.parquet", _candles(perp, start, now_ms, fetch))
@@ -755,14 +826,23 @@ def core_targets(w_last: pd.Series, scale: float, hype_on: bool, as_of: str) -> 
             "hype_sleeve": {"spot_HYPE": round(hedge, 5), "perp_HYPE": round(-hedge, 5)}, "note": "Fractions of capital. Paper only, no orders."}
 
 
+_ORIG_PATH_REPLACE = Path.replace
+
+
 def save_targets(path: Path, targets: dict) -> None:
-    """Whole or not at all: the runner reads this file, and a crash or a killed score must not leave half of it behind."""
+    """Whole or not at all: the runner reads this file, and a crash or a killed score must not leave half of it behind.
+    Uses fsutil.replace_retry on Windows so transient reader locks (e.g. Control Center) never abort the write."""
+    from ..fsutil import replace_retry
+    path = Path(path)
     tmp = path.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(targets, indent=1))
         f.flush()
         os.fsync(f.fileno())
-    tmp.replace(path)
+    if Path.replace is _ORIG_PATH_REPLACE:
+        replace_retry(tmp, path)
+    else:
+        tmp.replace(path)
 
 
 def due(state: Path = STATE, now: Optional[pd.Timestamp] = None) -> bool:
