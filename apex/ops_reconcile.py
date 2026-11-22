@@ -50,7 +50,10 @@ SEVERITY_RANK: Dict[str, int] = {
 
 BREAK_POSITION_DRIFT = "BREAK_POSITION_DRIFT"
 BREAK_ORPHAN_EXCHANGE_ORDER = "BREAK_ORPHAN_EXCHANGE_ORDER"
+BREAK_OPEN_ORDER_TERMS_MISMATCH = "OPEN_ORDER_TERMS_MISMATCH"
 BREAK_MISSING_FILL = "BREAK_MISSING_FILL"
+BREAK_FILL_SYMBOL_MISMATCH = "FILL_SYMBOL_MISMATCH"
+BREAK_FILL_ORDER_ID_MISMATCH = "FILL_ORDER_ID_MISMATCH"
 BREAK_DUPLICATE_FILL = "BREAK_DUPLICATE_FILL"
 BREAK_FUNDING_MISMATCH = "BREAK_FUNDING_MISMATCH"
 BREAK_FEE_OVERCHARGE = "BREAK_FEE_OVERCHARGE"
@@ -60,7 +63,10 @@ BREAK_PNL_RESIDUAL = "BREAK_PNL_RESIDUAL"
 ALL_BREAK_CODES: Tuple[str, ...] = (
     BREAK_POSITION_DRIFT,
     BREAK_ORPHAN_EXCHANGE_ORDER,
+    BREAK_OPEN_ORDER_TERMS_MISMATCH,
     BREAK_MISSING_FILL,
+    BREAK_FILL_SYMBOL_MISMATCH,
+    BREAK_FILL_ORDER_ID_MISMATCH,
     BREAK_DUPLICATE_FILL,
     BREAK_FUNDING_MISMATCH,
     BREAK_FEE_OVERCHARGE,
@@ -194,6 +200,10 @@ def _clean_str(value: Any, default: str = "") -> str:
 
 def _norm_cloid(value: Any) -> str:
     return _clean_str(value).lower()
+
+
+def _canonical_symbol(value: Any) -> str:
+    return _clean_str(value).upper()
 
 
 def _parse_side_sign(value: Any, field_name: str = "side") -> int:
@@ -980,30 +990,9 @@ def reconcile_orders_and_fills(
 
     breaks: List[ReconcileBreak] = []
 
-    # ---- 1. Index internal orders by (venue, cloid) and (venue, oid)
-    internal_by_cloid: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    internal_by_oid: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for idx, raw in enumerate(internal_orders):
+    def _parse_open_order(raw: Mapping[str, Any], source: str, idx: int) -> Dict[str, Any]:
         if not isinstance(raw, Mapping):
-            raise ValueError(f"internal_orders[{idx}]: expected mapping, got {type(raw).__name__}")
-        venue = _clean_str(raw.get("venue"), "default")
-        _, raw_cid = _first_present(raw, ("cloid", "client_order_id", "client_id"))
-        cid = _norm_cloid(raw_cid)
-        _, raw_oid = _first_present(raw, ("oid", "order_id", "exchange_order_id", "venue_order_id"))
-        oid = _clean_str(raw_oid)
-        status = _clean_str(raw.get("status"), "open").lower()
-        info = {"cloid": cid, "oid": oid, "status": status, "venue": venue}
-        if cid:
-            internal_by_cloid[(venue, cid)] = info
-        if oid:
-            internal_by_oid[(venue, oid)] = info
-
-    # ---- 2. Detect orphan exchange open orders
-    orphan_count = 0
-    matched_open_orders = 0
-    for idx, raw in enumerate(exchange_open_orders):
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"exchange_open_orders[{idx}]: expected mapping, got {type(raw).__name__}")
+            raise ValueError(f"{source}[{idx}]: expected mapping, got {type(raw).__name__}")
         venue = _clean_str(raw.get("venue"), "default")
         _, raw_sym = _first_present(raw, ("symbol", "coin"))
         symbol = _clean_str(raw_sym)
@@ -1011,11 +1000,95 @@ def reconcile_orders_and_fills(
         cid = _norm_cloid(raw_cid)
         _, raw_oid = _first_present(raw, ("oid", "order_id", "exchange_order_id", "venue_order_id"))
         oid = _clean_str(raw_oid)
-        found_qty, raw_qty = _first_present(raw, ("remaining_qty", "qty", "sz", "size"))
-        qty = abs(_to_decimal(raw_qty, f"exchange_open_orders[{idx}].qty")) if found_qty else _ZERO
-        found_px, raw_px = _first_present(raw, ("price", "px", "limit_px"))
-        px = _to_non_negative_decimal(raw_px, f"exchange_open_orders[{idx}].price") if found_px else _ZERO
-        notional = (qty * px) if (found_qty and found_px) else None
+        status = _clean_str(raw.get("status"), "open").lower()
+
+        has_side, raw_side = _first_present(raw, ("side",))
+        side_sign: Optional[int] = _parse_side_sign(raw_side, f"{source}[{idx}].side") if has_side else None
+
+        found_rem, raw_rem = _first_present(raw, ("remaining_qty", "open_qty", "leaves_qty"))
+        if found_rem:
+            qty: Optional[Decimal] = abs(_to_decimal(raw_rem, f"{source}[{idx}].remaining_qty"))
+        else:
+            found_qty, raw_qty = _first_present(raw, ("qty", "sz", "size"))
+            if found_qty:
+                base_qty = abs(_to_decimal(raw_qty, f"{source}[{idx}].qty"))
+                found_filled, raw_filled = _first_present(raw, ("filled_qty", "cum_filled_qty"))
+                if found_filled:
+                    filled_q = _to_non_negative_decimal(raw_filled, f"{source}[{idx}].filled_qty")
+                    qty = max(_ZERO, base_qty - filled_q)
+                else:
+                    qty = base_qty
+            else:
+                qty = None
+
+        found_px, raw_px = _first_present(raw, ("price", "px", "limit_px", "limit_price"))
+        px: Optional[Decimal] = (
+            _to_non_negative_decimal(raw_px, f"{source}[{idx}].price") if found_px else None
+        )
+        notional: Optional[Decimal] = (qty * px) if (qty is not None and px is not None) else None
+
+        return {
+            "canonical_symbol": _canonical_symbol(symbol),
+            "cloid": cid,
+            "notional_usd": notional,
+            "oid": oid,
+            "price": px,
+            "qty": qty,
+            "side_sign": side_sign,
+            "status": status,
+            "symbol": symbol,
+            "venue": venue,
+        }
+
+    def _merge_internal_order(prev: Optional[Dict[str, Any]], curr: Dict[str, Any]) -> Dict[str, Any]:
+        if prev is None:
+            return curr
+        merged = dict(prev)
+        merged["status"] = curr["status"]
+        merged["venue"] = curr["venue"]
+        for key in ("cloid", "oid", "symbol", "canonical_symbol"):
+            if curr[key]:
+                merged[key] = curr[key]
+        for key in ("side_sign", "qty", "price"):
+            if curr[key] is not None:
+                merged[key] = curr[key]
+        merged["notional_usd"] = (
+            merged["qty"] * merged["price"]
+            if (merged["qty"] is not None and merged["price"] is not None)
+            else None
+        )
+        return merged
+
+    # ---- 1. Index internal orders by (venue, cloid) and (venue, oid) retaining full economic terms
+    internal_by_cloid: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    internal_by_oid: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for idx, raw in enumerate(internal_orders):
+        info = _parse_open_order(raw, "internal_orders", idx)
+        venue = info["venue"]
+        cid = info["cloid"]
+        oid = info["oid"]
+        if cid:
+            merged = _merge_internal_order(internal_by_cloid.get((venue, cid)), info)
+            internal_by_cloid[(venue, cid)] = merged
+            if merged["oid"]:
+                internal_by_oid[(venue, merged["oid"])] = merged
+        elif oid:
+            merged = _merge_internal_order(internal_by_oid.get((venue, oid)), info)
+            internal_by_oid[(venue, oid)] = merged
+
+    # ---- 2. Detect orphan exchange open orders & verify working-order economic terms (W2-22)
+    orphan_count = 0
+    open_order_mismatch_count = 0
+    matched_open_orders = 0
+    for idx, raw in enumerate(exchange_open_orders):
+        ex_ord = _parse_open_order(raw, "exchange_open_orders", idx)
+        venue = ex_ord["venue"]
+        symbol = ex_ord["symbol"]
+        cid = ex_ord["cloid"]
+        oid = ex_ord["oid"]
+        qty = ex_ord["qty"]
+        px = ex_ord["price"]
+        notional = ex_ord["notional_usd"]
 
         matched_internal = internal_by_cloid.get((venue, cid)) if cid else None
         if matched_internal is None and oid and not cid:
@@ -1042,7 +1115,7 @@ def reconcile_orders_and_fills(
                     symbol=symbol,
                     client_order_id=cid,
                     exchange_order_id=oid,
-                    qty_diff=_dec_to_float(qty) if found_qty else None,
+                    qty_diff=_dec_to_float(qty) if qty is not None else None,
                     usd_diff=_dec_to_float(notional) if notional is not None else None,
                     message=(
                         f"{venue}:{symbol or '?'} orphan resting exchange order "
@@ -1050,14 +1123,133 @@ def reconcile_orders_and_fills(
                     ),
                     details={
                         "notional_usd": None if notional is None else _dec_to_float(notional),
-                        "price": _dec_to_float(px) if found_px else None,
-                        "qty": _dec_to_float(qty) if found_qty else None,
+                        "price": None if px is None else _dec_to_float(px),
+                        "qty": None if qty is None else _dec_to_float(qty),
                         "reason": orphan_reason,
                     },
                 )
             )
         else:
-            matched_open_orders += 1
+            assert matched_internal is not None
+            int_sym_canon = matched_internal["canonical_symbol"]
+            ex_sym_canon = ex_ord["canonical_symbol"]
+            int_side = matched_internal["side_sign"]
+            ex_side = ex_ord["side_sign"]
+            int_qty = matched_internal["qty"]
+            int_px = matched_internal["price"]
+            int_oid = matched_internal["oid"]
+            int_notional = matched_internal["notional_usd"]
+
+            mismatched_fields: List[str] = []
+            symbol_mismatch = bool(int_sym_canon and (not ex_sym_canon or int_sym_canon != ex_sym_canon))
+            if symbol_mismatch:
+                mismatched_fields.append("symbol")
+
+            side_mismatch = bool(int_side is not None and (ex_side is None or int_side != ex_side))
+            if side_mismatch:
+                mismatched_fields.append("side")
+
+            qty_diff_d: Optional[Decimal] = None
+            qty_mismatch = False
+            if int_qty is not None:
+                if qty is None:
+                    qty_mismatch = True
+                    mismatched_fields.append("remaining_qty")
+                else:
+                    qty_diff_d = qty - int_qty
+                    if abs(qty_diff_d) > qty_tol_d:
+                        qty_mismatch = True
+                        mismatched_fields.append("remaining_qty")
+
+            px_diff_d: Optional[Decimal] = None
+            price_mismatch = False
+            if int_px is not None:
+                if px is None:
+                    price_mismatch = True
+                    mismatched_fields.append("price")
+                else:
+                    px_scale = max(_ONE, abs(px), abs(int_px))
+                    px_diff_d = px - int_px
+                    if abs(px_diff_d) > _PX_REL_TOL * px_scale:
+                        price_mismatch = True
+                        mismatched_fields.append("price")
+
+            oid_mismatch = bool(int_oid and oid and int_oid != oid)
+            if oid_mismatch:
+                mismatched_fields.append("order_id")
+
+            if mismatched_fields:
+                open_order_mismatch_count += 1
+                usd_diff_d: Optional[Decimal] = None
+                if notional is not None and int_notional is not None:
+                    if symbol_mismatch or side_mismatch:
+                        usd_diff_d = notional + int_notional
+                    else:
+                        usd_diff_d = notional - int_notional
+                elif notional is not None:
+                    usd_diff_d = notional
+                elif int_notional is not None:
+                    usd_diff_d = -int_notional
+
+                abs_usd_diff = abs(usd_diff_d) if usd_diff_d is not None else None
+                qty_oversize = bool(qty_mismatch and (qty is None or (int_qty is not None and qty > int_qty + qty_tol_d)))
+                sev = (
+                    SEVERITY_CRITICAL
+                    if (
+                        symbol_mismatch
+                        or side_mismatch
+                        or price_mismatch
+                        or oid_mismatch
+                        or qty_oversize
+                        or abs_usd_diff is None
+                        or abs_usd_diff > crit_orphan_usd_d
+                    )
+                    else SEVERITY_WARN
+                )
+                int_side_lbl = None if int_side is None else ("buy" if int_side > 0 else "sell")
+                ex_side_lbl = None if ex_side is None else ("buy" if ex_side > 0 else "sell")
+                breaks.append(
+                    ReconcileBreak(
+                        code=BREAK_OPEN_ORDER_TERMS_MISMATCH,
+                        severity=sev,
+                        venue=venue,
+                        symbol=symbol or matched_internal["symbol"],
+                        client_order_id=cid or matched_internal["cloid"],
+                        exchange_order_id=oid or int_oid,
+                        qty_diff=None if qty_diff_d is None else _dec_to_float(qty_diff_d),
+                        usd_diff=None if usd_diff_d is None else _dec_to_float(usd_diff_d),
+                        message=(
+                            f"{venue}:{symbol or matched_internal['symbol'] or '?'} working order terms mismatch "
+                            f"on cloid={cid or matched_internal['cloid'] or 'NONE'} "
+                            f"fields={','.join(mismatched_fields)} "
+                            f"(internal={matched_internal['symbol'] or '?'} {int_side_lbl or '?'} "
+                            f"qty={int_qty} px={int_px} vs exchange={symbol or '?'} {ex_side_lbl or '?'} "
+                            f"qty={qty} px={px})"
+                        ),
+                        details={
+                            "exchange_notional_usd": None if notional is None else _dec_to_float(notional),
+                            "exchange_oid": oid,
+                            "exchange_price": None if px is None else _dec_to_float(px),
+                            "exchange_qty": None if qty is None else _dec_to_float(qty),
+                            "exchange_side": ex_side_lbl,
+                            "exchange_symbol": symbol,
+                            "internal_notional_usd": None if int_notional is None else _dec_to_float(int_notional),
+                            "internal_oid": int_oid,
+                            "internal_price": None if int_px is None else _dec_to_float(int_px),
+                            "internal_qty": None if int_qty is None else _dec_to_float(int_qty),
+                            "internal_side": int_side_lbl,
+                            "internal_symbol": matched_internal["symbol"],
+                            "mismatched_fields": mismatched_fields,
+                            "oid_mismatch": oid_mismatch,
+                            "price_mismatch": price_mismatch,
+                            "qty_mismatch": qty_mismatch,
+                            "side_mismatch": side_mismatch,
+                            "symbol_mismatch": symbol_mismatch,
+                        },
+                    )
+                )
+            else:
+                matched_open_orders += 1
 
     # ---- 3. Parse fills & detect duplicate fill IDs
     int_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -1116,10 +1308,12 @@ def reconcile_orders_and_fills(
                 )
             )
 
-    # ---- 4. Missing fills & attribute mismatches
+    # ---- 4. Missing fills, symbol/order association & attribute mismatches (W2-23)
     missing_in_internal = 0
     missing_on_exchange = 0
     fill_mismatch_count = 0
+    fill_symbol_mismatch_count = 0
+    fill_order_id_mismatch_count = 0
     matched_fills = 0
     total_missing_fill_usd = _ZERO
 
@@ -1191,14 +1385,84 @@ def reconcile_orders_and_fills(
         else:
             ex_rec = exch_by_key[key]
             in_rec = int_by_key[key]
+            ex_sym_canon = _canonical_symbol(ex_rec["symbol"])
+            in_sym_canon = _canonical_symbol(in_rec["symbol"])
+            symbol_mismatch = (not ex_sym_canon) or (not in_sym_canon) or (ex_sym_canon != in_sym_canon)
+            cloid_mismatch = bool(ex_rec["cloid"] and in_rec["cloid"] and ex_rec["cloid"] != in_rec["cloid"])
+            oid_mismatch = bool(ex_rec["oid"] and in_rec["oid"] and ex_rec["oid"] != in_rec["oid"])
+            order_id_mismatch = cloid_mismatch or oid_mismatch
+
             q_diff = ex_rec["qty"] - in_rec["qty"]
             px_scale = max(_ONE, abs(ex_rec["price"]), abs(in_rec["price"]))
             px_diff = ex_rec["price"] - in_rec["price"]
             side_mismatch = ex_rec["side_sign"] != in_rec["side_sign"]
-            if abs(q_diff) > qty_tol_d or abs(px_diff) > _PX_REL_TOL * px_scale or side_mismatch:
-                fill_mismatch_count += 1
+            attr_mismatch = abs(q_diff) > qty_tol_d or abs(px_diff) > _PX_REL_TOL * px_scale or side_mismatch
+
+            if symbol_mismatch:
+                fill_symbol_mismatch_count += 1
+                gross_err_usd = ex_rec["notional_usd"] + in_rec["notional_usd"]
+                total_missing_fill_usd += gross_err_usd
+                breaks.append(
+                    ReconcileBreak(
+                        code=BREAK_FILL_SYMBOL_MISMATCH,
+                        severity=SEVERITY_CRITICAL,
+                        venue=ex_rec["venue"],
+                        symbol=ex_rec["symbol"] or in_rec["symbol"],
+                        client_order_id=ex_rec["cloid"] or in_rec["cloid"],
+                        exchange_order_id=ex_rec["oid"] or in_rec["oid"],
+                        fill_id=ex_rec["fill_id"],
+                        qty_diff=_dec_to_float(q_diff),
+                        usd_diff=_dec_to_float(gross_err_usd),
+                        message=(
+                            f"{ex_rec['venue']} fill {ex_rec['fill_id']} symbol mismatch: "
+                            f"exchange={ex_rec['symbol'] or 'MISSING'} vs internal={in_rec['symbol'] or 'MISSING'}"
+                        ),
+                        details={
+                            "direction": "fill_symbol_mismatch",
+                            "exchange_canonical_symbol": ex_sym_canon,
+                            "exchange_notional_usd": _dec_to_float(ex_rec["notional_usd"]),
+                            "exchange_symbol": ex_rec["symbol"],
+                            "internal_canonical_symbol": in_sym_canon,
+                            "internal_notional_usd": _dec_to_float(in_rec["notional_usd"]),
+                            "internal_symbol": in_rec["symbol"],
+                        },
+                    )
+                )
+
+            if order_id_mismatch:
+                fill_order_id_mismatch_count += 1
+                breaks.append(
+                    ReconcileBreak(
+                        code=BREAK_FILL_ORDER_ID_MISMATCH,
+                        severity=SEVERITY_CRITICAL,
+                        venue=ex_rec["venue"],
+                        symbol=ex_rec["symbol"] or in_rec["symbol"],
+                        client_order_id=ex_rec["cloid"] or in_rec["cloid"],
+                        exchange_order_id=ex_rec["oid"] or in_rec["oid"],
+                        fill_id=ex_rec["fill_id"],
+                        usd_diff=_dec_to_float(max(ex_rec["notional_usd"], in_rec["notional_usd"])),
+                        message=(
+                            f"{ex_rec['venue']}:{ex_rec['symbol'] or in_rec['symbol']} fill {ex_rec['fill_id']} "
+                            f"order association mismatch (exchange cloid={ex_rec['cloid'] or 'NONE'} "
+                            f"oid={ex_rec['oid'] or 'NONE'} vs internal cloid={in_rec['cloid'] or 'NONE'} "
+                            f"oid={in_rec['oid'] or 'NONE'})"
+                        ),
+                        details={
+                            "cloid_mismatch": cloid_mismatch,
+                            "direction": "fill_order_id_mismatch",
+                            "exchange_cloid": ex_rec["cloid"],
+                            "exchange_oid": ex_rec["oid"],
+                            "internal_cloid": in_rec["cloid"],
+                            "internal_oid": in_rec["oid"],
+                            "oid_mismatch": oid_mismatch,
+                        },
+                    )
+                )
+
+            if attr_mismatch:
                 ntl_diff = abs(ex_rec["notional_usd"] - in_rec["notional_usd"])
-                total_missing_fill_usd += ntl_diff
+                if not symbol_mismatch:
+                    total_missing_fill_usd += ntl_diff
                 sev = SEVERITY_CRITICAL if (ntl_diff > crit_missing_usd_d or side_mismatch) else SEVERITY_WARN
                 breaks.append(
                     ReconcileBreak(
@@ -1226,6 +1490,9 @@ def reconcile_orders_and_fills(
                         },
                     )
                 )
+
+            if symbol_mismatch or order_id_mismatch or attr_mismatch:
+                fill_mismatch_count += 1
             else:
                 matched_fills += 1
 
@@ -1266,7 +1533,12 @@ def reconcile_orders_and_fills(
             fee_schedule_bp, ex_rec["venue"], ex_rec["symbol"], ex_rec["liquidity"]
         )
         fee_source = "fee_schedule_bp"
-        if expected_bp is None and key in int_by_key and int_by_key[key]["fee_usd"] is not None:
+        if (
+            expected_bp is None
+            and key in int_by_key
+            and int_by_key[key]["fee_usd"] is not None
+            and _canonical_symbol(int_by_key[key]["symbol"]) == _canonical_symbol(ex_rec["symbol"])
+        ):
             in_fee = int_by_key[key]["fee_usd"]
             assert in_fee is not None
             expected_bp = (in_fee / ntl) * _TEN_THOUSAND
@@ -1330,12 +1602,15 @@ def reconcile_orders_and_fills(
         "fee_overcharge_count": fee_overcharge_count,
         "fees_checked": fees_checked,
         "fill_mismatch_count": fill_mismatch_count,
+        "fill_order_id_mismatch_count": fill_order_id_mismatch_count,
+        "fill_symbol_mismatch_count": fill_symbol_mismatch_count,
         "internal_fills_unique": len(int_by_key),
         "internal_orders_indexed": len(internal_orders),
         "matched_fills": matched_fills,
         "matched_open_orders": matched_open_orders,
         "missing_in_internal_count": missing_in_internal,
         "missing_on_exchange_count": missing_on_exchange,
+        "open_order_mismatch_count": open_order_mismatch_count,
         "orphan_exchange_order_count": orphan_count,
         "total_fee_overcharge_usd": _dec_to_float(total_fee_overcharge_usd),
         "total_missing_fill_usd": _dec_to_float(total_missing_fill_usd),
@@ -1349,6 +1624,7 @@ def reconcile_orders_and_fills(
     else:
         summary = (
             f"Orders & Fills {status}: {orphan_count} orphan order(s), "
+            f"{open_order_mismatch_count} mismatched open order(s), "
             f"{missing_in_internal + missing_on_exchange + fill_mismatch_count} missing/mismatched fill(s), "
             f"{duplicate_fill_count} duplicate fill ID(s), {fee_overcharge_count} fee overcharge(s)."
         )
