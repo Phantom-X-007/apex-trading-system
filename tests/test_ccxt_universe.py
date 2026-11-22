@@ -635,3 +635,215 @@ def test_ast_static_security_audit_no_withdrawals_or_hardcoded_keys():
     assert sig.parameters["allow_live"].default is False
     assert sig.parameters["non_withdrawal_verified"].default is False
     assert cu.CCXT_QUIET == {"builderFee": False, "refSet": True}
+
+
+# ------------------------------------------------------------------------------------------------ 9. all-verticals & go-live preflight
+def test_all_verticals_classification_and_filtering_offline(monkeypatch):
+    """Verify all 5 verticals (spot, perp, future, option, dex) across all 110 CCXT venues with zero network."""
+    def _block_network(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("Network call attempted!")
+
+    monkeypatch.setattr(socket, "create_connection", _block_network)
+    monkeypatch.setattr(socket.socket, "connect", _block_network)
+
+    venues = cu.discover_ccxt_venues()
+    matrix = cu.vertical_matrix(venues)
+    assert set(matrix.keys()) == set(cu.ALL_VERTICALS)
+    assert matrix["spot"]["count"] >= 80
+    assert matrix["perp"]["count"] >= 45
+    assert matrix["future"]["count"] >= 15
+    assert matrix["option"]["count"] >= 5
+    assert matrix["dex"]["count"] >= 10
+
+    # Alias 'swap' maps cleanly to 'perp'
+    tier1_perps = cu.filter_venues_by_vertical(venues, "swap", tier_max=1, require_order_path=True, require_l2=True)
+    assert "binance" in tier1_perps and "hyperliquid" in tier1_perps and "okx" in tier1_perps
+    options_venues = cu.filter_venues_by_vertical(venues, "option", tier_max=1)
+    assert "deribit" in options_venues and "okx" in options_venues
+    dex_venues = cu.filter_venues_by_vertical(venues, "dex")
+    assert "hyperliquid" in dex_venues and "dydx" in dex_venues and "paradex" in dex_venues
+
+    with pytest.raises(ValueError):
+        cu.filter_venues_by_vertical(venues, "invalid_vertical")
+
+
+def test_cross_venue_funding_normalizer_honors_distinct_clocks(tmp_path):
+    """GROUND_TRUTH §1.2: 1h HL vs 4h Kraken vs 8h Binance must annualize on each venue's own clock."""
+    ex_hl = cu.FakeCcxtExchange("hyperliquid")
+    ex_hl.set_funding_rate("BTC/USDC:USDC", 0.0001, interval_h=1)        # 0.0001 * 24 * 365 = 0.876 (87.6% APR)
+    ex_bn = cu.FakeCcxtExchange("binance")
+    ex_bn.set_funding_rate("BTC/USDT:USDT", 0.0002, interval_h=8)        # 0.0002 * 3 * 365 = 0.219 (21.9% APR)
+    ex_kr = cu.FakeCcxtExchange("kraken")
+    ex_kr.set_funding_rate("BTC/USD:USD", -0.00005, interval_h=4)        # -0.00005 * 6 * 365 = -0.1095 (-10.95% APR)
+
+    adapters = [
+        cu.UniversalCcxtAdapter(ex_hl, cu.UniversalSentJournal(tmp_path / "f_hl.jsonl")),
+        cu.UniversalCcxtAdapter(ex_bn, cu.UniversalSentJournal(tmp_path / "f_bn.jsonl")),
+        cu.UniversalCcxtAdapter(ex_kr, cu.UniversalSentJournal(tmp_path / "f_kr.jsonl")),
+    ]
+    scan = cu.scan_cross_venue_funding(adapters, "BTC", maker=False, hold_days=30.0)
+    assert scan["errors"] == {}
+    assert scan["per_venue"]["hyperliquid"]["annualised_apr"] == pytest.approx(vp.annualised(0.0001, 1), abs=1e-6)
+    assert scan["per_venue"]["binance"]["annualised_apr"] == pytest.approx(vp.annualised(0.0002, 8), abs=1e-6)
+    assert scan["per_venue"]["kraken"]["annualised_apr"] == pytest.approx(vp.annualised(-0.00005, 4), abs=1e-6)
+
+    # Best carry pair: short Hyperliquid (highest APR even though raw 0.0001 < Binance raw 0.0002!), long Kraken
+    best = scan["best_pair"]
+    assert best is not None
+    assert best["short_venue"] == "hyperliquid"
+    assert best["long_venue"] == "kraken"
+    expected_gross = vp.funding_gap(0.0001, 1, -0.00005, 4)
+    assert best["gross_gap_apr"] == pytest.approx(expected_gross, abs=1e-6)
+    assert best["net_gap_apr"] < best["gross_gap_apr"]
+
+
+def test_cross_venue_l2_quote_scanner_vwap_and_stale_filtering(tmp_path):
+    """Finite-depth L2 scanner excludes stale/crossed/HALTED venues and computes fee-adjusted VWAP edge."""
+    ex_cheap = cu.FakeCcxtExchange("binance")
+    ex_cheap.set_mid_price("BTC/USDT:USDT", 65_000.0)
+    ex_rich = cu.FakeCcxtExchange("bybit")
+    ex_rich.set_mid_price("BTC/USDT:USDT", 65_250.0)
+    ex_stale = cu.FakeCcxtExchange("okx")
+    ex_stale.set_mid_price("BTC/USDT:USDT", 64_000.0)   # tempting fake price, but STALE!
+    ex_stale.set_book_age_offset_ms(60_000)
+    ex_halted = cu.FakeCcxtExchange("gate")
+    ex_halted.set_mid_price("BTC/USDT:USDT", 66_000.0)  # tempting fake price, but HALTED!
+
+    ad_cheap = cu.UniversalCcxtAdapter(ex_cheap, cu.UniversalSentJournal(tmp_path / "q1.jsonl"))
+    ad_rich = cu.UniversalCcxtAdapter(ex_rich, cu.UniversalSentJournal(tmp_path / "q2.jsonl"))
+    ad_stale = cu.UniversalCcxtAdapter(ex_stale, cu.UniversalSentJournal(tmp_path / "q3.jsonl"), max_book_age_ms=10_000)
+    ad_halted = cu.UniversalCcxtAdapter(ex_halted, cu.UniversalSentJournal(tmp_path / "q4.jsonl"))
+    ad_halted.set_health(vs.VenueHealth.HALTED, "operator_halt")
+
+    res = cu.scan_cross_venue_quotes([ad_cheap, ad_rich, ad_stale, ad_halted], "BTC", qty=1.0)
+    assert "okx" in res["excluded"] and "stale" in res["excluded"]["okx"]
+    assert "gate" in res["excluded"] and "halted" in res["excluded"]["gate"]
+    assert res["best_buy_venue"] == "binance"
+    assert res["best_sell_venue"] == "bybit"
+    assert res["net_arb_spread_bp"] is not None and res["net_arb_spread_bp"] > 15.0
+    # Verify effective prices include fees & spread (no mid fill)
+    assert res["quotes"]["binance"]["effective_buy_px"] > 65_000.0
+    assert res["quotes"]["bybit"]["effective_sell_px"] < 65_250.0
+
+
+def test_live_readiness_preflight_gate_blocks_unsafe_and_passes_clean(tmp_path):
+    """9-point read-only go-live preflight catches every safety blocker and passes only a clean venue."""
+    # 1. Clean Binance venue with non-withdrawal + IP allow-list confirmed
+    ex_ok = cu.FakeCcxtExchange("binance", api_key_permissions={"withdraw": False, "ip_restricted": True, "trade": True})
+    ad_ok = cu.UniversalCcxtAdapter(ex_ok, cu.UniversalSentJournal(tmp_path / "pf_ok.jsonl"))
+    rep_ok = cu.evaluate_live_readiness(ad_ok, probe_symbol="BTC")
+    assert rep_ok.ready_for_live is True
+    assert rep_ok.blockers == ()
+    assert any("unverified" in w for w in rep_ok.warnings)  # Binance fees unverified surfaced loudly!
+
+    # Strict verified-profile mode blocks until all profile fields verified
+    rep_strict = cu.evaluate_live_readiness(ad_ok, probe_symbol="BTC", require_verified_profile=True)
+    assert rep_strict.ready_for_live is False
+
+    # 2. Withdrawal-enabled key -> HARD BLOCKER
+    ex_wd = cu.FakeCcxtExchange("binance", api_key_permissions={"withdraw": True, "ip_restricted": True})
+    ad_wd = cu.UniversalCcxtAdapter(ex_wd, cu.UniversalSentJournal(tmp_path / "pf_wd.jsonl"))
+    rep_wd = cu.evaluate_live_readiness(ad_wd)
+    assert rep_wd.ready_for_live is False
+    assert any("non_withdrawal_key" in b for b in rep_wd.blockers)
+
+    # 3. Missing IP allow-list on CEX -> HARD BLOCKER
+    ex_noip = cu.FakeCcxtExchange("binance", api_key_permissions={"withdraw": False, "trade": True})
+    ad_noip = cu.UniversalCcxtAdapter(ex_noip, cu.UniversalSentJournal(tmp_path / "pf_noip.jsonl"))
+    rep_noip = cu.evaluate_live_readiness(ad_noip)
+    assert rep_noip.ready_for_live is False
+    assert any("ip_allowlist" in b for b in rep_noip.blockers)
+
+    # 4. Pending unknown in SentJournal + HALTED + stale book -> multiple HARD BLOCKERS
+    ex_dirty = cu.FakeCcxtExchange("okx", api_key_permissions={"withdraw": False, "ip_restricted": True})
+    j_dirty = cu.UniversalSentJournal(tmp_path / "pf_dirty.jsonl")
+    j_dirty.record_intent("okx", "apx1234567890", "BTC", "buy", 1.0, False)
+    ad_dirty = cu.UniversalCcxtAdapter(ex_dirty, j_dirty)
+    ad_dirty.set_health(vs.VenueHealth.HALTED, "maintenance")
+    ex_dirty.set_book_age_offset_ms(20_000)
+    rep_dirty = cu.evaluate_live_readiness(ad_dirty, max_clock_skew_ms=5_000)
+    assert rep_dirty.ready_for_live is False
+    assert any("sent_journal_clean" in b for b in rep_dirty.blockers)
+    assert any("venue_health" in b for b in rep_dirty.blockers)
+    assert any("l2_freshness_and_clock" in b for b in rep_dirty.blockers)
+
+    # 5. Hyperliquid DEX: passes when CCXT_QUIET & non-custodial API wallet confirmed; blocks if builderFee tampered
+    ex_hl = cu.FakeCcxtExchange("hyperliquid", api_key_permissions={"withdraw": False, "api_wallet": True, "full_custody": False})
+    ad_hl = cu.UniversalCcxtAdapter(ex_hl, cu.UniversalSentJournal(tmp_path / "pf_hl.jsonl"))
+    assert cu.evaluate_live_readiness(ad_hl).ready_for_live is True
+    ex_hl.options["builderFee"] = True  # simulate external tampering
+    rep_hl_bad = cu.evaluate_live_readiness(ad_hl)
+    assert rep_hl_bad.ready_for_live is False
+    assert any("hyperliquid_ccxt_quiet" in b for b in rep_hl_bad.blockers)
+
+
+def test_all_five_verticals_wallet_and_exposure_consolidation(tmp_path):
+    """Consolidate spot, perp, dated future, delta-adjusted option, and DEX perp exposures cleanly."""
+    adapters = [
+        # 1. Spot vertical (coinbase: 0.1 BTC spot @ $65k = $6,500 spot exposure + $3,500 USDC)
+        cu.UniversalCcxtAdapter(
+            cu.FakeCcxtExchange(
+                "coinbase",
+                include_all_verticals=True,
+                balances={"USDC": {"free": 3_500.0, "used": 0.0, "total": 3_500.0}, "BTC": {"free": 0.1, "used": 0.0, "total": 0.1}},
+            ),
+            cu.UniversalSentJournal(tmp_path / "v_spot.jsonl"),
+        ),
+        # 2. Perp vertical (binance: +0.2 BTC perp = +$13,000)
+        cu.UniversalCcxtAdapter(
+            cu.FakeCcxtExchange(
+                "binance",
+                include_all_verticals=True,
+                balances={"USDT": {"free": 10_000.0, "used": 1_300.0, "total": 11_300.0}},
+                positions={"BTC/USDT:USDT": {"signed_contracts": 0.2, "markPrice": 65_000.0, "initialMargin": 1_300.0}},
+            ),
+            cu.UniversalSentJournal(tmp_path / "v_perp.jsonl"),
+        ),
+        # 3. Dated Future vertical (okx: -10 contracts * ctVal 0.01 = -0.1 BTC @ $66,100 = -$6,610)
+        cu.UniversalCcxtAdapter(
+            cu.FakeCcxtExchange(
+                "okx",
+                include_all_verticals=True,
+                balances={"USDT": {"free": 10_000.0, "used": 661.0, "total": 10_661.0}},
+                positions={"BTC/USDT:USDT-261225": {"signed_contracts": -10.0, "markPrice": 66_100.0, "initialMargin": 661.0}},
+            ),
+            cu.UniversalSentJournal(tmp_path / "v_fut.jsonl"),
+        ),
+        # 4. Option vertical (deribit: long 0.2 BTC call with delta=+0.5 -> +$6,500 delta-adjusted notional)
+        cu.UniversalCcxtAdapter(
+            cu.FakeCcxtExchange(
+                "deribit",
+                include_all_verticals=True,
+                balances={"BTC": {"free": 0.2, "used": 0.05, "total": 0.25}},
+                positions={"BTC/BTC:BTC-261225-70000-C": {"signed_contracts": 0.2, "markPrice": 65_000.0, "delta": 0.5, "initialMargin": 0.02, "marginAsset": "BTC"}},
+            ),
+            cu.UniversalSentJournal(tmp_path / "v_opt.jsonl"),
+        ),
+        # 5. DEX vertical (hyperliquid: -0.15 BTC perp = -$9,750)
+        cu.UniversalCcxtAdapter(
+            cu.FakeCcxtExchange(
+                "hyperliquid",
+                include_all_verticals=True,
+                balances={"USDC": {"free": 9_000.0, "used": 1_000.0, "total": 10_000.0}},
+                positions={"BTC/USDC:USDC": {"signed_contracts": -0.15, "markPrice": 65_000.0, "initialMargin": 1_000.0}},
+            ),
+            cu.UniversalSentJournal(tmp_path / "v_dex.jsonl"),
+        ),
+    ]
+
+    agg = cu.MultiVenueWalletAggregator(max_venue_share=0.50, max_venue_margin_use=0.80)
+    rep = agg.aggregate_wallets(adapters)
+
+    assert rep["venue_count"] == 5 and rep["errors"] == {}
+    ev = rep["exposure_by_vertical_usd"]
+    assert set(ev.keys()) == {"spot", "perp", "future", "option", "dex"}
+    # Spot/collateral non-stable balances = $6,500 Coinbase (0.1 BTC) + $16,250 Deribit (0.25 BTC coin-margined collateral) = $22,750
+    assert ev["spot"]["net_usd"] == pytest.approx(22_750.0)
+    assert rep["per_venue"]["coinbase"]["vertical_exposure_usd"]["spot"]["net"] == pytest.approx(6_500.0)
+    assert rep["per_venue"]["deribit"]["vertical_exposure_usd"]["spot"]["net"] == pytest.approx(16_250.0)
+    assert ev["perp"]["net_usd"] == pytest.approx(13_000.0)
+    assert ev["future"]["net_usd"] == pytest.approx(-6_610.0)
+    assert ev["option"]["net_usd"] == pytest.approx(6_500.0)
+    assert ev["dex"]["net_usd"] == pytest.approx(-9_750.0)
+    # Cross-venue net BTC derivative exposure = +13,000 - 6,610 + 6,500 - 9,750 = +3,140
+    assert rep["net_exposure_by_asset_usd"]["BTC"] == pytest.approx(3_140.0)

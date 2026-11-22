@@ -192,3 +192,53 @@ Let $\mathcal{V}$ be the set of connected CCXT adapters and $t$ the read-only sn
 
 6. **Risk spine integration:**
    Each venue snapshot converts directly into `apex.desk.venue_spine.VenueSnapshot(venue, equity_usd, margin_used_usd, positions_usd, health)` and feeds `CrossVenueRiskBook(max_venue_share, max_venue_margin_use).summarize(snapshots)` for uniform breach reporting and `fanout_halt` / `fanout_flatten` orchestration.
+
+---
+
+## 8. All-Vertical Expansion (`spot`, `perp`, `future`, `option`, `dex`)
+
+CCXT's 110 exchanges span five distinct trading verticals that APEX classifies deterministically offline via `discover_ccxt_venues()`, `filter_venues_by_vertical()`, and `vertical_matrix()`:
+
+| Vertical | CCXT Signal | Representative Venues | Key Risk / Accounting Nuance |
+|---|---|---|---|
+| `spot` | `has["spot"]` | `binance`, `coinbase`, `kraken`, `okx`, `upbit`, `bitstamp` | Cash-settled; no funding carry; base-asset spot balances carry spot price risk in `MultiVenueWalletAggregator` |
+| `perp` | `has["swap"]` | `hyperliquid`, `binanceusdm`, `okx`, `bybit`, `bitget`, `gate`, `kucoinfutures` | Distinct funding clocks (`1h`, `4h`, `8h`), `ctVal` contract multipliers (OKX), `open_only` cloid dedup |
+| `future` | `has["future"]` | `binance`, `okx`, `deribit`, `krakenfutures`, `bitget`, `gate` | Dated expiry (`-YYMMDD`), cash-and-carry basis convergence instead of periodic funding |
+| `option` | `has["option"]` | `deribit`, `okx`, `bybit`, `binance`, `derive`, `delta` | Non-linear payoff; exposure tracked with delta-adjusted notional when `delta` is exposed (else flagged gross notional), inverse coin margin |
+| `dex` | `describe()["dex"]` or `KNOWN_DEX_VENUES` | `hyperliquid`, `dydx`, `paradex`, `apex`, `aster`, `grvt`, `lighter`, `derive` | On-chain/session signer custody audit mandatory; Hyperliquid `CCXT_QUIET` enforced automatically |
+
+### 8.1 Cross-Venue Funding & Carry Normalization (`scan_cross_venue_funding`)
+
+Per `GROUND_TRUTH §1.2`, raw per-interval funding rates MUST NEVER be compared across venues with different settlement clocks. For each venue $v$ reporting rate $r_v$ over interval $h_v \in \{1, 4, 8\}$ hours:
+
+$$R^{\text{ann}}_v = \text{annualised}(r_v, h_v) = r_v \cdot \frac{24}{h_v} \cdot 365.$$
+
+For any candidate hedged pair (short venue $A$, long venue $B$) over assumed holding horizon $D$ days (default $D = 30$) with per-side fee $f_A, f_B$ (in bp):
+
+$$\text{gap}^{\text{gross}}_{A,B} = R^{\text{ann}}_A - R^{\text{ann}}_B, \qquad c^{\text{rt}}_{A,B} = 2(f_A + f_B)\cdot 10^{-4}, \qquad \text{gap}^{\text{net}}_{A,B} = \text{gap}^{\text{gross}}_{A,B} - c^{\text{rt}}_{A,B} \cdot \frac{365}{D}.$$
+
+### 8.2 Cross-Venue Finite-Depth L2 Quote & Best-Execution Scanner (`scan_cross_venue_quotes`)
+
+Per `GROUND_TRUTH §6.2`, no execution estimate uses the mid price. For a target base quantity $Q > 0$ across venues $\mathcal{V}$:
+1. Exclude any venue whose health is not `VenueHealth.UP`, whose L2 book is stale (`recv_ms - event_ms > max_book_age_ms`), crossed (`best_bid >= best_ask`), or lacks sufficient cumulative L2 depth to fill $Q$.
+2. Walk finite L2 ask levels (buy) and bid levels (sell) to obtain exact depth-weighted VWAPs $P^{\text{vwap,buy}}_v(Q)$ and $P^{\text{vwap,sell}}_v(Q)$ and book-sweep slippage vs touch.
+3. Apply per-side venue fee $f_v$ (in bp) to obtain effective all-in execution prices:
+   $$P^{\text{eff,buy}}_v(Q) = P^{\text{vwap,buy}}_v(Q)\cdot\left(1 + f_v\cdot 10^{-4}\right), \qquad P^{\text{eff,sell}}_v(Q) = P^{\text{vwap,sell}}_v(Q)\cdot\left(1 - f_v\cdot 10^{-4}\right).$$
+4. Best buy venue minimizes $P^{\text{eff,buy}}_v(Q)$; best sell venue maximizes $P^{\text{eff,sell}}_v(Q)$; executable cross-venue net spread is:
+   $$\text{edge}^{\text{net}}_{\text{bp}} = \left(\frac{\max_v P^{\text{eff,sell}}_v(Q)}{\min_u P^{\text{eff,buy}}_u(Q)} - 1\right)\cdot 10^4.$$
+
+---
+
+## 9. Go-Live Readiness Preflight Gate (`evaluate_live_readiness`)
+
+Before any operator enables live trading (`paper_only=False, allow_live=True`) on a venue, `evaluate_live_readiness(adapter)` runs a strictly read-only, 9-point preflight audit (never places orders, never arms live):
+
+1. **Non-withdrawal API key check (HARD BLOCKER):** Invokes `adapter.verify_non_withdrawal_capability()`; fails if withdrawal permissions are enabled or unconfirmed.
+2. **IP allow-list & sub-account posture (HARD BLOCKER when `require_ip_allowlist=True` on CEX):** Checks `api_key_permissions` for IP restriction (`ip_restricted` / `ipRestrict`) and notes sub-account isolation.
+3. **Hyperliquid `CCXT_QUIET` check (HARD BLOCKER on HL):** Verifies `exchange.options["builderFee"] is False` and `exchange.options["refSet"] is True`.
+4. **DEX custody attestation (HARD BLOCKER on DEX):** For `is_dex=True` venues, verifies signer metadata explicitly confirms no off-venue withdrawal / full-custody sweep right.
+5. **Capability completeness (HARD BLOCKER):** Requires `createOrder`, `cancelOrder`, `fetchBalance`, `fetchL2OrderBook`/`fetchOrderBook`, and at least one reconciliation lookup path (`fetchOrder`, `fetchOpenOrders`, `fetchClosedOrders`, or `fetchMyTrades`).
+6. **Zero pending `SentJournal` unknowns (HARD BLOCKER):** Refuses go-live while `journal.pending_unknown(venue)` is non-empty; operator/boot must run `reconcile_unknown()` first.
+7. **Venue health `UP` (HARD BLOCKER):** Refuses go-live if `adapter.health() != VenueHealth.UP`.
+8. **Fresh uncrossed L2 book & clock skew (HARD BLOCKER):** Probes `fetch_l2_book(probe_symbol)` and verifies `not stale`, `not crossed`, and `abs(recv_ms - event_ms) <= max_clock_skew_ms` (`GROUND_TRUTH §0.2`).
+9. **APEX `venue_profiles.PROFILES` audit (WARNING by default; HARD BLOCKER if `require_verified_profile=True`):** Flags missing profiles and enumerates `venue_profiles.unverified(venue)` so unconfirmed fees or funding clocks are surfaced before live capital moves.

@@ -36,6 +36,9 @@ from . import venue_spine as vs
 # GROUND_TRUTH §1.1: stop ccxt's hyperliquid from signing setReferrer or a builder-fee approval.
 CCXT_QUIET: Dict[str, Any] = {"builderFee": False, "refSet": True}
 
+# Canonical product verticals spanned by CCXT's 100+ exchanges.
+ALL_VERTICALS: Tuple[str, ...] = ("spot", "perp", "future", "option", "dex")
+
 # Tier 1: deep primary perp/spot exchanges; Tier 3: DEX/hybrid venues; Tier 2: all other regional/long-tail CEXs.
 TIER1_VENUES = frozenset({
     "hyperliquid",
@@ -393,6 +396,7 @@ class CcxtVenueInfo:
     has_apex_profile: bool = False
     apex_profile_name: Optional[str] = None
     apex_verified_fields: Tuple[str, ...] = ()
+    verticals: Tuple[str, ...] = ()
     capabilities: Dict[str, str] = field(default_factory=dict)
     notes: str = ""
 
@@ -549,6 +553,18 @@ def discover_ccxt_venues(ccxt_module: Any = None) -> Dict[str, CcxtVenueInfo]:
         else:
             notes_parts.append("unverified_ccxt_defaults")
 
+        verticals_list: List[str] = []
+        if spot:
+            verticals_list.append("spot")
+        if swap:
+            verticals_list.append("perp")
+        if future:
+            verticals_list.append("future")
+        if option:
+            verticals_list.append("option")
+        if is_dex:
+            verticals_list.append("dex")
+
         out[eid] = CcxtVenueInfo(
             exchange_id=eid,
             name=str(desc.get("name") or eid),
@@ -579,14 +595,70 @@ def discover_ccxt_venues(ccxt_module: Any = None) -> Dict[str, CcxtVenueInfo]:
             has_apex_profile=has_apex_profile,
             apex_profile_name=apex_profile_name,
             apex_verified_fields=apex_verified_fields,
+            verticals=tuple(verticals_list),
             capabilities=capabilities,
             notes="; ".join(notes_parts),
         )
     return out
 
 
+def filter_venues_by_vertical(
+    venues: Mapping[str, CcxtVenueInfo],
+    vertical: str,
+    *,
+    tier_max: Optional[int] = None,
+    require_order_path: bool = False,
+    require_funding: bool = False,
+    require_l2: bool = False,
+    require_ws: bool = False,
+) -> Dict[str, CcxtVenueInfo]:
+    """Filter discovered CCXT venues by product vertical ('spot', 'perp'/'swap', 'future', 'option', 'dex')."""
+    v_norm = "perp" if str(vertical).strip().lower() == "swap" else str(vertical).strip().lower()
+    if v_norm not in ALL_VERTICALS:
+        raise ValueError(f"unknown vertical {vertical!r}; expected one of {ALL_VERTICALS}")
+    out: Dict[str, CcxtVenueInfo] = {}
+    for eid, info in sorted(venues.items()):
+        if v_norm not in info.verticals:
+            continue
+        if tier_max is not None and info.tier > int(tier_max):
+            continue
+        if require_order_path and not (info.has_create_order and info.has_cancel_order):
+            continue
+        if require_funding and not info.funding:
+            continue
+        if require_l2 and not info.l2_book:
+            continue
+        if require_ws and not info.ws:
+            continue
+        out[eid] = info
+    return out
+
+
+def vertical_matrix(venues: Mapping[str, CcxtVenueInfo]) -> Dict[str, Dict[str, Any]]:
+    """Build a complete per-vertical capability & tier breakdown across the discovered CCXT universe."""
+    matrix: Dict[str, Dict[str, Any]] = {}
+    for vert in ALL_VERTICALS:
+        matched = filter_venues_by_vertical(venues, vert)
+        vals = list(matched.values())
+        matrix[vert] = {
+            "count": len(vals),
+            "by_tier": {
+                1: sum(1 for v in vals if v.tier == 1),
+                2: sum(1 for v in vals if v.tier == 2),
+                3: sum(1 for v in vals if v.tier == 3),
+            },
+            "with_l2_book": sum(1 for v in vals if v.l2_book),
+            "with_ws": sum(1 for v in vals if v.ws),
+            "with_funding": sum(1 for v in vals if v.funding),
+            "with_order_path": sum(1 for v in vals if v.has_create_order and v.has_cancel_order),
+            "apex_profiled": sorted(v.exchange_id for v in vals if v.has_apex_profile),
+            "tier1_examples": sorted(v.exchange_id for v in vals if v.tier == 1)[:10],
+        }
+    return matrix
+
+
 def summarize_universe(venues: Mapping[str, CcxtVenueInfo]) -> Dict[str, Any]:
-    """Summarize discovered CCXT universe counts by tier, product type, capability, and APEX coverage."""
+    """Summarize discovered CCXT universe counts by tier, product vertical, capability, and APEX coverage."""
     vals = list(venues.values())
     return {
         "total_venues": len(vals),
@@ -595,10 +667,12 @@ def summarize_universe(venues: Mapping[str, CcxtVenueInfo]) -> Dict[str, Any]:
             2: sum(1 for v in vals if v.tier == 2),
             3: sum(1 for v in vals if v.tier == 3),
         },
+        "by_vertical": {vert: sum(1 for v in vals if vert in v.verticals) for vert in ALL_VERTICALS},
         "dex_venues": sum(1 for v in vals if v.is_dex),
         "spot_venues": sum(1 for v in vals if v.spot),
         "swap_venues": sum(1 for v in vals if v.swap),
         "future_venues": sum(1 for v in vals if v.future),
+        "option_venues": sum(1 for v in vals if v.option),
         "funding_venues": sum(1 for v in vals if v.funding),
         "l2_book_venues": sum(1 for v in vals if v.l2_book),
         "ws_venues": sum(1 for v in vals if v.ws),
@@ -717,6 +791,7 @@ class FakeCcxtExchange:
         api_key_permissions: Optional[Mapping[str, Any]] = None,
         sensitive_info_noise: Optional[Mapping[str, Any]] = None,
         unified_account_mode: Optional[str] = None,
+        include_all_verticals: bool = False,
         clock_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         eid = str(exchange_id).strip().lower()
@@ -775,6 +850,10 @@ class FakeCcxtExchange:
             f"ETH/{settle}:{settle}": {"base": "ETH", "quote": settle, "settle": settle, "tick": "0.01", "lot": "0.01" if ct_val == 1.0 else "1", "min_notional": 10.0, "ct_val": ct_val, "mid": 3_200.0, "level_qty": 15.0, "funding": 0.00008},
             f"SOL/{settle}:{settle}": {"base": "SOL", "quote": settle, "settle": settle, "tick": "0.001", "lot": "0.1" if ct_val == 1.0 else "1", "min_notional": 10.0, "ct_val": ct_val, "mid": 160.0, "level_qty": 100.0, "funding": 0.00015},
         }
+        if include_all_verticals:
+            default_specs[f"BTC/{settle}"] = {"base": "BTC", "quote": settle, "settle": settle, "tick": "0.1", "lot": "0.001", "min_notional": 10.0, "ct_val": 1.0, "mid": 64_980.0, "level_qty": 3.0, "funding": 0.0}
+            default_specs[f"BTC/{settle}:{settle}-261225"] = {"base": "BTC", "quote": settle, "settle": settle, "tick": "0.5", "lot": "0.001" if ct_val == 1.0 else "1", "min_notional": 10.0, "ct_val": ct_val, "mid": 66_100.0, "level_qty": 1.5, "funding": 0.0}
+            default_specs[f"BTC/{settle}:{settle}-261225-70000-C"] = {"base": "BTC", "quote": settle, "settle": settle, "tick": "0.5", "lot": "0.1", "min_notional": 10.0, "ct_val": 1.0, "mid": 65_000.0, "level_qty": 5.0, "funding": 0.0}
         if markets:
             default_specs.update({k: dict(v) for k, v in markets.items()})
 
@@ -838,6 +917,8 @@ class FakeCcxtExchange:
                     "unrealized_pnl": float(pinfo.get("unrealizedPnl", 0.0)),
                     "initial_margin": float(pinfo.get("initialMargin", abs(signed) * sm.contract_size * mark * 0.1)),
                     "margin_asset": str(pinfo.get("marginAsset", sm.settle)).upper(),
+                    "delta": pinfo.get("delta"),
+                    "vertical": pinfo.get("vertical"),
                 }
 
         self._orders: List[Dict[str, Any]] = []
@@ -920,6 +1001,16 @@ class FakeCcxtExchange:
     def set_market_depth(self, symbol: str, level_qty: float) -> None:
         sym = self._resolve_symbol(symbol)
         self._sim_markets[sym].level_qty = float(level_qty)
+
+    def set_mid_price(self, symbol: str, mid: float) -> None:
+        sym = self._resolve_symbol(symbol)
+        self._sim_markets[sym].mid = float(mid)
+
+    def set_funding_rate(self, symbol: str, rate: float, interval_h: Optional[int] = None) -> None:
+        sym = self._resolve_symbol(symbol)
+        self._sim_markets[sym].funding_rate = float(rate)
+        if interval_h is not None:
+            self._sim_markets[sym].funding_interval_h = int(interval_h)
 
     def inject_balance_error(self, err: Optional[Exception]) -> None:
         self._fail_balance_error = err
@@ -1232,7 +1323,7 @@ class FakeCcxtExchange:
             if abs(signed) <= 1e-12:
                 continue
             mark = float(pos["mark_price"])
-            out.append({
+            rec = {
                 "symbol": sym,
                 "contracts": abs(signed),
                 "contractSize": sm.contract_size,
@@ -1244,7 +1335,12 @@ class FakeCcxtExchange:
                 "initialMargin": float(pos["initial_margin"]),
                 "marginAsset": pos["margin_asset"],
                 "info": dict(self._sensitive_info_noise),
-            })
+            }
+            if pos.get("delta") is not None:
+                rec["delta"] = float(pos["delta"])
+            if pos.get("vertical") is not None:
+                rec["vertical"] = str(pos["vertical"])
+            out.append(rec)
         return out
 
 
@@ -2065,6 +2161,15 @@ class MultiVenueWalletAggregator:
             pos_margin_usd = 0.0
             upnl_usd = 0.0
             venue_positions_usd: Dict[str, float] = {}
+            venue_vertical_gross: Dict[str, float] = {}
+            venue_vertical_net: Dict[str, float] = {}
+
+            # Non-stablecoin spot balances count toward the 'spot' vertical exposure.
+            for cu, binfo in balances_norm.items():
+                if cu not in USD_STABLECOINS and binfo["usd_value"] > 1e-6:
+                    venue_vertical_gross["spot"] = venue_vertical_gross.get("spot", 0.0) + abs(binfo["usd_value"])
+                    venue_vertical_net["spot"] = venue_vertical_net.get("spot", 0.0) + binfo["usd_value"]
+
             for p in positions:
                 if not isinstance(p, Mapping):
                     continue
@@ -2075,20 +2180,28 @@ class MultiVenueWalletAggregator:
                 base = _normalize_base_asset(sym)
                 ct_val = float(p.get("contractSize") or 1.0)
                 mark = float(p.get("markPrice") or vmarks.get(base) or global_marks.get(base) or 0.0)
-                notional = float(p.get("notional") or (contracts * ct_val * mark))
+                raw_notional = float(p.get("notional") or (contracts * ct_val * mark))
                 side_p = str(p.get("side") or "long").lower()
-                signed_ntl = notional if side_p == "long" else -notional
+                vert = _infer_position_vertical(vname, sym, p)
+                if vert == "option" and p.get("delta") is not None:
+                    delta = float(p["delta"])
+                    # Long call (+delta) / short put (-(-delta)) -> signed exposure = sign(side) * delta * notional
+                    signed_ntl = (raw_notional * delta) if side_p == "long" else (-raw_notional * delta)
+                else:
+                    signed_ntl = raw_notional if side_p == "long" else -raw_notional
 
                 venue_positions_usd[base] = venue_positions_usd.get(base, 0.0) + signed_ntl
                 net_by_asset[base] = net_by_asset.get(base, 0.0) + signed_ntl
                 gross_by_asset[base] = gross_by_asset.get(base, 0.0) + abs(signed_ntl)
+                venue_vertical_gross[vert] = venue_vertical_gross.get(vert, 0.0) + abs(signed_ntl)
+                venue_vertical_net[vert] = venue_vertical_net.get(vert, 0.0) + signed_ntl
 
                 margin_asset = str(p.get("marginAsset") or "USD").upper()
                 margin_px = self._currency_price_usd(margin_asset, vmarks, global_marks, overrides) or 1.0
                 init_margin = float(p.get("initialMargin") or 0.0)
                 # If margin_asset is coin-margined and initialMargin looks denominated in base coin, scale;
                 # FakeCcxtExchange & USD-M exchanges report initialMargin in USD when settle is USD stable.
-                pos_margin_usd += init_margin if margin_asset in USD_STABLECOINS else (init_margin * margin_px if init_margin < notional * 0.05 else init_margin)
+                pos_margin_usd += init_margin if margin_asset in USD_STABLECOINS else (init_margin * margin_px if init_margin < raw_notional * 0.05 else init_margin)
                 upnl_usd += float(p.get("unrealizedPnl") or 0.0)
 
             margin_used_usd = max(used_bal_usd, pos_margin_usd)
@@ -2105,6 +2218,11 @@ class MultiVenueWalletAggregator:
                 "gross_exposure_usd": round(gross_v, 2),
                 "net_exposure_usd": round(net_v, 2),
                 "positions_usd": {k: round(v, 2) for k, v in sorted(venue_positions_usd.items()) if abs(v) > 1e-6},
+                "vertical_exposure_usd": {
+                    k: {"gross": round(venue_vertical_gross.get(k, 0.0), 2), "net": round(venue_vertical_net.get(k, 0.0), 2)}
+                    for k in ALL_VERTICALS
+                    if abs(venue_vertical_gross.get(k, 0.0)) > 1e-6 or abs(venue_vertical_net.get(k, 0.0)) > 1e-6
+                },
                 "balances": balances_norm,
                 "health": health.value,
                 "unified_account_mode": user_abs or "standard",
@@ -2127,6 +2245,13 @@ class MultiVenueWalletAggregator:
             concentration_share[s.venue] = round(share, 4)
             per_venue[s.venue]["concentration_share"] = round(share, 4)
 
+        exposure_by_vertical: Dict[str, Dict[str, float]] = {}
+        for vert in ALL_VERTICALS:
+            vg = sum(pv.get("vertical_exposure_usd", {}).get(vert, {}).get("gross", 0.0) for pv in per_venue.values())
+            vn = sum(pv.get("vertical_exposure_usd", {}).get(vert, {}).get("net", 0.0) for pv in per_venue.values())
+            if abs(vg) > 1e-6 or abs(vn) > 1e-6:
+                exposure_by_vertical[vert] = {"gross_usd": round(vg, 2), "net_usd": round(vn, 2)}
+
         hhi = sum(sh * sh for sh in concentration_share.values())
         risk_book = vs.CrossVenueRiskBook(
             max_venue_share=self.max_venue_share,
@@ -2145,9 +2270,404 @@ class MultiVenueWalletAggregator:
             "hhi_concentration": round(hhi, 4),
             "net_exposure_by_asset_usd": {k: round(v, 2) for k, v in sorted(net_by_asset.items()) if abs(v) > 1e-6},
             "gross_exposure_by_asset_usd": {k: round(v, 2) for k, v in sorted(gross_by_asset.items()) if abs(v) > 1e-6},
+            "exposure_by_vertical_usd": exposure_by_vertical,
             "per_venue": per_venue,
             "risk_summary": risk_summary,
             "unpriced_assets": unpriced_assets,
             "errors": errors,
         }
         return scrub_sensitive_fields(result)
+
+
+def _infer_position_vertical(venue: str, symbol: str, pos: Mapping[str, Any]) -> str:
+    explicit = str(pos.get("vertical") or "").strip().lower()
+    if explicit in ALL_VERTICALS:
+        return explicit
+    sym_u = str(symbol or "").upper()
+    if re.search(r"-[0-9]+-[CP]$", sym_u) or pos.get("delta") is not None:
+        return "option"
+    if re.search(r"-[0-9]{6}$", sym_u):
+        return "future"
+    if venue in KNOWN_DEX_VENUES:
+        return "dex"
+    if ":" not in sym_u and "/" in sym_u:
+        return "spot"
+    return "perp"
+
+
+# ------------------------------------------------------------------------------------------------ all-vertical scanners
+def _venue_fee_bp(adapter: UniversalCcxtAdapter, *, maker: bool = False, overrides: Optional[Mapping[str, float]] = None) -> Tuple[float, bool]:
+    """Return (fee_bp_per_side, is_verified) honoring overrides -> apex.venue_profiles -> ccxt fees -> conservative default."""
+    v = adapter.venue_name
+    if overrides and v in overrides:
+        return float(overrides[v]), False
+    if v in vp.PROFILES:
+        prof = vp.PROFILES[v]
+        field_name = "maker_bp" if maker else "taker_bp"
+        return float(prof.maker_bp if maker else prof.taker_bp), (field_name in prof.verified)
+    desc = adapter.exchange.describe() if hasattr(adapter.exchange, "describe") and callable(adapter.exchange.describe) else {}
+    fees = desc.get("fees") if isinstance(desc, Mapping) else {}
+    if isinstance(fees, Mapping):
+        for sec in ("swap", "linear", "trading", "spot"):
+            mk, tk = _extract_fee_pair(fees.get(sec))
+            val = mk if maker else tk
+            if val is not None:
+                return float(val), False
+    return (2.0 if maker else 5.0), False
+
+
+def parse_funding_interval_h(venue: str, raw_funding: Mapping[str, Any]) -> Tuple[float, bool]:
+    """Resolve a venue's funding settlement interval in hours and whether it is verified in venue_profiles."""
+    v = str(venue).strip().lower()
+    verified = v in vp.PROFILES and "interval_h" in vp.PROFILES[v].verified
+    raw_iv = raw_funding.get("interval") or raw_funding.get("fundingIntervalHours") or raw_funding.get("interval_h")
+    if isinstance(raw_iv, (int, float)) and math.isfinite(float(raw_iv)) and float(raw_iv) > 0:
+        return float(raw_iv), verified
+    if isinstance(raw_iv, str):
+        m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*h?\s*$", raw_iv.lower())
+        if m and float(m.group(1)) > 0:
+            return float(m.group(1)), verified
+    if v in vp.PROFILES and vp.PROFILES[v].interval_h:
+        return float(vp.PROFILES[v].interval_h), verified
+    return 8.0, False
+
+
+def scan_cross_venue_funding(
+    adapters: Sequence[UniversalCcxtAdapter],
+    coin: str,
+    *,
+    maker: bool = False,
+    hold_days: float = 30.0,
+    fee_bp_overrides: Optional[Mapping[str, float]] = None,
+) -> Dict[str, Any]:
+    """Pure read-only cross-venue funding normalizer and hedged carry-gap ranker (GROUND_TRUTH §1.2).
+
+    Annualizes every venue strictly on its own funding settlement clock (`venue_profiles.annualised` / `funding_gap`)
+    and nets round-trip maker/taker fees over `hold_days`.
+    """
+    if hold_days <= 0 or not math.isfinite(hold_days):
+        raise ValueError(f"hold_days must be finite positive, got {hold_days!r}")
+
+    per_venue: Dict[str, Dict[str, Any]] = {}
+    errors: Dict[str, str] = {}
+
+    for ad in adapters:
+        try:
+            raw = ad.fetch_funding_rate(coin)
+            rate = float(raw.get("fundingRate"))
+            if not math.isfinite(rate):
+                raise ValueError(f"non-finite fundingRate {raw.get('fundingRate')!r}")
+            interval_h, interval_verified = parse_funding_interval_h(ad.venue_name, raw)
+            ann = vp.annualised(rate, interval_h)
+            fee_bp, fee_verified = _venue_fee_bp(ad, maker=maker, overrides=fee_bp_overrides)
+            per_venue[ad.venue_name] = {
+                "venue": ad.venue_name,
+                "symbol": str(raw.get("symbol") or coin),
+                "raw_rate": rate,
+                "interval_h": interval_h,
+                "interval_verified": interval_verified,
+                "annualised_apr": round(ann, 6),
+                "fee_bp_per_side": fee_bp,
+                "fee_verified": fee_verified,
+                "funding_timestamp_ms": raw.get("fundingTimestamp"),
+                "health": ad.health().value,
+            }
+        except Exception as e:
+            errors[ad.venue_name] = f"{type(e).__name__}: {e}"
+
+    pairs: List[Dict[str, Any]] = []
+    vnames = sorted(per_venue.keys())
+    for va in vnames:
+        for vb in vnames:
+            if va == vb:
+                continue
+            a, b = per_venue[va], per_venue[vb]
+            gross_gap = vp.funding_gap(a["raw_rate"], a["interval_h"], b["raw_rate"], b["interval_h"])
+            rt_bp = 2.0 * (a["fee_bp_per_side"] + b["fee_bp_per_side"])
+            ann_cost = (rt_bp / 1e4) * (365.0 / float(hold_days))
+            net_gap = gross_gap - ann_cost
+            pairs.append({
+                "short_venue": va,
+                "long_venue": vb,
+                "gross_gap_apr": round(gross_gap, 6),
+                "round_trip_cost_bp": round(rt_bp, 4),
+                "annualised_cost_apr": round(ann_cost, 6),
+                "net_gap_apr": round(net_gap, 6),
+                "all_fees_verified": bool(a["fee_verified"] and b["fee_verified"]),
+                "all_clocks_verified": bool(a["interval_verified"] and b["interval_verified"]),
+            })
+
+    pairs.sort(key=lambda r: r["net_gap_apr"], reverse=True)
+    return {
+        "coin": _normalize_base_asset(coin),
+        "hold_days": float(hold_days),
+        "maker": bool(maker),
+        "per_venue": per_venue,
+        "ranked_pairs": pairs,
+        "best_pair": pairs[0] if pairs else None,
+        "errors": errors,
+    }
+
+
+def _sweep_l2_vwap(levels: Sequence[Sequence[float]], qty: float) -> Tuple[Optional[float], float]:
+    """Walk finite L2 depth for `qty`; returns (vwap_px, filled_qty) or (None, filled) if depth insufficient."""
+    rem = float(qty)
+    filled = 0.0
+    cost = 0.0
+    for lvl in levels:
+        if rem <= 1e-12:
+            break
+        px, sz = float(lvl[0]), float(lvl[1])
+        if px <= 0 or sz <= 0:
+            continue
+        take = min(rem, sz)
+        filled += take
+        cost += take * px
+        rem -= take
+    if rem > 1e-9 or filled <= 0:
+        return None, filled
+    return cost / filled, filled
+
+
+def scan_cross_venue_quotes(
+    adapters: Sequence[UniversalCcxtAdapter],
+    coin: str,
+    qty: float,
+    *,
+    maker: bool = False,
+    limit: int = 20,
+    fee_bp_overrides: Optional[Mapping[str, float]] = None,
+) -> Dict[str, Any]:
+    """Pure read-only cross-venue finite-depth L2 quote & best-execution scanner (GROUND_TRUTH §6.2).
+
+    Excludes non-UP, stale, crossed, or depth-insufficient venues; computes fee-adjusted VWAP execution prices
+    (never mid fills) and executable net cross-venue spread in basis points.
+    """
+    if qty <= 0 or not math.isfinite(qty):
+        raise ValueError(f"qty must be finite positive, got {qty!r}")
+
+    quotes: Dict[str, Dict[str, Any]] = {}
+    excluded: Dict[str, str] = {}
+
+    for ad in adapters:
+        if ad.health() != vs.VenueHealth.UP:
+            excluded[ad.venue_name] = f"venue_health_{ad.health().value}"
+            continue
+        try:
+            book = ad.fetch_l2_book(coin, limit=limit)
+        except Exception as e:
+            excluded[ad.venue_name] = f"{type(e).__name__}: {e}"
+            continue
+        if book["stale"]:
+            excluded[ad.venue_name] = f"stale_book_age_ms={book['age_ms']}"
+            continue
+        if book["crossed"]:
+            excluded[ad.venue_name] = "crossed_book"
+            continue
+
+        buy_vwap, buy_avail = _sweep_l2_vwap(book["asks"], qty)
+        sell_vwap, sell_avail = _sweep_l2_vwap(book["bids"], qty)
+        if buy_vwap is None or sell_vwap is None:
+            excluded[ad.venue_name] = f"insufficient_depth(ask={buy_avail:.6g},bid={sell_avail:.6g})"
+            continue
+
+        fee_bp, fee_verified = _venue_fee_bp(ad, maker=maker, overrides=fee_bp_overrides)
+        eff_buy = buy_vwap * (1.0 + fee_bp / 1e4)
+        eff_sell = sell_vwap * (1.0 - fee_bp / 1e4)
+        buy_slip_bp = (buy_vwap / book["best_ask"] - 1.0) * 1e4
+        sell_slip_bp = (1.0 - sell_vwap / book["best_bid"]) * 1e4
+
+        quotes[ad.venue_name] = {
+            "venue": ad.venue_name,
+            "symbol": book["symbol"],
+            "event_ms": book["event_ms"],
+            "recv_ms": book["recv_ms"],
+            "age_ms": book["age_ms"],
+            "best_bid": book["best_bid"],
+            "best_ask": book["best_ask"],
+            "buy_vwap": round(buy_vwap, 6),
+            "sell_vwap": round(sell_vwap, 6),
+            "buy_slip_bp": round(buy_slip_bp, 4),
+            "sell_slip_bp": round(sell_slip_bp, 4),
+            "fee_bp": fee_bp,
+            "fee_verified": fee_verified,
+            "effective_buy_px": round(eff_buy, 6),
+            "effective_sell_px": round(eff_sell, 6),
+        }
+
+    best_buy = min(quotes.values(), key=lambda q: q["effective_buy_px"]) if quotes else None
+    best_sell = max(quotes.values(), key=lambda q: q["effective_sell_px"]) if quotes else None
+    net_arb_bp: Optional[float] = None
+    if best_buy is not None and best_sell is not None and best_buy["effective_buy_px"] > 0:
+        net_arb_bp = round((best_sell["effective_sell_px"] / best_buy["effective_buy_px"] - 1.0) * 1e4, 4)
+
+    return {
+        "coin": _normalize_base_asset(coin),
+        "qty": float(qty),
+        "maker": bool(maker),
+        "quotes": quotes,
+        "excluded": excluded,
+        "best_buy_venue": best_buy["venue"] if best_buy else None,
+        "best_sell_venue": best_sell["venue"] if best_sell else None,
+        "best_effective_buy_px": best_buy["effective_buy_px"] if best_buy else None,
+        "best_effective_sell_px": best_sell["effective_sell_px"] if best_sell else None,
+        "net_arb_spread_bp": net_arb_bp,
+    }
+
+
+# ------------------------------------------------------------------------------------------------ go-live preflight gate
+@dataclass(frozen=True)
+class LivePreflightReport:
+    venue: str
+    ready_for_live: bool
+    blockers: Tuple[str, ...]
+    warnings: Tuple[str, ...]
+    checks: Dict[str, Dict[str, Any]]
+
+
+def evaluate_live_readiness(
+    adapter: UniversalCcxtAdapter,
+    *,
+    probe_symbol: str = "BTC",
+    max_clock_skew_ms: int = 5_000,
+    require_verified_profile: bool = False,
+    require_ip_allowlist: bool = True,
+) -> LivePreflightReport:
+    """Strictly read-only 9-point go-live preflight checklist before an operator ever arms live execution.
+
+    NEVER places orders, NEVER modifies risk limits, and NEVER flips paper_only/allow_live.
+    """
+    v = adapter.venue_name
+    blockers: List[str] = []
+    warnings: List[str] = []
+    checks: Dict[str, Dict[str, Any]] = {}
+    is_dex = bool(getattr(adapter.exchange, "dex", False)) or (v in KNOWN_DEX_VENUES)
+
+    # 1. Non-withdrawal API key verification
+    try:
+        nw = adapter.verify_non_withdrawal_capability()
+        checks["non_withdrawal_key"] = {"ok": True, "detail": nw}
+    except WithdrawalForbiddenError as e:
+        checks["non_withdrawal_key"] = {"ok": False, "detail": str(e)}
+        blockers.append(f"non_withdrawal_key: {e}")
+
+    # 2. IP allow-list / sub-account key hygiene
+    perms: Optional[Mapping[str, Any]] = None
+    if adapter._key_permission_checker is not None:
+        perms = adapter._key_permission_checker(adapter.exchange)
+    elif isinstance(getattr(adapter.exchange, "api_key_permissions", None), Mapping):
+        perms = getattr(adapter.exchange, "api_key_permissions")
+    ip_ok = False
+    if isinstance(perms, Mapping):
+        ip_ok = any(
+            str(k).lower().replace("_", "") in ("iprestricted", "iprestrict", "ipallowlist", "ipwhitelist") and bool(val)
+            for k, val in perms.items()
+        )
+    if is_dex:
+        checks["ip_allowlist"] = {"ok": True, "detail": "not_applicable_on_dex_signer"}
+    elif ip_ok:
+        checks["ip_allowlist"] = {"ok": True, "detail": "ip_restricted_confirmed"}
+    else:
+        checks["ip_allowlist"] = {"ok": not require_ip_allowlist, "detail": "ip_allowlist_not_confirmed"}
+        if require_ip_allowlist:
+            blockers.append("ip_allowlist: API key IP allow-list restriction not confirmed")
+        else:
+            warnings.append("ip_allowlist: API key IP allow-list restriction not confirmed")
+
+    # 3. Hyperliquid CCXT_QUIET verification (GROUND_TRUTH §1.1)
+    if v == "hyperliquid":
+        opts = getattr(adapter.exchange, "options", None) or {}
+        quiet_ok = (opts.get("builderFee") is False) and (opts.get("refSet") is True)
+        checks["hyperliquid_ccxt_quiet"] = {"ok": quiet_ok, "detail": {"builderFee": opts.get("builderFee"), "refSet": opts.get("refSet")}}
+        if not quiet_ok:
+            blockers.append("hyperliquid_ccxt_quiet: options must enforce builderFee=False and refSet=True")
+    else:
+        checks["hyperliquid_ccxt_quiet"] = {"ok": True, "detail": "not_applicable"}
+
+    # 4. DEX custody attestation (Tier 3 / DEX extra check)
+    if is_dex:
+        custody_ok = isinstance(perms, Mapping) and not bool(perms.get("full_custody") or perms.get("fullCustody"))
+        has_api_wallet_flag = isinstance(perms, Mapping) and (
+            perms.get("withdraw") is False or bool(perms.get("api_wallet")) or bool(perms.get("session_key"))
+        )
+        dex_ok = custody_ok and has_api_wallet_flag
+        checks["dex_signer_custody"] = {"ok": dex_ok, "detail": "non_custodial_trade_signer_confirmed" if dex_ok else "dex_signer_custody_unverified"}
+        if not dex_ok:
+            blockers.append("dex_signer_custody: DEX signer must explicitly confirm non-custodial trade-only rights")
+    else:
+        checks["dex_signer_custody"] = {"ok": True, "detail": "not_applicable"}
+
+    # 5. Capability completeness (execution + reconciliation + L2 book + balance)
+    required_caps = ("createOrder", "cancelOrder", "fetchBalance")
+    missing_caps = [c for c in required_caps if adapter.has_capability(c) == "unsupported"]
+    has_l2 = adapter.has_capability("fetchL2OrderBook") != "unsupported" or adapter.has_capability("fetchOrderBook") != "unsupported"
+    has_recon = any(
+        adapter.has_capability(c) != "unsupported"
+        for c in ("fetchOrder", "fetchOpenOrders", "fetchClosedOrders", "fetchMyTrades")
+    )
+    if not has_l2:
+        missing_caps.append("fetchL2OrderBook")
+    if not has_recon:
+        missing_caps.append("reconcile_lookup(fetchOrder/fetchOpenOrders/fetchMyTrades)")
+    checks["capabilities"] = {"ok": len(missing_caps) == 0, "missing": missing_caps}
+    if missing_caps:
+        blockers.append(f"capabilities: missing {', '.join(missing_caps)}")
+
+    # 6. SentJournal pending/unknown check (V02)
+    pending = adapter.journal.pending_unknown(v)
+    checks["sent_journal_clean"] = {"ok": len(pending) == 0, "pending_count": len(pending)}
+    if pending:
+        blockers.append(f"sent_journal_clean: {len(pending)} unresolved pending/unknown cloid(s); run reconcile_unknown() first")
+
+    # 7. VenueHealth == UP
+    h_ok = adapter.health() == vs.VenueHealth.UP
+    checks["venue_health"] = {"ok": h_ok, "health": adapter.health().value, "reason": adapter.health_reason}
+    if not h_ok:
+        blockers.append(f"venue_health: venue is {adapter.health().value} ({adapter.health_reason})")
+
+    # 8. Fresh, uncrossed L2 book & clock skew check (GROUND_TRUTH §0.2)
+    try:
+        book = adapter.fetch_l2_book(probe_symbol, limit=5)
+        skew_ms = abs(int(book["recv_ms"]) - int(book["event_ms"]))
+        book_ok = (not book["stale"]) and (not book["crossed"]) and (skew_ms <= int(max_clock_skew_ms))
+        checks["l2_freshness_and_clock"] = {
+            "ok": book_ok,
+            "symbol": book["symbol"],
+            "age_ms": book["age_ms"],
+            "abs_skew_ms": skew_ms,
+            "stale": book["stale"],
+            "crossed": book["crossed"],
+        }
+        if not book_ok:
+            blockers.append(
+                f"l2_freshness_and_clock: stale={book['stale']} crossed={book['crossed']} abs_skew_ms={skew_ms}>{max_clock_skew_ms}"
+            )
+    except Exception as e:
+        checks["l2_freshness_and_clock"] = {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+        blockers.append(f"l2_freshness_and_clock: probe failed ({type(e).__name__}: {e})")
+
+    # 9. APEX venue_profiles audit
+    if v in vp.PROFILES:
+        unver = vp.unverified(v)
+        checks["apex_profile"] = {"ok": len(unver) == 0 or not require_verified_profile, "profiled": True, "unverified_fields": unver}
+        if unver:
+            msg = f"apex_profile: unverified fields in venue_profiles.PROFILES[{v!r}]: {', '.join(unver)}"
+            if require_verified_profile:
+                blockers.append(msg)
+            else:
+                warnings.append(msg)
+    else:
+        checks["apex_profile"] = {"ok": not require_verified_profile, "profiled": False, "unverified_fields": ["all"]}
+        msg = f"apex_profile: {v!r} is not yet registered in apex.venue_profiles.PROFILES"
+        if require_verified_profile:
+            blockers.append(msg)
+        else:
+            warnings.append(msg)
+
+    return LivePreflightReport(
+        venue=v,
+        ready_for_live=(len(blockers) == 0),
+        blockers=tuple(blockers),
+        warnings=tuple(warnings),
+        checks=checks,
+    )
