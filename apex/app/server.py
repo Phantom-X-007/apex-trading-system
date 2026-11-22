@@ -44,7 +44,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "13.0.0"
+VERSION = "14.0.0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -54,8 +54,9 @@ OWNER_ONLY = (
     "/api/docs",
     "/api/doc",
     "/api/services",
-)   # raw logs, log/doc listings, host service diagnostics, the control audit trail, the exchange's raw answer and
-    # a probe that sends requests to the exchange: not for view-only links
+    "/api/admin/control-plane",
+)   # raw logs, log/doc listings, host service diagnostics, the control audit trail, the exchange's raw answer,
+    # owner-only super-admin multi-tenant control plane and exchange probes: never for view-only/licensee links
 MAX_CONCURRENT_REQUESTS = 64
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _CSV_PURE_NUM = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
@@ -156,6 +157,8 @@ def for_viewer(path: str, obj):
             out["root_name"] = "APEX"
         if isinstance(out.get("meta"), dict):
             out["meta"] = {**out["meta"], "root_name": "APEX"}
+    elif path == "/api/admin/control-plane":                   # Sprint 14 defense-in-depth: never expose Super-Admin data to viewers
+        return {"owner_only": False, "error": "SUPER_ADMIN_ONLY"}
     out = mask_addresses(out)                                  # every viewer answer: no full address, whatever the route
     if isinstance(out.get("machine"), dict):                   # the PC's folder path (overview, services)
         out["machine"] = {k: v for k, v in out["machine"].items() if k != "root"}
@@ -334,6 +337,7 @@ def routes():
         "/api/sim-studio": lambda q: A2.sim_studio(D.ROOT),  # Sprint 13: Interactive Simulation & Strategy Studio (offline, zero orders)
         "/api/war-room": lambda q: A2.war_room(D.ROOT),      # Sprint 13: Executive War-Room (PnL Waterfall, Liquidation Magnet, AI Council, Go-Live 10-Gate)
         "/api/ddq": lambda q: A2.ddq(D.ROOT),                # Sprint 13: AIMA Institutional Investor DDQ JSON payload (zero secrets, address-scrubbed)
+        "/api/admin/control-plane": lambda q: A2.admin_control_plane(D.ROOT, role="owner"),  # Sprint 14: Owner-only Super-Admin Control Plane (403 locked via OWNER_ONLY)
     }
 
 
@@ -706,6 +710,7 @@ class Handler(BaseHTTPRequestHandler):
         for asset in (
             "app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css",
             "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
+            "admin_console.js",
         ):   # a new version reaches every browser and phone at once
             try:
                 page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")

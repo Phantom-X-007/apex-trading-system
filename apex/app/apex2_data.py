@@ -1096,6 +1096,57 @@ def ddq_html(root: Optional[Path] = None, ttl_s: float = 120.0) -> str:
     return DDQ.render_ddq_html(ddq(root=root, ttl_s=ttl_s))
 
 
+def admin_control_plane(root: Optional[Path] = None, role: str = "owner", ttl_s: float = 15.0) -> dict:
+    """Strictly owner-only Super-Admin multi-tenant licensee, user-tracking & revenue dashboard payload."""
+    import hashlib
+    from . import admin_control_plane as ACP
+    from . import remote as R
+
+    ACP.for_viewer_guard(role)
+
+    base = Path(root) if root is not None else Path(".")
+    key = f"admin_cp:{base.resolve()}"
+    now_t = time.time()
+    if ttl_s > 0:
+        hit = _cache.get(key)
+        if hit and now_t - hit[0] < ttl_s:
+            return hit[1]
+
+    reg_dir = base / "state" / "admin_registry"
+    if (reg_dir / "admin_registry.json").is_file():
+        store = ACP.AdminRegistryStore(state_dir=reg_dir)
+    else:
+        store = ACP.build_sample_demo_registry()
+
+    payload = ACP.build_admin_dashboard_payload(store=store, root=base, actor_role=role)
+
+    # Attach read-only, strictly token-free local Tailscale viewer summary (never raw tokens!)
+    local_viewers = []
+    try:
+        for v in R.viewers():
+            raw_tok = str(v.get("token") or "")
+            fp = hashlib.sha256(f"apex-local-viewer-v1:{raw_tok}".encode("utf-8")).hexdigest()[:16] if raw_tok else "0" * 16
+            local_viewers.append({
+                "name": str(v.get("name") or "team")[:48],
+                "token_fingerprint": fp,
+                "created": v.get("created") or v.get("at"),
+                "role": "LP_READ_ONLY_VIEWER",
+            })
+    except Exception:
+        local_viewers = []
+
+    payload["local_viewer_links"] = {
+        "count": len(local_viewers),
+        "items": local_viewers,
+        "remote_hosts_count": len(R.hosts()),
+    }
+    ACP.assert_no_secrets(payload)
+
+    if ttl_s > 0:
+        _cache[key] = (now_t, payload)
+    return payload
+
+
 def page() -> dict:
     from .. import runner_names as rn
     from ..trials import REGISTRY_TRIALS

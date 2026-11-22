@@ -97,7 +97,7 @@ function slim(k, body) {                                  // what the pages read
 // raw logs or the control log are never kept; a view-only link keeps nothing and clears every kept answer it finds; and a refused token
 // (401: a link that was replaced or removed) clears the copy too.
 const CACHE_NS = "apex2.c.owner:";
-const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency)(\?|$)/;
+const NEVER_KEPT = /^\/api\/(phone|audit|log|account\/raw|latency|admin(?:\/[^?]*)?)(\?|$)/;
 function saveCache(k, body) {
   if (VIEWER || NEVER_KEPT.test(k)) return;
   try {
@@ -152,7 +152,7 @@ function load(path, params) {
   INFLIGHT[k] = p;
   return p;
 }
-const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000 };
+const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000, "/api/cockpit": 30000, "/api/sim-studio": 60000, "/api/war-room": 60000, "/api/ddq": 120000, "/api/admin/control-plane": 30000 };
 function ensure(path, params) {                           // ask the PC again when the answer is older than its age limit
   const k = keyOf(path, params), d = DATA[k];
   if (INFLIGHT[k] || document.hidden) return;
@@ -479,18 +479,20 @@ const ICON = {
   trade: '<path d="M3 20h18"/><path d="M6 16v-5M10 16V6M14 16v-4M18 16V8"/>', markets: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
   strategies: '<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/>', risk: '<path d="M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5Z"/>',
   treasury: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M16 15h2"/>', system: '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/>',
+  admin: '<path d="M12 2.5 4.5 5.5v6c0 4.9 3.2 8.8 7.5 10 4.3-1.2 7.5-5.1 7.5-10v-6L12 2.5Z"/><circle cx="12" cy="10.5" r="2.2"/><path d="M8.5 16.5c.8-1.7 2.1-2.5 3.5-2.5s2.7.8 3.5 2.5"/>',
 };
 // Each section's tabs, most used first, in plain words. Every classic page lives in one of them (OLD_PAGES below).
 const SECTIONS = [
-  { id: "home", label: "Home", title: "Fund", q: "How is the fund", tabs: [["overview", "Overview"], ["cockpit", "Cockpit"], ["accounts", "All accounts"]] },
-  { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal" },
-  { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
-  { id: "markets", label: "Markets", title: "Markets", q: "What is moving", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
-  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", tabs: [["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
+  { id: "home", label: "Home", title: "Fund", q: "How is the fund", group: "COMMAND", tabs: [["overview", "Overview"], ["cockpit", "Cockpit"], ["accounts", "All accounts"]] },
+  { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal", group: "COMMAND" },
+  { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", group: "EXECUTION", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
+  { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
+  { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
-  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", tabs: [["limits", "Limits"], ["warroom", "War room"]] },
-  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
-  { id: "system", label: "System", title: "System", q: "Is everything running", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
+  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits"], ["warroom", "War room"]] },
+  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", group: "PLATFORM", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
+  { id: "system", label: "System", title: "System", q: "Is everything running", group: "PLATFORM", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
+  { id: "admin", label: "Admin", title: "Super-Admin Console", q: "Who is licensed and active", group: "SUPER-ADMIN", ownerOnly: true, tabs: [["control", "Control plane"], ["tenants", "Licensees"], ["telemetry", "User tracking"], ["audit", "Audit chain"]] },
 ];
 // The classic page lists no Phones page for a view-only link (it carries the links and the alert topic): neither does this one.
 const OWNER_TABS = { system: ["phones"] };
@@ -534,7 +536,7 @@ function oldHash(hash) {
   if (page === "books" || page === "logs" || page === "docs") return a ? `${base}/${encodeURIComponent(a)}` : base;
   return base;
 }
-const GO_KEYS = { h: "home", p: "terminal", t: "trade", m: "markets", s: "strategies", r: "risk", y: "treasury", x: "system" };    // g then one of these
+const GO_KEYS = { h: "home", p: "terminal", t: "trade", m: "markets", s: "strategies", r: "risk", y: "treasury", x: "system", a: "admin" };    // g then one of these
 const keyOfSection = (id) => Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === id);
 function route() {
   const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x));
@@ -545,8 +547,17 @@ function route() {
 }
 const icon = (id) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICON[id] || ""}</svg>`;
 function drawChrome(R) {
-  $("#rail-links").innerHTML = SECTIONS.map((s) => `<a class="nav ${R.sec === s.id ? "on" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""} title="${esc(s.q)}">${icon(s.id)}${s.label}</a>`).join("");
-  $("#tabbar").innerHTML = SECTIONS.map((s) => `<a class="${R.sec === s.id ? "on" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""}>${icon(s.id)}<span>${s.label}</span></a>`).join("");
+  const visSections = SECTIONS.filter((s) => !(VIEWER && s.ownerOnly));
+  let lastGroup = "";
+  $("#rail-links").innerHTML = visSections.map((s) => {
+    const grp = s.group && s.group !== lastGroup ? `<div class="rail-group">${esc(s.group)}</div>` : "";
+    lastGroup = s.group || lastGroup;
+    const badge = s.ownerOnly ? '<span class="rail-owner-badge">OWNER</span>' : "";
+    return `${grp}<a class="nav ${R.sec === s.id ? "on" : ""}${s.ownerOnly ? " nav-owner" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""} title="${esc(s.q)}">${icon(s.id)}<span>${s.label}</span>${badge}</a>`;
+  }).join("");
+  $("#tabbar").innerHTML = visSections.map((s) => `<a class="${R.sec === s.id ? "on" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""}>${icon(s.id)}<span>${s.label}</span></a>`).join("");
+  const onMob = $("#tabbar a.on");
+  if (onMob && typeof onMob.scrollIntoView === "function") { try { onMob.scrollIntoView({ inline: "center", block: "nearest" }); } catch (_) {} }
   const s = SECTIONS.find((x) => x.id === R.sec);
   if (s && s.tabs) {
     const allTabs = tabsOf(s), secList = SECONDARY_TABS[s.id] || [];
@@ -652,7 +663,8 @@ PAGES.home = {
     }
     const wsBar = workspaceBarHtml();
     const briefBlock = briefCardHtml(true);
-    return moneyBanner() + (wsBar ? `<div class="row"><section class="card full wow-ws-card">${wsBar}</section></div>` : "") + top + (briefBlock ? `<div class="row">${briefBlock}</div>` : "") + `<div class="row">
+    const topBar = `<div class="v14-exec-strip">${moneyBanner()}${wsBar ? `<div class="v14-ws-inline">${wsBar}</div>` : ""}</div>`;
+    return topBar + top + (briefBlock ? `<div class="row">${briefBlock}</div>` : "") + `<div class="row">
       <section class="card" aria-labelledby="needs"><h2 id="needs">What needs you <span class="aside">${needs().length ? pill(needs().length + " open", "warn") : pill("nothing", "ok")}</span></h2>${needsHtml()}</section>
       <section class="card wide" aria-labelledby="venues-h"><h2 id="venues-h">Venues</h2>${venuesHtml()}</section></div>
       <div class="row"><section class="card wide" aria-labelledby="books-h">${booksHtml()}</section>
@@ -1765,7 +1777,7 @@ function mountWowWidgets(R) {
       flags,
     };
     if (WOW_CTRLS.ticker && slot.firstChild) WOW_CTRLS.ticker.update(tickerData);
-    else WOW_CTRLS.ticker = window.ApexTicker.mountTicker(slot, tickerData, { marquee: true });
+    else WOW_CTRLS.ticker = window.ApexTicker.mountTicker(slot, tickerData, { marquee: false });
   }
   // 2. Visual Intelligence Cockpit Canvases (Home > Cockpit)
   if (R && R.sec === "home" && R.tab === "cockpit" && window.ApexCockpit) {
@@ -1820,7 +1832,55 @@ function mountWowWidgets(R) {
       }
     }
   }
+  // 5. Owner-Only Super-Admin Multi-Tenant Control Plane (Admin)
+  if (R && R.sec === "admin" && !VIEWER && window.ApexAdminConsole && typeof window.ApexAdminConsole.mountAdminConsole === "function") {
+    const cp = D("/api/admin/control-plane"), host = $("#admin-console-host", view);
+    if (cp && host) {
+      if (WOW_CTRLS.admin && WOW_CTRLS.admin._el === host) WOW_CTRLS.admin.update(cp);
+      else {
+        if (WOW_CTRLS.admin && WOW_CTRLS.admin.destroy) WOW_CTRLS.admin.destroy();
+        WOW_CTRLS.admin = window.ApexAdminConsole.mountAdminConsole(host, cp, { theme: UI.themeId });
+        if (WOW_CTRLS.admin) WOW_CTRLS.admin._el = host;
+      }
+    }
+  }
 }
+
+PAGES.admin = {
+  needs() {
+    return VIEWER ? [] : [["/api/admin/control-plane"]];
+  },
+  render(R) {
+    if (VIEWER) {
+      return `<section class="card bad"><h2>403 · Super-Admin Access Restricted</h2>
+        <p class="small soft">The APEX Multi-Tenant Licensee, User Tracking &amp; Revenue Control Plane is strictly restricted to the platform founder (<code>SUPER_ADMIN</code>). View-only LP links and external tenant seats cannot access cross-tenant telemetry, commercial billing, or governance audit logs.</p>
+        <p class="small muted">Return to <a href="#/home">Home</a> or <a href="#/treasury/licensing">Investors and licensing</a>.</p></section>`;
+    }
+    const cp = D("/api/admin/control-plane"), cpm = M("/api/admin/control-plane");
+    if (!cp) return `<div class="card">${failNote("/api/admin/control-plane", null, "the super-admin control plane")}</div>`;
+    const tab = (R && R.tab) || "control";
+    const lv = cp.local_viewer_links || { count: 0, items: [], remote_hosts_count: 0 };
+    const localCard = `<section class="card full v14-admin-local">
+      <h2>Local PC Team Links &amp; Tailscale Access <span class="aside">${pill(`${lv.count} active viewer link${lv.count === 1 ? "" : "s"}`, lv.count ? "info" : "")} <a href="#/system/phones">Manage links &amp; alerts ›</a></span></h2>
+      ${lv.items && lv.items.length
+        ? tbl([
+            { h: "Team Member", f: (v) => `<b>${esc(v.name)}</b>` },
+            { h: "Role", f: (v) => pill(v.role || "LP_READ_ONLY_VIEWER", "info") },
+            { h: "Token Fingerprint (16-hex)", f: (v) => `<code class="mono">${esc(v.token_fingerprint || "—")}</code>` },
+            { h: "Created", f: (v) => when(v.created) },
+          ], lv.items)
+        : '<div class="small muted">No local Tailscale view-only links created yet. Open <a href="#/system/phones">System › Phones and alerts</a> to issue or revoke read-only team/LP links.</div>'}
+      ${src("Masked local viewer registry (zero raw tokens)", cpm.at, cpm.cached)}</section>`;
+    const focusNote = tab === "tenants"
+      ? '<div class="v14-tab-banner">Focused View · <b>Commercial Licensee Directory &amp; Tier Catalog</b> — filter organizations, inspect seat caps, and verify white-label entitlements below.</div>'
+      : tab === "telemetry"
+        ? '<div class="v14-tab-banner">Focused View · <b>Real-Time Masked User Tracking &amp; Session Telemetry</b> — 16-hex fingerprinted sessions, seat utilization, and local viewer links below.</div>'
+        : tab === "audit"
+          ? '<div class="v14-tab-banner">Focused View · <b>Tamper-Evident SHA-256 Governance Audit Chain &amp; Security Anomalies</b> — cryptographic sequence verification below.</div>'
+          : "";
+    return `${focusNote}<section class="card full admin-shell-card" data-admin-tab="${esc(tab)}"><div id="admin-console-host" class="admin-console-host" data-tab="${esc(tab)}"></div></section>${tab === "telemetry" || tab === "control" ? `<div class="row">${localCard}</div>` : ""}`;
+  },
+};
 
 function applyBrand() {
   const a2 = D("/api/apex2"), br = a2 && a2.brand;
@@ -2081,11 +2141,12 @@ function readySum(items) { const c = readyCount(items); return `${c.green} of ${
 /* ---- Home › All accounts: the classic Overview's figures, its account board and the growth of 1 of every account */
 function moneyBanner() {
   const mn = (D("/api/overview") || {}).mainnet;
-  if (mn && mn.armed) return `<div class="banner bad"><b>Real money is armed.</b> The mainnet pilot trades your Hyperliquid account, sized on at most ${usd(mn.cap)}, since ${when(mn.since)}: real exchange margin, at most 80% used, 2x gross, no HYPE hedge. Paper and testnet accounts are unchanged. <a href="#/treasury/golive">Go live: halt, flatten or disarm ›</a></div>`;
-  return `<div class="banner"><b>No real money is trading.</b> Paper accounts are simulations at real market prices. The testnet account trades on Hyperliquid's practice exchange with demo funds. The mainnet pilot is built and disarmed: it trades only after you arm it on Treasury › Go live. <a href="#/system/guide">How to read this app ›</a></div>`;
+  if (mn && mn.armed) return `<div class="banner bad v14-ribbon"><span class="v14-ribbon-dot bad"></span><b>Real money armed</b> · cap ${usd(mn.cap)} since ${when(mn.since)} · 80% margin / 2x gross limit <a href="#/treasury/golive">Go live ›</a></div>`;
+  return `<div class="banner v14-ribbon"><span class="v14-ribbon-dot ok"></span><b>No real money trading</b> · Paper &amp; Testnet active · Mainnet disarmed <a href="#/treasury/golive">Go live ›</a> <a href="#/system/guide">Guide ›</a></div>`;
 }
 function sectionsHtml() {
-  return `<section class="card full"><h2>Every section, and the question it answers</h2><div class="sections">${SECTIONS.map((s) => `<a class="need" href="#/${s.id}"><span class="txt"><b>${esc(s.q)}?</b><span class="small muted"> ${esc(s.label)}${tabsOf(s).length > 1 ? ": " + tabsOf(s).map((t) => t[1]).join(", ") : ""}</span></span><span class="go">${esc(s.label)} ›</span></a>`).join("")}</div></section>`;
+  const list = SECTIONS.filter((s) => !(VIEWER && s.ownerOnly));
+  return `<section class="card full"><h2>Every section, and the question it answers</h2><div class="sections">${list.map((s) => `<a class="need" href="#/${s.id}"><span class="txt"><b>${esc(s.q)}?</b><span class="small muted"> ${esc(s.label)}${tabsOf(s).length > 1 ? ": " + tabsOf(s).map((t) => t[1]).join(", ") : ""}</span></span><span class="go">${esc(s.label)} ›</span></a>`).join("")}</div></section>`;
 }
 function boardTable(runners, books, tn) {
   const rows = [];
@@ -3164,11 +3225,13 @@ const logQ = () => ({ name: UI.logName, n: UI.logN, grep: UI.logGrep });
 function cmdItems() {
   const out = [];
   for (const s of SECTIONS) {
+    if (VIEWER && s.ownerOnly) continue;
     out.push({ label: s.label, hint: `${s.q} · g ${keyOfSection(s.id)}`, go: `#/${s.id}` });
     const tabs = tabsOf(s);
     for (const [k, t] of tabs) if (k !== tabs[0][0]) out.push({ label: `${s.label} › ${t}`, hint: "page", go: `#/${s.id}/${k}` });
   }
   // Bloomberg-style quick institutional commands
+  if (!VIEWER) out.push({ label: "SUPER-ADMIN CONSOLE (Licensees, Users, MRR/ARR & Audit Chain)", hint: "ADMIN · g a", go: "#/admin" });
   out.push({ label: "PRO TERMINAL (Chart + Watchlist + Arb)", hint: "TERM · g p", go: "#/terminal" });
   out.push({ label: "VISUAL INTELLIGENCE COCKPIT (Constellation + Regime DNA)", hint: "COCKPIT · 5s brief", go: "#/home/cockpit" });
   out.push({ label: "SIMULATION & STRATEGY STUDIO (7-Crisis Stress Lab + SOR)", hint: "SIM · offline sandbox", go: "#/strategies/studio" });

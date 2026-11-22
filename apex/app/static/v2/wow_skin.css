@@ -1488,3 +1488,485 @@ a.wow-ticker-item:focus-visible {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ------------------------------------------------------------------ 16. APEX Terminal v14.0.0 — Obsidian-Glass 2-Row Executive Chrome, Grouped Sidebar, Hero Bento & Mobile PWA */
+.main {
+  padding: 12px 28px 44px;
+  gap: 10px;
+}
+
+.lv-bar {
+  margin: -12px -28px 0 !important;
+}
+
+/* Razor-slim unified top command header */
+.top {
+  gap: 10px;
+  padding: 2px 0;
+}
+
+.titles {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.titles h1 {
+  font-size: 23px;
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+}
+
+.titles .sub {
+  font-size: 12.5px;
+  color: var(--wow-muted);
+}
+
+.top-actions {
+  gap: 7px;
+}
+
+.money {
+  padding: 3px;
+  border-radius: 11px;
+  background: rgba(13, 15, 13, 0.88);
+  border-color: var(--wow-edge);
+}
+
+.money button {
+  min-height: 34px;
+  padding: 0 13px;
+  font-size: 13px;
+}
+
+.top-actions button.ghost,
+.top-actions a.top-halt,
+.top-actions button.top-halt {
+  min-height: 36px;
+  padding: 0 11px;
+  font-size: 13px;
+}
+
+.top-actions .icon-btn,
+.top-actions .help-btn {
+  min-width: 36px;
+  min-height: 36px;
+}
+
+/* Single-row 34px institutional telemetry ribbon (desktop & mobile swipeable, zero vertical stacking) */
+.wow-ticker-slot {
+  margin-top: -2px;
+}
+
+.wow-ticker-bar {
+  display: flex !important;
+  align-items: center !important;
+  min-height: 34px;
+  padding: 4px 8px !important;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(10, 12, 10, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  scrollbar-width: none;
+}
+
+.wow-ticker-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.wow-ticker-viewport {
+  width: 100%;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  scrollbar-width: none;
+}
+
+.wow-ticker-viewport::-webkit-scrollbar {
+  display: none;
+}
+
+.wow-ticker-track,
+.wow-ticker-group {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  width: max-content !important;
+  animation: none !important;
+  gap: 6px !important;
+}
+
+.wow-ticker-item {
+  flex: none !important;
+  white-space: nowrap !important;
+  padding: 4px 9px !important;
+  font-size: 11.5px !important;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* Compact 1-line live health strip */
+.health-line {
+  font-size: 12px;
+  gap: 8px;
+  min-height: 18px;
+  margin-top: -2px;
+  padding: 0 2px;
+  color: var(--wow-muted);
+}
+
+.health-line .clock {
+  margin-left: auto;
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+/* Crisp underline tabs bar */
+.tabs {
+  gap: 2px;
+  margin-top: -4px;
+}
+
+.tabs a {
+  padding: 8px 13px;
+  min-height: 38px;
+  font-size: 13.5px;
+}
+
+.tab-more > summary {
+  min-height: 38px;
+  padding: 0 11px;
+}
+
+/* Unified single-strip Status + Workspace bar above the fold */
+.v14-exec-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.banner.v14-ribbon {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  border-left-width: 3px;
+  background: linear-gradient(90deg, rgba(214, 251, 62, 0.06), rgba(13, 15, 13, 0.78) 45%);
+}
+
+.banner.bad.v14-ribbon {
+  background: linear-gradient(90deg, rgba(255, 79, 94, 0.14), rgba(42, 16, 19, 0.84) 55%);
+}
+
+.v14-ribbon a {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.v14-ribbon a:first-of-type {
+  margin-left: auto;
+}
+
+.v14-ribbon a + a {
+  margin-left: 10px;
+}
+
+.v14-ribbon-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--wow-accent);
+  box-shadow: 0 0 8px var(--wow-accent);
+}
+
+.v14-ribbon-dot.bad {
+  background: var(--wow-danger);
+  box-shadow: 0 0 8px var(--wow-danger);
+}
+
+.v14-ws-inline {
+  padding: 5px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(13, 15, 13, 0.76);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.v14-ws-inline::-webkit-scrollbar {
+  display: none;
+}
+
+.v14-ws-inline .pw-ws-bar {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  gap: 0 !important;
+}
+
+.v14-ws-inline .pw-ws-desc,
+.v14-ws-inline .pw-ws-summary {
+  display: none !important;
+}
+
+.v14-ws-inline .pw-ws-tabs,
+.v14-ws-inline [role="tablist"] {
+  display: inline-flex !important;
+  flex-wrap: nowrap !important;
+  gap: 6px !important;
+}
+
+.v14-ws-inline [role="tab"],
+.v14-ws-inline button {
+  white-space: nowrap !important;
+  flex: none !important;
+}
+
+/* Hero Bento 4-Card KPI Strip Upgrade */
+.kpis {
+  gap: 12px;
+}
+
+.kpis .card.kpi {
+  position: relative;
+  overflow: hidden;
+  padding: 16px 18px;
+  gap: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background:
+    radial-gradient(ellipse 85% 65% at 10% -25%, var(--wow-halo-soft), transparent 62%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(13, 15, 13, 0.84) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 14px 32px -18px rgba(0, 0, 0, 0.78);
+  transition: transform 0.18s var(--wow-ease), border-color 0.18s var(--wow-ease), box-shadow 0.18s var(--wow-ease);
+}
+
+.kpis .card.kpi::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 1.5px;
+  background: linear-gradient(90deg, transparent 0%, var(--wow-accent) 45%, transparent 100%);
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .kpis .card.kpi:hover {
+    transform: translateY(-2px);
+    border-color: var(--wow-border-glow);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.1),
+      0 18px 36px -16px rgba(0, 0, 0, 0.85),
+      0 0 0 1px var(--wow-halo-soft);
+  }
+}
+
+.kpis .card.kpi .big {
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* Grouped Institutional Sidebar — instant zero-flicker obsidian glass */
+.rail {
+  flex: 0 0 228px;
+  padding: 18px 12px;
+  background: linear-gradient(180deg, rgba(14, 17, 14, 0.96), rgba(7, 9, 7, 0.97)) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  z-index: 5;
+}
+
+.rail .mark {
+  padding: 4px 10px 14px;
+}
+
+.rail-group {
+  margin: 12px 10px 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--wow-muted);
+  opacity: 0.78;
+}
+
+.rail-group:first-child {
+  margin-top: 2px;
+}
+
+.rail a.nav {
+  min-height: 38px;
+  padding: 0 11px;
+  font-size: 13.5px;
+  gap: 10px;
+}
+
+.rail a.nav.nav-owner {
+  border: 1px solid rgba(214, 251, 62, 0.16);
+  background: rgba(214, 251, 62, 0.04);
+}
+
+.rail a.nav.nav-owner.on {
+  background: rgba(214, 251, 62, 0.16);
+  border-color: rgba(214, 251, 62, 0.42);
+}
+
+.rail-owner-badge {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--wow-halo-mid);
+  color: var(--wow-accent);
+  border: 1px solid var(--wow-border-glow);
+}
+
+/* Owner Super-Admin Console Shell */
+.admin-shell-card {
+  padding: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+
+.admin-console-host {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.v14-tab-banner {
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--wow-border-glow);
+  background: var(--wow-halo-soft);
+  color: var(--wow-text2);
+  font-size: 12.5px;
+}
+
+/* Mobile PWA Responsive Excellence (iPhone 390px & Android) */
+@media (max-width: 699px) {
+  .main {
+    padding: 10px 12px calc(82px + env(safe-area-inset-bottom));
+    gap: 10px;
+    overflow-x: hidden;
+  }
+
+  .lv-bar {
+    margin: 0 -12px !important;
+  }
+
+  .titles {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .titles h1 {
+    font-size: 21px;
+  }
+
+  .money button {
+    min-height: 44px;
+  }
+
+  .top-actions button.ghost,
+  .top-actions a.top-halt,
+  .top-actions button.top-halt,
+  .top-actions .icon-btn,
+  .top-actions .help-btn,
+  .tabs a,
+  .tab-more > summary {
+    min-height: 44px;
+  }
+
+  .health-line {
+    flex-wrap: wrap !important;
+    overflow: visible !important;
+    gap: 6px;
+  }
+
+  .health-line .clock {
+    margin-left: 0 !important;
+    flex-basis: 100%;
+  }
+
+  .kpis .card.kpi {
+    padding: 12px 13px;
+  }
+
+  .kpis .card.kpi .big {
+    font-size: 22px;
+  }
+
+  .banner.v14-ribbon {
+    padding: 8px 11px;
+    font-size: 12px;
+  }
+
+  .v14-ribbon a:first-of-type {
+    margin-left: 0;
+  }
+
+  .tabbar {
+    overflow-x: auto;
+    justify-content: flex-start;
+    gap: 2px;
+    padding: 4px 6px calc(6px + env(safe-area-inset-bottom));
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    background: rgba(6, 7, 6, 0.94);
+  }
+
+  .tabbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tabbar a {
+    flex: 0 0 72px;
+    min-width: 72px;
+    min-height: 52px;
+    scroll-snap-align: start;
+    position: relative;
+    border-radius: 10px;
+  }
+
+  .tabbar a.on {
+    background: rgba(214, 251, 62, 0.1);
+  }
+
+  .tabbar a.on::before {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 18px;
+    right: 18px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--wow-accent);
+  }
+}
