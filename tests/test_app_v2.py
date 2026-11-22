@@ -44,6 +44,7 @@ def test_v2_is_served_with_the_token_and_its_files_only(server):
         assert f'<meta name="apex-token" content="{TOKEN}">' in html and "{{TOKEN}}" not in html
         assert '<meta name="apex-role" content="owner">' in html
         assert re.search(r'src="/v2/chart\.js\?v=\d+"', html)
+        assert re.search(r'src="/v2/depth\.js\?v=\d+"', html)
         assert re.search(r'src="/v2/app\.js\?v=\d+"', html) and re.search(r'href="/v2/app\.css\?v=\d+"', html)
         assert re.search(r'src="/v2/live\.js\?v=\d+"', html) and re.search(r'href="/v2/live\.css\?v=\d+"', html)   # the live layer, versioned the same way
         assert re.search(r'href="/v2/terminal\.css\?v=\d+"', html)
@@ -156,7 +157,7 @@ def test_no_order_or_money_moving_path():
 
 
 # ------------------------------------------------------------------------------------------------ nothing from outside this PC
-@pytest.mark.parametrize("name", ["index.html", "chart.js", "app.js", "app.css", "live.js", "live.css", "terminal.css"])
+@pytest.mark.parametrize("name", ["index.html", "chart.js", "depth.js", "app.js", "app.css", "live.js", "live.css", "terminal.css"])
 def test_nothing_is_loaded_from_another_host(name):
     text = (V2 / name).read_text(encoding="utf-8")
     for url in re.findall(r"(?:https?:)?//[A-Za-z0-9.\-]+(?::\d+)?", text):
@@ -168,7 +169,7 @@ def test_nothing_is_loaded_from_another_host(name):
     assert "fetch(\"http" not in text and "url(http" not in text
     assert "@import" not in text and "fonts.googleapis" not in text
     if name == "index.html":
-        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == ["/v2/chart.js", "/v2/app.js", "/v2/live.js"]
+        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == ["/v2/chart.js", "/v2/depth.js", "/v2/app.js", "/v2/live.js"]
         assert "<script>" not in text                                          # the server's policy allows no inline script
 
 

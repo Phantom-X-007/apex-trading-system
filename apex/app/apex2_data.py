@@ -40,6 +40,9 @@ _cache: Dict[str, tuple] = {}
 
 CANDLE_TTL_S = 60.0
 CANDLE_READS_MIN = 8           # new reads of the exchange a minute, all coins together: a page (or a team link) asking for coin after coin waits
+DEPTH_TTL_S = 15.0
+DEPTH_READS_MIN = 12
+VIEWER_DEPTH_RESERVE = 4       # reserve 4 of 12/min depth reads exclusively for the owner
 # How far back each interval reads: about 150 to 400 bars, enough to see the trend around our fills without a heavy answer.
 CANDLE_SPAN = {"15m": timedelta(days=3), "1h": timedelta(days=10), "4h": timedelta(days=45), "1d": timedelta(days=365)}
 _COIN = re.compile(r"^[A-Za-z0-9]{1,20}(?::[A-Za-z0-9]{1,20})?$")       # BTC, kPEPE, xyz:GOLD (a builder market)
@@ -684,8 +687,11 @@ def intafaced_mm(root: Optional[Path] = None) -> dict:
     base = Path(root) if root is not None else Path(".")
     modules = (
         ("Avellaneda-Stoikov & Flow MM", "apex/flow_mm.py", "Inventory-skewed quoting, informed-flow & toxicity filter"),
+        ("Intafaced House MM Adapter", "apex/desk/intafaced_adapter.py", "Decoupled MultiVenueAdapter, A-S engine, external hedge & desk_snapshot"),
         ("Microstructure Quoting Engine", "apex/micro/mm.py", "Queue position, spread dynamics & order-book microstructure"),
         ("Multi-Venue OMS Spine", "apex/desk/venue_spine.py", "Idempotent SentJournal, lookup-before-resend, cross-venue risk"),
+        ("Cross-Venue Arb & L2 Router", "apex/strategies/cross_venue_arb.py", "Venue-clock funding arb, L2 basis walk & globally optimal smart router"),
+        ("Flashloan & MEV Arb Simulator", "apex/strategies/flashloan_arb.py", "0 bp vs 5 bp flashloan & MEV builder auction causal simulator"),
         ("Verified ADL Risk Monitor", "apex/adl.py", "Verified price-gain x leverage ADL priority index (WATCH 1.5 / HIGH 3.0)"),
         ("Exchange-Side Protective Stops", "apex/live/exch_stops.py", "Reduce-only stop-market placement while host is offline"),
         ("Audit Safety Switches (24)", "apex/live/oms_switches.py", "Staged live-path guardrails (all OFF until approved)"),
@@ -763,6 +769,125 @@ def investor_tearsheet(root: Optional[Path] = None) -> dict:
     }
 
 
+def depth(coin: str, post: Optional[Callable[[dict], object]] = None, role: str = "owner") -> dict:
+    """Hyperliquid mainnet public L2 orderbook + microstructure analytics (apex/app/orderbook_depth.py)."""
+    from . import orderbook_depth as OD
+    coin = str(coin or "").strip()
+    if coin.endswith(" spot"):
+        coin = coin[:-5]
+    if not _COIN.match(coin):
+        return {"ok": False, "coin": coin, "error": "not a coin name this page can ask for"}
+    k = f"depth:{coin}"
+    hit = _cache.get(k)
+    if hit and time.time() - hit[0] < DEPTH_TTL_S:
+        return hit[1]
+    with _CANDLE_LOCK:
+        reads = [t for t in _cache.get("depth_reads", (0, []))[1] if time.time() - t < 60]
+        cap = DEPTH_READS_MIN if role == "owner" else max(1, DEPTH_READS_MIN - VIEWER_DEPTH_RESERVE)
+        if len(reads) >= cap:
+            return {"ok": False, "coin": coin, "error": f"{cap} orderbook reads in the last minute already: try again shortly"}
+        _cache["depth_reads"] = (time.time(), reads + [time.time()])
+    res: dict = {"coin": coin, "source": "Hyperliquid mainnet public l2Book", "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    try:
+        raw = (post or _default_post)({"type": "l2Book", "coin": coin})
+        levels = raw.get("levels") if isinstance(raw, dict) else None
+        if not isinstance(levels, list) or len(levels) < 2:
+            raise ValueError("exchange returned no L2 orderbook levels")
+        bids = [[float(x["px"]), float(x["sz"])] for x in (levels[0] or []) if isinstance(x, dict) and "px" in x and "sz" in x]
+        asks = [[float(x["px"]), float(x["sz"])] for x in (levels[1] or []) if isinstance(x, dict) and "px" in x and "sz" in x]
+        if not bids or not asks:
+            raise ValueError(f"Hyperliquid mainnet returned an empty orderbook for {coin}")
+        res.update(ok=True, bids=bids, asks=asks, analytics=OD.book_analytics(bids, asks))
+    except Exception as e:
+        res.update(ok=False, error=f"{type(e).__name__}: {str(e)[:160]}")
+    for old in [x for x, v in list(_cache.items()) if x.startswith("depth:") and time.time() - v[0] >= DEPTH_TTL_S]:
+        _cache.pop(old, None)
+    _cache[k] = (time.time(), res)
+    return res
+
+
+def port_analytics(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+    """Read-only Bloomberg PORT-grade institutional metrics + monthly heatmap from verified forward books."""
+    import pandas as pd
+    from . import analytics_pro as AP
+    base = Path(root) if root is not None else Path(".")
+    key = f"port_analytics:{base.resolve()}"
+    now_t = time.time()
+    hit = _cache.get(key)
+    if hit and now_t - hit[0] < ttl_s:
+        return hit[1]
+
+    shadow_dir = base / "state" / "fund" / "hl_shadow"
+    books_out: Dict[str, dict] = {}
+    series_map: Dict[str, pd.Series] = {}
+    for name in ("hl_core", "full_stack_b", "full_stack_n", "binance_carry"):
+        p = shadow_dir / f"{name}_daily.parquet"
+        if not p.is_file():
+            continue
+        try:
+            df = pd.read_parquet(p)
+            if "net" not in df.columns or len(df) < 2:
+                continue
+            s = pd.to_numeric(df["net"], errors="coerce").dropna()
+            if len(s) < 2:
+                continue
+            series_map[name] = s
+            books_out[name] = {
+                "metrics": AP.portfolio_metrics(s),
+                "monthly": AP.monthly_return_matrix(s),
+                "underwater": AP.underwater_series(s)[-180:],
+            }
+        except Exception:
+            continue
+    primary = "hl_core" if "hl_core" in books_out else (next(iter(books_out)) if books_out else None)
+    res = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "primary": primary,
+        "books": books_out,
+        "correlation": AP.correlation_matrix(series_map) if len(series_map) >= 2 else {},
+    }
+    _cache[key] = (now_t, res)
+    return res
+
+
+def themes() -> list:
+    """Validated white-label visual theme presets (apex/app/licensing.py)."""
+    from . import licensing as LIC
+    return [{"id": k, "label": v["label"], "description": v["description"], "css_vars": dict(v["css_vars"])} for k, v in LIC.THEME_PRESETS.items()]
+
+
+def tearsheet_html(root: Optional[Path] = None) -> str:
+    """Render self-contained, address-scrubbed, print/PDF-ready LP executive tear sheet HTML."""
+    from . import licensing as LIC
+    base = Path(root) if root is not None else Path(".")
+    br = brand(path=base / "state" / "app" / "brand.json")
+    pa = port_analytics(root=base, ttl_s=60.0)
+    prim = pa.get("primary")
+    pbook = (pa.get("books") or {}).get(prim) if prim else {}
+    ts = investor_tearsheet(root=base)
+    mm = intafaced_mm(root=base)
+    brand_cfg = {
+        **br,
+        "firm_name": br.get("firm_name") or br.get("product_name") or "APEX Terminal",
+        "strategy_name": br.get("strategy_name") or br.get("tagline") or "Intafaced Market Maker · Multi-Venue Systematic Fund",
+        "as_of": pa.get("at") or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    gov = {
+        "hard_cap_usd": (mm.get("pilot_envelope") or {}).get("hard_cap_usd"),
+        "max_gross": (mm.get("pilot_envelope") or {}).get("max_gross"),
+        "max_coin": (mm.get("pilot_envelope") or {}).get("max_coin"),
+        "ready_mm_modules": f"{mm.get('ready_modules', 0)}/{mm.get('total_modules', 0)}",
+        "custody": ts.get("custody"),
+    }
+    return LIC.render_tearsheet_html(
+        brand_cfg=brand_cfg,
+        metrics=(pbook or {}).get("metrics") or {},
+        monthly_matrix=(pbook or {}).get("monthly") or [],
+        ledger_summary=ts,
+        governance_summary=gov,
+    )
+
+
 def page() -> dict:
     from .. import runner_names as rn
     from ..trials import REGISTRY_TRIALS
@@ -773,7 +898,7 @@ def page() -> dict:
     for k, fn in (("stops", stops), ("clock", clock), ("accounts", accounts), ("ledger", ledger),
                   ("shock_recorder", shock_recorder), ("evidence_sizing", evidence_sizing), ("oms_switches", oms_switches),
                   ("brand", brand), ("cross_venue_matrix", cross_venue_matrix), ("intafaced_mm", intafaced_mm),
-                  ("investor_tearsheet", investor_tearsheet)):
+                  ("investor_tearsheet", investor_tearsheet), ("port_analytics", port_analytics), ("themes", themes)):
         try:                                              # one unreadable part costs that panel, not the page
             out[k] = fn()
         except Exception as e:

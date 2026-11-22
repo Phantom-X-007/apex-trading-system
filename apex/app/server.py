@@ -238,6 +238,7 @@ def routes():
         "/api/audit": lambda q: {"audit": C.audit_tail(int(q1(q, "n", "300") or 300))},
         "/api/apex2": lambda q: A2.page(),
         "/api/candles": lambda q: A2.candles(q1(q, "coin"), q1(q, "interval", "1h") or "1h"),   # one public mainnet read, cached 60 s
+        "/api/depth": lambda q: A2.depth(q1(q, "coin")),                                        # one public mainnet L2 read, cached 15 s
         "/api/ideas": lambda q: A2.ideas(),
         "/api/shocks": lambda q: A2.shocks(),
         "/api/guide": lambda q: GD.v2_guide(),               # the plain-English help of the new app (guide.V2_GUIDE): fixed text, nothing read from state
@@ -459,6 +460,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, b"view-only link", "text/plain")
             p = D.APP / "track_record.html"
             return self._send(200, p.read_bytes(), "text/html; charset=utf-8") if p.is_file() else self._send(404, b"run 'Build the track record pack' first", "text/plain")
+        if url.path == "/tearsheet.html":                    # self-contained, address-scrubbed, print/PDF-ready LP executive tear sheet
+            if not authed:
+                return self._send(401, b"unauthorized", "text/plain")
+            return self._send(200, A2.tearsheet_html(D.ROOT).encode("utf-8"), "text/html; charset=utf-8")
         if url.path.startswith("/api/"):
             if url.path == "/api/ping":
                 return self._json(200, self.server.routes["/api/ping"](q))
@@ -475,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"error": "view-only link"})
             if url.path == "/api/candles":                   # Audit A15: owner keeps reserved candle quota separate from viewers
                 return self._json(200, A2.candles((q.get("coin") or [""])[0], (q.get("interval") or ["1h"])[0] or "1h", role=hrole))
+            if url.path == "/api/depth":                     # Audit A15: owner keeps reserved L2 depth quota separate from viewers
+                return self._json(200, A2.depth((q.get("coin") or [""])[0], role=hrole))
             if url.path == "/api/stream" and "once" not in q:  # the live page's event stream: one thread per stream, capped (stream.py)
                 if hrole == "owner":
                     return ST.serve(self, role="owner")
@@ -560,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
         folder, prefix = (STATIC / "v2", "/v2/") if v2 else (STATIC, "/static/")
         html = ((folder / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
                 .replace("{{ROLE}}", role).replace("{{WHO}}", (name or "team").replace("<", "").replace('"', "")))
-        for asset in ("app.js", "app.css", "live.js", "live.css", "chart.js", "terminal.css"):   # a new version reaches every browser and phone at once
+        for asset in ("app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css"):   # a new version reaches every browser and phone at once
             try:
                 html = html.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
             except OSError:

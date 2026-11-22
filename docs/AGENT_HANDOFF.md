@@ -1028,3 +1028,27 @@ Worktree: `C:\Users\User\apex-work-lead`, branch `lead/hardening-20261121` off `
   - `node --check` on `v2/chart.js`, `v2/app.js`, `v2/live.js`, `sw.js`: exit `0`; `git diff --check`: clean.
   - Full 10-module suite (`test_sprint11_terminal_and_ops`, `test_app_v2`, `test_app`, `test_app_cache_roles`, `test_app_labels`, `test_apex2_data`, `test_phone_app`, `test_sprint5_audits`, `test_sprint10_ui_and_preflight`, `test_ledger`): **193 passed, 0 failed** (final re-run of 5 touched suites after section-question fix: **70 passed in 21.43s**).
 - **Parallel Track Running:** Delegated `Flashloan & MEV Research + Simulator` in isolated worktree (`docs/pending/FLASHLOAN_MEV_INTELLIGENCE_2026.md`, `apex/strategies/flashloan_arb.py`, `tests/test_flashloan_arb.py`).
+
+## 2026-11-22 (Lead Dev / Antigravity): PRs #25–#29 & #31 Merged (`41da8bd`), Pilot 26-Week Ledger Registered (`seq: 270`), Private `data/hl` Release Published, & Sprint 12 Terminal Pro Integration
+
+- **Owner-Approved Operational Milestones Executed (Paper / Evidence / Read-Only Release — Zero Live Orders, Zero Live Switch Changes):**
+  - Registered `pilot_core` (`3x` carry, `2x` gross, `5%` coin cap, zero HYPE hedge, 26-week A5 target `2027-05-23`) in `state/ledger/ledger.jsonl` at `seq: 270` with all 6 external anchors `"ok"`; offline `python apex/fund/ledger_verify.py state/ledger` -> **PASS** (`271 lines`, `0 unproven`).
+  - Packaged & published read-only public `data/hl` snapshot (`2,472` files, `569.36 MB` `.tar.gz`, `0` secret hits, SHA-256 `5e19c777c57f...`) to private GitHub Release `data-hl-2026-11-22` for Nino's Linux paper twin.
+- **Merged PRs (All CI Green, Fast-Forwarded to `origin/main` & Pulled to PC `41da8bd`):**
+  - **PR #25** (`a6afc15`): Sprint 11 Unified APEX Terminal, definitive `README.md`, TradingView Canvas charts, `#/terminal`, Intafaced MM desk, LP/licensing, `register-pilot`, `package_hl_snapshot.py`.
+  - **PR #26** (`9d13383`): Flashloan/MEV Intelligence & Pure Causal Atomic Arb Simulator (`apex/strategies/flashloan_arb.py`).
+  - **PR #27** (`d47d2fb`): Bloomberg PORT Institutional Analytics (`apex/app/analytics_pro.py`) & White-Label Licensing / LP Tear Sheet (`apex/app/licensing.py`).
+  - **PR #28** (`f99e07a`): Intafaced Exchange Decoupled House MM Adapter & Deterministic Simulator (`apex/desk/intafaced_adapter.py`).
+  - **PR #29** (`f99e07a`): Cross-Venue Funding/Basis Arb & Globally Optimal Multi-Venue L2 Smart Order Router (`apex/strategies/cross_venue_arb.py`).
+  - **PR #31** (`41da8bd`): Pro Interactive L2 Orderbook Depth Canvas & Multi-Venue Liquidity Engine (`apex/app/orderbook_depth.py`, `apex/app/static/v2/depth.js`).
+- **Open PRs Running CI:** PR #30 (Multi-Venue CEX OMS Adapters), PR #32 (HyperEVM <-> HyperCore Arb), PR #33 (Solana Jito Atomic Arb).
+- **Sprint 12 (`lead/sprint12-terminal-pro-integration`, isolated worktree `C:\Users\User\apex-work-sprint12`):**
+  - Wired `/api/depth` + `ApexDepth` live interactive Canvas depth chart & execution slippage impact table (`$1k / $10k / $50k / $250k`) into `#/terminal` and `#/coin/<coin>`.
+  - Wired Bloomberg PORT metrics (`Sharpe`, `Sortino`, `Calmar`, `VaR 95/99`, `CVaR 95/99`, `Omega`, `Profit Factor`, `Tail Ratio`) + Monthly Return Heatmap into `Treasury › Investors and licensing`.
+  - Wired authenticated, address-scrubbed, print/PDF-ready `/tearsheet.html` endpoint (mapping `brand.py` config into `licensing.render_tearsheet_html`).
+  - Wired Live White-Label Theme Switcher (`Obsidian Acid`, `Bloomberg Amber`, `Institutional Slate`, `Midnight Cyan`) with hex-validated CSS custom properties persisted in `localStorage`.
+  - Fixed `scripts/owner_preflight.py` `inspect_ledger()` to also parse `row["change"]["add_books"]` so `pilot_core` at `seq: 270` reports `Pilot registered: True`.
+  - Bumped `apex/app/static/sw.js` cache to `apex-shell-v12` and added `depth.js` asset versioning in `server.py`.
+- **Active Parallel Workstreams (14 Isolated Worktrees, Zero File Overlap):**
+  - Wave 2 (6): Red-Team Cybersecurity Audit & Scanner; Liquidation Cascade Strategy; Vol Surface & Cross-Asset Dispersion Strategy; Microstructure OFI/VPIN Strategy; Terminal UX (Workspace Presets / Multi-Chart / Glossary / Smart Alerts); Universal CCXT 100+ Venue Adapter & Wallet Aggregator.
+  - Wave 3 (8): Portfolio Stress/VaR/CVaR & HRP/Kelly Engine; Execution Quality, TCA Markout & Algo Execution Simulator; Intafaced House MM Brain (Avellaneda-Stoikov/SLA/Toxicity Shield); Multi-Chain Watch-Only Treasury & Collateral Router; Stat-Arb PCA & Cointegration Strategy; Research Promotion Gatekeeper (DSR/CPCV/PBO); Regime-Switching Meta-Allocator; Cross-Venue Basis & Futures Term-Structure Optimizer.

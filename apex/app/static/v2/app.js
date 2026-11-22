@@ -152,7 +152,7 @@ function load(path, params) {
   INFLIGHT[k] = p;
   return p;
 }
-const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000 };
+const MAX_AGE = { "/api/apex2": 60000, "/api/candles": 60000, "/api/depth": 15000, "/api/ideas": 120000, "/api/shocks": 60000, "/api/strategies": 60000, "/api/research": 120000, "/api/docs": 300000, "/api/controls": 15000, "/api/portfolio": 30000, "/api/guide": 3600000 };
 function ensure(path, params) {                           // ask the PC again when the answer is older than its age limit
   const k = keyOf(path, params), d = DATA[k];
   if (INFLIGHT[k] || document.hidden) return;
@@ -394,7 +394,7 @@ const EYE = (off) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none
 const MONEY_TIP = { live: "Real money: the Hyperliquid mainnet pilot", testnet: "Hyperliquid's practice exchange: real orders, demo money", paper: "Simulated books at real market prices" };
 const UI = { money: MONEY[store.get("money")] ? store.get("money") : "testnet", paper: store.get("paper", null), stage: store.get("stage", "all"), drawer: null, healthOpen: false,
   logName: null, logGrep: "", logN: 400, logFollow: true, docName: null, showInactive: false, interval: ["15m", "1h", "4h", "1d"].includes(store.get("interval")) ? store.get("interval") : "1h",
-  termCoin: store.get("termCoin", "BTC"), termTab: store.get("termTab", "positions"),
+  termCoin: store.get("termCoin", "BTC"), termTab: store.get("termTab", "positions"), themeId: store.get("themeId", "obsidian-acid"),
   overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 const tnName = () => { const d = D("/api/desk"), o = D("/api/overview"); return (d && d.testnet_runner) || (o && o.testnet && o.testnet.runner) || null; };
 function runnerRows() { const r = D("/api/runners"); return r && Array.isArray(r.runners) ? r.runners : []; }
@@ -1309,11 +1309,12 @@ PAGES.system = {
 
 // ---------------------------------------------------------------- a coin: price, our positions and fills, funding, the books holding it
 PAGES.coin = {
-  needs: (R) => [["/api/desk"], ["/api/runners"], ["/api/candles", { coin: R.coin, interval: UI.interval }]].concat(UI.money === "testnet" ? [["/api/testnet/markets"]] : []),
+  needs: (R) => [["/api/desk"], ["/api/runners"], ["/api/candles", { coin: R.coin, interval: UI.interval }], ["/api/depth", { coin: R.coin }]].concat(UI.money === "testnet" ? [["/api/testnet/markets"]] : []),
   render(R) {
     const c = R.coin, A = acc(), dk = D("/api/desk");
     const fills = A.ok ? (A.fills || []).filter((f) => f.coin === c) : [];
     const price = priceHtml(c, fills);
+    const depthPanel = depthHtml(c, 220);
     const tm = D("/api/testnet/markets"), mr = tm && tm.ok ? (tm.rows || []).find((r) => r.coin === c) : null;
     const pos = A.ok && Array.isArray(A.open) ? A.open.filter((p) => p.coin === c || p.coin === c + " spot") : [];
     const holders = dk ? (dk.open || []).filter((p) => p.coin === c) : [];
@@ -1323,6 +1324,7 @@ PAGES.coin = {
       ${pos.length ? line("Mark on our position", px(pos[0].mark)) : ""}</section>
       <section class="card"><h2>Ours on ${esc(c)}: ${esc(moneyWord())}</h2>${!A.ok ? `<div class="muted small">${esc(A.error || "Reading…")}</div>` : tbl([{ h: "Side", f: (p) => sidePill(p.side) }, { h: "Size", n: 1, f: (p) => qty(p.qty) }, { h: "Entry", n: 1, f: (p) => px(p.entry) }, { h: "P&L", n: 1, f: (p) => susd(p.upnl) }, { h: "Funding paid", n: 1, f: (p) => (isNum(p.funding) ? usd(p.funding, 2) : DASH) }], pos, { empty: "Not held now." })}
         ${bc ? line("Since the reset", `${susd(bc.total)} <span class="small muted">closed ${susd(bc.realized)}, open ${susd(bc.open)}</span>`) : ""}${A.ok ? src(A.src, A.at, A.cached) : ""}</section></div>
+      <div class="row"><section class="card full"><h2>${esc(c)} L2 Orderbook Depth & Execution Impact</h2>${depthPanel}</section></div>
       <div class="row"><section class="card wide"><h2>Fills on ${esc(c)}</h2>${tbl([{ h: "Time", f: (f) => when(f.t) }, { h: "Side", f: (f) => sidePill(f.side) }, { h: "Size", n: 1, f: (f) => qty(f.qty) }, { h: "Price", n: 1, f: (f) => px(f.px) }, { h: "Realised", n: 1, f: (f) => susd(f.pnl) }], fills.slice(0, 30), { empty: "No fills on this coin in this read." })}</section>
       <section class="card"><h2>Paper books holding it</h2>${tbl([{ h: "Book", f: (p) => `<b>${esc(p.book)}</b>` }, { h: "Side", f: (p) => sidePill(p.side) }, { h: "Value", n: 1, f: (p) => kusd(p.value) }, { h: "P&L", n: 1, f: (p) => susd(p.upnl) }], holders, { empty: "No paper book holds it." })}
         <span class="small muted">Paper books are simulations, listed here to show which strategies hold the coin.</span></section></div>`;
@@ -1386,10 +1388,33 @@ function _coinLevels(coin, A) {
   return lv;
 }
 
+function depthHtml(c, h = 210) {
+  const q = { coin: c }, dm = M("/api/depth", q), dd = dm.body;
+  if (dd === undefined) return dm.err ? `<div class="nc"><b>L2 orderbook unavailable</b><span class="how">${esc(dm.err)}</span></div>` : '<div class="muted small">Reading live L2 orderbook depth…</div>';
+  if (!dd.ok) return `<div class="nc"><b>L2 orderbook unavailable</b><span class="how">${esc(dd.error || "no reason given")}</span></div>${src("Hyperliquid public l2Book", dm.at, dm.cached)}`;
+  const an = dd.analytics || {}, imp = Array.isArray(an.impact_table) ? an.impact_table : [];
+  const obi = isNum(an.obi_5) ? an.obi_5 : null;
+  const stats = `<div class="depth-strip">
+    <span><span class="muted">Spread</span> <b class="num">${isNum(an.spread_bp) ? num(an.spread_bp, 2) + " bp" : DASH}</b></span>
+    <span><span class="muted">Micro-price</span> <b class="num">${px(an.micro_price)}</b></span>
+    <span><span class="muted">OBI (Top 5)</span> <b class="num ${obi > 0.15 ? "up" : obi < -0.15 ? "down" : ""}">${isNum(obi) ? (obi >= 0 ? "+" : "") + num(obi * 100, 1) + "%" : DASH}</b></span>
+    <span><span class="muted">Bid / Ask Depth</span> <b class="num">${kusd(an.bid_depth_usd)} / ${kusd(an.ask_depth_usd)}</b></span>
+    <span><span class="muted">Kyle's λ</span> <b class="num">${isNum(an.kyle_lambda_bp_per_100k) ? num(an.kyle_lambda_bp_per_100k, 2) + " bp/$100k" : DASH}</b></span>
+  </div>`;
+  const impTbl = imp.length ? tbl([
+    { h: "Notional", f: (r) => `<b>${kusd(r.size_usd)}</b>` },
+    { h: "Buy Slip", n: 1, f: (r) => isNum(r.buy_slippage_bp) ? num(r.buy_slippage_bp, 2) + " bp" : DASH },
+    { h: "Buy Fill", n: 1, f: (r) => isNum(r.buy_fill_pct) ? num(r.buy_fill_pct, 0) + "%" : DASH },
+    { h: "Sell Slip", n: 1, f: (r) => isNum(r.sell_slippage_bp) ? num(r.sell_slippage_bp, 2) + " bp" : DASH },
+    { h: "Sell Fill", n: 1, f: (r) => isNum(r.sell_fill_pct) ? num(r.sell_fill_pct, 0) + "%" : DASH },
+  ], imp) : "";
+  return `${stats}<div class="depth-host" data-depth-coin="${esc(c)}" style="height:${h}px"></div>${impTbl}${src(dd.source || "Hyperliquid public l2Book", dm.at, dm.cached)}`;
+}
+
 PAGES.terminal = {
   needs() {
     const c = UI.termCoin || "BTC";
-    const n = [["/api/desk"], ["/api/runners"], ["/api/apex2"], ["/api/candles", { coin: c, interval: UI.interval }], ["/api/shocks"]];
+    const n = [["/api/desk"], ["/api/runners"], ["/api/apex2"], ["/api/candles", { coin: c, interval: UI.interval }], ["/api/depth", { coin: c }], ["/api/shocks"]];
     if (UI.money === "testnet") n.push(["/api/testnet/markets"]);
     return n;
   },
@@ -1399,7 +1424,7 @@ PAGES.terminal = {
     const fills = A.ok ? (A.fills || []).filter((f) => f.coin === c) : [];
     const posList = A.ok && Array.isArray(A.open) ? A.open.filter((p) => p.coin === c || p.coin === c + " spot") : [];
     const lv = _coinLevels(c, A);
-    lv._h = 420;
+    lv._h = 390;
     const wlHtml = wl.map((w) => {
       const p = w.pos;
       const right = p ? `<span class="term-wl-px"><span class="small">${px(p.mark)}</span><span class="small">${susd(p.upnl)}</span></span>` : `<span class="term-wl-px"><span class="small muted">watch</span></span>`;
@@ -1413,7 +1438,7 @@ PAGES.terminal = {
       { h: "Ann", n: 1, f: (x) => `<span class="arb-pos">${upct(x.ann_spread, 1)}</span>` },
     ], arb.slice(0, 6)) : '<div class="small muted">Single venue feed active — connect Binance/Bybit/OKX feeds to rank cross-venue spreads.</div>';
 
-    const blotterTabs = [["positions", "Open Positions"], ["fills", "Recent Fills"], ["arb", "Cross-Venue Arb"], ["mm", "Intafaced MM"]];
+    const blotterTabs = [["positions", "Open Positions"], ["fills", "Recent Fills"], ["arb", "Venue Arbitrage"], ["mm", "Intafaced MM"]];
     const btBar = `<div class="chips" role="group">${blotterTabs.map(([k, lbl]) => `<button data-term-tab="${k}" class="${UI.termTab === k ? "on" : ""}" aria-pressed="${UI.termTab === k}">${lbl}</button>`).join("")}</div>`;
     let btBody = "";
     if (UI.termTab === "fills") {
@@ -1449,6 +1474,8 @@ PAGES.terminal = {
       <section class="term-pane">
         <h2><span>${esc(c)} · Pro Chart</span><span class="aside"><a href="#/coin/${encodeURIComponent(c)}">Full coin view ›</a></span></h2>
         ${priceHtml(c, fills, lv)}
+        <h2 style="margin-top:6px"><span>${esc(c)} · Live L2 Depth & Impact</span><span class="small muted">Real orderbook walk</span></h2>
+        ${depthHtml(c, 190)}
       </section>
       <aside class="term-pane term-right">
         <h2>Desk Telemetry <span class="mm-badge">${esc(moneyWord())}</span></h2>
@@ -1458,7 +1485,7 @@ PAGES.terminal = {
         ${gauge("Drawdown", Rk.dd, Rk.ddLimit, (v) => upct(v))}
         <h2 style="margin-top:6px">Selected: ${esc(c)}</h2>
         ${posList.length ? posList.map((p) => `${line("Side / Size", `${sidePill(p.side)} ${qty(p.qty)}`)}${line("Entry / Mark", `${px(p.entry)} / ${px(p.mark)}`)}${line("Open P&L", susd(p.upnl))}`).join("") : '<div class="small muted">No open position on this coin.</div>'}
-        <h2 style="margin-top:6px">Cross-Venue Spreads <a href="#/markets/arb" class="small">All ›</a></h2>
+        <h2 style="margin-top:6px">Venue Arbitrage <a href="#/markets/arb" class="small">All ›</a></h2>
         ${arbMini}
         ${brand.organization ? `<div class="small muted" style="margin-top:4px">${esc(brand.organization)} · ${esc(brand.edition || "")}</div>` : ""}
       </aside>
@@ -1534,14 +1561,39 @@ function intafacedDeskHtml() {
       ${nc("Intafaced Exchange live venue adapter", "Once the separate-repo Intafaced adapter connects through MultiVenueAdapter, this desk streams net client exposure, house quotes, external venue hedges, insurance fund reserves, and spread capture.")}</section></div>`;
 }
 
+function portHeatmapHtml(pa) {
+  if (!pa || pa.error || !pa.primary) return '<div class="small muted">Not enough forward daily records yet to compute institutional portfolio metrics.</div>';
+  const b = (pa.books || {})[pa.primary] || {}, m = b.metrics || {}, rows = b.monthly || [];
+  const kpis = `<div class="port-grid">
+    ${kpi(tip("CAGR", "Compounded annual growth rate over recorded forward days."), pct(m.cagr, 1), `${num(m.days, 0)} days`)}
+    ${kpi(tip("Sharpe", "Annualised return divided by annualised volatility."), num(m.sharpe, 2), `Sortino ${num(m.sortino, 2)}`)}
+    ${kpi(tip("Calmar", "CAGR divided by absolute maximum drawdown."), num(m.calmar, 2), `Max DD ${pct(m.max_dd, 2)}`)}
+    ${kpi(tip("VaR / CVaR 95%", "Historical 5th-percentile daily loss and expected tail loss."), pct(m.var_95, 2), `CVaR ${pct(m.cvar_95, 2)} · Win ${upct(m.win_rate, 0)}`)}
+  </div>`;
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const hm = rows.length ? `<div class="tw"><table class="hm-tbl"><thead><tr><th>Year</th>${months.map((x) => `<th class="n">${x}</th>`).join("")}<th class="n">YTD</th></tr></thead><tbody>${rows.map((r) => {
+    const ms = r.months || {};
+    const cells = months.map((_, i) => {
+      const v = ms[String(i + 1)] ?? ms[i + 1];
+      const cls = !isNum(v) ? "" : v > 0.02 ? "hm-hi" : v > 0 ? "hm-up" : v < -0.02 ? "hm-lo" : v < 0 ? "hm-dn" : "";
+      return `<td class="n ${cls}">${isNum(v) ? pct(v, 1) : DASH}</td>`;
+    }).join("");
+    return `<tr><td><b>${esc(r.year)}</b></td>${cells}<td class="n"><b>${pct(r.ytd, 1)}</b></td></tr>`;
+  }).join("")}</tbody></table></div>` : "";
+  return `${kpis}${hm}<span class="small muted">Computed from primary forward book <code>${esc(pa.primary)}</code> via <code>apex/app/analytics_pro.py</code> (read-only).</span>`;
+}
+
 function licensingHtml() {
   const a2 = D("/api/apex2"), a2m = M("/api/apex2");
   if (!a2) return `<div class="card">${failNote("/api/apex2", null, "the LP & licensing view")}</div>`;
-  const br = a2.brand || {}, ts = a2.investor_tearsheet || {};
+  const br = a2.brand || {}, ts = a2.investor_tearsheet || {}, pa = a2.port_analytics || {};
   const tiers = Array.isArray(br.editions_catalog) ? br.editions_catalog : [];
-  return `<div class="row"><section class="card full"><h2>${esc(br.product_name || "APEX Terminal")} · LP Tear Sheet & Commercial Licensing <span class="aside">${pill(br.edition || "Institutional", "ok")} ${src("brand.py + forward ledger", tms(ts.at) || a2m.at, a2m.cached)}</span></h2>
+  const themes = Array.isArray(a2.themes) ? a2.themes : [];
+  const themeButtons = themes.length ? `<div class="chips" role="group" aria-label="Terminal theme">${themes.map((t) => `<button data-theme="${esc(t.id)}" class="${UI.themeId === t.id ? "on" : ""}" aria-pressed="${UI.themeId === t.id}" title="${esc(t.description)}">${esc(t.label)}</button>`).join("")}</div>` : "";
+  return `<div class="row"><section class="card full"><h2>${esc(br.product_name || "APEX Terminal")} · LP Tear Sheet & Commercial Licensing <span class="aside"><a class="tv-btn on" href="/tearsheet.html" target="_blank" rel="noopener noreferrer">Open Printable LP Tear Sheet (PDF) ↗</a> ${pill(br.edition || "Institutional", "ok")}</span></h2>
     <p class="small soft">${esc(br.tagline || "")} — Built as our proprietary Intafaced market-maker & hedge fund engine, packaged cleanly for white-label licensing to external hedge funds, family offices, and individual traders.</p>
     <div class="tier-grid">${tiers.map((t) => `<div class="tier-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3>${esc(t.tier)}</h3>${pill(t.status || "Ready", t.status === "Active Core" ? "ok" : "info")}</div><div class="small muted">${esc(t.audience)}</div><ul>${(t.capabilities || []).map((c) => `<li>${esc(c)}</li>`).join("")}</ul></div>`).join("")}</div></section></div>
+    <div class="row"><section class="card full"><h2>Institutional Portfolio Analytics & Monthly Return Heatmap <span class="aside">${src("analytics_pro.py", tms(pa.at) || a2m.at, a2m.cached)}</span></h2>${portHeatmapHtml(pa)}</section></div>
     <div class="row"><section class="card"><h2>Verified Forward Track Record (LP Proof)</h2>
       ${line("Tamper-evident ledger", ts.ledger_present ? pill(`${ts.ledger_lines} stamped lines`, "ok") : pill("not started", "warn"))}
       ${line("Registered books", esc((ts.ledger_books || []).join(", ") || "none"))}
@@ -1550,35 +1602,52 @@ function licensingHtml() {
       ${line("External anchors", `<span class="small soft">${esc(ts.anchors || "")}</span>`)}
       ${line("Custody policy", `<span class="small soft">${esc(ts.custody || "")}</span>`)}
       <span class="small muted">Anyone can verify the ledger independently with <code>python apex/fund/ledger_verify.py state/ledger --online</code>.</span></section>
-    <section class="card"><h2>White-Label Configuration</h2>
+    <section class="card"><h2>White-Label Theme & Tenant Configuration</h2>
+      ${themeButtons}
       ${line("Organization", `<b>${esc(br.organization || "–")}</b>`)}
       ${line("Product title", esc(br.product_name || "APEX Terminal"))}
       ${line("Config source", `<code>${esc(br.source || "default")}</code>`)}
       ${line("White-label ready", br.white_label_ready ? pill("yes (state/app/brand.json)", "ok") : pill("no"))}
-      <span class="small muted">Customize product name, organization, edition, and validated hex accent via non-secret <code>state/app/brand.json</code>.</span></section></div>
+      <span class="small muted">Switch institutional themes live above (strictly validated CSS tokens from <code>licensing.py</code>) or customize tenant branding via non-secret <code>state/app/brand.json</code>.</span></section></div>
     <div class="row"><section class="card full"><h2>Evidence-to-Size Governor (Live Capital Discipline)</h2>${evidenceSizingHtml(a2, a2m)}</section></div>`;
 }
 
 function mountCharts() {
-  if (typeof window === "undefined" || !window.ApexChart) return;
+  if (typeof window === "undefined") return;
   const A = acc();
-  for (const host of $$(".tv-host", view)) {
-    const coin = host.dataset.chartCoin, iv = host.dataset.chartIv || UI.interval, h = Number(host.dataset.chartH) || 340;
-    const cd = D("/api/candles", { coin, interval: iv });
-    if (!cd || !cd.ok || !Array.isArray(cd.candles)) continue;
-    const fills = (A.ok && Array.isArray(A.fills) ? A.fills : []).filter((f) => f.coin === coin).map((f) => ({ t: tms(f.t), px: f.px, side: f.side, qty: f.qty }));
-    const levels = _coinLevels(coin, A);
-    window.ApexChart.mount(host, { coin, interval: iv, candles: cd.candles, fills, levels, overlays: UI.overlays || {}, height: h });
+  if (window.ApexChart) {
+    for (const host of $$(".tv-host", view)) {
+      const coin = host.dataset.chartCoin, iv = host.dataset.chartIv || UI.interval, h = Number(host.dataset.chartH) || 340;
+      const cd = D("/api/candles", { coin, interval: iv });
+      if (!cd || !cd.ok || !Array.isArray(cd.candles)) continue;
+      const fills = (A.ok && Array.isArray(A.fills) ? A.fills : []).filter((f) => f.coin === coin).map((f) => ({ t: tms(f.t), px: f.px, side: f.side, qty: f.qty }));
+      const levels = _coinLevels(coin, A);
+      window.ApexChart.mount(host, { coin, interval: iv, candles: cd.candles, fills, levels, overlays: UI.overlays || {}, height: h });
+    }
+  }
+  if (window.ApexDepth) {
+    for (const host of $$(".depth-host", view)) {
+      const coin = host.dataset.depthCoin;
+      const dd = D("/api/depth", { coin });
+      if (!dd || !dd.ok || !Array.isArray(dd.bids) || !Array.isArray(dd.asks)) continue;
+      window.ApexDepth.mount(host, { data: { bids: dd.bids, asks: dd.asks, analytics: dd.analytics } });
+    }
   }
 }
 
 function applyBrand() {
   const a2 = D("/api/apex2"), br = a2 && a2.brand;
-  if (!br || typeof document === "undefined") return;
-  const tg = $("#brand-tagline"), ed = $("#brand-edition");
-  if (tg && br.product_name) tg.textContent = br.product_name;
-  if (ed && br.edition) ed.textContent = `${br.short_name || "APEX"} · ${br.edition}`;
-  if (br.custom_loaded && br.accent && document.documentElement && document.documentElement.style) {
+  if (typeof document === "undefined") return;
+  if (br) {
+    const tg = $("#brand-tagline"), ed = $("#brand-edition");
+    if (tg && br.product_name) tg.textContent = br.product_name;
+    if (ed && br.edition) ed.textContent = `${br.short_name || "APEX"} · ${br.edition}`;
+  }
+  const themes = (a2 && Array.isArray(a2.themes)) ? a2.themes : [];
+  const chosen = themes.find((t) => t.id === UI.themeId);
+  if (chosen && chosen.css_vars && document.documentElement && document.documentElement.style) {
+    for (const [k, v] of Object.entries(chosen.css_vars)) document.documentElement.style.setProperty(k, v);
+  } else if (br && br.custom_loaded && br.accent && document.documentElement && document.documentElement.style) {
     document.documentElement.style.setProperty("--acid", br.accent);
   }
 }
@@ -3144,6 +3213,8 @@ document.addEventListener("click", (e) => {
   if (tt) { UI.termTab = tt.dataset.termTab; store.set("termTab", UI.termTab); scheduleRender(); return; }
   const ov = e.target.closest("[data-ov]");
   if (ov) { const k = ov.dataset.ov; UI.overlays = { ...(UI.overlays || {}), [k]: !(UI.overlays && UI.overlays[k]) }; store.set("overlays", UI.overlays); scheduleRender(); return; }
+  const th = e.target.closest("[data-theme]");
+  if (th) { UI.themeId = th.dataset.theme; store.set("themeId", UI.themeId); applyBrand(); scheduleRender(); return; }
   const st = e.target.closest("[data-stage]");
   if (st) { UI.stage = st.dataset.stage; store.set("stage", UI.stage); scheduleRender(); return; }
   const sr = e.target.closest("[data-strategy]");
