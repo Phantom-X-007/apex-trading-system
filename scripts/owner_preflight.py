@@ -29,13 +29,14 @@ def inspect_ledger(root: Path, today: Optional[date] = None) -> Dict[str, Any]:
     a5_end = today + timedelta(weeks=26)
     ledger_dir = root / "state" / "ledger"
     ledger_file = ledger_dir / "ledger.jsonl"
-    fills_flag = ledger_dir / "FILLS_ON"
+    fills_flag = ledger_dir / "fills.json"
+    fills_legacy = ledger_dir / "FILLS_ON"
     info: Dict[str, Any] = {
         "exists": ledger_file.exists(),
         "lines": 0,
         "registered_books": [],
         "pilot_registered": False,
-        "fills_on": fills_flag.exists(),
+        "fills_on": fills_flag.exists() or fills_legacy.exists(),
         "if_started_today_a5_end": a5_end.isoformat(),
         "next_step": "Register pilot book (3x carry, 2x gross, 5% cap) + run `python -m apex.fund.ledger fills-on`",
     }

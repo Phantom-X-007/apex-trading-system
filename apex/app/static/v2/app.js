@@ -393,7 +393,9 @@ const eqv = (v, d = 0) => (HIDE && isNum(v) ? "$••••" : usd(v, d));
 const EYE = (off) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>${off ? '<path d="M3 3l18 18"/>' : ""}</svg>`;
 const MONEY_TIP = { live: "Real money: the Hyperliquid mainnet pilot", testnet: "Hyperliquid's practice exchange: real orders, demo money", paper: "Simulated books at real market prices" };
 const UI = { money: MONEY[store.get("money")] ? store.get("money") : "testnet", paper: store.get("paper", null), stage: store.get("stage", "all"), drawer: null, healthOpen: false,
-  logName: null, logGrep: "", logN: 400, logFollow: true, docName: null, showInactive: false, interval: ["15m", "1h", "4h", "1d"].includes(store.get("interval")) ? store.get("interval") : "1h" };
+  logName: null, logGrep: "", logN: 400, logFollow: true, docName: null, showInactive: false, interval: ["15m", "1h", "4h", "1d"].includes(store.get("interval")) ? store.get("interval") : "1h",
+  termCoin: store.get("termCoin", "BTC"), termTab: store.get("termTab", "positions"),
+  overlays: store.get("overlays", { ema20: true, ema50: true, vwap: false, bb: false, fills: true, levels: true }) };
 const tnName = () => { const d = D("/api/desk"), o = D("/api/overview"); return (d && d.testnet_runner) || (o && o.testnet && o.testnet.runner) || null; };
 function runnerRows() { const r = D("/api/runners"); return r && Array.isArray(r.runners) ? r.runners : []; }
 const runnerRow = (name) => runnerRows().find((x) => x.name === name);
@@ -471,19 +473,22 @@ function stopsFor(m) { const a2 = D("/api/apex2"), k = STOPS_OF[m]; return a2 &&
 
 /* ------------------------------------------------------------------------------------------ sections */
 const ICON = {
-  home: '<path d="M3 11 12 4l9 7v9H3Z"/>', trade: '<path d="M3 20h18"/><path d="M6 16v-5M10 16V6M14 16v-4M18 16V8"/>', markets: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
+  home: '<path d="M3 11 12 4l9 7v9H3Z"/>',
+  terminal: '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="M6 15l4-4 3 3 5-6"/><path d="M2 8h20"/>',
+  trade: '<path d="M3 20h18"/><path d="M6 16v-5M10 16V6M14 16v-4M18 16V8"/>', markets: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
   strategies: '<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/>', risk: '<path d="M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5Z"/>',
   treasury: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M16 15h2"/>', system: '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/>',
 };
 // Each section's tabs, most used first, in plain words. Every classic page lives in one of them (OLD_PAGES below).
 const SECTIONS = [
   { id: "home", label: "Home", title: "Fund", q: "How is the fund", tabs: [["overview", "Overview"], ["accounts", "All accounts"]] },
+  { id: "terminal", label: "Terminal", title: "Pro Terminal", q: "What is live on the terminal" },
   { id: "trade", label: "Trade", title: "Trade", q: "What do we hold", tabs: [["positions", "Positions"], ["performance", "Performance"], ["closed", "Closed trades"], ["testnet", "Testnet account"], ["models", "Model books"]] },
-  { id: "markets", label: "Markets", title: "Markets", q: "What is moving", tabs: [["moving", "What is moving"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
+  { id: "markets", label: "Markets", title: "Markets", q: "What is moving", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
   { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", tabs: [["pipeline", "Pipeline"], ["stacks", "Stacks and shares"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
   { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us" },
-  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Exchange desk"]] },
+  { id: "treasury", label: "Treasury", title: "Treasury", q: "Where is the money", tabs: [["balances", "Balances"], ["golive", "Go live"], ["portfolio", "Portfolio"], ["venues", "Venues and accounts"], ["desk", "Intafaced desk"], ["licensing", "Investors and licensing"]] },
   { id: "system", label: "System", title: "System", q: "Is everything running", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
 ];
 // The classic page lists no Phones page for a view-only link (it carries the links and the alert topic): neither does this one.
@@ -519,7 +524,7 @@ function oldHash(hash) {
   if (page === "books" || page === "logs" || page === "docs") return a ? `${base}/${encodeURIComponent(a)}` : base;
   return base;
 }
-const GO_KEYS = { h: "home", t: "trade", m: "markets", s: "strategies", r: "risk", y: "treasury", x: "system" };    // g then one of these
+const GO_KEYS = { h: "home", p: "terminal", t: "trade", m: "markets", s: "strategies", r: "risk", y: "treasury", x: "system" };    // g then one of these
 const keyOfSection = (id) => Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === id);
 function route() {
   const parts = (location.hash || "#/home").replace(/^#\/?/, "").split("/").map((x) => decodeURIComponent(x));
@@ -779,6 +784,7 @@ function attributionHtml(dk) {
 PAGES.markets = {
   needs() { const n = [["/api/desk"], ["/api/overview"], ["/api/strategies"], ["/api/shocks"], ["/api/apex2"]]; if (UI.money === "testnet") n.push(["/api/testnet/markets"]); return n; },
   render(R) {
+    if (R.tab === "arb") return arbMatrixHtml();
     if (R.tab === "memes") return `<div class="card"><h2>Meme book</h2>${nc("meme scanner and burner wallet", "Turns on when a Solana wallet and a token data feed are set up and the meme book is registered. Until then nothing is scanned, bought or shown here.")}
       <h2>Safety filters every buy will need</h2><div class="muted small">Mint and freeze authority revoked, pool liquidity locked, holder concentration under your limit, a test sell, a liquidity floor, no bundled launch wallets. These are the plan; no filter runs yet.</div></div>`;
     if (R.tab === "options") return `<div class="card"><h2>Options and volatility</h2>${nc("options venue", "Needs a Deribit or OKX account and the venue layer. Implied against realised volatility and crash insurance paid from funding are planned, not running.")}</div>`;
@@ -1152,14 +1158,14 @@ function clockProt(a2, a2m) {
 
 // ---------------------------------------------------------------- Treasury: where is the money
 PAGES.treasury = {
-  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"]] : R.tab === "desk" ? []
+  needs: (R) => (R.tab === "venues" ? [["/api/apex2"], ["/api/desk"], ["/api/mainnet"]] : (R.tab === "desk" || R.tab === "licensing") ? [["/api/apex2"], ["/api/mainnet"]]
     : R.tab === "golive" ? [["/api/mainnet"], ["/api/strategies"], ["/api/apex2"], ["/api/mainnet/liquidity"]] : R.tab === "portfolio" ? [["/api/portfolio"]]
     : [["/api/portfolio"], ["/api/mainnet"], ["/api/runners"], ["/api/apex2"], ["/api/desk"]]),
   render(R) {
     if (R.tab === "golive") return goliveHtml();
     if (R.tab === "portfolio") return portfolioHtml();
-    if (R.tab === "desk") return `<div class="row"><section class="card full"><h2>Exchange desk</h2><p class="md">When Intafaced's exchange runs, this shows what its users hold against the house: net client exposure by market, the hedge APEX holds on each venue, the insurance fund and reserves, and fee income.</p>
-      ${nc("exchange desk", "Needs the venue layer and a decision on which client flow the house carries. No figure exists yet, so none is shown.")}</section></div>`;
+    if (R.tab === "desk") return intafacedDeskHtml();
+    if (R.tab === "licensing") return licensingHtml();
     if (R.tab === "venues") return venuesPage();
     const pf = D("/api/portfolio"), pm = M("/api/portfolio"), mn = D("/api/mainnet"), a2 = D("/api/apex2");
     let bal;
@@ -1323,13 +1329,258 @@ PAGES.coin = {
   },
 };
 
-function priceHtml(c, fills) {
+function priceHtml(c, fills, levels) {
   const q = { coin: c, interval: UI.interval }, cm = M("/api/candles", q), cd = cm.body;
-  const chips = `<div class="chips" role="group" aria-label="Candle interval">${["15m", "1h", "4h", "1d"].map((i) => `<button data-interval="${i}" class="${UI.interval === i ? "on" : ""}" aria-pressed="${UI.interval === i}">${i}</button>`).join("")}</div>`;
-  if (cd === undefined) return chips + (cm.err ? `<div class="nc"><b>Price history unavailable</b><span class="how">${esc(cm.err)}</span></div>` : '<div class="muted small">Reading the price history…</div>');
-  if (!cd.ok) return chips + `<div class="nc"><b>Price history unavailable</b><span class="how">${esc(cd.error || "no reason given")}</span></div>${src("Hyperliquid mainnet public candles", cm.at, cm.cached)}`;
-  return chips + candleChart(cd.candles, fills, { label: `${c} ${UI.interval} candles` })
-    + `<span class="small muted">${fills.length ? `<span class="fm-key buy"></span> our buys <span class="fm-key sell"></span> our sells, ${esc(moneyWord())}, at their fill price. ` : ""}Mainnet prices: testnet fills can sit off the candles.</span>${src(cd.source || "Hyperliquid mainnet public candles", cm.at, cm.cached)}`;
+  const ov = UI.overlays || {};
+  const tfBtns = ["15m", "1h", "4h", "1d"].map((i) => `<button class="tv-btn${UI.interval === i ? " on" : ""}" data-interval="${i}" aria-pressed="${UI.interval === i}">${i}</button>`).join("");
+  const ovBtns = [
+    ["ema20", "EMA 20", "ov-cyan"],
+    ["ema50", "EMA 50", "ov-amber"],
+    ["vwap", "VWAP", "ov-violet"],
+    ["bb", "BB", "ov-blue"],
+    ["fills", "Fills", ""],
+    ["levels", "Levels", ""],
+  ].map(([k, lbl, cls]) => `<button class="tv-btn ${cls}${ov[k] ? " on" : ""}" data-ov="${k}" aria-pressed="${!!ov[k]}">${lbl}</button>`).join("");
+  const bar = `<div class="tv-toolbar"><div class="tv-group" role="group" aria-label="Candle interval">${tfBtns}</div><div class="tv-group" role="group" aria-label="Chart overlays">${ovBtns}</div></div>`;
+  if (cd === undefined) return bar + (cm.err ? `<div class="nc"><b>Price history unavailable</b><span class="how">${esc(cm.err)}</span></div>` : '<div class="muted small">Reading the price history…</div>');
+  if (!cd.ok) return bar + `<div class="nc"><b>Price history unavailable</b><span class="how">${esc(cd.error || "no reason given")}</span></div>${src("Hyperliquid mainnet public candles", cm.at, cm.cached)}`;
+  const useCanvas = typeof window !== "undefined" && window.ApexChart;
+  const body = useCanvas
+    ? `<div class="tv-host" data-chart-coin="${esc(c)}" data-chart-iv="${esc(UI.interval)}" data-chart-h="${levels && levels._h ? levels._h : 340}"></div>`
+    : candleChart(cd.candles, fills, { label: `${c} ${UI.interval} candles` });
+  return bar + body
+    + `<span class="small muted">${fills.length ? `<span class="fm-key buy"></span> our buys <span class="fm-key sell"></span> our sells, ${esc(moneyWord())}, at their fill price. ` : ""}${useCanvas ? "Scroll to zoom · drag to pan · double-click to reset. " : ""}Mainnet prices: testnet fills can sit off the candles.</span>${src(cd.source || "Hyperliquid mainnet public candles", cm.at, cm.cached)}`;
+}
+
+/* ---- Pro Terminal Workspace, Cross-Venue Arb Matrix, Intafaced MM Desk & LP/Licensing ---- */
+const TERM_DEFAULT_COINS = ["BTC", "ETH", "SOL", "HYPE", "ARB", "SUI", "AVAX", "DOGE", "LINK", "XRP", "PAXG", "xyz:GOLD"];
+
+function _termWatchlist(A, dk, a2) {
+  const seen = new Set(), out = [];
+  const add = (coin, held, pos) => {
+    const clean = String(coin || "").replace(/ spot$/, "").trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push({ coin: clean, held: !!held, pos: pos || null });
+  };
+  for (const p of (A && A.ok && Array.isArray(A.open)) ? A.open : []) add(p.coin, true, p);
+  const arb = (a2 && a2.cross_venue_matrix && a2.cross_venue_matrix.hl_funding_leaders) || [];
+  for (const r of arb.slice(0, 8)) add(r.coin, false, null);
+  for (const c of TERM_DEFAULT_COINS) add(c, false, null);
+  return out.slice(0, 28);
+}
+
+function _coinLevels(coin, A) {
+  const lv = [];
+  if (A && A.ok && Array.isArray(A.open)) {
+    const pos = A.open.find((p) => p.coin === coin);
+    if (pos && isNum(pos.entry)) {
+      lv.push({ label: `${pos.side === "long" ? "LONG" : "SHORT"} ENTRY`, px: pos.entry, color: pos.side === "long" ? "#d6fb3e" : "#ff8a94", bg: "rgba(13,15,13,0.9)" });
+    }
+  }
+  const st = stopsFor(UI.money);
+  if (st && Array.isArray(st.resting)) {
+    const rs = st.resting.find((x) => x && x.coin === coin && isNum(x.trigger));
+    if (rs) lv.push({ label: "EXCH STOP", px: rs.trigger, color: "#ffcf70", bg: "rgba(42,36,16,0.92)" });
+  }
+  return lv;
+}
+
+PAGES.terminal = {
+  needs() {
+    const c = UI.termCoin || "BTC";
+    const n = [["/api/desk"], ["/api/runners"], ["/api/apex2"], ["/api/candles", { coin: c, interval: UI.interval }], ["/api/shocks"]];
+    if (UI.money === "testnet") n.push(["/api/testnet/markets"]);
+    return n;
+  },
+  render() {
+    const c = UI.termCoin || "BTC", A = acc(), Rk = riskOf(A), dk = D("/api/desk"), a2 = D("/api/apex2"), a2m = M("/api/apex2");
+    const wl = _termWatchlist(A, dk, a2);
+    const fills = A.ok ? (A.fills || []).filter((f) => f.coin === c) : [];
+    const posList = A.ok && Array.isArray(A.open) ? A.open.filter((p) => p.coin === c || p.coin === c + " spot") : [];
+    const lv = _coinLevels(c, A);
+    lv._h = 420;
+    const wlHtml = wl.map((w) => {
+      const p = w.pos;
+      const right = p ? `<span class="term-wl-px"><span class="small">${px(p.mark)}</span><span class="small">${susd(p.upnl)}</span></span>` : `<span class="term-wl-px"><span class="small muted">watch</span></span>`;
+      return `<button class="term-wl-row${w.coin === c ? " on" : ""}" data-term-coin="${esc(w.coin)}"><span class="term-wl-sym">${w.held ? '<span class="term-wl-dot" title="Held"></span>' : ""}${esc(w.coin)}</span>${right}</button>`;
+    }).join("");
+
+    const arb = (a2 && a2.cross_venue_matrix && a2.cross_venue_matrix.spreads) || [];
+    const arbMini = arb.length ? tbl([
+      { h: "Coin", f: (x) => `<a href="#/coin/${encodeURIComponent(x.coin)}"><b>${esc(x.coin)}</b></a>` },
+      { h: "Long → Short", f: (x) => `<span class="small soft">${esc(x.long_venue)} → ${esc(x.short_venue)}</span>` },
+      { h: "Ann", n: 1, f: (x) => `<span class="arb-pos">${upct(x.ann_spread, 1)}</span>` },
+    ], arb.slice(0, 6)) : '<div class="small muted">Single venue feed active — connect Binance/Bybit/OKX feeds to rank cross-venue spreads.</div>';
+
+    const blotterTabs = [["positions", "Open Positions"], ["fills", "Recent Fills"], ["arb", "Cross-Venue Arb"], ["mm", "Intafaced MM"]];
+    const btBar = `<div class="chips" role="group">${blotterTabs.map(([k, lbl]) => `<button data-term-tab="${k}" class="${UI.termTab === k ? "on" : ""}" aria-pressed="${UI.termTab === k}">${lbl}</button>`).join("")}</div>`;
+    let btBody = "";
+    if (UI.termTab === "fills") {
+      btBody = tbl([
+        { h: "Time", f: (f) => when(f.t) },
+        { h: "Coin", f: (f) => `<a href="#/coin/${encodeURIComponent(f.coin)}"><b>${esc(f.coin)}</b></a>` },
+        { h: "Side", f: (f) => sidePill(f.side) },
+        { h: "Size", n: 1, f: (f) => qty(f.qty) },
+        { h: "Price", n: 1, f: (f) => px(f.px) },
+        { h: "Realised", n: 1, f: (f) => susd(f.pnl) },
+      ], ((A.ok && A.fills) || []).slice(0, 20), { empty: "No fills in this read." });
+    } else if (UI.termTab === "arb") {
+      btBody = arbMatrixTable(a2);
+    } else if (UI.termTab === "mm") {
+      btBody = intafacedMmTable(a2);
+    } else {
+      btBody = tbl([
+        { h: "Coin", f: (p) => `<button class="ghost small" data-term-coin="${esc(String(p.coin).replace(/ spot$/, ""))}">${esc(p.coin)}</button>` },
+        { h: "Side", f: (p) => sidePill(p.side) },
+        { h: "Value", n: 1, f: (p) => kusd(p.value) },
+        { h: "Entry", n: 1, f: (p) => px(p.entry) },
+        { h: "Mark", n: 1, f: (p) => px(p.mark) },
+        { h: "P&L", n: 1, f: (p) => susd(p.upnl) },
+      ], ((A.ok && A.open) || []).slice(0, 25), { empty: "No open positions." });
+    }
+
+    const brand = (a2 && a2.brand) || {};
+    return `<div class="term-shell">
+      <aside class="term-pane">
+        <h2>Watchlist <span class="small muted">${wl.length}</span></h2>
+        <div class="term-wl">${wlHtml}</div>
+      </aside>
+      <section class="term-pane">
+        <h2><span>${esc(c)} · Pro Chart</span><span class="aside"><a href="#/coin/${encodeURIComponent(c)}">Full coin view ›</a></span></h2>
+        ${priceHtml(c, fills, lv)}
+      </section>
+      <aside class="term-pane term-right">
+        <h2>Desk Telemetry <span class="mm-badge">${esc(moneyWord())}</span></h2>
+        ${line("Net asset value", A.ok ? `<b>${eqv(A.equity)}</b>` : DASH)}
+        ${line("24 h P&L", A.ok && isNum(A.day) ? susd(A.day) : DASH)}
+        ${line("Gross / Net", isNum(Rk.gx) ? `${num(Rk.gx, 2)}x · ${kusd(Rk.net)}` : DASH)}
+        ${gauge("Drawdown", Rk.dd, Rk.ddLimit, (v) => upct(v))}
+        <h2 style="margin-top:6px">Selected: ${esc(c)}</h2>
+        ${posList.length ? posList.map((p) => `${line("Side / Size", `${sidePill(p.side)} ${qty(p.qty)}`)}${line("Entry / Mark", `${px(p.entry)} / ${px(p.mark)}`)}${line("Open P&L", susd(p.upnl))}`).join("") : '<div class="small muted">No open position on this coin.</div>'}
+        <h2 style="margin-top:6px">Cross-Venue Spreads <a href="#/markets/arb" class="small">All ›</a></h2>
+        ${arbMini}
+        ${brand.organization ? `<div class="small muted" style="margin-top:4px">${esc(brand.organization)} · ${esc(brand.edition || "")}</div>` : ""}
+      </aside>
+    </div>
+    <section class="card full"><h2>Institutional Blotter <span class="aside">${src("Unified Terminal", a2m.at, a2m.cached)}</span></h2>${btBar}${btBody}</section>`;
+  },
+};
+
+function arbMatrixTable(a2) {
+  const xm = a2 && a2.cross_venue_matrix;
+  if (!xm || xm.error) return `<div class="err">Cross-venue matrix unavailable: ${esc((xm && xm.error) || "not in this read")}</div>`;
+  const sp = Array.isArray(xm.spreads) ? xm.spreads : [];
+  return tbl([
+    { h: "Coin", f: (r) => `<a href="#/coin/${encodeURIComponent(r.coin)}"><b>${esc(r.coin)}</b></a>` },
+    { h: "Long Venue", f: (r) => `${pill(r.long_venue, "long")} <span class="small num">${upct(r.long_ann, 1)}</span>` },
+    { h: "Short Venue", f: (r) => `${pill(r.short_venue, "short")} <span class="small num">${upct(r.short_ann, 1)}</span>` },
+    { h: "Ann. Spread", n: 1, f: (r) => `<span class="arb-pos">${upct(r.ann_spread, 1)}</span>` },
+    { h: "RT Cost", n: 1, f: (r) => `${num(r.rt_cost_bp, 1)} bp` },
+    { h: "Breakeven", n: 1, f: (r) => isNum(r.breakeven_days) ? `${num(r.breakeven_days, 1)} d` : DASH },
+  ], sp, { empty: "Need at least 2 recorded venue funding feeds (or Hyperliquid predictedFundings with Binance rates) to compute cross-venue spreads." });
+}
+
+function arbMatrixHtml() {
+  const a2 = D("/api/apex2"), a2m = M("/api/apex2");
+  if (!a2) return `<div class="card">${failNote("/api/apex2", null, "the cross-venue matrix")}</div>`;
+  const xm = a2.cross_venue_matrix || {};
+  const vRows = Array.isArray(xm.venues) ? xm.venues : [];
+  const hlTop = Array.isArray(xm.hl_funding_leaders) ? xm.hl_funding_leaders : [];
+  return `<div class="row"><section class="card full"><h2>Cross-Venue Annualised Funding & Arbitrage Matrix <span class="aside">${pill(`${(xm.connected_venues || []).length} feeds active`, (xm.connected_venues || []).length >= 2 ? "ok" : "warn")} ${src(xm.source || "data/venues/funding", tms(xm.at) || a2m.at, a2m.cached)}</span></h2>
+    <span class="small muted">${esc(xm.clock_rule || "Every venue annualised on its own interval clock.")} Read-only scanner: no orders are placed from this view.</span>
+    ${arbMatrixTable(a2)}</section></div>
+    <div class="row"><section class="card wide"><h2>Multi-Venue Feed & Order-Path Readiness</h2>${tbl([
+      { h: "Venue", f: (v) => `<b>${esc(v.label)}</b>` },
+      { h: "Feed", f: (v) => v.connected ? pill(`${v.coins} coins`, "ok") : pill("not connected") },
+      { h: "Interval", n: 1, f: (v) => isNum(v.default_interval_h) ? `${v.default_interval_h} h` : DASH },
+      { h: "Taker / Maker", n: 1, f: (v) => `${num(v.taker_bp, 1)} / ${num(v.maker_bp, 1)} bp` },
+      { h: "Order path", f: (v) => pill(v.order_path || "none", v.order_path === "live" ? "ok" : "") },
+    ], vRows)}</section>
+    <section class="card"><h2>Hyperliquid Funding Leaders (Annualised)</h2>${tbl([
+      { h: "Coin", f: (r) => `<a href="#/coin/${encodeURIComponent(r.coin)}"><b>${esc(r.coin)}</b></a>` },
+      { h: "Ann. Rate", n: 1, f: (r) => pct(r.ann, 1) },
+      { h: "Interval", n: 1, f: (r) => `${num(r.interval_h, 0)} h` },
+    ], hlTop.slice(0, 12), { empty: "No Hyperliquid funding snapshots recorded yet." })}</section></div>`;
+}
+
+function intafacedMmTable(a2) {
+  const mm = a2 && a2.intafaced_mm;
+  if (!mm || mm.error) return `<div class="err">Intafaced MM status unavailable: ${esc((mm && mm.error) || "not in this read")}</div>`;
+  return tbl([
+    { h: "Engine Module", f: (m) => `<b>${esc(m.label)}</b>` },
+    { h: "File", f: (m) => `<code>${esc(m.path)}</code>` },
+    { h: "Status", f: (m) => m.present ? pill("ready", "ok") : pill("missing", "bad") },
+    { h: "Function", f: (m) => `<span class="small soft">${esc(m.role)}</span>` },
+  ], mm.modules || []);
+}
+
+function intafacedDeskHtml() {
+  const a2 = D("/api/apex2"), a2m = M("/api/apex2");
+  if (!a2) return `<div class="card">${failNote("/api/apex2", null, "the Intafaced market-maker desk")}</div>`;
+  const mm = a2.intafaced_mm || {};
+  const env = mm.pilot_envelope || {};
+  return `<div class="row"><section class="card full"><h2>Intafaced Exchange House Market-Maker Desk <span class="aside"><span class="mm-badge">${num(mm.ready_modules, 0)} / ${num(mm.total_modules, 0)} core engines ready</span> ${pill(mm.adapter_status || "staged", "info")}</span></h2>
+    <p class="small soft">${esc(mm.adapter_boundary || "Decoupled adapter boundary.")}</p>
+    ${intafacedMmTable(a2)}
+    ${src("APEX MM & Multi-Venue OMS Spine", tms(mm.at) || a2m.at, a2m.cached)}</section></div>
+    <div class="row"><section class="card"><h2>Current Risk Envelope (Pilot & House Guardrails)</h2>
+      ${line("Hard capital cap", usd(env.hard_cap_usd, 0))}
+      ${line("Max gross leverage", isNum(env.max_gross) ? num(env.max_gross, 1) + "x" : DASH)}
+      ${line("Per-coin cap", upct(env.max_coin, 1))}
+      ${line("Real margin ceiling", upct(env.margin_max, 0))}
+      <span class="small muted">Enforced by apex/live/mainnet.py, apex/desk/venue_spine.py, and 24 audit switches in oms_switches.py.</span></section>
+    <section class="card"><h2>Client Flow & Inventory Hedging (Staged)</h2>
+      ${nc("Intafaced Exchange live venue adapter", "Once the separate-repo Intafaced adapter connects through MultiVenueAdapter, this desk streams net client exposure, house quotes, external venue hedges, insurance fund reserves, and spread capture.")}</section></div>`;
+}
+
+function licensingHtml() {
+  const a2 = D("/api/apex2"), a2m = M("/api/apex2");
+  if (!a2) return `<div class="card">${failNote("/api/apex2", null, "the LP & licensing view")}</div>`;
+  const br = a2.brand || {}, ts = a2.investor_tearsheet || {};
+  const tiers = Array.isArray(br.editions_catalog) ? br.editions_catalog : [];
+  return `<div class="row"><section class="card full"><h2>${esc(br.product_name || "APEX Terminal")} · LP Tear Sheet & Commercial Licensing <span class="aside">${pill(br.edition || "Institutional", "ok")} ${src("brand.py + forward ledger", tms(ts.at) || a2m.at, a2m.cached)}</span></h2>
+    <p class="small soft">${esc(br.tagline || "")} — Built as our proprietary Intafaced market-maker & hedge fund engine, packaged cleanly for white-label licensing to external hedge funds, family offices, and individual traders.</p>
+    <div class="tier-grid">${tiers.map((t) => `<div class="tier-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3>${esc(t.tier)}</h3>${pill(t.status || "Ready", t.status === "Active Core" ? "ok" : "info")}</div><div class="small muted">${esc(t.audience)}</div><ul>${(t.capabilities || []).map((c) => `<li>${esc(c)}</li>`).join("")}</ul></div>`).join("")}</div></section></div>
+    <div class="row"><section class="card"><h2>Verified Forward Track Record (LP Proof)</h2>
+      ${line("Tamper-evident ledger", ts.ledger_present ? pill(`${ts.ledger_lines} stamped lines`, "ok") : pill("not started", "warn"))}
+      ${line("Registered books", esc((ts.ledger_books || []).join(", ") || "none"))}
+      ${line("Ledger head hash", `<code>${esc(ts.ledger_head_prefix || "–")}</code>`)}
+      ${line("Live fill chaining (Y11)", ts.fills_chaining_on ? pill("ON", "ok") : pill("OFF", "warn"))}
+      ${line("External anchors", `<span class="small soft">${esc(ts.anchors || "")}</span>`)}
+      ${line("Custody policy", `<span class="small soft">${esc(ts.custody || "")}</span>`)}
+      <span class="small muted">Anyone can verify the ledger independently with <code>python apex/fund/ledger_verify.py state/ledger --online</code>.</span></section>
+    <section class="card"><h2>White-Label Configuration</h2>
+      ${line("Organization", `<b>${esc(br.organization || "–")}</b>`)}
+      ${line("Product title", esc(br.product_name || "APEX Terminal"))}
+      ${line("Config source", `<code>${esc(br.source || "default")}</code>`)}
+      ${line("White-label ready", br.white_label_ready ? pill("yes (state/app/brand.json)", "ok") : pill("no"))}
+      <span class="small muted">Customize product name, organization, edition, and validated hex accent via non-secret <code>state/app/brand.json</code>.</span></section></div>
+    <div class="row"><section class="card full"><h2>Evidence-to-Size Governor (Live Capital Discipline)</h2>${evidenceSizingHtml(a2, a2m)}</section></div>`;
+}
+
+function mountCharts() {
+  if (typeof window === "undefined" || !window.ApexChart) return;
+  const A = acc();
+  for (const host of $$(".tv-host", view)) {
+    const coin = host.dataset.chartCoin, iv = host.dataset.chartIv || UI.interval, h = Number(host.dataset.chartH) || 340;
+    const cd = D("/api/candles", { coin, interval: iv });
+    if (!cd || !cd.ok || !Array.isArray(cd.candles)) continue;
+    const fills = (A.ok && Array.isArray(A.fills) ? A.fills : []).filter((f) => f.coin === coin).map((f) => ({ t: tms(f.t), px: f.px, side: f.side, qty: f.qty }));
+    const levels = _coinLevels(coin, A);
+    window.ApexChart.mount(host, { coin, interval: iv, candles: cd.candles, fills, levels, overlays: UI.overlays || {}, height: h });
+  }
+}
+
+function applyBrand() {
+  const a2 = D("/api/apex2"), br = a2 && a2.brand;
+  if (!br || typeof document === "undefined") return;
+  const tg = $("#brand-tagline"), ed = $("#brand-edition");
+  if (tg && br.product_name) tg.textContent = br.product_name;
+  if (ed && br.edition) ed.textContent = `${br.short_name || "APEX"} · ${br.edition}`;
+  if (br.custom_loaded && br.accent && document.documentElement && document.documentElement.style) {
+    document.documentElement.style.setProperty("--acid", br.accent);
+  }
 }
 function candleChart(rows, fills, o = {}) {
   // Candles in a stretched SVG, as lineChart draws its line; the axis labels and our fills are HTML on top, so they keep their shape.
@@ -2658,6 +2909,11 @@ function cmdItems() {
     const tabs = tabsOf(s);
     for (const [k, t] of tabs) if (k !== tabs[0][0]) out.push({ label: `${s.label} › ${t}`, hint: "page", go: `#/${s.id}/${k}` });
   }
+  // Bloomberg-style quick institutional commands
+  out.push({ label: "PRO TERMINAL (Chart + Watchlist + Arb)", hint: "TERM · g p", go: "#/terminal" });
+  out.push({ label: "CROSS-VENUE ARB MATRIX", hint: "ARB · funding spreads", go: "#/markets/arb" });
+  out.push({ label: "INTAFACED MARKET-MAKER DESK", hint: "MM · house liquidity", go: "#/treasury/desk" });
+  out.push({ label: "LP TEAR SHEET & LICENSING", hint: "LP · white-label", go: "#/treasury/licensing" });
   // "Where is…?": every page of the classic Control Center by the name its menu gave it, and its place here
   for (const [name, key] of OLD_NAMES) if (!(VIEWER && key === "phones")) out.push({ label: `Where is ${name}?`, hint: `classic page → ${OLD_PAGES[key][1]}`, go: OLD_PAGES[key][0] });
   for (const r of runnerRows()) if (!r.error) out.push({ label: `Runner ${runnerLabel(r.name)}`, hint: "Strategies › Runners", go: `#/strategies/runners/${encodeURIComponent(r.name)}` });
@@ -2749,7 +3005,8 @@ function render() {
   for (const [p, q] of P.needs(R)) ensure(p, q);
   drawChrome(R);
   // the classic page's backdrop per section: the crosshair for the money, the spiral for research, the wave for the machine
-  document.body.dataset.section = { home: "trading", trade: "trading", markets: "trading", coin: "trading", strategies: "research" }[R.sec] || "system";
+  document.body.dataset.section = { home: "trading", terminal: "trading", trade: "trading", markets: "trading", coin: "trading", strategies: "research" }[R.sec] || "system";
+  applyBrand();
   const s = SECTIONS.find((x) => x.id === R.sec);
   $("#page-title").textContent = R.sec === "coin" ? R.coin : s.title;
   $("#page-sub").textContent = R.sec === "coin" ? `${moneyWord()} · every venue` : `${s.q}? · ${moneyWord()}${UI.money === "paper" && paperSel() ? " · " + paperSel() : ""}`;
@@ -2761,8 +3018,9 @@ function render() {
   // and comparing with the DOM would redraw the whole page on every refresh (2026-11-20).
   // Another page or money is always redrawn, even to the same HTML: Live's Performance and Closed tabs draw the same "not connected" note
   // as Positions, so the Positions heatmap live.js had added stayed under them (2026-11-20 QA).
-  const pageKey = R.sec + R.tab + UI.money;
+  const pageKey = R.sec + R.tab + UI.money + (R.sec === "terminal" ? UI.termCoin + UI.termTab : "");
   if (LAST_HTML !== html || !view.firstChild || UI.lastKey !== pageKey) { view.innerHTML = html; LAST_HTML = html; view.classList[R.sec + R.tab !== UI.lastPage ? "add" : "remove"]("enter"); UI.lastPage = R.sec + R.tab; UI.lastKey = pageKey; }
+  mountCharts();
   if (UI.drawer) { if (UI.drawer.kind === "help") ensure("/api/guide"); renderDrawer(); }
   try { if (typeof CustomEvent === "function" && document.dispatchEvent) document.dispatchEvent(new CustomEvent("apex:render", { detail: { section: R.sec, tab: R.tab, money: UI.money } })); } catch (e) { }
   if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(markScrollers);
@@ -2880,6 +3138,12 @@ document.addEventListener("click", (e) => {
   if (mo) { setMoney(mo.dataset.money); return; }
   const iv = e.target.closest("[data-interval]");
   if (iv) { UI.interval = iv.dataset.interval; store.set("interval", UI.interval); scheduleRender(); return; }
+  const tc = e.target.closest("[data-term-coin]");
+  if (tc) { UI.termCoin = tc.dataset.termCoin; store.set("termCoin", UI.termCoin); scheduleRender(); return; }
+  const tt = e.target.closest("[data-term-tab]");
+  if (tt) { UI.termTab = tt.dataset.termTab; store.set("termTab", UI.termTab); scheduleRender(); return; }
+  const ov = e.target.closest("[data-ov]");
+  if (ov) { const k = ov.dataset.ov; UI.overlays = { ...(UI.overlays || {}), [k]: !(UI.overlays && UI.overlays[k]) }; store.set("overlays", UI.overlays); scheduleRender(); return; }
   const st = e.target.closest("[data-stage]");
   if (st) { UI.stage = st.dataset.stage; store.set("stage", UI.stage); scheduleRender(); return; }
   const sr = e.target.closest("[data-strategy]");

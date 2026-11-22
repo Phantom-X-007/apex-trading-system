@@ -19,7 +19,7 @@ def test_sw_caches_v2_assets_and_evicts_old_shell():
     info = PD.check_sw_v2_support(SW)
     assert info["ok"] is True
     assert info["caches_v2"] is True
-    assert info["shell"] == "apex-shell-v10"
+    assert info["shell"] == "apex-shell-v11"
 
 
 def test_v2_index_manifest_sets_start_v2():
@@ -201,14 +201,14 @@ def test_server_phone_v2_token_samesite_lax_manifest_kill_status_and_a11_a12(mon
                 body = r.read().decode("utf-8")
                 cookie = r.headers.get("Set-Cookie", "")
                 assert r.status == 200
-                assert "APEX Control Center 2.0" in body
+                assert "APEX Terminal" in body
                 assert "SameSite=Lax" in cookie and "Secure" in cookie
 
         # 1b. Phone visit to /?classic=1 explicitly opens Classic view; remote links_url targets /v2/?t=
         req_cl = urllib.request.Request(f"http://127.0.0.1:{port}/?classic=1", headers={"Host": "apex-pc.tailtest.ts.net", "Cookie": f"{S.COOKIE}={tok}"})
         with urllib.request.urlopen(req_cl, timeout=5) as r:
             body = r.read().decode("utf-8")
-            assert r.status == 200 and "/static/app.js?v=" in body and "APEX Control Center 2.0" not in body
+            assert r.status == 200 and "/static/app.js?v=" in body and "APEX Terminal" not in body
         assert R.links_url(tok) == f"https://apex-pc.tailtest.ts.net/v2/?t={tok}"
 
         # 1c. Remote /manifest.webmanifest defaults start_url to /v2/?t=<tok>

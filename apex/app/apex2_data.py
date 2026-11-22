@@ -529,6 +529,240 @@ def oms_switches(mainnet_dir: Optional[Path] = None, ideas_dir: Optional[Path] =
     }
 
 
+def brand(path: Optional[Path] = None) -> dict:
+    """White-label branding, workspaces, and licensing catalog (apex/app/brand.py)."""
+    from . import brand as BR
+    return BR.config(path=path)
+
+
+def cross_venue_matrix(venues_dir: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+    """Read-only cross-venue annualised funding & spread matrix across recorded venue feeds.
+
+    GROUND_TRUTH §1.2: Never compare raw funding rates across venues with different intervals.
+    Every venue rate is annualised on its own interval clock: `rate * (24 / interval_h) * 365`.
+    """
+    from .. import venue_profiles as vp
+    base = Path(venues_dir) if venues_dir is not None else Path("data/venues/funding")
+    key = f"cross_venue_matrix:{base.resolve()}"
+    now_t = time.time()
+    hit = _cache.get(key)
+    if hit and now_t - hit[0] < ttl_s:
+        return hit[1]
+
+    import gzip
+
+    venue_latest: Dict[str, Dict[str, dict]] = {}
+    venue_meta: Dict[str, dict] = {}
+    for vname, prof in vp.PROFILES.items():
+        vdir = base / vname
+        default_ih = float(prof.interval_h or 8.0)
+        vmeta = {
+            "venue": vname,
+            "label": prof.label,
+            "order_path": prof.order_path,
+            "taker_bp": prof.taker_bp,
+            "maker_bp": prof.maker_bp,
+            "default_interval_h": prof.interval_h,
+            "files": 0,
+            "newest_file": None,
+            "coins": 0,
+            "connected": False,
+        }
+        if vdir.is_dir():
+            files = sorted(list(vdir.glob("*.jsonl.gz")) + list(vdir.glob("*.jsonl")))
+            vmeta["files"] = len(files)
+            if files:
+                newest = files[-1]
+                vmeta["newest_file"] = newest.name
+                latest_by_coin: Dict[str, dict] = {}
+                try:
+                    raw = gzip.decompress(newest.read_bytes()).decode("utf-8", errors="replace") if newest.suffix == ".gz" else newest.read_text(encoding="utf-8", errors="replace")
+                    for ln in raw.splitlines()[-4000:]:
+                        if not ln.strip():
+                            continue
+                        try:
+                            row = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        coin = str(row.get("coin") or row.get("symbol") or "").strip().upper()
+                        if not coin:
+                            continue
+                        rate = row.get("rate")
+                        if rate is None:
+                            rate = row.get("funding")
+                        try:
+                            rate_f = float(rate)
+                        except (TypeError, ValueError):
+                            continue
+                        ih = float(row.get("interval_h") or default_ih)
+                        if ih <= 0:
+                            ih = default_ih
+                        ann = rate_f * (24.0 / ih) * 365.0
+                        latest_by_coin[coin] = {
+                            "rate": rate_f,
+                            "interval_h": ih,
+                            "ann": ann,
+                            "t": row.get("t") or row.get("at") or row.get("time"),
+                            "bin_rate": row.get("bin_rate"),
+                        }
+                        # Hyperliquid predictedFundings rows can carry bin_rate (Binance 8h predicted funding)
+                        if vname == "hyperliquid" and row.get("bin_rate") is not None:
+                            try:
+                                br = float(row["bin_rate"])
+                                venue_latest.setdefault("binance_pred", {})[coin] = {
+                                    "rate": br,
+                                    "interval_h": 8.0,
+                                    "ann": br * 3.0 * 365.0,
+                                    "t": row.get("t") or row.get("at"),
+                                }
+                            except (TypeError, ValueError):
+                                pass
+                except OSError:
+                    latest_by_coin = {}
+                if latest_by_coin:
+                    venue_latest[vname] = latest_by_coin
+                    vmeta["coins"] = len(latest_by_coin)
+                    vmeta["connected"] = True
+        venue_meta[vname] = vmeta
+
+    # Compute cross-venue annualised funding spreads across all coins observed on >=2 feeds
+    all_coins: set = set()
+    for cmap in venue_latest.values():
+        all_coins.update(cmap.keys())
+    spreads = []
+    for coin in sorted(all_coins):
+        obs = []
+        for vname, cmap in venue_latest.items():
+            if coin in cmap:
+                obs.append((vname, cmap[coin]))
+        if len(obs) < 2:
+            continue
+        obs.sort(key=lambda x: x[1]["ann"])
+        lo_v, lo = obs[0]
+        hi_v, hi = obs[-1]
+        ann_spread = hi["ann"] - lo["ann"]
+        lo_prof = vp.PROFILES.get(lo_v.replace("_pred", ""))
+        hi_prof = vp.PROFILES.get(hi_v.replace("_pred", ""))
+        rt_cost_bp = 2.0 * ((lo_prof.taker_bp if lo_prof else 5.0) + (hi_prof.taker_bp if hi_prof else 5.0))
+        daily_edge_bp = (ann_spread / 365.0) * 10_000.0
+        breakeven_d = (rt_cost_bp / daily_edge_bp) if daily_edge_bp > 1e-6 else None
+        spreads.append({
+            "coin": coin,
+            "long_venue": lo_v,
+            "long_ann": round(lo["ann"], 4),
+            "short_venue": hi_v,
+            "short_ann": round(hi["ann"], 4),
+            "ann_spread": round(ann_spread, 4),
+            "rt_cost_bp": round(rt_cost_bp, 1),
+            "breakeven_days": round(breakeven_d, 1) if breakeven_d is not None else None,
+        })
+    spreads.sort(key=lambda x: x["ann_spread"], reverse=True)
+
+    # Also list top Hyperliquid standalone annualised carry rates if only 1 venue is connected
+    hl_top = []
+    for coin, r in sorted((venue_latest.get("hyperliquid") or {}).items(), key=lambda kv: abs(kv[1]["ann"]), reverse=True)[:20]:
+        hl_top.append({"coin": coin, "ann": round(r["ann"], 4), "interval_h": r["interval_h"], "rate": r["rate"]})
+
+    res = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source": base.as_posix(),
+        "venues": list(venue_meta.values()),
+        "connected_venues": sorted(k for k, v in venue_latest.items() if v),
+        "spreads": spreads[:30],
+        "hl_funding_leaders": hl_top,
+        "clock_rule": "Every rate annualised on its own venue interval: rate * (24 / interval_h) * 365",
+    }
+    _cache[key] = (now_t, res)
+    return res
+
+
+def intafaced_mm(root: Optional[Path] = None) -> dict:
+    """Read-only status of APEX's house market-making modules & Intafaced Exchange adapter boundary."""
+    from ..live import mainnet as mn
+    base = Path(root) if root is not None else Path(".")
+    modules = (
+        ("Avellaneda-Stoikov & Flow MM", "apex/flow_mm.py", "Inventory-skewed quoting, informed-flow & toxicity filter"),
+        ("Microstructure Quoting Engine", "apex/micro/mm.py", "Queue position, spread dynamics & order-book microstructure"),
+        ("Multi-Venue OMS Spine", "apex/desk/venue_spine.py", "Idempotent SentJournal, lookup-before-resend, cross-venue risk"),
+        ("Verified ADL Risk Monitor", "apex/adl.py", "Verified price-gain x leverage ADL priority index (WATCH 1.5 / HIGH 3.0)"),
+        ("Exchange-Side Protective Stops", "apex/live/exch_stops.py", "Reduce-only stop-market placement while host is offline"),
+        ("Audit Safety Switches (24)", "apex/live/oms_switches.py", "Staged live-path guardrails (all OFF until approved)"),
+    )
+    items = []
+    for label, rel, role in modules:
+        p = base / rel
+        items.append({"label": label, "path": rel, "role": role, "present": p.is_file()})
+    return {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "exchange": "Intafaced Exchange",
+        "adapter_status": "decoupled_staged",
+        "adapter_boundary": "Separate repository (intafaced-github: svc-trade, exchange-contract, svc-quant). Connects strictly via apex/desk/venue_spine.MultiVenueAdapter; zero direct internal imports.",
+        "modules": items,
+        "ready_modules": sum(1 for x in items if x["present"]),
+        "total_modules": len(items),
+        "pilot_envelope": {
+            "hard_cap_usd": float(mn.HARD_CAP_USD),
+            "max_gross": float(mn.MAX_GROSS),
+            "max_coin": float(mn.MAX_COIN),
+            "margin_max": float(mn.MARGIN_MAX),
+        },
+    }
+
+
+def investor_tearsheet(root: Optional[Path] = None) -> dict:
+    """Read-only LP / Family Office tear sheet summary from the tamper-evident forward ledger & governor."""
+    import hashlib
+    base = Path(root) if root is not None else Path(".")
+    ledger_dir = base / "state" / "ledger"
+    ledger_file = ledger_dir / "ledger.jsonl"
+    fills_on = (ledger_dir / "fills.json").exists()
+    books: List[str] = []
+    lines = 0
+    first_t = None
+    last_t = None
+    head_prefix = None
+    if ledger_file.is_file():
+        for raw in ledger_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw.strip():
+                continue
+            lines += 1
+            head_prefix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                t = row.get("t")
+                if first_t is None and t:
+                    first_t = t
+                if t:
+                    last_t = t
+                reg_books = (row.get("registry") or {}).get("books") if isinstance(row.get("registry"), dict) else None
+                if isinstance(reg_books, dict):
+                    for b in sorted(reg_books):
+                        if b not in books:
+                            books.append(b)
+                ch = row.get("change") if isinstance(row.get("change"), dict) else None
+                if ch and isinstance(ch.get("add_books"), dict):
+                    for b in sorted(ch["add_books"]):
+                        if b not in books:
+                            books.append(b)
+    return {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ledger_present": ledger_file.is_file(),
+        "ledger_lines": lines,
+        "ledger_books": books,
+        "ledger_first_t": first_t,
+        "ledger_last_t": last_t,
+        "ledger_head_prefix": head_prefix,
+        "fills_chaining_on": fills_on,
+        "anchors": "DigiCert + Sectigo RFC 3161 + Bitcoin OpenTimestamps",
+        "custody": "Self-custodied API wallets (withdrawals disabled on exchange)",
+    }
+
+
 def page() -> dict:
     from .. import runner_names as rn
     from ..trials import REGISTRY_TRIALS
@@ -537,7 +771,9 @@ def page() -> dict:
            "liquidation": liq or None, "clone_groups": clone_groups(),
            "runners": {"stack": list(rn.STACK_RUNNERS), "paper": list(rn.PAPER_RUNNERS)}, "trials": REGISTRY_TRIALS}
     for k, fn in (("stops", stops), ("clock", clock), ("accounts", accounts), ("ledger", ledger),
-                  ("shock_recorder", shock_recorder), ("evidence_sizing", evidence_sizing), ("oms_switches", oms_switches)):
+                  ("shock_recorder", shock_recorder), ("evidence_sizing", evidence_sizing), ("oms_switches", oms_switches),
+                  ("brand", brand), ("cross_venue_matrix", cross_venue_matrix), ("intafaced_mm", intafaced_mm),
+                  ("investor_tearsheet", investor_tearsheet)):
         try:                                              # one unreadable part costs that panel, not the page
             out[k] = fn()
         except Exception as e:

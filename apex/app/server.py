@@ -375,17 +375,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(421, b"wrong host", "text/plain")
         url = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(url.query)
-        if url.path in ("/", "/v2", "/v2/") and "t" in q:    # first visit from a link (classic or v2): keep the token in a cookie
+        if url.path in ("/", "/v2", "/v2/") and "t" in q:    # first visit from a link: keep the token in a cookie (unified APEX Terminal by default)
             t = q["t"][0]
             role = self._role(t)
             if not role:
                 return self._send(403, LOCKED.encode(), "text/html; charset=utf-8")
             want_classic = (q.get("classic") or [""])[0] == "1"
-            is_v2 = url.path in ("/v2", "/v2/") or (not self._local() and not want_classic)
+            is_v2 = not want_classic
             # Desktop keeps SameSite=Strict; remote phones over Tailscale HTTPS use SameSite=Lax so iOS top-level links from Telegram/Notes/QR keep the session (every API/POST also requires X-APEX-Token).
             cookie = f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000" if self._local() else f"{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure"
             if self._local():                                # on the PC: drop it from the address bar
-                return self._send(303, b"", "text/plain", {"Location": "/v2/" if is_v2 else "/", "Set-Cookie": cookie})
+                loc = "/v2/" if url.path in ("/v2", "/v2/") else ("/?classic=1" if want_classic else "/")
+                return self._send(303, b"", "text/plain", {"Location": loc, "Set-Cookie": cookie})
             return self._page(t, role, {"Set-Cookie": cookie}, v2=is_v2)   # on a phone: keep the link, so Add to Home Screen saves one that opens
         tok = self._cookie_token() or self.headers.get("X-APEX-Token", "")
         role = self._role(tok)
@@ -394,8 +395,8 @@ class Handler(BaseHTTPRequestHandler):
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             want_classic = (q.get("classic") or [""])[0] == "1"
-            return self._page(tok, role, v2=(not self._local() and not want_classic))
-        if url.path in ("/v2", "/v2/", "/v2/index.html"):      # the new Control Center (static/v2): the same token and header as the page above
+            return self._page(tok, role, v2=(not want_classic))
+        if url.path in ("/v2", "/v2/", "/v2/index.html"):      # alias to the same unified APEX Terminal
             if not authed:
                 return self._send(401, LOCKED.encode(), "text/html; charset=utf-8")
             return self._page(tok, role, v2=True)
@@ -412,7 +413,7 @@ class Handler(BaseHTTPRequestHandler):
             start_v2 = (start_q == "v2") or (not self._local() and start_q != "classic")
             base = "/v2/" if start_v2 else "/"
             start = f"{base}?t={tok}" if authed else base
-            man = {"name": "APEX Control Center", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
+            man = {"name": "APEX Terminal", "short_name": "APEX", "start_url": start, "scope": "/", "display": "standalone",
                    "background_color": "#060706", "theme_color": "#060706",
                    "icons": [{"src": "/static/icons/apex-four-vane-192.png", "sizes": "192x192", "type": "image/png"},
                              {"src": "/static/icons/apex-four-vane-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]}
@@ -559,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
         folder, prefix = (STATIC / "v2", "/v2/") if v2 else (STATIC, "/static/")
         html = ((folder / "index.html").read_text(encoding="utf-8").replace("{{TOKEN}}", tok).replace("{{VERSION}}", VERSION)
                 .replace("{{ROLE}}", role).replace("{{WHO}}", (name or "team").replace("<", "").replace('"', "")))
-        for asset in ("app.js", "app.css", "live.js", "live.css"):   # a new version reaches every browser and phone at once
+        for asset in ("app.js", "app.css", "live.js", "live.css", "chart.js", "terminal.css"):   # a new version reaches every browser and phone at once
             try:
                 html = html.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
             except OSError:
