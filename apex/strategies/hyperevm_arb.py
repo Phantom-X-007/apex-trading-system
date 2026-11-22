@@ -68,9 +68,13 @@ _STRUCTURAL_REJECTIONS = frozenset(
         "thin_evm_pool",
         "stale_quote",
         "future_quote",
+        "missing_timestamp",
         "out_of_order",
         "core_slippage_cap",
         "cooldown_active",
+        "unwind_unresolved",
+        "not_executable",
+        "exceeds_max_notional",
     }
 )
 
@@ -282,6 +286,94 @@ def walk_core_book(
         unfilled_qty=float(remaining),
         worst_px=float(worst_px),
         notional_usd=float(notional),
+        top_px=float(top_px),
+        levels_consumed=levels_consumed,
+        is_full_fill=is_full_fill,
+    )
+
+
+def walk_core_book_by_notional(
+    levels: Sequence[LevelInput],
+    notional_usd: float,
+) -> BookWalkResult:
+    """Walk discrete HyperCore L2 levels spending at most `notional_usd` in quote USD.
+
+    Ensures buy-side Core walks enforce a real walked-cost USD budget rather than
+    approximating quantity via top-of-book price.
+    """
+    if not (math.isfinite(notional_usd) and notional_usd >= 0.0):
+        raise ValueError(f"notional_usd must be finite and >= 0, got {notional_usd!r}")
+
+    parsed = _parse_l2_levels(levels)
+    top_px = parsed[0][0] if parsed else math.nan
+
+    if notional_usd == 0.0:
+        return BookWalkResult(
+            vwap=top_px if math.isfinite(top_px) else 0.0,
+            filled_qty=0.0,
+            unfilled_qty=0.0,
+            worst_px=top_px if math.isfinite(top_px) else 0.0,
+            notional_usd=0.0,
+            top_px=top_px,
+            levels_consumed=0,
+            is_full_fill=True,
+        )
+
+    if not parsed:
+        return BookWalkResult(
+            vwap=math.nan,
+            filled_qty=0.0,
+            unfilled_qty=math.nan,
+            worst_px=math.nan,
+            notional_usd=0.0,
+            top_px=math.nan,
+            levels_consumed=0,
+            is_full_fill=False,
+        )
+
+    tol = 1e-12 * max(1.0, float(notional_usd))
+    rem_usd = float(notional_usd)
+    filled_qty = 0.0
+    spent_usd = 0.0
+    worst_px = math.nan
+    levels_consumed = 0
+
+    for px, sz in parsed:
+        if rem_usd <= tol:
+            rem_usd = 0.0
+            break
+        lvl_usd = px * sz
+        if lvl_usd >= rem_usd - tol:
+            spend = min(rem_usd, lvl_usd)
+            take = spend / px
+            filled_qty += take
+            spent_usd += spend
+            worst_px = px
+            levels_consumed += 1
+            rem_usd = 0.0
+            break
+        filled_qty += sz
+        spent_usd += lvl_usd
+        worst_px = px
+        levels_consumed += 1
+        rem_usd -= lvl_usd
+
+    if rem_usd <= tol:
+        is_full_fill = True
+        unfilled_qty = 0.0
+        spent_out = float(notional_usd)
+    else:
+        is_full_fill = False
+        unfilled_qty = float(rem_usd / worst_px) if (math.isfinite(worst_px) and worst_px > 0.0) else math.nan
+        spent_out = float(spent_usd)
+
+    vwap = float(spent_out / filled_qty) if filled_qty > 0.0 else math.nan
+    return BookWalkResult(
+        vwap=vwap,
+        filled_qty=float(filled_qty),
+        unfilled_qty=float(unfilled_qty),
+        worst_px=float(worst_px),
+        notional_usd=spent_out,
         top_px=float(top_px),
         levels_consumed=levels_consumed,
         is_full_fill=is_full_fill,
@@ -588,6 +680,11 @@ class CrossDomainArbResult:
     quote_age_ms: float
     accepted: bool
     rejection_reasons: Tuple[str, ...]
+    unwind_unresolved: bool = False
+    residual_unhedged_qty: float = 0.0
+    raw_unwind_cost_usd: float = 0.0
+    success_cashflow_usd: float = 0.0
+    failure_cashflow_usd: float = 0.0
 
     @property
     def rejection_reason(self) -> Optional[str]:
@@ -625,10 +722,17 @@ def _compute_unwind_cost_usd(
     evm_fee_bp: float,
     gas_usd: float,
     d_lat: float,
-) -> float:
-    """Cost to flatten an unhedged base residual back through the post-trade EVM pool."""
+) -> Tuple[float, bool, float]:
+    """Cost to flatten an unhedged base residual back through the post-trade EVM pool.
+
+    Returns ``(unwind_cost_usd, unwind_unresolved, residual_unhedged_qty)``.
+    When the reverse unwind trade cannot be priced against executable pool depth
+    (e.g., concentrated-liquidity band exhaustion or missing post-trade pool),
+    NEVER fabricates a finite fallback exit price: returns
+    ``(math.nan, True, float(qty_to_unwind))``.
+    """
     if qty_to_unwind <= 0.0 or evm_swap.base_qty <= 0.0:
-        return 0.0
+        return (0.0, False, 0.0)
 
     frac = min(1.0, qty_to_unwind / evm_swap.base_qty)
     drift_usd = qty_to_unwind * evm_swap.spot_px * d_lat
@@ -642,10 +746,8 @@ def _compute_unwind_cost_usd(
             rev = post.quote_sell_base(qty_to_unwind, evm_fee_bp)
             if not rev.exhausted and math.isfinite(rev.quote_usd):
                 roundtrip_loss = max(0.0, pro_rata_entry - rev.quote_usd)
-                return float(roundtrip_loss + gas_usd + drift_usd)
-        # Fallback if post-trade CL pool was at boundary
-        fallback_loss = pro_rata_entry * (2.0 * f_evm + 0.05)
-        return float(fallback_loss + gas_usd + drift_usd)
+                return (float(roundtrip_loss + gas_usd + drift_usd), False, 0.0)
+        return (math.nan, True, float(qty_to_unwind))
 
     # sell_evm_buy_core: unhedged short base -> buy back qty_to_unwind from post-trade EVM pool
     pro_rata_proceeds = evm_swap.quote_usd * frac
@@ -656,9 +758,8 @@ def _compute_unwind_cost_usd(
             if post.pool_type == "constant_product" or y_net_needed <= post.max_buy_quote_net_usd:
                 y_buyback = y_net_needed / (1.0 - f_evm)
                 roundtrip_loss = max(0.0, y_buyback - pro_rata_proceeds)
-                return float(roundtrip_loss + gas_usd + drift_usd)
-    fallback_loss = qty_to_unwind * evm_swap.spot_px * (2.0 * f_evm + 0.05)
-    return float(fallback_loss + gas_usd + drift_usd)
+                return (float(roundtrip_loss + gas_usd + drift_usd), False, 0.0)
+    return (math.nan, True, float(qty_to_unwind))
 
 
 def evaluate_cross_domain_arb(
@@ -676,18 +777,25 @@ def evaluate_cross_domain_arb(
     flash_fee_bp: float = 0.0,
     min_order_usd: float = MIN_ORDER_USD,
     *,
-    quote_age_ms: float = 0.0,
+    quote_age_ms: Optional[float] = 0.0,
     max_quote_age_ms: float = DEFAULT_MAX_QUOTE_AGE_MS,
+    max_skew_ms: float = 0.0,
     now_ms: Optional[int] = None,
+    evm_quote_ms: Optional[int] = None,
+    core_quote_ms: Optional[int] = None,
     leg_fail_prob: float = 0.0,
     max_core_slippage_bp: Optional[float] = None,
+    max_notional_usd: Optional[float] = None,
 ) -> CrossDomainArbResult:
     """Evaluate a single HyperEVM <-> HyperCore cross-domain arbitrage candidate.
 
     Computes exact EVM AMM impact + fee, HyperCore L2 walked VWAP impact + fee
     (never mid fills), flash accounting fee, gas, CoreWriter latency adverse-selection
-    drag, non-atomic unwind / leg risk, net expected USD & bps, and explicit
-    rejection reasons.
+    drag, blended non-atomic leg-failure expectation
+    ``(1 - leg_fail_prob) * success_cashflow + leg_fail_prob * failure_cashflow``,
+    honest unresolved-unwind detection (never fabricating finite fallback exit prices),
+    walked-cost USD budget enforcement in both directions, and strict clock freshness /
+    future-skew rejection.
     """
     canonical_side = _normalize_side(side)
 
@@ -707,6 +815,10 @@ def evaluate_cross_domain_arb(
         raise ValueError(
             f"max_quote_age_ms must be finite and >= 0, got {max_quote_age_ms!r}"
         )
+    if not (math.isfinite(max_skew_ms) and max_skew_ms >= 0.0):
+        raise ValueError(
+            f"max_skew_ms must be finite and >= 0, got {max_skew_ms!r}"
+        )
     if not (math.isfinite(leg_fail_prob) and 0.0 <= leg_fail_prob <= 1.0):
         raise ValueError(
             f"leg_fail_prob must be in [0, 1], got {leg_fail_prob!r}"
@@ -717,28 +829,48 @@ def evaluate_cross_domain_arb(
         raise ValueError(
             f"max_core_slippage_bp must be finite and >= 0, got {max_core_slippage_bp!r}"
         )
+    if max_notional_usd is not None and not (
+        math.isfinite(max_notional_usd) and max_notional_usd >= 0.0
+    ):
+        raise ValueError(
+            f"max_notional_usd must be finite and >= 0, got {max_notional_usd!r}"
+        )
 
     d_lat = latency_adverse_drag_fraction(delay_ms, ann_vol, z_adverse)
     levels, book_ts = _extract_side_levels(core_l2_levels, canonical_side)
 
     reasons: List[str] = []
 
-    # Check quote freshness & causal timestamp ordering
-    eff_age_ms = float(quote_age_ms)
-    future_quote = eff_age_ms < 0.0
-    if now_ms is not None:
-        if evm_pool.timestamp_ms is not None:
-            evm_age = float(now_ms - evm_pool.timestamp_ms)
-            if evm_age < 0.0:
-                future_quote = True
-            eff_age_ms = max(eff_age_ms, evm_age)
-        if book_ts is not None:
-            core_age = float(now_ms - book_ts)
-            if core_age < 0.0:
-                future_quote = True
-            eff_age_ms = max(eff_age_ms, core_age)
+    # Check quote freshness, missing source timestamps, and causal future-skew bounds
+    missing_ts = False
+    future_quote = False
+    if quote_age_ms is None or not math.isfinite(float(quote_age_ms)):
+        missing_ts = True
+        eff_age_ms = math.nan
+    else:
+        eff_age_ms = float(quote_age_ms)
+        if eff_age_ms < -max_skew_ms:
+            future_quote = True
 
-    if future_quote:
+    if now_ms is not None:
+        eff_evm_ts = evm_quote_ms if evm_quote_ms is not None else evm_pool.timestamp_ms
+        eff_core_ts = core_quote_ms if core_quote_ms is not None else book_ts
+        if eff_evm_ts is None or eff_core_ts is None:
+            missing_ts = True
+            eff_age_ms = math.nan
+        else:
+            evm_age = float(now_ms - eff_evm_ts)
+            core_age = float(now_ms - eff_core_ts)
+            if evm_age < -max_skew_ms or core_age < -max_skew_ms:
+                future_quote = True
+                eff_age_ms = min(evm_age, core_age)
+            elif math.isfinite(eff_age_ms):
+                eff_age_ms = max(eff_age_ms, evm_age, core_age)
+
+    if missing_ts:
+        reasons.append("missing_timestamp")
+        reasons.append("stale_quote")
+    elif future_quote:
         reasons.append("future_quote")
         reasons.append("stale_quote")
     elif not math.isfinite(eff_age_ms) or eff_age_ms > max_quote_age_ms:
@@ -746,6 +878,8 @@ def evaluate_cross_domain_arb(
 
     if size_usd < min_order_usd or size_usd == 0.0:
         reasons.append("below_min_order")
+    if max_notional_usd is not None and size_usd > max_notional_usd + 1e-9:
+        reasons.append("exceeds_max_notional")
 
     evm_spot_px = evm_pool.spot_px
     f_core = core_fee_bp * 1e-4
@@ -836,7 +970,8 @@ def evaluate_cross_domain_arb(
         base_qty = evm_swap.base_qty
         walk = walk_core_book(levels, base_qty)
     else:
-        # sell_evm_buy_core: buy base on Core asks, sell exact base on HyperEVM
+        # sell_evm_buy_core: walk Core asks strictly within USD budget `size_usd`,
+        # then sell the acquired base quantity into HyperEVM
         if not levels:
             base_qty = size_usd / evm_spot_px
             evm_swap = evm_pool.quote_sell_base(base_qty, evm_fee_bp)
@@ -882,12 +1017,11 @@ def evaluate_cross_domain_arb(
                 rejection_reasons=tuple(dict.fromkeys(reasons)),
             )
 
-        core_top_ask = levels[0][0]
-        base_qty = size_usd / core_top_ask
+        walk = walk_core_book_by_notional(levels, size_usd)
+        base_qty = walk.filled_qty if walk.is_full_fill else (walk.filled_qty + walk.unfilled_qty)
         evm_swap = evm_pool.quote_sell_base(base_qty, evm_fee_bp)
         if evm_swap.exhausted:
             reasons.append("thin_evm_pool")
-            walk = walk_core_book(levels, base_qty)
             if not walk.is_full_fill:
                 reasons.append("thin_core_book")
             reasons.append("negative_net_edge")
@@ -898,7 +1032,7 @@ def evaluate_cross_domain_arb(
                 base_qty=float(base_qty),
                 evm_spot_px=evm_spot_px,
                 evm_effective_px=math.nan,
-                core_top_px=core_top_ask,
+                core_top_px=walk.top_px,
                 core_vwap=walk.vwap,
                 core_worst_px=walk.worst_px,
                 core_filled_qty=walk.filled_qty,
@@ -924,13 +1058,19 @@ def evaluate_cross_domain_arb(
                 accepted=False,
                 rejection_reasons=tuple(dict.fromkeys(reasons)),
             )
-        walk = walk_core_book(levels, base_qty)
 
-    # Check Core book depth and minimum Core notional
+    # Check Core book depth, minimum Core notional, and real walked cost cap
     if not walk.is_full_fill or walk.filled_qty <= 0.0:
         reasons.append("thin_core_book")
     elif walk.notional_usd < min_order_usd:
         reasons.append("below_min_order")
+
+    if (
+        max_notional_usd is not None
+        and canonical_side == "sell_evm_buy_core"
+        and walk.notional_usd > max_notional_usd + 1e-9
+    ):
+        reasons.append("exceeds_max_notional")
 
     # Optional IOC slippage cap (e.g. Hyperliquid's 50 bp IOC band)
     if (
@@ -946,6 +1086,11 @@ def evaluate_cross_domain_arb(
     core_notional_usd = walk.notional_usd
     core_fee_usd = core_notional_usd * f_core
     latency_drag_usd = core_notional_usd * d_lat
+    unwind_unresolved = False
+    residual_unhedged_qty = 0.0
+    raw_unwind_cost_usd = 0.0
+    success_cashflow = 0.0
+    failure_cashflow = 0.0
 
     if walk.is_full_fill:
         if canonical_side == "buy_evm_sell_core":
@@ -955,17 +1100,7 @@ def evaluate_cross_domain_arb(
             gross_edge_usd = base_qty * (evm_spot_px - walk.top_px)
             core_impact_usd = max(0.0, base_qty * (walk.vwap - walk.top_px))
 
-        # Hypothetical full-leg unwind cost (diagnostic) and expected leg-risk deduction
-        unwind_cost_usd = _compute_unwind_cost_usd(
-            canonical_side=canonical_side,
-            evm_swap=evm_swap,
-            qty_to_unwind=base_qty,
-            evm_fee_bp=evm_fee_bp,
-            gas_usd=gas_usd,
-            d_lat=d_lat,
-        )
-        leg_risk_usd = leg_fail_prob * unwind_cost_usd
-        net_usd = (
+        success_cashflow = (
             gross_edge_usd
             - evm_swap.impact_usd
             - evm_swap.fee_usd
@@ -974,8 +1109,28 @@ def evaluate_cross_domain_arb(
             - flash_fee_usd
             - gas_usd
             - latency_drag_usd
-            - leg_risk_usd
         )
+        raw_unwind_cost_usd, unwind_unresolved, raw_residual_qty = _compute_unwind_cost_usd(
+            canonical_side=canonical_side,
+            evm_swap=evm_swap,
+            qty_to_unwind=base_qty,
+            evm_fee_bp=evm_fee_bp,
+            gas_usd=gas_usd,
+            d_lat=d_lat,
+        )
+        if unwind_unresolved:
+            residual_unhedged_qty = float(raw_residual_qty)
+            unwind_cost_usd = math.nan
+            failure_cashflow = math.nan
+            leg_risk_usd = math.nan
+            net_usd = math.nan
+            reasons.append("unwind_unresolved")
+            reasons.append("not_executable")
+        else:
+            failure_cashflow = -(raw_unwind_cost_usd + flash_fee_usd + gas_usd)
+            net_usd = (1.0 - leg_fail_prob) * success_cashflow + leg_fail_prob * failure_cashflow
+            unwind_cost_usd = float(success_cashflow - failure_cashflow)
+            leg_risk_usd = float(leg_fail_prob * unwind_cost_usd)
     else:
         # Partial or empty Core fill: compute hedged portion + mandatory unwind of unhedged residual
         fill_frac = walk.filled_qty / base_qty if base_qty > 0.0 else 0.0
@@ -990,7 +1145,7 @@ def evaluate_cross_domain_arb(
             gross_edge_usd = 0.0
             core_impact_usd = 0.0
 
-        unwind_cost_usd = _compute_unwind_cost_usd(
+        raw_unwind_cost_usd, unwind_unresolved, raw_residual_qty = _compute_unwind_cost_usd(
             canonical_side=canonical_side,
             evm_swap=evm_swap,
             qty_to_unwind=walk.unfilled_qty,
@@ -998,19 +1153,32 @@ def evaluate_cross_domain_arb(
             gas_usd=gas_usd,
             d_lat=d_lat,
         )
-        leg_risk_usd = unwind_cost_usd
-        net_usd = (
-            gross_edge_usd
-            - fill_frac * (evm_swap.impact_usd + evm_swap.fee_usd)
-            - core_impact_usd
-            - core_fee_usd
-            - flash_fee_usd
-            - gas_usd
-            - latency_drag_usd
-            - unwind_cost_usd
-        )
+        if unwind_unresolved:
+            residual_unhedged_qty = float(raw_residual_qty)
+            unwind_cost_usd = math.nan
+            leg_risk_usd = math.nan
+            net_usd = math.nan
+            success_cashflow = math.nan
+            failure_cashflow = math.nan
+            reasons.append("unwind_unresolved")
+            reasons.append("not_executable")
+        else:
+            unwind_cost_usd = raw_unwind_cost_usd
+            leg_risk_usd = raw_unwind_cost_usd
+            net_usd = (
+                gross_edge_usd
+                - fill_frac * (evm_swap.impact_usd + evm_swap.fee_usd)
+                - core_impact_usd
+                - core_fee_usd
+                - flash_fee_usd
+                - gas_usd
+                - latency_drag_usd
+                - raw_unwind_cost_usd
+            )
+            success_cashflow = net_usd
+            failure_cashflow = -(raw_unwind_cost_usd + flash_fee_usd + gas_usd)
 
-    if not math.isfinite(net_usd) or net_usd <= 0.0:
+    if not unwind_unresolved and (not math.isfinite(net_usd) or net_usd <= 0.0):
         reasons.append("negative_net_edge")
 
     deduped_reasons = tuple(dict.fromkeys(reasons))
@@ -1044,10 +1212,15 @@ def evaluate_cross_domain_arb(
         unwind_cost_usd=float(unwind_cost_usd),
         leg_risk_usd=float(leg_risk_usd),
         net_usd=float(net_usd),
-        net_bp=float(net_usd * inv_bp),
+        net_bp=float(net_usd * inv_bp) if math.isfinite(net_usd) else math.nan,
         quote_age_ms=float(eff_age_ms),
         accepted=(len(deduped_reasons) == 0),
         rejection_reasons=deduped_reasons,
+        unwind_unresolved=unwind_unresolved,
+        residual_unhedged_qty=float(residual_unhedged_qty),
+        raw_unwind_cost_usd=float(raw_unwind_cost_usd),
+        success_cashflow_usd=float(success_cashflow),
+        failure_cashflow_usd=float(failure_cashflow),
     )
 
 
@@ -1070,17 +1243,41 @@ class OptimalSizeResult:
     n_evaluations: int
 
 
+def _walk_cost_for_base_qty(
+    levels: Sequence[Tuple[float, float]],
+    target_base_qty: float,
+) -> float:
+    """Exact walked USD notional to buy `target_base_qty` against sorted ask levels."""
+    if target_base_qty <= 0.0 or not levels:
+        return 0.0
+    rem = float(target_base_qty)
+    cost = 0.0
+    tol = 1e-12 * max(1.0, target_base_qty)
+    for px, sz in levels:
+        if rem <= tol:
+            break
+        take = min(rem, sz)
+        cost += px * take
+        rem -= take
+    if rem > tol:
+        return math.inf
+    return float(cost)
+
+
 def _size_usd_for_core_base_qty(
     evm_pool: EvmPool,
     canonical_side: str,
     core_top_px: float,
     evm_fee_bp: float,
     target_base_qty: float,
+    levels: Optional[Sequence[Tuple[float, float]]] = None,
 ) -> float:
     """Map a Core base quantity to the corresponding `size_usd` parameter."""
     if target_base_qty <= 0.0:
         return 0.0
     if canonical_side == "sell_evm_buy_core":
+        if levels is not None:
+            return _walk_cost_for_base_qty(levels, target_base_qty)
         return float(target_base_qty * core_top_px)
 
     f_evm = evm_fee_bp * 1e-4
@@ -1110,31 +1307,36 @@ def _compute_caps(
 
     core_top_px = levels[0][0]
     total_core_qty = float(sum(sz for _, sz in levels))
+    total_core_notional = float(sum(px * sz for px, sz in levels))
 
     # Pool cap
     if evm_pool.pool_type == "concentrated_liquidity":
         if canonical_side == "buy_evm_sell_core":
             raw_pool_cap = evm_pool.max_buy_quote_net_usd / (1.0 - f_evm)
+            pool_cap_usd = max_pool_fraction * raw_pool_cap * (1.0 - 1e-9)
         else:
-            raw_pool_cap = (
-                (evm_pool.max_sell_base_net_qty / (1.0 - f_evm)) * core_top_px
-            )
-        pool_cap_usd = max_pool_fraction * raw_pool_cap * (1.0 - 1e-9)
+            max_base = max_pool_fraction * (evm_pool.max_sell_base_net_qty / (1.0 - f_evm)) * (1.0 - 1e-9)
+            walked = _walk_cost_for_base_qty(levels, max_base)
+            pool_cap_usd = walked if math.isfinite(walked) else max(total_core_notional, max_base * core_top_px)
     else:
         if canonical_side == "sell_evm_buy_core":
-            pool_cap_usd = max_pool_fraction * min(
-                evm_pool.reserve_quote, evm_pool.reserve_base * core_top_px
-            )
+            max_base = max_pool_fraction * evm_pool.reserve_base
+            walked = _walk_cost_for_base_qty(levels, max_base)
+            base_cap_usd = walked if math.isfinite(walked) else (max_base * core_top_px)
+            pool_cap_usd = min(max_pool_fraction * evm_pool.reserve_quote, base_cap_usd)
         else:
             pool_cap_usd = max_pool_fraction * evm_pool.reserve_quote
 
     # Core depth cap (exact maximum size_usd achieving a full Core L2 fill)
-    core_depth_cap_usd = (
-        _size_usd_for_core_base_qty(
-            evm_pool, canonical_side, core_top_px, evm_fee_bp, total_core_qty
+    if canonical_side == "sell_evm_buy_core":
+        core_depth_cap_usd = total_core_notional * (1.0 - 1e-9)
+    else:
+        core_depth_cap_usd = (
+            _size_usd_for_core_base_qty(
+                evm_pool, canonical_side, core_top_px, evm_fee_bp, total_core_qty, levels=levels
+            )
+            * (1.0 - 1e-9)
         )
-        * (1.0 - 1e-9)
-    )
 
     effective_cap = max(
         0.0, min(float(max_notional_usd), float(pool_cap_usd), float(core_depth_cap_usd))
@@ -1162,9 +1364,12 @@ def optimal_cross_domain_size(
     max_notional_usd: float = 100_000.0,
     max_pool_fraction: float = 0.25,
     *,
-    quote_age_ms: float = 0.0,
+    quote_age_ms: Optional[float] = 0.0,
     max_quote_age_ms: float = DEFAULT_MAX_QUOTE_AGE_MS,
+    max_skew_ms: float = 0.0,
     now_ms: Optional[int] = None,
+    evm_quote_ms: Optional[int] = None,
+    core_quote_ms: Optional[int] = None,
     leg_fail_prob: float = 0.0,
     max_core_slippage_bp: Optional[float] = None,
     grid_points: int = 64,
@@ -1174,8 +1379,8 @@ def optimal_cross_domain_size(
 
     Uses a breakpoint-aware coarse grid (log-spaced + linear + exact L2 level
     cumulative depth kinks) followed by two-sided golden-section refinement,
-    strictly respecting `min_order_usd`, `max_notional_usd`, `max_pool_fraction`,
-    and HyperCore L2 book depth caps.
+    strictly respecting `min_order_usd`, `max_notional_usd` (as a real walked-cost
+    USD cap in both directions), `max_pool_fraction`, and HyperCore L2 book depth caps.
     """
     canonical_side = _normalize_side(side)
     if not (math.isfinite(max_notional_usd) and max_notional_usd >= 0.0):
@@ -1217,9 +1422,13 @@ def optimal_cross_domain_size(
             min_order_usd=min_order_usd,
             quote_age_ms=quote_age_ms,
             max_quote_age_ms=max_quote_age_ms,
+            max_skew_ms=max_skew_ms,
             now_ms=now_ms,
+            evm_quote_ms=evm_quote_ms,
+            core_quote_ms=core_quote_ms,
             leg_fail_prob=leg_fail_prob,
             max_core_slippage_bp=max_core_slippage_bp,
+            max_notional_usd=max_notional_usd,
         )
 
     lower = float(min_order_usd)
@@ -1253,11 +1462,16 @@ def optimal_cross_domain_size(
         # Add exact L2 cumulative depth breakpoints mapped to size_usd
         core_top_px = levels[0][0]
         cum_qty = 0.0
-        for _, sz in levels:
+        cum_usd = 0.0
+        for px, sz in levels:
             cum_qty += sz
-            kink_sz = _size_usd_for_core_base_qty(
-                evm_pool, canonical_side, core_top_px, evm_fee_bp, cum_qty
-            )
+            cum_usd += px * sz
+            if canonical_side == "sell_evm_buy_core":
+                kink_sz = cum_usd
+            else:
+                kink_sz = _size_usd_for_core_base_qty(
+                    evm_pool, canonical_side, core_top_px, evm_fee_bp, cum_qty, levels=levels
+                )
             if math.isfinite(kink_sz) and lower <= kink_sz <= upper:
                 cand_set.append(kink_sz * (1.0 - 1e-9))
 
@@ -1495,6 +1709,7 @@ def simulate_cross_domain_stream(
     max_notional_usd: float = 100_000.0,
     max_pool_fraction: float = 0.25,
     max_quote_age_ms: float = DEFAULT_MAX_QUOTE_AGE_MS,
+    max_skew_ms: float = 0.0,
     fixed_size_usd: Optional[float] = None,
     leg_fail_prob: float = 0.0,
     max_core_slippage_bp: Optional[float] = None,
@@ -1506,14 +1721,32 @@ def simulate_cross_domain_stream(
 
     Enforces:
       - No future peek (event `i` depends solely on `events[:i+1]`).
+      - Missing source timestamps (`evm_quote_ms` / `evm_pool.timestamp_ms` or
+        `core_quote_ms`) are strictly rejected (`missing_timestamp`, `stale_quote`)
+        and NEVER substituted with decision time.
       - Out-of-order stream or per-coin quote timestamps are rejected (`out_of_order`)
         without mutating causal state or sorting ahead.
-      - Quotes older than `max_quote_age_ms` or future-dated relative to decision
-        time are rejected (`stale_quote` / `future_quote`).
+      - Quotes older than `max_quote_age_ms` or future-dated beyond `max_skew_ms`
+        relative to decision time are rejected (`stale_quote` / `future_quote`)
+        BEFORE caching.
+      - `max_notional_usd` is enforced as a real walked-cost USD cap in both
+        optimized and fixed-size stream replays.
     """
     if not (math.isfinite(max_quote_age_ms) and max_quote_age_ms >= 0.0):
         raise ValueError(
             f"max_quote_age_ms must be finite and >= 0, got {max_quote_age_ms!r}"
+        )
+    if not (math.isfinite(max_skew_ms) and max_skew_ms >= 0.0):
+        raise ValueError(f"max_skew_ms must be finite and >= 0, got {max_skew_ms!r}")
+    if not (math.isfinite(max_notional_usd) and max_notional_usd >= 0.0):
+        raise ValueError(
+            f"max_notional_usd must be finite and >= 0, got {max_notional_usd!r}"
+        )
+    if fixed_size_usd is not None and not (
+        math.isfinite(fixed_size_usd) and fixed_size_usd >= 0.0
+    ):
+        raise ValueError(
+            f"fixed_size_usd must be finite and >= 0, got {fixed_size_usd!r}"
         )
     if not (math.isfinite(cooldown_ms) and cooldown_ms >= 0.0):
         raise ValueError(f"cooldown_ms must be finite and >= 0, got {cooldown_ms!r}")
@@ -1565,7 +1798,7 @@ def simulate_cross_domain_stream(
         steps.append(
             SimulationStep(
                 index=idx,
-                timestamp_ms=ev.timestamp_ms,
+                timestamp_ms=ev.timestamp_ms if ev.timestamp_ms is not None else -1,
                 coin=ev.coin,
                 side=side,
                 size_usd=0.0,
@@ -1584,7 +1817,16 @@ def simulate_cross_domain_stream(
         )
 
     for idx, ev in enumerate(events):
-        # 1. Strict stream timestamp ordering (never sort ahead)
+        # 1. Strict stream timestamp presence and chronological ordering (never sort ahead)
+        if ev.timestamp_ms is None:
+            _record_rejection(
+                idx,
+                ev,
+                ("missing_timestamp", "stale_quote"),
+                quote_age=math.nan,
+                ann_vol_used=float(ev.ann_vol if ev.ann_vol is not None else default_ann_vol),
+            )
+            continue
         if last_stream_ts is not None and ev.timestamp_ms < last_stream_ts:
             _record_rejection(
                 idx,
@@ -1596,18 +1838,19 @@ def simulate_cross_domain_stream(
             continue
         last_stream_ts = ev.timestamp_ms
 
-        evm_ts = (
-            ev.evm_quote_ms
-            if ev.evm_quote_ms is not None
-            else (
-                ev.evm_pool.timestamp_ms
-                if ev.evm_pool.timestamp_ms is not None
-                else ev.timestamp_ms
+        evm_ts = ev.evm_quote_ms if ev.evm_quote_ms is not None else ev.evm_pool.timestamp_ms
+        core_ts = ev.core_quote_ms
+
+        # Never silently substitute decision time (`ev.timestamp_ms`) for missing source timestamps
+        if evm_ts is None or core_ts is None:
+            _record_rejection(
+                idx,
+                ev,
+                ("missing_timestamp", "stale_quote"),
+                quote_age=math.nan,
+                ann_vol_used=float(ev.ann_vol if ev.ann_vol is not None else default_ann_vol),
             )
-        )
-        core_ts = (
-            ev.core_quote_ms if ev.core_quote_ms is not None else ev.timestamp_ms
-        )
+            continue
 
         # 2. Per-coin quote timestamp monotonicity
         if (ev.coin in last_evm_ts and evm_ts < last_evm_ts[ev.coin]) or (
@@ -1626,8 +1869,8 @@ def simulate_cross_domain_stream(
         core_age = float(ev.timestamp_ms - core_ts)
         quote_age = max(evm_age, core_age)
 
-        # 3. Future-dated quotes violate causality
-        if evm_age < 0.0 or core_age < 0.0:
+        # 3. Future-dated quotes violate causality (reject BEFORE caching timestamps)
+        if evm_age < -max_skew_ms or core_age < -max_skew_ms:
             _record_rejection(
                 idx,
                 ev,
@@ -1702,8 +1945,10 @@ def simulate_cross_domain_stream(
                     min_order_usd=min_order_usd,
                     quote_age_ms=quote_age,
                     max_quote_age_ms=max_quote_age_ms,
+                    max_skew_ms=max_skew_ms,
                     leg_fail_prob=leg_fail_prob,
                     max_core_slippage_bp=max_core_slippage_bp,
+                    max_notional_usd=max_notional_usd,
                 )
             else:
                 opt = optimal_cross_domain_size(
@@ -1723,17 +1968,19 @@ def simulate_cross_domain_stream(
                     max_pool_fraction=max_pool_fraction,
                     quote_age_ms=quote_age,
                     max_quote_age_ms=max_quote_age_ms,
+                    max_skew_ms=max_skew_ms,
                     leg_fail_prob=leg_fail_prob,
                     max_core_slippage_bp=max_core_slippage_bp,
                 )
                 res = opt.evaluation
             side_evals.append(res)
 
-        # Deterministic selection: accepted beats rejected, higher net_usd wins, buy_evm_sell_core on tie
-        def _rank_key(r: CrossDomainArbResult) -> Tuple[int, float, int]:
+        # Deterministic selection: accepted beats rejected; among rejected sides surface
+        # unresolved unwind diagnostics first, then higher net_usd, then buy_evm_sell_core on tie
+        def _rank_key(r: CrossDomainArbResult) -> Tuple[int, int, float, int]:
             val = r.net_usd if math.isfinite(r.net_usd) else -math.inf
             tie = 1 if r.side == "buy_evm_sell_core" else 0
-            return (1 if r.accepted else 0, val, tie)
+            return (1 if r.accepted else 0, 1 if r.unwind_unresolved else 0, val, tie)
 
         chosen = max(side_evals, key=_rank_key)
 
