@@ -48,7 +48,7 @@ STATE = Path("state/fund/paper_ideas")
 LIVE = Path("data/hl/live")                         # hl_shadow.LIVE: its caches, read only
 VENUES = Path("data/venues/funding/hyperliquid")     # venue_recorder.ROOT / "hyperliquid"
 FUNDING_RAW = Path("data/funding_raw")              # Binance's settled rates per settlement (python -m apex.cap_switch download), for phase A
-NAMES = ("pilot_twin", "carry_sameday", "carry_glide_late")
+NAMES = ("pilot_twin", "carry_sameday", "carry_glide_late", "netted_pilot_twin")
 
 READ_WEEKS = 26                  # the carry books are read at 26 weeks and decide nothing then (the drafts)
 DECIDE_WEEKS = 52                # and decide on their first 52 weeks (364 scored days)
@@ -548,8 +548,8 @@ def _status_line(name: str, s: dict, on: bool) -> str:
         return f"{name}: on, last pass failed: {s['error'][:160]}"
     if s.get("status") == "waiting":
         return f"{name}: on, first scored day {s.get('first_day')}."
-    if name == "pilot_twin":
-        return (f"pilot_twin: from {s.get('first_day')}, {s.get('days', 0)} days {100 * (s.get('total') or 0):+.2f}%, drawdown {100 * (s.get('max_dd') or 0):.2f}%, "
+    if name in ("pilot_twin", "netted_pilot_twin"):
+        return (f"{name}: from {s.get('first_day')}, {s.get('days', 0)} days {100 * (s.get('total') or 0):+.2f}%, drawdown {100 * (s.get('max_dd') or 0):.2f}%, "
                 f"{s.get('trips', 0)} trip(s), gross {s.get('gross', 0):.2f}, net {s.get('net', 0):+.2f}, {s.get('legs_at_cap', 0)} legs at the cap; "
                 f"{s.get('verdict')}, read at 8 weeks ({s.get('read_on')}).")
     if s.get("verdict") == "COLLECTING" and not s.get("days"):
@@ -568,7 +568,7 @@ def status_lines(state: Path = STATE) -> List[str]:
 
 
 def tick(now: Optional[pd.Timestamp] = None, state: Path = STATE, live: Path = LIVE, venues: Path = VENUES, raw: Path = FUNDING_RAW,
-         fetch: Optional[Callable] = None, twin: Optional[Callable] = None) -> dict:
+         fetch: Optional[Callable] = None, twin: Optional[Callable] = None, netted_twin: Optional[Callable] = None) -> dict:
     """One pass of every book that is switched on, each on its own: one failing costs only its own line. A book that is off does nothing
     and writes nothing. fetch: the venue's info reader for the coin list (hl_data.post by default); twin: pilot_twin.tick (tests replace it)."""
     now = now or _now()
@@ -584,6 +584,14 @@ def tick(now: Optional[pd.Timestamp] = None, state: Path = STATE, live: Path = L
             books["pilot_twin"] = twin(now=now, ideas=state)
         except Exception as e:                               # paper only: one book's fault is its own line
             books["pilot_twin"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    if on["netted_pilot_twin"]:
+        try:
+            if netted_twin is None:
+                from . import netted_pilot_twin as npt
+                netted_twin = npt.tick
+            books["netted_pilot_twin"] = netted_twin(now=now, ideas=state)
+        except Exception as e:                               # paper only: one book's fault is its own line
+            books["netted_pilot_twin"] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
     carry = [n for n in ("carry_sameday", "carry_glide_late") if on[n]]
     if carry:
         try:

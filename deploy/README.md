@@ -119,6 +119,18 @@ docker compose -f deploy/compose.yml exec tick python -m apex.hl_status
 
 The first scoring pass takes about 15 minutes, as it paces its requests. The hour's limit check runs before it, and a score that hangs is killed after 45 minutes, so scoring cannot delay the limits.
 
+### Starting with empty `data/` (paper-only server)
+
+If you stand up a fresh paper-only server without copying `data/hl` from the PC first:
+
+1. Seed the market metadata and historical pair lists once before expecting trend/ML books to score:
+   ```
+   docker compose -f deploy/compose.yml exec -T tick python -m apex.hl_data market
+   docker compose -f deploy/compose.yml exec -T tick python -c "from apex import hl_search2; hl_search2.fetch_pairs()"
+   ```
+2. `xs_ml_net` needs either the frozen model `state/fund/hl_shadow/xs_ml_net.joblib` or the historical `data/universe/*.parquet` panel (otherwise its score reports missing universe data and leaves the other books unaffected).
+3. To start paper books with full history immediately without copying any keys or private `state/`, unpack a read-only `data/hl` snapshot into `apex/data/hl`.
+
 ## Alerts
 
 A server has no screen. Set `APEX_ALERT_URL` in `deploy/.env` to anything that takes a plain POST, such as a private [ntfy](https://ntfy.sh) topic with a long random name, and put its app on your phone. Treat the name like a password: anyone who has it can read the alerts. Without this, problems reach only `logs/hl_alerts.log` and the status view. (A topic set on the PC app's Phones page travels with `state/` and works on the server too.)

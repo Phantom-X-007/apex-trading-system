@@ -1206,20 +1206,32 @@ def stress_part(inputs: dict, liq: Liquidity, panels: Mapping[str, Optional[dict
         res["history"] = hist
         res["replays"] = {k.split("_", 1)[1]: record_summary(v, spec) for k, v in preps.items() if k.startswith(name + "_") and isinstance(v, pd.DataFrame) and len(v)}
         out[name] = res
-    # capacity: a crash flatten of the testnet book at three account sizes
-    try:
-        book = build_book(books()["testnet"], inputs, with_fade=False)
+    # capacity: a crash flatten of the testnet book and the mainnet pilot book (including $250k and severe reopen depth cut)
+    def _cap_table(book_weights: Mapping[str, float], sizes: Sequence[int], stress_cfg: Tuple[float, float]) -> dict:
         cap = {}
-        for eq in (5_000, 100_000, 1_000_000):
-            usd = {c: abs(v) * eq for c, v in book["weights"].items()}
+        for eq in sizes:
+            usd = {c: abs(v) * eq for c, v in book_weights.items()}
             tot = sum(usd.values())
-            cost = sum(u * liq.cost_bp(c, u, STRESS["crash"]) for c, u in usd.items()) * 1e-4
-            fill = sum(u * liq.fill_share(c, u, STRESS["crash"], 1) for c, u in usd.items())
+            cost = sum(u * liq.cost_bp(c, u, stress_cfg) for c, u in usd.items()) * 1e-4
+            fill = sum(u * liq.fill_share(c, u, stress_cfg, 1) for c, u in usd.items())
             cap[str(eq)] = {"gross_usd": round(tot), "flatten_cost_pct_equity": round(cost / eq, 5), "flatten_cost_bp": round(cost / tot * 1e4, 1) if tot else None,
                             "filled_first_look": round(fill / tot, 3) if tot else None}
-        out["capacity_crash_flatten"] = cap
+        return cap
+
+    try:
+        book = build_book(books()["testnet"], inputs, with_fade=False)
+        out["capacity_crash_flatten"] = _cap_table(book["weights"], (5_000, 100_000, 1_000_000), STRESS["crash"])
     except Exception as e:                                  # research: report and go on
         out["capacity_crash_flatten"] = {"error": f"{type(e).__name__}: {e}"}
+    try:
+        pilot_book = build_book(books(inputs.get("mainnet_builder"))["mainnet"], inputs, with_fade=False)
+        pilot_sizes = (5_000, 100_000, 250_000, 500_000, 1_000_000)
+        out["pilot_capacity_crash_flatten"] = {
+            "crash": _cap_table(pilot_book["weights"], pilot_sizes, STRESS["crash"]),
+            "reopen": _cap_table(pilot_book["weights"], pilot_sizes, STRESS["reopen"]),
+        }
+    except Exception as e:                                  # research: report and go on
+        out["pilot_capacity_crash_flatten"] = {"error": f"{type(e).__name__}: {e}"}
     out["liquidity_source"] = {"tape_coins": len(liq.snaps), "adv_coins": len(liq.adv)}
     return out
 
@@ -1463,6 +1475,8 @@ def markdown(res: dict) -> str:
         L.append("")
     if s.get("capacity_crash_flatten"):
         L += ["Crash flatten of the testnet book (spread x3, depth / 5): " + json.dumps(s["capacity_crash_flatten"]), ""]
+    if s.get("pilot_capacity_crash_flatten"):
+        L += ["Crash flatten of the mainnet pilot book (spread x3 / depth 5 and reopen x5 / depth 10): " + json.dumps(s["pilot_capacity_crash_flatten"]), ""]
     if isinstance(res.get("carry_decomposition"), dict):
         L += ["Carry sleeve, where the money comes from (Hyperliquid panel, 10 % vol): " + json.dumps(res["carry_decomposition"]), ""]
     t = res.get("stats") or {}

@@ -35,6 +35,11 @@ def load_universe(cache_dir: str = "data/universe", start: str = "2022-01-01") -
             continue
         s = p.stem
         C[s], Q[s], F[s] = d["close"], d["qvol"], d["funding"]
+    if not C:
+        raise FileNotFoundError(
+            f"no universe parquet files with >= 30 rows under {cache_dir!r}; "
+            "copy state/fund/hl_shadow/xs_ml_net.joblib or populate data/universe first"
+        )
     P = pd.concat(C, axis=1).sort_index()
     P = P[P.index >= start]
     return P, pd.concat(Q, axis=1).reindex_like(P), pd.concat(F, axis=1).reindex_like(P)
