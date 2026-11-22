@@ -2210,6 +2210,10 @@ class AtomicRefiLoopResult:
     annualized_romc: float
     executable: bool
     reject_reason: Optional[str] = None
+    incremental_carry_bp: float = 0.0
+    incremental_npv_usd: float = 0.0
+    unlevered_benchmark_npv_usd: float = 0.0
+    gas_cost_usd: Optional[float] = None
 
     def to_opportunity(self) -> VectorOpportunity:
         horizon = max(1.0, self.holding_horizon_days)
@@ -2218,6 +2222,9 @@ class AtomicRefiLoopResult:
         req_margin = max(1.0, self.equity_usd)
         cvm = daily_notional / req_margin
         romc = (daily_net * DAYS_PER_YEAR) / req_margin
+        actual_gas_usd = self.one_tx_cost_usd if self.gas_cost_usd is None else float(self.gas_cost_usd)
+        non_gas_exec_cost_usd = max(0.0, self.one_tx_cost_usd - actual_gas_usd)
+        modeled_horizon_carry_usd = self.holding_horizon_npv_usd + self.one_tx_cost_usd
         # Stress loss under collateral depeg shock on leveraged equity
         stress_loss = max(0.0, self.collateral_usd * 0.03) if self.operation == "leverage_loop_construct" else self.one_tx_cost_usd
         stress_ev = self.holding_horizon_npv_usd
@@ -2230,8 +2237,8 @@ class AtomicRefiLoopResult:
             channel=CHANNEL_PRIVATE_BUNDLE,
             flashloan_notional_usd=self.flashloan_notional_usd,
             required_margin_usd=req_margin,
-            gross_profit_usd=self.holding_horizon_npv_usd + self.one_tx_cost_usd,
-            gas_cost_usd=self.one_tx_cost_usd,
+            gross_profit_usd=self.holding_horizon_npv_usd + actual_gas_usd,
+            gas_cost_usd=actual_gas_usd,
             builder_tip_usd=0.0,
             expected_revert_loss_usd=0.0,
             expected_net_profit_usd=self.holding_horizon_npv_usd,
@@ -2249,10 +2256,20 @@ class AtomicRefiLoopResult:
                 "entry_health_factor": _json_float(self.entry_health_factor),
                 "liquidation_distance_pct": _json_float(self.liquidation_distance_pct),
                 "breakeven_borrow_apr": _json_float(self.breakeven_borrow_apr),
+                "holding_horizon_days": float(self.holding_horizon_days),
+                "is_horizon_carry": True,
+                "one_tx_cost_usd": float(self.one_tx_cost_usd),
+                "execution_gas_usd": float(actual_gas_usd),
+                "non_gas_execution_cost_usd": float(non_gas_exec_cost_usd),
+                "modeled_horizon_carry_usd": float(modeled_horizon_carry_usd),
+                "holding_horizon_npv_usd": float(self.holding_horizon_npv_usd),
+                "incremental_carry_bp": float(self.incremental_carry_bp),
+                "incremental_npv_usd": float(self.incremental_npv_usd),
             },
         )
 
     def to_dict(self) -> Dict[str, Any]:
+        actual_gas_usd = self.one_tx_cost_usd if self.gas_cost_usd is None else float(self.gas_cost_usd)
         return {
             "opportunity_id": self.opportunity_id,
             "vector": VECTOR_4_REFI_LOOP,
@@ -2269,12 +2286,16 @@ class AtomicRefiLoopResult:
             "annual_net_carry_usd": float(self.annual_net_carry_usd),
             "net_carry_roe_ann": float(self.net_carry_roe_ann),
             "one_tx_cost_usd": float(self.one_tx_cost_usd),
+            "gas_cost_usd": float(actual_gas_usd),
             "naive_multi_step_cost_usd": float(self.naive_multi_step_cost_usd),
             "multi_step_tx_avoided": int(self.multi_step_tx_avoided),
             "liquidation_gap_risk_eliminated_usd": float(self.liquidation_gap_risk_eliminated_usd),
             "holding_horizon_days": float(self.holding_horizon_days),
             "breakeven_days": _json_float(self.breakeven_days),
             "holding_horizon_npv_usd": float(self.holding_horizon_npv_usd),
+            "incremental_carry_bp": float(self.incremental_carry_bp),
+            "incremental_npv_usd": float(self.incremental_npv_usd),
+            "unlevered_benchmark_npv_usd": float(self.unlevered_benchmark_npv_usd),
             "entry_health_factor": _json_float(self.entry_health_factor),
             "liquidation_distance_pct": _json_float(self.liquidation_distance_pct),
             "stress_health_factor": _json_float(self.stress_health_factor),
@@ -2399,12 +2420,15 @@ def evaluate_atomic_refi_and_loop(
     if not prov_ok:
         reject_reason = "provider_unavailable_or_insufficient_liquidity"
 
+    unlevered_benchmark_npv_usd = 0.0
     if op == "debt_refinance":
         rate_diff = source_borrow_apr - target_borrow_apr
         ann_savings_bp = rate_diff * BP_DIVISOR
         ann_carry_usd = dbt * rate_diff
         net_carry_roe = ann_carry_usd / eff_eq
         npv_usd = (ann_carry_usd * years_h) / disc - one_tx_cost
+        incremental_carry_bp = ann_savings_bp
+        incremental_npv_usd = npv_usd
         be_days = (DAYS_PER_YEAR * one_tx_cost / ann_carry_usd) if ann_carry_usd > 0.0 else math.inf
         romc = (npv_usd / years_h) / eff_eq
         if reject_reason is None:
@@ -2418,19 +2442,27 @@ def evaluate_atomic_refi_and_loop(
         max_lev_ltv = 1.0 / (1.0 - ltv)
         ann_carry_usd = col * collateral_yield_apr - dbt * target_borrow_apr
         net_carry_roe = ann_carry_usd / eff_eq
-        ann_savings_bp = (net_carry_roe - collateral_yield_apr) * BP_DIVISOR
-        npv_usd = (ann_carry_usd * years_h) / disc - one_tx_cost
-        be_days = (DAYS_PER_YEAR * one_tx_cost / ann_carry_usd) if ann_carry_usd > 0.0 else math.inf
-        romc = (npv_usd / years_h) / eff_eq
+        # Evaluate incremental carry & NPV strictly relative to the unlevered collateral benchmark
+        unlevered_ann_carry_usd = eff_eq * collateral_yield_apr
+        unlevered_benchmark_npv_usd = (unlevered_ann_carry_usd * years_h) / disc
+        incremental_carry_usd = dbt * (collateral_yield_apr - target_borrow_apr)
+        incremental_carry_bp = (eff_lev - 1.0) * (collateral_yield_apr - target_borrow_apr) * BP_DIVISOR
+        ann_savings_bp = incremental_carry_bp
+        incremental_npv_usd = (incremental_carry_usd * years_h) / disc - one_tx_cost
+        npv_usd = incremental_npv_usd
+        be_days = (DAYS_PER_YEAR * one_tx_cost / incremental_carry_usd) if incremental_carry_usd > 0.0 else math.inf
+        romc = (incremental_npv_usd / years_h) / eff_eq
         if reject_reason is None:
             if eff_lev >= max_lev_ltv:
                 reject_reason = "target_leverage_exceeds_max_ltv"
             elif stress_hf <= min_stress_hf:
                 reject_reason = "stress_health_factor_breach"
+            elif incremental_carry_usd <= 0.0:
+                reject_reason = "non_positive_incremental_carry"
             elif ann_carry_usd <= 0.0:
                 reject_reason = "negative_leveraged_carry"
-            elif npv_usd <= 0.0:
-                reject_reason = "negative_loop_npv_over_horizon"
+            elif incremental_npv_usd <= 0.0:
+                reject_reason = "negative_incremental_loop_npv_over_horizon"
     else:  # leverage_loop_unwind
         # Economic benefit of atomic 1-tx unwind = avoiding negative carry + avoiding multi-step gap & gas
         carry_stopped = max(0.0, dbt * target_borrow_apr - col * collateral_yield_apr)
@@ -2439,6 +2471,8 @@ def evaluate_atomic_refi_and_loop(
         ann_savings_bp = (naive_multi_step_cost - one_tx_cost) / eff_eq * BP_DIVISOR
         # Net benefit relative to naive multi-step unwind + avoided negative carry over horizon
         npv_usd = (naive_multi_step_cost - one_tx_cost) + (carry_stopped * years_h) / disc
+        incremental_carry_bp = ann_savings_bp
+        incremental_npv_usd = npv_usd
         be_days = 0.0 if npv_usd > 0.0 else math.inf
         romc = (npv_usd / years_h) / eff_eq
         if reject_reason is None and npv_usd <= 0.0:
@@ -2474,6 +2508,10 @@ def evaluate_atomic_refi_and_loop(
         annualized_romc=romc,
         executable=executable,
         reject_reason=reject_reason,
+        incremental_carry_bp=incremental_carry_bp,
+        incremental_npv_usd=incremental_npv_usd,
+        unlevered_benchmark_npv_usd=unlevered_benchmark_npv_usd,
+        gas_cost_usd=total_gas,
     )
 
 
@@ -3321,6 +3359,7 @@ def simulate_flashloan_stream_causal(
     revert_ewma_alpha: float = 0.20,
     min_events_before_revert_gate: int = 5,
     min_expected_net_profit_usd: float = 0.0,
+    replay_end_ts: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Strictly causal chronological replay across heterogeneous 6-vector flashloan events.
 
@@ -3330,8 +3369,12 @@ def simulate_flashloan_stream_causal(
         and causal running state accumulated strictly from steps `0 .. i-1`.
       - Modifying or shuffling ANY event with timestamp > `cutoff_ts` changes NOTHING
         (bit-for-bit identical) for every event at or before `cutoff_ts`.
+      - Multi-day carry/refinancing events (e.g. Vector 4) settle ONLY their one-off
+        execution cashflow (`-one_tx_cost_usd - shock`) on the execution tick, separate
+        pure gas from non-gas execution costs (flashloan fee / swap slippage), and accrue
+        modeled horizon carry strictly pro-rata over actual elapsed time up to `holding_horizon_days`.
       - Tracks realized vs expected PnL, builder tips, gas & revert burn, revert rate,
-        Capital Velocity Multiplier, annualized RoMC, and max intraday drawdown.
+        Capital Velocity Multiplier, horizon-consistent annualized RoMC, and max intraday drawdown.
     """
     init_margin = _require_pos("initial_margin_capital_usd", initial_margin_capital_usd)
     if max_quote_age_ms is not None and max_quote_age_ms < 0:
@@ -3359,11 +3402,21 @@ def simulate_flashloan_stream_causal(
 
     tot_expected_net = 0.0
     tot_realized_net = 0.0
+    tot_execution_cashflow = 0.0
+    tot_accrued_carry = 0.0
+    tot_modeled_horizon_carry = 0.0
+    tot_modeled_horizon_npv = 0.0
+    tot_non_gas_exec_cost = 0.0
     tot_tips_paid = 0.0
     tot_gas_paid = 0.0
     tot_revert_gas = 0.0
     tot_flash_notional = 0.0
     max_margin_used = 0.0
+
+    atomic_expected_net_sum = 0.0
+    horizon_expected_entries: List[Tuple[float, float]] = []
+    horizon_modeled_entries: List[Tuple[float, float]] = []
+    active_carry_positions: List[Dict[str, Any]] = []
 
     per_vector_realized: Dict[str, float] = {}
     per_vector_expected: Dict[str, float] = {}
@@ -3371,6 +3424,28 @@ def simulate_flashloan_stream_causal(
 
     first_ts: Optional[int] = None
     last_ts: Optional[int] = None
+
+    def _accrue_carry_until(target_ts: int, day_start_ms: Optional[int]) -> Tuple[float, float]:
+        """Accrue open multi-day carry schedules strictly over (last_accrued_ts, min(target_ts, end_ts)]."""
+        step_total = 0.0
+        step_on_day = 0.0
+        for pos in active_carry_positions:
+            last_acc = pos["last_accrued_ts"]
+            end_acc = min(target_ts, pos["end_ts"])
+            if end_acc <= last_acc:
+                continue
+            dt_days = (end_acc - last_acc) / 86_400_000.0
+            delta = pos["daily_carry_usd"] * dt_days
+            pos["last_accrued_ts"] = end_acc
+            pos["accrued_usd"] += delta
+            step_total += delta
+            vec = pos["vector"]
+            per_vector_realized[vec] = per_vector_realized.get(vec, 0.0) + delta
+            if day_start_ms is not None:
+                day_lo = max(last_acc, day_start_ms)
+                if end_acc > day_lo:
+                    step_on_day += pos["daily_carry_usd"] * ((end_acc - day_lo) / 86_400_000.0)
+        return step_total, step_on_day
 
     for idx, ev in enumerate(events):
         ts = int(ev.event_ts)
@@ -3385,12 +3460,30 @@ def simulate_flashloan_stream_causal(
 
         # Roll UTC day buckets strictly causally
         utc_day = ts // 86_400_000
+        day_start_ms = utc_day * 86_400_000
         if current_day is None or utc_day != current_day:
             current_day = utc_day
             day_gas_used = 0.0
             day_pnl = 0.0
             day_peak_pnl = 0.0
             intraday_halted = False
+
+        # Accrue strictly past-opened multi-day carry schedules up to current timestamp ts
+        step_accrued_carry = 0.0
+        if active_carry_positions:
+            step_accrued_carry, day_accrued_carry = _accrue_carry_until(ts, day_start_ms)
+            if step_accrued_carry != 0.0:
+                tot_accrued_carry += step_accrued_carry
+                tot_realized_net += step_accrued_carry
+            if day_accrued_carry != 0.0:
+                day_pnl += day_accrued_carry
+                if day_pnl > day_peak_pnl:
+                    day_peak_pnl = day_pnl
+                cur_dd_acc = max(0.0, day_peak_pnl - day_pnl)
+                if cur_dd_acc > max_intraday_dd_usd:
+                    max_intraday_dd_usd = cur_dd_acc
+                if cur_dd_acc >= max_dd_cap:
+                    intraday_halted = True
 
         opp = _normalize_opportunity(ev.opportunity)
 
@@ -3430,8 +3523,13 @@ def simulate_flashloan_stream_causal(
                 "reason": skip_reason,
                 "expected_net_pnl_usd": 0.0,
                 "realized_net_pnl_usd": 0.0,
+                "execution_cashflow_usd": 0.0,
+                "accrued_carry_pnl_usd": float(step_accrued_carry),
+                "modeled_horizon_npv_usd": 0.0,
+                "holding_horizon_days": 0.0,
                 "builder_tip_paid_usd": 0.0,
                 "gas_paid_usd": 0.0,
+                "non_gas_execution_cost_usd": 0.0,
                 "cumulative_realized_pnl_usd": float(tot_realized_net),
                 "intraday_drawdown_usd": float(max(0.0, day_peak_pnl - day_pnl)),
                 "causal_ewma_revert_rate": float(ewma_revert_rate),
@@ -3444,6 +3542,21 @@ def simulate_flashloan_stream_causal(
         tot_expected_net += opp.expected_net_profit_usd
         per_vector_expected[opp.vector] = per_vector_expected.get(opp.vector, 0.0) + opp.expected_net_profit_usd
 
+        meta = opp.metadata or {}
+        horizon_days = float(meta.get("holding_horizon_days", 0.0) or 0.0)
+        is_horizon_carry = (
+            bool(meta.get("is_horizon_carry", False))
+            or (opp.vector == VECTOR_4_REFI_LOOP and horizon_days > 0.0)
+        )
+        if is_horizon_carry and horizon_days > 0.0:
+            horizon_expected_entries.append((opp.expected_net_profit_usd, horizon_days))
+        else:
+            atomic_expected_net_sum += opp.expected_net_profit_usd
+
+        non_gas_cost = 0.0
+        modeled_npv_event = 0.0
+        ev_horizon_days = horizon_days if (is_horizon_carry and horizon_days > 0.0) else 0.0
+
         if ev.realized_reverted:
             reverts += 1
             # Private bundles / OEV auctions burn $0 revert gas; public mempool burns revert gas
@@ -3452,10 +3565,45 @@ def simulate_flashloan_stream_causal(
             else:
                 rev_gas = 0.0
             realized_pnl = -rev_gas - abs(float(ev.realized_shock_usd))
+            exec_cashflow = realized_pnl
             tip_paid = 0.0
             gas_paid = rev_gas
             tot_revert_gas += rev_gas
             status = "REVERTED"
+        elif is_horizon_carry and horizon_days > 0.0:
+            executed_fills += 1
+            tot_flash_notional += opp.flashloan_notional_usd
+            # Multi-day carry/refinance: book ONLY one-off execution cashflow on entry;
+            # never book future horizon NPV as instantaneous 1-tick realized PnL.
+            gas_paid = float(meta.get("execution_gas_usd", opp.gas_cost_usd))
+            one_tx_cost = float(meta.get("one_tx_cost_usd", opp.gas_cost_usd))
+            non_gas_cost = float(meta.get("non_gas_execution_cost_usd", max(0.0, one_tx_cost - gas_paid)))
+            modeled_carry_gross = float(
+                meta.get("modeled_horizon_carry_usd", opp.expected_net_profit_usd + one_tx_cost)
+            )
+            scaled_modeled_carry = modeled_carry_gross * float(ev.realized_pnl_multiplier)
+            tip_paid = opp.builder_tip_usd * max(0.0, float(ev.realized_pnl_multiplier))
+            exec_cashflow = -(gas_paid + non_gas_cost + tip_paid) - float(ev.realized_shock_usd)
+            realized_pnl = exec_cashflow
+            modeled_npv_event = scaled_modeled_carry + exec_cashflow
+
+            tot_non_gas_exec_cost += non_gas_cost
+            tot_modeled_horizon_carry += scaled_modeled_carry
+            tot_modeled_horizon_npv += modeled_npv_event
+            horizon_modeled_entries.append((modeled_npv_event, horizon_days))
+
+            end_ts = ts + int(round(horizon_days * 86_400_000.0))
+            active_carry_positions.append({
+                "start_ts": ts,
+                "end_ts": end_ts,
+                "last_accrued_ts": ts,
+                "daily_carry_usd": scaled_modeled_carry / horizon_days,
+                "vector": opp.vector,
+                "opportunity_id": opp.opportunity_id,
+                "total_modeled_carry_usd": scaled_modeled_carry,
+                "accrued_usd": 0.0,
+            })
+            status = "FILLED"
         else:
             executed_fills += 1
             tot_flash_notional += opp.flashloan_notional_usd
@@ -3468,12 +3616,14 @@ def simulate_flashloan_stream_causal(
             else:
                 tip_paid = opp.builder_tip_usd * max(0.0, float(ev.realized_pnl_multiplier))
             realized_pnl = realized_pre_tip - tip_paid - float(ev.realized_shock_usd)
+            exec_cashflow = realized_pnl
             gas_paid = opp.gas_cost_usd
             status = "FILLED"
 
         day_gas_used += gas_paid
         tot_gas_paid += gas_paid
         tot_tips_paid += tip_paid
+        tot_execution_cashflow += exec_cashflow
         tot_realized_net += realized_pnl
         per_vector_realized[opp.vector] = per_vector_realized.get(opp.vector, 0.0) + realized_pnl
 
@@ -3501,12 +3651,29 @@ def simulate_flashloan_stream_causal(
             "reason": None,
             "expected_net_pnl_usd": float(opp.expected_net_profit_usd),
             "realized_net_pnl_usd": float(realized_pnl),
+            "execution_cashflow_usd": float(exec_cashflow),
+            "accrued_carry_pnl_usd": float(step_accrued_carry),
+            "modeled_horizon_npv_usd": float(modeled_npv_event),
+            "holding_horizon_days": float(ev_horizon_days),
             "builder_tip_paid_usd": float(tip_paid),
             "gas_paid_usd": float(gas_paid),
+            "non_gas_execution_cost_usd": float(non_gas_cost),
             "cumulative_realized_pnl_usd": float(tot_realized_net),
             "intraday_drawdown_usd": float(cur_dd),
             "causal_ewma_revert_rate": float(ewma_revert_rate),
         })
+
+    if replay_end_ts is not None and last_ts is not None:
+        end_mark_ts = int(replay_end_ts)
+        if end_mark_ts < last_ts:
+            raise ValueError(f"replay_end_ts ({end_mark_ts}) must be >= last event_ts ({last_ts})")
+        if end_mark_ts > last_ts:
+            if active_carry_positions:
+                tail_accrued, _ = _accrue_carry_until(end_mark_ts, None)
+                if tail_accrued != 0.0:
+                    tot_accrued_carry += tail_accrued
+                    tot_realized_net += tail_accrued
+            last_ts = end_mark_ts
 
     # Compute elapsed days for annualized RoMC and Capital Velocity Multiplier (minimum 1 day floor)
     if first_ts is not None and last_ts is not None and last_ts > first_ts:
@@ -3517,7 +3684,15 @@ def simulate_flashloan_stream_causal(
     revert_rate = (reverts / float(attempts)) if attempts > 0 else 0.0
     cvm = (tot_flash_notional / elapsed_days) / init_margin
     realized_romc = ((tot_realized_net / elapsed_days) * DAYS_PER_YEAR) / init_margin
-    expected_romc = ((tot_expected_net / elapsed_days) * DAYS_PER_YEAR) / init_margin
+    expected_daily_rate = (atomic_expected_net_sum / elapsed_days) + sum(
+        npv_val / max(elapsed_days, h_val) for npv_val, h_val in horizon_expected_entries
+    )
+    expected_romc = (expected_daily_rate * DAYS_PER_YEAR) / init_margin
+    modeled_horizon_daily_rate = sum(
+        npv_val / max(elapsed_days, h_val) for npv_val, h_val in horizon_modeled_entries
+    )
+    modeled_horizon_romc = (modeled_horizon_daily_rate * DAYS_PER_YEAR) / init_margin
+    unaccrued_horizon_carry = max(0.0, tot_modeled_horizon_carry - tot_accrued_carry)
     max_dd_pct = (max_intraday_dd_usd / init_margin) * 100.0
 
     return {
@@ -3532,11 +3707,17 @@ def simulate_flashloan_stream_causal(
             "revert_rate": float(revert_rate),
             "expected_net_pnl_usd": float(tot_expected_net),
             "realized_net_pnl_usd": float(tot_realized_net),
+            "realized_execution_cashflow_usd": float(tot_execution_cashflow),
+            "realized_accrued_carry_usd": float(tot_accrued_carry),
+            "modeled_horizon_carry_usd": float(tot_modeled_horizon_carry),
+            "modeled_horizon_npv_usd": float(tot_modeled_horizon_npv),
+            "unaccrued_horizon_carry_usd": float(unaccrued_horizon_carry),
             "realization_ratio": (
                 float(tot_realized_net / tot_expected_net) if abs(tot_expected_net) > 1e-12 else 0.0
             ),
             "total_builder_tips_paid_usd": float(tot_tips_paid),
             "total_gas_paid_usd": float(tot_gas_paid),
+            "total_non_gas_execution_cost_usd": float(tot_non_gas_exec_cost),
             "total_revert_gas_usd": float(tot_revert_gas),
             "total_flashloan_notional_usd": float(tot_flash_notional),
             "initial_margin_capital_usd": float(init_margin),
@@ -3545,6 +3726,7 @@ def simulate_flashloan_stream_causal(
             "capital_velocity_multiplier": float(cvm),
             "expected_annualized_romc": float(expected_romc),
             "realized_annualized_romc": float(realized_romc),
+            "modeled_horizon_annualized_romc": float(modeled_horizon_romc),
             "max_intraday_drawdown_usd": float(max_intraday_dd_usd),
             "max_intraday_drawdown_pct": float(max_dd_pct),
             "per_vector_expected_pnl_usd": {k: float(v) for k, v in sorted(per_vector_expected.items())},

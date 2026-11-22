@@ -1417,8 +1417,8 @@ def simulate_gp_vs_naive_causal(
             gp_gross[t] = gp_price_r + gp_fund_r
             naive_gross[t] = naive_price_r + naive_fund_r
 
-            gp_denom = max(0.5, 1.0 + gp_price_r)
-            naive_denom = max(0.5, 1.0 + naive_price_r)
+            gp_denom = max(0.5, 1.0 + gp_gross[t])
+            naive_denom = max(0.5, 1.0 + naive_gross[t])
             w_gp_drift = w_gp_held * (1.0 + r_t) / gp_denom
             w_naive_drift = w_naive_held * (1.0 + r_t) / naive_denom
         else:

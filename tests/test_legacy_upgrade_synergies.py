@@ -399,13 +399,14 @@ def test_weekend_fade_v2_meta_cuts_macro_shocks_and_extracts_exact_utc_windows()
         rep_mut.upgraded_weights.iloc[:41].to_numpy(),
     )
 
-    # Also verify exact Sat 00:00 -> Sun 20:00 -> Mon 04:00 UTC extractor on 4h candles
+    # Also verify exact Sat 00:00 -> Sun 20:00 -> Mon 04:00 UTC extractor on open-labelled 4h candles
+    # (GROUND_TRUTH.md §2: 4h bar opened at Sun 16:00 closes at Sun 20:00; Mon 00:00 closes at Mon 04:00)
     idx_4h = pd.date_range("2025-01-01 00:00:00", periods=240, freq="4h")
     px = np.full(len(idx_4h), 100.0, dtype=float)
     for i, ts in enumerate(idx_4h):
-        if ts.dayofweek == 6 and ts.hour == 20:  # Sun 20:00 +3% overshoot
+        if ts.dayofweek == 6 and ts.hour == 16:  # [Sun 16:00, Sun 20:00) closes at Sun 20:00 +3% overshoot
             px[i] = 103.0
-        elif ts.dayofweek == 0 and ts.hour == 4:  # Mon 04:00 reverts to 101.0
+        elif ts.dayofweek == 0 and ts.hour == 0:  # [Mon 00:00, Mon 04:00) closes at Mon 04:00 at 101.0
             px[i] = 101.0
     ohlcv = pd.DataFrame({"close": px, "volume": np.full(len(idx_4h), 25_000.0)}, index=idx_4h)
     extracted = extract_weekend_fade_events_causal({"xyz:SP500": ohlcv})

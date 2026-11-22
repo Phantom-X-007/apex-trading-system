@@ -636,13 +636,183 @@ class _ConstraintContext:
     eff_gross_hi: float
     cat_slices: Tuple[Tuple[np.ndarray, float], ...]
     venue_slices: Tuple[Tuple[np.ndarray, float], ...]
+    g_mat: np.ndarray
+    h_vec: np.ndarray
+    g_lip: float
+
+
+def _dual_qp_project(
+    y: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    g_mat: np.ndarray,
+    h_vec: np.ndarray,
+    g_lip: float,
+) -> np.ndarray:
+    """Exact pure-NumPy Euclidean projection min_{lo <= w <= hi, G w <= h} 0.5 ||w - y||_2^2.
+
+    Solves the smooth convex dual:
+        min_{lam >= 0} f(lam) = -0.5 ||w(lam) - y||^2 + lam^T (h - G w(lam))
+    where w(lam) = clip(y - G^T lam, lo, hi) and grad f(lam) = h - G w(lam),
+    using projected semismooth Newton with Armijo line search plus adaptive-restart FISTA fallback.
+    """
+    m = g_mat.shape[0]
+    w = np.clip(y, lo, hi)
+    if m == 0:
+        return w
+    grad = h_vec - (g_mat @ w)
+    if float(np.max(-grad)) <= 1e-13:
+        return w
+
+    lip = max(float(g_lip), 1e-12)
+    inv_lip = 1.0 / lip
+    reg_base = 1e-10 * max(lip, 1.0)
+    lam = np.zeros(m, dtype=np.float64)
+
+    def _eval_dual(l_vec: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        z_v = y - (g_mat.T @ l_vec)
+        w_v = np.clip(z_v, lo, hi)
+        g_v = h_vec - (g_mat @ w_v)
+        diff_v = w_v - y
+        f_v = -0.5 * float(np.dot(diff_v, diff_v)) + float(np.dot(l_vec, g_v))
+        return f_v, g_v, w_v, z_v
+
+    def _newton_polish(
+        lam_in: np.ndarray,
+        f_in: float,
+        grad_in: np.ndarray,
+        w_in: np.ndarray,
+        z_in: np.ndarray,
+        max_iters: int,
+    ) -> Tuple[np.ndarray, float, np.ndarray, np.ndarray, np.ndarray]:
+        l_cur, f_c, g_c, w_c, z_c = lam_in, f_in, grad_in, w_in, z_in
+        for _ in range(max_iters):
+            p_viol = max(0.0, float(np.max(-g_c)))
+            c_slack = float(np.max(np.abs(l_cur * g_c)))
+            if p_viol <= 1e-13 and c_slack <= 1e-12:
+                break
+            if float(np.max(l_cur)) > 1e9:
+                break
+
+            active = np.flatnonzero((l_cur > 1e-15) | (g_c < -1e-15))
+            if active.size == 0:
+                break
+
+            free_primal = (z_c > lo + 1e-14) & (z_c < hi - 1e-14)
+            g_act = g_mat[active]
+            if np.any(free_primal):
+                g_sub = g_act[:, free_primal]
+                hess = g_sub @ g_sub.T
+            else:
+                hess = np.zeros((active.size, active.size), dtype=np.float64)
+            hess.flat[:: active.size + 1] += reg_base
+
+            d_full = np.zeros(m, dtype=np.float64)
+            try:
+                d_act = np.linalg.solve(hess, -g_c[active])
+                if np.all(np.isfinite(d_act)):
+                    d_full[active] = d_act
+            except np.linalg.LinAlgError:
+                d_full = -inv_lip * g_c
+
+            accepted = False
+            if float(np.dot(g_c, d_full)) < -1e-18:
+                alpha = 1.0
+                for _ls in range(20):
+                    l_try = np.maximum(0.0, l_cur + alpha * d_full)
+                    step_vec = l_try - l_cur
+                    if float(np.max(np.abs(step_vec))) <= 1e-16:
+                        break
+                    f_try, g_try, w_try, z_try = _eval_dual(l_try)
+                    if f_try <= f_c + 1e-4 * float(np.dot(g_c, step_vec)) + 1e-15:
+                        l_cur, f_c, g_c, w_c, z_c = l_try, f_try, g_try, w_try, z_try
+                        accepted = True
+                        break
+                    alpha *= 0.5
+
+            if not accepted:
+                l_pg = np.maximum(0.0, l_cur - inv_lip * g_c)
+                if float(np.max(np.abs(l_pg - l_cur))) <= 1e-16:
+                    break
+                l_cur = l_pg
+                f_c, g_c, w_c, z_c = _eval_dual(l_cur)
+        return l_cur, f_c, g_c, w_c, z_c
+
+    f_cur, grad, w, z = _eval_dual(lam)
+    lam, f_cur, grad, w, z = _newton_polish(lam, f_cur, grad, w, z, max_iters=60)
+
+    if max(0.0, float(np.max(-grad))) > 1e-12:
+        y_f = lam.copy()
+        t_f = 1.0
+        for _ in range(500):
+            _, g_y, _, _ = _eval_dual(y_f)
+            if max(0.0, float(np.max(-g_y))) <= 1e-13 and float(np.max(np.abs(y_f * g_y))) <= 1e-12:
+                lam = y_f
+                break
+            lam_next = np.maximum(0.0, y_f - inv_lip * g_y)
+            if float(np.max(lam_next)) > 1e9:
+                lam = lam_next
+                break
+            if float(np.dot(y_f - lam_next, lam_next - lam)) > 0.0:
+                t_f = 1.0
+                y_f = lam_next.copy()
+            else:
+                t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_f * t_f))
+                y_f = lam_next + ((t_f - 1.0) / t_next) * (lam_next - lam)
+                t_f = t_next
+            lam = lam_next
+        f_cur, grad, w, z = _eval_dual(lam)
+        lam, f_cur, grad, w, z = _newton_polish(lam, f_cur, grad, w, z, max_iters=40)
+
+    return np.clip(w, lo, hi)
+
+
+def _build_linear_cap_system(
+    n: int,
+    gross_lo: Optional[float],
+    gross_hi: float,
+    cat_slices: Sequence[Tuple[np.ndarray, float]],
+    venue_slices: Sequence[Tuple[np.ndarray, float]],
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Assemble linear inequality system G w <= h and exact spectral Lipschitz constant ||G||_2^2."""
+    rows: List[np.ndarray] = []
+    rhs: List[float] = []
+
+    ones = np.ones(n, dtype=np.float64)
+    rows.append(ones)
+    rhs.append(float(gross_hi))
+
+    if gross_lo is not None:
+        rows.append(-ones)
+        rhs.append(-float(gross_lo))
+
+    for idxs, cap in cat_slices:
+        row = np.zeros(n, dtype=np.float64)
+        row[idxs] = 1.0
+        rows.append(row)
+        rhs.append(float(cap))
+
+    for idxs, cap in venue_slices:
+        row = np.zeros(n, dtype=np.float64)
+        row[idxs] = 1.0
+        rows.append(row)
+        rhs.append(float(cap))
+
+    g_mat = np.vstack(rows) if rows else np.zeros((0, n), dtype=np.float64)
+    h_vec = np.asarray(rhs, dtype=np.float64)
+    if g_mat.shape[0] > 0:
+        gram = g_mat @ g_mat.T
+        g_lip = max(1e-12, float(np.linalg.eigvalsh(gram)[-1]))
+    else:
+        g_lip = 1.0
+    return g_mat, h_vec, g_lip
 
 
 def _build_constraint_context(
     specs: Tuple[SleeveSpec, ...],
     config: ParetoConfig,
 ) -> _ConstraintContext:
-    """Resolve per-sleeve bounds, global gross band, and category/venue slices."""
+    """Resolve per-sleeve bounds, exact feasible gross band, and category/venue slices."""
     n = len(specs)
     lo = np.array([float(s.min_weight) for s in specs], dtype=np.float64)
     hi = np.array(
@@ -655,7 +825,7 @@ def _build_constraint_context(
         )
     hi = np.maximum(lo, hi)
 
-    # Category cap slices
+    # Category & venue cap slices
     cat_groups: Dict[str, List[int]] = {}
     venue_groups: Dict[str, List[int]] = {}
     for i, s in enumerate(specs):
@@ -688,24 +858,22 @@ def _build_constraint_context(
             f"Infeasible gross cap: sum(min_weight)={lo_sum:.6f} exceeds max_gross_weight={config.max_gross_weight}"
         )
 
-    # Upper bound on achievable gross sum given box, category, and venue caps
-    max_feasible = min(float(config.max_gross_weight), float(np.sum(hi)))
-    if cat_slices:
-        capped_mask = np.zeros(n, dtype=bool)
-        cat_sum_bound = 0.0
-        for idxs, cap in cat_slices:
-            capped_mask[idxs] = True
-            cat_sum_bound += min(cap, float(np.sum(hi[idxs])))
-        cat_sum_bound += float(np.sum(hi[~capped_mask]))
-        max_feasible = min(max_feasible, cat_sum_bound)
-    if venue_slices:
-        capped_mask = np.zeros(n, dtype=bool)
-        venue_sum_bound = 0.0
-        for idxs, cap in venue_slices:
-            capped_mask[idxs] = True
-            venue_sum_bound += min(cap, float(np.sum(hi[idxs])))
-        venue_sum_bound += float(np.sum(hi[~capped_mask]))
-        max_feasible = min(max_feasible, venue_sum_bound)
+    # Exact maximum achievable gross weight over the joint box + category + venue intersection
+    if not cat_slices and not venue_slices:
+        max_feasible = min(float(config.max_gross_weight), float(np.sum(hi)))
+    else:
+        g_up, h_up, lip_up = _build_linear_cap_system(
+            n, None, float(config.max_gross_weight), cat_slices, venue_slices
+        )
+        w_lp = lo.copy()
+        step_scale = max(10.0, 10.0 * (float(np.sum(hi - lo)) + 1.0))
+        for _ in range(25):
+            w_next = _dual_qp_project(w_lp + step_scale, lo, hi, g_up, h_up, lip_up)
+            if float(np.sum(w_next) - np.sum(w_lp)) <= 1e-13:
+                w_lp = w_next
+                break
+            w_lp = w_next
+        max_feasible = min(float(config.max_gross_weight), float(np.sum(w_lp)))
 
     if config.target_gross_weight is not None:
         eff_target = min(float(config.target_gross_weight), max_feasible)
@@ -717,8 +885,19 @@ def _build_constraint_context(
         eff_gross_lo = max(lo_sum, eff_target)
         eff_gross_hi = max(eff_gross_lo, eff_target)
     else:
+        req_min_gross = float(config.min_gross_weight)
+        if req_min_gross > max_feasible + 1e-10:
+            raise ValueError(
+                f"Infeasible min_gross_weight={req_min_gross:.6f}: max achievable gross under "
+                f"sleeve, category, and venue caps is {max_feasible:.6f}"
+            )
         eff_gross_hi = max_feasible
-        eff_gross_lo = min(max(lo_sum, float(config.min_gross_weight)), eff_gross_hi)
+        eff_gross_lo = min(max(lo_sum, req_min_gross), eff_gross_hi)
+
+    gross_lo_row = eff_gross_lo if eff_gross_lo > lo_sum + 1e-15 else None
+    g_mat, h_vec, g_lip = _build_linear_cap_system(
+        n, gross_lo_row, eff_gross_hi, cat_slices, venue_slices
+    )
 
     return _ConstraintContext(
         lo=lo,
@@ -727,30 +906,20 @@ def _build_constraint_context(
         eff_gross_hi=eff_gross_hi,
         cat_slices=tuple(cat_slices),
         venue_slices=tuple(venue_slices),
+        g_mat=g_mat,
+        h_vec=h_vec,
+        g_lip=g_lip,
     )
 
 
-def _apply_group_caps(
-    v: np.ndarray,
-    lo: np.ndarray,
-    hi: np.ndarray,
-    slices: Tuple[Tuple[np.ndarray, float], ...],
-) -> np.ndarray:
-    out = np.clip(v, lo, hi)
-    for idxs, cap in slices:
-        if float(np.sum(out[idxs])) > cap + 1e-15:
-            out[idxs] = _project_box_simplex(
-                out[idxs], lo[idxs], hi[idxs], float(np.sum(lo[idxs])), cap
-            )
-    return out
-
-
-def _max_upper_violation(w: np.ndarray, ctx: _ConstraintContext) -> float:
+def _max_all_violation(w: np.ndarray, ctx: _ConstraintContext) -> float:
+    gross = float(np.sum(w))
     viol = max(
         0.0,
         float(np.max(ctx.lo - w)),
         float(np.max(w - ctx.hi)),
-        float(np.sum(w)) - ctx.eff_gross_hi,
+        gross - ctx.eff_gross_hi,
+        ctx.eff_gross_lo - gross,
     )
     for idxs, cap in ctx.cat_slices:
         viol = max(viol, float(np.sum(w[idxs])) - cap)
@@ -765,46 +934,14 @@ def _project_with_context(weights: np.ndarray, ctx: _ConstraintContext) -> np.nd
     if not ctx.cat_slices and not ctx.venue_slices:
         return _project_box_simplex(y, ctx.lo, ctx.hi, ctx.eff_gross_lo, ctx.eff_gross_hi)
 
-    def _run_dykstra(gross_lo: float, max_iter: int = 200) -> np.ndarray:
-        projectors = [
-            lambda v: _project_box_simplex(v, ctx.lo, ctx.hi, gross_lo, ctx.eff_gross_hi),
-        ]
-        if ctx.cat_slices:
-            projectors.append(lambda v: _apply_group_caps(v, ctx.lo, ctx.hi, ctx.cat_slices))
-        if ctx.venue_slices:
-            projectors.append(lambda v: _apply_group_caps(v, ctx.lo, ctx.hi, ctx.venue_slices))
-
-        x = y.copy()
-        incs = [np.zeros_like(x) for _ in projectors]
-        for _ in range(max_iter):
-            x_prev = x.copy()
-            inc_delta = 0.0
-            for k, proj in enumerate(projectors):
-                z = x + incs[k]
-                x = proj(z)
-                new_inc = z - x
-                step_inc = float(np.max(np.abs(new_inc - incs[k])))
-                if step_inc > inc_delta:
-                    inc_delta = step_inc
-                incs[k] = new_inc
-            if float(np.max(np.abs(x - x_prev))) <= 1e-13 and inc_delta <= 1e-13:
-                break
-        return x
-
-    x = _run_dykstra(ctx.eff_gross_lo, max_iter=200)
-    if _max_upper_violation(x, ctx) > 1e-11:
-        # Overlapping category + venue caps can make eff_gross_lo unattainable; relax floor to lo_sum
-        x = _run_dykstra(float(np.sum(ctx.lo)), max_iter=250)
-
-    # Final monotone top-down feasibility polish: reducing slices never increases any upper sum
-    x = np.clip(x, ctx.lo, ctx.hi)
-    if ctx.cat_slices:
-        x = _apply_group_caps(x, ctx.lo, ctx.hi, ctx.cat_slices)
-    if ctx.venue_slices:
-        x = _apply_group_caps(x, ctx.lo, ctx.hi, ctx.venue_slices)
-    if float(np.sum(x)) > ctx.eff_gross_hi + 1e-15:
-        x = _project_box_simplex(x, ctx.lo, ctx.hi, float(np.sum(ctx.lo)), ctx.eff_gross_hi)
-    return np.clip(x, ctx.lo, ctx.hi)
+    x = _dual_qp_project(y, ctx.lo, ctx.hi, ctx.g_mat, ctx.h_vec, ctx.g_lip)
+    if _max_all_violation(x, ctx) > 1e-10:
+        raise ValueError(
+            f"Feasible projection failed to satisfy polytope constraints "
+            f"(max_violation={_max_all_violation(x, ctx):.3e}, "
+            f"eff_gross_lo={ctx.eff_gross_lo:.6f}, eff_gross_hi={ctx.eff_gross_hi:.6f})"
+        )
+    return x
 
 
 def project_feasible_weights(
@@ -1530,6 +1667,12 @@ def _compute_constraint_audit(
     max_hi_viol = float(max(0.0, np.max(front_weights - ctx.hi[None, :])))
     gross_vals = np.sum(front_weights, axis=1)
     max_gross_viol = float(max(0.0, np.max(gross_vals - config.max_gross_weight)))
+    min_gross_req = (
+        float(config.min_gross_weight)
+        if config.min_gross_weight is not None
+        else float(ctx.eff_gross_lo)
+    )
+    max_min_gross_viol = float(max(0.0, np.max(min_gross_req - gross_vals)))
     max_cat_viol = 0.0
     for idxs, cap in ctx.cat_slices:
         max_cat_viol = max(max_cat_viol, float(max(0.0, np.max(np.sum(front_weights[:, idxs], axis=1) - cap))))
@@ -1538,17 +1681,27 @@ def _compute_constraint_audit(
         max_venue_viol = max(
             max_venue_viol, float(max(0.0, np.max(np.sum(front_weights[:, idxs], axis=1) - cap)))
         )
-    max_total = max(max_neg, max_lo_viol, max_hi_viol, max_gross_viol, max_cat_viol, max_venue_viol)
+    max_total = max(
+        max_neg,
+        max_lo_viol,
+        max_hi_viol,
+        max_gross_viol,
+        max_min_gross_viol,
+        max_cat_viol,
+        max_venue_viol,
+    )
     return {
         "all_feasible": bool(max_total <= 1e-10),
         "max_violation": max_total,
         "max_negativity_violation": max_neg,
         "max_sleeve_cap_violation": max_hi_viol,
         "max_gross_cap_violation": max_gross_viol,
+        "max_min_gross_violation": max_min_gross_viol,
         "max_category_cap_violation": max_cat_viol,
         "max_venue_cap_violation": max_venue_viol,
         "max_sleeve_weight": float(config.max_sleeve_weight),
         "max_gross_weight": float(config.max_gross_weight),
+        "min_gross_weight": None if config.min_gross_weight is None else float(config.min_gross_weight),
         "effective_gross_lo": float(ctx.eff_gross_lo),
         "effective_gross_hi": float(ctx.eff_gross_hi),
     }

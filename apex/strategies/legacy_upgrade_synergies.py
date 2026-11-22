@@ -1483,32 +1483,79 @@ def _predict_l2_logistic(
     return float(1.0 / (1.0 + math.exp(-eta)))
 
 
+def _infer_bar_duration_causal(index: pd.DatetimeIndex) -> pd.Timedelta:
+    """Strictly causal candle duration inferred from the first positive timestamp spacing."""
+    if len(index) >= 2:
+        diffs = index[1:] - index[:-1]
+        pos = diffs[diffs > pd.Timedelta(0)]
+        if len(pos) > 0:
+            return pd.Timedelta(pos[0])
+    return pd.Timedelta(hours=4)
+
+
 def extract_weekend_fade_events_causal(
     ohlcv_by_symbol: Mapping[str, pd.DataFrame],
     *,
     funding_by_symbol: Optional[Mapping[str, pd.Series]] = None,
     vol_window_bars: int = 30,
+    bar_duration: Optional[pd.Timedelta] = None,
+    timestamp_label: str = "open",
 ) -> pd.DataFrame:
     """Extract exact HIP-3 weekend fade events (`Sat 00:00 -> Sun 20:00 -> Mon 04:00 UTC`).
 
     Pure causal event extractor for 4h or 1h naive UTC OHLCV candles (`close`, `volume`).
+    Follows `docs/GROUND_TRUTH.md` §2 open-labelled candle conventions by default
+    (`timestamp_label="open"`): a bar labelled by its open time `bar_ts` closes and
+    becomes observable at `bar_end = bar_ts + bar_duration`. At Sunday `20:00 UTC`
+    entry, ONLY bars already closed (`bar_end <= entry_time`) are read for the weekend
+    move, volatility regime, and trailing 24 elapsed hours of `daily_volume_usd`.
     """
+    label_mode = str(timestamp_label).strip().lower()
+    if label_mode not in ("open", "close"):
+        raise ValueError(f"timestamp_label must be 'open' or 'close', got {timestamp_label!r}")
+
     rows: List[Dict[str, Any]] = []
     fund_map = funding_by_symbol or {}
     for sym in sorted(ohlcv_by_symbol.keys()):
         df = ohlcv_by_symbol[sym].sort_index()
         if df.empty or not isinstance(df.index, pd.DatetimeIndex):
             continue
+        df = df[~df.index.duplicated(keep="last")]
         close_col = "close" if "close" in df.columns else "c"
         vol_col = "volume" if "volume" in df.columns else ("v" if "v" in df.columns else None)
-        closes = df[close_col].astype(float)
+        bar_td = (
+            pd.Timedelta(bar_duration)
+            if bar_duration is not None
+            else _infer_bar_duration_causal(df.index)
+        )
+        if bar_td <= pd.Timedelta(0):
+            raise ValueError(f"bar_duration must be strictly positive, got {bar_td!r}")
+
+        # Translate candle open labels to close/availability timestamps per GROUND_TRUTH.md §2
+        avail_index = df.index + bar_td if label_mode == "open" else df.index
+        closes_arr = df[close_col].astype(float).to_numpy(copy=True)
+        closes = pd.Series(closes_arr, index=avail_index)
         rets = closes.pct_change().fillna(0.0)
-        # Identify Sunday 20:00 UTC entry timestamps
-        sun_mask = (df.index.dayofweek == 6) & (df.index.hour == 20)
-        for entry_ts in df.index[sun_mask]:
-            sat_ts = entry_ts - pd.Timedelta(hours=44)   # Saturday 00:00 UTC
-            exit_ts = entry_ts + pd.Timedelta(hours=8)   # Monday 04:00 UTC
-            if sat_ts not in df.index or exit_ts not in df.index:
+        usd_vols = (
+            pd.Series(
+                (df[vol_col].astype(float).to_numpy(copy=True) * closes_arr),
+                index=avail_index,
+            )
+            if vol_col is not None
+            else None
+        )
+
+        # Identify Sunday 20:00 UTC entry instants where the closing bar has just finished
+        sun_mask = (
+            (avail_index.dayofweek == 6)
+            & (avail_index.hour == 20)
+            & (avail_index.minute == 0)
+            & (avail_index.second == 0)
+        )
+        for entry_ts in avail_index[sun_mask]:
+            sat_ts = entry_ts - pd.Timedelta(hours=44)   # Saturday 00:00 UTC close availability
+            exit_ts = entry_ts + pd.Timedelta(hours=8)   # Monday 04:00 UTC close availability
+            if sat_ts not in closes.index or exit_ts not in closes.index:
                 continue
             p_sat = float(closes.loc[sat_ts])
             p_entry = float(closes.loc[entry_ts])
@@ -1523,8 +1570,9 @@ def extract_weekend_fade_events_causal(
             hist_long = rets.loc[:entry_ts].tail(vol_window_bars * 4)
             rv_long = float(hist_long.std(ddof=1)) if len(hist_long) >= 5 else rv
             vol_z = (rv - rv_long) / max(0.35 * rv_long, 1e-5)
-            if vol_col is not None:
-                hist_v = (df[vol_col].astype(float) * closes).loc[:entry_ts].tail(24)
+            if usd_vols is not None:
+                vol_window_start = entry_ts - pd.Timedelta(hours=24)
+                hist_v = usd_vols.loc[(usd_vols.index > vol_window_start) & (usd_vols.index <= entry_ts)]
                 day_vol = float(hist_v.sum())
             else:
                 day_vol = 2_000_000.0
