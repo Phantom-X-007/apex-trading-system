@@ -31,9 +31,10 @@ import numpy as np
 
 # ------------------------------------------------------------------------------------------------ constants
 DEFAULT_ROUNDTRIP_COST_BP: float = 9.0  # 2 * 4.5 bp Hyperliquid base taker fee (GROUND_TRUTH.md §1.1)
+UNRESOLVED_VENUE: str = "UNRESOLVED_VENUE"
 _EPS: float = 1e-12
 _CLEAN_EPS: float = 1e-10
-_MAX_PROJ_ITERS: int = 32
+_MAX_PROJ_ITERS: int = 64
 
 SUPPORTED_REGIMES: Tuple[str, ...] = (
     "CALM_CARRY",
@@ -282,6 +283,13 @@ class ExecutionTicket:
     current_weight: float = 0.0
     target_weight: float = 0.0
     client_order_id_seed: str = ""
+    ticket_id: str = ""
+    status: str = "READY"
+    actionable_now: bool = True
+    deferred_until_close_confirmed: bool = False
+    depends_on_ticket_id: Optional[str] = None
+    depends_on_ticket_ids: Tuple[str, ...] = ()
+    requires_venue_resolution: bool = False
 
     def __post_init__(self) -> None:
         s = str(self.side).lower()
@@ -292,9 +300,39 @@ class ExecutionTicket:
         object.__setattr__(self, "delta_usd", d)
         object.__setattr__(self, "notional_usd", _clean_float(abs(d)))
         object.__setattr__(self, "source_sleeves", tuple(sorted(str(x) for x in self.source_sleeves)))
+        tid = str(self.ticket_id).strip() if self.ticket_id else str(self.client_order_id_seed).strip()
+        if not tid:
+            leg_label = "reduce" if self.reduce_only else "open"
+            tid = f"{self.venue}:{self.symbol}:{s}:{leg_label}"
+        object.__setattr__(self, "ticket_id", tid)
+
+        dep_ids = tuple(str(x) for x in self.depends_on_ticket_ids if str(x).strip())
+        dep_id = str(self.depends_on_ticket_id).strip() if self.depends_on_ticket_id else None
+        if dep_id and not dep_ids:
+            dep_ids = (dep_id,)
+        elif dep_ids and dep_id is None:
+            dep_id = dep_ids[0]
+        object.__setattr__(self, "depends_on_ticket_id", dep_id)
+        object.__setattr__(self, "depends_on_ticket_ids", dep_ids)
+
+        req_res = bool(self.requires_venue_resolution or self.venue == UNRESOLVED_VENUE)
+        deferred = bool(self.deferred_until_close_confirmed)
+        object.__setattr__(self, "requires_venue_resolution", req_res)
+        object.__setattr__(self, "deferred_until_close_confirmed", deferred)
+
+        actionable = bool(self.actionable_now) and (not req_res) and (not deferred)
+        object.__setattr__(self, "actionable_now", actionable)
+
+        status_val = str(self.status).strip() if self.status else "READY"
+        if req_res and status_val == "READY":
+            status_val = "BLOCKED_UNRESOLVED_VENUE"
+        elif deferred and status_val == "READY":
+            status_val = "DEFERRED_PENDING_CLOSE"
+        object.__setattr__(self, "status", status_val)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "ticket_id": self.ticket_id,
             "symbol": self.symbol,
             "venue": self.venue,
             "side": self.side,
@@ -307,6 +345,12 @@ class ExecutionTicket:
             "current_weight": _clean_float(self.current_weight, 6),
             "target_weight": _clean_float(self.target_weight, 6),
             "client_order_id_seed": self.client_order_id_seed,
+            "status": self.status,
+            "actionable_now": bool(self.actionable_now),
+            "deferred_until_close_confirmed": bool(self.deferred_until_close_confirmed),
+            "depends_on_ticket_id": self.depends_on_ticket_id,
+            "depends_on_ticket_ids": list(self.depends_on_ticket_ids),
+            "requires_venue_resolution": bool(self.requires_venue_resolution),
         }
 
 
@@ -342,6 +386,12 @@ class NettingResult:
     skipped_tickets: Tuple[Dict[str, Any], ...]
     risk_clips: Tuple[Dict[str, Any], ...]
     limits: StackRiskLimits
+    actionable_tickets: Tuple[ExecutionTicket, ...] = ()
+    deferred_tickets: Tuple[ExecutionTicket, ...] = ()
+    unresolved_venue_tickets: Tuple[ExecutionTicket, ...] = ()
+    effective_flatten: bool = False
+    drawdown_hard_stop_triggered: bool = False
+    venue_resolution_blockers: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -363,6 +413,8 @@ class NettingResult:
             "estimated_fee_savings_usd": _clean_float(self.estimated_fee_savings_usd, 4),
             "roundtrip_lifecycle_savings_usd": _clean_float(self.roundtrip_lifecycle_savings_usd, 4),
             "drawdown_scale": _clean_float(self.drawdown_scale, 6),
+            "effective_flatten": bool(self.effective_flatten),
+            "drawdown_hard_stop_triggered": bool(self.drawdown_hard_stop_triggered),
             "execution_mode": self.execution_mode,
             "target_book": {k: _clean_float(v, 6) for k, v in sorted(self.target_book.items())},
             "target_book_usd": {k: _clean_float(v, 2) for k, v in sorted(self.target_book_usd.items())},
@@ -370,6 +422,10 @@ class NettingResult:
             "sleeve_attribution": self.sleeve_attribution,
             "venue_gross_shares": {k: _clean_float(v, 6) for k, v in sorted(self.venue_gross_shares.items())},
             "tickets": [t.to_dict() for t in self.tickets],
+            "actionable_tickets": [t.to_dict() for t in self.actionable_tickets],
+            "deferred_tickets": [t.to_dict() for t in self.deferred_tickets],
+            "unresolved_venue_tickets": [t.to_dict() for t in self.unresolved_venue_tickets],
+            "venue_resolution_blockers": [dict(x) for x in self.venue_resolution_blockers],
             "skipped_tickets": [dict(x) for x in self.skipped_tickets],
             "risk_clips": [dict(x) for x in self.risk_clips],
             "limits": self.limits.to_dict(),
@@ -695,27 +751,160 @@ class CentralBookNetter:
     """Pure, deterministic cross-sleeve netting and post-netting portfolio risk governor."""
 
     @staticmethod
+    def _parse_current_positions(
+        current_positions: Optional[Mapping[Any, float]],
+        current_positions_by_venue: Optional[Mapping[str, Mapping[str, float]]],
+        current_book_by_venue: Optional[Mapping[str, Mapping[str, float]]],
+        known_target_symbols: Iterable[str],
+    ) -> Tuple[Dict[str, float], Dict[str, Dict[str, float]], Dict[str, float]]:
+        """Parse symbol-only and venue-aware current holdings into canonical maps.
+
+        Returns:
+            cur_pos: net weight per symbol across all venues.
+            cur_pos_by_venue: symbol -> {venue: weight} for venue-tagged holdings.
+            symbol_only_held: symbol -> weight for symbol-only holdings without a venue tag.
+        """
+        if current_positions_by_venue is not None and current_book_by_venue is not None:
+            raise ValueError("pass only one of current_positions_by_venue or current_book_by_venue")
+        venue_book_input = (
+            current_positions_by_venue
+            if current_positions_by_venue is not None
+            else current_book_by_venue
+        )
+        if venue_book_input is not None and current_positions:
+            raise ValueError(
+                "pass either current_positions or current_positions_by_venue/current_book_by_venue, not both"
+            )
+
+        cur_pos: Dict[str, float] = {}
+        cur_pos_by_venue: Dict[str, Dict[str, float]] = {}
+        symbol_only_held: Dict[str, float] = {}
+        known_syms = set(known_target_symbols)
+
+        if venue_book_input is not None:
+            for venue_raw, sym_map in venue_book_input.items():
+                venue = str(venue_raw).strip()
+                if not venue:
+                    raise ValueError("holding venue key must be a non-empty string")
+                for sym_raw, w in (sym_map or {}).items():
+                    sym = str(sym_raw).strip()
+                    if not sym:
+                        raise ValueError(f"empty symbol in holdings for venue {venue!r}")
+                    fw = float(w)
+                    if not math.isfinite(fw):
+                        raise ValueError(f"non-finite current position for ({venue!r}, {sym!r}): {w!r}")
+                    cur_pos[sym] = cur_pos.get(sym, 0.0) + fw
+                    if abs(fw) > _CLEAN_EPS:
+                        v_map = cur_pos_by_venue.setdefault(sym, {})
+                        v_map[venue] = v_map.get(venue, 0.0) + fw
+            return cur_pos, cur_pos_by_venue, symbol_only_held
+
+        for key, w in (current_positions or {}).items():
+            fw = float(w)
+            if not math.isfinite(fw):
+                raise ValueError(f"non-finite current position for {key!r}: {w!r}")
+            if isinstance(key, tuple):
+                if len(key) != 2:
+                    raise ValueError(f"venue-qualified position key must be (venue, symbol), got {key!r}")
+                venue = str(key[0]).strip()
+                sym = str(key[1]).strip()
+                if not venue or not sym:
+                    raise ValueError(f"venue and symbol must be non-empty in position key {key!r}")
+                cur_pos[sym] = cur_pos.get(sym, 0.0) + fw
+                if abs(fw) > _CLEAN_EPS:
+                    v_map = cur_pos_by_venue.setdefault(sym, {})
+                    v_map[venue] = v_map.get(venue, 0.0) + fw
+                continue
+
+            key_str = str(key)
+            parsed_venue_sym = False
+            if ":" in key_str and key_str not in known_syms:
+                prefix, rest = key_str.split(":", 1)
+                prefix_s = prefix.strip()
+                rest_s = rest.strip()
+                # Preserve HIP-3 deployer-prefixed symbols (e.g. "xyz:NVDA") as plain symbols.
+                if prefix_s and rest_s and prefix_s.lower() != "xyz":
+                    cur_pos[rest_s] = cur_pos.get(rest_s, 0.0) + fw
+                    if abs(fw) > _CLEAN_EPS:
+                        v_map = cur_pos_by_venue.setdefault(rest_s, {})
+                        v_map[prefix_s] = v_map.get(prefix_s, 0.0) + fw
+                    parsed_venue_sym = True
+            if not parsed_venue_sym:
+                cur_pos[key_str] = cur_pos.get(key_str, 0.0) + fw
+                if abs(fw) > _CLEAN_EPS:
+                    symbol_only_held[key_str] = symbol_only_held.get(key_str, 0.0) + fw
+
+        overlap = sorted(set(cur_pos_by_venue.keys()) & set(symbol_only_held.keys()))
+        if overlap:
+            raise ValueError(
+                f"ambiguous current_positions: symbol(s) {overlap!r} have both venue-qualified and symbol-only entries"
+            )
+
+        return cur_pos, cur_pos_by_venue, symbol_only_held
+
+    @staticmethod
+    def _dominant_holding_venue(held_by_venue: Mapping[str, float]) -> Optional[str]:
+        non_zero = [(v, w) for v, w in held_by_venue.items() if abs(w) > _CLEAN_EPS]
+        if not non_zero:
+            return None
+        non_zero.sort(key=lambda kv: (-abs(kv[1]), kv[0]))
+        return non_zero[0][0]
+
+    @classmethod
     def _resolve_coin_venues(
+        cls,
         symbols: Sequence[str],
         sleeve_contributions: Mapping[str, Mapping[str, float]],
         venue_routing: Optional[Mapping[str, str]],
         sleeve_venues: Optional[Mapping[str, str]],
+        cur_pos_by_venue: Optional[Mapping[str, Mapping[str, float]]] = None,
+        prefer_holding_venue: bool = False,
     ) -> Dict[str, str]:
         routing = dict(venue_routing or {})
         sv = dict(sleeve_venues or {})
+        held_v = cur_pos_by_venue or {}
         out: Dict[str, str] = {}
         for sym in symbols:
             if sym in routing and str(routing[sym]).strip():
                 out[sym] = str(routing[sym]).strip()
                 continue
+            dom_held = cls._dominant_holding_venue(held_v.get(sym, {}))
+            if prefer_holding_venue and dom_held is not None:
+                out[sym] = dom_held
+                continue
             contribs = sleeve_contributions.get(sym, {})
             if contribs:
                 # Deterministic dominant sleeve by largest |weight|, tie-break by sleeve_id
                 dominant = sorted(contribs.items(), key=lambda kv: (-abs(kv[1]), kv[0]))[0][0]
-                out[sym] = str(sv.get(dominant, "hyperliquid"))
+                sv_venue = str(sv.get(dominant, "")).strip()
+                if sv_venue:
+                    out[sym] = sv_venue
+                elif dom_held is not None:
+                    out[sym] = dom_held
+                else:
+                    out[sym] = "hyperliquid"
+            elif dom_held is not None:
+                out[sym] = dom_held
             else:
                 out[sym] = "hyperliquid"
         return out
+
+    @staticmethod
+    def _resolve_holding_venue(
+        sym: str,
+        contribs: Mapping[str, float],
+        venue_routing: Optional[Mapping[str, str]],
+        sleeve_venues: Optional[Mapping[str, str]],
+    ) -> Tuple[str, bool]:
+        """Resolve venue for closing/reducing a symbol-only holding without blind defaults."""
+        if venue_routing and sym in venue_routing and str(venue_routing[sym]).strip():
+            return str(venue_routing[sym]).strip(), True
+        if contribs and sleeve_venues:
+            dominant = sorted(contribs.items(), key=lambda kv: (-abs(kv[1]), kv[0]))[0][0]
+            sv_venue = str(sleeve_venues.get(dominant, "")).strip()
+            if sv_venue:
+                return sv_venue, True
+        return UNRESOLVED_VENUE, False
 
     @staticmethod
     def _resolve_coin_order_type(
@@ -754,7 +943,7 @@ class CentralBookNetter:
         coin_venues: Mapping[str, str],
         limits: StackRiskLimits,
     ) -> Tuple[Dict[str, float], float, List[Dict[str, Any]]]:
-        """Apply drawdown scaling, simultaneous contractive risk caps, and HALT/FLATTEN overrides."""
+        """Apply drawdown scaling, HALT reduction-only bounds, and simultaneous contractive risk caps."""
         risk_clips: List[Dict[str, Any]] = []
         all_symbols = sorted(set(raw_netted.keys()) | set(current_pos.keys()))
         dd_scale = drawdown_scale_for(limits.drawdown_pct, limits.dd_hard_stop)
@@ -793,13 +982,35 @@ class CentralBookNetter:
                 }
             )
 
-        # 3. Alternating contractive projections (max_coin, max_venue_share, max_net, max_gross)
-        # Every projection only shrinks |w| and preserves sign, so all caps converge simultaneously.
+        # 3. Immediate HALT reduction-only box applied BEFORE contractive cap projections so that
+        #    every subsequent cap projection (max_coin, max_venue_share, max_net, max_gross)
+        #    operates strictly inside the reduction-only feasible region [min(0, cur), max(0, cur)]
+        #    and cannot leave post-HALT cap breaches or open/increase any position.
+        if limits.halt_active:
+            blocked_symbols: List[str] = []
+            for sym in all_symbols:
+                cur = float(current_pos.get(sym, 0.0))
+                desired = targets[sym]
+                lo, hi = min(0.0, cur), max(0.0, cur)
+                halted_target = max(lo, min(hi, desired))
+                if abs(halted_target - desired) > _EPS:
+                    blocked_symbols.append(sym)
+                targets[sym] = halted_target
+            risk_clips.append(
+                {
+                    "rule": "halt_active_reductions_only",
+                    "blocked_symbols": blocked_symbols,
+                }
+            )
+
+        # 4. Alternating contractive projections (max_coin, max_venue_share, max_net, max_gross).
+        # Every projection only shrinks |w| toward 0 and preserves sign, so it stays strictly inside
+        # [min(0, cur), max(0, cur)] under HALT and converges to satisfy all caps simultaneously.
         advisory_logged = False
         for _ in range(_MAX_PROJ_ITERS):
             changed = False
 
-            # 3a. Per-coin hard cap
+            # 4a. Per-coin hard cap
             for sym in all_symbols:
                 w = targets[sym]
                 if abs(w) > limits.max_coin + _EPS:
@@ -816,7 +1027,7 @@ class CentralBookNetter:
                     targets[sym] = clipped
                     changed = True
 
-            # 3b. Venue concentration cap
+            # 4b. Venue concentration cap
             vg = cls._compute_venue_gross(targets, coin_venues)
             total_g = sum(vg.values())
             n_venues = len(vg)
@@ -876,7 +1087,7 @@ class CentralBookNetter:
                         )
                         advisory_logged = True
 
-            # 3c. Net directional delta cap (shrink dominant side ONLY; never scale up the minor side)
+            # 4c. Net directional delta cap (shrink dominant side ONLY; never scale up the minor side)
             long_sum = sum(w for w in targets.values() if w > 0.0)
             short_sum = sum(-w for w in targets.values() if w < 0.0)
             net_val = long_sum - short_sum
@@ -913,7 +1124,7 @@ class CentralBookNetter:
                 )
                 changed = True
 
-            # 3d. Portfolio gross exposure cap (uniform shrink preserves max_coin, max_net, venue shares)
+            # 4d. Portfolio gross exposure cap (uniform shrink preserves max_coin, max_net, venue shares)
             gross_now = sum(abs(w) for w in targets.values())
             if gross_now > effective_max_gross + _EPS and gross_now > _EPS:
                 k_gross = effective_max_gross / gross_now
@@ -932,23 +1143,12 @@ class CentralBookNetter:
             if not changed:
                 break
 
-        # 4. Immediate HALT override: block ALL risk-increasing moves; permit ONLY reductions toward 0.
         if limits.halt_active:
-            blocked_symbols: List[str] = []
+            # Numerical safeguard: ensure floating rounding never exceeds reduction-only bounds.
             for sym in all_symbols:
                 cur = float(current_pos.get(sym, 0.0))
-                desired = targets[sym]
                 lo, hi = min(0.0, cur), max(0.0, cur)
-                halted_target = max(lo, min(hi, desired))
-                if abs(halted_target - desired) > _EPS:
-                    blocked_symbols.append(sym)
-                targets[sym] = halted_target
-            risk_clips.append(
-                {
-                    "rule": "halt_active_reductions_only",
-                    "blocked_symbols": blocked_symbols,
-                }
-            )
+                targets[sym] = max(lo, min(hi, targets[sym]))
 
         cleaned = {sym: _clean_float(targets[sym]) for sym in all_symbols}
         return cleaned, dd_scale, risk_clips
@@ -965,87 +1165,367 @@ class CentralBookNetter:
         limits: StackRiskLimits,
         cycle_id: str,
         default_execution_mode: str,
-    ) -> Tuple[Tuple[ExecutionTicket, ...], Tuple[Dict[str, Any], ...]]:
-        """Generate reduction-first venue-agnostic execution tickets, splitting sign flips safely."""
+        *,
+        cur_pos_by_venue: Optional[Mapping[str, Mapping[str, float]]] = None,
+        symbol_only_held: Optional[Mapping[str, float]] = None,
+        venue_routing: Optional[Mapping[str, str]] = None,
+        sleeve_venues: Optional[Mapping[str, str]] = None,
+        effective_flatten: bool = False,
+    ) -> Tuple[
+        Tuple[ExecutionTicket, ...],
+        Tuple[Dict[str, Any], ...],
+        Tuple[Dict[str, Any], ...],
+        Tuple[Dict[str, Any], ...],
+    ]:
+        """Generate reduction-first venue-agnostic execution tickets with sign-flip dependency gating."""
         tickets: List[ExecutionTicket] = []
         skipped: List[Dict[str, Any]] = []
+        ticket_clips: List[Dict[str, Any]] = []
+        venue_blockers: List[Dict[str, Any]] = []
         eq = limits.equity_usd
-        all_symbols = sorted(set(target_book.keys()) | set(current_pos.keys()))
+        eff_flatten = bool(limits.flatten_active or effective_flatten)
+        held_by_venue_map = cur_pos_by_venue or {}
+        sym_only_map = symbol_only_held or {}
+        all_symbols = sorted(
+            set(target_book.keys())
+            | set(current_pos.keys())
+            | set(held_by_venue_map.keys())
+            | set(sym_only_map.keys())
+        )
+
+        def _emit_leg(
+            *,
+            sym: str,
+            venue: str,
+            leg_tag: str,
+            leg_cur_w: float,
+            leg_tgt_w: float,
+            delta_usd: float,
+            reduce_only: bool,
+            base_order_type: str,
+            exec_mode: str,
+            sources: Tuple[str, ...],
+            requires_venue_resolution: bool = False,
+            deferred_until_close_confirmed: bool = False,
+            depends_on_ticket_ids: Tuple[str, ...] = (),
+        ) -> Optional[ExecutionTicket]:
+            abs_usd = abs(delta_usd)
+            if abs_usd <= _CLEAN_EPS:
+                return None
+            is_full_close = reduce_only and abs(leg_tgt_w) <= _CLEAN_EPS
+            # HL_EDGE 67: full reduce-only closes are taken below the $10 minimum; openings/partials are skipped.
+            if abs_usd < limits.min_order_usd and not is_full_close:
+                skipped.append(
+                    {
+                        "symbol": sym,
+                        "venue": venue,
+                        "delta_usd": _clean_float(delta_usd, 4),
+                        "reduce_only": bool(reduce_only),
+                        "reason": "below_min_order_usd",
+                        "min_order_usd": _clean_float(limits.min_order_usd, 2),
+                    }
+                )
+                return None
+            side = "buy" if delta_usd > 0.0 else "sell"
+            cloid_seed = _deterministic_cloid_seed(cycle_id, venue, sym, leg_tag)
+            order_type = "IOC_LIMIT" if (reduce_only and eff_flatten) else base_order_type
+            status = "READY"
+            if requires_venue_resolution:
+                status = "BLOCKED_UNRESOLVED_VENUE"
+            elif deferred_until_close_confirmed:
+                status = "DEFERRED_PENDING_CLOSE"
+            actionable_now = (not requires_venue_resolution) and (not deferred_until_close_confirmed)
+
+            ticket = ExecutionTicket(
+                symbol=sym,
+                venue=venue,
+                side=side,
+                delta_usd=delta_usd,
+                order_type=order_type,
+                reduce_only=reduce_only,
+                execution_mode=exec_mode,
+                source_sleeves=sources,
+                current_weight=leg_cur_w,
+                target_weight=leg_tgt_w,
+                client_order_id_seed=cloid_seed,
+                ticket_id=cloid_seed,
+                status=status,
+                actionable_now=actionable_now,
+                deferred_until_close_confirmed=deferred_until_close_confirmed,
+                depends_on_ticket_id=depends_on_ticket_ids[0] if depends_on_ticket_ids else None,
+                depends_on_ticket_ids=depends_on_ticket_ids,
+                requires_venue_resolution=requires_venue_resolution,
+            )
+            tickets.append(ticket)
+
+            if requires_venue_resolution:
+                blocker = {
+                    "rule": "unresolved_holding_venue",
+                    "symbol": sym,
+                    "venue": venue,
+                    "ticket_id": ticket.ticket_id,
+                    "delta_usd": _clean_float(delta_usd, 2),
+                    "reason": "symbol_only_holding_without_known_venue",
+                }
+                venue_blockers.append(blocker)
+                ticket_clips.append(dict(blocker))
+
+            if deferred_until_close_confirmed:
+                ticket_clips.append(
+                    {
+                        "rule": "sign_flip_open_deferred",
+                        "symbol": sym,
+                        "venue": venue,
+                        "ticket_id": ticket.ticket_id,
+                        "depends_on_ticket_id": ticket.depends_on_ticket_id,
+                        "depends_on_ticket_ids": list(ticket.depends_on_ticket_ids),
+                        "delta_usd": _clean_float(delta_usd, 2),
+                    }
+                )
+            return ticket
 
         for sym in all_symbols:
-            cur_w = _clean_float(current_pos.get(sym, 0.0))
             tgt_w = _clean_float(target_book.get(sym, 0.0))
+            contribs = sleeve_contributions.get(sym, {})
+            sources = tuple(sorted(contribs.keys()))
+            exec_mode = coin_execution_modes.get(sym, default_execution_mode)
+            base_order_type = cls._resolve_coin_order_type(
+                sym, contribs, sleeve_order_types, flatten_active=eff_flatten
+            )
+            target_venue = coin_venues.get(sym, "hyperliquid")
+
+            held_venues_raw = held_by_venue_map.get(sym, {})
+            held_venues = {v: _clean_float(w) for v, w in held_venues_raw.items() if abs(w) > _CLEAN_EPS}
+            sym_only_w = _clean_float(sym_only_map.get(sym, 0.0))
+
+            # Venue-aware path when exact per-venue holdings are supplied (W2-12)
+            if held_venues and abs(sym_only_w) <= _CLEAN_EPS:
+                if eff_flatten or abs(tgt_w) <= _CLEAN_EPS:
+                    for v in sorted(held_venues.keys()):
+                        w_v = held_venues[v]
+                        _emit_leg(
+                            sym=sym,
+                            venue=v,
+                            leg_tag="close",
+                            leg_cur_w=w_v,
+                            leg_tgt_w=0.0,
+                            delta_usd=-w_v * eq,
+                            reduce_only=True,
+                            base_order_type=base_order_type,
+                            exec_mode=exec_mode,
+                            sources=sources,
+                            requires_venue_resolution=False,
+                        )
+                    continue
+
+                if len(held_venues) == 1:
+                    v_held, w_held = next(iter(held_venues.items()))
+                    if w_held * tgt_w < 0.0:
+                        close_t = _emit_leg(
+                            sym=sym,
+                            venue=v_held,
+                            leg_tag="close",
+                            leg_cur_w=w_held,
+                            leg_tgt_w=0.0,
+                            delta_usd=-w_held * eq,
+                            reduce_only=True,
+                            base_order_type=base_order_type,
+                            exec_mode=exec_mode,
+                            sources=sources,
+                            requires_venue_resolution=False,
+                        )
+                        dep_ids = (close_t.ticket_id,) if close_t is not None else ()
+                        _emit_leg(
+                            sym=sym,
+                            venue=target_venue,
+                            leg_tag="open",
+                            leg_cur_w=0.0,
+                            leg_tgt_w=tgt_w,
+                            delta_usd=tgt_w * eq,
+                            reduce_only=False,
+                            base_order_type=base_order_type,
+                            exec_mode=exec_mode,
+                            sources=sources,
+                            deferred_until_close_confirmed=bool(dep_ids),
+                            depends_on_ticket_ids=dep_ids,
+                        )
+                    elif abs(tgt_w) < abs(w_held) - _CLEAN_EPS:
+                        _emit_leg(
+                            sym=sym,
+                            venue=v_held,
+                            leg_tag="reduce",
+                            leg_cur_w=w_held,
+                            leg_tgt_w=tgt_w,
+                            delta_usd=(tgt_w - w_held) * eq,
+                            reduce_only=True,
+                            base_order_type=base_order_type,
+                            exec_mode=exec_mode,
+                            sources=sources,
+                            requires_venue_resolution=False,
+                        )
+                    elif abs(tgt_w) > abs(w_held) + _CLEAN_EPS:
+                        same_v = target_venue == v_held
+                        _emit_leg(
+                            sym=sym,
+                            venue=target_venue,
+                            leg_tag="open",
+                            leg_cur_w=w_held if same_v else 0.0,
+                            leg_tgt_w=tgt_w if same_v else (tgt_w - w_held),
+                            delta_usd=(tgt_w - w_held) * eq,
+                            reduce_only=False,
+                            base_order_type=base_order_type,
+                            exec_mode=exec_mode,
+                            sources=sources,
+                        )
+                    continue
+
+                # Multiple holding venues for the same symbol with non-zero target:
+                # 1) Close every opposing venue leg first on its exact holding venue.
+                close_ids: List[str] = []
+                same_sign_venues: Dict[str, float] = {}
+                for v in sorted(held_venues.keys()):
+                    w_v = held_venues[v]
+                    if w_v * tgt_w < 0.0:
+                        close_t = _emit_leg(
+                            sym=sym,
+                            venue=v,
+                            leg_tag="close",
+                            leg_cur_w=w_v,
+                            leg_tgt_w=0.0,
+                            delta_usd=-w_v * eq,
+                            reduce_only=True,
+                            base_order_type=base_order_type,
+                            exec_mode=exec_mode,
+                            sources=sources,
+                            requires_venue_resolution=False,
+                        )
+                        if close_t is not None:
+                            close_ids.append(close_t.ticket_id)
+                    else:
+                        same_sign_venues[v] = w_v
+
+                rem_same = sum(same_sign_venues.values())
+                if abs(rem_same) > abs(tgt_w) + _CLEAN_EPS:
+                    keep_ratio = abs(tgt_w) / abs(rem_same)
+                    for v in sorted(same_sign_venues.keys()):
+                        w_v = same_sign_venues[v]
+                        new_w_v = _clean_float(w_v * keep_ratio)
+                        _emit_leg(
+                            sym=sym,
+                            venue=v,
+                            leg_tag="reduce",
+                            leg_cur_w=w_v,
+                            leg_tgt_w=new_w_v,
+                            delta_usd=(new_w_v - w_v) * eq,
+                            reduce_only=True,
+                            base_order_type=base_order_type,
+                            exec_mode=exec_mode,
+                            sources=sources,
+                            requires_venue_resolution=False,
+                        )
+                elif abs(rem_same) < abs(tgt_w) - _CLEAN_EPS:
+                    open_w = tgt_w - rem_same
+                    dep_tuple = tuple(close_ids)
+                    _emit_leg(
+                        sym=sym,
+                        venue=target_venue,
+                        leg_tag="open",
+                        leg_cur_w=0.0,
+                        leg_tgt_w=open_w,
+                        delta_usd=open_w * eq,
+                        reduce_only=False,
+                        base_order_type=base_order_type,
+                        exec_mode=exec_mode,
+                        sources=sources,
+                        deferred_until_close_confirmed=bool(dep_tuple),
+                        depends_on_ticket_ids=dep_tuple,
+                    )
+                continue
+
+            # Symbol-only (or flat) current position path
+            cur_w = _clean_float(current_pos.get(sym, 0.0))
             diff_w = tgt_w - cur_w
             if abs(diff_w) <= _CLEAN_EPS:
                 continue
 
-            venue = coin_venues.get(sym, "hyperliquid")
-            contribs = sleeve_contributions.get(sym, {})
-            sources = tuple(sorted(contribs.keys()))
-            exec_mode = coin_execution_modes.get(sym, default_execution_mode)
-            order_type = cls._resolve_coin_order_type(
-                sym, contribs, sleeve_order_types, flatten_active=limits.flatten_active
+            holding_venue, holding_venue_resolved = cls._resolve_holding_venue(
+                sym=sym,
+                contribs=contribs,
+                venue_routing=venue_routing,
+                sleeve_venues=sleeve_venues,
             )
 
-            legs: List[Tuple[str, float, float, float, bool]] = []
-            # Each leg: (leg_tag, leg_cur_w, leg_tgt_w, leg_delta_usd, reduce_only)
             if cur_w * tgt_w < 0.0:
-                # Sign flip: split into (1) reduce-only close to 0.0, then (2) fresh opening leg.
-                close_delta_usd = -cur_w * eq
-                open_delta_usd = tgt_w * eq
-                legs.append(("close", cur_w, 0.0, close_delta_usd, True))
-                legs.append(("open", 0.0, tgt_w, open_delta_usd, False))
+                # Sign flip: (1) reduce-only close to 0.0, then (2) deferred opening leg gated on close confirmation.
+                close_t = _emit_leg(
+                    sym=sym,
+                    venue=holding_venue,
+                    leg_tag="close",
+                    leg_cur_w=cur_w,
+                    leg_tgt_w=0.0,
+                    delta_usd=-cur_w * eq,
+                    reduce_only=True,
+                    base_order_type=base_order_type,
+                    exec_mode=exec_mode,
+                    sources=sources,
+                    requires_venue_resolution=not holding_venue_resolved,
+                )
+                dep_ids = (close_t.ticket_id,) if close_t is not None else ()
+                _emit_leg(
+                    sym=sym,
+                    venue=target_venue,
+                    leg_tag="open",
+                    leg_cur_w=0.0,
+                    leg_tgt_w=tgt_w,
+                    delta_usd=tgt_w * eq,
+                    reduce_only=False,
+                    base_order_type=base_order_type,
+                    exec_mode=exec_mode,
+                    sources=sources,
+                    deferred_until_close_confirmed=bool(dep_ids),
+                    depends_on_ticket_ids=dep_ids,
+                )
             else:
                 delta_usd = diff_w * eq
                 is_reduction = abs(cur_w) > _CLEAN_EPS and abs(tgt_w) < abs(cur_w)
-                legs.append(("reduce" if is_reduction else "open", cur_w, tgt_w, delta_usd, is_reduction))
-
-            for leg_tag, leg_cur_w, leg_tgt_w, delta_usd, reduce_only in legs:
-                abs_usd = abs(delta_usd)
-                if abs_usd <= _CLEAN_EPS:
-                    continue
-                is_full_close = reduce_only and abs(leg_tgt_w) <= _CLEAN_EPS
-                # HL_EDGE 67: full reduce-only closes are taken below the $10 minimum; openings/partials are skipped.
-                if abs_usd < limits.min_order_usd and not is_full_close:
-                    skipped.append(
-                        {
-                            "symbol": sym,
-                            "venue": venue,
-                            "delta_usd": _clean_float(delta_usd, 4),
-                            "reduce_only": bool(reduce_only),
-                            "reason": "below_min_order_usd",
-                            "min_order_usd": _clean_float(limits.min_order_usd, 2),
-                        }
-                    )
-                    continue
-                side = "buy" if delta_usd > 0.0 else "sell"
-                cloid_seed = _deterministic_cloid_seed(cycle_id, venue, sym, leg_tag)
-                tickets.append(
-                    ExecutionTicket(
-                        symbol=sym,
-                        venue=venue,
-                        side=side,
+                if is_reduction:
+                    _emit_leg(
+                        sym=sym,
+                        venue=holding_venue,
+                        leg_tag="close" if abs(tgt_w) <= _CLEAN_EPS else "reduce",
+                        leg_cur_w=cur_w,
+                        leg_tgt_w=tgt_w,
                         delta_usd=delta_usd,
-                        order_type="IOC_LIMIT" if (reduce_only and limits.flatten_active) else order_type,
-                        reduce_only=reduce_only,
-                        execution_mode=exec_mode,
-                        source_sleeves=sources,
-                        current_weight=leg_cur_w,
-                        target_weight=leg_tgt_w,
-                        client_order_id_seed=cloid_seed,
+                        reduce_only=True,
+                        base_order_type=base_order_type,
+                        exec_mode=exec_mode,
+                        sources=sources,
+                        requires_venue_resolution=not holding_venue_resolved,
                     )
-                )
+                else:
+                    _emit_leg(
+                        sym=sym,
+                        venue=target_venue,
+                        leg_tag="open",
+                        leg_cur_w=cur_w,
+                        leg_tgt_w=tgt_w,
+                        delta_usd=delta_usd,
+                        reduce_only=False,
+                        base_order_type=base_order_type,
+                        exec_mode=exec_mode,
+                        sources=sources,
+                    )
 
         # Deterministic reduction-first ordering: reduce_only=True ALWAYS first, then largest notional, then symbol.
         tickets.sort(key=lambda t: (0 if t.reduce_only else 1, -abs(t.delta_usd), t.symbol, t.venue, t.side))
-        return tuple(tickets), tuple(skipped)
+        return tuple(tickets), tuple(skipped), tuple(ticket_clips), tuple(venue_blockers)
 
     @classmethod
     def net_sleeves(
         cls,
         sleeve_targets: Mapping[str, Mapping[str, float]],
         sleeve_budgets: Mapping[str, float],
-        current_positions: Optional[Mapping[str, float]] = None,
+        current_positions: Optional[Mapping[Any, float]] = None,
         limits: Optional[StackRiskLimits] = None,
         roundtrip_cost_bp: float = DEFAULT_ROUNDTRIP_COST_BP,
         *,
@@ -1055,6 +1535,8 @@ class CentralBookNetter:
         sleeve_states: Optional[Mapping[str, SleeveState]] = None,
         execution_mode: str = SleeveState.PAPER_SHADOW.value,
         cycle_id: str = "central-book",
+        current_positions_by_venue: Optional[Mapping[str, Mapping[str, float]]] = None,
+        current_book_by_venue: Optional[Mapping[str, Mapping[str, float]]] = None,
     ) -> NettingResult:
         """Net multiple weighted sleeve target books centrally, enforce risk caps, and emit reduction-first tickets."""
         lim = limits if limits is not None else StackRiskLimits()
@@ -1062,12 +1544,17 @@ class CentralBookNetter:
         if not math.isfinite(rt_bp) or rt_bp < 0.0:
             raise ValueError(f"roundtrip_cost_bp must be finite and >= 0, got {roundtrip_cost_bp!r}")
 
-        cur_pos: Dict[str, float] = {}
-        for sym, w in (current_positions or {}).items():
-            fw = float(w)
-            if not math.isfinite(fw):
-                raise ValueError(f"non-finite current position for {sym!r}: {w!r}")
-            cur_pos[str(sym)] = fw
+        raw_target_symbols: set[str] = set((venue_routing or {}).keys())
+        for weights_map in sleeve_targets.values():
+            for sym_raw in (weights_map or {}).keys():
+                raw_target_symbols.add(str(sym_raw))
+
+        cur_pos, cur_pos_by_venue, symbol_only_held = cls._parse_current_positions(
+            current_positions=current_positions,
+            current_positions_by_venue=current_positions_by_venue,
+            current_book_by_venue=current_book_by_venue,
+            known_target_symbols=raw_target_symbols,
+        )
 
         input_clips: List[Dict[str, Any]] = []
         # sleeve_contributions[symbol][sleeve_id] = budget-weighted target weight
@@ -1098,7 +1585,9 @@ class CentralBookNetter:
                     continue
                 sleeve_contributions.setdefault(sym, {})[sid] = weighted
 
-        all_symbols = sorted(set(sleeve_contributions.keys()) | set(cur_pos.keys()))
+        all_symbols = sorted(
+            set(sleeve_contributions.keys()) | set(cur_pos.keys()) | set(cur_pos_by_venue.keys())
+        )
         eq = lim.equity_usd
 
         # Central-Book cross-sleeve netting math (strictly BEFORE downstream risk clips).
@@ -1167,7 +1656,14 @@ class CentralBookNetter:
         roundtrip_lifecycle_savings_usd = internalized_usd * rt_bp * 1e-4
 
         # Resolve per-coin execution venues & conservative per-coin execution modes.
-        coin_venues = cls._resolve_coin_venues(all_symbols, sleeve_contributions, venue_routing, sleeve_venues)
+        coin_venues = cls._resolve_coin_venues(
+            all_symbols,
+            sleeve_contributions,
+            venue_routing,
+            sleeve_venues,
+            cur_pos_by_venue=cur_pos_by_venue,
+            prefer_holding_venue=bool(lim.halt_active),
+        )
         cycle_mode_state = _parse_sleeve_state(execution_mode)
         coin_exec_modes: Dict[str, str] = {}
         if sleeve_states:
@@ -1186,7 +1682,8 @@ class CentralBookNetter:
             coin_venues=coin_venues,
             limits=lim,
         )
-        all_clips = tuple(input_clips + risk_clips)
+        drawdown_hard_stop_triggered = bool(dd_scale <= 0.0)
+        effective_flatten = bool(lim.flatten_active or drawdown_hard_stop_triggered)
 
         # Final post-governor portfolio exposures & venue shares.
         post_vals = np.array([target_book[s] for s in all_symbols], dtype=np.float64) if all_symbols else np.zeros(0)
@@ -1203,7 +1700,7 @@ class CentralBookNetter:
             else {}
         )
 
-        tickets, skipped_tickets = cls._build_tickets(
+        tickets, skipped_tickets, ticket_clips, venue_blockers = cls._build_tickets(
             target_book=target_book,
             current_pos=cur_pos,
             coin_venues=coin_venues,
@@ -1213,7 +1710,16 @@ class CentralBookNetter:
             limits=lim,
             cycle_id=cycle_id,
             default_execution_mode=execution_mode,
+            cur_pos_by_venue=cur_pos_by_venue,
+            symbol_only_held=symbol_only_held,
+            venue_routing=venue_routing,
+            sleeve_venues=sleeve_venues,
+            effective_flatten=effective_flatten,
         )
+        all_clips = tuple(input_clips + risk_clips + list(ticket_clips))
+        actionable_tickets = tuple(t for t in tickets if t.actionable_now)
+        deferred_tickets = tuple(t for t in tickets if t.deferred_until_close_confirmed)
+        unresolved_venue_tickets = tuple(t for t in tickets if t.requires_venue_resolution)
 
         # Keep clean compact target_book dicts (include held symbols zeroed out if non-zero previously or non-zero now)
         target_book_clean = {sym: _clean_float(target_book[sym]) for sym in all_symbols}
@@ -1248,6 +1754,12 @@ class CentralBookNetter:
             skipped_tickets=skipped_tickets,
             risk_clips=all_clips,
             limits=lim,
+            actionable_tickets=actionable_tickets,
+            deferred_tickets=deferred_tickets,
+            unresolved_venue_tickets=unresolved_venue_tickets,
+            effective_flatten=effective_flatten,
+            drawdown_hard_stop_triggered=drawdown_hard_stop_triggered,
+            venue_resolution_blockers=venue_blockers,
         )
 
 
@@ -1403,7 +1915,7 @@ class StrategyStackOrchestrator:
     def run_cycle(
         self,
         sleeve_signals: Mapping[str, Mapping[str, float]],
-        current_positions: Optional[Mapping[str, float]] = None,
+        current_positions: Optional[Mapping[Any, float]] = None,
         regime: str = "CALM_CARRY",
         limits: Optional[StackRiskLimits] = None,
         venue_routing: Optional[Mapping[str, str]] = None,
@@ -1412,6 +1924,8 @@ class StrategyStackOrchestrator:
         include_sim_sleeves: bool = False,
         sleeve_budgets_override: Optional[Mapping[str, float]] = None,
         roundtrip_cost_bp: Optional[float] = None,
+        current_positions_by_venue: Optional[Mapping[str, Mapping[str, float]]] = None,
+        current_book_by_venue: Optional[Mapping[str, Mapping[str, float]]] = None,
     ) -> Dict[str, Any]:
         """Execute one pure, deterministic orchestrator cycle and return JSON-safe telemetry."""
         lim = limits if limits is not None else self.default_limits
@@ -1488,6 +2002,8 @@ class StrategyStackOrchestrator:
             sleeve_states=active_states,
             execution_mode=effective_exec_mode,
             cycle_id=cycle_id,
+            current_positions_by_venue=current_positions_by_venue,
+            current_book_by_venue=current_book_by_venue,
         )
 
         payload = netted.to_dict()
@@ -1519,6 +2035,9 @@ class StrategyStackOrchestrator:
         last_summary: Optional[Dict[str, Any]] = None
         if self._last_cycle is not None:
             tickets = self._last_cycle.get("tickets") or []
+            actionable_tickets = self._last_cycle.get("actionable_tickets") or []
+            deferred_tickets = self._last_cycle.get("deferred_tickets") or []
+            unresolved_tickets = self._last_cycle.get("unresolved_venue_tickets") or []
             last_summary = {
                 "cycle_id": self._last_cycle["cycle_id"],
                 "cycle_at": self._last_cycle["cycle_at"],
@@ -1532,10 +2051,15 @@ class StrategyStackOrchestrator:
                 "internalized_usd": self._last_cycle["internalized_usd"],
                 "estimated_fee_savings_usd": self._last_cycle["estimated_fee_savings_usd"],
                 "ticket_count": len(tickets),
+                "actionable_ticket_count": len(actionable_tickets),
+                "deferred_ticket_count": len(deferred_tickets),
+                "unresolved_venue_ticket_count": len(unresolved_tickets),
                 "reduce_only_ticket_count": sum(1 for t in tickets if t.get("reduce_only")),
                 "risk_clip_count": len(self._last_cycle.get("risk_clips") or []),
                 "halt_active": bool((self._last_cycle.get("limits") or {}).get("halt_active")),
                 "flatten_active": bool((self._last_cycle.get("limits") or {}).get("flatten_active")),
+                "effective_flatten": bool(self._last_cycle.get("effective_flatten")),
+                "drawdown_hard_stop_triggered": bool(self._last_cycle.get("drawdown_hard_stop_triggered")),
             }
 
         return {
@@ -1584,6 +2108,7 @@ __all__ = [
     "SleeveState",
     "StackRiskLimits",
     "StrategyStackOrchestrator",
+    "UNRESOLVED_VENUE",
     "drawdown_scale_for",
     "notional_to_weights",
     "weights_to_notional",
