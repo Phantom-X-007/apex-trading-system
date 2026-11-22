@@ -1163,3 +1163,434 @@ def test_finding15_to_json_safe_decimal_canonical_no_inf_no_cent_loss() -> None:
     for bad in (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
         with pytest.raises(ValueError, match="non-finite Decimal"):
             atso.to_json_safe(bad)
+
+
+# ---------------------------------------------------------------------------
+# 8. Standalone Regression Tests for Audit A Findings H11–H15 and M5
+# ---------------------------------------------------------------------------
+def test_audit_a_h11_non_monotonic_decision_clock_rejected_across_replay_and_wf() -> None:
+    """Audit A H11 (HIGH): consecutive decisions 1732406403000 -> 1732406401000 MUST reject bar 1."""
+    panel = atso.generate_total_system_panel(n_days=35, seed=303)
+    # Bar 0 closes at 1732320000000; setting decision=1732406403000 is within 48h and >= arrival.
+    # Bar 1 closes at 1732406400000 with decision=1732406401000 <= bar 0's decision 1732406403000!
+    p_rev = _clone_panel(panel)
+    bar0 = p_rev["context_bars"][0]
+    bar1 = p_rev["context_bars"][1]
+    assert bar1.decision_ts_ms == 1_732_406_401_000
+    p_rev["context_bars"][0] = replace(bar0, decision_ts_ms=1_732_406_403_000)
+    p_rev["context_bars"][1] = replace(bar1, decision_ts_ms=1_732_406_401_000)
+    for pid in atso.PILLAR_IDS:
+        p_rev["pillar_returns"][pid][1] = 0.25  # Poison return that must NOT settle on bar 0's book!
+
+    sim = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        custom_panel=p_rev,
+    )
+    assert 0 not in sim["excluded_bar_indices"]
+    assert 1 in sim["excluded_bar_indices"]
+    assert sim["regime_history"][1] == atso.REGIME_FAIL_CLOSED_HALT
+    assert sim["gross_returns"][1] == 0.0
+    assert sim["net_returns"][1] == 0.0
+    assert sim["nav_history_usd"][1] == sim["nav_history_usd"][0]
+    ev1 = next(ev for ev in sim["fail_closed_events"] if ev["bar_index"] == 1)
+    assert "non_monotonic_or_duplicate_decision_ts_ms" in ev1["reason"]
+
+    # Direct allocator also rejects non-increasing decision clock
+    bad_alloc = atso.allocate_total_system_causal(
+        p_rev["pillar_returns"],
+        p_rev["pillar_vols"],
+        atso.REGIME_CALM_CARRY,
+        0.2,
+        0.2,
+        0.0,
+        bar_open_ts_ms=bar1.bar_open_ts_ms,
+        bar_close_ts_ms=bar1.bar_close_ts_ms,
+        arrival_ts_ms=bar1.arrival_ts_ms,
+        decision_ts_ms=1_732_406_401_000,
+        prior_bar_open_ts_ms=bar0.bar_open_ts_ms,
+        prior_decision_ts_ms=1_732_406_403_000,
+        require_clock=True,
+    )
+    assert bad_alloc["fail_closed_triggered"] is True
+    assert "non_monotonic_or_duplicate_decision_ts_ms" in bad_alloc["fail_closed_reason"]
+    assert bad_alloc["gross_leverage"] == 0.0
+
+    # Walk-forward propagates last_accepted_decision_ts_ms from train -> OOS boundary
+    p_wf = atso.generate_total_system_panel(n_days=90, seed=303)
+    # With purge_bars=0 and train_end=29 -> test_start=30 (24h after bar 29 close).
+    # Push bar 29's decision clock to bar 30's decision + 5s (24h + 6s <= 48h valid!) so bar 30 has reversed decision!
+    b29 = p_wf["context_bars"][29]
+    b30 = p_wf["context_bars"][30]
+    pushed_dec_29 = b30.decision_ts_ms + 5_000
+    assert pushed_dec_29 - b29.bar_close_ts_ms <= atso.MAX_DATA_AGE_MS
+    p_wf["context_bars"][29] = replace(b29, decision_ts_ms=pushed_dec_29)
+    for pid in atso.PILLAR_IDS:
+        p_wf["pillar_returns"][pid][30] = 0.50  # Poison return on reversed-decision OOS bar 0
+
+    # Verify train internal state carries last_accepted_decision_ts_ms and OOS replay excludes bar 30
+    tr_sim = atso._run_total_system_replay(
+        starting_capital_usd=200_000.0,
+        cost_mult=1.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        panel={
+            "n_days": 30,
+            "live_haircut_enabled": True,
+            "pillar_returns": {pid: p_wf["pillar_returns"][pid][:30] for pid in atso.PILLAR_IDS},
+            "pillar_vols": {pid: p_wf["pillar_vols"][pid][:30] for pid in atso.PILLAR_IDS},
+            "context_bars": p_wf["context_bars"][:30],
+        },
+        effective_live_haircut=True,
+        min_bars=1,
+        return_internal_state=True,
+    )
+    tr_state = tr_sim["_internal_state"]
+    assert tr_state["last_accepted_decision_ts_ms"] == pushed_dec_29
+    oos_sim = atso._run_total_system_replay(
+        starting_capital_usd=200_000.0,
+        cost_mult=1.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        panel={
+            "n_days": 10,
+            "live_haircut_enabled": True,
+            "pillar_returns": {pid: p_wf["pillar_returns"][pid][30:40] for pid in atso.PILLAR_IDS},
+            "pillar_vols": {pid: p_wf["pillar_vols"][pid][30:40] for pid in atso.PILLAR_IDS},
+            "context_bars": p_wf["context_bars"][30:40],
+        },
+        effective_live_haircut=True,
+        initial_valid_ret_rows=tr_state["valid_ret_rows"],
+        initial_valid_vol_rows=tr_state["valid_vol_rows"],
+        initial_prev_lev=tr_state["actual_held_weights"],
+        initial_prior_open_ts_ms=tr_state["last_accepted_bar_open_ts_ms"],
+        initial_prior_decision_ts_ms=tr_state["last_accepted_decision_ts_ms"],
+        initial_pending_halt_flatten=tr_state["pending_halt_flatten"],
+        min_bars=1,
+        return_internal_state=False,
+    )
+    assert 0 in oos_sim["excluded_bar_indices"]
+    assert oos_sim["gross_returns"][0] == 0.0
+    assert "non_monotonic_or_duplicate_decision_ts_ms" in oos_sim["fail_closed_events"][0]["reason"]
+
+    # Also verify run_purged_walk_forward_oos end-to-end propagates decision clock and ignores bar 30 poison return
+    p_wf_alt = _clone_panel(p_wf)
+    for pid in atso.PILLAR_IDS:
+        p_wf_alt["pillar_returns"][pid][30] = -0.50
+    wf_a = atso.run_purged_walk_forward_oos(
+        p_wf,
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        n_splits=2,
+        purge_bars=0,
+        embargo_bars=0,
+        min_train_bars=30,
+    )
+    wf_b = atso.run_purged_walk_forward_oos(
+        p_wf_alt,
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        n_splits=2,
+        purge_bars=0,
+        embargo_bars=0,
+        min_train_bars=30,
+    )
+    # Bar 30 was rejected by train->OOS decision clock monotonicity in BOTH runs -> fold 1 identical!
+    assert wf_a["folds"][0]["oos_net_sharpe"] == wf_b["folds"][0]["oos_net_sharpe"]
+    assert wf_a["folds"][0]["oos_cagr"] == wf_b["folds"][0]["oos_cagr"]
+
+
+def test_audit_a_h12_excluded_bar_preserves_held_book_and_charges_honest_loss_and_flatten() -> None:
+    """Audit A H12 (HIGH): delaying bar 12 by 1ms must NOT liquidate held book at 0 cost into -10% bar 13."""
+    panel = atso.generate_total_system_panel(n_days=35, seed=303)
+    p_delay_crash = _clone_panel(panel)
+    bar12 = p_delay_crash["context_bars"][12]
+    # Delay bar 12 arrival by exactly 1 ms past decision_ts_ms
+    p_delay_crash["context_bars"][12] = replace(bar12, arrival_ts_ms=bar12.decision_ts_ms + 1)
+    # Set every pillar's return on the next valid bar (bar 13) to -10%
+    for pid in atso.PILLAR_IDS:
+        p_delay_crash["pillar_returns"][pid][13] = -0.10
+
+    sim = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        custom_panel=p_delay_crash,
+    )
+    held_gross_11 = sim["actual_held_gross_history"][11]
+    assert held_gross_11 > 4.0
+
+    # Bar 12 (excluded): target weights go to 0, but actual_held_weights stay INTACT and pending_halt_flatten=True
+    assert 12 in sim["excluded_bar_indices"]
+    assert sim["regime_history"][12] == atso.REGIME_FAIL_CLOSED_HALT
+    assert sim["gross_history"][12] == 0.0
+    assert all(w == 0.0 for w in sim["levered_weight_history"][12].values())
+    assert sim["turnover_history"][12] == 0.0
+    assert sim["actual_held_weight_history"][12] == sim["actual_held_weight_history"][11]
+    assert sim["actual_held_gross_history"][12] == held_gross_11
+    assert sim["pending_halt_flatten_history"][12] is True
+
+    # Bar 13 (next valid executable bar): settles the held book's -10% loss AND executes/charges flatten turnover!
+    expected_gross_ret_13 = -0.10 * held_gross_11
+    assert math.isclose(sim["gross_returns"][13], expected_gross_ret_13, rel_tol=1e-5, abs_tol=1e-5)
+    assert sim["gross_returns"][13] < -0.40
+    assert 13 in sim["halt_flatten_executed_bar_indices"]
+    assert sim["turnover_history"][13] > held_gross_11
+    assert sim["actual_held_gross_history"][13] == 0.0
+    assert sim["pending_halt_flatten_history"][13] is False
+    assert Decimal(sim["nav_history_usd"][13]) < Decimal(sim["nav_history_usd"][12])
+    assert sim["decimal_nav_accounting"]["exact_conservation_passed"] is True
+    assert sim["decimal_nav_accounting"]["exact_attribution_reconciled"] is True
+
+    # Even without a -10% crash on bar 13, delaying bar 12 STILL executes halt flatten with nonzero turnover & cost
+    p_delay_norm = _clone_panel(panel)
+    p_delay_norm["context_bars"][12] = replace(bar12, arrival_ts_ms=bar12.decision_ts_ms + 1)
+    sim_norm = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        custom_panel=p_delay_norm,
+    )
+    assert sim_norm["actual_held_gross_history"][12] == sim_norm["actual_held_gross_history"][11]
+    assert sim_norm["pending_halt_flatten_history"][12] is True
+    assert 13 in sim_norm["halt_flatten_executed_bar_indices"]
+    assert sim_norm["turnover_history"][13] > 3.0
+    assert sim_norm["actual_held_gross_history"][13] == 0.0
+    assert sim_norm["pending_halt_flatten_history"][13] is False
+
+
+def test_audit_a_h13_margin_relief_rejects_unbound_metadata_and_requires_strict_bindings() -> None:
+    """Audit A H13 (HIGH): unbound proof_id='fixture' rejected under 10% cap; bound pair proof strictly capped."""
+    panel = atso.generate_total_system_panel(n_days=40, seed=303)
+    ctx_last = panel["context_bars"][-1]
+
+    # Probe 1 (exact Audit A probe): same-venue labels + proof_id='fixture' + matched_offset_fraction=0.5
+    unbound_fixture_proofs = {
+        pid: {
+            "verified": True,
+            "venue": sp.primary_venue,
+            "proof_id": "fixture",
+            "matched_offset_fraction": 0.50,
+            "verified_financing_offset_fraction": 0.50,
+        }
+        for pid, sp in atso.PILLAR_BY_ID.items()
+    }
+    alloc_unbound = atso.allocate_total_system_causal(
+        panel["pillar_returns"],
+        panel["pillar_vols"],
+        atso.REGIME_CALM_CARRY,
+        0.15,
+        0.15,
+        0.0,
+        profile="MAX_PROP_50V",
+        bar_open_ts_ms=ctx_last.bar_open_ts_ms,
+        bar_close_ts_ms=ctx_last.bar_close_ts_ms,
+        arrival_ts_ms=ctx_last.arrival_ts_ms,
+        decision_ts_ms=ctx_last.decision_ts_ms,
+        require_clock=True,
+        max_margin_util=0.10,
+        verified_venue_margin_offsets=unbound_fixture_proofs,
+    )
+    assert alloc_unbound["fail_closed_triggered"] is False
+    assert alloc_unbound["standalone_margin_util"] <= 0.10 + 1e-6
+    assert alloc_unbound["portfolio_margin_util"] == alloc_unbound["standalone_margin_util"]
+    assert alloc_unbound["margin_efficiency_gain"] == 0.0
+    assert alloc_unbound["verified_margin_offset_applied"] is False
+    assert alloc_unbound["margin_estimation_label"] == "aggregate_standalone_undiscounted_estimate"
+    assert len(alloc_unbound["margin_offset_rejection_reasons"]) > 0
+
+    # Replay also refuses unbound fixture proofs for BOTH margin AND financing and keeps honest label
+    sim_unbound = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="MAX_PROP_50V",
+        custom_panel=panel,
+        max_margin_util=0.10,
+        verified_venue_margin_offsets=unbound_fixture_proofs,
+    )
+    assert sim_unbound["portfolio_telemetry"]["verified_margin_offset_applied"] is False
+    assert sim_unbound["portfolio_telemetry"]["margin_estimation_label"] == "aggregate_standalone_undiscounted_estimate"
+    assert sim_unbound["portfolio_telemetry"]["max_standalone_margin_util"] <= 0.10 + 1e-6
+
+    # Probe 2: properly position-, account-, venue-, timestamp-, and digest-bound paired proof within min(w_a, w_b)
+    w_long = alloc_unbound["normalized_weights"]["intafaced_house_mm"]
+    w_short = alloc_unbound["normalized_weights"]["kalman_ecosystem_pairs"]
+    safe_matched = round(min(w_long, w_short) * 0.5, 6)
+    assert safe_matched > 0.0
+    valid_proof = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-pm-20241122-001",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-901",
+        short_position_id="pos-kalman-short-902",
+        verified_matched_notional_frac=safe_matched,
+        proof_as_of_ts_ms=ctx_last.decision_ts_ms - 1_000,
+    )
+    alloc_valid = atso.allocate_total_system_causal(
+        panel["pillar_returns"],
+        panel["pillar_vols"],
+        atso.REGIME_CALM_CARRY,
+        0.15,
+        0.15,
+        0.0,
+        profile="MAX_PROP_50V",
+        bar_open_ts_ms=ctx_last.bar_open_ts_ms,
+        bar_close_ts_ms=ctx_last.bar_close_ts_ms,
+        arrival_ts_ms=ctx_last.arrival_ts_ms,
+        decision_ts_ms=ctx_last.decision_ts_ms,
+        require_clock=True,
+        max_margin_util=0.10,
+        verified_venue_margin_offsets={"intafaced_pair": valid_proof},
+    )
+    assert alloc_valid["verified_margin_offset_applied"] is True
+    assert alloc_valid["margin_estimation_label"] == "verified_venue_local_matched_offset_estimate"
+    assert alloc_valid["portfolio_margin_util"] <= 0.10 + 1e-6
+    assert alloc_valid["margin_efficiency_gain"] > 0.0
+    assert alloc_valid["margin_offset_rejection_reasons"] == []
+
+    # Probe 3: exceeding min(w_long, w_short), future/stale timestamp, or tampered digest MUST revert to standalone 10%
+    oversized_proof = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-pm-oversized",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-901",
+        short_position_id="pos-kalman-short-902",
+        verified_matched_notional_frac=min(0.49, max(w_long, w_short) + 0.05),
+        proof_as_of_ts_ms=ctx_last.decision_ts_ms - 1_000,
+    )
+    future_proof = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-pm-future",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-901",
+        short_position_id="pos-kalman-short-902",
+        verified_matched_notional_frac=safe_matched,
+        proof_as_of_ts_ms=ctx_last.decision_ts_ms + 1,
+    )
+    stale_proof = atso.build_verified_venue_margin_offset_proof(
+        proof_id="intafaced-pm-stale",
+        account_id="acct-intafaced-prime-01",
+        venue="intafaced",
+        long_pillar_id="intafaced_house_mm",
+        short_pillar_id="kalman_ecosystem_pairs",
+        long_position_id="pos-mm-long-901",
+        short_position_id="pos-kalman-short-902",
+        verified_matched_notional_frac=safe_matched,
+        proof_as_of_ts_ms=ctx_last.decision_ts_ms - atso.MAX_DATA_AGE_MS - 1,
+    )
+    tampered_proof = dict(valid_proof, attestation_sha256="0" * 64)
+
+    for label, bad_p in (
+        ("oversized", oversized_proof),
+        ("future", future_proof),
+        ("stale", stale_proof),
+        ("tampered", tampered_proof),
+    ):
+        alloc_bad = atso.allocate_total_system_causal(
+            panel["pillar_returns"],
+            panel["pillar_vols"],
+            atso.REGIME_CALM_CARRY,
+            0.15,
+            0.15,
+            0.0,
+            profile="MAX_PROP_50V",
+            bar_open_ts_ms=ctx_last.bar_open_ts_ms,
+            bar_close_ts_ms=ctx_last.bar_close_ts_ms,
+            arrival_ts_ms=ctx_last.arrival_ts_ms,
+            decision_ts_ms=ctx_last.decision_ts_ms,
+            require_clock=True,
+            max_margin_util=0.10,
+            verified_venue_margin_offsets={"intafaced_pair": bad_p},
+        )
+        assert alloc_bad["verified_margin_offset_applied"] is False, label
+        assert alloc_bad["standalone_margin_util"] <= 0.10 + 1e-6, label
+        assert alloc_bad["margin_efficiency_gain"] == 0.0, label
+        assert alloc_bad["margin_estimation_label"] == "aggregate_standalone_undiscounted_estimate", label
+
+
+def test_audit_a_h14_zero_pillar_returns_reconcile_to_zero_spendable_funding_and_zero_put_spend() -> None:
+    """Audit A H14 (HIGH): all pillar returns 0.0 + funding_surplus_rate=0.01 -> $0.00 spendable surplus & put spend."""
+    panel = atso.generate_total_system_panel(n_days=35, seed=303)
+    p_zero = _clone_panel(panel)
+    for t in range(len(p_zero["context_bars"])):
+        p_zero["context_bars"][t] = replace(p_zero["context_bars"][t], funding_surplus_rate=0.01)
+        for pid in atso.PILLAR_IDS:
+            p_zero["pillar_returns"][pid][t] = 0.0
+
+    sim = atso.simulate_total_apex_system(
+        starting_capital_usd=200_000.0,
+        profile="DYNAMIC_RATCHET_TOTAL",
+        custom_panel=p_zero,
+    )
+    acc = sim["decimal_nav_accounting"]
+    pb = sim["svi_put_hedge_budget"]
+
+    assert acc["total_gross_pnl_usd"] == "0.00"
+    assert acc["total_put_spend_usd"] == "0.00"
+    assert Decimal(pb["raw_funding_indicator_usd"]) > Decimal("0.00")
+    assert pb["reconciled_spendable_funding_surplus_usd"] == "0.00"
+    assert pb["total_positive_funding_surplus_usd"] == "0.00"
+    assert pb["unbacked_funding_indicator_excluded_usd"] == pb["raw_funding_indicator_usd"]
+    assert pb["ledger_reconciled_funding_only"] is True
+    assert pb["total_put_spend_usd"] == "0.00"
+    assert pb["total_purchased_put_notional_usd"] == "0.00"
+    assert pb["principal_borrowed_usd"] == "0.00"
+    assert pb["within_25pct_surplus_cap"] is True
+    assert acc["exact_conservation_passed"] is True
+    assert acc["exact_attribution_reconciled"] is True
+
+
+def test_audit_a_h15_two_stage_crisis_gate_tracks_peak_drawdown_and_stage1_insolvency() -> None:
+    """Audit A H15 (HIGH): 3.5x HL carry + 2.0x SVI Day-1 >25% DD bouncing to ~23.35% MUST fail 25% gate."""
+    custom_book = {pid: 0.0 for pid in atso.PILLAR_IDS}
+    custom_book["hl_core_perp_carry_trend"] = 3.5
+    custom_book["svi_options_tail_hedge"] = 2.0
+
+    suite = atso.run_seven_crisis_stress_suite({"DYNAMIC_RATCHET_TOTAL": custom_book})
+    dyn = suite["DYNAMIC_RATCHET_TOTAL"]
+    bt = next(s for s in dyn["scenarios"] if s["scenario_id"] == "black_thursday_2020")
+
+    # Day 1 lost > 25%, Stage 2 bounced to end < 25% loss — peak DD gate MUST fail!
+    assert bt["day1_drawdown_pct"] > 0.25
+    assert bt["ending_crisis_loss"] < 0.25
+    assert bt["peak_crisis_drawdown"] >= bt["day1_drawdown_pct"] > 0.25
+    assert bt["stress_drawdown_pct"] == bt["peak_crisis_drawdown"]
+    assert bt["nav_stage1"] < 0.75
+    assert bt["nav_stage1_post_exit"] <= bt["nav_stage1"]
+    assert bt["nav_stage2"] > 0.75
+    assert bt["within_institutional_25pct"] is False
+    assert dyn["all_within_25pct_dd"] is False
+    assert bt["survived_no_liquidation"] is True
+
+    # Stage-1 liquidation cannot bounce back in Stage 2 (set liquidation_threshold=0.25 to verify)
+    suite_liq = atso.run_seven_crisis_stress_suite(
+        {"DYNAMIC_RATCHET_TOTAL": custom_book},
+        liquidation_threshold=0.25,
+    )
+    bt_liq = next(s for s in suite_liq["DYNAMIC_RATCHET_TOTAL"]["scenarios"] if s["scenario_id"] == "black_thursday_2020")
+    assert bt_liq["liquidated_at_stage"] == "stage1"
+    assert bt_liq["stage2_aftershock_pnl_pct"] == 0.0
+    assert bt_liq["nav_stage2"] == bt_liq["nav_stage1"]
+    assert bt_liq["survived_no_liquidation"] is False
+
+
+def test_audit_a_m5_exact_published_pillar_subtotal_reconciliation_to_zero_cents() -> None:
+    """Audit A M5 (MEDIUM): 35-day seed-303 published pillar gross PnL sums to total gross PnL to exact $0.00."""
+    for profile_id in atso.VOL_PROFILE_IDS:
+        sim = atso.simulate_total_apex_system(
+            starting_capital_usd=200_000.0,
+            n_days=35,
+            profile=profile_id,
+            seed=303,
+        )
+        acc = sim["decimal_nav_accounting"]
+        pub_pillars = sim["portfolio_telemetry"]["pillar_gross_pnl_usd"]
+        pub_sum = sum((Decimal(v) for v in pub_pillars.values()), Decimal("0.00"))
+
+        assert pub_sum == Decimal(acc["total_gross_pnl_usd"]), profile_id
+        assert acc["published_pillar_gross_subtotal_usd"] == acc["total_gross_pnl_usd"], profile_id
+        assert acc["pillar_subtotal_residual_usd"] == "0.00", profile_id
+        assert acc["attribution_residual_usd"] == "0.00", profile_id
+        assert acc["exact_attribution_reconciled"] is True, profile_id
+        assert acc["exact_conservation_passed"] is True, profile_id
