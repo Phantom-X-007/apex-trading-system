@@ -1504,7 +1504,16 @@ def gate_5_gas_and_blob_stress(
     blob_fee = spec.l1_blob_fee_usd
     scenarios: List[Dict[str, Any]] = []
 
-    for mult in policy.gas_stress_multipliers:
+    # Always include policy.required_positive_gas_mult explicitly in the evaluated stress grid
+    # (sorted & deduplicated within 1e-12) so a sparse caller schedule never skips the mandatory tier.
+    eval_multipliers: List[float] = []
+    for raw_mult in (*policy.gas_stress_multipliers, float(policy.required_positive_gas_mult)):
+        m_val = float(raw_mult)
+        if not any(abs(m_val - existing) <= 1e-12 for existing in eval_multipliers):
+            eval_multipliers.append(m_val)
+    eval_multipliers.sort()
+
+    for mult in eval_multipliers:
         stressed_base = mult * base_gas
         stressed_blob = mult * blob_fee
         stressed_total_gas = stressed_base + stressed_blob
@@ -1565,10 +1574,11 @@ def gate_5_gas_and_blob_stress(
         )
     else:
         status = GATE_PASS
-        max_mult = max(policy.gas_stress_multipliers)
+        max_mult = max(eval_multipliers)
+        max_tag = f"{int(max_mult)}x" if float(max_mult).is_integer() else f"{max_mult:g}x"
         summary = (
             f"PASS: strictly net-positive through {max_mult:g}x gas & L1 blob-fee surge "
-            f"(10x net ${scenarios[-1]['net_profit_usd']:,.2f})."
+            f"({max_tag} net ${scenarios[-1]['net_profit_usd']:,.2f})."
         )
 
     return PreFlightGateResult(
@@ -1582,6 +1592,7 @@ def gate_5_gas_and_blob_stress(
             "base_gas_usd": float(base_gas),
             "l1_blob_fee_usd": float(blob_fee),
             "required_positive_gas_mult": float(policy.required_positive_gas_mult),
+            "evaluated_multipliers": [float(m) for m in eval_multipliers],
             "private_safe_revert_capable": is_private_safe_revert,
             "stress_scenarios": scenarios,
         },

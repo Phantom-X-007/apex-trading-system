@@ -1452,25 +1452,36 @@ def evaluate_contagion_stream_causal(
     if not ev_tuple:
         return [], []
 
-    if n_dims is None:
-        if dim_names is not None:
-            resolved_dims = len(dim_names)
-        elif beta_init is not None and not isinstance(beta_init, (int, float, np.floating, np.integer)):
-            resolved_dims = int(np.asarray(beta_init).shape[0])
-        else:
-            max_dim = max(ev.dim for ev in ev_tuple)
-            for grp in (buy_dims, sell_dims, source_venue_dims, target_venue_dims):
-                if grp:
-                    max_dim = max(max_dim, max(int(d) for d in grp))
-            resolved_dims = max_dim + 1
+    if n_dims is not None:
+        fixed_dims: int | None = int(n_dims)
+    elif dim_names is not None:
+        if len(dim_names) < 1:
+            raise ValueError("dim_names must be non-empty")
+        fixed_dims = len(dim_names)
+        validate_events(ev_tuple, n_dims=fixed_dims)
+    elif beta_init is not None and not isinstance(beta_init, (int, float, np.floating, np.integer)):
+        b_arr = np.asarray(beta_init, dtype=np.float64)
+        if b_arr.ndim != 2 or b_arr.shape[0] != b_arr.shape[1] or b_arr.shape[0] < 1:
+            raise ValueError(f"beta_init matrix must be non-empty square 2D, got shape {b_arr.shape}")
+        fixed_dims = int(b_arr.shape[0])
+        validate_events(ev_tuple, n_dims=fixed_dims)
     else:
-        resolved_dims = int(n_dims)
+        # Never infer dimensionality from future events beyond current evaluation timestamp t.
+        fixed_dims = None
 
-    b_dims = (0,) if buy_dims is None else tuple(int(d) for d in buy_dims)
-    s_dims = ((1,) if resolved_dims >= 2 else ()) if sell_dims is None else tuple(int(d) for d in sell_dims)
-    for d in b_dims + s_dims:
-        if d < 0 or d >= resolved_dims:
-            raise ValueError(f"buy/sell dim {d} out of range for n_dims={resolved_dims}")
+    min_arg_dims = 1
+    for grp in (buy_dims, sell_dims, source_venue_dims, target_venue_dims):
+        if grp:
+            for d in grp:
+                di = int(d)
+                if di < 0:
+                    raise ValueError(f"dimension index {di} must be >= 0")
+                if fixed_dims is not None and di >= fixed_dims:
+                    raise ValueError(f"buy/sell or venue dim {di} out of range for n_dims={fixed_dims}")
+                min_arg_dims = max(min_arg_dims, di + 1)
+
+    if beta_init is not None:
+        _parse_beta_init(beta_init, fixed_dims if fixed_dims is not None else 1)
 
     step_s = max(1.0, win_s / 20.0) if refit_interval_s is None else _check_finite_float(refit_interval_s, "refit_interval_s")
     if step_s <= 0.0:
@@ -1518,7 +1529,9 @@ def evaluate_contagion_stream_causal(
     peak_dom_intensity = 0.0
     peak_ts = -math.inf
     prev_fade_ready = False
-    warm_beta: np.ndarray | None = _parse_beta_init(beta_init, resolved_dims)
+    warm_beta: np.ndarray | None = _parse_beta_init(beta_init, fixed_dims) if fixed_dims is not None else None
+    dim_scan_idx = 0
+    seen_max_dim = 0
 
     for t_eval in schedule:
         win_start = max(t_first, t_eval - win_s)
@@ -1528,14 +1541,37 @@ def evaluate_contagion_stream_causal(
         # Slice strictly causal window events [win_start, t_eval]
         lo = int(np.searchsorted(ts_arr, win_start, side="left"))
         hi = int(np.searchsorted(ts_arr, t_eval, side="right"))
+        while dim_scan_idx < hi:
+            if ev_tuple[dim_scan_idx].dim > seen_max_dim:
+                seen_max_dim = ev_tuple[dim_scan_idx].dim
+            dim_scan_idx += 1
+
         win_events = ev_tuple[lo:hi]
         if len(win_events) < min_events:
             continue
 
+        step_dims = fixed_dims if fixed_dims is not None else max(min_arg_dims, seen_max_dim + 1)
+        b_dims = (0,) if buy_dims is None else tuple(int(d) for d in buy_dims)
+        s_dims = ((1,) if step_dims >= 2 else ()) if sell_dims is None else tuple(int(d) for d in sell_dims)
+
+        if warm_beta is None:
+            step_beta_init = _parse_beta_init(beta_init, step_dims)
+        elif warm_beta.shape == (step_dims, step_dims):
+            step_beta_init = warm_beta
+        else:
+            fill_val = (
+                float(beta_init)
+                if isinstance(beta_init, (int, float, np.floating, np.integer))
+                else float(np.mean(warm_beta))
+            )
+            step_beta_init = np.full((step_dims, step_dims), fill_val, dtype=np.float64)
+            old_m = warm_beta.shape[0]
+            step_beta_init[:old_m, :old_m] = warm_beta
+
         fit = fit_multivariate_hawkes_mle(
             events=win_events,
-            n_dims=resolved_dims,
-            beta_init=warm_beta,
+            n_dims=step_dims,
+            beta_init=step_beta_init,
             t_start=win_start,
             t_end=t_eval,
             shared_beta=shared_beta,
