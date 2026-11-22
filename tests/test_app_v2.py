@@ -160,6 +160,7 @@ def test_no_order_or_money_moving_path():
 @pytest.mark.parametrize("name", [
     "index.html", "chart.js", "depth.js", "app.js", "app.css", "live.js", "live.css", "terminal.css",
     "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
+    "admin_console.js",
 ])
 def test_nothing_is_loaded_from_another_host(name):
     text = (V2 / name).read_text(encoding="utf-8")
@@ -174,7 +175,7 @@ def test_nothing_is_loaded_from_another_host(name):
     if name == "index.html":
         assert re.findall(r'<script[^>]*src="([^"]+)"', text) == [
             "/v2/chart.js", "/v2/depth.js", "/v2/ticker_tape.js", "/v2/pro_widgets.js",
-            "/v2/cockpit_viz.js", "/v2/sim_studio.js", "/v2/war_room_viz.js", "/v2/app.js", "/v2/live.js",
+            "/v2/cockpit_viz.js", "/v2/sim_studio.js", "/v2/war_room_viz.js", "/v2/admin_console.js", "/v2/app.js", "/v2/live.js",
         ]
         assert "<script>" not in text                                          # the server's policy allows no inline script
 
@@ -428,7 +429,7 @@ CSS = (V2 / "app.css").read_text(encoding="utf-8")
 
 
 def test_every_section_has_plain_english_help_with_all_three_parts():
-    assert SECTION_IDS == ["home", "terminal", "trade", "markets", "strategies", "risk", "treasury", "system"]
+    assert SECTION_IDS == ["home", "terminal", "trade", "markets", "strategies", "risk", "treasury", "system", "admin"]
     g = GUIDE.v2_guide()
     assert g["order"] == SECTION_IDS and set(g["sections"]) == set(SECTION_IDS)
     for sid in SECTION_IDS:
@@ -456,8 +457,8 @@ def test_the_help_is_a_route_and_a_drawer_on_every_page(server):
 
 
 def test_the_keyboard_shortcuts_are_wired_and_shown_in_the_palette():
-    keys = dict(re.findall(r"\b([hptmsryx]): \"([a-z]+)\"", re.search(r"const GO_KEYS = \{([^}]*)\}", JS).group(1)))
-    assert keys == {"h": "home", "p": "terminal", "t": "trade", "m": "markets", "s": "strategies", "r": "risk", "y": "treasury", "x": "system"}
+    keys = dict(re.findall(r"\b([hptmsryxa]): \"([a-z]+)\"", re.search(r"const GO_KEYS = \{([^}]*)\}", JS).group(1)))
+    assert keys == {"h": "home", "p": "terminal", "t": "trade", "m": "markets", "s": "strategies", "r": "risk", "y": "treasury", "x": "system", "a": "admin"}
     assert set(keys.values()) == set(SECTION_IDS)
     assert 'e.key === "?"' in JS and 'e.key === "Escape" && UI.drawer' in JS
     assert "g then h p t m s r y x" in (V2 / "index.html").read_text(encoding="utf-8")   # the palette's footer
@@ -927,7 +928,7 @@ def test_ctrl_k_says_where_every_classic_page_is_and_home_links_every_section(tm
     for sid, _ in out["sections"]:
         assert f'href="#/{sid}"' in out["home"], sid                              # Home links to every section's main question
     sec_q = re.findall(r'\{ id: "[a-z]+", label: "[^"]+", title: "[^"]+", q: "([^"]+)"', JS)
-    assert len(sec_q) == 8 and all(q + "?" in out["home"] for q in sec_q)
+    assert len(sec_q) == 9 and all(q + "?" in out["home"] for q in sec_q)
 
 
 def test_tabs_have_plain_names_and_a_view_only_link_has_no_phones_tab(tmp_path):

@@ -482,11 +482,26 @@ V2_GUIDE: Dict[str, dict] = {
             ["A job shows 'exit' and a number", "It did not finish cleanly. Tap its log link and read the end of it."],
         ],
     },
+    "admin": {
+        "title": "Super-Admin Console",
+        "answers": "Who is licensed on APEX, what are active commercial MRR/ARR and seat counts, what are users doing right now, and is the tamper-evident audit chain intact? Strictly founder/owner-only (HTTP 403 locked to all licensees and viewers).",
+        "money": "Commercial governance and multi-tenant telemetry do not depend on the money switch and never read external client trading keys or wallets.",
+        "panels": [
+            ["Control plane", "Owner-only multi-tenant command center with 6 executive KPI tiles (Active Tenants, Active Commercial MRR, Annualized ARR, Trial Pipeline, Active Seats, Security Anomalies), searchable licensee directory, click-to-inspect tenant drawer, live masked user telemetry, and SHA-256 audit chain."],
+            ["Licensees", "Organization roster across Proprietary Desk, Exchange Partner, Hedge Fund, Family Office, Pro Trader, and 14-Day Trial tiers with seat caps, white-label theme presets, and entitled module matrices."],
+            ["User tracking", "Real-time masked user activity feed using 16-hex SHA-256 token fingerprints (never raw tokens or PII) plus local Tailscale view-only team link counts."],
+            ["Audit chain", "Cryptographic SHA-256 hash-chained governance ledger verifying monotonic sequence integrity and surfacing security anomalies."],
+        ],
+        "red": [
+            ["Audit chain integrity warning", "A single-byte mismatch or sequence break was detected in the admin audit log. Inspect the flagged sequence before provisioning or altering any tenant."],
+            ["Security anomaly alert", "Repeated unauthorized Super-Admin probe, seat-cap overflow, or revoked-token reuse was flagged. Review the masked session fingerprint and rotate links on System › Phones and alerts if needed."],
+        ],
+    },
 }
-V2_ORDER = ("home", "terminal", "trade", "markets", "strategies", "risk", "treasury", "system")
+V2_ORDER = ("home", "terminal", "trade", "markets", "strategies", "risk", "treasury", "system", "admin")
 V2_KEYS: List[List[str]] = [
     ["g then h", "Home"], ["g then p", "Terminal"], ["g then t", "Trade"], ["g then m", "Markets"], ["g then s", "Strategies"], ["g then r", "Risk"],
-    ["g then y", "Treasury"], ["g then x", "System"], ["?", "Open help for this page"], ["Esc", "Close help, a drawer or a dialog"], ["Ctrl+K", "Search and jump"],
+    ["g then y", "Treasury"], ["g then x", "System"], ["g then a", "Admin (Owner Super-Admin Console)"], ["?", "Open help for this page"], ["Esc", "Close help, a drawer or a dialog"], ["Ctrl+K", "Search and jump"],
     ["Space", "Pause or resume the live prices (the LIVE dot turns blue while paused)"],
 ]
 
