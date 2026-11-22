@@ -1,5 +1,5 @@
 {
- "ran": "2026-11-22T03:28:15",
+ "ran": "2026-11-22T04:28:16",
  "bars": 8694,
  "last_bar": "2026-11-21 10:00:00",
  "rules": {
@@ -58,7 +58,7 @@
   "ma50_trend": {
    "cluster": 264,
    "start": "2026-11-19",
-   "weeks": 0.4,
+   "weeks": 0.5,
    "coins": 0,
    "verdict": "COLLECTING",
    "design": "long/cash above the 50-day average of daily closes, 1/20 a coin, 4.5 bp a switch + Hyperliquid funding; forward only"

@@ -1,6 +1,6 @@
 {
  "book": "testnet:stack_core",
- "at": "2026-11-22T04:01:00+00:00",
+ "at": "2026-11-22T05:01:08+00:00",
  "report_only": true,
  "worst": "warn",
  "ok": false,

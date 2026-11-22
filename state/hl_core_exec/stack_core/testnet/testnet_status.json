@@ -1,10 +1,10 @@
 {
- "ran": "2026-11-22T03:41:11.409953",
+ "ran": "2026-11-22T04:41:11.655129",
  "status": "fallback_paper",
  "reason": "TESTNET NOT STARTED, paper only: RuntimeError: refusing to start: could not read the account's margin mode (ConnectTimeout)",
  "shadow_pass": {
   "status": "error",
-  "reason": "ConnectTimeout: HTTPSConnectionPool(host='api.hyperliquid.xyz', port=443): Max retries exceeded with url: /info (Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object at 0x000002EC8BD59F90>, 'Conne"
+  "reason": "ConnectTimeout: HTTPSConnectionPool(host='api.hyperliquid.xyz', port=443): Max retries exceeded with url: /info (Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object at 0x000002EC8BD5A490>, 'Conne"
  },
  "last_ok": "2026-11-22T01:21:00.363343",
  "account": {

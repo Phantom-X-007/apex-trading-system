@@ -1,173 +1,173 @@
 {
-  "last_attempt": "2026-11-22T03:21:41+00:00",
+  "last_attempt": "2026-11-22T04:20:45+00:00",
   "last_ok": "2026-11-22T02:06:54+00:00",
-  "consecutive_errors": 1,
+  "consecutive_errors": 2,
   "reason": "ok",
   "failed_orders": 0,
   "equity": 103348.1,
-  "last_error": "2026-11-22T03:21:41+00:00",
+  "last_error": "2026-11-22T04:20:45+00:00",
   "error": "URLError(TimeoutError(10060, 'A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond', None, 10060, None))",
   "failed_steps": {
     "hl_core_exec": {
-      "at": "2026-11-22T03:28:15+00:00",
+      "at": "2026-11-22T04:28:16+00:00",
       "type": "RuntimeError",
-      "count": 13,
+      "count": 14,
       "net": true
     },
     "hl_books": {
-      "at": "2026-11-22T03:23:17+00:00",
+      "at": "2026-11-22T04:22:21+00:00",
       "type": "ConnectTimeout",
-      "count": 6,
+      "count": 7,
       "net": true
     },
     "stack": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_c": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_n": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_max": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_all": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_best": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_dyn": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_combo": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_lab": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "stack_core": {
-      "at": "2026-11-22T03:31:02+00:00",
+      "at": "2026-11-22T04:33:05+00:00",
       "type": "ConnectionError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "ledger": {
-      "at": "2026-11-22T03:32:40+00:00",
+      "at": "2026-11-22T04:34:43+00:00",
       "type": "RuntimeError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "hl_outcomes": {
-      "at": "2026-11-22T03:39:20+00:00",
+      "at": "2026-11-22T04:41:12+00:00",
       "type": "TimeoutError",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "hl_xyz": {
-      "at": "2026-11-22T03:40:56+00:00",
+      "at": "2026-11-22T04:42:56+00:00",
       "type": "ConnectTimeout",
-      "count": 2,
+      "count": 3,
       "net": true
     },
     "hl_limits": {
-      "at": "2026-11-22T03:12:23+00:00",
+      "at": "2026-11-22T04:12:11+00:00",
       "type": "RuntimeError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_c_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_n_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_max_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_all_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_best_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_dyn_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_combo_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_lab_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_core_limits": {
-      "at": "2026-11-22T03:14:15+00:00",
+      "at": "2026-11-22T04:13:27+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "fund": {
-      "at": "2026-11-22T03:21:41+00:00",
+      "at": "2026-11-22T04:20:45+00:00",
       "type": "URLError",
-      "count": 1,
+      "count": 2,
       "net": true
     }
   },
@@ -178,10 +178,10 @@
   },
   "steps_s": {
     "beat": 0.03,
-    "hl_limits": 352.34,
-    "stack_limits": 112.01,
+    "hl_limits": 340.58,
+    "stack_limits": 75.92,
     "stack_c_limits": 0.01,
-    "stack_n_limits": 0.01,
+    "stack_n_limits": 0.02,
     "stack_max_limits": 0.01,
     "stack_max_1k_limits": 0.0,
     "stack_all_limits": 0.01,

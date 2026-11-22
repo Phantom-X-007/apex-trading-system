@@ -1,9 +1,9 @@
 {
- "ran": "2026-11-22T03:55:20.000506",
+ "ran": "2026-11-22T04:55:20.000570",
  "loop": true,
  "every_min": 5,
  "pid": 44052,
  "runners": {},
  "status": "error",
- "reason": "no prices: ConnectTimeout: HTTPSConnectionPool(host='api.hyperliquid.xyz', port=443): Max retries exceeded with url: /info (Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object at 0x0000022AD5E55310>, 'Conne"
+ "reason": "no prices: ConnectTimeout: HTTPSConnectionPool(host='api.hyperliquid.xyz', port=443): Max retries exceeded with url: /info (Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object at 0x0000022AD5E57250>, 'Conne"
 }

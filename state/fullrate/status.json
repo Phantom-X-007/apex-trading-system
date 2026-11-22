@@ -1,5 +1,5 @@
 {
- "updated": "2026-11-22T04:07:39Z",
+ "updated": "2026-11-22T05:07:32Z",
  "started": "2026-11-20T01:37:38Z",
  "pid": 13568,
  "state": "recording",
@@ -7,7 +7,7 @@
  "lost_rows": 0,
  "today_bytes": 3752466,
  "daily_cap_bytes": 3000000000,
- "free_gb": 98.6,
+ "free_gb": 98.1,
  "retention_days": 10,
  "markets": {
   "BTC": "btcusdt",
@@ -80,15 +80,15 @@
    "connected": false,
    "rows": 14931565,
    "bad_messages": 0,
-   "reconnects": 1827,
-   "seconds_since_message": 7141.9,
+   "reconnects": 1878,
+   "seconds_since_message": 10735.5,
    "last_error": "TimeoutError: timed out during opening handshake"
   },
   "binance/public": {
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 2778,
+   "reconnects": 2829,
    "seconds_since_message": null,
    "last_error": "TimeoutError: timed out during opening handshake"
   },
@@ -96,7 +96,7 @@
    "connected": false,
    "rows": 0,
    "bad_messages": 0,
-   "reconnects": 2779,
+   "reconnects": 2830,
    "seconds_since_message": null,
    "last_error": "TimeoutError: timed out during opening handshake"
   }
