@@ -966,7 +966,7 @@
 
     return (
       '<section class="acp-security-grid" data-acp="security-and-audit" aria-label="Security Anomalies and Tamper-Evident Audit Chain" ' +
-      'style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;align-items:start;">' +
+      'style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px;align-items:start;">' +
         '<div class="card" data-acp="anomalies-panel" style="padding:18px;border-radius:14px;background:var(--card,' + T.card + ');border:1px solid var(--line,' + T.line + ');display:flex;flex-direction:column;gap:10px;">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
             '<h2 style="margin:0;font-size:15px;font-weight:700;color:var(--text,' + T.text + ');">Security Anomalies &amp; Guardrail Alerts</h2>' +

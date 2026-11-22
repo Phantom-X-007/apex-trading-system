@@ -1623,9 +1623,9 @@
           '<h3 style="margin:0;font-size:14px;font-weight:700;color:var(--text,' + T.text + ');">' + escapeHtml(g.title) + '</h3>' +
           '<p style="margin:0;font-size:12.5px;line-height:1.45;color:var(--soft,' + T.soft + ');">' + escapeHtml(g.plainEnglish) + '</p>' +
           (g.remediation
-            ? '<div style="margin-top:auto;padding:7px 9px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid var(--line,' + T.line + ');font-size:11.5px;color:var(--text2,' + T.text2 + ');">' +
-                '<span style="color:var(--warn,' + T.warn + ');font-weight:700;margin-right:6px;">Remediation:</span>' +
-                '<code style="font-family:var(--mono,monospace);word-break:break-word;">' + escapeHtml(g.remediation) + '</code>' +
+            ? '<div style="margin-top:auto;padding:7px 9px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid var(--line,' + T.line + ');font-size:11.5px;color:var(--text2,' + T.text2 + ');display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 6px;line-height:1.45;">' +
+                '<span style="color:var(--warn,' + T.warn + ');font-weight:700;">Remediation:</span>' +
+                '<code style="font-family:var(--mono,monospace);word-break:break-word;overflow-wrap:anywhere;min-width:0;">' + escapeHtml(g.remediation) + '</code>' +
               '</div>'
             : "") +
         '</article>'
