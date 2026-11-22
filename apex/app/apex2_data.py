@@ -437,6 +437,98 @@ def shock_recorder(folder: Path = None) -> dict:
     return {"source": folder.as_posix(), "files": len(files), "newest": files[-1].name if files else None}
 
 
+def evidence_sizing(root: Optional[Path] = None, ttl_s: float = 60.0) -> dict:
+    """Read-only Evidence-to-Size Governor summary (apex/evidence_sizing.py), cached briefly for mobile polls."""
+    from .. import evidence_sizing as es
+    base = Path(root) if root is not None else Path(".")
+    key = f"evidence_sizing:{base.resolve()}"
+    now_t = time.time()
+    hit = _cache.get(key)
+    if hit and now_t - hit[0] < ttl_s:
+        return hit[1]
+    rows = es.daily_screen(root=base, hard_cap_usd=es.DEFAULT_HARD_CAP_USD, capacity_usd=es.DEFAULT_CAPACITY_USD)
+    compact = []
+    for r in rows:
+        f = r["forward"]
+        ev = r["evidence"]
+        sz = r["sizing"]
+        compact.append({
+            "name": r["name"],
+            "label": r["label"],
+            "days": f["days"],
+            "fwd_return": f["total_return"],
+            "fwd_sharpe": f["sharpe"] if f["days"] >= 2 else None,
+            "backtest_sr": r["backtest_sr"],
+            "z_fwd_vs_bt": r["z_fwd_vs_bt"],
+            "shrunk_sr": ev["shrunk_sr"],
+            "p_positive": ev["p_positive"],
+            "recommended_share": sz["recommended_share"],
+            "recommended_usd": sz["recommended_usd"],
+            "binding_cap": sz["binding_cap"],
+        })
+    res = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "hard_cap_usd": es.DEFAULT_HARD_CAP_USD,
+        "capacity_usd": es.DEFAULT_CAPACITY_USD,
+        "rows": compact,
+    }
+    _cache[key] = (now_t, res)
+    return res
+
+
+_OMS_SWITCH_META = (
+    ("FRESH_MID", "M1", "Re-read stale mids before live orders"),
+    ("EXIT_BAND", "E12", "Escalate kill-switch IOC band 0.5% -> 2% -> 5%"),
+    ("FUNDING_STOP_BY_LEVERAGE", "B5", "Scale funding stop threshold by carry leverage"),
+    ("TRANSFER_ADJUST", "E09", "Adjust mainnet peak/day_start for deposits & withdrawals"),
+    ("FOREIGN_WATERMARK", "E17", "Watermark foreign-fill audit + fail closed if unreadable"),
+    ("MARGIN_INCLUDE_ORDER", "M2", "Include order's own margin in ceiling check"),
+    ("SUBMIN_VENUE_SKIP", "M7", "Classify sub-$10 rounded openings as venue skips"),
+    ("FOREIGN_HALT_REDUCE", "E10", "Allow target reductions when foreign-fill HALT is active"),
+    ("STAGGER_FULL_PASS", "E10", "Stagger host full-pass minute to avoid dual-host collisions"),
+    ("OWNED_RETRY", "DST-1", "Retry check_owned on late testnet fill visibility"),
+    ("PRUNE_ACCOUNTED_FILLS", "M6", "Prune old fill IDs from owned.json"),
+    ("TESTNET_HALT_PER_ORDER", "L2", "Re-check testnet HALT flag before every opening order"),
+    ("CYCLE_ID_SUFFIX", "DST-4", "Suffix cycle_id on intentional same-hour re-runs"),
+    ("TURNOVER_ALLOW_EXITS", "M5", "Allow due exits during turnover hold"),
+    ("FLATTEN_WITHOUT_HYPE", "L1", "Allow FLATTEN on unhedged books if HYPE price missing"),
+    ("BAK_TRIP_STICKY", "L7", "Treat tripped risk.json.bak as sticky"),
+    ("CARRY_NET_CAPS", "B6", "Enforce net dollar & alt caps on carry sleeve"),
+    ("STEPPED_REENTRY", "B8", "Step re-entry inside turnover cap after flatten"),
+    ("CANONICAL_SPOT_ONLY", "S10", "Reject non-canonical wrapped spot pairs & >5% depegs"),
+)
+
+
+def oms_switches(mainnet_dir: Optional[Path] = None, ideas_dir: Optional[Path] = None) -> dict:
+    """Read-only inventory of all audit safety switches (oms_switches.py, mainnet config switches, TARGETS_AT_CLOSE, paper_ideas)."""
+    from ..fund import hl_shadow as hs
+    from ..fund import paper_ideas as pi
+    from ..live import mainnet as mn
+    from ..live import oms_switches as sw
+
+    switches = []
+    for attr, code, label in _OMS_SWITCH_META:
+        switches.append({"name": attr, "code": code, "group": "oms_switches.py", "on": bool(getattr(sw, attr, False)), "label": label})
+
+    cfg = _read((mainnet_dir or MAINNET) / "config.json")
+    for name in mn.SWITCHES:
+        switches.append({"name": name, "code": "E02-05/Y07", "group": "mainnet/config.json", "on": cfg.get(name) is True, "label": f"Mainnet config switch {name}"})
+
+    switches.append({"name": "TARGETS_AT_CLOSE", "code": "S02/Y06", "group": "hl_shadow.py", "on": bool(getattr(hs, "TARGETS_AT_CLOSE", False)),
+                     "label": "Trade daily targets within ~20 min of UTC close"})
+
+    ideas_state = Path(ideas_dir) if ideas_dir is not None else pi.STATE
+    paper_twins = {n: bool(pi.enabled(n, ideas_state)) for n in pi.NAMES}
+    on_count = sum(1 for s in switches if s["on"])
+    return {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "on_count": on_count,
+        "total_count": len(switches),
+        "switches": switches,
+        "paper_ideas": paper_twins,
+    }
+
+
 def page() -> dict:
     from .. import runner_names as rn
     from ..trials import REGISTRY_TRIALS
@@ -444,7 +536,8 @@ def page() -> dict:
     out = {"at": datetime.now(timezone.utc).isoformat(), "venues": venues(),
            "liquidation": liq or None, "clone_groups": clone_groups(),
            "runners": {"stack": list(rn.STACK_RUNNERS), "paper": list(rn.PAPER_RUNNERS)}, "trials": REGISTRY_TRIALS}
-    for k, fn in (("stops", stops), ("clock", clock), ("accounts", accounts), ("ledger", ledger), ("shock_recorder", shock_recorder)):
+    for k, fn in (("stops", stops), ("clock", clock), ("accounts", accounts), ("ledger", ledger),
+                  ("shock_recorder", shock_recorder), ("evidence_sizing", evidence_sizing), ("oms_switches", oms_switches)):
         try:                                              # one unreadable part costs that panel, not the page
             out[k] = fn()
         except Exception as e:
