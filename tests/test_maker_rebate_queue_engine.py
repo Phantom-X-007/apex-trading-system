@@ -817,6 +817,7 @@ def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fi
         assert quote.bid_active and quote.ask_active
 
         # Evaluate across flat, mild drop, -15% crash, and +15% rally close_mid values
+        # holding the traded range [intrabar_low_px, intrabar_high_px] fixed
         # (both in full-excess FIFO regime AND in partial queue-churn regime!)
         for agg_sell, agg_buy in ((220_000.0, 220_000.0), (50_000.0, 50_000.0)):
             ref = simulate_queue_fill_step(
@@ -826,6 +827,8 @@ def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fi
                 bid_queue_ahead_usd=60_000.0,
                 ask_queue_ahead_usd=60_000.0,
                 post_fill_mid_px=3_000.0,
+                intrabar_low_px=2_550.0,
+                intrabar_high_px=3_450.0,
                 venue="hyperliquid_vip",
                 cfg=cfg,
             )
@@ -837,8 +840,8 @@ def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fi
                     bid_queue_ahead_usd=60_000.0,
                     ask_queue_ahead_usd=60_000.0,
                     post_fill_mid_px=alt_close,
-                    intrabar_low_px=min(2_990.0, alt_close),
-                    intrabar_high_px=max(3_010.0, alt_close),
+                    intrabar_low_px=2_550.0,
+                    intrabar_high_px=3_450.0,
                     venue="hyperliquid_vip",
                     cfg=cfg,
                 )
@@ -903,18 +906,26 @@ def test_regression_finding4_close_mid_drop_never_retroactively_cancels_maker_fi
     assert cancel_before_trade.bid_fill_qty == 0.0
     assert cancel_before_trade.bid_filled is False
 
-    # Backtest-level check: mutating bar k's close_mid drop does NOT reduce bar k's filled quantity
+    # Backtest-level check:
+    # (1) Mutating bar k's close_mid within the same trade range leaves fills bit-identical.
+    # (2) A -15% crash through the resting bid NEVER retroactively shrinks/cancels bid_fill_usd.
     bars = make_synthetic_maker_bars(n_bars=30, seed=42)
     target_idx = 14  # elevated caution bar in cycle (14 % 64 == 14)
     bt_base = run_maker_rebate_backtest(bars, venue="hyperliquid_vip", cfg=cfg)
     b_t = bars[target_idx]
+    bars_same_range = list(bars)
+    bars_same_range[target_idx] = MakerBar(**{**b_t.__dict__, "close_mid_px": b_t.low_px})
+    bt_same_range = run_maker_rebate_backtest(bars_same_range, venue="hyperliquid_vip", cfg=cfg)
+    assert bt_same_range["records"][target_idx]["bid_fill_usd"] == bt_base["records"][target_idx]["bid_fill_usd"]
+    assert bt_same_range["records"][target_idx]["ask_fill_usd"] == bt_base["records"][target_idx]["ask_fill_usd"]
+
     bars_crash = list(bars)
     bars_crash[target_idx] = MakerBar(
         **{**b_t.__dict__, "close_mid_px": round(b_t.close_mid_px * 0.85, 4), "low_px": round(b_t.close_mid_px * 0.84, 4)}
     )
     bt_crash = run_maker_rebate_backtest(bars_crash, venue="hyperliquid_vip", cfg=cfg)
-    assert bt_crash["records"][target_idx]["bid_fill_usd"] == bt_base["records"][target_idx]["bid_fill_usd"]
-    assert bt_crash["records"][target_idx]["ask_fill_usd"] == bt_base["records"][target_idx]["ask_fill_usd"]
+    assert bt_crash["records"][target_idx]["bid_fill_usd"] >= bt_base["records"][target_idx]["bid_fill_usd"]
+    assert bt_crash["records"][target_idx]["bid_fill_usd"] > 0.0
 
 
 def test_regression_finding5_bid_fill_followed_by_15pct_drop_books_full_mtm_loss_and_reconciles():
@@ -1043,3 +1054,129 @@ def test_regression_finding5_bid_fill_followed_by_15pct_drop_books_full_mtm_loss
         abs=0.02,
     )
     assert abs(cap_f["reconciliation_diff_usd"]) < 1e-4
+
+
+def test_regression_finding_h3_unreached_quote_fills_zero_and_partial_overlap_bounds_flow():
+    """Audit A Finding H3: Resting quotes the market never reached MUST receive strictly $0.00
+    fills, and partial trade-range overlap conservatively bounds price-qualified aggressive flow."""
+    bids, asks = _sample_book(mid=3_000.0, half_spread=1.2, tick=0.01)
+    quote = compute_post_only_quotes_causal(
+        bids,
+        asks,
+        inventory_usd=0.0,
+        max_inventory_usd=60_000.0,
+        quote_size_usd=20_000.0,
+        vpin=0.22,
+        hawkes_intensity=0.18,
+        venue="hyperliquid_vip",
+        tick_size=0.01,
+    )
+    assert quote.bid_active and quote.ask_active
+    assert quote.quote_bid_px is not None and quote.quote_bid_px == pytest.approx(2_998.63, abs=0.05)
+    assert quote.quote_ask_px is not None and quote.quote_ask_px == pytest.approx(3_001.37, abs=0.05)
+
+    # 1. Exact Audit A reproduction: resting bid (~2998.63) with trade range [3001, 3007]
+    #    (trade_low 3001.0 > quote_bid_px) -> MUST book strictly $0.00 bid fill!
+    unreached_bid = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=500_000.0,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        post_fill_mid_px=3_005.0,
+        intrabar_low_px=3_001.0,
+        intrabar_high_px=3_007.0,
+        venue="hyperliquid_vip",
+    )
+    assert unreached_bid.bid_filled is False
+    assert unreached_bid.bid_fill_px is None
+    assert unreached_bid.bid_fill_qty == 0.0
+    assert unreached_bid.bid_fill_usd == 0.0
+    assert unreached_bid.bid_fill_prob == 0.0
+    assert unreached_bid.total_fill_usd == 0.0
+
+    # 2. Symmetric unreached ask: resting ask (~3001.37) with trade range [2993, 2999]
+    #    (trade_high 2999.0 < quote_ask_px) -> MUST book strictly $0.00 ask fill!
+    unreached_ask = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=500_000.0,
+        agg_sell_vol_usd=0.0,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        post_fill_mid_px=2_995.0,
+        intrabar_low_px=2_993.0,
+        intrabar_high_px=2_999.0,
+        venue="hyperliquid_vip",
+    )
+    assert unreached_ask.ask_filled is False
+    assert unreached_ask.ask_fill_px is None
+    assert unreached_ask.ask_fill_qty == 0.0
+    assert unreached_ask.ask_fill_usd == 0.0
+    assert unreached_ask.ask_fill_prob == 0.0
+    assert unreached_ask.total_fill_usd == 0.0
+
+    # 3. Partial overlap vs full trade-through: shallow dip just below bid ([2998.50, 3007.00])
+    #    conservatively bounds qualified flow (zero fill when bounded flow < queue ahead),
+    #    while full trade-through ([2990.00, 2998.50]) qualifies 100% of aggressive sell flow!
+    shallow_overlap = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=250_000.0,
+        bid_queue_ahead_usd=60_000.0,
+        ask_queue_ahead_usd=60_000.0,
+        post_fill_mid_px=3_005.0,
+        intrabar_low_px=2_998.50,
+        intrabar_high_px=3_007.00,
+        venue="hyperliquid_vip",
+    )
+    full_cross = simulate_queue_fill_step(
+        quote,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=250_000.0,
+        bid_queue_ahead_usd=60_000.0,
+        ask_queue_ahead_usd=60_000.0,
+        post_fill_mid_px=2_994.0,
+        intrabar_low_px=2_990.00,
+        intrabar_high_px=2_998.50,
+        venue="hyperliquid_vip",
+    )
+    assert shallow_overlap.bid_fill_usd == 0.0
+    assert full_cross.bid_filled is True
+    assert full_cross.bid_fill_usd > shallow_overlap.bid_fill_usd
+
+    # 4. Backtest replay check: single bar with trade range [3001, 3007] books $0.00 bid fill
+    base_ts = 1_760_000_000_000
+    bar_unreached = MakerBar(
+        bar_open_ms=base_ts,
+        bar_duration_ms=3_600_000,
+        arrival_ms=base_ts + 20,
+        bids=bids,
+        asks=asks,
+        vpin=0.22,
+        hawkes_intensity=0.18,
+        bid_queue_ahead_usd=20_000.0,
+        ask_queue_ahead_usd=20_000.0,
+        agg_buy_vol_usd=0.0,
+        agg_sell_vol_usd=500_000.0,
+        close_mid_px=3_005.0,
+        high_px=3_007.0,
+        low_px=3_001.0,
+        tick_size=0.01,
+        lot_size=0.001,
+    )
+    bt_unreached = run_maker_rebate_backtest([bar_unreached], venue="hyperliquid_vip")
+    assert bt_unreached["records"][0]["quote_bid_px"] < 3_001.0
+    assert bt_unreached["records"][0]["bid_fill_usd"] == 0.0
+
+    # 5. Inverted range (intrabar_high_px < intrabar_low_px) fails closed with ValueError
+    with pytest.raises(ValueError, match="intrabar_high_px"):
+        simulate_queue_fill_step(
+            quote,
+            agg_buy_vol_usd=100_000.0,
+            agg_sell_vol_usd=100_000.0,
+            bid_queue_ahead_usd=20_000.0,
+            ask_queue_ahead_usd=20_000.0,
+            post_fill_mid_px=3_000.0,
+            intrabar_low_px=3_005.0,
+            intrabar_high_px=2_995.0,
+        )

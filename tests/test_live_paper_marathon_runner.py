@@ -1455,3 +1455,92 @@ def test_finding22_adv_participation_cap_partial_fills_and_carry_forward(tmp_pat
     assert abs(r3["equity_conservation_residual_usd"]) <= 1e-8
     assert book.partial_fills_count == 2
     assert book.cum_unfilled_notional_usd > Decimal("12000")
+
+
+def test_regression_finding_m1_missing_daily_candle_still_books_funding_or_flags_provisional(
+    tmp_path: Path,
+) -> None:
+    """Audit A Finding M1: When a held coin is missing its daily OHLCV candle on bar `t`
+    yet has a known funding settlement:
+      (a) With a last known mark ($100), funding MUST be booked on the 100-unit long
+          (-$50.00 at +0.5% rate), NAV MUST update (-$50.00), exact Decimal conservation
+          MUST hold (residual == 0), and `nav_provisional` MUST be flagged True;
+      (b) With NO mark at all, an explicit unresolved funding settlement MUST be recorded
+          and `nav_provisional = True` MUST persist across journal reload."""
+    # --- Case A: 100-unit holding with last known mark $100, missing daily candle on bar t, +0.5% funding ---
+    tier = lpmr.DEFAULT_MARATHON_TIERS_BY_ID["prime_35v_prop"]
+    sdir_a = tmp_path / "m1_fallback_mark"
+    runner_a = lpmr.LivePaperMarathonRunner(state_dir=sdir_a, tiers=(tier,), live=False)
+    book_a = runner_a._books[tier.tier_id]
+    book_a.positions_qty = {"GAPCOIN": Decimal("100")}
+    book_a.last_prices = {"GAPCOIN": Decimal("100.00000000")}
+
+    # Snapshot has a valid bar for BTC on 2026-06-05, NO OHLCV candle for GAPCOIN on 2026-06-05,
+    # and a known +0.5% (+0.005) funding settlement for GAPCOIN on 2026-06-05!
+    snap_gap = lpmr.HLMarketSnapshot(
+        dates=("2026-06-05",),
+        coins=("BTC", "GAPCOIN"),
+        ohlcv={
+            "BTC": {"2026-06-05": {"o": 85000.0, "h": 86000.0, "l": 84000.0, "c": 85000.0, "v": 1e5}},
+            "GAPCOIN": {},  # missing daily candle on 2026-06-05!
+        },
+        funding_sum={
+            "BTC": {"2026-06-05": 0.0},
+            "GAPCOIN": {"2026-06-05": 0.005},  # +0.5% funding settlement!
+        },
+        funding_hourly_mean={
+            "BTC": {"2026-06-05": 0.0},
+            "GAPCOIN": {"2026-06-05": 0.005 / 24.0},
+        },
+        premium={"BTC": {}, "GAPCOIN": {}},
+        available=True,
+        data_source="synthetic_prebuilt",
+    )
+
+    rec_a = runner_a.process_bar(snap_gap, bar_idx=0, as_of_utc="2026-06-10T00:00:00Z", live=False)
+    t_a = rec_a["tiers"][tier.tier_id]
+
+    # Funding MUST NOT be dropped: -(100 * $100 * 0.005) = -$50.00 booked accurately!
+    assert Decimal(str(t_a["funding_carry_usd"])) == Decimal("-50.0")
+    assert Decimal(str(t_a["price_alpha_usd"])) == Decimal("0.0")
+    assert Decimal(t_a["end_nav_usd_dec"]) == Decimal("199950.00000000")
+    assert t_a["positions_qty"]["GAPCOIN"] == pytest.approx(100.0)
+    assert abs(t_a["equity_conservation_residual_usd"]) <= 1e-8
+    assert t_a["nav_provisional"] is True
+    assert "GAPCOIN" in t_a["missing_candle_held_coins"]
+    assert len(t_a["provisional_funding_settlements"]) == 1
+    assert t_a["provisional_funding_settlements"][0]["coin"] == "GAPCOIN"
+    assert t_a["provisional_funding_settlements"][0]["mark_source"] == "last_known_mark"
+    assert t_a["provisional_funding_settlements"][0]["funding_usd"] == pytest.approx(-50.0)
+
+    # Verify persistence, hash chain, summary metrics, and reload continuity
+    chain_a = lpmr.verify_marathon_journal(sdir_a)
+    assert chain_a["valid"] is True
+    summary_a = lpmr.load_marathon_summary(sdir_a)
+    assert summary_a["tiers"][tier.tier_id]["equity_conservation_ok"] is True
+    assert summary_a["tiers"][tier.tier_id]["nav_provisional"] is True
+    assert summary_a["tiers"][tier.tier_id]["cum_funding_carry_usd"] == pytest.approx(-50.0)
+
+    # --- Case B: Held coin missing daily candle AND missing ANY last known mark ---
+    sdir_b = tmp_path / "m1_no_mark_unresolved"
+    runner_b = lpmr.LivePaperMarathonRunner(state_dir=sdir_b, tiers=(tier,), live=False)
+    book_b = runner_b._books[tier.tier_id]
+    book_b.positions_qty = {"GAPCOIN": Decimal("100")}
+    book_b.last_prices = {}  # no mark price exists at all!
+
+    rec_b = runner_b.process_bar(snap_gap, bar_idx=0, as_of_utc="2026-06-10T00:00:00Z", live=False)
+    t_b = rec_b["tiers"][tier.tier_id]
+    assert t_b["nav_provisional"] is True
+    assert len(t_b["unresolved_funding_settlements"]) == 1
+    assert t_b["unresolved_funding_settlements"][0]["coin"] == "GAPCOIN"
+    assert t_b["unresolved_funding_settlements"][0]["funding_rate"] == pytest.approx(0.005)
+    assert t_b["unresolved_funding_settlements"][0]["qty"] == pytest.approx(100.0)
+    assert abs(t_b["equity_conservation_residual_usd"]) <= 1e-8
+
+    # Unresolved funding settlement & nav_provisional=True MUST survive reload from disk!
+    reloaded_b = lpmr.LivePaperMarathonRunner(state_dir=sdir_b, tiers=(tier,), live=False)
+    assert reloaded_b._books[tier.tier_id].nav_provisional is True
+    assert len(reloaded_b._books[tier.tier_id].unresolved_funding_settlements) == 1
+    summary_b = reloaded_b.build_summary()
+    assert summary_b["tiers"][tier.tier_id]["nav_provisional"] is True
+    assert summary_b["tiers"][tier.tier_id]["unresolved_funding_settlements_count"] == 1

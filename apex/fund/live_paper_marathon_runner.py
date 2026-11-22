@@ -1010,23 +1010,28 @@ def _filter_snapshot_as_of(
     funding_hourly_mean: Dict[str, Dict[str, float]] = {}
     premium: Dict[str, Dict[str, float]] = {}
 
-    for coin in sorted(snapshot.coins):
+    for coin in sorted(set(snapshot.coins) | set(snapshot.funding_sum.keys())):
         c_up = str(coin).strip().upper()
         if coin_filter is not None and c_up not in coin_filter:
             continue
         c_bars_raw = snapshot.ohlcv.get(coin) or {}
         c_bars = {d: dict(v) for d, v in c_bars_raw.items() if d in keep_dates}
-        if not c_bars:
-            continue
-        ohlcv[c_up] = c_bars
-        funding_sum[c_up] = {
+        c_f_sum = {
             d: float(v) for d, v in (snapshot.funding_sum.get(coin) or {}).items() if d in keep_dates
         }
-        funding_hourly_mean[c_up] = {
+        c_f_mean = {
             d: float(v)
             for d, v in (snapshot.funding_hourly_mean.get(coin) or {}).items()
             if d in keep_dates
         }
+        if not c_bars:
+            if c_f_sum:
+                funding_sum[c_up] = c_f_sum
+                funding_hourly_mean[c_up] = c_f_mean
+            continue
+        ohlcv[c_up] = c_bars
+        funding_sum[c_up] = c_f_sum
+        funding_hourly_mean[c_up] = c_f_mean
         premium[c_up] = {
             d: float(v) for d, v in (snapshot.premium.get(coin) or {}).items() if d in keep_dates
         }
@@ -1191,6 +1196,36 @@ def _parse_synthetic_bars_snapshot(
             funding_sum[coin] = coin_f_sum
             funding_hourly_mean[coin] = coin_f_mean
             premium[coin] = coin_prem
+        elif coin_f_sum:
+            funding_sum[coin] = coin_f_sum
+            funding_hourly_mean[coin] = coin_f_mean
+
+    # Preserve external funding entries for held/delisted coins missing OHLCV entirely
+    if isinstance(ext_funding, Mapping):
+        for raw_fc in sorted(ext_funding.keys(), key=lambda x: str(x)):
+            coin = str(raw_fc).strip().upper()
+            if not coin or coin in funding_sum:
+                continue
+            if coin_filter is not None and coin not in coin_filter:
+                continue
+            fmap = ext_funding[raw_fc]
+            if not isinstance(fmap, Mapping):
+                continue
+            extra_f_sum: Dict[str, float] = {}
+            extra_f_mean: Dict[str, float] = {}
+            for dk, fv in fmap.items():
+                try:
+                    d_str = _parse_utc_date_str(dk, f"{coin}.funding.date")
+                    f_val = float(fv)
+                except (ValueError, TypeError):
+                    continue
+                if math.isfinite(f_val) and _bar_close_utc(d_str) <= effective_as_of:
+                    clamped = max(-_HL_MAX_DAILY_FUNDING_ABS, min(_HL_MAX_DAILY_FUNDING_ABS, f_val))
+                    extra_f_sum[d_str] = clamped
+                    extra_f_mean[d_str] = clamped / 24.0
+            if extra_f_sum:
+                funding_sum[coin] = extra_f_sum
+                funding_hourly_mean[coin] = extra_f_mean
 
     sorted_dates = sorted(all_dates)
     if max_bars is not None:
@@ -2369,6 +2404,8 @@ class _TierBookState:
     effective_target_vol_ann: float = 0.0
     last_gross_leverage: float = 0.0
     last_net_exposure: float = 0.0
+    nav_provisional: bool = False
+    unresolved_funding_settlements: List[Dict[str, Any]] = field(default_factory=list)
 
     def clone(self) -> "_TierBookState":
         return _TierBookState(
@@ -2400,6 +2437,8 @@ class _TierBookState:
             effective_target_vol_ann=self.effective_target_vol_ann,
             last_gross_leverage=self.last_gross_leverage,
             last_net_exposure=self.last_net_exposure,
+            nav_provisional=bool(self.nav_provisional),
+            unresolved_funding_settlements=[dict(x) for x in self.unresolved_funding_settlements],
         )
 
     def to_journal_snapshot_dict(self) -> Dict[str, Any]:
@@ -2424,6 +2463,7 @@ class _TierBookState:
                 "last_net_exposure": float(self.last_net_exposure),
                 "last_prices_dec": {c: _dec_str(p) for c, p in sorted(self.last_prices.items())},
                 "max_drawdown": float(self.max_drawdown),
+                "nav_provisional": bool(self.nav_provisional),
                 "nav_usd_dec": _dec_str(self.nav_usd),
                 "partial_fills_count": int(self.partial_fills_count),
                 "peak_nav_usd_dec": _dec_str(self.peak_nav_usd),
@@ -2432,6 +2472,7 @@ class _TierBookState:
                 },
                 "rejected_orders_count": int(self.rejected_orders_count),
                 "risk_clips_count": int(self.risk_clips_count),
+                "unresolved_funding_settlements": [dict(x) for x in self.unresolved_funding_settlements],
             }
         )
 
@@ -2492,6 +2533,12 @@ class _TierBookState:
             effective_target_vol_ann=_clean_float(doc.get("effective_target_vol_ann", 0.0)),
             last_gross_leverage=_clean_float(doc.get("last_gross_leverage", 0.0)),
             last_net_exposure=_clean_float(doc.get("last_net_exposure", 0.0)),
+            nav_provisional=bool(doc.get("nav_provisional", False)),
+            unresolved_funding_settlements=[
+                dict(item)
+                for item in (doc.get("unresolved_funding_settlements") or ())
+                if isinstance(item, Mapping)
+            ],
         )
 
 
@@ -2580,6 +2627,7 @@ def _compute_tier_metrics(book: _TierBookState) -> Dict[str, Any]:
             "initial_nav_usd": _dec_float(init_eq, 2),
             "label": book.spec.label,
             "max_drawdown_pct": round(book.max_drawdown * 100.0, 4),
+            "nav_provisional": bool(book.nav_provisional),
             "open_positions_count": len(book.positions_qty),
             "partial_fills_count": int(book.partial_fills_count),
             "peak_nav_usd": _dec_float(book.peak_nav_usd, 6),
@@ -2591,6 +2639,7 @@ def _compute_tier_metrics(book: _TierBookState) -> Dict[str, Any]:
             "target_vol_ann": float(book.spec.target_vol_ann),
             "tier_id": book.spec.tier_id,
             "total_return_pct": total_ret_pct,
+            "unresolved_funding_settlements_count": len(book.unresolved_funding_settlements),
         }
     )
 
@@ -3229,27 +3278,72 @@ class LivePaperMarathonRunner:
             if bar is not None:
                 prices_dec[coin] = _q_usd(_to_decimal(bar["c"], f"{coin}.{bar_date}.c"))
 
-        # 1. Mark-to-market price alpha + funding carry on prior held positions q_{t-1}
+        # 1. Mark-to-market price alpha + funding carry on prior held positions q_{t-1}.
+        # Finding M1: Process funding settlements INDEPENDENTLY for every held coin even
+        # when its daily OHLCV candle is missing on `bar_date`! Use explicit close mark
+        # if available, else fall back to last known mark price (booking exact Decimal
+        # funding cashflow so conservation holds and flagging `nav_provisional = True`),
+        # or record an explicit unresolved funding settlement when no mark exists at all.
         price_alpha = _ZERO
         funding_carry = _ZERO
+        bar_nav_provisional = False
+        missing_candle_held_coins: List[str] = []
+        provisional_funding_settlements: List[Dict[str, Any]] = []
+        bar_unresolved_funding: List[Dict[str, Any]] = []
         for coin in sorted(book.positions_qty.keys()):
             qty = book.positions_qty[coin]
             if qty == _ZERO:
                 continue
             cur_px = prices_dec.get(coin)
             prev_px = book.last_prices.get(coin)
-            if cur_px is None or prev_px is None:
-                continue
-            # MTM price PnL
-            coin_alpha = _q_usd(qty * (cur_px - prev_px))
-            price_alpha = _q_usd(price_alpha + coin_alpha)
 
-            # Funding settlement on held position: long pays positive rate, short receives positive rate
+            # 1a. MTM price alpha (only when both prior and current marks exist)
+            if cur_px is not None and prev_px is not None:
+                coin_alpha = _q_usd(qty * (cur_px - prev_px))
+                price_alpha = _q_usd(price_alpha + coin_alpha)
+            elif cur_px is None:
+                missing_candle_held_coins.append(coin)
+                bar_nav_provisional = True
+
+            # 1b. Funding settlement (independent of daily candle presence):
+            # long pays positive rate, short receives positive rate (`GROUND_TRUTH.md` §1.1)
             f_sum_raw = snapshot.funding_sum.get(coin, {}).get(bar_date)
-            if f_sum_raw is not None and math.isfinite(f_sum_raw) and f_sum_raw != 0.0:
+            if (
+                f_sum_raw is not None
+                and not isinstance(f_sum_raw, bool)
+                and math.isfinite(f_sum_raw)
+                and f_sum_raw != 0.0
+            ):
                 f_dec = _to_decimal(f_sum_raw, f"{coin}.{bar_date}.funding")
-                coin_fund = _q_usd(-(qty * cur_px * f_dec))
-                funding_carry = _q_usd(funding_carry + coin_fund)
+                if cur_px is not None and cur_px > _ZERO:
+                    coin_fund = _q_usd(-(qty * cur_px * f_dec))
+                    funding_carry = _q_usd(funding_carry + coin_fund)
+                elif prev_px is not None and prev_px > _ZERO:
+                    coin_fund = _q_usd(-(qty * prev_px * f_dec))
+                    funding_carry = _q_usd(funding_carry + coin_fund)
+                    bar_nav_provisional = True
+                    provisional_funding_settlements.append(
+                        {
+                            "bar_date": bar_date,
+                            "coin": coin,
+                            "funding_rate": float(f_sum_raw),
+                            "funding_usd": _dec_float(coin_fund, 6),
+                            "mark_px_used": _dec_float(prev_px, 8),
+                            "mark_source": "last_known_mark",
+                            "qty": _dec_float(qty, 8),
+                        }
+                    )
+                else:
+                    bar_nav_provisional = True
+                    bar_unresolved_funding.append(
+                        {
+                            "bar_date": bar_date,
+                            "coin": coin,
+                            "funding_rate": float(f_sum_raw),
+                            "qty": _dec_float(qty, 8),
+                            "reason": "missing_mark_price_and_daily_candle",
+                        }
+                    )
 
         pre_trade_nav = _q_usd(start_nav + price_alpha + funding_carry)
 
@@ -3552,6 +3646,9 @@ class LivePaperMarathonRunner:
         book.effective_target_vol_ann = float(tier_alloc["effective_target_vol_ann"])
         book.last_gross_leverage = post_gross_lev
         book.last_net_exposure = post_net_exp
+        if bar_unresolved_funding:
+            book.unresolved_funding_settlements.extend(bar_unresolved_funding)
+        book.nav_provisional = bool(bar_nav_provisional or len(book.unresolved_funding_settlements) > 0)
 
         return _sanitize_json(
             {
@@ -3573,6 +3670,8 @@ class LivePaperMarathonRunner:
                 "gross_leverage": round(post_gross_lev, 6),
                 "gross_leverage_exact": float(post_gross_lev),
                 "internalized_usd": _dec_float(internalized_usd, 4),
+                "missing_candle_held_coins": missing_candle_held_coins,
+                "nav_provisional": bool(book.nav_provisional),
                 "net_exposure": round(post_net_exp, 6),
                 "net_pnl_usd": _dec_float(net_pnl, 6),
                 "partial_fills_count": int(partial_fills_count),
@@ -3580,6 +3679,7 @@ class LivePaperMarathonRunner:
                 "positions_qty": {c: _dec_float(q, 8) for c, q in sorted(working_pos.items())},
                 "positions_weight": post_weights,
                 "price_alpha_usd": _dec_float(price_alpha, 6),
+                "provisional_funding_settlements": provisional_funding_settlements,
                 "rejected_orders": rejected,
                 "risk_clips": risk_clips,
                 "slippage_usd": _dec_float(slippage_usd, 6),
@@ -3588,6 +3688,7 @@ class LivePaperMarathonRunner:
                 "tier_id": book.spec.tier_id,
                 "traded_notional_usd": _dec_float(traded_notional, 4),
                 "unfilled_notional_usd": _dec_float(unfilled_notional_usd, 4),
+                "unresolved_funding_settlements": bar_unresolved_funding,
             }
         )
 

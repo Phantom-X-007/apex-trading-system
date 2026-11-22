@@ -113,7 +113,7 @@ FORMAL MATHEMATICAL SPECIFICATION (docs/GROUND_TRUTH.md §0, §1, §2, §4, §6)
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import itertools
@@ -644,6 +644,8 @@ class CombinedIntradaySignal:
     sub_scores: Mapping[str, float]
     sub_edges_bp: Mapping[str, float]
     signal_arrival_ts_ms: Optional[int] = None
+    symbol: Optional[str] = None
+    decision_ts_ms: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -651,6 +653,8 @@ class CombinedIntradaySignal:
             "bar_open_ts_ms": int(self.bar_open_ts_ms),
             "bar_close_ts_ms": int(self.bar_close_ts_ms),
             "signal_arrival_ts_ms": None if self.signal_arrival_ts_ms is None else int(self.signal_arrival_ts_ms),
+            "symbol": self.symbol,
+            "decision_ts_ms": None if self.decision_ts_ms is None else int(self.decision_ts_ms),
             "raw_combined_score": _clean_float(self.raw_combined_score, 6),
             "expected_edge_bp": _clean_float(self.expected_edge_bp, 4),
             "round_trip_cost_bp": _clean_float(self.round_trip_cost_bp, 4),
@@ -1528,6 +1532,11 @@ def combine_intraday_signals_causal(
             sig_arr_ts = max(close_ts, int(bar.arrival_ts_ms))
             if bar.decision_ts_ms is not None and _is_valid_ts_ms(bar.decision_ts_ms):
                 sig_arr_ts = max(sig_arr_ts, int(bar.decision_ts_ms))
+        sig_dec_ts: Optional[int] = (
+            int(bar.decision_ts_ms)
+            if bar.decision_ts_ms is not None and _is_valid_ts_ms(bar.decision_ts_ms)
+            else None
+        )
 
         if halted_sticky or not ok:
             status = "UNKNOWN_TIMESTAMP_HALT" if halted_sticky else reason
@@ -1553,6 +1562,8 @@ def combine_intraday_signals_causal(
                     sub_scores=cur_scores,
                     sub_edges_bp=cur_edges,
                     signal_arrival_ts_ms=sig_arr_ts,
+                    symbol=bar.symbol,
+                    decision_ts_ms=sig_dec_ts,
                 )
             )
             continue
@@ -1659,6 +1670,8 @@ def combine_intraday_signals_causal(
                 sub_scores=cur_scores,
                 sub_edges_bp=cur_edges,
                 signal_arrival_ts_ms=sig_arr_ts,
+                symbol=bar.symbol,
+                decision_ts_ms=sig_dec_ts,
             )
         )
 
@@ -1745,6 +1758,8 @@ def simulate_intraday_breadth_engine(
     dd_halted = False
     open_halted_sticky = False
     exec_w = 0.0
+    held_qty = 0.0
+    pending_reduce_only = False
     prev_valid_close: Optional[float] = None
     prev_seen_open_ts: Optional[int] = None
     prev_close_valid_open_ts: Optional[int] = None
@@ -1857,13 +1872,15 @@ def simulate_intraday_breadth_engine(
             # Execute rebalance at bar `t` OPEN from `prev_w` -> `desired_w` (NO MID FILLS!)
             delta_w = desired_w - prev_w
             is_full_close_req = abs(desired_w) < 1e-12 and abs(prev_w) > 0.0
+            is_reduction_req = abs(desired_w) < abs(prev_w) and (desired_w * prev_w >= 0.0)
             skip_dust_topup = (
                 not is_full_close_req
+                and not is_reduction_req
                 and abs(prev_w) > 1e-9
                 and abs(delta_w) < config.min_rebalance_delta
             )
             if abs(delta_w) > 1e-9 and not skip_dust_topup:
-                is_reduction = abs(desired_w) < abs(prev_w) and (desired_w * prev_w >= 0.0)
+                is_reduction = is_reduction_req
                 side = "buy" if delta_w > 0.0 else "sell"
 
                 # Construct open-of-bar executable bid/ask strictly from opening quotes
@@ -1909,14 +1926,51 @@ def simulate_intraday_breadth_engine(
                     else:
                         avail_depth = 0.0
 
+                # Finding H5: Keep reduce-only intent active (NEVER blocked by risk gates or
+                # deadbands), BUT enforce real executable opening depth & lot constraints on
+                # ALL actual fills including reductions and full closes! When depth is $0,
+                # fill 0 on this bar and carry the unfilled position forward.
                 req_usd = abs(delta_w) * max(equity, 1.0)
                 max_fill_usd = config.max_depth_participation * max(avail_depth, 0.0)
+                is_full_close = is_full_close_req
+                new_held_qty = held_qty
 
-                if avail_depth <= 0.0 and not is_reduction:
+                if avail_depth <= 0.0 or max_fill_usd <= 0.0:
                     rejected_orders += 1
                     actual_delta = 0.0
+                    if is_reduction or is_full_close:
+                        pending_reduce_only = True
+                elif is_full_close and abs(held_qty) > 1e-12:
+                    close_notional_usd = abs(held_qty) * exec_px
+                    depth_limited = close_notional_usd > max_fill_usd or req_usd > max_fill_usd
+                    if depth_limited:
+                        partial_fills += 1
+                        qty = min(
+                            abs(held_qty),
+                            round_to_lot(max_fill_usd / max(exec_px, 1e-9), config.lot_size),
+                        )
+                    else:
+                        qty = round_to_lot(abs(held_qty), config.lot_size)
+                    fill_rounded_usd = qty * exec_px
+
+                    if qty <= 0.0:
+                        rejected_orders += 1
+                        actual_delta = 0.0
+                        pending_reduce_only = True
+                    elif (not depth_limited) and qty >= abs(held_qty) - 1e-12:
+                        # Unconstrained full close of all held venue lots within executable depth
+                        actual_delta = delta_w
+                        new_held_qty = 0.0
+                        pending_reduce_only = False
+                    else:
+                        # Depth-limited partial reduction: fill strictly rounded qty, carry remainder
+                        close_frac = min(1.0, qty / max(abs(held_qty), 1e-12))
+                        actual_delta = delta_w * close_frac
+                        new_held_qty = held_qty + math.copysign(qty, delta_w)
+                        pending_reduce_only = True
                 else:
-                    if req_usd > max_fill_usd and not is_reduction:
+                    depth_limited = req_usd > max_fill_usd
+                    if depth_limited:
                         fill_usd = max_fill_usd
                         partial_fills += 1
                     else:
@@ -1924,18 +1978,25 @@ def simulate_intraday_breadth_engine(
 
                     qty = round_to_lot(fill_usd / max(exec_px, 1e-9), config.lot_size)
                     fill_rounded_usd = qty * exec_px
-                    is_full_close = abs(desired_w) < 1e-12 and abs(prev_w) > 0.0
 
-                    if fill_rounded_usd < config.min_order_usd and not is_full_close:
+                    if qty <= 0.0 or (
+                        fill_rounded_usd < config.min_order_usd
+                        and not (is_full_close and not depth_limited)
+                    ):
                         rejected_orders += 1
                         actual_delta = 0.0
+                        if is_reduction or is_full_close:
+                            pending_reduce_only = True
                     else:
-                        if is_full_close:
-                            actual_delta = delta_w
+                        actual_delta = math.copysign(
+                            min(abs(delta_w), fill_rounded_usd / max(equity, 1.0)),
+                            delta_w,
+                        )
+                        new_held_qty = held_qty + math.copysign(qty, delta_w)
+                        if is_reduction or is_full_close:
+                            pending_reduce_only = bool(depth_limited or abs(prev_w + actual_delta - desired_w) > 1e-9)
                         else:
-                            actual_delta = math.copysign(fill_rounded_usd / max(equity, 1.0), delta_w)
-                            if abs(actual_delta) > abs(delta_w):
-                                actual_delta = delta_w
+                            pending_reduce_only = False
 
                 if abs(actual_delta) > 1e-12:
                     hs_bp = ((o_ask - o_bid) / (o_ask + o_bid)) * 1e4
@@ -1959,8 +2020,11 @@ def simulate_intraday_breadth_engine(
                     bar_slip = turn * (slip_bp * 1e-4) * eff_cost_mult
 
                     exec_w = prev_w + actual_delta
+                    held_qty = new_held_qty
                     if abs(exec_w) < 1e-12:
                         exec_w = 0.0
+                        held_qty = 0.0
+                        pending_reduce_only = False
                     total_turnover += turn
                     total_trades += 1
                     bar_open_exec_px = exec_px
@@ -1973,6 +2037,8 @@ def simulate_intraday_breadth_engine(
                 total_turnover += abs(prev_w)
                 total_trades += 1
                 exec_w = 0.0
+                held_qty = 0.0
+                pending_reduce_only = False
                 bar_open_exec_delta = -prev_w
 
         # -------------------------------------------------------------------
@@ -2010,27 +2076,98 @@ def simulate_intraday_breadth_engine(
             close_bd_for_next = float(bar.bid_depth_usd)
             close_ad_for_next = float(bar.ask_depth_usd)
 
-        # Compute bar `t`'s exact signal arrival timestamp and enqueue for future bars `> t`
-        sig_arr_ts_t: Optional[int] = sig_t.signal_arrival_ts_ms
-        if sig_arr_ts_t is None:
-            if (
-                _is_valid_ts_ms(bar.bar_open_ts_ms)
-                and _is_valid_ts_ms(bar.bar_duration_ms)
-                and bar.bar_duration_ms > 0
-                and _is_valid_ts_ms(bar.arrival_ts_ms)
-            ):
-                sig_arr_ts_t = max(
-                    int(bar.bar_open_ts_ms) + int(bar.bar_duration_ms),
-                    int(bar.arrival_ts_ms),
-                )
-                if bar.decision_ts_ms is not None and _is_valid_ts_ms(bar.decision_ts_ms):
-                    sig_arr_ts_t = max(sig_arr_ts_t, int(bar.decision_ts_ms))
-            elif sig_t.halted and open_ts_valid:
-                sig_arr_ts_t = open_ts_cur
+        # Finding H4: Validate cached signal identity, source-bar alignment, and provenance
+        # timestamps against the ACTUAL current `bar` passed into simulation. Compute:
+        #   earliest_executable_ts_ms = max(source_bar.close_ts_ms, source_bar.arrival_ts_ms,
+        #                                   source_bar.decision_ts_ms, sig.decision_ts_ms,
+        #                                   sig.signal_arrival_ts_ms, sig.arrival_ts_ms)
+        # so a cached signal from a timely feed can NEVER execute before its actual source bar arrives!
+        if not isinstance(sig_t, CombinedIntradaySignal):
+            raise TypeError(f"signals[{t}] must be CombinedIntradaySignal, got {type(sig_t).__name__}")
+        if isinstance(sig_t.bar_index, bool) or int(sig_t.bar_index) != t:
+            raise ValueError(
+                f"cached signal alignment mismatch at index {t}: sig.bar_index={sig_t.bar_index!r}"
+            )
+        if sig_t.symbol is not None and str(sig_t.symbol) != str(bar.symbol):
+            raise ValueError(
+                f"cached signal symbol mismatch at index {t}: sig.symbol={sig_t.symbol!r} != bar.symbol={bar.symbol!r}"
+            )
 
-        if sig_arr_ts_t is not None:
+        bar_has_valid_bounds = (
+            _is_valid_ts_ms(bar.bar_open_ts_ms)
+            and _is_valid_ts_ms(bar.bar_duration_ms)
+            and int(bar.bar_duration_ms) > 0
+        )
+        if bar_has_valid_bounds:
+            actual_open_ts = int(bar.bar_open_ts_ms)
+            actual_close_ts = actual_open_ts + int(bar.bar_duration_ms)
+            if (
+                isinstance(sig_t.bar_open_ts_ms, bool)
+                or int(sig_t.bar_open_ts_ms) != actual_open_ts
+                or isinstance(sig_t.bar_close_ts_ms, bool)
+                or int(sig_t.bar_close_ts_ms) != actual_close_ts
+            ):
+                raise ValueError(
+                    f"cached signal bar-timestamp mismatch at index {t}: "
+                    f"sig=[{sig_t.bar_open_ts_ms}, {sig_t.bar_close_ts_ms}] != "
+                    f"bar=[{actual_open_ts}, {actual_close_ts}]"
+                )
+        else:
+            actual_close_ts = 0
+
+        sig_ts_candidates: List[int] = []
+        if sig_t.signal_arrival_ts_ms is not None:
+            if not _is_valid_ts_ms(sig_t.signal_arrival_ts_ms):
+                raise ValueError(
+                    f"signals[{t}] has invalid signal_arrival_ts_ms={sig_t.signal_arrival_ts_ms!r}"
+                )
+            sig_ts_candidates.append(int(sig_t.signal_arrival_ts_ms))
+        sig_dec_ts = getattr(sig_t, "decision_ts_ms", None)
+        if sig_dec_ts is not None:
+            if not _is_valid_ts_ms(sig_dec_ts):
+                raise ValueError(f"signals[{t}] has invalid decision_ts_ms={sig_dec_ts!r}")
+            sig_ts_candidates.append(int(sig_dec_ts))
+        sig_raw_arr_ts = getattr(sig_t, "arrival_ts_ms", None)
+        if sig_raw_arr_ts is not None:
+            if not _is_valid_ts_ms(sig_raw_arr_ts):
+                raise ValueError(f"signals[{t}] has invalid arrival_ts_ms={sig_raw_arr_ts!r}")
+            sig_ts_candidates.append(int(sig_raw_arr_ts))
+
+        eff_sig_t = sig_t
+        if precomputed_signals is not None and not close_ok:
+            if close_reason == "UNKNOWN_TIMESTAMP_HALT":
+                open_halted_sticky = True
+                eff_sig_t = replace(
+                    sig_t,
+                    raw_combined_score=0.0,
+                    proposed_weight=0.0,
+                    target_weight=0.0,
+                    halted=True,
+                    status="UNKNOWN_TIMESTAMP_HALT",
+                )
+            elif close_reason in ("REJECT_UNCLOSED_BAR", "REJECT_UNARRIVED_DATA", "REJECT_STALE_BAR"):
+                eff_sig_t = replace(
+                    sig_t,
+                    raw_combined_score=0.0,
+                    proposed_weight=0.0,
+                    target_weight=0.0,
+                    halted=bool(sig_t.halted),
+                    status=close_reason,
+                )
+
+        earliest_executable_ts_ms: Optional[int] = None
+        if bar_has_valid_bounds and _is_valid_ts_ms(bar.arrival_ts_ms):
+            ts_bounds: List[int] = [actual_close_ts, int(bar.arrival_ts_ms)]
+            if bar.decision_ts_ms is not None and _is_valid_ts_ms(bar.decision_ts_ms):
+                ts_bounds.append(int(bar.decision_ts_ms))
+            ts_bounds.extend(sig_ts_candidates)
+            earliest_executable_ts_ms = max(ts_bounds)
+        elif eff_sig_t.halted and open_ts_valid:
+            earliest_executable_ts_ms = max([open_ts_cur] + sig_ts_candidates)
+
+        if earliest_executable_ts_ms is not None:
             pending_arrivals.append(
-                (t, int(sig_arr_ts_t), sig_t, close_hs_for_next, close_bd_for_next, close_ad_for_next)
+                (t, int(earliest_executable_ts_ms), eff_sig_t, close_hs_for_next, close_bd_for_next, close_ad_for_next)
             )
 
         # Track sub-signal conviction contributions for ENB diagnostic
@@ -2127,6 +2264,7 @@ def simulate_intraday_breadth_engine(
         "annualized_turnover": _clean_float(total_turnover / years_elapsed, 4),
         "partial_fills": int(partial_fills),
         "rejected_orders": int(rejected_orders),
+        "pending_reduce_only": bool(pending_reduce_only),
         "starting_capital_usd": _clean_float(starting_capital_usd, 2),
         "final_equity_usd": _clean_float(equity, 2),
         "cost_breakdown": cb_rounded,

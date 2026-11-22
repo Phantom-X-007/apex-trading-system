@@ -2155,9 +2155,18 @@ def simulate_queue_fill_step(
 
     Never fills at mid and never grants fantasy 100% passive fills:
       - Passive fills occur strictly at `quote.quote_bid_px` / `quote.quote_ask_px`.
-      - FIFO queue depletion requires aggressive market flow (`agg_sell_vol_usd` /
-        `agg_buy_vol_usd`) to clear effective queue ahead (`q_ahead_eff`, which
-        grows with distance behind touch).
+      - Strict price-reach qualification BEFORE FIFO queue depletion:
+          * Resting BUY/bid at `quote_px` can ONLY fill if `intrabar_low_px <= quote_px`
+            (if `intrabar_low_px > quote_px`, price-qualified flow is strictly `0.0`).
+          * Resting SELL/ask at `quote_px` can ONLY fill if `intrabar_high_px >= quote_px`
+            (if `intrabar_high_px < quote_px`, price-qualified flow is strictly `0.0`).
+          * When the traded range partially overlaps or crosses `quote_px`, price-qualified
+            aggressive flow is conservatively bounded by the tick-inclusive fraction of
+            the traded price range reaching at or through `quote_px` rather than assuming
+            100% of aggregate bar volume traded at the resting quote.
+      - FIFO queue depletion requires price-qualified aggressive market flow
+        (`agg_sell_vol_usd` / `agg_buy_vol_usd`) to clear effective queue ahead
+        (`q_ahead_eff`, which grows with distance behind touch).
       - Pre-fill cancellation is driven strictly by causal pre-bar toxicity
         observations (`vpin`, `hawkes_intensity`) and cancel-ack latency BEFORE
         trade arrival — NEVER inspecting `post_fill_mid_px` (`close_mid`) or
@@ -2181,10 +2190,14 @@ def simulate_queue_fill_step(
     t_mult = _require_positive(toxicity_mult, "toxicity_mult")
     lat_ms = profile.typical_latency_ms if latency_ms is None else _require_non_negative(latency_ms, "latency_ms")
 
+    hi_px: Optional[float] = None
+    lo_px: Optional[float] = None
     if intrabar_high_px is not None:
-        _require_positive(intrabar_high_px, "intrabar_high_px")
+        hi_px = _require_positive(intrabar_high_px, "intrabar_high_px")
     if intrabar_low_px is not None:
-        _require_positive(intrabar_low_px, "intrabar_low_px")
+        lo_px = _require_positive(intrabar_low_px, "intrabar_low_px")
+    if hi_px is not None and lo_px is not None and hi_px < lo_px:
+        raise ValueError(f"intrabar_high_px ({hi_px}) must be >= intrabar_low_px ({lo_px})")
     if cancel_send_ms is not None:
         if isinstance(cancel_send_ms, bool) or not isinstance(cancel_send_ms, int) or cancel_send_ms < 0:
             raise ValueError(f"cancel_send_ms must be non-negative int, got {cancel_send_ms!r}")
@@ -2290,19 +2303,56 @@ def simulate_queue_fill_step(
             # Tick-size-invariant depth behind touch: cumulative queue grows with bp behind BBO
             eff_q_ahead = queue_ahead * (1.0 + 0.45 * max(0.0, distance_behind_bp))
 
+        # Strict price-reach qualification BEFORE FIFO queue depletion (Finding H3):
+        # Resting bid can ONLY fill when trade_low <= quote_px; resting ask can ONLY fill
+        # when trade_high >= quote_px. When the bar's trade range partially overlaps
+        # `quote_px`, bound price-qualified flow conservatively by the tick-inclusive
+        # fraction of the trade range reaching at or through `quote_px`.
+        tick_span = max(float(quote.tick_size), _EPS)
+        if is_bid:
+            if lo_px is not None:
+                if lo_px > quote_px:
+                    price_qual_frac = 0.0
+                else:
+                    ref_hi = hi_px if hi_px is not None else max(quote.best_ask, quote.mid_px, quote_px)
+                    if ref_hi <= quote_px:
+                        price_qual_frac = 1.0
+                    else:
+                        overlap_span = max(0.0, quote_px - lo_px) + tick_span
+                        total_span = max(0.0, ref_hi - lo_px) + tick_span
+                        price_qual_frac = min(1.0, overlap_span / max(total_span, _EPS))
+            else:
+                price_qual_frac = 1.0
+        else:
+            if hi_px is not None:
+                if hi_px < quote_px:
+                    price_qual_frac = 0.0
+                else:
+                    ref_lo = lo_px if lo_px is not None else min(quote.best_bid, quote.mid_px, quote_px)
+                    if ref_lo >= quote_px:
+                        price_qual_frac = 1.0
+                    else:
+                        overlap_span = max(0.0, hi_px - quote_px) + tick_span
+                        total_span = max(0.0, hi_px - ref_lo) + tick_span
+                        price_qual_frac = min(1.0, overlap_span / max(total_span, _EPS))
+            else:
+                price_qual_frac = 1.0
+
+        qualified_agg_vol = agg_vol * price_qual_frac
+
         # FIFO queue-depletion fill probability (STRICTLY no fantasy 100% passive fills
         # and ZERO dependency on post_fill_mid_px / close_mid!).
-        if agg_vol <= 0.0:
+        if qualified_agg_vol <= 0.0:
             raw_fill_frac = 0.0
         else:
-            excess_vol = max(0.0, agg_vol - eff_q_ahead)
+            excess_vol = max(0.0, qualified_agg_vol - eff_q_ahead)
             fifo_frac = excess_vol / max(order_notional, _EPS)
             if fifo_frac > 0.0:
                 raw_fill_frac = min(1.0, fifo_frac)
-            elif eff_q_ahead > _EPS and (agg_vol / eff_q_ahead) >= config.queue_churn_threshold_ratio:
-                # Bounded queue-cancellation churn fraction ONLY once flow clears >= 55% of queue ahead
+            elif eff_q_ahead > _EPS and (qualified_agg_vol / eff_q_ahead) >= config.queue_churn_threshold_ratio:
+                # Bounded queue-cancellation churn fraction ONLY once qualified flow clears >= 55% of queue ahead
                 churn_progress = (
-                    (agg_vol / eff_q_ahead) - config.queue_churn_threshold_ratio
+                    (qualified_agg_vol / eff_q_ahead) - config.queue_churn_threshold_ratio
                 ) / max(1e-6, 1.0 - config.queue_churn_threshold_ratio)
                 raw_fill_frac = min(0.25, config.queue_churn_max_frac * (churn_progress ** 2))
             else:
@@ -2553,53 +2603,57 @@ def make_synthetic_maker_bars(
             hawkes = rng.uniform(0.73, 0.95)
             bid_l1_usd = rng.uniform(35_000.0, 65_000.0)
             ask_l1_usd = rng.uniform(140_000.0, 230_000.0)
-            agg_sell = rng.uniform(220_000.0, 480_000.0)
-            agg_buy = rng.uniform(25_000.0, 75_000.0)
+            agg_sell = rng.uniform(440_000.0, 960_000.0)
+            agg_buy = rng.uniform(50_000.0, 150_000.0)
             ret = -rng.uniform(0.012, 0.032)
             funding = -rng.uniform(0.00004, 0.00018)
+            wick_mean = 0.0020
         elif in_toxic_up:
             spread_bp = rng.uniform(16.0, 32.0)
             vpin = rng.uniform(0.75, 0.93)
             hawkes = rng.uniform(0.73, 0.95)
             bid_l1_usd = rng.uniform(140_000.0, 230_000.0)
             ask_l1_usd = rng.uniform(35_000.0, 65_000.0)
-            agg_buy = rng.uniform(220_000.0, 480_000.0)
-            agg_sell = rng.uniform(25_000.0, 75_000.0)
+            agg_buy = rng.uniform(440_000.0, 960_000.0)
+            agg_sell = rng.uniform(50_000.0, 150_000.0)
             ret = rng.uniform(0.012, 0.032)
             funding = rng.uniform(0.00004, 0.00018)
+            wick_mean = 0.0020
         elif in_elevated:
-            spread_bp = rng.uniform(8.5, 14.0)
+            spread_bp = rng.uniform(9.0, 14.5)
             vpin = rng.uniform(0.46, 0.66)
             hawkes = rng.uniform(0.43, 0.64)
             bid_l1_usd = rng.uniform(75_000.0, 125_000.0)
             ask_l1_usd = rng.uniform(75_000.0, 125_000.0)
-            ret = rng.gauss(0.0, 0.0055)
-            flow_base = rng.uniform(72_000.0, 152_000.0)
+            ret = rng.gauss(0.0, 0.0022)
+            flow_base = rng.uniform(171_000.0, 323_000.0)
             imb_tilt = max(-0.18, min(0.18, ret * 8.0))
-            agg_buy = max(20_000.0, flow_base * (1.0 + imb_tilt) * rng.uniform(0.85, 1.15))
-            agg_sell = max(20_000.0, flow_base * (1.0 - imb_tilt) * rng.uniform(0.85, 1.15))
+            agg_buy = max(40_000.0, flow_base * (1.0 + imb_tilt) * rng.uniform(0.85, 1.15))
+            agg_sell = max(40_000.0, flow_base * (1.0 - imb_tilt) * rng.uniform(0.85, 1.15))
             funding = rng.uniform(-0.00003, 0.00008)
+            wick_mean = 0.0028
         else:
             # Calm balanced two-sided order flow (zero artificial mean-reversion alpha!)
-            spread_bp = rng.uniform(5.2, 8.0)
+            spread_bp = rng.uniform(6.8, 10.2)
             vpin = rng.uniform(0.14, 0.34)
             hawkes = rng.uniform(0.08, 0.28)
             bid_l1_usd = rng.uniform(95_000.0, 155_000.0)
             ask_l1_usd = rng.uniform(95_000.0, 155_000.0)
-            ret = rng.gauss(0.0, 0.0046)
-            # Realistic order-flow/return correlation on calm balanced flow:
-            # honest passive adverse selection under full fill-to-close MTM
-            flow_base = rng.uniform(75_000.0, 155_000.0)
+            ret = rng.gauss(0.0, 0.00135)
+            # Realistic two-sided order-flow volume relative to L1 queue under honest
+            # price-reach range qualification & full fill-to-close MTM adverse selection
+            flow_base = rng.uniform(180_000.0, 340_000.0)
             imb_tilt = max(-0.12, min(0.12, ret * 5.0))
-            agg_buy = max(20_000.0, flow_base * (1.0 + imb_tilt) * rng.uniform(0.85, 1.15))
-            agg_sell = max(20_000.0, flow_base * (1.0 - imb_tilt) * rng.uniform(0.85, 1.15))
+            agg_buy = max(40_000.0, flow_base * (1.0 + imb_tilt) * rng.uniform(0.85, 1.15))
+            agg_sell = max(40_000.0, flow_base * (1.0 - imb_tilt) * rng.uniform(0.85, 1.15))
             funding = rng.uniform(0.000008, 0.000035)
+            wick_mean = 0.0028
 
         bids, asks = _make_l2_book(mid, spread_bp, tick_size, bid_l1_usd, ask_l1_usd, levels=5)
         open_mid = 0.5 * (bids[0][0] + asks[0][0])
         close_mid = max(tick_size * 20.0, round(open_mid * (1.0 + ret), 4))
-        wick_up = abs(rng.gauss(0.0012, 0.0007))
-        wick_dn = abs(rng.gauss(0.0012, 0.0007))
+        wick_up = abs(rng.gauss(wick_mean, wick_mean * 0.35))
+        wick_dn = abs(rng.gauss(wick_mean, wick_mean * 0.35))
         hi = round(max(open_mid, close_mid) * (1.0 + wick_up), 4)
         lo = round(max(tick_size * 10.0, min(open_mid, close_mid) * (1.0 - wick_dn)), 4)
 
@@ -2990,6 +3044,7 @@ def run_maker_rebate_backtest(
             and float(bar.high_px) > 0.0
             and _is_finite_number(bar.low_px)
             and float(bar.low_px) > 0.0
+            and float(bar.high_px) >= float(bar.low_px)
             and _is_finite_number(bar.agg_buy_vol_usd)
             and float(bar.agg_buy_vol_usd) >= 0.0
             and _is_finite_number(bar.agg_sell_vol_usd)

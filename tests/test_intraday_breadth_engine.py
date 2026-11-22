@@ -737,3 +737,118 @@ def test_regression_finding6_signal_arriving_after_bar_open_does_not_fill_at_tha
     assert sim_very_late["open_exec_deltas"][26] == 0.0
     assert sim_very_late["open_exec_deltas"][27] > 0.0
     assert sim_very_late["open_exec_signal_indices"][27] == sig_idx
+
+
+# ---------------------------------------------------------------------------
+# 9. Standalone Audit A Clearance Regression Tests (Findings H4 & H5)
+# ---------------------------------------------------------------------------
+def test_regression_finding_h4_cached_timely_signals_cannot_trade_before_delayed_source_bar_arrives() -> None:
+    """Audit A Finding H4: Passing cached signals computed on a timely feed into a simulation
+    where bar 24 is delayed by +500 ms past bar 25's open MUST produce zero opening fill at
+    bar 25 (matching recomputed signals) and defer until the actual source bar has arrived."""
+    cfg = IntradayBreadthConfig(edge_to_cost_ratio=1.1, min_rebalance_delta=0.05)
+    timely_bars = _make_timely_impulse_bars(n_warmup=24, tail_bars=5)
+    cached_timely_signals = combine_intraday_signals_causal(timely_bars, cfg)
+
+    # Confirm timely feed fills a non-zero long weight (~+0.239076) at bar 25 open
+    sim_timely = simulate_intraday_breadth_engine(
+        timely_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=cached_timely_signals
+    )
+    assert sim_timely["open_exec_deltas"][25] > 0.20
+    assert sim_timely["executed_weights"][25] > 0.20
+    assert sim_timely["open_exec_signal_indices"][25] == 24
+
+    # Delay actual source bar 24 by +500 ms past bar 25 open (and delay bar 25 by +500 ms so
+    # bar 24's deferred signal is the active signal at bar 26 open)
+    delayed_bars = list(timely_bars)
+    b24 = delayed_bars[24]
+    b25 = delayed_bars[25]
+    delayed_bars[24] = IntradayBar(**{**b24.__dict__, "arrival_ts_ms": b25.bar_open_ts_ms + 500})
+    delayed_bars[25] = IntradayBar(**{**b25.__dict__, "arrival_ts_ms": delayed_bars[26].bar_open_ts_ms + 500})
+
+    # Recomputed vs cached timely signals MUST BOTH give strictly ZERO fill at bar 25 open!
+    sim_recomputed = simulate_intraday_breadth_engine(delayed_bars, cfg=cfg, starting_capital_usd=200_000.0)
+    sim_cached_delayed = simulate_intraday_breadth_engine(
+        delayed_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=cached_timely_signals
+    )
+    for sim_res in (sim_recomputed, sim_cached_delayed):
+        assert sim_res["open_exec_deltas"][25] == 0.0
+        assert sim_res["executed_weights"][25] == 0.0
+        assert sim_res["open_exec_prices"][25] is None
+        assert sim_res["deferred_late_signals"] >= 1
+        assert sim_res["open_exec_deltas"][26] > 0.0
+        assert sim_res["open_exec_signal_indices"][26] == 24
+
+    # Misaligned cached signal identity / timestamps / symbol MUST fail closed with ValueError
+    bad_idx_sigs = list(cached_timely_signals)
+    bad_idx_sigs[24] = ibe.CombinedIntradaySignal(**{**cached_timely_signals[24].__dict__, "bar_index": 23})
+    with pytest.raises(ValueError, match="alignment mismatch"):
+        simulate_intraday_breadth_engine(timely_bars, cfg=cfg, precomputed_signals=bad_idx_sigs)
+
+    bad_ts_sigs = list(cached_timely_signals)
+    bad_ts_sigs[24] = ibe.CombinedIntradaySignal(
+        **{**cached_timely_signals[24].__dict__, "bar_open_ts_ms": timely_bars[23].bar_open_ts_ms}
+    )
+    with pytest.raises(ValueError, match="bar-timestamp mismatch"):
+        simulate_intraday_breadth_engine(timely_bars, cfg=cfg, precomputed_signals=bad_ts_sigs)
+
+    bad_sym_sigs = list(cached_timely_signals)
+    bad_sym_sigs[24] = ibe.CombinedIntradaySignal(**{**cached_timely_signals[24].__dict__, "symbol": "SOL"})
+    with pytest.raises(ValueError, match="symbol mismatch"):
+        simulate_intraday_breadth_engine(timely_bars, cfg=cfg, precomputed_signals=bad_sym_sigs)
+
+
+def test_regression_finding_h5_full_close_respects_zero_and_partial_opening_depth_and_carries_forward() -> None:
+    """Audit A Finding H5: Full closes & reductions MUST respect real executable opening depth
+    and lot constraints! Setting opening bid depth to $0 on a long close MUST fill 0 on that bar
+    and carry the open position forward with pending reduce-only intent until liquidity arrives."""
+    cfg = IntradayBreadthConfig(
+        edge_to_cost_ratio=1.1,
+        min_rebalance_delta=0.05,
+        max_depth_participation=0.25,
+    )
+    base_bars = _make_timely_impulse_bars(n_warmup=24, tail_bars=5)
+    sigs = list(combine_intraday_signals_causal(base_bars, cfg))
+
+    # Verify bar 24 opens a long position (~+0.239076) at bar 25 open
+    # Force bar 25..28 signals to target_weight=0.0 (full close requested starting at bar 26 open!)
+    for idx in (25, 26, 27, 28):
+        sigs[idx] = ibe.CombinedIntradaySignal(
+            **{
+                **sigs[idx].__dict__,
+                "target_weight": 0.0,
+                "proposed_weight": 0.0,
+                "status": "TIME_EXIT_FLAT",
+            }
+        )
+
+    # Bar 26: opening bid depth explicitly set to $0.0 (zero executable liquidity to sell!)
+    # Bar 27: partial opening bid depth ($40,000 -> 25% participation cap = $10,000 max fill!)
+    # Bar 28: ample opening bid depth ($400,000 -> remaining position closes cleanly to 0.0!)
+    test_bars = list(base_bars)
+    test_bars[26] = IntradayBar(**{**test_bars[26].__dict__, "open_bid_depth_usd": 0.0})
+    test_bars[27] = IntradayBar(**{**test_bars[27].__dict__, "open_bid_depth_usd": 40_000.0})
+    test_bars[28] = IntradayBar(**{**test_bars[28].__dict__, "open_bid_depth_usd": 400_000.0})
+
+    sim = simulate_intraday_breadth_engine(
+        test_bars, cfg=cfg, starting_capital_usd=200_000.0, precomputed_signals=sigs
+    )
+    entry_w = sim["executed_weights"][25]
+    assert entry_w > 0.20
+
+    # Bar 26 ($0 bid depth): strictly ZERO fill, full long position carried forward!
+    assert sim["open_exec_deltas"][26] == 0.0
+    assert sim["open_exec_prices"][26] is None
+    assert sim["executed_weights"][26] == pytest.approx(entry_w, abs=1e-6)
+    assert sim["rejected_orders"] >= 1
+
+    # Bar 27 ($40k bid depth -> $10k participation cap): partial reduction only, remainder carried!
+    assert sim["open_exec_deltas"][27] < 0.0
+    assert abs(sim["open_exec_deltas"][27]) < entry_w * 0.50
+    assert sim["executed_weights"][27] > 0.10
+    assert sim["partial_fills"] >= 1
+
+    # Bar 28 ($400k bid depth): pending reduce-only intent finishes closing cleanly to 0.0!
+    assert sim["open_exec_deltas"][28] < 0.0
+    assert sim["executed_weights"][28] == 0.0
+    assert sim["pending_reduce_only"] is False

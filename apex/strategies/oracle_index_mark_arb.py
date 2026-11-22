@@ -355,23 +355,80 @@ def round_to_lot(qty: float, lot_size: float) -> float:
     return max(0.0, round(math.floor((q / ls) + 1e-12) * ls, 10))
 
 
+# Canonical venue funding settlement clocks mirroring `apex/venue_profiles.py`
+# (`docs/GROUND_TRUTH.md` §1.1–§1.2). Unknown venues MUST supply an explicit
+# `funding_interval_h` rather than silently assuming 1h.
+_CANONICAL_VENUE_FUNDING_INTERVAL_H: Mapping[str, int] = {
+    "hyperliquid": 1,
+    "binance": 8,
+    "bybit": 8,
+    "okx": 8,
+    "deribit": 8,
+}
+
+
+def _validate_funding_interval_h(interval_h: Any) -> int:
+    """Strictly validate funding settlement interval in hours BEFORE numeric coercion.
+
+    Rejects booleans (`isinstance(v, bool)`), non-integers (floats/strings/None),
+    and intervals outside `VALID_FUNDING_INTERVALS_H` (`{1, 4, 8}`).
+    """
+    if isinstance(interval_h, bool) or not isinstance(interval_h, int):
+        raise ValueError(
+            f"funding_interval_h must be an integer in {VALID_FUNDING_INTERVALS_H} "
+            f"(bool/non-int rejected), got {interval_h!r} ({type(interval_h).__name__})"
+        )
+    if interval_h not in VALID_FUNDING_INTERVALS_H:
+        raise ValueError(
+            f"funding_interval_h must be in {VALID_FUNDING_INTERVALS_H}, got {interval_h!r}"
+        )
+    return interval_h
+
+
+def _resolve_canonical_funding_interval_h(venue: str) -> int:
+    """Look up a known venue's canonical funding clock; fail closed on unknown venues."""
+    key = str(venue).strip().lower()
+    if key in _CANONICAL_VENUE_FUNDING_INTERVAL_H:
+        return int(_CANONICAL_VENUE_FUNDING_INTERVAL_H[key])
+    raise ValueError(
+        f"funding_interval_h omitted for unknown venue {venue!r}; cannot establish "
+        f"canonical funding clock (known venues: {', '.join(sorted(_CANONICAL_VENUE_FUNDING_INTERVAL_H))})"
+    )
+
+
 def annualize_funding_rate(rate_per_interval: float, interval_h: int) -> float:
     """Normalize per-settlement funding rate to 365-day simple annualized rate."""
     rate = _require_finite(rate_per_interval, "rate_per_interval")
-    ih = int(interval_h)
-    if ih not in VALID_FUNDING_INTERVALS_H:
-        raise ValueError(f"interval_h must be in {VALID_FUNDING_INTERVALS_H}, got {interval_h!r}")
+    ih = _validate_funding_interval_h(interval_h)
     return rate * (24.0 / float(ih)) * DAYS_PER_YEAR
 
 
 def funding_rate_per_bar(rate_per_interval: float, interval_h: int, bar_hours: float) -> float:
     """Convert venue settlement funding rate to exact bar-horizon funding fraction."""
     rate = _require_finite(rate_per_interval, "rate_per_interval")
-    ih = int(interval_h)
-    if ih not in VALID_FUNDING_INTERVALS_H:
-        raise ValueError(f"interval_h must be in {VALID_FUNDING_INTERVALS_H}, got {interval_h!r}")
+    ih = _validate_funding_interval_h(interval_h)
     bh = _require_positive(bar_hours, "bar_hours")
     return rate * (bh / float(ih))
+
+
+def _effective_fee_schedule_verified(
+    config: "OracleMarkArbConfig",
+    venues: Sequence[str],
+) -> bool:
+    """Derive fee_schedule_verified strictly from actual venue fee profiles used.
+
+    Never blindly echoes `config.fee_schedule_verified=True` over unverified venue
+    fee schedules (Finding M2).
+    """
+    venue_keys = sorted({str(v).strip().lower() for v in venues if str(v).strip()})
+    if not venue_keys:
+        venue_keys = [str(config.venue).strip().lower()]
+    profiles = [get_venue_profile(v) for v in venue_keys]
+    return bool(
+        config.fee_schedule_verified
+        and profiles
+        and all(bool(p["fee_schedule_verified"]) for p in profiles)
+    )
 
 
 def get_venue_profile(venue: str) -> Dict[str, Any]:
@@ -453,11 +510,18 @@ class OracleMarkBar:
     spot_venues_px: Mapping[str, float]
     oracle_age_s: float
     funding_rate: float
-    funding_interval_h: int = 1
+    funding_interval_h: Optional[int] = None
     liquidation_vol_usd: float = 0.0
     total_vol_usd: float = 2_000_000.0
     available_depth_usd: float = 500_000.0
     bar_hours: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.funding_interval_h is None:
+            resolved_ih = _resolve_canonical_funding_interval_h(self.venue)
+        else:
+            resolved_ih = _validate_funding_interval_h(self.funding_interval_h)
+        object.__setattr__(self, "funding_interval_h", resolved_ih)
 
     @property
     def bar_close_ts_ms(self) -> int:
@@ -493,11 +557,16 @@ def _coerce_bar(item: Union[OracleMarkBar, Mapping[str, Any]]) -> OracleMarkBar:
         else:
             venues_map = {}
         close_px = item.get("perp_close_px", item.get("perp_px", 0.0))
+        venue_str = str(item.get("venue", "hyperliquid"))
+        if "funding_interval_h" in item and item["funding_interval_h"] is not None:
+            resolved_ih = _validate_funding_interval_h(item["funding_interval_h"])
+        else:
+            resolved_ih = _resolve_canonical_funding_interval_h(venue_str)
         return OracleMarkBar(
             bar_open_ts_ms=raw_open,
             arrival_ts_ms=item.get("arrival_ts_ms", default_arr),
             symbol=str(item.get("symbol", "ETH")),
-            venue=str(item.get("venue", "hyperliquid")),
+            venue=venue_str,
             perp_open_px=item.get("perp_open_px", close_px),
             perp_high_px=item.get("perp_high_px", close_px),
             perp_low_px=item.get("perp_low_px", close_px),
@@ -509,7 +578,7 @@ def _coerce_bar(item: Union[OracleMarkBar, Mapping[str, Any]]) -> OracleMarkBar:
             spot_venues_px=venues_map,
             oracle_age_s=item.get("oracle_age_s", 0.0),
             funding_rate=item.get("funding_rate", 0.0),
-            funding_interval_h=int(item.get("funding_interval_h", 1)),
+            funding_interval_h=resolved_ih,
             liquidation_vol_usd=item.get("liquidation_vol_usd", 0.0),
             total_vol_usd=item.get("total_vol_usd", 2_000_000.0),
             available_depth_usd=item.get("available_depth_usd", 500_000.0),
@@ -998,7 +1067,12 @@ def _validate_bar_timestamps_and_prices(
     if any((not _is_finite_number(v)) or float(v) < 0.0 for v in non_neg):
         return FLAG_INVALID_MARKET_DATA
 
-    if not _is_finite_number(bar.funding_rate) or int(bar.funding_interval_h) not in VALID_FUNDING_INTERVALS_H:
+    if (
+        not _is_finite_number(bar.funding_rate)
+        or isinstance(bar.funding_interval_h, bool)
+        or not isinstance(bar.funding_interval_h, int)
+        or bar.funding_interval_h not in VALID_FUNDING_INTERVALS_H
+    ):
         return FLAG_INVALID_MARKET_DATA
 
     return None
@@ -2002,7 +2076,12 @@ def simulate_oracle_mark_arb(
                 bar_disloc_pnl += pnl_leg * (1.0 - held_backstop_frac)
 
                 # Hourly/venue-normalized perp funding settlement + short-spot borrow cost
-                if _is_finite_number(bar.funding_rate) and int(bar.funding_interval_h) in VALID_FUNDING_INTERVALS_H:
+                if (
+                    _is_finite_number(bar.funding_rate)
+                    and not isinstance(bar.funding_interval_h, bool)
+                    and isinstance(bar.funding_interval_h, int)
+                    and bar.funding_interval_h in VALID_FUNDING_INTERVALS_H
+                ):
                     f_bar = funding_rate_per_bar(bar.funding_rate, bar.funding_interval_h, bar.bar_hours)
                     bar_funding = -held_w * f_bar
                     bar_gross += bar_funding
@@ -2452,13 +2531,18 @@ def simulate_oracle_mark_arb(
     low_vol_stats = compute_return_diagnostics(low_vol_rets, periods_per_year=periods_per_year)
     high_vol_stats = compute_return_diagnostics(high_vol_rets, periods_per_year=periods_per_year)
 
+    report_fee_verified = _effective_fee_schedule_verified(
+        config,
+        [b.venue for b in coerced_bars],
+    )
+
     return {
         "engine": "oracle_index_mark_arb",
         "execution_mode": EXECUTION_MODE,
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "candidate_status": CANDIDATE_STATUS,
         "advisory_only": ADVISORY_ONLY,
-        "fee_schedule_verified": bool(config.fee_schedule_verified),
+        "fee_schedule_verified": report_fee_verified,
         "starting_capital_usd": _quantize_usd(start_cap),
         "final_equity_usd": _quantize_usd(equity),
         "net_pnl_usd": _quantize_usd(equity - start_cap),
@@ -3290,7 +3374,7 @@ def build_oracle_mark_arb_summary(
         "live_order_capable": LIVE_ORDER_CAPABLE,
         "candidate_status": CANDIDATE_STATUS,
         "advisory_only": ADVISORY_ONLY,
-        "fee_schedule_verified": bool(config.fee_schedule_verified),
+        "fee_schedule_verified": bool(baseline_sim["fee_schedule_verified"]),
         "starting_capital_usd": _quantize_usd(start_cap),
         "venue": config.venue,
         "baseline": {

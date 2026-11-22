@@ -890,3 +890,105 @@ def test_regression_finding11_all_three_backstop_tiers_share_single_bar_depth_bu
     # Verify remaining tiers were partially filled / rejected rather than double-counting depth
     assert sim["execution_stats"]["partial_fills"] >= 1
     assert sim["execution_stats"]["rejected_orders"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# 8. Standalone Audit A Clearance Regression Tests (Findings M2 & M3)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_finding_m2_report_and_summary_never_claim_verified_fees_on_unverified_venue() -> None:
+    """Audit A Finding M2: Passing OracleMarkArbConfig(fee_schedule_verified=True) on Hyperliquid
+    (whose venue profile is unverified) MUST report fee_schedule_verified=False across signals,
+    simulation report, AND benchmark summary (never blindly echoing config=True)."""
+    cfg_claimed = OracleMarkArbConfig(venue="hyperliquid", fee_schedule_verified=True)
+    bars = make_synthetic_oracle_mark_series(n_bars=80, seed=2026, venue="hyperliquid")
+
+    sigs = score_mark_oracle_dislocation_causal(bars, cfg_claimed, live=False)
+    assert len(sigs) == 80
+    assert all(s.fee_schedule_verified is False for s in sigs)
+
+    sim = simulate_oracle_mark_arb(bars, cfg_claimed, starting_capital_usd=200_000.0, live=False)
+    assert sim["fee_schedule_verified"] is False
+
+    summary = build_oracle_mark_arb_summary(
+        starting_capital_usd=200_000.0, cfg=cfg_claimed, n_bars=480, seed=2026, live=False
+    )
+    assert summary["fee_schedule_verified"] is False
+
+
+def test_regression_finding_m3_rejects_bool_funding_interval_and_resolves_canonical_venue_clock() -> None:
+    """Audit A Finding M3:
+      (a) Boolean funding_interval_h (True/False) MUST be rejected BEFORE numeric coercion;
+      (b) Omitting funding_interval_h on Binance/OKX/Bybit MUST resolve canonical 8h clock
+          (0.001 -> 1.095 annualized, NOT 8.76 under 1h);
+      (c) Omitting funding_interval_h on an unknown venue MUST fail closed with ValueError."""
+    base_bar = _make_clean_bar(0, funding_rate=0.001)
+    base_mapping = {
+        "bar_open_ts_ms": base_bar.bar_open_ts_ms,
+        "arrival_ts_ms": base_bar.arrival_ts_ms,
+        "symbol": "ETH",
+        "venue": "hyperliquid",
+        "perp_open_px": base_bar.perp_open_px,
+        "perp_high_px": base_bar.perp_high_px,
+        "perp_low_px": base_bar.perp_low_px,
+        "perp_close_px": base_bar.perp_close_px,
+        "perp_bid_px": base_bar.perp_bid_px,
+        "perp_ask_px": base_bar.perp_ask_px,
+        "mark_px": base_bar.mark_px,
+        "oracle_px": base_bar.oracle_px,
+        "spot_venues_px": dict(base_bar.spot_venues_px),
+        "oracle_age_s": base_bar.oracle_age_s,
+        "funding_rate": 0.001,
+        "bar_hours": 1.0,
+    }
+
+    # 1. Boolean funding_interval_h strictly rejected everywhere
+    for bad_bool in (True, False):
+        bad_map = dict(base_mapping, funding_interval_h=bad_bool)
+        with pytest.raises(ValueError, match="bool|funding_interval_h"):
+            oma._coerce_bar(bad_map)
+        with pytest.raises(ValueError, match="bool|funding_interval_h"):
+            score_mark_oracle_dislocation_causal([bad_map])
+        with pytest.raises(ValueError, match="bool|funding_interval_h"):
+            simulate_oracle_mark_arb([bad_map])
+        with pytest.raises(ValueError, match="bool|funding_interval_h"):
+            annualize_funding_rate(0.001, bad_bool)
+        with pytest.raises(ValueError, match="bool|funding_interval_h"):
+            funding_rate_per_bar(0.001, bad_bool, 1.0)
+        with pytest.raises(ValueError, match="bool|funding_interval_h"):
+            OracleMarkBar(**{**base_bar.__dict__, "funding_interval_h": bad_bool})
+
+    # 2. Omitted funding_interval_h on Binance resolves canonical 8h clock (0.001 -> 1.095, NOT 8.76!)
+    binance_map = dict(base_mapping, venue="binance")
+    assert "funding_interval_h" not in binance_map
+    coerced_binance = oma._coerce_bar(binance_map)
+    assert coerced_binance.funding_interval_h == 8
+    ann_binance = annualize_funding_rate(coerced_binance.funding_rate, coerced_binance.funding_interval_h)
+    assert ann_binance == pytest.approx(1.095, rel=1e-12)
+    assert ann_binance != pytest.approx(8.76, rel=1e-3)
+
+    # Verify signal scorer uses the canonical 8h clock (not 1h) for Binance omitted interval
+    cfg = OracleMarkArbConfig(expected_hold_bars=3.0)
+    sig_binance = score_mark_oracle_dislocation_causal([binance_map], cfg=cfg)[0]
+    expected_carry_bp = (0.001 / 8.0) * 3.0 * 10_000.0  # 3.75 bp (NOT 30.0 bp!)
+    assert sig_binance.funding_implied_carry_bp == pytest.approx(expected_carry_bp, abs=1e-4)
+
+    # Canonical venue lookup across OKX, Bybit, and Hyperliquid
+    assert oma._coerce_bar(dict(base_mapping, venue="okx")).funding_interval_h == 8
+    assert oma._coerce_bar(dict(base_mapping, venue="bybit")).funding_interval_h == 8
+    assert oma._coerce_bar(dict(base_mapping, venue="hyperliquid")).funding_interval_h == 1
+
+    # 3. Unknown venue with omitted funding_interval_h MUST fail closed (ValueError)
+    unknown_map = dict(base_mapping, venue="unknown_dex_xyz")
+    with pytest.raises(ValueError, match="unknown venue"):
+        oma._coerce_bar(unknown_map)
+    with pytest.raises(ValueError, match="unknown venue"):
+        score_mark_oracle_dislocation_causal([unknown_map])
+    with pytest.raises(ValueError, match="unknown venue"):
+        simulate_oracle_mark_arb([unknown_map])
+
+    # Explicit valid interval on an unknown venue is still accepted (with fee_schedule_verified=False)
+    unknown_explicit = dict(base_mapping, venue="unknown_dex_xyz", funding_interval_h=8)
+    coerced_unk = oma._coerce_bar(unknown_explicit)
+    assert coerced_unk.funding_interval_h == 8
