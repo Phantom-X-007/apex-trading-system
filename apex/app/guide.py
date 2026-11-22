@@ -436,6 +436,21 @@ V2_GUIDE: Dict[str, dict] = {
             ["A line of the ledger could not be read", "A record is damaged. It changes nothing in the account; tell whoever keeps the records."],
         ],
     },
+    "terminal": {
+        "title": "Pro Terminal",
+        "answers": "What is the market doing right now on any coin, alongside our positions, fills, protective stops, and cross-venue funding spreads in one workspace?",
+        "money": "The watchlist highlights coins held in the money chosen at the top; the chart overlays that account's own fills, entry price and resting exchange stop.",
+        "panels": [
+            ["Watchlist", "Coins currently held in the selected account plus top Hyperliquid leaders. Clicking any coin loads its interactive candlestick chart and live position detail immediately."],
+            ["Pro Chart", "Interactive TradingView-style local canvas chart with candlesticks, volume histogram, crosshair OHLCV readout, scroll zoom, drag pan, and toggleable causal overlays (EMA 20, EMA 50, VWAP, Bollinger Bands, fills, and stop levels)."],
+            ["Desk Telemetry", "Net asset value, 24-hour P&L, gross and net exposure, drawdown gauge, selected coin position summary, and the top cross-venue annualised funding spreads."],
+            ["Institutional Blotter", "Switchable bottom pane showing open positions, recent fills, the cross-venue arbitrage matrix, and Intafaced market-maker module readiness."],
+        ],
+        "red": [
+            ["Price history unavailable", "Hyperliquid mainnet public candles did not answer or the coin is testnet-only. Check internet access or try another symbol."],
+            ["Single venue feed active", "Only one venue's funding feed is recorded on disk, so cross-venue spreads cannot be computed yet until Binance, Bybit or OKX feeds are connected."],
+        ],
+    },
     "system": {
         "title": "System",
         "answers": "Is everything running? This is the page for 'is the machinery fine', not 'is the money fine'.",
@@ -464,9 +479,9 @@ V2_GUIDE: Dict[str, dict] = {
         ],
     },
 }
-V2_ORDER = ("home", "trade", "markets", "strategies", "risk", "treasury", "system")
+V2_ORDER = ("home", "terminal", "trade", "markets", "strategies", "risk", "treasury", "system")
 V2_KEYS: List[List[str]] = [
-    ["g then h", "Home"], ["g then t", "Trade"], ["g then m", "Markets"], ["g then s", "Strategies"], ["g then r", "Risk"],
+    ["g then h", "Home"], ["g then p", "Terminal"], ["g then t", "Trade"], ["g then m", "Markets"], ["g then s", "Strategies"], ["g then r", "Risk"],
     ["g then y", "Treasury"], ["g then x", "System"], ["?", "Open help for this page"], ["Esc", "Close help, a drawer or a dialog"], ["Ctrl+K", "Search and jump"],
     ["Space", "Pause or resume the live prices (the LIVE dot turns blue while paused)"],
 ]

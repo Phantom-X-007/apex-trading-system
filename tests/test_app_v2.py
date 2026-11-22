@@ -36,23 +36,27 @@ def _called_actions(js: str) -> set:
 
 # ------------------------------------------------------------------------------------------------ served with the token
 def test_v2_is_served_with_the_token_and_its_files_only(server):
-    for path in ("/v2", "/v2/", "/v2/index.html"):
-        assert _req(server, path)[0] == 401                                  # no cookie: the locked page, as for the classic page
+    for path in ("/", "/v2", "/v2/", "/v2/index.html"):
+        assert _req(server, path)[0] == 401                                  # no cookie: the locked page
         code, body, h = _req(server, path, headers=CK)
         assert code == 200 and h["Content-Type"].startswith("text/html")
         html = body.decode("utf-8")
         assert f'<meta name="apex-token" content="{TOKEN}">' in html and "{{TOKEN}}" not in html
         assert '<meta name="apex-role" content="owner">' in html
+        assert re.search(r'src="/v2/chart\.js\?v=\d+"', html)
         assert re.search(r'src="/v2/app\.js\?v=\d+"', html) and re.search(r'href="/v2/app\.css\?v=\d+"', html)
         assert re.search(r'src="/v2/live\.js\?v=\d+"', html) and re.search(r'href="/v2/live\.css\?v=\d+"', html)   # the live layer, versioned the same way
-        assert 'href="/"' in html and "Classic view" in html                 # the way back
+        assert re.search(r'href="/v2/terminal\.css\?v=\d+"', html)
+        assert "APEX Terminal" in html and "Classic view" not in html       # unified single control panel
     code, body, h = _req(server, "/v2/app.js?v=1")
     assert code == 200 and h["Content-Type"].startswith("text/javascript") and b"V2_ACTIONS" in body and "immutable" in h["Cache-Control"]
     assert _req(server, "/v2/app.css")[0] == 200
+    assert _req(server, "/v2/chart.js")[0] == 200
+    assert _req(server, "/v2/terminal.css")[0] == 200
     for bad in ("/v2/DATA_MAP.md", "/v2/../server.py", "/v2/%2e%2e/server.py", "/v2/nope.js"):
         assert _req(server, bad)[0] == 404
-    code, body, _ = _req(server, "/", headers=CK)                            # the classic page is unchanged, plus its link here
-    assert code == 200 and b'href="/v2/"' in body and b"Try the new Control Center" in body and b"/static/app.js?v=" in body
+    code, body, _ = _req(server, "/?classic=1", headers=CK)                  # explicit legacy fallback still reachable when requested
+    assert code == 200 and b"/static/app.js?v=" in body
 
 
 def test_the_bundled_fonts_are_served_as_woff2_and_their_licences_ship_with_them(server):
@@ -152,7 +156,7 @@ def test_no_order_or_money_moving_path():
 
 
 # ------------------------------------------------------------------------------------------------ nothing from outside this PC
-@pytest.mark.parametrize("name", ["index.html", "app.js", "app.css", "live.js", "live.css"])
+@pytest.mark.parametrize("name", ["index.html", "chart.js", "app.js", "app.css", "live.js", "live.css", "terminal.css"])
 def test_nothing_is_loaded_from_another_host(name):
     text = (V2 / name).read_text(encoding="utf-8")
     for url in re.findall(r"(?:https?:)?//[A-Za-z0-9.\-]+(?::\d+)?", text):
@@ -164,7 +168,7 @@ def test_nothing_is_loaded_from_another_host(name):
     assert "fetch(\"http" not in text and "url(http" not in text
     assert "@import" not in text and "fonts.googleapis" not in text
     if name == "index.html":
-        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == ["/v2/app.js", "/v2/live.js"]
+        assert re.findall(r'<script[^>]*src="([^"]+)"', text) == ["/v2/chart.js", "/v2/app.js", "/v2/live.js"]
         assert "<script>" not in text                                          # the server's policy allows no inline script
 
 
@@ -417,7 +421,7 @@ CSS = (V2 / "app.css").read_text(encoding="utf-8")
 
 
 def test_every_section_has_plain_english_help_with_all_three_parts():
-    assert SECTION_IDS == ["home", "trade", "markets", "strategies", "risk", "treasury", "system"]
+    assert SECTION_IDS == ["home", "terminal", "trade", "markets", "strategies", "risk", "treasury", "system"]
     g = GUIDE.v2_guide()
     assert g["order"] == SECTION_IDS and set(g["sections"]) == set(SECTION_IDS)
     for sid in SECTION_IDS:
@@ -445,13 +449,13 @@ def test_the_help_is_a_route_and_a_drawer_on_every_page(server):
 
 
 def test_the_keyboard_shortcuts_are_wired_and_shown_in_the_palette():
-    keys = dict(re.findall(r"\b([htmsryx]): \"([a-z]+)\"", re.search(r"const GO_KEYS = \{([^}]*)\}", JS).group(1)))
-    assert keys == {"h": "home", "t": "trade", "m": "markets", "s": "strategies", "r": "risk", "y": "treasury", "x": "system"}
+    keys = dict(re.findall(r"\b([hptmsryx]): \"([a-z]+)\"", re.search(r"const GO_KEYS = \{([^}]*)\}", JS).group(1)))
+    assert keys == {"h": "home", "p": "terminal", "t": "trade", "m": "markets", "s": "strategies", "r": "risk", "y": "treasury", "x": "system"}
     assert set(keys.values()) == set(SECTION_IDS)
     assert 'e.key === "?"' in JS and 'e.key === "Escape" && UI.drawer' in JS
-    assert "g then h t m s r y x" in (V2 / "index.html").read_text(encoding="utf-8")   # the palette's footer
+    assert "g then h p t m s r y x" in (V2 / "index.html").read_text(encoding="utf-8")   # the palette's footer
     assert 'keys: true' in JS and "Keyboard shortcuts" in JS and "g ${keyOfSection(s.id)}" in JS      # and each page's row in the list
-    assert [k for k, _ in GUIDE.V2_KEYS][:7] == [f"g then {k}" for k in "htmsryx"]
+    assert [k for k, _ in GUIDE.V2_KEYS][:8] == [f"g then {k}" for k in "hptmsryx"]
     assert "typing" in JS                                                          # never while a box has the keys
 
 
@@ -916,7 +920,7 @@ def test_ctrl_k_says_where_every_classic_page_is_and_home_links_every_section(tm
     for sid, _ in out["sections"]:
         assert f'href="#/{sid}"' in out["home"], sid                              # Home links to every section's main question
     sec_q = re.findall(r'\{ id: "[a-z]+", label: "[^"]+", title: "[^"]+", q: "([^"]+)"', JS)
-    assert len(sec_q) == 7 and all(q + "?" in out["home"] for q in sec_q)
+    assert len(sec_q) == 8 and all(q + "?" in out["home"] for q in sec_q)
 
 
 def test_tabs_have_plain_names_and_a_view_only_link_has_no_phones_tab(tmp_path):

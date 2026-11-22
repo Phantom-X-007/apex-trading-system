@@ -100,6 +100,26 @@ BAYES_BAND_BOOK = {
     "audit_range": [None, None],
 }
 
+PILOT_CORE_TARGETS = SHADOW / "pilot_core_targets.json"
+PILOT_CORE_BOOK = {
+    "kind": "band", "targets": str(PILOT_CORE_TARGETS), "registered": "2026-11-22",
+    "band": {"annual": 0.129, "vol": 0.080, "source": "Mainnet pilot envelope: 3x carry, 2x gross, 5% coin cap, no HYPE hedge (audit S01 / Reality Check 2026-11-22; conservative hl_core band)"},
+    "rule": {"weeks": 26, "min_sharpe": 0.5, "max_dd": 0.10, "worst_day": -0.03,
+             "text": "26 weeks (A5), Sharpe above 0.5, drawdown under 10 %, no day under -3 %"},
+    "audit_range": [0.04, 0.15],
+}
+
+
+def register_pilot(folder: Path = ROOT, now: Optional[pd.Timestamp] = None, send: Optional[Callable] = None,
+                   source_targets: Path = SHADOW / "hl_core_targets.json") -> dict:
+    """Write fresh pilot_core_targets.json and append the stamped registry line adding `pilot_core` (3x carry, 2x gross, 5% coin cap) to the ledger."""
+    from . import pilot_twin as pt
+    pt.write_pilot_targets(out_path=PILOT_CORE_TARGETS, source_targets=source_targets, now=now.tz_localize(None) if now is not None and now.tzinfo else now)
+    spec = copy.deepcopy(PILOT_CORE_BOOK)
+    if now is not None:
+        spec["registered"] = str(now.date())
+    return registry_change(folder, {"pilot_core": spec}, "Register mainnet pilot book (3x carry, 2x gross, 5% coin cap, no hedge) for 26-week A5 forward evidence", now=now, send=send or _send)
+
 
 def write_band_targets(path: Path = BAYES_BAND_TARGETS, now: Optional[pd.Timestamp] = None, legs: Optional[Dict[str, float]] = None) -> dict:
     """bayes_band's legs at unit weight, as the file the ledger's band book reads: {"as_of", "weight", "legs", "notes"}. Whole or not at all. legs is for tests."""
@@ -722,6 +742,8 @@ if __name__ == "__main__":
         print(f"{len(r['hashes']) - 1} {r['hashes'][-1]} {r['entries'][-1]['t']}" if r["hashes"] else "no ledger")
     elif sys.argv[1:2] == ["fills-on"] and len(sys.argv) <= 3:   # the owner's switch for fills lines (audit Y11); delete state/ledger/fills.json to stop
         print(json.dumps(fills_on(testnet_address=(sys.argv[2:] or [""])[0]), indent=1))
+    elif sys.argv[1:] == ["register-pilot"]:
+        print(json.dumps(register_pilot(), indent=1, default=str))
     else:
-        print("usage: python -m apex.fund.ledger board | verify [folder] | write | head | fills-on [testnet address]   (write appends this hour's line)", file=sys.stderr)
+        print("usage: python -m apex.fund.ledger board | verify [folder] | write | head | fills-on [testnet address] | register-pilot   (write appends this hour's line)", file=sys.stderr)
         sys.exit(2)

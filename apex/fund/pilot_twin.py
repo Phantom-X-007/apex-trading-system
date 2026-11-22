@@ -44,6 +44,7 @@ from . import paper_ideas as pi
 
 NAME = "pilot_twin"
 STATE = Path("state/hl_core_exec/pilot_twin")
+PILOT_LEDGER_TARGETS = Path("state/fund/hl_shadow/pilot_core_targets.json")
 TESTNET_BOOK = Path("state/hl_core_exec/stack_core")      # the testnet stack_core's paper runner, marked beside it (read only)
 TRIP_HOLD_H = 24.0               # the draft: flat 24 hours after a trip, then a fresh peak
 MARK_MAX_LAG_H = 3.0             # a day's close is its last mark before midnight only if it is at most this old
@@ -179,6 +180,49 @@ def release_trip(venue: TwinVenue, state: Path, ideas: Path, now: pd.Timestamp) 
     return rec
 
 
+def pilot_target_legs(targets_body: Optional[dict], carry_mult: float = float(mn.MAINNET_CORE_CARRY_MULT),
+                      max_coin: float = float(mn.MAX_COIN), max_gross: float = float(mn.MAX_GROSS)) -> Dict[str, float]:
+    """Pure, deterministic pilot-cap target legs: carry scaled by carry_mult, clipped to +/-max_coin per coin,
+    scaled down proportionally if gross exceeds max_gross, and strictly zero HYPE spot hedge (mainnet envelope)."""
+    if not isinstance(targets_body, dict):
+        return {}
+    raw = targets_body.get("binance_sleeve_perps") or {}
+    legs: Dict[str, float] = {}
+    for coin, w in raw.items():
+        try:
+            wf = float(w) * float(carry_mult)
+        except (TypeError, ValueError):
+            continue
+        if wf == 0.0:
+            continue
+        if max_coin > 0:
+            wf = max(-max_coin, min(max_coin, wf))
+        legs[str(coin)] = wf
+    gross = sum(abs(v) for v in legs.values())
+    if max_gross > 0 and gross > max_gross:
+        scale = max_gross / gross
+        legs = {c: v * scale for c, v in legs.items()}
+    return {c: round(v, 8) for c, v in sorted(legs.items()) if abs(v) > 1e-10}
+
+
+def write_pilot_targets(out_path: Path = PILOT_LEDGER_TARGETS, source_targets: Path = Path("state/fund/hl_shadow/hl_core_targets.json"),
+                        now: Optional[pd.Timestamp] = None) -> dict:
+    """Write the pilot book's ledger-ready targets JSON (`kind: "band"` schema: `{"as_of", "weight", "legs"}`) atomically."""
+    now = now or pi._now()
+    src = Path(source_targets)
+    body = json.loads(src.read_text(encoding="utf-8")) if src.exists() else {}
+    legs = pilot_target_legs(body)
+    payload = {
+        "as_of": str(body.get("as_of") or now.date()),
+        "updated": now.isoformat(timespec="seconds"),
+        "weight": 1.0,
+        "spec": {"carry_mult": float(mn.MAINNET_CORE_CARRY_MULT), "max_coin": float(mn.MAX_COIN), "max_gross": float(mn.MAX_GROSS), "hedge": False},
+        "legs": legs,
+    }
+    pi.write_durable(Path(out_path), payload)
+    return payload
+
+
 def tick(now: Optional[pd.Timestamp] = None, ideas: Path = pi.STATE, state: Path = STATE, cfg: Optional[dict] = None,
          make: Optional[Callable[[Path, pd.Timestamp, dict], TwinVenue]] = None, other: Path = TESTNET_BOOK) -> dict:
     """One hourly pass, if switched on (state/fund/paper_ideas/ENABLED_pilot_twin). Nothing before the first scored day: the book enters
@@ -186,6 +230,10 @@ def tick(now: Optional[pd.Timestamp] = None, ideas: Path = pi.STATE, state: Path
     now = now or pi._now()
     if not pi.enabled(NAME, ideas):
         return {"status": "off"}
+    try:
+        write_pilot_targets(now=now)
+    except Exception:
+        pass
     start = pi.start_record(NAME, ideas, read_weeks=READ_WEEKS, decide_weeks=None)     # a record: read at 8 weeks, decides nothing
     first = pd.Timestamp(start["first_day"])
     if now < first:
