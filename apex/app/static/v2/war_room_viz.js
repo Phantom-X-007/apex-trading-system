@@ -1,0 +1,1718 @@
+/* APEX Terminal Frontier UI #4 — War-Room Visualizations (window.ApexWarRoom).
+   Includes:
+     1. renderPnlWaterfall(canvas, waterfall, opts)         — HiDPI Canvas 8-Component PnL Attribution Bridge
+     2. renderLiquidationMagnetBar(canvas, clusters, opts)  — HiDPI Canvas Liquidation-Cluster Magnet Ladder
+     3. renderAiCouncilRoom(council, opts)                  — Escaped HTML Multi-Model AI Council War-Room
+     4. renderGoLiveMissionControl(report, opts)            — Escaped HTML Go-Live 10-Gate Mission Control
+
+   Strict invariants:
+     - Zero external dependencies, zero remote URLs, zero network calls.
+     - 100% CSP 'self' compliant: zero inline script tags, zero inline event handlers, zero eval/Function.
+     - Theme-reactive across all 4 APEX white-label presets (obsidian-acid, bloomberg-amber,
+       institutional-slate, midnight-cyan) with safe hex fallbacks.
+     - Works identically in modern browsers and headless Node VM. */
+(function (root) {
+  "use strict";
+
+  const ADVISORY_LOCK_TEXT = "Advisory-Only · Zero Order Authority";
+  const OWNER_SIGNOFF_SEAL_TEXT = "OWNER SIGN-OFF LOCK ACTIVE";
+  const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+  const FONTS = Object.freeze({
+    sans: '"Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    num: '"Archivo", "Bahnschrift", "DIN Alternate", "Inter", system-ui, sans-serif',
+    mono: '"JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  });
+
+  /* Exact 4 white-label presets matching apex/app/licensing.py and wow_skin.css. */
+  const THEME_PRESETS = Object.freeze({
+    "obsidian-acid": Object.freeze({
+      id: "obsidian-acid",
+      bg: "#060706",
+      card: "#0d0f0d",
+      raise: "#111410",
+      hover: "#151915",
+      line: "#1f241d",
+      line2: "#151915",
+      edge: "#272d24",
+      text: "#e4e9dc",
+      text2: "#c9d1c0",
+      soft: "#a3ad9b",
+      muted: "#8d9686",
+      acid: "#d6fb3e",
+      acid2: "#ecffa0",
+      accent: "#d6fb3e",
+      up: "#d6fb3e",
+      down: "#ff8a94",
+      warn: "#ffcf70",
+      info: "#9cc3ff",
+      danger: "#ff4f5e",
+      amber: "#ffb224",
+      halt: "#c08cff",
+      okBg: "#1d2a0c",
+      warnBg: "#2a2410",
+      badBg: "#2a1013",
+      infoBg: "#0f1a2a",
+      mutedBg: "#1a1d19",
+    }),
+    "bloomberg-amber": Object.freeze({
+      id: "bloomberg-amber",
+      bg: "#070708",
+      card: "#101114",
+      raise: "#16181d",
+      hover: "#1c1f26",
+      line: "#282b33",
+      line2: "#1c1e24",
+      edge: "#353944",
+      text: "#f3f0e8",
+      text2: "#d6d0c4",
+      soft: "#aea79a",
+      muted: "#8f8a80",
+      acid: "#ff9f1c",
+      acid2: "#ffc46b",
+      accent: "#ff9f1c",
+      up: "#4ade80",
+      down: "#ff6b6b",
+      warn: "#ffd166",
+      info: "#60a5fa",
+      danger: "#ff4757",
+      amber: "#ff9f1c",
+      halt: "#c084fc",
+      okBg: "#10281a",
+      warnBg: "#2e220c",
+      badBg: "#2f1116",
+      infoBg: "#102038",
+      mutedBg: "#1b1d22",
+    }),
+    "institutional-slate": Object.freeze({
+      id: "institutional-slate",
+      bg: "#0b1017",
+      card: "#121923",
+      raise: "#182230",
+      hover: "#1e2a3b",
+      line: "#263447",
+      line2: "#1b2636",
+      edge: "#32445c",
+      text: "#edf2f7",
+      text2: "#cbd5e1",
+      soft: "#9fb0c4",
+      muted: "#8496ab",
+      acid: "#d4af37",
+      acid2: "#ecd078",
+      accent: "#d4af37",
+      up: "#34d399",
+      down: "#f87171",
+      warn: "#fbbf24",
+      info: "#7dd3fc",
+      danger: "#ef4444",
+      amber: "#f59e0b",
+      halt: "#a78bfa",
+      okBg: "#0e2920",
+      warnBg: "#2b220d",
+      badBg: "#2e1316",
+      infoBg: "#0f2336",
+      mutedBg: "#1b2430",
+    }),
+    "midnight-cyan": Object.freeze({
+      id: "midnight-cyan",
+      bg: "#050912",
+      card: "#0b1220",
+      raise: "#101a2e",
+      hover: "#15233d",
+      line: "#1d2e4c",
+      line2: "#142038",
+      edge: "#263c63",
+      text: "#e6f1ff",
+      text2: "#c2d7f0",
+      soft: "#94b0d1",
+      muted: "#7e98b8",
+      acid: "#22d3ee",
+      acid2: "#67e8f9",
+      accent: "#22d3ee",
+      up: "#2dd4bf",
+      down: "#fb7185",
+      warn: "#fcd34d",
+      info: "#38bdf8",
+      danger: "#f43f5e",
+      amber: "#fbbf24",
+      halt: "#c084fc",
+      okBg: "#0d2926",
+      warnBg: "#2b230f",
+      badBg: "#2f111a",
+      infoBg: "#0d2138",
+      mutedBg: "#132036",
+    }),
+  });
+
+  const CANVAS_CTRLS = new WeakMap();
+
+  /* ------------------------------------------------------------------ 1. Pure Security & Theme Helpers */
+  function escapeHtml(val) {
+    if (val === null || val === undefined) return "";
+    return String(val).replace(/[&<>"'`]/g, function (ch) {
+      switch (ch) {
+        case "&": return "&amp;";
+        case "<": return "&lt;";
+        case ">": return "&gt;";
+        case '"': return "&quot;";
+        case "'": return "&#39;";
+        case "`": return "&#96;";
+        default: return ch;
+      }
+    });
+  }
+
+  function sanitizeHex(val, fallback) {
+    if (typeof val === "string" && HEX_COLOR_RE.test(val.trim())) {
+      return val.trim();
+    }
+    return fallback;
+  }
+
+  function hexToRgba(hex, alpha) {
+    const clean = sanitizeHex(hex, "#d6fb3e").slice(1);
+    let r = 214;
+    let g = 251;
+    let b = 62;
+    if (clean.length === 3) {
+      r = parseInt(clean[0] + clean[0], 16);
+      g = parseInt(clean[1] + clean[1], 16);
+      b = parseInt(clean[2] + clean[2], 16);
+    } else if (clean.length === 6) {
+      r = parseInt(clean.slice(0, 2), 16);
+      g = parseInt(clean.slice(2, 4), 16);
+      b = parseInt(clean.slice(4, 6), 16);
+    }
+    const a = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+    return "rgba(" + r + "," + g + "," + b + "," + a.toFixed(3) + ")";
+  }
+
+  function toFinite(val, fallback) {
+    if (typeof val === "boolean" || val === null || val === undefined || val === "") {
+      return fallback !== undefined ? fallback : NaN;
+    }
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback !== undefined ? fallback : NaN;
+    return n === 0 ? 0 : n;
+  }
+
+  function clamp(val, lo, hi) {
+    return Math.max(lo, Math.min(hi, val));
+  }
+
+  function fmtUsd(val, signed) {
+    const n = toFinite(val, NaN);
+    if (!Number.isFinite(n)) return "--";
+    const abs = Math.abs(n);
+    const sign = signed ? (n > 0 ? "+" : n < 0 ? "-" : "") : (n < 0 ? "-" : "");
+    return sign + "$" + abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function fmtUsdCompact(val, signed) {
+    const n = toFinite(val, NaN);
+    if (!Number.isFinite(n)) return "--";
+    const abs = Math.abs(n);
+    const sign = signed ? (n > 0 ? "+" : n < 0 ? "-" : "") : (n < 0 ? "-" : "");
+    if (abs >= 1e9) return sign + "$" + (abs / 1e9).toFixed(2) + "B";
+    if (abs >= 1e6) return sign + "$" + (abs / 1e6).toFixed(2) + "M";
+    if (abs >= 1e4) return sign + "$" + (abs / 1e3).toFixed(1) + "k";
+    if (abs >= 1e3) return sign + "$" + abs.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+    return sign + "$" + abs.toFixed(2);
+  }
+
+  function fmtBp(val, signed) {
+    const n = toFinite(val, NaN);
+    if (!Number.isFinite(n)) return "--";
+    const sign = signed ? (n > 0 ? "+" : n < 0 ? "-" : "") : (n < 0 ? "-" : "");
+    return sign + Math.abs(n).toFixed(1) + " bp";
+  }
+
+  function fmtPx(val) {
+    const n = toFinite(val, NaN);
+    if (!Number.isFinite(n)) return "--";
+    const abs = Math.abs(n);
+    const d = abs >= 1000 ? 2 : abs >= 10 ? 3 : 4;
+    return "$" + n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+
+  function resolveTheme(el, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const presetKey = typeof o.theme === "string" && Object.prototype.hasOwnProperty.call(THEME_PRESETS, o.theme)
+      ? o.theme
+      : "obsidian-acid";
+    const t = Object.assign({}, THEME_PRESETS[presetKey], {
+      fontSans: FONTS.sans,
+      fontNum: FONTS.num,
+      fontMono: FONTS.mono,
+    });
+
+    if (
+      !o.theme &&
+      el &&
+      typeof root.getComputedStyle === "function" &&
+      (el.nodeType === 1 || typeof el.getBoundingClientRect === "function")
+    ) {
+      try {
+        const cs = root.getComputedStyle(el);
+        if (cs && typeof cs.getPropertyValue === "function") {
+          const pick = function (prop, fb) {
+            const v = cs.getPropertyValue(prop);
+            return v && v.trim() ? sanitizeHex(v.trim(), fb) : fb;
+          };
+          t.bg = pick("--bg", t.bg);
+          t.card = pick("--card", t.card);
+          t.raise = pick("--raise", t.raise);
+          t.hover = pick("--hover", t.hover);
+          t.line = pick("--line", t.line);
+          t.line2 = pick("--line2", t.line2);
+          t.edge = pick("--edge", t.edge);
+          t.text = pick("--text", t.text);
+          t.text2 = pick("--text2", t.text2);
+          t.soft = pick("--soft", t.soft);
+          t.muted = pick("--muted", t.muted);
+          t.acid = pick("--acid", t.acid);
+          t.acid2 = pick("--acid2", t.acid2);
+          t.accent = pick("--accent", t.acid);
+          t.up = pick("--up", t.up);
+          t.down = pick("--down", t.down);
+          t.warn = pick("--warn", t.warn);
+          t.info = pick("--info", t.info);
+          t.danger = pick("--danger", t.danger);
+          t.amber = pick("--amber", t.amber);
+          t.halt = pick("--halt", t.halt);
+          t.okBg = pick("--ok-bg", t.okBg);
+          t.warnBg = pick("--warn-bg", t.warnBg);
+          t.badBg = pick("--bad-bg", t.badBg);
+          t.infoBg = pick("--info-bg", t.infoBg);
+          t.mutedBg = pick("--muted-bg", t.mutedBg);
+        }
+      } catch (_err) {
+        /* Safe fallback in synthetic DOM / headless Node VM */
+      }
+    }
+
+    if (o.colors && typeof o.colors === "object") {
+      const keys = Object.keys(o.colors);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (Object.prototype.hasOwnProperty.call(t, k)) {
+          t[k] = sanitizeHex(o.colors[k], t[k]);
+        }
+      }
+    }
+    return t;
+  }
+
+  /* ------------------------------------------------------------------ 2. Inline SVG Micro-Icons (Zero External URLs) */
+  function svgIcon(paths, size) {
+    const s = size || 15;
+    return (
+      '<svg class="wow-ico" viewBox="0 0 24 24" width="' + s + '" height="' + s + '" ' +
+      'fill="none" stroke="currentColor" stroke-width="1.8" ' +
+      'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      paths +
+      "</svg>"
+    );
+  }
+
+  const ICONS = Object.freeze({
+    shield: svgIcon('<path d="M12 2.5 4.5 5.5v6c0 4.9 3.2 8.8 7.5 10 4.3-1.2 7.5-5.1 7.5-10v-6L12 2.5Z"/><path d="m9.2 12.2 1.9 1.9 3.8-4.2"/>', 15),
+    lock: svgIcon('<path d="M6 10.5h12a1.5 1.5 0 0 1 1.5 1.5v7.5A1.5 1.5 0 0 1 18 21H6a1.5 1.5 0 0 1-1.5-1.5V12A1.5 1.5 0 0 1 6 10.5Z"/><path d="M8.5 10.5V7.3a3.5 3.5 0 0 1 7 0v3.2"/><path d="M12 14.5v2.5"/>', 14),
+    check: svgIcon('<path d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Z"/><path d="m8.3 12.2 2.5 2.5 4.9-5.2"/>', 14),
+    warn: svgIcon('<path d="M10.4 3.6 2.6 17.5A1.8 1.8 0 0 0 4.2 20h15.6a1.8 1.8 0 0 0 1.6-2.5L13.6 3.6a1.8 1.8 0 0 0-3.2 0Z"/><path d="M12 9v4.5"/><path d="M12 16.7h.01"/>', 14),
+    block: svgIcon('<path d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Z"/><path d="m9 9 6 6"/><path d="m15 9-6 6"/>', 14),
+    cpu: svgIcon('<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3"/><path d="M15 1v3"/><path d="M9 20v3"/><path d="M15 20v3"/><path d="M1 9h3"/><path d="M1 15h3"/><path d="M20 9h3"/><path d="M20 15h3"/>', 15),
+    layers: svgIcon('<path d="m12 3 9 4.8-9 4.8-9-4.8L12 3Z"/><path d="m3 12.2 9 4.8 9-4.8"/><path d="m3 16.5 9 4.8 9-4.8"/>', 15),
+  });
+
+  /* ------------------------------------------------------------------ 3. HiDPI Canvas Primitives */
+  function setupCanvas(canvas, opts, defaultW, defaultH) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    let rectW = 0;
+    let rectH = 0;
+    if (typeof canvas.getBoundingClientRect === "function") {
+      try {
+        const r = canvas.getBoundingClientRect();
+        if (r) {
+          rectW = toFinite(r.width, 0);
+          rectH = toFinite(r.height, 0);
+        }
+      } catch (_e) {
+        rectW = 0;
+        rectH = 0;
+      }
+    }
+    const width = Math.max(
+      280,
+      Math.round(toFinite(o.width, rectW || toFinite(canvas.clientWidth, 0) || toFinite(canvas.width, 0) || defaultW))
+    );
+    const height = Math.max(
+      200,
+      Math.round(toFinite(o.height, rectH || toFinite(canvas.clientHeight, 0) || toFinite(canvas.height, 0) || defaultH))
+    );
+    const rawDpr = toFinite(
+      o.dpr,
+      typeof root.devicePixelRatio === "number" ? root.devicePixelRatio : 1
+    );
+    const dpr = clamp(rawDpr || 1, 1, 3);
+
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    if (canvas.style && typeof canvas.style === "object") {
+      canvas.style.width = width + "px";
+      canvas.style.height = height + "px";
+    }
+
+    const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    if (!ctx) return null;
+    if (typeof ctx.setTransform === "function") {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    } else if (typeof ctx.scale === "function") {
+      ctx.scale(dpr, dpr);
+    }
+    return { ctx: ctx, width: width, height: height, dpr: dpr };
+  }
+
+  function roundedRectPath(ctx, x, y, w, h, radius) {
+    const r = Math.max(0, Math.min(radius || 0, Math.abs(w) / 2, Math.abs(h) / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    if (typeof ctx.quadraticCurveTo === "function") {
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+    } else {
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x, y + h);
+      ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function fillRoundedRect(ctx, x, y, w, h, r, fillStyle, strokeStyle, lineWidth) {
+    roundedRectPath(ctx, x, y, w, h, r);
+    if (fillStyle) {
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+    }
+    if (strokeStyle) {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth || 1;
+      ctx.stroke();
+    }
+  }
+
+  function safeDash(ctx, pattern) {
+    if (typeof ctx.setLineDash === "function") {
+      ctx.setLineDash(pattern);
+    }
+  }
+
+  function registerController(canvas, ctrl) {
+    if (canvas && typeof canvas === "object") {
+      const prev = CANVAS_CTRLS.get(canvas);
+      if (prev && typeof prev.destroy === "function") {
+        prev.destroy();
+      }
+      CANVAS_CTRLS.set(canvas, ctrl);
+    }
+  }
+
+  /* ------------------------------------------------------------------ 4. PnL Attribution Waterfall Canvas */
+  const DRIVER_META = Object.freeze([
+    ["price_alpha", "Price Alpha", "Alpha"],
+    ["funding_carry", "Funding Carry", "Funding"],
+    ["spread_capture", "Spread Capture", "Spread"],
+    ["maker_rebates", "Maker Rebates", "Rebates"],
+    ["taker_fees", "Taker Fees", "Taker"],
+    ["slippage_impact", "Slippage Impact", "Slippage"],
+    ["financing_borrow", "Financing / Borrow", "Borrow"],
+  ]);
+
+  function normalizeWaterfall(raw) {
+    const d = raw && typeof raw === "object" ? raw : {};
+    const startEq = toFinite(d.start_equity, 100000);
+    const safeStart = startEq > 0 ? startEq : 100000;
+
+    let running = safeStart;
+    let driverSum = 0;
+    const steps = [
+      {
+        key: "start_equity",
+        label: "Start Equity",
+        shortLabel: "Start",
+        kind: "anchor",
+        usd: safeStart,
+        bp: 0,
+        cumBefore: 0,
+        cumAfter: safeStart,
+      },
+    ];
+
+    for (let i = 0; i < DRIVER_META.length; i++) {
+      const key = DRIVER_META[i][0];
+      const label = DRIVER_META[i][1];
+      const shortLabel = DRIVER_META[i][2];
+      const val = toFinite(d[key], 0);
+      const next = running + val;
+      driverSum += val;
+      steps.push({
+        key: key,
+        label: label,
+        shortLabel: shortLabel,
+        kind: val >= 0 ? "positive" : "negative",
+        usd: val,
+        bp: (val / safeStart) * 10000,
+        cumBefore: running,
+        cumAfter: next,
+      });
+      running = next;
+    }
+
+    const impliedEnd = safeStart + driverSum;
+    const endEq = Number.isFinite(toFinite(d.end_equity, NaN)) ? toFinite(d.end_equity, impliedEnd) : impliedEnd;
+    const rawResidual = Number.isFinite(toFinite(d.residual_usd, NaN))
+      ? toFinite(d.residual_usd, endEq - impliedEnd)
+      : (endEq - impliedEnd);
+    const residual = Math.abs(rawResidual) < 1e-6 ? 0 : rawResidual;
+    const reconciled = Math.abs(residual) < 1e-6 && Math.abs(endEq - impliedEnd) < 1e-4;
+    const netPnl = endEq - safeStart;
+    const netBp = (netPnl / safeStart) * 10000;
+
+    steps.push({
+      key: "end_equity",
+      label: "End Equity",
+      shortLabel: "End",
+      kind: "total",
+      usd: endEq,
+      bp: netBp,
+      cumBefore: 0,
+      cumAfter: endEq,
+    });
+
+    const badge = reconciled
+      ? "0.00 Residual Verified"
+      : ("Residual " + fmtUsd(residual, true));
+
+    return {
+      startEquity: safeStart,
+      endEquity: endEq,
+      netPnl: netPnl,
+      netBp: netBp,
+      residualUsd: residual,
+      reconciled: reconciled,
+      reconciliationBadge: badge,
+      periodLabel: String(d.period_label || "PnL Attribution Bridge"),
+      plainEnglish: String(d.plain_english || ""),
+      steps: steps,
+    };
+  }
+
+  function renderPnlWaterfall(canvas, waterfall, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const T = resolveTheme(canvas, o);
+    const model = normalizeWaterfall(waterfall);
+    const setup = canvas ? setupCanvas(canvas, o, 800, 360) : null;
+
+    let hoverIndex = typeof o.hoverIndex === "number" ? o.hoverIndex : -1;
+    let barRects = [];
+
+    function draw() {
+      if (!setup) return;
+      const ctx = setup.ctx;
+      const W = setup.width;
+      const H = setup.height;
+
+      ctx.save();
+      ctx.clearRect(0, 0, W, H);
+
+      /* Background canvas with subtle institutional mesh gradient */
+      const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+      bgGrad.addColorStop(0, T.card);
+      bgGrad.addColorStop(1, T.bg);
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, W, H);
+
+      /* Header strip */
+      const padL = 74;
+      const padR = 24;
+      const padT = 62;
+      const padB = model.plainEnglish ? 64 : 46;
+      const plotW = Math.max(120, W - padL - padR);
+      const plotH = Math.max(90, H - padT - padB);
+
+      ctx.fillStyle = T.text;
+      ctx.font = "700 13px " + T.fontNum;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText("PNL ATTRIBUTION WATERFALL", 18, 22);
+
+      ctx.fillStyle = model.netPnl >= 0 ? T.up : T.down;
+      ctx.font = "700 12px " + T.fontMono;
+      ctx.fillText(
+        fmtUsd(model.netPnl, true) + " (" + fmtBp(model.netBp, true) + ") · " + model.periodLabel,
+        18,
+        41
+      );
+
+      /* Reconciliation seal badge (top-right) */
+      const sealText = model.reconciliationBadge;
+      ctx.font = "700 11px " + T.fontMono;
+      const sealTw = typeof ctx.measureText === "function" ? ctx.measureText(sealText).width : sealText.length * 7;
+      const sealW = Math.min(250, Math.max(150, sealTw + 28));
+      const sealH = 26;
+      const sealX = W - padR - sealW;
+      const sealY = 14;
+      fillRoundedRect(
+        ctx,
+        sealX,
+        sealY,
+        sealW,
+        sealH,
+        13,
+        model.reconciled ? T.okBg : T.badBg,
+        model.reconciled ? T.up : T.danger,
+        1.2
+      );
+      ctx.fillStyle = model.reconciled ? T.up : T.danger;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText((model.reconciled ? "✓ " : "! ") + sealText, sealX + sealW / 2, sealY + sealH / 2 + 0.5);
+
+      /* Smart equity-bridge vertical scale */
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+      for (let i = 0; i < model.steps.length; i++) {
+        const s = model.steps[i];
+        if (s.kind === "anchor" || s.kind === "total") {
+          minVal = Math.min(minVal, s.cumAfter);
+          maxVal = Math.max(maxVal, s.cumAfter);
+        } else {
+          minVal = Math.min(minVal, s.cumBefore, s.cumAfter);
+          maxVal = Math.max(maxVal, s.cumBefore, s.cumAfter);
+        }
+      }
+      if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+        minVal = 0;
+        maxVal = 100000;
+      }
+      let span = maxVal - minVal;
+      if (span < 1e-6) span = Math.max(100, Math.abs(maxVal) * 0.05);
+      const yMin = o.zeroBaseline === true ? Math.min(0, minVal - span * 0.1) : Math.max(0, minVal - span * 0.28);
+      const yMax = maxVal + span * 0.24;
+      const ySpan = Math.max(1e-6, yMax - yMin);
+      const yOf = function (v) {
+        return padT + plotH - ((v - yMin) / ySpan) * plotH;
+      };
+
+      /* Horizontal gridlines + Y-axis labels */
+      const ticks = 4;
+      ctx.font = "500 10.5px " + T.fontMono;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      for (let t = 0; t <= ticks; t++) {
+        const frac = t / ticks;
+        const val = yMin + frac * ySpan;
+        const py = padT + plotH - frac * plotH;
+        ctx.strokeStyle = t === 0 ? T.edge : T.line;
+        ctx.lineWidth = 1;
+        safeDash(ctx, t === 0 ? [] : [2, 4]);
+        ctx.beginPath();
+        ctx.moveTo(padL, py);
+        ctx.lineTo(padL + plotW, py);
+        ctx.stroke();
+        safeDash(ctx, []);
+        ctx.fillStyle = T.muted;
+        ctx.fillText(fmtUsdCompact(val, false), padL - 8, py);
+      }
+
+      /* Compute column geometry */
+      const n = model.steps.length;
+      const slotW = plotW / n;
+      const barW = clamp(slotW * 0.58, 18, 56);
+      barRects = [];
+
+      for (let i = 0; i < n; i++) {
+        const s = model.steps[i];
+        const cx = padL + slotW * i + slotW / 2;
+        const bx = cx - barW / 2;
+        let topVal;
+        let botVal;
+        if (s.kind === "anchor" || s.kind === "total") {
+          topVal = s.cumAfter;
+          botVal = yMin;
+        } else {
+          topVal = Math.max(s.cumBefore, s.cumAfter);
+          botVal = Math.min(s.cumBefore, s.cumAfter);
+        }
+        const yTop = yOf(topVal);
+        const yBot = yOf(botVal);
+        const bh = Math.max(4, Math.abs(yBot - yTop));
+        const by = Math.min(yTop, yBot);
+        barRects.push({
+          index: i,
+          key: s.key,
+          label: s.label,
+          shortLabel: s.shortLabel,
+          kind: s.kind,
+          usd: s.usd,
+          bp: s.bp,
+          cumBefore: s.cumBefore,
+          cumAfter: s.cumAfter,
+          x: bx,
+          y: by,
+          w: barW,
+          h: bh,
+          cx: cx,
+          yEnd: yOf(s.cumAfter),
+        });
+      }
+
+      /* Dashed connector rails between consecutive bridge levels */
+      ctx.strokeStyle = T.soft;
+      ctx.lineWidth = 1.1;
+      safeDash(ctx, [4, 3]);
+      for (let i = 0; i < barRects.length - 1; i++) {
+        const a = barRects[i];
+        const b = barRects[i + 1];
+        const railY = a.yEnd;
+        ctx.beginPath();
+        ctx.moveTo(a.x + a.w, railY);
+        ctx.lineTo(b.x, railY);
+        ctx.stroke();
+      }
+      safeDash(ctx, []);
+
+      /* Paint bars with institutional glow & crisp labels */
+      for (let i = 0; i < barRects.length; i++) {
+        const b = barRects[i];
+        const isHovered = i === hoverIndex;
+        let baseColor = T.info;
+        if (b.kind === "positive") baseColor = T.up;
+        else if (b.kind === "negative") baseColor = T.danger;
+        else if (b.kind === "total") baseColor = T.accent;
+
+        ctx.save();
+        if (b.kind === "total" || b.kind === "anchor" || isHovered) {
+          ctx.shadowColor = hexToRgba(baseColor, isHovered ? 0.55 : 0.34);
+          ctx.shadowBlur = isHovered ? 16 : 12;
+        }
+        const grad = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
+        grad.addColorStop(0, hexToRgba(baseColor, b.kind === "anchor" ? 0.82 : 0.94));
+        grad.addColorStop(1, hexToRgba(baseColor, b.kind === "anchor" || b.kind === "total" ? 0.26 : 0.52));
+        fillRoundedRect(
+          ctx,
+          b.x,
+          b.y,
+          b.w,
+          b.h,
+          5,
+          grad,
+          isHovered ? T.text : baseColor,
+          isHovered ? 1.8 : 1.1
+        );
+        ctx.restore();
+
+        /* Axis-break double chevron for zoomed anchor equity bars */
+        if ((b.kind === "anchor" || b.kind === "total") && yMin > 0 && b.h > 24) {
+          const brY = b.y + b.h - 10;
+          ctx.strokeStyle = T.bg;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(b.x + 3, brY + 2);
+          ctx.lineTo(b.x + b.w - 3, brY - 2);
+          ctx.stroke();
+        }
+
+        /* Value ($ + bp) callout labels */
+        const usdTxt = (b.kind === "anchor" || b.kind === "total")
+          ? fmtUsdCompact(b.usd, false)
+          : fmtUsdCompact(b.usd, true);
+        const bpTxt = b.kind === "anchor" ? "BASE" : fmtBp(b.bp, true);
+        const labelAbove = b.kind !== "negative";
+        const yPrimary = labelAbove
+          ? Math.max(padT + 8, b.y - 18)
+          : Math.min(padT + plotH - 18, b.y + b.h + 11);
+        const ySecondary = labelAbove ? yPrimary + 11 : yPrimary + 11;
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "700 10.5px " + T.fontMono;
+        ctx.fillStyle = b.kind === "negative" ? T.down : (b.kind === "total" ? T.accent : T.text);
+        ctx.fillText(usdTxt, b.cx, yPrimary);
+
+        ctx.font = "500 9.5px " + T.fontMono;
+        ctx.fillStyle = T.muted;
+        ctx.fillText(bpTxt, b.cx, ySecondary);
+
+        /* X-axis category label */
+        ctx.font = (isHovered ? "700" : "600") + " 10.5px " + T.fontSans;
+        ctx.fillStyle = isHovered ? T.text : T.soft;
+        ctx.fillText(b.shortLabel, b.cx, padT + plotH + 17);
+      }
+
+      /* Footer plain-English summary */
+      if (model.plainEnglish) {
+        ctx.font = "500 11px " + T.fontSans;
+        ctx.fillStyle = T.muted;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        const maxChars = Math.max(40, Math.floor((W - 36) / 6.3));
+        const txt = model.plainEnglish.length > maxChars
+          ? model.plainEnglish.slice(0, maxChars - 1) + "…"
+          : model.plainEnglish;
+        ctx.fillText(txt, 18, H - 18);
+      }
+
+      /* Interactive hover readout card */
+      if (hoverIndex >= 0 && hoverIndex < barRects.length) {
+        const hb = barRects[hoverIndex];
+        const cardW = 216;
+        const cardH = 74;
+        const cardX = clamp(hb.cx - cardW / 2, padL, W - padR - cardW);
+        const cardY = clamp(hb.y - cardH - 12, padT, padT + plotH - cardH);
+        fillRoundedRect(ctx, cardX, cardY, cardW, cardH, 9, hexToRgba(T.raise, 0.96), T.accent, 1.2);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.font = "700 11.5px " + T.fontSans;
+        ctx.fillStyle = T.text;
+        ctx.fillText(hb.label, cardX + 10, cardY + 9);
+
+        ctx.font = "700 12px " + T.fontMono;
+        ctx.fillStyle = hb.kind === "negative" ? T.down : T.up;
+        ctx.fillText(
+          (hb.kind === "anchor" || hb.kind === "total" ? fmtUsd(hb.usd, false) : fmtUsd(hb.usd, true)) +
+          "  (" + fmtBp(hb.bp, true) + ")",
+          cardX + 10,
+          cardY + 28
+        );
+
+        ctx.font = "500 10.5px " + T.fontMono;
+        ctx.fillStyle = T.soft;
+        const eqLine = hb.kind === "anchor" || hb.kind === "total"
+          ? ("Equity: " + fmtUsd(hb.cumAfter, false))
+          : (fmtUsdCompact(hb.cumBefore, false) + " -> " + fmtUsdCompact(hb.cumAfter, false));
+        ctx.fillText(eqLine, cardX + 10, cardY + 49);
+      }
+
+      ctx.restore();
+    }
+
+    function hitTest(x, y) {
+      for (let i = 0; i < barRects.length; i++) {
+        const b = barRects[i];
+        if (x >= b.x - 6 && x <= b.x + b.w + 6 && y >= b.y - 24 && y <= b.y + b.h + 24) {
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    function setHoverIndex(idx) {
+      const next = (typeof idx === "number" && idx >= 0 && idx < barRects.length) ? idx : -1;
+      if (next !== hoverIndex) {
+        hoverIndex = next;
+        draw();
+      }
+      return hoverIndex;
+    }
+
+    function onPointerMove(ev) {
+      if (!canvas || !ev) return;
+      let rect = { left: 0, top: 0 };
+      if (typeof canvas.getBoundingClientRect === "function") {
+        try {
+          rect = canvas.getBoundingClientRect() || rect;
+        } catch (_e) {
+          /* ignore */
+        }
+      }
+      const x = toFinite(ev.offsetX, toFinite(ev.clientX, 0) - toFinite(rect.left, 0));
+      const y = toFinite(ev.offsetY, toFinite(ev.clientY, 0) - toFinite(rect.top, 0));
+      const hit = hitTest(x, y);
+      setHoverIndex(hit);
+      const hoverCb = o.hoverCallback || o.onHover;
+      if (typeof hoverCb === "function") {
+        hoverCb(hit >= 0 ? barRects[hit] : null, hit);
+      }
+    }
+
+    function onPointerLeave() {
+      setHoverIndex(-1);
+      const hoverCb = o.hoverCallback || o.onHover;
+      if (typeof hoverCb === "function") hoverCb(null, -1);
+    }
+
+    if (canvas && typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("mousemove", onPointerMove);
+      canvas.addEventListener("mouseleave", onPointerLeave);
+    }
+
+    draw();
+
+    const ctrl = {
+      model: model,
+      get bars() { return barRects.slice(); },
+      get hoverIndex() { return hoverIndex; },
+      reconciliationBadge: model.reconciliationBadge,
+      hitTest: hitTest,
+      setHoverIndex: setHoverIndex,
+      redraw: draw,
+      destroy: function () {
+        if (canvas && typeof canvas.removeEventListener === "function") {
+          canvas.removeEventListener("mousemove", onPointerMove);
+          canvas.removeEventListener("mouseleave", onPointerLeave);
+        }
+      },
+    };
+    registerController(canvas, ctrl);
+    return ctrl;
+  }
+
+  /* ------------------------------------------------------------------ 5. Liquidation-Cluster Magnet Ladder Canvas */
+  function normalizeClusters(raw) {
+    const d = raw && typeof raw === "object" ? raw : {};
+    const markRaw = toFinite(d.mark_price, 94250);
+    const mark = markRaw > 0 ? markRaw : 94250;
+
+    function parseList(list, side) {
+      const out = [];
+      if (!Array.isArray(list)) return out;
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        if (!it || typeof it !== "object") continue;
+        const px = toFinite(it.price, NaN);
+        const usd = toFinite(it.notional_usd !== undefined ? it.notional_usd : it.usd, NaN);
+        if (!Number.isFinite(px) || !Number.isFinite(usd) || usd <= 0) continue;
+        if (side === "long" && !(px < mark)) continue;
+        if (side === "short" && !(px > mark)) continue;
+        const distBp = ((px - mark) / mark) * 10000;
+        out.push({
+          price: px,
+          notionalUsd: usd,
+          distanceBp: distBp,
+          absDistanceBp: Math.abs(distBp),
+          leverageTier: String(it.leverage_tier || "20x"),
+          side: side,
+          intensity: 0,
+        });
+      }
+      return out;
+    }
+
+    const longs = parseList(d.long_clusters, "long").sort(function (a, b) { return b.price - a.price; });
+    const shorts = parseList(d.short_clusters, "short").sort(function (a, b) { return a.price - b.price; });
+    const combined = longs.concat(shorts);
+    let maxUsd = 0;
+    let totalLong = 0;
+    let totalShort = 0;
+    for (let i = 0; i < longs.length; i++) totalLong += longs[i].notionalUsd;
+    for (let i = 0; i < shorts.length; i++) totalShort += shorts[i].notionalUsd;
+    for (let i = 0; i < combined.length; i++) {
+      if (combined[i].notionalUsd > maxUsd) maxUsd = combined[i].notionalUsd;
+    }
+    for (let i = 0; i < combined.length; i++) {
+      combined[i].intensity = maxUsd > 0 ? combined[i].notionalUsd / maxUsd : 0;
+    }
+
+    const denom = totalLong + totalShort;
+    const imbalanceRatio = Number.isFinite(toFinite(d.imbalance_ratio, NaN))
+      ? clamp(toFinite(d.imbalance_ratio, 0), -1, 1)
+      : (denom > 0 ? clamp((totalShort - totalLong) / denom, -1, 1) : 0);
+
+    let nearest = null;
+    for (let i = 0; i < combined.length; i++) {
+      const c = combined[i];
+      if (
+        !nearest ||
+        c.absDistanceBp < nearest.absDistanceBp ||
+        (c.absDistanceBp === nearest.absDistanceBp && c.notionalUsd > nearest.notionalUsd)
+      ) {
+        nearest = c;
+      }
+    }
+    const nearestBp = Number.isFinite(toFinite(d.nearest_magnet_bp, NaN))
+      ? toFinite(d.nearest_magnet_bp, 0)
+      : (nearest ? nearest.distanceBp : 0);
+
+    return {
+      symbol: String(d.symbol || "BTC-PERP"),
+      venue: String(d.venue || "Hyperliquid"),
+      markPrice: mark,
+      longClusters: longs,
+      shortClusters: shorts,
+      totalLongUsd: totalLong,
+      totalShortUsd: totalShort,
+      imbalanceRatio: imbalanceRatio,
+      nearestMagnet: nearest,
+      nearestMagnetBp: nearestBp,
+      plainEnglish: String(d.plain_english || ""),
+    };
+  }
+
+  function renderLiquidationMagnetBar(canvas, clusters, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const T = resolveTheme(canvas, o);
+    const orientation = o.orientation === "horizontal" ? "horizontal" : "vertical";
+    const model = normalizeClusters(clusters);
+    const setup = canvas ? setupCanvas(canvas, o, 760, orientation === "vertical" ? 380 : 320) : null;
+
+    let hoverIndex = typeof o.hoverIndex === "number" ? o.hoverIndex : -1;
+    let barRects = [];
+
+    function draw() {
+      if (!setup) return;
+      const ctx = setup.ctx;
+      const W = setup.width;
+      const H = setup.height;
+
+      ctx.save();
+      ctx.clearRect(0, 0, W, H);
+
+      const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+      bgGrad.addColorStop(0, T.card);
+      bgGrad.addColorStop(1, T.bg);
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, W, H);
+
+      /* Header */
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.font = "700 13px " + T.fontNum;
+      ctx.fillStyle = T.text;
+      ctx.fillText("LIQUIDATION-CLUSTER MAGNET LADDER · " + model.symbol, 18, 22);
+
+      const biasPct = (model.imbalanceRatio * 100).toFixed(1);
+      const biasLabel = model.imbalanceRatio > 0.05
+        ? ("Short Squeeze Bias +" + biasPct + "%")
+        : (model.imbalanceRatio < -0.05 ? ("Long Flush Bias " + biasPct + "%") : ("Balanced " + biasPct + "%"));
+      ctx.font = "600 11.5px " + T.fontMono;
+      ctx.fillStyle = model.imbalanceRatio >= 0 ? T.danger : T.up;
+      ctx.fillText(model.venue + " · " + biasLabel, 18, 41);
+
+      /* Nearest sweep-magnet pill top-right */
+      const magTxt = "MAGNET " + fmtBp(model.nearestMagnetBp, true);
+      ctx.font = "700 11px " + T.fontMono;
+      const magW = Math.max(138, (typeof ctx.measureText === "function" ? ctx.measureText(magTxt).width : magTxt.length * 7) + 26);
+      const magX = W - 20 - magW;
+      const magColor = model.nearestMagnetBp >= 0 ? T.danger : T.up;
+      fillRoundedRect(ctx, magX, 14, magW, 26, 13, model.nearestMagnetBp >= 0 ? T.badBg : T.okBg, magColor, 1.2);
+      ctx.fillStyle = magColor;
+      ctx.textAlign = "center";
+      ctx.fillText(magTxt, magX + magW / 2, 27.5);
+
+      barRects = [];
+
+      if (orientation === "vertical") {
+        /* Vertical institutional price ladder: Shorts stacked above Mark, Longs stacked below Mark */
+        const padL = 104;
+        const padR = 112;
+        const padT = 62;
+        const padB = 56;
+        const plotW = Math.max(120, W - padL - padR);
+        const plotH = Math.max(120, H - padT - padB);
+        const markY = padT + plotH / 2;
+        const halfH = plotH / 2 - 20;
+
+        /* Zone labels */
+        ctx.font = "700 10px " + T.fontMono;
+        ctx.textAlign = "left";
+        ctx.fillStyle = T.down;
+        ctx.fillText("▲ SHORT LIQ WALLS (ABOVE MARK)", padL, padT - 4);
+        ctx.fillStyle = T.up;
+        ctx.fillText("▼ LONG LIQ WALLS (BELOW MARK)", padL, padT + plotH + 10);
+
+        /* Short clusters above mark (farthest at top, nearest just above mark) */
+        const shortsTopDown = model.shortClusters.slice().reverse();
+        const sCount = Math.max(1, shortsTopDown.length);
+        const sStep = halfH / sCount;
+        const sBarH = clamp(sStep * 0.62, 10, 22);
+
+        for (let i = 0; i < shortsTopDown.length; i++) {
+          const c = shortsTopDown[i];
+          const cy = padT + 10 + sStep * (i + 0.5);
+          const bw = Math.max(16, c.intensity * plotW);
+          const bx = padL;
+          const by = cy - sBarH / 2;
+          const isNearest = model.nearestMagnet && c.price === model.nearestMagnet.price && c.side === model.nearestMagnet.side;
+          const idx = barRects.length;
+          const isHovered = idx === hoverIndex;
+
+          const grad = ctx.createLinearGradient(bx, by, bx + bw, by);
+          grad.addColorStop(0, hexToRgba(T.danger, 0.25));
+          grad.addColorStop(1, hexToRgba(T.danger, 0.92));
+          fillRoundedRect(ctx, bx, by, bw, sBarH, 4, grad, (isHovered || isNearest) ? T.warn : T.danger, (isHovered || isNearest) ? 1.6 : 1);
+
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.font = "600 10.5px " + T.fontMono;
+          ctx.fillStyle = isNearest ? T.warn : T.text2;
+          ctx.fillText(fmtPx(c.price), padL - 10, cy);
+
+          ctx.textAlign = "left";
+          ctx.font = "600 10px " + T.fontMono;
+          ctx.fillStyle = isNearest ? T.warn : T.soft;
+          ctx.fillText(
+            fmtUsdCompact(c.notionalUsd, false) + " · " + c.leverageTier + (isNearest ? " ★" : ""),
+            bx + bw + 8,
+            cy
+          );
+
+          barRects.push({
+            index: idx,
+            cluster: c,
+            x: bx,
+            y: by,
+            w: bw,
+            h: sBarH,
+            isNearest: Boolean(isNearest),
+          });
+        }
+
+        /* Long clusters below mark (nearest just below mark, farthest at bottom) */
+        const lCount = Math.max(1, model.longClusters.length);
+        const lStep = halfH / lCount;
+        const lBarH = clamp(lStep * 0.62, 10, 22);
+
+        for (let i = 0; i < model.longClusters.length; i++) {
+          const c = model.longClusters[i];
+          const cy = markY + 18 + lStep * (i + 0.5);
+          const bw = Math.max(16, c.intensity * plotW);
+          const bx = padL;
+          const by = cy - lBarH / 2;
+          const isNearest = model.nearestMagnet && c.price === model.nearestMagnet.price && c.side === model.nearestMagnet.side;
+          const idx = barRects.length;
+          const isHovered = idx === hoverIndex;
+
+          const grad = ctx.createLinearGradient(bx, by, bx + bw, by);
+          grad.addColorStop(0, hexToRgba(T.up, 0.24));
+          grad.addColorStop(1, hexToRgba(T.up, 0.90));
+          fillRoundedRect(ctx, bx, by, bw, lBarH, 4, grad, (isHovered || isNearest) ? T.warn : T.up, (isHovered || isNearest) ? 1.6 : 1);
+
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.font = "600 10.5px " + T.fontMono;
+          ctx.fillStyle = isNearest ? T.warn : T.text2;
+          ctx.fillText(fmtPx(c.price), padL - 10, cy);
+
+          ctx.textAlign = "left";
+          ctx.font = "600 10px " + T.fontMono;
+          ctx.fillStyle = isNearest ? T.warn : T.soft;
+          ctx.fillText(
+            fmtUsdCompact(c.notionalUsd, false) + " · " + c.leverageTier + (isNearest ? " ★" : ""),
+            bx + bw + 8,
+            cy
+          );
+
+          barRects.push({
+            index: idx,
+            cluster: c,
+            x: bx,
+            y: by,
+            w: bw,
+            h: lBarH,
+            isNearest: Boolean(isNearest),
+          });
+        }
+
+        /* Glowing Current Mark Beacon spanning ladder */
+        ctx.save();
+        ctx.shadowColor = hexToRgba(T.accent, 0.65);
+        ctx.shadowBlur = 14;
+        ctx.strokeStyle = T.accent;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(padL - 8, markY);
+        ctx.lineTo(padL + plotW + 14, markY);
+        ctx.stroke();
+
+        ctx.fillStyle = T.accent;
+        ctx.beginPath();
+        ctx.arc(padL, markY, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        const markLabel = "MARK " + fmtPx(model.markPrice);
+        fillRoundedRect(ctx, 10, markY - 12, padL - 18, 24, 6, T.raise, T.accent, 1.2);
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "700 10px " + T.fontMono;
+        ctx.fillStyle = T.accent;
+        ctx.fillText(markLabel, 10 + (padL - 18) / 2, markY + 0.5);
+      } else {
+        /* Horizontal Magnet Bar: Long clusters left of center Mark, Short clusters right of center Mark */
+        const padL = 24;
+        const padR = 24;
+        const padT = 66;
+        const padB = 62;
+        const plotW = Math.max(180, W - padL - padR);
+        const plotH = Math.max(100, H - padT - padB);
+        const markX = padL + plotW / 2;
+        const halfW = plotW / 2 - 14;
+        const baseLineY = padT + plotH;
+
+        /* Long clusters (farthest left -> nearest to mark) */
+        const longsLeftToRight = model.longClusters.slice().reverse();
+        const lSlot = halfW / Math.max(1, longsLeftToRight.length);
+        const lBarW = clamp(lSlot * 0.64, 14, 42);
+        for (let i = 0; i < longsLeftToRight.length; i++) {
+          const c = longsLeftToRight[i];
+          const cx = padL + lSlot * (i + 0.5);
+          const bh = Math.max(12, c.intensity * (plotH - 22));
+          const bx = cx - lBarW / 2;
+          const by = baseLineY - bh;
+          const isNearest = model.nearestMagnet && c.price === model.nearestMagnet.price && c.side === model.nearestMagnet.side;
+          const idx = barRects.length;
+          const isHovered = idx === hoverIndex;
+
+          const grad = ctx.createLinearGradient(bx, by, bx, baseLineY);
+          grad.addColorStop(0, hexToRgba(T.up, 0.92));
+          grad.addColorStop(1, hexToRgba(T.up, 0.25));
+          fillRoundedRect(ctx, bx, by, lBarW, bh, 4, grad, (isHovered || isNearest) ? T.warn : T.up, (isHovered || isNearest) ? 1.6 : 1);
+
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.font = "600 9.5px " + T.fontMono;
+          ctx.fillStyle = isNearest ? T.warn : T.text2;
+          ctx.fillText(fmtUsdCompact(c.notionalUsd, false), cx, by - 9);
+          ctx.fillStyle = T.muted;
+          ctx.fillText(fmtBp(c.distanceBp, true), cx, baseLineY + 13);
+
+          barRects.push({
+            index: idx,
+            cluster: c,
+            x: bx,
+            y: by,
+            w: lBarW,
+            h: bh,
+            isNearest: Boolean(isNearest),
+          });
+        }
+
+        /* Short clusters (nearest to mark -> farthest right) */
+        const sSlot = halfW / Math.max(1, model.shortClusters.length);
+        const sBarW = clamp(sSlot * 0.64, 14, 42);
+        for (let i = 0; i < model.shortClusters.length; i++) {
+          const c = model.shortClusters[i];
+          const cx = markX + 14 + sSlot * (i + 0.5);
+          const bh = Math.max(12, c.intensity * (plotH - 22));
+          const bx = cx - sBarW / 2;
+          const by = baseLineY - bh;
+          const isNearest = model.nearestMagnet && c.price === model.nearestMagnet.price && c.side === model.nearestMagnet.side;
+          const idx = barRects.length;
+          const isHovered = idx === hoverIndex;
+
+          const grad = ctx.createLinearGradient(bx, by, bx, baseLineY);
+          grad.addColorStop(0, hexToRgba(T.danger, 0.94));
+          grad.addColorStop(1, hexToRgba(T.danger, 0.26));
+          fillRoundedRect(ctx, bx, by, sBarW, bh, 4, grad, (isHovered || isNearest) ? T.warn : T.danger, (isHovered || isNearest) ? 1.6 : 1);
+
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.font = "600 9.5px " + T.fontMono;
+          ctx.fillStyle = isNearest ? T.warn : T.text2;
+          ctx.fillText(fmtUsdCompact(c.notionalUsd, false), cx, by - 9);
+          ctx.fillStyle = T.muted;
+          ctx.fillText(fmtBp(c.distanceBp, true), cx, baseLineY + 13);
+
+          barRects.push({
+            index: idx,
+            cluster: c,
+            x: bx,
+            y: by,
+            w: sBarW,
+            h: bh,
+            isNearest: Boolean(isNearest),
+          });
+        }
+
+        /* Glowing vertical Mark Beacon */
+        ctx.save();
+        ctx.shadowColor = hexToRgba(T.accent, 0.65);
+        ctx.shadowBlur = 14;
+        ctx.strokeStyle = T.accent;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(markX, padT - 4);
+        ctx.lineTo(markX, baseLineY);
+        ctx.stroke();
+        ctx.fillStyle = T.accent;
+        ctx.beginPath();
+        ctx.arc(markX, padT - 4, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        fillRoundedRect(ctx, markX - 56, padT - 20, 112, 20, 10, T.raise, T.accent, 1.1);
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "700 9.5px " + T.fontMono;
+        ctx.fillStyle = T.accent;
+        ctx.fillText("MARK " + fmtPx(model.markPrice), markX, padT - 9.5);
+      }
+
+      /* Bottom Dual Imbalance Tug-of-War Bar */
+      const gaugeX = 18;
+      const gaugeW = W - 36;
+      const gaugeY = H - 24;
+      const gaugeH = 8;
+      const tot = model.totalLongUsd + model.totalShortUsd;
+      const longFrac = tot > 0 ? model.totalLongUsd / tot : 0.5;
+      fillRoundedRect(ctx, gaugeX, gaugeY, gaugeW, gaugeH, 4, T.line, null, 0);
+      fillRoundedRect(ctx, gaugeX, gaugeY, Math.max(4, gaugeW * longFrac), gaugeH, 4, T.up, null, 0);
+      fillRoundedRect(
+        ctx,
+        gaugeX + gaugeW * longFrac,
+        gaugeY,
+        Math.max(4, gaugeW * (1 - longFrac)),
+        gaugeH,
+        4,
+        T.danger,
+        null,
+        0
+      );
+
+      ctx.font = "600 10px " + T.fontMono;
+      ctx.textBaseline = "bottom";
+      ctx.textAlign = "left";
+      ctx.fillStyle = T.up;
+      ctx.fillText("LONG LIQ " + fmtUsdCompact(model.totalLongUsd, false), gaugeX, gaugeY - 3);
+      ctx.textAlign = "right";
+      ctx.fillStyle = T.down;
+      ctx.fillText("SHORT LIQ " + fmtUsdCompact(model.totalShortUsd, false), gaugeX + gaugeW, gaugeY - 3);
+
+      /* Hover tooltip */
+      if (hoverIndex >= 0 && hoverIndex < barRects.length) {
+        const hb = barRects[hoverIndex];
+        const c = hb.cluster;
+        const cw = 210;
+        const ch = 64;
+        const cx = clamp(hb.x + hb.w / 2 - cw / 2, 16, W - cw - 16);
+        const cy = clamp(hb.y - ch - 8, 52, H - ch - 36);
+        fillRoundedRect(ctx, cx, cy, cw, ch, 8, hexToRgba(T.raise, 0.96), c.side === "short" ? T.danger : T.up, 1.2);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.font = "700 11px " + T.fontMono;
+        ctx.fillStyle = T.text;
+        ctx.fillText((c.side === "short" ? "SHORT" : "LONG") + " WALL · " + c.leverageTier, cx + 10, cy + 8);
+        ctx.fillStyle = c.side === "short" ? T.down : T.up;
+        ctx.fillText(fmtPx(c.price) + " (" + fmtBp(c.distanceBp, true) + ")", cx + 10, cy + 26);
+        ctx.fillStyle = T.soft;
+        ctx.font = "500 10.5px " + T.fontMono;
+        ctx.fillText("At risk: " + fmtUsdCompact(c.notionalUsd, false), cx + 10, cy + 44);
+      }
+
+      ctx.restore();
+    }
+
+    function hitTest(x, y) {
+      for (let i = 0; i < barRects.length; i++) {
+        const b = barRects[i];
+        if (x >= b.x - 4 && x <= b.x + b.w + 4 && y >= b.y - 4 && y <= b.y + b.h + 4) {
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    function setHoverIndex(idx) {
+      const next = (typeof idx === "number" && idx >= 0 && idx < barRects.length) ? idx : -1;
+      if (next !== hoverIndex) {
+        hoverIndex = next;
+        draw();
+      }
+      return hoverIndex;
+    }
+
+    function onPointerMove(ev) {
+      if (!canvas || !ev) return;
+      let rect = { left: 0, top: 0 };
+      if (typeof canvas.getBoundingClientRect === "function") {
+        try {
+          rect = canvas.getBoundingClientRect() || rect;
+        } catch (_e) {
+          /* ignore */
+        }
+      }
+      const x = toFinite(ev.offsetX, toFinite(ev.clientX, 0) - toFinite(rect.left, 0));
+      const y = toFinite(ev.offsetY, toFinite(ev.clientY, 0) - toFinite(rect.top, 0));
+      const hit = hitTest(x, y);
+      setHoverIndex(hit);
+      const hoverCb = o.hoverCallback || o.onHover;
+      if (typeof hoverCb === "function") {
+        hoverCb(hit >= 0 ? barRects[hit].cluster : null, hit);
+      }
+    }
+
+    function onPointerLeave() {
+      setHoverIndex(-1);
+      const hoverCb = o.hoverCallback || o.onHover;
+      if (typeof hoverCb === "function") hoverCb(null, -1);
+    }
+
+    if (canvas && typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("mousemove", onPointerMove);
+      canvas.addEventListener("mouseleave", onPointerLeave);
+    }
+
+    draw();
+
+    const ctrl = {
+      model: model,
+      orientation: orientation,
+      get bars() { return barRects.slice(); },
+      get hoverIndex() { return hoverIndex; },
+      hitTest: hitTest,
+      setHoverIndex: setHoverIndex,
+      redraw: draw,
+      destroy: function () {
+        if (canvas && typeof canvas.removeEventListener === "function") {
+          canvas.removeEventListener("mousemove", onPointerMove);
+          canvas.removeEventListener("mouseleave", onPointerLeave);
+        }
+      },
+    };
+    registerController(canvas, ctrl);
+    return ctrl;
+  }
+
+  /* ------------------------------------------------------------------ 6. Multi-Model AI Council War-Room HTML */
+  function renderAiCouncilRoom(council, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const T = resolveTheme(null, o);
+    const c = council && typeof council === "object" ? council : {};
+
+    const providers = Array.isArray(c.providers) ? c.providers : [];
+    const round1 = String(c.round1_status || "COMPLETE").toUpperCase();
+    const round2 = String(c.round2_status || "COMPLETE").toUpperCase();
+    const vetoTriggered = Boolean(c.veto_triggered) || toFinite(c.veto_count, 0) > 0;
+    const vetoCount = Math.max(0, Math.round(toFinite(c.veto_count, 0)));
+    const outcome = vetoTriggered ? "VETO_REJECT" : String(c.outcome || "UNANIMOUS_PASS");
+    const consensusPct = clamp(toFinite(c.consensus_score_pct, 0), 0, 100);
+
+    const tallies = c.audit_tallies && typeof c.audit_tallies === "object" ? c.audit_tallies : {};
+    const oms = tallies.oms && typeof tallies.oms === "object" ? tallies.oms : { closed: 12, total: 12, label: "OMS Findings Closed" };
+    const term = tallies.terminal && typeof tallies.terminal === "object" ? tallies.terminal : { closed: 6, total: 6, label: "Terminal Findings Closed" };
+    const omsClosed = Math.max(0, Math.round(toFinite(oms.closed, 0)));
+    const omsTotal = Math.max(omsClosed, Math.round(toFinite(oms.total, 1)), 1);
+    const termClosed = Math.max(0, Math.round(toFinite(term.closed, 0)));
+    const termTotal = Math.max(termClosed, Math.round(toFinite(term.total, 1)), 1);
+
+    const quorumObj = c.quorum && typeof c.quorum === "object" ? c.quorum : {};
+    const qPresent = Math.max(0, Math.round(toFinite(quorumObj.present, providers.length)));
+    const qReq = Math.max(1, Math.round(toFinite(quorumObj.required, 3)));
+
+    const vetoBadgeClass = vetoTriggered ? "pill bad" : "pill ok";
+    const vetoBadgeLabel = vetoTriggered
+      ? ("VETO TRIGGERED (" + vetoCount + ")")
+      : "VETO SHIELD ARMED · 0 VETOES";
+
+    const outcomeTone = outcome === "UNANIMOUS_PASS"
+      ? "ok"
+      : (outcome === "VETO_REJECT" ? "bad" : "warn");
+
+    const providerCardsHtml = providers.map(function (p) {
+      const item = p && typeof p === "object" ? p : {};
+      const modelName = escapeHtml(item.model || "Unknown Model");
+      const providerName = escapeHtml(item.provider || "Provider");
+      const roleTitle = escapeHtml(item.role || "Council Member");
+      const channel = escapeHtml(item.channel || "official_api");
+      const r1 = escapeHtml(String(item.round1_verdict || "approve").toUpperCase());
+      const r2Raw = String(item.round2_stance || "agree").toUpperCase();
+      const r2 = escapeHtml(r2Raw);
+      const r2Cls = r2Raw === "VETO" ? "pill bad" : (r2Raw === "CHALLENGE" ? "pill warn" : "pill ok");
+      const hasVeto = Boolean(item.veto_power);
+      const focus = escapeHtml(item.focus || "");
+      const statusTxt = escapeHtml(String(item.status || "ACTIVE").toUpperCase());
+
+      return (
+        '<article class="wow-card wr-council-card" data-war-room="provider-card" ' +
+        'style="padding:14px;gap:10px;border:1px solid var(--edge,' + T.edge + ');background:var(--raise,' + T.raise + ');">' +
+          '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">' +
+            '<div>' +
+              '<div style="font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:var(--muted,' + T.muted + ');font-weight:700;">' +
+                providerName + ' · ' + statusTxt +
+              '</div>' +
+              '<h3 style="margin:2px 0 0;font-size:15px;font-weight:700;color:var(--text,' + T.text + ');">' + modelName + '</h3>' +
+              '<div style="font-size:12.5px;color:var(--acid,' + T.acid + ');font-weight:600;margin-top:2px;">' + roleTitle + '</div>' +
+            '</div>' +
+            (hasVeto
+              ? '<span class="pill info" data-war-room="veto-authority">' + ICONS.shield + ' VETO POWER</span>'
+              : '<span class="pill" data-war-room="coord-badge">' + ICONS.cpu + ' COORDINATOR</span>') +
+          '</div>' +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+            '<span class="pill">R1: ' + r1 + '</span>' +
+            '<span class="' + r2Cls + '">R2: ' + r2 + '</span>' +
+            '<span class="pill" style="font-family:var(--mono,monospace);font-size:11px;">' + channel + '</span>' +
+          '</div>' +
+          (focus
+            ? '<p style="margin:0;font-size:12.5px;line-height:1.45;color:var(--soft,' + T.soft + ');">' + focus + '</p>'
+            : "") +
+        '</article>'
+      );
+    }).join("");
+
+    const protocolText = escapeHtml(c.protocol || "Blind Round 1 -> Round 2 Critique -> Deterministic Consensus");
+    const plainEnglish = escapeHtml(c.plain_english || "");
+    const complianceNote = escapeHtml(c.compliance_note || "Official channels only. Zero OAuth or session-cookie proxying.");
+
+    return (
+      '<section class="wow-hero wr-council-room" data-war-room="ai-council" data-advisory-lock="true" ' +
+      'aria-label="AI Multi-Model Council War-Room" ' +
+      'style="border-color:var(--edge,' + T.edge + ');background-color:var(--card,' + T.card + ');color:var(--text,' + T.text + ');">' +
+        '<header class="wow-card-head">' +
+          '<div style="display:flex;flex-direction:column;gap:4px;">' +
+            '<div class="wow-card-title">' +
+              '<span class="wow-beacon-live" aria-hidden="true"></span>' +
+              '<span>AI MULTI-MODEL COUNCIL WAR-ROOM</span>' +
+            '</div>' +
+            '<div style="font-size:12px;color:var(--muted,' + T.muted + ');font-family:var(--mono,monospace);">' +
+              protocolText +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
+            '<span class="' + vetoBadgeClass + '" data-war-room="veto-shield">' + ICONS.shield + ' ' + escapeHtml(vetoBadgeLabel) + '</span>' +
+            '<span class="pill warn" data-war-room="advisory-lock-pill" ' +
+            'style="border:1px solid var(--warn,' + T.warn + ');font-weight:700;">' +
+              ICONS.lock + ' ' + escapeHtml(ADVISORY_LOCK_TEXT) +
+            '</span>' +
+          '</div>' +
+        '</header>' +
+
+        /* Blind Round 1 -> Round 2 Critique Pipeline + Consensus Score Meter */
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">' +
+          '<div style="padding:12px;border-radius:10px;background:var(--raise,' + T.raise + ');border:1px solid var(--line,' + T.line + ');">' +
+            '<div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">Debate Pipeline</div>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;">' +
+              '<span class="pill ok">Blind Round 1: ' + escapeHtml(round1) + '</span>' +
+              '<span style="color:var(--muted,' + T.muted + ');" aria-hidden="true">-&gt;</span>' +
+              '<span class="pill ok">Round 2 Critique: ' + escapeHtml(round2) + '</span>' +
+              '<span style="color:var(--muted,' + T.muted + ');" aria-hidden="true">-&gt;</span>' +
+              '<span class="pill ' + outcomeTone + '">' + escapeHtml(outcome) + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div style="padding:12px;border-radius:10px;background:var(--raise,' + T.raise + ');border:1px solid var(--line,' + T.line + ');">' +
+            '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">' +
+              '<span style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--muted,' + T.muted + ');">Consensus Score Meter</span>' +
+              '<strong class="wow-num" style="font-size:15px;color:var(--up,' + T.up + ');">' + consensusPct.toFixed(1) + '% (' + qPresent + '/' + qReq + ')</strong>' +
+            '</div>' +
+            '<div class="bar" role="progressbar" aria-valuenow="' + consensusPct.toFixed(1) + '" aria-valuemin="0" aria-valuemax="100" ' +
+            'style="margin-top:8px;height:8px;border-radius:4px;background:var(--line,' + T.line + ');overflow:hidden;">' +
+              '<i style="display:block;height:8px;width:' + consensusPct.toFixed(1) + '%;background:' + (vetoTriggered ? ('var(--danger,' + T.danger + ')') : ('var(--up,' + T.up + ')')) + ';"></i>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+
+        /* 3-Provider Council Cards */
+        '<div class="wow-bento-3" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">' +
+          providerCardsHtml +
+        '</div>' +
+
+        /* Cross-Model Audit Resolution Tally */
+        '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:10px;background:var(--raise,' + T.raise + ');border:1px solid var(--line,' + T.line + ');">' +
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
+            '<span class="pill ok" data-war-room="oms-tally">' + ICONS.check + ' ' + omsClosed + '/' + omsTotal + ' ' + escapeHtml(oms.label || "OMS Findings Closed") + '</span>' +
+            '<span class="pill ok" data-war-room="terminal-tally">' + ICONS.check + ' ' + termClosed + '/' + termTotal + ' ' + escapeHtml(term.label || "Terminal Findings Closed") + '</span>' +
+          '</div>' +
+          '<span style="font-size:11.5px;color:var(--muted,' + T.muted + ');">' + complianceNote + '</span>' +
+        '</div>' +
+
+        (plainEnglish
+          ? '<p style="margin:0;font-size:12.5px;line-height:1.5;color:var(--soft,' + T.soft + ');">' + plainEnglish + '</p>'
+          : "") +
+      '</section>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ 7. Go-Live 10-Gate Mission Control HTML */
+  function renderGoLiveMissionControl(report, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const T = resolveTheme(null, o);
+    const r = report && typeof report === "object" ? report : {};
+
+    const rawGates = Array.isArray(r.gates) ? r.gates : [];
+    let passCount = 0;
+    let warnCount = 0;
+    let blockCount = 0;
+
+    const normalizedGates = rawGates.map(function (g, idx) {
+      const item = g && typeof g === "object" ? g : {};
+      const gid = String(item.id || ("gate_" + (idx + 1)));
+      let st = String(item.status || "BLOCK").toUpperCase();
+      if (st !== "PASS" && st !== "WARN" && st !== "BLOCK") st = "BLOCK";
+      /* Fail-closed invariant: Gate 10 owner_signoff_gate can never auto-PASS */
+      if (gid === "owner_signoff_gate" && st === "PASS") st = "WARN";
+      if (st === "PASS") passCount += 1;
+      else if (st === "WARN") warnCount += 1;
+      else blockCount += 1;
+      return {
+        num: idx + 1,
+        id: gid,
+        category: String(item.category || "Governance"),
+        title: String(item.title || gid),
+        status: st,
+        plainEnglish: String(item.plain_english || ""),
+        remediation: String(item.remediation || ""),
+        blocking: Boolean(item.blocking) || st === "BLOCK",
+      };
+    });
+
+    const totalGates = normalizedGates.length || 10;
+    const computedScore = normalizedGates.length
+      ? (100 * (passCount + warnCount * 0.5)) / normalizedGates.length
+      : toFinite(r.readiness_score_pct, 0);
+    /* Automated readiness score strictly capped at 95.0% while Owner Sign-Off Lock is active */
+    const scorePct = clamp(
+      Math.min(95.0, Number.isFinite(toFinite(r.readiness_score_pct, NaN)) ? toFinite(r.readiness_score_pct, computedScore) : computedScore),
+      0,
+      95.0
+    );
+
+    const verdictRaw = blockCount > 0
+      ? "BLOCKED"
+      : String(r.verdict || (warnCount > 1 ? "NEEDS_ATTENTION" : "READY_FOR_OWNER_SIGNOFF"));
+    const verdictCls = verdictRaw === "BLOCKED"
+      ? "pill bad"
+      : (verdictRaw === "READY_FOR_OWNER_SIGNOFF" ? "pill ok" : "pill warn");
+    const ringColor = verdictRaw === "BLOCKED"
+      ? ("var(--danger," + T.danger + ")")
+      : (verdictRaw === "READY_FOR_OWNER_SIGNOFF" ? ("var(--up," + T.up + ")") : ("var(--warn," + T.warn + ")"));
+
+    /* Pure inline SVG circular readiness gauge */
+    const radius = 34;
+    const circ = 2 * Math.PI * radius;
+    const dashOffset = circ * (1 - scorePct / 100);
+    const ringSvg =
+      '<svg viewBox="0 0 88 88" width="84" height="84" aria-hidden="true" style="flex:none;">' +
+        '<circle cx="44" cy="44" r="' + radius + '" fill="none" stroke="var(--line,' + T.line + ')" stroke-width="7"/>' +
+        '<circle cx="44" cy="44" r="' + radius + '" fill="none" stroke="' + ringColor + '" stroke-width="7" ' +
+          'stroke-linecap="round" stroke-dasharray="' + circ.toFixed(2) + '" stroke-dashoffset="' + dashOffset.toFixed(2) + '" ' +
+          'transform="rotate(-90 44 44)"/>' +
+        '<text x="44" y="42" text-anchor="middle" dominant-baseline="central" ' +
+          'fill="var(--text,' + T.text + ')" font-size="16" font-weight="700" font-family="monospace">' +
+          scorePct.toFixed(0) + '%</text>' +
+        '<text x="44" y="59" text-anchor="middle" dominant-baseline="central" ' +
+          'fill="var(--muted,' + T.muted + ')" font-size="9" font-weight="600" font-family="sans-serif">CAPPED 95%</text>' +
+      '</svg>';
+
+    const tilesHtml = normalizedGates.map(function (g) {
+      const isPass = g.status === "PASS";
+      const isWarn = g.status === "WARN";
+      const isSignoff = g.id === "owner_signoff_gate";
+      const pillCls = isPass ? "pill ok" : (isWarn ? "pill warn" : "pill bad");
+      const borderCol = isSignoff
+        ? ("var(--warn," + T.warn + ")")
+        : (isPass ? ("var(--line," + T.line + ")") : (isWarn ? ("var(--warn," + T.warn + ")") : ("var(--danger," + T.danger + ")")));
+      const iconHtml = isPass ? ICONS.check : (isWarn ? ICONS.warn : ICONS.block);
+      const numStr = g.num < 10 ? ("0" + g.num) : String(g.num);
+
+      return (
+        '<article class="wow-card wr-gate-tile" data-war-room="gate-tile" data-gate-id="' + escapeHtml(g.id) + '" ' +
+        'data-gate-status="' + escapeHtml(g.status) + '" ' +
+        'style="padding:13px;gap:8px;border:1px solid ' + borderCol + ';background:var(--raise,' + T.raise + ');">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<span style="font-family:var(--mono,monospace);font-size:11px;color:var(--muted,' + T.muted + ');font-weight:700;">' +
+              'GATE ' + numStr + ' · ' + escapeHtml(g.category) +
+            '</span>' +
+            '<span class="' + pillCls + '">' + iconHtml + ' ' + escapeHtml(g.status) + '</span>' +
+          '</div>' +
+          '<h3 style="margin:0;font-size:14px;font-weight:700;color:var(--text,' + T.text + ');">' + escapeHtml(g.title) + '</h3>' +
+          '<p style="margin:0;font-size:12.5px;line-height:1.45;color:var(--soft,' + T.soft + ');">' + escapeHtml(g.plainEnglish) + '</p>' +
+          (g.remediation
+            ? '<div style="margin-top:auto;padding:7px 9px;border-radius:8px;background:var(--bg,' + T.bg + ');border:1px solid var(--line,' + T.line + ');font-size:11.5px;color:var(--text2,' + T.text2 + ');">' +
+                '<span style="color:var(--warn,' + T.warn + ');font-weight:700;margin-right:6px;">Remediation:</span>' +
+                '<code style="font-family:var(--mono,monospace);word-break:break-word;">' + escapeHtml(g.remediation) + '</code>' +
+              '</div>'
+            : "") +
+        '</article>'
+      );
+    }).join("");
+
+    const scoreFormula = escapeHtml(
+      r.score_formula || "PASS=100%, WARN=50%, BLOCK=0% across all 10 gates; capped at 95.0% pending human owner sign-off"
+    );
+    const genUtc = escapeHtml(r.generated_at_utc || "offline");
+
+    return (
+      '<section class="wow-hero wr-go-live-board" data-war-room="go-live-mission-control" data-owner-signoff-lock="true" ' +
+      'aria-label="Go-Live 10-Gate Launch Readiness Board" ' +
+      'style="border-color:var(--edge,' + T.edge + ');background-color:var(--card,' + T.card + ');color:var(--text,' + T.text + ');">' +
+        '<header style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;">' +
+          '<div style="display:flex;align-items:center;gap:14px;min-width:0;flex:1 1 280px;">' +
+            ringSvg +
+            '<div style="display:flex;flex-direction:column;gap:6px;min-width:0;flex:1 1 auto;">' +
+              '<div class="wow-card-title">' +
+                ICONS.layers +
+                '<span>GO-LIVE 10-GATE MISSION CONTROL</span>' +
+              '</div>' +
+              '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">' +
+                '<span class="' + verdictCls + '" data-war-room="go-live-verdict">' + escapeHtml(verdictRaw) + '</span>' +
+                '<span class="pill ok">PASS ' + passCount + '</span>' +
+                '<span class="pill warn">WARN ' + warnCount + '</span>' +
+                '<span class="pill ' + (blockCount > 0 ? "bad" : "") + '">BLOCK ' + blockCount + '</span>' +
+                '<span style="font-size:12px;color:var(--muted,' + T.muted + ');font-family:var(--mono,monospace);">' +
+                  scorePct.toFixed(1) + '% / ' + totalGates + ' gates' +
+                '</span>' +
+              '</div>' +
+              '<div class="bar" role="progressbar" aria-valuenow="' + scorePct.toFixed(1) + '" aria-valuemin="0" aria-valuemax="100" ' +
+              'style="height:7px;border-radius:4px;background:var(--line,' + T.line + ');overflow:hidden;">' +
+                '<i style="display:block;height:7px;width:' + scorePct.toFixed(1) + '%;background:' + ringColor + ';"></i>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div data-war-room="owner-signoff-seal" ' +
+          'style="display:flex;flex-direction:column;gap:4px;padding:10px 14px;border-radius:10px;' +
+          'background:var(--warn-bg,' + T.warnBg + ');border:1px solid var(--warn,' + T.warn + ');max-width:300px;">' +
+            '<div style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:800;letter-spacing:0.05em;color:var(--warn,' + T.warn + ');">' +
+              ICONS.lock + ' <span>' + escapeHtml(OWNER_SIGNOFF_SEAL_TEXT) + '</span>' +
+            '</div>' +
+            '<div style="font-size:11.5px;line-height:1.4;color:var(--text2,' + T.text2 + ');">' +
+              'Automated readiness checks never arm mainnet, never place orders, and never raise HARD_CAP_USD.' +
+            '</div>' +
+          '</div>' +
+        '</header>' +
+
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">' +
+          tilesHtml +
+        '</div>' +
+
+        '<footer style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted,' + T.muted + ');">' +
+          '<span>' + scoreFormula + '</span>' +
+          '<span style="font-family:var(--mono,monospace);">Read-Only · Offline · Zero Secret Reads · ' + genUtc + '</span>' +
+        '</footer>' +
+      '</section>'
+    );
+  }
+
+  /* ------------------------------------------------------------------ 8. Public Export (Browser + globalThis + CJS) */
+  const ApexWarRoom = {
+    THEME_PRESETS: THEME_PRESETS,
+    ADVISORY_LOCK_TEXT: ADVISORY_LOCK_TEXT,
+    OWNER_SIGNOFF_SEAL_TEXT: OWNER_SIGNOFF_SEAL_TEXT,
+    escapeHtml: escapeHtml,
+    resolveTheme: resolveTheme,
+    normalizeWaterfall: normalizeWaterfall,
+    normalizeClusters: normalizeClusters,
+    renderPnlWaterfall: renderPnlWaterfall,
+    renderLiquidationMagnetBar: renderLiquidationMagnetBar,
+    renderAiCouncilRoom: renderAiCouncilRoom,
+    renderGoLiveMissionControl: renderGoLiveMissionControl,
+  };
+
+  if (typeof window !== "undefined" && window) {
+    window.ApexWarRoom = ApexWarRoom;
+  }
+  if (typeof globalThis !== "undefined" && globalThis) {
+    globalThis.ApexWarRoom = ApexWarRoom;
+  }
+  if (root && typeof root === "object") {
+    root.ApexWarRoom = ApexWarRoom;
+  }
+  if (typeof module !== "undefined" && module && module.exports) {
+    module.exports = ApexWarRoom;
+  }
+})(typeof window !== "undefined" ? window : (typeof globalThis !== "undefined" ? globalThis : this));
