@@ -263,8 +263,8 @@ def _sanitize_json(obj: Any) -> Any:
 
 
 def _alpha_key(alpha: float) -> str:
-    """Canonical string key for a confidence level (e.g. 0.95 -> '0.95')."""
-    return f"{alpha:g}"
+    """Canonical lossless string key for a confidence level (e.g. 0.95 -> '0.95')."""
+    return repr(float(alpha))
 
 
 def _classify_asset(coin: str, explicit_class: Optional[str] = None) -> str:
@@ -1758,20 +1758,49 @@ def allocate_fractional_kelly(
     # Optional venue concentration caps
     venue_slices: List[Tuple[np.ndarray, float]] = []
     venue_to_indices: Dict[str, List[int]] = {}
-    if venue_map is not None:
+    venue_notes: List[str] = []
+    venue_cap_default_bucket_used = False
+    max_venue_gross_cap_out: Optional[Union[float, Dict[str, float]]] = None
+
+    if venue_map is not None and len(venue_map) > 0:
         for i, name in enumerate(names):
             v = str(venue_map.get(name, "default")).strip().lower()
             venue_to_indices.setdefault(v, []).append(i)
         if max_venue_gross is not None:
-            for v, idxs in sorted(venue_to_indices.items()):
-                if isinstance(max_venue_gross, Mapping):
-                    cap_val = max_venue_gross.get(v, g_cap)
-                else:
-                    cap_val = max_venue_gross
-                vcap = _ensure_finite_float(cap_val, f"max_venue_gross[{v!r}]")
+            if isinstance(max_venue_gross, Mapping):
+                norm_mvg: Dict[str, float] = {}
+                for k, v_raw in max_venue_gross.items():
+                    vk = str(k).strip().lower()
+                    vcap = _ensure_finite_float(v_raw, f"max_venue_gross[{k!r}]")
+                    if vcap < 0.0:
+                        raise ValueError(f"max_venue_gross[{k!r}] must be >= 0, got {vcap}")
+                    norm_mvg[vk] = vcap
+                max_venue_gross_cap_out = norm_mvg
+                for v, idxs in sorted(venue_to_indices.items()):
+                    vcap = norm_mvg.get(v, g_cap)
+                    venue_slices.append((np.asarray(idxs, dtype=int), vcap))
+            else:
+                vcap = _ensure_finite_float(max_venue_gross, "max_venue_gross")
                 if vcap < 0.0:
-                    raise ValueError(f"max_venue_gross[{v!r}] must be >= 0, got {vcap}")
-                venue_slices.append((np.asarray(idxs, dtype=int), vcap))
+                    raise ValueError(f"max_venue_gross must be >= 0, got {vcap}")
+                max_venue_gross_cap_out = vcap
+                for v, idxs in sorted(venue_to_indices.items()):
+                    venue_slices.append((np.asarray(idxs, dtype=int), vcap))
+    elif max_venue_gross is not None:
+        if isinstance(max_venue_gross, Mapping):
+            raise ValueError(
+                "max_venue_gross mapping requires non-empty venue_map to assign assets to venues"
+            )
+        vcap = _ensure_finite_float(max_venue_gross, "max_venue_gross")
+        if vcap < 0.0:
+            raise ValueError(f"max_venue_gross must be >= 0, got {vcap}")
+        venue_cap_default_bucket_used = True
+        max_venue_gross_cap_out = vcap
+        venue_to_indices["__default__"] = list(range(p))
+        venue_slices.append((np.arange(p, dtype=int), vcap))
+        venue_notes.append(
+            "venue_map omitted while max_venue_gross was specified; applied cap to explicit '__default__' bucket covering all assets."
+        )
 
     # Unconstrained fractional Kelly reference (pseudo-inverse regularized for singular cov)
     if f_k == 0.0:
@@ -1784,7 +1813,8 @@ def allocate_fractional_kelly(
             w_unconstrained = f_k * (np.linalg.pinv(cov_sym, rcond=1e-10) @ mu_vec)
 
     # Trivial zero-budget or zero-kelly short-circuit
-    if f_k == 0.0 or g_cap == 0.0 or w_cap == 0.0:
+    all_venue_caps_zero = bool(venue_slices) and all(cap <= 0.0 for _, cap in venue_slices)
+    if f_k == 0.0 or g_cap == 0.0 or w_cap == 0.0 or all_venue_caps_zero:
         w_opt = np.zeros(p, dtype=np.float64)
         converged = True
         iters = 0
@@ -1793,7 +1823,10 @@ def allocate_fractional_kelly(
         # s.t. w = z, w = u
         q_mat = cov_sym / f_k
         avg_diag = float(np.trace(q_mat)) / float(p)
-        mu_scale = float(np.max(np.abs(mu_vec))) / max(min(w_cap, g_cap), 1e-3)
+        eff_gross_scale = min(w_cap, g_cap)
+        if venue_slices:
+            eff_gross_scale = min(eff_gross_scale, sum(cap for _, cap in venue_slices))
+        mu_scale = float(np.max(np.abs(mu_vec))) / max(eff_gross_scale, 1e-3)
         rho = max(avg_diag, 0.25 * mu_scale, 1e-6)
         a_mat = q_mat + (2.0 * rho) * np.eye(p, dtype=np.float64)
         chol_l = np.linalg.cholesky(a_mat)
@@ -1888,6 +1921,16 @@ def allocate_fractional_kelly(
         )
     )
 
+    caps_payload: Dict[str, Any] = {
+        "gross_cap": g_cap,
+        "net_cap": n_cap,
+        "max_abs_weight": w_cap,
+        "kelly_fraction": f_k,
+        "turnover_cost_bp": tc_bp,
+    }
+    if max_venue_gross_cap_out is not None:
+        caps_payload["max_venue_gross"] = max_venue_gross_cap_out
+
     result: Dict[str, Any] = {
         "weights": {names[i]: float(w_opt[i]) for i in range(p)},
         "weights_list": [float(x) for x in w_opt],
@@ -1900,19 +1943,16 @@ def allocate_fractional_kelly(
         "expected_return": exp_ret,
         "expected_vol": exp_vol,
         "net_utility": net_util,
-        "caps": {
-            "gross_cap": g_cap,
-            "net_cap": n_cap,
-            "max_abs_weight": w_cap,
-            "kelly_fraction": f_k,
-            "turnover_cost_bp": tc_bp,
-        },
+        "caps": caps_payload,
         "caps_respected": bool(caps_ok),
         "converged": bool(converged),
         "iterations": int(iters),
     }
     if venue_gross_out:
         result["venue_gross_exposure"] = venue_gross_out
+    if venue_notes:
+        result["notes"] = venue_notes
+        result["venue_cap_default_bucket_used"] = bool(venue_cap_default_bucket_used)
     return _sanitize_json(result)
 
 
@@ -1964,11 +2004,15 @@ def portfolio_risk_dashboard(
     *,
     seed: int = 42,
     n_mc: int = 5000,
+    min_return_coverage_ratio: float = 0.95,
 ) -> Dict[str, Any]:
     """Build a single JSON-safe institutional risk dashboard ready for APEX Terminal."""
     eq = _ensure_finite_float(equity_usd, "equity_usd")
     if eq <= 0.0:
         raise ValueError(f"equity_usd must be strictly positive, got {eq}")
+    min_cov = _ensure_finite_float(min_return_coverage_ratio, "min_return_coverage_ratio")
+    if not (0.0 < min_cov <= 1.0):
+        raise ValueError(f"min_return_coverage_ratio must lie in (0, 1], got {min_cov}")
 
     pos_list = _normalize_positions(positions)
     pos_names = [p["coin"] for p in pos_list]
@@ -1983,32 +2027,92 @@ def portfolio_risk_dashboard(
     max_single_w = max((abs(p["notional_usd"]) / eq for p in pos_list), default=0.0)
     max_venue_conc = max(venue_shares.values(), default=0.0)
 
-    # Aggregate position weights per asset name (case-insensitive fallback)
-    weights_by_asset: Dict[str, float] = {}
-    weights_upper: Dict[str, float] = {}
-    for p in pos_list:
-        w = p["notional_usd"] / eq
-        weights_by_asset[p["coin"]] = weights_by_asset.get(p["coin"], 0.0) + w
-        weights_upper[p["coin"].upper()] = weights_upper.get(p["coin"].upper(), 0.0) + w
-
     notes: List[str] = []
+    matched_assets: List[str] = []
+    missing_return_assets: List[str] = []
+    covered_gross_usd = 0.0
+    uncovered_gross_usd = 0.0
+    var_proxy_used = False
+    delta_neutral_matched = False
+
     if p_assets == 1 and asset_names[0] == "PORTFOLIO":
         port_returns = ret_mat[:, 0]
         matched_weights = np.array([1.0], dtype=np.float64)
+        covered_gross_usd = gross_usd
+        uncovered_gross_usd = 0.0
+        matched_assets = ["PORTFOLIO"] if gross_usd > 0.0 else []
     else:
+        exact_cols = set(asset_names)
+        upper_to_col: Dict[str, str] = {}
+        for col in asset_names:
+            upper_to_col.setdefault(col.upper(), col)
+
+        net_weight_by_col: Dict[str, float] = {}
+        matched_cols_seen: set[str] = set()
+        missing_coins_seen: set[str] = set()
+
+        for p in pos_list:
+            n_usd = p["notional_usd"]
+            abs_n = abs(n_usd)
+            if abs_n <= 0.0:
+                continue
+            coin = p["coin"]
+            matched_col: Optional[str] = None
+            if coin in exact_cols:
+                matched_col = coin
+            elif coin.upper() in upper_to_col:
+                matched_col = upper_to_col[coin.upper()]
+
+            if matched_col is not None:
+                matched_cols_seen.add(matched_col)
+                covered_gross_usd += abs_n
+                net_weight_by_col[matched_col] = net_weight_by_col.get(matched_col, 0.0) + (n_usd / eq)
+            else:
+                missing_coins_seen.add(coin)
+                uncovered_gross_usd += abs_n
+
+        matched_assets = sorted(matched_cols_seen)
+        missing_return_assets = sorted(missing_coins_seen)
         matched_weights = np.array(
-            [
-                weights_by_asset.get(a, weights_upper.get(a.upper(), 0.0))
-                for a in asset_names
-            ],
+            [net_weight_by_col.get(a, 0.0) for a in asset_names],
             dtype=np.float64,
         )
-        if float(np.sum(np.abs(matched_weights))) > 0.0:
+
+        if gross_usd <= 0.0:
+            port_returns = np.zeros(t_obs, dtype=np.float64)
+            notes.append(
+                "Portfolio has zero gross exposure; modeled portfolio return series is identically zero."
+            )
+        elif matched_assets:
             port_returns = ret_mat @ matched_weights
+            if float(np.sum(np.abs(matched_weights))) <= 1e-15:
+                delta_neutral_matched = True
+                port_returns = np.zeros(t_obs, dtype=np.float64)
+                notes.append(
+                    "Matched positions net to zero common-factor exposure (delta-neutral book); "
+                    "modeled single-series price return is 0.0 (cross-venue basis, funding, and "
+                    "execution risk are not captured in single-series price VaR)."
+                )
         else:
-            notes.append("No position symbols matched return columns; using equal-weighted return proxy for VaR.")
+            var_proxy_used = True
+            notes.append(
+                "No position symbols matched return columns; using equal-weighted return proxy for VaR "
+                "(not decision-grade)."
+            )
             ew = np.full(p_assets, 1.0 / float(p_assets), dtype=np.float64)
             port_returns = ret_mat @ ew
+
+    coverage_ratio = (covered_gross_usd / gross_usd) if gross_usd > 0.0 else 1.0
+    if missing_return_assets:
+        notes.append(
+            f"Incomplete return coverage for VaR: {len(missing_return_assets)} held asset(s) missing "
+            f"return history ({', '.join(missing_return_assets)}); covered ${covered_gross_usd:,.2f} / "
+            f"${gross_usd:,.2f} ({coverage_ratio:.1%}), uncovered ${uncovered_gross_usd:,.2f}."
+        )
+    coverage_insufficient = bool(
+        gross_usd > 0.0 and (var_proxy_used or (bool(missing_return_assets) and coverage_ratio < min_cov))
+    )
+    decision_grade_var = not coverage_insufficient
 
     # 1. VaR / CVaR block + USD scaling
     var_cvar = compute_var_cvar(port_returns, alphas=(0.95, 0.99), seed=seed, n_mc=n_mc)
@@ -2095,6 +2199,11 @@ def portfolio_risk_dashboard(
         )
     if max_venue_conc > 0.65 and len(venue_shares) > 1:
         alerts.append(f"Elevated single-venue concentration ({max_venue_conc:.1%})")
+    if coverage_insufficient:
+        alerts.append(
+            f"Insufficient return coverage for VaR ({coverage_ratio:.1%} < {min_cov:.0%}); "
+            f"missing returns for {', '.join(missing_return_assets)} (${uncovered_gross_usd:,.2f} uncovered)"
+        )
 
     if not crisis["summary"]["all_survived"]:
         status = "CRITICAL"
@@ -2110,6 +2219,18 @@ def portfolio_risk_dashboard(
             "alerts": alerts,
             "notes": notes,
             "annualization_days": ANNUALIZATION_DAYS,
+            "return_coverage": {
+                "covered_gross_usd": covered_gross_usd,
+                "uncovered_gross_usd": uncovered_gross_usd,
+                "coverage_ratio": coverage_ratio,
+                "min_coverage_threshold": min_cov,
+                "matched_assets": matched_assets,
+                "missing_return_assets": missing_return_assets,
+                "var_proxy_used": var_proxy_used,
+                "delta_neutral_matched": delta_neutral_matched,
+                "coverage_insufficient": coverage_insufficient,
+                "decision_grade_var": decision_grade_var,
+            },
             "portfolio_summary": {
                 "equity_usd": eq,
                 "gross_notional_usd": gross_usd,
@@ -2122,6 +2243,12 @@ def portfolio_risk_dashboard(
                 "max_single_asset_weight": max_single_w,
                 "venue_allocations": venue_shares,
                 "max_venue_concentration": max_venue_conc,
+                "covered_gross_usd": covered_gross_usd,
+                "uncovered_gross_usd": uncovered_gross_usd,
+                "coverage_ratio": coverage_ratio,
+                "missing_return_assets": missing_return_assets,
+                "coverage_insufficient": coverage_insufficient,
+                "decision_grade_var": decision_grade_var,
             },
             "var_cvar": var_cvar,
             "var_cvar_usd": var_cvar_usd,

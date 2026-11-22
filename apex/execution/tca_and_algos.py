@@ -115,10 +115,15 @@ def _sub_qty(a: float, b: float) -> float:
     return float(diff) if diff > 0 else 0.0
 
 
-def _validate_frames(frames: Sequence["BookFrame"]) -> None:
+def _validate_frames(
+    frames: Sequence["BookFrame"],
+    *,
+    require_single_venue: bool = True,
+) -> None:
     if not frames:
         raise ValueError("frames must be non-empty")
     prev_ts: Optional[int] = None
+    first_venue: Optional[str] = None
     for idx, frame in enumerate(frames):
         if not isinstance(frame, BookFrame):
             raise TypeError(f"frames[{idx}] must be a BookFrame, got {type(frame).__name__}")
@@ -127,6 +132,14 @@ def _validate_frames(frames: Sequence["BookFrame"]) -> None:
                 f"frames must be causally ordered (non-decreasing timestamp_ms): "
                 f"frames[{idx}].timestamp_ms={frame.timestamp_ms} < {prev_ts}"
             )
+        if require_single_venue:
+            if first_venue is None:
+                first_venue = frame.venue
+            elif frame.venue != first_venue:
+                raise ValueError(
+                    f"mixed venues in single-venue frame sequence: "
+                    f"frames[0].venue={first_venue!r} != frames[{idx}].venue={frame.venue!r}"
+                )
         prev_ts = frame.timestamp_ms
 
 
@@ -1075,6 +1088,11 @@ def _evaluate_passive_interval_fill(
     order_type: str,
 ) -> Optional[FillEvent]:
     """Evaluate passive fill during ``(prev_frame, curr_frame]`` without lookahead."""
+    if prev_frame.venue != curr_frame.venue:
+        raise ValueError(
+            f"mixed venues across passive interval: "
+            f"prev_frame.venue={prev_frame.venue!r} != curr_frame.venue={curr_frame.venue!r}"
+        )
     if curr_frame.is_crossed:
         return None
 
@@ -1109,8 +1127,8 @@ def _evaluate_passive_interval_fill(
         )
 
     if crossed_through:
-        cap = interval_vol if interval_vol > 0.0 else rest_qty
-        raw_fill = min(rest_qty, cap)
+        # Require realized interval volume; never assume 100% passive fill with 0 traded volume.
+        raw_fill = min(rest_qty, interval_vol) if interval_vol > 0.0 else 0.0
     elif traded_through:
         raw_fill = min(rest_qty, interval_vol) if interval_vol > 0.0 else 0.0
     elif touched:
@@ -1717,21 +1735,48 @@ def simulate_cross_venue_sor_twap(
 
 def _extract_fill_fields(fill: Any) -> Dict[str, Any]:
     if isinstance(fill, FillEvent):
+        qty = _require_non_negative("fill.qty", fill.qty)
+        px = _require_positive("fill.price", fill.price)
+        expected_notional = qty * px
+        notional = _require_non_negative("fill.notional_usd", fill.notional_usd)
+        if not math.isclose(notional, expected_notional, rel_tol=1e-6, abs_tol=1e-9):
+            raise ValueError(
+                f"fill.notional_usd ({notional}) is inconsistent with qty * price ({expected_notional})"
+            )
+        fee_usd = _require_finite("fill.fee_usd", fill.fee_usd)
+        frame_mid = None if fill.frame_mid is None else _require_positive("fill.frame_mid", fill.frame_mid)
+        touch_price = None if fill.touch_price is None else _require_positive("fill.touch_price", fill.touch_price)
         return {
-            "timestamp_ms": fill.timestamp_ms,
-            "qty": fill.qty,
-            "price": fill.price,
-            "notional_usd": fill.notional_usd,
-            "fee_usd": fill.fee_usd,
-            "liquidity": fill.liquidity,
-            "frame_mid": fill.frame_mid,
-            "touch_price": fill.touch_price,
+            "timestamp_ms": int(fill.timestamp_ms),
+            "qty": qty,
+            "price": px,
+            "notional_usd": notional,
+            "fee_usd": fee_usd,
+            "liquidity": str(fill.liquidity),
+            "frame_mid": frame_mid,
+            "touch_price": touch_price,
         }
     if isinstance(fill, Mapping):
         qty = _require_non_negative("fill.qty", fill["qty"])
         px = _require_positive("fill.price", fill["price"])
-        notional = float(fill.get("notional_usd", qty * px))
-        fee_usd = float(fill.get("fee_usd", notional * float(fill.get("fee_bp", 0.0)) / _BP_SCALE))
+        expected_notional = qty * px
+        if "notional_usd" in fill and fill["notional_usd"] is not None:
+            notional = _require_non_negative("fill.notional_usd", fill["notional_usd"])
+            if not math.isclose(notional, expected_notional, rel_tol=1e-6, abs_tol=1e-9):
+                raise ValueError(
+                    f"fill.notional_usd ({notional}) is inconsistent with qty * price ({expected_notional})"
+                )
+        else:
+            notional = expected_notional
+        if "fee_usd" in fill and fill["fee_usd"] is not None:
+            fee_usd = _require_finite("fill.fee_usd", fill["fee_usd"])
+        else:
+            fee_bp = _require_finite("fill.fee_bp", fill.get("fee_bp", 0.0))
+            fee_usd = notional * fee_bp / _BP_SCALE
+        frame_mid = None if fill.get("frame_mid") is None else _require_positive("fill.frame_mid", fill["frame_mid"])
+        touch_price = (
+            None if fill.get("touch_price") is None else _require_positive("fill.touch_price", fill["touch_price"])
+        )
         return {
             "timestamp_ms": int(fill.get("timestamp_ms", 0)),
             "qty": qty,
@@ -1739,8 +1784,8 @@ def _extract_fill_fields(fill: Any) -> Dict[str, Any]:
             "notional_usd": notional,
             "fee_usd": fee_usd,
             "liquidity": str(fill.get("liquidity", "taker")),
-            "frame_mid": None if fill.get("frame_mid") is None else float(fill["frame_mid"]),
-            "touch_price": None if fill.get("touch_price") is None else float(fill["touch_price"]),
+            "frame_mid": frame_mid,
+            "touch_price": touch_price,
         }
     raise TypeError(f"Unsupported fill entry type: {type(fill).__name__}")
 
@@ -2040,7 +2085,7 @@ def compare_execution_algos(
 
     markout_tape: List[BookFrame] = list(frames)
     if post_trade_frames:
-        _validate_frames(post_trade_frames)
+        _validate_frames(post_trade_frames, require_single_venue=False)
         if post_trade_frames[0].timestamp_ms < frames[-1].timestamp_ms:
             raise ValueError("post_trade_frames must start at or after frames[-1].timestamp_ms")
         markout_tape.extend(post_trade_frames)
