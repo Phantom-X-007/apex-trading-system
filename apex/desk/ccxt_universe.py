@@ -27,7 +27,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_EVEN
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_EVEN
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .. import venue_profiles as vp
@@ -203,6 +203,19 @@ class VenueTimeoutError(TimeoutError):
 
 
 # ------------------------------------------------------------------------------------------------ helpers
+def _finite_float(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _positive_float(value: Any) -> Optional[float]:
+    number = _finite_float(value)
+    return number if number is not None and number > 0.0 else None
+
+
 def _now_ms_default() -> int:
     return int(time.time() * 1000)
 
@@ -767,6 +780,10 @@ def _quantize_sig_figs(value: float, sig_figs: int, max_decimals: int = 6) -> st
     return format(q.normalize(), "f") if q != 0 else "0"
 
 
+class _CompleteOrderHistoryMiss(KeyError):
+    """The simulator checked its complete, unpaginated order history."""
+
+
 class FakeCcxtExchange:
     """Deterministic offline CCXT-compatible exchange simulator supporting multiple venues and fault injection.
 
@@ -1262,7 +1279,7 @@ class FakeCcxtExchange:
         for o in reversed(self._orders):
             if (id and o["id"] == id) or (cloid and o.get("clientOrderId") == cloid):
                 return copy.deepcopy(o)
-        raise KeyError(f"OrderNotFound: {cloid or id}")
+        raise _CompleteOrderHistoryMiss(f"OrderNotFound: {cloid or id}")
 
     def fetch_open_orders(self, symbol: Optional[str] = None, since: Optional[int] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         res_sym = self._resolve_symbol(symbol) if symbol else None
@@ -1426,9 +1443,13 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         self._boot_pending_cloids: set[str] = {
             str(rec["client_id"]) for rec in self.journal.pending_unknown(self.venue_name)
         }
-        for rec in self.journal.latest_by_id().values():
-            if rec.get("venue") == self.venue_name and rec.get("client_id") and rec.get("coin"):
-                self._cloid_symbol[str(rec["client_id"])] = self._resolve_symbol(str(rec["coin"]))
+        for (venue, cid), rec in self.journal.latest_by_id().items():
+            if venue != self.venue_name:
+                continue
+            if rec.get("symbol") or rec.get("coin"):
+                self._cloid_symbol[cid] = rec.get("symbol") or self._resolve_symbol(rec["coin"])
+            if rec.get("venue_order_id"):
+                self._cloid_venue_id[cid] = rec["venue_order_id"]
 
     # ---- safety walls (zero withdrawals, HL CCXT_QUIET, paper_only)
     def _apply_hyperliquid_quiet(self) -> None:
@@ -1564,18 +1585,23 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
             margin_currency=settle,
         )
 
-    def _map_order_lookup(self, client_id: str, order: Mapping[str, Any]) -> vs.OrderLookup:
+    def _map_order_lookup(
+        self, client_id: str, order: Mapping[str, Any],
+        prior_fill: float = 0.0, prior_avg: Optional[float] = None,
+    ) -> vs.OrderLookup:
         raw_status = str(order.get("status") or "").lower()
         filled = float(order.get("filled") or 0.0)
         avg_px_raw = order.get("average") if order.get("average") is not None else order.get("price")
         avg_px = float(avg_px_raw) if (avg_px_raw is not None and filled > 0) else None
-        vid = str(order["id"]) if order.get("id") is not None else None
+        if prior_fill > filled:
+            filled, avg_px = prior_fill, prior_avg
+        vid = str(order["id"]) if order.get("id") is not None else self._cloid_venue_id.get(client_id)
         if raw_status in ("closed", "filled"):
             st = "filled" if filled > 0 else "cancelled"
         elif raw_status in ("open", "partially_filled"):
             st = "open"
         elif raw_status in ("canceled", "cancelled", "expired"):
-            st = "filled" if (filled > 0 and float(order.get("remaining") or 0.0) <= 1e-12) else "cancelled"
+            st = "cancelled"
         elif raw_status == "rejected":
             st = "rejected"
         else:
@@ -1596,87 +1622,118 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         )
 
     def lookup(self, client_id: str) -> vs.OrderLookup:
-        """Dynamic capability lookup: fetchOrder -> fetchOpenOrders -> fetchClosedOrders -> fetchMyTrades."""
+        """Resolve by identity. A missing page or unverified client-ID lookup proves no absence."""
         cid = str(client_id)
+        rec = self.journal.latest_by_id().get((self.venue_name, cid), {})
         sym = self._cloid_symbol.get(cid)
-        vid = self._cloid_venue_id.get(cid)
-        saw_not_found = False
-        had_transport_err = False
-        last_err = ""
+        vid = self._cloid_venue_id.get(cid) or rec.get("venue_order_id")
+        prior_fill = float(rec.get("filled_qty") or 0.0)
+        prior_avg = rec.get("avg_px")
+        known_trades = dict(rec.get("trade_fills") or {})
+        direct_absence = False
+        detail = "order_state_not_confirmed"
 
-        # 1. fetch_order when supported/emulated
-        if self.has_capability("fetchOrder") != "unsupported" and hasattr(self.exchange, "fetch_order"):
+        def matches(row: Mapping[str, Any], order_key: str) -> bool:
+            row_symbol = row.get("symbol")
+            order_id = row.get(order_key)
+            if sym and row_symbol and sym != row_symbol:
+                return False
+            row_cid = str(row.get("clientOrderId") or "")
+            if row_cid and row_cid != cid:
+                return False
+            if vid and order_id:
+                return str(order_id) == vid
+            return row_cid == cid
+
+        fetch_order = self.has_capability("fetchOrder")
+        if fetch_order != "unsupported" and hasattr(self.exchange, "fetch_order"):
             try:
-                order = self.exchange.fetch_order(vid or cid, sym, {"clientOrderId": cid})
-                if isinstance(order, Mapping):
-                    return self._map_order_lookup(cid, order)
-            except KeyError:
-                saw_not_found = True
+                order = self.exchange.fetch_order(vid or cid, sym, {} if vid else {"clientOrderId": cid})
+                if isinstance(order, Mapping) and matches(order, "id"):
+                    found = self._map_order_lookup(cid, order, prior_fill, prior_avg)
+                    if found.status != "unknown":
+                        return found
+                    vid = found.venue_order_id or vid
+                    prior_fill, prior_avg = found.filled_qty, found.avg_px
             except Exception as e:
-                if "OrderNotFound" in type(e).__name__ or "not found" in str(e).lower():
-                    saw_not_found = True
-                else:
-                    had_transport_err = True
-                    last_err = f"{type(e).__name__}: {e}"
+                history_complete = isinstance(e, _CompleteOrderHistoryMiss)
+                order_not_found = any(cls.__name__ == "OrderNotFound" for cls in type(e).__mro__)
+                direct_absence = fetch_order == "supported" and (history_complete or bool(vid and order_not_found))
+                detail = f"{type(e).__name__}: {e}"
 
-        # 2. fetch_open_orders fallback
-        if self.has_capability("fetchOpenOrders") != "unsupported" and hasattr(self.exchange, "fetch_open_orders"):
+        for capability, method in (("fetchOpenOrders", "fetch_open_orders"),
+                                   ("fetchClosedOrders", "fetch_closed_orders")):
+            fetch = getattr(self.exchange, method, None)
+            if self.has_capability(capability) == "unsupported" or fetch is None:
+                continue
             try:
-                opens = self.exchange.fetch_open_orders(sym) or []
-                for o in opens:
-                    if isinstance(o, Mapping) and (str(o.get("clientOrderId") or "") == cid or (vid and str(o.get("id") or "") == vid)):
-                        return self._map_order_lookup(cid, o)
-                saw_not_found = True
+                for order in fetch(sym) or []:
+                    if isinstance(order, Mapping) and matches(order, "id"):
+                        found = self._map_order_lookup(cid, order, prior_fill, prior_avg)
+                        if found.status != "unknown":
+                            return found
+                        vid = found.venue_order_id or vid
+                        prior_fill, prior_avg = found.filled_qty, found.avg_px
             except Exception as e:
-                had_transport_err = True
-                last_err = f"{type(e).__name__}: {e}"
+                detail = f"{type(e).__name__}: {e}"
 
-        # 3. fetch_closed_orders fallback (critical for filled IOC orders on open_only venues)
-        if hasattr(self.exchange, "fetch_closed_orders") and self.has_capability("fetchClosedOrders") != "unsupported":
-            try:
-                closed = self.exchange.fetch_closed_orders(sym) or []
-                for o in closed:
-                    if isinstance(o, Mapping) and (str(o.get("clientOrderId") or "") == cid or (vid and str(o.get("id") or "") == vid)):
-                        return self._map_order_lookup(cid, o)
-                saw_not_found = True
-            except Exception as e:
-                had_transport_err = True
-                last_err = f"{type(e).__name__}: {e}"
-
-        # 4. fetch_my_trades fallback
+        # Accumulate stable trade IDs across pages and restarts before checking the wire quantity.
+        full_fill = False
         if self.has_capability("fetchMyTrades") != "unsupported" and hasattr(self.exchange, "fetch_my_trades"):
             try:
                 trades = self.exchange.fetch_my_trades(sym) or []
-                matched = [
-                    t for t in trades
-                    if isinstance(t, Mapping) and (str(t.get("clientOrderId") or "") == cid or (vid and str(t.get("order") or "") == vid))
-                ]
-                if matched:
-                    tot_qty = sum(float(t.get("amount") or 0.0) for t in matched)
-                    tot_val = sum(float(t.get("amount") or 0.0) * float(t.get("price") or 0.0) for t in matched)
-                    avg_px = (tot_val / tot_qty) if tot_qty > 0 else None
-                    return vs.OrderLookup(
-                        client_id=cid,
-                        status="filled",
-                        filled_qty=tot_qty,
-                        avg_px=avg_px,
-                        venue_order_id=str(matched[0].get("order") or vid or ""),
-                        detail="resolved_via_trades",
-                    )
-                saw_not_found = True
+                matched = [t for t in trades if isinstance(t, Mapping) and matches(t, "order")]
+                order_ids = {str(t["order"]) for t in matched if t.get("order")}
+                if matched and len(order_ids) <= 1:
+                    vid = next(iter(order_ids), vid)
+                    anonymous: List[Tuple[Decimal, Optional[Decimal]]] = []
+                    for trade in matched:
+                        amount = _positive_float(trade.get("amount"))
+                        if amount is None:
+                            continue
+                        price = _positive_float(trade.get("price"))
+                        if trade.get("id"):
+                            trade_id = str(trade["id"])
+                            fill = known_trades.setdefault(trade_id, [str(trade["amount"]), ""])
+                            if not fill[1] and price is not None:
+                                fill[1] = str(trade["price"])
+                        else:
+                            anonymous.append((Decimal(str(amount)), Decimal(str(price)) if price is not None else None))
+                    fills = [(Decimal(qty), Decimal(price) if price else None) for qty, price in known_trades.values()]
+                    total_qty = sum((qty for qty, _ in fills), Decimal(0))
+                    # An anonymous fill can duplicate an identified trade.
+                    largest = max(anonymous, key=lambda fill: fill[0], default=None)
+                    if largest is not None and largest[0] > total_qty:
+                        fills, total_qty = [largest], largest[0]
+                    if total_qty > 0 and float(total_qty) >= prior_fill:
+                        if all(price is not None for _, price in fills):
+                            total_value = sum(qty * price for qty, price in fills if price is not None)
+                            prior_avg = float(total_value / total_qty)
+                        elif float(total_qty) > prior_fill:
+                            prior_avg = None
+                        prior_fill = float(total_qty)
+                    sent_qty = rec.get("sent_qty")
+                    full_fill = sent_qty is not None and total_qty == Decimal(str(sent_qty)) > 0
+                    detail = "resolved_via_trades" if full_fill else "trade_history_mentions_order"
             except Exception as e:
-                had_transport_err = True
-                last_err = f"{type(e).__name__}: {e}"
+                detail = f"{type(e).__name__}: {e}"
 
-        if had_transport_err:
-            return vs.OrderLookup(client_id=cid, status="unknown", detail=last_err)
-        if saw_not_found:
-            return vs.OrderLookup(client_id=cid, status="not_found", detail="not_on_exchange")
-        return vs.OrderLookup(client_id=cid, status="unknown", detail="no_lookup_capability")
+        if full_fill:
+            status = "filled"
+        elif direct_absence:
+            status = "not_found"
+            detail = "authoritative_order_lookup_not_found"
+        else:
+            status = "partially_filled_unknown" if prior_fill > 0 else "unknown"
+        if vid:
+            self._cloid_venue_id[cid] = vid
+        return vs.OrderLookup(cid, status, prior_fill, prior_avg, vid, detail, trade_fills=known_trades or None)
 
     def open_orders(self) -> List[Dict[str, Any]]:
         self._require_capability("fetchOpenOrders")
-        raw = self.exchange.fetch_open_orders() or []
+        raw = self.exchange.fetch_open_orders()
+        if not isinstance(raw, list) or any(not isinstance(o, Mapping) for o in raw):
+            raise ValueError("expected an open-order list")
         return [scrub_sensitive_fields(o) for o in raw]
 
     def fills(self, since_ms: int) -> List[Dict[str, Any]]:
@@ -1699,8 +1756,11 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         sym = self._cloid_symbol.get(cid)
         vid = self._cloid_venue_id.get(cid)
         try:
-            res = self.exchange.cancel_order(vid or cid, sym, {"clientOrderId": cid})
-            lk = self._map_order_lookup(cid, res) if isinstance(res, Mapping) else vs.OrderLookup(client_id=cid, status="cancelled")
+            res = self.exchange.cancel_order(vid or cid, sym, {} if vid else {"clientOrderId": cid})
+            if not isinstance(res, Mapping):
+                return False
+            rec = self.journal.latest_by_id().get((self.venue_name, cid), {})
+            lk = self._map_order_lookup(cid, res, float(rec.get("filled_qty") or 0.0), rec.get("avg_px"))
             self.journal.record_outcome(
                 self.venue_name,
                 cid,
@@ -1709,13 +1769,16 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
                 avg_px=lk.avg_px,
                 detail="cancelled_by_adapter",
                 now_ms=self._clock_fn(),
+                venue_order_id=lk.venue_order_id or vid,
+                trade_fills=rec.get("trade_fills"),
             )
-            self._boot_pending_cloids.discard(cid)
+            if lk.status not in self.journal.PENDING:
+                self._boot_pending_cloids.discard(cid)
             return lk.status in ("cancelled", "filled")
         except Exception:
             return False
 
-    def _quantize_order_boundary(self, symbol: str, qty: float, limit_px: float) -> Tuple[str, str, float, float]:
+    def _quantize_order_boundary(self, symbol: str, side: str, qty: float, limit_px: float) -> Tuple[str, str, float]:
         """GROUND_TRUTH §0.2: ALWAYS round via exchange.price_to_precision & amount_to_precision."""
         if not hasattr(self.exchange, "price_to_precision") or not hasattr(self.exchange, "amount_to_precision"):
             raise VenueCapabilityError(
@@ -1725,14 +1788,39 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         qty_str = str(self.exchange.amount_to_precision(symbol, qty))
         try:
             px_dec = Decimal(px_str)
+            bound = Decimal(str(limit_px))
             qty_dec = Decimal(qty_str)
         except InvalidOperation as e:
             raise ValueError(f"{self.venue_name}: non-decimal precision output px={px_str!r}, qty={qty_str!r}") from e
-        if not px_dec.is_finite() or px_dec <= 0:
+        if not px_dec.is_finite() or px_dec <= 0 or not bound.is_finite() or bound <= 0:
             raise ValueError(f"{self.venue_name}: invalid rounded price {px_str!r}")
         if not qty_dec.is_finite() or qty_dec < 0:
             raise ValueError(f"{self.venue_name}: invalid rounded qty {qty_str!r}")
-        return px_str, qty_str, float(px_dec), float(qty_dec)
+        buy = side == "buy"
+        if (buy and px_dec > bound) or (not buy and px_dec < bound):
+            market = (getattr(self.exchange, "markets", None) or {}).get(symbol, {})
+            precision = (market.get("precision") or {}).get("price")
+            simulated = getattr(self.exchange, "_sim_markets", {}).get(symbol)
+            mode = getattr(self.exchange, "precisionMode", None)
+            # CCXT precision modes: decimal places (2), significant digits (3), tick size (4).
+            if simulated is not None and simulated.sig_figs is not None:
+                step = Decimal(10) ** max(bound.adjusted() - simulated.sig_figs + 1, -6)
+            elif precision is None:
+                raise ValueError("precision cannot preserve limit price bound")
+            elif mode == 3:
+                step = Decimal(10) ** (bound.adjusted() - int(precision) + 1)
+            elif mode == 2:
+                step = Decimal(10) ** -int(precision)
+            else:
+                step = Decimal(str(precision))
+            if not step.is_finite() or step <= 0:
+                raise ValueError("precision cannot preserve limit price bound")
+            candidate = _quantize_to_step(bound, step, ROUND_FLOOR if buy else ROUND_CEILING)
+            px_str = str(self.exchange.price_to_precision(symbol, candidate))
+            px_dec = Decimal(px_str)
+            if not px_dec.is_finite() or px_dec <= 0 or (buy and px_dec > bound) or (not buy and px_dec < bound):
+                raise ValueError("precision cannot preserve limit price bound")
+        return px_str, qty_str, float(qty_dec)
 
     def submit(
         self,
@@ -1742,6 +1830,8 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         qty: float,
         limit_px: float,
         reduce_only: bool,
+        *,
+        tif: Optional[str] = None,
     ) -> vs.OrderLookup:
         """MultiVenueAdapter.submit enforcing paper_only/allow_live, VenueHealth, precision, and SentJournal V02."""
         # 1. Paper-only & zero-withdrawal authorization wall (fail closed before anything else).
@@ -1764,47 +1854,47 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         if cid in self._boot_pending_cloids or cid in self._submitted_in_process:
             return vs.OrderLookup(client_id=cid, status="rejected", detail="unknown_outcome_lookup_required")
 
-        latest = self.journal.latest_by_id().get((self.venue_name, cid))
-        direct_call = latest is None
-        if not direct_call:
-            st = str(latest.get("status") or "unknown")
-            if st == "unknown":
-                return vs.OrderLookup(client_id=cid, status="rejected", detail="unknown_outcome_lookup_required")
-            if st in self.journal.TERMINAL_FILLED:
-                return vs.OrderLookup(client_id=cid, status="rejected", detail=f"already_{st}")
-            if st in self.journal.TERMINAL_CLOSED:
-                return vs.OrderLookup(client_id=cid, status="rejected", detail=f"id_already_used_{st}_use_new_leg_suffix")
-            # st == "intent" written just prior in this process by venue_spine.submit_idempotent
+        records = self.journal.latest_by_id()
+        latest = records.get((self.venue_name, cid))
+        # A bare intent may come from the generic submit_idempotent wrapper immediately before this call.
+        if latest is not None and (latest.get("status") != "intent" or "sent_qty" in latest):
+            allowed, reason = self._journal_can_submit(cid)
+            if not allowed:
+                return vs.OrderLookup(client_id=cid, status="rejected", detail=reason)
 
-        # 6. Resolve symbol & round strictly via exchange precision methods (GROUND_TRUTH §0.2).
+        if not reduce_only and any(
+            venue == self.venue_name and other_cid != cid and rec.get("status") in self.journal.PENDING
+            for (venue, other_cid), rec in records.items()
+        ):
+            return vs.OrderLookup(client_id=cid, status="rejected", detail="unknown_outcome_lookup_required")
+
         sym = self._resolve_symbol(coin)
-        px_str, qty_str, q_px, q_qty = self._quantize_order_boundary(sym, qty, limit_px)
+        side = str(side).lower()
+        if side not in ("buy", "sell"):
+            return vs.OrderLookup(client_id=cid, status="rejected", detail="invalid_order_side")
+        try:
+            px_str, qty_str, q_qty = self._quantize_order_boundary(sym, side, qty, limit_px)
+        except (ValueError, InvalidOperation) as e:
+            return vs.OrderLookup(client_id=cid, status="rejected", detail=str(e))
         if q_qty <= 0.0:
-            lk = vs.OrderLookup(client_id=cid, status="rejected", detail="qty_rounded_to_zero")
-            if not direct_call:
-                self.journal.record_outcome(self.venue_name, cid, lk.status, detail=lk.detail, now_ms=self._clock_fn())
-            return lk
+            return vs.OrderLookup(client_id=cid, status="rejected", detail="qty_rounded_to_zero")
 
         self._cloid_symbol[cid] = sym
         self._submitted_in_process.add(cid)
 
-        # 7. Persist pre-send intent BEFORE create_order if called directly (submit_idempotent writes it before calling).
-        if direct_call:
-            self.journal.record_intent(
-                self.venue_name,
-                cid,
-                coin,
-                side,
-                q_qty,
-                reduce_only,
-                now_ms=self._clock_fn(),
-            )
+        # Persist the resolved instrument and exact wire quantity before calling create_order.
+        self.journal.record_intent(
+            self.venue_name, cid, coin, side, q_qty, reduce_only,
+            now_ms=self._clock_fn(), symbol=sym, wire_qty=qty_str,
+        )
 
         # 8. Build venue-specific params (including CCXT_QUIET on Hyperliquid).
         params: Dict[str, Any] = {
             "clientOrderId": cid,
             "reduceOnly": bool(reduce_only),
         }
+        if tif is not None:
+            params["timeInForce"] = tif
         if self.venue_name == "hyperliquid":
             self._apply_hyperliquid_quiet()
             params["cloid"] = cid
@@ -1814,7 +1904,7 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
             params["text"] = cid
 
         try:
-            raw = self.exchange.create_order(sym, "limit", str(side).lower(), qty_str, px_str, params)
+            raw = self.exchange.create_order(sym, "limit", side, qty_str, px_str, params)
         except VenueRateLimitError as e:
             self.rate_limiter.record_429(e.retry_after_ms)
             self.set_health(vs.VenueHealth.DEGRADED, f"rate_limited_429: {e}")
@@ -1838,16 +1928,11 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
 
         self.rate_limiter.record_success()
         lk = self._map_order_lookup(cid, raw if isinstance(raw, Mapping) else {})
-        if direct_call:
-            self.journal.record_outcome(
-                self.venue_name,
-                cid,
-                lk.status,
-                filled_qty=lk.filled_qty,
-                avg_px=lk.avg_px,
-                detail=lk.detail or f"px={px_str},qty={qty_str}",
-                now_ms=self._clock_fn(),
-            )
+        self.journal.record_outcome(
+            self.venue_name, cid, lk.status, filled_qty=lk.filled_qty, avg_px=lk.avg_px,
+            detail=lk.detail or f"px={px_str},qty={qty_str}", now_ms=self._clock_fn(),
+            venue_order_id=lk.venue_order_id,
+        )
         return lk
 
     def submit_order(
@@ -1859,6 +1944,8 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         limit_px: float,
         reduce_only: bool = False,
         leg: str = "",
+        *,
+        tif: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[vs.OrderLookup]]:
         """High-level idempotent submit wrapper safe for any CCXT venue (even with plain SentJournal)."""
         self._assert_order_submission_authorized()
@@ -1872,35 +1959,19 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         if cid in self._boot_pending_cloids or cid in self._submitted_in_process:
             return False, "unknown_outcome_lookup_required", None
 
-        self.journal.record_intent(self.venue_name, cid, coin, side, qty, reduce_only, now_ms=self._clock_fn())
         try:
-            res = self.submit(cid, coin, side, qty, limit_px, reduce_only)
+            res = self.submit(cid, coin, side, qty, limit_px, reduce_only, tif=tif)
         except Exception as e:
-            self.journal.record_outcome(
-                self.venue_name,
-                cid,
-                "unknown",
-                detail=f"{type(e).__name__}: {e}",
-                now_ms=self._clock_fn(),
-            )
             return False, f"submit_uncertain_{type(e).__name__}", None
-
-        self.journal.record_outcome(
-            self.venue_name,
-            cid,
-            res.status,
-            filled_qty=res.filled_qty,
-            avg_px=res.avg_px,
-            detail=res.detail,
-            now_ms=self._clock_fn(),
-        )
+        if res.detail == "unknown_outcome_lookup_required":
+            return False, res.detail, None
         return res.status in ("filled", "open"), res.status, res
 
     def reconcile_unknown(self) -> List[vs.OrderLookup]:
         """Resolve all pending/unknown client IDs on this venue via lookup() before any retry."""
         resolved = vs.reconcile_unknown(self, self.journal)
         for lk in resolved:
-            if lk.status != "unknown":
+            if lk.status not in self.journal.PENDING:
                 self._boot_pending_cloids.discard(lk.client_id)
         return resolved
 
@@ -1908,58 +1979,102 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         """HALT venue: block all new openings and cancel own resting open orders."""
         self.set_health(vs.VenueHealth.HALTED, reason)
         cancelled: List[str] = []
-        if self.has_capability("fetchOpenOrders") != "unsupported" and self.has_capability("cancelOrder") != "unsupported":
-            for o in self.open_orders():
-                cid = str(o.get("clientOrderId") or o.get("id") or "")
+        errors: List[str] = []
+        for order in self._open_orders_for_emergency(errors, "enumerate_open_orders") or []:
+            cid = str(order.get("clientOrderId") or order.get("id") or "")
+            if cid and order.get("id"):
+                self._cloid_venue_id[cid] = str(order["id"])
+            if cid and order.get("symbol"):
+                self._cloid_symbol[cid] = str(order["symbol"])
+            try:
                 if cid and self.cancel(cid):
                     cancelled.append(cid)
+                else:
+                    errors.append(f"cancel_not_confirmed:{cid or 'missing_order_id'}")
+            except Exception as e:
+                errors.append(f"cancel:{cid}:{type(e).__name__}:{e}")
         return {
             "venue": self.venue_name,
             "health": self._health.value,
             "reason": reason,
             "cancelled": cancelled,
+            "errors": errors,
         }
 
+    def _positions_for_flatten(self, errors: List[str], phase: str) -> Optional[List[Dict[str, Any]]]:
+        try:
+            self._require_capability("fetchPositions")
+            positions = self.exchange.fetch_positions()
+            if not isinstance(positions, list):
+                raise ValueError("expected a position list")
+            held = []
+            for position in positions:
+                qty = float(position["contracts"])
+                if not math.isfinite(qty) or (qty != 0.0 and not position.get("symbol")):
+                    raise ValueError("position has invalid contracts or missing symbol")
+                if qty != 0.0:
+                    held.append(position)
+            return held
+        except Exception as e:
+            errors.append(f"{phase}:{type(e).__name__}:{e}")
+            return None
+
     def flatten(self, reason: str) -> Dict[str, Any]:
-        """FLATTEN venue: HALT openings, cancel resting orders, and submit reduce-only closes for all positions."""
+        """Submit reduce-only IOC closes, then verify positions and working orders independently."""
         halt_info = self.halt(reason)
+        errors = halt_info["errors"]
         closed: List[Dict[str, Any]] = []
-        unclosed: List[str] = []
-        if self.has_capability("fetchPositions") != "unsupported" and hasattr(self.exchange, "fetch_positions"):
-            positions = self.exchange.fetch_positions() or []
-            for idx, p in enumerate(positions):
-                if not isinstance(p, Mapping):
-                    continue
-                contracts = float(p.get("contracts") or 0.0)
-                if contracts <= 1e-12:
-                    continue
-                sym = str(p.get("symbol") or "")
-                side_p = str(p.get("side") or "").lower()
-                close_side = "sell" if side_p == "long" else "buy"
-                mark = float(p.get("markPrice") or p.get("entryPrice") or 0.0)
-                if mark <= 0.0:
-                    unclosed.append(sym)
-                    continue
-                # Aggressive marketable limit (5% slip cap) for emergency reduce-only close
+        positions = self._positions_for_flatten(errors, "enumerate_positions")
+        cycle_id = self.journal.close_cycle_id(self.venue_name) if positions else ""
+        for idx, position in enumerate(positions or []):
+            sym = str(position["symbol"])
+            contracts = abs(float(position["contracts"]))
+            side = str(position.get("side") or "").lower()
+            try:
+                mark = float(position.get("markPrice") or position.get("entryPrice") or 0.0)
+                if not math.isfinite(mark) or mark <= 0.0 or side not in ("long", "short"):
+                    raise ValueError("position lacks an executable mark or direction")
+                close_side = "sell" if side == "long" else "buy"
                 limit_px = mark * (0.95 if close_side == "sell" else 1.05)
-                ok, st, lk = self.submit_order(
-                    cycle_id=f"flatten-{self._clock_fn()}",
-                    coin=sym,
-                    side=close_side,
-                    qty=contracts,
-                    limit_px=limit_px,
-                    reduce_only=True,
-                    leg=f"flt-{idx}",
+                ok, status, lookup = self.submit_order(
+                    cycle_id, sym, close_side, contracts, limit_px, reduce_only=True, leg=f"flt-{idx}", tif="IOC",
                 )
-                if ok and lk is not None:
-                    closed.append({"symbol": sym, "status": st, "filled_qty": lk.filled_qty, "client_id": lk.client_id})
+                if lookup is not None and (ok or lookup.filled_qty > 0):
+                    closed.append({"symbol": sym, "status": status, "filled_qty": lookup.filled_qty,
+                                   "client_id": lookup.client_id})
                 else:
-                    unclosed.append(sym)
+                    errors.append(f"close:{sym}:{status}")
+            except Exception as e:
+                errors.append(f"close:{sym}:{type(e).__name__}:{e}")
+
+        remaining = self._positions_for_flatten(errors, "verify_positions")
+        open_orders = self._open_orders_for_emergency(errors, "verify_open_orders")
+        residual = None if remaining is None else []
+        for position in remaining or []:
+            sym = str(position["symbol"])
+            contracts = abs(float(position["contracts"]))
+            reported_notional = _finite_float(position.get("notional"))
+            notional = abs(reported_notional) if reported_notional else None
+            if notional is None:
+                mark = _positive_float(position.get("markPrice"))
+                market = (getattr(self.exchange, "markets", None) or {}).get(sym, {})
+                ct_size = _positive_float(position.get("contractSize")) or _positive_float(market.get("contractSize"))
+                if mark is not None and ct_size is not None:
+                    notional = contracts * ct_size * mark
+            residual.append({"symbol": sym, "side": position.get("side"), "contracts": contracts,
+                             "notional_usd": notional})
         return {
             **halt_info,
             "closed": closed,
-            "unclosed": unclosed,
-            "flattened": len(unclosed) == 0,
+            "unclosed": sorted({position["symbol"] for position in residual or []}),
+            "remaining_positions": residual,
+            "remaining_notional_usd": (
+                sum(position["notional_usd"] for position in residual)
+                if residual is not None and all(position["notional_usd"] is not None for position in residual)
+                else None
+            ),
+            "open_order_count": len(open_orders) if open_orders is not None else None,
+            "flattened": remaining == [] and open_orders == [],
         }
 
     # ---- read-only market data & wallet telemetry
@@ -1974,14 +2089,15 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
             raise VenueCapabilityError(f"{self.venue_name}: L2 order book unsupported")
 
         recv_ms = self._clock_fn()
-        event_ms = int(book.get("timestamp") or recv_ms)
+        exchange_ts = _positive_float(book.get("timestamp"))
+        event_ms = int(exchange_ts) if exchange_ts is not None else None
         bids = list(book.get("bids") or [])
         asks = list(book.get("asks") or [])
         best_bid = float(bids[0][0]) if bids else 0.0
         best_ask = float(asks[0][0]) if asks else 0.0
-        age_ms = recv_ms - event_ms
+        age_ms = recv_ms - event_ms if event_ms is not None else None
 
-        stale = age_ms > self.max_book_age_ms
+        stale = age_ms is not None and age_ms > self.max_book_age_ms
         crossed = best_bid <= 0.0 or best_ask <= 0.0 or best_bid >= best_ask
         if stale:
             self.set_health(vs.VenueHealth.DEGRADED, f"stale_book_age_ms={age_ms}")
@@ -1992,6 +2108,8 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
             "venue": self.venue_name,
             "symbol": sym,
             "event_ms": event_ms,
+            "exchange_ts_ms": event_ms,
+            "exchange_clock_verified": event_ms is not None,
             "recv_ms": recv_ms,
             "age_ms": age_ms,
             "best_bid": best_bid,
@@ -2018,25 +2136,39 @@ class UniversalCcxtAdapter(vs.MultiVenueAdapter):
         """Pure read-only fetch of balances, positions, and market marks for wallet aggregation."""
         self._require_capability("fetchBalance")
         bal = self.exchange.fetch_balance() or {}
-        positions: List[Dict[str, Any]] = []
+        raw_positions: List[Dict[str, Any]] = []
         if self.has_capability("fetchPositions") != "unsupported" and hasattr(self.exchange, "fetch_positions"):
-            positions = list(self.exchange.fetch_positions() or [])
+            raw_positions = list(self.exchange.fetch_positions() or [])
         info = bal.get("info") if isinstance(bal, Mapping) else {}
         user_abstraction = str(info.get("userAbstraction") or "") if isinstance(info, Mapping) else ""
         marks: Dict[str, float] = {}
-        for p in positions:
-            if isinstance(p, Mapping) and p.get("markPrice"):
-                base = _normalize_base_asset(str(p.get("symbol") or ""))
-                if base:
-                    marks[base] = float(p["markPrice"])
-        if hasattr(self.exchange, "_sim_markets"):
-            for sm in getattr(self.exchange, "_sim_markets").values():
-                marks.setdefault(sm.base, float(sm.mid))
+        positions: List[Dict[str, Any]] = []
+        markets = getattr(self.exchange, "markets", None) or {}
+        for position in raw_positions:
+            if not isinstance(position, Mapping):
+                continue
+            symbol = str(position.get("symbol") or "")
+            base = _normalize_base_asset(symbol)
+            vertical = _infer_position_vertical(self.venue_name, symbol, {**markets.get(symbol, {}), **position})
+            positions.append(scrub_sensitive_fields({**position, "vertical": vertical}))
+            if vertical == "option":
+                mark = _option_underlying_mark(position)
+            elif vertical != "future":
+                mark = _positive_float(position.get("markPrice"))
+            else:
+                continue
+            if base and mark is not None:
+                marks.setdefault(base, mark)
+        for sm in getattr(self.exchange, "_sim_markets", {}).values():
+            vertical = _infer_position_vertical(self.venue_name, sm.symbol, markets.get(sm.symbol, {}))
+            mark = _positive_float(sm.mid)
+            if vertical not in ("option", "future") and mark is not None:
+                marks.setdefault(sm.base, mark)
         return {
             "venue": self.venue_name,
             "health": self.health(),
             "balance": scrub_sensitive_fields(bal),
-            "positions": [scrub_sensitive_fields(p) for p in positions],
+            "positions": positions,
             "user_abstraction": user_abstraction,
             "marks": marks,
         }
@@ -2077,9 +2209,9 @@ class MultiVenueWalletAggregator:
             return float(price_overrides[c])
         if c in self.stablecoin_pegs:
             return float(self.stablecoin_pegs[c])
-        if c in venue_marks and venue_marks[c] > 0:
+        if _positive_float(venue_marks.get(c)) is not None:
             return float(venue_marks[c])
-        if c in global_marks and global_marks[c] > 0:
+        if _positive_float(global_marks.get(c)) is not None:
             return float(global_marks[c])
         return None
 
@@ -2100,7 +2232,7 @@ class MultiVenueWalletAggregator:
                 data = ad.read_wallet_raw()
                 raw_reads.append(data)
                 for base, px in data.get("marks", {}).items():
-                    if px > 0 and base not in global_marks:
+                    if _positive_float(px) is not None and base not in global_marks:
                         global_marks[base] = float(px)
             except Exception as e:
                 errors[ad.venue_name] = f"{type(e).__name__}: {e}"
@@ -2110,7 +2242,10 @@ class MultiVenueWalletAggregator:
         venue_snapshots: List[vs.VenueSnapshot] = []
         net_by_asset: Dict[str, float] = {}
         gross_by_asset: Dict[str, float] = {}
+        net_by_vertical: Dict[str, float] = {}
+        gross_by_vertical: Dict[str, float] = {}
         unpriced_assets: Dict[str, List[str]] = {}
+        unpriced_positions: Dict[str, List[str]] = {}
 
         for data in raw_reads:
             vname = str(data["venue"])
@@ -2125,6 +2260,7 @@ class MultiVenueWalletAggregator:
             useds = bal.get("used") if isinstance(bal.get("used"), Mapping) else {}
 
             balances_norm: Dict[str, Dict[str, float]] = {}
+            spot_usd: Dict[str, float] = {}
             equity_usd = 0.0
             free_usd = 0.0
             used_bal_usd = 0.0
@@ -2154,6 +2290,8 @@ class MultiVenueWalletAggregator:
                     "price_usd": round(px, 6),
                     "usd_value": round(val_usd, 2),
                 }
+                if cu not in self.stablecoin_pegs and val_usd != 0.0:
+                    spot_usd[cu] = val_usd
                 equity_usd += val_usd
                 free_usd += free_val
                 used_bal_usd += used_val
@@ -2164,37 +2302,48 @@ class MultiVenueWalletAggregator:
             venue_vertical_gross: Dict[str, float] = {}
             venue_vertical_net: Dict[str, float] = {}
 
-            # Non-stablecoin spot balances count toward the 'spot' vertical exposure.
-            for cu, binfo in balances_norm.items():
-                if cu not in USD_STABLECOINS and binfo["usd_value"] > 1e-6:
-                    venue_vertical_gross["spot"] = venue_vertical_gross.get("spot", 0.0) + abs(binfo["usd_value"])
-                    venue_vertical_net["spot"] = venue_vertical_net.get("spot", 0.0) + binfo["usd_value"]
+            def add_exposure(base: str, vertical: str, signed_usd: float) -> None:
+                venue_positions_usd[base] = venue_positions_usd.get(base, 0.0) + signed_usd
+                net_by_asset[base] = net_by_asset.get(base, 0.0) + signed_usd
+                gross_by_asset[base] = gross_by_asset.get(base, 0.0) + abs(signed_usd)
+                venue_vertical_gross[vertical] = venue_vertical_gross.get(vertical, 0.0) + abs(signed_usd)
+                venue_vertical_net[vertical] = venue_vertical_net.get(vertical, 0.0) + signed_usd
+                gross_by_vertical[vertical] = gross_by_vertical.get(vertical, 0.0) + abs(signed_usd)
+                net_by_vertical[vertical] = net_by_vertical.get(vertical, 0.0) + signed_usd
+
+            for base, signed_usd in spot_usd.items():
+                add_exposure(base, "spot", signed_usd)
 
             for p in positions:
                 if not isinstance(p, Mapping):
                     continue
-                contracts = abs(float(p.get("contracts") or 0.0))
+                signed_contracts = float(p.get("contracts") or 0.0)
+                contracts = abs(signed_contracts)
                 if contracts <= 1e-12:
                     continue
                 sym = str(p.get("symbol") or "")
                 base = _normalize_base_asset(sym)
                 ct_val = float(p.get("contractSize") or 1.0)
-                mark = float(p.get("markPrice") or vmarks.get(base) or global_marks.get(base) or 0.0)
-                raw_notional = float(p.get("notional") or (contracts * ct_val * mark))
-                side_p = str(p.get("side") or "long").lower()
+                mark = self._currency_price_usd(base, vmarks, global_marks, overrides)
                 vert = _infer_position_vertical(vname, sym, p)
-                if vert == "option" and p.get("delta") is not None:
-                    delta = float(p["delta"])
-                    # Long call (+delta) / short put (-(-delta)) -> signed exposure = sign(side) * delta * notional
-                    signed_ntl = (raw_notional * delta) if side_p == "long" else (-raw_notional * delta)
-                else:
-                    signed_ntl = raw_notional if side_p == "long" else -raw_notional
+                position_mark = _positive_float(p.get("markPrice"))
+                raw_notional = abs(float(p.get("notional") or contracts * ct_val * (
+                    position_mark or (mark if vert != "option" else None) or 0.0
+                )))
+                side = str(p.get("side") or ("short" if signed_contracts < 0 else "long")).lower()
+                sign = -1.0 if side == "short" else 1.0
 
-                venue_positions_usd[base] = venue_positions_usd.get(base, 0.0) + signed_ntl
-                net_by_asset[base] = net_by_asset.get(base, 0.0) + signed_ntl
-                gross_by_asset[base] = gross_by_asset.get(base, 0.0) + abs(signed_ntl)
-                venue_vertical_gross[vert] = venue_vertical_gross.get(vert, 0.0) + abs(signed_ntl)
-                venue_vertical_net[vert] = venue_vertical_net.get(vert, 0.0) + signed_ntl
+                if vert == "option":
+                    # First-order USD delta uses base units times the underlying USD mark.
+                    underlying_mark = _option_underlying_mark(p) or _positive_float(mark)
+                    delta = _finite_float(p.get("delta"))
+                    if underlying_mark is None or delta is None:
+                        unpriced_positions.setdefault(vname, []).append(sym)
+                    else:
+                        add_exposure(base, vert, sign * contracts * ct_val * underlying_mark * delta)
+                elif vert != "spot" or (base not in balances_norm and base not in self.stablecoin_pegs):
+                    # A spot position mirrored in wallet inventory has already been counted.
+                    add_exposure(base, vert, sign * raw_notional)
 
                 margin_asset = str(p.get("marginAsset") or "USD").upper()
                 margin_px = self._currency_price_usd(margin_asset, vmarks, global_marks, overrides) or 1.0
@@ -2206,7 +2355,7 @@ class MultiVenueWalletAggregator:
 
             margin_used_usd = max(used_bal_usd, pos_margin_usd)
             margin_use = (margin_used_usd / equity_usd) if equity_usd > 0 else (1.0 if margin_used_usd > 0 else 0.0)
-            gross_v = sum(abs(v) for v in venue_positions_usd.values())
+            gross_v = sum(venue_vertical_gross.values())
             net_v = sum(venue_positions_usd.values())
 
             per_venue[vname] = {
@@ -2247,8 +2396,8 @@ class MultiVenueWalletAggregator:
 
         exposure_by_vertical: Dict[str, Dict[str, float]] = {}
         for vert in ALL_VERTICALS:
-            vg = sum(pv.get("vertical_exposure_usd", {}).get(vert, {}).get("gross", 0.0) for pv in per_venue.values())
-            vn = sum(pv.get("vertical_exposure_usd", {}).get(vert, {}).get("net", 0.0) for pv in per_venue.values())
+            vg = gross_by_vertical.get(vert, 0.0)
+            vn = net_by_vertical.get(vert, 0.0)
             if abs(vg) > 1e-6 or abs(vn) > 1e-6:
                 exposure_by_vertical[vert] = {"gross_usd": round(vg, 2), "net_usd": round(vn, 2)}
 
@@ -2258,25 +2407,43 @@ class MultiVenueWalletAggregator:
             max_venue_margin_use=self.max_venue_margin_use,
         )
         risk_summary = risk_book.summarize(venue_snapshots)
+        total_gross = round(sum(gross_by_asset.values()), 2)
+        total_net = round(sum(net_by_asset.values()), 2)
+        net_by_asset_usd = {k: round(v, 2) for k, v in sorted(net_by_asset.items()) if abs(v) > 1e-6}
+        gross_by_asset_usd = {k: round(v, 2) for k, v in sorted(gross_by_asset.items()) if abs(v) > 1e-6}
+        # Use component gross before the risk book nets exposures by venue and asset.
+        risk_summary.update(total_gross_usd=total_gross, total_net_usd=total_net,
+                            gross_by_asset_usd=gross_by_asset_usd, net_by_asset_usd=net_by_asset_usd)
+        for venue, exposure in per_venue.items():
+            risk_summary["per_venue"][venue]["gross_usd"] = exposure["gross_exposure_usd"]
 
         result: Dict[str, Any] = {
             "venue_count": len(venue_snapshots),
             "total_equity_usd": round(total_equity_usd, 2),
             "total_margin_used_usd": round(total_margin_used_usd, 2),
-            "total_gross_exposure_usd": round(sum(gross_by_asset.values()), 2),
-            "total_net_exposure_usd": round(sum(net_by_asset.values()), 2),
+            "total_gross_exposure_usd": total_gross,
+            "total_net_exposure_usd": total_net,
             "venue_concentration_share": concentration_share,
             "max_venue_share_observed": round(max(concentration_share.values(), default=0.0), 4),
             "hhi_concentration": round(hhi, 4),
-            "net_exposure_by_asset_usd": {k: round(v, 2) for k, v in sorted(net_by_asset.items()) if abs(v) > 1e-6},
-            "gross_exposure_by_asset_usd": {k: round(v, 2) for k, v in sorted(gross_by_asset.items()) if abs(v) > 1e-6},
+            "net_exposure_by_asset_usd": net_by_asset_usd,
+            "gross_exposure_by_asset_usd": gross_by_asset_usd,
             "exposure_by_vertical_usd": exposure_by_vertical,
             "per_venue": per_venue,
             "risk_summary": risk_summary,
             "unpriced_assets": unpriced_assets,
+            "unpriced_positions": unpriced_positions,
             "errors": errors,
         }
         return scrub_sensitive_fields(result)
+
+
+def _option_underlying_mark(position: Mapping[str, Any]) -> Optional[float]:
+    for field_name in ("underlyingMarkPrice", "underlyingPrice", "indexPrice"):
+        mark = _positive_float(position.get(field_name))
+        if mark is not None:
+            return mark
+    return None
 
 
 def _infer_position_vertical(venue: str, symbol: str, pos: Mapping[str, Any]) -> str:
@@ -2284,10 +2451,14 @@ def _infer_position_vertical(venue: str, symbol: str, pos: Mapping[str, Any]) ->
     if explicit in ALL_VERTICALS:
         return explicit
     sym_u = str(symbol or "").upper()
-    if re.search(r"-[0-9]+-[CP]$", sym_u) or pos.get("delta") is not None:
+    market_type = pos.get("type")
+    if (pos.get("option") is True or market_type == "option"
+            or re.search(r"-[0-9.]+-[CP]$", sym_u) or pos.get("delta") is not None):
         return "option"
-    if re.search(r"-[0-9]{6}$", sym_u):
+    if pos.get("future") is True or market_type == "future" or re.search(r"-[0-9]{6}$", sym_u):
         return "future"
+    if pos.get("spot") is True or market_type == "spot":
+        return "spot"
     if venue in KNOWN_DEX_VENUES:
         return "dex"
     if ":" not in sym_u and "/" in sym_u:
@@ -2457,6 +2628,9 @@ def scan_cross_venue_quotes(
             book = ad.fetch_l2_book(coin, limit=limit)
         except Exception as e:
             excluded[ad.venue_name] = f"{type(e).__name__}: {e}"
+            continue
+        if not book["exchange_clock_verified"]:
+            excluded[ad.venue_name] = "exchange_clock_unverified"
             continue
         if book["stale"]:
             excluded[ad.venue_name] = f"stale_book_age_ms={book['age_ms']}"
@@ -2628,19 +2802,24 @@ def evaluate_live_readiness(
     # 8. Fresh, uncrossed L2 book & clock skew check (GROUND_TRUTH §0.2)
     try:
         book = adapter.fetch_l2_book(probe_symbol, limit=5)
-        skew_ms = abs(int(book["recv_ms"]) - int(book["event_ms"]))
-        book_ok = (not book["stale"]) and (not book["crossed"]) and (skew_ms <= int(max_clock_skew_ms))
+        event_ms = book["exchange_ts_ms"]
+        skew_ms = abs(book["recv_ms"] - event_ms) if event_ms is not None else None
+        book_ok = skew_ms is not None and not book["stale"] and not book["crossed"] and skew_ms <= max_clock_skew_ms
         checks["l2_freshness_and_clock"] = {
             "ok": book_ok,
             "symbol": book["symbol"],
             "age_ms": book["age_ms"],
             "abs_skew_ms": skew_ms,
+            "exchange_clock_verified": book["exchange_clock_verified"],
             "stale": book["stale"],
             "crossed": book["crossed"],
         }
-        if not book_ok:
+        if skew_ms is None:
+            blockers.append("l2_freshness_and_clock: exchange_clock_unverified (missing exchange timestamp)")
+        elif not book_ok:
             blockers.append(
-                f"l2_freshness_and_clock: stale={book['stale']} crossed={book['crossed']} abs_skew_ms={skew_ms}>{max_clock_skew_ms}"
+                f"l2_freshness_and_clock: stale={book['stale']} crossed={book['crossed']} "
+                f"abs_skew_ms={skew_ms} limit_ms={max_clock_skew_ms}"
             )
     except Exception as e:
         checks["l2_freshness_and_clock"] = {"ok": False, "detail": f"{type(e).__name__}: {e}"}

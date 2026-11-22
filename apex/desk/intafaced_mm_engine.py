@@ -32,6 +32,21 @@ def _is_finite_pos(x: float) -> bool:
     return isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0.0
 
 
+def _snapshot_price(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+
+
+def _invalid_bbo(bid: Optional[float], ask: Optional[float]) -> bool:
+    return (
+        (bid is not None and not _is_finite_pos(bid))
+        or (ask is not None and not _is_finite_pos(ask))
+        or (bid is not None and ask is not None and bid >= ask)
+    )
+
+
 def _is_finite_nonneg(x: float) -> bool:
     return isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) >= 0.0
 
@@ -764,9 +779,11 @@ class BetaHedgeOrder:
     symbol: str
     side: str  # "buy" or "sell"
     qty: float
-    notional_usd: float
+    notional_usd: Optional[float]
     hedge_type: str  # "cross_asset_beta" | "direct_inventory" | "flatten"
     reason: str
+    reduce_only: bool = False
+    requires_manual_or_fallback_mark: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -776,6 +793,8 @@ class BetaHedgeOrder:
             "notional_usd": _json_float(self.notional_usd, 4),
             "hedge_type": self.hedge_type,
             "reason": self.reason,
+            "reduce_only": self.reduce_only,
+            "requires_manual_or_fallback_mark": self.requires_manual_or_fallback_mark,
         }
 
 
@@ -825,6 +844,47 @@ class MultiAssetQuoteBatch:
             "current_equity_usd": _json_float(self.current_equity_usd, 4),
             "halt_reasons": list(self.halt_reasons),
         }
+
+
+class _FillBudget:
+    """Reserve USD risk for any subset of fills in one batch.
+
+    Per symbol, the extrema are inventory minus all sells and inventory plus all buys.
+    Worst gross sums the largest absolute endpoint of each symbol. Worst net uses the
+    sum of the low/high endpoints across symbols. No pending fill offsets another.
+    """
+
+    def __init__(self, config: MarketMakerConfig, notionals: Mapping[str, Decimal]):
+        self.low = dict(notionals)
+        self.high = self.low.copy()
+        self.worst_gross = sum(map(abs, self.low.values()), Decimal(0))
+        self.net_low = self.net_high = sum(self.low.values(), Decimal(0))
+        self.gross_limit = max(_dec(config.max_portfolio_gross_usd), self.worst_gross)
+        net_limit = _dec(config.max_portfolio_net_delta_usd)
+        self.net_floor = min(-net_limit, self.net_low)
+        self.net_ceiling = max(net_limit, self.net_high)
+
+    def qty_available(self, symbol: str, side: str, price: float, lot: float) -> float:
+        others = self.worst_gross - max(abs(self.low[symbol]), abs(self.high[symbol]))
+        gross_room = self.gross_limit - others
+        if side == "buy":
+            room = min(gross_room - self.high[symbol], self.net_ceiling - self.net_high)
+        else:
+            room = min(gross_room + self.low[symbol], self.net_low - self.net_floor)
+        lot_size = _dec(lot)
+        lots = (max(Decimal(0), room) / (_dec(price) * lot_size)).to_integral_value(rounding=ROUND_FLOOR)
+        return float(lots * lot_size)
+
+    def reserve(self, symbol: str, side: str, qty: float, price: float) -> None:
+        self.worst_gross -= max(abs(self.low[symbol]), abs(self.high[symbol]))
+        usd = _dec(qty) * _dec(price)
+        if side == "buy":
+            self.high[symbol] += usd
+            self.net_high += usd
+        else:
+            self.low[symbol] -= usd
+            self.net_low -= usd
+        self.worst_gross += max(abs(self.low[symbol]), abs(self.high[symbol]))
 
 
 class MultiAssetQuoter:
@@ -922,14 +982,15 @@ class MultiAssetQuoter:
         inventories: Mapping[str, float],
         *,
         force_flatten: bool = False,
+        _fill_budget: Optional[_FillBudget] = None,
     ) -> CrossAssetHedgeSignal:
         """Compute portfolio cross-asset beta hedge targets and direct idiosyncratic excess hedges."""
         syms = [s for s in self._symbols if s in mids and _is_finite_pos(float(mids[s]))]
         hedge_sym = self.config.primary_hedge_asset
-        if hedge_sym not in mids and syms:
+        if hedge_sym not in syms and syms:
             hedge_sym = syms[0]
 
-        h_mid = float(mids.get(hedge_sym, 1.0)) if hedge_sym in mids else 1.0
+        h_mid = float(mids[hedge_sym]) if hedge_sym in syms else 1.0
         h_ac = self._assets.get(hedge_sym)
         h_sig = float(sigmas.get(hedge_sym, (h_ac.default_vol_rel * h_mid) if h_ac else 0.0))
         h_vol_rel = (h_sig / h_mid) if (h_mid > 0.0 and h_sig > 0.0) else (h_ac.default_vol_rel if h_ac else 1e-4)
@@ -960,26 +1021,31 @@ class MultiAssetQuoter:
         orders: List[BetaHedgeOrder] = []
 
         if force_flatten:
-            for sym in syms:
-                q_i = float(inventories.get(sym, 0.0))
-                if abs(q_i) <= 0.0:
+            for sym, qty in sorted(inventories.items()):
+                q_i = float(qty)
+                if q_i == 0.0:
                     continue
-                ac_i = self._assets[sym]
-                s_px = float(mids[sym])
-                qty_flat = ia.round_qty_to_lot(abs(q_i), ac_i.lot_size)
-                if qty_flat <= 0.0:
-                    continue
-                side = "sell" if q_i > 0.0 else "buy"
-                orders.append(
-                    BetaHedgeOrder(
-                        symbol=sym,
-                        side=side,
-                        qty=qty_flat,
-                        notional_usd=qty_flat * s_px,
-                        hedge_type="flatten",
-                        reason="drawdown_flatten_close",
-                    )
-                )
+                asset = self._assets.get(sym)
+                mark = float(mids[sym]) if sym in syms else None
+                qty_flat = ia.round_qty_to_lot(abs(q_i), asset.lot_size) if asset is not None else 0.0
+                requires_fallback = mark is None or asset is None
+                if requires_fallback:
+                    reason = "drawdown_flatten_requires_manual_or_fallback_mark"
+                elif qty_flat == 0.0:
+                    reason = "drawdown_flatten_requires_lot_resolution"
+                else:
+                    reason = "drawdown_flatten_close"
+                close_qty = abs(q_i) if requires_fallback or qty_flat == 0.0 else qty_flat
+                orders.append(BetaHedgeOrder(
+                    symbol=sym,
+                    side="sell" if q_i > 0.0 else "buy",
+                    qty=close_qty,
+                    notional_usd=close_qty * mark if mark is not None else None,
+                    hedge_type="flatten",
+                    reason=reason,
+                    reduce_only=True,
+                    requires_manual_or_fallback_mark=requires_fallback,
+                ))
             return CrossAssetHedgeSignal(
                 hedge_asset=hedge_sym,
                 portfolio_beta_delta_usd=beta_delta_total,
@@ -994,53 +1060,46 @@ class MultiAssetQuoter:
         beta_band = float(self.config.portfolio_beta_hedge_band_usd)
         breached = False
 
-        # 1) Portfolio cross-asset beta hedge in primary liquid hedge asset
-        if hedge_sym in mids and abs(beta_delta_total) > beta_band and remaining_cap > 0.0:
-            breached = True
-            excess_usd = min(abs(beta_delta_total) - beta_band, remaining_cap)
-            ac_h = self._assets[hedge_sym]
-            qty_h = ia.round_qty_to_lot(excess_usd / h_mid, ac_h.lot_size)
-            ntl_h = qty_h * h_mid
-            if qty_h > 0.0 and ntl_h >= ac_h.min_notional:
-                side_h = "sell" if beta_delta_total > 0.0 else "buy"
-                orders.append(
-                    BetaHedgeOrder(
-                        symbol=hedge_sym,
-                        side=side_h,
-                        qty=qty_h,
-                        notional_usd=ntl_h,
-                        hedge_type="cross_asset_beta",
-                        reason=f"portfolio_beta_delta_breach_{side_h}",
-                    )
-                )
-                remaining_cap = max(0.0, remaining_cap - ntl_h)
-
-        # 2) Direct idiosyncratic excess hedge per asset beyond direct_hedge_band_usd
+        # Size direct reductions first. A reduction by fraction f removes f of its USD beta delta.
+        residual_beta = beta_delta_total
         for sym in syms:
-            if sym == hedge_sym and any(o.symbol == hedge_sym for o in orders):
-                continue
             ac_i = self._assets[sym]
             s_px = float(mids[sym])
             q_i = float(inventories.get(sym, 0.0))
             ntl_i = q_i * s_px
-            if abs(ntl_i) > ac_i.direct_hedge_band_usd and remaining_cap > 0.0:
-                breached = True
-                excess_i = min(abs(ntl_i) - ac_i.direct_hedge_band_usd, remaining_cap)
-                qty_i = ia.round_qty_to_lot(excess_i / s_px, ac_i.lot_size)
-                exec_ntl = qty_i * s_px
-                if qty_i > 0.0 and exec_ntl >= ac_i.min_notional:
-                    side_i = "sell" if ntl_i > 0.0 else "buy"
-                    orders.append(
-                        BetaHedgeOrder(
-                            symbol=sym,
-                            side=side_i,
-                            qty=qty_i,
-                            notional_usd=exec_ntl,
-                            hedge_type="direct_inventory",
-                            reason=f"direct_inventory_band_breach_{side_i}",
-                        )
-                    )
-                    remaining_cap = max(0.0, remaining_cap - exec_ntl)
+            if abs(ntl_i) <= ac_i.direct_hedge_band_usd or remaining_cap <= 0.0:
+                continue
+            breached = True
+            side = "sell" if ntl_i > 0.0 else "buy"
+            excess = min(abs(ntl_i) - ac_i.direct_hedge_band_usd, remaining_cap)
+            qty = ia.round_qty_to_lot(excess / s_px, ac_i.lot_size)
+            if _fill_budget is not None:
+                qty = min(qty, _fill_budget.qty_available(sym, side, s_px, ac_i.lot_size))
+            executed = qty * s_px
+            if qty > 0.0 and executed >= ac_i.min_notional:
+                orders.append(BetaHedgeOrder(
+                    sym, side, qty, executed, "direct_inventory", f"direct_inventory_band_breach_{side}",
+                    reduce_only=True,
+                ))
+                remaining_cap = max(0.0, remaining_cap - executed)
+                residual_beta -= per_asset_beta_equiv[sym] * (qty / abs(q_i))
+                if _fill_budget is not None:
+                    _fill_budget.reserve(sym, side, qty, s_px)
+
+        if hedge_sym in syms and abs(residual_beta) > beta_band and remaining_cap > 0.0:
+            breached = True
+            side = "sell" if residual_beta > 0.0 else "buy"
+            excess = min(abs(residual_beta) - beta_band, remaining_cap)
+            qty = ia.round_qty_to_lot(excess / h_mid, h_ac.lot_size)
+            if _fill_budget is not None:
+                qty = min(qty, _fill_budget.qty_available(hedge_sym, side, h_mid, h_ac.lot_size))
+            notional = qty * h_mid
+            if qty > 0.0 and notional >= h_ac.min_notional:
+                orders.append(BetaHedgeOrder(
+                    hedge_sym, side, qty, notional, "cross_asset_beta", f"portfolio_beta_delta_breach_{side}",
+                ))
+                if _fill_budget is not None:
+                    _fill_budget.reserve(hedge_sym, side, qty, h_mid)
 
         return CrossAssetHedgeSignal(
             hedge_asset=hedge_sym,
@@ -1096,9 +1155,9 @@ class MultiAssetQuoter:
         for sym in active_syms:
             st = market_state[sym]
             ac = self._assets[sym]
-            mid = float(st["mid"])
+            mid = _snapshot_price(st.get("mid"))
             ext_raw = st.get("external_mid", mid)
-            ext = mid if ext_raw is None else float(ext_raw)
+            ext = mid if ext_raw is None else _snapshot_price(ext_raw)
 
             mids[sym] = mid
             ext_mids[sym] = ext
@@ -1113,8 +1172,8 @@ class MultiAssetQuoter:
 
             bb = st.get("best_bid")
             ba = st.get("best_ask")
-            best_bids[sym] = None if bb is None else float(bb)
-            best_asks[sym] = None if ba is None else float(ba)
+            best_bids[sym] = None if bb is None else _snapshot_price(bb)
+            best_asks[sym] = None if ba is None else _snapshot_price(ba)
 
             if toxicity_overrides is not None and sym in toxicity_overrides:
                 tox_readings[sym] = toxicity_overrides[sym]
@@ -1144,17 +1203,21 @@ class MultiAssetQuoter:
 
         # Portfolio-level risk gate checks
         valid_mids = {s: m for s, m in mids.items() if _is_finite_pos(m)}
-        net_delta_usd = sum(float(inventories.get(s, 0.0)) * valid_mids[s] for s in valid_mids)
-        gross_usd = sum(abs(float(inventories.get(s, 0.0)) * valid_mids[s]) for s in valid_mids)
+        notionals = {sym: _dec(inventories.get(sym, 0.0)) * _dec(mark) for sym, mark in valid_mids.items()}
+        net_delta_usd = sum(notionals.values())
+        gross_usd = sum(map(abs, notionals.values()))
+        unmarked = sorted(sym for sym, qty in inventories.items() if float(qty) != 0.0 and sym not in valid_mids)
 
-        portfolio_gross_breach = gross_usd >= float(self.config.max_portfolio_gross_usd)
-        portfolio_long_delta_breach = net_delta_usd >= float(self.config.max_portfolio_net_delta_usd)
-        portfolio_short_delta_breach = net_delta_usd <= -float(self.config.max_portfolio_net_delta_usd)
+        portfolio_gross_breach = gross_usd >= _dec(self.config.max_portfolio_gross_usd)
+        portfolio_long_delta_breach = net_delta_usd >= _dec(self.config.max_portfolio_net_delta_usd)
+        portfolio_short_delta_breach = net_delta_usd <= -_dec(self.config.max_portfolio_net_delta_usd)
 
         if self._drawdown_halted:
             portfolio_mode = KillGateMode.FLATTEN
-        elif portfolio_gross_breach or portfolio_long_delta_breach or portfolio_short_delta_breach:
+        elif unmarked or portfolio_gross_breach or portfolio_long_delta_breach or portfolio_short_delta_breach:
             portfolio_mode = KillGateMode.REDUCE_ONLY
+            if unmarked:
+                halt_reasons.append("unmarked_inventory:" + ",".join(unmarked))
             if portfolio_gross_breach:
                 halt_reasons.append("portfolio_gross_cap_breach")
             if portfolio_long_delta_breach:
@@ -1165,8 +1228,17 @@ class MultiAssetQuoter:
             portfolio_mode = KillGateMode.NORMAL
 
         res_map = self.compute_reservation_prices(valid_mids, sigmas, inventories, ext_mids)
+        fill_budget = _FillBudget(self.config, notionals)
+        hedge_mids = valid_mids
+        if self._drawdown_halted:
+            hedge_mids = {
+                sym: mid for sym, mid in valid_mids.items()
+                if not _invalid_bbo(best_bids[sym], best_asks[sym])
+            }
+        elif unmarked:
+            hedge_mids = {}
         hedge_signal = self.compute_beta_hedge_signal(
-            valid_mids, sigmas, inventories, force_flatten=self._drawdown_halted
+            hedge_mids, sigmas, inventories, force_flatten=self._drawdown_halted, _fill_budget=fill_budget,
         )
 
         ladders: Dict[str, AssetQuoteLadder] = {}
@@ -1180,12 +1252,7 @@ class MultiAssetQuoter:
             ba = best_asks[sym]
 
             # Invalid market or crossed BBO -> fail-closed empty ladder
-            invalid_bbo = (
-                (bb is not None and not _is_finite_pos(bb))
-                or (ba is not None and not _is_finite_pos(ba))
-                or (bb is not None and ba is not None and bb >= ba)
-            )
-            if not _is_finite_pos(mid) or invalid_bbo:
+            if not _is_finite_pos(mid) or _invalid_bbo(bb, ba):
                 ladders[sym] = AssetQuoteLadder(
                     symbol=sym,
                     mid=mid if math.isfinite(mid) else 0.0,
@@ -1200,7 +1267,7 @@ class MultiAssetQuoter:
                     asks=(),
                     allow_bid=False,
                     allow_ask=False,
-                    kill_mode=KillGateMode.FLATTEN if self._drawdown_halted else KillGateMode.NORMAL,
+                    kill_mode=portfolio_mode,
                     toxicity=tox,
                     reasons=("invalid_or_crossed_book",),
                 )
@@ -1303,6 +1370,10 @@ class MultiAssetQuoter:
             basis_pad = float(self.config.basis_widen_mult) * abs(ext - mid)
             half_spread = max(floor_px, max(0.0, as_half + fee_px) * float(tox.spread_multiplier) + basis_pad)
 
+            if unmarked:
+                allow_bid = allow_ask = False
+                reasons.append("unmarked_portfolio_inventory")
+
             if not allow_bid and not allow_ask:
                 ladders[sym] = AssetQuoteLadder(
                     symbol=sym,
@@ -1381,13 +1452,16 @@ class MultiAssetQuoter:
                     if ba is not None and px_b >= ba:
                         continue
                     target_ntl = float(ac.base_quote_notional_usd) * float(sz_mults[k])
-                    raw_qty = min(target_ntl / px_b, bid_qty_budget)
+                    risk_px = mid if bid_reduce_only else max(mid, px_b)
+                    risk_qty = fill_budget.qty_available(sym, "buy", risk_px, ac.lot_size)
+                    raw_qty = min(target_ntl / px_b, bid_qty_budget, risk_qty)
                     qty_b = ia.round_qty_to_lot(raw_qty, ac.lot_size)
                     if qty_b <= 0.0:
                         continue
                     ntl_b = qty_b * px_b
                     if not bid_reduce_only and ntl_b < float(ac.min_notional):
                         continue
+                    fill_budget.reserve(sym, "buy", qty_b, risk_px)
                     bid_levels.append(
                         QuoteLevel(
                             level=k + 1,
@@ -1420,13 +1494,16 @@ class MultiAssetQuoter:
                     if bb is not None and px_a <= bb:
                         continue
                     target_ntl = float(ac.base_quote_notional_usd) * float(sz_mults[k])
-                    raw_qty = min(target_ntl / px_a, ask_qty_budget)
+                    risk_px = mid if ask_reduce_only else max(mid, px_a)
+                    risk_qty = fill_budget.qty_available(sym, "sell", risk_px, ac.lot_size)
+                    raw_qty = min(target_ntl / px_a, ask_qty_budget, risk_qty)
                     qty_a = ia.round_qty_to_lot(raw_qty, ac.lot_size)
                     if qty_a <= 0.0:
                         continue
                     ntl_a = qty_a * px_a
                     if not ask_reduce_only and ntl_a < float(ac.min_notional):
                         continue
+                    fill_budget.reserve(sym, "sell", qty_a, risk_px)
                     ask_levels.append(
                         QuoteLevel(
                             level=k + 1,
@@ -2273,8 +2350,10 @@ def run_house_mm_simulation(
                 if not _is_finite_pos(ref_mid):
                     continue
                 qty_h = float(ho.qty)
-                if ho.hedge_type == "flatten":
-                    # Clamp to actual post-fill inventory
+                if ho.reduce_only:
+                    if sym not in asset_map:
+                        continue
+                    # Maker fills may have changed the reducible amount since planning.
                     cur_q = positions.get(sym, 0.0)
                     if (ho.side == "sell" and cur_q <= 0.0) or (ho.side == "buy" and cur_q >= 0.0):
                         continue
