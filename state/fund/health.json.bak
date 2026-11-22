@@ -1,100 +1,172 @@
 {
-  "last_attempt": "2026-11-22T02:06:54+00:00",
+  "last_attempt": "2026-11-22T03:21:41+00:00",
   "last_ok": "2026-11-22T02:06:54+00:00",
-  "consecutive_errors": 0,
+  "consecutive_errors": 1,
   "reason": "ok",
   "failed_orders": 0,
   "equity": 103348.1,
-  "last_error": "2026-11-22T01:20:34+00:00",
+  "last_error": "2026-11-22T03:21:41+00:00",
   "error": "URLError(TimeoutError(10060, 'A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond', None, 10060, None))",
   "failed_steps": {
     "hl_core_exec": {
-      "at": "2026-11-22T02:16:34+00:00",
+      "at": "2026-11-22T03:28:15+00:00",
       "type": "RuntimeError",
-      "count": 12,
+      "count": 13,
       "net": true
     },
     "hl_books": {
-      "at": "2026-11-22T02:10:18+00:00",
+      "at": "2026-11-22T03:23:17+00:00",
       "type": "ConnectTimeout",
-      "count": 5,
+      "count": 6,
       "net": true
     },
     "stack": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_c": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_n": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_max": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_all": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_best": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_dyn": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_combo": {
-      "at": "2026-11-22T02:17:34+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_lab": {
-      "at": "2026-11-22T02:17:35+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "stack_core": {
-      "at": "2026-11-22T02:17:35+00:00",
+      "at": "2026-11-22T03:31:02+00:00",
       "type": "ConnectionError",
-      "count": 1,
+      "count": 2,
       "net": true
     },
     "ledger": {
-      "at": "2026-11-22T02:19:13+00:00",
+      "at": "2026-11-22T03:32:40+00:00",
+      "type": "RuntimeError",
+      "count": 2,
+      "net": true
+    },
+    "hl_outcomes": {
+      "at": "2026-11-22T03:39:20+00:00",
+      "type": "TimeoutError",
+      "count": 2,
+      "net": true
+    },
+    "hl_xyz": {
+      "at": "2026-11-22T03:40:56+00:00",
+      "type": "ConnectTimeout",
+      "count": 2,
+      "net": true
+    },
+    "hl_limits": {
+      "at": "2026-11-22T03:12:23+00:00",
       "type": "RuntimeError",
       "count": 1,
       "net": true
     },
-    "hl_outcomes": {
-      "at": "2026-11-22T02:26:01+00:00",
-      "type": "TimeoutError",
+    "stack_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
       "count": 1,
       "net": true
     },
-    "hl_xyz": {
-      "at": "2026-11-22T02:27:40+00:00",
-      "type": "ConnectTimeout",
+    "stack_c_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_n_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_max_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_all_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_best_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_dyn_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_combo_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_lab_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "stack_core_limits": {
+      "at": "2026-11-22T03:14:15+00:00",
+      "type": "ConnectionError",
+      "count": 1,
+      "net": true
+    },
+    "fund": {
+      "at": "2026-11-22T03:21:41+00:00",
+      "type": "URLError",
       "count": 1,
       "net": true
     }
@@ -106,19 +178,19 @@
   },
   "steps_s": {
     "beat": 0.03,
-    "hl_limits": 0.62,
-    "stack_limits": 2.22,
-    "stack_c_limits": 2.07,
-    "stack_n_limits": 1.81,
-    "stack_max_limits": 2.22,
+    "hl_limits": 352.34,
+    "stack_limits": 112.01,
+    "stack_c_limits": 0.01,
+    "stack_n_limits": 0.01,
+    "stack_max_limits": 0.01,
     "stack_max_1k_limits": 0.0,
-    "stack_all_limits": 2.13,
-    "stack_best_limits": 2.21,
-    "stack_dyn_limits": 2.34,
-    "stack_combo_limits": 2.45,
-    "stack_lab_limits": 1.88,
-    "stack_core_limits": 2.25,
-    "mainnet_quiet": 0.01,
+    "stack_all_limits": 0.01,
+    "stack_best_limits": 0.01,
+    "stack_dyn_limits": 0.01,
+    "stack_combo_limits": 0.01,
+    "stack_lab_limits": 0.01,
+    "stack_core_limits": 0.01,
+    "mainnet_quiet": 0.0,
     "fund": 1.48,
     "shadow": 0.0,
     "macro": 4.11,
