@@ -1,0 +1,735 @@
+"""Offline institutional test suite for APEX Wave 16B Engine #4:
+apex/fund/legacy_challenger_bridge.py (C283 Clone-Guard & Immutable Legacy Challenger Evidence Bridge).
+
+Covers:
+  1. Exact 0.99-correlated 4-clone trend cluster trap (`bayes_band`,
+     `chassis_robot_breakout`, `chassis_refined_gold`, `trend`):
+       - All 4 collapse into ONE connected component
+       - Naive combined weight 0.80 collapses strictly to <= 0.20 (exact Decimal)
+         under `canonical_winner`, `equal_split`, and `proportional` modes
+       - Exact Decimal ROUND_HALF_UP overshoot-free check on 3-way split (0.20 / 3)
+       - Raw Naive ENB vs Post-Clone-Guard True ENB via Jacobi eigendecomposition
+  2. Mandatory bit-for-bit Lookahead Shuffling Proof (`prefix_sha256` invariance)
+     on BOTH `detect_clone_clusters_causal` and `apply_clone_guard_bucket_caps`,
+     plus adversarial future correlation-flip & shuffled-label null control.
+  3. Strict pre-state-mutation rejection of unarrived, stale, duplicate,
+     non-monotonic, clock-inverted, clock-skewed, provisional, NaN, +/-Inf,
+     and bool timestamp/value observations.
+  4. Immutable SHA-256 `evidence_version` normalization & paired matched-exposure
+     legacy challenger vs control evaluation (`whale_exit`/C281, `llm_desk`/abstention,
+     `macro_shadow`/C33, `bayes_band`/C283, `core_turbo_30`/hl_core, all 13 streams).
+  5. Fail-closed `live=True` `PermissionError`, AST pure-stdlib & zero-I/O/network/
+     wall-clock purity check, and strict RFC-8259 (`allow_nan=False`) JSON verification.
+"""
+from __future__ import annotations
+
+import ast
+from decimal import Decimal
+import json
+import math
+from pathlib import Path
+import random
+import sys
+from typing import Dict, List
+
+import pytest
+
+from apex.fund import legacy_challenger_bridge as lcb
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ENGINE_PATH = REPO_ROOT / "apex" / "fund" / "legacy_challenger_bridge.py"
+
+ALLOWED_STDLIB_IMPORTS = frozenset({
+    "__future__",
+    "dataclasses",
+    "decimal",
+    "hashlib",
+    "json",
+    "math",
+    "random",
+    "typing",
+})
+
+FORBIDDEN_IMPORTS = frozenset({
+    "numpy",
+    "pandas",
+    "scipy",
+    "sklearn",
+    "torch",
+    "requests",
+    "httpx",
+    "aiohttp",
+    "urllib",
+    "http",
+    "socket",
+    "ssl",
+    "subprocess",
+    "os",
+    "pathlib",
+    "shutil",
+    "io",
+    "time",
+    "datetime",
+    "ccxt",
+    "web3",
+    "eth_account",
+    "hyperliquid",
+    "solana",
+    "solders",
+    "keyring",
+    "pickle",
+    "marshal",
+})
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact 0.99-Correlated 4-Clone Trend Cluster Trap & Exact Decimal Caps
+# ---------------------------------------------------------------------------
+class TestC283CloneGuardAndEnb:
+    def test_four_clone_trend_cluster_collapses_80pct_to_20pct_cap(self) -> None:
+        streams, naive_weights, decision_ts = lcb.build_nov2026_clone_trap_fixture(
+            n_days=70, seed=20261119
+        )
+        # Confirm naive weight across the 4 trend clones is 0.80 (80%)
+        trend_clones = ("bayes_band", "chassis_refined_gold", "chassis_robot_breakout", "trend")
+        naive_trend_sum = sum((naive_weights[m] for m in trend_clones), Decimal("0"))
+        assert naive_trend_sum == Decimal("0.800000")
+
+        det = lcb.detect_clone_clusters_causal(
+            streams,
+            clone_corr_threshold=0.85,
+            min_obs=10,
+            rolling_window=60,
+            decision_ts_ms=decision_ts,
+        )
+
+        # Verify all pairwise correlations inside the 4-clone cluster are in [0.98, 1.00]
+        assert len(det.clone_clusters) == 1
+        trend_cluster = det.clone_clusters[0]
+        assert trend_cluster.members == trend_clones
+        assert trend_cluster.is_clone_cluster is True
+        assert 0.98 <= trend_cluster.min_pair_corr <= 1.00
+        assert 0.98 <= trend_cluster.max_pair_corr <= 1.00
+
+        # Orthogonal sleeves must NOT merge into the trend cluster
+        for ortho in ("hl_core", "weekend_fade", "statarb_shadow", "xyz_orb"):
+            assert ortho not in trend_cluster.members
+            assert det.sleeve_to_cluster_id[ortho] != trend_cluster.cluster_id
+
+        # Test all 3 exact Decimal allocation modes: combined trend weight STRICTLY <= 0.20 (never 0.80!)
+        for mode in ("canonical_winner", "equal_split", "proportional"):
+            alloc = lcb.apply_clone_guard_bucket_caps(
+                naive_weights,
+                det,
+                max_cluster_weight=Decimal("0.20"),
+                allocation_mode=mode,
+            )
+            guarded_trend_sum = sum(
+                (abs(alloc.guarded_weights[m]) for m in trend_clones), Decimal("0")
+            )
+            assert guarded_trend_sum <= Decimal("0.200000"), f"Cap breached in {mode}: {guarded_trend_sum}"
+            assert guarded_trend_sum == Decimal("0.200000")
+            assert alloc.hidden_duplication_detected is True
+
+            # Orthogonal sleeves stay intact at 0.20 each
+            for ortho in ("hl_core", "weekend_fade", "statarb_shadow", "xyz_orb"):
+                assert alloc.guarded_weights[ortho] == Decimal("0.200000")
+
+            # Hidden duplication exposed via Jacobi ENB: true_enb strictly exceeds raw_naive_enb!
+            assert alloc.raw_naive_enb is not None
+            assert alloc.true_enb is not None
+            assert alloc.enb_gain is not None
+            assert alloc.raw_naive_enb < 3.0, f"Expected depressed naive ENB, got {alloc.raw_naive_enb}"
+            assert alloc.true_enb > alloc.raw_naive_enb + 1.5
+            assert alloc.true_enb >= 4.0
+
+        # Canonical winner mode concentrates 0.20 on the highest causal Sharpe clone and 0.00 on others
+        alloc_canon = lcb.apply_clone_guard_bucket_caps(
+            naive_weights, det, max_cluster_weight=0.20, allocation_mode="canonical_winner"
+        )
+        winner = trend_cluster.canonical_representative
+        assert alloc_canon.guarded_weights[winner] == Decimal("0.200000")
+        for m in trend_clones:
+            if m != winner:
+                assert alloc_canon.guarded_weights[m] == Decimal("0.000000")
+
+        # Equal split mode divides 0.20 evenly into 0.050000 each
+        alloc_eq = lcb.apply_clone_guard_bucket_caps(
+            naive_weights, det, max_cluster_weight=0.20, allocation_mode="equal_split"
+        )
+        for m in trend_clones:
+            assert alloc_eq.guarded_weights[m] == Decimal("0.050000")
+
+    def test_matched_vol_five_bucket_enb_recovers_near_five_bets(self) -> None:
+        # 5 equal-vol independent factors where factor 0 is duplicated 4x ->
+        # naive ENB collapses below 2.0 while post-clone-guard true ENB recovers near 5.0!
+        rng = random.Random(314159)
+        n = 120
+        factors = [[rng.gauss(0.0, 0.01) for _ in range(n)] for _ in range(5)]
+        series_map: Dict[str, List[float]] = {
+            "trend": [factors[0][i] + rng.gauss(0.0, 0.0005) for i in range(n)],
+            "bayes_band": [factors[0][i] + rng.gauss(0.0, 0.0005) for i in range(n)],
+            "chassis_robot_breakout": [factors[0][i] + rng.gauss(0.0, 0.0005) for i in range(n)],
+            "chassis_refined_gold": [factors[0][i] + rng.gauss(0.0, 0.0005) for i in range(n)],
+            "hl_core": factors[1],
+            "weekend_fade": factors[2],
+            "statarb_shadow": factors[3],
+            "xyz_orb": factors[4],
+        }
+        raw_w = {k: Decimal("0.20") for k in series_map}
+        det = lcb.detect_clone_clusters_causal(series_map, clone_corr_threshold=0.85, min_obs=10, rolling_window=120)
+        assert len(det.clone_clusters) == 1
+        assert len(det.clone_clusters[0].members) == 4
+
+        alloc = lcb.apply_clone_guard_bucket_caps(
+            raw_w, det, max_cluster_weight=Decimal("0.20"), allocation_mode="canonical_winner"
+        )
+        assert alloc.raw_naive_enb is not None and alloc.true_enb is not None
+        assert alloc.raw_naive_enb < 4.1
+        assert alloc.true_enb > alloc.raw_naive_enb + 0.5
+        assert alloc.true_enb >= 4.5
+
+    def test_single_linkage_clustering_and_plain_sequence_nan_rejection(self) -> None:
+        rng = random.Random(909)
+        n = 40
+        z1 = [rng.gauss(0.0, 0.01) for _ in range(n)]
+        z2 = [rng.gauss(0.0, 0.01) for _ in range(n)]
+        # A-B correlated ~0.92, B-C correlated ~0.92, A-C slightly lower -> single-linkage joins {A,B,C}
+        a = [z1[i] for i in range(n)]
+        b = [0.85 * z1[i] + 0.30 * z2[i] for i in range(n)]
+        c = [0.55 * z1[i] + 0.55 * z2[i] for i in range(n)]
+        d_bad: List[object] = [rng.gauss(0.0, 0.01) for _ in range(n)]
+        d_bad[5] = float("nan")
+        d_bad[6] = True
+
+        det = lcb.detect_clone_clusters_causal(
+            {"sleeve_a": a, "sleeve_b": b, "sleeve_c": c, "sleeve_bad": d_bad},
+            clone_corr_threshold=0.85,
+            min_obs=10,
+        )
+        assert len(det.clone_clusters) == 1
+        assert det.clone_clusters[0].members == ("sleeve_a", "sleeve_b", "sleeve_c")
+        # Both NaN and bool observations rejected cleanly BEFORE state mutation
+        bad_reasons = [r.reason_code for r in det.rejected_records if r.stream_id == "sleeve_bad"]
+        assert bad_reasons == ["NON_FINITE_OR_BOOL_VALUE", "NON_FINITE_OR_BOOL_VALUE"]
+
+    def test_exact_decimal_non_terminating_split_never_overshoots_cap(self) -> None:
+        # 3 clones splitting 0.20 -> 0.066667 * 3 would be 0.200001 under naive ROUND_HALF_UP;
+        # deterministic ULP trim guarantees exact sum == 0.200000 <= 0.20!
+        raw_w = {"c1": Decimal("0.20"), "c2": Decimal("0.20"), "c3": Decimal("0.20")}
+        alloc_eq = lcb.apply_clone_guard_bucket_caps(
+            raw_w,
+            [["c1", "c2", "c3"]],
+            max_cluster_weight=Decimal("0.20"),
+            allocation_mode="equal_split",
+        )
+        total = sum((abs(v) for v in alloc_eq.guarded_weights.values()), Decimal("0"))
+        assert total == Decimal("0.200000")
+        assert total <= Decimal("0.20")
+        assert alloc_eq.guarded_weights == {
+            "c1": Decimal("0.066667"),
+            "c2": Decimal("0.066667"),
+            "c3": Decimal("0.066666"),
+        }
+
+        # Risk-reduction-only water-filling: a clone with raw 0.02 is NEVER raised to 0.05
+        raw_asym = {"c1": Decimal("0.18"), "c2": Decimal("0.02"), "c3": Decimal("0.20"), "c4": Decimal("0.20")}
+        alloc_asym = lcb.apply_clone_guard_bucket_caps(
+            raw_asym,
+            [["c1", "c2", "c3", "c4"]],
+            max_cluster_weight=Decimal("0.20"),
+            allocation_mode="equal_split",
+        )
+        assert alloc_asym.guarded_weights["c2"] == Decimal("0.020000")
+        for k, w in alloc_asym.guarded_weights.items():
+            assert abs(w) <= abs(raw_asym[k])
+        assert sum((abs(v) for v in alloc_asym.guarded_weights.values()), Decimal("0")) == Decimal("0.200000")
+
+    def test_jacobi_eigendecomposition_and_enb_bounds(self) -> None:
+        # Perfectly orthogonal 4-asset identity covariance with equal weights -> exact ENB == 4.0
+        eye4 = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+        assert math.isclose(lcb.compute_meucci_enb([0.25, 0.25, 0.25, 0.25], eye4), 4.0, rel_tol=1e-9)
+
+        # Single active asset -> exact ENB == 1.0
+        assert math.isclose(lcb.compute_meucci_enb([0.20, 0.0, 0.0, 0.0], eye4), 1.0, rel_tol=1e-9)
+
+        # Zero allocation -> exact ENB == 0.0
+        assert lcb.compute_meucci_enb([0.0, 0.0, 0.0, 0.0], eye4) == 0.0
+
+        # 4 nearly identical clones (corr 0.995) with equal weights -> ENB collapses to ~1.0!
+        clone_cov = [[1.0 if i == j else 0.995 for j in range(4)] for i in range(4)]
+        enb_clones = lcb.compute_meucci_enb([0.20, 0.20, 0.20, 0.20], clone_cov)
+        assert 1.0 <= enb_clones <= 1.05
+
+        # Verify Jacobi reconstruction V * diag(lambda) * V^T == A
+        sym = [
+            [0.04, 0.035, 0.002],
+            [0.035, 0.042, -0.001],
+            [0.002, -0.001, 0.015],
+        ]
+        vals, vecs = lcb.jacobi_eigendecomposition(sym)
+        assert vals == sorted(vals, reverse=True)
+        for i in range(3):
+            for j in range(3):
+                recon = sum(vals[k] * vecs[k][i] * vecs[k][j] for k in range(3))
+                assert math.isclose(recon, sym[i][j], abs_tol=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# 2. Mandatory Lookahead Shuffling Proof (`prefix_sha256` Bit-for-Bit Invariance)
+# ---------------------------------------------------------------------------
+class TestLookaheadShufflingProof:
+    def test_bit_for_bit_prefix_invariance_and_shuffled_null_control(self) -> None:
+        streams, naive_weights, _ = lcb.build_nov2026_clone_trap_fixture(n_days=65, seed=777)
+
+        for mode in ("canonical_winner", "equal_split"):
+            proof = lcb.run_lookahead_shuffling_proof(
+                streams,
+                naive_weights,
+                clone_corr_threshold=0.85,
+                min_obs=10,
+                max_cluster_weight=Decimal("0.20"),
+                allocation_mode=mode,
+                seed=20261122,
+            )
+            assert proof.passed is True
+            assert proof.mismatches == 0
+            assert proof.checked_prefix_points >= 20
+            assert len(proof.baseline_prefix_sha256) == 64
+            assert proof.baseline_prefix_sha256 == proof.permuted_future_prefix_sha256
+            assert proof.baseline_prefix_sha256 == proof.adversarial_future_prefix_sha256
+            assert proof.shuffled_null_passed is True
+            assert proof.shuffled_null_clone_cluster_count == 0
+            assert proof.shuffled_null_max_clone_corr < 0.85
+
+
+# ---------------------------------------------------------------------------
+# 3. Pre-State-Mutation Rejection of Unarrived / Stale / Duplicate / NaN / Bool
+# ---------------------------------------------------------------------------
+class TestPreMutationCausalValidation:
+    def _base_stream(self, n: int = 12) -> tuple[lcb.NormalizedForwardStream, int]:
+        start = lcb.NOV2026_START_EPOCH_MS
+        obs = [
+            lcb.ForwardObservation(
+                stream_id="bayes_band",
+                bar_open_ts_ms=start + i * lcb.DAY_MS,
+                event_ts_ms=start + (i + 1) * lcb.DAY_MS,
+                arrival_ts_ms=start + (i + 1) * lcb.DAY_MS + 30_000,
+                gross_return=0.002 + 0.001 * ((i % 3) - 1),
+                cost_return=0.0002,
+                net_return=0.0018 + 0.001 * ((i % 3) - 1),
+                exposure=1.0,
+                turnover=0.2,
+                clock_skew_ms=50,
+                finalized=True,
+            )
+            for i in range(n)
+        ]
+        decision_ts = start + n * lcb.DAY_MS + 60_000
+        norm = lcb.normalize_legacy_forward_stream("bayes_band", obs, decision_ts_ms=decision_ts)
+        return norm, decision_ts
+
+    def test_invalid_records_rejected_before_state_mutation(self) -> None:
+        stream, decision_ts = self._base_stream(n=12)
+        orig_hash = stream.evidence_version
+        orig_count = len(stream.observations)
+        last_open = stream.observations[-1].bar_open_ts_ms
+        last_event = stream.observations[-1].event_ts_ms
+        next_open = last_event
+        next_event = next_open + lcb.DAY_MS
+        next_decision_ts = next_event + 60_000
+
+        poison_cases = [
+            (
+                "UNARRIVED_FUTURE_OBSERVATION",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_decision_ts + 1,  # 1ms after decision clock!
+                    "net_return": 0.01,
+                    "finalized": True,
+                },
+            ),
+            (
+                "DUPLICATE_TIMESTAMP",
+                {
+                    "bar_open_ts_ms": last_open,
+                    "event_ts_ms": last_event,
+                    "arrival_ts_ms": last_event + 30_000,
+                    "net_return": 0.99,  # attempt to overwrite existing bar
+                    "finalized": True,
+                },
+            ),
+            (
+                "NON_MONOTONIC_TIMESTAMP",
+                {
+                    "bar_open_ts_ms": last_open - 5 * lcb.DAY_MS + 1000,
+                    "event_ts_ms": last_event - 5 * lcb.DAY_MS + 1000,
+                    "arrival_ts_ms": last_event - 5 * lcb.DAY_MS + 2000,
+                    "net_return": 0.01,
+                    "finalized": True,
+                },
+            ),
+            (
+                "CAUSAL_CLOCK_VIOLATION",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_event - 1,  # arrival before bar close
+                    "net_return": 0.01,
+                    "finalized": True,
+                },
+            ),
+            (
+                "CLOCK_SKEW_EXCEEDED",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_event + 1000,
+                    "net_return": 0.01,
+                    "clock_skew_ms": lcb.MAX_CLOCK_SKEW_MS + 1,
+                    "finalized": True,
+                },
+            ),
+            (
+                "INVALID_TIMESTAMP",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": True,  # bool-as-int trap!
+                    "arrival_ts_ms": next_event + 1000,
+                    "net_return": 0.01,
+                    "finalized": True,
+                },
+            ),
+            (
+                "NON_FINITE_OR_BOOL_VALUE",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_event + 1000,
+                    "net_return": float("nan"),
+                    "finalized": True,
+                },
+            ),
+            (
+                "NON_FINITE_OR_BOOL_VALUE",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_event + 1000,
+                    "net_return": float("inf"),
+                    "finalized": True,
+                },
+            ),
+            (
+                "NON_FINITE_OR_BOOL_VALUE",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_event + 1000,
+                    "net_return": True,  # bool-as-float trap!
+                    "finalized": True,
+                },
+            ),
+            (
+                "PROVISIONAL_UNCLOSED_BAR",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_event + 1000,
+                    "net_return": 0.005,
+                    "finalized": False,
+                },
+            ),
+            (
+                "INVALID_EXECUTION_COST",
+                {
+                    "bar_open_ts_ms": next_open,
+                    "event_ts_ms": next_event,
+                    "arrival_ts_ms": next_event + 1000,
+                    "gross_return": 0.001,
+                    "cost_return": 0.0005,
+                    "net_return": 0.005,  # net > gross mid-fill fabrication!
+                    "finalized": True,
+                },
+            ),
+        ]
+
+        for expected_code, bad_rec in poison_cases:
+            after, rej = lcb.ingest_legacy_observation(
+                stream, bad_rec, decision_ts_ms=next_decision_ts
+            )
+            assert rej is not None, f"Expected rejection {expected_code}"
+            assert rej.reason_code == expected_code
+            # Ironclad pre-state-mutation guarantee: stream is completely untouched
+            assert after is stream
+            assert after.evidence_version == orig_hash
+            assert len(after.observations) == orig_count
+            assert lcb.verify_stream_evidence_version(after) is True
+
+    def test_stale_sleeve_quarantined_fail_closed_to_zero_weight(self) -> None:
+        streams, naive_weights, decision_ts = lcb.build_nov2026_clone_trap_fixture(n_days=30, seed=42)
+        # Drop last 4 bars from `xyz_orb` so its latest arrival is > 48h old at decision_ts
+        streams["xyz_orb"] = streams["xyz_orb"][:-4]
+
+        det = lcb.detect_clone_clusters_causal(
+            streams,
+            clone_corr_threshold=0.85,
+            min_obs=10,
+            decision_ts_ms=decision_ts,
+            max_data_age_ms=lcb.MAX_DATA_AGE_MS,
+        )
+        assert "xyz_orb" in det.stale_sleeves
+        assert "xyz_orb" not in det.active_sleeve_ids
+
+        alloc = lcb.apply_clone_guard_bucket_caps(
+            naive_weights,
+            det,
+            max_cluster_weight=Decimal("0.20"),
+            allocation_mode="canonical_winner",
+        )
+        assert "xyz_orb" in alloc.quarantined_stale_sleeves
+        assert alloc.guarded_weights["xyz_orb"] == Decimal("0.000000")
+
+
+# ---------------------------------------------------------------------------
+# 4. Matched Challenger vs Control Evaluation & Immutable SHA-256 Evidence Bridge
+# ---------------------------------------------------------------------------
+class TestLegacyChallengerEvidenceBridge:
+    def test_all_13_canonical_legacy_streams_registered_with_matched_controls(self) -> None:
+        expected_streams = {
+            "hl_core",
+            "bayes_band",
+            "chassis_robot_breakout",
+            "chassis_refined_gold",
+            "core_turbo_30",
+            "whale_exit",
+            "xyz_orb",
+            "statarb_shadow",
+            "outcome_taker",
+            "llm_desk",
+            "kronos_fwd",
+            "estate_shadow",
+            "macro_shadow",
+        }
+        assert expected_streams.issubset(set(lcb.CANONICAL_LEGACY_STREAMS.keys()))
+        assert lcb.CANONICAL_LEGACY_STREAMS["whale_exit"].matched_control_id == "c281_half_cut_control"
+        assert lcb.CANONICAL_LEGACY_STREAMS["llm_desk"].matched_control_id == "llm_abstention_control"
+        assert lcb.CANONICAL_LEGACY_STREAMS["macro_shadow"].matched_control_id == "c33_macro_control"
+        for clone in ("bayes_band", "chassis_robot_breakout", "chassis_refined_gold"):
+            assert (
+                lcb.CANONICAL_LEGACY_STREAMS[clone].matched_control_id
+                == "c283_clone_guarded_trend_bucket"
+            )
+
+    def test_matched_challenger_vs_control_and_sha256_immutability(self) -> None:
+        n_days = 90
+        start = lcb.NOV2026_START_EPOCH_MS
+        rng = random.Random(28199)
+
+        chal_obs: List[lcb.ForwardObservation] = []
+        ctrl_obs: List[lcb.ForwardObservation] = []
+        for i in range(n_days):
+            b_open = start + i * lcb.DAY_MS
+            ev = b_open + lcb.DAY_MS
+            arr = ev + 10_000
+            common = rng.gauss(0.0, 0.008)
+            ctrl_r = 0.0002 + common
+            # Challenger delivers real uncorrelated alpha + lower drawdown at 2x exposure
+            chal_r_1x = 0.0022 + 0.50 * common + rng.gauss(0.0, 0.003)
+            chal_cost = 0.0002
+            chal_obs.append(
+                lcb.ForwardObservation(
+                    stream_id="whale_exit",
+                    bar_open_ts_ms=b_open,
+                    event_ts_ms=ev,
+                    arrival_ts_ms=arr,
+                    gross_return=2.0 * chal_r_1x + chal_cost,
+                    cost_return=chal_cost,
+                    net_return=2.0 * chal_r_1x,
+                    exposure=2.0,
+                    turnover=0.25,
+                    finalized=True,
+                )
+            )
+            ctrl_obs.append(
+                lcb.ForwardObservation(
+                    stream_id="c281_half_cut_control",
+                    bar_open_ts_ms=b_open,
+                    event_ts_ms=ev,
+                    arrival_ts_ms=arr,
+                    gross_return=ctrl_r + 0.0001,
+                    cost_return=0.0001,
+                    net_return=ctrl_r,
+                    exposure=1.0,
+                    turnover=0.10,
+                    finalized=True,
+                )
+            )
+
+        decision_ts = start + n_days * lcb.DAY_MS + 60_000
+        norm_chal = lcb.normalize_legacy_forward_stream("whale_exit", chal_obs, decision_ts_ms=decision_ts)
+        norm_ctrl = lcb.normalize_legacy_forward_stream(
+            "c281_half_cut_control", ctrl_obs, decision_ts_ms=decision_ts
+        )
+
+        assert lcb.verify_stream_evidence_version(norm_chal) is True
+        assert lcb.verify_stream_evidence_version(norm_ctrl) is True
+        assert len(norm_chal.evidence_version) == 64
+
+        ev1 = lcb.evaluate_legacy_challenger_vs_control(
+            norm_chal, norm_ctrl, decision_ts_ms=decision_ts
+        )
+        ev2 = lcb.evaluate_legacy_challenger_vs_control(
+            norm_chal, norm_ctrl, decision_ts_ms=decision_ts
+        )
+        # Bit-for-bit deterministic SHA-256 evidence version
+        assert ev1.evidence_version == ev2.evidence_version
+        assert len(ev1.evidence_version) == 64
+        # Matched-exposure scaling divides 2x challenger down to 1x control exposure!
+        assert math.isclose(ev1.exposure_match_scale, 0.5, rel_tol=1e-9)
+        assert ev1.overlap_bars == n_days
+        assert ev1.net_sharpe_delta > 0.0
+        assert ev1.turnover_delta == pytest.approx(0.15, abs=1e-6)
+        assert ev1.verdict == "GRADUATION_CANDIDATE_ADVISORY"
+        assert ev1.graduation_ready is True
+        assert ev1.advisory_only is True
+        assert ev1.live_order_capable is False
+        assert ev1.execution_mode == "PAPER_SHADOW_ONLY"
+        assert ev1.fee_schedule_verified is False
+
+        # Single-bar tamper changes both stream evidence_version and paired evidence_version!
+        tampered_obs = list(chal_obs)
+        t0 = tampered_obs[10]
+        tampered_obs[10] = lcb.ForwardObservation(
+            stream_id=t0.stream_id,
+            bar_open_ts_ms=t0.bar_open_ts_ms,
+            event_ts_ms=t0.event_ts_ms,
+            arrival_ts_ms=t0.arrival_ts_ms,
+            gross_return=t0.gross_return + 0.0001,
+            cost_return=t0.cost_return,
+            net_return=t0.net_return + 0.0001,
+            exposure=t0.exposure,
+            turnover=t0.turnover,
+            finalized=True,
+        )
+        norm_tampered = lcb.normalize_legacy_forward_stream(
+            "whale_exit", tampered_obs, decision_ts_ms=decision_ts
+        )
+        ev_tampered = lcb.evaluate_legacy_challenger_vs_control(
+            norm_tampered, norm_ctrl, decision_ts_ms=decision_ts
+        )
+        assert norm_tampered.evidence_version != norm_chal.evidence_version
+        assert ev_tampered.evidence_version != ev1.evidence_version
+
+        # Stale stream fails closed cleanly
+        stale_decision_ts = decision_ts + lcb.MAX_DATA_AGE_MS + 10_000
+        ev_stale = lcb.evaluate_legacy_challenger_vs_control(
+            chal_obs, ctrl_obs, decision_ts_ms=stale_decision_ts
+        )
+        assert ev_stale.verdict == "FAIL_CLOSED_STALE_OR_EMPTY"
+        assert ev_stale.graduation_ready is False
+
+    def test_end_to_end_summary_reproduces_clone_trap_and_strict_rfc8259_json(self) -> None:
+        summary = lcb.build_legacy_challenger_bridge_summary()
+        assert summary["execution_mode"] == "PAPER_SHADOW_ONLY"
+        assert summary["live_order_capable"] is False
+        assert summary["fee_schedule_verified"] is False
+        assert summary["advisory_only"] is True
+        assert summary["is_live_data"] is False
+        assert summary["live_claims"] is False
+        assert summary["provenance_tier"] == "OFFLINE_CERTIFICATION_PREVIEW"
+
+        trap = summary["clone_trap_reproduction"]
+        assert trap["naive_trend_bucket_weight"] == "0.800000"
+        assert Decimal(trap["post_guard_canonical_trend_bucket_weight"]) <= Decimal("0.200000")
+        assert Decimal(trap["post_guard_equal_split_trend_bucket_weight"]) <= Decimal("0.200000")
+        assert trap["true_enb_canonical"] > trap["raw_naive_enb"]
+        assert trap["true_enb_equal_split"] > trap["raw_naive_enb"]
+        assert summary["lookahead_shuffling_proof"]["passed"] is True
+        assert len(summary["summary_sha256"]) == 64
+
+        evals_by_id = {e["challenger_id"]: e for e in summary["legacy_challenger_evaluations"]}
+        assert evals_by_id["chassis_robot_breakout"]["verdict"] == "CLONE_REDUNDANT_WITH_CONTROL"
+        assert evals_by_id["chassis_robot_breakout"]["overlap_correlation"] >= 0.98
+        assert evals_by_id["whale_exit"]["control_id"] == "c281_half_cut_control"
+        assert evals_by_id["whale_exit"]["verdict"] == "INSUFFICIENT_FORWARD_EVIDENCE"
+        assert evals_by_id["llm_desk"]["control_id"] == "llm_abstention_control"
+        assert evals_by_id["macro_shadow"]["control_id"] == "c33_macro_control"
+
+        # Strict RFC-8259 serialization (allow_nan=False) round-trips cleanly
+        raw_json = lcb.dumps_strict_json(summary)
+        parsed = json.loads(raw_json)
+        assert parsed["summary_sha256"] == summary["summary_sha256"]
+        assert "NaN" not in raw_json and "Infinity" not in raw_json
+
+        # Ensure NaN raises ValueError in strict serializer
+        with pytest.raises(ValueError):
+            lcb.dumps_strict_json({"bad": float("nan")})
+
+
+# ---------------------------------------------------------------------------
+# 5. Constitutional `live=True` PermissionError & AST Pure-Stdlib Audit
+# ---------------------------------------------------------------------------
+class TestConstitutionalSafetyAndAstPurity:
+    def test_live_true_raises_permission_error_everywhere(self) -> None:
+        assert lcb.EXECUTION_MODE == "PAPER_SHADOW_ONLY"
+        assert lcb.LIVE_ORDER_CAPABLE is False
+        assert lcb.FEE_SCHEDULE_VERIFIED is False
+
+        with pytest.raises(PermissionError):
+            lcb.CloneGuardBridgeConfig(live=True)
+        with pytest.raises(PermissionError):
+            lcb.CloneGuardBridgeConfig(live_order_capable=True)
+        with pytest.raises(PermissionError):
+            lcb.CloneGuardBridgeConfig(execution_mode="LIVE_MAINNET")
+        with pytest.raises(PermissionError):
+            lcb.detect_clone_clusters_causal({}, live=True)
+        with pytest.raises(PermissionError):
+            lcb.apply_clone_guard_bucket_caps({}, [], live=True)
+        with pytest.raises(PermissionError):
+            lcb.normalize_legacy_forward_stream("hl_core", [], decision_ts_ms=1000, live=True)
+        with pytest.raises(PermissionError):
+            lcb.evaluate_legacy_challenger_vs_control([], [], decision_ts_ms=1000, live=True)
+        with pytest.raises(PermissionError):
+            lcb.run_lookahead_shuffling_proof(live=True)
+        with pytest.raises(PermissionError):
+            lcb.build_legacy_challenger_bridge_summary(live=True)
+
+        # Non-bool truthy values also fail closed with PermissionError
+        with pytest.raises(PermissionError):
+            lcb.build_legacy_challenger_bridge_summary(live="yes")  # type: ignore[arg-type]
+
+    def test_ast_pure_stdlib_zero_network_zero_io_zero_wall_clock(self) -> None:
+        assert ENGINE_PATH.is_file()
+        src = ENGINE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(ENGINE_PATH))
+        stdlib_names = set(sys.stdlib_module_names)
+
+        imported_roots = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top not in FORBIDDEN_IMPORTS, f"Forbidden import {alias.name}"
+                    assert top in stdlib_names, f"Non-stdlib import {alias.name}"
+                    imported_roots.add(top)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, "Relative imports forbidden in standalone pure-stdlib engine"
+                assert node.module is not None
+                top = node.module.split(".")[0]
+                assert not node.module.startswith("apex.live"), f"Forbidden live import {node.module}"
+                assert top not in FORBIDDEN_IMPORTS, f"Forbidden import-from {node.module}"
+                assert top in stdlib_names, f"Non-stdlib import-from {node.module}"
+                imported_roots.add(top)
+
+        assert imported_roots <= ALLOWED_STDLIB_IMPORTS
+
+        forbidden_calls = {"open", "eval", "exec", "__import__", "compile", "input"}
+        forbidden_attrs = {"now", "utcnow", "today", "time", "monotonic", "system", "popen", "urlopen", "request"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    assert node.func.id not in forbidden_calls, f"Forbidden builtin call {node.func.id}"
+                elif isinstance(node.func, ast.Attribute):
+                    assert node.func.attr not in forbidden_attrs, f"Forbidden attribute call .{node.func.attr}()"
