@@ -697,4 +697,3 @@ def test_drawdown_hard_stop_triggers_automatic_flatten_and_future_causality(tmp_
 
     for a, b in zip(res_a, res_b):
         assert a.to_dict() == b.to_dict()
-
