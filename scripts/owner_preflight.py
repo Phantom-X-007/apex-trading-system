@@ -64,6 +64,11 @@ def inspect_ledger(root: Path, today: Optional[date] = None) -> Dict[str, Any]:
                     if b not in books:
                         books.append(b)
             if row.get("kind") in ("register", "registry") or row.get("type") == "register":
+                ch = row.get("change") if isinstance(row.get("change"), dict) else None
+                if ch and isinstance(ch.get("add_books"), dict):
+                    for b in sorted(ch["add_books"]):
+                        if b not in books:
+                            books.append(b)
                 b = str(row.get("book") or row.get("name") or "").strip()
                 if b and b not in books:
                     books.append(b)

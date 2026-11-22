@@ -14,7 +14,7 @@
    Never kept (2026-11-18 review): /reports/ pages, always the PC's (offline: the "can't reach the PC" page). The home-screen app
    opens /?t=<token> (the manifest's start_url), so that page is kept like any other: it is what opens offline. A 401 or 403 from the
    PC (a link that was revoked) deletes whatever was kept for that address, so the phone stops showing it. */
-const SHELL = "apex-shell-v11";
+const SHELL = "apex-shell-v12";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
@@ -74,7 +74,7 @@ self.addEventListener("fetch", (e) => {
     return;
   }
   if (url.pathname.startsWith("/static/") || url.pathname.startsWith("/v2/")) {
-    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|terminal)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
+    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
       if (code) {                                                  // the app's own code at an address that can change: the PC first

@@ -135,6 +135,33 @@
 .tier-card ul { margin: 4px 0 0; padding-left: 18px; color: var(--text2); font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
 
 .arb-pos { color: var(--acid); font-weight: 600; }
+.depth-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--raise);
+  border: 1px solid var(--line2);
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+.depth-host {
+  position: relative;
+  width: 100%;
+  background: #070907;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.port-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.hm-tbl td.hm-hi { background: rgba(214, 251, 62, 0.22); }
+.hm-tbl td.hm-up { background: rgba(214, 251, 62, 0.09); }
+.hm-tbl td.hm-dn { background: rgba(255, 138, 148, 0.10); }
+.hm-tbl td.hm-lo { background: rgba(255, 79, 94, 0.24); }
 .mm-badge {
   display: inline-flex;
   align-items: center;

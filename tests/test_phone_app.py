@@ -19,7 +19,7 @@ def test_sw_caches_v2_assets_and_evicts_old_shell():
     info = PD.check_sw_v2_support(SW)
     assert info["ok"] is True
     assert info["caches_v2"] is True
-    assert info["shell"] == "apex-shell-v11"
+    assert info["shell"] == "apex-shell-v12"
 
 
 def test_v2_index_manifest_sets_start_v2():
