@@ -1048,11 +1048,51 @@ PAGES.risk = {
       : `<div class="muted small">Reading which runner this money trades…</div>`;
     const flags = (o.flags || []).length ? `<div class="small">In force now: ${o.flags.map((f) => pill(`${f.flag} · ${runnerLabel(f.runner)}`, "warn")).join(" ")}</div>` : "";
     const killPanel = killStatusHtml();
+    const evPanel = evidenceSizingHtml(a2, a2m);
+    const swPanel = omsSwitchesHtml(a2, a2m);
     return `<div class="row">${limits}<section class="card"><h2>${tip("Liquidation distance", "How far prices must move before the exchange would close a position")}</h2>${liq}</section></div>
       <div class="row"><section class="card"><h2>Books that move together count once</h2>${clones}</section><section class="card"><h2>Protection when the machine is off</h2>${prot.join("")}</section></div>
-      <div class="row"><section class="card full"><h2>Stop everything</h2>${stopAll}${flags}${killPanel}</section></div>${deskRiskHtml()}`;
+      <div class="row"><section class="card full"><h2>Stop everything</h2>${stopAll}${flags}${killPanel}</section></div>
+      <div class="row"><section class="card full"><h2>${tip("Evidence-to-size governor", "Empirical Bayes + DSR shrinkage mapping dev, holdout and forward records into supported capital (read-only)")}</h2>${evPanel}</section></div>
+      <div class="row"><section class="card full"><h2>Audit safety switches (read-only)</h2>${swPanel}</section></div>${deskRiskHtml()}`;
   },
 };
+
+function evidenceSizingHtml(a2, a2m) {
+  if (!a2) return failNote("/api/apex2", null, "the evidence-to-size governor");
+  const ev = a2.evidence_sizing;
+  if (!ev || ev.error) return `<div class="err">Evidence-to-size governor unavailable: ${esc((ev && ev.error) || "not in this read")}</div>`;
+  const list = Array.isArray(ev.rows) ? ev.rows : [];
+  const table = tbl([
+    { h: "Book", f: (r) => `<b>${esc(r.name)}</b>` },
+    { h: "Days", n: 1, f: (r) => isNum(r.days) ? String(r.days) : DASH },
+    { h: "Fwd ret", n: 1, f: (r) => r.days ? pct(r.fwd_return, 2) : '<span class="muted">wait</span>' },
+    { h: "Shrunk SR", n: 1, f: (r) => isNum(r.shrunk_sr) ? num(r.shrunk_sr, 2) : DASH },
+    { h: "P(>0)", n: 1, f: (r) => isNum(r.p_positive) ? upct(r.p_positive, 0) : DASH },
+    { h: "Supported", n: 1, f: (r) => isNum(r.recommended_usd) ? `<b>${usd(r.recommended_usd, 0)}</b> <span class="small muted">(${upct(r.recommended_share, 0)})</span>` : DASH },
+    { h: "Cap", f: (r) => pill(r.binding_cap || "none", r.binding_cap === "zero_edge" ? "" : r.binding_cap === "capacity" ? "warn" : "ok") },
+  ], list, { empty: "No candidate books configured." });
+  return `${table}<span class="small muted">Read-only sizing rule (hard cap ${usd(ev.hard_cap_usd, 0)}, pilot crash capacity ${usd(ev.capacity_usd, 0)}). Short lucky records shrink toward zero until forward days mature.</span>${src("apex/evidence_sizing.py", tms(ev.at) || a2m.at, a2m.cached)}`;
+}
+
+function omsSwitchesHtml(a2, a2m) {
+  if (!a2) return failNote("/api/apex2", null, "the audit safety switches");
+  const sw = a2.oms_switches;
+  if (!sw || sw.error) return `<div class="err">Safety switch inventory unavailable: ${esc((sw && sw.error) || "not in this read")}</div>`;
+  const list = Array.isArray(sw.switches) ? sw.switches : [];
+  const piObj = sw.paper_ideas || {};
+  const piLine = Object.entries(piObj).map(([k, v]) => `${esc(k)} ${v ? pill("on", "ok") : pill("off")}`).join(" ");
+  const rowsHtml = tbl([
+    { h: "Audit", f: (s) => pill(s.code || "") },
+    { h: "Switch", f: (s) => `<code>${esc(s.name)}</code>` },
+    { h: "State", f: (s) => s.on ? pill("ON", "ok") : pill("OFF") },
+    { h: "What it guards", f: (s) => `<span class="small">${esc(s.label)}</span>` },
+  ], list);
+  return `${line("Live-path safety switches", `${pill(`${sw.on_count || 0} / ${sw.total_count || list.length} ON`, (sw.on_count || 0) > 0 ? "ok" : "warn")} <span class="small muted">All audit fixes ship OFF by default until you approve switching them on.</span>`)}
+    ${piLine ? line("Paper-only forward twins", piLine) : ""}
+    <details class="small" style="margin-top:8px"><summary><b>Show all ${list.length} switches</b></summary>${rowsHtml}</details>
+    ${src("oms_switches.py + mainnet/config.json", tms(sw.at) || a2m.at, a2m.cached)}`;
+}
 
 function killStatusHtml() {
   const ks = D("/api/kill_status"), ksm = M("/api/kill_status");

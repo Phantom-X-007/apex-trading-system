@@ -999,3 +999,11 @@ Worktree: `C:\Users\User\apex-work-lead`, branch `lead/hardening-20261121` off `
   2. Optionally enable `netted_pilot_twin` (`python -m apex.fund.paper_ideas enable netted_pilot_twin`) to run side-by-side with `pilot_twin`.
   3. Approve packaging read-only public `data/hl` snapshot (no keys, no `state/` unless `xs_ml_net.joblib` explicitly approved) as a GitHub Release asset for Nino's always-on Linux paper twin.
   4. Owner PC/ops: restart Control Center PID `38060` + `apex.hl_recorder`; install Google Drive for desktop (UAC) + run `mirror_brain_to_drive.ps1 -Apply`; set external `APEX_HEARTBEAT_URL`; decide Tokyo VPS + `$250k` cap vs written `$205k` G2 ramp.
+
+## 2026-11-22 (Lead Dev / Antigravity): PR #23 CI Green (`ee797c9`) + Sprint 10 Control Center 2.0 Governor/Switches UI & Owner Preflight
+
+- **CI Verification:** Full GitHub Actions CI passed green on both **PR #22** (Sprint 8, `18m10s`) and **PR #23** (Sprint 9, `17m28s`).
+- **Sprint 10 (`lead/sprint10-ui-governor-switches-and-preflight`):**
+  - **Control Center 2.0 Risk Panels (`apex/app/apex2_data.py`, `apex/app/static/v2/app.js`, `apex/app/static/sw.js` `apex-shell-v10`):** Added read-only `evidence_sizing()` and `oms_switches()` (live inventory of all 24 audit switches across `oms_switches.py`, `mainnet/config.json`, `hl_shadow.TARGETS_AT_CLOSE`, plus `paper_ideas` twins) to `A2.page()`, rendered as two mobile-friendly cards on the Control Center 2.0 Risk page (`evidenceSizingHtml`, `omsSwitchesHtml`).
+  - **Read-Only Owner Preflight CLI (`scripts/owner_preflight.py`):** Zero-mutation dry-run summary covering the pilot 26-week ledger clock, `paper_ideas` twins, public `data/hl` snapshot size & secret-exclusion check for Nino's paper twin, and live switch/ops readiness.
+  - **Worktree Hygiene:** Cleaned up 3 merged subagent worktrees (`alpha-wave3`, `sprint7`, `sprint8`).
