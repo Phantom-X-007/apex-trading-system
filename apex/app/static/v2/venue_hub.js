@@ -263,11 +263,11 @@
           '<span class="pill ' + pillClassForTone(tone) + '" style="font-size:10.5px;flex:none;">' + esc(venue.headline_status || "STAGED") + '</span>' +
         '</div>' +
         renderFourSegmentBar(venue.pipeline) +
-        '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;font-size:12px;color:var(--soft,#a3ad9b);border-top:1px solid var(--line2,#151915);padding-top:8px;">' +
-          '<div style="min-width:0;overflow-wrap:anywhere;"><span style="color:var(--muted,#8d9686);">Feed:</span> <strong style="color:var(--text2,#c9d1c0);font-weight:600;">' + esc(freshTxt) + '</strong></div>' +
-          '<div style="min-width:0;overflow-wrap:anywhere;"><span style="color:var(--muted,#8d9686);">Clock:</span> <span style="color:var(--text2,#c9d1c0);">' + esc(tel.carry_clock || "--") + '</span></div>' +
-          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:center;gap:2px;"><span style="color:var(--muted,#8d9686);">Fees:</span> <span class="mono" style="font-size:11.5px;color:var(--text2,#c9d1c0);">' + esc(fmtFees(tel)) + '</span>' + feeUnverifiedChip + '</div>' +
-          '<div style="min-width:0;overflow-wrap:anywhere;"><span style="color:var(--muted,#8d9686);">Adapter:</span> <span class="mono" style="font-size:11.5px;color:#38e8d6;">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC</span></div>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:6px 10px;font-size:12px;color:var(--soft,#a3ad9b);border-top:1px solid var(--line2,#151915);padding-top:8px;">' +
+          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Feed:</span><strong style="color:var(--text2,#c9d1c0);font-weight:600;">' + esc(freshTxt) + '</strong></div>' +
+          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Clock:</span><span style="color:var(--text2,#c9d1c0);">' + esc(tel.carry_clock || "--") + '</span></div>' +
+          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:center;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Fees:</span><span class="mono" style="font-size:11.5px;color:var(--text2,#c9d1c0);">' + esc(fmtFees(tel)) + '</span>' + feeUnverifiedChip + '</div>' +
+          '<div style="min-width:0;overflow-wrap:anywhere;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;line-height:1.35;"><span style="color:var(--muted,#8d9686);">Adapter:</span><span class="mono" style="font-size:11.5px;color:#38e8d6;">' + esc(fmtInt(venue.verified_loc_total)) + ' LOC</span></div>' +
         '</div>' +
       '</article>'
     );
