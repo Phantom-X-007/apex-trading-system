@@ -1,0 +1,1187 @@
+/* APEX Terminal — Futuristic Institutional Visual Polish Layer (wow_skin.css)
+   Pure local CSS: zero external URLs, zero stylesheet imports, zero remote loads, 100% CSP 'self' compliant.
+   Theme-reactive across all 4 APEX white-label presets:
+     - Obsidian Acid        (data-theme="obsidian-acid")
+     - Bloomberg Amber      (data-theme="bloomberg-amber")
+     - Institutional Slate  (data-theme="institutional-slate")
+     - Midnight Cyan        (data-theme="midnight-cyan")
+   Uses APEX CSS custom properties (--bg, --card, --raise, --line, --acid, --accent,
+   --up, --down, --warn, --info, --text, --soft, --muted) with safe hex fallbacks. */
+
+/* ------------------------------------------------------------------ 1. Theme Tokens & Presets */
+:root {
+  --wow-bg: var(--bg, #060706);
+  --wow-card: var(--card, #0d0f0d);
+  --wow-raise: var(--raise, #111410);
+  --wow-hover: var(--hover, #151915);
+  --wow-line: var(--line, #1f241d);
+  --wow-line2: var(--line2, #151915);
+  --wow-edge: var(--edge, #272d24);
+  --wow-text: var(--text, #e4e9dc);
+  --wow-text2: var(--text2, #c9d1c0);
+  --wow-soft: var(--soft, #a3ad9b);
+  --wow-muted: var(--muted, #8d9686);
+  --wow-accent: var(--accent, var(--acid, #d6fb3e));
+  --wow-accent2: var(--accent2, var(--acid2, #ecffa0));
+  --wow-up: var(--up, #d6fb3e);
+  --wow-down: var(--down, #ff8a94);
+  --wow-warn: var(--warn, #ffcf70);
+  --wow-info: var(--info, #9cc3ff);
+  --wow-danger: var(--danger, #ff4f5e);
+  --wow-halt: var(--halt, #c08cff);
+  --wow-radius: var(--r, 14px);
+  --wow-ease: var(--ease, cubic-bezier(0.2, 0.8, 0.2, 1));
+
+  /* Safe hex fallbacks (upgraded via color-mix() in @supports below) */
+  --wow-mesh-primary: #1a240e;
+  --wow-mesh-secondary: #101b2a;
+  --wow-surface-top: #151a14;
+  --wow-surface-bot: #0b0d0b;
+  --wow-specular: #363e32;
+  --wow-border-glow: #495922;
+  --wow-halo-soft: #1b240d;
+  --wow-halo-mid: #273612;
+  --wow-up-flash: #243610;
+  --wow-down-flash: #3a171c;
+  --wow-warn-tint: #2e2410;
+  --wow-info-tint: #102033;
+  --wow-halt-tint: #29183a;
+  --wow-ticker-surface: #0a0c0a;
+  --wow-kbd-top: #181c17;
+  --wow-kbd-shadow: #040504;
+}
+
+/* Explicit optional white-label preset hooks aligned with apex/app/licensing.py */
+[data-theme="obsidian-acid"] {
+  --bg: #060706;
+  --card: #0d0f0d;
+  --raise: #111410;
+  --hover: #151915;
+  --line: #1f241d;
+  --line2: #151915;
+  --edge: #272d24;
+  --text: #e4e9dc;
+  --text2: #c9d1c0;
+  --soft: #a3ad9b;
+  --muted: #8d9686;
+  --acid: #d6fb3e;
+  --acid2: #ecffa0;
+  --accent: #d6fb3e;
+  --accent2: #ecffa0;
+  --up: #d6fb3e;
+  --down: #ff8a94;
+  --warn: #ffcf70;
+  --info: #9cc3ff;
+  --danger: #ff4f5e;
+  --halt: #c08cff;
+}
+
+[data-theme="bloomberg-amber"] {
+  --bg: #070708;
+  --card: #101114;
+  --raise: #16181d;
+  --hover: #1c1f26;
+  --line: #282b33;
+  --line2: #1c1e24;
+  --edge: #353944;
+  --text: #f3f0e8;
+  --text2: #d6d0c4;
+  --soft: #aea79a;
+  --muted: #8f8a80;
+  --acid: #ff9f1c;
+  --acid2: #ffc46b;
+  --accent: #ff9f1c;
+  --accent2: #ffc46b;
+  --up: #4ade80;
+  --down: #ff6b6b;
+  --warn: #ffd166;
+  --info: #60a5fa;
+  --danger: #ff4757;
+  --halt: #c084fc;
+}
+
+[data-theme="institutional-slate"] {
+  --bg: #0b1017;
+  --card: #121923;
+  --raise: #182230;
+  --hover: #1e2a3b;
+  --line: #263447;
+  --line2: #1b2636;
+  --edge: #32445c;
+  --text: #edf2f7;
+  --text2: #cbd5e1;
+  --soft: #9fb0c4;
+  --muted: #8496ab;
+  --acid: #d4af37;
+  --acid2: #ecd078;
+  --accent: #d4af37;
+  --accent2: #ecd078;
+  --up: #34d399;
+  --down: #f87171;
+  --warn: #fbbf24;
+  --info: #7dd3fc;
+  --danger: #ef4444;
+  --halt: #a78bfa;
+}
+
+[data-theme="midnight-cyan"] {
+  --bg: #050912;
+  --card: #0b1220;
+  --raise: #101a2e;
+  --hover: #15233d;
+  --line: #1d2e4c;
+  --line2: #142038;
+  --edge: #263c63;
+  --text: #e6f1ff;
+  --text2: #c2d7f0;
+  --soft: #94b0d1;
+  --muted: #7e98b8;
+  --acid: #22d3ee;
+  --acid2: #67e8f9;
+  --accent: #22d3ee;
+  --accent2: #67e8f9;
+  --up: #2dd4bf;
+  --down: #fb7185;
+  --warn: #fcd34d;
+  --info: #38bdf8;
+  --danger: #f43f5e;
+  --halt: #c084fc;
+}
+
+@supports (color: color-mix(in srgb, #000 50%, #fff)) {
+  :root,
+  [data-theme] {
+    --wow-mesh-primary: color-mix(in srgb, var(--accent, var(--acid, #d6fb3e)) 13%, transparent);
+    --wow-mesh-secondary: color-mix(in srgb, var(--info, #9cc3ff) 11%, transparent);
+    --wow-surface-top: color-mix(in srgb, var(--raise, #111410) 92%, var(--text, #e4e9dc) 8%);
+    --wow-surface-bot: color-mix(in srgb, var(--card, #0d0f0d) 94%, var(--bg, #060706) 6%);
+    --wow-specular: color-mix(in srgb, var(--text, #e4e9dc) 18%, transparent);
+    --wow-border-glow: color-mix(in srgb, var(--accent, var(--acid, #d6fb3e)) 40%, var(--line, #1f241d));
+    --wow-halo-soft: color-mix(in srgb, var(--accent, var(--acid, #d6fb3e)) 10%, transparent);
+    --wow-halo-mid: color-mix(in srgb, var(--accent, var(--acid, #d6fb3e)) 22%, transparent);
+    --wow-up-flash: color-mix(in srgb, var(--up, #d6fb3e) 24%, transparent);
+    --wow-down-flash: color-mix(in srgb, var(--down, #ff8a94) 24%, transparent);
+    --wow-warn-tint: color-mix(in srgb, var(--warn, #ffcf70) 16%, transparent);
+    --wow-info-tint: color-mix(in srgb, var(--info, #9cc3ff) 16%, transparent);
+    --wow-halt-tint: color-mix(in srgb, var(--halt, #c08cff) 20%, transparent);
+    --wow-ticker-surface: color-mix(in srgb, var(--card, #0d0f0d) 88%, var(--bg, #060706) 12%);
+    --wow-kbd-top: color-mix(in srgb, var(--raise, #111410) 86%, var(--text, #e4e9dc) 14%);
+    --wow-kbd-shadow: color-mix(in srgb, var(--bg, #060706) 92%, #000000 8%);
+  }
+}
+
+/* ------------------------------------------------------------------ 2. Ambient Radial Mesh & Header Polish */
+.main > header.top,
+.wow-header-mesh {
+  position: relative;
+  border-radius: var(--wow-radius);
+  isolation: isolate;
+}
+
+.main > header.top::before,
+.wow-header-mesh::before {
+  content: "";
+  position: absolute;
+  inset: -12px -16px;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: calc(var(--wow-radius) + 4px);
+  background:
+    radial-gradient(ellipse 68% 125% at 10% -20%, rgba(214, 251, 62, 0.09), transparent 64%),
+    radial-gradient(ellipse 56% 110% at 88% -10%, rgba(156, 195, 255, 0.07), transparent 62%);
+  background:
+    radial-gradient(ellipse 68% 125% at 10% -20%, var(--wow-mesh-primary), transparent 64%),
+    radial-gradient(ellipse 56% 110% at 88% -10%, var(--wow-mesh-secondary), transparent 62%);
+  opacity: 0.92;
+}
+
+.wow-mesh-bg {
+  background-color: var(--wow-bg);
+  background-image:
+    radial-gradient(ellipse 72% 48% at 16% 0%, rgba(214, 251, 62, 0.08), transparent 65%),
+    radial-gradient(ellipse 58% 44% at 86% 6%, rgba(156, 195, 255, 0.07), transparent 62%);
+  background-image:
+    radial-gradient(ellipse 72% 48% at 16% 0%, var(--wow-mesh-primary), transparent 65%),
+    radial-gradient(ellipse 58% 44% at 86% 6%, var(--wow-mesh-secondary), transparent 62%);
+}
+
+/* ------------------------------------------------------------------ 3. Bento-Grid Institutional Cockpit */
+.wow-bento {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+  width: 100%;
+  max-width: 100%;
+}
+
+.wow-bento > * {
+  min-width: 0;
+}
+
+.wow-bento-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.wow-bento-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.wow-bento-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.wow-span-3 { grid-column: span 3; }
+.wow-span-4 { grid-column: span 4; }
+.wow-span-6 { grid-column: span 6; }
+.wow-span-8 { grid-column: span 8; }
+.wow-span-12 { grid-column: span 12; }
+
+/* Flagship Hero Cockpit Container */
+.wow-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: calc(var(--wow-radius) + 2px);
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--wow-text);
+  border: 1px solid var(--wow-edge);
+  background-color: var(--wow-card);
+  background-image:
+    radial-gradient(ellipse 68% 90% at 8% -18%, rgba(214, 251, 62, 0.11), transparent 62%),
+    radial-gradient(ellipse 52% 85% at 94% 0%, rgba(156, 195, 255, 0.08), transparent 64%),
+    linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-surface-bot) 100%);
+  background-image:
+    radial-gradient(ellipse 68% 90% at 8% -18%, var(--wow-mesh-primary), transparent 62%),
+    radial-gradient(ellipse 52% 85% at 94% 0%, var(--wow-mesh-secondary), transparent 64%),
+    linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-surface-bot) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 1px 0 rgba(0, 0, 0, 0.45),
+    0 18px 44px -18px rgba(0, 0, 0, 0.72);
+}
+
+.wow-hero::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--wow-accent) 28%, var(--wow-specular) 68%, transparent 100%);
+  opacity: 0.72;
+}
+
+/* Elevated Bento Card */
+.wow-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--wow-radius);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--wow-text);
+  border: 1px solid var(--wow-line);
+  background-color: var(--wow-card);
+  background-image: linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-surface-bot) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 12px 30px -16px rgba(0, 0, 0, 0.65);
+  transition: transform 0.22s var(--wow-ease), border-color 0.22s var(--wow-ease), box-shadow 0.22s var(--wow-ease);
+}
+
+.wow-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--wow-specular) 50%, transparent 100%);
+  opacity: 0.78;
+}
+
+@media (hover: hover) {
+  .wow-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--wow-border-glow);
+    box-shadow:
+      inset 0 1px 0 var(--wow-specular),
+      0 18px 38px -16px rgba(0, 0, 0, 0.78),
+      0 0 0 1px var(--wow-halo-soft);
+  }
+}
+
+/* Signature Glow Card for Primary Telemetry / Active Signals */
+.wow-card-glow {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--wow-radius);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--wow-text);
+  border: 1px solid var(--wow-border-glow);
+  background-color: var(--wow-card);
+  background-image:
+    radial-gradient(ellipse 90% 70% at 14% -24%, rgba(214, 251, 62, 0.12), transparent 64%),
+    linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-surface-bot) 100%);
+  background-image:
+    radial-gradient(ellipse 90% 70% at 14% -24%, var(--wow-halo-mid), transparent 64%),
+    linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-surface-bot) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 0 0 1px var(--wow-halo-soft),
+    0 18px 42px -18px rgba(0, 0, 0, 0.78);
+  transition: transform 0.22s var(--wow-ease), border-color 0.22s var(--wow-ease), box-shadow 0.22s var(--wow-ease);
+}
+
+.wow-card-glow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 2px;
+  border-radius: 2px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--wow-accent) 32%, var(--wow-accent2) 55%, transparent 100%);
+  opacity: 0.85;
+}
+
+@media (hover: hover) {
+  .wow-card-glow:hover {
+    transform: translateY(-2px);
+    border-color: var(--wow-accent);
+    box-shadow:
+      inset 0 1px 0 var(--wow-specular),
+      0 0 0 1px var(--wow-halo-mid),
+      0 22px 46px -16px rgba(0, 0, 0, 0.82);
+  }
+}
+
+.wow-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wow-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--wow-soft);
+}
+
+.wow-metric {
+  font-family: var(--num, var(--sans, system-ui, sans-serif));
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.08;
+  color: var(--wow-text);
+}
+
+.wow-num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------------ 4. Inline SVG Icon Helpers */
+.wow-ico {
+  width: 15px;
+  height: 15px;
+  display: inline-block;
+  vertical-align: -0.18em;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.wow-ico-sm { width: 13px; height: 13px; }
+.wow-ico-md { width: 17px; height: 17px; }
+.wow-ico-lg { width: 20px; height: 20px; }
+
+/* ------------------------------------------------------------------ 5. Pulsing Live Status Beacons */
+.wow-beacon,
+.wow-beacon-live,
+.wow-beacon-paper,
+.wow-beacon-halt,
+.wow-beacon-warn {
+  position: relative;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  vertical-align: middle;
+  background-color: var(--wow-muted);
+}
+
+.wow-beacon-live::after,
+.wow-beacon-paper::after,
+.wow-beacon-halt::after,
+.wow-beacon-warn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: wow-radar-pulse 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.wow-beacon-live {
+  background-color: var(--wow-up);
+  box-shadow: 0 0 8px var(--wow-up);
+}
+.wow-beacon-live::after {
+  background-color: var(--wow-up);
+}
+
+.wow-beacon-paper {
+  background-color: var(--wow-info);
+  box-shadow: 0 0 8px var(--wow-info);
+}
+.wow-beacon-paper::after {
+  background-color: var(--wow-info);
+  animation-duration: 2.4s;
+}
+
+.wow-beacon-halt {
+  background-color: var(--wow-danger);
+  box-shadow: 0 0 10px var(--wow-danger);
+}
+.wow-beacon-halt::after {
+  background-color: var(--wow-danger);
+  animation-duration: 1.25s;
+}
+
+.wow-beacon-warn {
+  background-color: var(--wow-warn);
+  box-shadow: 0 0 8px var(--wow-warn);
+}
+.wow-beacon-warn::after {
+  background-color: var(--wow-warn);
+  animation-duration: 1.6s;
+}
+
+@keyframes wow-radar-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(2.85);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.85);
+    opacity: 0;
+  }
+}
+
+/* ------------------------------------------------------------------ 6. Live Numeric Tick Flash */
+.tick-flash-up,
+.tick-flash-down {
+  font-variant-numeric: tabular-nums;
+  border-radius: 5px;
+  padding: 1px 5px;
+  margin: -1px -5px;
+  transition: color 0.18s var(--wow-ease);
+}
+
+.tick-flash-up {
+  color: var(--wow-up);
+  animation: wow-tick-up 0.9s var(--wow-ease) 1;
+}
+
+.tick-flash-down {
+  color: var(--wow-down);
+  animation: wow-tick-down 0.9s var(--wow-ease) 1;
+}
+
+@keyframes wow-tick-up {
+  0% {
+    background-color: rgba(214, 251, 62, 0.24);
+    background-color: var(--wow-up-flash);
+    box-shadow: 0 0 0 1px var(--wow-up);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+}
+
+@keyframes wow-tick-down {
+  0% {
+    background-color: rgba(255, 138, 148, 0.24);
+    background-color: var(--wow-down-flash);
+    box-shadow: 0 0 0 1px var(--wow-down);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+}
+
+/* ------------------------------------------------------------------ 7. Institutional Telemetry Ticker Tape */
+.wow-ticker-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+  min-height: 42px;
+  border-radius: 12px;
+  border: 1px solid var(--wow-line);
+  background-color: var(--wow-ticker-surface);
+  background-image: linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-ticker-surface) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 8px 24px -16px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.wow-ticker-bar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--wow-accent), transparent);
+  opacity: 0.42;
+}
+
+.wow-ticker-viewport {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000000 22px, #000000 calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000000 22px, #000000 calc(100% - 22px), transparent 100%);
+}
+
+.wow-ticker-track {
+  display: flex;
+  align-items: center;
+  width: max-content;
+  will-change: transform;
+}
+
+.wow-ticker-track.is-marquee {
+  animation: wow-ticker-scroll var(--wow-ticker-dur, 36s) linear infinite;
+}
+
+.wow-ticker-bar:hover .wow-ticker-track.is-marquee,
+.wow-ticker-bar:focus-within .wow-ticker-track.is-marquee,
+.wow-ticker-bar.is-paused .wow-ticker-track.is-marquee {
+  animation-play-state: paused;
+}
+
+.wow-ticker-track.is-static {
+  width: 100%;
+  flex-wrap: wrap;
+  animation: none;
+  padding: 4px 6px;
+  gap: 6px;
+}
+
+.wow-ticker-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.wow-ticker-track.is-static .wow-ticker-group {
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+
+.wow-ticker-track.is-static .wow-ticker-dup {
+  display: none;
+}
+
+@keyframes wow-ticker-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.wow-ticker-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 4px 13px;
+  white-space: nowrap;
+  color: var(--wow-text2);
+  text-decoration: none;
+  font-size: 12.5px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  border-right: 1px solid var(--wow-line);
+  transition: background-color 0.16s var(--wow-ease), color 0.16s var(--wow-ease);
+}
+
+a.wow-ticker-item {
+  cursor: pointer;
+}
+
+a.wow-ticker-item:hover {
+  background-color: var(--wow-hover);
+  color: var(--wow-text);
+}
+
+a.wow-ticker-item:focus-visible {
+  outline: 2px solid var(--wow-accent);
+  outline-offset: -2px;
+  background-color: var(--wow-hover);
+}
+
+.wow-ticker-track.is-static .wow-ticker-item {
+  border-right: 0;
+  border: 1px solid var(--wow-line);
+  border-radius: 8px;
+  background-color: var(--wow-raise);
+  max-width: 100%;
+  white-space: normal;
+}
+
+.wow-ticker-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--wow-muted);
+  flex: none;
+}
+
+.wow-ticker-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--wow-soft);
+}
+
+.wow-ticker-val {
+  font-family: var(--num, var(--sans, system-ui, sans-serif));
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--wow-text);
+}
+
+.wow-ticker-meta {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--wow-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Ticker semantic tones */
+.wow-ticker-item.tone-ok .wow-ticker-ico,
+.wow-ticker-item.tone-ok .wow-ticker-val,
+.wow-ticker-item.tone-up .wow-ticker-ico,
+.wow-ticker-item.tone-up .wow-ticker-val {
+  color: var(--wow-up);
+}
+
+.wow-ticker-item.tone-down .wow-ticker-ico,
+.wow-ticker-item.tone-down .wow-ticker-val {
+  color: var(--wow-down);
+}
+
+.wow-ticker-item.tone-warn .wow-ticker-ico,
+.wow-ticker-item.tone-warn .wow-ticker-val {
+  color: var(--wow-warn);
+}
+
+.wow-ticker-item.tone-info .wow-ticker-ico,
+.wow-ticker-item.tone-info .wow-ticker-val {
+  color: var(--wow-info);
+}
+
+.wow-ticker-item.tone-halt {
+  background-color: var(--wow-halt-tint);
+}
+.wow-ticker-item.tone-halt .wow-ticker-ico,
+.wow-ticker-item.tone-halt .wow-ticker-val {
+  color: var(--wow-danger);
+}
+
+/* ------------------------------------------------------------------ 8. Tactile Keycap Pills */
+.wow-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+  color: var(--wow-text2);
+  background-color: var(--wow-raise);
+  background-image: linear-gradient(180deg, var(--wow-kbd-top) 0%, var(--wow-raise) 100%);
+  border: 1px solid var(--wow-edge);
+  border-bottom-width: 2px;
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 2px 0 var(--wow-kbd-shadow);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ 9. Health Grade Medallions */
+.wow-grade,
+.wow-grade-a,
+.wow-grade-b,
+.wow-grade-c,
+.wow-grade-d {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-family: var(--num, var(--sans, system-ui, sans-serif));
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  border: 1px solid var(--wow-edge);
+  background-color: var(--wow-raise);
+  color: var(--wow-text);
+  box-shadow: inset 0 1px 0 var(--wow-specular);
+  flex: none;
+}
+
+.wow-grade-a {
+  color: var(--wow-up);
+  border-color: var(--wow-up);
+  background-color: var(--ok-bg, #1d2a0c);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 0 16px -4px var(--wow-halo-mid);
+}
+
+.wow-grade-b {
+  color: var(--wow-info);
+  border-color: var(--wow-info);
+  background-color: var(--info-bg, #0f1a2a);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 0 14px -4px var(--wow-info-tint);
+}
+
+.wow-grade-c {
+  color: var(--wow-warn);
+  border-color: var(--wow-warn);
+  background-color: var(--warn-bg, #2a2410);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 0 14px -4px var(--wow-warn-tint);
+}
+
+.wow-grade-d {
+  color: var(--wow-down);
+  border-color: var(--wow-danger);
+  background-color: var(--bad-bg, #2a1013);
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 0 14px -4px var(--wow-down-flash);
+}
+
+/* ------------------------------------------------------------------ 10. Interactive Studio Sliders */
+.wow-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.wow-slider-val {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wow-accent);
+  min-width: 56px;
+  text-align: right;
+  flex: none;
+}
+
+.wow-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--wow-accent);
+}
+
+.wow-slider:focus-visible {
+  outline: 2px solid var(--wow-accent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.wow-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--wow-halo-mid), var(--wow-line));
+  border: 1px solid var(--wow-edge);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.wow-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border-radius: 50%;
+  background-color: var(--wow-accent);
+  border: 2px solid var(--wow-bg);
+  box-shadow:
+    0 0 0 1px var(--wow-accent),
+    0 4px 12px rgba(0, 0, 0, 0.55);
+  transition: transform 0.14s var(--wow-ease), box-shadow 0.14s var(--wow-ease);
+}
+
+.wow-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+
+.wow-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--wow-halo-mid), var(--wow-line));
+  border: 1px solid var(--wow-edge);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.wow-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background-color: var(--wow-accent);
+  border: 2px solid var(--wow-bg);
+  box-shadow:
+    0 0 0 1px var(--wow-accent),
+    0 4px 12px rgba(0, 0, 0, 0.55);
+  transition: transform 0.14s var(--wow-ease);
+}
+
+/* ------------------------------------------------------------------ 11. Plain-English Onboarding Brief Banner */
+.wow-brief {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  width: 100%;
+  max-width: 100%;
+  padding: 15px 18px;
+  border-radius: var(--wow-radius);
+  border: 1px solid var(--wow-edge);
+  border-left: 3px solid var(--wow-accent);
+  background-color: var(--wow-card);
+  background-image:
+    radial-gradient(ellipse 60% 100% at 0% 50%, var(--wow-halo-soft), transparent 70%),
+    linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-surface-bot) 100%);
+  color: var(--wow-text2);
+  font-size: 13.5px;
+  line-height: 1.55;
+  box-shadow:
+    inset 0 1px 0 var(--wow-specular),
+    0 10px 26px -18px rgba(0, 0, 0, 0.72);
+  min-width: 0;
+}
+
+.wow-brief-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background-color: var(--wow-raise);
+  border: 1px solid var(--wow-edge);
+  color: var(--wow-accent);
+  flex: none;
+}
+
+.wow-brief-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.wow-brief-head {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--wow-text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wow-brief.is-warn {
+  border-left-color: var(--wow-warn);
+}
+.wow-brief.is-warn .wow-brief-icon {
+  color: var(--wow-warn);
+}
+
+.wow-brief.is-info {
+  border-left-color: var(--wow-info);
+}
+.wow-brief.is-info .wow-brief-icon {
+  color: var(--wow-info);
+}
+
+/* ------------------------------------------------------------------ 12. Reduced Motion Accessibility */
+@media (prefers-reduced-motion: reduce) {
+  .wow-beacon-live::after,
+  .wow-beacon-paper::after,
+  .wow-beacon-halt::after,
+  .wow-beacon-warn::after {
+    animation: none !important;
+    opacity: 0;
+    display: none;
+  }
+
+  .tick-flash-up,
+  .tick-flash-down {
+    animation: none !important;
+  }
+
+  .wow-ticker-viewport {
+    overflow-x: auto;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .wow-ticker-track,
+  .wow-ticker-track.is-marquee {
+    animation: none !important;
+    transform: none !important;
+    width: 100%;
+    flex-wrap: wrap;
+    padding: 4px 6px;
+    gap: 6px;
+  }
+
+  .wow-ticker-track .wow-ticker-group {
+    flex-wrap: wrap;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .wow-ticker-dup {
+    display: none !important;
+  }
+
+  .wow-card,
+  .wow-card-glow {
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+/* ------------------------------------------------------------------ 13. Mobile-First Responsive Breakpoints */
+@media (max-width: 1100px) {
+  .wow-bento {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .wow-bento-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .wow-bento-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .wow-span-3 { grid-column: span 3; }
+  .wow-span-4 { grid-column: span 3; }
+  .wow-span-6 { grid-column: span 6; }
+  .wow-span-8 { grid-column: span 6; }
+  .wow-span-12 { grid-column: span 6; }
+}
+
+@media (max-width: 699px) {
+  .wow-bento,
+  .wow-bento-2,
+  .wow-bento-3,
+  .wow-bento-4 {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .wow-span-3,
+  .wow-span-4,
+  .wow-span-6,
+  .wow-span-8,
+  .wow-span-12 {
+    grid-column: 1 / -1;
+  }
+
+  .wow-hero {
+    padding: 16px;
+    border-radius: 12px;
+    gap: 12px;
+  }
+
+  .wow-card,
+  .wow-card-glow {
+    padding: 14px;
+    border-radius: 12px;
+    gap: 10px;
+  }
+
+  .wow-ticker-bar {
+    border-radius: 10px;
+    min-height: 44px;
+  }
+
+  .wow-ticker-viewport {
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000000 12px, #000000 calc(100% - 12px), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000000 12px, #000000 calc(100% - 12px), transparent 100%);
+  }
+
+  .wow-ticker-item {
+    min-height: 44px;
+    padding: 6px 11px;
+    font-size: 12px;
+  }
+
+  .wow-brief {
+    padding: 12px 14px;
+    gap: 10px;
+    border-radius: 12px;
+  }
+
+  .wow-slider {
+    min-height: 44px;
+  }
+}
+
+/* 360px portrait iPhone SE zero-horizontal-overflow hardening */
+@media (max-width: 400px) {
+  .wow-bento,
+  .wow-bento-2,
+  .wow-bento-3,
+  .wow-bento-4,
+  .wow-hero,
+  .wow-card,
+  .wow-card-glow,
+  .wow-ticker-bar,
+  .wow-brief {
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .wow-hero {
+    padding: 13px 12px;
+  }
+
+  .wow-card,
+  .wow-card-glow {
+    padding: 12px;
+  }
+
+  .wow-brief {
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+  }
+
+  .wow-ticker-bar {
+    overflow: hidden;
+  }
+
+  .wow-ticker-item {
+    padding: 6px 9px;
+    gap: 5px;
+    font-size: 11.5px;
+  }
+
+  .wow-ticker-lbl {
+    font-size: 10.5px;
+  }
+
+  .wow-ticker-meta {
+    font-size: 10.5px;
+  }
+
+  .wow-kbd {
+    font-size: 10px;
+    padding: 1px 5px;
+  }
+
+  .wow-grade,
+  .wow-grade-a,
+  .wow-grade-b,
+  .wow-grade-c,
+  .wow-grade-d {
+    min-width: 30px;
+    height: 30px;
+    font-size: 13px;
+  }
+}
