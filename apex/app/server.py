@@ -44,7 +44,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 TOKEN_FILE = D.APP / "token"
 DEFAULT_PORT = 8765
 COOKIE = "apex_cc"
-VERSION = "1.0.0"
+VERSION = "13.0.0"
 OWNER_ONLY = (
     "/api/log",
     "/api/logs",
@@ -139,6 +139,23 @@ def for_viewer(path: str, obj):
         out = _drop_key(out, "history")
     elif path == "/api/apex2":                                 # 2026-11-20 security review: the treasury ledger is the owner's, and
         out.pop("ledger", None)                                # exchange error text in the stops record can carry an address
+    elif path == "/api/cockpit":                               # Sprint 13: viewer always gets read-only workspace preset posture
+        out["role"] = "viewer"
+        out["default_workspace"] = "family_office_lp"
+        if isinstance(out.get("workspaces"), list):
+            out["workspaces"] = [
+                {**w, "can_control": False, "force_read_only": True, "recommended": (w.get("id") == "family_office_lp")}
+                for w in out["workspaces"]
+                if isinstance(w, dict)
+            ]
+    elif path == "/api/war-room":                              # Sprint 13: drop any internal trace/log blobs for viewers
+        out.pop("trace", None)
+        out.pop("raw_log", None)
+    elif path == "/api/ddq":                                   # Sprint 13: scrub local folder root_name for external LP/viewers
+        if "root_name" in out:
+            out["root_name"] = "APEX"
+        if isinstance(out.get("meta"), dict):
+            out["meta"] = {**out["meta"], "root_name": "APEX"}
     out = mask_addresses(out)                                  # every viewer answer: no full address, whatever the route
     if isinstance(out.get("machine"), dict):                   # the PC's folder path (overview, services)
         out["machine"] = {k: v for k, v in out["machine"].items() if k != "root"}
@@ -313,6 +330,10 @@ def routes():
         "/api/guide": lambda q: GD.v2_guide(),               # the plain-English help of the new app (guide.V2_GUIDE): fixed text, nothing read from state
         "/api/kill_status": lambda q: KS.snapshot(D.ROOT),   # Audit A9: mainnet loop heartbeat, HALT/FLATTEN flag-to-effect, off-machine runbook
         "/api/stream": lambda q: ST.POLLER.once(),           # ?once=1: one live snapshot (the page's fallback poll); without it, an event stream (ST.serve)
+        "/api/cockpit": lambda q: A2.cockpit(D.ROOT),        # Sprint 13: Visual Intelligence Cockpit (Venue Constellation, Regime DNA, 5s Brief, Workspaces)
+        "/api/sim-studio": lambda q: A2.sim_studio(D.ROOT),  # Sprint 13: Interactive Simulation & Strategy Studio (offline, zero orders)
+        "/api/war-room": lambda q: A2.war_room(D.ROOT),      # Sprint 13: Executive War-Room (PnL Waterfall, Liquidation Magnet, AI Council, Go-Live 10-Gate)
+        "/api/ddq": lambda q: A2.ddq(D.ROOT),                # Sprint 13: AIMA Institutional Investor DDQ JSON payload (zero secrets, address-scrubbed)
     }
 
 
@@ -569,6 +590,10 @@ class Handler(BaseHTTPRequestHandler):
             if not authed:
                 return self._send(401, b"unauthorized", "text/plain")
             return self._send(200, A2.tearsheet_html(D.ROOT).encode("utf-8"), "text/html; charset=utf-8")
+        if url.path == "/reports/ddq.html":                  # self-contained, zero-CDN, address-scrubbed, print/PDF-ready AIMA Institutional Investor DDQ
+            if not authed:
+                return self._send(401, b"unauthorized", "text/plain")
+            return self._send(200, A2.ddq_html(D.ROOT).encode("utf-8"), "text/html; charset=utf-8")
         if url.path.startswith("/api/"):
             if url.path == "/api/ping":
                 return self._json(200, self.server.routes["/api/ping"](q))
@@ -678,7 +703,10 @@ class Handler(BaseHTTPRequestHandler):
             .replace("{{ROLE}}", html.escape(role, quote=True))
             .replace("{{WHO}}", html.escape(name or "team", quote=True))
         )
-        for asset in ("app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css"):   # a new version reaches every browser and phone at once
+        for asset in (
+            "app.js", "app.css", "live.js", "live.css", "chart.js", "depth.js", "terminal.css",
+            "wow_skin.css", "ticker_tape.js", "pro_widgets.js", "cockpit_viz.js", "sim_studio.js", "war_room_viz.js",
+        ):   # a new version reaches every browser and phone at once
             try:
                 page = page.replace(f"{prefix}{asset}\"", f"{prefix}{asset}?v={int((folder / asset).stat().st_mtime)}\"")
             except OSError:

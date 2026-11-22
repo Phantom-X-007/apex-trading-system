@@ -305,6 +305,7 @@ V2_GUIDE: Dict[str, dict] = {
             ["Paper books", "Simulated strategies running at real prices. They are for comparison and are not your money."],
             ["What happened", "The latest passes and the controls anyone pressed, newest first. An amber time means the pass had failures."],
             ["All accounts", "Every account at once, as the classic Overview showed it: the Fund, the Crypto book, the testnet account and the paper runners, each with its equity, today, drawdown, model margin and last pass, and their growth drawn together. Tap a row to open it."],
+            ["Cockpit", "Visual intelligence command center: the Venue Constellation map, 4-state Regime DNA ribbon, risk gauge dial, plain-English 5-second desk health brief, and role-based workspace preset switcher."],
             ["Every section", "One line per section with the question it answers. Tap one to go there."],
             ["Banner", "Says whether any real money is trading. Red means the mainnet pilot is armed."],
         ],
@@ -378,6 +379,7 @@ V2_GUIDE: Dict[str, dict] = {
             ["Stat arb", "Spread trades between related markets, on paper only: what the tests found, each book, today's spreads and what is held. Score now runs the scoring."],
             ["Fund and crypto book", "The two original paper books with their controls: Pause, Size multiplier, Circuit breaker, take a strategy out or put it back, disable a market, Flatten. Each control is carried out at the book's next hourly cycle."],
             ["Research and registry", "Every part of the estate with its status and evidence (filter and search), the cluster verdicts, the studies, the tamper-evident ledger and its online check, and the track record pack for investors."],
+            ["Simulation studio", "Offline interactive decision-support sandbox: What-If Capital & Leverage sliders, 7-Crisis historical stress replay lab, 6-Venue L2 smart router preview, and the 12-engine strategy catalog. Never sends orders or changes live limits."],
             ["Curve", "A small line of a strategy's own paper record, where one is scored. Green ends higher than it started, red lower."],
         ],
         "red": [
@@ -403,6 +405,7 @@ V2_GUIDE: Dict[str, dict] = {
             ["Exposure", "Leverage (everything held against the account), gross, net, margin used and the largest positions as a share of the account. Real money is capped at 2x and 5 percent in one coin."],
             ["Execution costs", "What trading really costs: the fee, how far fills land from the middle price (slippage), and how often orders took the price instead of waiting."],
             ["Liquidity", "Testnet only. Each position against the order book: how much of it could be closed in one order now. Below 100 percent means the book is thinner than the position."],
+            ["War room", "Executive risk war room: 8-component PnL attribution waterfall, liquidation-cluster magnet bar, advisory AI multi-model council debate, Go-Live 10-Gate Mission Control board, and one-click AIMA Investor DDQ export."],
         ],
         "red": [
             ["A gauge bar at red", "A limit has been reached. The system cuts back or flattens by its own rules. Read Home's 'What happened' to see what it did; use HALT if you want no new orders while you look."],
@@ -428,6 +431,7 @@ V2_GUIDE: Dict[str, dict] = {
             ["Exchange desk", "Planned: what Intafaced's clients hold against the house. Not connected, so no figure is shown."],
             ["Go live", "Everything for the real-money account: the readiness checklist, the account address, the API wallet's address and the capital cap (Save), Arm (type the arming phrase once every check is green), Disarm, Halt and Flatten, what the first pass would trade, the shares real money may hold with Approve, the live book, the hard shut-offs, mainnet's order books and the scaling plan. The exchange stops are shown here read only."],
             ["Portfolio", "Every account APEX runs or watches, and a what-if lab: pick strategies and see how they would combine (the money split, how they move together, the swings and a year replayed a thousand ways). It trades nothing. A plan can be saved as a draft."],
+            ["Investors and licensing", "Verified forward track record, Bloomberg PORT metrics, calendar monthly heatmap, white-label theme switcher, printable LP tear sheet, and the self-contained AIMA Institutional Investor DDQ Data Room export."],
         ],
         "red": [
             ["A go-live item shows 'you' or red", "Read the small line under it: that is the step to do. Most steps are done on the Go live tab."],
