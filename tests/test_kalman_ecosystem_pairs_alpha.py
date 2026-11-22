@@ -769,3 +769,88 @@ def test_ou_half_life_and_cscv_pbo_unit_properties() -> None:
     assert res["n_combinations"] == 70
     assert res["pbo"] == pytest.approx(0.0)
     assert json.dumps(dumps_strict_json(res), allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 9. Audit Regression Tests (Finding #15)
+# ---------------------------------------------------------------------------
+def test_finding15_unarrived_and_stale_pair_rows_do_not_contaminate_beta_tracker_or_healthy_pairs() -> None:
+    """Finding #15: pairs join strictly by common decision_ts_ms and validate arrival/freshness
+    BEFORE updating the shared BTC-beta tracker, Kalman states, marks, or fills."""
+    full_ds = make_synthetic_kalman_pairs_dataset(n_bars=90, seed=1515, include_structural_shock=False)
+    subset_keys = ("ETH/BTC", "SOL/ETH", "JUP/SOL")
+
+    # Baseline where JUP/SOL has an unarrived row at bar 45 and a stale row at bar 55
+    ds_a = {pid: list(full_ds[pid]) for pid in subset_keys}
+    b45 = ds_a["JUP/SOL"][45]
+    ds_a["JUP/SOL"][45] = PairBar(
+        **{**b45.__dict__, "arrival_ts_ms": b45.event_ts_ms + 5_000, "decision_ts_ms": b45.event_ts_ms + 250}
+    )
+    b55 = ds_a["JUP/SOL"][55]
+    ds_a["JUP/SOL"][55] = PairBar(
+        **{**b55.__dict__, "event_ts_ms": b55.event_ts_ms - 7_200_000, "arrival_ts_ms": b55.event_ts_ms + 250}
+    )
+
+    # Adversarial twin: wildly mutate the unarrived (bar 45) & stale (bar 55) JUP/SOL rows
+    # including shared coin SOL (px_x), JUP (px_y), btc_px, and funding!
+    ds_b = {pid: list(ds_a[pid]) for pid in subset_keys}
+    ds_b["JUP/SOL"][45] = PairBar(
+        **{
+            **ds_a["JUP/SOL"][45].__dict__,
+            "px_y": b45.px_y * 12.0,
+            "px_x": b45.px_x * 12.0,
+            "btc_px": (b45.btc_px or 85_000.0) * 8.0,
+            "funding_x": 0.45,
+            "funding_y": -0.45,
+        }
+    )
+    ds_b["JUP/SOL"][55] = PairBar(
+        **{
+            **ds_a["JUP/SOL"][55].__dict__,
+            "px_y": b55.px_y * 0.08,
+            "px_x": b55.px_x * 15.0,
+            "btc_px": (b55.btc_px or 85_000.0) * 0.15,
+            "funding_x": -0.50,
+            "funding_y": 0.50,
+        }
+    )
+
+    cfg = KalmanPairsConfig()
+    w_a = generate_kalman_pair_weights_causal(ds_a, cfg, live=False)
+    w_b = generate_kalman_pair_weights_causal(ds_b, cfg, live=False)
+
+    assert w_a.pair_signals["JUP/SOL"][45].state == "FAIL_CLOSED_UNARRIVED_DATA"
+    assert w_a.pair_signals["JUP/SOL"][55].state == "FAIL_CLOSED_STALE_DATA"
+    assert w_b.pair_signals["JUP/SOL"][45].state == "FAIL_CLOSED_UNARRIVED_DATA"
+    assert w_b.pair_signals["JUP/SOL"][55].state == "FAIL_CLOSED_STALE_DATA"
+
+    # Shared BTC-beta tracker, healthy pairs' signals, and ALL projected weights MUST be bit-for-bit identical!
+    assert w_a.coin_betas_to_btc == w_b.coin_betas_to_btc
+    assert w_a.coin_weights == w_b.coin_weights
+    assert w_a.pair_signals["ETH/BTC"] == w_b.pair_signals["ETH/BTC"]
+    assert w_a.pair_signals["SOL/ETH"] == w_b.pair_signals["SOL/ETH"]
+
+    # Portfolio simulator marks, funding, returns & equity curve MUST also be bit-for-bit identical!
+    sim_a = simulate_kalman_pairs_portfolio(ds_a, cfg, precomputed_weights=w_a, live=False)
+    sim_b = simulate_kalman_pairs_portfolio(ds_b, cfg, precomputed_weights=w_b, live=False)
+    assert sim_a["net_returns"] == sim_b["net_returns"]
+    assert sim_a["equity_curve_usd"] == sim_b["equity_curve_usd"]
+
+    # Also verify shifted-pair alignment by common decision_ts_ms (1-bar forward shift never leaks at t=0!)
+    n_sub = 50
+    shifted_a = {
+        "ETH/BTC": list(full_ds["ETH/BTC"][:n_sub]),
+        "JUP/SOL": list(full_ds["JUP/SOL"][1 : n_sub + 1]),
+    }
+    shifted_b = {
+        "ETH/BTC": list(full_ds["ETH/BTC"][:n_sub]),
+        "JUP/SOL": [
+            PairBar(**{**shifted_a["JUP/SOL"][0].__dict__, "px_y": 999.0, "px_x": 9999.0, "btc_px": 999_999.0})
+        ] + list(shifted_a["JUP/SOL"][1:]),
+    }
+    ws_a = generate_kalman_pair_weights_causal(shifted_a, cfg, live=False)
+    ws_b = generate_kalman_pair_weights_causal(shifted_b, cfg, live=False)
+    assert len(ws_a.timestamps_ms) == n_sub + 1
+    assert ws_a.pair_signals["JUP/SOL"][0].state == "FAIL_CLOSED_MISSING_BAR"
+    assert ws_a.coin_betas_to_btc[0] == ws_b.coin_betas_to_btc[0]
+    assert ws_a.coin_weights[0] == ws_b.coin_weights[0]

@@ -53,6 +53,7 @@ from apex.desk.cross_venue_margin_rebalancer import (
     RebalancerConfig,
     TransferRoute,
     VenueMarginSnapshot,
+    VerifiedInFlightTransfer,
     annualize_funding_rate_dec,
     assert_no_secrets,
     assert_paper_shadow_only,
@@ -803,3 +804,277 @@ def test_build_margin_rebalancer_summary_full_certification_and_determinism() ->
     assert s1["lookahead_invariance_passed"] is True
     assert Decimal(s1["total_capital_saved_across_crises_usd_exact"]) > Decimal("0.00")
     assert len(s1["venue_4layer_connectivity"]) >= 5
+
+
+# ---------------------------------------------------------------------------
+# 8. Audit Regression Tests (Findings #17, #18, #19)
+# ---------------------------------------------------------------------------
+
+
+def test_finding17_bare_pending_usd_ignored_and_verified_in_flight_required() -> None:
+    """Finding #17: bare pending_inflows_by_venue USD MUST get 0.00 credit so emergency
+    deleveraging fires fail-closed; ONLY verified records (transfer_id, CONFIRMED_IN_FLIGHT/SETTLING,
+    finite eta_s < 0.35 * ttl_s) may defer reductions."""
+    # Warning-zone snapshot (h = 0.375) with ALL donor withdrawals paused so no new transfer can help.
+    venues = _make_4venue_book(
+        hl_eq=Decimal("14000.00"),
+        bin_eq=Decimal("76000.00"),
+        okx_eq=Decimal("44000.00"),
+        byb_eq=Decimal("66000.00"),
+        vol=Decimal("0.006"),
+        bin_wd_paused=True,
+        byb_wd_paused=True,
+        okx_wd_paused=True,
+    )
+
+    # 1. Bare unverified pending USD MUST be ignored (0.00 credit) -> emergency deleverage fires!
+    plan_bare = plan_margin_rebalance_causal(
+        venues,
+        pending_inflows_by_venue={"hyperliquid": Decimal("50000.00")},
+    )
+    assert plan_bare["verified_pending_inflows_usd_by_venue"] == {}
+    assert any(
+        x["reason"] == "UNVERIFIED_BARE_PENDING_USD_IGNORED"
+        for x in plan_bare["ignored_unverified_pending_inflows"]
+    )
+    assert plan_bare["action_mode"] == MODE_EMERGENCY_CROSS_VENUE_DELEVERAGE
+    assert plan_bare["deleverage_order_count"] >= 2
+
+    # 2. Unverified status ("SUBMITTED"), empty transfer_id, or slow ETA (>= 0.35 * TTL) -> 0.00 credit!
+    hl_ttl = Decimal(str(plan_bare["health_assessment"]["venues_by_id"]["hyperliquid"]["ttl_seconds"]))
+    bad_records = [
+        VerifiedInFlightTransfer(
+            transfer_id="tx-unconfirmed-1",
+            dest_venue="hyperliquid",
+            amount_usd=Decimal("30000.00"),
+            status="SUBMITTED",
+            eta_s=Decimal("60.00"),
+        ),
+        VerifiedInFlightTransfer(
+            transfer_id="",
+            dest_venue="hyperliquid",
+            amount_usd=Decimal("30000.00"),
+            status="CONFIRMED_IN_FLIGHT",
+            eta_s=Decimal("60.00"),
+        ),
+        VerifiedInFlightTransfer(
+            transfer_id="tx-too-slow-1",
+            dest_venue="hyperliquid",
+            amount_usd=Decimal("30000.00"),
+            status="SETTLING",
+            eta_s=hl_ttl * Decimal("0.50"),  # Exceeds 0.35 * TTL safety budget!
+        ),
+    ]
+    plan_bad = plan_margin_rebalance_causal(venues, verified_in_flight_transfers=bad_records)
+    assert plan_bad["verified_pending_inflows_usd_by_venue"] == {}
+    assert plan_bad["action_mode"] == MODE_EMERGENCY_CROSS_VENUE_DELEVERAGE
+    assert plan_bad["deleverage_order_count"] >= 2
+
+    # 3. Verified CONFIRMED_IN_FLIGHT record with finite eta_s < 0.35 * TTL IS credited!
+    good_record = VerifiedInFlightTransfer(
+        transfer_id="tx-verified-fast-001",
+        dest_venue="hyperliquid",
+        amount_usd=Decimal("25000.00"),
+        status="CONFIRMED_IN_FLIGHT",
+        eta_s=Decimal("120.00"),
+    )
+    plan_good = plan_margin_rebalance_causal(venues, verified_in_flight_transfers=[good_record])
+    assert plan_good["verified_pending_inflows_usd_by_venue"]["hyperliquid"] == pytest.approx(25_000.0)
+    assert plan_good["action_mode"] == MODE_HEALTHY
+    assert plan_good["deleverage_order_count"] == 0
+
+
+def test_finding18_deleverage_matches_strictly_by_canonical_instrument_never_pairs_btc_with_eth() -> None:
+    """Finding #18: paired counter-leg reductions MUST match strictly by canonical instrument
+    (NEVER pairing a BTC long with an ETH short) and report unmatched_residual_by_instrument."""
+    ts = 1_760_000_000_000
+    # Hyperliquid holds distressed Long BTC-PERP; Binance & Bybit hold healthy Short ETH-PERP!
+    cross_asset_venues = [
+        VenueMarginSnapshot(
+            venue="hyperliquid",
+            equity_usd=Decimal("11000.00"),
+            maintenance_margin_usd=Decimal("8750.00"),
+            initial_margin_usd=Decimal("17500.00"),
+            net_notional_usd=Decimal("175000.00"),
+            symbol="BTC-PERP",
+            intraday_vol_hourly=Decimal("0.03"),
+            event_ts_ms=ts,
+            arrival_ts_ms=ts + 100,
+            funding_interval_h=1,
+        ),
+        VenueMarginSnapshot(
+            venue="binance",
+            equity_usd=Decimal("79000.00"),
+            maintenance_margin_usd=Decimal("8750.00"),
+            initial_margin_usd=Decimal("17500.00"),
+            net_notional_usd=Decimal("-175000.00"),
+            symbol="ETH-PERP",
+            intraday_vol_hourly=Decimal("0.03"),
+            event_ts_ms=ts,
+            arrival_ts_ms=ts + 100,
+            funding_interval_h=8,
+        ),
+        VenueMarginSnapshot(
+            venue="bybit",
+            equity_usd=Decimal("60000.00"),
+            maintenance_margin_usd=Decimal("8750.00"),
+            initial_margin_usd=Decimal("17500.00"),
+            net_notional_usd=Decimal("-175000.00"),
+            symbol="ETHUSDT",
+            intraday_vol_hourly=Decimal("0.03"),
+            event_ts_ms=ts,
+            arrival_ts_ms=ts + 100,
+            funding_interval_h=8,
+        ),
+        VenueMarginSnapshot(
+            venue="okx",
+            equity_usd=Decimal("50000.00"),
+            maintenance_margin_usd=Decimal("0.00"),
+            initial_margin_usd=Decimal("0.00"),
+            net_notional_usd=Decimal("0.00"),
+            symbol="SOL-PERP",
+            intraday_vol_hourly=Decimal("0.03"),
+            event_ts_ms=ts,
+            arrival_ts_ms=ts + 100,
+            funding_interval_h=8,
+        ),
+    ]
+
+    plan = plan_margin_rebalance_causal(cross_asset_venues, decision_ts_ms=ts + 200)
+    assert plan["action_mode"] == MODE_EMERGENCY_CROSS_VENUE_DELEVERAGE
+    distressed = [o for o in plan["deleverage_orders"] if o["role"] == "DISTRESSED_LEG"]
+    counters = [o for o in plan["deleverage_orders"] if o["role"] == "PAIRED_HEDGE_COUNTER_LEG"]
+    assert len(distressed) == 1
+    assert distressed[0]["venue"] == "hyperliquid"
+    assert distressed[0]["instrument"] == "BTC"
+    # ETH shorts MUST NEVER be paired against a BTC long!
+    assert counters == []
+    assert "BTC" in plan["unmatched_residual_by_instrument"]
+    assert Decimal(plan["unmatched_residual_by_instrument_exact"]["BTC"]) < Decimal("0.00")
+    assert plan["delta_neutrality"]["delta_preserved"] is False
+    assert "BTC" in plan["delta_neutrality"]["unmatched_residual_by_instrument"]
+
+    # Now replace binance's ETH-PERP with BTCUSDT (same canonical instrument "BTC"!), keeping bybit ETHUSDT:
+    # BTC-PERP MUST pair strictly with BTCUSDT while ETHUSDT remains completely untouched!
+    mixed_venues = [
+        cross_asset_venues[0],
+        VenueMarginSnapshot(**{**cross_asset_venues[1].__dict__, "symbol": "BTCUSDT"}),
+        cross_asset_venues[2],
+        cross_asset_venues[3],
+    ]
+    plan_mixed = plan_margin_rebalance_causal(mixed_venues, decision_ts_ms=ts + 200)
+    mixed_counters = [o for o in plan_mixed["deleverage_orders"] if o["role"] == "PAIRED_HEDGE_COUNTER_LEG"]
+    assert len(mixed_counters) == 1
+    assert mixed_counters[0]["venue"] == "binance"
+    assert mixed_counters[0]["instrument"] == "BTC"
+    assert plan_mixed["unmatched_residual_by_instrument"] == {}
+    assert plan_mixed["delta_neutrality"]["delta_preserved"] is True
+
+
+def test_finding19_crisis_replay_never_fills_reductions_on_halted_or_zero_depth_venues() -> None:
+    """Finding #19: crisis replay MUST check trading_halted & executable depth BEFORE applying
+    reduction fills, retain exposure on halted/zero-depth venues, and size offsetting counter-legs
+    strictly from confirmed executed fills on the distressed leg."""
+    base_ts = 1_760_000_000_000
+    bar_ms = 1_800_000
+
+    # Price drops moderately then sharply enough at bar 4 to push hyperliquid (Long) into critical
+    # buffer (< 25%) WITHOUT liquidating it yet (at 0.855, HL eq = 50k - 225k*0.145 = 17.375k,
+    # MM = 0.05*225k*0.855 = 9.618k -> h=0.446; at 0.83, HL eq=11.75k, MM=9.3375k -> h=0.205 < 0.25!).
+    prices = [
+        Decimal("50000.00"),
+        Decimal("49500.00"),
+        Decimal("48500.00"),
+        Decimal("45000.00"),
+        Decimal("41500.00"),  # Bar 4: HL & OKX hit critical buffer (< 25%), still above MM!
+        Decimal("41500.00"),  # Bar 5: flat follow-up bar (still halted)
+    ]
+
+    # Case A: Hyperliquid is trading_halted on bars 4..5 (OKX open so only HL is halted!)
+    halted_bars = [
+        CrisisBar(
+            bar_index=i,
+            bar_open_ms=base_ts + i * bar_ms,
+            bar_close_ms=base_ts + (i + 1) * bar_ms,
+            event_ts_ms=base_ts + (i + 1) * bar_ms,
+            arrival_ts_ms=base_ts + (i + 1) * bar_ms + 250,
+            btc_price=px,
+            slippage_mult=Decimal("4.0") if i >= 3 else Decimal("1.0"),
+            congestion_mult=Decimal("5.0") if i >= 3 else Decimal("1.0"),
+            withdrawals_paused_venues=("binance", "bybit") if i >= 3 else (),
+            trading_halted_venues=("hyperliquid",) if i >= 4 else (),
+            prior_vol_hourly=Decimal("0.02"),
+        )
+        for i, px in enumerate(prices)
+    ]
+    rep_halted = simulate_cross_venue_crisis_rebalancing(
+        "custom_halted_venue_test",
+        starting_capital_usd=Decimal("200000.00"),
+        venue_leverage=Decimal("4.5"),
+        bars=halted_bars,
+    )
+    prot = rep_halted["protected"]
+    # Initial qty per venue = (50000 * 4.5) / 50000 = 4.5 BTC
+    assert prot["final_positions_by_venue"]["hyperliquid"] == pytest.approx(4.5, abs=1e-6)
+    assert prot["total_deleverage_orders_pending_or_rejected"] >= 1
+    assert any(
+        ev["venue"] == "hyperliquid" and ev["status"] == "PENDING_VENUE_TRADING_HALTED"
+        for ev in prot["pending_or_rejected_deleverage_events"]
+    )
+    # Because OKX filled its distressed reduction and counter-legs sized strictly to OKX's confirmed fill
+    # (NOT halted Hyperliquid's unexecuted order!), net delta stays neutral!
+    assert abs(prot["bar_trace"][4]["net_delta_usd"]) < 5.0
+    assert abs(prot["bar_trace"][5]["net_delta_usd"]) < 5.0
+
+    # Case B: Zero executable depth on Hyperliquid (open venue, depth == 0.00) -> REJECTED_ZERO_DEPTH!
+    zero_depth_bars = [
+        CrisisBar(
+            **{
+                **b.__dict__,
+                "trading_halted_venues": (),
+                "available_depth_usd_by_venue": {"hyperliquid": Decimal("0.00")} if b.bar_index >= 4 else {},
+            }
+        )
+        for b in halted_bars
+    ]
+    rep_zero = simulate_cross_venue_crisis_rebalancing(
+        "custom_zero_depth_test",
+        starting_capital_usd=Decimal("200000.00"),
+        venue_leverage=Decimal("4.5"),
+        bars=zero_depth_bars,
+    )
+    prot_z = rep_zero["protected"]
+    assert prot_z["final_positions_by_venue"]["hyperliquid"] == pytest.approx(4.5, abs=1e-6)
+    assert any(
+        ev["venue"] == "hyperliquid" and ev["status"] == "REJECTED_ZERO_DEPTH"
+        for ev in prot_z["pending_or_rejected_deleverage_events"]
+    )
+    assert abs(prot_z["bar_trace"][4]["net_delta_usd"]) < 5.0
+
+    # Case C: Partial executable depth ($25,000) on BOTH distressed longs (hyperliquid & okx) on bar 4
+    # -> Each fills at most $25k, and offsetting shorts fill strictly $50k total (preserving neutrality)!
+    partial_depth_bars = [
+        CrisisBar(
+            **{
+                **b.__dict__,
+                "trading_halted_venues": (),
+                "available_depth_usd_by_venue": (
+                    {"hyperliquid": Decimal("25000.00"), "okx": Decimal("25000.00")}
+                    if b.bar_index == 4
+                    else {}
+                ),
+            }
+        )
+        for b in halted_bars[:5]
+    ]
+    rep_part = simulate_cross_venue_crisis_rebalancing(
+        "custom_partial_depth_test",
+        starting_capital_usd=Decimal("200000.00"),
+        venue_leverage=Decimal("4.5"),
+        bars=partial_depth_bars,
+    )
+    prot_p = rep_part["protected"]
+    # $25k / $41.5k ~= 0.6024 BTC cut from 4.5 BTC -> ~3.8976 BTC retained on each distressed leg
+    assert 3.85 < prot_p["final_positions_by_venue"]["hyperliquid"] < 3.95
+    assert 3.85 < prot_p["final_positions_by_venue"]["okx"] < 3.95
+    assert abs(prot_p["bar_trace"][4]["net_delta_usd"]) < 5.0

@@ -235,6 +235,8 @@ DEFAULT_MAJOR_IMR: Decimal = Decimal("0.10")
 DEFAULT_LIQ_PENALTY_NOTIONAL_FRAC: Decimal = Decimal("0.025")
 
 VALID_FUNDING_INTERVALS_H: Tuple[int, ...] = (1, 4, 8)
+VERIFIED_IN_FLIGHT_STATUSES = frozenset({"CONFIRMED_IN_FLIGHT", "SETTLING"})
+_KNOWN_QUOTE_SUFFIXES: Tuple[str, ...] = ("USDT", "USDC", "BUSD", "USD", "PERP", "SWAP")
 
 # Base-tier unverified venue execution metadata (docs/GROUND_TRUTH.md §1.1-1.2, apex/venue_profiles.py)
 VENUE_EXECUTION_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -562,6 +564,27 @@ def _normalize_venue(venue: Any) -> str:
     return venue.strip().lower()
 
 
+def _canonical_instrument(symbol: Any) -> str:
+    """Normalize venue-specific contract symbols (e.g. 'BTC-PERP', 'BTCUSDT', 'BTC/USDT:USDT') to base asset."""
+    if not isinstance(symbol, str) or not symbol.strip():
+        return "UNKNOWN"
+    s = symbol.strip().upper()
+    if ":" in s:
+        left, right = s.split(":", 1)
+        if "/" not in left and "-" not in left and "_" not in left and len(left) <= 5 and right:
+            s = right
+        else:
+            s = left
+    for delim in ("/", "-", "_"):
+        if delim in s:
+            s = s.split(delim, 1)[0]
+    for suf in _KNOWN_QUOTE_SUFFIXES:
+        if s.endswith(suf) and len(s) > len(suf):
+            s = s[: -len(suf)]
+            break
+    return s or "UNKNOWN"
+
+
 def _venue_profile(venue: str) -> Dict[str, Any]:
     v = _normalize_venue(venue)
     if v in VENUE_EXECUTION_PROFILES:
@@ -722,6 +745,25 @@ class VenueMarginSnapshot:
     slippage_mult: Any = Decimal("1.0")
     funding_rate_per_interval: Any = Decimal("0.0")
     funding_interval_h: Optional[int] = None
+    available_depth_usd: Any = None
+
+
+@dataclass(frozen=True)
+class VerifiedInFlightTransfer:
+    """Verified in-flight transfer record required before crediting pending inflows.
+
+    Bare unverified pending USD amounts without a valid `transfer_id`, verified
+    `status in {"CONFIRMED_IN_FLIGHT", "SETTLING"}`, finite non-negative `eta_s`,
+    and `eta_s < 0.35 * ttl_s` are ignored fail-closed (`0.00` credit).
+    """
+
+    transfer_id: str
+    dest_venue: str
+    amount_usd: Any
+    status: str
+    eta_s: Any
+    source_venue: Optional[str] = None
+    asset: str = "USDC"
 
 
 @dataclass(frozen=True)
@@ -794,11 +836,18 @@ class VenueHealthAssessment:
     arrival_ts_ms: Optional[int]
     staleness_ms: Optional[int]
     fee_schedule_verified: bool = False
+    instrument: str = ""
+    available_depth_usd: Optional[Decimal] = None
+
+    def __post_init__(self) -> None:
+        if not self.instrument:
+            object.__setattr__(self, "instrument", _canonical_instrument(self.symbol))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "venue": self.venue,
             "symbol": self.symbol,
+            "instrument": self.instrument,
             "telemetry_valid": self.telemetry_valid,
             "emergency_reduce_only": self.emergency_reduce_only,
             "flags": list(self.flags),
@@ -839,6 +888,9 @@ class VenueHealthAssessment:
             "event_ts_ms": self.event_ts_ms,
             "arrival_ts_ms": self.arrival_ts_ms,
             "staleness_ms": self.staleness_ms,
+            "available_depth_usd": (
+                None if self.available_depth_usd is None else _dec_to_float(self.available_depth_usd)
+            ),
             "fee_schedule_verified": False,
         }
 
@@ -936,8 +988,13 @@ class DeleverageOrder:
     execution_mode: str = EXECUTION_MODE
     live_order_capable: bool = False
     fee_schedule_verified: bool = False
+    instrument: str = ""
+    execution_status: str = "READY"
+    executable_now: bool = True
 
     def __post_init__(self) -> None:
+        if not self.instrument:
+            object.__setattr__(self, "instrument", _canonical_instrument(self.symbol))
         if self.reduce_only is not True or self.unblockable_risk_reduction is not True:
             raise ValueError("DeleverageOrder invariant violation: reduce_only must be True")
         if self.execution_mode != EXECUTION_MODE or self.live_order_capable is not False:
@@ -952,6 +1009,7 @@ class DeleverageOrder:
             "cloid": self.cloid,
             "venue": self.venue,
             "symbol": self.symbol,
+            "instrument": self.instrument,
             "role": self.role,
             "side": self.side,
             "reduce_fraction": _dec_to_float(self.reduce_fraction),
@@ -963,6 +1021,8 @@ class DeleverageOrder:
             "estimated_exec_cost_usd": _dec_to_float(self.estimated_exec_cost_usd),
             "estimated_exec_cost_usd_exact": _usd_str(self.estimated_exec_cost_usd),
             "reason": self.reason,
+            "execution_status": self.execution_status,
+            "executable_now": bool(self.executable_now),
             "flatten_all_positions": self.flatten_all_positions,
             "reduce_only": True,
             "unblockable_risk_reduction": True,
@@ -994,6 +1054,7 @@ class CrisisBar:
     collateral_depeg_by_venue: Mapping[str, Decimal] = field(default_factory=dict)
     adl_haircut_by_venue: Mapping[str, Decimal] = field(default_factory=dict)
     prior_vol_hourly: Decimal = Decimal("0.015")
+    available_depth_usd_by_venue: Mapping[str, Decimal] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1105,6 +1166,7 @@ def _coerce_venue_snapshot(raw: Union[VenueMarginSnapshot, Mapping[str, Any]]) -
             slippage_mult=raw.get("slippage_mult", Decimal("1.0")),
             funding_rate_per_interval=raw.get("funding_rate_per_interval", Decimal("0.0")),
             funding_interval_h=raw.get("funding_interval_h"),
+            available_depth_usd=raw.get("available_depth_usd"),
         )
     raise TypeError(f"Expected VenueMarginSnapshot or Mapping, got {type(raw).__name__}")
 
@@ -1217,6 +1279,11 @@ def _assess_venues_internal(
         )
         fund_dec = _parse_decimal_strict(snap.funding_rate_per_interval)
         fund_iv = snap.funding_interval_h if snap.funding_interval_h is not None else int(prof["funding_interval_h"])
+        avail_depth_dec = (
+            _parse_decimal_strict(snap.available_depth_usd)
+            if snap.available_depth_usd is not None
+            else None
+        )
 
         # Timestamp & causal arrival checks.
         ev_ts = _require_int_ts(snap.event_ts_ms)
@@ -1247,6 +1314,15 @@ def _assess_venues_internal(
         if (
             snap.reported_withdrawable_usd is not None
             and (rep_wd_dec is None or rep_wd_dec < _ZERO)
+        ):
+            telemetry_valid = False
+            flags.append(FLAG_VENUE_NON_FINITE)
+            if FLAG_VENUE_TELEMETRY_STALE not in flags:
+                flags.append(FLAG_VENUE_TELEMETRY_STALE)
+
+        if (
+            snap.available_depth_usd is not None
+            and (avail_depth_dec is None or avail_depth_dec < _ZERO)
         ):
             telemetry_valid = False
             flags.append(FLAG_VENUE_NON_FINITE)
@@ -1326,11 +1402,20 @@ def _assess_venues_internal(
             else _ZERO
         )
 
+        clean_avail_depth = (
+            quantize_usd(avail_depth_dec)
+            if (avail_depth_dec is not None and avail_depth_dec >= _ZERO)
+            else None
+        )
+        clean_sym = str(snap.symbol).strip() or "BTC-PERP"
+        clean_inst = _canonical_instrument(clean_sym)
+
         if not telemetry_valid:
             # Fail-closed zeroed healthy metrics + mandatory emergency reduce-only flag.
             prelim.append({
                 "venue": vname,
-                "symbol": str(snap.symbol).strip() or "BTC-PERP",
+                "symbol": clean_sym,
+                "instrument": clean_inst,
                 "telemetry_valid": False,
                 "emergency_reduce_only": True,
                 "flags": tuple(dict.fromkeys(flags)),
@@ -1361,6 +1446,7 @@ def _assess_venues_internal(
                 "event_ts_ms": ev_ts,
                 "arrival_ts_ms": arr_ts,
                 "staleness_ms": staleness_ms,
+                "available_depth_usd": clean_avail_depth,
             })
             continue
 
@@ -1454,7 +1540,8 @@ def _assess_venues_internal(
         total_healthy_equity = quantize_usd(total_healthy_equity + max(_ZERO, eff_eq))
         prelim.append({
             "venue": vname,
-            "symbol": str(snap.symbol).strip() or "BTC-PERP",
+            "symbol": clean_sym,
+            "instrument": clean_inst,
             "telemetry_valid": True,
             "emergency_reduce_only": emergency_reduce_only,
             "flags": tuple(dict.fromkeys(flags)),
@@ -1485,6 +1572,7 @@ def _assess_venues_internal(
             "event_ts_ms": ev_ts,
             "arrival_ts_ms": arr_ts,
             "staleness_ms": staleness_ms,
+            "available_depth_usd": clean_avail_depth,
         })
 
     # Pass 2: compute concentration share and attach concentration breach flags.
@@ -1540,6 +1628,8 @@ def _assess_venues_internal(
                 arrival_ts_ms=item["arrival_ts_ms"],
                 staleness_ms=item["staleness_ms"],
                 fee_schedule_verified=False,
+                instrument=item["instrument"],
+                available_depth_usd=item["available_depth_usd"],
             )
         )
 
@@ -1727,7 +1817,8 @@ def plan_margin_rebalance_causal(
     routes: Optional[Sequence[Union[TransferRoute, Mapping[str, Any]]]] = None,
     *,
     decision_ts_ms: Optional[int] = None,
-    pending_inflows_by_venue: Optional[Mapping[str, Union[Decimal, float, int, str]]] = None,
+    pending_inflows_by_venue: Optional[Mapping[str, Any]] = None,
+    verified_in_flight_transfers: Optional[Sequence[Union[VerifiedInFlightTransfer, Mapping[str, Any]]]] = None,
     config: Optional[RebalancerConfig] = None,
     live: bool = False,
 ) -> Dict[str, Any]:
@@ -1739,15 +1830,24 @@ def plan_margin_rebalance_causal(
       when `L_{u->v} < 0.35 * TTL_v` and post-transfer recipient share `<= 35%`.
 
     Mode 2 (`EMERGENCY_CROSS_VENUE_DELEVERAGE`):
-      Immediate paired reduce-only cross-venue leg reductions preserving
-      delta-neutrality whenever `L_{u->v} >= 0.35 * TTL_v`, all donors have paused
-      withdrawals, bridges are paused/congested, `h_v < 25%`, or `VENUE_TELEMETRY_STALE`.
+      Immediate paired reduce-only cross-venue leg reductions matched strictly by
+      canonical base instrument (`instrument == instrument`) whenever `L_{u->v} >= 0.35 * TTL_v`,
+      all donors have paused withdrawals, bridges are paused/congested, `h_v < 25%`,
+      or `VENUE_TELEMETRY_STALE`.
+
+    Pending Transfer Verification Fail-Closed Gate:
+      Bare unverified `pending_inflows_by_venue[venue] = <USD>` amounts WITHOUT a
+      verified transfer record (`transfer_id`, `status in {"CONFIRMED_IN_FLIGHT", "SETTLING"}`,
+      finite `eta_s >= 0`, and `eta_s < 0.35 * TTL_v`) are ignored (`0.00` credit) so
+      emergency deleveraging NEVER gets suppressed by unverified pending balances.
     """
     assert_paper_shadow_only(live=live)
     if routes is not None:
         assert_no_secrets(routes, _path="$.routes")
     if pending_inflows_by_venue is not None:
         assert_no_secrets(pending_inflows_by_venue, _path="$.pending_inflows_by_venue")
+    if verified_in_flight_transfers is not None:
+        assert_no_secrets(verified_in_flight_transfers, _path="$.verified_in_flight_transfers")
 
     cfg = config if config is not None else RebalancerConfig()
     assessments, resolved_ts, total_healthy_eq, portfolio_flags = _assess_venues_internal(
@@ -1755,16 +1855,118 @@ def plan_margin_rebalance_causal(
     )
     by_venue: Dict[str, VenueHealthAssessment] = {a.venue: a for a in assessments}
 
-    # Parse optional pending in-flight inflows (ONLY used to avoid duplicate planned transfers;
-    # NEVER counted as settled equity for critical-buffer or emergency-deleverage protection!).
-    pending_inflows: Dict[str, Decimal] = {}
+    # Parse and strictly verify in-flight transfer records.
+    # Bare scalar USD amounts without transfer_id + verified status + finite ETA are
+    # ignored fail-closed (0.00 credit) so they NEVER suppress emergency reductions.
+    verified_records_by_venue: Dict[str, List[Tuple[str, Decimal, Decimal, str]]] = {}
+    ignored_unverified_pending: List[Dict[str, Any]] = []
+    seen_transfer_ids: Set[str] = set()
+
+    def _ingest_transfer_candidate(raw_item: Any, *, default_venue: Optional[str] = None) -> None:
+        if isinstance(raw_item, VerifiedInFlightTransfer):
+            tid_raw = raw_item.transfer_id
+            dst_raw = raw_item.dest_venue
+            amt_raw = raw_item.amount_usd
+            st_raw = raw_item.status
+            eta_raw = raw_item.eta_s
+        elif isinstance(raw_item, Mapping):
+            tid_raw = raw_item.get("transfer_id")
+            dst_raw = raw_item.get("dest_venue", default_venue)
+            amt_raw = raw_item.get("amount_usd", raw_item.get("inflow_usd"))
+            st_raw = raw_item.get("status")
+            eta_raw = raw_item.get("eta_s")
+        else:
+            # Bare scalar pending USD without transfer_id/status/eta -> FAIL-CLOSED IGNORE!
+            ignored_unverified_pending.append({
+                "dest_venue": default_venue,
+                "transfer_id": None,
+                "reason": "UNVERIFIED_BARE_PENDING_USD_IGNORED",
+                "credited_usd": 0.0,
+            })
+            return
+
+        try:
+            dst_norm = _normalize_venue(dst_raw)
+        except ValueError:
+            ignored_unverified_pending.append({
+                "dest_venue": default_venue,
+                "transfer_id": str(tid_raw) if isinstance(tid_raw, str) else None,
+                "reason": "INVALID_TRANSFER_DEST_VENUE",
+                "credited_usd": 0.0,
+            })
+            return
+
+        if not isinstance(tid_raw, str) or not tid_raw.strip():
+            ignored_unverified_pending.append({
+                "dest_venue": dst_norm,
+                "transfer_id": None,
+                "reason": "MISSING_TRANSFER_ID",
+                "credited_usd": 0.0,
+            })
+            return
+        tid = tid_raw.strip()
+        if tid in seen_transfer_ids:
+            ignored_unverified_pending.append({
+                "dest_venue": dst_norm,
+                "transfer_id": tid,
+                "reason": "DUPLICATE_TRANSFER_ID",
+                "credited_usd": 0.0,
+            })
+            return
+
+        st_norm = st_raw.strip().upper() if isinstance(st_raw, str) else ""
+        if st_norm not in VERIFIED_IN_FLIGHT_STATUSES:
+            ignored_unverified_pending.append({
+                "dest_venue": dst_norm,
+                "transfer_id": tid,
+                "status": st_norm or None,
+                "reason": "UNVERIFIED_TRANSFER_STATUS",
+                "credited_usd": 0.0,
+            })
+            return
+
+        eta_dec = _parse_decimal_strict(eta_raw)
+        if eta_dec is None or eta_dec < _ZERO:
+            ignored_unverified_pending.append({
+                "dest_venue": dst_norm,
+                "transfer_id": tid,
+                "status": st_norm,
+                "reason": "INVALID_TRANSFER_ETA",
+                "credited_usd": 0.0,
+            })
+            return
+
+        amt_dec = _parse_decimal_strict(amt_raw)
+        if amt_dec is None or amt_dec <= _ZERO:
+            ignored_unverified_pending.append({
+                "dest_venue": dst_norm,
+                "transfer_id": tid,
+                "status": st_norm,
+                "reason": "INVALID_TRANSFER_AMOUNT",
+                "credited_usd": 0.0,
+            })
+            return
+
+        seen_transfer_ids.add(tid)
+        verified_records_by_venue.setdefault(dst_norm, []).append(
+            (tid, quantize_usd(amt_dec), quantize_usd(eta_dec), st_norm)
+        )
+
+    if verified_in_flight_transfers is not None:
+        for item in verified_in_flight_transfers:
+            _ingest_transfer_candidate(item)
+
     if pending_inflows_by_venue is not None:
-        for vk, amt in pending_inflows_by_venue.items():
+        for vk, val in pending_inflows_by_venue.items():
             v_norm = _normalize_venue(vk)
-            d_amt = _require_decimal(amt, f"pending_inflows_by_venue[{v_norm!r}]")
-            if d_amt < _ZERO:
-                raise ValueError(f"pending inflow for {v_norm!r} must be >= 0, got {d_amt}")
-            pending_inflows[v_norm] = quantize_usd(d_amt)
+            if isinstance(val, (VerifiedInFlightTransfer, Mapping)):
+                _ingest_transfer_candidate(val, default_venue=v_norm)
+            elif isinstance(val, (list, tuple)):
+                for sub_item in val:
+                    _ingest_transfer_candidate(sub_item, default_venue=v_norm)
+            else:
+                # Bare scalar pending USD without transfer_id, status, and finite ETA MUST be ignored!
+                _ingest_transfer_candidate(val, default_venue=v_norm)
 
     route_list: List[TransferRoute] = (
         [_coerce_transfer_route(r) for r in routes]
@@ -1798,8 +2000,16 @@ def plan_margin_rebalance_causal(
 
     transfer_instructions: List[TransferInstruction] = []
     route_rejections: List[Dict[str, Any]] = []
+    for ign in ignored_unverified_pending:
+        route_rejections.append({
+            "dest_venue": ign["dest_venue"],
+            "source_venue": None,
+            "rail_id": ign.get("transfer_id"),
+            "reason": ign["reason"],
+        })
     recipient_received: Dict[str, Decimal] = {a.venue: _ZERO for a in assessments}
     donor_sent: Dict[str, Decimal] = {a.venue: _ZERO for a in assessments}
+    verified_credited_pending_by_venue: Dict[str, Decimal] = {a.venue: _ZERO for a in assessments}
     running_total_eq = total_healthy_eq
     used_route_budget: Dict[str, Decimal] = {}
 
@@ -1807,265 +2017,287 @@ def plan_margin_rebalance_causal(
     # Phase A: Minimum-Cost Cycle-Free Planned Rebalance Transfers
     # ------------------------------------------------------------------
     for rec in planned_recipients:
-        already_in_flight = pending_inflows.get(rec.venue, _ZERO)
+        safe_ttl_budget = quantize_usd(rec.ttl_seconds * cfg.ttl_safety_fraction)
+        already_in_flight = _ZERO
+        for tid, amt_d, eta_d, st_norm in verified_records_by_venue.get(rec.venue, ()):
+            if eta_d < safe_ttl_budget:
+                already_in_flight = quantize_usd(already_in_flight + amt_d)
+            else:
+                ignored_unverified_pending.append({
+                    "dest_venue": rec.venue,
+                    "transfer_id": tid,
+                    "status": st_norm,
+                    "eta_s": _dec_to_float(eta_d),
+                    "safe_ttl_budget_s": _dec_to_float(safe_ttl_budget),
+                    "reason": "IN_FLIGHT_ETA_EXCEEDS_SAFE_TTL",
+                    "credited_usd": 0.0,
+                })
+                route_rejections.append({
+                    "dest_venue": rec.venue,
+                    "source_venue": None,
+                    "rail_id": tid,
+                    "reason": "IN_FLIGHT_ETA_EXCEEDS_SAFE_TTL",
+                    "effective_latency_s": _dec_to_float(eta_d),
+                    "safe_ttl_budget_s": _dec_to_float(safe_ttl_budget),
+                })
+
+        verified_credited_pending_by_venue[rec.venue] = already_in_flight
         remaining_need = quantize_usd(max(_ZERO, rec.deficit_to_target_usd - already_in_flight))
-        if remaining_need <= _ZERO:
-            continue
-
-        # Compute concentration headroom for recipient: post-transfer equity <= cap * total_post_eq.
-        current_rec_eq = quantize_usd(rec.effective_equity_usd + recipient_received[rec.venue])
-        max_allowed_rec_eq = quantize_usd(running_total_eq * cfg.max_venue_concentration_pct)
-        conc_headroom = quantize_usd(max(_ZERO, max_allowed_rec_eq - current_rec_eq))
-        if conc_headroom <= _ZERO:
-            route_rejections.append({
-                "dest_venue": rec.venue,
-                "source_venue": None,
-                "rail_id": None,
-                "reason": "RECIPIENT_AT_CONCENTRATION_CAP",
-                "detail": (
-                    f"{rec.venue} share {float(rec.concentration_share):.4f} already at/above "
-                    f"cap {float(cfg.max_venue_concentration_pct):.4f}"
-                ),
-            })
-            emergency_reasons.setdefault(rec.venue, []).append("CONCENTRATION_CAP_BLOCKS_TRANSFER")
-            continue
-
-        target_inflow_cap = min(remaining_need, conc_headroom)
-
-        # Evaluate all directed routes into `rec.venue`.
-        candidates: List[Tuple[Decimal, Decimal, Decimal, str, str, TransferRoute, Decimal, Decimal, Decimal, Optional[Decimal], Decimal]] = []
         saw_any_route = False
-        for r in route_list:
-            dst = _normalize_venue(r.dest_venue)
-            if dst != rec.venue:
-                continue
-            saw_any_route = True
-            src = _normalize_venue(r.source_venue)
-            if src == dst or src not in by_venue:
+        candidates: List[Tuple[Decimal, Decimal, Decimal, str, str, TransferRoute, Decimal, Decimal, Decimal, Optional[Decimal], Decimal]] = []
+
+        if remaining_need > _ZERO:
+            # Compute concentration headroom for recipient: post-transfer equity <= cap * total_post_eq.
+            current_rec_eq = quantize_usd(rec.effective_equity_usd + recipient_received[rec.venue])
+            max_allowed_rec_eq = quantize_usd(running_total_eq * cfg.max_venue_concentration_pct)
+            conc_headroom = quantize_usd(max(_ZERO, max_allowed_rec_eq - current_rec_eq))
+            if conc_headroom <= _ZERO:
                 route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "UNKNOWN_OR_SELF_SOURCE",
+                    "dest_venue": rec.venue,
+                    "source_venue": None,
+                    "rail_id": None,
+                    "reason": "RECIPIENT_AT_CONCENTRATION_CAP",
+                    "detail": (
+                        f"{rec.venue} share {float(rec.concentration_share):.4f} already at/above "
+                        f"cap {float(cfg.max_venue_concentration_pct):.4f}"
+                    ),
                 })
+                emergency_reasons.setdefault(rec.venue, []).append("CONCENTRATION_CAP_BLOCKS_TRANSFER")
                 continue
 
-            src_a = by_venue[src]
-            if not src_a.telemetry_valid:
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "DONOR_TELEMETRY_STALE",
-                })
-                continue
-            if src_a.withdrawals_paused:
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "DONOR_WITHDRAWALS_PAUSED",
-                })
-                continue
-            if donor_remaining.get(src, _ZERO) <= _ZERO:
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "DONOR_NO_FREE_WITHDRAWABLE_EXCESS",
-                })
-                continue
+            target_inflow_cap = min(remaining_need, conc_headroom)
 
-            # Validate route numeric fields fail-closed.
-            eff_lat = r.effective_latency_s()
-            cong_mult = _parse_decimal_strict(r.congestion_multiplier)
-            fee_bps = _parse_decimal_strict(r.bridge_fee_bps)
-            gas_usd = _parse_decimal_strict(r.gas_usd)
-            min_tx = _parse_decimal_strict(r.min_transfer_usd)
-            max_tx = _parse_decimal_strict(r.max_transfer_usd) if r.max_transfer_usd is not None else None
+            # Evaluate all directed routes into `rec.venue`.
+            for r in route_list:
+                dst = _normalize_venue(r.dest_venue)
+                if dst != rec.venue:
+                    continue
+                saw_any_route = True
+                src = _normalize_venue(r.source_venue)
+                if src == dst or src not in by_venue:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "UNKNOWN_OR_SELF_SOURCE",
+                    })
+                    continue
 
-            if (
-                eff_lat is None
-                or cong_mult is None
-                or fee_bps is None
-                or gas_usd is None
-                or min_tx is None
-                or fee_bps < _ZERO
-                or fee_bps >= _BP_DIVISOR
-                or gas_usd < _ZERO
-                or min_tx < _ZERO
-                or (r.max_transfer_usd is not None and (max_tx is None or max_tx <= _ZERO))
-            ):
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "ROUTE_TELEMETRY_INVALID",
-                })
-                continue
+                src_a = by_venue[src]
+                if not src_a.telemetry_valid:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "DONOR_TELEMETRY_STALE",
+                    })
+                    continue
+                if src_a.withdrawals_paused:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "DONOR_WITHDRAWALS_PAUSED",
+                    })
+                    continue
+                if donor_remaining.get(src, _ZERO) <= _ZERO:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "DONOR_NO_FREE_WITHDRAWABLE_EXCESS",
+                    })
+                    continue
 
-            if r.paused:
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "BRIDGE_PAUSED",
-                })
-                continue
+                # Validate route numeric fields fail-closed.
+                eff_lat = r.effective_latency_s()
+                cong_mult = _parse_decimal_strict(r.congestion_multiplier)
+                fee_bps = _parse_decimal_strict(r.bridge_fee_bps)
+                gas_usd = _parse_decimal_strict(r.gas_usd)
+                min_tx = _parse_decimal_strict(r.min_transfer_usd)
+                max_tx = _parse_decimal_strict(r.max_transfer_usd) if r.max_transfer_usd is not None else None
 
-            if cong_mult > cfg.max_congestion_multiplier:
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "BRIDGE_CONGESTION_GUARD",
-                    "congestion_multiplier": _dec_to_float(cong_mult),
-                })
-                continue
+                if (
+                    eff_lat is None
+                    or cong_mult is None
+                    or fee_bps is None
+                    or gas_usd is None
+                    or min_tx is None
+                    or fee_bps < _ZERO
+                    or fee_bps >= _BP_DIVISOR
+                    or gas_usd < _ZERO
+                    or min_tx < _ZERO
+                    or (r.max_transfer_usd is not None and (max_tx is None or max_tx <= _ZERO))
+                ):
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "ROUTE_TELEMETRY_INVALID",
+                    })
+                    continue
 
-            # Mandatory latency vs TTL safety gate: L_{u->v} < 0.35 * TTL_v
-            safe_budget = quantize_usd(rec.ttl_seconds * cfg.ttl_safety_fraction)
-            if eff_lat >= safe_budget:
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "LATENCY_EXCEEDS_SAFE_TTL",
-                    "effective_latency_s": _dec_to_float(eff_lat),
-                    "safe_ttl_budget_s": _dec_to_float(safe_budget),
-                })
-                continue
+                if r.paused:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "BRIDGE_PAUSED",
+                    })
+                    continue
 
-            # Estimate marginal unit cost per dollar delivered for minimum-cost ranking.
-            probe_inflow = min(target_inflow_cap, donor_remaining[src])
-            denom_rate = _ONE - (fee_bps / _BP_DIVISOR)
-            probe_out = quantize_usd((probe_inflow + gas_usd) / denom_rate)
-            probe_out = min(probe_out, donor_remaining[src])
-            if max_tx is not None:
-                rem_route_cap = quantize_usd(max(_ZERO, max_tx - used_route_budget.get(r.rail_id, _ZERO)))
-                probe_out = min(probe_out, rem_route_cap)
-            _, probe_fee, probe_net = _compute_transfer_fee_and_inflow(probe_out, fee_bps, gas_usd)
-            eff_min_tx = max(cfg.min_transfer_usd, quantize_usd(min_tx))
-            if probe_out < eff_min_tx or probe_net <= _ZERO:
-                route_rejections.append({
-                    "dest_venue": dst,
-                    "source_venue": src,
-                    "rail_id": r.rail_id,
-                    "reason": "BELOW_MIN_TRANSFER_OR_NON_POSITIVE_NET",
-                })
-                continue
+                if cong_mult > cfg.max_congestion_multiplier:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "BRIDGE_CONGESTION_GUARD",
+                        "congestion_multiplier": _dec_to_float(cong_mult),
+                    })
+                    continue
 
-            unit_cost = quantize_ratio(probe_fee / probe_net)
-            donor_excess_conc = max(_ZERO, src_a.concentration_share - cfg.max_venue_concentration_pct)
-            candidates.append((
-                unit_cost,
-                -donor_excess_conc,
-                eff_lat,
-                src,
-                r.rail_id,
-                r,
-                eff_lat,
-                fee_bps,
-                gas_usd,
-                max_tx,
-                eff_min_tx,
-            ))
+                # Mandatory latency vs TTL safety gate: L_{u->v} < 0.35 * TTL_v
+                if eff_lat >= safe_ttl_budget:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "LATENCY_EXCEEDS_SAFE_TTL",
+                        "effective_latency_s": _dec_to_float(eff_lat),
+                        "safe_ttl_budget_s": _dec_to_float(safe_ttl_budget),
+                    })
+                    continue
 
-        # Sort by minimum unit transfer cost, then draining over-concentrated donors, then lowest latency.
-        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+                # Estimate marginal unit cost per dollar delivered for minimum-cost ranking.
+                probe_inflow = min(target_inflow_cap, donor_remaining[src])
+                denom_rate = _ONE - (fee_bps / _BP_DIVISOR)
+                probe_out = quantize_usd((probe_inflow + gas_usd) / denom_rate)
+                probe_out = min(probe_out, donor_remaining[src])
+                if max_tx is not None:
+                    rem_route_cap = quantize_usd(max(_ZERO, max_tx - used_route_budget.get(r.rail_id, _ZERO)))
+                    probe_out = min(probe_out, rem_route_cap)
+                _, probe_fee, probe_net = _compute_transfer_fee_and_inflow(probe_out, fee_bps, gas_usd)
+                eff_min_tx = max(cfg.min_transfer_usd, quantize_usd(min_tx))
+                if probe_out < eff_min_tx or probe_net <= _ZERO:
+                    route_rejections.append({
+                        "dest_venue": dst,
+                        "source_venue": src,
+                        "rail_id": r.rail_id,
+                        "reason": "BELOW_MIN_TRANSFER_OR_NON_POSITIVE_NET",
+                    })
+                    continue
 
-        for cand in candidates:
-            if remaining_need <= _ZERO:
-                break
-            _, _, _, src, rail_id, route_obj, eff_lat, fee_bps, gas_usd, max_tx, eff_min_tx = cand
-            avail_donor = donor_remaining.get(src, _ZERO)
-            if avail_donor < eff_min_tx:
-                continue
+                unit_cost = quantize_ratio(probe_fee / probe_net)
+                donor_excess_conc = max(_ZERO, src_a.concentration_share - cfg.max_venue_concentration_pct)
+                candidates.append((
+                    unit_cost,
+                    -donor_excess_conc,
+                    eff_lat,
+                    src,
+                    r.rail_id,
+                    r,
+                    eff_lat,
+                    fee_bps,
+                    gas_usd,
+                    max_tx,
+                    eff_min_tx,
+                ))
 
-            # Recompute exact concentration headroom against live running_total_eq.
-            cur_rec_eq = quantize_usd(rec.effective_equity_usd + recipient_received[rec.venue])
-            max_cap_eq = quantize_usd(running_total_eq * cfg.max_venue_concentration_pct)
-            cur_headroom = quantize_usd(max(_ZERO, max_cap_eq - cur_rec_eq))
-            desired_inflow = min(remaining_need, cur_headroom)
-            if desired_inflow <= _ZERO:
-                break
+            # Sort by minimum unit transfer cost, then draining over-concentrated donors, then lowest latency.
+            candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
 
-            denom_rate = _ONE - (fee_bps / _BP_DIVISOR)
-            outflow = quantize_usd((desired_inflow + gas_usd) / denom_rate)
-            outflow = min(outflow, avail_donor)
-            if max_tx is not None:
-                rem_route_cap = quantize_usd(max(_ZERO, max_tx - used_route_budget.get(rail_id, _ZERO)))
-                outflow = min(outflow, rem_route_cap)
-            if outflow < eff_min_tx:
-                continue
-
-            bps_fee, total_fee, inflow = _compute_transfer_fee_and_inflow(outflow, fee_bps, gas_usd)
-
-            # Enforce strict post-transfer concentration cap: (cur_rec_eq + inflow) <= cap * (running_total_eq - total_fee).
-            while outflow >= eff_min_tx and inflow > _ZERO:
-                post_tot = quantize_usd(running_total_eq - total_fee)
-                post_cap = quantize_usd(post_tot * cfg.max_venue_concentration_pct)
-                if cur_rec_eq + inflow <= post_cap:
+            for cand in candidates:
+                if remaining_need <= _ZERO:
                     break
-                excess = quantize_usd((cur_rec_eq + inflow) - post_cap)
-                step = max(_CENT, excess)
-                outflow = quantize_usd(outflow - step)
+                _, _, _, src, rail_id, route_obj, eff_lat, fee_bps, gas_usd, max_tx, eff_min_tx = cand
+                avail_donor = donor_remaining.get(src, _ZERO)
+                if avail_donor < eff_min_tx:
+                    continue
+
+                # Recompute exact concentration headroom against live running_total_eq.
+                cur_rec_eq = quantize_usd(rec.effective_equity_usd + recipient_received[rec.venue])
+                max_cap_eq = quantize_usd(running_total_eq * cfg.max_venue_concentration_pct)
+                cur_headroom = quantize_usd(max(_ZERO, max_cap_eq - cur_rec_eq))
+                desired_inflow = min(remaining_need, cur_headroom)
+                if desired_inflow <= _ZERO:
+                    break
+
+                denom_rate = _ONE - (fee_bps / _BP_DIVISOR)
+                outflow = quantize_usd((desired_inflow + gas_usd) / denom_rate)
+                outflow = min(outflow, avail_donor)
+                if max_tx is not None:
+                    rem_route_cap = quantize_usd(max(_ZERO, max_tx - used_route_budget.get(rail_id, _ZERO)))
+                    outflow = min(outflow, rem_route_cap)
                 if outflow < eff_min_tx:
-                    break
+                    continue
+
                 bps_fee, total_fee, inflow = _compute_transfer_fee_and_inflow(outflow, fee_bps, gas_usd)
 
-            if outflow < eff_min_tx or inflow <= _ZERO:
-                continue
+                # Enforce strict post-transfer concentration cap: (cur_rec_eq + inflow) <= cap * (running_total_eq - total_fee).
+                while outflow >= eff_min_tx and inflow > _ZERO:
+                    post_tot = quantize_usd(running_total_eq - total_fee)
+                    post_cap = quantize_usd(post_tot * cfg.max_venue_concentration_pct)
+                    if cur_rec_eq + inflow <= post_cap:
+                        break
+                    excess = quantize_usd((cur_rec_eq + inflow) - post_cap)
+                    step = max(_CENT, excess)
+                    outflow = quantize_usd(outflow - step)
+                    if outflow < eff_min_tx:
+                        break
+                    bps_fee, total_fee, inflow = _compute_transfer_fee_and_inflow(outflow, fee_bps, gas_usd)
 
-            # Re-verify exact USD conservation before appending instruction.
-            assert outflow == quantize_usd(inflow + total_fee)
+                if outflow < eff_min_tx or inflow <= _ZERO:
+                    continue
 
-            lat_ratio = (
-                quantize_ratio(eff_lat / rec.ttl_seconds)
-                if rec.ttl_seconds > _ZERO
-                else Decimal("1.000000")
-            )
-            inst_id = "tx-" + _sha256_hex({
-                "ts": resolved_ts,
-                "rail_id": rail_id,
-                "src": src,
-                "dst": rec.venue,
-                "outflow": _usd_str(outflow),
-                "seq": len(transfer_instructions),
-            })[:20]
+                # Re-verify exact USD conservation before appending instruction.
+                assert outflow == quantize_usd(inflow + total_fee)
 
-            transfer_instructions.append(
-                TransferInstruction(
-                    instruction_id=inst_id,
-                    rail_id=rail_id,
-                    source_venue=src,
-                    dest_venue=rec.venue,
-                    asset=str(route_obj.asset).strip().upper() or "USDC",
-                    outflow_usd=outflow,
-                    fee_usd=total_fee,
-                    bps_fee_usd=bps_fee,
-                    gas_usd=quantize_usd(gas_usd),
-                    inflow_usd=inflow,
-                    effective_latency_s=eff_lat,
-                    dest_ttl_seconds=rec.ttl_seconds,
-                    latency_to_ttl_ratio=lat_ratio,
-                    approval_required=True,
-                    requires_explicit_owner_approval=True,
-                    advisory_only=True,
-                    executed=False,
-                    execution_mode=EXECUTION_MODE,
-                    live_order_capable=False,
-                    fee_schedule_verified=False,
+                lat_ratio = (
+                    quantize_ratio(eff_lat / rec.ttl_seconds)
+                    if rec.ttl_seconds > _ZERO
+                    else Decimal("1.000000")
                 )
-            )
-            donor_remaining[src] = quantize_usd(avail_donor - outflow)
-            donor_sent[src] = quantize_usd(donor_sent[src] + outflow)
-            recipient_received[rec.venue] = quantize_usd(recipient_received[rec.venue] + inflow)
-            used_route_budget[rail_id] = quantize_usd(used_route_budget.get(rail_id, _ZERO) + outflow)
-            running_total_eq = quantize_usd(running_total_eq - total_fee)
-            remaining_need = quantize_usd(max(_ZERO, remaining_need - inflow))
+                inst_id = "tx-" + _sha256_hex({
+                    "ts": resolved_ts,
+                    "rail_id": rail_id,
+                    "src": src,
+                    "dst": rec.venue,
+                    "outflow": _usd_str(outflow),
+                    "seq": len(transfer_instructions),
+                })[:20]
 
-        # Check if planned transfers + pending inflows suffice to lift venue out of warning zone.
+                transfer_instructions.append(
+                    TransferInstruction(
+                        instruction_id=inst_id,
+                        rail_id=rail_id,
+                        source_venue=src,
+                        dest_venue=rec.venue,
+                        asset=str(route_obj.asset).strip().upper() or "USDC",
+                        outflow_usd=outflow,
+                        fee_usd=total_fee,
+                        bps_fee_usd=bps_fee,
+                        gas_usd=quantize_usd(gas_usd),
+                        inflow_usd=inflow,
+                        effective_latency_s=eff_lat,
+                        dest_ttl_seconds=rec.ttl_seconds,
+                        latency_to_ttl_ratio=lat_ratio,
+                        approval_required=True,
+                        requires_explicit_owner_approval=True,
+                        advisory_only=True,
+                        executed=False,
+                        execution_mode=EXECUTION_MODE,
+                        live_order_capable=False,
+                        fee_schedule_verified=False,
+                    )
+                )
+                donor_remaining[src] = quantize_usd(avail_donor - outflow)
+                donor_sent[src] = quantize_usd(donor_sent[src] + outflow)
+                recipient_received[rec.venue] = quantize_usd(recipient_received[rec.venue] + inflow)
+                used_route_budget[rail_id] = quantize_usd(used_route_budget.get(rail_id, _ZERO) + outflow)
+                running_total_eq = quantize_usd(running_total_eq - total_fee)
+                remaining_need = quantize_usd(max(_ZERO, remaining_need - inflow))
+
+        # Check if planned transfers + VERIFIED fast-ETA in-flight inflows suffice to lift venue out of warning zone.
         proj_eq_after_tx = quantize_usd(
             rec.effective_equity_usd + recipient_received[rec.venue] + already_in_flight
         )
@@ -2098,15 +2330,22 @@ def plan_margin_rebalance_causal(
 
     # ------------------------------------------------------------------
     # Phase B: Emergency Cross-Venue Paired Reduce-Only Deleveraging
+    #          (Matched strictly by canonical instrument; never fills halted venues!)
     # ------------------------------------------------------------------
     deleverage_orders: List[DeleverageOrder] = []
     distressed_cut_by_venue: Dict[str, Decimal] = {}
-    distressed_long_cut = _ZERO
-    distressed_short_cut = _ZERO
+    distressed_long_cut_by_inst: Dict[str, Decimal] = {}
+    distressed_short_cut_by_inst: Dict[str, Decimal] = {}
 
     for venue_id in sorted(emergency_reasons.keys()):
         a = by_venue[venue_id]
+        inst = a.instrument or _canonical_instrument(a.symbol)
         reasons_str = ",".join(dict.fromkeys(emergency_reasons[venue_id]))
+
+        venue_halted = bool(a.trading_halted)
+        zero_depth = (a.available_depth_usd is not None and a.available_depth_usd <= _ZERO)
+        exec_blocked = venue_halted or zero_depth
+        blocked_status = "PENDING_VENUE_TRADING_HALTED" if venue_halted else "REJECTED_ZERO_DEPTH"
 
         if not a.telemetry_valid and not a.notional_known:
             # Corrupt/unknown position size: emit full fail-closed reduce-only flatten.
@@ -2121,6 +2360,7 @@ def plan_margin_rebalance_causal(
                     }),
                     venue=venue_id,
                     symbol=a.symbol,
+                    instrument=inst,
                     role="DISTRESSED_LEG",
                     side="FLATTEN_ALL",
                     reduce_fraction=Decimal("1.000000"),
@@ -2130,6 +2370,8 @@ def plan_margin_rebalance_causal(
                     estimated_exec_cost_usd=_ZERO,
                     reason=reasons_str,
                     flatten_all_positions=True,
+                    execution_status=(blocked_status if exec_blocked else "READY"),
+                    executable_now=(not exec_blocked),
                 )
             )
             continue
@@ -2149,7 +2391,50 @@ def plan_margin_rebalance_causal(
         raw_cut = quantize_usd(abs_not * alpha)
         if raw_cut < cfg.min_order_usd and abs_not > cfg.min_order_usd:
             raw_cut = cfg.min_order_usd
-        cut_usd = min(abs_not, raw_cut)
+        desired_cut_usd = min(abs_not, raw_cut)
+
+        if exec_blocked:
+            # Halted or zero-depth venue CANNOT execute fills -> keep PENDING/REJECTED
+            # with zero executable delta so offsetting legs NEVER unwind against unexecuted fills!
+            side = "SELL" if a.net_notional_usd > _ZERO else "BUY"
+            actual_frac = quantize_ratio(desired_cut_usd / abs_not)
+            deleverage_orders.append(
+                DeleverageOrder(
+                    cloid=_deterministic_cloid({
+                        "ts": resolved_ts,
+                        "venue": venue_id,
+                        "role": "DISTRESSED_LEG",
+                        "side": side,
+                        "cut_usd": _usd_str(desired_cut_usd),
+                        "reason": reasons_str,
+                        "status": blocked_status,
+                    }),
+                    venue=venue_id,
+                    symbol=a.symbol,
+                    instrument=inst,
+                    role="DISTRESSED_LEG",
+                    side=side,
+                    reduce_fraction=actual_frac,
+                    notional_reduction_usd=desired_cut_usd,
+                    signed_delta_change_usd=_ZERO,
+                    estimated_exec_cost_bp=a.one_way_exec_cost_bp,
+                    estimated_exec_cost_usd=_ZERO,
+                    reason=reasons_str,
+                    flatten_all_positions=(desired_cut_usd >= abs_not),
+                    execution_status=blocked_status,
+                    executable_now=False,
+                )
+            )
+            continue
+
+        # Respect available executable depth if supplied
+        cut_usd = desired_cut_usd
+        order_status = "READY"
+        if a.available_depth_usd is not None and a.available_depth_usd < cut_usd:
+            cut_usd = quantize_usd(a.available_depth_usd)
+            order_status = "PARTIAL_FILL_DEPTH_CAPPED"
+        if cut_usd <= _ZERO:
+            continue
         actual_frac = quantize_ratio(cut_usd / abs_not)
 
         # Direction: reducing a long (> 0) means SELL (delta change = -cut_usd);
@@ -2157,11 +2442,15 @@ def plan_margin_rebalance_causal(
         if a.net_notional_usd > _ZERO:
             side = "SELL"
             delta_change = quantize_usd(-cut_usd)
-            distressed_long_cut = quantize_usd(distressed_long_cut + cut_usd)
+            distressed_long_cut_by_inst[inst] = quantize_usd(
+                distressed_long_cut_by_inst.get(inst, _ZERO) + cut_usd
+            )
         else:
             side = "BUY"
             delta_change = quantize_usd(cut_usd)
-            distressed_short_cut = quantize_usd(distressed_short_cut + cut_usd)
+            distressed_short_cut_by_inst[inst] = quantize_usd(
+                distressed_short_cut_by_inst.get(inst, _ZERO) + cut_usd
+            )
 
         exec_cost = quantize_usd(cut_usd * a.one_way_exec_cost_bp / _BP_DIVISOR)
         distressed_cut_by_venue[venue_id] = cut_usd
@@ -2177,6 +2466,7 @@ def plan_margin_rebalance_causal(
                 }),
                 venue=venue_id,
                 symbol=a.symbol,
+                instrument=inst,
                 role="DISTRESSED_LEG",
                 side=side,
                 reduce_fraction=actual_frac,
@@ -2186,24 +2476,37 @@ def plan_margin_rebalance_causal(
                 estimated_exec_cost_usd=exec_cost,
                 reason=reasons_str,
                 flatten_all_positions=(cut_usd >= abs_not),
+                execution_status=order_status,
+                executable_now=True,
             )
         )
 
-    # Paired Counter-Leg Reduction: shrink opposing (winning) hedge legs proportionally
-    # so combined net delta stays neutral!
-    # If distressed_long_cut > distressed_short_cut, we sold longs, so we BUY back shorts.
-    # If distressed_short_cut > distressed_long_cut, we bought shorts, so we SELL longs.
-    net_distressed_imbalance = quantize_usd(distressed_long_cut - distressed_short_cut)
-    if net_distressed_imbalance != _ZERO:
-        need_short_cut = net_distressed_imbalance > _ZERO
-        target_counter_cut = abs(net_distressed_imbalance)
+    # Paired Counter-Leg Reduction: strictly matched per canonical instrument!
+    # NEVER pairs unrelated assets (e.g. BTC long with ETH short) on opposing USD signs.
+    distressed_instruments = sorted(
+        set(distressed_long_cut_by_inst.keys()) | set(distressed_short_cut_by_inst.keys())
+    )
+    for inst in distressed_instruments:
+        net_inst_imbalance = quantize_usd(
+            distressed_long_cut_by_inst.get(inst, _ZERO)
+            - distressed_short_cut_by_inst.get(inst, _ZERO)
+        )
+        if net_inst_imbalance == _ZERO:
+            continue
+        need_short_cut = net_inst_imbalance > _ZERO
+        target_counter_cut = abs(net_inst_imbalance)
 
-        # Eligible opposing venues: open (`not trading_halted`), known notional of opposite sign,
-        # with remaining un-cut notional > 0.
+        # Eligible opposing venues: SAME canonical instrument, open (`not trading_halted`),
+        # non-zero executable depth, known notional of opposite sign, with remaining un-cut notional > 0.
         opp_venues: List[Tuple[VenueHealthAssessment, Decimal]] = []
         total_opp_cap = _ZERO
         for a in sorted(assessments, key=lambda x: x.venue):
+            a_inst = a.instrument or _canonical_instrument(a.symbol)
+            if a_inst != inst:
+                continue
             if a.trading_halted or not a.notional_known:
+                continue
+            if a.available_depth_usd is not None and a.available_depth_usd <= _ZERO:
                 continue
             if need_short_cut and a.net_notional_usd >= _ZERO:
                 continue
@@ -2211,6 +2514,8 @@ def plan_margin_rebalance_causal(
                 continue
             already_cut = distressed_cut_by_venue.get(a.venue, _ZERO)
             rem_cap = quantize_usd(max(_ZERO, abs(a.net_notional_usd) - already_cut))
+            if a.available_depth_usd is not None:
+                rem_cap = min(rem_cap, quantize_usd(a.available_depth_usd))
             if rem_cap > _ZERO:
                 opp_venues.append((a, rem_cap))
                 total_opp_cap = quantize_usd(total_opp_cap + rem_cap)
@@ -2228,7 +2533,6 @@ def plan_margin_rebalance_causal(
 
             residual = quantize_usd(allocatable - allocated_sum)
             if residual != _ZERO:
-                # Apply cent residual to the leg with greatest remaining capacity (deterministic).
                 idx_order = sorted(
                     range(len(raw_allocs)),
                     key=lambda idx: (-raw_allocs[idx][1], raw_allocs[idx][0].venue),
@@ -2262,12 +2566,14 @@ def plan_margin_rebalance_causal(
                         cloid=_deterministic_cloid({
                             "ts": resolved_ts,
                             "venue": a_i.venue,
+                            "instrument": inst,
                             "role": "PAIRED_HEDGE_COUNTER_LEG",
                             "side": side_i,
                             "cut_usd": _usd_str(counter_cut),
                         }),
                         venue=a_i.venue,
                         symbol=a_i.symbol,
+                        instrument=inst,
                         role="PAIRED_HEDGE_COUNTER_LEG",
                         side=side_i,
                         reduce_fraction=frac_i,
@@ -2277,11 +2583,13 @@ def plan_margin_rebalance_causal(
                         estimated_exec_cost_usd=cost_i,
                         reason="DELTA_NEUTRAL_PAIRED_HEDGE_REDUCTION",
                         flatten_all_positions=(counter_cut >= abs_not_i),
+                        execution_status="READY",
+                        executable_now=True,
                     )
                 )
 
     # ------------------------------------------------------------------
-    # Phase C: Conservation, Delta-Neutrality & Post-Plan Projections
+    # Phase C: Conservation, Per-Instrument Delta-Neutrality & Projections
     # ------------------------------------------------------------------
     total_outflows = quantize_usd(sum((t.outflow_usd for t in transfer_instructions), _ZERO))
     total_inflows = quantize_usd(sum((t.inflow_usd for t in transfer_instructions), _ZERO))
@@ -2289,19 +2597,60 @@ def plan_margin_rebalance_causal(
     conservation_err = quantize_usd(total_outflows - (total_inflows + total_fees))
     conserved = conservation_err == _ZERO
 
-    total_delev_notional = quantize_usd(sum((o.notional_reduction_usd for o in deleverage_orders), _ZERO))
-    total_delev_exec_cost = quantize_usd(sum((o.estimated_exec_cost_usd for o in deleverage_orders), _ZERO))
+    executable_delev_orders = [o for o in deleverage_orders if o.executable_now]
+    total_delev_notional = quantize_usd(sum((o.notional_reduction_usd for o in executable_delev_orders), _ZERO))
+    total_delev_exec_cost = quantize_usd(sum((o.estimated_exec_cost_usd for o in executable_delev_orders), _ZERO))
 
     net_delta_before = quantize_usd(sum((a.net_notional_usd for a in assessments if a.notional_known), _ZERO))
-    total_delta_change = quantize_usd(sum((o.signed_delta_change_usd for o in deleverage_orders), _ZERO))
+    total_delta_change = quantize_usd(sum((o.signed_delta_change_usd for o in executable_delev_orders), _ZERO))
     net_delta_after = quantize_usd(net_delta_before + total_delta_change)
     delta_drift = quantize_usd(net_delta_after - net_delta_before)
 
-    # Per-venue post-plan projection (assuming planned transfers settle & deleverage orders fill).
+    # Exact per-instrument delta neutrality & unmatched residual audit!
+    all_instruments = sorted({
+        (a.instrument or _canonical_instrument(a.symbol))
+        for a in assessments
+        if a.notional_known
+    })
+    delta_by_instrument: Dict[str, Dict[str, Any]] = {}
+    unmatched_residual_by_instrument: Dict[str, float] = {}
+    unmatched_residual_by_instrument_exact: Dict[str, str] = {}
+    all_instruments_delta_preserved = True
+
+    for inst in all_instruments:
+        before_i = quantize_usd(
+            sum(
+                (a.net_notional_usd for a in assessments if a.notional_known and (a.instrument or _canonical_instrument(a.symbol)) == inst),
+                _ZERO,
+            )
+        )
+        chg_i = quantize_usd(
+            sum(
+                (o.signed_delta_change_usd for o in executable_delev_orders if (o.instrument or _canonical_instrument(o.symbol)) == inst),
+                _ZERO,
+            )
+        )
+        after_i = quantize_usd(before_i + chg_i)
+        drift_i = quantize_usd(after_i - before_i)
+        if drift_i != _ZERO:
+            all_instruments_delta_preserved = False
+            unmatched_residual_by_instrument[inst] = _dec_to_float(drift_i)
+            unmatched_residual_by_instrument_exact[inst] = _usd_str(drift_i)
+        delta_by_instrument[inst] = {
+            "net_delta_before_usd": _dec_to_float(before_i),
+            "net_delta_before_usd_exact": _usd_str(before_i),
+            "net_delta_after_usd": _dec_to_float(after_i),
+            "net_delta_after_usd_exact": _usd_str(after_i),
+            "delta_drift_usd": _dec_to_float(drift_i),
+            "delta_drift_usd_exact": _usd_str(drift_i),
+            "delta_preserved": (drift_i == _ZERO),
+        }
+
+    # Per-venue post-plan projection (strictly applying ONLY executable orders!).
     delev_cut_total_by_venue: Dict[str, Decimal] = {}
     delev_cost_by_venue: Dict[str, Decimal] = {}
     delev_delta_by_venue: Dict[str, Decimal] = {}
-    for o in deleverage_orders:
+    for o in executable_delev_orders:
         delev_cut_total_by_venue[o.venue] = quantize_usd(
             delev_cut_total_by_venue.get(o.venue, _ZERO) + o.notional_reduction_usd
         )
@@ -2402,7 +2751,13 @@ def plan_margin_rebalance_causal(
         "transfer_instructions": [t.to_dict() for t in transfer_instructions],
         "deleverage_orders": [o.to_dict() for o in deleverage_orders],
         "route_rejections": route_rejections,
+        "verified_pending_inflows_usd_by_venue": {
+            v: _dec_to_float(amt) for v, amt in sorted(verified_credited_pending_by_venue.items()) if amt > _ZERO
+        },
+        "ignored_unverified_pending_inflows": ignored_unverified_pending,
         "emergency_triggers_by_venue": {k: list(dict.fromkeys(v)) for k, v in sorted(emergency_reasons.items())},
+        "unmatched_residual_by_instrument": unmatched_residual_by_instrument,
+        "unmatched_residual_by_instrument_exact": unmatched_residual_by_instrument_exact,
         "conservation": {
             "total_outflows_usd": _dec_to_float(total_outflows),
             "total_outflows_usd_exact": _usd_str(total_outflows),
@@ -2429,7 +2784,10 @@ def plan_margin_rebalance_causal(
             "net_delta_after_usd_exact": _usd_str(net_delta_after),
             "delta_drift_usd": _dec_to_float(delta_drift),
             "delta_drift_usd_exact": _usd_str(delta_drift),
-            "delta_preserved": (delta_drift == _ZERO),
+            "delta_preserved": (delta_drift == _ZERO and all_instruments_delta_preserved),
+            "unmatched_residual_by_instrument": unmatched_residual_by_instrument,
+            "unmatched_residual_by_instrument_exact": unmatched_residual_by_instrument_exact,
+            "by_instrument": delta_by_instrument,
         },
         "post_plan_venue_projections": post_projections,
         "triggered_flags": portfolio_flags,
@@ -2802,6 +3160,8 @@ def _run_crisis_track(
     total_deleverage_orders = 0
     total_deleverage_notional = _ZERO
     total_deleverage_cost = _ZERO
+    total_pending_or_rejected_delev_orders = 0
+    pending_or_rejected_delev_events: List[Dict[str, Any]] = []
     total_liquidation_loss = _ZERO
     total_orphan_unwind_cost = _ZERO
     liquidation_events: List[Dict[str, Any]] = []
@@ -2927,8 +3287,18 @@ def _run_crisis_track(
         bar_action_mode = MODE_HEALTHY
         bar_tx_count = 0
         bar_delev_count = 0
+        bar_delev_pending_or_rejected = 0
 
         if enable_rebalancer:
+            halted_set = {_normalize_venue(v) for v in bar.trading_halted_venues}
+            wd_paused_set = {_normalize_venue(v) for v in bar.withdrawals_paused_venues}
+            dep_paused_set = {_normalize_venue(v) for v in bar.deposits_paused_venues}
+            depth_map_norm: Dict[str, Decimal] = {}
+            for dk, dv in bar.available_depth_usd_by_venue.items():
+                d_val = _parse_decimal_strict(dv)
+                if d_val is not None:
+                    depth_map_norm[_normalize_venue(dk)] = quantize_usd(max(_ZERO, d_val))
+
             snapshots: List[VenueMarginSnapshot] = []
             for vname in sorted(book.keys()):
                 st = book[vname]
@@ -2949,14 +3319,15 @@ def _run_crisis_track(
                         intraday_vol_hourly=sigma_hr,
                         event_ts_ms=bar.event_ts_ms,
                         arrival_ts_ms=bar.arrival_ts_ms,
-                        withdrawals_paused=(vname in bar.withdrawals_paused_venues),
-                        deposits_paused=(vname in bar.deposits_paused_venues),
-                        trading_halted=(vname in bar.trading_halted_venues),
+                        withdrawals_paused=(vname in wd_paused_set),
+                        deposits_paused=(vname in dep_paused_set),
+                        trading_halted=(vname in halted_set),
                         collateral_asset=st.collateral_asset,
                         collateral_depeg_pct=depeg,
                         slippage_mult=bar.slippage_mult,
                         funding_rate_per_interval=bar.funding_rate_hourly * Decimal(st.funding_interval_h),
                         funding_interval_h=st.funding_interval_h,
+                        available_depth_usd=depth_map_norm.get(vname),
                     )
                 )
 
@@ -2980,17 +3351,23 @@ def _run_crisis_track(
                 for r in base_routes
             ]
 
-            pending_map: Dict[str, Decimal] = {}
-            for infl in in_flight:
-                pending_map[infl.dest_venue] = quantize_usd(
-                    pending_map.get(infl.dest_venue, _ZERO) + infl.inflow_usd
+            verified_in_flight_records: List[VerifiedInFlightTransfer] = [
+                VerifiedInFlightTransfer(
+                    transfer_id=infl.instruction_id,
+                    source_venue=infl.source_venue,
+                    dest_venue=infl.dest_venue,
+                    amount_usd=infl.inflow_usd,
+                    status="CONFIRMED_IN_FLIGHT",
+                    eta_s=Decimal(max(0, infl.arrival_bar - idx) * bar_dur_s),
                 )
+                for infl in in_flight
+            ]
 
             plan = plan_margin_rebalance_causal(
                 snapshots,
                 bar_routes,
                 decision_ts_ms=bar.arrival_ts_ms,
-                pending_inflows_by_venue=pending_map,
+                verified_in_flight_transfers=verified_in_flight_records,
                 config=cfg,
                 live=False,
             )
@@ -3025,25 +3402,219 @@ def _run_crisis_track(
                 total_transfer_fees = quantize_usd(total_transfer_fees + fee_d)
 
             # Apply simulated paper-shadow emergency paired reduce-only orders (no mid fills!).
-            for order in plan["deleverage_orders"]:
-                cut_usd = quantize_usd(order["notional_reduction_usd_exact"])
-                cost_usd = quantize_usd(order["estimated_exec_cost_usd_exact"])
-                v_st = book[order["venue"]]
-                if cut_usd > _ZERO and v_st.btc_qty != _ZERO:
-                    abs_not = quantize_usd(abs(v_st.btc_qty) * cur_px)
-                    if order["flatten_all_positions"] or cut_usd >= abs_not:
-                        v_st.btc_qty = Decimal("0")
+            # Gate EVERY fill strictly on venue trading status (`trading_halted`) & executable
+            # depth (`available_depth_usd_by_venue`), executing distressed legs FIRST and sizing
+            # counter-leg reductions STRICTLY from confirmed executed fills on distressed legs!
+            distressed_orders = [o for o in plan["deleverage_orders"] if o["role"] == "DISTRESSED_LEG"]
+            counter_orders = [o for o in plan["deleverage_orders"] if o["role"] == "PAIRED_HEDGE_COUNTER_LEG"]
+            confirmed_distressed_delta_by_inst: Dict[str, Decimal] = {}
+            rem_depth_by_venue: Dict[str, Decimal] = dict(depth_map_norm)
+
+            for order in distressed_orders:
+                v_name = _normalize_venue(order["venue"])
+                v_st = book[v_name]
+                req_cut_usd = quantize_usd(order["notional_reduction_usd_exact"])
+                inst = _canonical_instrument(order.get("symbol", "BTC-PERP"))
+
+                if v_name in halted_set or not bool(order.get("executable_now", True)):
+                    status_tag = (
+                        "PENDING_VENUE_TRADING_HALTED"
+                        if v_name in halted_set
+                        else str(order.get("execution_status", "REJECTED_UNEXECUTABLE"))
+                    )
+                    bar_delev_pending_or_rejected += 1
+                    total_pending_or_rejected_delev_orders += 1
+                    pending_or_rejected_delev_events.append({
+                        "bar_index": idx,
+                        "venue": v_name,
+                        "instrument": inst,
+                        "role": "DISTRESSED_LEG",
+                        "status": status_tag,
+                        "requested_notional_usd": _dec_to_float(req_cut_usd),
+                        "executed_notional_usd": 0.0,
+                        "retained_btc_qty": _dec_to_float(v_st.btc_qty),
+                    })
+                    continue
+
+                avail_d = rem_depth_by_venue.get(v_name)
+                if avail_d is not None and avail_d <= _ZERO:
+                    bar_delev_pending_or_rejected += 1
+                    total_pending_or_rejected_delev_orders += 1
+                    pending_or_rejected_delev_events.append({
+                        "bar_index": idx,
+                        "venue": v_name,
+                        "instrument": inst,
+                        "role": "DISTRESSED_LEG",
+                        "status": "REJECTED_ZERO_DEPTH",
+                        "requested_notional_usd": _dec_to_float(req_cut_usd),
+                        "executed_notional_usd": 0.0,
+                        "retained_btc_qty": _dec_to_float(v_st.btc_qty),
+                    })
+                    continue
+
+                if req_cut_usd <= _ZERO or v_st.btc_qty == _ZERO:
+                    continue
+
+                abs_not = quantize_usd(abs(v_st.btc_qty) * cur_px)
+                target_cut = abs_not if order["flatten_all_positions"] else min(abs_not, req_cut_usd)
+                exec_cap = min(target_cut, avail_d) if avail_d is not None else target_cut
+                if exec_cap <= _ZERO:
+                    continue
+
+                if exec_cap >= abs_not:
+                    prev_qty = v_st.btc_qty
+                    v_st.btc_qty = Decimal("0")
+                    exec_cut_usd = abs_not
+                    signed_delta_exec = quantize_usd(-prev_qty * cur_px)
+                else:
+                    qty_cut = (exec_cap / cur_px).quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+                    qty_cut = min(abs(v_st.btc_qty), qty_cut)
+                    exec_cut_usd = quantize_usd(qty_cut * cur_px)
+                    if v_st.btc_qty > _ZERO:
+                        v_st.btc_qty = max(Decimal("0"), v_st.btc_qty - qty_cut)
+                        signed_delta_exec = quantize_usd(-exec_cut_usd)
                     else:
-                        qty_cut = (cut_usd / cur_px).quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+                        v_st.btc_qty = min(Decimal("0"), v_st.btc_qty + qty_cut)
+                        signed_delta_exec = quantize_usd(exec_cut_usd)
+
+                if avail_d is not None:
+                    rem_depth_by_venue[v_name] = quantize_usd(max(_ZERO, avail_d - exec_cut_usd))
+
+                cost_bp = _require_decimal(order["estimated_exec_cost_bp"], "estimated_exec_cost_bp")
+                exec_cost_usd = quantize_usd(exec_cut_usd * cost_bp / _BP_DIVISOR)
+                v_st.equity_usd = quantize_usd(max(_ZERO, v_st.equity_usd - exec_cost_usd))
+
+                confirmed_distressed_delta_by_inst[inst] = quantize_usd(
+                    confirmed_distressed_delta_by_inst.get(inst, _ZERO) + signed_delta_exec
+                )
+                total_deleverage_orders += 1
+                bar_delev_count += 1
+                total_deleverage_notional = quantize_usd(total_deleverage_notional + exec_cut_usd)
+                total_deleverage_cost = quantize_usd(total_deleverage_cost + exec_cost_usd)
+
+                if exec_cut_usd < req_cut_usd - _CENT:
+                    bar_delev_pending_or_rejected += 1
+                    total_pending_or_rejected_delev_orders += 1
+                    pending_or_rejected_delev_events.append({
+                        "bar_index": idx,
+                        "venue": v_name,
+                        "instrument": inst,
+                        "role": "DISTRESSED_LEG",
+                        "status": "PARTIAL_FILL_DEPTH_CAPPED",
+                        "requested_notional_usd": _dec_to_float(req_cut_usd),
+                        "executed_notional_usd": _dec_to_float(exec_cut_usd),
+                        "retained_btc_qty": _dec_to_float(v_st.btc_qty),
+                    })
+
+            # Execute offsetting counter-leg reductions STRICTLY bounded by confirmed
+            # executed distressed-leg fills for the same canonical instrument!
+            counter_by_inst: Dict[str, List[Dict[str, Any]]] = {}
+            for c_ord in counter_orders:
+                c_inst = _canonical_instrument(c_ord.get("symbol", "BTC-PERP"))
+                counter_by_inst.setdefault(c_inst, []).append(c_ord)
+
+            for inst, c_list in sorted(counter_by_inst.items()):
+                confirmed_delta = confirmed_distressed_delta_by_inst.get(inst, _ZERO)
+                if confirmed_delta == _ZERO:
+                    # Zero confirmed distressed fills -> DO NOT execute offsetting counter-legs!
+                    for c_ord in c_list:
+                        bar_delev_pending_or_rejected += 1
+                        total_pending_or_rejected_delev_orders += 1
+                        pending_or_rejected_delev_events.append({
+                            "bar_index": idx,
+                            "venue": _normalize_venue(c_ord["venue"]),
+                            "instrument": inst,
+                            "role": "PAIRED_HEDGE_COUNTER_LEG",
+                            "status": "SKIPPED_NO_CONFIRMED_DISTRESSED_FILL",
+                            "requested_notional_usd": float(c_ord["notional_reduction_usd"]),
+                            "executed_notional_usd": 0.0,
+                            "retained_btc_qty": _dec_to_float(book[_normalize_venue(c_ord["venue"])].btc_qty),
+                        })
+                    continue
+
+                remaining_needed_counter = abs(confirmed_delta)
+                planned_sum = quantize_usd(
+                    sum((quantize_usd(o["notional_reduction_usd_exact"]) for o in c_list), _ZERO)
+                )
+                scale_counter = (
+                    min(_ONE, remaining_needed_counter / planned_sum)
+                    if planned_sum > _ZERO
+                    else _ZERO
+                )
+
+                for c_ord in c_list:
+                    if remaining_needed_counter <= _ZERO:
+                        break
+                    v_name = _normalize_venue(c_ord["venue"])
+                    v_st = book[v_name]
+                    raw_c_cut = quantize_usd(c_ord["notional_reduction_usd_exact"])
+                    scaled_c_cut = min(remaining_needed_counter, quantize_usd(raw_c_cut * scale_counter))
+
+                    if v_name in halted_set:
+                        bar_delev_pending_or_rejected += 1
+                        total_pending_or_rejected_delev_orders += 1
+                        pending_or_rejected_delev_events.append({
+                            "bar_index": idx,
+                            "venue": v_name,
+                            "instrument": inst,
+                            "role": "PAIRED_HEDGE_COUNTER_LEG",
+                            "status": "PENDING_VENUE_TRADING_HALTED",
+                            "requested_notional_usd": _dec_to_float(scaled_c_cut),
+                            "executed_notional_usd": 0.0,
+                            "retained_btc_qty": _dec_to_float(v_st.btc_qty),
+                        })
+                        continue
+
+                    avail_d = rem_depth_by_venue.get(v_name)
+                    if avail_d is not None and avail_d <= _ZERO:
+                        bar_delev_pending_or_rejected += 1
+                        total_pending_or_rejected_delev_orders += 1
+                        pending_or_rejected_delev_events.append({
+                            "bar_index": idx,
+                            "venue": v_name,
+                            "instrument": inst,
+                            "role": "PAIRED_HEDGE_COUNTER_LEG",
+                            "status": "REJECTED_ZERO_DEPTH",
+                            "requested_notional_usd": _dec_to_float(scaled_c_cut),
+                            "executed_notional_usd": 0.0,
+                            "retained_btc_qty": _dec_to_float(v_st.btc_qty),
+                        })
+                        continue
+
+                    if scaled_c_cut <= _ZERO or v_st.btc_qty == _ZERO:
+                        continue
+
+                    abs_not = quantize_usd(abs(v_st.btc_qty) * cur_px)
+                    exec_cap = min(abs_not, scaled_c_cut)
+                    if avail_d is not None:
+                        exec_cap = min(exec_cap, avail_d)
+                    if exec_cap <= _ZERO:
+                        continue
+
+                    if exec_cap >= abs_not:
+                        v_st.btc_qty = Decimal("0")
+                        exec_cut_usd = abs_not
+                    else:
+                        qty_cut = (exec_cap / cur_px).quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+                        qty_cut = min(abs(v_st.btc_qty), qty_cut)
+                        exec_cut_usd = quantize_usd(qty_cut * cur_px)
                         if v_st.btc_qty > _ZERO:
                             v_st.btc_qty = max(Decimal("0"), v_st.btc_qty - qty_cut)
                         else:
                             v_st.btc_qty = min(Decimal("0"), v_st.btc_qty + qty_cut)
-                    v_st.equity_usd = quantize_usd(max(_ZERO, v_st.equity_usd - cost_usd))
+
+                    if avail_d is not None:
+                        rem_depth_by_venue[v_name] = quantize_usd(max(_ZERO, avail_d - exec_cut_usd))
+
+                    cost_bp = _require_decimal(c_ord["estimated_exec_cost_bp"], "estimated_exec_cost_bp")
+                    exec_cost_usd = quantize_usd(exec_cut_usd * cost_bp / _BP_DIVISOR)
+                    v_st.equity_usd = quantize_usd(max(_ZERO, v_st.equity_usd - exec_cost_usd))
+
+                    remaining_needed_counter = quantize_usd(max(_ZERO, remaining_needed_counter - exec_cut_usd))
                     total_deleverage_orders += 1
                     bar_delev_count += 1
-                    total_deleverage_notional = quantize_usd(total_deleverage_notional + cut_usd)
-                    total_deleverage_cost = quantize_usd(total_deleverage_cost + cost_usd)
+                    total_deleverage_notional = quantize_usd(total_deleverage_notional + exec_cut_usd)
+                    total_deleverage_cost = quantize_usd(total_deleverage_cost + exec_cost_usd)
 
         # 5. Record bar-level equity, drawdown, min margin health & causal prefix hash.
         in_flight_eq = quantize_usd(sum((f.inflow_usd for f in in_flight), _ZERO))
@@ -3083,6 +3654,7 @@ def _run_crisis_track(
             "action_mode": bar_action_mode,
             "transfers_initiated": bar_tx_count,
             "deleverage_orders_emitted": bar_delev_count,
+            "deleverage_orders_pending_or_rejected": bar_delev_pending_or_rejected,
             "in_flight_count": len(in_flight),
             "total_equity_usd": _dec_to_float(total_eq_now),
             "total_equity_usd_exact": _usd_str(total_eq_now),
@@ -3132,8 +3704,13 @@ def _run_crisis_track(
             total_transfer_outflow == quantize_usd(total_transfer_inflow + total_transfer_fees)
         ),
         "total_deleverage_orders": total_deleverage_orders,
+        "total_deleverage_orders_pending_or_rejected": total_pending_or_rejected_delev_orders,
+        "pending_or_rejected_deleverage_events": pending_or_rejected_delev_events,
         "total_deleverage_notional_usd": _dec_to_float(total_deleverage_notional),
         "total_deleverage_exec_cost_usd": _dec_to_float(total_deleverage_cost),
+        "final_positions_by_venue": {
+            vname: _dec_to_float(book[vname].btc_qty) for vname in sorted(book.keys())
+        },
         "bar_trace": bar_trace,
         "final_prefix_sha256": bar_trace[-1]["prefix_sha256"],
     })

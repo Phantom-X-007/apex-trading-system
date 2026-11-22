@@ -1439,26 +1439,150 @@ def _normalize_pair_series(
 
     if not out:
         raise ValueError("pair_series must contain at least one non-empty pair sequence")
-
-    lengths = {len(v) for v in out.values()}
-    if len(lengths) != 1:
-        raise ValueError(f"All pairs in pair_series must have identical bar counts, got {sorted(lengths)}")
     return out
+
+
+def _is_valid_pos_int_ts(val: Any) -> bool:
+    return (not isinstance(val, bool)) and isinstance(val, int) and val > 0
+
+
+def _align_pair_series_by_decision_ts(
+    normalized: Mapping[str, Sequence[PairBar]],
+    pair_ids: Sequence[str],
+    decision_ts_series: Optional[Sequence[int]] = None,
+) -> Tuple[List[int], List[int], Dict[str, List[Optional[PairBar]]]]:
+    """Join multi-pair bar sequences strictly onto a common sorted ``decision_ts_ms`` timeline.
+
+    Returns ``(timeline_decision_ts, timeline_event_ts, aligned_bars_by_pair)``.
+    Ensures shifted, delayed, stale, or unequal-length pair feeds NEVER align by
+    raw row index or leak future rows under an earlier pair's clock.
+    """
+    # Pass 1: find canonical earliest valid decision clock for each valid event_ts_ms
+    # across all pairs (ignoring self-unarrived bars whose arrival > explicit decision_ts).
+    canonical_dec_by_event: Dict[int, int] = {}
+    for pid in pair_ids:
+        last_ev = -1
+        for b in normalized[pid]:
+            if not _is_valid_pos_int_ts(b.event_ts_ms):
+                continue
+            if b.event_ts_ms <= last_ev:
+                continue
+            last_ev = b.event_ts_ms
+            if _is_valid_pos_int_ts(b.decision_ts_ms):
+                if _is_valid_pos_int_ts(b.arrival_ts_ms) and b.arrival_ts_ms <= b.decision_ts_ms:
+                    cand_dec = b.decision_ts_ms
+                else:
+                    continue
+            elif _is_valid_pos_int_ts(b.arrival_ts_ms) and b.arrival_ts_ms >= b.event_ts_ms:
+                cand_dec = b.arrival_ts_ms
+            else:
+                continue
+            prev_c = canonical_dec_by_event.get(b.event_ts_ms)
+            if prev_c is None or cand_dec < prev_c:
+                canonical_dec_by_event[b.event_ts_ms] = cand_dec
+
+    # Pass 2: assign each bar to its deterministic common decision_ts_ms slot
+    per_pair_assigned: Dict[str, List[Tuple[int, PairBar]]] = {pid: [] for pid in pair_ids}
+    all_dec_slots: set = set()
+    event_ts_for_slot: Dict[int, int] = {}
+
+    for pid in pair_ids:
+        last_ev = -1
+        for b in normalized[pid]:
+            ev_ok = _is_valid_pos_int_ts(b.event_ts_ms)
+            arr_ok = _is_valid_pos_int_ts(b.arrival_ts_ms)
+            dec_ok = _is_valid_pos_int_ts(b.decision_ts_ms)
+
+            is_monotonic_ev = ev_ok and (b.event_ts_ms > last_ev)
+            if is_monotonic_ev:
+                last_ev = b.event_ts_ms
+
+            if dec_ok and arr_ok and b.arrival_ts_ms <= b.decision_ts_ms:
+                join_dec = int(b.decision_ts_ms)  # type: ignore[arg-type]
+            elif is_monotonic_ev and b.event_ts_ms in canonical_dec_by_event:
+                join_dec = canonical_dec_by_event[b.event_ts_ms]
+            elif arr_ok:
+                join_dec = int(b.arrival_ts_ms)
+            elif dec_ok:
+                join_dec = int(b.decision_ts_ms)  # type: ignore[arg-type]
+            elif ev_ok:
+                join_dec = int(b.event_ts_ms)
+            else:
+                # Completely corrupt timestamp bar: place right after last seen slot so
+                # fail-closed validation rejects it without creating a past timestamp.
+                join_dec = (per_pair_assigned[pid][-1][0] + 1) if per_pair_assigned[pid] else 1
+
+            per_pair_assigned[pid].append((join_dec, b))
+            all_dec_slots.add(join_dec)
+            if is_monotonic_ev and join_dec not in event_ts_for_slot:
+                event_ts_for_slot[join_dec] = int(b.event_ts_ms)
+
+    timeline_dec = sorted(all_dec_slots)
+    n_slots = len(timeline_dec)
+    slot_index = {ts: idx for idx, ts in enumerate(timeline_dec)}
+
+    if decision_ts_series is not None:
+        if len(decision_ts_series) != n_slots:
+            raise ValueError(
+                f"decision_ts_series length ({len(decision_ts_series)}) must match aligned timeline length ({n_slots})"
+            )
+        effective_timeline_dec = [int(x) for x in decision_ts_series]
+    else:
+        effective_timeline_dec = list(timeline_dec)
+
+    aligned: Dict[str, List[Optional[PairBar]]] = {pid: [None] * n_slots for pid in pair_ids}
+    for pid in pair_ids:
+        for join_dec, b in per_pair_assigned[pid]:
+            s_idx = slot_index[join_dec]
+            # Keep the first observation at a given slot; duplicates are never allowed to overwrite
+            if aligned[pid][s_idx] is None:
+                aligned[pid][s_idx] = b
+
+    timeline_ev: List[int] = []
+    for idx, dec_key in enumerate(timeline_dec):
+        if dec_key in event_ts_for_slot:
+            timeline_ev.append(event_ts_for_slot[dec_key])
+        else:
+            ev_fallback = 0
+            for pid in pair_ids:
+                b_slot = aligned[pid][idx]
+                if b_slot is not None and _is_valid_pos_int_ts(b_slot.event_ts_ms):
+                    ev_fallback = int(b_slot.event_ts_ms)
+                    break
+            timeline_ev.append(ev_fallback)
+
+    return effective_timeline_dec, timeline_ev, aligned
 
 
 def _validate_pair_bar(
     bar: PairBar,
     prev_event_ts: int,
     max_staleness_ms: int,
+    *,
+    decision_ts_override: Optional[int] = None,
 ) -> Tuple[bool, str, int]:
     """Fail-closed validation for a single PairBar observation."""
     if isinstance(bar.event_ts_ms, bool) or not isinstance(bar.event_ts_ms, int) or bar.event_ts_ms <= 0:
         return (False, "FAIL_CLOSED_INVALID_EVENT_TS", 0)
     if isinstance(bar.arrival_ts_ms, bool) or not isinstance(bar.arrival_ts_ms, int) or bar.arrival_ts_ms <= 0:
         return (False, "FAIL_CLOSED_INVALID_ARRIVAL_TS", 0)
-    dec_ts = bar.arrival_ts_ms if bar.decision_ts_ms is None else bar.decision_ts_ms
-    if isinstance(dec_ts, bool) or not isinstance(dec_ts, int) or dec_ts <= 0:
-        return (False, "FAIL_CLOSED_INVALID_DECISION_TS", 0)
+
+    if bar.decision_ts_ms is not None:
+        if isinstance(bar.decision_ts_ms, bool) or not isinstance(bar.decision_ts_ms, int) or bar.decision_ts_ms <= 0:
+            return (False, "FAIL_CLOSED_INVALID_DECISION_TS", 0)
+        if decision_ts_override is not None:
+            if isinstance(decision_ts_override, bool) or not isinstance(decision_ts_override, int) or decision_ts_override <= 0:
+                return (False, "FAIL_CLOSED_INVALID_DECISION_TS", 0)
+            dec_ts = min(bar.decision_ts_ms, decision_ts_override)
+        else:
+            dec_ts = bar.decision_ts_ms
+    elif decision_ts_override is not None:
+        if isinstance(decision_ts_override, bool) or not isinstance(decision_ts_override, int) or decision_ts_override <= 0:
+            return (False, "FAIL_CLOSED_INVALID_DECISION_TS", 0)
+        dec_ts = decision_ts_override
+    else:
+        dec_ts = bar.arrival_ts_ms
+
     if bar.arrival_ts_ms < bar.event_ts_ms:
         return (False, "FAIL_CLOSED_ARRIVAL_BEFORE_EVENT", dec_ts)
     if bar.arrival_ts_ms > dec_ts:
@@ -1471,6 +1595,8 @@ def _validate_pair_bar(
         return (False, "FAIL_CLOSED_NON_FINITE_PRICE", dec_ts)
     if bar.px_y <= 0.0 or bar.px_x <= 0.0:
         return (False, "FAIL_CLOSED_NON_POSITIVE_PRICE", dec_ts)
+    if bar.btc_px is not None and (not _is_finite_number(bar.btc_px) or bar.btc_px <= 0.0):
+        return (False, "FAIL_CLOSED_NON_FINITE_PRICE", dec_ts)
     if not (
         _is_finite_number(bar.half_spread_y_bp)
         and _is_finite_number(bar.half_spread_x_bp)
@@ -1500,27 +1626,36 @@ def generate_kalman_pair_weights_causal(
     pair_series: Union[Mapping[str, Sequence[Union[PairBar, Mapping[str, Any]]]], Sequence[Union[PairBar, Mapping[str, Any]]]],
     config: Optional[KalmanPairsConfig] = None,
     *,
+    decision_ts_series: Optional[Sequence[int]] = None,
     live: bool = False,
 ) -> KalmanWeightsResult:
     """Generate strictly causal Kalman pair signals and net-beta-neutralized coin weights.
 
     Strictly causal invariant:
-      Outputs at bar index ``t`` depend ONLY on observations at indices ``0..t``.
-      Mutating or shuffling any bar ``> t`` leaves bars ``0..t`` bit-for-bit identical.
+      Pairs join strictly on a common sorted ``decision_ts_ms`` timeline, and every
+      pair observation is validated (arrival latency, freshness, monotonic clock,
+      finite positive prices) BEFORE updating the shared BTC-beta tracker, Kalman
+      filters, or portfolio weights. Mutating or shuffling any bar ``> t`` leaves
+      bars ``0..t`` bit-for-bit identical.
     """
     assert_paper_shadow_only(live=live)
     cfg = config or KalmanPairsConfig()
     normalized = _normalize_pair_series(pair_series)
     pair_ids = tuple(sorted(normalized.keys()))
-    n_bars = len(normalized[pair_ids[0]])
+    timeline_dec_ts, timeline_ev_ts, aligned = _align_pair_series_by_decision_ts(
+        normalized, pair_ids, decision_ts_series=decision_ts_series
+    )
+    n_bars = len(timeline_dec_ts)
     n_pairs = len(pair_ids)
 
-    # Discover sorted coin universe across all pairs
+    # Discover sorted coin universe & metadata across all pairs
     coin_set = set()
+    pair_meta: Dict[str, Tuple[str, str, str]] = {}
     for pid in pair_ids:
         b0 = normalized[pid][0]
         coin_set.add(b0.symbol_y)
         coin_set.add(b0.symbol_x)
+        pair_meta[pid] = (b0.cluster, b0.symbol_y, b0.symbol_x)
     coins = tuple(sorted(coin_set))
 
     # Per-pair causal state containers
@@ -1591,22 +1726,40 @@ def generate_kalman_pair_weights_causal(
     per_pair_vol_target = cfg.target_portfolio_vol / math.sqrt(max(n_pairs, 1))
 
     for t in range(n_bars):
-        ref_bar = normalized[pair_ids[0]][t]
-        timestamps_ms.append(int(ref_bar.event_ts_ms) if isinstance(ref_bar.event_ts_ms, int) else 0)
+        slot_dec_ts = timeline_dec_ts[t]
+        slot_ev_ts = timeline_ev_ts[t]
 
-        # Collect causal bar prices across coins for BTC-beta tracking
+        # 1. Validate EVERY pair bar against the common decision_ts_ms FIRST
+        #    (BEFORE updating the shared BTC-beta tracker, Kalman filters, or weights!).
+        validation_results: Dict[str, Tuple[bool, str, int, Optional[PairBar]]] = {}
+        first_valid_ev_ts: Optional[int] = None
+        for pid in pair_ids:
+            bar = aligned[pid][t]
+            if bar is None:
+                validation_results[pid] = (False, "FAIL_CLOSED_MISSING_BAR", slot_dec_ts, None)
+                continue
+            ok, err_reason, dec_ts = _validate_pair_bar(
+                bar, prev_ts[pid], cfg.max_staleness_ms, decision_ts_override=slot_dec_ts
+            )
+            validation_results[pid] = (ok, err_reason, dec_ts, bar)
+            if ok and first_valid_ev_ts is None:
+                first_valid_ev_ts = int(bar.event_ts_ms)
+
+        timestamps_ms.append(first_valid_ev_ts if first_valid_ev_ts is not None else int(slot_ev_ts))
+
+        # 2. Collect causal coin & BTC prices EXCLUSIVELY from validated, arrived, fresh pairs!
         bar_coin_px: Dict[str, Optional[float]] = {c: None for c in coins}
         btc_px_bar: Optional[float] = None
         for pid in pair_ids:
-            b = normalized[pid][t]
-            if _is_finite_number(b.px_y) and b.px_y > 0.0:
-                bar_coin_px[b.symbol_y] = float(b.px_y)
-                if b.symbol_y == "BTC":
-                    btc_px_bar = float(b.px_y)
-            if _is_finite_number(b.px_x) and b.px_x > 0.0:
-                bar_coin_px[b.symbol_x] = float(b.px_x)
-                if b.symbol_x == "BTC":
-                    btc_px_bar = float(b.px_x)
+            ok, _, _, b = validation_results[pid]
+            if not ok or b is None:
+                continue
+            bar_coin_px[b.symbol_y] = float(b.px_y)
+            if b.symbol_y == "BTC":
+                btc_px_bar = float(b.px_y)
+            bar_coin_px[b.symbol_x] = float(b.px_x)
+            if b.symbol_x == "BTC":
+                btc_px_bar = float(b.px_x)
             if btc_px_bar is None and b.btc_px is not None and _is_finite_number(b.btc_px) and b.btc_px > 0.0:
                 btc_px_bar = float(b.btc_px)
 
@@ -1618,20 +1771,25 @@ def generate_kalman_pair_weights_causal(
         single_pair_beta_override: Optional[Dict[str, float]] = None
 
         for pid in pair_ids:
-            bar = normalized[pid][t]
+            ok, err_reason, dec_ts, bar = validation_results[pid]
             kf = filters[pid]
-            ok, err_reason, dec_ts = _validate_pair_bar(bar, prev_ts[pid], cfg.max_staleness_ms)
+            cl_def, sym_y_def, sym_x_def = pair_meta[pid]
 
-            if not ok:
+            if not ok or bar is None:
                 pos_dirs[pid] = 0
                 diag["fail_closed_bars"] += 1
+                ev_val = (
+                    int(bar.event_ts_ms)
+                    if (bar is not None and isinstance(bar.event_ts_ms, int) and not isinstance(bar.event_ts_ms, bool))
+                    else int(slot_ev_ts)
+                )
                 sig = KalmanPairSignal(
-                    event_ts_ms=int(bar.event_ts_ms) if isinstance(bar.event_ts_ms, int) and not isinstance(bar.event_ts_ms, bool) else 0,
+                    event_ts_ms=ev_val,
                     decision_ts_ms=int(dec_ts),
                     pair_id=pid,
-                    cluster=bar.cluster,
-                    symbol_y=bar.symbol_y,
-                    symbol_x=bar.symbol_x,
+                    cluster=bar.cluster if bar is not None else cl_def,
+                    symbol_y=bar.symbol_y if bar is not None else sym_y_def,
+                    symbol_x=bar.symbol_x if bar is not None else sym_x_def,
                     state=err_reason,
                     position_dir=0,
                     weight_y=0.0,
@@ -2194,18 +2352,34 @@ def compute_cscv_pbo(
 # 9. Realistic Lagged Execution Portfolio Simulator
 # ---------------------------------------------------------------------------
 def _extract_coin_market_snapshots(
-    normalized: Mapping[str, Sequence[PairBar]],
+    aligned: Mapping[str, Sequence[Optional[PairBar]]],
+    timeline_dec_ts: Sequence[int],
     pair_ids: Sequence[str],
     coins: Sequence[str],
     cfg: KalmanPairsConfig,
-) -> List[Dict[str, Dict[str, float]]]:
-    """Build per-bar coin market snapshots (price, half-spread, taker fee, funding, depth)."""
-    n_bars = len(normalized[pair_ids[0]])
+) -> Tuple[List[Dict[str, Dict[str, float]]], Dict[str, List[Optional[PairBar]]]]:
+    """Build per-bar coin market snapshots strictly from validated, arrived, fresh pair bars.
+
+    Unarrived, stale, non-monotonic, or non-finite pair rows are rejected BEFORE
+    touching marks, funding, spreads, or execution depth for any coin.
+    """
+    n_bars = len(timeline_dec_ts)
+    prev_ts: Dict[str, int] = {pid: -1 for pid in pair_ids}
+    valid_aligned: Dict[str, List[Optional[PairBar]]] = {pid: [None] * n_bars for pid in pair_ids}
     snapshots: List[Dict[str, Dict[str, float]]] = []
+
     for t in range(n_bars):
+        slot_dec_ts = timeline_dec_ts[t]
         snap: Dict[str, Dict[str, float]] = {}
         for pid in pair_ids:
-            b = normalized[pid][t]
+            b = aligned[pid][t]
+            if b is None:
+                continue
+            ok, _, _ = _validate_pair_bar(b, prev_ts[pid], cfg.max_staleness_ms, decision_ts_override=slot_dec_ts)
+            if not ok:
+                continue
+            prev_ts[pid] = b.event_ts_ms
+            valid_aligned[pid][t] = b
             fee_y_bp, fee_x_bp = _pair_leg_taker_fees_bp(pid, cfg)
             for sym, px, hs, fee_bp, fund in (
                 (b.symbol_y, b.px_y, b.half_spread_y_bp, fee_y_bp, b.funding_y),
@@ -2213,27 +2387,31 @@ def _extract_coin_market_snapshots(
             ):
                 if sym not in snap:
                     snap[sym] = {
-                        "px": px,
-                        "half_spread_bp": hs,
-                        "taker_fee_bp": fee_bp,
-                        "funding": fund,
-                        "depth_usd": b.available_depth_usd,
+                        "px": float(px),
+                        "half_spread_bp": float(hs),
+                        "taker_fee_bp": float(fee_bp),
+                        "funding": float(fund),
+                        "depth_usd": float(b.available_depth_usd),
                     }
                 else:
-                    # Conservative worst-case spread/fee and summed liquidity depth across pairs
-                    if _is_finite_number(hs) and hs > snap[sym]["half_spread_bp"]:
-                        snap[sym]["half_spread_bp"] = hs
-                    if _is_finite_number(fee_bp) and fee_bp > snap[sym]["taker_fee_bp"]:
-                        snap[sym]["taker_fee_bp"] = fee_bp
-                    if _is_finite_number(b.available_depth_usd) and b.available_depth_usd > 0.0:
-                        snap[sym]["depth_usd"] = max(snap[sym]["depth_usd"], b.available_depth_usd)
-                    # If any pair bar on this coin is invalid/non-finite, mark fail-closed
-                    if not (_is_finite_number(px) and px > 0.0):
-                        snap[sym]["px"] = float("nan")
-                    if not _is_finite_number(fund):
-                        snap[sym]["funding"] = float("nan")
+                    if float(hs) > snap[sym]["half_spread_bp"]:
+                        snap[sym]["half_spread_bp"] = float(hs)
+                    if float(fee_bp) > snap[sym]["taker_fee_bp"]:
+                        snap[sym]["taker_fee_bp"] = float(fee_bp)
+                    if float(b.available_depth_usd) > snap[sym]["depth_usd"]:
+                        snap[sym]["depth_usd"] = float(b.available_depth_usd)
+        # Ensure every coin in universe has a deterministic fail-closed entry when unarrived/missing
+        for c in coins:
+            if c not in snap:
+                snap[c] = {
+                    "px": float("nan"),
+                    "half_spread_bp": float("nan"),
+                    "taker_fee_bp": cfg.taker_fee_bp,
+                    "funding": float("nan"),
+                    "depth_usd": 0.0,
+                }
         snapshots.append(snap)
-    return snapshots
+    return snapshots, valid_aligned
 
 
 def simulate_kalman_pairs_portfolio(
@@ -2244,6 +2422,7 @@ def simulate_kalman_pairs_portfolio(
     cost_mult: Optional[float] = None,
     signal_lag: Optional[int] = None,
     precomputed_weights: Optional[KalmanWeightsResult] = None,
+    decision_ts_series: Optional[Sequence[int]] = None,
     live: bool = False,
 ) -> Dict[str, Any]:
     """Run strictly causal, lagged-execution multi-pair portfolio simulation.
@@ -2271,12 +2450,19 @@ def simulate_kalman_pairs_portfolio(
     weights_res = (
         precomputed_weights
         if precomputed_weights is not None
-        else generate_kalman_pair_weights_causal(normalized, cfg, live=False)
+        else generate_kalman_pair_weights_causal(
+            normalized, cfg, decision_ts_series=decision_ts_series, live=False
+        )
     )
     pair_ids = weights_res.pair_ids
     coins = weights_res.coins
+    timeline_dec_ts, _, aligned = _align_pair_series_by_decision_ts(
+        normalized, pair_ids, decision_ts_series=decision_ts_series
+    )
     n_bars = len(weights_res.timestamps_ms)
-    snapshots = _extract_coin_market_snapshots(normalized, pair_ids, coins, cfg)
+    snapshots, valid_aligned = _extract_coin_market_snapshots(
+        aligned, timeline_dec_ts, pair_ids, coins, cfg
+    )
 
     first_bar = normalized[pair_ids[0]][0]
     bar_hours = float(first_bar.bar_hours) if _is_finite_number(first_bar.bar_hours) and first_bar.bar_hours > 0.0 else 24.0
@@ -2288,6 +2474,8 @@ def simulate_kalman_pairs_portfolio(
     circuit_trip_reason = ""
 
     exec_w: Dict[str, float] = {c: 0.0 for c in coins}
+    last_valid_coin_px: Dict[str, Optional[float]] = {c: None for c in coins}
+    last_valid_pair_bar: Dict[str, Optional[PairBar]] = {pid: None for pid in pair_ids}
     held_weights_hist: List[Dict[str, float]] = []
     exec_weights_hist: List[Dict[str, float]] = []
     gross_returns: List[float] = []
@@ -2314,40 +2502,27 @@ def simulate_kalman_pairs_portfolio(
 
         bar_price_pnl = 0.0
         bar_funding_pnl = 0.0
+        curr_snap = snapshots[t]
         if t > 0:
-            prev_snap = snapshots[t - 1]
-            curr_snap = snapshots[t]
             for c in coins:
-                hw = held_w[c]
-                if abs(hw) <= 1e-12:
-                    continue
-                p0 = prev_snap[c]["px"]
                 p1 = curr_snap[c]["px"]
                 f1 = curr_snap[c]["funding"]
-                if _is_finite_number(p0) and _is_finite_number(p1) and p0 > 0.0 and p1 > 0.0:
-                    r_c = (p1 - p0) / p0
-                    bar_price_pnl += hw * r_c
-                if _is_finite_number(f1):
-                    # Exact funding sign: long pays positive rate, short receives
-                    bar_funding_pnl += -hw * f1
+                hw = held_w[c]
+                if abs(hw) > 1e-12:
+                    p0 = last_valid_coin_px[c]
+                    if p0 is not None and _is_finite_number(p1) and p0 > 0.0 and p1 > 0.0:
+                        r_c = (p1 - p0) / p0
+                        bar_price_pnl += hw * r_c
+                    if _is_finite_number(f1):
+                        # Exact funding sign: long pays positive rate, short receives
+                        bar_funding_pnl += -hw * f1
 
-            # Cluster attribution proxy from t-1 pair signal weights
+            # Cluster attribution proxy from t-1 pair signal weights (strictly validated bars)
             for pid in pair_ids:
                 prev_sig = weights_res.pair_signals[pid][t - 1]
-                if prev_sig.position_dir == 0:
-                    continue
-                by_prev = normalized[pid][t - 1]
-                by_curr = normalized[pid][t]
-                if (
-                    _is_finite_number(by_prev.px_y)
-                    and _is_finite_number(by_curr.px_y)
-                    and _is_finite_number(by_prev.px_x)
-                    and _is_finite_number(by_curr.px_x)
-                    and by_prev.px_y > 0.0
-                    and by_curr.px_y > 0.0
-                    and by_prev.px_x > 0.0
-                    and by_curr.px_x > 0.0
-                ):
+                by_curr = valid_aligned[pid][t]
+                by_prev = last_valid_pair_bar[pid]
+                if prev_sig.position_dir != 0 and by_prev is not None and by_curr is not None:
                     ry = (by_curr.px_y - by_prev.px_y) / by_prev.px_y
                     rx = (by_curr.px_x - by_prev.px_x) / by_prev.px_x
                     fy = by_curr.funding_y if _is_finite_number(by_curr.funding_y) else 0.0
@@ -2357,6 +2532,15 @@ def simulate_kalman_pairs_portfolio(
                         + prev_sig.weight_y * (ry - fy)
                         + prev_sig.weight_x * (rx - fx)
                     )
+
+        for c in coins:
+            p1 = curr_snap[c]["px"]
+            if _is_finite_number(p1) and p1 > 0.0:
+                last_valid_coin_px[c] = p1
+        for pid in pair_ids:
+            b_ok = valid_aligned[pid][t]
+            if b_ok is not None:
+                last_valid_pair_bar[pid] = b_ok
 
         bar_gross = bar_price_pnl + bar_funding_pnl
 

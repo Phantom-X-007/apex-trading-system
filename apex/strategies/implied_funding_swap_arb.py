@@ -945,8 +945,11 @@ def _validate_bar_causal(
     decision_ts_ms: int,
     prev_event_ts_ms: Optional[int],
     cfg: ImpliedFundingArbConfig,
+    *,
+    prev_market_event_ts_ms: Optional[int] = None,
+    seen_market_settlement_ts: Optional[set] = None,
 ) -> Optional[str]:
-    """Fail-closed validation of timestamp, arrival latency, staleness & numeric finiteness."""
+    """Fail-closed validation of timestamp, arrival latency, staleness, deduplication & finiteness."""
     if (
         isinstance(bar.event_ts_ms, bool)
         or isinstance(bar.arrival_ts_ms, bool)
@@ -957,7 +960,17 @@ def _validate_bar_causal(
     ):
         return "REJECT_INVALID_TIMESTAMP"
 
-    if prev_event_ts_ms is not None and bar.event_ts_ms < prev_event_ts_ms:
+    if seen_market_settlement_ts is not None and bar.event_ts_ms in seen_market_settlement_ts:
+        return "REJECT_DUPLICATE_TS"
+
+    if prev_market_event_ts_ms is not None and bar.event_ts_ms <= prev_market_event_ts_ms:
+        if bar.event_ts_ms == prev_market_event_ts_ms:
+            return "REJECT_DUPLICATE_TS"
+        return "REJECT_NON_MONOTONIC_TS"
+
+    if prev_event_ts_ms is not None and bar.event_ts_ms <= prev_event_ts_ms:
+        if bar.event_ts_ms == prev_event_ts_ms:
+            return "REJECT_DUPLICATE_TS"
         return "REJECT_NON_MONOTONIC_TS"
 
     if bar.arrival_ts_ms > decision_ts_ms:
@@ -1050,6 +1063,8 @@ def score_implied_funding_arb_causal(
         slow_halflife_h=config.slow_halflife_h,
     )
     prev_event_ts: Optional[int] = None
+    prev_event_ts_by_market: Dict[Tuple[str, str], int] = {}
+    seen_settlements_by_market: Dict[Tuple[str, str], set] = {}
     prev_dtm: Optional[float] = None
     prev_direction: int = 0
     prev_weight: float = 0.0
@@ -1063,13 +1078,22 @@ def score_implied_funding_arb_causal(
             if decision_ts_series is not None
             else (int(bar.arrival_ts_ms) if isinstance(bar.arrival_ts_ms, int) and not isinstance(bar.arrival_ts_ms, bool) else 0)
         )
+        mkt_key = (str(bar.protocol).strip().lower(), str(bar.market_id))
+        seen_for_mkt = seen_settlements_by_market.get(mkt_key)
+        prev_mkt_ts = prev_event_ts_by_market.get(mkt_key)
 
-        reject_reason = _validate_bar_causal(bar, dec_ts, prev_event_ts, config)
+        reject_reason = _validate_bar_causal(
+            bar,
+            dec_ts,
+            prev_event_ts,
+            config,
+            prev_market_event_ts_ms=prev_mkt_ts,
+            seen_market_settlement_ts=seen_for_mkt,
+        )
         if reject_reason is not None:
+            # Rejected/unarrived/duplicate bar MUST NOT touch forecaster or booked position state;
+            # emit fail-closed 0.0 signal while preserving prior hysteresis state for next valid bar.
             signals.append(_flat_signal(bar, dec_ts, reject_reason, guard_triggered=True))
-            prev_direction = 0
-            prev_weight = 0.0
-            prev_entry_implied_apr = None
             continue
 
         # Reset lock-in state cleanly if a new maturity contract rolled in
@@ -1079,8 +1103,10 @@ def score_implied_funding_arb_causal(
             prev_entry_implied_apr = None
         prev_dtm = float(bar.days_to_maturity)
 
-        # Valid closed-bar observation -> update causal clock & funding state strictly at <= t
+        # Valid closed-bar observation -> update causal clock, settlement dedupe & funding state strictly at <= t
         prev_event_ts = bar.event_ts_ms
+        prev_event_ts_by_market[mkt_key] = bar.event_ts_ms
+        seen_settlements_by_market.setdefault(mkt_key, set()).add(bar.event_ts_ms)
         r_real_ann = annualize_funding_rate(float(bar.realized_funding_1h), float(bar.funding_interval_hours))
         forecaster.update(r_real_ann)
 
@@ -1653,16 +1679,24 @@ def simulate_implied_funding_arb(
     peak_equity = cap0
     drawdown_halted = False
 
+    # Booked signed swap contract principal (+ Receive-Fixed, - Pay-Fixed, 0 Flat).
+    # Updated strictly via `prev_notional + signed_fill_notional`; held_w is ALWAYS
+    # derived as `contract_notional / equity` (never silently resized to |w| * new_eq).
+    contract_notional = 0.0
     held_w = 0.0
     held_notional = 0.0
     entry_fixed_apr: Optional[float] = None
     prev_pv = 0.0
+    last_valid_dv01 = 0.0
     active_trade_cum_pnl = 0.0
+    last_valid_bar: Optional[ImpliedFundingBar] = None
+    last_signal_target_w = 0.0
 
     gross_returns: List[float] = []
     net_returns: List[float] = []
     held_weights: List[float] = []
     executed_weights: List[float] = []
+    contract_notional_series: List[float] = []
     swap_pv_series: List[float] = []
     dv01_series: List[float] = []
     equity_curve: List[float] = []
@@ -1673,6 +1707,7 @@ def simulate_implied_funding_arb(
     total_turnover = 0.0
     partial_fills = 0
     rejected_orders = 0
+    rejected_observations = 0
     maturity_cliff_exits = 0
     guard_halts = 0
     stop_loss_triggers = 0
@@ -1687,7 +1722,29 @@ def simulate_implied_funding_arb(
     basis_noise_pnl_usd = 0.0
 
     for t, (bar, sig) in enumerate(zip(bars, signals)):
+        held_w = contract_notional / max(equity, 1.0)
+        held_notional = abs(contract_notional)
         held_weights.append(_clean_float(held_w, 6))
+
+        # Gate MTM, carry accrual, spot return & execution on the EXACT same causal
+        # availability decision as score_implied_funding_arb_causal!
+        # Any rejected observation (REJECT_UNARRIVED, REJECT_DUPLICATE_TS, REJECT_STALE,
+        # REJECT_NON_MONOTONIC_TS, REJECT_INVALID*) MUST NOT touch MTM, carry, or position.
+        if sig.action.startswith("REJECT_"):
+            rejected_observations += 1
+            if sig.guard_triggered:
+                guard_halts += 1
+            spot_returns_series.append(0.0)
+            gross_returns.append(0.0)
+            net_returns.append(0.0)
+            bar_cost_at_1x.append(0.0)
+            executed_weights.append(_clean_float(held_w, 6))
+            contract_notional_series.append(_clean_float(contract_notional, 6))
+            swap_pv_series.append(_clean_float(prev_pv, 4))
+            dv01_series.append(_clean_float(last_valid_dv01, 4))
+            equity_curve.append(_quantize_usd(equity))
+            continue
+
         spot_ret_t = float(bar.spot_return) if _is_finite_real(bar.spot_return) else 0.0
         spot_returns_series.append(_clean_float(spot_ret_t, 8))
 
@@ -1696,63 +1753,52 @@ def simulate_implied_funding_arb(
         current_dv01 = 0.0
         stop_triggered_now = False
 
-        # 1. Realize P&L over (t-1, t] strictly from previously held position held_w
-        if t > 0 and abs(held_w) > 1.0e-12 and held_notional > 0.0 and entry_fixed_apr is not None:
-            valid_mtm = (
-                _is_finite_real(bar.implied_apr)
-                and float(bar.implied_apr) > -0.99
-                and _is_finite_real(bar.realized_funding_1h)
-                and _is_finite_real(bar.days_to_maturity)
-                and float(bar.days_to_maturity) > 0.0
-                and _is_finite_real(bar.bar_hours)
-                and float(bar.bar_hours) > 0.0
-                and _is_finite_real(bar.funding_interval_hours)
-                and float(bar.funding_interval_hours) > 0.0
-            )
-            if valid_mtm:
-                dt_years = float(bar.bar_hours) / HOURS_PER_YEAR
-                r_real_ann = annualize_funding_rate(float(bar.realized_funding_1h), float(bar.funding_interval_hours))
-                tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
+        # 1. Realize P&L over (t-1, t] strictly from previously held booked contract_notional
+        if last_valid_bar is not None and held_notional > 1.0e-9 and entry_fixed_apr is not None:
+            dt_years = float(bar.bar_hours) / HOURS_PER_YEAR
+            r_real_ann = annualize_funding_rate(float(bar.realized_funding_1h), float(bar.funding_interval_hours))
+            tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
 
-                # Detect maturity roll reset (new contract maturity jumps up vs previous bar)
-                prev_dtm = float(bars[t - 1].days_to_maturity) if _is_finite_real(bars[t - 1].days_to_maturity) else float(bar.days_to_maturity)
-                is_roll_jump = float(bar.days_to_maturity) > prev_dtm + 1.0
-                if is_roll_jump:
-                    # Previous contract settled cleanly; remaining PV converges to 0
-                    current_pv = 0.0
-                    current_dv01 = 0.0
-                else:
-                    sign_pos = 1.0 if held_w > 0.0 else -1.0
-                    current_pv = sign_pos * held_notional * (entry_fixed_apr - float(bar.implied_apr)) * tau_now
-                    current_dv01 = held_notional * tau_now * 1.0e-4
+            # Detect maturity roll reset strictly against last accepted valid bar
+            prev_dtm = float(last_valid_bar.days_to_maturity)
+            is_roll_jump = float(bar.days_to_maturity) > prev_dtm + 1.0
+            if is_roll_jump:
+                # Previous contract settled cleanly; remaining PV converges to 0
+                current_pv = 0.0
+                current_dv01 = 0.0
+            else:
+                sign_pos = 1.0 if contract_notional > 0.0 else -1.0
+                current_pv = sign_pos * held_notional * (entry_fixed_apr - float(bar.implied_apr)) * tau_now
+                current_dv01 = held_notional * tau_now * 1.0e-4
 
-                mtm_delta = current_pv - prev_pv
-                if held_w > 0.0:
-                    # Receive-Fixed swap + delta-neutral spot-perp carry:
-                    # floating legs cancel identically, locking in entry_fixed_apr!
-                    carry_usd = held_notional * entry_fixed_apr * dt_years
-                    b_noise = (
-                        held_notional * (float(bar.basis_shock_bp) / BP_PER_UNIT)
-                        if _is_finite_real(bar.basis_shock_bp)
-                        else 0.0
-                    )
-                    fixed_carry_pnl_usd += carry_usd
-                    basis_noise_pnl_usd += b_noise
-                    bar_gross_usd = carry_usd + mtm_delta + b_noise
-                else:
-                    # Pay-Fixed / Receive-Floating (standalone floating carry + MTM)
-                    carry_usd = held_notional * (r_real_ann - entry_fixed_apr) * dt_years
-                    floating_carry_pnl_usd += carry_usd
-                    bar_gross_usd = carry_usd + mtm_delta
+            mtm_delta = current_pv - prev_pv
+            if contract_notional > 0.0:
+                # Receive-Fixed swap + delta-neutral spot-perp carry:
+                # floating legs cancel identically, locking in entry_fixed_apr!
+                carry_usd = held_notional * entry_fixed_apr * dt_years
+                b_noise = (
+                    held_notional * (float(bar.basis_shock_bp) / BP_PER_UNIT)
+                    if _is_finite_real(bar.basis_shock_bp)
+                    else 0.0
+                )
+                fixed_carry_pnl_usd += carry_usd
+                basis_noise_pnl_usd += b_noise
+                bar_gross_usd = carry_usd + mtm_delta + b_noise
+            else:
+                # Pay-Fixed / Receive-Floating (standalone floating carry + MTM)
+                carry_usd = held_notional * (r_real_ann - entry_fixed_apr) * dt_years
+                floating_carry_pnl_usd += carry_usd
+                bar_gross_usd = carry_usd + mtm_delta
 
-                swap_mtm_pnl_usd += mtm_delta
-                prev_pv = current_pv
-                active_trade_cum_pnl += bar_gross_usd
+            swap_mtm_pnl_usd += mtm_delta
+            prev_pv = current_pv
+            last_valid_dv01 = current_dv01
+            active_trade_cum_pnl += bar_gross_usd
 
-                # Strict convex stop-loss guard on Pay-Fixed / Long YT positions
-                if held_w < 0.0 and active_trade_cum_pnl <= -(config.pay_fixed_convex_stop_loss_pct * held_notional):
-                    stop_triggered_now = True
-                    stop_loss_triggers += 1
+            # Strict convex stop-loss guard on Pay-Fixed / Long YT positions
+            if contract_notional < 0.0 and active_trade_cum_pnl <= -(config.pay_fixed_convex_stop_loss_pct * held_notional):
+                stop_triggered_now = True
+                stop_loss_triggers += 1
 
         # 2. Check portfolio drawdown halt (only reduces risk, never increases)
         provisional_eq = max(1.0, equity + bar_gross_usd)
@@ -1776,50 +1822,47 @@ def simulate_implied_funding_arb(
         if abs(desired_w) > HARD_MAX_SINGLE_PROTOCOL_WEIGHT:
             desired_w = math.copysign(HARD_MAX_SINGLE_PROTOCOL_WEIGHT, desired_w)
 
-        delta_w = desired_w - held_w
+        # Determine whether a real trade is requested (hold bars keep booked principal
+        # untouched with zero churn unless protocol cap tightened or scorer scaled/exited).
+        is_hold_action = (
+            not drawdown_halted
+            and not stop_triggered_now
+            and sig.action in ("HOLD_RECEIVE_FIXED_LOCK_IN", "HOLD_PAY_FIXED_LONG_FLOAT")
+            and (contract_notional * desired_w > 0.0)
+            and abs(desired_w) >= abs(last_signal_target_w) - 1.0e-9
+        )
+
         bar_cost_usd = 0.0
         bar_cost_1x_usd = 0.0
 
         # 4. Execute rebalance at bar t close (zero mid fills; partial fills; $10 min notional)
-        if abs(delta_w) > 1.0e-9:
-            is_reduction = (abs(desired_w) < abs(held_w)) and (desired_w * held_w >= 0.0)
-            is_full_close = (abs(desired_w) < 1.0e-12) and (abs(held_w) > 0.0)
-            valid_exec = (
-                _is_finite_real(bar.available_depth_usd)
-                and float(bar.available_depth_usd) > 0.0
-                and _is_finite_real(bar.amm_half_spread_bp)
-                and _is_finite_real(bar.amm_fee_bp)
-                and _is_finite_real(bar.amm_impact_bp)
-                and _is_finite_real(bar.perp_fee_bp)
-                and _is_finite_real(bar.perp_slippage_bp)
-                and _is_finite_real(bar.gas_usd)
+        if not is_hold_action:
+            is_full_close = (abs(desired_w) < 1.0e-12) and (abs(contract_notional) > 1.0e-9)
+            desired_notional = 0.0 if is_full_close else (desired_w * max(provisional_eq, 1.0))
+            req_signed_notional = (
+                -contract_notional if is_full_close else (desired_notional - contract_notional)
             )
-            if not valid_exec and not is_reduction:
-                rejected_orders += 1
-                delta_w = 0.0
-            else:
-                req_usd = abs(delta_w) * max(provisional_eq, 1.0)
-                depth_usd = float(bar.available_depth_usd) if valid_exec else req_usd
-                max_fill_usd = config.max_depth_participation * depth_usd
+            req_usd = abs(req_signed_notional)
+            is_reduction = (
+                abs(desired_notional) < abs(contract_notional)
+                and (desired_notional * contract_notional >= 0.0)
+            )
 
-                if req_usd > max_fill_usd and not is_reduction:
-                    fill_usd = max_fill_usd
-                    partial_fills += 1
-                else:
-                    fill_usd = req_usd
-
-                if fill_usd < config.min_order_usd and not is_full_close:
+            if req_usd > 1.0e-6:
+                valid_exec = (
+                    _is_finite_real(bar.available_depth_usd)
+                    and float(bar.available_depth_usd) > 0.0
+                    and _is_finite_real(bar.amm_half_spread_bp)
+                    and _is_finite_real(bar.amm_fee_bp)
+                    and _is_finite_real(bar.amm_impact_bp)
+                    and _is_finite_real(bar.perp_fee_bp)
+                    and _is_finite_real(bar.perp_slippage_bp)
+                    and _is_finite_real(bar.gas_usd)
+                )
+                if not valid_exec and not is_reduction:
                     rejected_orders += 1
-                    delta_w = 0.0
                 else:
-                    actual_delta = (
-                        delta_w
-                        if is_full_close
-                        else math.copysign(min(abs(delta_w), fill_usd / max(provisional_eq, 1.0)), delta_w)
-                    )
-                    traded_usd = abs(actual_delta) * max(provisional_eq, 1.0)
-
-                    # Realistic AMM + Perp + Gas execution costs (zero mid fills)
+                    # Realistic AMM + Perp + Gas execution cost rates (zero mid fills)
                     amm_hs = float(bar.amm_half_spread_bp) if valid_exec else 15.0
                     amm_fee = float(bar.amm_fee_bp) if valid_exec else 8.0
                     amm_imp = float(bar.amm_impact_bp) if valid_exec else 10.0
@@ -1832,59 +1875,111 @@ def simulate_implied_funding_arb(
                     gas = float(bar.gas_usd) if valid_exec else 5.0
 
                     # Perp hedge leg is traded whenever Receive-Fixed position is opened or closed
-                    needs_perp_leg = (desired_w > 0.0) or (held_w > 0.0)
-
-                    slip_1x = traded_usd * ((amm_hs + amm_imp) / BP_PER_UNIT)
-                    afee_1x = traded_usd * (amm_fee / BP_PER_UNIT)
-                    pfee_1x = traded_usd * ((p_fee + p_slip) / BP_PER_UNIT) if needs_perp_leg else 0.0
-                    gas_1x = gas
-
-                    bar_cost_1x_usd = slip_1x + afee_1x + pfee_1x + gas_1x
+                    needs_perp_leg = (desired_w > 0.0) or (contract_notional > 0.0)
+                    var_rate_1x = (
+                        (amm_hs + amm_imp + amm_fee) / BP_PER_UNIT
+                        + (((p_fee + p_slip) / BP_PER_UNIT) if needs_perp_leg else 0.0)
+                    )
                     cm = config.cost_mult
-                    amm_slip_cost_usd += slip_1x * cm
-                    amm_fee_cost_usd += afee_1x * cm
-                    perp_fee_cost_usd += pfee_1x * cm
-                    gas_cost_usd += gas_1x * cm
-                    bar_cost_usd = bar_cost_1x_usd * cm
 
-                    prev_w = held_w
-                    held_w = prev_w + actual_delta
-                    if abs(held_w) < 1.0e-12:
-                        held_w = 0.0
-                        held_notional = 0.0
-                        entry_fixed_apr = None
-                        prev_pv = 0.0
-                        active_trade_cum_pnl = 0.0
-                        current_pv = 0.0
-                        current_dv01 = 0.0
+                    depth_usd = float(bar.available_depth_usd) if valid_exec else req_usd
+                    max_fill_usd = config.max_depth_participation * depth_usd
+
+                    if req_usd > max_fill_usd and not is_reduction:
+                        fill_usd = max_fill_usd
+                        partial_fills += 1
                     else:
-                        new_eq = max(1.0, provisional_eq - bar_cost_usd)
-                        new_notional = abs(held_w) * new_eq
-                        # Reset/blend entry fixed rate when opening, flipping, or adding
-                        if prev_w == 0.0 or (prev_w * held_w < 0.0) or entry_fixed_apr is None:
-                            entry_fixed_apr = float(bar.implied_apr)
+                        fill_usd = req_usd
+
+                    # Ensure a risk-increasing fill cannot push post-trade |contract_notional| / new_eq
+                    # past HARD_MAX_SINGLE_PROTOCOL_WEIGHT due to fee deduction from equity.
+                    if not is_reduction and not is_full_close and fill_usd > 0.0:
+                        est_cost_try = (fill_usd * var_rate_1x + gas) * cm
+                        est_eq_try = max(1.0, provisional_eq - est_cost_try)
+                        cand_notional_try = contract_notional + math.copysign(fill_usd, req_signed_notional)
+                        max_allowed_not = HARD_MAX_SINGLE_PROTOCOL_WEIGHT * est_eq_try
+                        if abs(cand_notional_try) > max_allowed_not:
+                            cap = HARD_MAX_SINGLE_PROTOCOL_WEIGHT
+                            # Exact closed-form cap accounting for fee drag on equity
+                            if contract_notional == 0.0 or (contract_notional * desired_notional < 0.0):
+                                # Flipping or opening: |N_new| = fill_usd - |N_prev| (if flip) or fill_usd (if open)
+                                prev_abs = abs(contract_notional) if (contract_notional * desired_notional < 0.0) else 0.0
+                                max_fill_cap = (cap * (provisional_eq - gas * cm) + prev_abs) / (1.0 + cap * var_rate_1x * cm)
+                            else:
+                                # Adding same direction: |N_prev| + fill_usd <= cap * (provisional_eq - gas*cm - fill_usd*var_rate_1x*cm)
+                                max_fill_cap = (cap * (provisional_eq - gas * cm) - abs(contract_notional)) / (1.0 + cap * var_rate_1x * cm)
+                            fill_usd = max(0.0, min(fill_usd, max_fill_cap))
+
+                    if fill_usd < config.min_order_usd and not is_full_close:
+                        rejected_orders += 1
+                    else:
+                        signed_fill_notional = (
+                            -contract_notional
+                            if is_full_close
+                            else math.copysign(fill_usd, req_signed_notional)
+                        )
+                        traded_usd = abs(signed_fill_notional)
+
+                        slip_1x = traded_usd * ((amm_hs + amm_imp) / BP_PER_UNIT)
+                        afee_1x = traded_usd * (amm_fee / BP_PER_UNIT)
+                        pfee_1x = traded_usd * ((p_fee + p_slip) / BP_PER_UNIT) if needs_perp_leg else 0.0
+                        gas_1x = gas
+
+                        bar_cost_1x_usd = slip_1x + afee_1x + pfee_1x + gas_1x
+                        amm_slip_cost_usd += slip_1x * cm
+                        amm_fee_cost_usd += afee_1x * cm
+                        perp_fee_cost_usd += pfee_1x * cm
+                        gas_cost_usd += gas_1x * cm
+                        bar_cost_usd = bar_cost_1x_usd * cm
+
+                        # Update booked contract principal strictly from actual signed fill!
+                        prev_notional_signed = contract_notional
+                        prev_notional_abs = abs(prev_notional_signed)
+                        new_notional_signed = prev_notional_signed + signed_fill_notional
+                        if abs(new_notional_signed) < 1.0e-9:
+                            contract_notional = 0.0
+                            held_notional = 0.0
+                            entry_fixed_apr = None
                             prev_pv = 0.0
                             active_trade_cum_pnl = 0.0
-                        elif abs(held_w) > abs(prev_w):
-                            add_notional = max(0.0, new_notional - held_notional)
-                            entry_fixed_apr = (
-                                (entry_fixed_apr * held_notional + float(bar.implied_apr) * add_notional)
-                                / max(new_notional, 1.0e-9)
-                            )
-                            sign_pos = 1.0 if held_w > 0.0 else -1.0
-                            tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
-                            prev_pv = sign_pos * new_notional * (entry_fixed_apr - float(bar.implied_apr)) * tau_now
+                            current_pv = 0.0
+                            current_dv01 = 0.0
+                            last_valid_dv01 = 0.0
                         else:
-                            # Partial reduction scales remaining PV proportionally
-                            scale_rem = new_notional / max(held_notional, 1.0e-9)
-                            prev_pv *= scale_rem
-                        held_notional = new_notional
-                        tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
-                        current_pv = prev_pv
-                        current_dv01 = held_notional * tau_now * 1.0e-4
+                            new_notional_abs = abs(new_notional_signed)
+                            if (
+                                prev_notional_signed == 0.0
+                                or (prev_notional_signed * new_notional_signed < 0.0)
+                                or entry_fixed_apr is None
+                            ):
+                                entry_fixed_apr = float(bar.implied_apr)
+                                prev_pv = 0.0
+                                active_trade_cum_pnl = 0.0
+                            elif new_notional_abs > prev_notional_abs:
+                                add_notional = new_notional_abs - prev_notional_abs
+                                entry_fixed_apr = (
+                                    (entry_fixed_apr * prev_notional_abs + float(bar.implied_apr) * add_notional)
+                                    / max(new_notional_abs, 1.0e-9)
+                                )
+                                sign_pos = 1.0 if new_notional_signed > 0.0 else -1.0
+                                tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
+                                prev_pv = sign_pos * new_notional_abs * (entry_fixed_apr - float(bar.implied_apr)) * tau_now
+                            else:
+                                # Partial reduction scales remaining PV strictly by booked principal ratio
+                                scale_rem = new_notional_abs / max(prev_notional_abs, 1.0e-9)
+                                prev_pv *= scale_rem
+                            contract_notional = new_notional_signed
+                            held_notional = new_notional_abs
+                            tau_now = float(bar.days_to_maturity) / DAYS_PER_YEAR
+                            current_pv = prev_pv
+                            current_dv01 = held_notional * tau_now * 1.0e-4
+                            last_valid_dv01 = current_dv01
 
-                    total_turnover += abs(actual_delta)
-                    total_trades += 1
+                        total_turnover += traded_usd / max(provisional_eq, 1.0)
+                        total_trades += 1
+
+        last_valid_bar = bar
+        last_signal_target_w = desired_w
 
         bar_net_usd = bar_gross_usd - bar_cost_usd
         g_ret = bar_gross_usd / max(equity, 1.0)
@@ -1892,11 +1987,14 @@ def simulate_implied_funding_arb(
         c1x_ret = bar_cost_1x_usd / max(equity, 1.0)
 
         equity = max(1.0, equity + bar_net_usd)
+        # Derive post-trade held weight strictly from booked principal / post-trade equity
+        held_w = contract_notional / max(equity, 1.0)
 
         gross_returns.append(_clean_float(g_ret, 8))
         net_returns.append(_clean_float(n_ret, 8))
         bar_cost_at_1x.append(_clean_float(c1x_ret, 8))
         executed_weights.append(_clean_float(held_w, 6))
+        contract_notional_series.append(_clean_float(contract_notional, 6))
         swap_pv_series.append(_clean_float(current_pv, 4))
         dv01_series.append(_clean_float(current_dv01, 4))
         equity_curve.append(_quantize_usd(equity))
@@ -1942,6 +2040,7 @@ def simulate_implied_funding_arb(
             "annual_turnover": _clean_float(annual_turnover, 4),
             "partial_fills": int(partial_fills),
             "rejected_orders": int(rejected_orders),
+            "rejected_observations": int(rejected_observations),
             "maturity_cliff_exits": int(maturity_cliff_exits),
             "guard_halts": int(guard_halts),
             "stop_loss_triggers": int(stop_loss_triggers),
@@ -1968,6 +2067,7 @@ def simulate_implied_funding_arb(
             "daily_net_returns": daily_net,
             "held_weights": held_weights,
             "executed_weights": executed_weights,
+            "contract_notional_series": contract_notional_series,
             "swap_pv_series": swap_pv_series,
             "dv01_series": dv01_series,
             "equity_curve": equity_curve,

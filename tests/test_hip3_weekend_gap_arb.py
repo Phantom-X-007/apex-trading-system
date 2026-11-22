@@ -556,3 +556,143 @@ def test_full_institutional_benchmark_cost_capacity_wf_dsr_pbo_crises_and_strict
     # Re-running on identical inputs yields identical report SHA-256
     summary_repeat = build_hip3_weekend_arb_summary(data, initial_capital_usd=DEFAULT_INITIAL_CAPITAL_USD)
     assert summary_repeat["report_sha256"] == summary["report_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Audit Regression Tests (Findings #12 & #13)
+# ---------------------------------------------------------------------------
+def test_finding12_shifted_ticker_aligned_by_timestamp_never_consumes_future_bar() -> None:
+    """Finding #12: equal-length series shifted by 1 bar MUST join by timestamp, NEVER row index."""
+    base_data = make_synthetic_hip3_market_data(n_weeks=10, seed=512, tickers=("NVDA", "TSLA"))
+    n_len = len(base_data["NVDA"]) - 1
+
+    # Equal-length series where TSLA is shifted forward by 1 bar:
+    # NVDA covers [T_0 .. T_{n-1}], TSLA covers [T_1 .. T_n].
+    nvda_series = list(base_data["NVDA"][:n_len])
+    tsla_shifted_a = list(base_data["TSLA"][1 : n_len + 1])
+
+    # Create twin where TSLA's first bar (at T_1, which is in the FUTURE of NVDA's T_0!)
+    # is wildly mutated in price and funding.
+    tsla_shifted_b = list(tsla_shifted_a)
+    b_t1 = tsla_shifted_b[0]
+    tsla_shifted_b[0] = Hip3MarketBar(
+        **{
+            **b_t1.__dict__,
+            "perp_mid": b_t1.perp_mid * 3.0,
+            "perp_bid": (b_t1.perp_bid or b_t1.perp_mid) * 3.0,
+            "perp_ask": (b_t1.perp_ask or b_t1.perp_mid) * 3.0,
+            "funding_rate_1h": 0.035,
+        }
+    )
+
+    sim_a = simulate_hip3_weekend_arb({"NVDA": nvda_series, "TSLA": tsla_shifted_a})
+    sim_b = simulate_hip3_weekend_arb({"NVDA": nvda_series, "TSLA": tsla_shifted_b})
+
+    # Common sorted timeline must span union of timestamps [T_0 .. T_n] (length n_len + 1), NOT n_len!
+    assert sim_a["n_bars"] == n_len + 1
+    assert sim_a["bar_close_ms"][0] == nvda_series[0].bar_close_ms
+    assert sim_a["bar_close_ms"][1] == tsla_shifted_a[0].bar_close_ms
+    assert sim_a["bar_close_ms"][-1] == tsla_shifted_a[-1].bar_close_ms
+    assert sim_a["bar_close_ms"] == sorted(sim_a["bar_close_ms"])
+
+    # At T_0, TSLA's future bar at T_1 MUST NEVER be consumed!
+    assert sim_a["executed_weights_history"][0]["TSLA"] == 0.0
+    assert sim_a["bar_net_returns"][0] == sim_b["bar_net_returns"][0]
+    assert sim_a["bar_gross_returns"][0] == sim_b["bar_gross_returns"][0]
+    assert sim_a["equity_curve"][0] == sim_b["equity_curve"][0]
+    assert sim_a["executed_weights_history"][0] == sim_b["executed_weights_history"][0]
+
+    # Also prove unarrived bar (arrival_ts_ms > decision_ts_ms) is excluded fail-closed!
+    sync_nvda = list(base_data["NVDA"][:n_len])
+    sync_tsla_1 = list(base_data["TSLA"][:n_len])
+    sync_tsla_2 = list(base_data["TSLA"][:n_len])
+    k = 60  # Mid-series bar
+    orig_k = sync_tsla_1[k]
+    # Delay TSLA arrival strictly past NVDA's arrival clock (common decision_ts_ms)
+    sync_tsla_1[k] = Hip3MarketBar(**{**orig_k.__dict__, "arrival_ts_ms": orig_k.bar_close_ms + 60_000})
+    sync_tsla_2[k] = Hip3MarketBar(
+        **{
+            **orig_k.__dict__,
+            "arrival_ts_ms": orig_k.bar_close_ms + 60_000,
+            "perp_mid": orig_k.perp_mid * 2.5,
+            "perp_bid": (orig_k.perp_bid or orig_k.perp_mid) * 2.5,
+            "perp_ask": (orig_k.perp_ask or orig_k.perp_mid) * 2.5,
+            "funding_rate_1h": 0.03,
+        }
+    )
+    sim_u1 = simulate_hip3_weekend_arb({"NVDA": sync_nvda, "TSLA": sync_tsla_1})
+    sim_u2 = simulate_hip3_weekend_arb({"NVDA": sync_nvda, "TSLA": sync_tsla_2})
+    assert sim_u1["rejections"]["unarrivedBarExcluded"] >= 1
+    assert sim_u1["bar_net_returns"][k] == sim_u2["bar_net_returns"][k]
+    assert sim_u1["equity_curve"][k] == sim_u2["equity_curve"][k]
+    assert sim_u1["executed_weights_history"][k] == sim_u2["executed_weights_history"][k]
+
+
+def test_finding13_realized_post_fill_beta_and_residual_beta_gate() -> None:
+    """Finding #13: cap/reject unmatched equity opening when BTC hedge is missing/capped,
+    and report actual post-fill realized_net_btc_beta separately from desired_net_btc_beta."""
+    data = make_synthetic_hip3_market_data(n_weeks=18, seed=42, tickers=("COIN", "MSTR"))
+    cfg = Hip3WeekendArbConfig(enable_weekend_overreaction=False, enable_proxy_parity=True)
+    mstr_sigs = score_crypto_proxy_parity_causal(data["MSTR"], cfg)
+
+    # Locate the first bar where MSTR wants to open a parity position from flat
+    open_idx = next(
+        i for i in range(1, len(mstr_sigs))
+        if abs(mstr_sigs[i - 1].equity_target_weight) < 1e-9 and abs(mstr_sigs[i].equity_target_weight) > 0.02
+    )
+    base_sim = simulate_hip3_weekend_arb({"MSTR": data["MSTR"][: open_idx + 2]}, cfg=cfg)
+    base_mstr_w = base_sim["executed_weights_history"][open_idx]["MSTR"]
+    assert abs(base_mstr_w) > 0.02
+
+    # Case A: BTC book is missing/crossed on open_idx (COIN precedes MSTR alphabetically as BTC ref
+    # with crossed BTC book -> btc_book_ok == False!). MSTR opening MUST be rejected by residual-beta gate!
+    coin_bad_btc = list(data["COIN"][: open_idx + 2])
+    mstr_slice = list(data["MSTR"][: open_idx + 2])
+    cb = coin_bad_btc[open_idx]
+    coin_bad_btc[open_idx] = Hip3MarketBar(
+        **{**cb.__dict__, "btc_bid": cb.btc_mid * 1.02, "btc_ask": cb.btc_mid * 0.98}
+    )
+    sim_missing_btc = simulate_hip3_weekend_arb({"COIN": coin_bad_btc, "MSTR": mstr_slice}, cfg=cfg)
+    assert sim_missing_btc["executed_weights_history"][open_idx]["MSTR"] == 0.0
+    assert sim_missing_btc["executed_weights_history"][open_idx]["BTC_HEDGE"] == 0.0
+    assert sim_missing_btc["rejections"]["residualBetaGateRejected"] >= 1
+    assert abs(sim_missing_btc["realized_net_btc_beta_series"][open_idx]) < 1e-12
+
+    # Case B: BTC hedge depth is severely capped on open_idx ($40k depth * 25% = $10k = 0.05 weight max)
+    # -> MSTR opening MUST be proportionally capped so realized residual beta stays within gate!
+    mstr_thin_btc = list(data["MSTR"][: open_idx + 2])
+    mb = mstr_thin_btc[open_idx]
+    mstr_thin_btc[open_idx] = Hip3MarketBar(**{**mb.__dict__, "btc_depth_usd": 40_000.0})
+    sim_capped = simulate_hip3_weekend_arb({"MSTR": mstr_thin_btc}, cfg=cfg)
+    capped_mstr_w = sim_capped["executed_weights_history"][open_idx]["MSTR"]
+    capped_btc_w = sim_capped["executed_weights_history"][open_idx]["BTC_HEDGE"]
+    assert 0.0 < abs(capped_mstr_w) < abs(base_mstr_w)
+    assert abs(capped_btc_w) <= 0.0505
+    assert sim_capped["rejections"]["residualBetaGateCapped"] >= 1
+    assert abs(sim_capped["realized_net_btc_beta_series"][open_idx]) <= cfg.max_residual_btc_beta + 1e-9
+
+    # Case C: Already-held MSTR + BTC_HEDGE from open_idx, then at open_idx + 1 earnings_blackout
+    # forces MSTR risk-reducing close to 0.0 while BTC book goes crossed/unavailable ->
+    # equity reduction is NOT blocked, BTC hedge stays open, and realized_net_btc_beta honestly
+    # reports the actual post-fill unhedged BTC exposure (distinct from desired_net_btc_beta == 0.0)!
+    coin_unwind = list(data["COIN"][: open_idx + 2])
+    mstr_unwind = list(data["MSTR"][: open_idx + 2])
+    # Force COIN flat on open_idx and open_idx+1 via blackout so only MSTR opens on open_idx
+    coin_unwind[open_idx] = Hip3MarketBar(**{**coin_unwind[open_idx].__dict__, "earnings_blackout": True})
+    c_next = coin_unwind[open_idx + 1]
+    coin_unwind[open_idx + 1] = Hip3MarketBar(
+        **{**c_next.__dict__, "earnings_blackout": True, "btc_bid": c_next.btc_mid * 1.02, "btc_ask": c_next.btc_mid * 0.98}
+    )
+    mstr_unwind[open_idx + 1] = Hip3MarketBar(
+        **{**mstr_unwind[open_idx + 1].__dict__, "earnings_blackout": True}
+    )
+    sim_unwind = simulate_hip3_weekend_arb({"COIN": coin_unwind, "MSTR": mstr_unwind}, cfg=cfg)
+    held_btc_after = sim_unwind["executed_weights_history"][open_idx + 1]["BTC_HEDGE"]
+    assert sim_unwind["executed_weights_history"][open_idx + 1]["MSTR"] == 0.0
+    assert abs(held_btc_after) > 0.02
+    assert sim_unwind["desired_net_btc_beta_series"][open_idx + 1] == pytest.approx(0.0, abs=1e-12)
+    assert sim_unwind["realized_net_btc_beta_series"][open_idx + 1] == pytest.approx(held_btc_after, abs=1e-5)
+    assert sim_unwind["max_abs_realized_net_btc_beta"] == pytest.approx(
+        sim_unwind["max_abs_net_btc_beta_exposure"], abs=1e-12
+    )
+    assert sim_unwind["max_abs_net_btc_beta_exposure"] >= abs(held_btc_after) - 1e-5

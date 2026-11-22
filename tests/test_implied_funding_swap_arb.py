@@ -563,3 +563,206 @@ def test_pnl_telescoping_conservation_and_no_double_counting() -> None:
     assert math.isclose(decomp["swap_mtm_pnl_usd"], 0.0, abs_tol=0.02)
     assert math.isclose(decomp["net_pnl_usd"], decomp["fixed_carry_pnl_usd"], abs_tol=0.02)
     assert decomp["fixed_carry_pnl_usd"] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 7. Audit Regression Tests (Findings #14, #23, #24)
+# ---------------------------------------------------------------------------
+def _make_controlled_swap_bars(
+    implied_path: list[float],
+    *,
+    warmup_bars: int = 25,
+    fees_zero: bool = True,
+) -> list[ifsa.ImpliedFundingBar]:
+    base_ts = 1_735_689_600_000
+    hour_ms = 3_600_000
+    fee_kwargs = (
+        dict(
+            amm_half_spread_bp=0.0,
+            amm_fee_bp=0.0,
+            amm_impact_bp=0.0,
+            perp_fee_bp=0.0,
+            perp_slippage_bp=0.0,
+            gas_usd=0.0,
+        )
+        if fees_zero
+        else dict(
+            amm_half_spread_bp=7.0,
+            amm_fee_bp=5.0,
+            amm_impact_bp=3.5,
+            perp_fee_bp=4.5,
+            perp_slippage_bp=2.0,
+            gas_usd=3.0,
+        )
+    )
+    bars: list[ifsa.ImpliedFundingBar] = [
+        ifsa.ImpliedFundingBar(
+            event_ts_ms=base_ts + i * hour_ms,
+            arrival_ts_ms=base_ts + i * hour_ms + 100,
+            protocol="boros",
+            market_id="BOROS-ETH-30D",
+            instrument="BOROS_FUNDING_SWAP",
+            implied_apr=0.11,
+            realized_funding_1h=0.11 / ifsa.HOURS_PER_YEAR,
+            days_to_maturity=30.0 - i / 24.0,
+            **fee_kwargs,
+        )
+        for i in range(warmup_bars)
+    ]
+    for step, r_imp in enumerate(implied_path):
+        idx = warmup_bars + step
+        bars.append(
+            ifsa.ImpliedFundingBar(
+                event_ts_ms=base_ts + idx * hour_ms,
+                arrival_ts_ms=base_ts + idx * hour_ms + 100,
+                protocol="boros",
+                market_id="BOROS-ETH-30D",
+                instrument="BOROS_FUNDING_SWAP",
+                implied_apr=r_imp,
+                realized_funding_1h=0.11 / ifsa.HOURS_PER_YEAR,
+                days_to_maturity=28.0 - step / 24.0,
+                **fee_kwargs,
+            )
+        )
+    return bars
+
+
+def test_finding14_unarrived_bar_does_not_settle_mtm_carry_or_position() -> None:
+    """Finding #14: mutating an unarrived bar's implied APR leaves ending equity bit-for-bit identical."""
+    implied_path = [0.35, 0.34, 0.33, 0.32, 0.31, 0.30, 0.31, 0.32, 0.33, 0.34]
+    bars_a = _make_controlled_swap_bars(implied_path, fees_zero=False)
+    unarr_idx = 29  # Holding Receive-Fixed swap opened at bar 25!
+
+    # Mark bar 29 as unarrived (arrival_ts_ms > decision_ts_ms)
+    orig = bars_a[unarr_idx]
+    dec_series = [b.arrival_ts_ms for b in bars_a]
+    bars_a[unarr_idx] = ifsa.ImpliedFundingBar(**{**orig.to_dict(), "arrival_ts_ms": orig.event_ts_ms + 10_000})
+    dec_series[unarr_idx] = orig.event_ts_ms + 50
+
+    bars_b = list(bars_a)
+    bars_b[unarr_idx] = ifsa.ImpliedFundingBar(
+        **{
+            **bars_a[unarr_idx].to_dict(),
+            "implied_apr": 0.95,
+            "realized_funding_1h": 0.80 / ifsa.HOURS_PER_YEAR,
+            "basis_shock_bp": 500.0,
+            "spot_return": -0.25,
+        }
+    )
+    bars_c = list(bars_a)
+    bars_c[unarr_idx] = ifsa.ImpliedFundingBar(
+        **{
+            **bars_a[unarr_idx].to_dict(),
+            "implied_apr": -0.45,
+            "realized_funding_1h": -0.50 / ifsa.HOURS_PER_YEAR,
+            "basis_shock_bp": -500.0,
+            "spot_return": 0.25,
+        }
+    )
+
+    sigs_a = ifsa.score_implied_funding_arb_causal(bars_a, decision_ts_series=dec_series)
+    assert sigs_a[unarr_idx].action == "REJECT_UNARRIVED"
+
+    sim_a = ifsa.simulate_implied_funding_arb(bars_a, decision_ts_series=dec_series, starting_capital_usd=200_000.0)
+    sim_b = ifsa.simulate_implied_funding_arb(bars_b, decision_ts_series=dec_series, starting_capital_usd=200_000.0)
+    sim_c = ifsa.simulate_implied_funding_arb(bars_c, decision_ts_series=dec_series, starting_capital_usd=200_000.0)
+
+    assert sim_a["rejected_observations"] == 1
+    assert sim_a["gross_returns"][unarr_idx] == 0.0
+    assert sim_a["net_returns"][unarr_idx] == 0.0
+    assert sim_a["executed_weights"][unarr_idx] > 0.0  # Held position untouched on rejected bar!
+    assert sim_a["executed_weights"][unarr_idx] == sim_a["held_weights"][unarr_idx]
+    assert sim_a["final_equity_usd"] == sim_b["final_equity_usd"] == sim_c["final_equity_usd"]
+    assert sim_a["equity_curve"] == sim_b["equity_curve"] == sim_c["equity_curve"]
+    assert sim_a["executed_weights"] == sim_b["executed_weights"] == sim_c["executed_weights"]
+    assert sim_a["pnl_decomposition_usd"] == sim_b["pnl_decomposition_usd"] == sim_c["pnl_decomposition_usd"]
+
+
+def test_finding23_duplicate_settlement_timestamps_rejected_and_not_double_counted() -> None:
+    """Finding #23: repeated settlement timestamps MUST be rejected (<=) and NEVER double-update
+    the forecaster or double-accrue carry."""
+    clean_bars = _make_controlled_swap_bars([0.35, 0.34, 0.33, 0.32, 0.31, 0.30], fees_zero=True)
+
+    # Inject TWO duplicate settlement events:
+    # (1) During warmup with extreme funding spike to catch forecaster double-update
+    # (2) While holding Receive-Fixed to catch double carry accrual
+    dup_warmup = ifsa.ImpliedFundingBar(
+        **{**clean_bars[20].to_dict(), "realized_funding_1h": 0.90 / ifsa.HOURS_PER_YEAR}
+    )
+    dup_hold = ifsa.ImpliedFundingBar(**clean_bars[28].to_dict())
+    bars_with_dups = (
+        clean_bars[:21] + [dup_warmup] + clean_bars[21:29] + [dup_hold] + clean_bars[29:]
+    )
+
+    sigs_clean = ifsa.score_implied_funding_arb_causal(clean_bars)
+    sigs_dups = ifsa.score_implied_funding_arb_causal(bars_with_dups)
+
+    assert sigs_dups[21].action == "REJECT_DUPLICATE_TS"
+    assert sigs_dups[30].action == "REJECT_DUPLICATE_TS"
+    # Forecaster on bar 25 (index 26 with warmup dup) MUST be identical to clean bar 25!
+    assert sigs_dups[26].forecast_realized_apr == sigs_clean[25].forecast_realized_apr
+    assert sigs_dups[26].uncertainty_apr == sigs_clean[25].uncertainty_apr
+
+    sim_clean = ifsa.simulate_implied_funding_arb(clean_bars, starting_capital_usd=200_000.0)
+    sim_dups = ifsa.simulate_implied_funding_arb(bars_with_dups, starting_capital_usd=200_000.0)
+
+    assert sim_dups["rejected_observations"] == 2
+    assert sim_dups["gross_returns"][30] == 0.0
+    assert sim_dups["net_returns"][30] == 0.0
+    assert sim_dups["pnl_decomposition_usd"]["fixed_carry_pnl_usd"] == sim_clean["pnl_decomposition_usd"]["fixed_carry_pnl_usd"]
+    assert sim_dups["final_equity_usd"] == sim_clean["final_equity_usd"]
+    assert sim_dups["total_trades"] == sim_clean["total_trades"]
+
+
+def test_finding24_contract_principal_updated_strictly_from_signed_fill() -> None:
+    """Finding #24: booked contract_notional updates strictly via prev_notional + signed_fill_notional,
+    and held_w = contract_notional / equity (never silently rewritten to |held_w| * new_eq)."""
+    # Bars 25..31: open Receive-Fixed at 0.35, then implied drops to 0.22 (growing equity via MTM + carry!)
+    # Bar 32: incomplete telemetry halves protocol cap 0.20 -> 0.10 -> forces partial reduction with real fees!
+    bars = _make_controlled_swap_bars(
+        [0.35, 0.30, 0.26, 0.24, 0.22, 0.22, 0.22, 0.22],
+        fees_zero=False,
+    )
+    bars[32] = ifsa.ImpliedFundingBar(
+        **{
+            **bars[32].to_dict(),
+            "protocol_tvl_usd": None,
+            "protocol_health_score": None,
+        }
+    )
+
+    sim = ifsa.simulate_implied_funding_arb(bars, starting_capital_usd=200_000.0)
+    notional_series = sim["contract_notional_series"]
+    eq_series = sim["equity_curve"]
+    exec_w = sim["executed_weights"]
+
+    # 1. During HOLD bars 25..31, booked contract principal MUST stay strictly constant even as equity rises!
+    n_open = notional_series[25]
+    assert n_open > 35_000.0
+    for idx in range(26, 32):
+        assert notional_series[idx] == pytest.approx(n_open, abs=1e-6)
+        assert exec_w[idx] == pytest.approx(notional_series[idx] / eq_series[idx], abs=1e-5)
+    assert eq_series[31] > eq_series[25] + 100.0  # Equity genuinely grew before partial reduction
+
+    # 2. On partial reduction bar 32 (cap drops 0.20 -> 0.10):
+    #    - Signed fill = notional_series[32] - notional_series[31]
+    #    - Traded USD charged execution fees MUST equal |signed_fill|
+    #    - Contract principal MUST NOT be silently shrunk by post-trade fee deduction (`0.10 * eq_after`)!
+    n_before = notional_series[31]
+    n_after = notional_series[32]
+    signed_fill = n_after - n_before
+    assert signed_fill < -10_000.0
+    assert n_after > 10_000.0
+
+    # Verify exact post-trade weight identity held_w == contract_notional / equity
+    assert exec_w[32] == pytest.approx(n_after / eq_series[32], abs=1e-5)
+
+    # Verify fees on bar 32 match exact executed |signed_fill| (not a phantom resized principal)
+    bar_32_cost_usd = sim["bar_cost_at_1x"][32] * eq_series[31]
+    expected_rate_1x = (7.0 + 3.5 + 5.0 + 4.5 + 2.0) / ifsa.BP_PER_UNIT
+    expected_cost_usd = abs(signed_fill) * expected_rate_1x + 3.0
+    assert bar_32_cost_usd == pytest.approx(expected_cost_usd, abs=0.05)
+
+    # Because execution cost reduced equity after the fill, n_after == 0.10 * provisional_eq
+    # which is STRICTLY greater than 0.10 * post_cost_eq (proving no silent post-equity rewrite!)
+    assert n_after > 0.10 * eq_series[32] + 1.0

@@ -770,6 +770,7 @@ class Hip3WeekendArbConfig:
     # Session-Boundary Liquidity & Risk Caps
     max_ticker_weight: float = 0.18
     max_btc_hedge_weight: float = 0.65
+    max_residual_btc_beta: float = 1e-4
     max_gross_leverage: float = 1.50
     max_half_spread_bp: float = 35.0
     max_staleness_ms: int = 300_000
@@ -801,6 +802,7 @@ class Hip3WeekendArbConfig:
         _require_positive(self.cost_safety_mult, "cost_safety_mult")
         _require_positive(self.max_ticker_weight, "max_ticker_weight")
         _require_positive(self.max_btc_hedge_weight, "max_btc_hedge_weight")
+        _require_non_negative(self.max_residual_btc_beta, "max_residual_btc_beta")
         _require_positive(self.max_gross_leverage, "max_gross_leverage")
         _require_positive(self.max_half_spread_bp, "max_half_spread_bp")
         _require_positive(self.cost_mult, "cost_mult")
@@ -825,6 +827,7 @@ class Hip3WeekendArbConfig:
             "cost_safety_mult": self.cost_safety_mult,
             "max_ticker_weight": self.max_ticker_weight,
             "max_btc_hedge_weight": self.max_btc_hedge_weight,
+            "max_residual_btc_beta": self.max_residual_btc_beta,
             "max_gross_leverage": self.max_gross_leverage,
             "max_half_spread_bp": self.max_half_spread_bp,
             "cost_mult": self.cost_mult,
@@ -2460,19 +2463,25 @@ def simulate_hip3_weekend_arb(
     cfg: Optional[Hip3WeekendArbConfig] = None,
     initial_capital_usd: float = DEFAULT_INITIAL_CAPITAL_USD,
     *,
+    decision_ts_series: Optional[Sequence[int]] = None,
     live: bool = False,
 ) -> Dict[str, Any]:
     """Run strictly causal multi-asset HIP-3 weekend-gap & proxy-parity simulation.
 
     Execution realism invariants:
       - `live=True` raises `PermissionError`.
+      - Common sorted decision timeline by `bar_close_ms` (`bar_open_ms + bar_duration_ms`):
+        every ticker joins strictly by matching timestamp (never row index), and any
+        observation with `arrival_ts_ms > decision_ts_ms` is excluded fail-closed.
       - Signals at bar `t` use ONLY bars `<= t`; executed at bar `t` close and
         held across `(t, t+1]` (`held[t] = executed[t-1]`).
       - Zero mid fills: ask/bid crossing + HL 5-sig-fig tick rounding + conservative
         `6.0 bp` HIP-3 taker (`fee_schedule_verified = False`) + `4.5 bp` BTC taker
         + session-widened half-spreads (`5-20 bp`) + slippage + Almgren-Chriss
         impact + hourly funding + `$10` min notional + depth-capped partial fills.
-      - Exact BTC-beta neutrality on `MSTR`/`COIN` proxy-parity hedge legs.
+      - Residual-beta gate before accepting unmatched parity equity openings, plus
+        honest reporting of BOTH `desired_net_btc_beta` and post-fill
+        `realized_net_btc_beta` (`max_abs_net_btc_beta_exposure` = realized).
       - Strict daily & max drawdown fail-closed halts.
     """
     assert_paper_shadow_only(live=live)
@@ -2492,21 +2501,84 @@ def simulate_hip3_weekend_arb(
         norm_data[sym] = bars_list
 
     tickers = sorted(norm_data.keys())
-    n_bars = len(norm_data[tickers[0]])
-    for sym in tickers:
-        if len(norm_data[sym]) != n_bars:
-            raise ValueError(f"Mismatched bar lengths across tickers: {sym} has {len(norm_data[sym])} vs {n_bars}")
 
-    # 1. Pre-compute strictly causal per-ticker sub-signals
+    # 0. Build common sorted decision timeline strictly by bar_close_ms (never row index!).
+    #    Map each ticker's strictly monotonic valid bars by bar_close_ms so shifted
+    #    or unequal-length series NEVER leak future marks, funding, or signals under
+    #    an earlier ticker's clock.
+    ticker_idx_by_close: Dict[str, Dict[int, int]] = {sym: {} for sym in tickers}
+    arrivals_by_close: Dict[int, List[int]] = {}
+    pre_timeline_invalid_bars = 0
+
+    for sym in tickers:
+        last_close_ms: Optional[int] = None
+        for idx, bar in enumerate(norm_data[sym]):
+            if (
+                isinstance(bar.bar_open_ms, bool)
+                or isinstance(bar.bar_duration_ms, bool)
+                or not isinstance(bar.bar_open_ms, int)
+                or not isinstance(bar.bar_duration_ms, int)
+                or bar.bar_open_ms <= 0
+                or bar.bar_duration_ms <= 0
+            ):
+                pre_timeline_invalid_bars += 1
+                continue
+            c_ms = bar.bar_open_ms + bar.bar_duration_ms
+            if last_close_ms is not None and c_ms <= last_close_ms:
+                pre_timeline_invalid_bars += 1
+                continue
+            last_close_ms = c_ms
+            ticker_idx_by_close[sym][c_ms] = idx
+            arr_list = arrivals_by_close.setdefault(c_ms, [])
+            if (
+                not isinstance(bar.arrival_ts_ms, bool)
+                and isinstance(bar.arrival_ts_ms, int)
+                and bar.arrival_ts_ms >= c_ms
+            ):
+                arr_list.append(bar.arrival_ts_ms)
+
+    timeline_close_ms = sorted(arrivals_by_close.keys())
+    if not timeline_close_ms:
+        raise ValueError("market_data contains no bars with valid positive timestamps")
+    n_bars = len(timeline_close_ms)
+
+    if decision_ts_series is not None:
+        if len(decision_ts_series) != n_bars:
+            raise ValueError(
+                f"decision_ts_series length ({len(decision_ts_series)}) must match common timeline length ({n_bars})"
+            )
+        timeline_decision_ts = [int(ts) for ts in decision_ts_series]
+    else:
+        timeline_decision_ts = []
+        for c_ms in timeline_close_ms:
+            valid_arrs = arrivals_by_close[c_ms]
+            # Portfolio decision clock at bar close = earliest valid arrival at this close timestamp
+            timeline_decision_ts.append(min(valid_arrs) if valid_arrs else c_ms)
+
+    decision_ts_by_close: Dict[int, int] = dict(zip(timeline_close_ms, timeline_decision_ts))
+
+    # 1. Pre-compute strictly causal per-ticker sub-signals gated on the EXACT portfolio
+    #    decision_ts_ms for each bar's timestamp (unarrived bars fail closed inside scorers too!).
     overreaction_map: Dict[str, List[WeekendOverreactionSignal]] = {}
     parity_map: Dict[str, List[CryptoProxyParitySignal]] = {}
     for sym in tickers:
+        sym_dec_series: List[int] = []
+        for idx, bar in enumerate(norm_data[sym]):
+            c_ms = bar.bar_close_ms
+            if c_ms in ticker_idx_by_close[sym] and ticker_idx_by_close[sym][c_ms] == idx:
+                sym_dec_series.append(decision_ts_by_close[c_ms])
+            else:
+                sym_dec_series.append(0)
         if config.enable_weekend_overreaction:
-            overreaction_map[sym] = score_weekend_overreaction_causal(norm_data[sym], config, live=False)
+            overreaction_map[sym] = score_weekend_overreaction_causal(
+                norm_data[sym], config, decision_ts_series=sym_dec_series, live=False
+            )
         if config.enable_proxy_parity and sym in CRYPTO_PROXY_TICKERS:
-            parity_map[sym] = score_crypto_proxy_parity_causal(norm_data[sym], config, live=False)
+            parity_map[sym] = score_crypto_proxy_parity_causal(
+                norm_data[sym], config, decision_ts_series=sym_dec_series, live=False
+            )
 
-    # 2. Bar-by-bar portfolio guard, execution, funding, and PnL accounting
+    # 2. Timeline-aligned bar-by-bar portfolio guard, execution, funding, and PnL accounting
     equity = float(cap0)
     peak_equity = float(cap0)
     day_start_equity = float(cap0)
@@ -2518,15 +2590,25 @@ def simulate_hip3_weekend_arb(
     exec_btc_w: float = 0.0
     exec_sleeve_by_ticker: Dict[str, str] = {sym: "NONE" for sym in tickers}
     consec_high_fund: Dict[str, int] = {sym: 0 for sym in tickers}
+    last_valid_eq_bar: Dict[str, Optional[Hip3MarketBar]] = {sym: None for sym in tickers}
+    last_valid_close_ms: Dict[str, Optional[int]] = {sym: None for sym in tickers}
+    last_valid_btc_bar: Optional[Hip3MarketBar] = None
+    active_parity_beta: Dict[str, float] = {
+        sym: float(DEFAULT_PROXY_BETA_PRIORS.get(sym, 1.25))
+        for sym in tickers
+        if sym in CRYPTO_PROXY_TICKERS
+    }
 
     bar_close_ms_list: List[int] = []
+    decision_ts_ms_list: List[int] = []
     bar_gross_returns: List[float] = []
     bar_net_returns: List[float] = []
     overreaction_net_returns: List[float] = []
     parity_net_returns: List[float] = []
     equity_curve: List[float] = []
     gross_leverage_series: List[float] = []
-    net_btc_beta_series: List[float] = []
+    desired_net_btc_beta_series: List[float] = []
+    realized_net_btc_beta_series: List[float] = []
     executed_weights_history: List[Dict[str, float]] = []
 
     cost_totals = {
@@ -2541,7 +2623,10 @@ def simulate_hip3_weekend_arb(
         "macroBlackoutRejected": 0,
         "spreadTooWideRejected": 0,
         "minNotionalRejected": 0,
-        "invalidBarRejected": 0,
+        "invalidBarRejected": pre_timeline_invalid_bars,
+        "unarrivedBarExcluded": 0,
+        "residualBetaGateRejected": 0,
+        "residualBetaGateCapped": 0,
         "drawdownHaltFlattens": 0,
     }
     partial_fills = 0
@@ -2552,15 +2637,63 @@ def simulate_hip3_weekend_arb(
         for sym in tickers
     }
 
+    parity_tickers = [sym for sym in tickers if sym in parity_map and config.enable_proxy_parity]
+
+    def _compute_btc_achievable(
+        ideal_btc: float,
+        cur_btc_w: float,
+        btc_book_ok: bool,
+        max_btc_depth_w: float,
+    ) -> float:
+        if not btc_book_ok:
+            return cur_btc_w
+        clamped = _clamp(ideal_btc, -config.max_btc_hedge_weight, config.max_btc_hedge_weight)
+        is_btc_reduction = (abs(clamped) <= abs(cur_btc_w) + 1e-12) and (clamped * cur_btc_w >= 0.0)
+        if is_btc_reduction:
+            return clamped
+        if clamped * cur_btc_w >= 0.0:
+            max_mag = abs(cur_btc_w) + max_btc_depth_w
+            return math.copysign(min(abs(clamped), max_mag), clamped) if abs(clamped) > _EPS else 0.0
+        # Flipping BTC sign: closing cur_btc_w -> 0 is a reduction, opening past 0 is depth-capped
+        return math.copysign(min(abs(clamped), max_btc_depth_w), clamped) if abs(clamped) > _EPS else 0.0
+
     for t in range(n_bars):
-        ref_bar = norm_data[tickers[0]][t]
-        close_ms = ref_bar.bar_close_ms if isinstance(ref_bar.bar_close_ms, int) and ref_bar.bar_close_ms > 0 else (t + 1) * 14_400_000
+        close_ms = timeline_close_ms[t]
+        dec_ms = timeline_decision_ts[t]
         bar_close_ms_list.append(close_ms)
+        decision_ts_ms_list.append(dec_ms)
+
         d_key = _utc_day_key(close_ms)
         if cur_utc_day != d_key:
             cur_utc_day = d_key
             day_start_equity = equity
             halted_day = False
+
+        # Validate per-ticker observation availability strictly at (close_ms, dec_ms)
+        avail_bar: Dict[str, Optional[Hip3MarketBar]] = {sym: None for sym in tickers}
+        avail_raw_idx: Dict[str, Optional[int]] = {sym: None for sym in tickers}
+        for sym in tickers:
+            raw_idx = ticker_idx_by_close[sym].get(close_ms)
+            if raw_idx is None:
+                continue
+            cand_bar = norm_data[sym][raw_idx]
+            ts_err = _validate_bar_timestamps(cand_bar, dec_ms, last_valid_close_ms[sym], config.max_staleness_ms)
+            if ts_err is not None:
+                if ts_err == "REJECT_UNARRIVED":
+                    rejection_counts["unarrivedBarExcluded"] += 1
+                else:
+                    rejection_counts["invalidBarRejected"] += 1
+                continue
+            avail_bar[sym] = cand_bar
+            avail_raw_idx[sym] = raw_idx
+
+        # Deterministic validated BTC reference bar at this exact timestamp
+        cb_btc_ref: Optional[Hip3MarketBar] = None
+        for sym in tickers:
+            b_cand = avail_bar[sym]
+            if b_cand is not None and _is_finite_number(b_cand.btc_mid) and float(b_cand.btc_mid) > 0.0:
+                cb_btc_ref = b_cand
+                break
 
         # --- A. Realize mark-to-market & funding PnL over (t-1, t] from held positions ---
         bar_gross = 0.0
@@ -2568,57 +2701,57 @@ def simulate_hip3_weekend_arb(
         sleeve_over_gross = 0.0
         sleeve_par_gross = 0.0
 
-        if t > 0:
-            # Equity legs
-            for sym in tickers:
-                hw = exec_eq_w[sym]
-                if abs(hw) <= _EPS:
-                    continue
-                pb = norm_data[sym][t - 1]
-                cb = norm_data[sym][t]
-                if (
-                    _is_finite_number(pb.perp_mid)
-                    and _is_finite_number(cb.perp_mid)
-                    and float(pb.perp_mid) > 0.0
-                    and float(cb.perp_mid) > 0.0
-                ):
-                    r_px = (float(cb.perp_mid) - float(pb.perp_mid)) / float(pb.perp_mid)
-                    bar_h = cb.bar_hours if cb.bar_hours > 0.0 else 4.0
-                    f_rate = float(cb.funding_rate_1h) if _is_finite_number(cb.funding_rate_1h) else 0.0
-                    f_rate = _clamp(f_rate, -HL_FUNDING_CAP_1H, HL_FUNDING_CAP_1H)
-                    # Long pays positive funding rate, xyz multiplier applied
-                    f_pnl = -hw * f_rate * fs.xyz_funding_multiplier * bar_h
-                    leg_pnl = hw * r_px + f_pnl
-                    bar_gross += leg_pnl
-                    bar_fund += f_pnl
-                    per_ticker_stats[sym]["gross_pnl_frac"] += leg_pnl
-                    if exec_sleeve_by_ticker[sym] == "PARITY":
-                        sleeve_par_gross += leg_pnl
-                    else:
-                        sleeve_over_gross += leg_pnl
+        for sym in tickers:
+            cb = avail_bar[sym]
+            if cb is None:
+                continue
+            hw = exec_eq_w[sym]
+            pb = last_valid_eq_bar[sym]
+            if (
+                abs(hw) > _EPS
+                and pb is not None
+                and _is_finite_number(pb.perp_mid)
+                and _is_finite_number(cb.perp_mid)
+                and float(pb.perp_mid) > 0.0
+                and float(cb.perp_mid) > 0.0
+            ):
+                r_px = (float(cb.perp_mid) - float(pb.perp_mid)) / float(pb.perp_mid)
+                bar_h = cb.bar_hours if cb.bar_hours > 0.0 else 4.0
+                f_rate = float(cb.funding_rate_1h) if _is_finite_number(cb.funding_rate_1h) else 0.0
+                f_rate = _clamp(f_rate, -HL_FUNDING_CAP_1H, HL_FUNDING_CAP_1H)
+                # Long pays positive funding rate, xyz multiplier applied
+                f_pnl = -hw * f_rate * fs.xyz_funding_multiplier * bar_h
+                leg_pnl = hw * r_px + f_pnl
+                bar_gross += leg_pnl
+                bar_fund += f_pnl
+                per_ticker_stats[sym]["gross_pnl_frac"] += leg_pnl
+                if exec_sleeve_by_ticker[sym] == "PARITY":
+                    sleeve_par_gross += leg_pnl
+                else:
+                    sleeve_over_gross += leg_pnl
+            if _is_finite_number(cb.perp_mid) and float(cb.perp_mid) > 0.0:
+                last_valid_eq_bar[sym] = cb
 
-            # BTC hedge leg (belongs strictly to crypto-proxy parity sleeve)
-            if abs(exec_btc_w) > _EPS:
-                pb_ref = norm_data[tickers[0]][t - 1]
-                cb_ref = norm_data[tickers[0]][t]
-                if (
-                    _is_finite_number(pb_ref.btc_mid)
-                    and _is_finite_number(cb_ref.btc_mid)
-                    and float(pb_ref.btc_mid) > 0.0
-                    and float(cb_ref.btc_mid) > 0.0
-                ):
-                    r_btc = (float(cb_ref.btc_mid) - float(pb_ref.btc_mid)) / float(pb_ref.btc_mid)
-                    bar_h = cb_ref.bar_hours if cb_ref.bar_hours > 0.0 else 4.0
-                    bf_rate = float(cb_ref.btc_funding_rate_1h) if _is_finite_number(cb_ref.btc_funding_rate_1h) else 0.0
-                    bf_rate = _clamp(bf_rate, -HL_FUNDING_CAP_1H, HL_FUNDING_CAP_1H)
-                    bf_pnl = -exec_btc_w * bf_rate * bar_h
-                    btc_leg_pnl = exec_btc_w * r_btc + bf_pnl
-                    bar_gross += btc_leg_pnl
-                    bar_fund += bf_pnl
-                    sleeve_par_gross += btc_leg_pnl
+        # BTC hedge leg (belongs strictly to crypto-proxy parity sleeve)
+        if cb_btc_ref is not None:
+            if (
+                abs(exec_btc_w) > _EPS
+                and last_valid_btc_bar is not None
+                and _is_finite_number(last_valid_btc_bar.btc_mid)
+                and float(last_valid_btc_bar.btc_mid) > 0.0
+            ):
+                r_btc = (float(cb_btc_ref.btc_mid) - float(last_valid_btc_bar.btc_mid)) / float(last_valid_btc_bar.btc_mid)
+                bar_h = cb_btc_ref.bar_hours if cb_btc_ref.bar_hours > 0.0 else 4.0
+                bf_rate = float(cb_btc_ref.btc_funding_rate_1h) if _is_finite_number(cb_btc_ref.btc_funding_rate_1h) else 0.0
+                bf_rate = _clamp(bf_rate, -HL_FUNDING_CAP_1H, HL_FUNDING_CAP_1H)
+                bf_pnl = -exec_btc_w * bf_rate * bar_h
+                btc_leg_pnl = exec_btc_w * r_btc + bf_pnl
+                bar_gross += btc_leg_pnl
+                bar_fund += bf_pnl
+                sleeve_par_gross += btc_leg_pnl
+            last_valid_btc_bar = cb_btc_ref
 
         # --- B. Determine desired guarded portfolio target weights at bar `t` close ---
-        # Check day-loss & max-drawdown fail-closed halts on pre-rebalance mark-to-market equity
         mtm_equity = equity * max(1e-6, 1.0 + bar_gross)
         if mtm_equity > peak_equity:
             peak_equity = mtm_equity
@@ -2629,22 +2762,44 @@ def simulate_hip3_weekend_arb(
         if cur_day_loss >= config.daily_drawdown_halt:
             halted_day = True
 
-        desired_eq: Dict[str, float] = {sym: 0.0 for sym in tickers}
+        desired_eq: Dict[str, float] = {sym: exec_eq_w[sym] for sym in tickers}
         desired_btc: float = 0.0
-        desired_sleeve: Dict[str, str] = {sym: "NONE" for sym in tickers}
+        desired_sleeve: Dict[str, str] = {sym: exec_sleeve_by_ticker[sym] for sym in tickers}
         used_gross = 0.0
-        bar_net_beta = 0.0
+
+        # Refresh active parity betas strictly from available validated bars at this timestamp
+        for sym in parity_tickers:
+            r_idx = avail_raw_idx[sym]
+            if r_idx is not None:
+                psig_cur = parity_map[sym][r_idx]
+                if _is_finite_number(psig_cur.beta_t) and psig_cur.beta_t > 0.0:
+                    active_parity_beta[sym] = float(psig_cur.beta_t)
 
         if halted_dd or halted_day:
+            for sym in tickers:
+                if avail_bar[sym] is not None:
+                    desired_eq[sym] = 0.0
+                    desired_sleeve[sym] = "NONE"
+            desired_btc = 0.0
             if any(abs(w) > _EPS for w in exec_eq_w.values()) or abs(exec_btc_w) > _EPS:
                 rejection_counts["drawdownHaltFlattens"] += 1
         else:
-            # First allocate crypto-proxy parity pairs (`MSTR`, `COIN` + exact BTC hedge),
-            # then allocate weekend overreaction tickers (`NVDA`, `TSLA`, `SPX`, `GOLD`, `OIL`),
-            # respecting strict global `max_gross_leverage` while keeping BTC beta == 0!
+            # First account for gross already held on any unavailable/absent ticker
+            for sym in tickers:
+                if avail_bar[sym] is None and abs(exec_eq_w[sym]) > _EPS:
+                    used_gross += abs(exec_eq_w[sym])
+                    if sym in parity_tickers:
+                        b_hold = -active_parity_beta[sym] * exec_eq_w[sym]
+                        desired_btc += b_hold
+                        used_gross += abs(b_hold)
+
             ordered_syms = [s for s in tickers if s in parity_map] + [s for s in tickers if s not in parity_map]
             for sym in ordered_syms:
-                bar = norm_data[sym][t]
+                bar = avail_bar[sym]
+                r_idx = avail_raw_idx[sym]
+                if bar is None or r_idx is None:
+                    continue
+
                 if _is_finite_number(bar.funding_rate_1h) and abs(bar.funding_rate_1h) >= config.soft_funding_stop_1h:
                     consec_high_fund[sym] += 1
                 else:
@@ -2652,13 +2807,13 @@ def simulate_hip3_weekend_arb(
 
                 use_parity = (sym in parity_map) and config.enable_proxy_parity
                 if use_parity:
-                    psig = parity_map[sym][t]
+                    psig = parity_map[sym][r_idx]
                     raw_eq = psig.equity_target_weight
                     raw_btc = psig.btc_hedge_target_weight
                     h_beta = psig.beta_t
                     sleeve_tag = "PARITY"
                 elif sym in overreaction_map and config.enable_weekend_overreaction:
-                    osig = overreaction_map[sym][t]
+                    osig = overreaction_map[sym][r_idx]
                     raw_eq = osig.target_weight
                     raw_btc = 0.0
                     h_beta = 0.0
@@ -2672,8 +2827,8 @@ def simulate_hip3_weekend_arb(
                     raw_btc_hedge_weight=raw_btc,
                     hedge_beta=h_beta,
                     current_gross_leverage=used_gross,
-                    decision_ts_ms=bar.arrival_ts_ms if isinstance(bar.arrival_ts_ms, int) else None,
-                    prev_bar_close_ms=norm_data[sym][t - 1].bar_close_ms if t > 0 else None,
+                    decision_ts_ms=dec_ms,
+                    prev_bar_close_ms=last_valid_close_ms[sym],
                     consecutive_high_funding=consec_high_fund[sym],
                     current_held_weight=exec_eq_w[sym],
                     cfg=config,
@@ -2690,14 +2845,31 @@ def simulate_hip3_weekend_arb(
                     elif guard.reason.startswith("REJECT_") or guard.reason.startswith("UNKNOWN_"):
                         rejection_counts["invalidBarRejected"] += 1
                     desired_eq[sym] = 0.0
+                    desired_sleeve[sym] = "NONE"
                 else:
                     desired_eq[sym] = guard.effective_equity_weight
                     desired_btc += guard.effective_btc_hedge_weight
                     if abs(guard.effective_equity_weight) > _EPS:
                         desired_sleeve[sym] = sleeve_tag
                         used_gross += abs(guard.effective_equity_weight) + abs(guard.effective_btc_hedge_weight)
-                        if sleeve_tag == "PARITY":
-                            bar_net_beta += guard.net_btc_beta_exposure
+                    else:
+                        desired_sleeve[sym] = "NONE"
+
+        # Compute pre-fill desired net BTC beta (reported separately from realized post-fill beta!)
+        desired_btc_clamped = _clamp(desired_btc, -config.max_btc_hedge_weight, config.max_btc_hedge_weight)
+        desired_net_beta = (
+            math.fsum(
+                desired_eq[sym] * active_parity_beta[sym]
+                for sym in parity_tickers
+                if abs(desired_eq[sym]) > _EPS
+            )
+            + desired_btc_clamped
+        )
+
+        # Advance per-ticker monotonic valid close timestamps strictly for validated bars
+        for sym in tickers:
+            if avail_bar[sym] is not None:
+                last_valid_close_ms[sym] = close_ms
 
         # --- C. Execute rebalances at bar `t` close with full no-mid-fill realism ---
         bar_spread = 0.0
@@ -2707,45 +2879,70 @@ def simulate_hip3_weekend_arb(
         sleeve_over_cost = 0.0
         sleeve_par_cost = 0.0
 
-        # Track executed parity BTC hedge changes proportionally if equity leg partially fills
-        target_btc_from_fills = desired_btc
-        btc_adjust_delta = 0.0
+        # Evaluate BTC hedge book & capacity BEFORE accepting parity equity openings
+        b_bid: Optional[float] = None
+        b_ask: Optional[float] = None
+        b_hs_bp: Optional[float] = None
+        btc_depth_ok = False
+        if cb_btc_ref is not None:
+            b_bid, b_ask, b_hs_bp = _derive_executable_bid_ask(
+                cb_btc_ref.btc_mid, cb_btc_ref.btc_bid, cb_btc_ref.btc_ask, fs.btc_half_spread_bp
+            )
+            btc_depth_ok = _is_finite_number(cb_btc_ref.btc_depth_usd) and float(cb_btc_ref.btc_depth_usd) > 0.0
+        btc_book_ok = (
+            cb_btc_ref is not None
+            and b_bid is not None
+            and b_ask is not None
+            and b_hs_bp is not None
+            and btc_depth_ok
+        )
+        max_btc_depth_w = (
+            (config.max_depth_participation * float(cb_btc_ref.btc_depth_usd)) / max(mtm_equity, 1.0)
+            if (btc_book_ok and cb_btc_ref is not None)
+            else 0.0
+        )
 
-        for sym in tickers:
-            held_w = exec_eq_w[sym]
-            des_w = desired_eq[sym]
-            dw = des_w - held_w
+        def _execute_equity_leg(
+            sym: str,
+            bar: Hip3MarketBar,
+            held_w: float,
+            target_w: float,
+            target_tag: str,
+        ) -> None:
+            nonlocal bar_spread, bar_fee, bar_slip, bar_impact
+            nonlocal sleeve_over_cost, sleeve_par_cost
+            nonlocal partial_fills, total_trades, total_turnover
+
+            dw = target_w - held_w
             if abs(dw) <= 1e-9:
-                continue
-
-            bar = norm_data[sym][t]
+                return
             sess = _resolve_session(bar, sym)
             model_hs = fs.session_half_spread_bp(sess, sym)
             bid, ask, eff_hs_bp = _derive_executable_bid_ask(bar.perp_mid, bar.perp_bid, bar.perp_ask, model_hs)
-            is_reduction = abs(des_w) < abs(held_w) and (des_w * held_w >= 0.0)
-            is_full_close = abs(des_w) < 1e-12 and abs(held_w) > 0.0
+            is_reduction = abs(target_w) < abs(held_w) and (target_w * held_w >= 0.0)
+            is_full_close = abs(target_w) < 1e-12 and abs(held_w) > 0.0
 
             if bid is None or ask is None or eff_hs_bp is None or not _is_finite_number(bar.available_depth_usd) or bar.available_depth_usd <= 0.0:
                 if is_reduction:
-                    # Forced conservative unwind penalty on missing book during risk reduction
                     pen = abs(dw) * 0.0040 * config.cost_mult
                     bar_slip += pen
-                    exec_eq_w[sym] = des_w
+                    exec_eq_w[sym] = 0.0 if abs(target_w) < 1e-12 else target_w
+                    if abs(exec_eq_w[sym]) < 1e-12:
+                        exec_sleeve_by_ticker[sym] = "NONE"
                     total_turnover += abs(dw)
                     total_trades += 1
                     per_ticker_stats[sym]["trades"] += 1.0
                     per_ticker_stats[sym]["turnover"] += abs(dw)
                     per_ticker_stats[sym]["cost_frac"] += pen
-                    if exec_sleeve_by_ticker[sym] == "PARITY":
+                    if exec_sleeve_by_ticker[sym] == "PARITY" or sym in parity_tickers:
                         sleeve_par_cost += pen
                     else:
                         sleeve_over_cost += pen
                 else:
                     rejection_counts["invalidBarRejected"] += 1
-                continue
+                return
 
             req_usd = abs(dw) * max(mtm_equity, 1.0)
-            # Depth-capped partial fills on new risk entries (never blocks risk reduction!)
             max_depth_usd = config.max_depth_participation * float(bar.available_depth_usd)
             if req_usd > max_depth_usd and not is_reduction:
                 fill_usd = max_depth_usd
@@ -2753,12 +2950,10 @@ def simulate_hip3_weekend_arb(
             else:
                 fill_usd = req_usd
 
-            # Hyperliquid $10 minimum notional (never blocks full reduce-only close!)
             if fill_usd < fs.min_order_usd and not is_full_close:
                 rejection_counts["minNotionalRejected"] += 1
-                continue
+                return
 
-            # Round executable fill price to Hyperliquid 5-sig-fig tick (never mid!)
             exec_px = round_to_hl_tick(ask if dw > 0.0 else bid, "buy" if dw > 0.0 else "sell")
             mid_px = 0.5 * (bid + ask)
             tick_hs_bp = max(eff_hs_bp, (abs(exec_px - mid_px) / max(mid_px, 1e-9)) * BP_PER_UNIT)
@@ -2766,13 +2961,6 @@ def simulate_hip3_weekend_arb(
             actual_dw = dw if is_full_close else (1.0 if dw > 0.0 else -1.0) * (fill_usd / max(mtm_equity, 1.0))
             if abs(actual_dw) > abs(dw):
                 actual_dw = dw
-            fill_ratio = abs(actual_dw) / max(abs(dw), _EPS)
-
-            # If parity equity leg partially filled, scale its desired BTC hedge identically!
-            if sym in parity_map and config.enable_proxy_parity and fill_ratio < 1.0 - 1e-9:
-                psig_b = parity_map[sym][t].beta_t
-                unfilled_eq = dw - actual_dw
-                btc_adjust_delta += psig_b * unfilled_eq
 
             turn = abs(actual_dw)
             meta = TICKER_METADATA.get(sym, TICKER_METADATA["NVDA"])
@@ -2805,7 +2993,7 @@ def simulate_hip3_weekend_arb(
                 active_tag = exec_sleeve_by_ticker[sym]
                 exec_sleeve_by_ticker[sym] = "NONE"
             else:
-                active_tag = desired_sleeve[sym] if desired_sleeve[sym] != "NONE" else exec_sleeve_by_ticker[sym]
+                active_tag = target_tag if target_tag != "NONE" else exec_sleeve_by_ticker[sym]
                 exec_sleeve_by_ticker[sym] = active_tag
             exec_eq_w[sym] = new_w
 
@@ -2819,56 +3007,149 @@ def simulate_hip3_weekend_arb(
             else:
                 sleeve_over_cost += leg_cost
 
-        # Compute exact beta-neutral BTC hedge target directly from post-fill executed proxy weights.
-        # Avoid paying taker fees on sub-1% Kalman beta micro-jitter while equity legs are unchanged;
-        # always rebalance immediately on any equity leg trade or full close to preserve beta neutrality.
-        target_btc = 0.0
-        any_parity_eq_traded = False
+        # Step C.1: Execute all non-parity tickers AND all parity risk reductions / closes
+        #           (including the closing half of any sign flip; reductions are NEVER blocked!).
+        parity_open_proposals: Dict[str, Tuple[Hip3MarketBar, float, str]] = {}
         for sym in tickers:
-            if sym in parity_map and config.enable_proxy_parity:
-                if abs(exec_eq_w[sym]) > _EPS:
-                    target_btc += -parity_map[sym][t].beta_t * exec_eq_w[sym]
-                if t > 0 and abs(exec_eq_w[sym] - executed_weights_history[t - 1][sym]) > 1e-9:
-                    any_parity_eq_traded = True
-        target_btc = _clamp(target_btc, -config.max_btc_hedge_weight, config.max_btc_hedge_weight)
-        btc_dw = target_btc - exec_btc_w
-        should_rebal_btc = (
-            abs(btc_dw) > 1e-9
-            and (
-                any_parity_eq_traded
-                or abs(target_btc) < 1e-12
-                or abs(btc_dw) >= 0.015
+            bar = avail_bar[sym]
+            if bar is None:
+                continue
+            held_w = exec_eq_w[sym]
+            des_w = desired_eq[sym]
+            dw = des_w - held_w
+            if abs(dw) <= 1e-9:
+                continue
+
+            is_parity_sym = sym in parity_tickers
+            if not is_parity_sym:
+                _execute_equity_leg(sym, bar, held_w, des_w, desired_sleeve[sym])
+                continue
+
+            is_pure_reduction = (abs(des_w) < abs(held_w)) and (des_w * held_w >= 0.0)
+            if is_pure_reduction:
+                _execute_equity_leg(sym, bar, held_w, des_w, desired_sleeve[sym])
+            else:
+                # If flipping sign, execute the risk-reducing close to 0.0 first,
+                # then subject the new opening leg to the residual-beta hedge gate!
+                if held_w * des_w < 0.0 and abs(held_w) > _EPS:
+                    _execute_equity_leg(sym, bar, held_w, 0.0, "NONE")
+                # Pre-screen equity leg book/depth/min-notional for proposed opening
+                cur_h = exec_eq_w[sym]
+                prop_dw = des_w - cur_h
+                if abs(prop_dw) <= 1e-9:
+                    continue
+                sess = _resolve_session(bar, sym)
+                model_hs = fs.session_half_spread_bp(sess, sym)
+                ebid, eask, ehs = _derive_executable_bid_ask(bar.perp_mid, bar.perp_bid, bar.perp_ask, model_hs)
+                if ebid is None or eask is None or ehs is None or not _is_finite_number(bar.available_depth_usd) or bar.available_depth_usd <= 0.0:
+                    rejection_counts["invalidBarRejected"] += 1
+                    continue
+                req_usd = abs(prop_dw) * max(mtm_equity, 1.0)
+                max_eq_depth_usd = config.max_depth_participation * float(bar.available_depth_usd)
+                if req_usd > max_eq_depth_usd:
+                    prop_dw = math.copysign(max_eq_depth_usd / max(mtm_equity, 1.0), prop_dw)
+                    partial_fills += 1
+                if abs(prop_dw) * max(mtm_equity, 1.0) < fs.min_order_usd:
+                    rejection_counts["minNotionalRejected"] += 1
+                    continue
+                parity_open_proposals[sym] = (bar, prop_dw, desired_sleeve[sym])
+
+        # Step C.2: Enforce residual-beta gate BEFORE accepting parity equity opening fills!
+        #           If BTC hedge cannot fill sufficiently (missing BTC book, thin BTC depth,
+        #           or max_btc_hedge_weight cap) to keep |residual_beta| <= max_residual_btc_beta,
+        #           proportionally cap or reject the parity equity opening fills.
+        if parity_open_proposals:
+            base_eq_beta = math.fsum(
+                exec_eq_w[s] * active_parity_beta[s]
+                for s in parity_tickers
+                if abs(exec_eq_w[s]) > _EPS
             )
+            open_eq_beta = math.fsum(
+                prop_dw * active_parity_beta[s]
+                for s, (_, prop_dw, _) in parity_open_proposals.items()
+            )
+            prop_total_beta = base_eq_beta + open_eq_beta
+            ideal_btc_for_prop = -prop_total_beta
+            achievable_btc = _compute_btc_achievable(
+                ideal_btc_for_prop, exec_btc_w, btc_book_ok, max_btc_depth_w
+            )
+            residual_if_full = prop_total_beta + achievable_btc
+
+            open_scale = 1.0
+            if abs(residual_if_full) > config.max_residual_btc_beta + 1e-12:
+                if abs(open_eq_beta) > _EPS:
+                    # Exact scale so base_eq_beta + s * open_eq_beta + achievable_btc == 0
+                    # (strictly capped to what the achievable BTC hedge actually covers!).
+                    s_exact = -(base_eq_beta + achievable_btc) / open_eq_beta
+                    open_scale = _clamp(s_exact, 0.0, 1.0)
+                    # Verify residual at open_scale against achievable BTC for that scaled proposal
+                    scaled_total_beta = base_eq_beta + open_scale * open_eq_beta
+                    ach_scaled_btc = _compute_btc_achievable(
+                        -scaled_total_beta, exec_btc_w, btc_book_ok, max_btc_depth_w
+                    )
+                    if abs(scaled_total_beta + ach_scaled_btc) > config.max_residual_btc_beta + 1e-12:
+                        open_scale = 0.0
+                else:
+                    open_scale = 0.0
+
+                if open_scale <= 1e-12:
+                    rejection_counts["residualBetaGateRejected"] += len(parity_open_proposals)
+                elif open_scale < 1.0 - 1e-9:
+                    rejection_counts["residualBetaGateCapped"] += len(parity_open_proposals)
+                    partial_fills += 1
+
+            if open_scale > 1e-12:
+                for sym, (bar, prop_dw, sleeve_tag) in parity_open_proposals.items():
+                    scaled_dw = prop_dw * open_scale
+                    if abs(scaled_dw) * max(mtm_equity, 1.0) < fs.min_order_usd:
+                        rejection_counts["minNotionalRejected"] += 1
+                        continue
+                    _execute_equity_leg(sym, bar, exec_eq_w[sym], exec_eq_w[sym] + scaled_dw, sleeve_tag)
+
+        # Step C.3: Execute BTC hedge leg strictly from actual post-fill parity equity weights!
+        target_btc_unclamped = -math.fsum(
+            active_parity_beta[sym] * exec_eq_w[sym]
+            for sym in parity_tickers
+            if abs(exec_eq_w[sym]) > _EPS
         )
-        if should_rebal_btc:
-            b_ref = norm_data[tickers[0]][t]
-            b_bid, b_ask, b_hs_bp = _derive_executable_bid_ask(
-                b_ref.btc_mid, b_ref.btc_bid, b_ref.btc_ask, fs.btc_half_spread_bp
+        achievable_btc_final = _compute_btc_achievable(
+            target_btc_unclamped, exec_btc_w, btc_book_ok, max_btc_depth_w
+        )
+        btc_dw = achievable_btc_final - exec_btc_w
+        if btc_book_ok and cb_btc_ref is not None and b_hs_bp is not None and abs(btc_dw) > 1e-12:
+            turn_b = abs(btc_dw)
+            bar_h = cb_btc_ref.bar_hours if cb_btc_ref.bar_hours > 0.0 else 4.0
+            btc_bar_adv = BTC_HYPERCORE_ADV_USD * (bar_h / 24.0)
+            btc_bar_vol = BTC_BASE_ANN_VOL * math.sqrt(bar_h / HOURS_PER_YEAR)
+            b_imp_bp = _almgren_chriss_impact_bp(
+                trade_usd=turn_b * max(mtm_equity, 1.0),
+                bar_adv_usd=btc_bar_adv,
+                bar_vol=btc_bar_vol,
+                y_temp=config.impact_y_temp,
+                y_perm=config.impact_y_perm,
             )
-            if b_bid is not None and b_ask is not None and b_hs_bp is not None:
-                turn_b = abs(btc_dw)
-                bar_h = b_ref.bar_hours if b_ref.bar_hours > 0.0 else 4.0
-                btc_bar_adv = BTC_HYPERCORE_ADV_USD * (bar_h / 24.0)
-                btc_bar_vol = BTC_BASE_ANN_VOL * math.sqrt(bar_h / HOURS_PER_YEAR)
-                b_imp_bp = _almgren_chriss_impact_bp(
-                    trade_usd=turn_b * max(mtm_equity, 1.0),
-                    bar_adv_usd=btc_bar_adv,
-                    bar_vol=btc_bar_vol,
-                    y_temp=config.impact_y_temp,
-                    y_perm=config.impact_y_perm,
-                )
-                sp_b = turn_b * (b_hs_bp / BP_PER_UNIT) * config.cost_mult
-                fe_b = turn_b * (fs.btc_perp_taker_bp / BP_PER_UNIT) * config.cost_mult
-                sl_b = turn_b * (fs.btc_slippage_bp / BP_PER_UNIT) * config.cost_mult
-                im_b = turn_b * (b_imp_bp / BP_PER_UNIT) * config.cost_mult
-                bar_spread += sp_b
-                bar_fee += fe_b
-                bar_slip += sl_b
-                bar_impact += im_b
-                sleeve_par_cost += sp_b + fe_b + sl_b + im_b
-                exec_btc_w = 0.0 if abs(target_btc) < 1e-12 else target_btc
-                total_turnover += turn_b
-                total_trades += 1
+            sp_b = turn_b * (b_hs_bp / BP_PER_UNIT) * config.cost_mult
+            fe_b = turn_b * (fs.btc_perp_taker_bp / BP_PER_UNIT) * config.cost_mult
+            sl_b = turn_b * (fs.btc_slippage_bp / BP_PER_UNIT) * config.cost_mult
+            im_b = turn_b * (b_imp_bp / BP_PER_UNIT) * config.cost_mult
+            bar_spread += sp_b
+            bar_fee += fe_b
+            bar_slip += sl_b
+            bar_impact += im_b
+            sleeve_par_cost += sp_b + fe_b + sl_b + im_b
+            exec_btc_w = 0.0 if abs(achievable_btc_final) < 1e-12 else achievable_btc_final
+            total_turnover += turn_b
+            total_trades += 1
+
+        # Compute REALIZED net BTC beta strictly from actual post-fill held positions!
+        realized_net_beta = (
+            math.fsum(
+                exec_eq_w[sym] * active_parity_beta[sym]
+                for sym in parity_tickers
+                if abs(exec_eq_w[sym]) > _EPS
+            )
+            + exec_btc_w
+        )
 
         bar_total_cost = bar_spread + bar_fee + bar_slip + bar_impact
         bar_net = bar_gross - bar_total_cost
@@ -2889,7 +3170,8 @@ def simulate_hip3_weekend_arb(
         equity_curve.append(_clean_float(equity, 2))
         gross_lev = sum(abs(v) for v in exec_eq_w.values()) + abs(exec_btc_w)
         gross_leverage_series.append(_clean_float(gross_lev, 6))
-        net_btc_beta_series.append(_clean_float(bar_net_beta, 10))
+        desired_net_btc_beta_series.append(_clean_float(desired_net_beta, 10))
+        realized_net_btc_beta_series.append(_clean_float(realized_net_beta, 10))
         snap = {sym: _clean_float(exec_eq_w[sym], 6) for sym in tickers}
         snap["BTC_HEDGE"] = _clean_float(exec_btc_w, 6)
         executed_weights_history.append(snap)
@@ -2913,7 +3195,8 @@ def simulate_hip3_weekend_arb(
     n_days = max(len(daily_net), 1)
     annual_turnover = total_turnover * (DAYS_PER_YEAR / float(n_days))
     max_obs_gross = max(gross_leverage_series) if gross_leverage_series else 0.0
-    max_abs_net_btc_beta = max((abs(b) for b in net_btc_beta_series), default=0.0)
+    max_abs_desired_net_btc_beta = max((abs(b) for b in desired_net_btc_beta_series), default=0.0)
+    max_abs_realized_net_btc_beta = max((abs(b) for b in realized_net_btc_beta_series), default=0.0)
     total_exec_cost_frac = (
         cost_totals["spread_cost_frac"]
         + cost_totals["fee_cost_frac"]
@@ -2951,7 +3234,11 @@ def simulate_hip3_weekend_arb(
         "total_turnover": _clean_float(total_turnover, 6),
         "annual_turnover": _clean_float(annual_turnover, 4),
         "max_gross_leverage_observed": _clean_float(max_obs_gross, 6),
-        "max_abs_net_btc_beta_exposure": _clean_float(max_abs_net_btc_beta, 10),
+        "max_abs_desired_net_btc_beta": _clean_float(max_abs_desired_net_btc_beta, 10),
+        "max_abs_realized_net_btc_beta": _clean_float(max_abs_realized_net_btc_beta, 10),
+        "max_abs_net_btc_beta_exposure": _clean_float(max_abs_realized_net_btc_beta, 10),
+        "desired_net_btc_beta_series": desired_net_btc_beta_series,
+        "realized_net_btc_beta_series": realized_net_btc_beta_series,
         "partial_fills": int(partial_fills),
         "rejections": dict(rejection_counts),
         "cost_breakdown": {
@@ -2962,6 +3249,7 @@ def simulate_hip3_weekend_arb(
         "daily_gross_returns": daily_gross,
         "daily_net_returns": daily_net,
         "bar_close_ms": bar_close_ms_list,
+        "decision_ts_ms": decision_ts_ms_list,
         "bar_gross_returns": bar_gross_returns,
         "bar_net_returns": bar_net_returns,
         "equity_curve": equity_curve,
@@ -3714,6 +4002,8 @@ def build_hip3_weekend_arb_summary(
             "total_turnover": sim_200k["total_turnover"],
             "annual_turnover": sim_200k["annual_turnover"],
             "max_gross_leverage_observed": sim_200k["max_gross_leverage_observed"],
+            "max_abs_desired_net_btc_beta": sim_200k["max_abs_desired_net_btc_beta"],
+            "max_abs_realized_net_btc_beta": sim_200k["max_abs_realized_net_btc_beta"],
             "max_abs_net_btc_beta_exposure": sim_200k["max_abs_net_btc_beta_exposure"],
             "partial_fills": sim_200k["partial_fills"],
             "rejections": sim_200k["rejections"],
