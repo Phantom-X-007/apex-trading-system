@@ -1185,3 +1185,306 @@ a.wow-ticker-item:focus-visible {
     font-size: 13px;
   }
 }
+
+/* ------------------------------------------------------------------ 14. Clean Primary Tabs + Quiet Overflow Menu */
+.tabs {
+  overflow: visible;
+  flex-wrap: wrap;
+  align-items: center;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.tab-more {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+}
+
+.tab-more > summary {
+  list-style: none;
+  cursor: pointer;
+  min-height: 44px;
+  padding: 0 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wow-muted);
+  border-radius: 8px;
+  user-select: none;
+  transition: color 0.15s var(--wow-ease), background-color 0.15s var(--wow-ease);
+}
+
+.tab-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tab-more > summary:hover,
+.tab-more[open] > summary {
+  color: var(--wow-text);
+  background-color: var(--wow-hover);
+}
+
+.tab-more.on > summary {
+  color: var(--wow-accent);
+  background-color: var(--wow-halo-soft);
+}
+
+.tab-more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  min-width: 210px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--wow-edge);
+  background-color: var(--wow-card);
+  background-image: linear-gradient(180deg, var(--wow-surface-top) 0%, var(--wow-surface-bot) 100%);
+  box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.85), inset 0 1px 0 var(--wow-specular);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tabs .tab-more-menu a {
+  padding: 9px 12px;
+  min-height: 40px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--wow-text2);
+  border-bottom: 0;
+}
+
+.tabs .tab-more-menu a::after {
+  display: none;
+}
+
+.tabs .tab-more-menu a:hover {
+  background-color: var(--wow-hover);
+  color: var(--wow-text);
+}
+
+.tabs .tab-more-menu a.on {
+  background-color: var(--wow-halo-soft);
+  color: var(--wow-accent);
+}
+
+.wow-ticker-slot {
+  padding: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------------ 15. Responsive WOW Canvases & Cockpit Brief Polish */
+.row > .card,
+.row > section {
+  min-width: 0;
+}
+
+.wow-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.cockpit-canvas-wrap,
+.wr-canvas-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 10px;
+}
+
+.cockpit-canvas,
+.wr-canvas {
+  display: block;
+  width: 100% !important;
+  max-width: 100%;
+  height: auto !important;
+  border-radius: 10px;
+}
+
+.sim-studio-shell {
+  padding: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+
+.cockpit-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+}
+
+.cockpit-brief-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.cockpit-grade-emblem {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  height: 48px;
+  padding: 0 12px;
+  border-radius: 12px;
+  font-family: var(--num, var(--sans, system-ui, sans-serif));
+  font-size: 20px;
+  font-weight: 800;
+  flex: none;
+}
+
+.cockpit-brief-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cockpit-brief-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cockpit-brief-title-row h2,
+.cockpit-brief-title-row h3 {
+  margin: 0;
+}
+
+.cockpit-headline {
+  margin: 0;
+  color: var(--wow-text2);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.cockpit-kpis {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.cockpit-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--wow-line);
+  background-color: var(--wow-raise);
+  min-width: 0;
+}
+
+.cockpit-kpi .lbl {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--wow-muted);
+}
+
+.cockpit-kpi .lbl abbr {
+  text-decoration: none;
+  border-bottom: 1px dotted var(--wow-edge);
+  cursor: help;
+}
+
+.cockpit-kpi b.num {
+  font-family: var(--num, var(--sans, system-ui, sans-serif));
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--wow-text);
+}
+
+.cockpit-bullets {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--wow-text2);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.cockpit-next-action {
+  margin: 0;
+}
+
+.cockpit-glossary {
+  border-top: 1px solid var(--wow-line);
+  padding-top: 10px;
+}
+
+.cockpit-glossary > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wow-muted);
+  user-select: none;
+}
+
+.cockpit-glossary-list {
+  margin: 10px 0 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+}
+
+.cockpit-glossary-list dt {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--wow-text);
+}
+
+.cockpit-glossary-list dd {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--wow-muted);
+  line-height: 1.4;
+}
+
+@media (max-width: 1540px) {
+  .wow-two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1180px) {
+  .cockpit-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 699px) {
+  .tab-more {
+    margin-left: 0;
+  }
+
+  .tab-more-menu {
+    left: 0;
+    right: auto;
+  }
+
+  .cockpit-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cockpit-glossary-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

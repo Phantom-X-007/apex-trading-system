@@ -494,6 +494,15 @@ const SECTIONS = [
 ];
 // The classic page lists no Phones page for a view-only link (it carries the links and the alert topic): neither does this one.
 const OWNER_TABS = { system: ["phones"] };
+// Declutter the primary bar: secondary/legacy tabs stay 1 click away in the quiet "More" menu and Ctrl+K.
+const SECONDARY_TABS = {
+  home: ["accounts"],
+  trade: ["testnet", "models"],
+  markets: ["memes", "outcomes"],
+  strategies: ["runners", "forward", "papers", "statarb", "fund", "copy"],
+  treasury: ["portfolio", "venues"],
+  system: ["logs", "control", "docs", "guide"],
+};
 const tabsOf = (s) => (s.tabs || []).filter(([k]) => !(VIEWER && (OWNER_TABS[s.id] || []).includes(k)));
 // Every page of the classic Control Center (its `pages` map) and where it lives here. tests/test_app_v2.py checks the keys against the classic
 // script. A classic address opened here (#/golive, #/runner/<name>, #/docs/<file>) is sent on to its place by oldHash().
@@ -539,7 +548,19 @@ function drawChrome(R) {
   $("#rail-links").innerHTML = SECTIONS.map((s) => `<a class="nav ${R.sec === s.id ? "on" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""} title="${esc(s.q)}">${icon(s.id)}${s.label}</a>`).join("");
   $("#tabbar").innerHTML = SECTIONS.map((s) => `<a class="${R.sec === s.id ? "on" : ""}" href="#/${s.id}" ${R.sec === s.id ? 'aria-current="page"' : ""}>${icon(s.id)}<span>${s.label}</span></a>`).join("");
   const s = SECTIONS.find((x) => x.id === R.sec);
-  $("#tabs").innerHTML = s && s.tabs ? tabsOf(s).map(([k, t]) => `<a href="#/${s.id}/${k}" class="${R.tab === k ? "on" : ""}" ${R.tab === k ? 'aria-current="page"' : ""}>${esc(t)}</a>`).join("") : "";
+  if (s && s.tabs) {
+    const allTabs = tabsOf(s), secList = SECONDARY_TABS[s.id] || [];
+    const primary = allTabs.filter(([k]) => !secList.includes(k));
+    const extra = allTabs.filter(([k]) => secList.includes(k));
+    const activeExtra = extra.find(([k]) => k === R.tab);
+    const linkHtml = ([k, t]) => `<a href="#/${s.id}/${k}" class="${R.tab === k ? "on" : ""}" ${R.tab === k ? 'aria-current="page"' : ""}>${esc(t)}</a>`;
+    const moreHtml = extra.length
+      ? `<details class="tab-more${activeExtra ? " on" : ""}"><summary aria-label="More pages">${activeExtra ? `More · ${esc(activeExtra[1])}` : `More (${extra.length})`} ▾</summary><div class="tab-more-menu" role="menu">${extra.map(linkHtml).join("")}</div></details>`
+      : "";
+    $("#tabs").innerHTML = primary.map(linkHtml).join("") + moreHtml;
+  } else {
+    $("#tabs").innerHTML = "";
+  }
   $("#money").innerHTML = Object.entries(MONEY).map(([k, t]) => `<button data-money="${k}" aria-pressed="${UI.money === k}" title="${esc(MONEY_TIP[k])}">${t}</button>`).join("");
   const pick = $("#book-pick"), sel = $("#book-select");
   pick.hidden = UI.money !== "paper";
@@ -1659,7 +1680,7 @@ function briefCardHtml(compact) {
   if (typeof window !== "undefined" && window.ApexCockpit && typeof window.ApexCockpit.renderPlainEnglishBrief === "function") {
     return window.ApexCockpit.renderPlainEnglishBrief(ck.brief, {
       title: compact ? "5-Second Executive Desk Brief" : "Plain-English Institutional Desk Brief",
-      glossaryOpen: !compact,
+      glossaryOpen: false,
     });
   }
   const b = ck.brief;
@@ -1678,25 +1699,22 @@ function cockpitHtml() {
   return `${wsBar ? `<div class="row"><section class="card full wow-ws-card">${wsBar}</section></div>` : ""}
     <div class="row">${briefCardHtml(false)}</div>
     <div class="row">
-      <section class="card wide"><h2>Multi-Venue Constellation <span class="aside">${src("Venue network & funding topology", ckm.at, ckm.cached)}</span></h2>
-        <div class="cockpit-canvas-wrap"><canvas id="ck-constellation" class="cockpit-canvas" width="760" height="420" aria-label="Multi-venue constellation network"></canvas></div></section>
+      <section class="card full"><h2>Multi-Venue Constellation <span class="aside">${src("Venue network & funding topology", ckm.at, ckm.cached)}</span></h2>
+        <div class="cockpit-canvas-wrap"><canvas id="ck-constellation" class="cockpit-canvas" width="960" height="420" aria-label="Multi-venue constellation network"></canvas></div></section>
+    </div>
+    <div class="row wow-two-col">
       <section class="card"><h2>Portfolio Risk Dial & Crisis Survival <span class="aside">${pill(moneyWord(), "info")}</span></h2>
         <div class="cockpit-canvas-wrap"><canvas id="ck-risk-dial" class="cockpit-canvas" width="680" height="310" aria-label="Portfolio risk gauge dial and stress survival"></canvas></div></section>
-    </div>
-    <div class="row">
-      <section class="card full"><h2>4-State Regime DNA & Strategy Sleeve Ribbon <span class="aside"><a href="#/strategies/studio">Open Simulation Studio ›</a></span></h2>
-        <div class="cockpit-canvas-wrap"><canvas id="ck-regime-ribbon" class="cockpit-canvas" width="700" height="276" aria-label="4-state regime DNA ribbon and strategy sleeve risk budgets"></canvas></div></section>
+      <section class="card"><h2>4-State Regime DNA & Strategy Sleeve Ribbon <span class="aside"><a href="#/strategies/studio">Open Simulation Studio ›</a></span></h2>
+        <div class="cockpit-canvas-wrap"><canvas id="ck-regime-ribbon" class="cockpit-canvas" width="700" height="310" aria-label="4-state regime DNA ribbon and strategy sleeve risk budgets"></canvas></div></section>
     </div>
     ${glHtml ? `<div class="row">${glHtml}</div>` : ""}`;
 }
 
 function simStudioHtml() {
-  const ss = D("/api/sim-studio"), ssm = M("/api/sim-studio");
+  const ss = D("/api/sim-studio");
   if (!ss) return `<div class="card">${failNote("/api/sim-studio", null, "the interactive simulation studio")}</div>`;
-  const meta = ss.meta || {};
-  return `<section class="card full"><h2>${esc(meta.title || "APEX Simulation & Strategy Studio")} <span class="aside">${pill("OFFLINE SIMULATION ONLY", "info")} ${src("sim_studio_data.py", ssm.at, ssm.cached)}</span></h2>
-      <p class="small soft">${esc(meta.disclaimer || "Interactive offline decision-support sandbox — sends zero live transactions and never modifies live risk limits.")}</p>
-      <div id="sim-studio-host" class="sim-studio-host"></div></section>`;
+  return `<section class="card full sim-studio-shell"><div id="sim-studio-host" class="sim-studio-host"></div></section>`;
 }
 
 function warRoomHtml() {
@@ -1714,11 +1732,11 @@ function warRoomHtml() {
   const ddqBadge = dq ? pill(`DDQ ${dq.overall_status || "READY"} · ${sc.verified || 0}/${sc.total || 8} verified`, dq.overall_status === "VERIFIED" ? "ok" : "warn") : pill("AIMA DDQ Ready", "info");
   return `<section class="card full"><h2>Executive War-Room & Go-Live Mission Control <span class="aside">${ddqBadge} <a class="tv-btn on" href="/reports/ddq.html" target="_blank" rel="noopener noreferrer">Open AIMA Investor DDQ Data Room (PDF) ↗</a> ${src("war_room_data.py", wrm.at, wrm.cached)}</span></h2>
       <span class="small soft">Read-only forensic attribution, liquidation magnet telemetry, advisory multi-model council governance, and the 10-gate launch board. Automated readiness gates never arm real capital without explicit owner authorization.</span></section>
-    <div class="row">
-      <section class="card wide"><h2>8-Component PnL Attribution Waterfall</h2>
-        <div class="wr-canvas-wrap"><canvas id="wr-waterfall" class="wr-canvas" width="760" height="320" aria-label="8-component PnL attribution waterfall"></canvas></div></section>
+    <div class="row wow-two-col">
+      <section class="card"><h2>8-Component PnL Attribution Waterfall</h2>
+        <div class="wr-canvas-wrap"><canvas id="wr-waterfall" class="wr-canvas" width="760" height="340" aria-label="8-component PnL attribution waterfall"></canvas></div></section>
       <section class="card"><h2>Liquidation-Cluster Magnet Bar</h2>
-        <div class="wr-canvas-wrap"><canvas id="wr-liq-magnet" class="wr-canvas" width="720" height="300" aria-label="Liquidation cluster magnet bar"></canvas></div></section>
+        <div class="wr-canvas-wrap"><canvas id="wr-liq-magnet" class="wr-canvas" width="760" height="340" aria-label="Liquidation cluster magnet bar"></canvas></div></section>
     </div>
     <div class="row">${councilHtml}</div>
     <div class="row">${goLiveHtml}</div>`;
