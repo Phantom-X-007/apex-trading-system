@@ -33,11 +33,40 @@ StreamEventKind = Literal["pool_update", "hl_l2", "sol_spot"]
 BP_DENOM: float = 10_000.0
 SECONDS_PER_YEAR: float = 365.0 * 24.0 * 3600.0
 HL_MIN_ORDER_USD: float = 10.0  # docs/GROUND_TRUTH.md §1.1
+USD_STABLECOINS: frozenset[str] = frozenset({"USDC", "USDT", "USD", "USDS"})
 _GOLDEN_INV_PHI: float = (math.sqrt(5.0) - 1.0) / 2.0
 
 
 def _is_finite(val: float) -> bool:
-    return isinstance(val, (int, float, np.floating, np.integer)) and math.isfinite(float(val))
+    return (
+        not isinstance(val, bool)
+        and isinstance(val, (int, float, np.floating, np.integer))
+        and math.isfinite(float(val))
+    )
+
+
+def _resolve_start_token_usd_price(
+    start_token: str,
+    start_token_usd_price: float | None,
+) -> float:
+    """Resolve USD price per 1 unit of ``start_token`` for unit-consistent accounting.
+
+    Defaults to ``1.0`` ONLY for explicit USD stablecoins (``USDC``, ``USDT``, ``USD``,
+    ``USDS``). Non-USD starting tokens (e.g., ``SOL``, ``ETH``, ``BONK``) require an
+    explicit strictly positive finite ``start_token_usd_price``.
+    """
+    if start_token_usd_price is not None:
+        if not _is_finite(start_token_usd_price) or float(start_token_usd_price) <= 0.0:
+            raise ValueError(
+                f"start_token_usd_price must be positive and finite, got {start_token_usd_price!r}"
+            )
+        return float(start_token_usd_price)
+    if start_token.strip().upper() in USD_STABLECOINS:
+        return 1.0
+    raise ValueError(
+        f"start_token {start_token!r} is not a USD stablecoin ({sorted(USD_STABLECOINS)}); "
+        f"explicit positive start_token_usd_price is required for unit-consistent USD accounting"
+    )
 
 
 @dataclass(frozen=True)
@@ -371,9 +400,15 @@ def _resolve_route_steps(
                         f"disconnected route: token {cur_tok!r} not in pool {p.pool_id} ({p.token0}/{p.token1})"
                     )
 
-    # Validate strict token continuity across all hops
+    # Validate strict token continuity and reject repeated pool IDs (prevents stale-reserve reuse)
+    seen_pool_ids: set[str] = set()
     cur = resolved_start
     for idx, (pool, zfo) in enumerate(steps):
+        if pool.pool_id in seen_pool_ids:
+            raise ValueError(
+                f"repeated pool_id {pool.pool_id!r} at hop {idx}: cannot reuse a pool snapshot's initial reserves"
+            )
+        seen_pool_ids.add(pool.pool_id)
         expected_in = pool.token0 if zfo else pool.token1
         next_tok = pool.token1 if zfo else pool.token0
         if expected_in != cur:
@@ -501,6 +536,10 @@ class AtomicArbResult:
     accepted: bool
     reject_reason: str | None
     route: RouteResult
+    start_token: str = ""
+    start_token_usd_price: float = 1.0
+    borrow_tokens: float = 0.0
+    amount_out_tokens: float = 0.0
 
 
 def _resolve_p_land(p_land: float | Callable[[float], float], tip_frac: float) -> float:
@@ -522,21 +561,20 @@ def evaluate_jito_atomic_arb(
     *,
     directions: Sequence[bool] | None = None,
     start_token: str | None = None,
+    start_token_usd_price: float | None = None,
     priority_fee_usd: float | None = None,
 ) -> AtomicArbResult:
     """Evaluate cyclic flash-funded arbitrage under Jito atomic bundle vs. public tx.
 
-    Jito bundle mode (``mode="jito_bundle"``):
-        Tip is paid conditionally out of positive pre-tip surplus only if the bundle
-        lands. Dropped/reverted bundles incur zero gas and zero tip burn:
-        ``E[profit] = P_land(tip_share) * (gross - flash_fee - base_fee - tip)``.
+    Unit consistency: ``borrow_usd`` is converted into native starting-token units via
+    ``borrow_tokens = borrow_usd / start_token_usd_price`` before simulating the route,
+    and cyclic outputs are converted back to USD before deducting USD flash/base/tip fees.
+    ``start_token_usd_price`` defaults to ``1.0`` ONLY for explicit USD stablecoins
+    (``USDC``, ``USDT``, ``USD``, ``USDS``); non-USD start tokens (e.g. ``SOL``) require
+    an explicit positive finite ``start_token_usd_price``.
 
-    Public priority-fee mode (``mode="public_tx"``):
-        Upfront priority fee (defaults to the apples-to-apples bid
-        ``jito_tip_frac * max(surplus, 0)``) plus ``base_fee_usd`` are burned on-chain
-        with probability ``P_land * revert_prob`` when state contention causes a revert:
-        ``E[profit] = P_land * (1 - revert_prob) * (surplus - prio_fee)
-                      - P_land * revert_prob * (base_fee + prio_fee)``.
+    Exact-input CLMM feasibility: any route with ``exhausted_band=True`` (unfilled hop
+    input beyond the modeled active-tick slice) is strictly rejected as non-executable.
     """
     if not _is_finite(borrow_usd) or float(borrow_usd) <= 0.0:
         raise ValueError(f"borrow_usd must be positive and finite, got {borrow_usd!r}")
@@ -559,20 +597,23 @@ def evaluate_jito_atomic_arb(
     r_prob = float(revert_prob)
     pl = _resolve_p_land(p_land, tip_frac)
 
-    route = simulate_route(route_pools, borrow, directions=directions, start_token=start_token)
-    gross_profit = route.amount_out - borrow
+    steps, resolved_start = _resolve_route_steps(route_pools, directions=directions, start_token=start_token)
+    tok_usd_px = _resolve_start_token_usd_price(resolved_start, start_token_usd_price)
+    borrow_tokens = borrow / tok_usd_px
+
+    route = simulate_route(steps, borrow_tokens, start_token=resolved_start)
+    amount_out_tokens = route.amount_out
     flash_fee = borrow * (float(flash_fee_bp) / BP_DENOM)
-    surplus = gross_profit - flash_fee - base_fee
 
     if not route.is_cycle:
         return AtomicArbResult(
             mode=mode,
             borrow_usd=borrow,
-            amount_out_usd=route.amount_out,
-            gross_profit_usd=gross_profit,
+            amount_out_usd=0.0,
+            gross_profit_usd=0.0,
             flash_fee_usd=flash_fee,
             base_fee_usd=base_fee,
-            surplus_pre_tip_usd=surplus,
+            surplus_pre_tip_usd=-(flash_fee + base_fee),
             tip_or_priority_fee_usd=0.0,
             p_land=pl,
             revert_prob=0.0 if mode == "jito_bundle" else r_prob,
@@ -584,13 +625,47 @@ def evaluate_jito_atomic_arb(
             accepted=False,
             reject_reason="non_cyclic_route",
             route=route,
+            start_token=resolved_start,
+            start_token_usd_price=tok_usd_px,
+            borrow_tokens=borrow_tokens,
+            amount_out_tokens=amount_out_tokens,
+        )
+
+    amount_out_usd = amount_out_tokens * tok_usd_px
+    gross_profit = (amount_out_tokens - borrow_tokens) * tok_usd_px
+    surplus = gross_profit - flash_fee - base_fee
+
+    if route.exhausted_band:
+        return AtomicArbResult(
+            mode=mode,
+            borrow_usd=borrow,
+            amount_out_usd=amount_out_usd,
+            gross_profit_usd=gross_profit,
+            flash_fee_usd=flash_fee,
+            base_fee_usd=base_fee,
+            surplus_pre_tip_usd=surplus,
+            tip_or_priority_fee_usd=0.0,
+            p_land=pl,
+            revert_prob=0.0 if mode == "jito_bundle" else r_prob,
+            net_profit_if_landed_usd=0.0,
+            expected_revert_loss_usd=0.0,
+            expected_profit_usd=0.0,
+            price_impact_bp=route.price_impact_bp,
+            exhausted_band=True,
+            accepted=False,
+            reject_reason="exhausted_clmm_band",
+            route=route,
+            start_token=resolved_start,
+            start_token_usd_price=tok_usd_px,
+            borrow_tokens=borrow_tokens,
+            amount_out_tokens=amount_out_tokens,
         )
 
     if surplus <= 0.0:
         return AtomicArbResult(
             mode=mode,
             borrow_usd=borrow,
-            amount_out_usd=route.amount_out,
+            amount_out_usd=amount_out_usd,
             gross_profit_usd=gross_profit,
             flash_fee_usd=flash_fee,
             base_fee_usd=base_fee,
@@ -602,10 +677,14 @@ def evaluate_jito_atomic_arb(
             expected_revert_loss_usd=0.0,
             expected_profit_usd=0.0,
             price_impact_bp=route.price_impact_bp,
-            exhausted_band=route.exhausted_band,
+            exhausted_band=False,
             accepted=False,
             reject_reason="non_positive_surplus",
             route=route,
+            start_token=resolved_start,
+            start_token_usd_price=tok_usd_px,
+            borrow_tokens=borrow_tokens,
+            amount_out_tokens=amount_out_tokens,
         )
 
     if mode == "jito_bundle":
@@ -635,7 +714,7 @@ def evaluate_jito_atomic_arb(
     return AtomicArbResult(
         mode=mode,
         borrow_usd=borrow,
-        amount_out_usd=route.amount_out,
+        amount_out_usd=amount_out_usd,
         gross_profit_usd=gross_profit,
         flash_fee_usd=flash_fee,
         base_fee_usd=base_fee,
@@ -647,10 +726,14 @@ def evaluate_jito_atomic_arb(
         expected_revert_loss_usd=expected_revert_loss,
         expected_profit_usd=expected_profit,
         price_impact_bp=route.price_impact_bp,
-        exhausted_band=route.exhausted_band,
+        exhausted_band=False,
         accepted=accepted,
         reject_reason=reason,
         route=route,
+        start_token=resolved_start,
+        start_token_usd_price=tok_usd_px,
+        borrow_tokens=borrow_tokens,
+        amount_out_tokens=amount_out_tokens,
     )
 
 
@@ -666,7 +749,7 @@ class BundleSizeOptimizationResult:
 
 
 def _hop0_clmm_cap_input(pool: SolanaPool, zero_for_one: bool) -> float | None:
-    """Exact gross input that saturates hop-0 active CLMM band (if finite & positive)."""
+    """Exact gross input (in hop-0 input token units) saturating hop-0 active CLMM band."""
     if pool.pool_type != "clmm_band":
         return None
     L = float(pool.liquidity)
@@ -678,6 +761,29 @@ def _hop0_clmm_cap_input(pool: SolanaPool, zero_for_one: bool) -> float | None:
     if max_eff <= 0.0:
         return None
     return max_eff / (1.0 - pool.fee_rate)
+
+
+def _max_non_exhausted_borrow_usd(
+    steps: list[tuple[SolanaPool, bool]],
+    resolved_start: str,
+    tok_usd_px: float,
+    lo_bound: float,
+    hi_bound: float,
+) -> float | None:
+    """Largest borrow_usd in [lo_bound, hi_bound] with zero exhausted CLMM hops, or None."""
+    if simulate_route(steps, lo_bound / tok_usd_px, start_token=resolved_start).exhausted_band:
+        return None
+    if not simulate_route(steps, hi_bound / tok_usd_px, start_token=resolved_start).exhausted_band:
+        return hi_bound
+    lo = lo_bound
+    hi = hi_bound
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if simulate_route(steps, mid / tok_usd_px, start_token=resolved_start).exhausted_band:
+            hi = mid
+        else:
+            lo = mid
+    return lo
 
 
 def optimize_jito_bundle_size(
@@ -693,16 +799,17 @@ def optimize_jito_bundle_size(
     *,
     directions: Sequence[bool] | None = None,
     start_token: str | None = None,
+    start_token_usd_price: float | None = None,
     priority_fee_usd: float | None = None,
     grid_points: int = 64,
     refine_iters: int = 60,
 ) -> BundleSizeOptimizationResult:
-    """Deterministically maximize net expected USD profit across borrow sizes.
+    """Deterministically maximize net expected USD profit across non-exhausted borrow sizes.
 
-    Uses a log-spaced bracket scan (augmented with any hop-0 CLMM band-cap kink)
-    followed by derivative-free golden-section refinement on the globally unimodal
-    cyclic pre-tip surplus curve ``S(B)``, then verifies the exact expected-profit
-    evaluation at the optimum.
+    Restricts optimization strictly to the exact non-exhausted CLMM active-band feasible
+    region ``[min_borrow_usd, b_max_feasible]``, uses a log-spaced bracket scan followed by
+    derivative-free golden-section refinement on the globally unimodal cyclic pre-tip
+    surplus curve ``S(B)``, and verifies the exact expected-profit evaluation at the optimum.
     """
     if not (_is_finite(min_borrow_usd) and _is_finite(max_borrow_usd)):
         raise ValueError("min_borrow_usd and max_borrow_usd must be finite")
@@ -716,6 +823,7 @@ def optimize_jito_bundle_size(
         raise ValueError("refine_iters must be >= 0")
 
     steps, resolved_start = _resolve_route_steps(route_pools, directions=directions, start_token=start_token)
+    tok_usd_px = _resolve_start_token_usd_price(resolved_start, start_token_usd_price)
     eval_count = 0
 
     def _eval(b: float) -> AtomicArbResult:
@@ -731,10 +839,22 @@ def optimize_jito_bundle_size(
             mode=mode,
             revert_prob=revert_prob,
             start_token=resolved_start,
+            start_token_usd_price=tok_usd_px,
             priority_fee_usd=priority_fee_usd,
         )
 
-    if lo_bound == hi_bound:
+    feasible_hi = _max_non_exhausted_borrow_usd(steps, resolved_start, tok_usd_px, lo_bound, hi_bound)
+    if feasible_hi is None:
+        res = _eval(lo_bound)
+        return BundleSizeOptimizationResult(
+            optimal_borrow_usd=0.0,
+            expected_profit_usd=0.0,
+            accepted=False,
+            evaluation=res,
+            evaluated_points=eval_count,
+        )
+
+    if lo_bound == feasible_hi:
         res = _eval(lo_bound)
         return BundleSizeOptimizationResult(
             optimal_borrow_usd=lo_bound if res.accepted else 0.0,
@@ -744,28 +864,34 @@ def optimize_jito_bundle_size(
             evaluated_points=eval_count,
         )
 
-    grid_list = list(np.geomspace(lo_bound, hi_bound, int(grid_points)))
-    hop0_cap = _hop0_clmm_cap_input(steps[0][0], steps[0][1])
-    if hop0_cap is not None and lo_bound < hop0_cap < hi_bound:
-        grid_list.append(hop0_cap)
+    grid_list = list(np.geomspace(lo_bound, feasible_hi, int(grid_points)))
+    hop0_cap_tokens = _hop0_clmm_cap_input(steps[0][0], steps[0][1])
+    hop0_cap_usd = (hop0_cap_tokens * tok_usd_px) if hop0_cap_tokens is not None else None
+    if hop0_cap_usd is not None:
+        for cand in (hop0_cap_usd * (1.0 - 1e-9), hop0_cap_usd):
+            if lo_bound <= cand <= feasible_hi:
+                grid_list.append(cand)
+    grid_list.append(feasible_hi)
     grid = np.unique(np.asarray(grid_list, dtype=float))
 
-    # Maximize unimodal pre-tip surplus S(B) to locate global bracket without missing narrow EV windows
+    def _surplus_score(r: AtomicArbResult) -> float:
+        return -math.inf if (r.exhausted_band or not r.route.is_cycle) else r.surplus_pre_tip_usd
+
     grid_evals = [_eval(float(b)) for b in grid]
-    surpluses = np.asarray([e.surplus_pre_tip_usd for e in grid_evals], dtype=float)
+    surpluses = np.asarray([_surplus_score(e) for e in grid_evals], dtype=float)
     best_idx = int(np.argmax(surpluses))
 
     a = float(grid[max(0, best_idx - 1)])
     b_hi = float(grid[min(len(grid) - 1, best_idx + 1)])
 
     best_eval = grid_evals[best_idx]
-    if best_eval.route.is_cycle and int(refine_iters) > 0 and b_hi > a:
+    if best_eval.route.is_cycle and not best_eval.exhausted_band and int(refine_iters) > 0 and b_hi > a:
         c = b_hi - _GOLDEN_INV_PHI * (b_hi - a)
         d = a + _GOLDEN_INV_PHI * (b_hi - a)
         ec = _eval(c)
         ed = _eval(d)
         for _ in range(int(refine_iters)):
-            if ec.surplus_pre_tip_usd >= ed.surplus_pre_tip_usd:
+            if _surplus_score(ec) >= _surplus_score(ed):
                 b_hi = d
                 d = c
                 ed = ec
@@ -778,12 +904,19 @@ def optimize_jito_bundle_size(
                 d = a + _GOLDEN_INV_PHI * (b_hi - a)
                 ed = _eval(d)
 
-        candidates = [best_eval, ec, ed, _eval(0.5 * (a + b_hi))]
-        if hop0_cap is not None and a <= hop0_cap <= b_hi:
-            candidates.append(_eval(hop0_cap))
+        candidates = [best_eval, ec, ed, _eval(0.5 * (a + b_hi)), _eval(feasible_hi)]
+        if hop0_cap_usd is not None:
+            for cand in (hop0_cap_usd * (1.0 - 1e-9), hop0_cap_usd):
+                if a <= cand <= b_hi:
+                    candidates.append(_eval(cand))
         best_eval = max(
             candidates,
-            key=lambda r: (r.accepted, r.expected_profit_usd, r.surplus_pre_tip_usd),
+            key=lambda r: (
+                not r.exhausted_band,
+                r.accepted,
+                r.expected_profit_usd,
+                _surplus_score(r),
+            ),
         )
 
     return BundleSizeOptimizationResult(
@@ -801,6 +934,7 @@ class L2Book:
 
     bids: tuple[tuple[float, float], ...]
     asks: tuple[tuple[float, float], ...]
+    timestamp_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -933,6 +1067,8 @@ class SolanaHLBasisResult:
     executable: bool
     accepted: bool
     reject_reason: str | None
+    hl_notional_usd: float = 0.0
+    hl_fee_usd: float = 0.0
 
 
 def delay_drift_penalty_bp(transfer_delay_s: float, ann_vol: float, z_adverse: float) -> float:
@@ -961,12 +1097,19 @@ def evaluate_solana_hl_basis(
     *,
     bridge_fee_usd: float = 0.0,
     min_order_usd: float = HL_MIN_ORDER_USD,
+    now_ms: int | None = None,
+    sol_event_ms: int | None = None,
+    hl_event_ms: int | None = None,
+    max_age_ms: int | None = None,
+    max_skew_ms: int = 0,
 ) -> SolanaHLBasisResult:
     """Evaluate cross-venue Solana DEX spot vs. Hyperliquid perp basis dislocation.
 
-    Strictly walks the Hyperliquid L2 book (never fills at mid), enforces Hyperliquid's
-    $10 minimum order notional, charges both venues' fees and Solana price impact, and
-    applies a volatility-scaled settlement/bridge delay-drift penalty.
+    Strictly walks the Hyperliquid L2 book (never fills at mid), charges Hyperliquid
+    taker fees on the actual walked Hyperliquid leg notional, enforces Hyperliquid's
+    $10 minimum order notional on the walked Hyperliquid leg notional, applies
+    volatility-scaled settlement/bridge delay-drift penalty, and (when ``now_ms`` is
+    supplied) rejects missing, future-skewed, or stale source timestamps.
     """
     if not coin:
         raise ValueError("coin must be non-empty")
@@ -984,6 +1127,10 @@ def evaluate_solana_hl_basis(
         raise ValueError(f"bridge_fee_usd must be non-negative and finite, got {bridge_fee_usd!r}")
     if not _is_finite(min_order_usd) or float(min_order_usd) < 0.0:
         raise ValueError(f"min_order_usd must be non-negative and finite, got {min_order_usd!r}")
+    if max_age_ms is not None and (not _is_finite(max_age_ms) or int(max_age_ms) < 0):
+        raise ValueError(f"max_age_ms must be non-negative and finite, got {max_age_ms!r}")
+    if not _is_finite(max_skew_ms) or int(max_skew_ms) < 0:
+        raise ValueError(f"max_skew_ms must be non-negative and finite, got {max_skew_ms!r}")
 
     sol_px = float(sol_dex_px)
     sol_imp = float(sol_impact_bp)
@@ -1021,7 +1168,36 @@ def evaluate_solana_hl_basis(
             executable=False,
             accepted=False,
             reject_reason=reason,
+            hl_notional_usd=0.0,
+            hl_fee_usd=0.0,
         )
+
+    if now_ms is not None:
+        if not _is_finite(now_ms):
+            return _reject("missing_timestamp")
+        book_ts = (
+            hl_perp_l2.timestamp_ms
+            if isinstance(hl_perp_l2, L2Book)
+            else (hl_perp_l2.get("timestamp_ms") if isinstance(hl_perp_l2, Mapping) else None)
+        )
+        eff_hl_ts = hl_event_ms if hl_event_ms is not None else book_ts
+        if (
+            sol_event_ms is None
+            or eff_hl_ts is None
+            or not _is_finite(sol_event_ms)
+            or not _is_finite(eff_hl_ts)
+        ):
+            return _reject("missing_timestamp")
+        now_i = int(now_ms)
+        sol_i = int(sol_event_ms)
+        hl_i = int(eff_hl_ts)
+        skew_i = int(max_skew_ms)
+        if sol_i > now_i + skew_i or hl_i > now_i + skew_i:
+            return _reject("future_timestamp")
+        if max_age_ms is not None:
+            age_limit = int(max_age_ms)
+            if (now_i - sol_i) > age_limit or (now_i - hl_i) > age_limit:
+                return _reject("stale_quote")
 
     if not bids or not asks:
         return _reject("empty_hl_book")
@@ -1038,18 +1214,26 @@ def evaluate_solana_hl_basis(
         return _reject("below_hl_min_order", hl_mid=hl_mid, raw_basis=raw_basis_bp)
 
     candidates: list[SolanaHLBasisResult] = []
+    min_ord = float(min_order_usd)
 
     # Direction 1: buy Solana DEX spot, sell exact base quantity into HL L2 bids
     sol_buy_px = sol_px * (1.0 + sol_imp / BP_DENOM)
     qty_buy_sol = sz_usd / sol_buy_px
     walk_bid = walk_l2_by_base(bids, qty_buy_sol)
     if walk_bid.filled:
+        hl_notional = walk_bid.filled_usd
+        hl_fee_usd = hl_notional * (hl_fee / BP_DENOM)
+        sol_fee_usd = sz_usd * (sol_fee / BP_DENOM)
+        drift_usd = sz_usd * (drift_bp / BP_DENOM)
         gross_bp = BP_DENOM * (walk_bid.vwap_px / sol_buy_px - 1.0)
         hl_slip_bp = BP_DENOM * (hl_mid - walk_bid.vwap_px) / hl_mid
         hl_depth_bp = BP_DENOM * (best_bid - walk_bid.vwap_px) / best_bid
-        net_bp = gross_bp - hl_fee - sol_fee - drift_bp - bridge_bp
-        net_usd = sz_usd * (net_bp / BP_DENOM)
-        ok = net_bp > 0.0
+        net_usd = (hl_notional - sz_usd) - hl_fee_usd - sol_fee_usd - drift_usd - float(bridge_fee_usd)
+        net_bp = BP_DENOM * (net_usd / sz_usd)
+        below_min = hl_notional < (min_ord - 1e-12)
+        executable = not below_min
+        ok = executable and (net_bp > 0.0)
+        reason = "below_hl_min_order" if below_min else (None if ok else "non_positive_net_edge")
         candidates.append(
             SolanaHLBasisResult(
                 coin=coin,
@@ -1073,9 +1257,11 @@ def evaluate_solana_hl_basis(
                 bridge_fee_bp=bridge_bp,
                 net_edge_bp=net_bp,
                 net_edge_usd=net_usd,
-                executable=True,
+                executable=executable,
                 accepted=ok,
-                reject_reason=None if ok else "non_positive_net_edge",
+                reject_reason=reason,
+                hl_notional_usd=hl_notional,
+                hl_fee_usd=hl_fee_usd,
             )
         )
 
@@ -1083,12 +1269,20 @@ def evaluate_solana_hl_basis(
     sol_sell_px = sol_px * (1.0 - sol_imp / BP_DENOM)
     walk_ask = walk_l2_by_notional(asks, sz_usd)
     if walk_ask.filled:
+        hl_notional = walk_ask.filled_usd
+        sol_proceeds_usd = walk_ask.filled_qty * sol_sell_px
+        hl_fee_usd = hl_notional * (hl_fee / BP_DENOM)
+        sol_fee_usd = sol_proceeds_usd * (sol_fee / BP_DENOM)
+        drift_usd = sz_usd * (drift_bp / BP_DENOM)
         gross_bp = BP_DENOM * (sol_sell_px / walk_ask.vwap_px - 1.0)
         hl_slip_bp = BP_DENOM * (walk_ask.vwap_px - hl_mid) / hl_mid
         hl_depth_bp = BP_DENOM * (walk_ask.vwap_px - best_ask) / best_ask
-        net_bp = gross_bp - hl_fee - sol_fee - drift_bp - bridge_bp
-        net_usd = sz_usd * (net_bp / BP_DENOM)
-        ok = net_bp > 0.0
+        net_usd = (sol_proceeds_usd - hl_notional) - hl_fee_usd - sol_fee_usd - drift_usd - float(bridge_fee_usd)
+        net_bp = BP_DENOM * (net_usd / sz_usd)
+        below_min = hl_notional < (min_ord - 1e-12)
+        executable = not below_min
+        ok = executable and (net_bp > 0.0)
+        reason = "below_hl_min_order" if below_min else (None if ok else "non_positive_net_edge")
         candidates.append(
             SolanaHLBasisResult(
                 coin=coin,
@@ -1112,16 +1306,18 @@ def evaluate_solana_hl_basis(
                 bridge_fee_bp=bridge_bp,
                 net_edge_bp=net_bp,
                 net_edge_usd=net_usd,
-                executable=True,
+                executable=executable,
                 accepted=ok,
-                reject_reason=None if ok else "non_positive_net_edge",
+                reject_reason=reason,
+                hl_notional_usd=hl_notional,
+                hl_fee_usd=hl_fee_usd,
             )
         )
 
     if not candidates:
         return _reject("insufficient_hl_depth", hl_mid=hl_mid, raw_basis=raw_basis_bp)
 
-    return max(candidates, key=lambda c: c.net_edge_bp)
+    return max(candidates, key=lambda c: (c.accepted, c.net_edge_bp))
 
 
 @dataclass(frozen=True)
@@ -1133,8 +1329,8 @@ class SolanaStreamEvent:
       - ``event_ms``: venue or slot production timestamp.
     """
 
-    recv_ms: int
-    event_ms: int
+    recv_ms: int | None
+    event_ms: int | None
     kind: StreamEventKind
     slot: int | None = None
     pool: SolanaPool | None = None
@@ -1195,10 +1391,36 @@ class _StampedSpot:
     slot: int | None
 
 
-def _is_stale(now_ms: int, snap_recv_ms: int, snap_event_ms: int, max_age_ms: int) -> bool:
-    recv_age = now_ms - snap_recv_ms
-    event_age = now_ms - snap_event_ms
-    return recv_age > max_age_ms or event_age > max_age_ms
+def _is_stale(
+    now_ms: int | None,
+    snap_recv_ms: int | None,
+    snap_event_ms: int | None,
+    max_age_ms: int,
+    max_skew_ms: int = 0,
+) -> bool:
+    """Return True if timestamps are missing, older than ``max_age_ms``, or future-skewed."""
+    if (
+        now_ms is None
+        or snap_recv_ms is None
+        or snap_event_ms is None
+        or not _is_finite(now_ms)
+        or not _is_finite(snap_recv_ms)
+        or not _is_finite(snap_event_ms)
+    ):
+        return True
+    now_i = int(now_ms)
+    recv_i = int(snap_recv_ms)
+    event_i = int(snap_event_ms)
+    age_lim = int(max_age_ms)
+    skew_lim = int(max_skew_ms)
+    recv_age = now_i - recv_i
+    event_age = now_i - event_i
+    return (
+        recv_age > age_lim
+        or event_age > age_lim
+        or recv_age < -skew_lim
+        or event_age < -skew_lim
+    )
 
 
 def scan_solana_stream(
@@ -1206,7 +1428,9 @@ def scan_solana_stream(
     *,
     routes: Sequence[Sequence[str]] | None = None,
     quote_token: str = "USDC",
+    token_usd_prices: Mapping[str, float] | None = None,
     max_age_ms: int = 2_000,
+    max_skew_ms: int = 0,
     max_slot_lag: int | None = None,
     strict_order: bool = True,
     min_borrow_usd: float = 10.0,
@@ -1226,22 +1450,37 @@ def scan_solana_stream(
     z_adverse: float = 1.0,
     bridge_fee_usd: float = 0.0,
 ) -> StreamScanResult:
-    """Strictly chronological, single-pass causal scanner with staleness guards.
+    """Strictly chronological, single-pass causal scanner with staleness & skew guards.
 
     Processes ``events`` in order of ``recv_ms`` without ever inspecting future events.
+    Missing timestamps and future-dated timestamps (``event_ms > recv_ms + max_skew_ms``)
+    are strictly rejected BEFORE caching so poisoned timestamps can never enter state.
     Delayed packets with an older ``event_ms`` than the cached snapshot for the same
     ``pool_id`` or ``coin`` are ignored rather than rolling state backward. Any route
-    or cross-venue pair with a stale constituent leg (exceeding ``max_age_ms`` on either
-    receipt age or venue-event latency, or exceeding ``max_slot_lag``) is rejected.
+    with an unpriced non-USD start token is rejected cleanly rather than assuming $1/token.
     """
-    if int(max_age_ms) < 0:
+    if not _is_finite(max_age_ms) or int(max_age_ms) < 0:
         raise ValueError(f"max_age_ms must be non-negative, got {max_age_ms!r}")
-    if max_slot_lag is not None and int(max_slot_lag) < 0:
+    if not _is_finite(max_skew_ms) or int(max_skew_ms) < 0:
+        raise ValueError(f"max_skew_ms must be non-negative, got {max_skew_ms!r}")
+    if max_slot_lag is not None and (not _is_finite(max_slot_lag) or int(max_slot_lag) < 0):
         raise ValueError(f"max_slot_lag must be non-negative, got {max_slot_lag!r}")
 
-    explicit_routes: list[tuple[str, ...]] | None = (
-        [tuple(r) for r in routes] if routes is not None else None
-    )
+    normalized_prices: dict[str, float] = {}
+    if token_usd_prices is not None:
+        for tok, px in token_usd_prices.items():
+            if not _is_finite(px) or float(px) <= 0.0:
+                raise ValueError(f"token_usd_prices[{tok!r}] must be positive and finite, got {px!r}")
+            normalized_prices[str(tok).strip().upper()] = float(px)
+
+    explicit_routes: list[tuple[str, ...]] | None = None
+    if routes is not None:
+        explicit_routes = []
+        for r in routes:
+            rt_tuple = tuple(r)
+            if len(set(rt_tuple)) != len(rt_tuple):
+                raise ValueError(f"route {rt_tuple!r} contains repeated pool_id")
+            explicit_routes.append(rt_tuple)
 
     latest_pools: dict[str, _StampedPool] = {}
     latest_hl_l2: dict[str, _StampedL2] = {}
@@ -1251,9 +1490,38 @@ def scan_solana_stream(
     stale_rejections = 0
     last_recv_ms: int | None = None
     total_events = 0
+    age_lim = int(max_age_ms)
+    skew_lim = int(max_skew_ms)
+
+    def _target_for_event(ev: SolanaStreamEvent) -> tuple[Literal["atomic_arb", "basis_arb"], str]:
+        if ev.kind == "pool_update":
+            return "atomic_arb", (ev.pool.pool_id if ev.pool is not None else "unknown_pool")
+        return "basis_arb", (ev.coin or "unknown_coin")
 
     for idx, ev in enumerate(events):
         total_events += 1
+        if (
+            ev.recv_ms is None
+            or ev.event_ms is None
+            or not _is_finite(ev.recv_ms)
+            or not _is_finite(ev.event_ms)
+        ):
+            stale_rejections += 1
+            d_kind, d_target = _target_for_event(ev)
+            decisions.append(
+                StreamDecision(
+                    event_idx=idx,
+                    recv_ms=int(ev.recv_ms) if (ev.recv_ms is not None and _is_finite(ev.recv_ms)) else (last_recv_ms or 0),
+                    event_ms=int(ev.event_ms) if (ev.event_ms is not None and _is_finite(ev.event_ms)) else -1,
+                    kind=d_kind,
+                    target_id=d_target,
+                    accepted=False,
+                    expected_profit_usd=0.0,
+                    reject_reason="missing_timestamp",
+                )
+            )
+            continue
+
         now_ms = int(ev.recv_ms)
         ev_ms = int(ev.event_ms)
 
@@ -1264,6 +1532,24 @@ def scan_solana_stream(
                 )
             continue
         last_recv_ms = now_ms
+
+        # Reject future-dated / negative-age event timestamps BEFORE caching
+        if ev_ms > now_ms + skew_lim:
+            stale_rejections += 1
+            d_kind, d_target = _target_for_event(ev)
+            decisions.append(
+                StreamDecision(
+                    event_idx=idx,
+                    recv_ms=now_ms,
+                    event_ms=ev_ms,
+                    kind=d_kind,
+                    target_id=d_target,
+                    accepted=False,
+                    expected_profit_usd=0.0,
+                    reject_reason="future_timestamp",
+                )
+            )
+            continue
 
         if ev.kind == "pool_update":
             if ev.pool is None:
@@ -1294,7 +1580,7 @@ def scan_solana_stream(
             for rt in candidate_routes:
                 stamps = [latest_pools[p] for p in rt]
                 target_id = "->".join(rt)
-                stale = any(_is_stale(now_ms, st.recv_ms, st.event_ms, int(max_age_ms)) for st in stamps)
+                stale = any(_is_stale(now_ms, st.recv_ms, st.event_ms, age_lim, skew_lim) for st in stamps)
                 if not stale and max_slot_lag is not None:
                     slots = [st.slot for st in stamps if st.slot is not None]
                     if len(slots) >= 2 and (max(slots) - min(slots)) > int(max_slot_lag):
@@ -1318,6 +1604,23 @@ def scan_solana_stream(
                 route_pools = [st.pool for st in stamps]
                 p0 = route_pools[0]
                 start_tok = quote_token if quote_token in (p0.token0, p0.token1) else p0.token0
+                tok_key = start_tok.strip().upper()
+                start_tok_px = normalized_prices.get(tok_key)
+                if start_tok_px is None and tok_key not in USD_STABLECOINS:
+                    decisions.append(
+                        StreamDecision(
+                            event_idx=idx,
+                            recv_ms=now_ms,
+                            event_ms=ev_ms,
+                            kind="atomic_arb",
+                            target_id=target_id,
+                            accepted=False,
+                            expected_profit_usd=0.0,
+                            reject_reason="unpriced_start_token",
+                        )
+                    )
+                    continue
+
                 opt = optimize_jito_bundle_size(
                     route_pools,
                     min_borrow_usd=min_borrow_usd,
@@ -1329,6 +1632,7 @@ def scan_solana_stream(
                     mode=mode,
                     revert_prob=revert_prob,
                     start_token=start_tok,
+                    start_token_usd_price=start_tok_px,
                     priority_fee_usd=priority_fee_usd,
                 )
                 decisions.append(
@@ -1375,8 +1679,8 @@ def scan_solana_stream(
             if st_l2 is None or st_spot is None:
                 continue
 
-            if _is_stale(now_ms, st_l2.recv_ms, st_l2.event_ms, int(max_age_ms)) or _is_stale(
-                now_ms, st_spot.recv_ms, st_spot.event_ms, int(max_age_ms)
+            if _is_stale(now_ms, st_l2.recv_ms, st_l2.event_ms, age_lim, skew_lim) or _is_stale(
+                now_ms, st_spot.recv_ms, st_spot.event_ms, age_lim, skew_lim
             ):
                 stale_rejections += 1
                 decisions.append(
